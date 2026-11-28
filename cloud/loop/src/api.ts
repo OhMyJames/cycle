@@ -1220,6 +1220,8 @@ const NOTICE_KINDS: LoopNoticeKind[] = [
 ];
 const kindOf = (kind: string): LoopNoticeKind | null =>
   (NOTICE_KINDS as string[]).includes(kind) ? (kind as LoopNoticeKind) : null;
+// `operator` (and `graph_planner`) sessions are not linked here yet: how the desktop shows operator Notices is
+// decided by CYC-554, so their Notices carry `session: null` for now.
 const SESSION_KINDS = [
   "dev",
   "qa",
