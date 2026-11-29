@@ -2,7 +2,7 @@
 // (`actorKind: "operator"`) and an event. cancel/restart go through `loop/run/cancel`, whose cancelled turn is sent
 // again by the engine's interrupt retry; a note for Dev is queued and goes with its next turn; `edit_criteria` writes
 // the original text into a comment (an intent, so the reconciler posts it once) and keeps it in the row's `undo`.
-// `undoOperatorAction` has no `loop/*` method yet: the Console page that offers undo (CYC-554) adds it.
+// `undoOperatorAction` is behind `loop/operator/actions/undo` (CYC-567).
 
 import { LOOP_RUN_CANCEL } from "@cycle/protocol/loop";
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
@@ -183,7 +183,11 @@ const isUndo = (data: unknown): data is { undo: { original: string; edited: stri
 };
 
 /** Takes an action back: `edit_criteria` restores the original text, `note_dev` withdraws a note no turn took yet. */
-export const undoOperatorAction = async (d: ExecDeps, actionId: number): Promise<Executed> => {
+export const undoOperatorAction = async (
+  d: ExecDeps,
+  actionId: number,
+  by: { actor: string; actorKind: "desktop" | "operator" } = who,
+): Promise<Executed> => {
   const { store } = d;
   const rows = store.actions();
   const row = rows.find((a) => a.id === actionId && a.kind.startsWith("operator_"));
@@ -194,7 +198,7 @@ export const undoOperatorAction = async (d: ExecDeps, actionId: number): Promise
   if (row.kind === "operator_note_dev") {
     const pending = pendingNotes(await store.eventsOfKinds(NOTE_EVENTS, row.runKey), row.runKey);
     if (!pending.some((n) => n.id === actionId)) return fail("already_delivered");
-    const id = store.action(row.runKey, "operator_undo", { ...who, of: actionId });
+    const id = store.action(row.runKey, "operator_undo", { ...by, of: actionId });
     await store.event(row.runKey, "operator_note_revoked", { id: actionId });
     await store.event(row.runKey, "operator_undo", { actionId: id, of: actionId });
     return { ok: true, actionId: id, undoable: false, detail: `undo note_dev ${row.runKey}` };
@@ -223,7 +227,7 @@ export const undoOperatorAction = async (d: ExecDeps, actionId: number): Promise
     applyCriteria(store, row.runKey, issue, specs, {
       comment: `运营 agent 的验收标准修改已撤销，恢复为原文：\n\n${data.undo.original.trim()}`,
       kind: "operator_undo",
-      data: { ...who, of: actionId },
+      data: { ...by, of: actionId },
       hashOf: restored,
     }),
   );

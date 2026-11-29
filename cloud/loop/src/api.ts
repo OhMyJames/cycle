@@ -8,6 +8,8 @@ import {
   LOOP_GRAPH_ACT,
   LOOP_INTENTS_RETRY,
   LOOP_NOTICES_LIST,
+  LOOP_OPERATOR_ACTIONS_LIST,
+  LOOP_OPERATOR_ACTIONS_UNDO,
   LOOP_RUN_CANCEL,
   LOOP_RUN_GET,
   LOOP_STATS_GET,
@@ -28,6 +30,12 @@ import {
   type LoopNotice,
   type LoopNoticeKind,
   LoopNoticesListParamsSchema,
+  type LoopOperatorAction,
+  LoopOperatorActionsListParamsSchema,
+  type LoopOperatorActionsListResult,
+  LoopOperatorActionsUndoParamsSchema,
+  type LoopOperatorActionsUndoResult,
+  LoopOperatorVerbSchema,
   LoopProjectParamsSchema,
   LoopRunCancelParamsSchema,
   type LoopRunCancelResult,
@@ -62,6 +70,8 @@ import {
   UNKNOWN_ELIGIBILITY,
 } from "./eligibility.ts";
 import type { TaskGraph } from "./graph.ts";
+import { undoOperatorAction } from "./operator/execute.ts";
+import { NOTE_EVENTS, pendingNotes } from "./operator/notes.ts";
 import { toIssue } from "./plan-mcp.ts";
 import type { Tracker } from "./ports/tracker.ts";
 import { startedColumnRole } from "./project.ts";
@@ -424,6 +434,8 @@ export class LoopApiHandler {
       LOOP_RUN_CANCEL,
       LOOP_TIMELINE_LIST,
       LOOP_STATS_GET,
+      LOOP_OPERATOR_ACTIONS_LIST,
+      LOOP_OPERATOR_ACTIONS_UNDO,
       LOOP_STATUS,
     ].includes(method);
   }
@@ -489,6 +501,13 @@ export class LoopApiHandler {
         if (!p.success) throw invalid("invalid_params");
         return this.#stats(this.#project(p.data.project));
       }
+      case LOOP_OPERATOR_ACTIONS_LIST: {
+        const p = LoopOperatorActionsListParamsSchema.safeParse(params);
+        if (!p.success) throw invalid("invalid_params");
+        return this.#operatorActions(this.#project(p.data.project), p.data.limit);
+      }
+      case LOOP_OPERATOR_ACTIONS_UNDO:
+        return this.#operatorUndo(params);
       case LOOP_STATUS:
         return this.#status();
       default:
@@ -798,6 +817,65 @@ export class LoopApiHandler {
       };
     }
     return undefined;
+  }
+
+  // ---- operator actions (CYC-567) ----
+
+  /** The operator's actions, newest first, as structured fields only: the reason is trimmed and has no absolute paths. */
+  async #operatorActions(
+    project: ProjectApi,
+    limit: number,
+  ): Promise<LoopOperatorActionsListResult> {
+    const db = sqlite(project.store);
+    if (db === null) return { project: project.projectKey, actions: [] };
+    const rows = db.actions();
+    const undone = new Map<number, string>();
+    for (const a of rows) {
+      const of = (a.data as { of?: unknown } | null)?.of;
+      if (a.kind === "operator_undo" && typeof of === "number" && !undone.has(of))
+        undone.set(of, a.ts);
+    }
+    const actions: LoopOperatorAction[] = [];
+    for (const a of [...rows].reverse()) {
+      const verb = LoopOperatorVerbSchema.safeParse(a.kind.replace(/^operator_/, ""));
+      if (!a.kind.startsWith("operator_") || !verb.success) continue;
+      const data = rec(a.data);
+      const undoneAt = undone.get(a.id) ?? null;
+      let reversible = false;
+      if (undoneAt === null && verb.data === "edit_criteria") reversible = true;
+      else if (undoneAt === null && verb.data === "note_dev")
+        reversible = pendingNotes(await db.eventsOfKinds(NOTE_EVENTS, a.runKey), a.runKey).some(
+          (n) => n.id === a.id,
+        );
+      actions.push({
+        id: a.id,
+        identifier: a.runKey,
+        verb: verb.data,
+        at: a.ts,
+        summary: reasonSummary(data.reason),
+        reversible,
+        undoneAt,
+      });
+      if (actions.length >= limit) break;
+    }
+    return { project: project.projectKey, actions };
+  }
+
+  /** Takes an operator action back on a person's confirmation; the reason of a refusal is a fixed word. */
+  async #operatorUndo(raw: unknown): Promise<LoopOperatorActionsUndoResult> {
+    const p = LoopOperatorActionsUndoParamsSchema.safeParse(raw);
+    if (!p.success) {
+      throw invalid(rec(raw).confirmed === true ? "invalid_params" : "confirmation_required");
+    }
+    const project = this.#project(p.data.project);
+    const db = sqlite(project.store);
+    if (db === null) throw invalid("invalid_params");
+    const done = await undoOperatorAction({ store: db, project, handler: this }, p.data.actionId, {
+      actor: p.data.actor ?? "desktop",
+      actorKind: "desktop",
+    });
+    if (!done.ok) throw invalid(done.why);
+    return { project: project.projectKey, actionId: p.data.actionId, undoActionId: done.actionId };
   }
 
   // ---- stats ----
@@ -1485,6 +1563,16 @@ const planTimelineEntry = (plan: PlanRound): Extract<LoopTimelineEntry, { entryK
   })),
 });
 
+/** The operator's reason as a one-line summary: whitespace folded, absolute paths dropped, at most 200 characters. */
+const reasonSummary = (reason: unknown): string => {
+  if (typeof reason !== "string") return "";
+  const text = reason
+    .replace(/(^|\s)(?:[A-Za-z]:)?[\\/][^\s]*/g, "$1[path]")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text.length > 200 ? `${text.slice(0, 199)}…` : text;
+};
+
 /** The counts a call reports, and nothing of what is in it. */
 const counts = (method: string, result: unknown): string => {
   const r = rec(result);
@@ -1494,6 +1582,7 @@ const counts = (method: string, result: unknown): string => {
     return `ok=${n("ok")} skipped=${n("skipped")} failed=${n("failed")}`;
   }
   if (method === LOOP_INTENTS_RETRY) return `retried=${r.retried}`;
+  if (method === LOOP_OPERATOR_ACTIONS_LIST) return `actions=${list(r.actions).length}`;
   if (method === LOOP_NOTICES_LIST) return `notices=${list(r.notices).length}`;
   if (method === LOOP_TICKET_GET || method === LOOP_GRAPH_ACT) return "ok";
   if (method === LOOP_API_RUNS_LIST) return `runs=${list(r.runs).length}`;

@@ -421,3 +421,93 @@ describe("execution", () => {
     });
   });
 });
+
+describe("loop/operator/actions/list and undo (CYC-567)", () => {
+  type Listed = {
+    id: number;
+    identifier: string;
+    verb: string;
+    summary: string;
+    reversible: boolean;
+    undoneAt: string | null;
+  };
+  const list = async (d: ReturnType<typeof setup>["d"], limit?: number) =>
+    (
+      (await d.handler.call("loop/operator/actions/list", { project: "CYC", limit })) as {
+        actions: Listed[];
+      }
+    ).actions;
+  const undo = (d: ReturnType<typeof setup>["d"], params: Record<string, unknown>) =>
+    d.handler.call("loop/operator/actions/undo", { project: "CYC", ...params });
+  const reason = async (p: Promise<unknown>) =>
+    p.then(
+      () => "ok",
+      (e: { code: number; reason?: string }) => `${e.code}:${e.reason}`,
+    );
+
+  test("lists the operator's actions newest first, redacted, with reversibility", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1"));
+    const note = await executeOperatorAction(
+      d,
+      act("note_dev", "SECRET_NOTE"),
+      "see /Users/x/work/repo now",
+    );
+    const cancel = await executeOperatorAction(d, act("cancel_turn"), "stuck");
+    if (!note.ok || !cancel.ok) throw new Error("setup");
+    const listed = await list(d);
+    expect(listed.map((a) => [a.id, a.verb, a.reversible])).toEqual([
+      [cancel.actionId, "cancel_turn", false],
+      [note.actionId, "note_dev", true],
+    ]);
+    expect(listed[1]?.identifier).toBe("CYC-1");
+    expect(listed[1]?.summary).toBe("see [path] now");
+    expect(JSON.stringify(listed)).not.toContain("SECRET_NOTE");
+    expect(await list(d, 1)).toHaveLength(1);
+  });
+
+  test("undo needs confirmed: true and writes nothing without it", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1"));
+    const r = await executeOperatorAction(d, act("note_dev"), "stuck");
+    if (!r.ok) throw new Error(r.why);
+    expect(await reason(undo(d, { actionId: r.actionId }))).toBe("-32602:confirmation_required");
+    expect(await reason(undo(d, { actionId: r.actionId, confirmed: false }))).toBe(
+      "-32602:confirmation_required",
+    );
+    expect(store.actions().some((a) => a.kind === "operator_undo")).toBe(false);
+  });
+
+  test("undo takes a note back as the desktop, then reports it undone and refuses a second time", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1"));
+    const r = await executeOperatorAction(d, act("note_dev"), "stuck");
+    if (!r.ok) throw new Error(r.why);
+    const done = (await undo(d, { actionId: r.actionId, confirmed: true, actor: "alice" })) as {
+      undoActionId: number;
+    };
+    const row = store.actions().find((a) => a.id === done.undoActionId);
+    expect(row?.kind).toBe("operator_undo");
+    expect(row?.data).toMatchObject({ actor: "alice", actorKind: "desktop", of: r.actionId });
+    const [listed] = await list(d);
+    expect(listed?.reversible).toBe(false);
+    expect(listed?.undoneAt).toBe(row?.ts ?? null);
+    expect(await reason(undo(d, { actionId: r.actionId, confirmed: true }))).toBe(
+      "-32602:already_undone",
+    );
+  });
+
+  test("undo refuses unknown and not undoable actions", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1"));
+    const r = await executeOperatorAction(d, act("cancel_turn"), "stuck");
+    if (!r.ok) throw new Error(r.why);
+    expect(await reason(undo(d, { actionId: r.actionId, confirmed: true }))).toBe(
+      "-32602:not_undoable",
+    );
+    expect(await reason(undo(d, { actionId: 999, confirmed: true }))).toBe("-32602:unknown_action");
+    expect(await reason(d.handler.call("loop/operator/actions/list", { project: "NOPE" }))).toBe(
+      "-32602:unknown_project",
+    );
+  });
+});

@@ -8,6 +8,7 @@ import {
   LoopApiRunsListResultSchema,
   LoopBoardSchema,
   LoopNoticesListResultSchema,
+  LoopOperatorActionsListResultSchema,
   LoopProjectsListResultSchema,
   LoopRunDetailSchema,
   LoopStatsGetResultSchema,
@@ -1180,5 +1181,34 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
       .filter((c) => c.eligibility?.codes.includes("unknown"));
     expect(t.gets.length).toBeLessThanOrEqual(40);
     expect(unknown.length).toBeGreaterThan(0);
+  });
+});
+
+describe("loop/operator/actions", () => {
+  test("list answers in the schema, undo needs confirmed and says why it refuses", async () => {
+    const id = store.action("CYC-71", "operator_cancel_turn", {
+      actor: "operator",
+      actorKind: "operator",
+      reason: "stuck in /Users/x/secret",
+    });
+    const listed = LoopOperatorActionsListResultSchema.parse(
+      (await call("loop/operator/actions/list", { project: "CYC" })).result,
+    );
+    expect(listed.actions.find((a) => a.id === id)).toMatchObject({
+      identifier: "CYC-71",
+      verb: "cancel_turn",
+      reversible: false,
+      undoneAt: null,
+      summary: "stuck in [path]",
+    });
+    expect(JSON.stringify(listed)).not.toContain("/Users");
+    const unconfirmed = await call("loop/operator/actions/undo", { project: "CYC", actionId: id });
+    expect(unconfirmed.error?.data?.reason).toBe("confirmation_required");
+    const refused = await call("loop/operator/actions/undo", {
+      project: "CYC",
+      actionId: id,
+      confirmed: true,
+    });
+    expect(refused.error?.data?.reason).toBe("not_undoable");
   });
 });
