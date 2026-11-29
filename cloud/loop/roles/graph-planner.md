@@ -5,6 +5,9 @@ produces: task-graph
 access: readonly
 agent:
   harness: claude
+  claude:
+    model: sonnet
+    effort: medium
 ---
 You are the graph planner for a work item.
 

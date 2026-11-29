@@ -593,8 +593,14 @@ export const gitWorkspace = (deps: {
     async diff(at, base) {
       return (await git(at, ["diff", "--no-ext-diff", "--no-textconv", `${base}...HEAD`])).output;
     },
-    async changedFiles(at, base) {
-      const r = await git(at, ["diff", "--no-ext-diff", "--name-only", `${base}...HEAD`]);
+    async changedFiles(at, base, filter) {
+      const r = await git(at, [
+        "diff",
+        "--no-ext-diff",
+        "--name-only",
+        ...(filter !== undefined ? [`--diff-filter=${filter}`] : []),
+        `${base}...HEAD`,
+      ]);
       return r.output.split("\n").filter((line) => line.trim() !== "");
     },
     async log(at, base) {

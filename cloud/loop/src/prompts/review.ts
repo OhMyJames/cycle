@@ -1,6 +1,7 @@
 // What the PR review session is told.
 
 import type { Criterion } from "../criteria.ts";
+import { formatUnexpectedFilesNotice } from "../hygiene.ts";
 import type { Issue } from "../types.ts";
 import { criteriaTable, diffBlock, MAX_DIFF } from "./common.ts";
 
@@ -56,7 +57,13 @@ const defuse = (text: string) => text.replace(/<(\/?)\s*untrusted/gi, "<$1 untru
 
 /** What the review is about: a work item of the loop, or a pull request a person opened. */
 export type ReviewContext =
-  | { kind: "ticket"; issue: Issue; criteria: Criterion[]; resolvedFiles: readonly string[] }
+  | {
+      kind: "ticket";
+      issue: Issue;
+      criteria: Criterion[];
+      resolvedFiles: readonly string[];
+      unexpectedFiles?: readonly string[];
+    }
   | { kind: "pr"; title: string; body: string };
 
 /** The review prompt for either kind. A person's title and description are fenced as untrusted text. */
@@ -78,6 +85,7 @@ export const reviewContextBrief = (
         ciChecks,
         retryNote,
         context.resolvedFiles,
+        context.unexpectedFiles,
       )
     : render({
         instructions,
@@ -105,6 +113,7 @@ export const reviewBrief = (
   ciChecks: readonly string[],
   retryNote?: string,
   resolvedFiles: readonly string[] = [],
+  unexpectedFiles: readonly string[] = [],
 ): string =>
   render({
     instructions,
@@ -113,7 +122,7 @@ export const reviewBrief = (
     work: `The work item:\n---\n${issue.description}\n---`,
     decisions: TICKET_DECISIONS,
     ciChecks,
-    extra: `${resolvedFiles.length > 0 ? `\nThe base branch was merged into this branch and the loop's Dev resolved conflicts in: ${resolvedFiles.join(", ")}. The merge commit is not a change of the work item: read how each of those files was resolved (both sides kept where they should be, nothing of the base or of the work item lost) and judge the merged result.\n` : ""}\nThe criteria, each run by the loop, with its result:\n${criteriaTable(criteria, true)}\n`,
+    extra: `${resolvedFiles.length > 0 ? `\nThe base branch was merged into this branch and the loop's Dev resolved conflicts in: ${resolvedFiles.join(", ")}. The merge commit is not a change of the work item: read how each of those files was resolved (both sides kept where they should be, nothing of the base or of the work item lost) and judge the merged result.\n` : ""}${unexpectedFiles.length > 0 ? `\n${formatUnexpectedFilesNotice(unexpectedFiles).trimEnd()}\n` : ""}\nThe criteria, each run by the loop, with its result:\n${criteriaTable(criteria, true)}\n`,
     diff,
     retryNote,
   });

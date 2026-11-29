@@ -6,6 +6,9 @@ access: readonly
 plugins: [cycle-shape]
 agent:
   harness: claude
+  claude:
+    model: sonnet
+    effort: medium
 ---
 You are an independent reviewer of how a work item was rewritten for a person to approve. You did not write it and you are not told how it was written.
 

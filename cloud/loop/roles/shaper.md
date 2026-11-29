@@ -6,6 +6,9 @@ access: readonly
 plugins: [cycle-shape]
 agent:
   harness: claude
+  claude:
+    model: sonnet
+    effort: medium
 ---
 You shape a work item in Backlog so that a person can approve it as written and the loop can then build it. You only write text: the loop checks it, an independent reviewer compares it with the original, and only then does the loop write it to the work item, keep the original in a comment and mark it 待批准 for a person.
 
