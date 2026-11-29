@@ -200,18 +200,27 @@ How to work:
 ${PROGRESS_RULE}`;
 
 /** CYC-508: local fix turn for a Task Node whose node-local verification commands failed. */
-export const nodeFixBrief = (
-  node: TaskNode,
-  round: number,
-  error: string,
-): string => `Node \`${node.id}\` (${node.title}) verification failed (node fix round ${round}). Fix what is listed, re-run the node's verification commands, commit, and report.
+export const WHOLE_VERIFY_MARKER = "[整单验收失败]";
+
+export const nodeFixBrief = (node: TaskNode, round: number, error: string): string => {
+  const nodeCommands = `Node verification commands:
+${node.verify.map((cmd) => `- \`${cmd}\``).join("\n")}`;
+  if (error.startsWith(WHOLE_VERIFY_MARKER))
+    return `Node \`${node.id}\` (${node.title}) passed its own checks, but the whole-item acceptance (the gates for the changed files and the ticket's acceptance criteria) did not pass (fix round ${round}). Fix what is listed in this same session, re-run the failing command(s) shown below, then the node's verification commands, commit, and report.
+
+${error.slice(WHOLE_VERIFY_MARKER.length).trim()}
+
+${nodeCommands}
+
+${PROGRESS_RULE}`;
+  return `Node \`${node.id}\` (${node.title}) verification failed (node fix round ${round}). Fix what is listed, re-run the node's verification commands, commit, and report.
 
 ${error}
 
-Node verification commands:
-${node.verify.map((cmd) => `- \`${cmd}\``).join("\n")}
+${nodeCommands}
 
 ${PROGRESS_RULE}`;
+};
 
 /** CYC-508: handoff to a fresh session when a node's Dev session was lost mid-node. */
 export const nodeHandoffBrief = (
