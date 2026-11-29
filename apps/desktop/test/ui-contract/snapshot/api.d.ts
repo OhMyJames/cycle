@@ -757,7 +757,7 @@ export type AppEvent = {
 } | {
     type: "open-loop-ticket";
     projectKey: string;
-    identifier: string;
+    identifier?: string;
 } | {
     type: "loop-runs";
     runs: LoopRunsAnswer;

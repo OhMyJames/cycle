@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import type { LoopNotice, LoopNoticesAnswer } from "@cycle/ui/api";
-import { type Alertable, newAlerts, noticePoller, showAlert } from "../src/main/loop-alerts.ts";
+import {
+  type Alertable,
+  dismissAlert,
+  heldAlerts,
+  newAlerts,
+  noticePoller,
+  showAlert,
+} from "../src/main/loop-alerts.ts";
 
 const noop = () => {};
 const notice = (kind: LoopNotice["kind"], identifier: string): LoopNotice => ({
@@ -22,7 +29,8 @@ describe("system notifications", () => {
     const stuck = notice("stuck", "CYC-4") as Alertable;
     const intentStuck = notice("intent_stuck", "CYC-5") as Alertable;
     const intentStuckDup = { ...intentStuck, id: "CYC:intent_stuck:2" } as Alertable;
-    const supervisor = notice("supervisor", "CYC-6");
+    const supervisor = notice("supervisor", "CYC-6") as Alertable;
+    const operator = notice("operator", "CYC-7");
     expect(
       newAlerts(before, [
         blocked("CYC-1"),
@@ -32,13 +40,14 @@ describe("system notifications", () => {
         intentStuck,
         intentStuckDup,
         supervisor,
+        operator,
       ]),
-    ).toEqual([blocked("CYC-2"), review("CYC-3"), stuck, intentStuck]);
+    ).toEqual([blocked("CYC-2"), review("CYC-3"), stuck, intentStuck, supervisor]);
   });
 
-  test("a Notice with no ticket is not told, whatever its kind", () => {
+  test("only a supervisor Notice may have no ticket", () => {
     const none = { ...notice("supervisor", "x"), identifier: null } as LoopNotice;
-    expect(newAlerts(new Set(), [none, { ...none, kind: "stuck" }])).toEqual([]);
+    expect(newAlerts(new Set(), [none, { ...none, kind: "stuck" }])).toEqual([none as Alertable]);
   });
 
   test("a session waiting on a permission is never told here", () => {
@@ -101,7 +110,7 @@ describe("the notification itself", () => {
       },
       activate: noop,
       say: (k) => `say ${k}`,
-      open: (_p, id) => opened.push(id),
+      open: (_p, id) => opened.push(id ?? ""),
       track: (k) => tracked.push(k),
     });
     return { alert, shown, opened, tracked, click: () => click() };
@@ -111,7 +120,7 @@ describe("the notification itself", () => {
   test("shown while the window is not in front; pressing it opens the ticket; only the kind is reported", () => {
     const m = make(false);
     m.alert("CYC", blockedOne);
-    expect(m.shown).toEqual([{ title: "CYC-1", body: "say blocked" }]);
+    expect(m.shown).toEqual([{ title: "CYC · CYC-1", body: "say blocked" }]);
     m.click();
     expect(m.opened).toEqual(["CYC-1"]);
     expect(m.tracked).toEqual(["blocked"]);
@@ -140,7 +149,7 @@ describe("overlapping ticks", () => {
         if (calls === 2) await new Promise<void>((r) => (release = r));
         return answer;
       },
-      alert: (_k, n) => told.push(n.identifier),
+      alert: (_k, n) => told.push(n.identifier ?? ""),
     });
     await poller.tick();
     answer = {
@@ -156,31 +165,23 @@ describe("overlapping ticks", () => {
 });
 
 describe("a Notice that was not shown", () => {
-  test("is offered again until it is shown, then not again", async () => {
-    let shown = false;
+  test("is not offered again: the person saw it on the page", async () => {
     let answer: LoopNoticesAnswer = { kind: "ok", notices: [] };
-    const told: string[] = [];
+    let offers = 0;
     const poller = noticePoller({
       projects: async () => [
         { name: "C", projectKey: "CYC", repo: { displayName: "o/r", forge: "github" } },
       ],
       read: async () => answer,
-      alert: (_k, n) => {
-        if (!shown) return false; // the window is in front
-        told.push(n.identifier);
-        return true;
+      alert: () => {
+        offers += 1;
+        return false; // the window is in front
       },
     });
     await poller.tick();
-    answer = {
-      kind: "ok",
-      notices: [notice("blocked", "CYC-1")],
-    };
-    await poller.tick();
-    shown = true;
-    await poller.tick();
-    await poller.tick();
-    expect(told).toEqual(["CYC-1"]);
+    answer = { kind: "ok", notices: [notice("blocked", "CYC-1")] };
+    for (let i = 0; i < 4; i++) await poller.tick();
+    expect(offers).toBe(1);
   });
 });
 
@@ -195,7 +196,7 @@ describe("a Project that is no longer listed", () => {
           ? [{ name: "C", projectKey: "CYC", repo: { displayName: "o/r", forge: "github" } }]
           : [],
       read: async () => answer,
-      alert: (_k, n) => told.push(n.identifier),
+      alert: (_k, n) => told.push(n.identifier ?? ""),
     });
     await poller.tick();
     listed = false;
@@ -227,7 +228,7 @@ describe("round 3 rules", () => {
         return [project];
       },
       read: async () => answer,
-      alert: (_k, n) => told.push(n.identifier),
+      alert: (_k, n) => told.push(n.identifier ?? ""),
     });
     await poller.tick();
     up = false;
@@ -241,23 +242,80 @@ describe("round 3 rules", () => {
     expect(told).toEqual(["CYC-1"]);
   });
 
-  test("a Notice withheld while the window is in front is offered twice at most", async () => {
-    let offers = 0;
+  test("a Notice that goes away is dismissed, once", async () => {
     let answer: LoopNoticesAnswer = { kind: "ok", notices: [] };
+    const gone: string[] = [];
     const poller = noticePoller({
       projects: async () => [project],
       read: async () => answer,
-      alert: () => {
-        offers += 1;
-        return false;
-      },
+      alert: noop,
+      dismiss: (p, n) => gone.push(`${p}/${n.kind}:${n.identifier}`),
     });
     await poller.tick();
-    answer = {
-      kind: "ok",
-      notices: [notice("blocked", "CYC-1")],
+    answer = { kind: "ok", notices: [notice("blocked", "CYC-1"), notice("review", "CYC-2")] };
+    await poller.tick();
+    answer = { kind: "ok", notices: [notice("review", "CYC-2")] };
+    await poller.tick();
+    await poller.tick();
+    expect(gone).toEqual(["CYC/blocked:CYC-1"]);
+  });
+});
+
+describe("titles, switch and withdrawal", () => {
+  const make = (enabled = true) => {
+    const shown: { title: string; body: string }[] = [];
+    const opened: (string | null)[] = [];
+    const closed: number[] = [];
+    let n = 0;
+    const win = {
+      isFocused: () => false,
+      isDestroyed: () => false,
+      isMinimized: () => false,
+      restore: noop,
+      show: noop,
+      focus: noop,
     };
-    for (let i = 0; i < 5; i++) await poller.tick();
-    expect(offers).toBe(2);
+    let click = () => {};
+    const alert = showAlert({
+      window: () => win,
+      supported: () => true,
+      create: (o) => {
+        shown.push(o);
+        const id = n++;
+        return {
+          show: noop,
+          close: () => closed.push(id),
+          on: (e, l) => {
+            if (e === "click") click = l;
+          },
+        };
+      },
+      activate: noop,
+      say: (k) => `say ${k}`,
+      open: (_p, id) => opened.push(id),
+      track: noop,
+      enabled: () => enabled,
+    });
+    return { alert, shown, opened, closed, click: () => click() };
+  };
+
+  test("the title has the Project key; a supervisor note with no ticket says Loop and opens the Project", () => {
+    const m = make();
+    m.alert("CYC", notice("blocked", "CYC-558") as Alertable);
+    const sup = { ...notice("supervisor", "x"), identifier: null } as Alertable;
+    m.alert("CYC", sup);
+    expect(m.shown.map((o) => o.title)).toEqual(["CYC · CYC-558", "CYC · Loop"]);
+    m.click();
+    expect(m.opened).toEqual([null]);
+    dismissAlert("CYC", sup);
+    dismissAlert("CYC", notice("blocked", "CYC-558"));
+    expect(m.closed).toEqual([0]); // the pressed one was already let go of
+    expect(heldAlerts()).toBe(0);
+  });
+
+  test("nothing is shown while Loop notifications are off", () => {
+    const m = make(false);
+    m.alert("CYC", notice("blocked", "CYC-1") as Alertable);
+    expect(m.shown).toEqual([]);
   });
 });

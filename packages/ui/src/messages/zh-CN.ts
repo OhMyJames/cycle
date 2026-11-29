@@ -883,6 +883,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.alert.blocked": "有工单卡住了，需要你处理。",
   "loop.alert.review": "有评审升级给你了。",
   "loop.alert.stuck": "有运行中的工单长时间没有进展。",
+  "loop.alert.supervisor": "监督者有提醒给你。",
   "loop.alert.intent_stuck": "Loop 写回 itsaplan 卡住了，需要重试。",
   // 连接器：daemon 替所有 agent 保管的 MCP 服务器
   "connectors.open": "连接器",

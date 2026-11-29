@@ -979,6 +979,7 @@ export const enUS = {
   "loop.alert.blocked": "A ticket is blocked and needs you.",
   "loop.alert.review": "A review was escalated to you.",
   "loop.alert.stuck": "A running ticket has had no progress for a while.",
+  "loop.alert.supervisor": "The supervisor has a note for you.",
   "loop.alert.intent_stuck": "A Loop write to itsaplan is stuck and needs retry.",
   // Connectors: MCP servers the daemon keeps for every agent (docs/protocol.md §14)
   "connectors.open": "Connectors",

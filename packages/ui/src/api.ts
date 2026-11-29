@@ -919,8 +919,8 @@ export type AppEvent =
     }
   /** A notification was pressed: show this session. */
   | { type: "focus-session"; locationId: string; sessionId: string }
-  /** A Loop notification was pressed: show this ticket on the Loop page. */
-  | { type: "open-loop-ticket"; projectKey: string; identifier: string }
+  /** A Loop notification was pressed: show this ticket on the Loop page (no `identifier`: only the Project). */
+  | { type: "open-loop-ticket"; projectKey: string; identifier?: string }
   /** Loop's run state changed (the main process follows its event stream): the whole answer, replacing the last. */
   | { type: "loop-runs"; runs: LoopRunsAnswer }
   /** Loop's event stream saw new events in these Projects: refresh open boards, notices and run details. */

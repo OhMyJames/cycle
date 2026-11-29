@@ -62,7 +62,7 @@ export type LoopState = {
   /** Per-Project counter incremented whenever Loop's event stream reports new activity, so open drawers can refresh. */
   activity: Record<string, number>;
   /** A pressed system notification asks for this ticket's page; `n` counts the asks, so the same ticket can be asked twice. */
-  request?: { projectKey: string; identifier: string; n: number };
+  request?: { projectKey: string; identifier?: string | undefined; n: number };
 };
 
 /** The most tickets the Loop server takes in one request. */
@@ -397,7 +397,7 @@ export class LoopSlice {
       return { loop: rest };
     });
 
-  requestTicket = (projectKey: string, identifier: string): void =>
+  requestTicket = (projectKey: string, identifier?: string): void =>
     this.#kit.set((s) => ({
       loop: {
         ...s.loop,
