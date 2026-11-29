@@ -4,6 +4,7 @@ import {
   type SystemPrompt,
 } from "@agentclientprotocol/sdk/experimental/v2";
 import type { McpServerConfig, Options } from "@anthropic-ai/claude-agent-sdk";
+import { sessionPluginLoadsOf } from "@cycle/protocol";
 import { trustOf } from "./trust.ts";
 
 /** What a session is started with beyond its directory (ACP `session/new` and `session/resume`). */
@@ -11,12 +12,15 @@ export type SessionSetup = {
   additionalDirectories: string[];
   mcpServers: Record<string, McpServerConfig>;
   systemPrompt: Options["systemPrompt"];
+  /** The session plugins it loads (`_meta["cycle/plugins"]`): folders in Claude's plugin layout, for this session only. */
+  plugins: string[];
   /** Whether the folder may run its own configuration's commands; absent when nobody has decided. */
   trusted?: boolean;
 };
 
 export const NO_SETUP: SessionSetup = {
   additionalDirectories: [],
+  plugins: [],
   mcpServers: {},
   systemPrompt: undefined,
 };
@@ -93,8 +97,17 @@ export const setupOf = (params: {
   for (const directory of directories) {
     if (!absolute(directory)) invalid("A directory must be an absolute path", { directory });
   }
+  let plugins: string[];
+  try {
+    plugins = sessionPluginLoadsOf(params._meta).map((plugin) => plugin.dir);
+  } catch (error) {
+    return invalid(error instanceof Error ? error.message : String(error), {});
+  }
+  for (const dir of plugins)
+    if (!absolute(dir)) invalid("A plugin must be an absolute path", { dir });
   return {
     additionalDirectories: directories,
+    plugins,
     mcpServers: mcpServersOf(params.mcpServers),
     systemPrompt: systemPromptOf(params.systemPrompt),
     ...(trusted !== undefined ? { trusted } : {}),

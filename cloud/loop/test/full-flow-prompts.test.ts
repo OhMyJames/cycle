@@ -5,8 +5,12 @@ import { readFullFlowTexts } from "../src/full-flow.ts";
 import type { TaskNode } from "../src/graph.ts";
 import { nodeFixBrief, WHOLE_VERIFY_MARKER } from "../src/prompts/dev.ts";
 import { devBrief, fixBrief, handoffBrief, qaBrief } from "../src/prompts/index.ts";
+import { loadRoles } from "../src/roles.ts";
 import { fourDocs, fullFlowIssue, setupFullFlow } from "./full-flow-helpers.ts";
 import { done, issue, PASS, REVIEW_MERGE } from "./helpers.ts";
+
+/** The shipped Role Profiles: briefs are checked with the instructions they really start with. */
+const ROLE = loadRoles();
 
 const happy = { dev: [done()], qa: [done(PASS)], review: [done(REVIEW_MERGE)] };
 const texts = { spec: "SPEC-BODY", design: "DESIGN-BODY line 1\nline 2", plan: "PLAN-BODY step 1" };
@@ -37,9 +41,9 @@ test("a 大档 QA prompt has the Spec, Design and Plan and asks for departures f
 });
 
 test("without documents the prompts are those of a small work item", () => {
-  expect(devBrief(issue(), [])).not.toContain("Plan");
-  expect(qaBrief(issue(), [], "d", "c")).not.toContain("完整流程");
-  expect(devBrief(issue(), [], texts)).toContain("PLAN-BODY");
+  expect(devBrief(ROLE.dev.instructions, issue(), [])).not.toContain("Plan");
+  expect(qaBrief(ROLE.qa.instructions, issue(), [], "d", "c")).not.toContain("完整流程");
+  expect(devBrief(ROLE.dev.instructions, issue(), [], texts)).toContain("PLAN-BODY");
 });
 
 test("the QA prompt does not promise the developer's notes, which QA is not given", async () => {
@@ -49,14 +53,17 @@ test("the QA prompt does not promise the developer's notes, which QA is not give
 });
 
 test("a handoff prompt carries the documents and the rule; fix and continue prompts do not", () => {
-  const handoff = handoffBrief(issue(), [], "did x", "", null, texts);
+  const handoff = handoffBrief(ROLE.dev.instructions, issue(), [], "did x", "", null, texts);
   expect(handoff).toContain("PLAN-BODY");
   expect(handoff).toContain("depart from the Plan");
   expect(fixBrief(1, "findings")).not.toContain("PLAN-BODY");
 });
 
 test("a document with a code fence inside is fenced by a longer one", () => {
-  const brief = devBrief(issue(), [], { design: "```ts\nx\n```", plan: "p" });
+  const brief = devBrief(ROLE.dev.instructions, issue(), [], {
+    design: "```ts\nx\n```",
+    plan: "p",
+  });
   expect(brief).toContain("````markdown");
 });
 

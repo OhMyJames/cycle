@@ -445,3 +445,70 @@ test("graph_planner is read-only: worktree reads are allowed, writes and mutatin
   expect(decide(request({ kind: "fetch" }), ctx).decision).toBe("deny");
   expect(decide(read("/etc/passwd"), ctx).decision).toBe("deny");
 });
+
+test("a role may load a skill of its own session plugins, and no other skill or tool rides on that", () => {
+  const skill = (name: unknown, tool = "Skill") =>
+    request({ name: tool, kind: "other", rawInput: { skill: name } });
+  const shapeQa = { role: "shape_qa" as const, worktree: W, plugins: ["cycle-shape"] };
+  expect(decide(skill("cycle-shape:shape"), shapeQa)).toEqual({
+    decision: "allow",
+    reason: "a skill of the role's session plugins",
+  });
+  // Another plugin's skill, a project's skill, a malformed name, another tool with the same input: the role's rules.
+  for (const other of [
+    skill("cycle-research:research"),
+    skill("deploy"),
+    skill("cycle-shape:"),
+    skill("cycle-shape:shape extra"),
+    skill(["cycle-shape:shape"]),
+    skill("cycle-shape:shape", "Bash"),
+  ])
+    expect(decide(other, shapeQa).decision).toBe("deny");
+  // A role without plugins is as before: QA refuses, dev asks a person.
+  expect(d(skill("cycle-shape:shape"), qa)).toBe("deny");
+  expect(d(skill("cycle-shape:shape"), dev)).toBe("ask");
+  expect(decide(skill("cycle-shape:shape"), { ...dev, plugins: ["cycle-shape"] }).decision).toBe(
+    "allow",
+  );
+});
+
+test("Codex and agy read a skill of the role's own plugins as a file: that read is allowed, and nothing beside it", () => {
+  const codex =
+    "/data/codex-home/plugins/cache/cycle-session/cycle-shape/0.1.0/skills/shape/SKILL.md";
+  const agy = "/data/agy-home/cycle-session-skills/123-ab/.agents/skills/shape/SKILL.md";
+  const shapeQa = { role: "shape_qa" as const, worktree: W, plugins: ["cycle-shape"] };
+  const qaWith = { ...qa, plugins: ["cycle-shape"] };
+  for (const ctx of [shapeQa, qaWith]) {
+    expect(decide(read(codex), ctx).decision).toBe("allow");
+    expect(decide(read(agy), ctx).decision).toBe("allow");
+    expect(decide(run(`cat ${codex}`), ctx).decision).toBe("allow");
+    expect(decide(run(`head -50 ${agy}`), ctx).decision).toBe("allow");
+  }
+  for (const path of [
+    // Another plugin's, a climb out, the cache beside the skills, a secret named like one.
+    "/data/codex-home/plugins/cache/cycle-session/cycle-research/0.1.0/skills/research/SKILL.md",
+    "/data/codex-home/plugins/cache/cycle-session/cycle-shape/0.1.0/skills/shape/../../../../../../auth.json",
+    "/data/codex-home/plugins/cache/cycle-session/cycle-shape/0.1.0/.claude-plugin/plugin.json",
+    "/data/agy-home/cycle-session-skills/1/.agents/skills/x/.env",
+    "/data/codex-home/auth.json",
+  ]) {
+    expect(decide(read(path), shapeQa).decision).toBe("deny");
+    expect(decide(run(`cat ${path}`), shapeQa).decision).toBe("deny");
+  }
+  // A role without plugins reads none of them.
+  expect(decide(read(codex), { role: "shape_qa", worktree: W }).decision).toBe("deny");
+  expect(d(read(agy), qa)).toBe("deny");
+});
+
+test("only Claude's own Skill tool is taken for a skill load: the kind it has, and no input beside skill and args", () => {
+  const shapeQa = { role: "shape_qa" as const, worktree: W, plugins: ["cycle-shape"] };
+  const call = (toolCall: Record<string, unknown>) =>
+    decide(request({ name: "Skill", ...toolCall }), shapeQa).decision;
+  expect(call({ kind: "other", rawInput: { skill: "cycle-shape:shape", args: "x" } })).toBe(
+    "allow",
+  );
+  expect(call({ kind: "read", rawInput: { skill: "cycle-shape:shape" } })).toBe("deny");
+  expect(
+    call({ kind: "other", rawInput: { skill: "cycle-shape:shape", path: "/etc/passwd" } }),
+  ).toBe("deny");
+});

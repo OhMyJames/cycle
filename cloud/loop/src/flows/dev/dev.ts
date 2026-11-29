@@ -11,6 +11,7 @@ import {
   parseProgress,
   parseQuestion,
 } from "../../prompts/index.ts";
+import { sessionAgent } from "../../roles.ts";
 import { type Issue, SessionLost, type TurnResult } from "../../types.ts";
 import { conflictScene, judgeConflict, theirCommits } from "./conflict.ts";
 import { type DevRun, type FlowHost, type Save, where } from "./context.ts";
@@ -68,7 +69,12 @@ export async function dev(
         ? fixBrief(run.round, run.findings)
         : progress !== "" || byPerson
           ? continueBrief(issue, byPerson)
-          : devBrief(issue, book.items, await docTexts(h, run, issue, ["Design", "Plan"]))));
+          : devBrief(
+              config.roles.dev.instructions,
+              issue,
+              book.items,
+              await docTexts(h, run, issue, ["Design", "Plan"]),
+            )));
 
   let sessionId = h.need(run.devSessionId ?? undefined);
   let result: TurnResult;
@@ -85,9 +91,7 @@ export async function dev(
     const created = await h.d.sessions.create({
       role: "dev",
       run: run.key,
-      agent: config.devAgent,
-      ...(config.devModel ? { model: config.devModel } : {}),
-      ...(config.devEffort ? { effort: config.devEffort } : {}),
+      ...sessionAgent(config, "dev"),
       title: `[${run.key}] Dev`,
       // The same name again is the worktree that is there: the daemon reuses it, and files the session under it.
       cwd: config.repoRoot,
@@ -103,15 +107,18 @@ export async function dev(
       run.key,
       sessionId,
       notice +
-        (conflictPrompt ??
-          handoffBrief(
-            issue,
-            book.items,
-            progress,
-            gitLog,
-            run.findings,
-            await docTexts(h, run, issue, ["Design", "Plan"]),
-          )),
+        // A new session: it is told the dev profile's instructions first, a conflict turn too.
+        (conflictPrompt !== undefined
+          ? `${config.roles.dev.instructions}\n\n${conflictPrompt}`
+          : handoffBrief(
+              config.roles.dev.instructions,
+              issue,
+              book.items,
+              progress,
+              gitLog,
+              run.findings,
+              await docTexts(h, run, issue, ["Design", "Plan"]),
+            )),
       { role: "dev", worktree, timeoutMs: config.turnTimeoutMs },
     );
   }

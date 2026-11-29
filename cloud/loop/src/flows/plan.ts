@@ -57,6 +57,7 @@ import {
   triageFixBrief,
   type Verdict,
 } from "../prompts/index.ts";
+import { sessionAgent } from "../roles.ts";
 import { findSecrets } from "../secrets.ts";
 import { type PlanRound, planRoundId, type Shaped, type ShapeItem } from "../store.ts";
 import {
@@ -499,7 +500,7 @@ export class PlanFlow {
           issue.key,
           `# ${issue.key} ${issue.title}\n\n${issue.description}\n`,
         );
-      const brief = triageBrief({
+      const brief = triageBrief(this.#d.config.roles.triage.instructions, {
         candidates: await this.#summaries(issues, backlog),
         board: await this.#board(issues, backlog),
         bodiesDir: store.planBodiesDir(ctx.round.id),
@@ -832,16 +833,10 @@ export class PlanFlow {
     run: string,
   ): Promise<string> {
     const { config } = this.#d;
-    const qa = role === "shape_qa";
-    const agent = qa ? config.qaAgent : config.devAgent;
-    const model = qa ? config.qaModel : config.devModel;
-    const effort = qa ? config.qaEffort : config.devEffort;
     const created = await this.#d.sessions.create({
       role,
       run,
-      agent,
-      ...(model ? { model } : {}),
-      ...(effort ? { effort } : {}),
+      ...sessionAgent(config, role),
       title,
       // The round's own worktree, by name: the daemon finds it there (it makes none, and no branch) and files the
       // session under the project, as it does a dev session. A `cwd` inside it would make it a workspace of its own.
@@ -979,7 +974,7 @@ export class PlanFlow {
             .filter((i) => i.parentId === issue.parentId && i.id !== issue.id)
             .map((i) => `sibling ${i.key} ${i.title}`);
     const format = this.#format(issue);
-    const brief = shapeBrief(issue, {
+    const brief = shapeBrief(this.#d.config.roles.shape.instructions, issue, {
       format,
       comments: await tracker.listComments(issue),
       parent:
@@ -1045,7 +1040,7 @@ export class PlanFlow {
     await this.#prepare(ctx, worktree);
     const issue = await tracker.get(item.number);
     this.#phase(item, issue, "planQa");
-    const prompt = shapeQaBrief(issue, {
+    const prompt = shapeQaBrief(this.#d.config.roles.shape_qa.instructions, issue, {
       comments: await tracker.listComments(issue),
       output: unshaped(this.#host.need(item.output ?? undefined)),
       rules: this.#host.need(ctx.rules),

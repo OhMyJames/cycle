@@ -15,6 +15,7 @@ import {
   META,
   type SessionEnvironment,
   SessionOriginSchema,
+  SessionPluginsSchema,
   secretKey,
   sessionArchive,
   sessionDismissBackground,
@@ -154,6 +155,29 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
         throw new RpcError(INVALID_PARAMS, "The session origin is not one this daemon can read");
       origin = parsedOrigin.data;
     }
+    // The session plugins (docs/protocol.md §6 "会话插件"): each one shipped here and an agent that loads them, or no
+    // session. For an agent that loads them only once installed, they are made installed now.
+    let plugins: string[] | undefined;
+    if (meta[META.plugins] !== undefined && meta[META.plugins] !== null) {
+      const asked = SessionPluginsSchema.safeParse(meta[META.plugins]);
+      if (!asked.success)
+        throw new RpcError(INVALID_PARAMS, "The session plugins are not ones this daemon can read");
+      if (definition.sessionPlugins !== true)
+        throw new RpcError(INVALID_PARAMS, `The agent ${agentId} cannot load session plugins`, {
+          reason: "unsupported",
+        });
+      core.plugins.sessionPlugins(asked.data);
+      await core.plugins.prepareSession(agentId).catch((error: unknown) => {
+        throw new RpcError(
+          CycleErrorCode.AgentUnavailable,
+          "The session plugins could not be made ready",
+          {
+            detail: error instanceof Error ? error.message : String(error),
+          },
+        );
+      });
+      plugins = asked.data;
+    }
     // The session's environment (docs/protocol.md §6 "环境"): checked here, before anything is made.
     let environment: SessionEnvironment | undefined;
     if (meta[META.environment] !== undefined) {
@@ -250,6 +274,7 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
       agentSessionId: id,
       cwd: params.cwd,
       ...(origin !== undefined ? { origin } : {}),
+      ...(plugins !== undefined ? { plugins } : {}),
       ...(worktree !== undefined ? { worktree } : {}),
       createdAt: new Date().toISOString(),
       // Not in the list until the person's first message is on record (docs/protocol.md §6).

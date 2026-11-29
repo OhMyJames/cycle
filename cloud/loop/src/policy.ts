@@ -24,7 +24,7 @@ export type Role =
   | "operator";
 export type Decision = { decision: "allow" | "deny" | "ask"; reason: string };
 
-type ToolCall = { kind?: unknown; rawInput?: unknown; locations?: unknown };
+type ToolCall = { name?: unknown; kind?: unknown; rawInput?: unknown; locations?: unknown };
 
 const toolCallOf = (request: Record<string, unknown>): ToolCall | undefined => {
   const subject = request.subject as { toolCall?: unknown } | undefined;
@@ -57,6 +57,24 @@ const pathsOf = (call: ToolCall, worktree: string): string[] => {
 
 const inside = (worktree: string, path: string): boolean =>
   path === worktree || path.startsWith(`${worktree}/`);
+
+/**
+ * Where an agent keeps the files of a session plugin's skills (docs/protocol.md §6 "会话插件"): Codex in its plugin
+ * cache (`…/plugins/cache/cycle-session/<plugin>/<version>/skills/…`), agy in the copy its adapter made for the session
+ * (`…/cycle-session-skills/<folder>/.agents/skills/…`, only the session's own plugins). Codex and agy read a skill as a
+ * file; the role may read the skills of its own plugins, nothing else there.
+ */
+const CODEX_PLUGIN_FILE =
+  /\/plugins\/cache\/cycle-session\/([a-z][a-z0-9-]*)\/[^/]+\/skills\/[^/]+(\/|$)/;
+const AGY_PLUGIN_FILE = /\/cycle-session-skills\/[^/]+\/\.agents\/skills\/[^/]+(\/|$)/;
+
+const pluginFile = (path: string, plugins: readonly string[] | undefined): boolean => {
+  if (plugins === undefined || plugins.length === 0 || !path.startsWith("/")) return false;
+  if (path.split("/").includes("..") || secretIn(path)) return false;
+  const codex = CODEX_PLUGIN_FILE.exec(path);
+  if (codex !== null) return plugins.includes(codex[1] as string);
+  return AGY_PLUGIN_FILE.test(path);
+};
 
 const touchesGit = (worktree: string, path: string): boolean =>
   posix
@@ -281,9 +299,9 @@ const reaches = (word: string, worktree: string): boolean => {
  * A word that names a place must stay in the worktree; so must the value of `--opt=value`. Brace expansion is refused:
  * it can put a path behind a word that starts with `{`.
  */
-const wanders = (word: string, worktree: string): boolean => {
+const wanders = (word: string, worktree: string, plugins?: readonly string[]): boolean => {
   if (/[{}]/.test(word) || DANGEROUS_FLAG.test(word)) return true;
-  return word.split("=").some((part) => reaches(part, worktree));
+  return word.split("=").some((part) => reaches(part, worktree) && !pluginFile(part, plugins));
 };
 
 const commandOf = (call: ToolCall): string | undefined => {
@@ -316,8 +334,14 @@ const secretIn = (path: string): boolean => {
 };
 
 /** An absolute path inside the worktree or a read root, with no part of it on the secret list. */
-const readable = (path: string, worktree: string, readRoots: string[]): boolean =>
-  [worktree, ...readRoots].some((root) => inside(root, path)) && !secretIn(path);
+const readable = (
+  path: string,
+  worktree: string,
+  readRoots: string[],
+  plugins?: readonly string[],
+): boolean =>
+  ([worktree, ...readRoots].some((root) => inside(root, path)) && !secretIn(path)) ||
+  pluginFile(path, plugins);
 
 /** `find` primaries that run a program, delete, or write a file. */
 const FIND_WRITES = new Set([
@@ -370,7 +394,12 @@ const globs = (command: string): boolean => {
  * any read root, and no part may be on the secret list; the parts of `--opt=value` and `rev:path` count on their own.
  * Every word is taken as a path: a search for `credentials` is refused with the file of that name.
  */
-const strays = (word: string, worktree: string, readRoots: string[]): boolean => {
+const strays = (
+  word: string,
+  worktree: string,
+  readRoots: string[],
+  plugins?: readonly string[],
+): boolean => {
   if (/[{}]/.test(word) || DANGEROUS_FLAG.test(word)) return true;
   return word
     .split(/[=:]/)
@@ -378,7 +407,7 @@ const strays = (word: string, worktree: string, readRoots: string[]): boolean =>
     .some((part) => {
       if (part.startsWith("~")) return true;
       const path = part.startsWith("/") ? posix.normalize(part) : posix.join(worktree, part);
-      return !readable(path, worktree, readRoots);
+      return !readable(path, worktree, readRoots, plugins);
     });
 };
 
@@ -386,6 +415,7 @@ const researchCommand = (
   command: string | undefined,
   worktree: string,
   readRoots: string[],
+  plugins?: readonly string[],
 ): Decision => {
   const deny = (reason: string): Decision => ({ decision: "deny", reason });
   if (command === undefined) return deny("a command that could not be read");
@@ -403,7 +433,7 @@ const researchCommand = (
       return deny("a recursive grep, which reads ignored files");
     if (program === "rg" && rgUnignores(words))
       return deny("an rg that reads ignored or hidden files");
-    if (words.slice(1).some((word) => strays(word, worktree, readRoots)))
+    if (words.slice(1).some((word) => strays(word, worktree, readRoots, plugins)))
       return deny("a command that reaches outside the read roots or names a secret");
   }
   return { decision: "allow", reason: "an allowlisted command" };
@@ -417,6 +447,7 @@ const decideResearch = (
   request: Record<string, unknown>,
   worktree: string,
   readRoots: string[],
+  plugins?: readonly string[],
 ): Decision => {
   const call = toolCallOf(request);
   if (call === undefined) return { decision: "deny", reason: "no tool call in the request" };
@@ -428,7 +459,7 @@ const decideResearch = (
     case "search": {
       const paths = pathsOf(call, worktree);
       // A request that names no path (a web search, a URI) is not shown to be inside the read roots.
-      if (paths.length > 0 && paths.every((path) => readable(path, worktree, readRoots)))
+      if (paths.length > 0 && paths.every((path) => readable(path, worktree, readRoots, plugins)))
         return { decision: "allow", reason: `${kind} in the read roots` };
       return { decision: "deny", reason: `${kind} outside the read roots or of a secret` };
     }
@@ -437,22 +468,41 @@ const decideResearch = (
     case "move":
       return { decision: "deny", reason: "Research is read-only" };
     case "execute":
-      return researchCommand(commandOf(call), worktree, readRoots);
+      return researchCommand(commandOf(call), worktree, readRoots, plugins);
     default:
       return { decision: "deny", reason: `a ${kind} request` };
   }
 };
 
+/**
+ * Claude's `Skill` tool loading a skill of one of the role's own session plugins (`<plugin>:<skill>`, docs/protocol.md §6
+ * "会话插件"): its instructions, which the role is told to use. Any other skill is left to the role's rules ("other").
+ */
+const pluginSkill = (call: ToolCall, plugins: readonly string[] | undefined): boolean => {
+  if (call.name !== "Skill" || call.kind !== "other" || plugins === undefined) return false;
+  const input = call.rawInput;
+  if (typeof input !== "object" || input === null) return false;
+  // Claude's Skill tool takes the skill and its arguments, nothing else: a tool of that name with more is not it.
+  if (Object.keys(input).some((key) => key !== "skill" && key !== "args")) return false;
+  const given = (input as { skill?: unknown }).skill;
+  const skill = typeof given === "string" ? given : "";
+  const match = /^([a-z][a-z0-9-]*):[a-z0-9][a-z0-9-]*$/.exec(skill);
+  return match !== null && plugins.includes(match[1] as string);
+};
+
 export const decide = (
   request: Record<string, unknown>,
-  context: { role: Role; worktree: string; readRoots?: string[] },
+  context: { role: Role; worktree: string; readRoots?: string[]; plugins?: readonly string[] },
 ): Decision => {
   const { role, worktree } = context;
+  const asked = toolCallOf(request);
+  if (asked !== undefined && pluginSkill(asked, context.plugins))
+    return { decision: "allow", reason: "a skill of the role's session plugins" };
   if (isResearch(role)) {
     const roots = (context.readRoots ?? []).map((root) =>
       posix.normalize(root).replace(/(.)\/+$/, "$1"),
     );
-    return decideResearch(request, worktree, roots);
+    return decideResearch(request, worktree, roots, context.plugins);
   }
   const call = toolCallOf(request);
   if (call === undefined) return { decision: "ask", reason: "no tool call in the request" };
@@ -468,7 +518,10 @@ export const decide = (
     case "search": {
       const paths = pathsOf(call, worktree);
       // A request whose target could not be read is not shown to be inside the worktree.
-      if (paths.length > 0 && paths.every((path) => inside(worktree, path)))
+      if (
+        paths.length > 0 &&
+        paths.every((path) => inside(worktree, path) || pluginFile(path, context.plugins))
+      )
         return { decision: "allow", reason: `${kind} in the worktree` };
       return other(`${kind} outside the worktree`);
     }
@@ -494,7 +547,7 @@ export const decide = (
         return other("a command with shell syntax the policy does not read");
       for (const words of segments) {
         if (!simpleAllowed(words, role, worktree)) return other("a command outside the allowlist");
-        if (words.some((word) => wanders(word, worktree)))
+        if (words.some((word) => wanders(word, worktree, context.plugins)))
           return other("a command that reaches outside the worktree");
       }
       return { decision: "allow", reason: "an allowlisted command" };

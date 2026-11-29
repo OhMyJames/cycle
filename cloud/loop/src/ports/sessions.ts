@@ -122,6 +122,7 @@ export class DaemonSessions implements Sessions {
   readonly #record: RecordEvent;
   readonly #onPermissionResolved: ((sessionId: string) => void) | undefined;
   readonly #projectKey: string | undefined;
+  readonly #pluginsOf: (role: SessionRole) => readonly string[] | undefined;
   readonly #left = new LeftRequests();
   readonly #cancelledBySupervisor = new Set<string>();
 
@@ -131,7 +132,10 @@ export class DaemonSessions implements Sessions {
     record: RecordEvent = () => {},
     onPermissionResolved?: (sessionId: string) => void,
     projectKey?: string,
+    /** The session plugins a role's sessions load: their skills are the role's to use (policy.ts). */
+    pluginsOf: (role: SessionRole) => readonly string[] | undefined = () => undefined,
   ) {
+    this.#pluginsOf = pluginsOf;
     this.#onWaiting = onWaiting;
     this.#record = record;
     this.#onPermissionResolved = onPermissionResolved;
@@ -247,6 +251,9 @@ export class DaemonSessions implements Sessions {
       role: turn.role,
       worktree: turn.worktree,
       ...(turn.readRoots !== undefined ? { readRoots: turn.readRoots } : {}),
+      ...(this.#pluginsOf(turn.role) !== undefined
+        ? { plugins: this.#pluginsOf(turn.role) as readonly string[] }
+        : {}),
     });
     const answer = answerFor(request, verdict);
     const command = commandPrefix(request, turn.role);
@@ -281,6 +288,7 @@ export class DaemonSessions implements Sessions {
     cwd: string;
     run?: string;
     worktree?: { base: string; name: string };
+    plugins?: string[];
   }): Promise<{ sessionId: string; cwd: string; branch: string | null }> {
     const sessionId = await this.#client.newSession({
       cwd: input.cwd,
@@ -292,6 +300,7 @@ export class DaemonSessions implements Sessions {
         ...(input.run !== undefined ? { run: input.run } : {}),
       },
       ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
+      ...(input.plugins !== undefined ? { plugins: input.plugins } : {}),
     });
     const mode = readOnlyMode(input.role, input.agent);
     try {

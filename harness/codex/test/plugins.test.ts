@@ -1,4 +1,8 @@
 import { expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { CodexPlugins, withPluginEnabled } from "../src/plugins.ts";
 
 test("the enabled switch of one plugin is written and nothing else of config.toml is touched", () => {
@@ -85,4 +89,138 @@ test("what ships is added as a marketplace once and each plugin installed once",
   expect(commands.filter((c) => c.includes("marketplace add"))).toHaveLength(1);
   expect(commands.filter((c) => c.endsWith("plugin add basics@clawdot"))).toHaveLength(1);
   expect(commands.every((c) => c.startsWith("-c x=1 plugin"))).toBe(true);
+});
+
+/** A `codex` whose plugins are on or off as its config.toml says, as the real one lists them. */
+const sessionCodex = async () => {
+  const home = await mkdtemp(join(tmpdir(), "cycle-codex-session-"));
+  const commands: string[] = [];
+  const state = {
+    marketplaces: [] as { name: string; root: string }[],
+    installed: new Map<string, string>(),
+    version: "0.1.0",
+  };
+  const enabledIn = (id: string) => {
+    const toml = existsSync(join(home, "config.toml"))
+      ? readFileSync(join(home, "config.toml"), "utf8")
+      : "";
+    const at = toml.indexOf(`[plugins."${id}"]`);
+    return at < 0 || !/^enabled = false$/m.test(toml.slice(at).split(/\n\[/)[0] ?? "");
+  };
+  const plugin = new CodexPlugins({
+    executable: () => "/bin/codex",
+    args: [],
+    env: { CODEX_HOME: home },
+    cwd: "/tmp",
+    run: async (command) => {
+      const rest = command.slice(command.indexOf("plugin") + 1);
+      commands.push(rest.join(" "));
+      const ok = (stdout = "") => ({ code: 0, stdout, stderr: "", timedOut: false });
+      if (rest[0] === "marketplace" && rest[1] === "list")
+        return ok(
+          JSON.stringify({
+            marketplaces: state.marketplaces.map((m) => ({
+              name: m.name,
+              root: m.root,
+              marketplaceSource: { sourceType: "local", source: m.root },
+            })),
+          }),
+        );
+      if (rest[0] === "marketplace" && rest[1] === "add") {
+        state.marketplaces.push({ name: "cycle-session", root: rest[2] ?? "" });
+        return ok();
+      }
+      if (rest[0] === "add") {
+        const id = rest[1] ?? "";
+        state.installed.set(id, state.version);
+        // `plugin add` turns it on, as Codex does.
+        await writeFile(
+          join(home, "config.toml"),
+          withPluginEnabled(
+            existsSync(join(home, "config.toml"))
+              ? readFileSync(join(home, "config.toml"), "utf8")
+              : "",
+            id,
+            true,
+          ),
+        );
+        return ok();
+      }
+      if (rest[0] === "list")
+        return ok(
+          JSON.stringify({
+            installed: [...state.installed].map(([id, version]) => ({
+              pluginId: id,
+              name: id.split("@")[0],
+              marketplaceName: id.split("@")[1],
+              version,
+              enabled: enabledIn(id),
+            })),
+            available: [],
+          }),
+        );
+      return { code: 1, stdout: "", stderr: "unrecognized subcommand", timedOut: false };
+    },
+  });
+  return { plugin, commands, state, home, enabledIn };
+};
+
+const SESSION_BUNDLE = {
+  root: "/shipped/session-plugins",
+  marketplace: "cycle-session",
+  plugins: [
+    { name: "cycle-shape", version: "0.1.0", dir: "/shipped/session-plugins/plugins/cycle-shape" },
+  ],
+};
+
+test("the session plugins are installed from their own marketplace and left off, so only a thread that asks loads them", async () => {
+  const { plugin, commands, state, home, enabledIn } = await sessionCodex();
+  try {
+    await plugin.ensureSession(SESSION_BUNDLE);
+    expect(commands.filter((c) => c.startsWith("marketplace add"))).toEqual([
+      "marketplace add /shipped/session-plugins",
+    ]);
+    expect(state.installed.get("cycle-shape@cycle-session")).toBe("0.1.0");
+    expect(enabledIn("cycle-shape@cycle-session")).toBe(false);
+
+    // Turned on by hand since: off again. Nothing is installed again while the version is the same.
+    await writeFile(
+      join(home, "config.toml"),
+      withPluginEnabled(
+        readFileSync(join(home, "config.toml"), "utf8"),
+        "cycle-shape@cycle-session",
+        true,
+      ),
+    );
+    commands.length = 0;
+    await plugin.ensureSession(SESSION_BUNDLE);
+    expect(commands.filter((c) => c.startsWith("add") || c.startsWith("marketplace add"))).toEqual(
+      [],
+    );
+    expect(enabledIn("cycle-shape@cycle-session")).toBe(false);
+
+    // A newer one ships: installed again, and still off.
+    state.version = "0.2.0";
+    await plugin.ensureSession({
+      ...SESSION_BUNDLE,
+      plugins: [
+        { ...SESSION_BUNDLE.plugins[0], version: "0.2.0" } as (typeof SESSION_BUNDLE.plugins)[0],
+      ],
+    });
+    expect(commands).toContain("add cycle-shape@cycle-session");
+    expect(enabledIn("cycle-shape@cycle-session")).toBe(false);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("a session plugin that does not end up installed, of the shipped version and off, is a failure", async () => {
+  const { plugin, state, home } = await sessionCodex();
+  try {
+    // Codex installs something else than what ships (an older copy in its cache): said, not taken as done.
+    state.version = "0.0.9";
+    await expect(plugin.ensureSession(SESSION_BUNDLE)).rejects.toThrow(/not installed and off/);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });

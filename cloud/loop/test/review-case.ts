@@ -83,5 +83,5 @@ export const runReviewCase = async (
   });
   const result = await pipeline.step();
   const events = await store.events();
-  return { result, tracker, world: w, events };
+  return { result, tracker, world: w, events, sessions };
 };

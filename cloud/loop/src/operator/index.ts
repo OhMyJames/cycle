@@ -7,6 +7,7 @@ import type { LoopApiHandler, ProjectApi } from "../api.ts";
 import { SqliteStore } from "../db/store.ts";
 import { parseOperatorActions, parseOperatorReply } from "../parse/blocks.ts";
 import { type OperatorWake, operatorBrief } from "../prompts/operator.ts";
+import { sessionAgent } from "../roles.ts";
 import { computeStats } from "../stats.ts";
 import type { Config, Sessions } from "../types.ts";
 import { type OperatorAction, validateOperatorAction } from "./actions.ts";
@@ -240,16 +241,14 @@ export class Operator {
       const readRoots = [exportDir, ...(config.research?.readRoots ?? [])];
       const created = await sessions.create({
         role: "operator",
-        agent: config.qaAgent,
-        ...(config.qaModel !== undefined ? { model: config.qaModel } : {}),
-        ...(config.qaEffort !== undefined ? { effort: config.qaEffort } : {}),
+        ...sessionAgent(config, "operator"),
         title: `[${project.projectKey}] Operator: ${reason}`,
         cwd: config.repoRoot,
         run: project.projectKey,
       });
       const result = await sessions.turn(
         created.sessionId,
-        operatorBrief(found.wake, { exportDir, readRoots }),
+        operatorBrief(config.roles.operator.instructions, found.wake, { exportDir, readRoots }),
         {
           run: project.projectKey,
           role: "operator",

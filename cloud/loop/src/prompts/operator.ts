@@ -51,19 +51,17 @@ where KEY is the run's key (for example CYC-12). The loop checks each one and ca
 - resolve_conflict (body: what you found about the conflict): hand the merge conflict back to the run's Dev session with your note; checks, QA, CI and review follow as usual.
 You cannot push, merge, turn on auto-merge, change configuration, move a work item between columns, add the \`auto\` label or delete a work item; there is no verb for them, so say it in the diagnosis for a person. Propose an action only when the evidence in the export supports it; when a person must decide, write only the diagnosis.`;
 
+/** `instructions` are the operator Role Profile's (`cloud/loop/roles/operator.md`): who it is, read-only, evidence. */
 export const operatorBrief = (
+  instructions: string,
   wake: OperatorWake,
   bounds: { exportDir: string; readRoots: string[] },
-): string => `You are the operator of this Loop project. You diagnose, and you may propose the five actions below; the loop checks and carries them out.
-
-You are READ-ONLY. Do not edit, create, delete or move files, do not commit, do not use the network, do not read credentials (.env files, keys, tokens, git config), and do not use MCP tools. You have no tracker or GitHub access. Requests outside these bounds are refused, not asked about.
+): string => `${instructions}
 
 The Loop's state was exported just now as JSON, in ${bounds.exportDir}: board.json, runs.json, notices.json, and events/<key>.json for each run involved. Read it first. You may also read the current directory and these directories:
 ${bounds.readRoots.map((root) => `- ${root}`).join("\n")}
 You may run read-only commands: cat, ls, rg, grep, head, tail, wc, du, find (without -exec, -execdir, -ok, -delete or -fprint), stat, file, and git status, git diff, git log, git show.
 
 ${wakeText(wake)}
-
-Back every claim with evidence from the export or the repository. What you could not confirm, write as 「未验证」. Never quote a secret.
 
 ${OPERATOR_OUTPUT}`;

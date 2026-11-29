@@ -1,5 +1,6 @@
 import { Blocked, branchOf, tail } from "../../engine/flow.ts";
 import { nextReadyNode, updateGraphNode } from "../../graph.ts";
+import { sessionAgent } from "../../roles.ts";
 import type { Issue } from "../../types.ts";
 import { type DevRun, type FlowHost, type Save, where } from "./context.ts";
 import { postGraphReadyComment } from "./graph.ts";
@@ -23,9 +24,7 @@ export async function claim(h: FlowHost, run: DevRun, issue: Issue, save: Save):
     const created = await sessions.create({
       role: "dev",
       run: run.key,
-      agent: config.devAgent,
-      ...(config.devModel ? { model: config.devModel } : {}),
-      ...(config.devEffort ? { effort: config.devEffort } : {}),
+      ...sessionAgent(config, "dev"),
       title: firstNode !== undefined ? `[${run.key} · ${firstNode.id}] Dev` : `[${run.key}] Dev`,
       cwd: config.repoRoot,
       worktree: { base: config.baseRef, name: branchOf(issue.number) },

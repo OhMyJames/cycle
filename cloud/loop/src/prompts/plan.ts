@@ -71,13 +71,16 @@ In <triage>, one line per candidate, each a JSON object on a line of its own, ev
  * The triage session's first turn: the candidates in summary (their full bodies are files in `bodiesDir`), the rest
  * of the board, and what each category means.
  */
-export const triageBrief = (input: {
-  candidates: CandidateSummary[];
-  board: BoardView;
-  bodiesDir: string;
-  readRoots: string[];
-  maxCriteria: number;
-}): string => `You are the planner's triage for this project's Backlog. When the loop has nothing approved to build, it makes Backlog work items ready for a person to approve: you sort the candidates, and the loop acts on your answer. A person approves every work item before it is built; you never change one yourself.
+export const triageBrief = (
+  instructions: string,
+  input: {
+    candidates: CandidateSummary[];
+    board: BoardView;
+    bodiesDir: string;
+    readRoots: string[];
+    maxCriteria: number;
+  },
+): string => `${instructions}
 
 ${readOnlyBounds(input.readRoots)}
 
@@ -105,8 +108,6 @@ Put each candidate in one category:
 
 How criteria must be written, which decides between 能做 and 不适合:
 ${commandRules(input.maxCriteria)}
-
-Suggest a priority for every candidate: what it is worth to the people using Cycle, what it unblocks or waits for, and how it relates to the work in Todo and In Progress. Keep the current priority unless you have a reason: a change is written to the work item with your reason.
 
 ${TRIAGE_OUTPUT}`;
 
@@ -177,6 +178,7 @@ const commentsList = (comments: IssueComment[]): string =>
  * for work items, and the three ways to answer.
  */
 export const shapeBrief = (
+  instructions: string,
   issue: Issue,
   input: {
     format: ShapeFormat;
@@ -195,7 +197,9 @@ export const shapeBrief = (
     /** A work item of this project written well, to follow in form (not in content); left out when there is none. */
     example?: { key: string; title: string; description: string };
   },
-): string => `You are shaping work item ${issue.key}: ${issue.title}, a ${input.format.type} in Backlog, so that a person can approve it as written and the loop can then build it. You only write text: the loop checks it, an independent reviewer compares it with the original, and only then does the loop write it to the work item, keep the original in a comment and mark it 待批准 for a person.
+): string => `${instructions}
+
+Your work item: ${issue.key}: ${issue.title}, a ${input.format.type} in Backlog.
 
 ${readOnlyBounds(input.readRoots)}
 
@@ -237,14 +241,6 @@ ${input.example.description}
 ---
 `
 }
-Rules you must keep:
-- Every sentence of the original lands somewhere in what you write (in a split, in one of the parts). Drop nothing.
-- Add nothing without grounds in the original, its comments or the code (name the file). What you cannot ground, write under 「待确认」, not as fact.
-- Each work item is one Level-1 business unit (1 item = 1 complete PR): one goal and one end-to-end set of criteria. Keep a 1-PR full-stack requirement as one work item (Loop handles internal multi-step execution with its Level-2 Task Graph); only split when it exceeds one PR or parts can ship independently. A Feature has 「非目标」.
-- Every description opens with two or three sentences for a person, before its first heading.
-- A title is an action and its object, in words a user sees; no type prefix (feat(...), fix(...), Epic：, 调研：) and no work item number.
-- If the answer needs a person (what is wanted is unclear, or two readings lead to different work), ask instead of guessing.
-
 How to write 「验收标准」:
 ${commandRules(input.maxCriteria)}
 
@@ -288,9 +284,12 @@ const shapedResult = (output: ShapeOutput): string => {
  * not how the shaper got there. Its verdict is read by `parseVerdict` and `listsWhatWasChecked`, as for Dev's QA.
  */
 export const shapeQaBrief = (
+  instructions: string,
   issue: Issue,
   input: { comments: IssueComment[]; output: ShapeOutput; rules: string; readRoots: string[] },
-): string => `You are an independent reviewer of how work item ${issue.key} was rewritten for a person to approve. You did not write it and you are not told how it was written.
+): string => `${instructions}
+
+Your work item: ${issue.key}.
 
 ${readOnlyBounds(input.readRoots)}
 
@@ -312,16 +311,6 @@ The project's rules for work items:
 ---
 ${input.rules}
 ---
-
-Check, against the original and the code:
-1. Nothing is lost: every piece of information in the original and its comments is in the result (in a split, in one of the parts).
-2. Nothing is invented: what was added has grounds in the original, the comments or the code; what has none is marked 「待确认」.
-3. Each criterion's command really checks what the criterion says: open the test file or directory it names, and the code under test. A criterion its command cannot fail is a "major" finding.
-4. Nothing can be read two ways; each work item is one Level-1 unit deliverable in 1 PR (do not require splitting a 1-PR full-stack requirement into technical sub-tickets); each Feature has 「非目标」.
-5. What only a person can see is under 「合并后由人验收（不进 Loop）」, not in 「验收标准」.
-6. Each title follows the rules: an action and its object, in words a user sees, no type prefix, no work item number.
-
-Verify before you judge: check at least three of the claims about the code yourself (open the file, run the command).
 
 Before the verdict, write a short "What I checked" list: the files you opened and the commands you ran. A verdict with no such list is not accepted.
 

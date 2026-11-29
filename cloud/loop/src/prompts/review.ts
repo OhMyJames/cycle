@@ -5,6 +5,8 @@ import type { Issue } from "../types.ts";
 import { criteriaTable, diffBlock, MAX_DIFF } from "./common.ts";
 
 type Parts = {
+  /** The reviewer Role Profile's standing instructions (`cloud/loop/roles/reviewer.md`): read-only, REVIEW.md. */
+  instructions: string;
   prUrl: string;
   /** The parenthesis after the pull request: what it is for. */
   who: string;
@@ -19,13 +21,9 @@ type Parts = {
   decisions: string;
 };
 
-const render = (
-  parts: Parts,
-): string => `You are an independent PR reviewer for pull request ${parts.prUrl}${parts.who}. You did not write this change and you are not told how it was made.
+const render = (parts: Parts): string => `${parts.instructions}
 
-You are READ-ONLY. Do not edit, create, delete, commit, push, merge, or comment on GitHub yourself: the loop will post your conclusion as a PR comment and act on it. You may read files in the current directory (a git worktree holding the PR commit) and use git status, git diff, git log, rg, and ls.
-
-Read REVIEW.md and AGENTS.md in full first. Judge this PR strictly against REVIEW.md (and the rules and red lines in AGENTS.md). Judge a change to any file, AGENTS.md and cloud/loop/ included, on its actual risk per REVIEW.md.
+The pull request under review: ${parts.prUrl}${parts.who}.
 
 ${parts.work}
 
@@ -34,7 +32,7 @@ ${parts.extra}
 The change (git diff against the base${parts.diff.length > MAX_DIFF ? ", cut short" : ""}):
 ${diffBlock(parts.diff)}
 
-Verify before you judge; do not conclude from the diff above alone. Open the changed files and relevant callers/tests in full, confirm the change matches REVIEW.md and the work item in meaning, and choose exactly ONE of the three decisions:
+Choose exactly ONE of the three decisions:
 ${parts.decisions}
 ${parts.retryNote != null && parts.retryNote.trim() !== "" ? `\nNote from previous review attempt: ${parts.retryNote.trim()}\n` : ""}
 Before your conclusion, write a short "What I checked" list: the files you opened and the commands you ran. A "merge" decision without this list is not accepted.
@@ -63,6 +61,7 @@ export type ReviewContext =
 
 /** The review prompt for either kind. A person's title and description are fenced as untrusted text. */
 export const reviewContextBrief = (
+  instructions: string,
   context: ReviewContext,
   prUrl: string,
   diff: string,
@@ -71,6 +70,7 @@ export const reviewContextBrief = (
 ): string =>
   context.kind === "ticket"
     ? reviewBrief(
+        instructions,
         context.issue,
         prUrl,
         context.criteria,
@@ -80,6 +80,7 @@ export const reviewContextBrief = (
         context.resolvedFiles,
       )
     : render({
+        instructions,
         prUrl,
         who: "",
         decisions: PR_DECISIONS,
@@ -91,10 +92,12 @@ export const reviewContextBrief = (
       });
 
 /**
- * Independent PR review prompt run after a PR is open and CI has finished (CYC-332). Read-only, references
- * `REVIEW.md`, and requires one of three structured `<review>` JSON conclusions (`merge`, `reject`, or `escalate`).
+ * Independent PR review prompt run after a PR is open and CI has finished (CYC-332). `instructions` are the reviewer
+ * Role Profile's (`cloud/loop/roles/reviewer.md`: read-only, REVIEW.md); this adds what this review is given and the
+ * contract the loop reads: one of three structured `<review>` JSON conclusions (`merge`, `reject`, or `escalate`).
  */
 export const reviewBrief = (
+  instructions: string,
   issue: Issue,
   prUrl: string,
   criteria: Criterion[],
@@ -104,6 +107,7 @@ export const reviewBrief = (
   resolvedFiles: readonly string[] = [],
 ): string =>
   render({
+    instructions,
     prUrl,
     who: ` (${issue.key}: ${issue.title})`,
     work: `The work item:\n---\n${issue.description}\n---`,
