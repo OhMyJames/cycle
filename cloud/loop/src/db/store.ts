@@ -9,6 +9,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { CriteriaBook } from "../criteria.ts";
 import { type TaskGraph, TaskGraphSchema } from "../graph.ts";
+import { type ConcurrencyConfig, resolveConcurrency } from "../lease-config.ts";
 import {
   type CiState,
   type LoopEvent,
@@ -29,6 +30,7 @@ import {
   writeAtomic,
 } from "../store.ts";
 import { DB_FILE, openDb } from "./db.ts";
+import { LeaseOps } from "./leases.ts";
 
 /** Parses a JSON array column, treating anything unparseable or non-array as empty. */
 const parseJsonArray = (raw: string | null | undefined): unknown[] => {
@@ -234,11 +236,18 @@ export class StoreOps {
   readonly dir: string;
   readonly db: Database;
   readonly now: () => Date;
+  /** Run leases (CYC-575); defaults until `useConcurrency` sets the file's numbers. */
+  leases: LeaseOps;
 
   constructor(dir: string, db: Database, now: () => Date) {
     this.dir = dir;
     this.db = db;
     this.now = now;
+    this.leases = new LeaseOps(db, now, resolveConcurrency(undefined));
+  }
+
+  useConcurrency(config: ConcurrencyConfig): void {
+    this.leases = new LeaseOps(this.db, this.now, config);
   }
 
   load(key: string): RunRecord | undefined {
@@ -1085,6 +1094,12 @@ export class SqliteStore implements LoopStore {
 
   close(): void {
     this.#ops.db.close();
+  }
+
+  /** Run leases and daemon registry; `config` is the file's validated `concurrency` section. */
+  leases(config?: ConcurrencyConfig): LeaseOps {
+    if (config !== undefined) this.#ops.useConcurrency(config);
+    return this.#ops.leases;
   }
 
   /**

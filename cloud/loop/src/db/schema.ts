@@ -197,6 +197,33 @@ export const MIGRATIONS: readonly string[] = [
   `ALTER TABLE graph_nodes ADD COLUMN inputs TEXT NOT NULL DEFAULT '[]'`,
   `ALTER TABLE graph_nodes ADD COLUMN artifacts TEXT NOT NULL DEFAULT '[]'`,
   `ALTER TABLE graph_nodes ADD COLUMN verdict_ref TEXT`,
+  // CYC-575: daemons that run agents (roles, agent capabilities, last heartbeat) and the short run leases they hold.
+  `CREATE TABLE daemons (
+    id TEXT PRIMARY KEY,
+    roles TEXT NOT NULL,
+    capabilities TEXT NOT NULL,
+    registered_at TEXT NOT NULL,
+    last_beat_at TEXT NOT NULL
+  )`,
+  // A lease is one node's slot while an agent runs. `released_at` NULL means active; `outcome` says how it ended.
+  `CREATE TABLE node_leases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_key TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    workspace_key TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    renewed_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    released_at TEXT,
+    outcome TEXT,
+    reason TEXT
+  )`,
+  `CREATE UNIQUE INDEX node_leases_active_node ON node_leases (run_key, node_id) WHERE released_at IS NULL`,
+  `CREATE UNIQUE INDEX node_leases_active_workspace ON node_leases (workspace_key) WHERE released_at IS NULL AND role = 'coder'`,
+  `CREATE INDEX node_leases_owner ON node_leases (owner)`,
 ];
 
 /** The statements a migration may be made of. */
