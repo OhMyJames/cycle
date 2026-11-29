@@ -258,6 +258,27 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
 };
 
 /**
+ * The file's top-level `maxConcurrent` (CYC-398): the most steps all Projects run at once. Left out means no limit
+ * (undefined). Anything but a positive integer throws, naming the field. Works for the one-Project form too.
+ */
+export const parseMaxConcurrent = (raw: string, source = "config"): number | undefined => {
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    throw new Error(`${source}: not valid JSON`);
+  }
+  const value =
+    typeof json === "object" && json !== null
+      ? (json as Record<string, unknown>).maxConcurrent
+      : undefined;
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1)
+    throw new Error(`${source}: invalid maxConcurrent: must be a positive integer`);
+  return value;
+};
+
+/**
  * A file lists Projects as `{ "projects": [ {...}, {...} ] }`; a file that is one Project's fields (CYC-392) still
  * works and means a list of one. Two Projects must not share a stateDir: they would share runs and the lock.
  */
@@ -268,6 +289,7 @@ export const parseConfigFiles = (raw: string, source = "config"): ConfigFile[] =
   } catch {
     throw new Error(`${source}: not valid JSON`);
   }
+  parseMaxConcurrent(raw, source);
   const list = (json as { projects?: unknown } | null)?.projects;
   if (list === undefined) return [parseConfigFile(raw, source)];
   if (!Array.isArray(list) || list.length === 0)
@@ -298,6 +320,10 @@ export const loadConfigFiles = async (path: string): Promise<ConfigFile[]> => {
     );
   return parseConfigFiles(await readFile(path, "utf8"), path);
 };
+
+/** The file's top-level `maxConcurrent`, read now; same checks as `loadConfigFiles` on the file itself. */
+export const loadMaxConcurrent = async (path: string): Promise<number | undefined> =>
+  parseMaxConcurrent(await readFile(path, "utf8"), path);
 
 export const loadConfigFile = async (path: string): Promise<ConfigFile> => {
   const [first] = await loadConfigFiles(path);
