@@ -1,0 +1,336 @@
+// Brings the cloud gateway's credential to every connected daemon, and takes it back when the login ends
+// (.agents/notes/2026-11-29-desktop-login-via-cloud-gateway.md, docs/protocol.md §18). Main's only: the account's own
+// tokens stay here; a daemon is given one token minted for its own machine (`cyc_gw_...`, label per environment), which
+// the server replaces by label whenever it is minted again.
+//
+// Nothing here throws at a caller: how a location stands is in its state (`synced`, `offline`, `error`, `unsupported`),
+// and the page is told only the summary of those, never a token, address, name or label.
+
+import { SignInRequired, Unreachable } from "@cycle/oidc";
+import type { GatewaySyncStatus } from "@cycle/ui/api";
+import type { ConnectedLocation, Tracker } from "./runtime.ts";
+
+export type GatewayTrigger = "connect" | "sign_in" | "manual";
+export type GatewayResult =
+  | "ok"
+  | "already_synced"
+  | "offline"
+  | "unauthorized"
+  | "unsupported"
+  | "failed";
+export type GatewayClearReason = "sign_out" | "account_switch";
+
+type LocationState = "synced" | "syncing" | "offline" | "error" | "unsupported";
+
+export type GatewayProvisionerDeps = {
+  /** The gateway's address (the account's issuer). */
+  baseUrl: () => string;
+  accessToken: () => Promise<string>;
+  /** Who is signed in; undefined when nobody is. */
+  accountIdentity: () => { sub: string; email?: string } | undefined;
+  /** Whether the account is reaching the provider (not in its offline grace). */
+  isOnline: () => boolean;
+  /** The provider's server said the login is not valid: asks the account to look (`account.renewNow()`). */
+  onUnauthorized?: () => void;
+  locations: () => ConnectedLocation[];
+  fetch?: typeof fetch;
+  onChange?: (summary: GatewaySyncStatus | undefined) => void;
+  track?: Tracker;
+  log?: (message: string) => void;
+  /** Per request to the gateway and to a daemon. Default ten seconds. */
+  timeoutMs?: number;
+  /** For each location's clearing at a sign-out, so a slow ssh cannot hold it back. Default three seconds. */
+  clearTimeoutMs?: number;
+};
+
+/** The environment's label: stable, unique per location, and what the server replaces an older token by. */
+export const labelOf = (location: {
+  id: string;
+  kind: "local" | "remote";
+  name: string;
+}): string => {
+  if (location.kind === "local") return "cycle@local";
+  const name =
+    location.name
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40) || "remote";
+  const suffix = location.id.replace(/[^a-zA-Z0-9]/g, "").slice(-6) || "0";
+  return `cycle@${name}#${suffix}`;
+};
+
+const trimSlash = (url: string) => url.replace(/\/+$/, "");
+const isUnsupported = (error: unknown) => (error as { code?: unknown } | null)?.code === -32601;
+const kindOf = (error: unknown): string => (error instanceof Error ? error.name : "unknown");
+
+class Timeout extends Error {
+  override name = "Timeout";
+}
+const within = <T>(promise: Promise<T>, ms: number): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Timeout("timed out")), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+};
+
+/** What minting said, as a word: the token is only ever in `minted`. */
+type Minted =
+  | { kind: "minted"; id: number; token: string }
+  | { kind: "unauthorized" | "offline" | "failed" };
+
+export class GatewayProvisioner {
+  readonly #deps: GatewayProvisionerDeps;
+  readonly #fetch: typeof fetch;
+  readonly #states = new Map<string, LocationState>();
+  /** What the server holds of this session's minting, to revoke at a sign-out. */
+  readonly #minted = new Map<string, { tokenId: number; kind: "local" | "remote" }>();
+  readonly #inFlight = new Map<string, Promise<void>>();
+
+  constructor(deps: GatewayProvisionerDeps) {
+    this.#deps = deps;
+    this.#fetch = deps.fetch ?? fetch;
+  }
+
+  /** How the credential stands in the connected locations; undefined when there is nothing to say. */
+  summary(): GatewaySyncStatus | undefined {
+    if (this.#deps.accountIdentity() === undefined) return undefined;
+    const states = this.#deps
+      .locations()
+      .map((location) => this.#states.get(location.id))
+      .filter((state): state is LocationState => state !== undefined && state !== "unsupported");
+    const total = states.length;
+    if (total === 0) return undefined;
+    const synced = states.filter((s) => s === "synced").length;
+    const has = (state: LocationState) => states.includes(state);
+    const out = (state: GatewaySyncStatus["state"]): GatewaySyncStatus => ({
+      state,
+      syncedLocations: synced,
+      totalLocations: total,
+    });
+    if (has("syncing")) return out("syncing");
+    if (synced === total) return out("synced");
+    if (states.every((s) => s === "offline")) return out("offline");
+    if (has("error") && synced === 0) return out("error");
+    return out("partial");
+  }
+
+  /** A location came up: brought up to date unless it already holds this account's credential. */
+  connected(location: ConnectedLocation): Promise<void> {
+    return this.#sync(location, "connect", false);
+  }
+
+  /** Every connected location, now. `force`: mint again even where the daemon already holds this account's. */
+  async syncAll(trigger: GatewayTrigger, options: { force: boolean }): Promise<void> {
+    await Promise.all(
+      this.#deps.locations().map((location) => this.#sync(location, trigger, options.force)),
+    );
+  }
+
+  /** The person retries: where it is not synced, one more time. */
+  async retry(): Promise<void> {
+    const locations = this.#deps.locations();
+    const todo = locations.filter((location) => this.#states.get(location.id) !== "synced");
+    await Promise.all(
+      (todo.length > 0 ? todo : locations).map((location) =>
+        this.#sync(location, "manual", todo.length === 0),
+      ),
+    );
+  }
+
+  /**
+   * The login ends: every connected daemon forgets the credential, and what this session minted is revoked at the
+   * server. Each location has its own short time; a failure is only a word in the report.
+   */
+  async clearAll(reason: GatewayClearReason): Promise<void> {
+    const locations = this.#deps.locations();
+    const ids = new Set([...locations.map((l) => l.id), ...this.#minted.keys()]);
+    let access: string | undefined;
+    if (this.#minted.size > 0) {
+      try {
+        access = await within(this.#deps.accessToken(), this.#clearMs());
+      } catch (error) {
+        this.#log(`no access token to revoke with (${kindOf(error)})`);
+      }
+    }
+    await Promise.all(
+      [...ids].map(async (id) => {
+        const location = locations.find((l) => l.id === id);
+        const record = this.#minted.get(id);
+        const kind = location?.kind ?? record?.kind ?? "remote";
+        const pending = this.#inFlight.get(id);
+        if (pending !== undefined) await within(pending, this.#clearMs()).catch(() => undefined);
+        const [daemonCleared, serverRevoked] = await Promise.all([
+          location === undefined ? false : this.#clearDaemon(location),
+          record === undefined || access === undefined
+            ? false
+            : this.#revoke(access, record.tokenId),
+        ]);
+        this.#deps.track?.("gateway_credential_cleared", {
+          location: kind,
+          reason,
+          daemon_cleared: daemonCleared,
+          server_revoked: serverRevoked,
+        });
+      }),
+    );
+    this.#states.clear();
+    this.#minted.clear();
+    this.#changed();
+  }
+
+  // ---- inside ----
+
+  #sync(location: ConnectedLocation, trigger: GatewayTrigger, force: boolean): Promise<void> {
+    const running = this.#inFlight.get(location.id);
+    // One at a time per location; a sync that is not forced adds nothing to the one that is under way.
+    if (running !== undefined && !force) return running;
+    const run = (running ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => this.#syncOnce(location, trigger, force))
+      .finally(() => {
+        if (this.#inFlight.get(location.id) === run) this.#inFlight.delete(location.id);
+      });
+    this.#inFlight.set(location.id, run);
+    return run;
+  }
+
+  async #syncOnce(location: ConnectedLocation, trigger: GatewayTrigger, force: boolean) {
+    const identity = this.#deps.accountIdentity();
+    if (identity === undefined) return;
+    this.#states.set(location.id, "syncing");
+    this.#changed();
+    const result = await this.#provision(location, identity.sub, force).catch((error) => {
+      this.#log(`syncing a location failed (${kindOf(error)})`);
+      return "failed" as const;
+    });
+    this.#states.set(
+      location.id,
+      result === "ok" || result === "already_synced"
+        ? "synced"
+        : result === "offline"
+          ? "offline"
+          : result === "unsupported"
+            ? "unsupported"
+            : "error",
+    );
+    this.#changed();
+    this.#deps.track?.("gateway_credential_synced", { location: location.kind, trigger, result });
+    if (result === "unauthorized") this.#deps.onUnauthorized?.();
+  }
+
+  async #provision(
+    location: ConnectedLocation,
+    sub: string,
+    force: boolean,
+  ): Promise<GatewayResult> {
+    const baseUrl = trimSlash(this.#deps.baseUrl());
+    const ms = this.#deps.timeoutMs ?? 10_000;
+    if (!force) {
+      try {
+        const status = await within(location.client.gatewayStatus(), ms);
+        if (status.configured && status.baseUrl === baseUrl && status.userId === sub)
+          return "already_synced";
+      } catch (error) {
+        if (isUnsupported(error)) return "unsupported";
+        throw error;
+      }
+    }
+    if (!this.#deps.isOnline()) return "offline";
+    let access: string;
+    try {
+      access = await within(this.#deps.accessToken(), ms);
+    } catch (error) {
+      if (error instanceof SignInRequired) return "unauthorized";
+      if (error instanceof Unreachable || error instanceof Timeout) return "offline";
+      return "failed";
+    }
+    const minted = await this.#mint(baseUrl, access, labelOf(location), ms);
+    if (minted.kind !== "minted") return minted.kind;
+    const identity = this.#deps.accountIdentity();
+    try {
+      // The login may have ended while the token was being minted: it is not given to a daemon then.
+      if (identity?.sub !== sub) throw new Error("the login changed");
+      await within(
+        location.client.gatewaySet({
+          baseUrl,
+          token: minted.token,
+          userId: sub,
+          ...(identity.email !== undefined ? { email: identity.email } : {}),
+          label: labelOf(location),
+        }),
+        ms,
+      );
+    } catch (error) {
+      await this.#revoke(access, minted.id);
+      if (isUnsupported(error)) return "unsupported";
+      throw error;
+    }
+    this.#minted.set(location.id, { tokenId: minted.id, kind: location.kind });
+    return "ok";
+  }
+
+  async #mint(baseUrl: string, access: string, label: string, ms: number): Promise<Minted> {
+    try {
+      const response = await this.#fetch(`${baseUrl}/v1/tokens`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${access}`, "content-type": "application/json" },
+        body: JSON.stringify({ label, scopes: [] }),
+        signal: AbortSignal.timeout(ms),
+      });
+      if (response.status === 401) return { kind: "unauthorized" };
+      if (!response.ok) return { kind: "failed" };
+      const body = (await response.json()) as { id?: unknown; token?: unknown };
+      if (typeof body.id !== "number" || typeof body.token !== "string") return { kind: "failed" };
+      return { kind: "minted", id: body.id, token: body.token };
+    } catch (error) {
+      this.#log(`minting a token failed (${kindOf(error)})`);
+      // Not reachable: the same as the account being offline. Anything else is a failure.
+      return {
+        kind: error instanceof TypeError || error instanceof DOMException ? "offline" : "failed",
+      };
+    }
+  }
+
+  async #clearDaemon(location: ConnectedLocation): Promise<boolean> {
+    try {
+      await within(location.client.gatewayClear(), this.#clearMs());
+      return true;
+    } catch (error) {
+      this.#log(
+        `clearing a daemon's credential failed (${isUnsupported(error) ? "unsupported" : kindOf(error)})`,
+      );
+      return false;
+    }
+  }
+
+  async #revoke(access: string, tokenId: number): Promise<boolean> {
+    try {
+      const response = await this.#fetch(
+        `${trimSlash(this.#deps.baseUrl())}/v1/tokens/${tokenId}`,
+        {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${access}` },
+          signal: AbortSignal.timeout(this.#clearMs()),
+        },
+      );
+      return response.status === 204 || response.status === 404;
+    } catch (error) {
+      this.#log(`revoking a token failed (${kindOf(error)})`);
+      return false;
+    }
+  }
+
+  #clearMs(): number {
+    return this.#deps.clearTimeoutMs ?? 3_000;
+  }
+
+  #changed(): void {
+    this.#deps.onChange?.(this.summary());
+  }
+
+  #log(message: string): void {
+    this.#deps.log?.(message);
+  }
+}

@@ -126,9 +126,12 @@ export function AccountGroup() {
       : account.state === "reauth"
         ? t("account.state.reauth")
         : undefined;
-  const description = [account.user.email, state].filter(
-    (part) => part !== undefined && part !== "",
-  );
+  const gateway = account.gateway;
+  const description = [
+    account.user.email,
+    state,
+    gateway && t(`account.gateway.${gateway.state}`),
+  ].filter((part) => part !== undefined && part !== "");
   return (
     <PageGroup title={t("account.group")}>
       <PageRows>
@@ -136,6 +139,11 @@ export function AccountGroup() {
           label={account.user.name || account.user.email}
           description={description.length > 0 ? description.join(" · ") : undefined}
         >
+          {gateway?.state === "error" || gateway?.state === "partial" ? (
+            <Button data-variant="ghost" onClick={() => void store.syncGateway()}>
+              {t("account.gateway.retry")}
+            </Button>
+          ) : null}
           <Button data-variant="outline" onClick={() => setConfirming(true)}>
             {t("account.signOut")}
           </Button>

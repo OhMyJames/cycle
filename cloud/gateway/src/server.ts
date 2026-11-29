@@ -1,0 +1,79 @@
+import { createAdminMcp } from "./admin-mcp.ts";
+import { createAuthenticator } from "./auth.ts";
+import type { GatewayConfig } from "./config.ts";
+import type { SigningKey } from "./keys.ts";
+import { type BrokerFetch, createOidcBroker } from "./oidc-broker.ts";
+import type { GatewayStore } from "./store/types.ts";
+import { createTokensApi } from "./tokens.ts";
+
+const securityHeaders = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "x-frame-options": "DENY",
+};
+
+function withHeaders(res: Response): Response {
+  for (const [k, v] of Object.entries(securityHeaders))
+    if (!res.headers.has(k)) res.headers.set(k, v);
+  return res;
+}
+
+const notFound = () =>
+  new Response(JSON.stringify({ error: "not_found" }), {
+    status: 404,
+    headers: { "content-type": "application/json" },
+  });
+
+/** Returns the fetch handler: strips basePath, routes, sanitises errors. */
+export function createGatewayHandler(deps: {
+  config: GatewayConfig;
+  store: GatewayStore;
+  key: SigningKey;
+  fetch?: BrokerFetch;
+  now?: () => number;
+}): (request: Request) => Promise<Response> {
+  const { config, store, key } = deps;
+  const auth = createAuthenticator({
+    store,
+    key,
+    baseUrl: config.baseUrl,
+    ...(deps.now ? { now: deps.now } : {}),
+  });
+  const broker = createOidcBroker(deps);
+  const tokens = createTokensApi({ store, auth });
+  const mcp = createAdminMcp({ store, auth });
+  const { basePath } = config;
+
+  return async (request) => {
+    try {
+      const { pathname } = new URL(request.url);
+      if (basePath !== "" && pathname !== basePath && !pathname.startsWith(`${basePath}/`))
+        return withHeaders(notFound());
+      const path = pathname.slice(basePath.length) || "/";
+      if (path === "/health") {
+        if (request.method !== "GET" && request.method !== "HEAD")
+          return withHeaders(new Response(null, { status: 405, headers: { allow: "GET, HEAD" } }));
+        return withHeaders(
+          new Response(JSON.stringify({ ok: true }), {
+            headers: { "content-type": "application/json", "cache-control": "no-store" },
+          }),
+        );
+      }
+      const res =
+        (await broker.handle(request, path)) ??
+        (await tokens.handle(request, path)) ??
+        (await mcp.handle(request, path)) ??
+        notFound();
+      return withHeaders(res);
+    } catch {
+      // Never echo internals (or anything from the request) to the client.
+      console.error("gateway request failed");
+      return withHeaders(
+        new Response(JSON.stringify({ error: "server_error" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
+  };
+}

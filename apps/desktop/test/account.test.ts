@@ -287,6 +287,19 @@ test("a login of another provider or application is not this one", async () => {
   expect((await again.account.start()).open).toBe(false);
 });
 
+test("a login saved against the old Authentik issuer asks to sign in again, and keeps what is saved", async () => {
+  const store = fileAccountStore(join(dir, "account.json"));
+  const old = saved({
+    issuer: "https://sso.shrimpdot.ai/application/o/clawdot-team/",
+    clientId: "clawdot-team",
+  });
+  await store.save(old);
+  const { account } = make();
+  expect(await account.start()).toMatchObject({ state: "signed-out", open: false });
+  // Nothing was cleared from the store at the start: only a new sign-in replaces it.
+  expect(await store.load()).toEqual(old);
+});
+
 test("signing out revokes the refresh token, runs what was registered, and keeps no token", async () => {
   const { account, store, tracked } = make();
   const before = saved();
@@ -326,12 +339,22 @@ test("someone else signing in is told, and what a sign-out does is done first; t
   const { account, tracked } = make();
   await account.start();
   const hooks: string[] = [];
-  account.onSignOut(async ({ sub }) => {
+  const reasons: string[] = [];
+  let signedIn = 0;
+  account.onSignIn(() => {
+    signedIn++;
+  });
+  account.onSignOut(async ({ sub, reason }) => {
     hooks.push(sub);
+    reasons.push(reason);
   });
   await account.signIn();
+  expect(signedIn).toBe(1);
+  expect(account.identity()).toEqual({ sub: "user-1", email: "ada@example.com" });
+  expect(account.client().issuer).toBe(idp.issuer);
   await account.signOut();
   expect(hooks).toEqual(["user-1"]);
+  expect(reasons).toEqual(["sign_out"]);
 
   // The same person again.
   const same = await account.signIn();
@@ -345,6 +368,8 @@ test("someone else signing in is told, and what a sign-out does is done first; t
   const other = await account.signIn();
   expect(other).toMatchObject({ switched: true, user: { name: "Grace Hopper" } });
   expect(hooks).toEqual(["user-1", "user-1"]);
+  expect(reasons).toEqual(["sign_out", "account_switch"]);
+  expect(signedIn).toBe(3);
   expect(tracked).toContainEqual(["account_switched", { switched: true }]);
 });
 
@@ -389,14 +414,11 @@ test("no token reaches a log line, a status, an error or what is reported", asyn
 
 test("CYCLE_SSO_ISSUER changes where, never whether, and only to this machine", () => {
   expect(ssoClientFor({})).toEqual({
-    client: {
-      issuer: "https://sso.shrimpdot.ai/application/o/clawdot-team/",
-      clientId: "clawdot-team",
-    },
+    client: { issuer: "https://cycle.ops.shrimpdot.ai/gateway", clientId: "cycle-desktop" },
     test: false,
   });
   expect(ssoClientFor({ CYCLE_SSO_ISSUER: "http://127.0.0.1:4000/" })).toEqual({
-    client: { issuer: "http://127.0.0.1:4000/", clientId: "clawdot-team" },
+    client: { issuer: "http://127.0.0.1:4000/", clientId: "cycle-desktop" },
     test: true,
   });
   expect(() => ssoClientFor({ CYCLE_SSO_ISSUER: "https://sso.example/" })).toThrow();

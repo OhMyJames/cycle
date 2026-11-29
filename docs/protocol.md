@@ -106,6 +106,11 @@ ACP 方法和类型已对照 `@agentclientprotocol/sdk` 2.7.0 的 v2 稳定版 J
 | `_cycle/providers/catalog`   | 客户端 → daemon | daemon 处理:一种已知服务已知的模型                                                                            |
 | `_cycle/providers/save`      | 客户端 → daemon | daemon 处理:新增或修改一个服务商。key 只进不出                                                                |
 | `_cycle/providers/remove`    | 客户端 → daemon | daemon 处理:删除一个服务商                                                                                    |
+| `_cycle/team/status`         | 客户端 → daemon | daemon 处理:团队模型的连接状态和模型摘要,绝不含 token,见 §10 "团队模型"                                       |
+| `_cycle/team/set`            | 客户端 → daemon | daemon 处理:主进程单向下发本环境的个人 Virtual Key。token 只进不出                                            |
+| `_cycle/team/clear`          | 客户端 → daemon | daemon 处理:删除团队凭证和目录缓存,可选 `revoke: true`                                                        |
+| `_cycle/team/refresh`        | 客户端 → daemon | daemon 处理:用已存的 Key 重新读团队模型目录                                                                   |
+| `_cycle/team_changed`        | daemon → 客户端 | 团队状态或目录变了,参数 `{}`,客户端重读 `_cycle/team/status`                                                  |
 | `_cycle/plan_usage/read`     | 客户端 → daemon | daemon 处理:各 agent 账号的套餐用量,见 §8 "套餐用量"                                                          |
 | `_cycle/connectors/*`        | 客户端 → daemon | daemon 处理:管理 connector 和授权,见 §14                                                                      |
 | `_cycle/plugins/*`           | 客户端 → daemon | daemon 处理:浏览、安装、启停各 agent 的 plugin,见 §15                                                         |
@@ -829,6 +834,15 @@ session 里 ACP 的 `configOptions` 用 ACP 自己的字段表达同样的东西
 
 **自带模型(CYC-300,codex)。** 主人自己的模型服务商(`providers.json`,key 只在 daemon,任何答复只有 `hasKey`)的模型,id 是 `<服务商 id>/<模型 id>`。`_cycle/agents` 返回的 codex `configSchema` 的 `model.oneOf` 里,daemon 现算地追加它们,每项 `_meta["cycle/provider"] = {id, name}`,并带 `cycle/efforts`;这些项不进上面说的缓存。一个 session 要么在 agent 自己的模型上,要么在主人的模型上,由它开始时的模型决定:daemon 在发给 agent 的 `session/new`、`session/resume` 的 `_meta["cycle/model"]` 里带上这个模型。session 里 adapter 报的 `model` 选项只列同一种,另一种的 `setConfigOption` 被拒绝(`-32602`)。每个模型的可选档位由服务商在 pi-ai 清单里的支持集合决定,含 `max` 时不丢掉;上下文窗口是该模型的真实窗口,`usage_update.size` 报 Codex 的有效窗口(真实窗口的 95%)。服务商变化时 daemon 向所有客户端发 `_cycle/providers_changed`(参数 `{}`),客户端重读 `_cycle/providers/list` 和 `_cycle/agents`。决定见 `.agents/notes/2026-11-24-codex-own-models-through-a-pi-ai-gateway.md`。
 
+**团队模型(CYC-302,codex)。** 公司账号登录后,桌面端主进程为每个环境(本机、每个远端 daemon)各铸一把个人 Virtual Key,经 L1 单向交给该环境的 daemon;daemon 以 `0600` 存在自己的数据目录(`team-provider.json`,与 `providers.json` 分开,列入 agent 禁读清单),并立即用它读网关的 `/v1/models`。
+
+- `_cycle/team/set`:参数 `{sub, tokenId, token, label, gatewayUrl}`。`gatewayUrl` 只能是 `https:`,或 loopback(`127.0.0.1`、`localhost`、`[::1]`)上的 `http:`,不得带用户名或密码。答复是最新的 `TeamStatus`。
+- `_cycle/team/clear`:参数 `{revoke?: boolean}`。删本地凭证和目录缓存;`revoke: true` 时 daemon 先尽力用本地 Key 吊销一次(失败不阻塞删盘)。答复是最新状态。
+- `_cycle/team/status`、`_cycle/team/refresh`:参数 `{}`,答复 `TeamStatus`:`state`(`disconnected` / `connecting` / `connected` / `error`)、`sub`、`tokenId`、`label`、`reason`(`unauthorized` / `unreachable` / `gateway_error` / `empty_catalog` / `other` 或 `null`,固定词,不是报错正文)、`syncedAt`,以及 `models`(每项 `id`、`ref`、`name`、`vendor`、`vendorName`、`contextWindow`、`efforts`)。
+- **token 只进不出**:任何答复、通知和日志都不含 `token` 原文或原始异常堆栈。
+- 状态或目录变化时 daemon 向所有客户端发 `_cycle/team_changed`(参数 `{}`,不含密钥),成功拉到目录或清除时另发 `_cycle/providers_changed`,客户端重读 `_cycle/agents`。团队模型的引用是 `team/<网关模型 id>`,由 daemon 现算追加到 codex 的 `configSchema`,`_meta["cycle/provider"] = {id: "team:<vendor>", name: <厂商名>}`(`OpenAI` / `Anthropic` / `DeepSeek` / `Z.AI`),不进缓存。
+- 旧 daemon 不认这些方法时答 `-32601`,客户端当作未连接。
+
 agent 自己改了配置(例如 Claude 在 plan 模式里被批准后切回常规模式),通过 `config_option_update` 回报;daemon 把变化写进索引的 `config`,恢复时才不会把它改回去。
 
 **标题**:agent 的 `session_info_update.title` 只在用户没有改过名的 session 上生效:`_cycle/session/set_title` 设置的标题优先,之后 agent 给的标题忽略。agent 给出的标题写入索引,`session/list` 的 `_meta.title` 反映它,并发 `_cycle/session_list_changed`。
@@ -1418,3 +1432,26 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 - Restart recovery (`recover(false)`) deliberately does not count an attempt: a planned restart is not an agent failure, so repeated restarts never exhaust `maxAttempts`. This departs from the Spec on purpose; crashes (`agentExited`, lost daemon) still count.
 - A slot enqueued without a capability takes the first capability of the daemon that fits its role. Callers should pass one; backfilled slots always get the configured agent.
 - Narrowed scope: criteria 1 and 4 are proven against the scheduler and hub API. The real Engine/flows and CI paths do not yet run through the scheduler (CYC-583). In node mode the Loop only recovers at startup.
+
+## 18. 云端网关凭证(`_cycle/gateway/*`)
+
+桌面端登录后向 `cloud/gateway` 为每个已连接环境(本机和每个 SSH 远端 daemon)各铸造一个 `cyc_gw_` 环境令牌,经本节三个方法**单向下发**给该环境的 daemon。daemon 把它存在 `<dataDir>/gateway.json`,供以后 daemon 内的模块(团队模型、团队 MCP Hub)访问网关。schema 在 `@cycle/protocol`(`packages/protocol/src/gateway.ts`),客户端方法为 `gatewayStatus()`、`gatewaySet()`、`gatewayClear()`。与 `_cycle/team/*` 无关,各自独立。理由见决定笔记 [2026-11-29-desktop-login-via-cloud-gateway](../.agents/notes/2026-11-29-desktop-login-via-cloud-gateway.md)。
+
+| 方法                    | 参数                                      | 响应                                                          |
+| ----------------------- | ----------------------------------------- | ------------------------------------------------------------- |
+| `_cycle/gateway/status` | `{}`                                      | `{configured, baseUrl?, userId?, email?, label?, updatedAt?}` |
+| `_cycle/gateway/set`    | `{baseUrl, token, userId, email?, label}` | `{}`                                                          |
+| `_cycle/gateway/clear`  | `{}`                                      | `{}`                                                          |
+
+- **`status`**:**永不返回令牌,也不返回它的哈希**。没有 `gateway.json`、文件被清空或损坏时返回 `{configured: false}`。
+- **`set`**:替换已有凭证。校验:
+  - `baseUrl`:合法 URL,只允许 `https:` 或回环 `http:`(`127.0.0.1`、`localhost`、`[::1]`),不含 query 和 fragment,去掉末尾 `/`;
+  - `token`:以 `cyc_gw_` 开头,长 8–512,单行(不含换行、回车、空字节);
+  - `userId`:1–128 个字符;`label`:1–100 个字符;`email`:可选,至多 254 个字符。
+  - daemon 原子写入 `gateway.json`:临时文件写完 `chmod 0600`,再 `rename` 覆盖;内容含 `version: 1`、上述字段和 `updatedAt`(ISO 时间)。
+- **`clear`**:删除 `gateway.json`;文件不存在时同样返回 `{}`(幂等)。
+- **安全边界**:
+  - `gateway.json` 模式 0600,并在 `protectedFiles` 里,agent 读不到;
+  - 令牌不进任何 agent 子进程的环境,不写日志,不进错误消息;
+  - 每个 daemon 只持有属于自己那台环境的令牌,不与其他环境共享。
+- **兼容**:这三个方法不设能力位。旧 daemon 不认识它们,回 JSON-RPC `-32601`;桌面端据此把该环境记为"不支持",不影响其他功能。

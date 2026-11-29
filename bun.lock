@@ -39,6 +39,7 @@
       "dependencies": {
         "@cycle/analytics": "workspace:*",
         "@cycle/client": "workspace:*",
+        "@cycle/model-gateway": "workspace:*",
         "@cycle/oidc": "workspace:*",
         "@cycle/protocol": "workspace:*",
         "@cycle/ui": "workspace:*",
@@ -56,6 +57,16 @@
         "@types/react-dom": "^19.3.0",
         "node-api-headers": "1.9.0",
         "playwright": "1.65.1",
+      },
+    },
+    "cloud/gateway": {
+      "name": "@cycle/gateway",
+      "version": "0.0.0",
+      "dependencies": {
+        "zod": "catalog:",
+      },
+      "devDependencies": {
+        "@cycle/oidc": "workspace:*",
       },
     },
     "cloud/loop": {
@@ -307,6 +318,8 @@
     "@cycle/daemon": ["@cycle/daemon@workspace:apps/daemon"],
 
     "@cycle/desktop": ["@cycle/desktop@workspace:apps/desktop"],
+
+    "@cycle/gateway": ["@cycle/gateway@workspace:cloud/gateway"],
 
     "@cycle/harness-agy": ["@cycle/harness-agy@workspace:harness/agy"],
 

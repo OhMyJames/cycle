@@ -50,6 +50,11 @@ import {
   foldersList,
   fsList,
   fsRead,
+  type GatewaySetParams,
+  type GatewayStatus,
+  gatewayClear,
+  gatewaySet,
+  gatewayStatus,
   gitBranches,
   META,
   type ModelProvider,
@@ -96,6 +101,8 @@ import {
   storageClean,
   storageRead,
   TERMINAL_NOTIFICATIONS,
+  type TeamCredentials,
+  type TeamStatus,
   type TerminalAttached,
   TerminalChangedSchema,
   type TerminalInfo,
@@ -104,6 +111,10 @@ import {
   type TerminalReset,
   TerminalResetSchema,
   type Trust,
+  teamClear,
+  teamRefresh,
+  teamSet,
+  teamStatus,
   terminalAttach,
   terminalClose,
   terminalCreate,
@@ -202,6 +213,8 @@ export type ClientEvents = {
   connectorsChanged?: () => void;
   /** The owner's model providers were added, changed or removed: read them and the agents again (docs/protocol.md §10). */
   providersChanged?: () => void;
+  /** The team models' state or catalog changed: read `teamStatus()` again (docs/protocol.md §10 "团队模型"). */
+  teamChanged?: () => void;
   /**
    * The daemon's update state changed: a phase began, or the switch is done (then `pending` is gone). Sent only to a
    * client that says it takes it, which this one does when it has this handler (docs/protocol.md §3, CYC-547).
@@ -747,6 +760,28 @@ export class CycleClient {
     await this.#call(providersRemove, { id });
   }
 
+  // ---- the team models (docs/protocol.md §10 "团队模型") ----
+
+  /** The state and models of the team catalog. The key is never in it. */
+  async teamStatus(): Promise<TeamStatus> {
+    return this.#call(teamStatus, {});
+  }
+
+  /** Hands the daemon this environment's key. It goes in and never comes out. */
+  async setTeamCredentials(credentials: TeamCredentials): Promise<TeamStatus> {
+    return this.#call(teamSet, credentials);
+  }
+
+  /** Deletes the daemon's saved key and catalog; `revoke` asks it to try to revoke the key first. */
+  async clearTeamCredentials(options: { revoke?: boolean } = {}): Promise<TeamStatus> {
+    return this.#call(teamClear, options.revoke === undefined ? {} : { revoke: options.revoke });
+  }
+
+  /** Reads the catalog again with the saved key. */
+  async refreshTeamModels(): Promise<TeamStatus> {
+    return this.#call(teamRefresh, {});
+  }
+
   // ---- the vault (docs/protocol.md §6 "环境") ----
 
   #vault(): void {
@@ -769,6 +804,23 @@ export class CycleClient {
   async removeVaultItem(key: string): Promise<void> {
     this.#vault();
     await this.#call(vaultRemove, { key });
+  }
+
+  // ---- the cloud gateway credential (docs/protocol.md §18) ----
+  // No capability gate: an old daemon answers -32601, which the caller reads as "unsupported".
+
+  /** Whether the daemon keeps a gateway credential, and whose. Never the token. */
+  async gatewayStatus(): Promise<GatewayStatus> {
+    return this.#call(gatewayStatus, {});
+  }
+
+  /** Keeps the credential at the daemon, replacing any. The token goes to the daemon and is kept nowhere else. */
+  async gatewaySet(params: GatewaySetParams): Promise<void> {
+    await this.#call(gatewaySet, params);
+  }
+
+  async gatewayClear(): Promise<void> {
+    await this.#call(gatewayClear, {});
   }
 
   // ---- plugins (docs/protocol.md §15) ----
@@ -1148,6 +1200,11 @@ export class CycleClient {
         NOTIFICATIONS.providersChanged,
         (p: unknown) => p as object,
         () => this.#events.providersChanged?.(),
+      )
+      .onNotification(
+        NOTIFICATIONS.teamChanged,
+        (p: unknown) => p as object,
+        () => this.#events.teamChanged?.(),
       )
       .onNotification(
         NOTIFICATIONS.daemonUpdate,

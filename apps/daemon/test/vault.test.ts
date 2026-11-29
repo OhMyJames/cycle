@@ -71,10 +71,12 @@ test("a key set in the vault is the value an environment's secret gets", async (
   expect(variables).toEqual({ GH_TOKEN: "gh-work-1" });
 });
 
-test("the files kept from agents are the secrets and the provider keys, by their path and where a link leads", async () => {
+test("the files kept from agents are the secrets, the provider keys, the gateway credential and the team key, by their path and where a link leads", async () => {
   const { mkdir, symlink } = await import("node:fs/promises");
   const { hasSecrets, protectedFiles } = await import("../src/secrets.ts");
-  const { providersPath, secretsPath } = await import("../src/data-dir.ts");
+  const { gatewayPath, providersPath, secretsPath, teamProviderPath } = await import(
+    "../src/data-dir.ts"
+  );
   // Not there yet: the paths stand for files made later.
   const there = await (await import("node:fs/promises")).realpath(dir);
   expect(protectedFiles(dir)).toEqual([
@@ -83,6 +85,10 @@ test("the files kept from agents are the secrets and the provider keys, by their
       join(there, "secrets.env"),
       providersPath(dir),
       join(there, "providers.json"),
+      gatewayPath(dir),
+      join(there, "gateway.json"),
+      teamProviderPath(dir),
+      join(there, "team-provider.json"),
     ]),
   ]);
   expect(hasSecrets(dir)).toBe(false);

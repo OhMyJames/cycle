@@ -1,18 +1,22 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isUiEvent } from "@cycle/analytics/events";
 import { commandChannel, sshChannel, sshCommand } from "@cycle/client";
+import { PortalClient, resolveTeamGatewayUrl } from "@cycle/model-gateway";
 import type { OidcClient } from "@cycle/oidc";
 import { resolveLanguage, type Translator, translatorFor, type UpdateState } from "@cycle/ui";
 import {
+  type AccountStatus,
   API_METHODS,
   type AppEvent,
   channel,
   EVENT_CHANNEL,
   type LocationConfig,
+  type TeamStatus,
 } from "@cycle/ui/api";
 import {
   app,
@@ -37,6 +41,7 @@ import { createBrowserHost } from "./browser-host.ts";
 import { createBrowserView } from "./browser-view.ts";
 import { dispatch, type Handlers } from "./dispatch.ts";
 import { fileEnvironments } from "./environments.ts";
+import { GatewayProvisioner } from "./gateway-provisioner.ts";
 import { extensionOf, imageBytes, imageFileName, isClipboardType } from "./image-out.ts";
 import {
   actOnGraph,
@@ -64,6 +69,7 @@ import { dismissAlert, noticePoller, showAlert } from "./loop-alerts.ts";
 import { ConnectionManager } from "./manager.ts";
 import { memoryPreferencesStore, type PreferencesStore, startPreferences } from "./preferences.ts";
 import { fileSettings } from "./settings.ts";
+import { TeamModelsManager } from "./team-models.ts";
 import { createPageSwitch } from "./ui-page.ts";
 import type { UiStore } from "./ui-store.ts";
 import { checkEverything, UiUpdater, type UiUpdaterDeps } from "./ui-updater.ts";
@@ -245,9 +251,13 @@ export const startApp = async (options: AppOptions) => {
       ? { socket: options.loop.socket, actor: () => preferences.state().loopActor }
       : undefined;
 
+  // The location a connection came up on gets the company's models (team-models.ts); set once the manager exists.
+  let onConnected: ((locationId: string) => void) | undefined;
   const emit = (event: AppEvent) => {
     if (window !== undefined && !window.isDestroyed())
       window.webContents.send(EVENT_CHANNEL, event);
+    if (event.type === "location-status" && event.state === "connected")
+      onConnected?.(event.locationId);
   };
   // Loop's run state follows its event stream: the feed asks `events/list` after the last `seq` it has and tells the page
   // when the run state changed. Without a Loop server on this computer there is nothing to follow.
@@ -262,6 +272,12 @@ export const startApp = async (options: AppOptions) => {
   // Before anything is connected: until the person is signed in, no location is, and no session is read.
   let opened = false;
   let connectWhenOpen = false;
+  // The cloud credential's provisioner (gateway-provisioner.ts) is made once the manager is.
+  let provisioner: GatewayProvisioner | undefined;
+  const withGateway = (status: AccountStatus): AccountStatus => {
+    const gateway = status.open ? provisioner?.summary() : undefined;
+    return gateway === undefined ? status : { ...status, gateway };
+  };
   const account = new Account({
     client: options.account.client,
     store: options.account.store,
@@ -270,10 +286,22 @@ export const startApp = async (options: AppOptions) => {
     track: (name, props) => analytics.track(name, props as never),
     log: (message) => console.warn(`[account] ${message}`),
     onChange: (status) => {
-      emit({ type: "account", account: status });
+      emit({ type: "account", account: withGateway(status) });
       if (status.open && !opened && connectWhenOpen) void manager.connectAll();
+      // Signed in (or as someone else): every connected location gets this account's key.
+      team?.onAccount(status.open ? account.sub() : undefined);
       opened = status.open;
     },
+  });
+  let team: TeamModelsManager | undefined;
+  const offTeam = async (): Promise<TeamStatus> => ({
+    state: "disconnected",
+    sub: null,
+    tokenId: null,
+    label: null,
+    reason: null,
+    syncedAt: null,
+    models: [],
   });
   // Not waited for here: the window opens at once and says it is starting; the page's first question (`account`) is
   // answered once the login is confirmed with the provider (at most STARTUP_CHECK_MS).
@@ -290,6 +318,7 @@ export const startApp = async (options: AppOptions) => {
     emit,
     track: (name, props) => analytics.track(name, props),
     promptSuggestions: () => preferences.state().promptSuggestions,
+    connected: (location) => void provisioner?.connected(location),
     // A connector's sign-in page: the manager only hands over a web address (connector-auth.ts checks it).
     openBrowser: (url) => shell.openExternal(url),
     attention: notifyAttention({
@@ -314,7 +343,48 @@ export const startApp = async (options: AppOptions) => {
     },
     revealPath: (path) => shell.showItemInFolder(path),
   });
+  provisioner = new GatewayProvisioner({
+    baseUrl: () => account.client().issuer,
+    accessToken: () => account.accessToken(),
+    accountIdentity: () => account.identity(),
+    isOnline: () => account.status().state === "signed-in",
+    onUnauthorized: () => void account.renewNow().catch(() => undefined),
+    locations: () => manager.connectedLocations(),
+    onChange: () => emit({ type: "account", account: withGateway(account.status()) }),
+    track: (name, props) => analytics.track(name, props),
+    log: (message) => console.warn(`[gateway] ${message}`),
+  });
+  account.onSignOut(({ reason }) => provisioner?.clearAll(reason) ?? Promise.resolve());
+  account.onSignIn(() => void provisioner?.syncAll("sign_in", { force: true }));
   await manager.init();
+  // The company's models (CYC-302). A gateway address that is not allowed (`CYCLE_LLM_PORTAL`) turns them off.
+  try {
+    const gatewayUrl = resolveTeamGatewayUrl();
+    const host = manager.teamHost();
+    const mine = new TeamModelsManager({
+      account: {
+        sub: () => account.sub(),
+        accessToken: () => account.accessToken(),
+      },
+      portal: new PortalClient(gatewayUrl),
+      gatewayUrl,
+      ...host,
+      // Several computers may share a name: the data directory tells this install apart.
+      localId: createHash("sha256").update(app.getPath("userData")).digest("hex"),
+      track: (name, props) => analytics.track(name, props as never),
+      log: (message) => console.warn(`[team] ${message}`),
+      changed: (locationId) => emit({ type: "team", locationId }),
+    });
+    team = mine;
+    account.onSignOut(({ switched }) => mine.signOut({ switched }));
+    onConnected = (locationId) => void mine.sync(locationId, "auto");
+    // The login may have been confirmed before the models were set up.
+    mine.onAccount(account.status().open ? account.sub() : undefined);
+  } catch (error) {
+    console.warn(
+      `[team] the company models are off: ${error instanceof Error ? error.name : "error"}`,
+    );
+  }
   analytics.track("app_launched", {
     remote_locations: (await manager.locations()).locations.filter((e) => e.kind === "remote")
       .length,
@@ -420,12 +490,21 @@ export const startApp = async (options: AppOptions) => {
     setPreferences: (change: unknown) => preferences.set(change),
     account: async () => {
       await accountReady;
-      return account.status();
+      return withGateway(account.status());
     },
     signIn: () => account.signIn(),
     cancelSignIn: () => account.cancelSignIn(),
     signOut: () => account.signOut(),
+    syncGateway: async () => {
+      await provisioner?.syncAll("manual", { force: true });
+    },
     analytics: () => usage.status(),
+    teamModelsStatus: async (locationId: unknown) =>
+      team?.status(String(locationId)) ?? (await offTeam()),
+    refreshTeamModels: async (locationId: unknown) =>
+      team?.refresh(String(locationId)) ?? (await offTeam()),
+    reconnectTeamModels: async (locationId: unknown) =>
+      team?.reconnect(String(locationId)) ?? (await offTeam()),
     loopProjects: async () => {
       return options.loop
         ? await readLoopProjects(options.loop.socket)

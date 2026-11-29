@@ -51,6 +51,16 @@ export type ManagerOptions = {
    * it, nothing is said, and the daemon keeps what it was told last.
    */
   promptSuggestions?: () => boolean;
+  /** A location's connection is up (first connect, or back after a drop): the cloud credential is brought to it. */
+  connected?: (location: ConnectedLocation) => void;
+};
+
+/** A connected location, as the cloud credential's provisioner sees it. */
+export type ConnectedLocation = {
+  id: string;
+  kind: "local" | "remote";
+  name: string;
+  client: CycleClient;
 };
 
 /** Reports one event of the dictionary in @cycle/analytics. */
@@ -155,10 +165,39 @@ export class Runtime {
     return agentOf(row?.agent ?? connection?.madeAgent.get(sessionId) ?? "");
   }
 
+  #connectedOf(locationId: string, connection: Connection): ConnectedLocation {
+    return {
+      id: locationId,
+      kind: this.kindOf(locationId),
+      name: this.nameOf(locationId),
+      client: connection.client,
+    };
+  }
+
+  /** The locations that are connected now. */
+  connectedLocations(): ConnectedLocation[] {
+    return [...this.#connections]
+      .filter(([, connection]) => connection.status.state === "connected")
+      .map(([id, connection]) => this.#connectedOf(id, connection));
+  }
+
   connection(locationId: string): Connection {
     const connection = this.#connections.get(locationId);
     if (connection === undefined) throw new Error("Not connected to that location");
     return connection;
+  }
+
+  /** The locations that are connected now (for the team models, CYC-302). */
+  connectedIds(): string[] {
+    return [...this.#connections]
+      .filter(([, c]) => c.status.state === "connected")
+      .map(([id]) => id);
+  }
+
+  /** The client of a location that is connected, or undefined. */
+  connectedClient(locationId: string): CycleClient | undefined {
+    const connection = this.#connections.get(locationId);
+    return connection?.status.state === "connected" ? connection.client : undefined;
   }
 
   /** Whether `connection` is still the one of its location: not closed, removed or replaced since. */
@@ -307,6 +346,7 @@ export class Runtime {
         agentAuthCompleted: (completed) => this.#hooks.authCompleted(locationId, completed),
         connectorsChanged: () => this.emit({ type: "connectors", locationId }),
         providersChanged: () => this.emit({ type: "providers", locationId }),
+        teamChanged: () => this.emit({ type: "team", locationId }),
         daemonUpdate: (state) => this.emit(drainingEvent(locationId, state)),
         pluginsChanged: (agentId) => this.emit({ type: "plugins", locationId, agentId }),
         planUsage: (agent, usage) => this.emit({ type: "plan-usage", locationId, agent, usage }),
@@ -345,6 +385,8 @@ export class Runtime {
               .then((told) => this.emit(drainingEvent(locationId, told)))
               .catch(() => undefined);
           }
+          if (state === "connected")
+            this.options.connected?.(this.#connectedOf(locationId, connection));
           if (state === "connected" && was === "reconnecting") {
             void this.#hooks.refresh(locationId, connection, true).catch(() => undefined);
           }

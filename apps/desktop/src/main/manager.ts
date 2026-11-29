@@ -14,7 +14,7 @@ import { SessionWatcher } from "./watcher.ts";
 
 export { connectorProblemOf, pluginProblemOf, terminalProblemOf } from "./actions.ts";
 export { formAnswerOf } from "./pending.ts";
-export type { ManagerOptions, Tracker } from "./runtime.ts";
+export type { ConnectedLocation, ManagerOptions, Tracker } from "./runtime.ts";
 export type { AttentionNotice, AttentionRound, AttentionSink } from "./watcher.ts";
 
 /**
@@ -88,6 +88,23 @@ export class ConnectionManager extends LocationActions implements ManagerApi {
 
   async locations() {
     return this.#runtime.snapshot();
+  }
+
+  /** The locations that are connected now (for the cloud credential, gateway-provisioner.ts). */
+  connectedLocations() {
+    return this.#runtime.connectedLocations();
+  }
+
+  /** What the team models (team-models.ts) need to know of the connections. */
+  teamHost() {
+    return {
+      connected: () => this.#runtime.connectedIds(),
+      clientOf: (locationId: string) => this.#runtime.connectedClient(locationId),
+      describe: (locationId: string) => ({
+        name: this.#runtime.nameOf(locationId),
+        kind: this.#runtime.kindOf(locationId),
+      }),
+    };
   }
 
   connectAll(): Promise<void> {

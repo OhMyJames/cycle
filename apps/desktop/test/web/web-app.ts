@@ -192,6 +192,34 @@ export const startWebApp = async (options: WebAppOptions): Promise<WebApp> => {
     signIn: () => account.signIn(),
     cancelSignIn: () => account.cancelSignIn(),
     signOut: () => account.signOut(),
+    syncGateway: () => undefined,
+    teamModelsStatus: () => ({
+      state: "disconnected" as const,
+      sub: null,
+      tokenId: null,
+      label: null,
+      reason: null,
+      syncedAt: null,
+      models: [],
+    }),
+    refreshTeamModels: () => ({
+      state: "disconnected" as const,
+      sub: null,
+      tokenId: null,
+      label: null,
+      reason: null,
+      syncedAt: null,
+      models: [],
+    }),
+    reconnectTeamModels: () => ({
+      state: "disconnected" as const,
+      sub: null,
+      tokenId: null,
+      label: null,
+      reason: null,
+      syncedAt: null,
+      models: [],
+    }),
     copyText: (text) => {
       if (typeof text !== "string") return false;
       copied.push(text);

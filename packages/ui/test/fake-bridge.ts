@@ -522,6 +522,33 @@ export const fakeBridge = (
       providers: providers.list.map((p) => ({ ...p, models: [...p.models] })),
       kinds: providers.kinds ?? [],
     })),
+    teamModelsStatus: record("teamModelsStatus", async (_location: string) => ({
+      state: "disconnected" as const,
+      sub: null,
+      tokenId: null,
+      label: null,
+      reason: null,
+      syncedAt: null,
+      models: [],
+    })),
+    refreshTeamModels: record("refreshTeamModels", async (_location: string) => ({
+      state: "disconnected" as const,
+      sub: null,
+      tokenId: null,
+      label: null,
+      reason: null,
+      syncedAt: null,
+      models: [],
+    })),
+    reconnectTeamModels: record("reconnectTeamModels", async (_location: string) => ({
+      state: "disconnected" as const,
+      sub: null,
+      tokenId: null,
+      label: null,
+      reason: null,
+      syncedAt: null,
+      models: [],
+    })),
     providerCatalog: record(
       "providerCatalog",
       async (_location: string, kind: string) => providers.catalog?.[kind] ?? [],
@@ -723,6 +750,7 @@ export const fakeBridge = (
       account = { state: "signed-out", open: false, signingIn: false };
       listener?.({ type: "account", account });
     }),
+    syncGateway: record("syncGateway", async () => {}),
     track: record("track", async () => {}),
     analytics: record("analytics", async () => options.analytics ?? off),
     setAnalytics: record("setAnalytics", async (enabled: boolean) => ({

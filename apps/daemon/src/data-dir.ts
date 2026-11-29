@@ -29,3 +29,7 @@ export const trustPath = (dataDir: string): string => join(dataDir, "trust.json"
 export const providersPath = (dataDir: string): string => join(dataDir, "providers.json");
 /** Values an environment's secrets name, read when they are used and never kept elsewhere (docs/protocol.md §6 "环境"). */
 export const secretsPath = (dataDir: string): string => join(dataDir, "secrets.env");
+/** The cloud gateway credential the desktop hands this machine: private to the account (docs/protocol.md §18). */
+export const gatewayPath = (dataDir: string): string => join(dataDir, "gateway.json");
+/** The personal key the main process minted for this environment, and who it is for: private to the account (docs/protocol.md §10). */
+export const teamProviderPath = (dataDir: string): string => join(dataDir, "team-provider.json");
