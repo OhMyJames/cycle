@@ -104,7 +104,7 @@ export interface Forge {
     budget: { ciRound: number; maxCiRetries: number },
   ): Promise<{ ok: true; runIds: string[] } | Failed>;
   comment(at: At, pr: string, bodyPath: string): Promise<{ ok: true } | Failed>;
-  /** Turns auto-merge (squash) on or off. */
+  /** Turns auto-merge on or off (squash on GitHub; GitLab follows the configured `MergeMethod`). */
   autoMerge(at: At, pr: string, on: boolean): Promise<{ ok: true } | Failed>;
   autoMergeOn(at: At, pr: string): Promise<ReadAutoMergeResult>;
   /** The paths the pull request changes. */
@@ -117,4 +117,11 @@ export interface Forge {
   mergeAt(at: At, pr: string, sha: string): Promise<{ ok: true } | Failed>;
   /** The pull request's current head commit, state, draft flag and base branch. */
   prHead(at: At, pr: string): Promise<PrHeadResult>;
+  /**
+   * Cancels the pull request's running pipeline, for closing or abandoning it (CYC-397). A forge whose closing
+   * already stops CI (GitHub) returns `{ ok: true }` without doing anything.
+   */
+  cancelPipeline(at: At, pr: string): Promise<{ ok: true } | Failed>;
 }
+
+export type MergeMethod = "squash" | "ff";

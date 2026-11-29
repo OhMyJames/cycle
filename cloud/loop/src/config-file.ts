@@ -7,6 +7,7 @@ import { chmod, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
+import { parseGitlabUrl } from "./ports/gitlab.ts";
 import type { Config } from "./types.ts";
 
 const text = z.string().trim().min(1);
@@ -172,8 +173,14 @@ export const ConfigFileSchema = z.object({
   repo: z
     .object({
       url: text,
-      /** Checked in `parseConfigFile`, so the error can name the Project. Only `github` is supported (CYC-397 is GitLab). */
+      /** Checked in `parseConfigFile`, so the error can name the Project. `github` or `gitlab` (CYC-397). */
       forge: z.string().optional(),
+      /** GitLab access token (`api` scope, sent as PRIVATE-TOKEN). Only the forge holds it; never logged. */
+      token: text.optional(),
+      /** How GitLab merges; left out keeps the current behaviour (squash). */
+      mergeMethod: z.enum(["squash", "ff"]).optional(),
+      /** Required CI check names; a name also matches parallel shards such as `unit-host 1/2`. Left out means the defaults. */
+      ciChecks: z.array(text).min(1).optional(),
     })
     .optional(),
   /** Minutes the loop stops taking new work items while the daemon has a downloaded version waiting to switch (CYC-561). 0 means not at all. */
@@ -227,10 +234,21 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
     throw new Error(`${source}: invalid ${issue?.path.join(".") ?? "value"}: ${issue?.message}`);
   }
   const forge = parsed.data.repo?.forge;
-  if (forge !== undefined && forge !== "github")
+  if (forge !== undefined && forge !== "github" && forge !== "gitlab")
     throw new Error(
-      `${source}: Project ${parsed.data.projectKey}: unsupported repo.forge "${forge}"; only "github" is supported`,
+      `${source}: Project ${parsed.data.projectKey}: unsupported repo.forge "${forge}"; supported: "github", "gitlab"`,
     );
+  if (forge === "gitlab") {
+    const repo = parsed.data.repo;
+    if (repo?.token === undefined)
+      throw new Error(
+        `${source}: Project ${parsed.data.projectKey}: repo.token is required for forge "gitlab"`,
+      );
+    if (parseGitlabUrl(repo.url) === null)
+      throw new Error(
+        `${source}: Project ${parsed.data.projectKey}: repo.url is not a GitLab project URL`,
+      );
+  }
   for (const name of ["repoRoot", "stateDir"] as const) {
     if (!isAbsolute(parsed.data[name]))
       throw new Error(`${source}: ${name} must be an absolute path`);
