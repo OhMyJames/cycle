@@ -1,0 +1,134 @@
+# Builds, smoke-tests, publishes, and deploys @cycle/gateway (cloud/gateway).
+#
+#   pull_request       runs @cycle/gateway tests, builds the container image, and verifies /gateway/health
+#                      plus OIDC discovery inside the running container (no push, no deploy).
+#   push to main       does the same, pushes an immutable digest-pinned image to GHCR, and triggers the
+#                      restricted infra-sgp self-hosted runner in the `gateway-production` environment.
+#   workflow_dispatch  re-runs build & deploy from main (dry-run only on other branches).
+
+name: gateway-deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cloud/gateway/**"
+      - "deploy/gateway/**"
+      - ".github/workflows/gateway-deploy.yml"
+      - "package.json"
+      - "bun.lock"
+  pull_request:
+    paths:
+      - "cloud/gateway/**"
+      - "deploy/gateway/**"
+      - ".github/workflows/gateway-deploy.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: gateway-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.publish.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Run @cycle/gateway tests
+        run: bun test ./cloud/gateway/test
+
+      - name: Validate deploy script syntax
+        run: bash -n deploy/gateway/deploy.sh
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/gateway/Dockerfile
+          load: true
+          tags: cycle-gateway:smoke
+          cache-from: type=gha,scope=cycle-gateway
+          cache-to: type=gha,mode=max,scope=cycle-gateway
+
+      - name: Smoke-test container (/gateway/health and OIDC discovery)
+        run: |
+          DATA_DIR="$(mktemp -d)"
+          trap 'docker rm -f cycle-gateway-smoke >/dev/null 2>&1 || true; rm -rf "$DATA_DIR"' EXIT
+          chmod 0777 "$DATA_DIR"
+          docker run -d --name cycle-gateway-smoke \
+            --read-only \
+            --tmpfs /tmp:size=32m,noexec,nosuid,nodev \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            -p 127.0.0.1:18170:8787 \
+            -v "$DATA_DIR:/data" \
+            -e CYCLE_GATEWAY_BASE_URL=https://cycle.ops.shrimpdot.ai/gateway \
+            -e CYCLE_GATEWAY_UPSTREAM_ISSUER=https://sso.shrimpdot.ai/application/o/cycle-gateway/ \
+            -e CYCLE_GATEWAY_UPSTREAM_CLIENT_ID=smoke-client \
+            -e CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET=smoke-secret \
+            cycle-gateway:smoke
+
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18170/gateway/health | grep -q '"ok":true'; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18170/gateway/health | grep -q '"ok":true'
+          curl -fsS http://127.0.0.1:18170/gateway/.well-known/openid-configuration \
+            | jq -e '.issuer == "https://cycle.ops.shrimpdot.ai/gateway"' >/dev/null
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push digest-pinned image to GHCR
+        id: push
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/gateway/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/ohmyjames/cycle-gateway:sha-${{ github.sha }}
+            ghcr.io/ohmyjames/cycle-gateway:latest
+          cache-from: type=gha,scope=cycle-gateway
+
+      - name: Export immutable image reference
+        id: publish
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          echo "image_ref=ghcr.io/ohmyjames/cycle-gateway@${{ steps.push.outputs.digest }}" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.image_ref != ''
+    runs-on: [self-hosted, linux, x64, infra-sgp-gateway]
+    environment: gateway-production
+    timeout-minutes: 5
+    steps:
+      - name: Deploy immutable image to infra-sgp
+        run: sudo -n /usr/local/sbin/deploy-cycle-gateway "${{ needs.build.outputs.image_ref }}"

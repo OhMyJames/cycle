@@ -13,6 +13,7 @@ on:
       - "**.md"
       - "docs/**"
       - ".agents/**"
+      - "deploy/**"
   workflow_dispatch:
 
 # One at a time, in order: a later commit's page must not be put over by an earlier one that was waiting.

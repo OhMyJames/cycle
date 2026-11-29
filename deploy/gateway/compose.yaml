@@ -1,0 +1,58 @@
+# Cycle cloud control-plane gateway (cloud/gateway, CYC-578).
+# Runs on infra-sgp behind Caddy (NetBird overlay only) on loopback port 18170
+# (host port 8787 is occupied by clawdotx-cloud).
+#
+# Expected host layout under /opt/cycle-gateway:
+#   /opt/cycle-gateway/compose.yaml   (synced from deploy/gateway/compose.yaml)
+#   /opt/cycle-gateway/.env           (root:root 0600, runtime secrets; never managed by CI)
+#   /opt/cycle-gateway/image.env      (CYCLE_GATEWAY_IMAGE=ghcr.io/ohmyjames/cycle-gateway@sha256:...)
+#   /opt/cycle-gateway/data           (10001:10001 0700, gateway.db + signing-key.json)
+#   /opt/cycle-gateway/backups        (root:root 0700, pre-deploy SQLite online backups)
+
+name: cycle-gateway
+
+services:
+  cycle-gateway:
+    image: ${CYCLE_GATEWAY_IMAGE:?CYCLE_GATEWAY_IMAGE is required}
+    container_name: cycle-gateway
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:18170:8787"
+    env_file:
+      - .env
+    environment:
+      CYCLE_GATEWAY_HOST: "0.0.0.0"
+      CYCLE_GATEWAY_PORT: "8787"
+      CYCLE_GATEWAY_DATA_DIR: "/data"
+    volumes:
+      - /opt/cycle-gateway/data:/data
+    stop_grace_period: 15s
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bun",
+          "-e",
+          "const base = new URL(process.env.CYCLE_GATEWAY_BASE_URL || 'https://cycle.ops.shrimpdot.ai/gateway').pathname.replace(/\\/+$/, ''); fetch('http://127.0.0.1:8787' + base + '/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1));",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 256m

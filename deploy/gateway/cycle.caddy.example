@@ -1,0 +1,44 @@
+# Caddy site block for Cycle cloud gateway (infra-sgp).
+# Install under /opt/src/infrastructure/hosts/infra-sgp/caddy/deploy/cycle.caddy
+# and add `import cycle.caddy` to Caddyfile, then validate and reload Caddy:
+#   sudo docker compose -f /opt/src/infrastructure/hosts/infra-sgp/caddy/compose.yaml exec caddy caddy validate --config /etc/caddy/Caddyfile
+#   sudo docker compose -f /opt/src/infrastructure/hosts/infra-sgp/caddy/compose.yaml exec caddy caddy reload --config /etc/caddy/Caddyfile
+
+cycle.ops.shrimpdot.ai {
+	tls {
+		dns cloudflare {env.CF_DNS_API_TOKEN}
+	}
+	log {
+		output file /var/log/caddy/cycle.ops.shrimpdot.ai.access.log {
+			roll_size 50MiB
+			roll_keep 7
+			roll_keep_for 168h
+		}
+		format filter {
+			request>headers>Authorization delete
+			request>headers>Cookie delete
+			request>headers>X-Api-Key delete
+			# Strip query strings (OAuth authorization codes / states).
+			request>uri regexp "\?.*$" "?REDACTED"
+			wrap json
+		}
+	}
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+	@overlay remote_ip 10.214.0.0/16 127.0.0.1/32 ::1/128
+	@gateway path /gateway /gateway/*
+	handle @overlay {
+		handle @gateway {
+			reverse_proxy 127.0.0.1:18170
+		}
+		handle {
+			respond "Not Found" 404
+		}
+	}
+	handle {
+		respond "Not Found" 404
+	}
+}

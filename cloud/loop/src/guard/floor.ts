@@ -10,6 +10,7 @@ export const FLOOR = [
   "packages/clawdot-plugins/session-plugins/",
   "REVIEW.md",
   ".github/",
+  "deploy/",
 ] as const;
 
 const normalizePath = (path: string): string =>
