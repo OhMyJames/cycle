@@ -229,7 +229,7 @@ test("Approve asks first; only the confirmation writes, and a failure is said, n
   await user.click(within(dialog).getByRole("button", { name: "Approve" }));
   expect(await within(dialog).findByText(/did not accept this from Loop/)).toBeTruthy();
   expect(calls.filter(([name]) => name === "loopAct")).toEqual([
-    ["loopAct", "CYC", "CYC-600", "approve", true],
+    ["loopAct", "CYC", "CYC-600", "approve", true, undefined, "drawer"],
   ]);
 });
 
@@ -256,7 +256,13 @@ test("a failed Back to Backlog in the ticket drawer is said there, and gone afte
     "Details",
   );
   await user.click(within(drawer).getByRole("button", { name: "Back to Backlog CYC-602" }));
-  await within(drawer).findByText(/could not be reached/);
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Back to Backlog" }),
+  );
+  const confirm = await screen.findByRole("alertdialog");
+  await within(confirm).findByText(/could not be reached/);
+  await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   await user.click(within(drawer).getByRole("button", { name: /Close ticket/ }));
   await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-602" })).toBeNull());
   expect(screen.queryByText(/could not be reached/)).toBeNull();
@@ -891,8 +897,13 @@ test("a state button that works reads the board again", async () => {
   const reads = () => named("loopBoard").length;
   const before = reads();
   await user.click(await screen.findByRole("button", { name: "Back to Backlog CYC-603" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Back to Backlog" }),
+  );
   await waitFor(() => expect(reads()).toBeGreaterThan(before));
-  expect(named("loopAct")).toEqual([["loopAct", "CYC", "CYC-603", "to_backlog", false]]);
+  expect(named("loopAct")).toEqual([
+    ["loopAct", "CYC", "CYC-603", "to_backlog", true, undefined, "drawer"],
+  ]);
 });
 
 test("a ticket drawer shows the text, the criteria, why it needs a person, and joins its session", async () => {
@@ -1817,8 +1828,8 @@ test("a pending Backlog ticket can be returned from the drawer with an optional 
   await user.click(within(dialog).getByRole("button", { name: "Return" }));
   await waitFor(() =>
     expect(fake.calls.filter(([name]) => name === "loopAct")).toEqual([
-      ["loopAct", "CYC", "CYC-705", "return", false, "Split into two tickets"],
-      ["loopAct", "CYC", "CYC-705", "return", false, "Split into two tickets"],
+      ["loopAct", "CYC", "CYC-705", "return", false, "Split into two tickets", "drawer"],
+      ["loopAct", "CYC", "CYC-705", "return", false, "Split into two tickets", "drawer"],
     ]),
   );
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Return CYC-705?" })).toBeNull());
@@ -2763,4 +2774,187 @@ test("Timeline: a Task Graph is drawn as a graph, the page scrolls, and the sear
   const body = document.querySelector('[data-slot="page-body"]') as HTMLElement;
   expect(body.hasAttribute("data-full")).toBe(false);
   expect(getComputedStyle(body).overflowY).toBe("auto");
+});
+
+// ---- Kanban card: server roles, column age, eligibility, all card actions (CYC-558) ----
+
+const withCards = (
+  tickets: Record<string, LoopTicket[]>,
+  roles: Record<string, string | null> = {},
+) => {
+  const base = withTickets(tickets);
+  if (base.kind !== "ok") return base;
+  return {
+    ...base,
+    columns: base.columns.map((c) => (c.name in roles ? { ...c, role: roles[c.name] } : c)),
+  } as LoopBoardAnswer;
+};
+const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000).toISOString();
+const cardOf = async (id: number) => {
+  const button = await screen.findByRole("button", { name: `Ticket ${id}` });
+  const item = button.closest("li");
+  if (!item) throw new Error("no card");
+  return within(item);
+};
+
+test("column data-role follows the server's role, not the order of the started columns", async () => {
+  await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: {
+      CYC: withCards(
+        {},
+        { "In Review": "progress", "In Progress": "blocked", Blocked: "review", Todo: null },
+      ),
+    },
+  });
+  const roleOf = async (name: string) =>
+    (await screen.findByRole("region", { name })).getAttribute("data-role");
+  expect(await roleOf("In Review")).toBe("progress");
+  expect(await roleOf("In Progress")).toBe("blocked");
+  expect(await roleOf("Blocked")).toBe("review");
+  expect(await roleOf("Todo")).toBeNull();
+});
+
+test("a card shows how long it has been in its column, but not next to a phase timer", async () => {
+  const aged = { ...ticket(810, "Todo"), statusSince: minutesAgo(180) };
+  const running = {
+    ...ticket(811, "In Progress"),
+    statusSince: minutesAgo(180),
+    phase: { name: "qa", since: minutesAgo(5) },
+  };
+  const noSince = { ...ticket(812, "Todo"), statusSince: null };
+  await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withCards({ Todo: [aged, noSince], "In Progress": [running] }) },
+  });
+  const a = await cardOf(810);
+  expect(a.getByText("3h")).toBeTruthy();
+  expect(a.getByText("3h").tagName).toBe("TIME");
+  const r = await cardOf(811);
+  expect(r.queryByText("3h")).toBeNull();
+  expect(r.getByText(/QA|qa/)).toBeTruthy();
+  const n = await cardOf(812);
+  expect(n.queryByText(/^\d+[mhd]$|<1m/)).toBeNull();
+});
+
+test("eligibility shows a ready mark, the reason when not eligible, and nothing when absent", async () => {
+  const ready = { ...ticket(820, "Todo"), eligibility: { ok: true, codes: [], summary: null } };
+  const blocked = {
+    ...ticket(821, "Todo"),
+    eligibility: {
+      ok: false,
+      codes: [],
+      summary: "Cannot hand to Loop · missing acceptance criteria",
+    },
+  };
+  const old = ticket(822, "Todo");
+  await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withCards({ Todo: [ready, blocked, old] }) },
+  });
+  const r = await cardOf(820);
+  expect(r.getByText("Ready for Loop")).toBeTruthy();
+  const b = await cardOf(821);
+  expect(b.getByText("Cannot hand to Loop · missing acceptance criteria")).toBeTruthy();
+  expect(b.queryByText("Ready for Loop")).toBeNull();
+  const o = await cardOf(822);
+  expect(o.queryByText("Ready for Loop")).toBeNull();
+  expect(document.querySelectorAll('[data-slot="loop-eligibility"]').length).toBe(2);
+});
+
+test("a card carries every action the server allows, each confirmed first, none opens the drawer", async () => {
+  const mine = {
+    ...ticket(830, "Backlog"),
+    actions: ["approve", "return", "to_todo", "to_backlog"],
+  };
+  const { user, named } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withCards({ Backlog: [mine as LoopTicket] }) },
+  } as FakeOptions);
+  const card = await cardOf(830);
+  // Cancel writes nothing and opens no drawer.
+  await user.click(card.getByRole("button", { name: "Back to Todo CYC-830" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Cancel" }),
+  );
+  expect(named("loopAct")).toEqual([]);
+  expect(screen.queryByRole("complementary", { name: "CYC-830" })).toBeNull();
+  // Confirm writes, tagged as coming from the card.
+  await user.click(card.getByRole("button", { name: "Back to Todo CYC-830" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Back to Todo" }),
+  );
+  await waitFor(() =>
+    expect(named("loopAct")).toEqual([
+      ["loopAct", "CYC", "CYC-830", "to_todo", true, undefined, "card"],
+    ]),
+  );
+  await user.click(card.getByRole("button", { name: "Back to Backlog CYC-830" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Back to Backlog" }),
+  );
+  await waitFor(() =>
+    expect(named("loopAct")[1]).toEqual([
+      "loopAct",
+      "CYC",
+      "CYC-830",
+      "to_backlog",
+      true,
+      undefined,
+      "card",
+    ]),
+  );
+  await user.click(card.getByRole("button", { name: "Approve CYC-830" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Approve" }),
+  );
+  await waitFor(() =>
+    expect(named("loopAct")[2]).toEqual([
+      "loopAct",
+      "CYC",
+      "CYC-830",
+      "approve",
+      true,
+      undefined,
+      "card",
+    ]),
+  );
+  await user.click(card.getByRole("button", { name: "Return CYC-830" }));
+  const dialog = await screen.findByRole("dialog", { name: "Return CYC-830?" });
+  await user.type(within(dialog).getByLabelText("Reason (optional)"), "why");
+  await user.click(within(dialog).getByRole("button", { name: "Return" }));
+  await waitFor(() =>
+    expect(named("loopAct")[3]).toEqual([
+      "loopAct",
+      "CYC",
+      "CYC-830",
+      "return",
+      false,
+      "why",
+      "card",
+    ]),
+  );
+  expect(screen.queryByRole("complementary", { name: "CYC-830" })).toBeNull();
+});
+
+test("an older server's pending card still offers Approve; a card chat button starts a conversation or says why not", async () => {
+  const pending = { ...ticket(840, "Backlog"), pending: { reason: "plan" } } as LoopTicket;
+  const chatty = { ...ticket(841, "Todo"), chat: "new" } as LoopTicket;
+  const { user, named, options } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withCards({ Backlog: [pending], Todo: [chatty] }) },
+    loopChat: { kind: "failed", reason: "needs_model" },
+  });
+  const p = await cardOf(840);
+  expect(p.getByRole("button", { name: "Approve CYC-840" })).toBeTruthy();
+  const c = await cardOf(841);
+  await user.click(c.getByRole("button", { name: "Chat CYC-841" }));
+  expect(await screen.findByText(/Set one in Settings/)).toBeTruthy();
+  expect(screen.queryByRole("complementary", { name: "CYC-841" })).toBeNull();
+  options.loopChat = { kind: "started", locationId: "local", sessionId: "chat-9" };
+  await user.click(c.getByRole("button", { name: "Chat CYC-841" }));
+  await waitFor(() =>
+    expect(named("loopChat")[1]).toEqual(["loopChat", "CYC", "CYC-841", undefined, "card"]),
+  );
+  await waitFor(() => expect(named("openSession").length).toBeGreaterThan(0));
 });
