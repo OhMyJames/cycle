@@ -974,23 +974,13 @@ test("Codex sign-in supports browser waiting flow locally and device_code userCo
   );
 });
 
-test("Model providers is a group of three: Subscriptions, API keys, and Team that is listed but cannot be chosen", async () => {
+test("Model providers is a group of three: Subscriptions, API keys and Team, and Team can be chosen", async () => {
   const { user } = await mount();
   await openSettings(user);
   const sections = await screen.findByRole("tablist", { name: "Settings sections" });
   const team = within(sections).getByRole("tab", { name: /Team/ }) as HTMLButtonElement;
-  expect(team.textContent).toContain("Soon");
-  expect(team.hasAttribute("data-disabled")).toBe(true);
-  await user.click(within(sections).getByRole("tab", { name: "Subscriptions" }));
-  expect(await screen.findByRole("heading", { name: "Subscriptions", level: 2 })).toBeTruthy();
-  expect(team.getAttribute("aria-disabled")).toBe("true");
-  // No tab points at a panel that is not there.
-  const controls = team.getAttribute("aria-controls");
-  expect(controls === null || document.getElementById(controls) !== null).toBe(true);
-  // The arrows can reach it, as the tabs pattern asks, and it still does not open.
-  await user.click(within(sections).getByRole("tab", { name: "API keys" }));
-  await user.keyboard("{ArrowDown}");
-  expect(document.activeElement).toBe(team);
-  expect(screen.queryByRole("heading", { name: "Team", level: 2 })).toBeNull();
-  expect(screen.getByRole("heading", { name: "API keys", level: 2 })).toBeTruthy();
+  expect(team.textContent).not.toContain("Soon");
+  expect(team.hasAttribute("data-disabled")).toBe(false);
+  await user.click(team);
+  expect(await screen.findByRole("heading", { name: "Team", level: 2 })).toBeTruthy();
 });
