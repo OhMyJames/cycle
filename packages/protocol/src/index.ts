@@ -5,6 +5,7 @@ export * from "./diff.ts";
 export * from "./environment.ts";
 export * from "./errors.ts";
 export * from "./fs.ts";
+export * from "./gateway.ts";
 export * from "./mentions.ts";
 export * from "./meta.ts";
 export * from "./method.ts";

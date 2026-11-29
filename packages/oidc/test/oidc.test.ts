@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   allowedEndpoint,
   authorizeUrl,
+  CYCLE_GATEWAY_SSO,
   discover,
   exchangeCode,
   identityOf,
@@ -166,4 +167,11 @@ test("secrets are compared whole", () => {
   expect(sameSecret("abc", "abc")).toBe(true);
   expect(sameSecret("abc", "abd")).toBe(false);
   expect(sameSecret("abc", "abcd")).toBe(false);
+});
+
+test("the default sign-in is the cloud gateway's broker", () => {
+  expect(CYCLE_GATEWAY_SSO).toEqual({
+    issuer: "https://cycle.ops.shrimpdot.ai/gateway",
+    clientId: "cycle-desktop",
+  });
 });

@@ -19,6 +19,12 @@ export const CLAWDOT_SSO: OidcClient = {
   clientId: "clawdot-team",
 };
 
+/** The cloud gateway's OIDC broker (`cloud/gateway`): the desktop signs in here, not at authentik directly. */
+export const CYCLE_GATEWAY_SSO: OidcClient = {
+  issuer: "https://cycle.ops.shrimpdot.ai/gateway",
+  clientId: "cycle-desktop",
+};
+
 /** `offline_access` is what makes the provider issue a refresh token. */
 export const SCOPE = "openid profile email offline_access";
 

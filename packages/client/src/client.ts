@@ -50,6 +50,11 @@ import {
   foldersList,
   fsList,
   fsRead,
+  type GatewaySetParams,
+  type GatewayStatus,
+  gatewayClear,
+  gatewaySet,
+  gatewayStatus,
   gitBranches,
   META,
   type ModelProvider,
@@ -769,6 +774,23 @@ export class CycleClient {
   async removeVaultItem(key: string): Promise<void> {
     this.#vault();
     await this.#call(vaultRemove, { key });
+  }
+
+  // ---- the cloud gateway credential (docs/protocol.md §18) ----
+  // No capability gate: an old daemon answers -32601, which the caller reads as "unsupported".
+
+  /** Whether the daemon keeps a gateway credential, and whose. Never the token. */
+  async gatewayStatus(): Promise<GatewayStatus> {
+    return this.#call(gatewayStatus, {});
+  }
+
+  /** Keeps the credential at the daemon, replacing any. The token goes to the daemon and is kept nowhere else. */
+  async gatewaySet(params: GatewaySetParams): Promise<void> {
+    await this.#call(gatewaySet, params);
+  }
+
+  async gatewayClear(): Promise<void> {
+    await this.#call(gatewayClear, {});
   }
 
   // ---- plugins (docs/protocol.md §15) ----
