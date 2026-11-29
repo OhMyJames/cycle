@@ -153,21 +153,24 @@ test("agents resolve as before Role Profiles: loop.json's dev, qa and review fie
     }
 });
 
-test("a role's session plugins go to its sessions whatever the agent, and only the four roles that use a skill have any", () => {
+test("a role's session plugins go to its sessions whatever the agent, and only the five roles that use a skill have any", () => {
   const roles = loadRoles();
   expect(
     Object.fromEntries(
       ALL.flatMap((role) => (roles[role].plugins ? [[role, roles[role].plugins]] : [])),
     ),
   ).toEqual({
+    dev: ["cycle-dev"],
     research: ["cycle-research"],
     research_qa: ["cycle-research"],
     shape: ["cycle-shape"],
     shape_qa: ["cycle-shape"],
   });
-  for (const over of [{}, { devAgent: "codex" }, { qaAgent: "agy" }])
+  for (const over of [{}, { devAgent: "codex" }, { qaAgent: "agy" }]) {
     expect(sessionAgent(config(over), "shape_qa").plugins).toEqual(["cycle-shape"]);
-  expect(sessionAgent(config({}), "dev")).not.toHaveProperty("plugins");
+    expect(sessionAgent(config(over), "dev").plugins).toEqual(["cycle-dev"]);
+  }
+  expect(sessionAgent(config({}), "qa")).not.toHaveProperty("plugins");
 });
 
 test("each session plugin a profile names ships with Cycle, and its body tells the role to use its skill", () => {
@@ -198,7 +201,7 @@ test("a profile's plugins are names, each once", () => {
   expect(() => withPlugins("[]")).toThrow(/plugins/);
 });
 
-test("shipped profiles: dev defaults to agy, qa and reviewer pin opus, the rest follow the daemon", () => {
+test("shipped profiles: every role has explicit model and effort tiers, with loop.json overrides winning", () => {
   const roles = loadRoles();
   for (const role of ALL) expect(roles[role].agent.harness).toBe(role === "dev" ? "agy" : "claude");
   expect(roles.dev.agent).toEqual({
@@ -211,24 +214,59 @@ test("shipped profiles: dev defaults to agy, qa and reviewer pin opus, the rest 
       harness: "claude",
       claude: { model: "opus", effort: "high" },
     });
-  for (const role of ALL.filter((r) => !["dev", "qa", "review"].includes(r)))
-    expect(Object.keys(roles[role].agent)).toEqual(["harness"]);
+  expect(roles.triage.agent).toEqual({
+    harness: "claude",
+    claude: { model: "sonnet", effort: "low" },
+  });
+  expect(roles.research.agent).toEqual({
+    harness: "claude",
+    claude: { model: "sonnet", effort: "high" },
+  });
+  for (const role of ["graph_planner", "shape", "shape_qa", "research_qa", "operator"] as const)
+    expect(roles[role].agent).toEqual({
+      harness: "claude",
+      claude: { model: "sonnet", effort: "medium" },
+    });
   expect(sessionAgent(config({ roles }), "dev")).toEqual({
     agent: "agy",
     model: "gemini-4-neon",
     effort: "high",
+    plugins: ["cycle-dev"],
   });
   expect(sessionAgent(config({ roles, devAgent: "claude" }), "dev")).toEqual({
     agent: "claude",
     model: "sonnet",
     effort: "high",
+    plugins: ["cycle-dev"],
   });
-  expect(sessionAgent(config({ roles, devAgent: "codex" }), "dev")).toEqual({ agent: "codex" });
+  expect(sessionAgent(config({ roles, devAgent: "codex" }), "dev")).toEqual({
+    agent: "codex",
+    plugins: ["cycle-dev"],
+  });
   expect(sessionAgent(config({ roles, devModel: "m", devEffort: "low" }), "dev")).toEqual({
     agent: "agy",
     model: "m",
     effort: "low",
+    plugins: ["cycle-dev"],
   });
+  expect(sessionAgent(config({ roles }), "triage")).toEqual({
+    agent: "claude",
+    model: "sonnet",
+    effort: "low",
+  });
+  expect(sessionAgent(config({ roles }), "graph_planner")).toEqual({
+    agent: "claude",
+    model: "sonnet",
+    effort: "medium",
+  });
+  expect(sessionAgent(config({ roles }), "research")).toEqual({
+    agent: "claude",
+    model: "sonnet",
+    effort: "high",
+    plugins: ["cycle-research"],
+  });
+  // Switching a sonnet role to an unconfigured agent never leaks claude's model/effort.
+  expect(sessionAgent(config({ roles, devAgent: "codex" }), "triage")).toEqual({ agent: "codex" });
 });
 
 test("a profile's model and effort go with its own agent only", () => {

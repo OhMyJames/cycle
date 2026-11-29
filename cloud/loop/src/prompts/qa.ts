@@ -2,6 +2,7 @@
 
 import type { Criterion } from "../criteria.ts";
 import { formatGraphTable, type TaskGraph } from "../graph.ts";
+import { formatUnexpectedFilesNotice } from "../hygiene.ts";
 import type { Issue } from "../types.ts";
 import { criteriaTable, diffBlock, docBlock, MAX_DIFF } from "./common.ts";
 import { type FullFlowTexts, nodeReportBlock } from "./dev.ts";
@@ -24,6 +25,7 @@ export const qaBrief = (
   docs?: FullFlowTexts,
   graph?: TaskGraph,
   previousReport?: string,
+  unexpectedFiles: readonly string[] = [],
 ): string => `${instructions}
 
 Your work item: ${issue.key}: ${issue.title}.
@@ -55,7 +57,7 @@ ${
   conflictFiles.length > 0
     ? `The branch merged the base after a merge conflict, which the developer resolved by hand in these files. Look at them with care: the resolution must keep the intent of both sides.\n${conflictFiles.map((f) => `- ${f}`).join("\n")}\n\n`
     : ""
-}The change (git diff against the base${diff.length > MAX_DIFF ? ", cut short" : ""}):
+}${formatUnexpectedFilesNotice(unexpectedFiles)}The change (git diff against the base${diff.length > MAX_DIFF ? ", cut short" : ""}):
 ${diffBlock(diff)}
 
 Before the verdict, write a short "What I checked" list: the files you opened and the commands you ran. A verdict with no such list is not accepted.

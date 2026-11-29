@@ -7,6 +7,7 @@ import {
   type TaskNode,
   updateGraphNode,
 } from "../../graph.ts";
+import { collectGraphHints, unexpectedChangedFiles } from "../../hygiene.ts";
 import {
   formatFindings,
   listsWhatWasChecked,
@@ -122,6 +123,13 @@ export async function qa(
 
   const before = await h.snapshot(worktree);
   const diff = await h.d.workspace.diff(where(h, worktree), config.baseRef);
+  const unexpectedFiles =
+    collectGraphHints(graph).length > 0
+      ? unexpectedChangedFiles(
+          await h.d.workspace.changedFiles(where(h, worktree), config.baseRef),
+          graph,
+        ).unexpected
+      : [];
   const checks = (await store.loadCi(run.key)).checks
     .map((c) => `- ${c.command}: ${c.passed ? "passed" : "failed"}`)
     .join("\n");
@@ -138,6 +146,7 @@ export async function qa(
     await docTexts(h, run, issue, ["Spec", "Design", "Plan"]),
     graph,
     earlier ?? undefined,
+    unexpectedFiles,
   );
   let verdict: Verdict;
   try {

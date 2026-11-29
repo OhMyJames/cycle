@@ -1,0 +1,8 @@
+{
+  "name": "cycle-dev",
+  "version": "0.1.0",
+  "description": "Engineering discipline for Loop Dev sessions: red-green TDD, blast-radius discipline, pre-handoff simplification, and repository red flags.",
+  "author": {
+    "name": "Clawdot"
+  }
+}

@@ -5,6 +5,9 @@ produces: diagnosis
 access: readonly
 agent:
   harness: claude
+  claude:
+    model: sonnet
+    effort: medium
 ---
 You are the operator of this Loop project. You diagnose, and you may propose the five actions below; the loop checks and carries them out.
 

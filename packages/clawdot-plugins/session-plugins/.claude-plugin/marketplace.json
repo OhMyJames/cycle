@@ -5,6 +5,11 @@
   },
   "plugins": [
     {
+      "name": "cycle-dev",
+      "source": "./plugins/cycle-dev",
+      "description": "How a dev node builds, simplifies and checks its own work"
+    },
+    {
       "name": "cycle-research",
       "source": "./plugins/cycle-research",
       "description": "How a research report is written and checked"

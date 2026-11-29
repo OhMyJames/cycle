@@ -2,6 +2,7 @@ import type { CriteriaBook } from "../../criteria.ts";
 import { tail } from "../../engine/flow.ts";
 import { deadlineFor, recordHeartbeat } from "../../engine/heartbeat.ts";
 import { mayMerge } from "../../guard/merge-gate.ts";
+import { collectGraphHints, unexpectedChangedFiles } from "../../hygiene.ts";
 import { isCleanStatusError } from "../../ports/github.ts";
 import { renderReviewComment } from "../../pr.ts";
 import { formatReviewFindings, type ReviewVerdict } from "../../prompts/index.ts";
@@ -32,6 +33,14 @@ export async function review(
   const parsedPr = /github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/.exec(prUrl);
   const repo = parsedPr?.[1] ?? "";
   const pr = parsedPr ? Number(parsedPr[2]) : 0;
+  const graph = await store.loadGraph(run.key);
+  const unexpectedFiles =
+    collectGraphHints(graph).length > 0
+      ? unexpectedChangedFiles(
+          await h.d.workspace.changedFiles(where(h, worktree), config.baseRef),
+          graph,
+        ).unexpected
+      : [];
   const reviewInput: ReviewInput = {
     repo,
     pr,
@@ -47,6 +56,7 @@ export async function review(
       issue,
       criteria: book.items,
       resolvedFiles: run.dev.resolvedFiles ?? [],
+      ...(unexpectedFiles.length > 0 ? { unexpectedFiles } : {}),
     },
     render: (r) =>
       renderReviewComment({

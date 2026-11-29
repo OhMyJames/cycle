@@ -1,5 +1,6 @@
 import type { CriteriaBook } from "../../criteria.ts";
 import { summarizeFailure } from "../../failure.ts";
+import { findStrayArtifacts } from "../../hygiene.ts";
 import { testLayers } from "../../layers.ts";
 import { type DevRun, type FlowHost, type Save, where } from "./context.ts";
 import { restoreNodeModules } from "./node-modules.ts";
@@ -21,10 +22,16 @@ export async function runWholeVerify(
   const files = await h.d.workspace.changedFiles(where(h, worktree), config.baseRef);
   const failures: string[] = [];
   if (files.length === 0) failures.push("There is no change on the branch.");
+  const stray = findStrayArtifacts(files);
+  if (stray.length > 0) {
+    failures.push(
+      `Stray backup or editor artifact(s) committed on the branch: ${stray.join(", ")}. Remove them, check \`git status\` for other unintended files, and commit.`,
+    );
+  }
 
   const { exec, options } = verificationPass(h, run, worktree);
   const checks: { command: string; passed: boolean }[] = [];
-  if (files.length > 0) {
+  if (files.length > 0 && failures.length === 0) {
     for (const argv of testLayers(files)) {
       const done = await exec(argv, options);
       const passed = done.code === 0 && !done.timedOut;

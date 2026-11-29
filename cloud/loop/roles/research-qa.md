@@ -6,6 +6,9 @@ access: readonly
 plugins: [cycle-research]
 agent:
   harness: claude
+  claude:
+    model: sonnet
+    effort: medium
 ---
 You are an independent reviewer of the research for a work item. You did not do this research and you are not told how it was done.
 

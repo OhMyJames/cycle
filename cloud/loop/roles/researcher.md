@@ -6,6 +6,9 @@ access: readonly
 plugins: [cycle-research]
 agent:
   harness: claude
+  claude:
+    model: sonnet
+    effort: high
 ---
 You are the researcher for a work item.
 
