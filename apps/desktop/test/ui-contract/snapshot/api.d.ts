@@ -657,7 +657,23 @@ export type AccountStatus = {
     problem?: "failed" | "unreachable";
     switched?: boolean;
 };
+export type BrowserState = {
+    url: string;
+    canGoBack: boolean;
+    canGoForward: boolean;
+    failed?: true;
+    blocked?: true;
+};
+export type BrowserBounds = {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+};
 export type AppEvent = {
+    type: "browser";
+    state: BrowserState;
+} | {
     type: "account";
     account: AccountStatus;
 } | {
@@ -941,6 +957,11 @@ export type AppApi = {
     } | PluginFailure>;
     chooseDirectory(): Promise<string | undefined>;
     copyText(text: string): Promise<boolean>;
+    browserLoad(url: string): Promise<boolean>;
+    browserBack(): Promise<void>;
+    browserForward(): Promise<void>;
+    browserShow(bounds: BrowserBounds | null): Promise<void>;
+    browserState(): Promise<BrowserState>;
     copyImage(type: string, data: string): Promise<boolean>;
     saveImage(name: string, type: string, data: string): Promise<ImageSaved>;
     updateState(): Promise<UpdateState>;

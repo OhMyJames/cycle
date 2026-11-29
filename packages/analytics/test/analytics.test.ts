@@ -435,3 +435,14 @@ describe("the dictionary", () => {
     ).toBe(false);
   });
 });
+
+describe("continue hint reasons", () => {
+  test("accept only the fixed reason words", () => {
+    for (const name of ["continue_hint_shown", "continue_hint_used"] as const) {
+      for (const reason of ["context", "idle", "high_ratio", "repeated_compaction"]) {
+        expect(EVENTS[name].safeParse({ reason }).success).toBe(true);
+      }
+      expect(EVENTS[name].safeParse({ reason: "some free text" }).success).toBe(false);
+    }
+  });
+});

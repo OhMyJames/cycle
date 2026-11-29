@@ -1555,3 +1555,49 @@ svg[data-slot="dot"] {
   justify-content: flex-end;
   margin-top: 0.25rem;
 }
+
+/* The Browser tab (browser-panel.tsx): its bar holds the address, its body is where main draws the page. */
+[data-slot="browser-panel"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+[data-slot="browser-address"] {
+  flex: 1;
+  min-width: 0;
+}
+
+[data-slot="browser-address"] > input {
+  width: 100%;
+  height: 1.75rem;
+  padding: 0 0.625rem;
+  border: 1px solid var(--cycle-input-border);
+  border-radius: var(--ui-radius);
+  background: var(--cycle-surface-raised);
+  color: var(--cycle-ink);
+  font-family: var(--cycle-font-mono);
+  font-size: var(--cycle-text-ui);
+  outline: none;
+  transition:
+    border-color var(--cycle-motion-state) var(--cycle-ease),
+    box-shadow var(--cycle-motion-state) var(--cycle-ease);
+}
+
+[data-slot="browser-address"] > input:focus {
+  border-color: var(--cycle-focus-ring);
+  box-shadow: var(--cycle-focus-halo);
+}
+
+[data-slot="browser-address"] > input[aria-invalid="true"] {
+  border-color: var(--cycle-danger);
+}
+
+[data-slot="browser-body"] {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+}

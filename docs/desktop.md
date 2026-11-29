@@ -20,21 +20,22 @@ bun run start                          # 启动桌面端
 
 ## 结构
 
-| 部分                                   | 作用                                                                                                                      |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `apps/desktop/src/main/manager.ts`     | `ConnectionManager`:页面在主进程之外能调的方法(`ManagerApi`)的门面,把下面四部分接在一起。不依赖 Electron,用真 daemon 测试 |
-| `apps/desktop/src/main/runtime.ts`     | 工作位置列表,每个工作位置一个 `CycleClient`:连接、状态、重连、远端 daemon 的升级                                          |
-| `apps/desktop/src/main/watcher.ts`     | 会话列表(以及其中值得通知的变化)和每个被观看 session 的会话                                                               |
-| `apps/desktop/src/main/pending.ts`     | agent 等人回答的权限请求和表单:挂在各自的 session 上,另按 key 建索引                                                      |
-| `apps/desktop/src/main/actions.ts`     | 页面对一个工作位置做的事(会话、文件、终端、agent、connector、plugin)和它们的埋点;失败作为回答返回的,走 `runAction`        |
-| `apps/desktop/src/main/app.ts`         | 窗口、安全设置、IPC;只有它知道怎么连各种 host                                                                             |
-| `apps/desktop/src/main/preferences.ts` | 外观和语言:读写 `preferences.json`,启动时和改动时应用主题。不依赖 Electron                                                |
-| `apps/desktop/src/main/analytics.ts`   | 埋点的接线:匿名 id、开关、key 从哪来。事件字典和规则见 [analytics.md](analytics.md)                                       |
-| `apps/desktop/src/preload/preload.ts`  | 给页面一个对象 `window.cycle`(`AppApi` 的方法加 `onEvent`),没有别的                                                       |
-| `packages/ui/src/api.ts`               | main 与页面之间的契约(只有类型和方法名)                                                                                   |
-| `packages/ui/src/model/`               | 会话模型:把 ACP v2 的 `session/update` 累加成对话。纯 TS,没有 React,main 也用它                                           |
-| `packages/ui/src/store/`               | 页面的状态和动作。没有 React,用假桥接测试                                                                                 |
-| `packages/ui/src/react/`               | 组件(ui-sdk,Streamdown)                                                                                                   |
+| 部分                                                       | 作用                                                                                                                                                                                                                      |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/desktop/src/main/manager.ts`                         | `ConnectionManager`:页面在主进程之外能调的方法(`ManagerApi`)的门面,把下面四部分接在一起。不依赖 Electron,用真 daemon 测试                                                                                                 |
+| `apps/desktop/src/main/runtime.ts`                         | 工作位置列表,每个工作位置一个 `CycleClient`:连接、状态、重连、远端 daemon 的升级                                                                                                                                          |
+| `apps/desktop/src/main/watcher.ts`                         | 会话列表(以及其中值得通知的变化)和每个被观看 session 的会话                                                                                                                                                               |
+| `apps/desktop/src/main/pending.ts`                         | agent 等人回答的权限请求和表单:挂在各自的 session 上,另按 key 建索引                                                                                                                                                      |
+| `apps/desktop/src/main/actions.ts`                         | 页面对一个工作位置做的事(会话、文件、终端、agent、connector、plugin)和它们的埋点;失败作为回答返回的,走 `runAction`                                                                                                        |
+| `apps/desktop/src/main/browser-view.ts`, `browser-host.ts` | 内置浏览器(CYC-99):`browser-view.ts` 是独立内存 session 上的 `WebContentsView` 和 localhost 检查;`browser-host.ts` 是页面能对它做的事(装上、按页面量的位置摆放、隐藏、前进后退)和埋点。不依赖真 Electron,假 Electron 测试 |
+| `apps/desktop/src/main/app.ts`                             | 窗口、安全设置、IPC;只有它知道怎么连各种 host                                                                                                                                                                             |
+| `apps/desktop/src/main/preferences.ts`                     | 外观和语言:读写 `preferences.json`,启动时和改动时应用主题。不依赖 Electron                                                                                                                                                |
+| `apps/desktop/src/main/analytics.ts`                       | 埋点的接线:匿名 id、开关、key 从哪来。事件字典和规则见 [analytics.md](analytics.md)                                                                                                                                       |
+| `apps/desktop/src/preload/preload.ts`                      | 给页面一个对象 `window.cycle`(`AppApi` 的方法加 `onEvent`),没有别的                                                                                                                                                       |
+| `packages/ui/src/api.ts`                                   | main 与页面之间的契约(只有类型和方法名)                                                                                                                                                                                   |
+| `packages/ui/src/model/`                                   | 会话模型:把 ACP v2 的 `session/update` 累加成对话。纯 TS,没有 React,main 也用它                                                                                                                                           |
+| `packages/ui/src/store/`                                   | 页面的状态和动作。没有 React,用假桥接测试                                                                                                                                                                                 |
+| `packages/ui/src/react/`                                   | 组件(ui-sdk,Streamdown)                                                                                                                                                                                                   |
 
 ## 为什么 main 持有会话状态
 
@@ -418,6 +419,17 @@ Streamdown 的标记用 Tailwind 的工具类,而且用的是 shadcn 的颜色�
 - **埋点**:`terminal_opened`、`terminal_closed`、`terminal_open_failed`,只有入口、状态、个数分档和原因的固定词。不发 shell、目录、输入和输出。
 - **测试**:规则在 `packages/ui/test/terminals.test.ts`;界面在 `test/browser/terminal.browser.tsx`(假的 bridge);真 daemon 和真 shell 在 `apps/desktop/test/integration/web.integration.ts` 里:打开、输入、看到输出、刷新后重画、关闭。
 - **没验证**:远端(ssh)工作位置上的终端,和打包后的真实窗口里的复制粘贴。
+
+## 内置浏览器(CYC-99)
+
+右侧面板的 Browser 标签:地址栏加前进、后退,用来预览本机的开发服务器。为什么这样做见决定笔记 [2026-11-28-built-in-browser-is-an-isolated-localhost-view](../.agents/notes/2026-11-28-built-in-browser-is-an-isolated-localhost-view.md)。不涉及协议(不碰 daemon,也没有 L1 变化)。
+
+- **页面不在页面里画**:主进程的 `WebContentsView` 叠在窗口上,覆盖 Browser 标签的主体。标签(`packages/ui/src/react/browser-panel.tsx`)量出主体在窗口里的位置(CSS 像素,面板大小或窗口大小变时重量),用 `browserShow(bounds)` 告诉主进程;标签没显示(换了标签、收起面板、没有可显示的页面、地址被拒)时发 `browserShow(null)`,主进程把视图从窗口上摘掉。视图在第一次显示时才创建,窗口关闭时销毁。窗口页面重载或渲染进程崩溃时,主进程自己(`did-start-navigation` 主框架、`render-process-gone`)把视图摘掉并重置状态。有对话框、菜单等盖在上面时标签也发 `browserShow(null)`;位置每帧比对,变了才发。
+- **IPC**:`browserLoad(url)`、`browserBack()`、`browserForward()`、`browserShow(bounds | null)`、`browserState()`(都在 `MAIN_METHODS`,不经 daemon);主进程用 `browser` 事件把 `{ url, canGoBack, canGoForward }` 推给页面。页面送来的地址和位置在主进程再查一遍:地址只认 localhost、127.0.0.1、[::1] 的 http(s)(顶层跳转、重定向、子框架跳转、新窗口都查;下载一律取消,权限一律拒绝;页面自己加载的子资源**不过滤**),位置不是有限数字就当作隐藏。
+- **界面**:地址栏里没写协议的(`localhost:3000`)按 http 处理;没有历史时前进、后退不能按;输入中的地址不会被页面状态覆盖;地址被拒时主体显示一个错误块(只能打开 localhost,其他网站和别处的登录状态都不会带进来),改地址就清掉。还没有页面时显示一句说明。文案中英文都有。
+- **埋点**:`browser_used`,`action` 是 `navigate`/`refused`/`back`/`forward`,不发地址;打开标签本身是 `side_panel_tab_shown` 的 `browser`。
+- **测试**:`apps/desktop/test/browser-view.test.ts`(隔离和 localhost)、`apps/desktop/test/browser-host.test.ts`(摆放、隐藏、事件内容);界面在 `packages/ui/test/browser/browser-panel.browser.tsx`。
+- **没验证**:真实窗口里的叠放(视图盖住弹出菜单和对话框、拖动面板宽度时的跟随);加载失败时(主框架 `did-fail-load`)状态带 `failed`,主体显示错误块。
 
 ## 公共组件(CYCL-52)
 

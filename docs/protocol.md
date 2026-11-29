@@ -1223,7 +1223,7 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 
 ### 运行记录(`runs/list`,CYC-390)
 
-返回配置里每个 Project 的运行记录,数据读自 Loop 现有的 `<stateDir>/runs/<KEY>/run.json`(每张工单一份)。用来纠正"In Progress 即在跑"的已知误差;工单所处阶段不在这里,改用工单字段(CYC-442、CYC-443)。
+返回配置里每个 Project 的运行记录,数据优先读该 Project 的 `<stateDir>/loop.db`(`runs` 表,每张工单一行);没有 `loop.db` 的状态目录回退读旧的 `<stateDir>/runs/<KEY>/run.json`(每张工单一份)。用来纠正"In Progress 即在跑"的已知误差;工单所处阶段不在这里,改用工单字段(CYC-442、CYC-443)。
 
 ```json
 {
@@ -1244,7 +1244,7 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 }
 ```
 
-- 数据位置:读 `<stateDir>/runs/<KEY>/run.json`。服务配置格式不变,不含 `stateDir`;各 Project 的 `stateDir` 由启动服务的一方提供,配置合并(CYC-455)后改读合并后的配置。不发给客户端。
+- 数据位置:`<stateDir>/loop.db` 存在就读它的 `runs` 表(只取键、`kind`、阶段和两个时间,不取标题、worktree、分支、PR 地址;`kind` 为 `design` 映射为 `research`),不存在才读 `<stateDir>/runs/<KEY>/run.json`。服务已打开该 Project 的库时直接用它,否则读完即关。服务配置格式不变,不含 `stateDir`;各 Project 的 `stateDir` 由启动服务的一方提供,配置合并(CYC-455)后改读合并后的配置。不发给客户端。
 - 每个配置里的 Project 都有一项,顺序同 `projects/list`;`runs/` 下还没有记录的 Project 返回 `runs: []`。某个 `run.json` 损坏或读不出来、或键与目录名不符时,该条被跳过,服务在日志里写固定原因和 Project 键,不写路径。某个 Project 的 `stateDir` 未知、不存在或 `runs/` 读不了时,整个调用返回 `-32603`(`Internal error`),不返回空列表,客户端不要把它当成"没在跑"。`runs` 按 `key` 排序;符号链接不跟随。
 - `kind`:`dev` 或 `research`。`state`:`done`(阶段为 done)、`blocked`(阶段为 blocked)、其余为 `active`。含已结束的记录,客户端自己按 `state` 过滤。
 - **`active` 不保证进程还活着**:Loop 异常退出后 `run.json` 还在,仍是 `active`。服务没有给出活着的证据(心跳或锁,待确认)。桌面端的做法见下文"Loop 运行态":服务连不上就是未运行,不靠 `active` 记录。**已知限制**:Loop 异常退出后又被拉起,而某张工单的 `run.json` 仍留着 `active`、却没有进程在做它,桌面端会一直显示"运行中",直到服务加上心跳或锁这类活着的证据;那时再改判据。
@@ -1253,7 +1253,7 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 
 ### 运行事件流(`events/list`,CYC-457)
 
-按 `seq` 续传的事件流,数据读自 `<stateDir>/events.jsonl`(Loop 现有的全局事件日志,每个 Project 一份)。采用**客户端按 `seq` 轮询的方法**,不是服务推送的通知:连接断开后没有订阅状态要恢复,重连只需带上最后收到的 `seq`。桌面端想要"实时"就短间隔轮询;`hasMore` 为真时立即再取。
+按 `seq` 续传的事件流,数据优先读该 Project 的 `<stateDir>/loop.db`(`events` 表);没有 `loop.db` 的状态目录回退读旧的 `<stateDir>/events.jsonl`(每个 Project 一份)。采用**客户端按 `seq` 轮询的方法**,不是服务推送的通知:连接断开后没有订阅状态要恢复,重连只需带上最后收到的 `seq`。桌面端想要"实时"就短间隔轮询;`hasMore` 为真时立即再取。
 
 | 方法          | 参数                              | 响应                                     |
 | ------------- | --------------------------------- | ---------------------------------------- |
@@ -1268,6 +1268,7 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 }
 ```
 
+- **`loop.db` 下的 `seq`**:`events.id`(只追加、严格递增,可有空洞),不选 `data` 列;`limit` 按行数,`hasMore` 为 `id` 大于本页最后一条的事件还存在;`afterSeq` 大于当前最大 `id` 返回 `-32602`(`seq_ahead`)。以下关于行号的描述针对旧 `events.jsonl`。
 - **`seq`**:事件在 `events.jsonl` 里的行号,从 1 起。文件只追加,所以同一条事件永远是同一个 `seq`,不会有两个;`seq` 严格递增。由服务读文件时按行号赋,引擎不改,旧行同样有 `seq`。没写完(还没有换行)的最后一行等写完再发;不是事件的行(损坏)占一个号但不发,所以 `seq` 可能有空洞,客户端不要假设连续。
 - **续传**:`afterSeq` 默认 0(从头),只返回 `seq > afterSeq` 的事件,按 `seq` 升序;`limit` 默认 500,最大 1000,按看过的行数算(损坏行也占一个),所以一页的事件可能少于 `limit`;`hasMore` 为真时剩下的行可能全是损坏行,多问一次得到空页即可。`lastSeq` 是下次要带的值(返回的最后一条,没有就等于 `afterSeq`;被跳过的损坏行也计入,所以不会反复读到)。
 - **`seq` 太旧**:现在文件不截断、不轮转,任何 `seq` 都还在。以后若要轮转,`seq` 已不在文件里时返回 `-32602`,`data.reason` 为 `seq_gone`,客户端从 0 重取并自行去重。

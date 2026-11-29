@@ -17,12 +17,18 @@ const CAPS = { queue: true, files: true, folders: true, sessionMentions: true };
 const open = async (
   used: number,
   capabilities: typeof CAPS | Omit<typeof CAPS, "sessionMentions"> = CAPS,
+  size = 1_000_000,
+  compactions = 0,
 ) => {
   const updates = [
     u({ sessionUpdate: "user_message", messageId: "u1", content: [{ type: "text", text: "fix" }] }),
     u({ sessionUpdate: "agent_message", messageId: "a1", content: [{ type: "text", text: "ok" }] }),
     u({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" }),
-    u({ sessionUpdate: "usage_update", used, size: 1_000_000 }),
+    ...Array.from({ length: compactions }, (_, i) => [
+      u({ sessionUpdate: "compaction_update", compactionId: `k${i}`, status: "in_progress" }),
+      u({ sessionUpdate: "compaction_update", compactionId: `k${i}`, status: "completed" }),
+    ]).flat(),
+    u({ sessionUpdate: "usage_update", used, size }),
   ];
   const app = await openSession(updates, { box: true, fake: { capabilities } });
   const tracked = () =>
@@ -44,6 +50,20 @@ test("a long conversation is offered a new session, which opens with the old one
   expect(tracked()).toEqual([
     ["continue_hint_shown", { reason: "context" }],
     ["continue_hint_used", { reason: "context" }],
+  ]);
+});
+
+test("a window three quarters full is offered a new session even when it is far below 200K", async () => {
+  const { user, tracked, calls } = await open(96_000, CAPS, 128_000);
+  await waitFor(() => expect(hint()).not.toBeNull());
+  expect(hint()?.textContent).toContain("filled most of the model");
+  await user.click(screen.getByRole("button", { name: "Continue in new session" }));
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  await waitFor(() => expect(boxText(box)).toMatch(/^@\S.* $/));
+  expect(calls.some(([name]) => name === "prompt" || name === "createSession")).toBe(false);
+  expect(tracked()).toEqual([
+    ["continue_hint_shown", { reason: "high_ratio" }],
+    ["continue_hint_used", { reason: "high_ratio" }],
   ]);
 });
 
@@ -95,5 +115,25 @@ test("a conversation left idle while big is offered one, a small one is not, and
 test("a daemon that cannot expand a mention is not offered it", async () => {
   await open(250_000, { queue: true, files: true, folders: true });
   await act(async () => {});
+  expect(hint()).toBeNull();
+});
+
+test("a session compacted three times is advised a new one, ahead of the ordinary hint", async () => {
+  const { user, tracked } = await open(250_000, CAPS, 1_000_000, 3);
+  await waitFor(() => expect(hint()).not.toBeNull());
+  expect(hint()?.textContent).toContain("compacted several times");
+  await user.click(screen.getByRole("button", { name: "Continue in new session" }));
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  await waitFor(() => expect(boxText(box)).toMatch(/^@\S.* $/));
+  expect(tracked()).toEqual([
+    ["continue_hint_shown", { reason: "repeated_compaction" }],
+    ["continue_hint_used", { reason: "repeated_compaction" }],
+  ]);
+});
+
+test("two compactions and a roomy window are not offered anything", async () => {
+  const small = await open(50_000, CAPS, 1_000_000, 2);
+  await act(async () => {});
+  expect(small.box).toBeTruthy();
   expect(hint()).toBeNull();
 });

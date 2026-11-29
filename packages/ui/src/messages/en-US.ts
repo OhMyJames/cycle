@@ -50,6 +50,18 @@ export const enUS = {
   "panel.tab.overview": "Overview",
   "panel.tab.files": "Files",
   "panel.tab.diff": "Diff",
+  "browser.address": "Address",
+  "browser.back": "Back",
+  "browser.forward": "Forward",
+  "browser.empty": "Preview a page on this computer",
+  "browser.empty.body": "Type the address of a development server, like localhost:3000.",
+  "browser.failed": "This page did not load",
+  "browser.failed.body":
+    "Check that the development server is running, then open the address again.",
+  "browser.refused": "Only localhost can be opened here",
+  "browser.refused.body":
+    "Use localhost, 127.0.0.1 or [::1]. Pages elsewhere are not opened, and nothing you are signed in to elsewhere is shared.",
+  "panel.tab.browser": "Browser",
   "diff.view": "What to compare",
   "diff.view.session": "This session",
   "diff.view.workspace": "Workspace",
@@ -275,6 +287,10 @@ export const enUS = {
   "composer.continue.context": "This conversation is long, so every reply sends all of it again.",
   "composer.continue.idle":
     "This session has been idle, so the next reply sends the whole conversation again at full cost.",
+  "composer.continue.high_ratio":
+    "This conversation has filled most of the model's window. Continue in a new session before replies slow down or it has to compact.",
+  "composer.continue.repeated_compaction":
+    "This conversation has been compacted several times. A new session carries on better than compacting it again.",
   "composer.continue.action": "Continue in new session",
   "composer.dropFiles": "Drop files to attach them",
   // The agent takes images only
@@ -332,6 +348,9 @@ export const enUS = {
   "composer.context.compactions": "Compactions",
   "composer.context.empty": "No usage reported yet",
   "composer.context.beforeCompaction": "From before the last compaction",
+  "composer.context.highRatio": "Most of the window is used. A new session keeps replies quick.",
+  "composer.context.repeatedCompaction":
+    "Compacted {count} times. A new session carries on better than compacting again.",
   "composer.context.compacting": "Compacting now",
   "composer.plan.title": "Plan usage",
   "composer.plan.fiveHour": "5-hour limit",
