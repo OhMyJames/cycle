@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LoopEventsListResultSchema } from "@cycle/protocol/loop";
 import type { Config } from "../src/config.ts";
+import { SqliteStore } from "../src/db/store.ts";
 import { eventsList } from "../src/events.ts";
 import { listen } from "../src/server.ts";
 import { RunStore } from "../src/store.ts";
@@ -192,6 +193,79 @@ describe("over the socket", () => {
       expect((await ask(join(dir, "e.sock"), { projectKey: "CYC", afterSeq: 9 })).error?.code).toBe(
         -32602,
       );
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("events/list from loop.db (CYC-573)", () => {
+  const seed = (name: string, n: number): { state: string; store: SqliteStore } => {
+    const state = fresh(name);
+    mkdirSync(state, { recursive: true });
+    const store = SqliteStore.open(state, () => new Date("2026-11-28T00:00:00Z"));
+    for (let i = 1; i <= n; i++)
+      store.event(`CYC-${i}`, "tick", { path: "/Users/x/secret", token: "ghp_SECRET" });
+    return { state, store };
+  };
+
+  test("pages by id, resumes, hides data, and closes a store it opened", async () => {
+    const { state, store } = seed("db", 5);
+    store.close();
+    const first = await eventsList("CYC", state, 0, 2);
+    expect(first.events.map((e) => [e.seq, e.run, e.kind])).toEqual([
+      [1, "CYC-1", "tick"],
+      [2, "CYC-2", "tick"],
+    ]);
+    expect(first).toMatchObject({ lastSeq: 2, hasMore: true });
+    const rest = await eventsList("CYC", state, first.lastSeq, 10);
+    expect(rest.events.map((e) => e.seq)).toEqual([3, 4, 5]);
+    expect(rest).toMatchObject({ lastSeq: 5, hasMore: false });
+    expect(JSON.stringify([first, rest])).not.toContain("secret");
+    expect(JSON.stringify([first, rest])).not.toContain("ghp_");
+    const none = await eventsList("CYC", state, 5, 10);
+    expect(none).toMatchObject({ events: [], lastSeq: 5, hasMore: false });
+    await expect(eventsList("CYC", state, 6, 10)).rejects.toThrow("seq_ahead");
+  });
+
+  test("uses a passed store and leaves it open", async () => {
+    const { store } = seed("db-open", 3);
+    const r = await eventsList("CYC", undefined, 1, 10, store);
+    expect(r.events.map((e) => e.seq)).toEqual([2, 3]);
+    store.event("CYC-9", "tick");
+    expect((await eventsList("CYC", undefined, 3, 10, store)).events.map((e) => e.seq)).toEqual([
+      4,
+    ]);
+    store.close();
+  });
+
+  test("over the socket with only loop.db", async () => {
+    const { state, store } = seed("db-sock", 2);
+    store.close();
+    const config: Config = {
+      projects: [
+        {
+          name: "Cycle",
+          projectKey: "CYC",
+          repo: { url: "https://github.com/clawdot/cycle.git", forge: "github" },
+          token: "ghp_X",
+        },
+      ],
+    };
+    const sock = join(dir, "db.sock");
+    const server = await listen(config, sock, (k) => (k === "CYC" ? state : undefined));
+    try {
+      const reply = await new Promise<{ result?: { events: unknown[] } }>((resolve) => {
+        const socket = connect(sock);
+        socket.once("data", (d) => {
+          socket.end();
+          resolve(JSON.parse(d.toString()));
+        });
+        socket.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events/list", params: { projectKey: "CYC" } })}\n`,
+        );
+      });
+      expect(reply.result?.events).toHaveLength(2);
     } finally {
       server.close();
     }

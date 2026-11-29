@@ -94,7 +94,13 @@ const answer = async (
         return fail(-32602, "Invalid params");
       const { projectKey, afterSeq, limit } = params.data;
       try {
-        const result = await eventsList(projectKey, stateDirOf(projectKey), afterSeq, limit);
+        const result = await eventsList(
+          projectKey,
+          stateDirOf(projectKey),
+          afterSeq,
+          limit,
+          storeOf(loopApi)(projectKey),
+        );
         return JSON.stringify({ jsonrpc: "2.0", id, result });
       } catch (error) {
         return (error as Error).message === "seq_ahead"

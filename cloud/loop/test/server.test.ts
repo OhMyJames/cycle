@@ -896,6 +896,38 @@ describe("the socket", () => {
     const padded = await call("loop/status", { pad: "x".repeat(900_000) });
     expect(padded.result).toBeDefined();
   });
+
+  test("runs/list and events/list read what the SqliteStore holds (CYC-573)", async () => {
+    store.transaction((tx) => {
+      tx.put({
+        key: "CYC-573",
+        kind: "dev",
+        phase: "dev",
+        round: 0,
+        issueId: 1,
+        issueNumber: 573,
+        title: "secret title",
+        worktree: join(dir, "wt"),
+        dev: {},
+        research: { reportUrl: null },
+        startedAt: "2026-11-28T01:00:00.000Z",
+        updatedAt: "2026-11-28T02:00:00.000Z",
+      } as never);
+    });
+    store.event("CYC-573", "started", { path: "/Users/x/secret" });
+    const runs = await call("runs/list");
+    const mine = (
+      runs.result as { projects: { runs: { key: string; state: string }[] }[] }
+    ).projects[0]?.runs.find((r) => r.key === "CYC-573");
+    expect(mine?.state).toBe("active");
+    const events = await call("events/list", { projectKey: "CYC" });
+    const result = events.result as { events: { run: string; kind: string }[]; lastSeq: number };
+    expect(result.events.some((e) => e.run === "CYC-573" && e.kind === "started")).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("secret");
+    const ahead = await call("events/list", { projectKey: "CYC", afterSeq: result.lastSeq + 50 });
+    expect(ahead.error?.code).toBe(-32602);
+    expect(ahead.error?.data?.reason).toBe("seq_ahead");
+  });
 });
 
 describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () => {
