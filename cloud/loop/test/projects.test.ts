@@ -3,8 +3,9 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LoopProjectsListResultSchema } from "@cycle/protocol";
+import { LoopProjectsListResultSchema } from "@cycle/protocol/loop";
 import { ConfigError, loadConfig } from "../src/config.ts";
+import { startedColumnRole } from "../src/project.ts";
 import { repoDisplayName } from "../src/projects.ts";
 import { listen } from "../src/server.ts";
 
@@ -121,4 +122,29 @@ test("a second server on a live socket is refused, and the first keeps it", asyn
   } finally {
     first.close();
   }
+});
+
+describe("startedColumnRole", () => {
+  const columns = [
+    { id: 5, stateType: "started", position: 40 },
+    { id: 1, stateType: "backlog", position: 10 },
+    { id: 4, stateType: "started", position: 30 },
+    { id: 3, stateType: "unstarted", position: 20 },
+    { id: 6, stateType: "started", position: 50 },
+    { id: 7, stateType: "started", position: 60 },
+    { id: 8, stateType: "completed", position: 70 },
+  ];
+  test("the 1st, 2nd and 3rd started column by position are progress, review, blocked; the rest null", () => {
+    const roles = Object.fromEntries(columns.map((c) => [c.id, startedColumnRole(columns, c.id)]));
+    expect(roles).toEqual({
+      1: null,
+      3: null,
+      4: "progress",
+      5: "review",
+      6: "blocked",
+      7: null,
+      8: null,
+    });
+    expect(startedColumnRole(columns, 99)).toBeNull();
+  });
 });

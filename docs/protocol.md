@@ -60,13 +60,15 @@ ACP 方法和类型已对照 `@agentclientprotocol/sdk` 2.7.0 的 v2 稳定版 J
   "sessionMentions": true,
   "search": true,
   "terminal": true,
-  "selfUpdate": true
+  "selfUpdate": true,
+  "selfUpdateDrain": true
 }
 ```
 
 - **旧 daemon 的降级**:远程 daemon 可能比客户端旧。`sessionOps` 里没有 `markRead` 的 daemon,客户端不发 `_cycle/session/mark_read`;它的列表里没有 `updatedAt`、`cycle/unread`、`cycle/background`,客户端按"缺失"处理,不得报错,也不得把缺失当成 `false` 或 0 以外的意思(规则见 §6)。
 
-- **daemon 自更新的状态(`_cycle/daemon/update/read`,CYC-538)**:`{}` → `{version, updates, pending?}`。`version` 是这个 daemon 自己的版本;`updates` 是 `"on"`(装在可以自己更新的位置,会定时查发布通道)或 `"off"`(从源码运行、装在应用包里、关掉了,或没有内置公钥);`pending` 只在已下载、校验好、等着空闲时切换的新版本存在,形如 `{version}`。daemon 的 `cycle/capabilities` 有 `selfUpdate: true` 时才有这个方法;没有的(旧 daemon)客户端当作没有待装版本。Loop 在领新单前读它:有 `pending` 就不领新单,已在进行的 run 照常(docs/daemon.md "自动更新")。daemon 切换版本就是一次停止和启动:连接断开,客户端照常重连到新版本。
+- **daemon 自更新的状态(`_cycle/daemon/update/read`,CYC-538)**:`{}` → `{version, updates, pending?}`。`version` 是这个 daemon 自己的版本;`updates` 是 `"on"`(装在可以自己更新的位置,会定时查发布通道)或 `"off"`(从源码运行、装在应用包里、关掉了,或没有内置公钥);`pending` 只在已下载、校验好、等着切换的新版本存在,形如 `{version, state?, since?, forceAt?}`(CYC-547):`state` 是 `"waiting"`(等空档:没有回合在跑且安静 15 秒就切换)或 `"draining"`(排空:不再开新回合,新 prompt 一律入队,见 §8);`since` 是进入该阶段的时间(ISO 8601、UTC);`forceAt` 只在 `draining` 时有,是预计兜底(按 `cycle update --now` 打断并切换)的时间。三个字段都可选,旧客户端忽略,没有 `state` 的按 `waiting` 看待。daemon 的 `cycle/capabilities` 有 `selfUpdate: true` 时才有这个方法;没有的(旧 daemon)客户端当作没有待装版本。Loop 在领新单前读它:有 `pending` 就不领新单,已在进行的 run 照常(docs/daemon.md "自动更新")。daemon 切换版本就是一次停止和启动:连接断开,客户端照常重连到新版本。
+- **更新通知(`_cycle/daemon/update`,CYC-547)**:daemon → 客户端,参数同 `_cycle/daemon/update/read` 的结果。阶段变化(新版本就绪、进入 `draining`、切换没成功回到旧版本因而没有 `pending`)时发。切换成功时旧 daemon 已关闭、连接断开,新 daemon 不广播:客户端重连后用 `read` 重读,没有 `pending` 就是切换完成。只发给在 `initialize` 的 `_meta["cycle/updateNotify"]` 里为 `true` 的客户端;能力 `selfUpdateDrain: true` 表示 daemon 支持上面的字段和这条通知。新客户端读旧 daemon(没有 `selfUpdateDrain`)时不会有这些字段,也不会收到通知,按 `read` 的结果或没有待装版本处理;旧客户端读新 daemon 时忽略不认识的字段,不会收到通知。
 - 桌面端在 `initialize` 的 `_meta["cycle/appVersion"]` 里报自己的版本,格式 `x.y.z`,其他格式不记。daemon 把最近一次报来的写进数据目录的 `app-version`,`cycle update` 默认装这个版本。别的客户端不发。
 - 客户端在 `initialize` 的 `capabilities.elicitation.form` 里声明自己能回答表单式的提问(见 §9)。不声明就不会收到 `elicitation/create`。
 - 每个 agent 能收什么样的 prompt 内容、能不能带 MCP 服务器等,不在这里:daemon 的 `initialize` 不依赖具体 agent,放在 `_cycle/agents/list`(§10)。
@@ -277,7 +279,7 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 
 **动作**:在 session 的终端里跑。`_cycle/terminal/create` 加可选参数 `actionId`:daemon 从 session 存的快照里取这个动作的命令(按自己的系统选),用登录 shell 的 `-c` 跑,标题是动作的名字。客户端不能借这个参数跑任意命令:命令只来自 session 创建时存下的快照。`actionId` 不存在以 `-32602`、`data.reason: "unknown_action"` 拒绝。
 
-**setup 和 cleanup**:只在 daemon 新建 worktree 之后、删除它之前,在这个 worktree 的根目录运行,不在主 checkout 里运行(见下一节 "Worktree")。
+**setup 和 cleanup**:只在 worktree 新建之后、删除它之前,在这个 worktree 的根目录运行,不在主 checkout 里运行(见下一节 "Worktree")。新建和删除的可以是 daemon,也可以是 Claude 自己的 `EnterWorktree` / `ExitWorktree`。
 
 ### Worktree(2026-11-24,CYC-273)
 
@@ -307,19 +309,23 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 
 **中途进出**:
 
-- **Claude** 用自己的 `EnterWorktree` / `ExitWorktree`,Cycle 不屏蔽、不替换。
+- **Claude** 用自己的 `EnterWorktree` / `ExitWorktree`,Cycle 不屏蔽、不替换,但通过 hook 观察(CYC-403)。工具在 Claude 进程里建和删 worktree,只有进程会等的 hook 才能让 cleanup 排在删除之前,所以用 SDK 的回调 hook,而不是读工具结果:适配进程对 `EnterWorktree`、`ExitWorktree` 各注册 `PreToolUse` 和 `PostToolUse`,向 daemon 发请求 `_cycle/worktree/hook`(agent → daemon,参数 `{ sessionId, phase: "before" | "after", tool, toolUseId, input, response? }`,响应 `{ note? }`),等 daemon 答完才放行。hook 不做任何决定,工具照常进行;`note` 在 `after` 时作为 `additionalContext` 告诉 Claude。daemon 这样处理:
+  - `EnterWorktree` 的 `before`:记下仓库此刻的 `git worktree list`。`after`:工具答的 `worktreePath` 不在那份清单里,才算这次新建的(按 `name` 进入已有目录、按 `path` 进入已有 worktree 都不算),此时在 worktree 根目录运行 setup(超时 10 分钟,只给字面变量,不给密钥,理由同上)。失败只记日志、把输出末尾通过 `note` 告诉 Claude,不阻止。
+  - `ExitWorktree` 的 `before`:`action` 为 `remove`、且这个 worktree 是本 session 里 Claude 建的,先看有没有没提交的文件或没合并的提交;有而没传 `discard_changes: true` 时 Claude 会拒绝删除,cleanup 不运行。否则运行 cleanup(超时 60 秒,失败只记日志,不阻止删除)。`keep` 不运行。
+  - 不是本 session 里 Claude 建的 worktree(Cycle 建的、人建的、Claude 只进入的),setup 和 cleanup 都不碰。「本 session 里建的」只记在 daemon 内存里,daemon 重启后忘记,这样的 worktree 此后不再被触发。
+  - Claude 自己的目录由它的工具管;Cycle 不改 session 的 `cwd`、`worktree`(`session/list` 行不显示这样建的 worktree),也不标过期。
 - **Codex、agy** 由 daemon 的 MCP 网关(§14)给 session 一个名为 `cycle-worktree` 的内置服务器,里面是同名、同契约的 `EnterWorktree` / `ExitWorktree`(只在 session 的目录在 git 仓库里、且 agent 是 Codex 或 agy 时给)。入参、出参和拒绝的条件照 Claude SDK 0.3.327 的类型定义:
   - `EnterWorktree`:`name?` 和 `path?` 互斥;`path` 必须在 `git worktree list` 里;出参 `worktreePath`、`worktreeBranch?`、`message`。已经在 worktree 里时拒绝。
   - `ExitWorktree`:`action: "keep" | "remove"`,`discard_changes?`;`remove` 且有没提交的文件或没合并的提交时,必须传 `discard_changes: true`,否则拒绝并列出;只删 Cycle 建的;出参 `action`、`originalCwd`、`worktreePath`、`worktreeBranch?`、`discardedFiles?`、`discardedCommits?`、`message`。
   - 工具名在 agent 里会带前缀(如 `mcp__cycle-worktree__EnterWorktree`);服务器的 `instructions` 说明它们就是 Claude 那两个工具。
 - session 的 `cwd`、`worktree` 立刻变(文件、diff、终端跟着变);**agent 自己的目录从下一个 turn 起变**:daemon 把 agent 标为过期,这个 turn 结束后结束它的进程,下一条 prompt 用 `session/resume` 带新的 `cwd` 把它拉起。这条路对 Codex 和 agy 一样;agy 恢复时换 `cwd` 能否保留上下文没有用真实账号验证过。队列里还有 prompt 时,过期的重启要等队列处理完。
-- Claude 自己建的 worktree 目前**不会**触发 Cycle 的 setup / cleanup,Cycle 也不观察 `EnterWorktree` 的结果(见"待定")。
+- Claude 自己建的 worktree 会触发 setup / cleanup(上面),但 Cycle 不跟着改 session 的 `cwd`,所以这样建的 worktree 不进 `session/list`,`session/delete` 不会替它运行 cleanup(见"待定")。
 
 ### 会话来源(2026-11-28,CYC-534)
 
 用于区分人自己发起的会话与系统自动创建的会话(目前只有 Loop),便于客户端把自动会话从侧栏普通会话列表和未读计数中抽离,交由专门的视图(如项目的 Timeline)承接。
 
-- **`session/new` 的 `_meta["cycle/origin"]`**:可选,目前取值 `{ "kind": "loop", "project"?: string, "run"?: string, "role"?: "dev" | "qa" | "review" | "research" | "research_qa" | "triage" | "shape" | "shape_qa" | "graph_planner" }`。由 `SessionOriginSchema` 校验;不合法时返回 `-32602`。只放固定结构词与编号,绝不放本地路径、仓库地址或自由正文。人发起的会话不带此字段。
+- **`session/new` 的 `_meta["cycle/origin"]`**:可选,目前取值 `{ "kind": "loop", "project"?: string, "run"?: string, "role"?: "dev" | "qa" | "review" | "research" | "research_qa" | "triage" | "shape" | "shape_qa" | "graph_planner" | "operator" }`。由 `SessionOriginSchema` 校验;不合法时返回 `-32602`。只放固定结构词与编号,绝不放本地路径、仓库地址或自由正文。人发起的会话不带此字段。
 - **持久化与 `session/list` 行**:daemon 将其保存在会话索引中,在 `session/list` 行的 `_meta["cycle/origin"]` 原样透出。旧索引条目没有该字段时缺省(按人工会话处理),向后兼容;不支持的旧客户端按未识别 `_meta` 忽略。
 
 ### 会话插件(2026-11-28)
@@ -453,14 +459,18 @@ session 不是 `idle` 时(`running` 或 `requires_action`),`session/prompt` 不�
   "entries": [{ "queueId": "…", "prompt": [{ "type": "text", "text": "…" }] }],
   "returnId": "…",
   "returned": [{ "queueId": "…", "prompt": [] }],
-  "reason": "cancelled"
+  "reason": "cancelled",
+  "hold": "update"
 }
 ```
+
+`hold` 可选(CYC-547),只有 `"update"` 一个值:daemon 正在为更新排空,这个队列是因为它扣着不开新回合而排的(§3 `draining`)。没有这个字段(旧 daemon、没有扣着)的快照照常解析。队列里每一条也可带 `hold: "update"`,标出哪几条是等更新而排的(排空之前就在队列里的没有),重启后只有这几条自动发出。
 
 - **`entries` 是状态,`returned` 是事件。** 客户端以最后一条的 `entries` 为当前队列,所以从任意位置补发都能得到它。`returned` 和 `reason` 只在队列被退回的那一条里出现,daemon 只交给最早完成附着且仍在线的一个客户端。客户端**只在它实时到达时**(`replay_complete` 之后)把内容放回输入框;补发过程中遇到的 `returned` 一律忽略,否则重启应用后每次历史里的退回都会再放一遍。
 - **附件字节**照决策 0013 存进 blob(daemon 的提取是递归的,覆盖快照里的 `entries[].prompt[]` 和 `returned[].prompt[]`),同一份内容按 sha256 只存一次,快照反复出现不会反复占用空间。
 - **发出**:turn 以 `idle` 加 `stopReason: "end_turn"` 结束时,daemon 取队头发给 agent,再发一条新的 `_cycle/queue_update`。它的 `user_message` 和直接发的 prompt 一样,来自 agent 收到时的回显(Claude 适配会发),所以也是此时才进历史,历史里的顺序就是真实发生的顺序。
 - **退回,不自动发**:turn 以 `end_turn` 之外的原因结束(`cancelled`、`error`、`max_tokens`、`max_turn_requests`、`refusal`),或者 `session/cancel`、`session/close` 到达时,队列里剩下的**整体退回**:`entries` 清空,原内容放在 `returned`,`reason` 说明原因(`cancelled`、`error`、`closed`、`interrupted`)。客户端把 `returned` 的内容放回输入框,不当作错误显示。宁可退回,也不在用户已经叫停或出错之后替他发出他可能想改的消息。
+- **唯一的例外:等更新而排的消息自动发出(CYC-547)。** daemon 为更新排空时(§3),新 prompt 入队并标 `hold: "update"`。这些消息在切换后由新 daemon 自动发出,不退回:对有这种消息的会话,按 §7 启动 agent、`session/resume`,发第一条,其余照上面"发出"的规则一条接一条,不需要客户端附着。理由:排空是 daemon 自己的决定,用户没有叫停什么,界面事先说了"重启后发出"。切换没成功、回到旧版本时,旧 daemon 同样发出。只有这一种:兜底打断的回合不重放,排空之前就在队列里的消息,重启后照旧以 `interrupted` 退回。
 - **退回时没有客户端附着**(窗口都关了),或者 **daemon 重启**(进程被中断,没有机会退回):daemon 不退回,也不自动发送,队列留着。下一次有客户端附着时,daemon 在补发、`replay_complete` 和状态快照**之后**退回:原因照旧(重启则是 `interrupted`)。队列清空的快照占新的序号，领取通知单独发送。daemon 自己关闭时杀掉 agent 进程,不算退回的理由。
 - 排队退回时,多个客户端附着:先完成附着的客户端领取一批，原发送者断线不影响领取。新客户端握手声明 `_meta["cycle/ackReturns"]`，将退回的内容放入草稿后调用 `_cycle/prompt/ack_return {sessionId, returnId}`。daemon 将确认写入日志并返回 `{acknowledged: true}`；重复确认或来自其他连接的确认返回 `false`。未确认前掉线则转交下一位，重启后仍可领。领取通知没有 seq，普通队列快照照常广播；重放不触发领取。旧客户端按通知送达确认。丢失确认时可能重投，客户端用 queueId 去重。
 - **撤回**:`_cycle/prompt/dequeue`(客户端 → daemon),参数 `{sessionId, queueId}`。成功时响应里带那条 prompt 的内容(`{prompt}`),客户端放回输入框编辑,并发一条 `_cycle/queue_update`。那条已经发出或不在队列里,以 `-32016`(`not_queued`)拒绝。
@@ -750,7 +760,7 @@ Claude 的取法:每个 turn 结束时 Stop hook 的 `session_crons` 是进程�
 - `{read: {startLine, numLines, totalLines?}}`:从第几行起读了几行,文件共几行。
 - `{search: {files, matches?, lines?, more?}}`:找到几个文件,按匹配数或行数计时带上那个数;`more` 为 `true` 是可能还有(被截断、超时、到了上限)。
 - `{fetch: {status, bytes?}}`:取一个网页:HTTP 状态码和取到的字节数。
-- `{run: {interrupted?, timedOutMs?, background?, exitCode?}}`:命令没有照常跑完时怎么了:被中断;超过时限(毫秒)后转到后台;在后台运行(自己要求的、被转过去的);失败时的退出码。照常跑完是 `{run: {}}`。
+- `{run: {interrupted?, timedOutMs?, background?, exitCode?, durationMs?}}`:命令没有照常跑完时怎么了:被中断;超过时限(毫秒)后转到后台;在后台运行(自己要求的、被转过去的);失败时的退出码。另有 `durationMs`:命令实际跑了多久(毫秒,非负整数),只在 agent 给了原生耗时时填,缺省表示未知(不是 0),客户端不据此推断。照常跑完且没有耗时是 `{run: {}}`。
 
 网页搜索的结果是 ACP 自己的 `resource_link` 内容项(`uri` 和标题 `name`,不带页面内容),模型在结果之间写的话是文字项,按出现的顺序。
 MCP 工具的 `title` 是给人看的名字("server · tool"),由 agent 写,客户端不解析工具名。
@@ -937,7 +947,7 @@ session 索引是另一个文件,记录 sessionId、agent id、agent 侧 session
 - `attentionSeq` 里"值得看"的记录是否还要包括用户取消的 turn(`stopReason: cancelled`)。现在按"都算",因为取消时用户通常在看,客户端会立刻标记已读。
 - `cycle/background` 要不要在 daemon 重启后重建:agent 进程已不在,v1 不重建。
 - connector(§14):loopback 回调的随机端口哪些授权服务器接受(没有在真实服务器上验证);agent 在云端 sandbox 时网关的地址;正在运行的 agent 要不要在 connector 变化后重启。
-- Worktree(§6):Claude 原生 `EnterWorktree` 建出来的 worktree 怎么触发 Cycle 的 setup/cleanup、cwd 变化怎么观察;agy 恢复时换 `cwd` 的真实验证;远程(SSH)工作位置;起始分支是否允许先 fetch。
+- Worktree(§6):Claude 原生 `EnterWorktree` 之后 session 的 `cwd` 变化怎么观察(setup/cleanup 已经触发),以及 daemon 重启后怎么记得哪些是 Claude 建的;agy 恢复时换 `cwd` 的真实验证;远程(SSH)工作位置;起始分支是否允许先 fetch。
 - plugin(§15):项目级范围;运行中的 session 即时生效(Claude 有 `reloadPlugins`);来源自己声明要运行命令才能取到的 plugin;agent 给 plugin 服务器起的名字变了时怎么发现。
 
 ## 14. Connector
@@ -1178,7 +1188,7 @@ plugin 是某个 agent 自己的扩展包(skill、命令、子 agent、hook、MC
 
 ## 17. Loop 服务
 
-Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 Project,和 daemon 在同一台机器上。桌面端像连 daemon 一样连它,但它不是 daemon,也不转发 ACP;本节只定义桌面端读它的方法。理由见决定笔记 [2026-11-25-loop-server-is-its-own-process](../.agents/notes/2026-11-25-loop-server-is-its-own-process.md)。schema 在 `@cycle/protocol` 的 `loop.ts`,桌面端只依赖这些类型,不依赖 `cloud/loop` 的代码。
+Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 Project,和 daemon 在同一台机器上。桌面端像连 daemon 一样连它,但它不是 daemon,也不转发 ACP;本节只定义桌面端读它的方法。理由见决定笔记 [2026-11-25-loop-server-is-its-own-process](../.agents/notes/2026-11-25-loop-server-is-its-own-process.md)。schema 在 `@cycle/protocol/loop`(`packages/protocol/src/loop.ts`;不在主入口,daemon 的打包输入因此不含它,只改它不会发布新 daemon,CYC-560),桌面端只依赖这些类型,不依赖 `cloud/loop` 的代码。
 
 - **常驻流水线**:server 进程(`cloud/loop/src/cli.ts`)启动时,只读 `loop.json` 一个文件(每个 Project 条目里除 `name`、`projectKey`、`repo`、`token` 外还有流水线字段 `repoRoot`、`stateDir`、`planKey` 等,字段含义见 `config-file.ts`;流水线 CLI 读同一份),为每个 Project 建好流水线(tracker、store、锁、daemon 连接,经本机 `daemon.sock`)后,才打开 `loop.sock` 并一起开始,按各自 `run.json` 接着做未完成的工单;某个 Project 缺流水线必填字段、或任一 Project 建不起来,进程启动失败并说明原因。流水线不依赖 socket 上有没有客户端。协议方法不变。
 - **启停(CYC-456)**:启动就是 `bun cloud/loop/src/cli.ts`(或交给进程守护如 systemd/launchd 拉起),不设配置开关,也没有协议方法,桌面端不启停。停止靠信号:第一次 `SIGINT`/`SIGTERM` 让各 worker 在当前步完成后退出,不开始新的一步,进程干净退出(码 0)、关 `loop.sock`、释放锁;第二次立即释放各 Project 的锁并以码 130 退出(释放卡住时第三次信号直接退出)。信号处理在各 Project 建好、socket 打开之后才装上,启动期间收到信号会直接终止进程,锁随之留下,下次启动按锁的陈旧判断处理。被杀的 Loop 重启后按各 `run.json` 接着做。进程守护应发 `SIGTERM`,并把停止等待时间设得比一步和空闲间隔(默认 60 秒,空闲的 worker 睡满一个间隔才看到停止)都长,否则会被强杀,下次靠 `run.json` 恢复。
@@ -1277,6 +1287,16 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 - **退避和冷启动**:轮询只在"有新事件"或"服务连不上"时强制重读 `runs/list`;某个 Project 的 `events/list` 持续报错(非连接问题)不触发重读,只对这个 Project 按 1、2、4…个周期(最多 30)退避,其他 Project 照常。单次读不到 `runs/list` 不翻转运行态,连续 3 次读不到才算连不上。`runs/list` 的任何错误(含某个 Project 的 `-32603`)都按读不到处理,不细分到 Project。`chat` 由 Loop 服务决定,桌面端不读 `runs/list` 来判断它;运行态变了,桌面端只重读看板和当前工单页。页面第一次读运行态之后才开始轮询。第一次把某 Project 的日志读到末尾,那之前的事件算历史,不当新事件。
 - **埋点**:`loop_runs_read`(`result`: `ok`/`disconnected`)。
 
+### 看板字段(`loop/board/get`,CYC-557)
+
+在原有 `{project, columns, stale, readAt}` 上新增以下字段,**全部可选**,按"只增不改"兼容:
+
+- 列 `role`:`"progress"`(进行中)、`"review"`(评审中)、`"blocked"`(阻塞)或 `null`。由 Loop 按 `stateType === "started"` 列的看板顺序(第 1、2、3 个)推断,不按列名;Backlog、Todo、Paused、Done、Canceled 及多出的 started 列为 `null`。桌面端读它,不再自己按位置猜。
+- 卡片 `actions`、`chat`:人能对这张卡做的操作和能否对话,规则与 `loop/ticket/get` 完全一致。
+- 卡片 `statusSince`:进入当前列的 ISO 时间,tracker 没给时为 `null`。传时间戳而不是时长,客户端自己算相对时间。
+- 卡片 `eligibility`:`{ok, codes, summary}`,能不能交给 Loop。**只有 Backlog 和 Todo(`backlog`、`unstarted`)列的卡片带它**,其余列省略。`ok: true` 时 `codes` 为空、`summary` 为 `null`;否则 `codes` 非空,`summary` 是不超过 140 字的简短中文说明,不含工单正文、评论或 tracker 错误原文。`codes` 固定枚举:`unsupported_type`(类型不是 Loop 领的,含 Epic)、`has_subtasks`、`blocked_by_issue`、`missing_description`、`missing_sections`、`missing_criteria`、`too_many_criteria`、`invalid_verify`、`conclusion_written`、`full_flow_docs`、`unknown`(暂未能检查,稍后刷新)。判定与 Loop 预检共用同一套规则。
+- **兼容**:旧桌面端的 schema 默认丢弃未知字段,不报错;新桌面端遇到旧服务端(字段缺失)时降级,不显示在列时长和资格提示,角色按旧办法处理。这些字段只在 `@cycle/protocol/loop` 里,不影响 daemon。
+
 ### 工单状态按钮(桌面端写 itsaplan,CYC-387)
 
 写入不经过 Loop 服务:桌面主进程用使用者自己的 key 直接写 itsaplan,审计上分得清是人批准的。页面只有三个按钮,不支持拖动:
@@ -1314,25 +1334,25 @@ Loop 页顶部的 Notice 区由桌面主进程从两处派生,不依赖 Loop 服
 
 桌面端和运营 agent 之后只调这组方法,itsaplan 只在 Loop 内部对接一处,不再解析评论、不再写死标签名。决定见 [2026-11-26-loop-api-is-the-only-way-in](../.agents/notes/2026-11-26-loop-api-is-the-only-way-in.md)。**本节取代上文"服务不访问 itsaplan""工单状态按钮(桌面端写 itsaplan)""Notice(桌面端派生)"三处**:桌面端改用这组方法由下一张单做,在那之前它们仍是桌面端现在的行为。`projects/list`、`runs/list`、`events/list` 保持原名;新方法在 `loop/` 下,`loop/projects/list` 与 `projects/list` 同。schema 在 `loop.ts`,每个返回都按它校验。
 
-| 方法                 | 参数                                                                       | 返回                                                       |
-| -------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `loop/projects/list` | 无                                                                         | `{projects}`                                               |
-| `loop/board/get`     | `{project}`                                                                | `{project, columns, stale, readAt}`                        |
-| `loop/runs/list`     | `{project, filter?: {state?}}`                                             | `{project, runs}`                                          |
-| `loop/run/get`       | `{project, key}`                                                           | 阶段、轮次、会话 `{kind,id}`、PR、最近 50 条事件、心跳     |
-| `loop/notices/list`  | `{project?}`                                                               | `{notices}`                                                |
-| `loop/ticket/get`    | `{project, key}`                                                           | 单张工单的详情(见下)                                       |
-| `loop/tickets/act`   | `{project, verb, keys[], reason?, confirmed, actor, actorKind}`            | `{results}`                                                |
-| `loop/intents/retry` | `{project, id?, key?, actor, actorKind}`                                   | `{retried}`(重新排队的 intent 数)                          |
-| `loop/graph/act`     | `{project, key, nodeId, action, title?, goal?, verify?, actor, actorKind}` | `{key, nodeId, action, phase, graph}`                      |
-| `loop/run/cancel`    | `{project, key, actor, actorKind}`                                         | `{cancelled}`                                              |
-| `loop/timeline/list` | `{project, limit?, before?}`                                               | `{project, entries, hasMore, nextBefore, knownSessionIds}` |
-| `loop/status`        | 无                                                                         | `{version, restartedAt, projects}`                         |
+| 方法                 | 参数                                                                               | 返回                                                       |
+| -------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `loop/projects/list` | 无                                                                                 | `{projects}`                                               |
+| `loop/board/get`     | `{project}`                                                                        | `{project, columns, stale, readAt}`                        |
+| `loop/runs/list`     | `{project, filter?: {state?}}`                                                     | `{project, runs}`                                          |
+| `loop/run/get`       | `{project, key}`                                                                   | 阶段、轮次、会话 `{kind,id}`、PR、最近 50 条事件、心跳     |
+| `loop/notices/list`  | `{project?}`                                                                       | `{notices}`                                                |
+| `loop/ticket/get`    | `{project, key}`                                                                   | 单张工单的详情(见下)                                       |
+| `loop/tickets/act`   | `{project, verb, keys[], reason?, confirmed, actor, actorKind}`                    | `{results}`                                                |
+| `loop/intents/retry` | `{project, id?, key?, actor, actorKind}`                                           | `{retried}`(重新排队的 intent 数)                          |
+| `loop/graph/act`     | `{project, key, nodeId, action, title?, goal?, verify?, actor, actorKind, roles?}` | `{key, nodeId, action, phase, graph}`                      |
+| `loop/run/cancel`    | `{project, key, actor, actorKind}`                                                 | `{cancelled}`                                              |
+| `loop/timeline/list` | `{project, limit?, before?}`                                                       | `{project, entries, hasMore, nextBefore, knownSessionIds}` |
+| `loop/status`        | 无                                                                                 | `{version, restartedAt, projects}`                         |
 
 - **看板**:server 用 `planKey` 读 itsaplan,列按 stateType(backlog、unstarted、started、completed、canceled)再按看板顺序;完成和取消的列只取最近 30 张。卡片有编号、标题、类型名、优先级、标签名、`parent`(父工单 `{key, title}`,取自 `list_issues` 的 `parent`,无父工单为 `null`,旧 server 可不带该字段)、`pendingReason`(带 `待批准` 的卡,取最新评论首行,最多 20 张、140 字,读不到为 `null`)、`phase`(只对 started 列里有未完成 run 的卡,`{name, since}` 取自 run 的 `phase` 和 `updatedAt`,不读 tracker 自定义字段;心跳在 `run/get` 和 `stuck` Notice 里用)。缓存 15 秒;读失败时返回上一次的结果并标 `stale: true`(`readAt` 仍是上次成功的时间);第一次就失败返回 `-32603`,`data.reason` 为 `tracker_unreachable`。
 - **run**:`state` 为 `active`/`blocked`/`done`;`filter.state` 过滤。`run/get` 的会话是 `{kind, id}`(kind:`dev`、`qa`、`review`、`research`、`research_qa`、`triage`、`shape`、`shape_qa`),run 不存在返回 `-32602`,`data.reason` 为 `unknown_run`。桌面端工单抽屉读 `loop/run/get` 展示运行工作流、轮次、心跳、全部会话入口与最近事件,并在 `active` 时提供经确认的「取消本轮」(`loop/run/cancel`)。
 - **Notice**:`kind` 为 `permission`、`blocked`、`review`、`stuck`、`intent_stuck`、`supervisor`、`operator`;每条有 `project`、工单 `key`、`session`(种类和 id,可为 `null`)、`text`、`at`。来源:`runs`(Blocked 的 run 直接带 `resumeFrom` 对应的会话,不解析评论)、`notices` 表(`permission` 在会话等权限时由 Loop 写,会话种类不限:Dev、QA、评审、调研、规划;`review` 在独立评审未能自动合并并移入 `In Review` 时由 Loop 写,`session` 为 `null`,点击直接进工单详情看结论与 PR;其余种类由写入方写)、`intents` 里卡住的(`intent_stuck`)、心跳超过 15 分钟没动的未完成 run(`stuck`)。**寿命**:`blocked`、`intent_stuck` 在原因存在时就在;`review` 在它的 run 为 `done`、尚未清理(`cleanedAt === null`)且 run 未在 Notice 之后更新前保持可见(每个 run 只显示最新一条,工单完成清理或放回 Todo 续跑后消失);其余表里的 Notice 在它的 run 结束、或 run 记录在 Notice 之后又更新(已往前走)时消失;`permission` 每个 run 只显示最新一条,且超过 24 小时不再显示。桌面端对 `blocked`、`review`、`stuck`、`intent_stuck` 弹系统通知,并在 Notice 条目中对 `intent_stuck` 提供就地的「重试写入」(`loop/intents/retry`)。
-- **`loop/tickets/act`**:`verb` 为 `approve`(移到 Todo,打 `auto`,摘 `待批准`)或 `return`(摘 `待批准`,打 `Loop 跳过`)。每张**重读**,只在它还在 Backlog 且带 `待批准` 时才写;标签和列按名字/stateType 每次从 `get_project` 解析(名字来自配置,默认 `auto`、`待批准`、`Loop 跳过`),改名后不用重启。先写标签、再移列,移列失败会尽量还原标签。`approve` 必须 `confirmed: true`,否则整次请求 `-32602`(`unconfirmed`),什么都不写;`return` 不要求确认。`approve` 总是发一条评论,`return` 有 `reason` 才发,末尾是「由 <actor> 在桌面端批准/退回」(`actorKind` 为 `operator` 时写「经运营 agent」)。每张结果:`{key, status: "ok"}`、`{status: "skipped", reason}`(`not_found`、`not_in_backlog`、`not_pending`)、`{status: "failed", reason}`(`offline`、`forbidden`、`conflict`、`label_missing`、`refused`),不透传 itsaplan 的文字;重复的 key 只做一次。每张(含 skipped、failed)写一条 `actions`(`ticket_approve`/`ticket_return`,带 `actor`、`actorKind`、结果)。这些写入直接写,不走对账。同一 Project 的写请求一个接一个做。
+- **`loop/tickets/act`**:`verb` 为 `approve`(移到 Todo,打 `auto`,摘 `待批准`)或 `return`(摘 `待批准`,打 `Loop 跳过`)。每张**重读**,只在它还在 Backlog 且带 `待批准` 时才写;标签和列按名字/stateType 每次从 `get_project` 解析(名字来自配置,默认 `auto`、`待批准`、`Loop 跳过`),改名后不用重启。先写标签、再移列,移列失败会尽量还原标签。`approve` 只接受 `actorKind: "desktop"`,否则整次请求 `-32602`(`desktop_only`),什么都不写(`actor` 仍是自报、未认证,这里只按 `actorKind` 收紧);`approve` 必须 `confirmed: true`,否则整次请求 `-32602`(`unconfirmed`),什么都不写;`return` 不要求确认。`approve` 总是发一条评论,`return` 有 `reason` 才发,末尾是「由 <actor> 在桌面端批准/退回」(`actorKind` 为 `operator` 时写「经运营 agent」)。每张结果:`{key, status: "ok"}`、`{status: "skipped", reason}`(`not_found`、`not_in_backlog`、`not_pending`)、`{status: "failed", reason}`(`offline`、`forbidden`、`conflict`、`label_missing`、`refused`),不透传 itsaplan 的文字;重复的 key 只做一次。每张(含 skipped、failed)写一条 `actions`(`ticket_approve`/`ticket_return`,带 `actor`、`actorKind`、结果)。这些写入直接写,不走对账。同一 Project 的写请求一个接一个做。
 - **`loop/ticket/get`(CYC-493)**:单张工单,给工单页用。规则从桌面端搬来,在 Loop server 里一处实现。返回 `{identifier, title, priority, column, actions, chat, body, attention?, acceptance, links}`:
   - `column` 是列名;`actions` 是 `approve`、`return`、`to_backlog`、`to_todo` 的子集;`chat` 为 `new`、`watch`、`none`。列的角色沿用 Loop 的约定:`started` 列按看板顺序,第 1 个是 In Progress,第 2 个是 In Review,第 3 个是 Blocked。
   - `actions`:Backlog 有 `approve`(若带 `待批准` 标签则同时给 `return`,支持单张退回并附带可选原因);Todo(`unstarted`)只有 `to_backlog`;进行中的列(`started`)里带 `auto` 且不是 Blocked 的归 Loop,没有按钮,否则 `to_backlog`、`to_todo`;Done、Canceled 没有。
@@ -1340,8 +1360,8 @@ Loop 页顶部的 Notice 区由桌面主进程从两处派生,不依赖 Loop 服
   - `acceptance`:正文里 `## 验收标准`(或 `## Acceptance criteria`)一节的各条;`links`:正文和 development 链接里的 PR/MR 地址,只要 https。
   - `attention` 只取 Loop 自己的记录,不解析评论:Blocked 列且 Loop 有该工单 `blocked` 的 run 时为 `{kind: "blocked", text: <原因>, session: {kind,id}|null}`;In Review 列且 `notices` 表里有 `review` 类 Notice(同上文的寿命规则)时为 `{kind: "review", text, prUrl: string|null}`(若较早的已升级 `done` run 未写入 `review` Notice 但 `reviewCommented` 为非 `merge` 结论,仍返回 `{kind: "review", text: "", prUrl}` 以便展示 PR 链接与待评审进度)。Loop 没有记录的(例如人手动移到 Blocked 的)不给 `attention`。
   - 标签和列按名字、stateType 每次从 `get_project` 解析。工单不存在返回 `-32602`,`data.reason` 为 `not_found`;读不到 itsaplan 返回 `-32603`,`data.reason` 为 `tracker_unreachable`。
-- **二级 Task Graph(CYC-512)**:一级工单(run)内部的执行图,依据 CYC-507 与 [边界笔记](../.agents/notes/2026-11-26-loop-work-item-and-task-graph-boundary.md),数据来自 `run_graphs` / `graph_nodes`。卡片可带 `graph` 摘要 `{source, total, passed, failed, blocked, running, currentNodeId, currentNodeTitle}`;`loop/ticket/get` 与 `loop/run/get` 可带完整 `graph`:`{runKey, source, revision, currentNodeId, nodes, createdAt, updatedAt}`,节点按 `position`(拓扑序)排列,字段 `id、position、origin、title、goal、dependsOn、filesHint、verify、status、sessionId、commitSha、rounds、lastError、summary、startedAt、finishedAt`。run 没有执行图时三处都**省略** `graph`。
-  - **`loop/graph/act`**:`action` 为 `retry_node`、`skip_node`、`edit_node`,其余值 `-32602`(`invalid_params`)。`key` 是一级工单号,`nodeId` 是节点 id。需要 `actor`、`actorKind`(缺则 `actor_required`)。
+- **二级 Task Graph(CYC-512)**:一级工单(run)内部的执行图,依据 CYC-507 与 [边界笔记](../.agents/notes/2026-11-26-loop-work-item-and-task-graph-boundary.md),数据来自 `run_graphs` / `graph_nodes`。卡片可带 `graph` 摘要 `{source, total, passed, failed, blocked, running, currentNodeId, currentNodeTitle}`;`loop/ticket/get` 与 `loop/run/get` 可带完整 `graph`:`{runKey, source, revision, currentNodeId, nodes, createdAt, updatedAt}`,节点按 `position`(拓扑序)排列,字段 `id、position、origin、role、title、goal、dependsOn、filesHint、verify、status、sessionId、commitSha、rounds、lastError、summary、verdict、report、startedAt、finishedAt`。`role`(CYC-542、CYC-545,可选)为 `dev`、`qa`、`research` 或 `design`,缺省按 `dev`;`research`、`design` 是只读节点(不改代码、不打提交),产出写在 `summary` 和 `report`,它们的 `verify` 可以为空数组;`loop/run/get` 与 `loop/ticket/get` 的请求参数加可选 `roles: string[]`,表示客户端认识的角色:没带 `roles`,或没包含 `research` / `design` 时,返回的图里去掉这些节点,其他节点的 `dependsOn` 里也去掉它们的 id,摘要计数按去掉后的节点算,被去掉的正是当前节点时 `currentNodeId`、`currentNodeTitle` 为 `null`(旧客户端因此照常解析);节点另有三个可选字段(CYC-552,旧服务端缺省):`inputs`(本节点引用的上游产物,`{fromNodeId, kind, label}[]`)、`artifacts`(本节点产出,`{kind, label, ref?}[]`,`kind` 为 `commit`、`report`、`document`、`pr`;`ref` 只放 commit SHA 或 https 链接,不放本地路径、命令输出或凭据)、`verdictRef`(`verdict` 针对的版本,如 QA 验过的 HEAD SHA,可为 `null`);「完成」(`status`)与「通过」(`verdict`)分开记录,每份结论绑定它验过的版本。`loop/timeline/list` 的图节点步骤同样可带可选的 `nodeRole`(`dev`/`qa`/`research`/`design`,真实图角色;`role` 仍是会话来源角色,不变)、`verdict`、`verdictRef`、`artifacts`。`verdict`(可选)为 `pass`、`fail` 或 `null`:Dev 节点为 `null`,QA 节点执行完才有,`status` 仍只表示这次执行是否完成(QA 给出可用结论就是 `passed`,不论通过与否);`report`(可选)是 QA 结论原文,只出现在 `loop/run/get` 与 `loop/ticket/get` 的完整节点里,卡片摘要不带。QA 节点的 `origin` 取 `planned` 或 `fix`(看它跟在哪类 Dev 节点后面),取值不变,旧客户端读到的新字段会被忽略。run 没有执行图时三处都**省略** `graph`。
+  - **`loop/graph/act`**:`action` 为 `retry_node`、`skip_node`、`edit_node`,可选 `roles` 同 `loop/run/get`。非 dev 运行(调研、设计)的阻塞节点重试或跳过后,运行回到该节点的阶段(调研节点 `research`,QA 节点 `research_qa`),不是 `graph_plan`。其余值 `-32602`(`invalid_params`)。`key` 是一级工单号,`nodeId` 是节点 id。需要 `actor`、`actorKind`(缺则 `actor_required`)。
     - `retry_node`:只允许 `blocked`、`failed` 节点;节点重置为 `pending`,`rounds = 0`、`lastError = null`、`sessionId = null`。
     - `skip_node`:只允许 `blocked`、`failed` 节点;节点标为 `skipped`。
     - `edit_node`:只允许 `pending`、`blocked`、`failed` 节点(`running`、`passed`、`skipped` 不可改);可改 `title`、`goal`、`verify`,至少给一个;`verify` 的每条必须通过 `parseVerify` 白名单。

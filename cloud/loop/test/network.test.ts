@@ -45,3 +45,46 @@ test("HTTP 400/422/429, SSL certificate and proxy errors, and a bare EOF word ar
   expect(isNetworkError("gh pr view 超时。")).toBe(true);
   expect(isNetworkError("fatal: early EOF")).toBe(true);
 });
+
+test("a reasonless remote rejection is a network error (CYC-559)", () => {
+  expect(
+    isNetworkError(
+      "git push 失败：To https://github.com/OhMyJames/cycle\n ! [remote rejected]   67dc83e426dfda26de76abacfa2072de9f02c36c -> auto/cyc-526 (failed)\nerror: failed to push some refs to 'https://github.com/OhMyJames/cycle'",
+    ),
+  ).toBe(true);
+  expect(isNetworkError(" ! [remote rejected] HEAD -> auto/cyc-1 (Internal Server Error)")).toBe(
+    true,
+  );
+});
+
+test("GitHub transient server errors are network errors (CYC-563)", () => {
+  for (const out of [
+    "读取 CI 状态失败：gh pr view 失败（exit 1）：GraphQL: Something went wrong while executing your query on 2026-11-29T02:06:05Z. Please include C9A4:42B51:231D3DB:25F3C0F:6B0B888C when reporting this issue.",
+    "HTTP 500: Internal Server Error (https://api.github.com/graphql)",
+    "gh: Internal Server Error",
+  ])
+    expect(isNetworkError(out)).toBe(true);
+  for (const out of [
+    "GraphQL: Could not resolve to a PullRequest with the number of 999. (repository.pullRequest)",
+    "GraphQL: Field 'foo' doesn't exist on type 'PullRequest'",
+    "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+    "HTTP 404: Not Found",
+    "HTTP 403: Forbidden",
+  ])
+    expect(isNetworkError(out)).toBe(false);
+});
+
+test("a remote rejection with a stated reason is not a network error", () => {
+  for (const reason of [
+    "protected branch hook declined",
+    "pre-receive hook declined",
+    "refusing to allow an OAuth App to create or update workflow `.github/workflows/ci.yml` without `workflow` scope",
+    "push declined due to repository rule violations",
+    "secret scan blocked push",
+  ])
+    expect(
+      isNetworkError(
+        ` ! [remote rejected] HEAD -> auto/cyc-1 (${reason})\nerror: failed to push some refs to 'x'`,
+      ),
+    ).toBe(false);
+});

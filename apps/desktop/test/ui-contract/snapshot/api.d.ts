@@ -76,7 +76,7 @@ export type SessionSummary = {
     worktree?: WorktreeSummary;
     origin?: SessionOrigin;
 };
-export type SessionOriginRole = "dev" | "qa" | "review" | "research" | "research_qa" | "triage" | "shape" | "shape_qa" | "graph_planner";
+export type SessionOriginRole = "dev" | "qa" | "review" | "research" | "research_qa" | "triage" | "shape" | "shape_qa" | "graph_planner" | "operator";
 export type SessionOrigin = {
     kind: "loop";
     project?: string;
@@ -597,6 +597,10 @@ export type SessionSnapshot = {
     permissions: PermissionRequest[];
     version: number;
 };
+export type DaemonDraining = {
+    version: string;
+    forceAt?: string;
+};
 export type UpdateState = {
     current: string;
 } & ({
@@ -709,6 +713,10 @@ export type AppEvent = {
 } | {
     type: "providers";
     locationId: string;
+} | {
+    type: "daemon-update";
+    locationId: string;
+    draining?: DaemonDraining;
 } | {
     type: "plugins";
     locationId: string;
@@ -968,8 +976,8 @@ export type AppApi = {
     loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
     loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
     loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
-    loopChat(projectKey: string, identifier: string, agent?: string): Promise<LoopChatResult>;
-    loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string): Promise<LoopActResult>;
+    loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;
+    loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface): Promise<LoopActResult>;
     loopGraphAct(projectKey: string, identifier: string, nodeId: string, action: LoopGraphNodeAction, edits?: LoopGraphNodeEdits): Promise<LoopActResult>;
     loopActMany(projectKey: string, action: LoopManyAction, identifiers: string[], confirmed?: boolean, reason?: string): Promise<LoopManyResult>;
 };
@@ -1011,7 +1019,19 @@ export type LoopTicket = {
         since: string;
     };
     graph?: LoopGraphSummary;
+    actions?: LoopAction[];
+    chat?: LoopTicketChat;
+    statusSince?: string | null;
+    eligibility?: LoopTicketEligibility;
 };
+export type LoopTicketChat = "new" | "watch" | "none";
+export type LoopEligibilityReasonCode = "unsupported_type" | "has_subtasks" | "blocked_by_issue" | "missing_description" | "missing_sections" | "missing_criteria" | "too_many_criteria" | "invalid_verify" | "conclusion_written" | "full_flow_docs" | "unknown";
+export type LoopTicketEligibility = {
+    ok: boolean;
+    codes: LoopEligibilityReasonCode[];
+    summary: string | null;
+};
+export type LoopSurface = "card" | "drawer";
 export type LoopGraphSource = "single" | "plan_doc" | "auto_plan" | "auto_planner" | "edited";
 export type LoopGraphNodeStatus = "pending" | "running" | "passed" | "failed" | "blocked" | "skipped";
 export type LoopGraphNodeAction = "retry_node" | "skip_node" | "edit_node";
@@ -1030,10 +1050,22 @@ export type LoopGraphSummary = {
     currentNodeId: string | null;
     currentNodeTitle: string | null;
 };
+export type LoopGraphNodeRole = "dev" | "qa" | "research" | "design";
+export type LoopGraphArtifact = {
+    kind: "commit" | "report" | "document" | "pr";
+    label: string;
+    ref?: string | undefined;
+};
+export type LoopGraphInput = {
+    fromNodeId: string;
+    kind: LoopGraphArtifact["kind"];
+    label: string;
+};
 export type LoopGraphNode = {
     id: string;
     position: number;
     origin: "planned" | "fix";
+    role?: LoopGraphNodeRole | undefined;
     title: string;
     goal: string;
     dependsOn: string[];
@@ -1045,6 +1077,11 @@ export type LoopGraphNode = {
     rounds: number;
     lastError: string | null;
     summary: string | null;
+    verdict?: "pass" | "fail" | null | undefined;
+    report?: string | null | undefined;
+    verdictRef?: string | null | undefined;
+    inputs?: LoopGraphInput[] | undefined;
+    artifacts?: LoopGraphArtifact[] | undefined;
     startedAt: string | null;
     finishedAt: string | null;
 };
@@ -1100,7 +1137,7 @@ export type LoopNoticeKind = "permission" | "blocked" | "review" | "stuck" | "in
 export type LoopNotice = {
     id: string;
     kind: LoopNoticeKind;
-    identifier: string;
+    identifier: string | null;
     text: string;
     session: {
         kind: string;
@@ -1198,6 +1235,7 @@ export type LoopBoardColumn = {
     stateType: string;
     tickets: LoopTicket[];
     more: boolean;
+    role?: "progress" | "review" | "blocked" | null;
 };
 export type LoopBoardAnswer = {
     kind: "ok";
@@ -1220,6 +1258,10 @@ export type LoopTimelineStep = {
     summary: string | null;
     error: string | null;
     dependsOn?: string[];
+    nodeRole?: LoopGraphNodeRole | undefined;
+    verdict?: "pass" | "fail" | null | undefined;
+    verdictRef?: string | null | undefined;
+    artifacts?: LoopGraphArtifact[] | undefined;
 };
 export type LoopTimelineRunEntry = {
     entryKind: "run";

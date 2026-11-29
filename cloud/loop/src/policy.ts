@@ -15,11 +15,13 @@ export type Role =
   | "qa"
   | "review"
   | "research"
+  | "design"
   | "research_qa"
   | "triage"
   | "shape"
   | "shape_qa"
-  | "graph_planner";
+  | "graph_planner"
+  | "operator";
 export type Decision = { decision: "allow" | "deny" | "ask"; reason: string };
 
 type ToolCall = { name?: unknown; kind?: unknown; rawInput?: unknown; locations?: unknown };
@@ -264,11 +266,13 @@ const matchesShape = (
 /** The roles under the research rules: read the worktree and the read roots, nothing else, never ask. */
 const RESEARCH_RULES: ReadonlySet<Role> = new Set([
   "research",
+  "design",
   "research_qa",
   "triage",
   "shape",
   "shape_qa",
   "graph_planner",
+  "operator",
 ]);
 const isResearch = (role: Role): boolean => RESEARCH_RULES.has(role);
 

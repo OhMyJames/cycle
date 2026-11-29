@@ -94,6 +94,52 @@ describe("the board comes from the Loop server and nowhere else", () => {
     expect(JSON.stringify(events)).not.toContain("Ticket");
   });
 
+  test("role, actions, chat, statusSince and eligibility are passed through; an older server leaves them out", async () => {
+    const socket = sock();
+    const eligibility = {
+      ok: false,
+      codes: ["missing_criteria"],
+      summary: "不能交给 Loop · 缺少验收标准",
+    };
+    const server = await fakeLoop(socket, () => ({
+      result: {
+        ...board(),
+        columns: [
+          {
+            id: 1,
+            name: "Backlog",
+            stateType: "backlog",
+            role: null,
+            cards: [
+              card("CYC-1", {
+                actions: ["approve", "to_todo"],
+                chat: "new",
+                statusSince: "2026-11-25T00:00:00.000Z",
+                eligibility,
+              }),
+            ],
+          },
+          { id: 4, name: "Review", stateType: "started", role: "review", cards: [card("CYC-4")] },
+          { id: 5, name: "Old", stateType: "started", cards: [card("CYC-5")] },
+        ],
+      },
+    }));
+    const answer = await answerBoard({ socket }, "CYC", () => {});
+    await server.close();
+    if (answer.kind !== "ok") throw new Error("expected a board");
+    expect(answer.columns.map((c) => c.role)).toEqual([null, "review", undefined]);
+    expect(answer.columns[0]?.tickets[0]).toMatchObject({
+      actions: ["approve", "to_todo"],
+      chat: "new",
+      statusSince: "2026-11-25T00:00:00.000Z",
+      eligibility,
+    });
+    const old = answer.columns[2]?.tickets[0];
+    for (const key of ["actions", "chat", "statusSince", "eligibility"])
+      expect(old).not.toHaveProperty(key);
+    expect(answer.columns[2]).not.toHaveProperty("role");
+  });
+
   test("no server on the socket is no_server, and is reported as such", async () => {
     const events: unknown[] = [];
     expect(await answerBoard({ socket: sock() }, "CYC", (e, p) => events.push([e, p]))).toEqual({
@@ -368,7 +414,10 @@ describe("the ticket page (loop/ticket/get)", () => {
     const answer = await answerTicket({ socket }, "CYC", "CYC-9", (e, p) => events.push([e, p]));
     await server.close();
     expect(server.asked).toEqual([
-      { method: "loop/ticket/get", params: { project: "CYC", key: "CYC-9" } },
+      {
+        method: "loop/ticket/get",
+        params: { project: "CYC", key: "CYC-9", roles: ["dev", "qa", "research", "design"] },
+      },
     ]);
     expect(answer).toEqual({
       kind: "ok",
@@ -433,7 +482,46 @@ describe("state buttons (loop/tickets/act with one key)", () => {
         },
       },
     ]);
-    expect(events).toEqual([["loop_ticket_acted", { action: "approve", result: "ok" }]]);
+    expect(events).toEqual([
+      ["loop_ticket_acted", { action: "approve", surface: "drawer", result: "ok" }],
+    ]);
+  });
+
+  test("the surface is reported as a fixed word, defaulting to the drawer", async () => {
+    const events: unknown[] = [];
+    const track = (e: unknown, p: unknown) => events.push([e, p]);
+    const socket = sock();
+    const server = await fakeLoop(socket, one({ status: "ok" }));
+    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", true, track, undefined, "card");
+    await actOnTicket(
+      { socket },
+      "CYC",
+      "CYC-9",
+      "to_todo",
+      true,
+      track,
+      undefined,
+      "CYC-9 secret",
+    );
+    await server.close();
+    expect(events).toEqual([
+      ["loop_ticket_acted", { action: "to_todo", surface: "card", result: "ok" }],
+      ["loop_ticket_acted", { action: "to_todo", surface: "drawer", result: "ok" }],
+    ]);
+    expect(JSON.stringify(events)).not.toContain("CYC-9");
+    const chatEvents: unknown[] = [];
+    await startTicketChat(
+      undefined,
+      {} as never,
+      "CYC",
+      "CYC-9",
+      (e, p) => chatEvents.push([e, p]),
+      undefined,
+      "card",
+    );
+    expect(chatEvents).toEqual([
+      ["loop_ticket_chat", { result: "no_server", agent: "other", picked: false, surface: "card" }],
+    ]);
   });
 
   test("returning a single pending ticket forwards the optional reason and reports only words", async () => {
@@ -465,7 +553,9 @@ describe("state buttons (loop/tickets/act with one key)", () => {
         },
       },
     ]);
-    expect(events).toEqual([["loop_ticket_acted", { action: "return", result: "ok" }]]);
+    expect(events).toEqual([
+      ["loop_ticket_acted", { action: "return", surface: "drawer", result: "ok" }],
+    ]);
     expect(JSON.stringify(events)).not.toContain("范围太大");
 
     // Whitespace-only reason omits `reason`; a server `skipped` maps to `not_allowed`.
@@ -528,7 +618,9 @@ describe("state buttons (loop/tickets/act with one key)", () => {
         ),
       ).toEqual({ kind: "failed", reason });
       await server.close();
-      expect(events).toEqual([["loop_ticket_acted", { action: "to_todo", result: reason }]]);
+      expect(events).toEqual([
+        ["loop_ticket_acted", { action: "to_todo", surface: "drawer", result: reason }],
+      ]);
     }
     expect(
       await actOnTicket({ socket: sock() }, "CYC", "CYC-9", "to_todo", false, () => {}),
@@ -577,7 +669,7 @@ describe("a conversation about a ticket (CYC-389)", () => {
     expect(prompts[0]).toContain("CYC-9");
     // Only the fixed words of outcome, agent and picked: no ticket, no text.
     expect(events).toEqual([
-      ["loop_ticket_chat", { result: "started", agent: "codex", picked: false }],
+      ["loop_ticket_chat", { result: "started", agent: "codex", picked: false, surface: "drawer" }],
     ]);
   });
 
@@ -601,7 +693,10 @@ describe("a conversation about a ticket (CYC-389)", () => {
       expect(result).toEqual({ kind: "failed", reason: "needs_model" });
       expect(made).toEqual([]);
       expect(events).toEqual([
-        ["loop_ticket_chat", { result: "needs_model", agent: "codex", picked: false }],
+        [
+          "loop_ticket_chat",
+          { result: "needs_model", agent: "codex", picked: false, surface: "drawer" },
+        ],
       ]);
     }
   });
@@ -617,8 +712,14 @@ describe("a conversation about a ticket (CYC-389)", () => {
       reason: "no_server",
     });
     expect(events).toEqual([
-      ["loop_ticket_chat", { result: "no_server", agent: "other", picked: false }],
-      ["loop_ticket_chat", { result: "no_server", agent: "other", picked: false }],
+      [
+        "loop_ticket_chat",
+        { result: "no_server", agent: "other", picked: false, surface: "drawer" },
+      ],
+      [
+        "loop_ticket_chat",
+        { result: "no_server", agent: "other", picked: false, surface: "drawer" },
+      ],
     ]);
   });
 
@@ -697,7 +798,10 @@ describe("a conversation about a ticket (CYC-389)", () => {
       },
     ]);
     expect(a.events).toEqual([
-      ["loop_ticket_chat", { result: "started", agent: "claude", picked: false }],
+      [
+        "loop_ticket_chat",
+        { result: "started", agent: "claude", picked: false, surface: "drawer" },
+      ],
     ]);
 
     // When no available agent has a saved default model, falls back to the first available agent with its non-model defaults.
@@ -730,7 +834,7 @@ describe("a conversation about a ticket (CYC-389)", () => {
     });
     expect(madeC).toEqual([{ cwd: join(dir, "work"), agent: "claude", config: {} }]);
     expect(c.events).toEqual([
-      ["loop_ticket_chat", { result: "started", agent: "claude", picked: true }],
+      ["loop_ticket_chat", { result: "started", agent: "claude", picked: true, surface: "drawer" }],
     ]);
 
     // Unavailable preferred agent, empty list, or throwing agents() all fail cleanly.
@@ -1162,6 +1266,7 @@ describe("graph nodes (loop/graph/act)", () => {
           key: "CYC-9",
           nodeId: "n1",
           action: "retry_node",
+          roles: ["dev", "qa", "research", "design"],
           actor: "小明",
           actorKind: "desktop",
         },
@@ -1241,6 +1346,7 @@ describe("graph nodes (loop/graph/act)", () => {
         title: "Better title",
         goal: "Better goal",
         verify: ["bun test"],
+        roles: ["dev", "qa", "research", "design"],
         actor: "小明",
         actorKind: "desktop",
       },
@@ -1445,6 +1551,66 @@ describe("workspace git remote normalisation for Loop matching (CYC-533)", () =>
 });
 
 describe("timeline (loop/timeline/list, CYC-534)", () => {
+  test("answerTimeline keeps a graph step's node role, verdict, version and artifacts", async () => {
+    const path = sock();
+    const step = {
+      id: "n2",
+      label: "QA",
+      role: "qa",
+      status: "passed",
+      sessionId: null,
+      startedAt: null,
+      finishedAt: null,
+      summary: null,
+      error: null,
+      dependsOn: ["n1"],
+      nodeRole: "design",
+      verdict: "pass",
+      verdictRef: "a1b2c3d4e5f6",
+      artifacts: [{ kind: "report", label: "QA 报告" }],
+    };
+    const srv = await fakeLoop(path, () => ({
+      result: {
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            id: "r1",
+            key: "CYC-1",
+            title: "T",
+            kind: "dev",
+            phase: "graph",
+            state: "active",
+            round: 1,
+            startedAt: "2026-11-28T00:00:00.000Z",
+            updatedAt: "2026-11-28T00:00:00.000Z",
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [step],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    }));
+    try {
+      const answer = await answerTimeline({ socket: path }, "CYC", undefined, () => undefined);
+      if (answer.kind !== "ok") throw new Error("expected ok");
+      const first = answer.entries[0];
+      if (first?.entryKind !== "run") throw new Error("expected a run entry");
+      expect(first.steps[0]).toMatchObject({
+        nodeRole: "design",
+        verdict: "pass",
+        verdictRef: "a1b2c3d4e5f6",
+        artifacts: [{ kind: "report", label: "QA 报告" }],
+      });
+    } finally {
+      srv.close();
+    }
+  });
+
   test("answerTimeline reads paginated entries, forwards limit/before, and tracks outcome only", async () => {
     const seen: unknown[] = [];
     const tracked: [string, Record<string, unknown>][] = [];

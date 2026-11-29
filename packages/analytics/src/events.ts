@@ -102,10 +102,12 @@ export const EVENTS = {
     ]),
     agent,
     picked: z.boolean(),
+    surface: z.enum(["card", "drawer"]),
   }),
   /** The person pressed a state button on the Loop page: which, and how it came out; never which ticket. */
   loop_ticket_acted: o({
     action: z.enum(["approve", "return", "to_backlog", "to_todo"]),
+    surface: z.enum(["card", "drawer"]),
     result: z.enum([
       "ok",
       "unconfirmed",
@@ -133,9 +135,11 @@ export const EVENTS = {
     stuck: z.number(),
     intent_stuck: z.number(),
   }),
+  /** The person opened or folded a Kanban column or Backlog group by hand (not a filter opening one): are the folded defaults right? */
+  loop_board_expanded: o({ target: z.enum(["column", "group"]), expanded: z.boolean() }),
   /** A system notification was shown for a Notice (Blocked, escalated review, stuck run or stuck write; never a permission). */
   loop_notice_notified: o({ kind: z.enum(["blocked", "review", "stuck", "intent_stuck"]) }),
-  /** The person opened a Notice's ticket from the Notice area or board alert strip. */
+  /** The person opened a Notice's ticket from the Console, Notice area or board alert strip. */
   loop_notice_opened: o({
     kind: z.enum([
       "permission",
@@ -146,6 +150,7 @@ export const EVENTS = {
       "supervisor",
       "operator",
     ]),
+    from: z.enum(["console", "board"]),
   }),
   /** The person joined a ticket's session from its page or run workflow. */
   loop_session_joined: o({}),
@@ -186,10 +191,11 @@ export const EVENTS = {
     node_count: count,
     source: z.enum(["plan_doc", "auto_planner", "single"]),
   }),
-  /** The person pressed a node's session entry in the Execution Graph: the node's status and origin; never which node or what it says. */
+  /** The person pressed a node's session entry in the Execution Graph: the node's status, origin and role; never which node or what it says. */
   loop_graph_node_opened: o({
     status: z.enum(["pending", "running", "passed", "failed", "blocked", "skipped"]),
     origin: z.enum(["plan", "auto", "fix"]),
+    role: z.enum(["dev", "qa", "research", "design"]).optional(),
   }),
   /** The person retried, skipped or edited a graph node: which action and how it came out; never which node. */
   loop_graph_acted: o({
@@ -207,8 +213,15 @@ export const EVENTS = {
   }),
   /** The person opened a Loop Project's Kanban or Timeline view (CYC-533): which view and from where; never which project. */
   loop_project_view_opened: o({
-    view: z.enum(["kanban", "timeline"]),
+    view: z.enum(["console", "kanban", "timeline"]),
     from: z.enum(["sidebar", "overview", "timeline", "notification"]),
+  }),
+  /** The Console page read a Loop Project's board and Notices (CYC-556): only counts, never which project, ticket or text. */
+  loop_console_shown: o({
+    needs_you: z.number(),
+    pending: z.number(),
+    operator: z.number(),
+    running: z.number(),
   }),
   /** The Timeline page read a Loop Project's chronological progress (CYC-534): only whether it worked. */
   loop_timeline_read: o({ result: z.enum(["ok", "no_server", "unreachable"]) }),
@@ -230,6 +243,7 @@ export const EVENTS = {
       "shape",
       "shape_qa",
       "graph_planner",
+      "operator",
     ]),
   }),
   /** The person asked to check for an update. */
@@ -439,8 +453,10 @@ export const EVENTS = {
     via: z.enum(["click", "shortcut", "handle", "tab_button"]),
     tab: panelTab,
   }),
-  /** Another tab of the right panel was chosen. */
+  /** Another tab of the right panel was chosen, in its strip or in its menu of tabs to open. */
   side_panel_tab_shown: o({ tab: panelTab }),
+  /** A view's tab was closed in the panel's strip (a terminal's is `terminal_closed`). */
+  side_panel_tab_closed: o({ tab: panelTab }),
   /** The Overview took the conversation to where something began: the todo list, or a background task. */
   overview_item_revealed: o({ section: z.enum(["todo", "background", "scheduled"]) }),
   /** The line at the end of the conversation that says what still runs in the background opened the Overview. */
@@ -451,6 +467,14 @@ export const EVENTS = {
   diff_view_changed: o({ view: z.enum(["session", "workspace"]) }),
   /** A file in the Diff tab was opened to its changes, in that view. */
   diff_file_opened: o({ view: z.enum(["session", "workspace"]) }),
+  /** Every file of a Diff view was opened to its change, or closed, by the bar's one button. */
+  diff_all_toggled: o({ open: z.boolean(), view: z.enum(["session", "workspace"]) }),
+  /** Long lines of a change were set to wrap, or not to. */
+  diff_wrap_toggled: o({ wrap: z.boolean() }),
+  /** The Files tab's box found files by name: once a box used, never what was typed or found. */
+  files_found: o({}),
+  /** The Files tab went back to the tree at a folder: from a part of a file's path in its bar, or a folder found by name. */
+  files_folder_revealed: o({ from: z.enum(["crumb", "found"]) }),
   /** A call's change, from the head of its diff in the conversation, opened in the Diff tab (CYCL-133). */
   diff_shown_from_conversation: o({}),
   /** The Diff tab took the conversation to the call that made an edit. */
@@ -541,6 +565,8 @@ export const EVENTS = {
   prompt_suggestion_accepted: o({ key: z.enum(["arrow", "tab"]) }),
   /** Something was picked from the @ menu: what kind of thing, never which. */
   mention_picked: o({ kind: z.enum(["file", "folder", "session"]) }),
+  /** A session @ mention chip in a user message was clicked to jump to that session. Never which session or its title. */
+  session_opened_from_mention: o({}),
   /**
    * A file was attached in the input box. `kind`: what it is sent as (image, text file, PDF), never its name, path or
    * type; `via`: the attach button, a paste, or a drop.
@@ -594,20 +620,27 @@ export const UI_EVENTS = [
   "connectors_section_shown",
   "side_panel_toggled",
   "side_panel_tab_shown",
+  "side_panel_tab_closed",
   "overview_item_revealed",
   "background_shown_from_conversation",
   "file_previewed",
   "loop_notice_opened",
+  "loop_board_expanded",
   "loop_tickets_acted",
   "loop_session_joined",
   "loop_run_viewed",
   "loop_graph_viewed",
   "loop_graph_node_opened",
   "loop_project_view_opened",
+  "loop_console_shown",
   "loop_timeline_filtered",
   "loop_timeline_session_opened",
   "diff_view_changed",
   "diff_file_opened",
+  "diff_all_toggled",
+  "diff_wrap_toggled",
+  "files_found",
+  "files_folder_revealed",
   "diff_edit_revealed",
   "diff_shown_from_conversation",
   "terminal_opened",
@@ -618,6 +651,7 @@ export const UI_EVENTS = [
   "slash_command_used",
   "prompt_suggestion_accepted",
   "mention_picked",
+  "session_opened_from_mention",
   "attachment_added",
   "attachment_refused",
   "tool_copied",

@@ -5,11 +5,13 @@ import { Button } from "@ui-sdk/react/button";
 import { Field, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
 import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  LoopActFailure,
   LoopAction,
   LoopChatFailure,
   LoopRunDetail,
+  LoopSurface,
   LoopTicket,
   LoopTicketDetail,
 } from "../api.ts";
@@ -37,8 +39,6 @@ const STAGE_SLOW_MS = 30 * 60_000;
 const ESCAPE_KEY = "Esc";
 
 export const PRIORITIES = ["urgent", "high", "medium", "low"] as const;
-const PRIORITY_RANK: Record<string, number> = { urgent: 0, high: 1, medium: 2, low: 3 };
-export const priorityRank = (p: string | null): number => PRIORITY_RANK[p ?? ""] ?? 4;
 
 /** Items with keys that stay unique when two read the same: the text, and how many came before with it. */
 const keyedItems = (items: string[]) => {
@@ -57,6 +57,7 @@ export type Act = (
   action: LoopAction,
   confirmed?: boolean,
   reason?: string,
+  surface?: LoopSurface,
 ) => Promise<string | undefined>;
 
 export function PriorityBadge({ priority }: { priority: string | null }) {
@@ -69,6 +70,9 @@ export function PriorityBadge({ priority }: { priority: string | null }) {
     </span>
   );
 }
+
+/** The moves that ask first (CYC-387): the dialog names the ticket and where it goes. */
+type ConfirmedAction = "approve" | "to_backlog" | "to_todo";
 
 /** The buttons of one ticket. Approving confirms first; returning asks for an optional reason; the rest go ahead. */
 export function TicketActions({
@@ -86,13 +90,13 @@ export function TicketActions({
   busyAction?: string | undefined;
 }) {
   const { t } = useI18n();
-  const [asking, setAsking] = useState(false);
+  const [asking, setAsking] = useState<ConfirmedAction | null>(null);
   const [returning, setReturning] = useState(false);
   const [returnReason, setReturnReason] = useState("");
   const [returnProblem, setReturnProblem] = useState<string | undefined>();
   useEffect(() => {
     void ticket.identifier;
-    setAsking(false);
+    setAsking(null);
     setReturning(false);
     setReturnReason("");
     setReturnProblem(undefined);
@@ -119,13 +123,7 @@ export function TicketActions({
             disabled={busyAction !== undefined}
             data-busy={busy ? "" : undefined}
             aria-label={`${t(`loop.act.${action}`)} ${ticket.identifier}`}
-            onClick={() =>
-              action === "approve"
-                ? setAsking(true)
-                : action === "return"
-                  ? openReturn()
-                  : void act(ticket, action)
-            }
+            onClick={() => (action === "return" ? openReturn() : setAsking(action))}
           >
             {action === "approve" && (surface === "drawer" || quick) ? (
               <CheckIcon size={12} />
@@ -137,12 +135,14 @@ export function TicketActions({
       {asking ? (
         <ConfirmDialog
           open
-          onOpenChange={setAsking}
-          title={t("loop.approve.title", { id: ticket.identifier })}
-          description={t("loop.approve.body")}
+          onOpenChange={(open) => {
+            if (!open) setAsking(null);
+          }}
+          title={t(`loop.${asking}.title`, { id: ticket.identifier })}
+          description={t(`loop.${asking}.body`)}
           detail={ticket.title}
-          confirmLabel={t("loop.act.approve")}
-          onConfirm={() => act(ticket, "approve", true)}
+          confirmLabel={t(`loop.act.${asking}`)}
+          onConfirm={() => act(ticket, asking, true, undefined, surface)}
         />
       ) : null}
       {returning ? (
@@ -155,7 +155,7 @@ export function TicketActions({
           problem={returnProblem}
           onSubmit={async () => {
             setReturnProblem(undefined);
-            const error = await act(ticket, "return", false, returnReason);
+            const error = await act(ticket, "return", false, returnReason, surface);
             if (error !== undefined) {
               setReturnProblem(error);
               return false;
@@ -175,6 +175,36 @@ export function TicketActions({
         </FormDialog>
       ) : null}
     </span>
+  );
+}
+
+const minutesSince = (since: string, now: number) => {
+  const at = Date.parse(since);
+  return Number.isNaN(at) ? undefined : Math.floor(Math.max(0, now - at) / 60_000);
+};
+
+/** How long a ticket has sat in its column: "<1m", "5m", "3h", "2d". Hidden when the time cannot be read. */
+export function ColumnAge({ since }: { since: string }) {
+  const { t, date } = useI18n();
+  const now = useNow();
+  const minutes = minutesSince(since, now);
+  if (minutes === undefined) return null;
+  const label =
+    minutes < 1
+      ? t("loop.age.lessThanMinute")
+      : minutes < 60
+        ? t("loop.age.minutes", { count: minutes })
+        : minutes < 24 * 60
+          ? t("loop.age.hours", { count: Math.floor(minutes / 60) })
+          : t("loop.age.days", { count: Math.floor(minutes / (24 * 60)) });
+  return (
+    <time
+      data-slot="loop-column-age"
+      dateTime={new Date(Date.parse(since)).toISOString()}
+      title={date(Date.parse(since), { dateStyle: "medium", timeStyle: "short" })}
+    >
+      {label}
+    </time>
   );
 }
 
@@ -591,6 +621,7 @@ export function TicketDrawer({
                   identifier={ticket.identifier}
                   run={run}
                   awaitingReview={ticket.attention?.kind === "review"}
+                  hasGraph={effectiveGraph !== undefined}
                   onChanged={() => setRetryCount((n) => n + 1)}
                 />
               ) : null}
@@ -659,4 +690,142 @@ export function TicketDrawer({
       </aside>
     </div>
   );
+}
+
+/**
+ * The drawer of one ticket and everything it needs, for any page that can open it (the Board, the Console): the acts
+ * and their busy state, the slide-out hold (CYC-506), focus back on the card that opened it, and the ticket a pressed
+ * notification asks for, which is taken (cleared) by whichever page is mounted. The card summary comes from the Project's board.
+ */
+export function useTicketDrawer(
+  projectKey: string,
+  openIdentifier: string | undefined,
+  onOpen: (identifier: string) => void,
+  onBack: () => void,
+  onChatStarted: () => void,
+) {
+  const { t } = useI18n();
+  const store = useAppStore();
+  const board = useAppState((s) => s.loop.boards[projectKey]);
+  const [problem, setProblem] = useState<LoopActFailure | undefined>();
+  const [busyAction, setBusyAction] = useState<string | undefined>();
+  const [version, setVersion] = useState(0);
+  const lastOpened = useRef<string | undefined>(undefined);
+
+  // Restore focus to the ticket card that opened the drawer when the drawer closes.
+  useEffect(() => {
+    if (openIdentifier !== undefined) {
+      lastOpened.current = openIdentifier;
+      return;
+    }
+    const id = lastOpened.current;
+    if (id === undefined) return;
+    lastOpened.current = undefined;
+    document
+      .querySelector<HTMLElement>(
+        `[data-slot="loop-ticket"][data-id="${CSS.escape(id)}"] > [data-slot="loop-ticket-title"], [data-slot="loop-notice"][data-id="${CSS.escape(id)}"] > [data-slot="loop-notice-open"]`,
+      )
+      ?.focus();
+  }, [openIdentifier]);
+
+  const request = useAppState((s) => s.loop.request);
+  // A pressed notification asks for its ticket once: it is taken (cleared) here, so reopening the page does not repeat it.
+  useEffect(() => {
+    if (request === undefined || request.projectKey !== projectKey) return;
+    onOpen(request.identifier);
+    store.takeLoopRequest(request.n);
+  }, [request, projectKey, store, onOpen]);
+
+  const act: Act = async (ticket, action, confirmed, reason, surface) => {
+    const key = `${ticket.identifier}:${action}`;
+    setProblem(undefined);
+    setBusyAction(key);
+    try {
+      const result = await store.actOnLoopTicket(
+        projectKey,
+        ticket.identifier,
+        action,
+        confirmed,
+        reason,
+        surface,
+      );
+      if (result.kind === "ok") {
+        setVersion((v) => v + 1);
+        return undefined;
+      }
+      if (action !== "approve" && action !== "return") setProblem(result.reason);
+      return t(`loop.fail.${result.reason}`);
+    } finally {
+      setBusyAction(undefined);
+    }
+  };
+
+  const openSummary = useMemo(() => {
+    if (openIdentifier === undefined || typeof board !== "object" || board.kind !== "ok")
+      return undefined;
+    for (const c of board.columns) {
+      const hit = c.tickets.find((tk) => tk.identifier === openIdentifier);
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
+  }, [board, openIdentifier]);
+
+  // The drawer stays mounted after it is closed until its slide-out has played (CYC-506); a new ticket picked
+  // meanwhile replaces it at once, and switching Projects clears any held drawer from the previous Project.
+  const [held, setHeld] = useState<{
+    projectKey: string;
+    identifier: string;
+    summary: LoopTicket | undefined;
+  }>();
+  const sameProjectHeld = held?.projectKey === projectKey ? held : undefined;
+  if (
+    openIdentifier !== undefined &&
+    (sameProjectHeld?.identifier !== openIdentifier || sameProjectHeld.summary !== openSummary)
+  ) {
+    setHeld({ projectKey, identifier: openIdentifier, summary: openSummary });
+  } else if (openIdentifier === undefined && held !== undefined && held.projectKey !== projectKey) {
+    setHeld(undefined);
+  }
+  const drawerId = openIdentifier ?? sameProjectHeld?.identifier;
+  const drawerSummary = openIdentifier !== undefined ? openSummary : sameProjectHeld?.summary;
+
+  const alert =
+    problem !== undefined ? (
+      <div data-slot="loop-board-notice" data-tone="error" role="alert">
+        <ErrorCircleIcon size={14} />
+        <span>{t(`loop.fail.${problem}`)}</span>
+        <Tip label={t("notice.dismiss")}>
+          <Button
+            data-variant="ghost"
+            data-kind="loop-notice-dismiss"
+            onClick={() => setProblem(undefined)}
+          >
+            <CloseIcon size={12} />
+          </Button>
+        </Tip>
+      </div>
+    ) : null;
+
+  const drawer =
+    drawerId !== undefined ? (
+      <TicketDrawer
+        key={drawerId}
+        projectKey={projectKey}
+        identifier={drawerId}
+        summary={drawerSummary}
+        closing={openIdentifier === undefined}
+        onExited={() => setHeld(undefined)}
+        act={act}
+        busyAction={busyAction}
+        onChatStarted={onChatStarted}
+        onClose={() => {
+          setProblem(undefined);
+          onBack();
+        }}
+        problem={alert}
+        version={version}
+      />
+    ) : null;
+
+  return { drawer, act, busyAction, alert, clearProblem: () => setProblem(undefined) };
 }

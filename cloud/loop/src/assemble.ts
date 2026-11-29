@@ -2,12 +2,13 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type ProjectApi, sessionOfId } from "./api.ts";
+import { LoopApiHandler, type ProjectApi, sessionOfId } from "./api.ts";
 import { type ConfigFile, readTuning } from "./config-file.ts";
 import { type ImportResult, importLegacyState, needsImport } from "./db/import.ts";
 import { openLoopStore, SqliteStore } from "./db/store.ts";
 import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./engine/heartbeat.ts";
 import { effectiveWorkers } from "./loop.ts";
+import { Operator } from "./operator/index.ts";
 import { Pipeline } from "./pipeline.ts";
 import { DEFAULT_TIMEOUT_MS, PlanTracker } from "./plan-mcp.ts";
 import {
@@ -40,7 +41,9 @@ export type SetUpOptions = {
 
 export type ProjectUnit = {
   name: string;
-  pipeline: Pick<Pipeline, "step" | "intervalSeconds">;
+  pipeline: Pick<Pipeline, "watch" | "intervalSeconds"> & {
+    step: () => Promise<{ status: string }>;
+  };
   release: () => Promise<void>;
   close: () => Promise<void>;
   workers: number;
@@ -66,10 +69,12 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
   });
   // Research (CYC-447) is resolved only when it is on; the folder is a document, which `get_project` does not list.
   const research = file.research?.enabled === true ? file.research : null;
+  const design = file.design?.enabled === true ? file.design : null;
   // The planning node (CYC-322), likewise only when it is on.
   const planning = file.planning?.enabled === true ? file.planning : null;
   const {
     research: found,
+    design: designFound,
     planning: planned,
     ...setup
   } = resolveProject(
@@ -83,6 +88,13 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
           documents: await tracker.listDocuments(),
         },
     planning ?? undefined,
+    design === null
+      ? undefined
+      : {
+          type: design.type,
+          folder: design.folder,
+          documents: await tracker.listDocuments(),
+        },
   );
   tracker.setColumns(setup.columns);
   if (planned !== null) tracker.setBacklogColumn(planned.backlogColumn);
@@ -101,6 +113,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
   const config = {
     ...defaultConfig({ repoRoot: file.repoRoot, stateDir, ...setup }),
     docsBase: docsBaseOf(file.planUrl, file.projectKey),
+    daemonUpdateHoldMinutes: file.daemonUpdateHoldMinutes,
     ...(file.devAgent !== undefined ? { devAgent: file.devAgent } : {}),
     ...(file.qaAgent !== undefined ? { qaAgent: file.qaAgent } : {}),
     ...(file.reviewAgent !== undefined ? { reviewAgent: file.reviewAgent } : {}),
@@ -114,6 +127,10 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       research === null || found === null
         ? null
         : { ...found, readRoots: research.readRoots, maxFollowups: research.maxFollowups },
+    design:
+      design === null || designFound === null
+        ? null
+        : { ...designFound, readRoots: design.readRoots, maxFollowups: design.maxFollowups },
     planning:
       planning === null || planned === null
         ? null
@@ -125,6 +142,12 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
             checkMinutes: planning.checkMinutes ?? DEFAULT_CHECK_MINUTES,
             maxAsk: planning.maxAsk ?? DEFAULT_MAX_ASK,
           },
+    prReview:
+      file.prReview?.enabled === true ? { maxReviewsPerPr: file.prReview.maxReviewsPerPr } : null,
+    operator: {
+      blockedThreshold: file.operator?.blockedThreshold ?? 3,
+      inspectIntervalMinutes: file.operator?.inspectIntervalMinutes ?? 60,
+    },
     dryRun,
   };
   const tuning = {
@@ -269,8 +292,15 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     throw error;
   }
   const repoSlug = effectiveRepoUrl !== undefined ? repoDisplayName(effectiveRepoUrl) : undefined;
+  if (config.prReview !== null && (repoSlug === undefined || repoSlug === "repository"))
+    plog(
+      "warning: prReview is enabled but the repository slug cannot be resolved; it will stay idle",
+    );
   const pipeline = new Pipeline({
-    config,
+    config: {
+      ...config,
+      repoSlug: repoSlug !== undefined && repoSlug !== "repository" ? repoSlug : null,
+    },
     tracker,
     sessions,
     exec: runCommand,
@@ -311,6 +341,14 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       auto: file.autoLabel,
       pending: file.planning?.pending ?? "待批准",
       skip: file.planning?.skip ?? "Loop 跳过",
+      fullProcess: file.planning?.fullProcess ?? "完整流程",
+    },
+    eligibility: {
+      maxCriteria: config.maxCriteria,
+      featureType: file.featureType,
+      bugType: file.bugType,
+      ...(file.research?.enabled === true ? { researchType: file.research.type } : {}),
+      ...(file.design?.enabled === true ? { designType: file.design.type } : {}),
     },
     workers,
     cancelRun: (key) => pipeline.cancelRun(key),
@@ -321,5 +359,28 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       waitingOn: "idle",
       deadline: null,
     });
-  return { name, pipeline, release, close, workers, beat, api };
+  // The operator agent (CYC-486) takes the place of a worker's step when it is woken; one session at a time.
+  const operator = new Operator({
+    config,
+    project: api,
+    handler: new LoopApiHandler({
+      version: "operator",
+      startedAt: clock.now(),
+      now: clock.now,
+      log: () => {},
+      projects: [api],
+    }),
+    sessions,
+    now: clock.now,
+    log: plog,
+    stopped: o.stopped,
+  });
+  const stepped: ProjectUnit["pipeline"] = {
+    step: async () => (!once && (await operator.tick()) ? { status: "operator" } : pipeline.step()),
+    watch: () => pipeline.watch(),
+    get intervalSeconds() {
+      return pipeline.intervalSeconds;
+    },
+  };
+  return { name, pipeline: stepped, release, close, workers, beat, api };
 };

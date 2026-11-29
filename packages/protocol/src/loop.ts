@@ -167,22 +167,57 @@ export const LoopGraphSummarySchema = z.object({
 });
 export type LoopGraphSummary = z.infer<typeof LoopGraphSummarySchema>;
 
+export const LoopGraphNodeRoleSchema = z.enum(["dev", "qa", "research", "design"]);
+export type LoopGraphNodeRole = z.infer<typeof LoopGraphNodeRoleSchema>;
+
+export const LoopGraphArtifactKindSchema = z.enum(["commit", "report", "document", "pr"]);
+export type LoopGraphArtifactKind = z.infer<typeof LoopGraphArtifactKindSchema>;
+
+/** What a node produced. `ref` is a commit SHA or an https link, never a local path. */
+export const LoopGraphArtifactSchema = z.object({
+  kind: LoopGraphArtifactKindSchema,
+  label: z.string().min(1),
+  ref: z.string().min(1).optional(),
+});
+export type LoopGraphArtifact = z.infer<typeof LoopGraphArtifactSchema>;
+
+/** An upstream node's artifact this node takes as input. */
+export const LoopGraphInputSchema = z.object({
+  fromNodeId: z.string().min(1),
+  kind: LoopGraphArtifactKindSchema,
+  label: z.string().min(1),
+});
+export type LoopGraphInput = z.infer<typeof LoopGraphInputSchema>;
+
 export const LoopGraphNodeSchema = z.object({
   id: z.string().min(1),
   /** Topological order, from 0. */
   position: z.number().int().min(0),
   origin: z.enum(["planned", "fix"]),
+  /** Who runs the node; absent (older servers) means `dev`. */
+  role: LoopGraphNodeRoleSchema.optional(),
   title: z.string().min(1),
   goal: z.string().min(1),
   dependsOn: z.array(z.string().min(1)),
   filesHint: z.array(z.string()),
-  verify: z.array(z.string().min(1)).min(1),
+  /** May be empty for `research` and `design` nodes. */
+  verify: z.array(z.string().min(1)),
   status: LoopGraphNodeStatusSchema,
   sessionId: z.string().nullable(),
   commitSha: z.string().nullable(),
   rounds: z.number().int().min(0),
   lastError: z.string().nullable(),
   summary: z.string().nullable(),
+  /** QA's conclusion once it has one; null for Dev nodes. `status` says whether the run finished, `verdict` what QA found. */
+  verdict: z.enum(["pass", "fail"]).nullable().optional(),
+  /** QA's report in full; only in the full graph of `loop/run/get` and `loop/ticket/get`. */
+  report: z.string().nullable().optional(),
+  /** Upstream artifacts this node takes as input; absent on older servers. */
+  inputs: z.array(LoopGraphInputSchema).optional(),
+  /** What this node produced; absent on older servers. */
+  artifacts: z.array(LoopGraphArtifactSchema).optional(),
+  /** The version or object (e.g. a commit SHA) the `verdict` was given on. */
+  verdictRef: z.string().min(1).nullable().optional(),
   startedAt: z.string().nullable(),
   finishedAt: z.string().nullable(),
 });
@@ -216,6 +251,8 @@ export const LoopGraphActParamsSchema = z
     verify: z.array(z.string().trim().min(1).max(500)).min(1).max(20).optional(),
     actor: z.string().min(1).max(100),
     actorKind: LoopActorKindSchema,
+    /** Node roles the client understands; without `research` and `design` those nodes are left out of the graph. */
+    roles: z.array(z.string()).optional(),
   })
   .refine((p) => {
     const edits = p.title !== undefined || p.goal !== undefined || p.verify !== undefined;
@@ -232,6 +269,41 @@ export const LoopGraphActResultSchema = z.object({
   graph: LoopGraphSchema,
 });
 export type LoopGraphActResult = z.infer<typeof LoopGraphActResultSchema>;
+
+export const LoopTicketActionSchema = z.enum(["approve", "return", "to_backlog", "to_todo"]);
+export type LoopTicketAction = z.infer<typeof LoopTicketActionSchema>;
+/** Whether a conversation may be opened: `new` a fresh one, `watch` look only, `none` nothing. */
+export const LoopTicketChatSchema = z.enum(["new", "watch", "none"]);
+export type LoopTicketChat = z.infer<typeof LoopTicketChatSchema>;
+
+/** The role a column plays in the Loop's flow; null for any other column. */
+export const LoopColumnRoleSchema = z.enum(["progress", "review", "blocked"]);
+export type LoopColumnRole = z.infer<typeof LoopColumnRoleSchema>;
+
+/** Why a card cannot be handed to the Loop (fixed words; never ticket text). */
+export const LoopEligibilityReasonCodeSchema = z.enum([
+  "unsupported_type",
+  "has_subtasks",
+  "blocked_by_issue",
+  "missing_description",
+  "missing_sections",
+  "missing_criteria",
+  "too_many_criteria",
+  "invalid_verify",
+  "conclusion_written",
+  "full_flow_docs",
+  "unknown",
+]);
+export type LoopEligibilityReasonCode = z.infer<typeof LoopEligibilityReasonCodeSchema>;
+
+export const LoopCardEligibilitySchema = z.object({
+  ok: z.boolean(),
+  /** Empty when `ok`; otherwise at least one. */
+  codes: z.array(LoopEligibilityReasonCodeSchema),
+  /** A short Chinese note (at most 140 characters); null when `ok`. */
+  summary: z.string().max(140).nullable(),
+});
+export type LoopCardEligibility = z.infer<typeof LoopCardEligibilitySchema>;
 
 export const LoopCardSchema = z.object({
   key: z.string().min(1),
@@ -252,6 +324,14 @@ export const LoopCardSchema = z.object({
   phase: z.object({ name: z.string().min(1), since: z.string().min(1) }).nullable(),
   /** The run's Task Graph in short; left out when the run has none. */
   graph: LoopGraphSummarySchema.optional(),
+  /** What a person may do with this card; same rule as `loop/ticket/get`. Older servers leave it out. */
+  actions: z.array(LoopTicketActionSchema).optional(),
+  /** Whether a conversation may be opened; same rule as `loop/ticket/get`. */
+  chat: LoopTicketChatSchema.optional(),
+  /** ISO time the card entered its current column; null when the tracker gave none. */
+  statusSince: z.string().min(1).nullable().optional(),
+  /** Whether the Loop can take it; only on Backlog and Todo (unstarted) columns. */
+  eligibility: LoopCardEligibilitySchema.optional(),
 });
 export type LoopCard = z.infer<typeof LoopCardSchema>;
 
@@ -259,6 +339,8 @@ export const LoopColumnSchema = z.object({
   id: z.number().int(),
   name: z.string(),
   stateType: z.enum(["backlog", "unstarted", "started", "completed", "canceled"]),
+  /** The column's role in the Loop's flow; null for other columns. Older servers leave it out. */
+  role: LoopColumnRoleSchema.nullable().optional(),
   cards: z.array(LoopCardSchema),
 });
 export type LoopColumn = z.infer<typeof LoopColumnSchema>;
@@ -301,6 +383,8 @@ export type LoopApiRunsListResult = z.infer<typeof LoopApiRunsListResultSchema>;
 export const LoopRunGetParamsSchema = z.object({
   project: z.string().min(1),
   key: z.string().min(1),
+  /** Node roles the client understands; without `research` and `design` those nodes are left out of the graph. */
+  roles: z.array(z.string()).optional(),
 });
 export type LoopRunGetParams = z.infer<typeof LoopRunGetParamsSchema>;
 
@@ -333,8 +417,8 @@ export const LoopNoticeSchema = z.object({
   id: z.string().min(1),
   project: z.string().min(1),
   kind: LoopNoticeKindSchema,
-  /** The work item key, such as `CYC-390`. */
-  key: z.string().min(1),
+  /** The work item key, such as `CYC-390`; null for a Notice about the Project itself (a `supervisor` one). */
+  key: z.string().min(1).nullable(),
   session: LoopSessionRefSchema.nullable(),
   text: z.string(),
   at: z.string().min(1),
@@ -397,14 +481,10 @@ export type LoopIntentsRetryResult = z.infer<typeof LoopIntentsRetryResultSchema
 export const LoopTicketGetParamsSchema = z.object({
   project: z.string().min(1),
   key: z.string().min(1),
+  /** Node roles the client understands; without `research` and `design` those nodes are left out of the graph. */
+  roles: z.array(z.string()).optional(),
 });
 export type LoopTicketGetParams = z.infer<typeof LoopTicketGetParamsSchema>;
-
-export const LoopTicketActionSchema = z.enum(["approve", "return", "to_backlog", "to_todo"]);
-export type LoopTicketAction = z.infer<typeof LoopTicketActionSchema>;
-/** Whether a conversation may be opened: `new` a fresh one, `watch` look only, `none` nothing. */
-export const LoopTicketChatSchema = z.enum(["new", "watch", "none"]);
-export type LoopTicketChat = z.infer<typeof LoopTicketChatSchema>;
 
 /** Why a Blocked or escalated ticket needs a person, from the Loop's own run and Notice records. */
 export const LoopTicketAttentionSchema = z.discriminatedUnion("kind", [
@@ -502,6 +582,11 @@ export const LoopTimelineStepSchema = z.object({
   error: z.string().nullable(),
   /** Ids of the steps this one waits for; only Task Graph nodes have any. */
   dependsOn: z.array(z.string().min(1)).default([]),
+  /** The graph node's real role (includes `design`); `role` stays the session-origin role. */
+  nodeRole: LoopGraphNodeRoleSchema.optional(),
+  verdict: z.enum(["pass", "fail"]).nullable().optional(),
+  verdictRef: z.string().min(1).nullable().optional(),
+  artifacts: z.array(LoopGraphArtifactSchema).optional(),
 });
 export type LoopTimelineStep = z.infer<typeof LoopTimelineStepSchema>;
 

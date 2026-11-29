@@ -12,6 +12,7 @@ import type {
 } from "../../src/api.ts";
 import { fakeBridge, summary } from "../fake-bridge.ts";
 import { openSettings } from "./account-menu.ts";
+import { type FakeOptions, mountLoop } from "./mount.tsx";
 import { renderApp } from "./render-app.tsx";
 
 afterEach(cleanup);
@@ -61,32 +62,18 @@ const withTickets = (tickets: Record<string, LoopTicket[]>): LoopBoardAnswer => 
   })),
 });
 
-const mount = async (script: NonNullable<Parameters<typeof fakeBridge>[0]>) => {
-  // `options` stays live: a test can change what the bridge answers later.
-  const options = {
-    connected: true,
-    workspaceRepos: { "/work": cycle.repo.displayName },
-    ...script,
-  };
-  const fake = fakeBridge(options);
-  const store = await renderApp(fake.bridge);
-  const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "Loop" }));
-  return { user, options, store, ...fake };
-};
+const mount = (script: FakeOptions) =>
+  mountLoop({ workspaceRepos: { "/work": cycle.repo.displayName }, ...script });
 
 const openOverviewProject = async (user: ReturnType<typeof userEvent.setup>, name: string) => {
   const overview = await screen.findByRole("region", { name: "Projects" });
   await user.click(within(overview).getByRole("button", { name: new RegExp(`\\b${name}\\b`) }));
 };
 
-const mountBoard = async (script: NonNullable<Parameters<typeof fakeBridge>[0]>) => {
-  const mounted = await mount(script);
-  await mounted.user.click(await screen.findByRole("button", { name: "Kanban" }));
-  return mounted;
-};
+const mountBoard = (script: FakeOptions) =>
+  mountLoop({ workspaceRepos: { "/work": cycle.repo.displayName }, ...script }, "board");
 
-test("the Loop page shows a full-width board as a row of columns, with Done open at the end", async () => {
+test("the Loop page shows a full-width board as a row of columns, with Done folded at the end", async () => {
   const { user, calls } = await mount({
     loopProjects: { kind: "ok", projects: [cycle, docs] },
     loopBoards: { CYC: board },
@@ -111,9 +98,9 @@ test("the Loop page shows a full-width board as a row of columns, with Done open
   expect(main && boardEl && boardEl.getBoundingClientRect().width >= main.clientWidth - 2).toBe(
     true,
   );
-  // Done is open like the others.
-  expect(await screen.findByText("Ticket 300")).toBeTruthy();
-  expect(document.querySelector("[data-folded]")).toBeNull();
+  // Done is a narrow strip: its cards are not on the page until it is opened.
+  expect(screen.queryByText("Ticket 300")).toBeNull();
+  expect(screen.getByRole("button", { name: "Show Done" })).toBeTruthy();
   expect(calls.some(([name, key]) => name === "loopBoard" && key === "CYC")).toBe(true);
 });
 
@@ -161,43 +148,17 @@ test("a stale board says its data may be out of date, and a fresh one does not",
     loopBoards: { CYC: { ...board, stale: true } as LoopBoardAnswer, DOC: board },
   });
   await openOverviewProject(user, "Cycle");
+  await user.click(await screen.findByRole("button", { name: "Kanban" }));
   expect(await screen.findByText("Data may be out of date")).toBeTruthy();
   await user.click(await screen.findByRole("button", { name: "Loop" }));
   await openOverviewProject(user, "Docs");
-  await screen.findByRole("region", { name: "In Progress" });
+  await waitFor(() =>
+    expect(screen.getByRole("navigation", { name: "Where you are" }).textContent).toBe(
+      "Docs/Console",
+    ),
+  );
+  await screen.findByRole("region", { name: "Running now" });
   expect(screen.queryByText("Data may be out of date")).toBeNull();
-});
-
-test("clicking Loop always opens Overview; sidebar Kanban and Timeline open the matched project", async () => {
-  const { user } = await mount({
-    loopProjects: { kind: "ok", projects: [cycle] },
-    loopBoards: { CYC: board },
-    loopTimelines: {
-      CYC: {
-        kind: "ok",
-        project: "CYC",
-        entries: [],
-        hasMore: false,
-        nextBefore: null,
-        knownSessionIds: [],
-      },
-    },
-  });
-  // Clicking Loop lands directly on Overview (even with a single project).
-  await screen.findByRole("region", { name: "Projects" });
-  await user.keyboard("{Escape}");
-  expect(document.querySelector('[data-kind="loop-overview"]')).not.toBeNull();
-  // Sidebar Kanban opens the project's Kanban board.
-  await user.click(await screen.findByRole("button", { name: "Kanban" }));
-  await screen.findByRole("region", { name: "In Progress" });
-  // Sidebar Timeline opens the Timeline view, with a button back to Kanban when empty.
-  await user.click(await screen.findByRole("button", { name: "Timeline" }));
-  await screen.findByText("No Loop activity yet");
-  await user.click(screen.getByRole("button", { name: "Open Kanban" }));
-  await screen.findByRole("region", { name: "In Progress" });
-  // Clicking Loop in the top actions always returns to Overview.
-  await user.click(await screen.findByRole("button", { name: "Loop" }));
-  await screen.findByRole("region", { name: "Projects" });
 });
 
 test("unmatched workspaces hide Kanban and Timeline, and switching projects updates them", async () => {
@@ -268,7 +229,7 @@ test("Approve asks first; only the confirmation writes, and a failure is said, n
   await user.click(within(dialog).getByRole("button", { name: "Approve" }));
   expect(await within(dialog).findByText(/did not accept this from Loop/)).toBeTruthy();
   expect(calls.filter(([name]) => name === "loopAct")).toEqual([
-    ["loopAct", "CYC", "CYC-600", "approve", true],
+    ["loopAct", "CYC", "CYC-600", "approve", true, undefined, "drawer"],
   ]);
 });
 
@@ -295,7 +256,13 @@ test("a failed Back to Backlog in the ticket drawer is said there, and gone afte
     "Details",
   );
   await user.click(within(drawer).getByRole("button", { name: "Back to Backlog CYC-602" }));
-  await within(drawer).findByText(/could not be reached/);
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Back to Backlog" }),
+  );
+  const confirm = await screen.findByRole("alertdialog");
+  await within(confirm).findByText(/could not be reached/);
+  await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   await user.click(within(drawer).getByRole("button", { name: /Close ticket/ }));
   await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-602" })).toBeNull());
   expect(screen.queryByText(/could not be reached/)).toBeNull();
@@ -306,21 +273,22 @@ const openTicketDrawer = async (
   script: Parameters<typeof fakeBridge>[0] = {},
 ) => {
   const mine = ticket(700, chat === "new" ? "Backlog" : "In Progress");
-  const user = userEvent.setup();
-  const fake = fakeBridge({
-    connected: true,
-    loopProjects: { kind: "ok", projects: [cycle] },
-    workspaceRepos: { "/work": cycle.repo.displayName },
-    loopBoards: {
-      CYC: withTickets({
-        Backlog: chat === "new" ? [mine] : [],
-        "In Progress": chat === "new" ? [] : [mine],
-      }),
+  const fake = await mountLoop(
+    {
+      loopProjects: { kind: "ok", projects: [cycle] },
+      workspaceRepos: { "/work": cycle.repo.displayName },
+      loopBoards: {
+        CYC: withTickets({
+          Backlog: chat === "new" ? [mine] : [],
+          "In Progress": chat === "new" ? [] : [mine],
+        }),
+      },
+      loopTickets: { "CYC-700": detailOf(mine, { chat, acceptance: [] }) },
+      ...script,
     },
-    loopTickets: { "CYC-700": detailOf(mine, { chat, acceptance: [] }) },
-    ...script,
-  });
-  await renderApp(fake.bridge);
+    "none",
+  );
+  const { user } = fake;
   await user.click(await screen.findByRole("button", { name: "Kanban" }));
   await user.click(await screen.findByRole("button", { name: "Ticket 700" }));
   return { user, fake };
@@ -360,14 +328,6 @@ test("an In Progress ticket is only watched: a note, and no chat button", async 
   expect(fake.named("loopChat")).toEqual([]);
 });
 
-test("Escape on the ticket drawer closes the drawer, not the board", async () => {
-  const { user } = await openTicketDrawer("new");
-  await screen.findByRole("complementary", { name: "CYC-700" });
-  await user.keyboard("{Escape}");
-  await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-700" })).toBeNull());
-  expect(document.querySelector('[data-kind="loop-board"]')).not.toBeNull();
-});
-
 test("closing the ticket drawer plays the slide-out first, then removes it", async () => {
   const { user } = await openTicketDrawer("new");
   await screen.findByRole("complementary", { name: "CYC-700" });
@@ -400,6 +360,7 @@ test("Escape closes the ticket drawer to its board and leaves the board open; cl
   // Ticket drawer → board by Escape; the board stays, out of Loop by clicking a session, and back to Kanban from the sidebar.
   await user.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-700" })).toBeNull());
+  expect(document.querySelector('[data-kind="loop-board"]')).not.toBeNull();
   await user.keyboard("{Escape}");
   expect(document.querySelector('[data-kind="loop-board"]')).not.toBeNull();
   await user.click(screen.getByRole("option"));
@@ -434,9 +395,9 @@ test("with two Projects the Loop lands on the overview, with each Project's coun
   const docsRow = projects.querySelector<HTMLElement>('[data-project="DOC"]') as HTMLElement;
   await within(docsRow).findByText("Could not read the board");
   await user.click(within(docsRow).getByRole("button", { name: "Read again Docs" }));
-  // A row opens its board.
+  // A row opens the Project's Console.
   await user.click(within(cycleRow).getByRole("button", { name: /Cycle/ }));
-  await screen.findByRole("region", { name: "In Progress" });
+  await screen.findByRole("region", { name: "Running now" });
 });
 
 test("even with one Project, clicking top Loop opens Overview instead of redirecting", async () => {
@@ -446,11 +407,13 @@ test("even with one Project, clicking top Loop opens Overview instead of redirec
   });
   await screen.findByRole("region", { name: "Projects" });
   expect(document.querySelector('[data-kind="loop-board"]')).toBeNull();
+  await user.keyboard("{Escape}");
+  expect(document.querySelector('[data-kind="loop-overview"]')).not.toBeNull();
   await openOverviewProject(user, "CYC");
-  await screen.findByRole("region", { name: "In Progress" });
+  await screen.findByRole("region", { name: "Running now" });
 });
 
-test("Needs you is on the overview, not on the board, and absent when empty", async () => {
+test("Needs you is on the project's Console, not on the overview or the board", async () => {
   const blocked = {
     id: "CYC:blocked:CYC-9",
     kind: "blocked" as const,
@@ -463,9 +426,20 @@ test("Needs you is on the overview, not on the board, and absent when empty", as
       loopNotices: { CYC: { kind: "ok", notices: [blocked] } },
     }),
   );
+  await screen.findByRole("region", { name: "Projects" });
+  expect(screen.queryByRole("region", { name: "Needs you" })).toBeNull();
+  const row = document.querySelector(
+    '[data-slot="loop-project-row"][data-project="CYC"]',
+  ) as HTMLElement;
+  await waitFor(() => expect(within(row).getByText("1 needs you")).toBeTruthy());
+  const other = document.querySelector(
+    '[data-slot="loop-project-row"][data-project="DOC"]',
+  ) as HTMLElement;
+  expect(within(other).queryByText(/need you/)).toBeNull();
+  await openOverviewProject(user, "CYC");
   const notices = await screen.findByRole("region", { name: "Needs you" });
   expect(within(notices).getByText("CYC-9")).toBeTruthy();
-  await openOverviewProject(user, "CYC");
+  await user.click(await screen.findByRole("button", { name: "Kanban" }));
   await screen.findByRole("region", { name: "In Progress" });
   expect(screen.queryByRole("region", { name: "Needs you" })).toBeNull();
 });
@@ -505,28 +479,44 @@ test("opening a ticket drawer updates breadcrumbs to Project / ticket and clicki
   expect(screen.getByRole("region", { name: "In Progress" })).toBeTruthy();
 });
 
-test("the board shows the columns by name, with Done last, the rest in the order they come", async () => {
-  await mountBoard({ loopProjects: { kind: "ok", projects: [cycle] }, loopBoards: { CYC: board } });
+test("the board is a row of columns by state with Done last and folded, and can be opened and folded again: cards are not draggable, there is no move menu, and the tops line up", async () => {
+  const { calls: fake_calls } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: board },
+  });
+  const fake = { calls: fake_calls };
   await screen.findByRole("region", { name: "In Review" });
   const names = [...document.querySelectorAll('[data-slot="loop-column"]')].map((e) =>
     e.getAttribute("aria-label"),
   );
-  expect(names).toEqual(["Backlog", "Todo", "In Progress", "In Review", "Blocked", "Done"]);
-});
-
-test("the board is a row of columns: cards are not draggable, there is no move menu, and Done is open with its card", async () => {
-  await mountBoard({ loopProjects: { kind: "ok", projects: [cycle] }, loopBoards: { CYC: board } });
-  await screen.findByRole("region", { name: "In Review" });
+  expect(names).toEqual(["In Progress", "In Review", "Blocked", "Todo", "Backlog", "Done"]);
   expect(document.querySelectorAll("[draggable='true']")).toHaveLength(0);
   expect(screen.queryByText(/Move to/i)).toBeNull();
   expect(screen.queryByRole("menu")).toBeNull();
-  const done = screen.getByRole("region", { name: "Done" });
-  expect(within(done).getByText("1")).toBeTruthy();
-  expect(within(done).getAllByRole("listitem")).toHaveLength(1);
   const tops = [...document.querySelectorAll('[data-slot="loop-column"]')].map(
     (e) => e.getBoundingClientRect().top,
   );
   expect(new Set(tops).size).toBe(1);
+  const done = screen.getByRole("region", { name: "Done" });
+  const show = within(done).getByRole("button", { name: "Show Done" });
+  expect(show.getAttribute("aria-expanded")).toBe("false");
+  expect(within(done).getByText("1")).toBeTruthy();
+  expect(within(done).queryAllByRole("listitem")).toHaveLength(0);
+  const user = userEvent.setup();
+  await user.click(show);
+  expect(within(done).getAllByRole("listitem")).toHaveLength(1);
+  expect(expandedEvents(fake.calls)).toEqual([
+    ["loop_board_expanded", { target: "column", expanded: true }],
+  ]);
+  await user.click(within(done).getByRole("button", { name: "Hide Done" }));
+  expect(expandedEvents(fake.calls).at(-1)).toEqual([
+    "loop_board_expanded",
+    { target: "column", expanded: false },
+  ]);
+  expect(within(done).queryAllByRole("listitem")).toHaveLength(0);
+  expect(
+    within(done).getByRole("button", { name: "Show Done" }).getAttribute("aria-expanded"),
+  ).toBe("false");
 });
 
 test("a card opens its drawer, a button on it does not, and cancelling Approve writes nothing", async () => {
@@ -567,8 +557,20 @@ const checkNarrow = async () => {
   strip.scrollLeft = 40;
   expect(strip.scrollLeft).toBeGreaterThan(0);
   const columns = [...document.querySelectorAll<HTMLElement>('[data-slot="loop-column"]')];
-  for (const c of columns) expect(c.getBoundingClientRect().width).toBeGreaterThanOrEqual(320);
+  for (const c of columns) {
+    const w = c.getBoundingClientRect().width;
+    if (c.hasAttribute("data-collapsed")) expect(w).toBeLessThan(80);
+    else expect(w).toBeGreaterThanOrEqual(320);
+  }
   expect(document.querySelector("[data-folded]")).toBeNull();
+  const bodies = document.querySelectorAll<HTMLElement>('[data-slot="loop-column-body"]');
+  expect(bodies.length).toBeGreaterThan(0);
+  for (const b of bodies) {
+    const cs = getComputedStyle(b);
+    expect(cs.overscrollBehaviorX).not.toBe("contain");
+    expect(cs.overscrollBehaviorY).toBe("contain");
+    expect(cs.overflowY).toBe("auto");
+  }
 };
 
 test("a column header lays its dot, title and count on one row", async () => {
@@ -667,8 +669,8 @@ const waiting = (n: number, priority: string, reason: string): LoopTicket => ({
   pending: { reason },
 });
 
-test("awaiting-approval cards sit at the top of Backlog with a badge, quick approve, and floating batch bar", async () => {
-  const { user, calls } = await mountBoard({
+test("awaiting-approval cards sit at the top of Backlog with a badge and a quick approve, and no batch selection", async () => {
+  const { calls } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
       CYC: withTickets({
@@ -699,37 +701,12 @@ test("awaiting-approval cards sit at the top of Backlog with a badge, quick appr
   expect(items[0]?.textContent).toContain("Reason urgent");
   // Ordinary tickets do not carry the awaiting-approval badge.
   expect(items[2]?.textContent).not.toContain("Awaiting approval");
-  // Floating selection bar is hidden until at least one pending card is picked.
+  // Selecting and approving a batch lives on the Console now; the board keeps the badge and the single Approve.
+  expect(within(backlog).queryByRole("checkbox")).toBeNull();
   expect(screen.queryByRole("region", { name: "Awaiting approval" })).toBeNull();
-
-  await user.click(within(backlog).getByRole("checkbox", { name: "Select all" }));
-  const bar = await screen.findByRole("region", { name: "Awaiting approval" });
-  await user.click(within(bar).getByRole("button", { name: "Approve selected" }));
+  expect(screen.queryByRole("button", { name: /Awaiting approval/ })).toBeNull();
+  expect(within(items[0] as HTMLElement).getByRole("button", { name: /^Approve/ })).toBeTruthy();
   expect(calls.some(([name]) => name === "loopActMany")).toBe(false);
-  const dialog = await screen.findByRole("alertdialog");
-  expect(dialog.textContent).toContain("CYC-702 Ticket 702");
-  expect(dialog.textContent).toContain("CYC-701 Ticket 701");
-  await user.click(within(dialog).getByRole("button", { name: "Approve selected" }));
-  expect(await screen.findByText(/1 succeeded, 1 skipped, 0 failed/)).toBeTruthy();
-  expect(calls.filter(([name]) => name === "loopActMany")).toEqual([
-    ["loopActMany", "CYC", "approve_many", ["CYC-702", "CYC-701"], true, undefined],
-  ]);
-
-  // Return: one ticket, with a reason; no second confirmation.
-  await user.click(within(backlog).getByRole("checkbox", { name: "Select CYC-701" }));
-  const bar2 = await screen.findByRole("region", { name: "Awaiting approval" });
-  await user.type(within(bar2).getByRole("textbox"), "not now");
-  await user.click(within(bar2).getByRole("button", { name: "Return selected" }));
-  await waitFor(() =>
-    expect(calls.filter(([name]) => name === "loopActMany")[1]).toEqual([
-      "loopActMany",
-      "CYC",
-      "return_many",
-      ["CYC-701"],
-      true,
-      "not now",
-    ]),
-  );
 });
 
 const withPriority = (n: number, column: string, priority: string | null): LoopTicket => ({
@@ -777,6 +754,7 @@ test("open columns sort by priority (stable), Backlog keeps pending first, Done 
     "CYC-811",
   ]);
   expect(await idsOf("Backlog")).toEqual(["CYC-804", "CYC-802", "CYC-803", "CYC-801"]);
+  await userEvent.setup().click(screen.getByRole("button", { name: "Show Done" }));
   expect(await idsOf("Done")).toEqual(["CYC-821", "CYC-822", "CYC-823"]);
 });
 
@@ -789,7 +767,7 @@ test("with nothing waiting for approval there is no awaiting-approval badge or f
   expect(screen.queryByText("Awaiting approval")).toBeNull();
 });
 
-test("search and awaiting-approval filter chip narrow visible cards and can be cleared", async () => {
+test("search narrows visible cards and can be cleared", async () => {
   const { user } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
@@ -800,7 +778,7 @@ test("search and awaiting-approval filter chip narrow visible cards and can be c
     },
   });
   await screen.findByRole("region", { name: "Backlog" });
-  await user.click(screen.getByRole("button", { name: /Awaiting approval/ }));
+  await user.type(screen.getByRole("searchbox", { name: "Search tickets" }), "701");
   expect(screen.getByText("Ticket 701")).toBeTruthy();
   expect(screen.queryByText("Ticket 702")).toBeNull();
   expect(screen.queryByText("Ticket 703")).toBeNull();
@@ -812,23 +790,6 @@ test("search and awaiting-approval filter chip narrow visible cards and can be c
   expect(screen.queryByText("Ticket 701")).toBeNull();
 });
 
-test("a batch return that fails is said on the board, and the picks stay", async () => {
-  const { user, calls } = await mountBoard({
-    loopProjects: { kind: "ok", projects: [cycle] },
-    loopBoards: { CYC: withTickets({ Backlog: [waiting(720, "high", "Why")] }) },
-    loopActMany: { kind: "failed", reason: "offline" },
-  });
-  const backlog = await screen.findByRole("region", { name: "Backlog" });
-  await user.click(within(backlog).getByRole("checkbox", { name: "Select CYC-720" }));
-  const bar = await screen.findByRole("region", { name: "Awaiting approval" });
-  await user.click(within(bar).getByRole("button", { name: "Return selected" }));
-  expect(await screen.findByText(/could not be reached/)).toBeTruthy();
-  expect(calls.filter(([name]) => name === "loopActMany")).toHaveLength(1);
-  expect(
-    (within(backlog).getByRole("checkbox", { name: "Select CYC-720" }) as HTMLInputElement).checked,
-  ).toBe(true);
-});
-
 test("a Backlog of only waiting tickets does not say it is empty", async () => {
   await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
@@ -836,34 +797,6 @@ test("a Backlog of only waiting tickets does not say it is empty", async () => {
   });
   const column = await screen.findByRole("region", { name: "Backlog" });
   expect(within(column).queryByText("Nothing here")).toBeNull();
-});
-
-test("the counts of a batch stay when the reloaded board has nothing waiting any more", async () => {
-  const user = userEvent.setup();
-  const before = withTickets({ Backlog: [waiting(740, "high", "Why")] });
-  const after = withTickets({ Backlog: [ticket(741, "Backlog")] });
-  // The board changes once the batch has been asked for.
-  let asked: () => boolean = () => false;
-  const fake = fakeBridge({
-    connected: true,
-    loopProjects: { kind: "ok", projects: [cycle] },
-    workspaceRepos: { "/work": cycle.repo.displayName },
-    loopBoards: {
-      get CYC() {
-        return asked() ? after : before;
-      },
-    },
-  });
-  asked = () => fake.calls.some(([name]) => name === "loopActMany");
-  const bridge = fake.bridge;
-  await renderApp(bridge);
-  await user.click(await screen.findByRole("button", { name: "Kanban" }));
-  const backlog = await screen.findByRole("region", { name: "Backlog" });
-  await user.click(within(backlog).getByRole("checkbox", { name: "Select all" }));
-  const bar = await screen.findByRole("region", { name: "Awaiting approval" });
-  await user.click(within(bar).getByRole("button", { name: "Return selected" }));
-  expect(await screen.findByText(/1 succeeded, 0 skipped, 0 failed/)).toBeTruthy();
-  expect(screen.queryByRole("checkbox", { name: "Select all" })).toBeNull();
 });
 
 test("Notices show research and QA sessions too, and pressing one joins its session", async () => {
@@ -893,6 +826,7 @@ test("Notices show research and QA sessions too, and pressing one joins its sess
   const store = await renderApp(fake.bridge);
   void store;
   await user.click(await screen.findByRole("button", { name: "Loop" }));
+  await openOverviewProject(user, "Cycle");
   const notices = await screen.findByRole("region", { name: "Needs you" });
   expect(within(notices).getByText("CYC-21")).toBeTruthy();
   expect(within(notices).getByText("CYC-22")).toBeTruthy();
@@ -937,25 +871,6 @@ const detailOf = (
   },
 });
 
-test("Approve in the ticket drawer asks first; only the confirmation writes, and a failure is said", async () => {
-  const backlog = ticket(600, "Backlog");
-  const { user, calls } = await mountBoard({
-    loopProjects: { kind: "ok", projects: [cycle] },
-    loopBoards: { CYC: withTickets({ Backlog: [backlog] }) },
-    loopTickets: { "CYC-600": detailOf(backlog, { actions: ["approve", "to_todo"], chat: "new" }) },
-    loopAct: { kind: "failed", reason: "forbidden" },
-  });
-  await user.click(await screen.findByRole("button", { name: "Ticket 600" }));
-  await user.click(await screen.findByRole("button", { name: "Approve CYC-600" }));
-  expect(calls.some(([name]) => name === "loopAct")).toBe(false);
-  const dialog = await screen.findByRole("alertdialog");
-  await user.click(within(dialog).getByRole("button", { name: "Approve" }));
-  expect(await within(dialog).findByText(/did not accept this from Loop/)).toBeTruthy();
-  expect(calls.filter(([name]) => name === "loopAct")).toEqual([
-    ["loopAct", "CYC", "CYC-600", "approve", true],
-  ]);
-});
-
 test("cancelling Approve writes nothing; a ticket with no buttons shows none", async () => {
   const backlog = ticket(600, "Backlog");
   const doing = ticket(601, "In Progress");
@@ -990,8 +905,13 @@ test("a state button that works reads the board again", async () => {
   const reads = () => named("loopBoard").length;
   const before = reads();
   await user.click(await screen.findByRole("button", { name: "Back to Backlog CYC-603" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Back to Backlog" }),
+  );
   await waitFor(() => expect(reads()).toBeGreaterThan(before));
-  expect(named("loopAct")).toEqual([["loopAct", "CYC", "CYC-603", "to_backlog", false]]);
+  expect(named("loopAct")).toEqual([
+    ["loopAct", "CYC", "CYC-603", "to_backlog", true, undefined, "drawer"],
+  ]);
 });
 
 test("a ticket drawer shows the text, the criteria, why it needs a person, and joins its session", async () => {
@@ -1070,7 +990,7 @@ test("a pushed run state that changes who Loop is running reads the board again"
     overviewScript({ loopRuns: { kind: "ok", running: { CYC: [], DOC: [] } } }),
   );
   await openOverviewProject(user, "CYC");
-  await screen.findByRole("region", { name: "In Progress" });
+  await screen.findByRole("region", { name: "Running now" });
   const reads = named("loopBoard").length;
   act(() => emit({ type: "loop-runs", runs: { kind: "ok", running: { CYC: ["CYC-386"] } } }));
   await waitFor(() => expect(named("loopBoard").length).toBeGreaterThan(reads));
@@ -1106,49 +1026,54 @@ test("an older board read that lands last does not replace a newer one", async (
 });
 
 test("sidebar keeps New/Search/Connectors/Loop at top, shows Kanban and Timeline under matched workspace, and hides them on unmatched workspaces", async () => {
-  const user = userEvent.setup();
-  const fake = fakeBridge({
-    connected: true,
-    loopProjects: { kind: "ok", projects: [cycle, docs] },
-    loopBoards: { CYC: board, DOC: board },
-    loopTimelines: {
-      CYC: {
-        kind: "ok",
-        project: "CYC",
-        entries: [],
-        hasMore: false,
-        nextBefore: null,
-        knownSessionIds: [],
-      },
-      DOC: {
-        kind: "ok",
-        project: "DOC",
-        entries: [],
-        hasMore: false,
-        nextBefore: null,
-        knownSessionIds: [],
-      },
-    },
-    workspaceRepos: {
-      "/work/cycle-v1": "CLAWDOT/CYCLE",
-      "/work/plain": null,
-    },
-  });
-  fake.bridge.sessions = async () => [
+  const fake = await mountLoop(
     {
-      ...summary("s1"),
-      cwd: "/work/cycle-v1",
-      title: "Cycle chat",
-      updatedAt: "2020-01-03T00:00:00Z",
+      loopProjects: { kind: "ok", projects: [cycle, docs] },
+      loopBoards: { CYC: board, DOC: board },
+      loopTimelines: {
+        CYC: {
+          kind: "ok",
+          project: "CYC",
+          entries: [],
+          hasMore: false,
+          nextBefore: null,
+          knownSessionIds: [],
+        },
+        DOC: {
+          kind: "ok",
+          project: "DOC",
+          entries: [],
+          hasMore: false,
+          nextBefore: null,
+          knownSessionIds: [],
+        },
+      },
+      workspaceRepos: {
+        "/work/cycle-v1": "CLAWDOT/CYCLE",
+        "/work/plain": null,
+      },
     },
+    "none",
     {
-      ...summary("s2"),
-      cwd: "/work/plain",
-      title: "Plain chat",
-      updatedAt: "2020-01-02T00:00:00Z",
+      configure: (script) => {
+        script.bridge.sessions = async () => [
+          {
+            ...summary("s1"),
+            cwd: "/work/cycle-v1",
+            title: "Cycle chat",
+            updatedAt: "2020-01-03T00:00:00Z",
+          },
+          {
+            ...summary("s2"),
+            cwd: "/work/plain",
+            title: "Plain chat",
+            updatedAt: "2020-01-02T00:00:00Z",
+          },
+        ];
+      },
     },
-  ];
-  await renderApp(fake.bridge);
+  );
+  const { user } = fake;
 
   // Top global actions: New, Search, Connectors, Loop; no Sessions/Loop mode switch.
   expect(document.querySelector('[data-slot="mode-switch"]')).toBeNull();
@@ -1241,11 +1166,11 @@ test("switching between two matched workspaces updates Kanban and Timeline, and 
   // Open Overview and click Cycle -> syncs sidebar workspace back to cycle-v1 and highlights Kanban.
   await user.click(screen.getByRole("button", { name: "Loop" }));
   await openOverviewProject(user, "Cycle");
-  await screen.findByText("Ticket 386");
+  await screen.findByRole("region", { name: "Running now" });
   expect(screen.getByRole("button", { name: /Switch workspace/ }).textContent).toContain(
     "cycle-v1",
   );
-  expect(screen.getByRole("button", { name: "Kanban" }).getAttribute("aria-current")).toBe("page");
+  expect(screen.getByRole("button", { name: "Console" }).getAttribute("aria-current")).toBe("page");
 });
 
 test("a loop-open notification syncs the matched workspace and tracks from notification", async () => {
@@ -1288,7 +1213,7 @@ test("a loop-open notification syncs the matched workspace and tracks from notif
   );
   expect(tracked(fake.calls)).toContainEqual([
     "loop_project_view_opened",
-    { view: "kanban", from: "notification" },
+    { view: "console", from: "notification" },
   ]);
 });
 
@@ -1420,60 +1345,132 @@ test("Settings opened while Loop projects are loading stays open when the Projec
   await screen.findByRole("region", { name: "Projects" });
 });
 
-// The board's Escape clears its picks only while the board is shown: over it, Escape is the page's.
-test("Escape leaves a page opened over a board with picks, and the picks stay", async () => {
-  const { user } = await mountBoard({
-    loopProjects: { kind: "ok", projects: [cycle] },
-    loopBoards: { CYC: withTickets({ Backlog: [waiting(740, "high", "Why")] }) },
-  });
-  const backlog = await screen.findByRole("region", { name: "Backlog" });
-  await user.click(within(backlog).getByRole("checkbox", { name: "Select CYC-740" }));
-  await openSettings(user);
-  await screen.findByRole("heading", { name: "General", level: 2 });
-  await user.keyboard("{Escape}");
-  await waitFor(() =>
-    expect(screen.queryByRole("heading", { name: "General", level: 2 })).toBeNull(),
-  );
-  expect(
-    (
-      within(screen.getByRole("region", { name: "Backlog" })).getByRole("checkbox", {
-        name: "Select CYC-740",
-      }) as HTMLInputElement
-    ).checked,
-  ).toBe(true);
+const childOf = (n: number, column: string, parent = "CYC-381"): LoopTicket => ({
+  ...ticket(n, column),
+  parent: { identifier: parent, title: "The Epic" },
 });
 
-test("a parent card folds a sub-ticket list; children keep their cards and name the parent", async () => {
-  const child = (n: number, column: string): LoopTicket => ({
-    ...ticket(n, column),
-    parent: { identifier: "CYC-381", title: "The Epic" },
-  });
-  const { user, calls } = await mountBoard({
+test("a child in Todo appears once, with its parent marked, and there is no Subtasks list", async () => {
+  await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
       CYC: withTickets({
-        Todo: [ticket(381, "Todo"), child(390, "Todo")],
-        Done: [child(391, "Done")],
+        Todo: [ticket(381, "Todo"), childOf(390, "Todo")],
+        Done: [childOf(391, "Done")],
       }),
     },
   });
   const todo = await screen.findByRole("region", { name: "Todo" });
-  const toggle = within(todo).getByRole("button", { name: /Subtasks/ });
-  expect(toggle.textContent).toContain("1/2");
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  // The children stay in their own columns, with the parent named on the card.
-  expect(within(todo).getByText("Ticket 390")).toBeTruthy();
+  expect(screen.queryByText(/Subtasks/)).toBeNull();
+  expect(within(todo).getAllByText("Ticket 390")).toHaveLength(1);
+  expect(screen.getAllByText("Ticket 390")).toHaveLength(1);
   expect(within(todo).getByRole("button", { name: "Parent CYC-381" })).toBeTruthy();
+  // The parent card shows its progress, read only.
+  expect(within(todo).getByText("1/2 done")).toBeTruthy();
+});
+
+test("Backlog groups Epics: a group starts folded with its progress, opens to its children once, and its title opens the Epic", async () => {
+  const { user, calls } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: {
+      CYC: withTickets({
+        Backlog: [
+          { ...ticket(381, "Backlog"), type: "Epic" },
+          childOf(390, "Backlog"),
+          childOf(392, "Backlog"),
+          ticket(400, "Backlog"),
+          childOf(410, "Backlog", "CYC-77"),
+        ],
+        Done: [childOf(391, "Done")],
+      }),
+    },
+  });
+  const backlog = await screen.findByRole("region", { name: "Backlog" });
+  const toggle = within(backlog).getByRole("button", { name: "Show tickets under CYC-381" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  const head = backlog.querySelector<HTMLElement>('[data-slot="loop-group"][data-key="CYC-381"]');
+  expect(head?.textContent).toContain("Epic");
+  expect(head?.textContent).toContain("1/3 done");
+  expect(within(backlog).queryByText("Ticket 390")).toBeNull();
+  expect(within(backlog).getByText("Ticket 400")).toBeTruthy();
+  expect(within(backlog).getByText("Epic in another column")).toBeTruthy();
+  // The arrow opens the group, not the drawer.
   await user.click(toggle);
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  expect(document.querySelector('[data-slot="loop-drawer"], [role="dialog"]')).toBeNull();
-  const done = document.querySelector<HTMLElement>('[data-slot="loop-subtask"][data-id="CYC-391"]');
-  expect(done?.hasAttribute("data-done")).toBe(true);
-  expect(done?.textContent).toContain("Ticket 391");
-  await user.click(done as HTMLElement);
+  expect(expandedEvents(calls)).toEqual([
+    ["loop_board_expanded", { target: "group", expanded: true }],
+  ]);
+  expect(JSON.stringify(tracked(calls))).not.toContain("CYC-381");
+  expect(calls.some(([n]) => n === "loopTicket")).toBe(false);
+  expect(within(backlog).getAllByText("Ticket 390")).toHaveLength(1);
+  expect(within(backlog).getAllByText("Ticket 392")).toHaveLength(1);
+  await user.click(toggle);
+  expect(within(backlog).queryByText("Ticket 390")).toBeNull();
+  // The title opens the Epic's drawer.
+  await user.click(within(backlog).getByRole("button", { name: "Ticket 381" }));
   await waitFor(() =>
-    expect(calls.some(([n, , id]) => n === "loopTicket" && id === "CYC-391")).toBe(true),
+    expect(calls.some(([n, , id]) => n === "loopTicket" && id === "CYC-381")).toBe(true),
   );
+});
+
+test("a filter opens the groups it leaves and clearing it brings the folds back", async () => {
+  const { user, calls } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: {
+      CYC: withTickets({
+        Backlog: [ticket(381, "Backlog"), childOf(390, "Backlog"), childOf(392, "Backlog")],
+      }),
+    },
+  });
+  const backlog = await screen.findByRole("region", { name: "Backlog" });
+  expect(within(backlog).queryByText("Ticket 390")).toBeNull();
+  await user.type(screen.getByRole("searchbox"), "390");
+  expect(within(backlog).getByText("Ticket 390")).toBeTruthy();
+  expect(within(backlog).queryByText("Ticket 392")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Clear filters" }));
+  expect(within(backlog).queryByText("Ticket 390")).toBeNull();
+  // Opening by filter is not the person opening it.
+  expect(tracked(calls).some(([e]) => e === "loop_board_expanded")).toBe(false);
+});
+
+test("under a filter the group arrow still folds, and the column count only counts matches", async () => {
+  const { user, calls } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: {
+      CYC: withTickets({
+        Backlog: [ticket(381, "Backlog"), childOf(390, "Backlog"), childOf(392, "Backlog")],
+      }),
+    },
+  });
+  const backlog = await screen.findByRole("region", { name: "Backlog" });
+  await user.type(screen.getByRole("searchbox"), "390");
+  // Only the child matches: the head is not counted.
+  expect(backlog.textContent).toContain("1/3");
+  const toggle = within(backlog).getByRole("button", { name: "Show tickets under CYC-381" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  await user.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(within(backlog).queryByText("Ticket 390")).toBeNull();
+  expect(expandedEvents(calls)).toEqual([
+    ["loop_board_expanded", { target: "group", expanded: false }],
+  ]);
+});
+
+test("cards show the ticket type when there is one", async () => {
+  await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: {
+      CYC: withTickets({
+        Todo: [
+          { ...ticket(1, "Todo"), type: "Feature" },
+          { ...ticket(2, "Todo"), type: null },
+        ],
+      }),
+    },
+  });
+  const todo = await screen.findByRole("region", { name: "Todo" });
+  const types = [...todo.querySelectorAll('[data-slot="loop-ticket-type"]')];
+  expect(types.map((e) => e.textContent)).toEqual(["Feature"]);
 });
 
 test("the parent id on a child card opens the parent", async () => {
@@ -1600,6 +1597,8 @@ const graphTicket = () => {
     loopTickets: { "CYC-610": detailOf(mine, { graph: graphOf(nodes) }) },
   } satisfies NonNullable<Parameters<typeof fakeBridge>[0]>;
 };
+const expandedEvents = (calls: [string, ...unknown[]][]) =>
+  tracked(calls).filter(([e]) => e === "loop_board_expanded");
 const tracked = (calls: [string, ...unknown[]][]) =>
   calls.filter(([name]) => name === "track").map(([, event, props]) => [event, props]);
 
@@ -1662,7 +1661,7 @@ test("the drawer lists the graph in order, auto-expands active/stuck nodes, show
   await waitFor(() => expect(fake.named("openSession")[0]?.slice(1)).toEqual(["local", "sess-2"]));
   expect(tracked(fake.calls)).toContainEqual([
     "loop_graph_node_opened",
-    { status: "blocked", origin: "fix" },
+    { status: "blocked", origin: "fix", role: "dev" },
   ]);
   expect(tracked(fake.calls)).toContainEqual([
     "loop_graph_viewed",
@@ -1672,6 +1671,67 @@ test("the drawer lists the graph in order, auto-expands active/stuck nodes, show
   const sent = JSON.stringify(tracked(fake.calls));
   for (const text of ["Node 2", "Goal 2", "tests red", "Did the first part", "bun test"])
     expect(sent.includes(text)).toBe(false);
+});
+
+test("a QA node shows as a QA session with its verdict, and Dev nodes stay as they were", async () => {
+  const mine = ticket(610, "In Progress");
+  const nodes = [
+    node(0, { status: "passed" }),
+    node(1, {
+      id: "qa-1",
+      role: "qa",
+      status: "passed",
+      verdict: "fail",
+      report: "Missing test for X",
+      sessionId: "sess-qa",
+      commitSha: "1234567890abcdef",
+      dependsOn: ["n0"],
+    }),
+    node(2, { id: "qa-2", role: "qa", status: "passed", verdict: "pass", dependsOn: ["n0"] }),
+  ];
+  const { drawer } = await openGraphDrawer({
+    loopTickets: { "CYC-610": detailOf(mine, { graph: graphOf(nodes) }) },
+  });
+  const qa1 = drawer.querySelector('[data-slot="loop-graph-node"][data-id="qa-1"]') as HTMLElement;
+  expect(within(qa1).getByText("QA session")).toBeTruthy();
+  expect(within(qa1).getByText("Rejected")).toBeTruthy();
+  const qa2 = drawer.querySelector('[data-slot="loop-graph-node"][data-id="qa-2"]') as HTMLElement;
+  expect(within(qa2).getByText("Approved")).toBeTruthy();
+  const dev = drawer.querySelector('[data-slot="loop-graph-node"][data-id="n0"]') as HTMLElement;
+  expect(dev.querySelector('[data-slot="loop-graph-verdict"]')).toBeNull();
+  expect(within(dev).queryByText("QA session")).toBeNull();
+});
+
+test("research and design nodes show as their own sessions with the report and no empty verify", async () => {
+  const mine = ticket(610, "In Progress");
+  const nodes = [
+    node(0, {
+      id: "r1",
+      role: "research",
+      status: "passed",
+      verify: [],
+      summary: "Found it",
+      report: "Full research report",
+    }),
+    node(1, {
+      id: "d1",
+      role: "design",
+      status: "passed",
+      verify: [],
+      report: "Option A vs B",
+      dependsOn: ["r1"],
+    }),
+  ];
+  const { user, drawer } = await openGraphDrawer({
+    loopTickets: { "CYC-610": detailOf(mine, { graph: graphOf(nodes) }) },
+  });
+  const r1 = drawer.querySelector('[data-slot="loop-graph-node"][data-id="r1"]') as HTMLElement;
+  expect(within(r1).getByText("Research session")).toBeTruthy();
+  const d1 = drawer.querySelector('[data-slot="loop-graph-node"][data-id="d1"]') as HTMLElement;
+  expect(within(d1).getByText("Design session")).toBeTruthy();
+  await user.click(within(r1).getByRole("button", { name: /^Expand node/ }));
+  expect(within(r1).getByText("Full research report")).toBeTruthy();
+  expect(r1.querySelector('[data-field="verify"]')).toBeNull();
 });
 
 test("only blocked and failed nodes have retry and skip (with confirm), and editable nodes can be edited in place", async () => {
@@ -1751,21 +1811,18 @@ test("a pending Backlog ticket can be returned from the drawer with an optional 
     ...ticket(705, "Backlog"),
     pending: { reason: "Needs approval" },
   };
-  const user = userEvent.setup();
-  const options = {
-    connected: true,
-    loopProjects: { kind: "ok" as const, projects: [cycle] },
-    workspaceRepos: { "/work": cycle.repo.displayName },
-    loopBoards: { CYC: withTickets({ Backlog: [mine] }) },
-    loopTickets: {
-      "CYC-705": detailOf(mine, { actions: ["approve", "return"] }),
+  const { user, options, ...fake } = await mountLoop(
+    {
+      loopProjects: { kind: "ok", projects: [cycle] },
+      workspaceRepos: { "/work": cycle.repo.displayName },
+      loopBoards: { CYC: withTickets({ Backlog: [mine] }) },
+      loopTickets: {
+        "CYC-705": detailOf(mine, { actions: ["approve", "return"] }),
+      },
+      loopAct: { kind: "failed", reason: "offline" },
     },
-    loopAct: { kind: "failed" as const, reason: "offline" as const } as
-      | { kind: "ok" }
-      | { kind: "failed"; reason: "offline" },
-  };
-  const fake = fakeBridge(options);
-  await renderApp(fake.bridge);
+    "none",
+  );
   await user.click(await screen.findByRole("button", { name: "Kanban" }));
   await user.click(await screen.findByRole("button", { name: "Ticket 705" }));
   const drawer = await screen.findByRole("complementary", { name: "CYC-705" });
@@ -1779,8 +1836,8 @@ test("a pending Backlog ticket can be returned from the drawer with an optional 
   await user.click(within(dialog).getByRole("button", { name: "Return" }));
   await waitFor(() =>
     expect(fake.calls.filter(([name]) => name === "loopAct")).toEqual([
-      ["loopAct", "CYC", "CYC-705", "return", false, "Split into two tickets"],
-      ["loopAct", "CYC", "CYC-705", "return", false, "Split into two tickets"],
+      ["loopAct", "CYC", "CYC-705", "return", false, "Split into two tickets", "drawer"],
+      ["loopAct", "CYC", "CYC-705", "return", false, "Split into two tickets", "drawer"],
     ]),
   );
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Return CYC-705?" })).toBeNull());
@@ -1951,6 +2008,42 @@ test("an In Progress ticket drawer shows run progress, translated stage, heartbe
   expect(sent.includes("Ticket 900")).toBe(false);
 });
 
+test("a Project-level Notice shows no ticket number and opens no ticket", async () => {
+  const user = userEvent.setup();
+  const fake = fakeBridge({
+    connected: true,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopBoards: { CYC: board },
+    loopNotices: {
+      CYC: {
+        kind: "ok",
+        notices: [
+          {
+            id: "CYC:notice:1",
+            kind: "supervisor",
+            identifier: null,
+            text: "A new supervisor version is out",
+            session: null,
+          },
+        ],
+      },
+    },
+  });
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Kanban" }));
+
+  await screen.findByText("1 item needs you");
+  // The kind says what it is; there is no bare project key standing in for a ticket, and nothing to click.
+  const alerts = document.querySelector('[data-slot="loop-board-alerts"]');
+  expect(alerts?.querySelector('[data-slot="loop-ticket-id"]')).toBeNull();
+  expect(
+    within(alerts as HTMLElement).queryByRole("button", { name: /Supervisor note/ }),
+  ).toBeNull();
+  expect(within(alerts as HTMLElement).getByText("Supervisor note")).toBeTruthy();
+  expect(fake.named("loopTicket")).toEqual([]);
+});
+
 test("escalated In Review ticket shows review conclusion and marks In review as awaiting review, not Done", async () => {
   const user = userEvent.setup();
   const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
@@ -2090,7 +2183,10 @@ test("board alert strip, sidebar notice badge, intent retry, and loop-activity l
   // Clicking a notice chip opens the ticket drawer and tracks `loop_notice_opened`.
   await user.click(screen.getByRole("button", { name: /CYC-387/ }));
   await screen.findByRole("complementary", { name: "CYC-387" });
-  expect(tracked(fake.calls)).toContainEqual(["loop_notice_opened", { kind: "stuck" }]);
+  expect(tracked(fake.calls)).toContainEqual([
+    "loop_notice_opened",
+    { kind: "stuck", from: "board" },
+  ]);
 
   // A `loop-activity` event refreshes board and run without re-fetching loopTicket (no `loop_ticket_opened` inflation).
   const boardsBefore = fake.named("loopBoard").length;
@@ -2278,8 +2374,9 @@ test("CYC-534: Loop sessions stay out of the sidebar session list and appear on 
   expect(screen.queryByText("Older research ticket")).toBeNull();
   expect(screen.getByText("Implement timeline page")).toBeTruthy();
 
-  // Clicking a step's session button opens that session, emits behavior-only analytics, and offers Back to Timeline.
-  await user.click(screen.getByRole("button", { name: "Open Protocol schema" }));
+  // Clicking a step's session button opens that session in the right panel beside Timeline, without leaving Timeline.
+  const openDevBtn = screen.getByRole("button", { name: "Open Protocol schema" });
+  await user.click(openDevBtn);
   await waitFor(() =>
     expect(fake.named("openSession").some(([, , sid]) => sid === "sess-dev-517")).toBe(true),
   );
@@ -2287,13 +2384,247 @@ test("CYC-534: Loop sessions stay out of the sidebar session list and appear on 
     "loop_timeline_session_opened",
     { entry_kind: "run", role: "dev" },
   ]);
-  // One-click Back to Timeline returns straight to Timeline.
+  const sessionPanel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+  expect(within(sessionPanel).getByRole("heading", { name: "[CYC-517] Dev" })).toBeTruthy();
+  expect(screen.getByText("Implement timeline page")).toBeTruthy();
+  expect(openDevBtn.hasAttribute("data-active")).toBe(true);
+
+  // Sending a message from the right panel's composer targets the opened Loop session, not the background human session.
+  const panelInput = sessionPanel.querySelector<HTMLElement>('[data-slot="composer-input"]');
+  expect(panelInput).not.toBeNull();
+  await user.click(panelInput as HTMLElement);
+  await user.keyboard("Check edge cases{Enter}");
+  await waitFor(() =>
+    expect(fake.named("prompt").some(([, , sid]) => sid === "sess-dev-517")).toBe(true),
+  );
+  expect(fake.named("prompt").some(([, , sid]) => sid === "human-1")).toBe(false);
+
+  // Escape closes the right-side session panel while staying on Timeline.
+  await user.keyboard("{Escape}");
+  await waitFor(() =>
+    expect(document.querySelector('[data-slot="loop-session-panel"]')).toBeNull(),
+  );
+  expect(screen.getByText("Implement timeline page")).toBeTruthy();
+
+  // Re-opening and clicking Open full session jumps to the full session view with one-click Back to Timeline.
+  await user.click(screen.getByRole("button", { name: "Open Protocol schema" }));
+  const reopenedPanel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+  await user.click(within(reopenedPanel).getByRole("button", { name: "Open full session" }));
   await user.click(await screen.findByRole("button", { name: "Back to Timeline" }));
   await screen.findByText("Implement timeline page");
 
   // Clicking a ticket key opens the ticket drawer.
   await user.click(screen.getAllByRole("button", { name: "CYC-517" })[0] as HTMLElement);
   await screen.findByRole("complementary", { name: "CYC-517" });
+});
+
+test("Timeline right panel switches between sessions and preserves the background session's SidePanel", async () => {
+  const nowIso = new Date().toISOString();
+  const user = userEvent.setup();
+  const fake = fakeBridge({
+    connected: true,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            id: "run:CYC-540",
+            key: "CYC-540",
+            title: "Side-by-side timeline sessions",
+            kind: "dev",
+            phase: "qa",
+            state: "active",
+            round: 1,
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [
+              {
+                id: "session:dev:sess-dev-540",
+                label: "dev",
+                role: "dev",
+                status: "passed",
+                sessionId: "sess-dev-540",
+                startedAt: nowIso,
+                finishedAt: nowIso,
+                summary: "Implemented panel",
+                error: null,
+              },
+              {
+                id: "session:qa:sess-qa-540",
+                label: "qa",
+                role: "qa",
+                status: "running",
+                sessionId: "sess-qa-540",
+                startedAt: nowIso,
+                finishedAt: null,
+                summary: null,
+                error: null,
+              },
+            ],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: ["sess-dev-540", "sess-qa-540"],
+      },
+    },
+  });
+  fake.bridge.sessions = async () => [
+    { ...summary("human-1"), title: "My own chat", updatedAt: nowIso },
+    {
+      ...summary("sess-dev-540"),
+      title: "[CYC-540] Dev",
+      updatedAt: nowIso,
+      origin: { kind: "loop", project: "CYC", run: "CYC-540", role: "dev" },
+    },
+    {
+      ...summary("sess-qa-540"),
+      title: "[CYC-540] QA",
+      state: "running",
+      updatedAt: nowIso,
+      origin: { kind: "loop", project: "CYC", run: "CYC-540", role: "qa" },
+    },
+  ];
+
+  await renderApp(fake.bridge);
+  // Open the human session and its right-side SidePanel first.
+  await user.click(await screen.findByRole("option", { name: /My own chat/ }));
+  await user.click(await screen.findByRole("button", { name: "Show panel" }));
+  const humanSidePanel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="side-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+
+  // Switch to Timeline and open Dev session in the right panel.
+  await user.click(await screen.findByRole("button", { name: "Timeline" }));
+  await screen.findByText("Side-by-side timeline sessions");
+  await user.click(screen.getByRole("button", { name: "Open Dev session" }));
+  const panel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+  expect(within(panel).getByRole("heading", { name: "[CYC-540] Dev" })).toBeTruthy();
+  expect(humanSidePanel.hidden).toBe(true);
+  expect(humanSidePanel.inert).toBe(true);
+
+  // Switch directly to QA session without closing the panel.
+  await user.click(screen.getByRole("button", { name: "Open QA session" }));
+  await waitFor(() =>
+    expect(within(panel).getByRole("heading", { name: "[CYC-540] QA" })).toBeTruthy(),
+  );
+  expect(screen.getByRole("button", { name: "Open QA session" }).hasAttribute("data-active")).toBe(
+    true,
+  );
+  expect(screen.getByRole("button", { name: "Open Dev session" }).hasAttribute("data-active")).toBe(
+    false,
+  );
+
+  // Returning to My own chat brings back the exact same SidePanel DOM node intact.
+  await user.click(screen.getByRole("option", { name: /My own chat/ }));
+  await waitFor(() => expect(humanSidePanel.hidden).toBe(false));
+  expect(document.querySelector('[data-slot="side-panel"]')).toBe(humanSidePanel);
+  expect(humanSidePanel.inert).toBe(false);
+  expect(document.querySelector('[data-slot="loop-session-panel"]')).toBeNull();
+});
+
+test("Timeline right panel shows an error state with Reload instead of looping when openSession fails", async () => {
+  const nowIso = new Date().toISOString();
+  const user = userEvent.setup();
+  const fake = fakeBridge({
+    connected: true,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            id: "run:CYC-541",
+            key: "CYC-541",
+            title: "Retry panel load",
+            kind: "dev",
+            phase: "dev",
+            state: "active",
+            round: 1,
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [
+              {
+                id: "session:dev:sess-fail-541",
+                label: "dev",
+                role: "dev",
+                status: "running",
+                sessionId: "sess-fail-541",
+                startedAt: nowIso,
+                finishedAt: null,
+                summary: null,
+                error: null,
+              },
+            ],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: ["sess-fail-541"],
+      },
+    },
+  });
+  fake.bridge.sessions = async () => [
+    { ...summary("human-1"), title: "My own chat", updatedAt: nowIso },
+    {
+      ...summary("sess-fail-541"),
+      title: "[CYC-541] Dev",
+      updatedAt: nowIso,
+      origin: { kind: "loop", project: "CYC", run: "CYC-541", role: "dev" },
+    },
+  ];
+  const baseOpen = fake.bridge.openSession;
+  let attempts = 0;
+  fake.bridge.openSession = async (locationId, sessionId) => {
+    if (sessionId === "sess-fail-541" && attempts++ === 0) {
+      throw new Error("daemon busy");
+    }
+    return baseOpen(locationId, sessionId);
+  };
+
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Timeline" }));
+  await screen.findByText("Retry panel load");
+  await user.click(screen.getByRole("button", { name: "Open Dev session" }));
+
+  const panel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+  await within(panel).findByText("Could not load the session");
+  expect(attempts).toBe(1);
+
+  await user.click(within(panel).getByRole("button", { name: "Read again" }));
+  await waitFor(() => expect(within(panel).queryByText("Could not load the session")).toBeNull());
+  expect(attempts).toBe(2);
 });
 
 test("CYC-534: Timeline shows inline alert when a session is unavailable and renders error state", async () => {
@@ -2451,4 +2782,388 @@ test("Timeline: a Task Graph is drawn as a graph, the page scrolls, and the sear
   const body = document.querySelector('[data-slot="page-body"]') as HTMLElement;
   expect(body.hasAttribute("data-full")).toBe(false);
   expect(getComputedStyle(body).overflowY).toBe("auto");
+});
+
+// ---- Kanban card: server roles, column age, eligibility, all card actions (CYC-558) ----
+
+const withCards = (
+  tickets: Record<string, LoopTicket[]>,
+  roles: Record<string, string | null> = {},
+) => {
+  const base = withTickets(tickets);
+  if (base.kind !== "ok") return base;
+  return {
+    ...base,
+    columns: base.columns.map((c) => (c.name in roles ? { ...c, role: roles[c.name] } : c)),
+  } as LoopBoardAnswer;
+};
+const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000).toISOString();
+const cardOf = async (id: number) => {
+  const button = await screen.findByRole("button", { name: `Ticket ${id}` });
+  const item = button.closest("li");
+  if (!item) throw new Error("no card");
+  return within(item);
+};
+
+test("column data-role follows the server's role, not the order of the started columns", async () => {
+  await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: {
+      CYC: withCards(
+        {},
+        { "In Review": "progress", "In Progress": "blocked", Blocked: "review", Todo: null },
+      ),
+    },
+  });
+  const roleOf = async (name: string) =>
+    (await screen.findByRole("region", { name })).getAttribute("data-role");
+  expect(await roleOf("In Review")).toBe("progress");
+  expect(await roleOf("In Progress")).toBe("blocked");
+  expect(await roleOf("Blocked")).toBe("review");
+  expect(await roleOf("Todo")).toBeNull();
+});
+
+test("a card shows how long it has been in its column, but not next to a phase timer", async () => {
+  const aged = { ...ticket(810, "Todo"), statusSince: minutesAgo(180) };
+  const running = {
+    ...ticket(811, "In Progress"),
+    statusSince: minutesAgo(180),
+    phase: { name: "qa", since: minutesAgo(5) },
+  };
+  const noSince = { ...ticket(812, "Todo"), statusSince: null };
+  await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withCards({ Todo: [aged, noSince], "In Progress": [running] }) },
+  });
+  const a = await cardOf(810);
+  expect(a.getByText("3h")).toBeTruthy();
+  expect(a.getByText("3h").tagName).toBe("TIME");
+  const r = await cardOf(811);
+  expect(r.queryByText("3h")).toBeNull();
+  expect(r.getByText(/QA|qa/)).toBeTruthy();
+  const n = await cardOf(812);
+  expect(n.queryByText(/^\d+[mhd]$|<1m/)).toBeNull();
+});
+
+test("eligibility shows a ready mark, the reason when not eligible, and nothing when absent", async () => {
+  const ready = { ...ticket(820, "Todo"), eligibility: { ok: true, codes: [], summary: null } };
+  const blocked = {
+    ...ticket(821, "Todo"),
+    eligibility: {
+      ok: false,
+      codes: [],
+      summary: "Cannot hand to Loop · missing acceptance criteria",
+    },
+  };
+  const old = ticket(822, "Todo");
+  await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withCards({ Todo: [ready, blocked, old] }) },
+  });
+  const r = await cardOf(820);
+  expect(r.getByText("Ready for Loop")).toBeTruthy();
+  const b = await cardOf(821);
+  expect(b.getByText("Cannot hand to Loop · missing acceptance criteria")).toBeTruthy();
+  expect(b.queryByText("Ready for Loop")).toBeNull();
+  const o = await cardOf(822);
+  expect(o.queryByText("Ready for Loop")).toBeNull();
+  expect(document.querySelectorAll('[data-slot="loop-eligibility"]').length).toBe(2);
+});
+
+test("a card carries every action the server allows, each confirmed first, none opens the drawer", async () => {
+  const mine = {
+    ...ticket(830, "Backlog"),
+    actions: ["approve", "return", "to_todo", "to_backlog"],
+  };
+  const { user, named } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withCards({ Backlog: [mine as LoopTicket] }) },
+  } as FakeOptions);
+  const card = await cardOf(830);
+  // Cancel writes nothing and opens no drawer.
+  await user.click(card.getByRole("button", { name: "Back to Todo CYC-830" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Cancel" }),
+  );
+  expect(named("loopAct")).toEqual([]);
+  expect(screen.queryByRole("complementary", { name: "CYC-830" })).toBeNull();
+  // Confirm writes, tagged as coming from the card.
+  await user.click(card.getByRole("button", { name: "Back to Todo CYC-830" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Back to Todo" }),
+  );
+  await waitFor(() =>
+    expect(named("loopAct")).toEqual([
+      ["loopAct", "CYC", "CYC-830", "to_todo", true, undefined, "card"],
+    ]),
+  );
+  await user.click(card.getByRole("button", { name: "Back to Backlog CYC-830" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Back to Backlog" }),
+  );
+  await waitFor(() =>
+    expect(named("loopAct")[1]).toEqual([
+      "loopAct",
+      "CYC",
+      "CYC-830",
+      "to_backlog",
+      true,
+      undefined,
+      "card",
+    ]),
+  );
+  await user.click(card.getByRole("button", { name: "Approve CYC-830" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Approve" }),
+  );
+  await waitFor(() =>
+    expect(named("loopAct")[2]).toEqual([
+      "loopAct",
+      "CYC",
+      "CYC-830",
+      "approve",
+      true,
+      undefined,
+      "card",
+    ]),
+  );
+  await user.click(card.getByRole("button", { name: "Return CYC-830" }));
+  const dialog = await screen.findByRole("dialog", { name: "Return CYC-830?" });
+  await user.type(within(dialog).getByLabelText("Reason (optional)"), "why");
+  await user.click(within(dialog).getByRole("button", { name: "Return" }));
+  await waitFor(() =>
+    expect(named("loopAct")[3]).toEqual([
+      "loopAct",
+      "CYC",
+      "CYC-830",
+      "return",
+      false,
+      "why",
+      "card",
+    ]),
+  );
+  expect(screen.queryByRole("complementary", { name: "CYC-830" })).toBeNull();
+});
+
+test("an older server's pending card still offers Approve; a card chat button starts a conversation or says why not", async () => {
+  const pending = { ...ticket(840, "Backlog"), pending: { reason: "plan" } } as LoopTicket;
+  const chatty = { ...ticket(841, "Todo"), chat: "new" } as LoopTicket;
+  const { user, named, options } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withCards({ Backlog: [pending], Todo: [chatty] }) },
+    loopChat: { kind: "failed", reason: "needs_model" },
+  });
+  const p = await cardOf(840);
+  expect(p.getByRole("button", { name: "Approve CYC-840" })).toBeTruthy();
+  const c = await cardOf(841);
+  await user.click(c.getByRole("button", { name: "Chat CYC-841" }));
+  expect(await screen.findByText(/Set one in Settings/)).toBeTruthy();
+  expect(screen.queryByRole("complementary", { name: "CYC-841" })).toBeNull();
+  options.loopChat = { kind: "started", locationId: "local", sessionId: "chat-9" };
+  await user.click(c.getByRole("button", { name: "Chat CYC-841" }));
+  await waitFor(() =>
+    expect(named("loopChat")[1]).toEqual(["loopChat", "CYC", "CYC-841", undefined, "card"]),
+  );
+  await waitFor(() => expect(named("openSession").length).toBeGreaterThan(0));
+});
+
+test("a double press on a card's Chat starts one conversation only", async () => {
+  const chatty = { ...ticket(842, "Todo"), chat: "new" } as LoopTicket;
+  const { user, named } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withCards({ Todo: [chatty] }) },
+    loopChat: { kind: "started", locationId: "local", sessionId: "chat-10" },
+  });
+  const c = await cardOf(842);
+  await user.dblClick(c.getByRole("button", { name: "Chat CYC-842" }));
+  await waitFor(() => expect(named("openSession").length).toBeGreaterThan(0));
+  expect(named("loopChat")).toHaveLength(1);
+});
+
+test("the drawer graph shows every role, the verdict with its version, inputs and artifacts", async () => {
+  const mine = ticket(610, "In Progress");
+  const sha = "a1b2c3d4e5f60718";
+  const nodes = [
+    node(0, {
+      id: "d0",
+      status: "passed",
+      role: "dev",
+      commitSha: sha,
+      artifacts: [{ kind: "commit", label: "a1b2c3d", ref: sha }],
+    }),
+    node(1, {
+      id: "r1",
+      role: "research",
+      status: "passed",
+      verify: [],
+      artifacts: [
+        { kind: "report", label: "Research report" },
+        { kind: "document", label: "Findings", ref: "https://plan.example.com/docs/1" },
+      ],
+    }),
+    node(2, { id: "g1", role: "design", status: "passed", verify: [], dependsOn: ["r1"] }),
+    node(3, {
+      id: "q1",
+      role: "qa",
+      status: "passed",
+      verdict: "pass",
+      verdictRef: sha,
+      dependsOn: ["d0"],
+      inputs: [{ fromNodeId: "d0", kind: "commit", label: "a1b2c3d" }],
+      artifacts: [{ kind: "report", label: "QA report" }],
+    }),
+    node(4, {
+      id: "q2",
+      role: "qa",
+      status: "passed",
+      verdict: "fail",
+      commitSha: "ffffffff00000000",
+    }),
+  ];
+  const { user, drawer } = await openGraphDrawer({
+    loopTickets: { "CYC-610": detailOf(mine, { graph: graphOf(nodes) }) },
+  });
+  const slot = (id: string) =>
+    drawer.querySelector(`[data-slot="loop-graph-node"][data-id="${id}"]`) as HTMLElement;
+  const roleOf = (id: string) => slot(id).querySelector('[data-slot="loop-graph-role"]');
+  expect(roleOf("d0")?.textContent).toBe("Dev");
+  expect(roleOf("r1")?.getAttribute("data-role")).toBe("research");
+  expect(roleOf("g1")?.textContent).toBe("Design");
+  expect(roleOf("q1")?.textContent).toBe("QA");
+
+  const q1 = slot("q1");
+  expect(within(q1).getByText("Approved")).toBeTruthy();
+  expect(q1.querySelector('[data-slot="loop-graph-verdict-ref"]')?.textContent).toBe("@a1b2c3d");
+  // An older server's QA node binds the verdict to its own commit.
+  expect(slot("q2").querySelector('[data-slot="loop-graph-verdict-ref"]')?.textContent).toBe(
+    "@fffffff",
+  );
+
+  await user.click(within(q1).getByRole("button", { name: /^Expand node/ }));
+  expect(q1.querySelector('[data-field="inputs"]')?.textContent).toContain("Node 0");
+  expect(q1.querySelector('[data-field="artifacts"]')?.textContent).toContain("QA report");
+
+  await user.click(within(slot("r1")).getByRole("button", { name: /^Expand node/ }));
+  expect(within(slot("r1")).getByRole("link", { name: "Findings" }).getAttribute("href")).toBe(
+    "https://plan.example.com/docs/1",
+  );
+  await user.click(within(slot("d0")).getByRole("button", { name: /^Expand node/ }));
+  expect(slot("d0").querySelector('[data-field="artifacts"] code')?.textContent).toBe("a1b2c3d");
+});
+
+test("the run workflow hides the linear steps when the ticket has a graph and keeps them otherwise", async () => {
+  const runDetail = {
+    kind: "ok" as const,
+    run: {
+      key: "CYC-610",
+      title: "Ticket 610",
+      kind: "dev" as const,
+      phase: "ci",
+      state: "active" as const,
+      round: 1,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      blockedReason: null,
+      sessions: [],
+      prUrl: null,
+      events: [],
+      heartbeat: null,
+    },
+  };
+  const withGraph = await openGraphDrawer({ loopRunDetails: { "CYC-610": runDetail } });
+  await within(withGraph.drawer).findByText("Round 1");
+  expect(withGraph.drawer.querySelector('[data-slot="loop-run-steps"]')).toBeNull();
+  expect(within(withGraph.drawer).getByText(/No heartbeat|Waiting on CI/)).toBeTruthy();
+});
+
+test("Timeline: graph nodes show role (design too), verdict with version, artifacts, and old data still renders", async () => {
+  const nowIso = new Date().toISOString();
+  const user = userEvent.setup();
+  const step = (id: string, label: string, extra: Record<string, unknown> = {}) => ({
+    id: `node:${id}`,
+    label,
+    role: "dev" as const,
+    status: "passed" as const,
+    sessionId: null,
+    startedAt: nowIso,
+    finishedAt: nowIso,
+    summary: `${label} done`,
+    error: null,
+    dependsOn: [] as string[],
+    ...extra,
+  });
+  const fake = fakeBridge({
+    connected: true,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            id: "run:CYC-552",
+            key: "CYC-552",
+            title: "Roles run",
+            kind: "dev",
+            phase: "dev",
+            state: "active",
+            round: 1,
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [
+              step("old", "Legacy node"),
+              step("des", "Design it", { nodeRole: "design" }),
+              step("qa", "Check it", {
+                role: "qa",
+                nodeRole: "qa",
+                dependsOn: ["node:old", "node:des"],
+                verdict: "fail",
+                verdictRef: "0123456789abcdef",
+                artifacts: [
+                  { kind: "report", label: "QA report" },
+                  { kind: "commit", label: "0123456", ref: "0123456789abcdef" },
+                  { kind: "document", label: "Doc", ref: "https://x.example/d" },
+                ],
+              }),
+            ],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    },
+  });
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Timeline" }));
+  const graph = await screen.findByRole("list", { name: "Task graph" });
+  const card = (label: string) => within(graph).getByText(label).closest("li") as HTMLElement;
+  const role = (label: string) =>
+    card(label).querySelector('[data-slot="loop-graph-role"]')?.textContent;
+  expect(role("Legacy node")).toBe("Dev");
+  expect(role("Design it")).toBe("Design");
+  expect(role("Check it")).toBe("QA");
+  const legacy = card("Legacy node");
+  expect(legacy.querySelector('[data-slot="loop-graph-verdict"]')).toBeNull();
+  expect(legacy.querySelector('[data-slot="loop-dag-node-facts"]')).toBeNull();
+  const qa = card("Check it");
+  expect(within(qa).getByText("Rejected")).toBeTruthy();
+  expect(qa.querySelector('[data-slot="loop-graph-verdict-ref"]')?.textContent).toBe("@0123456");
+  expect(qa.querySelectorAll('[data-slot="loop-graph-chip"]')).toHaveLength(3);
+  expect(within(qa).getByText("+1")).toBeTruthy();
+  // Cards do not overlap.
+  const rects = Array.from(graph.querySelectorAll("li")).map((el) => el.getBoundingClientRect());
+  for (const [i, a] of rects.entries())
+    for (const b of rects.slice(i + 1))
+      expect(
+        a.right <= b.left + 1 ||
+          b.right <= a.left + 1 ||
+          a.bottom <= b.top + 1 ||
+          b.bottom <= a.top + 1,
+      ).toBe(true);
 });

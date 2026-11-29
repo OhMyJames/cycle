@@ -447,6 +447,18 @@ export const KanbanIcon = ({ size = 16, ...rest }: IconProps) => (
   </Svg>
 );
 
+/** A page with a short list: what needs you and what Loop is doing. */
+export const ConsoleIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <g>
+      <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.5" />
+      <line x1="5" y1="6" x2="7" y2="7.5" />
+      <line x1="7" y1="7.5" x2="5" y2="9" />
+      <line x1="8.5" y1="10" x2="11" y2="10" />
+    </g>
+  </Svg>
+);
+
 /** iconmcp: list-timeline */
 export const TimelineIcon = ({ size = 16, ...rest }: IconProps) => (
   <Svg size={size} {...rest}>
@@ -457,6 +469,57 @@ export const TimelineIcon = ({ size = 16, ...rest }: IconProps) => (
       <line x1="7.5" y1="4.25" x2="13.25" y2="4.25" />
       <line x1="7.5" y1="8" x2="11.75" y2="8" />
       <line x1="7.5" y1="11.75" x2="13.25" y2="11.75" />
+    </g>
+  </Svg>
+);
+
+/** iconmcp: maximize-2 */
+export const ExpandIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <g>
+      <path d="M9.5 2.75 H13.25 V6.5" />
+      <line x1="13.25" y1="2.75" x2="9.25" y2="6.75" />
+      <path d="M6.5 13.25 H2.75 V9.5" />
+      <line x1="2.75" y1="13.25" x2="6.75" y2="9.25" />
+    </g>
+  </Svg>
+);
+
+/** Pencil: something written and not yet sent. */
+export const DraftIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <path d="M10.5 2.5l3 3-7.5 7.5H3v-3z" />
+  </Svg>
+);
+
+/** iconmcp's grid: unfold (two chevrons apart: show every file's lines) */
+export const UnfoldIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <g>
+      <path d="M5 5.5 L8 2.75 L11 5.5" />
+      <path d="M5 10.5 L8 13.25 L11 10.5" />
+    </g>
+  </Svg>
+);
+
+/** iconmcp's grid: fold (two chevrons meeting: close every file) */
+export const FoldIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <g>
+      <path d="M5 2.75 L8 5.5 L11 2.75" />
+      <path d="M5 13.25 L8 10.5 L11 13.25" />
+    </g>
+  </Svg>
+);
+
+/** iconmcp's grid: wrap-text (a line that turns back under itself) */
+export const WrapIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <g>
+      <path d="M2.75 4 H13.25" />
+      <path d="M2.75 8 H11.25 C12.355 8 13.25 8.895 13.25 10 C13.25 11.105 12.355 12 11.25 12 H8.75" />
+      <path d="M10.25 10.5 L8.75 12 L10.25 13.5" />
+      <path d="M2.75 12 H5.75" />
     </g>
   </Svg>
 );

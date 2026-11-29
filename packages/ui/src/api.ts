@@ -143,7 +143,8 @@ export type SessionOriginRole =
   | "triage"
   | "shape"
   | "shape_qa"
-  | "graph_planner";
+  | "graph_planner"
+  | "operator";
 
 /** Structured origin metadata on automated sessions; never contains paths or free text. */
 export type SessionOrigin = {
@@ -760,6 +761,13 @@ export type SessionSnapshot = {
   version: number;
 };
 
+/** A daemon that no longer starts turns, waiting to switch to its new version (CYC-547). */
+export type DaemonDraining = {
+  version: string;
+  /** When it will switch whatever still runs, ISO 8601 UTC. */
+  forceAt?: string;
+};
+
 /** Where the app's own updating stands. `current` is the version that is running. */
 export type UpdateState = {
   current: string;
@@ -878,6 +886,11 @@ export type AppEvent =
   | { type: "connectors"; locationId: string }
   /** The location's model providers changed, here or elsewhere: read them, and its agents, again. */
   | { type: "providers"; locationId: string }
+  /**
+   * The location's daemon began draining for its own update, or stopped (`draining` absent: waiting, or switched;
+   * docs/protocol.md §3, CYC-547). Waiting says nothing: it is short.
+   */
+  | { type: "daemon-update"; locationId: string; draining?: DaemonDraining }
   /** An agent's plugins on that location changed, here or elsewhere: read them again. */
   | { type: "plugins"; locationId: string; agentId: string }
   /** A session was deleted elsewhere while the connection was away: nothing of it is kept. */
@@ -1361,7 +1374,12 @@ export type AppApi = {
    * Opens a conversation with an agent about a Backlog or Todo ticket (CYC-389): main asks the Loop server whether it may
    * (`chat: "new"`), chooses an available agent (or the one picked), makes the session with the ticket's number in its first message.
    */
-  loopChat(projectKey: string, identifier: string, agent?: string): Promise<LoopChatResult>;
+  loopChat(
+    projectKey: string,
+    identifier: string,
+    agent?: string,
+    surface?: LoopSurface,
+  ): Promise<LoopChatResult>;
   /**
    * Changes one ticket's state through the Loop server. `approve` writes nothing unless `confirmed` is true: main
    * refuses it, whatever the page did. `return` may carry an optional reason comment. Never throws for a failed write: the reason comes back.
@@ -1372,6 +1390,7 @@ export type AppApi = {
     action: LoopAction,
     confirmed?: boolean,
     reason?: string,
+    surface?: LoopSurface,
   ): Promise<LoopActResult>;
   /**
    * Retries, skips or edits one node of a work item's Task Graph through the Loop server (`loop/graph/act`, CYC-513).
@@ -1437,7 +1456,37 @@ export type LoopTicket = {
   phase?: { name: string; since: string };
   /** The run's Task Graph in short; left out when it has none. */
   graph?: LoopGraphSummary;
+  /** What a person may do with this ticket, as the Loop server says; absent on an older server. */
+  actions?: LoopAction[];
+  /** Whether a conversation may be opened (`new`); absent on an older server. */
+  chat?: LoopTicketChat;
+  /** ISO time the ticket entered its current column; null when unknown, absent on an older server. */
+  statusSince?: string | null;
+  /** Whether the Loop can take the ticket (Backlog and Todo only); absent elsewhere and on an older server. */
+  eligibility?: LoopTicketEligibility;
 };
+
+/** Whether a conversation about a ticket may be opened (mirrors the protocol; the page may not import it). */
+export type LoopTicketChat = "new" | "watch" | "none";
+export type LoopEligibilityReasonCode =
+  | "unsupported_type"
+  | "has_subtasks"
+  | "blocked_by_issue"
+  | "missing_description"
+  | "missing_sections"
+  | "missing_criteria"
+  | "too_many_criteria"
+  | "invalid_verify"
+  | "conclusion_written"
+  | "full_flow_docs"
+  | "unknown";
+export type LoopTicketEligibility = {
+  ok: boolean;
+  codes: LoopEligibilityReasonCode[];
+  summary: string | null;
+};
+/** Where a state button or chat was pressed. */
+export type LoopSurface = "card" | "drawer";
 
 /** Where a Task Graph came from (mirrors the protocol; the page may not import it). */
 export type LoopGraphSource = "single" | "plan_doc" | "auto_plan" | "auto_planner" | "edited";
@@ -1465,11 +1514,24 @@ export type LoopGraphSummary = {
   currentNodeId: string | null;
   currentNodeTitle: string | null;
 };
+export type LoopGraphNodeRole = "dev" | "qa" | "research" | "design";
+export type LoopGraphArtifact = {
+  kind: "commit" | "report" | "document" | "pr";
+  label: string;
+  ref?: string | undefined;
+};
+export type LoopGraphInput = {
+  fromNodeId: string;
+  kind: LoopGraphArtifact["kind"];
+  label: string;
+};
 export type LoopGraphNode = {
   id: string;
   /** Topological order, from 0. */
   position: number;
   origin: "planned" | "fix";
+  /** Absent (older servers) means `dev`. */
+  role?: LoopGraphNodeRole | undefined;
   title: string;
   goal: string;
   dependsOn: string[];
@@ -1481,6 +1543,15 @@ export type LoopGraphNode = {
   rounds: number;
   lastError: string | null;
   summary: string | null;
+  /** QA's conclusion; `status` says whether the run finished. */
+  verdict?: "pass" | "fail" | null | undefined;
+  report?: string | null | undefined;
+  /** The version (e.g. commit SHA) the verdict checked; absent from older servers. */
+  verdictRef?: string | null | undefined;
+  /** Upstream artifacts this node reads. */
+  inputs?: LoopGraphInput[] | undefined;
+  /** What this node produced. */
+  artifacts?: LoopGraphArtifact[] | undefined;
   startedAt: string | null;
   finishedAt: string | null;
 };
@@ -1553,8 +1624,8 @@ export type LoopNoticeKind =
 export type LoopNotice = {
   id: string;
   kind: LoopNoticeKind;
-  /** The work item key, `CYC-390`. */
-  identifier: string;
+  /** The work item key, `CYC-390`; null for a Notice about the Project itself, which has no ticket to open. */
+  identifier: string | null;
   text: string;
   session: { kind: string; id: string } | null;
 };
@@ -1625,6 +1696,8 @@ export type LoopBoardColumn = {
   stateType: string;
   tickets: LoopTicket[];
   more: boolean;
+  /** The column's role in the Loop's flow; null for other columns, absent on an older server. */
+  role?: "progress" | "review" | "blocked" | null;
 };
 /** The Project's columns in the Loop server's order. `stale`: the server could not read itsaplan and sent its last good read. */
 export type LoopBoardAnswer =
@@ -1654,6 +1727,11 @@ export type LoopTimelineStep = {
   error: string | null;
   /** Ids of the steps this one waits for; only Task Graph nodes have any. Absent from an older app. */
   dependsOn?: string[];
+  /** The graph node's role (includes `design`); absent from an older server. */
+  nodeRole?: LoopGraphNodeRole | undefined;
+  verdict?: "pass" | "fail" | null | undefined;
+  verdictRef?: string | null | undefined;
+  artifacts?: LoopGraphArtifact[] | undefined;
 };
 
 export type LoopTimelineRunEntry = {

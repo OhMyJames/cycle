@@ -86,6 +86,17 @@ export const ResearchSchema = z
   })
   .strict();
 
+/** Design work items for this Project (CYC-545): the same shape as research, with its own type and folder. */
+export const DesignSchema = z
+  .object({
+    enabled: z.boolean(),
+    type: text.default("Design"),
+    folder: text.default("设计"),
+    readRoots: z.array(text).min(1).optional(),
+    maxFollowups: whole(0, 20).default(5),
+  })
+  .strict();
+
 /**
  * The planning node for this Project (CYC-322): when the Todo column has nothing to take, it refills it from Backlog.
  * Left out, or `enabled: false` (the default), means off. The labels are names looked up in the tracker.
@@ -111,6 +122,25 @@ export const PlanningSchema = z
   })
   .strict();
 export type PlanningFile = z.infer<typeof PlanningSchema>;
+
+/**
+ * Review of pull requests a person opened (CYC-540). Left out, or `enabled: false` (the default), means off: the loop
+ * does not even read the pull requests.
+ */
+export const PrReviewSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    maxReviewsPerPr: whole(1, 50).default(5),
+  })
+  .strict();
+
+/** The operator agent (CYC-486): `blockedThreshold` Blocked tickets wake it; it also looks at the Project every `inspectIntervalMinutes`. */
+export const OperatorSchema = z
+  .object({
+    blockedThreshold: whole(1, 50).default(3),
+    inspectIntervalMinutes: whole(15, 1440).default(60),
+  })
+  .strict();
 
 export const ConfigFileSchema = z.object({
   /** Absolute path of the repository the Project's work happens in. */
@@ -142,17 +172,24 @@ export const ConfigFileSchema = z.object({
   repo: z
     .object({
       url: text,
-      forge: z.enum(["github", "gitlab"]).optional(),
+      /** Checked in `parseConfigFile`, so the error can name the Project. Only `github` is supported (CYC-397 is GitLab). */
+      forge: z.string().optional(),
     })
     .optional(),
+  /** Minutes the loop stops taking new work items while the daemon has a downloaded version waiting to switch (CYC-561). 0 means not at all. */
+  daemonUpdateHoldMinutes: whole(0, 60).default(10),
   /** Counts, timeouts and the idle interval (CYC-441). Read again before every step while the loop runs. */
   tuning: TuningSchema.optional(),
   research: ResearchSchema.optional(),
+  design: DesignSchema.optional(),
   planning: PlanningSchema.optional(),
+  prReview: PrReviewSchema.optional(),
+  operator: OperatorSchema.optional(),
 });
 /** As parsed: a research section always has its `readRoots`, absolute and with `~` expanded. */
-export type ConfigFile = Omit<z.infer<typeof ConfigFileSchema>, "research"> & {
+export type ConfigFile = Omit<z.infer<typeof ConfigFileSchema>, "research" | "design"> & {
   research?: z.infer<typeof ResearchSchema> & { readRoots: string[] };
+  design?: z.infer<typeof DesignSchema> & { readRoots: string[] };
 };
 
 /** `~` and `~/x` are the home directory; anything else is taken as written. */
@@ -189,23 +226,34 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
     if (issue?.path[0] === "tuning") throw new Error(`${source}: ${describeIssues(parsed.error)}`);
     throw new Error(`${source}: invalid ${issue?.path.join(".") ?? "value"}: ${issue?.message}`);
   }
+  const forge = parsed.data.repo?.forge;
+  if (forge !== undefined && forge !== "github")
+    throw new Error(
+      `${source}: Project ${parsed.data.projectKey}: unsupported repo.forge "${forge}"; only "github" is supported`,
+    );
   for (const name of ["repoRoot", "stateDir"] as const) {
     if (!isAbsolute(parsed.data[name]))
       throw new Error(`${source}: ${name} must be an absolute path`);
   }
   const repoRoot = resolve(parsed.data.repoRoot);
-  const { research, ...rest } = parsed.data;
-  const readRoots = (research?.readRoots ?? [repoRoot]).map((root) => {
-    const path = expandHome(root);
-    if (!isAbsolute(path))
-      throw new Error(`${source}: research.readRoots must be absolute paths (got ${root})`);
-    return resolve(path);
-  });
+  const { research, design, ...rest } = parsed.data;
+  const rootsOf = (name: string, roots: string[] | undefined) =>
+    (roots ?? [repoRoot]).map((root) => {
+      const path = expandHome(root);
+      if (!isAbsolute(path))
+        throw new Error(`${source}: ${name}.readRoots must be absolute paths (got ${root})`);
+      return resolve(path);
+    });
   return {
     ...rest,
     repoRoot,
     stateDir: resolve(parsed.data.stateDir),
-    ...(research !== undefined ? { research: { ...research, readRoots } } : {}),
+    ...(research !== undefined
+      ? { research: { ...research, readRoots: rootsOf("research", research.readRoots) } }
+      : {}),
+    ...(design !== undefined
+      ? { design: { ...design, readRoots: rootsOf("design", design.readRoots) } }
+      : {}),
   };
 };
 

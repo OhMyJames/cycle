@@ -3,8 +3,10 @@
 // are read is in `../parse/blocks.ts`.
 
 export * from "../parse/blocks.ts";
+export * from "./design.ts";
 export * from "./dev.ts";
 export * from "./graph.ts";
+export * from "./operator.ts";
 export * from "./plan.ts";
 export * from "./qa.ts";
 export * from "./research.ts";

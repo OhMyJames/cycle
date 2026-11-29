@@ -2,6 +2,8 @@
 
 import { expect, test } from "bun:test";
 import { readFullFlowTexts } from "../src/full-flow.ts";
+import type { TaskNode } from "../src/graph.ts";
+import { nodeFixBrief, WHOLE_VERIFY_MARKER } from "../src/prompts/dev.ts";
 import { devBrief, fixBrief, handoffBrief, qaBrief } from "../src/prompts/index.ts";
 import { loadRoles } from "../src/roles.ts";
 import { fourDocs, fullFlowIssue, setupFullFlow } from "./full-flow-helpers.ts";
@@ -88,4 +90,16 @@ test("a Plan edited after the run began blocks the Dev turn instead of reaching 
   };
   expect((await s.pipeline.step()).status).toBe("blocked");
   expect(s.sessions.prompts.find((p) => p.role === "dev")).toBeUndefined();
+});
+
+test("nodeFixBrief tells whole-item failures apart from node-local ones", () => {
+  const node = { id: "n1", title: "T", verify: ["bun run check"] } as TaskNode;
+  const local = nodeFixBrief(node, 1, "boom");
+  expect(local).toContain("verification failed (node fix round 1)");
+  expect(local).not.toContain("whole-item");
+  const whole = nodeFixBrief(node, 2, `${WHOLE_VERIFY_MARKER}\nCriterion c1 failed`);
+  expect(whole).toContain("whole-item acceptance");
+  expect(whole).toContain("Criterion c1 failed");
+  expect(whole).not.toContain(WHOLE_VERIFY_MARKER);
+  expect(whole).toContain("`bun run check`");
 });

@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { type LoopProjectRuns, type LoopRun, LoopRunSchema } from "@cycle/protocol";
+import { type LoopProjectRuns, type LoopRun, LoopRunSchema } from "@cycle/protocol/loop";
 import type { Config } from "./config.ts";
 import { RunStore } from "./store.ts";
 
@@ -49,7 +49,7 @@ const projectRuns = async (
         if (r === undefined || r.key !== name) return undefined;
         return LoopRunSchema.parse({
           key: r.key,
-          kind: r.kind,
+          kind: r.kind === "design" ? "research" : r.kind,
           state: stateOf(r.phase),
           startedAt: r.startedAt,
           updatedAt: r.updatedAt,

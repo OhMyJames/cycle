@@ -158,6 +158,7 @@ export function RunWorkflow({
   identifier,
   run,
   awaitingReview = false,
+  hasGraph = false,
   onChanged,
 }: {
   projectKey: string;
@@ -165,6 +166,8 @@ export function RunWorkflow({
   run: LoopRunDetail;
   /** True when the run finished by escalating to a person in In Review instead of auto-merging. */
   awaitingReview?: boolean;
+  /** The run has an Execution Graph, which shows the steps; the fixed linear list is left out. */
+  hasGraph?: boolean;
   onChanged: () => void;
 }) {
   const { t } = useI18n();
@@ -273,31 +276,33 @@ export function RunWorkflow({
         ) : null}
       </header>
 
-      <ol data-slot="loop-run-steps" aria-label={t("loop.run.steps")}>
-        {steps.map((step) => (
-          <li
-            key={step.id}
-            data-slot="loop-run-step"
-            data-state={step.state}
-            aria-current={
-              step.state === "active" || step.state === "attention" ? "step" : undefined
-            }
-            title={t(`loop.run.stepState.${step.state}`)}
-          >
-            <span data-slot="loop-run-step-mark" aria-hidden="true">
-              {step.state === "done" ? (
-                <CheckIcon size={10} />
-              ) : step.state === "attention" ? (
-                <WarningIcon size={10} />
-              ) : step.state === "blocked" ? (
-                <CloseIcon size={8} />
-              ) : null}
-            </span>
-            <span data-slot="loop-run-step-label">{t(step.labelKey)}</span>
-            <span data-slot="loop-sr-only"> ({t(`loop.run.stepState.${step.state}`)})</span>
-          </li>
-        ))}
-      </ol>
+      {hasGraph ? null : (
+        <ol data-slot="loop-run-steps" aria-label={t("loop.run.steps")}>
+          {steps.map((step) => (
+            <li
+              key={step.id}
+              data-slot="loop-run-step"
+              data-state={step.state}
+              aria-current={
+                step.state === "active" || step.state === "attention" ? "step" : undefined
+              }
+              title={t(`loop.run.stepState.${step.state}`)}
+            >
+              <span data-slot="loop-run-step-mark" aria-hidden="true">
+                {step.state === "done" ? (
+                  <CheckIcon size={10} />
+                ) : step.state === "attention" ? (
+                  <WarningIcon size={10} />
+                ) : step.state === "blocked" ? (
+                  <CloseIcon size={8} />
+                ) : null}
+              </span>
+              <span data-slot="loop-run-step-label">{t(step.labelKey)}</span>
+              <span data-slot="loop-sr-only"> ({t(`loop.run.stepState.${step.state}`)})</span>
+            </li>
+          ))}
+        </ol>
+      )}
 
       {run.state === "active" && beatLabel !== undefined ? (
         <div data-slot="loop-run-heartbeat" data-stale={beatStale ? "true" : undefined}>

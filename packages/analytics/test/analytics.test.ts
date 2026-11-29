@@ -185,12 +185,16 @@ describe("the dictionary", () => {
     expect(isUiEvent("prompt_sent")).toBe(false);
     expect(isUiEvent("session_deleted")).toBe(false);
     expect(isUiEvent("mention_picked")).toBe(true);
+    expect(isUiEvent("session_opened_from_mention")).toBe(true);
   });
 
   test("a mention picked says what kind of thing it was, and nothing of which", () => {
     expect(EVENTS.mention_picked.safeParse({ kind: "session" }).success).toBe(true);
     expect(EVENTS.mention_picked.safeParse({ kind: "src/main.ts" }).success).toBe(false);
     expect(EVENTS.mention_picked.safeParse({ kind: "session", title: "Fix" }).success).toBe(false);
+    expect(EVENTS.session_opened_from_mention.safeParse({}).success).toBe(true);
+    expect(EVENTS.session_opened_from_mention.safeParse({ sessionId: "s2" }).success).toBe(false);
+    expect(EVENTS.session_opened_from_mention.safeParse({ title: "Fix" }).success).toBe(false);
   });
 
   test("the graph events take words and numbers only, and drop text that rides along", () => {
@@ -208,6 +212,14 @@ describe("the dictionary", () => {
       EVENTS.loop_graph_node_opened.safeParse({ status: "blocked", origin: "fix" }).success,
     ).toBe(true);
     expect(
+      EVENTS.loop_graph_node_opened.safeParse({ status: "blocked", origin: "fix", role: "design" })
+        .success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_graph_node_opened.safeParse({ status: "blocked", origin: "fix", role: "x" })
+        .success,
+    ).toBe(false);
+    expect(
       EVENTS.loop_graph_node_opened.safeParse({ status: "blocked", origin: "n1" }).success,
     ).toBe(false);
     expect(
@@ -224,22 +236,16 @@ describe("the dictionary", () => {
         verify: "rm -rf /",
       }).success,
     ).toBe(false);
-    expect(EVENTS.loop_ticket_acted.safeParse({ action: "return", result: "ok" }).success).toBe(
-      true,
-    );
     expect(
-      EVENTS.loop_ticket_acted.safeParse({ action: "return", result: "ok", reason: "too big" })
-        .success,
-    ).toBe(false);
-    expect(
-      EVENTS.loop_ticket_chat.safeParse({ result: "started", agent: "claude", picked: true })
+      EVENTS.loop_ticket_acted.safeParse({ action: "return", surface: "card", result: "ok" })
         .success,
     ).toBe(true);
     expect(
-      EVENTS.loop_ticket_chat.safeParse({
-        result: "started",
-        agent: "my-secret-agent",
-        picked: false,
+      EVENTS.loop_ticket_acted.safeParse({
+        action: "return",
+        surface: "card",
+        result: "ok",
+        reason: "too big",
       }).success,
     ).toBe(false);
     expect(
@@ -247,6 +253,31 @@ describe("the dictionary", () => {
         result: "started",
         agent: "claude",
         picked: true,
+        surface: "card",
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        agent: "my-secret-agent",
+        picked: false,
+        surface: "drawer",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({ result: "started", agent: "claude", picked: true })
+        .success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_acted.safeParse({ action: "return", surface: "board", result: "ok" })
+        .success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        agent: "claude",
+        picked: true,
+        surface: "card",
         ticket: "CYC-1",
       }).success,
     ).toBe(false);
@@ -276,8 +307,44 @@ describe("the dictionary", () => {
     ).toBe(false);
     expect(EVENTS.loop_notice_notified.safeParse({ kind: "stuck" }).success).toBe(true);
     expect(EVENTS.loop_notice_notified.safeParse({ kind: "intent_stuck" }).success).toBe(true);
-    expect(EVENTS.loop_notice_opened.safeParse({ kind: "intent_stuck" }).success).toBe(true);
-    expect(EVENTS.loop_notice_opened.safeParse({ kind: "operator" }).success).toBe(true);
+    expect(
+      EVENTS.loop_notice_opened.safeParse({ kind: "intent_stuck", from: "console" }).success,
+    ).toBe(true);
+    expect(EVENTS.loop_notice_opened.safeParse({ kind: "operator", from: "board" }).success).toBe(
+      true,
+    );
+    expect(
+      EVENTS.loop_notice_opened.safeParse({ kind: "operator", from: "overview" }).success,
+    ).toBe(false);
+    expect(isUiEvent("loop_board_expanded")).toBe(true);
+    expect(EVENTS.loop_board_expanded.safeParse({ target: "column", expanded: true }).success).toBe(
+      true,
+    );
+    expect(EVENTS.loop_board_expanded.safeParse({ target: "tab", expanded: true }).success).toBe(
+      false,
+    );
+    expect(
+      EVENTS.loop_board_expanded.safeParse({ target: "group", expanded: false, id: "CYC-1" })
+        .success,
+    ).toBe(false);
+    expect(isUiEvent("loop_console_shown")).toBe(true);
+    expect(
+      EVENTS.loop_console_shown.safeParse({ needs_you: 2, pending: 1, operator: 0, running: 3 })
+        .success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_console_shown.safeParse({
+        needs_you: 2,
+        pending: 1,
+        operator: 0,
+        running: 3,
+        key: "CYC-1",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_console_shown.safeParse({ needs_you: "2", pending: 1, operator: 0, running: 3 })
+        .success,
+    ).toBe(false);
     expect(isUiEvent("loop_project_view_opened")).toBe(true);
     expect(
       EVENTS.loop_project_view_opened.safeParse({ view: "kanban", from: "sidebar" }).success,
@@ -297,7 +364,9 @@ describe("the dictionary", () => {
   test("no event takes free text: every property is a number, a boolean or one of a list", () => {
     for (const [name, schema] of Object.entries(EVENTS)) {
       for (const [key, field] of Object.entries(schema.shape)) {
-        const type = (field as { def: { type: string } }).def.type;
+        const def = (field as { def: { type: string; innerType?: { def: { type: string } } } }).def;
+        // An optional property is checked by what it wraps.
+        const type = def.type === "optional" ? (def.innerType?.def.type ?? "") : def.type;
         expect([name, key, ["number", "boolean", "enum"].includes(type)]).toEqual([
           name,
           key,

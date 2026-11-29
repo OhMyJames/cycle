@@ -17,6 +17,7 @@ import {
   LoopApiRunsListParamsSchema,
   type LoopBoard,
   type LoopCard,
+  type LoopCardEligibility,
   type LoopColumn,
   type LoopGraph,
   LoopGraphActParamsSchema,
@@ -47,11 +48,20 @@ import {
   type LoopTimelineListResult,
   type LoopTimelineStep,
   type LoopTimelineStepStatus,
-} from "@cycle/protocol";
+} from "@cycle/protocol/loop";
 import { parseVerify } from "./criteria.ts";
 import { SqliteStore } from "./db/store.ts";
+import {
+  type DeepConfig,
+  deepEligibility,
+  isFullFlowCard,
+  structuralEligibility,
+  UNKNOWN_ELIGIBILITY,
+} from "./eligibility.ts";
 import type { TaskGraph } from "./graph.ts";
 import { toIssue } from "./plan-mcp.ts";
+import type { Tracker } from "./ports/tracker.ts";
+import { startedColumnRole } from "./project.ts";
 import { type LoopStore, type PlanRound, prUrlOf, type RunRecord } from "./store.ts";
 import type { Issue, IssueComment } from "./types.ts";
 
@@ -64,6 +74,9 @@ export interface ApiTracker {
   moveToColumn(issue: Pick<Issue, "id">, columnId: number): Promise<void>;
   setLabelIds(issue: Pick<Issue, "id">, labelIds: number[]): Promise<void>;
   comment(issue: Issue, text: string): Promise<void>;
+  /** Only a 大档 card's eligibility reads documents; a tracker without these says `unknown` for such a card. */
+  listIssueDocuments?: Tracker["listIssueDocuments"];
+  getDocumentContent?: Tracker["getDocumentContent"];
 }
 
 /** One Project as the API sees it. Label names come from the config; ids are looked up in `get_project` each time. */
@@ -71,7 +84,15 @@ export type ProjectApi = {
   projectKey: string;
   tracker: ApiTracker;
   store: LoopStore;
-  labels: { auto: string; pending: string; skip: string };
+  labels: { auto: string; pending: string; skip: string; fullProcess?: string };
+  /** What the board's 「能不能交给 Loop」 checks against (CYC-557); unset: Feature and Bug, at most 8 criteria. */
+  eligibility?: {
+    maxCriteria: number;
+    featureType: string;
+    bugType: string;
+    researchType?: string;
+    designType?: string;
+  };
   workers: number;
   /** Cancels an active turn for `key` (CYC-484). */
   cancelRun?: (key: string) => Promise<boolean>;
@@ -99,6 +120,13 @@ export class ApiError extends Error {
 const invalid = (reason: string) => new ApiError(-32602, "Invalid params", reason);
 
 export const BOARD_TTL_MS = 15_000;
+/** A 大档 card's documents change without moving the issue's `updatedAt`, so its check expires. */
+export const ELIGIBILITY_TTL_MS = 60_000;
+/** Deep checks (one `tracker.get` each, more for a 大档 card) one board read may start, and how many run at once. */
+export const ELIGIBILITY_BUDGET = 40;
+const ELIGIBILITY_CONCURRENCY = 8;
+const DEFAULT_ELIGIBILITY = { maxCriteria: 8, featureType: "Feature", bugType: "Bug" };
+const DEFAULT_FULL_FLOW_LABEL = "完整流程";
 /** Done and Canceled grow without end; the board shows the latest ones only. */
 const CLOSED_COLUMN_LIMIT = 30;
 const OPEN_COLUMN_LIMIT = 100;
@@ -161,7 +189,7 @@ const runState = (run: RunRecord): LoopRunSummary["state"] =>
 const summaryOf = (run: RunRecord): LoopRunSummary => ({
   key: run.key,
   title: run.title,
-  kind: run.kind,
+  kind: run.kind === "design" ? "research" : run.kind,
   phase: run.phase,
   state: runState(run),
   round: run.round,
@@ -170,12 +198,16 @@ const summaryOf = (run: RunRecord): LoopRunSummary => ({
 });
 
 /** A graph in short: counts by status and the node the loop is at. */
-export const graphSummaryOf = (graph: TaskGraph): LoopGraphSummary => {
-  const count = (status: string) => graph.nodes.filter((n) => n.status === status).length;
+export const graphSummaryOf = (full: TaskGraph, roles?: readonly string[]): LoopGraphSummary => {
+  // Counts follow what the client can see: nodes of roles it does not know are left out.
+  const graph = graphOf(full, roles);
+  // Progress counts Dev nodes only: a QA node that rejects is itself `passed`, and QA rounds would inflate it.
+  const devNodes = graph.nodes.filter((n) => n.role !== "qa");
+  const count = (status: string) => devNodes.filter((n) => n.status === status).length;
   const current = graph.nodes.find((n) => n.id === graph.currentNodeId);
   return {
     source: graph.source,
-    total: graph.nodes.length,
+    total: devNodes.length,
     passed: count("passed"),
     failed: count("failed"),
     blocked: count("blocked"),
@@ -185,11 +217,35 @@ export const graphSummaryOf = (graph: TaskGraph): LoopGraphSummary => {
   };
 };
 
+/** Roles an older client does not know; it only gets nodes of these roles when it says it does. */
+const NEW_ROLES: ReadonlySet<string> = new Set(["research", "design"]);
+
+/** Summaries only carry counts and the current node's title, so they count every role. */
+const SUMMARY_ROLES: readonly string[] = ["research", "design"];
+
 /** The full graph as the API sends it: nodes in `position` order. */
-const graphOf = (graph: TaskGraph): LoopGraph => ({
-  ...graph,
-  nodes: [...graph.nodes].sort((a, b) => a.position - b.position),
-});
+const graphOf = (graph: TaskGraph, roles?: readonly string[]): LoopGraph => {
+  const known = (role: string) => !NEW_ROLES.has(role) || (roles?.includes(role) ?? false);
+  const dropped = new Set(graph.nodes.filter((n) => !known(n.role)).map((n) => n.id));
+  const nodes = graph.nodes
+    .filter((n) => !dropped.has(n.id))
+    .map((n) =>
+      n.dependsOn.some((d) => dropped.has(d)) || n.inputs.some((i) => dropped.has(i.fromNodeId))
+        ? {
+            ...n,
+            dependsOn: n.dependsOn.filter((d) => !dropped.has(d)),
+            inputs: n.inputs.filter((i) => !dropped.has(i.fromNodeId)),
+          }
+        : n,
+    )
+    .sort((a, b) => a.position - b.position);
+  return {
+    ...graph,
+    currentNodeId:
+      graph.currentNodeId !== null && dropped.has(graph.currentNodeId) ? null : graph.currentNodeId,
+    nodes,
+  };
+};
 
 /** The sessions a run holds, with the role each plays. */
 export const sessionsOf = (run: RunRecord): LoopSessionRef[] => {
@@ -246,12 +302,8 @@ const failWord = (error: unknown): "offline" | "forbidden" | "conflict" | "refus
 
 /** What a started column is for, by Loop's convention (project.ts): the 1st is In Progress, the 2nd In Review, the 3rd Blocked. */
 type Role = "progress" | "review" | "blocked";
-const roleOf = (setup: Setup, column: Column): Role | undefined => {
-  const nth = setup.columns
-    .filter((c) => c.stateType === "started")
-    .findIndex((c) => c.id === column.id);
-  return nth === 0 ? "progress" : nth === 1 ? "review" : nth === 2 ? "blocked" : undefined;
-};
+const roleOf = (setup: Setup, column: Column): Role | undefined =>
+  startedColumnRole(setup.columns, column.id) ?? undefined;
 
 /**
  * The buttons a ticket gets: Done has none, and in Doing a ticket with `auto` is Loop's, so it has none either. The
@@ -315,14 +367,30 @@ export const linksOf = (development: unknown, body: string): string[] => {
   return [...found];
 };
 
+type EligibilityCandidate = {
+  card: LoopCard;
+  issue: Issue;
+  stateType: "backlog" | "unstarted";
+};
+
 type LoopVerb = "approve" | "return" | "to_backlog" | "to_todo";
 
 type Cached = { board: LoopBoard; at: number };
+type EligibilityEntry = {
+  updatedAt: string | null;
+  checkedAt: number;
+  fullFlow: boolean;
+  value: LoopCardEligibility;
+};
 
 /** The board cache and the write lock live as long as the server. */
 export class LoopApiHandler {
   readonly #api: LoopApi;
   readonly #boards = new Map<string, Cached>();
+  /** Deep check results by project, then issue key; kept only for cards still on the board. */
+  readonly #eligibility = new Map<string, Map<string, EligibilityEntry>>();
+  /** Bumped by every write call: a board read that started before it must not store what it found. */
+  readonly #eligibilityGeneration = new Map<string, number>();
   readonly #reading = new Map<string, Promise<LoopBoard>>();
   readonly #writing = new Map<string, Promise<unknown>>();
 
@@ -380,7 +448,7 @@ export class LoopApiHandler {
       case LOOP_RUN_GET: {
         const p = LoopRunGetParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
-        return this.#run(this.#project(p.data.project), p.data.key);
+        return this.#run(this.#project(p.data.project), p.data.key, p.data.roles);
       }
       case LOOP_NOTICES_LIST: {
         const p = LoopNoticesListParamsSchema.safeParse(params ?? {});
@@ -394,7 +462,7 @@ export class LoopApiHandler {
       case LOOP_TICKET_GET: {
         const p = LoopTicketGetParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
-        return this.#ticket(this.#project(p.data.project), p.data.key);
+        return this.#ticket(this.#project(p.data.project), p.data.key, p.data.roles);
       }
       case LOOP_TICKETS_ACT:
         return this.#act(params);
@@ -446,7 +514,11 @@ export class LoopApiHandler {
     const pendingId = setup.labelIds.get(project.labels.pending.toLowerCase());
     let lookups = REASON_LOOKUPS;
     const columns: LoopColumn[] = [];
+    const autoId = setup.labelIds.get(project.labels.auto.toLowerCase());
+    const candidates: EligibilityCandidate[] = [];
+    const parentIds = new Set<number>();
     for (const column of setup.columns) {
+      const role = roleOf(setup, column);
       const closed = column.stateType === "completed" || column.stateType === "canceled";
       const rows = await project.tracker.listRows(
         column.id,
@@ -468,7 +540,9 @@ export class LoopApiHandler {
           pendingReason = await reasonOf(project.tracker, issue);
         }
         const graph = run === undefined ? undefined : await project.store.loadGraph(run.key);
-        cards.push({
+        const auto = autoId !== undefined && issue.labelIds.includes(autoId);
+        if (issue.parentId !== null) parentIds.add(issue.parentId);
+        const card: LoopCard = {
           key: issue.key,
           title: issue.title,
           type: issue.typeId === null ? null : (setup.types.get(issue.typeId) ?? null),
@@ -480,11 +554,24 @@ export class LoopApiHandler {
             run !== undefined && !finished(run) && column.stateType === "started"
               ? { name: run.phase, since: run.updatedAt }
               : null,
-          ...(graph === undefined ? {} : { graph: graphSummaryOf(graph) }),
-        });
+          ...(graph === undefined ? {} : { graph: graphSummaryOf(graph, SUMMARY_ROLES) }),
+          actions: actionsOf(column.stateType, auto, role, pending),
+          chat: chatOf(column.stateType, role, auto),
+          statusSince: issue.statusSince ?? null,
+        };
+        cards.push(card);
+        if (column.stateType === "backlog" || column.stateType === "unstarted")
+          candidates.push({ card, issue, stateType: column.stateType });
       }
-      columns.push({ id: column.id, name: column.name, stateType: column.stateType, cards });
+      columns.push({
+        id: column.id,
+        name: column.name,
+        stateType: column.stateType,
+        role: startedColumnRole(setup.columns, column.id),
+        cards,
+      });
     }
+    await this.#fillEligibility(project, setup, candidates, parentIds);
     return {
       project: project.projectKey,
       columns,
@@ -493,9 +580,131 @@ export class LoopApiHandler {
     };
   }
 
+  /** 「能不能交给 Loop」 for the Backlog and Todo cards: the structure check, then cached, budgeted deep checks. */
+  async #fillEligibility(
+    project: ProjectApi,
+    setup: Setup,
+    candidates: EligibilityCandidate[],
+    parentIds: ReadonlySet<number>,
+  ): Promise<void> {
+    const options: NonNullable<ProjectApi["eligibility"]> =
+      project.eligibility ?? DEFAULT_ELIGIBILITY;
+    const typeId = (name: string | undefined): number[] => {
+      if (name === undefined) return [];
+      const id = [...setup.types].find(([, n]) => n.toLowerCase() === name.toLowerCase())?.[0];
+      return id === undefined ? [] : [id];
+    };
+    const featureTypeId = typeId(options.featureType)[0] ?? -1;
+    const bugTypeId = typeId(options.bugType)[0] ?? -1;
+    const researchIds = typeId(options.researchType);
+    const designIds = typeId(options.designType);
+    const allowedTypeIds = [featureTypeId, bugTypeId, ...researchIds, ...designIds].filter(
+      (id) => id >= 0,
+    );
+    const fullFlowId = setup.labelIds.get(
+      (project.labels.fullProcess ?? DEFAULT_FULL_FLOW_LABEL).toLowerCase(),
+    );
+    const rest = { readRoots: [], maxFollowups: 0, backlogColumn: 0, folderId: 0 };
+    const config: DeepConfig = {
+      maxCriteria: options.maxCriteria,
+      featureTypeId,
+      bugTypeId,
+      ...(researchIds[0] === undefined ? {} : { research: { typeId: researchIds[0], ...rest } }),
+      ...(designIds[0] === undefined ? {} : { design: { typeId: designIds[0], ...rest } }),
+      fullFlowLabelId: fullFlowId ?? null,
+      closedColumnIds: setup.columns
+        .filter((c) => c.stateType === "completed" || c.stateType === "canceled")
+        .map((c) => c.id),
+    };
+    const kept = this.#eligibility.get(project.projectKey) ?? new Map<string, EligibilityEntry>();
+    const next = new Map<string, EligibilityEntry>();
+    const generation = this.#eligibilityGeneration.get(project.projectKey) ?? 0;
+    const now = this.#api.now().getTime();
+    const pending: EligibilityCandidate[] = [];
+    for (const candidate of candidates) {
+      const { card, issue } = candidate;
+      const structural = structuralEligibility(
+        {
+          id: issue.id,
+          typeId: issue.typeId,
+          subtaskCount: issue.subtaskCount,
+          typeName: issue.typeId === null ? null : (setup.types.get(issue.typeId) ?? null),
+        },
+        { allowedTypeIds, parentIds },
+      );
+      if (structural !== undefined) {
+        card.eligibility = structural;
+        continue;
+      }
+      const entry = kept.get(issue.key);
+      const fullFlow = isFullFlowCard(issue, config);
+      const updatedAt = issue.updatedAt ?? null;
+      const fresh =
+        entry !== undefined &&
+        entry.updatedAt !== null &&
+        entry.updatedAt === updatedAt &&
+        entry.fullFlow === fullFlow &&
+        now - entry.checkedAt < ELIGIBILITY_TTL_MS;
+      if (fresh) {
+        card.eligibility = entry.value;
+        next.set(issue.key, entry);
+      } else pending.push(candidate);
+    }
+    // Todo first: those are the cards the loop is about to take.
+    pending.sort(
+      (a, b) => Number(b.stateType === "unstarted") - Number(a.stateType === "unstarted"),
+    );
+    const run = pending.slice(0, ELIGIBILITY_BUDGET);
+    // A card that cannot be checked now keeps its earlier answer while the card is unchanged, else says unknown.
+    const keepPrior = ({ card, issue }: EligibilityCandidate) => {
+      const prior = kept.get(issue.key);
+      if (prior !== undefined && prior.updatedAt !== null && prior.updatedAt === issue.updatedAt) {
+        card.eligibility = prior.value;
+        next.set(issue.key, prior);
+      } else card.eligibility = UNKNOWN_ELIGIBILITY;
+    };
+    for (const over of pending.slice(ELIGIBILITY_BUDGET)) keepPrior(over);
+    let at = 0;
+    const worker = async () => {
+      while (at < run.length) {
+        const candidate = run[at++] as EligibilityCandidate;
+        const { card, issue } = candidate;
+        try {
+          const full = await project.tracker.get(issue.number);
+          const value = await deepEligibility(full, config, project.tracker);
+          card.eligibility = value;
+          // An unknown result (no document access, a missing count) is not remembered.
+          if (!value.codes.includes("unknown"))
+            next.set(issue.key, {
+              updatedAt: issue.updatedAt ?? null,
+              checkedAt: this.#api.now().getTime(),
+              fullFlow: isFullFlowCard(full, config),
+              value,
+            });
+        } catch (error) {
+          this.#api.log(
+            `eligibility check failed for ${project.projectKey} ${issue.key}: ${error instanceof Error ? error.name : typeof error}`,
+          );
+          keepPrior(candidate);
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(ELIGIBILITY_CONCURRENCY, run.length) }, worker),
+    );
+    // Only cards still on the board are kept, so the cache cannot outgrow it.
+    // A write call that ran meanwhile cleared entries; what this read found may predate it.
+    if ((this.#eligibilityGeneration.get(project.projectKey) ?? 0) === generation)
+      this.#eligibility.set(project.projectKey, next);
+  }
+
   // ---- ticket/get ----
 
-  async #ticket(project: ProjectApi, key: string): Promise<LoopTicketDetail> {
+  async #ticket(
+    project: ProjectApi,
+    key: string,
+    roles?: readonly string[],
+  ): Promise<LoopTicketDetail> {
     const match = /^(.+)-(\d+)$/.exec(key);
     const prefix = prefixOf(project.projectKey);
     if (match === null || match[1]?.toLowerCase() !== prefix.toLowerCase())
@@ -533,7 +742,7 @@ export class LoopApiHandler {
       ...(attention === undefined ? {} : { attention }),
       acceptance: acceptanceOf(issue.description),
       links: linksOf(issue.development, issue.description),
-      ...(graph === undefined ? {} : { graph: graphOf(graph) }),
+      ...(graph === undefined ? {} : { graph: graphOf(graph, roles) }),
     };
   }
 
@@ -581,7 +790,7 @@ export class LoopApiHandler {
 
   // ---- runs ----
 
-  async #run(project: ProjectApi, key: string): Promise<LoopRunDetail> {
+  async #run(project: ProjectApi, key: string, roles?: readonly string[]): Promise<LoopRunDetail> {
     const run = await project.store.load(key);
     if (run === undefined) throw invalid("unknown_run");
     const db = sqlite(project.store);
@@ -600,7 +809,7 @@ export class LoopApiHandler {
       prUrl: run.kind === "dev" ? run.dev.prUrl : null,
       events,
       heartbeat: beat === undefined ? null : { at: beat.at, detail: beat.detail },
-      ...(graph === undefined ? {} : { graph: graphOf(graph) }),
+      ...(graph === undefined ? {} : { graph: graphOf(graph, roles) }),
     };
   }
 
@@ -661,7 +870,8 @@ export class LoopApiHandler {
         id: `${id}:notice:${n.id}`,
         project: id,
         kind,
-        key: n.runKey,
+        // A supervisor Notice is about the Project: its `run_key` is the project key, not a work item.
+        key: kind === "supervisor" || (kind === "operator" && n.runKey === id) ? null : n.runKey,
         session:
           session !== null && n.sessionId !== null ? { kind: session, id: n.sessionId } : null,
         text: n.text,
@@ -785,8 +995,11 @@ export class LoopApiHandler {
       });
       let phase: string = run.phase;
       if (run.phase === "blocked") {
-        phase = "graph_plan";
-        tx.save({ ...run, phase: "graph_plan", blockedReason: null, resumeFrom: null });
+        // Only dev runs have a graph_plan phase; research and design runs resume at the node's phase.
+        const resumed =
+          run.kind === "dev" ? "graph_plan" : node.role === "qa" ? "research_qa" : "research";
+        phase = resumed;
+        tx.save({ ...run, phase: resumed, blockedReason: null, resumeFrom: null });
       }
       tx.action(key, `graph_${action}`, {
         nodeId,
@@ -794,7 +1007,7 @@ export class LoopApiHandler {
         actorKind,
         ...(fields.length > 0 ? { fields } : {}),
       });
-      return { key, nodeId, action, phase, graph: graphOf(saved) };
+      return { key, nodeId, action, phase, graph: graphOf(saved, p.data.roles) };
     });
     this.#boards.delete(project.projectKey);
     return result;
@@ -814,6 +1027,7 @@ export class LoopApiHandler {
     }
     const { verb, keys, reason, confirmed, actor, actorKind } = p.data;
     const project = this.#project(p.data.project);
+    if (verb === "approve" && actorKind !== "desktop") throw invalid("desktop_only");
     if (verb === "approve" && !confirmed) throw invalid("unconfirmed");
     // One write call at a time per Project: two clients approving the same card must not both write.
     const before = this.#writing.get(project.projectKey) ?? Promise.resolve();
@@ -823,7 +1037,16 @@ export class LoopApiHandler {
       run.catch(() => {}),
     );
     this.#boards.delete(project.projectKey);
-    return { results: await run };
+    const results = await run;
+    // The writes may have changed what the cards say: check them again on the next read.
+    const kept = this.#eligibility.get(project.projectKey);
+    for (const key of keys) kept?.delete(key);
+    this.#eligibilityGeneration.set(
+      project.projectKey,
+      (this.#eligibilityGeneration.get(project.projectKey) ?? 0) + 1,
+    );
+    this.#boards.delete(project.projectKey);
+    return { results };
   }
 
   async #actAll(
@@ -1033,7 +1256,11 @@ export class LoopApiHandler {
           steps.push({
             id: `node:${node.id}`,
             label: node.title,
-            role: "dev",
+            role: node.role === "design" ? "research" : node.role, // the timeline has no design role
+            nodeRole: node.role,
+            ...(node.verdict !== null ? { verdict: node.verdict } : {}),
+            ...(node.verdictRef !== null ? { verdictRef: node.verdictRef } : {}),
+            ...(node.artifacts.length > 0 ? { artifacts: node.artifacts } : {}),
             status: node.status,
             sessionId: node.sessionId,
             startedAt: node.startedAt,
@@ -1080,7 +1307,7 @@ export class LoopApiHandler {
         id: `run:${run.key}`,
         key: run.key,
         title: run.title,
-        kind: run.kind,
+        kind: run.kind === "design" ? "research" : run.kind,
         phase: run.phase,
         state: runState(run),
         round: run.round,
@@ -1088,7 +1315,7 @@ export class LoopApiHandler {
         updatedAt: run.updatedAt,
         prUrl: prUrlOf(run),
         blockedReason: run.blockedReason,
-        graph: graph === undefined ? null : graphSummaryOf(graph),
+        graph: graph === undefined ? null : graphSummaryOf(graph, SUMMARY_ROLES),
         steps,
       });
     }
@@ -1147,7 +1374,11 @@ export class LoopApiHandler {
         workers: p.workers,
         working: (await p.store.unfinished())
           .filter((r) => r.phase !== "blocked" && r.phase !== "done")
-          .map((r) => ({ key: r.key, kind: r.kind, phase: r.phase })),
+          .map((r) => ({
+            key: r.key,
+            kind: r.kind === "design" ? "research" : r.kind,
+            phase: r.phase,
+          })),
       })),
     );
     return {
@@ -1184,6 +1415,8 @@ const NOTICE_KINDS: LoopNoticeKind[] = [
 ];
 const kindOf = (kind: string): LoopNoticeKind | null =>
   (NOTICE_KINDS as string[]).includes(kind) ? (kind as LoopNoticeKind) : null;
+// `operator` (and `graph_planner`) sessions are not linked here yet: how the desktop shows operator Notices is
+// decided by CYC-554, so their Notices carry `session: null` for now.
 const SESSION_KINDS = [
   "dev",
   "qa",

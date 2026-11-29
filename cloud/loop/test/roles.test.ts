@@ -86,6 +86,7 @@ test("the shipped instructions hold no answer format: those stay in code with wh
       "<triage>",
       "<summary>",
       "<split>",
+      "<diagnosis>",
       "```json",
       "What I checked",
     ])
@@ -98,13 +99,14 @@ test("the shipped instructions hold no answer format: those stay in code with wh
 });
 
 test("agents resolve as before Role Profiles: loop.json's dev, qa and review fields cover the same roles", () => {
-  // Before: devAgent for dev, graph planner, research, triage and shaping; qaAgent for the three QA roles;
+  // Before: devAgent for dev, graph planner, research, triage and shaping; qaAgent for the three QA roles and the
+  // operator (CYC-486);
   // reviewAgent for the review; each "claude" when not written, and model and effort only from loop.json.
   const before = (
     o: Record<string, string | undefined>,
     role: SessionRole,
   ): { agent: string; model?: string; effort?: string } => {
-    const group = ["qa", "research_qa", "shape_qa"].includes(role)
+    const group = ["qa", "research_qa", "shape_qa", "operator"].includes(role)
       ? "qa"
       : role === "review"
         ? "review"

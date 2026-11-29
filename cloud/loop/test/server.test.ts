@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +15,7 @@ import {
   type LoopTicketChat,
   LoopTicketDetailSchema,
   LoopTicketsActResultSchema,
-} from "@cycle/protocol";
+} from "@cycle/protocol/loop";
 import { type ApiTracker, sessionOfId } from "../src/api.ts";
 import { loadConfig } from "../src/config.ts";
 import { SqliteStore } from "../src/db/store.ts";
@@ -23,6 +23,7 @@ import { toIssue } from "../src/plan-mcp.ts";
 import { listen } from "../src/server.ts";
 import { type RunRecord, RunRecordSchema } from "../src/store.ts";
 import type { Issue, IssueComment } from "../src/types.ts";
+import { readyDescription } from "./helpers.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "loop-api-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -375,6 +376,23 @@ describe("loop/notices/list", () => {
     expect(after.some((n) => n.key === "CYC-21")).toBe(false);
   });
 
+  test("a supervisor Notice is about the Project: it names no work item", async () => {
+    // `assemble.ts` and the updater write it with the project key as the run key.
+    store.notice(
+      "CYC",
+      "supervisor",
+      "守护者有新版本，需要你重启它。",
+      "supervisor:new-version:CYC:abc",
+    );
+    const { notices } = LoopNoticesListResultSchema.parse(
+      (await call("loop/notices/list", { project: "CYC" })).result,
+    );
+    expect(notices.find((n) => n.kind === "supervisor")).toMatchObject({
+      key: null,
+      session: null,
+    });
+  });
+
   test("a stuck intent is a Notice", async () => {
     store.intent("CYC-30", "move", {}, "stuck-1");
     const intent = store.pendingIntents().find((i) => i.dedupe === "stuck-1");
@@ -573,6 +591,18 @@ describe("loop/tickets/act", () => {
     expect(unconfirmed.error?.data?.reason).toBe("unconfirmed");
     expect(tracker.writes).toEqual([]);
     expect(store.actions().length).toBe(before);
+  });
+
+  test("an operator cannot approve: refused, nothing is written", async () => {
+    tracker.seed(61, 1, [72]);
+    tracker.writes.length = 0;
+    const before = store.actions().length;
+    const reply = await act({ keys: ["CYC-61"], actorKind: "operator", actor: "ops" });
+    expect(reply.error).toMatchObject({ code: -32602, data: { reason: "desktop_only" } });
+    expect(tracker.writes).toEqual([]);
+    expect(store.actions().length).toBe(before);
+    const ok = await act({ keys: ["CYC-61"] });
+    expect(ok.error).toBeUndefined();
   });
 });
 
@@ -865,5 +895,244 @@ describe("the socket", () => {
     expect(closed).toBe(true);
     const padded = await call("loop/status", { pad: "x".repeat(900_000) });
     expect(padded.result).toBeDefined();
+  });
+});
+
+describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () => {
+  class CountingTracker extends FakeTracker {
+    gets: number[] = [];
+    failGet = new Set<number>();
+    override columns = [
+      { id: 1, name: "Backlog", stateType: "backlog", position: 0 },
+      { id: 2, name: "Todo", stateType: "unstarted", position: 1 },
+      { id: 3, name: "Doing", stateType: "started", position: 2 },
+      { id: 5, name: "Review", stateType: "started", position: 3 },
+      { id: 6, name: "Blocked", stateType: "started", position: 4 },
+      { id: 7, name: "Extra", stateType: "started", position: 5 },
+      { id: 4, name: "Done", stateType: "completed", position: 8 },
+    ];
+    override async get(number: number): Promise<Issue> {
+      this.gets.push(number);
+      if (this.failGet.has(number)) throw new Error("boom with secret text");
+      return super.get(number);
+    }
+    docReads = 0;
+    async listIssueDocuments() {
+      this.docReads++;
+      return [];
+    }
+    async getDocumentContent() {
+      return "";
+    }
+    ready(n: number, column: number, labelIds: number[] = []) {
+      this.seed(n, column, labelIds);
+      Object.assign(this.issues.get(n) ?? {}, {
+        description: readyDescription,
+        subtaskCount: 0,
+        links: [],
+        updatedAt: "2026-11-26T09:00:00.000Z",
+        statusSince: "2026-11-25T09:00:00.000Z",
+      });
+    }
+    touch(n: number, updatedAt: string) {
+      Object.assign(this.issues.get(n) ?? {}, { updatedAt });
+    }
+  }
+  const t = new CountingTracker();
+  let sock: string;
+  let srv: Awaited<ReturnType<typeof listen>>;
+  const ask = (method: string, params?: unknown): Promise<Reply> =>
+    new Promise((resolve, reject) => {
+      const socket = connect(sock);
+      let text = "";
+      const timer = setTimeout(() => reject(new Error("no reply")), 3000);
+      socket.on("data", (data) => {
+        text += data.toString();
+        if (text.includes("\n")) {
+          clearTimeout(timer);
+          socket.end();
+          resolve(JSON.parse(text) as Reply);
+        }
+      });
+      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })}\n`);
+    });
+  const board = async (advance = 16_000) => {
+    clock += advance; // past the board cache
+    return LoopBoardSchema.parse((await ask("loop/board/get", { project: "CYC" })).result);
+  };
+  const cardOf = (b: Awaited<ReturnType<typeof board>>, key: string) =>
+    b.columns.flatMap((c) => c.cards).find((c) => c.key === key);
+
+  beforeAll(async () => {
+    const sub = join(dir, "cards");
+    mkdirSync(sub);
+    const configPath = join(sub, "loop.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        projects: [
+          {
+            name: "Cycle",
+            projectKey: "CYC",
+            repo: { url: "https://github.com/clawdot/cycle.git", forge: "github" },
+            token: "ghp_X",
+          },
+        ],
+      }),
+    );
+    chmodSync(configPath, 0o600);
+    sock = join(sub, "loop.sock");
+    srv = await listen(await loadConfig(configPath), sock, () => undefined, {
+      version: "9.9.9",
+      startedAt: new Date("2026-11-26T07:00:00.000Z"),
+      now,
+      log: () => undefined,
+      projects: [
+        {
+          projectKey: "CYC",
+          tracker: t,
+          store: SqliteStore.open(sub, now),
+          labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+          workers: 1,
+        },
+      ],
+    });
+    t.ready(10, 1);
+    t.ready(11, 2, [11]);
+    t.seed(12, 1, []); // no description
+    Object.assign(t.issues.get(12) ?? {}, {
+      subtaskCount: 0,
+      links: [],
+      updatedAt: "2026-11-26T09:00:00.000Z",
+    });
+    t.ready(13, 3, [11]);
+    t.ready(14, 4);
+    t.ready(15, 5);
+    t.ready(16, 6);
+  });
+  afterAll(() => srv.close());
+
+  test("columns carry role by started order; cards carry actions, chat and statusSince like ticket/get", async () => {
+    const b = await board();
+    expect(t.gets.sort()).toEqual([10, 11, 12]);
+    expect(b.columns.map((c) => c.role)).toEqual([
+      null,
+      null,
+      "progress",
+      "review",
+      "blocked",
+      null,
+      null,
+    ]);
+    for (const card of b.columns.flatMap((c) => c.cards)) {
+      const d = LoopTicketDetailSchema.parse(
+        (await ask("loop/ticket/get", { project: "CYC", key: card.key })).result,
+      );
+      expect([card.key, card.actions, card.chat]).toEqual([card.key, d.actions, d.chat]);
+    }
+    expect(cardOf(b, "CYC-10")?.statusSince).toBe("2026-11-25T09:00:00.000Z");
+    expect(cardOf(b, "CYC-12")?.statusSince).toBeNull();
+  });
+
+  test("eligibility on Backlog and Todo only; started and closed columns cost no get", async () => {
+    t.gets = [];
+    const b = await board();
+    expect(cardOf(b, "CYC-10")?.eligibility).toEqual({ ok: true, codes: [], summary: null });
+    expect(cardOf(b, "CYC-11")?.eligibility?.ok).toBe(true);
+    expect(cardOf(b, "CYC-12")?.eligibility?.codes).toContain("missing_description");
+    for (const k of ["CYC-13", "CYC-14", "CYC-15", "CYC-16"])
+      expect(cardOf(b, k)?.eligibility).toBeUndefined();
+    // (10-12 were checked by the read before; started and closed cards never are.)
+    expect(t.gets.filter((n) => n >= 13)).toEqual([]);
+  });
+
+  test("cached by updatedAt: a second read does not get again; a changed updatedAt does", async () => {
+    await board(61_000); // every entry is old: this read checks them again and starts the clock
+    t.gets = [];
+    await board();
+    expect(t.gets).toEqual([]);
+    t.touch(10, "2026-11-26T09:30:00.000Z");
+    await board();
+    expect(t.gets).toEqual([10]);
+  });
+
+  test("a failing get is unknown, not cached, retried next read, and does not fail the board", async () => {
+    t.ready(20, 2);
+    t.failGet.add(20);
+    const b = await board();
+    const e = cardOf(b, "CYC-20")?.eligibility;
+    expect(e).toEqual({ ok: false, codes: ["unknown"], summary: "暂未能检查，稍后刷新重试" });
+    expect(JSON.stringify(b)).not.toContain("secret text");
+    t.failGet.clear();
+    t.gets = [];
+    const again = await board();
+    expect(cardOf(again, "CYC-20")?.eligibility?.ok).toBe(true);
+    expect(t.gets).toContain(20);
+  });
+
+  test("a type the loop does not take, and an Epic parent, are decided without a get", async () => {
+    t.ready(30, 1);
+    Object.assign(t.issues.get(30) ?? {}, { typeId: 99 });
+    t.ready(31, 1);
+    t.seed(32, 1, [], "child", "epic");
+    Object.assign(t.issues.get(32) ?? {}, {
+      parentId: 131,
+      parent: { id: 131, identifier: "CYC-31", title: "p" },
+    });
+    t.gets = [];
+    const b = await board();
+    expect(cardOf(b, "CYC-30")?.eligibility?.codes).toEqual(["unsupported_type"]);
+    expect(cardOf(b, "CYC-31")?.eligibility?.codes).toEqual(["has_subtasks"]);
+    expect(t.gets).not.toContain(30);
+    expect(t.gets).not.toContain(31);
+  });
+
+  test("a blocker moving, with the card's updatedAt unchanged, is seen once the entry expires", async () => {
+    t.ready(40, 2);
+    Object.assign(t.issues.get(40) ?? {}, {
+      links: [{ kind: "blocks", direction: "inward", columnId: 3 }],
+    });
+    expect(cardOf(await board(), "CYC-40")?.eligibility?.codes).toEqual(["blocked_by_issue"]);
+    Object.assign(t.issues.get(40) ?? {}, {
+      links: [{ kind: "blocks", direction: "inward", columnId: 4 }],
+    });
+    expect(cardOf(await board(), "CYC-40")?.eligibility?.codes).toEqual(["blocked_by_issue"]);
+    expect(cardOf(await board(45_000), "CYC-40")?.eligibility).toEqual({
+      ok: true,
+      codes: [],
+      summary: null,
+    });
+  });
+
+  test("a 大档 card is checked again after 60 s", async () => {
+    t.labels.push({ id: 77, name: "完整流程" });
+    t.ready(50, 2, [77]);
+    t.gets = [];
+    const b = await board();
+    expect(cardOf(b, "CYC-50")?.eligibility?.codes).toContain("full_flow_docs");
+    expect(t.docReads).toBe(1);
+    await board();
+    expect(t.docReads).toBe(1);
+    await board(61_000);
+    expect(t.docReads).toBe(2);
+  });
+
+  test("an over-budget or failing card keeps its earlier answer while unchanged", async () => {
+    t.ready(60, 2);
+    expect(cardOf(await board(), "CYC-60")?.eligibility?.ok).toBe(true);
+    t.failGet.add(60);
+    expect(cardOf(await board(61_000), "CYC-60")?.eligibility?.ok).toBe(true);
+    t.failGet.clear();
+  });
+
+  test("past the budget, the rest are unknown", async () => {
+    for (let n = 100; n < 150; n++) t.ready(n, 1);
+    t.gets = [];
+    const b = await board();
+    const unknown = b.columns
+      .flatMap((c) => c.cards)
+      .filter((c) => c.eligibility?.codes.includes("unknown"));
+    expect(t.gets.length).toBeLessThanOrEqual(40);
+    expect(unknown.length).toBeGreaterThan(0);
   });
 });

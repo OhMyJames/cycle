@@ -133,7 +133,8 @@ Basis: 2026-11-28 与用户的架构讨论(本会话)：用户提出多台机器
 - `Config` 多了 `roles`(每个角色的 Profile);`devAgent`/`qaAgent`/`reviewAgent` 从带默认值 `claude` 改为可选，只表示"loop.json 写了"。默认的 agent 改为取各 Profile 的 `agent.harness`(目前都是 `claude`,行为不变)。
 - reviewer 的 prompt 有几处改动：开头一句里的 PR 链接和工单号拆成单独一行，放在指令之后;"先查证再判断"一句移到任务输入之前，其中"the diff above"改为"the diff",原句后半的"choose exactly ONE of the three decisions"留在代码里，成为结论格式的开头。其余文字不变。其余角色迁移时同样处理：开头带工单号的身份句改为不带工单号的一句(在 Profile 里)加一行"Your work item: …"(在代码里);QA 里两处"above"(diff、base)改为不指位置。开发的四种首回合(新开、接替、Task Node、Task Node 接替)原来各自写一遍"在当前 worktree 工作、先读 AGENTS.md、commit 不 push",现在统一为 `dev.md` 的同一段：接替时也多了"包括它指向的笔记"一句,Task Node 的"交付等所有节点和整单 QA 通过后"保留为单独一条。
 - loop.json 指定的 agent 和 Profile 的不同时，不再使用 Profile 里的 `model`/`effort`(它们是另一个 agent 的模型)。
-- 多 Executor、调度、环境分工、其余角色迁移都未实现、未验证。
+- 多 Executor、调度、环境分工都未实现、未验证。
+- 合并 main 时加了 CYC-486 的 `operator` 角色(`operator.md`,结论格式 `diagnosis`,沿用 loop.json 的 `qa*` 字段)。同一批合进来的 CYC-545 设计工单的 `designBrief` 和执行图里调研节点的 `nodeResearchBrief` 还把常驻指令写在代码里，没有迁成 Role Profile;设计会话以 `research` 角色运行，所以也会加载 `cycle-research` 插件。评审改成了共用的 `flows/review/index.ts`(也评审人开的 PR):评审员指令照样来自 `reviewer.md`,其中"和工单的意思一致"改为"和它要做的事(工单，或 PR 自己的说明)一致"。
 
 ## Related
 

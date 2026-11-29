@@ -33,7 +33,7 @@ import {
   LoopTicketDetailSchema,
   LoopTicketsActResultSchema,
   LoopTimelineListResultSchema,
-} from "@cycle/protocol";
+} from "@cycle/protocol/loop";
 import type {
   LoopActFailure,
   LoopAction,
@@ -374,6 +374,7 @@ export const answerBoard = async (
               id: c.id,
               name: c.name,
               stateType: c.stateType,
+              ...(c.role !== undefined ? { role: c.role } : {}),
               more: false,
               tickets: c.cards.map((card) => ({
                 identifier: card.key,
@@ -387,6 +388,10 @@ export const answerBoard = async (
                 ...(card.pendingReason !== null ? { pending: { reason: card.pendingReason } } : {}),
                 ...(card.phase !== null ? { phase: card.phase } : {}),
                 ...(card.graph !== undefined ? { graph: card.graph } : {}),
+                ...(card.actions !== undefined ? { actions: card.actions } : {}),
+                ...(card.chat !== undefined ? { chat: card.chat } : {}),
+                ...(card.statusSince !== undefined ? { statusSince: card.statusSince } : {}),
+                ...(card.eligibility !== undefined ? { eligibility: card.eligibility } : {}),
               })),
             })),
           }
@@ -425,6 +430,9 @@ export const answerNotices = async (
   });
   return { kind: "ok", notices };
 };
+
+/** Where the button was pressed; anything but `card` is the drawer, so an older page still works. */
+const surfaceOf = (surface: unknown): "card" | "drawer" => (surface === "card" ? "card" : "drawer");
 
 const failureOf = (reason: string | undefined): LoopActFailure =>
   reason === "forbidden" || reason === "conflict" || reason === "offline" ? reason : "refused";
@@ -509,7 +517,11 @@ const readTicket = async (
   projectKey: string,
   key: string,
 ): Promise<LoopTicketAnswer> => {
-  const called = await callLoop(loop.socket, LOOP_TICKET_GET, { project: projectKey, key });
+  const called = await callLoop(loop.socket, LOOP_TICKET_GET, {
+    project: projectKey,
+    key,
+    roles: GRAPH_ROLES,
+  });
   if (called.kind === "no_server") return { kind: "no_server" };
   const parsed = called.kind === "ok" ? LoopTicketDetailSchema.safeParse(called.result) : undefined;
   if (!parsed?.success) return { kind: "unreachable" };
@@ -547,6 +559,9 @@ export const answerTicket = async (
   return answer;
 };
 
+/** Node roles this client can show; a server leaves out the ones not listed. */
+const GRAPH_ROLES = ["dev", "qa", "research", "design"];
+
 /** One ticket's run detail (`loop/run/get`): phase, round, heartbeat, sessions and recent events. */
 export const answerRun = async (
   loop: LoopOptions | undefined,
@@ -556,7 +571,11 @@ export const answerRun = async (
   if (!loop) return { kind: "no_server" };
   const key = identifierOf(projectKey, identifier);
   if (key === undefined) return { kind: "unreachable" };
-  const called = await callLoop(loop.socket, LOOP_RUN_GET, { project: projectKey, key });
+  const called = await callLoop(loop.socket, LOOP_RUN_GET, {
+    project: projectKey,
+    key,
+    roles: GRAPH_ROLES,
+  });
   if (called.kind === "no_server") return { kind: "no_server" };
   if (called.kind === "error")
     return called.reason === "unknown_run" ? { kind: "none" } : { kind: "unreachable" };
@@ -651,6 +670,7 @@ export const actOnTicket = async (
   confirmed: unknown,
   track: Track,
   reason?: unknown,
+  surface?: unknown,
 ): Promise<LoopActResult> => {
   if (
     action !== "approve" &&
@@ -662,6 +682,7 @@ export const actOnTicket = async (
   const done = (result: LoopActResult): LoopActResult => {
     track("loop_ticket_acted", {
       action: action as LoopAction,
+      surface: surfaceOf(surface),
       result:
         result.kind === "ok"
           ? "ok"
@@ -774,6 +795,7 @@ export const actOnGraph = async (
     nodeId,
     action,
     ...(parsedEdits ?? {}),
+    roles: GRAPH_ROLES,
     actor: actorOf(loop),
     actorKind: "desktop",
   });
@@ -837,12 +859,18 @@ export const startTicketChat = async (
   identifier: unknown,
   track: Track,
   preferredAgent?: unknown,
+  surface?: unknown,
 ): Promise<LoopChatResult> => {
   const chosen = typeof preferredAgent === "string" ? preferredAgent.trim() : "";
   const picked = chosen !== "";
   let agent = chosen;
   const done = (reason: LoopChatFailure | "started", result?: LoopChatResult): LoopChatResult => {
-    track("loop_ticket_chat", { result: reason, agent: agentOf(agent), picked });
+    track("loop_ticket_chat", {
+      result: reason,
+      agent: agentOf(agent),
+      picked,
+      surface: surfaceOf(surface),
+    });
     return result ?? { kind: "failed", reason: reason as LoopChatFailure };
   };
   const key = identifierOf(projectKey, identifier);

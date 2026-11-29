@@ -9,8 +9,8 @@ import type { LoopBoardColumn, LoopProjectInfo, LoopRunsAnswer } from "../api.ts
 import { useI18n } from "./i18n.tsx";
 import { ChevronRightIcon, RefreshIcon } from "./icons.tsx";
 import { Board } from "./loop-board.tsx";
+import { LoopConsole } from "./loop-console.tsx";
 import { type LoopProjectTab, type LoopView, up, viewProject } from "./loop-nav.ts";
-import { Notices, noticeUrgency, type RetryIntents } from "./loop-notices.tsx";
 import { LoopTimeline } from "./loop-timeline.tsx";
 import { PageGroup, PageRows } from "./page-layout.tsx";
 import { ShellNotices, ShellTitle } from "./shell.tsx";
@@ -42,40 +42,17 @@ function Overview({
   projects,
   away,
   onOpenProject,
-  onOpenTicket,
 }: {
   projects: LoopProjectInfo[];
   away: boolean;
   onOpenProject: (projectKey: string) => void;
-  onOpenTicket: (projectKey: string, identifier: string) => void;
 }) {
   const { t } = useI18n();
   const store = useAppStore();
   const boards = useAppState((s) => s.loop.boards);
-  const noticeAnswers = useAppState((s) => s.loop.notices);
   const runs = useAppState((s) => s.loop.runs);
+  const allNotices = useAppState((s) => s.loop.notices);
   const [refreshing, setRefreshing] = useState(false);
-
-  const notices = projects
-    .flatMap((p) => {
-      const answer = noticeAnswers[p.projectKey];
-      return answer?.kind === "ok"
-        ? answer.notices.map((notice) => ({ projectKey: p.projectKey, notice }))
-        : [];
-    })
-    .sort((a, b) => noticeUrgency(a.notice) - noticeUrgency(b.notice));
-
-  const retryIntents: RetryIntents = async (projectKey, identifier) => {
-    const result = await store.retryLoopIntents(projectKey, identifier);
-    if (result.kind === "failed") return { ok: false, message: t(`loop.fail.${result.reason}`) };
-    return {
-      ok: true,
-      message:
-        result.retried > 0
-          ? t("loop.notices.retried", { count: result.retried })
-          : t("loop.notices.retryNone"),
-    };
-  };
 
   const refreshAll = async () => {
     setRefreshing(true);
@@ -94,16 +71,6 @@ function Overview({
 
   return (
     <div data-slot="loop-overview" data-kind="loop-overview">
-      <Notices
-        notices={notices}
-        onRetryIntents={retryIntents}
-        onOpen={(projectKey, notice) => {
-          store.track("loop_notice_opened", { kind: notice.kind });
-          // The session it names, when it is here; else the ticket's page, where it is joined or its story is read.
-          if (notice.session === null || !store.joinLoopSession(notice.session.id))
-            onOpenTicket(projectKey, notice.identifier);
-        }}
-      />
       <section data-slot="loop-projects" aria-label={t("loop.projects")}>
         <PageGroup
           title={t("loop.projects")}
@@ -128,6 +95,11 @@ function Overview({
                   board && board !== "loading" && board.kind === "ok"
                     ? pendingCountOf(board.columns)
                     : 0;
+                const answer = allNotices[p.projectKey];
+                const needs =
+                  (answer?.kind === "ok"
+                    ? answer.notices.filter((n) => n.kind !== "operator").length
+                    : 0) + pending;
                 return (
                   <li key={p.projectKey} data-slot="loop-project-row" data-project={p.projectKey}>
                     <button
@@ -144,6 +116,11 @@ function Overview({
                         </span>
                         <span data-slot="loop-repo">{p.repo.displayName}</span>
                       </span>
+                      {needs > 0 ? (
+                        <span data-slot="loop-project-needs" data-kind="loop-project-needs">
+                          {t("loop.project.needs", { count: needs })}
+                        </span>
+                      ) : null}
                       {board === undefined || board === "loading" ? (
                         <span data-slot="loop-repo">{away ? "" : t("loop.loading")}</span>
                       ) : board.kind === "ok" ? (
@@ -216,7 +193,9 @@ export function LoopMain({
   onOpenProject,
   onBack,
   onClose,
-  onTimelineSessionOpened,
+  activeTimelineSessionId,
+  onOpenTimelineSession,
+  onCloseTimelineSession,
   active = true,
 }: {
   view: LoopView;
@@ -231,8 +210,12 @@ export function LoopMain({
   onBack: () => void;
   /** Out of the Loop: a conversation about a ticket was started. */
   onClose: () => void;
-  /** Called when a session is opened from Timeline so the session view can offer a one-click return (CYC-534). */
-  onTimelineSessionOpened?: (projectKey: string, sessionId: string) => void;
+  /** The session currently open in the right panel beside Timeline, if any. */
+  activeTimelineSessionId?: string | undefined;
+  /** Opens a Timeline step's session in the right panel beside Timeline. */
+  onOpenTimelineSession?: (projectKey: string, locationId: string, sessionId: string) => void;
+  /** Closes the right-side session panel opened from Timeline (Escape). */
+  onCloseTimelineSession?: () => void;
   /** False while Settings or Connectors is over the window: Escape is theirs then. */
   active?: boolean;
 }) {
@@ -252,6 +235,10 @@ export function LoopMain({
   const chosen = projects.find((p) => p.projectKey === projectKey);
   const chosenKey = chosen?.projectKey;
   const isTimeline = view.at === "project" && view.tab === "timeline";
+  // The Console, or a ticket's drawer over it.
+  const isConsole =
+    (view.at === "project" && view.tab === "console") ||
+    (view.at === "ticket" && view.over === "console");
   const allKeys = projects.map((p) => p.projectKey).join("\n");
 
   const openProject = (
@@ -304,24 +291,43 @@ export function LoopMain({
     if (unknown || failed) store.takeLoopRequest(request.n);
   }, [store, request, requestedBoard, connected, projects]);
 
-  // Escape closes the ticket drawer (one level up). It does not leave Loop: picking a session or New session does.
-  // What is drawn over the page (a dialog, a menu) takes its own Escape first, and the board's batch selection before this.
+  // Escape closes the ticket drawer (one level up) or Timeline's right-side session panel. It does not leave Loop:
+  // picking a session or New session does. What is drawn over the page (a dialog, a menu) takes its own Escape first.
   const goBack = useRef(onBack);
   goBack.current = onBack;
   const viewRef = useRef(view);
   viewRef.current = view;
+  const activeTimelineSessionRef = useRef(activeTimelineSessionId);
+  activeTimelineSessionRef.current = activeTimelineSessionId;
+  const closeTimelineSessionRef = useRef(onCloseTimelineSession);
+  closeTimelineSessionRef.current = onCloseTimelineSession;
   useEffect(() => {
     if (!active) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || isComposing(event)) return;
       const target = event.target as Node | null;
-      const inMain =
+      const inLoop =
         target instanceof Element &&
-        target.closest('[data-slot="main"], [data-slot="sidebar"]') !== null;
-      if (target !== null && target !== document.body && !inMain) return;
-      // Only a ticket's drawer is closed by it; elsewhere the key is left alone.
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]') !== null)
+        target.closest(
+          '[data-slot="main"], [data-slot="sidebar"], [data-slot="loop-session-panel"]',
+        ) !== null;
+      if (target !== null && target !== document.body && !inLoop) return;
+      if (
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [role="menu"], [data-slot="select-content"], [data-slot="picker"]',
+        ) !== null
+      )
         return;
+      if (
+        viewRef.current.at === "project" &&
+        viewRef.current.tab === "timeline" &&
+        activeTimelineSessionRef.current !== undefined &&
+        closeTimelineSessionRef.current !== undefined
+      ) {
+        event.preventDefault();
+        closeTimelineSessionRef.current();
+        return;
+      }
       if (up(viewRef.current) === undefined) return;
       event.preventDefault();
       goBack.current();
@@ -342,7 +348,7 @@ export function LoopMain({
           onClick={() =>
             onView(
               view.at === "ticket"
-                ? { at: "project", projectKey: chosen.projectKey, tab: "kanban" }
+                ? { at: "project", projectKey: chosen.projectKey, tab: view.over ?? "kanban" }
                 : { at: "overview" },
             )
           }
@@ -355,7 +361,9 @@ export function LoopMain({
             ? view.identifier
             : isTimeline
               ? t("loop.tab.timeline")
-              : t("loop.tab.kanban")}
+              : isConsole
+                ? t("loop.tab.console")
+                : t("loop.tab.kanban")}
         </span>
       </nav>
     );
@@ -380,18 +388,44 @@ export function LoopMain({
         data-slot="page-body"
         data-kind="loop-body"
         // The board is a fixed frame whose columns scroll; the Timeline is a long page that scrolls as a whole.
-        data-full={chosen !== undefined && !isTimeline ? "" : undefined}
+        data-full={chosen !== undefined && !isTimeline && !isConsole ? "" : undefined}
       >
         {chosen !== undefined && isTimeline ? (
           <LoopTimeline
             key={chosen.projectKey}
             projectKey={chosen.projectKey}
+            activeSessionId={activeTimelineSessionId}
             onOpenTicket={(identifier) =>
               onView({ at: "ticket", projectKey: chosen.projectKey, identifier })
             }
             onOpenKanban={() => openProject(chosen.projectKey, "kanban", "timeline")}
-            onSessionOpened={(key, sessionId) => onTimelineSessionOpened?.(key, sessionId)}
+            onOpenSession={(key, locationId, sessionId) =>
+              onOpenTimelineSession?.(key, locationId, sessionId)
+            }
           />
+        ) : chosen !== undefined && isConsole ? (
+          <div data-slot="page-column">
+            <LoopConsole
+              key={chosen.projectKey}
+              projectKey={chosen.projectKey}
+              answer={loop.boards[chosen.projectKey]}
+              openIdentifier={
+                view.at === "ticket" && view.projectKey === chosen.projectKey
+                  ? view.identifier
+                  : undefined
+              }
+              onOpen={(identifier) =>
+                onView({
+                  at: "ticket",
+                  projectKey: chosen.projectKey,
+                  identifier,
+                  over: "console",
+                })
+              }
+              onBack={onBack}
+              onChatStarted={onClose}
+            />
+          </div>
         ) : chosen !== undefined ? (
           <Board
             projectKey={chosen.projectKey}
@@ -404,7 +438,9 @@ export function LoopMain({
             onOpen={(identifier) =>
               onView({ at: "ticket", projectKey: chosen.projectKey, identifier })
             }
-            onOpenOverview={() => onView({ at: "overview" })}
+            onOpenConsole={() =>
+              onView({ at: "project", projectKey: chosen.projectKey, tab: "console" })
+            }
             onBack={onBack}
             onChatStarted={onClose}
           />
@@ -428,10 +464,7 @@ export function LoopMain({
               <Overview
                 projects={projects}
                 away={away}
-                onOpenProject={(key) => openProject(key, "kanban", "overview")}
-                onOpenTicket={(key, identifier) =>
-                  onView({ at: "ticket", projectKey: key, identifier })
-                }
+                onOpenProject={(key) => openProject(key, "console", "overview")}
               />
             )}
           </div>

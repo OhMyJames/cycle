@@ -24,7 +24,7 @@ import { LocationsSlice } from "./locations.ts";
 import { LoopSlice } from "./loop.ts";
 import { PluginsSlice } from "./plugins.ts";
 import { ProvidersSlice } from "./providers.ts";
-import { SessionsSlice } from "./sessions.ts";
+import { SessionsSlice, type SessionTarget } from "./sessions.ts";
 import { BLANK_KEY, viewKey } from "./state.ts";
 import { TerminalsSlice } from "./terminals.ts";
 import { VaultSlice } from "./vault.ts";
@@ -40,10 +40,21 @@ const REVEAL_IN_DIFF_MS = 3_000;
 /** How long the answer to a check the person asked for stays on screen. */
 const UPDATE_CHECK_MS = 4_000;
 
-/** Which view of its Diff tab each session shows (this session's edits, or the workspace), and who to tell of a change. */
+/**
+ * Which view of its Diff tab each session shows (this session's edits, or the workspace), whether long lines of a
+ * change wrap (the window's, not a session's: it is how the person reads, not what they look at), and who to tell of a change.
+ */
 export class DiffModes {
   readonly #modes = new Map<string, "session" | "workspace">();
   readonly #listeners = new Set<() => void>();
+  #wrap = false;
+  /** Whether a change's long lines wrap. Not by default: code keeps its lines, and the change scrolls sideways. */
+  wraps = (): boolean => this.#wrap;
+  setWrap = (wrap: boolean): void => {
+    if (this.#wrap === wrap) return;
+    this.#wrap = wrap;
+    for (const listener of [...this.#listeners]) listener();
+  };
   get = (key: string): "session" | "workspace" | undefined => this.#modes.get(key);
   set = (key: string, mode: "session" | "workspace"): void => {
     if (this.#modes.get(key) === mode) return;
@@ -186,6 +197,15 @@ export class AppStore extends StoreBase {
       case "plan-usage":
         this.#locations.planUsageTold(event);
         return;
+      case "daemon-update":
+        this.set((s) => {
+          const { [event.locationId]: _gone, ...rest } = s.daemonDraining;
+          return {
+            daemonDraining:
+              event.draining === undefined ? rest : { ...rest, [event.locationId]: event.draining },
+          };
+        });
+        return;
       case "connectors":
         this.#connectors.changed(event.locationId);
         return;
@@ -314,14 +334,19 @@ export class AppStore extends StoreBase {
 
   focusSession = this.#sessions.focus;
   selectSession = this.#sessions.select;
+  openSessionView = this.#sessions.openView;
 
   /**
    * Sends what the box in view holds: the blank conversation's first message, which makes its session, or a message of
-   * the open session.
+   * the open session (or an explicitly targeted session, such as one opened in Timeline's right panel).
    */
-  send = async (options: { steer?: boolean; via?: SendVia } = {}): Promise<void> => {
-    const { blank } = this.getState();
-    if (blank !== undefined) return this.#blank.send(blank);
+  send = async (
+    options: { steer?: boolean; via?: SendVia; target?: SessionTarget } = {},
+  ): Promise<void> => {
+    if (options.target === undefined) {
+      const { blank } = this.getState();
+      if (blank !== undefined) return this.#blank.send(blank);
+    }
     return this.#sessions.send(options);
   };
 
@@ -374,13 +399,17 @@ export class AppStore extends StoreBase {
   loadLoopNotices = this.#loop.loadNotices;
   takeLoopRequest = this.#loop.takeRequest;
 
-  /** Shows the session a Notice names in place of the Loop page; false when no connected location has it. */
-  joinLoopSession = (sessionId: string): boolean => {
-    const found = Object.entries(this.getState().sessions)
+  /** Finds which location holds a non-archived session by id, or undefined when none has it. */
+  findLoopSessionLocation = (sessionId: string): string | undefined =>
+    Object.entries(this.getState().sessions)
       .flatMap(([locationId, list]) =>
         list.filter((x) => !x.archived && x.sessionId === sessionId).map(() => locationId),
       )
       .at(0);
+
+  /** Shows the session a Notice names in place of the Loop page; false when no connected location has it. */
+  joinLoopSession = (sessionId: string): boolean => {
+    const found = this.findLoopSessionLocation(sessionId);
     if (found === undefined) return false;
     this.set((s) => ({ focusRequests: s.focusRequests + 1 }));
     void this.focusSession(found, sessionId);

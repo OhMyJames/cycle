@@ -35,6 +35,9 @@ const parseOptionalInt = (value: unknown): number | null => {
   return null;
 };
 
+const optionalString = (value: unknown): string | null =>
+  typeof value === "string" && value !== "" ? value : null;
+
 /** The parent's number and title, when the reply carries them; nothing otherwise (CYC-322). */
 const parentOf = (raw: unknown, projectKey: string): Pick<Issue, "parent"> => {
   const p = asRecord(raw);
@@ -103,6 +106,8 @@ export const toIssue = (raw: unknown, projectKey: string): Issue => {
     priority,
     createdAt: String(r.createdAt ?? ""),
     columnId: Number(r.columnId ?? asRecord(r.column).id),
+    statusSince: optionalString(r.statusSince),
+    updatedAt: optionalString(r.updatedAt),
     labelIds,
     typeId,
     subtaskCount,

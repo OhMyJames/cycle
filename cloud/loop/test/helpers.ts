@@ -262,13 +262,14 @@ export type Script = {
   shape?: (TurnResult | Error)[];
   shape_qa?: (TurnResult | Error)[];
   graph_planner?: (TurnResult | Error)[];
+  operator?: (TurnResult | Error)[];
   /** Either a persistent error for every create of this role, or a per-attempt queue (null = succeed). */
   createError?: Partial<Record<SessionRole, Error | (Error | null)[]>>;
 };
 
 export class FakeSessions implements Sessions {
-  /** Set by a test: whether the daemon has an update waiting (CYC-538). Absent: a daemon that cannot say. */
-  updatePending?: () => Promise<boolean>;
+  /** Set by a test: the version the daemon has waiting, or null (CYC-538). Absent: a daemon that cannot say. */
+  updatePending?: () => Promise<string | null>;
   created: string[] = [];
   titles: { id: string; role: SessionRole; title: string }[] = [];
   inputs: { role: SessionRole; model: string | undefined; effort: string | undefined }[] = [];
@@ -293,6 +294,7 @@ export class FakeSessions implements Sessions {
     shape: (TurnResult | Error)[];
     shape_qa: (TurnResult | Error)[];
     graph_planner: (TurnResult | Error)[];
+    operator: (TurnResult | Error)[];
     createError: Partial<Record<SessionRole, Error | (Error | null)[]>>;
   };
   constructor(script: Script) {
@@ -310,6 +312,7 @@ export class FakeSessions implements Sessions {
       shape: [...(script.shape ?? [])],
       shape_qa: [...(script.shape_qa ?? [])],
       graph_planner: [...(script.graph_planner ?? [])],
+      operator: [...(script.operator ?? [])],
       createError,
     };
   }

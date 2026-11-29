@@ -18,6 +18,10 @@ export type Issue = {
   /** ISO time. */
   createdAt: string;
   columnId: number;
+  /** ISO time the issue entered its current column, or null when the tracker did not say. */
+  statusSince?: string | null;
+  /** ISO time of the last change, or null when the tracker did not say. */
+  updatedAt?: string | null;
   labelIds: number[];
   /** Issue type id in the tracker (e.g. Feature, Bug, Epic), or null if unset. */
   typeId: number | null;
@@ -192,6 +196,8 @@ export type Config = AgentOverrides & {
   maxVerifyRetries: number;
   /** A Blocked run waiting this many days gets one `blocked_stale` event; its worktree is kept. 0 turns it off (CYC-449). */
   blockedReminderDays: number;
+  /** Minutes to hold off new work items while a daemon update waits to switch, per pending version; 0 never holds (CYC-561). */
+  daemonUpdateHoldMinutes: number;
   /** Times a GitHub command is run again after a network error, before the loop waits instead (CYC-444). */
   maxNetworkRetries: number;
   /** Waits before each of those retries; the last entry is reused if there are fewer entries than retries. */
@@ -224,11 +230,28 @@ export type Config = AgentOverrides & {
     readRoots: string[];
     maxFollowups: number;
   } | null;
+  /** Design work items (CYC-545), or null when off: the same shape as `research`, with the design folder and type. */
+  design: {
+    typeId: number;
+    backlogColumn: number;
+    folderId: number;
+    readRoots: string[];
+    maxFollowups: number;
+  } | null;
   /**
    * The planning node (CYC-322), or null when the Project has not turned it on. Label, column and type ids are
    * resolved from the tracker at start; `templates` are the Feature and Bug issue templates' bodies, for the prompt.
    */
   planning: PlanningConfig | null;
+  /**
+   * Pull requests a person opened (CYC-540), or null when the Project has not turned the review of them on (the
+   * default). `maxReviewsPerPr` is how many commits of one pull request are reviewed before the loop stops.
+   */
+  prReview: { maxReviewsPerPr: number } | null;
+  /** The operator agent (CYC-486): Blocked tickets that wake it, and minutes between inspections. */
+  operator: { blockedThreshold: number; inspectIntervalMinutes: number };
+  /** `owner/name` of the repository the pull requests are on; null when it is not known. */
+  repoSlug: string | null;
 };
 
 export type PlanningConfig = {
@@ -296,6 +319,7 @@ export const defaultConfig = (
   maxQaRetries: 2,
   maxVerifyRetries: 1,
   blockedReminderDays: 7,
+  daemonUpdateHoldMinutes: 10,
   maxNetworkRetries: 3,
   networkRetryDelaysMs: [10_000, 30_000, 60_000],
   ciPollIntervalMs: 30_000,
@@ -309,7 +333,11 @@ export const defaultConfig = (
   fullFlowLabelId: null,
   docsBase: null,
   research: null,
+  design: null,
   planning: null,
+  prReview: null,
+  operator: { blockedThreshold: 3, inspectIntervalMinutes: 60 },
+  repoSlug: null,
   ...partial,
 });
 
@@ -323,7 +351,9 @@ export type SessionRole =
   | "triage"
   | "shape"
   | "shape_qa"
-  | "graph_planner";
+  | "graph_planner"
+  /** The operator agent (CYC-486): read-only, like research; it also reads the export directory under stateDir. */
+  | "operator";
 
 export type TurnResult = {
   /** `end_turn` is the only one that is a finished turn; `cancelled`, `error`, `max_tokens`, `refusal` are not. */
@@ -375,8 +405,8 @@ export interface Sessions {
   /** Cancels an in-flight turn for `sessionId` when supported (CYC-484). */
   cancel?(sessionId: string): Promise<boolean>;
   /**
-   * Whether the daemon has a new version of itself waiting to switch to once idle (docs/protocol.md §3, CYC-538). The
-   * loop then takes no new work item, so the daemon gets to idle. False for a daemon that cannot say.
+   * The version the daemon has waiting to switch to once idle (docs/protocol.md §3, CYC-538), or null when none is
+   * waiting. The loop then takes no new work item, so the daemon gets to idle. Null for a daemon that cannot say.
    */
-  updatePending?(): Promise<boolean>;
+  updatePending?(): Promise<string | null>;
 }

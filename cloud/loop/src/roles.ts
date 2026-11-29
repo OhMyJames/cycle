@@ -27,6 +27,7 @@ const HeaderSchema = z
       "triage",
       "shape",
       "task-graph",
+      "diagnosis",
     ]),
     /** `readonly`: the loop refuses any write (permission mode, command policy, worktree snapshot). */
     access: z.enum(["readonly", "write"]),
@@ -123,6 +124,8 @@ export const ROLES: Record<SessionRole, { id: string; needs: RoleNeeds; group: G
     needs: { produces: "task-graph", access: "readonly" },
     group: "dev",
   },
+  // CYC-486: woken by the supervisor; runs on loop.json's qa agent, as it did before its profile.
+  operator: { id: "operator", needs: { produces: "diagnosis", access: "readonly" }, group: "qa" },
 };
 
 export type Roles = Record<SessionRole, RoleProfile>;

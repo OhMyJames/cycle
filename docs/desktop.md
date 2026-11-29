@@ -99,7 +99,28 @@ type LocationConfig = {
 - **Switcher** 是一个菜单,列出所有 workspace,按工作位置分组(本地在前;多于一个工作位置时才显示分组标题,标题带连接状态),组内按 `updatedAt` 倒序。只有一个工作位置时,没有按工作位置分组的标题(没有可选的东西)。
 - Switcher 上有一个方块数字徽章,数**其他 workspace**(所有工作位置)里最紧急的那一类;完整的计数写进 aria-label。
 - 搜索跨所有 workspace 和工作位置,结果按 workspace 分组。
-- 版式(DESIGN.md §4.1、§4.7):顶部固定 `New`、`Search`、`Connectors`、`Loop`(点开进入跨项目 Overview)四项全局动作;分隔线之下是当前 workspace 的 switcher;当本地 workspace 的 git remote 匹配到 Loop Project(`owner/name`)时,紧接在 switcher 下展示 `Kanban` 和 `Timeline` 入口(再以细分隔线与会话列表隔开);只有中间的会话列表滚动;底部一行是账号菜单入口(含版本、更新状态和进入设置页的按钮,见下面"设置页")。
+- 版式(DESIGN.md §4.1、§4.7):顶部固定 `New`、`Search`、`Connectors`、`Loop`(点开进入跨项目 Overview)四项全局动作;分隔线之下是当前 workspace 的 switcher;当本地 workspace 的 git remote 匹配到 Loop Project(`owner/name`)时,紧接在 switcher 下按 `Console`、`Kanban`、`Timeline` 的顺序展示三个入口(进项目默认落 Console,CYC-556)(再以细分隔线与会话列表隔开);只有中间的会话列表滚动;底部一行是账号菜单入口(含版本、更新状态和进入设置页的按钮,见下面"设置页")。
+
+Loop 项目页的分工(CYC-556):
+
+- **Console**:进项目的默认入口。「需要你」(permission、blocked、stuck、intent_stuck、supervisor、review 的 Notice,之后是待批准队列,可整批批准或退回,批准先确认)、「运营 agent 的建议」(`operator` Notice)、「正在做」(在跑的工单一行一张,点开是抽屉)。
+- **Kanban**:看板,按列看工单;待批准卡片只保留标记和单张「批准」,不再有批量选择。
+- **Timeline**:Loop 的会话时间轴,观测用。
+- **Overview**:跨项目,每个项目一行汇总(运行状态、各列计数、待批准数、「要你处理 N 件」),点一行进该项目的 Console;不再列具体事项。
+- 工单抽屉盖在打开它的页上(Console 或 Kanban),关掉回到那一页;从 Timeline 打开落在 Kanban。系统通知点开工单落在 Console 并打开抽屉。
+
+Kanban 的列和 Backlog 分组(CYC-555):
+
+- **列的顺序**:按状态从左到右 started(In Progress、In Review、Blocked)→ unstarted(Todo、Paused)→ backlog → completed(Done)→ canceled(Canceled);同一状态内保持服务端顺序。Loop 在做的列因此在最左。待批准计数、工单查找和 `columnRoleOf` 仍用服务端顺序。
+- **默认收起**:completed、canceled 列,以及除第一个以外的 unstarted 列。收起的列是一条窄列,显示列名和数量,整条是按钮(`aria-expanded`),点开后变成普通列,列头有收起按钮。空列不自动收起。展开状态在切换项目时重置,不持久化。「第一个 unstarted 列是 Todo」和 `columnRoleOf` 一样是按位置的约定,不按列名判断;等看板接口给出列的角色(CYC-557)后一起换掉。筛选时收起的列仍收起,数量显示 `n/总数`。
+- **Backlog 分组**:从上到下是待批准的卡片(置顶,不进组,行为不变)→ Epic 组 → 父单在别的列的组 → 不属于任何组的卡片。
+  - Epic 组:Backlog 里被看板上任一工单当作父单的卡片是组头(不看类型名),组内是它在 Backlog 里、不待批准的子单。组间按组头优先级、组内按优先级,都是稳定排序。
+  - 父单不在 Backlog 的子单按父单归组,组头显示父单编号和标题并注明「Epic 在别的列」,点开是父单的抽屉。
+  - 组头有展开/收起按钮、编号、类型、标题、优先级和进度「完成数/总数」(数整块看板上的子单,completed 算完成,canceled 不计)。组默认收起;点标题打开 Epic 的抽屉,点箭头只展开收起。
+- **每张工单只出现一次**:Backlog 里每张工单恰好出现一次,子单不再同时作为父卡上的折叠清单和独立卡片出现(取代 CYC-503 的做法;「Subtasks」清单已删)。非 Backlog 列里的子单是普通卡片,带「↑ 父单编号」;非 Backlog 列里有子单的卡片在脚部只读地显示进度。
+- **分页和筛选**:Backlog 首屏 20 行,「Show N more」每次再加 20 行,一个组算一行。筛选时组头或任一子单匹配则显示该组:组头匹配显示全部子单,否则只显示匹配的子单;有匹配的组筛选期间显示为展开,清掉筛选后回到人设的状态。
+- **卡片**:卡头在编号后显示类型(服务端给的名字原样显示),为 null 时不显示;优先级为 null 时不显示 badge。
+- **埋点**:人点开或收起列、组时发 `loop_board_expanded`(`target`、`expanded`),筛选引起的自动展开不发,见 `docs/analytics.md`。
 
 当前 workspace 里的会话分组:**Needs you**(`requires_action`)、**Running**(`running`,以及有后台子 agent 的)、然后 Today / Yesterday / Earlier,按本地日界线分,用 `updatedAt`。每个 workspace 默认显示 20 条,"Show N more";有状态的和当前打开的永远显示。
 
@@ -302,9 +323,9 @@ Streamdown 的标记用 Tailwind 的工具类,而且用的是 shadcn 的颜色�
 - **排队**:agent 工作时同一个框继续写,Queue、Send now、Stop 和输入在同一行,框不因按钮多而变高(CYCL-75);排队的消息列在输入框上方,可以 Edit 取回;停止或出错后 daemon 退回的消息自动放回输入框(不当作错误)。
 - **会话设置**：输入框工具条显示权限模式、模型和可用的 effort。模型和 effort 是相邻的两个芯片，各开一个菜单（芯片只有文字，不带向下箭头：工具条上一眼看得出能点）（CYCL-73 之后拆开：同一弹层里的滑杆在设置生效前显示了还没生效的档位，再选回原档位时不会发出，看起来像跳回去）。effort 菜单只列该模型支持的档位（来自模型选项的 `cycle/efforts`，protocol.md §10）；模型不支持时没有 effort 芯片，`default` 不单独成行：它是 Claude Code 在不指定时用的档位，按实测写作 `medium`，菜单里显示为 “Medium (default)”，芯片同样，选它就是发 `default` 清掉覆盖；会话明确设成 medium 时另列一行 medium，才看得见、清得掉；模型不列 `medium` 时才保留一行 “Model default”（芯片 “Default effort”）。模型菜单同理：`default` 不是单独的 “Default”，而是它实际指向的型号，如 “Opus 5.5 (default)”（agent 用 `resolvedModel` 与同型号的别名行合并；会话明确固定在那个别名上时，别名行仍单独列出；说不出是哪个型号时才保留 “Default model”），各行写版本号。新会话页换到不支持当前档位的模型时，effort 一并改回 default；已有会话由 agent 改回并回报。列表短，不带过滤；打开时焦点在列表上，↑/↓、Home/End、Enter 选择，Tab 离开并关闭，Escape 关闭并把焦点还给芯片（CYCL-73）。芯片和菜单只显示会话已有的值：选择后由 daemon 的会话列表带回新值才变。还在路上的选择是下一次选择的参照：再选它不重发，选回会话现有的值会发出，所以最后一次选择就是最终生效的；请求结束而值没变（被拒绝）时，同一个选择可以再发。会话标题菜单里的 Session settings 显示全部设置。当前值来自 daemon 会话列表的 `cycle/config`。agent 自己切换模式时，daemon 更新索引并通知客户端刷新列表，已打开的控件随之更新。重连或重新打开历史会话也从列表读取当前值，回放的 `config_option_update` 提供会话的选项。旧会话没有记录的值显示 “Not set”。
 - **上下文用量（CYCL-74）**：输入框工具条右端是用量环，显示 agent 报的已用占窗口的比例（不到 1% 写 “<1%”）。它是按钮，点开是和模型、权限同一种弹层，按 Claude Code 的 `/context` 的样子直接列数字，不写说明：第一行是 “Context window” 和 “已用 / 窗口（百分比）”；下面一条按部分分段的条；再下面每个部分一行（色块、名字、token、占窗口的比例），用到的按大小排，然后是给压缩留的、剩下的，没加载进窗口的工具定义（`deferred`）不列；最后是自动压缩点、本会话费用、完成的压缩次数。各部分来自 `usage_update` 的 `_meta["cycle/context"]`（protocol.md §8），按 `id` 用 Cycle 自己的文字，不认得的用 agent 给的名字；agent 没给就只有总数和条。只列 agent 报过的。只有三种没有数字的状态写一行字：还没有用量（环是空的）、正在压缩、压缩完成后还没有新的用量（环的底圈改成虚线、弧线变淡，条变淡，不列各部分，因为它们是压缩前的）。下面是订阅账号的 “Plan usage”：每个限额一行（5-hour limit、Weekly limit，以及按模型的周限额），写用掉的比例和多久后重置（一小时内写分钟，一天内写小时分钟，再远写星期和时间），下面一条细条；快到时（70% 或 agent 说 warning）用注意色，到了（90% 或 rejected）用危险色。数据来自 daemon 记住的该 agent 账号的最新一份（protocol.md §8 “套餐用量”），所以同一工作位置的会话看到的是同一份；过了重置时间的那一行不再显示；API key 登录没有这一段。点开发 `context_details_opened`，只带是哪种状态、有没有列出各部分、有没有显示套餐用量。
-- **在新会话中继续（CYC-279）**：会话空闲，且已用超过 200K，或超过 55 分钟没有动静且已用超过 100K（缓存已过期，下一条回复要把整段对话全价再发一遍）时，输入框上方的托盘出一行提示和 “Continue in new session”。它不调用模型、不生成摘要：在同一工作位置、同一文件夹、同一个 agent 上打开新会话页（文件夹已是 worktree，所以不再另建 worktree），输入框里放好对旧会话的 @ 提及（`cycle://session/<id>`），不自动发送；发送时由 daemon 展开成对话文字的记录（protocol.md “提及(@)另一个 session”），所以新会话只带对话文字，不带工具调用和文件改动。daemon 不支持会话提及（`sessionMentions`）时不出这一行。“Dismiss hint” 在内存里记住，该会话有新动静后再出现。发 `continue_hint_shown` / `continue_hint_used`，只带原因（`context` / `idle`）。
+- **在新会话中继续（CYC-279）**：会话空闲，且已用超过 200K，或超过 55 分钟没有动静且已用超过 100K（缓存已过期，下一条回复要把整段对话全价再发一遍）时，标题栏下的会话提示栏出一行不带色相的提示和 “Continue in new session”（DESIGN.md §4.4「会话提示栏」）；会话起的后台任务还在跑时不出，等它们结束。它不调用模型、不生成摘要：在同一工作位置、同一文件夹、同一个 agent 上打开新会话页（文件夹已是 worktree，所以不再另建 worktree），输入框里放好对旧会话的 @ 提及（`cycle://session/<id>`），不自动发送；发送时由 daemon 展开成对话文字的记录（protocol.md “提及(@)另一个 session”），所以新会话只带对话文字，不带工具调用和文件改动。daemon 不支持会话提及（`sessionMentions`）时不出这一行。关闭按钮（Dismiss）在内存里记住，该会话有新动静后再出现。发 `continue_hint_shown` / `continue_hint_used`，只带原因（`context` / `idle`）。
 - **回看**:空输入框里按 ↑ 取回上一条发过的消息(从对话里读),↓ 回来;只有光标在首块、末块时才生效。
-- **命令**:消息最开头的 `/` 列出 agent 的命令(`available_commands_update`),空格之前有效;**提及**:`@` 之后列出 session 目录里的文件和文件夹(`_cycle/files/search`),文字里写 `@路径`,发送时另附 `resource_link` 块(决策笔记 `2026-11-18-mentions-are-resource-links`)。daemon 声明 `sessionMentions` 时,菜单在文件和文件夹之后另有 **Sessions** 一组:同一工作位置里标题含所输入文字的其他 session(不含当前这个和已归档的),最近的在前,最多 6 个;两组都有时各带小标题,只有文件时和以前一样不分组。文件结果到了才一起显示,行不会在指针下移动。选中的 session 在文字里写 `@标题`(去掉 Markdown 会读成格式的符号),附一个 `cycle://session/<id>` 的 `resource_link`;daemon 发给 agent 时把它换成那个 session 的简短记录(docs/protocol.md §8,决策笔记 `2026-11-22-session-mentions-expand-in-the-daemon`)。发出的消息里 `@标题` 画成带对话图标的标签(chip),悬停显示完整标题,不显示 agent 收到的记录;输入框里仍是 `@标题` 文字。旧 daemon 没有这一组。两种菜单都以整个输入框为宽,单行时输入格很窄也不受影响(窄窗口下实测 320px 宽的主区);长文件名末尾省略,目录提示最多占一行的 40%;`@` 之后文件夹里什么都没有时写 "This folder has no files or folders."(CYCL-75)。
+- **命令**:消息最开头的 `/` 列出 agent 的命令(`available_commands_update`),空格之前有效;**提及**:`@` 之后列出 session 目录里的文件和文件夹(`_cycle/files/search`),文字里写 `@路径`,发送时另附 `resource_link` 块(决策笔记 `2026-11-18-mentions-are-resource-links`)。daemon 声明 `sessionMentions` 时,菜单在文件和文件夹之后另有 **Sessions** 一组:同一工作位置里标题含所输入文字的其他 session(不含当前这个和已归档的),最近的在前,最多 6 个;两组都有时各带小标题,只有文件时和以前一样不分组。文件结果到了才一起显示,行不会在指针下移动。选中的 session 在文字里写 `@标题`(去掉 Markdown 会读成格式的符号),附一个 `cycle://session/<id>` 的 `resource_link`;daemon 发给 agent 时把它换成那个 session 的简短记录(docs/protocol.md §8,决策笔记 `2026-11-22-session-mentions-expand-in-the-daemon`)。发出的消息和输入框里的 `@标题` 画成带对话图标的标签(chip),显示上限 20 个字符、超出以 `...` 省略,悬停时 tooltip 展示完整会话名,不显示 agent 收到的记录;发出的用户消息里的会话标签点击可跳转到对应会话(会话不存在时不可点,埋点 `session_opened_from_mention`)。旧 daemon 没有这一组。两种菜单都以整个输入框为宽,单行时输入格很窄也不受影响(窄窗口下实测 320px 宽的主区);长文件名末尾省略,目录提示最多占一行的 40%;`@` 之后文件夹里什么都没有时写 "This folder has no files or folders."(CYCL-75)。
 - **测试**:界面测试在真实浏览器里对输入框真的敲字和按键(`test/browser/box.ts`);粘贴在 `web` 套件里走(`web.integration.ts` 敲 `**bold**` 并检查渲染,再粘贴一段带星号的文字,检查它按原样放入)。
 - **系统输入法验证（CYCL-110，2026-11-20）**：macOS 26.5.2、Electron 45.3.4，使用独立应用数据目录、真实 composer、系统输入源和原生键盘事件。简体拼音在 `@` 后输入 `nihao`，↓ 选择候选，第一次 Enter 确认“你好”并保留草稿，第二次 Enter 选中 `你好.md`。日文罗马字输入也观察到 Enter 结束组合并保留草稿。两种输入法的候选窗均出现在输入行下方。在组合中触发 Electron 的粘贴命令，中文确认后留下 `@你好PASTE_MARK`，日文确认后也保留了组合文字和剪贴板标记。
 - **组合期间的 ⌘V（CYCL-116）**：macOS 在 Electron 的 `before-input-event` 之前便把按键交给了输入法。桌面主进程通过 AppKit 在本应用内处理按键：当前编辑器有组合文字且按下 ⌘V 时，先让应用菜单执行快捷键。用上述系统简体拼音复测，普通和组合中的 ⌘V 均只触发一次 paste。在 `@nihao` 的候选未确认时粘贴 `PASTE_MARK`，再用 ↓ 和 Enter 确认，草稿为 `@你好PASTE_MARK`。单独验证提及时，第一次 Enter 确认“你好”，第二次选择 `你好.md`，均保留在草稿中。
@@ -385,7 +406,7 @@ Streamdown 的标记用 Tailwind 的工具类,而且用的是 shadcn 的颜色�
 
 右侧面板里可以开 session 的终端:shell 跑在 daemon 那边,在 session 的文件夹里,本地和 ssh 一样(protocol.md §8"终端",决定笔记 [2026-11-22-terminals-in-the-daemon-over-l1](../.agents/notes/2026-11-22-terminals-in-the-daemon-over-l1.md))。daemon 没有能力 `terminal` 时,界面上没有终端的入口。
 
-- **入口**:会话头部的终端按钮。没有终端时开一个;有就显示上次看的那个,没看过就显示最新的;正在看终端时再按就收起面板。面板标签条末尾的 **New terminal** 再开一个。每个终端一个标签,排在 Overview、Files、Diff 之后,标题是 shell 的名字,shell 设了标题就换成它。
+- **入口**:面板标签条末尾 `+` 菜单里的 **New terminal**(2026-11-28 起会话头部只留开关面板的一个按钮,见 `.agents/notes/2026-11-28-right-panel-tabs-chosen-in-its-strip.md`);已有的终端就是标签条里的标签,点它即可。每个终端一个标签,排在 Overview、Files、Diff 之后,标题是 shell 的名字,shell 设了标题就换成它。
 - **标签从哪来**:终端是 daemon 的,不存在页面里。标签条显示的就是 daemon 列出的这个 session 的终端(`_cycle/terminal/list` 加 `changed` 通知);`side-panel.ts` 只记住上次显示的是哪一个。所以重开应用、刷新页面后标签还在,从 daemon 的屏幕重画。
 - **关闭**:点标签上的叉,或者焦点在标签上时按 Delete 或 Backspace。关闭会结束 shell 和里面跑的东西,不再确认(删除会话才要确认)。关掉正在看的标签时,显示它前面那个。daemon 没收到关闭(连接正好断了)时,说出原因,重新读列表,shell 还在的话标签回来。
 - **显示和输入**:页面用 `@xterm/xterm` 画,只有显示着的标签附着(`attach`),切走或收起就 `detach`,不看的终端不占这边的资源。`attach` 的应答和输出走两条路,先后不定:输出先到的先存着,应答到了以后丢掉屏幕里已经有的(`seq` 不大于应答的),落后时 daemon 发 `reset` 也一样(`terminals.ts` 的 `TerminalFeed`)。按键和粘贴原样发出,大段粘贴切成小于 64 KiB 的几段。复制粘贴用的是应用菜单的复制、粘贴,xterm 自己处理,页面不需要剪贴板权限。

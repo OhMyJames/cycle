@@ -1,6 +1,6 @@
 // What every part of the store shares: the state and who is told of a change, main, and the boxes and panels.
 import type { EventProps, UiEventName } from "@cycle/analytics/events";
-import type { CycleBridge } from "../api.ts";
+import type { CycleBridge, TrackProps } from "../api.ts";
 import { DraftStore } from "../draft.ts";
 import { FilesViews } from "../files-view.ts";
 import { SidePanelStore } from "../side-panel.ts";
@@ -23,7 +23,14 @@ export type StoreKit = {
   readonly sidePanels: SidePanelStore;
   /** Where each session's Files tab is: open folders, and the file shown (CYCL-92). */
   readonly filesViews: FilesViews;
+  /** How many sessions' views are kept at most; the least recently used go first. */
+  readonly maxViews: number;
 };
+
+/** What a page keeps of opened sessions when nothing says otherwise. */
+export const DEFAULT_MAX_VIEWS = 20;
+
+export type StoreOptions = { maxViews?: number };
 
 export const messageOf = (error: unknown): string => {
   const text = error instanceof Error ? error.message : String(error);
@@ -60,6 +67,7 @@ export class StoreBase {
     bridge: CycleBridge,
     drafts: DraftStore = new DraftStore(),
     sidePanels: SidePanelStore = new SidePanelStore(),
+    options: StoreOptions = {},
   ) {
     this.bridge = bridge;
     this.drafts = drafts;
@@ -73,6 +81,7 @@ export class StoreBase {
       drafts,
       sidePanels,
       filesViews: this.filesViews,
+      maxViews: Math.max(1, options.maxViews ?? DEFAULT_MAX_VIEWS),
     };
   }
 
@@ -100,6 +109,11 @@ export class StoreBase {
 
   /** Reports what only the page can see (a panel opened, a theme chosen). Never waits and never fails. */
   track = <N extends UiEventName>(name: N, props: EventProps<N>): void => {
-    void this.bridge.track(name, props).catch(() => undefined);
+    // An optional property left out of the event is not sent as `undefined`.
+    const sent: TrackProps = {};
+    for (const [key, value] of Object.entries(props))
+      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
+        sent[key] = value;
+    void this.bridge.track(name, sent).catch(() => undefined);
   };
 }
