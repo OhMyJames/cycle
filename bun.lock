@@ -39,6 +39,7 @@
       "dependencies": {
         "@cycle/analytics": "workspace:*",
         "@cycle/client": "workspace:*",
+        "@cycle/model-gateway": "workspace:*",
         "@cycle/oidc": "workspace:*",
         "@cycle/protocol": "workspace:*",
         "@cycle/ui": "workspace:*",

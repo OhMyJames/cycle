@@ -523,6 +523,24 @@ export type StorageCleanAnswer = {
     problem: StorageCleanProblem;
     message: string;
 };
+export type TeamModel = {
+    id: string;
+    ref: string;
+    name: string;
+    vendor: string;
+    vendorName: string;
+    contextWindow: number;
+    efforts: string[];
+};
+export type TeamStatus = {
+    state: "disconnected" | "connecting" | "connected" | "error";
+    sub: string | null;
+    tokenId: number | null;
+    label: string | null;
+    reason: "unauthorized" | "unreachable" | "gateway_error" | "empty_catalog" | "other" | null;
+    syncedAt: string | null;
+    models: TeamModel[];
+};
 export type ProvidersRead = {
     providers: ProviderInfo[];
     kinds: ProviderKind[];
@@ -730,6 +748,9 @@ export type AppEvent = {
     type: "providers";
     locationId: string;
 } | {
+    type: "team";
+    locationId: string;
+} | {
     type: "daemon-update";
     locationId: string;
     draining?: DaemonDraining;
@@ -908,6 +929,9 @@ export type AppApi = {
     readStorage(locationId: string): Promise<StorageAgent[]>;
     cleanStorage(locationId: string, agent: string): Promise<StorageCleanAnswer>;
     listProviders(locationId: string): Promise<ProvidersRead>;
+    teamModelsStatus(locationId: string): Promise<TeamStatus>;
+    refreshTeamModels(locationId: string): Promise<TeamStatus>;
+    reconnectTeamModels(locationId: string): Promise<TeamStatus>;
     providerCatalog(locationId: string, kind: string): Promise<ProviderModel[]>;
     saveProvider(locationId: string, draft: ProviderDraft): Promise<ProviderAnswer>;
     removeProvider(locationId: string, id: string): Promise<{

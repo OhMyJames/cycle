@@ -122,6 +122,13 @@ export class Account {
     return this.#status;
   }
 
+  /** Who is signed in (the provider's subject), or undefined when nobody is. */
+  sub(): string | undefined {
+    return this.#status.open && this.#saved?.refreshToken !== undefined
+      ? this.#saved.sub
+      : undefined;
+  }
+
   /** Runs before every sign-out, and before a sign-in as someone else replaces the login. Returns what removes it. */
   onSignOut(hook: SignOutHook): () => void {
     this.#hooks.add(hook);

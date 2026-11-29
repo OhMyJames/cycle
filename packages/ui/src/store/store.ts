@@ -213,6 +213,9 @@ export class AppStore extends StoreBase {
       case "providers":
         this.#providers.changed(event.locationId);
         return;
+      case "team":
+        // The Team page reads its own state when it is shown (CYC-302).
+        return;
       case "plugins":
         this.#plugins.changed(event.locationId, event.agentId);
         return;

@@ -9,6 +9,7 @@ export const SETTINGS_SECTIONS = [
   "shortcuts",
   "subscriptions",
   "api_keys",
+  "team",
   "harness",
 ] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
