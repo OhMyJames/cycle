@@ -1405,3 +1405,26 @@ Loop 页顶部的 Notice 区由桌面主进程从两处派生,不依赖 Loop 服
 ### 错误
 
 沿用 §11 的数字 `code`;`data.reason` 固定词,不透传路径或令牌。未知方法返回 `-32601`。
+
+## 18. 云端网关凭证(`_cycle/gateway/*`)
+
+桌面端登录后向 `cloud/gateway` 为每个已连接环境(本机和每个 SSH 远端 daemon)各铸造一个 `cyc_gw_` 环境令牌,经本节三个方法**单向下发**给该环境的 daemon。daemon 把它存在 `<dataDir>/gateway.json`,供以后 daemon 内的模块(团队模型、团队 MCP Hub)访问网关。schema 在 `@cycle/protocol`(`packages/protocol/src/gateway.ts`),客户端方法为 `gatewayStatus()`、`gatewaySet()`、`gatewayClear()`。与 `_cycle/team/*` 无关,各自独立。理由见决定笔记 [2026-11-29-desktop-login-via-cloud-gateway](../.agents/notes/2026-11-29-desktop-login-via-cloud-gateway.md)。
+
+| 方法                    | 参数                                      | 响应                                                          |
+| ----------------------- | ----------------------------------------- | ------------------------------------------------------------- |
+| `_cycle/gateway/status` | `{}`                                      | `{configured, baseUrl?, userId?, email?, label?, updatedAt?}` |
+| `_cycle/gateway/set`    | `{baseUrl, token, userId, email?, label}` | `{}`                                                          |
+| `_cycle/gateway/clear`  | `{}`                                      | `{}`                                                          |
+
+- **`status`**:**永不返回令牌,也不返回它的哈希**。没有 `gateway.json`、文件被清空或损坏时返回 `{configured: false}`。
+- **`set`**:替换已有凭证。校验:
+  - `baseUrl`:合法 URL,只允许 `https:` 或回环 `http:`(`127.0.0.1`、`localhost`、`[::1]`),不含 query 和 fragment,去掉末尾 `/`;
+  - `token`:以 `cyc_gw_` 开头,长 8–512,单行(不含换行、回车、空字节);
+  - `userId`:1–128 个字符;`label`:1–100 个字符;`email`:可选,至多 254 个字符。
+  - daemon 原子写入 `gateway.json`:临时文件写完 `chmod 0600`,再 `rename` 覆盖;内容含 `version: 1`、上述字段和 `updatedAt`(ISO 时间)。
+- **`clear`**:删除 `gateway.json`;文件不存在时同样返回 `{}`(幂等)。
+- **安全边界**:
+  - `gateway.json` 模式 0600,并在 `protectedFiles` 里,agent 读不到;
+  - 令牌不进任何 agent 子进程的环境,不写日志,不进错误消息;
+  - 每个 daemon 只持有属于自己那台环境的令牌,不与其他环境共享。
+- **兼容**:这三个方法不设能力位。旧 daemon 不认识它们,回 JSON-RPC `-32601`;桌面端据此把该环境记为"不支持",不影响其他功能。

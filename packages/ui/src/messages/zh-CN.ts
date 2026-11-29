@@ -1596,6 +1596,12 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "account.signOutDescription":
     "退出后 Cycle 会显示登录页，直到你重新登录。这台电脑上的会话、设置和 connector 都会保留。",
   "account.state.offline": "离线",
+  "account.gateway.synced": "云端凭证已同步",
+  "account.gateway.syncing": "正在同步云端凭证…",
+  "account.gateway.offline": "离线（待联网后同步）",
+  "account.gateway.partial": "部分环境未同步",
+  "account.gateway.error": "云端凭证同步失败",
+  "account.gateway.retry": "重试同步",
   "account.state.reauth": "登录服务已让你退出",
   // 环境：可复用的准备配置
   "settings.section.environments": "环境",

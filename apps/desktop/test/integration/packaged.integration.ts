@@ -230,6 +230,7 @@ test.skipIf(!ready)(
           "signIn",
           "signOut",
           "signOutConnector",
+          "syncGateway",
           "stopSubagent",
           "terminalInput",
           "track",

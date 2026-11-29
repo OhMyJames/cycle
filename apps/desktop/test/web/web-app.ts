@@ -192,6 +192,7 @@ export const startWebApp = async (options: WebAppOptions): Promise<WebApp> => {
     signIn: () => account.signIn(),
     cancelSignIn: () => account.cancelSignIn(),
     signOut: () => account.signOut(),
+    syncGateway: () => undefined,
     teamModelsStatus: () => ({
       state: "disconnected" as const,
       sub: null,

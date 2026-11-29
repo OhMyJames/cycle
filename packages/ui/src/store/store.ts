@@ -151,6 +151,11 @@ export class AppStore extends StoreBase {
     await this.attempt(() => this.bridge.signOut());
   };
 
+  /** The retry beside a cloud credential that did not reach every environment. */
+  syncGateway = async (): Promise<void> => {
+    await this.attempt(() => this.bridge.syncGateway());
+  };
+
   dismissSwitchNotice = (): void => this.set({ switchNoticeSeen: true });
   deferUpdate = (version: string): void => this.set({ updateDeferred: version });
 

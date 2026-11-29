@@ -304,6 +304,19 @@ export const EVENTS = {
   signed_out: o({ revoked: z.boolean() }),
   /** Someone signed in where an account had been before: whether it was someone else. */
   account_switched: o({ switched: z.boolean() }),
+  /** A cloud gateway credential was brought to a daemon (CYC-579). Never the token, URL, email, name or label. */
+  gateway_credential_synced: o({
+    location,
+    trigger: z.enum(["connect", "sign_in", "manual"]),
+    result: z.enum(["ok", "already_synced", "offline", "unauthorized", "unsupported", "failed"]),
+  }),
+  /** A daemon's gateway credential was removed when the login ended, and whether the server revoked its token. */
+  gateway_credential_cleared: o({
+    location,
+    reason: z.enum(["sign_out", "account_switch"]),
+    daemon_cleared: z.boolean(),
+    server_revoked: z.boolean(),
+  }),
 
   // ---- locations ----
   location_saved: o({ transport: z.enum(["ssh"]) }),

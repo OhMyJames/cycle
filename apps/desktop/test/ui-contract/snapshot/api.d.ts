@@ -663,6 +663,11 @@ export type PlanUsage = {
     windows: PlanWindow[];
     at: number;
 };
+export type GatewaySyncStatus = {
+    state: "synced" | "syncing" | "offline" | "error" | "partial";
+    syncedLocations: number;
+    totalLocations: number;
+};
 export type AccountStatus = {
     state: "signed-out" | "signed-in" | "offline" | "reauth";
     open: boolean;
@@ -674,6 +679,7 @@ export type AccountStatus = {
     reason?: "expired" | "revoked";
     problem?: "failed" | "unreachable";
     switched?: boolean;
+    gateway?: GatewaySyncStatus;
 };
 export type BrowserState = {
     url: string;
@@ -1008,6 +1014,7 @@ export type AppApi = {
     signIn(): Promise<AccountStatus>;
     cancelSignIn(): Promise<void>;
     signOut(): Promise<void>;
+    syncGateway(): Promise<void>;
     track(event: string, props?: TrackProps): Promise<void>;
     analytics(): Promise<AnalyticsStatus>;
     setAnalytics(enabled: boolean): Promise<AnalyticsStatus>;

@@ -28,6 +28,7 @@ export const MAIN_METHODS = [
   "signIn",
   "cancelSignIn",
   "signOut",
+  "syncGateway",
   "teamModelsStatus",
   "refreshTeamModels",
   "reconnectTeamModels",

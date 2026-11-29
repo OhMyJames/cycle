@@ -11,7 +11,7 @@ import {
   type Attempt,
   allowedEndpoint,
   authorizeUrl,
-  CLAWDOT_SSO,
+  CYCLE_GATEWAY_SSO,
   discover,
   type Endpoints,
   exchangeCode,
@@ -89,7 +89,16 @@ export type AccountEvent =
   | "account_switched";
 
 /** What has to be done before an account's login ends: a service's credentials cleared (CYCL-162). */
-export type SignOutHook = (account: { sub: string; switched: boolean }) => Promise<void>;
+export type SignOutHook = (account: {
+  sub: string;
+  /** Why the login ends: the person signed out, or someone else signed in over it. */
+  reason: "sign_out" | "account_switch";
+  /** The same, for hooks that only ask whether someone else signed in over it. */
+  switched: boolean;
+}) => Promise<void>;
+
+/** Told after a sign-in has been completed (new, or back from `reauth`). */
+export type SignInHook = () => void;
 
 /** Why an error happened, as a word: never its message, which may be the provider's. */
 const kindOf = (error: unknown): string =>
@@ -110,6 +119,7 @@ export class Account {
   #starting = false;
   #timer: ReturnType<typeof setInterval> | undefined;
   readonly #hooks = new Set<SignOutHook>();
+  readonly #signInHooks = new Set<SignInHook>();
   #status: AccountStatus = { state: "signed-out", open: false, signingIn: false };
 
   constructor(deps: AccountDeps) {
@@ -133,6 +143,23 @@ export class Account {
   onSignOut(hook: SignOutHook): () => void {
     this.#hooks.add(hook);
     return () => this.#hooks.delete(hook);
+  }
+
+  /** Runs after every completed sign-in. Returns what removes it. */
+  onSignIn(hook: SignInHook): () => void {
+    this.#signInHooks.add(hook);
+    return () => this.#signInHooks.delete(hook);
+  }
+
+  /** The provider this account signs in with: its issuer is the cloud gateway's address. */
+  client(): OidcClient {
+    return this.#deps.client;
+  }
+
+  /** Who is signed in (while the login is held), for what a service needs to know whose credential it keeps. */
+  identity(): { sub: string; email: string } | undefined {
+    const saved = this.#saved;
+    return saved?.refreshToken === undefined ? undefined : { sub: saved.sub, email: saved.email };
   }
 
   /**
@@ -226,7 +253,7 @@ export class Account {
     this.#epoch++;
     const saved = this.#saved;
     if (saved === undefined) return this.#gate("signed_out");
-    await this.#runHooks(saved);
+    await this.#runHooks(saved, "sign_out");
     await this.#forget(saved);
     this.#gate("signed_out");
     const revoked = await this.#revoke(saved.refreshToken);
@@ -302,7 +329,7 @@ export class Account {
       const previous = this.#saved;
       const switched = previous !== undefined && previous.sub !== identity.sub;
       // Someone else's login is ended as a sign-out ends it; the same person's old refresh token is only revoked.
-      if (switched) await this.#runHooks(previous, true);
+      if (switched) await this.#runHooks(previous, "account_switch");
       // Not waited for: offline it could take its whole timeout, and the new login does not depend on it.
       if (previous?.refreshToken !== undefined) void this.#revoke(previous.refreshToken);
       const saved: SavedAccount = {
@@ -324,13 +351,21 @@ export class Account {
       this.#tokens = tokens;
       this.#track("signed_in", { result: "ok" });
       if (previous !== undefined) this.#track("account_switched", { switched });
-      return this.#set({
+      const done = this.#set({
         state: "signed-in",
         open: true,
         signingIn: false,
         user: userOf(saved),
         ...(switched ? { switched: true } : {}),
       });
+      for (const hook of [...this.#signInHooks]) {
+        try {
+          hook();
+        } catch (error) {
+          this.#log(`a sign-in step failed (${kindOf(error)})`);
+        }
+      }
+      return done;
     } catch (error) {
       this.#log(`sign-in failed (${kindOf(error)})`);
       this.#track("signed_in", { result: "failed" });
@@ -446,10 +481,10 @@ export class Account {
     }
   }
 
-  async #runHooks(saved: SavedAccount, switched = false): Promise<void> {
+  async #runHooks(saved: SavedAccount, reason: "sign_out" | "account_switch"): Promise<void> {
     for (const hook of [...this.#hooks]) {
       try {
-        await hook({ sub: saved.sub, switched });
+        await hook({ sub: saved.sub, reason, switched: reason === "account_switch" });
       } catch (error) {
         this.#log(`a sign-out step failed (${kindOf(error)})`);
       }
@@ -512,7 +547,7 @@ export class Account {
 }
 
 /**
- * Which provider to sign in with: Clawdot's SSO, or the stand-in a test names in `CYCLE_SSO_ISSUER`. Only an issuer on
+ * Which provider to sign in with: the Cycle cloud gateway's broker, or the stand-in a test names in `CYCLE_SSO_ISSUER`. Only an issuer on
  * this machine is taken, so the variable can point the app at a test's stand-in and nowhere else; it changes where the
  * login is asked for, never whether it is. `test` says the login is kept apart from the person's own.
  */
@@ -520,11 +555,11 @@ export const ssoClientFor = (
   env: Record<string, string | undefined>,
 ): { client: OidcClient; test: boolean } => {
   const issuer = env.CYCLE_SSO_ISSUER;
-  if (issuer === undefined || issuer === "") return { client: CLAWDOT_SSO, test: false };
+  if (issuer === undefined || issuer === "") return { client: CYCLE_GATEWAY_SSO, test: false };
   const parsed = URL.canParse(issuer) ? new URL(issuer) : undefined;
   if (parsed === undefined || parsed.protocol !== "http:" || !allowedEndpoint(issuer))
     throw new Error("CYCLE_SSO_ISSUER must be an http address on this machine (a test's stand-in)");
-  return { client: { issuer, clientId: CLAWDOT_SSO.clientId }, test: true };
+  return { client: { issuer, clientId: CYCLE_GATEWAY_SSO.clientId }, test: true };
 };
 
 const userOf = (saved: SavedAccount) => ({ name: saved.name, email: saved.email });

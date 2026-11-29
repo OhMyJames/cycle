@@ -839,6 +839,13 @@ export type PlanWindow = {
 /** How much of an agent's account limits is used, as of `at` (milliseconds since the epoch). */
 export type PlanUsage = { windows: PlanWindow[]; at: number };
 
+/** How the cloud gateway credential stands across the connected daemons. */
+export type GatewaySyncStatus = {
+  state: "synced" | "syncing" | "offline" | "error" | "partial";
+  syncedLocations: number;
+  totalLocations: number;
+};
+
 /**
  * The person's Cycle account, as main tells the page (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md). Never a token: who is signed in,
  * and how the login stands.
@@ -863,6 +870,8 @@ export type AccountStatus = {
   problem?: "failed" | "unreachable";
   /** The last sign-in was someone else than the account before. */
   switched?: boolean;
+  /** How the cloud credential stands in the connected daemons (CYC-579); absent when there is nothing to say. */
+  gateway?: GatewaySyncStatus;
 };
 
 /** Where the built-in browser is: its address and whether it can go back or forward. */
@@ -1397,6 +1406,8 @@ export type AppApi = {
   cancelSignIn(): Promise<void>;
   /** Ends the login (the page asks the person first). Local sessions, settings and connectors stay. */
   signOut(): Promise<void>;
+  /** Tries again to put the cloud credential in the connected daemons that lack it (CYC-579). */
+  syncGateway(): Promise<void>;
 
   /** Reports an event the page alone can see (docs/analytics.md). Never fails and says nothing when it is off. */
   track(event: string, props?: TrackProps): Promise<void>;
@@ -2030,6 +2041,7 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   signIn: true,
   cancelSignIn: true,
   signOut: true,
+  syncGateway: true,
   track: true,
   analytics: true,
   setAnalytics: true,

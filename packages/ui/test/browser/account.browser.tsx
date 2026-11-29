@@ -78,6 +78,31 @@ test("someone else signed in: it is said once, and dismissed", async () => {
   expect(screen.queryByText("Signed in as Ada Lovelace.")).toBeNull();
 });
 
+test("Settings says how the cloud credential stands, and a failed sync can be retried", async () => {
+  const { user, named } = await mount({
+    account: {
+      ...SIGNED_IN,
+      gateway: { state: "partial", syncedLocations: 1, totalLocations: 2 },
+    },
+  });
+  await openSettings(user);
+  await screen.findByText(/Some environments not synced/);
+  await user.click(screen.getByRole("button", { name: "Retry sync" }));
+  expect(named("syncGateway")).toHaveLength(1);
+});
+
+test("Settings shows a synced cloud credential without a retry", async () => {
+  const { user } = await mount({
+    account: {
+      ...SIGNED_IN,
+      gateway: { state: "synced", syncedLocations: 1, totalLocations: 1 },
+    },
+  });
+  await openSettings(user);
+  await screen.findByText(/Cloud credential synced/);
+  expect(screen.queryByRole("button", { name: "Retry sync" })).toBeNull();
+});
+
 test("Settings shows who is signed in, and signing out is asked first and returns to the sign-in page", async () => {
   const { user, named } = await mount();
   await openSettings(user);
