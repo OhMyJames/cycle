@@ -977,10 +977,12 @@ export class StoreOps {
   }
 
   /** What the loop did to the outside, appended and never changed. */
-  action(runKey: string, kind: string, data: unknown = {}): void {
-    this.db
-      .query("INSERT INTO actions (ts, run_key, kind, data) VALUES (?, ?, ?, ?)")
-      .run(this.now().toISOString(), runKey, kind, JSON.stringify(data));
+  action(runKey: string, kind: string, data: unknown = {}): number {
+    return Number(
+      this.db
+        .query("INSERT INTO actions (ts, run_key, kind, data) VALUES (?, ?, ?, ?)")
+        .run(this.now().toISOString(), runKey, kind, JSON.stringify(data)).lastInsertRowid,
+    );
   }
 
   actions(runKey?: string): Action[] {
@@ -1197,7 +1199,7 @@ export class SqliteStore implements LoopStore {
     return this.#ops.notices();
   }
   action(runKey: string, kind: string, data: unknown = {}) {
-    this.#ops.action(runKey, kind, data);
+    return this.#ops.action(runKey, kind, data);
   }
   actions(runKey?: string) {
     return this.#ops.actions(runKey);

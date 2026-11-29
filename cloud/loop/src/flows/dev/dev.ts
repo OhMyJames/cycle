@@ -1,5 +1,6 @@
 import type { CriteriaBook } from "../../criteria.ts";
 import { Blocked, branchOf } from "../../engine/flow.ts";
+import { markDelivered, notesPrompt, pendingNotes } from "../../operator/notes.ts";
 import {
   bodyChangedNotice,
   conflictBrief,
@@ -57,7 +58,9 @@ export async function dev(
           ? "\n\nDependencies are not installed in this worktree (node_modules was removed while waiting for CI). Resolve package.json and bun.lock first if they are conflicted, then run `bun install` before `bun run check`.\n"
           : "");
   // CYC-467: the body changed while the run was blocked: the turn begins by saying so, whatever phase it resumed in.
-  const notice = run.dev.bodyChanged === true ? bodyChangedNotice(issue, book.items) : "";
+  const notes = pendingNotes(await store.events(), run.key);
+  const notice =
+    (run.dev.bodyChanged === true ? bodyChangedNotice(issue, book.items) : "") + notesPrompt(notes);
   const prompt =
     notice +
     (conflictPrompt ??
@@ -113,6 +116,7 @@ export async function dev(
     );
   }
   if (run.dev.bodyChanged === true) await save({ dev: { bodyChanged: false } });
+  await markDelivered(store, run.key, notes);
   await store.event(run.key, "dev_turn", { round: run.round, stop: result.stopReason });
   h.mustHaveEnded("Dev", result);
 

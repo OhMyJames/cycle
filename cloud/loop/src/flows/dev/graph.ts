@@ -24,6 +24,7 @@ import {
   updateGraphNode,
 } from "../../graph.ts";
 import { checkPlannerReply, PLANNER_MAX_TURNS, routeSmallItem } from "../../graph-plan.ts";
+import { markDelivered, notesPrompt, pendingNotes } from "../../operator/notes.ts";
 import { WHOLE_VERIFY_MARKER } from "../../prompts/dev.ts";
 import {
   bodyChangedNotice,
@@ -288,7 +289,9 @@ export async function nodeDev(
   const gitLog = await h.d.workspace.log(where(h, worktree), config.baseRef);
   const fullDocs =
     run.dev.fullFlowDocs.length > 0 ? await docTexts(h, run, issue, ["Spec", "Design"]) : undefined;
-  const notice = run.dev.bodyChanged === true ? bodyChangedNotice(issue, book.items) : "";
+  const notes = pendingNotes(await store.events(), run.key);
+  const notice =
+    (run.dev.bodyChanged === true ? bodyChangedNotice(issue, book.items) : "") + notesPrompt(notes);
   const prompt =
     notice +
     (node.lastError !== null
@@ -340,6 +343,7 @@ export async function nodeDev(
   }
 
   if (run.dev.bodyChanged === true) await save({ dev: { bodyChanged: false } });
+  await markDelivered(store, run.key, notes);
   await store.event(run.key, "dev_turn", {
     round: run.round,
     nodeId: node.id,

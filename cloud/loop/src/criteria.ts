@@ -67,6 +67,38 @@ export const listUnder = (description: string, heading: RegExp): ListItem[] => {
   return items;
 };
 
+/**
+ * The lines under the first acceptance-criteria heading, up to the next heading: where they are in `description`
+ * (`from` inclusive, `to` exclusive, in lines) and what they say. Undefined when there is no such heading.
+ */
+export const criteriaSection = (
+  description: string,
+): { from: number; to: number; body: string } | undefined => {
+  const lines = description.split("\n");
+  const heading = lines.findIndex((line) => HEADING.test(line.trim()));
+  if (heading === -1) return undefined;
+  let to = lines.length;
+  for (let i = heading + 1; i < lines.length; i++)
+    if (/^#{1,6}\s/.test((lines[i] as string).trim())) {
+      to = i;
+      break;
+    }
+  return { from: heading + 1, to, body: lines.slice(heading + 1, to).join("\n") };
+};
+
+/** `description` with the lines of its criteria section replaced by `body`; undefined when it has no such section. */
+export const withCriteriaSection = (description: string, body: string): string | undefined => {
+  const section = criteriaSection(description);
+  if (section === undefined) return undefined;
+  const lines = description.split("\n");
+  const tail = lines.slice(section.to);
+  return [
+    ...lines.slice(0, section.from),
+    ...body.replace(/\n+$/, "").split("\n"),
+    ...(tail.length > 0 ? ["", ...tail] : []),
+  ].join("\n");
+};
+
 /** The criteria in the work item's description: the list items under a heading such as `## 验收标准`. */
 export const parseCriteria = (description: string): ParsedCriterion[] =>
   listUnder(description, HEADING).map(({ text }) => {

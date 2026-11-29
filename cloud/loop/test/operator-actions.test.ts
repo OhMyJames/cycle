@@ -1,7 +1,20 @@
-import { describe, expect, test } from "bun:test";
-import { OPERATOR_VERBS, validateOperatorAction } from "../src/operator/actions.ts";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type ApiTracker, LoopApiHandler, type ProjectApi } from "../src/api.ts";
+import { openLoopStore, type SqliteStore } from "../src/db/store.ts";
+import {
+  OPERATOR_VERBS,
+  type OperatorAction,
+  validateOperatorAction,
+} from "../src/operator/actions.ts";
+import { executeOperatorAction, undoOperatorAction } from "../src/operator/execute.ts";
+import { pendingNotes } from "../src/operator/notes.ts";
 import { parseOperatorActions } from "../src/parse/blocks.ts";
-import { type RunRecord, RunRecordSchema } from "../src/store.ts";
+import { DevStateSchema, type RunRecord, RunRecordSchema } from "../src/store.ts";
+import type { Issue } from "../src/types.ts";
+import { issue } from "./helpers.ts";
 
 const run = (key: string, over: Partial<RunRecord> = {}): RunRecord =>
   RunRecordSchema.parse({
@@ -118,5 +131,184 @@ describe("validation", () => {
     expect(edit("1. a 验证：`bun test x`\n2. b 验证：`bun test y`\n3. c 验证：`bun test z`")).toBe(
       "bad_criteria",
     );
+  });
+});
+
+const root = mkdtempSync(join(tmpdir(), "loop-operator-exec-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+const ORIGINAL = "1. 旧标准。验证：`bun test ./a/old.test.ts`";
+const NEW = "1. 新标准。验证：`bun test ./a/new.test.ts`";
+const body = (criteria: string) =>
+  `## 背景\n\n说明\n\n## 验收标准\n\n${criteria}\n\n## 其他\n\n尾巴`;
+
+class Tracker implements ApiTracker {
+  description = body(ORIGINAL);
+  cancelled = false;
+  async getProject() {
+    return { data: { columns: [] } };
+  }
+  async listRows() {
+    return [];
+  }
+  async get(): Promise<Issue> {
+    return issue({ id: 1, number: 1, description: this.description });
+  }
+  async listComments() {
+    return [];
+  }
+  async moveToColumn() {}
+  async setLabelIds() {}
+  async comment() {}
+  async setDescription(_i: Issue, d: string) {
+    this.description = d;
+  }
+}
+
+let n = 0;
+const setup = (cancelled = true) => {
+  const store = openLoopStore(join(root, `s${++n}`), () => new Date(), false) as SqliteStore;
+  const tracker = new Tracker();
+  const project: ProjectApi = {
+    projectKey: "CYC",
+    tracker,
+    store,
+    labels: { auto: "auto", pending: "p", skip: "s" },
+    workers: 1,
+    cancelRun: async () => cancelled,
+  };
+  const handler = new LoopApiHandler({
+    version: "t",
+    startedAt: new Date(),
+    now: () => new Date(),
+    log: () => {},
+    projects: [project],
+  });
+  return { store, tracker, d: { store, project, handler } };
+};
+const act = (verb: OperatorAction["verb"], text = "x"): OperatorAction =>
+  verb === "cancel_turn" || verb === "restart_run"
+    ? { verb, run: "CYC-1" }
+    : { verb, run: "CYC-1", text };
+
+describe("execution", () => {
+  test("cancel_turn and restart_run cancel the turn through loop/run/cancel and leave rows", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1"));
+    for (const verb of ["cancel_turn", "restart_run"] as const) {
+      const r = await executeOperatorAction(d, act(verb), "stuck");
+      expect(r.ok).toBe(true);
+    }
+    const rows = store.actions("CYC-1");
+    // The API's own audit row, then ours, for each.
+    expect(rows.map((a) => a.kind)).toEqual([
+      "run_cancel",
+      "operator_cancel_turn",
+      "run_cancel",
+      "operator_restart_run",
+    ]);
+    for (const a of rows) expect((a.data as { actorKind: string }).actorKind).toBe("operator");
+    expect((await store.events()).map((e) => e.kind)).toContain("operator_restart_run");
+  });
+
+  test("a turn that is not running makes the cancel fail, with no operator row", async () => {
+    const { store, d } = setup(false);
+    await store.save(run("CYC-1"));
+    const r = await executeOperatorAction(d, act("cancel_turn"), "stuck");
+    expect(r).toEqual({ ok: false, why: "no_active_turn" });
+    expect(store.actions("CYC-1").some((a) => a.kind.startsWith("operator_"))).toBe(false);
+  });
+
+  test("note_dev is queued for the next Dev turn, once, and can be taken back", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1"));
+    const r = await executeOperatorAction(d, act("note_dev", "look at x"), "stuck");
+    if (!r.ok) throw new Error(r.why);
+    const queued = pendingNotes(await store.events(), "CYC-1");
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.text).toContain("look at x");
+    expect((store.actions("CYC-1")[0]?.data as { actorKind: string } | undefined)?.actorKind).toBe(
+      "operator",
+    );
+    const undone = await undoOperatorAction(d, r.actionId);
+    expect(undone.ok).toBe(true);
+    expect(pendingNotes(await store.events(), "CYC-1")).toEqual([]);
+    expect(await undoOperatorAction(d, r.actionId)).toEqual({ ok: false, why: "already_undone" });
+  });
+
+  test("a delivered note cannot be taken back", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1"));
+    const r = await executeOperatorAction(d, act("note_dev", "hi"), "stuck");
+    if (!r.ok) throw new Error(r.why);
+    await store.event("CYC-1", "operator_note_delivered", { id: r.actionId });
+    expect(await undoOperatorAction(d, r.actionId)).toEqual({
+      ok: false,
+      why: "already_delivered",
+    });
+  });
+
+  test("resolve_conflict needs the run to be in a Dev conflict, then queues the hand-over", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1"));
+    expect(await executeOperatorAction(d, act("resolve_conflict", "keep ours"), "r")).toEqual({
+      ok: false,
+      why: "no_conflict",
+    });
+    await store.save(
+      run("CYC-1", { dev: DevStateSchema.parse({ conflict: { state: "dev", files: ["a.ts"] } }) }),
+    );
+    const r = await executeOperatorAction(d, act("resolve_conflict", "keep ours"), "r");
+    expect(r.ok).toBe(true);
+    expect(pendingNotes(await store.events(), "CYC-1")[0]?.text).toContain("keep ours");
+    expect((await store.load("CYC-1"))?.phase).toBe("dev");
+  });
+
+  test("edit_criteria puts the original in a comment, applies the new list, and undo restores it", async () => {
+    const { store, tracker, d } = setup();
+    await store.save(run("CYC-1", { phase: "ci" }));
+    const r = await executeOperatorAction(d, act("edit_criteria", NEW), "r");
+    if (!r.ok) throw new Error(r.why);
+    expect(tracker.description).toContain(NEW);
+    expect(tracker.description).not.toContain("旧标准");
+    expect(tracker.description).toContain("尾巴");
+    expect((await store.loadCriteria("CYC-1")).items[0]?.text).toContain("新标准");
+    const intents = store.pendingIntents().filter((i) => i.kind === "comment");
+    expect(intents).toHaveLength(1);
+    expect((intents[0]?.payload as { body: string } | undefined)?.body).toContain(ORIGINAL);
+    const after = await store.load("CYC-1");
+    expect(after?.phase).toBe("verify");
+    const row = store.actions("CYC-1").find((a) => a.kind === "operator_edit_criteria");
+    expect((row?.data as { undo: { original: string } } | undefined)?.undo.original).toContain(
+      ORIGINAL,
+    );
+
+    const undone = await undoOperatorAction(d, r.actionId);
+    expect(undone.ok).toBe(true);
+    expect(tracker.description).toContain(ORIGINAL);
+    expect(tracker.description).not.toContain("新标准");
+    expect((await store.loadCriteria("CYC-1")).items[0]?.text).toContain("旧标准");
+    expect(await undoOperatorAction(d, r.actionId)).toEqual({ ok: false, why: "already_undone" });
+  });
+
+  test("edit_criteria that does not pass the preflight is refused and changes nothing", async () => {
+    const { store, tracker, d } = setup();
+    await store.save(run("CYC-1"));
+    const before = tracker.description;
+    const r = await executeOperatorAction(d, act("edit_criteria", "1. 没有命令"), "r");
+    expect(r).toEqual({ ok: false, why: "bad_criteria" });
+    expect(tracker.description).toBe(before);
+    expect(store.actions("CYC-1")).toEqual([]);
+    expect(store.pendingIntents()).toEqual([]);
+  });
+
+  test("a work item with no criteria section fails edit_criteria", async () => {
+    const { store, tracker, d } = setup();
+    await store.save(run("CYC-1"));
+    tracker.description = "no sections";
+    expect(await executeOperatorAction(d, act("edit_criteria", NEW), "r")).toEqual({
+      ok: false,
+      why: "no_criteria_section",
+    });
   });
 });

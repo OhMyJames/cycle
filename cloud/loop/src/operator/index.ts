@@ -10,6 +10,7 @@ import { type OperatorWake, operatorBrief } from "../prompts/operator.ts";
 import { computeStats } from "../stats.ts";
 import type { Config, Sessions } from "../types.ts";
 import { type OperatorAction, validateOperatorAction } from "./actions.ts";
+import { executeOperatorAction } from "./execute.ts";
 import { exportDirOf, writeExport } from "./export.ts";
 
 /** How often the wake conditions are looked at: every worker asks, the store is read at most this often. */
@@ -171,6 +172,46 @@ export class Operator {
     return accepted;
   }
 
+  /** Each validated action, one after another; an action that cannot be done is an event and a Notice, never a throw. */
+  async #execute(
+    store: SqliteStore,
+    actions: OperatorAction[],
+    reason: string,
+    sessionId: string,
+  ): Promise<void> {
+    for (const action of actions) {
+      let done: Awaited<ReturnType<typeof executeOperatorAction>>;
+      try {
+        done = await executeOperatorAction(
+          { store, project: this.#d.project, handler: this.#d.handler },
+          action,
+          reason,
+        );
+      } catch (error) {
+        this.#d.log(
+          `operator action failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        done = { ok: false, why: "error" };
+      }
+      const text = done.ok
+        ? `运营 agent 执行了 ${action.verb}（${action.run}）${done.undoable ? "，可撤销" : ""}。`
+        : `运营 agent 想 ${action.verb} ${action.run}，没能执行：${done.why}。需要人来看。`;
+      if (!done.ok)
+        await store.event("operator", "operator_action_failed", {
+          verb: action.verb,
+          run: action.run,
+          why: done.why,
+        });
+      store.notice(
+        action.run,
+        "operator",
+        text,
+        `operator:action:${done.ok ? done.actionId : `failed:${this.#d.now().getTime()}:${action.verb}:${action.run}`}`,
+        { kind: "operator", id: sessionId },
+      );
+    }
+  }
+
   async #wake(store: SqliteStore, found: Wake): Promise<void> {
     const { config, project, sessions, now, log } = this.#d;
     const at = now().toISOString();
@@ -224,9 +265,8 @@ export class Operator {
         return;
       }
       const reply = parseOperatorReply(result.text);
-      // Validated only: executing them is the next step. `accepted` is what passed.
       const accepted = await this.#validate(store, result.text, reason);
-      if (accepted.length > 0) this.#d.log(`operator proposed ${accepted.length} action(s)`);
+      await this.#execute(store, accepted, reason, created.sessionId);
       if (reply.diagnosis === null && reason === "inspect" && EMPTY_DIAGNOSIS.test(result.text)) {
         // Nothing found: no Notice, only the event.
         await store.event("operator", "operator_inspected", { found: false });
