@@ -929,7 +929,13 @@
 [data-slot="loop-lane"] {
   grid-column: 1 / -1;
   grid-row: calc(var(--loop-lane, 0) * 2 + 2);
-  position: relative;
+  /* As wide as the board's frame, not its columns, and held at its left edge: scrolled sideways, a lane still has
+     its name and its numbers in view. */
+  position: sticky;
+  inset-inline-start: 0.25rem;
+  justify-self: start;
+  box-sizing: border-box;
+  width: calc(100cqi - 0.5rem);
   z-index: 1;
   display: flex;
   align-items: center;
@@ -1484,7 +1490,7 @@ button[data-slot="loop-ticket-title"] {
 }
 
 [data-density="row"] [data-slot="loop-ticket"]:not([data-skeleton]):hover,
-[data-density="row"] [data-slot="loop-ticket"]:not([data-skeleton]):focus-within {
+[data-density="row"] [data-slot="loop-ticket"]:not([data-skeleton]):has(:focus-visible) {
   background: var(--cycle-surface-hover);
 }
 
@@ -1559,7 +1565,11 @@ button[data-slot="loop-ticket-title"] {
 }
 
 [data-density="row"]
-  [data-slot="loop-ticket"]:is(:hover, :focus-within, :has([role="alertdialog"], [role="dialog"]))
+  [data-slot="loop-ticket"]:is(
+    :hover,
+    :has(:focus-visible),
+    :has([role="alertdialog"], [role="dialog"])
+  )
   [data-slot="loop-ticket-controls"] {
   position: relative;
   inset: auto;
@@ -1569,7 +1579,11 @@ button[data-slot="loop-ticket-title"] {
 }
 
 [data-density="row"]
-  [data-slot="loop-ticket"]:is(:hover, :focus-within, :has([role="alertdialog"], [role="dialog"]))
+  [data-slot="loop-ticket"]:is(
+    :hover,
+    :has(:focus-visible),
+    :has([role="alertdialog"], [role="dialog"])
+  )
   [data-slot="loop-ticket-controls"]
   [data-slot="button"] {
   opacity: 1;
@@ -1578,7 +1592,7 @@ button[data-slot="loop-ticket-title"] {
 [data-density="row"]
   [data-slot="loop-ticket"]:not([data-pending]):is(
     :hover,
-    :focus-within,
+    :has(:focus-visible),
     :has([role="alertdialog"], [role="dialog"])
   ):has([data-slot="loop-ticket-controls"])
   :is([data-slot="loop-ticket-foot-meta"], [data-slot="loop-ticket-badges"]) {
@@ -3664,15 +3678,14 @@ div[data-slot="loop-notice-open"]:hover {
   }
 }
 
-[data-kind="loop-console-filter"] {
-  align-self: flex-start;
-  width: auto;
-  max-width: 100%;
-  margin-inline: 0;
+/* The filter starts on the list's own left edge, wherever the list sits. */
+[data-slot="loop-console-bar"] {
+  display: flex;
 }
 
-[data-slot="loop-console-list"] > [data-kind="loop-console-filter"] {
+[data-kind="loop-console-filter"] {
   width: auto;
+  max-width: 100%;
 }
 
 [data-slot="loop-console-count"] {

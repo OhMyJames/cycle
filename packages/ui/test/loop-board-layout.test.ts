@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { LoopBoardColumn, LoopTicket } from "../src/api.ts";
 import {
   boardLanes,
+  columnCards,
   filterLanes,
   foldedByDefault,
   type Lane,
@@ -150,6 +151,17 @@ describe("filterLanes", () => {
   });
   test("a matching head keeps all its children", () => {
     expect(shape(filterLanes(lanes, only("E")))).toEqual(["E{1:e1,e2;2:e3}"]);
+  });
+  test("a parent the board did not send is found by its number, and keeps its children", () => {
+    const orphans = boardLanes([col(1, "backlog", [child("c1", "P"), child("c2", "P"), tk("x")])]);
+    expect(shape(filterLanes(orphans, only("P")))).toEqual(["P{1:c1,c2}"]);
+  });
+  test("columnCards counts what a column shows: a head is not a card, and a kept lane counts whole", () => {
+    expect(columnCards(lanes, 1)).toBe(4);
+    expect(columnCards(lanes, 2)).toBe(1);
+    const kept = filterLanes(lanes, only("E"));
+    expect(columnCards(kept, 1)).toBe(2);
+    expect(columnCards(kept, 2)).toBe(1);
   });
   test("a lane with no match is gone", () => {
     expect(filterLanes(lanes, only("nothing"))).toEqual([]);

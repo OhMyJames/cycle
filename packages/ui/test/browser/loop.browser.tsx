@@ -1489,8 +1489,8 @@ test("under a filter the lane arrow still folds, and the column count only count
   });
   const backlog = await screen.findByRole("region", { name: "Backlog" });
   await user.type(screen.getByRole("searchbox"), "390");
-  // Only the child matches: the head is not counted.
-  expect(backlog.textContent).toContain("1/3");
+  // Only the child matches; the head is the lane's, not a card of the column, so it is in neither number.
+  expect(backlog.textContent).toContain("1/2");
   expect(within(backlog).queryByText("Ticket 392")).toBeNull();
   const toggle = screen.getByRole("button", { name: "Show tickets under CYC-381" });
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
@@ -3233,4 +3233,46 @@ test("Timeline: graph nodes show role (design too), verdict with version, artifa
           a.bottom <= b.top + 1 ||
           b.bottom <= a.top + 1,
       ).toBe(true);
+});
+
+test("an empty review column is folded and opens by itself when a ticket enters it, even after it was opened and hidden by hand", async () => {
+  const withReview = (tickets: LoopTicket[]) =>
+    withCards({ "In Review": tickets }, { "In Review": "review", Blocked: "blocked" });
+  const { user, store, options } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withReview([]) },
+  } as FakeOptions);
+  const review = await screen.findByRole("region", { name: "In Review" });
+  await user.click(within(review).getByRole("button", { name: "Show In Review" }));
+  await user.click(within(review).getByRole("button", { name: "Hide In Review" }));
+  expect(within(review).getByRole("button", { name: "Show In Review" })).toBeTruthy();
+  options.loopBoards = { CYC: withReview([ticket(950, "In Review")]) };
+  await act(() => store.loadLoopBoard("CYC"));
+  expect(within(review).queryByRole("button", { name: "Show In Review" })).toBeNull();
+  expect(within(review).getByText("Ticket 950")).toBeTruthy();
+});
+
+test("scrolled sideways, a lane's head stays at the board's left edge", async () => {
+  await page.viewport(900, 800);
+  try {
+    await mountBoard({
+      loopProjects: { kind: "ok", projects: [cycle] },
+      loopBoards: {
+        CYC: withTickets({ Backlog: [ticket(381, "Backlog"), childOf(390, "Backlog")] }),
+      },
+    });
+    await screen.findByRole("region", { name: "Backlog" });
+    const strip = document.querySelector<HTMLElement>('[data-slot="loop-columns"]') as HTMLElement;
+    const head = laneHead("CYC-381");
+    expect(strip.scrollWidth).toBeGreaterThan(strip.clientWidth);
+    expect(head.getBoundingClientRect().width).toBeLessThanOrEqual(strip.clientWidth);
+    strip.scrollLeft = 200;
+    await waitFor(() => {
+      const offset = head.getBoundingClientRect().left - strip.getBoundingClientRect().left;
+      expect(offset).toBeGreaterThanOrEqual(0);
+      expect(offset).toBeLessThan(12);
+    });
+  } finally {
+    await page.viewport(1280, 800);
+  }
 });

@@ -188,7 +188,17 @@ export const filterLanes = (
 ): Lane[] => {
   const out: Lane[] = [];
   for (const lane of lanes) {
-    if (lane.head?.ticket !== undefined && matches(lane.head.ticket)) {
+    // A parent the board did not send is still found by its number and title; it has no priority to match.
+    const head =
+      lane.head === undefined
+        ? undefined
+        : (lane.head.ticket ?? {
+            identifier: lane.head.identifier,
+            title: lane.head.title,
+            priority: null,
+            column: "",
+          });
+    if (head !== undefined && matches(head)) {
       out.push(lane);
       continue;
     }
@@ -201,3 +211,7 @@ export const filterLanes = (
   }
   return out;
 };
+
+/** How many cards the lanes hold in a column: the number its head shows. A lane's head is not a card. */
+export const columnCards = (lanes: readonly Lane[], columnId: number): number =>
+  lanes.reduce((n, lane) => n + (lane.cells.get(columnId)?.length ?? 0), 0);

@@ -22,6 +22,7 @@ import {
 } from "./icons.tsx";
 import {
   boardLanes,
+  columnCards,
   filterLanes,
   foldedByDefault,
   type Lane,
@@ -228,6 +229,10 @@ function LaneHead({
   const { t } = useI18n();
   const { head, progress } = lane;
   const name = head?.identifier ?? t("loop.lane.other");
+  // Where the parent itself is, once it has left Backlog (where a parent usually waits, so it goes unsaid).
+  const headColumn = columns.find(
+    (c) => c.name === head?.ticket?.column && c.stateType !== "backlog",
+  )?.name;
   let waiting = head?.ticket?.pending !== undefined ? 1 : 0;
   for (const tickets of lane.cells.values())
     waiting += tickets.filter((tk) => tk.pending !== undefined).length;
@@ -271,6 +276,8 @@ function LaneHead({
         </span>
       ) : null}
       {head?.ticket ? <PriorityBadge priority={head.ticket.priority} /> : null}
+      {headColumn !== undefined ? <span data-slot="loop-lane-fact">{headColumn}</span> : null}
+      {head?.ticket?.phase ? <TicketStage phase={head.ticket.phase} /> : null}
       <span data-slot="loop-lane-facts">
         {open
           ? null
@@ -351,6 +358,7 @@ function Column({
   lanes,
   laneOpen,
   ticketCount,
+  totalCount,
   filtered,
   openIdentifier,
   collapsed,
@@ -366,8 +374,9 @@ function Column({
   place: number;
   lanes: readonly Lane[];
   laneOpen: (lane: Lane) => boolean;
-  /** How many of the column's tickets the filter lets through. */
+  /** How many cards the column shows, and how many it has with no filter on. */
   ticketCount: number;
+  totalCount: number;
   filtered: boolean;
   openIdentifier?: string | undefined;
   collapsed: boolean;
@@ -381,13 +390,9 @@ function Column({
 }) {
   const { t } = useI18n();
   const { id, name: title, stateType } = column;
-  const totalCount = column.tickets.length;
-  const countLabel =
-    filtered && ticketCount !== totalCount
-      ? `${ticketCount}/${totalCount}`
-      : column.more
-        ? `${totalCount}+`
-        : `${totalCount}`;
+  // The board may hold only the newest of a long column: the count then says there are more.
+  const total = column.more ? `${totalCount}+` : `${totalCount}`;
+  const countLabel = filtered && ticketCount !== totalCount ? `${ticketCount}/${total}` : total;
   const density =
     stateType === "backlog" || stateType === "completed" || stateType === "canceled"
       ? "row"
@@ -658,7 +663,12 @@ export function Board({
   const isCollapsed = (id: number) => mine.columns.get(id) ?? folded.has(id);
   const setCollapsed = (id: number, collapsed: boolean) => {
     store.track("loop_board_expanded", { target: "column", expanded: !collapsed });
-    setView({ ...mine, columns: new Map(mine.columns).set(id, collapsed) });
+    // Back where it starts by itself, a column follows the board again (an empty review column opens when a ticket
+    // enters it) instead of staying as it was last put.
+    const next = new Map(mine.columns);
+    if (collapsed === folded.has(id)) next.delete(id);
+    else next.set(id, collapsed);
+    setView({ ...mine, columns: next });
   };
   const laneIsOpen = (lane: Lane) =>
     filtered
@@ -866,7 +876,8 @@ export function Board({
               place={index + 1}
               lanes={lanes}
               laneOpen={laneOpen}
-              ticketCount={filtered ? c.tickets.filter(matches).length : c.tickets.length}
+              ticketCount={columnCards(lanes, c.id)}
+              totalCount={columnCards(allLanes, c.id)}
               filtered={filtered}
               openIdentifier={openIdentifier}
               collapsed={isCollapsed(c.id)}

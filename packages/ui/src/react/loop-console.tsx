@@ -328,29 +328,31 @@ export function LoopConsole({
   return (
     <div data-slot="loop-console" data-kind="loop-console">
       <div data-slot="loop-console-list">
-        <SegmentedControl
-          data-kind="loop-console-filter"
-          aria-label={t("loop.console.filter")}
-          value={filter}
-          onValueChange={(value) => {
-            const picked = FILTERS.find((f) => f === value);
-            if (picked === undefined || picked === filter) return;
-            store.track("loop_console_filtered", { filter: picked });
-            setFilter(picked);
-          }}
-        >
-          <SegmentedControlIndicator />
-          {FILTERS.map((f) => (
-            <SegmentedControlItem key={f} value={f} data-filter={f}>
-              {t(`loop.console.filter.${f}`)}
-              {f !== "all" ? (
-                <span data-slot="loop-console-count" data-zero={counts[f] === 0 ? "" : undefined}>
-                  {counts[f]}
-                </span>
-              ) : null}
-            </SegmentedControlItem>
-          ))}
-        </SegmentedControl>
+        <div data-slot="loop-console-bar">
+          <SegmentedControl
+            data-kind="loop-console-filter"
+            aria-label={t("loop.console.filter")}
+            value={filter}
+            onValueChange={(value) => {
+              const picked = FILTERS.find((f) => f === value);
+              if (picked === undefined || picked === filter) return;
+              store.track("loop_console_filtered", { filter: picked });
+              setFilter(picked);
+            }}
+          >
+            <SegmentedControlIndicator />
+            {FILTERS.map((f) => (
+              <SegmentedControlItem key={f} value={f} data-filter={f}>
+                {t(`loop.console.filter.${f}`)}
+                {f !== "all" ? (
+                  <span data-slot="loop-console-count" data-zero={counts[f] === 0 ? "" : undefined}>
+                    {counts[f]}
+                  </span>
+                ) : null}
+              </SegmentedControlItem>
+            ))}
+          </SegmentedControl>
+        </div>
         {openIdentifier === undefined ? alert : null}
         {shows("needs") && hasNeeds ? (
           <section data-slot="loop-console-needs" aria-label={t("loop.notices")}>
@@ -500,11 +502,12 @@ export function LoopConsole({
           </section>
         ) : null}
 
-        {filter === "needs" && !hasNeeds && operator.length === 0 ? (
+        {filter === "needs" && !hasNeeds ? (
           <p data-slot="loop-console-idle">{t("loop.console.needs.empty")}</p>
         ) : null}
 
-        {shows("needs") && operator.length > 0 ? (
+        {/* Suggestions are not things that wait for a person: they are in the whole list, not under Needs you. */}
+        {filter === "all" && operator.length > 0 ? (
           <section data-slot="loop-console-operator" aria-label={t("loop.console.operator")}>
             <PageGroup title={t("loop.console.operator")}>
               <Notices projectKey={projectKey} notices={operator} onOpen={openNotice} />
