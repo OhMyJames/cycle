@@ -19,6 +19,7 @@ import type {
   PromptBlock,
   ProvidersRead,
   SessionSummary,
+  TeamStatus,
   UpdateState,
 } from "../api.ts";
 import type { Params } from "../i18n.ts";
@@ -135,6 +136,8 @@ export type AppState = {
   loop: LoopState;
   /** Each location's model providers as last read, or why they could not be. As connectors: only once asked about. */
   providers: Record<string, { read?: ProvidersRead; error?: string }>;
+  /** Each location's team (company) models as last read; `busy` while a refresh or reconnect is under way (CYC-302). */
+  team: Record<string, { status?: TeamStatus; error?: string; busy?: "refresh" | "reconnect" }>;
   /** Each location's vault keys (names only) as last read, or why they could not be. Read when the page is shown. */
   vault: Record<string, { keys?: string[]; error?: string }>;
   /**
@@ -193,6 +196,7 @@ export const initialState = (): AppState => ({
   connectors: {},
   loop: initialLoop(),
   providers: {},
+  team: {},
   vault: {},
   plugins: {},
   planUsage: {},
