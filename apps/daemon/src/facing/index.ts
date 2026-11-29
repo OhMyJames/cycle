@@ -15,6 +15,7 @@ import { registerPrompts } from "./prompts.ts";
 import { registerProviders } from "./providers.ts";
 import { registerSessions } from "./sessions.ts";
 import { registerStorage } from "./storage.ts";
+import { registerTeam } from "./team.ts";
 import { registerTerminals } from "./terminals.ts";
 import { registerTrust } from "./trust.ts";
 import { registerVault } from "./vault.ts";
@@ -40,6 +41,7 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
   registerPlugins(app, core);
   registerConnectors(app, core);
   registerProviders(app, core);
+  registerTeam(app, core);
   registerVault(app, core);
   return app;
 };

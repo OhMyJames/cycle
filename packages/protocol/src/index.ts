@@ -19,6 +19,7 @@ export * from "./queue.ts";
 export * from "./search.ts";
 export * from "./session-state.ts";
 export * from "./storage.ts";
+export * from "./team.ts";
 export * from "./terminal.ts";
 export * from "./vault.ts";
 export * from "./worktree.ts";

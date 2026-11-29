@@ -11,6 +11,8 @@ import {
   type Provider,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import type { CompanyModel } from "./team/portal-models.ts";
+import { TEAM_MODEL_PREFIX, vendorName } from "./team/portal-models.ts";
 
 /** A provider as the daemon stores it: what the owner sees, and the key. */
 export interface ProviderConfig extends Omit<ModelProvider, "hasKey"> {
@@ -150,4 +152,22 @@ export function modelInfos(config: ProviderConfig): ProviderModelInfo[] {
       },
     ];
   });
+}
+
+/** A team model as a session can choose it: grouped under the maker (`team:<vendor>`), never under the route. */
+export function teamModelInfo(model: CompanyModel): ProviderModelInfo {
+  const vendor = model.vendor ?? "team";
+  const name = vendorName(vendor);
+  const levels = model.reasoning ? getSupportedThinkingLevels(model) : [];
+  const efforts = EFFORTS.filter((effort) => levels.includes(effort));
+  return {
+    id: modelRef(TEAM_MODEL_PREFIX, model.id),
+    name: model.name,
+    description: name,
+    efforts: efforts.map((id) => ({ id, description: "" })),
+    defaultEffort: efforts.includes("medium") ? "medium" : (efforts[0] ?? null),
+    images: model.input.includes("image"),
+    contextWindow: model.contextWindow,
+    provider: { id: `team:${vendor}`, name },
+  };
 }

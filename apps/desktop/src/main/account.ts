@@ -93,6 +93,8 @@ export type SignOutHook = (account: {
   sub: string;
   /** Why the login ends: the person signed out, or someone else signed in over it. */
   reason: "sign_out" | "account_switch";
+  /** The same, for hooks that only ask whether someone else signed in over it. */
+  switched: boolean;
 }) => Promise<void>;
 
 /** Told after a sign-in has been completed (new, or back from `reauth`). */
@@ -128,6 +130,13 @@ export class Account {
 
   status(): AccountStatus {
     return this.#status;
+  }
+
+  /** Who is signed in (the provider's subject), or undefined when nobody is. */
+  sub(): string | undefined {
+    return this.#status.open && this.#saved?.refreshToken !== undefined
+      ? this.#saved.sub
+      : undefined;
   }
 
   /** Runs before every sign-out, and before a sign-in as someone else replaces the login. Returns what removes it. */
@@ -475,7 +484,7 @@ export class Account {
   async #runHooks(saved: SavedAccount, reason: "sign_out" | "account_switch"): Promise<void> {
     for (const hook of [...this.#hooks]) {
       try {
-        await hook({ sub: saved.sub, reason });
+        await hook({ sub: saved.sub, reason, switched: reason === "account_switch" });
       } catch (error) {
         this.#log(`a sign-out step failed (${kindOf(error)})`);
       }

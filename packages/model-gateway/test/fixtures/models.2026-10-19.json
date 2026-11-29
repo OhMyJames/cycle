@@ -1,0 +1,148 @@
+{
+  "data": [
+    {
+      "id": "deepseek/deepseek-flash",
+      "normalized_name": "Deepseek Flash",
+      "context_length": 1048576,
+      "max_input_tokens": 1048576,
+      "max_output_tokens": 393216,
+      "pricing": {
+        "prompt": "0.0000003000",
+        "completion": "0.0000012000",
+        "input_cache_read": "0.0000000060",
+        "input_cache_write": "0.0000000000"
+      },
+      "owned_by": "deepseek"
+    },
+    {
+      "id": "deepseek/deepseek-v4-pro",
+      "normalized_name": "Deepseek V4 Pro",
+      "context_length": 1048576,
+      "max_input_tokens": 1000000,
+      "max_output_tokens": 393216,
+      "pricing": {
+        "prompt": "0.0000013200",
+        "completion": "0.0000039600",
+        "input_cache_read": "0.0000000440",
+        "input_cache_write": "0.0000000000"
+      },
+      "owned_by": "deepseek"
+    },
+    {
+      "id": "magpie-claude-code/claude-haiku-5-5",
+      "name": "Claude Haiku 5.5",
+      "alias": "claude/claude-haiku-5-5",
+      "created": 1735689600,
+      "max_input_tokens": 1000000
+    },
+    {
+      "id": "magpie-claude-code/claude-opus-5-5",
+      "name": "Claude Opus 5.5",
+      "alias": "claude/claude-opus-5-5",
+      "created": 1735689600,
+      "max_input_tokens": 1000000
+    },
+    {
+      "id": "magpie-claude-code/claude-sonnet-5-5",
+      "name": "Claude Sonnet 5.5",
+      "alias": "claude/claude-sonnet-5-5",
+      "created": 1735689600,
+      "max_input_tokens": 1000000
+    },
+    {
+      "id": "magpie/glm-5.3",
+      "alias": "zcode/GLM-5.3",
+      "created": 0,
+      "context_length": 1000000,
+      "owned_by": "zcode"
+    },
+    {
+      "id": "magpie/glm-5.3-flash",
+      "alias": "zcode/GLM-5.3-Flash",
+      "created": 0,
+      "context_length": 1000000,
+      "owned_by": "zcode"
+    },
+    {
+      "id": "magpie/gpt-6-luna",
+      "alias": "group/gpt-6-luna",
+      "created": 0,
+      "context_length": 272000,
+      "owned_by": "codex"
+    },
+    {
+      "id": "magpie/gpt-6.1-sol",
+      "alias": "group/gpt-6-1-sol",
+      "created": 0,
+      "context_length": 500000,
+      "owned_by": "codex"
+    },
+    {
+      "id": "typesafe/jev-1.13.0",
+      "name": "Jev 1.13.0",
+      "normalized_name": "Jev 1.13.0",
+      "context_length": 65536,
+      "max_input_tokens": 65536,
+      "pricing": {
+        "prompt": "0.0000000420",
+        "completion": "0.0000000000"
+      },
+      "description": "TypeSafe's System One Model: Jev, version 1.13.0",
+      "owned_by": "typesafe"
+    },
+    {
+      "id": "typesafe/jev-latest",
+      "name": "Jev (latest)",
+      "normalized_name": "Jev 1.13.0",
+      "context_length": 65536,
+      "max_input_tokens": 65536,
+      "pricing": {
+        "prompt": "0.0000000420",
+        "completion": "0.0000000000"
+      },
+      "description": "The latest iteration of TypeSafe's System One Model: Jev",
+      "owned_by": "typesafe"
+    },
+    {
+      "id": "typesafe/jev-preview",
+      "name": "Jev (preview)",
+      "normalized_name": "Jev 1.13.0",
+      "context_length": 65536,
+      "max_input_tokens": 65536,
+      "pricing": {
+        "prompt": "0.0000000420",
+        "completion": "0.0000000000"
+      },
+      "description": "A preview version of `jev-latest`: should be better in most ways",
+      "owned_by": "typesafe"
+    }
+  ],
+  "extra_fields": {
+    "request_type": "list_models",
+    "routing_info": {},
+    "latency": 109,
+    "chunk_index": 0
+  },
+  "key_statuses": [
+    {
+      "key_id": "redacted-1",
+      "status": "success",
+      "provider": "typesafe"
+    },
+    {
+      "key_id": "redacted-2",
+      "status": "success",
+      "provider": "magpie-claude-code"
+    },
+    {
+      "key_id": "redacted-3",
+      "status": "success",
+      "provider": "magpie"
+    },
+    {
+      "key_id": "redacted-4",
+      "status": "success",
+      "provider": "deepseek"
+    }
+  ]
+}

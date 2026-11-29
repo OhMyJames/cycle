@@ -21,6 +21,8 @@ import {
   toContext,
   toResponseEvents,
 } from "./responses.ts";
+import { withoutRefusedFields } from "./team/company-request.ts";
+import { TEAM_PI_PROVIDER } from "./team/portal-models.ts";
 
 export interface StreamRequest {
   apiKey: string | null;
@@ -68,6 +70,17 @@ function piModels(): Models {
         "openai-completions": openAICompletionsApi(),
         "openai-responses": openAIResponsesApi(),
         "anthropic-messages": anthropicMessagesApi(),
+      },
+    }),
+  );
+  models.setProvider(
+    createProvider({
+      id: TEAM_PI_PROVIDER,
+      auth: { apiKey: { name: "Team models", resolve: async () => ({ auth: {} }) } },
+      models: [],
+      api: {
+        "openai-completions": withoutRefusedFields(openAICompletionsApi()),
+        "openai-responses": withoutRefusedFields(openAIResponsesApi()),
       },
     }),
   );

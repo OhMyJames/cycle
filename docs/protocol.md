@@ -106,6 +106,11 @@ ACP 方法和类型已对照 `@agentclientprotocol/sdk` 2.7.0 的 v2 稳定版 J
 | `_cycle/providers/catalog`   | 客户端 → daemon | daemon 处理:一种已知服务已知的模型                                                                            |
 | `_cycle/providers/save`      | 客户端 → daemon | daemon 处理:新增或修改一个服务商。key 只进不出                                                                |
 | `_cycle/providers/remove`    | 客户端 → daemon | daemon 处理:删除一个服务商                                                                                    |
+| `_cycle/team/status`         | 客户端 → daemon | daemon 处理:团队模型的连接状态和模型摘要,绝不含 token,见 §10 "团队模型"                                       |
+| `_cycle/team/set`            | 客户端 → daemon | daemon 处理:主进程单向下发本环境的个人 Virtual Key。token 只进不出                                            |
+| `_cycle/team/clear`          | 客户端 → daemon | daemon 处理:删除团队凭证和目录缓存,可选 `revoke: true`                                                        |
+| `_cycle/team/refresh`        | 客户端 → daemon | daemon 处理:用已存的 Key 重新读团队模型目录                                                                   |
+| `_cycle/team_changed`        | daemon → 客户端 | 团队状态或目录变了,参数 `{}`,客户端重读 `_cycle/team/status`                                                  |
 | `_cycle/plan_usage/read`     | 客户端 → daemon | daemon 处理:各 agent 账号的套餐用量,见 §8 "套餐用量"                                                          |
 | `_cycle/connectors/*`        | 客户端 → daemon | daemon 处理:管理 connector 和授权,见 §14                                                                      |
 | `_cycle/plugins/*`           | 客户端 → daemon | daemon 处理:浏览、安装、启停各 agent 的 plugin,见 §15                                                         |
@@ -828,6 +833,15 @@ session 里 ACP 的 `configOptions` 用 ACP 自己的字段表达同样的东西
 - daemon 缓存它见过的模型清单(含各模型的 `cycle/efforts`),叠加到 `_cycle/agents` 返回的 `configSchema` 的 `model.oneOf` 上(同样放在每项的 `_meta["cycle/efforts"]`),新 session 页据此在选模型时决定是否显示 effort、显示哪些档位。缓存只是提示,不做校验:真正可选的档位以 session 里 agent 报的为准。
 
 **自带模型(CYC-300,codex)。** 主人自己的模型服务商(`providers.json`,key 只在 daemon,任何答复只有 `hasKey`)的模型,id 是 `<服务商 id>/<模型 id>`。`_cycle/agents` 返回的 codex `configSchema` 的 `model.oneOf` 里,daemon 现算地追加它们,每项 `_meta["cycle/provider"] = {id, name}`,并带 `cycle/efforts`;这些项不进上面说的缓存。一个 session 要么在 agent 自己的模型上,要么在主人的模型上,由它开始时的模型决定:daemon 在发给 agent 的 `session/new`、`session/resume` 的 `_meta["cycle/model"]` 里带上这个模型。session 里 adapter 报的 `model` 选项只列同一种,另一种的 `setConfigOption` 被拒绝(`-32602`)。每个模型的可选档位由服务商在 pi-ai 清单里的支持集合决定,含 `max` 时不丢掉;上下文窗口是该模型的真实窗口,`usage_update.size` 报 Codex 的有效窗口(真实窗口的 95%)。服务商变化时 daemon 向所有客户端发 `_cycle/providers_changed`(参数 `{}`),客户端重读 `_cycle/providers/list` 和 `_cycle/agents`。决定见 `.agents/notes/2026-11-24-codex-own-models-through-a-pi-ai-gateway.md`。
+
+**团队模型(CYC-302,codex)。** 公司账号登录后,桌面端主进程为每个环境(本机、每个远端 daemon)各铸一把个人 Virtual Key,经 L1 单向交给该环境的 daemon;daemon 以 `0600` 存在自己的数据目录(`team-provider.json`,与 `providers.json` 分开,列入 agent 禁读清单),并立即用它读网关的 `/v1/models`。
+
+- `_cycle/team/set`:参数 `{sub, tokenId, token, label, gatewayUrl}`。`gatewayUrl` 只能是 `https:`,或 loopback(`127.0.0.1`、`localhost`、`[::1]`)上的 `http:`,不得带用户名或密码。答复是最新的 `TeamStatus`。
+- `_cycle/team/clear`:参数 `{revoke?: boolean}`。删本地凭证和目录缓存;`revoke: true` 时 daemon 先尽力用本地 Key 吊销一次(失败不阻塞删盘)。答复是最新状态。
+- `_cycle/team/status`、`_cycle/team/refresh`:参数 `{}`,答复 `TeamStatus`:`state`(`disconnected` / `connecting` / `connected` / `error`)、`sub`、`tokenId`、`label`、`reason`(`unauthorized` / `unreachable` / `gateway_error` / `empty_catalog` / `other` 或 `null`,固定词,不是报错正文)、`syncedAt`,以及 `models`(每项 `id`、`ref`、`name`、`vendor`、`vendorName`、`contextWindow`、`efforts`)。
+- **token 只进不出**:任何答复、通知和日志都不含 `token` 原文或原始异常堆栈。
+- 状态或目录变化时 daemon 向所有客户端发 `_cycle/team_changed`(参数 `{}`,不含密钥),成功拉到目录或清除时另发 `_cycle/providers_changed`,客户端重读 `_cycle/agents`。团队模型的引用是 `team/<网关模型 id>`,由 daemon 现算追加到 codex 的 `configSchema`,`_meta["cycle/provider"] = {id: "team:<vendor>", name: <厂商名>}`(`OpenAI` / `Anthropic` / `DeepSeek` / `Z.AI`),不进缓存。
+- 旧 daemon 不认这些方法时答 `-32601`,客户端当作未连接。
 
 agent 自己改了配置(例如 Claude 在 plan 模式里被批准后切回常规模式),通过 `config_option_update` 回报;daemon 把变化写进索引的 `config`,恢复时才不会把它改回去。
 

@@ -27,6 +27,7 @@ import { PluginsSlice } from "./plugins.ts";
 import { ProvidersSlice } from "./providers.ts";
 import { SessionsSlice, type SessionTarget } from "./sessions.ts";
 import { BLANK_KEY, viewKey } from "./state.ts";
+import { TeamSlice } from "./team.ts";
 import { TerminalsSlice } from "./terminals.ts";
 import { VaultSlice } from "./vault.ts";
 
@@ -96,6 +97,7 @@ export class AppStore extends StoreBase {
   readonly #providers = new ProvidersSlice(this.kit, (locationId) =>
     this.#locations.loadAgents(locationId),
   );
+  readonly #team = new TeamSlice(this.kit);
   readonly #plugins = new PluginsSlice(this.kit, this.#connectors);
   dismissError = (): void => this.set({ error: undefined });
 
@@ -217,6 +219,9 @@ export class AppStore extends StoreBase {
         return;
       case "providers":
         this.#providers.changed(event.locationId);
+        return;
+      case "team":
+        this.#team.changed(event.locationId);
         return;
       case "plugins":
         this.#plugins.changed(event.locationId, event.agentId);
@@ -459,6 +464,9 @@ export class AppStore extends StoreBase {
 
   // ---- model providers (docs/protocol.md §10) ----
 
+  loadTeam = this.#team.load;
+  refreshTeam = this.#team.refresh;
+  reconnectTeam = this.#team.reconnect;
   loadProviders = this.#providers.load;
   providerCatalog = this.#providers.catalog;
   saveProvider = this.#providers.save;
