@@ -661,6 +661,11 @@ function AppWindow() {
             />
           )}
           <PendingRequest
+            sessionKey={
+              view !== undefined && !view.loading
+                ? viewKey(view.locationId, view.sessionId)
+                : undefined
+            }
             permissions={view?.permissions ?? []}
             conversation={conversation}
             connected={connected}

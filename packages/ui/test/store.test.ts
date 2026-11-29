@@ -557,14 +557,39 @@ test("a notification pressed shows that session, on whichever host", async () =>
   expect(script.named("openSession").at(-1)).toEqual(["openSession", "local", "s1"]);
 });
 
-test("a notification about a session that is gone shows nothing and says nothing", async () => {
+test("a notification pressed with a locating intent records the permission to bring into view", async () => {
+  const script = fakeBridge({ connected: true });
+  const store = new AppStore(script.bridge);
+  await store.start();
+  script.emit({
+    type: "focus-session",
+    locationId: "local",
+    sessionId: "s1",
+    focus: "pending-permission",
+  });
+  for (let i = 0; i < 100 && script.named("openSession").length === 0; i += 1) await Bun.sleep(5);
+  expect(store.getState().locatePermission).toEqual({ locationId: "local", sessionId: "s1" });
+  store.clearLocatePermission();
+  expect(store.getState().locatePermission).toBeUndefined();
+});
+
+test("a notification without a locating intent leaves nothing to locate", async () => {
+  const script = fakeBridge({ connected: true });
+  const store = new AppStore(script.bridge);
+  await store.start();
+  await store.focusSession("local", "s1");
+  expect(store.getState().locatePermission).toBeUndefined();
+});
+
+test("a notification about a session that is gone says so", async () => {
   const script = fakeBridge({ connected: true });
   const store = new AppStore(script.bridge);
   await store.start();
   await store.focusSession("local", "gone");
   expect(store.getState().selectedSession).toBeUndefined();
   expect(script.named("openSession")).toEqual([]);
-  expect(store.getState().error).toBeUndefined();
+  expect(store.getState().error).toEqual({ key: "session.notFound" });
+  expect(store.getState().locatePermission).toBeUndefined();
 });
 
 test("a session deleted elsewhere takes its view, its draft and its place as the open one with it", async () => {

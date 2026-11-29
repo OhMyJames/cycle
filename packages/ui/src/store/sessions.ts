@@ -255,10 +255,23 @@ export class SessionsSlice {
   }
 
   /** Shows a session of any location: a notification about it was pressed. */
-  focus = async (locationId: string, sessionId: string): Promise<void> => {
-    if (!this.#kit.state().sessions[locationId]?.some((s) => s.sessionId === sessionId)) return;
+  focus = async (
+    locationId: string,
+    sessionId: string,
+    locate?: "pending-permission",
+  ): Promise<void> => {
+    const { state, set } = this.#kit;
+    if (!state().sessions[locationId]?.some((s) => s.sessionId === sessionId && !s.archived)) {
+      // Gone (removed, archived) or never listed: say so instead of doing nothing.
+      set({ error: { key: "session.notFound" } });
+      return;
+    }
+    if (locate !== undefined) set({ locatePermission: { locationId, sessionId } });
     await this.select(locationId, sessionId);
   };
+
+  /** The waiting request was brought into view (or there is none): stop looking for it. */
+  clearLocate = (): void => this.#kit.set({ locatePermission: undefined });
 
   /**
    * Opens a session, on the location it is on. A location that is away still lists its sessions, as they were: one that was
