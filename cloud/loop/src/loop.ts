@@ -67,3 +67,84 @@ export const idleIntervalMs = (
   flagSeconds: number | undefined,
   tuningSeconds: number | undefined,
 ) => (flagSeconds ?? tuningSeconds ?? 60) * 1000;
+
+/** A FIFO async semaphore for `maxConcurrent` (CYC-398). `close()` wakes every waiter without a permit. */
+export type Gate = {
+  readonly max: number;
+  /** Steps running now. */
+  active: () => number;
+  /** Steps waiting for a permit. */
+  waiting: () => number;
+  /** Resolves true with a permit (give it back with `release`), or false once the gate is closed. */
+  acquire: (onQueued?: () => void) => Promise<boolean>;
+  release: () => void;
+  /** Stop: every waiter resolves false now, and later `acquire`s too. */
+  close: () => void;
+};
+
+export const createGate = (max: number): Gate => {
+  if (!Number.isSafeInteger(max) || max < 1)
+    throw new Error("A gate takes a whole number of 1 or more.");
+  let active = 0;
+  let closed = false;
+  const queue: Array<(ok: boolean) => void> = [];
+  return {
+    max,
+    active: () => active,
+    waiting: () => queue.length,
+    acquire: (onQueued) => {
+      if (closed) return Promise.resolve(false);
+      if (active < max && queue.length === 0) {
+        active += 1;
+        return Promise.resolve(true);
+      }
+      return new Promise<boolean>((resolve) => {
+        queue.push(resolve);
+        onQueued?.();
+      });
+    },
+    release: () => {
+      const next = queue.shift();
+      // The permit passes straight to the head of the queue, so `active` stays the same.
+      if (next !== undefined) next(true);
+      else active = Math.max(0, active - 1);
+    },
+    close: () => {
+      closed = true;
+      for (const resolve of queue.splice(0)) resolve(false);
+    },
+  };
+};
+
+/**
+ * Wraps a Project's step so all Projects together run at most `gate.max` steps. A worker over the limit waits; a closed
+ * gate gives `idle` without running the step. Logs carry only the name and counts.
+ */
+export const gateStep = (
+  step: () => Promise<{ status: string }>,
+  gate: Gate,
+  name: string,
+  log: (line: string) => void,
+  warnAfterMs = 30_000,
+): (() => Promise<{ status: string }>) => {
+  return async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ok = await gate.acquire(() => {
+      log(
+        `[${name}] waiting for a slot (running ${gate.active()}/${gate.max}, queued ${gate.waiting()})`,
+      );
+      timer = setTimeout(() => {
+        log(
+          `[${name}] still waiting for a slot after ${warnAfterMs}ms (running ${gate.active()}/${gate.max}, queued ${gate.waiting()})`,
+        );
+      }, warnAfterMs);
+    });
+    if (timer !== undefined) clearTimeout(timer);
+    if (!ok) return { status: "idle" };
+    try {
+      return await step();
+    } finally {
+      gate.release();
+    }
+  };
+};
