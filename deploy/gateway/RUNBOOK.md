@@ -32,6 +32,7 @@ sudo install -o root -g root -m 0755 deploy/gateway/deploy.sh /usr/local/sbin/de
 在 `clawdot-sso`（`https://sso.shrimpdot.ai`）创建机密 OAuth2/OpenID Provider + Application `cycle-gateway`（或在 `hosts/infra-sgp/clawdot-sso/deploy/blueprints/` 添加 Blueprint）：
 
 - Client type：**Confidential**
+- Grant types：**`authorization_code`**（注意：通过 Authentik API / Blueprint 创建 OAuth2 Provider 时默认 `grant_types` 可能为空 `[]`，会导致授权请求被拒并报 `Invalid grant_type for provider` / `invalid_request`）
 - Redirect URI（strict）：`https://cycle.ops.shrimpdot.ai/gateway/oauth/callback`
 - Scopes：`openid`、`email`、`profile`
 - 将生成的 `client_id`、`client_secret` 和 `https://sso.shrimpdot.ai/application/o/cycle-gateway/` 写入 `/opt/cycle-gateway/.env`。
