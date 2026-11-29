@@ -3451,7 +3451,7 @@ test("Task Graph: a QA node retried from the graph runs as QA, never as a Dev no
   expect(qaNode).toMatchObject({ status: "passed", verdict: "pass", report: null });
 });
 
-test("Task Graph: whole-item verify failing in a run with an open QA node skips it and schedules the fix", async () => {
+test("Task Graph: whole-item verify failing in a run with an open QA node skips it and reopens the last Dev node", async () => {
   const s = await setupFullFlow([fullFlowIssue({ columnId: 23 })], fourDocs(), {
     dev: [done(), done(), done()],
     qa: [],
@@ -3462,6 +3462,7 @@ test("Task Graph: whole-item verify failing in a run with an open QA node skips 
   await s.pipeline.step();
   const graph = await s.store.loadGraph("CYC-1");
   expect(graph?.nodes.find((n) => n.id === "qa-1")?.status).toBe("skipped");
-  expect(graph?.nodes.find((n) => n.id === "fix-1")).toBeDefined();
-  expect(graph?.nodes.find((n) => n.id === "fix-1")?.dependsOn).toContain("qa-1");
+  expect(graph?.nodes.find((n) => n.id === "fix-1")).toBeUndefined();
+  const lastDev = graph?.nodes.filter((n) => n.role === "dev").at(-1);
+  expect(lastDev).toMatchObject({ status: "blocked" });
 });

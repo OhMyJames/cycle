@@ -19,6 +19,7 @@ import {
 } from "../src/index.ts";
 import {
   LoopCardSchema,
+  LoopColumnSchema,
   LoopGraphActionSchema,
   LoopGraphActParamsSchema,
   LoopGraphActResultSchema,
@@ -513,4 +514,49 @@ test("a timeline step parses with and without the graph node fields", () => {
   });
   expect(full.nodeRole).toBe("design");
   expect(LoopTimelineStepSchema.safeParse({ ...step, nodeRole: "review" }).success).toBe(false);
+});
+
+test("LoopColumnSchema and LoopCardSchema take the new optional board fields", () => {
+  const card = {
+    key: "CYC-2",
+    title: "t",
+    type: null,
+    priority: null,
+    labels: [],
+    pendingReason: null,
+    phase: null,
+  };
+  const column = { id: 1, name: "Todo", stateType: "unstarted", cards: [card] };
+  expect(LoopColumnSchema.safeParse(column).success).toBe(true);
+  for (const role of ["progress", "review", "blocked", null]) {
+    expect(LoopColumnSchema.safeParse({ ...column, role }).success).toBe(true);
+  }
+  expect(LoopColumnSchema.safeParse({ ...column, role: "done" }).success).toBe(false);
+
+  const full = {
+    ...card,
+    actions: ["approve", "to_todo"],
+    chat: "new",
+    statusSince: "2026-11-28T00:00:00.000Z",
+    eligibility: { ok: false, codes: ["missing_criteria", "unknown"], summary: "缺少验收标准" },
+  };
+  expect(LoopCardSchema.safeParse(full).success).toBe(true);
+  expect(LoopCardSchema.safeParse({ ...full, statusSince: null }).success).toBe(true);
+  const ok = { ok: true, codes: [], summary: null };
+  expect(LoopCardSchema.safeParse({ ...card, eligibility: ok }).success).toBe(true);
+  expect(LoopCardSchema.safeParse({ ...full, actions: ["delete"] }).success).toBe(false);
+  expect(LoopCardSchema.safeParse({ ...full, chat: "x" }).success).toBe(false);
+  expect(LoopCardSchema.safeParse({ ...full, statusSince: "" }).success).toBe(false);
+  expect(
+    LoopCardSchema.safeParse({
+      ...card,
+      eligibility: { ok: false, codes: ["nope"], summary: null },
+    }).success,
+  ).toBe(false);
+  expect(
+    LoopCardSchema.safeParse({
+      ...card,
+      eligibility: { ok: false, codes: ["unknown"], summary: "x".repeat(141) },
+    }).success,
+  ).toBe(false);
 });

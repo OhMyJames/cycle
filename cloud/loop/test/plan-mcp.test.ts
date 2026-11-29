@@ -792,3 +792,17 @@ test("a persistent 500 reads as a network error", () => {
   expect(isNetworkError("tracker get_issue_by_number: HTTP 500")).toBe(true);
   expect(isNetworkError("tracker get_issue_by_number: HTTP 404")).toBe(false);
 });
+
+test("toIssue reads statusSince and updatedAt, null when missing or not a non-empty string", () => {
+  const base = { id: 1, sequenceNumber: 1, columnId: 2 };
+  const read = toIssue(
+    { ...base, statusSince: "2026-01-02T03:04:05Z", updatedAt: "2026-01-03T00:00:00Z" },
+    "CYC",
+  );
+  expect(read.statusSince).toBe("2026-01-02T03:04:05Z");
+  expect(read.updatedAt).toBe("2026-01-03T00:00:00Z");
+  const bare = toIssue({ ...base, statusSince: "", updatedAt: 5 }, "CYC");
+  expect(bare.statusSince).toBeNull();
+  expect(bare.updatedAt).toBeNull();
+  expect(toIssue(base, "CYC").statusSince).toBeNull();
+});

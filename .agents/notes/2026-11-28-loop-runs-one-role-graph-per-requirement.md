@@ -43,7 +43,7 @@ CYC-507 中以下部分**不变**:一级工单是业务单位，开发类需求�
 ## Consequences
 
 - 新增事件或角色时，改的是流程定义，不是 Loop 核心。同一个 PR 审阅任务可以服务 Loop 自己的工单和人开的 PR(权限见 [Loop 迁到独立主机、接 webhook、审阅并合并任意 PR](2026-11-28-loop-on-a-host-takes-webhooks-and-merges-any-pr.md))。
-- 需要改造的地方:`loop.db` 的图结构要支持角色、输入、产物和结论(CYC-552 已实现：`graph_nodes` 增加 `inputs`、`artifacts`、`verdict_ref`，Dev、QA、调研、设计节点运行时写入;`loop/*` API 透出这些字段,`loop/timeline/list` 的步骤带 `nodeRole`、`verdict`、`verdictRef`、`artifacts`;桌面端工单抽屉的执行图和 Timeline 的 DAG 显示角色、产物、结论及其所验版本,有执行图时抽屉不再显示线性步骤条);引擎要支持"登记等待、释放 worker、被事件唤醒"(CYC-550 已对 CI 实现：开发工单读一次 CI，没结果就登记等待并释放 worker，由检查器的信号或复查时间唤醒;其他等待仍待迁移);`review()` 要拆成只交付"针对某个 SHA 的结论"的审阅任务;自测失败目前会开新的修复节点和新 session,要改为回到当前 session;调研流程要并入单节点图;`loop/*` API 和桌面端的图视图已按上面调整(CYC-552)。
+- 需要改造的地方:`loop.db` 的图结构要支持角色、输入、产物和结论(CYC-552 已实现：`graph_nodes` 增加 `inputs`、`artifacts`、`verdict_ref`，Dev、QA、调研、设计节点运行时写入;`loop/*` API 透出这些字段,`loop/timeline/list` 的步骤带 `nodeRole`、`verdict`、`verdictRef`、`artifacts`;桌面端工单抽屉的执行图和 Timeline 的 DAG 显示角色、产物、结论及其所验版本,有执行图时抽屉不再显示线性步骤条);引擎要支持"登记等待、释放 worker、被事件唤醒"(CYC-550 已对 CI 实现：开发工单读一次 CI，没结果就登记等待并释放 worker，由检查器的信号或复查时间唤醒;其他等待仍待迁移);`review()` 要拆成只交付"针对某个 SHA 的结论"的审阅任务;自测失败回到当前 session(CYC-551 已实现：节点局部验证和整单验收失败都留在 Dev 节点的原会话里修，按 `maxFixRounds` 封顶，不再追加 `fix-*` 节点；QA、CI、PR 评审拒绝仍由图追加返工节点);调研流程要并入单节点图;`loop/*` API 和桌面端的图视图已按上面调整(CYC-552)。
 - 引擎边界不变(`scripts/boundaries.ts`):按仓库、PR、提交定位实例的规则放在各流程里，引擎只认不透明的 key。
 - 除上面标明已实现的部分外，均未实现、未验证。
 

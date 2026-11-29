@@ -1,0 +1,297 @@
+// CYC-551: a Dev node's self-test includes the whole-item acceptance, and a failure is fixed in the node's own session.
+import { expect, test } from "bun:test";
+import { CriteriaBook } from "../src/criteria.ts";
+import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
+import { type Exec, SessionLost } from "../src/types.ts";
+import { fourDocs, fullFlowIssue, setupFullFlow } from "./full-flow-helpers.ts";
+import { CHECKED, done, makeExec, PASS, REVIEW_MERGE } from "./helpers.ts";
+
+const FAIL = `${CHECKED}<verdict>{"pass":false,"findings":[{"severity":"major","where":"a.ts","problem":"p","fix":"f"}]}</verdict>`;
+const REVIEW_REJECT = `${CHECKED}<review>{"decision":"reject","summary":"missing edge-case handling","reasons":["empty input is not handled"],"findings":[{"severity":"major","where":"packages/client/src/a.ts","problem":"throws on empty input","fix":"return early"}]}</review>`;
+
+const twoNodePlan = `# Plan
+
+## 执行图
+
+\`\`\`json
+{
+  "nodes": [
+    { "id": "n1", "title": "新增表结构", "goal": "在 schema.ts 新增表", "dependsOn": [], "verify": ["bun test ./cloud/loop/test/db.test.ts"] },
+    { "id": "n2", "title": "接入引擎", "goal": "在 devFlow 里驱动节点循环", "dependsOn": ["n1"], "verify": ["bun test ./cloud/loop/test/pipeline.test.ts"] }
+  ]
+}
+\`\`\`
+`;
+
+type S = Awaited<ReturnType<typeof setupFullFlow>>;
+
+/** `bun run check` is the whole-item gate here (the nodes verify with `bun test`). `failing(n)` judges its n-th run. */
+const build = (s: S, opts: { maxFixRounds?: number; failing: (n: number) => boolean }) => {
+  const base = makeExec(s.world);
+  const counter = { checks: 0 };
+  const exec: Exec = async (argv, o) => {
+    if (argv.join(" ") === "bun run check") {
+      counter.checks++;
+      if (opts.failing(counter.checks)) return { code: 1, output: "gate boom", timedOut: false };
+    }
+    return base(argv, o);
+  };
+  const pipeline = new Pipeline({
+    config: { ...s.cfg, maxFixRounds: opts.maxFixRounds ?? 3, maxVerifyRetries: 0 },
+    tracker: s.tracker,
+    sessions: s.sessions,
+    exec,
+    store: s.store,
+    clock: { now: () => new Date("2026-11-25T00:00:00Z") },
+    log: () => {},
+    env: { PATH: "/bin", GH_TOKEN: "secret", AUTO_LOOP_PLAN_KEY: "k" },
+    sleep: async () => {},
+    stopped: () => false,
+  } as Deps);
+  return { pipeline, counter };
+};
+
+const devTitles = (s: S) => s.sessions.titles.filter((c) => c.role === "dev").map((c) => c.title);
+const devPrompts = (s: S) => s.sessions.prompts.filter((p) => p.role === "dev");
+const wholeVerifies = async (s: S) =>
+  (await s.store.events()).filter((e) => e.kind === "verify").length;
+
+const setupTwoNodes = async (script: Parameters<typeof setupFullFlow>[2]) => {
+  const s = await setupFullFlow([fullFlowIssue()], fourDocs(), script);
+  s.tracker.docContent[103] = twoNodePlan;
+  return s;
+};
+
+test("the last node failing the whole-item verify is fixed in its own session: no fix-* node, no round", async () => {
+  const s = await setupTwoNodes({
+    dev: [done(), done(), done("<progress>done: fixed the gate\nnext: qa</progress>")],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  const { pipeline } = build(s, { failing: (n) => n === 1 });
+  expect((await pipeline.step()).status).toBe("delivered");
+
+  expect(devTitles(s)).toEqual(["[CYC-1 · n1] Dev", "[CYC-1 · n2] Dev"]);
+  const prompts = devPrompts(s);
+  expect(prompts).toHaveLength(3);
+  expect(prompts[2]?.sessionId).toBe(prompts[1]?.sessionId);
+  expect(prompts[2]?.prompt).toContain("gate boom");
+  const graph = await s.store.loadGraph("CYC-1");
+  expect(graph?.nodes.some((n) => n.id.startsWith("fix-"))).toBe(false);
+  expect(graph?.nodes.find((n) => n.id === "n2")).toMatchObject({ status: "passed", rounds: 1 });
+  expect((await s.store.load("CYC-1"))?.round).toBe(0);
+  const failed = (await s.store.events()).filter((e) => e.kind === "graph_node_failed");
+  expect(failed).toHaveLength(1);
+  expect(failed[0]).toMatchObject({ nodeId: "n2", scope: "whole", blocked: false });
+});
+
+test("the last node passing both checks runs the whole-item verify once, then goes to QA", async () => {
+  const s = await setupTwoNodes({
+    dev: [done(), done()],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  const { pipeline } = build(s, { failing: () => false });
+  expect((await pipeline.step()).status).toBe("delivered");
+  expect(await wholeVerifies(s)).toBe(1);
+  const events = (await s.store.events()).map((e) => e.kind);
+  expect(events.filter((k) => k === "graph_completed")).toHaveLength(1);
+  expect(events).not.toContain("graph_node_failed");
+  const graph = await s.store.loadGraph("CYC-1");
+  expect(graph?.nodes.map((n) => [n.id, n.status, n.commitSha])).toEqual([
+    ["n1", "passed", "abc"],
+    ["n2", "passed", "abc"],
+    ["qa-1", "passed", "abc"],
+  ]);
+});
+
+test("a first node is not whole-verified: only the last one is", async () => {
+  const s = await setupTwoNodes({
+    dev: [done(), done(), done()],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  // The gate fails on its first run, which must be after n1 passed: n1 never ran it.
+  const { pipeline } = build(s, { failing: (n) => n === 1 });
+  await pipeline.step();
+  const graph = await s.store.loadGraph("CYC-1");
+  expect(graph?.nodes.find((n) => n.id === "n1")?.rounds).toBe(0);
+});
+
+test("whole-item failures count against maxFixRounds, block the node, and a put-back resets and resumes in the same session", async () => {
+  const s = await setupTwoNodes({
+    dev: [done(), done(), done(), done()],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  let gateBroken = true;
+  const { pipeline } = build(s, { maxFixRounds: 2, failing: () => gateBroken });
+  expect((await pipeline.step()).status).toBe("blocked");
+  let graph = await s.store.loadGraph("CYC-1");
+  expect(graph?.nodes.find((n) => n.id === "n2")).toMatchObject({ status: "blocked", rounds: 2 });
+  expect(graph?.nodes.some((n) => n.id.startsWith("fix-"))).toBe(false);
+  expect(devTitles(s)).toEqual(["[CYC-1 · n1] Dev", "[CYC-1 · n2] Dev"]);
+  const sessionId = graph?.nodes.find((n) => n.id === "n2")?.sessionId;
+
+  gateBroken = false;
+  (s.tracker.issues[0] as { columnId: number }).columnId = 22;
+  expect((await pipeline.step()).status).toBe("delivered");
+  graph = await s.store.loadGraph("CYC-1");
+  expect(graph?.nodes.find((n) => n.id === "n2")).toMatchObject({
+    status: "passed",
+    rounds: 0,
+    sessionId,
+  });
+  expect(devTitles(s)).toEqual(["[CYC-1 · n1] Dev", "[CYC-1 · n2] Dev"]);
+});
+
+/** A run whose Dev nodes n1 and n2 passed and which enters `verify` with no node open (resumed from qa/ci). */
+const seedDirectVerify = async (s: S) => {
+  const nowIso = "2026-11-25T00:00:00Z";
+  await s.store.saveCriteria(
+    "CYC-1",
+    CriteriaBook.fromSpecs([{ text: "check", verify: [["bun", "run", "check"]] }]),
+  );
+  const dev = (id: string, position: number, dependsOn: string[]) => ({
+    id,
+    position,
+    origin: "planned" as const,
+    title: id,
+    goal: id,
+    dependsOn,
+    filesHint: [],
+    verify: ["bun test ./cloud/loop/test/db.test.ts"],
+    status: "passed" as const,
+    sessionId: `old-${id}`,
+    commitSha: "abc",
+    rounds: 0,
+    lastError: null,
+    summary: null,
+    startedAt: nowIso,
+    finishedAt: nowIso,
+    role: "dev" as const,
+    verdict: null,
+    report: null,
+    inputs: [],
+    artifacts: [],
+    verdictRef: null,
+  });
+  await s.store.saveGraph({
+    runKey: "CYC-1",
+    source: "plan_doc",
+    revision: 1,
+    currentNodeId: "n2",
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    nodes: [dev("n1", 0, []), dev("n2", 1, ["n1"])],
+  });
+  await s.store.save({
+    key: "CYC-1",
+    kind: "dev",
+    issueId: 1,
+    issueNumber: 1,
+    title: "Test",
+    phase: "verify",
+    round: 0,
+    worktree: "/wt/auto/cyc-1",
+    localBranch: "worktree-auto/cyc-1",
+    remoteBranch: "auto/cyc-1",
+    devSessionId: "old-n2",
+    qaSessionId: null,
+    replacedSessions: [],
+    blockedReason: null,
+    resumeFrom: null,
+    findings: null,
+    cleanedAt: null,
+    cleanupNote: null,
+    startedAt: nowIso,
+    updatedAt: nowIso,
+    dev: {
+      ciRound: 0,
+      ciFailedSha: null,
+      ciWait: null,
+      nodeModulesReleased: false,
+      conflictRound: 0,
+      conflict: null,
+      resolvedFiles: [],
+      reviewSessionId: null,
+      prUrl: null,
+      fullFlowDocs: fourDocs().map((d) => ({ id: d.id, title: d.title, version: d.version })),
+      activeNodeId: null,
+    },
+  });
+};
+
+test("a direct verify failure reopens the last Dev node in its old session", async () => {
+  const s = await setupTwoNodes({ dev: [done()], qa: [done(PASS)], review: [done(REVIEW_MERGE)] });
+  await seedDirectVerify(s);
+  const { pipeline } = build(s, { failing: (n) => n === 1 });
+  expect((await pipeline.step()).status).toBe("delivered");
+  expect(devTitles(s)).toEqual([]);
+  expect(devPrompts(s).map((p) => p.sessionId)).toEqual(["old-n2"]);
+  expect(devPrompts(s)[0]?.prompt).toContain("gate boom");
+  const graph = await s.store.loadGraph("CYC-1");
+  expect(graph?.nodes.some((n) => n.id.startsWith("fix-"))).toBe(false);
+  expect(graph?.nodes.find((n) => n.id === "n2")).toMatchObject({ status: "passed", rounds: 1 });
+  expect((await s.store.load("CYC-1"))?.round).toBe(0);
+});
+
+test("a lost session on the reopened node is taken over inside the same node", async () => {
+  const s = await setupTwoNodes({
+    dev: [new SessionLost("gone"), done()],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  await seedDirectVerify(s);
+  const { pipeline } = build(s, { failing: (n) => n === 1 });
+  expect((await pipeline.step()).status).toBe("delivered");
+  expect(devTitles(s)).toEqual(["[CYC-1 · n2] Dev"]);
+  const graph = await s.store.loadGraph("CYC-1");
+  expect(graph?.nodes.some((n) => n.id.startsWith("fix-"))).toBe(false);
+  const n2 = graph?.nodes.find((n) => n.id === "n2");
+  expect(n2?.sessionId).not.toBe("old-n2");
+  expect(devPrompts(s).at(-1)?.prompt).toContain("gate boom");
+});
+
+test("QA rejection still appends fix-1 in a new session; fix-1 failing the whole-item verify stays in its own session", async () => {
+  const s = await setupTwoNodes({
+    dev: [done(), done(), done(), done()],
+    qa: [done(FAIL), done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  // Whole verify #1 runs the gate twice (layer, criterion); #2 (after fix-1) fails on its layer: the 3rd gate run.
+  const { pipeline } = build(s, { failing: (n) => n === 3 });
+  expect((await pipeline.step()).status).toBe("delivered");
+  expect(devTitles(s)).toEqual(["[CYC-1 · n1] Dev", "[CYC-1 · n2] Dev", "[CYC-1 · fix-1] Dev"]);
+  const graph = await s.store.loadGraph("CYC-1");
+  expect(graph?.nodes.filter((n) => n.id.startsWith("fix-")).map((n) => n.id)).toEqual(["fix-1"]);
+  expect(graph?.nodes.find((n) => n.id === "fix-1")).toMatchObject({ status: "passed", rounds: 1 });
+  const prompts = devPrompts(s);
+  expect(prompts).toHaveLength(4);
+  expect(prompts[3]?.sessionId).toBe(prompts[2]?.sessionId);
+});
+
+test("a PR review rejection still appends a fix-1 node and a new Dev session", async () => {
+  const s = await setupTwoNodes({
+    dev: [done(), done(), done()],
+    qa: [done(PASS), done(PASS)],
+    review: [done(REVIEW_REJECT), done(REVIEW_MERGE)],
+  });
+  const { pipeline } = build(s, { failing: () => false });
+  const turn = s.sessions.turn.bind(s.sessions);
+  s.world.headSha = "sha-1";
+  s.sessions.turn = async (id, prompt, ctx) => {
+    const out = await turn(id, prompt, ctx);
+    if (ctx.role === "dev" && s.sessions.prompts.filter((p) => p.role === "dev").length === 3)
+      s.world.headSha = "sha-2";
+    return out;
+  };
+
+  expect((await pipeline.step()).status).toBe("delivered");
+  expect(devTitles(s)).toEqual(["[CYC-1 · n1] Dev", "[CYC-1 · n2] Dev", "[CYC-1 · fix-1] Dev"]);
+  const graph = await s.store.loadGraph("CYC-1");
+  expect(graph?.nodes.find((n) => n.id === "fix-1")).toMatchObject({
+    origin: "fix",
+    status: "passed",
+  });
+});

@@ -1273,6 +1273,16 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 - **退避和冷启动**:轮询只在"有新事件"或"服务连不上"时强制重读 `runs/list`;某个 Project 的 `events/list` 持续报错(非连接问题)不触发重读,只对这个 Project 按 1、2、4…个周期(最多 30)退避,其他 Project 照常。单次读不到 `runs/list` 不翻转运行态,连续 3 次读不到才算连不上。`runs/list` 的任何错误(含某个 Project 的 `-32603`)都按读不到处理,不细分到 Project。`chat` 由 Loop 服务决定,桌面端不读 `runs/list` 来判断它;运行态变了,桌面端只重读看板和当前工单页。页面第一次读运行态之后才开始轮询。第一次把某 Project 的日志读到末尾,那之前的事件算历史,不当新事件。
 - **埋点**:`loop_runs_read`(`result`: `ok`/`disconnected`)。
 
+### 看板字段(`loop/board/get`,CYC-557)
+
+在原有 `{project, columns, stale, readAt}` 上新增以下字段,**全部可选**,按"只增不改"兼容:
+
+- 列 `role`:`"progress"`(进行中)、`"review"`(评审中)、`"blocked"`(阻塞)或 `null`。由 Loop 按 `stateType === "started"` 列的看板顺序(第 1、2、3 个)推断,不按列名;Backlog、Todo、Paused、Done、Canceled 及多出的 started 列为 `null`。桌面端读它,不再自己按位置猜。
+- 卡片 `actions`、`chat`:人能对这张卡做的操作和能否对话,规则与 `loop/ticket/get` 完全一致。
+- 卡片 `statusSince`:进入当前列的 ISO 时间,tracker 没给时为 `null`。传时间戳而不是时长,客户端自己算相对时间。
+- 卡片 `eligibility`:`{ok, codes, summary}`,能不能交给 Loop。**只有 Backlog 和 Todo(`backlog`、`unstarted`)列的卡片带它**,其余列省略。`ok: true` 时 `codes` 为空、`summary` 为 `null`;否则 `codes` 非空,`summary` 是不超过 140 字的简短中文说明,不含工单正文、评论或 tracker 错误原文。`codes` 固定枚举:`unsupported_type`(类型不是 Loop 领的,含 Epic)、`has_subtasks`、`blocked_by_issue`、`missing_description`、`missing_sections`、`missing_criteria`、`too_many_criteria`、`invalid_verify`、`conclusion_written`、`full_flow_docs`、`unknown`(暂未能检查,稍后刷新)。判定与 Loop 预检共用同一套规则。
+- **兼容**:旧桌面端的 schema 默认丢弃未知字段,不报错;新桌面端遇到旧服务端(字段缺失)时降级,不显示在列时长和资格提示,角色按旧办法处理。这些字段只在 `@cycle/protocol/loop` 里,不影响 daemon。
+
 ### 工单状态按钮(桌面端写 itsaplan,CYC-387)
 
 写入不经过 Loop 服务:桌面主进程用使用者自己的 key 直接写 itsaplan,审计上分得清是人批准的。页面只有三个按钮,不支持拖动:
