@@ -12,8 +12,9 @@ produces: review-verdict
 access: readonly
 agent:
   harness: codex
-  model: gpt-5.4
-  effort: high`;
+  codex:
+    model: gpt-5.4
+    effort: high`;
 const ALL = Object.keys(ROLES) as SessionRole[];
 
 test("a profile is its YAML header and its body as the instructions", () => {
@@ -23,7 +24,7 @@ test("a profile is its YAML header and its body as the instructions", () => {
     description: "Reviews",
     produces: "review-verdict",
     access: "readonly",
-    agent: { harness: "codex", model: "gpt-5.4", effort: "high" },
+    agent: { harness: "codex", codex: { model: "gpt-5.4", effort: "high" } },
     instructions: "Line one.\n\nLine two.",
   });
   // CRLF files read the same.
@@ -34,10 +35,22 @@ test("a field the loop does not use, a missing field, a bad value or an empty bo
   expect(() => parseRoleProfile(profile(`${REVIEWER}\nskills: [a]`), "r.md")).toThrow(/^r\.md: /);
   expect(() =>
     parseRoleProfile(
-      profile(REVIEWER.replace("  effort: high", "  effort: high\n  tools: [x]")),
+      profile(REVIEWER.replace("    effort: high", "    effort: high\n    tools: [x]")),
       "r.md",
     ),
   ).toThrow(/agent/);
+  for (const bad of [
+    "  tools: [x]",
+    "  codex: high",
+    "  codex: { model: '' }",
+    "  codex: { tools: x }",
+  ])
+    expect(() =>
+      parseRoleProfile(
+        profile(REVIEWER.replace("  codex:\n    model: gpt-5.4\n    effort: high", bad)),
+        "r.md",
+      ),
+    ).toThrow(/agent/);
   expect(() =>
     parseRoleProfile(profile(REVIEWER.replace("access: readonly", "access: all")), "r.md"),
   ).toThrow(/access/);
@@ -129,7 +142,14 @@ test("agents resolve as before Role Profiles: loop.json's dev, qa and review fie
     for (const role of ALL) {
       // The session plugins are new with Role Profiles; the agent, model and effort are as before.
       const { plugins: _plugins, ...agent } = sessionAgent(config(over), role);
-      expect({ role, ...agent }).toEqual({ role, ...before(over, role) });
+      // Profiles now set model, effort and (dev) the agent per agent; loop.json still wins, so compare what it sets.
+      const was = before(over, role);
+      expect({ role, agent: agent.agent }).toEqual({
+        role,
+        agent: role === "dev" && over.devAgent === undefined ? "agy" : was.agent,
+      });
+      if (over[`${ROLES[role].group}Model`] !== undefined) expect(agent.model).toBe(was.model);
+      if (over[`${ROLES[role].group}Effort`] !== undefined) expect(agent.effort).toBe(was.effort);
     }
 });
 
@@ -176,6 +196,39 @@ test("a profile's plugins are names, each once", () => {
   expect(() => withPlugins("[../x]")).toThrow(/plugins/);
   expect(() => withPlugins("[a, a]")).toThrow(/twice/);
   expect(() => withPlugins("[]")).toThrow(/plugins/);
+});
+
+test("shipped profiles: dev defaults to agy, qa and reviewer pin opus, the rest follow the daemon", () => {
+  const roles = loadRoles();
+  for (const role of ALL) expect(roles[role].agent.harness).toBe(role === "dev" ? "agy" : "claude");
+  expect(roles.dev.agent).toEqual({
+    harness: "agy",
+    agy: { model: "gemini-4-neon", effort: "high" },
+    claude: { model: "sonnet", effort: "high" },
+  });
+  for (const role of ["qa", "review"] as const)
+    expect(roles[role].agent).toEqual({
+      harness: "claude",
+      claude: { model: "opus", effort: "high" },
+    });
+  for (const role of ALL.filter((r) => !["dev", "qa", "review"].includes(r)))
+    expect(Object.keys(roles[role].agent)).toEqual(["harness"]);
+  expect(sessionAgent(config({ roles }), "dev")).toEqual({
+    agent: "agy",
+    model: "gemini-4-neon",
+    effort: "high",
+  });
+  expect(sessionAgent(config({ roles, devAgent: "claude" }), "dev")).toEqual({
+    agent: "claude",
+    model: "sonnet",
+    effort: "high",
+  });
+  expect(sessionAgent(config({ roles, devAgent: "codex" }), "dev")).toEqual({ agent: "codex" });
+  expect(sessionAgent(config({ roles, devModel: "m", devEffort: "low" }), "dev")).toEqual({
+    agent: "agy",
+    model: "m",
+    effort: "low",
+  });
 });
 
 test("a profile's model and effort go with its own agent only", () => {

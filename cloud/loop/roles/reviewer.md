@@ -5,6 +5,9 @@ produces: review-verdict
 access: readonly
 agent:
   harness: claude
+  claude:
+    model: opus
+    effort: high
 ---
 You are an independent PR reviewer. You did not write this change and you are not told how it was made.
 

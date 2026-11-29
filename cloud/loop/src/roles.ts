@@ -14,6 +14,9 @@ import type { SessionRole } from "./types.ts";
 
 const text = z.string().trim().min(1);
 
+/** The model and effort a role uses with one agent; each names that agent's own models. */
+const AgentSettings = z.object({ model: text.optional(), effort: text.optional() }).strict();
+
 const HeaderSchema = z
   .object({
     id: z.string().regex(/^[a-z][a-z0-9-]*$/),
@@ -43,16 +46,23 @@ const HeaderSchema = z
       .optional(),
     agent: z
       .object({
-        /** An agent id of the daemon (`claude`, `codex`, `agy`). */
+        /** The default agent id of the daemon (`claude`, `codex`, `agy`). */
         harness: text,
-        model: text.optional(),
-        effort: text.optional(),
       })
-      .strict(),
+      // Any other key is an agent id with that agent's model and effort; a non-object or an unknown field fails.
+      .catchall(AgentSettings),
   })
   .strict();
 
-export type RoleProfile = z.infer<typeof HeaderSchema> & { instructions: string };
+type AgentSetting = { model?: string | undefined; effort?: string | undefined };
+
+/** `agent`: the default `harness`, and the settings of each agent id the profile configures. */
+export type RoleAgent = { harness: string } & Record<string, string | AgentSetting>;
+
+export type RoleProfile = Omit<z.infer<typeof HeaderSchema>, "agent"> & {
+  agent: RoleAgent;
+  instructions: string;
+};
 
 const FRONTMATTER = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/;
 
@@ -76,7 +86,7 @@ export const parseRoleProfile = (raw: string, source: string): RoleProfile => {
   const instructions = (match[2] ?? "").trim();
   if (instructions === "")
     throw new Error(`${source}: the body (the role's instructions) is empty`);
-  return { ...parsed.data, instructions };
+  return { ...parsed.data, agent: parsed.data.agent as RoleAgent, instructions };
 };
 
 /** What a step of a flow needs of the role it runs: the answer it reads and the access it allows. */
@@ -163,8 +173,9 @@ export type AgentOverrides = {
 
 /**
  * The agent, model and effort a role's session is made with, and the session plugins it loads. A loop.json field of
- * the role's group wins over the profile. When loop.json names another agent than the profile's, the profile's model
- * and effort are not used with it (they name that agent's models): only loop.json's are. The plugins are the role's
+ * the role's group wins over the profile. The profile's model and effort are those written for the agent that
+ * actually runs (loop.json's, else the profile's `harness`); an agent the profile does not list gets none of another
+ * agent's (they name that agent's models), only loop.json's. The plugins are the role's
  * whatever the agent: each agent loads them its own way.
  */
 export const sessionAgent = (
@@ -174,9 +185,10 @@ export const sessionAgent = (
   const { group } = ROLES[role];
   const { agent: own, plugins } = config.roles[role];
   const agent = config[`${group}Agent`] ?? own.harness;
-  const keep = agent === own.harness;
-  const model = config[`${group}Model`] ?? (keep ? own.model : undefined);
-  const effort = config[`${group}Effort`] ?? (keep ? own.effort : undefined);
+  const entry = agent !== "harness" && Object.hasOwn(own, agent) ? own[agent] : undefined;
+  const mine = typeof entry === "object" ? entry : undefined;
+  const model = config[`${group}Model`] ?? mine?.model;
+  const effort = config[`${group}Effort`] ?? mine?.effort;
   return {
     agent,
     ...(model !== undefined ? { model } : {}),
