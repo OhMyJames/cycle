@@ -37,6 +37,25 @@ const rec = (v: unknown): Record<string, unknown> =>
   typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
 const list = (v: unknown): Record<string, unknown>[] => (Array.isArray(v) ? v.map(rec) : []);
 
+const STARTED_ROLES = ["progress", "review", "blocked"] as const;
+export type StartedColumnRole = "progress" | "review" | "blocked";
+
+/**
+ * What a column is for in Loop's flow: the 1st, 2nd and 3rd `started` column in board order (`position`) are
+ * In Progress, In Review and Blocked. Never by name. Any other column is `null`. The one rule `resolveProject` and
+ * the board share.
+ */
+export const startedColumnRole = (
+  columns: readonly { id: number; stateType: string; position: number }[],
+  columnId: number,
+): StartedColumnRole | null => {
+  const nth = columns
+    .filter((c) => c.stateType === "started")
+    .sort((a, b) => a.position - b.position)
+    .findIndex((c) => c.id === columnId);
+  return nth === 0 ? "progress" : nth === 1 ? "review" : nth === 2 ? "blocked" : null;
+};
+
 export const resolveProject = (
   reply: unknown,
   names: { projectKey: string; autoLabel: string; featureType: string; bugType: string },
@@ -51,10 +70,20 @@ export const resolveProject = (
   const body = rec(reply);
   const data = rec(body.data ?? body);
   const columns = list(data.columns).sort((a, b) => Number(a.position) - Number(b.position));
+  const columnsForRole = columns.map((c) => ({
+    id: Number(c.id),
+    stateType: String(c.stateType),
+    position: Number(c.position),
+  }));
   const of = (stateType: string) =>
     columns.filter((c) => c.stateType === stateType).map((c) => Number(c.id));
+  const startedByRole = (role: StartedColumnRole): number | undefined =>
+    columns.map((c) => Number(c.id)).find((id) => startedColumnRole(columnsForRole, id) === role);
   const pick = (stateType: string, nth: number, role: string): number => {
-    const id = of(stateType)[nth];
+    const id =
+      stateType === "started"
+        ? startedByRole(STARTED_ROLES[nth] as StartedColumnRole)
+        : of(stateType)[nth];
     if (id === undefined || !Number.isInteger(id))
       throw new Error(
         `project ${names.projectKey}: no ${role} column (needs the ${nth + 1}th column with stateType ${stateType})`,
