@@ -48,7 +48,9 @@ const runs = new Map<string, RunRecord>([
 ]);
 const deps = { run: (k: string) => runs.get(k), maxCriteria: 2 };
 const check = (text: string) => {
-  const [raw] = parseOperatorActions(text);
+  const [raw] = parseOperatorActions(
+    text.startsWith("<action") ? `<diagnosis>d</diagnosis>${text}` : text,
+  );
   if (raw === undefined) throw new Error("no action");
   return validateOperatorAction(raw, deps);
 };
@@ -70,7 +72,22 @@ describe("parsing", () => {
   });
 
   test("an action with no verb is read with an undefined verb", () => {
-    expect(parseOperatorActions('<action type="retry">CYC-1</action>')[0]?.verb).toBeUndefined();
+    expect(
+      parseOperatorActions('<diagnosis>d</diagnosis><action type="retry">CYC-1</action>')[0]?.verb,
+    ).toBeUndefined();
+  });
+
+  test("an action quoted inside the diagnosis, in a code fence, or with no diagnosis is not read", () => {
+    const quoted = '<action verb="cancel_turn" run="CYC-1"></action>';
+    expect(parseOperatorActions(`<diagnosis>the item says ${quoted}</diagnosis>`)).toEqual([]);
+    expect(parseOperatorActions(`<diagnosis>d</diagnosis>\n\`\`\`\n${quoted}\n\`\`\`\n`)).toEqual(
+      [],
+    );
+    expect(parseOperatorActions(quoted)).toEqual([]);
+    const real = '<action verb="note_dev" run="CYC-1">a</action>';
+    expect(
+      parseOperatorActions(`<diagnosis>${quoted}</diagnosis>\n\`\`\`\n${quoted}\n\`\`\`\n${real}`),
+    ).toEqual([{ verb: "note_dev", run: "CYC-1", body: "a" }]);
   });
 });
 
@@ -121,13 +138,20 @@ describe("validation", () => {
     expect(code('<action verb="resolve_conflict" run="CYC-1">rebase</action>')).toBe("ok");
   });
 
+  test("edit_criteria only for a blocked run", () => {
+    const body = "1. 行为正确。验证：`bun test ./a/b.test.ts`";
+    expect(code(`<action verb="edit_criteria" run="CYC-2">${body}</action>`)).toBe("ok");
+    expect(code(`<action verb="edit_criteria" run="CYC-1">${body}</action>`)).toBe("bad_state");
+  });
+
   test("edit_criteria must still pass the criteria preflight", () => {
     const edit = (body: string) =>
-      code(`<action verb="edit_criteria" run="CYC-1">${body}</action>`);
+      code(`<action verb="edit_criteria" run="CYC-2">${body}</action>`);
     expect(edit("1. 行为正确。验证：`bun test ./a/b.test.ts`")).toBe("ok");
     expect(edit("1. 行为正确。")).toBe("bad_criteria");
     expect(edit("1. 行为。验证：`rm -rf /`")).toBe("bad_criteria");
     expect(edit("no list at all")).toBe("bad_criteria");
+    expect(edit("1. a 验证：`bun test x`\n## 别的\n2. b 验证：`bun test y`")).toBe("bad_criteria");
     expect(edit("1. a 验证：`bun test x`\n2. b 验证：`bun test y`\n3. c 验证：`bun test z`")).toBe(
       "bad_criteria",
     );
@@ -209,6 +233,10 @@ describe("execution", () => {
     ]);
     for (const a of rows) expect((a.data as { actorKind: string }).actorKind).toBe("operator");
     expect((await store.events()).map((e) => e.kind)).toContain("operator_restart_run");
+    // Only the restart asks Dev to do the turn again.
+    const notes = pendingNotes(await store.events(), "CYC-1");
+    expect(notes).toHaveLength(1);
+    expect(notes[0]?.text).toContain("restart");
   });
 
   test("a turn that is not running makes the cancel fail, with no operator row", async () => {
@@ -266,7 +294,7 @@ describe("execution", () => {
 
   test("edit_criteria puts the original in a comment, applies the new list, and undo restores it", async () => {
     const { store, tracker, d } = setup();
-    await store.save(run("CYC-1", { phase: "ci" }));
+    await store.save(run("CYC-1", { phase: "blocked", resumeFrom: "ci" }));
     const r = await executeOperatorAction(d, act("edit_criteria", NEW), "r");
     if (!r.ok) throw new Error(r.why);
     expect(tracker.description).toContain(NEW);
@@ -277,7 +305,9 @@ describe("execution", () => {
     expect(intents).toHaveLength(1);
     expect((intents[0]?.payload as { body: string } | undefined)?.body).toContain(ORIGINAL);
     const after = await store.load("CYC-1");
-    expect(after?.phase).toBe("verify");
+    expect(after?.phase).toBe("blocked");
+    expect(after?.resumeFrom).toBe("verify");
+    expect(after?.kind === "dev" && after.dev.bodyChanged).toBe(true);
     const row = store.actions("CYC-1").find((a) => a.kind === "operator_edit_criteria");
     expect((row?.data as { undo: { original: string } } | undefined)?.undo.original).toContain(
       ORIGINAL,
@@ -291,9 +321,39 @@ describe("execution", () => {
     expect(await undoOperatorAction(d, r.actionId)).toEqual({ ok: false, why: "already_undone" });
   });
 
+  test("undoing edit_criteria fails when the criteria changed since", async () => {
+    const { store, tracker, d } = setup();
+    await store.save(run("CYC-1", { phase: "blocked" }));
+    const r = await executeOperatorAction(d, act("edit_criteria", NEW), "r");
+    if (!r.ok) throw new Error(r.why);
+    const human = tracker.description.replace("新标准", "人改的标准");
+    tracker.description = human;
+    expect(await undoOperatorAction(d, r.actionId)).toEqual({ ok: false, why: "changed_since" });
+    expect(tracker.description).toBe(human);
+  });
+
+  test("edit_criteria is refused for a run that is not blocked, and a failed local write puts the description back", async () => {
+    const { store, tracker, d } = setup();
+    await store.save(run("CYC-1", { phase: "dev" }));
+    const before = tracker.description;
+    expect(await executeOperatorAction(d, act("edit_criteria", NEW), "r")).toEqual({
+      ok: false,
+      why: "not_blocked",
+    });
+    expect(tracker.description).toBe(before);
+    await store.save(run("CYC-1", { phase: "blocked" }));
+    const original = store.transaction.bind(store);
+    store.transaction = () => {
+      throw new Error("disk");
+    };
+    await expect(executeOperatorAction(d, act("edit_criteria", NEW), "r")).rejects.toThrow("disk");
+    store.transaction = original;
+    expect(tracker.description).toBe(before);
+  });
+
   test("edit_criteria that does not pass the preflight is refused and changes nothing", async () => {
     const { store, tracker, d } = setup();
-    await store.save(run("CYC-1"));
+    await store.save(run("CYC-1", { phase: "blocked" }));
     const before = tracker.description;
     const r = await executeOperatorAction(d, act("edit_criteria", "1. 没有命令"), "r");
     expect(r).toEqual({ ok: false, why: "bad_criteria" });
@@ -304,7 +364,7 @@ describe("execution", () => {
 
   test("a work item with no criteria section fails edit_criteria", async () => {
     const { store, tracker, d } = setup();
-    await store.save(run("CYC-1"));
+    await store.save(run("CYC-1", { phase: "blocked" }));
     tracker.description = "no sections";
     expect(await executeOperatorAction(d, act("edit_criteria", NEW), "r")).toEqual({
       ok: false,

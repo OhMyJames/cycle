@@ -162,10 +162,20 @@ export const parseOperatorReply = (
 /** An `<action verb="…" run="…">body</action>` as written, before the verb or the target is checked. */
 export type RawOperatorAction = { verb: string | undefined; run: string | undefined; body: string };
 
-/** Every `<action>` block of the reply, in order. Nothing is checked here: `validateOperatorAction` does that. */
-export const parseOperatorActions = (text: string): RawOperatorAction[] =>
-  Array.from(text.matchAll(/<action(\s[^>]*)?>([\s\S]*?)<\/action>/g), (m) => ({
+/**
+ * Every `<action>` block the reply writes after its closing `</diagnosis>`, in order. What the diagnosis quotes (a work
+ * item's text may hold an `<action>`) and anything in a code fence is not an action; a reply with no `</diagnosis>`
+ * has none. Nothing is checked here: `validateOperatorAction` does that.
+ */
+export const parseOperatorActions = (text: string): RawOperatorAction[] => {
+  const end = text.lastIndexOf("</diagnosis>");
+  if (end === -1) return [];
+  const rest = text
+    .slice(end + "</diagnosis>".length)
+    .replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^\1[`~]*[ \t]*$|(?![\s\S]))/gm, "");
+  return Array.from(rest.matchAll(/<action(\s[^>]*)?>([\s\S]*?)<\/action>/g), (m) => ({
     verb: attribute(m[1] ?? "", "verb"),
     run: attribute(m[1] ?? "", "run"),
     body: (m[2] as string).trim(),
   }));
+};

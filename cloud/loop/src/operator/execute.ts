@@ -36,6 +36,9 @@ const NOTE_PREFIX: Record<"note_dev" | "resolve_conflict", string> = {
     "The operator agent hands the merge conflict of this branch back to you. Resolve it as the loop's conflict brief says, with this note from it:\n",
 };
 
+const RESTART_NOTE =
+  "The operator agent cancelled your last turn to restart it. The worktree is as that turn left it, part of the work may be undone: check `git status` and the diff, then do the turn again from there.\n";
+
 export const executeOperatorAction = async (
   d: ExecDeps,
   action: OperatorAction,
@@ -55,6 +58,10 @@ export const executeOperatorAction = async (
       // `loop/run/cancel` wrote its own `run_cancel` row; this one says why and for which verb.
       if (!result.cancelled) return fail("no_active_turn");
       const actionId = store.action(run.key, `operator_${action.verb}`, { ...who, reason });
+      // A restart is a cancel that also asks for the turn to be done again: Dev's next turn, whoever puts the run back,
+      // begins by saying the last one was cut off and that the worktree is as it was left.
+      if (action.verb === "restart_run" && run.kind === "dev" && run.devSessionId !== null)
+        await store.event(run.key, "operator_note_queued", { id: actionId, text: RESTART_NOTE });
       await store.event(run.key, `operator_${action.verb}`, { actionId, reason });
       return { ok: true, actionId, undoable: false, detail: `${action.verb} ${run.key}` };
     }
@@ -81,6 +88,8 @@ export const executeOperatorAction = async (
     }
     case "edit_criteria": {
       if (run.kind !== "dev") return fail("not_a_dev_run");
+      // A worker steps any other run and would save over the edit.
+      if (run.phase !== "blocked") return fail("not_blocked");
       const tracker = d.project.tracker;
       if (tracker.setDescription === undefined) return fail("tracker_cannot_edit");
       const issue = await tracker.get(run.issueNumber);
@@ -93,16 +102,36 @@ export const executeOperatorAction = async (
         ALLOWED_COMMANDS,
       );
       if (reasons.length > 0 || specs.length === 0) return fail("bad_criteria");
-      await tracker.setDescription(issue, next);
-      const actionId = applyCriteria(store, run.key, issue, specs, {
-        comment: `运营 agent 改了验收标准。原文：\n\n${section.body.trim()}`,
-        kind: "operator_edit_criteria",
-        data: { ...who, reason, undo: { original: section.body, edited: action.text } },
-        hashOf: next,
-      });
+      const actionId = await writeCriteria(tracker, issue, next, () =>
+        applyCriteria(store, run.key, issue, specs, {
+          comment: `运营 agent 改了验收标准。原文：\n\n${section.body.trim()}`,
+          kind: "operator_edit_criteria",
+          data: { ...who, reason, undo: { original: section.body, edited: action.text } },
+          hashOf: next,
+        }),
+      );
       await store.event(run.key, "operator_edit_criteria", { actionId, reason });
       return { ok: true, actionId, undoable: true, detail: `edit_criteria ${run.key}` };
     }
+  }
+};
+
+/**
+ * Writes the work item's new description, then the local state. When the local transaction fails, the description is put
+ * back: an issue changed with no action row and no undo data is what must not be left behind.
+ */
+const writeCriteria = async (
+  tracker: ProjectApi["tracker"],
+  issue: Awaited<ReturnType<ProjectApi["tracker"]["get"]>>,
+  description: string,
+  local: () => number,
+): Promise<number> => {
+  await tracker.setDescription?.(issue, description);
+  try {
+    return local();
+  } catch (error) {
+    await tracker.setDescription?.(issue, issue.description).catch(() => {});
+    throw error;
   }
 };
 
@@ -172,7 +201,12 @@ export const undoOperatorAction = async (d: ExecDeps, actionId: number): Promise
   const tracker = d.project.tracker;
   if (run === undefined || run.kind !== "dev") return fail("unknown_run");
   if (tracker.setDescription === undefined) return fail("tracker_cannot_edit");
+  if (run.phase !== "blocked") return fail("not_blocked");
   const issue = await tracker.get(run.issueNumber);
+  // A person edited the criteria after the operator did: their text is not overwritten.
+  const now = criteriaSection(issue.description);
+  if (now === undefined || now.body.trim() !== data.undo.edited.trim())
+    return fail("changed_since");
   const restored = withCriteriaSection(issue.description, data.undo.original);
   if (restored === undefined) return fail("no_criteria_section");
   const { specs, reasons } = criterionSpecs(
@@ -182,13 +216,14 @@ export const undoOperatorAction = async (d: ExecDeps, actionId: number): Promise
   );
   // The original once passed the preflight; if it no longer does (the rules moved), it is not forced back.
   if (reasons.length > 0 || specs.length === 0) return fail("bad_criteria");
-  await tracker.setDescription(issue, restored);
-  const id = applyCriteria(store, row.runKey, issue, specs, {
-    comment: `运营 agent 的验收标准修改已撤销，恢复为原文：\n\n${data.undo.original.trim()}`,
-    kind: "operator_undo",
-    data: { ...who, of: actionId },
-    hashOf: restored,
-  });
+  const id = await writeCriteria(tracker, issue, restored, () =>
+    applyCriteria(store, row.runKey, issue, specs, {
+      comment: `运营 agent 的验收标准修改已撤销，恢复为原文：\n\n${data.undo.original.trim()}`,
+      kind: "operator_undo",
+      data: { ...who, of: actionId },
+      hashOf: restored,
+    }),
+  );
   await store.event(row.runKey, "operator_undo", { actionId: id, of: actionId });
   return { ok: true, actionId: id, undoable: false, detail: `undo edit_criteria ${row.runKey}` };
 };

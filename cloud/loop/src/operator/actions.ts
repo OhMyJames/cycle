@@ -37,7 +37,7 @@ export type Validated =
   | { ok: true; action: OperatorAction }
   | { ok: false; code: RejectCode; reason: string };
 
-/** Phases in which a turn can be running or about to: the ones a cancel or a note can reach. */
+/** Phases in which a turn can be running or about to: the ones a cancel, a restart or a note can reach. */
 const LIVE_PHASES: ReadonlySet<RunRecord["phase"]> = new Set([
   "claimed",
   "graph_plan",
@@ -63,6 +63,8 @@ const reject = (code: RejectCode, reason: string): Validated => ({ ok: false, co
  * preflight, from the same code.
  */
 export const criteriaProblems = (body: string, maxCriteria: number): string[] => {
+  // A heading would end the section: what follows it would be written into the description as a section of its own.
+  if (/^[ \t]*#{1,6}(\s|$)/m.test(body)) return ["The criteria must not contain a heading line."];
   const parsed = parseCriteria(`## 验收标准\n${body}\n`);
   if (parsed.length === 0) return ["There is no list of acceptance criteria."];
   const problems: string[] = [];
@@ -106,6 +108,12 @@ export const validateOperatorAction = (raw: RawOperatorAction, deps: ValidateDep
           return reject(
             "bad_state",
             `${run.key} is a ${run.kind} run: it has no criteria to edit.`,
+          );
+        // A worker may be stepping a run that is not blocked and would save over the edit.
+        if (run.phase !== "blocked")
+          return reject(
+            "bad_state",
+            `${run.key} is ${run.phase}: the criteria can only be edited while it is blocked.`,
           );
         const problems = criteriaProblems(raw.body, deps.maxCriteria);
         if (problems.length > 0) return reject("bad_criteria", problems.join(" "));

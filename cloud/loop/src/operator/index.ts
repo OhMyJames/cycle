@@ -194,7 +194,7 @@ export class Operator {
         done = { ok: false, why: "error" };
       }
       const text = done.ok
-        ? `运营 agent 执行了 ${action.verb}（${action.run}）${done.undoable ? "，可撤销" : ""}。`
+        ? `运营 agent 执行了 ${action.verb}（${action.run}）。`
         : `运营 agent 想 ${action.verb} ${action.run}，没能执行：${done.why}。需要人来看。`;
       if (!done.ok)
         await store.event("operator", "operator_action_failed", {

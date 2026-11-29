@@ -292,6 +292,8 @@ export async function nodeDev(
   const notes = pendingNotes(await store.events(), run.key);
   const notice =
     (run.dev.bodyChanged === true ? bodyChangedNotice(issue, book.items) : "") + notesPrompt(notes);
+  // Taken when the prompt is built: from here on a note can no longer be withdrawn.
+  await markDelivered(store, run.key, notes);
   const prompt =
     notice +
     (node.lastError !== null
@@ -343,7 +345,6 @@ export async function nodeDev(
   }
 
   if (run.dev.bodyChanged === true) await save({ dev: { bodyChanged: false } });
-  await markDelivered(store, run.key, notes);
   await store.event(run.key, "dev_turn", {
     round: run.round,
     nodeId: node.id,
