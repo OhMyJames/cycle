@@ -817,6 +817,13 @@ export type PlanWindow = {
 /** How much of an agent's account limits is used, as of `at` (milliseconds since the epoch). */
 export type PlanUsage = { windows: PlanWindow[]; at: number };
 
+/** How the cloud gateway credential stands across the connected daemons. */
+export type GatewaySyncStatus = {
+  state: "synced" | "syncing" | "offline" | "error" | "partial";
+  syncedLocations: number;
+  totalLocations: number;
+};
+
 /**
  * The person's Cycle account, as main tells the page (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md). Never a token: who is signed in,
  * and how the login stands.
@@ -841,6 +848,8 @@ export type AccountStatus = {
   problem?: "failed" | "unreachable";
   /** The last sign-in was someone else than the account before. */
   switched?: boolean;
+  /** How the cloud credential stands in the connected daemons (CYC-579); absent when there is nothing to say. */
+  gateway?: GatewaySyncStatus;
 };
 
 /** Where the built-in browser is: its address and whether it can go back or forward. */

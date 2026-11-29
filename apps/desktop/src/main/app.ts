@@ -8,6 +8,7 @@ import { commandChannel, sshChannel, sshCommand } from "@cycle/client";
 import type { OidcClient } from "@cycle/oidc";
 import { resolveLanguage, type Translator, translatorFor, type UpdateState } from "@cycle/ui";
 import {
+  type AccountStatus,
   API_METHODS,
   type AppEvent,
   channel,
@@ -37,6 +38,7 @@ import { createBrowserHost } from "./browser-host.ts";
 import { createBrowserView } from "./browser-view.ts";
 import { dispatch, type Handlers } from "./dispatch.ts";
 import { fileEnvironments } from "./environments.ts";
+import { GatewayProvisioner } from "./gateway-provisioner.ts";
 import { extensionOf, imageBytes, imageFileName, isClipboardType } from "./image-out.ts";
 import {
   actOnGraph,
@@ -262,6 +264,12 @@ export const startApp = async (options: AppOptions) => {
   // Before anything is connected: until the person is signed in, no location is, and no session is read.
   let opened = false;
   let connectWhenOpen = false;
+  // The cloud credential's provisioner (gateway-provisioner.ts) is made once the manager is.
+  let provisioner: GatewayProvisioner | undefined;
+  const withGateway = (status: AccountStatus): AccountStatus => {
+    const gateway = status.open ? provisioner?.summary() : undefined;
+    return gateway === undefined ? status : { ...status, gateway };
+  };
   const account = new Account({
     client: options.account.client,
     store: options.account.store,
@@ -270,7 +278,7 @@ export const startApp = async (options: AppOptions) => {
     track: (name, props) => analytics.track(name, props as never),
     log: (message) => console.warn(`[account] ${message}`),
     onChange: (status) => {
-      emit({ type: "account", account: status });
+      emit({ type: "account", account: withGateway(status) });
       if (status.open && !opened && connectWhenOpen) void manager.connectAll();
       opened = status.open;
     },
@@ -290,6 +298,7 @@ export const startApp = async (options: AppOptions) => {
     emit,
     track: (name, props) => analytics.track(name, props),
     promptSuggestions: () => preferences.state().promptSuggestions,
+    connected: (location) => void provisioner?.connected(location),
     // A connector's sign-in page: the manager only hands over a web address (connector-auth.ts checks it).
     openBrowser: (url) => shell.openExternal(url),
     attention: notifyAttention({
@@ -314,6 +323,19 @@ export const startApp = async (options: AppOptions) => {
     },
     revealPath: (path) => shell.showItemInFolder(path),
   });
+  provisioner = new GatewayProvisioner({
+    baseUrl: () => account.client().issuer,
+    accessToken: () => account.accessToken(),
+    accountIdentity: () => account.identity(),
+    isOnline: () => account.status().state === "signed-in",
+    onUnauthorized: () => void account.renewNow().catch(() => undefined),
+    locations: () => manager.connectedLocations(),
+    onChange: () => emit({ type: "account", account: withGateway(account.status()) }),
+    track: (name, props) => analytics.track(name, props),
+    log: (message) => console.warn(`[gateway] ${message}`),
+  });
+  account.onSignOut(({ reason }) => provisioner?.clearAll(reason) ?? Promise.resolve());
+  account.onSignIn(() => void provisioner?.syncAll("sign_in", { force: true }));
   await manager.init();
   analytics.track("app_launched", {
     remote_locations: (await manager.locations()).locations.filter((e) => e.kind === "remote")
@@ -420,7 +442,7 @@ export const startApp = async (options: AppOptions) => {
     setPreferences: (change: unknown) => preferences.set(change),
     account: async () => {
       await accountReady;
-      return account.status();
+      return withGateway(account.status());
     },
     signIn: () => account.signIn(),
     cancelSignIn: () => account.cancelSignIn(),

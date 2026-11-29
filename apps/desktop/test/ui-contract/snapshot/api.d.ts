@@ -645,6 +645,11 @@ export type PlanUsage = {
     windows: PlanWindow[];
     at: number;
 };
+export type GatewaySyncStatus = {
+    state: "synced" | "syncing" | "offline" | "error" | "partial";
+    syncedLocations: number;
+    totalLocations: number;
+};
 export type AccountStatus = {
     state: "signed-out" | "signed-in" | "offline" | "reauth";
     open: boolean;
@@ -656,6 +661,7 @@ export type AccountStatus = {
     reason?: "expired" | "revoked";
     problem?: "failed" | "unreachable";
     switched?: boolean;
+    gateway?: GatewaySyncStatus;
 };
 export type BrowserState = {
     url: string;
