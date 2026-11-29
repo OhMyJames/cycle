@@ -250,6 +250,24 @@ export const MIGRATIONS: readonly string[] = [
   )`,
   // CYC-575: a signal may be addressed to one node ('' = any waiting node of the run); cleared when that node ends.
   `ALTER TABLE node_signals ADD COLUMN node_id TEXT NOT NULL DEFAULT ''`,
+  // CYC-575: track the last observed graph_nodes.status on a slot so only real status transitions back to pending reset it.
+  `ALTER TABLE node_slots ADD COLUMN last_graph_status TEXT`,
+  // CYC-575: pending signals keyed by (run_key, ref, node_id) so early signals for different nodes never overwrite each other.
+  `CREATE TABLE node_pending_signals (
+    run_key TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    node_id TEXT NOT NULL DEFAULT '',
+    at TEXT NOT NULL,
+    PRIMARY KEY (run_key, ref, node_id)
+  )`,
+  // CYC-575: per-node acknowledgements for run-wide signals so every node sees a broadcast once without double-waking.
+  `CREATE TABLE node_signal_acks (
+    run_key TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    signal_at TEXT NOT NULL,
+    PRIMARY KEY (run_key, ref, node_id)
+  )`,
 ];
 
 /** The statements a migration may be made of. */

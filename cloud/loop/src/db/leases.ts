@@ -41,7 +41,13 @@ export type AcquireResult =
   | { ok: true; lease: Lease }
   | {
       ok: false;
-      why: "role_full" | "workspace_busy" | "node_leased" | "daemon_unfit" | "bad_role";
+      why:
+        | "role_full"
+        | "workspace_busy"
+        | "node_leased"
+        | "daemon_unfit"
+        | "bad_role"
+        | "graph_taken";
     };
 
 interface LeaseRow {
@@ -96,11 +102,12 @@ export class LeaseOps {
     this.#config = config;
   }
 
-  /** Heartbeat timeout in ms: a daemon silent for longer is unhealthy. */
+  /** Runs of one node before a crashing or expiring agent fails it instead of requeueing again. */
   get maxAttempts(): number {
     return this.#config.maxAttempts;
   }
 
+  /** Heartbeat timeout in ms: a daemon silent for longer is unhealthy. */
   get timeoutMs(): number {
     return this.#config.heartbeatTimeoutMs;
   }
@@ -141,7 +148,7 @@ export class LeaseOps {
     }));
   }
 
-  /** A heartbeat: records the time and extends every active lease the daemon holds. False for an unknown daemon. */
+  /** A heartbeat: records the time, fences leases taken by the legacy graph path, and extends the rest. False for an unknown daemon. */
   heartbeat(id: string): boolean {
     const now = this.#now();
     const at = now.toISOString();
@@ -150,6 +157,36 @@ export class LeaseOps {
         .query("UPDATE daemons SET last_beat_at = ? WHERE id = ?")
         .run(at, id);
       if (changed.changes === 0) return false;
+      // Fence any lease whose graph node was started or finished by the legacy path so the daemon stops running it.
+      const fenced = this.#db
+        .query(
+          `SELECT l.id, l.run_key, l.node_id, g.status AS g_status
+           FROM node_leases l
+           JOIN graph_nodes g ON g.run_key = l.run_key AND g.node_id = l.node_id
+           WHERE l.owner = ? AND l.released_at IS NULL
+             AND g.status IN ('running','passed','skipped','failed','blocked')`,
+        )
+        .all(id) as { id: number; run_key: string; node_id: string; g_status: string }[];
+      for (const f of fenced) {
+        this.end(
+          f.id,
+          "released",
+          f.g_status === "running"
+            ? "fenced: graph node running under legacy path"
+            : "fenced: graph node ended",
+        );
+        const nextState =
+          f.g_status === "passed" || f.g_status === "skipped"
+            ? "succeeded"
+            : f.g_status === "failed" || f.g_status === "blocked"
+              ? "failed"
+              : "ready";
+        this.#db
+          .query(
+            "UPDATE node_slots SET state = ?, last_graph_status = ?, wait_ref = NULL, wake_at = NULL, updated_at = ? WHERE run_key = ? AND node_id = ? AND state = 'running'",
+          )
+          .run(nextState, f.g_status, at, f.run_key, f.node_id);
+      }
       // A lease already past its expiry is not revived: reapExpired reclaims it and the node is retried.
       this.#db
         .query(
@@ -224,6 +261,8 @@ export class LeaseOps {
       active.some((l) => l.role === "coder" && l.workspaceKey === input.workspaceKey)
     )
       return { ok: false, why: "workspace_busy" };
+    // Re-check live graph_nodes right when taking the lease so a node started/ended by the legacy worker is never leased.
+    if (this.#isGraphTaken(input.runKey, input.nodeId)) return { ok: false, why: "graph_taken" };
     const at = now.toISOString();
     const { lastInsertRowid } = this.#db
       .query(
@@ -244,20 +283,35 @@ export class LeaseOps {
     return { ok: true, lease: this.get(Number(lastInsertRowid)) as Lease };
   }
 
-  /** Extends one lease from now. False when it is gone, ended, or held by someone else. */
+  /** Extends one lease from now. False when it is gone, ended, expired, fenced by the legacy graph path, or held by someone else. */
   renew(id: number, owner: string): boolean {
     const now = this.#now();
+    const at = now.toISOString();
+    return this.#db.transaction(() => {
+      const lease = this.get(id);
+      if (lease === undefined || lease.owner !== owner || lease.releasedAt !== null) return false;
+      if (this.#isGraphTaken(lease.runKey, lease.nodeId)) {
+        this.end(id, "released", "fenced: graph node taken by legacy path");
+        return false;
+      }
+      return (
+        this.#db
+          .query(
+            "UPDATE node_leases SET renewed_at = ?, expires_at = ? WHERE id = ? AND owner = ? AND released_at IS NULL AND expires_at > ?",
+          )
+          .run(at, new Date(now.getTime() + this.#config.leaseMs).toISOString(), id, owner, at)
+          .changes > 0
+      );
+    })();
+  }
+
+  #isGraphTaken(runKey: string, nodeId: string): boolean {
     return (
       this.#db
         .query(
-          "UPDATE node_leases SET renewed_at = ?, expires_at = ? WHERE id = ? AND owner = ? AND released_at IS NULL",
+          "SELECT 1 FROM graph_nodes WHERE run_key = ? AND node_id = ? AND status IN ('running','passed','skipped','failed','blocked')",
         )
-        .run(
-          now.toISOString(),
-          new Date(now.getTime() + this.#config.leaseMs).toISOString(),
-          id,
-          owner,
-        ).changes > 0
+        .get(runKey, nodeId) !== null
     );
   }
 

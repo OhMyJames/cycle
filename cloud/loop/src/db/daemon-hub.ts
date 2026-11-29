@@ -57,7 +57,7 @@ export class DaemonHub {
 
   /** The agent for a node exited without reporting a result: the node is retried (or failed when its attempts ran out); "stale" when it no longer holds it. */
   agentExited(runKey: string, nodeId: string, owner: string, reason = "agent exited") {
-    return this.#sched.agentExited(runKey, nodeId, owner, `${reason}; retryable`);
+    return this.#sched.agentExited(runKey, nodeId, owner, reason);
   }
 
   /** The daemon went away for good (disconnected, removed): everything it held is retried. */

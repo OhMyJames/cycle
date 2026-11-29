@@ -1402,13 +1402,12 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 - **退出**:agent 退出而没有回报结果,节点以原来的 ready 时间回到 ready 重试,仅租约持有者可报,重复无效。
 - **重启**:Loop 启动时回收已过期或已静默的租约;已完成的节点不受影响,重复回收无副作用。
 
-**开关与范围(CYC-575 修复)**:`concurrency` 区段整体来自配置文件,打开存储时一次性传入(`SqliteStore.open(dir, now, config)`),`LeaseOps`、调度器、hub 共用这一份;`Config.concurrency` 也带着它。
+**开关与范围(CYC-575 Phase 1 底座)**:`concurrency` 区段整体来自配置文件,打开存储时一次性传入(`SqliteStore.open(dir, now, config)`),`LeaseOps`、调度器、hub 共用这一份;`Config.concurrency` 也带着它。
 
-- `concurrency.mode`:`"workitem"`(默认)保留原来的按 workitem 长时间占用 worker 的路径,是回滚开关;`"node"` 时 Loop 进程启动先 `recoverOnStart`,之后每个心跳周期 `tick`(回收、唤醒到期等待、按公平顺序分配)。
-- `concurrency.maxAttempts`(默认 3):租约过期、daemon 失联或 agent 退出后的重试上限,用尽后节点 `failed`。`agentExited` 返回 `requeued`/`failed`/`lease_ended`/`stale`。
-- 外部事件:`signal(runKey, ref, nodeId?)` 按 run(可再按节点)限定;早于 `wait` 到达的事件被保存,`wait` 时消费;保存的事件 1 小时后失效,节点完成或取消时清除。`wait` 既无 ref 也无 wakeAt 会被拒绝(抛错)。
+- `concurrency.mode`:`"workitem"`(默认)保留原来的按 workitem 长时间占用 worker 的路径,是回滚开关;`"node"` 时 Loop 启动先执行 `recoverOnStart` 回收过期或失联租约,在 Phase 2 执行引擎接入前不启动后台空派发,避免产生无人执行的租约。
+- `concurrency.maxAttempts`(默认 3):租约过期、daemon 失联或 agent 退出后的重试上限,用尽后节点 `failed` 并同步写回 `graph_nodes`。`agentExited` 返回 `requeued`/`failed`/`lease_ended`/`stale`,租约原因按实际结果记录(`retryable` 或 `attempts exhausted`)。
+- 外部事件:`signal(runKey, ref, nodeId?)` 按 `(run_key, ref, node_id)` 存储,不同节点的早到信号互不覆盖。节点级信号(`nodeId` 非空)由该节点 `wait` 消费一次;run 级广播信号(`nodeId = ""`)在 1 小时 TTL 内保留供同 run 后续进入 `wait` 的其他节点各唤醒一次(每个节点记录 ack 防重复唤醒)。节点完成或取消时清除其待消费信号与 ack。`wait` 既无 ref 也无 wakeAt 会被拒绝(抛错)。
 - 重试计数:`attempts` 只在崩溃、租约过期、daemon 失联时加一,等待后重新分配不算。`daemonGone` 会删除 daemon 记录;daemon 重新注册时,不再声明的角色或能力对应的租约被回收重试。
-- 同步:`backfillFromGraph` 每次也把已有槽位与 `graph_nodes` 对齐(旧路径已结束的节点 → 槽位结束并释放租约;结束后被重置为 pending 的节点 → 重新 ready),`dispatch` 不分配图里已结束的节点。
-- 旧 run graph:`graph_nodes` 到 `node_slots` 的映射由 `backfillFromGraph` 在每次 `tick` 补齐(pending 且依赖满足 → ready,running → ready 重试,passed/skipped → succeeded,failed/blocked → failed;dev → coder,research/design → research)。已有槽位不动。
-- **回滚**:`mode` 改回 `"workitem"` 后,Loop 启动时 `handBackToLegacy` 结束所有活动租约、丢弃未完成节点的槽位,并把其 graph 节点重置为 pending,交回原 worker 路径。legacy 正在跑(running)的 graph 节点不会被分配租约,backfill 也不为它建槽位。
-- **范围说明**:引擎(`pipeline`)尚未改为由节点槽位驱动,CI 等待仍走原有 worker 路径。`mode: "node"` 目前提供持久化的调度状态、恢复和 daemon 接入,尚未替代执行路径。
+- 同步与防双跑:`backfillFromGraph` 仅扫描活跃 run 的 `graph_nodes`(跳过 `runs.phase = 'done'` 且槽位已终态的历史记录),并按真实状态转移同步(`complete`/`cancel`/重试耗尽写回 `graph_nodes`,避免 `saveGraph` 刷新时间戳误重置终态槽位)。角色显式映射为 `dev/coder → coder`、`qa → qa`、`reviewer/review → reviewer`、`research/design → research`,未知角色跳过。`pending` 且依赖满足 → `ready`,`passed/skipped` → `succeeded`,`failed/blocked` → `failed`;`running` 节点由旧 worker 持有,不建槽位、拒绝 `acquire`(`graph_taken`),若租约已持有且旧路径接管为 `running`,则在 `heartbeat`/`renew`/`backfillFromGraph`/`complete`/`wait` 时立即围栏释放租约。
+- **回滚**:`mode` 改回 `"workitem"` 后,Loop 启动时 `handBackToLegacy` 结束所有活动租约、丢弃未完成节点的槽位,并把其 graph 节点重置为 pending,交回原 worker 路径。
+- **分期边界**:本期(CYC-575)交付持久化的角色槽位、租约、daemon 注册/心跳/恢复、外部信号与兼容回滚底座;将 `Engine` / `flows` 接入节点槽位调度与 daemon 执行闭环归入后续 Phase 2 工单。

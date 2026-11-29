@@ -342,10 +342,9 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     // The operator owns planning, except where it does not tick: `--once` and `--dry-run` keep the plan intake.
     planInIntake: once || dryRun,
   });
-  // Node scheduling (CYC-575), only when the file turns it on (`concurrency.mode = "node"`): reclaim what expired
-  // while we were down, then one scheduling pass per heartbeat period. "workitem" (the default) leaves it all off.
-  let schedulerTimer: ReturnType<typeof setInterval> | undefined;
-  // Rollback: with node scheduling off, anything it still holds goes back to the legacy path.
+  // Node scheduling groundwork (CYC-575 Phase 1): rollback hands unfinished slots back when mode is "workitem";
+  // when mode is "node", only recover expired/silent leases on startup. Background dispatch is withheld until
+  // Phase 2 connects the execution engine so leases are never acquired without an executor.
   if (!dryRun && store instanceof SqliteStore && config.concurrency.mode !== "node") {
     const back = store.scheduler().handBackToLegacy();
     if (back > 0) plog(`node scheduling is off: ${back} node(s) handed back to the workitem path`);
@@ -354,17 +353,8 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     const hub = store.hub();
     const recovered = hub.recoverOnStart();
     if (recovered > 0) plog(`node scheduling: ${recovered} node(s) recovered on start`);
-    schedulerTimer = setInterval(() => {
-      try {
-        hub.tick();
-      } catch (error) {
-        plog(`node scheduling tick failed: ${error instanceof Error ? error.message : error}`);
-      }
-    }, config.concurrency.heartbeatMs);
-    schedulerTimer.unref();
   }
   const close = async () => {
-    if (schedulerTimer !== undefined) clearInterval(schedulerTimer);
     await release();
     if (!dryRun) await sessions.close();
   };

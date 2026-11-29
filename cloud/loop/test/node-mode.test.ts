@@ -7,6 +7,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
+import { buildGraph } from "../src/graph.ts";
 import { resolveConcurrency } from "../src/lease-config.ts";
 
 let t = 0;
@@ -226,5 +227,176 @@ test("turning node mode off ends leases and hands unfinished nodes back as pendi
   expect(status("done")).toBe("passed");
   expect(s.handBackToLegacy()).toBe(0);
   db.close();
+  store.close();
+});
+
+// CYC-575 fix-4 (QA #2-#6)
+test("saving the graph again after a slot succeeds, cancels, or exhausts attempts never resets it", async () => {
+  const { store, s, hub } = await open({ maxAttempts: 1 });
+  const graph = buildGraph(
+    "R",
+    "plan_doc",
+    [
+      { id: "ok", title: "ok", goal: "g", dependsOn: [], filesHint: [], verify: ["bun test"] },
+      { id: "can", title: "can", goal: "g", dependsOn: [], filesHint: [], verify: ["bun test"] },
+      { id: "die", title: "die", goal: "g", dependsOn: [], filesHint: [], verify: ["bun test"] },
+    ],
+    new Date(t).toISOString(),
+  );
+  await store.saveGraph(graph);
+  expect(s.backfillFromGraph()).toBe(3);
+
+  // ok -> succeeded (uses coder slot on ws R, one at a time)
+  expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["can"]);
+  expect(s.cancel("R", "can")).toBe(true);
+  expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["die"]);
+  expect(hub.agentExited("R", "die", "d1", "crashed")).toBe("failed");
+  expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["ok"]);
+  expect(s.complete("R", "ok", "d1", true)).toBe(true);
+
+  // Results were written back to graph_nodes.
+  const loaded = await store.loadGraph("R");
+  expect(Object.fromEntries((loaded?.nodes ?? []).map((n) => [n.id, n.status]))).toEqual({
+    ok: "passed",
+    can: "skipped",
+    die: "failed",
+  });
+
+  // Re-saving the graph later restamps updated_at on every row, but must not reset any terminal slot.
+  t += 10_000;
+  if (loaded === undefined) throw new Error("expected graph");
+  await store.saveGraph(loaded);
+  s.backfillFromGraph();
+  expect(s.get("R", "ok")?.state).toBe("succeeded");
+  expect(s.get("R", "can")?.state).toBe("canceled");
+  expect(s.get("R", "die")?.state).toBe("failed");
+  expect(s.dispatch()).toEqual([]);
+
+  // Explicitly resetting `die` from failed -> pending DOES re-enable it with attempts = 0.
+  t += 1000;
+  await store.saveGraph({
+    ...loaded,
+    nodes: loaded.nodes.map((n) => (n.id === "die" ? { ...n, status: "pending" as const } : n)),
+  });
+  s.backfillFromGraph();
+  expect(s.get("R", "die")?.state).toBe("ready");
+  expect(s.get("R", "die")?.attempts).toBe(0);
+  store.close();
+});
+
+test("node-scoped signals never overwrite each other; run-wide broadcasts wake both waiting and later nodes once", async () => {
+  const { store, s } = await open();
+  s.enqueue({ ...node("R", "a"), role: "qa" });
+  s.enqueue({ ...node("R", "b"), role: "qa" });
+  expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["a", "b"]);
+
+  // Early node-scoped signals for different nodes with the same ref coexist.
+  expect(s.signal("R", "ci", "a")).toBe(0);
+  expect(s.signal("R", "ci", "b")).toBe(0);
+  expect(s.wait("R", "a", "d1", "ci", null)).toBe(true);
+  expect(s.wait("R", "b", "d1", "ci", null)).toBe(true);
+  expect([s.get("R", "a")?.state, s.get("R", "b")?.state]).toEqual(["ready", "ready"]);
+
+  // Run-wide signal wakes an already-waiting node AND stays available for another node that waits later.
+  expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["a", "b"]);
+  expect(s.wait("R", "a", "d1", "ci-run", null)).toBe(true);
+  expect(s.get("R", "a")?.state).toBe("waiting");
+  t += 1000;
+  expect(s.signal("R", "ci-run")).toBe(1);
+  expect(s.get("R", "a")?.state).toBe("ready");
+  // Node b reaches wait after the run-wide signal already woke a: b still wakes immediately.
+  expect(s.wait("R", "b", "d1", "ci-run", null)).toBe(true);
+  expect(s.get("R", "b")?.state).toBe("ready");
+  // Node a runs again and waits on the same ref before a new signal arrives: it must NOT double-wake.
+  expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["a", "b"]);
+  expect(s.wait("R", "a", "d1", "ci-run", null)).toBe(true);
+  expect(s.get("R", "a")?.state).toBe("waiting");
+  store.close();
+});
+
+test("a lease is refused or fenced when the legacy worker takes the graph node", async () => {
+  const { store, dir, s, hub } = await open();
+  const db = new Database(join(dir, "loop.db"));
+  graphRow(db, "a", "pending", new Date(t).toISOString());
+  graphRow(db, "b", "running", new Date(t).toISOString());
+
+  // Direct acquire refuses a graph node already running under the legacy path.
+  expect(
+    store.leases().acquire({
+      runKey: "R",
+      nodeId: "b",
+      role: "coder",
+      workspaceKey: "ws-R",
+      owner: "d1",
+      capability: "claude",
+    }),
+  ).toEqual({ ok: false, why: "graph_taken" });
+
+  // Lease `a` while pending, then legacy worker starts `a`: heartbeat fences the lease immediately.
+  s.backfillFromGraph();
+  expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["a"]);
+  db.query("UPDATE graph_nodes SET status = 'running' WHERE run_key = 'R' AND node_id = 'a'").run();
+  expect(hub.heartbeat("d1")).toEqual({ known: true, holds: [] });
+  expect(store.leases().active()).toEqual([]);
+  expect(s.complete("R", "a", "d1", true)).toBe(false);
+  expect(s.dispatch()).toEqual([]);
+
+  // Same fencing on complete() if heartbeat has not run yet.
+  db.query("UPDATE graph_nodes SET status = 'pending' WHERE run_key = 'R' AND node_id = 'a'").run();
+  s.backfillFromGraph();
+  expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["a"]);
+  db.query("UPDATE graph_nodes SET status = 'running' WHERE run_key = 'R' AND node_id = 'a'").run();
+  expect(s.complete("R", "a", "d1", true)).toBe(false);
+  expect(store.leases().active()).toEqual([]);
+  db.close();
+  store.close();
+});
+
+test("backfill maps all roles explicitly, skips unknown roles and done runs, and syncs terminal mismatches", async () => {
+  const { store, dir, s } = await open();
+  const db = new Database(join(dir, "loop.db"));
+  const addNode = (run: string, id: string, role: string, status = "pending", pos = 0) =>
+    db
+      .query(
+        `INSERT INTO graph_nodes (run_key, node_id, position, origin, title, goal, depends_on, files_hint, verify, status, updated_at, role)
+         VALUES (?, ?, ?, 'plan', ?, 'g', '[]', '[]', '[]', ?, ?, ?)`,
+      )
+      .run(run, id, pos, id, status, new Date(t).toISOString(), role);
+  addNode("R", "r1", "reviewer", "pending", 0);
+  addNode("R", "r2", "design", "pending", 1);
+  addNode("R", "r3", "mystery_role", "pending", 2);
+  // Done run should be skipped by backfill.
+  db.query(
+    `INSERT INTO runs (key, kind, phase, round, issue_id, issue_number, title, started_at, updated_at, state)
+     VALUES ('DONE', 'dev', 'done', 0, 1, 1, 'done', ?, ?, '{}')`,
+  ).run(new Date(t).toISOString(), new Date(t).toISOString());
+  addNode("DONE", "d1", "dev", "pending", 0);
+
+  expect(s.backfillFromGraph()).toBe(2);
+  expect(s.get("R", "r1")?.role).toBe("reviewer");
+  expect(s.get("R", "r2")?.role).toBe("research");
+  expect(s.get("R", "r3")).toBeUndefined();
+  expect(s.get("DONE", "d1")).toBeUndefined();
+
+  // Terminal mismatch: slot was canceled, graph says passed -> sync corrects slot to succeeded.
+  expect(s.cancel("R", "r1")).toBe(true);
+  db.query("UPDATE graph_nodes SET status = 'passed' WHERE run_key = 'R' AND node_id = 'r1'").run();
+  s.backfillFromGraph();
+  expect(s.get("R", "r1")?.state).toBe("succeeded");
+  db.close();
+  store.close();
+});
+
+test("agentExited lease reason matches requeue vs exhausted; unknown concurrency key has clean error path", async () => {
+  expect(() => resolveConcurrency({ unknownKey: 1 })).toThrow(/invalid concurrency:/);
+  expect(() => resolveConcurrency({ unknownKey: 1 })).not.toThrow(/invalid concurrency\.:/);
+  const { store, s, hub } = await open({ maxAttempts: 2 });
+  s.enqueue(node("A", "a1"));
+  const first = s.dispatch()[0]?.lease.id as number;
+  expect(hub.agentExited("A", "a1", "d1", "oom")).toBe("requeued");
+  expect(store.leases().get(first)?.reason).toBe("oom; retryable");
+  const second = s.dispatch()[0]?.lease.id as number;
+  expect(hub.agentExited("A", "a1", "d1", "oom")).toBe("failed");
+  expect(store.leases().get(second)?.reason).toBe("oom; attempts exhausted");
   store.close();
 });

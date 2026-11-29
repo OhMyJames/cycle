@@ -25,6 +25,19 @@ export interface NodeSlot {
 /** An early signal older than this is dropped instead of waking a later wait. */
 const SIGNAL_TTL_MS = 60 * 60 * 1000;
 
+/** Explicit mapping from graph_nodes.role to LeaseRole; unknown roles are skipped instead of misrouted. */
+const GRAPH_ROLE_MAP: Record<string, LeaseRole> = {
+  dev: "coder",
+  coder: "coder",
+  qa: "qa",
+  reviewer: "reviewer",
+  review: "reviewer",
+  research: "research",
+  design: "research",
+};
+
+const mapGraphRole = (role: string): LeaseRole | undefined => GRAPH_ROLE_MAP[role];
+
 export interface Dispatch {
   slot: NodeSlot;
   lease: Lease;
@@ -150,7 +163,12 @@ export class NodeScheduler {
             { daemons, active },
           );
           if (!got.ok) {
-            if (got.why === "role_full" || got.why === "workspace_busy") break;
+            if (
+              got.why === "role_full" ||
+              got.why === "workspace_busy" ||
+              got.why === "graph_taken"
+            )
+              break;
             continue;
           }
           this.#db
@@ -180,15 +198,44 @@ export class NodeScheduler {
       throw new Error("a wait needs a ref or a wakeAt, or the node could never wake");
     return this.#finish(runKey, nodeId, owner, "released", () => {
       const at = this.#now().toISOString();
-      // The event may have come before the agent got here: it is consumed now, so the node goes straight back to ready.
-      // Only a fresh signal for this node (or the whole run) counts; a stale one is dropped.
+      // Prune stale pending signals and acks before checking for an early arrival.
       const cutoff = new Date(this.#now().getTime() - SIGNAL_TTL_MS).toISOString();
-      this.#db.query("DELETE FROM node_signals WHERE at < ?").run(cutoff);
-      const early =
-        ref !== null &&
-        this.#db
-          .query("DELETE FROM node_signals WHERE run_key = ? AND ref = ? AND node_id IN ('', ?)")
-          .run(runKey, ref, nodeId).changes > 0;
+      this.#db.query("DELETE FROM node_pending_signals WHERE at < ?").run(cutoff);
+      this.#db.query("DELETE FROM node_signal_acks WHERE signal_at < ?").run(cutoff);
+      let early = false;
+      if (ref !== null) {
+        // 1) Node-scoped signal: consumed by this node alone.
+        if (
+          this.#db
+            .query("DELETE FROM node_pending_signals WHERE run_key = ? AND ref = ? AND node_id = ?")
+            .run(runKey, ref, nodeId).changes > 0
+        ) {
+          early = true;
+        } else {
+          // 2) Run-wide broadcast signal: kept for other nodes in the run, acked per node so this node sees it once.
+          const runSig = this.#db
+            .query(
+              "SELECT at FROM node_pending_signals WHERE run_key = ? AND ref = ? AND node_id = ''",
+            )
+            .get(runKey, ref) as { at: string } | null;
+          if (runSig !== null) {
+            const ack = this.#db
+              .query(
+                "SELECT signal_at FROM node_signal_acks WHERE run_key = ? AND ref = ? AND node_id = ?",
+              )
+              .get(runKey, ref, nodeId) as { signal_at: string } | null;
+            if (ack === null || ack.signal_at < runSig.at) {
+              this.#db
+                .query(
+                  `INSERT INTO node_signal_acks (run_key, ref, node_id, signal_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT (run_key, ref, node_id) DO UPDATE SET signal_at = excluded.signal_at`,
+                )
+                .run(runKey, ref, nodeId, runSig.at);
+              early = true;
+            }
+          }
+        }
+      }
       if (early) {
         this.#db
           .query(
@@ -205,58 +252,115 @@ export class NodeScheduler {
     });
   }
 
-  /** The node finished. False when it already ended, or its lease was reaped (the report is stale). */
+  /** The node finished. Writes the outcome back to graph_nodes if present. False when already ended, fenced, or stale. */
   complete(runKey: string, nodeId: string, owner: string, ok: boolean): boolean {
-    return this.#finish(runKey, nodeId, owner, ok ? "succeeded" : "failed", () => {
+    const nextState = ok ? "succeeded" : "failed";
+    return this.#finish(runKey, nodeId, owner, nextState, () => {
+      const at = this.#now().toISOString();
+      const graphStatus = this.#writeGraphResult(runKey, nodeId, nextState, at);
       this.#db
-        .query("UPDATE node_slots SET state = ?, updated_at = ? WHERE run_key = ? AND node_id = ?")
-        .run(ok ? "succeeded" : "failed", this.#now().toISOString(), runKey, nodeId);
+        .query(
+          "UPDATE node_slots SET state = ?, last_graph_status = COALESCE(?, last_graph_status), updated_at = ? WHERE run_key = ? AND node_id = ?",
+        )
+        .run(nextState, graphStatus, at, runKey, nodeId);
       this.#clearSignals(runKey, nodeId);
     });
   }
 
-  /** Cancels a node in any non-final state and frees its lease. Repeats change nothing. */
+  /** Cancels a node in any non-final state, frees its lease, and marks graph_nodes skipped if present. Repeats change nothing. */
   cancel(runKey: string, nodeId: string): boolean {
     return this.#db.transaction(() => {
+      const at = this.#now().toISOString();
       const lease = this.#leases.forNode(runKey, nodeId);
       if (lease !== undefined) this.#leases.end(lease.id, "canceled", "node canceled");
       this.#clearSignals(runKey, nodeId);
-      return (
+      const changed =
         this.#db
           .query(
             "UPDATE node_slots SET state = 'canceled', updated_at = ? WHERE run_key = ? AND node_id = ? AND state IN ('ready','running','waiting')",
           )
-          .run(this.#now().toISOString(), runKey, nodeId).changes > 0
-      );
+          .run(at, runKey, nodeId).changes > 0;
+      if (changed) {
+        const graphStatus = this.#writeGraphResult(runKey, nodeId, "canceled", at);
+        if (graphStatus !== null) {
+          this.#db
+            .query("UPDATE node_slots SET last_graph_status = ? WHERE run_key = ? AND node_id = ?")
+            .run(graphStatus, runKey, nodeId);
+        }
+      }
+      return changed;
     })();
   }
 
   /**
-   * An external event arrived (e.g. CI settled) for this run: its waiting nodes with this ref go back to ready now.
-   * With none waiting yet the event is kept, and the node's `wait` consumes it (so an early event is never lost).
+   * An external event arrived (e.g. CI settled) for this run: waiting nodes with this ref go back to ready now.
+   * Node-scoped signals (`nodeId !== ""`) target one node and are stored under `(run_key, ref, node_id)` if not waiting yet.
+   * Run-wide signals (`nodeId === ""`) broadcast to the whole run: always kept (until TTL) so other nodes reaching `wait`
+   * later also wake once, while nodes woken now are acknowledged so they do not double-consume the same broadcast.
    */
   signal(runKey: string, ref: string, nodeId = ""): number {
     const at = this.#now().toISOString();
     return this.#db.transaction(() => {
+      const waiting = this.#db
+        .query(
+          "SELECT node_id FROM node_slots WHERE run_key = ? AND state = 'waiting' AND wait_ref = ? AND (? = '' OR node_id = ?)",
+        )
+        .all(runKey, ref, nodeId, nodeId) as { node_id: string }[];
       const woken = this.#db
         .query(
           "UPDATE node_slots SET state = 'ready', ready_at = ?, wait_ref = NULL, wake_at = NULL, updated_at = ? WHERE run_key = ? AND state = 'waiting' AND wait_ref = ? AND (? = '' OR node_id = ?)",
         )
         .run(at, at, runKey, ref, nodeId, nodeId).changes;
-      if (woken === 0)
+      if (nodeId === "") {
         this.#db
           .query(
-            "INSERT OR REPLACE INTO node_signals (run_key, ref, node_id, at) VALUES (?, ?, ?, ?)",
+            `INSERT INTO node_pending_signals (run_key, ref, node_id, at) VALUES (?, ?, '', ?)
+             ON CONFLICT (run_key, ref, node_id) DO UPDATE SET at = excluded.at`,
+          )
+          .run(runKey, ref, at);
+        for (const w of waiting) {
+          this.#db
+            .query(
+              `INSERT INTO node_signal_acks (run_key, ref, node_id, signal_at) VALUES (?, ?, ?, ?)
+               ON CONFLICT (run_key, ref, node_id) DO UPDATE SET signal_at = excluded.signal_at`,
+            )
+            .run(runKey, ref, w.node_id, at);
+        }
+      } else if (woken === 0) {
+        this.#db
+          .query(
+            `INSERT INTO node_pending_signals (run_key, ref, node_id, at) VALUES (?, ?, ?, ?)
+             ON CONFLICT (run_key, ref, node_id) DO UPDATE SET at = excluded.at`,
           )
           .run(runKey, ref, nodeId, at);
+      }
       return woken;
     })();
   }
 
   #clearSignals(runKey: string, nodeId: string): void {
     this.#db
-      .query("DELETE FROM node_signals WHERE run_key = ? AND node_id = ?")
+      .query("DELETE FROM node_pending_signals WHERE run_key = ? AND node_id = ?")
       .run(runKey, nodeId);
+    this.#db
+      .query("DELETE FROM node_signal_acks WHERE run_key = ? AND node_id = ?")
+      .run(runKey, nodeId);
+  }
+
+  #writeGraphResult(
+    runKey: string,
+    nodeId: string,
+    state: "succeeded" | "failed" | "canceled",
+    at: string,
+  ): string | null {
+    const graphStatus =
+      state === "succeeded" ? "passed" : state === "failed" ? "failed" : "skipped";
+    const changed = this.#db
+      .query(
+        "UPDATE graph_nodes SET status = ?, finished_at = COALESCE(finished_at, ?), updated_at = ? WHERE run_key = ? AND node_id = ?",
+      )
+      .run(graphStatus, at, at, runKey, nodeId).changes;
+    return changed > 0 ? graphStatus : null;
   }
 
   /** Graph nodes the legacy path ended or is running: their slots must not be leased. */
@@ -367,8 +471,16 @@ export class NodeScheduler {
       if (lease === undefined || lease.owner !== owner) return "stale";
       if (!this.#leases.end(lease.id, "daemon_lost", reason)) return "stale";
       const slot = this.#requeue([this.#leases.get(lease.id) as Lease])[0];
-      if (slot === undefined) return "lease_ended";
-      return slot.state === "failed" ? "failed" : "requeued";
+      const outcome =
+        slot === undefined ? "lease_ended" : slot.state === "failed" ? "failed" : "requeued";
+      const finalReason =
+        outcome === "requeued"
+          ? `${reason}; retryable`
+          : outcome === "failed"
+            ? `${reason}; attempts exhausted`
+            : reason;
+      this.#db.query("UPDATE node_leases SET reason = ? WHERE id = ?").run(finalReason, lease.id);
+      return outcome;
     })();
   }
 
@@ -385,17 +497,30 @@ export class NodeScheduler {
         )
         .run(this.#leases.maxAttempts, at, l.runKey, l.nodeId).changes;
       const slot = this.get(l.runKey, l.nodeId);
-      if (changed > 0 && slot !== undefined) out.push(slot);
+      if (changed > 0 && slot !== undefined) {
+        if (slot.state === "failed") {
+          const graphStatus = this.#writeGraphResult(l.runKey, l.nodeId, "failed", at);
+          if (graphStatus !== null) {
+            this.#db
+              .query(
+                "UPDATE node_slots SET last_graph_status = ? WHERE run_key = ? AND node_id = ?",
+              )
+              .run(graphStatus, l.runKey, l.nodeId);
+          }
+          this.#clearSignals(l.runKey, l.nodeId);
+        }
+        out.push(slot);
+      }
     }
     return out;
   }
 
   /**
-   * Compatibility with run graphs made before node scheduling: each `graph_nodes` row that has no slot gets one.
+   * Compatibility with run graphs made before node scheduling: each live-run `graph_nodes` row that has no slot gets one.
    * pending with its dependencies met -> ready (pending with unmet ones gets its slot on a later call, once they are);
    * running -> no slot yet (the legacy worker owns it, and dispatch never leases it); passed/skipped -> succeeded;
-   * failed/blocked -> failed. Role: dev -> coder, qa -> qa, research/design -> research. The workspace is the run's.
-   * A slot that exists is synced by `#syncFromGraph` (graph ended -> slot ended and its lease freed; graph reset to pending after the slot ended -> ready again). Repeating is safe. Returns how many slots it made.
+   * failed/blocked -> failed. Role: dev/coder -> coder, qa -> qa, reviewer/review -> reviewer, research/design -> research
+   * (unknown roles are skipped). Existing slots are synced by `#syncFromGraph`. Repeating is safe. Returns how many slots it made.
    */
   backfillFromGraph(): number {
     this.#syncFromGraph();
@@ -403,7 +528,11 @@ export class NodeScheduler {
       const at = this.#now().toISOString();
       const rows = this.#db
         .query(
-          "SELECT run_key, node_id, role, status, depends_on FROM graph_nodes ORDER BY run_key, position",
+          `SELECT g.run_key, g.node_id, g.role, g.status, g.depends_on
+           FROM graph_nodes g
+           LEFT JOIN runs r ON r.key = g.run_key
+           WHERE r.phase IS NULL OR r.phase != 'done'
+           ORDER BY g.run_key, g.position`,
         )
         .all() as {
         run_key: string;
@@ -415,6 +544,8 @@ export class NodeScheduler {
       const status = new Map(rows.map((r) => [`${r.run_key}\u0000${r.node_id}`, r.status]));
       let made = 0;
       for (const r of rows) {
+        const role = mapGraphRole(r.role);
+        if (role === undefined) continue;
         let state: NodeSlotState;
         if (r.status === "passed" || r.status === "skipped") state = "succeeded";
         else if (r.status === "failed" || r.status === "blocked") state = "failed";
@@ -434,13 +565,12 @@ export class NodeScheduler {
           if (!met) continue;
           state = "ready";
         }
-        const role: LeaseRole = r.role === "dev" ? "coder" : r.role === "qa" ? "qa" : "research";
         made += this.#db
           .query(
-            `INSERT OR IGNORE INTO node_slots (run_key, node_id, role, workspace_key, capability, state, ready_at, updated_at)
-             VALUES (?, ?, ?, ?, NULL, ?, ?, ?)`,
+            `INSERT OR IGNORE INTO node_slots (run_key, node_id, role, workspace_key, capability, state, ready_at, last_graph_status, updated_at)
+             VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
           )
-          .run(r.run_key, r.node_id, role, r.run_key, state, at, at).changes;
+          .run(r.run_key, r.node_id, role, r.run_key, state, at, r.status, at).changes;
       }
       return made;
     })();
@@ -449,23 +579,33 @@ export class NodeScheduler {
   #syncFromGraph(): void {
     this.#db.transaction(() => {
       const at = this.#now().toISOString();
+      // Only scan live runs (plus any finished run that still has a live slot to settle).
       const rows = this.#db
         .query(
-          `SELECT g.run_key, g.node_id, g.status, g.depends_on, g.updated_at AS g_at, s.state, s.updated_at AS s_at
-           FROM graph_nodes g JOIN node_slots s ON s.run_key = g.run_key AND s.node_id = g.node_id`,
+          `SELECT g.run_key, g.node_id, g.status, g.depends_on, s.state, s.last_graph_status
+           FROM graph_nodes g
+           JOIN node_slots s ON s.run_key = g.run_key AND s.node_id = g.node_id
+           LEFT JOIN runs r ON r.key = g.run_key
+           WHERE r.phase IS NULL OR r.phase != 'done' OR s.state IN ('ready','running','waiting')`,
         )
         .all() as {
         run_key: string;
         node_id: string;
         status: string;
         depends_on: string;
-        g_at: string;
         state: string;
-        s_at: string;
+        last_graph_status: string | null;
       }[];
+      if (rows.length === 0) return;
+      const runKeys = [...new Set(rows.map((r) => r.run_key))];
+      const placeholders = runKeys.map(() => "?").join(", ");
       const status = new Map(
         (
-          this.#db.query("SELECT run_key, node_id, status FROM graph_nodes").all() as {
+          this.#db
+            .query(
+              `SELECT run_key, node_id, status FROM graph_nodes WHERE run_key IN (${placeholders})`,
+            )
+            .all(...runKeys) as {
             run_key: string;
             node_id: string;
             status: string;
@@ -481,33 +621,71 @@ export class NodeScheduler {
               ? "failed"
               : undefined;
         if (ended !== undefined) {
-          if (!live) continue;
-          const lease = this.#leases.forNode(r.run_key, r.node_id);
-          if (lease !== undefined) this.#leases.end(lease.id, "released", "graph node ended");
-          this.#db
-            .query(
-              "UPDATE node_slots SET state = ?, wait_ref = NULL, wake_at = NULL, updated_at = ? WHERE run_key = ? AND node_id = ?",
-            )
-            .run(ended, at, r.run_key, r.node_id);
-          this.#clearSignals(r.run_key, r.node_id);
-        } else if (r.status === "pending" && !live && r.g_at > r.s_at) {
-          // The graph node was reset (e.g. a failed node retried) after the slot ended: it runs again, fresh.
-          let deps: unknown;
-          try {
-            deps = JSON.parse(r.depends_on);
-          } catch {
-            deps = [];
+          // Sync BOTH live slots and mismatched terminal slots to the graph's authoritative terminal state,
+          // while preserving `canceled` when the graph holds its matching `skipped` status.
+          const keepCanceled = r.state === "canceled" && r.status === "skipped";
+          if (r.state !== ended && !keepCanceled) {
+            const lease = this.#leases.forNode(r.run_key, r.node_id);
+            if (lease !== undefined) this.#leases.end(lease.id, "released", "graph node ended");
+            this.#db
+              .query(
+                "UPDATE node_slots SET state = ?, wait_ref = NULL, wake_at = NULL, last_graph_status = ?, updated_at = ? WHERE run_key = ? AND node_id = ?",
+              )
+              .run(ended, r.status, at, r.run_key, r.node_id);
+            this.#clearSignals(r.run_key, r.node_id);
+          } else if (r.last_graph_status !== r.status) {
+            this.#db
+              .query(
+                "UPDATE node_slots SET last_graph_status = ? WHERE run_key = ? AND node_id = ?",
+              )
+              .run(r.status, r.run_key, r.node_id);
           }
-          const met = (Array.isArray(deps) ? deps : []).every((d) => {
-            const st = status.get(`${r.run_key}\u0000${String(d)}`);
-            return st === "passed" || st === "skipped";
-          });
-          if (!met) continue;
-          this.#db
-            .query(
-              "UPDATE node_slots SET state = 'ready', ready_at = ?, attempts = 0, wait_ref = NULL, wake_at = NULL, updated_at = ? WHERE run_key = ? AND node_id = ?",
-            )
-            .run(at, at, r.run_key, r.node_id);
+        } else if (r.status === "running") {
+          // Fence any active lease whose graph node was started under the legacy worker path.
+          const lease = this.#leases.forNode(r.run_key, r.node_id);
+          if (lease !== undefined)
+            this.#leases.end(lease.id, "released", "fenced: graph node running under legacy path");
+          if (r.state === "running") {
+            this.#db
+              .query(
+                "UPDATE node_slots SET state = 'ready', wait_ref = NULL, wake_at = NULL, last_graph_status = 'running', updated_at = ? WHERE run_key = ? AND node_id = ?",
+              )
+              .run(at, r.run_key, r.node_id);
+          } else if (r.last_graph_status !== "running") {
+            this.#db
+              .query(
+                "UPDATE node_slots SET last_graph_status = 'running' WHERE run_key = ? AND node_id = ?",
+              )
+              .run(r.run_key, r.node_id);
+          }
+        } else if (r.status === "pending") {
+          // Only a genuine graph status transition from a non-pending state back to pending resets a terminal slot.
+          // Re-saving the graph (which restamps updated_at without changing status) never resets succeeded/canceled/failed slots.
+          const wasNonPending = r.last_graph_status !== null && r.last_graph_status !== "pending";
+          if (!live && wasNonPending) {
+            let deps: unknown;
+            try {
+              deps = JSON.parse(r.depends_on);
+            } catch {
+              deps = [];
+            }
+            const met = (Array.isArray(deps) ? deps : []).every((d) => {
+              const st = status.get(`${r.run_key}\u0000${String(d)}`);
+              return st === "passed" || st === "skipped";
+            });
+            if (!met) continue;
+            this.#db
+              .query(
+                "UPDATE node_slots SET state = 'ready', ready_at = ?, attempts = 0, wait_ref = NULL, wake_at = NULL, last_graph_status = 'pending', updated_at = ? WHERE run_key = ? AND node_id = ?",
+              )
+              .run(at, at, r.run_key, r.node_id);
+          } else if (r.last_graph_status !== "pending") {
+            this.#db
+              .query(
+                "UPDATE node_slots SET last_graph_status = 'pending' WHERE run_key = ? AND node_id = ?",
+              )
+              .run(r.run_key, r.node_id);
+          }
         }
       }
     })();
@@ -524,6 +702,19 @@ export class NodeScheduler {
       const lease = this.#leases.forNode(runKey, nodeId);
       if (lease === undefined || lease.owner !== owner) return false;
       if (this.get(runKey, nodeId)?.state !== "running") return false;
+      // Fence: if the legacy worker took over this graph node while the lease was held, release the lease and refuse completion.
+      const graphRow = this.#db
+        .query("SELECT status FROM graph_nodes WHERE run_key = ? AND node_id = ?")
+        .get(runKey, nodeId) as { status: string } | null;
+      if (graphRow?.status === "running") {
+        this.#leases.end(lease.id, "released", "fenced: graph node running under legacy path");
+        this.#db
+          .query(
+            "UPDATE node_slots SET state = 'ready', wait_ref = NULL, wake_at = NULL, last_graph_status = 'running', updated_at = ? WHERE run_key = ? AND node_id = ? AND state = 'running'",
+          )
+          .run(this.#now().toISOString(), runKey, nodeId);
+        return false;
+      }
       this.#leases.end(lease.id, outcome);
       apply();
       return true;

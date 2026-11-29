@@ -56,7 +56,10 @@ export const resolveConcurrency = (raw: unknown, source = "config"): Concurrency
   if (!parsed.success) {
     throw new Error(
       `${source}: ${parsed.error.issues
-        .map((i) => `invalid concurrency.${i.path.join(".")}: ${i.message}`)
+        .map((i) => {
+          const field = i.path.length > 0 ? `concurrency.${i.path.join(".")}` : "concurrency";
+          return `invalid ${field}: ${i.message}`;
+        })
         .join("; ")}`,
     );
   }
