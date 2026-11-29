@@ -533,9 +533,13 @@ export const EVENTS = {
    * The hint to carry on in a new session was shown (CYC-279). `reason`: the conversation is long (`context`), or it was
    * left idle long enough for the cache to expire while big (`idle`). Never the session or what it holds.
    */
-  continue_hint_shown: o({ reason: z.enum(["context", "idle"]) }),
+  continue_hint_shown: o({
+    reason: z.enum(["context", "idle", "high_ratio", "repeated_compaction"]),
+  }),
   /** "Continue in new session" was pressed: a blank conversation opened with the session mentioned. Same `reason`. */
-  continue_hint_used: o({ reason: z.enum(["context", "idle"]) }),
+  continue_hint_used: o({
+    reason: z.enum(["context", "idle", "high_ratio", "repeated_compaction"]),
+  }),
   tool_link_opened: o({}),
   /** A link in an agent's message was opened, after the person said yes to where it goes. Never which. */
   message_link_opened: o({}),
