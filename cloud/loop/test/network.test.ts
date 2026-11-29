@@ -57,6 +57,23 @@ test("a reasonless remote rejection is a network error (CYC-559)", () => {
   );
 });
 
+test("GitHub transient server errors are network errors (CYC-563)", () => {
+  for (const out of [
+    "读取 CI 状态失败：gh pr view 失败（exit 1）：GraphQL: Something went wrong while executing your query on 2026-11-29T02:06:05Z. Please include C9A4:42B51:231D3DB:25F3C0F:6B0B888C when reporting this issue.",
+    "HTTP 500: Internal Server Error (https://api.github.com/graphql)",
+    "gh: Internal Server Error",
+  ])
+    expect(isNetworkError(out)).toBe(true);
+  for (const out of [
+    "GraphQL: Could not resolve to a PullRequest with the number of 999. (repository.pullRequest)",
+    "GraphQL: Field 'foo' doesn't exist on type 'PullRequest'",
+    "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+    "HTTP 404: Not Found",
+    "HTTP 403: Forbidden",
+  ])
+    expect(isNetworkError(out)).toBe(false);
+});
+
 test("a remote rejection with a stated reason is not a network error", () => {
   for (const reason of [
     "protected branch hook declined",

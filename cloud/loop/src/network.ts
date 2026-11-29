@@ -17,6 +17,10 @@ const NETWORK_PATTERNS: RegExp[] = [
   /\bHTTP:? ?50[234]\b/i,
   /\b50[234] (bad gateway|service unavailable|gateway time-?out)/i,
   /\b(bad gateway|service unavailable|gateway time-?out)\b/i,
+  // GitHub's occasional server-side failures (CYC-563): the GraphQL "Something went wrong" apology and a bare 500.
+  /GraphQL: Something went wrong while executing your query/i,
+  /\bHTTP:? ?500\b/i,
+  /\binternal server error\b/i,
   /error connecting to /i,
   /^tracker \S+: HTTP 5\d\d\b/m,
   /(gh|git)\b[^\n]* 超时/,
