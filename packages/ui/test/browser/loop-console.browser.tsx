@@ -5,6 +5,7 @@ import type {
   LoopBoardAnswer,
   LoopNotice,
   LoopProjectInfo,
+  LoopStatsAnswer,
   LoopTicket,
   LoopTicketDetail,
 } from "../../src/api.ts";
@@ -438,4 +439,46 @@ test("Escape leaves a page opened over the Console, and the picks stay", async (
       }) as HTMLInputElement
     ).checked,
   ).toBe(true);
+});
+
+const statsOf = (runs: number): LoopStatsAnswer => ({
+  kind: "ok",
+  stats: {
+    project: "CYC",
+    runs,
+    delivered: 8,
+    autoMerged: 6,
+    autonomousCompletionRate: 0.6,
+    interventionRate: 0.25,
+    reworkRate: 0.1,
+    firstPassRate: 0.9,
+    durationMs: { median: 90 * 60_000, p90: null },
+    reworkByStage: {
+      verify: { events: 0, runs: 0 },
+      qa: { events: 0, runs: 0 },
+      ci: { events: 0, runs: 0 },
+      review: { events: 0, runs: 0 },
+      other: { events: 0, runs: 0 },
+    },
+  },
+});
+
+test("the Console's top shows the autonomous, intervention and rework rates with delivered runs and median time", async () => {
+  await mountConsole({ loopStatsAnswers: { CYC: statsOf(10) } });
+  const strip = await screen.findByRole("region", { name: "Run metrics" });
+  expect(strip.textContent).toContain("60%");
+  expect(strip.textContent).toContain("25%");
+  expect(strip.textContent).toContain("10%");
+  expect(strip.textContent).toContain("8 of 10 runs delivered");
+  expect(strip.textContent).toContain("median 1 h 30 min");
+});
+
+test("the metrics strip draws nothing without runs or on an older server", async () => {
+  await mountConsole({ loopStatsAnswers: { CYC: statsOf(0) } });
+  await screen.findByRole("region", { name: "Running now" });
+  expect(screen.queryByRole("region", { name: "Run metrics" })).toBeNull();
+  cleanup();
+  await mountConsole();
+  await screen.findByRole("region", { name: "Running now" });
+  expect(screen.queryByRole("region", { name: "Run metrics" })).toBeNull();
 });

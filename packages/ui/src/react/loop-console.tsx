@@ -6,7 +6,7 @@ import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
 import { Input } from "@ui-sdk/react/input";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { LoopBoardAnswer, LoopManyResult, LoopNotice, LoopTicket } from "../api.ts";
+import type { LoopBoardAnswer, LoopManyResult, LoopNotice, LoopStats, LoopTicket } from "../api.ts";
 import { ConfirmDialog } from "./dialogs.tsx";
 import { useI18n } from "./i18n.tsx";
 import { CheckIcon, ChevronRightIcon, CloseIcon, ErrorCircleIcon } from "./icons.tsx";
@@ -27,6 +27,44 @@ import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 
 const ESCAPE_KEY = "Esc";
+
+const percent = (rate: number) => `${Math.round(rate * 100)}%`;
+
+/** The Project's headline rates (CYC-391). Drawn only when there are runs to count. */
+function StatsStrip({ stats }: { stats: LoopStats }) {
+  const { t } = useI18n();
+  const minutes =
+    stats.durationMs.median === null ? null : Math.floor(stats.durationMs.median / 60_000);
+  const length =
+    minutes === null
+      ? null
+      : minutes < 1
+        ? t("loop.run.underMinute")
+        : minutes >= 60
+          ? t("loop.stage.hoursMinutes", { hours: Math.floor(minutes / 60), minutes: minutes % 60 })
+          : t("loop.stage.minutes", { minutes });
+  const figures = [
+    ["autonomous", stats.autonomousCompletionRate],
+    ["intervention", stats.interventionRate],
+    ["rework", stats.reworkRate],
+  ] as const;
+  return (
+    <section data-slot="loop-console-stats" aria-label={t("loop.stats")}>
+      <dl>
+        {figures.map(([name, rate]) => (
+          <div key={name} data-slot="loop-console-stat" data-stat={name}>
+            <dt>{t(`loop.stats.${name}`)}</dt>
+            <dd>{percent(rate)}</dd>
+          </div>
+        ))}
+      </dl>
+      <p>
+        {t("loop.stats.delivered", { delivered: stats.delivered, runs: stats.runs })}
+        {length === null ? "" : ` · ${t("loop.stats.median", { length })}`}
+      </p>
+    </section>
+  );
+}
 
 export function LoopConsole({
   projectKey,
@@ -55,6 +93,7 @@ export function LoopConsole({
   );
   const noticesAnswer = useAppState((s) => s.loop.notices[projectKey]);
   const runs = useAppState((s) => s.loop.runs);
+  const stats = useAppState((s) => s.loop.stats[projectKey]);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [why, setWhy] = useState("");
   const [asking, setAsking] = useState(false);
@@ -128,6 +167,10 @@ export function LoopConsole({
     operator.length,
     running.length,
   ]);
+
+  useEffect(() => {
+    void store.loadLoopStats(projectKey);
+  }, [store, projectKey]);
 
   // Escape clears the selection, when no drawer is open over the Console and no page from the Loop is over it.
   const active = usePlaceActive();
@@ -219,7 +262,11 @@ export function LoopConsole({
     outcome?.kind === "done" ? outcome.results.filter((r) => r.outcome === kind).length : 0;
 
   const refresh = async () => {
-    await Promise.all([store.loadLoopBoard(projectKey), store.loadLoopNotices(projectKey)]);
+    await Promise.all([
+      store.loadLoopBoard(projectKey),
+      store.loadLoopNotices(projectKey),
+      store.loadLoopStats(projectKey),
+    ]);
   };
 
   if (answer === undefined || answer === "loading")
@@ -247,7 +294,7 @@ export function LoopConsole({
     retryFeedback !== undefined;
   return (
     <div data-slot="loop-console" data-kind="loop-console">
-      {/* The place for the metrics strip of CYC-391: nothing is drawn, and it takes no height. */}
+      {stats ? <StatsStrip stats={stats} /> : null}
       {openIdentifier === undefined ? alert : null}
       {hasNeeds ? (
         <section data-slot="loop-console-needs" aria-label={t("loop.notices")}>

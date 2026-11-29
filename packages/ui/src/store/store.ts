@@ -397,6 +397,7 @@ export class AppStore extends StoreBase {
   actOnLoopGraph = this.#loop.actOnGraph;
   chatAboutLoopTicket = this.#loop.chat;
   loadLoopNotices = this.#loop.loadNotices;
+  loadLoopStats = this.#loop.loadStats;
   takeLoopRequest = this.#loop.takeRequest;
 
   /** Finds which location holds a non-archived session by id, or undefined when none has it. */
