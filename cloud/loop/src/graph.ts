@@ -36,6 +36,20 @@ export type TaskNodeRole = z.infer<typeof TaskNodeRoleSchema>;
 export const TaskNodeVerdictSchema = z.enum(["pass", "fail"]);
 export type TaskNodeVerdict = z.infer<typeof TaskNodeVerdictSchema>;
 
+export const TaskArtifactSchema = z.object({
+  kind: z.enum(["commit", "report", "document", "pr"]),
+  label: z.string().min(1),
+  ref: z.string().min(1).optional(),
+});
+export type TaskArtifact = z.infer<typeof TaskArtifactSchema>;
+
+export const TaskInputSchema = z.object({
+  fromNodeId: z.string().min(1),
+  kind: TaskArtifactSchema.shape.kind,
+  label: z.string().min(1),
+});
+export type TaskInput = z.infer<typeof TaskInputSchema>;
+
 export const TaskNodeStatusSchema = z.enum([
   "pending",
   "running",
@@ -81,6 +95,9 @@ export const TaskNodeSchema = z
     finishedAt: z.string().nullable(),
     verdict: TaskNodeVerdictSchema.nullable().default(null),
     report: z.string().nullable().default(null),
+    inputs: z.array(TaskInputSchema).default([]),
+    artifacts: z.array(TaskArtifactSchema).default([]),
+    verdictRef: z.string().min(1).nullable().default(null),
   })
   .refine((n) => n.role === "research" || n.role === "design" || n.verify.length > 0, {
     message: "verify needs at least one command",
@@ -304,6 +321,24 @@ export const parsePlanGraph = (planMarkdown: string): PlanGraphParse => {
     : { found: true, ok: false, reasons: validated.reasons };
 };
 
+/**
+ * The inputs a node takes from the upstream nodes it depends on: each finished upstream node's artifacts, or
+ * (for nodes recorded before artifacts existed) a commit artifact derived from its `commitSha`.
+ */
+export const collectUpstreamInputs = (graph: TaskGraph, dependsOn: string[]): TaskInput[] => {
+  const out: TaskInput[] = [];
+  for (const id of dependsOn) {
+    const up = graph.nodes.find((n) => n.id === id);
+    if (up === undefined || !isDoneStatus(up.status)) continue;
+    if (up.artifacts.length > 0) {
+      for (const a of up.artifacts) out.push({ fromNodeId: up.id, kind: a.kind, label: a.label });
+    } else if (up.commitSha) {
+      out.push({ fromNodeId: up.id, kind: "commit", label: up.commitSha.slice(0, 7) });
+    }
+  }
+  return out;
+};
+
 /** Creates a new persisted Task Graph with all nodes initialized to `pending`. */
 export const buildGraph = (
   runKey: string,
@@ -334,6 +369,9 @@ export const buildGraph = (
       summary: null,
       startedAt: null,
       finishedAt: null,
+      inputs: [],
+      artifacts: [],
+      verdictRef: null,
     })),
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -439,6 +477,9 @@ export const appendFixNode = (
     role,
     verdict: null,
     report: null,
+    inputs: [],
+    artifacts: [],
+    verdictRef: null,
   };
   const next = TaskGraphSchema.parse({
     ...graph,
@@ -489,6 +530,9 @@ export const appendQaNode = (
     finishedAt: null,
     verdict: null,
     report: null,
+    inputs: [],
+    artifacts: [],
+    verdictRef: null,
   };
   const next = TaskGraphSchema.parse({
     ...graph,

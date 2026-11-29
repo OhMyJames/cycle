@@ -3028,6 +3028,9 @@ test("Task Graph: crash recovery resumes directly on the active node without re-
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
       {
         id: "n2",
@@ -3049,6 +3052,9 @@ test("Task Graph: crash recovery resumes directly on the active node without re-
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
     ],
   });
@@ -3140,6 +3146,9 @@ test("Task Graph: a run left in qa by an older version gets a QA node and goes o
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
       {
         id: "n2",
@@ -3161,6 +3170,9 @@ test("Task Graph: a run left in qa by an older version gets a QA node and goes o
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
     ],
   });
@@ -3251,6 +3263,9 @@ test("Task Graph: QA system fault blocks the QA node and the run", async () => {
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
       {
         id: "n2",
@@ -3272,6 +3287,9 @@ test("Task Graph: QA system fault blocks the QA node and the run", async () => {
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
     ],
   });
@@ -3351,6 +3369,9 @@ const seedQaNodeRun = async (
     role: "dev" as const,
     verdict: null,
     report: null,
+    inputs: [],
+    artifacts: [],
+    verdictRef: null,
   });
   await s.store.saveGraph({
     runKey: "CYC-1",
