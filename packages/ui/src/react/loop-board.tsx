@@ -1,6 +1,6 @@
 import { Button } from "@ui-sdk/react/button";
 import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu";
-import { useMemo, useRef, useState } from "react";
+import { createContext, useContext, useMemo, useRef, useState } from "react";
 import type { LoopAction, LoopBoardAnswer, LoopBoardColumn, LoopTicket } from "../api.ts";
 import { useI18n } from "./i18n.tsx";
 import {
@@ -53,6 +53,9 @@ type BoardView = {
 
 type ColumnRole = NonNullable<LoopBoardColumn["role"]>;
 
+/** True while a card Chat is starting: every card's Chat button waits, like the drawer's does. */
+const CardChatBusy = createContext(false);
+
 function TicketCard({
   ticket,
   progress,
@@ -75,6 +78,7 @@ function TicketCard({
   onChat: (identifier: string) => void;
 }) {
   const { t } = useI18n();
+  const chatBusy = useContext(CardChatBusy);
   const isPending = ticket.pending !== undefined;
   // The server's own list of what can be done; an older server says nothing, so a waiting ticket keeps its Approve.
   const cardActions: LoopAction[] = ticket.actions ?? (isPending ? ["approve"] : []);
@@ -174,6 +178,8 @@ function TicketCard({
                 <Button
                   data-variant="ghost"
                   data-kind="loop-card-chat"
+                  disabled={chatBusy}
+                  data-busy={chatBusy ? "" : undefined}
                   aria-label={`${t("loop.chat.cardStart")} ${ticket.identifier}`}
                   onClick={() => onChat(ticket.identifier)}
                 >
@@ -488,19 +494,46 @@ export function Board({
   );
 
   const [chatProblem, setChatProblem] = useState<string | undefined>();
-  const chat = async (identifier: string) => {
+  const [chatOrphan, setChatOrphan] = useState<
+    { locationId: string; sessionId: string } | undefined
+  >();
+  const [chatBusy, setChatBusy] = useState(false);
+  const chatBusyRef = useRef(false);
+  const clearChatProblem = () => {
     setChatProblem(undefined);
-    const result = await store.chatAboutLoopTicket(projectKey, identifier, undefined, "card");
-    if (result.kind === "failed") {
-      setChatProblem(t(`loop.chat.fail.${result.reason}`));
-      return;
+    setChatOrphan(undefined);
+  };
+  // A notice from one project's board must not follow the person to another.
+  const [chatProject, setChatProject] = useState(projectKey);
+  if (chatProject !== projectKey) {
+    setChatProject(projectKey);
+    clearChatProblem();
+  }
+  const chat = async (identifier: string) => {
+    // One conversation at a time: a double press or a press on a second card must not start another session.
+    if (chatBusyRef.current) return;
+    chatBusyRef.current = true;
+    setChatBusy(true);
+    clearChatProblem();
+    try {
+      const result = await store.chatAboutLoopTicket(projectKey, identifier, undefined, "card");
+      if (result.kind === "failed") {
+        setChatProblem(t(`loop.chat.fail.${result.reason}`));
+        if (result.sessionId !== undefined && result.locationId !== undefined)
+          setChatOrphan({ locationId: result.locationId, sessionId: result.sessionId });
+        return;
+      }
+      onChatStarted();
+      await store.selectSession(result.locationId, result.sessionId);
+    } finally {
+      chatBusyRef.current = false;
+      setChatBusy(false);
     }
-    onChatStarted();
-    await store.selectSession(result.locationId, result.sessionId);
   };
 
   const refresh = async () => {
     setRefreshing(true);
+    clearChatProblem();
     try {
       await Promise.all([store.loadLoopBoard(projectKey), store.loadLoopNotices(projectKey)]);
     } finally {
@@ -524,6 +557,7 @@ export function Board({
 
   const openTicket = (identifier: string) => {
     clearProblem();
+    clearChatProblem();
     onOpen(identifier);
   };
 
@@ -669,11 +703,23 @@ export function Board({
         <div data-slot="loop-board-notice" data-tone="error" role="alert">
           <ErrorCircleIcon size={14} />
           <span>{chatProblem}</span>
+          {chatOrphan !== undefined ? (
+            <Button
+              data-variant="outline"
+              data-kind="loop-chat-open"
+              onClick={() => {
+                onChatStarted();
+                void store.selectSession(chatOrphan.locationId, chatOrphan.sessionId);
+              }}
+            >
+              {t("loop.chat.openMade")}
+            </Button>
+          ) : null}
           <Button
             data-variant="ghost"
             data-kind="loop-notice-dismiss"
             aria-label={t("notice.dismiss")}
-            onClick={() => setChatProblem(undefined)}
+            onClick={clearChatProblem}
           >
             <CloseIcon size={12} />
           </Button>
@@ -691,64 +737,66 @@ export function Board({
           }
         }}
       />
-      <div data-slot="loop-columns">
-        {displayColumns.map((c) => {
-          const isBacklog = c.stateType === "backlog";
-          const byPriority = (list: LoopTicket[]) =>
-            [...list].sort((x, y) => priorityRank(x.priority) - priorityRank(y.priority));
-          const cards = (list: LoopTicket[]): BacklogRow[] =>
-            list.map((ticket) => ({ kind: "card", ticket }));
-          // Done and Canceled keep the server's most-recent-first order; every open column sorts by priority (stable).
-          let rows: BacklogRow[];
-          if (isBacklog) {
-            rows = backlogRows(c.tickets, columns);
-            if (filtered) rows = filterRows(rows, matches);
-          } else {
-            const ordered =
-              c.stateType === "completed" || c.stateType === "canceled"
-                ? c.tickets
-                : byPriority(c.tickets);
-            rows = cards(filtered ? ordered.filter(matches) : ordered);
-          }
-          // A group head counts only when it matches itself: a child alone can keep its group on screen.
-          const ticketCount = rows.reduce(
-            (n, r) =>
-              n +
-              (r.kind === "group" && filtered && r.head.ticket && !matches(r.head.ticket)
-                ? r.children.length
-                : rowTickets(r)),
-            0,
-          );
-          const colPending = rows.filter((r) => r.kind === "card" && r.ticket.pending).length;
-          return (
-            <Column
-              key={c.id}
-              id={c.id}
-              title={c.name}
-              stateType={c.stateType}
-              role={c.role ?? undefined}
-              rows={rows}
-              ticketCount={ticketCount}
-              totalCount={c.tickets.length}
-              more={c.more}
-              filtered={filtered}
-              openIdentifier={openIdentifier}
-              {...(isBacklog ? { pageSize: BACKLOG_PAGE, pendingCount: colPending } : {})}
-              progressOf={progressOf}
-              collapsed={isCollapsed(c.id)}
-              canHide={folded.has(c.id)}
-              onFold={(fold) => setCollapsed(c.id, fold)}
-              // A filter opens the groups it leaves; clearing it brings back what the person had set.
-              groupOpen={groupIsOpen}
-              onToggleGroup={setGroupOpen}
-              act={act}
-              busyAction={busyAction}
-              onOpen={openTicket}
-              onChat={chat}
-            />
-          );
-        })}
-      </div>
+      <CardChatBusy.Provider value={chatBusy}>
+        <div data-slot="loop-columns">
+          {displayColumns.map((c) => {
+            const isBacklog = c.stateType === "backlog";
+            const byPriority = (list: LoopTicket[]) =>
+              [...list].sort((x, y) => priorityRank(x.priority) - priorityRank(y.priority));
+            const cards = (list: LoopTicket[]): BacklogRow[] =>
+              list.map((ticket) => ({ kind: "card", ticket }));
+            // Done and Canceled keep the server's most-recent-first order; every open column sorts by priority (stable).
+            let rows: BacklogRow[];
+            if (isBacklog) {
+              rows = backlogRows(c.tickets, columns);
+              if (filtered) rows = filterRows(rows, matches);
+            } else {
+              const ordered =
+                c.stateType === "completed" || c.stateType === "canceled"
+                  ? c.tickets
+                  : byPriority(c.tickets);
+              rows = cards(filtered ? ordered.filter(matches) : ordered);
+            }
+            // A group head counts only when it matches itself: a child alone can keep its group on screen.
+            const ticketCount = rows.reduce(
+              (n, r) =>
+                n +
+                (r.kind === "group" && filtered && r.head.ticket && !matches(r.head.ticket)
+                  ? r.children.length
+                  : rowTickets(r)),
+              0,
+            );
+            const colPending = rows.filter((r) => r.kind === "card" && r.ticket.pending).length;
+            return (
+              <Column
+                key={c.id}
+                id={c.id}
+                title={c.name}
+                stateType={c.stateType}
+                role={c.role ?? undefined}
+                rows={rows}
+                ticketCount={ticketCount}
+                totalCount={c.tickets.length}
+                more={c.more}
+                filtered={filtered}
+                openIdentifier={openIdentifier}
+                {...(isBacklog ? { pageSize: BACKLOG_PAGE, pendingCount: colPending } : {})}
+                progressOf={progressOf}
+                collapsed={isCollapsed(c.id)}
+                canHide={folded.has(c.id)}
+                onFold={(fold) => setCollapsed(c.id, fold)}
+                // A filter opens the groups it leaves; clearing it brings back what the person had set.
+                groupOpen={groupIsOpen}
+                onToggleGroup={setGroupOpen}
+                act={act}
+                busyAction={busyAction}
+                onOpen={openTicket}
+                onChat={chat}
+              />
+            );
+          })}
+        </div>
+      </CardChatBusy.Provider>
 
       {drawer}
     </div>

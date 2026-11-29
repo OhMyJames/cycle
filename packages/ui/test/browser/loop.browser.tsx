@@ -2958,3 +2958,16 @@ test("an older server's pending card still offers Approve; a card chat button st
   );
   await waitFor(() => expect(named("openSession").length).toBeGreaterThan(0));
 });
+
+test("a double press on a card's Chat starts one conversation only", async () => {
+  const chatty = { ...ticket(842, "Todo"), chat: "new" } as LoopTicket;
+  const { user, named } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withCards({ Todo: [chatty] }) },
+    loopChat: { kind: "started", locationId: "local", sessionId: "chat-10" },
+  });
+  const c = await cardOf(842);
+  await user.dblClick(c.getByRole("button", { name: "Chat CYC-842" }));
+  await waitFor(() => expect(named("openSession").length).toBeGreaterThan(0));
+  expect(named("loopChat")).toHaveLength(1);
+});
