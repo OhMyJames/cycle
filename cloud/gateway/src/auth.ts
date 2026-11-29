@@ -12,9 +12,15 @@ export type AuthContext = {
   scopes?: string[];
 };
 
+export type AuthFailureReason = "missing" | "invalid" | "revoked" | "account_disabled";
+
+export type AuthAttempt = { ok: true; ctx: AuthContext } | { ok: false; reason: AuthFailureReason };
+
 export type Authenticator = {
   /** The caller, or null for any missing/invalid/revoked credential or non-active user. */
   authenticate(request: Request): AuthContext | null;
+  /** Same check as `authenticate`, distinguishing why authentication failed. */
+  authenticateDetailed(request: Request): AuthAttempt;
 };
 
 export function bearerOf(request: Request): string | null {
@@ -32,28 +38,43 @@ export function createAuthenticator(deps: {
 }): Authenticator {
   const { store, key, baseUrl } = deps;
   const now = deps.now ?? Date.now;
+  const authenticateDetailed = (request: Request): AuthAttempt => {
+    const token = bearerOf(request);
+    if (!token) return { ok: false, reason: "missing" };
+    if (token.startsWith(GATEWAY_TOKEN_PREFIX)) {
+      // Lookup is by SHA-256 of the token through a unique index; the plaintext is never stored.
+      const record = store.getGatewayTokenByHash(sha256Hex(token));
+      if (!record) return { ok: false, reason: "invalid" };
+      const user = store.getUserById(record.userId);
+      if (!user) return { ok: false, reason: "invalid" };
+      // Disabling a user cascades token revocation; report account_disabled before revoked.
+      if (user.status !== "active") return { ok: false, reason: "account_disabled" };
+      if (record.revokedAt !== null) return { ok: false, reason: "revoked" };
+      store.touchGatewayToken(record.id);
+      return {
+        ok: true,
+        ctx: { user, authKind: "gateway_token", tokenId: record.id, scopes: record.scopes },
+      };
+    }
+    const claims = verifyJwt(key, token, {
+      issuer: baseUrl,
+      audience: ACCESS_TOKEN_AUDIENCE,
+      nowSeconds: Math.floor(now() / 1000),
+    });
+    if (claims?.typ !== "access" || typeof claims.sub !== "string") {
+      return { ok: false, reason: "invalid" };
+    }
+    const user = store.getUserById(claims.sub);
+    if (!user) return { ok: false, reason: "invalid" };
+    if (user.status !== "active") return { ok: false, reason: "account_disabled" };
+    return { ok: true, ctx: { user, authKind: "session" } };
+  };
+
   return {
     authenticate(request) {
-      const token = bearerOf(request);
-      if (!token) return null;
-      if (token.startsWith(GATEWAY_TOKEN_PREFIX)) {
-        // Lookup is by SHA-256 of the token through a unique index; the plaintext is never stored.
-        const record = store.getGatewayTokenByHash(sha256Hex(token));
-        if (!record || record.revokedAt !== null) return null;
-        const user = store.getUserById(record.userId);
-        if (user?.status !== "active") return null;
-        store.touchGatewayToken(record.id);
-        return { user, authKind: "gateway_token", tokenId: record.id, scopes: record.scopes };
-      }
-      const claims = verifyJwt(key, token, {
-        issuer: baseUrl,
-        audience: ACCESS_TOKEN_AUDIENCE,
-        nowSeconds: Math.floor(now() / 1000),
-      });
-      if (claims?.typ !== "access" || typeof claims.sub !== "string") return null;
-      const user = store.getUserById(claims.sub);
-      if (user?.status !== "active") return null;
-      return { user, authKind: "session" };
+      const attempt = authenticateDetailed(request);
+      return attempt.ok ? attempt.ctx : null;
     },
+    authenticateDetailed,
   };
 }
