@@ -166,11 +166,25 @@ export class NodeScheduler {
     wakeAt: string | null,
   ): boolean {
     return this.#finish(runKey, nodeId, owner, "released", () => {
+      const at = this.#now().toISOString();
+      // The event may have come before the agent got here: it is consumed now, so the node goes straight back to ready.
+      const early =
+        ref !== null &&
+        this.#db.query("DELETE FROM node_signals WHERE run_key = ? AND ref = ?").run(runKey, ref)
+          .changes > 0;
+      if (early) {
+        this.#db
+          .query(
+            "UPDATE node_slots SET state = 'ready', ready_at = ?, wait_ref = NULL, wake_at = NULL, updated_at = ? WHERE run_key = ? AND node_id = ?",
+          )
+          .run(at, at, runKey, nodeId);
+        return;
+      }
       this.#db
         .query(
           "UPDATE node_slots SET state = 'waiting', wait_ref = ?, wake_at = ?, updated_at = ? WHERE run_key = ? AND node_id = ?",
         )
-        .run(ref, wakeAt, this.#now().toISOString(), runKey, nodeId);
+        .run(ref, wakeAt, at, runKey, nodeId);
     });
   }
 
@@ -198,14 +212,24 @@ export class NodeScheduler {
     })();
   }
 
-  /** An external event arrived (e.g. CI settled): waiting nodes with this ref go back to ready now. */
-  signal(ref: string): number {
+  /**
+   * An external event arrived (e.g. CI settled) for this run: its waiting nodes with this ref go back to ready now.
+   * With none waiting yet the event is kept, and the node's `wait` consumes it (so an early event is never lost).
+   */
+  signal(runKey: string, ref: string): number {
     const at = this.#now().toISOString();
-    return this.#db
-      .query(
-        "UPDATE node_slots SET state = 'ready', ready_at = ?, wait_ref = NULL, wake_at = NULL, updated_at = ? WHERE state = 'waiting' AND wait_ref = ?",
-      )
-      .run(at, at, ref).changes;
+    return this.#db.transaction(() => {
+      const woken = this.#db
+        .query(
+          "UPDATE node_slots SET state = 'ready', ready_at = ?, wait_ref = NULL, wake_at = NULL, updated_at = ? WHERE run_key = ? AND state = 'waiting' AND wait_ref = ?",
+        )
+        .run(at, at, runKey, ref).changes;
+      if (woken === 0)
+        this.#db
+          .query("INSERT OR REPLACE INTO node_signals (run_key, ref, at) VALUES (?, ?, ?)")
+          .run(runKey, ref, at);
+      return woken;
+    })();
   }
 
   /** Recheck time reached: waiting nodes past `wake_at` go back to ready. */
@@ -234,28 +258,95 @@ export class NodeScheduler {
     return this.#db.transaction(() => this.#requeue(this.#leases.reapOwner(owner, reason)))();
   }
 
-  /** The agent for one node exited without reporting: only the lease owner may requeue it, once (retryable). */
-  agentExited(runKey: string, nodeId: string, owner: string, reason: string): boolean {
+  /**
+   * The agent for one node exited without reporting: only the lease owner may end it, once. "requeued" is a retry,
+   * "failed" means the attempts ran out, "stale" means it no longer held the lease. The lease and the slot are
+   * reported apart: "lease_ended" is a lease that ended while the slot was no longer running (nothing to retry).
+   */
+  agentExited(
+    runKey: string,
+    nodeId: string,
+    owner: string,
+    reason: string,
+  ): "requeued" | "failed" | "lease_ended" | "stale" {
     return this.#db.transaction(() => {
       const lease = this.#leases.forNode(runKey, nodeId);
-      if (lease === undefined || lease.owner !== owner) return false;
-      if (!this.#leases.end(lease.id, "daemon_lost", reason)) return false;
-      return this.#requeue([this.#leases.get(lease.id) as Lease]).length > 0;
+      if (lease === undefined || lease.owner !== owner) return "stale";
+      if (!this.#leases.end(lease.id, "daemon_lost", reason)) return "stale";
+      const slot = this.#requeue([this.#leases.get(lease.id) as Lease])[0];
+      if (slot === undefined) return "lease_ended";
+      return slot.state === "failed" ? "failed" : "requeued";
     })();
   }
 
+  /** Running nodes whose lease was lost go back to ready (original `ready_at`), or to failed once attempts run out. */
   #requeue(lost: Lease[]): NodeSlot[] {
     const out: NodeSlot[] = [];
     for (const l of lost) {
+      const at = this.#now().toISOString();
       const changed = this.#db
         .query(
-          "UPDATE node_slots SET state = 'ready', updated_at = ? WHERE run_key = ? AND node_id = ? AND state = 'running'",
+          `UPDATE node_slots SET state = CASE WHEN attempts >= ? THEN 'failed' ELSE 'ready' END, updated_at = ?
+           WHERE run_key = ? AND node_id = ? AND state = 'running'`,
         )
-        .run(this.#now().toISOString(), l.runKey, l.nodeId).changes;
+        .run(this.#leases.maxAttempts, at, l.runKey, l.nodeId).changes;
       const slot = this.get(l.runKey, l.nodeId);
       if (changed > 0 && slot !== undefined) out.push(slot);
     }
     return out;
+  }
+
+  /**
+   * Compatibility with run graphs made before node scheduling: each `graph_nodes` row that has no slot gets one.
+   * pending with its dependencies met -> ready (pending with unmet ones gets its slot on a later call, once they are);
+   * running -> ready (no lease exists, the old worker is gone, so it is retried); passed/skipped -> succeeded;
+   * failed/blocked -> failed. Role: dev -> coder, qa -> qa, research/design -> research. The workspace is the run's.
+   * A slot that exists is never touched, so repeating it is safe. Returns how many slots it made.
+   */
+  backfillFromGraph(): number {
+    return this.#db.transaction(() => {
+      const at = this.#now().toISOString();
+      const rows = this.#db
+        .query(
+          "SELECT run_key, node_id, role, status, depends_on FROM graph_nodes ORDER BY run_key, position",
+        )
+        .all() as {
+        run_key: string;
+        node_id: string;
+        role: string;
+        status: string;
+        depends_on: string;
+      }[];
+      const status = new Map(rows.map((r) => [`${r.run_key}\u0000${r.node_id}`, r.status]));
+      let made = 0;
+      for (const r of rows) {
+        let state: NodeSlotState;
+        if (r.status === "passed" || r.status === "skipped") state = "succeeded";
+        else if (r.status === "failed" || r.status === "blocked") state = "failed";
+        else {
+          let deps: unknown;
+          try {
+            deps = JSON.parse(r.depends_on);
+          } catch {
+            deps = [];
+          }
+          const met = (Array.isArray(deps) ? deps : []).every((d) => {
+            const s = status.get(`${r.run_key}\u0000${String(d)}`);
+            return s === "passed" || s === "skipped";
+          });
+          if (!met) continue;
+          state = "ready";
+        }
+        const role: LeaseRole = r.role === "dev" ? "coder" : r.role === "qa" ? "qa" : "research";
+        made += this.#db
+          .query(
+            `INSERT OR IGNORE INTO node_slots (run_key, node_id, role, workspace_key, capability, state, ready_at, updated_at)
+             VALUES (?, ?, ?, ?, NULL, ?, ?, ?)`,
+          )
+          .run(r.run_key, r.node_id, role, r.run_key, state, at, at).changes;
+      }
+      return made;
+    })();
   }
 
   #finish(

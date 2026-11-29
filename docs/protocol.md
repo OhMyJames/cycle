@@ -1401,3 +1401,11 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 - **分配**:只分配给角色和能力都匹配、心跳健康的 daemon;角色额度、同一工作区写节点串行照旧。
 - **退出**:agent 退出而没有回报结果,节点以原来的 ready 时间回到 ready 重试,仅租约持有者可报,重复无效。
 - **重启**:Loop 启动时回收已过期或已静默的租约;已完成的节点不受影响,重复回收无副作用。
+
+**开关与范围(CYC-575 修复)**:`concurrency` 区段整体来自配置文件,打开存储时一次性传入(`SqliteStore.open(dir, now, config)`),`LeaseOps`、调度器、hub 共用这一份;`Config.concurrency` 也带着它。
+
+- `concurrency.mode`:`"workitem"`(默认)保留原来的按 workitem 长时间占用 worker 的路径,是回滚开关;`"node"` 时 Loop 进程启动先 `recoverOnStart`,之后每个心跳周期 `tick`(回收、唤醒到期等待、按公平顺序分配)。
+- `concurrency.maxAttempts`(默认 3):租约过期、daemon 失联或 agent 退出后的重试上限,用尽后节点 `failed`。`agentExited` 返回 `requeued`/`failed`/`lease_ended`/`stale`。
+- 外部事件:`signal(runKey, ref)` 按 run 限定;早于 `wait` 到达的事件被保存,`wait` 时消费,不会丢。
+- 旧 run graph:`graph_nodes` 到 `node_slots` 的映射由 `backfillFromGraph` 在每次 `tick` 补齐(pending 且依赖满足 → ready,running → ready 重试,passed/skipped → succeeded,failed/blocked → failed;dev → coder,research/design → research)。已有槽位不动。
+- **范围说明**:引擎(`pipeline`)尚未改为由节点槽位驱动,CI 等待仍走原有 worker 路径。`mode: "node"` 目前提供持久化的调度状态、恢复和 daemon 接入,尚未替代执行路径。

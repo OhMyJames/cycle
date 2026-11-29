@@ -9,8 +9,12 @@ import { resolveConcurrency } from "../src/lease-config.ts";
 let t = new Date("2026-11-29T00:00:00Z").getTime();
 const open = async (cfg?: unknown) => {
   t = new Date("2026-11-29T00:00:00Z").getTime();
-  const store = await SqliteStore.open(await mkdtemp(join(tmpdir(), "lease-")), () => new Date(t));
-  const leases = store.leases(resolveConcurrency(cfg));
+  const store = await SqliteStore.open(
+    await mkdtemp(join(tmpdir(), "lease-")),
+    () => new Date(t),
+    resolveConcurrency(cfg),
+  );
+  const leases = store.leases();
   leases.registerDaemon("d1", ["coder", "qa", "reviewer", "research"], ["claude"]);
   return { store, leases };
 };
@@ -110,13 +114,13 @@ test("expired leases are reclaimed after a restart and survive reopen", async ()
   const dir = await mkdtemp(join(tmpdir(), "lease-"));
   t = new Date("2026-11-29T00:00:00Z").getTime();
   const s1 = SqliteStore.open(dir, () => new Date(t));
-  const l1 = s1.leases(resolveConcurrency(undefined));
+  const l1 = s1.leases();
   l1.registerDaemon("d1", ["coder"], ["claude"]);
   expect(l1.acquire(want("coder", "a")).ok).toBe(true);
   s1.close();
   t += 100_000;
   const s2 = SqliteStore.open(dir, () => new Date(t));
-  const l2 = s2.leases(resolveConcurrency(undefined));
+  const l2 = s2.leases();
   expect(l2.active()).toHaveLength(1);
   expect(l2.reapExpired().map((l) => l.outcome)).toEqual(["expired"]);
   expect(l2.active()).toEqual([]);

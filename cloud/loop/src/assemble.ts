@@ -7,6 +7,7 @@ import { type ConfigFile, readTuning } from "./config-file.ts";
 import { type ImportResult, importLegacyState, needsImport } from "./db/import.ts";
 import { openLoopStore, SqliteStore } from "./db/store.ts";
 import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./engine/heartbeat.ts";
+import { resolveConcurrency } from "./lease-config.ts";
 import { effectiveWorkers } from "./loop.ts";
 import { Operator } from "./operator/index.ts";
 import { Pipeline } from "./pipeline.ts";
@@ -116,6 +117,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     docsBase: docsBaseOf(file.planUrl, file.projectKey),
     ...(file.repo?.ciChecks !== undefined ? { ciChecks: [...file.repo.ciChecks] } : {}),
     daemonUpdateHoldMinutes: file.daemonUpdateHoldMinutes,
+    concurrency: resolveConcurrency(file.concurrency, file.projectKey),
     ...(file.devAgent !== undefined ? { devAgent: file.devAgent } : {}),
     ...(file.qaAgent !== undefined ? { qaAgent: file.qaAgent } : {}),
     ...(file.reviewAgent !== undefined ? { reviewAgent: file.reviewAgent } : {}),
@@ -179,7 +181,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     throw error;
   }
   // The loop writes intents, which only loop.db holds: a real run creates it when there is nothing to import.
-  const store = openLoopStore(stateDir, clock.now, dryRun);
+  const store = openLoopStore(stateDir, clock.now, dryRun, config.concurrency);
   if (imported !== null) {
     await store.event("storage", "storage_imported", {
       runs: imported.runs,
@@ -340,7 +342,24 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     // The operator owns planning, except where it does not tick: `--once` and `--dry-run` keep the plan intake.
     planInIntake: once || dryRun,
   });
+  // Node scheduling (CYC-575), only when the file turns it on (`concurrency.mode = "node"`): reclaim what expired
+  // while we were down, then one scheduling pass per heartbeat period. "workitem" (the default) leaves it all off.
+  let schedulerTimer: ReturnType<typeof setInterval> | undefined;
+  if (!dryRun && store instanceof SqliteStore && config.concurrency.mode === "node") {
+    const hub = store.hub();
+    const recovered = hub.recoverOnStart();
+    if (recovered > 0) plog(`node scheduling: ${recovered} node(s) recovered on start`);
+    schedulerTimer = setInterval(() => {
+      try {
+        hub.tick();
+      } catch (error) {
+        plog(`node scheduling tick failed: ${error instanceof Error ? error.message : error}`);
+      }
+    }, config.concurrency.heartbeatMs);
+    schedulerTimer.unref();
+  }
   const close = async () => {
+    if (schedulerTimer !== undefined) clearInterval(schedulerTimer);
     await release();
     if (!dryRun) await sessions.close();
   };

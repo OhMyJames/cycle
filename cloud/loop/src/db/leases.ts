@@ -97,6 +97,10 @@ export class LeaseOps {
   }
 
   /** Heartbeat timeout in ms: a daemon silent for longer is unhealthy. */
+  get maxAttempts(): number {
+    return this.#config.maxAttempts;
+  }
+
   get timeoutMs(): number {
     return this.#config.heartbeatTimeoutMs;
   }
@@ -136,14 +140,19 @@ export class LeaseOps {
   heartbeat(id: string): boolean {
     const now = this.#now();
     const at = now.toISOString();
-    const changed = this.#db.query("UPDATE daemons SET last_beat_at = ? WHERE id = ?").run(at, id);
-    if (changed.changes === 0) return false;
-    this.#db
-      .query(
-        "UPDATE node_leases SET renewed_at = ?, expires_at = ? WHERE owner = ? AND released_at IS NULL",
-      )
-      .run(at, new Date(now.getTime() + this.#config.leaseMs).toISOString(), id);
-    return true;
+    return this.#db.transaction(() => {
+      const changed = this.#db
+        .query("UPDATE daemons SET last_beat_at = ? WHERE id = ?")
+        .run(at, id);
+      if (changed.changes === 0) return false;
+      // A lease already past its expiry is not revived: reapExpired reclaims it and the node is retried.
+      this.#db
+        .query(
+          "UPDATE node_leases SET renewed_at = ?, expires_at = ? WHERE owner = ? AND released_at IS NULL AND expires_at > ?",
+        )
+        .run(at, new Date(now.getTime() + this.#config.leaseMs).toISOString(), id, at);
+      return true;
+    })();
   }
 
   /** Active leases, or the ones for one role. */

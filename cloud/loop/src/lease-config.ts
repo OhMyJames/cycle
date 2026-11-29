@@ -19,6 +19,8 @@ export const ConcurrencySchema = z
     heartbeatSeconds: whole(1, 600),
     heartbeatTimeoutSeconds: whole(1, 3600),
     fairness: z.literal("ready_at"),
+    maxAttempts: whole(1, 20),
+    mode: z.enum(["workitem", "node"]),
   })
   .partial()
   .strict();
@@ -29,6 +31,10 @@ export interface ConcurrencyConfig {
   heartbeatMs: number;
   heartbeatTimeoutMs: number;
   fairness: "ready_at";
+  /** Runs of one node before a crashing or expiring agent fails it instead of requeueing it again. */
+  maxAttempts: number;
+  /** "workitem" keeps the old workitem-long worker path (rollback); "node" turns node scheduling on. */
+  mode: "workitem" | "node";
 }
 
 export const DEFAULT_CONCURRENCY = {
@@ -40,6 +46,8 @@ export const DEFAULT_CONCURRENCY = {
   heartbeatSeconds: 15,
   heartbeatTimeoutSeconds: 45,
   fairness: "ready_at",
+  maxAttempts: 3,
+  mode: "workitem",
 } as const;
 
 /** The file's `concurrency` section (or none) as a validated config; throws a message naming the bad field. */
@@ -63,6 +71,8 @@ export const resolveConcurrency = (raw: unknown, source = "config"): Concurrency
     heartbeatSeconds: d.heartbeatSeconds ?? D.heartbeatSeconds,
     heartbeatTimeoutSeconds: d.heartbeatTimeoutSeconds ?? D.heartbeatTimeoutSeconds,
     fairness: d.fairness ?? D.fairness,
+    maxAttempts: d.maxAttempts ?? D.maxAttempts,
+    mode: d.mode ?? D.mode,
   };
   if (c.heartbeatTimeoutSeconds <= c.heartbeatSeconds)
     throw new Error(
@@ -78,5 +88,7 @@ export const resolveConcurrency = (raw: unknown, source = "config"): Concurrency
     heartbeatMs: c.heartbeatSeconds * 1000,
     heartbeatTimeoutMs: c.heartbeatTimeoutSeconds * 1000,
     fairness: c.fairness,
+    maxAttempts: c.maxAttempts,
+    mode: c.mode,
   };
 };

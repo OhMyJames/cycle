@@ -3,13 +3,11 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
-import { resolveConcurrency } from "../src/lease-config.ts";
 
 let t = 0;
 const open = async (dir?: string) => {
   const d = dir ?? (await mkdtemp(join(tmpdir(), "hub-")));
   const store = await SqliteStore.open(d, () => new Date(t));
-  store.leases(resolveConcurrency(undefined));
   return { d, store, hub: store.hub(), s: store.scheduler() };
 };
 const n = (run: string, id: string, capability?: string) => ({
@@ -58,9 +56,9 @@ test("agent exit requeues once, only for the owner; finished nodes are untouched
   s.enqueue(n("A", "a1"));
   s.enqueue(n("B", "b2"));
   hub.tick();
-  expect(hub.agentExited("A", "a1", "other")).toBe(false);
-  expect(hub.agentExited("A", "a1", "d1", "agent crashed")).toBe(true);
-  expect(hub.agentExited("A", "a1", "d1")).toBe(false);
+  expect(hub.agentExited("A", "a1", "other")).toBe("stale");
+  expect(hub.agentExited("A", "a1", "d1", "agent crashed")).toBe("requeued");
+  expect(hub.agentExited("A", "a1", "d1")).toBe("stale");
   expect(s.get("A", "a1")?.state).toBe("ready");
   expect(s.complete("B", "b2", "d1", true)).toBe(true);
   expect(hub.daemonGone("d1")).toBe(0);

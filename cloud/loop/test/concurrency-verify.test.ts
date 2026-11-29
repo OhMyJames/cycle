@@ -42,9 +42,9 @@ test("the config file's concurrency section overrides defaults and is validated 
 
 test("many work items drain through the default quotas; no role ever exceeds its cap", async () => {
   let t = new Date("2026-11-29T00:00:00Z").getTime();
-  const store = SqliteStore.open(await mkdtemp(join(tmpdir(), "cv-")), () => new Date(t));
   const cfg = resolveConcurrency(undefined);
-  const leases = store.leases(cfg);
+  const store = SqliteStore.open(await mkdtemp(join(tmpdir(), "cv-")), () => new Date(t), cfg);
+  const leases = store.leases();
   const s = store.scheduler();
   leases.registerDaemon("d1", [...ROLES], ["claude"]);
   leases.registerDaemon("d2", [...ROLES], ["claude"]);
@@ -75,7 +75,7 @@ test("many work items drain through the default quotas; no role ever exceeds its
         order.push(`${l.runKey}!`);
         expect(s.wait(l.runKey, l.nodeId, l.owner, `ci:${l.runKey}`, null)).toBe(true);
         t += 1;
-        s.signal(`ci:${l.runKey}`);
+        s.signal(l.runKey, `ci:${l.runKey}`);
       } else if (s.complete(l.runKey, l.nodeId, l.owner, true)) done++;
     }
     t += 1000;
@@ -96,7 +96,7 @@ test("a database from before the lease tables opens, keeps its graph and schedul
   );
   old.close();
   const store = SqliteStore.open(dir, () => new Date("2026-11-29T00:00:00Z"));
-  const leases = store.leases(resolveConcurrency(undefined));
+  const leases = store.leases();
   const s = store.scheduler();
   expect(s.list()).toEqual([]);
   leases.registerDaemon("d1", ["coder"], ["claude"]);

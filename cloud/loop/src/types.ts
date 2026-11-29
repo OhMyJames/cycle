@@ -1,6 +1,7 @@
 // The seams of the loop. Everything that touches the world (the tracker, the daemon, git, the shell, the clock) is
 // behind one of these, so the pipeline's decisions can be tested with fakes (`bun test` must not reach out).
 
+import { type ConcurrencyConfig, resolveConcurrency } from "./lease-config.ts";
 import { type AgentOverrides, loadRoles, type Roles } from "./roles.ts";
 
 export type Priority = "urgent" | "high" | "medium" | "low";
@@ -198,6 +199,8 @@ export type Config = AgentOverrides & {
   blockedReminderDays: number;
   /** Minutes to hold off new work items while a daemon update waits to switch, per pending version; 0 never holds (CYC-561). */
   daemonUpdateHoldMinutes: number;
+  /** Role slots, lease timing and the scheduling mode, from the file's `concurrency` (CYC-575). */
+  concurrency: ConcurrencyConfig;
   /** Times a GitHub command is run again after a network error, before the loop waits instead (CYC-444). */
   maxNetworkRetries: number;
   /** Waits before each of those retries; the last entry is reused if there are fewer entries than retries. */
@@ -320,6 +323,7 @@ export const defaultConfig = (
   maxVerifyRetries: 1,
   blockedReminderDays: 7,
   daemonUpdateHoldMinutes: 10,
+  concurrency: resolveConcurrency(undefined),
   maxNetworkRetries: 3,
   networkRetryDelaysMs: [10_000, 30_000, 60_000],
   ciPollIntervalMs: 30_000,

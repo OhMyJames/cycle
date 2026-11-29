@@ -8,8 +8,12 @@ import { resolveConcurrency } from "../src/lease-config.ts";
 let t = 0;
 const open = async (cfg?: unknown) => {
   t = new Date("2026-11-29T00:00:00Z").getTime();
-  const store = await SqliteStore.open(await mkdtemp(join(tmpdir(), "ns-")), () => new Date(t));
-  const leases = store.leases(resolveConcurrency(cfg));
+  const store = await SqliteStore.open(
+    await mkdtemp(join(tmpdir(), "ns-")),
+    () => new Date(t),
+    resolveConcurrency(cfg),
+  );
+  const leases = store.leases();
   leases.registerDaemon("d1", ["coder", "qa", "reviewer", "research"], ["claude"]);
   return { store, leases, s: store.scheduler() };
 };
@@ -35,7 +39,7 @@ test("a node waiting on CI frees its slot so another work item runs; signal requ
   expect(leases.active()).toEqual([]);
   expect(s.dispatch().map((d) => d.slot.runKey)).toEqual(["B"]);
   tick(1000);
-  expect(s.signal("ci:x")).toBe(1);
+  expect(s.signal("A", "ci:x")).toBe(1);
   expect(s.get("A", "a1")?.state).toBe("ready");
   expect(s.complete("B", "b1", "d1", true)).toBe(true);
   expect(s.complete("B", "b1", "d1", true)).toBe(false);

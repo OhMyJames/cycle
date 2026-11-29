@@ -241,6 +241,13 @@ export const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (run_key, node_id)
   )`,
   `CREATE INDEX node_slots_state ON node_slots (state, ready_at, node_id)`,
+  // CYC-575: an event for (run, ref) that arrived before the node called wait; wait consumes it so it is not lost.
+  `CREATE TABLE node_signals (
+    run_key TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (run_key, ref)
+  )`,
 ];
 
 /** The statements a migration may be made of. */

@@ -9,6 +9,7 @@ import { LOOP_RUN_CANCEL } from "@cycle/protocol/loop";
 import { loadConfigFiles } from "../config-file.ts";
 import { importLegacyState, needsImport } from "../db/import.ts";
 import { SqliteStore } from "../db/store.ts";
+import { resolveConcurrency } from "../lease-config.ts";
 import { runCommand } from "../runner.ts";
 import { acquireLock } from "../store.ts";
 import { pidFileOf, rpcSocket } from "./ctl.ts";
@@ -45,7 +46,11 @@ for (const file of files) {
   }
   projects.push({
     projectKey: file.projectKey,
-    store: SqliteStore.open(file.stateDir, () => new Date()),
+    store: SqliteStore.open(
+      file.stateDir,
+      () => new Date(),
+      resolveConcurrency(file.concurrency, file.projectKey),
+    ),
   });
 }
 

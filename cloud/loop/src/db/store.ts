@@ -238,18 +238,25 @@ export class StoreOps {
   readonly dir: string;
   readonly db: Database;
   readonly now: () => Date;
-  /** Run leases (CYC-575); defaults until `useConcurrency` sets the file's numbers. */
-  leases: LeaseOps;
+  /** Run leases (CYC-575), built once with the config the store was opened with (the file's `concurrency`). */
+  readonly leases: LeaseOps;
+  readonly scheduler: NodeScheduler;
+  readonly hub: DaemonHub;
+  readonly concurrency: ConcurrencyConfig;
 
-  constructor(dir: string, db: Database, now: () => Date) {
+  constructor(
+    dir: string,
+    db: Database,
+    now: () => Date,
+    concurrency: ConcurrencyConfig = resolveConcurrency(undefined),
+  ) {
     this.dir = dir;
     this.db = db;
     this.now = now;
-    this.leases = new LeaseOps(db, now, resolveConcurrency(undefined));
-  }
-
-  useConcurrency(config: ConcurrencyConfig): void {
-    this.leases = new LeaseOps(this.db, this.now, config);
+    this.concurrency = concurrency;
+    this.leases = new LeaseOps(db, now, concurrency);
+    this.scheduler = new NodeScheduler(db, now, this.leases);
+    this.hub = new DaemonHub(this.leases, this.scheduler);
   }
 
   load(key: string): RunRecord | undefined {
@@ -1090,28 +1097,33 @@ export class SqliteStore implements LoopStore {
     return new SqliteStore(new StoreOps(dir, openDb(dir, undefined, file), now));
   }
 
-  static open(dir: string, now: () => Date): SqliteStore {
-    return new SqliteStore(new StoreOps(dir, openDb(dir), now));
+  /** `concurrency` is the file's resolved section; left out, the defaults. Fixed for the life of the store. */
+  static open(dir: string, now: () => Date, concurrency?: ConcurrencyConfig): SqliteStore {
+    return new SqliteStore(new StoreOps(dir, openDb(dir), now, concurrency));
   }
 
   close(): void {
     this.#ops.db.close();
   }
 
-  /** Run leases and daemon registry; `config` is the file's validated `concurrency` section. */
-  leases(config?: ConcurrencyConfig): LeaseOps {
-    if (config !== undefined) this.#ops.useConcurrency(config);
+  /** The concurrency settings this store was opened with. */
+  get concurrency(): ConcurrencyConfig {
+    return this.#ops.concurrency;
+  }
+
+  /** Run leases and daemon registry (CYC-575). */
+  leases(): LeaseOps {
     return this.#ops.leases;
   }
 
   /** Node scheduling on top of the run leases (CYC-575). */
   scheduler(): NodeScheduler {
-    return new NodeScheduler(this.#ops.db, this.#ops.now, this.#ops.leases);
+    return this.#ops.scheduler;
   }
 
   /** Daemon registration, heartbeats, agent exit and the recovery pass (CYC-575). */
   hub(): DaemonHub {
-    return new DaemonHub(this.#ops.leases, this.scheduler());
+    return this.#ops.hub;
   }
 
   /**
@@ -1318,5 +1330,9 @@ export const openStore = (stateDir: string, now: () => Date): LoopStore =>
     : new RunStore(stateDir, now);
 
 /** The store a running loop writes to: always `loop.db` (intents need it), made when it is not there yet. A dry run writes nothing, so it reads whichever there is. */
-export const openLoopStore = (stateDir: string, now: () => Date, dryRun: boolean): LoopStore =>
-  dryRun ? openStore(stateDir, now) : SqliteStore.open(stateDir, now);
+export const openLoopStore = (
+  stateDir: string,
+  now: () => Date,
+  dryRun: boolean,
+  concurrency?: ConcurrencyConfig,
+): LoopStore => (dryRun ? openStore(stateDir, now) : SqliteStore.open(stateDir, now, concurrency));

@@ -1,0 +1,108 @@
+// CYC-575 fix-1: the file's concurrency reaches the store, early events are kept, attempts are capped, an expired
+// lease is not revived by a heartbeat, and run graphs from before node scheduling map into node slots.
+
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SqliteStore } from "../src/db/store.ts";
+import { resolveConcurrency } from "../src/lease-config.ts";
+
+let t = 0;
+const open = async (cfg?: unknown) => {
+  t = new Date("2026-11-29T00:00:00Z").getTime();
+  const dir = await mkdtemp(join(tmpdir(), "nm-"));
+  const store = SqliteStore.open(dir, () => new Date(t), resolveConcurrency(cfg));
+  store.leases().registerDaemon("d1", ["coder", "qa", "reviewer", "research"], ["claude"]);
+  return { store, dir, s: store.scheduler(), hub: store.hub() };
+};
+const node = (run: string, id: string) => ({
+  runKey: run,
+  nodeId: id,
+  role: "coder" as const,
+  workspaceKey: `ws-${run}`,
+});
+
+test("the config carries the concurrency section, and the store keeps the numbers it opened with", async () => {
+  expect(resolveConcurrency(undefined).mode).toBe("workitem");
+  const { store } = await open({ coder: 1, mode: "node" });
+  expect(store.concurrency.mode).toBe("node");
+  expect(store.leases().active("coder")).toEqual([]);
+  // The scheduler and hub built from the store share the one LeaseOps with the file's numbers.
+  const s = store.scheduler();
+  s.enqueue(node("A", "a1"));
+  s.enqueue(node("B", "b1"));
+  expect(store.hub().tick().dispatched.length).toBe(1);
+  expect(() => resolveConcurrency({ mode: "other" })).toThrow(/concurrency/);
+});
+
+test("an event that comes before wait is kept; signals are scoped by run", async () => {
+  const { s, hub } = await open();
+  s.enqueue(node("A", "a1"));
+  s.enqueue(node("B", "b1"));
+  hub.tick();
+  expect(s.signal("A", "ci:x")).toBe(0);
+  expect(s.wait("A", "a1", "d1", "ci:x", null)).toBe(true);
+  expect(s.get("A", "a1")?.state).toBe("ready");
+  // The same ref for another run does not wake this one.
+  expect(s.wait("B", "b1", "d1", "ci:y", null)).toBe(true);
+  expect(s.signal("A", "ci:y")).toBe(0);
+  expect(s.get("B", "b1")?.state).toBe("waiting");
+  expect(s.signal("B", "ci:y")).toBe(1);
+});
+
+test("a crashing agent is retried up to maxAttempts, then the node fails", async () => {
+  const { s, hub } = await open({ maxAttempts: 2 });
+  s.enqueue(node("A", "a1"));
+  hub.tick();
+  expect(hub.agentExited("A", "a1", "d1")).toBe("requeued");
+  hub.tick();
+  expect(hub.agentExited("A", "a1", "d1")).toBe("failed");
+  expect(s.get("A", "a1")?.state).toBe("failed");
+  expect(hub.tick().dispatched).toEqual([]);
+});
+
+test("a heartbeat does not revive a lease that already expired", async () => {
+  const { store, s, hub } = await open();
+  s.enqueue(node("A", "a1"));
+  hub.tick();
+  t += 100_000;
+  expect(hub.heartbeat("d1").known).toBe(true);
+  const lease = store.leases().forNode("A", "a1");
+  expect(new Date(lease?.expiresAt ?? "").getTime()).toBeLessThan(t);
+  expect(s.recover().length).toBe(1);
+  expect(s.get("A", "a1")?.state).toBe("ready");
+});
+
+test("pre-existing graph nodes map into node slots, once", async () => {
+  const { store, dir, s } = await open();
+  const db = new Database(join(dir, "loop.db"), { strict: true });
+  db.run("PRAGMA foreign_keys = OFF");
+  const row = (id: string, status: string, deps: string[], role = "dev", pos = 0) =>
+    db
+      .query(
+        `INSERT INTO graph_nodes (run_key, node_id, position, origin, title, goal, depends_on, files_hint, verify, status, updated_at, role)
+         VALUES ('R', ?, ?, 'plan', ?, 'g', ?, '[]', '[]', ?, '2026-11-29T00:00:00Z', ?)`,
+      )
+      .run(id, pos, id, JSON.stringify(deps), status, role);
+  row("n1", "passed", [], "dev", 0);
+  row("n2", "running", ["n1"], "dev", 1);
+  row("n3", "pending", ["n2"], "dev", 2);
+  row("n4", "failed", [], "research", 3);
+  row("n5", "pending", ["n1"], "qa", 4);
+  db.close();
+  expect(s.backfillFromGraph()).toBe(4);
+  const state = (id: string) => s.get("R", id)?.state;
+  expect([state("n1"), state("n2"), state("n3"), state("n4"), state("n5")]).toEqual([
+    "succeeded",
+    "ready",
+    undefined,
+    "failed",
+    "ready",
+  ]);
+  expect(s.get("R", "n5")?.role).toBe("qa");
+  expect(s.get("R", "n4")?.role).toBe("research");
+  expect(s.backfillFromGraph()).toBe(0);
+  store.close();
+});

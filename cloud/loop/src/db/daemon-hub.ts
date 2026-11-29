@@ -55,8 +55,8 @@ export class DaemonHub {
     };
   }
 
-  /** The agent for a node exited without reporting a result: the node is retried. False when it no longer holds it. */
-  agentExited(runKey: string, nodeId: string, owner: string, reason = "agent exited"): boolean {
+  /** The agent for a node exited without reporting a result: the node is retried (or failed when its attempts ran out); "stale" when it no longer holds it. */
+  agentExited(runKey: string, nodeId: string, owner: string, reason = "agent exited") {
     return this.#sched.agentExited(runKey, nodeId, owner, `${reason}; retryable`);
   }
 
@@ -72,6 +72,7 @@ export class DaemonHub {
 
   /** One scheduling pass: recover, wake due waits, dispatch ready nodes. */
   tick(): TickResult {
+    this.#sched.backfillFromGraph();
     const requeued = this.#sched.recover().length;
     const woken = this.#sched.wakeDue();
     return { requeued, woken, dispatched: this.#sched.dispatch() };
