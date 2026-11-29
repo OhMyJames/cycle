@@ -103,8 +103,8 @@ type LocationConfig = {
 
 Loop 项目页的分工(CYC-556):
 
-- **Console**:进项目的默认入口。「需要你」(permission、blocked、stuck、intent_stuck、supervisor、review 的 Notice,之后是待批准队列,可整批批准或退回,批准先确认)、「运营 agent 的建议」(`operator` Notice)、「正在做」(在跑的工单一行一张,点开是抽屉)。
-- **Kanban**:看板,按列看工单;待批准卡片只保留标记和单张「批准」,不再有批量选择。
+- **Console**:进项目的默认入口,回答"现在要我做什么、Loop 在做什么"。左边一张列表,顶上可以只看其中一部分:「需要你」(permission、blocked、stuck、intent_stuck、supervisor、review 的 Notice,之后是待批准队列,可整批批准或退回,批准先确认)、「运营 agent 的建议」(`operator` Notice)、「正在做」(在跑的工单一行一张)、「接下来」(第一个待办列里的工单,按优先级)、「今天完成」(今天进入完成列的工单,靠看板给的 `statusSince`,老的 Loop 服务不给时这一组为空)。窗口够宽时,点开的工单停靠在右边,否则是盖在上面的抽屉。
+- **Kanban**:看板,回答"每个 Epic 做到哪了、接下来排什么"。行是泳道(父单和它的子单),列是状态,从 Backlog 到 Done;父单是泳道的头,不再是卡片。待批准的行只保留单张「批准」和「退回」,没有批量选择。版式见 DESIGN.md §4.7。
 - **Timeline**:Loop 的会话时间轴,观测用。
 - **Overview**:跨项目,每个项目一行汇总(运行状态、各列计数、待批准数、「要你处理 N 件」),点一行进该项目的 Console;不再列具体事项。
 - 工单抽屉盖在打开它的页上(Console 或 Kanban),关掉回到那一页;从 Timeline 打开落在 Kanban。系统通知点开工单落在 Console 并打开抽屉。
