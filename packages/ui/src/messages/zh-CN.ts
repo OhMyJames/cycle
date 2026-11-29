@@ -246,6 +246,10 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "composer.drop": "把图片拖到这里以附加",
   "composer.continue.context": "这段对话已经很长，每次回复都要把全部内容再发一遍。",
   "composer.continue.idle": "这个会话已经闲置了一阵，下一条回复要把整段对话按全价再发一遍。",
+  "composer.continue.high_ratio":
+    "这段对话已占满模型窗口的大部分，建议在回复变慢或被迫压缩之前，在新会话中继续。",
+  "composer.continue.repeated_compaction":
+    "这段对话已经压缩过多次，在新会话中继续比再压缩一次更好。",
   "composer.continue.action": "在新会话中继续",
   "composer.dropFiles": "把文件拖到这里以附加",
   "composer.problem.type": "{name} 不是 PNG、JPEG、GIF 或 WebP 图片。",
@@ -296,6 +300,8 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "composer.context.compactions": "压缩次数",
   "composer.context.empty": "还没有用量",
   "composer.context.beforeCompaction": "来自上次压缩之前",
+  "composer.context.highRatio": "窗口已用掉大部分，建议在新会话中继续，回复会更快。",
+  "composer.context.repeatedCompaction": "已压缩 {count} 次，在新会话中继续比再压缩更好。",
   "composer.context.compacting": "正在压缩",
   "composer.plan.title": "套餐用量",
   "composer.plan.fiveHour": "5 小时限额",
