@@ -324,6 +324,7 @@ test.skipIf(!built)(
       "loopProjects",
       "loopRuns",
       "loopTimeline",
+      "loopStats",
       "workspaceRepo",
       "workspaceStatus",
       "interfaceBooted",

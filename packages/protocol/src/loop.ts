@@ -108,6 +108,7 @@ export const LOOP_STATUS = "loop/status";
 export const LOOP_GRAPH_ACT = "loop/graph/act";
 export const LOOP_RUN_CANCEL = "loop/run/cancel";
 export const LOOP_TIMELINE_LIST = "loop/timeline/list";
+export const LOOP_STATS_GET = "loop/stats/get";
 
 /** The most bytes of one request line; a connection that sends more without a newline is closed. */
 export const LOOP_MAX_LINE_BYTES = 1_048_576;
@@ -659,3 +660,44 @@ export const LoopTimelineListResultSchema = z.object({
   knownSessionIds: z.array(z.string().min(1)),
 });
 export type LoopTimelineListResult = z.infer<typeof LoopTimelineListResultSchema>;
+
+/**
+ * `loop/stats/get` (CYC-391): the Project's headline metrics, computed exactly as the `stats` CLI does
+ * (`cloud/loop/src/stats.ts`). Numbers and a fixed stage enum only: no ticket title, body, path or session content.
+ */
+export const LoopStatsGetParamsSchema = LoopProjectParamsSchema;
+export type LoopStatsGetParams = z.infer<typeof LoopStatsGetParamsSchema>;
+
+export const LoopReworkStageSchema = z.enum(["verify", "qa", "ci", "review", "other"]);
+export type LoopReworkStage = z.infer<typeof LoopReworkStageSchema>;
+
+const LoopRateSchema = z.number().min(0).max(1);
+const LoopReworkCountSchema = z.object({
+  events: z.number().int().min(0),
+  runs: z.number().int().min(0),
+});
+
+export const LoopStatsGetResultSchema = z.object({
+  project: z.string().min(1),
+  /** Dev runs started; every rate below is over these (`reworkRate` over the runs that reached a check). */
+  runs: z.number().int().min(0),
+  delivered: z.number().int().min(0),
+  autoMerged: z.number().int().min(0),
+  autonomousCompletionRate: LoopRateSchema,
+  interventionRate: LoopRateSchema,
+  reworkRate: LoopRateSchema,
+  firstPassRate: LoopRateSchema,
+  /** Milliseconds from first claim to delivery; `null` when no run was delivered. */
+  durationMs: z.object({
+    median: z.number().min(0).nullable(),
+    p90: z.number().min(0).nullable(),
+  }),
+  reworkByStage: z.object({
+    verify: LoopReworkCountSchema,
+    qa: LoopReworkCountSchema,
+    ci: LoopReworkCountSchema,
+    review: LoopReworkCountSchema,
+    other: LoopReworkCountSchema,
+  }),
+});
+export type LoopStatsGetResult = z.infer<typeof LoopStatsGetResultSchema>;

@@ -10,6 +10,7 @@ import {
   LoopNoticesListResultSchema,
   LoopProjectsListResultSchema,
   LoopRunDetailSchema,
+  LoopStatsGetResultSchema,
   LoopStatusResultSchema,
   type LoopTicketAction,
   type LoopTicketChat,
@@ -21,6 +22,7 @@ import { loadConfig } from "../src/config.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { toIssue } from "../src/plan-mcp.ts";
 import { listen } from "../src/server.ts";
+import { computeStats } from "../src/stats.ts";
 import { type RunRecord, RunRecordSchema } from "../src/store.ts";
 import type { Issue, IssueComment } from "../src/types.ts";
 import { readyDescription } from "./helpers.ts";
@@ -269,6 +271,50 @@ describe("loop/ methods answer in their schemas", () => {
     // Behaviour only: names and counts, nothing from a ticket.
     expect(logs.join("\n")).toContain("loop api loop/board/get cards=3 stale=false");
     expect(logs.join("\n")).not.toContain("wait for approval");
+  });
+});
+
+describe("loop/stats/get", () => {
+  test("matches computeStats, fits the schema and leaks nothing else", async () => {
+    await store.event("CYC-71", "claimed", { runKind: "dev", title: "SECRET_TITLE" });
+    await store.event("CYC-71", "verify");
+    await store.event("CYC-71", "round_failed");
+    await store.event("CYC-71", "delivered", { autoMerge: true, prUrl: "https://x.test/pr/1" });
+    await store.event("CYC-72", "claimed", { runKind: "dev" });
+    await store.event("CYC-72", "blocked");
+
+    const reply = await call("loop/stats/get", { project: "CYC" });
+    const result = LoopStatsGetResultSchema.parse(reply.result);
+    const expected = computeStats(await store.events());
+    expect(result.runs).toBeGreaterThanOrEqual(2);
+    expect(result).toEqual({
+      project: "CYC",
+      runs: expected.runs,
+      delivered: expected.delivered,
+      autoMerged: expected.autoMerged,
+      autonomousCompletionRate: expected.autonomousCompletionRate,
+      interventionRate: expected.interventionRate,
+      reworkRate: expected.reworkRate,
+      firstPassRate: expected.firstPassRate,
+      durationMs: expected.durationMs,
+      reworkByStage: expected.reworkByStage,
+    });
+    expect(Object.keys(result.reworkByStage).sort()).toEqual([
+      "ci",
+      "other",
+      "qa",
+      "review",
+      "verify",
+    ]);
+    expect(JSON.stringify(reply)).not.toContain("SECRET_TITLE");
+    expect(JSON.stringify(reply)).not.toContain("x.test");
+  });
+
+  test("rejects unknown projects and bad params", async () => {
+    expect((await call("loop/stats/get", { project: "NOPE" })).error?.data?.reason).toBe(
+      "unknown_project",
+    );
+    expect((await call("loop/stats/get", {})).error?.code).toBe(-32602);
   });
 });
 

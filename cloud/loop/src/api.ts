@@ -10,6 +10,7 @@ import {
   LOOP_NOTICES_LIST,
   LOOP_RUN_CANCEL,
   LOOP_RUN_GET,
+  LOOP_STATS_GET,
   LOOP_STATUS,
   LOOP_TICKET_GET,
   LOOP_TICKETS_ACT,
@@ -35,6 +36,8 @@ import {
   type LoopRunSummary,
   type LoopSessionKind,
   type LoopSessionRef,
+  LoopStatsGetParamsSchema,
+  type LoopStatsGetResult,
   type LoopStatusResult,
   type LoopTicketAction,
   type LoopTicketAttention,
@@ -62,6 +65,7 @@ import type { TaskGraph } from "./graph.ts";
 import { toIssue } from "./plan-mcp.ts";
 import type { Tracker } from "./ports/tracker.ts";
 import { startedColumnRole } from "./project.ts";
+import { computeStats } from "./stats.ts";
 import { type LoopStore, type PlanRound, prUrlOf, type RunRecord } from "./store.ts";
 import type { Issue, IssueComment } from "./types.ts";
 
@@ -419,6 +423,7 @@ export class LoopApiHandler {
       LOOP_GRAPH_ACT,
       LOOP_RUN_CANCEL,
       LOOP_TIMELINE_LIST,
+      LOOP_STATS_GET,
       LOOP_STATUS,
     ].includes(method);
   }
@@ -478,6 +483,11 @@ export class LoopApiHandler {
         const p = LoopTimelineListParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
         return this.#timeline(this.#project(p.data.project), p.data.limit, p.data.before);
+      }
+      case LOOP_STATS_GET: {
+        const p = LoopStatsGetParamsSchema.safeParse(params);
+        if (!p.success) throw invalid("invalid_params");
+        return this.#stats(this.#project(p.data.project));
       }
       case LOOP_STATUS:
         return this.#status();
@@ -788,6 +798,25 @@ export class LoopApiHandler {
       };
     }
     return undefined;
+  }
+
+  // ---- stats ----
+
+  /** The `stats` CLI's numbers (CYC-391): picked field by field, so nothing else in `Stats` can leak. */
+  async #stats(project: ProjectApi): Promise<LoopStatsGetResult> {
+    const s = computeStats(await project.store.events());
+    return {
+      project: project.projectKey,
+      runs: s.runs,
+      delivered: s.delivered,
+      autoMerged: s.autoMerged,
+      autonomousCompletionRate: s.autonomousCompletionRate,
+      interventionRate: s.interventionRate,
+      reworkRate: s.reworkRate,
+      firstPassRate: s.firstPassRate,
+      durationMs: { median: s.durationMs.median, p90: s.durationMs.p90 },
+      reworkByStage: s.reworkByStage,
+    };
   }
 
   // ---- runs ----
