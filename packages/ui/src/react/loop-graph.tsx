@@ -10,12 +10,14 @@ import { useEffect, useRef, useState } from "react";
 import type {
   LoopActFailure,
   LoopGraph,
+  LoopGraphArtifact,
   LoopGraphNode,
   LoopGraphNodeAction,
   LoopGraphNodeEdits,
   LoopGraphSource,
   LoopGraphSummary,
 } from "../api.ts";
+import { AgentLink } from "./agent-link.tsx";
 import { ConfirmDialog, FormDialog } from "./dialogs.tsx";
 import { useI18n } from "./i18n.tsx";
 import { ChevronDownIcon, ChevronRightIcon } from "./icons.tsx";
@@ -43,6 +45,30 @@ const keyed = (items: string[]) => {
     return { key: `${item}#${n}`, item };
   });
 };
+
+/** The version a verdict checked, short; an older server's QA node carries it as its `commitSha`. */
+const verifiedRefOf = (node: LoopGraphNode): string | null =>
+  node.verdictRef ?? (node.role === "qa" ? node.commitSha : null);
+
+/** One artifact: a link when its ref is https, mono text for a commit, else just the label. */
+function ArtifactItem({ artifact }: { artifact: LoopGraphArtifact }) {
+  const { t } = useI18n();
+  const ref = artifact.ref;
+  return (
+    <span data-slot="loop-graph-artifact" data-kind={artifact.kind}>
+      <span>{t(`loop.graph.artifact.${artifact.kind}`)}</span>{" "}
+      {ref?.startsWith("https://") ? (
+        <AgentLink href={ref}>{artifact.label}</AgentLink>
+      ) : artifact.kind === "commit" ? (
+        <code data-slot="loop-graph-sha" title={ref}>
+          {artifact.label}
+        </code>
+      ) : (
+        <span>{artifact.label}</span>
+      )}
+    </span>
+  );
+}
 
 const NODE_TITLE_MAX = 200;
 const NODE_GOAL_MAX = 4000;
@@ -130,9 +156,14 @@ function GraphNode({
       ? formatSpan(Date.parse(node.startedAt), Date.parse(node.finishedAt), t)
       : undefined;
   const isQa = node.role === "qa";
+  const role = node.role ?? "dev";
+  const verifiedRef = node.verdict != null ? verifiedRefOf(node) : null;
+  const artifacts = node.artifacts ?? [];
+  const inputs = node.inputs ?? [];
   const readOnlyRole = node.role === "research" || node.role === "design" ? node.role : undefined;
   const shortSha = node.commitSha !== null ? node.commitSha.slice(0, 7) : undefined;
   const hasMeta =
+    artifacts.length > 0 ||
     isQa ||
     readOnlyRole !== undefined ||
     node.origin === "fix" ||
@@ -164,9 +195,20 @@ function GraphNode({
           <span data-slot="loop-graph-dot" aria-hidden="true" />
           {t(`loop.graph.status.${node.status}`)}
         </span>
-        {isQa && node.verdict != null ? (
+        <span data-slot="loop-graph-role" data-role={role}>
+          {t(`loop.graph.role.${role}`)}
+        </span>
+        {node.verdict != null ? (
           <span data-slot="loop-graph-verdict" data-verdict={node.verdict}>
             {t(`loop.graph.verdict.${node.verdict}`)}
+            {verifiedRef !== null ? (
+              <code
+                data-slot="loop-graph-verdict-ref"
+                title={t("loop.graph.verifiedVersion", { ref: verifiedRef })}
+              >
+                @{verifiedRef.slice(0, 7)}
+              </code>
+            ) : null}
           </span>
         ) : null}
       </div>
@@ -191,6 +233,13 @@ function GraphNode({
               {shortSha}
             </code>
           ) : null}
+          {artifacts
+            .filter((a) => !(a.kind === "commit" && a.ref === node.commitSha))
+            .map((a) => (
+              <span key={`${a.kind}:${a.label}:${a.ref ?? ""}`} data-slot="loop-graph-chip">
+                {t(`loop.graph.artifact.${a.kind}`)}
+              </span>
+            ))}
         </div>
       ) : null}
 
@@ -204,6 +253,38 @@ function GraphNode({
               </div>
             ) : null,
           )}
+          {inputs.length > 0 ? (
+            <div data-slot="loop-graph-field" data-field="inputs">
+              <dt>{t("loop.graph.inputs")}</dt>
+              <dd>
+                <ul data-slot="loop-graph-mono-list">
+                  {inputs.map((input) => (
+                    <li key={`${input.fromNodeId}:${input.kind}:${input.label}`}>
+                      {t("loop.graph.inputFrom", {
+                        title: titleById.get(input.fromNodeId) ?? input.fromNodeId,
+                        kind: t(`loop.graph.artifact.${input.kind}`),
+                        label: input.label,
+                      })}
+                    </li>
+                  ))}
+                </ul>
+              </dd>
+            </div>
+          ) : null}
+          {artifacts.length > 0 ? (
+            <div data-slot="loop-graph-field" data-field="artifacts">
+              <dt>{t("loop.graph.artifacts")}</dt>
+              <dd>
+                <ul data-slot="loop-graph-mono-list">
+                  {artifacts.map((a) => (
+                    <li key={`${a.kind}:${a.label}:${a.ref ?? ""}`}>
+                      <ArtifactItem artifact={a} />
+                    </li>
+                  ))}
+                </ul>
+              </dd>
+            </div>
+          ) : null}
           {node.dependsOn.length > 0 ? (
             <div data-slot="loop-graph-field" data-field="dependsOn">
               <dt>{t("loop.graph.dependsOn")}</dt>
@@ -412,6 +493,7 @@ export function ExecutionGraph({
     store.track("loop_graph_node_opened", {
       status: node.status,
       origin: originWord(node, graph.source),
+      role: node.role ?? "dev",
     });
     const ok = store.joinLoopSession(node.sessionId);
     if (ok) {

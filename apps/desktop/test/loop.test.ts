@@ -1450,6 +1450,66 @@ describe("workspace git remote normalisation for Loop matching (CYC-533)", () =>
 });
 
 describe("timeline (loop/timeline/list, CYC-534)", () => {
+  test("answerTimeline keeps a graph step's node role, verdict, version and artifacts", async () => {
+    const path = sock();
+    const step = {
+      id: "n2",
+      label: "QA",
+      role: "qa",
+      status: "passed",
+      sessionId: null,
+      startedAt: null,
+      finishedAt: null,
+      summary: null,
+      error: null,
+      dependsOn: ["n1"],
+      nodeRole: "design",
+      verdict: "pass",
+      verdictRef: "a1b2c3d4e5f6",
+      artifacts: [{ kind: "report", label: "QA 报告" }],
+    };
+    const srv = await fakeLoop(path, () => ({
+      result: {
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            id: "r1",
+            key: "CYC-1",
+            title: "T",
+            kind: "dev",
+            phase: "graph",
+            state: "active",
+            round: 1,
+            startedAt: "2026-11-28T00:00:00.000Z",
+            updatedAt: "2026-11-28T00:00:00.000Z",
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [step],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    }));
+    try {
+      const answer = await answerTimeline({ socket: path }, "CYC", undefined, () => undefined);
+      if (answer.kind !== "ok") throw new Error("expected ok");
+      const first = answer.entries[0];
+      if (first?.entryKind !== "run") throw new Error("expected a run entry");
+      expect(first.steps[0]).toMatchObject({
+        nodeRole: "design",
+        verdict: "pass",
+        verdictRef: "a1b2c3d4e5f6",
+        artifacts: [{ kind: "report", label: "QA 报告" }],
+      });
+    } finally {
+      srv.close();
+    }
+  });
+
   test("answerTimeline reads paginated entries, forwards limit/before, and tracks outcome only", async () => {
     const seen: unknown[] = [];
     const tracked: [string, Record<string, unknown>][] = [];

@@ -1,6 +1,6 @@
 // What every part of the store shares: the state and who is told of a change, main, and the boxes and panels.
 import type { EventProps, UiEventName } from "@cycle/analytics/events";
-import type { CycleBridge } from "../api.ts";
+import type { CycleBridge, TrackProps } from "../api.ts";
 import { DraftStore } from "../draft.ts";
 import { FilesViews } from "../files-view.ts";
 import { SidePanelStore } from "../side-panel.ts";
@@ -109,6 +109,11 @@ export class StoreBase {
 
   /** Reports what only the page can see (a panel opened, a theme chosen). Never waits and never fails. */
   track = <N extends UiEventName>(name: N, props: EventProps<N>): void => {
-    void this.bridge.track(name, props).catch(() => undefined);
+    // An optional property left out of the event is not sent as `undefined`.
+    const sent: TrackProps = {};
+    for (const [key, value] of Object.entries(props))
+      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
+        sent[key] = value;
+    void this.bridge.track(name, sent).catch(() => undefined);
   };
 }

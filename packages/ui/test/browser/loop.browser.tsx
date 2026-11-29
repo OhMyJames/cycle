@@ -1642,7 +1642,7 @@ test("the drawer lists the graph in order, auto-expands active/stuck nodes, show
   await waitFor(() => expect(fake.named("openSession")[0]?.slice(1)).toEqual(["local", "sess-2"]));
   expect(tracked(fake.calls)).toContainEqual([
     "loop_graph_node_opened",
-    { status: "blocked", origin: "fix" },
+    { status: "blocked", origin: "fix", role: "dev" },
   ]);
   expect(tracked(fake.calls)).toContainEqual([
     "loop_graph_viewed",
