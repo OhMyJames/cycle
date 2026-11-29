@@ -4,6 +4,7 @@ import { page, userEvent } from "vitest/browser";
 import type {
   LoopBoardAnswer,
   LoopNotice,
+  LoopOperatorAction,
   LoopProjectInfo,
   LoopStatsAnswer,
   LoopTicket,
@@ -628,4 +629,79 @@ test("in a wide window the picked ticket is docked beside the list with nothing 
   } finally {
     await page.viewport(1280, 800);
   }
+});
+
+const operatorAction = (id: number, n: number, extra: Partial<LoopOperatorAction> = {}) => ({
+  id,
+  identifier: `CYC-${n}`,
+  verb: "restart_run" as const,
+  at: new Date().toISOString(),
+  summary: `Summary ${id}`,
+  reversible: true,
+  undoneAt: null,
+  ...extra,
+});
+
+test("the operator block lists the action record; Undo asks first, cancel sends nothing, confirm undoes it", async () => {
+  const first = operatorAction(1, 41);
+  const { user, calls, bridge } = await mountConsole({
+    loopNotices: { CYC: { kind: "ok", notices: [] } },
+    loopOperatorActions: {
+      CYC: {
+        kind: "ok",
+        actions: [first, operatorAction(2, 42, { reversible: false })],
+      },
+    },
+  });
+  const region = await screen.findByRole("region", { name: "Operator suggestions" });
+  expect(within(region).getByText("CYC-41")).toBeTruthy();
+  expect(within(region).getByText("Summary 2")).toBeTruthy();
+  expect(within(region).getAllByRole("button", { name: /^Undo/ })).toHaveLength(1);
+
+  await user.click(within(region).getByRole("button", { name: "Undo CYC-41" }));
+  const dialog = await screen.findByRole("alertdialog");
+  await user.click(within(dialog).getByRole("button", { name: /Cancel/ }));
+  expect(calls.some(([name]) => name === "loopUndoOperatorAction")).toBe(false);
+
+  bridge.loopOperatorActions = async () => ({
+    kind: "ok",
+    actions: [
+      { ...first, undoneAt: new Date().toISOString() },
+      operatorAction(2, 42, { reversible: false }),
+    ],
+  });
+  await user.click(within(region).getByRole("button", { name: "Undo CYC-41" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Undo" }),
+  );
+  await waitFor(() =>
+    expect(calls.filter(([name]) => name === "loopUndoOperatorAction")).toEqual([
+      ["loopUndoOperatorAction", "CYC", 1, "restart_run"],
+    ]),
+  );
+  expect(await screen.findByText("Undone")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Undo CYC-41" })).toBeNull();
+  expect(screen.getByText("Undid the operator's action on CYC-41.")).toBeTruthy();
+});
+
+test("a failed undo says so in the block; a record row opens the ticket drawer", async () => {
+  const t41 = ticket(41, "In Progress");
+  const { user } = await mountConsole({
+    loopBoards: { CYC: boardOf({ doing: [t41] }) },
+    loopNotices: { CYC: { kind: "ok", notices: [] } },
+    loopTickets: { "CYC-41": detailOf(t41) },
+    loopOperatorActions: { CYC: { kind: "ok", actions: [operatorAction(1, 41)] } },
+    loopUndoOperatorAction: { kind: "failed", reason: "conflict" },
+  });
+  const region = await screen.findByRole("region", { name: "Operator suggestions" });
+  await user.click(within(region).getByRole("button", { name: "Undo CYC-41" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Undo" }),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("alertdialog").textContent).toMatch(/Nothing was changed/),
+  );
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: /Cancel/ }));
+  await user.click(within(region).getByText("Summary 1"));
+  expect(await screen.findByText("text")).toBeTruthy();
 });

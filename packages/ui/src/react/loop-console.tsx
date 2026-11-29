@@ -13,7 +13,14 @@ import {
   SegmentedControlItem,
 } from "@ui-sdk/react/segmented-control";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { LoopBoardAnswer, LoopManyResult, LoopNotice, LoopStats, LoopTicket } from "../api.ts";
+import type {
+  LoopBoardAnswer,
+  LoopManyResult,
+  LoopNotice,
+  LoopOperatorAction,
+  LoopStats,
+  LoopTicket,
+} from "../api.ts";
 import { ConfirmDialog } from "./dialogs.tsx";
 import { useI18n } from "./i18n.tsx";
 import { CheckIcon, ChevronRightIcon, CloseIcon, ErrorCircleIcon } from "./icons.tsx";
@@ -121,6 +128,60 @@ function TicketRow({
   );
 }
 
+/** The operator agent's action record: what it did, newest first, with Undo for what can be taken back. */
+function OperatorActions({
+  actions,
+  activeIdentifier,
+  onOpen,
+  onUndo,
+}: {
+  actions: LoopOperatorAction[];
+  activeIdentifier: string | undefined;
+  onOpen: (identifier: string) => void;
+  onUndo: (action: LoopOperatorAction) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <ul data-slot="loop-notice-list" data-kind="loop-operator-actions">
+      {actions.map((a) => (
+        <li
+          key={a.id}
+          data-slot="loop-notice"
+          data-notice="operator-action"
+          data-id={a.identifier}
+          data-action={a.id}
+          data-undone={a.undoneAt !== null ? "" : undefined}
+          data-active={activeIdentifier === a.identifier ? "" : undefined}
+        >
+          <button type="button" data-slot="loop-notice-open" onClick={() => onOpen(a.identifier)}>
+            <span data-slot="loop-notice-body">
+              <span data-slot="loop-notice-head">
+                <span data-slot="loop-ticket-id">{a.identifier}</span>
+                <span data-slot="loop-operator-verb">{t(`loop.operator.verb.${a.verb}`)}</span>
+              </span>
+              <span data-slot="loop-notice-detail">{a.summary}</span>
+            </span>
+            <ColumnAge since={a.at} />
+            <ChevronRightIcon size={14} />
+          </button>
+          {a.undoneAt !== null ? (
+            <span data-slot="loop-operator-undone">{t("loop.operator.undone")}</span>
+          ) : a.reversible ? (
+            <Button
+              data-variant="outline"
+              data-kind="loop-operator-undo"
+              aria-label={`${t("loop.operator.undo")} ${a.identifier}`}
+              onClick={() => onUndo(a)}
+            >
+              {t("loop.operator.undo")}
+            </Button>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function LoopConsole({
   projectKey,
   answer,
@@ -159,6 +220,9 @@ export function LoopConsole({
   const [problem, setProblem] = useState<string | undefined>();
   const [outcome, setOutcome] = useState<LoopManyResult | undefined>();
   const [filter, setFilter] = useState<Filter>("all");
+  const [undoing, setUndoing] = useState<LoopOperatorAction | undefined>();
+  const [undoFeedback, setUndoFeedback] = useState<{ ok: boolean; message: string } | undefined>();
+  const operatorActions = useAppState((s) => s.loop.operatorActions[projectKey]);
 
   const boardOk = typeof answer === "object" && answer.kind === "ok";
   const columns = boardOk ? answer.columns : [];
@@ -173,6 +237,8 @@ export function LoopConsole({
     [notices],
   );
   const operator = useMemo(() => notices.filter((n) => n.kind === "operator"), [notices]);
+
+  const recorded = operatorActions ?? [];
 
   const tickets = useMemo(() => {
     const map = new Map<string, LoopTicket>();
@@ -242,6 +308,7 @@ export function LoopConsole({
 
   useEffect(() => {
     void store.loadLoopStats(projectKey);
+    void store.loadLoopOperatorActions(projectKey);
   }, [store, projectKey]);
 
   // Escape clears the selection, when no drawer is open over the Console and no page from the Loop is over it.
@@ -268,6 +335,8 @@ export function LoopConsole({
     setProblem(undefined);
     setRetryFeedback(undefined);
     setFilter("all");
+    setUndoing(undefined);
+    setUndoFeedback(undefined);
   }, [projectKey]);
 
   const openTicket = (identifier: string) => {
@@ -333,6 +402,21 @@ export function LoopConsole({
   };
   const count = (kind: "ok" | "skipped" | "failed") =>
     outcome?.kind === "done" ? outcome.results.filter((r) => r.outcome === kind).length : 0;
+
+  const confirmUndo = async (): Promise<string | undefined> => {
+    if (undoing === undefined) return undefined;
+    const result = await store.undoLoopOperatorAction(projectKey, undoing);
+    if (result.kind === "failed") {
+      const words = t(`loop.fail.${result.reason}`);
+      setUndoFeedback({ ok: false, message: words });
+      return words;
+    }
+    setUndoFeedback({
+      ok: true,
+      message: t("loop.operator.undo.done", { id: undoing.identifier }),
+    });
+    return undefined;
+  };
 
   const refresh = async () => {
     await Promise.all([
@@ -555,10 +639,42 @@ export function LoopConsole({
         ) : null}
 
         {/* Suggestions are not things that wait for a person: they are in the whole list, not under Needs you. */}
-        {filter === "all" && operator.length > 0 ? (
+        {filter === "all" && (operator.length > 0 || recorded.length > 0) ? (
           <section data-slot="loop-console-operator" aria-label={t("loop.console.operator")}>
             <PageGroup title={t("loop.console.operator")}>
-              <Notices projectKey={projectKey} notices={operator} onOpen={openNotice} />
+              {operator.length > 0 ? (
+                <Notices projectKey={projectKey} notices={operator} onOpen={openNotice} />
+              ) : null}
+              {undoFeedback !== undefined ? (
+                <div
+                  data-slot="loop-board-notice"
+                  data-tone={undoFeedback.ok ? "info" : "error"}
+                  role={undoFeedback.ok ? "status" : "alert"}
+                >
+                  {undoFeedback.ok ? <CheckIcon size={14} /> : <ErrorCircleIcon size={14} />}
+                  <span>{undoFeedback.message}</span>
+                  <Tip label={t("notice.dismiss")}>
+                    <Button
+                      data-variant="ghost"
+                      data-kind="loop-notice-dismiss"
+                      onClick={() => setUndoFeedback(undefined)}
+                    >
+                      <CloseIcon size={12} />
+                    </Button>
+                  </Tip>
+                </div>
+              ) : null}
+              {recorded.length > 0 ? (
+                <OperatorActions
+                  actions={recorded}
+                  activeIdentifier={openIdentifier}
+                  onOpen={openTicket}
+                  onUndo={(a) => {
+                    setUndoFeedback(undefined);
+                    setUndoing(a);
+                  }}
+                />
+              ) : null}
             </PageGroup>
           </section>
         ) : null}
@@ -659,6 +775,20 @@ export function LoopConsole({
           detail={chosen.map((x) => [x.identifier, x.title].join(" ")).join("\n")}
           confirmLabel={t("loop.pending.approve")}
           onConfirm={() => runBatch("approve_many")}
+        />
+      ) : null}
+      {undoing !== undefined ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setUndoing(undefined);
+          }}
+          title={t("loop.operator.undo.title", { id: undoing.identifier })}
+          description={t("loop.operator.undo.body")}
+          detail={`${t(`loop.operator.verb.${undoing.verb}`)}: ${undoing.summary}`}
+          confirmLabel={t("loop.operator.undo")}
+          destructive
+          onConfirm={confirmUndo}
         />
       ) : null}
     </div>
