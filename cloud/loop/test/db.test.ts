@@ -372,6 +372,53 @@ test("an older database gains the role, verdict and report columns with dev defa
   db.close();
 });
 
+test("an older database gains inputs, artifacts and verdict_ref with empty defaults, and new nodes round-trip", async () => {
+  const dir = await tmp();
+  const cut = MIGRATIONS.findIndex((m) => /ADD COLUMN inputs\b/.test(m));
+  expect(cut).toBeGreaterThan(0);
+  const old = openDb(dir, MIGRATIONS.slice(0, cut));
+  old.run(
+    `INSERT INTO run_graphs (run_key, source, revision, current_node_id, created_at, updated_at)
+     VALUES ('K', 'plan_doc', 1, NULL, 'x', 'x')`,
+  );
+  old.run(
+    `INSERT INTO graph_nodes (run_key, node_id, position, origin, title, goal, depends_on, files_hint, verify, status, updated_at)
+     VALUES ('K', 'n1', 0, 'planned', 't', 'g', '[]', '[]', '["bun run check"]', 'passed', 'x')`,
+  );
+  old.close();
+  const db = openDb(dir);
+  expect(db.query("SELECT inputs, artifacts, verdict_ref FROM graph_nodes").get()).toEqual({
+    inputs: "[]",
+    artifacts: "[]",
+    verdict_ref: null,
+  });
+  db.close();
+
+  const store = SqliteStore.open(dir, now);
+  const legacy = await store.loadGraph("K");
+  expect(legacy?.nodes[0]).toMatchObject({ inputs: [], artifacts: [], verdictRef: null });
+  if (legacy === undefined) throw new Error("expected graph");
+  const first = legacy.nodes[0];
+  if (first === undefined) throw new Error("expected node");
+  await store.saveGraph({
+    ...legacy,
+    nodes: [
+      {
+        ...first,
+        inputs: [{ fromNodeId: "n0", kind: "commit", label: "abc1234" }],
+        artifacts: [{ kind: "commit", label: "def5678", ref: "def5678abc" }],
+        verdictRef: "def5678abc",
+      },
+    ],
+  });
+  expect((await store.loadGraph("K"))?.nodes[0]).toMatchObject({
+    inputs: [{ fromNodeId: "n0", kind: "commit", label: "abc1234" }],
+    artifacts: [{ kind: "commit", label: "def5678", ref: "def5678abc" }],
+    verdictRef: "def5678abc",
+  });
+  store.close();
+});
+
 test("Task Graph persists atomically in SqliteStore and supports node updates and fix-* append", async () => {
   const dir = await tmp();
   const store = SqliteStore.open(dir, now);

@@ -1514,13 +1514,24 @@ export type LoopGraphSummary = {
   currentNodeId: string | null;
   currentNodeTitle: string | null;
 };
+export type LoopGraphNodeRole = "dev" | "qa" | "research" | "design";
+export type LoopGraphArtifact = {
+  kind: "commit" | "report" | "document" | "pr";
+  label: string;
+  ref?: string | undefined;
+};
+export type LoopGraphInput = {
+  fromNodeId: string;
+  kind: LoopGraphArtifact["kind"];
+  label: string;
+};
 export type LoopGraphNode = {
   id: string;
   /** Topological order, from 0. */
   position: number;
   origin: "planned" | "fix";
   /** Absent (older servers) means `dev`. */
-  role?: "dev" | "qa" | "research" | "design" | undefined;
+  role?: LoopGraphNodeRole | undefined;
   title: string;
   goal: string;
   dependsOn: string[];
@@ -1535,6 +1546,12 @@ export type LoopGraphNode = {
   /** QA's conclusion; `status` says whether the run finished. */
   verdict?: "pass" | "fail" | null | undefined;
   report?: string | null | undefined;
+  /** The version (e.g. commit SHA) the verdict checked; absent from older servers. */
+  verdictRef?: string | null | undefined;
+  /** Upstream artifacts this node reads. */
+  inputs?: LoopGraphInput[] | undefined;
+  /** What this node produced. */
+  artifacts?: LoopGraphArtifact[] | undefined;
   startedAt: string | null;
   finishedAt: string | null;
 };
@@ -1710,6 +1727,11 @@ export type LoopTimelineStep = {
   error: string | null;
   /** Ids of the steps this one waits for; only Task Graph nodes have any. Absent from an older app. */
   dependsOn?: string[];
+  /** The graph node's role (includes `design`); absent from an older server. */
+  nodeRole?: LoopGraphNodeRole | undefined;
+  verdict?: "pass" | "fail" | null | undefined;
+  verdictRef?: string | null | undefined;
+  artifacts?: LoopGraphArtifact[] | undefined;
 };
 
 export type LoopTimelineRunEntry = {

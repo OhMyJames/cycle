@@ -13,6 +13,7 @@ import { summarizeFailure } from "../../failure.ts";
 import {
   appendFixNode,
   buildGraph,
+  collectUpstreamInputs,
   formatGraphTable,
   isGraphComplete,
   nextReadyNode,
@@ -23,6 +24,7 @@ import {
   updateGraphNode,
 } from "../../graph.ts";
 import { checkPlannerReply, PLANNER_MAX_TURNS, routeSmallItem } from "../../graph-plan.ts";
+import { WHOLE_VERIFY_MARKER } from "../../prompts/dev.ts";
 import {
   bodyChangedNotice,
   continueBrief,
@@ -43,6 +45,7 @@ import { type DevRun, type FlowHost, type Save, where } from "./context.ts";
 import { docTexts } from "./docs.ts";
 import { restoreNodeModules } from "./node-modules.ts";
 import { verificationPass } from "./verification.ts";
+import { runWholeVerify } from "./whole-verify.ts";
 
 /** Queues a one-way, idempotent summary comment on the Level-1 tracker issue when a multi-node graph begins. */
 export const postGraphReadyComment = (
@@ -92,6 +95,7 @@ const ensureNodeSession = async (
       status: "running",
       sessionId: created.sessionId,
       startedAt: node.startedAt ?? nowIso,
+      inputs: collectUpstreamInputs(graph, node.dependsOn),
     },
     nowIso,
     node.id,
@@ -494,6 +498,7 @@ async function readOnlyNode(
       status: "passed",
       summary: output.summary ?? "",
       report: output.report ?? "",
+      artifacts: [{ kind: "report", label: node.role === "design" ? "设计结论" : "调研报告" }],
       commitSha: null,
       lastError: null,
       finishedAt: nowIso,
@@ -508,8 +513,13 @@ async function readOnlyNode(
  * Runs node-local verification commands for the active Task Node. On pass, records the checkpoint commit SHA and
  * advances to the next ready node, or transitions to whole-item `verify` (`activeNodeId = null`) once complete.
  */
-export async function nodeVerify(h: FlowHost, run: DevRun, save: Save): Promise<void> {
-  const { config, store, clock } = h.d;
+export async function nodeVerify(
+  h: FlowHost,
+  run: DevRun,
+  book: CriteriaBook,
+  save: Save,
+): Promise<void> {
+  const { store, clock } = h.d;
   const worktree = h.need(run.worktree ?? undefined);
   const nodeId = h.need(run.dev.activeNodeId ?? undefined);
   await restoreNodeModules(h, run, worktree, save);
@@ -545,44 +555,29 @@ export async function nodeVerify(h: FlowHost, run: DevRun, save: Save): Promise<
 
   const nowIso = clock.now().toISOString();
   if (failures.length > 0) {
-    const errorText = failures.join("\n\n");
-    const nextRounds = node.rounds + 1;
-    const limit = Math.max(1, config.maxFixRounds);
-    if (nextRounds >= limit) {
-      const blockedGraph = updateGraphNode(
-        graph,
-        node.id,
-        { status: "blocked", rounds: nextRounds, lastError: errorText },
-        nowIso,
-        node.id,
-      );
-      await store.saveGraph(blockedGraph);
-      await store.event(run.key, "graph_node_failed", {
-        nodeId: node.id,
-        rounds: nextRounds,
-        blocked: true,
-      });
-      throw new Blocked(
-        `节点 \`${node.id}\`（${node.title}）局部验证失败 ${nextRounds} 次达到上限：\n${tail(errorText, 1200)}`,
-        "dev",
-      );
-    }
-    const retryGraph = updateGraphNode(
-      graph,
-      node.id,
-      { status: "running", rounds: nextRounds, lastError: errorText },
-      nowIso,
-      node.id,
-    );
-    await save({ phase: "dev" }, (tx) => {
-      tx.saveGraph(retryGraph);
-      tx.event(run.key, "graph_node_failed", {
-        nodeId: node.id,
-        rounds: nextRounds,
-        blocked: false,
-      });
-    });
+    await failNode(h, run, graph, node, failures.join("\n\n"), "node", save);
     return;
+  }
+
+  // The last open node closes the graph: whole-item acceptance is part of its done condition, so a failure is fixed
+  // in this node's own session instead of a new `fix-<n>` node.
+  const isLastNode = graph.nodes.every(
+    (n) => n.id === node.id || n.status === "passed" || n.status === "skipped",
+  );
+  if (isLastNode) {
+    const whole = await runWholeVerify(h, run, book, save);
+    if (!whole.ok) {
+      await failNode(
+        h,
+        run,
+        graph,
+        node,
+        `${WHOLE_VERIFY_MARKER}\n${whole.failures.join("\n\n")}`,
+        "whole",
+        save,
+      );
+      return;
+    }
   }
 
   await h.d.workspace.checkpoint(where(h, worktree), `${run.key} [${node.id}]: ${node.title}`);
@@ -595,6 +590,9 @@ export async function nodeVerify(h: FlowHost, run: DevRun, save: Save): Promise<
     {
       status: "passed",
       commitSha,
+      ...(commitSha
+        ? { artifacts: [{ kind: "commit" as const, label: commitSha.slice(0, 7), ref: commitSha }] }
+        : {}),
       lastError: null,
       finishedAt: nowIso,
     },
@@ -602,7 +600,129 @@ export async function nodeVerify(h: FlowHost, run: DevRun, save: Save): Promise<
     null,
   );
 
-  await advanceAfterPass(h, run, node, nextGraph, save);
+  if (!isLastNode) {
+    await advanceAfterPass(h, run, node, nextGraph, save);
+    return;
+  }
+  await save(
+    { phase: "qa", findings: null, dev: { activeNodeId: null, bodyChanged: false } },
+    (tx) => {
+      tx.saveGraph(nextGraph);
+      tx.event(run.key, "graph_node_passed", {
+        nodeId: node.id,
+        origin: node.origin,
+        rounds: node.rounds,
+      });
+      tx.event(run.key, "graph_completed", { nodes: nextGraph.nodes.length });
+    },
+  );
+}
+
+/**
+ * A node's own check failed (`scope: "node"`) or the whole-item acceptance failed on the last node (`"whole"`): the
+ * node stays `running` in its session with one more round, or blocks at the round limit.
+ */
+async function failNode(
+  h: FlowHost,
+  run: DevRun,
+  graph: TaskGraph,
+  node: TaskNode,
+  errorText: string,
+  scope: "node" | "whole",
+  save: Save,
+  patch: RunPatch = {},
+): Promise<void> {
+  const nowIso = h.d.clock.now().toISOString();
+  const nextRounds = node.rounds + 1;
+  const limit = Math.max(1, h.d.config.maxFixRounds);
+  const what = scope === "whole" ? "整单验收" : "局部验证";
+  if (nextRounds >= limit) {
+    const blockedGraph = updateGraphNode(
+      graph,
+      node.id,
+      { status: "blocked", rounds: nextRounds, lastError: errorText },
+      nowIso,
+      node.id,
+    );
+    await save(patch, (tx) => {
+      tx.saveGraph(blockedGraph);
+      tx.event(run.key, "graph_node_failed", {
+        nodeId: node.id,
+        rounds: nextRounds,
+        scope,
+        blocked: true,
+      });
+    });
+    throw new Blocked(
+      `节点 \`${node.id}\`（${node.title}）${what}失败 ${nextRounds} 次达到上限：\n${tail(errorText, 1200)}`,
+      "dev",
+    );
+  }
+  const retryGraph = updateGraphNode(
+    graph,
+    node.id,
+    { status: "running", rounds: nextRounds, lastError: errorText, finishedAt: null },
+    nowIso,
+    node.id,
+  );
+  await save({ ...patch, phase: "dev" }, (tx) => {
+    tx.saveGraph(retryGraph);
+    tx.event(run.key, "graph_node_failed", {
+      nodeId: node.id,
+      rounds: nextRounds,
+      scope,
+      blocked: false,
+    });
+  });
+}
+
+/**
+ * Whole-item verify failed with no node open (resumed from qa/ci/review, a conflict merge, an edited criterion):
+ * reopens the last Dev node in its own session instead of appending a `fix-<n>` node. Returns `false` when the run
+ * has no graph or no usable Dev node, so the caller falls back to the single-session fix round.
+ */
+export async function reopenLastDevNode(
+  h: FlowHost,
+  run: DevRun,
+  findings: string,
+  save: Save,
+): Promise<boolean> {
+  const graph = await h.d.store.loadGraph(run.key);
+  if (graph === undefined) return false;
+  const target = graph.nodes
+    .filter((n) => n.role === "dev" && n.status !== "skipped")
+    .sort((a, b) => b.position - a.position)[0];
+  if (target === undefined) return false;
+  const nowIso = h.d.clock.now().toISOString();
+  // An open QA node is superseded by the fix: skip it so it is not left unfinished.
+  const closed = graph.nodes
+    .filter((n) => n.role === "qa" && n.status !== "passed" && n.status !== "skipped")
+    .reduce(
+      (g, n) => updateGraphNode(g, n.id, { status: "skipped", finishedAt: nowIso }, nowIso),
+      graph,
+    );
+  const reopened = updateGraphNode(
+    closed,
+    target.id,
+    { status: "running", rounds: target.rounds, lastError: null, finishedAt: null },
+    nowIso,
+    target.id,
+  );
+  await failNode(
+    h,
+    run,
+    reopened,
+    { ...target, rounds: target.rounds },
+    `${WHOLE_VERIFY_MARKER}\n${findings}`,
+    "whole",
+    save,
+    {
+      findings: null,
+      devSessionId: target.sessionId,
+      dev: { activeNodeId: target.id },
+    },
+  );
+  return true;
 }
 
 /** After a node passed: starts the next ready node, or enters whole-item verify when the graph is complete. */

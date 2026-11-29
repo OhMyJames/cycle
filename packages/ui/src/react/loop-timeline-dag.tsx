@@ -7,7 +7,7 @@ import { useI18n } from "./i18n.tsx";
 import { MessageIcon } from "./icons.tsx";
 
 export const NODE_W = 232;
-export const NODE_H = 120;
+export const NODE_H = 148;
 const GAP_X = 48;
 const GAP_Y = 12;
 
@@ -157,6 +157,10 @@ export function TimelineDag({
             const stepTone = tone(step.status);
             const dur = duration(step);
             const note = step.error ?? step.summary;
+            const role = step.nodeRole ?? step.role;
+            const roleWord = ["dev", "qa", "research", "design"].includes(role) ? role : undefined;
+            const verdictRef = step.verdict != null ? (step.verdictRef ?? null) : null;
+            const artifacts = step.artifacts ?? [];
             return (
               <li
                 key={step.id}
@@ -170,6 +174,11 @@ export function TimelineDag({
                     data-state={stepTone}
                     aria-hidden="true"
                   />
+                  {roleWord !== undefined ? (
+                    <span data-slot="loop-graph-role" data-role={roleWord}>
+                      {t(`loop.graph.role.${roleWord}`)}
+                    </span>
+                  ) : null}
                   <span data-slot="loop-dag-node-title" title={step.label}>
                     {step.label}
                   </span>
@@ -182,6 +191,35 @@ export function TimelineDag({
                 {waitsFor(step.id).length > 0 ? (
                   <span data-slot="visually-hidden">
                     {t("loop.timeline.waitsFor", { steps: waitsFor(step.id).join(", ") })}
+                  </span>
+                ) : null}
+                {step.verdict != null || artifacts.length > 0 ? (
+                  <span data-slot="loop-dag-node-facts">
+                    {step.verdict != null ? (
+                      <span data-slot="loop-graph-verdict" data-verdict={step.verdict}>
+                        {t(`loop.graph.verdict.${step.verdict}`)}
+                        {verdictRef !== null ? (
+                          <code
+                            data-slot="loop-graph-verdict-ref"
+                            title={t("loop.graph.verifiedVersion", { ref: verdictRef })}
+                          >
+                            @{verdictRef.slice(0, 7)}
+                          </code>
+                        ) : null}
+                      </span>
+                    ) : null}
+                    {artifacts.slice(0, 2).map((a) => (
+                      <span
+                        key={`${a.kind}:${a.label}:${a.ref ?? ""}`}
+                        data-slot="loop-graph-chip"
+                        title={a.label}
+                      >
+                        {t(`loop.graph.artifact.${a.kind}`)}
+                      </span>
+                    ))}
+                    {artifacts.length > 2 ? (
+                      <span data-slot="loop-graph-chip">+{artifacts.length - 2}</span>
+                    ) : null}
                   </span>
                 ) : null}
                 {note !== null ? (

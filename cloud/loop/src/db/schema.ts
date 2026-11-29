@@ -193,6 +193,10 @@ export const MIGRATIONS: readonly string[] = [
   `ALTER TABLE graph_nodes ADD COLUMN role TEXT NOT NULL DEFAULT 'dev'`,
   `ALTER TABLE graph_nodes ADD COLUMN verdict TEXT`,
   `ALTER TABLE graph_nodes ADD COLUMN report TEXT`,
+  // CYC-552: a node records the upstream artifacts it took, the artifacts it produced, and the version its verdict covers.
+  `ALTER TABLE graph_nodes ADD COLUMN inputs TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE graph_nodes ADD COLUMN artifacts TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE graph_nodes ADD COLUMN verdict_ref TEXT`,
 ];
 
 /** The statements a migration may be made of. */

@@ -191,10 +191,11 @@ export const EVENTS = {
     node_count: count,
     source: z.enum(["plan_doc", "auto_planner", "single"]),
   }),
-  /** The person pressed a node's session entry in the Execution Graph: the node's status and origin; never which node or what it says. */
+  /** The person pressed a node's session entry in the Execution Graph: the node's status, origin and role; never which node or what it says. */
   loop_graph_node_opened: o({
     status: z.enum(["pending", "running", "passed", "failed", "blocked", "skipped"]),
     origin: z.enum(["plan", "auto", "fix"]),
+    role: z.enum(["dev", "qa", "research", "design"]).optional(),
   }),
   /** The person retried, skipped or edited a graph node: which action and how it came out; never which node. */
   loop_graph_acted: o({

@@ -212,6 +212,14 @@ describe("the dictionary", () => {
       EVENTS.loop_graph_node_opened.safeParse({ status: "blocked", origin: "fix" }).success,
     ).toBe(true);
     expect(
+      EVENTS.loop_graph_node_opened.safeParse({ status: "blocked", origin: "fix", role: "design" })
+        .success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_graph_node_opened.safeParse({ status: "blocked", origin: "fix", role: "x" })
+        .success,
+    ).toBe(false);
+    expect(
       EVENTS.loop_graph_node_opened.safeParse({ status: "blocked", origin: "n1" }).success,
     ).toBe(false);
     expect(
@@ -356,7 +364,9 @@ describe("the dictionary", () => {
   test("no event takes free text: every property is a number, a boolean or one of a list", () => {
     for (const [name, schema] of Object.entries(EVENTS)) {
       for (const [key, field] of Object.entries(schema.shape)) {
-        const type = (field as { def: { type: string } }).def.type;
+        const def = (field as { def: { type: string; innerType?: { def: { type: string } } } }).def;
+        // An optional property is checked by what it wraps.
+        const type = def.type === "optional" ? (def.innerType?.def.type ?? "") : def.type;
         expect([name, key, ["number", "boolean", "enum"].includes(type)]).toEqual([
           name,
           key,

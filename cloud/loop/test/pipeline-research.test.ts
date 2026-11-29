@@ -208,6 +208,14 @@ test("happy path: claim, research, QA, publish, Done; nothing installed, pushed 
   expect(s.tracker.phases).toEqual(["CYC-1:research", "CYC-1:researchQa", "CYC-1:clear"]);
 
   const run = await s.store.load("CYC-1");
+  const finalGraph = await s.store.loadGraph("CYC-1");
+  const researchNode = finalGraph?.nodes.find((n) => n.role === "research");
+  expect(researchNode?.artifacts[0]).toEqual({ kind: "report", label: "调研报告" });
+  for (const a of researchNode?.artifacts ?? []) {
+    if (a.ref !== undefined) expect(a.ref.startsWith("https://")).toBe(true);
+  }
+  const qaNode = finalGraph?.nodes.find((n) => n.role === "qa");
+  expect(qaNode?.inputs[0]).toMatchObject({ fromNodeId: researchNode?.id, kind: "report" });
   expect(run?.kind).toBe("research");
   expect(run?.phase).toBe("done");
   expect(run?.devSessionId).toBe("research-1");

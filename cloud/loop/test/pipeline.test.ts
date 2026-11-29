@@ -2723,6 +2723,12 @@ test("Task Graph: multi-node Plan runs a fresh Dev session per node in topologic
   expect(qaNode?.role).toBe("qa");
   expect(qaNode?.verdict).toBe("pass");
   expect(qaNode?.dependsOn).toEqual(["n2"]);
+  expect(graph?.nodes.find((n) => n.id === "n1")?.artifacts).toEqual([
+    { kind: "commit", label: "abc", ref: "abc" },
+  ]);
+  expect(graph?.nodes.find((n) => n.id === "n2")?.inputs[0]).toMatchObject({ fromNodeId: "n1" });
+  expect(qaNode?.inputs).toEqual([{ fromNodeId: "n2", kind: "commit", label: "abc" }]);
+  expect(qaNode?.verdictRef).toBe("abc");
   expect(qaNode?.sessionId).not.toBeNull();
   expect(s.sessions.titles.filter((c) => c.role === "qa")).toHaveLength(1);
   const qaPrompt = s.sessions.prompts.find((p) => p.role === "qa")?.prompt ?? "";
@@ -3028,6 +3034,9 @@ test("Task Graph: crash recovery resumes directly on the active node without re-
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
       {
         id: "n2",
@@ -3049,6 +3058,9 @@ test("Task Graph: crash recovery resumes directly on the active node without re-
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
     ],
   });
@@ -3140,6 +3152,9 @@ test("Task Graph: a run left in qa by an older version gets a QA node and goes o
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
       {
         id: "n2",
@@ -3161,6 +3176,9 @@ test("Task Graph: a run left in qa by an older version gets a QA node and goes o
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
     ],
   });
@@ -3251,6 +3269,9 @@ test("Task Graph: QA system fault blocks the QA node and the run", async () => {
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
       {
         id: "n2",
@@ -3272,6 +3293,9 @@ test("Task Graph: QA system fault blocks the QA node and the run", async () => {
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
     ],
   });
@@ -3351,6 +3375,9 @@ const seedQaNodeRun = async (
     role: "dev" as const,
     verdict: null,
     report: null,
+    inputs: [],
+    artifacts: [],
+    verdictRef: null,
   });
   await s.store.saveGraph({
     runKey: "CYC-1",
@@ -3424,7 +3451,7 @@ test("Task Graph: a QA node retried from the graph runs as QA, never as a Dev no
   expect(qaNode).toMatchObject({ status: "passed", verdict: "pass", report: null });
 });
 
-test("Task Graph: whole-item verify failing in a run with an open QA node skips it and schedules the fix", async () => {
+test("Task Graph: whole-item verify failing in a run with an open QA node skips it and reopens the last Dev node", async () => {
   const s = await setupFullFlow([fullFlowIssue({ columnId: 23 })], fourDocs(), {
     dev: [done(), done(), done()],
     qa: [],
@@ -3435,6 +3462,7 @@ test("Task Graph: whole-item verify failing in a run with an open QA node skips 
   await s.pipeline.step();
   const graph = await s.store.loadGraph("CYC-1");
   expect(graph?.nodes.find((n) => n.id === "qa-1")?.status).toBe("skipped");
-  expect(graph?.nodes.find((n) => n.id === "fix-1")).toBeDefined();
-  expect(graph?.nodes.find((n) => n.id === "fix-1")?.dependsOn).toContain("qa-1");
+  expect(graph?.nodes.find((n) => n.id === "fix-1")).toBeUndefined();
+  const lastDev = graph?.nodes.filter((n) => n.role === "dev").at(-1);
+  expect(lastDev).toMatchObject({ status: "blocked" });
 });

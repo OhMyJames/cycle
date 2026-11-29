@@ -1050,11 +1050,22 @@ export type LoopGraphSummary = {
     currentNodeId: string | null;
     currentNodeTitle: string | null;
 };
+export type LoopGraphNodeRole = "dev" | "qa" | "research" | "design";
+export type LoopGraphArtifact = {
+    kind: "commit" | "report" | "document" | "pr";
+    label: string;
+    ref?: string | undefined;
+};
+export type LoopGraphInput = {
+    fromNodeId: string;
+    kind: LoopGraphArtifact["kind"];
+    label: string;
+};
 export type LoopGraphNode = {
     id: string;
     position: number;
     origin: "planned" | "fix";
-    role?: "dev" | "qa" | "research" | "design" | undefined;
+    role?: LoopGraphNodeRole | undefined;
     title: string;
     goal: string;
     dependsOn: string[];
@@ -1068,6 +1079,9 @@ export type LoopGraphNode = {
     summary: string | null;
     verdict?: "pass" | "fail" | null | undefined;
     report?: string | null | undefined;
+    verdictRef?: string | null | undefined;
+    inputs?: LoopGraphInput[] | undefined;
+    artifacts?: LoopGraphArtifact[] | undefined;
     startedAt: string | null;
     finishedAt: string | null;
 };
@@ -1244,6 +1258,10 @@ export type LoopTimelineStep = {
     summary: string | null;
     error: string | null;
     dependsOn?: string[];
+    nodeRole?: LoopGraphNodeRole | undefined;
+    verdict?: "pass" | "fail" | null | undefined;
+    verdictRef?: string | null | undefined;
+    artifacts?: LoopGraphArtifact[] | undefined;
 };
 export type LoopTimelineRunEntry = {
     entryKind: "run";

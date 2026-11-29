@@ -1,6 +1,12 @@
 import type { CriteriaBook } from "../../criteria.ts";
 import { Blocked, branchOf, type Flow, tail } from "../../engine/flow.ts";
-import { appendQaNode, type TaskGraph, type TaskNode, updateGraphNode } from "../../graph.ts";
+import {
+  appendQaNode,
+  collectUpstreamInputs,
+  type TaskGraph,
+  type TaskNode,
+  updateGraphNode,
+} from "../../graph.ts";
 import {
   formatFindings,
   listsWhatWasChecked,
@@ -58,7 +64,14 @@ async function enterQaNode(
     base = appended.graph;
     id = appended.node.id;
   }
-  const started = updateGraphNode(base, id, { status: "running", startedAt }, nowIso, id);
+  const target = base.nodes.find((n) => n.id === id) as TaskNode;
+  const started = updateGraphNode(
+    base,
+    id,
+    { status: "running", startedAt, inputs: collectUpstreamInputs(base, target.dependsOn) },
+    nowIso,
+    id,
+  );
   await save({ dev: { activeNodeId: id } }, (tx) => {
     tx.saveGraph(started);
     if (open === undefined) tx.event(run.key, "graph_qa_added", { nodeId: id });
@@ -155,7 +168,12 @@ export async function qa(
         status: "passed",
         verdict: verdict.pass ? "pass" : "fail",
         commitSha: head.ok ? head.sha : null,
+        verdictRef: head.ok && head.sha ? head.sha : null,
         report: verdict.pass && verdict.findings.length === 0 ? null : formatFindings(verdict),
+        artifacts:
+          verdict.pass && verdict.findings.length === 0
+            ? []
+            : [{ kind: "report" as const, label: "QA 报告" }],
         lastError: null,
         finishedAt: nowIso,
       },

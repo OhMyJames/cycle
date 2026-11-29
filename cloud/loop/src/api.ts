@@ -230,8 +230,12 @@ const graphOf = (graph: TaskGraph, roles?: readonly string[]): LoopGraph => {
   const nodes = graph.nodes
     .filter((n) => !dropped.has(n.id))
     .map((n) =>
-      n.dependsOn.some((d) => dropped.has(d))
-        ? { ...n, dependsOn: n.dependsOn.filter((d) => !dropped.has(d)) }
+      n.dependsOn.some((d) => dropped.has(d)) || n.inputs.some((i) => dropped.has(i.fromNodeId))
+        ? {
+            ...n,
+            dependsOn: n.dependsOn.filter((d) => !dropped.has(d)),
+            inputs: n.inputs.filter((i) => !dropped.has(i.fromNodeId)),
+          }
         : n,
     )
     .sort((a, b) => a.position - b.position);
@@ -1253,6 +1257,10 @@ export class LoopApiHandler {
             id: `node:${node.id}`,
             label: node.title,
             role: node.role === "design" ? "research" : node.role, // the timeline has no design role
+            nodeRole: node.role,
+            ...(node.verdict !== null ? { verdict: node.verdict } : {}),
+            ...(node.verdictRef !== null ? { verdictRef: node.verdictRef } : {}),
+            ...(node.artifacts.length > 0 ? { artifacts: node.artifacts } : {}),
             status: node.status,
             sessionId: node.sessionId,
             startedAt: node.startedAt,

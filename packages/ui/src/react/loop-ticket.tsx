@@ -621,6 +621,7 @@ export function TicketDrawer({
                   identifier={ticket.identifier}
                   run={run}
                   awaitingReview={ticket.attention?.kind === "review"}
+                  hasGraph={effectiveGraph !== undefined}
                   onChanged={() => setRetryCount((n) => n + 1)}
                 />
               ) : null}

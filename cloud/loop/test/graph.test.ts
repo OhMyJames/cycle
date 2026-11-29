@@ -3,6 +3,7 @@ import {
   appendFixNode,
   appendQaNode,
   buildGraph,
+  collectUpstreamInputs,
   formatGraphTable,
   isGraphComplete,
   MAX_PLANNED_NODES,
@@ -314,4 +315,42 @@ test("appendFixNode takes a role; QA follows the last non-QA node", () => {
   if (!fix.ok) return;
   const qa = appendQaNode(fix.graph, { commitSha: "abcdef0123456789", verify: [], nowIso: NOW });
   expect(qa.node.dependsOn).toEqual(["fix-1"]);
+});
+
+test("collectUpstreamInputs gathers finished upstream artifacts, falling back to commitSha", () => {
+  const valid = validateGraphSpecs([
+    { id: "a", title: "A", goal: "a", verify: ["bun run check"] },
+    { id: "b", title: "B", goal: "b", dependsOn: ["a"], verify: ["bun run check"] },
+    { id: "c", title: "C", goal: "c", dependsOn: ["a", "b"], verify: ["bun run check"] },
+  ]);
+  if (!valid.ok) throw new Error("expected valid");
+  let graph = buildGraph("k", "plan_doc", valid.specs, NOW);
+  expect(graph.nodes[0]).toMatchObject({ inputs: [], artifacts: [], verdictRef: null });
+  expect(collectUpstreamInputs(graph, ["a", "b"])).toEqual([]);
+  graph = updateGraphNode(
+    graph,
+    "a",
+    { status: "passed", commitSha: "0123456789abcdef" },
+    NOW,
+    null,
+  );
+  expect(collectUpstreamInputs(graph, ["a"])).toEqual([
+    { fromNodeId: "a", kind: "commit", label: "0123456" },
+  ]);
+  graph = {
+    ...graph,
+    nodes: graph.nodes.map((n) =>
+      n.id === "b"
+        ? {
+            ...n,
+            status: "passed" as const,
+            artifacts: [{ kind: "report" as const, label: "报告" }],
+          }
+        : n,
+    ),
+  };
+  expect(collectUpstreamInputs(graph, ["a", "b", "missing"])).toEqual([
+    { fromNodeId: "a", kind: "commit", label: "0123456" },
+    { fromNodeId: "b", kind: "report", label: "报告" },
+  ]);
 });
