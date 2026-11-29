@@ -151,7 +151,7 @@ export const splitCommand = (command: string): string[][] | undefined => {
 const READ_ONLY = ["ls", "cat", "head", "tail", "wc", "rg", "grep", "pwd", "echo"];
 const GIT_READ = ["status", "diff", "log", "show", "rev-parse", "ls-files"];
 /** What a research session may run besides `READ_ONLY` and `GIT_READ`. */
-const RESEARCH_READ = ["du", "find", "stat", "file"];
+const RESEARCH_READ = ["du", "find", "stat", "file", "cd"];
 
 type CommandShape = {
   argv: readonly string[];

@@ -226,6 +226,16 @@ test("research: reads outside the read roots are denied, and so is one that name
   expect(decide(read(`${W}/README.md`), { role: "research", worktree: W }).decision).toBe("allow");
 });
 
+test("research: cd is a read-only command that must stay inside the read roots", () => {
+  each((ctx) => {
+    expect(r(run(`cd ${ROOT}/sub`), ctx)).toBe("allow");
+    expect(r(run(`cd ${ROOT}/sub && cat a.txt`), ctx)).toBe("allow");
+    expect(r(run("cd /etc"), ctx)).toBe("deny");
+    expect(r(run("cd ~"), ctx)).toBe("deny");
+    expect(r(run(`cd ${ROOT}/sub && rm a.txt`), ctx)).toBe("deny");
+  });
+});
+
 const SECRETS = [
   ".env",
   ".env.local",

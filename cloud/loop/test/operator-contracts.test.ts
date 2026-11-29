@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { readOnlyMode } from "../src/ports/sessions.ts";
-import { operatorBrief, parseOperatorReply } from "../src/prompts/index.ts";
+import {
+  operatorBrief,
+  parseOperatorReply,
+  parseOperatorUnreadable,
+} from "../src/prompts/index.ts";
 import { loadRoles } from "../src/roles.ts";
 import { computeStats } from "../src/stats.ts";
 
@@ -80,4 +84,22 @@ test("the brief describes the five verbs and the action format, and no longer sa
   expect(brief).toContain("After the closing </diagnosis>");
   expect(brief).not.toContain("ignores them");
   expect(brief).not.toContain("you cannot act");
+});
+
+test("the unreadable parser takes the last non-empty block, else null", () => {
+  expect(parseOperatorUnreadable("<unreadable>a</unreadable> <unreadable> b </unreadable>")).toBe(
+    "b",
+  );
+  expect(parseOperatorUnreadable("<unreadable> </unreadable>")).toBeNull();
+  expect(parseOperatorUnreadable("<diagnosis>d</diagnosis>")).toBeNull();
+});
+
+test("the brief tells the operator how to report an unreadable export", () => {
+  const brief = operatorBrief(
+    OPERATOR,
+    { reason: "stuck", key: "CYC-9", detail: "x" },
+    { exportDir: "/s/operator-export", readRoots: ["/s/operator-export"] },
+  );
+  expect(brief).toContain("<unreadable>");
+  expect(brief).toContain("no cd");
 });

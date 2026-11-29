@@ -6,7 +6,11 @@
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
 import { SqliteStore } from "../db/store.ts";
 import type { StepResult } from "../engine/flow.ts";
-import { parseOperatorActions, parseOperatorReply } from "../parse/blocks.ts";
+import {
+  parseOperatorActions,
+  parseOperatorReply,
+  parseOperatorUnreadable,
+} from "../parse/blocks.ts";
 import { type OperatorWake, operatorBrief } from "../prompts/operator.ts";
 import { sessionAgent } from "../roles.ts";
 import { computeStats } from "../stats.ts";
@@ -299,6 +303,16 @@ export class Operator {
         return;
       }
       const reply = parseOperatorReply(result.text);
+      const unreadable = parseOperatorUnreadable(result.text);
+      if (reply.diagnosis === null && unreadable !== null) {
+        // Not a finding: an event, not a Notice, so an unreadable export does not fill the console every hour.
+        await store.event("operator", "operator_failed", {
+          reason,
+          stop: "unreadable",
+          detail: unreadable.slice(0, 500),
+        });
+        return;
+      }
       // The diagnosis is written before any action is looked at: an action that throws must not take it with it.
       const diagnosed = reply.diagnosis !== null;
       if (reply.diagnosis !== null) {
