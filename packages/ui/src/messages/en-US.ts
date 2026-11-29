@@ -675,6 +675,7 @@ export const enUS = {
   "loop.operator.undone": "Undone",
   "loop.operator.undo.title": "Undo the operator's action on {id}?",
   "loop.operator.undo.body": "This takes back what the operator agent did. The undo is recorded.",
+  "loop.operator.undo.refused": "Nothing was changed: this action can no longer be undone.",
   "loop.operator.undo.done": "Undid the operator's action on {id}.",
   "loop.console.running": "Running now",
   "loop.console.idle": "Loop is not working on anything right now.",

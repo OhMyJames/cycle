@@ -430,6 +430,9 @@ export class LoopSlice {
         this.loadBoard(projectKey),
         this.loadNotices(projectKey),
       ]);
+    // A refusal usually means the action changed since the list was read: show it as it is now.
+    else if (result.reason !== "offline" && result.reason !== "no_server")
+      await this.loadOperatorActions(projectKey);
     return result;
   };
 

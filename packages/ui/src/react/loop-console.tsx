@@ -407,7 +407,10 @@ export function LoopConsole({
     if (undoing === undefined) return undefined;
     const result = await store.undoLoopOperatorAction(projectKey, undoing);
     if (result.kind === "failed") {
-      const words = t(`loop.fail.${result.reason}`);
+      const words =
+        result.reason === "refused"
+          ? t("loop.operator.undo.refused")
+          : t(`loop.fail.${result.reason}`);
       setUndoFeedback({ ok: false, message: words });
       return words;
     }

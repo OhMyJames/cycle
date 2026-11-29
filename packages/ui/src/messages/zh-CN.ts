@@ -605,6 +605,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.operator.undone": "已撤销",
   "loop.operator.undo.title": "撤销运营 agent 对 {id} 的动作?",
   "loop.operator.undo.body": "这会收回运营 agent 做的改动,撤销本身也会留痕。",
+  "loop.operator.undo.refused": "未做任何改动:这个动作已无法撤销。",
   "loop.operator.undo.done": "已撤销运营 agent 对 {id} 的动作。",
   "loop.console.running": "正在做",
   "loop.console.idle": "Loop 现在没有在做的单",

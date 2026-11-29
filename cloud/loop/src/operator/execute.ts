@@ -182,6 +182,41 @@ const isUndo = (data: unknown): data is { undo: { original: string; edited: stri
   return typeof u?.original === "string" && typeof u.edited === "string";
 };
 
+/** The checks an `edit_criteria` undo needs; the action list uses the same ones so `reversible` never promises more. */
+export const criteriaUndoGuard = async (
+  d: ExecDeps,
+  runKey: string,
+  edited: string,
+): Promise<
+  | { ok: true; issue: Awaited<ReturnType<ExecDeps["project"]["tracker"]["get"]>> }
+  | { ok: false; why: string }
+> => {
+  const run = await d.store.load(runKey);
+  const tracker = d.project.tracker;
+  if (run === undefined || run.kind !== "dev") return { ok: false, why: "unknown_run" };
+  if (tracker.setDescription === undefined) return { ok: false, why: "tracker_cannot_edit" };
+  if (run.phase !== "blocked") return { ok: false, why: "not_blocked" };
+  const issue = await tracker.get(run.issueNumber);
+  // A person edited the criteria after the operator did: their text is not overwritten.
+  const now = criteriaSection(issue.description);
+  if (now === undefined || now.body.trim() !== edited.trim())
+    return { ok: false, why: "changed_since" };
+  return { ok: true, issue };
+};
+
+/** Whether the action row is an `edit_criteria` that can be taken back now (a tracker failure counts as no). */
+export const criteriaUndoable = async (
+  d: ExecDeps,
+  row: { runKey: string; data: unknown },
+): Promise<boolean> => {
+  if (!isUndo(row.data)) return false;
+  try {
+    return (await criteriaUndoGuard(d, row.runKey, row.data.undo.edited)).ok;
+  } catch {
+    return false;
+  }
+};
+
 /** Takes an action back: `edit_criteria` restores the original text, `note_dev` withdraws a note no turn took yet. */
 export const undoOperatorAction = async (
   d: ExecDeps,
@@ -204,16 +239,9 @@ export const undoOperatorAction = async (
     return { ok: true, actionId: id, undoable: false, detail: `undo note_dev ${row.runKey}` };
   }
   if (row.kind !== "operator_edit_criteria" || !isUndo(data)) return fail("not_undoable");
-  const run = await store.load(row.runKey);
-  const tracker = d.project.tracker;
-  if (run === undefined || run.kind !== "dev") return fail("unknown_run");
-  if (tracker.setDescription === undefined) return fail("tracker_cannot_edit");
-  if (run.phase !== "blocked") return fail("not_blocked");
-  const issue = await tracker.get(run.issueNumber);
-  // A person edited the criteria after the operator did: their text is not overwritten.
-  const now = criteriaSection(issue.description);
-  if (now === undefined || now.body.trim() !== data.undo.edited.trim())
-    return fail("changed_since");
+  const guard = await criteriaUndoGuard(d, row.runKey, data.undo.edited);
+  if (!guard.ok) return fail(guard.why);
+  const { issue } = guard;
   const restored = withCriteriaSection(issue.description, data.undo.original);
   if (restored === undefined) return fail("no_criteria_section");
   const { specs, reasons } = criterionSpecs(
@@ -223,7 +251,7 @@ export const undoOperatorAction = async (
   );
   // The original once passed the preflight; if it no longer does (the rules moved), it is not forced back.
   if (reasons.length > 0 || specs.length === 0) return fail("bad_criteria");
-  const id = await writeCriteria(tracker, issue, restored, () =>
+  const id = await writeCriteria(d.project.tracker, issue, restored, () =>
     applyCriteria(store, row.runKey, issue, specs, {
       comment: `运营 agent 的验收标准修改已撤销，恢复为原文：\n\n${data.undo.original.trim()}`,
       kind: "operator_undo",

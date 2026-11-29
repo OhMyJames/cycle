@@ -70,7 +70,7 @@ import {
   UNKNOWN_ELIGIBILITY,
 } from "./eligibility.ts";
 import type { TaskGraph } from "./graph.ts";
-import { undoOperatorAction } from "./operator/execute.ts";
+import { criteriaUndoable, undoOperatorAction } from "./operator/execute.ts";
 import { NOTE_EVENTS, pendingNotes } from "./operator/notes.ts";
 import { toIssue } from "./plan-mcp.ts";
 import type { Tracker } from "./ports/tracker.ts";
@@ -835,6 +835,8 @@ export class LoopApiHandler {
       if (a.kind === "operator_undo" && typeof of === "number" && !undone.has(of))
         undone.set(of, a.ts);
     }
+    const noteEvents = await db.eventsOfKinds(NOTE_EVENTS);
+    const deps = { store: db, project, handler: this };
     const actions: LoopOperatorAction[] = [];
     for (const a of [...rows].reverse()) {
       const verb = LoopOperatorVerbSchema.safeParse(a.kind.replace(/^operator_/, ""));
@@ -842,11 +844,10 @@ export class LoopApiHandler {
       const data = rec(a.data);
       const undoneAt = undone.get(a.id) ?? null;
       let reversible = false;
-      if (undoneAt === null && verb.data === "edit_criteria") reversible = true;
+      if (undoneAt === null && verb.data === "edit_criteria")
+        reversible = await criteriaUndoable(deps, a);
       else if (undoneAt === null && verb.data === "note_dev")
-        reversible = pendingNotes(await db.eventsOfKinds(NOTE_EVENTS, a.runKey), a.runKey).some(
-          (n) => n.id === a.id,
-        );
+        reversible = pendingNotes(noteEvents, a.runKey).some((n) => n.id === a.id);
       actions.push({
         id: a.id,
         identifier: a.runKey,
@@ -871,7 +872,7 @@ export class LoopApiHandler {
     const db = sqlite(project.store);
     if (db === null) throw invalid("invalid_params");
     const done = await undoOperatorAction({ store: db, project, handler: this }, p.data.actionId, {
-      actor: p.data.actor ?? "desktop",
+      actor: (p.data.actor ?? "desktop").slice(0, 100),
       actorKind: "desktop",
     });
     if (!done.ok) throw invalid(done.why);
@@ -1567,7 +1568,8 @@ const planTimelineEntry = (plan: PlanRound): Extract<LoopTimelineEntry, { entryK
 const reasonSummary = (reason: unknown): string => {
   if (typeof reason !== "string") return "";
   const text = reason
-    .replace(/(^|\s)(?:[A-Za-z]:)?[\\/][^\s]*/g, "$1[path]")
+    .replace(/file:\/\/[^\s"'`)\]>]*/gi, "[path]")
+    .replace(/(^|[^\w.:/\\-])(?:~|[A-Za-z]:)?[\\/][^\s"'`)\]>,;]*/g, "$1[path]")
     .replace(/\s+/g, " ")
     .trim();
   return text.length > 200 ? `${text.slice(0, 199)}…` : text;

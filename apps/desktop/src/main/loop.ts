@@ -448,7 +448,8 @@ const failureOf = (reason: string | undefined): LoopActFailure =>
   reason === "forbidden" || reason === "conflict" || reason === "offline" ? reason : "refused";
 
 /** The person's name for `actor`; the server needs one, so with none given it says where the click came from. */
-const actorOf = (loop: LoopOptions): string => loop.actor?.().trim() || DEFAULT_ACTOR;
+const actorOf = (loop: LoopOptions): string =>
+  (loop.actor?.().trim() || DEFAULT_ACTOR).slice(0, 100);
 
 /**
  * A batch over the tickets waiting for approval, done by the server: it reads each ticket again and writes only what is
@@ -683,7 +684,7 @@ export const undoOperatorAction = async (
     project: projectKey,
     actionId,
     confirmed: true,
-    actor: actorOf(loop),
+    actor: actorOf(loop).slice(0, 100),
   });
   if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
   if (called.kind === "error") return done({ kind: "failed", reason: failureOf(called.reason) });

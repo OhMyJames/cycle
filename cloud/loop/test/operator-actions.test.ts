@@ -466,6 +466,33 @@ describe("loop/operator/actions/list and undo (CYC-567)", () => {
     expect(await list(d, 1)).toHaveLength(1);
   });
 
+  test("redacts paths in quotes, backticks, brackets, ~/ and file:// forms", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1"));
+    const r = await executeOperatorAction(
+      d,
+      act("note_dev"),
+      "a `/Users/x/r` b '/etc/p' c (/var/z) d ~/code/r e file:///home/u/r f C:\\Users\\x g (ok)",
+    );
+    if (!r.ok) throw new Error(r.why);
+    const [listed] = await list(d);
+    expect(listed?.summary).not.toMatch(/Users|etc\/p|var|~|home|file:/);
+    expect(listed?.summary).toContain("(ok)");
+  });
+
+  test("edit_criteria is not reversible once the run is no longer blocked", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1", { phase: "blocked" }));
+    const r = await executeOperatorAction(d, act("edit_criteria", NEW), "r");
+    if (!r.ok) throw new Error(r.why);
+    expect((await list(d))[0]?.reversible).toBe(true);
+    await store.save(run("CYC-1", { phase: "dev" }));
+    expect((await list(d))[0]?.reversible).toBe(false);
+    expect(await reason(undo(d, { actionId: r.actionId, confirmed: true }))).toBe(
+      "-32602:not_blocked",
+    );
+  });
+
   test("undo needs confirmed: true and writes nothing without it", async () => {
     const { store, d } = setup();
     await store.save(run("CYC-1"));
