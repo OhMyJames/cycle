@@ -94,6 +94,52 @@ describe("the board comes from the Loop server and nowhere else", () => {
     expect(JSON.stringify(events)).not.toContain("Ticket");
   });
 
+  test("role, actions, chat, statusSince and eligibility are passed through; an older server leaves them out", async () => {
+    const socket = sock();
+    const eligibility = {
+      ok: false,
+      codes: ["missing_criteria"],
+      summary: "不能交给 Loop · 缺少验收标准",
+    };
+    const server = await fakeLoop(socket, () => ({
+      result: {
+        ...board(),
+        columns: [
+          {
+            id: 1,
+            name: "Backlog",
+            stateType: "backlog",
+            role: null,
+            cards: [
+              card("CYC-1", {
+                actions: ["approve", "to_todo"],
+                chat: "new",
+                statusSince: "2026-11-25T00:00:00.000Z",
+                eligibility,
+              }),
+            ],
+          },
+          { id: 4, name: "Review", stateType: "started", role: "review", cards: [card("CYC-4")] },
+          { id: 5, name: "Old", stateType: "started", cards: [card("CYC-5")] },
+        ],
+      },
+    }));
+    const answer = await answerBoard({ socket }, "CYC", () => {});
+    await server.close();
+    if (answer.kind !== "ok") throw new Error("expected a board");
+    expect(answer.columns.map((c) => c.role)).toEqual([null, "review", undefined]);
+    expect(answer.columns[0]?.tickets[0]).toMatchObject({
+      actions: ["approve", "to_todo"],
+      chat: "new",
+      statusSince: "2026-11-25T00:00:00.000Z",
+      eligibility,
+    });
+    const old = answer.columns[2]?.tickets[0];
+    for (const key of ["actions", "chat", "statusSince", "eligibility"])
+      expect(old).not.toHaveProperty(key);
+    expect(answer.columns[2]).not.toHaveProperty("role");
+  });
+
   test("no server on the socket is no_server, and is reported as such", async () => {
     const events: unknown[] = [];
     expect(await answerBoard({ socket: sock() }, "CYC", (e, p) => events.push([e, p]))).toEqual({
@@ -436,7 +482,46 @@ describe("state buttons (loop/tickets/act with one key)", () => {
         },
       },
     ]);
-    expect(events).toEqual([["loop_ticket_acted", { action: "approve", result: "ok" }]]);
+    expect(events).toEqual([
+      ["loop_ticket_acted", { action: "approve", surface: "drawer", result: "ok" }],
+    ]);
+  });
+
+  test("the surface is reported as a fixed word, defaulting to the drawer", async () => {
+    const events: unknown[] = [];
+    const track = (e: unknown, p: unknown) => events.push([e, p]);
+    const socket = sock();
+    const server = await fakeLoop(socket, one({ status: "ok" }));
+    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", true, track, undefined, "card");
+    await actOnTicket(
+      { socket },
+      "CYC",
+      "CYC-9",
+      "to_todo",
+      true,
+      track,
+      undefined,
+      "CYC-9 secret",
+    );
+    await server.close();
+    expect(events).toEqual([
+      ["loop_ticket_acted", { action: "to_todo", surface: "card", result: "ok" }],
+      ["loop_ticket_acted", { action: "to_todo", surface: "drawer", result: "ok" }],
+    ]);
+    expect(JSON.stringify(events)).not.toContain("CYC-9");
+    const chatEvents: unknown[] = [];
+    await startTicketChat(
+      undefined,
+      {} as never,
+      "CYC",
+      "CYC-9",
+      (e, p) => chatEvents.push([e, p]),
+      undefined,
+      "card",
+    );
+    expect(chatEvents).toEqual([
+      ["loop_ticket_chat", { result: "no_server", agent: "other", picked: false, surface: "card" }],
+    ]);
   });
 
   test("returning a single pending ticket forwards the optional reason and reports only words", async () => {
@@ -468,7 +553,9 @@ describe("state buttons (loop/tickets/act with one key)", () => {
         },
       },
     ]);
-    expect(events).toEqual([["loop_ticket_acted", { action: "return", result: "ok" }]]);
+    expect(events).toEqual([
+      ["loop_ticket_acted", { action: "return", surface: "drawer", result: "ok" }],
+    ]);
     expect(JSON.stringify(events)).not.toContain("范围太大");
 
     // Whitespace-only reason omits `reason`; a server `skipped` maps to `not_allowed`.
@@ -531,7 +618,9 @@ describe("state buttons (loop/tickets/act with one key)", () => {
         ),
       ).toEqual({ kind: "failed", reason });
       await server.close();
-      expect(events).toEqual([["loop_ticket_acted", { action: "to_todo", result: reason }]]);
+      expect(events).toEqual([
+        ["loop_ticket_acted", { action: "to_todo", surface: "drawer", result: reason }],
+      ]);
     }
     expect(
       await actOnTicket({ socket: sock() }, "CYC", "CYC-9", "to_todo", false, () => {}),
@@ -580,7 +669,7 @@ describe("a conversation about a ticket (CYC-389)", () => {
     expect(prompts[0]).toContain("CYC-9");
     // Only the fixed words of outcome, agent and picked: no ticket, no text.
     expect(events).toEqual([
-      ["loop_ticket_chat", { result: "started", agent: "codex", picked: false }],
+      ["loop_ticket_chat", { result: "started", agent: "codex", picked: false, surface: "drawer" }],
     ]);
   });
 
@@ -604,7 +693,10 @@ describe("a conversation about a ticket (CYC-389)", () => {
       expect(result).toEqual({ kind: "failed", reason: "needs_model" });
       expect(made).toEqual([]);
       expect(events).toEqual([
-        ["loop_ticket_chat", { result: "needs_model", agent: "codex", picked: false }],
+        [
+          "loop_ticket_chat",
+          { result: "needs_model", agent: "codex", picked: false, surface: "drawer" },
+        ],
       ]);
     }
   });
@@ -620,8 +712,14 @@ describe("a conversation about a ticket (CYC-389)", () => {
       reason: "no_server",
     });
     expect(events).toEqual([
-      ["loop_ticket_chat", { result: "no_server", agent: "other", picked: false }],
-      ["loop_ticket_chat", { result: "no_server", agent: "other", picked: false }],
+      [
+        "loop_ticket_chat",
+        { result: "no_server", agent: "other", picked: false, surface: "drawer" },
+      ],
+      [
+        "loop_ticket_chat",
+        { result: "no_server", agent: "other", picked: false, surface: "drawer" },
+      ],
     ]);
   });
 
@@ -700,7 +798,10 @@ describe("a conversation about a ticket (CYC-389)", () => {
       },
     ]);
     expect(a.events).toEqual([
-      ["loop_ticket_chat", { result: "started", agent: "claude", picked: false }],
+      [
+        "loop_ticket_chat",
+        { result: "started", agent: "claude", picked: false, surface: "drawer" },
+      ],
     ]);
 
     // When no available agent has a saved default model, falls back to the first available agent with its non-model defaults.
@@ -733,7 +834,7 @@ describe("a conversation about a ticket (CYC-389)", () => {
     });
     expect(madeC).toEqual([{ cwd: join(dir, "work"), agent: "claude", config: {} }]);
     expect(c.events).toEqual([
-      ["loop_ticket_chat", { result: "started", agent: "claude", picked: true }],
+      ["loop_ticket_chat", { result: "started", agent: "claude", picked: true, surface: "drawer" }],
     ]);
 
     // Unavailable preferred agent, empty list, or throwing agents() all fail cleanly.

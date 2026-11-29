@@ -1374,7 +1374,12 @@ export type AppApi = {
    * Opens a conversation with an agent about a Backlog or Todo ticket (CYC-389): main asks the Loop server whether it may
    * (`chat: "new"`), chooses an available agent (or the one picked), makes the session with the ticket's number in its first message.
    */
-  loopChat(projectKey: string, identifier: string, agent?: string): Promise<LoopChatResult>;
+  loopChat(
+    projectKey: string,
+    identifier: string,
+    agent?: string,
+    surface?: LoopSurface,
+  ): Promise<LoopChatResult>;
   /**
    * Changes one ticket's state through the Loop server. `approve` writes nothing unless `confirmed` is true: main
    * refuses it, whatever the page did. `return` may carry an optional reason comment. Never throws for a failed write: the reason comes back.
@@ -1385,6 +1390,7 @@ export type AppApi = {
     action: LoopAction,
     confirmed?: boolean,
     reason?: string,
+    surface?: LoopSurface,
   ): Promise<LoopActResult>;
   /**
    * Retries, skips or edits one node of a work item's Task Graph through the Loop server (`loop/graph/act`, CYC-513).
@@ -1450,7 +1456,37 @@ export type LoopTicket = {
   phase?: { name: string; since: string };
   /** The run's Task Graph in short; left out when it has none. */
   graph?: LoopGraphSummary;
+  /** What a person may do with this ticket, as the Loop server says; absent on an older server. */
+  actions?: LoopAction[];
+  /** Whether a conversation may be opened (`new`); absent on an older server. */
+  chat?: LoopTicketChat;
+  /** ISO time the ticket entered its current column; null when unknown, absent on an older server. */
+  statusSince?: string | null;
+  /** Whether the Loop can take the ticket (Backlog and Todo only); absent elsewhere and on an older server. */
+  eligibility?: LoopTicketEligibility;
 };
+
+/** Whether a conversation about a ticket may be opened (mirrors the protocol; the page may not import it). */
+export type LoopTicketChat = "new" | "watch" | "none";
+export type LoopEligibilityReasonCode =
+  | "unsupported_type"
+  | "has_subtasks"
+  | "blocked_by_issue"
+  | "missing_description"
+  | "missing_sections"
+  | "missing_criteria"
+  | "too_many_criteria"
+  | "invalid_verify"
+  | "conclusion_written"
+  | "full_flow_docs"
+  | "unknown";
+export type LoopTicketEligibility = {
+  ok: boolean;
+  codes: LoopEligibilityReasonCode[];
+  summary: string | null;
+};
+/** Where a state button or chat was pressed. */
+export type LoopSurface = "card" | "drawer";
 
 /** Where a Task Graph came from (mirrors the protocol; the page may not import it). */
 export type LoopGraphSource = "single" | "plan_doc" | "auto_plan" | "auto_planner" | "edited";
@@ -1643,6 +1679,8 @@ export type LoopBoardColumn = {
   stateType: string;
   tickets: LoopTicket[];
   more: boolean;
+  /** The column's role in the Loop's flow; null for other columns, absent on an older server. */
+  role?: "progress" | "review" | "blocked" | null;
 };
 /** The Project's columns in the Loop server's order. `stale`: the server could not read itsaplan and sent its last good read. */
 export type LoopBoardAnswer =

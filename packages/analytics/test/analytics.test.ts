@@ -228,22 +228,16 @@ describe("the dictionary", () => {
         verify: "rm -rf /",
       }).success,
     ).toBe(false);
-    expect(EVENTS.loop_ticket_acted.safeParse({ action: "return", result: "ok" }).success).toBe(
-      true,
-    );
     expect(
-      EVENTS.loop_ticket_acted.safeParse({ action: "return", result: "ok", reason: "too big" })
-        .success,
-    ).toBe(false);
-    expect(
-      EVENTS.loop_ticket_chat.safeParse({ result: "started", agent: "claude", picked: true })
+      EVENTS.loop_ticket_acted.safeParse({ action: "return", surface: "card", result: "ok" })
         .success,
     ).toBe(true);
     expect(
-      EVENTS.loop_ticket_chat.safeParse({
-        result: "started",
-        agent: "my-secret-agent",
-        picked: false,
+      EVENTS.loop_ticket_acted.safeParse({
+        action: "return",
+        surface: "card",
+        result: "ok",
+        reason: "too big",
       }).success,
     ).toBe(false);
     expect(
@@ -251,6 +245,31 @@ describe("the dictionary", () => {
         result: "started",
         agent: "claude",
         picked: true,
+        surface: "card",
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        agent: "my-secret-agent",
+        picked: false,
+        surface: "drawer",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({ result: "started", agent: "claude", picked: true })
+        .success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_acted.safeParse({ action: "return", surface: "board", result: "ok" })
+        .success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        agent: "claude",
+        picked: true,
+        surface: "card",
         ticket: "CYC-1",
       }).success,
     ).toBe(false);
