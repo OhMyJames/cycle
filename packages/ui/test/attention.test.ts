@@ -57,3 +57,13 @@ test("a turn too short for any list to see it running is still told, by the sess
     attentionOf(row("idle", { unread: true }), row("idle", { unread: false })),
   ).toBeUndefined();
 });
+
+test("a Loop session is told only when it asks, never when it finishes or stops", () => {
+  const origin = {
+    origin: { kind: "loop" as const, project: "CYC", run: "CYC-1", role: "dev" as const },
+  };
+  expect(attentionOf(row("running", origin), row("requires_action", origin))).toBe("needs-you");
+  expect(attentionOf(row("running", origin), row("idle", origin))).toBeUndefined();
+  expect(attentionOf(row("running", origin), row("stopped", origin))).toBeUndefined();
+  expect(attentionOf(row("requires_action", origin), row("idle", origin))).toBeUndefined();
+});

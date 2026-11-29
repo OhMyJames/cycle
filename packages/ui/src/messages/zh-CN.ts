@@ -1074,6 +1074,18 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "attention.needs-you": "等待你的回答",
   "attention.finished": "等待你的下一条消息",
   "attention.stopped": "agent 意外停止了",
+  "attention.summary": "{count} 个会话在等你",
+  "attention.summary.body": "打开 Cycle 查看",
+  "attention.role.dev": "开发",
+  "attention.role.qa": "QA",
+  "attention.role.review": "评审",
+  "attention.role.research": "调研",
+  "attention.role.research_qa": "调研 QA",
+  "attention.role.triage": "分诊",
+  "attention.role.shape": "整形",
+  "attention.role.shape_qa": "整形 QA",
+  "attention.role.graph_planner": "规划",
+  "attention.role.operator": "运营",
 
   // 模型服务商(CYC-300)
   "vault.lead":

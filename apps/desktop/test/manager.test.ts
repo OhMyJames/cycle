@@ -79,7 +79,16 @@ const setup = async (fake = fakeAgent(), daemonVersion?: string) => {
       emit: (event) => events.push(event),
       backoff: { first: 10, max: 50 },
       ...(appVersion !== undefined ? { appVersion } : {}),
-      ...(attention !== undefined ? { attention } : {}),
+      ...(attention !== undefined
+        ? {
+            attention: {
+              notify: (round: { notices: AttentionNotice[] }) => {
+                for (const n of round.notices) attention(n);
+              },
+              dismiss: () => {},
+            },
+          }
+        : {}),
       ...(track !== undefined ? { track } : {}),
       ...more,
     });

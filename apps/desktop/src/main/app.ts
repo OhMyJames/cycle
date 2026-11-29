@@ -296,6 +296,10 @@ export const startApp = async (options: AppOptions) => {
       activate: () => app.focus({ steal: true }),
       translator,
       emit,
+      enabled: () => ({
+        session: preferences.state().sessionNotifications,
+        loop: preferences.state().loopNotifications,
+      }),
     }),
     chooseDirectory: async () => {
       const result = await dialog.showOpenDialog({

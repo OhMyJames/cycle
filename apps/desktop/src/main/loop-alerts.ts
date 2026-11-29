@@ -114,6 +114,7 @@ const held = new BackgroundNotifications();
 export const showAlert = (deps: AlertDeps) => (projectKey: string, notice: Alertable) => {
   const shown = held.show(
     deps,
+    `${projectKey}/${keyOf(notice)}`,
     () => ({
       // The ticket number identifies the Notice without exposing its text.
       title: Array.from(notice.identifier).slice(0, 80).join(""),

@@ -1194,6 +1194,21 @@ export const enUS = {
   // Not "finished": the list does not say how the turn ended, and a turn that failed or was stopped is idle too.
   "attention.finished": "Waiting for your next message",
   "attention.stopped": "The agent stopped unexpectedly",
+  "attention.summary": {
+    one: "{count} session is waiting for you",
+    other: "{count} sessions are waiting for you",
+  },
+  "attention.summary.body": "Open Cycle to see them",
+  "attention.role.dev": "Dev",
+  "attention.role.qa": "QA",
+  "attention.role.review": "Review",
+  "attention.role.research": "Research",
+  "attention.role.research_qa": "Research QA",
+  "attention.role.triage": "Triage",
+  "attention.role.shape": "Shape",
+  "attention.role.shape_qa": "Shape QA",
+  "attention.role.graph_planner": "Planner",
+  "attention.role.operator": "Operator",
 
   // Model providers (CYC-300): the owner's own models for Codex, on the API keys page of Settings.
   // The vault: the keys of a location's secrets.env (Settings → Vault, docs/protocol.md §6 "环境")

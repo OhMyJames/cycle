@@ -23,6 +23,15 @@ export const attentionOf = (
 ): Attention | undefined => {
   // New to the list (or the first list): nothing changed that anyone saw. An archived session is put away.
   if (before === undefined || after.archived) return undefined;
+  // A Loop session ends a turn at every step: only its asking is for the person (the Console tells the rest).
+  if (after.origin?.kind === "loop") return loopAttentionOf(before, after);
+  return humanAttentionOf(before, after);
+};
+
+const loopAttentionOf = (before: SessionSummary, after: SessionSummary): Attention | undefined =>
+  after.state === "requires_action" && before.state !== "requires_action" ? "needs-you" : undefined;
+
+const humanAttentionOf = (before: SessionSummary, after: SessionSummary): Attention | undefined => {
   if (after.state === "requires_action")
     return before.state === "requires_action" ? undefined : "needs-you";
   // A turn so short that no list caught it running: still idle, but a turn has ended since (docs/protocol.md §6, unread).

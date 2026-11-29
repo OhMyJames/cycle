@@ -14,7 +14,7 @@ import {
 import type { OpenBrowser } from "./connector-auth.ts";
 import type { EnvironmentStore } from "./environments.ts";
 import { LOCAL_LOCATION, locationOf, type Settings } from "./settings.ts";
-import type { AttentionNotice, Watched } from "./watcher.ts";
+import type { AttentionSink, Watched } from "./watcher.ts";
 
 export type ManagerOptions = {
   settings: Settings;
@@ -39,7 +39,7 @@ export type ManagerOptions = {
   /** How long after a daemon update to wait for the connection to drop and come back before giving up on it (ms). */
   settle?: number;
   /** A session changed in a way worth telling (it asks, it is done, its agent is gone). Without it, nothing is said. */
-  attention?: (notice: AttentionNotice) => void;
+  attention?: AttentionSink;
   /** What the person does, for product analytics (docs/analytics.md). Without it, nothing is reported. */
   track?: Tracker;
   /** Opens a connector's sign-in page in the person's browser. Without it, signing in fails. */
