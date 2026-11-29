@@ -49,3 +49,31 @@ test("Codex owns its permission mapping and exposes model-dependent effort optio
     { value: "high", name: "High" },
   ]);
 });
+
+test("effort options use short tier names and keep the long sentence as description", () => {
+  const ids = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "turbo"];
+  const catalog = [
+    {
+      model: "gpt-test",
+      displayName: "Test",
+      description: "",
+      hidden: false,
+      isDefault: true,
+      supportedReasoningEfforts: ids.map((id) => ({
+        reasoningEffort: id,
+        description: `Long sentence about ${id} reasoning`,
+      })),
+      defaultReasoningEffort: "medium",
+    },
+  ] as unknown as Parameters<typeof options>[1];
+  const effort = options("default", catalog, "gpt-test", "medium").find(
+    (option) => option.configId === "effort",
+  );
+  expect(effort?.options.slice(1)).toEqual(
+    ["None", "Minimal", "Low", "Medium", "High", "XHigh", "Max", "Ultra", "Turbo"].map((name) => ({
+      value: name.toLowerCase(),
+      name,
+      description: `Long sentence about ${name.toLowerCase()} reasoning`,
+    })),
+  );
+});
