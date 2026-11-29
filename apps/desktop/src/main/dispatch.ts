@@ -38,6 +38,8 @@ export const MAIN_METHODS = [
   "loopRun",
   "loopCancelRun",
   "loopRetryIntents",
+  "loopOperatorActions",
+  "loopUndoOperatorAction",
   "loopAct",
   "loopGraphAct",
   "loopActMany",

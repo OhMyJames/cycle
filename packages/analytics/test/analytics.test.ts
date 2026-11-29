@@ -405,6 +405,22 @@ describe("the dictionary", () => {
     ]);
   });
 
+  test("CYC-567 loop_operator_action_undone carries the verb word and result only", () => {
+    expect(
+      EVENTS.loop_operator_action_undone.safeParse({ verb: "note_dev", result: "ok" }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_operator_action_undone.safeParse({ verb: "other", result: "ok" }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_operator_action_undone.safeParse({
+        verb: "note_dev",
+        result: "ok",
+        identifier: "CYC-1",
+      }).success,
+    ).toBe(false);
+  });
+
   test("CYC-391 loop_stats_read accepts the result words only", () => {
     for (const result of ["ok", "unsupported", "no_server", "unreachable"])
       expect(EVENTS.loop_stats_read.safeParse({ result }).success).toBe(true);

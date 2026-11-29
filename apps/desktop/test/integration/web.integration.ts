@@ -321,6 +321,8 @@ test.skipIf(!built)(
       "loopActMany",
       "loopBoard",
       "loopNotices",
+      "loopOperatorActions",
+      "loopUndoOperatorAction",
       "loopProjects",
       "loopRuns",
       "loopTimeline",

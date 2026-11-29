@@ -996,6 +996,8 @@ export type AppApi = {
     loopTicket(projectKey: string, identifier: string): Promise<LoopTicketAnswer>;
     loopRun(projectKey: string, identifier: string): Promise<LoopRunAnswer>;
     loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
+    loopOperatorActions(projectKey: string): Promise<LoopOperatorActionsAnswer>;
+    loopUndoOperatorAction(projectKey: string, actionId: number, verb: LoopOperatorVerb): Promise<LoopOperatorUndoResult>;
     loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
     loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
     loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;
@@ -1240,6 +1242,32 @@ export type LoopRunAnswer = {
 export type LoopCancelRunResult = {
     kind: "ok";
     cancelled: boolean;
+} | {
+    kind: "failed";
+    reason: LoopActFailure;
+};
+export type LoopOperatorVerb = "cancel_turn" | "restart_run" | "note_dev" | "edit_criteria" | "resolve_conflict";
+export type LoopOperatorAction = {
+    id: number;
+    identifier: string;
+    verb: LoopOperatorVerb;
+    at: string;
+    summary: string;
+    reversible: boolean;
+    undoneAt: string | null;
+};
+export type LoopOperatorActionsAnswer = {
+    kind: "ok";
+    actions: LoopOperatorAction[];
+} | {
+    kind: "unsupported";
+} | {
+    kind: "no_server";
+} | {
+    kind: "unreachable";
+};
+export type LoopOperatorUndoResult = {
+    kind: "ok";
 } | {
     kind: "failed";
     reason: LoopActFailure;

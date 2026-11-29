@@ -186,6 +186,18 @@ export const EVENTS = {
     ]),
     retried: count,
   }),
+  /** The person confirmed taking back an operator agent action (`loop/operator/actions/undo`); only the verb word and outcome. */
+  loop_operator_action_undone: o({
+    verb: z.enum([
+      "cancel_turn",
+      "restart_run",
+      "note_dev",
+      "edit_criteria",
+      "resolve_conflict",
+      "unknown",
+    ]),
+    result: z.enum(["ok", "failed"]),
+  }),
   /** A ticket's drawer drew its Execution Graph: how many nodes and where the graph came from; never a title or goal. */
   loop_graph_viewed: o({
     node_count: count,

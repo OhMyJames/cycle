@@ -3946,3 +3946,29 @@ div[data-slot="loop-notice-open"]:hover {
   color: var(--cycle-ink);
   font-variant-numeric: tabular-nums;
 }
+
+/* Console (CYC-567): the operator agent's action record. */
+[data-kind="loop-operator-actions"] [data-slot="loop-notice"] {
+  align-items: center;
+}
+
+[data-kind="loop-operator-actions"] [data-slot="loop-operator-verb"] {
+  color: var(--cycle-ink-secondary);
+  font-size: var(--cycle-text-meta);
+}
+
+[data-kind="loop-operator-actions"] [data-slot="loop-operator-undone"] {
+  flex: none;
+  margin-inline: 0.5rem;
+  color: var(--cycle-ink-muted);
+  font-size: var(--cycle-text-meta);
+}
+
+[data-kind="loop-operator-actions"] [data-kind="loop-operator-undo"] {
+  flex: none;
+  margin-inline: 0.5rem;
+}
+
+[data-kind="loop-operator-actions"] [data-undone] [data-slot="loop-notice-detail"] {
+  text-decoration: line-through;
+}

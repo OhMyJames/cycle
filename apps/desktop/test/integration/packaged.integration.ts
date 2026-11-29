@@ -195,6 +195,8 @@ test.skipIf(!ready)(
           "loopActMany",
           "loopChat",
           "loopNotices",
+          "loopOperatorActions",
+          "loopUndoOperatorAction",
           "loopProjects",
           "loopRuns",
           "setVaultItem",

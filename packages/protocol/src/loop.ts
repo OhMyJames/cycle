@@ -109,6 +109,8 @@ export const LOOP_GRAPH_ACT = "loop/graph/act";
 export const LOOP_RUN_CANCEL = "loop/run/cancel";
 export const LOOP_TIMELINE_LIST = "loop/timeline/list";
 export const LOOP_STATS_GET = "loop/stats/get";
+export const LOOP_OPERATOR_ACTIONS_LIST = "loop/operator/actions/list";
+export const LOOP_OPERATOR_ACTIONS_UNDO = "loop/operator/actions/undo";
 
 /** The most bytes of one request line; a connection that sends more without a newline is closed. */
 export const LOOP_MAX_LINE_BYTES = 1_048_576;
@@ -701,3 +703,53 @@ export const LoopStatsGetResultSchema = z.object({
   }),
 });
 export type LoopStatsGetResult = z.infer<typeof LoopStatsGetResultSchema>;
+
+/** The operator agent's actions, as the Console lists them (CYC-567). Structured and redacted: no paths, no note text. */
+export const LoopOperatorVerbSchema = z.enum([
+  "cancel_turn",
+  "restart_run",
+  "note_dev",
+  "edit_criteria",
+  "resolve_conflict",
+]);
+export type LoopOperatorVerb = z.infer<typeof LoopOperatorVerbSchema>;
+
+export const LoopOperatorActionsListParamsSchema = z.object({
+  project: z.string().min(1),
+  limit: z.number().int().min(1).max(100).default(30),
+});
+export type LoopOperatorActionsListParams = z.input<typeof LoopOperatorActionsListParamsSchema>;
+
+export const LoopOperatorActionSchema = z.object({
+  /** The `actions` row's id. */
+  id: z.number().int().min(1),
+  identifier: z.string().min(1),
+  verb: LoopOperatorVerbSchema,
+  at: z.string().min(1),
+  summary: z.string(),
+  /** It can still be undone now. */
+  reversible: z.boolean(),
+  undoneAt: z.string().nullable(),
+});
+export type LoopOperatorAction = z.infer<typeof LoopOperatorActionSchema>;
+
+export const LoopOperatorActionsListResultSchema = z.object({
+  project: z.string().min(1),
+  actions: z.array(LoopOperatorActionSchema),
+});
+export type LoopOperatorActionsListResult = z.infer<typeof LoopOperatorActionsListResultSchema>;
+
+export const LoopOperatorActionsUndoParamsSchema = z.object({
+  project: z.string().min(1),
+  actionId: z.number().int().min(1),
+  confirmed: z.literal(true),
+  actor: z.string().min(1).max(100).optional(),
+});
+export type LoopOperatorActionsUndoParams = z.infer<typeof LoopOperatorActionsUndoParamsSchema>;
+
+export const LoopOperatorActionsUndoResultSchema = z.object({
+  project: z.string().min(1),
+  actionId: z.number().int().min(1),
+  undoActionId: z.number().int().min(1),
+});
+export type LoopOperatorActionsUndoResult = z.infer<typeof LoopOperatorActionsUndoResultSchema>;

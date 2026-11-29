@@ -12,6 +12,8 @@ import type {
   LoopManyItem,
   LoopManyResult,
   LoopNoticesAnswer,
+  LoopOperatorAction,
+  LoopOperatorUndoResult,
   LoopProjectInfo,
   LoopRetryIntentsResult,
   LoopRunAnswer,
@@ -59,6 +61,11 @@ export type LoopState = {
   knownSessions: Record<string, string[]>;
   /** Each Project's Notices as last read. They are derived from state by main, so a read replaces the last whole. */
   notices: Record<string, LoopNoticesAnswer>;
+  /**
+   * Each Project's operator agent actions as last read (CYC-567). Absent until read; an older Loop server (or none)
+   * reads as an empty list, so the Console's Notices are never affected.
+   */
+  operatorActions: Record<string, LoopOperatorAction[]>;
   /** Per-Project counter incremented whenever Loop's event stream reports new activity, so open drawers can refresh. */
   activity: Record<string, number>;
   /** A pressed system notification asks for this ticket's page; `n` counts the asks, so the same ticket can be asked twice. */
@@ -76,6 +83,7 @@ export const initialLoop = (): LoopState => ({
   stats: {},
   knownSessions: {},
   notices: {},
+  operatorActions: {},
   activity: {},
 });
 
@@ -170,6 +178,7 @@ export class LoopSlice {
       if (typeof state.boards[key] === "object" && !this.#boardInFlight.has(key))
         void this.loadBoard(key);
       if (state.notices[key] !== undefined) void this.loadNotices(key);
+      if (state.operatorActions[key] !== undefined) void this.loadOperatorActions(key);
     }
   };
 
@@ -387,6 +396,44 @@ export class LoopSlice {
       } else this.#noticeFailures.delete(projectKey);
       return { loop: { ...s.loop, notices: { ...s.loop.notices, [projectKey]: answer } } };
     });
+  };
+
+  readonly #operatorAsk = new Map<string, number>();
+
+  /** Reads a Project's operator actions. Never throws; unsupported or no server reads as none, a failed read keeps the last. */
+  loadOperatorActions = async (projectKey: string): Promise<void> => {
+    const ask = (this.#operatorAsk.get(projectKey) ?? 0) + 1;
+    this.#operatorAsk.set(projectKey, ask);
+    const answer = await this.#kit.bridge
+      .loopOperatorActions(projectKey)
+      .catch(() => ({ kind: "unreachable" }) as const);
+    if (this.#operatorAsk.get(projectKey) !== ask) return;
+    if (answer.kind === "unreachable" && projectKey in this.#kit.state().loop.operatorActions)
+      return;
+    const actions = answer.kind === "ok" ? answer.actions : [];
+    this.#kit.set((s) => ({
+      loop: { ...s.loop, operatorActions: { ...s.loop.operatorActions, [projectKey]: actions } },
+    }));
+  };
+
+  /** Takes back an operator action the person confirmed; refreshes the record, board and notices when accepted. */
+  undoOperatorAction = async (
+    projectKey: string,
+    action: Pick<LoopOperatorAction, "id" | "verb">,
+  ): Promise<LoopOperatorUndoResult> => {
+    const result = await this.#kit.bridge
+      .loopUndoOperatorAction(projectKey, action.id, action.verb)
+      .catch((): LoopOperatorUndoResult => ({ kind: "failed", reason: "offline" }));
+    if (result.kind === "ok")
+      await Promise.all([
+        this.loadOperatorActions(projectKey),
+        this.loadBoard(projectKey),
+        this.loadNotices(projectKey),
+      ]);
+    // A refusal usually means the action changed since the list was read: show it as it is now.
+    else if (result.reason !== "offline" && result.reason !== "no_server")
+      await this.loadOperatorActions(projectKey);
+    return result;
   };
 
   /** The ticket a pressed notification asked for is handed over once: the page that takes it clears it. */

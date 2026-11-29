@@ -21,6 +21,8 @@ import type {
   LoopManyAction,
   LoopManyResult,
   LoopNoticesAnswer,
+  LoopOperatorActionsAnswer,
+  LoopOperatorUndoResult,
   LoopProjectsAnswer,
   LoopRetryIntentsResult,
   LoopRunAnswer,
@@ -117,6 +119,8 @@ export const fakeBridge = (
     loopActMany?: LoopManyResult;
     /** What starting a conversation about a ticket comes to. Default: it started. */
     loopNotices?: Record<string, LoopNoticesAnswer>;
+    loopOperatorActions?: Record<string, LoopOperatorActionsAnswer>;
+    loopUndoOperatorAction?: LoopOperatorUndoResult;
     /** What the daemon says it can do. Default: all of it. */
     capabilities?: {
       queue: boolean;
@@ -801,6 +805,19 @@ export const fakeBridge = (
         _action: LoopGraphNodeAction,
         _edits?: LoopGraphNodeEdits,
       ): Promise<LoopActResult> => options.loopGraphAct ?? { kind: "ok" },
+    ),
+    loopOperatorActions: record(
+      "loopOperatorActions",
+      async (projectKey: string): Promise<LoopOperatorActionsAnswer> =>
+        options.loopOperatorActions?.[projectKey] ?? { kind: "unsupported" },
+    ),
+    loopUndoOperatorAction: record(
+      "loopUndoOperatorAction",
+      async (
+        _projectKey: string,
+        _actionId: number,
+        _verb: string,
+      ): Promise<LoopOperatorUndoResult> => options.loopUndoOperatorAction ?? { kind: "ok" },
     ),
     loopNotices: record(
       "loopNotices",
