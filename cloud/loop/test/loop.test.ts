@@ -195,3 +195,122 @@ test("a changed interval shows at the next idle wait", async () => {
   });
   expect(waits).toEqual([60_000, 7000]);
 });
+
+test("gate: global and per-Project limits, FIFO, hand-over", { timeout: 5000 }, async () => {
+  const { createGate, gateStep } = await import("../src/loop.ts");
+  const gate = createGate(2);
+  const logs: string[] = [];
+  let running = 0;
+  let peak = 0;
+  const perProject: Record<string, number> = { A: 0, B: 0 };
+  const started: string[] = [];
+  const releases: Array<() => void> = [];
+  const mk = (project: string, id: string) =>
+    gateStep(
+      async () => {
+        running += 1;
+        perProject[project] = (perProject[project] ?? 0) + 1;
+        peak = Math.max(peak, running);
+        started.push(id);
+        await new Promise<void>((r) => releases.push(r));
+        running -= 1;
+        perProject[project] = (perProject[project] ?? 0) - 1;
+        return { status: "done" };
+      },
+      gate,
+      id,
+      (l) => logs.push(l),
+    );
+  const runs = ["A1", "A2", "B1", "B2"].map((id) => mk(id[0] as string, id)());
+  await Bun.sleep(5);
+  expect(started).toEqual(["A1", "A2"]);
+  expect(gate.waiting()).toBe(2);
+  releases.shift()?.();
+  await Bun.sleep(5);
+  expect(started).toEqual(["A1", "A2", "B1"]);
+  releases.shift()?.();
+  await Bun.sleep(5);
+  expect(started).toEqual(["A1", "A2", "B1", "B2"]);
+  while (releases.length > 0) releases.shift()?.();
+  await Promise.all(runs);
+  expect(peak).toBe(2);
+  expect(gate.active()).toBe(0);
+  expect(logs).toHaveLength(2);
+  for (const l of logs)
+    expect(l).toMatch(/^\[B\d\] waiting for a slot \(running 2\/2, queued \d\)$/);
+});
+
+test("gate: workers per Project still bound by the specs", { timeout: 5000 }, async () => {
+  const { createGate, gateStep } = await import("../src/loop.ts");
+  const gate = createGate(3);
+  let stop = false;
+  let running = 0;
+  let peak = 0;
+  let done = 0;
+  const step = gateStep(
+    async () => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await Bun.sleep(2);
+      running -= 1;
+      done += 1;
+      if (done >= 12) stop = true;
+      return { status: "done" };
+    },
+    gate,
+    "P",
+    () => {},
+  );
+  const base = { once: false, intervalMs: 1, log: () => {}, stopped: () => stop, step };
+  await runLoops([...workerSpecs(base, "P", 2), ...workerSpecs(base, "Q", 2)]);
+  expect(peak).toBeLessThanOrEqual(3);
+  expect(peak).toBeGreaterThan(0);
+});
+
+test("gate: close wakes waiters without hanging", { timeout: 5000 }, async () => {
+  const { createGate, gateStep } = await import("../src/loop.ts");
+  const gate = createGate(1);
+  const hold = new Promise<void>((r) => setTimeout(r, 50));
+  let ran = 0;
+  const step = gateStep(
+    async () => {
+      ran += 1;
+      await hold;
+      return { status: "done" };
+    },
+    gate,
+    "A",
+    () => {},
+  );
+  const first = step();
+  const waiters = [step(), step()];
+  await Bun.sleep(5);
+  gate.close();
+  expect(await Promise.all(waiters)).toEqual([{ status: "idle" }, { status: "idle" }]);
+  expect(await step()).toEqual({ status: "idle" });
+  await first;
+  expect(ran).toBe(1);
+  expect(gate.active()).toBe(0);
+});
+
+test("gate: slow wait logs a warning with counts only", { timeout: 5000 }, async () => {
+  const { createGate, gateStep } = await import("../src/loop.ts");
+  const gate = createGate(1);
+  const logs: string[] = [];
+  const first = gateStep(
+    () => Bun.sleep(40).then(() => ({ status: "done" })),
+    gate,
+    "A",
+    () => {},
+  )();
+  const second = gateStep(
+    async () => ({ status: "done" }),
+    gate,
+    "B",
+    (l) => logs.push(l),
+    10,
+  )();
+  await Promise.all([first, second]);
+  expect(logs).toHaveLength(2);
+  expect(logs[1]).toBe("[B] still waiting for a slot after 10ms (running 1/1, queued 1)");
+});

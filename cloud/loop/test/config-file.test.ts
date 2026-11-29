@@ -4,8 +4,10 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   loadConfigFile,
+  loadMaxConcurrent,
   parseConfigFile,
   parseConfigFiles,
+  parseMaxConcurrent,
   readTuning,
   tuningToConfig,
   writeConfigFile,
@@ -530,4 +532,29 @@ test("operator: defaults, configured values, and a value out of range is refused
   expect(() =>
     parseConfigFile(JSON.stringify({ ...full, operator: { blockedThreshold: 0 } })),
   ).toThrow("operator.blockedThreshold");
+});
+
+test("maxConcurrent: left out is undefined, a positive integer is read", () => {
+  expect(parseMaxConcurrent(JSON.stringify(full))).toBeUndefined();
+  expect(parseMaxConcurrent(JSON.stringify({ ...full, maxConcurrent: 3 }))).toBe(3);
+  expect(parseMaxConcurrent(JSON.stringify({ projects: [full], maxConcurrent: 2 }))).toBe(2);
+  expect(parseConfigFiles(JSON.stringify({ projects: [full], maxConcurrent: 2 }))).toHaveLength(1);
+});
+
+test("maxConcurrent: 0, negative, fractional and non-numbers are refused by name", () => {
+  for (const bad of [0, -1, 1.5, "2", null, true, []]) {
+    const raw = JSON.stringify({ projects: [full], maxConcurrent: bad });
+    expect(() => parseMaxConcurrent(raw)).toThrow("maxConcurrent");
+    expect(() => parseConfigFiles(raw)).toThrow("maxConcurrent");
+  }
+  expect(() => parseConfigFiles(JSON.stringify({ ...full, maxConcurrent: 0 }))).toThrow(
+    "maxConcurrent",
+  );
+});
+
+test("loadMaxConcurrent reads the file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "al-cfg-"));
+  const path = join(dir, "c.json");
+  await writeFile(path, JSON.stringify({ projects: [full], maxConcurrent: 4 }), { mode: 0o600 });
+  expect(await loadMaxConcurrent(path)).toBe(4);
 });

@@ -462,3 +462,76 @@ test("each Project's CI checker timer is cleared when the server stops", async (
     globalThis.clearInterval = realClear;
   }
 });
+
+/** Projects whose steps stay open until finished, tracking how many run at once. */
+const gated = (names: string[]) => {
+  let running = 0;
+  let peak = 0;
+  let total = 0;
+  const finishes: (() => void)[] = [];
+  const unit = (name: string): ProjectUnit => ({
+    name,
+    pipeline: {
+      step: () => {
+        running += 1;
+        total += 1;
+        peak = Math.max(peak, running);
+        return new Promise<{ status: string }>((resolve) => {
+          finishes.push(() => {
+            running -= 1;
+            resolve({ status: "worked" });
+          });
+        });
+      },
+      intervalSeconds: 0.001,
+    } as unknown as ProjectUnit["pipeline"],
+    release: async () => {},
+    close: async () => {},
+    workers: 2,
+  });
+  return {
+    names,
+    unit,
+    stats: () => ({ running, peak, total }),
+    finish: () => {
+      for (const f of finishes.splice(0)) f();
+    },
+  };
+};
+
+test("Projects share the maxConcurrent quota and stop ends the queue", {
+  timeout: 5000,
+}, async () => {
+  const g = gated(["A", "B", "C"]);
+  const running = await startPipelines(
+    g.names.map(file),
+    async (f) => g.unit(f.projectKey),
+    () => {},
+    undefined,
+    undefined,
+    2,
+  );
+  await waitFor(() => g.stats().running === 2);
+  await new Promise((r) => setTimeout(r, 30));
+  expect(g.stats().running).toBe(2);
+  g.finish();
+  await waitFor(() => g.stats().total >= 4);
+  expect(g.stats().peak).toBe(2);
+  running.stop();
+  g.finish();
+  await running.done;
+  expect(g.stats().peak).toBe(2);
+});
+
+test("without maxConcurrent every worker runs at once", { timeout: 5000 }, async () => {
+  const g = gated(["A", "B"]);
+  const running = await startPipelines(
+    g.names.map(file),
+    async (f) => g.unit(f.projectKey),
+    () => {},
+  );
+  await waitFor(() => g.stats().running === 4);
+  running.stop();
+  g.finish();
+  await running.done;
+});
