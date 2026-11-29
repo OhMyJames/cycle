@@ -692,3 +692,53 @@ test("when <cwd>/.agents exists, the workspace profile unlocks only .agents/work
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a session plugin is turned on for its thread only, one key each; a bad one is refused", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cycle-codex-plugins-"));
+  const { executable, messages } = await fake(dir, "");
+  const plugins = [
+    { name: "cycle-shape", dir: "/shipped/cycle-shape", marketplace: "cycle-session" },
+  ];
+  const open = async (meta?: Record<string, unknown>) => {
+    const adapter = createAdapter({
+      env: { HOME: dir, CODEX_HOME: dir },
+      codexExecutable: executable,
+    });
+    try {
+      return await client().connectWith(adapter.app, async (agent) => {
+        await agent.request(methods.agent.initialize, {
+          protocolVersion: 2,
+          info: { name: "test", version: "1" },
+        });
+        return await agent
+          .request(methods.agent.session.new, {
+            cwd: dir,
+            ...(meta !== undefined ? { _meta: meta } : {}),
+          })
+          .then(
+            () => "made",
+            (error: { code?: number }) => error.code,
+          );
+      });
+    } finally {
+      adapter.close();
+    }
+  };
+  try {
+    expect(await open({ "cycle/plugins": plugins })).toBe("made");
+    expect(await open()).toBe("made");
+    expect(await open({ "cycle/plugins": [{ name: "x" }] })).toBe(-32602);
+    expect(await open({ "cycle/plugins": [{ name: "a", dir: "/d", marketplace: "m.n" }] })).toBe(
+      -32602,
+    );
+    const starts = (await messages()).filter((m) => m.method === "thread/start");
+    // A key of its own: a `plugins` table would replace the person's own for the thread.
+    expect(starts[0]?.params.config).toEqual({
+      "plugins.cycle-shape@cycle-session.enabled": true,
+    });
+    expect(starts[1]?.params).not.toHaveProperty("config");
+    expect(starts).toHaveLength(2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

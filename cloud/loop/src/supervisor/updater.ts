@@ -212,6 +212,46 @@ export class LoopUpdater {
     return this.currentSha;
   }
 
+  /**
+   * Deletes `supervisor:new-version:*` Notices whose commit the running supervisor (`runningSha`) already contains
+   * (equal, or `git merge-base --is-ancestor`). Anything unproven or not a restart reminder stays. Returns the count.
+   */
+  async pruneSupervisorNotices(runningSha: string): Promise<number> {
+    let removed = 0;
+    for (const proj of this.#o.projects) {
+      const prefix = `supervisor:new-version:${proj.projectKey}:`;
+      for (const n of proj.store.notices()) {
+        if (n.kind !== "supervisor" || !n.dedupe.startsWith(prefix)) continue;
+        const sha = n.dedupe.slice(prefix.length);
+        if (!/^[0-9a-f]{40}$/.test(sha)) continue;
+        let covered = sha === runningSha;
+        if (!covered) {
+          const res = await this.#o.exec(
+            [
+              "git",
+              ...GIT_SAFE,
+              "--git-dir",
+              this.#repoDir,
+              "merge-base",
+              "--is-ancestor",
+              sha,
+              runningSha,
+            ],
+            {
+              cwd: this.#o.runtimeDir,
+              env: gitCleanEnv(this.#o.env, this.#o.runtimeDir),
+              timeoutMs: 15_000,
+            },
+          );
+          covered = res.code === 0;
+        }
+        if (covered && proj.store.deleteNotice(n.dedupe)) removed++;
+      }
+    }
+    if (removed > 0) this.#log(`updater: cleared ${removed} stale supervisor restart Notice(s)`);
+    return removed;
+  }
+
   /** One update check cycle (every 5 minutes). */
   async checkOnce(): Promise<UpdateOutcome> {
     const currentSha = this.currentSha ?? (await this.ensureInitialized());

@@ -43,6 +43,12 @@ export const META = {
    * unsaved work (docs/protocol.md §6 "Worktree").
    */
   worktree: "cycle/worktree",
+  /**
+   * In `session/new`: the session plugins to load into this session only, by name (`SessionPluginsSchema`,
+   * docs/protocol.md §6 "会话插件"). The daemon finds each among the ones it ships; never a path. From the daemon to an
+   * agent, in `session/new` and `session/resume`: `SessionPluginLoad[]`, where each one is on this machine.
+   */
+  plugins: "cycle/plugins",
   /** On a choice an agent offers (an ACP select option, a `configSchema` `oneOf` entry): true on the one it suggests. */
   recommended: "cycle/recommended",
   /** On a choice an agent offers: true on a high-risk option (such as skipping all permission checks) that the UI should warn on. */
@@ -192,6 +198,8 @@ export const CapabilitiesSchema = z.object({
   vault: z.boolean().optional(),
   /** `session/new` takes `_meta["cycle/worktree"]`, and `_cycle/git/branches` is there (docs/protocol.md §6 "Worktree"). */
   worktrees: z.boolean().optional(),
+  /** `session/new` takes `_meta["cycle/plugins"]` (docs/protocol.md §6 "会话插件"). */
+  sessionPlugins: z.boolean().optional(),
   /** `_cycle/daemon/update/read` is there: the daemon's own update state (docs/protocol.md §3, CYC-538). */
   selfUpdate: z.boolean().optional(),
   /** `pending` carries `state`, `since`, `forceAt`; `_cycle/daemon/update` is sent; "等更新" queues hold (docs/protocol.md §3, §8, CYC-547). */
@@ -228,6 +236,42 @@ export const SessionOriginSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 export type SessionOrigin = z.infer<typeof SessionOriginSchema>;
+
+/** A session plugin's name: one the daemon ships (packages/clawdot-plugins/session-plugins), never a path. */
+export const SessionPluginNameSchema = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
+
+/** `session/new` `_meta["cycle/plugins"]`: the session plugins this session loads, each once. */
+export const SessionPluginsSchema = z
+  .array(SessionPluginNameSchema)
+  .min(1)
+  .max(8)
+  .refine((names) => new Set(names).size === names.length, "A plugin is named twice");
+
+/**
+ * What the daemon tells an agent of each session plugin it loads: its name, its folder on this machine (Claude's plugin
+ * layout) and the marketplace an agent that installs plugins knows it from.
+ */
+export const SessionPluginLoadSchema = z.object({
+  name: SessionPluginNameSchema,
+  dir: z.string().min(1),
+  marketplace: z.string().min(1),
+});
+export type SessionPluginLoad = z.infer<typeof SessionPluginLoadSchema>;
+
+/**
+ * The session plugins an agent's `session/new` or `session/resume` `_meta` tells it to load; none when absent. Throws on
+ * a value that is not a list of them: a session never starts without what it asked for.
+ */
+export const sessionPluginLoadsOf = (meta: unknown): SessionPluginLoad[] => {
+  const value =
+    typeof meta === "object" && meta !== null
+      ? (meta as Record<string, unknown>)[META.plugins]
+      : undefined;
+  if (value === undefined || value === null) return [];
+  const parsed = z.array(SessionPluginLoadSchema).safeParse(value);
+  if (!parsed.success) throw new Error("The session plugins are not ones this agent can read");
+  return parsed.data;
+};
 
 /** Options for a bounded scan of the session index (protocol §6). */
 export const SessionPageSchema = z.object({

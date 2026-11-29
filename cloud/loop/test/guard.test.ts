@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FLOOR, floorHits } from "../src/guard/floor.ts";
 import { type MergeGateInput, mayMerge } from "../src/guard/merge-gate.ts";
+import { loadRoles } from "../src/roles.ts";
 import { runReviewCase } from "./review-case.ts";
 
 let dir: string;
@@ -14,10 +15,12 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-test("floorHits matches supervisor, guard, REVIEW.md and .github paths only", () => {
+test("floorHits matches supervisor, guard, role profiles, their session plugins, REVIEW.md and .github paths only", () => {
   expect(FLOOR).toEqual([
     "cloud/loop/src/supervisor/",
     "cloud/loop/src/guard/",
+    "cloud/loop/roles/",
+    "packages/clawdot-plugins/session-plugins/",
     "REVIEW.md",
     ".github/",
   ]);
@@ -30,12 +33,18 @@ test("floorHits matches supervisor, guard, REVIEW.md and .github paths only", ()
       "cloud/loop/src/guard/floor.ts",
       "cloud/loop/src/supervisor/main.ts",
       "docs/REVIEW.md",
+      "cloud/loop/roles/reviewer.md",
+      "cloud/loop/src/roles.ts",
+      "packages/clawdot-plugins/session-plugins/plugins/cycle-shape/skills/shape/SKILL.md",
+      "packages/clawdot-plugins/plugins/clawdot-itsaplan/skills/itsaplan/SKILL.md",
     ]),
   ).toEqual([
     "REVIEW.md",
     ".github/workflows/ci.yml",
     "cloud/loop/src/guard/floor.ts",
     "cloud/loop/src/supervisor/main.ts",
+    "cloud/loop/roles/reviewer.md",
+    "packages/clawdot-plugins/session-plugins/plugins/cycle-shape/skills/shape/SKILL.md",
   ]);
   expect(floorHits(["packages/client/src/a.ts", "cloud/loop/src/engine/engine.ts"])).toEqual([]);
 });
@@ -68,8 +77,14 @@ test("when changedPaths cannot be read, a merge verdict also escalates and recor
 });
 
 test("a merge verdict touching no floor path still enables auto-merge (CYC-481)", async () => {
-  const { result, world, events } = await runReviewCase(dir, "packages/client/src/a.ts\n");
+  const { result, world, events, sessions } = await runReviewCase(
+    dir,
+    "packages/client/src/a.ts\n",
+  );
   expect(result).toMatchObject({ status: "delivered", autoMerge: true });
+  // The review session is told the reviewer Role Profile's instructions first (cloud/loop/roles/reviewer.md).
+  const reviewPrompt = sessions.prompts.find((p) => p.role === "review")?.prompt ?? "";
+  expect(reviewPrompt.startsWith(loadRoles().review.instructions)).toBe(true);
   expect(world.calls.some((c) => c.includes("gh pr merge") && c.includes("--auto"))).toBe(true);
   expect(events.find((e) => e.kind === "floor_hit")).toBeUndefined();
 });

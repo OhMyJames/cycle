@@ -14,6 +14,7 @@ import {
   type RecordEvent,
   readOnlyMode,
 } from "../src/ports/sessions.ts";
+import type { SessionRole } from "../src/types.ts";
 
 let dir: string;
 let cleanup: (() => void | Promise<void>)[] = [];
@@ -26,7 +27,11 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-const setup = async (fake: ReturnType<typeof fakeAgent>, record?: RecordEvent) => {
+const setup = async (
+  fake: ReturnType<typeof fakeAgent>,
+  record?: RecordEvent,
+  pluginsOf?: (role: SessionRole) => readonly string[] | undefined,
+) => {
   let daemon = await Daemon.start({
     dataDir: dir,
     agents: [
@@ -40,7 +45,7 @@ const setup = async (fake: ReturnType<typeof fakeAgent>, record?: RecordEvent) =
   const listen = () =>
     listenUnix({ path: socket, onConnection: ({ stream }) => void daemon.accept(stream) });
   let server = await listen();
-  const sessions = new DaemonSessions(socket, () => {}, record);
+  const sessions = new DaemonSessions(socket, () => {}, record, undefined, undefined, pluginsOf);
   await sessions.start();
   cleanup.push(async () => {
     await sessions.close();
@@ -257,6 +262,41 @@ test("a request the policy allows writes no event, and a compound command is fil
   expect(JSON.stringify(events)).not.toContain("secrets");
 }, 15_000);
 
+test("a role's own session plugin skill is allowed in its sessions, and refused in a role without the plugin", async () => {
+  const skill = {
+    subject: {
+      type: "tool_call",
+      toolCall: {
+        toolCallId: "s1",
+        name: "Skill",
+        kind: "other",
+        rawInput: { skill: "cycle-shape:shape" },
+      },
+    },
+  };
+  const answers: unknown[] = [];
+  const { events, record } = recorder();
+  const { sessions, sessionId } = await setup(
+    fakeAgent({
+      onPrompt: async ({ ask }) => {
+        answers.push(await ask(skill));
+        return undefined;
+      },
+    }),
+    record,
+    (role) => (role === "shape_qa" ? ["cycle-shape"] : undefined),
+  );
+  await sessions.turn(sessionId, "work", { ...context, role: "shape_qa" });
+  await sessions.turn(sessionId, "work", { ...context, role: "research_qa" });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(JSON.stringify(answers[0])).toContain("allow");
+  expect(JSON.stringify(answers[1])).not.toContain("allow");
+  // Only the refusal is on record.
+  expect(events.map((e) => (e.data as { role: string; decision: string }).role)).toEqual([
+    "research_qa",
+  ]);
+}, 15_000);
+
 test("the read roots a turn is given are the ones its research policy reads", async () => {
   const { events, record } = recorder();
   // Not under /tmp, the turn's worktree: the read root alone must make it readable.
@@ -317,6 +357,49 @@ test("create sets model and effort on the new session, and only the ones given",
   fake.log.configs.length = 0;
   await made({ effort: "low" });
   expect(seen()).toEqual([["effort", "low"]]);
+});
+
+test("create asks the daemon for the session plugins it is given, by name, and none when given none", async () => {
+  const fake = fakeAgent({}, { configOptions: [] });
+  const daemon = await Daemon.start({
+    dataDir: dir,
+    agents: [{ ...fake.definition, sessionPlugins: true }],
+    sessionPlugins: {
+      root: "/shipped",
+      marketplace: "cycle-session",
+      plugins: [{ name: "cycle-shape", version: "0.1.0", dir: "/shipped/plugins/cycle-shape" }],
+    },
+  });
+  const socket = join(dir, "p.sock");
+  const server = await listenUnix({
+    path: socket,
+    onConnection: ({ stream }) => void daemon.accept(stream),
+  });
+  const sessions = new DaemonSessions(socket, () => {});
+  await sessions.start();
+  cleanup.push(async () => {
+    await sessions.close();
+    server.close();
+    await daemon.close();
+  });
+  await sessions.create({
+    role: "shape",
+    agent: "fake",
+    title: "t",
+    cwd: "/tmp",
+    plugins: ["cycle-shape"],
+  });
+  await sessions.create({ role: "dev", agent: "fake", title: "t", cwd: "/tmp" });
+  const told = fake.log.news.map((n) => (n._meta as Record<string, unknown>)["cycle/plugins"]);
+  expect(told).toEqual([
+    [{ name: "cycle-shape", dir: "/shipped/plugins/cycle-shape", marketplace: "cycle-session" }],
+    undefined,
+  ]);
+  // One the daemon does not ship: no session.
+  await expect(
+    sessions.create({ role: "shape", agent: "fake", title: "t", cwd: "/tmp", plugins: ["nope"] }),
+  ).rejects.toThrow(/no session plugin named nope/);
+  expect(fake.log.news).toHaveLength(2);
 });
 
 // CYC-445 pilot: in Claude's `auto` mode no request reached the policy. The read-only roles are put in `default`.

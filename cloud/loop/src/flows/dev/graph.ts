@@ -24,6 +24,7 @@ import {
   updateGraphNode,
 } from "../../graph.ts";
 import { checkPlannerReply, PLANNER_MAX_TURNS, routeSmallItem } from "../../graph-plan.ts";
+import { markDelivered, NOTE_EVENTS, notesPrompt, pendingNotes } from "../../operator/notes.ts";
 import { WHOLE_VERIFY_MARKER } from "../../prompts/dev.ts";
 import {
   bodyChangedNotice,
@@ -38,6 +39,7 @@ import {
   parseProgress,
   parseQuestion,
 } from "../../prompts/index.ts";
+import { sessionAgent } from "../../roles.ts";
 import type { RunPatch } from "../../store.ts";
 import { type Issue, SessionLost, type TurnResult } from "../../types.ts";
 import { checkResearch, parseResearch } from "../research/output.ts";
@@ -77,12 +79,11 @@ const ensureNodeSession = async (
 ): Promise<{ graph: TaskGraph; node: TaskNode; sessionId: string }> => {
   if (node.sessionId !== null) return { graph, node, sessionId: node.sessionId };
   const { config } = h.d;
+  const role = node.role === "research" || node.role === "design" ? "research" : "dev";
   const created = await h.d.sessions.create({
-    role: node.role === "research" || node.role === "design" ? "research" : "dev",
+    role,
     run: run.key,
-    agent: config.devAgent,
-    ...(config.devModel ? { model: config.devModel } : {}),
-    ...(config.devEffort ? { effort: config.devEffort } : {}),
+    ...sessionAgent(config, role),
     title: `[${run.key} · ${node.id}] ${node.role === "research" ? "Research" : node.role === "design" ? "Design" : "Dev"}`,
     cwd: config.repoRoot,
     worktree: { base: config.baseRef, name: branchOf(issue.number) },
@@ -136,14 +137,12 @@ async function sizeSmallItem(
     const created = await h.d.sessions.create({
       role: "graph_planner",
       run: run.key,
-      agent: config.devAgent,
-      ...(config.devModel ? { model: config.devModel } : {}),
-      ...(config.devEffort ? { effort: config.devEffort } : {}),
+      ...sessionAgent(config, "graph_planner"),
       title: `[${run.key}] Graph Planner`,
       cwd: config.repoRoot,
       worktree: { base: config.baseRef, name: branchOf(issue.number) },
     });
-    let prompt = graphPlannerBrief(issue);
+    let prompt = graphPlannerBrief(config.roles.graph_planner.instructions, issue);
     while (turns < PLANNER_MAX_TURNS) {
       turns++;
       const result = await h.turn(run.key, created.sessionId, prompt, {
@@ -288,14 +287,16 @@ export async function nodeDev(
   const gitLog = await h.d.workspace.log(where(h, worktree), config.baseRef);
   const fullDocs =
     run.dev.fullFlowDocs.length > 0 ? await docTexts(h, run, issue, ["Spec", "Design"]) : undefined;
-  const notice = run.dev.bodyChanged === true ? bodyChangedNotice(issue, book.items) : "";
+  const notes = pendingNotes(await store.eventsOfKinds(NOTE_EVENTS, run.key), run.key);
+  const notice =
+    (run.dev.bodyChanged === true ? bodyChangedNotice(issue, book.items) : "") + notesPrompt(notes);
   const prompt =
     notice +
     (node.lastError !== null
       ? nodeFixBrief(node, node.rounds, node.lastError)
       : byPerson
         ? continueBrief(issue, true)
-        : nodeDevBrief(issue, graph, node, gitLog, fullDocs));
+        : nodeDevBrief(config.roles.dev.instructions, issue, graph, node, gitLog, fullDocs));
 
   let result: TurnResult;
   try {
@@ -309,9 +310,7 @@ export async function nodeDev(
     const created = await h.d.sessions.create({
       role: "dev",
       run: run.key,
-      agent: config.devAgent,
-      ...(config.devModel ? { model: config.devModel } : {}),
-      ...(config.devEffort ? { effort: config.devEffort } : {}),
+      ...sessionAgent(config, "dev"),
       title: `[${run.key} · ${node.id}] Dev`,
       cwd: config.repoRoot,
       worktree: { base: config.baseRef, name: branchOf(issue.number) },
@@ -334,7 +333,8 @@ export async function nodeDev(
     result = await h.turn(
       run.key,
       sessionId,
-      notice + nodeHandoffBrief(issue, graph, node, gitLog, fullDocs),
+      notice +
+        nodeHandoffBrief(config.roles.dev.instructions, issue, graph, node, gitLog, fullDocs),
       { role: "dev", worktree, timeoutMs: config.turnTimeoutMs },
     );
   }
@@ -347,6 +347,7 @@ export async function nodeDev(
     stop: result.stopReason,
   });
   h.mustHaveEnded(`Dev (${node.id})`, result);
+  await markDelivered(store, run.key, notes);
 
   const progressText = parseProgress(result.text) ?? "(the turn ended with no progress block)";
   await store.appendProgress(run.key, run.round, `[${node.id}] ${progressText}`);

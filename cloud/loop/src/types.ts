@@ -1,6 +1,8 @@
 // The seams of the loop. Everything that touches the world (the tracker, the daemon, git, the shell, the clock) is
 // behind one of these, so the pipeline's decisions can be tested with fakes (`bun test` must not reach out).
 
+import { type AgentOverrides, loadRoles, type Roles } from "./roles.ts";
+
 export type Priority = "urgent" | "high" | "medium" | "low";
 
 export type Issue = {
@@ -144,7 +146,7 @@ export interface Clock {
 
 export type Logger = (line: string) => void;
 
-export type Config = {
+export type Config = AgentOverrides & {
   /** The repository the loop works on: the main checkout, where `git fetch` runs and worktrees are made. */
   repoRoot: string;
   /** Where run records, criteria, progress notes and the event log live. Never inside a worktree. */
@@ -212,16 +214,8 @@ export type Config = {
   turnTimeoutMs: number;
   /** One verification command. */
   commandTimeoutMs: number;
-  devAgent: string;
-  qaAgent: string;
-  reviewAgent: string;
-  /** Model and effort per role; not set means the agent's default. */
-  devModel?: string;
-  qaModel?: string;
-  reviewModel?: string;
-  devEffort?: string;
-  qaEffort?: string;
-  reviewEffort?: string;
+  /** Every session role's Role Profile (`cloud/loop/roles/`): its instructions, access and agent. */
+  roles: Roles;
   /** Read and write nothing in the tracker or the repository: print what would happen. */
   dryRun: boolean;
   /**
@@ -334,9 +328,7 @@ export const defaultConfig = (
   mergeTimeoutMs: 10 * 60_000,
   turnTimeoutMs: 30 * 60_000,
   commandTimeoutMs: 20 * 60_000,
-  devAgent: "claude",
-  qaAgent: "claude",
-  reviewAgent: "claude",
+  roles: loadRoles(),
   dryRun: false,
   fullFlowLabelId: null,
   docsBase: null,
@@ -392,6 +384,8 @@ export interface Sessions {
     /** Run key (`CYC-517`) or plan id (`plan-...`) for `_meta["cycle/origin"]` (CYC-534). */
     run?: string;
     worktree?: { base: string; name: string };
+    /** Session plugins it loads, by name (the role's profile, `_meta["cycle/plugins"]`). */
+    plugins?: string[];
   }): Promise<{ sessionId: string; cwd: string; branch: string | null }>;
   /**
    * One turn: send `prompt`, answer what the agent asks by the role's policy, return when it ends. `readRoots` are the

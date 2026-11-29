@@ -183,6 +183,8 @@ export type DaemonOptions = {
   authFlowTtlMs?: number;
   /** The plugins that ship with Cycle: installed for each agent in the background once started. Default: none. */
   builtinPlugins?: BuiltinBundle;
+  /** The session plugins: loaded only into a session that names them (docs/protocol.md §6 "会话插件"). Default: none. */
+  sessionPlugins?: BuiltinBundle;
   /** The daemon's own update state (`_cycle/daemon/update/read`). Default: it does not update itself. */
   updateState?: () => DaemonUpdateState;
   /** A turn or a background task has ended: a version waiting to be switched to may be able to go now (self-update.ts). */
@@ -353,6 +355,7 @@ export class Daemon {
       now: this.#now,
       onChanged: (agentId) => this.#clients.broadcast(PLUGINS_CHANGED, { agentId }),
       ...(options.builtinPlugins !== undefined ? { builtin: options.builtinPlugins } : {}),
+      ...(options.sessionPlugins !== undefined ? { session: options.sessionPlugins } : {}),
       warn: (agentId, error) =>
         this.#log.warn("builtin_plugins_failed", { agent: agentId, error: errorText(error) }),
     });
@@ -1038,6 +1041,22 @@ export class Daemon {
           )
         : [];
       const mcpServers = [...own, ...connectors];
+      // Found among the shipped ones each time the agent starts: a plugin gone since is the start's failure, never a
+      // session that runs without what it asked for.
+      const plugins =
+        session.entry.plugins !== undefined
+          ? { [META.plugins]: this.#plugins.sessionPlugins(session.entry.plugins) }
+          : {};
+      // An agent that loads them only once installed has them installed, of this Cycle's version, before every start:
+      // a resume after an update or a reset of its home too. A new session's were made ready as it was asked for.
+      if (session.entry.plugins !== undefined && mode !== "new")
+        await this.#plugins.prepareSession(session.entry.agent).catch((error: unknown) => {
+          throw new RpcError(
+            CycleErrorCode.AgentUnavailable,
+            "The session plugins could not be made ready",
+            { detail: error instanceof Error ? error.message : String(error) },
+          );
+        });
       if (mode === "new") {
         const created = await link.agent.request(methods.agent.session.new, {
           ...(create ?? { cwd: session.entry.cwd }),
@@ -1045,6 +1064,7 @@ export class Daemon {
           _meta: {
             ...(create?._meta ?? {}),
             ...trust,
+            ...plugins,
             [META.sessionId]: session.id,
           },
         });
@@ -1067,6 +1087,7 @@ export class Daemon {
             ...(systemPrompt !== undefined ? { systemPrompt } : {}),
             _meta: {
               ...trust,
+              ...plugins,
               // Where the session began: an agent that serves the owner's own models resumes it on the same provider.
               ...(session.entry.config?.model !== undefined
                 ? { [META.model]: session.entry.config.model }

@@ -223,6 +223,8 @@ export const EVENTS = {
     operator: z.number(),
     running: z.number(),
   }),
+  /** The person narrowed the Console's list to one of its parts, or back to all of it; never what the parts hold. */
+  loop_console_filtered: o({ filter: z.enum(["all", "needs", "running", "next", "done"]) }),
   /** The Timeline page read a Loop Project's chronological progress (CYC-534): only whether it worked. */
   loop_timeline_read: o({ result: z.enum(["ok", "no_server", "unreachable"]) }),
   /** The Console read a Loop Project's headline metrics (`loop/stats/get`, CYC-391): only whether it worked. */
@@ -635,6 +637,7 @@ export const UI_EVENTS = [
   "loop_graph_node_opened",
   "loop_project_view_opened",
   "loop_console_shown",
+  "loop_console_filtered",
   "loop_timeline_filtered",
   "loop_timeline_session_opened",
   "diff_view_changed",

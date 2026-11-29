@@ -78,6 +78,8 @@ export interface ApiTracker {
   moveToColumn(issue: Pick<Issue, "id">, columnId: number): Promise<void>;
   setLabelIds(issue: Pick<Issue, "id">, labelIds: number[]): Promise<void>;
   comment(issue: Issue, text: string): Promise<void>;
+  /** The operator's `edit_criteria` writes the description; a tracker without it makes that action fail. */
+  setDescription?(issue: Issue, description: string): Promise<void>;
   /** Only a 大档 card's eligibility reads documents; a tracker without these says `unknown` for such a card. */
   listIssueDocuments?: Tracker["listIssueDocuments"];
   getDocumentContent?: Tracker["getDocumentContent"];

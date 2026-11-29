@@ -1,4 +1,5 @@
 import { openStore } from "./db/store.ts";
+import { OPERATOR_VERBS, type OperatorVerb } from "./operator/actions.ts";
 import type { LoopEvent } from "./store.ts";
 
 export type Stats = {
@@ -34,6 +35,8 @@ export type Stats = {
   selfUpdates: number;
   /** Times the operator agent was woken (`operator_woken`, CYC-486), whatever the reason. */
   operatorWakes: number;
+  /** Operator-agent interventions (CYC-487): executed actions by verb (`operator_<verb>` events), and undone ones. Apart from `interventionRate`, which counts people alone. */
+  operatorInterventions: { total: number; byVerb: Record<OperatorVerb, number>; undone: number };
   /** The planning node (CYC-322), counted apart: its rounds are not runs and are in none of the numbers above. */
   planning: PlanningStats;
 };
@@ -166,6 +169,22 @@ const rate = (part: number, whole: number): number => (whole === 0 ? 0 : part / 
 const isResearch = (list: LoopEvent[]): boolean =>
   ["research", "design"].includes(String(list.find((e) => e.kind === "claimed")?.runKind));
 
+const operatorInterventions = (events: LoopEvent[]): Stats["operatorInterventions"] => {
+  const byVerb = Object.fromEntries(OPERATOR_VERBS.map((v) => [v, 0])) as Record<
+    OperatorVerb,
+    number
+  >;
+  for (const e of events) {
+    const verb = e.kind.startsWith("operator_") ? e.kind.slice("operator_".length) : "";
+    if ((OPERATOR_VERBS as readonly string[]).includes(verb)) byVerb[verb as OperatorVerb]++;
+  }
+  return {
+    total: Object.values(byVerb).reduce((a, b) => a + b, 0),
+    byVerb,
+    undone: events.filter((e) => e.kind === "operator_undo").length,
+  };
+};
+
 /** The metrics of the initiative, from the event log (docs: cloud/loop/README.md). */
 export const computeStats = (events: LoopEvent[]): Stats => {
   const all = new Map<string, LoopEvent[]>();
@@ -256,6 +275,7 @@ export const computeStats = (events: LoopEvent[]): Stats => {
     stuck: events.filter((e) => e.kind === "stuck_escalated").length,
     selfUpdates: events.filter((e) => e.kind === "self_updated").length,
     operatorWakes: events.filter((e) => e.kind === "operator_woken").length,
+    operatorInterventions: operatorInterventions(events),
   };
 };
 

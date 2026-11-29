@@ -15,6 +15,7 @@ import {
   type ReviewVerdict,
   reviewContextBrief,
 } from "../../prompts/index.ts";
+import { sessionAgent } from "../../roles.ts";
 
 export type ReviewInput = {
   repo: string;
@@ -250,9 +251,7 @@ export async function reviewTask(h: FlowHost, input: ReviewInput): Promise<Revie
         const created = await h.d.sessions.create({
           role: "review",
           run: key,
-          agent: config.reviewAgent,
-          ...(config.reviewModel ? { model: config.reviewModel } : {}),
-          ...(config.reviewEffort ? { effort: config.reviewEffort } : {}),
+          ...sessionAgent(config, "review"),
           title: `[${key}] Review`,
           cwd: config.repoRoot,
           worktree: {
@@ -282,6 +281,7 @@ export async function reviewTask(h: FlowHost, input: ReviewInput): Promise<Revie
             ? `Previous review attempt #${attempt} failed (${lastFailure}). Make sure to include a "What I checked" list and end with a valid <review> JSON block choosing "merge", "reject", or "escalate".`
             : undefined;
         const prompt = reviewContextBrief(
+          config.roles.review.instructions,
           input.context,
           input.prRef,
           diff,

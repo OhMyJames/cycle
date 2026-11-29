@@ -1,6 +1,6 @@
 import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test } from "vitest";
-import { userEvent } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import type {
   LoopBoardAnswer,
   LoopNotice,
@@ -481,4 +481,151 @@ test("the metrics strip draws nothing without runs or on an older server", async
   await mountConsole();
   await screen.findByRole("region", { name: "Running now" });
   expect(screen.queryByRole("region", { name: "Run metrics" })).toBeNull();
+});
+
+const fullBoard = (): LoopBoardAnswer => {
+  const now = Date.now();
+  const at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+  return {
+    kind: "ok",
+    stale: false,
+    columns: [
+      col(1, "Backlog", "backlog", [waiting(801, "high", "Why")]),
+      col(2, "Todo", "unstarted", [
+        ticket(812, "Todo", { priority: "low" }),
+        ticket(811, "Todo", {
+          priority: "urgent",
+          eligibility: { ok: false, codes: [], summary: "Needs criteria" },
+        }),
+      ]),
+      col(3, "In Progress", "started", [ticket(821, "In Progress")]),
+      col(4, "Done", "completed", [
+        ticket(831, "Done", { statusSince: at(1) }),
+        // Finished two days ago: not today's.
+        ticket(832, "Done", { statusSince: at(60 * 48) }),
+        // An older server says no time: it cannot be placed in today.
+        ticket(833, "Done"),
+      ]),
+      // A second queue column is not what Loop takes next.
+      col(5, "Paused", "unstarted", [ticket(841, "Paused")]),
+    ],
+  };
+};
+
+test("Up next lists the Todo column by priority and Done today only what finished today; both open the ticket", async () => {
+  const { user, calls } = await mountConsole({
+    loopBoards: { CYC: fullBoard() },
+    loopRuns: { kind: "ok", running: { CYC: ["CYC-821"] } },
+    loopTickets: { "CYC-811": detailOf(ticket(811, "Todo")) },
+  });
+  const next = await screen.findByRole("region", { name: "Up next" });
+  expect(
+    within(next)
+      .getAllByRole("listitem")
+      .map((li) => li.getAttribute("data-id")),
+  ).toEqual(["CYC-811", "CYC-812"]);
+  expect(within(next).getByText("Needs criteria")).toBeTruthy();
+  const done = screen.getByRole("region", { name: "Done today" });
+  expect(
+    within(done)
+      .getAllByRole("listitem")
+      .map((li) => li.getAttribute("data-id")),
+  ).toEqual(["CYC-831"]);
+  await user.click(within(next).getByRole("button", { name: /Ticket 811/ }));
+  expect(await screen.findByRole("complementary", { name: "CYC-811" })).toBeTruthy();
+  expect(calls.some(([n, , id]) => n === "loopTicket" && id === "CYC-811")).toBe(true);
+  // The row of the ticket that is shown is marked.
+  expect(
+    next.querySelector('[data-slot="loop-notice"][data-id="CYC-811"]')?.hasAttribute("data-active"),
+  ).toBe(true);
+});
+
+test("the filter counts each part, shows one part at a time, says so when a part is empty, and reports the choice only", async () => {
+  const { user, calls } = await mountConsole({
+    loopBoards: { CYC: fullBoard() },
+    loopRuns: { kind: "ok", running: { CYC: ["CYC-821"] } },
+    loopNotices: { CYC: { kind: "ok", notices: [notice("stuck", 821)] } },
+  });
+  await screen.findByRole("region", { name: "Up next" });
+  const filter = screen.getByRole("radiogroup", { name: "Show" });
+  const option = (name: RegExp) => within(filter).getByRole("radio", { name });
+  // Needs you counts the Notices and the approval queue together.
+  await waitFor(() => expect(option(/Needs you/).textContent).toBe("Needs you2"));
+  expect(option(/Running/).textContent).toBe("Running1");
+  expect(option(/Up next/).textContent).toBe("Up next2");
+  expect(option(/Done today/).textContent).toBe("Done today1");
+  await user.click(option(/Up next/));
+  expect(screen.getByRole("region", { name: "Up next" })).toBeTruthy();
+  expect(screen.queryByRole("region", { name: "Needs you" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Running now" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Done today" })).toBeNull();
+  expect(tracked(calls)).toContainEqual(["loop_console_filtered", { filter: "next" }]);
+  await user.click(option(/All/));
+  expect(screen.getByRole("region", { name: "Needs you" })).toBeTruthy();
+  expect(screen.getByRole("region", { name: "Done today" })).toBeTruthy();
+  expect(
+    tracked(calls)
+      .filter(([event]) => event === "loop_console_filtered")
+      .map(([, props]) => props),
+  ).toEqual([{ filter: "next" }, { filter: "all" }]);
+});
+
+test("an empty part is not in the whole list, and says it is empty when it is the one shown", async () => {
+  const { user } = await mountConsole();
+  await screen.findByRole("region", { name: "Running now" });
+  expect(screen.queryByRole("region", { name: "Up next" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Done today" })).toBeNull();
+  const filter = screen.getByRole("radiogroup", { name: "Show" });
+  await user.click(within(filter).getByRole("radio", { name: /Up next/ }));
+  expect(screen.getByText("Nothing is queued in Todo.")).toBeTruthy();
+  await user.click(within(filter).getByRole("radio", { name: /Done today/ }));
+  expect(screen.getByText("Nothing has been finished today.")).toBeTruthy();
+  await user.click(within(filter).getByRole("radio", { name: /Needs you/ }));
+  expect(screen.getByText("Nothing needs you right now.")).toBeTruthy();
+});
+
+test("in a wide window the picked ticket is docked beside the list with nothing dimmed; in a narrow one it lies over the list", async () => {
+  await page.viewport(1440, 900);
+  try {
+    const { user } = await mountConsole({
+      loopBoards: { CYC: fullBoard() },
+      loopTickets: { "CYC-811": detailOf(ticket(811, "Todo")) },
+    });
+    const next = await screen.findByRole("region", { name: "Up next" });
+    // Nothing picked: the pane says what it is for.
+    expect(screen.getByText("Choose a ticket to see it here.")).toBeTruthy();
+    await user.click(within(next).getByRole("button", { name: /Ticket 811/ }));
+    const drawer = await screen.findByRole("complementary", { name: "CYC-811" });
+    const list = document.querySelector<HTMLElement>(
+      '[data-slot="loop-console-list"]',
+    ) as HTMLElement;
+    const backdrop = document.querySelector<HTMLElement>(
+      '[data-slot="loop-drawer-backdrop"]',
+    ) as HTMLElement;
+    expect(getComputedStyle(backdrop).display).toBe("none");
+    await waitFor(() =>
+      expect(drawer.getBoundingClientRect().left).toBeGreaterThanOrEqual(
+        list.getBoundingClientRect().right - 1,
+      ),
+    );
+    // The list stays usable beside it: another row replaces the ticket shown.
+    await user.click(within(next).getByRole("button", { name: /Ticket 812/ }));
+    expect(await screen.findByRole("complementary", { name: "CYC-812" })).toBeTruthy();
+    await page.viewport(900, 800);
+    await waitFor(() =>
+      expect(
+        getComputedStyle(
+          document.querySelector<HTMLElement>('[data-slot="loop-drawer-backdrop"]') as HTMLElement,
+        ).display,
+      ).not.toBe("none"),
+    );
+    // The switch plays the drawer's slide-in: it ends over the list.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("complementary", { name: "CYC-812" }).getBoundingClientRect().left,
+      ).toBeLessThan(list.getBoundingClientRect().right - 100),
+    );
+  } finally {
+    await page.viewport(1280, 800);
+  }
 });

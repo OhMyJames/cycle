@@ -9,8 +9,11 @@ import type {
   LocationConfig,
   LocationStatus,
   LoopBoardAnswer,
+  LoopBoardColumn,
   LoopNoticesAnswer,
   LoopProjectsAnswer,
+  LoopRunsAnswer,
+  LoopTicket,
   LoopTicketAnswer,
   PermissionRequest,
   PlanUsage,
@@ -88,6 +91,7 @@ export type Scenario = {
     boards?: Record<string, LoopBoardAnswer>;
     tickets?: Record<string, LoopTicketAnswer>;
     notices?: Record<string, LoopNoticesAnswer>;
+    runs?: LoopRunsAnswer;
   };
   /** Runs once the page has drawn: open a dialog, press a key, or send an event as the app's main process would. */
   after?: (root: HTMLElement, emit: (event: AppEvent) => void) => Promise<void>;
@@ -669,6 +673,240 @@ const measured = u({
     },
   },
 });
+
+// A Project opens on its Console; the board is one press further, in the sidebar.
+const openKanban = async (root: HTMLElement) => {
+  await until(
+    () => root.querySelector('[data-kind="project-nav-kanban"]') !== null,
+    "the sidebar's Kanban entry",
+  );
+  root.querySelector<HTMLButtonElement>('[data-kind="project-nav-kanban"]')?.click();
+  await until(() => root.querySelector('[data-kind="loop-board"]') !== null, "loop board");
+};
+
+const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+const epic = (identifier: string, title: string) => ({ identifier, title });
+const epicPanel = epic("CYC-63", "桌面端内置浏览器");
+const epicLoop = epic("CYC-470", "Loop 看板与控制台");
+const epicLong = epic("CYC-360", "长会话的性能与可读性");
+const epicDone = epic("CYC-300", "桌面端设置页");
+const backlogTicket = (
+  n: number,
+  title: string,
+  priority: string,
+  extra: Partial<LoopTicket> = {},
+): LoopTicket => ({
+  identifier: `CYC-${n}`,
+  title,
+  priority,
+  column: "Backlog",
+  actions: ["to_todo"],
+  chat: "new",
+  statusSince: ago(60 * 26 * (1 + (n % 5))),
+  ...extra,
+});
+/** A board with three Epics at different stages, one finished Epic, and tickets with no parent. */
+const loopBoardColumns: LoopBoardColumn[] = [
+  {
+    id: 1,
+    name: "Backlog",
+    stateType: "backlog",
+    more: false,
+    role: null,
+    tickets: [
+      backlogTicket(63, epicPanel.title, "medium", { type: "Epic" }),
+      backlogTicket(470, epicLoop.title, "high", { type: "Epic" }),
+      backlogTicket(360, epicLong.title, "medium", { type: "Epic" }),
+      backlogTicket(99, "右侧面板新增内置浏览器，支持地址栏和前进后退，并与用户登录态隔离", "low", {
+        parent: epicPanel,
+        pending: { reason: "已补充地址栏、导航与登录态隔离的验收标准。" },
+        actions: ["approve", "return"],
+      }),
+      backlogTicket(100, "内置浏览器支持 browser use，由 agent 操作页面", "low", {
+        parent: epicPanel,
+        eligibility: { ok: false, codes: [], summary: "缺少验收标准" },
+      }),
+      backlogTicket(101, "内置浏览器的下载与文件选择", "low", { parent: epicPanel }),
+      backlogTicket(471, "看板按 Epic 分泳道，列是通高的色带", "high", {
+        parent: epicLoop,
+        eligibility: { ok: true, codes: [], summary: null },
+      }),
+      backlogTicket(472, "控制台左侧列表、右侧工单详情", "high", {
+        parent: epicLoop,
+        eligibility: { ok: true, codes: [], summary: null },
+      }),
+      backlogTicket(473, "时间轴展开的步骤默认只占一行", "medium", { parent: epicLoop }),
+      backlogTicket(465, "支持工具输出、终端输出和大 diff 折叠与按需展开", "urgent", {
+        parent: epicLong,
+      }),
+      backlogTicket(464, "支持长会话消息列表只渲染可视区域附近的消息", "urgent", {
+        parent: epicLong,
+      }),
+      backlogTicket(374, "长会话的搜索结果可以跳到对应消息", "medium", { parent: epicLong }),
+      backlogTicket(358, "输入框里 @ 选中的内容可以整块插入、整块删除", "high"),
+      backlogTicket(370, "模型选择器对自定义服务商模型的协议边界给出提示", "medium"),
+      backlogTicket(366, "调研并整理桌面端通知", "low"),
+    ],
+  },
+  {
+    id: 2,
+    name: "Todo",
+    stateType: "unstarted",
+    more: false,
+    role: null,
+    tickets: [
+      {
+        identifier: "CYC-373",
+        title: "长会话上下文过大或反复压缩时给出提示",
+        priority: "high",
+        column: "Todo",
+        parent: epicLong,
+        actions: ["to_backlog"],
+        chat: "new",
+        statusSince: ago(120),
+        eligibility: { ok: true, codes: [], summary: null },
+      },
+      {
+        identifier: "CYC-412",
+        title: "看板的列头在滚动时保持可见",
+        priority: "medium",
+        column: "Todo",
+        parent: epicLoop,
+        actions: ["to_backlog"],
+        chat: "new",
+        statusSince: ago(40),
+        eligibility: { ok: true, codes: [], summary: null },
+      },
+      {
+        identifier: "CYC-365",
+        title: "确定项目级 plugin 在界面里的入口",
+        priority: "low",
+        column: "Todo",
+        actions: ["to_backlog"],
+        chat: "new",
+        statusSince: ago(60 * 30),
+        eligibility: { ok: false, codes: [], summary: "等 CYC-360 完成" },
+      },
+    ],
+  },
+  {
+    id: 3,
+    name: "In Progress",
+    stateType: "started",
+    more: false,
+    role: "progress",
+    tickets: [
+      {
+        identifier: "CYC-558",
+        title: "Loop 的 Kanban 卡片显示在列时长和能不能交给 Loop，并能直接对单张工单做全部操作",
+        priority: "high",
+        column: "In Progress",
+        parent: epicLoop,
+        phase: { name: "qa", since: ago(4) },
+        graph: {
+          source: "auto_plan",
+          total: 5,
+          passed: 3,
+          failed: 0,
+          blocked: 0,
+          running: 1,
+          currentNodeId: "n4",
+          currentNodeTitle: "修复独立 QA 审查问题",
+        },
+        chat: "watch",
+        statusSince: ago(31),
+      },
+    ],
+  },
+  {
+    id: 4,
+    name: "In Review",
+    stateType: "started",
+    more: false,
+    role: "review",
+    tickets: [],
+  },
+  {
+    id: 5,
+    name: "Blocked",
+    stateType: "started",
+    more: false,
+    role: "blocked",
+    tickets: [],
+  },
+  {
+    id: 6,
+    name: "Done",
+    stateType: "completed",
+    more: true,
+    role: null,
+    tickets: [
+      {
+        identifier: "CYC-300",
+        title: epicDone.title,
+        priority: "medium",
+        column: "Done",
+        type: "Epic",
+        statusSince: ago(37),
+      },
+      {
+        identifier: "CYC-557",
+        title: "Loop 的看板接口给卡片带上能做的操作",
+        priority: "medium",
+        column: "Done",
+        parent: epicLoop,
+        statusSince: ago(74),
+      },
+      {
+        identifier: "CYC-555",
+        title: "Loop 的 Kanban 改成和 Loop 的交接台",
+        priority: "medium",
+        column: "Done",
+        parent: epicLoop,
+        statusSince: ago(111),
+      },
+      {
+        identifier: "CYC-556",
+        title: "项目的控制台页",
+        priority: "high",
+        column: "Done",
+        parent: epicLoop,
+        statusSince: ago(148),
+      },
+      {
+        identifier: "CYC-362",
+        title: "长会话滚动时保持锚点",
+        priority: "medium",
+        column: "Done",
+        parent: epicLong,
+        statusSince: ago(185),
+      },
+      {
+        identifier: "CYC-301",
+        title: "设置页的分区导航",
+        priority: "medium",
+        column: "Done",
+        parent: epicDone,
+        statusSince: ago(222),
+      },
+      {
+        identifier: "CYC-302",
+        title: "设置页的账号与登录",
+        priority: "medium",
+        column: "Done",
+        parent: epicDone,
+        statusSince: ago(259),
+      },
+      {
+        identifier: "CYC-451",
+        title: "Loop 页面：在 Backlog 里批量批准或退回待批准的工单",
+        priority: "medium",
+        column: "Done",
+        statusSince: ago(296),
+      },
+    ],
+  },
+];
 
 export const scenarios: Record<string, Scenario> = {
   empty: { title: "Connected, no sessions", sessions: [] },
@@ -3361,7 +3599,9 @@ export const scenarios: Record<string, Scenario> = {
     },
   },
   "loop-board": {
-    title: "Loop full-width Kanban board with awaiting-approval card badges and live stages",
+    title:
+      "Loop Kanban: Epic lanes across the state columns, Backlog as rows, a folded lane and folded columns",
+    sessions: [session("s1", { title: "Plan the next sprint", cwd: "/work" })],
     loop: {
       projects: {
         kind: "ok",
@@ -3377,130 +3617,7 @@ export const scenarios: Record<string, Scenario> = {
         CYC: {
           kind: "ok",
           stale: false,
-          columns: [
-            {
-              id: 1,
-              name: "Backlog",
-              stateType: "backlog",
-              more: false,
-              tickets: [
-                {
-                  identifier: "CYC-465",
-                  title: "支持工具输出、终端输出和大 diff 折叠与按需展开",
-                  priority: "urgent",
-                  column: "Backlog",
-                  pending: { reason: "已补充长输出阈值与折叠交互验收标准。" },
-                },
-                {
-                  identifier: "CYC-464",
-                  title: "支持长会话消息列表只渲染可视区域附近的消息",
-                  priority: "urgent",
-                  column: "Backlog",
-                  pending: { reason: "明确了锚点保持与回到底部边界。" },
-                },
-                {
-                  identifier: "CYC-358",
-                  title: "输入框里 @ 选中的内容可以整块插入、整块删除",
-                  priority: "high",
-                  column: "Backlog",
-                  pending: { reason: "包含中文输入法与撤销栈覆盖。" },
-                },
-                {
-                  identifier: "CYC-370",
-                  title: "模型选择器对自定义服务商模型的协议边界给出提示",
-                  priority: "medium",
-                  column: "Backlog",
-                },
-              ],
-            },
-            {
-              id: 2,
-              name: "Todo",
-              stateType: "unstarted",
-              more: false,
-              tickets: [
-                {
-                  identifier: "CYC-499",
-                  title: "人把工单移出 Todo 或 In Progress 后，Loop 仍继续开发",
-                  priority: "high",
-                  column: "Todo",
-                },
-                {
-                  identifier: "CYC-498",
-                  title: "Loop 崩溃恢复后回到评审阶段时，不再向 GitHub 确认 CI",
-                  priority: "low",
-                  column: "Todo",
-                },
-                {
-                  identifier: "CYC-497",
-                  title: "Loop 对账在 tracker 断网时退避等待，卡住的写入可以重试",
-                  priority: "medium",
-                  column: "Todo",
-                },
-              ],
-            },
-            {
-              id: 3,
-              name: "In Progress",
-              stateType: "started",
-              more: false,
-              tickets: [
-                {
-                  identifier: "CYC-495",
-                  title: "Loop 对账会把人手动移走的工单写回 Blocked 或 In Progress",
-                  priority: "high",
-                  column: "In Progress",
-                },
-                {
-                  identifier: "CYC-483",
-                  title: "Loop 页面只通过 Loop API 读写，桌面端不再保存 itsaplan key",
-                  priority: "medium",
-                  column: "In Progress",
-                },
-                {
-                  identifier: "CYC-494",
-                  title: "Loop 的 Dev 会话需要人决定时立刻转 Blocked 并写明问题",
-                  priority: "high",
-                  column: "In Progress",
-                },
-              ],
-            },
-            {
-              id: 4,
-              name: "In Review",
-              stateType: "started",
-              more: false,
-              tickets: [
-                {
-                  identifier: "CYC-469",
-                  title: "桌面端支持 UI 热更新：只改界面时不发版、不更新应用也能生效",
-                  priority: "high",
-                  column: "In Review",
-                },
-              ],
-            },
-            {
-              id: 5,
-              name: "Blocked",
-              stateType: "started",
-              more: false,
-              tickets: [],
-            },
-            {
-              id: 6,
-              name: "Done",
-              stateType: "completed",
-              more: true,
-              tickets: [
-                {
-                  identifier: "CYC-451",
-                  title: "Loop 页面：在 Backlog 里批量批准或退回待批准的工单",
-                  priority: "medium",
-                  column: "Done",
-                },
-              ],
-            },
-          ],
+          columns: loopBoardColumns,
         },
       },
     },
@@ -3511,12 +3628,88 @@ export const scenarios: Record<string, Scenario> = {
         "loop overview",
       );
       root.querySelector<HTMLButtonElement>('[data-slot="loop-project-open"]')?.click();
-      await until(() => root.querySelector('[data-kind="loop-board"]') !== null, "loop board");
+      await openKanban(root);
       await frames(4);
+    },
+  },
+  "loop-console": {
+    title:
+      "Loop Console: what needs you, what is running, what is next and what finished today, with the picked ticket docked",
+    sessions: [session("s1", { title: "Plan the next sprint", cwd: "/work" })],
+    loop: {
+      projects: {
+        kind: "ok",
+        projects: [
+          {
+            name: "Cycle",
+            projectKey: "CYC",
+            repo: { displayName: "OhMyJames/cycle", forge: "github" },
+          },
+        ],
+      },
+      boards: { CYC: { kind: "ok", stale: false, columns: loopBoardColumns } },
+      runs: { kind: "ok", running: { CYC: ["CYC-558"] } },
+      notices: {
+        CYC: {
+          kind: "ok",
+          notices: [
+            {
+              id: "n1",
+              kind: "review",
+              identifier: "CYC-412",
+              text: "评审升级给你：改动碰到了 Loop 的写入权限边界",
+              session: null,
+            },
+            {
+              id: "n2",
+              kind: "operator",
+              identifier: null,
+              text: "Todo 只剩 3 张，按现在的速度今晚会做完，可以从 Backlog 再排几张",
+              session: null,
+            },
+          ],
+        },
+      },
+      tickets: {
+        "CYC-99": {
+          kind: "ok",
+          ticket: {
+            identifier: "CYC-99",
+            title: "右侧面板新增内置浏览器，支持地址栏和前进后退，并与用户登录态隔离",
+            priority: "low",
+            column: "Backlog",
+            parent: epicPanel,
+            pending: { reason: "已补充地址栏、导航与登录态隔离的验收标准。" },
+            actions: ["approve", "return"],
+            chat: "new",
+            body: "右侧面板里加一个内置浏览器，agent 改完页面后可以直接在应用里看效果。\n\n- 地址栏、前进、后退、刷新\n- 与用户自己的浏览器登录态隔离",
+            acceptance: ["能打开本地开发服务器的页面", "关闭面板后页面不再占用资源"],
+            links: [],
+          },
+        },
+      },
+    },
+    after: async (root) => {
+      root.querySelector<HTMLButtonElement>('[data-page-open="loop"]')?.click();
+      await until(
+        () => root.querySelector('[data-slot="loop-project-open"]') !== null,
+        "loop overview",
+      );
+      root.querySelector<HTMLButtonElement>('[data-slot="loop-project-open"]')?.click();
+      await until(() => root.querySelector('[data-notice="pending"]') !== null, "the Console");
+      root
+        .querySelector<HTMLButtonElement>('[data-notice="pending"] [data-slot="loop-notice-open"]')
+        ?.click();
+      await until(
+        () => root.querySelector('[data-slot="loop-detail-markdown"]') !== null,
+        "the docked ticket",
+      );
+      await frames(14);
     },
   },
   "loop-drawer": {
     title: "Loop Kanban board with right-side ticket drawer and Markdown description",
+    sessions: [session("s1", { title: "Plan the next sprint", cwd: "/work" })],
     loop: {
       projects: {
         kind: "ok",
@@ -3609,6 +3802,7 @@ export const scenarios: Record<string, Scenario> = {
         "loop overview",
       );
       root.querySelector<HTMLButtonElement>('[data-slot="loop-project-open"]')?.click();
+      await openKanban(root);
       await until(
         () => root.querySelector('[data-slot="loop-ticket-title"]') !== null,
         "ticket card",

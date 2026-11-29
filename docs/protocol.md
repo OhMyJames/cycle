@@ -328,6 +328,20 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 - **`session/new` 的 `_meta["cycle/origin"]`**:可选,目前取值 `{ "kind": "loop", "project"?: string, "run"?: string, "role"?: "dev" | "qa" | "review" | "research" | "research_qa" | "triage" | "shape" | "shape_qa" | "graph_planner" | "operator" }`。由 `SessionOriginSchema` 校验;不合法时返回 `-32602`。只放固定结构词与编号,绝不放本地路径、仓库地址或自由正文。人发起的会话不带此字段。
 - **持久化与 `session/list` 行**:daemon 将其保存在会话索引中,在 `session/list` 行的 `_meta["cycle/origin"]` 原样透出。旧索引条目没有该字段时缺省(按人工会话处理),向后兼容;不支持的旧客户端按未识别 `_meta` 忽略。
 
+### 会话插件(2026-11-28)
+
+Loop 的角色要用的 skill(工单怎么整理、调研报告怎么写)只加载进这个角色的会话，不装成全局插件，不出现在人自己的会话里，也不影响项目自己的 skill 和人自己的 skill:都是**追加**,不过滤。理由和被否掉的做法见[决定笔记](../.agents/notes/2026-11-28-loop-skills-are-session-plugins.md)。
+
+- **能力**:`initialize` 能力里的 `sessionPlugins: true`,只在 daemon 确实带着会话插件时出现。没有它的 daemon,客户端不发这个字段。
+- **`session/new` 的 `_meta["cycle/plugins"]`**:可选，插件**名字**的列表(1 到 8 个，不重复，每个 `^[a-z][a-z0-9-]{0,63}$`,由 `SessionPluginsSchema` 校验)。只能是 daemon 随应用带的会话插件(`packages/clawdot-plugins/session-plugins`,一个单独的 marketplace `cycle-session`);**绝不传路径**。以下情况一律 `-32602`,会话不建:列表不合法;名字不认识(`data.reason: "unknown_plugin"`、`data.name`);这个 agent 不能加载会话插件(`data.reason: "unsupported"`,`AgentDefinition.sessionPlugins`)。需要先安装的 agent(Codex)装不好时同样不建会话;每次启动 agent(包括恢复)前也会再确认一次，装不好就不启动。宁可失败，也不让会话少了它要的 skill 就开工。
+- **持久化**:名字存在会话索引里，不进日志，不在 `session/list` 行里。agent 每次启动(新建、daemon 重启后恢复)都按名字重新查找，所以 Cycle 更新后用的是新版正文;查不到就启动失败。
+- **daemon → agent**:`session/new` 和 `session/resume` 的 `_meta["cycle/plugins"]` 是 `SessionPluginLoad[]`,即 `{ name, dir, marketplace }`,`dir` 是本机的插件目录(Claude 的布局)。各家的加载方式(2026-11-28 实测):
+  - **Claude**:SDK 的 `plugins: [{ type: "local", path: dir, skipMcpDiscovery: true }]`,只对这个会话。**不用** SDK 的 `skills` 选项：那是白名单，会把项目和人的 skill 藏起来。
+  - **Codex**(0.171.0):daemon 从 `cycle-session` marketplace 把它们装好并一直保持关闭(`CodexPlugins.ensureSession`,每次 `plugin add` 后都写回关闭);线程的 `thread/start`、`thread/resume` 的 `config` 里每个插件一个带点的键 `plugins.<name>@cycle-session.enabled = true`,只在这个线程打开。不用整张 `plugins` 表：那会替换人自己的插件设置。指向 skill 文件的 `skill` 输入项不行:Codex 会把 skill 根目录以外的路径静默丢掉。
+  - **agy**(1.5.19):没有按会话的插件选项，但它会在会话的每个 `additionalDirectories` 下的 `.agents/skills/` 里找 skill;`--process-per-session` 下只对那个会话生效。适配器把 skill **拷贝**到 agy 的 HOME 下的 `cycle-session-skills/<pid>-<n>/.agents/skills/<skill>/`,加到这个会话的 `additionalDirectories` 末尾;适配器正常退出时删除，被信号结束的由下一个适配器启动时删掉(按 pid 判断进程已不在)。用拷贝，是因为给会话的目录它可以写。agy 的 skill 名字不带插件名，两个插件有同名 skill 时拒绝。
+- **Loop 的权限**:角色只能用自己插件里的 skill。Claude 的 `Skill` 工具(`kind: "other"`,输入只有 `skill`、`args`)加载 `<plugin>:<skill>` 时放行;Codex 和 agy 是把 skill 当文件读，Loop 放行读这些位置:Codex 插件缓存里 `plugins/cache/cycle-session/<plugin>/<版本>/skills/` 下的文件，以及 agy 拷贝目录 `cycle-session-skills/*/.agents/skills/` 下的文件。其余照旧。
+- **对人隐藏**:`cycle-session` 这个来源和它的插件不出现在 `_cycle/plugins/list`、`available` 里;对它们的 `install`、`uninstall`、`update`、`set_enabled` 和来源操作都按"没有这个插件"拒绝。
+
 ## 7. 附着、历史补发与重连
 
 这是 ACP 没有定义、由 L1 补上的部分。
