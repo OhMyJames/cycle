@@ -356,4 +356,32 @@ export class CodexPlugins {
       }
     }
   }
+
+  /**
+   * The session plugins: installed from their own marketplace, newer when Cycle is, and always off, so no session loads
+   * them unless its thread turns one on (`plugins.<id>.enabled` in `thread/start`'s config, docs/protocol.md §6
+   * "会话插件"). Off is written after every install: `plugin add` turns a plugin on.
+   */
+  async ensureSession(bundle: CodexBuiltinBundle): Promise<void> {
+    const sources = await this.#sources();
+    const have = sources.find((source) => source.id === bundle.marketplace);
+    const same = have !== undefined && samePath(have.location, bundle.root);
+    if (have !== undefined && !same) await this.removeSource(have.id);
+    if (!same) await this.#exec(["marketplace", "add", bundle.root], WRITE_TIMEOUT_MS);
+    const installed = await this.installed();
+    for (const plugin of bundle.plugins) {
+      const id = `${plugin.name}@${bundle.marketplace}`;
+      const found = installed.find((p) => p.id === id);
+      if (found === undefined || found.version !== plugin.version) await this.install(id);
+      if (found === undefined || found.version !== plugin.version || found.enabled !== false)
+        await this.setEnabled(id, false);
+    }
+    const now = await this.installed();
+    for (const plugin of bundle.plugins) {
+      const id = `${plugin.name}@${bundle.marketplace}`;
+      const found = now.find((p) => p.id === id);
+      if (found === undefined || found.version !== plugin.version || found.enabled !== false)
+        throw new CodexPluginError("failed", `The session plugin ${id} is not installed and off`);
+    }
+  }
 }

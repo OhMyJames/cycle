@@ -213,3 +213,42 @@ test("changes under cloud/loop/src/supervisor/ post a Notice and never switch th
     store.notices().some((n) => n.kind === "supervisor" && n.text.includes("守护者有新版本")),
   ).toBe(true);
 });
+
+test("pruneSupervisorNotices clears restart Notices the running supervisor already contains (CYC-565)", async () => {
+  const { upstream, runtimeDir, store, v1, commitFile } = await setupRepos();
+  const updater = new LoopUpdater({
+    runtimeDir,
+    repoUrl: upstream,
+    projects: [{ projectKey: "CYC", store }],
+    exec: runCommand,
+    env: process.env,
+    installDeps: async () => ({ ok: true }),
+    selfCheck: async () => ({ ok: true }),
+    drainStop: async () => ({ drained: true }),
+    startWorkLoop: () => {},
+    stopWorkLoop: () => {},
+    awaitHeartbeat: async () => true,
+  });
+  await updater.ensureInitialized();
+  const v2 = await commitFile("cloud/loop/src/supervisor/main.ts", "// sup v2\n", "sup 2");
+  const v3 = await commitFile("cloud/loop/src/supervisor/main.ts", "// sup v3\n", "sup 3");
+  await updater.checkOnce(); // fetches v3 into repo.git
+  const dedupe = (sha: string) => `supervisor:new-version:CYC:${sha}`;
+  store.notice("CYC", "supervisor", "old", dedupe(v2));
+  store.notice("CYC", "supervisor", "other", "supervisor:rollback:CYC:x");
+  store.notice("CYC", "other", "same prefix, other kind", dedupe(v1));
+
+  // Running v2: v2 notice is covered; v3 notice (newer) is not.
+  expect(await updater.pruneSupervisorNotices(v2)).toBe(1);
+  const left = () => store.notices().map((n) => n.dedupe);
+  expect(left()).not.toContain(dedupe(v2));
+  expect(left()).toContain(dedupe(v3));
+  expect(left()).toContain("supervisor:rollback:CYC:x");
+  expect(left()).toContain(dedupe(v1));
+
+  // Running v3 (contains v2 and v3): v3 notice goes; other kinds stay.
+  expect(await updater.pruneSupervisorNotices(v3)).toBe(1);
+  expect(left()).not.toContain(dedupe(v3));
+  expect(left()).toContain("supervisor:rollback:CYC:x");
+  expect(left()).toContain(dedupe(v1));
+});

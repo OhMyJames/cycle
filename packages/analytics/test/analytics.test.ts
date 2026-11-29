@@ -345,6 +345,9 @@ describe("the dictionary", () => {
       EVENTS.loop_console_shown.safeParse({ needs_you: "2", pending: 1, operator: 0, running: 3 })
         .success,
     ).toBe(false);
+    expect(isUiEvent("loop_console_filtered")).toBe(true);
+    expect(EVENTS.loop_console_filtered.safeParse({ filter: "needs" }).success).toBe(true);
+    expect(EVENTS.loop_console_filtered.safeParse({ filter: "CYC-1" }).success).toBe(false);
     expect(isUiEvent("loop_project_view_opened")).toBe(true);
     expect(
       EVENTS.loop_project_view_opened.safeParse({ view: "kanban", from: "sidebar" }).success,

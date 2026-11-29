@@ -1,0 +1,18 @@
+{
+  "name": "cycle-session",
+  "owner": {
+    "name": "Clawdot"
+  },
+  "plugins": [
+    {
+      "name": "cycle-research",
+      "source": "./plugins/cycle-research",
+      "description": "How a research report is written and checked"
+    },
+    {
+      "name": "cycle-shape",
+      "source": "./plugins/cycle-shape",
+      "description": "How a work item is shaped and checked"
+    }
+  ]
+}

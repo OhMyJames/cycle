@@ -10,7 +10,13 @@ import {
   type ResumeSessionRequest,
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/experimental/v2";
-import { describePromptProblem, META, normalizePrompt } from "@cycle/protocol";
+import {
+  describePromptProblem,
+  META,
+  normalizePrompt,
+  type SessionPluginLoad,
+  sessionPluginLoadsOf,
+} from "@cycle/protocol";
 import { approval } from "./approval.ts";
 import {
   elicitationAnswer,
@@ -749,6 +755,15 @@ export function createAdapter(config: AdapterConfig) {
         throw new RequestError(-32602, "Unsupported MCP transport");
       }),
     );
+    let sessionPlugins: SessionPluginLoad[];
+    try {
+      sessionPlugins = sessionPluginLoadsOf(params._meta);
+    } catch (error) {
+      throw new RequestError(-32602, error instanceof Error ? error.message : String(error));
+    }
+    // A name or marketplace with a dot would be a path of its own in Codex's config.
+    if (sessionPlugins.some((plugin) => /\./.test(`${plugin.name}${plugin.marketplace}`)))
+      throw new RequestError(-32602, "A session plugin's name cannot hold a dot");
     trusted =
       typeof params._meta?.["cycle/trusted"] === "boolean"
         ? params._meta["cycle/trusted"]
@@ -768,6 +783,14 @@ export function createAdapter(config: AdapterConfig) {
       ...(trusted !== undefined
         ? { projects: { [params.cwd]: { trust_level: trusted ? "trusted" : "untrusted" } } }
         : {}),
+      // The session plugins, on for this thread only: the daemon keeps them installed and off (CodexPlugins.ensureSession).
+      // One dotted key each, like the variables above: a `plugins` table would replace the person's own for this thread.
+      ...Object.fromEntries(
+        sessionPlugins.map((plugin) => [
+          `plugins.${plugin.name}@${plugin.marketplace}.enabled`,
+          true,
+        ]),
+      ),
     };
     // A session is on Codex's own models or on the owner's, by the model it begins with (a thread stays with the model
     // provider it began on, and Codex refuses a turn of another).

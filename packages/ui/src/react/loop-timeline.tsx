@@ -456,7 +456,7 @@ function RunTimelineCard({
             ) : null}
             {entry.round > 1 ? (
               <span data-slot="loop-timeline-pill">
-                {t("loop.run.round", { round: entry.round })}
+                {t("loop.run.round", { count: entry.round })}
               </span>
             ) : null}
             {totalDur !== null ? <span data-slot="loop-timeline-dur">{totalDur}</span> : null}

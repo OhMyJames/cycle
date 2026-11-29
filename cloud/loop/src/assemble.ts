@@ -239,6 +239,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       void answered(sessionId);
     },
     file.projectKey,
+    (role) => config.roles[role].plugins,
   );
   // CYC-478: verify shared repo `.git/config` is clean at startup, initialize `<stateDir>/delivery.git`, and redact
   // any credential-shaped text leaving via GitHub or tracker comments.
@@ -324,6 +325,8 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     env: process.env,
     stopped: o.stopped,
     tuning,
+    // The operator owns planning, except where it does not tick: `--once` and `--dry-run` keep the plan intake.
+    planInIntake: once || dryRun,
   });
   const close = async () => {
     await release();
@@ -373,9 +376,10 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     now: clock.now,
     log: plog,
     stopped: o.stopped,
+    planning: { step: () => pipeline.planStep() },
   });
   const stepped: ProjectUnit["pipeline"] = {
-    step: async () => (!once && (await operator.tick()) ? { status: "operator" } : pipeline.step()),
+    step: async () => (!once ? await operator.tickStep() : null) ?? pipeline.step(),
     watch: () => pipeline.watch(),
     get intervalSeconds() {
       return pipeline.intervalSeconds;

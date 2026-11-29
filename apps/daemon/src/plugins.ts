@@ -5,9 +5,10 @@ import {
   type PluginFailureReason,
   PluginFailureReasonSchema,
   type PluginSource,
+  type SessionPluginLoad,
 } from "@cycle/protocol";
 import type { ConnectorService, PluginServerSpec } from "./connectors/service.ts";
-import { RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
+import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
 
 /**
  * Plugins (docs/protocol.md §15, note 2026-11-23-plugins-are-the-agents-their-mcp-is-cycles). They are each agent's
@@ -69,6 +70,12 @@ export interface PluginProvider {
    * what is there already is not asked again. Absent: the agent has none.
    */
   ensureBuiltin?(bundle: BuiltinBundle): Promise<void>;
+  /**
+   * For an agent that loads a plugin only once it is installed (Codex): makes the session plugins installed and newer
+   * when Cycle is, and turned off, so the person's own sessions never load them; a session that asks for one turns it on
+   * for itself. Throws when it could not. Absent: the agent loads a session plugin from its folder.
+   */
+  ensureSession?(bundle: BuiltinBundle): Promise<void>;
 }
 
 /** How long an agent's answer is believed before it is asked again. Every change made here asks again at once. */
@@ -97,6 +104,7 @@ export class PluginService {
   readonly #warn: ((agentId: string, error: unknown) => void) | undefined;
   /** Each agent's last making-it-so that worked or is under way. */
   readonly #builtins = new Map<string, Promise<void>>();
+  readonly #session: BuiltinBundle | undefined;
   readonly #views = new Map<string, { at: number; view: Promise<View> }>();
   /** When each agent's connectors were last made what is installed, apart from a view being read. */
   readonly #syncedAt = new Map<string, number>();
@@ -110,10 +118,13 @@ export class PluginService {
     now?: () => number;
     /** What ships with Cycle, installed for every agent that can without being asked. */
     builtin?: BuiltinBundle;
+    /** The session plugins: loaded only into a session that names them, never shown or changed as the person's. */
+    session?: BuiltinBundle;
     /** Told when making it so failed: it is tried again before the agent next starts. */
     warn?: (agentId: string, error: unknown) => void;
   }) {
     this.#builtin = options.builtin;
+    this.#session = options.session;
     this.#warn = options.warn;
     this.#providers = options.providers;
     this.#connectors = options.connectors;
@@ -216,6 +227,67 @@ export class PluginService {
   }
 
   /**
+   * The session plugins a session asked for, as an agent is told of them (docs/protocol.md §6 "会话插件"). Throws, naming
+   * it, when one is not shipped here: a session never starts without what it asked for.
+   */
+  sessionPlugins(names: readonly string[]): SessionPluginLoad[] {
+    const bundle = this.#session;
+    return names.map((name) => {
+      const plugin = bundle?.plugins.find((p) => p.name === name);
+      if (bundle === undefined || plugin === undefined)
+        throw new RpcError(INVALID_PARAMS, `This daemon has no session plugin named ${name}`, {
+          reason: "unknown_plugin",
+          name,
+        });
+      return { name, dir: plugin.dir, marketplace: bundle.marketplace };
+    });
+  }
+
+  /** Whether this daemon ships any session plugins (the `sessionPlugins` capability). */
+  hasSessionPlugins(): boolean {
+    return (this.#session?.plugins.length ?? 0) > 0;
+  }
+
+  /**
+   * Before each start of a session that loads session plugins, for an agent that needs them installed: they are made
+   * installed, of this Cycle's version and off, each time (something outside Cycle may have changed them since); a
+   * failure is the session's (it throws). One change at a time with the agent's others; the person is not told, as
+   * nothing they see changes.
+   */
+  prepareSession(agentId: string): Promise<void> {
+    const bundle = this.#session;
+    const provider = this.#providers.get(agentId);
+    const ensure = provider?.ensureSession?.bind(provider);
+    if (bundle === undefined || ensure === undefined) return Promise.resolve();
+    const previous = this.#queues.get(agentId) ?? Promise.resolve();
+    const run = previous
+      .then(() => ensure(bundle))
+      .catch((error: unknown) => {
+        throw failure(error);
+      });
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#queues.set(agentId, settled);
+    void settled.then(() => {
+      if (this.#queues.get(agentId) === settled) this.#queues.delete(agentId);
+    });
+    return run;
+  }
+
+  /** A source or plugin of the session plugins: not the person's to see or change. */
+  #hidden(id: string): boolean {
+    const marketplace = this.#session?.marketplace;
+    return marketplace !== undefined && (id === marketplace || id.endsWith(`@${marketplace}`));
+  }
+
+  #refuseHidden(id: string | undefined): void {
+    if (id !== undefined && this.#hidden(id))
+      throw new RpcError(RESOURCE_NOT_FOUND, "No such plugin", { id });
+  }
+
+  /**
    * The shipped plugin this is, if it is one: by its id (`name@marketplace` in an agent with marketplaces, the name in
    * one without), so a plugin of the same name from another source is not taken for it.
    */
@@ -233,6 +305,14 @@ export class PluginService {
     } catch (error) {
       throw failure(error);
     }
+    // The session plugins are the loop's, loaded by the sessions that ask: the person neither sees nor changes them.
+    const shown = (plugin: ProviderPlugin) =>
+      !this.#hidden(plugin.id) && !this.#hidden(plugin.sourceId);
+    snapshot = {
+      sources: snapshot.sources.filter((source) => !this.#hidden(source.id)),
+      installed: snapshot.installed.filter(shown),
+      available: snapshot.available.filter(shown),
+    };
     const made = await this.#sync(agentId, snapshot.installed);
     const view = (plugin: ProviderPlugin): Plugin => {
       const { servers, ...rest } = plugin;
@@ -346,11 +426,13 @@ export class PluginService {
   }
 
   async install(agentId: string, id: string): Promise<Plugin> {
+    this.#refuseHidden(id);
     await this.#change(agentId, (provider) => provider.install(id));
     return this.#installed(agentId, id);
   }
 
   async uninstall(agentId: string, id: string): Promise<void> {
+    this.#refuseHidden(id);
     // Refused only for what is known to ship with Cycle: anything else goes to the agent, as it always did.
     const known = (await this.#view(agentId).catch(() => undefined))?.installed.find(
       (plugin) => plugin.id === id,
@@ -367,11 +449,13 @@ export class PluginService {
   }
 
   async update(agentId: string, id: string): Promise<{ plugin: Plugin; updated: boolean }> {
+    this.#refuseHidden(id);
     const { updated } = await this.#change(agentId, (provider) => provider.update(id));
     return { plugin: await this.#installed(agentId, id), updated };
   }
 
   async setEnabled(agentId: string, id: string, enabled: boolean): Promise<Plugin> {
+    this.#refuseHidden(id);
     await this.#change(agentId, (provider) => provider.setEnabled(id, enabled));
     return this.#installed(agentId, id);
   }
@@ -384,12 +468,14 @@ export class PluginService {
   }
 
   async removeSource(agentId: string, id: string): Promise<void> {
+    this.#refuseHidden(id);
     await this.#change(agentId, (provider) => provider.removeSource(id));
     // It may have been the one the built-in plugins come from: they are made so again as the agent next starts.
     this.#builtins.delete(agentId);
   }
 
   async refreshSource(agentId: string, id?: string): Promise<void> {
+    this.#refuseHidden(id);
     await this.#change(agentId, (provider) => provider.refreshSource(id));
   }
 }

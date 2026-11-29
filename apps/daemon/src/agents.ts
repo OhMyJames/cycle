@@ -51,6 +51,11 @@ export type AgentDefinition = {
    * with their own `LaunchContext`, CYC-314). None when absent.
    */
   standby?: boolean;
+  /**
+   * It loads the session plugins it is told of in `_meta["cycle/plugins"]` of `session/new` and `session/resume`, into
+   * that session only (docs/protocol.md §6 "会话插件"). A session that asks for them is refused by an agent without it.
+   */
+  sessionPlugins?: boolean;
   /** Its plugins, when it has them (docs/protocol.md §15). */
   plugins?: PluginProvider;
   /** Read-only status, diagnostics, auth, and runtime settings provider (docs/protocol.md §16). */

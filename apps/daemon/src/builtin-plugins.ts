@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { MARKETPLACE_DIR } from "clawdot-plugins";
+import { MARKETPLACE_DIR, SESSION_MARKETPLACE } from "clawdot-plugins";
 import type { BuiltinBundle } from "./plugins.ts";
 import { compiled } from "./self.ts";
 
@@ -51,7 +51,10 @@ const iconOf = (dir: string): string | undefined => {
  * The plugins that ship with Cycle (packages/clawdot-plugins), read from disk: each directory under `plugins/` that has
  * a manifest with a version. Absent when there are none (a build without them is not an error).
  */
-export const builtinPlugins = (root = builtinPluginsRoot()): BuiltinBundle | undefined => {
+export const builtinPlugins = (
+  root = builtinPluginsRoot(),
+  marketplace = "clawdot",
+): BuiltinBundle | undefined => {
   const plugins: BuiltinBundle["plugins"] = [];
   const base = join(root, "plugins");
   if (!existsSync(base)) return undefined;
@@ -66,5 +69,12 @@ export const builtinPlugins = (root = builtinPluginsRoot()): BuiltinBundle | und
   }
   if (plugins.length === 0) return undefined;
   plugins.sort((a, b) => a.name.localeCompare(b.name));
-  return { root, marketplace: "clawdot", plugins };
+  return { root, marketplace, plugins };
 };
+
+/**
+ * The session plugins (packages/clawdot-plugins/session-plugins): a marketplace of its own, beside the built-in one, so
+ * nothing installs them for the person's sessions. Absent when there are none.
+ */
+export const sessionPlugins = (root = builtinPluginsRoot()): BuiltinBundle | undefined =>
+  builtinPlugins(join(root, "session-plugins"), SESSION_MARKETPLACE);

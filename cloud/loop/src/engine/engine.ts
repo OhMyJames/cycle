@@ -5,9 +5,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type Tuning, tuningToConfig } from "../config-file.ts";
 import { CriteriaBook } from "../criteria.ts";
-import type { PlanFlow } from "../flows/plan.ts";
 import type { PrFlow } from "../flows/pr/index.ts";
 import { isNetworkError } from "../network.ts";
+import type { PlanFlow } from "../operator/plan/index.ts";
 import type { At } from "../ports/forge.ts";
 import { applyPatch, type RunRecord } from "../store.ts";
 import type { Config, ExecResult, Issue, LoopPhase, SessionRole, TurnResult } from "../types.ts";
@@ -30,6 +30,7 @@ import {
   saveWith,
 } from "./flow.ts";
 import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./heartbeat.ts";
+import { goOwn, openOwn } from "./own.ts";
 import { stopIfMoved, waitingForBlockers } from "./person.ts";
 import { Reconciler, writeIntent } from "./reconcile.ts";
 import { putBackRun } from "./reread.ts";
@@ -77,11 +78,13 @@ export class Engine {
     this.#pr = wiring.pr;
   }
 
-  /** Where new runs come from, asked in order: `Todo` first (approved work), then the planning node when it is on. */
+  /** Where new runs come from, asked in order: `Todo` first (approved work), then (unless the operator owns planning) the planning node when it is on. */
   #intakes(config: Config): Intake[] {
     return [
       this.#todo,
-      ...(config.planning === null ? [] : [this.#plan.intake()]),
+      ...(config.planning === null || this.#deps.planInIntake === false
+        ? []
+        : [this.#plan.intake()]),
       ...(config.prReview === null ? [] : [this.#pr.intake()]),
     ];
   }
@@ -179,6 +182,33 @@ export class Engine {
     }
   }
 
+  /** The operator's planning wake (CYC-488): one round when Todo has nothing to claim; null when it does not apply. */
+  async planStep(): Promise<StepResult | null> {
+    await this.#reloadTuning();
+    return this.#stepConfig.run(this.#configNow(), async () => {
+      const { config } = this.#d;
+      if (config.planning === null || config.dryRun || this.#d.stopped?.() === true) return null;
+      // The gates of `#step`/`#choose` before new work: reconcile flush, cleanup, the daemon's update hold.
+      await this.#reconcile.flush(undefined, { capMs: this.#d.mirrorCapMs ?? 10_000 });
+      const own = await this.#exclusive(async () => {
+        await this.#cleanup();
+        if (await this.#holdForDaemon(config)) return null;
+        const held = new Set([
+          ...this.#active,
+          ...(await this.#d.store.unfinished()).map((r) => r.key),
+        ]);
+        // Todo first: anything it would take or reject is the Work loop's.
+        if (!("idle" in (await this.#todo.want(held)))) return null;
+        const want = await this.#plan.intake().want(held);
+        if (!("begin" in want)) return null;
+        await openOwn(this.#active, want.begin);
+        return want.begin;
+      });
+      if (own === null) return null;
+      return await goOwn(this.#d, own).finally(() => this.#active.delete(own.key));
+    });
+  }
+
   async #step(): Promise<StepResult> {
     if (this.#d.config.dryRun) return this.#dryRun();
     // What an earlier step could not write to the tracker, before anything new is taken.
@@ -194,7 +224,7 @@ export class Engine {
       return chosen.result;
     }
     try {
-      if ("own" in chosen) return await this.#goOwn(chosen.own);
+      if ("own" in chosen) return await goOwn(this.#d, chosen.own);
       if (chosen.resume !== undefined) {
         return await this.#resume(
           chosen.resume.run,
@@ -206,25 +236,6 @@ export class Engine {
       return await this.#drive(chosen.run, chosen.issue, chosen.book, false);
     } finally {
       this.#active.delete(chosen.key);
-    }
-  }
-
-  /** A run of its own: GitHub out of reach is a wait, as for any run; it stays where it was and goes on later. */
-  async #goOwn(own: OwnRun): Promise<StepResult> {
-    try {
-      return await own.go();
-    } catch (error) {
-      if (error instanceof NetworkWait) {
-        await this.#d.store.event(own.key, "network_down", { command: error.command });
-        return { status: "network_wait", key: own.key, command: error.command };
-      }
-      // The tracker out of reach is a wait too; anything else ends the run, or every step would fail at the same place.
-      if (error instanceof Error && isNetworkError(error.message)) {
-        await this.#d.store.event(own.key, "network_down", { command: "tracker" });
-        return { status: "network_wait", key: own.key, command: "tracker" };
-      }
-      if (own.fail === undefined) throw error;
-      return own.fail(error);
     }
   }
 
@@ -277,27 +288,14 @@ export class Engine {
 
     if (this.#d.stopped?.() === true) return { result: { status: "idle" } };
     // The daemon has a new version waiting for it to be idle: nothing new is taken until it has switched (CYC-538).
-    if (
-      this.#daemonHold.holds(
-        await this.#d.sessions.updatePending?.().catch(() => null),
-        config,
-        this.#d,
-      )
-    )
-      return { result: { status: "idle" } };
+    if (await this.#holdForDaemon(config)) return { result: { status: "idle" } };
     const held = new Set([...this.#active, ...unfinished.map((r) => r.key)]);
     for (const intake of this.#intakes(config)) {
       const want = await intake.want(held);
       if ("idle" in want) continue;
       if ("begin" in want) {
         const own = want.begin;
-        this.#active.add(own.key);
-        try {
-          await own.open();
-        } catch (error) {
-          this.#active.delete(own.key);
-          throw error;
-        }
+        await openOwn(this.#active, own);
         return { key: own.key, own };
       }
       if ("reject" in want) {
@@ -308,6 +306,12 @@ export class Engine {
       return this.#open(want.take, this.#flows[kind].open(want.accepted, want.take));
     }
     return { result: { status: "idle" } };
+  }
+
+  /** A daemon update waits for idle: nothing new is taken until it has switched (CYC-538). */
+  async #holdForDaemon(config: Config): Promise<boolean> {
+    const pending = await this.#d.sessions.updatePending?.().catch(() => null);
+    return this.#daemonHold.holds(pending, config, this.#d);
   }
 
   /** Claims a new work item: its run record, its criteria, In Progress, and the `claimed` event. */

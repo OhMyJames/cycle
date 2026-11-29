@@ -3,7 +3,7 @@
 
 import { rm } from "node:fs/promises";
 import { runHomeDir } from "../env.ts";
-import type { PlanFlow } from "../flows/plan.ts";
+import type { PlanFlow } from "../operator/plan/index.ts";
 import { applyPatch, type RunRecord } from "../store.ts";
 import { branchOf, type Deps, type Flow, type RunKind } from "./flow.ts";
 

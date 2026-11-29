@@ -6,10 +6,10 @@ import { Engine } from "./engine/engine.ts";
 import type { Deps } from "./engine/flow.ts";
 import { designFlow } from "./flows/design/index.ts";
 import { devFlow } from "./flows/dev/index.ts";
-import { PlanFlow } from "./flows/plan.ts";
 import { PrFlow } from "./flows/pr/index.ts";
 import { ResearchFlow } from "./flows/research/index.ts";
 import { todoIntake } from "./flows/ticket.ts";
+import { PlanFlow } from "./operator/plan/index.ts";
 import { gitWorkspace } from "./ports/git.ts";
 import { githubForge } from "./ports/github.ts";
 

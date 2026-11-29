@@ -38,6 +38,7 @@ import {
   researchQaBrief,
   researchReworkNote,
 } from "../../prompts/index.ts";
+import { sessionAgent } from "../../roles.ts";
 import { findSecrets } from "../../secrets.ts";
 import { type ResearchState, type RunRecord, researchOf } from "../../store.ts";
 import { type Config, type Issue, SessionLost, type TurnResult } from "../../types.ts";
@@ -45,20 +46,24 @@ import { judge, newQaSession, nextRound } from "../dev/qa.ts";
 import { blockTicket, tellTicket, ticketStillMine, ticketStillWanted } from "../ticket.ts";
 import { checkDesign, checkResearch, parseResearch, replaceConclusion } from "./output.ts";
 
+type DropFirst<T extends unknown[]> = T extends [unknown, ...infer R] ? R : never;
+
 /** What differs between a research and a design ticket (CYC-545): the rest of the flow is the same. */
 const PROFILES = {
   research: {
     name: "调研",
     session: "Research",
     nodeTitle: "调研",
-    brief: researchBrief,
+    brief: (config: Config, ...rest: DropFirst<Parameters<typeof researchBrief>>) =>
+      researchBrief(config.roles.research.instructions, ...rest),
     extraChecks: () => [] as string[],
   },
   design: {
     name: "设计",
     session: "Design",
     nodeTitle: "设计",
-    brief: designBrief,
+    // Not a Role Profile yet: the design brief carries its own standing instructions.
+    brief: (_config: Config, ...rest: Parameters<typeof designBrief>) => designBrief(...rest),
     extraChecks: checkDesign,
   },
 } as const;
@@ -194,9 +199,7 @@ export class ResearchFlow implements Flow {
     return this.#host.d.sessions.create({
       role: "research",
       run: run.key,
-      agent: config.devAgent,
-      ...(config.devModel ? { model: config.devModel } : {}),
-      ...(config.devEffort ? { effort: config.devEffort } : {}),
+      ...sessionAgent(config, "research"),
       title: `[${run.key}] ${this.#p.session}`,
       // The same name again is the worktree that is there: the daemon reuses it, and files the session under it.
       cwd: config.repoRoot,
@@ -355,7 +358,7 @@ export class ResearchFlow implements Flow {
     const rework = current.origin === "fix";
     const previous = graph.nodes.filter((n) => n.role === this.kind && n.report !== null).at(-1);
     const brief = () => {
-      const first = this.#p.brief(issue, state.questions, {
+      const first = this.#p.brief(config, issue, state.questions, {
         readRoots: bounds.readRoots,
         maxFollowups: bounds.maxFollowups,
         maxCriteria: config.maxCriteria,
@@ -566,7 +569,13 @@ export class ResearchFlow implements Flow {
       });
     };
     const before = await this.#host.snapshot(worktree);
-    const prompt = researchQaBrief(issue, state.questions, output, bounds.readRoots);
+    const prompt = researchQaBrief(
+      config.roles.research_qa.instructions,
+      issue,
+      state.questions,
+      output,
+      bounds.readRoots,
+    );
     let verdict: Awaited<ReturnType<typeof judge>>;
     try {
       verdict = await judge(

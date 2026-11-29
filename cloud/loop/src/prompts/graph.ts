@@ -18,12 +18,10 @@ Rules, all checked by the loop:
 - Every \`verify\` command is one of: ${ALLOWED_COMMANDS}. A \`bun test\` path starts with "./" and must exist or sit in a directory that does.
 - Order the work so that contracts and lower layers come first; the last node leaves the whole work item's criteria satisfied.`;
 
-/** The graph planner's first turn: read the worktree, then split the work item into 2–4 nodes. */
-export const graphPlannerBrief = (
-  issue: Issue,
-): string => `You are the graph planner for work item ${issue.key}: ${issue.title}.
+/** The graph planner's first turn: its profile's instructions (roles/graph-planner.md), the work item, the rules. */
+export const graphPlannerBrief = (instructions: string, issue: Issue): string => `${instructions}
 
-You are READ-ONLY. Do not edit, create, delete or move files, do not commit, do not use the network, do not read credentials, and do not use MCP tools. Requests outside these bounds are refused. Read AGENTS.md first, then the code the work item touches, in the current directory (a git worktree of the base branch).
+Your work item: ${issue.key}: ${issue.title}.
 
 The work item:
 ---

@@ -1,14 +1,18 @@
 // The operator agent's loop (CYC-486): outside Intake, inside the Work loop's process, in one worker's place. It is
 // woken, never resident: a supervisor `stuck` Notice, or `blockedThreshold` Blocked tickets, start one read-only
 // session that reads the exported state and answers with a diagnosis, which is written as an `operator` Notice.
-// It only advises: any `<action>` is ignored and recorded.
+// Its `<action>` blocks are validated here (`actions.ts`); a rejected one is recorded as an event.
 
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
 import { SqliteStore } from "../db/store.ts";
-import { parseOperatorReply } from "../parse/blocks.ts";
+import type { StepResult } from "../engine/flow.ts";
+import { parseOperatorActions, parseOperatorReply } from "../parse/blocks.ts";
 import { type OperatorWake, operatorBrief } from "../prompts/operator.ts";
+import { sessionAgent } from "../roles.ts";
 import { computeStats } from "../stats.ts";
 import type { Config, Sessions } from "../types.ts";
+import { type OperatorAction, validateOperatorAction } from "./actions.ts";
+import { executeOperatorAction } from "./execute.ts";
 import { exportDirOf, writeExport } from "./export.ts";
 
 /** How often the wake conditions are looked at: every worker asks, the store is read at most this often. */
@@ -25,6 +29,8 @@ export type OperatorDeps = {
   log: (line: string) => void;
   /** Where the events are written: `operator_woken` is what `stats.operatorWakes` counts. */
   stopped?: () => boolean;
+  /** The planning node (CYC-488): run when nothing else woke it and Todo has nothing to claim; null when it does not apply. */
+  planning?: { step: () => Promise<StepResult | null> };
 };
 
 type Wake = { wake: OperatorWake; ref: string; runKeys: string[] };
@@ -57,26 +63,56 @@ export class Operator {
 
   /** A worker offers its turn: true when the operator used it (one session, one at a time), false to go on to work. */
   async tick(): Promise<boolean> {
+    return (await this.tickStep()) !== null;
+  }
+
+  /**
+   * Like `tick`, with what the turn was: `{ status: "operator" }` for a diagnosis, the planning step's own result
+   * for planning (so `network_wait` is not lost), null when the operator did not use the turn.
+   * The look throttle is for diagnosis only; planning is asked on every turn (a round that is open resumes at once).
+   */
+  async tickStep(): Promise<StepResult | { status: "operator" } | null> {
     const store = this.#store;
-    if (store === null || this.#d.config.dryRun || this.#running) return false;
-    if (this.#d.stopped?.() === true) return false;
-    const nowMs = this.#d.now().getTime();
-    if (nowMs - this.#lastLook < LOOK_EVERY_MS) return false;
-    this.#lastLook = nowMs;
+    if (store === null || this.#d.config.dryRun || this.#running) return null;
+    if (this.#d.stopped?.() === true) return null;
     this.#running = true;
     try {
-      const found = await this.#due(store);
-      if (found === null) return false;
-      await this.#wake(store, found);
-      return true;
-    } catch (error) {
-      // A failed look must not stop the worker's pipeline step.
-      this.#d.log(
-        `operator tick failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return false;
+      const nowMs = this.#d.now().getTime();
+      if (nowMs - this.#lastLook >= LOOK_EVERY_MS) {
+        this.#lastLook = nowMs;
+        try {
+          const found = await this.#due(store);
+          if (found !== null) {
+            await this.#wake(store, found);
+            return { status: "operator" };
+          }
+        } catch (error) {
+          // A failed look must not stop the worker's pipeline step.
+          this.#d.log(
+            `operator tick failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      return await this.#plan();
     } finally {
       this.#running = false;
+    }
+  }
+
+  /**
+   * Planning shares this slot with diagnosis (`#running`): one session at a time. It is not a diagnosis wake, so it
+   * writes no `operator_woken` and does not move the inspection schedule; the planning node keeps its own record.
+   */
+  async #plan(): Promise<StepResult | null> {
+    const planning = this.#d.planning;
+    if (planning === undefined) return null;
+    try {
+      return await planning.step();
+    } catch (error) {
+      this.#d.log(
+        `operator planning failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return null;
     }
   }
 
@@ -148,6 +184,70 @@ export class Operator {
     };
   }
 
+  /** The reply's actions that pass `validateOperatorAction`; each one that does not is an `operator_action_rejected` event. */
+  async #validate(store: SqliteStore, text: string, reason: string): Promise<OperatorAction[]> {
+    const accepted: OperatorAction[] = [];
+    const runs = new Map((await store.all()).map((r) => [r.key, r]));
+    for (const raw of parseOperatorActions(text)) {
+      const checked = validateOperatorAction(raw, {
+        run: (key) => runs.get(key),
+        maxCriteria: this.#d.config.maxCriteria,
+      });
+      if (checked.ok) accepted.push(checked.action);
+      else
+        await store.event("operator", "operator_action_rejected", {
+          reason,
+          verb: raw.verb ?? "",
+          run: raw.run ?? "",
+          why: checked.code,
+          detail: checked.reason.slice(0, 500),
+        });
+    }
+    return accepted;
+  }
+
+  /** Each validated action, one after another; an action that cannot be done is an event and a Notice, never a throw. */
+  async #execute(
+    store: SqliteStore,
+    actions: OperatorAction[],
+    reason: string,
+    sessionId: string,
+  ): Promise<void> {
+    for (const action of actions) {
+      let done: Awaited<ReturnType<typeof executeOperatorAction>>;
+      try {
+        done = await executeOperatorAction(
+          { store, project: this.#d.project, handler: this.#d.handler },
+          action,
+          reason,
+        );
+      } catch (error) {
+        this.#d.log(
+          `operator action failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        done = { ok: false, why: "error" };
+      }
+      const text = done.ok
+        ? action.verb === "restart_run" || action.verb === "cancel_turn"
+          ? `运营 agent 取消了 ${action.run} 当前一轮；这个 run 会停下等人恢复。`
+          : `运营 agent 执行了 ${action.verb}（${action.run}）。`
+        : `运营 agent 想 ${action.verb} ${action.run}，没能执行：${done.why}。需要人来看。`;
+      if (!done.ok)
+        await store.event("operator", "operator_action_failed", {
+          verb: action.verb,
+          run: action.run,
+          why: done.why,
+        });
+      store.notice(
+        action.run,
+        "operator",
+        text,
+        `operator:action:${done.ok ? done.actionId : `failed:${this.#d.now().getTime()}:${action.verb}:${action.run}`}`,
+        { kind: "operator", id: sessionId },
+      );
+    }
+  }
+
   async #wake(store: SqliteStore, found: Wake): Promise<void> {
     const { config, project, sessions, now, log } = this.#d;
     const at = now().toISOString();
@@ -174,16 +274,14 @@ export class Operator {
       const readRoots = [exportDir, ...(config.research?.readRoots ?? [])];
       const created = await sessions.create({
         role: "operator",
-        agent: config.qaAgent,
-        ...(config.qaModel !== undefined ? { model: config.qaModel } : {}),
-        ...(config.qaEffort !== undefined ? { effort: config.qaEffort } : {}),
+        ...sessionAgent(config, "operator"),
         title: `[${project.projectKey}] Operator: ${reason}`,
         cwd: config.repoRoot,
         run: project.projectKey,
       });
       const result = await sessions.turn(
         created.sessionId,
-        operatorBrief(found.wake, { exportDir, readRoots }),
+        operatorBrief(config.roles.operator.instructions, found.wake, { exportDir, readRoots }),
         {
           run: project.projectKey,
           role: "operator",
@@ -201,25 +299,31 @@ export class Operator {
         return;
       }
       const reply = parseOperatorReply(result.text);
-      if (reply.actionIgnored) await store.event("operator", "operator_action_ignored", { reason });
+      // The diagnosis is written before any action is looked at: an action that throws must not take it with it.
+      const diagnosed = reply.diagnosis !== null;
+      if (reply.diagnosis !== null) {
+        if (reason === "inspect")
+          await store.event("operator", "operator_inspected", { found: true });
+        store.notice(
+          project.projectKey,
+          "operator",
+          reply.diagnosis.slice(0, NOTICE_CHARS),
+          `operator:${reason}:${found.ref}:${at}`,
+          { kind: "operator", id: created.sessionId },
+        );
+      }
+      const accepted = await this.#validate(store, result.text, reason).catch(async (error) => {
+        log(`operator validate failed: ${error instanceof Error ? error.message : String(error)}`);
+        return [];
+      });
+      await this.#execute(store, accepted, reason, created.sessionId);
+      if (diagnosed) return;
       if (reply.diagnosis === null && reason === "inspect" && EMPTY_DIAGNOSIS.test(result.text)) {
         // Nothing found: no Notice, only the event.
         await store.event("operator", "operator_inspected", { found: false });
         return;
       }
-      if (reply.diagnosis === null) {
-        await store.event("operator", "operator_failed", { reason, stop: "no_diagnosis" });
-        return;
-      }
-      if (reason === "inspect")
-        await store.event("operator", "operator_inspected", { found: true });
-      store.notice(
-        project.projectKey,
-        "operator",
-        reply.diagnosis.slice(0, NOTICE_CHARS),
-        `operator:${reason}:${found.ref}:${at}`,
-        { kind: "operator", id: created.sessionId },
-      );
+      await store.event("operator", "operator_failed", { reason, stop: "no_diagnosis" });
     } catch (error) {
       log(`operator failed: ${error instanceof Error ? error.message : String(error)}`);
       await store.event("operator", "operator_failed", { reason, stop: "error" });
