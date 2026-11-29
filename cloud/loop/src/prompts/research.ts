@@ -30,12 +30,13 @@ Write zero to ${maxFollowups} <followup> blocks, each once; type is "Feature" or
  * the session is told the bounds up front rather than finding them by being refused.
  */
 export const researchBrief = (
+  instructions: string,
   issue: Issue,
   questions: string[],
   bounds: { readRoots: string[]; maxFollowups: number; maxCriteria: number },
-): string => `You are the researcher for work item ${issue.key}: ${issue.title}.
+): string => `${instructions}
 
-You are READ-ONLY. Do not edit, create, delete or move files, do not commit, do not use the network, do not read credentials (.env files, keys, tokens, git config), and do not use MCP tools. Requests outside these bounds are refused, not asked about.
+Your work item: ${issue.key}: ${issue.title}.
 
 You may read the current directory (a git worktree of the base branch, made for this work item) and these directories:
 ${bounds.readRoots.map((root) => `- ${root}`).join("\n")}
@@ -48,12 +49,6 @@ ${issue.description}
 
 The questions to answer:
 ${numbered(questions)}
-
-How to work:
-- Stay within the work item's 「方法与范围」.
-- Back every conclusion with evidence: a file path and line number, or a command and what it printed.
-- What needs a person, needs the network, or was refused, write as 「未验证」 with the reason. Do not guess.
-- Never quote a secret. Name an environment variable or a key by its name alone, never as \`NAME=value\`, not even with a placeholder value: the loop does not publish a report that looks like it holds a credential.
 
 Follow-up work items, if the research shows work to be done. Each must be ready for a person to approve as written:
 - A Feature has the sections 「背景与证据」, 「范围」, 「非目标」, 「涉及面」 and 「验收标准」.
@@ -104,11 +99,14 @@ const followupsList = (followups: Followup[]): string =>
  * how the researcher got there. Its verdict is read by `parseVerdict` and `listsWhatWasChecked`, as for Dev's QA.
  */
 export const researchQaBrief = (
+  instructions: string,
   issue: Issue,
   questions: string[],
   output: ResearchOutput,
   readRoots: string[],
-): string => `You are an independent reviewer of the research for work item ${issue.key}: ${issue.title}. You did not do this research and you are not told how it was done.
+): string => `${instructions}
+
+Your work item: ${issue.key}: ${issue.title}.
 
 You are READ-ONLY, with the same rights as the researcher: read files in the current directory (a git worktree of the base branch) and these directories, and run read-only commands (cat, ls, rg, grep, head, tail, wc, du, find, stat, file, git status, git diff, git log, git show). The evidence may point anywhere in them:
 ${readRoots.map((root) => `- ${root}`).join("\n")}
@@ -130,14 +128,6 @@ ${output.report ?? "(none)"}
 
 The follow-up drafts:
 ${followupsList(output.followups)}
-
-Check four things:
-1. Every question has an answer.
-2. Every answer has evidence: a file path (with a line), or a command and its output.
-3. What was not confirmed is marked 「未验证」, with a reason.
-4. Nothing goes beyond the work item's 「方法与范围」.
-
-Verify before you judge: pick at least three pieces of evidence from the report and check them yourself (open the file at that line, run the command). Evidence that does not hold is a "major" finding. Also check that each follow-up draft follows from the report.
 
 Before the verdict, write a short "What I checked" list: the files you opened and the commands you ran. A verdict with no such list is not accepted.
 

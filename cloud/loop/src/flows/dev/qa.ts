@@ -7,6 +7,7 @@ import {
   qaBrief,
   type Verdict,
 } from "../../prompts/index.ts";
+import { sessionAgent } from "../../roles.ts";
 import type { RunRecord } from "../../store.ts";
 import { type Issue, SessionLost, type TurnResult } from "../../types.ts";
 import { asDev, type DevRun, type FlowHost, type Save, where } from "./context.ts";
@@ -42,6 +43,7 @@ export async function qa(
     .join("\n");
   const graph = await h.d.store.loadGraph(run.key);
   const prompt = qaBrief(
+    config.roles.qa.instructions,
     issue,
     book.items,
     diff,
@@ -185,9 +187,7 @@ export async function newQaSession(
   const created = await h.d.sessions.create({
     role: qa.role,
     run: run.key,
-    agent: config.qaAgent,
-    ...(config.qaModel ? { model: config.qaModel } : {}),
-    ...(config.qaEffort ? { effort: config.qaEffort } : {}),
+    ...sessionAgent(config, qa.role),
     title: qa.title(run.key),
     // The same name again is the worktree that is there: the daemon reuses it, and files the session under it.
     cwd: config.repoRoot,

@@ -17,7 +17,7 @@ import {
   researchQaBrief,
   reviewBrief,
 } from "../src/prompts/index.ts";
-import { reviewerProfile } from "../src/roles.ts";
+import { loadRoles } from "../src/roles.ts";
 import { computeStats } from "../src/stats.ts";
 import {
   acquireLock,
@@ -29,6 +29,9 @@ import {
   RunStore,
 } from "../src/store.ts";
 import { issue } from "./helpers.ts";
+
+/** The shipped Role Profiles: briefs are checked with the instructions they really start with. */
+const ROLE = loadRoles();
 
 const now = () => new Date("2026-11-25T00:00:00Z");
 
@@ -358,15 +361,18 @@ test("stats: delivered without auto-merge is not autonomous", () => {
 });
 
 test("the QA brief asks for the code-review skill, read-only", () => {
-  const brief = qaBrief(issue(), [], "diff", "checks");
+  const brief = qaBrief(ROLE.qa.instructions, issue(), [], "diff", "checks");
   expect(brief).toContain('skill "code-review"');
   expect(brief).toContain("never pass --fix or --comment");
 });
 
 test("the QA brief points at the files Dev resolved a merge conflict in", () => {
-  const plain = qaBrief(issue(), [], "diff", "checks");
+  const plain = qaBrief(ROLE.qa.instructions, issue(), [], "diff", "checks");
   expect(plain).not.toContain("merge conflict");
-  const brief = qaBrief(issue(), [], "diff", "checks", ["src/a.ts", "src/b.ts"]);
+  const brief = qaBrief(ROLE.qa.instructions, issue(), [], "diff", "checks", [
+    "src/a.ts",
+    "src/b.ts",
+  ]);
   expect(brief).toContain("merge conflict");
   expect(brief).toContain("- src/a.ts");
   expect(brief).toContain("- src/b.ts");
@@ -379,7 +385,7 @@ const researchIssue = issue({
 });
 
 test("the research brief is read-only, names its bounds and limits, and the blocks the loop reads", () => {
-  const brief = researchBrief(researchIssue, ["a?", "b?"], {
+  const brief = researchBrief(ROLE.research.instructions, researchIssue, ["a?", "b?"], {
     readRoots: ["/repo", "/data/runs"],
     maxFollowups: 4,
     maxCriteria: 6,
@@ -419,6 +425,7 @@ test("the research fix and continue briefs ask for the complete blocks again", (
 
 test("the research QA brief carries the report and drafts, the four checks, and the verdict block", () => {
   const brief = researchQaBrief(
+    ROLE.research_qa.instructions,
     researchIssue,
     ["a?"],
     {
@@ -428,7 +435,8 @@ test("the research QA brief carries the report and drafts, the four checks, and 
     },
     ["/repo", "/data/runs"],
   );
-  expect(brief).toContain("independent reviewer of the research for work item CYC-445");
+  expect(brief).toContain("independent reviewer of the research");
+  expect(brief).toContain("Your work item: CYC-445");
   expect(brief).toContain("READ-ONLY");
   // QA must know where it may check the evidence: it is often outside its own worktree.
   expect(brief).toContain("- /repo\n- /data/runs");
@@ -445,7 +453,7 @@ test("the research QA brief carries the report and drafts, the four checks, and 
 
 test("the PR review brief is read-only, references REVIEW.md, and requires one of three structured conclusions", () => {
   // The shipped reviewer profile: its read-only wording is checked here with the contract the code adds.
-  const instructions = reviewerProfile().instructions;
+  const instructions = ROLE.review.instructions;
   const brief = reviewBrief(instructions, issue(), "https://github.com/o/r/pull/9", [], "diff", [
     "check",
     "browser",

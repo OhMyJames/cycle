@@ -26,6 +26,7 @@ import {
   researchFixBrief,
   researchQaBrief,
 } from "../../prompts/index.ts";
+import { sessionAgent } from "../../roles.ts";
 import { findSecrets } from "../../secrets.ts";
 import { type ResearchState, type RunRecord, researchOf } from "../../store.ts";
 import { type Config, type Issue, SessionLost, type TurnResult } from "../../types.ts";
@@ -157,9 +158,7 @@ export class ResearchFlow implements Flow {
     return this.#host.d.sessions.create({
       role: "research",
       run: run.key,
-      agent: config.devAgent,
-      ...(config.devModel ? { model: config.devModel } : {}),
-      ...(config.devEffort ? { effort: config.devEffort } : {}),
+      ...sessionAgent(config, "research"),
       title: `[${run.key}] Research`,
       // The same name again is the worktree that is there: the daemon reuses it, and files the session under it.
       cwd: config.repoRoot,
@@ -209,7 +208,7 @@ export class ResearchFlow implements Flow {
     const state = researchOf(run);
     const worktree = this.#host.need(run.worktree ?? undefined);
     const brief = () => {
-      const first = researchBrief(issue, state.questions, {
+      const first = researchBrief(config.roles.research.instructions, issue, state.questions, {
         readRoots: bounds.readRoots,
         maxFollowups: bounds.maxFollowups,
         maxCriteria: config.maxCriteria,
@@ -322,7 +321,13 @@ export class ResearchFlow implements Flow {
       run = { ...run, qaSessionId: sessionId };
     }
     const before = await this.#host.snapshot(worktree);
-    const prompt = researchQaBrief(issue, state.questions, output, bounds.readRoots);
+    const prompt = researchQaBrief(
+      config.roles.research_qa.instructions,
+      issue,
+      state.questions,
+      output,
+      bounds.readRoots,
+    );
     const verdict = await judge(this.#host, this.qa, run, issue, worktree, before, prompt, save);
     if (!verdict.pass) {
       await nextRound(

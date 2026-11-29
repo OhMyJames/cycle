@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
 import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
+import { loadRoles } from "../src/roles.ts";
 import { RunStore } from "../src/store.ts";
 import { type Issue, SessionLost } from "../src/types.ts";
 import {
@@ -167,7 +168,7 @@ test("happy path: claim, research, QA, publish, Done; nothing installed, pushed 
     ["research", ROOTS],
     ["research_qa", ROOTS],
   ]);
-  expect(s.sessions.prompts[0]?.prompt).toContain("You are the researcher for work item CYC-1");
+  expect(s.sessions.prompts[0]?.prompt).toContain("Your work item: CYC-1");
   expect(s.sessions.prompts[1]?.prompt).toContain("- /repo\n- /data/runs");
 
   // The report, under the folder, on the work item.
@@ -326,7 +327,9 @@ test("a research session that cannot be continued is replaced and given the whol
   expect((await s.pipeline.step()).status).toBe("researched");
   expect(s.sessions.created).toEqual(["research-1", "research-2", "research_qa-3"]);
   expect((await s.store.load("CYC-1"))?.replacedSessions).toEqual(["research-1"]);
-  expect(s.sessions.prompts[1]?.prompt).toContain("You are the researcher for work item CYC-1");
+  expect(s.sessions.prompts[1]?.prompt).toContain("Your work item: CYC-1");
+  // The new session is told the researcher profile first, as the first one was.
+  expect(s.sessions.prompts[1]?.prompt.startsWith(loadRoles().research.instructions)).toBe(true);
   expect(s.sessions.prompts[1]?.readRoots).toEqual(ROOTS);
 });
 

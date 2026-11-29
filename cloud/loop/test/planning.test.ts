@@ -29,9 +29,13 @@ import {
   triageBrief,
   triageFixBrief,
 } from "../src/prompts/index.ts";
+import { loadRoles } from "../src/roles.ts";
 import type { PlanMemory } from "../src/store.ts";
 import type { Issue, IssueComment, PlanningConfig } from "../src/types.ts";
 import { config, fullBug, issue } from "./helpers.ts";
+
+/** The shipped Role Profiles: briefs are checked with the instructions they really start with. */
+const ROLE = loadRoles();
 
 const BACKLOG = 21;
 const FEATURE = 20;
@@ -651,7 +655,7 @@ test("workflowRules carries the Initiative / Level-1 / Level-2 Task Graph bounda
 });
 
 test("triage brief only splits beyond 1-PR capacity or independent shipping and puts 1-PR full-stack work under 能做 (CYC-511)", () => {
-  const brief = triageBrief({
+  const brief = triageBrief(ROLE.triage.instructions, {
     candidates: [summary("CYC-1")],
     board: { todo: [], inProgress: [], pending: [], epics: [] },
     bodiesDir: "/state/plans/x/bodies",
@@ -672,7 +676,7 @@ test("triage brief only splits beyond 1-PR capacity or independent shipping and 
 
 test("standalone shape brief keeps 1-PR work as one Level-1 item and requires split parts to be independently shippable Level-1 items (CYC-511)", () => {
   const work = item(7, { description: "ORIGINAL BODY", parentId: null });
-  const top = shapeBrief(work, {
+  const top = shapeBrief(ROLE.shape.instructions, work, {
     ...shapeInput,
     parent: null,
     format: { key: "CYC-7", type: "Feature", standalone: true, maxSplit: 3 },
@@ -697,7 +701,7 @@ const summary = (key: string): CandidateSummary => ({
 });
 
 test("the triage brief lists every candidate, the board, the bodies directory and the commands", () => {
-  const brief = triageBrief({
+  const brief = triageBrief(ROLE.triage.instructions, {
     candidates: [summary("CYC-1"), summary("CYC-2")],
     board: {
       todo: ["CYC-5 todo item"],
@@ -725,7 +729,7 @@ test("the triage brief lists every candidate, the board, the bodies directory an
     "<order>",
   ])
     expect(brief).toContain(text);
-  const empty = triageBrief({
+  const empty = triageBrief(ROLE.triage.instructions, {
     candidates: [],
     board: { todo: [], inProgress: [], pending: [], epics: [] },
     bodiesDir: "/b",
@@ -752,7 +756,7 @@ const shapeInput = {
 
 test("the shape brief carries the work item, its context, the rules and the form for its place", () => {
   const work = item(7, { description: "ORIGINAL BODY", parentId: 100 });
-  const brief = shapeBrief(work, {
+  const brief = shapeBrief(ROLE.shape.instructions, work, {
     ...shapeInput,
     format: { key: "CYC-7", type: "Feature", standalone: false, maxSplit: 3 },
   });
@@ -776,7 +780,7 @@ test("the shape brief carries the work item, its context, the rules and the form
   ])
     expect(brief).toContain(text);
   expect(brief).not.toContain("<epic title");
-  const top = shapeBrief(work, {
+  const top = shapeBrief(ROLE.shape.instructions, work, {
     ...shapeInput,
     parent: null,
     format: { key: "CYC-7", type: "Feature", standalone: true, maxSplit: 3 },
@@ -798,7 +802,7 @@ test("the shape brief carries the work item, its context, the rules and the form
 test("the shape QA brief has the original, the comments and the result, and asks for a verdict", () => {
   const work = item(7, { title: "OLD TITLE", description: "ORIGINAL BODY" });
   const output = parseShape(split([part("A 功能"), part("B 功能", bugBody, "Bug")], epic()));
-  const brief = shapeQaBrief(work, { ...shapeInput, output });
+  const brief = shapeQaBrief(ROLE.shape_qa.instructions, work, { ...shapeInput, output });
   for (const text of [
     "OLD TITLE",
     "ORIGINAL BODY",
@@ -813,7 +817,10 @@ test("the shape QA brief has the original, the comments and the result, and asks
     "<verdict>",
   ])
     expect(brief).toContain(text);
-  const rewritten = shapeQaBrief(work, { ...shapeInput, output: parseShape(rewrite()) });
+  const rewritten = shapeQaBrief(ROLE.shape_qa.instructions, work, {
+    ...shapeInput,
+    output: parseShape(rewrite()),
+  });
   expect(rewritten).toContain("### Title\n\nLoop 在空闲时整理 Backlog");
   // QA's verdict is read as Dev's QA's is.
   expect(parseVerdict('<verdict>{"pass":true,"findings":[]}</verdict>')?.pass).toBe(true);

@@ -66,11 +66,11 @@ Basis: 2026-11-28 与用户的架构讨论(本会话)：用户提出多台机器
 
 **权限检查**:每个流程步骤声明它要的结论格式和权限(`RoleNeeds`),对不上就拒绝启动。只读仍由权限模式、命令策略和工作区快照在代码里执行;`access` 只能被校验，不能放宽它们。
 
-**合并下限**:`cloud/loop/roles/` 加入 [path floor](2026-11-27-loop-path-floor.md)。理由:Profile 的正文就是评审员的指令，不该由评审员自己放行对它的修改。覆盖范围只是指令文本，和 `REVIEW.md` 在 floor 里、`flows/dev/review.ts` 不在是同一个程度。读取和权限检查(`src/roles.ts`)、结论格式(`src/prompts/review.ts`)、传入指令的地方(`flows/dev/review.ts`)都不在 floor 里。把 `checkRole` 移进 `guard/` 是可以考虑的后续改动，未做。
+**合并下限**:`cloud/loop/roles/` 加入 [path floor](2026-11-27-loop-path-floor.md)。理由:Profile 的正文就是评审员的指令，不该由评审员自己放行对它的修改。覆盖范围只是指令文本，和 `REVIEW.md` 在 floor 里、`flows/dev/review.ts` 不在是同一个程度。读取和权限检查(`src/roles.ts`)、结论格式(`src/prompts/review.ts`)、传入指令的地方(`flows/dev/review.ts`)都不在 floor 里。把 `checkRole` 移进 `guard/` 是可以考虑的后续改动，未做。全部角色迁移后，9 个角色的常驻指令都在 floor 里：调整开发、QA、规划任一角色措辞的 PR 都要人合并;`src/prompts/` 里的任务输入和结论格式仍不在 floor 里。
 
 **不从被开发的仓库读 Profile**:那里的内容由 agent 和 PR 带入。
 
-**状态：已实现 reviewer 这一个样例。** 包括 `src/roles.ts`、`roles/reviewer.md`、`reviewBrief` 拆分、`defaultConfig` 取 Profile 的值、floor 和测试。loop.json 的 `reviewAgent`/`reviewModel`/`reviewEffort` 写了仍然覆盖 Profile。其余 8 个 `SessionRole` 未迁移。
+**状态：已实现。** 2026-11-28 先迁了 reviewer 作为样例，同日把其余 8 个 `SessionRole` 都迁了过来(`roles/` 下 9 个文件，`src/roles.ts` 的 `ROLES` 表，所有建会话的地方经 `sessionAgent` 取 agent)。loop.json 的 `devAgent`/`qaAgent`/`reviewAgent` 及对应的 model、effort 仍按原来的分组覆盖 Profile。
 
 ### 4. 原生 subagent 格式只作为翻译的目标，不作为定义的来源
 
@@ -80,7 +80,7 @@ Basis: 2026-11-28 与用户的架构讨论(本会话)：用户提出多台机器
 - **agy**:`--agent`。按官方文档支持，未实测。
 - **Codex**:0.171.0 没有让主线程以自定义 agent 运行的入口，翻译成 `thread/start` 的 `config` 层，或 `developerInstructions`/`model`/`sandbox` 参数。
 
-**状态**:翻译适配层未实现。第一版 reviewer 仍经现有 L1 字段(agent、model、effort、prompt)运行。
+**状态**:翻译适配层未实现。各角色仍经现有 L1 字段(agent、model、effort、prompt)运行。
 
 ### 5. 调度单位从工单换成可以执行的节点，按角色名额派活
 
@@ -127,9 +127,11 @@ Basis: 2026-11-28 与用户的架构讨论(本会话)：用户提出多台机器
 ## Consequences
 
 - 加一个角色或调整角色的指令和 agent,只改 `cloud/loop/roles/` 里的文件。因为这个目录在 floor 里，这类改动一律由人合并。
-- `Config` 多了 `reviewInstructions`。`reviewAgent` 的默认值从写死的 `claude` 改为取 reviewer Profile 的 `agent.harness`(目前同样是 `claude`,行为不变)。
-- reviewer 的 prompt 有几处改动：开头一句里的 PR 链接和工单号拆成单独一行，放在指令之后;"先查证再判断"一句移到任务输入之前，其中"the diff above"改为"the diff",原句后半的"choose exactly ONE of the three decisions"留在代码里，成为结论格式的开头。其余文字不变。
-- 已知限制：只在 loop.json 写 `reviewAgent` 时,Profile 里的 `model`/`effort` 仍会生效，换 agent 时要一起写上模型(README 已注明)。目前 reviewer Profile 不带 model,不受影响。
+- 迁移改变了 prompt 的顺序：角色的常驻指南(QA 的"先查证再判断"、code-review 和对抗式审查，shape 的规则、两个 QA 的检查项、调研的"How to work"、triage 的优先级说明)原来在任务输入之后，现在在最前面;任务输入之后只剩"What I checked"和结论格式。QA 的 diff 最长 12 万字符，指南离结论更远，长上下文下遵循程度可能变化，未验证。需要时可以在代码里、结论格式之前加一句提醒。
+- 开发被接替时，如果当时在处理冲突，新会话的第一条消息现在也以 `dev.md` 的正文开头(原来只有冲突说明)。
+- `Config` 多了 `roles`(每个角色的 Profile);`devAgent`/`qaAgent`/`reviewAgent` 从带默认值 `claude` 改为可选，只表示"loop.json 写了"。默认的 agent 改为取各 Profile 的 `agent.harness`(目前都是 `claude`,行为不变)。
+- reviewer 的 prompt 有几处改动：开头一句里的 PR 链接和工单号拆成单独一行，放在指令之后;"先查证再判断"一句移到任务输入之前，其中"the diff above"改为"the diff",原句后半的"choose exactly ONE of the three decisions"留在代码里，成为结论格式的开头。其余文字不变。其余角色迁移时同样处理：开头带工单号的身份句改为不带工单号的一句(在 Profile 里)加一行"Your work item: …"(在代码里);QA 里两处"above"(diff、base)改为不指位置。开发的四种首回合(新开、接替、Task Node、Task Node 接替)原来各自写一遍"在当前 worktree 工作、先读 AGENTS.md、commit 不 push",现在统一为 `dev.md` 的同一段：接替时也多了"包括它指向的笔记"一句,Task Node 的"交付等所有节点和整单 QA 通过后"保留为单独一条。
+- loop.json 指定的 agent 和 Profile 的不同时，不再使用 Profile 里的 `model`/`effort`(它们是另一个 agent 的模型)。
 - 多 Executor、调度、环境分工、其余角色迁移都未实现、未验证。
 
 ## Related

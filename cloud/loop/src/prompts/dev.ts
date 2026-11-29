@@ -21,12 +21,13 @@ const devDocs = (docs: DevDocs | undefined): string =>
     : `\nThe work item is judged by its documents. The Design and the Plan were adopted by a person:\n${docBlock("Design", docs.design)}\n\n${docBlock("Plan", docs.plan)}\n`;
 
 export const devBrief = (
+  instructions: string,
   issue: Issue,
   criteria: Criterion[],
   docs?: DevDocs,
-): string => `You are the developer for work item ${issue.key}: ${issue.title}.
+): string => `${instructions}
 
-Work in the current directory: it is a git worktree made for this work item. Do not leave it and do not switch worktrees. Read AGENTS.md first and follow it, including the notes it points to for the area you change.
+Your work item: ${issue.key}: ${issue.title}.
 
 The work item:
 ---
@@ -38,7 +39,6 @@ ${criteriaTable(criteria, false)}
 
 How to work:
 - Make the change and the tests it needs. Run \`bun run check\` before you finish.
-- Commit as you go (\`git add -A && git commit -m "<what and why>"\`). Do not push and do not open a pull request: the loop does that.
 - If the work item cannot be done as written, say so in the progress block under "next" and stop; do not guess.${docs === undefined ? "" : `\n${DEV_DOCS_RULE}`}
 
 ${PROGRESS_RULE}`;
@@ -104,13 +104,16 @@ ${PROGRESS_RULE}`;
 
 /** For a new session that takes over from one that could not be continued. */
 export const handoffBrief = (
+  instructions: string,
   issue: Issue,
   criteria: Criterion[],
   progress: string,
   gitLog: string,
   findings?: string | null,
   docs?: DevDocs,
-): string => `You take over work item ${issue.key}: ${issue.title}. The developer before you could not be continued. Work in the current directory (a git worktree that already holds their commits). Read AGENTS.md first.
+): string => `${instructions}
+
+You take over work item ${issue.key}: ${issue.title}. The developer before you could not be continued: the worktree already holds their commits.
 
 The work item:
 ---
@@ -158,14 +161,15 @@ ${node.verify.map((cmd) => `- \`${cmd}\``).join("\n")}`;
 
 /** CYC-508: first Dev turn for one Level-2 Task Node in its own fresh session on the shared worktree. */
 export const nodeDevBrief = (
+  instructions: string,
   issue: Issue,
   graph: TaskGraph,
   node: TaskNode,
   gitLog: string,
   docs?: { spec?: string; design?: string },
-): string => `You are the developer executing Task Node \`${node.id}\` (${node.title}) for Level-1 work item ${issue.key}: ${issue.title}.
+): string => `${instructions}
 
-Work in the current directory: it is the shared git worktree for ${issue.key}. Do not leave it and do not switch worktrees. Read AGENTS.md first and follow it. Stay focused on THIS node's goal—do not implement unrelated downstream nodes, and inspect upstream commits on this branch directly rather than guessing.
+You execute Task Node \`${node.id}\` (${node.title}) for Level-1 work item ${issue.key}: ${issue.title}. The worktree is shared by all of ${issue.key}'s nodes. Stay focused on THIS node's goal—do not implement unrelated downstream nodes, and inspect upstream commits on this branch directly rather than guessing.
 
 Level-1 work item:
 ---
@@ -177,7 +181,7 @@ ${nodeSection(graph, node, gitLog)}
 How to work:
 - Implement this node's goal and its tests cleanly on top of the current branch HEAD.
 - Run this node's verification commands before finishing.
-- Commit as you go (\`git add -A && git commit -m "<what and why>"\`). Do not push and do not open a pull request: the loop handles delivery once every node and whole-item QA pass.
+- The loop delivers once every node and whole-item QA pass.
 - If a contract in Design or an upstream commit conflicts with this node so a person must decide, use <question>...</question> and stop.
 
 ${PROGRESS_RULE}`;
@@ -198,12 +202,15 @@ ${PROGRESS_RULE}`;
 
 /** CYC-508: handoff to a fresh session when a node's Dev session was lost mid-node. */
 export const nodeHandoffBrief = (
+  instructions: string,
   issue: Issue,
   graph: TaskGraph,
   node: TaskNode,
   gitLog: string,
   docs?: { spec?: string; design?: string },
-): string => `You take over Task Node \`${node.id}\` (${node.title}) for ${issue.key}: ${issue.title}. The previous session for this node could not be continued. Work in the current directory (the shared worktree already holding prior commits). Read AGENTS.md first.
+): string => `${instructions}
+
+You take over Task Node \`${node.id}\` (${node.title}) for ${issue.key}: ${issue.title}. The previous session for this node could not be continued: the shared worktree already holds prior commits.
 
 ${nodeSection(graph, node, gitLog)}
 ${docs?.spec ? `\nAdopted Spec:\n${docBlock("Spec", docs.spec)}\n` : ""}${docs?.design ? `\nAdopted Design:\n${docBlock("Design", docs.design)}\n` : ""}${node.lastError ? `\nLatest verification error for this node:\n${node.lastError}\n` : ""}

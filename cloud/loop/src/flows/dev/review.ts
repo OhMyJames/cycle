@@ -10,6 +10,7 @@ import {
   type ReviewVerdict,
   reviewBrief,
 } from "../../prompts/index.ts";
+import { sessionAgent } from "../../roles.ts";
 import type { Issue } from "../../types.ts";
 import { tellTicket } from "../ticket.ts";
 import { handleConflict } from "./conflict.ts";
@@ -71,9 +72,7 @@ export async function review(
       const created = await h.d.sessions.create({
         role: "review",
         run: run.key,
-        agent: config.reviewAgent,
-        ...(config.reviewModel ? { model: config.reviewModel } : {}),
-        ...(config.reviewEffort ? { effort: config.reviewEffort } : {}),
+        ...sessionAgent(config, "review"),
         title: `[${run.key}] Review`,
         cwd: config.repoRoot,
         worktree: { base: config.baseRef, name: branchOf(issue.number) },
@@ -87,7 +86,7 @@ export async function review(
           ? `Previous review attempt #${attempt} failed (${lastFailure}). Make sure to include a "What I checked" list and end with a valid <review> JSON block choosing "merge", "reject", or "escalate".`
           : undefined;
       const prompt = reviewBrief(
-        config.reviewInstructions,
+        config.roles.review.instructions,
         issue,
         prUrl,
         book.items,

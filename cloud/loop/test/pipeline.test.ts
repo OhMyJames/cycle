@@ -8,6 +8,7 @@ import { CriteriaBook } from "../src/criteria.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { runHomeDir } from "../src/env.ts";
 import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
+import { loadRoles } from "../src/roles.ts";
 import { applyPatch, devOf } from "../src/store.ts";
 import {
   type Exec,
@@ -236,6 +237,11 @@ test("a session that cannot be continued is replaced by one that starts from the
   const run = await store.load("CYC-1");
   expect(run?.replacedSessions).toEqual(["dev-1"]);
   expect(sessions.created.filter((id) => id.startsWith("dev")).length).toBe(2);
+  // The replacement session's first prompt is the hand-over, opening with the dev profile's instructions.
+  const dev = loadRoles().dev.instructions;
+  const first = sessions.prompts.find((p) => p.role === "dev" && p.sessionId !== "dev-1");
+  expect(first?.prompt.startsWith(dev)).toBe(true);
+  expect(first?.prompt).toContain("You take over work item CYC-1");
 });
 
 test("QA that changes the worktree is not trusted", async () => {

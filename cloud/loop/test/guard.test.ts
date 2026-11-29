@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
 import { FLOOR, floorHits } from "../src/guard/floor.ts";
 import { Pipeline } from "../src/pipeline.ts";
-import { reviewerProfile } from "../src/roles.ts";
+import { loadRoles } from "../src/roles.ts";
 import type { Exec } from "../src/types.ts";
 import {
   CHECKED,
@@ -21,6 +21,9 @@ import {
   readyDescription,
   type World,
 } from "./helpers.ts";
+
+/** The shipped Role Profiles: briefs are checked with the instructions they really start with. */
+const ROLE = loadRoles();
 
 let dir: string;
 beforeEach(async () => {
@@ -139,7 +142,7 @@ test("a merge verdict touching no floor path still enables auto-merge (CYC-481)"
   expect(result).toMatchObject({ status: "delivered", autoMerge: true });
   // The review session is told the reviewer Role Profile's instructions first (cloud/loop/roles/reviewer.md).
   const reviewPrompt = sessions.prompts.find((p) => p.role === "review")?.prompt ?? "";
-  expect(reviewPrompt.startsWith(reviewerProfile().instructions)).toBe(true);
+  expect(reviewPrompt.startsWith(ROLE.review.instructions)).toBe(true);
   expect(world.calls.some((c) => c.includes("gh pr merge") && c.includes("--auto"))).toBe(true);
   expect(events.find((e) => e.kind === "floor_hit")).toBeUndefined();
 });

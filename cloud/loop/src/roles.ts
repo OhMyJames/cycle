@@ -10,6 +10,7 @@
 
 import { readFileSync } from "node:fs";
 import { z } from "zod";
+import type { SessionRole } from "./types.ts";
 
 const text = z.string().trim().min(1);
 
@@ -18,7 +19,15 @@ const HeaderSchema = z
     id: z.string().regex(/^[a-z][a-z0-9-]*$/),
     description: text,
     /** The answer the role gives, by the name the code that reads it knows. */
-    produces: z.enum(["review-verdict"]),
+    produces: z.enum([
+      "progress",
+      "verdict",
+      "review-verdict",
+      "research-report",
+      "triage",
+      "shape",
+      "task-graph",
+    ]),
     /** `readonly`: the loop refuses any write (permission mode, command policy, worktree snapshot). */
     access: z.enum(["readonly", "write"]),
     agent: z
@@ -62,14 +71,51 @@ export const parseRoleProfile = (raw: string, source: string): RoleProfile => {
 /** What a step of a flow needs of the role it runs: the answer it reads and the access it allows. */
 export type RoleNeeds = Pick<RoleProfile, "produces" | "access">;
 
-/** Refuses a profile that does not give what the step reads, or that may do more than the step allows. */
+/**
+ * Refuses a profile that does not give what the step reads, or whose access is not the step's: a read-only step
+ * takes no writer, and a writing step no read-only role (the policy in ports/sessions.ts would refuse its work).
+ */
 export const checkRole = (profile: RoleProfile, needs: RoleNeeds, source: string): RoleProfile => {
   if (profile.produces !== needs.produces)
     throw new Error(`${source}: produces ${profile.produces}, the step reads ${needs.produces}`);
-  if (needs.access === "readonly" && profile.access !== "readonly")
-    throw new Error(`${source}: access is ${profile.access}, the step allows only readonly`);
+  if (profile.access !== needs.access)
+    throw new Error(`${source}: access is ${profile.access}, the step needs ${needs.access}`);
   return profile;
 };
+
+/** Which loop.json fields still set a role's agent, model and effort: as before Role Profiles, by group. */
+type Group = "dev" | "qa" | "review";
+
+/** Every session role: its profile file, what its step reads and allows, and its loop.json group. */
+export const ROLES: Record<SessionRole, { id: string; needs: RoleNeeds; group: Group }> = {
+  dev: { id: "dev", needs: { produces: "progress", access: "write" }, group: "dev" },
+  qa: { id: "qa", needs: { produces: "verdict", access: "readonly" }, group: "qa" },
+  review: {
+    id: "reviewer",
+    needs: { produces: "review-verdict", access: "readonly" },
+    group: "review",
+  },
+  research: {
+    id: "researcher",
+    needs: { produces: "research-report", access: "readonly" },
+    group: "dev",
+  },
+  research_qa: {
+    id: "research-qa",
+    needs: { produces: "verdict", access: "readonly" },
+    group: "qa",
+  },
+  triage: { id: "triage", needs: { produces: "triage", access: "readonly" }, group: "dev" },
+  shape: { id: "shaper", needs: { produces: "shape", access: "readonly" }, group: "dev" },
+  shape_qa: { id: "shape-qa", needs: { produces: "verdict", access: "readonly" }, group: "qa" },
+  graph_planner: {
+    id: "graph-planner",
+    needs: { produces: "task-graph", access: "readonly" },
+    group: "dev",
+  },
+};
+
+export type Roles = Record<SessionRole, RoleProfile>;
 
 const builtIn = new Map<string, RoleProfile>();
 
@@ -88,25 +134,38 @@ const builtInRole = (id: string, needs: RoleNeeds): RoleProfile => {
   return profile;
 };
 
-/** The PR review step reads a `<review>` verdict and allows no write (flows/dev/review.ts). */
-export const REVIEW_NEEDS: RoleNeeds = { produces: "review-verdict", access: "readonly" };
+/** Every role's shipped profile, checked against its step; a bad one fails the start. */
+export const loadRoles = (): Roles =>
+  Object.fromEntries(
+    (Object.keys(ROLES) as SessionRole[]).map((role) => [
+      role,
+      builtInRole(ROLES[role].id, ROLES[role].needs),
+    ]),
+  ) as Roles;
 
-export const reviewerProfile = (): RoleProfile => builtInRole("reviewer", REVIEW_NEEDS);
+/** loop.json's per-group fields, when written (assemble.ts sets only those). */
+export type AgentOverrides = {
+  [K in `${Group}${"Agent" | "Model" | "Effort"}`]?: string;
+};
 
 /**
- * The review step's config from the reviewer profile. loop.json's `reviewAgent`, `reviewModel` and `reviewEffort`,
- * when written, still win: assemble.ts spreads them after the defaults these are part of.
+ * The agent, model and effort a role's session is made with. A loop.json field of the role's group wins over the
+ * profile. When loop.json names another agent than the profile's, the profile's model and effort are not used with
+ * it (they name that agent's models): only loop.json's are.
  */
-export const reviewConfigOf = (
-  profile: RoleProfile,
-): {
-  reviewAgent: string;
-  reviewModel?: string;
-  reviewEffort?: string;
-  reviewInstructions: string;
-} => ({
-  reviewAgent: profile.agent.harness,
-  ...(profile.agent.model !== undefined ? { reviewModel: profile.agent.model } : {}),
-  ...(profile.agent.effort !== undefined ? { reviewEffort: profile.agent.effort } : {}),
-  reviewInstructions: profile.instructions,
-});
+export const sessionAgent = (
+  config: { roles: Roles } & AgentOverrides,
+  role: SessionRole,
+): { agent: string; model?: string; effort?: string } => {
+  const { group } = ROLES[role];
+  const own = config.roles[role].agent;
+  const agent = config[`${group}Agent`] ?? own.harness;
+  const keep = agent === own.harness;
+  const model = config[`${group}Model`] ?? (keep ? own.model : undefined);
+  const effort = config[`${group}Effort`] ?? (keep ? own.effort : undefined);
+  return {
+    agent,
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+  };
+};

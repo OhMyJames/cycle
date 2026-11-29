@@ -22,16 +22,30 @@ bun cloud/loop/src/pipeline-cli.ts stats       # 自主完成率（只算 Loop �
 
 前提：Cycle daemon 在运行（`$CYCLE_HOME/daemon.sock`），`agy` 与 `claude` 已登录，`gh` 已登录，能推 `origin`。
 
-配置文件可选字段：`planUrl`、`autoLabel`（默认 `auto`）、`featureType`、`bugType`（默认 `Feature`、`Bug`，按名字在 `get_project` 里找类型 id）、`devAgent`、`qaAgent`（默认 `claude`）、`reviewAgent`（默认取 reviewer 角色定义里的 `agent.harness`，见下面的"角色定义"）。`devModel`、`qaModel`、`reviewModel`、`devEffort`、`qaEffort`、`reviewEffort`（可选，非空字符串）：按角色指定会话的模型和思考强度，创建会话后通过 `setConfig` 设置；省略表示沿用 agent 默认配置，空白串校验失败。必填项缺失时启动报错并指出缺哪一项。不再读 `AUTO_LOOP_*` 环境变量；`CYCLE_HOME`、`CYCLE_SOCKET` 仍用于找 daemon。`workers`（正整数，可选）：该 Project 的 worker 数，命令行 `--workers N` 优先，都没有为 1；写错时启动报错并指出是哪个 Project。改配置后重启生效。
+配置文件可选字段：`planUrl`、`autoLabel`（默认 `auto`）、`featureType`、`bugType`（默认 `Feature`、`Bug`，按名字在 `get_project` 里找类型 id）、`devAgent`、`qaAgent`、`reviewAgent`，`devModel`、`qaModel`、`reviewModel`，`devEffort`、`qaEffort`、`reviewEffort`（都可选，非空字符串，空白串校验失败）：写了就覆盖一组角色的角色定义（见下面的"角色定义"），没写就用角色定义里的；模型和思考强度在创建会话后通过 `setConfig` 设置。必填项缺失时启动报错并指出缺哪一项。不再读 `AUTO_LOOP_*` 环境变量；`CYCLE_HOME`、`CYCLE_SOCKET` 仍用于找 daemon。`workers`（正整数，可选）：该 Project 的 worker 数，命令行 `--workers N` 优先，都没有为 1；写错时启动报错并指出是哪个 Project。改配置后重启生效。
 
 ## 角色定义（Role Profile）
 
-一个角色一个文件，放在 `cloud/loop/roles/<id>.md`：YAML 头加正文，读取和校验在 `src/roles.ts`。目前只有 PR 评审（`reviewer.md`）迁了过来，其余角色仍用 `src/prompts/` 和上面的 `devAgent` 等字段。理由和后续计划见 [决定笔记](../../.agents/notes/2026-11-28-loop-role-profiles-and-executors.md)。
+一个角色一个文件，放在 `cloud/loop/roles/<id>.md`：YAML 头加正文，读取和校验在 `src/roles.ts`。每个会话角色（`SessionRole`）都有一个，对应关系、各自要交的结论和权限写在 `src/roles.ts` 的 `ROLES` 里：
 
-- 头部字段只有这些，多写一个字段、少写必填字段或值不合法都会让 Loop 启动失败：`id`（等于文件名）、`description`、`produces`（这个角色交出的结论格式，Loop 的代码按它解析，目前只有 `review-verdict`）、`access`（`readonly` 或 `write`）、`agent`（`harness` 是 daemon 的 agent id，可选 `model`、`effort`）。这个目录不经 biome 格式化（`biome.json` 里排除了），因为 biome 会把头部里缩进的 YAML 压平。
-- 正文是角色的常驻指令。每次任务的输入（工单、diff、验收条件、CI）和结论格式（`<review>` 块、三种结论的含义、"What I checked"）由代码追加，不写在这里：改角色定义能改评审怎么做，不能改 Loop 怎么对待评审结果。
-- 每个步骤声明它要的结论格式和权限；角色定义对不上（例如给评审写成 `access: write`）时 Loop 拒绝启动。只读仍由权限模式、命令策略和工作区快照在代码里执行，`access` 不能放宽它们。
-- loop.json 的 `reviewAgent`、`reviewModel`、`reviewEffort` 写了就覆盖角色定义里的对应值。只改 `reviewAgent` 时，角色定义里的 `model`、`effort` 仍会生效，换 agent 时一起写上模型。
+| 会话角色        | 文件               | 交出（`produces`） | 权限       | loop.json 里覆盖它的字段 |
+| --------------- | ------------------ | ------------------ | ---------- | ------------------------ |
+| `dev`           | `dev.md`           | `progress`         | `write`    | `dev*`                   |
+| `graph_planner` | `graph-planner.md` | `task-graph`       | `readonly` | `dev*`                   |
+| `research`      | `researcher.md`    | `research-report`  | `readonly` | `dev*`                   |
+| `triage`        | `triage.md`        | `triage`           | `readonly` | `dev*`                   |
+| `shape`         | `shaper.md`        | `shape`            | `readonly` | `dev*`                   |
+| `qa`            | `qa.md`            | `verdict`          | `readonly` | `qa*`                    |
+| `research_qa`   | `research-qa.md`   | `verdict`          | `readonly` | `qa*`                    |
+| `shape_qa`      | `shape-qa.md`      | `verdict`          | `readonly` | `qa*`                    |
+| `review`        | `reviewer.md`      | `review-verdict`   | `readonly` | `review*`                |
+
+理由和后续计划见 [决定笔记](../../.agents/notes/2026-11-28-loop-role-profiles-and-executors.md)。
+
+- 头部字段只有这些，多写一个字段、少写必填字段或值不合法都会让 Loop 启动失败：`id`（等于文件名）、`description`、`produces`（这个角色交出的结论格式，Loop 的代码按它解析，取值见上表）、`access`（`readonly` 或 `write`）、`agent`（`harness` 是 daemon 的 agent id，可选 `model`、`effort`）。这个目录不经 biome 格式化（`biome.json` 里排除了），因为 biome 会把头部里缩进的 YAML 压平。
+- 正文是角色的常驻指令。每次任务的输入（工单、diff、验收条件、CI）和结论格式（`<review>` 块、三种结论的含义、"What I checked"）由代码追加，不写在这里：改角色定义能改一个角色怎么做，不能改 Loop 怎么对待它的结论。一个会话的第一条消息以角色定义的正文开头（开发会话被接替时的新会话也是）；同一会话里后面的回合（修复、继续、冲突）不再重复。
+- 每个步骤声明它要的结论格式和权限；角色定义对不上（例如给评审写成 `access: write`，或给开发写成 `readonly`）时 Loop 拒绝启动。只读仍由权限模式、命令策略和工作区快照在代码里执行，`access` 不能放宽它们。
+- loop.json 的 `devAgent` 等字段按上表的组覆盖角色定义（和有角色定义之前覆盖的角色相同）。loop.json 指定的 agent 和角色定义里的不同时，角色定义里的 `model`、`effort` 不再使用（它们是那个 agent 的模型），只用 loop.json 写的。
 - `cloud/loop/roles/` 在合并下限（path floor）里：改角色指令的 PR 一律由人合并。读取和检查它的 `src/roles.ts` 不在里面。
 
 ## 把旧状态导入 SQLite（CYC-476）

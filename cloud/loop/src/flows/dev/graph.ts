@@ -34,6 +34,7 @@ import {
   parseProgress,
   parseQuestion,
 } from "../../prompts/index.ts";
+import { sessionAgent } from "../../roles.ts";
 import type { RunPatch } from "../../store.ts";
 import { type Issue, SessionLost, type TurnResult } from "../../types.ts";
 import { type DevRun, type FlowHost, type Save, where } from "./context.ts";
@@ -74,9 +75,7 @@ const ensureNodeSession = async (
   const created = await h.d.sessions.create({
     role: "dev",
     run: run.key,
-    agent: config.devAgent,
-    ...(config.devModel ? { model: config.devModel } : {}),
-    ...(config.devEffort ? { effort: config.devEffort } : {}),
+    ...sessionAgent(config, "dev"),
     title: `[${run.key} · ${node.id}] Dev`,
     cwd: config.repoRoot,
     worktree: { base: config.baseRef, name: branchOf(issue.number) },
@@ -129,14 +128,12 @@ async function sizeSmallItem(
     const created = await h.d.sessions.create({
       role: "graph_planner",
       run: run.key,
-      agent: config.devAgent,
-      ...(config.devModel ? { model: config.devModel } : {}),
-      ...(config.devEffort ? { effort: config.devEffort } : {}),
+      ...sessionAgent(config, "graph_planner"),
       title: `[${run.key}] Graph Planner`,
       cwd: config.repoRoot,
       worktree: { base: config.baseRef, name: branchOf(issue.number) },
     });
-    let prompt = graphPlannerBrief(issue);
+    let prompt = graphPlannerBrief(config.roles.graph_planner.instructions, issue);
     while (turns < PLANNER_MAX_TURNS) {
       turns++;
       const result = await h.turn(run.key, created.sessionId, prompt, {
@@ -280,7 +277,7 @@ export async function nodeDev(
       ? nodeFixBrief(node, node.rounds, node.lastError)
       : byPerson
         ? continueBrief(issue, true)
-        : nodeDevBrief(issue, graph, node, gitLog, fullDocs));
+        : nodeDevBrief(config.roles.dev.instructions, issue, graph, node, gitLog, fullDocs));
 
   let result: TurnResult;
   try {
@@ -294,9 +291,7 @@ export async function nodeDev(
     const created = await h.d.sessions.create({
       role: "dev",
       run: run.key,
-      agent: config.devAgent,
-      ...(config.devModel ? { model: config.devModel } : {}),
-      ...(config.devEffort ? { effort: config.devEffort } : {}),
+      ...sessionAgent(config, "dev"),
       title: `[${run.key} · ${node.id}] Dev`,
       cwd: config.repoRoot,
       worktree: { base: config.baseRef, name: branchOf(issue.number) },
@@ -319,7 +314,8 @@ export async function nodeDev(
     result = await h.turn(
       run.key,
       sessionId,
-      notice + nodeHandoffBrief(issue, graph, node, gitLog, fullDocs),
+      notice +
+        nodeHandoffBrief(config.roles.dev.instructions, issue, graph, node, gitLog, fullDocs),
       { role: "dev", worktree, timeoutMs: config.turnTimeoutMs },
     );
   }

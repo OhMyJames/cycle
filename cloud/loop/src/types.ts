@@ -1,7 +1,7 @@
 // The seams of the loop. Everything that touches the world (the tracker, the daemon, git, the shell, the clock) is
 // behind one of these, so the pipeline's decisions can be tested with fakes (`bun test` must not reach out).
 
-import { reviewConfigOf, reviewerProfile } from "./roles.ts";
+import { type AgentOverrides, loadRoles, type Roles } from "./roles.ts";
 
 export type Priority = "urgent" | "high" | "medium" | "low";
 
@@ -142,7 +142,7 @@ export interface Clock {
 
 export type Logger = (line: string) => void;
 
-export type Config = {
+export type Config = AgentOverrides & {
   /** The repository the loop works on: the main checkout, where `git fetch` runs and worktrees are made. */
   repoRoot: string;
   /** Where run records, criteria, progress notes and the event log live. Never inside a worktree. */
@@ -208,18 +208,8 @@ export type Config = {
   turnTimeoutMs: number;
   /** One verification command. */
   commandTimeoutMs: number;
-  devAgent: string;
-  qaAgent: string;
-  reviewAgent: string;
-  /** The reviewer Role Profile's instructions (`cloud/loop/roles/reviewer.md`). */
-  reviewInstructions: string;
-  /** Model and effort per role; not set means the agent's default. */
-  devModel?: string;
-  qaModel?: string;
-  reviewModel?: string;
-  devEffort?: string;
-  qaEffort?: string;
-  reviewEffort?: string;
+  /** Every session role's Role Profile (`cloud/loop/roles/`): its instructions, access and agent. */
+  roles: Roles;
   /** Read and write nothing in the tracker or the repository: print what would happen. */
   dryRun: boolean;
   /**
@@ -314,9 +304,7 @@ export const defaultConfig = (
   mergeTimeoutMs: 10 * 60_000,
   turnTimeoutMs: 30 * 60_000,
   commandTimeoutMs: 20 * 60_000,
-  devAgent: "claude",
-  qaAgent: "claude",
-  ...reviewConfigOf(reviewerProfile()),
+  roles: loadRoles(),
   dryRun: false,
   fullFlowLabelId: null,
   docsBase: null,

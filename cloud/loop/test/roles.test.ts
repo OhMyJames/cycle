@@ -1,11 +1,7 @@
 import { expect, test } from "bun:test";
-import {
-  checkRole,
-  parseRoleProfile,
-  REVIEW_NEEDS,
-  reviewConfigOf,
-  reviewerProfile,
-} from "../src/roles.ts";
+import { readOnlyMode } from "../src/ports/sessions.ts";
+import { checkRole, loadRoles, parseRoleProfile, ROLES, sessionAgent } from "../src/roles.ts";
+import type { SessionRole } from "../src/types.ts";
 import { config } from "./helpers.ts";
 
 const profile = (header: string, body = "Do the review.") => `---\n${header}\n---\n${body}\n`;
@@ -17,6 +13,7 @@ agent:
   harness: codex
   model: gpt-5.4
   effort: high`;
+const ALL = Object.keys(ROLES) as SessionRole[];
 
 test("a profile is its YAML header and its body as the instructions", () => {
   const p = parseRoleProfile(profile(REVIEWER, "Line one.\n\nLine two."), "t.md");
@@ -51,43 +48,102 @@ test("a field the loop does not use, a missing field, a bad value or an empty bo
   expect(() => parseRoleProfile(profile("id: [unclosed"), "r.md")).toThrow(/YAML/);
 });
 
-test("a step refuses a profile that may write where it allows only reading, or that answers in another shape", () => {
+test("a step takes only a profile with its answer and exactly its access", () => {
+  const reader = parseRoleProfile(profile(REVIEWER), "r.md");
   const writer = parseRoleProfile(
     profile(REVIEWER.replace("access: readonly", "access: write")),
     "w.md",
   );
-  expect(() => checkRole(writer, REVIEW_NEEDS, "w.md")).toThrow(/only readonly/);
-  const reader = parseRoleProfile(profile(REVIEWER), "r.md");
-  expect(checkRole(reader, REVIEW_NEEDS, "r.md")).toBe(reader);
-});
-
-test("the shipped reviewer is read-only, answers a review verdict, and tells the session it is read-only", () => {
-  const p = reviewerProfile();
-  expect(p.id).toBe("reviewer");
-  expect(p.access).toBe("readonly");
-  expect(p.produces).toBe("review-verdict");
-  expect(p.instructions).toContain("READ-ONLY");
-  expect(p.instructions).toContain("REVIEW.md");
-  // The contract stays in code, not in the profile.
-  expect(p.instructions).not.toContain("<review>");
-});
-
-test("the review config comes from the profile; loop.json's fields are spread over it", () => {
-  const fromCodex = reviewConfigOf(parseRoleProfile(profile(REVIEWER, "Be strict."), "r.md"));
-  expect(fromCodex).toEqual({
-    reviewAgent: "codex",
-    reviewModel: "gpt-5.4",
-    reviewEffort: "high",
-    reviewInstructions: "Be strict.",
-  });
-  const bare = reviewConfigOf(
-    parseRoleProfile(profile(REVIEWER.replace("\n  model: gpt-5.4\n  effort: high", "")), "r.md"),
+  expect(checkRole(reader, ROLES.review.needs, "r.md")).toBe(reader);
+  expect(() => checkRole(writer, ROLES.review.needs, "w.md")).toThrow(/needs readonly/);
+  // A read-only profile cannot be the developer: the policy would refuse every write it makes.
+  expect(() => checkRole({ ...reader, produces: "progress" }, ROLES.dev.needs, "d.md")).toThrow(
+    /needs write/,
   );
-  expect("reviewModel" in bare || "reviewEffort" in bare).toBe(false);
+  expect(() => checkRole(reader, ROLES.qa.needs, "q.md")).toThrow(/reads verdict/);
+});
 
-  // Without loop.json fields the defaults are the shipped profile's; assemble.ts spreads loop.json's over them.
-  const base = config();
-  expect(base.reviewAgent).toBe(reviewerProfile().agent.harness);
-  expect(base.reviewModel).toBe(reviewerProfile().agent.model);
-  expect(base.reviewInstructions).toBe(reviewerProfile().instructions);
+test("every role has a shipped profile, and its access is what the session policy enforces", () => {
+  const roles = loadRoles();
+  for (const role of ALL) {
+    const p = roles[role];
+    expect(p.id).toBe(ROLES[role].id);
+    expect(p.produces).toBe(ROLES[role].needs.produces);
+    // ports/sessions.ts puts exactly the read-only roles in a mode that asks the policy (READ_ONLY_ROLES).
+    expect(p.access === "readonly").toBe(readOnlyMode(role, "claude") !== undefined);
+  }
+});
+
+test("the shipped instructions hold no answer format: those stay in code with what reads them", () => {
+  const roles = loadRoles();
+  for (const role of ALL) {
+    const text = roles[role].instructions;
+    for (const block of [
+      "<review>",
+      "<verdict>",
+      "<progress>",
+      "<triage>",
+      "<summary>",
+      "<split>",
+      "```json",
+      "What I checked",
+    ])
+      if (!(role === "qa" && block === "What I checked")) expect(text).not.toContain(block);
+    expect(text).not.toContain("${");
+  }
+  expect(roles.review.instructions).toContain("READ-ONLY");
+  expect(roles.qa.instructions).toContain("READ-ONLY");
+  expect(roles.dev.instructions).toContain("Do not push");
+});
+
+test("agents resolve as before Role Profiles: loop.json's dev, qa and review fields cover the same roles", () => {
+  // Before: devAgent for dev, graph planner, research, triage and shaping; qaAgent for the three QA roles;
+  // reviewAgent for the review; each "claude" when not written, and model and effort only from loop.json.
+  const before = (
+    o: Record<string, string | undefined>,
+    role: SessionRole,
+  ): { agent: string; model?: string; effort?: string } => {
+    const group = ["qa", "research_qa", "shape_qa"].includes(role)
+      ? "qa"
+      : role === "review"
+        ? "review"
+        : "dev";
+    const model = o[`${group}Model`];
+    const effort = o[`${group}Effort`];
+    return {
+      agent: o[`${group}Agent`] ?? "claude",
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+    };
+  };
+  const cases: Record<string, string>[] = [
+    {},
+    { devAgent: "codex" },
+    { qaAgent: "agy", qaModel: "m", qaEffort: "high" },
+    { reviewAgent: "codex", devModel: "opus", devEffort: "low" },
+  ];
+  for (const over of cases)
+    for (const role of ALL)
+      expect({ role, ...sessionAgent(config(over), role) }).toEqual({
+        role,
+        ...before(over, role),
+      });
+});
+
+test("a profile's model and effort go with its own agent only", () => {
+  const own = parseRoleProfile(profile(REVIEWER), "r.md");
+  const roles = { ...loadRoles(), review: own };
+  expect(sessionAgent(config({ roles }), "review")).toEqual({
+    agent: "codex",
+    model: "gpt-5.4",
+    effort: "high",
+  });
+  // loop.json names another agent: the profile's codex model is not sent to it.
+  expect(sessionAgent(config({ roles, reviewAgent: "claude" }), "review")).toEqual({
+    agent: "claude",
+  });
+  // loop.json names the same agent: the profile's model stays unless loop.json gives one.
+  expect(
+    sessionAgent(config({ roles, reviewAgent: "codex", reviewModel: "gpt-5.5" }), "review"),
+  ).toEqual({ agent: "codex", model: "gpt-5.5", effort: "high" });
 });
