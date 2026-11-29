@@ -217,6 +217,12 @@ export class SupervisorWatchdog {
     return { drained: true };
   }
 
+  /** A second SIGTERM to the Work loop: it releases its locks and leaves now (handleStopSignals); runs resume from loop.db. */
+  forceStop(): void {
+    const pid = this.pid;
+    if (pid !== null) this.#o.proc.signal(pid, "SIGTERM");
+  }
+
   #latestBeatMs(): number | null {
     let latest: number | null = null;
     for (const proj of this.#o.projects) {
