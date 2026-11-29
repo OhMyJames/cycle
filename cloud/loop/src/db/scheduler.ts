@@ -234,6 +234,16 @@ export class NodeScheduler {
     return this.#db.transaction(() => this.#requeue(this.#leases.reapOwner(owner, reason)))();
   }
 
+  /** The agent for one node exited without reporting: only the lease owner may requeue it, once (retryable). */
+  agentExited(runKey: string, nodeId: string, owner: string, reason: string): boolean {
+    return this.#db.transaction(() => {
+      const lease = this.#leases.forNode(runKey, nodeId);
+      if (lease === undefined || lease.owner !== owner) return false;
+      if (!this.#leases.end(lease.id, "daemon_lost", reason)) return false;
+      return this.#requeue([this.#leases.get(lease.id) as Lease]).length > 0;
+    })();
+  }
+
   #requeue(lost: Lease[]): NodeSlot[] {
     const out: NodeSlot[] = [];
     for (const l of lost) {

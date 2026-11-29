@@ -29,6 +29,7 @@ import {
   RunStore,
   writeAtomic,
 } from "../store.ts";
+import { DaemonHub } from "./daemon-hub.ts";
 import { DB_FILE, openDb } from "./db.ts";
 import { LeaseOps } from "./leases.ts";
 import { NodeScheduler } from "./scheduler.ts";
@@ -1106,6 +1107,11 @@ export class SqliteStore implements LoopStore {
   /** Node scheduling on top of the run leases (CYC-575). */
   scheduler(): NodeScheduler {
     return new NodeScheduler(this.#ops.db, this.#ops.now, this.#ops.leases);
+  }
+
+  /** Daemon registration, heartbeats, agent exit and the recovery pass (CYC-575). */
+  hub(): DaemonHub {
+    return new DaemonHub(this.#ops.leases, this.scheduler());
   }
 
   /**
