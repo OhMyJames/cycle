@@ -161,6 +161,19 @@ export class Runtime {
     return connection;
   }
 
+  /** The locations that are connected now (for the team models, CYC-302). */
+  connectedIds(): string[] {
+    return [...this.#connections]
+      .filter(([, c]) => c.status.state === "connected")
+      .map(([id]) => id);
+  }
+
+  /** The client of a location that is connected, or undefined. */
+  connectedClient(locationId: string): CycleClient | undefined {
+    const connection = this.#connections.get(locationId);
+    return connection?.status.state === "connected" ? connection.client : undefined;
+  }
+
   /** Whether `connection` is still the one of its location: not closed, removed or replaced since. */
   isCurrent(locationId: string, connection: Connection): boolean {
     return this.#connections.get(locationId) === connection;
@@ -307,6 +320,7 @@ export class Runtime {
         agentAuthCompleted: (completed) => this.#hooks.authCompleted(locationId, completed),
         connectorsChanged: () => this.emit({ type: "connectors", locationId }),
         providersChanged: () => this.emit({ type: "providers", locationId }),
+        teamChanged: () => this.emit({ type: "team", locationId }),
         daemonUpdate: (state) => this.emit(drainingEvent(locationId, state)),
         pluginsChanged: (agentId) => this.emit({ type: "plugins", locationId, agentId }),
         planUsage: (agent, usage) => this.emit({ type: "plan-usage", locationId, agent, usage }),

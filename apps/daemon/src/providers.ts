@@ -12,6 +12,7 @@ import {
   providerKinds,
   splitModelRef,
   startGateway,
+  TEAM_MODEL_PREFIX,
 } from "@cycle/model-gateway";
 import {
   CUSTOM_PROVIDER_KIND,
@@ -27,6 +28,7 @@ import {
 import { z } from "zod";
 import { INVALID_PARAMS, RpcError } from "./errors.ts";
 import { JsonFile, readJsonFile } from "./json-file.ts";
+import type { TeamProvider } from "./team-provider.ts";
 
 const FileSchema = z.object({
   version: z.literal(1),
@@ -133,18 +135,26 @@ export class ModelProviders {
   #gateway: Gateway | undefined;
   #token: string | undefined;
   #closed = false;
+  /** The company's models, kept apart from `providers.json` (docs/protocol.md §10). */
+  readonly team: TeamProvider | undefined;
 
-  private constructor(path: string, providers: readonly ProviderConfig[]) {
+  private constructor(
+    path: string,
+    providers: readonly ProviderConfig[],
+    team: TeamProvider | undefined,
+  ) {
     this.#file = new JsonFile(path, providers, (value) => ({ version: 1, providers: value }));
+    this.team = team;
+    team?.onChange(() => this.#changed());
   }
 
-  static async load(path: string): Promise<ModelProviders> {
+  static async load(path: string, team?: TeamProvider): Promise<ModelProviders> {
     const parsed = await readJsonFile(
       path,
       FileSchema,
       (detail) => new ProvidersUnreadableError(path, detail),
     );
-    return new ModelProviders(path, parsed?.providers ?? []);
+    return new ModelProviders(path, parsed?.providers ?? [], team);
   }
 
   /** Called after a provider is saved or removed. */
@@ -167,7 +177,7 @@ export class ModelProviders {
 
   /** Every model the owner chose, as a session can choose it. */
   models(): ProviderModelInfo[] {
-    return this.#file.value.flatMap(modelInfos);
+    return [...this.#file.value.flatMap(modelInfos), ...(this.team?.models() ?? [])];
   }
 
   async save(draftInput: ModelProviderDraft): Promise<ModelProvider> {
@@ -235,6 +245,8 @@ export class ModelProviders {
       token,
       resolve: (ref) => {
         const parts = splitModelRef(ref);
+        if (parts?.providerId === TEAM_MODEL_PREFIX)
+          return this.team?.resolve(parts.modelId) ?? null;
         const config = parts && this.#file.value.find(({ id }) => id === parts.providerId);
         const model = config && parts ? piModel(config, parts.modelId) : null;
         return config && model ? { model, apiKey: config.apiKey } : null;
@@ -248,6 +260,7 @@ export class ModelProviders {
     this.#gateway?.stop();
     this.#gateway = undefined;
     await this.#file.flush();
+    await this.team?.close();
   }
 
   #changed(): void {
@@ -257,7 +270,8 @@ export class ModelProviders {
   /** An id no provider has: it names the provider in every model id, so it never changes. */
   #newId(providers: readonly ProviderConfig[], from: string): string {
     const base = slug(from) || "provider";
-    const taken = new Set(providers.map((provider) => provider.id));
+    // `team` is the company's models' own: a provider of the owner's never takes it.
+    const taken = new Set([TEAM_MODEL_PREFIX, ...providers.map((provider) => provider.id)]);
     let id = base;
     for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
     return id;

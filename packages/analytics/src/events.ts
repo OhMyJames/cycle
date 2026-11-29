@@ -43,6 +43,7 @@ const settingsSection = z.enum([
   "shortcuts",
   "subscriptions",
   "api_keys",
+  "team",
   "harness",
 ]);
 /** The sections of the Connectors page (CYCL-82): fixed words, as `CONNECTORS_SECTIONS` of @cycle/ui lists them. */
@@ -338,6 +339,27 @@ export const EVENTS = {
   location_connection: o({
     kind: location,
     state: z.enum(["connected", "reconnecting", "closed"]),
+  }),
+
+  /** The team models of a location were read from the company gateway (CYC-302). Fixed words; never a model id, URL or error text. */
+  team_models_synced: o({
+    result: z.enum(["ok", "error"]),
+    reason: z.enum([
+      "none",
+      "unauthorized",
+      "unreachable",
+      "gateway_error",
+      "empty_catalog",
+      "other",
+    ]),
+    trigger: z.enum(["auto", "reconnect", "refresh"]),
+    location,
+    model_count: count,
+  }),
+  /** A location's team key was removed (CYC-302). `revoke_result`: whether the key was revoked at the gateway. */
+  team_models_cleared: o({
+    trigger: z.enum(["sign_out", "account_switched", "mismatch"]),
+    revoke_result: z.enum(["ok", "failed", "skipped"]),
   }),
 
   // ---- sessions ----

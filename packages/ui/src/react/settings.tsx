@@ -43,6 +43,7 @@ import { MOD } from "./sidebar.tsx";
 import { LOCATION_STATE, StatusDot } from "./status.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { SubscriptionsSection } from "./subscriptions.tsx";
+import { TeamSection } from "./team-models.tsx";
 import { Tip } from "./tip.tsx";
 import { updateLine } from "./update.tsx";
 import { VaultSection } from "./vault.tsx";
@@ -132,14 +133,11 @@ export function SettingsPage(props: SettingsPageProps) {
       group: providersGroup,
       content: <ApiKeysSection {...location} />,
     },
-    // The team's gateway comes later: listed so it is known to come, and not yet there to choose.
     {
       id: "team",
       label: t("settings.section.team"),
       group: providersGroup,
-      disabled: true,
-      note: t("settings.section.soon"),
-      content: null,
+      content: <TeamSection {...location} />,
     },
   ];
 

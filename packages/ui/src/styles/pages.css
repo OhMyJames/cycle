@@ -4001,3 +4001,34 @@ div[data-slot="loop-notice-open"]:hover {
 [data-kind="loop-operator-actions"] [data-undone] [data-slot="loop-notice-detail"] {
   text-decoration: line-through;
 }
+
+/* The Team page (CYC-302): the actions of the state row, a note under it, and the models by maker. */
+[data-slot="team-actions"] {
+  display: flex;
+  gap: 0.5rem;
+}
+
+[data-slot="team-note"] {
+  margin: 0;
+  color: var(--cycle-text-secondary);
+}
+
+[data-slot="team-note"][data-tone="danger"] {
+  color: var(--cycle-danger);
+}
+
+[data-slot="team-vendor"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+[data-slot="team-vendor-name"] {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+[data-slot="team-vendor"] [data-slot="page-row-description"] {
+  font-variant-numeric: tabular-nums;
+}

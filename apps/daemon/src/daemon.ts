@@ -83,6 +83,7 @@ import {
   optionsCachePath,
   providersPath,
   sessionsDir,
+  teamProviderPath,
   trustPath,
 } from "./data-dir.ts";
 import { AgentDefaults } from "./defaults-file.ts";
@@ -122,6 +123,7 @@ import {
   mentionsSession,
 } from "./session-mentions.ts";
 import type { AgentHome } from "./storage.ts";
+import { TeamProvider } from "./team-provider.ts";
 import {
   accountShell,
   Terminals,
@@ -339,6 +341,7 @@ export class Daemon {
     connectors.useWorktrees(worktrees, ["codex", "agy"]);
     this.#modelProviders = modelProviders;
     modelProviders.onChange(() => this.#clients.broadcast(NOTIFICATIONS.providersChanged, {}));
+    modelProviders.team?.onChange(() => this.#clients.broadcast(NOTIFICATIONS.teamChanged, {}));
     this.#terminals = new Terminals({
       ...(options.terminals ?? defaultTerminals(process.env)),
       log: this.#log,
@@ -373,7 +376,10 @@ export class Daemon {
   ): Promise<Daemon> {
     // The daemon owns the one AgentSettings: the harnesses are made with it, so a runtime change it saves is what they read.
     const agentSettings = await AgentSettings.load(agentSettingsPath(options.dataDir), options.log);
-    const providers = await ModelProviders.load(providersPath(options.dataDir));
+    const team = await TeamProvider.load(teamProviderPath(options.dataDir), {
+      ...(options.log !== undefined ? { log: options.log } : {}),
+    });
+    const providers = await ModelProviders.load(providersPath(options.dataDir), team);
     const agents =
       typeof options.agents === "function"
         ? options.agents(agentSettings, providers)

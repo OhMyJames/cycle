@@ -673,6 +673,28 @@ export type StorageCleanAnswer =
   | { cleaned: true; freedBytes: number }
   | { cleaned: false; problem: StorageCleanProblem; message: string };
 
+/** One company model, as the page lists it (mirrors `TeamModelSummary` of `@cycle/protocol`, CYC-302). */
+export type TeamModel = {
+  id: string;
+  ref: string;
+  name: string;
+  vendor: string;
+  vendorName: string;
+  contextWindow: number;
+  efforts: string[];
+};
+
+/** Where the company's models stand on a location. Never a key (mirrors `TeamStatus` of `@cycle/protocol`). */
+export type TeamStatus = {
+  state: "disconnected" | "connecting" | "connected" | "error";
+  sub: string | null;
+  tokenId: number | null;
+  label: string | null;
+  reason: "unauthorized" | "unreachable" | "gateway_error" | "empty_catalog" | "other" | null;
+  syncedAt: string | null;
+  models: TeamModel[];
+};
+
 /** A location's providers as last read: the ones the owner has, and the known services one can be made for. */
 export type ProvidersRead = { providers: ProviderInfo[]; kinds: ProviderKind[] };
 
@@ -901,6 +923,8 @@ export type AppEvent =
   | { type: "connectors"; locationId: string }
   /** The location's model providers changed, here or elsewhere: read them, and its agents, again. */
   | { type: "providers"; locationId: string }
+  /** The location's team models (the company's) changed, here or elsewhere: read their state again. */
+  | { type: "team"; locationId: string }
   /**
    * The location's daemon began draining for its own update, or stopped (`draining` absent: waiting, or switched;
    * docs/protocol.md §3, CYC-547). Waiting says nothing: it is short.
@@ -1230,6 +1254,12 @@ export type AppApi = {
   cleanStorage(locationId: string, agent: string): Promise<StorageCleanAnswer>;
   /** The location's model providers (keys named, never given). Fails when it is not connected or its daemon is too old. */
   listProviders(locationId: string): Promise<ProvidersRead>;
+  /** The state of the company's models on the location, and which they are. Never a key. */
+  teamModelsStatus(locationId: string): Promise<TeamStatus>;
+  /** Reads the company's model list again on the location. */
+  refreshTeamModels(locationId: string): Promise<TeamStatus>;
+  /** Makes the location a new key and hands it to its daemon. */
+  reconnectTeamModels(locationId: string): Promise<TeamStatus>;
   /** The models a known service is known to serve. Fails when it cannot be asked. */
   providerCatalog(locationId: string, kind: string): Promise<ProviderModel[]>;
   /** Adds a provider, or changes the one the draft's `id` names. The key goes to the daemon and is not kept here. */
@@ -1954,6 +1984,9 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   cancelConnectorAuth: true,
   signOutConnector: true,
   listProviders: true,
+  teamModelsStatus: true,
+  refreshTeamModels: true,
+  reconnectTeamModels: true,
   readStorage: true,
   cleanStorage: true,
   providerCatalog: true,

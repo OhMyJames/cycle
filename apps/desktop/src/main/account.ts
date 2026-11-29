@@ -89,7 +89,7 @@ export type AccountEvent =
   | "account_switched";
 
 /** What has to be done before an account's login ends: a service's credentials cleared (CYCL-162). */
-export type SignOutHook = (account: { sub: string }) => Promise<void>;
+export type SignOutHook = (account: { sub: string; switched: boolean }) => Promise<void>;
 
 /** Why an error happened, as a word: never its message, which may be the provider's. */
 const kindOf = (error: unknown): string =>
@@ -120,6 +120,13 @@ export class Account {
 
   status(): AccountStatus {
     return this.#status;
+  }
+
+  /** Who is signed in (the provider's subject), or undefined when nobody is. */
+  sub(): string | undefined {
+    return this.#status.open && this.#saved?.refreshToken !== undefined
+      ? this.#saved.sub
+      : undefined;
   }
 
   /** Runs before every sign-out, and before a sign-in as someone else replaces the login. Returns what removes it. */
@@ -295,7 +302,7 @@ export class Account {
       const previous = this.#saved;
       const switched = previous !== undefined && previous.sub !== identity.sub;
       // Someone else's login is ended as a sign-out ends it; the same person's old refresh token is only revoked.
-      if (switched) await this.#runHooks(previous);
+      if (switched) await this.#runHooks(previous, true);
       // Not waited for: offline it could take its whole timeout, and the new login does not depend on it.
       if (previous?.refreshToken !== undefined) void this.#revoke(previous.refreshToken);
       const saved: SavedAccount = {
@@ -439,10 +446,10 @@ export class Account {
     }
   }
 
-  async #runHooks(saved: SavedAccount): Promise<void> {
+  async #runHooks(saved: SavedAccount, switched = false): Promise<void> {
     for (const hook of [...this.#hooks]) {
       try {
-        await hook({ sub: saved.sub });
+        await hook({ sub: saved.sub, switched });
       } catch (error) {
         this.#log(`a sign-out step failed (${kindOf(error)})`);
       }
