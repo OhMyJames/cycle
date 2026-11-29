@@ -19,7 +19,7 @@ const KINDS: ReadonlySet<string> = new Set([
   "supervisor",
 ]);
 
-const keyOf = (n: LoopNotice): string => `${n.kind}:${n.identifier ?? ""}`;
+const keyOf = (n: LoopNotice): string => `${n.kind}:${n.identifier ?? `#${n.id}`}`;
 
 /**
  * The Notices to tell now: the ones of a told kind not in `before`, deduplicated by kind+ticket within the same poll

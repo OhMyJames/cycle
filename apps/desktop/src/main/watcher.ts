@@ -236,10 +236,13 @@ export class SessionWatcher {
     try {
       // What was said of a session that no longer asks (answered, gone, put away) is taken back.
       const now = new Map(sessions.map((s) => [s.sessionId, s]));
-      const cleared = [...before.keys()].filter((id) => {
-        const s = now.get(id);
-        return s === undefined || s.archived || s.state !== "requires_action";
-      });
+      const cleared = [...before.entries()]
+        .filter(([id, was]) => {
+          if (was.state !== "requires_action") return false;
+          const s = now.get(id);
+          return s === undefined || s.archived || s.state !== "requires_action";
+        })
+        .map(([id]) => id);
       if (cleared.length > 0) attention.dismiss(locationId, cleared);
       if (notices.length > 0) attention.notify({ locationId, notices });
     } catch {

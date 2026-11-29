@@ -123,7 +123,12 @@ export const notifyAttention = (deps: AttentionDeps): AttentionSink => ({
     }
   },
   dismiss: (locationId, sessionIds) => {
-    for (const id of sessionIds) shown.dismiss(`${locationId}/${id}`);
+    for (const id of sessionIds) {
+      shown.dismiss(`${locationId}/${id}`);
+      summarized.delete(`${locationId}/${id}`);
+    }
+    // The summary stands for its sessions: when none of them is left asking, it goes too.
+    if (summarized.size === 0) shown.dismiss(SUMMARY_KEY);
   },
 });
 
@@ -135,6 +140,7 @@ const summarize = (deps: AttentionDeps, list: AttentionNotice[]): void => {
   // One of the Loop sessions names where to go; without one, only the window comes back.
   const target = loops.find((n) => n.session.origin?.project && n.session.origin.run);
   for (const n of list) shown.dismiss(keyOf(n));
+  summarized = new Set(list.map(keyOf));
   shown.show(
     deps,
     SUMMARY_KEY,
@@ -151,6 +157,9 @@ const summarize = (deps: AttentionDeps, list: AttentionNotice[]): void => {
 };
 
 const SUMMARY_KEY = "attention/summary";
+
+/** The sessions the summary on show stands for. */
+let summarized = new Set<string>();
 
 /** How many notifications are being held, for the tests. */
 export const heldNotifications = (): number => shown.size;
