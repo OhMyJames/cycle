@@ -886,5 +886,11 @@ describe("compat request sanitization and scrubbing", () => {
     const out2 = await readErrorTextSafe(new Response(straddlingExtended), 32, [secret]);
     expect(out2).not.toContain(secret);
     expect(out2).not.toContain("bf-super-s");
+
+    // 3. Normal truncated text ending in a single character matching secret[0] is not mangled
+    const normalEndingInB = `${"x".repeat(32 + secret.length - 1)}b${"z".repeat(40)}`;
+    const out3 = await readErrorTextSafe(new Response(normalEndingInB), 32, [secret]);
+    expect(out3.endsWith("b")).toBe(true);
+    expect(out3).not.toContain("***");
   });
 });

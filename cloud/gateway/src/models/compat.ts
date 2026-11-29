@@ -161,7 +161,8 @@ export async function readErrorTextSafe(
     let longestMatch = 0;
     for (const secret of unique) {
       const maxLen = Math.min(secret.length - 1, out.length);
-      for (let len = maxLen; len > longestMatch; len--) {
+      const minLen = Math.min(4, secret.length - 1);
+      for (let len = maxLen; len >= minLen && len > longestMatch; len--) {
         if (out.endsWith(secret.slice(0, len))) {
           longestMatch = len;
           break;

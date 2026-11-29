@@ -1224,4 +1224,113 @@ describe("upstream error normalization and secret scrubbing", () => {
       error: { type: "upstream_unreachable" },
     });
   });
+
+  test("scrubs \\uXXXX JSON-escaped Bifrost API key in both catalog and inference error responses", async () => {
+    const escapedKey = "bf-key<secret>&123";
+    const jsonEscaped = "bf-key\\u003csecret\\u003e\\u0026123";
+    const auth = createAuthenticator({ store, key, baseUrl: BASE_URL });
+    const proxy = createModelsProxy({
+      auth,
+      bifrost: {
+        url: mockBaseUrl,
+        apiKey: escapedKey,
+        modelsTtlMs: 0,
+        modelsTimeoutMs: 5_000,
+      },
+    });
+
+    const payload = `{"error":{"type":"invalid_request","code":"bad_${jsonEscaped}","message":"failed for ${jsonEscaped}"}}`;
+
+    // Inference 400 path (relays both message and code)
+    nextHandler = () =>
+      new Response(payload, { status: 400, headers: { "content-type": "application/json" } });
+    const inferRes = await proxy.handle(
+      new Request(`${BASE_URL}/v1/responses`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${CLIENT_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "magpie/gpt-6.1-sol" }),
+      }),
+      "/v1/responses",
+    );
+    expect(inferRes?.status).toBe(400);
+    const inferText = await inferRes?.text();
+    expect(inferText).not.toContain(escapedKey);
+    expect(JSON.parse(inferText ?? "{}")).toMatchObject({
+      error: { type: "invalid_request", code: "bad_***", message: "failed for ***" },
+    });
+
+    // Catalog 500 path
+    nextHandler = () =>
+      new Response(payload, { status: 500, headers: { "content-type": "application/json" } });
+    const catRes = await proxy.handle(
+      new Request(`${BASE_URL}/v1/models`, {
+        headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
+      }),
+      "/v1/models",
+    );
+    expect(catRes?.status).toBe(502);
+    const catText = await catRes?.text();
+    expect(catText).not.toContain(escapedKey);
+    expect(JSON.parse(catText ?? "{}")).toMatchObject({
+      error: { type: "gateway_error", message: "failed for ***" },
+    });
+  });
+
+  test("maps upstream 401/403 with budget_exceeded marker to 502 upstream_auth_error rather than 402", async () => {
+    const errors: unknown[][] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args);
+    try {
+      for (const status of [401, 403] as const) {
+        nextHandler = () =>
+          Response.json(
+            { error: { type: "budget_exceeded", code: "insufficient_balance", message: "denied" } },
+            { status },
+          );
+        const proxy = makeProxy();
+        const res = await proxy.handle(
+          new Request(`${BASE_URL}/v1/responses`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${CLIENT_TOKEN}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ model: "magpie/gpt-6.1-sol" }),
+          }),
+          "/v1/responses",
+        );
+        expect(res?.status).toBe(502);
+        expect(await res?.json()).toMatchObject({ error: { type: "upstream_auth_error" } });
+      }
+      expect(errors.length).toBe(2);
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  test("forwards original body text verbatim when sanitizeInferenceBody makes no changes", async () => {
+    const rawBody = '{"model":"magpie/gpt-6.1-sol","seed":9007199254740993}';
+    let receivedRaw = "";
+    nextHandler = (_req, rec) => {
+      receivedRaw = rec.bodyText;
+      return Response.json({ id: "resp_1" });
+    };
+    const proxy = makeProxy();
+    const res = await proxy.handle(
+      new Request(`${BASE_URL}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${CLIENT_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: rawBody,
+      }),
+      "/v1/chat/completions",
+    );
+    expect(res?.status).toBe(200);
+    expect(receivedRaw).toBe(rawBody);
+  });
 });

@@ -87,21 +87,28 @@ type ParsedUpstreamError = {
   code?: string;
 };
 
-function parseUpstreamError(safeText: string): ParsedUpstreamError {
+function parseUpstreamError(
+  safeText: string,
+  secrets: readonly (string | undefined | null)[],
+): ParsedUpstreamError {
   const trimmed = safeText.trim();
   if (trimmed === "") return {};
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (isRecord(parsed)) {
       const inner = isRecord(parsed.error) ? parsed.error : parsed;
+      // Scrub again after JSON.parse so \uXXXX-escaped secrets (e.g. Go escaping <, >, &) cannot survive decoding.
       const rawMessage =
         asNonEmptyString(inner.message) ??
         asNonEmptyString(parsed.message) ??
         (typeof parsed.error === "string" ? asNonEmptyString(parsed.error) : undefined);
-      const type = asNonEmptyString(inner.type) ?? asNonEmptyString(parsed.type);
-      const code = asNonEmptyString(inner.code) ?? asNonEmptyString(parsed.code);
+      const rawType = asNonEmptyString(inner.type) ?? asNonEmptyString(parsed.type);
+      const rawCode = asNonEmptyString(inner.code) ?? asNonEmptyString(parsed.code);
+      const message = rawMessage ? scrub(rawMessage, secrets).slice(0, 1000) : undefined;
+      const type = rawType ? scrub(rawType, secrets) : undefined;
+      const code = rawCode ? scrub(rawCode, secrets) : undefined;
       return {
-        ...(rawMessage ? { message: rawMessage.slice(0, 1000) } : {}),
+        ...(message ? { message } : {}),
         ...(type ? { type } : {}),
         ...(code ? { code } : {}),
       };
@@ -109,7 +116,7 @@ function parseUpstreamError(safeText: string): ParsedUpstreamError {
   } catch {
     // Upstream returned plain text or HTML; relay a bounded scrubbed snippet.
   }
-  return { message: trimmed.slice(0, 500) };
+  return { message: scrub(trimmed, secrets).slice(0, 500) };
 }
 
 type UpstreamEndpointKind = "catalog" | "inference";
@@ -138,10 +145,22 @@ function mapUpstreamError(input: {
   }
 
   const safeText = scrub(input.rawBodyText, input.secrets);
-  const parsed = parseUpstreamError(safeText);
+  const parsed = parseUpstreamError(safeText, input.secrets);
   const status = input.status;
   const typeLower = (parsed.type ?? "").toLowerCase();
   const codeLower = (parsed.code ?? "").toLowerCase();
+
+  // Upstream 401/403 reflect the gateway's own Bifrost credential, never the caller's token or account status.
+  // Checked before budget/other heuristics so a credential rejection never masquerades as 402/429.
+  if (status === 401 || status === 403) {
+    console.error("bifrost upstream auth failed");
+    return errorResponse(
+      502,
+      "upstream_auth_error",
+      "The upstream model gateway rejected the gateway credential.",
+      { headers: baseHeaders },
+    );
+  }
 
   const isBudgetError =
     typeLower.includes("budget_exceeded") ||
@@ -157,17 +176,6 @@ function mapUpstreamError(input: {
       "budget_exceeded",
       parsed.message ?? "Upstream model budget exceeded.",
       { headers },
-    );
-  }
-
-  // Upstream 401/403 reflect the gateway's own Bifrost credential, never the caller's token or account status.
-  if (status === 401 || status === 403) {
-    console.error("bifrost upstream auth failed");
-    return errorResponse(
-      502,
-      "upstream_auth_error",
-      "The upstream model gateway rejected the gateway credential.",
-      { headers: baseHeaders },
     );
   }
 
@@ -393,12 +401,13 @@ export function createModelsProxy(deps: {
     const headersController = new AbortController();
     const headersTimer = setTimeout(() => headersController.abort(), upstreamHeadersTimeoutMs);
     const upstreamSignal = AbortSignal.any([request.signal, headersController.signal]);
+    const forwardBody = sanitized === parsed ? bodyRead.text : JSON.stringify(sanitized);
     let upstream: Response;
     try {
       upstream = await doFetch(upstreamUrl, {
         method: "POST",
         headers: upstreamHeaders,
-        body: JSON.stringify(sanitized),
+        body: forwardBody,
         redirect: "error",
         signal: upstreamSignal,
       });
@@ -415,10 +424,17 @@ export function createModelsProxy(deps: {
 
     const traceId = upstream.headers.get("x-bifrost-trace-id") ?? undefined;
     if (!upstream.ok) {
-      const rawText = await readErrorTextSafe(upstream, MAX_UPSTREAM_ERROR_BYTES, [
-        bifrost.apiKey,
-        clientToken,
-      ]);
+      // Bound error-body read time so a stalled non-2xx upstream cannot hold the connection open forever.
+      const errorBodyTimer = setTimeout(() => headersController.abort(), bifrost.modelsTimeoutMs);
+      let rawText: string;
+      try {
+        rawText = await readErrorTextSafe(upstream, MAX_UPSTREAM_ERROR_BYTES, [
+          bifrost.apiKey,
+          clientToken,
+        ]);
+      } finally {
+        clearTimeout(errorBodyTimer);
+      }
       return mapUpstreamError({
         endpoint: "inference",
         status: upstream.status,
