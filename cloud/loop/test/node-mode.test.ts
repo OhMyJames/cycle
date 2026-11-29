@@ -18,6 +18,7 @@ const open = async (cfg?: unknown) => {
   store.leases().registerDaemon("d1", ["coder", "qa", "reviewer", "research"], ["claude"]);
   return { store, dir, s: store.scheduler(), hub: store.hub() };
 };
+const AGENTS = { coder: "claude", qa: "claude", reviewer: "claude", research: "claude" };
 const node = (run: string, id: string) => ({
   runKey: run,
   nodeId: id,
@@ -93,7 +94,7 @@ test("pre-existing graph nodes map into node slots, once", async () => {
   row("n4", "failed", [], "research", 3);
   row("n5", "pending", ["n1"], "qa", 4);
   db.close();
-  expect(s.backfillFromGraph()).toBe(3);
+  expect(s.backfillFromGraph(AGENTS)).toBe(3);
   const state = (id: string) => s.get("R", id)?.state;
   expect([state("n1"), state("n2"), state("n3"), state("n4"), state("n5")]).toEqual([
     "succeeded",
@@ -104,7 +105,7 @@ test("pre-existing graph nodes map into node slots, once", async () => {
   ]);
   expect(s.get("R", "n5")?.role).toBe("qa");
   expect(s.get("R", "n4")?.role).toBe("research");
-  expect(s.backfillFromGraph()).toBe(0);
+  expect(s.backfillFromGraph(AGENTS)).toBe(0);
   store.close();
 });
 
@@ -126,13 +127,13 @@ test("a slot whose graph node the legacy path ended is synced, not dispatched; a
   graphRow(db, "a", "passed", new Date(t).toISOString());
   graphRow(db, "b", "failed", new Date(t).toISOString());
   expect(s.dispatch()).toEqual([]);
-  s.backfillFromGraph();
+  s.backfillFromGraph(AGENTS);
   expect([s.get("R", "a")?.state, s.get("R", "b")?.state]).toEqual(["succeeded", "failed"]);
   t += 1000;
   db.query("UPDATE graph_nodes SET status = 'pending', updated_at = ? WHERE node_id = 'b'").run(
     new Date(t).toISOString(),
   );
-  s.backfillFromGraph();
+  s.backfillFromGraph(AGENTS);
   expect(s.get("R", "b")?.state).toBe("ready");
   expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["b"]);
   void store;
@@ -201,7 +202,7 @@ test("a graph node the legacy worker is running is not leased", async () => {
   expect(store.leases().active()).toEqual([]);
   // Once the legacy worker ends it, the slot is synced and still not run.
   db.query("UPDATE graph_nodes SET status = 'passed' WHERE node_id = 'a'").run();
-  s.backfillFromGraph();
+  s.backfillFromGraph(AGENTS);
   expect(s.get("R", "a")?.state).toBe("succeeded");
   db.close();
   store.close();
@@ -214,7 +215,7 @@ test("turning node mode off ends leases and hands unfinished nodes back as pendi
   graphRow(db, "done", "passed", new Date(t).toISOString());
   s.enqueue(node("R", "a"));
   s.enqueue(node("R", "done"));
-  s.backfillFromGraph();
+  s.backfillFromGraph(AGENTS);
   expect(hub.tick().dispatched.map((d) => d.slot.nodeId)).toEqual(["a"]);
   expect(s.handBackToLegacy()).toBe(1);
   expect(store.leases().active()).toEqual([]);
@@ -244,7 +245,7 @@ test("saving the graph again after a slot succeeds, cancels, or exhausts attempt
     new Date(t).toISOString(),
   );
   await store.saveGraph(graph);
-  expect(s.backfillFromGraph()).toBe(3);
+  expect(s.backfillFromGraph(AGENTS)).toBe(3);
 
   // ok -> succeeded (uses coder slot on ws R, one at a time)
   expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["can"]);
@@ -258,7 +259,7 @@ test("saving the graph again after a slot succeeds, cancels, or exhausts attempt
   const loaded = await store.loadGraph("R");
   expect(Object.fromEntries((loaded?.nodes ?? []).map((n) => [n.id, n.status]))).toEqual({
     ok: "passed",
-    can: "skipped",
+    can: "blocked",
     die: "failed",
   });
 
@@ -266,7 +267,7 @@ test("saving the graph again after a slot succeeds, cancels, or exhausts attempt
   t += 10_000;
   if (loaded === undefined) throw new Error("expected graph");
   await store.saveGraph(loaded);
-  s.backfillFromGraph();
+  s.backfillFromGraph(AGENTS);
   expect(s.get("R", "ok")?.state).toBe("succeeded");
   expect(s.get("R", "can")?.state).toBe("canceled");
   expect(s.get("R", "die")?.state).toBe("failed");
@@ -278,7 +279,7 @@ test("saving the graph again after a slot succeeds, cancels, or exhausts attempt
     ...loaded,
     nodes: loaded.nodes.map((n) => (n.id === "die" ? { ...n, status: "pending" as const } : n)),
   });
-  s.backfillFromGraph();
+  s.backfillFromGraph(AGENTS);
   expect(s.get("R", "die")?.state).toBe("ready");
   expect(s.get("R", "die")?.attempts).toBe(0);
   store.close();
@@ -333,7 +334,7 @@ test("a lease is refused or fenced when the legacy worker takes the graph node",
   ).toEqual({ ok: false, why: "graph_taken" });
 
   // Lease `a` while pending, then legacy worker starts `a`: heartbeat fences the lease immediately.
-  s.backfillFromGraph();
+  s.backfillFromGraph(AGENTS);
   expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["a"]);
   db.query("UPDATE graph_nodes SET status = 'running' WHERE run_key = 'R' AND node_id = 'a'").run();
   expect(hub.heartbeat("d1")).toEqual({ known: true, holds: [] });
@@ -343,7 +344,7 @@ test("a lease is refused or fenced when the legacy worker takes the graph node",
 
   // Same fencing on complete() if heartbeat has not run yet.
   db.query("UPDATE graph_nodes SET status = 'pending' WHERE run_key = 'R' AND node_id = 'a'").run();
-  s.backfillFromGraph();
+  s.backfillFromGraph(AGENTS);
   expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["a"]);
   db.query("UPDATE graph_nodes SET status = 'running' WHERE run_key = 'R' AND node_id = 'a'").run();
   expect(s.complete("R", "a", "d1", true)).toBe(false);
@@ -372,7 +373,7 @@ test("backfill maps all roles explicitly, skips unknown roles and done runs, and
   ).run(new Date(t).toISOString(), new Date(t).toISOString());
   addNode("DONE", "d1", "dev", "pending", 0);
 
-  expect(s.backfillFromGraph()).toBe(2);
+  expect(s.backfillFromGraph(AGENTS)).toBe(2);
   expect(s.get("R", "r1")?.role).toBe("reviewer");
   expect(s.get("R", "r2")?.role).toBe("research");
   expect(s.get("R", "r3")).toBeUndefined();
@@ -381,7 +382,7 @@ test("backfill maps all roles explicitly, skips unknown roles and done runs, and
   // Terminal mismatch: slot was canceled, graph says passed -> sync corrects slot to succeeded.
   expect(s.cancel("R", "r1")).toBe(true);
   db.query("UPDATE graph_nodes SET status = 'passed' WHERE run_key = 'R' AND node_id = 'r1'").run();
-  s.backfillFromGraph();
+  s.backfillFromGraph(AGENTS);
   expect(s.get("R", "r1")?.state).toBe("succeeded");
   db.close();
   store.close();

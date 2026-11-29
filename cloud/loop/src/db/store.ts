@@ -432,6 +432,12 @@ export class StoreOps {
           next.createdAt,
           next.updatedAt,
         );
+      // The scheduler's ownership marks survive a re-save of the graph.
+      const owned = this.db
+        .query(
+          "SELECT node_id, scheduled_by FROM graph_nodes WHERE run_key = ? AND scheduled_by IS NOT NULL",
+        )
+        .all(next.runKey) as { node_id: string; scheduled_by: number }[];
       this.db.query("DELETE FROM graph_nodes WHERE run_key = ?").run(next.runKey);
       const insert = this.db.query(
         `INSERT INTO graph_nodes (
@@ -468,6 +474,10 @@ export class StoreOps {
           n.verdictRef,
         );
       }
+      for (const o of owned)
+        this.db
+          .query("UPDATE graph_nodes SET scheduled_by = ? WHERE run_key = ? AND node_id = ?")
+          .run(o.scheduled_by, next.runKey, o.node_id);
     })();
     return next;
   }

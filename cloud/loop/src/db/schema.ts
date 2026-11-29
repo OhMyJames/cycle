@@ -241,15 +241,9 @@ export const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (run_key, node_id)
   )`,
   `CREATE INDEX node_slots_state ON node_slots (state, ready_at, node_id)`,
-  // CYC-575: an event for (run, ref) that arrived before the node called wait; wait consumes it so it is not lost.
-  `CREATE TABLE node_signals (
-    run_key TEXT NOT NULL,
-    ref TEXT NOT NULL,
-    at TEXT NOT NULL,
-    PRIMARY KEY (run_key, ref)
-  )`,
-  // CYC-575: a signal may be addressed to one node ('' = any waiting node of the run); cleared when that node ends.
-  `ALTER TABLE node_signals ADD COLUMN node_id TEXT NOT NULL DEFAULT ''`,
+  // CYC-575: which lease owns a graph node's run (set by the executor through LeaseOps.claimGraph). NULL means the legacy
+  // worker path, so a node it started or ended is fenced; a node whose active lease owns it is not.
+  `ALTER TABLE graph_nodes ADD COLUMN scheduled_by INTEGER`,
   // CYC-575: track the last observed graph_nodes.status on a slot so only real status transitions back to pending reset it.
   `ALTER TABLE node_slots ADD COLUMN last_graph_status TEXT`,
   // CYC-575: pending signals keyed by (run_key, ref, node_id) so early signals for different nodes never overwrite each other.

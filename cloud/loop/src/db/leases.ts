@@ -164,7 +164,8 @@ export class LeaseOps {
            FROM node_leases l
            JOIN graph_nodes g ON g.run_key = l.run_key AND g.node_id = l.node_id
            WHERE l.owner = ? AND l.released_at IS NULL
-             AND g.status IN ('running','passed','skipped','failed','blocked')`,
+             AND g.status IN ('running','passed','skipped','failed','blocked')
+             AND (g.scheduled_by IS NULL OR g.scheduled_by != l.id)`,
         )
         .all(id) as { id: number; run_key: string; node_id: string; g_status: string }[];
       for (const f of fenced) {
@@ -290,7 +291,7 @@ export class LeaseOps {
     return this.#db.transaction(() => {
       const lease = this.get(id);
       if (lease === undefined || lease.owner !== owner || lease.releasedAt !== null) return false;
-      if (this.#isGraphTaken(lease.runKey, lease.nodeId)) {
+      if (this.legacyTaken(lease) !== null) {
         this.end(id, "released", "fenced: graph node taken by legacy path");
         return false;
       }
@@ -302,6 +303,43 @@ export class LeaseOps {
           .run(at, new Date(now.getTime() + this.#config.leaseMs).toISOString(), id, owner, at)
           .changes > 0
       );
+    })();
+  }
+
+  /**
+   * The graph status when the legacy path started or ended this leased node (null when it did not). A graph node the
+   * lease's own executor claimed (`claimGraph`) is the scheduler's, so it is never fenced.
+   */
+  legacyTaken(lease: Lease): string | null {
+    const row = this.#db
+      .query(
+        `SELECT status FROM graph_nodes WHERE run_key = ? AND node_id = ?
+           AND status IN ('running','passed','skipped','failed','blocked')
+           AND (scheduled_by IS NULL OR scheduled_by != ?)`,
+      )
+      .get(lease.runKey, lease.nodeId, lease.id) as { status: string } | null;
+    return row === null ? null : row.status;
+  }
+
+  /** The executor starts the node under this lease: graph status pending -> running, owned by the lease. False if not pending. */
+  claimGraph(leaseId: number): boolean {
+    const at = this.#now().toISOString();
+    return this.#db.transaction(() => {
+      const lease = this.get(leaseId);
+      if (lease === undefined || lease.releasedAt !== null) return false;
+      const changed = this.#db
+        .query(
+          `UPDATE graph_nodes SET status = 'running', scheduled_by = ?, started_at = COALESCE(started_at, ?), updated_at = ?
+           WHERE run_key = ? AND node_id = ? AND status = 'pending'`,
+        )
+        .run(leaseId, at, at, lease.runKey, lease.nodeId).changes;
+      if (changed > 0)
+        this.#db
+          .query(
+            "UPDATE node_slots SET last_graph_status = 'running' WHERE run_key = ? AND node_id = ?",
+          )
+          .run(lease.runKey, lease.nodeId);
+      return changed > 0;
     })();
   }
 

@@ -353,6 +353,9 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     const hub = store.hub();
     const recovered = hub.recoverOnStart();
     if (recovered > 0) plog(`node scheduling: ${recovered} node(s) recovered on start`);
+    plog(
+      'warning: concurrency.mode is "node" but node scheduling is not active yet (executor lands with CYC-583); only start-up recovery runs, work items still use the workitem path',
+    );
   }
   const close = async () => {
     await release();

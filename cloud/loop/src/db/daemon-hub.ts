@@ -4,7 +4,7 @@
 
 import { LEASE_ROLES, type LeaseRole } from "../lease-config.ts";
 import type { LeaseOps } from "./leases.ts";
-import type { Dispatch, NodeScheduler } from "./scheduler.ts";
+import type { AgentByRole, Dispatch, NodeScheduler } from "./scheduler.ts";
 
 export interface Beat {
   /** False for an unknown daemon (never registered): it must register again before it gets work. */
@@ -41,7 +41,7 @@ export class DaemonHub {
     ) {
       throw new Error("daemon needs an id, known roles and at least one agent capability");
     }
-    this.#sched.registerDaemon(id, known, capabilities);
+    this.#sched.registerDaemon(id, [...new Set(known)], [...new Set(capabilities)]);
   }
 
   heartbeat(id: string): Beat {
@@ -67,12 +67,12 @@ export class DaemonHub {
 
   /** Loop start: reclaim what expired or went silent while we were down. Safe to repeat. */
   recoverOnStart(): number {
-    return this.#sched.recover().length;
+    return this.#sched.recover(false).length;
   }
 
-  /** One scheduling pass: recover, wake due waits, dispatch ready nodes. */
-  tick(): TickResult {
-    this.#sched.backfillFromGraph();
+  /** One scheduling pass: backfill (ready graph nodes need their configured agent in `agents`), recover, wake due waits, dispatch. */
+  tick(agents: AgentByRole = {}): TickResult {
+    this.#sched.backfillFromGraph(agents);
     const requeued = this.#sched.recover().length;
     const woken = this.#sched.wakeDue();
     return { requeued, woken, dispatched: this.#sched.dispatch() };
