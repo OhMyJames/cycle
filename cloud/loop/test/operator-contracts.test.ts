@@ -50,3 +50,22 @@ test("the briefs name the wake reason; an inspection carries the stats summary",
     "CYC-1, CYC-2, CYC-3",
   );
 });
+
+test("the brief describes the five verbs and the action format, and no longer says actions are ignored (CYC-487)", () => {
+  const brief = operatorBrief(
+    { reason: "stuck", key: "CYC-9", detail: "x" },
+    { exportDir: "/e", readRoots: ["/e"] },
+  );
+  for (const verb of [
+    "cancel_turn",
+    "restart_run",
+    "note_dev",
+    "edit_criteria",
+    "resolve_conflict",
+  ])
+    expect(brief).toContain(verb);
+  expect(brief).toContain('<action verb="VERB" run="KEY">body</action>');
+  expect(brief).toContain("After the closing </diagnosis>");
+  expect(brief).not.toContain("ignores them");
+  expect(brief).not.toContain("you cannot act");
+});

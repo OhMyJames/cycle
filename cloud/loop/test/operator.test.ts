@@ -261,15 +261,15 @@ describe("reply", () => {
     expect(notices).toHaveLength(1);
     expect(notices[0]?.text).toBe("CYC-1 在 dev 阶段超时,建议人工检查。");
     expect(notices[0]?.runKey).toBe("CYC");
-    expect(await events("operator_action_ignored")).toHaveLength(0);
+    expect(await events("operator_action_rejected")).toHaveLength(0);
   });
 
-  test("an <action> is ignored and recorded; the diagnosis is still written", async () => {
+  test("an <action> without a known verb is rejected and recorded; the diagnosis is still written", async () => {
     setup(['<diagnosis>d</diagnosis><action type="retry">CYC-1</action>']);
     await store.save(run("CYC-1"));
     stuck("CYC-1");
     await operator.tick();
-    expect(await events("operator_action_ignored")).toHaveLength(1);
+    expect(await events("operator_action_rejected")).toHaveLength(1);
     expect(operatorNotices()).toHaveLength(1);
   });
 
