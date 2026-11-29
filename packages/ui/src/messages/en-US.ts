@@ -287,6 +287,10 @@ export const enUS = {
   "composer.continue.context": "This conversation is long, so every reply sends all of it again.",
   "composer.continue.idle":
     "This session has been idle, so the next reply sends the whole conversation again at full cost.",
+  "composer.continue.high_ratio":
+    "This conversation has filled most of the model's window. Continue in a new session before replies slow down or it has to compact.",
+  "composer.continue.repeated_compaction":
+    "This conversation has been compacted several times. A new session carries on better than compacting it again.",
   "composer.continue.action": "Continue in new session",
   "composer.dropFiles": "Drop files to attach them",
   // The agent takes images only
@@ -344,6 +348,9 @@ export const enUS = {
   "composer.context.compactions": "Compactions",
   "composer.context.empty": "No usage reported yet",
   "composer.context.beforeCompaction": "From before the last compaction",
+  "composer.context.highRatio": "Most of the window is used. A new session keeps replies quick.",
+  "composer.context.repeatedCompaction":
+    "Compacted {count} times. A new session carries on better than compacting again.",
   "composer.context.compacting": "Compacting now",
   "composer.plan.title": "Plan usage",
   "composer.plan.fiveHour": "5-hour limit",

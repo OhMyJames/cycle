@@ -4,6 +4,7 @@
 // limits when its agent told them (docs/protocol.md §8 "套餐用量").
 import type { PlanUsage } from "../api.ts";
 import type { ContextPart, ContextState } from "../model/conversation.ts";
+import { highRatio, REPEATED_COMPACTIONS } from "./continue-hint.tsx";
 import { useI18n } from "./i18n.tsx";
 import { PlanUsageBars, planRowsOf } from "./plan-usage-bars.tsx";
 
@@ -116,7 +117,11 @@ export function ContextDetails({
       ? t("composer.context.empty")
       : before
         ? t("composer.context.beforeCompaction")
-        : undefined;
+        : context.compactions >= REPEATED_COMPACTIONS
+          ? t("composer.context.repeatedCompaction", { count: context.compactions })
+          : highRatio(usage)
+            ? t("composer.context.highRatio")
+            : undefined;
 
   return (
     <div data-slot="context-details">

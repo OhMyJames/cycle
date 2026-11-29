@@ -64,7 +64,7 @@ test("a provider catalog says every model's real window and efforts, and carries
       apply_patch_tool_type: null,
       supports_parallel_tool_calls: null,
       tool_mode: null,
-      auto_compact_token_limit: null,
+      auto_compact_token_limit: 54_400,
     },
     {
       slug: "deepseek/deepseek-flash",
@@ -73,7 +73,7 @@ test("a provider catalog says every model's real window and efforts, and carries
       apply_patch_tool_type: "freeform",
       supports_parallel_tool_calls: true,
       tool_mode: null,
-      auto_compact_token_limit: 500_000,
+      auto_compact_token_limit: 250_000,
     },
   ]);
   expect(document.models.map((model) => model.slug)).toEqual([
@@ -96,21 +96,19 @@ test("a provider catalog says every model's real window and efforts, and carries
   expect(JSON.stringify({ document, config })).not.toContain("gw-token");
 });
 
-test("a DeepSeek compact limit never exceeds the model's effective window", () => {
-  const document = providerCatalogDocument(
-    [
-      ownModel("deepseek/flash", ["high"], 1_000_000, {
-        id: "deepseek",
-        name: "DeepSeek",
-      }),
-      ownModel("deepseek/small", ["high"], 64_000, {
-        id: "deepseek",
-        name: "DeepSeek",
-      }),
-    ],
-    bundled,
+test("every custom provider model compacts at min(250K, 85% of its window)", () => {
+  const windows = [64_000, 200_000, 1_000_000];
+  const providers = [
+    { id: "deepseek", name: "DeepSeek" },
+    { id: "acme", name: "Acme" },
+  ];
+  const models = providers.flatMap((provider) =>
+    windows.map((window) => ownModel(`${provider.id}/${window}`, ["high"], window, provider)),
   );
-  expect(document.models.map((model) => model.auto_compact_token_limit)).toEqual([500_000, 60_800]);
+  const document = providerCatalogDocument(models, bundled);
+  expect(document.models.map((model) => model.auto_compact_token_limit)).toEqual([
+    54_400, 170_000, 250_000, 54_400, 170_000, 250_000,
+  ]);
 });
 
 test("the bundled catalog is read from the pinned executable in CODEX_HOME without the gateway token", async () => {
