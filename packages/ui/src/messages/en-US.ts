@@ -818,6 +818,8 @@ export const enUS = {
   "loop.fail.offline":
     "Nothing was changed: itsaplan could not be reached. Check the connection and try again.",
   "loop.fail.refused": "Nothing was changed: itsaplan refused the change.",
+  "loop.eligibility.ready": "Ready for Loop",
+  "loop.chat.cardStart": "Chat",
   "loop.chat.start": "Talk with an agent",
   "loop.chat.agent": "Agent",
   "loop.chat.agentAuto": "Auto (default)",

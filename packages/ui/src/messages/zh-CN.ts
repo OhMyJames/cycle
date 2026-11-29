@@ -733,6 +733,8 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.fail.invalid_verify": "没有改动：有验证命令不在 Loop 的允许清单里。",
   "loop.fail.offline": "没有改动：连不上 itsaplan。检查网络后再试。",
   "loop.fail.refused": "没有改动：itsaplan 拒绝了这次修改。",
+  "loop.eligibility.ready": "可交给 Loop",
+  "loop.chat.cardStart": "对话",
   "loop.chat.start": "与 agent 对话",
   "loop.chat.agent": "选择 Agent",
   "loop.chat.agentAuto": "自动（默认）",

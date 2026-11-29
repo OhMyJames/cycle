@@ -1,9 +1,16 @@
 import { Button } from "@ui-sdk/react/button";
 import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu";
 import { useMemo, useRef, useState } from "react";
-import type { LoopBoardAnswer, LoopBoardColumn, LoopTicket } from "../api.ts";
+import type { LoopAction, LoopBoardAnswer, LoopBoardColumn, LoopTicket } from "../api.ts";
 import { useI18n } from "./i18n.tsx";
-import { ChevronDownIcon, ChevronRightIcon, RefreshIcon } from "./icons.tsx";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  ErrorCircleIcon,
+  MessageIcon,
+  RefreshIcon,
+} from "./icons.tsx";
 import {
   type BacklogRow,
   backlogRows,
@@ -20,6 +27,7 @@ import { GraphProgress } from "./loop-graph.tsx";
 import { BoardAlerts, type RetryIntents } from "./loop-notices.tsx";
 import {
   type Act,
+  ColumnAge,
   PRIORITIES,
   PriorityBadge,
   TicketActions,
@@ -43,17 +51,7 @@ type BoardView = {
   filterGroups: ReadonlyMap<string, boolean>;
 };
 
-/** Started columns follow Loop's board-order convention: 1st In Progress, 2nd In Review, 3rd Blocked. */
-type ColumnRole = "progress" | "review" | "blocked";
-const columnRoleOf = (
-  columns: readonly LoopBoardColumn[],
-  column: LoopBoardColumn,
-): ColumnRole | undefined => {
-  if (column.stateType !== "started") return undefined;
-  const started = columns.filter((c) => c.stateType === "started");
-  const nth = started.findIndex((c) => c.id === column.id);
-  return nth === 0 ? "progress" : nth === 1 ? "review" : nth === 2 ? "blocked" : undefined;
-};
+type ColumnRole = NonNullable<LoopBoardColumn["role"]>;
 
 function TicketCard({
   ticket,
@@ -63,6 +61,7 @@ function TicketCard({
   busyAction,
   active,
   onOpen,
+  onChat,
 }: {
   ticket: LoopTicket;
   /** Read-only done/total of the tickets under this one, shown in the foot. */
@@ -73,11 +72,23 @@ function TicketCard({
   busyAction?: string | undefined;
   active: boolean;
   onOpen: (identifier: string) => void;
+  onChat: (identifier: string) => void;
 }) {
   const { t } = useI18n();
   const isPending = ticket.pending !== undefined;
+  // The server's own list of what can be done; an older server says nothing, so a waiting ticket keeps its Approve.
+  const cardActions: LoopAction[] = ticket.actions ?? (isPending ? ["approve"] : []);
+  const canChat = ticket.chat === "new";
+  const eligibility = ticket.eligibility;
+  const showAge = ticket.statusSince != null && ticket.phase === undefined;
   const hasFooter =
-    ticket.phase !== undefined || isPending || ticket.graph !== undefined || progress !== undefined;
+    ticket.phase !== undefined ||
+    showAge ||
+    eligibility?.ok === true ||
+    cardActions.length > 0 ||
+    canChat ||
+    ticket.graph !== undefined ||
+    progress !== undefined;
   // The title button stretches over the whole card (CSS), so clicking anywhere on the card opens the drawer;
   // the checkbox and action buttons sit above it, so pressing them does not open it.
   return (
@@ -125,11 +136,24 @@ function TicketCard({
       {ticket.pending?.reason ? (
         <p data-slot="loop-pending-reason">{ticket.pending.reason}</p>
       ) : null}
+      {eligibility?.ok === false && eligibility.summary ? (
+        <p data-slot="loop-eligibility" data-ok="false">
+          <span data-slot="loop-eligibility-dot" aria-hidden="true" />
+          {eligibility.summary}
+        </p>
+      ) : null}
       {hasFooter ? (
         <div data-slot="loop-ticket-foot">
           <span data-slot="loop-ticket-foot-meta">
             {isPending ? <PriorityBadge priority={ticket.priority} /> : null}
             {ticket.phase ? <TicketStage phase={ticket.phase} /> : null}
+            {showAge && ticket.statusSince ? <ColumnAge since={ticket.statusSince} /> : null}
+            {eligibility?.ok === true ? (
+              <span data-slot="loop-eligibility" data-ok="true">
+                <span data-slot="loop-eligibility-dot" aria-hidden="true" />
+                {t("loop.eligibility.ready")}
+              </span>
+            ) : null}
             {ticket.graph ? <GraphProgress graph={ticket.graph} /> : null}
             {progress ? (
               <span data-slot="loop-ticket-progress">
@@ -137,14 +161,27 @@ function TicketCard({
               </span>
             ) : null}
           </span>
-          {isPending ? (
-            // A ticket the server lists as waiting can be approved: the board does not ask for the other buttons.
-            <TicketActions
-              ticket={{ ...ticket, actions: ["approve"] }}
-              act={act}
-              busyAction={busyAction}
-              quick
-            />
+          {cardActions.length > 0 || canChat ? (
+            <span data-slot="loop-ticket-controls">
+              <TicketActions
+                ticket={{ ...ticket, actions: cardActions }}
+                act={act}
+                busyAction={busyAction}
+                surface="card"
+                quick={isPending}
+              />
+              {canChat ? (
+                <Button
+                  data-variant="ghost"
+                  data-kind="loop-card-chat"
+                  aria-label={`${t("loop.chat.cardStart")} ${ticket.identifier}`}
+                  onClick={() => onChat(ticket.identifier)}
+                >
+                  <MessageIcon size={12} />
+                  <span>{t("loop.chat.cardStart")}</span>
+                </Button>
+              ) : null}
+            </span>
           ) : null}
         </div>
       ) : null}
@@ -162,6 +199,7 @@ function GroupRow({
   busyAction,
   openIdentifier,
   onOpen,
+  onChat,
 }: {
   row: Extract<BacklogRow, { kind: "group" }>;
   open: boolean;
@@ -171,6 +209,7 @@ function GroupRow({
   busyAction?: string | undefined;
   openIdentifier?: string | undefined;
   onOpen: (identifier: string) => void;
+  onChat: (identifier: string) => void;
 }) {
   const { t } = useI18n();
   const { head, progress } = row;
@@ -218,6 +257,7 @@ function GroupRow({
               busyAction={busyAction}
               active={openIdentifier === ticket.identifier}
               onOpen={onOpen}
+              onChat={onChat}
             />
           ))}
         </ul>
@@ -248,6 +288,7 @@ function Column({
   act,
   busyAction,
   onOpen,
+  onChat,
 }: {
   id: number;
   title: string;
@@ -273,6 +314,7 @@ function Column({
   act: Act;
   busyAction?: string | undefined;
   onOpen: (identifier: string) => void;
+  onChat: (identifier: string) => void;
 }) {
   const { t } = useI18n();
   const [limit, setLimit] = useState(pageSize ?? Number.POSITIVE_INFINITY);
@@ -348,6 +390,7 @@ function Column({
                   busyAction={busyAction}
                   active={openIdentifier === row.ticket.identifier}
                   onOpen={onOpen}
+                  onChat={onChat}
                 />
               ) : (
                 <GroupRow
@@ -360,6 +403,7 @@ function Column({
                   busyAction={busyAction}
                   openIdentifier={openIdentifier}
                   onOpen={onOpen}
+                  onChat={onChat}
                 />
               ),
             )}
@@ -442,6 +486,18 @@ export function Board({
     onBack,
     onChatStarted,
   );
+
+  const [chatProblem, setChatProblem] = useState<string | undefined>();
+  const chat = async (identifier: string) => {
+    setChatProblem(undefined);
+    const result = await store.chatAboutLoopTicket(projectKey, identifier, undefined, "card");
+    if (result.kind === "failed") {
+      setChatProblem(t(`loop.chat.fail.${result.reason}`));
+      return;
+    }
+    onChatStarted();
+    await store.selectSession(result.locationId, result.sessionId);
+  };
 
   const refresh = async () => {
     setRefreshing(true);
@@ -609,6 +665,20 @@ export function Board({
       </div>
 
       {openIdentifier === undefined ? alert : null}
+      {chatProblem !== undefined && openIdentifier === undefined ? (
+        <div data-slot="loop-board-notice" data-tone="error" role="alert">
+          <ErrorCircleIcon size={14} />
+          <span>{chatProblem}</span>
+          <Button
+            data-variant="ghost"
+            data-kind="loop-notice-dismiss"
+            aria-label={t("notice.dismiss")}
+            onClick={() => setChatProblem(undefined)}
+          >
+            <CloseIcon size={12} />
+          </Button>
+        </div>
+      ) : null}
       <BoardAlerts
         projectKey={projectKey}
         notices={projectNotices}
@@ -656,7 +726,7 @@ export function Board({
               id={c.id}
               title={c.name}
               stateType={c.stateType}
-              role={columnRoleOf(columns, c)}
+              role={c.role ?? undefined}
               rows={rows}
               ticketCount={ticketCount}
               totalCount={c.tickets.length}
@@ -674,6 +744,7 @@ export function Board({
               act={act}
               busyAction={busyAction}
               onOpen={openTicket}
+              onChat={chat}
             />
           );
         })}
