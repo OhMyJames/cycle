@@ -22,9 +22,12 @@ const INSTRUCTIONS_MODEL = "gpt-5.6-sol";
 /** DeepSeek's own Codex integration names this provider; its model and tool behavior gets tuned together. */
 const DEEPSEEK_PROVIDER_ID = "deepseek";
 
-/** The most context Codex keeps before compacting a DeepSeek thread. The model reads 1M, but replaying that much through
- * every tool turn is the expensive part. */
-const DEEPSEEK_AUTO_COMPACT_TOKEN_LIMIT = 500_000;
+/** The most context Codex keeps before compacting a custom-provider thread. Long contexts make every tool turn slow
+ * (400K+ requests take minutes and clients give up), so large windows compact well before they fill. */
+const AUTO_COMPACT_TOKEN_LIMIT = 250_000;
+
+/** Share of the window a custom-provider thread may fill before compacting; a lower cap would loop on small windows. */
+const AUTO_COMPACT_WINDOW_RATIO = 0.85;
 
 /** What a thread of the owner's models learns about them, from the Codex binary's own bundled catalog. */
 export type BundledModel = {
@@ -128,9 +131,10 @@ export const providerCatalogDocument = (
         supports_image_detail_original: false,
         context_window: model.contextWindow,
         max_context_window: model.contextWindow,
-        auto_compact_token_limit: deepseek
-          ? Math.min(DEEPSEEK_AUTO_COMPACT_TOKEN_LIMIT, Math.floor(model.contextWindow * 0.95))
-          : null,
+        auto_compact_token_limit: Math.min(
+          AUTO_COMPACT_TOKEN_LIMIT,
+          Math.floor(model.contextWindow * AUTO_COMPACT_WINDOW_RATIO),
+        ),
         comp_hash: null,
         effective_context_window_percent: 95,
         experimental_supported_tools: [],

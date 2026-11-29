@@ -2349,7 +2349,10 @@ test("the context ring opens into what was reported: nothing yet, now's usage pa
   expect(now.querySelector('[data-slot="context-facts"]')?.textContent).toBe(
     "Auto-compacts at167KSession cost$0.52",
   );
-  expect(now.querySelector('[data-slot="context-state"]')).toBeNull();
+  // 81% is past the high-ratio line: the one line of words, the same advice as the session notice.
+  expect(now.querySelector('[data-slot="context-state"]')?.textContent).toBe(
+    "Most of the window is used. A new session keeps replies quick.",
+  );
   await user.click(ring);
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Context window" })).toBeNull());
 

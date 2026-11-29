@@ -473,6 +473,11 @@ export const EVENTS = {
   side_panel_tab_shown: o({ tab: panelTab }),
   /** A view's tab was closed in the panel's strip (a terminal's is `terminal_closed`). */
   side_panel_tab_closed: o({ tab: panelTab }),
+  /**
+   * The built-in browser (CYC-99) was used: an address opened, refused (not localhost), or the history walked. Opening
+   * the tab is `side_panel_tab_shown` with `browser`. Never the address.
+   */
+  browser_used: o({ action: z.enum(["navigate", "refused", "back", "forward"]) }),
   /** The Overview took the conversation to where something began: the todo list, or a background task. */
   overview_item_revealed: o({ section: z.enum(["todo", "background", "scheduled"]) }),
   /** The line at the end of the conversation that says what still runs in the background opened the Overview. */
@@ -545,9 +550,13 @@ export const EVENTS = {
    * The hint to carry on in a new session was shown (CYC-279). `reason`: the conversation is long (`context`), or it was
    * left idle long enough for the cache to expire while big (`idle`). Never the session or what it holds.
    */
-  continue_hint_shown: o({ reason: z.enum(["context", "idle"]) }),
+  continue_hint_shown: o({
+    reason: z.enum(["context", "idle", "high_ratio", "repeated_compaction"]),
+  }),
   /** "Continue in new session" was pressed: a blank conversation opened with the session mentioned. Same `reason`. */
-  continue_hint_used: o({ reason: z.enum(["context", "idle"]) }),
+  continue_hint_used: o({
+    reason: z.enum(["context", "idle", "high_ratio", "repeated_compaction"]),
+  }),
   tool_link_opened: o({}),
   /** A link in an agent's message was opened, after the person said yes to where it goes. Never which. */
   message_link_opened: o({}),

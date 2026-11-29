@@ -27,11 +27,14 @@ import {
   screen,
   session,
   shell,
+  WebContentsView,
 } from "electron";
 import { shellQuote } from "../shared/release.ts";
 import { Account, type AccountStore } from "./account.ts";
 import { type AnalyticsControl, offAnalytics } from "./analytics.ts";
 import { notifyAttention } from "./attention.ts";
+import { createBrowserHost } from "./browser-host.ts";
+import { createBrowserView } from "./browser-view.ts";
 import { dispatch, type Handlers } from "./dispatch.ts";
 import { fileEnvironments } from "./environments.ts";
 import { extensionOf, imageBytes, imageFileName, isClipboardType } from "./image-out.ts";
@@ -363,7 +366,26 @@ export const startApp = async (options: AppOptions) => {
   });
   /** The most the page may put on the clipboard at once: a long output, not a file. */
   const MAX_COPY = 5_000_000;
+  // The built-in browser (CYC-99): made when the page first shows it, laid over the panel's body in the window.
+  const browser = createBrowserHost({
+    create: () => createBrowserView({ WebContentsView, session }),
+    attach: (view) => {
+      if (window !== undefined && !window.isDestroyed()) window.contentView.addChildView(view);
+    },
+    detach: (view) => {
+      if (window !== undefined && !window.isDestroyed()) window.contentView.removeChildView(view);
+    },
+    emit: (state) => emit({ type: "browser", state }),
+    zoom: () =>
+      window !== undefined && !window.isDestroyed() ? window.webContents.getZoomFactor() : 1,
+    track: (action) => analytics.track("browser_used", { action }),
+  });
   const methods: Handlers = {
+    browserLoad: (url: unknown) => browser.load(url),
+    browserBack: () => browser.back(),
+    browserForward: () => browser.forward(),
+    browserShow: (bounds: unknown) => browser.show(bounds),
+    browserState: () => browser.state(),
     updateState: () => updater.state,
     checkForUpdate: async () => {
       const state = await checkEverything(updater, interfaceUpdater, (message) =>
@@ -589,6 +611,12 @@ export const startApp = async (options: AppOptions) => {
       backgroundThrottling: !hidden,
     },
   });
+  window.on("closed", () => browser.destroy());
+  // A reload or a crash of the page never runs its cleanup, so main takes the browser off the window itself.
+  window.webContents.on("did-start-navigation", (details) => {
+    if (details.isMainFrame && !details.isSameDocument) browser.reset();
+  });
+  window.webContents.on("render-process-gone", () => browser.reset());
   if (frame.maximized && !frame.fullScreen) window.maximize();
   if (options.windowFrame !== undefined) {
     const shown = window;

@@ -7,6 +7,7 @@
 import type {
   AccountStatus,
   AppEvent,
+  BrowserBounds,
   FolderListing,
   FolderTrust,
   ImageSaved,
@@ -217,6 +218,9 @@ export class AppStore extends StoreBase {
         return;
       case "app-update":
         this.set({ update: event.state });
+        return;
+      case "browser":
+        this.set({ browser: event.state });
         return;
       case "interface-update":
         this.set({ interface: event.state });
@@ -592,6 +596,35 @@ export class AppStore extends StoreBase {
       (done) => done,
       () => false,
     );
+
+  /** Opens an address in the built-in browser. False when it refuses it (only localhost opens) or could not be asked. */
+  browserLoad = (url: string): Promise<boolean> =>
+    this.bridge.browserLoad(url).then(
+      (done) => done,
+      () => false,
+    );
+
+  browserBack = (): void => {
+    void this.bridge.browserBack().catch(() => {});
+  };
+
+  browserForward = (): void => {
+    void this.bridge.browserForward().catch(() => {});
+  };
+
+  /** Tells main where the browser's body is, so its page is drawn there; null hides it. Never an error. */
+  browserShow = (bounds: BrowserBounds | null): void => {
+    void this.bridge.browserShow(bounds).catch(() => {});
+  };
+
+  /** Reads where the browser is now, for when the tab is shown (changes come as events). */
+  browserRead = async (): Promise<void> => {
+    try {
+      this.set({ browser: await this.bridge.browserState() });
+    } catch {
+      // The page is just as it was.
+    }
+  };
 
   /** Puts a picture on the clipboard, through main (a PNG or JPEG, as base64). Whether it did. */
   copyImage = (type: string, data: string): Promise<boolean> =>

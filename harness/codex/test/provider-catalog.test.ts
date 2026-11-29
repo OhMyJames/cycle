@@ -78,6 +78,7 @@ for await(const line of createInterface({input:process.stdin})){
             slug: OWN.id,
             context_window: 1_000_000,
             max_context_window: 1_000_000,
+            auto_compact_token_limit: 250_000,
             effective_context_window_percent: 95,
             supported_reasoning_levels: [{ effort: "low" }, { effort: "max" }],
           },
