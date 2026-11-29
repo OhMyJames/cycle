@@ -661,6 +661,7 @@ export type BrowserState = {
     url: string;
     canGoBack: boolean;
     canGoForward: boolean;
+    failed?: true;
 };
 export type BrowserBounds = {
     x: number;

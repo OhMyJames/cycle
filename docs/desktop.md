@@ -423,12 +423,12 @@ Streamdown 的标记用 Tailwind 的工具类,而且用的是 shadcn 的颜色�
 
 右侧面板的 Browser 标签:地址栏加前进、后退,用来预览本机的开发服务器。为什么这样做见决定笔记 [2026-11-28-built-in-browser-is-an-isolated-localhost-view](../.agents/notes/2026-11-28-built-in-browser-is-an-isolated-localhost-view.md)。不涉及协议(不碰 daemon,也没有 L1 变化)。
 
-- **页面不在页面里画**:主进程的 `WebContentsView` 叠在窗口上,覆盖 Browser 标签的主体。标签(`packages/ui/src/react/browser-panel.tsx`)量出主体在窗口里的位置(CSS 像素,面板大小或窗口大小变时重量),用 `browserShow(bounds)` 告诉主进程;标签没显示(换了标签、收起面板、没有可显示的页面、地址被拒)时发 `browserShow(null)`,主进程把视图从窗口上摘掉。视图在第一次显示时才创建,窗口关闭时销毁。
-- **IPC**:`browserLoad(url)`、`browserBack()`、`browserForward()`、`browserShow(bounds | null)`、`browserState()`(都在 `MAIN_METHODS`,不经 daemon);主进程用 `browser` 事件把 `{ url, canGoBack, canGoForward }` 推给页面。页面送来的地址和位置在主进程再查一遍:地址只认 localhost、127.0.0.1、[::1] 的 http(s),位置不是有限数字就当作隐藏。
-- **界面**:地址栏里没写协议的(`localhost:3000`)按 http 处理;没有历史时前进、后退不能按;地址被拒时主体显示一个错误块(只能打开 localhost,其他网站和别处的登录状态都不会带进来),改地址就清掉。还没有页面时显示一句说明。文案中英文都有。
+- **页面不在页面里画**:主进程的 `WebContentsView` 叠在窗口上,覆盖 Browser 标签的主体。标签(`packages/ui/src/react/browser-panel.tsx`)量出主体在窗口里的位置(CSS 像素,面板大小或窗口大小变时重量),用 `browserShow(bounds)` 告诉主进程;标签没显示(换了标签、收起面板、没有可显示的页面、地址被拒)时发 `browserShow(null)`,主进程把视图从窗口上摘掉。视图在第一次显示时才创建,窗口关闭时销毁。窗口页面重载或渲染进程崩溃时,主进程自己(`did-start-navigation` 主框架、`render-process-gone`)把视图摘掉并重置状态。有对话框、菜单等盖在上面时标签也发 `browserShow(null)`;位置每帧比对,变了才发。
+- **IPC**:`browserLoad(url)`、`browserBack()`、`browserForward()`、`browserShow(bounds | null)`、`browserState()`(都在 `MAIN_METHODS`,不经 daemon);主进程用 `browser` 事件把 `{ url, canGoBack, canGoForward }` 推给页面。页面送来的地址和位置在主进程再查一遍:地址只认 localhost、127.0.0.1、[::1] 的 http(s)(顶层跳转、重定向、子框架跳转、新窗口都查;下载一律取消,权限一律拒绝;页面自己加载的子资源**不过滤**),位置不是有限数字就当作隐藏。
+- **界面**:地址栏里没写协议的(`localhost:3000`)按 http 处理;没有历史时前进、后退不能按;输入中的地址不会被页面状态覆盖;地址被拒时主体显示一个错误块(只能打开 localhost,其他网站和别处的登录状态都不会带进来),改地址就清掉。还没有页面时显示一句说明。文案中英文都有。
 - **埋点**:`browser_used`,`action` 是 `navigate`/`refused`/`back`/`forward`,不发地址;打开标签本身是 `side_panel_tab_shown` 的 `browser`。
 - **测试**:`apps/desktop/test/browser-view.test.ts`(隔离和 localhost)、`apps/desktop/test/browser-host.test.ts`(摆放、隐藏、事件内容);界面在 `packages/ui/test/browser/browser-panel.browser.tsx`。
-- **没验证**:真实窗口里的叠放(视图盖住弹出菜单和对话框、拖动面板宽度时的跟随);开发服务器没起时的加载失败页(现在只显示空白页,地址栏不变)。
+- **没验证**:真实窗口里的叠放(视图盖住弹出菜单和对话框、拖动面板宽度时的跟随);加载失败时(主框架 `did-fail-load`)状态带 `failed`,主体显示错误块。
 
 ## 公共组件(CYCL-52)
 

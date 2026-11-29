@@ -102,3 +102,11 @@ test("destroying lets go of the view", () => {
   t.host.destroy();
   expect(t.log).toEqual(["attach", "detach", "destroy"]);
 });
+
+test("reset takes the view off, so a later show attaches it again", () => {
+  const t = setup();
+  t.host.show({ x: 0, y: 0, width: 10, height: 10 });
+  t.host.reset();
+  t.host.show({ x: 0, y: 0, width: 10, height: 10 });
+  expect(t.log).toEqual(["attach", "detach", "attach"]);
+});

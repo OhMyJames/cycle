@@ -78,6 +78,11 @@ export const createBrowserHost = (deps: BrowserHostDeps) => {
       }
       shown.view.setBounds(box);
     },
+    /** The window's page went away or reloaded without saying so: the view is no longer shown there. */
+    reset(): void {
+      if (browser !== undefined && attached) deps.detach(browser.view);
+      attached = false;
+    },
     state: (): BrowserState => browser?.state() ?? EMPTY,
     destroy(): void {
       if (browser === undefined) return;

@@ -844,7 +844,13 @@ export type AccountStatus = {
 };
 
 /** Where the built-in browser is: its address and whether it can go back or forward. */
-export type BrowserState = { url: string; canGoBack: boolean; canGoForward: boolean };
+export type BrowserState = {
+  url: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  /** The page failed to load (for example the development server is not running). */
+  failed?: true;
+};
 /** A rectangle of the window, in CSS pixels from its top left. */
 export type BrowserBounds = { x: number; y: number; width: number; height: number };
 

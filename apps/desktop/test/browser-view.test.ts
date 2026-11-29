@@ -10,13 +10,23 @@ type Handler = (event: { url: string; preventDefault(): void }) => void;
 
 /** Electron, faked: sessions by partition, and a view whose history is a list. */
 const fake = () => {
-  const sessions = new Map<string, { setPermissionRequestHandler(): void }>();
+  type FakeSession = {
+    setPermissionRequestHandler(): void;
+    setPermissionCheckHandler(fn: () => boolean): void;
+    on(name: string, fn: Handler): void;
+    check?: () => boolean;
+  };
+  const sessions = new Map<string, FakeSession>();
+  const sessionHandlers = new Map<string, Handler>();
+  let closed = 0;
+  let destroyed = false;
   const handlers = new Map<string, Handler>();
   const history: string[] = [];
   let index = -1;
   let openHandler: (d: { url: string }) => { action: string } = () => ({ action: "allow" });
   const contents = {
-    on: (name: string, fn: Handler) => handlers.set(name, fn),
+    on: (name: string, fn: (...args: never[]) => void) => handlers.set(name, fn as never),
+    isDestroyed: () => destroyed,
     setWindowOpenHandler: (fn: typeof openHandler) => {
       openHandler = fn;
     },
@@ -26,7 +36,9 @@ const fake = () => {
       history.push(url);
       index = history.length - 1;
     },
-    close: () => {},
+    close: () => {
+      closed += 1;
+    },
     navigationHistory: {
       canGoBack: () => index > 0,
       canGoForward: () => index < history.length - 1,
@@ -41,7 +53,13 @@ const fake = () => {
   const electron = {
     session: {
       fromPartition: (name: string) => {
-        const made = sessions.get(name) ?? { setPermissionRequestHandler() {} };
+        const made: FakeSession = sessions.get(name) ?? {
+          setPermissionRequestHandler() {},
+          setPermissionCheckHandler(fn) {
+            made.check = fn;
+          },
+          on: (event, fn) => sessionHandlers.set(event, fn),
+        };
         sessions.set(name, made);
         return made;
       },
@@ -50,7 +68,17 @@ const fake = () => {
       webContents = contents;
     },
   } as unknown as BrowserElectron;
-  return { electron, sessions, handlers, openHandler: (url: string) => openHandler({ url }) };
+  return {
+    electron,
+    sessions,
+    sessionHandlers,
+    handlers,
+    closed: () => closed,
+    destroy: () => {
+      destroyed = true;
+    },
+    openHandler: (url: string) => openHandler({ url }),
+  };
 };
 
 const main = { defaultSession: {} };
@@ -125,4 +153,41 @@ test("navigations, redirects and new windows to other sites are stopped", async 
   }
   expect(f.openHandler("https://example.com/")).toEqual({ action: "deny" });
   expect(f.openHandler("http://localhost:3000/")).toEqual({ action: "deny" });
+});
+
+test("frame navigations to other sites are stopped, downloads cancelled, permission checks denied", () => {
+  const f = fake();
+  createBrowserView(f.electron);
+  let prevented = false;
+  f.handlers.get("will-frame-navigate")?.({
+    url: "https://example.com/",
+    preventDefault: () => (prevented = true),
+  });
+  expect(prevented).toBe(true);
+  let cancelled = false;
+  f.sessionHandlers.get("will-download")?.({ url: "", preventDefault: () => (cancelled = true) });
+  expect(cancelled).toBe(true);
+  expect(f.sessions.get(BROWSER_PARTITION)?.check?.()).toBe(false);
+});
+
+test("a main frame that fails to load shows as failed until the next navigation", () => {
+  const f = fake();
+  const browser = createBrowserView(f.electron);
+  const fail = f.handlers.get("did-fail-load") as unknown as (...a: unknown[]) => void;
+  const start = f.handlers.get("did-start-navigation") as unknown as (...a: unknown[]) => void;
+  fail({}, -3, "", "", true);
+  fail({}, -102, "", "", false);
+  expect(browser.state().failed).toBeUndefined();
+  fail({}, -102, "", "http://localhost:1/", true);
+  expect(browser.state().failed).toBe(true);
+  start({ isMainFrame: true, isSameDocument: false });
+  expect(browser.state().failed).toBeUndefined();
+});
+
+test("destroy does not close contents that are already gone", () => {
+  const f = fake();
+  const browser = createBrowserView(f.electron);
+  f.destroy();
+  browser.destroy();
+  expect(f.closed()).toBe(0);
 });

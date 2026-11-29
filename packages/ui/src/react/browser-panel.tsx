@@ -16,41 +16,65 @@ export const addressOf = (typed: string): string => {
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `http://${text}`;
 };
 
+/** What is drawn over the page and would be hidden under the native view: dialogs, menus, the choices of a select. */
+const OVER_THE_PAGE =
+  '[role="dialog"], [role="alertdialog"], [role="menu"], [data-slot="select-content"], [data-slot="picker"]';
+
 export function BrowserPanel() {
   const { t } = useI18n();
   const store = useAppStore();
   const page = useAppState((s) => s.browser);
   const body = useRef<HTMLDivElement>(null);
   const [typed, setTyped] = useState("");
+  const input = useRef<HTMLInputElement>(null);
   const [refused, setRefused] = useState(false);
+  const [covered, setCovered] = useState(false);
   const address = page?.url ?? "";
+  const failed = page?.failed === true;
 
   useEffect(() => {
     void store.browserRead();
   }, [store]);
-  // The address bar follows the page (a link followed, back, forward), unless a refused address is being fixed.
+  // The address bar follows the page (a link followed, back, forward), but never overwrites what is being typed.
   useEffect(() => {
-    if (address !== "") setTyped(address);
-    setRefused(false);
+    if (address !== "" && document.activeElement !== input.current) setTyped(address);
   }, [address]);
+  // The native view draws above all DOM: while something is open over the panel, the page steps aside.
+  useEffect(() => {
+    const check = () => setCovered(document.querySelector(OVER_THE_PAGE) !== null);
+    check();
+    const observer = new MutationObserver(check);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, []);
 
-  const showing = address !== "" && !refused;
+  const showing = address !== "" && !refused && !failed && !covered;
   useEffect(() => {
     const element = body.current;
     if (!showing || element === null) {
       store.browserShow(null);
       return;
     }
+    let last = "";
     const place = () => {
       const { x, y, width, height } = element.getBoundingClientRect();
+      const key = `${x},${y},${width},${height}`;
+      if (key === last) return;
+      last = key;
       store.browserShow({ x, y, width, height });
     };
     place();
+    // A shift of position alone (the sidebar toggling at an unchanged width) fires no resize: look every frame.
+    let frame = requestAnimationFrame(function watch() {
+      place();
+      frame = requestAnimationFrame(watch);
+    });
     const observer = new ResizeObserver(place);
     observer.observe(element);
     observer.observe(document.documentElement);
     window.addEventListener("resize", place);
     return () => {
+      cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener("resize", place);
     };
@@ -93,6 +117,7 @@ export function BrowserPanel() {
           }}
         >
           <input
+            ref={input}
             type="text"
             value={typed}
             aria-label={t("browser.address")}
@@ -115,6 +140,13 @@ export function BrowserPanel() {
             size="inline"
             title={t("browser.refused")}
             body={t("browser.refused.body")}
+          />
+        ) : failed ? (
+          <StateBlock
+            tone="error"
+            size="inline"
+            title={t("browser.failed")}
+            body={t("browser.failed.body")}
           />
         ) : address === "" ? (
           <StateBlock

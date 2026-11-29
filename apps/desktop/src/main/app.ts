@@ -600,6 +600,11 @@ export const startApp = async (options: AppOptions) => {
     },
   });
   window.on("closed", () => browser.destroy());
+  // A reload or a crash of the page never runs its cleanup, so main takes the browser off the window itself.
+  window.webContents.on("did-start-navigation", (details) => {
+    if (details.isMainFrame && !details.isSameDocument) browser.reset();
+  });
+  window.webContents.on("render-process-gone", () => browser.reset());
   if (frame.maximized && !frame.fullScreen) window.maximize();
   if (options.windowFrame !== undefined) {
     const shown = window;

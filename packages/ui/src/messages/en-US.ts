@@ -55,6 +55,9 @@ export const enUS = {
   "browser.forward": "Forward",
   "browser.empty": "Preview a page on this computer",
   "browser.empty.body": "Type the address of a development server, like localhost:3000.",
+  "browser.failed": "This page did not load",
+  "browser.failed.body":
+    "Check that the development server is running, then open the address again.",
   "browser.refused": "Only localhost can be opened here",
   "browser.refused.body":
     "Use localhost, 127.0.0.1 or [::1]. Pages elsewhere are not opened, and nothing you are signed in to elsewhere is shared.",
