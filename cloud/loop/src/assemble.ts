@@ -324,6 +324,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     env: process.env,
     stopped: o.stopped,
     tuning,
+    planInIntake: false,
   });
   const close = async () => {
     await release();
@@ -373,6 +374,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     now: clock.now,
     log: plog,
     stopped: o.stopped,
+    planning: { step: () => pipeline.planStep() },
   });
   const stepped: ProjectUnit["pipeline"] = {
     step: async () => (!once && (await operator.tick()) ? { status: "operator" } : pipeline.step()),

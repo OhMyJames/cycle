@@ -82,6 +82,11 @@ export type Deps = {
   /** How long delivery and Blocked wait for the last phase write to land before going on. Defaults to 10 s. */
   mirrorCapMs?: number;
   /**
+   * Whether `step` itself asks the planning node after `Todo` (the old Work-loop intake). The assembled loop sets it
+   * false: planning is the operator agent's, started by `planStep` when Todo has nothing to claim (CYC-488).
+   */
+  planInIntake?: boolean;
+  /**
    * The Project's `tuning` (CYC-441): what it is at start, and how to read it again. `step()` reads before it takes
    * anything; a read that throws keeps the last good value. Without it, `config` is used as it is.
    */

@@ -27,6 +27,8 @@ export type OperatorDeps = {
   log: (line: string) => void;
   /** Where the events are written: `operator_woken` is what `stats.operatorWakes` counts. */
   stopped?: () => boolean;
+  /** The planning node (CYC-488): run when nothing else woke it and Todo has nothing to claim; null when it does not apply. */
+  planning?: { step: () => Promise<unknown | null> };
 };
 
 type Wake = { wake: OperatorWake; ref: string; runKeys: string[] };
@@ -68,7 +70,7 @@ export class Operator {
     this.#running = true;
     try {
       const found = await this.#due(store);
-      if (found === null) return false;
+      if (found === null) return await this.#plan();
       await this.#wake(store, found);
       return true;
     } catch (error) {
@@ -80,6 +82,16 @@ export class Operator {
     } finally {
       this.#running = false;
     }
+  }
+
+  /**
+   * Planning shares this slot with diagnosis (`#running`): one session at a time. It is not a diagnosis wake, so it
+   * writes no `operator_woken` and does not move the inspection schedule; the planning node keeps its own record.
+   */
+  async #plan(): Promise<boolean> {
+    const planning = this.#d.planning;
+    if (planning === undefined) return false;
+    return (await planning.step()) !== null;
   }
 
   async #handledSet(store: SqliteStore): Promise<Set<string>> {

@@ -199,6 +199,7 @@ const setup = (
     store,
     clock,
     restart,
+    deps,
     cfg,
   };
 };
@@ -1188,4 +1189,19 @@ test("a person's edit between the title and the description writes is not overwr
   Object.assign(byKey(s, "CYC-1"), { description: "人改的正文" });
   expect(await s.restart().step()).toMatchObject({ shaped: 0, abandoned: 1 });
   expect(byKey(s, "CYC-1").description).toBe("人改的正文");
+});
+
+test("with planInIntake off, step() never plans; planStep() does", async () => {
+  const s = setup(
+    {
+      triage: [done(triageReply([can("CYC-1", "high", "单 PR 可交付的全栈需求")], ["CYC-1"]))],
+      shape: [done(rewrite("在桌面端和协议层同时展示工单进度"))],
+      shape_qa: [done(PASS)],
+    },
+    [backlogItem(1)],
+  );
+  const off = new Pipeline(s.deps({ planInIntake: false }));
+  expect(await off.step()).toEqual({ status: "idle" });
+  expect(s.sessions.created).toEqual([]);
+  expect(await off.planStep()).toMatchObject({ status: "planned", shaped: 1 });
 });

@@ -66,7 +66,9 @@ let operator: Operator;
 let restart: () => Operator;
 const logs: string[] = [];
 
+let planning: { step: () => Promise<unknown | null> } | undefined;
 const setup = (script: Parameters<typeof reply>[0][] = [], over: Partial<Config> = {}) => {
+  planning = undefined;
   stateDir = join(root, `s${++n}`);
   store = openLoopStore(stateDir, () => clock, false) as SqliteStore;
   sessions = new FakeSessions({ dev: [], qa: [], operator: script.map((t) => reply(t)) });
@@ -103,6 +105,7 @@ const setup = (script: Parameters<typeof reply>[0][] = [], over: Partial<Config>
       sessions,
       now: () => clock,
       log: (l) => logs.push(l),
+      ...(planning === undefined ? {} : { planning }),
     });
   operator = restart();
 };
@@ -347,6 +350,7 @@ describe("scheduled inspection", () => {
     setup(["<diagnosis>a</diagnosis>"]);
     at(61);
     const first = operator.tick();
+    await Bun.sleep(20);
     expect(await operator.tick()).toBe(false);
     expect(await first).toBe(true);
     expect(sessions.created).toHaveLength(1);
@@ -394,5 +398,73 @@ describe("scheduled inspection", () => {
     await store.save(run("CYC-2", { phase: "blocked" }));
     at(1);
     expect(await restart().tick()).toBe(true);
+  });
+});
+
+describe("planning wake (CYC-488)", () => {
+  test("with nothing else due, the operator asks the planning node and uses the worker's turn when it ran", async () => {
+    setup();
+    let asked = 0;
+    planning = {
+      step: async () => {
+        asked++;
+        return { status: "planned", key: "plan-1", shaped: 1, asked: 0, stopped: 0, left: 0 };
+      },
+    };
+    operator = restart();
+    expect(await operator.tick()).toBe(true);
+    expect(asked).toBe(1);
+    // Not a diagnosis: no session and no wake event.
+    expect(sessions.created).toHaveLength(0);
+    expect(await events("operator_woken")).toHaveLength(0);
+  });
+
+  test("when Todo has claimable work the planning node says null and the worker goes on to work", async () => {
+    setup();
+    planning = { step: async () => null };
+    operator = restart();
+    expect(await operator.tick()).toBe(false);
+  });
+
+  test("a diagnosis wake comes first and planning is not asked in the same turn", async () => {
+    setup(["<diagnosis>卡在 dev</diagnosis>"]);
+    let asked = 0;
+    planning = {
+      step: async () => {
+        asked++;
+        return { status: "idle" };
+      },
+    };
+    operator = restart();
+    await store.save(run("CYC-1"));
+    stuck("CYC-1");
+    expect(await operator.tick()).toBe(true);
+    expect(asked).toBe(0);
+    expect(sessions.created).toHaveLength(1);
+  });
+
+  test("planning shares the slot: while a round runs, no second tick plans or diagnoses", async () => {
+    setup(["<diagnosis>x</diagnosis>"]);
+    let release: () => void = () => {};
+    let asked = 0;
+    planning = {
+      step: () => {
+        asked++;
+        return new Promise((resolve) => {
+          release = () => resolve({ status: "planned" });
+        });
+      },
+    };
+    operator = restart();
+    const first = operator.tick();
+    await Bun.sleep(20);
+    await store.save(run("CYC-1"));
+    stuck("CYC-1");
+    advance();
+    expect(await operator.tick()).toBe(false);
+    expect(asked).toBe(1);
+    expect(sessions.created).toHaveLength(0);
+    release();
+    expect(await first).toBe(true);
   });
 });
