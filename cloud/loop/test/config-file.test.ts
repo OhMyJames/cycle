@@ -498,14 +498,37 @@ test("daemonUpdateHoldMinutes: defaults to 10, accepts 0–60, rejects the rest 
     ).toThrow("daemonUpdateHoldMinutes");
 });
 
-test("repo.forge: only github is supported; the error names the Project, the field and the value", () => {
-  const repo = (forge?: string) => JSON.stringify({ ...full, repo: { url: "u", forge } });
-  expect(() => parseConfigFile(repo("gitlab"))).toThrow(
-    `Project ${full.projectKey}: unsupported repo.forge "gitlab"; only "github" is supported`,
+test("repo.forge: github and gitlab are supported; an unknown forge is refused naming the Project, the field and the value", () => {
+  const repo = (forge?: string, extra: object = {}) =>
+    JSON.stringify({ ...full, repo: { url: "u", forge, ...extra } });
+  expect(() => parseConfigFile(repo("bitbucket"))).toThrow(
+    `Project ${full.projectKey}: unsupported repo.forge "bitbucket"; supported: "github", "gitlab"`,
   );
-  expect(() => parseConfigFiles(`{"projects":[${repo("gitlab")}]}`)).toThrow("repo.forge");
+  expect(() => parseConfigFiles(`{"projects":[${repo("bitbucket")}]}`)).toThrow("repo.forge");
   expect(parseConfigFile(repo("github")).repo?.forge).toBe("github");
+  expect(parseConfigFile(repo("gitlab")).repo?.forge).toBe("gitlab");
   expect(parseConfigFile(repo()).repo?.forge).toBeUndefined();
+});
+
+test("repo gitlab options: token, mergeMethod and ciChecks are optional and validated", () => {
+  const repo = (extra: object) =>
+    JSON.stringify({ ...full, repo: { url: "u", forge: "gitlab", ...extra } });
+  const plain = parseConfigFile(repo({})).repo;
+  expect(plain?.token).toBeUndefined();
+  expect(plain?.mergeMethod).toBeUndefined();
+  expect(plain?.ciChecks).toBeUndefined();
+  const set = parseConfigFile(
+    repo({ token: "glpat-x", mergeMethod: "ff", ciChecks: ["check", "unit-host"] }),
+  ).repo;
+  expect(set).toMatchObject({
+    token: "glpat-x",
+    mergeMethod: "ff",
+    ciChecks: ["check", "unit-host"],
+  });
+  expect(parseConfigFile(repo({ mergeMethod: "squash" })).repo?.mergeMethod).toBe("squash");
+  expect(() => parseConfigFile(repo({ mergeMethod: "rebase" }))).toThrow("repo.mergeMethod");
+  expect(() => parseConfigFile(repo({ ciChecks: [] }))).toThrow("repo.ciChecks");
+  expect(() => parseConfigFile(repo({ token: " " }))).toThrow("repo.token");
 });
 
 test("operator: defaults, configured values, and a value out of range is refused (CYC-486)", () => {

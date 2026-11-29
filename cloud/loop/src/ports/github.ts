@@ -761,5 +761,9 @@ export const githubForge = (deps: {
         baseBranch: parsed.value.baseRefName,
       };
     },
+    // Closing a pull request on GitHub does not leave CI to cancel; nothing to do (CYC-397).
+    async cancelPipeline() {
+      return { ok: true };
+    },
   };
 };
