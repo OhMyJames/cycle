@@ -327,7 +327,7 @@ test("ctl restart: a busy supervisor gets a second SIGTERM after the grace and i
       if (sent.length === 2) alive = false; // second signal makes it leave
     },
     isAlive: () => alive,
-    sleep: (ms) => Bun.sleep(ms),
+    sleep: (ms) => Bun.sleep(Math.min(ms, 5)),
   });
   expect(sent).toEqual(["SIGTERM", "SIGTERM"]);
   expect(r).toEqual({ exited: true, forced: true });
@@ -371,9 +371,47 @@ test("watchdog forceStop sends a second SIGTERM to the running Work loop", async
     projects: [],
     drainTimeoutMs: 50,
     killGraceMs: 10,
+    sleep: async () => {},
   } as never);
   w.start();
   fake.setIgnoreSigterm(true);
-  w.forceStop();
-  expect(fake.signals.at(-1)?.sig).toBe("SIGTERM");
+  await w.forceStop();
+  await w.forceStop();
+  expect(fake.signals.filter((x) => x.sig === "SIGTERM")).toHaveLength(1);
+});
+
+test("ctl restart --force spaces the two SIGTERMs", async () => {
+  const { stopSupervisor } = await import("../src/supervisor/ctl.ts");
+  const { SIGNAL_GAP_MS } = await import("../src/supervisor/watchdog.ts");
+  const events: string[] = [];
+  let alive = true;
+  let n = 0;
+  const r = await stopSupervisor({
+    pid: 42,
+    graceMs: 0,
+    signal: () => {
+      events.push("signal");
+      if (++n === 2) alive = false;
+    },
+    isAlive: () => alive,
+    sleep: async (ms) => {
+      events.push(`sleep:${ms}`);
+    },
+  });
+  expect(events).toEqual(["signal", `sleep:${SIGNAL_GAP_MS}`, "signal"]);
+  expect(r.exited).toBe(true);
+});
+
+test("ctl restart treats ESRCH on the second signal as already exited, and rejects a bad --wait-ms", async () => {
+  const proc = Bun.spawnSync([
+    process.execPath,
+    join(import.meta.dir, "../src/supervisor/ctl.ts"),
+    "restart",
+    "--wait-ms",
+    "30s",
+    "--data-dir",
+    dir,
+  ]);
+  expect(proc.exitCode).toBe(2);
+  expect(proc.stderr.toString()).toContain("invalid --wait-ms");
 });

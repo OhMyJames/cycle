@@ -171,7 +171,7 @@ const shutdown = async () => {
   if (stopping) {
     // A repeated signal (ctl.ts restart after its grace) tells the Work loop to leave now instead of finishing its step.
     log("stop signal again: asking the Work loop to leave now");
-    watchdog.forceStop();
+    void watchdog.forceStop();
     return;
   }
   stopping = true;
