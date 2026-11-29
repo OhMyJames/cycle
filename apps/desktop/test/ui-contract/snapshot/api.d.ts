@@ -778,6 +778,8 @@ export type Preferences = {
     theme: ThemeChoice;
     language: LanguageChoice;
     promptSuggestions: boolean;
+    sessionNotifications: boolean;
+    loopNotifications: boolean;
     worktreeAgents: string[];
     loopActor: string;
 };

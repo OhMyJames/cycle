@@ -945,6 +945,10 @@ export type Preferences = {
   theme: ThemeChoice;
   language: LanguageChoice;
   promptSuggestions: boolean;
+  /** System notifications for the person's own sessions (needs you, finished, stopped). On until turned off. */
+  sessionNotifications: boolean;
+  /** System notifications for Loop: its sessions waiting on a person, and Loop notices. On until turned off. */
+  loopNotifications: boolean;
   /** The agents (by id) whose new sessions start in a worktree unless the person says otherwise. Off for all until chosen. */
   worktreeAgents: string[];
   /** The person's name in itsaplan, sent as `actor` when they approve or return tickets on the Loop page. May be empty. */

@@ -1457,6 +1457,12 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "settings.suggestions": "建议下一条消息",
   "settings.suggestions.description":
     "每轮结束后，agent 在空的输入框里建议你接下来可能发的消息。按 → 或 Tab 采用。不是每个 agent 都支持。",
+  "settings.notifications.session": "我的会话通知",
+  "settings.notifications.session.description":
+    "窗口不在前台时，你的会话需要你、已结束或已停止，就弹出系统通知。",
+  "settings.notifications.loop": "Loop 通知",
+  "settings.notifications.loop.description":
+    "Loop 会话在等权限或回答时，以及 Loop 里需要人介入的提醒，弹出系统通知。",
   "settings.privacy": "隐私",
   "settings.analytics": "使用统计",
   "settings.analytics.description":

@@ -138,7 +138,9 @@ export const EVENTS = {
   /** The person opened or folded a Kanban column or Backlog group by hand (not a filter opening one): are the folded defaults right? */
   loop_board_expanded: o({ target: z.enum(["column", "group"]), expanded: z.boolean() }),
   /** A system notification was shown for a Notice (Blocked, escalated review, stuck run or stuck write; never a permission). */
-  loop_notice_notified: o({ kind: z.enum(["blocked", "review", "stuck", "intent_stuck"]) }),
+  loop_notice_notified: o({
+    kind: z.enum(["blocked", "review", "stuck", "intent_stuck", "supervisor"]),
+  }),
   /** The person opened a Notice's ticket from the Console, Notice area or board alert strip. */
   loop_notice_opened: o({
     kind: z.enum([
@@ -266,6 +268,8 @@ export const EVENTS = {
   language_changed: o({ language: z.enum(["system", "en-US", "zh-CN"]) }),
   /** The person turned the agent's suggestions of what to say next on or off in Settings (CYCL-225). */
   prompt_suggestions_toggled: o({ enabled: z.boolean() }),
+  /** The person turned system notifications on or off in Settings, for their sessions or for Loop (CYC-568). */
+  notifications_toggled: o({ category: z.enum(["session", "loop"]), enabled: z.boolean() }),
   /** The person turned "start new sessions in a worktree" on or off for an agent in Settings (CYC-273). */
   worktree_default_toggled: o({ agent, enabled: z.boolean() }),
   /** A session was deleted together with a worktree that held work nothing else had: the person said to discard it. */

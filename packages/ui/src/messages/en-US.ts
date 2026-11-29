@@ -1613,6 +1613,12 @@ export const enUS = {
   "settings.suggestions": "Suggest the next message",
   "settings.suggestions.description":
     "When a turn ends, the agent suggests what you might send next in the empty message box. Press → or Tab to use it. Not every agent can.",
+  "settings.notifications.session": "My session notifications",
+  "settings.notifications.session.description":
+    "A system notification when one of your sessions needs you, finishes or stops, while the window is not in front.",
+  "settings.notifications.loop": "Loop notifications",
+  "settings.notifications.loop.description":
+    "A system notification when a Loop session waits for a permission or an answer, and for Loop notices that need a person.",
   "settings.privacy": "Privacy",
   "settings.analytics": "Usage statistics",
   "settings.analytics.description":

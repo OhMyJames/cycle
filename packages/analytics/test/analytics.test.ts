@@ -307,6 +307,7 @@ describe("the dictionary", () => {
     ).toBe(false);
     expect(EVENTS.loop_notice_notified.safeParse({ kind: "stuck" }).success).toBe(true);
     expect(EVENTS.loop_notice_notified.safeParse({ kind: "intent_stuck" }).success).toBe(true);
+    expect(EVENTS.loop_notice_notified.safeParse({ kind: "supervisor" }).success).toBe(true);
     expect(
       EVENTS.loop_notice_opened.safeParse({ kind: "intent_stuck", from: "console" }).success,
     ).toBe(true);
