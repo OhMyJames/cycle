@@ -15,6 +15,7 @@ import {
 } from "./compat.ts";
 
 const MAX_INFERENCE_BODY_BYTES = 20 * 1024 * 1024;
+const MAX_UPSTREAM_ERROR_BYTES = 64 * 1024;
 const DEFAULT_ACCEPT = "text/event-stream, application/json";
 const WWW_AUTHENTICATE = 'Bearer realm="cycle-gateway"';
 
@@ -111,11 +112,25 @@ function parseUpstreamError(safeText: string): ParsedUpstreamError {
 
 type UpstreamEndpointKind = "catalog" | "inference";
 
-function isUpstreamAuthError(typeLower: string, codeLower: string): boolean {
-  const combined = `${typeLower} ${codeLower}`;
-  return /(?:auth(?:entication)?|invalid_(?:api_)?key|invalid_token|expired_token|revoked_key|missing_api_key|unauthorized)/.test(
-    combined,
-  );
+const PERMISSION_ERROR_TYPES = new Set([
+  "permission_error",
+  "permission_denied",
+  "policy_violation",
+  "governance_error",
+]);
+
+const PERMISSION_ERROR_CODES = new Set([
+  "model_not_allowed",
+  "model_access_denied",
+  "forbidden_model",
+  "unauthorized_model",
+  "provider_not_allowed",
+  "permission_denied",
+  "policy_violation",
+]);
+
+function isUpstreamPermissionError(typeLower: string, codeLower: string): boolean {
+  return PERMISSION_ERROR_TYPES.has(typeLower) || PERMISSION_ERROR_CODES.has(codeLower);
 }
 
 function mapUpstreamError(input: {
@@ -164,19 +179,8 @@ function mapUpstreamError(input: {
     );
   }
 
-  // Upstream 401 (and auth-typed 403) means the gateway's own Bifrost key failed — never forward 401 to clients.
-  if (status === 401 || (status === 403 && isUpstreamAuthError(typeLower, codeLower))) {
-    console.error("bifrost upstream auth failed");
-    return errorResponse(
-      502,
-      "upstream_auth_error",
-      "The upstream model gateway rejected the gateway credential.",
-      { headers: baseHeaders },
-    );
-  }
-
-  // Non-auth 403s (e.g. Bifrost governance / model permission denials) return 403 forbidden without false credential alerts.
-  if (status === 403) {
+  // Explicit governance / model permission 403s stay 403 forbidden without false credential alerts.
+  if (status === 403 && isUpstreamPermissionError(typeLower, codeLower)) {
     return errorResponse(
       403,
       "forbidden",
@@ -185,6 +189,17 @@ function mapUpstreamError(input: {
         headers: baseHeaders,
         ...(parsed.code ? { code: parsed.code } : {}),
       },
+    );
+  }
+
+  // Upstream 401 and any other 403 (plain/HTML/empty/auth-error) mean the gateway's own Bifrost key failed — never forward 401/403 to clients.
+  if (status === 401 || status === 403) {
+    console.error("bifrost upstream auth failed");
+    return errorResponse(
+      502,
+      "upstream_auth_error",
+      "The upstream model gateway rejected the gateway credential.",
+      { headers: baseHeaders },
     );
   }
 
@@ -281,6 +296,31 @@ async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Bo
   }
 
   return { ok: true, text: Buffer.concat(chunks).toString("utf8") };
+}
+
+async function readTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+  if (response.body === null) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > maxBytes) {
+        const remaining = maxBytes - total;
+        if (remaining > 0) chunks.push(value.subarray(0, remaining));
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export type RequestTimeoutControl = {
@@ -422,7 +462,7 @@ export function createModelsProxy(deps: {
 
     const traceId = upstream.headers.get("x-bifrost-trace-id") ?? undefined;
     if (!upstream.ok) {
-      const rawText = await upstream.text().catch(() => "");
+      const rawText = await readTextWithLimit(upstream, MAX_UPSTREAM_ERROR_BYTES);
       return mapUpstreamError({
         endpoint: "inference",
         status: upstream.status,

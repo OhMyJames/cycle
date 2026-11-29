@@ -804,22 +804,74 @@ describe("SSE streaming passthrough and abort cancellation", () => {
 });
 
 describe("upstream error normalization and secret scrubbing", () => {
-  test("maps upstream 401 and 403 to 502 upstream_auth_error and never returns 401/403 or leaks secrets", async () => {
+  test("maps upstream 401 and default/unrecognised 403 bodies to 502 upstream_auth_error and logs auth failure", async () => {
     const originalError = console.error;
     const errors: unknown[][] = [];
     console.error = (...args) => errors.push(args);
     try {
-      for (const status of [401, 403]) {
-        nextHandler = () =>
-          Response.json(
-            {
-              error: {
-                message: `Bad credential ${BIFROST_API_KEY} for ${CLIENT_TOKEN}`,
-                type: "authentication_error",
+      const cases: { name: string; build: () => Response }[] = [
+        {
+          name: "401 json",
+          build: () =>
+            Response.json(
+              {
+                error: {
+                  message: `Bad credential ${BIFROST_API_KEY} for ${CLIENT_TOKEN}`,
+                  type: "authentication_error",
+                },
               },
-            },
-            { status, headers: { "x-bifrost-trace-id": `tr-${status}` } },
-          );
+              { status: 401, headers: { "x-bifrost-trace-id": "tr-401" } },
+            ),
+        },
+        {
+          name: "403 authentication_error",
+          build: () =>
+            Response.json(
+              {
+                error: {
+                  message: `Bad credential ${BIFROST_API_KEY}`,
+                  type: "authentication_error",
+                },
+              },
+              { status: 403, headers: { "x-bifrost-trace-id": "tr-403-auth" } },
+            ),
+        },
+        {
+          name: "403 empty body",
+          build: () =>
+            new Response("", { status: 403, headers: { "x-bifrost-trace-id": "tr-403-empty" } }),
+        },
+        {
+          name: "403 plain text",
+          build: () =>
+            new Response(`Forbidden for ${BIFROST_API_KEY}`, {
+              status: 403,
+              headers: { "x-bifrost-trace-id": "tr-403-text" },
+            }),
+        },
+        {
+          name: "403 html",
+          build: () =>
+            new Response("<html><body>403 Forbidden</body></html>", {
+              status: 403,
+              headers: {
+                "content-type": "text/html",
+                "x-bifrost-trace-id": "tr-403-html",
+              },
+            }),
+        },
+        {
+          name: "403 generic json",
+          build: () =>
+            Response.json(
+              { error: "Forbidden" },
+              { status: 403, headers: { "x-bifrost-trace-id": "tr-403-json" } },
+            ),
+        },
+      ];
+
+      for (const tc of cases) {
+        nextHandler = tc.build;
         const proxy = makeProxy();
         const res = await proxy.handle(
           new Request(`${BASE_URL}/v1/responses`, {
@@ -832,14 +884,16 @@ describe("upstream error normalization and secret scrubbing", () => {
           }),
           "/v1/responses",
         );
-        expect(res?.status).toBe(502);
-        expect(res?.headers.get("x-bifrost-trace-id")).toBe(`tr-${status}`);
+        expect(res?.status, tc.name).toBe(502);
+        expect(res?.headers.get("x-bifrost-trace-id"), tc.name).toBeTruthy();
         const text = await res?.text();
-        expect(text).not.toContain(BIFROST_API_KEY);
-        expect(text).not.toContain(CLIENT_TOKEN);
-        expect(JSON.parse(text ?? "{}")).toMatchObject({ error: { type: "upstream_auth_error" } });
+        expect(text, tc.name).not.toContain(BIFROST_API_KEY);
+        expect(text, tc.name).not.toContain(CLIENT_TOKEN);
+        expect(JSON.parse(text ?? "{}"), tc.name).toMatchObject({
+          error: { type: "upstream_auth_error" },
+        });
       }
-      expect(errors.length).toBe(2);
+      expect(errors.length).toBe(cases.length);
       for (const args of errors) {
         expect(String(args[0])).toBe("bifrost upstream auth failed");
       }
@@ -848,49 +902,134 @@ describe("upstream error normalization and secret scrubbing", () => {
     }
   });
 
-  test("maps non-auth upstream 403 governance denials to 403 forbidden with scrubbed message and no auth alert", async () => {
+  test("maps explicit permission-denial upstream 403s to 403 forbidden without auth alert", async () => {
     const originalError = console.error;
     const errors: unknown[][] = [];
     console.error = (...args) => errors.push(args);
     try {
-      nextHandler = () =>
-        Response.json(
-          {
+      const cases = [
+        {
+          payload: {
             error: {
               type: "permission_error",
               code: "model_not_allowed",
               message: `Model magpie/restricted is not allowed for key ${BIFROST_API_KEY}`,
             },
           },
-          { status: 403, headers: { "x-bifrost-trace-id": "tr-gov-403" } },
-        );
-      const proxy = makeProxy();
-      const res = await proxy.handle(
-        new Request(`${BASE_URL}/v1/responses`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${CLIENT_TOKEN}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ model: "magpie/restricted" }),
-        }),
-        "/v1/responses",
-      );
-      expect(res?.status).toBe(403);
-      expect(res?.headers.get("x-bifrost-trace-id")).toBe("tr-gov-403");
-      const text = await res?.text();
-      expect(text).not.toContain(BIFROST_API_KEY);
-      expect(text).not.toContain(CLIENT_TOKEN);
-      expect(JSON.parse(text ?? "{}")).toMatchObject({
-        error: {
-          type: "forbidden",
-          code: "model_not_allowed",
+          expectedCode: "model_not_allowed",
+          traceId: "tr-gov-403",
         },
-      });
+        {
+          payload: {
+            error: {
+              code: "unauthorized_model",
+              message: `Model magpie/restricted requires approval (${BIFROST_API_KEY})`,
+            },
+          },
+          expectedCode: "unauthorized_model",
+          traceId: "tr-unauth-model-403",
+        },
+      ];
+
+      for (const tc of cases) {
+        nextHandler = () =>
+          Response.json(tc.payload, {
+            status: 403,
+            headers: { "x-bifrost-trace-id": tc.traceId },
+          });
+        const proxy = makeProxy();
+        const res = await proxy.handle(
+          new Request(`${BASE_URL}/v1/responses`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${CLIENT_TOKEN}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ model: "magpie/restricted" }),
+          }),
+          "/v1/responses",
+        );
+        expect(res?.status).toBe(403);
+        expect(res?.headers.get("x-bifrost-trace-id")).toBe(tc.traceId);
+        const text = await res?.text();
+        expect(text).not.toContain(BIFROST_API_KEY);
+        expect(text).not.toContain(CLIENT_TOKEN);
+        expect(JSON.parse(text ?? "{}")).toMatchObject({
+          error: {
+            type: "forbidden",
+            code: tc.expectedCode,
+          },
+        });
+      }
       expect(errors.length).toBe(0);
     } finally {
       console.error = originalError;
     }
+  });
+
+  test("bounds upstream inference error body reads to 64 KB and cancels oversized error streams", async () => {
+    const chunkSize = 16 * 1024;
+    let pulledChunks = 0;
+    let streamCancelled = false;
+
+    const auth = createAuthenticator({ store, key, baseUrl: BASE_URL });
+    const proxy = createModelsProxy({
+      auth,
+      bifrost: {
+        url: mockBaseUrl,
+        apiKey: BIFROST_API_KEY,
+        modelsTtlMs: 60_000,
+        modelsTimeoutMs: 5_000,
+      },
+      fetch: async () => {
+        const encoder = new TextEncoder();
+        const prefix = encoder.encode(`upstream failure with ${BIFROST_API_KEY} `);
+        const filler = new Uint8Array(chunkSize).fill(0x78); // 'x'
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (pulledChunks === 0) {
+              pulledChunks++;
+              controller.enqueue(prefix);
+              return;
+            }
+            if (pulledChunks < 64) {
+              pulledChunks++;
+              controller.enqueue(filler);
+              return;
+            }
+            controller.close();
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        });
+        return new Response(body, {
+          status: 500,
+          headers: { "content-type": "text/plain", "x-bifrost-trace-id": "tr-huge-err" },
+        });
+      },
+    });
+
+    const res = await proxy.handle(
+      new Request(`${BASE_URL}/v1/responses`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${CLIENT_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "magpie/gpt-6.1-sol" }),
+      }),
+      "/v1/responses",
+    );
+
+    expect(res?.status).toBe(502);
+    expect(res?.headers.get("x-bifrost-trace-id")).toBe("tr-huge-err");
+    expect(streamCancelled).toBe(true);
+    expect(pulledChunks).toBeLessThanOrEqual(6);
+    const body = (await res?.json()) as { error: { type: string; message: string } };
+    expect(body.error.type).toBe("gateway_error");
+    expect(body.error.message).not.toContain(BIFROST_API_KEY);
+    expect(body.error.message).toContain("***");
   });
 
   test("maps 429 rate_limited (with retry-after), 402/429 budget_exceeded, 404/model_not_found, 400/422 invalid_request, 5xx gateway_error, and scrubs keys", async () => {

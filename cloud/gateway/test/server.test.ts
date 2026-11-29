@@ -222,6 +222,123 @@ describe("routing under /gateway", () => {
       mockBifrost.stop(true);
     }
   });
+
+  test("real Bun.serve disables per-request idle timeout for streaming inference and propagates client abort", async () => {
+    let resolveUpstreamAborted!: () => void;
+    const upstreamAborted = new Promise<boolean>((resolve) => {
+      resolveUpstreamAborted = () => resolve(true);
+    });
+
+    const mockBifrost = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 30,
+      async fetch(req) {
+        const body = (await req.json()) as { mode?: string };
+        const encoder = new TextEncoder();
+        if (body.mode === "slow") {
+          // Pause longer than the gateway's 1s idleTimeout before sending the first byte.
+          await Bun.sleep(1_300);
+          return new Response('data: {"delta":"after-pause"}\n\n', {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        req.signal.addEventListener("abort", () => resolveUpstreamAborted());
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"delta":"start"}\n\n'));
+          },
+          cancel() {
+            resolveUpstreamAborted();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+
+    let gatewayServer: ReturnType<typeof Bun.serve> | null = null;
+    try {
+      store.close();
+      store = new SqliteGatewayStore(":memory:");
+      const u = store.upsertIdentityUser({
+        provider: "authentik",
+        subject: "s-bun-serve",
+        email: "bun@x.io",
+        name: "Bun Serve User",
+        adminEmails: [],
+      });
+      store.mintGatewayTokenReplacingLabel({
+        userId: u.id,
+        label: "desktop",
+        tokenHash: sha256Hex("cyc_gw_bun_serve"),
+        scopes: [],
+      });
+
+      const gwHandler = createGatewayHandler({
+        config: loadConfig(
+          env("http://127.0.0.1/gateway", {
+            CYCLE_GATEWAY_BIFROST_URL: `http://127.0.0.1:${mockBifrost.port}`,
+            CYCLE_GATEWAY_BIFROST_API_KEY: "bf-real-serve-key",
+          }),
+          { mkdir: false },
+        ),
+        store,
+        key: generateSigningKey(),
+      });
+
+      // Short 1s default idleTimeout proves server.timeout(req, 0) actually keeps inference open.
+      gatewayServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        idleTimeout: 1,
+        fetch(req, srv) {
+          return gwHandler(req, srv);
+        },
+      });
+      const gwBase = `http://127.0.0.1:${gatewayServer.port}/gateway`;
+
+      // 1. Slow first byte (> 1s idleTimeout) succeeds via server.timeout(req, 0)
+      const slowRes = await fetch(`${gwBase}/v1/responses`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer cyc_gw_bun_serve",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "magpie/gpt-6.1-sol", stream: true, mode: "slow" }),
+      });
+      expect(slowRes.status).toBe(200);
+      expect(await slowRes.text()).toContain("after-pause");
+
+      // 2. Client disconnect aborts/cancels the upstream Bifrost stream
+      const ac = new AbortController();
+      const abortRes = await fetch(`${gwBase}/v1/responses`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer cyc_gw_bun_serve",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "magpie/gpt-6.1-sol", stream: true, mode: "hang" }),
+        signal: ac.signal,
+      });
+      expect(abortRes.status).toBe(200);
+      const reader = abortRes.body?.getReader();
+      expect(reader).toBeDefined();
+      const first = await reader?.read();
+      expect(first?.done).toBe(false);
+      ac.abort();
+      await reader?.cancel().catch(() => {});
+
+      const sawAbort = await Promise.race([upstreamAborted, Bun.sleep(2_000).then(() => false)]);
+      expect(sawAbort).toBe(true);
+    } finally {
+      gatewayServer?.stop(true);
+      mockBifrost.stop(true);
+    }
+  });
 });
 
 describe("root deployment", () => {
