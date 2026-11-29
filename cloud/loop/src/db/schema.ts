@@ -248,6 +248,8 @@ export const MIGRATIONS: readonly string[] = [
     at TEXT NOT NULL,
     PRIMARY KEY (run_key, ref)
   )`,
+  // CYC-575: a signal may be addressed to one node ('' = any waiting node of the run); cleared when that node ends.
+  `ALTER TABLE node_signals ADD COLUMN node_id TEXT NOT NULL DEFAULT ''`,
 ];
 
 /** The statements a migration may be made of. */

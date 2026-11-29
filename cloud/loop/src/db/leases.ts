@@ -117,6 +117,11 @@ export class LeaseOps {
       .run(id, JSON.stringify(roles), JSON.stringify(capabilities), at, at);
   }
 
+  /** Forgets a daemon for good (idempotent); it must register again before it gets work. */
+  removeDaemon(id: string): void {
+    this.#db.query("DELETE FROM daemons WHERE id = ?").run(id);
+  }
+
   daemons(): Daemon[] {
     const rows = this.#db.query("SELECT * FROM daemons ORDER BY id").all() as {
       id: string;

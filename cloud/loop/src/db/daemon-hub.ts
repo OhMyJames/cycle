@@ -41,7 +41,7 @@ export class DaemonHub {
     ) {
       throw new Error("daemon needs an id, known roles and at least one agent capability");
     }
-    this.#leases.registerDaemon(id, known, capabilities);
+    this.#sched.registerDaemon(id, known, capabilities);
   }
 
   heartbeat(id: string): Beat {

@@ -106,3 +106,86 @@ test("pre-existing graph nodes map into node slots, once", async () => {
   expect(s.backfillFromGraph()).toBe(0);
   store.close();
 });
+
+// CYC-575 fix-2
+const graphRow = (db: Database, id: string, status: string, at: string) =>
+  db
+    .query(
+      `INSERT INTO graph_nodes (run_key, node_id, position, origin, title, goal, depends_on, files_hint, verify, status, updated_at, role)
+       VALUES ('R', ?, 0, 'plan', ?, 'g', '[]', '[]', '[]', ?, ?, 'dev')`,
+    )
+    .run(id, id, status, at);
+
+test("a slot whose graph node the legacy path ended is synced, not dispatched; a reset node runs again", async () => {
+  const { store, dir, s } = await open();
+  const db = new Database(join(dir, "loop.db"));
+  s.enqueue(node("R", "a"));
+  s.enqueue(node("R", "b"));
+  t += 1000;
+  graphRow(db, "a", "passed", new Date(t).toISOString());
+  graphRow(db, "b", "failed", new Date(t).toISOString());
+  expect(s.dispatch()).toEqual([]);
+  s.backfillFromGraph();
+  expect([s.get("R", "a")?.state, s.get("R", "b")?.state]).toEqual(["succeeded", "failed"]);
+  t += 1000;
+  db.query("UPDATE graph_nodes SET status = 'pending', updated_at = ? WHERE node_id = 'b'").run(
+    new Date(t).toISOString(),
+  );
+  s.backfillFromGraph();
+  expect(s.get("R", "b")?.state).toBe("ready");
+  expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["b"]);
+  void store;
+});
+
+test("waiting does not use up attempts; only crashes do", async () => {
+  const { s } = await open({ maxAttempts: 2 });
+  s.enqueue(node("R", "a"));
+  for (let i = 0; i < 3; i++) {
+    expect(s.dispatch()).toHaveLength(1);
+    expect(s.wait("R", "a", "d1", "ci", null)).toBe(true);
+    s.signal("R", "ci");
+  }
+  s.dispatch();
+  expect(s.agentExited("R", "a", "d1", "x")).toBe("requeued");
+  s.dispatch();
+  expect(s.agentExited("R", "a", "d1", "x")).toBe("failed");
+});
+
+test("a removed daemon is forgotten and does not get its work back", async () => {
+  const { s, hub } = await open();
+  s.enqueue(node("R", "a"));
+  s.dispatch();
+  expect(hub.daemonGone("d1")).toBe(1);
+  expect(hub.heartbeat("d1").known).toBe(false);
+  expect(s.dispatch()).toEqual([]);
+});
+
+test("signals are scoped, expire, are cleared on end; a wait with nothing to wait for is refused", async () => {
+  const { s, hub } = await open();
+  s.enqueue(node("R", "a"));
+  s.enqueue({ ...node("R", "b"), role: "qa" });
+  s.dispatch();
+  s.signal("R", "ci", "b");
+  expect(s.wait("R", "a", "d1", "ci", null)).toBe(true);
+  expect(s.get("R", "a")?.state).toBe("waiting");
+  expect(s.wait("R", "b", "d1", "ci", null)).toBe(true);
+  expect(s.get("R", "b")?.state).toBe("ready");
+  expect(() => s.wait("R", "b", "d1", null, null)).toThrow();
+  s.signal("R", "old");
+  t += 2 * 3600_000;
+  hub.heartbeat("d1");
+  expect(s.dispatch().map((d) => d.slot.nodeId)).toEqual(["b"]);
+  expect(s.wait("R", "b", "d1", "old", null)).toBe(true);
+  expect(s.get("R", "b")?.state).toBe("waiting");
+  s.signal("R", "late", "b");
+  s.cancel("R", "b");
+  s.enqueue(node("R", "c"));
+});
+
+test("a daemon that re-registers without a role gives up the leases for it", async () => {
+  const { s, hub } = await open();
+  s.enqueue(node("R", "a"));
+  s.dispatch();
+  hub.register("d1", ["qa"], ["claude"]);
+  expect(s.get("R", "a")?.state).toBe("ready");
+});

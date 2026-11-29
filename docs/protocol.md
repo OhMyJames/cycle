@@ -1406,6 +1406,8 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 - `concurrency.mode`:`"workitem"`(默认)保留原来的按 workitem 长时间占用 worker 的路径,是回滚开关;`"node"` 时 Loop 进程启动先 `recoverOnStart`,之后每个心跳周期 `tick`(回收、唤醒到期等待、按公平顺序分配)。
 - `concurrency.maxAttempts`(默认 3):租约过期、daemon 失联或 agent 退出后的重试上限,用尽后节点 `failed`。`agentExited` 返回 `requeued`/`failed`/`lease_ended`/`stale`。
-- 外部事件:`signal(runKey, ref)` 按 run 限定;早于 `wait` 到达的事件被保存,`wait` 时消费,不会丢。
+- 外部事件:`signal(runKey, ref, nodeId?)` 按 run(可再按节点)限定;早于 `wait` 到达的事件被保存,`wait` 时消费;保存的事件 1 小时后失效,节点完成或取消时清除。`wait` 既无 ref 也无 wakeAt 会被拒绝(抛错)。
+- 重试计数:`attempts` 只在崩溃、租约过期、daemon 失联时加一,等待后重新分配不算。`daemonGone` 会删除 daemon 记录;daemon 重新注册时,不再声明的角色或能力对应的租约被回收重试。
+- 同步:`backfillFromGraph` 每次也把已有槽位与 `graph_nodes` 对齐(旧路径已结束的节点 → 槽位结束并释放租约;结束后被重置为 pending 的节点 → 重新 ready),`dispatch` 不分配图里已结束的节点。
 - 旧 run graph:`graph_nodes` 到 `node_slots` 的映射由 `backfillFromGraph` 在每次 `tick` 补齐(pending 且依赖满足 → ready,running → ready 重试,passed/skipped → succeeded,failed/blocked → failed;dev → coder,research/design → research)。已有槽位不动。
 - **范围说明**:引擎(`pipeline`)尚未改为由节点槽位驱动,CI 等待仍走原有 worker 路径。`mode: "node"` 目前提供持久化的调度状态、恢复和 daemon 接入,尚未替代执行路径。
