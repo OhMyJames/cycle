@@ -26,7 +26,7 @@ export type ParsedCriterion = { text: string; commands: string[] };
 
 const HEADING = /^(#{1,6})\s*(验收标准|验收|acceptance criteria|acceptance)(?!\w)/i;
 const ITEM = /^([ \t]*)(\d+[.)]|[-*+])\s+(?:\[[ xX]\]\s+)?(.+)$/;
-const MARKER = /(?:验证|verify)\s*[:：]/i;
+const MARKER = /(?:验证|verify)\s*[:：]/gi;
 
 const indentOf = (prefix: string): number => {
   let width = 0;
@@ -70,8 +70,9 @@ export const listUnder = (description: string, heading: RegExp): ListItem[] => {
 /** The criteria in the work item's description: the list items under a heading such as `## 验收标准`. */
 export const parseCriteria = (description: string): ParsedCriterion[] =>
   listUnder(description, HEADING).map(({ text }) => {
-    const marker = MARKER.exec(text);
-    const rest = marker === null ? "" : text.slice(marker.index + marker[0].length);
+    // The last marker wins: earlier prose may say "验证：" with inline code that is not a command.
+    const marker = Array.from(text.matchAll(MARKER)).at(-1);
+    const rest = marker === undefined ? "" : text.slice(marker.index + marker[0].length);
     const commands = Array.from(rest.matchAll(/`([^`]+)`/g), (m) => (m[1] as string).trim());
     return { text, commands };
   });

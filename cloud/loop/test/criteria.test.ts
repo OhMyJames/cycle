@@ -283,3 +283,18 @@ test("the allow-list is unchanged: ./ paths pass; test:real, test:ui and --stric
     expect(parseVerify(bad)).toBeUndefined();
   }
 });
+
+test("parseCriteria takes the last marker, so earlier prose with inline code is not a command", () => {
+  const zh = parseCriteria(
+    "## 验收标准\n1. 不重复验证：`passed` 与 `qa` 都对。验证：`bun run check`",
+  );
+  expect(zh[0]?.commands).toEqual(["bun run check"]);
+  const en = parseCriteria(
+    "## Acceptance criteria\n- Prior verify: `passed` ok. VERIFY: `bun test ./a.test.ts`",
+  );
+  expect(en[0]?.commands).toEqual(["bun test ./a.test.ts"]);
+  expect(parseCriteria("## 验收标准\n1. x 验证：`bun run check`")[0]?.commands).toEqual([
+    "bun run check",
+  ]);
+  expect(parseCriteria("## 验收标准\n1. 只有 `passed`")[0]?.commands).toEqual([]);
+});
