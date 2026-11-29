@@ -159,3 +159,38 @@ test("a closed view's tab leaves the strip, the tab named shown in its place; sh
   panels.close("local:a", "diff");
   expect(told).toBe(0);
 });
+
+test("the browser tab is opened by show, added once, kept, and found again after a restart", () => {
+  const storage = memoryStorage();
+  const panels = new SidePanelStore(storage);
+  panels.show("local:a", "browser");
+  expect(panels.get("local:a")).toEqual({
+    open: true,
+    tabs: ["overview", "files", "diff", "browser"],
+    active: "browser",
+  });
+  panels.show("local:a", "overview");
+  panels.show("local:a", "browser");
+  expect(panels.get("local:a").tabs).toEqual(["overview", "files", "diff", "browser"]);
+  expect(new SidePanelStore(storage).get("local:a")).toEqual(panels.get("local:a"));
+  panels.close("local:a", "browser");
+  expect(panels.get("local:a").tabs).not.toContain("browser");
+});
+
+test("a tab kind that is not understood is left out of what storage held, and CLOSED stays valid", () => {
+  const storage = memoryStorage({
+    "cycle:side-panel": JSON.stringify([
+      ["local:a", { open: true, tabs: ["browser", "web", "diff"], active: "web" }],
+      ["local:b", { open: true, tabs: ["overview"], active: "browser" }],
+    ]),
+  });
+  const panels = new SidePanelStore(storage);
+  expect(panels.get("local:a")).toEqual({
+    open: true,
+    tabs: ["browser", "diff"],
+    active: "browser",
+  });
+  expect(panels.get("local:b").active).toBe("overview");
+  expect(panels.get("local:c")).toBe(CLOSED);
+  expect(CLOSED.tabs).not.toContain("web");
+});

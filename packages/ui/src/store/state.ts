@@ -3,6 +3,7 @@ import type {
   AccountStatus,
   AgentInfo,
   AnalyticsStatus,
+  BrowserState,
   ConnectorInfo,
   DaemonDraining,
   EnvironmentsState,
@@ -159,6 +160,8 @@ export type AppState = {
   update: UpdateState | undefined;
   /** Which page shows and whether a newer one is waiting. Undefined until main has said. */
   interface: InterfaceState | undefined;
+  /** The built-in browser's page and history, as main last said (CYC-99). Undefined until it has. */
+  browser: BrowserState | undefined;
   /** Whether the app reports how it is used (docs/analytics.md). Undefined until main has said. */
   analytics: AnalyticsStatus | undefined;
   /** How the app looks and reads, as the person chose (main keeps it). Undefined until main has said. */
@@ -201,6 +204,7 @@ export const initialState = (): AppState => ({
   error: undefined,
   update: undefined,
   interface: undefined,
+  browser: undefined,
   analytics: undefined,
   preferences: undefined,
   focusRequests: 0,

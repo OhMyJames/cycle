@@ -368,6 +368,15 @@ export const fakeBridge = (
     answerPermission: record("answerPermission", async () => {}),
     answerForm: record("answerForm", async () => {}),
     copyText: record("copyText", async () => true),
+    browserLoad: record("browserLoad", async (_url: string) => true),
+    browserBack: record("browserBack", async () => {}),
+    browserForward: record("browserForward", async () => {}),
+    browserShow: record("browserShow", async () => {}),
+    browserState: record("browserState", async () => ({
+      url: "",
+      canGoBack: false,
+      canGoForward: false,
+    })),
     copyImage: record("copyImage", async () => true),
     saveImage: record("saveImage", async () => "saved" as const),
     agents: record("agents", async () => [

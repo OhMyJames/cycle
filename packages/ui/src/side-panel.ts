@@ -5,10 +5,10 @@
 import { browserStorage, type DraftStorage } from "./draft.ts";
 
 /**
- * The kinds of tab the panel keeps. Overview, Files and Diff are views of the session, one of each at most, and the id
- * of each is its kind. A fixed word: the analytics name it.
+ * The kinds of tab the panel keeps. Overview, Files, Diff and Browser are views of the session, one of each at most, and
+ * the id of each is its kind. Browser is not in the strip of a panel that never had one (CLOSED): it is added when shown. A fixed word: the analytics name it.
  */
-export const PANEL_TABS = ["overview", "files", "diff"] as const;
+export const PANEL_TABS = ["overview", "files", "diff", "browser"] as const;
 export type PanelTabKind = (typeof PANEL_TABS)[number];
 
 /**
