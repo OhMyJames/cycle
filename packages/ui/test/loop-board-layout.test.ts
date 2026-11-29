@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import type { LoopBoardColumn, LoopTicket } from "../src/api.ts";
 import {
-  type BacklogRow,
-  backlogRows,
-  filterRows,
+  boardLanes,
+  filterLanes,
   foldedByDefault,
+  type Lane,
+  LOOSE_LANE,
+  laneOpenByDefault,
   orderColumns,
-  pageRows,
   parentProgress,
 } from "../src/react/loop-board-layout.ts";
 
@@ -26,11 +27,14 @@ const col = (id: number, stateType: string, tickets: LoopTicket[] = []): LoopBoa
 });
 const child = (id: string, parent: string, extra: Partial<LoopTicket> = {}) =>
   tk(id, { parent: { identifier: parent, title: `title ${parent}` }, ...extra });
-const ids = (rows: readonly BacklogRow[]): string[] =>
-  rows.map((r) =>
-    r.kind === "card"
-      ? r.ticket.identifier
-      : `[${r.key}:${r.children.map((c) => c.identifier).join(",")}]`,
+/** `key{column:ids;column:ids}` per lane, in order. */
+const shape = (lanes: readonly Lane[]): string[] =>
+  lanes.map(
+    (lane) =>
+      `${lane.key || "-"}{${[...lane.cells]
+        .sort(([a], [b]) => a - b)
+        .map(([id, tickets]) => `${id}:${tickets.map((t) => t.identifier).join(",")}`)
+        .join(";")}}`,
   );
 
 describe("columns", () => {
@@ -45,10 +49,19 @@ describe("columns", () => {
     col(8, "started"),
   ];
   test("orderColumns sorts by state and keeps server order within one", () => {
-    expect(orderColumns(cols).map((c) => c.id)).toEqual([3, 5, 8, 2, 6, 1, 4, 7]);
+    expect(orderColumns(cols).map((c) => c.id)).toEqual([1, 2, 6, 3, 5, 8, 4, 7]);
   });
   test("foldedByDefault folds done, canceled and later unstarted columns", () => {
     expect([...foldedByDefault(cols)].sort()).toEqual([4, 6, 7]);
+  });
+  test("foldedByDefault folds a review or blocked column only while it is empty", () => {
+    const withRoles: LoopBoardColumn[] = [
+      { ...col(1, "started", [tk("a")]), role: "progress" },
+      { ...col(2, "started"), role: "progress" },
+      { ...col(3, "started"), role: "review" },
+      { ...col(4, "started", [tk("b")]), role: "blocked" },
+    ];
+    expect([...foldedByDefault(withRoles)]).toEqual([3]);
   });
 });
 
@@ -66,97 +79,79 @@ describe("parentProgress", () => {
   });
 });
 
-describe("backlogRows", () => {
-  test("pending first, Epic groups, parent-elsewhere groups, then the rest; each ticket once", () => {
-    const backlog = [
-      tk("loose-low", { priority: "low" }),
-      tk("E1", { priority: "low" }),
-      child("c1", "E1", { priority: "low" }),
-      child("c2", "E1", { priority: "high" }),
-      tk("E2", { priority: "urgent" }),
-      child("c3", "E2"),
-      child("x1", "T9"),
-      child("p1", "E1", { pending: { reason: "r" }, priority: "low" }),
-      tk("pend", { pending: { reason: "r" }, priority: "medium" }),
-      tk("loose-high", { priority: "high" }),
-    ];
-    const rows = backlogRows(backlog, [
-      col(1, "backlog", backlog),
-      col(2, "unstarted", [tk("T9")]),
-    ]);
-    expect(ids(rows)).toEqual([
-      "pend",
-      "p1",
-      "[E2:c3]",
-      "[E1:c2,c1]",
-      "[T9:x1]",
-      "loose-high",
-      "loose-low",
-    ]);
-    const elsewhere = rows.find((r) => r.kind === "group" && r.key === "T9");
-    expect(elsewhere).toMatchObject({ elsewhere: true, head: { title: "title T9" } });
-    const all = ids(rows)
-      .join(",")
-      .replace(/[[\]:]/g, ",")
-      .split(",")
-      .filter(Boolean);
-    expect(new Set(all).size).toBe(all.length);
-    expect(all.length).toBe(backlog.length + 1); // + the elsewhere head, which is not a Backlog ticket
+describe("boardLanes", () => {
+  const columns = [
+    col(1, "backlog", [
+      tk("E", { priority: "low" }),
+      child("e2", "E", { priority: "low" }),
+      child("e1", "E", { priority: "high" }),
+      child("ew", "E", { priority: "low", pending: { reason: "r" } }),
+      tk("loose2", { priority: "low" }),
+      tk("loose1", { priority: "urgent" }),
+      tk("F", { priority: "urgent" }),
+      child("f1", "F"),
+      child("g1", "G"),
+    ]),
+    col(2, "unstarted", [child("f2", "F")]),
+    col(3, "started", [child("g2", "G")]),
+    col(4, "completed", [tk("D"), child("d2", "D"), child("d1", "D"), child("e0", "E")]),
+  ];
+  const lanes = boardLanes(columns);
+
+  test("every ticket is in one place, and a head is not a card", () => {
+    const seen = lanes.flatMap((lane) => [...lane.cells.values()].flat().map((t) => t.identifier));
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen).not.toContain("E");
+    expect(seen).not.toContain("D");
+    expect(seen.length).toBe(columns.flatMap((c) => c.tickets).length - 3);
   });
-  test("a Backlog card with children elsewhere on the board is a group head with progress", () => {
-    const backlog = [tk("E")];
-    const rows = backlogRows(backlog, [
-      col(1, "backlog", backlog),
-      col(2, "completed", [child("d", "E")]),
-      col(3, "started", [child("s", "E")]),
+
+  test("lanes with work under way come first, then queued or waiting, then backlog, then finished", () => {
+    expect(shape(lanes)).toEqual([
+      "G{1:g1;3:g2}",
+      "F{1:f1;2:f2}",
+      "E{1:ew,e1,e2;4:e0}",
+      "-{1:loose1,loose2}",
+      "D{4:d2,d1}",
     ]);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
-      kind: "group",
-      elsewhere: false,
-      children: [],
-      progress: { done: 1, total: 2 },
-    });
+    expect(lanes.map((l) => l.rank)).toEqual([0, 1, 1, 2, 3]);
   });
-  test("sorting is stable among equal priorities", () => {
-    const backlog = [tk("a"), tk("b"), tk("c", { priority: "high" }), tk("d")];
-    expect(ids(backlogRows(backlog, [col(1, "backlog", backlog)]))).toEqual(["c", "a", "b", "d"]);
+
+  test("a parent the board did not send still heads a lane, without a ticket", () => {
+    const g = lanes.find((l) => l.key === "G");
+    expect(g?.head).toEqual({ identifier: "G", title: "title G" });
+    expect(lanes.find((l) => l.key === "E")?.head?.ticket?.identifier).toBe("E");
+    expect(lanes.find((l) => l.key === LOOSE_LANE)?.head).toBeUndefined();
+  });
+
+  test("a lane carries its parent's progress and opens while anything is left", () => {
+    expect(lanes.find((l) => l.key === "E")?.progress).toEqual({ done: 1, total: 4 });
+    expect(lanes.map(laneOpenByDefault)).toEqual([true, true, true, true, false]);
+  });
+
+  test("a head that has a parent itself stays a head", () => {
+    const nested = boardLanes([col(1, "backlog", [tk("A"), child("B", "A"), child("c", "B")])]);
+    expect(shape(nested)).toEqual(["A{}", "B{1:c}"]);
   });
 });
 
-describe("paging and filtering", () => {
-  const backlog = [
-    tk("E", { title: "alpha" }),
-    child("c1", "E", { title: "beta" }),
-    child("c2", "E", { title: "gamma" }),
-    tk("z", { title: "delta" }),
-  ];
-  const rows = backlogRows(backlog, [col(1, "backlog", backlog)]);
-  test("a group is one row", () => {
-    expect(rows).toHaveLength(2);
-    expect(pageRows(rows, 1)).toEqual({ shown: rows.slice(0, 1), hidden: 1 });
-    expect(pageRows(rows, 20).hidden).toBe(0);
+describe("filterLanes", () => {
+  const lanes = boardLanes([
+    col(1, "backlog", [tk("E"), child("e1", "E"), child("e2", "E"), tk("x"), tk("y")]),
+    col(2, "unstarted", [child("e3", "E")]),
+  ]);
+  const only =
+    (...want: string[]) =>
+    (t: LoopTicket) =>
+      want.includes(t.identifier);
+
+  test("a matching child keeps its lane with only the matches", () => {
+    expect(shape(filterLanes(lanes, only("e3", "y")))).toEqual(["E{2:e3}", "-{1:y}"]);
   });
-  test("hidden counts the tickets left, not the rows", () => {
-    expect(pageRows(rows, 0).hidden).toBe(4);
+  test("a matching head keeps all its children", () => {
+    expect(shape(filterLanes(lanes, only("E")))).toEqual(["E{1:e1,e2;2:e3}"]);
   });
-  test("children of a pending Epic in this column are not 'elsewhere'", () => {
-    const b = [tk("P", { pending: { stage: "plan" } as never }), child("k", "P")];
-    const g = backlogRows(b, [col(1, "backlog", b)]).find((r) => r.kind === "group");
-    expect(g?.kind === "group" && g.elsewhere).toBe(false);
-  });
-  test("a matching head keeps every child", () => {
-    expect(ids(filterRows(rows, (t) => t.title === "alpha"))).toEqual(["[E:c1,c2]"]);
-  });
-  test("a matching child keeps only the matching children", () => {
-    expect(ids(filterRows(rows, (t) => t.title === "beta"))).toEqual(["[E:c1]"]);
-  });
-  test("a group nothing matches is dropped; cards filter one by one", () => {
-    expect(ids(filterRows(rows, (t) => t.title === "delta"))).toEqual(["z"]);
-  });
-  test("a parent that is not in Backlog never matches for itself", () => {
-    const b = [child("x", "T")];
-    const r = backlogRows(b, [col(1, "backlog", b)]);
-    expect(filterRows(r, (t) => t.identifier === "T")).toEqual([]);
+  test("a lane with no match is gone", () => {
+    expect(filterLanes(lanes, only("nothing"))).toEqual([]);
   });
 });

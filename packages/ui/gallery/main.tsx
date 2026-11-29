@@ -18,6 +18,11 @@ const root = document.getElementById("root");
 if (root === null) throw new Error("no #root");
 
 const bridgeFor = (scenario: Scenario) => {
+  // The open workspace is the first Loop Project's repository, so the sidebar has its Console, Kanban and Timeline.
+  const loopRepo =
+    scenario.loop?.projects?.kind === "ok"
+      ? scenario.loop.projects.projects[0]?.repo.displayName
+      : undefined;
   const script = fakeBridge({
     connected: true,
     ...(scenario.update ? { update: scenario.update } : {}),
@@ -28,9 +33,11 @@ const bridgeFor = (scenario: Scenario) => {
     ...(scenario.account ? { account: scenario.account } : {}),
     ...(scenario.environments ? { environments: structuredClone(scenario.environments) } : {}),
     ...(scenario.loop?.projects ? { loopProjects: scenario.loop.projects } : {}),
+    ...(loopRepo !== undefined ? { workspaceRepos: { "/work": loopRepo } } : {}),
     ...(scenario.loop?.boards ? { loopBoards: scenario.loop.boards } : {}),
     ...(scenario.loop?.tickets ? { loopTickets: scenario.loop.tickets } : {}),
     ...(scenario.loop?.notices ? { loopNotices: scenario.loop.notices } : {}),
+    ...(scenario.loop?.runs ? { loopRuns: scenario.loop.runs } : {}),
   });
   const locations = scenario.locations ?? [LOCAL];
   const status =

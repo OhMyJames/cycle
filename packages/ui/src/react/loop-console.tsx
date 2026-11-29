@@ -1,10 +1,17 @@
-// One Project's Console (CYC-556): the default page of a Loop project. What needs a person (Notices by urgency, then the
-// queue of tickets awaiting approval), what the operator agent suggests, and what Loop is doing now. It reads what the
+// One Project's Console (CYC-556): the default page of a Loop project. On the left one list, in the order a person
+// asks: what needs them (Notices by urgency, then the queue of tickets awaiting approval), what the operator agent
+// suggests, what Loop is doing now, what it takes next (Todo) and what it finished today. On the right, in a wide
+// window, the ticket that was picked (the same drawer the board opens, docked); in a narrow one it slides over. It reads what the
 // Loop server answers (Notices, the board, the runs) and writes only through the same calls the board uses: a ticket's
 // drawer (`useTicketDrawer`), `loop/intents/retry` and the batch approve / return of awaiting tickets (CYC-451, CYC-387).
 import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
 import { Input } from "@ui-sdk/react/input";
+import {
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from "@ui-sdk/react/segmented-control";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { LoopBoardAnswer, LoopManyResult, LoopNotice, LoopTicket } from "../api.ts";
 import { ConfirmDialog } from "./dialogs.tsx";
@@ -19,14 +26,62 @@ import {
   RetryFeedback,
   type RetryIntents,
 } from "./loop-notices.tsx";
-import { TicketStage, useTicketDrawer } from "./loop-ticket.tsx";
-import { PageGroup, PageRows } from "./page-layout.tsx";
+import { ColumnAge, PriorityBadge, TicketStage, useTicketDrawer } from "./loop-ticket.tsx";
+import { PageGroup } from "./page-layout.tsx";
 import { usePlaceActive } from "./shell.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 
 const ESCAPE_KEY = "Esc";
+
+const FILTERS = ["all", "needs", "running", "next", "done"] as const;
+type Filter = (typeof FILTERS)[number];
+
+/** The start of today, here: what entered Done after it was finished today. */
+const startOfToday = () => new Date().setHours(0, 0, 0, 0);
+
+/** A row that opens a ticket: its number and title, then what the list it is in says of it. */
+function TicketRow({
+  kind,
+  ticket,
+  identifier,
+  active,
+  onOpen,
+  children,
+}: {
+  kind: "running" | "next" | "done";
+  ticket: LoopTicket | undefined;
+  identifier: string;
+  /** Its ticket is the one shown beside the list. */
+  active: boolean;
+  onOpen: (identifier: string) => void;
+  children?: React.ReactNode;
+}) {
+  return (
+    <li
+      data-slot="loop-notice"
+      data-notice={kind}
+      data-id={identifier}
+      data-active={active ? "" : undefined}
+    >
+      <button type="button" data-slot="loop-notice-open" onClick={() => onOpen(identifier)}>
+        <span data-slot="loop-notice-body">
+          <span data-slot="loop-notice-head">
+            <span data-slot="loop-ticket-id">{identifier}</span>
+            {ticket !== undefined ? (
+              <span data-slot="loop-ticket-text" title={ticket.title}>
+                {ticket.title}
+              </span>
+            ) : null}
+          </span>
+        </span>
+        {children}
+        <ChevronRightIcon size={14} />
+      </button>
+    </li>
+  );
+}
 
 export function LoopConsole({
   projectKey,
@@ -64,6 +119,7 @@ export function LoopConsole({
   >();
   const [problem, setProblem] = useState<string | undefined>();
   const [outcome, setOutcome] = useState<LoopManyResult | undefined>();
+  const [filter, setFilter] = useState<Filter>("all");
 
   const boardOk = typeof answer === "object" && answer.kind === "ok";
   const columns = boardOk ? answer.columns : [];
@@ -106,6 +162,22 @@ export function LoopConsole({
         return (Number.isNaN(sa) ? 0 : sa - sb) || a.i - b.i;
       });
   }, [runs, projectKey, tickets]);
+
+  // What Loop takes next: the first queue column, the most urgent first (the order the board shows it in).
+  const next = useMemo(() => {
+    const todo = columns.find((c) => c.stateType === "unstarted");
+    return [...(todo?.tickets ?? [])].sort(
+      (a, b) => priorityRank(a.priority) - priorityRank(b.priority),
+    );
+  }, [columns]);
+  // What reached a finished column today, newest first as the server lists it.
+  const done = useMemo(() => {
+    const since = startOfToday();
+    return columns
+      .filter((c) => c.stateType === "completed")
+      .flatMap((c) => c.tickets)
+      .filter((tk) => tk.statusSince != null && Date.parse(tk.statusSince) >= since);
+  }, [columns]);
 
   // One count of what the person meets here per visit: when the board and the Notices are both read, not on the
   // 30-second reads after.
@@ -152,6 +224,7 @@ export function LoopConsole({
     setOutcome(undefined);
     setProblem(undefined);
     setRetryFeedback(undefined);
+    setFilter("all");
   }, [projectKey]);
 
   const openTicket = (identifier: string) => {
@@ -224,13 +297,13 @@ export function LoopConsole({
 
   if (answer === undefined || answer === "loading")
     return (
-      <div data-slot="loop-console" data-kind="loop-console">
+      <div data-slot="loop-console" data-kind="loop-console" data-state="waiting">
         <StateBlock tone="loading" title={t("loop.loading")} />
       </div>
     );
   if (answer.kind !== "ok")
     return (
-      <div data-slot="loop-console" data-kind="loop-console">
+      <div data-slot="loop-console" data-kind="loop-console" data-state="waiting">
         <StateBlock
           tone={answer.kind === "no_server" ? "away" : "error"}
           title={t(answer.kind === "no_server" ? "loop.offline.title" : "loop.unreachable.title")}
@@ -245,67 +318,94 @@ export function LoopConsole({
     pending.length > 0 ||
     outcome !== undefined ||
     retryFeedback !== undefined;
+  const shows = (section: Exclude<Filter, "all">) => filter === "all" || filter === section;
+  const counts: Record<Exclude<Filter, "all">, number> = {
+    needs: needsYou.length + pending.length,
+    running: running.length,
+    next: next.length,
+    done: done.length,
+  };
   return (
     <div data-slot="loop-console" data-kind="loop-console">
-      {/* The place for the metrics strip of CYC-391: nothing is drawn, and it takes no height. */}
-      {openIdentifier === undefined ? alert : null}
-      {hasNeeds ? (
-        <section data-slot="loop-console-needs" aria-label={t("loop.notices")}>
-          <PageGroup title={t("loop.notices")}>
-            {needsYou.length > 0 ? (
-              <PageRows>
+      <div data-slot="loop-console-list">
+        <SegmentedControl
+          data-kind="loop-console-filter"
+          aria-label={t("loop.console.filter")}
+          value={filter}
+          onValueChange={(value) => {
+            const picked = FILTERS.find((f) => f === value);
+            if (picked === undefined || picked === filter) return;
+            store.track("loop_console_filtered", { filter: picked });
+            setFilter(picked);
+          }}
+        >
+          <SegmentedControlIndicator />
+          {FILTERS.map((f) => (
+            <SegmentedControlItem key={f} value={f} data-filter={f}>
+              {t(`loop.console.filter.${f}`)}
+              {f !== "all" ? (
+                <span data-slot="loop-console-count" data-zero={counts[f] === 0 ? "" : undefined}>
+                  {counts[f]}
+                </span>
+              ) : null}
+            </SegmentedControlItem>
+          ))}
+        </SegmentedControl>
+        {openIdentifier === undefined ? alert : null}
+        {shows("needs") && hasNeeds ? (
+          <section data-slot="loop-console-needs" aria-label={t("loop.notices")}>
+            <PageGroup title={t("loop.notices")}>
+              {needsYou.length > 0 ? (
                 <Notices
                   projectKey={projectKey}
                   notices={needsYou}
                   onOpen={openNotice}
                   onRetryIntents={retryIntents}
                 />
-              </PageRows>
-            ) : null}
-            {retryFeedback !== undefined ? (
-              <RetryFeedback
-                feedback={retryFeedback}
-                onDismiss={() => setRetryFeedback(undefined)}
-              />
-            ) : null}
-            {problem !== undefined ? (
-              <div data-slot="loop-board-notice" data-tone="error" role="alert">
-                <ErrorCircleIcon size={14} />
-                <span>{problem}</span>
-                <Tip label={t("notice.dismiss")}>
-                  <Button
-                    data-variant="ghost"
-                    data-kind="loop-notice-dismiss"
-                    onClick={() => setProblem(undefined)}
-                  >
-                    <CloseIcon size={12} />
-                  </Button>
-                </Tip>
-              </div>
-            ) : null}
-            {outcome?.kind === "done" ? (
-              <div data-slot="loop-board-notice" data-tone="info" role="status">
-                <CheckIcon size={14} />
-                <span>
-                  {t("loop.pending.done", {
-                    ok: count("ok"),
-                    skipped: count("skipped"),
-                    failed: count("failed"),
-                  })}
-                </span>
-                <Tip label={t("notice.dismiss")}>
-                  <Button
-                    data-variant="ghost"
-                    data-kind="loop-notice-dismiss"
-                    onClick={() => setOutcome(undefined)}
-                  >
-                    <CloseIcon size={12} />
-                  </Button>
-                </Tip>
-              </div>
-            ) : null}
-            {pending.length > 0 ? (
-              <PageRows>
+              ) : null}
+              {retryFeedback !== undefined ? (
+                <RetryFeedback
+                  feedback={retryFeedback}
+                  onDismiss={() => setRetryFeedback(undefined)}
+                />
+              ) : null}
+              {problem !== undefined ? (
+                <div data-slot="loop-board-notice" data-tone="error" role="alert">
+                  <ErrorCircleIcon size={14} />
+                  <span>{problem}</span>
+                  <Tip label={t("notice.dismiss")}>
+                    <Button
+                      data-variant="ghost"
+                      data-kind="loop-notice-dismiss"
+                      onClick={() => setProblem(undefined)}
+                    >
+                      <CloseIcon size={12} />
+                    </Button>
+                  </Tip>
+                </div>
+              ) : null}
+              {outcome?.kind === "done" ? (
+                <div data-slot="loop-board-notice" data-tone="info" role="status">
+                  <CheckIcon size={14} />
+                  <span>
+                    {t("loop.pending.done", {
+                      ok: count("ok"),
+                      skipped: count("skipped"),
+                      failed: count("failed"),
+                    })}
+                  </span>
+                  <Tip label={t("notice.dismiss")}>
+                    <Button
+                      data-variant="ghost"
+                      data-kind="loop-notice-dismiss"
+                      onClick={() => setOutcome(undefined)}
+                    >
+                      <CloseIcon size={12} />
+                    </Button>
+                  </Tip>
+                </div>
+              ) : null}
+              {pending.length > 0 ? (
                 <section data-slot="loop-pending-queue" aria-label={t("loop.pending")}>
                   <div data-slot="loop-pending-head">
                     <label data-slot="loop-column-select-all">
@@ -365,6 +465,7 @@ export function LoopConsole({
                         data-slot="loop-notice"
                         data-notice="pending"
                         data-id={tk.identifier}
+                        data-active={openIdentifier === tk.identifier ? "" : undefined}
                       >
                         <input
                           type="checkbox"
@@ -394,57 +495,109 @@ export function LoopConsole({
                     ))}
                   </ul>
                 </section>
-              </PageRows>
-            ) : null}
-          </PageGroup>
-        </section>
-      ) : null}
+              ) : null}
+            </PageGroup>
+          </section>
+        ) : null}
 
-      {operator.length > 0 ? (
-        <section data-slot="loop-console-operator" aria-label={t("loop.console.operator")}>
-          <PageGroup title={t("loop.console.operator")}>
-            <PageRows>
+        {filter === "needs" && !hasNeeds && operator.length === 0 ? (
+          <p data-slot="loop-console-idle">{t("loop.console.needs.empty")}</p>
+        ) : null}
+
+        {shows("needs") && operator.length > 0 ? (
+          <section data-slot="loop-console-operator" aria-label={t("loop.console.operator")}>
+            <PageGroup title={t("loop.console.operator")}>
               <Notices projectKey={projectKey} notices={operator} onOpen={openNotice} />
-            </PageRows>
-          </PageGroup>
-        </section>
-      ) : null}
+            </PageGroup>
+          </section>
+        ) : null}
 
-      <section data-slot="loop-console-running" aria-label={t("loop.console.running")}>
-        <PageGroup title={t("loop.console.running")}>
-          {running.length === 0 ? (
-            <p data-slot="loop-console-idle">{t("loop.console.idle")}</p>
-          ) : (
-            <PageRows>
-              <ul data-slot="loop-notice-list">
-                {running.map(({ id, ticket }) => (
-                  <li key={id} data-slot="loop-notice" data-notice="running" data-id={id}>
-                    <button
-                      type="button"
-                      data-slot="loop-notice-open"
-                      onClick={() => openTicket(id)}
+        {shows("running") ? (
+          <section data-slot="loop-console-running" aria-label={t("loop.console.running")}>
+            <PageGroup title={t("loop.console.running")}>
+              {running.length === 0 ? (
+                <p data-slot="loop-console-idle">{t("loop.console.idle")}</p>
+              ) : (
+                <ul data-slot="loop-notice-list">
+                  {running.map(({ id, ticket }) => (
+                    <TicketRow
+                      key={id}
+                      kind="running"
+                      identifier={id}
+                      ticket={ticket}
+                      active={openIdentifier === id}
+                      onOpen={openTicket}
                     >
-                      <span data-slot="loop-notice-body">
-                        <span data-slot="loop-notice-head">
-                          <span data-slot="loop-ticket-id">{id}</span>
-                          {ticket !== undefined ? (
-                            <span data-slot="loop-ticket-text" title={ticket.title}>
-                              {ticket.title}
-                            </span>
-                          ) : null}
-                        </span>
-                      </span>
                       {ticket?.phase ? <TicketStage phase={ticket.phase} /> : null}
                       {ticket?.graph ? <GraphProgress graph={ticket.graph} /> : null}
-                      <ChevronRightIcon size={14} />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </PageRows>
-          )}
-        </PageGroup>
-      </section>
+                    </TicketRow>
+                  ))}
+                </ul>
+              )}
+            </PageGroup>
+          </section>
+        ) : null}
+
+        {shows("next") && (next.length > 0 || filter === "next") ? (
+          <section data-slot="loop-console-next" aria-label={t("loop.console.next")}>
+            <PageGroup title={t("loop.console.next")}>
+              {next.length === 0 ? (
+                <p data-slot="loop-console-idle">{t("loop.console.next.empty")}</p>
+              ) : (
+                <ul data-slot="loop-notice-list">
+                  {next.map((tk) => (
+                    <TicketRow
+                      key={tk.identifier}
+                      kind="next"
+                      identifier={tk.identifier}
+                      ticket={tk}
+                      active={openIdentifier === tk.identifier}
+                      onOpen={openTicket}
+                    >
+                      {tk.eligibility?.ok === false && tk.eligibility.summary ? (
+                        <span data-slot="loop-eligibility" data-ok="false">
+                          <span data-slot="loop-eligibility-dot" aria-hidden="true" />
+                          {tk.eligibility.summary}
+                        </span>
+                      ) : null}
+                      <PriorityBadge priority={tk.priority} />
+                    </TicketRow>
+                  ))}
+                </ul>
+              )}
+            </PageGroup>
+          </section>
+        ) : null}
+
+        {shows("done") && (done.length > 0 || filter === "done") ? (
+          <section data-slot="loop-console-done" aria-label={t("loop.console.done")}>
+            <PageGroup title={t("loop.console.done")}>
+              {done.length === 0 ? (
+                <p data-slot="loop-console-idle">{t("loop.console.done.empty")}</p>
+              ) : (
+                <ul data-slot="loop-notice-list">
+                  {done.map((tk) => (
+                    <TicketRow
+                      key={tk.identifier}
+                      kind="done"
+                      identifier={tk.identifier}
+                      ticket={tk}
+                      active={openIdentifier === tk.identifier}
+                      onOpen={openTicket}
+                    >
+                      {tk.statusSince ? <ColumnAge since={tk.statusSince} /> : null}
+                    </TicketRow>
+                  ))}
+                </ul>
+              )}
+            </PageGroup>
+          </section>
+        ) : null}
+      </div>
+
+      <div data-slot="loop-console-detail">
+        {drawer ?? <p data-slot="loop-console-hint">{t("loop.console.hint")}</p>}
+      </div>
 
       {asking ? (
         <ConfirmDialog
@@ -457,7 +610,6 @@ export function LoopConsole({
           onConfirm={() => runBatch("approve_many")}
         />
       ) : null}
-      {drawer}
     </div>
   );
 }

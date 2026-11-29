@@ -1,6 +1,15 @@
 import { Button } from "@ui-sdk/react/button";
 import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu";
-import { createContext, useContext, useMemo, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  createContext,
+  type RefObject,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { LoopAction, LoopBoardAnswer, LoopBoardColumn, LoopTicket } from "../api.ts";
 import { useI18n } from "./i18n.tsx";
 import {
@@ -12,16 +21,12 @@ import {
   RefreshIcon,
 } from "./icons.tsx";
 import {
-  type BacklogRow,
-  backlogRows,
-  filterRows,
+  boardLanes,
+  filterLanes,
   foldedByDefault,
+  type Lane,
+  laneOpenByDefault,
   orderColumns,
-  type Progress,
-  pageRows,
-  parentProgress,
-  priorityRank,
-  rowTickets,
 } from "./loop-board-layout.ts";
 import { GraphProgress } from "./loop-graph.tsx";
 import { BoardAlerts, type RetryIntents } from "./loop-notices.tsx";
@@ -40,26 +45,26 @@ import { useAppState, useAppStore } from "./store-context.tsx";
 
 type PriorityFilter = "all" | (typeof PRIORITIES)[number];
 
-/** The Backlog is the longest column by far: it opens on this many and shows this many more at a time. */
-const BACKLOG_PAGE = 20;
+/** A cell of one-line rows (Backlog, Done) opens on this many and shows this many more at a time. */
+const CELL_PAGE = 20;
+
+/** A lane's place among the board's rows, read by the stylesheet. */
+const laneRow = (index: number) => ({ "--loop-lane": index }) as CSSProperties;
 
 type BoardView = {
   projectKey: string;
   columns: ReadonlyMap<number, boolean>;
-  groups: ReadonlySet<string>;
-  /** Groups a person opened or shut by hand while a filter was on; forgotten when the filter clears. */
-  filterGroups: ReadonlyMap<string, boolean>;
+  /** Lanes a person opened or shut by hand; the rest follow `laneOpenByDefault`. */
+  lanes: ReadonlyMap<string, boolean>;
+  /** Lanes a person opened or shut by hand while a filter was on; forgotten when the filter clears. */
+  filterLanes: ReadonlyMap<string, boolean>;
 };
-
-type ColumnRole = NonNullable<LoopBoardColumn["role"]>;
 
 /** True while a card Chat is starting: every card's Chat button waits, like the drawer's does. */
 const CardChatBusy = createContext(false);
 
 function TicketCard({
   ticket,
-  progress,
-  hideParent,
   act,
   busyAction,
   active,
@@ -67,10 +72,6 @@ function TicketCard({
   onChat,
 }: {
   ticket: LoopTicket;
-  /** Read-only done/total of the tickets under this one, shown in the foot. */
-  progress?: Progress | undefined;
-  /** Inside a group the head already names the parent. */
-  hideParent?: boolean | undefined;
   act: Act;
   busyAction?: string | undefined;
   active: boolean;
@@ -91,8 +92,7 @@ function TicketCard({
     eligibility?.ok === true ||
     cardActions.length > 0 ||
     canChat ||
-    ticket.graph !== undefined ||
-    progress !== undefined;
+    ticket.graph !== undefined;
   // The title button stretches over the whole card (CSS), so clicking anywhere on the card opens the drawer;
   // the checkbox and action buttons sit above it, so pressing them does not open it.
   return (
@@ -106,17 +106,6 @@ function TicketCard({
         <span data-slot="loop-ticket-lead">
           <span data-slot="loop-ticket-id">{ticket.identifier}</span>
           {ticket.type ? <span data-slot="loop-ticket-type">{ticket.type}</span> : null}
-          {ticket.parent && hideParent !== true ? (
-            <button
-              type="button"
-              data-slot="loop-ticket-parent"
-              title={ticket.parent.title}
-              aria-label={`${t("loop.parent")} ${ticket.parent.identifier}`}
-              onClick={() => onOpen(ticket.parent?.identifier ?? "")}
-            >
-              ↑ {ticket.parent.identifier}
-            </button>
-          ) : null}
         </span>
         <span data-slot="loop-ticket-badges">
           {isPending ? (
@@ -153,17 +142,12 @@ function TicketCard({
             {ticket.phase ? <TicketStage phase={ticket.phase} /> : null}
             {showAge && ticket.statusSince ? <ColumnAge since={ticket.statusSince} /> : null}
             {eligibility?.ok === true ? (
-              <span data-slot="loop-eligibility" data-ok="true">
+              <span data-slot="loop-eligibility" data-ok="true" title={t("loop.eligibility.ready")}>
                 <span data-slot="loop-eligibility-dot" aria-hidden="true" />
                 {t("loop.eligibility.ready")}
               </span>
             ) : null}
             {ticket.graph ? <GraphProgress graph={ticket.graph} /> : null}
-            {progress ? (
-              <span data-slot="loop-ticket-progress">
-                {t("loop.group.progress", { done: progress.done, total: progress.total })}
-              </span>
-            ) : null}
           </span>
           {cardActions.length > 0 || canChat ? (
             <span data-slot="loop-ticket-controls">
@@ -195,152 +179,230 @@ function TicketCard({
   );
 }
 
-/** A Backlog group: the head (arrow folds, title opens the head's drawer) and, when open, the children under it. */
-function GroupRow({
-  row,
+/** A ring that fills as a lane's tickets are done. */
+function ProgressRing({ done, total }: { done: number; total: number }) {
+  const length = 2 * Math.PI * 5;
+  const part = total > 0 ? Math.min(1, done / total) : 0;
+  return (
+    <svg
+      data-slot="loop-lane-ring"
+      data-done={total > 0 && done >= total ? "" : undefined}
+      width={14}
+      height={14}
+      viewBox="0 0 14 14"
+      aria-hidden="true"
+    >
+      <circle data-part="track" cx={7} cy={7} r={5} fill="none" strokeWidth={2} />
+      <circle
+        data-part="value"
+        cx={7}
+        cy={7}
+        r={5}
+        fill="none"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeDasharray={`${length * part} ${length}`}
+        transform="rotate(-90 7 7)"
+      />
+    </svg>
+  );
+}
+
+/** A lane's head, across every column: the arrow folds it, the title opens the parent's drawer. */
+function LaneHead({
+  lane,
+  index,
   open,
+  columns,
   onToggle,
-  progressOf,
-  act,
-  busyAction,
-  openIdentifier,
   onOpen,
-  onChat,
 }: {
-  row: Extract<BacklogRow, { kind: "group" }>;
+  lane: Lane;
+  index: number;
   open: boolean;
+  /** The board's columns in display order, for what a folded lane says it holds. */
+  columns: readonly LoopBoardColumn[];
   onToggle: () => void;
-  progressOf: ReadonlyMap<string, Progress>;
-  act: Act;
-  busyAction?: string | undefined;
-  openIdentifier?: string | undefined;
   onOpen: (identifier: string) => void;
-  onChat: (identifier: string) => void;
 }) {
   const { t } = useI18n();
-  const { head, progress } = row;
+  const { head, progress } = lane;
+  const name = head?.identifier ?? t("loop.lane.other");
+  let waiting = head?.ticket?.pending !== undefined ? 1 : 0;
+  for (const tickets of lane.cells.values())
+    waiting += tickets.filter((tk) => tk.pending !== undefined).length;
   return (
-    <li data-slot="loop-group" data-key={row.key} data-open={open ? "" : undefined}>
-      <div data-slot="loop-group-head">
-        <button
-          type="button"
-          data-slot="loop-group-toggle"
-          aria-expanded={open}
-          aria-label={t("loop.group.toggle", { id: head.identifier })}
-          onClick={onToggle}
-        >
-          {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-        </button>
-        <span data-slot="loop-ticket-id">{head.identifier}</span>
-        {head.ticket?.type ? <span data-slot="loop-ticket-type">{head.ticket.type}</span> : null}
+    <div
+      data-slot="loop-lane"
+      data-key={lane.key}
+      data-open={open ? "" : undefined}
+      style={laneRow(index)}
+    >
+      <button
+        type="button"
+        data-slot="loop-group-toggle"
+        aria-expanded={open}
+        aria-label={t("loop.group.toggle", { id: name })}
+        onClick={onToggle}
+      >
+        {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+      </button>
+      {progress ? <ProgressRing done={progress.done} total={progress.total} /> : null}
+      {head ? (
+        <>
+          <span data-slot="loop-ticket-id">{head.identifier}</span>
+          {head.ticket?.type ? <span data-slot="loop-ticket-type">{head.ticket.type}</span> : null}
+          <button
+            type="button"
+            data-slot="loop-group-title"
+            title={head.title}
+            onClick={() => onOpen(head.identifier)}
+          >
+            {head.title}
+          </button>
+        </>
+      ) : (
+        <span data-slot="loop-lane-name">{t("loop.lane.other")}</span>
+      )}
+      {waiting > 0 ? (
+        <span data-slot="loop-pending-badge">
+          <span data-slot="loop-pending-dot" aria-hidden="true" />
+          {t("loop.pending")} {waiting}
+        </span>
+      ) : null}
+      {head?.ticket ? <PriorityBadge priority={head.ticket.priority} /> : null}
+      <span data-slot="loop-lane-facts">
+        {open
+          ? null
+          : columns.map((c) => {
+              const count = lane.cells.get(c.id)?.length ?? 0;
+              return count > 0 ? (
+                <span key={c.id} data-slot="loop-lane-fact">
+                  {c.name} {count}
+                </span>
+              ) : null;
+            })}
         {progress ? (
           <span data-slot="loop-group-progress">
             {t("loop.group.progress", { done: progress.done, total: progress.total })}
           </span>
         ) : null}
-        {head.ticket ? <PriorityBadge priority={head.ticket.priority} /> : null}
-        <button
-          type="button"
-          data-slot="loop-group-title"
-          title={head.title}
-          onClick={() => onOpen(head.identifier)}
-        >
-          {head.title}
-        </button>
-        {row.elsewhere ? (
-          <span data-slot="loop-group-note">{t("loop.group.elsewhere")}</span>
-        ) : null}
-      </div>
-      {open ? (
-        <ul data-slot="loop-group-children">
-          {row.children.map((ticket) => (
-            <TicketCard
-              key={ticket.identifier}
-              ticket={ticket}
-              progress={progressOf.get(ticket.identifier)}
-              hideParent
-              act={act}
-              busyAction={busyAction}
-              active={openIdentifier === ticket.identifier}
-              onOpen={onOpen}
-              onChat={onChat}
-            />
-          ))}
-        </ul>
-      ) : null}
-    </li>
+      </span>
+    </div>
   );
 }
 
-function Column({
-  id,
-  title,
-  stateType,
-  role,
-  rows,
-  ticketCount,
-  totalCount,
-  more,
-  filtered,
-  pageSize,
+/** One lane's tickets in one column. Backlog and the finished columns are one-line rows; the rest are cards. */
+function Cell({
+  lane,
+  index,
+  tickets,
+  density,
   openIdentifier,
-  pendingCount,
-  progressOf,
-  collapsed,
-  canHide,
-  onFold,
-  groupOpen,
-  onToggleGroup,
   act,
   busyAction,
   onOpen,
   onChat,
 }: {
-  id: number;
-  title: string;
-  stateType: string;
-  role?: ColumnRole | undefined;
-  /** What the column shows, top to bottom: cards, and (Backlog only) groups. */
-  rows: BacklogRow[];
-  /** How many tickets `rows` hold. */
-  ticketCount: number;
-  totalCount: number;
-  more?: boolean;
-  filtered?: boolean;
-  pageSize?: number;
+  lane: Lane;
+  index: number;
+  tickets: readonly LoopTicket[];
+  density: "row" | "card";
   openIdentifier?: string | undefined;
-  pendingCount?: number | undefined;
-  progressOf: ReadonlyMap<string, Progress>;
-  collapsed: boolean;
-  /** An open column that starts folded can be folded again. */
-  canHide: boolean;
-  onFold: (fold: boolean) => void;
-  groupOpen: (key: string) => boolean;
-  onToggleGroup: (key: string, open: boolean) => void;
   act: Act;
   busyAction?: string | undefined;
   onOpen: (identifier: string) => void;
   onChat: (identifier: string) => void;
 }) {
   const { t } = useI18n();
-  const [limit, setLimit] = useState(pageSize ?? Number.POSITIVE_INFINITY);
-  const { shown, hidden } = pageRows(rows, limit);
+  const [limit, setLimit] = useState(density === "row" ? CELL_PAGE : Number.POSITIVE_INFINITY);
+  const hidden = Math.max(0, tickets.length - limit);
+  return (
+    <div data-slot="loop-cell" data-lane={lane.key} data-density={density} style={laneRow(index)}>
+      <ul data-slot="loop-tickets">
+        {tickets.slice(0, limit).map((ticket) => (
+          <TicketCard
+            key={ticket.identifier}
+            ticket={ticket}
+            act={act}
+            busyAction={busyAction}
+            active={openIdentifier === ticket.identifier}
+            onOpen={onOpen}
+            onChat={onChat}
+          />
+        ))}
+      </ul>
+      {hidden > 0 ? (
+        <Button
+          data-variant="ghost"
+          data-kind="loop-more"
+          onClick={() => setLimit((n) => n + CELL_PAGE)}
+        >
+          {t("loop.more", { count: hidden })}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function Column({
+  column,
+  place,
+  lanes,
+  laneOpen,
+  ticketCount,
+  filtered,
+  openIdentifier,
+  collapsed,
+  canHide,
+  onFold,
+  act,
+  busyAction,
+  onOpen,
+  onChat,
+}: {
+  column: LoopBoardColumn;
+  /** Its place among the columns, from 1. */
+  place: number;
+  lanes: readonly Lane[];
+  laneOpen: (lane: Lane) => boolean;
+  /** How many of the column's tickets the filter lets through. */
+  ticketCount: number;
+  filtered: boolean;
+  openIdentifier?: string | undefined;
+  collapsed: boolean;
+  /** An open column that starts folded can be folded again. */
+  canHide: boolean;
+  onFold: (fold: boolean) => void;
+  act: Act;
+  busyAction?: string | undefined;
+  onOpen: (identifier: string) => void;
+  onChat: (identifier: string) => void;
+}) {
+  const { t } = useI18n();
+  const { id, name: title, stateType } = column;
+  const totalCount = column.tickets.length;
   const countLabel =
-    filtered === true && ticketCount !== totalCount
+    filtered && ticketCount !== totalCount
       ? `${ticketCount}/${totalCount}`
-      : more === true
+      : column.more
         ? `${totalCount}+`
         : `${totalCount}`;
-  if (collapsed) {
-    return (
-      <section
-        data-slot="loop-column"
-        data-collapsed=""
-        data-column={id}
-        data-state-type={stateType}
-        data-role={role}
-        aria-label={title}
-      >
+  const density =
+    stateType === "backlog" || stateType === "completed" || stateType === "canceled"
+      ? "row"
+      : "card";
+  return (
+    <section
+      data-slot="loop-column"
+      data-collapsed={collapsed ? "" : undefined}
+      data-column={id}
+      data-state-type={stateType}
+      data-role={column.role ?? undefined}
+      aria-label={title}
+      style={{ "--loop-column": place } as CSSProperties}
+    >
+      {collapsed ? (
         <button
           type="button"
           data-slot="loop-column-fold"
@@ -352,98 +414,69 @@ function Column({
           <span data-slot="loop-column-title">{title}</span>
           <span data-slot="loop-column-count">{countLabel}</span>
         </button>
-      </section>
-    );
-  }
-  return (
-    <section
-      data-slot="loop-column"
-      data-column={id}
-      data-state-type={stateType}
-      data-role={role}
-      aria-label={title}
-    >
-      <header data-slot="loop-column-head">
-        <span data-slot="loop-column-dot" aria-hidden="true" />
-        <h3 data-slot="loop-column-title">{title}</h3>
-        <span data-slot="loop-column-count">{countLabel}</span>
-        {canHide ? (
-          <button
-            type="button"
-            data-slot="loop-column-hide"
-            aria-expanded={true}
-            aria-label={t("loop.column.hide", { name: title })}
-            onClick={() => onFold(true)}
+      ) : (
+        <header data-slot="loop-column-head">
+          <span data-slot="loop-column-dot" aria-hidden="true" />
+          <h3 data-slot="loop-column-title">{title}</h3>
+          <span data-slot="loop-column-count">{countLabel}</span>
+          {canHide ? (
+            <button
+              type="button"
+              data-slot="loop-column-hide"
+              aria-expanded={true}
+              aria-label={t("loop.column.hide", { name: title })}
+              onClick={() => onFold(true)}
+            >
+              <ChevronRightIcon size={12} />
+            </button>
+          ) : null}
+        </header>
+      )}
+      {lanes.map((lane, index) => {
+        const tickets = lane.cells.get(id);
+        if (tickets === undefined || tickets.length === 0 || !laneOpen(lane)) return null;
+        // A folded column keeps a count in each lane (with one lane, its head already says it).
+        if (collapsed && lanes.length < 2) return null;
+        return collapsed ? (
+          <span
+            key={lane.key}
+            data-slot="loop-cell-count"
+            data-lane={lane.key}
+            style={laneRow(index)}
           >
-            <ChevronRightIcon size={12} />
-          </button>
-        ) : null}
-      </header>
-      <div data-slot="loop-column-body">
-        {rows.length === 0 ? (
-          <p data-slot="loop-column-empty">
-            {filtered === true ? t("loop.filter.empty") : t("loop.column.empty")}
-          </p>
+            {tickets.length}
+          </span>
         ) : (
-          <ul data-slot="loop-tickets">
-            {shown.map((row) =>
-              row.kind === "card" ? (
-                <TicketCard
-                  key={row.ticket.identifier}
-                  ticket={row.ticket}
-                  progress={progressOf.get(row.ticket.identifier)}
-                  act={act}
-                  busyAction={busyAction}
-                  active={openIdentifier === row.ticket.identifier}
-                  onOpen={onOpen}
-                  onChat={onChat}
-                />
-              ) : (
-                <GroupRow
-                  key={`group:${row.key}`}
-                  row={row}
-                  open={groupOpen(row.key)}
-                  onToggle={() => onToggleGroup(row.key, !groupOpen(row.key))}
-                  progressOf={progressOf}
-                  act={act}
-                  busyAction={busyAction}
-                  openIdentifier={openIdentifier}
-                  onOpen={onOpen}
-                  onChat={onChat}
-                />
-              ),
-            )}
-          </ul>
-        )}
-        {hidden > 0 && pageSize !== undefined ? (
-          <Button
-            data-variant="ghost"
-            data-kind="loop-more"
-            onClick={() => setLimit((n) => n + pageSize)}
-          >
-            {t("loop.more", { count: hidden })}
-          </Button>
-        ) : null}
-        {more === true && pendingCount !== undefined && pendingCount > 0 ? (
-          <p data-slot="loop-column-note">{t("loop.pending.more")}</p>
-        ) : null}
-      </div>
+          <Cell
+            key={lane.key}
+            lane={lane}
+            index={index}
+            tickets={tickets}
+            density={density}
+            openIdentifier={openIdentifier}
+            act={act}
+            busyAction={busyAction}
+            onOpen={onOpen}
+            onChat={onChat}
+          />
+        );
+      })}
     </section>
   );
 }
 
-/** The columns' places while the board is loaded: four columns with card skeletons matching SakaniUI's loading state. */
+/** The columns' places while the board is read: three columns with card skeletons. */
 function BoardSkeleton() {
   const { t } = useI18n();
   return (
     <div data-slot="loop-board" data-kind="loop-board" aria-busy="true">
-      <div data-slot="loop-columns" role="status" aria-label={t("loop.loading")}>
+      <div data-slot="loop-columns" data-skeleton="" role="status" aria-label={t("loop.loading")}>
         {[0, 1, 2].map((c) => (
           <div key={c} data-slot="loop-column" data-skeleton="">
             <div data-slot="loop-column-head">
               <span data-slot="loop-skeleton" data-size="title" />
             </div>
-            <div data-slot="loop-column-body">
+            <div data-slot="loop-cell" data-density="card">
               <ul data-slot="loop-tickets">
                 {[0, 1, 2].map((i) => (
                   <li key={i} data-slot="loop-ticket" data-skeleton="">
@@ -459,6 +492,49 @@ function BoardSkeleton() {
       </div>
     </div>
   );
+}
+
+const MOVE_MS = 200;
+
+/**
+ * A ticket that changed column travels from where it was to where it is (200ms, transform and opacity only), so a
+ * move a person asked for is seen to land. Nothing else is animated: filters, folds and reorders just redraw.
+ */
+function useColumnMoves(root: RefObject<HTMLElement | null>) {
+  const before = useRef(new Map<string, { column: string; x: number; y: number }>());
+  useLayoutEffect(() => {
+    const el = root.current;
+    const now = new Map<string, { column: string; x: number; y: number }>();
+    if (el !== null) {
+      const origin = el.getBoundingClientRect();
+      const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      for (const node of el.querySelectorAll<HTMLElement>('[data-slot="loop-ticket"][data-id]')) {
+        const id = node.dataset.id ?? "";
+        const column = node.closest<HTMLElement>('[data-slot="loop-column"]')?.dataset.column ?? "";
+        const rect = node.getBoundingClientRect();
+        const at = {
+          column,
+          x: rect.left - origin.left + el.scrollLeft,
+          y: rect.top - origin.top + el.scrollTop,
+        };
+        const was = before.current.get(id);
+        if (was !== undefined && was.column !== column && !still) {
+          node.animate(
+            [
+              { transform: `translate(${was.x - at.x}px, ${was.y - at.y}px)`, opacity: 0.6 },
+              { transform: "none", opacity: 1 },
+            ],
+            {
+              duration: MOVE_MS,
+              easing: getComputedStyle(node).getPropertyValue("--cycle-ease").trim() || "ease-out",
+            },
+          );
+        }
+        now.set(id, at);
+      }
+    }
+    before.current = now;
+  });
 }
 
 export function Board({
@@ -484,7 +560,8 @@ export function Board({
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState("");
   const [priority, setPriority] = useState<PriorityFilter>("all");
-  const boardRef = useRef<HTMLDivElement>(null);
+  const columnsRef = useRef<HTMLDivElement>(null);
+  useColumnMoves(columnsRef);
   const { drawer, act, busyAction, alert, clearProblem } = useTicketDrawer(
     projectKey,
     openIdentifier,
@@ -566,14 +643,14 @@ export function Board({
   // Columns left to right by state; other consumers (pending counts, ticket lookup) deliberately use server order.
   const displayColumns = useMemo(() => orderColumns(columns), [columns]);
   const folded = useMemo(() => foldedByDefault(columns), [columns]);
-  const progressOf = useMemo(() => parentProgress(columns), [columns]);
+  const allLanes = useMemo(() => boardLanes(columns), [columns]);
 
   // What a person opened or folded by hand, for this project only: switching project starts over.
   const fresh = (key: string): BoardView => ({
     projectKey: key,
     columns: new Map(),
-    groups: new Set(),
-    filterGroups: new Map(),
+    lanes: new Map(),
+    filterLanes: new Map(),
   });
   const [view, setView] = useState<BoardView>(() => fresh(projectKey));
   const mine = view.projectKey === projectKey ? view : fresh(projectKey);
@@ -583,19 +660,15 @@ export function Board({
     store.track("loop_board_expanded", { target: "column", expanded: !collapsed });
     setView({ ...mine, columns: new Map(mine.columns).set(id, collapsed) });
   };
-  const groupIsOpen = (key: string) =>
-    filtered ? (mine.filterGroups.get(key) ?? true) : mine.groups.has(key);
-  const setGroupOpen = (key: string, open: boolean) => {
-    if (open === groupIsOpen(key)) return;
+  const laneIsOpen = (lane: Lane) =>
+    filtered
+      ? (mine.filterLanes.get(lane.key) ?? true)
+      : (mine.lanes.get(lane.key) ?? laneOpenByDefault(lane));
+  const setLaneOpen = (lane: Lane, open: boolean) => {
+    if (open === laneIsOpen(lane)) return;
     store.track("loop_board_expanded", { target: "group", expanded: open });
-    if (filtered) {
-      setView({ ...mine, filterGroups: new Map(mine.filterGroups).set(key, open) });
-      return;
-    }
-    const groups = new Set(mine.groups);
-    if (open) groups.add(key);
-    else groups.delete(key);
-    setView({ ...mine, groups });
+    const key = filtered ? "filterLanes" : "lanes";
+    setView({ ...mine, [key]: new Map(mine[key]).set(lane.key, open) });
   };
 
   if (answer === undefined || answer === "loading") return <BoardSkeleton />;
@@ -624,15 +697,36 @@ export function Board({
 
   const q = query.trim().toLowerCase();
   const filtered = q !== "" || priority !== "all";
-  if (!filtered && mine.filterGroups.size > 0) setView({ ...mine, filterGroups: new Map() });
+  if (!filtered && mine.filterLanes.size > 0) setView({ ...mine, filterLanes: new Map() });
   const matches = (tk: LoopTicket) => {
     if (priority !== "all" && tk.priority !== priority) return false;
     if (q === "") return true;
     return tk.identifier.toLowerCase().includes(q) || tk.title.toLowerCase().includes(q);
   };
+  const lanes = filtered ? filterLanes(allLanes, matches) : allLanes;
+  // A board with no parents on it is plain columns: the one lane has no head.
+  const showHeads = lanes.some((lane) => lane.head !== undefined);
+  const laneOpen = (lane: Lane) => !showHeads || laneIsOpen(lane);
+  const allOpen = lanes.every(laneIsOpen);
+  const setAllOpen = (open: boolean) => {
+    store.track("loop_board_expanded", { target: "group", expanded: open });
+    const key = filtered ? "filterLanes" : "lanes";
+    const next = new Map(mine[key]);
+    for (const lane of lanes) next.set(lane.key, open);
+    setView({ ...mine, [key]: next });
+  };
+  const tracks = displayColumns
+    .map((c) =>
+      isCollapsed(c.id)
+        ? "6rem"
+        : c.stateType === "backlog"
+          ? "minmax(20rem, 2fr)"
+          : "minmax(14rem, 1fr)",
+    )
+    .join(" ");
 
   return (
-    <div ref={boardRef} data-slot="loop-board" data-kind="loop-board">
+    <div data-slot="loop-board" data-kind="loop-board">
       <div data-slot="loop-toolbar">
         <div data-slot="loop-toolbar-left">
           <SearchField value={query} onChange={setQuery} label={t("loop.search")} />
@@ -684,6 +778,15 @@ export function Board({
             <span data-slot="loop-hint" data-kind="loop-stale" role="status">
               {t("loop.stale")}
             </span>
+          ) : null}
+          {showHeads ? (
+            <Button
+              data-variant="ghost"
+              data-kind="loop-lanes-toggle"
+              onClick={() => setAllOpen(!allOpen)}
+            >
+              {t(allOpen ? "loop.lanes.collapse" : "loop.lanes.expand")}
+            </Button>
           ) : null}
           <Button
             data-variant="outline"
@@ -738,63 +841,48 @@ export function Board({
         }}
       />
       <CardChatBusy.Provider value={chatBusy}>
-        <div data-slot="loop-columns">
-          {displayColumns.map((c) => {
-            const isBacklog = c.stateType === "backlog";
-            const byPriority = (list: LoopTicket[]) =>
-              [...list].sort((x, y) => priorityRank(x.priority) - priorityRank(y.priority));
-            const cards = (list: LoopTicket[]): BacklogRow[] =>
-              list.map((ticket) => ({ kind: "card", ticket }));
-            // Done and Canceled keep the server's most-recent-first order; every open column sorts by priority (stable).
-            let rows: BacklogRow[];
-            if (isBacklog) {
-              rows = backlogRows(c.tickets, columns);
-              if (filtered) rows = filterRows(rows, matches);
-            } else {
-              const ordered =
-                c.stateType === "completed" || c.stateType === "canceled"
-                  ? c.tickets
-                  : byPriority(c.tickets);
-              rows = cards(filtered ? ordered.filter(matches) : ordered);
-            }
-            // A group head counts only when it matches itself: a child alone can keep its group on screen.
-            const ticketCount = rows.reduce(
-              (n, r) =>
-                n +
-                (r.kind === "group" && filtered && r.head.ticket && !matches(r.head.ticket)
-                  ? r.children.length
-                  : rowTickets(r)),
-              0,
-            );
-            const colPending = rows.filter((r) => r.kind === "card" && r.ticket.pending).length;
-            return (
-              <Column
-                key={c.id}
-                id={c.id}
-                title={c.name}
-                stateType={c.stateType}
-                role={c.role ?? undefined}
-                rows={rows}
-                ticketCount={ticketCount}
-                totalCount={c.tickets.length}
-                more={c.more}
-                filtered={filtered}
-                openIdentifier={openIdentifier}
-                {...(isBacklog ? { pageSize: BACKLOG_PAGE, pendingCount: colPending } : {})}
-                progressOf={progressOf}
-                collapsed={isCollapsed(c.id)}
-                canHide={folded.has(c.id)}
-                onFold={(fold) => setCollapsed(c.id, fold)}
-                // A filter opens the groups it leaves; clearing it brings back what the person had set.
-                groupOpen={groupIsOpen}
-                onToggleGroup={setGroupOpen}
-                act={act}
-                busyAction={busyAction}
-                onOpen={openTicket}
-                onChat={chat}
-              />
-            );
-          })}
+        <div
+          ref={columnsRef}
+          data-slot="loop-columns"
+          style={{ "--loop-tracks": tracks, "--loop-rows": lanes.length * 2 + 1 } as CSSProperties}
+        >
+          {showHeads
+            ? lanes.map((lane, index) => (
+                <LaneHead
+                  key={lane.key}
+                  lane={lane}
+                  index={index}
+                  open={laneIsOpen(lane)}
+                  columns={displayColumns}
+                  onToggle={() => setLaneOpen(lane, !laneIsOpen(lane))}
+                  onOpen={openTicket}
+                />
+              ))
+            : null}
+          {displayColumns.map((c, index) => (
+            <Column
+              key={c.id}
+              column={c}
+              place={index + 1}
+              lanes={lanes}
+              laneOpen={laneOpen}
+              ticketCount={filtered ? c.tickets.filter(matches).length : c.tickets.length}
+              filtered={filtered}
+              openIdentifier={openIdentifier}
+              collapsed={isCollapsed(c.id)}
+              canHide={folded.has(c.id)}
+              onFold={(fold) => setCollapsed(c.id, fold)}
+              act={act}
+              busyAction={busyAction}
+              onOpen={openTicket}
+              onChat={chat}
+            />
+          ))}
+          {lanes.length === 0 ? (
+            <p data-slot="loop-column-empty">
+              {t(filtered ? "loop.filter.empty" : "loop.column.empty")}
+            </p>
+          ) : null}
         </div>
       </CardChatBusy.Provider>
 

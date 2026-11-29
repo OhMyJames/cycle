@@ -8,16 +8,16 @@ const byPriority = (list: readonly LoopTicket[]): LoopTicket[] =>
   [...list].sort((x, y) => priorityRank(x.priority) - priorityRank(y.priority));
 
 const STATE_ORDER: Record<string, number> = {
-  started: 0,
+  backlog: 0,
   unstarted: 1,
-  backlog: 2,
+  started: 2,
   completed: 4,
   canceled: 5,
 };
-// A state this board does not know sits with the open columns, after Backlog.
+// A state this board does not know sits with the open columns, after the started ones.
 const stateOrder = (stateType: string): number => STATE_ORDER[stateType] ?? 3;
 
-/** Columns left to right: started, unstarted, backlog, completed, canceled; the server's order within each. */
+/** Columns left to right, the way a ticket travels: backlog, unstarted, started, completed, canceled; the server's order within each. */
 export const orderColumns = (columns: readonly LoopBoardColumn[]): LoopBoardColumn[] =>
   columns
     .map((column, index) => ({ column, index }))
@@ -28,8 +28,8 @@ export const orderColumns = (columns: readonly LoopBoardColumn[]): LoopBoardColu
     .map((x) => x.column);
 
 /**
- * The ids of the columns that start folded: completed and canceled, and every unstarted column after the first
- * (by position, like `columnRoleOf`; names are each project's own).
+ * The ids of the columns that start folded: completed and canceled, every unstarted column after the first
+ * (by position, like `columnRoleOf`; names are each project's own), and a review or blocked column with nothing in it.
  */
 export const foldedByDefault = (columns: readonly LoopBoardColumn[]): ReadonlySet<number> => {
   const folded = new Set<number>();
@@ -37,6 +37,8 @@ export const foldedByDefault = (columns: readonly LoopBoardColumn[]): ReadonlySe
   for (const c of columns) {
     if (c.stateType === "completed" || c.stateType === "canceled") folded.add(c.id);
     else if (c.stateType === "unstarted" && unstarted++ > 0) folded.add(c.id);
+    else if ((c.role === "review" || c.role === "blocked") && c.tickets.length === 0)
+      folded.add(c.id);
   }
   return folded;
 };
@@ -65,132 +67,137 @@ export const parentProgress = (
   return map;
 };
 
-/** The head of a group: an Epic that is itself in Backlog (`ticket`), or a parent that is elsewhere on the board. */
-export type GroupHead = {
+/** The head of a lane: a ticket some other ticket on the board names as its parent. */
+export type LaneHead = {
   identifier: string;
   title: string;
-  /** The card, when the head is in Backlog; absent for a parent that is in another column. */
+  /** The head's own ticket, when it is on the board; absent for a parent the board did not send. */
   ticket?: LoopTicket;
 };
 
-export type BacklogRow =
-  | { kind: "card"; ticket: LoopTicket }
-  | {
-      kind: "group";
-      /** The head's identifier. */
-      key: string;
-      head: GroupHead;
-      /** The parent is not a card in Backlog. */
-      elsewhere: boolean;
-      children: LoopTicket[];
-      progress: Progress | undefined;
-    };
+/** The key of the lane that holds the tickets with no parent. */
+export const LOOSE_LANE = "";
 
-/**
- * The rows of the Backlog column, every ticket in exactly one place:
- * awaiting-approval cards first (never in a group), then Epic groups, then groups of children whose parent is
- * not in Backlog, then everything else. Priority orders groups (by head) and the cards inside them, stably.
- * A Backlog card is a group head when any ticket on the board names it as parent, whatever its type is called.
- */
-export const backlogRows = (
-  backlog: readonly LoopTicket[],
-  allColumns: readonly LoopBoardColumn[],
-): BacklogRow[] => {
-  const progress = parentProgress(allColumns);
-  const parents = new Set<string>();
-  for (const c of allColumns) {
-    for (const tk of c.tickets) if (tk.parent) parents.add(tk.parent.identifier);
-  }
-  const waiting = backlog.filter((t) => t.pending !== undefined);
-  const rest = backlog.filter((t) => t.pending === undefined);
-  const heads = byPriority(rest.filter((t) => parents.has(t.identifier)));
-  const headIds = new Set(heads.map((t) => t.identifier));
-  const waitingIds = new Set(waiting.map((t) => t.identifier));
-
-  const epicChildren = new Map<string, LoopTicket[]>(heads.map((h) => [h.identifier, []]));
-  const elsewhere = new Map<
-    string,
-    { head: GroupHead; elsewhere: boolean; children: LoopTicket[] }
-  >();
-  const loose: LoopTicket[] = [];
-  for (const tk of byPriority(rest)) {
-    if (headIds.has(tk.identifier)) continue; // a head stays a head, even when it has a parent itself
-    const parent = tk.parent;
-    if (parent && headIds.has(parent.identifier)) {
-      epicChildren.get(parent.identifier)?.push(tk);
-    } else if (parent) {
-      const g = elsewhere.get(parent.identifier) ?? {
-        head: { identifier: parent.identifier, title: parent.title },
-        // A parent pinned above as awaiting approval is in this column, so it is not "in another column".
-        elsewhere: !waitingIds.has(parent.identifier),
-        children: [],
-      };
-      g.children.push(tk);
-      elsewhere.set(parent.identifier, g);
-    } else {
-      loose.push(tk);
-    }
-  }
-
-  return [
-    ...byPriority(waiting).map((ticket): BacklogRow => ({ kind: "card", ticket })),
-    ...heads.map(
-      (h): BacklogRow => ({
-        kind: "group",
-        key: h.identifier,
-        head: { identifier: h.identifier, title: h.title, ticket: h },
-        elsewhere: false,
-        children: epicChildren.get(h.identifier) ?? [],
-        progress: progress.get(h.identifier),
-      }),
-    ),
-    ...[...elsewhere.values()].map(
-      (g): BacklogRow => ({
-        kind: "group",
-        key: g.head.identifier,
-        head: g.head,
-        elsewhere: g.elsewhere,
-        children: g.children,
-        progress: progress.get(g.head.identifier),
-      }),
-    ),
-    ...loose.map((ticket): BacklogRow => ({ kind: "card", ticket })),
-  ];
+/** One row of the board: a parent and its children, laid out across the columns. */
+export type Lane = {
+  /** The head's identifier, or `LOOSE_LANE`. */
+  key: string;
+  head: LaneHead | undefined;
+  /** `column id -> the lane's tickets in it`, in the order they are shown. A head is not in its own cells. */
+  cells: ReadonlyMap<number, LoopTicket[]>;
+  progress: Progress | undefined;
+  /** How close to being worked on: 0 started, 1 queued or awaiting approval, 2 backlog, 3 nothing left open. */
+  rank: number;
 };
 
+const rankOf = (stateType: string, ticket: LoopTicket): number =>
+  stateType === "started"
+    ? 0
+    : stateType === "unstarted" || ticket.pending !== undefined
+      ? 1
+      : stateType === "completed" || stateType === "canceled"
+        ? 3
+        : 2;
+
 /**
- * Keeps the rows a filter lets through. A group stays when its head or any child matches; a matching head keeps
- * all its children, otherwise only the matching ones stay. A head that is not in Backlog never matches itself.
+ * The lanes of the board, every ticket in exactly one place. A ticket any other names as its parent heads a lane and is
+ * not a card; its children sit in the lane under the column they are in; tickets with no parent share the last lane of
+ * their rank. Lanes with work under way come first, then queued, then backlog, then finished; within a rank by the
+ * head's priority. In a cell: awaiting approval first in Backlog, the server's order in Done and Canceled, priority elsewhere.
  */
-export const filterRows = (
-  rows: readonly BacklogRow[],
+export const boardLanes = (columns: readonly LoopBoardColumn[]): Lane[] => {
+  const progress = parentProgress(columns);
+  const parents = new Set<string>();
+  for (const c of columns) {
+    for (const tk of c.tickets) if (tk.parent) parents.add(tk.parent.identifier);
+  }
+  type Draft = {
+    key: string;
+    head: LaneHead | undefined;
+    cells: Map<number, LoopTicket[]>;
+    rank: number;
+    seen: number;
+  };
+  const drafts = new Map<string, Draft>();
+  const lane = (key: string, head: LaneHead | undefined): Draft => {
+    let d = drafts.get(key);
+    if (d === undefined) {
+      d = { key, head, cells: new Map(), rank: 3, seen: drafts.size };
+      drafts.set(key, d);
+    }
+    return d;
+  };
+  for (const c of columns) {
+    for (const tk of c.tickets) {
+      const rank = rankOf(c.stateType, tk);
+      if (parents.has(tk.identifier)) {
+        // A head stays a head, even when it has a parent itself.
+        const d = lane(tk.identifier, { identifier: tk.identifier, title: tk.title });
+        d.head = { identifier: tk.identifier, title: tk.title, ticket: tk };
+        d.rank = Math.min(d.rank, rank);
+        continue;
+      }
+      const d = tk.parent
+        ? lane(tk.parent.identifier, { identifier: tk.parent.identifier, title: tk.parent.title })
+        : lane(LOOSE_LANE, undefined);
+      d.rank = Math.min(d.rank, rank);
+      const cell = d.cells.get(c.id) ?? [];
+      cell.push(tk);
+      d.cells.set(c.id, cell);
+    }
+  }
+  for (const c of columns) {
+    if (c.stateType === "completed" || c.stateType === "canceled") continue;
+    for (const d of drafts.values()) {
+      const cell = d.cells.get(c.id);
+      if (cell === undefined) continue;
+      const sorted = byPriority(cell);
+      d.cells.set(
+        c.id,
+        c.stateType === "backlog"
+          ? [
+              ...sorted.filter((t) => t.pending !== undefined),
+              ...sorted.filter((t) => t.pending === undefined),
+            ]
+          : sorted,
+      );
+    }
+  }
+  const headRank = (d: Draft) => (d.head ? priorityRank(d.head.ticket?.priority ?? null) : 5);
+  return [...drafts.values()]
+    .sort((a, b) => a.rank - b.rank || headRank(a) - headRank(b) || a.seen - b.seen)
+    .map((d) => ({
+      key: d.key,
+      head: d.head,
+      cells: d.cells,
+      progress: d.head ? progress.get(d.key) : undefined,
+      rank: d.rank,
+    }));
+};
+
+/** A lane opens by itself while it has anything left to do. */
+export const laneOpenByDefault = (lane: Lane): boolean => lane.rank < 3;
+
+/**
+ * Keeps the lanes a filter lets through. A lane stays when its head or any child matches; a matching head keeps all
+ * its children, otherwise only the matching ones stay.
+ */
+export const filterLanes = (
+  lanes: readonly Lane[],
   matches: (ticket: LoopTicket) => boolean,
-): BacklogRow[] => {
-  const out: BacklogRow[] = [];
-  for (const row of rows) {
-    if (row.kind === "card") {
-      if (matches(row.ticket)) out.push(row);
+): Lane[] => {
+  const out: Lane[] = [];
+  for (const lane of lanes) {
+    if (lane.head?.ticket !== undefined && matches(lane.head.ticket)) {
+      out.push(lane);
       continue;
     }
-    const headMatches = row.head.ticket !== undefined && matches(row.head.ticket);
-    const children = headMatches ? row.children : row.children.filter(matches);
-    if (headMatches || children.length > 0) out.push({ ...row, children });
+    const cells = new Map<number, LoopTicket[]>();
+    for (const [id, tickets] of lane.cells) {
+      const kept = tickets.filter(matches);
+      if (kept.length > 0) cells.set(id, kept);
+    }
+    if (cells.size > 0) out.push({ ...lane, cells });
   }
   return out;
 };
-
-/** The tickets a row stands for: a card is one, a group is its head (when in this column) and its children. */
-export const rowTickets = (row: BacklogRow): number =>
-  row.kind === "card" ? 1 : row.children.length + (row.head.ticket !== undefined ? 1 : 0);
-
-/**
- * The first `limit` rows and how many tickets are left in the rest (the same unit as the column count); a group
- * is one row however many children it holds.
- */
-export const pageRows = (
-  rows: readonly BacklogRow[],
-  limit: number,
-): { shown: BacklogRow[]; hidden: number } => ({
-  shown: rows.slice(0, limit),
-  hidden: rows.slice(limit).reduce((n, r) => n + rowTickets(r), 0),
-});

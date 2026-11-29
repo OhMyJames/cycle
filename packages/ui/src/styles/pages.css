@@ -869,41 +869,169 @@
   padding: 0;
 }
 
-/* ---- Columns strip (fills remaining viewport height; scrolls sideways by itself) ---- */
+/* ---- The board (lanes across columns): one grid that scrolls both ways. Each column is a band the full height of
+   the board; each lane is a head across every column and, under it, one cell per column. The rows are the board's,
+   shared by the columns (subgrid), so a lane's cells line up whatever each holds. ---- */
 [data-slot="loop-columns"] {
-  display: flex;
+  display: grid;
   flex: 1;
   min-width: 0;
   min-height: 0;
-  align-items: stretch;
-  gap: 0.875rem;
-  overflow-x: auto;
-  overflow-y: hidden;
+  grid-template-columns: var(--loop-tracks);
+  grid-template-rows: repeat(var(--loop-rows), auto) minmax(0.5rem, 1fr);
+  column-gap: 0.5rem;
+  overflow: auto;
   /* Don't trigger history swipes at the board's edges. */
   overscroll-behavior-x: contain;
-  padding-bottom: 0.25rem;
 }
 
+[data-slot="loop-columns"][data-skeleton] {
+  --loop-tracks: repeat(3, minmax(15rem, 1fr));
+  --loop-rows: 3;
+}
+
+/* Placed by number: a lane's head lies across the columns, so they cannot find their own places. */
 [data-slot="loop-column"] {
-  flex: 0 0 21rem;
-  width: 21rem;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 0.625rem;
-  padding: 0.625rem;
-  border: 1px solid var(--cycle-border-subtle);
+  grid-column: var(--loop-column, auto);
+  grid-row: 1 / -1;
+  display: grid;
+  grid-template-rows: subgrid;
+  min-width: 0;
   border-radius: var(--cycle-radius-card);
-  background: color-mix(in oklab, var(--cycle-surface-message) 52%, var(--cycle-surface-workspace));
+  background: color-mix(in oklab, var(--cycle-surface-message) 46%, var(--cycle-surface-workspace));
+}
+
+[data-slot="loop-column"] > * {
+  grid-column: 1;
+  min-width: 0;
+}
+
+/* The column's name stays in view while its lanes scroll under it. */
+[data-slot="loop-column-head"],
+[data-slot="loop-column-fold"] {
+  grid-row: 1;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: inherit;
+  border-radius: var(--cycle-radius-card) var(--cycle-radius-card) 0 0;
 }
 
 [data-slot="loop-column-head"] {
   display: flex;
-  flex: none;
   align-items: center;
   gap: 0.5rem;
-  min-height: 1.75rem;
-  padding: 0 0.25rem;
+  height: 2.5rem;
+  padding: 0 0.75rem;
+}
+
+/* A lane's head lies over the bands; its cells sit in the row after it. */
+[data-slot="loop-lane"] {
+  grid-column: 1 / -1;
+  grid-row: calc(var(--loop-lane, 0) * 2 + 2);
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  height: 2.25rem;
+  margin: 0.375rem 0.25rem 0.125rem;
+  padding: 0 0.5rem 0 0.25rem;
+  border-radius: var(--ui-radius);
+  transition: background-color var(--cycle-motion-state) var(--cycle-ease);
+}
+
+[data-slot="loop-lane"]:hover {
+  background: var(--cycle-surface-hover);
+}
+
+/* The arrow takes a press anywhere on the head; the title, above it, opens the parent. */
+[data-slot="loop-lane"] > [data-slot="loop-group-toggle"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+[data-slot="loop-lane"] > [data-slot="loop-group-title"] {
+  position: relative;
+  z-index: 1;
+  flex: 0 1 auto;
+  font-weight: 500;
+}
+
+[data-slot="loop-lane"]:has(> [data-slot="loop-group-toggle"]:focus-visible) {
+  outline: 1.5px solid var(--cycle-focus-ring);
+  outline-offset: -1.5px;
+}
+
+[data-slot="loop-lane"] > [data-slot="loop-group-toggle"]:focus-visible {
+  outline: none;
+}
+
+[data-slot="loop-lane-name"] {
+  color: var(--cycle-ink-secondary);
+  font-size: var(--cycle-text-ui);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+[data-slot="loop-lane-ring"] {
+  flex: none;
+}
+
+[data-slot="loop-lane-ring"] > [data-part="track"] {
+  stroke: var(--cycle-border-default);
+}
+
+[data-slot="loop-lane-ring"] > [data-part="value"] {
+  stroke: var(--cycle-ink-secondary);
+}
+
+[data-slot="loop-lane-ring"][data-done] > [data-part="value"] {
+  stroke: var(--cycle-success);
+}
+
+[data-slot="loop-lane-facts"] {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.75rem;
+  margin-inline-start: auto;
+  padding-inline-start: 0.5rem;
+}
+
+[data-slot="loop-lane-fact"] {
+  color: var(--cycle-ink-muted);
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-slot="loop-cell"] {
+  grid-row: calc(var(--loop-lane, 0) * 2 + 3);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0 0.375rem 0.5rem;
+  animation: loop-cell-in var(--cycle-motion-enter) var(--cycle-ease);
+}
+
+@keyframes loop-cell-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* A folded column keeps a count in each lane. */
+[data-slot="loop-cell-count"] {
+  grid-row: calc(var(--loop-lane, 0) * 2 + 3);
+  padding: 0.5rem 0 0.75rem;
+  text-align: center;
+  color: var(--cycle-ink-muted);
+  font-size: var(--cycle-text-meta);
+  font-variant-numeric: tabular-nums;
 }
 
 [data-slot="loop-column-dot"] {
@@ -914,23 +1042,23 @@
   background: var(--cycle-ink-muted);
 }
 
-[data-state-type="unstarted"] > header [data-slot="loop-column-dot"] {
+[data-state-type="unstarted"] [data-slot="loop-column-dot"] {
   background: var(--cycle-ink-secondary);
 }
 
-[data-state-type="started"] > header [data-slot="loop-column-dot"] {
+[data-state-type="started"] [data-slot="loop-column-dot"] {
   background: var(--cycle-accent);
 }
 
-[data-role="review"] > header [data-slot="loop-column-dot"] {
+[data-role="review"] [data-slot="loop-column-dot"] {
   background: var(--cycle-link);
 }
 
-[data-role="blocked"] > header [data-slot="loop-column-dot"] {
+[data-role="blocked"] [data-slot="loop-column-dot"] {
   background: var(--cycle-attention);
 }
 
-[data-state-type="completed"] > header [data-slot="loop-column-dot"] {
+[data-state-type="completed"] [data-slot="loop-column-dot"] {
   background: var(--cycle-success);
 }
 
@@ -975,48 +1103,23 @@
   color: var(--cycle-ink-secondary);
 }
 
-/* Each column scrolls vertically inside itself, never stretching the page. */
-[data-slot="loop-column-body"] {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  gap: 0.5rem;
-  overflow-y: auto;
-  /* Vertical scroll stays in the column; sideways scroll chains to the strip. */
-  overscroll-behavior-x: auto;
-  overscroll-behavior-y: contain;
-  /* What scrolls up under the column head fades out instead of being cut; the first card sits in the padding. */
-  padding: 0.75rem 1px 1px;
-  scroll-padding-block: 0.75rem 0;
-  mask-image: linear-gradient(to bottom, transparent, black 0.75rem);
-}
-
 [data-slot="loop-column-empty"] {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  position: relative;
+  z-index: 1;
   margin: 0;
-  display: grid;
-  place-items: center;
-  min-height: 5.5rem;
-  padding: 1rem 0.75rem;
+  padding: 2.5rem 0.75rem;
   text-align: center;
-  border: 1px dashed var(--cycle-border-default);
-  border-radius: var(--ui-radius);
   color: var(--cycle-ink-muted);
-  font-size: var(--cycle-text-meta);
-}
-
-[data-slot="loop-column-note"] {
-  margin: 0.25rem 0 0;
-  padding: 0 0.25rem;
-  color: var(--cycle-ink-muted);
-  font-size: var(--cycle-text-meta);
-  line-height: var(--cycle-leading-meta);
+  font-size: var(--cycle-text-ui);
 }
 
 [data-kind="loop-more"] {
   flex: none;
-  width: 100%;
-  height: 2rem;
+  align-self: flex-start;
+  height: 1.75rem;
+  padding: 0 0.5rem;
   font-size: var(--cycle-text-meta);
   color: var(--cycle-ink-muted);
 }
@@ -1359,6 +1462,195 @@ button[data-slot="loop-ticket-title"] {
   width: 1.75rem;
   height: 1.75rem;
   padding: 0;
+}
+
+/* ---- One-line rows (Backlog, Done, Canceled): the card's own parts on one line, no border and no fill until
+   the pointer or the focus is on it. What can be done with the ticket shows then, over the end of the row. ---- */
+[data-density="row"] > [data-slot="loop-tickets"] {
+  gap: 0;
+}
+
+[data-density="row"] [data-slot="loop-ticket"]:not([data-skeleton]) {
+  display: grid;
+  grid-template-columns: auto minmax(2.5rem, 1fr) auto auto;
+  align-items: center;
+  column-gap: 0.5rem;
+  row-gap: 0;
+  min-height: 2rem;
+  padding: 0.25rem 0.5rem;
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+}
+
+[data-density="row"] [data-slot="loop-ticket"]:not([data-skeleton]):hover,
+[data-density="row"] [data-slot="loop-ticket"]:not([data-skeleton]):focus-within {
+  background: var(--cycle-surface-hover);
+}
+
+[data-density="row"] [data-slot="loop-ticket"][data-active] {
+  border-color: transparent;
+  background: var(--cycle-surface-selected);
+  box-shadow: none;
+}
+
+[data-density="row"] [data-slot="loop-ticket-head"],
+[data-density="row"] [data-slot="loop-ticket-foot"] {
+  display: contents;
+}
+
+/* Wide enough for most numbers, so the titles of a cell start on one edge. */
+[data-density="row"] [data-slot="loop-ticket-lead"] {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 3.75rem;
+}
+
+[data-density="row"] button[data-slot="loop-ticket-title"] {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  font-weight: var(--cycle-weight);
+}
+
+[data-density="row"] [data-slot="loop-ticket-text"] {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  mask-image: var(--cycle-fade-end);
+}
+
+[data-density="row"] [data-slot="loop-ticket-foot-meta"] {
+  grid-column: 3;
+  grid-row: 1;
+}
+
+/* The badge in the head already says it; the foot's copy is the card's. */
+[data-density="row"] [data-slot="loop-ticket-foot-meta"] > [data-slot="loop-priority"] {
+  display: none;
+}
+
+[data-density="row"] [data-slot="loop-ticket-badges"] {
+  grid-column: 4;
+  grid-row: 1;
+  flex-wrap: nowrap;
+}
+
+[data-density="row"] [data-slot="loop-pending-reason"],
+[data-density="row"] p[data-slot="loop-eligibility"] {
+  grid-column: 2 / -1;
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* What can be done with the ticket: out of the row (still reached by Tab) until the pointer or the focus is on it,
+   then in the place of the row's facts, so the title stays free to press. Only the buttons are hidden, never their
+   holder: a button's confirmation is drawn inside it and must stay when the pointer leaves the row. */
+[data-density="row"] [data-slot="loop-ticket-controls"] {
+  position: absolute;
+  inset: 0.1875rem 0.25rem auto;
+  pointer-events: none;
+}
+
+[data-density="row"] [data-slot="loop-ticket-controls"] [data-slot="button"] {
+  opacity: 0;
+}
+
+[data-density="row"]
+  [data-slot="loop-ticket"]:is(:hover, :focus-within, :has([role="alertdialog"], [role="dialog"]))
+  [data-slot="loop-ticket-controls"] {
+  position: relative;
+  inset: auto;
+  grid-column: 3 / -1;
+  grid-row: 1;
+  pointer-events: auto;
+}
+
+[data-density="row"]
+  [data-slot="loop-ticket"]:is(:hover, :focus-within, :has([role="alertdialog"], [role="dialog"]))
+  [data-slot="loop-ticket-controls"]
+  [data-slot="button"] {
+  opacity: 1;
+}
+
+[data-density="row"]
+  [data-slot="loop-ticket"]:not([data-pending]):is(
+    :hover,
+    :focus-within,
+    :has([role="alertdialog"], [role="dialog"])
+  ):has([data-slot="loop-ticket-controls"])
+  :is([data-slot="loop-ticket-foot-meta"], [data-slot="loop-ticket-badges"]) {
+  display: none;
+}
+
+/* A ticket waiting for approval is two lines: its title, then why it waits with its Approve and Return kept in
+   view. The buttons mark it; the lane's head carries the badge. */
+[data-density="row"] [data-slot="loop-ticket"][data-pending] button[data-slot="loop-ticket-title"] {
+  grid-column: 2 / -1;
+}
+
+[data-density="row"]
+  [data-slot="loop-ticket"][data-pending]
+  :is([data-slot="loop-ticket-foot-meta"], [data-slot="loop-ticket-badges"]) {
+  display: none;
+}
+
+[data-density="row"] [data-slot="loop-ticket"][data-pending] [data-slot="loop-pending-reason"] {
+  grid-column: 2;
+  grid-row: 2;
+}
+
+[data-density="row"] [data-slot="loop-ticket"][data-pending] [data-slot="loop-ticket-controls"] {
+  position: relative;
+  inset: auto;
+  grid-column: 3 / -1;
+  grid-row: 2;
+  justify-self: end;
+  pointer-events: auto;
+}
+
+[data-density="row"]
+  [data-slot="loop-ticket"][data-pending]
+  [data-slot="loop-ticket-controls"]
+  [data-slot="button"] {
+  opacity: 1;
+}
+
+[data-density="row"] p[data-slot="loop-eligibility"] > [data-slot="loop-eligibility-dot"] {
+  display: inline-block;
+  margin: 0 0.375rem 0.0625rem 0;
+}
+
+[data-density="row"] [data-slot="loop-ticket"][data-pending] [data-kind="loop-card-chat"] {
+  display: none;
+}
+
+[data-density="row"] [data-slot="loop-ticket"][data-pending] [data-slot="loop-ticket-controls"],
+[data-density="row"] [data-slot="loop-ticket"][data-pending] [data-slot="loop-ticket-actions"] {
+  flex-wrap: nowrap;
+}
+
+/* In a row Chat is its icon; its name is still read aloud. */
+[data-density="row"] [data-kind="loop-card-chat"] > span {
+  display: none;
+}
+
+/* In a row the ready mark is its dot; the words are its tip. */
+[data-density="row"] span[data-slot="loop-eligibility"][data-ok="true"] {
+  font-size: 0;
+}
+
+/* What is finished reads quieter than what is left. */
+:is([data-state-type="completed"], [data-state-type="canceled"])
+  button[data-slot="loop-ticket-title"] {
+  color: var(--cycle-ink-secondary);
+}
+
+/* A card Loop is on: the accent on its edge, nothing that moves. */
+[data-density="card"] [data-slot="loop-ticket"]:has([data-slot="loop-ticket-stage"]) {
+  border-color: color-mix(in oklab, var(--cycle-accent) 42%, var(--cycle-border-default));
 }
 
 /* ---- Right-side Ticket Drawer ---- */
@@ -1736,8 +2028,7 @@ button[data-slot="loop-ticket-title"] {
 }
 
 /* ---- Overview page (centered inside PageLayout's page-column, zero double padding) ---- */
-[data-kind="loop-overview"],
-[data-kind="loop-console"] {
+[data-kind="loop-overview"] {
   display: flex;
   flex-direction: column;
   gap: 1.5rem;
@@ -2079,46 +2370,7 @@ html[data-platform="darwin"] [data-slot="loop-crumb"] {
   animation-timeline: scroll(self inline);
 }
 
-/* Parent/child (CYC-503): the parent id on a child card, and the foldable sub-ticket list on a parent card.
-   Both sit above the card-wide title button so pressing them does not open the card. */
-[data-slot="loop-ticket-parent"] {
-  appearance: none;
-  position: relative;
-  z-index: 1;
-  min-width: 0;
-  border: 0;
-  background: none;
-  padding: 0;
-  color: var(--cycle-ink-muted);
-  font-family: var(--ui-font-mono);
-  font-size: var(--cycle-text-meta);
-  line-height: var(--cycle-leading-meta);
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-[data-slot="loop-ticket-parent"]:hover {
-  color: var(--cycle-link);
-  text-decoration: underline;
-}
-
-/* Backlog groups (CYC-555): a head row, and the children under it when it is open. */
-[data-slot="loop-group"] {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-}
-
-[data-slot="loop-group-head"] {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.375rem;
-  min-width: 0;
-  padding: 0.25rem 0.25rem 0.25rem 0;
-  border-bottom: 1px solid var(--cycle-border-subtle);
-}
-
+/* A lane's arrow and title, and the arrow that folds a column. */
 [data-slot="loop-group-toggle"],
 [data-slot="loop-column-hide"] {
   appearance: none;
@@ -2136,7 +2388,6 @@ html[data-platform="darwin"] [data-slot="loop-crumb"] {
   cursor: pointer;
 }
 
-[data-slot="loop-group-toggle"]:hover,
 [data-slot="loop-column-hide"]:hover {
   color: var(--cycle-ink);
   background: var(--cycle-surface-hover);
@@ -2148,7 +2399,6 @@ html[data-platform="darwin"] [data-slot="loop-crumb"] {
 
 [data-slot="loop-group-title"] {
   appearance: none;
-  flex: 1 1 8rem;
   min-width: 0;
   border: 0;
   background: none;
@@ -2159,8 +2409,8 @@ html[data-platform="darwin"] [data-slot="loop-crumb"] {
   text-align: start;
   cursor: pointer;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+  mask-image: var(--cycle-fade-end);
 }
 
 [data-slot="loop-group-title"]:hover {
@@ -2168,8 +2418,6 @@ html[data-platform="darwin"] [data-slot="loop-crumb"] {
 }
 
 [data-slot="loop-group-progress"],
-[data-slot="loop-group-note"],
-[data-slot="loop-ticket-progress"],
 [data-slot="loop-ticket-type"] {
   color: var(--cycle-ink-muted);
   font-size: var(--cycle-text-meta);
@@ -2178,50 +2426,38 @@ html[data-platform="darwin"] [data-slot="loop-crumb"] {
   font-variant-numeric: tabular-nums;
 }
 
-[data-slot="loop-group-children"] {
-  margin: 0;
-  padding: 0 0 0 0.75rem;
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  border-inline-start: 1px solid var(--cycle-border-subtle);
-}
-
-/* A folded column: a narrow strip, the whole of it one button. */
-[data-slot="loop-column"][data-collapsed] {
-  flex: 0 0 3rem;
-  width: 3rem;
-  padding: 0;
-}
-
+/* A folded column: a narrow band; its head is the one button that opens it. */
 [data-slot="loop-column-fold"] {
   appearance: none;
   display: flex;
-  flex: 1;
-  flex-direction: column;
   align-items: center;
-  gap: 0.625rem;
-  min-height: 0;
-  padding: 0.75rem 0;
+  gap: 0.375rem;
+  height: 2.5rem;
+  padding: 0 0.5rem;
   border: 0;
-  border-radius: inherit;
-  background: none;
   color: inherit;
   cursor: pointer;
 }
 
-[data-slot="loop-column-fold"]:hover {
-  background: var(--cycle-surface-hover);
-}
-
 [data-slot="loop-column-fold"] [data-slot="loop-column-title"] {
-  writing-mode: vertical-rl;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: start;
+  color: var(--cycle-ink-secondary);
+  font-size: var(--cycle-text-meta);
+  font-weight: 500;
+  mask-image: var(--cycle-fade-end);
 }
 
-[data-slot="loop-column"][data-collapsed][data-state-type="completed"]
-  [data-slot="loop-column-dot"] {
-  background: var(--cycle-success);
+[data-slot="loop-column-fold"]:hover [data-slot="loop-column-title"] {
+  color: var(--cycle-ink);
+}
+
+[data-slot="loop-column-fold"] [data-slot="loop-column-count"] {
+  min-width: 0;
+  padding: 0;
+  background: none;
 }
 
 /* ---- Task Graph (CYC-513): the card's progress line and the drawer's Execution Graph ---- */
@@ -3320,6 +3556,193 @@ div[data-slot="loop-notice-open"]:hover {
   padding: 1.5rem;
 }
 
+/* ---- Console: one list on the left; in a wide window the picked ticket is docked on the right, in a narrow one it
+   slides over the list as it does over the board. The list's rows are flat: no card around them, no rules between,
+   a fill under the pointer. ---- */
+[data-kind="loop-console"] {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+  container-name: loop-console;
+}
+
+[data-kind="loop-console"][data-state="waiting"] {
+  align-items: center;
+  justify-content: center;
+  padding: 2rem 1.5rem;
+}
+
+[data-slot="loop-console-list"] {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 1.25rem;
+  min-width: 0;
+  padding: 0.5rem 1.5rem 1.5rem;
+  overflow-y: auto;
+}
+
+/* Narrow: the list is the page, in the reading column; the ticket's drawer lies over it. */
+[data-slot="loop-console-list"] > * {
+  width: 100%;
+  max-width: var(--cycle-measure);
+  margin-inline: auto;
+}
+
+[data-slot="loop-console-detail"] {
+  display: contents;
+}
+
+[data-slot="loop-console-hint"] {
+  display: none;
+}
+
+@container loop-console (min-width: 62rem) {
+  [data-slot="loop-console-list"] {
+    flex: 1 1 0;
+    max-width: 44rem;
+  }
+
+  [data-slot="loop-console-list"] > * {
+    max-width: none;
+  }
+
+  [data-slot="loop-console-detail"] {
+    position: relative;
+    display: flex;
+    flex: 1 1 0;
+    min-width: 26rem;
+    overflow: hidden;
+    border-inline-start: 1px solid var(--cycle-border-subtle);
+  }
+
+  [data-slot="loop-console-hint"] {
+    display: block;
+    margin: auto;
+    padding: 2rem;
+    color: var(--cycle-ink-muted);
+    font-size: var(--cycle-text-ui);
+  }
+
+  /* The drawer, docked: it fills the pane, with nothing dimmed behind it. */
+  [data-slot="loop-console-detail"] > [data-slot="loop-drawer-layer"] {
+    z-index: auto;
+  }
+
+  [data-slot="loop-console-detail"] [data-slot="loop-drawer-backdrop"] {
+    display: none;
+  }
+
+  [data-slot="loop-console-detail"] [data-slot="loop-drawer"] {
+    width: 100%;
+    border-left: 0;
+    box-shadow: none;
+    animation-name: loop-detail-in;
+    animation-duration: var(--cycle-motion-enter);
+  }
+
+  [data-slot="loop-console-detail"]
+    [data-slot="loop-drawer-layer"][data-state="closing"]
+    [data-slot="loop-drawer"] {
+    animation-name: loop-detail-out;
+    animation-duration: var(--cycle-motion-state);
+  }
+}
+
+@keyframes loop-detail-in {
+  from {
+    opacity: 0;
+    transform: translateX(0.5rem);
+  }
+}
+
+@keyframes loop-detail-out {
+  to {
+    opacity: 0;
+  }
+}
+
+[data-kind="loop-console-filter"] {
+  align-self: flex-start;
+  width: auto;
+  max-width: 100%;
+  margin-inline: 0;
+}
+
+[data-slot="loop-console-list"] > [data-kind="loop-console-filter"] {
+  width: auto;
+}
+
+[data-slot="loop-console-count"] {
+  margin-inline-start: 0.375rem;
+  color: var(--cycle-ink-muted);
+  font-size: var(--cycle-text-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-filter="needs"] > [data-slot="loop-console-count"]:not([data-zero]) {
+  color: var(--cycle-attention);
+}
+
+[data-slot="loop-console-count"][data-zero] {
+  color: var(--cycle-ink-disabled);
+}
+
+[data-kind="loop-console"] [data-slot="loop-notice"] + [data-slot="loop-notice"] {
+  border-top: 0;
+}
+
+[data-kind="loop-console"] [data-slot="loop-notice-open"] {
+  min-height: 2.25rem;
+  padding: 0.375rem 0.5rem;
+  border-radius: var(--ui-radius);
+}
+
+[data-kind="loop-console"] [data-slot="loop-notice-icon"] {
+  background: none;
+}
+
+[data-kind="loop-console"] [data-slot="loop-notice-icon"] {
+  width: 1rem;
+  height: 1rem;
+}
+
+[data-kind="loop-console"] [data-slot="loop-notice-open"] > [data-slot="loop-priority"],
+[data-kind="loop-console"] [data-slot="loop-notice-open"] > [data-slot="loop-column-age"],
+[data-kind="loop-console"] [data-slot="loop-notice-open"] > [data-slot="loop-eligibility"] {
+  flex: none;
+}
+
+[data-kind="loop-console"] [data-slot="loop-notice-open"] > [data-slot="loop-eligibility"] {
+  max-width: 40%;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+[data-notice="done"] [data-slot="loop-ticket-text"] {
+  color: var(--cycle-ink-secondary);
+}
+
+[data-kind="loop-console"] [data-slot="loop-notice"][data-active] {
+  border-radius: var(--ui-radius);
+  background: var(--cycle-surface-selected);
+}
+
+[data-kind="loop-console"] [data-slot="loop-column-select-all"] {
+  margin-inline-start: 0;
+}
+
+[data-kind="loop-console"] [data-slot="loop-pending-head"] {
+  padding: 0.25rem 0.5rem;
+  border-bottom: 0;
+}
+
+[data-kind="loop-console"] [data-slot="loop-notice"] > [data-slot="loop-pending-pick"] {
+  margin-inline-start: 0.5rem;
+}
+
 /* Console (CYC-556): rows reuse the notice row; the queue head, the pick box and the row's one action. */
 [data-slot="loop-notice-go"] {
   flex: none;
@@ -3353,6 +3776,8 @@ div[data-slot="loop-notice-open"]:hover {
 }
 
 [data-notice="running"] [data-slot="loop-ticket-text"],
+[data-notice="next"] [data-slot="loop-ticket-text"],
+[data-notice="done"] [data-slot="loop-ticket-text"],
 [data-notice="pending"] [data-slot="loop-ticket-text"] {
   min-width: 0;
   overflow: hidden;
