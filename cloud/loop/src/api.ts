@@ -323,18 +323,74 @@ const roleOf = (setup: Setup, column: Column): Role | undefined =>
 
 /**
  * The buttons a ticket gets: Done has none, and in Doing a ticket with `auto` is Loop's, so it has none either. The
- * exception is Blocked: Loop has stopped there and waits for a person.
+ * exception is Blocked: Loop has stopped there and waits for a person. In Backlog, `approve` is shown only when the
+ * ticket passes the structural check (allowed type and no subtasks; CYC-584).
  */
 export const actionsOf = (
   stateType: string,
   auto: boolean,
   role?: Role,
   pending = false,
+  approvable = true,
 ): LoopTicketAction[] => {
-  if (stateType === "backlog") return pending ? ["approve", "return"] : ["approve"];
+  if (stateType === "backlog")
+    return [
+      ...(approvable ? (["approve"] as const) : []),
+      ...(pending ? (["return"] as const) : []),
+    ];
   if (stateType === "unstarted") return ["to_backlog"];
   if (stateType === "started") return auto && role !== "blocked" ? [] : ["to_backlog", "to_todo"];
   return [];
+};
+
+type EligibilityTypes = {
+  options: NonNullable<ProjectApi["eligibility"]>;
+  featureTypeId: number;
+  bugTypeId: number;
+  researchIds: number[];
+  designIds: number[];
+  allowedTypeIds: number[];
+};
+
+const eligibilityTypesOf = (project: ProjectApi, setup: Setup): EligibilityTypes => {
+  const options: NonNullable<ProjectApi["eligibility"]> =
+    project.eligibility ?? DEFAULT_ELIGIBILITY;
+  const typeId = (name: string | undefined): number[] => {
+    if (name === undefined) return [];
+    const id = [...setup.types].find(([, n]) => n.toLowerCase() === name.toLowerCase())?.[0];
+    return id === undefined ? [] : [id];
+  };
+  const featureTypeId = typeId(options.featureType)[0] ?? -1;
+  const bugTypeId = typeId(options.bugType)[0] ?? -1;
+  const researchIds = typeId(options.researchType);
+  const designIds = typeId(options.designType);
+  const allowedTypeIds = [featureTypeId, bugTypeId, ...researchIds, ...designIds].filter(
+    (id) => id >= 0,
+  );
+  return { options, featureTypeId, bugTypeId, researchIds, designIds, allowedTypeIds };
+};
+
+const EMPTY_PARENT_IDS: ReadonlySet<number> = new Set();
+
+/** True when a Backlog issue passes the structural check (allowed type and no subtasks; CYC-584). */
+const isApprovableIssue = (
+  project: ProjectApi,
+  setup: Setup,
+  issue: Pick<Issue, "id" | "typeId" | "subtaskCount">,
+  parentIds: ReadonlySet<number> = EMPTY_PARENT_IDS,
+): boolean => {
+  const { allowedTypeIds } = eligibilityTypesOf(project, setup);
+  return (
+    structuralEligibility(
+      {
+        id: issue.id,
+        typeId: issue.typeId,
+        subtaskCount: issue.subtaskCount,
+        typeName: issue.typeId === null ? null : (setup.types.get(issue.typeId) ?? null),
+      },
+      { allowedTypeIds, parentIds },
+    ) === undefined
+  );
 };
 
 /**
@@ -618,20 +674,8 @@ export class LoopApiHandler {
     candidates: EligibilityCandidate[],
     parentIds: ReadonlySet<number>,
   ): Promise<void> {
-    const options: NonNullable<ProjectApi["eligibility"]> =
-      project.eligibility ?? DEFAULT_ELIGIBILITY;
-    const typeId = (name: string | undefined): number[] => {
-      if (name === undefined) return [];
-      const id = [...setup.types].find(([, n]) => n.toLowerCase() === name.toLowerCase())?.[0];
-      return id === undefined ? [] : [id];
-    };
-    const featureTypeId = typeId(options.featureType)[0] ?? -1;
-    const bugTypeId = typeId(options.bugType)[0] ?? -1;
-    const researchIds = typeId(options.researchType);
-    const designIds = typeId(options.designType);
-    const allowedTypeIds = [featureTypeId, bugTypeId, ...researchIds, ...designIds].filter(
-      (id) => id >= 0,
-    );
+    const { options, featureTypeId, bugTypeId, researchIds, designIds, allowedTypeIds } =
+      eligibilityTypesOf(project, setup);
     const fullFlowId = setup.labelIds.get(
       (project.labels.fullProcess ?? DEFAULT_FULL_FLOW_LABEL).toLowerCase(),
     );
@@ -723,6 +767,18 @@ export class LoopApiHandler {
     await Promise.all(
       Array.from({ length: Math.min(ELIGIBILITY_CONCURRENCY, run.length) }, worker),
     );
+    // Epics, disallowed types and parents with subtasks cannot be approved (CYC-584).
+    for (const { card, stateType } of candidates) {
+      if (
+        stateType === "backlog" &&
+        card.actions !== undefined &&
+        card.eligibility !== undefined &&
+        (card.eligibility.codes.includes("unsupported_type") ||
+          card.eligibility.codes.includes("has_subtasks"))
+      ) {
+        card.actions = card.actions.filter((a) => a !== "approve");
+      }
+    }
     // Only cards still on the board are kept, so the cache cannot outgrow it.
     // A write call that ran meanwhile cleared entries; what this read found may predate it.
     if ((this.#eligibilityGeneration.get(project.projectKey) ?? 0) === generation)
@@ -757,6 +813,7 @@ export class LoopApiHandler {
     const pendingId = setup.labelIds.get(project.labels.pending.toLowerCase());
     const pending = pendingId !== undefined && issue.labelIds.includes(pendingId);
     const role = roleOf(setup, column);
+    const approvable = column.stateType !== "backlog" || isApprovableIssue(project, setup, issue);
     const attention =
       role === "blocked" || role === "review"
         ? await this.#attention(project, issue.key, role).catch(() => undefined)
@@ -767,7 +824,7 @@ export class LoopApiHandler {
       title: issue.title,
       priority: issue.priority,
       column: column.name,
-      actions: actionsOf(column.stateType, auto, role, pending),
+      actions: actionsOf(column.stateType, auto, role, pending, approvable),
       chat: chatOf(column.stateType, role, auto),
       body: issue.description,
       ...(attention === undefined ? {} : { attention }),
@@ -1224,9 +1281,9 @@ export class LoopApiHandler {
     const skip = label(project.labels.skip);
     if (
       backlog === undefined ||
-      todo === undefined ||
-      pending === undefined ||
-      (verb === "approve" ? auto === undefined : skip === undefined)
+      (verb === "approve"
+        ? todo === undefined || auto === undefined
+        : pending === undefined || skip === undefined)
     )
       return { key, status: "failed", reason: "label_missing" };
     // Read again just before writing: a person may have moved it since the board was read.
@@ -1238,16 +1295,24 @@ export class LoopApiHandler {
         return { key, status: "skipped", reason: "not_found" };
       throw error;
     }
-    if (issue.columnId !== backlog.id) return { key, status: "skipped", reason: "not_in_backlog" };
-    if (!issue.labelIds.includes(pending)) return { key, status: "skipped", reason: "not_pending" };
-    const without = issue.labelIds.filter((id) => id !== pending);
+    const column = setup.columns.find((c) => c.id === issue.columnId);
+    if (column?.stateType !== "backlog")
+      return { key, status: "skipped", reason: "not_in_backlog" };
+    if (verb === "approve") {
+      if (!isApprovableIssue(project, setup, issue))
+        return { key, status: "skipped", reason: "not_allowed" };
+    } else if (!issue.labelIds.includes(pending as number)) {
+      return { key, status: "skipped", reason: "not_pending" };
+    }
+    const without =
+      pending === undefined ? issue.labelIds : issue.labelIds.filter((id) => id !== pending);
     const wanted = verb === "approve" ? (auto as number) : (skip as number);
     const next = without.includes(wanted) ? without : [...without, wanted];
     // Labels first, while the card is still in Backlog: a failed move leaves a card the loop does not take.
     await project.tracker.setLabelIds(issue, next);
     if (verb === "approve") {
       try {
-        await project.tracker.moveToColumn(issue, todo.id);
+        await project.tracker.moveToColumn(issue, (todo as Column).id);
       } catch (error) {
         await project.tracker.setLabelIds(issue, issue.labelIds).catch(() => {});
         throw error;
