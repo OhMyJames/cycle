@@ -227,7 +227,9 @@ export class AppStore extends StoreBase {
         return;
       case "focus-session":
         this.set((s) => ({ focusRequests: s.focusRequests + 1 }));
-        void this.focusSession(event.locationId, event.sessionId, event.focus);
+        void this.focusSession(event.locationId, event.sessionId, event.focus).then((outcome) =>
+          this.track("notification_clicked", { outcome }),
+        );
         return;
       case "loop-runs":
         this.#loop.setRuns(event.runs);

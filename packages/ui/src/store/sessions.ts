@@ -259,15 +259,16 @@ export class SessionsSlice {
     locationId: string,
     sessionId: string,
     locate?: "pending-permission",
-  ): Promise<void> => {
+  ): Promise<"focused" | "missing"> => {
     const { state, set } = this.#kit;
     if (!state().sessions[locationId]?.some((s) => s.sessionId === sessionId && !s.archived)) {
       // Gone (removed, archived) or never listed: say so instead of doing nothing.
       set({ error: { key: "session.notFound" } });
-      return;
+      return "missing";
     }
     if (locate !== undefined) set({ locatePermission: { locationId, sessionId } });
     await this.select(locationId, sessionId);
+    return "focused";
   };
 
   /** The waiting request was brought into view (or there is none): stop looking for it. */

@@ -573,6 +573,22 @@ test("a notification pressed with a locating intent records the permission to br
   expect(store.getState().locatePermission).toBeUndefined();
 });
 
+test("a notification pressed reports only whether the session was found", async () => {
+  const script = fakeBridge({ connected: true });
+  const store = new AppStore(script.bridge);
+  await store.start();
+  script.emit({ type: "focus-session", locationId: "local", sessionId: "s1" });
+  script.emit({ type: "focus-session", locationId: "local", sessionId: "gone" });
+  for (let i = 0; i < 100 && script.named("track").length < 2; i += 1) await Bun.sleep(5);
+  expect(script.named("track")).toEqual(
+    expect.arrayContaining([
+      ["track", "notification_clicked", { outcome: "focused" }],
+      ["track", "notification_clicked", { outcome: "missing" }],
+    ]),
+  );
+  expect(script.named("track")).toHaveLength(2);
+});
+
 test("a notification without a locating intent leaves nothing to locate", async () => {
   const script = fakeBridge({ connected: true });
   const store = new AppStore(script.bridge);

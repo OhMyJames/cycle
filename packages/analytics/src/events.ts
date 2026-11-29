@@ -635,6 +635,8 @@ export const EVENTS = {
   session_connect_pressed: o({}),
   /** A blank page's first message went: how long the page was open before it, in four words. */
   blank_sent: o({ waited: z.enum(["under_10s", "under_1m", "under_5m", "longer"]) }),
+  /** A system notification was pressed: the session it named was shown, or was gone (removed, archived). */
+  notification_clicked: o({ outcome: z.enum(["focused", "missing"]) }),
 } as const;
 
 export type EventName = keyof typeof EVENTS;
@@ -711,6 +713,7 @@ export const UI_EVENTS = [
   "blank_connect_pressed",
   "session_connect_pressed",
   "blank_sent",
+  "notification_clicked",
   "agent_setup_command_copied",
 ] as const satisfies readonly EventName[];
 export type UiEventName = (typeof UI_EVENTS)[number];
