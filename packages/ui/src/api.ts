@@ -843,8 +843,23 @@ export type AccountStatus = {
   switched?: boolean;
 };
 
+/** Where the built-in browser is: its address and whether it can go back or forward. */
+export type BrowserState = {
+  url: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  /** The page failed to load (for example the development server is not running). */
+  failed?: true;
+  /** A link or redirect to an address that is not localhost was stopped; the page stays where it was. */
+  blocked?: true;
+};
+/** A rectangle of the window, in CSS pixels from its top left. */
+export type BrowserBounds = { x: number; y: number; width: number; height: number };
+
 /** What main tells the renderer. */
 export type AppEvent =
+  /** The built-in browser moved to another page, or its history changed. */
+  | { type: "browser"; state: BrowserState }
   /** The account's status changed. */
   | { type: "account"; account: AccountStatus }
   | { type: "locations"; locations: LocationConfig[] }
@@ -1277,6 +1292,17 @@ export type AppApi = {
   chooseDirectory(): Promise<string | undefined>;
   /** Puts text on the clipboard (a command, an output); false when it did not (too large). The page has no clipboard of its own. */
   copyText(text: string): Promise<boolean>;
+  /**
+   * The built-in browser's page (CYC-99): main draws it over the panel's body, on a session of its own. False, and
+   * nothing loaded, when the address is not one it opens (only localhost).
+   */
+  browserLoad(url: string): Promise<boolean>;
+  browserBack(): Promise<void>;
+  browserForward(): Promise<void>;
+  /** Where the panel's body is in the window (CSS pixels), so the page is drawn there; null hides the page. */
+  browserShow(bounds: BrowserBounds | null): Promise<void>;
+  /** Where the browser is now; changes come after as `browser` events. */
+  browserState(): Promise<BrowserState>;
   /**
    * Puts a picture on the clipboard: a PNG or JPEG the page already has, as base64 (the page turns any other kind into a
    * PNG first). False when it did not: not one of those, or too large.
@@ -1906,6 +1932,11 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   refreshPluginSources: true,
   chooseDirectory: true,
   copyText: true,
+  browserLoad: true,
+  browserBack: true,
+  browserForward: true,
+  browserShow: true,
+  browserState: true,
   copyImage: true,
   saveImage: true,
   updateState: true,
