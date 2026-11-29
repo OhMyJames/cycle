@@ -6,7 +6,7 @@ import { createGatewayHandler } from "../src/server.ts";
 import { SqliteGatewayStore } from "../src/store/sqlite.ts";
 
 let store: SqliteGatewayStore;
-let handler: (r: Request) => Promise<Response>;
+let handler: ReturnType<typeof createGatewayHandler>;
 const ORIGIN = "https://cycle.test";
 
 const env = (base: string, extra: Record<string, string> = {}) => ({
@@ -170,6 +170,54 @@ describe("routing under /gateway", () => {
       expect(sseRes.headers.get("content-type")).toBe("text/event-stream");
       expect(sseRes.headers.get("x-content-type-options")).toBe("nosniff");
       expect(await sseRes.text()).toContain("response.completed");
+
+      // Per-request server.timeout: disabled (0) on authenticated inference routes, bounded on /v1/models, untouched on others/unauth
+      const timeoutCalls: { path: string; seconds: number }[] = [];
+      const mockServer = {
+        timeout(req: Request, seconds: number) {
+          timeoutCalls.push({ path: new URL(req.url).pathname, seconds });
+        },
+      };
+      await handler(new Request(`${ORIGIN}/gateway/health`), mockServer);
+      await handler(
+        new Request(`${ORIGIN}/gateway/v1/responses`, { method: "POST", body: "{}" }),
+        mockServer,
+      );
+      expect(timeoutCalls).toEqual([]);
+
+      await handler(
+        new Request(`${ORIGIN}/gateway/v1/models`, {
+          headers: { authorization: "Bearer cyc_gw_models2" },
+        }),
+        mockServer,
+      );
+      await handler(
+        new Request(`${ORIGIN}/gateway/v1/responses`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer cyc_gw_models2",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ model: "magpie/gpt-6.1-sol", stream: false, input: [] }),
+        }),
+        mockServer,
+      );
+      await handler(
+        new Request(`${ORIGIN}/gateway/v1/chat/completions`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer cyc_gw_models2",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, messages: [] }),
+        }),
+        mockServer,
+      );
+      expect(timeoutCalls).toEqual([
+        { path: "/gateway/v1/models", seconds: 20 },
+        { path: "/gateway/v1/responses", seconds: 0 },
+        { path: "/gateway/v1/chat/completions", seconds: 0 },
+      ]);
     } finally {
       mockBifrost.stop(true);
     }

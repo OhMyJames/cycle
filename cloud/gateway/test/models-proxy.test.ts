@@ -401,6 +401,53 @@ describe("GET /v1/models", () => {
       console.error = originalError;
     }
   });
+
+  test("maps upstream catalog 404 to 502 gateway_error instead of model_not_found", async () => {
+    nextHandler = () =>
+      Response.json(
+        { error: { message: `Not found at wrong prefix for ${BIFROST_API_KEY}` } },
+        { status: 404, headers: { "x-bifrost-trace-id": "trace-cat-404" } },
+      );
+    const proxy = makeProxy();
+    const res = await proxy.handle(
+      new Request(`${BASE_URL}/v1/models`, {
+        headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
+      }),
+      "/v1/models",
+    );
+    expect(res?.status).toBe(502);
+    expect(res?.headers.get("x-bifrost-trace-id")).toBe("trace-cat-404");
+    const text = await res?.text();
+    expect(text).not.toContain(BIFROST_API_KEY);
+    expect(JSON.parse(text ?? "{}")).toMatchObject({ error: { type: "gateway_error" } });
+  });
+
+  test("returns 502 upstream_unreachable when catalog fetch exceeds modelsTimeoutMs", async () => {
+    nextHandler = (req) =>
+      new Promise<Response>((resolve) => {
+        req.signal.addEventListener("abort", () => {
+          resolve(new Response("aborted", { status: 499 }));
+        });
+      });
+    const proxy = makeProxy({
+      bifrost: {
+        url: mockBaseUrl,
+        apiKey: BIFROST_API_KEY,
+        modelsTtlMs: 60_000,
+        modelsTimeoutMs: 50,
+      },
+    });
+    const started = Date.now();
+    const res = await proxy.handle(
+      new Request(`${BASE_URL}/v1/models`, {
+        headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
+      }),
+      "/v1/models",
+    );
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(res?.status).toBe(502);
+    expect(await res?.json()).toMatchObject({ error: { type: "upstream_unreachable" } });
+  });
 });
 
 describe("POST /v1/responses and /v1/chat/completions compat & header isolation", () => {
@@ -706,6 +753,54 @@ describe("SSE streaming passthrough and abort cancellation", () => {
     expect(res?.status).toBe(502);
     expect(await res?.json()).toMatchObject({ error: { type: "upstream_unreachable" } });
   });
+
+  test("cancelling client SSE reader mid-stream cancels the upstream response body", async () => {
+    let upstreamCancelled!: () => void;
+    const cancelledPromise = new Promise<boolean>((resolve) => {
+      upstreamCancelled = () => resolve(true);
+    });
+
+    nextHandler = () => {
+      const encoder = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"delta":"first"}\n\n'));
+        },
+        cancel() {
+          upstreamCancelled();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    const proxy = makeProxy();
+    const res = await proxy.handle(
+      new Request(`${BASE_URL}/v1/responses`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${CLIENT_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "magpie/gpt-6.1-sol", stream: true, input: [] }),
+      }),
+      "/v1/responses",
+    );
+    expect(res?.status).toBe(200);
+    const reader = res?.body?.getReader();
+    expect(reader).toBeDefined();
+    if (!reader) throw new Error("expected SSE response body reader");
+
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(new TextDecoder().decode(first.value)).toContain('{"delta":"first"}');
+
+    await reader.cancel();
+    const sawCancel = await Promise.race([cancelledPromise, Bun.sleep(1_000).then(() => false)]);
+    expect(sawCancel).toBe(true);
+  });
 });
 
 describe("upstream error normalization and secret scrubbing", () => {
@@ -748,6 +843,51 @@ describe("upstream error normalization and secret scrubbing", () => {
       for (const args of errors) {
         expect(String(args[0])).toBe("bifrost upstream auth failed");
       }
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  test("maps non-auth upstream 403 governance denials to 403 forbidden with scrubbed message and no auth alert", async () => {
+    const originalError = console.error;
+    const errors: unknown[][] = [];
+    console.error = (...args) => errors.push(args);
+    try {
+      nextHandler = () =>
+        Response.json(
+          {
+            error: {
+              type: "permission_error",
+              code: "model_not_allowed",
+              message: `Model magpie/restricted is not allowed for key ${BIFROST_API_KEY}`,
+            },
+          },
+          { status: 403, headers: { "x-bifrost-trace-id": "tr-gov-403" } },
+        );
+      const proxy = makeProxy();
+      const res = await proxy.handle(
+        new Request(`${BASE_URL}/v1/responses`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${CLIENT_TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ model: "magpie/restricted" }),
+        }),
+        "/v1/responses",
+      );
+      expect(res?.status).toBe(403);
+      expect(res?.headers.get("x-bifrost-trace-id")).toBe("tr-gov-403");
+      const text = await res?.text();
+      expect(text).not.toContain(BIFROST_API_KEY);
+      expect(text).not.toContain(CLIENT_TOKEN);
+      expect(JSON.parse(text ?? "{}")).toMatchObject({
+        error: {
+          type: "forbidden",
+          code: "model_not_allowed",
+        },
+      });
+      expect(errors.length).toBe(0);
     } finally {
       console.error = originalError;
     }

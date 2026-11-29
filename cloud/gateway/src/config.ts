@@ -33,7 +33,11 @@ const BifrostTimeoutSchema = z.coerce.number().int().min(1_000).max(120_000);
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
-function normalizeUrl(raw: string, name: string): { url: URL; text: string } {
+function normalizeUrl(
+  raw: string,
+  name: string,
+  opts: { rejectUserinfo?: boolean } = {},
+): { url: URL; text: string } {
   let url: URL;
   try {
     url = new URL(raw.trim());
@@ -42,7 +46,9 @@ function normalizeUrl(raw: string, name: string): { url: URL; text: string } {
   }
   const ok = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.has(url.hostname));
   if (!ok) throw new Error(`${name} must be https:// (http:// only for loopback)`);
-  if (url.username || url.password) throw new Error(`${name} must not have userinfo`);
+  if (opts.rejectUserinfo && (url.username || url.password)) {
+    throw new Error(`${name} must not have userinfo`);
+  }
   if (url.search || url.hash) throw new Error(`${name} must not have a query or fragment`);
   return { url, text: url.toString().replace(/\/+$/, "") };
 }
@@ -101,28 +107,27 @@ export function loadConfig(
   normalizeUrl(issuerRaw as string, "CYCLE_GATEWAY_UPSTREAM_ISSUER");
   const upstreamIssuer = issuerRaw as string;
 
-  const modelsTtlMs = parseIntEnv(
-    env.CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS,
-    DEFAULT_BIFROST_MODELS_TTL_MS,
-    ModelsTtlSchema,
-    "CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS",
-    "0-3600000",
-  );
-  const modelsTimeoutMs = parseIntEnv(
-    env.CYCLE_GATEWAY_BIFROST_TIMEOUT_MS,
-    DEFAULT_BIFROST_TIMEOUT_MS,
-    BifrostTimeoutSchema,
-    "CYCLE_GATEWAY_BIFROST_TIMEOUT_MS",
-    "1000-120000",
-  );
   const bifrostUrlRaw = env.CYCLE_GATEWAY_BIFROST_URL?.trim();
   const bifrostApiKey = env.CYCLE_GATEWAY_BIFROST_API_KEY?.trim();
   const bifrost: BifrostConfig | undefined = bifrostUrlRaw
     ? {
-        url: normalizeUrl(bifrostUrlRaw, "CYCLE_GATEWAY_BIFROST_URL").text,
+        url: normalizeUrl(bifrostUrlRaw, "CYCLE_GATEWAY_BIFROST_URL", { rejectUserinfo: true })
+          .text,
         ...(bifrostApiKey ? { apiKey: bifrostApiKey } : {}),
-        modelsTtlMs,
-        modelsTimeoutMs,
+        modelsTtlMs: parseIntEnv(
+          env.CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS,
+          DEFAULT_BIFROST_MODELS_TTL_MS,
+          ModelsTtlSchema,
+          "CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS",
+          "0-3600000",
+        ),
+        modelsTimeoutMs: parseIntEnv(
+          env.CYCLE_GATEWAY_BIFROST_TIMEOUT_MS,
+          DEFAULT_BIFROST_TIMEOUT_MS,
+          BifrostTimeoutSchema,
+          "CYCLE_GATEWAY_BIFROST_TIMEOUT_MS",
+          "1000-120000",
+        ),
       }
     : undefined;
 

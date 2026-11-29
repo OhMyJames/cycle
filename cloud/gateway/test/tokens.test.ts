@@ -331,10 +331,16 @@ describe("bifrost config", () => {
   const load = (extra: Record<string, string | undefined> = {}) =>
     loadConfig({ ...baseEnv, ...extra }, { mkdir: false });
 
-  test("unset or empty URL leaves config.bifrost undefined", () => {
+  test("unset or empty URL leaves config.bifrost undefined and ignores invalid TTL/timeout", () => {
     expect(load().bifrost).toBeUndefined();
     expect(load({ CYCLE_GATEWAY_BIFROST_URL: "" }).bifrost).toBeUndefined();
     expect(load({ CYCLE_GATEWAY_BIFROST_URL: "   " }).bifrost).toBeUndefined();
+    expect(
+      load({
+        CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS: "not-a-number",
+        CYCLE_GATEWAY_BIFROST_TIMEOUT_MS: "0",
+      }).bifrost,
+    ).toBeUndefined();
   });
 
   test("parses https and loopback http URLs, strips trailing slashes, and applies defaults", () => {
@@ -396,6 +402,10 @@ describe("bifrost config", () => {
     for (const url of badUrls) {
       expect(() => load({ CYCLE_GATEWAY_BIFROST_URL: url })).toThrow(/CYCLE_GATEWAY_BIFROST_URL/);
     }
+    // Userinfo restriction is scoped to CYCLE_GATEWAY_BIFROST_URL, not existing OIDC/base URLs.
+    expect(() =>
+      load({ CYCLE_GATEWAY_BASE_URL: "https://user:pass@cycle.example/gateway" }),
+    ).not.toThrow();
   });
 
   test("validates TTL and timeout integer boundaries and never leaks API key in errors", () => {

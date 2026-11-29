@@ -32,7 +32,7 @@ export type ModelListResponse = {
 };
 
 export type ModelsCatalog = {
-  getModels(opts?: { refresh?: boolean; signal?: AbortSignal }): Promise<NormalizedModel[]>;
+  getModels(opts?: { refresh?: boolean }): Promise<NormalizedModel[]>;
 };
 
 export class CatalogUpstreamError extends Error {
@@ -170,11 +170,13 @@ function inferModelHints(bareId: string): ModelHints {
   const gptMatch = /^gpt-([56](?:\.\d+)?)(?:-(.+))?$/.exec(lower);
   if (gptMatch) {
     const ver = gptMatch[1];
-    const suffix = gptMatch[2] ? ` ${titleRest(gptMatch[2])}` : "";
+    const rest = gptMatch[2];
+    const suffix = rest ? ` ${titleRest(rest)}` : "";
+    const isChatVariant = rest !== undefined && /(?:^|-)chat(?:$|-)/.test(rest);
     return {
       name: `GPT-${ver}${suffix}`,
-      reasoning: true,
-      efforts: STANDARD_EFFORTS,
+      reasoning: !isChatVariant,
+      efforts: isChatVariant ? [] : STANDARD_EFFORTS,
       input: TEXT_AND_IMAGE,
     };
   }
@@ -194,8 +196,10 @@ function inferModelHints(bareId: string): ModelHints {
     return { reasoning: false, efforts: [], input: TEXT_AND_IMAGE };
   }
 
-  // Anthropic Claude family (e.g. claude-opus-5-5, claude-sonnet-4-5, claude-haiku-5-5)
-  const claudeMatch = /^claude-(opus|sonnet|haiku)-(\d+)(?:[-.](\d+))?(?:-(.+))?$/.exec(lower);
+  // Anthropic Claude family (e.g. claude-opus-5-5, claude-sonnet-4-5, claude-sonnet-4-20250514)
+  const claudeMatch = /^claude-(opus|sonnet|haiku)-(\d+)(?:[-.](\d{1,2})(?=$|-))?(?:-(.+))?$/.exec(
+    lower,
+  );
   if (claudeMatch) {
     const tier = claudeMatch[1] as string;
     const major = claudeMatch[2] as string;
@@ -204,7 +208,7 @@ function inferModelHints(bareId: string): ModelHints {
     const version = minor ? `${major}.${minor}` : major;
     // Ignore trailing date stamps like 20250514 in readable names
     const suffix = extra && !/^\d{8}$/.test(extra) ? ` ${titleRest(extra)}` : "";
-    const isLegacy = major === "3" && !minor;
+    const isLegacy = Number(major) <= 3 && !(major === "3" && tier === "sonnet" && minor === "7");
     return {
       name: `Claude ${capitalize(tier)} ${version}${suffix}`,
       reasoning: !isLegacy,
@@ -213,6 +217,11 @@ function inferModelHints(bareId: string): ModelHints {
     };
   }
   if (lower.startsWith("claude-")) {
+    const isClaude3 = /^claude-3(?:[-.]|$)/.test(lower);
+    const isClaude37Sonnet = /^claude-3[-.]7-sonnet(?:[-.]|$)/.test(lower);
+    if (isClaude3 && !isClaude37Sonnet) {
+      return { reasoning: false, efforts: [], input: TEXT_AND_IMAGE };
+    }
     return {
       reasoning: true,
       efforts: lower.includes("opus") ? OPUS_EFFORTS : STANDARD_EFFORTS,
@@ -341,12 +350,13 @@ export function createModelsCatalog(deps: {
   const now = deps.now ?? Date.now;
   const modelsUrl = `${config.url.replace(/\/+$/, "")}/v1/models`;
 
-  let cache: { entries: NormalizedModel[]; expiresAt: number } | null = null;
+  let cache: { entries: NormalizedModel[]; expiresAt: number; seq: number } | null = null;
   let inflight: Promise<NormalizedModel[]> | null = null;
+  let refreshInflight: Promise<NormalizedModel[]> | null = null;
+  let nextSeq = 0;
 
-  const fetchUpstream = async (callerSignal?: AbortSignal): Promise<NormalizedModel[]> => {
-    const timeoutSignal = AbortSignal.timeout(config.modelsTimeoutMs);
-    const signal = callerSignal ? AbortSignal.any([timeoutSignal, callerSignal]) : timeoutSignal;
+  const fetchUpstream = async (): Promise<NormalizedModel[]> => {
+    const signal = AbortSignal.timeout(config.modelsTimeoutMs);
     const headers: Record<string, string> = { accept: "application/json" };
     if (config.apiKey) headers.authorization = `Bearer ${config.apiKey}`;
 
@@ -397,6 +407,30 @@ export function createModelsCatalog(deps: {
     return normalizeBifrostModels(data);
   };
 
+  const runSingleFlight = async (slot: "normal" | "refresh"): Promise<NormalizedModel[]> => {
+    const seq = ++nextSeq;
+    const ttlMs = config.modelsTtlMs;
+    // Do not bind a shared single-flight fetch to one caller's abort signal, so a
+    // disconnecting client cannot cancel the fetch for other coalesced callers.
+    const pending = fetchUpstream().then((entries) => {
+      if (ttlMs > 0 && (cache === null || seq > cache.seq)) {
+        cache = { entries, expiresAt: now() + ttlMs, seq };
+      }
+      return entries;
+    });
+    if (slot === "refresh") {
+      refreshInflight = pending;
+    } else {
+      inflight = pending;
+    }
+    try {
+      return await pending;
+    } finally {
+      if (slot === "refresh" && refreshInflight === pending) refreshInflight = null;
+      if (slot === "normal" && inflight === pending) inflight = null;
+    }
+  };
+
   return {
     async getModels(opts = {}) {
       const refresh = opts.refresh === true;
@@ -406,30 +440,14 @@ export function createModelsCatalog(deps: {
         return cache.entries;
       }
 
-      if (refresh || ttlMs <= 0) {
-        const entries = await fetchUpstream(opts.signal);
-        if (ttlMs > 0) {
-          cache = { entries, expiresAt: now() + ttlMs };
-        }
-        return entries;
+      if (refresh) {
+        if (refreshInflight !== null) return refreshInflight;
+        return runSingleFlight("refresh");
       }
 
-      if (inflight !== null) {
-        return inflight;
-      }
-
-      // Do not bind a shared single-flight fetch to the first caller's abort signal, so one
-      // disconnecting client cannot cancel the fetch for other coalesced callers.
-      const pending = fetchUpstream().then((entries) => {
-        cache = { entries, expiresAt: now() + ttlMs };
-        return entries;
-      });
-      inflight = pending;
-      try {
-        return await pending;
-      } finally {
-        if (inflight === pending) inflight = null;
-      }
+      const active = refreshInflight ?? inflight;
+      if (active !== null) return active;
+      return runSingleFlight("normal");
     },
   };
 }

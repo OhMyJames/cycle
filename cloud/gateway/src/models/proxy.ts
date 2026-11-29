@@ -109,7 +109,17 @@ function parseUpstreamError(safeText: string): ParsedUpstreamError {
   return { message: trimmed.slice(0, 500) };
 }
 
+type UpstreamEndpointKind = "catalog" | "inference";
+
+function isUpstreamAuthError(typeLower: string, codeLower: string): boolean {
+  const combined = `${typeLower} ${codeLower}`;
+  return /(?:auth(?:entication)?|invalid_(?:api_)?key|invalid_token|expired_token|revoked_key|missing_api_key|unauthorized)/.test(
+    combined,
+  );
+}
+
 function mapUpstreamError(input: {
+  endpoint: UpstreamEndpointKind;
   status?: number | undefined;
   rawBodyText: string;
   network?: boolean | undefined;
@@ -154,14 +164,27 @@ function mapUpstreamError(input: {
     );
   }
 
-  // Upstream 401/403 means the gateway's own Bifrost key failed — never forward 401 to clients.
-  if (status === 401 || status === 403) {
+  // Upstream 401 (and auth-typed 403) means the gateway's own Bifrost key failed — never forward 401 to clients.
+  if (status === 401 || (status === 403 && isUpstreamAuthError(typeLower, codeLower))) {
     console.error("bifrost upstream auth failed");
     return errorResponse(
       502,
       "upstream_auth_error",
       "The upstream model gateway rejected the gateway credential.",
       { headers: baseHeaders },
+    );
+  }
+
+  // Non-auth 403s (e.g. Bifrost governance / model permission denials) return 403 forbidden without false credential alerts.
+  if (status === 403) {
+    return errorResponse(
+      403,
+      "forbidden",
+      parsed.message ?? "Upstream model gateway denied access to the requested resource.",
+      {
+        headers: baseHeaders,
+        ...(parsed.code ? { code: parsed.code } : {}),
+      },
     );
   }
 
@@ -176,15 +199,17 @@ function mapUpstreamError(input: {
     );
   }
 
-  const isModelNotFound =
-    typeLower.includes("model_not_found") || codeLower.includes("model_not_found");
-  if (status === 404 || isModelNotFound) {
-    return errorResponse(
-      404,
-      "model_not_found",
-      parsed.message ?? "Requested model was not found.",
-      { headers: baseHeaders },
-    );
+  if (input.endpoint === "inference") {
+    const isModelNotFound =
+      typeLower.includes("model_not_found") || codeLower.includes("model_not_found");
+    if (status === 404 || isModelNotFound) {
+      return errorResponse(
+        404,
+        "model_not_found",
+        parsed.message ?? "Requested model was not found.",
+        { headers: baseHeaders },
+      );
+    }
   }
 
   if (status === 400 || status === 422) {
@@ -258,9 +283,13 @@ async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Bo
   return { ok: true, text: Buffer.concat(chunks).toString("utf8") };
 }
 
+export type RequestTimeoutControl = {
+  timeout(request: Request, seconds: number): void;
+};
+
 export type ModelsProxy = {
   /** `path` has `basePath` already stripped. Returns null for non-model routes. */
-  handle(request: Request, path: string): Promise<Response | null>;
+  handle(request: Request, path: string, server?: RequestTimeoutControl): Promise<Response | null>;
 };
 
 export function createModelsProxy(deps: {
@@ -282,6 +311,7 @@ export function createModelsProxy(deps: {
   const handleModelsList = async (
     request: Request,
     clientToken: string | null,
+    server?: RequestTimeoutControl,
   ): Promise<Response> => {
     if (request.method !== "GET") {
       return errorResponse(405, "method_not_allowed", "Method not allowed; use GET.", {
@@ -296,15 +326,19 @@ export function createModelsProxy(deps: {
       );
     }
 
+    // Align server idle timeout with configured catalog upstream timeout (plus margin).
+    server?.timeout(request, Math.ceil(bifrost.modelsTimeoutMs / 1000) + 5);
+
     const refreshParam = new URL(request.url).searchParams.get("refresh");
     const refresh = refreshParam === "1" || refreshParam === "true";
 
     try {
-      const models = await catalog.getModels({ refresh, signal: request.signal });
+      const models = await catalog.getModels({ refresh });
       return jsonResponse(200, toModelListResponse(models));
     } catch (err) {
       if (err instanceof CatalogUpstreamError) {
         return mapUpstreamError({
+          endpoint: "catalog",
           status: err.status,
           rawBodyText: err.bodyText,
           network: err.network,
@@ -322,6 +356,7 @@ export function createModelsProxy(deps: {
     path: "/v1/responses" | "/v1/chat/completions",
     userId: string,
     clientToken: string | null,
+    server?: RequestTimeoutControl,
   ): Promise<Response> => {
     if (request.method !== "POST") {
       return errorResponse(405, "method_not_allowed", "Method not allowed; use POST.", {
@@ -349,6 +384,9 @@ export function createModelsProxy(deps: {
       return errorResponse(400, "invalid_request", "Request body must be a JSON object.");
     }
 
+    // Disable Bun's per-request idle timeout so long non-streaming waits and silent reasoning pauses are never cut.
+    server?.timeout(request, 0);
+
     const endpoint: InferenceEndpoint = path === "/v1/responses" ? "responses" : "chat_completions";
     const sanitized = sanitizeInferenceBody(parsed, endpoint);
 
@@ -375,6 +413,7 @@ export function createModelsProxy(deps: {
       });
     } catch {
       return mapUpstreamError({
+        endpoint: "inference",
         rawBodyText: "",
         network: true,
         secrets: [bifrost.apiKey, clientToken],
@@ -385,6 +424,7 @@ export function createModelsProxy(deps: {
     if (!upstream.ok) {
       const rawText = await upstream.text().catch(() => "");
       return mapUpstreamError({
+        endpoint: "inference",
         status: upstream.status,
         rawBodyText: rawText,
         traceId,
@@ -415,7 +455,7 @@ export function createModelsProxy(deps: {
   };
 
   return {
-    async handle(request, path) {
+    async handle(request, path, server) {
       if (path !== "/v1/models" && path !== "/v1/responses" && path !== "/v1/chat/completions") {
         return null;
       }
@@ -425,9 +465,9 @@ export function createModelsProxy(deps: {
       const clientToken = bearerOf(request);
 
       if (path === "/v1/models") {
-        return handleModelsList(request, clientToken);
+        return handleModelsList(request, clientToken, server);
       }
-      return handleInference(request, path, attempt.ctx.user.id, clientToken);
+      return handleInference(request, path, attempt.ctx.user.id, clientToken, server);
     },
   };
 }

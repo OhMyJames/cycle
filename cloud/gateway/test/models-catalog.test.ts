@@ -330,6 +330,81 @@ describe("normalizeBifrostModels", () => {
       },
     });
   });
+
+  test("handles dated Claude ids, legacy Claude 3 non-reasoning vs 3.7 Sonnet, and non-reasoning GPT-5 chat variants", () => {
+    const models = normalizeBifrostModels([
+      { id: "magpie-anthropic/claude-sonnet-4-20250514" },
+      { id: "magpie-anthropic/claude-sonnet-4-5-20250929" },
+      { id: "magpie-anthropic/claude-opus-4-1-20250805" },
+      { id: "magpie-anthropic/claude-3-5-sonnet-20241022" },
+      { id: "magpie-anthropic/claude-3-haiku-20240307" },
+      { id: "magpie-anthropic/claude-3-opus-20240229" },
+      { id: "magpie-anthropic/claude-sonnet-3-5" },
+      { id: "magpie-anthropic/claude-3-7-sonnet-20250219" },
+      { id: "magpie-anthropic/claude-3.7-sonnet" },
+      { id: "magpie-anthropic/claude-sonnet-3-7" },
+      { id: "sub2api/gpt-5-chat-latest" },
+      { id: "sub2api/gpt-5.1-chat" },
+    ]);
+    const byId = new Map(models.map((m) => [m.id, m]));
+
+    expect(byId.get("magpie-anthropic/claude-sonnet-4-20250514")).toMatchObject({
+      name: "Claude Sonnet 4",
+      cycle: { reasoning: true, efforts: ["low", "medium", "high"], input: ["text", "image"] },
+    });
+    expect(byId.get("magpie-anthropic/claude-sonnet-4-5-20250929")).toMatchObject({
+      name: "Claude Sonnet 4.5",
+      cycle: { reasoning: true, efforts: ["low", "medium", "high"], input: ["text", "image"] },
+    });
+    expect(byId.get("magpie-anthropic/claude-opus-4-1-20250805")).toMatchObject({
+      name: "Claude Opus 4.1",
+      cycle: {
+        reasoning: true,
+        efforts: ["low", "medium", "high", "max"],
+        input: ["text", "image"],
+      },
+    });
+
+    for (const legacyId of [
+      "magpie-anthropic/claude-3-5-sonnet-20241022",
+      "magpie-anthropic/claude-3-haiku-20240307",
+      "magpie-anthropic/claude-3-opus-20240229",
+      "magpie-anthropic/claude-sonnet-3-5",
+    ]) {
+      expect(byId.get(legacyId)?.cycle).toMatchObject({
+        reasoning: false,
+        efforts: [],
+        input: ["text", "image"],
+      });
+    }
+
+    for (const thinkingId of [
+      "magpie-anthropic/claude-3-7-sonnet-20250219",
+      "magpie-anthropic/claude-3.7-sonnet",
+      "magpie-anthropic/claude-sonnet-3-7",
+    ]) {
+      expect(byId.get(thinkingId)?.cycle).toMatchObject({
+        reasoning: true,
+        efforts: ["low", "medium", "high"],
+        input: ["text", "image"],
+      });
+    }
+
+    expect(byId.get("sub2api/gpt-5-chat-latest")).toMatchObject({
+      name: "GPT-5 Chat Latest",
+      cycle: {
+        vendor: "openai",
+        api: "openai-responses",
+        reasoning: false,
+        efforts: [],
+        input: ["text", "image"],
+      },
+    });
+    expect(byId.get("sub2api/gpt-5.1-chat")).toMatchObject({
+      name: "GPT-5.1 Chat",
+      cycle: { reasoning: false, efforts: [], input: ["text", "image"] },
+    });
+  });
 });
 
 describe("createModelsCatalog caching and single-flight", () => {
@@ -472,6 +547,44 @@ describe("createModelsCatalog caching and single-flight", () => {
     // Existing valid cache remains intact after failed refresh
     const stillCached = await catalog.getModels();
     expect(stillCached[0]?.id).toBe("magpie/gpt-6.2-sol");
+  });
+
+  test("coalesces concurrent refreshes and prevents older in-flight fetch from overwriting newer refresh", async () => {
+    let calls = 0;
+    const resolvers: Array<(res: Response) => void> = [];
+    const catalog = createModelsCatalog({
+      config: bifrostConfig({ modelsTtlMs: 60_000 }),
+      fetch: () => {
+        calls++;
+        return new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+    });
+
+    // 1. Start an older normal cold-cache fetch
+    const coldFetch = catalog.getModels();
+    expect(calls).toBe(1);
+
+    // 2. While it is in-flight, two concurrent refreshes arrive -> coalesced into one second fetch
+    const ref1 = catalog.getModels({ refresh: true });
+    const ref2 = catalog.getModels({ refresh: true });
+    expect(calls).toBe(2);
+
+    // 3. Newer refresh completes FIRST
+    resolvers[1]?.(Response.json({ data: [{ id: "magpie/gpt-6.2-sol", owned_by: "codex" }] }));
+    const [r1, r2] = await Promise.all([ref1, ref2]);
+    expect(r1[0]?.id).toBe("magpie/gpt-6.2-sol");
+    expect(r2[0]?.id).toBe("magpie/gpt-6.2-sol");
+
+    // 4. Older cold fetch completes AFTER -> must NOT overwrite the newer cached entry
+    resolvers[0]?.(Response.json({ data: [{ id: "magpie/gpt-6.1-sol", owned_by: "codex" }] }));
+    const coldResult = await coldFetch;
+    expect(coldResult[0]?.id).toBe("magpie/gpt-6.1-sol");
+
+    const cached = await catalog.getModels();
+    expect(cached[0]?.id).toBe("magpie/gpt-6.2-sol");
+    expect(calls).toBe(2);
   });
 
   test("disables caching when modelsTtlMs is 0", async () => {

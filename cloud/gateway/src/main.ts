@@ -7,12 +7,13 @@ import { SqliteGatewayStore } from "./store/sqlite.ts";
 const config = loadConfig(process.env);
 const key = loadOrCreateSigningKey(config.dataDir);
 const store = new SqliteGatewayStore(join(config.dataDir, "gateway.db"));
+const handler = createGatewayHandler({ config, store, key });
 const server = Bun.serve({
   hostname: config.host,
   port: config.port,
-  // Streaming inference responses can pause while a reasoning model thinks; avoid Bun's 10s default cut.
-  idleTimeout: 255,
-  fetch: createGatewayHandler({ config, store, key }),
+  fetch(request, srv) {
+    return handler(request, srv);
+  },
 });
 console.log(`cycle gateway listening on ${server.hostname}:${server.port} (${config.baseUrl})`);
 
