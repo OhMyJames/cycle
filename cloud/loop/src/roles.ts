@@ -30,6 +30,16 @@ const HeaderSchema = z
     ]),
     /** `readonly`: the loop refuses any write (permission mode, command policy, worktree snapshot). */
     access: z.enum(["readonly", "write"]),
+    /**
+     * Session plugins the role's sessions load, by name (packages/clawdot-plugins/session-plugins, docs/protocol.md §6
+     * "会话插件"): skills beside the project's, for this role only. A daemon without one refuses the session.
+     */
+    plugins: z
+      .array(z.string().regex(/^[a-z][a-z0-9-]{0,63}$/))
+      .min(1)
+      .max(8)
+      .refine((names) => new Set(names).size === names.length, "a plugin is named twice")
+      .optional(),
     agent: z
       .object({
         /** An agent id of the daemon (`claude`, `codex`, `agy`). */
@@ -149,16 +159,17 @@ export type AgentOverrides = {
 };
 
 /**
- * The agent, model and effort a role's session is made with. A loop.json field of the role's group wins over the
- * profile. When loop.json names another agent than the profile's, the profile's model and effort are not used with
- * it (they name that agent's models): only loop.json's are.
+ * The agent, model and effort a role's session is made with, and the session plugins it loads. A loop.json field of
+ * the role's group wins over the profile. When loop.json names another agent than the profile's, the profile's model
+ * and effort are not used with it (they name that agent's models): only loop.json's are. The plugins are the role's
+ * whatever the agent: each agent loads them its own way.
  */
 export const sessionAgent = (
   config: { roles: Roles } & AgentOverrides,
   role: SessionRole,
-): { agent: string; model?: string; effort?: string } => {
+): { agent: string; model?: string; effort?: string; plugins?: string[] } => {
   const { group } = ROLES[role];
-  const own = config.roles[role].agent;
+  const { agent: own, plugins } = config.roles[role];
   const agent = config[`${group}Agent`] ?? own.harness;
   const keep = agent === own.harness;
   const model = config[`${group}Model`] ?? (keep ? own.model : undefined);
@@ -167,5 +178,6 @@ export const sessionAgent = (
     agent,
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
+    ...(plugins !== undefined ? { plugins } : {}),
   };
 };

@@ -143,6 +143,7 @@ export const createAgyDefinition = (
     configSchema: AGY_CONFIG_SCHEMA,
     promptCapabilities: AGY_PROMPT_CAPABILITIES,
     steer: true,
+    sessionPlugins: true,
     // Its adapter and agy start and initialise whatever the session is: they can be up before there is one (CYC-294).
     // Sessions with environment variables skip standby in Daemon.#startAgent so they launch with their own sessionEnvDir.
     standby: true,

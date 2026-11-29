@@ -272,6 +272,8 @@ export class FakeSessions implements Sessions {
   created: string[] = [];
   titles: { id: string; role: SessionRole; title: string }[] = [];
   inputs: { role: SessionRole; model: string | undefined; effort: string | undefined }[] = [];
+  /** The session plugins each session was made with. */
+  plugins: { role: SessionRole; plugins: string[] | undefined }[] = [];
   /** Where each session was asked to run: `cwd`, and the `worktree` the daemon was asked to make or find. */
   places: {
     role: SessionRole;
@@ -318,8 +320,10 @@ export class FakeSessions implements Sessions {
     model?: string;
     effort?: string;
     worktree?: { base: string; name: string };
+    plugins?: string[];
   }) {
     this.inputs.push({ role: input.role, model: input.model, effort: input.effort });
+    this.plugins.push({ role: input.role, plugins: input.plugins });
     this.places.push({ role: input.role, cwd: input.cwd, worktree: input.worktree });
     const err = this.script.createError[input.role];
     if (Array.isArray(err)) {

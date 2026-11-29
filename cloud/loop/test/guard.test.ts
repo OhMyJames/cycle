@@ -33,11 +33,12 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-test("floorHits matches supervisor, guard, role profiles, REVIEW.md and .github paths only", () => {
+test("floorHits matches supervisor, guard, role profiles, their session plugins, REVIEW.md and .github paths only", () => {
   expect(FLOOR).toEqual([
     "cloud/loop/src/supervisor/",
     "cloud/loop/src/guard/",
     "cloud/loop/roles/",
+    "packages/clawdot-plugins/session-plugins/",
     "REVIEW.md",
     ".github/",
   ]);
@@ -52,6 +53,8 @@ test("floorHits matches supervisor, guard, role profiles, REVIEW.md and .github 
       "docs/REVIEW.md",
       "cloud/loop/roles/reviewer.md",
       "cloud/loop/src/roles.ts",
+      "packages/clawdot-plugins/session-plugins/plugins/cycle-shape/skills/shape/SKILL.md",
+      "packages/clawdot-plugins/plugins/clawdot-itsaplan/skills/itsaplan/SKILL.md",
     ]),
   ).toEqual([
     "REVIEW.md",
@@ -59,6 +62,7 @@ test("floorHits matches supervisor, guard, role profiles, REVIEW.md and .github 
     "cloud/loop/src/guard/floor.ts",
     "cloud/loop/src/supervisor/main.ts",
     "cloud/loop/roles/reviewer.md",
+    "packages/clawdot-plugins/session-plugins/plugins/cycle-shape/skills/shape/SKILL.md",
   ]);
   expect(floorHits(["packages/client/src/a.ts", "cloud/loop/src/engine/engine.ts"])).toEqual([]);
 });

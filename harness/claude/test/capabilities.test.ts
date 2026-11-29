@@ -282,6 +282,43 @@ test("a resume carries the setup again: the adapter that resumes has not seen th
   expect(options?.additionalDirectories).toEqual(["/data/more"]);
 });
 
+test("a session plugin loads into its session only, again on resume, with no MCP servers of its own", async () => {
+  const fake = fakeQuery(() => textTurn(ID, "m", "ok"));
+  const plugins = {
+    _meta: {
+      "cycle/plugins": [
+        { name: "cycle-shape", dir: "/shipped/cycle-shape", marketplace: "cycle-session" },
+      ],
+    },
+  };
+  await connect(fake.run, async ({ agent, idle }) => {
+    await agent.request(methods.agent.session.resume, {
+      sessionId: ID,
+      cwd: "/work",
+      ...plugins,
+    } as never);
+    await prompt(agent, idle, [{ type: "text", text: "one" }]);
+  });
+  expect(fake.calls[0]?.options.plugins).toEqual([
+    { type: "local", path: "/shipped/cycle-shape", skipMcpDiscovery: true },
+  ]);
+  // Not the `skills` list: that would hide the project's and the person's skills.
+  expect(fake.calls[0]?.options).not.toHaveProperty("skills");
+  const none = fakeQuery(() => textTurn(ID, "m", "ok"));
+  await connect(none.run, async ({ agent, idle }) => {
+    await newSession(agent);
+    await prompt(agent, idle, [{ type: "text", text: "one" }]);
+  });
+  expect(none.calls[0]?.options).not.toHaveProperty("plugins");
+  const bad = fakeQuery(() => textTurn(ID, "m", "ok"));
+  await connect(bad.run, async ({ agent }) => {
+    for (const given of [[{ name: "x" }], [{ name: "x", dir: "rel", marketplace: "m" }]])
+      await expect(newSession(agent, { _meta: { "cycle/plugins": given } })).rejects.toMatchObject({
+        code: -32602,
+      });
+  });
+});
+
 test("what cannot be honoured is refused when the session is made, not ignored", async () => {
   const fake = fakeQuery(() => textTurn(ID, "m", "ok"));
   await connect(fake.run, async ({ agent }) => {

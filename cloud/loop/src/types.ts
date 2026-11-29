@@ -354,6 +354,8 @@ export interface Sessions {
     /** Run key (`CYC-517`) or plan id (`plan-...`) for `_meta["cycle/origin"]` (CYC-534). */
     run?: string;
     worktree?: { base: string; name: string };
+    /** Session plugins it loads, by name (the role's profile, `_meta["cycle/plugins"]`). */
+    plugins?: string[];
   }): Promise<{ sessionId: string; cwd: string; branch: string | null }>;
   /**
    * One turn: send `prompt`, answer what the agent asks by the role's policy, return when it ends. `readRoots` are the

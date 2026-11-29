@@ -50,6 +50,7 @@ Basis: 2026-11-28 与用户的架构讨论(本会话)：用户提出多台机器
 - `produces`:结论格式的 id,由 Loop 代码解析。目前只有 `review-verdict`。
 - `access`:`readonly` 或 `write`。
 - `agent`:`harness`(daemon 的 agent id),可选 `model`、`effort`。
+- `plugins`(可选，后加):这个角色的会话加载的会话插件名字，见 [会话插件](2026-11-28-loop-skills-are-session-plugins.md)。
 
 `cloud/loop/roles/` 不经 biome 格式化(`biome.json` 排除，同 plugin 里的 skills)。2026-11-28 实测 `biome check --write` 不把头部识别为 front matter:会在开头的 `---` 后加空行，并把缩进的 YAML 子项压平，嵌套字段因此失效。用户选择排除这个目录，而不是让格式迁就 biome。
 
@@ -103,7 +104,7 @@ Basis: 2026-11-28 与用户的架构讨论(本会话)：用户提出多台机器
 
 - 部署方在 Loop 配置目录放同名 Profile 覆盖默认角色。这次没做，原因有两个：一是它是一个同一 OS 用户可写、又能控制评审指令的位置，属于安全边界的改动，应单独决定；二是默认路径在 `~/.cycle` 下，测试隔离要另外设计。
 - 每次开 session 时记录 Profile 内容的哈希，让结论能对应到当时的定义。
-- Profile 中的 `skills`、`mcpServers`、`env`、`requires`、`limits`、`readRoots`、`overrides.<harness>`,以及把 `harness`/`model`/`effort` 改成按优先顺序排列的候选列表。都等到对应能力接上时，再连同代码一起加进 schema。
+- Profile 中的 `mcpServers`、`env`、`requires`、`limits`、`readRoots`、`overrides.<harness>`,以及把 `harness`/`model`/`effort` 改成按优先顺序排列的候选列表。都等到对应能力接上时，再连同代码一起加进 schema。
 
 ## 证据:Codex 0.171.0 不能让主线程以自定义 agent 运行
 
@@ -135,6 +136,8 @@ Basis: 2026-11-28 与用户的架构讨论(本会话)：用户提出多台机器
 - 多 Executor、调度、环境分工、其余角色迁移都未实现、未验证。
 
 ## Related
+
+- [2026-11-28-loop-skills-are-session-plugins](2026-11-28-loop-skills-are-session-plugins.md):Profile 的 `plugins` 字段，角色用的 skill 只加载进那个会话。
 
 - [2026-11-28-loop-runs-one-role-graph-per-requirement](2026-11-28-loop-runs-one-role-graph-per-requirement.md):本笔记给出它所说的"角色映射到 Agent"那一层，并依赖它的"等待时释放 worker"来做按角色调度。
 - [2026-11-28-loop-on-a-host-takes-webhooks-and-merges-any-pr](2026-11-28-loop-on-a-host-takes-webhooks-and-merges-any-pr.md):Loop 在独立主机上，同机 daemon 是第一个 Executor。

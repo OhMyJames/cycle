@@ -6,6 +6,8 @@ export const FLOOR = [
   "cloud/loop/src/guard/",
   // Role Profiles: a reviewer that can rewrite its own instructions could pass its own changes.
   "cloud/loop/roles/",
+  // The skills those roles load: the rules shape QA and research QA judge by.
+  "packages/clawdot-plugins/session-plugins/",
   "REVIEW.md",
   ".github/",
 ] as const;

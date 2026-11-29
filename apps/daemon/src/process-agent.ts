@@ -16,6 +16,8 @@ export type ProcessAgentOptions = {
   promptCapabilities?: PromptCapabilities;
   /** See `AgentDefinition`. */
   steer?: boolean;
+  /** It loads session plugins (`AgentDefinition.sessionPlugins`). */
+  sessionPlugins?: boolean;
   command: string[];
   /**
    * The child's whole environment, or a function evaluated on every `launch()` so hot-reloaded runtime settings
@@ -71,6 +73,7 @@ export const processAgent = (options: ProcessAgentOptions): AgentDefinition => (
     ? { promptCapabilities: options.promptCapabilities }
     : {}),
   ...(options.steer === true ? { steer: true } : {}),
+  ...(options.sessionPlugins === true ? { sessionPlugins: true } : {}),
   ...(options.providerModels !== undefined ? { providerModels: options.providerModels } : {}),
   ...(options.available !== undefined ? { available: options.available } : {}),
   ...(options.maxAhead !== undefined ? { maxAhead: options.maxAhead } : {}),

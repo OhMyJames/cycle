@@ -3,7 +3,7 @@ import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { CYCLE_PROTOCOL_VERSION, type DaemonUpdateState } from "@cycle/protocol";
 import { captureConfigMtime } from "./agent-setup.ts";
-import { builtinPlugins } from "./builtin-plugins.ts";
+import { builtinPlugins, sessionPlugins } from "./builtin-plugins.ts";
 import { type Config, ConfigSchema, loadConfig, type Paths, secureConfigFile } from "./config.ts";
 import { Daemon, defaultTerminals } from "./daemon.ts";
 import { agentsFor, HARNESSES } from "./harnesses.ts";
@@ -90,6 +90,7 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
     };
   };
   const builtin = builtinPlugins();
+  const session = sessionPlugins();
   const agentIdleMs = minutes(config.idle.agentMinutes);
   const attachedAgentIdleMs = minutes(config.idle.attachedAgentMinutes);
   // Set once the daemon starts to stop: a client that connects after that is let go at once, and reconnects to the
@@ -108,6 +109,7 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
       version: VERSION,
       log,
       ...(builtin !== undefined ? { builtinPlugins: builtin } : {}),
+      ...(session !== undefined ? { sessionPlugins: session } : {}),
       terminals: defaultTerminals(process.env, config.terminal),
       configFile: {
         path: paths.config,

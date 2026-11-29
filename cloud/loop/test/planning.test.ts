@@ -811,8 +811,9 @@ test("the shape QA brief has the original, the comments and the result, and asks
     "Part 2: Bug — B 功能",
     "拆成两张。",
     "RULES TEXT",
-    "「待确认」",
-    "合并后由人验收（不进 Loop）",
+    // The rules are the shape skill's (cycle-shape), which the session loads.
+    "Use the shape skill",
+    "cannot fail",
     "What I checked",
     "<verdict>",
   ])

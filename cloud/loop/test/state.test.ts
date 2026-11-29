@@ -396,8 +396,8 @@ test("the research brief is read-only, names its bounds and limits, and the bloc
   expect(brief).toContain("- /repo\n- /data/runs");
   expect(brief).toContain("1. a?\n2. b?");
   expect(brief).toContain("## 要回答的问题\n1. a?");
-  expect(brief).toContain("「未验证」");
-  expect(brief).toContain("never as `NAME=value`");
+  // The rules the report keeps are the research skill's (cycle-research), which the session loads.
+  expect(brief).toContain("Use the research skill");
   expect(brief).toContain("「背景与证据」, 「范围」, 「非目标」, 「涉及面」 and 「验收标准」");
   expect(brief).toContain(
     "「现象」, 「复现步骤」, 「预期与实际」, 「环境与版本」, 「严重度」 and 「验收标准」",
@@ -443,8 +443,8 @@ test("the research QA brief carries the report and drafts, the four checks, and 
   expect(brief).toContain("能删一半。");
   expect(brief).toContain("## 问题 1\n答。");
   expect(brief).toContain("Follow-up 1: Feature — Delete stale worktrees");
-  expect(brief).toContain("「未验证」");
-  expect(brief).toContain("「方法与范围」");
+  // The checks are the research skill's rules, which the session loads; the brief says to use it and verify.
+  expect(brief).toContain("Use the research skill");
   expect(brief).toContain("at least three pieces of evidence");
   expect(brief).toContain('"What I checked"');
   expect(brief).toContain("<verdict>");

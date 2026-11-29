@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readdirSync } from "node:fs";
 import { readOnlyMode } from "../src/ports/sessions.ts";
 import { checkRole, loadRoles, parseRoleProfile, ROLES, sessionAgent } from "../src/roles.ts";
 import type { SessionRole } from "../src/types.ts";
@@ -123,11 +124,56 @@ test("agents resolve as before Role Profiles: loop.json's dev, qa and review fie
     { reviewAgent: "codex", devModel: "opus", devEffort: "low" },
   ];
   for (const over of cases)
-    for (const role of ALL)
-      expect({ role, ...sessionAgent(config(over), role) }).toEqual({
-        role,
-        ...before(over, role),
-      });
+    for (const role of ALL) {
+      // The session plugins are new with Role Profiles; the agent, model and effort are as before.
+      const { plugins: _plugins, ...agent } = sessionAgent(config(over), role);
+      expect({ role, ...agent }).toEqual({ role, ...before(over, role) });
+    }
+});
+
+test("a role's session plugins go to its sessions whatever the agent, and only the four roles that use a skill have any", () => {
+  const roles = loadRoles();
+  expect(
+    Object.fromEntries(
+      ALL.flatMap((role) => (roles[role].plugins ? [[role, roles[role].plugins]] : [])),
+    ),
+  ).toEqual({
+    research: ["cycle-research"],
+    research_qa: ["cycle-research"],
+    shape: ["cycle-shape"],
+    shape_qa: ["cycle-shape"],
+  });
+  for (const over of [{}, { devAgent: "codex" }, { qaAgent: "agy" }])
+    expect(sessionAgent(config(over), "shape_qa").plugins).toEqual(["cycle-shape"]);
+  expect(sessionAgent(config({}), "dev")).not.toHaveProperty("plugins");
+});
+
+test("each session plugin a profile names ships with Cycle, and its body tells the role to use its skill", () => {
+  const roles = loadRoles();
+  // Read as files: the loop does not import the package (cloud/ and packages/ meet only at L1).
+  const shipped = new URL(
+    "../../../packages/clawdot-plugins/session-plugins/plugins/",
+    import.meta.url,
+  );
+  for (const role of ALL)
+    for (const name of roles[role].plugins ?? []) {
+      const skills = readdirSync(new URL(`${name}/skills/`, shipped));
+      expect(skills.length).toBeGreaterThan(0);
+      for (const skill of skills)
+        expect(roles[role].instructions).toContain(`Use the ${skill} skill`);
+    }
+});
+
+test("a profile's plugins are names, each once", () => {
+  const withPlugins = (list: string) =>
+    parseRoleProfile(
+      profile(REVIEWER.replace("access: readonly", `access: readonly\nplugins: ${list}`)),
+      "r.md",
+    );
+  expect(withPlugins("[cycle-shape]").plugins).toEqual(["cycle-shape"]);
+  expect(() => withPlugins("[../x]")).toThrow(/plugins/);
+  expect(() => withPlugins("[a, a]")).toThrow(/twice/);
+  expect(() => withPlugins("[]")).toThrow(/plugins/);
 });
 
 test("a profile's model and effort go with its own agent only", () => {

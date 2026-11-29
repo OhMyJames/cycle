@@ -24,6 +24,7 @@ import {
 import { PLAN_USAGE_UPDATE, PlanUsageReader } from "./plan-usage.ts";
 import { AgyPlugins } from "./plugins.ts";
 import { type AdapterConfig, AgyProcess, AgyRpcError, type AgyTransport } from "./server.ts";
+import { withSessionPlugins } from "./session-plugins.ts";
 import { DEFAULT_AGY_MODE, toV2ConfigOptions } from "./settings.ts";
 import {
   StepsPlans,
@@ -938,7 +939,13 @@ export function createAdapter(config: AdapterConfig) {
         },
       };
     })
-    .onRequest(methods.agent.session.new, async ({ params, client }) => {
+    .onRequest(methods.agent.session.new, async ({ params: asked, client }) => {
+      let params: typeof asked;
+      try {
+        params = withSessionPlugins(asked, config.env.HOME ?? tmpdir());
+      } catch (error) {
+        throw new RequestError(-32602, error instanceof Error ? error.message : String(error));
+      }
       const meta = systemPromptMeta(params.systemPrompt);
       // Read beside starting agy: neither waits for the other.
       const pluginServers = withPluginServers(translateMcpServers(params.mcpServers));
@@ -990,7 +997,13 @@ export function createAdapter(config: AdapterConfig) {
           : {}),
       } as never;
     })
-    .onRequest(methods.agent.session.resume, async ({ params, client }) => {
+    .onRequest(methods.agent.session.resume, async ({ params: asked, client }) => {
+      let params: typeof asked;
+      try {
+        params = withSessionPlugins(asked, config.env.HOME ?? tmpdir());
+      } catch (error) {
+        throw new RequestError(-32602, error instanceof Error ? error.message : String(error));
+      }
       const meta = systemPromptMeta(params.systemPrompt);
       const pluginServers = withPluginServers(translateMcpServers(params.mcpServers));
       const hadTurn =

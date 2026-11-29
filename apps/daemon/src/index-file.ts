@@ -26,6 +26,11 @@ export const SessionEntrySchema = z.object({
    * in the 0600 index, and not in the log. Checked when it was taken; read back as it was written.
    */
   environment: z.unknown().optional(),
+  /**
+   * The session plugins it loads, by name (docs/protocol.md §6 "会话插件"): found among the shipped ones each time its
+   * agent starts, so an update of Cycle brings their newer text.
+   */
+  plugins: z.array(z.string()).optional(),
   /** Who started the session (docs/protocol.md §6, CYC-534). Absent for human sessions. */
   origin: SessionOriginSchema.optional(),
   /**
