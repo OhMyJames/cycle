@@ -219,3 +219,16 @@ test("registering de-duplicates roles and capabilities", async () => {
   expect(d?.roles).toEqual(["qa"]);
   expect(d?.capabilities).toEqual(["claude"]);
 });
+
+test("a claimed node that waits is released, signalled, and leased again", async () => {
+  const { store, db, s, hub } = await open();
+  gRow(db, "R", "a", "pending");
+  s.enqueue(node("R", "a"));
+  hub.tick();
+  store.leases().claimGraph(store.leases().forNode("R", "a")?.id ?? 0);
+  expect(s.wait("R", "a", "d1", "ci:1", null)).toBe(true);
+  expect(gStatus(db, "a")).toBe("pending");
+  s.signal("R", "ci:1", "a");
+  expect(s.get("R", "a")?.state).toBe("ready");
+  expect(hub.tick().dispatched.length).toBe(1);
+});

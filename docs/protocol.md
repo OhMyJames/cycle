@@ -1412,3 +1412,9 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 - **回滚**:`mode` 改回 `"workitem"` 后,Loop 启动时 `handBackToLegacy` 结束所有活动租约、丢弃未完成节点的槽位,并把调度器自己启动的 graph 节点(`scheduled_by` 非空且为 `running`)重置为 pending,交回原 worker 路径;旧 worker 正在跑的 `running` 行不动,避免双跑。
 - **归属与围栏(fix-5)**:`graph_nodes.scheduled_by` 记录占有该节点的租约(执行器通过 `LeaseOps.claimGraph` 把 pending 置为 running 时写入;`saveGraph` 重写时保留)。旧路径启动或结束的节点 `scheduled_by` 为空,会围栏租约;租约自己占有的节点不围栏。旧路径已结束的节点上,迟到的 `complete`/`wait` 只结束租约并让槽位跟随 graph 的终态,不覆盖旧结果。`cancel` 把 graph 节点写成 `blocked`(不是 `skipped`,后者会满足依赖、让下游变 ready)。`backfillFromGraph(agents)` 的 ready 槽位能力取自该角色配置的 agent,没有配置则不建槽位;`blocked` 的 run 不回填也不派发,`ready_at` 取 run 的开始时间。早到信号只有晚于本次租约开始才算;`wakeAt` 规范成 ISO 时间,非法值拒绝。启动恢复和 daemon 主动移除不计 attempt。
 - **分期边界**:本期(CYC-575)交付持久化的角色槽位、租约、daemon 注册/心跳/恢复、外部信号与兼容回滚底座;将 `Engine` / `flows` 接入节点槽位调度与 daemon 执行闭环归入后续 Phase 2 工单(CYC-583)。`mode = "node"` 目前只做启动恢复,启动时会打警告;CYC-575 关闭时,验收 1 和 4 只对调度器与 hub 接口成立,真实 Engine 与 CI 路径由 CYC-583 跟踪。
+
+### Scope notes (CYC-575 close-out)
+
+- Restart recovery (`recover(false)`) deliberately does not count an attempt: a planned restart is not an agent failure, so repeated restarts never exhaust `maxAttempts`. This departs from the Spec on purpose; crashes (`agentExited`, lost daemon) still count.
+- A slot enqueued without a capability takes the first capability of the daemon that fits its role. Callers should pass one; backfilled slots always get the configured agent.
+- Narrowed scope: criteria 1 and 4 are proven against the scheduler and hub API. The real Engine/flows and CI paths do not yet run through the scheduler (CYC-583). In node mode the Loop only recovers at startup.

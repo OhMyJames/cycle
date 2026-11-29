@@ -214,6 +214,12 @@ export class NodeScheduler {
     }
     return this.#finish(runKey, nodeId, owner, "released", (lease) => {
       const at = this.#now().toISOString();
+      // A graph row the lease's own executor claimed goes back to pending, or the re-lease would be refused as taken.
+      this.#db
+        .query(
+          "UPDATE graph_nodes SET status = 'pending', scheduled_by = NULL, updated_at = ? WHERE run_key = ? AND node_id = ? AND status = 'running' AND scheduled_by = ?",
+        )
+        .run(at, runKey, nodeId, lease.id);
       // Prune stale pending signals and acks before checking for an early arrival.
       const cutoff = new Date(this.#now().getTime() - SIGNAL_TTL_MS).toISOString();
       this.#db.query("DELETE FROM node_pending_signals WHERE at < ?").run(cutoff);
