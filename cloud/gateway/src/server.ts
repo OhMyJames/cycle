@@ -2,6 +2,7 @@ import { createAdminMcp } from "./admin-mcp.ts";
 import { createAuthenticator } from "./auth.ts";
 import type { GatewayConfig } from "./config.ts";
 import type { SigningKey } from "./keys.ts";
+import { createModelsProxy } from "./models/proxy.ts";
 import { type BrokerFetch, createOidcBroker } from "./oidc-broker.ts";
 import type { GatewayStore } from "./store/types.ts";
 import { createTokensApi } from "./tokens.ts";
@@ -41,6 +42,12 @@ export function createGatewayHandler(deps: {
   });
   const broker = createOidcBroker(deps);
   const tokens = createTokensApi({ store, auth });
+  const models = createModelsProxy({
+    auth,
+    ...(config.bifrost ? { bifrost: config.bifrost } : {}),
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+    ...(deps.now ? { now: deps.now } : {}),
+  });
   const mcp = createAdminMcp({ store, auth });
   const { basePath } = config;
 
@@ -62,6 +69,7 @@ export function createGatewayHandler(deps: {
       const res =
         (await broker.handle(request, path)) ??
         (await tokens.handle(request, path)) ??
+        (await models.handle(request, path)) ??
         (await mcp.handle(request, path)) ??
         notFound();
       return withHeaders(res);
