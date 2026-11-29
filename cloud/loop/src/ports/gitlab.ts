@@ -38,7 +38,13 @@ export const parseGitlabUrl = (url: string): GitlabRepo | null => {
   } catch {
     return null;
   }
-  const projectPath = clean(decodeURIComponent(u.pathname));
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(u.pathname);
+  } catch {
+    return null;
+  }
+  const projectPath = clean(decoded);
   if (projectPath === null || u.hostname === "") return null;
   if (u.protocol === "https:" || u.protocol === "http:")
     return { baseUrl: `${u.protocol}//${u.host}`, projectPath };
@@ -85,9 +91,11 @@ const jobStatus = (job: Job): CiCheckStatus => {
       return "passed";
     case "failed":
       return job.allow_failure === true ? "passed" : "failed";
+    case "skipped":
+      // Skipped by rules: not a failure, and nothing to retry.
+      return "passed";
     case "canceled":
     case "canceling":
-    case "skipped":
       return "failed";
     default:
       return "pending";
@@ -334,12 +342,21 @@ export const gitlabForge = (deps: {
       if (headSha !== undefined && headSha !== "" && head !== headSha)
         return finish(pending("STALE_HEAD"));
       const pipeline = mr.head_pipeline;
-      if (
-        pipeline == null ||
-        (head !== null &&
-          ![pipeline.sha, pipeline.source_sha].some((x) => x === undefined || x === head))
-      )
-        return finish(pending("MISSING"));
+      if (pipeline == null) return finish(pending("MISSING"));
+      if (head !== null) {
+        let { sha, source_sha } = pipeline;
+        if (sha === undefined && source_sha === undefined) {
+          const full = await json<{ sha?: string; source_sha?: string }>(
+            at,
+            "GET",
+            `/pipelines/${pipeline.id}`,
+          );
+          if (!full.ok) return full;
+          ({ sha, source_sha } = full.value);
+        }
+        // Only a pipeline that names the head (directly or as its merged-results source) counts.
+        if (sha !== head && source_sha !== head) return finish(pending("STALE_PIPELINE"));
+      }
       const jobs = await pages<Job>(at, `/pipelines/${pipeline.id}/jobs`);
       if (!jobs.ok) return jobs;
       const checks: CiCheckItem[] = [];
@@ -415,6 +432,7 @@ export const gitlabForge = (deps: {
     autoMerge: (at, pr, on) =>
       withMr(at, pr, async (mr) => {
         if (!on) {
+          if (mr.merge_when_pipeline_succeeds !== true) return { ok: true } as const;
           const r = await call(
             at,
             "POST",

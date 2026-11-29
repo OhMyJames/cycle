@@ -278,10 +278,13 @@ test("autoMerge squash and ff, off, and structured failures", async () => {
   expect(JSON.stringify(rejected)).toContain("405");
   expect(JSON.stringify(rejected)).not.toContain(TOKEN);
   s = setup({
-    [`GET ${P}/merge_requests/7`]: () => J(mr()),
+    [`GET ${P}/merge_requests/7`]: () => J(mr({ merge_when_pipeline_succeeds: true })),
     [`POST ${P}/merge_requests/7/cancel_merge_when_pipeline_succeeds`]: () => J(mr()),
   });
   expect(await s.forge.autoMerge(at, "7", false)).toEqual({ ok: true });
+  s = setup({ [`GET ${P}/merge_requests/7`]: () => J(mr()) });
+  expect(await s.forge.autoMerge(at, "7", false)).toEqual({ ok: true });
+  expect(reqs.some((r) => r.method === "POST")).toBe(false);
 });
 
 test("autoMergeOn and mergeAt", async () => {
@@ -395,6 +398,41 @@ test("a merged-results pipeline matches by source_sha", async () => {
   const r = await forge.ciStatus(at, "7", SHA, ["check"]);
   if (!r.ok) throw new Error(r.error);
   expect(r.status.state).toBe("passed");
+});
+
+test("a stale pipeline (old sha, no source_sha) is not accepted for a new head", async () => {
+  const { forge } = setup({
+    [`GET ${P}/merge_requests/7`]: () => J(mr({ head_pipeline: { id: 99, sha: "c".repeat(40) } })),
+    [`GET ${P}/pipelines/99/jobs`]: () => J(jobs([[1, "check", "success"]])),
+  });
+  const r = await forge.ciStatus(at, "7", SHA, ["check"]);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("pending");
+});
+
+test("a pipeline without sha fields is resolved via /pipelines/:id", async () => {
+  const { forge } = setup({
+    [`GET ${P}/merge_requests/7`]: () => J(mr({ head_pipeline: { id: 99 } })),
+    [`GET ${P}/pipelines/99`]: () => J({ id: 99, sha: "c".repeat(40) }),
+    [`GET ${P}/pipelines/99/jobs`]: () => J(jobs([[1, "check", "success"]])),
+  });
+  const r = await forge.ciStatus(at, "7", SHA, ["check"]);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("pending");
+});
+
+test("a skipped job is not a failure", async () => {
+  const { forge } = setup({
+    [`GET ${P}/merge_requests/7`]: () => J(mr()),
+    [`GET ${P}/pipelines/99/jobs`]: () => J(jobs([[1, "check", "skipped"]])),
+  });
+  const r = await forge.ciStatus(at, "7", SHA, ["check"]);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+});
+
+test("an unparseable percent-escape in a url returns null", () => {
+  expect(parseGitlabUrl("https://h/%E0%A4%A")).toBeNull();
 });
 
 test("an unreadable body file fails instead of sending an empty text", async () => {
