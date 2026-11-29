@@ -690,7 +690,7 @@ export class LoopApiHandler {
         project: id,
         kind,
         // A supervisor Notice is about the Project: its `run_key` is the project key, not a work item.
-        key: kind === "supervisor" ? null : n.runKey,
+        key: kind === "supervisor" || (kind === "operator" && n.runKey === id) ? null : n.runKey,
         session:
           session !== null && n.sessionId !== null ? { kind: session, id: n.sessionId } : null,
         text: n.text,
@@ -1221,6 +1221,8 @@ const NOTICE_KINDS: LoopNoticeKind[] = [
 ];
 const kindOf = (kind: string): LoopNoticeKind | null =>
   (NOTICE_KINDS as string[]).includes(kind) ? (kind as LoopNoticeKind) : null;
+// `operator` (and `graph_planner`) sessions are not linked here yet: how the desktop shows operator Notices is
+// decided by CYC-554, so their Notices carry `session: null` for now.
 const SESSION_KINDS = [
   "dev",
   "qa",

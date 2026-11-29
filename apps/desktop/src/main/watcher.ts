@@ -39,7 +39,7 @@ export const emptyWatched = (): Watched => ({
   version: 0,
 });
 
-const sessionSummary = (locationId: string, row: SessionRow): SessionSummary => {
+export const sessionSummary = (locationId: string, row: SessionRow): SessionSummary => {
   const meta = (row._meta ?? {}) as Record<string, unknown>;
   return {
     locationId,
@@ -81,6 +81,7 @@ const ORIGIN_ROLES = new Set([
   "shape",
   "shape_qa",
   "graph_planner",
+  "operator",
 ]);
 
 /** Who started the session (`_meta["cycle/origin"]`, CYC-534). Anything else is treated as absent. */
