@@ -1205,3 +1205,20 @@ test("with planInIntake off, step() never plans; planStep() does", async () => {
   expect(s.sessions.created).toEqual([]);
   expect(await off.planStep()).toMatchObject({ status: "planned", shaped: 1 });
 });
+
+test("planStep holds while the daemon waits for the loop to go idle", async () => {
+  const s = setup(
+    {
+      triage: [done(triageReply([can("CYC-1", "high", "单 PR 可交付的全栈需求")], ["CYC-1"]))],
+      shape: [done(rewrite("在桌面端和协议层同时展示工单进度"))],
+      shape_qa: [done(PASS)],
+    },
+    [backlogItem(1)],
+  );
+  s.sessions.updatePending = async () => "0.3.1060";
+  const off = new Pipeline(s.deps({ planInIntake: false }));
+  expect(await off.planStep()).toBeNull();
+  expect(s.sessions.created).toEqual([]);
+  s.sessions.updatePending = async () => null;
+  expect(await off.planStep()).toMatchObject({ status: "planned" });
+});

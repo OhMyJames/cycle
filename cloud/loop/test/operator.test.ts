@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ApiTracker, LoopApiHandler, type ProjectApi } from "../src/api.ts";
 import { openLoopStore, type SqliteStore } from "../src/db/store.ts";
+import type { StepResult } from "../src/engine/flow.ts";
 import { Operator } from "../src/operator/index.ts";
 import { type RunRecord, RunRecordSchema } from "../src/store.ts";
 import { type Config, defaultConfig } from "../src/types.ts";
@@ -66,7 +67,7 @@ let operator: Operator;
 let restart: () => Operator;
 const logs: string[] = [];
 
-let planning: { step: () => Promise<unknown | null> } | undefined;
+let planning: { step: () => Promise<StepResult | null> } | undefined;
 const setup = (script: Parameters<typeof reply>[0][] = [], over: Partial<Config> = {}) => {
   planning = undefined;
   stateDir = join(root, `s${++n}`);
@@ -408,7 +409,7 @@ describe("planning wake (CYC-488)", () => {
     planning = {
       step: async () => {
         asked++;
-        return { status: "planned", key: "plan-1", shaped: 1, asked: 0, stopped: 0, left: 0 };
+        return { status: "planned", key: "plan-1", shaped: 1, asked: 0, stopped: 0, abandoned: 0 };
       },
     };
     operator = restart();
@@ -451,7 +452,7 @@ describe("planning wake (CYC-488)", () => {
       step: () => {
         asked++;
         return new Promise((resolve) => {
-          release = () => resolve({ status: "planned" });
+          release = () => resolve({ status: "idle" });
         });
       },
     };
@@ -466,5 +467,25 @@ describe("planning wake (CYC-488)", () => {
     expect(sessions.created).toHaveLength(0);
     release();
     expect(await first).toBe(true);
+  });
+
+  test("planning is not behind the look throttle, and its result is passed on", async () => {
+    setup();
+    planning = { step: async () => ({ status: "network_wait", key: "plan-1", command: "gh" }) };
+    operator = restart();
+    expect(await operator.tickStep()).toMatchObject({ status: "network_wait" });
+    // Same instant: the diagnosis look is throttled, planning is still asked.
+    expect(await operator.tickStep()).toMatchObject({ status: "network_wait" });
+  });
+
+  test("a planning step that throws is its own log line and the worker goes on", async () => {
+    setup();
+    planning = {
+      step: async () => {
+        throw new Error("tracker down");
+      },
+    };
+    operator = restart();
+    expect(await operator.tickStep()).toBeNull();
   });
 });

@@ -5,6 +5,7 @@
 
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
 import { SqliteStore } from "../db/store.ts";
+import type { StepResult } from "../engine/flow.ts";
 import { parseOperatorActions, parseOperatorReply } from "../parse/blocks.ts";
 import { type OperatorWake, operatorBrief } from "../prompts/operator.ts";
 import { computeStats } from "../stats.ts";
@@ -28,7 +29,7 @@ export type OperatorDeps = {
   /** Where the events are written: `operator_woken` is what `stats.operatorWakes` counts. */
   stopped?: () => boolean;
   /** The planning node (CYC-488): run when nothing else woke it and Todo has nothing to claim; null when it does not apply. */
-  planning?: { step: () => Promise<unknown | null> };
+  planning?: { step: () => Promise<StepResult | null> };
 };
 
 type Wake = { wake: OperatorWake; ref: string; runKeys: string[] };
@@ -61,24 +62,37 @@ export class Operator {
 
   /** A worker offers its turn: true when the operator used it (one session, one at a time), false to go on to work. */
   async tick(): Promise<boolean> {
+    return (await this.tickStep()) !== null;
+  }
+
+  /**
+   * Like `tick`, with what the turn was: `{ status: "operator" }` for a diagnosis, the planning step's own result
+   * for planning (so `network_wait` is not lost), null when the operator did not use the turn.
+   * The look throttle is for diagnosis only; planning is asked on every turn (a round that is open resumes at once).
+   */
+  async tickStep(): Promise<StepResult | { status: "operator" } | null> {
     const store = this.#store;
-    if (store === null || this.#d.config.dryRun || this.#running) return false;
-    if (this.#d.stopped?.() === true) return false;
-    const nowMs = this.#d.now().getTime();
-    if (nowMs - this.#lastLook < LOOK_EVERY_MS) return false;
-    this.#lastLook = nowMs;
+    if (store === null || this.#d.config.dryRun || this.#running) return null;
+    if (this.#d.stopped?.() === true) return null;
     this.#running = true;
     try {
-      const found = await this.#due(store);
-      if (found === null) return await this.#plan();
-      await this.#wake(store, found);
-      return true;
-    } catch (error) {
-      // A failed look must not stop the worker's pipeline step.
-      this.#d.log(
-        `operator tick failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return false;
+      const nowMs = this.#d.now().getTime();
+      if (nowMs - this.#lastLook >= LOOK_EVERY_MS) {
+        this.#lastLook = nowMs;
+        try {
+          const found = await this.#due(store);
+          if (found !== null) {
+            await this.#wake(store, found);
+            return { status: "operator" };
+          }
+        } catch (error) {
+          // A failed look must not stop the worker's pipeline step.
+          this.#d.log(
+            `operator tick failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      return await this.#plan();
     } finally {
       this.#running = false;
     }
@@ -88,10 +102,17 @@ export class Operator {
    * Planning shares this slot with diagnosis (`#running`): one session at a time. It is not a diagnosis wake, so it
    * writes no `operator_woken` and does not move the inspection schedule; the planning node keeps its own record.
    */
-  async #plan(): Promise<boolean> {
+  async #plan(): Promise<StepResult | null> {
     const planning = this.#d.planning;
-    if (planning === undefined) return false;
-    return (await planning.step()) !== null;
+    if (planning === undefined) return null;
+    try {
+      return await planning.step();
+    } catch (error) {
+      this.#d.log(
+        `operator planning failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return null;
+    }
   }
 
   async #handledSet(store: SqliteStore): Promise<Set<string>> {

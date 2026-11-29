@@ -324,7 +324,8 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     env: process.env,
     stopped: o.stopped,
     tuning,
-    planInIntake: false,
+    // The operator owns planning, except where it does not tick: `--once` and `--dry-run` keep the plan intake.
+    planInIntake: once || dryRun,
   });
   const close = async () => {
     await release();
@@ -377,7 +378,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     planning: { step: () => pipeline.planStep() },
   });
   const stepped: ProjectUnit["pipeline"] = {
-    step: async () => (!once && (await operator.tick()) ? { status: "operator" } : pipeline.step()),
+    step: async () => (!once ? await operator.tickStep() : null) ?? pipeline.step(),
     watch: () => pipeline.watch(),
     get intervalSeconds() {
       return pipeline.intervalSeconds;

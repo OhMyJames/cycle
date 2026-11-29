@@ -188,9 +188,15 @@ export class Engine {
     return this.#stepConfig.run(this.#configNow(), async () => {
       const { config } = this.#d;
       if (config.planning === null || config.dryRun || this.#d.stopped?.() === true) return null;
+      // The gates of `#step`/`#choose` before new work: reconcile flush, cleanup, the daemon's update hold.
+      await this.#reconcile.flush(undefined, { capMs: this.#d.mirrorCapMs ?? 10_000 });
       const own = await this.#exclusive(async () => {
-        const unfinished = await this.#d.store.unfinished();
-        const held = new Set([...this.#active, ...unfinished.map((r) => r.key)]);
+        await this.#cleanup();
+        if (await this.#holdForDaemon(config)) return null;
+        const held = new Set([
+          ...this.#active,
+          ...(await this.#d.store.unfinished()).map((r) => r.key),
+        ]);
         // Todo first: anything it would take or reject is the Work loop's.
         if (!("idle" in (await this.#todo.want(held)))) return null;
         const want = await this.#plan.intake().want(held);
@@ -199,11 +205,7 @@ export class Engine {
         return want.begin;
       });
       if (own === null) return null;
-      try {
-        return await goOwn(this.#d, own);
-      } finally {
-        this.#active.delete(own.key);
-      }
+      return await goOwn(this.#d, own).finally(() => this.#active.delete(own.key));
     });
   }
 
@@ -286,14 +288,7 @@ export class Engine {
 
     if (this.#d.stopped?.() === true) return { result: { status: "idle" } };
     // The daemon has a new version waiting for it to be idle: nothing new is taken until it has switched (CYC-538).
-    if (
-      this.#daemonHold.holds(
-        await this.#d.sessions.updatePending?.().catch(() => null),
-        config,
-        this.#d,
-      )
-    )
-      return { result: { status: "idle" } };
+    if (await this.#holdForDaemon(config)) return { result: { status: "idle" } };
     const held = new Set([...this.#active, ...unfinished.map((r) => r.key)]);
     for (const intake of this.#intakes(config)) {
       const want = await intake.want(held);
@@ -311,6 +306,12 @@ export class Engine {
       return this.#open(want.take, this.#flows[kind].open(want.accepted, want.take));
     }
     return { result: { status: "idle" } };
+  }
+
+  /** A daemon update waits for idle: nothing new is taken until it has switched (CYC-538). */
+  async #holdForDaemon(config: Config): Promise<boolean> {
+    const pending = await this.#d.sessions.updatePending?.().catch(() => null);
+    return this.#daemonHold.holds(pending, config, this.#d);
   }
 
   /** Claims a new work item: its run record, its criteria, In Progress, and the `claimed` event. */
