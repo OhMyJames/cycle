@@ -167,13 +167,35 @@ export const LoopGraphSummarySchema = z.object({
 });
 export type LoopGraphSummary = z.infer<typeof LoopGraphSummarySchema>;
 
+export const LoopGraphNodeRoleSchema = z.enum(["dev", "qa", "research", "design"]);
+export type LoopGraphNodeRole = z.infer<typeof LoopGraphNodeRoleSchema>;
+
+export const LoopGraphArtifactKindSchema = z.enum(["commit", "report", "document", "pr"]);
+export type LoopGraphArtifactKind = z.infer<typeof LoopGraphArtifactKindSchema>;
+
+/** What a node produced. `ref` is a commit SHA or an https link, never a local path. */
+export const LoopGraphArtifactSchema = z.object({
+  kind: LoopGraphArtifactKindSchema,
+  label: z.string().min(1),
+  ref: z.string().min(1).optional(),
+});
+export type LoopGraphArtifact = z.infer<typeof LoopGraphArtifactSchema>;
+
+/** An upstream node's artifact this node takes as input. */
+export const LoopGraphInputSchema = z.object({
+  fromNodeId: z.string().min(1),
+  kind: LoopGraphArtifactKindSchema,
+  label: z.string().min(1),
+});
+export type LoopGraphInput = z.infer<typeof LoopGraphInputSchema>;
+
 export const LoopGraphNodeSchema = z.object({
   id: z.string().min(1),
   /** Topological order, from 0. */
   position: z.number().int().min(0),
   origin: z.enum(["planned", "fix"]),
   /** Who runs the node; absent (older servers) means `dev`. */
-  role: z.enum(["dev", "qa", "research", "design"]).optional(),
+  role: LoopGraphNodeRoleSchema.optional(),
   title: z.string().min(1),
   goal: z.string().min(1),
   dependsOn: z.array(z.string().min(1)),
@@ -190,6 +212,12 @@ export const LoopGraphNodeSchema = z.object({
   verdict: z.enum(["pass", "fail"]).nullable().optional(),
   /** QA's report in full; only in the full graph of `loop/run/get` and `loop/ticket/get`. */
   report: z.string().nullable().optional(),
+  /** Upstream artifacts this node takes as input; absent on older servers. */
+  inputs: z.array(LoopGraphInputSchema).optional(),
+  /** What this node produced; absent on older servers. */
+  artifacts: z.array(LoopGraphArtifactSchema).optional(),
+  /** The version or object (e.g. a commit SHA) the `verdict` was given on. */
+  verdictRef: z.string().min(1).nullable().optional(),
   startedAt: z.string().nullable(),
   finishedAt: z.string().nullable(),
 });
@@ -554,6 +582,11 @@ export const LoopTimelineStepSchema = z.object({
   error: z.string().nullable(),
   /** Ids of the steps this one waits for; only Task Graph nodes have any. */
   dependsOn: z.array(z.string().min(1)).default([]),
+  /** The graph node's real role (includes `design`); `role` stays the session-origin role. */
+  nodeRole: LoopGraphNodeRoleSchema.optional(),
+  verdict: z.enum(["pass", "fail"]).nullable().optional(),
+  verdictRef: z.string().min(1).nullable().optional(),
+  artifacts: z.array(LoopGraphArtifactSchema).optional(),
 });
 export type LoopTimelineStep = z.infer<typeof LoopTimelineStepSchema>;
 

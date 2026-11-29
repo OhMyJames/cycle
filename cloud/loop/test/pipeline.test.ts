@@ -2723,6 +2723,12 @@ test("Task Graph: multi-node Plan runs a fresh Dev session per node in topologic
   expect(qaNode?.role).toBe("qa");
   expect(qaNode?.verdict).toBe("pass");
   expect(qaNode?.dependsOn).toEqual(["n2"]);
+  expect(graph?.nodes.find((n) => n.id === "n1")?.artifacts).toEqual([
+    { kind: "commit", label: "abc", ref: "abc" },
+  ]);
+  expect(graph?.nodes.find((n) => n.id === "n2")?.inputs[0]).toMatchObject({ fromNodeId: "n1" });
+  expect(qaNode?.inputs).toEqual([{ fromNodeId: "n2", kind: "commit", label: "abc" }]);
+  expect(qaNode?.verdictRef).toBe("abc");
   expect(qaNode?.sessionId).not.toBeNull();
   expect(s.sessions.titles.filter((c) => c.role === "qa")).toHaveLength(1);
   const qaPrompt = s.sessions.prompts.find((p) => p.role === "qa")?.prompt ?? "";
@@ -3028,6 +3034,9 @@ test("Task Graph: crash recovery resumes directly on the active node without re-
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
       {
         id: "n2",
@@ -3049,6 +3058,9 @@ test("Task Graph: crash recovery resumes directly on the active node without re-
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
     ],
   });
@@ -3140,6 +3152,9 @@ test("Task Graph: a run left in qa by an older version gets a QA node and goes o
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
       {
         id: "n2",
@@ -3161,6 +3176,9 @@ test("Task Graph: a run left in qa by an older version gets a QA node and goes o
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
     ],
   });
@@ -3251,6 +3269,9 @@ test("Task Graph: QA system fault blocks the QA node and the run", async () => {
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
       {
         id: "n2",
@@ -3272,6 +3293,9 @@ test("Task Graph: QA system fault blocks the QA node and the run", async () => {
         role: "dev",
         verdict: null,
         report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
       },
     ],
   });
@@ -3351,6 +3375,9 @@ const seedQaNodeRun = async (
     role: "dev" as const,
     verdict: null,
     report: null,
+    inputs: [],
+    artifacts: [],
+    verdictRef: null,
   });
   await s.store.saveGraph({
     runKey: "CYC-1",

@@ -172,6 +172,9 @@ const seedDirectVerify = async (s: S) => {
     role: "dev" as const,
     verdict: null,
     report: null,
+    inputs: [],
+    artifacts: [],
+    verdictRef: null,
   });
   await s.store.saveGraph({
     runKey: "CYC-1",

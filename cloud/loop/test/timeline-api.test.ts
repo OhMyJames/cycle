@@ -75,6 +75,9 @@ const node = (id: string, position: number, over: Partial<TaskNode> = {}): TaskN
   role: "dev",
   verdict: null,
   report: null,
+  inputs: [],
+  artifacts: [],
+  verdictRef: null,
   title: `Node ${id}`,
   goal: `Goal ${id}`,
   dependsOn: [],
@@ -240,6 +243,8 @@ describe("loop/timeline/list (CYC-534)", () => {
       ]);
       // A node says which nodes it waits for, by step id; a phase session waits for none.
       expect(devRun.steps.map((s) => s.dependsOn)).toEqual([[], ["node:n1"], []]);
+      expect(devRun.steps[0]?.nodeRole).toBe("dev");
+      expect(devRun.steps[2]?.nodeRole).toBeUndefined();
       expect(devRun.prUrl).toBe("https://github.com/clawdot/cycle/pull/10");
     }
 

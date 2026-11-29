@@ -30,6 +30,16 @@ import {
 } from "../store.ts";
 import { DB_FILE, openDb } from "./db.ts";
 
+/** Parses a JSON array column, treating anything unparseable or non-array as empty. */
+const parseJsonArray = (raw: string | null | undefined): unknown[] => {
+  try {
+    const v: unknown = JSON.parse(raw ?? "[]");
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+};
+
 type Json = Record<string, string | number | boolean>;
 
 export type IntentStatus = "pending" | "done" | "stuck";
@@ -323,7 +333,7 @@ export class StoreOps {
       .query(
         `SELECT node_id, position, origin, title, goal, depends_on, files_hint, verify, status,
                 session_id, commit_sha, rounds, last_error, summary, started_at, finished_at,
-                role, verdict, report
+                role, verdict, report, inputs, artifacts, verdict_ref
          FROM graph_nodes WHERE run_key = ? ORDER BY position`,
       )
       .all(key) as {
@@ -346,6 +356,9 @@ export class StoreOps {
       role: string;
       verdict: string | null;
       report: string | null;
+      inputs: string;
+      artifacts: string;
+      verdict_ref: string | null;
     }[];
     return TaskGraphSchema.parse({
       runKey: meta.run_key,
@@ -374,6 +387,9 @@ export class StoreOps {
         role: r.role,
         verdict: r.verdict,
         report: r.report,
+        inputs: parseJsonArray(r.inputs),
+        artifacts: parseJsonArray(r.artifacts),
+        verdictRef: r.verdict_ref,
       })),
     });
   }
@@ -403,8 +419,8 @@ export class StoreOps {
         `INSERT INTO graph_nodes (
            run_key, node_id, position, origin, title, goal, depends_on, files_hint, verify, status,
            session_id, commit_sha, rounds, last_error, summary, started_at, finished_at, updated_at,
-           role, verdict, report
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           role, verdict, report, inputs, artifacts, verdict_ref
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const n of next.nodes) {
         insert.run(
@@ -429,6 +445,9 @@ export class StoreOps {
           n.role,
           n.verdict,
           n.report,
+          JSON.stringify(n.inputs),
+          JSON.stringify(n.artifacts),
+          n.verdictRef,
         );
       }
     })();

@@ -23,6 +23,7 @@ import {
   appendFixNode,
   appendQaNode,
   buildGraph,
+  collectUpstreamInputs,
   type TaskGraph,
   type TaskNode,
   updateGraphNode,
@@ -472,6 +473,7 @@ export class ResearchFlow implements Flow {
         status: "passed",
         summary: kept.summary,
         report: kept.report,
+        artifacts: [{ kind: "report", label: this.kind === "design" ? "设计结论" : "调研报告" }],
         lastError: null,
         finishedAt: nowIso,
       },
@@ -528,7 +530,14 @@ export class ResearchFlow implements Flow {
     let graph = updateGraphNode(
       base,
       id,
-      { status: "running", startedAt: open?.startedAt ?? nowIso },
+      {
+        status: "running",
+        startedAt: open?.startedAt ?? nowIso,
+        inputs: collectUpstreamInputs(
+          base,
+          (base.nodes.find((n) => n.id === id) as TaskNode).dependsOn,
+        ),
+      },
       nowIso,
       id,
     );
@@ -591,6 +600,10 @@ export class ResearchFlow implements Flow {
         status: "passed",
         verdict: verdict.pass ? "pass" : "fail",
         report: verdict.pass && verdict.findings.length === 0 ? null : formatFindings(verdict),
+        artifacts:
+          verdict.pass && verdict.findings.length === 0
+            ? []
+            : [{ kind: "report" as const, label: "QA 报告" }],
         lastError: null,
         finishedAt: doneAt,
       },
@@ -619,6 +632,26 @@ export class ResearchFlow implements Flow {
       return;
     }
     await commit({ phase: "publishing" });
+  }
+
+  /** Notes the published document on the passed research/design node: an https link only, never a local path. */
+  async #recordDocument(key: string, title: string, docId: string | number): Promise<void> {
+    const { store, config, clock } = this.#host.d;
+    const base = config.docsBase;
+    if (base === null || !base.startsWith("https://")) return;
+    const graph = await store.loadGraph(key);
+    const node = graph?.nodes.filter((n) => n.role === this.kind && n.status === "passed").at(-1);
+    if (graph === undefined || node === undefined) return;
+    const ref = `${base}/${docId}`;
+    if (node.artifacts.some((a) => a.kind === "document" && a.ref === ref)) return;
+    await store.saveGraph(
+      updateGraphNode(
+        graph,
+        node.id,
+        { artifacts: [...node.artifacts, { kind: "document", label: title, ref }] },
+        clock.now().toISOString(),
+      ),
+    );
   }
 
   /**
@@ -687,6 +720,7 @@ export class ResearchFlow implements Flow {
       await tracker.linkDocument(issue, docId);
       await progress({ docLinked: true });
     }
+    await this.#recordDocument(start.key, title, docId);
 
     // 2. 「结论」: the summary, unless a person has written it meanwhile. Read again just now; a description that
     // already holds what would be written is one this step wrote before a restart.
