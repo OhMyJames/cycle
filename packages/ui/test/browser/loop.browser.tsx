@@ -557,6 +557,14 @@ const checkNarrow = async () => {
     else expect(w).toBeGreaterThanOrEqual(320);
   }
   expect(document.querySelector("[data-folded]")).toBeNull();
+  const bodies = document.querySelectorAll<HTMLElement>('[data-slot="loop-column-body"]');
+  expect(bodies.length).toBeGreaterThan(0);
+  for (const b of bodies) {
+    const cs = getComputedStyle(b);
+    expect(cs.overscrollBehaviorX).not.toBe("contain");
+    expect(cs.overscrollBehaviorY).toBe("contain");
+    expect(cs.overflowY).toBe("auto");
+  }
 };
 
 test("a column header lays its dot, title and count on one row", async () => {
