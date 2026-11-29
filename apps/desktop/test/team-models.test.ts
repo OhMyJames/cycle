@@ -101,11 +101,17 @@ const setup = (existing: { id: number; label: string }[] = [], sub: string | und
   const p = portal(existing);
   const daemon = fakeDaemon();
   const events: [string, Record<string, unknown>][] = [];
-  const state: { sub: string | undefined; signingIn: boolean } = { sub, signingIn: false };
+  const state: { sub: string | undefined; signingIn: boolean; gate?: Promise<void> } = {
+    sub,
+    signingIn: false,
+  };
   const manager = new TeamModelsManager({
     account: {
       sub: () => state.sub,
-      accessToken: async () => "sso-token",
+      accessToken: async () => {
+        await state.gate;
+        return "sso-token";
+      },
       signingIn: () => state.signingIn,
     },
     portal: p.client,
@@ -232,7 +238,7 @@ test("a connection with a key of another account is cleared; signed out too", as
   expect(other.daemon.log[0]).toBe("clear+revoke");
   expect(other.events[0]).toEqual([
     "team_models_cleared",
-    { trigger: "mismatch", revoke_result: "ok" },
+    { trigger: "mismatch", revoke_result: "skipped" },
   ]);
   expect(other.daemon.log[1]).toStartWith("set ");
 
@@ -256,4 +262,19 @@ test("an older daemon (-32601) is quietly not connected", async () => {
 test("a gateway address that is plain http beyond loopback is refused", () => {
   expect(() => new PortalClient("http://llm-portal.example.com")).toThrow();
   expect(() => new PortalClient("http://127.0.0.1:8080")).not.toThrow();
+});
+
+test("a sign-out during a sync: the key just minted is revoked and never handed over", async () => {
+  const { p, daemon, manager, state } = setup();
+  const revokedBefore = p.revoked.length;
+  let open: () => void = () => {};
+  state.gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const sync = manager.sync("local", "auto");
+  const out = manager.signOut();
+  open();
+  await Promise.all([sync, out]);
+  expect(daemon.log.some((line) => line.startsWith("set "))).toBe(false);
+  expect(p.revoked.length).toBe(revokedBefore + 1);
 });

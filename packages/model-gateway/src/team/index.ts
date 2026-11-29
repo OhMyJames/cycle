@@ -7,6 +7,7 @@ export {
   PortalClient,
   PortalError,
   type PortalToken,
+  portalReasonOf,
   resolveTeamGatewayUrl,
   TEAM_GATEWAY_ENV,
   validateGatewayUrl,

@@ -8,7 +8,7 @@
 // that). After a restart the daemon revokes with the key it saved (`clear({ revoke: true })`).
 import type { EventName, EventProps } from "@cycle/analytics/events";
 import type { PortalClient } from "@cycle/model-gateway";
-import { PortalError } from "@cycle/model-gateway";
+import { portalReasonOf } from "@cycle/model-gateway";
 import type { TeamStatus } from "@cycle/protocol";
 
 /** The part of the client of a location this uses. */
@@ -81,15 +81,12 @@ const disconnected = (): TeamStatus => ({
 const unsupported = (error: unknown): boolean =>
   (error as { code?: unknown } | null)?.code === -32601;
 
-/** Why a call to the gateway failed, as a fixed word. */
-export const reasonOf = (error: unknown): Reason => {
-  if (error instanceof PortalError) {
-    if (error.network) return "unreachable";
-    if (error.status === 401 || error.status === 403) return "unauthorized";
-    if (error.status !== undefined && error.status >= 500) return "gateway_error";
-  }
-  return "other";
-};
+/** The SSO login could not give a token: the person has to sign in again. */
+class SsoTokenError extends Error {}
+
+/** Why a call failed, as a fixed word; the same mapping as the daemon's. */
+export const reasonOf = (error: unknown): Reason =>
+  error instanceof SsoTokenError ? "unauthorized" : portalReasonOf(error);
 
 export class TeamModelsManager {
   readonly #deps: TeamDeps;
@@ -98,6 +95,9 @@ export class TeamModelsManager {
   readonly #minted = new Map<string, { tokenId: number; token: string; sub: string }>();
   /** Why the last attempt at an environment failed, while the daemon has nothing to say about it. */
   readonly #failed = new Map<string, Reason>();
+  readonly #triggers = new Map<string, TeamTrigger>();
+  /** Bumped by every sign-out: a sync that began before it must not hand its key over. */
+  #epoch = 0;
 
   constructor(deps: TeamDeps) {
     this.#deps = deps;
@@ -111,14 +111,24 @@ export class TeamModelsManager {
   /** A location is connected, or the person signed in: bring it to the state of the account. Never throws. */
   async sync(locationId: string, trigger: TeamTrigger = "auto"): Promise<TeamStatus> {
     const running = this.#inflight.get(locationId);
-    if (running !== undefined) return running;
-    const run = this.#sync(locationId, trigger)
+    // A reconnect joining an auto run waits for it, then runs on its own: that run may end on "connected".
+    if (running !== undefined && !(trigger !== "auto" && this.#triggers.get(locationId) === "auto"))
+      return running;
+    const epoch = this.#epoch;
+    const run = (running === undefined ? Promise.resolve() : running.catch(() => undefined))
+      .then(() => this.#sync(locationId, trigger, epoch))
       .catch((error: unknown) => {
         this.#deps.log(`team models: ${reasonOf(error)} at ${locationId}`);
         return this.#failure(locationId, reasonOf(error), trigger);
       })
-      .finally(() => this.#inflight.delete(locationId));
+      .finally(() => {
+        if (this.#inflight.get(locationId) === run) {
+          this.#inflight.delete(locationId);
+          this.#triggers.delete(locationId);
+        }
+      });
     this.#inflight.set(locationId, run);
+    this.#triggers.set(locationId, trigger);
     return run;
   }
 
@@ -168,6 +178,9 @@ export class TeamModelsManager {
    */
   async signOut(): Promise<void> {
     const trigger = this.#deps.account.signingIn() ? "account_switched" : "sign_out";
+    this.#epoch++;
+    // A sync under way would hand a key over after the clear: let it end (it sees the epoch and revokes its key).
+    await Promise.all([...this.#inflight.values()].map((run) => run.catch(() => undefined)));
     await Promise.all(
       this.#deps.connected().map(async (id) => {
         try {
@@ -183,7 +196,7 @@ export class TeamModelsManager {
 
   // ---- inside ----
 
-  async #sync(locationId: string, trigger: TeamTrigger): Promise<TeamStatus> {
+  async #sync(locationId: string, trigger: TeamTrigger, epoch: number): Promise<TeamStatus> {
     const client = this.#deps.clientOf(locationId);
     if (client === undefined) return disconnected();
     let status: TeamStatus;
@@ -202,12 +215,23 @@ export class TeamModelsManager {
     if (status.sub !== null && status.sub !== sub) {
       status = await this.#clear(locationId, "mismatch");
     }
-    if (trigger === "auto" && status.state === "connected" && status.sub === sub) return status;
+    // "connecting" with our sub: the daemon is reading the catalog with the key it saved; no new key for that.
+    if (
+      trigger === "auto" &&
+      (status.state === "connected" || status.state === "connecting") &&
+      status.sub === sub
+    )
+      return status;
 
     this.#failed.delete(locationId);
     const { portal, gatewayUrl } = this.#deps;
     const label = this.labelOf(locationId);
-    const ssoToken = await this.#deps.account.accessToken();
+    let ssoToken: string;
+    try {
+      ssoToken = await this.#deps.account.accessToken();
+    } catch {
+      throw new SsoTokenError("no SSO token");
+    }
     const { id, token } = await portal.mint(ssoToken, label);
     try {
       // A key that cannot list the models is not handed over.
@@ -215,6 +239,11 @@ export class TeamModelsManager {
     } catch (error) {
       await portal.revoke(token, id).catch(() => undefined);
       throw error;
+    }
+    if (epoch !== this.#epoch || this.#deps.account.sub() !== sub) {
+      // Signed out meanwhile: the key goes nowhere.
+      await portal.revoke(token, id).catch(() => undefined);
+      return disconnected();
     }
     const set = await client.setTeamCredentials({ sub, tokenId: id, token, label, gatewayUrl });
     this.#minted.set(locationId, { tokenId: id, token, sub });
@@ -253,6 +282,7 @@ export class TeamModelsManager {
       if (unsupported(error)) return disconnected();
       throw error;
     }
+    this.#failed.delete(locationId);
     const minted = this.#minted.get(locationId);
     this.#minted.delete(locationId);
     if (before.sub === null && minted === undefined) return before;
@@ -268,9 +298,15 @@ export class TeamModelsManager {
       }
       cleared = await client.clearTeamCredentials();
     } else {
-      // After a restart: the daemon revokes with the key it kept, as far as it can.
+      // After a restart: the daemon revokes with the key it kept, as far as it can; it does not say whether it did.
+      if (minted !== undefined) {
+        try {
+          await this.#deps.portal.revoke(minted.token, minted.tokenId);
+        } catch {
+          this.#deps.log("team models: the key could not be revoked");
+        }
+      }
       cleared = await client.clearTeamCredentials({ revoke: true });
-      revoke = "ok";
     }
     this.#deps.track("team_models_cleared", { trigger, revoke_result: revoke });
     return cleared;
@@ -290,6 +326,7 @@ export class TeamModelsManager {
 
   #noteSynced(locationId: string, status: TeamStatus, trigger: TeamTrigger): void {
     const ok = status.state === "connected";
+    if (ok) this.#failed.delete(locationId);
     this.#deps.track("team_models_synced", {
       result: ok ? "ok" : "error",
       reason: ok ? "none" : (status.reason ?? "other"),

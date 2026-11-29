@@ -6,9 +6,9 @@ import {
   type Fetcher,
   type GatewayModel,
   PortalClient,
-  PortalError,
   type ProviderModelInfo,
   parsePortalModels,
+  portalReasonOf,
   teamModelInfo,
 } from "@cycle/model-gateway";
 import {
@@ -36,13 +36,7 @@ type Fetch = Fetcher | undefined;
 const portalAt = (url: string, fetch: Fetch): PortalClient =>
   new PortalClient(url, fetch === undefined ? {} : { fetch });
 
-/** The word for a failure: never the error's own text. */
-const reasonOf = (error: unknown): TeamReason => {
-  if (!(error instanceof PortalError)) return "other";
-  if (error.network) return "unreachable";
-  if (error.status === 401 || error.status === 403) return "unauthorized";
-  return "gateway_error";
-};
+const reasonOf = (error: unknown): TeamReason => portalReasonOf(error);
 
 export class TeamProvider {
   readonly #file: JsonFile<TeamCredentials | null>;
@@ -150,7 +144,7 @@ export class TeamProvider {
     try {
       const portal = portalAt(creds.gatewayUrl, this.#fetch);
       const entries: GatewayModel[] = await portal.models(creds.token);
-      if (generation !== this.#generation) return this.status();
+      if (generation !== this.#generation || this.#file.value === null) return this.status();
       const models = parsePortalModels(entries, creds.gatewayUrl);
       this.#models = models;
       this.#state = models.length === 0 ? "error" : "connected";
@@ -179,6 +173,8 @@ export class TeamProvider {
       }
     }
     await this.#file.change(() => ({ value: null, answer: undefined }));
+    // A refresh that began during the revoke or the write must not land after this.
+    this.#generation++;
     this.#models = [];
     this.#reason = null;
     this.#syncedAt = null;

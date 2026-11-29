@@ -262,3 +262,13 @@ export class PortalClient {
     }
   }
 }
+
+/** Why a call to the gateway failed, as a fixed word (never the error's own text). One mapping for daemon and desktop. */
+export const portalReasonOf = (
+  error: unknown,
+): "unauthorized" | "unreachable" | "gateway_error" | "other" => {
+  if (!(error instanceof PortalError)) return "other";
+  if (error.network) return "unreachable";
+  if (error.status === 401 || error.status === 403) return "unauthorized";
+  return "gateway_error";
+};
