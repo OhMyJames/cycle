@@ -11,6 +11,7 @@ import type {
   LoopAction,
   LoopChatFailure,
   LoopRunDetail,
+  LoopSurface,
   LoopTicket,
   LoopTicketDetail,
 } from "../api.ts";
@@ -56,6 +57,7 @@ export type Act = (
   action: LoopAction,
   confirmed?: boolean,
   reason?: string,
+  surface?: LoopSurface,
 ) => Promise<string | undefined>;
 
 export function PriorityBadge({ priority }: { priority: string | null }) {
@@ -68,6 +70,9 @@ export function PriorityBadge({ priority }: { priority: string | null }) {
     </span>
   );
 }
+
+/** The moves that ask first (CYC-387): the dialog names the ticket and where it goes. */
+type ConfirmedAction = "approve" | "to_backlog" | "to_todo";
 
 /** The buttons of one ticket. Approving confirms first; returning asks for an optional reason; the rest go ahead. */
 export function TicketActions({
@@ -85,13 +90,13 @@ export function TicketActions({
   busyAction?: string | undefined;
 }) {
   const { t } = useI18n();
-  const [asking, setAsking] = useState(false);
+  const [asking, setAsking] = useState<ConfirmedAction | null>(null);
   const [returning, setReturning] = useState(false);
   const [returnReason, setReturnReason] = useState("");
   const [returnProblem, setReturnProblem] = useState<string | undefined>();
   useEffect(() => {
     void ticket.identifier;
-    setAsking(false);
+    setAsking(null);
     setReturning(false);
     setReturnReason("");
     setReturnProblem(undefined);
@@ -118,13 +123,7 @@ export function TicketActions({
             disabled={busyAction !== undefined}
             data-busy={busy ? "" : undefined}
             aria-label={`${t(`loop.act.${action}`)} ${ticket.identifier}`}
-            onClick={() =>
-              action === "approve"
-                ? setAsking(true)
-                : action === "return"
-                  ? openReturn()
-                  : void act(ticket, action)
-            }
+            onClick={() => (action === "return" ? openReturn() : setAsking(action))}
           >
             {action === "approve" && (surface === "drawer" || quick) ? (
               <CheckIcon size={12} />
@@ -136,12 +135,14 @@ export function TicketActions({
       {asking ? (
         <ConfirmDialog
           open
-          onOpenChange={setAsking}
-          title={t("loop.approve.title", { id: ticket.identifier })}
-          description={t("loop.approve.body")}
+          onOpenChange={(open) => {
+            if (!open) setAsking(null);
+          }}
+          title={t(`loop.${asking}.title`, { id: ticket.identifier })}
+          description={t(`loop.${asking}.body`)}
           detail={ticket.title}
-          confirmLabel={t("loop.act.approve")}
-          onConfirm={() => act(ticket, "approve", true)}
+          confirmLabel={t(`loop.act.${asking}`)}
+          onConfirm={() => act(ticket, asking, true, undefined, surface)}
         />
       ) : null}
       {returning ? (
@@ -154,7 +155,7 @@ export function TicketActions({
           problem={returnProblem}
           onSubmit={async () => {
             setReturnProblem(undefined);
-            const error = await act(ticket, "return", false, returnReason);
+            const error = await act(ticket, "return", false, returnReason, surface);
             if (error !== undefined) {
               setReturnProblem(error);
               return false;
@@ -174,6 +175,36 @@ export function TicketActions({
         </FormDialog>
       ) : null}
     </span>
+  );
+}
+
+const minutesSince = (since: string, now: number) => {
+  const at = Date.parse(since);
+  return Number.isNaN(at) ? undefined : Math.floor(Math.max(0, now - at) / 60_000);
+};
+
+/** How long a ticket has sat in its column: "<1m", "5m", "3h", "2d". Hidden when the time cannot be read. */
+export function ColumnAge({ since }: { since: string }) {
+  const { t, date } = useI18n();
+  const now = useNow();
+  const minutes = minutesSince(since, now);
+  if (minutes === undefined) return null;
+  const label =
+    minutes < 1
+      ? t("loop.age.lessThanMinute")
+      : minutes < 60
+        ? t("loop.age.minutes", { count: minutes })
+        : minutes < 24 * 60
+          ? t("loop.age.hours", { count: Math.floor(minutes / 60) })
+          : t("loop.age.days", { count: Math.floor(minutes / (24 * 60)) });
+  return (
+    <time
+      data-slot="loop-column-age"
+      dateTime={new Date(Date.parse(since)).toISOString()}
+      title={date(Date.parse(since), { dateStyle: "medium", timeStyle: "short" })}
+    >
+      {label}
+    </time>
   );
 }
 
@@ -705,7 +736,7 @@ export function useTicketDrawer(
     store.takeLoopRequest(request.n);
   }, [request, projectKey, store, onOpen]);
 
-  const act: Act = async (ticket, action, confirmed, reason) => {
+  const act: Act = async (ticket, action, confirmed, reason, surface) => {
     const key = `${ticket.identifier}:${action}`;
     setProblem(undefined);
     setBusyAction(key);
@@ -716,6 +747,7 @@ export function useTicketDrawer(
         action,
         confirmed,
         reason,
+        surface,
       );
       if (result.kind === "ok") {
         setVersion((v) => v + 1);

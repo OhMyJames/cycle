@@ -976,8 +976,8 @@ export type AppApi = {
     loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
     loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
     loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
-    loopChat(projectKey: string, identifier: string, agent?: string): Promise<LoopChatResult>;
-    loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string): Promise<LoopActResult>;
+    loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;
+    loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface): Promise<LoopActResult>;
     loopGraphAct(projectKey: string, identifier: string, nodeId: string, action: LoopGraphNodeAction, edits?: LoopGraphNodeEdits): Promise<LoopActResult>;
     loopActMany(projectKey: string, action: LoopManyAction, identifiers: string[], confirmed?: boolean, reason?: string): Promise<LoopManyResult>;
 };
@@ -1019,7 +1019,19 @@ export type LoopTicket = {
         since: string;
     };
     graph?: LoopGraphSummary;
+    actions?: LoopAction[];
+    chat?: LoopTicketChat;
+    statusSince?: string | null;
+    eligibility?: LoopTicketEligibility;
 };
+export type LoopTicketChat = "new" | "watch" | "none";
+export type LoopEligibilityReasonCode = "unsupported_type" | "has_subtasks" | "blocked_by_issue" | "missing_description" | "missing_sections" | "missing_criteria" | "too_many_criteria" | "invalid_verify" | "conclusion_written" | "full_flow_docs" | "unknown";
+export type LoopTicketEligibility = {
+    ok: boolean;
+    codes: LoopEligibilityReasonCode[];
+    summary: string | null;
+};
+export type LoopSurface = "card" | "drawer";
 export type LoopGraphSource = "single" | "plan_doc" | "auto_plan" | "auto_planner" | "edited";
 export type LoopGraphNodeStatus = "pending" | "running" | "passed" | "failed" | "blocked" | "skipped";
 export type LoopGraphNodeAction = "retry_node" | "skip_node" | "edit_node";
@@ -1223,6 +1235,7 @@ export type LoopBoardColumn = {
     stateType: string;
     tickets: LoopTicket[];
     more: boolean;
+    role?: "progress" | "review" | "blocked" | null;
 };
 export type LoopBoardAnswer = {
     kind: "ok";

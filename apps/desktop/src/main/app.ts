@@ -430,6 +430,7 @@ export const startApp = async (options: AppOptions) => {
       action: unknown,
       confirmed: unknown,
       reason: unknown,
+      surface?: unknown,
     ) =>
       actOnTicket(
         loopOptions(),
@@ -439,6 +440,7 @@ export const startApp = async (options: AppOptions) => {
         confirmed,
         (event, props) => analytics.track(event, props),
         reason,
+        surface,
       ),
     loopGraphAct: (
       projectKey: unknown,
@@ -456,7 +458,7 @@ export const startApp = async (options: AppOptions) => {
         (event, props) => analytics.track(event, props),
         edits,
       ),
-    loopChat: (projectKey: unknown, identifier: unknown, agent: unknown) =>
+    loopChat: (projectKey: unknown, identifier: unknown, agent: unknown, surface?: unknown) =>
       startTicketChat(
         loopOptions(),
         {
@@ -471,6 +473,7 @@ export const startApp = async (options: AppOptions) => {
         identifier,
         (event, props) => analytics.track(event, props),
         agent,
+        surface,
       ),
     loopActMany: (
       projectKey: unknown,

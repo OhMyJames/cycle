@@ -16,6 +16,7 @@ import type {
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopSurface,
   LoopTicketAnswer,
   LoopTimelineAnswer,
   LoopTimelineEntry,
@@ -417,11 +418,14 @@ export class LoopSlice {
     action: LoopAction,
     confirmed = false,
     reason?: string,
+    surface?: LoopSurface,
   ): Promise<LoopActResult> => {
     const req =
-      reason !== undefined
-        ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason)
-        : this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed);
+      surface !== undefined
+        ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason, surface)
+        : reason !== undefined
+          ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason)
+          : this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed);
     const result = await req.catch((): LoopActResult => ({ kind: "failed", reason: "offline" }));
     if (result.kind === "ok")
       await Promise.all([this.loadBoard(projectKey), this.loadNotices(projectKey)]);
@@ -493,9 +497,16 @@ export class LoopSlice {
   };
 
   /** Talk about a ticket with an agent: on success the new session is opened in place of the page. */
-  chat = async (projectKey: string, identifier: string, agent?: string): Promise<LoopChatResult> =>
-    (agent !== undefined
-      ? this.#kit.bridge.loopChat(projectKey, identifier, agent)
-      : this.#kit.bridge.loopChat(projectKey, identifier)
+  chat = async (
+    projectKey: string,
+    identifier: string,
+    agent?: string,
+    surface?: LoopSurface,
+  ): Promise<LoopChatResult> =>
+    (surface !== undefined
+      ? this.#kit.bridge.loopChat(projectKey, identifier, agent, surface)
+      : agent !== undefined
+        ? this.#kit.bridge.loopChat(projectKey, identifier, agent)
+        : this.#kit.bridge.loopChat(projectKey, identifier)
     ).catch((): LoopChatResult => ({ kind: "failed", reason: "offline" }));
 }

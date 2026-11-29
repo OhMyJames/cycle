@@ -102,10 +102,12 @@ export const EVENTS = {
     ]),
     agent,
     picked: z.boolean(),
+    surface: z.enum(["card", "drawer"]),
   }),
   /** The person pressed a state button on the Loop page: which, and how it came out; never which ticket. */
   loop_ticket_acted: o({
     action: z.enum(["approve", "return", "to_backlog", "to_todo"]),
+    surface: z.enum(["card", "drawer"]),
     result: z.enum([
       "ok",
       "unconfirmed",
