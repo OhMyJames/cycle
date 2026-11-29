@@ -3728,6 +3728,35 @@ div[data-slot="loop-notice-open"]:hover {
   flex: none;
 }
 
+/* CYC-581: a running row is a grid: id and title on the first line, stage and graph progress under them, the arrow
+   in its own column. Nothing shares a line with the title, so no field draws over another. */
+[data-kind="loop-console"] [data-notice="running"] [data-slot="loop-notice-open"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 0.75rem;
+  row-gap: 0.125rem;
+}
+
+[data-kind="loop-console"] [data-notice="running"] [data-slot="loop-notice-open"] > * {
+  min-width: 0;
+  grid-column: 1;
+}
+
+[data-kind="loop-console"] [data-notice="running"] [data-slot="loop-notice-open"] > svg {
+  grid-column: 2;
+  grid-row: 1 / span 3;
+}
+
+[data-kind="loop-console"] [data-notice="running"] [data-slot="loop-graph-progress"] {
+  display: flex;
+  overflow: hidden;
+}
+
+[data-kind="loop-console"] [data-slot="loop-notice-head"] {
+  min-width: 0;
+}
+
 [data-kind="loop-console"] [data-slot="loop-notice-open"] > [data-slot="loop-eligibility"] {
   max-width: 40%;
   overflow: hidden;

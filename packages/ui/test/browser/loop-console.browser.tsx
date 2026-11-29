@@ -705,3 +705,48 @@ test("a failed undo says so in the block; a record row opens the ticket drawer",
   await user.click(within(region).getByText("Summary 1"));
   expect(await screen.findByText("text")).toBeTruthy();
 });
+
+test("Running rows keep id, title, stage, graph line and arrow apart with long titles (CYC-581)", async () => {
+  const long = "A very long ticket title that keeps going well past the width of any row ".repeat(
+    3,
+  );
+  const graph = {
+    source: "plan_doc" as const,
+    total: 9,
+    passed: 3,
+    failed: 0,
+    blocked: 0,
+    running: 1,
+    currentNodeId: "n4",
+    currentNodeTitle: "Wire the bridge between the daemon and the desktop console view",
+  };
+  const phase = { name: "dev", since: "2026-11-28T01:00:00Z" };
+  const a = ticket(21, "In Progress", { title: long, phase, graph });
+  const b = ticket(22, "In Progress", { title: "Short", phase, graph });
+  await mountConsole({
+    loopBoards: { CYC: boardOf({ doing: [a, b] }) },
+    loopRuns: { kind: "ok", running: { CYC: ["CYC-21", "CYC-22"] } },
+  });
+  const running = await screen.findByRole("region", { name: "Running now" });
+  for (const li of within(running).getAllByRole("listitem")) {
+    const open = li.querySelector('[data-slot="loop-notice-open"]') as HTMLElement;
+    const row = open.getBoundingClientRect();
+    const boxes = [...open.children].map((c) => c.getBoundingClientRect());
+    // The title keeps most of the row instead of being squeezed out by the stage and graph line.
+    expect(boxes[0]?.width ?? 0).toBeGreaterThanOrEqual(row.width * 0.6);
+    expect(boxes.length).toBeGreaterThanOrEqual(3);
+    for (const [i, box] of boxes.entries()) {
+      expect(box.left).toBeGreaterThanOrEqual(row.left - 0.5);
+      expect(box.right).toBeLessThanOrEqual(row.right + 0.5);
+      const el = open.children[i] as HTMLElement;
+      // Content must stay inside its own box, or it draws over the neighbour.
+      if (el.dataset.slot !== "loop-notice-body") {
+        expect(el.scrollWidth).toBeLessThanOrEqual(el.clientWidth + 1);
+      }
+      const next = boxes[i + 1];
+      if (next && next.top < box.bottom - 0.5) {
+        expect(box.right).toBeLessThanOrEqual(next.left + 0.5);
+      }
+    }
+  }
+});
