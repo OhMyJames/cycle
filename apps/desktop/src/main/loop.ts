@@ -15,6 +15,8 @@ import {
   LOOP_GRAPH_ACT,
   LOOP_INTENTS_RETRY,
   LOOP_NOTICES_LIST,
+  LOOP_OPERATOR_ACTIONS_LIST,
+  LOOP_OPERATOR_ACTIONS_UNDO,
   LOOP_RUN_CANCEL,
   LOOP_RUN_GET,
   LOOP_RUNS_LIST,
@@ -27,6 +29,9 @@ import {
   LoopGraphActResultSchema,
   LoopIntentsRetryResultSchema,
   LoopNoticesListResultSchema,
+  LoopOperatorActionsListResultSchema,
+  LoopOperatorActionsUndoResultSchema,
+  LoopOperatorVerbSchema,
   LoopProjectsListResultSchema,
   LoopRunCancelResultSchema,
   LoopRunDetailSchema,
@@ -49,6 +54,8 @@ import type {
   LoopManyItem,
   LoopManyResult,
   LoopNoticesAnswer,
+  LoopOperatorActionsAnswer,
+  LoopOperatorUndoResult,
   LoopProjectsAnswer,
   LoopRetryIntentsResult,
   LoopRunAnswer,
@@ -509,7 +516,8 @@ export type Track = <
     | "loop_ticket_chat"
     | "loop_graph_acted"
     | "loop_run_cancelled"
-    | "loop_intents_retried",
+    | "loop_intents_retried"
+    | "loop_operator_action_undone",
 >(
   event: N,
   props: EventProps<N>,
@@ -622,6 +630,65 @@ export const cancelLoopRun = async (
   const parsed = LoopRunCancelResultSchema.safeParse(called.result);
   return parsed.success
     ? done({ kind: "ok", cancelled: parsed.data.cancelled })
+    : done({ kind: "failed", reason: "refused" });
+};
+
+/**
+ * The operator agent's recent actions for the Console (`loop/operator/actions/list`, CYC-567). An older Loop server
+ * answers "Method not found" (-32601): that is `unsupported`, a quiet empty list and never an error, so the Notices
+ * beside it are untouched. Nothing is tracked: reading is not an action.
+ */
+export const answerOperatorActions = async (
+  loop: LoopOptions | undefined,
+  projectKey: unknown,
+): Promise<LoopOperatorActionsAnswer> => {
+  if (loop === undefined) return { kind: "no_server" };
+  if (!validKey(projectKey)) return { kind: "unreachable" };
+  const reply = await callLoop(loop.socket, LOOP_OPERATOR_ACTIONS_LIST, { project: projectKey });
+  if (reply.kind === "no_server") return { kind: "no_server" };
+  if (reply.kind === "error")
+    return reply.code === -32601 ? { kind: "unsupported" } : { kind: "unreachable" };
+  const parsed = LoopOperatorActionsListResultSchema.safeParse(reply.result);
+  return parsed.success ? { kind: "ok", actions: parsed.data.actions } : { kind: "unreachable" };
+};
+
+/**
+ * Takes back an operator action the person confirmed in the page (`loop/operator/actions/undo`). The page's `verb` is
+ * only reduced to a fixed word for the event; the ticket, summary and ids are never reported.
+ */
+export const undoOperatorAction = async (
+  loop: LoopOptions | undefined,
+  projectKey: unknown,
+  actionId: unknown,
+  verb: unknown,
+  track: Track,
+): Promise<LoopOperatorUndoResult> => {
+  const word = LoopOperatorVerbSchema.safeParse(verb);
+  const done = (result: LoopOperatorUndoResult): LoopOperatorUndoResult => {
+    track("loop_operator_action_undone", {
+      verb: word.success ? word.data : "unknown",
+      result: result.kind === "ok" ? "ok" : "failed",
+    });
+    return result;
+  };
+  if (
+    !validKey(projectKey) ||
+    typeof actionId !== "number" ||
+    !Number.isInteger(actionId) ||
+    actionId < 1
+  )
+    return done({ kind: "failed", reason: "refused" });
+  if (!loop) return done({ kind: "failed", reason: "no_server" });
+  const called = await callLoop(loop.socket, LOOP_OPERATOR_ACTIONS_UNDO, {
+    project: projectKey,
+    actionId,
+    confirmed: true,
+    actor: actorOf(loop),
+  });
+  if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
+  if (called.kind === "error") return done({ kind: "failed", reason: failureOf(called.reason) });
+  return LoopOperatorActionsUndoResultSchema.safeParse(called.result).success
+    ? done({ kind: "ok" })
     : done({ kind: "failed", reason: "refused" });
 };
 

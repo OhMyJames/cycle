@@ -41,6 +41,7 @@ import {
   actOnTicket,
   answerBoard,
   answerNotices,
+  answerOperatorActions,
   answerRun,
   answerRuns,
   answerStats,
@@ -54,6 +55,7 @@ import {
   retireKeyFile,
   retryLoopIntents,
   startTicketChat,
+  undoOperatorAction,
 } from "./loop.ts";
 import { noticePoller, showAlert } from "./loop-alerts.ts";
 import { ConnectionManager } from "./manager.ts";
@@ -421,6 +423,11 @@ export const startApp = async (options: AppOptions) => {
       answerRun(loopOptions(), projectKey, identifier),
     loopCancelRun: (projectKey: unknown, identifier: unknown) =>
       cancelLoopRun(loopOptions(), projectKey, identifier, (event, props) =>
+        analytics.track(event, props),
+      ),
+    loopOperatorActions: (projectKey: unknown) => answerOperatorActions(loopOptions(), projectKey),
+    loopUndoOperatorAction: (projectKey: unknown, actionId: unknown, verb: unknown) =>
+      undoOperatorAction(loopOptions(), projectKey, actionId, verb, (event, props) =>
         analytics.track(event, props),
       ),
     loopRetryIntents: (projectKey: unknown, identifier: unknown) =>

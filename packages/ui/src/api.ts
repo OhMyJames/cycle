@@ -1368,6 +1368,14 @@ export type AppApi = {
   loopRun(projectKey: string, identifier: string): Promise<LoopRunAnswer>;
   /** Cancels the active turn of a running Loop ticket (`loop/run/cancel`). */
   loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
+  /** The operator agent's recent actions from `loop/operator/actions/list` (CYC-567); `unsupported` for an older Loop server. */
+  loopOperatorActions(projectKey: string): Promise<LoopOperatorActionsAnswer>;
+  /** Takes back an operator action the person confirmed (`loop/operator/actions/undo`); `verb` only labels the event. */
+  loopUndoOperatorAction(
+    projectKey: string,
+    actionId: number,
+    verb: LoopOperatorVerb,
+  ): Promise<LoopOperatorUndoResult>;
   /** Requeues stuck tracker write intents for a ticket (`loop/intents/retry`). */
   loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
   /** What needs a person in a Project: Blocked tickets, escalated reviews, sessions waiting on an answer (§17). */
@@ -1687,6 +1695,32 @@ export type LoopCancelRunResult =
   | { kind: "ok"; cancelled: boolean }
   | { kind: "failed"; reason: LoopActFailure };
 
+export type LoopOperatorVerb =
+  | "cancel_turn"
+  | "restart_run"
+  | "note_dev"
+  | "edit_criteria"
+  | "resolve_conflict";
+
+/** One row of the operator agent's action record, redacted by the Loop server. */
+export type LoopOperatorAction = {
+  id: number;
+  identifier: string;
+  verb: LoopOperatorVerb;
+  at: string;
+  summary: string;
+  reversible: boolean;
+  undoneAt: string | null;
+};
+
+export type LoopOperatorActionsAnswer =
+  | { kind: "ok"; actions: LoopOperatorAction[] }
+  | { kind: "unsupported" }
+  | { kind: "no_server" }
+  | { kind: "unreachable" };
+
+export type LoopOperatorUndoResult = { kind: "ok" } | { kind: "failed"; reason: LoopActFailure };
+
 export type LoopRetryIntentsResult =
   | { kind: "ok"; retried: number }
   | { kind: "failed"; reason: LoopActFailure };
@@ -1938,6 +1972,8 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   loopRun: true,
   loopCancelRun: true,
   loopRetryIntents: true,
+  loopOperatorActions: true,
+  loopUndoOperatorAction: true,
   loopAct: true,
   loopGraphAct: true,
   loopChat: true,

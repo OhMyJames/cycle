@@ -10,6 +10,7 @@ import {
   actOnTicket,
   answerBoard,
   answerNotices,
+  answerOperatorActions,
   answerRun,
   answerRuns,
   answerStats,
@@ -26,6 +27,7 @@ import {
   retireKeyFile,
   retryLoopIntents,
   startTicketChat,
+  undoOperatorAction,
 } from "../src/main/loop.ts";
 import { type Answer, type Asked, fakeLoop } from "./loop-server.ts";
 
@@ -1684,6 +1686,68 @@ describe("stats (loop/stats/get, CYC-391)", () => {
       other: { events: 0, runs: 0 },
     },
   };
+
+  test("answerOperatorActions passes through, degrades on Method not found, and tracks nothing", async () => {
+    const action = {
+      id: 3,
+      identifier: "CYC-9",
+      verb: "edit_criteria" as const,
+      at: "2026-11-28T00:00:00Z",
+      summary: "tightened",
+      reversible: true,
+      undoneAt: null,
+    };
+    const path = sock();
+    const srv = await fakeLoop(path, () => ({ result: { project: "CYC", actions: [action] } }));
+    expect(await answerOperatorActions({ socket: path }, "CYC")).toEqual({
+      kind: "ok",
+      actions: [action],
+    });
+    expect(srv.asked[0]).toEqual({
+      method: "loop/operator/actions/list",
+      params: { project: "CYC" },
+    });
+    await srv.close();
+    const old = sock();
+    const oldSrv = await fakeLoop(old, () => ({
+      error: { code: -32601, message: "Method not found" },
+    }));
+    expect(await answerOperatorActions({ socket: old }, "CYC")).toEqual({ kind: "unsupported" });
+    await oldSrv.close();
+    expect(await answerOperatorActions({ socket: sock() }, "CYC")).toEqual({ kind: "no_server" });
+    expect(await answerOperatorActions(undefined, "CYC")).toEqual({ kind: "no_server" });
+    expect(await answerOperatorActions({ socket: old }, 5)).toEqual({ kind: "unreachable" });
+  });
+
+  test("undoOperatorAction sends confirmed, and tracks only the verb word and outcome", async () => {
+    const socket = sock();
+    const server = await fakeLoop(socket, () => ({
+      result: { project: "CYC", actionId: 3, undoActionId: 4 },
+    }));
+    const events: unknown[] = [];
+    const track = (e: string, p: unknown) => events.push([e, p]);
+    expect(
+      await undoOperatorAction({ socket, actor: () => "小明" }, "CYC", 3, "edit_criteria", track),
+    ).toEqual({ kind: "ok" });
+    expect(server.asked[0]).toEqual({
+      method: "loop/operator/actions/undo",
+      params: { project: "CYC", actionId: 3, confirmed: true, actor: "小明" },
+    });
+    await server.close();
+    expect(await undoOperatorAction({ socket: sock() }, "CYC", 3, "weird", track)).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+    expect(await undoOperatorAction({ socket }, "CYC", 0, "note_dev", track)).toEqual({
+      kind: "failed",
+      reason: "refused",
+    });
+    expect(events).toEqual([
+      ["loop_operator_action_undone", { verb: "edit_criteria", result: "ok" }],
+      ["loop_operator_action_undone", { verb: "unknown", result: "failed" }],
+      ["loop_operator_action_undone", { verb: "note_dev", result: "failed" }],
+    ]);
+  });
 
   test("answerStats passes the call through and tracks the result word only", async () => {
     const seen: unknown[] = [];
