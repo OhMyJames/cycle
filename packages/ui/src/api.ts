@@ -932,8 +932,11 @@ export type AppEvent =
       cols: number;
       rows: number;
     }
-  /** A notification was pressed: show this session. */
-  | { type: "focus-session"; locationId: string; sessionId: string }
+  /**
+   * A notification was pressed: show this session. `focus: "pending-permission"` also asks to bring the session's
+   * waiting permission request into view; without it (older senders, other notices) only the session is shown.
+   */
+  | { type: "focus-session"; locationId: string; sessionId: string; focus?: "pending-permission" }
   /** A Loop notification was pressed: show this ticket on the Loop page (no `identifier`: only the Project). */
   | { type: "open-loop-ticket"; projectKey: string; identifier?: string }
   /** Loop's run state changed (the main process follows its event stream): the whole answer, replacing the last. */

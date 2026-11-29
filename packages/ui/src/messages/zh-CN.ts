@@ -1293,6 +1293,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "session.deleteTitle": "删除这个会话？",
   "session.deleteDescription": "它的全部历史会被永久移除。此操作无法撤销。",
   "session.deleteConfirm": "删除会话",
+  "session.notFound": "这个会话已不存在，无法打开。",
   "session.awayCannotOpen": "{location} 未连接，所以无法打开这个会话。",
   "trust.changeFailed": "无法更改这个文件夹的信任：{reason}",
   "defaults.save": "保存",

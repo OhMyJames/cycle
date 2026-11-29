@@ -2597,6 +2597,11 @@ button[data-slot="review-file"]:focus-visible {
   gap: 0.625rem;
 }
 
+[data-slot="permission"][data-located] {
+  outline: 2px solid var(--cycle-attention);
+  outline-offset: 2px;
+}
+
 [data-slot="permission-title"] {
   display: flex;
   align-items: center;

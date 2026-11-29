@@ -1435,6 +1435,7 @@ export const enUS = {
   "session.deleteTitle": "Delete this session?",
   "session.deleteDescription": "Its whole history is removed for good. This cannot be undone.",
   "session.deleteConfirm": "Delete session",
+  "session.notFound": "That session is no longer here, so it cannot be opened.",
   "session.awayCannotOpen": "{location} is not connected, so this session cannot be opened.",
   "trust.changeFailed": "The folder's trust could not be changed: {reason}",
   "defaults.save": "Save",

@@ -770,6 +770,7 @@ export type AppEvent = {
     type: "focus-session";
     locationId: string;
     sessionId: string;
+    focus?: "pending-permission";
 } | {
     type: "open-loop-ticket";
     projectKey: string;

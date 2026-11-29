@@ -1,10 +1,12 @@
+import { useEffect, useRef } from "react";
 import type { ConnectionState, PermissionRequest } from "../api.ts";
 import { type Conversation, subagentCallOf } from "../model/conversation.ts";
+import { viewKey } from "../store/index.ts";
 import { FormCard } from "./form.tsx";
 import { useI18n } from "./i18n.tsx";
 import { PermissionCard } from "./permission.tsx";
 import { StateBlock } from "./state-block.tsx";
-import { useAppStore } from "./store-context.tsx";
+import { useAppState, useAppStore } from "./store-context.tsx";
 import { toolDescription } from "./tool.tsx";
 
 /** What the sub-agent that asks was sent to do, as its own card titles it; undefined when that is not known. */
@@ -78,15 +80,35 @@ export function PendingRequest({
   permissions,
   conversation,
   connected,
+  sessionKey,
 }: {
+  /** The open session's key once its messages are loaded. */
+  sessionKey?: string | undefined;
   permissions: readonly PermissionRequest[];
   conversation: Conversation | undefined;
   connected: boolean;
 }) {
   const store = useAppStore();
   const request = permissions[0];
+  const locate = useAppState((s) => s.locatePermission);
+  const located =
+    locate !== undefined &&
+    sessionKey !== undefined &&
+    viewKey(locate.locationId, locate.sessionId) === sessionKey;
+  const root = useRef<HTMLDivElement>(null);
+  // A notification asked for the waiting request: once the session has loaded, bring its card into view and mark it a moment.
+  useEffect(() => {
+    if (!located) return;
+    store.clearLocatePermission();
+    const card = root.current?.querySelector<HTMLElement>('[data-slot="permission"]');
+    if (card == null) return;
+    card.scrollIntoView({ block: "center" });
+    card.focus({ preventScroll: true });
+    card.setAttribute("data-located", "");
+    setTimeout(() => card.removeAttribute("data-located"), 2000);
+  }, [located, store]);
   return (
-    <div data-slot="permissions">
+    <div ref={root} data-slot="permissions">
       {request === undefined ? null : request.form !== undefined ? (
         <FormCard
           key={request.key}
