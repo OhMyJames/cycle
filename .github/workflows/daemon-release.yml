@@ -17,6 +17,7 @@ on:
       - "**.md"
       - "docs/**"
       - ".agents/**"
+      - "deploy/**"
   pull_request:
     paths:
       - ".github/workflows/daemon-release.yml"

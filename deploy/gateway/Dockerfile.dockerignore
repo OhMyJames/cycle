@@ -1,0 +1,6 @@
+# Build context whitelist for deploy/gateway/Dockerfile (Docker BuildKit reads <Dockerfile>.dockerignore).
+*
+!package.json
+!bun.lock
+!cloud/gateway/package.json
+!cloud/gateway/src/**

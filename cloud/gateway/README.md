@@ -27,19 +27,9 @@ Cycle 云端控制面网关（CYC-578）：以机密客户端代理 Authentik OI
 3. Scopes 至少包含 `openid`、`email`、`profile`；签名密钥任选（RS256 即可）。
 4. 把 Client ID / Client Secret 填入 `CYCLE_GATEWAY_UPSTREAM_CLIENT_ID` / `_SECRET`，`CYCLE_GATEWAY_UPSTREAM_ISSUER` 填该应用的 issuer URL。
 
-## Caddy（infra-sgp，仅 NetBird 内网可达）
+## 生产部署与 Caddy（`infra-sgp`，仅 NetBird 内网可达）
 
-路径不需要改写，网关直接识别前缀：
-
-```caddy
-cycle.ops.shrimpdot.ai {
-	# 仅允许 NetBird 内网来源
-	@internal remote_ip <netbird-cidr>
-	handle /gateway* {
-		reverse_proxy @internal 127.0.0.1:8787
-	}
-}
-```
+容器镜像构建、Compose 编排、CI/CD 与回滚脚本见 [`deploy/gateway/RUNBOOK.md`](../../deploy/gateway/RUNBOOK.md)。`infra-sgp` 宿主机回环端口为 **`127.0.0.1:18170`**（`8787` 已被 `clawdotx-cloud` 占用），完整 Caddy 配置见 [`deploy/gateway/cycle.caddy.example`](../../deploy/gateway/cycle.caddy.example)。
 
 ## 在 Cycle Connectors 添加管理员 MCP
 
