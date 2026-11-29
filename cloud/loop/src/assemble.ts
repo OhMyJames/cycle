@@ -20,6 +20,7 @@ import {
   repoGitConfigPath,
 } from "./ports/git.ts";
 import { githubForge } from "./ports/github.ts";
+import { gitlabForge } from "./ports/gitlab.ts";
 import { DaemonSessions } from "./ports/sessions.ts";
 import { docsBaseOf } from "./pr.ts";
 import { type LoopFields, resolveLoopFields, resolveProject } from "./project.ts";
@@ -296,6 +297,22 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     plog(
       "warning: prReview is enabled but the repository slug cannot be resolved; it will stay idle",
     );
+  const forge =
+    file.repo?.forge === "gitlab"
+      ? gitlabForge({
+          url: effectiveRepoUrl ?? "",
+          token: file.repo.token ?? "",
+          ...(file.repo.mergeMethod !== undefined ? { mergeMethod: file.repo.mergeMethod } : {}),
+          ...(file.repo.ciChecks !== undefined ? { ciChecks: file.repo.ciChecks } : {}),
+          onRedact: (kinds) => onRedact(kinds, "forge"),
+        })
+      : githubForge({
+          exec: runCommand,
+          env: process.env,
+          ...(repoSlug !== undefined && repoSlug !== "repository" ? { repo: repoSlug } : {}),
+          ...(!dryRun ? { stateDir } : {}),
+          onRedact: (kinds) => onRedact(kinds, "forge"),
+        });
   const pipeline = new Pipeline({
     config: {
       ...config,
@@ -304,13 +321,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     tracker,
     sessions,
     exec: runCommand,
-    forge: githubForge({
-      exec: runCommand,
-      env: process.env,
-      ...(repoSlug !== undefined && repoSlug !== "repository" ? { repo: repoSlug } : {}),
-      ...(!dryRun ? { stateDir } : {}),
-      onRedact: (kinds) => onRedact(kinds, "forge"),
-    }),
+    forge,
     workspace: gitWorkspace({
       exec: runCommand,
       env: process.env,
