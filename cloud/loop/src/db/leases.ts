@@ -96,6 +96,11 @@ export class LeaseOps {
     this.#config = config;
   }
 
+  /** Heartbeat timeout in ms: a daemon silent for longer is unhealthy. */
+  get timeoutMs(): number {
+    return this.#config.heartbeatTimeoutMs;
+  }
+
   /** Registers a daemon, or refreshes its roles and capabilities; counts as a heartbeat. */
   registerDaemon(id: string, roles: readonly LeaseRole[], capabilities: readonly string[]): void {
     const at = this.#now().toISOString();

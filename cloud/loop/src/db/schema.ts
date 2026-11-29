@@ -224,6 +224,23 @@ export const MIGRATIONS: readonly string[] = [
   `CREATE UNIQUE INDEX node_leases_active_node ON node_leases (run_key, node_id) WHERE released_at IS NULL`,
   `CREATE UNIQUE INDEX node_leases_active_workspace ON node_leases (workspace_key) WHERE released_at IS NULL AND role = 'coder'`,
   `CREATE INDEX node_leases_owner ON node_leases (owner)`,
+  // CYC-575: the scheduling state of one graph node. `ready_at` is when it last became ready (the fairness key);
+  // a waiting node is not leased and comes back to ready at `wake_at` or when its `wait_ref` is signalled.
+  `CREATE TABLE node_slots (
+    run_key TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    workspace_key TEXT NOT NULL,
+    capability TEXT,
+    state TEXT NOT NULL,
+    ready_at TEXT NOT NULL,
+    wait_ref TEXT,
+    wake_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_key, node_id)
+  )`,
+  `CREATE INDEX node_slots_state ON node_slots (state, ready_at, node_id)`,
 ];
 
 /** The statements a migration may be made of. */

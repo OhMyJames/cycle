@@ -31,6 +31,7 @@ import {
 } from "../store.ts";
 import { DB_FILE, openDb } from "./db.ts";
 import { LeaseOps } from "./leases.ts";
+import { NodeScheduler } from "./scheduler.ts";
 
 /** Parses a JSON array column, treating anything unparseable or non-array as empty. */
 const parseJsonArray = (raw: string | null | undefined): unknown[] => {
@@ -1100,6 +1101,11 @@ export class SqliteStore implements LoopStore {
   leases(config?: ConcurrencyConfig): LeaseOps {
     if (config !== undefined) this.#ops.useConcurrency(config);
     return this.#ops.leases;
+  }
+
+  /** Node scheduling on top of the run leases (CYC-575). */
+  scheduler(): NodeScheduler {
+    return new NodeScheduler(this.#ops.db, this.#ops.now, this.#ops.leases);
   }
 
   /**
