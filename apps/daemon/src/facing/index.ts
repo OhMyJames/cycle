@@ -9,6 +9,7 @@ import { registerConnection } from "./connection.ts";
 import { registerConnectors } from "./connectors.ts";
 import type { Core, Me } from "./core.ts";
 import { registerFiles } from "./files.ts";
+import { registerGateway } from "./gateway.ts";
 import { registerPlugins } from "./plugins.ts";
 import { registerPrompts } from "./prompts.ts";
 import { registerProviders } from "./providers.ts";
@@ -33,6 +34,7 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
   registerStorage(app, core);
   registerAgentSetup(app, core, me);
   registerFiles(app, core);
+  registerGateway(app, core);
   registerTerminals(app, core, me);
   registerTrust(app, core);
   registerPlugins(app, core);

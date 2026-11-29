@@ -7,7 +7,7 @@ import { chmod, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { basename, dirname, join } from "node:path";
 import { parseSecretsFile, VARIABLE_NAME } from "@cycle/protocol";
 import { secureConfigFile } from "./config.ts";
-import { providersPath, secretsPath } from "./data-dir.ts";
+import { gatewayPath, providersPath, secretsPath } from "./data-dir.ts";
 
 /** What the file holds: nothing when there is none or it cannot be read. */
 export const readSecrets = async (dataDir: string): Promise<Record<string, string>> => {
@@ -118,13 +118,13 @@ export const removeSecret = async (dataDir: string, key: string): Promise<void> 
 };
 
 /**
- * The files an agent must not read: the secrets and the owner's provider keys, each by the path given and by where a
+ * The files an agent must not read: the secrets, the owner's provider keys and the gateway credential, each by the path given and by where a
  * symlink leads (`setSecret` writes through one). Absolute paths, for the agents' own deny rules. Specific files, not
  * `dataDir`: Claude's home is a folder in it.
  */
 export const protectedFiles = (dataDir: string): string[] => {
   const paths = new Set<string>();
-  for (const path of [secretsPath(dataDir), providersPath(dataDir)]) {
+  for (const path of [secretsPath(dataDir), providersPath(dataDir), gatewayPath(dataDir)]) {
     paths.add(path);
     try {
       paths.add(realpathSync(path));
