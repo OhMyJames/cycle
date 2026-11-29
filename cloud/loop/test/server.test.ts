@@ -916,6 +916,14 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
       if (this.failGet.has(number)) throw new Error("boom with secret text");
       return super.get(number);
     }
+    docReads = 0;
+    async listIssueDocuments() {
+      this.docReads++;
+      return [];
+    }
+    async getDocumentContent() {
+      return "";
+    }
     ready(n: number, column: number, labelIds: number[] = []) {
       this.seed(n, column, labelIds);
       Object.assign(this.issues.get(n) ?? {}, {
@@ -948,8 +956,8 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
       });
       socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })}\n`);
     });
-  const board = async () => {
-    clock += 60_000; // past the board cache
+  const board = async (advance = 16_000) => {
+    clock += advance; // past the board cache
     return LoopBoardSchema.parse((await ask("loop/board/get", { project: "CYC" })).result);
   };
   const cardOf = (b: Awaited<ReturnType<typeof board>>, key: string) =>
@@ -1039,7 +1047,7 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
   });
 
   test("cached by updatedAt: a second read does not get again; a changed updatedAt does", async () => {
-    await board();
+    await board(61_000); // every entry is old: this read checks them again and starts the clock
     t.gets = [];
     await board();
     expect(t.gets).toEqual([]);
@@ -1059,7 +1067,7 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
     t.gets = [];
     const again = await board();
     expect(cardOf(again, "CYC-20")?.eligibility?.ok).toBe(true);
-    expect(t.gets).toEqual([20]);
+    expect(t.gets).toContain(20);
   });
 
   test("a type the loop does not take, and an Epic parent, are decided without a get", async () => {
@@ -1077,6 +1085,44 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
     expect(cardOf(b, "CYC-31")?.eligibility?.codes).toEqual(["has_subtasks"]);
     expect(t.gets).not.toContain(30);
     expect(t.gets).not.toContain(31);
+  });
+
+  test("a blocker moving, with the card's updatedAt unchanged, is seen once the entry expires", async () => {
+    t.ready(40, 2);
+    Object.assign(t.issues.get(40) ?? {}, {
+      links: [{ kind: "blocks", direction: "inward", columnId: 3 }],
+    });
+    expect(cardOf(await board(), "CYC-40")?.eligibility?.codes).toEqual(["blocked_by_issue"]);
+    Object.assign(t.issues.get(40) ?? {}, {
+      links: [{ kind: "blocks", direction: "inward", columnId: 4 }],
+    });
+    expect(cardOf(await board(), "CYC-40")?.eligibility?.codes).toEqual(["blocked_by_issue"]);
+    expect(cardOf(await board(45_000), "CYC-40")?.eligibility).toEqual({
+      ok: true,
+      codes: [],
+      summary: null,
+    });
+  });
+
+  test("a 大档 card is checked again after 60 s", async () => {
+    t.labels.push({ id: 77, name: "完整流程" });
+    t.ready(50, 2, [77]);
+    t.gets = [];
+    const b = await board();
+    expect(cardOf(b, "CYC-50")?.eligibility?.codes).toContain("full_flow_docs");
+    expect(t.docReads).toBe(1);
+    await board();
+    expect(t.docReads).toBe(1);
+    await board(61_000);
+    expect(t.docReads).toBe(2);
+  });
+
+  test("an over-budget or failing card keeps its earlier answer while unchanged", async () => {
+    t.ready(60, 2);
+    expect(cardOf(await board(), "CYC-60")?.eligibility?.ok).toBe(true);
+    t.failGet.add(60);
+    expect(cardOf(await board(61_000), "CYC-60")?.eligibility?.ok).toBe(true);
+    t.failGet.clear();
   });
 
   test("past the budget, the rest are unknown", async () => {

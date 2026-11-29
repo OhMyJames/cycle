@@ -121,7 +121,7 @@ const invalid = (reason: string) => new ApiError(-32602, "Invalid params", reaso
 
 export const BOARD_TTL_MS = 15_000;
 /** A 大档 card's documents change without moving the issue's `updatedAt`, so its check expires. */
-export const ELIGIBILITY_FULL_FLOW_TTL_MS = 60_000;
+export const ELIGIBILITY_TTL_MS = 60_000;
 /** Deep checks (one `tracker.get` each, more for a 大档 card) one board read may start, and how many run at once. */
 export const ELIGIBILITY_BUDGET = 40;
 const ELIGIBILITY_CONCURRENCY = 8;
@@ -385,6 +385,8 @@ export class LoopApiHandler {
   readonly #boards = new Map<string, Cached>();
   /** Deep check results by project, then issue key; kept only for cards still on the board. */
   readonly #eligibility = new Map<string, Map<string, EligibilityEntry>>();
+  /** Bumped by every write call: a board read that started before it must not store what it found. */
+  readonly #eligibilityGeneration = new Map<string, number>();
   readonly #reading = new Map<string, Promise<LoopBoard>>();
   readonly #writing = new Map<string, Promise<unknown>>();
 
@@ -612,12 +614,18 @@ export class LoopApiHandler {
     };
     const kept = this.#eligibility.get(project.projectKey) ?? new Map<string, EligibilityEntry>();
     const next = new Map<string, EligibilityEntry>();
+    const generation = this.#eligibilityGeneration.get(project.projectKey) ?? 0;
     const now = this.#api.now().getTime();
     const pending: EligibilityCandidate[] = [];
     for (const candidate of candidates) {
       const { card, issue } = candidate;
       const structural = structuralEligibility(
-        { id: issue.id, typeId: issue.typeId, subtaskCount: issue.subtaskCount },
+        {
+          id: issue.id,
+          typeId: issue.typeId,
+          subtaskCount: issue.subtaskCount,
+          typeName: issue.typeId === null ? null : (setup.types.get(issue.typeId) ?? null),
+        },
         { allowedTypeIds, parentIds },
       );
       if (structural !== undefined) {
@@ -632,7 +640,7 @@ export class LoopApiHandler {
         entry.updatedAt !== null &&
         entry.updatedAt === updatedAt &&
         entry.fullFlow === fullFlow &&
-        (!fullFlow || now - entry.checkedAt < ELIGIBILITY_FULL_FLOW_TTL_MS);
+        now - entry.checkedAt < ELIGIBILITY_TTL_MS;
       if (fresh) {
         card.eligibility = entry.value;
         next.set(issue.key, entry);
@@ -643,12 +651,20 @@ export class LoopApiHandler {
       (a, b) => Number(b.stateType === "unstarted") - Number(a.stateType === "unstarted"),
     );
     const run = pending.slice(0, ELIGIBILITY_BUDGET);
-    for (const over of pending.slice(ELIGIBILITY_BUDGET))
-      over.card.eligibility = UNKNOWN_ELIGIBILITY;
+    // A card that cannot be checked now keeps its earlier answer while the card is unchanged, else says unknown.
+    const keepPrior = ({ card, issue }: EligibilityCandidate) => {
+      const prior = kept.get(issue.key);
+      if (prior !== undefined && prior.updatedAt !== null && prior.updatedAt === issue.updatedAt) {
+        card.eligibility = prior.value;
+        next.set(issue.key, prior);
+      } else card.eligibility = UNKNOWN_ELIGIBILITY;
+    };
+    for (const over of pending.slice(ELIGIBILITY_BUDGET)) keepPrior(over);
     let at = 0;
     const worker = async () => {
       while (at < run.length) {
-        const { card, issue } = run[at++] as EligibilityCandidate;
+        const candidate = run[at++] as EligibilityCandidate;
+        const { card, issue } = candidate;
         try {
           const full = await project.tracker.get(issue.number);
           const value = await deepEligibility(full, config, project.tracker);
@@ -661,8 +677,11 @@ export class LoopApiHandler {
               fullFlow: isFullFlowCard(full, config),
               value,
             });
-        } catch {
-          card.eligibility = UNKNOWN_ELIGIBILITY;
+        } catch (error) {
+          this.#api.log(
+            `eligibility check failed for ${project.projectKey} ${issue.key}: ${error instanceof Error ? error.name : typeof error}`,
+          );
+          keepPrior(candidate);
         }
       }
     };
@@ -670,7 +689,9 @@ export class LoopApiHandler {
       Array.from({ length: Math.min(ELIGIBILITY_CONCURRENCY, run.length) }, worker),
     );
     // Only cards still on the board are kept, so the cache cannot outgrow it.
-    this.#eligibility.set(project.projectKey, next);
+    // A write call that ran meanwhile cleared entries; what this read found may predate it.
+    if ((this.#eligibilityGeneration.get(project.projectKey) ?? 0) === generation)
+      this.#eligibility.set(project.projectKey, next);
   }
 
   // ---- ticket/get ----
@@ -1016,6 +1037,10 @@ export class LoopApiHandler {
     // The writes may have changed what the cards say: check them again on the next read.
     const kept = this.#eligibility.get(project.projectKey);
     for (const key of keys) kept?.delete(key);
+    this.#eligibilityGeneration.set(
+      project.projectKey,
+      (this.#eligibilityGeneration.get(project.projectKey) ?? 0) + 1,
+    );
     this.#boards.delete(project.projectKey);
     return { results };
   }

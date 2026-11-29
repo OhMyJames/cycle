@@ -1,7 +1,9 @@
 // 能不能交给 Loop (CYC-557): the board's answer to "will the loop take this card", built from the same rules the loop
-// itself applies (`select.ts`, `preflight.ts`, `full-flow.ts`) and never a second copy of them. Pure: the caller reads the
-// tracker (the board row for the structure check, `tracker.get` for the deep one) and caches. A summary is a fixed short
-// phrase per code; no description, comment, document or error text is ever put in it.
+// itself applies (`select.ts`, `preflight.ts`, `full-flow.ts`) and never a second copy of them. It judges the card's
+// content only: the `auto` and `Loop 跳过` labels that `select.ts` also checks are not part of it, so `ok` means the
+// content passes, not that the loop will take it now. Pure: the caller reads the tracker (the board row for the
+// structure check, `tracker.get` for the deep one) and caches. A summary is a fixed short phrase per code (a type name
+// is the one tracker word in it); no description, comment, document or error text is ever put in it.
 
 import type { LoopCardEligibility, LoopEligibilityReasonCode } from "@cycle/protocol/loop";
 import { fullFlowPreflight, isFullFlow } from "./full-flow.ts";
@@ -61,6 +63,8 @@ export type EligibilityRow = {
   id: number;
   typeId: number | null;
   subtaskCount: number | null;
+  /** The type's name, to say which type it is; absent when unknown. */
+  typeName?: string | null;
 };
 
 /**
@@ -72,7 +76,10 @@ export const structuralEligibility = (
   rules: EligibilityRules,
 ): LoopCardEligibility | undefined => {
   if (row.typeId === null || !rules.allowedTypeIds.includes(row.typeId)) {
-    return ineligible(["unsupported_type"]);
+    const name = row.typeName?.trim().slice(0, 30);
+    return ineligible(["unsupported_type"], {
+      unsupported_type: name ? `类型 ${name} 不是 Loop 处理的类型` : "未设置类型",
+    });
   }
   if (rules.parentIds.has(row.id) || (row.subtaskCount !== null && row.subtaskCount > 0)) {
     return ineligible(["has_subtasks"]);
