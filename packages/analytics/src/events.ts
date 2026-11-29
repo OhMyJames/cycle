@@ -225,6 +225,8 @@ export const EVENTS = {
   }),
   /** The Timeline page read a Loop Project's chronological progress (CYC-534): only whether it worked. */
   loop_timeline_read: o({ result: z.enum(["ok", "no_server", "unreachable"]) }),
+  /** The Console read a Loop Project's headline metrics (`loop/stats/get`, CYC-391): only whether it worked. */
+  loop_stats_read: o({ result: z.enum(["ok", "unsupported", "no_server", "unreachable"]) }),
   /** The person changed a status or kind filter on the Loop Timeline page (CYC-534); never search text or ticket keys. */
   loop_timeline_filtered: o({
     status: z.enum(["all", "active", "attention"]),

@@ -25,6 +25,7 @@ import type {
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopStatsAnswer,
   LoopTicketAnswer,
   LoopTimelineAnswer,
   PlanUsage,
@@ -99,6 +100,8 @@ export const fakeBridge = (
       string,
       LoopTimelineAnswer | ((opts?: { limit?: number; before?: string }) => LoopTimelineAnswer)
     >;
+    /** Per-project Loop stats answer (CYC-391); default `unsupported`. */
+    loopStatsAnswers?: Record<string, LoopStatsAnswer>;
     loopTickets?: Record<string, LoopTicketAnswer>;
     loopRunDetails?: Record<string, LoopRunAnswer>;
     loopCancelRun?: LoopCancelRunResult;
@@ -739,6 +742,11 @@ export const fakeBridge = (
         if (typeof entry === "function") return entry(opts);
         return entry ?? { kind: "no_server" };
       },
+    ),
+    loopStats: record(
+      "loopStats",
+      async (projectKey: string): Promise<LoopStatsAnswer> =>
+        options.loopStatsAnswers?.[projectKey] ?? { kind: "unsupported" },
     ),
     loopTicket: record(
       "loopTicket",

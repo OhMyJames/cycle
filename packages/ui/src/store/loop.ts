@@ -16,6 +16,8 @@ import type {
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopStats,
+  LoopStatsAnswer,
   LoopSurface,
   LoopTicketAnswer,
   LoopTimelineAnswer,
@@ -48,6 +50,11 @@ export type LoopState = {
   boards: Record<string, LoopBoardAnswer | "loading">;
   /** Each Project's chronological Loop timeline (CYC-534). */
   timelines: Record<string, LoopTimelineState>;
+  /**
+   * Each Project's headline metrics (CYC-391). Absent until read; `null` when the server is older, unreachable or the
+   * Project has no runs yet, so the Console draws nothing.
+   */
+  stats: Record<string, LoopStats | null>;
   /** Known Loop session IDs reported by the Loop server per Project (smoothly hides legacy Loop sessions). */
   knownSessions: Record<string, string[]>;
   /** Each Project's Notices as last read. They are derived from state by main, so a read replaces the last whole. */
@@ -66,6 +73,7 @@ export const initialLoop = (): LoopState => ({
   workspaceRepos: {},
   boards: {},
   timelines: {},
+  stats: {},
   knownSessions: {},
   notices: {},
   activity: {},
@@ -163,6 +171,25 @@ export class LoopSlice {
         void this.loadBoard(key);
       if (state.notices[key] !== undefined) void this.loadNotices(key);
     }
+  };
+
+  readonly #statsAsk = new Map<string, number>();
+
+  /** Reads a Project's metrics for the Console strip. Never throws; a failed read keeps what was last shown. */
+  loadStats = async (projectKey: string): Promise<void> => {
+    const ask = (this.#statsAsk.get(projectKey) ?? 0) + 1;
+    this.#statsAsk.set(projectKey, ask);
+    const answer: LoopStatsAnswer = await this.#kit.bridge
+      .loopStats(projectKey)
+      .catch(() => ({ kind: "unreachable" }) as const);
+    if (this.#statsAsk.get(projectKey) !== ask) return;
+    if (answer.kind === "unreachable" || answer.kind === "no_server") {
+      if (projectKey in this.#kit.state().loop.stats) return;
+    }
+    const next = answer.kind === "ok" && answer.stats.runs > 0 ? answer.stats : null;
+    this.#kit.set((s) => ({
+      loop: { ...s.loop, stats: { ...s.loop.stats, [projectKey]: next } },
+    }));
   };
 
   readonly #timelineAsk = new Map<string, number>();

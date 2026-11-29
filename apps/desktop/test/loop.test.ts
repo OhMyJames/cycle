@@ -12,6 +12,7 @@ import {
   answerNotices,
   answerRun,
   answerRuns,
+  answerStats,
   answerTicket,
   answerTimeline,
   type Called,
@@ -1661,5 +1662,75 @@ describe("timeline (loop/timeline/list, CYC-534)", () => {
     );
     expect(noServer).toEqual({ kind: "no_server" });
     expect(tracked[1]).toEqual(["loop_timeline_read", { result: "no_server" }]);
+  });
+});
+
+describe("stats (loop/stats/get, CYC-391)", () => {
+  const stats = {
+    project: "CYC",
+    runs: 4,
+    delivered: 3,
+    autoMerged: 2,
+    autonomousCompletionRate: 0.5,
+    interventionRate: 0.25,
+    reworkRate: 0.25,
+    firstPassRate: 0.75,
+    durationMs: { median: 60000, p90: 120000 },
+    reworkByStage: {
+      verify: { events: 1, runs: 1 },
+      qa: { events: 0, runs: 0 },
+      ci: { events: 0, runs: 0 },
+      review: { events: 0, runs: 0 },
+      other: { events: 0, runs: 0 },
+    },
+  };
+
+  test("answerStats passes the call through and tracks the result word only", async () => {
+    const seen: unknown[] = [];
+    const tracked: [string, Record<string, unknown>][] = [];
+    const path = sock();
+    const srv = await fakeLoop(path, (asked) => {
+      seen.push([asked.method, asked.params]);
+      return { result: stats };
+    });
+    try {
+      const answer = await answerStats({ socket: path }, "CYC", (e, p) => tracked.push([e, p]));
+      expect(answer).toEqual({ kind: "ok", stats });
+      expect(seen).toEqual([["loop/stats/get", { project: "CYC" }]]);
+      expect(tracked).toEqual([["loop_stats_read", { result: "ok" }]]);
+    } finally {
+      srv.close();
+    }
+  });
+
+  test("answerStats maps Method not found to unsupported, and a missing server to no_server", async () => {
+    const tracked: [string, Record<string, unknown>][] = [];
+    const path = sock();
+    const srv = await fakeLoop(path, () => ({ error: { code: -32601 } }));
+    try {
+      expect(await answerStats({ socket: path }, "CYC", (e, p) => tracked.push([e, p]))).toEqual({
+        kind: "unsupported",
+      });
+    } finally {
+      srv.close();
+    }
+    expect(
+      await answerStats({ socket: join(dir, "missing-stats.sock") }, "CYC", (e, p) =>
+        tracked.push([e, p]),
+      ),
+    ).toEqual({ kind: "no_server" });
+    expect(await answerStats(undefined, "CYC", (e, p) => tracked.push([e, p]))).toEqual({
+      kind: "no_server",
+    });
+    expect(await answerStats({ socket: path }, 5, (e, p) => tracked.push([e, p]))).toEqual({
+      kind: "unreachable",
+    });
+    expect(tracked.map(([, p]) => p.result)).toEqual([
+      "unsupported",
+      "no_server",
+      "no_server",
+      "unreachable",
+    ]);
+    expect(JSON.stringify(tracked)).not.toContain("CYC");
   });
 });
