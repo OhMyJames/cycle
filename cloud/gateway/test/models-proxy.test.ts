@@ -754,6 +754,88 @@ describe("SSE streaming passthrough and abort cancellation", () => {
     expect(await res?.json()).toMatchObject({ error: { type: "upstream_unreachable" } });
   });
 
+  test("bounds stalled upstream headers with upstreamHeadersTimeoutMs without aborting active streams", async () => {
+    const auth = createAuthenticator({ store, key, baseUrl: BASE_URL });
+
+    // 1. Upstream stalls before sending headers -> aborts after upstreamHeadersTimeoutMs and returns 502 upstream_unreachable
+    const stalledProxy = createModelsProxy({
+      auth,
+      bifrost: {
+        url: mockBaseUrl,
+        apiKey: BIFROST_API_KEY,
+        modelsTtlMs: 60_000,
+        modelsTimeoutMs: 5_000,
+      },
+      upstreamHeadersTimeoutMs: 50,
+      fetch: (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }),
+    });
+
+    const started = Date.now();
+    const stalledRes = await stalledProxy.handle(
+      new Request(`${BASE_URL}/v1/responses`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${CLIENT_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "magpie/gpt-6.1-sol", stream: true }),
+      }),
+      "/v1/responses",
+    );
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(stalledRes?.status).toBe(502);
+    expect(await stalledRes?.json()).toMatchObject({ error: { type: "upstream_unreachable" } });
+
+    // 2. Upstream sends headers promptly, then pauses longer than upstreamHeadersTimeoutMs between chunks -> stream completes normally
+    const streamingProxy = createModelsProxy({
+      auth,
+      bifrost: {
+        url: mockBaseUrl,
+        apiKey: BIFROST_API_KEY,
+        modelsTtlMs: 60_000,
+        modelsTimeoutMs: 5_000,
+      },
+      upstreamHeadersTimeoutMs: 50,
+      fetch: async (_url, init) => {
+        const encoder = new TextEncoder();
+        const body = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(encoder.encode('data: {"delta":"first"}\n\n'));
+            await Bun.sleep(100);
+            expect(init?.signal?.aborted).toBe(false);
+            controller.enqueue(encoder.encode('data: {"delta":"second"}\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+
+    const streamRes = await streamingProxy.handle(
+      new Request(`${BASE_URL}/v1/responses`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${CLIENT_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "magpie/gpt-6.1-sol", stream: true }),
+      }),
+      "/v1/responses",
+    );
+    expect(streamRes?.status).toBe(200);
+    const streamText = await streamRes?.text();
+    expect(streamText).toContain('{"delta":"first"}');
+    expect(streamText).toContain('{"delta":"second"}');
+  });
+
   test("cancelling client SSE reader mid-stream cancels the upstream response body", async () => {
     let upstreamCancelled!: () => void;
     const cancelledPromise = new Promise<boolean>((resolve) => {
@@ -804,7 +886,7 @@ describe("SSE streaming passthrough and abort cancellation", () => {
 });
 
 describe("upstream error normalization and secret scrubbing", () => {
-  test("maps upstream 401 and default/unrecognised 403 bodies to 502 upstream_auth_error and logs auth failure", async () => {
+  test("maps all upstream 401 and 403 responses to 502 upstream_auth_error and logs auth failure", async () => {
     const originalError = console.error;
     const errors: unknown[][] = [];
     console.error = (...args) => errors.push(args);
@@ -834,6 +916,33 @@ describe("upstream error normalization and secret scrubbing", () => {
                 },
               },
               { status: 403, headers: { "x-bifrost-trace-id": "tr-403-auth" } },
+            ),
+        },
+        {
+          name: "403 permission_error / model_not_allowed",
+          build: () =>
+            Response.json(
+              {
+                error: {
+                  type: "permission_error",
+                  code: "model_not_allowed",
+                  message: `Model magpie/restricted is not allowed for key ${BIFROST_API_KEY}`,
+                },
+              },
+              { status: 403, headers: { "x-bifrost-trace-id": "tr-403-perm" } },
+            ),
+        },
+        {
+          name: "403 unauthorized_model",
+          build: () =>
+            Response.json(
+              {
+                error: {
+                  code: "unauthorized_model",
+                  message: `Model magpie/restricted requires approval (${BIFROST_API_KEY})`,
+                },
+              },
+              { status: 403, headers: { "x-bifrost-trace-id": "tr-403-unauth-model" } },
             ),
         },
         {
@@ -897,71 +1006,6 @@ describe("upstream error normalization and secret scrubbing", () => {
       for (const args of errors) {
         expect(String(args[0])).toBe("bifrost upstream auth failed");
       }
-    } finally {
-      console.error = originalError;
-    }
-  });
-
-  test("maps explicit permission-denial upstream 403s to 403 forbidden without auth alert", async () => {
-    const originalError = console.error;
-    const errors: unknown[][] = [];
-    console.error = (...args) => errors.push(args);
-    try {
-      const cases = [
-        {
-          payload: {
-            error: {
-              type: "permission_error",
-              code: "model_not_allowed",
-              message: `Model magpie/restricted is not allowed for key ${BIFROST_API_KEY}`,
-            },
-          },
-          expectedCode: "model_not_allowed",
-          traceId: "tr-gov-403",
-        },
-        {
-          payload: {
-            error: {
-              code: "unauthorized_model",
-              message: `Model magpie/restricted requires approval (${BIFROST_API_KEY})`,
-            },
-          },
-          expectedCode: "unauthorized_model",
-          traceId: "tr-unauth-model-403",
-        },
-      ];
-
-      for (const tc of cases) {
-        nextHandler = () =>
-          Response.json(tc.payload, {
-            status: 403,
-            headers: { "x-bifrost-trace-id": tc.traceId },
-          });
-        const proxy = makeProxy();
-        const res = await proxy.handle(
-          new Request(`${BASE_URL}/v1/responses`, {
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${CLIENT_TOKEN}`,
-              "content-type": "application/json",
-            },
-            body: JSON.stringify({ model: "magpie/restricted" }),
-          }),
-          "/v1/responses",
-        );
-        expect(res?.status).toBe(403);
-        expect(res?.headers.get("x-bifrost-trace-id")).toBe(tc.traceId);
-        const text = await res?.text();
-        expect(text).not.toContain(BIFROST_API_KEY);
-        expect(text).not.toContain(CLIENT_TOKEN);
-        expect(JSON.parse(text ?? "{}")).toMatchObject({
-          error: {
-            type: "forbidden",
-            code: tc.expectedCode,
-          },
-        });
-      }
-      expect(errors.length).toBe(0);
     } finally {
       console.error = originalError;
     }

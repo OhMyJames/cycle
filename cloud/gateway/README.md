@@ -28,8 +28,8 @@ Cycle 云端控制面网关（CYC-578 / CYC-585）：以机密客户端代理 Au
 
 配置 `CYCLE_GATEWAY_BIFROST_URL`（以及可选的 `CYCLE_GATEWAY_BIFROST_API_KEY`）后，网关对外暴露三个 OpenAI 兼容端点，统一使用 `cyc_gw_` 环境凭证或 OIDC 签发的 `access_token`（`Authorization: Bearer ...`）鉴权：
 
-- `GET <base>/v1/models`（支持 `?refresh=1` / `?refresh=true` 绕过缓存刷新）：拉取并缓存 Bifrost 模型目录（带单飞合并），过滤 `typesafe/*` 非对话模型并输出含 `cycle` 元数据的标准化清单。
-- `POST <base>/v1/responses` 与 `POST <base>/v1/chat/completions`：校验 20 MB 请求体上限，自动完成兼容修补（剥离 `service_tier` 与 Responses 的 `prompt_cache_*`、补齐 `output_text.logprobs: []`），强制注入空 `x-bf-mcp-include-*` 头与 `x-cycle-user-id`（不透传客户端 `Authorization` / `Cookie` / `x-bf-*`），零缓冲透传 SSE 流并传播取消信号；上游 `401`（及认证类 `403`）隔离映射为 `502 upstream_auth_error`，非认证类 `403` 返回 `403 forbidden`，所有错误响应自动脱敏上游密钥。
+- `GET <base>/v1/models`（支持 `?refresh=1` / `?refresh=true` 绕过缓存刷新）：拉取并缓存 Bifrost 模型目录（带单飞合并），过滤 `typesafe/*` 非对话模型并输出含 `cycle` 元数据的标准化清单；上游目录 `404` 映射为 `502 gateway_error`（区分于推理接口的 `404 model_not_found`）。
+- `POST <base>/v1/responses` 与 `POST <base>/v1/chat/completions`：校验 20 MB 请求体上限，自动完成兼容修补（剥离 `service_tier` 与 Responses 的 `prompt_cache_*`、补齐 `output_text.logprobs: []`），强制注入空 `x-bf-mcp-include-*` 头与 `x-cycle-user-id`（不透传客户端 `Authorization` / `Cookie` / `x-bf-*`），零缓冲透传 SSE 流并传播取消信号；上游所有 `401` / `403` 统一隔离映射为 `502 upstream_auth_error`（不向客户端透传，保持模型端点 `403` 仅表示 `account_disabled`），所有错误响应自动脱敏上游密钥。
 
 ## Authentik 机密客户端
 

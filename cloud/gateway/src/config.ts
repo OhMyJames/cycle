@@ -109,6 +109,20 @@ export function loadConfig(
 
   const bifrostUrlRaw = env.CYCLE_GATEWAY_BIFROST_URL?.trim();
   const bifrostApiKey = env.CYCLE_GATEWAY_BIFROST_API_KEY?.trim();
+  if (!bifrostUrlRaw) {
+    const ignoredBifrostVars = [
+      ["CYCLE_GATEWAY_BIFROST_API_KEY", env.CYCLE_GATEWAY_BIFROST_API_KEY],
+      ["CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS", env.CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS],
+      ["CYCLE_GATEWAY_BIFROST_TIMEOUT_MS", env.CYCLE_GATEWAY_BIFROST_TIMEOUT_MS],
+    ]
+      .filter(([, value]) => Boolean(value?.trim()))
+      .map(([name]) => name);
+    if (ignoredBifrostVars.length > 0) {
+      console.warn(
+        `CYCLE_GATEWAY_BIFROST_URL is not set; ignoring ${ignoredBifrostVars.join(", ")} (team model proxy disabled)`,
+      );
+    }
+  }
   const bifrost: BifrostConfig | undefined = bifrostUrlRaw
     ? {
         url: normalizeUrl(bifrostUrlRaw, "CYCLE_GATEWAY_BIFROST_URL", { rejectUserinfo: true })

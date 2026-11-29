@@ -1,6 +1,6 @@
 import type { BifrostConfig } from "../config.ts";
 import type { BrokerFetch } from "../oidc-broker.ts";
-import { scrub } from "./compat.ts";
+import { MAX_UPSTREAM_ERROR_BYTES, readBoundedText, readErrorTextSafe } from "./compat.ts";
 
 export type ModelApi = "openai-responses" | "openai-completions";
 export type ModelInputModality = "text" | "image";
@@ -64,6 +64,7 @@ export class CatalogUpstreamError extends Error {
 
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 16_384;
+const MAX_CATALOG_BODY_BYTES = 4 * 1024 * 1024;
 
 const STANDARD_EFFORTS: readonly string[] = ["low", "medium", "high"];
 const OPUS_EFFORTS: readonly string[] = ["low", "medium", "high", "max"];
@@ -374,10 +375,9 @@ export function createModelsCatalog(deps: {
 
     const traceId = response.headers.get("x-bifrost-trace-id") ?? undefined;
     const retryAfter = response.headers.get("retry-after") ?? undefined;
-    const rawText = await response.text().catch(() => "");
-    const safeText = scrub(rawText, [config.apiKey]);
 
     if (!response.ok) {
+      const safeText = await readErrorTextSafe(response, MAX_UPSTREAM_ERROR_BYTES, [config.apiKey]);
       throw new CatalogUpstreamError("upstream model catalog returned an error", {
         status: response.status,
         bodyText: safeText,
@@ -386,9 +386,25 @@ export function createModelsCatalog(deps: {
       });
     }
 
+    let read: { text: string; truncated: boolean };
+    try {
+      read = await readBoundedText(response, MAX_CATALOG_BODY_BYTES);
+    } catch {
+      throw new CatalogUpstreamError("failed while reading upstream model catalog", {
+        network: true,
+        traceId,
+      });
+    }
+    if (read.truncated) {
+      throw new CatalogUpstreamError("upstream model catalog exceeded size limit", {
+        status: 502,
+        traceId,
+      });
+    }
+
     let parsed: unknown;
     try {
-      parsed = JSON.parse(rawText);
+      parsed = JSON.parse(read.text);
     } catch {
       throw new CatalogUpstreamError("upstream model catalog returned invalid JSON", {
         status: 502,

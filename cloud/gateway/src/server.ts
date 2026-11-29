@@ -25,6 +25,31 @@ const notFound = () =>
     headers: { "content-type": "application/json" },
   });
 
+/**
+ * Stops listening for new requests and waits up to `graceMs` for in-flight requests to drain,
+ * then forcefully closes remaining connections (such as long-lived SSE streams) so shutdown
+ * finishes cleanly before the container stop grace period expires.
+ */
+export async function stopServerGracefully(
+  server: { stop(closeActiveConnections?: boolean): Promise<void> | void },
+  graceMs = 5_000,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const graceful = Promise.resolve(server.stop(false));
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve();
+    }, graceMs);
+  });
+  await Promise.race([graceful, deadline]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (timedOut) {
+    await server.stop(true);
+  }
+}
+
 /** Returns the fetch handler: strips basePath, routes, sanitises errors. */
 export function createGatewayHandler(deps: {
   config: GatewayConfig;

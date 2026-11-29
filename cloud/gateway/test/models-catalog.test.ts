@@ -8,6 +8,7 @@ import {
 } from "../src/models/catalog.ts";
 import {
   BIFROST_NO_MCP_HEADERS,
+  readErrorTextSafe,
   sanitizeInferenceBody,
   scrub,
   withAnswerLogprobs,
@@ -632,6 +633,119 @@ describe("createModelsCatalog caching and single-flight", () => {
     expect(ok.length).toBe(1);
     expect(calls).toBe(3);
   });
+
+  test("reports mid-body stream failure or timeout on 200 catalog as network error (upstream_unreachable)", async () => {
+    const catalog = createModelsCatalog({
+      config: bifrostConfig({ modelsTimeoutMs: 50 }),
+      fetch: async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"data":['));
+          },
+          pull(controller) {
+            controller.error(new DOMException("The operation timed out.", "TimeoutError"));
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/json", "x-bifrost-trace-id": "tr-body-timeout" },
+        });
+      },
+    });
+
+    await expect(catalog.getModels()).rejects.toMatchObject({
+      name: "CatalogUpstreamError",
+      network: true,
+      traceId: "tr-body-timeout",
+    });
+  });
+
+  test("bounds 200 catalog body reads and cancels oversized catalog streams", async () => {
+    let pulledChunks = 0;
+    let cancelled = false;
+    const chunk = new Uint8Array(256 * 1024).fill(0x20);
+
+    const catalog = createModelsCatalog({
+      config: bifrostConfig(),
+      fetch: async () => {
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (pulledChunks < 64) {
+              pulledChunks++;
+              controller.enqueue(chunk);
+              return;
+            }
+            controller.close();
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/json", "x-bifrost-trace-id": "tr-huge-cat" },
+        });
+      },
+    });
+
+    await expect(catalog.getModels()).rejects.toMatchObject({
+      name: "CatalogUpstreamError",
+      network: false,
+      status: 502,
+      traceId: "tr-huge-cat",
+    });
+    expect(cancelled).toBe(true);
+    expect(pulledChunks).toBeLessThanOrEqual(20);
+  });
+
+  test("bounds non-2xx catalog error body reads and scrubs secrets", async () => {
+    let pulledChunks = 0;
+    let cancelled = false;
+    const chunk = new Uint8Array(16 * 1024).fill(0x78);
+
+    const catalog = createModelsCatalog({
+      config: bifrostConfig(),
+      fetch: async () => {
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (pulledChunks === 0) {
+              pulledChunks++;
+              controller.enqueue(new TextEncoder().encode("fail bf-secret-key-12345 "));
+              return;
+            }
+            if (pulledChunks < 32) {
+              pulledChunks++;
+              controller.enqueue(chunk);
+              return;
+            }
+            controller.close();
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(body, {
+          status: 500,
+          headers: { "content-type": "text/plain", "x-bifrost-trace-id": "tr-cat-big-err" },
+        });
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await catalog.getModels();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(CatalogUpstreamError);
+    const upErr = caught as CatalogUpstreamError;
+    expect(upErr.status).toBe(500);
+    expect(upErr.traceId).toBe("tr-cat-big-err");
+    expect(upErr.bodyText).not.toContain("bf-secret-key-12345");
+    expect(upErr.bodyText).toContain("***");
+    expect(cancelled).toBe(true);
+    expect(pulledChunks).toBeLessThanOrEqual(6);
+  });
 });
 
 describe("compat request sanitization and scrubbing", () => {
@@ -756,5 +870,21 @@ describe("compat request sanitization and scrubbing", () => {
       ]),
     ).toBe("auth failed for *** and *** and ***");
     expect(scrub("no secrets here", ["missing"])).toBe("no secrets here");
+  });
+
+  test("readErrorTextSafe scrubs secrets that straddle the byte limit or the extended read boundary", async () => {
+    const secret = "bf-super-secret-token-9999";
+    // 1. Secret starts 10 bytes before maxBytes (straddles maxBytes)
+    const straddlingLimit = `${"a".repeat(22)}${secret}${"z".repeat(40)}`;
+    const out1 = await readErrorTextSafe(new Response(straddlingLimit), 32, [secret]);
+    expect(out1).not.toContain(secret);
+    expect(out1).not.toContain("bf-super-s");
+    expect(out1).toContain("***");
+
+    // 2. Secret starts right before maxBytes + secret.length (straddles the extended cut)
+    const straddlingExtended = `${"b".repeat(32 + secret.length - 10)}${secret}${"y".repeat(40)}`;
+    const out2 = await readErrorTextSafe(new Response(straddlingExtended), 32, [secret]);
+    expect(out2).not.toContain(secret);
+    expect(out2).not.toContain("bf-super-s");
   });
 });

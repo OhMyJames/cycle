@@ -10,12 +10,14 @@ import {
 import {
   BIFROST_NO_MCP_HEADERS,
   type InferenceEndpoint,
+  MAX_UPSTREAM_ERROR_BYTES,
+  readErrorTextSafe,
   sanitizeInferenceBody,
   scrub,
 } from "./compat.ts";
 
 const MAX_INFERENCE_BODY_BYTES = 20 * 1024 * 1024;
-const MAX_UPSTREAM_ERROR_BYTES = 64 * 1024;
+const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_ACCEPT = "text/event-stream, application/json";
 const WWW_AUTHENTICATE = 'Bearer realm="cycle-gateway"';
 
@@ -112,27 +114,6 @@ function parseUpstreamError(safeText: string): ParsedUpstreamError {
 
 type UpstreamEndpointKind = "catalog" | "inference";
 
-const PERMISSION_ERROR_TYPES = new Set([
-  "permission_error",
-  "permission_denied",
-  "policy_violation",
-  "governance_error",
-]);
-
-const PERMISSION_ERROR_CODES = new Set([
-  "model_not_allowed",
-  "model_access_denied",
-  "forbidden_model",
-  "unauthorized_model",
-  "provider_not_allowed",
-  "permission_denied",
-  "policy_violation",
-]);
-
-function isUpstreamPermissionError(typeLower: string, codeLower: string): boolean {
-  return PERMISSION_ERROR_TYPES.has(typeLower) || PERMISSION_ERROR_CODES.has(codeLower);
-}
-
 function mapUpstreamError(input: {
   endpoint: UpstreamEndpointKind;
   status?: number | undefined;
@@ -179,20 +160,7 @@ function mapUpstreamError(input: {
     );
   }
 
-  // Explicit governance / model permission 403s stay 403 forbidden without false credential alerts.
-  if (status === 403 && isUpstreamPermissionError(typeLower, codeLower)) {
-    return errorResponse(
-      403,
-      "forbidden",
-      parsed.message ?? "Upstream model gateway denied access to the requested resource.",
-      {
-        headers: baseHeaders,
-        ...(parsed.code ? { code: parsed.code } : {}),
-      },
-    );
-  }
-
-  // Upstream 401 and any other 403 (plain/HTML/empty/auth-error) mean the gateway's own Bifrost key failed — never forward 401/403 to clients.
+  // Upstream 401/403 reflect the gateway's own Bifrost credential, never the caller's token or account status.
   if (status === 401 || status === 403) {
     console.error("bifrost upstream auth failed");
     return errorResponse(
@@ -298,31 +266,6 @@ async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Bo
   return { ok: true, text: Buffer.concat(chunks).toString("utf8") };
 }
 
-async function readTextWithLimit(response: Response, maxBytes: number): Promise<string> {
-  if (response.body === null) return "";
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      if (total + value.byteLength > maxBytes) {
-        const remaining = maxBytes - total;
-        if (remaining > 0) chunks.push(value.subarray(0, remaining));
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } catch {
-    await reader.cancel().catch(() => {});
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
-
 export type RequestTimeoutControl = {
   timeout(request: Request, seconds: number): void;
 };
@@ -337,9 +280,12 @@ export function createModelsProxy(deps: {
   bifrost?: BifrostConfig;
   fetch?: BrokerFetch;
   now?: () => number;
+  upstreamHeadersTimeoutMs?: number;
 }): ModelsProxy {
   const { auth, bifrost } = deps;
   const doFetch: BrokerFetch = deps.fetch ?? ((url, init) => fetch(url, init));
+  const upstreamHeadersTimeoutMs =
+    deps.upstreamHeadersTimeoutMs ?? DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS;
   const catalog: ModelsCatalog | null = bifrost
     ? createModelsCatalog({
         config: bifrost,
@@ -442,6 +388,11 @@ export function createModelsProxy(deps: {
     }
 
     const upstreamUrl = `${bifrost.url.replace(/\/+$/, "")}${path}`;
+    // Bound only the wait for upstream response headers so a hung socket cannot leak forever,
+    // while clearing the timer as soon as headers arrive so long SSE streams are never cut.
+    const headersController = new AbortController();
+    const headersTimer = setTimeout(() => headersController.abort(), upstreamHeadersTimeoutMs);
+    const upstreamSignal = AbortSignal.any([request.signal, headersController.signal]);
     let upstream: Response;
     try {
       upstream = await doFetch(upstreamUrl, {
@@ -449,7 +400,7 @@ export function createModelsProxy(deps: {
         headers: upstreamHeaders,
         body: JSON.stringify(sanitized),
         redirect: "error",
-        signal: request.signal,
+        signal: upstreamSignal,
       });
     } catch {
       return mapUpstreamError({
@@ -458,11 +409,16 @@ export function createModelsProxy(deps: {
         network: true,
         secrets: [bifrost.apiKey, clientToken],
       });
+    } finally {
+      clearTimeout(headersTimer);
     }
 
     const traceId = upstream.headers.get("x-bifrost-trace-id") ?? undefined;
     if (!upstream.ok) {
-      const rawText = await readTextWithLimit(upstream, MAX_UPSTREAM_ERROR_BYTES);
+      const rawText = await readErrorTextSafe(upstream, MAX_UPSTREAM_ERROR_BYTES, [
+        bifrost.apiKey,
+        clientToken,
+      ]);
       return mapUpstreamError({
         endpoint: "inference",
         status: upstream.status,

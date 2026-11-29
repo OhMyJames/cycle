@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/config.ts";
 import { generateSigningKey } from "../src/keys.ts";
 import { sha256Hex } from "../src/oidc-broker.ts";
-import { createGatewayHandler } from "../src/server.ts";
+import { createGatewayHandler, stopServerGracefully } from "../src/server.ts";
 import { SqliteGatewayStore } from "../src/store/sqlite.ts";
 
 let store: SqliteGatewayStore;
@@ -337,6 +337,39 @@ describe("routing under /gateway", () => {
     } finally {
       gatewayServer?.stop(true);
       mockBifrost.stop(true);
+    }
+  });
+
+  test("stopServerGracefully forces shutdown after deadline when an SSE stream remains open", async () => {
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, server) {
+        server.timeout(req, 0);
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("data: open\n\n"));
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${srv.port}/stream`);
+      expect(res.status).toBe(200);
+      const reader = res.body?.getReader();
+      const first = await reader?.read();
+      expect(first?.done).toBe(false);
+
+      const started = Date.now();
+      await stopServerGracefully(srv, 100);
+      expect(Date.now() - started).toBeLessThan(1_500);
+      await reader?.cancel().catch(() => {});
+    } finally {
+      await srv.stop(true);
     }
   });
 });

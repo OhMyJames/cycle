@@ -331,16 +331,34 @@ describe("bifrost config", () => {
   const load = (extra: Record<string, string | undefined> = {}) =>
     loadConfig({ ...baseEnv, ...extra }, { mkdir: false });
 
-  test("unset or empty URL leaves config.bifrost undefined and ignores invalid TTL/timeout", () => {
-    expect(load().bifrost).toBeUndefined();
-    expect(load({ CYCLE_GATEWAY_BIFROST_URL: "" }).bifrost).toBeUndefined();
-    expect(load({ CYCLE_GATEWAY_BIFROST_URL: "   " }).bifrost).toBeUndefined();
-    expect(
-      load({
-        CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS: "not-a-number",
-        CYCLE_GATEWAY_BIFROST_TIMEOUT_MS: "0",
-      }).bifrost,
-    ).toBeUndefined();
+  test("unset or empty URL leaves config.bifrost undefined and warns if other BIFROST vars are set without leaking key", () => {
+    const originalWarn = console.warn;
+    const warnings: unknown[][] = [];
+    console.warn = (...args) => warnings.push(args);
+    try {
+      expect(load().bifrost).toBeUndefined();
+      expect(load({ CYCLE_GATEWAY_BIFROST_URL: "" }).bifrost).toBeUndefined();
+      expect(load({ CYCLE_GATEWAY_BIFROST_URL: "   " }).bifrost).toBeUndefined();
+      expect(warnings.length).toBe(0);
+
+      const secret = "sk-bf-ignored-secret-value";
+      expect(
+        load({
+          CYCLE_GATEWAY_BIFROST_API_KEY: secret,
+          CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS: "not-a-number",
+          CYCLE_GATEWAY_BIFROST_TIMEOUT_MS: "0",
+        }).bifrost,
+      ).toBeUndefined();
+      expect(warnings.length).toBe(1);
+      const msg = String(warnings[0]?.[0] ?? "");
+      expect(msg).toContain("CYCLE_GATEWAY_BIFROST_URL");
+      expect(msg).toContain("CYCLE_GATEWAY_BIFROST_API_KEY");
+      expect(msg).toContain("CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS");
+      expect(msg).toContain("CYCLE_GATEWAY_BIFROST_TIMEOUT_MS");
+      expect(msg).not.toContain(secret);
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 
   test("parses https and loopback http URLs, strips trailing slashes, and applies defaults", () => {
