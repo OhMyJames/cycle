@@ -778,6 +778,15 @@ export const enUS = {
   "loop.approve.title": "Approve {id}?",
   "loop.approve.body":
     "It moves to Todo and gets the auto label, so Loop can take it on its next round.",
+  "loop.to_backlog.title": "Back to Backlog · {id}",
+  "loop.to_backlog.body":
+    "The ticket moves back to Backlog and loses its auto label, so Loop stops taking it.",
+  "loop.to_todo.title": "Back to Todo · {id}",
+  "loop.to_todo.body": "The ticket goes back to Todo to be rescheduled or picked up again.",
+  "loop.age.lessThanMinute": "<1m",
+  "loop.age.minutes": "{count}m",
+  "loop.age.hours": "{count}h",
+  "loop.age.days": "{count}d",
   "loop.return.title": "Return {id}?",
   "loop.return.body":
     "Removes awaiting approval and marks it to skip in Loop. You can leave a short reason.",
