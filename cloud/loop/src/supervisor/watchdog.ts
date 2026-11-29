@@ -44,6 +44,9 @@ export type WatchdogOptions = {
 
 const MINUTE = 60_000;
 
+/** Spacing between a first and second SIGTERM so the receiver sees two signals. */
+export const SIGNAL_GAP_MS = 400;
+
 export class SupervisorWatchdog {
   readonly #o: Required<
     Pick<
@@ -58,6 +61,7 @@ export class SupervisorWatchdog {
   > &
     WatchdogOptions;
   readonly #now: () => Date;
+  #escalated = false;
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #log: (line: string) => void;
 
@@ -205,16 +209,41 @@ export class SupervisorWatchdog {
   async drainStop(forceOnTimeout = true): Promise<{ drained: boolean }> {
     const pid = this.pid;
     if (pid === null) return { drained: true };
+    this.#escalated = false;
     this.#o.proc.signal(pid, "SIGTERM");
     const start = this.#now().getTime();
     while (this.#o.proc.isAlive(pid)) {
       if (this.#now().getTime() - start >= this.#o.drainTimeoutMs) {
-        if (forceOnTimeout) this.#o.proc.signal(pid, "SIGTERM");
+        if (forceOnTimeout) {
+          if (!this.#escalated) {
+            this.#escalated = true;
+            await this.#sleep(SIGNAL_GAP_MS);
+            this.#o.proc.signal(pid, "SIGTERM");
+          }
+          // Let the Work loop finish releasing before the supervisor (and its pid file) goes away.
+          const forcedAt = this.#now().getTime();
+          while (
+            this.#o.proc.isAlive(pid) &&
+            this.#now().getTime() - forcedAt < this.#o.killGraceMs
+          ) {
+            await this.#sleep(100);
+          }
+        }
         return { drained: false };
       }
       await this.#sleep(100);
     }
     return { drained: true };
+  }
+
+  /** A second SIGTERM to the Work loop: it releases its locks and leaves now (handleStopSignals); runs resume from loop.db. */
+  async forceStop(): Promise<void> {
+    if (this.#escalated) return;
+    this.#escalated = true;
+    // Standard signals do not queue: two sent back to back can merge into one, and the child would only drain.
+    await this.#sleep(SIGNAL_GAP_MS);
+    const pid = this.pid;
+    if (pid !== null) this.#o.proc.signal(pid, "SIGTERM");
   }
 
   #latestBeatMs(): number | null {

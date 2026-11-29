@@ -168,7 +168,12 @@ const updateTimer =
       }, 5 * 60_000);
 
 const shutdown = async () => {
-  if (stopping) return;
+  if (stopping) {
+    // A repeated signal (ctl.ts restart after its grace) tells the Work loop to leave now instead of finishing its step.
+    log("stop signal again: asking the Work loop to leave now");
+    void watchdog.forceStop();
+    return;
+  }
   stopping = true;
   clearInterval(timer);
   if (updateTimer !== null) clearInterval(updateTimer);
