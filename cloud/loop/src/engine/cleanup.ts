@@ -25,8 +25,10 @@ export async function runCleanup(input: {
     }
   }
   for (const run of await store.all()) {
-    if (run.cleanedAt !== null || run.worktree === null) continue;
+    if (run.cleanedAt !== null) continue;
     if (run.phase !== "done" && run.phase !== "blocked") continue;
+    // A blocked run without a worktree still has to leave "blocked" once its ticket is Done or Canceled.
+    if (run.worktree === null && run.phase !== "blocked") continue;
     if (active.has(run.key)) continue;
     try {
       await cleanupOne(deps, flows[run.kind], run, run.worktree);
@@ -38,7 +40,12 @@ export async function runCleanup(input: {
   }
 }
 
-async function cleanupOne(deps: Deps, flow: Flow, run: RunRecord, worktree: string): Promise<void> {
+async function cleanupOne(
+  deps: Deps,
+  flow: Flow,
+  run: RunRecord,
+  worktree: string | null,
+): Promise<void> {
   const { config, tracker, store } = deps;
   const note = async (kind: string, data: Record<string, string | number | boolean> = {}) => {
     if (run.cleanupNote === kind) return;
@@ -46,11 +53,24 @@ async function cleanupOne(deps: Deps, flow: Flow, run: RunRecord, worktree: stri
     await store.save({ ...run, cleanupNote: kind });
   };
   const own = `/${branchOf(run.issueNumber)}`;
-  if (!worktree.replace(/\/+$/, "").endsWith(own)) return;
+  if (worktree !== null && !worktree.replace(/\/+$/, "").endsWith(own)) return;
 
   const issue = await tracker.get(run.issueNumber);
-  if (issue.columnId === config.columns.canceled)
+  if (issue.columnId === config.columns.canceled) {
+    if (worktree === null) return finishBlocked(deps, run);
     return removeWorktree(deps, flow, run, worktree, note);
+  }
+
+  if (run.phase === "blocked" && issue.columnId === config.columns.done) {
+    // A person took over and merged: only a PR closed without merging (or still open) keeps the run blocked.
+    if (run.kind === "dev" && run.dev.prUrl !== null) {
+      const done = await flow.whenDone(run);
+      if (done === "keep") return;
+      if (done !== "remove") return note(done.note);
+    }
+    if (worktree === null) return finishBlocked(deps, run);
+    return removeWorktree(deps, flow, run, worktree, note, true);
+  }
 
   if (run.phase === "blocked") {
     const days = config.blockedReminderDays;
@@ -61,11 +81,23 @@ async function cleanupOne(deps: Deps, flow: Flow, run: RunRecord, worktree: stri
     return note("blocked_stale", { days: waited });
   }
 
-  if (issue.columnId !== config.columns.done) return;
+  if (worktree === null || issue.columnId !== config.columns.done) return;
   const done = await flow.whenDone(run);
   if (done === "keep") return;
   if (done !== "remove") return note(done.note);
   return removeWorktree(deps, flow, run, worktree, note);
+}
+
+/** A blocked run with no worktree left: only its phase needs to follow the ticket. */
+async function finishBlocked(deps: Deps, run: RunRecord): Promise<void> {
+  await deps.store.save({
+    ...run,
+    phase: "done",
+    blockedReason: null,
+    resumeFrom: null,
+    cleanedAt: deps.clock.now().toISOString(),
+    cleanupNote: null,
+  });
 }
 
 async function removeWorktree(
@@ -74,6 +106,7 @@ async function removeWorktree(
   run: RunRecord,
   worktree: string,
   note: (kind: string) => Promise<void>,
+  merged = false,
 ): Promise<void> {
   const { config, store, clock, workspace } = deps;
   const branches = [...new Set([run.localBranch, branchOf(run.issueNumber)])].filter(
@@ -88,15 +121,17 @@ async function removeWorktree(
   if (removal === "dirty") return note("cleanup_skipped_dirty");
   await rm(runHomeDir(config.stateDir, run.key), { recursive: true, force: true });
   await store.event(run.key, "cleaned");
-  if (run.phase !== "done") {
+  if (run.phase !== "done" && !merged) {
+    const wasBlocked = run.phase === "blocked";
     await store.save(
       applyPatch(run, {
+        ...(wasBlocked ? { phase: "done" as const, blockedReason: null } : {}),
         worktree: null,
         localBranch: null,
         devSessionId: null,
         qaSessionId: null,
         findings: null,
-        resumeFrom: "claimed",
+        resumeFrom: wasBlocked ? null : "claimed",
         cleanedAt: null,
         cleanupNote: null,
         ...flow.afterRemoved?.(),
@@ -104,5 +139,12 @@ async function removeWorktree(
     );
     return;
   }
-  await store.save({ ...run, cleanedAt: clock.now().toISOString(), cleanupNote: null });
+  await store.save({
+    ...run,
+    ...(run.phase === "blocked"
+      ? { phase: "done" as const, blockedReason: null, resumeFrom: null }
+      : {}),
+    cleanedAt: clock.now().toISOString(),
+    cleanupNote: null,
+  });
 }
