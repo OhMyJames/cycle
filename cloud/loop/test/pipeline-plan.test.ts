@@ -8,7 +8,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
-import { NOTES_HEADING, ORIGINAL_HEADING } from "../src/flows/plan.ts";
+import { NOTES_HEADING, ORIGINAL_HEADING } from "../src/operator/plan/index.ts";
 import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
 import { computeStats } from "../src/stats.ts";
 import type { Exec, Issue, PlanningConfig } from "../src/types.ts";
@@ -199,6 +199,7 @@ const setup = (
     store,
     clock,
     restart,
+    deps,
     cfg,
   };
 };
@@ -1188,4 +1189,36 @@ test("a person's edit between the title and the description writes is not overwr
   Object.assign(byKey(s, "CYC-1"), { description: "人改的正文" });
   expect(await s.restart().step()).toMatchObject({ shaped: 0, abandoned: 1 });
   expect(byKey(s, "CYC-1").description).toBe("人改的正文");
+});
+
+test("with planInIntake off, step() never plans; planStep() does", async () => {
+  const s = setup(
+    {
+      triage: [done(triageReply([can("CYC-1", "high", "单 PR 可交付的全栈需求")], ["CYC-1"]))],
+      shape: [done(rewrite("在桌面端和协议层同时展示工单进度"))],
+      shape_qa: [done(PASS)],
+    },
+    [backlogItem(1)],
+  );
+  const off = new Pipeline(s.deps({ planInIntake: false }));
+  expect(await off.step()).toEqual({ status: "idle" });
+  expect(s.sessions.created).toEqual([]);
+  expect(await off.planStep()).toMatchObject({ status: "planned", shaped: 1 });
+});
+
+test("planStep holds while the daemon waits for the loop to go idle", async () => {
+  const s = setup(
+    {
+      triage: [done(triageReply([can("CYC-1", "high", "单 PR 可交付的全栈需求")], ["CYC-1"]))],
+      shape: [done(rewrite("在桌面端和协议层同时展示工单进度"))],
+      shape_qa: [done(PASS)],
+    },
+    [backlogItem(1)],
+  );
+  s.sessions.updatePending = async () => "0.3.1060";
+  const off = new Pipeline(s.deps({ planInIntake: false }));
+  expect(await off.planStep()).toBeNull();
+  expect(s.sessions.created).toEqual([]);
+  s.sessions.updatePending = async () => null;
+  expect(await off.planStep()).toMatchObject({ status: "planned" });
 });

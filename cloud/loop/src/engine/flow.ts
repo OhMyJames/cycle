@@ -9,7 +9,7 @@ import type { StoreOps } from "../db/store.ts";
 //
 // A `Flow` is one work item's run: a `RunRecord`, phases the pipeline drives, Blocked when it cannot go on. A run that
 // is not one work item's (the planning round, CYC-322) is an `OwnRun` its intake hands over: the pipeline holds its
-// key and calls it, and the run keeps its own record and drives itself (flows/plan.ts).
+// key and calls it, and the run keeps its own record and drives itself (operator/plan/index.ts).
 
 import type { Tuning } from "../config-file.ts";
 import type { CriteriaBook } from "../criteria.ts";
@@ -81,6 +81,11 @@ export type Deps = {
   stopped?: () => boolean;
   /** How long delivery and Blocked wait for the last phase write to land before going on. Defaults to 10 s. */
   mirrorCapMs?: number;
+  /**
+   * Whether `step` itself asks the planning node after `Todo` (the old Work-loop intake). The assembled loop sets it
+   * false: planning is the operator agent's, started by `planStep` when Todo has nothing to claim (CYC-488).
+   */
+  planInIntake?: boolean;
   /**
    * The Project's `tuning` (CYC-441): what it is at start, and how to read it again. `step()` reads before it takes
    * anything; a read that throws keeps the last good value. Without it, `config` is used as it is.
