@@ -35,7 +35,8 @@ export interface Workspace {
   head(at: At): Promise<{ ok: true; sha: string } | Failed>;
   /** `<base>...HEAD`: the whole diff. */
   diff(at: At, base: string): Promise<string>;
-  changedFiles(at: At, base: string): Promise<string[]>;
+  /** `<base>...HEAD` changed files. When `filter` is given (e.g. `"ACMR"`), passes `--diff-filter=<filter>`. */
+  changedFiles(at: At, base: string, filter?: string): Promise<string[]>;
   /** `<base>..HEAD`, one line per commit. */
   log(at: At, base: string): Promise<string>;
   /** Subjects of the commits on the branch, oldest first, merges left out. */

@@ -52,6 +52,7 @@ export const collectGraphHints = (graph: TaskGraph | undefined): string[] => {
 };
 
 const matchesHint = (file: string, hint: string): boolean => {
+  if (hint === ".") return true;
   if (hint.includes("*")) return new Bun.Glob(hint).match(file);
   return file === hint || file.startsWith(`${hint}/`);
 };

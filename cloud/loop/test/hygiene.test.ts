@@ -100,6 +100,24 @@ test("unexpectedChangedFiles returns empty when the graph is absent or has no fi
   );
   expect(unexpectedChangedFiles(["any/file.ts"], undefined).unexpected).toEqual([]);
   expect(unexpectedChangedFiles(["any/file.ts"], noHints).unexpected).toEqual([]);
+  const rootHint = buildGraph(
+    "CYC-1",
+    "plan_doc",
+    [
+      {
+        id: "n1",
+        title: "root",
+        goal: "g",
+        dependsOn: [],
+        filesHint: ["."],
+        verify: ["bun run check"],
+      },
+    ],
+    "2026-11-29T00:00:00.000Z",
+  );
+  expect(
+    unexpectedChangedFiles(["cloud/loop/src/hygiene.ts", "README.md"], rootHint).unexpected,
+  ).toEqual([]);
   expect(formatUnexpectedFilesNotice([])).toBe("");
 });
 
@@ -274,4 +292,40 @@ test("QA and PR review both receive the out-of-hint file list when changed files
   expect(reviewPrompt).toContain("outside the Task Graph's declared filesHint");
   expect(reviewPrompt).toContain("- packages/ui/extra.tsx");
   expect(reviewPrompt).not.toContain("- cloud/loop/src/hygiene.ts");
+});
+
+test("whole-item verify allows a cleanup branch that deletes a stray artifact from the base branch", async () => {
+  const s = await setupFullFlow([fullFlowIssue()], fourDocs(), {
+    dev: [done("<progress>done: deleted stray backup\nnext: verify</progress>")],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  s.tracker.docContent[103] = hintedPlan;
+  const baseExec = makeExec(s.world);
+  const exec: Exec = async (argv, o) => {
+    if (argv[0] === "git" && argv.includes("--name-only")) {
+      // Base diff includes the deleted stray file, while ACMR (still present in HEAD) does not.
+      return {
+        code: 0,
+        output: argv.includes("--diff-filter=ACMR") ? "" : "docs/protocol.md-e\n",
+        timedOut: false,
+      };
+    }
+    return baseExec(argv, o);
+  };
+
+  const pipeline = new Pipeline({
+    config: { ...s.cfg, maxFixRounds: 3, maxVerifyRetries: 0 },
+    tracker: s.tracker,
+    sessions: s.sessions,
+    exec,
+    store: s.store,
+    clock: { now: () => new Date("2026-11-29T00:00:00Z") },
+    log: () => {},
+    env: { PATH: "/bin", GH_TOKEN: "secret", AUTO_LOOP_PLAN_KEY: "k" },
+    sleep: async () => {},
+    stopped: () => false,
+  } as Deps);
+
+  expect((await pipeline.step()).status).toBe("delivered");
 });
