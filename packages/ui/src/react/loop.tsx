@@ -387,8 +387,8 @@ export function LoopMain({
       <div
         data-slot="page-body"
         data-kind="loop-body"
-        // The board is a fixed frame whose columns scroll; the Timeline is a long page that scrolls as a whole.
-        data-full={chosen !== undefined && !isTimeline && !isConsole ? "" : undefined}
+        // The board and the Console are fixed frames whose parts scroll; the Timeline is a long page that scrolls as a whole.
+        data-full={chosen !== undefined && !isTimeline ? "" : undefined}
       >
         {chosen !== undefined && isTimeline ? (
           <LoopTimeline
@@ -404,28 +404,26 @@ export function LoopMain({
             }
           />
         ) : chosen !== undefined && isConsole ? (
-          <div data-slot="page-column">
-            <LoopConsole
-              key={chosen.projectKey}
-              projectKey={chosen.projectKey}
-              answer={loop.boards[chosen.projectKey]}
-              openIdentifier={
-                view.at === "ticket" && view.projectKey === chosen.projectKey
-                  ? view.identifier
-                  : undefined
-              }
-              onOpen={(identifier) =>
-                onView({
-                  at: "ticket",
-                  projectKey: chosen.projectKey,
-                  identifier,
-                  over: "console",
-                })
-              }
-              onBack={onBack}
-              onChatStarted={onClose}
-            />
-          </div>
+          <LoopConsole
+            key={chosen.projectKey}
+            projectKey={chosen.projectKey}
+            answer={loop.boards[chosen.projectKey]}
+            openIdentifier={
+              view.at === "ticket" && view.projectKey === chosen.projectKey
+                ? view.identifier
+                : undefined
+            }
+            onOpen={(identifier) =>
+              onView({
+                at: "ticket",
+                projectKey: chosen.projectKey,
+                identifier,
+                over: "console",
+              })
+            }
+            onBack={onBack}
+            onChatStarted={onClose}
+          />
         ) : chosen !== undefined ? (
           <Board
             projectKey={chosen.projectKey}

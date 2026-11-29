@@ -446,6 +446,8 @@ export class CycleClient {
     worktree?: { base?: string; name?: string };
     /** Who started the session (docs/protocol.md §6 "会话来源"). Absent for human sessions. */
     origin?: SessionOrigin;
+    /** Session plugins to load into this session only, by name (docs/protocol.md §6 "会话插件"). Only to a daemon that has `sessionPlugins`. */
+    plugins?: string[];
   }): Promise<string> {
     const meta: Record<string, unknown> = {};
     if (params.agent !== undefined) meta[META.agent] = params.agent;
@@ -458,6 +460,11 @@ export class CycleClient {
       if (Array.isArray(secrets) && secrets.length > 0 && this.#capabilities.vault !== true)
         throw new Error("This daemon is too old to keep secrets");
       meta[META.environment] = params.environment;
+    }
+    if (params.plugins !== undefined && params.plugins.length > 0) {
+      if (this.#capabilities.sessionPlugins !== true)
+        throw new Error("This daemon is too old to load session plugins");
+      meta[META.plugins] = params.plugins;
     }
     if (params.worktree !== undefined) {
       if (this.#capabilities.worktrees !== true)

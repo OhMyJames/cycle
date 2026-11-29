@@ -1,0 +1,8 @@
+{
+  "name": "cycle-shape",
+  "version": "0.1.0",
+  "description": "The rules a shaped work item keeps, for the one who shapes it and the one who checks it.",
+  "author": {
+    "name": "Clawdot"
+  }
+}

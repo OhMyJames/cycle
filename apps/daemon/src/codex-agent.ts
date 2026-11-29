@@ -74,6 +74,7 @@ export const codexHarness: Harness = {
       configSchema,
       promptCapabilities: CODEX_PROMPT_CAPABILITIES,
       steer: true,
+      sessionPlugins: true,
       ...(providers !== undefined ? { providerModels: () => providers.models() } : {}),
       command: [...self, "adapter", "codex"],
       env: ({ sessionEnv }) => {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
 import { Pipeline } from "../src/pipeline.ts";
+import { loadRoles } from "../src/roles.ts";
 import { applyPatch, devOf, type RunPatch, type RunRecord } from "../src/store.ts";
 import { type Exec, SessionLost } from "../src/types.ts";
 import {
@@ -484,6 +485,8 @@ test("a resend after the merge was already finished does not merge again either"
   expect(result.status).toBe("delivered");
   expect(gitCalls(s.world.calls, "merge --no-edit")).toHaveLength(0);
   expect(devPrompts(s).at(-1)).toContain("Conflicted files");
+  // The session already had the dev profile's instructions: the conflict turn does not repeat them.
+  expect(devPrompts(s).at(-1)).not.toContain(loadRoles().dev.instructions);
 });
 
 test("a lost Dev session in the conflict turn: the new session also gets the conflict brief", async () => {
@@ -495,6 +498,8 @@ test("a lost Dev session in the conflict turn: the new session also gets the con
   const prompts = s.sessions.prompts.filter((p) => p.role === "dev");
   expect(prompts.at(-1)?.prompt).toContain("Conflicted files");
   expect(prompts.at(-1)?.sessionId).not.toBe(prompts[0]?.sessionId);
+  // A new session: the conflict brief comes after the dev profile's instructions.
+  expect(prompts.at(-1)?.prompt.startsWith(loadRoles().dev.instructions)).toBe(true);
 });
 
 test("a person putting the Blocked ticket back resets the conflict count and conflict", async () => {

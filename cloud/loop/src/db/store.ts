@@ -969,6 +969,11 @@ export class StoreOps {
     return rows.reverse();
   }
 
+  /** Removes the notice with this `dedupe`; returns whether there was one. */
+  deleteNotice(dedupe: string): boolean {
+    return this.db.query("DELETE FROM notices WHERE dedupe = ?").run(dedupe).changes > 0;
+  }
+
   notices(): Notice[] {
     const rows = this.db.query("SELECT * FROM notices ORDER BY id").all() as {
       id: number;
@@ -1213,6 +1218,9 @@ export class SqliteStore implements LoopStore {
   }
   recentEvents(run: string, limit: number) {
     return this.#ops.recentEvents(run, limit);
+  }
+  deleteNotice(dedupe: string) {
+    return this.#ops.deleteNotice(dedupe);
   }
   notices() {
     return this.#ops.notices();

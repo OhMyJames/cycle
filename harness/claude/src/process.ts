@@ -63,6 +63,17 @@ export const spawn = (
     ...(session.setup.systemPrompt !== undefined
       ? { systemPrompt: session.setup.systemPrompt }
       : {}),
+    // The session plugins, for this session only: they add skills beside the project's and the person's, and hide none.
+    // Their MCP servers are not read (they ship none; the daemon serves a session's servers).
+    ...(session.setup.plugins.length > 0
+      ? {
+          plugins: session.setup.plugins.map((path) => ({
+            type: "local" as const,
+            path,
+            skipMcpDiscovery: true,
+          })),
+        }
+      : {}),
     ...callbacks,
     abortController: abort,
     includePartialMessages: true,

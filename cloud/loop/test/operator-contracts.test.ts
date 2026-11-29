@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import { readOnlyMode } from "../src/ports/sessions.ts";
 import { operatorBrief, parseOperatorReply } from "../src/prompts/index.ts";
+import { loadRoles } from "../src/roles.ts";
 import { computeStats } from "../src/stats.ts";
+
+const OPERATOR = loadRoles().operator.instructions;
 
 test("the operator role is read-only like research (CYC-486)", () => {
   expect(readOnlyMode("operator", "claude")).toBe(readOnlyMode("research", "claude") ?? "");
@@ -37,22 +40,31 @@ test("the briefs name the wake reason; an inspection carries the stats summary",
     exportDir: "/state/operator-export",
     readRoots: ["/repo", "/state/operator-export"],
   };
-  const stuck = operatorBrief({ reason: "stuck", key: "CYC-9", detail: "no heartbeat" }, bounds);
+  const stuck = operatorBrief(
+    OPERATOR,
+    { reason: "stuck", key: "CYC-9", detail: "no heartbeat" },
+    bounds,
+  );
+  // The operator Role Profile's instructions come first (cloud/loop/roles/operator.md).
+  expect(stuck.startsWith(OPERATOR)).toBe(true);
+  expect(stuck).toContain("READ-ONLY");
   expect(stuck).toContain("CYC-9");
   expect(stuck).toContain("/state/operator-export");
   const inspect = operatorBrief(
+    OPERATOR,
     { reason: "inspect", sinceMinutes: 60, stats: computeStats([]) },
     bounds,
   );
   expect(inspect).toContain("scheduled inspection");
   expect(inspect).toContain("rework rate");
-  expect(operatorBrief({ reason: "blocked", keys: ["CYC-1", "CYC-2", "CYC-3"] }, bounds)).toContain(
-    "CYC-1, CYC-2, CYC-3",
-  );
+  expect(
+    operatorBrief(OPERATOR, { reason: "blocked", keys: ["CYC-1", "CYC-2", "CYC-3"] }, bounds),
+  ).toContain("CYC-1, CYC-2, CYC-3");
 });
 
 test("the brief describes the five verbs and the action format, and no longer says actions are ignored (CYC-487)", () => {
   const brief = operatorBrief(
+    OPERATOR,
     { reason: "stuck", key: "CYC-9", detail: "x" },
     { exportDir: "/e", readRoots: ["/e"] },
   );
