@@ -7,8 +7,8 @@ import type { LoopApi } from "./api.ts";
 import type { ProjectUnit } from "./assemble.ts";
 import { ConfigError, loadConfig } from "./config.ts";
 import type { ConfigFile } from "./config-file.ts";
-import { loadConfigFiles } from "./config-file.ts";
-import { idleIntervalMs, runLoops, workerSpecs } from "./loop.ts";
+import { loadConfigFiles, loadMaxConcurrent } from "./config-file.ts";
+import { createGate, gateStep, idleIntervalMs, runLoops, workerSpecs } from "./loop.ts";
 import { listen } from "./server.ts";
 
 /** How often the checker is offered a turn; the flow decides when it really looks. */
@@ -30,6 +30,8 @@ export const startPipelines = async (
   stopped: { value: boolean } = { value: false },
   /** Runs once every Project is set up and before any loop starts; a throw closes the Projects and fails startup. */
   ready: (projects: ProjectUnit[]) => Promise<void> = async () => {},
+  /** Most steps running at once across all Projects; unset means no limit. */
+  maxConcurrent?: number,
 ): Promise<Running> => {
   const projects: ProjectUnit[] = [];
   try {
@@ -51,11 +53,20 @@ export const startPipelines = async (
     timer.unref?.();
     return timer;
   });
+  const gate = maxConcurrent === undefined ? undefined : createGate(maxConcurrent);
   const done = runLoops(
     projects.flatMap((p) =>
       workerSpecs(
         {
-          step: () => p.pipeline.step(),
+          step:
+            gate === undefined
+              ? () => p.pipeline.step()
+              : gateStep(
+                  async () => (stopped.value ? { status: "idle" } : await p.pipeline.step()),
+                  gate,
+                  p.name,
+                  log,
+                ),
           once: false,
           intervalMs: () => idleIntervalMs(undefined, p.pipeline.intervalSeconds),
           log,
@@ -66,6 +77,7 @@ export const startPipelines = async (
       ),
     ),
   ).finally(async () => {
+    gate?.close();
     clearInterval(heartbeatTimer);
     for (const timer of watchTimers) clearInterval(timer);
     await Promise.allSettled(projects.map((p) => p.close()));
@@ -73,6 +85,7 @@ export const startPipelines = async (
   return {
     stop: () => {
       stopped.value = true;
+      gate?.close();
     },
     done,
     projects,
@@ -105,24 +118,32 @@ export const startServer = async (
   const config = await loadConfig(path);
   // The same file: each Project's entry carries its pipeline fields, and one missing a required one fails here.
   const files = await loadConfigFiles(path);
+  const maxConcurrent = await loadMaxConcurrent(path);
   let server: Server | undefined;
   const now = o.now ?? (() => new Date());
   const startedAt = now();
-  const running = await startPipelines(files, o.setUp, o.log, o.stopped, async (units) => {
-    const api: LoopApi = {
-      version: o.version ?? "unknown",
-      startedAt,
-      now,
-      log: o.log,
-      projects: units.flatMap((u) => (u.api === undefined ? [] : [u.api])),
-    };
-    server = await listen(
-      config,
-      join(o.dataDir, "loop.sock"),
-      (key) => files.find((f) => f.projectKey === key)?.stateDir,
-      api,
-    );
-  });
+  const running = await startPipelines(
+    files,
+    o.setUp,
+    o.log,
+    o.stopped,
+    async (units) => {
+      const api: LoopApi = {
+        version: o.version ?? "unknown",
+        startedAt,
+        now,
+        log: o.log,
+        projects: units.flatMap((u) => (u.api === undefined ? [] : [u.api])),
+      };
+      server = await listen(
+        config,
+        join(o.dataDir, "loop.sock"),
+        (key) => files.find((f) => f.projectKey === key)?.stateDir,
+        api,
+      );
+    },
+    maxConcurrent,
+  );
   const opened = server;
   if (opened === undefined) throw new Error("failed");
   return {
