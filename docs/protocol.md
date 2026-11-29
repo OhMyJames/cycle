@@ -1406,6 +1406,33 @@ Loop 页顶部的 Notice 区由桌面主进程从两处派生,不依赖 Loop 服
 
 沿用 §11 的数字 `code`;`data.reason` 固定词,不透传路径或令牌。未知方法返回 `-32601`。
 
+## Loop 的 daemon 调度接入(CYC-575)
+
+Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.ts`)。daemon 对 Loop 的约定:
+
+- **注册**:声明 `id`、角色(`coder`/`qa`/`reviewer`/`research`)和 agent 能力(如 `claude`);至少一个角色和一个能力,未知角色拒绝。重复注册刷新声明并算一次心跳。
+- **心跳**:默认 15 秒一次,同时续租它持有的全部租约(默认 90 秒)。返回仍持有的节点;不在其中的运行已被回收,daemon 应停止。未注册的 daemon 得到 `known: false`,需重新注册。超过 45 秒(`heartbeatTimeoutSeconds`)没有心跳,租约回收并记录可重试原因。
+- **分配**:只分配给角色和能力都匹配、心跳健康的 daemon;角色额度、同一工作区写节点串行照旧。
+- **退出**:agent 退出而没有回报结果,节点以原来的 ready 时间回到 ready 重试,仅租约持有者可报,重复无效。
+- **重启**:Loop 启动时回收已过期或已静默的租约;已完成的节点不受影响,重复回收无副作用。
+
+**开关与范围(CYC-575 Phase 1 底座)**:`concurrency` 区段整体来自配置文件,打开存储时一次性传入(`SqliteStore.open(dir, now, config)`),`LeaseOps`、调度器、hub 共用这一份;`Config.concurrency` 也带着它。
+
+- `concurrency.mode`:`"workitem"`(默认)保留原来的按 workitem 长时间占用 worker 的路径,是回滚开关;`"node"` 时 Loop 启动先执行 `recoverOnStart` 回收过期或失联租约,在 Phase 2 执行引擎接入前不启动后台空派发,避免产生无人执行的租约。
+- `concurrency.maxAttempts`(默认 3):租约过期、daemon 失联或 agent 退出后的重试上限,用尽后节点 `failed` 并同步写回 `graph_nodes`。`agentExited` 返回 `requeued`/`failed`/`lease_ended`/`stale`,租约原因按实际结果记录(`retryable` 或 `attempts exhausted`)。
+- 外部事件:`signal(runKey, ref, nodeId?)` 按 `(run_key, ref, node_id)` 存储,不同节点的早到信号互不覆盖。节点级信号(`nodeId` 非空)由该节点 `wait` 消费一次;run 级广播信号(`nodeId = ""`)在 1 小时 TTL 内保留供同 run 后续进入 `wait` 的其他节点各唤醒一次(每个节点记录 ack 防重复唤醒)。节点完成或取消时清除其待消费信号与 ack。`wait` 既无 ref 也无 wakeAt 会被拒绝(抛错)。
+- 重试计数:`attempts` 只在崩溃、租约过期、daemon 失联时加一,等待后重新分配不算。`daemonGone` 会删除 daemon 记录;daemon 重新注册时,不再声明的角色或能力对应的租约被回收重试。
+- 同步与防双跑:`backfillFromGraph` 仅扫描活跃 run 的 `graph_nodes`(跳过 `runs.phase = 'done'` 且槽位已终态的历史记录),并按真实状态转移同步(`complete`/`cancel`/重试耗尽写回 `graph_nodes`,避免 `saveGraph` 刷新时间戳误重置终态槽位)。角色显式映射为 `dev/coder → coder`、`qa → qa`、`reviewer/review → reviewer`、`research/design → research`,未知角色跳过。`pending` 且依赖满足 → `ready`,`passed/skipped` → `succeeded`,`failed/blocked` → `failed`;`running` 节点由旧 worker 持有,不建槽位、拒绝 `acquire`(`graph_taken`),若租约已持有且旧路径接管为 `running`,则在 `heartbeat`/`renew`/`backfillFromGraph`/`complete`/`wait` 时立即围栏释放租约。
+- **回滚**:`mode` 改回 `"workitem"` 后,Loop 启动时 `handBackToLegacy` 结束所有活动租约、丢弃未完成节点的槽位,并把调度器自己启动的 graph 节点(`scheduled_by` 非空且为 `running`)重置为 pending,交回原 worker 路径;旧 worker 正在跑的 `running` 行不动,避免双跑。
+- **归属与围栏(fix-5)**:`graph_nodes.scheduled_by` 记录占有该节点的租约(执行器通过 `LeaseOps.claimGraph` 把 pending 置为 running 时写入;`saveGraph` 重写时保留)。旧路径启动或结束的节点 `scheduled_by` 为空,会围栏租约;租约自己占有的节点不围栏。旧路径已结束的节点上,迟到的 `complete`/`wait` 只结束租约并让槽位跟随 graph 的终态,不覆盖旧结果。`cancel` 把 graph 节点写成 `blocked`(不是 `skipped`,后者会满足依赖、让下游变 ready)。`backfillFromGraph(agents)` 的 ready 槽位能力取自该角色配置的 agent,没有配置则不建槽位;`blocked` 的 run 不回填也不派发,`ready_at` 取 run 的开始时间。早到信号只有晚于本次租约开始才算;`wakeAt` 规范成 ISO 时间,非法值拒绝。启动恢复和 daemon 主动移除不计 attempt。
+- **分期边界**:本期(CYC-575)交付持久化的角色槽位、租约、daemon 注册/心跳/恢复、外部信号与兼容回滚底座;将 `Engine` / `flows` 接入节点槽位调度与 daemon 执行闭环归入后续 Phase 2 工单(CYC-583)。`mode = "node"` 目前只做启动恢复,启动时会打警告;CYC-575 关闭时,验收 1 和 4 只对调度器与 hub 接口成立,真实 Engine 与 CI 路径由 CYC-583 跟踪。
+
+### Scope notes (CYC-575 close-out)
+
+- Restart recovery (`recover(false)`) deliberately does not count an attempt: a planned restart is not an agent failure, so repeated restarts never exhaust `maxAttempts`. This departs from the Spec on purpose; crashes (`agentExited`, lost daemon) still count.
+- A slot enqueued without a capability takes the first capability of the daemon that fits its role. Callers should pass one; backfilled slots always get the configured agent.
+- Narrowed scope: criteria 1 and 4 are proven against the scheduler and hub API. The real Engine/flows and CI paths do not yet run through the scheduler (CYC-583). In node mode the Loop only recovers at startup.
+
 ## 18. 云端网关凭证(`_cycle/gateway/*`)
 
 桌面端登录后向 `cloud/gateway` 为每个已连接环境(本机和每个 SSH 远端 daemon)各铸造一个 `cyc_gw_` 环境令牌,经本节三个方法**单向下发**给该环境的 daemon。daemon 把它存在 `<dataDir>/gateway.json`,供以后 daemon 内的模块(团队模型、团队 MCP Hub)访问网关。schema 在 `@cycle/protocol`(`packages/protocol/src/gateway.ts`),客户端方法为 `gatewayStatus()`、`gatewaySet()`、`gatewayClear()`。与 `_cycle/team/*` 无关,各自独立。理由见决定笔记 [2026-11-29-desktop-login-via-cloud-gateway](../.agents/notes/2026-11-29-desktop-login-via-cloud-gateway.md)。

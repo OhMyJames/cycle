@@ -197,6 +197,71 @@ export const MIGRATIONS: readonly string[] = [
   `ALTER TABLE graph_nodes ADD COLUMN inputs TEXT NOT NULL DEFAULT '[]'`,
   `ALTER TABLE graph_nodes ADD COLUMN artifacts TEXT NOT NULL DEFAULT '[]'`,
   `ALTER TABLE graph_nodes ADD COLUMN verdict_ref TEXT`,
+  // CYC-575: daemons that run agents (roles, agent capabilities, last heartbeat) and the short run leases they hold.
+  `CREATE TABLE daemons (
+    id TEXT PRIMARY KEY,
+    roles TEXT NOT NULL,
+    capabilities TEXT NOT NULL,
+    registered_at TEXT NOT NULL,
+    last_beat_at TEXT NOT NULL
+  )`,
+  // A lease is one node's slot while an agent runs. `released_at` NULL means active; `outcome` says how it ended.
+  `CREATE TABLE node_leases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_key TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    workspace_key TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    renewed_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    released_at TEXT,
+    outcome TEXT,
+    reason TEXT
+  )`,
+  `CREATE UNIQUE INDEX node_leases_active_node ON node_leases (run_key, node_id) WHERE released_at IS NULL`,
+  `CREATE UNIQUE INDEX node_leases_active_workspace ON node_leases (workspace_key) WHERE released_at IS NULL AND role = 'coder'`,
+  `CREATE INDEX node_leases_owner ON node_leases (owner)`,
+  // CYC-575: the scheduling state of one graph node. `ready_at` is when it last became ready (the fairness key);
+  // a waiting node is not leased and comes back to ready at `wake_at` or when its `wait_ref` is signalled.
+  `CREATE TABLE node_slots (
+    run_key TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    workspace_key TEXT NOT NULL,
+    capability TEXT,
+    state TEXT NOT NULL,
+    ready_at TEXT NOT NULL,
+    wait_ref TEXT,
+    wake_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_key, node_id)
+  )`,
+  `CREATE INDEX node_slots_state ON node_slots (state, ready_at, node_id)`,
+  // CYC-575: which lease owns a graph node's run (set by the executor through LeaseOps.claimGraph). NULL means the legacy
+  // worker path, so a node it started or ended is fenced; a node whose active lease owns it is not.
+  `ALTER TABLE graph_nodes ADD COLUMN scheduled_by INTEGER`,
+  // CYC-575: track the last observed graph_nodes.status on a slot so only real status transitions back to pending reset it.
+  `ALTER TABLE node_slots ADD COLUMN last_graph_status TEXT`,
+  // CYC-575: pending signals keyed by (run_key, ref, node_id) so early signals for different nodes never overwrite each other.
+  `CREATE TABLE node_pending_signals (
+    run_key TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    node_id TEXT NOT NULL DEFAULT '',
+    at TEXT NOT NULL,
+    PRIMARY KEY (run_key, ref, node_id)
+  )`,
+  // CYC-575: per-node acknowledgements for run-wide signals so every node sees a broadcast once without double-waking.
+  `CREATE TABLE node_signal_acks (
+    run_key TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    signal_at TEXT NOT NULL,
+    PRIMARY KEY (run_key, ref, node_id)
+  )`,
 ];
 
 /** The statements a migration may be made of. */

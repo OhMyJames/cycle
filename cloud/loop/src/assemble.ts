@@ -7,6 +7,7 @@ import { type ConfigFile, readTuning } from "./config-file.ts";
 import { type ImportResult, importLegacyState, needsImport } from "./db/import.ts";
 import { openLoopStore, SqliteStore } from "./db/store.ts";
 import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./engine/heartbeat.ts";
+import { resolveConcurrency } from "./lease-config.ts";
 import { effectiveWorkers } from "./loop.ts";
 import { Operator } from "./operator/index.ts";
 import { Pipeline } from "./pipeline.ts";
@@ -116,6 +117,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     docsBase: docsBaseOf(file.planUrl, file.projectKey),
     ...(file.repo?.ciChecks !== undefined ? { ciChecks: [...file.repo.ciChecks] } : {}),
     daemonUpdateHoldMinutes: file.daemonUpdateHoldMinutes,
+    concurrency: resolveConcurrency(file.concurrency, file.projectKey),
     ...(file.devAgent !== undefined ? { devAgent: file.devAgent } : {}),
     ...(file.qaAgent !== undefined ? { qaAgent: file.qaAgent } : {}),
     ...(file.reviewAgent !== undefined ? { reviewAgent: file.reviewAgent } : {}),
@@ -179,7 +181,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     throw error;
   }
   // The loop writes intents, which only loop.db holds: a real run creates it when there is nothing to import.
-  const store = openLoopStore(stateDir, clock.now, dryRun);
+  const store = openLoopStore(stateDir, clock.now, dryRun, config.concurrency);
   if (imported !== null) {
     await store.event("storage", "storage_imported", {
       runs: imported.runs,
@@ -340,6 +342,21 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     // The operator owns planning, except where it does not tick: `--once` and `--dry-run` keep the plan intake.
     planInIntake: once || dryRun,
   });
+  // Node scheduling groundwork (CYC-575 Phase 1): rollback hands unfinished slots back when mode is "workitem";
+  // when mode is "node", only recover expired/silent leases on startup. Background dispatch is withheld until
+  // Phase 2 connects the execution engine so leases are never acquired without an executor.
+  if (!dryRun && store instanceof SqliteStore && config.concurrency.mode !== "node") {
+    const back = store.scheduler().handBackToLegacy();
+    if (back > 0) plog(`node scheduling is off: ${back} node(s) handed back to the workitem path`);
+  }
+  if (!dryRun && store instanceof SqliteStore && config.concurrency.mode === "node") {
+    const hub = store.hub();
+    const recovered = hub.recoverOnStart();
+    if (recovered > 0) plog(`node scheduling: ${recovered} node(s) recovered on start`);
+    plog(
+      'warning: concurrency.mode is "node" but node scheduling is not active yet (executor lands with CYC-583); only start-up recovery runs, work items still use the workitem path',
+    );
+  }
   const close = async () => {
     await release();
     if (!dryRun) await sessions.close();

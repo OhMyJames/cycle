@@ -9,6 +9,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { CriteriaBook } from "../criteria.ts";
 import { type TaskGraph, TaskGraphSchema } from "../graph.ts";
+import { type ConcurrencyConfig, resolveConcurrency } from "../lease-config.ts";
 import {
   type CiState,
   type LoopEvent,
@@ -28,7 +29,10 @@ import {
   RunStore,
   writeAtomic,
 } from "../store.ts";
+import { DaemonHub } from "./daemon-hub.ts";
 import { DB_FILE, openDb } from "./db.ts";
+import { LeaseOps } from "./leases.ts";
+import { NodeScheduler } from "./scheduler.ts";
 
 /** Parses a JSON array column, treating anything unparseable or non-array as empty. */
 const parseJsonArray = (raw: string | null | undefined): unknown[] => {
@@ -234,11 +238,25 @@ export class StoreOps {
   readonly dir: string;
   readonly db: Database;
   readonly now: () => Date;
+  /** Run leases (CYC-575), built once with the config the store was opened with (the file's `concurrency`). */
+  readonly leases: LeaseOps;
+  readonly scheduler: NodeScheduler;
+  readonly hub: DaemonHub;
+  readonly concurrency: ConcurrencyConfig;
 
-  constructor(dir: string, db: Database, now: () => Date) {
+  constructor(
+    dir: string,
+    db: Database,
+    now: () => Date,
+    concurrency: ConcurrencyConfig = resolveConcurrency(undefined),
+  ) {
     this.dir = dir;
     this.db = db;
     this.now = now;
+    this.concurrency = concurrency;
+    this.leases = new LeaseOps(db, now, concurrency);
+    this.scheduler = new NodeScheduler(db, now, this.leases);
+    this.hub = new DaemonHub(this.leases, this.scheduler);
   }
 
   load(key: string): RunRecord | undefined {
@@ -414,6 +432,12 @@ export class StoreOps {
           next.createdAt,
           next.updatedAt,
         );
+      // The scheduler's ownership marks survive a re-save of the graph.
+      const owned = this.db
+        .query(
+          "SELECT node_id, scheduled_by FROM graph_nodes WHERE run_key = ? AND scheduled_by IS NOT NULL",
+        )
+        .all(next.runKey) as { node_id: string; scheduled_by: number }[];
       this.db.query("DELETE FROM graph_nodes WHERE run_key = ?").run(next.runKey);
       const insert = this.db.query(
         `INSERT INTO graph_nodes (
@@ -450,6 +474,10 @@ export class StoreOps {
           n.verdictRef,
         );
       }
+      for (const o of owned)
+        this.db
+          .query("UPDATE graph_nodes SET scheduled_by = ? WHERE run_key = ? AND node_id = ?")
+          .run(o.scheduled_by, next.runKey, o.node_id);
     })();
     return next;
   }
@@ -1079,12 +1107,33 @@ export class SqliteStore implements LoopStore {
     return new SqliteStore(new StoreOps(dir, openDb(dir, undefined, file), now));
   }
 
-  static open(dir: string, now: () => Date): SqliteStore {
-    return new SqliteStore(new StoreOps(dir, openDb(dir), now));
+  /** `concurrency` is the file's resolved section; left out, the defaults. Fixed for the life of the store. */
+  static open(dir: string, now: () => Date, concurrency?: ConcurrencyConfig): SqliteStore {
+    return new SqliteStore(new StoreOps(dir, openDb(dir), now, concurrency));
   }
 
   close(): void {
     this.#ops.db.close();
+  }
+
+  /** The concurrency settings this store was opened with. */
+  get concurrency(): ConcurrencyConfig {
+    return this.#ops.concurrency;
+  }
+
+  /** Run leases and daemon registry (CYC-575). */
+  leases(): LeaseOps {
+    return this.#ops.leases;
+  }
+
+  /** Node scheduling on top of the run leases (CYC-575). */
+  scheduler(): NodeScheduler {
+    return this.#ops.scheduler;
+  }
+
+  /** Daemon registration, heartbeats, agent exit and the recovery pass (CYC-575). */
+  hub(): DaemonHub {
+    return this.#ops.hub;
   }
 
   /**
@@ -1291,5 +1340,9 @@ export const openStore = (stateDir: string, now: () => Date): LoopStore =>
     : new RunStore(stateDir, now);
 
 /** The store a running loop writes to: always `loop.db` (intents need it), made when it is not there yet. A dry run writes nothing, so it reads whichever there is. */
-export const openLoopStore = (stateDir: string, now: () => Date, dryRun: boolean): LoopStore =>
-  dryRun ? openStore(stateDir, now) : SqliteStore.open(stateDir, now);
+export const openLoopStore = (
+  stateDir: string,
+  now: () => Date,
+  dryRun: boolean,
+  concurrency?: ConcurrencyConfig,
+): LoopStore => (dryRun ? openStore(stateDir, now) : SqliteStore.open(stateDir, now, concurrency));

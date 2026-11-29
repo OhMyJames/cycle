@@ -7,6 +7,7 @@ import { chmod, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
+import { ConcurrencySchema, resolveConcurrency } from "./lease-config.ts";
 import { parseGitlabUrl } from "./ports/gitlab.ts";
 import type { Config } from "./types.ts";
 
@@ -192,6 +193,8 @@ export const ConfigFileSchema = z.object({
   planning: PlanningSchema.optional(),
   prReview: PrReviewSchema.optional(),
   operator: OperatorSchema.optional(),
+  /** Role slots and lease timing for node scheduling (CYC-575). */
+  concurrency: ConcurrencySchema.optional(),
 });
 /** As parsed: a research section always has its `readRoots`, absolute and with `~` expanded. */
 export type ConfigFile = Omit<z.infer<typeof ConfigFileSchema>, "research" | "design"> & {
@@ -253,6 +256,7 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
     if (!isAbsolute(parsed.data[name]))
       throw new Error(`${source}: ${name} must be an absolute path`);
   }
+  resolveConcurrency(parsed.data.concurrency, source);
   const repoRoot = resolve(parsed.data.repoRoot);
   const { research, design, ...rest } = parsed.data;
   const rootsOf = (name: string, roots: string[] | undefined) =>
