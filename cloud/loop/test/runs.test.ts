@@ -4,7 +4,9 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LoopRunsListResultSchema } from "@cycle/protocol/loop";
+import type { LoopApi } from "../src/api.ts";
 import type { Config } from "../src/config.ts";
+import { SqliteStore } from "../src/db/store.ts";
 import { runsList, type StateDirOf } from "../src/runs.ts";
 import { listen } from "../src/server.ts";
 
@@ -127,6 +129,71 @@ describe("runs/list", () => {
   });
 });
 
+const dbState = join(dir, "state-db");
+const seedDb = (): SqliteStore => {
+  mkdirSync(dbState, { recursive: true });
+  const store = SqliteStore.open(dbState, () => new Date("2026-11-28T00:00:00Z"));
+  store.transaction((tx) => {
+    for (const [key, kind, phase] of [
+      ["CYC-10", "dev", "dev"],
+      ["CYC-9", "design", "dev"],
+      ["CYC-11", "dev", "blocked"],
+      ["CYC-8", "dev", "done"],
+    ] as const)
+      tx.put({
+        key,
+        kind,
+        phase,
+        round: 0,
+        issueId: 1,
+        issueNumber: 1,
+        title: "secret title",
+        worktree: join(dir, "worktrees", key),
+        dev: { prUrl: "https://github.com/clawdot/cycle/pull/9" },
+        research: { reportUrl: null },
+        startedAt: "2026-11-28T01:00:00.000Z",
+        updatedAt: "2026-11-28T02:00:00.000Z",
+      } as never);
+  });
+  return store;
+};
+const dbExpected = [
+  ["CYC-8", "dev", "done"],
+  ["CYC-9", "research", "active"],
+  ["CYC-10", "dev", "active"],
+  ["CYC-11", "dev", "blocked"],
+];
+
+describe("runs/list from loop.db", () => {
+  test("a state directory with only loop.db lists its runs and closes the database", async () => {
+    seedDb().close();
+    const result = LoopRunsListResultSchema.parse(await runsList(only, at(dbState)));
+    expect(result.projects[0]?.runs.map((r) => [r.key, r.kind, r.state])).toEqual(dbExpected);
+    const raw = JSON.stringify(result);
+    for (const secret of ["secret title", dir, "worktree", "pull/9"])
+      expect(raw).not.toContain(secret);
+  });
+
+  test("a store passed in is read, not opened again", async () => {
+    const store = seedDb();
+    try {
+      const result = await runsList(
+        only,
+        () => undefined,
+        () => store,
+      );
+      expect(result.projects[0]?.runs.map((r) => r.key)).toEqual([
+        "CYC-8",
+        "CYC-9",
+        "CYC-10",
+        "CYC-11",
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+});
+
 describe("over the socket", () => {
   const ask = (
     sock: string,
@@ -153,6 +220,27 @@ describe("over the socket", () => {
     } finally {
       good.close();
       bad.close();
+    }
+  });
+
+  test("with a loopApi, runs/list reads the open SqliteStore", async () => {
+    const store = seedDb();
+    const loopApi = {
+      version: "x",
+      startedAt: new Date(),
+      now: () => new Date(),
+      log: () => {},
+      projects: [{ projectKey: "CYC", store }],
+    } as unknown as LoopApi;
+    const sock = join(dir, "c.sock");
+    const server = await listen(only, sock, () => undefined, loopApi);
+    try {
+      const ok = await ask(sock, "runs/list");
+      const parsed = LoopRunsListResultSchema.parse(ok.result);
+      expect(parsed.projects[0]?.runs.map((r) => [r.key, r.kind, r.state])).toEqual(dbExpected);
+    } finally {
+      server.close();
+      store.close();
     }
   });
 });
