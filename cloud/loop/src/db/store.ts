@@ -499,6 +499,51 @@ export class StoreOps {
     return rows.map((r) => ({ ts: r.ts, run: r.run, kind: r.kind, ...JSON.parse(r.data) }));
   }
 
+  /**
+   * What `runs/list` shows of each run, by key: the key, kind, phase and the two times, and no title, worktree,
+   * branch or PR address (those columns are not selected).
+   */
+  runSummaries(): {
+    key: string;
+    kind: string;
+    phase: string;
+    startedAt: string;
+    updatedAt: string;
+  }[] {
+    return (
+      this.db
+        .query("SELECT key, kind, phase, started_at, updated_at FROM runs ORDER BY key")
+        .all() as {
+        key: string;
+        kind: string;
+        phase: string;
+        started_at: string;
+        updated_at: string;
+      }[]
+    ).map((r) => ({
+      key: r.key,
+      kind: r.kind,
+      phase: r.phase,
+      startedAt: r.started_at,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  /**
+   * A page of events with `id > afterSeq`, oldest first (`id` is the `seq`), and the newest `id` there is
+   * (0 when none). Only `id`, `ts`, `run` and `kind` are selected: `data` may hold paths or addresses.
+   */
+  eventsPage(
+    afterSeq: number,
+    limit: number,
+  ): { events: { seq: number; ts: string; run: string; kind: string }[]; maxSeq: number } {
+    const events = this.db
+      .query("SELECT id AS seq, ts, run, kind FROM events WHERE id > ? ORDER BY id LIMIT ?")
+      .all(afterSeq, limit) as { seq: number; ts: string; run: string; kind: string }[];
+    const row = this.db.query("SELECT MAX(id) AS max FROM events").get() as { max: number | null };
+    return { events, maxSeq: row.max ?? 0 };
+  }
+
   #planId(id: string): string {
     if (!PLAN_ROUND_ID.test(id)) throw new Error(`not a planning round id: ${id}`);
     return id;
@@ -1215,6 +1260,12 @@ export class SqliteStore implements LoopStore {
     session?: { kind: string; id: string },
   ) {
     return this.#ops.notice(runKey, kind, text, dedupe, session);
+  }
+  runSummaries() {
+    return this.#ops.runSummaries();
+  }
+  eventsPage(afterSeq: number, limit: number) {
+    return this.#ops.eventsPage(afterSeq, limit);
   }
   recentEvents(run: string, limit: number) {
     return this.#ops.recentEvents(run, limit);

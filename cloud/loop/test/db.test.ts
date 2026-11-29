@@ -515,3 +515,40 @@ test("Task Graph round-trips through RunStore fallback (graph.json)", async () =
   const loaded = await store.loadGraph("CYC-508");
   expect(loaded?.nodes[0]?.id).toBe("n1");
 });
+
+test("runSummaries and eventsPage select only the fields a client may see", async () => {
+  const dir = await tmp();
+  const store = SqliteStore.open(dir, now);
+  store.transaction((tx) => {
+    tx.put({
+      key: "CYC-1",
+      kind: "design",
+      phase: "dev",
+      round: 1,
+      issueId: 1,
+      issueNumber: 1,
+      title: "secret title",
+      worktree: "/secret/wt",
+      startedAt: "2026-11-26T00:00:00.000Z",
+      updatedAt: "2026-11-26T01:00:00.000Z",
+    } as never);
+    tx.event("CYC-1", "phase", { path: "/secret" });
+    tx.event("CYC-1", "pr", { path: "/secret" });
+    tx.event("CYC-2", "phase");
+  });
+  expect(store.runSummaries()).toEqual([
+    {
+      key: "CYC-1",
+      kind: "design",
+      phase: "dev",
+      startedAt: "2026-11-26T00:00:00.000Z",
+      updatedAt: "2026-11-26T01:00:00.000Z",
+    },
+  ]);
+  const page = store.eventsPage(0, 2);
+  expect(page.maxSeq).toBe(3);
+  expect(page.events.map((e) => e.seq)).toEqual([1, 2]);
+  expect(Object.keys(page.events[0] as object).sort()).toEqual(["kind", "run", "seq", "ts"]);
+  expect(store.eventsPage(3, 10)).toEqual({ events: [], maxSeq: 3 });
+  store.close();
+});
