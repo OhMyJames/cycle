@@ -50,7 +50,7 @@ export const runReviewCase = async (
     if (argv[0] === "gh" && argv[1] === "pr" && argv[2] === "diff") {
       w.calls.push(argv.join(" "));
       if (changedPathsOutput === "fail") {
-        return { code: 1, output: "HTTP 500 error reading diff", timedOut: false };
+        return { code: 1, output: "error reading diff: could not parse", timedOut: false };
       }
       return { code: 0, output: changedPathsOutput, timedOut: false };
     }
