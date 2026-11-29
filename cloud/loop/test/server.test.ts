@@ -74,7 +74,11 @@ class FakeTracker implements ApiTracker {
       data: {
         columns: this.columns,
         labels: this.labels,
-        issueTypes: [{ id: 20, name: "Feature" }],
+        issueTypes: [
+          { id: 20, name: "Feature" },
+          { id: 21, name: "Bug" },
+          { id: 22, name: "Epic" },
+        ],
       },
     };
   }
@@ -569,16 +573,28 @@ describe("loop/tickets/act", () => {
     expect(results).toEqual([
       { key: "CYC-40", status: "ok" },
       { key: "CYC-41", status: "skipped", reason: "not_in_backlog" },
-      { key: "CYC-42", status: "skipped", reason: "not_pending" },
+      { key: "CYC-42", status: "ok" },
       { key: "CYC-99", status: "skipped", reason: "not_found" },
       { key: "CYC-43", status: "ok" },
     ]);
     expect(tracker.issues.get(40)).toMatchObject({ columnId: 2, labelIds: [5, 11] });
     expect(tracker.issues.get(41)).toMatchObject({ columnId: 3, labelIds: [12] });
+    expect(tracker.issues.get(42)).toMatchObject({ columnId: 2, labelIds: [11] });
     expect(tracker.comments[0]?.text.endsWith("由 james 在桌面端批准")).toBe(true);
+    expect(
+      tracker.comments.find((c) => c.number === 42)?.text.endsWith("由 james 在桌面端批准"),
+    ).toBe(true);
 
     const back = await act({ verb: "return", keys: ["CYC-44"], reason: "范围太大" });
-    expect(LoopTicketsActResultSchema.parse(back.result).results[0]?.status).toBe("skipped");
+    expect(LoopTicketsActResultSchema.parse(back.result).results).toEqual([
+      { key: "CYC-44", status: "skipped", reason: "not_found" },
+    ]);
+    tracker.seed(45, 1, []);
+    const notPending = await act({ verb: "return", keys: ["CYC-45"], reason: "范围太大" });
+    expect(LoopTicketsActResultSchema.parse(notPending.result).results).toEqual([
+      { key: "CYC-45", status: "skipped", reason: "not_pending" },
+    ]);
+    expect(tracker.issues.get(45)).toMatchObject({ columnId: 1, labelIds: [] });
     tracker.seed(44, 1, [12]);
     const returned = await act({ verb: "return", keys: ["CYC-44"], reason: "范围太大" });
     expect(LoopTicketsActResultSchema.parse(returned.result).results).toEqual([
@@ -592,13 +608,60 @@ describe("loop/tickets/act", () => {
     expect(actions.map((a) => [a.runKey, (a.data as { status: string }).status])).toEqual([
       ["CYC-40", "ok"],
       ["CYC-41", "skipped"],
-      ["CYC-42", "skipped"],
+      ["CYC-42", "ok"],
       ["CYC-99", "skipped"],
       ["CYC-43", "ok"],
       ["CYC-44", "skipped"],
+      ["CYC-45", "skipped"],
       ["CYC-44", "ok"],
     ]);
     expect(actions[0]?.data).toMatchObject({ actor: "james", actorKind: "desktop" });
+  });
+
+  test("CYC-584: Backlog leaves without 待批准 can be approved (Feature/Bug); Epics, disallowed types and parents are skipped with not_allowed", async () => {
+    tracker.writes.length = 0;
+    tracker.comments.length = 0;
+    // Allowed Bug leaf without 待批准.
+    tracker.seed(46, 1, [5]);
+    Object.assign(tracker.issues.get(46) ?? {}, { typeId: 21, subtaskCount: 0 });
+    // Epic in Backlog (without and with 待批准).
+    tracker.seed(47, 1, []);
+    Object.assign(tracker.issues.get(47) ?? {}, { typeId: 22, subtaskCount: 0 });
+    // Unsupported type in Backlog.
+    tracker.seed(48, 1, [12]);
+    Object.assign(tracker.issues.get(48) ?? {}, { typeId: 99, subtaskCount: 0 });
+    // Feature parent with active subtasks in Backlog.
+    tracker.seed(49, 1, []);
+    Object.assign(tracker.issues.get(49) ?? {}, {
+      typeId: 20,
+      subtasks: [{ id: 901, archived: false }],
+    });
+    // Unset type in Backlog.
+    tracker.seed(53, 1, []);
+    Object.assign(tracker.issues.get(53) ?? {}, { typeId: null, subtaskCount: 0 });
+
+    // Refused tickets write nothing and return skipped/not_allowed.
+    const refused = LoopTicketsActResultSchema.parse(
+      (await act({ keys: ["CYC-47", "CYC-48", "CYC-49", "CYC-53"] })).result,
+    );
+    expect(refused.results).toEqual([
+      { key: "CYC-47", status: "skipped", reason: "not_allowed" },
+      { key: "CYC-48", status: "skipped", reason: "not_allowed" },
+      { key: "CYC-49", status: "skipped", reason: "not_allowed" },
+      { key: "CYC-53", status: "skipped", reason: "not_allowed" },
+    ]);
+    expect(tracker.writes).toEqual([]);
+    expect(tracker.issues.get(47)).toMatchObject({ columnId: 1, labelIds: [] });
+    expect(tracker.issues.get(48)).toMatchObject({ columnId: 1, labelIds: [12] });
+    expect(tracker.issues.get(49)).toMatchObject({ columnId: 1, labelIds: [] });
+
+    // Eligible Bug leaf without 待批准 succeeds.
+    const approved = LoopTicketsActResultSchema.parse((await act({ keys: ["CYC-46"] })).result);
+    expect(approved.results).toEqual([{ key: "CYC-46", status: "ok" }]);
+    expect(tracker.issues.get(46)).toMatchObject({ columnId: 2, labelIds: [5, 11] });
+    expect(
+      tracker.comments.find((c) => c.number === 46)?.text.endsWith("由 james 在桌面端批准"),
+    ).toBe(true);
   });
 
   test("a renamed label is found by its new name without a restart", async () => {
@@ -613,13 +676,37 @@ describe("loop/tickets/act", () => {
     const { results } = LoopTicketsActResultSchema.parse((await act({ keys: ["CYC-51"] })).result);
     expect(results[0]?.status).toBe("ok");
     expect(tracker.issues.get(51)?.labelIds).toEqual([71]);
-    // The label the config names is gone: a fixed word, nothing written.
+    // Without 待批准: return fails with label_missing, while approve still works (only needs backlog, todo, auto).
     tracker.labels = tracker.labels.filter((l) => l.name !== "待批准");
     tracker.writes.length = 0;
     tracker.seed(52, 1, [72]);
-    const gone = LoopTicketsActResultSchema.parse((await act({ keys: ["CYC-52"] })).result);
-    expect(gone.results).toEqual([{ key: "CYC-52", status: "failed", reason: "label_missing" }]);
+    const goneReturn = LoopTicketsActResultSchema.parse(
+      (await act({ verb: "return", keys: ["CYC-52"] })).result,
+    );
+    expect(goneReturn.results).toEqual([
+      { key: "CYC-52", status: "failed", reason: "label_missing" },
+    ]);
     expect(tracker.writes).toEqual([]);
+    const approveNoPending = LoopTicketsActResultSchema.parse(
+      (await act({ keys: ["CYC-52"] })).result,
+    );
+    expect(approveNoPending.results).toEqual([{ key: "CYC-52", status: "ok" }]);
+    expect(tracker.issues.get(52)).toMatchObject({ columnId: 2, labelIds: [72, 71] });
+    // Without auto: approve fails with label_missing and writes nothing.
+    tracker.labels = tracker.labels.filter((l) => l.name !== "auto");
+    tracker.writes.length = 0;
+    tracker.seed(54, 1, []);
+    const goneAuto = LoopTicketsActResultSchema.parse((await act({ keys: ["CYC-54"] })).result);
+    expect(goneAuto.results).toEqual([
+      { key: "CYC-54", status: "failed", reason: "label_missing" },
+    ]);
+    expect(tracker.writes).toEqual([]);
+    // Restore labels for subsequent tests.
+    tracker.labels = [
+      { id: 71, name: "auto" },
+      { id: 72, name: "待批准" },
+      { id: 73, name: "Loop 跳过" },
+    ];
   });
 
   test("a tracker that is down fails each ticket with a word", async () => {
@@ -724,6 +811,25 @@ describe("loop/ticket/get and the move verbs", () => {
       code: -32602,
       data: { reason: "not_found" },
     });
+  });
+
+  test("CYC-584: loop/ticket/get omits approve for Epic, unsupported types and parents with subtasks", async () => {
+    tracker.seed(88, 1, []);
+    set(88, { typeId: 22, subtaskCount: 0 });
+    tracker.seed(89, 1, [12]);
+    set(89, { typeId: 22, subtaskCount: 0 });
+    tracker.seed(90, 1, []);
+    set(90, { typeId: 20, subtasks: [{ id: 902, archived: false }] });
+    tracker.seed(91, 1, []);
+    set(91, { typeId: 99, subtaskCount: 0 });
+    tracker.seed(92, 1, []);
+    set(92, { typeId: 21, subtaskCount: 0 });
+
+    expect((await detail("CYC-88")).actions).toEqual([]);
+    expect((await detail("CYC-89")).actions).toEqual(["return"]);
+    expect((await detail("CYC-90")).actions).toEqual([]);
+    expect((await detail("CYC-91")).actions).toEqual([]);
+    expect((await detail("CYC-92")).actions).toEqual(["approve"]);
   });
 
   test("acceptance and links come out of the body", async () => {
@@ -1171,12 +1277,21 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
       parentId: 131,
       parent: { id: 131, identifier: "CYC-31", title: "p" },
     });
+    t.ready(33, 1, [12]);
+    Object.assign(t.issues.get(33) ?? {}, { typeId: 22 });
     t.gets = [];
     const b = await board();
     expect(cardOf(b, "CYC-30")?.eligibility?.codes).toEqual(["unsupported_type"]);
     expect(cardOf(b, "CYC-31")?.eligibility?.codes).toEqual(["has_subtasks"]);
+    expect(cardOf(b, "CYC-33")?.eligibility?.codes).toEqual(["unsupported_type"]);
+    // CYC-584: board actions also omit `approve` for unsupported types, Epics and parents, while keeping `return` if pending.
+    expect(cardOf(b, "CYC-30")?.actions).toEqual([]);
+    expect(cardOf(b, "CYC-31")?.actions).toEqual([]);
+    expect(cardOf(b, "CYC-32")?.actions).toEqual(["approve"]);
+    expect(cardOf(b, "CYC-33")?.actions).toEqual(["return"]);
     expect(t.gets).not.toContain(30);
     expect(t.gets).not.toContain(31);
+    expect(t.gets).not.toContain(33);
   });
 
   test("a blocker moving, with the card's updatedAt unchanged, is seen once the entry expires", async () => {
