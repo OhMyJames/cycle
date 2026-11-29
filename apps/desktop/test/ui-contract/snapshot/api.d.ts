@@ -990,6 +990,7 @@ export type AppApi = {
     signIn(): Promise<AccountStatus>;
     cancelSignIn(): Promise<void>;
     signOut(): Promise<void>;
+    syncGateway(): Promise<void>;
     track(event: string, props?: TrackProps): Promise<void>;
     analytics(): Promise<AnalyticsStatus>;
     setAnalytics(enabled: boolean): Promise<AnalyticsStatus>;

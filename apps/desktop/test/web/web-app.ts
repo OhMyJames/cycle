@@ -192,6 +192,7 @@ export const startWebApp = async (options: WebAppOptions): Promise<WebApp> => {
     signIn: () => account.signIn(),
     cancelSignIn: () => account.cancelSignIn(),
     signOut: () => account.signOut(),
+    syncGateway: () => undefined,
     copyText: (text) => {
       if (typeof text !== "string") return false;
       copied.push(text);

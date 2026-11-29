@@ -1744,6 +1744,12 @@ export const enUS = {
   "account.signOutDescription":
     "Cycle shows the sign-in page until you sign in again. Your sessions, settings and connectors on this computer stay.",
   "account.state.offline": "Offline",
+  "account.gateway.synced": "Cloud credential synced",
+  "account.gateway.syncing": "Syncing cloud credential…",
+  "account.gateway.offline": "Offline (will sync when back online)",
+  "account.gateway.partial": "Some environments not synced",
+  "account.gateway.error": "Cloud credential sync failed",
+  "account.gateway.retry": "Retry sync",
   "account.state.reauth": "Signed out by the sign-in service",
   // Environments: reusable setups of scripts, variables and actions (Settings → Environments, docs/desktop.md "环境")
   "settings.section.environments": "Environments",

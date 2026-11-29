@@ -1376,6 +1376,8 @@ export type AppApi = {
   cancelSignIn(): Promise<void>;
   /** Ends the login (the page asks the person first). Local sessions, settings and connectors stay. */
   signOut(): Promise<void>;
+  /** Tries again to put the cloud credential in the connected daemons that lack it (CYC-579). */
+  syncGateway(): Promise<void>;
 
   /** Reports an event the page alone can see (docs/analytics.md). Never fails and says nothing when it is off. */
   track(event: string, props?: TrackProps): Promise<void>;
@@ -2006,6 +2008,7 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   signIn: true,
   cancelSignIn: true,
   signOut: true,
+  syncGateway: true,
   track: true,
   analytics: true,
   setAnalytics: true,

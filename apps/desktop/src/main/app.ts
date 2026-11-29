@@ -447,6 +447,9 @@ export const startApp = async (options: AppOptions) => {
     signIn: () => account.signIn(),
     cancelSignIn: () => account.cancelSignIn(),
     signOut: () => account.signOut(),
+    syncGateway: async () => {
+      await provisioner?.syncAll("manual", { force: true });
+    },
     analytics: () => usage.status(),
     loopProjects: async () => {
       return options.loop
