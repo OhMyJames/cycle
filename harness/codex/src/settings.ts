@@ -84,6 +84,21 @@ export const effortsOf = (catalog: Catalog, model: string, threadModel?: string)
     ? defaultModelOf(catalog, threadModel)
     : catalog.find((item) => item.model === model)
   )?.supportedReasoningEfforts ?? [];
+const EFFORT_NAMES: Record<string, string> = {
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+  ultra: "Ultra",
+};
+
+/** The short tier name for buttons and compact menus; unknown ids are capitalized. */
+const effortName = (id: string): string =>
+  EFFORT_NAMES[id.toLowerCase()] ?? id.charAt(0).toUpperCase() + id.slice(1);
+
 export const options = (
   mode: Mode,
   catalog: Catalog = [],
@@ -139,10 +154,17 @@ export const options = (
       currentValue: effort,
       options: [
         { value: "default", name: "Default" },
-        ...effortsOf(catalog, model, threadModel).map((item) => ({
-          value: item.reasoningEffort,
-          name: item.description,
-        })),
+        ...effortsOf(catalog, model, threadModel).map((item) => {
+          const name = effortName(item.reasoningEffort);
+          const description = item.description.trim();
+          return {
+            value: item.reasoningEffort,
+            name,
+            ...(description && description.toLowerCase() !== name.toLowerCase()
+              ? { description }
+              : {}),
+          };
+        }),
       ],
     },
   ] satisfies SessionConfigOption[];
