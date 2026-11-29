@@ -473,6 +473,22 @@ export class StoreOps {
       .run(this.now().toISOString(), run, kind, JSON.stringify(data));
   }
 
+  /** The events of these kinds, optionally of one run, oldest first. */
+  eventsOfKinds(kinds: string[], run?: string): LoopEvent[] {
+    const marks = kinds.map(() => "?").join(",");
+    const rows = this.db
+      .query(
+        `SELECT ts, run, kind, data FROM events WHERE kind IN (${marks})${run === undefined ? "" : " AND run = ?"} ORDER BY id`,
+      )
+      .all(...kinds, ...(run === undefined ? [] : [run])) as {
+      ts: string;
+      run: string;
+      kind: string;
+      data: string;
+    }[];
+    return rows.map((r) => ({ ts: r.ts, run: r.run, kind: r.kind, ...JSON.parse(r.data) }));
+  }
+
   events(): LoopEvent[] {
     const rows = this.db.query("SELECT ts, run, kind, data FROM events ORDER BY id").all() as {
       ts: string;
@@ -977,10 +993,12 @@ export class StoreOps {
   }
 
   /** What the loop did to the outside, appended and never changed. */
-  action(runKey: string, kind: string, data: unknown = {}): void {
-    this.db
-      .query("INSERT INTO actions (ts, run_key, kind, data) VALUES (?, ?, ?, ?)")
-      .run(this.now().toISOString(), runKey, kind, JSON.stringify(data));
+  action(runKey: string, kind: string, data: unknown = {}): number {
+    return Number(
+      this.db
+        .query("INSERT INTO actions (ts, run_key, kind, data) VALUES (?, ?, ?, ?)")
+        .run(this.now().toISOString(), runKey, kind, JSON.stringify(data)).lastInsertRowid,
+    );
   }
 
   actions(runKey?: string): Action[] {
@@ -1108,6 +1126,9 @@ export class SqliteStore implements LoopStore {
   async events() {
     return this.#ops.events();
   }
+  async eventsOfKinds(kinds: string[], run?: string) {
+    return this.#ops.eventsOfKinds(kinds, run);
+  }
 
   intent(runKey: string, kind: string, payload: unknown, dedupe: string) {
     return this.#ops.intent(runKey, kind, payload, dedupe);
@@ -1197,7 +1218,7 @@ export class SqliteStore implements LoopStore {
     return this.#ops.notices();
   }
   action(runKey: string, kind: string, data: unknown = {}) {
-    this.#ops.action(runKey, kind, data);
+    return this.#ops.action(runKey, kind, data);
   }
   actions(runKey?: string) {
     return this.#ops.actions(runKey);
