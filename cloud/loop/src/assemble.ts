@@ -367,7 +367,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     stopped: o.stopped,
   });
   const stepped: ProjectUnit["pipeline"] = {
-    step: async () => ((await operator.tick()) ? { status: "operator" } : pipeline.step()),
+    step: async () => (!once && (await operator.tick()) ? { status: "operator" } : pipeline.step()),
     watch: () => pipeline.watch(),
     get intervalSeconds() {
       return pipeline.intervalSeconds;

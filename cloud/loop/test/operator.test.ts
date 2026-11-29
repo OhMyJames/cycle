@@ -63,6 +63,7 @@ let stateDir = "";
 let store: SqliteStore;
 let sessions: FakeSessions;
 let operator: Operator;
+let restart: () => Operator;
 const logs: string[] = [];
 
 const setup = (script: Parameters<typeof reply>[0][] = [], over: Partial<Config> = {}) => {
@@ -88,20 +89,22 @@ const setup = (script: Parameters<typeof reply>[0][] = [], over: Partial<Config>
     labels: { auto: "auto", pending: "p", skip: "s" },
     workers: 1,
   };
-  operator = new Operator({
-    config,
-    project,
-    handler: new LoopApiHandler({
-      version: "t",
-      startedAt: clock,
+  restart = () =>
+    new Operator({
+      config,
+      project,
+      handler: new LoopApiHandler({
+        version: "t",
+        startedAt: clock,
+        now: () => clock,
+        log: () => {},
+        projects: [project],
+      }),
+      sessions,
       now: () => clock,
-      log: () => {},
-      projects: [project],
-    }),
-    sessions,
-    now: () => clock,
-    log: (l) => logs.push(l),
-  });
+      log: (l) => logs.push(l),
+    });
+  operator = restart();
 };
 const reply = (text: string) => done(text);
 const events = async (kind: string) => (await store.events()).filter((e) => e.kind === kind);
@@ -356,5 +359,40 @@ describe("scheduled inspection", () => {
     expect(operatorNotices()).toHaveLength(0);
     expect(await events("operator_inspected")).toHaveLength(1);
     expect(await events("operator_failed")).toHaveLength(0);
+  });
+
+  test("a restart keeps the schedule: the next inspection counts from the persisted wake", async () => {
+    setup(["<diagnosis>a</diagnosis>", "<diagnosis>b</diagnosis>"]);
+    at(61);
+    expect(await operator.tick()).toBe(true);
+    at(40);
+    const again = restart();
+    // 40 minutes since the wake: not yet, although the restarted loop started 0 minutes ago.
+    expect(await again.tick()).toBe(false);
+    at(21);
+    expect(await again.tick()).toBe(true);
+  });
+
+  test("a truncated diagnosis is a failure, not a clean inspection", async () => {
+    setup(["<diagnosis>半截"]);
+    at(61);
+    expect(await operator.tick()).toBe(true);
+    expect(await events("operator_failed")).toHaveLength(1);
+    expect(await events("operator_inspected")).toHaveLength(0);
+  });
+
+  test("the Blocked reset is persisted: after a restart a new pile-up wakes it", async () => {
+    setup(["<diagnosis>a</diagnosis>", "<diagnosis>b</diagnosis>"], {
+      operator: { blockedThreshold: 2, inspectIntervalMinutes: 1440 },
+    });
+    await store.save(run("CYC-1", { phase: "blocked" }));
+    await store.save(run("CYC-2", { phase: "blocked" }));
+    expect(await operator.tick()).toBe(true);
+    await store.save(run("CYC-2", { phase: "dev" }));
+    at(1);
+    expect(await operator.tick()).toBe(false);
+    await store.save(run("CYC-2", { phase: "blocked" }));
+    at(1);
+    expect(await restart().tick()).toBe(true);
   });
 });

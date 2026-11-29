@@ -30,6 +30,8 @@ export type OperatorDeps = {
 type Wake = { wake: OperatorWake; ref: string; runKeys: string[] };
 
 const MINUTE_MS = 60_000;
+/** An inspection that found nothing says so with an empty block; anything else without a diagnosis is a failure. */
+const EMPTY_DIAGNOSIS = /<diagnosis>\s*<\/diagnosis>/;
 
 export class Operator {
   readonly #d: OperatorDeps;
@@ -39,12 +41,14 @@ export class Operator {
   #handled: Set<string> | null = null;
   /** The Blocked keys of the last Blocked wake: a wake needs one that is not among them. */
   #lastBlocked = new Set<string>();
-  /** When the operator was last woken, for any reason; before any wake, when this loop started. */
-  #lastWakeMs: number;
+  /** When the operator was last woken, for any reason, from the events; null when it never was. */
+  #lastWakeMs: number | null = null;
+  /** When this loop started: the schedule's origin until a wake is on record. */
+  readonly #startMs: number;
 
   constructor(deps: OperatorDeps) {
     this.#d = deps;
-    this.#lastWakeMs = deps.now().getTime();
+    this.#startMs = deps.now().getTime();
   }
 
   get #store(): SqliteStore | null {
@@ -65,6 +69,12 @@ export class Operator {
       if (found === null) return false;
       await this.#wake(store, found);
       return true;
+    } catch (error) {
+      // A failed look must not stop the worker's pipeline step.
+      this.#d.log(
+        `operator tick failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
     } finally {
       this.#running = false;
     }
@@ -74,9 +84,10 @@ export class Operator {
     if (this.#handled !== null) return this.#handled;
     const handled = new Set<string>();
     for (const e of await store.events()) {
+      if (e.kind === "operator_blocked_cleared") this.#lastBlocked = new Set();
       if (e.kind !== "operator_woken") continue;
       const at = Date.parse(e.ts);
-      if (Number.isFinite(at)) this.#lastWakeMs = Math.max(this.#lastWakeMs, at);
+      if (Number.isFinite(at)) this.#lastWakeMs = Math.max(this.#lastWakeMs ?? at, at);
       const { reason, ref, keys } = e as unknown as Record<string, unknown>;
       if (typeof reason === "string" && typeof ref === "string") handled.add(`${reason}:${ref}`);
       if (reason === "blocked" && typeof keys === "string")
@@ -108,7 +119,10 @@ export class Operator {
       .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
     if (blocked.length < this.#d.config.operator.blockedThreshold) {
       // Below the line again: the next pile-up is a new cause.
-      this.#lastBlocked = new Set();
+      if (this.#lastBlocked.size > 0) {
+        this.#lastBlocked = new Set();
+        await store.event("operator", "operator_blocked_cleared", {});
+      }
       return await this.#inspection(store);
     }
     // The same pile does not wake it twice; a Blocked ticket that was not in the last one does.
@@ -124,7 +138,7 @@ export class Operator {
   async #inspection(store: SqliteStore): Promise<Wake | null> {
     const nowMs = this.#d.now().getTime();
     const minutes = this.#d.config.operator.inspectIntervalMinutes;
-    if (nowMs - this.#lastWakeMs < minutes * MINUTE_MS) return null;
+    if (nowMs - (this.#lastWakeMs ?? this.#startMs) < minutes * MINUTE_MS) return null;
     const since = nowMs - minutes * MINUTE_MS;
     const recent = (await store.events()).filter((e) => Date.parse(e.ts) >= since);
     return {
@@ -188,7 +202,7 @@ export class Operator {
       }
       const reply = parseOperatorReply(result.text);
       if (reply.actionIgnored) await store.event("operator", "operator_action_ignored", { reason });
-      if (reply.diagnosis === null && reason === "inspect" && result.text.includes("<diagnosis")) {
+      if (reply.diagnosis === null && reason === "inspect" && EMPTY_DIAGNOSIS.test(result.text)) {
         // Nothing found: no Notice, only the event.
         await store.event("operator", "operator_inspected", { found: false });
         return;
