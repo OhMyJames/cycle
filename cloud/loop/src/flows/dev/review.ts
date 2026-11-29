@@ -87,6 +87,7 @@ export async function review(
           ? `Previous review attempt #${attempt} failed (${lastFailure}). Make sure to include a "What I checked" list and end with a valid <review> JSON block choosing "merge", "reject", or "escalate".`
           : undefined;
       const prompt = reviewBrief(
+        config.reviewInstructions,
         issue,
         prUrl,
         book.items,

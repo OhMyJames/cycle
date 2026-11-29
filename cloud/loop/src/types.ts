@@ -1,6 +1,8 @@
 // The seams of the loop. Everything that touches the world (the tracker, the daemon, git, the shell, the clock) is
 // behind one of these, so the pipeline's decisions can be tested with fakes (`bun test` must not reach out).
 
+import { reviewConfigOf, reviewerProfile } from "./roles.ts";
+
 export type Priority = "urgent" | "high" | "medium" | "low";
 
 export type Issue = {
@@ -209,6 +211,8 @@ export type Config = {
   devAgent: string;
   qaAgent: string;
   reviewAgent: string;
+  /** The reviewer Role Profile's instructions (`cloud/loop/roles/reviewer.md`). */
+  reviewInstructions: string;
   /** Model and effort per role; not set means the agent's default. */
   devModel?: string;
   qaModel?: string;
@@ -312,7 +316,7 @@ export const defaultConfig = (
   commandTimeoutMs: 20 * 60_000,
   devAgent: "claude",
   qaAgent: "claude",
-  reviewAgent: "claude",
+  ...reviewConfigOf(reviewerProfile()),
   dryRun: false,
   fullFlowLabelId: null,
   docsBase: null,

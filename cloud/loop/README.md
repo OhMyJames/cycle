@@ -22,7 +22,17 @@ bun cloud/loop/src/pipeline-cli.ts stats       # 自主完成率（只算 Loop �
 
 前提：Cycle daemon 在运行（`$CYCLE_HOME/daemon.sock`），`agy` 与 `claude` 已登录，`gh` 已登录，能推 `origin`。
 
-配置文件可选字段：`planUrl`、`autoLabel`（默认 `auto`）、`featureType`、`bugType`（默认 `Feature`、`Bug`，按名字在 `get_project` 里找类型 id）、`devAgent`、`qaAgent`、`reviewAgent`（默认 `claude`）。`devModel`、`qaModel`、`reviewModel`、`devEffort`、`qaEffort`、`reviewEffort`（可选，非空字符串）：按角色指定会话的模型和思考强度，创建会话后通过 `setConfig` 设置；省略表示沿用 agent 默认配置，空白串校验失败。必填项缺失时启动报错并指出缺哪一项。不再读 `AUTO_LOOP_*` 环境变量；`CYCLE_HOME`、`CYCLE_SOCKET` 仍用于找 daemon。`workers`（正整数，可选）：该 Project 的 worker 数，命令行 `--workers N` 优先，都没有为 1；写错时启动报错并指出是哪个 Project。改配置后重启生效。
+配置文件可选字段：`planUrl`、`autoLabel`（默认 `auto`）、`featureType`、`bugType`（默认 `Feature`、`Bug`，按名字在 `get_project` 里找类型 id）、`devAgent`、`qaAgent`（默认 `claude`）、`reviewAgent`（默认取 reviewer 角色定义里的 `agent.harness`，见下面的"角色定义"）。`devModel`、`qaModel`、`reviewModel`、`devEffort`、`qaEffort`、`reviewEffort`（可选，非空字符串）：按角色指定会话的模型和思考强度，创建会话后通过 `setConfig` 设置；省略表示沿用 agent 默认配置，空白串校验失败。必填项缺失时启动报错并指出缺哪一项。不再读 `AUTO_LOOP_*` 环境变量；`CYCLE_HOME`、`CYCLE_SOCKET` 仍用于找 daemon。`workers`（正整数，可选）：该 Project 的 worker 数，命令行 `--workers N` 优先，都没有为 1；写错时启动报错并指出是哪个 Project。改配置后重启生效。
+
+## 角色定义（Role Profile）
+
+一个角色一个文件，放在 `cloud/loop/roles/<id>.md`：YAML 头加正文，读取和校验在 `src/roles.ts`。目前只有 PR 评审（`reviewer.md`）迁了过来，其余角色仍用 `src/prompts/` 和上面的 `devAgent` 等字段。理由和后续计划见 [决定笔记](../../.agents/notes/2026-11-28-loop-role-profiles-and-executors.md)。
+
+- 头部字段只有这些，多写一个字段、少写必填字段或值不合法都会让 Loop 启动失败：`id`（等于文件名）、`description`、`produces`（这个角色交出的结论格式，Loop 的代码按它解析，目前只有 `review-verdict`）、`access`（`readonly` 或 `write`）、`agent`（`harness` 是 daemon 的 agent id，可选 `model`、`effort`）。这个目录不经 biome 格式化（`biome.json` 里排除了），因为 biome 会把头部里缩进的 YAML 压平。
+- 正文是角色的常驻指令。每次任务的输入（工单、diff、验收条件、CI）和结论格式（`<review>` 块、三种结论的含义、"What I checked"）由代码追加，不写在这里：改角色定义能改评审怎么做，不能改 Loop 怎么对待评审结果。
+- 每个步骤声明它要的结论格式和权限；角色定义对不上（例如给评审写成 `access: write`）时 Loop 拒绝启动。只读仍由权限模式、命令策略和工作区快照在代码里执行，`access` 不能放宽它们。
+- loop.json 的 `reviewAgent`、`reviewModel`、`reviewEffort` 写了就覆盖角色定义里的对应值。只改 `reviewAgent` 时，角色定义里的 `model`、`effort` 仍会生效，换 agent 时一起写上模型。
+- `cloud/loop/roles/` 在合并下限（path floor）里：改角色指令的 PR 一律由人合并。读取和检查它的 `src/roles.ts` 不在里面。
 
 ## 把旧状态导入 SQLite（CYC-476）
 
@@ -93,7 +103,7 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 - 卡住（Blocked）时保留 worktree 和会话；处理后把工单放回 Todo，会在原会话里继续（会话丢失则新开会话，凭 criteria + 进度 + git log 接手）。
 - verify 防抖（CYC-438）：检查命令（测试层或验收命令）非超时失败时，先原地重跑该命令，默认最多重试 1 次（内置默认值 `maxVerifyRetries = 1`，目前不在 `tuning` 可配字段中，写入 `tuning` 会被配置校验拒绝），每次重跑记 `verify_retried` 事件（`round`、`command`、`attempt`、`passed`）。重跑通过则按通过处理，不记 `round_failed`、不扣修复轮数、不唤醒 Dev；重试用完仍失败才按原流程回 Dev。超时的命令不重跑。
 - 无人值守的权限请求（CYC-471、CYC-472）：Claude 的 Dev 会话运行在 `auto` 模式，不走 Loop 的命令白名单；对 Claude 以外的 agent 以及 QA / Review / Research / Planning 等角色，由 `policy.ts` 按整条命令形状白名单放行（多余参数与未加引号通配均不放行），其余留在会话里等人在桌面端批准（只读角色直接拒绝）。
-- 路径底线（CYC-481）：改到 `cloud/loop/src/supervisor/`、`cloud/loop/src/guard/`、`REVIEW.md` 或 `.github/` 的 PR，无论评审结论为何都不开启自动合并，强制升级给人合并并记 `floor_hit`。
+- 路径底线（CYC-481）：改到 `cloud/loop/src/supervisor/`、`cloud/loop/src/guard/`、`cloud/loop/roles/`、`REVIEW.md` 或 `.github/` 的 PR，无论评审结论为何都不开启自动合并，强制升级给人合并并记 `floor_hit`。
 - 守护者起停与自更新（CYC-484、CYC-485）：常驻运行推荐使用守护者进程 `bun cloud/loop/src/supervisor/main.ts`（通过 `bun cloud/loop/src/supervisor/install.ts` 安装 launchd / systemd user unit，用 `bun cloud/loop/src/supervisor/ctl.ts status|stop|start|restart` 查看状态与启停）。守护者按心跳保活 Work loop（心跳停超 10 分钟重启、run 超期首次取消回合、二次升格 `stuck` Notice），并从 `~/.cycle/loop-runtime/`（`repo.git`、`versions/<sha>`、`current`/`previous`）每 5 分钟检查更新：安装依赖、自检、排空切换，2 分钟内无心跳自动回滚到 `previous` 且不再重试该 sha；改动碰到 `supervisor/` 时发 Notice 提醒人重启守护者。手工回退办法：先 `ctl.ts stop` 停守护者 → 用备份的 `stateDir`（`loop.db.bak-*`）和上一版本或旧脚本启动旧版本。
 - 清理（CYC-379、CYC-449、CYC-473）：每轮选单前检查 Done 和 Blocked 的 run（正在被某个 step 处理的不动）。工单为 Done 且 PR 已合并（调研 run 没有 PR，只看工单在 Done），或工单在 Canceled 时，删除它自己的 worktree、本地分支以及该 run 的临时 HOME（`<stateDir>/home/<key>`）。不强删：有未提交改动则只记一次 `cleanup_skipped_dirty` 事件留给人；不动会话和远端分支，不动人手工开的 worktree。Done 但 PR 被关闭未合并：记一次 `cleanup_skipped_unmerged`，不删。Blocked 超过 `blockedReminderDays`（按最后一次写 run 的时间算）：记一次 `blocked_stale` 事件，只提醒不删；放回 Todo 后重新计时。
 - 验证与安装隔离（CYC-473）：跑验收命令和 `bun install` 时，每个 run 使用独立的临时 HOME（`<stateDir>/home/<key>`），下载缓存（`BUN_INSTALL_CACHE_DIR`、`PLAYWRIGHT_BROWSERS_PATH`、`ELECTRON_CACHE`）指向 `<stateDir>/cache/` 共享目录，环境不带 `GH_TOKEN`、`GITHUB_TOKEN`、`SSH_AUTH_SOCK` 和真实 HOME。剩余风险：同一 OS 用户下，验证或安装执行的代码通过绝对路径仍能读 0600 文件，该风险由容器隔离 Epic（CYC-490）关闭。

@@ -4,6 +4,8 @@
 export const FLOOR = [
   "cloud/loop/src/supervisor/",
   "cloud/loop/src/guard/",
+  // Role Profiles: a reviewer that can rewrite its own instructions could pass its own changes.
+  "cloud/loop/roles/",
   "REVIEW.md",
   ".github/",
 ] as const;

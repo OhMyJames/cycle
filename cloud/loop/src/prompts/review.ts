@@ -5,10 +5,12 @@ import type { Issue } from "../types.ts";
 import { criteriaTable, diffBlock, MAX_DIFF } from "./common.ts";
 
 /**
- * Independent PR review prompt run after a PR is open and CI has finished (CYC-332). Read-only, references
- * `REVIEW.md`, and requires one of three structured `<review>` JSON conclusions (`merge`, `reject`, or `escalate`).
+ * Independent PR review prompt run after a PR is open and CI has finished (CYC-332). `instructions` are the reviewer
+ * Role Profile's (`cloud/loop/roles/reviewer.md`: read-only, REVIEW.md); this adds what this review is given and the
+ * contract the loop reads: one of three structured `<review>` JSON conclusions (`merge`, `reject`, or `escalate`).
  */
 export const reviewBrief = (
+  instructions: string,
   issue: Issue,
   prUrl: string,
   criteria: Criterion[],
@@ -16,11 +18,9 @@ export const reviewBrief = (
   ciChecks: readonly string[],
   retryNote?: string,
   resolvedFiles: readonly string[] = [],
-): string => `You are an independent PR reviewer for pull request ${prUrl} (${issue.key}: ${issue.title}). You did not write this change and you are not told how it was made.
+): string => `${instructions}
 
-You are READ-ONLY. Do not edit, create, delete, commit, push, merge, or comment on GitHub yourself: the loop will post your conclusion as a PR comment and act on it. You may read files in the current directory (a git worktree holding the PR commit) and use git status, git diff, git log, rg, and ls.
-
-Read REVIEW.md and AGENTS.md in full first. Judge this PR strictly against REVIEW.md (and the rules and red lines in AGENTS.md). Judge a change to any file, AGENTS.md and cloud/loop/ included, on its actual risk per REVIEW.md.
+The pull request under review: ${prUrl} (${issue.key}: ${issue.title}).
 
 The work item:
 ---
@@ -35,7 +35,7 @@ ${criteriaTable(criteria, true)}
 The change (git diff against the base${diff.length > MAX_DIFF ? ", cut short" : ""}):
 ${diffBlock(diff)}
 
-Verify before you judge; do not conclude from the diff above alone. Open the changed files and relevant callers/tests in full, confirm the change matches REVIEW.md and the work item in meaning, and choose exactly ONE of the three decisions:
+Choose exactly ONE of the three decisions:
 - "merge": every requirement in REVIEW.md is satisfied, there is no blocker or major finding, and no human judgment is needed. When CI is all green, the loop enables GitHub auto-merge (squash).
 - "reject": there is at least one blocker or major issue that Dev should fix (bugs, missing tests, broken criteria, fixable AGENTS.md violations, or out-of-scope edits). The loop posts your review and sends the work item back to Dev to fix, re-run CI, and re-review. List concrete issues in "findings" and/or "reasons".
 - "escalate": human judgment is required (weakened security/CI/review boundaries, irreversible data changes, unauthorized architectural/product trade-offs, business ambiguity, or risk that cannot be verified read-only). The loop moves the work item to In Review without enabling auto-merge. List concrete reasons in "reasons".

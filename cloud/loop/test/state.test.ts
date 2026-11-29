@@ -17,6 +17,7 @@ import {
   researchQaBrief,
   reviewBrief,
 } from "../src/prompts/index.ts";
+import { reviewerProfile } from "../src/roles.ts";
 import { computeStats } from "../src/stats.ts";
 import {
   acquireLock,
@@ -443,11 +444,15 @@ test("the research QA brief carries the report and drafts, the four checks, and 
 });
 
 test("the PR review brief is read-only, references REVIEW.md, and requires one of three structured conclusions", () => {
-  const brief = reviewBrief(issue(), "https://github.com/o/r/pull/9", [], "diff", [
+  // The shipped reviewer profile: its read-only wording is checked here with the contract the code adds.
+  const instructions = reviewerProfile().instructions;
+  const brief = reviewBrief(instructions, issue(), "https://github.com/o/r/pull/9", [], "diff", [
     "check",
     "browser",
     "integration",
   ]);
+  expect(brief.startsWith(instructions)).toBe(true);
+  expect(brief).toContain("https://github.com/o/r/pull/9");
   // Read-only instructions
   expect(brief).toContain("READ-ONLY");
   expect(brief).toContain("Do not edit, create, delete, commit, push, merge, or comment");
@@ -468,6 +473,7 @@ test("the PR review brief is read-only, references REVIEW.md, and requires one o
 
   // Retry note is included when retrying after a failed review attempt.
   const retryBrief = reviewBrief(
+    instructions,
     issue(),
     "https://github.com/o/r/pull/9",
     [],
