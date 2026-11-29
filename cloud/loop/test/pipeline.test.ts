@@ -1511,13 +1511,14 @@ test("a Canceled run that was Blocked is cleaned too", async () => {
   await s.pipeline.step();
   expect(removals(s)).toHaveLength(3);
   expect(await kindsOf(s)).toContain("cleaned");
-  // Not left pointing at what was removed: a resume starts from the claim with a new worktree.
+  // Not left Blocked (CYC-580) nor pointing at what was removed.
   const after = await s.store.load("CYC-1");
   expect(after).toMatchObject({
-    phase: "blocked",
+    phase: "done",
+    blockedReason: null,
     worktree: null,
     devSessionId: null,
-    resumeFrom: "claimed",
+    resumeFrom: null,
     cleanedAt: null,
   });
 });
@@ -1593,6 +1594,60 @@ test("a run Blocked within the limit, or with the reminder off, gets none", asyn
     await s.pipeline.step();
     expect(await kindsOf(s)).not.toContain("blocked_stale");
     expect(removals(s)).toEqual([]);
+  }
+});
+
+test("a Blocked run whose Done work item has a merged PR is finished and cleaned (CYC-580)", async () => {
+  const s = setup([ready({ columnId: 24 })], { dev: [], qa: [] });
+  s.world.prState = "MERGED";
+  const tempHome = runHomeDir(dir, "CYC-1");
+  await mkdir(tempHome, { recursive: true });
+  await blockedRun(s);
+  await s.pipeline.step();
+  const run = await s.store.load("CYC-1");
+  expect(run?.phase).toBe("done");
+  expect(run?.blockedReason).toBeNull();
+  expect(run?.resumeFrom).toBeNull();
+  expect(run?.cleanedAt).not.toBeNull();
+  expect(removals(s)).toHaveLength(3);
+  expect(existsSync(tempHome)).toBe(false);
+});
+
+test("a Blocked run whose Done work item has a still-open PR stays Blocked", async () => {
+  const s = setup([ready({ columnId: 24 })], { dev: [], qa: [] });
+  s.world.prState = "OPEN";
+  await blockedRun(s);
+  await s.pipeline.step();
+  expect((await s.store.load("CYC-1"))?.phase).toBe("blocked");
+  expect(removals(s)).toEqual([]);
+});
+
+test("a Blocked run without a worktree leaves Blocked once its work item is Done", async () => {
+  const s = setup([ready({ columnId: 24 })], { dev: [], qa: [] });
+  s.world.prState = "MERGED";
+  await blockedRun(s);
+  const run = await s.store.load("CYC-1");
+  if (run === undefined) throw new Error("no run");
+  await s.store.save({ ...run, worktree: null, localBranch: null });
+  await s.pipeline.step();
+  const after = await s.store.load("CYC-1");
+  expect(after?.phase).toBe("done");
+  expect(after?.blockedReason).toBeNull();
+  expect(removals(s)).toEqual([]);
+});
+
+test("a Blocked run leaves Blocked and loses its worktree once its work item is Canceled", async () => {
+  for (const worktree of [WT, null]) {
+    const s = setup([ready({ columnId: 25 })], { dev: [], qa: [] });
+    await blockedRun(s);
+    const run = await s.store.load("CYC-1");
+    if (run === undefined) throw new Error("no run");
+    await s.store.save({ ...run, worktree });
+    await s.pipeline.step();
+    const after = await s.store.load("CYC-1");
+    expect(after?.phase).toBe("done");
+    expect(after?.blockedReason).toBeNull();
+    expect(removals(s).length > 0).toBe(worktree !== null);
   }
 });
 

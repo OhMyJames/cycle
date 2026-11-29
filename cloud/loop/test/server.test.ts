@@ -423,6 +423,19 @@ describe("loop/notices/list", () => {
     expect(after.some((n) => n.key === "CYC-21")).toBe(false);
   });
 
+  test("a Blocked run finished by cleanup (CYC-580) no longer has a blocked Notice", async () => {
+    const blocked = run("CYC-24", { phase: "blocked", blockedReason: "conflict" });
+    await store.save(blocked);
+    const list = async () =>
+      LoopNoticesListResultSchema.parse(
+        (await call("loop/notices/list", { project: "CYC" })).result,
+      ).notices;
+    expect((await list()).some((n) => n.key === "CYC-24" && n.kind === "blocked")).toBe(true);
+    clock += 1000;
+    await store.save({ ...blocked, phase: "done", blockedReason: null, resumeFrom: null });
+    expect((await list()).some((n) => n.key === "CYC-24")).toBe(false);
+  });
+
   test("a supervisor Notice is about the Project: it names no work item", async () => {
     // `assemble.ts` and the updater write it with the project key as the run key.
     store.notice(
