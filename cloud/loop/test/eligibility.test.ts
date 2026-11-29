@@ -123,7 +123,7 @@ test("deep: 大档 with four locked docs and a good Spec is eligible", async () 
 test("deep: 大档 missing or unlocked documents is full_flow_docs; a bad Spec says so", async () => {
   const unlocked = fourDocs().map((d) => ({
     ...d,
-    locked: d.title.endsWith("Plan") ? false : true,
+    locked: !d.title.endsWith("Plan"),
   }));
   const a = await deepEligibility(fullFlowIssue(), deepCfg, docsTracker(unlocked));
   expect(a.codes).toEqual(["full_flow_docs"]);
