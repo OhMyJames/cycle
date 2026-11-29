@@ -134,6 +134,9 @@ const updater =
 if (updater !== null) {
   try {
     await updater.ensureInitialized();
+    // The supervisor's own commit comes from its path (`versions/<sha>/...`); a dev run has none, so nothing is cleared.
+    const runningSha = /\/versions\/([0-9a-f]{40})(?:\/|$)/.exec(import.meta.dir)?.[1];
+    if (runningSha !== undefined) await updater.pruneSupervisorNotices(runningSha);
     if (updater.currentPath !== null) {
       activeCliPath = join(updater.currentPath, "cloud/loop/src/cli.ts");
     }
