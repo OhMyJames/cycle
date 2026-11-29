@@ -146,8 +146,8 @@ export const listsWhatWasChecked = (text: string): boolean => {
 };
 
 /**
- * The operator's reply (CYC-486): the `<diagnosis>` paragraph, or null when there is none or it is empty. Any `<action>`
- * is ignored, never read; `actionIgnored` says there was one, so the loop can record `operator_action_ignored`.
+ * The operator's reply (CYC-486): the `<diagnosis>` paragraph, or null when there is none or it is empty.
+ * `actionIgnored` says there was any `<action>`; they are read by `parseOperatorActions`.
  */
 export const parseOperatorReply = (
   text: string,
@@ -158,3 +158,14 @@ export const parseOperatorReply = (
     actionIgnored: /<action[\s>]/.test(text),
   };
 };
+
+/** An `<action verb="…" run="…">body</action>` as written, before the verb or the target is checked. */
+export type RawOperatorAction = { verb: string | undefined; run: string | undefined; body: string };
+
+/** Every `<action>` block of the reply, in order. Nothing is checked here: `validateOperatorAction` does that. */
+export const parseOperatorActions = (text: string): RawOperatorAction[] =>
+  Array.from(text.matchAll(/<action(\s[^>]*)?>([\s\S]*?)<\/action>/g), (m) => ({
+    verb: attribute(m[1] ?? "", "verb"),
+    run: attribute(m[1] ?? "", "run"),
+    body: (m[2] as string).trim(),
+  }));

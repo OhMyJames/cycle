@@ -1,14 +1,15 @@
 // The operator agent's loop (CYC-486): outside Intake, inside the Work loop's process, in one worker's place. It is
 // woken, never resident: a supervisor `stuck` Notice, or `blockedThreshold` Blocked tickets, start one read-only
 // session that reads the exported state and answers with a diagnosis, which is written as an `operator` Notice.
-// It only advises: any `<action>` is ignored and recorded.
+// Its `<action>` blocks are validated here (`actions.ts`); a rejected one is recorded as an event.
 
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
 import { SqliteStore } from "../db/store.ts";
-import { parseOperatorReply } from "../parse/blocks.ts";
+import { parseOperatorActions, parseOperatorReply } from "../parse/blocks.ts";
 import { type OperatorWake, operatorBrief } from "../prompts/operator.ts";
 import { computeStats } from "../stats.ts";
 import type { Config, Sessions } from "../types.ts";
+import { type OperatorAction, validateOperatorAction } from "./actions.ts";
 import { exportDirOf, writeExport } from "./export.ts";
 
 /** How often the wake conditions are looked at: every worker asks, the store is read at most this often. */
@@ -148,6 +149,28 @@ export class Operator {
     };
   }
 
+  /** The reply's actions that pass `validateOperatorAction`; each one that does not is an `operator_action_rejected` event. */
+  async #validate(store: SqliteStore, text: string, reason: string): Promise<OperatorAction[]> {
+    const accepted: OperatorAction[] = [];
+    const runs = new Map((await store.all()).map((r) => [r.key, r]));
+    for (const raw of parseOperatorActions(text)) {
+      const checked = validateOperatorAction(raw, {
+        run: (key) => runs.get(key),
+        maxCriteria: this.#d.config.maxCriteria,
+      });
+      if (checked.ok) accepted.push(checked.action);
+      else
+        await store.event("operator", "operator_action_rejected", {
+          reason,
+          verb: raw.verb ?? "",
+          run: raw.run ?? "",
+          why: checked.code,
+          detail: checked.reason.slice(0, 500),
+        });
+    }
+    return accepted;
+  }
+
   async #wake(store: SqliteStore, found: Wake): Promise<void> {
     const { config, project, sessions, now, log } = this.#d;
     const at = now().toISOString();
@@ -201,7 +224,9 @@ export class Operator {
         return;
       }
       const reply = parseOperatorReply(result.text);
-      if (reply.actionIgnored) await store.event("operator", "operator_action_ignored", { reason });
+      // Validated only: executing them is the next step. `accepted` is what passed.
+      const accepted = await this.#validate(store, result.text, reason);
+      if (accepted.length > 0) this.#d.log(`operator proposed ${accepted.length} action(s)`);
       if (reply.diagnosis === null && reason === "inspect" && EMPTY_DIAGNOSIS.test(result.text)) {
         // Nothing found: no Notice, only the event.
         await store.event("operator", "operator_inspected", { found: false });
