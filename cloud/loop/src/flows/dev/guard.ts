@@ -29,6 +29,10 @@ export async function prState(
 
 export async function closedBlock(h: FlowHost, run: DevRun, prUrl: string): Promise<never> {
   await h.d.store.event(run.key, "pr_closed", { phase: run.phase });
+  // A closed MR must not keep a pipeline running (GitLab does not cancel it); best effort, a no-op on GitHub.
+  await h.d.forge
+    .cancelPipeline(where(h, run.worktree ?? h.d.config.repoRoot), prUrl)
+    .catch(() => undefined);
   throw new Blocked(
     `PR 已被关闭（未合并），需人接手：${prUrl}。自动化不会再往该分支推送，也不会重开 PR。要继续，请先重新打开该 PR，再把工单放回 Todo。`,
   );

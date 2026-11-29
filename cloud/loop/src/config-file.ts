@@ -7,6 +7,7 @@ import { chmod, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
+import { parseGitlabUrl } from "./ports/gitlab.ts";
 import type { Config } from "./types.ts";
 
 const text = z.string().trim().min(1);
@@ -237,6 +238,17 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
     throw new Error(
       `${source}: Project ${parsed.data.projectKey}: unsupported repo.forge "${forge}"; supported: "github", "gitlab"`,
     );
+  if (forge === "gitlab") {
+    const repo = parsed.data.repo;
+    if (repo?.token === undefined)
+      throw new Error(
+        `${source}: Project ${parsed.data.projectKey}: repo.token is required for forge "gitlab"`,
+      );
+    if (parseGitlabUrl(repo.url) === null)
+      throw new Error(
+        `${source}: Project ${parsed.data.projectKey}: repo.url is not a GitLab project URL`,
+      );
+  }
   for (const name of ["repoRoot", "stateDir"] as const) {
     if (!isAbsolute(parsed.data[name]))
       throw new Error(`${source}: ${name} must be an absolute path`);

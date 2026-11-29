@@ -62,7 +62,8 @@ type Mr = {
   has_conflicts?: boolean;
   detailed_merge_status?: string | null;
   merge_when_pipeline_succeeds?: boolean;
-  head_pipeline?: { id: number; sha?: string } | null;
+  head_pipeline?: { id: number; sha?: string; source_sha?: string } | null;
+  diff_refs?: { head_sha?: string } | null;
   source_project_id?: number;
   target_project_id?: number;
   author?: { username?: string } | null;
@@ -92,6 +93,24 @@ const jobStatus = (job: Job): CiCheckStatus => {
       return "pending";
   }
 };
+
+/** Detailed statuses that mean the MR cannot merge yet, so it is not `mergeable`. */
+const BLOCKED = new Set([
+  "ci_must_pass",
+  "ci_still_running",
+  "not_approved",
+  "discussions_not_resolved",
+  "draft_status",
+  "blocked_status",
+  "external_status_checks",
+  "jira_association",
+  "requested_changes",
+  "locked_paths",
+  "locked_lfs_files",
+  "merge_request_blocked",
+  "security_policy_violations",
+  "title_regex",
+]);
 
 const PERMISSIONS: [number, string][] = [
   [50, "admin"],
@@ -127,11 +146,11 @@ export const gitlabForge = (deps: {
     if (r.kinds.length > 0) onRedact?.(r.kinds);
     return r.text;
   };
-  const readBody = (path: string): string => {
+  const readBody = (path: string): { ok: true; text: string } | Failed => {
     try {
-      return readFileSync(path, "utf8");
+      return { ok: true, text: readFileSync(path, "utf8") };
     } catch {
-      return "";
+      return { ok: false, error: `无法读取正文文件：${path}` };
     }
   };
 
@@ -146,6 +165,8 @@ export const gitlabForge = (deps: {
           ...(body !== undefined ? { "content-type": "application/json" } : {}),
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        // The token header would follow a cross-origin redirect, so a redirect is an error.
+        redirect: "error",
         signal: AbortSignal.timeout(at.timeoutMs),
       });
       const text = await res.text();
@@ -203,6 +224,7 @@ export const gitlabForge = (deps: {
 
   /** `pr` is an MR URL, an iid, or a source branch. */
   const resolve = async (at: At, pr: string): Promise<{ ok: true; mr: Mr } | Failed> => {
+    // A bare number is an iid; `!12` also. A digit-only branch name must be passed as a URL or looked up by prFor.
     const m = pr.match(/\/merge_requests\/(\d+)/) ?? pr.match(/^!?(\d+)$/);
     if (m !== null)
       return json<Mr>(at, "GET", `/merge_requests/${m[1]}`).then((r) =>
@@ -235,6 +257,7 @@ export const gitlabForge = (deps: {
 
   const merge = async (at: At, mr: Mr, extra: Record<string, unknown>) => {
     const r = await call(at, "PUT", `/merge_requests/${mr.iid}/merge`, {
+      // `ff` only turns squash off: GitLab's merge method itself (merge commit / fast-forward) is a project setting.
       squash: method === "squash",
       ...(mr.sha ? { sha: mr.sha } : {}),
       ...extra,
@@ -256,19 +279,23 @@ export const gitlabForge = (deps: {
         : { ok: true, url: mr.web_url };
     },
     async createPr(at, input) {
+      const body = readBody(input.bodyPath);
+      if (!body.ok) return body;
       const r = await json<Mr>(at, "POST", "/merge_requests", {
         source_branch: input.head,
         target_branch: input.base,
         title: sanitize(input.title),
-        description: sanitize(readBody(input.bodyPath)),
+        description: sanitize(body.text),
       });
       return r.ok ? { ok: true, url: r.value.web_url } : r;
     },
     editPr: (at, pr, input) =>
       withMr(at, pr, async (mr) => {
+        const body = readBody(input.bodyPath);
+        if (!body.ok) return body;
         const r = await call(at, "PUT", `/merge_requests/${mr.iid}`, {
           title: sanitize(input.title),
-          description: sanitize(readBody(input.bodyPath)),
+          description: sanitize(body.text),
         });
         return r.ok ? ({ ok: true } as const) : r;
       }),
@@ -282,11 +309,13 @@ export const gitlabForge = (deps: {
         else if (mr.has_conflicts === true || d === "conflict" || d === "need_rebase")
           status = "conflicting";
         else if (d === "checking" || d === "unchecked" || d === "preparing") status = "unknown";
+        else if (BLOCKED.has(d)) status = "unknown";
         else status = "mergeable";
         return { ok: true as const, status };
       }),
     async ciStatus(at, pr, headSha, required) {
-      const names = required ?? deps.ciChecks ?? DEFAULT_CI_CHECKS;
+      // A project-configured list wins over the caller's (engine default) list.
+      const names = deps.ciChecks ?? required ?? DEFAULT_CI_CHECKS;
       const r = await resolve(at, pr);
       if (!r.ok) return r;
       const mr = r.mr;
@@ -307,7 +336,8 @@ export const gitlabForge = (deps: {
       const pipeline = mr.head_pipeline;
       if (
         pipeline == null ||
-        (head !== null && pipeline.sha !== undefined && pipeline.sha !== head)
+        (head !== null &&
+          ![pipeline.sha, pipeline.source_sha].some((x) => x === undefined || x === head))
       )
         return finish(pending("MISSING"));
       const jobs = await pages<Job>(at, `/pipelines/${pipeline.id}/jobs`);
@@ -374,8 +404,10 @@ export const gitlabForge = (deps: {
     },
     async comment(at, pr, bodyPath) {
       return withMr(at, pr, async (mr) => {
+        const body = readBody(bodyPath);
+        if (!body.ok) return body;
         const r = await call(at, "POST", `/merge_requests/${mr.iid}/notes`, {
-          body: sanitize(readBody(bodyPath)),
+          body: sanitize(body.text),
         });
         return r.ok ? ({ ok: true } as const) : r;
       });

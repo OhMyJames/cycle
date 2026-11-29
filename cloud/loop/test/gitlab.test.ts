@@ -372,3 +372,55 @@ test("a slow server is a timeout, not a hang", async () => {
   const r = await forge.prState({ cwd: "/x", timeoutMs: 100 }, "7");
   expect(r).toMatchObject({ ok: false });
 });
+
+test("configured ciChecks win over the caller's list", async () => {
+  const { forge } = setup(
+    {
+      [`GET ${P}/merge_requests/7`]: () => J(mr()),
+      [`GET ${P}/pipelines/99/jobs`]: () => J(jobs([[1, "lint", "success"]])),
+    },
+    { ciChecks: ["lint"] },
+  );
+  const r = await forge.ciStatus(at, "7", SHA, ["check", "browser", "integration"]);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+});
+
+test("a merged-results pipeline matches by source_sha", async () => {
+  const { forge } = setup({
+    [`GET ${P}/merge_requests/7`]: () =>
+      J(mr({ head_pipeline: { id: 99, sha: "c".repeat(40), source_sha: SHA } })),
+    [`GET ${P}/pipelines/99/jobs`]: () => J(jobs([[1, "check", "success"]])),
+  });
+  const r = await forge.ciStatus(at, "7", SHA, ["check"]);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+});
+
+test("an unreadable body file fails instead of sending an empty text", async () => {
+  const { forge } = setup({ [`GET ${P}/merge_requests/7`]: () => J(mr()) });
+  const bad = join(dir, "missing.md");
+  expect((await forge.editPr(at, "7", { title: "T", bodyPath: bad })).ok).toBe(false);
+  expect((await forge.comment(at, "7", bad)).ok).toBe(false);
+  expect((await forge.createPr(at, { base: "m", head: "f", title: "T", bodyPath: bad })).ok).toBe(
+    false,
+  );
+  expect(reqs.some((r) => r.method !== "GET")).toBe(false);
+});
+
+test("blocked detailed statuses are not mergeable", async () => {
+  const { forge } = setup({
+    [`GET ${P}/merge_requests/7`]: () => J(mr({ detailed_merge_status: "not_approved" })),
+  });
+  expect(await forge.prMergeStatus(at, "7")).toEqual({ ok: true, status: "unknown" });
+});
+
+test("a redirect is an error and the token is not forwarded", async () => {
+  const { forge } = setup({
+    [`GET ${P}/merge_requests/7`]: () =>
+      new Response(null, { status: 302, headers: { location: "http://127.0.0.1:1/x" } }),
+  });
+  const r = await forge.prState(at, "7");
+  expect(r.ok).toBe(false);
+  if (!r.ok) expect(r.error).not.toContain(TOKEN);
+});
