@@ -22,6 +22,31 @@ export async function verify(
       return;
     }
   }
+  const whole = await runWholeVerify(h, run, book, save);
+  if (!whole.ok) {
+    const failures = whole.failures;
+    const failedVerify = book.items
+      .filter((c) => c.status === "failed")
+      .flatMap((c) => c.verify.map((argv) => argv.join(" ")));
+    await nextRound(h, run, failures.join("\n\n"), save, "dev", {
+      fixTitle: "修复整单验收失败",
+      fixVerify: failedVerify.length > 0 ? failedVerify : ["bun run check"],
+    });
+    return;
+  }
+  // The person's edit has been judged by the checks: a later fix turn need not be told of it again.
+  await save({ phase: "qa", dev: { bodyChanged: false } });
+}
+
+export type WholeVerifyOutcome = { ok: true } | { ok: false; failures: string[] };
+
+/** The whole-item acceptance: branch has changes, test layers, every criterion. Saves criteria, ci and the verify event. */
+export async function runWholeVerify(
+  h: FlowHost,
+  run: DevRun,
+  book: CriteriaBook,
+  save: Save,
+): Promise<WholeVerifyOutcome> {
   const { config, store, clock } = h.d;
   const worktree = h.need(run.worktree ?? undefined);
   // Every way into verify (after Dev, a clean conflict merge, a resume) passes here.
@@ -64,17 +89,5 @@ export async function verify(
     criteria: book.items.length,
     passed: book.items.filter((c) => c.status === "passed").length,
   });
-
-  if (failures.length > 0) {
-    const failedVerify = book.items
-      .filter((c) => c.status === "failed")
-      .flatMap((c) => c.verify.map((argv) => argv.join(" ")));
-    await nextRound(h, run, failures.join("\n\n"), save, "dev", {
-      fixTitle: "修复整单验收失败",
-      fixVerify: failedVerify.length > 0 ? failedVerify : ["bun run check"],
-    });
-    return;
-  }
-  // The person's edit has been judged by the checks: a later fix turn need not be told of it again.
-  await save({ phase: "qa", dev: { bodyChanged: false } });
+  return failures.length > 0 ? { ok: false, failures } : { ok: true };
 }
