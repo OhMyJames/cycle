@@ -773,7 +773,7 @@ export type AppEvent = {
 } | {
     type: "open-loop-ticket";
     projectKey: string;
-    identifier: string;
+    identifier?: string;
 } | {
     type: "loop-runs";
     runs: LoopRunsAnswer;
@@ -794,6 +794,8 @@ export type Preferences = {
     theme: ThemeChoice;
     language: LanguageChoice;
     promptSuggestions: boolean;
+    sessionNotifications: boolean;
+    loopNotifications: boolean;
     worktreeAgents: string[];
     loopActor: string;
 };

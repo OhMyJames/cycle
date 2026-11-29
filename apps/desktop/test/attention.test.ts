@@ -27,6 +27,7 @@ const rig = (
     supported?: boolean;
     destroyed?: boolean;
     minimized?: boolean;
+    enabled?: { session: boolean; loop: boolean };
   } = {},
 ) => {
   const calls: string[] = [];
@@ -41,13 +42,14 @@ const rig = (
     show: () => calls.push("show"),
     focus: () => calls.push("focus"),
   };
-  const notify = notifyAttention({
+  const sink = notifyAttention({
     window: () => window,
     supported: () => options.supported ?? true,
     create: (n) => {
       shown.push(n);
       return {
         show: () => calls.push("notify"),
+        close: () => calls.push("closed"),
         on: (event, listener) => {
           listeners.set(event, listener);
         },
@@ -56,9 +58,11 @@ const rig = (
     activate: () => calls.push("activate"),
     translator: () => createTranslator("en-US", enUS),
     emit: (event) => emitted.push(event),
+    enabled: () => options.enabled ?? { session: true, loop: true },
   });
+  const notify = (n: AttentionNotice) => sink.notify({ locationId: n.locationId, notices: [n] });
   const fire = (event: string) => listeners.get(event)?.();
-  return { notify, calls, shown, emitted, press: () => fire("click"), fire };
+  return { notify, sink, calls, shown, emitted, press: () => fire("click"), fire };
 };
 
 test("a session that asks is a notification with its title and what it wants", () => {
@@ -147,4 +151,89 @@ test("a notification is held until it is pressed, closed or fails, so that it is
   failed.notify(notice());
   failed.fire("failed");
   expect(heldNotifications()).toBe(held);
+});
+
+const loopNotice = (id: string, over: Partial<AttentionNotice["session"]> = {}): AttentionNotice =>
+  notice({
+    session: {
+      ...notice().session,
+      sessionId: id,
+      origin: { kind: "loop", project: "CYC", run: "CYC-558", role: "dev" },
+      ...over,
+    },
+  });
+
+test("a Loop session is run · role, with its project below (and the machine when not this one)", () => {
+  const { notify, shown } = rig();
+  notify(loopNotice("l1"));
+  expect(shown[0]).toEqual({
+    title: "CYC-558 · Dev",
+    subtitle: "CYC",
+    body: "Waiting for your answer",
+  });
+  const far = rig();
+  far.notify({ ...loopNotice("l2"), locationId: "build", locationName: "build-1" });
+  expect(far.shown[0]?.subtitle).toBe("CYC · build-1");
+  const bare = rig();
+  bare.notify(loopNotice("l3", { origin: { kind: "loop" }, title: "Plan it" }));
+  expect(bare.shown[0]).toEqual({ title: "Plan it", body: "Waiting for your answer" });
+});
+
+test("sessions of one name in one reading are told apart by their branch", () => {
+  const { sink, shown } = rig();
+  const on = (id: string, branch: string): AttentionNotice =>
+    notice({
+      session: {
+        ...notice().session,
+        sessionId: id,
+        worktree: { root: "/r", path: "/r/w", managed: true, branch },
+      },
+    });
+  sink.notify({ locationId: "local", notices: [on("a", "feat/a"), on("b", "feat/b")] });
+  expect(shown.map((n) => n.title)).toEqual([
+    "Approve the deploy · feat/a",
+    "Approve the deploy · feat/b",
+  ]);
+});
+
+test("a new notification for a session replaces the old, and answering it takes it back", () => {
+  const held = heldNotifications();
+  const { notify, sink, calls } = rig();
+  notify(notice());
+  notify(notice());
+  expect(calls).toEqual(["notify", "closed", "notify"]);
+  expect(heldNotifications()).toBe(held + 1);
+  sink.dismiss("local", ["s1"]);
+  expect(calls.at(-1)).toBe("closed");
+  expect(heldNotifications()).toBe(held);
+});
+
+test("three in one reading are one notification; mostly Loop opens the ticket's Console", () => {
+  const held = heldNotifications();
+  const { sink, shown, press, emitted } = rig();
+  sink.notify({
+    locationId: "local",
+    notices: [
+      loopNotice("m1"),
+      loopNotice("m2"),
+      notice({ session: { ...notice().session, sessionId: "m3" } }),
+    ],
+  });
+  expect(shown).toEqual([
+    { title: "3 sessions are waiting for you", body: "Open Cycle to see them" },
+  ]);
+  expect(heldNotifications()).toBe(held + 1);
+  press();
+  expect(emitted).toEqual([{ type: "open-loop-ticket", projectKey: "CYC", identifier: "CYC-558" }]);
+});
+
+test("each switch silences only its own kind", () => {
+  const sessionsOff = rig({ enabled: { session: false, loop: true } });
+  sessionsOff.notify(notice());
+  sessionsOff.notify(loopNotice("l"));
+  expect(sessionsOff.shown).toHaveLength(1);
+  const loopOff = rig({ enabled: { session: true, loop: false } });
+  loopOff.notify(notice());
+  loopOff.notify(loopNotice("l"));
+  expect(loopOff.shown).toHaveLength(1);
 });

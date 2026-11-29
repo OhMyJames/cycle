@@ -15,7 +15,7 @@ import { SessionWatcher } from "./watcher.ts";
 export { connectorProblemOf, pluginProblemOf, terminalProblemOf } from "./actions.ts";
 export { formAnswerOf } from "./pending.ts";
 export type { ManagerOptions, Tracker } from "./runtime.ts";
-export type { AttentionNotice } from "./watcher.ts";
+export type { AttentionNotice, AttentionRound, AttentionSink } from "./watcher.ts";
 
 /**
  * The main process's half of the app: the connections to daemons, and the state of every session

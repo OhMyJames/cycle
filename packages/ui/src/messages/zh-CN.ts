@@ -911,6 +911,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.alert.blocked": "有工单卡住了，需要你处理。",
   "loop.alert.review": "有评审升级给你了。",
   "loop.alert.stuck": "有运行中的工单长时间没有进展。",
+  "loop.alert.supervisor": "监督者有提醒给你。",
   "loop.alert.intent_stuck": "Loop 写回 itsaplan 卡住了，需要重试。",
   // 连接器：daemon 替所有 agent 保管的 MCP 服务器
   "connectors.open": "连接器",
@@ -1102,6 +1103,18 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "attention.needs-you": "等待你的回答",
   "attention.finished": "等待你的下一条消息",
   "attention.stopped": "agent 意外停止了",
+  "attention.summary": "{count} 个会话在等你",
+  "attention.summary.body": "打开 Cycle 查看",
+  "attention.role.dev": "开发",
+  "attention.role.qa": "QA",
+  "attention.role.review": "评审",
+  "attention.role.research": "调研",
+  "attention.role.research_qa": "调研 QA",
+  "attention.role.triage": "分诊",
+  "attention.role.shape": "整形",
+  "attention.role.shape_qa": "整形 QA",
+  "attention.role.graph_planner": "规划",
+  "attention.role.operator": "运营",
 
   // 模型服务商(CYC-300)
   "vault.lead":
@@ -1485,6 +1498,12 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "settings.suggestions": "建议下一条消息",
   "settings.suggestions.description":
     "每轮结束后，agent 在空的输入框里建议你接下来可能发的消息。按 → 或 Tab 采用。不是每个 agent 都支持。",
+  "settings.notifications.session": "我的会话通知",
+  "settings.notifications.session.description":
+    "窗口不在前台时，你的会话需要你、已结束或已停止，就弹出系统通知。",
+  "settings.notifications.loop": "Loop 通知",
+  "settings.notifications.loop.description":
+    "Loop 会话在等权限或回答时，以及 Loop 里需要人介入的提醒，弹出系统通知。",
   "settings.privacy": "隐私",
   "settings.analytics": "使用统计",
   "settings.analytics.description":

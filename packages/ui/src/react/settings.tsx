@@ -224,6 +224,7 @@ function GeneralSection() {
       <AccountGroup />
       <LanguageGroup />
       <SuggestionsGroup />
+      <NotificationsGroup />
       <LoopActorGroup />
       <WorktreeGroup />
       {update !== undefined ? (
@@ -364,6 +365,52 @@ function SuggestionsGroup() {
             checked={preferences.promptSuggestions}
             onCheckedChange={(checked) =>
               void store.setPreferences({ promptSuggestions: checked === true })
+            }
+          >
+            <SwitchThumb />
+          </Switch>
+        </PageRow>
+      </PageRows>
+    </PageGroup>
+  );
+}
+
+/** System notifications: one switch for the person's own sessions, one for Loop (CYC-568). Both on until turned off. */
+function NotificationsGroup() {
+  const store = useAppStore();
+  const { t } = useI18n();
+  const preferences = useAppState((s) => s.preferences);
+  const sessionLabel = useId();
+  const loopLabel = useId();
+  if (preferences === undefined) return null;
+  return (
+    <PageGroup>
+      <PageRows>
+        <PageRow
+          label={t("settings.notifications.session")}
+          labelId={sessionLabel}
+          description={t("settings.notifications.session.description")}
+        >
+          <Switch
+            aria-labelledby={sessionLabel}
+            checked={preferences.sessionNotifications}
+            onCheckedChange={(checked) =>
+              void store.setPreferences({ sessionNotifications: checked === true })
+            }
+          >
+            <SwitchThumb />
+          </Switch>
+        </PageRow>
+        <PageRow
+          label={t("settings.notifications.loop")}
+          labelId={loopLabel}
+          description={t("settings.notifications.loop.description")}
+        >
+          <Switch
+            aria-labelledby={loopLabel}
+            checked={preferences.loopNotifications}
+            onCheckedChange={(checked) =>
+              void store.setPreferences({ loopNotifications: checked === true })
             }
           >
             <SwitchThumb />

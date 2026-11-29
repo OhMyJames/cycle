@@ -18,6 +18,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   theme: "system",
   language: "system",
   promptSuggestions: true,
+  sessionNotifications: true,
+  loopNotifications: true,
   worktreeAgents: [],
   loopActor: "",
 };
@@ -30,14 +32,21 @@ const isLanguage = (value: unknown): value is LanguageChoice =>
 /** What is understood of what was read or asked: a value that is not one of the choices is not taken. */
 export const preferencesOf = (value: unknown): Partial<Preferences> => {
   if (typeof value !== "object" || value === null) return {};
-  const { theme, language, promptSuggestions, worktreeAgents, loopActor } = value as Record<
-    string,
-    unknown
-  >;
+  const {
+    theme,
+    language,
+    promptSuggestions,
+    sessionNotifications,
+    loopNotifications,
+    worktreeAgents,
+    loopActor,
+  } = value as Record<string, unknown>;
   return {
     ...(isTheme(theme) ? { theme } : {}),
     ...(isLanguage(language) ? { language } : {}),
     ...(typeof promptSuggestions === "boolean" ? { promptSuggestions } : {}),
+    ...(typeof sessionNotifications === "boolean" ? { sessionNotifications } : {}),
+    ...(typeof loopNotifications === "boolean" ? { loopNotifications } : {}),
     ...(typeof loopActor === "string" ? { loopActor: loopActor.trim().slice(0, 100) } : {}),
     ...(Array.isArray(worktreeAgents)
       ? {
@@ -137,7 +146,18 @@ export const startPreferences = async (options: {
     const suggestions = next.promptSuggestions !== current.promptSuggestions;
     const worktrees = next.worktreeAgents.join("\0") !== current.worktreeAgents.join("\0");
     const actor = next.loopActor !== current.loopActor;
-    if (!theme && !language && !suggestions && !worktrees && !actor) return state();
+    const sessionAlerts = next.sessionNotifications !== current.sessionNotifications;
+    const loopAlerts = next.loopNotifications !== current.loopNotifications;
+    if (
+      !theme &&
+      !language &&
+      !suggestions &&
+      !worktrees &&
+      !actor &&
+      !sessionAlerts &&
+      !loopAlerts
+    )
+      return state();
     const was = current.worktreeAgents;
     // Kept first: if it cannot be, nothing changes and the person is told, instead of a look that is gone at the next start.
     await options.store.save(next);
@@ -149,6 +169,16 @@ export const startPreferences = async (options: {
     if (language) options.track?.("language_changed", { language: next.language });
     if (suggestions)
       options.track?.("prompt_suggestions_toggled", { enabled: next.promptSuggestions });
+    if (sessionAlerts)
+      options.track?.("notifications_toggled", {
+        category: "session",
+        enabled: next.sessionNotifications,
+      });
+    if (loopAlerts)
+      options.track?.("notifications_toggled", {
+        category: "loop",
+        enabled: next.loopNotifications,
+      });
     if (worktrees) {
       // One event for each agent whose default changed: which agent, and on or off, never anything else.
       for (const agent of new Set([...was, ...next.worktreeAgents])) {

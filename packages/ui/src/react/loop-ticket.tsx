@@ -732,7 +732,7 @@ export function useTicketDrawer(
   // A pressed notification asks for its ticket once: it is taken (cleared) here, so reopening the page does not repeat it.
   useEffect(() => {
     if (request === undefined || request.projectKey !== projectKey) return;
-    onOpen(request.identifier);
+    if (request.identifier !== undefined) onOpen(request.identifier);
     store.takeLoopRequest(request.n);
   }, [request, projectKey, store, onOpen]);
 

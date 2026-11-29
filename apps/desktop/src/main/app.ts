@@ -60,7 +60,7 @@ import {
   startTicketChat,
   undoOperatorAction,
 } from "./loop.ts";
-import { noticePoller, showAlert } from "./loop-alerts.ts";
+import { dismissAlert, noticePoller, showAlert } from "./loop-alerts.ts";
 import { ConnectionManager } from "./manager.ts";
 import { memoryPreferencesStore, type PreferencesStore, startPreferences } from "./preferences.ts";
 import { fileSettings } from "./settings.ts";
@@ -301,6 +301,10 @@ export const startApp = async (options: AppOptions) => {
       activate: () => app.focus({ steal: true }),
       translator,
       emit,
+      enabled: () => ({
+        session: preferences.state().sessionNotifications,
+        loop: preferences.state().loopNotifications,
+      }),
     }),
     chooseDirectory: async () => {
       const result = await dialog.showOpenDialog({
@@ -691,14 +695,20 @@ export const startApp = async (options: AppOptions) => {
         return answer.projects;
       },
       read: (projectKey) => answerNotices(loopOptions(), projectKey, () => {}),
+      dismiss: dismissAlert,
       alert: showAlert({
+        enabled: () => preferences.state().loopNotifications,
         window: () => window,
         supported: () => Notification.isSupported(),
         create: (notification) => new Notification(notification),
         activate: () => app.focus({ steal: true }),
         say: (kind) => translator().t(`loop.alert.${kind}`),
         open: (projectKey, identifier) =>
-          emit({ type: "open-loop-ticket", projectKey, identifier }),
+          emit({
+            type: "open-loop-ticket",
+            projectKey,
+            ...(identifier === null ? {} : { identifier }),
+          }),
         track: (kind) => analytics.track("loop_notice_notified", { kind }),
       }),
     });

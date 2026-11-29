@@ -1009,6 +1009,7 @@ export const enUS = {
   "loop.alert.blocked": "A ticket is blocked and needs you.",
   "loop.alert.review": "A review was escalated to you.",
   "loop.alert.stuck": "A running ticket has had no progress for a while.",
+  "loop.alert.supervisor": "The supervisor has a note for you.",
   "loop.alert.intent_stuck": "A Loop write to itsaplan is stuck and needs retry.",
   // Connectors: MCP servers the daemon keeps for every agent (docs/protocol.md §14)
   "connectors.open": "Connectors",
@@ -1224,6 +1225,21 @@ export const enUS = {
   // Not "finished": the list does not say how the turn ended, and a turn that failed or was stopped is idle too.
   "attention.finished": "Waiting for your next message",
   "attention.stopped": "The agent stopped unexpectedly",
+  "attention.summary": {
+    one: "{count} session is waiting for you",
+    other: "{count} sessions are waiting for you",
+  },
+  "attention.summary.body": "Open Cycle to see them",
+  "attention.role.dev": "Dev",
+  "attention.role.qa": "QA",
+  "attention.role.review": "Review",
+  "attention.role.research": "Research",
+  "attention.role.research_qa": "Research QA",
+  "attention.role.triage": "Triage",
+  "attention.role.shape": "Shape",
+  "attention.role.shape_qa": "Shape QA",
+  "attention.role.graph_planner": "Planner",
+  "attention.role.operator": "Operator",
 
   // Model providers (CYC-300): the owner's own models for Codex, on the API keys page of Settings.
   // The vault: the keys of a location's secrets.env (Settings → Vault, docs/protocol.md §6 "环境")
@@ -1643,6 +1659,12 @@ export const enUS = {
   "settings.suggestions": "Suggest the next message",
   "settings.suggestions.description":
     "When a turn ends, the agent suggests what you might send next in the empty message box. Press → or Tab to use it. Not every agent can.",
+  "settings.notifications.session": "My session notifications",
+  "settings.notifications.session.description":
+    "A system notification when one of your sessions needs you, finishes or stops, while the window is not in front.",
+  "settings.notifications.loop": "Loop notifications",
+  "settings.notifications.loop.description":
+    "A system notification when a Loop session waits for a permission or an answer, and for Loop notices that need a person.",
   "settings.privacy": "Privacy",
   "settings.analytics": "Usage statistics",
   "settings.analytics.description":

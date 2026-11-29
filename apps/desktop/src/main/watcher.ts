@@ -24,6 +24,16 @@ export type AttentionNotice = {
   kind: Attention;
 };
 
+/** The notices one reading of a location's list produced, told together so that many at once can be one. */
+export type AttentionRound = { locationId: string; notices: AttentionNotice[] };
+
+/** Where the main process is told of sessions that want the person, and of those that no longer do. */
+export type AttentionSink = {
+  notify: (round: AttentionRound) => void;
+  /** These sessions left `requires_action` or were opened: what was said of them is taken back. */
+  dismiss: (locationId: string, sessionIds: string[]) => void;
+};
+
 /** What main holds for a session being watched, so a renderer that reloads can be given it whole. */
 export type Watched = {
   conversation: Conversation;
@@ -204,6 +214,7 @@ export class SessionWatcher {
   ): void {
     const attention = this.#runtime.options.attention;
     const locationName = this.#runtime.nameOf(locationId);
+    const notices: AttentionNotice[] = [];
     for (const session of sessions) {
       // A session enters the list with its first message (docs/protocol.md §6), already at work: after the first list,
       // one that appears is taken to have been idle, so that one already waiting on the person is told; or, if a turn of
@@ -219,12 +230,23 @@ export class SessionWatcher {
       const kind = attentionOf(was, session);
       if (kind === undefined || (afterOutage && kind !== "needs-you")) continue;
       this.#runtime.track("session_attention", { kind });
-      if (attention === undefined) continue;
-      try {
-        attention({ locationId, locationName, session, kind });
-      } catch {
-        // A notification that cannot be shown is a notification missed, not a list that cannot be read.
-      }
+      notices.push({ locationId, locationName, session, kind });
+    }
+    if (attention === undefined) return;
+    try {
+      // What was said of a session that no longer asks (answered, gone, put away) is taken back.
+      const now = new Map(sessions.map((s) => [s.sessionId, s]));
+      const cleared = [...before.entries()]
+        .filter(([id, was]) => {
+          if (was.state !== "requires_action") return false;
+          const s = now.get(id);
+          return s === undefined || s.archived || s.state !== "requires_action";
+        })
+        .map(([id]) => id);
+      if (cleared.length > 0) attention.dismiss(locationId, cleared);
+      if (notices.length > 0) attention.notify({ locationId, notices });
+    } catch {
+      // A notification that cannot be shown is a notification missed, not a list that cannot be read.
     }
   }
 
@@ -239,6 +261,12 @@ export class SessionWatcher {
       connection.opening.set(sessionId, opening);
     }
     await opening;
+    // Opened: the person is looking at it, so what was said of it has done its work.
+    try {
+      this.#runtime.options.attention?.dismiss(locationId, [sessionId]);
+    } catch {
+      // Not worth failing the open.
+    }
     const watched = connection.watched.get(sessionId);
     if (watched === undefined) throw new Error("The session is gone");
     this.#runtime.track("session_opened", {

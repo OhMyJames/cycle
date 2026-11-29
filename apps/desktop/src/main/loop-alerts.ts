@@ -1,21 +1,30 @@
-// Tells the person, with a system notification, that a ticket needs them: Blocked, escalated review, stuck run or stuck
-// tracker write. A session waiting on a permission is NOT told here: the session's own attention notification
-// (attention.ts) already does, and a second one would repeat it. Only a Notice that was not there at the last read is
-// told, and the first read of a Project says nothing (it is what was already there), as `attentionOf` does for sessions.
+// Tells the person, with a system notification, that a Project needs them: Blocked, escalated review, stuck run, stuck
+// tracker write or a supervisor note. A session waiting on a permission is NOT told here: the session's own attention
+// notification (attention.ts) already does, and a second one would repeat it; nor is the pending-approval queue. Only a
+// Notice that was not there at the last read is told, and the first read of a Project says nothing (it is what was
+// already there), as `attentionOf` does for sessions. While the window is in front nothing is shown, and it is not
+// offered again later (the person saw it on the page). A Notice that goes away takes its notification back.
 import type { LoopNotice, LoopNoticesAnswer, LoopProjectInfo } from "@cycle/ui/api";
 import { BackgroundNotifications, type NotificationHost } from "./background-notifications.ts";
 
 export type Alertable = LoopNotice & {
-  kind: "blocked" | "review" | "stuck" | "intent_stuck";
-  identifier: string;
+  kind: "blocked" | "review" | "stuck" | "intent_stuck" | "supervisor";
 };
 
-const keyOf = (n: LoopNotice): string => `${n.kind}:${n.identifier}`;
+const KINDS: ReadonlySet<string> = new Set([
+  "blocked",
+  "review",
+  "stuck",
+  "intent_stuck",
+  "supervisor",
+]);
+
+const keyOf = (n: LoopNotice): string => `${n.kind}:${n.identifier ?? `#${n.id}`}`;
 
 /**
- * The Notices to tell now: Blocked, review, stuck and intent_stuck ones not in `before`, deduplicated by kind+ticket
- * within the same poll batch (multiple stuck intents on one ticket fire one notification). `before` undefined is the
- * first read: nothing.
+ * The Notices to tell now: the ones of a told kind not in `before`, deduplicated by kind+ticket within the same poll
+ * batch (multiple stuck intents on one ticket fire one notification). `before` undefined is the first read: nothing.
+ * Only a `supervisor` Notice may have no ticket.
  */
 export const newAlerts = (
   before: ReadonlySet<string> | undefined,
@@ -25,15 +34,8 @@ export const newAlerts = (
   const seen = new Set<string>();
   const out: Alertable[] = [];
   for (const n of notices) {
-    if (
-      n.kind !== "blocked" &&
-      n.kind !== "review" &&
-      n.kind !== "stuck" &&
-      n.kind !== "intent_stuck"
-    )
-      continue;
-    // These four always name a ticket; one that does not has nothing to tell.
-    if (n.identifier === null) continue;
+    if (!KINDS.has(n.kind)) continue;
+    if (n.identifier === null && n.kind !== "supervisor") continue;
     const key = keyOf(n);
     if (before.has(key) || seen.has(key)) continue;
     seen.add(key);
@@ -45,17 +47,23 @@ export const newAlerts = (
 export type PollDeps = {
   projects: () => Promise<LoopProjectInfo[]>;
   read: (projectKey: string) => Promise<LoopNoticesAnswer>;
-  /** `false`: it was not shown, and is offered again at the next look. */
   alert: (projectKey: string, notice: Alertable) => unknown;
+  /** A Notice that was there at the last look is gone: takes its notification back. */
+  dismiss?: (projectKey: string, notice: LoopNotice) => void;
 };
-
-const MAX_WITHHELD = 2;
 
 /** One look at every Project. A Project that cannot be read keeps what was known of it: it is not "all clear". */
 export const noticePoller = (deps: PollDeps) => {
-  const seen = new Map<string, Set<string>>();
-  /** How many looks a Notice was withheld at: the person at the window may have seen it on the page, so it is offered twice at most. */
-  const withheld = new Map<string, number>();
+  const seen = new Map<string, Map<string, LoopNotice>>();
+  const dismissed = (projectKey: string, gone: Iterable<LoopNotice>) => {
+    for (const notice of gone) {
+      try {
+        deps.dismiss?.(projectKey, notice);
+      } catch {
+        // A notification that cannot be taken back is not a poll that failed.
+      }
+    }
+  };
   let running = false;
   const once = async (): Promise<void> => {
     let projects: LoopProjectInfo[];
@@ -66,22 +74,29 @@ export const noticePoller = (deps: PollDeps) => {
     }
     // A Project that is gone is forgotten: when it is added again, its first read is a first read.
     const listed = new Set(projects.map((p) => p.projectKey));
-    for (const key of [...seen.keys()]) if (!listed.has(key)) seen.delete(key);
+    for (const [key, notices] of [...seen]) {
+      if (listed.has(key)) continue;
+      seen.delete(key);
+      dismissed(key, notices.values());
+    }
     for (const { projectKey } of projects) {
       const answer = await deps.read(projectKey).catch(() => undefined);
       if (answer?.kind !== "ok") continue;
-      const alerts = newAlerts(seen.get(projectKey), answer.notices);
-      const known = new Set(answer.notices.map(keyOf));
+      const before = seen.get(projectKey);
+      const alerts = newAlerts(
+        before === undefined ? undefined : new Set(before.keys()),
+        answer.notices,
+      );
+      const known = new Map(answer.notices.map((n) => [keyOf(n), n] as const));
       seen.set(projectKey, known);
+      if (before !== undefined)
+        dismissed(
+          projectKey,
+          [...before].filter(([k]) => !known.has(k)).map(([, n]) => n),
+        );
       for (const notice of alerts) {
         try {
-          // Not shown (the window is in front): not seen either, so it is told when the person has gone elsewhere.
-          if (deps.alert(projectKey, notice) === false) {
-            const id = `${projectKey}/${keyOf(notice)}`;
-            const times = (withheld.get(id) ?? 0) + 1;
-            withheld.set(id, times);
-            if (times < MAX_WITHHELD) known.delete(keyOf(notice));
-          }
+          deps.alert(projectKey, notice);
         } catch {
           // A notification that cannot be shown is one missed, not a poll that failed.
         }
@@ -104,19 +119,36 @@ export const noticePoller = (deps: PollDeps) => {
 
 export type AlertDeps = NotificationHost & {
   say: (kind: Alertable["kind"]) => string;
-  open: (projectKey: string, identifier: string) => void;
+  /** `identifier` is null for a Notice about the Project itself: its Console. */
+  open: (projectKey: string, identifier: string | null) => void;
   track: (kind: Alertable["kind"]) => void;
+  /** Whether the person wants Loop notifications (Settings → General). */
+  enabled?: () => boolean;
 };
 
 const held = new BackgroundNotifications();
 
+const noticeKeyOf = (projectKey: string, notice: LoopNotice): string =>
+  `loop/${projectKey}/${keyOf(notice)}`;
+
+/** Takes back the system notification of a Notice that is gone. */
+export const dismissAlert = (projectKey: string, notice: LoopNotice): void =>
+  held.dismiss(noticeKeyOf(projectKey, notice));
+
+/** How many Loop notifications are held, for the tests. */
+export const heldAlerts = (): number => held.size;
+
 /** The system notification for one Notice, only while the window is not in front: on the page the Notice is seen. */
 export const showAlert = (deps: AlertDeps) => (projectKey: string, notice: Alertable) => {
+  if (deps.enabled?.() === false) return undefined;
   const shown = held.show(
     deps,
+    noticeKeyOf(projectKey, notice),
     () => ({
-      // The ticket number identifies the Notice without exposing its text.
-      title: Array.from(notice.identifier).slice(0, 80).join(""),
+      // The Project key and ticket number identify the Notice without exposing its text.
+      title: Array.from(`${projectKey} · ${notice.identifier ?? "Loop"}`)
+        .slice(0, 80)
+        .join(""),
       body: deps.say(notice.kind),
     }),
     () => deps.open(projectKey, notice.identifier),

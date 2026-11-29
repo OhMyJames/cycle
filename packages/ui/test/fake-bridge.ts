@@ -185,6 +185,8 @@ export const fakeBridge = (
     theme: "system" as Preferences["theme"],
     language: "system" as Preferences["language"],
     promptSuggestions: true,
+    sessionNotifications: true,
+    loopNotifications: true,
     worktreeAgents: [] as string[],
     loopActor: "",
     systemLanguage: "en-US",

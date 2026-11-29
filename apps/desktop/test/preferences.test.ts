@@ -42,6 +42,8 @@ test("a choice is still there after the app starts again", async () => {
     theme: "system",
     language: "system",
     promptSuggestions: true,
+    sessionNotifications: true,
+    loopNotifications: true,
     worktreeAgents: [],
     loopActor: "",
     systemLanguage: "en-GB",
@@ -98,6 +100,8 @@ test("a value that is not one of the choices is not taken, from the file or from
     theme: "light",
     language: "tlh",
     promptSuggestions: true,
+    sessionNotifications: true,
+    loopNotifications: true,
     worktreeAgents: [],
     loopActor: "",
   });
@@ -129,18 +133,23 @@ test("a change is counted by its word, a choice that changes nothing is not, and
   await control.set({ promptSuggestions: false });
   await control.set({ promptSuggestions: "no" });
   await control.set({ promptSuggestions: true });
+  await control.set({ sessionNotifications: false });
+  await control.set({ loopNotifications: "no", sessionNotifications: false });
+  await control.set({ loopNotifications: false });
   expect(events).toEqual([
     ["theme_changed", { theme: "light" }],
     ["language_changed", { language: "en-US" }],
     ["prompt_suggestions_toggled", { enabled: false }],
     ["prompt_suggestions_toggled", { enabled: true }],
+    ["notifications_toggled", { category: "session", enabled: false }],
+    ["notifications_toggled", { category: "loop", enabled: false }],
   ]);
   fail = true;
   expect(control.set({ theme: "dark" })).rejects.toThrow("disk full");
   await Promise.resolve();
   expect(control.state()).toMatchObject({ theme: "light", language: "en-US" });
   expect(applied).toEqual(["system", "light"]);
-  expect(events).toHaveLength(4);
+  expect(events).toHaveLength(6);
 });
 
 test("two changes made at once both hold: the second starts from what the first came to", async () => {
@@ -166,6 +175,8 @@ test("two changes made at once both hold: the second starts from what the first 
     theme: "dark",
     language: "zh-CN",
     promptSuggestions: true,
+    sessionNotifications: true,
+    loopNotifications: true,
     worktreeAgents: [],
     loopActor: "",
   });
