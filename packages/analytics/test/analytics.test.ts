@@ -405,6 +405,13 @@ describe("the dictionary", () => {
     ]);
   });
 
+  test("CYC-391 loop_stats_read accepts the result words only", () => {
+    for (const result of ["ok", "unsupported", "no_server", "unreachable"])
+      expect(EVENTS.loop_stats_read.safeParse({ result }).success).toBe(true);
+    expect(EVENTS.loop_stats_read.safeParse({ result: "later" }).success).toBe(false);
+    expect(EVENTS.loop_stats_read.safeParse({ result: "ok", project: "CYC" }).success).toBe(false);
+  });
+
   test("CYC-534 Loop timeline events accept fixed enums only and reject free text", () => {
     expect(EVENTS.loop_timeline_read.safeParse({ result: "ok" }).success).toBe(true);
     expect(

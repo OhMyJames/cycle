@@ -868,6 +868,12 @@ export const enUS = {
   "loop.detail.links": "Pull and merge requests",
   "loop.detail.none": "None",
   "loop.notices": "Needs you",
+  "loop.stats": "Run metrics",
+  "loop.stats.autonomous": "Autonomous",
+  "loop.stats.intervention": "Intervention",
+  "loop.stats.rework": "Rework",
+  "loop.stats.delivered": "{delivered} of {runs} runs delivered",
+  "loop.stats.median": "median {length}",
   "loop.notices.count": {
     one: "{count} item needs you",
     other: "{count} items need you",

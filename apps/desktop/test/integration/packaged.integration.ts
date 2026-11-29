@@ -185,6 +185,7 @@ test.skipIf(!ready)(
           "listVault",
           "loopBoard",
           "loopTimeline",
+          "loopStats",
           "loopTicket",
           "loopRun",
           "loopCancelRun",

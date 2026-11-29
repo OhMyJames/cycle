@@ -1386,6 +1386,8 @@ export type AppApi = {
     projectKey: string,
     options?: { limit?: number; before?: string },
   ): Promise<LoopTimelineAnswer>;
+  /** A Project's headline metrics from `loop/stats/get` (CYC-391); `unsupported` for an older Loop server. */
+  loopStats(projectKey: string): Promise<LoopStatsAnswer>;
   /** One ticket's body, acceptance criteria, PR/MR links and the buttons it gets, as the Loop server answers it. */
   loopTicket(projectKey: string, identifier: string): Promise<LoopTicketAnswer>;
   /** One ticket's run workflow detail (phase, round, heartbeat, sessions, recent events) from `loop/run/get`. */
@@ -1805,6 +1807,29 @@ export type LoopTimelinePlanEntry = {
 
 export type LoopTimelineEntry = LoopTimelineRunEntry | LoopTimelinePlanEntry;
 
+/** A Loop Project's headline metrics (`loop/stats/get`): numbers and a fixed stage set only. */
+export type LoopStats = {
+  project: string;
+  runs: number;
+  delivered: number;
+  autoMerged: number;
+  autonomousCompletionRate: number;
+  interventionRate: number;
+  reworkRate: number;
+  firstPassRate: number;
+  durationMs: { median: number | null; p90: number | null };
+  reworkByStage: Record<
+    "verify" | "qa" | "ci" | "review" | "other",
+    { events: number; runs: number }
+  >;
+};
+
+export type LoopStatsAnswer =
+  | { kind: "ok"; stats: LoopStats }
+  | { kind: "unsupported" }
+  | { kind: "no_server" }
+  | { kind: "unreachable" };
+
 export type LoopTimelineAnswer =
   | {
       kind: "ok";
@@ -1939,6 +1964,7 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   loopRuns: true,
   loopBoard: true,
   loopTimeline: true,
+  loopStats: true,
   loopTicket: true,
   loopRun: true,
   loopCancelRun: true,

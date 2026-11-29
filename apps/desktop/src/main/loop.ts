@@ -18,6 +18,7 @@ import {
   LOOP_RUN_CANCEL,
   LOOP_RUN_GET,
   LOOP_RUNS_LIST,
+  LOOP_STATS_GET,
   LOOP_TICKET_GET,
   LOOP_TICKETS_ACT,
   LOOP_TIMELINE_LIST,
@@ -30,6 +31,7 @@ import {
   LoopRunCancelResultSchema,
   LoopRunDetailSchema,
   LoopRunsListResultSchema,
+  LoopStatsGetResultSchema,
   LoopTicketDetailSchema,
   LoopTicketsActResultSchema,
   LoopTimelineListResultSchema,
@@ -51,6 +53,7 @@ import type {
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopStatsAnswer,
   LoopTicketAnswer,
   LoopTimelineAnswer,
 } from "@cycle/ui/api";
@@ -1008,6 +1011,32 @@ export const answerTimeline = async (
     answer = parsed.success ? { kind: "ok", ...parsed.data } : { kind: "unreachable" };
   }
   track("loop_timeline_read", { result: answer.kind });
+  return answer;
+};
+
+/**
+ * Reads a Project's headline metrics (`loop/stats/get`, CYC-391); reports the outcome word only. An older Loop server
+ * answers "Method not found" (-32601): that is `unsupported`, a quiet empty answer and never an error.
+ */
+export const answerStats = async (
+  loop: LoopOptions | undefined,
+  projectKey: unknown,
+  track: (event: "loop_stats_read", props: { result: LoopStatsAnswer["kind"] }) => void,
+): Promise<LoopStatsAnswer> => {
+  let answer: LoopStatsAnswer;
+  if (loop === undefined) answer = { kind: "no_server" };
+  else if (!validKey(projectKey)) answer = { kind: "unreachable" };
+  else {
+    const reply = await callLoop(loop.socket, LOOP_STATS_GET, { project: projectKey });
+    if (reply.kind === "no_server") answer = { kind: "no_server" };
+    else if (reply.kind === "error")
+      answer = reply.code === -32601 ? { kind: "unsupported" } : { kind: "unreachable" };
+    else {
+      const parsed = LoopStatsGetResultSchema.safeParse(reply.result);
+      answer = parsed.success ? { kind: "ok", stats: parsed.data } : { kind: "unreachable" };
+    }
+  }
+  track("loop_stats_read", { result: answer.kind });
   return answer;
 };
 

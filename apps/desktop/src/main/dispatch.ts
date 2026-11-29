@@ -33,6 +33,7 @@ export const MAIN_METHODS = [
   "loopRuns",
   "loopBoard",
   "loopTimeline",
+  "loopStats",
   "loopTicket",
   "loopRun",
   "loopCancelRun",

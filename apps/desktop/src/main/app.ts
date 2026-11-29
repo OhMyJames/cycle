@@ -46,6 +46,7 @@ import {
   answerNotices,
   answerRun,
   answerRuns,
+  answerStats,
   answerTicket,
   answerTimeline,
   callLoop,
@@ -432,6 +433,8 @@ export const startApp = async (options: AppOptions) => {
       answerTimeline(loopOptions(), projectKey, opts, (event, props) =>
         analytics.track(event, props),
       ),
+    loopStats: (projectKey: unknown) =>
+      answerStats(loopOptions(), projectKey, (event, props) => analytics.track(event, props)),
     loopTicket: (projectKey: unknown, identifier: unknown) =>
       answerTicket(loopOptions(), projectKey, identifier, (event, props) =>
         analytics.track(event, props),

@@ -992,6 +992,7 @@ export type AppApi = {
         limit?: number;
         before?: string;
     }): Promise<LoopTimelineAnswer>;
+    loopStats(projectKey: string): Promise<LoopStatsAnswer>;
     loopTicket(projectKey: string, identifier: string): Promise<LoopTicketAnswer>;
     loopRun(projectKey: string, identifier: string): Promise<LoopRunAnswer>;
     loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
@@ -1325,6 +1326,34 @@ export type LoopTimelinePlanEntry = {
     items: LoopTimelinePlanItem[];
 };
 export type LoopTimelineEntry = LoopTimelineRunEntry | LoopTimelinePlanEntry;
+export type LoopStats = {
+    project: string;
+    runs: number;
+    delivered: number;
+    autoMerged: number;
+    autonomousCompletionRate: number;
+    interventionRate: number;
+    reworkRate: number;
+    firstPassRate: number;
+    durationMs: {
+        median: number | null;
+        p90: number | null;
+    };
+    reworkByStage: Record<"verify" | "qa" | "ci" | "review" | "other", {
+        events: number;
+        runs: number;
+    }>;
+};
+export type LoopStatsAnswer = {
+    kind: "ok";
+    stats: LoopStats;
+} | {
+    kind: "unsupported";
+} | {
+    kind: "no_server";
+} | {
+    kind: "unreachable";
+};
 export type LoopTimelineAnswer = {
     kind: "ok";
     project: string;
