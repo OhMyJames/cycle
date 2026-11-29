@@ -45,7 +45,13 @@ export type MockIdp = {
 const opaque = () => randomBytes(24).toString("base64url");
 
 export async function startMockIdp(
-  options: { user?: MockUser; accessSeconds?: number; clientId?: string } = {},
+  options: {
+    user?: MockUser;
+    accessSeconds?: number;
+    clientId?: string;
+    /** Extra redirect paths to accept besides /callback, for a broker whose callback lives under a prefix. */
+    redirectPaths?: string[];
+  } = {},
 ): Promise<MockIdp> {
   const clientId = options.clientId ?? "clawdot-team";
   const controls: MockIdp["controls"] = {
@@ -118,7 +124,7 @@ export async function startMockIdp(
       }
       if (
         !/^http:\/\/127\.0\.0\.1:\d+$/.test(redirect.origin) ||
-        redirect.pathname !== "/callback" ||
+        !["/callback", ...(options.redirectPaths ?? [])].includes(redirect.pathname) ||
         query.get("client_id") !== clientId ||
         query.get("response_type") !== "code" ||
         query.get("code_challenge_method") !== "S256" ||
