@@ -13,6 +13,7 @@ import { summarizeFailure } from "../../failure.ts";
 import {
   appendFixNode,
   buildGraph,
+  collectUpstreamInputs,
   formatGraphTable,
   isGraphComplete,
   nextReadyNode,
@@ -92,6 +93,7 @@ const ensureNodeSession = async (
       status: "running",
       sessionId: created.sessionId,
       startedAt: node.startedAt ?? nowIso,
+      inputs: collectUpstreamInputs(graph, node.dependsOn),
     },
     nowIso,
     node.id,
@@ -494,6 +496,7 @@ async function readOnlyNode(
       status: "passed",
       summary: output.summary ?? "",
       report: output.report ?? "",
+      artifacts: [{ kind: "report", label: node.role === "design" ? "设计结论" : "调研报告" }],
       commitSha: null,
       lastError: null,
       finishedAt: nowIso,
@@ -595,6 +598,9 @@ export async function nodeVerify(h: FlowHost, run: DevRun, save: Save): Promise<
     {
       status: "passed",
       commitSha,
+      ...(commitSha
+        ? { artifacts: [{ kind: "commit" as const, label: commitSha.slice(0, 7), ref: commitSha }] }
+        : {}),
       lastError: null,
       finishedAt: nowIso,
     },

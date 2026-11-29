@@ -383,7 +383,11 @@ describe("research and design nodes for clients that know them", () => {
       ...graphOf(
         [
           node("r1", 0, { role: "research", status: "running", verify: [], report: "R" }),
-          node("n1", 1, { dependsOn: ["r1"], status: "pending" }),
+          node("n1", 1, {
+            dependsOn: ["r1"],
+            status: "pending",
+            inputs: [{ fromNodeId: "r1", kind: "report", label: "调研报告" }],
+          }),
         ],
         "r1",
       ),
@@ -397,6 +401,7 @@ describe("research and design nodes for clients that know them", () => {
       await api.call(LOOP_TICKET_GET, { project: "CYC", key: "CYC-4" }),
     );
     expect(ticket.graph?.nodes.map((x) => [x.id, x.dependsOn])).toEqual([["n1", []]]);
+    expect(ticket.graph?.nodes[0]?.inputs).toEqual([]);
     expect(ticket.graph?.currentNodeId).toBeNull();
     const detail = LoopRunDetailSchema.parse(
       await api.call(LOOP_RUN_GET, { project: "CYC", key: "CYC-4", roles: ["dev", "qa"] }),
@@ -419,6 +424,9 @@ describe("research and design nodes for clients that know them", () => {
       ["n1", "dev", ["r1"]],
     ]);
     expect(ticket.graph?.currentNodeId).toBe("r1");
+    expect(ticket.graph?.nodes[1]?.inputs).toEqual([
+      { fromNodeId: "r1", kind: "report", label: "调研报告" },
+    ]);
     const only = LoopRunDetailSchema.parse(
       await api.call(LOOP_RUN_GET, { project: "CYC", key: "CYC-4", roles: ["research"] }),
     );

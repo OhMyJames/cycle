@@ -2723,6 +2723,12 @@ test("Task Graph: multi-node Plan runs a fresh Dev session per node in topologic
   expect(qaNode?.role).toBe("qa");
   expect(qaNode?.verdict).toBe("pass");
   expect(qaNode?.dependsOn).toEqual(["n2"]);
+  expect(graph?.nodes.find((n) => n.id === "n1")?.artifacts).toEqual([
+    { kind: "commit", label: "abc", ref: "abc" },
+  ]);
+  expect(graph?.nodes.find((n) => n.id === "n2")?.inputs[0]).toMatchObject({ fromNodeId: "n1" });
+  expect(qaNode?.inputs).toEqual([{ fromNodeId: "n2", kind: "commit", label: "abc" }]);
+  expect(qaNode?.verdictRef).toBe("abc");
   expect(qaNode?.sessionId).not.toBeNull();
   expect(s.sessions.titles.filter((c) => c.role === "qa")).toHaveLength(1);
   const qaPrompt = s.sessions.prompts.find((p) => p.role === "qa")?.prompt ?? "";
