@@ -16,6 +16,10 @@ export type Issue = {
   /** ISO time. */
   createdAt: string;
   columnId: number;
+  /** ISO time the issue entered its current column, or null when the tracker did not say. */
+  statusSince?: string | null;
+  /** ISO time of the last change, or null when the tracker did not say. */
+  updatedAt?: string | null;
   labelIds: number[];
   /** Issue type id in the tracker (e.g. Feature, Bug, Epic), or null if unset. */
   typeId: number | null;
