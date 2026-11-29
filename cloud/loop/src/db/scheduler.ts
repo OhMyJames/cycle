@@ -121,11 +121,12 @@ export class NodeScheduler {
         .daemons()
         .filter((d) => now - new Date(d.lastBeatAt).getTime() <= this.#leases.timeoutMs);
       const loads = new Map<string, number>();
-      for (const l of this.#leases.active()) loads.set(l.owner, (loads.get(l.owner) ?? 0) + 1);
+      const active = this.#leases.active();
+      for (const l of active) loads.set(l.owner, (loads.get(l.owner) ?? 0) + 1);
       const load = (id: string) => loads.get(id) ?? 0;
-      const finished = this.#finishedInGraph();
+      const finished = this.#takenInGraph();
       for (const slot of this.list("ready")) {
-        // The legacy path already finished this graph node: running it again would double-execute it.
+        // The legacy path already finished this graph node, or is running it now: a lease would double-execute it.
         if (finished.has(`${slot.runKey}\u0000${slot.nodeId}`)) continue;
         const fit = daemons
           .filter(
@@ -137,14 +138,17 @@ export class NodeScheduler {
         for (const d of fit) {
           const capability = slot.capability ?? d.capabilities[0];
           if (capability === undefined) continue;
-          const got = this.#leases.acquire({
-            runKey: slot.runKey,
-            nodeId: slot.nodeId,
-            role: slot.role,
-            workspaceKey: slot.workspaceKey,
-            owner: d.id,
-            capability,
-          });
+          const got = this.#leases.acquire(
+            {
+              runKey: slot.runKey,
+              nodeId: slot.nodeId,
+              role: slot.role,
+              workspaceKey: slot.workspaceKey,
+              owner: d.id,
+              capability,
+            },
+            { daemons, active },
+          );
           if (!got.ok) {
             if (got.why === "role_full" || got.why === "workspace_busy") break;
             continue;
@@ -155,6 +159,7 @@ export class NodeScheduler {
             )
             .run(this.#now().toISOString(), slot.runKey, slot.nodeId);
           loads.set(d.id, load(d.id) + 1);
+          active.push(got.lease);
           out.push({ slot: { ...slot, state: "running" }, lease: got.lease });
           break;
         }
@@ -254,11 +259,11 @@ export class NodeScheduler {
       .run(runKey, nodeId);
   }
 
-  /** Graph nodes the legacy path already ended: their slots must not run again. */
-  #finishedInGraph(): Set<string> {
+  /** Graph nodes the legacy path ended or is running: their slots must not be leased. */
+  #takenInGraph(): Set<string> {
     const rows = this.#db
       .query(
-        "SELECT run_key, node_id FROM graph_nodes WHERE status IN ('passed','skipped','failed','blocked')",
+        "SELECT run_key, node_id FROM graph_nodes WHERE status IN ('running','passed','skipped','failed','blocked')",
       )
       .all() as { run_key: string; node_id: string }[];
     return new Set(rows.map((r) => `${r.run_key}\u0000${r.node_id}`));
@@ -280,6 +285,38 @@ export class NodeScheduler {
           : [],
       );
       this.#requeue(ended);
+    })();
+  }
+
+  /**
+   * Rollback to the legacy path (`concurrency.mode` back to "workitem"): every active lease ends (released, with the
+   * reason), the live slots are dropped, and their graph nodes that were not finished go back to pending so the old
+   * worker path runs them. Finished nodes are untouched; a repeat finds nothing. Returns how many nodes were handed back.
+   */
+  handBackToLegacy(): number {
+    return this.#db.transaction(() => {
+      const at = this.#now().toISOString();
+      for (const l of this.#leases.active())
+        this.#leases.end(
+          l.id,
+          "released",
+          "node scheduling turned off; handed back to the legacy path",
+        );
+      const live = this.list().filter(
+        (s) => s.state === "ready" || s.state === "running" || s.state === "waiting",
+      );
+      for (const s of live) {
+        this.#db
+          .query(
+            "UPDATE graph_nodes SET status = 'pending', updated_at = ? WHERE run_key = ? AND node_id = ? AND status NOT IN ('passed','skipped','failed','blocked')",
+          )
+          .run(at, s.runKey, s.nodeId);
+        this.#db
+          .query("DELETE FROM node_slots WHERE run_key = ? AND node_id = ?")
+          .run(s.runKey, s.nodeId);
+        this.#clearSignals(s.runKey, s.nodeId);
+      }
+      return live.length;
     })();
   }
 
@@ -356,7 +393,7 @@ export class NodeScheduler {
   /**
    * Compatibility with run graphs made before node scheduling: each `graph_nodes` row that has no slot gets one.
    * pending with its dependencies met -> ready (pending with unmet ones gets its slot on a later call, once they are);
-   * running -> ready (no lease exists, the old worker is gone, so it is retried); passed/skipped -> succeeded;
+   * running -> no slot yet (the legacy worker owns it, and dispatch never leases it); passed/skipped -> succeeded;
    * failed/blocked -> failed. Role: dev -> coder, qa -> qa, research/design -> research. The workspace is the run's.
    * A slot that exists is synced by `#syncFromGraph` (graph ended -> slot ended and its lease freed; graph reset to pending after the slot ended -> ready again). Repeating is safe. Returns how many slots it made.
    */
@@ -381,6 +418,8 @@ export class NodeScheduler {
         let state: NodeSlotState;
         if (r.status === "passed" || r.status === "skipped") state = "succeeded";
         else if (r.status === "failed" || r.status === "blocked") state = "failed";
+        else if (r.status === "running")
+          continue; // the legacy worker holds it; it gets a slot once it ends or resets
         else {
           let deps: unknown;
           try {

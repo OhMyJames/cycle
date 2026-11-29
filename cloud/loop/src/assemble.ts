@@ -345,6 +345,11 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
   // Node scheduling (CYC-575), only when the file turns it on (`concurrency.mode = "node"`): reclaim what expired
   // while we were down, then one scheduling pass per heartbeat period. "workitem" (the default) leaves it all off.
   let schedulerTimer: ReturnType<typeof setInterval> | undefined;
+  // Rollback: with node scheduling off, anything it still holds goes back to the legacy path.
+  if (!dryRun && store instanceof SqliteStore && config.concurrency.mode !== "node") {
+    const back = store.scheduler().handBackToLegacy();
+    if (back > 0) plog(`node scheduling is off: ${back} node(s) handed back to the workitem path`);
+  }
   if (!dryRun && store instanceof SqliteStore && config.concurrency.mode === "node") {
     const hub = store.hub();
     const recovered = hub.recoverOnStart();

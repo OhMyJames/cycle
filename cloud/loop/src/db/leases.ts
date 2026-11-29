@@ -190,18 +190,24 @@ export class LeaseOps {
    * Takes a slot for a node. Refused when the node already holds a lease, the role is at its limit, a coder lease
    * already holds the workspace, or the daemon is not healthy / does not offer the role and capability.
    */
-  acquire(input: {
-    runKey: string;
-    nodeId: string;
-    role: LeaseRole;
-    workspaceKey: string;
-    owner: string;
-    capability: string;
-  }): AcquireResult {
+  acquire(
+    input: {
+      runKey: string;
+      nodeId: string;
+      role: LeaseRole;
+      workspaceKey: string;
+      owner: string;
+      capability: string;
+    },
+    loaded?: { daemons: readonly Daemon[]; active: readonly Lease[] },
+  ): AcquireResult {
     if (!(LEASE_ROLES as readonly string[]).includes(input.role))
       return { ok: false, why: "bad_role" };
     const now = this.#now();
-    const daemon = this.daemons().find((d) => d.id === input.owner);
+    // `loaded` is the caller's one read of daemons and active leases (dispatch makes many calls in one pass); it must
+    // include every lease taken since. Without it, both are read here.
+    const daemon = (loaded?.daemons ?? this.daemons()).find((d) => d.id === input.owner);
+    const active = loaded?.active ?? this.active();
     if (
       daemon === undefined ||
       !daemon.roles.includes(input.role) ||
@@ -209,17 +215,13 @@ export class LeaseOps {
       now.getTime() - new Date(daemon.lastBeatAt).getTime() > this.#config.heartbeatTimeoutMs
     )
       return { ok: false, why: "daemon_unfit" };
-    if (this.forNode(input.runKey, input.nodeId) !== undefined)
+    if (active.some((l) => l.runKey === input.runKey && l.nodeId === input.nodeId))
       return { ok: false, why: "node_leased" };
-    if (this.active(input.role).length >= this.#config.slots[input.role])
+    if (active.filter((l) => l.role === input.role).length >= this.#config.slots[input.role])
       return { ok: false, why: "role_full" };
     if (
       input.role === "coder" &&
-      this.#db
-        .query(
-          "SELECT 1 FROM node_leases WHERE released_at IS NULL AND role = 'coder' AND workspace_key = ?",
-        )
-        .get(input.workspaceKey) !== null
+      active.some((l) => l.role === "coder" && l.workspaceKey === input.workspaceKey)
     )
       return { ok: false, why: "workspace_busy" };
     const at = now.toISOString();

@@ -1410,4 +1410,5 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 - 重试计数:`attempts` 只在崩溃、租约过期、daemon 失联时加一,等待后重新分配不算。`daemonGone` 会删除 daemon 记录;daemon 重新注册时,不再声明的角色或能力对应的租约被回收重试。
 - 同步:`backfillFromGraph` 每次也把已有槽位与 `graph_nodes` 对齐(旧路径已结束的节点 → 槽位结束并释放租约;结束后被重置为 pending 的节点 → 重新 ready),`dispatch` 不分配图里已结束的节点。
 - 旧 run graph:`graph_nodes` 到 `node_slots` 的映射由 `backfillFromGraph` 在每次 `tick` 补齐(pending 且依赖满足 → ready,running → ready 重试,passed/skipped → succeeded,failed/blocked → failed;dev → coder,research/design → research)。已有槽位不动。
+- **回滚**:`mode` 改回 `"workitem"` 后,Loop 启动时 `handBackToLegacy` 结束所有活动租约、丢弃未完成节点的槽位,并把其 graph 节点重置为 pending,交回原 worker 路径。legacy 正在跑(running)的 graph 节点不会被分配租约,backfill 也不为它建槽位。
 - **范围说明**:引擎(`pipeline`)尚未改为由节点槽位驱动,CI 等待仍走原有 worker 路径。`mode: "node"` 目前提供持久化的调度状态、恢复和 daemon 接入,尚未替代执行路径。

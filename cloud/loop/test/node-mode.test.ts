@@ -92,11 +92,11 @@ test("pre-existing graph nodes map into node slots, once", async () => {
   row("n4", "failed", [], "research", 3);
   row("n5", "pending", ["n1"], "qa", 4);
   db.close();
-  expect(s.backfillFromGraph()).toBe(4);
+  expect(s.backfillFromGraph()).toBe(3);
   const state = (id: string) => s.get("R", id)?.state;
   expect([state("n1"), state("n2"), state("n3"), state("n4"), state("n5")]).toEqual([
     "succeeded",
-    "ready",
+    undefined, // the legacy worker is running n2
     undefined,
     "failed",
     "ready",
@@ -188,4 +188,43 @@ test("a daemon that re-registers without a role gives up the leases for it", asy
   s.dispatch();
   hub.register("d1", ["qa"], ["claude"]);
   expect(s.get("R", "a")?.state).toBe("ready");
+});
+
+// CYC-575 fix-3
+test("a graph node the legacy worker is running is not leased", async () => {
+  const { store, dir, s } = await open();
+  const db = new Database(join(dir, "loop.db"));
+  s.enqueue(node("R", "a"));
+  graphRow(db, "a", "running", new Date(t).toISOString());
+  expect(s.dispatch()).toEqual([]);
+  expect(store.leases().active()).toEqual([]);
+  // Once the legacy worker ends it, the slot is synced and still not run.
+  db.query("UPDATE graph_nodes SET status = 'passed' WHERE node_id = 'a'").run();
+  s.backfillFromGraph();
+  expect(s.get("R", "a")?.state).toBe("succeeded");
+  db.close();
+  store.close();
+});
+
+test("turning node mode off ends leases and hands unfinished nodes back as pending", async () => {
+  const { store, dir, s, hub } = await open();
+  const db = new Database(join(dir, "loop.db"));
+  graphRow(db, "a", "pending", new Date(t).toISOString());
+  graphRow(db, "done", "passed", new Date(t).toISOString());
+  s.enqueue(node("R", "a"));
+  s.enqueue(node("R", "done"));
+  s.backfillFromGraph();
+  expect(hub.tick().dispatched.map((d) => d.slot.nodeId)).toEqual(["a"]);
+  expect(s.handBackToLegacy()).toBe(1);
+  expect(store.leases().active()).toEqual([]);
+  expect(s.get("R", "a")).toBeUndefined();
+  expect(s.get("R", "done")?.state).toBe("succeeded");
+  const status = (id: string) =>
+    (db.query("SELECT status FROM graph_nodes WHERE node_id = ?").get(id) as { status: string })
+      .status;
+  expect(status("a")).toBe("pending");
+  expect(status("done")).toBe("passed");
+  expect(s.handBackToLegacy()).toBe(0);
+  db.close();
+  store.close();
 });
