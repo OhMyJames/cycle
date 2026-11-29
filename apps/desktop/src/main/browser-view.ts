@@ -38,6 +38,8 @@ export type BrowserState = {
   canGoForward: boolean;
   /** The page in the main frame failed to load (a development server that is not running); absent otherwise. */
   failed?: true;
+  /** A main-frame navigation (a link, a redirect) to an address that may not be opened was stopped; absent otherwise. */
+  blocked?: true;
 };
 
 /** The part of Electron this module uses, so a test can hand in a fake. */
@@ -71,8 +73,9 @@ export const createBrowserView = (electron: BrowserElectron): BrowserView => {
   // Anything the page asks of the computer (camera, notifications, ...) is refused.
   browserSession.setPermissionRequestHandler((_contents, _permission, done) => done(false));
   browserSession.setPermissionCheckHandler(() => false);
-  // Nothing is saved to the computer from here.
-  browserSession.on("will-download", (event) => event.preventDefault());
+  // Nothing is saved to the computer from here. Removed again in destroy(), so a view made anew does not stack them.
+  const refuseDownload = (event: { preventDefault(): void }) => event.preventDefault();
+  browserSession.on("will-download", refuseDownload);
   const view = new electron.WebContentsView({
     webPreferences: {
       session: browserSession,
@@ -85,18 +88,31 @@ export const createBrowserView = (electron: BrowserElectron): BrowserView => {
   const listeners: Array<(state: BrowserState) => void> = [];
 
   let failed = false;
-  const state = (): BrowserState => ({
-    url: contents.getURL(),
-    canGoBack: contents.navigationHistory.canGoBack(),
-    canGoForward: contents.navigationHistory.canGoForward(),
-    ...(failed ? { failed: true as const } : {}),
-  });
+  let blocked = false;
+  let gone = false;
+  const state = (): BrowserState => {
+    if (gone || contents.isDestroyed()) return { url: "", canGoBack: false, canGoForward: false };
+    return {
+      url: contents.getURL(),
+      canGoBack: contents.navigationHistory.canGoBack(),
+      canGoForward: contents.navigationHistory.canGoForward(),
+      ...(failed ? { failed: true as const } : {}),
+      ...(blocked ? { blocked: true as const } : {}),
+    };
+  };
   const emit = () => {
+    if (gone || contents.isDestroyed()) return;
     for (const listener of listeners) listener(state());
   };
 
-  const refuse = (event: { preventDefault(): void }, url: string) => {
-    if (!isAllowedUrl(url)) event.preventDefault();
+  const refuse = (event: { preventDefault(): void; isMainFrame?: boolean }, url: string) => {
+    if (isAllowedUrl(url)) return;
+    event.preventDefault();
+    // A refused main-frame link or redirect would otherwise vanish without a word (it fails with -3, which is ignored).
+    if (event.isMainFrame === true) {
+      blocked = true;
+      emit();
+    }
   };
   contents.on("will-navigate", (event) => refuse(event, event.url));
   contents.on("will-redirect", (event) => refuse(event, event.url));
@@ -108,7 +124,10 @@ export const createBrowserView = (electron: BrowserElectron): BrowserView => {
     return { action: "deny" };
   });
   contents.on("did-start-navigation", (details) => {
-    if (details.isMainFrame && !details.isSameDocument) failed = false;
+    if (details.isMainFrame && !details.isSameDocument) {
+      failed = false;
+      blocked = false;
+    }
   });
   contents.on("did-fail-load", (_event, errorCode, _description, _url, isMainFrame) => {
     // -3 is a load cut short by another navigation, not a failure.
@@ -123,7 +142,7 @@ export const createBrowserView = (electron: BrowserElectron): BrowserView => {
   return {
     view,
     async load(url) {
-      if (!isAllowedUrl(url)) return false;
+      if (!isAllowedUrl(url) || gone || contents.isDestroyed()) return false;
       try {
         await contents.loadURL(url);
       } catch {
@@ -133,9 +152,11 @@ export const createBrowserView = (electron: BrowserElectron): BrowserView => {
       return true;
     },
     back() {
+      if (gone || contents.isDestroyed()) return;
       if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
     },
     forward() {
+      if (gone || contents.isDestroyed()) return;
       if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
     },
     state,
@@ -143,7 +164,13 @@ export const createBrowserView = (electron: BrowserElectron): BrowserView => {
       listeners.push(listener);
     },
     destroy() {
-      if (!contents.isDestroyed()) contents.close();
+      gone = true;
+      listeners.length = 0;
+      browserSession.off("will-download", refuseDownload);
+      if (!contents.isDestroyed()) {
+        contents.removeAllListeners();
+        contents.close();
+      }
     },
   };
 };

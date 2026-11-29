@@ -13,6 +13,8 @@ export type BrowserHostDeps = {
   attach: (view: WebContentsView) => void;
   detach: (view: WebContentsView) => void;
   emit: (state: BrowserState) => void;
+  /** The zoom factor of the window's page (1 = 100%). The page measures in CSS pixels; a view is placed in window units. */
+  zoom?: () => number;
   /** Fixed words only (docs/analytics.md `browser_used`): never an address. */
   track: (action: "navigate" | "refused" | "back" | "forward") => void;
 };
@@ -76,7 +78,14 @@ export const createBrowserHost = (deps: BrowserHostDeps) => {
         deps.attach(shown.view);
         attached = true;
       }
-      shown.view.setBounds(box);
+      const zoom = deps.zoom?.() ?? 1;
+      const k = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+      shown.view.setBounds({
+        x: Math.round(box.x * k),
+        y: Math.round(box.y * k),
+        width: Math.round(box.width * k),
+        height: Math.round(box.height * k),
+      });
     },
     /** The window's page went away or reloaded without saying so: the view is no longer shown there. */
     reset(): void {

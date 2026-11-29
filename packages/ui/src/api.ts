@@ -850,6 +850,8 @@ export type BrowserState = {
   canGoForward: boolean;
   /** The page failed to load (for example the development server is not running). */
   failed?: true;
+  /** A link or redirect to an address that is not localhost was stopped; the page stays where it was. */
+  blocked?: true;
 };
 /** A rectangle of the window, in CSS pixels from its top left. */
 export type BrowserBounds = { x: number; y: number; width: number; height: number };

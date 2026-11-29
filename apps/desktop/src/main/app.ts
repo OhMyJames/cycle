@@ -373,6 +373,8 @@ export const startApp = async (options: AppOptions) => {
       if (window !== undefined && !window.isDestroyed()) window.contentView.removeChildView(view);
     },
     emit: (state) => emit({ type: "browser", state }),
+    zoom: () =>
+      window !== undefined && !window.isDestroyed() ? window.webContents.getZoomFactor() : 1,
     track: (action) => analytics.track("browser_used", { action }),
   });
   const methods: Handlers = {

@@ -14,6 +14,7 @@ const fake = () => {
     setPermissionRequestHandler(): void;
     setPermissionCheckHandler(fn: () => boolean): void;
     on(name: string, fn: Handler): void;
+    off(name: string, fn: Handler): void;
     check?: () => boolean;
   };
   const sessions = new Map<string, FakeSession>();
@@ -27,6 +28,7 @@ const fake = () => {
   const contents = {
     on: (name: string, fn: (...args: never[]) => void) => handlers.set(name, fn as never),
     isDestroyed: () => destroyed,
+    removeAllListeners: () => handlers.clear(),
     setWindowOpenHandler: (fn: typeof openHandler) => {
       openHandler = fn;
     },
@@ -59,6 +61,7 @@ const fake = () => {
             made.check = fn;
           },
           on: (event, fn) => sessionHandlers.set(event, fn),
+          off: (event) => sessionHandlers.delete(event),
         };
         sessions.set(name, made);
         return made;
@@ -73,6 +76,8 @@ const fake = () => {
     sessions,
     sessionHandlers,
     handlers,
+    emitEvent: (name: string, event: object) =>
+      (handlers.get(name) as ((e: object) => void) | undefined)?.(event),
     closed: () => closed,
     destroy: () => {
       destroyed = true;
@@ -190,4 +195,39 @@ test("destroy does not close contents that are already gone", () => {
   f.destroy();
   browser.destroy();
   expect(f.closed()).toBe(0);
+});
+
+test("a refused main-frame link or redirect shows as blocked until the next navigation; a frame's does not", () => {
+  const f = fake();
+  const browser = createBrowserView(f.electron);
+  const states: unknown[] = [];
+  browser.onState((s) => states.push(s));
+  f.emitEvent("will-frame-navigate", {
+    url: "https://example.com/",
+    isMainFrame: false,
+    preventDefault() {},
+  });
+  expect(browser.state().blocked).toBeUndefined();
+  f.emitEvent("will-redirect", {
+    url: "https://example.com/",
+    isMainFrame: true,
+    preventDefault() {},
+  });
+  expect(browser.state().blocked).toBe(true);
+  expect(states).toHaveLength(1);
+  f.emitEvent("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+  expect(browser.state().blocked).toBeUndefined();
+});
+
+test("after destroy, late events and calls do nothing and the download listener is gone", async () => {
+  const f = fake();
+  const browser = createBrowserView(f.electron);
+  const states: unknown[] = [];
+  browser.onState((s) => states.push(s));
+  browser.destroy();
+  expect(f.sessionHandlers.has("will-download")).toBe(false);
+  f.destroy();
+  expect(() => browser.state()).not.toThrow();
+  expect(await browser.load("http://localhost:3000/")).toBe(false);
+  expect(states).toEqual([]);
 });

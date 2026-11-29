@@ -3,7 +3,7 @@ import { EVENTS } from "@cycle/analytics/events";
 import { createBrowserHost } from "../src/main/browser-host.ts";
 import type { BrowserView } from "../src/main/browser-view.ts";
 
-const setup = () => {
+const setup = (zoom = 1) => {
   const log: string[] = [];
   const tracked: Array<{ action: string }> = [];
   const bounds: unknown[] = [];
@@ -29,6 +29,7 @@ const setup = () => {
     attach: () => log.push("attach"),
     detach: () => log.push("detach"),
     emit: () => {},
+    zoom: () => zoom,
     track: (action) => tracked.push({ action }),
   });
   return {
@@ -109,4 +110,10 @@ test("reset takes the view off, so a later show attaches it again", () => {
   t.host.reset();
   t.host.show({ x: 0, y: 0, width: 10, height: 10 });
   expect(t.log).toEqual(["attach", "detach", "attach"]);
+});
+
+test("bounds in CSS pixels are scaled by the window's zoom factor into window units", () => {
+  const t = setup(1.5);
+  t.host.show({ x: 10, y: 20, width: 200, height: 100 });
+  expect(t.bounds).toEqual([{ x: 15, y: 30, width: 300, height: 150 }]);
 });

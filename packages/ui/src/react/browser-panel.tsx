@@ -31,6 +31,7 @@ export function BrowserPanel() {
   const [covered, setCovered] = useState(false);
   const address = page?.url ?? "";
   const failed = page?.failed === true;
+  const blocked = page?.blocked === true;
 
   useEffect(() => {
     void store.browserRead();
@@ -43,12 +44,23 @@ export function BrowserPanel() {
   useEffect(() => {
     const check = () => setCovered(document.querySelector(OVER_THE_PAGE) !== null);
     check();
-    const observer = new MutationObserver(check);
+    // Many mutations a frame (an agent streaming output) cost one look a frame, not one each.
+    let scheduled = 0;
+    const observer = new MutationObserver(() => {
+      if (scheduled !== 0) return;
+      scheduled = requestAnimationFrame(() => {
+        scheduled = 0;
+        check();
+      });
+    });
     observer.observe(document.body, { childList: true, subtree: true });
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(scheduled);
+    };
   }, []);
 
-  const showing = address !== "" && !refused && !failed && !covered;
+  const showing = address !== "" && !refused && !failed && !blocked && !covered;
   useEffect(() => {
     const element = body.current;
     if (!showing || element === null) {
@@ -84,6 +96,8 @@ export function BrowserPanel() {
 
   const open = () => {
     if (typed.trim() === "") return;
+    // The bar follows the page again (a redirect shows) once the person is done typing.
+    input.current?.blur();
     void store.browserLoad(addressOf(typed)).then((done) => setRefused(!done));
   };
 
@@ -95,14 +109,20 @@ export function BrowserPanel() {
             <BackForward
               label={t("browser.back")}
               disabled={page?.canGoBack !== true}
-              onClick={store.browserBack}
+              onClick={() => {
+                setRefused(false);
+                store.browserBack();
+              }}
             >
               <ChevronLeftIcon size={14} />
             </BackForward>
             <BackForward
               label={t("browser.forward")}
               disabled={page?.canGoForward !== true}
-              onClick={store.browserForward}
+              onClick={() => {
+                setRefused(false);
+                store.browserForward();
+              }}
             >
               <ChevronRightIcon size={14} />
             </BackForward>
@@ -134,7 +154,7 @@ export function BrowserPanel() {
         </form>
       </PanelBar>
       <div data-slot="browser-body" ref={body}>
-        {refused ? (
+        {refused || blocked ? (
           <StateBlock
             tone="error"
             size="inline"
