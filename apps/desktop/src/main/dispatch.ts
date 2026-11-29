@@ -6,6 +6,11 @@ import { API_METHODS, type ApiMethod, type AppApi } from "@cycle/ui/api";
 /** The methods main answers itself; every other one of AppApi is the ConnectionManager's. */
 export const MAIN_METHODS = [
   "copyText",
+  "browserLoad",
+  "browserBack",
+  "browserForward",
+  "browserShow",
+  "browserState",
   "copyImage",
   "saveImage",
   "updateState",

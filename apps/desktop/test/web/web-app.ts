@@ -194,6 +194,12 @@ export const startWebApp = async (options: WebAppOptions): Promise<WebApp> => {
       copied.push(text);
       return true;
     },
+    // No built-in browser in a browser run: nothing opens, and it is never shown.
+    browserLoad: () => false,
+    browserBack: () => undefined,
+    browserForward: () => undefined,
+    browserShow: () => undefined,
+    browserState: () => ({ url: "", canGoBack: false, canGoForward: false }),
     // No clipboard or save dialog in a browser run: a picture is neither copied nor saved.
     copyImage: () => false,
     saveImage: () => "cancelled",

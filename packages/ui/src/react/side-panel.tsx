@@ -8,12 +8,14 @@ import type { MessageKey } from "../messages/en-US.ts";
 import {
   CLOSED,
   isTab,
+  PANEL_TABS,
   type PanelTabId,
   type PanelTabKind,
   type SidePanelState,
 } from "../side-panel.ts";
 import { viewKey } from "../store/store.ts";
 import { neighbourOf, type TerminalTab, tabLabels, terminalTab } from "../terminals.ts";
+import { BrowserPanel } from "./browser-panel.tsx";
 import { Diff } from "./diff.tsx";
 import { Files } from "./files.tsx";
 import { useI18n } from "./i18n.tsx";
@@ -47,8 +49,7 @@ const contentOf = (tab: PanelTabKind) => {
     case "diff":
       return <Diff />;
     case "browser":
-      // A placeholder: the browser itself comes with its own view (CYC-99).
-      return <div data-slot="browser-placeholder" />;
+      return <BrowserPanel />;
   }
 };
 
@@ -154,7 +155,7 @@ export function SidePanel({
             </MenuTrigger>
           </Tip>
           <MenuContent>
-            {CLOSED.tabs.filter(offered).map((tab) => (
+            {PANEL_TABS.filter(offered).map((tab) => (
               <MenuItem key={tab} value={tab}>
                 {ICON[tab]}
                 {t(LABEL[tab])}

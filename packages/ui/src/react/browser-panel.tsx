@@ -1,0 +1,155 @@
+// The Browser tab of the right panel (CYC-99): an address bar with back and forward, over a page of a development server
+// on this computer. The page is not drawn here: main draws it in a view of its own over this tab's body (an Electron
+// WebContentsView, on a session that shares nothing with the app's), so this tab measures where its body is and tells main,
+// and tells it to hide the page when the tab is not shown. Only localhost opens; an address that is not says so here.
+import { Button } from "@ui-sdk/react/button";
+import { useEffect, useRef, useState } from "react";
+import { useI18n } from "./i18n.tsx";
+import { ChevronLeftIcon, ChevronRightIcon } from "./icons.tsx";
+import { PanelAction, PanelBar } from "./panel-parts.tsx";
+import { StateBlock } from "./state-block.tsx";
+import { useAppState, useAppStore } from "./store-context.tsx";
+
+/** What was typed, as an address: `localhost:3000` is taken to be http. Main decides whether it may be opened. */
+export const addressOf = (typed: string): string => {
+  const text = typed.trim();
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `http://${text}`;
+};
+
+export function BrowserPanel() {
+  const { t } = useI18n();
+  const store = useAppStore();
+  const page = useAppState((s) => s.browser);
+  const body = useRef<HTMLDivElement>(null);
+  const [typed, setTyped] = useState("");
+  const [refused, setRefused] = useState(false);
+  const address = page?.url ?? "";
+
+  useEffect(() => {
+    void store.browserRead();
+  }, [store]);
+  // The address bar follows the page (a link followed, back, forward), unless a refused address is being fixed.
+  useEffect(() => {
+    if (address !== "") setTyped(address);
+    setRefused(false);
+  }, [address]);
+
+  const showing = address !== "" && !refused;
+  useEffect(() => {
+    const element = body.current;
+    if (!showing || element === null) {
+      store.browserShow(null);
+      return;
+    }
+    const place = () => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      store.browserShow({ x, y, width, height });
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(element);
+    observer.observe(document.documentElement);
+    window.addEventListener("resize", place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+    };
+  }, [store, showing]);
+  // Leaving the tab (or closing the panel) takes the page off the window.
+  useEffect(() => () => store.browserShow(null), [store]);
+
+  const open = () => {
+    if (typed.trim() === "") return;
+    void store.browserLoad(addressOf(typed)).then((done) => setRefused(!done));
+  };
+
+  return (
+    <div data-slot="browser-panel">
+      <PanelBar
+        actions={
+          <>
+            <BackForward
+              label={t("browser.back")}
+              disabled={page?.canGoBack !== true}
+              onClick={store.browserBack}
+            >
+              <ChevronLeftIcon size={14} />
+            </BackForward>
+            <BackForward
+              label={t("browser.forward")}
+              disabled={page?.canGoForward !== true}
+              onClick={store.browserForward}
+            >
+              <ChevronRightIcon size={14} />
+            </BackForward>
+          </>
+        }
+      >
+        <form
+          data-slot="browser-address"
+          onSubmit={(event) => {
+            event.preventDefault();
+            open();
+          }}
+        >
+          <input
+            type="text"
+            value={typed}
+            aria-label={t("browser.address")}
+            placeholder="localhost:3000"
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            aria-invalid={refused || undefined}
+            onChange={(event) => {
+              setTyped(event.currentTarget.value);
+              setRefused(false);
+            }}
+          />
+        </form>
+      </PanelBar>
+      <div data-slot="browser-body" ref={body}>
+        {refused ? (
+          <StateBlock
+            tone="error"
+            size="inline"
+            title={t("browser.refused")}
+            body={t("browser.refused.body")}
+          />
+        ) : address === "" ? (
+          <StateBlock
+            tone="empty"
+            size="inline"
+            title={t("browser.empty")}
+            body={t("browser.empty.body")}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function BackForward({
+  label,
+  disabled,
+  onClick,
+  children,
+}: {
+  label: string;
+  disabled: boolean;
+  onClick: () => void;
+  children: React.ReactElement;
+}) {
+  // A disabled button takes no hover, so its tip would never show: the bar says it with the name alone.
+  if (disabled)
+    return (
+      <Button data-variant="ghost" data-kind="panel-action" aria-label={label} disabled>
+        {children}
+      </Button>
+    );
+  return (
+    <PanelAction label={label} onClick={onClick}>
+      {children}
+    </PanelAction>
+  );
+}
