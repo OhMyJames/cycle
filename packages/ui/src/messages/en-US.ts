@@ -50,6 +50,7 @@ export const enUS = {
   "panel.tab.overview": "Overview",
   "panel.tab.files": "Files",
   "panel.tab.diff": "Diff",
+  "panel.tab.browser": "Browser",
   "diff.view": "What to compare",
   "diff.view.session": "This session",
   "diff.view.workspace": "Workspace",

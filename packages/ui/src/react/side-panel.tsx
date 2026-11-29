@@ -17,7 +17,7 @@ import { neighbourOf, type TerminalTab, tabLabels, terminalTab } from "../termin
 import { Diff } from "./diff.tsx";
 import { Files } from "./files.tsx";
 import { useI18n } from "./i18n.tsx";
-import { DiffIcon, FolderIcon, OverviewIcon, PlusIcon, TerminalIcon } from "./icons.tsx";
+import { DiffIcon, FolderIcon, GlobeIcon, OverviewIcon, PlusIcon, TerminalIcon } from "./icons.tsx";
 import { Overview } from "./overview.tsx";
 import { PanelTabs } from "./panel-tabs.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
@@ -28,12 +28,14 @@ const LABEL: Record<PanelTabKind, MessageKey> = {
   overview: "panel.tab.overview",
   files: "panel.tab.files",
   diff: "panel.tab.diff",
+  browser: "panel.tab.browser",
 };
 
 const ICON: Record<PanelTabKind, ReactNode> = {
   overview: <OverviewIcon size={14} />,
   files: <FolderIcon size={14} />,
   diff: <DiffIcon size={14} />,
+  browser: <GlobeIcon size={14} />,
 };
 
 const contentOf = (tab: PanelTabKind) => {
@@ -44,6 +46,9 @@ const contentOf = (tab: PanelTabKind) => {
       return <Files />;
     case "diff":
       return <Diff />;
+    case "browser":
+      // A placeholder: the browser itself comes with its own view (CYC-99).
+      return <div data-slot="browser-placeholder" />;
   }
 };
 

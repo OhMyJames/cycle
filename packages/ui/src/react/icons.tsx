@@ -371,6 +371,18 @@ export const DiffIcon = ({ size = 16, ...rest }: IconProps) => (
   </Svg>
 );
 
+/** A globe: the browser tab */
+export const GlobeIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <g>
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M2.5 8 H13.5" />
+      <path d="M8 2.5 C6.5 4.2 5.75 6 5.75 8 C5.75 10 6.5 11.8 8 13.5" />
+      <path d="M8 2.5 C9.5 4.2 10.25 6 10.25 8 C10.25 10 9.5 11.8 8 13.5" />
+    </g>
+  </Svg>
+);
+
 /** iconmcp's grid: terminal (a window with a prompt) */
 export const TerminalIcon = ({ size = 16, ...rest }: IconProps) => (
   <Svg size={size} {...rest}>

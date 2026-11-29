@@ -44,6 +44,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "panel.tab.overview": "概览",
   "panel.tab.files": "文件",
   "panel.tab.diff": "改动",
+  "panel.tab.browser": "浏览器",
   "diff.view": "比较什么",
   "diff.view.session": "本会话",
   "diff.view.workspace": "工作区",
