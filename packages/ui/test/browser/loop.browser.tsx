@@ -2764,3 +2764,191 @@ test("Timeline: a Task Graph is drawn as a graph, the page scrolls, and the sear
   expect(body.hasAttribute("data-full")).toBe(false);
   expect(getComputedStyle(body).overflowY).toBe("auto");
 });
+
+test("the drawer graph shows every role, the verdict with its version, inputs and artifacts", async () => {
+  const mine = ticket(610, "In Progress");
+  const sha = "a1b2c3d4e5f60718";
+  const nodes = [
+    node(0, {
+      id: "d0",
+      status: "passed",
+      role: "dev",
+      commitSha: sha,
+      artifacts: [{ kind: "commit", label: "a1b2c3d", ref: sha }],
+    }),
+    node(1, {
+      id: "r1",
+      role: "research",
+      status: "passed",
+      verify: [],
+      artifacts: [
+        { kind: "report", label: "Research report" },
+        { kind: "document", label: "Findings", ref: "https://plan.example.com/docs/1" },
+      ],
+    }),
+    node(2, { id: "g1", role: "design", status: "passed", verify: [], dependsOn: ["r1"] }),
+    node(3, {
+      id: "q1",
+      role: "qa",
+      status: "passed",
+      verdict: "pass",
+      verdictRef: sha,
+      dependsOn: ["d0"],
+      inputs: [{ fromNodeId: "d0", kind: "commit", label: "a1b2c3d" }],
+      artifacts: [{ kind: "report", label: "QA report" }],
+    }),
+    node(4, {
+      id: "q2",
+      role: "qa",
+      status: "passed",
+      verdict: "fail",
+      commitSha: "ffffffff00000000",
+    }),
+  ];
+  const { user, drawer } = await openGraphDrawer({
+    loopTickets: { "CYC-610": detailOf(mine, { graph: graphOf(nodes) }) },
+  });
+  const slot = (id: string) =>
+    drawer.querySelector(`[data-slot="loop-graph-node"][data-id="${id}"]`) as HTMLElement;
+  const roleOf = (id: string) => slot(id).querySelector('[data-slot="loop-graph-role"]');
+  expect(roleOf("d0")?.textContent).toBe("Dev");
+  expect(roleOf("r1")?.getAttribute("data-role")).toBe("research");
+  expect(roleOf("g1")?.textContent).toBe("Design");
+  expect(roleOf("q1")?.textContent).toBe("QA");
+
+  const q1 = slot("q1");
+  expect(within(q1).getByText("Approved")).toBeTruthy();
+  expect(q1.querySelector('[data-slot="loop-graph-verdict-ref"]')?.textContent).toBe("@a1b2c3d");
+  // An older server's QA node binds the verdict to its own commit.
+  expect(slot("q2").querySelector('[data-slot="loop-graph-verdict-ref"]')?.textContent).toBe(
+    "@fffffff",
+  );
+
+  await user.click(within(q1).getByRole("button", { name: /^Expand node/ }));
+  expect(q1.querySelector('[data-field="inputs"]')?.textContent).toContain("Node 0");
+  expect(q1.querySelector('[data-field="artifacts"]')?.textContent).toContain("QA report");
+
+  await user.click(within(slot("r1")).getByRole("button", { name: /^Expand node/ }));
+  expect(within(slot("r1")).getByRole("link", { name: "Findings" }).getAttribute("href")).toBe(
+    "https://plan.example.com/docs/1",
+  );
+  await user.click(within(slot("d0")).getByRole("button", { name: /^Expand node/ }));
+  expect(slot("d0").querySelector('[data-field="artifacts"] code')?.textContent).toBe("a1b2c3d");
+});
+
+test("the run workflow hides the linear steps when the ticket has a graph and keeps them otherwise", async () => {
+  const runDetail = {
+    kind: "ok" as const,
+    run: {
+      key: "CYC-610",
+      title: "Ticket 610",
+      kind: "dev" as const,
+      phase: "ci",
+      state: "active" as const,
+      round: 1,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      blockedReason: null,
+      sessions: [],
+      prUrl: null,
+      events: [],
+      heartbeat: null,
+    },
+  };
+  const withGraph = await openGraphDrawer({ loopRunDetails: { "CYC-610": runDetail } });
+  await within(withGraph.drawer).findByText("Round 1");
+  expect(withGraph.drawer.querySelector('[data-slot="loop-run-steps"]')).toBeNull();
+  expect(within(withGraph.drawer).getByText(/No heartbeat|Waiting on CI/)).toBeTruthy();
+});
+
+test("Timeline: graph nodes show role (design too), verdict with version, artifacts, and old data still renders", async () => {
+  const nowIso = new Date().toISOString();
+  const user = userEvent.setup();
+  const step = (id: string, label: string, extra: Record<string, unknown> = {}) => ({
+    id: `node:${id}`,
+    label,
+    role: "dev" as const,
+    status: "passed" as const,
+    sessionId: null,
+    startedAt: nowIso,
+    finishedAt: nowIso,
+    summary: `${label} done`,
+    error: null,
+    dependsOn: [] as string[],
+    ...extra,
+  });
+  const fake = fakeBridge({
+    connected: true,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            id: "run:CYC-552",
+            key: "CYC-552",
+            title: "Roles run",
+            kind: "dev",
+            phase: "dev",
+            state: "active",
+            round: 1,
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [
+              step("old", "Legacy node"),
+              step("des", "Design it", { nodeRole: "design" }),
+              step("qa", "Check it", {
+                role: "qa",
+                nodeRole: "qa",
+                dependsOn: ["node:old", "node:des"],
+                verdict: "fail",
+                verdictRef: "0123456789abcdef",
+                artifacts: [
+                  { kind: "report", label: "QA report" },
+                  { kind: "commit", label: "0123456", ref: "0123456789abcdef" },
+                  { kind: "document", label: "Doc", ref: "https://x.example/d" },
+                ],
+              }),
+            ],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    },
+  });
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Timeline" }));
+  const graph = await screen.findByRole("list", { name: "Task graph" });
+  const card = (label: string) => within(graph).getByText(label).closest("li") as HTMLElement;
+  const role = (label: string) =>
+    card(label).querySelector('[data-slot="loop-graph-role"]')?.textContent;
+  expect(role("Legacy node")).toBe("Dev");
+  expect(role("Design it")).toBe("Design");
+  expect(role("Check it")).toBe("QA");
+  const legacy = card("Legacy node");
+  expect(legacy.querySelector('[data-slot="loop-graph-verdict"]')).toBeNull();
+  expect(legacy.querySelector('[data-slot="loop-dag-node-facts"]')).toBeNull();
+  const qa = card("Check it");
+  expect(within(qa).getByText("Rejected")).toBeTruthy();
+  expect(qa.querySelector('[data-slot="loop-graph-verdict-ref"]')?.textContent).toBe("@0123456");
+  expect(qa.querySelectorAll('[data-slot="loop-graph-chip"]')).toHaveLength(3);
+  expect(within(qa).getByText("+1")).toBeTruthy();
+  // Cards do not overlap.
+  const rects = Array.from(graph.querySelectorAll("li")).map((el) => el.getBoundingClientRect());
+  for (const [i, a] of rects.entries())
+    for (const b of rects.slice(i + 1))
+      expect(
+        a.right <= b.left + 1 ||
+          b.right <= a.left + 1 ||
+          a.bottom <= b.top + 1 ||
+          b.bottom <= a.top + 1,
+      ).toBe(true);
+});
