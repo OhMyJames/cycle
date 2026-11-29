@@ -242,6 +242,41 @@ export const LoopGraphActResultSchema = z.object({
 });
 export type LoopGraphActResult = z.infer<typeof LoopGraphActResultSchema>;
 
+export const LoopTicketActionSchema = z.enum(["approve", "return", "to_backlog", "to_todo"]);
+export type LoopTicketAction = z.infer<typeof LoopTicketActionSchema>;
+/** Whether a conversation may be opened: `new` a fresh one, `watch` look only, `none` nothing. */
+export const LoopTicketChatSchema = z.enum(["new", "watch", "none"]);
+export type LoopTicketChat = z.infer<typeof LoopTicketChatSchema>;
+
+/** The role a column plays in the Loop's flow; null for any other column. */
+export const LoopColumnRoleSchema = z.enum(["progress", "review", "blocked"]);
+export type LoopColumnRole = z.infer<typeof LoopColumnRoleSchema>;
+
+/** Why a card cannot be handed to the Loop (fixed words; never ticket text). */
+export const LoopEligibilityReasonCodeSchema = z.enum([
+  "unsupported_type",
+  "has_subtasks",
+  "blocked_by_issue",
+  "missing_description",
+  "missing_sections",
+  "missing_criteria",
+  "too_many_criteria",
+  "invalid_verify",
+  "conclusion_written",
+  "full_flow_docs",
+  "unknown",
+]);
+export type LoopEligibilityReasonCode = z.infer<typeof LoopEligibilityReasonCodeSchema>;
+
+export const LoopCardEligibilitySchema = z.object({
+  ok: z.boolean(),
+  /** Empty when `ok`; otherwise at least one. */
+  codes: z.array(LoopEligibilityReasonCodeSchema),
+  /** A short Chinese note (at most 140 characters); null when `ok`. */
+  summary: z.string().max(140).nullable(),
+});
+export type LoopCardEligibility = z.infer<typeof LoopCardEligibilitySchema>;
+
 export const LoopCardSchema = z.object({
   key: z.string().min(1),
   title: z.string(),
@@ -261,6 +296,14 @@ export const LoopCardSchema = z.object({
   phase: z.object({ name: z.string().min(1), since: z.string().min(1) }).nullable(),
   /** The run's Task Graph in short; left out when the run has none. */
   graph: LoopGraphSummarySchema.optional(),
+  /** What a person may do with this card; same rule as `loop/ticket/get`. Older servers leave it out. */
+  actions: z.array(LoopTicketActionSchema).optional(),
+  /** Whether a conversation may be opened; same rule as `loop/ticket/get`. */
+  chat: LoopTicketChatSchema.optional(),
+  /** ISO time the card entered its current column; null when the tracker gave none. */
+  statusSince: z.string().min(1).nullable().optional(),
+  /** Whether the Loop can take it; only on Backlog and Todo (unstarted) columns. */
+  eligibility: LoopCardEligibilitySchema.optional(),
 });
 export type LoopCard = z.infer<typeof LoopCardSchema>;
 
@@ -268,6 +311,8 @@ export const LoopColumnSchema = z.object({
   id: z.number().int(),
   name: z.string(),
   stateType: z.enum(["backlog", "unstarted", "started", "completed", "canceled"]),
+  /** The column's role in the Loop's flow; null for other columns. Older servers leave it out. */
+  role: LoopColumnRoleSchema.nullable().optional(),
   cards: z.array(LoopCardSchema),
 });
 export type LoopColumn = z.infer<typeof LoopColumnSchema>;
@@ -412,12 +457,6 @@ export const LoopTicketGetParamsSchema = z.object({
   roles: z.array(z.string()).optional(),
 });
 export type LoopTicketGetParams = z.infer<typeof LoopTicketGetParamsSchema>;
-
-export const LoopTicketActionSchema = z.enum(["approve", "return", "to_backlog", "to_todo"]);
-export type LoopTicketAction = z.infer<typeof LoopTicketActionSchema>;
-/** Whether a conversation may be opened: `new` a fresh one, `watch` look only, `none` nothing. */
-export const LoopTicketChatSchema = z.enum(["new", "watch", "none"]);
-export type LoopTicketChat = z.infer<typeof LoopTicketChatSchema>;
 
 /** Why a Blocked or escalated ticket needs a person, from the Loop's own run and Notice records. */
 export const LoopTicketAttentionSchema = z.discriminatedUnion("kind", [
