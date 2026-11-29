@@ -95,6 +95,10 @@ const TIMEOUT_MS = 15_000;
 
 const asNumber = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
+const asPositiveInt = (value: unknown): number | undefined => {
+  const n = asNumber(value);
+  return n !== undefined && Number.isInteger(n) && n > 0 ? n : undefined;
+};
 const asText = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
 
@@ -192,8 +196,9 @@ export class PortalClient {
       const name = asText(fieldOf(entry, "name"));
       const ownedBy = asText(fieldOf(entry, "owned_by"));
       const contextLength =
-        asNumber(fieldOf(entry, "context_length")) ?? asNumber(fieldOf(entry, "max_input_tokens"));
-      const maxOutputTokens = asNumber(fieldOf(entry, "max_output_tokens"));
+        asPositiveInt(fieldOf(entry, "context_length")) ??
+        asPositiveInt(fieldOf(entry, "max_input_tokens"));
+      const maxOutputTokens = asPositiveInt(fieldOf(entry, "max_output_tokens"));
       return [
         {
           id,

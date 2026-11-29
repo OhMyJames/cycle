@@ -130,6 +130,7 @@ export class TeamProvider {
     await this.#file.change(() => ({ value: creds, answer: undefined }));
     this.#models = [];
     this.#reason = null;
+    this.#syncedAt = null;
     this.#state = "connecting";
     this.#changed();
     await this.refresh();
@@ -152,9 +153,10 @@ export class TeamProvider {
       this.#syncedAt = new Date().toISOString();
     } catch (error) {
       if (generation !== this.#generation) return this.status();
-      this.#models = [];
-      this.#state = "error";
       this.#reason = reasonOf(error);
+      // A catalog read that failed for the network or the gateway keeps the last good one: a running session still has its key.
+      if (this.#reason === "unauthorized") this.#models = [];
+      this.#state = "error";
       this.#log.warn("team_models_failed", { reason: this.#reason });
     }
     this.#changed();

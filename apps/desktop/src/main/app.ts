@@ -281,7 +281,7 @@ export const startApp = async (options: AppOptions) => {
       emit({ type: "account", account: status });
       if (status.open && !opened && connectWhenOpen) void manager.connectAll();
       // Signed in (or as someone else): every connected location gets this account's key.
-      if (status.open && !opened) void team?.syncAll("auto");
+      team?.onAccount(status.open ? account.sub() : undefined);
       opened = status.open;
     },
   });
@@ -343,7 +343,6 @@ export const startApp = async (options: AppOptions) => {
       account: {
         sub: () => account.sub(),
         accessToken: () => account.accessToken(),
-        signingIn: () => account.status().signingIn,
       },
       portal: new PortalClient(gatewayUrl),
       gatewayUrl,
@@ -352,12 +351,13 @@ export const startApp = async (options: AppOptions) => {
       localId: createHash("sha256").update(app.getPath("userData")).digest("hex"),
       track: (name, props) => analytics.track(name, props as never),
       log: (message) => console.warn(`[team] ${message}`),
+      changed: (locationId) => emit({ type: "team", locationId }),
     });
     team = mine;
-    account.onSignOut(() => mine.signOut());
+    account.onSignOut(({ switched }) => mine.signOut({ switched }));
     onConnected = (locationId) => void mine.sync(locationId, "auto");
     // The login may have been confirmed before the models were set up.
-    if (account.status().open) void mine.syncAll("auto");
+    mine.onAccount(account.status().open ? account.sub() : undefined);
   } catch (error) {
     console.warn(
       `[team] the company models are off: ${error instanceof Error ? error.name : "error"}`,

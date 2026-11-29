@@ -673,7 +673,6 @@ export type StorageCleanAnswer =
   | { cleaned: true; freedBytes: number }
   | { cleaned: false; problem: StorageCleanProblem; message: string };
 
-/** A location's providers as last read: the ones the owner has, and the known services one can be made for. */
 /** One company model, as the page lists it (mirrors `TeamModelSummary` of `@cycle/protocol`, CYC-302). */
 export type TeamModel = {
   id: string;
@@ -696,6 +695,7 @@ export type TeamStatus = {
   models: TeamModel[];
 };
 
+/** A location's providers as last read: the ones the owner has, and the known services one can be made for. */
 export type ProvidersRead = { providers: ProviderInfo[]; kinds: ProviderKind[] };
 
 /** Where an agent's plugins come from (Claude: a marketplace). `kind` is a fixed word the page has its own for. */

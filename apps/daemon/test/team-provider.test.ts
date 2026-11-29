@@ -158,3 +158,17 @@ test("an owner's provider never takes the id `team`", async () => {
   expect(saved.id).toBe("team-2");
   await providers.close();
 });
+
+test("a catalog read that fails for the network keeps the last good catalog", async () => {
+  const minted = portal.seed("x");
+  const team = await TeamProvider.load(path());
+  await team.set(creds(minted.token, minted.id));
+  const count = team.status().models.length;
+  expect(count).toBeGreaterThan(0);
+  portal.stop();
+  const status = await team.refresh();
+  expect(status).toMatchObject({ state: "error", reason: "unreachable" });
+  expect(status.models.length).toBe(count);
+  portal = mockPortal();
+  await team.close();
+});

@@ -9,6 +9,7 @@
 import type { EventName, EventProps } from "@cycle/analytics/events";
 import type { PortalClient } from "@cycle/model-gateway";
 import { portalReasonOf } from "@cycle/model-gateway";
+import { Unreachable } from "@cycle/oidc";
 import type { TeamStatus } from "@cycle/protocol";
 
 /** The part of the client of a location this uses. */
@@ -31,8 +32,6 @@ export type TeamAccount = {
   /** Who is signed in, or undefined. */
   sub(): string | undefined;
   accessToken(): Promise<string>;
-  /** Whether a sign-in is going on (a sign-out then is a switch of account). */
-  signingIn(): boolean;
 };
 
 export type TeamDeps = {
@@ -46,6 +45,8 @@ export type TeamDeps = {
   /** A stable part of the label for this computer (several computers may share a name). */
   localId: string;
   track(name: EventName, props: EventProps<EventName>): void;
+  /** An environment's state changed without its daemon saying so (a failed sync): the page reads it again. */
+  changed?(locationId: string): void;
   /** A line for the log: words only, never a token. */
   log(message: string): void;
 };
@@ -82,11 +83,21 @@ const unsupported = (error: unknown): boolean =>
   (error as { code?: unknown } | null)?.code === -32601;
 
 /** The SSO login could not give a token: the person has to sign in again. */
-class SsoTokenError extends Error {}
+class SsoTokenError extends Error {
+  readonly unreachable: boolean;
+  constructor(message: string, unreachable = false) {
+    super(message);
+    this.unreachable = unreachable;
+  }
+}
 
 /** Why a call failed, as a fixed word; the same mapping as the daemon's. */
 export const reasonOf = (error: unknown): Reason =>
-  error instanceof SsoTokenError ? "unauthorized" : portalReasonOf(error);
+  error instanceof SsoTokenError
+    ? error.unreachable
+      ? "unreachable"
+      : "unauthorized"
+    : portalReasonOf(error);
 
 export class TeamModelsManager {
   readonly #deps: TeamDeps;
@@ -98,6 +109,10 @@ export class TeamModelsManager {
   readonly #triggers = new Map<string, TeamTrigger>();
   /** Bumped by every sign-out: a sync that began before it must not hand its key over. */
   #epoch = 0;
+  /** A sign-out is clearing the environments: no sync starts meanwhile (its key would be handed over after the clear). */
+  #signingOut = false;
+  /** Who the environments were last brought to. */
+  #lastSub: string | undefined;
 
   constructor(deps: TeamDeps) {
     this.#deps = deps;
@@ -110,6 +125,7 @@ export class TeamModelsManager {
 
   /** A location is connected, or the person signed in: bring it to the state of the account. Never throws. */
   async sync(locationId: string, trigger: TeamTrigger = "auto"): Promise<TeamStatus> {
+    if (this.#signingOut) return disconnected();
     const running = this.#inflight.get(locationId);
     // A reconnect joining an auto run waits for it, then runs on its own: that run may end on "connected".
     if (running !== undefined && !(trigger !== "auto" && this.#triggers.get(locationId) === "auto"))
@@ -134,6 +150,13 @@ export class TeamModelsManager {
 
   async syncAll(trigger: TeamTrigger = "auto"): Promise<void> {
     await Promise.all(this.#deps.connected().map((id) => this.sync(id, trigger)));
+  }
+
+  /** The account changed: a sign-in as someone new (first, or a switch) brings every connected environment to it. */
+  onAccount(sub: string | undefined): void {
+    const previous = this.#lastSub;
+    this.#lastSub = sub;
+    if (sub !== undefined && sub !== previous) void this.syncAll("auto");
   }
 
   /** The state of an environment for the page: no key in it. */
@@ -176,9 +199,18 @@ export class TeamModelsManager {
    * Before the login ends (sign-out, or a sign-in as someone else): every connected environment's key is revoked and
    * deleted. A failure is logged and never stops the sign-out.
    */
-  async signOut(): Promise<void> {
-    const trigger = this.#deps.account.signingIn() ? "account_switched" : "sign_out";
+  async signOut(info: { switched?: boolean } = {}): Promise<void> {
+    const trigger = info.switched === true ? "account_switched" : "sign_out";
+    this.#signingOut = true;
     this.#epoch++;
+    try {
+      await this.#signOut(trigger);
+    } finally {
+      this.#signingOut = false;
+    }
+  }
+
+  async #signOut(trigger: "sign_out" | "account_switched"): Promise<void> {
     // A sync under way would hand a key over after the clear: let it end (it sees the epoch and revokes its key).
     await Promise.all([...this.#inflight.values()].map((run) => run.catch(() => undefined)));
     await Promise.all(
@@ -229,8 +261,8 @@ export class TeamModelsManager {
     let ssoToken: string;
     try {
       ssoToken = await this.#deps.account.accessToken();
-    } catch {
-      throw new SsoTokenError("no SSO token");
+    } catch (error) {
+      throw new SsoTokenError("no SSO token", error instanceof Unreachable);
     }
     const { id, token } = await portal.mint(ssoToken, label);
     try {
@@ -245,7 +277,14 @@ export class TeamModelsManager {
       await portal.revoke(token, id).catch(() => undefined);
       return disconnected();
     }
-    const set = await client.setTeamCredentials({ sub, tokenId: id, token, label, gatewayUrl });
+    let set: TeamStatus;
+    try {
+      set = await client.setTeamCredentials({ sub, tokenId: id, token, label, gatewayUrl });
+    } catch (error) {
+      // The daemon may not have it: the key must not stay live where nothing records it.
+      await portal.revoke(token, id).catch(() => undefined);
+      throw error;
+    }
     this.#minted.set(locationId, { tokenId: id, token, sub });
     this.#noteSynced(locationId, set, trigger);
     await this.#retireOld(token, id, label);
@@ -309,11 +348,13 @@ export class TeamModelsManager {
       cleared = await client.clearTeamCredentials({ revoke: true });
     }
     this.#deps.track("team_models_cleared", { trigger, revoke_result: revoke });
+    this.#deps.changed?.(locationId);
     return cleared;
   }
 
   #failure(locationId: string, reason: Reason, trigger: TeamTrigger = "auto"): TeamStatus {
     this.#failed.set(locationId, reason);
+    this.#deps.changed?.(locationId);
     this.#deps.track("team_models_synced", {
       result: "error",
       reason,

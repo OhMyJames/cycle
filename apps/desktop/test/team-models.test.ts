@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { PortalClient, PortalError } from "@cycle/model-gateway";
+import { Unreachable } from "@cycle/oidc";
 import type { TeamStatus } from "@cycle/protocol";
 import { type TeamClient, TeamModelsManager, teamTokenLabel } from "../src/main/team-models.ts";
 
@@ -101,10 +102,7 @@ const setup = (existing: { id: number; label: string }[] = [], sub: string | und
   const p = portal(existing);
   const daemon = fakeDaemon();
   const events: [string, Record<string, unknown>][] = [];
-  const state: { sub: string | undefined; signingIn: boolean; gate?: Promise<void> } = {
-    sub,
-    signingIn: false,
-  };
+  const state: { sub: string | undefined; gate?: Promise<void> } = { sub };
   const manager = new TeamModelsManager({
     account: {
       sub: () => state.sub,
@@ -112,7 +110,6 @@ const setup = (existing: { id: number; label: string }[] = [], sub: string | und
         await state.gate;
         return "sso-token";
       },
-      signingIn: () => state.signingIn,
     },
     portal: p.client,
     gatewayUrl: GATEWAY,
@@ -205,7 +202,7 @@ test("sign-out after a restart has the daemon revoke; a gateway failure does not
   await again.manager.sync("local");
   // The gateway is gone: the revoke fails, the key is still removed.
   const broken = new TeamModelsManager({
-    account: { sub: () => "u1", accessToken: async () => "t", signingIn: () => true },
+    account: { sub: () => "u1", accessToken: async () => "t" },
     portal: {
       mint: async () => ({ id: 5, token: "vk-5" }),
       models: async () => [],
@@ -223,7 +220,7 @@ test("sign-out after a restart has the daemon revoke; a gateway failure does not
     log: () => {},
   });
   await broken.reconnect("local");
-  await broken.signOut();
+  await broken.signOut({ switched: true });
   expect(again.daemon.log.at(-1)).toBe("clear");
   expect(again.events.at(-1)).toEqual([
     "team_models_cleared",
@@ -277,4 +274,47 @@ test("a sign-out during a sync: the key just minted is revoked and never handed 
   await Promise.all([sync, out]);
   expect(daemon.log.some((line) => line.startsWith("set "))).toBe(false);
   expect(p.revoked.length).toBe(revokedBefore + 1);
+});
+
+test("a sign-in as someone new syncs every connected environment", async () => {
+  const { daemon, manager, state } = setup();
+  manager.onAccount("u1");
+  await manager.syncAll("auto");
+  const sets = () => daemon.log.filter((line) => line.startsWith("set ")).length;
+  expect(sets()).toBe(1);
+  state.sub = "u2";
+  manager.onAccount("u2");
+  await manager.syncAll("auto");
+  expect(sets()).toBeGreaterThan(1);
+});
+
+test("a failed sync tells the page, and an unreachable SSO is not 'unauthorized'", async () => {
+  const { manager, state, events } = setup();
+  const changed: string[] = [];
+  const unreachable = new TeamModelsManager({
+    account: {
+      sub: () => state.sub,
+      accessToken: async () => {
+        throw new Unreachable("down");
+      },
+    },
+    portal: {
+      mint: async () => ({ id: 1, token: "t" }),
+      models: async () => [],
+      tokens: async () => [],
+      revoke: async () => true,
+    },
+    gatewayUrl: GATEWAY,
+    connected: () => ["local"],
+    clientOf: () => setup().daemon.client,
+    describe: () => ({ name: "m", kind: "local" }),
+    localId: "x",
+    track: (n, p) => events.push([n, p as Record<string, unknown>]),
+    changed: (id) => changed.push(id),
+    log: () => {},
+  });
+  await unreachable.sync("local");
+  expect(changed).toEqual(["local"]);
+  expect(events.at(-1)?.[1]).toMatchObject({ result: "error", reason: "unreachable" });
+  void manager;
 });
