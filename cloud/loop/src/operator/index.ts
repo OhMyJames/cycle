@@ -194,7 +194,9 @@ export class Operator {
         done = { ok: false, why: "error" };
       }
       const text = done.ok
-        ? `运营 agent 执行了 ${action.verb}（${action.run}）。`
+        ? action.verb === "restart_run" || action.verb === "cancel_turn"
+          ? `运营 agent 取消了 ${action.run} 当前一轮；这个 run 会停下等人恢复。`
+          : `运营 agent 执行了 ${action.verb}（${action.run}）。`
         : `运营 agent 想 ${action.verb} ${action.run}，没能执行：${done.why}。需要人来看。`;
       if (!done.ok)
         await store.event("operator", "operator_action_failed", {
@@ -265,26 +267,31 @@ export class Operator {
         return;
       }
       const reply = parseOperatorReply(result.text);
-      const accepted = await this.#validate(store, result.text, reason);
+      // The diagnosis is written before any action is looked at: an action that throws must not take it with it.
+      const diagnosed = reply.diagnosis !== null;
+      if (reply.diagnosis !== null) {
+        if (reason === "inspect")
+          await store.event("operator", "operator_inspected", { found: true });
+        store.notice(
+          project.projectKey,
+          "operator",
+          reply.diagnosis.slice(0, NOTICE_CHARS),
+          `operator:${reason}:${found.ref}:${at}`,
+          { kind: "operator", id: created.sessionId },
+        );
+      }
+      const accepted = await this.#validate(store, result.text, reason).catch(async (error) => {
+        log(`operator validate failed: ${error instanceof Error ? error.message : String(error)}`);
+        return [];
+      });
       await this.#execute(store, accepted, reason, created.sessionId);
+      if (diagnosed) return;
       if (reply.diagnosis === null && reason === "inspect" && EMPTY_DIAGNOSIS.test(result.text)) {
         // Nothing found: no Notice, only the event.
         await store.event("operator", "operator_inspected", { found: false });
         return;
       }
-      if (reply.diagnosis === null) {
-        await store.event("operator", "operator_failed", { reason, stop: "no_diagnosis" });
-        return;
-      }
-      if (reason === "inspect")
-        await store.event("operator", "operator_inspected", { found: true });
-      store.notice(
-        project.projectKey,
-        "operator",
-        reply.diagnosis.slice(0, NOTICE_CHARS),
-        `operator:${reason}:${found.ref}:${at}`,
-        { kind: "operator", id: created.sessionId },
-      );
+      await store.event("operator", "operator_failed", { reason, stop: "no_diagnosis" });
     } catch (error) {
       log(`operator failed: ${error instanceof Error ? error.message : String(error)}`);
       await store.event("operator", "operator_failed", { reason, stop: "error" });

@@ -45,7 +45,7 @@ After the closing </diagnosis> you may propose zero or more actions, each as
 <action verb="VERB" run="KEY">body</action>
 where KEY is the run's key (for example CYC-12). The loop checks each one and carries it out; one that fails the check is refused and recorded. An <action> written inside the diagnosis or in a code fence is not an action. The five verbs, and no others:
 - cancel_turn (no body): cancel the turn a run is running now, for a turn that hangs or goes the wrong way. The run then waits for a person.
-- restart_run (no body): cancel the running turn and tell Dev to do it again from what is on disk. Use it when a turn is stuck or lost its way and doing it again would help.
+- restart_run (no body): cancel the running Dev turn and queue a note telling Dev, when the run is resumed, to redo the turn from what is on disk. The run waits for a person to resume it, like cancel_turn. Use it when a Dev turn is stuck or lost its way.
 - note_dev (body: the note): a note for the run's Dev session, put at the front of its next turn. For a fact or a pointer Dev lacks.
 - edit_criteria (body: the whole new list of acceptance criteria, numbered, each with 「验证：\`command\`」, no heading lines): only for a run that is Blocked. The new list must pass the same preflight as a work item; the old text is kept in a comment and the edit can be undone.
 - resolve_conflict (body: what you found about the conflict): hand the merge conflict back to the run's Dev session with your note; checks, QA, CI and review follow as usual.

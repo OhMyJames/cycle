@@ -24,7 +24,7 @@ import {
   updateGraphNode,
 } from "../../graph.ts";
 import { checkPlannerReply, PLANNER_MAX_TURNS, routeSmallItem } from "../../graph-plan.ts";
-import { markDelivered, notesPrompt, pendingNotes } from "../../operator/notes.ts";
+import { markDelivered, NOTE_EVENTS, notesPrompt, pendingNotes } from "../../operator/notes.ts";
 import { WHOLE_VERIFY_MARKER } from "../../prompts/dev.ts";
 import {
   bodyChangedNotice,
@@ -289,11 +289,9 @@ export async function nodeDev(
   const gitLog = await h.d.workspace.log(where(h, worktree), config.baseRef);
   const fullDocs =
     run.dev.fullFlowDocs.length > 0 ? await docTexts(h, run, issue, ["Spec", "Design"]) : undefined;
-  const notes = pendingNotes(await store.events(), run.key);
+  const notes = pendingNotes(await store.eventsOfKinds(NOTE_EVENTS, run.key), run.key);
   const notice =
     (run.dev.bodyChanged === true ? bodyChangedNotice(issue, book.items) : "") + notesPrompt(notes);
-  // Taken when the prompt is built: from here on a note can no longer be withdrawn.
-  await markDelivered(store, run.key, notes);
   const prompt =
     notice +
     (node.lastError !== null
@@ -352,6 +350,7 @@ export async function nodeDev(
     stop: result.stopReason,
   });
   h.mustHaveEnded(`Dev (${node.id})`, result);
+  await markDelivered(store, run.key, notes);
 
   const progressText = parseProgress(result.text) ?? "(the turn ended with no progress block)";
   await store.appendProgress(run.key, run.round, `[${node.id}] ${progressText}`);

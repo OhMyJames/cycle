@@ -437,6 +437,8 @@ export interface LoopStore {
   readProgress(key: string): Promise<string>;
   event(run: string, kind: string, data?: Record<string, string | number | boolean>): Promise<void>;
   events(): Promise<LoopEvent[]>;
+  /** The events of these kinds, optionally of one run, oldest first. */
+  eventsOfKinds(kinds: string[], run?: string): Promise<LoopEvent[]>;
   /**
    * One SQLite transaction: a run and the intents it calls for are written together or not at all (CYC-480). Only
    * `loop.db` has it; the file store throws, and is used only where nothing is written.
@@ -679,6 +681,12 @@ export class RunStore implements LoopStore {
     await mkdir(this.#dir, { recursive: true, mode: 0o700 });
     const line: LoopEvent = { ts: this.#now().toISOString(), run, kind, ...data };
     await appendFile(join(this.#dir, "events.jsonl"), `${JSON.stringify(line)}\n`, { mode: 0o600 });
+  }
+
+  async eventsOfKinds(kinds: string[], run?: string): Promise<LoopEvent[]> {
+    return (await this.events()).filter(
+      (e) => kinds.includes(e.kind) && (run === undefined || e.run === run),
+    );
   }
 
   async events(): Promise<LoopEvent[]> {

@@ -473,6 +473,22 @@ export class StoreOps {
       .run(this.now().toISOString(), run, kind, JSON.stringify(data));
   }
 
+  /** The events of these kinds, optionally of one run, oldest first. */
+  eventsOfKinds(kinds: string[], run?: string): LoopEvent[] {
+    const marks = kinds.map(() => "?").join(",");
+    const rows = this.db
+      .query(
+        `SELECT ts, run, kind, data FROM events WHERE kind IN (${marks})${run === undefined ? "" : " AND run = ?"} ORDER BY id`,
+      )
+      .all(...kinds, ...(run === undefined ? [] : [run])) as {
+      ts: string;
+      run: string;
+      kind: string;
+      data: string;
+    }[];
+    return rows.map((r) => ({ ts: r.ts, run: r.run, kind: r.kind, ...JSON.parse(r.data) }));
+  }
+
   events(): LoopEvent[] {
     const rows = this.db.query("SELECT ts, run, kind, data FROM events ORDER BY id").all() as {
       ts: string;
@@ -1109,6 +1125,9 @@ export class SqliteStore implements LoopStore {
   }
   async events() {
     return this.#ops.events();
+  }
+  async eventsOfKinds(kinds: string[], run?: string) {
+    return this.#ops.eventsOfKinds(kinds, run);
   }
 
   intent(runKey: string, kind: string, payload: unknown, dedupe: string) {

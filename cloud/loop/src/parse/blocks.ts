@@ -173,9 +173,9 @@ export const parseOperatorActions = (text: string): RawOperatorAction[] => {
   const rest = text
     .slice(end + "</diagnosis>".length)
     .replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^\1[`~]*[ \t]*$|(?![\s\S]))/gm, "");
-  return Array.from(rest.matchAll(/<action(\s[^>]*)?>([\s\S]*?)<\/action>/g), (m) => ({
+  return Array.from(rest.matchAll(/<action\b([^>]*?)(?:\/>|>([\s\S]*?)<\/action>)/g), (m) => ({
     verb: attribute(m[1] ?? "", "verb"),
     run: attribute(m[1] ?? "", "run"),
-    body: (m[2] as string).trim(),
+    body: (m[2] ?? "").trim(),
   }));
 };

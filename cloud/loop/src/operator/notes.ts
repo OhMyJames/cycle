@@ -2,6 +2,13 @@
 // at the front of the session's next turn, then `operator_note_delivered`. Events are only ever appended, so the
 // engine's own saves of the run record cannot lose a note.
 
+/** The events `pendingNotes` reads: a Dev turn asks the store for these only, not the whole log. */
+export const NOTE_EVENTS = [
+  "operator_note_queued",
+  "operator_note_delivered",
+  "operator_note_revoked",
+];
+
 /** The notes queued for `run` that no turn has taken yet and nobody has taken back: `id` is the action row's. */
 export const pendingNotes = (
   events: { run: string; kind: string }[],

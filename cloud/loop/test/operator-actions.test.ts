@@ -71,6 +71,17 @@ describe("parsing", () => {
     ]);
   });
 
+  test("a self-closing action is complete: the action after it is not swallowed as its body", () => {
+    const got = parseOperatorActions(
+      '<diagnosis>d</diagnosis><action verb="cancel_turn" run="CYC-1"/>\n<action verb="note_dev" run="CYC-2">hi</action><action verb="restart_run" run="CYC-3" />',
+    );
+    expect(got).toEqual([
+      { verb: "cancel_turn", run: "CYC-1", body: "" },
+      { verb: "note_dev", run: "CYC-2", body: "hi" },
+      { verb: "restart_run", run: "CYC-3", body: "" },
+    ]);
+  });
+
   test("an action with no verb is read with an undefined verb", () => {
     expect(
       parseOperatorActions('<diagnosis>d</diagnosis><action type="retry">CYC-1</action>')[0]?.verb,
@@ -237,6 +248,44 @@ describe("execution", () => {
     const notes = pendingNotes(await store.events(), "CYC-1");
     expect(notes).toHaveLength(1);
     expect(notes[0]?.text).toContain("restart");
+  });
+
+  test("restart_run queues the Dev note only when the cancelled turn was Dev's", async () => {
+    const { store, d } = setup();
+    await store.save(run("CYC-1", { phase: "qa" }));
+    expect((await executeOperatorAction(d, act("restart_run"), "stuck")).ok).toBe(true);
+    expect(pendingNotes(await store.events(), "CYC-1")).toHaveLength(0);
+  });
+
+  test("edit_criteria is refused for a run judged by documents", async () => {
+    const { store, tracker, d } = setup();
+    await store.save(
+      run("CYC-1", {
+        phase: "blocked",
+        dev: DevStateSchema.parse({ fullFlowDocs: [{ id: 1, title: "Spec", version: 1 }] }),
+      }),
+    );
+    const before = tracker.description;
+    expect(await executeOperatorAction(d, act("edit_criteria", NEW), "r")).toEqual({
+      ok: false,
+      why: "full_flow_docs",
+    });
+    expect(tracker.description).toBe(before);
+  });
+
+  test("edit_criteria puts the description back when the run was resumed while it was written", async () => {
+    const { store, tracker, d } = setup();
+    await store.save(run("CYC-1", { phase: "blocked" }));
+    const before = tracker.description;
+    const write = tracker.setDescription.bind(tracker);
+    tracker.setDescription = async (i, text) => {
+      await write(i, text);
+      if (text !== before) await store.save(run("CYC-1", { phase: "dev" }));
+    };
+    await expect(executeOperatorAction(d, act("edit_criteria", NEW), "r")).rejects.toThrow(
+      "no longer blocked",
+    );
+    expect(tracker.description).toBe(before);
   });
 
   test("a turn that is not running makes the cancel fail, with no operator row", async () => {

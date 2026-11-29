@@ -2,6 +2,7 @@
 // (`actorKind: "operator"`) and an event. cancel/restart go through `loop/run/cancel`, whose cancelled turn is sent
 // again by the engine's interrupt retry; a note for Dev is queued and goes with its next turn; `edit_criteria` writes
 // the original text into a comment (an intent, so the reconciler posts it once) and keeps it in the row's `undo`.
+// `undoOperatorAction` has no `loop/*` method yet: the Console page that offers undo (CYC-554) adds it.
 
 import { LOOP_RUN_CANCEL } from "@cycle/protocol/loop";
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
@@ -11,7 +12,7 @@ import { writeIntent } from "../engine/reconcile.ts";
 import { criterionSpecs } from "../parse/blocks.ts";
 import { ALLOWED_COMMANDS } from "../preflight.ts";
 import type { OperatorAction } from "./actions.ts";
-import { pendingNotes } from "./notes.ts";
+import { NOTE_EVENTS, pendingNotes } from "./notes.ts";
 
 export const OPERATOR_ACTOR = "operator";
 
@@ -58,9 +59,9 @@ export const executeOperatorAction = async (
       // `loop/run/cancel` wrote its own `run_cancel` row; this one says why and for which verb.
       if (!result.cancelled) return fail("no_active_turn");
       const actionId = store.action(run.key, `operator_${action.verb}`, { ...who, reason });
-      // A restart is a cancel that also asks for the turn to be done again: Dev's next turn, whoever puts the run back,
-      // begins by saying the last one was cut off and that the worktree is as it was left.
-      if (action.verb === "restart_run" && run.kind === "dev" && run.devSessionId !== null)
+      // A restart is a cancel plus a note: the cancelled turn leaves the run blocked, and when a person resumes it, Dev's
+      // next turn begins by saying the last one was cut off. Only a Dev turn gets it (the phase says whose turn ran).
+      if (action.verb === "restart_run" && run.kind === "dev" && run.phase === "dev")
         await store.event(run.key, "operator_note_queued", { id: actionId, text: RESTART_NOTE });
       await store.event(run.key, `operator_${action.verb}`, { actionId, reason });
       return { ok: true, actionId, undoable: false, detail: `${action.verb} ${run.key}` };
@@ -90,6 +91,8 @@ export const executeOperatorAction = async (
       if (run.kind !== "dev") return fail("not_a_dev_run");
       // A worker steps any other run and would save over the edit.
       if (run.phase !== "blocked") return fail("not_blocked");
+      // Verification there is judged by the documents, not the criteria book: editing the book would change nothing.
+      if (run.dev.fullFlowDocs.length > 0) return fail("full_flow_docs");
       const tracker = d.project.tracker;
       if (tracker.setDescription === undefined) return fail("tracker_cannot_edit");
       const issue = await tracker.get(run.issueNumber);
@@ -148,20 +151,20 @@ const applyCriteria = (
 ): number =>
   store.transaction((tx) => {
     const run = tx.load(key);
-    if (run !== undefined && run.kind === "dev") {
-      // New criteria start from pending: a run past the checks goes back to them, and Dev is told once.
-      const past = ["qa", "delivering", "ci", "review"].includes(run.phase);
-      const from = run.resumeFrom;
-      tx.save({
-        ...run,
-        phase: past ? "verify" : run.phase,
-        resumeFrom:
-          from === null || from === "claimed" || from === "dev" || from === "verify"
-            ? from
-            : "verify",
-        dev: { ...run.dev, bodyHash: hashOf(o.hashOf), bodyChanged: true },
-      });
-    }
+    // Checked again here: a person may have resumed the run while the description was being written, and a worker
+    // stepping it would save over this. Throwing makes `writeCriteria` put the description back.
+    if (run === undefined || run.kind !== "dev" || run.phase !== "blocked")
+      throw new Error("run is no longer blocked");
+    // New criteria start from pending: a run that was to resume past the checks resumes at them, and Dev is told once.
+    const from = run.resumeFrom;
+    tx.save({
+      ...run,
+      resumeFrom:
+        from === null || from === "claimed" || from === "dev" || from === "verify"
+          ? from
+          : "verify",
+      dev: { ...run.dev, bodyHash: hashOf(o.hashOf), bodyChanged: true },
+    });
     tx.saveCriteria(key, CriteriaBook.fromSpecs(specs));
     const id = tx.action(key, o.kind, o.data);
     writeIntent(tx, {
@@ -189,7 +192,7 @@ export const undoOperatorAction = async (d: ExecDeps, actionId: number): Promise
     return fail("already_undone");
   const data = row.data as Record<string, unknown>;
   if (row.kind === "operator_note_dev") {
-    const pending = pendingNotes(await store.events(), row.runKey);
+    const pending = pendingNotes(await store.eventsOfKinds(NOTE_EVENTS, row.runKey), row.runKey);
     if (!pending.some((n) => n.id === actionId)) return fail("already_delivered");
     const id = store.action(row.runKey, "operator_undo", { ...who, of: actionId });
     await store.event(row.runKey, "operator_note_revoked", { id: actionId });
