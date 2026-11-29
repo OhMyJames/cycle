@@ -292,3 +292,13 @@ test("a design item's conclusion may be absent, empty or one bracketed note", ()
     expect(preflight(issue({ description, typeId: DESIGN }), design).ok).toBe(true);
   }
 });
+
+test("a failed preflight carries structured codes beside the English reasons", () => {
+  expect(preflight(issue({ description: " " }), cfg)).toEqual({
+    ok: false,
+    reasons: ["The work item has no description."],
+    codes: ["missing_description"],
+  });
+  const none = preflight(issue({ description: "just words" }), cfg);
+  expect(!none.ok && none.codes).toEqual(["missing_sections", "missing_criteria"]);
+});
