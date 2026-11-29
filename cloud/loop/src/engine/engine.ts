@@ -5,9 +5,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type Tuning, tuningToConfig } from "../config-file.ts";
 import { CriteriaBook } from "../criteria.ts";
-import type { PlanFlow } from "../flows/plan.ts";
 import type { PrFlow } from "../flows/pr/index.ts";
 import { isNetworkError } from "../network.ts";
+import type { PlanFlow } from "../operator/plan/index.ts";
 import type { At } from "../ports/forge.ts";
 import { applyPatch, type RunRecord } from "../store.ts";
 import type { Config, ExecResult, Issue, LoopPhase, SessionRole, TurnResult } from "../types.ts";

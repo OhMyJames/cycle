@@ -526,7 +526,6 @@ test("flows write the tracker through intents: no direct comment or move, but th
   const files = (await readdir(root, { recursive: true })).filter((f) => f.endsWith(".ts"));
   const direct: string[] = [];
   for (const f of files) {
-    if (f === "plan.ts") continue;
     const text = await readFile(join(root, f), "utf8");
     if (/tracker\s*\.\s*(comment|move)\s*\(/.test(text)) direct.push(f);
   }

@@ -15,13 +15,13 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import type { StepResult } from "../engine/flow.ts";
-import { Blocked, type FlowHost, type Intake, type OwnRun, tail } from "../engine/flow.ts";
-import { GIT_SAFE, gitCleanEnv } from "../env.ts";
-import { withRepoLock } from "../git-lock.ts";
-import { isNetworkError } from "../network.ts";
-import { RANK } from "../parse/blocks.ts";
-import { planningTracker } from "../plan-mcp.ts";
+import type { StepResult } from "../../engine/flow.ts";
+import { Blocked, type FlowHost, type Intake, type OwnRun, tail } from "../../engine/flow.ts";
+import { GIT_SAFE, gitCleanEnv } from "../../env.ts";
+import { withRepoLock } from "../../git-lock.ts";
+import { isNetworkError } from "../../network.ts";
+import { RANK } from "../../parse/blocks.ts";
+import { planningTracker } from "../../plan-mcp.ts";
 import {
   type BacklogSnapshot,
   backlogChanged,
@@ -42,7 +42,7 @@ import {
   shouldPlan,
   takeSnapshot,
   workflowRules,
-} from "../planning.ts";
+} from "../../planning.ts";
 import {
   type BoardView,
   type CandidateSummary,
@@ -56,9 +56,9 @@ import {
   triageBrief,
   triageFixBrief,
   type Verdict,
-} from "../prompts/index.ts";
-import { findSecrets } from "../secrets.ts";
-import { type PlanRound, planRoundId, type Shaped, type ShapeItem } from "../store.ts";
+} from "../../prompts/index.ts";
+import { findSecrets } from "../../secrets.ts";
+import { type PlanRound, planRoundId, type Shaped, type ShapeItem } from "../../store.ts";
 import {
   type BacklogRow,
   DEFAULT_CHECK_MINUTES,
@@ -71,7 +71,7 @@ import {
   SessionLost,
   type SessionRole,
   type TurnResult,
-} from "../types.ts";
+} from "../../types.ts";
 
 /** The fixed first line of the comment that explains a shaped work item; the Loop page finds the reason by it. */
 export const NOTES_HEADING = "Loop 规划";

@@ -8,7 +8,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
-import { NOTES_HEADING, ORIGINAL_HEADING } from "../src/flows/plan.ts";
+import { NOTES_HEADING, ORIGINAL_HEADING } from "../src/operator/plan/index.ts";
 import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
 import { computeStats } from "../src/stats.ts";
 import type { Exec, Issue, PlanningConfig } from "../src/types.ts";

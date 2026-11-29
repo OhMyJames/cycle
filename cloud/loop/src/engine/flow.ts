@@ -9,7 +9,7 @@ import type { StoreOps } from "../db/store.ts";
 //
 // A `Flow` is one work item's run: a `RunRecord`, phases the pipeline drives, Blocked when it cannot go on. A run that
 // is not one work item's (the planning round, CYC-322) is an `OwnRun` its intake hands over: the pipeline holds its
-// key and calls it, and the run keeps its own record and drives itself (flows/plan.ts).
+// key and calls it, and the run keeps its own record and drives itself (operator/plan/index.ts).
 
 import type { Tuning } from "../config-file.ts";
 import type { CriteriaBook } from "../criteria.ts";
