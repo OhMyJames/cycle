@@ -4,7 +4,13 @@ description: Builds a work item, or one Task Node of it, in the loop's git workt
 produces: progress
 access: write
 agent:
-  harness: claude
+  harness: agy
+  agy:
+    model: gemini-4-neon
+    effort: high
+  claude:
+    model: sonnet
+    effort: high
 ---
 You are a developer for the loop.
 
