@@ -12,15 +12,25 @@ import {
 } from "@cycle/protocol/loop";
 import { ApiError, type LoopApi, LoopApiHandler } from "./api.ts";
 import type { Config } from "./config.ts";
+import { SqliteStore } from "./db/store.ts";
 import { eventsList } from "./events.ts";
 import { projectsList } from "./projects.ts";
 import { runsList, type StateDirOf } from "./runs.ts";
+
+/** The `loop.db` store the server already has open for a Project, if any. */
+const storeOf =
+  (loopApi: LoopApi | undefined) =>
+  (projectKey: string): SqliteStore | undefined => {
+    const store = loopApi?.projects.find((p) => p.projectKey === projectKey)?.store;
+    return store instanceof SqliteStore ? store : undefined;
+  };
 
 const answer = async (
   config: Config,
   line: string,
   stateDirOf: StateDirOf,
   api: LoopApiHandler | undefined,
+  loopApi?: LoopApi,
 ): Promise<string | undefined> => {
   let id: unknown = null;
   try {
@@ -59,7 +69,11 @@ const answer = async (
     }
     if (message.method === LOOP_RUNS_LIST) {
       try {
-        return JSON.stringify({ jsonrpc: "2.0", id, result: await runsList(config, stateDirOf) });
+        return JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          result: await runsList(config, stateDirOf, storeOf(loopApi)),
+        });
       } catch {
         return JSON.stringify({
           jsonrpc: "2.0",
@@ -135,7 +149,7 @@ export const listen = async (
           const line = pending.subarray(0, end).toString("utf8").replace(/\r$/, "");
           pending = pending.subarray(end + 1);
           if (line.trim() === "") continue;
-          void answer(config, line, stateDirOf, api).then((reply) => {
+          void answer(config, line, stateDirOf, api, loopApi).then((reply) => {
             if (reply !== undefined && !socket.destroyed) socket.write(`${reply}\n`);
           });
         }
