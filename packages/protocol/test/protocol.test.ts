@@ -22,8 +22,10 @@ import {
   LoopGraphActionSchema,
   LoopGraphActParamsSchema,
   LoopGraphActResultSchema,
+  LoopGraphNodeSchema,
   LoopRunDetailSchema,
   LoopTicketDetailSchema,
+  LoopTimelineStepSchema,
 } from "../src/loop.ts";
 
 test("Cycle's error codes do not collide with ACP's or each other", () => {
@@ -444,4 +446,71 @@ test("capabilities carry selfUpdateDrain, and an old daemon's omit it", () => {
   const shape = CapabilitiesSchema.shape;
   expect(shape.selfUpdateDrain.parse(true)).toBe(true);
   expect(shape.selfUpdateDrain.parse(undefined)).toBeUndefined();
+});
+
+const oldNode = {
+  id: "n1",
+  position: 0,
+  origin: "planned",
+  title: "t",
+  goal: "g",
+  dependsOn: [],
+  filesHint: [],
+  verify: [],
+  status: "passed",
+  sessionId: null,
+  commitSha: null,
+  rounds: 1,
+  lastError: null,
+  summary: null,
+  startedAt: null,
+  finishedAt: null,
+};
+
+test("a graph node parses with and without inputs, artifacts and verdictRef", () => {
+  expect(LoopGraphNodeSchema.safeParse(oldNode).success).toBe(true);
+  const node = LoopGraphNodeSchema.parse({
+    ...oldNode,
+    role: "qa",
+    verdict: "pass",
+    verdictRef: "abc1234def",
+    inputs: [{ fromNodeId: "n0", kind: "commit", label: "abc1234" }],
+    artifacts: [
+      { kind: "report", label: "QA 报告" },
+      { kind: "commit", label: "abc1234", ref: "abc1234def" },
+    ],
+  });
+  expect(node.verdictRef).toBe("abc1234def");
+  expect(LoopGraphNodeSchema.parse({ ...oldNode, verdictRef: null }).verdictRef).toBeNull();
+  expect(
+    LoopGraphNodeSchema.safeParse({ ...oldNode, artifacts: [{ kind: "log", label: "x" }] }).success,
+  ).toBe(false);
+  expect(
+    LoopGraphNodeSchema.safeParse({ ...oldNode, inputs: [{ kind: "commit", label: "x" }] }).success,
+  ).toBe(false);
+  expect(LoopGraphNodeSchema.safeParse({ ...oldNode, verdictRef: "" }).success).toBe(false);
+});
+
+test("a timeline step parses with and without the graph node fields", () => {
+  const step = {
+    id: "n1",
+    label: "t",
+    role: "dev",
+    status: "passed",
+    sessionId: null,
+    startedAt: null,
+    finishedAt: null,
+    summary: null,
+    error: null,
+  };
+  expect(LoopTimelineStepSchema.parse(step).dependsOn).toEqual([]);
+  const full = LoopTimelineStepSchema.parse({
+    ...step,
+    nodeRole: "design",
+    verdict: "fail",
+    verdictRef: "abc1234",
+    artifacts: [{ kind: "document", label: "设计", ref: "https://example.com/d" }],
+  });
+  expect(full.nodeRole).toBe("design");
+  expect(LoopTimelineStepSchema.safeParse({ ...step, nodeRole: "review" }).success).toBe(false);
 });
