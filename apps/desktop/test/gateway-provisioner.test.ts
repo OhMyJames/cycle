@@ -334,7 +334,8 @@ test("signing out clears every daemon and revokes what was minted; no token is r
   expect(await t.locations[0]?.client.gatewayStatus()).toEqual({ configured: false });
   const cleared = t.tracked
     .filter(([name]) => name === "gateway_credential_cleared")
-    .map(([, p]) => p);
+    .map(([, p]) => p as { location: string; [k: string]: unknown });
+  cleared.sort((a, b) => a.location.localeCompare(b.location));
   expect(cleared).toEqual([
     { location: "local", reason: "sign_out", daemon_cleared: true, server_revoked: true },
     { location: "remote", reason: "sign_out", daemon_cleared: true, server_revoked: true },
