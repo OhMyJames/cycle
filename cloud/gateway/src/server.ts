@@ -2,6 +2,7 @@ import { createAdminMcp } from "./admin-mcp.ts";
 import { createAuthenticator } from "./auth.ts";
 import type { GatewayConfig } from "./config.ts";
 import type { SigningKey } from "./keys.ts";
+import { createModelsProxy, type RequestTimeoutControl } from "./models/proxy.ts";
 import { type BrokerFetch, createOidcBroker } from "./oidc-broker.ts";
 import type { GatewayStore } from "./store/types.ts";
 import { createTokensApi } from "./tokens.ts";
@@ -24,6 +25,31 @@ const notFound = () =>
     headers: { "content-type": "application/json" },
   });
 
+/**
+ * Stops listening for new requests and waits up to `graceMs` for in-flight requests to drain,
+ * then forcefully closes remaining connections (such as long-lived SSE streams) so shutdown
+ * finishes cleanly before the container stop grace period expires.
+ */
+export async function stopServerGracefully(
+  server: { stop(closeActiveConnections?: boolean): Promise<void> | void },
+  graceMs = 5_000,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const graceful = Promise.resolve(server.stop(false));
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve();
+    }, graceMs);
+  });
+  await Promise.race([graceful, deadline]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (timedOut) {
+    await server.stop(true);
+  }
+}
+
 /** Returns the fetch handler: strips basePath, routes, sanitises errors. */
 export function createGatewayHandler(deps: {
   config: GatewayConfig;
@@ -31,7 +57,7 @@ export function createGatewayHandler(deps: {
   key: SigningKey;
   fetch?: BrokerFetch;
   now?: () => number;
-}): (request: Request) => Promise<Response> {
+}): (request: Request, server?: RequestTimeoutControl) => Promise<Response> {
   const { config, store, key } = deps;
   const auth = createAuthenticator({
     store,
@@ -41,10 +67,16 @@ export function createGatewayHandler(deps: {
   });
   const broker = createOidcBroker(deps);
   const tokens = createTokensApi({ store, auth });
+  const models = createModelsProxy({
+    auth,
+    ...(config.bifrost ? { bifrost: config.bifrost } : {}),
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+    ...(deps.now ? { now: deps.now } : {}),
+  });
   const mcp = createAdminMcp({ store, auth });
   const { basePath } = config;
 
-  return async (request) => {
+  return async (request, server) => {
     try {
       const { pathname } = new URL(request.url);
       if (basePath !== "" && pathname !== basePath && !pathname.startsWith(`${basePath}/`))
@@ -62,6 +94,7 @@ export function createGatewayHandler(deps: {
       const res =
         (await broker.handle(request, path)) ??
         (await tokens.handle(request, path)) ??
+        (await models.handle(request, path, server)) ??
         (await mcp.handle(request, path)) ??
         notFound();
       return withHeaders(res);

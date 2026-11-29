@@ -2,24 +2,25 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/config.ts";
 import { generateSigningKey } from "../src/keys.ts";
 import { sha256Hex } from "../src/oidc-broker.ts";
-import { createGatewayHandler } from "../src/server.ts";
+import { createGatewayHandler, stopServerGracefully } from "../src/server.ts";
 import { SqliteGatewayStore } from "../src/store/sqlite.ts";
 
 let store: SqliteGatewayStore;
-let handler: (r: Request) => Promise<Response>;
+let handler: ReturnType<typeof createGatewayHandler>;
 const ORIGIN = "https://cycle.test";
 
-const env = (base: string) => ({
+const env = (base: string, extra: Record<string, string> = {}) => ({
   CYCLE_GATEWAY_BASE_URL: base,
   CYCLE_GATEWAY_UPSTREAM_ISSUER: "https://auth.test/application/o/cycle-gateway/",
   CYCLE_GATEWAY_UPSTREAM_CLIENT_ID: "cid",
   CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET: "secret",
+  ...extra,
 });
 
-const make = (base: string) => {
+const make = (base: string, extra: Record<string, string> = {}) => {
   store = new SqliteGatewayStore(":memory:");
   handler = createGatewayHandler({
-    config: loadConfig(env(base), { mkdir: false }),
+    config: loadConfig(env(base, extra), { mkdir: false }),
     store,
     key: generateSigningKey(),
   });
@@ -70,6 +71,306 @@ describe("routing under /gateway", () => {
       }),
     );
     expect(await res.json()).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
+  });
+
+  test("model proxy routes live under /gateway, return 503 when unconfigured, and proxy Bifrost when configured", async () => {
+    const u = store.upsertIdentityUser({
+      provider: "authentik",
+      subject: "s-models",
+      email: "models@x.io",
+      name: "Models User",
+      adminEmails: [],
+    });
+    store.mintGatewayTokenReplacingLabel({
+      userId: u.id,
+      label: "desktop",
+      tokenHash: sha256Hex("cyc_gw_models"),
+      scopes: [],
+    });
+
+    // Without CYCLE_GATEWAY_BIFROST_URL, /v1/models returns 503 with security headers
+    const unconfigured = await handler(
+      new Request(`${ORIGIN}/gateway/v1/models`, {
+        headers: { authorization: "Bearer cyc_gw_models" },
+      }),
+    );
+    expect(unconfigured.status).toBe(503);
+    expect(unconfigured.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await unconfigured.json()).toMatchObject({
+      error: { type: "models_not_configured" },
+    });
+    expect((await handler(new Request(`${ORIGIN}/v1/models`))).status).toBe(404);
+
+    // With CYCLE_GATEWAY_BIFROST_URL, /v1/models and /v1/responses proxy to Bifrost end-to-end
+    const mockBifrost = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const { pathname } = new URL(req.url);
+        if (pathname === "/v1/models") {
+          return Response.json({
+            data: [{ id: "magpie/gpt-6.1-sol", owned_by: "codex", context_length: 500_000 }],
+          });
+        }
+        if (pathname === "/v1/responses") {
+          return new Response('data: {"type":"response.completed"}\n\n', {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      store.close();
+      make(`${ORIGIN}/gateway`, {
+        CYCLE_GATEWAY_BIFROST_URL: `http://127.0.0.1:${mockBifrost.port}`,
+        CYCLE_GATEWAY_BIFROST_API_KEY: "bf-server-test-key",
+      });
+      const u2 = store.upsertIdentityUser({
+        provider: "authentik",
+        subject: "s-models-2",
+        email: "models2@x.io",
+        name: "Models User 2",
+        adminEmails: [],
+      });
+      store.mintGatewayTokenReplacingLabel({
+        userId: u2.id,
+        label: "desktop",
+        tokenHash: sha256Hex("cyc_gw_models2"),
+        scopes: [],
+      });
+
+      const listRes = await handler(
+        new Request(`${ORIGIN}/gateway/v1/models`, {
+          headers: { authorization: "Bearer cyc_gw_models2" },
+        }),
+      );
+      expect(listRes.status).toBe(200);
+      expect(listRes.headers.get("x-content-type-options")).toBe("nosniff");
+      const listJson = (await listRes.json()) as {
+        object: string;
+        data: { id: string; cycle: { vendor: string } }[];
+      };
+      expect(listJson.object).toBe("list");
+      expect(listJson.data[0]?.id).toBe("magpie/gpt-6.1-sol");
+      expect(listJson.data[0]?.cycle.vendor).toBe("openai");
+
+      const sseRes = await handler(
+        new Request(`${ORIGIN}/gateway/v1/responses`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer cyc_gw_models2",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ model: "magpie/gpt-6.1-sol", stream: true, input: [] }),
+        }),
+      );
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toBe("text/event-stream");
+      expect(sseRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await sseRes.text()).toContain("response.completed");
+
+      // Per-request server.timeout: disabled (0) on authenticated inference routes, bounded on /v1/models, untouched on others/unauth
+      const timeoutCalls: { path: string; seconds: number }[] = [];
+      const mockServer = {
+        timeout(req: Request, seconds: number) {
+          timeoutCalls.push({ path: new URL(req.url).pathname, seconds });
+        },
+      };
+      await handler(new Request(`${ORIGIN}/gateway/health`), mockServer);
+      await handler(
+        new Request(`${ORIGIN}/gateway/v1/responses`, { method: "POST", body: "{}" }),
+        mockServer,
+      );
+      expect(timeoutCalls).toEqual([]);
+
+      await handler(
+        new Request(`${ORIGIN}/gateway/v1/models`, {
+          headers: { authorization: "Bearer cyc_gw_models2" },
+        }),
+        mockServer,
+      );
+      await handler(
+        new Request(`${ORIGIN}/gateway/v1/responses`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer cyc_gw_models2",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ model: "magpie/gpt-6.1-sol", stream: false, input: [] }),
+        }),
+        mockServer,
+      );
+      await handler(
+        new Request(`${ORIGIN}/gateway/v1/chat/completions`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer cyc_gw_models2",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, messages: [] }),
+        }),
+        mockServer,
+      );
+      expect(timeoutCalls).toEqual([
+        { path: "/gateway/v1/models", seconds: 20 },
+        { path: "/gateway/v1/responses", seconds: 0 },
+        { path: "/gateway/v1/chat/completions", seconds: 0 },
+      ]);
+    } finally {
+      mockBifrost.stop(true);
+    }
+  });
+
+  test("real Bun.serve disables per-request idle timeout for streaming inference and propagates client abort", async () => {
+    let resolveUpstreamAborted!: () => void;
+    const upstreamAborted = new Promise<boolean>((resolve) => {
+      resolveUpstreamAborted = () => resolve(true);
+    });
+
+    const mockBifrost = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 30,
+      async fetch(req) {
+        const body = (await req.json()) as { mode?: string };
+        const encoder = new TextEncoder();
+        if (body.mode === "slow") {
+          // Pause longer than the gateway's 1s idleTimeout before sending the first byte.
+          await Bun.sleep(1_300);
+          return new Response('data: {"delta":"after-pause"}\n\n', {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        req.signal.addEventListener("abort", () => resolveUpstreamAborted());
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"delta":"start"}\n\n'));
+          },
+          cancel() {
+            resolveUpstreamAborted();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+
+    let gatewayServer: ReturnType<typeof Bun.serve> | null = null;
+    try {
+      store.close();
+      store = new SqliteGatewayStore(":memory:");
+      const u = store.upsertIdentityUser({
+        provider: "authentik",
+        subject: "s-bun-serve",
+        email: "bun@x.io",
+        name: "Bun Serve User",
+        adminEmails: [],
+      });
+      store.mintGatewayTokenReplacingLabel({
+        userId: u.id,
+        label: "desktop",
+        tokenHash: sha256Hex("cyc_gw_bun_serve"),
+        scopes: [],
+      });
+
+      const gwHandler = createGatewayHandler({
+        config: loadConfig(
+          env("http://127.0.0.1/gateway", {
+            CYCLE_GATEWAY_BIFROST_URL: `http://127.0.0.1:${mockBifrost.port}`,
+            CYCLE_GATEWAY_BIFROST_API_KEY: "bf-real-serve-key",
+          }),
+          { mkdir: false },
+        ),
+        store,
+        key: generateSigningKey(),
+      });
+
+      // Short 1s default idleTimeout proves server.timeout(req, 0) actually keeps inference open.
+      gatewayServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        idleTimeout: 1,
+        fetch(req, srv) {
+          return gwHandler(req, srv);
+        },
+      });
+      const gwBase = `http://127.0.0.1:${gatewayServer.port}/gateway`;
+
+      // 1. Slow first byte (> 1s idleTimeout) succeeds via server.timeout(req, 0)
+      const slowRes = await fetch(`${gwBase}/v1/responses`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer cyc_gw_bun_serve",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "magpie/gpt-6.1-sol", stream: true, mode: "slow" }),
+      });
+      expect(slowRes.status).toBe(200);
+      expect(await slowRes.text()).toContain("after-pause");
+
+      // 2. Client disconnect aborts/cancels the upstream Bifrost stream
+      const ac = new AbortController();
+      const abortRes = await fetch(`${gwBase}/v1/responses`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer cyc_gw_bun_serve",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "magpie/gpt-6.1-sol", stream: true, mode: "hang" }),
+        signal: ac.signal,
+      });
+      expect(abortRes.status).toBe(200);
+      const reader = abortRes.body?.getReader();
+      expect(reader).toBeDefined();
+      const first = await reader?.read();
+      expect(first?.done).toBe(false);
+      ac.abort();
+      await reader?.cancel().catch(() => {});
+
+      const sawAbort = await Promise.race([upstreamAborted, Bun.sleep(2_000).then(() => false)]);
+      expect(sawAbort).toBe(true);
+    } finally {
+      gatewayServer?.stop(true);
+      mockBifrost.stop(true);
+    }
+  });
+
+  test("stopServerGracefully forces shutdown after deadline when an SSE stream remains open", async () => {
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, server) {
+        server.timeout(req, 0);
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("data: open\n\n"));
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${srv.port}/stream`);
+      expect(res.status).toBe(200);
+      const reader = res.body?.getReader();
+      const first = await reader?.read();
+      expect(first?.done).toBe(false);
+
+      const started = Date.now();
+      await stopServerGracefully(srv, 100);
+      expect(Date.now() - started).toBeLessThan(1_500);
+      await reader?.cancel().catch(() => {});
+    } finally {
+      await srv.stop(true);
+    }
   });
 });
 

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createAuthenticator } from "../src/auth.ts";
+import { type Authenticator, createAuthenticator } from "../src/auth.ts";
+import { loadConfig } from "../src/config.ts";
 import { generateSigningKey, signJwt } from "../src/keys.ts";
 import { ACCESS_TOKEN_AUDIENCE, sha256Hex } from "../src/oidc-broker.ts";
 import { SqliteGatewayStore } from "../src/store/sqlite.ts";
@@ -8,15 +9,14 @@ import { createTokensApi } from "../src/tokens.ts";
 const BASE = "https://cycle.test/gateway";
 let store: SqliteGatewayStore;
 let key = generateSigningKey();
+let auth: Authenticator;
 let api: ReturnType<typeof createTokensApi>;
 
 beforeEach(() => {
   key = generateSigningKey();
   store = new SqliteGatewayStore(":memory:");
-  api = createTokensApi({
-    store,
-    auth: createAuthenticator({ store, key, baseUrl: BASE }),
-  });
+  auth = createAuthenticator({ store, key, baseUrl: BASE });
+  api = createTokensApi({ store, auth });
 });
 afterEach(() => store.close());
 
@@ -207,5 +207,261 @@ describe("tokens", () => {
     expect(await api.handle(new Request("https://cycle.test/x"), "/x")).toBeNull();
     expect((await call("POST", "/v1/me", jwt)).status).toBe(405);
     expect((await call("PUT", "/v1/tokens", jwt)).status).toBe(405);
+  });
+});
+
+describe("authenticateDetailed", () => {
+  const req = (authorization?: string) =>
+    new Request("https://cycle.test/gateway/v1/models", {
+      headers: authorization === undefined ? {} : { authorization },
+    });
+
+  test("returns missing for absent or malformed Authorization header", () => {
+    for (const header of [undefined, "", "Basic abc", "Bearer", "Bearer ", "Bearer a b"]) {
+      expect(auth.authenticateDetailed(req(header))).toEqual({ ok: false, reason: "missing" });
+      expect(auth.authenticate(req(header))).toBeNull();
+    }
+  });
+
+  test("returns invalid for unknown gateway tokens and invalid/expired/wrong-typ JWTs", () => {
+    const u = user("a");
+    const other = generateSigningKey();
+    const forged = signJwt(other, {
+      iss: BASE,
+      sub: u.id,
+      aud: ACCESS_TOKEN_AUDIENCE,
+      typ: "access",
+      exp: Math.floor(Date.now() / 1000) + 99,
+    });
+    const invalidBearers = [
+      "cyc_gw_unknown",
+      "garbage",
+      forged,
+      access(u.id, { exp: 1 }),
+      access(u.id, { typ: "id" }),
+      access(u.id, { aud: "cycle-desktop" }),
+      access("missing-user"),
+    ];
+    for (const bearer of invalidBearers) {
+      expect(auth.authenticateDetailed(req(`Bearer ${bearer}`))).toEqual({
+        ok: false,
+        reason: "invalid",
+      });
+      expect(auth.authenticate(req(`Bearer ${bearer}`))).toBeNull();
+    }
+  });
+
+  test("returns revoked for revoked gateway tokens without touching lastUsedAt", async () => {
+    const u = user("a");
+    const { id, token } = await mint(access(u.id), "laptop");
+    expect(store.revokeGatewayToken(id, u.id)).toBe(true);
+    expect(auth.authenticateDetailed(req(`Bearer ${token}`))).toEqual({
+      ok: false,
+      reason: "revoked",
+    });
+    expect(store.getGatewayToken(id)?.lastUsedAt).toBeNull();
+    expect(auth.authenticate(req(`Bearer ${token}`))).toBeNull();
+  });
+
+  test("returns account_disabled for disabled users with JWT or gateway token", async () => {
+    const u = user("a");
+    const jwt = access(u.id);
+    const { id, token } = await mint(jwt, "laptop");
+    store.setUserStatus(u.id, "disabled");
+
+    // JWT of disabled user
+    expect(auth.authenticateDetailed(req(`Bearer ${jwt}`))).toEqual({
+      ok: false,
+      reason: "account_disabled",
+    });
+    // Gateway token cascade-revoked when user was disabled
+    expect(auth.authenticateDetailed(req(`Bearer ${token}`))).toEqual({
+      ok: false,
+      reason: "account_disabled",
+    });
+    expect(store.getGatewayToken(id)?.lastUsedAt).toBeNull();
+
+    // Unrevoked gateway token belonging to a disabled user
+    const unrevoked = "cyc_gw_unrevoked_disabled_user_token";
+    const minted = store.mintGatewayTokenReplacingLabel({
+      userId: u.id,
+      label: "fresh",
+      tokenHash: sha256Hex(unrevoked),
+      scopes: [],
+    });
+    expect(auth.authenticateDetailed(req(`Bearer ${unrevoked}`))).toEqual({
+      ok: false,
+      reason: "account_disabled",
+    });
+    expect(store.getGatewayToken(minted.token.id)?.lastUsedAt).toBeNull();
+
+    // Re-enabling the user does not resurrect previously cascade-revoked tokens
+    store.setUserStatus(u.id, "active");
+    expect(auth.authenticateDetailed(req(`Bearer ${token}`))).toEqual({
+      ok: false,
+      reason: "revoked",
+    });
+  });
+
+  test("returns ok with AuthContext for valid JWT and gateway tokens", async () => {
+    const u = user("a");
+    const jwt = access(u.id);
+    const jwtRes = auth.authenticateDetailed(req(`Bearer ${jwt}`));
+    expect(jwtRes).toEqual({
+      ok: true,
+      ctx: { user: u, authKind: "session" },
+    });
+
+    const { id, token } = await mint(jwt, "laptop");
+    const tokRes = auth.authenticateDetailed(req(`Bearer ${token}`));
+    expect(tokRes).toEqual({
+      ok: true,
+      ctx: { user: u, authKind: "gateway_token", tokenId: id, scopes: [] },
+    });
+    expect(store.getGatewayToken(id)?.lastUsedAt).not.toBeNull();
+  });
+});
+
+describe("bifrost config", () => {
+  const baseEnv = {
+    CYCLE_GATEWAY_UPSTREAM_ISSUER: "https://auth.example/application/o/cycle/",
+    CYCLE_GATEWAY_UPSTREAM_CLIENT_ID: "cid",
+    CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET: "sec",
+  };
+  const load = (extra: Record<string, string | undefined> = {}) =>
+    loadConfig({ ...baseEnv, ...extra }, { mkdir: false });
+
+  test("unset or empty URL leaves config.bifrost undefined and warns if other BIFROST vars are set without leaking key", () => {
+    const originalWarn = console.warn;
+    const warnings: unknown[][] = [];
+    console.warn = (...args) => warnings.push(args);
+    try {
+      expect(load().bifrost).toBeUndefined();
+      expect(load({ CYCLE_GATEWAY_BIFROST_URL: "" }).bifrost).toBeUndefined();
+      expect(load({ CYCLE_GATEWAY_BIFROST_URL: "   " }).bifrost).toBeUndefined();
+      expect(warnings.length).toBe(0);
+
+      const secret = "sk-bf-ignored-secret-value";
+      expect(
+        load({
+          CYCLE_GATEWAY_BIFROST_API_KEY: secret,
+          CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS: "not-a-number",
+          CYCLE_GATEWAY_BIFROST_TIMEOUT_MS: "0",
+        }).bifrost,
+      ).toBeUndefined();
+      expect(warnings.length).toBe(1);
+      const msg = String(warnings[0]?.[0] ?? "");
+      expect(msg).toContain("CYCLE_GATEWAY_BIFROST_URL");
+      expect(msg).toContain("CYCLE_GATEWAY_BIFROST_API_KEY");
+      expect(msg).toContain("CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS");
+      expect(msg).toContain("CYCLE_GATEWAY_BIFROST_TIMEOUT_MS");
+      expect(msg).not.toContain(secret);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test("parses https and loopback http URLs, strips trailing slashes, and applies defaults", () => {
+    expect(
+      load({ CYCLE_GATEWAY_BIFROST_URL: "https://bifrost.ops.shrimpdot.ai///" }).bifrost,
+    ).toEqual({
+      url: "https://bifrost.ops.shrimpdot.ai",
+      modelsTtlMs: 60000,
+      modelsTimeoutMs: 15000,
+    });
+    expect(load({ CYCLE_GATEWAY_BIFROST_URL: "http://127.0.0.1:8080/" }).bifrost).toEqual({
+      url: "http://127.0.0.1:8080",
+      modelsTtlMs: 60000,
+      modelsTimeoutMs: 15000,
+    });
+    expect(load({ CYCLE_GATEWAY_BIFROST_URL: "http://localhost:8080/" }).bifrost?.url).toBe(
+      "http://localhost:8080",
+    );
+    expect(load({ CYCLE_GATEWAY_BIFROST_URL: "http://[::1]:8080/" }).bifrost?.url).toBe(
+      "http://[::1]:8080",
+    );
+    expect(
+      load({
+        CYCLE_GATEWAY_BIFROST_URL: "https://bifrost.ops.shrimpdot.ai",
+        CYCLE_GATEWAY_BIFROST_API_KEY: "  sk-bf-secret  ",
+        CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS: "0",
+        CYCLE_GATEWAY_BIFROST_TIMEOUT_MS: "120000",
+      }).bifrost,
+    ).toEqual({
+      url: "https://bifrost.ops.shrimpdot.ai",
+      apiKey: "sk-bf-secret",
+      modelsTtlMs: 0,
+      modelsTimeoutMs: 120000,
+    });
+    expect(
+      load({
+        CYCLE_GATEWAY_BIFROST_URL: "https://bifrost.ops.shrimpdot.ai",
+        CYCLE_GATEWAY_BIFROST_API_KEY: "   ",
+        CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS: "  ",
+        CYCLE_GATEWAY_BIFROST_TIMEOUT_MS: "",
+      }).bifrost,
+    ).toEqual({
+      url: "https://bifrost.ops.shrimpdot.ai",
+      modelsTtlMs: 60000,
+      modelsTimeoutMs: 15000,
+    });
+  });
+
+  test("rejects invalid Bifrost URLs including non-loopback http, userinfo, query and fragment", () => {
+    const badUrls = [
+      "not-a-url",
+      "http://bifrost.ops.shrimpdot.ai",
+      "ftp://bifrost.ops.shrimpdot.ai",
+      "https://user:pass@bifrost.ops.shrimpdot.ai",
+      "https://user@bifrost.ops.shrimpdot.ai",
+      "https://bifrost.ops.shrimpdot.ai?foo=1",
+      "https://bifrost.ops.shrimpdot.ai#frag",
+    ];
+    for (const url of badUrls) {
+      expect(() => load({ CYCLE_GATEWAY_BIFROST_URL: url })).toThrow(/CYCLE_GATEWAY_BIFROST_URL/);
+    }
+    // Userinfo restriction is scoped to CYCLE_GATEWAY_BIFROST_URL, not existing OIDC/base URLs.
+    expect(() =>
+      load({ CYCLE_GATEWAY_BASE_URL: "https://user:pass@cycle.example/gateway" }),
+    ).not.toThrow();
+  });
+
+  test("validates TTL and timeout integer boundaries and never leaks API key in errors", () => {
+    expect(
+      load({
+        CYCLE_GATEWAY_BIFROST_URL: "https://bifrost.ops.shrimpdot.ai",
+        CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS: "3600000",
+        CYCLE_GATEWAY_BIFROST_TIMEOUT_MS: "1000",
+      }).bifrost,
+    ).toMatchObject({ modelsTtlMs: 3600000, modelsTimeoutMs: 1000 });
+
+    for (const badTtl of ["-1", "3600001", "1.5", "abc"]) {
+      expect(() =>
+        load({
+          CYCLE_GATEWAY_BIFROST_URL: "https://bifrost.ops.shrimpdot.ai",
+          CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS: badTtl,
+        }),
+      ).toThrow(/CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS/);
+    }
+
+    for (const badTimeout of ["0", "999", "120001", "1500.5", "abc"]) {
+      expect(() =>
+        load({
+          CYCLE_GATEWAY_BIFROST_URL: "https://bifrost.ops.shrimpdot.ai",
+          CYCLE_GATEWAY_BIFROST_TIMEOUT_MS: badTimeout,
+        }),
+      ).toThrow(/CYCLE_GATEWAY_BIFROST_TIMEOUT_MS/);
+    }
+
+    const secret = "sk-bf-never-leak-this-value";
+    try {
+      load({
+        CYCLE_GATEWAY_BIFROST_URL: "http://bifrost.ops.shrimpdot.ai",
+        CYCLE_GATEWAY_BIFROST_API_KEY: secret,
+      });
+      throw new Error("expected load to throw");
+    } catch (err) {
+      expect(String(err)).not.toContain(secret);
+    }
   });
 });
