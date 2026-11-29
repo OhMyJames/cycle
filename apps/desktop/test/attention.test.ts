@@ -113,6 +113,15 @@ test("pressing it brings the window back and asks the page to show that session"
   notify(notice());
   press();
   expect(calls).toEqual(["notify", "show", "focus", "activate"]);
+  expect(emitted).toEqual([
+    { type: "focus-session", locationId: "local", sessionId: "s1", focus: "pending-permission" },
+  ]);
+});
+
+test("pressing a notice that is not a permission request shows only the session", () => {
+  const { notify, press, emitted } = rig();
+  notify(notice({ kind: "finished" }));
+  press();
   expect(emitted).toEqual([{ type: "focus-session", locationId: "local", sessionId: "s1" }]);
 });
 

@@ -117,6 +117,7 @@ export const notifyAttention = (deps: AttentionDeps): AttentionSink => ({
             type: "focus-session",
             locationId: notice.locationId,
             sessionId: notice.session.sessionId,
+            ...(notice.kind === "needs-you" ? { focus: "pending-permission" as const } : {}),
           });
         },
       );
