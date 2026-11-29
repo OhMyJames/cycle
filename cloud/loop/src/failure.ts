@@ -9,7 +9,16 @@ const BEFORE = 8;
 const AFTER = 3;
 const TAIL = 800;
 
-export const summarizeFailure = (output: string, max = 3000): string => {
+// CSI sequences (colors, cursor moves) and OSC sequences (titles, links).
+const ESC = String.fromCharCode(27);
+const BEL = String.fromCharCode(7);
+const ANSI = new RegExp(
+  `${ESC}(?:\\[[0-?]*[ -/]*[@-~]|\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\))`,
+  "g",
+);
+
+export const summarizeFailure = (raw: string, max = 3000): string => {
+  const output = raw.replace(ANSI, "");
   if (output.length <= max) return output;
   const tailBudget = Math.min(TAIL, Math.floor(max / 3));
   const tailStart = output.length - tailBudget;

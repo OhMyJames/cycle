@@ -26,12 +26,20 @@ const twoNodePlan = `# Plan
 type S = Awaited<ReturnType<typeof setupFullFlow>>;
 
 /** `bun run check` is the whole-item gate here (the nodes verify with `bun test`). `failing(n)` judges its n-th run. */
-const build = (s: S, opts: { maxFixRounds?: number; failing: (n: number) => boolean }) => {
+const build = (
+  s: S,
+  opts: {
+    maxFixRounds?: number;
+    failing: (n: number) => boolean;
+    onCheck?: (n: number) => Promise<void>;
+  },
+) => {
   const base = makeExec(s.world);
   const counter = { checks: 0 };
   const exec: Exec = async (argv, o) => {
     if (argv.join(" ") === "bun run check") {
       counter.checks++;
+      await opts.onCheck?.(counter.checks);
       if (opts.failing(counter.checks)) return { code: 1, output: "gate boom", timedOut: false };
     }
     return base(argv, o);
@@ -83,6 +91,31 @@ test("the last node failing the whole-item verify is fixed in its own session: n
   const failed = (await s.store.events()).filter((e) => e.kind === "graph_node_failed");
   expect(failed).toHaveLength(1);
   expect(failed[0]).toMatchObject({ nodeId: "n2", scope: "whole", blocked: false });
+});
+
+test("a fix round clears the stale lastError as soon as the node re-enters verify", async () => {
+  const s = await setupTwoNodes({
+    dev: [done(), done(), done("<progress>done: fixed the gate\nnext: qa</progress>")],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  const seen: {
+    n: number;
+    lastError: string | null | undefined;
+    summary: string | null | undefined;
+  }[] = [];
+  const { pipeline } = build(s, {
+    failing: (n) => n === 1,
+    onCheck: async (n) => {
+      const node = (await s.store.loadGraph("CYC-1"))?.nodes.find((x) => x.id === "n2");
+      seen.push({ n, lastError: node?.lastError, summary: node?.summary });
+    },
+  });
+  expect((await pipeline.step()).status).toBe("delivered");
+  expect(seen[0]?.lastError).toBeNull();
+  const rerun = seen[1];
+  expect(rerun?.lastError).toBeNull();
+  expect(rerun?.summary).toContain("fixed the gate");
 });
 
 test("the last node passing both checks runs the whole-item verify once, then goes to QA", async () => {

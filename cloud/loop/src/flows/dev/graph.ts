@@ -379,7 +379,13 @@ export async function nodeDev(
 
   await h.d.workspace.checkpoint(where(h, worktree), `${run.key} [${node.id}]: ${node.title}`);
   const nowIso = clock.now().toISOString();
-  const updatedGraph = updateGraphNode(graph, node.id, { summary: progressText }, nowIso, node.id);
+  const updatedGraph = updateGraphNode(
+    graph,
+    node.id,
+    { summary: progressText, lastError: null },
+    nowIso,
+    node.id,
+  );
   await save({ phase: "verify", findings: null }, (tx) => {
     tx.saveGraph(updatedGraph);
   });
