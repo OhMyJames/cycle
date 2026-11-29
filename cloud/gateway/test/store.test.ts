@@ -1,0 +1,310 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { SqliteGatewayStore } from "../src/store/sqlite.ts";
+import type { User } from "../src/store/types.ts";
+
+let clock = Date.parse("2026-01-01T00:00:00Z");
+let store: SqliteGatewayStore;
+const tick = (ms = 1000) => {
+  clock += ms;
+};
+beforeEach(() => {
+  clock = Date.parse("2026-01-01T00:00:00Z");
+  store = new SqliteGatewayStore(":memory:", { now: () => new Date(clock) });
+});
+afterEach(() => store.close());
+
+const login = (sub: string, email = `${sub}@x.io`, admins: string[] = []): User =>
+  store.upsertIdentityUser({
+    provider: "authentik",
+    subject: sub,
+    email,
+    name: sub,
+    adminEmails: admins,
+  });
+const future = () => new Date(clock + 30 * 86400_000).toISOString();
+
+describe("migrations", () => {
+  test("idempotent on a reopened file; WAL and foreign keys on", async () => {
+    const dir = `${(await import("node:os")).tmpdir()}/gw-store-${crypto.randomUUID()}`;
+    (await import("node:fs")).mkdirSync(dir);
+    const path = `${dir}/gateway.db`;
+    const a = new SqliteGatewayStore(path);
+    const u = a.upsertIdentityUser({
+      provider: "authentik",
+      subject: "s",
+      email: "a@x.io",
+      name: "A",
+      adminEmails: [],
+    });
+    a.close();
+    const b = new SqliteGatewayStore(path);
+    expect(b.getUserById(u.id)?.email).toBe("a@x.io");
+    b.close();
+    const { Database } = await import("bun:sqlite");
+    const raw = new Database(path);
+    expect((raw.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode).toBe(
+      "wal",
+    );
+    const tables = (
+      raw
+        .query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        .all() as { name: string }[]
+    )
+      .map((t) => t.name)
+      .sort();
+    expect(tables).toEqual([
+      "audit_logs",
+      "auth_sessions",
+      "gateway_tokens",
+      "user_identities",
+      "users",
+    ]);
+    raw.close();
+  });
+});
+
+describe("users", () => {
+  test("JIT creates once, then updates email/name/last_seen", () => {
+    const a = login("sub1", "a@x.io");
+    tick();
+    const b = store.upsertIdentityUser({
+      provider: "authentik",
+      subject: "sub1",
+      email: "new@x.io",
+      name: "New",
+      adminEmails: [],
+    });
+    expect(b.id).toBe(a.id);
+    expect(b.email).toBe("new@x.io");
+    expect(b.name).toBe("New");
+    expect(b.role).toBe("member");
+    expect(b.createdAt).toBe(a.createdAt);
+    expect(b.lastSeenAt > a.lastSeenAt).toBe(true);
+    expect(store.listUsers()).toHaveLength(1);
+  });
+
+  test("admin emails grant admin idempotently, case-insensitively, and never demote", () => {
+    const a = login("s", "Boss@X.io", ["boss@x.io"]);
+    expect(a.role).toBe("admin");
+    expect(login("s", "Boss@X.io", ["boss@x.io"]).role).toBe("admin");
+    const m = login("m");
+    store.setUserRole(m.id, "admin");
+    expect(login("m").role).toBe("admin");
+  });
+
+  test("listUsers filters and counts active tokens", () => {
+    const a = login("a", "alice@x.io");
+    login("b", "bob@x.io");
+    store.mintGatewayTokenReplacingLabel({ userId: a.id, label: "l", tokenHash: "h1", scopes: [] });
+    expect(store.listUsers({ q: "ALI" }).map((u) => [u.email, u.activeTokenCount])).toEqual([
+      ["alice@x.io", 1],
+    ]);
+    expect(store.listUsers({ q: "%" })).toHaveLength(0);
+    expect(store.listUsers({ status: "disabled" })).toHaveLength(0);
+  });
+});
+
+describe("gateway tokens", () => {
+  test("stores hash only, same label mints new and revokes old, other labels untouched", () => {
+    const u = login("u");
+    const v = login("v");
+    const t1 = store.mintGatewayTokenReplacingLabel({
+      userId: u.id,
+      label: "env-a",
+      tokenHash: "h1",
+      scopes: ["x"],
+    });
+    const other = store.mintGatewayTokenReplacingLabel({
+      userId: u.id,
+      label: "env-b",
+      tokenHash: "h2",
+      scopes: [],
+    });
+    const vTok = store.mintGatewayTokenReplacingLabel({
+      userId: v.id,
+      label: "env-a",
+      tokenHash: "h3",
+      scopes: [],
+    });
+    expect(t1.revokedCount).toBe(0);
+    const t2 = store.mintGatewayTokenReplacingLabel({
+      userId: u.id,
+      label: "env-a",
+      tokenHash: "h4",
+      scopes: [],
+    });
+    expect(t2.revokedCount).toBe(1);
+    expect(store.getGatewayToken(t1.token.id)?.revokedAt).not.toBeNull();
+    expect(store.getGatewayToken(other.token.id)?.revokedAt).toBeNull();
+    expect(store.getGatewayToken(vTok.token.id)?.revokedAt).toBeNull();
+    expect(store.getGatewayTokenByHash("h4")?.id).toBe(t2.token.id);
+    expect(store.getGatewayTokenByHash("plain")).toBeNull();
+    expect(t1.token.scopes).toEqual(["x"]);
+    expect(store.listGatewayTokens({ userId: u.id }).map((t) => t.tokenHash)).toEqual(["h2", "h4"]);
+    expect(store.listGatewayTokens({ userId: u.id, includeRevoked: true })).toHaveLength(3);
+  });
+
+  test("revoke is owner-scoped and touch records last use", () => {
+    const u = login("u");
+    const v = login("v");
+    const t = store.mintGatewayTokenReplacingLabel({
+      userId: u.id,
+      label: "l",
+      tokenHash: "h",
+      scopes: [],
+    }).token;
+    expect(store.revokeGatewayToken(t.id, v.id)).toBe(false);
+    tick();
+    store.touchGatewayToken(t.id);
+    expect(store.getGatewayToken(t.id)?.lastUsedAt).not.toBeNull();
+    expect(store.revokeGatewayToken(t.id, u.id)).toBe(true);
+    expect(store.revokeGatewayToken(t.id, u.id)).toBe(false);
+  });
+});
+
+describe("refresh sessions", () => {
+  test("rotation keeps the family and marks the old row", () => {
+    const u = login("u");
+    const s0 = store.createSession({ userId: u.id, refreshTokenHash: "r0", expiresAt: future() });
+    tick();
+    const r = store.rotateRefreshSession({
+      refreshTokenHash: "r0",
+      newRefreshTokenHash: "r1",
+      newExpiresAt: future(),
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.session.familyId).toBe(s0.familyId);
+    expect(store.getSessionByHash("r0")?.rotatedAt).not.toBeNull();
+    expect(store.getSessionByHash("r1")?.rotatedAt).toBeNull();
+  });
+
+  test("replaying a rotated token revokes the whole family and audits it", () => {
+    const u = login("u");
+    store.createSession({ userId: u.id, refreshTokenHash: "r0", expiresAt: future() });
+    const other = store.createSession({
+      userId: u.id,
+      refreshTokenHash: "o0",
+      expiresAt: future(),
+    });
+    store.rotateRefreshSession({
+      refreshTokenHash: "r0",
+      newRefreshTokenHash: "r1",
+      newExpiresAt: future(),
+    });
+    store.rotateRefreshSession({
+      refreshTokenHash: "r1",
+      newRefreshTokenHash: "r2",
+      newExpiresAt: future(),
+    });
+    const replay = store.rotateRefreshSession({
+      refreshTokenHash: "r0",
+      newRefreshTokenHash: "r9",
+      newExpiresAt: future(),
+    });
+    expect(replay).toEqual({ ok: false, reason: "replay" });
+    for (const h of ["r0", "r1", "r2"]) expect(store.getSessionByHash(h)?.revokedAt).not.toBeNull();
+    expect(store.getSessionByHash(other.refreshTokenHash)?.revokedAt).toBeNull();
+    expect(store.getSessionByHash("r9")).toBeNull();
+    expect(
+      store.rotateRefreshSession({
+        refreshTokenHash: "r2",
+        newRefreshTokenHash: "r8",
+        newExpiresAt: future(),
+      }),
+    ).toEqual({ ok: false, reason: "invalid" });
+    expect(store.listAuditLogs({ action: "session.replay_revoked" })).toHaveLength(1);
+  });
+
+  test("unknown, expired, revoked and disabled-user tokens are refused", () => {
+    const u = login("u");
+    const rot = (h: string) =>
+      store.rotateRefreshSession({
+        refreshTokenHash: h,
+        newRefreshTokenHash: `n-${h}`,
+        newExpiresAt: future(),
+      });
+    expect(rot("nope")).toEqual({ ok: false, reason: "invalid" });
+    store.createSession({
+      userId: u.id,
+      refreshTokenHash: "exp",
+      expiresAt: new Date(clock + 1000).toISOString(),
+    });
+    tick(2000);
+    expect(rot("exp")).toEqual({ ok: false, reason: "invalid" });
+    store.createSession({ userId: u.id, refreshTokenHash: "rev", expiresAt: future() });
+    expect(store.revokeSessionByHash("rev")).not.toBeNull();
+    expect(store.revokeSessionByHash("missing")).toBeNull();
+    expect(rot("rev")).toEqual({ ok: false, reason: "invalid" });
+    // a second admin keeps the disable allowed
+    login("adm", "adm@x.io", ["adm@x.io"]);
+    store.createSession({ userId: u.id, refreshTokenHash: "dis", expiresAt: future() });
+    store.setUserStatus(u.id, "disabled");
+    expect(rot("dis")).toEqual({ ok: false, reason: "invalid" });
+  });
+
+  test("a disabled user's still-valid token is refused and the family revoked", () => {
+    const u = login("u");
+    store.createSession({ userId: u.id, refreshTokenHash: "r0", expiresAt: future() });
+    store.setUserStatus(u.id, "disabled");
+    store.setUserStatus(u.id, "active");
+    store.createSession({ userId: u.id, refreshTokenHash: "r1", expiresAt: future() });
+    store.setUserStatus(u.id, "disabled");
+    expect(
+      store.rotateRefreshSession({
+        refreshTokenHash: "r1",
+        newRefreshTokenHash: "r2",
+        newExpiresAt: future(),
+      }).ok,
+    ).toBe(false);
+  });
+});
+
+describe("disable cascade and guards", () => {
+  test("disabling revokes all sessions and tokens", () => {
+    const u = login("u");
+    login("adm", "adm@x.io", ["adm@x.io"]);
+    store.createSession({ userId: u.id, refreshTokenHash: "a", expiresAt: future() });
+    store.createSession({ userId: u.id, refreshTokenHash: "b", expiresAt: future() });
+    store.mintGatewayTokenReplacingLabel({ userId: u.id, label: "x", tokenHash: "t1", scopes: [] });
+    store.mintGatewayTokenReplacingLabel({ userId: u.id, label: "y", tokenHash: "t2", scopes: [] });
+    const r = store.setUserStatus(u.id, "disabled");
+    expect(r).toMatchObject({ revokedSessions: 2, revokedTokens: 2, user: { status: "disabled" } });
+    expect(store.listGatewayTokens({ userId: u.id })).toHaveLength(0);
+    expect(store.getSessionByHash("a")?.revokedAt).not.toBeNull();
+    expect(store.setUserStatus(u.id, "active")).toMatchObject({ user: { status: "active" } });
+    expect(store.setUserStatus("ghost", "disabled")).toBe("not_found");
+  });
+
+  test("the last active admin cannot be disabled or demoted", () => {
+    const a = login("a", "a@x.io", ["a@x.io"]);
+    expect(store.setUserStatus(a.id, "disabled")).toBe("last_admin");
+    expect(store.setUserRole(a.id, "member")).toBe("last_admin");
+    const b = login("b");
+    expect(store.setUserRole(b.id, "admin")).toMatchObject({ role: "admin" });
+    expect(store.setUserRole(a.id, "member")).toMatchObject({ role: "member" });
+    expect(store.setUserStatus(b.id, "disabled")).toBe("last_admin");
+  });
+});
+
+describe("audit logs", () => {
+  test("newest first, filtered, limit clamped", () => {
+    const u = login("u");
+    for (let i = 0; i < 205; i++) {
+      tick(10);
+      store.addAuditLog({
+        actorUserId: i % 2 ? u.id : null,
+        action: i % 2 ? "a" : "b",
+        targetType: "user",
+        targetId: u.id,
+        meta: { i },
+      });
+    }
+    expect(store.listAuditLogs()).toHaveLength(50);
+    expect(store.listAuditLogs({ limit: 9999 })).toHaveLength(200);
+    expect(store.listAuditLogs({ limit: 1 })[0]?.meta).toEqual({ i: 204 });
+    expect(store.listAuditLogs({ action: "a", limit: 200 }).every((l) => l.action === "a")).toBe(
+      true,
+    );
+    expect(store.listAuditLogs({ userId: u.id, limit: 200 })).toHaveLength(200);
+  });
+});

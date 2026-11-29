@@ -58,6 +58,16 @@
         "playwright": "1.65.1",
       },
     },
+    "cloud/gateway": {
+      "name": "@cycle/gateway",
+      "version": "0.0.0",
+      "dependencies": {
+        "zod": "catalog:",
+      },
+      "devDependencies": {
+        "@cycle/oidc": "workspace:*",
+      },
+    },
     "cloud/loop": {
       "name": "@cycle/loop",
       "version": "0.0.0",
@@ -307,6 +317,8 @@
     "@cycle/daemon": ["@cycle/daemon@workspace:apps/daemon"],
 
     "@cycle/desktop": ["@cycle/desktop@workspace:apps/desktop"],
+
+    "@cycle/gateway": ["@cycle/gateway@workspace:cloud/gateway"],
 
     "@cycle/harness-agy": ["@cycle/harness-agy@workspace:harness/agy"],
 
