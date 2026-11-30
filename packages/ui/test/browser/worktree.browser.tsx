@@ -3,9 +3,9 @@
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test } from "vitest";
 import { userEvent } from "vitest/browser";
-import type { GitBranches } from "../../src/api.ts";
+import type { GitBranches, LocationConfig } from "../../src/api.ts";
 import { fakeBridge, summary } from "../fake-bridge.ts";
-import { typeFolder } from "./blank.ts";
+import { chooseLocation, typeFolder } from "./blank.ts";
 import { press, ready, write } from "./box.ts";
 import { mountApp } from "./mount.tsx";
 import { renderApp } from "./render-app.tsx";
@@ -134,4 +134,65 @@ test("a session in the workspace's own folder has no path in its title bar: the 
   expect(await screen.findByRole("textbox")).toBeTruthy();
   expect(document.querySelector('[data-slot="session-heading"]')).not.toBeNull();
   expect(document.querySelector('[data-slot="session-where"]')).toBeNull();
+});
+
+const REMOTE: LocationConfig = {
+  id: "far",
+  name: "Build box",
+  kind: "remote",
+  transport: { type: "ssh", host: "me@box" },
+};
+
+test("a remote SSH location with worktrees capability shows the branch chip and Worktree switch and sends worktree", async () => {
+  const { user, named } = await mountApp({
+    locations: [REMOTE],
+    capabilities: CAPABILITIES,
+    branches: REPO,
+  });
+  await user.click(await screen.findByRole("button", { name: "New session" }));
+  await screen.findByRole("heading", { name: "New session" });
+  await chooseLocation(user, "Build box");
+  await typeFolder(user, "/srv/repo");
+
+  const chip = await screen.findByRole("button", { name: "Branch: main" });
+  const toggle = screen.getByRole("switch", { name: "Worktree" });
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+  await user.click(chip);
+  const menu = await screen.findByRole("menu");
+  await user.click(within(menu).getByRole("menuitemradio", { name: "release/1.0" }));
+
+  await waitFor(() =>
+    expect(screen.getByRole("switch", { name: "Worktree" }).getAttribute("aria-checked")).toBe(
+      "true",
+    ),
+  );
+  expect(screen.getByRole("button", { name: "Branch: release/1.0" })).toBeTruthy();
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  await ready(box);
+  await write(box, "hi");
+  await press(box, "Enter");
+  await waitFor(() => expect(named("createSession")).toHaveLength(1));
+  expect(named("createSession")[0]?.[1]).toBe("far");
+  expect(named("createSession")[0]?.[2]).toMatchObject({
+    cwd: "/srv/repo",
+    worktree: { base: "release/1.0" },
+  });
+});
+
+test("a remote SSH location without worktrees capability neither requests branches nor shows the Worktree switch", async () => {
+  const { user, named } = await mountApp({
+    locations: [REMOTE],
+    capabilities: { queue: true, files: true, folders: true, trust: true },
+    branches: REPO,
+  });
+  await user.click(await screen.findByRole("button", { name: "New session" }));
+  await screen.findByRole("heading", { name: "New session" });
+  await chooseLocation(user, "Build box");
+  await typeFolder(user, "/srv/repo");
+
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "Message" })).toBeTruthy());
+  expect(named("gitBranches")).toEqual([]);
+  expect(screen.queryByRole("switch", { name: "Worktree" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Branch:/ })).toBeNull();
 });

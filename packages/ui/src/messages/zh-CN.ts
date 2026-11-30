@@ -1758,7 +1758,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "session.deleteDiscard": "丢弃并删除",
   "settings.worktree": "Worktree",
   "settings.worktree.description":
-    "这些 agent 的新会话默认在自己的 worktree 里开始，起点由你选，新建会话时可以关掉。只在这台电脑、git 仓库里可用。",
+    "这些 agent 的新会话默认在自己的 worktree 里开始，起点由你选，新建会话时可以关掉。只在 git 仓库里可用。",
   "session.environment.actions": "环境动作",
   "session.environment.more": "更多动作",
   "session.environment.run": "在新终端里运行 {name}",

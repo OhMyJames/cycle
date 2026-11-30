@@ -78,12 +78,7 @@ export class BlankSlice {
     const blank = state().blank;
     if (blank === undefined) return;
     const cwd = blank.cwd.trim();
-    const local = state().locations.find((l) => l.id === blank.locationId)?.kind === "local";
-    if (
-      cwd === "" ||
-      !local ||
-      state().status[blank.locationId]?.capabilities?.worktrees !== true
-    ) {
+    if (cwd === "" || state().status[blank.locationId]?.capabilities?.worktrees !== true) {
       if (blank.branches !== undefined) {
         const { branches: _gone, ...rest } = blank;
         set({ blank: rest });
