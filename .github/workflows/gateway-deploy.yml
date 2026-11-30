@@ -99,7 +99,11 @@ jobs:
             fi
             sleep 0.5
           done
-          curl -fsS http://127.0.0.1:18170/gateway/health | grep -q '"ok":true'
+          if ! curl -fsS http://127.0.0.1:18170/gateway/health | grep -q '"ok":true'; then
+            docker ps -a --filter name=cycle-gateway-smoke
+            docker logs cycle-gateway-smoke 2>&1 | tail -50
+            exit 1
+          fi
           curl -fsS http://127.0.0.1:18170/gateway/.well-known/openid-configuration \
             | jq -e '.issuer == "https://cycle.ops.shrimpdot.ai/gateway"' >/dev/null
 
