@@ -38,9 +38,9 @@ export const META = {
    */
   origin: "cycle/origin",
   /**
-   * In `session/new`: make a worktree and run in it, `WorktreeRequestSchema`. In a `session/list` row: the one the
-   * session is in, `WorktreeSummarySchema`. In `session/delete`: `{ discard: true }` removes a worktree that holds
-   * unsaved work (docs/protocol.md §6 "Worktree").
+   * In `session/new`: make a worktree and run in it (`WorktreeRequestSchema`); in its response, the worktree created
+   * or reused (`WorktreeResultSchema`). In a `session/list` row: the one the session is in (`WorktreeSummarySchema`).
+   * In `session/delete`: `{ discard: true }` removes a worktree that holds unsaved work (docs/protocol.md §6 "Worktree").
    */
   worktree: "cycle/worktree",
   /**
@@ -204,6 +204,8 @@ export const CapabilitiesSchema = z.object({
   selfUpdate: z.boolean().optional(),
   /** `pending` carries `state`, `since`, `forceAt`; `_cycle/daemon/update` is sent; "等更新" queues hold (docs/protocol.md §3, §8, CYC-547). */
   selfUpdateDrain: z.boolean().optional(),
+  /** `_cycle/worktree/{verify,git,context}` and `session/new` `cycle/worktree.detach` are there (docs/protocol.md §19, CYC-594). */
+  worktreeExec: z.boolean().optional(),
 });
 export type Capabilities = z.infer<typeof CapabilitiesSchema>;
 

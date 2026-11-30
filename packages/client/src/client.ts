@@ -127,6 +127,18 @@ import {
   vaultList,
   vaultRemove,
   vaultSet,
+  type WorktreeContextParams,
+  type WorktreeContextResultFor,
+  type WorktreeGitParams,
+  type WorktreeGitResultFor,
+  type WorktreeRequest,
+  type WorktreeResult,
+  WorktreeResultSchema,
+  type WorktreeVerifyParams,
+  type WorktreeVerifyResult,
+  worktreeContext,
+  worktreeGit,
+  worktreeVerify,
 } from "@cycle/protocol";
 import type { Channel } from "./transport.ts";
 
@@ -287,6 +299,27 @@ export type SessionRow = {
   /** When the session last had something happen in it. Absent from a daemon older than protocol 0.2. */
   updatedAt?: string | null;
   _meta?: Record<string, unknown> | null;
+};
+
+export type NewSessionParams = {
+  cwd: string;
+  agent?: string;
+  config?: Record<string, string>;
+  mcpServers?: unknown[];
+  /** The session's environment, whole (docs/protocol.md §6 "环境"). Only to a daemon that has `environments`. */
+  environment?: unknown;
+  /** Make a worktree and run the session in it (docs/protocol.md §6 "Worktree"). Only to a daemon that has `worktrees`. */
+  worktree?: WorktreeRequest;
+  /** Who started the session (docs/protocol.md §6 "会话来源"). Absent for human sessions. */
+  origin?: SessionOrigin;
+  /** Session plugins to load into this session only, by name (docs/protocol.md §6 "会话插件"). Only to a daemon that has `sessionPlugins`. */
+  plugins?: string[];
+};
+
+export type NewSessionResult = {
+  sessionId: string;
+  /** Present when the request asked for a worktree and the daemon returned its path (and branch, unless detached). */
+  worktree?: WorktreeResult;
 };
 
 /**
@@ -452,20 +485,7 @@ export class CycleClient {
     } while (cursor !== undefined);
   }
 
-  async newSession(params: {
-    cwd: string;
-    agent?: string;
-    config?: Record<string, string>;
-    mcpServers?: unknown[];
-    /** The session's environment, whole (docs/protocol.md §6 "环境"). Only to a daemon that has `environments`. */
-    environment?: unknown;
-    /** Make a worktree and run the session in it (docs/protocol.md §6 "Worktree"). Only to a daemon that has `worktrees`. */
-    worktree?: { base?: string; name?: string };
-    /** Who started the session (docs/protocol.md §6 "会话来源"). Absent for human sessions. */
-    origin?: SessionOrigin;
-    /** Session plugins to load into this session only, by name (docs/protocol.md §6 "会话插件"). Only to a daemon that has `sessionPlugins`. */
-    plugins?: string[];
-  }): Promise<string> {
+  async createSession(params: NewSessionParams): Promise<NewSessionResult> {
     const meta: Record<string, unknown> = {};
     if (params.agent !== undefined) meta[META.agent] = params.agent;
     if (params.config !== undefined) meta[META.config] = params.config;
@@ -486,14 +506,24 @@ export class CycleClient {
     if (params.worktree !== undefined) {
       if (this.#capabilities.worktrees !== true)
         throw new Error("This daemon is too old to make a worktree");
+      if (params.worktree.detach === true && this.#capabilities.worktreeExec !== true)
+        throw new Error("This daemon is too old to make a detached worktree");
       meta[META.worktree] = params.worktree;
     }
     const answer = (await this.#request(methods.agent.session.new, {
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
       _meta: meta,
-    })) as { sessionId: string };
-    return answer.sessionId;
+    })) as { sessionId: string; _meta?: Record<string, unknown> | null };
+    const parsedWorktree = WorktreeResultSchema.safeParse(answer._meta?.[META.worktree]);
+    return {
+      sessionId: answer.sessionId,
+      ...(parsedWorktree.success ? { worktree: parsedWorktree.data } : {}),
+    };
+  }
+
+  async newSession(params: NewSessionParams): Promise<string> {
+    return (await this.createSession(params)).sessionId;
   }
 
   /**
@@ -1000,6 +1030,35 @@ export class CycleClient {
     if (this.#capabilities.worktrees !== true)
       throw new Error("This daemon is too old to make a worktree");
     return this.#call(gitBranches, { cwd });
+  }
+
+  // ---- controlled worktree execution (docs/protocol.md §19, CYC-594) ----
+
+  #canExecWorktree(): void {
+    if (this.#capabilities.worktreeExec !== true)
+      throw new Error("This daemon is too old to run worktree operations");
+  }
+
+  /** Runs one allowlisted verification command inside a managed worktree with an isolated HOME and clean env. */
+  async worktreeVerify(params: WorktreeVerifyParams): Promise<WorktreeVerifyResult> {
+    this.#canExecWorktree();
+    return this.#call(worktreeVerify, params);
+  }
+
+  /** Runs a structured, credential-free git or bundle operation on a managed repository or worktree. */
+  async worktreeGit<P extends WorktreeGitParams>(
+    params: P,
+  ): Promise<WorktreeGitResultFor<P["op"]>> {
+    this.#canExecWorktree();
+    return (await this.#call(worktreeGit, params)) as WorktreeGitResultFor<P["op"]>;
+  }
+
+  /** Stages/cleans scoped read-only context files or inspects relative paths inside a managed worktree. */
+  async worktreeContext<P extends WorktreeContextParams>(
+    params: P,
+  ): Promise<WorktreeContextResultFor<P["op"]>> {
+    this.#canExecWorktree();
+    return (await this.#call(worktreeContext, params)) as WorktreeContextResultFor<P["op"]>;
   }
 
   /**
