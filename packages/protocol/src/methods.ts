@@ -181,6 +181,8 @@ export const NOTIFICATIONS = {
   providersChanged: "_cycle/providers_changed",
   /** The team models' state or catalog changed (params `{}`, no secrets): read `_cycle/team/status` again. */
   teamChanged: "_cycle/team_changed",
+  /** The daemon's cloud gateway credential was refused (params: `GatewayAuthNeededSchema`, no secrets). */
+  gatewayAuthNeeded: "_cycle/gateway_auth_needed",
   /** The daemon's update state changed (params: `DaemonUpdateStateSchema`); only to clients that sent `cycle/updateNotify`. */
   daemonUpdate: "_cycle/daemon/update",
 } as const;

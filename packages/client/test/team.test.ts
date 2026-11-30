@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { GatewayAuthNeeded } from "@cycle/protocol";
 import { CycleClient, connectUnix } from "../src/index.ts";
 import { teamDaemon } from "./fake-team-daemon.ts";
 
@@ -16,12 +17,16 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-test("sets, reads, refreshes and clears team credentials; the token goes in and never comes out", async () => {
+test("reads, refreshes, and receives auth-needed notifications for gateway-backed team models without leaking tokens", async () => {
   const daemon = await teamDaemon(dir);
   let changes = 0;
+  const authNeeded: GatewayAuthNeeded[] = [];
   const client = new CycleClient({
     connect: () => connectUnix(daemon.socket),
-    events: { teamChanged: () => changes++ },
+    events: {
+      teamChanged: () => changes++,
+      gatewayAuthNeeded: (event) => authNeeded.push(event),
+    },
   });
   cleanup.push(async () => {
     await client.close();
@@ -30,27 +35,42 @@ test("sets, reads, refreshes and clears team credentials; the token goes in and 
   await client.start();
 
   expect((await client.teamStatus()).state).toBe("disconnected");
-  const set = await client.setTeamCredentials({
-    sub: "user-1",
-    tokenId: 7,
-    token: "sk-secret-token",
-    label: "cycle@mac#abc123",
-    gatewayUrl: "https://llm-portal.ops.shrimpdot.ai",
+  await client.gatewaySet({
+    baseUrl: "https://cycle.ops.shrimpdot.ai/gateway",
+    token: "cyc_gw_secret-token",
+    userId: "user-1",
+    label: "cycle@local",
   });
-  expect(set.state).toBe("connected");
-  expect(set.models[0]?.vendorName).toBe("OpenAI");
-  expect(JSON.stringify(set)).not.toContain("sk-secret-token");
-  expect(JSON.stringify(await client.teamStatus())).not.toContain("sk-secret-token");
-  expect((daemon.received[0] as { token: string }).token).toBe("sk-secret-token");
+  const active = await client.teamStatus();
+  expect(active.state).toBe("connected");
+  expect(active.sub).toBe("user-1");
+  expect(active.tokenId).toBeNull();
+  expect(active.models[0]?.vendorName).toBe("OpenAI");
+  expect(JSON.stringify(active)).not.toContain("cyc_gw_secret-token");
+  expect((daemon.received[0] as { token: string }).token).toBe("cyc_gw_secret-token");
 
   await client.refreshTeamModels();
-  const cleared = await client.clearTeamCredentials({ revoke: true });
-  expect(cleared.state).toBe("disconnected");
-  expect(daemon.received[1]).toEqual({ revoke: true });
-  await client.clearTeamCredentials();
-  expect(daemon.received[2]).toEqual({});
+  await client.refreshTeamModels({ force: true });
+  expect(daemon.refreshes).toEqual([{}, { force: true }]);
+
+  await client.gatewayClear();
+  expect((await client.teamStatus()).state).toBe("disconnected");
+  expect(daemon.received[1]).toEqual({});
+
+  daemon.notifyAuthNeeded({
+    reason: "unauthorized",
+    source: "refresh",
+    token: "cyc_gw_should_not_leak",
+  });
+  daemon.notifyAuthNeeded({ reason: "bogus", source: "refresh" });
+  daemon.notifyAuthNeeded({ reason: "account_disabled", source: "inference" });
 
   const until = Date.now() + 2000;
-  while (changes < 4 && Date.now() < until) await Bun.sleep(10);
+  while ((changes < 4 || authNeeded.length < 2) && Date.now() < until) await Bun.sleep(10);
   expect(changes).toBe(4);
+  expect(authNeeded).toEqual([
+    { reason: "unauthorized", source: "refresh" },
+    { reason: "account_disabled", source: "inference" },
+  ]);
+  expect(JSON.stringify(authNeeded)).not.toContain("cyc_gw_should_not_leak");
 });

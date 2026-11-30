@@ -1,9 +1,9 @@
 // The company's models (docs/protocol.md §10 "团队模型"), on the Team page of Settings → Model providers: whether a
-// location's daemon holds the account's key, and the models it brings, by the maker that really serves them. The key
-// itself never reaches the page: only the state, and the models' names.
+// location's daemon holds the account's cloud gateway credential, and the models it brings, by the maker that really
+// serves them. The credential itself never reaches the page: only the state, and the models' names.
 import { Button } from "@ui-sdk/react/button";
 import { type RefObject, useEffect } from "react";
-import type { LocationConfig, LocationStatus, TeamModel, TeamStatus } from "../api.ts";
+import type { LocationConfig, LocationStatus, TeamModel, TeamReason, TeamStatus } from "../api.ts";
 import { useI18n } from "./i18n.tsx";
 import { LocationScope } from "./location-scope.tsx";
 import { PageGroup, PageRow, PageRows } from "./page-layout.tsx";
@@ -15,6 +15,19 @@ const STATE_MARK: Record<TeamStatus["state"], { tone: Tone; shape: Shape }> = {
   connecting: { tone: "accent", shape: "ring" },
   disconnected: { tone: "muted", shape: "ring" },
   error: { tone: "danger", shape: "cross" },
+};
+
+const REASON_KEYS: Record<TeamReason, string> = {
+  unauthorized: "team.reason.unauthorized",
+  account_disabled: "team.reason.account_disabled",
+  unreachable: "team.reason.unreachable",
+  rate_limited: "team.reason.rate_limited",
+  budget_exceeded: "team.reason.budget_exceeded",
+  not_configured: "team.reason.not_configured",
+  gateway_error: "team.reason.gateway_error",
+  empty_catalog: "team.reason.empty_catalog",
+  renewal_throttled: "team.reason.renewal_throttled",
+  other: "team.reason.other",
 };
 
 /** `272000` as `272K`, `1000000` as `1M`. */
@@ -64,7 +77,9 @@ function TeamGroup({ location }: { location: LocationConfig }) {
   const mark = STATE_MARK[state];
   const busy = read?.busy !== undefined;
   const reason =
-    state === "error" && status?.reason ? t(`team.reason.${status.reason}`) : undefined;
+    state === "error" && status?.reason
+      ? t(REASON_KEYS[status.reason] ?? REASON_KEYS.other)
+      : undefined;
   const groups = status?.state === "connected" ? byVendor(status.models) : [];
 
   return (

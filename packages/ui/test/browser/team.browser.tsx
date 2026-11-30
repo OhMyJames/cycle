@@ -96,7 +96,33 @@ test("Team: not connected is told from failed, and Refresh is off", async () => 
   cleanup();
   await openTeam({ ...idle, state: "error", reason: "unreachable" });
   expect(await screen.findByText("Connection failed")).toBeTruthy();
-  expect(screen.getByText(/cannot be reached from here/)).toBeTruthy();
+  expect(screen.getByText(/cannot be reached from here/i)).toBeTruthy();
+  expect(screen.getByText(/NetBird/i)).toBeTruthy();
+});
+
+test("Team: renders clear copy for every TeamReason and uses unified cloud gateway wording", async () => {
+  const cases: [NonNullable<TeamStatus["reason"]>, RegExp][] = [
+    ["unauthorized", /revoked|rejected/i],
+    ["account_disabled", /disabled/i],
+    ["unreachable", /NetBird/i],
+    ["rate_limited", /rate-limited/i],
+    ["budget_exceeded", /budget|quota/i],
+    ["not_configured", /configured/i],
+    ["gateway_error", /cloud gateway returned an error/i],
+    ["empty_catalog", /lists no models/i],
+    ["renewal_throttled", /paused.*Reconnect/i],
+    ["other", /Could not connect to the cloud gateway/i],
+  ];
+
+  for (const [reason, pattern] of cases) {
+    await openTeam({ ...idle, state: "error", reason });
+    expect(await screen.findByText("Connection failed")).toBeTruthy();
+    expect(screen.getByText(pattern)).toBeTruthy();
+    // Unified cloud gateway wording: no mention of making a separate key per location.
+    expect(document.body.textContent).toMatch(/cloud gateway credential/i);
+    expect(document.body.textContent).not.toMatch(/key is made for/i);
+    cleanup();
+  }
 });
 
 test("the model menu of a new session groups the company's models by maker", async () => {

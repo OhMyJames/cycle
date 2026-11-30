@@ -3,7 +3,7 @@
 // file only builds the connection and hands their events to them (RuntimeHooks).
 import { type AgentWord, agentOf, type EventName, type EventProps } from "@cycle/analytics/events";
 import { type Channel, type ClientEvents, CycleClient, ProtocolMismatchError } from "@cycle/client";
-import type { DaemonUpdateState } from "@cycle/protocol";
+import type { DaemonUpdateState, GatewayAuthNeeded } from "@cycle/protocol";
 import type { AppEvent, LocationConfig, LocationStatus, SessionSummary } from "@cycle/ui";
 import {
   type DaemonStop,
@@ -53,6 +53,8 @@ export type ManagerOptions = {
   promptSuggestions?: () => boolean;
   /** A location's connection is up (first connect, or back after a drop): the cloud credential is brought to it. */
   connected?: (location: ConnectedLocation) => void;
+  /** A daemon reported its gateway credential was refused (`_cycle/gateway_auth_needed`, docs/protocol.md §10 / §18). */
+  gatewayAuthNeeded?: (locationId: string, event: GatewayAuthNeeded) => void;
 };
 
 /** A connected location, as the cloud credential's provisioner sees it. */
@@ -185,13 +187,6 @@ export class Runtime {
     const connection = this.#connections.get(locationId);
     if (connection === undefined) throw new Error("Not connected to that location");
     return connection;
-  }
-
-  /** The locations that are connected now (for the team models, CYC-302). */
-  connectedIds(): string[] {
-    return [...this.#connections]
-      .filter(([, c]) => c.status.state === "connected")
-      .map(([id]) => id);
   }
 
   /** The client of a location that is connected, or undefined. */
@@ -347,6 +342,7 @@ export class Runtime {
         connectorsChanged: () => this.emit({ type: "connectors", locationId }),
         providersChanged: () => this.emit({ type: "providers", locationId }),
         teamChanged: () => this.emit({ type: "team", locationId }),
+        gatewayAuthNeeded: (event) => this.options.gatewayAuthNeeded?.(locationId, event),
         daemonUpdate: (state) => this.emit(drainingEvent(locationId, state)),
         pluginsChanged: (agentId) => this.emit({ type: "plugins", locationId, agentId }),
         planUsage: (agent, usage) => this.emit({ type: "plan-usage", locationId, agent, usage }),
