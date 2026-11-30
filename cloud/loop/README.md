@@ -4,49 +4,38 @@
 
 ## 运行
 
-```sh
-# 配置只有一个文件 loop.json（权限须为 0600，默认 ~/.cycle/loop.json，或 --config <路径>），server 和本 CLI 读同一份；
-#   Project 条目 = server 的字段（name、projectKey、repo、token）+ 流水线字段：
-#   { "projects": [ { "name": "Cycle", "projectKey": "CYC", "repo": {…}, "token": "...",
-#       "repoRoot": "/abs/repo", "stateDir": "/abs/state", "planKey": "..." }, {…} ] }
-#   缺 repoRoot、stateDir、planKey 之一则启动失败并说明缺什么；不再读 auto-loop.json
-# 多个 Project 即 projects 里多个条目，一个进程各跑各的循环，一个卡住不影响另一个；
-#   每个 Project 的 stateDir 必须不同（相同则启动报错），锁各在自己的 <stateDir>/loop.lock
-# planKey 只给 Loop 本身，不会传给任何会话或命令
-bun cloud/loop/src/pipeline-cli.ts --dry-run   # 只挑单、预检、打印，不写任何东西
-bun cloud/loop/src/pipeline-cli.ts --once      # 处理一张
-bun cloud/loop/src/pipeline-cli.ts --workers 2 # 每个 Project 起 2 个 worker 并发（见下）
-bun cloud/loop/src/pipeline-cli.ts             # 常驻，空闲时每 60 秒看一次（`--interval` 或配置文件 `tuning.intervalSeconds` 改）
-bun cloud/loop/src/pipeline-cli.ts stats       # 自主完成率（只算 Loop 自己开启自动合并并确认合并、且没人介入的）、autoMerged、介入率、返工率；`firstPassRate`（零介入零返工自动合并占比）、`reworkByStage`（`round_failed` 按紧邻前一事件归到 verify/qa/ci/review/other，含次数与 run 数）、`durationMs`（已交付 run 从 claimed 到 delivered 的中位数与 P90，nearest-rank）；以上都只算开发 run（按每个 run 第一个 `claimed` 事件的 `runKind` 分，没有的算开发），调研 run 只计 `researched`（发布并移到 Done 的个数）；另有 `permissions`（含调研会话）：被留给人或被拒的权限请求，按「种类 + 命令前两个词」统计，列出被人允许最多的前 10 项及各自被允许、被拒绝的次数（事件 `permission_requested`、`permission_answered`，只记命令前两个词）
-```
+Loop 没有单独的进程：它内嵌在 `cloud/gateway` 里（CYC-595），一个 gateway 跑所有 Project。原来的 `cli.ts`、`pipeline-cli.ts`、守护进程 `supervisor/` 和本机 `loop.sock` 已随 CYC-610 删除。
 
-前提：Cycle daemon 在运行（`$CYCLE_HOME/daemon.sock`），`agy` 与 `claude` 已登录，`gh` 已登录，能推 `origin`。
+- **Project**：存在 gateway 的库里，管理员通过 `/gateway/mcp` 的 `create_project`、`update_project` 等管理，改动立即生效（见 `docs/protocol.md` §17 和 `deploy/gateway/RUNBOOK.md`）。一个 Project 的配置 = 身份（itsaplan 项目 key 和 key、仓库地址、类型、默认分支、GitLab 令牌）+ `settings`；`settings` 的字段和原来 `loop.json` 条目一样，由 `config-file.ts` 的 `ProjectSettingsSchema` 和 `parseConfigFile` 校验，写错字段名会被拒绝。
+- **执行**：Loop 只在 `"daemon"` 模式下工作，经 `WSS /gateway/loop/executor` 把会话和 worktree 操作交给外连的 daemon（CYC-594、CYC-595）。
+- **统计**：自主完成率等在 `loop/stats/get`，桌面端的 Loop 页面里看。
+- **全局并发**：gateway 数据目录下 `loop/loop.json` 只剩一个可选的 `maxConcurrent`。
 
-配置文件可选字段：`planUrl`、`autoLabel`（默认 `auto`）、`featureType`、`bugType`（默认 `Feature`、`Bug`，按名字在 `get_project` 里找类型 id）、`devAgent`、`qaAgent`、`reviewAgent`，`devModel`、`qaModel`、`reviewModel`，`devEffort`、`qaEffort`、`reviewEffort`（都可选，非空字符串，空白串校验失败）：写了就覆盖一组角色的角色定义（见下面的"角色定义"），没写就用角色定义里的；模型和思考强度在创建会话后通过 `setConfig` 设置。必填项缺失时启动报错并指出缺哪一项。不再读 `AUTO_LOOP_*` 环境变量；`CYCLE_HOME`、`CYCLE_SOCKET` 仍用于找 daemon。`daemonUpdateHoldMinutes`（CYC-561，默认 10，范围 0–60 的整数，0 表示不等）：daemon 下载好新版本、等空闲再切换时，Loop 最多这么多分钟不领新单，超过就照常领单，daemon 等下一个空档再切。默认值比 daemon 的排空时间（`update.drainAfterMinutes`，15 分钟）短，所以 Loop 会在 daemon 排空之前恢复领单；超出范围或不是整数时启动报错并写明字段名。`workers`（正整数，可选）：该 Project 的 worker 数，命令行 `--workers N` 优先，都没有为 1；写错时启动报错并指出是哪个 Project。改配置后重启生效。
+`settings` 的可选字段：`autoLabel`（默认 `auto`）、`featureType`、`bugType`（默认 `Feature`、`Bug`，按名字在 `get_project` 里找类型 id）、`devAgent`、`qaAgent`、`reviewAgent`，`devModel`、`qaModel`、`reviewModel`，`devEffort`、`qaEffort`、`reviewEffort`（都可选，非空字符串）：写了就覆盖一组角色的角色定义（见下面的"角色定义"），没写就用角色定义里的；模型和思考强度在创建会话后通过 `setConfig` 设置。`daemonUpdateHoldMinutes`（CYC-561，默认 10，范围 0–60 的整数，0 表示不等）：daemon 下载好新版本、等空闲再切换时，Loop 最多这么多分钟不领新单。`workers`（正整数，可选）：该 Project 的 worker 数，默认 1。`tuning` 每一步前重读，改了不用重建；其他字段改了，Project 在手头这一步做完后按新配置重建。
 
 ## 角色定义（Role Profile）
 
 一个角色一个文件，放在 `cloud/loop/roles/<id>.md`：YAML 头加正文，读取和校验在 `src/roles.ts`。每个会话角色（`SessionRole`）都有一个，对应关系、各自要交的结论和权限写在 `src/roles.ts` 的 `ROLES` 里：
 
-| 会话角色        | 文件               | 交出（`produces`） | 权限       | loop.json 里覆盖它的字段 |
-| --------------- | ------------------ | ------------------ | ---------- | ------------------------ |
-| `dev`           | `dev.md`           | `progress`         | `write`    | `dev*`                   |
-| `graph_planner` | `graph-planner.md` | `task-graph`       | `readonly` | `dev*`                   |
-| `research`      | `researcher.md`    | `research-report`  | `readonly` | `dev*`                   |
-| `triage`        | `triage.md`        | `triage`           | `readonly` | `dev*`                   |
-| `shape`         | `shaper.md`        | `shape`            | `readonly` | `dev*`                   |
-| `qa`            | `qa.md`            | `verdict`          | `readonly` | `qa*`                    |
-| `research_qa`   | `research-qa.md`   | `verdict`          | `readonly` | `qa*`                    |
-| `shape_qa`      | `shape-qa.md`      | `verdict`          | `readonly` | `qa*`                    |
-| `review`        | `reviewer.md`      | `review-verdict`   | `readonly` | `review*`                |
-| `operator`      | `operator.md`      | `diagnosis`        | `readonly` | `qa*`                    |
+| 会话角色        | 文件               | 交出（`produces`） | 权限       | `settings` 里覆盖它的字段 |
+| --------------- | ------------------ | ------------------ | ---------- | ------------------------- |
+| `dev`           | `dev.md`           | `progress`         | `write`    | `dev*`                    |
+| `graph_planner` | `graph-planner.md` | `task-graph`       | `readonly` | `dev*`                    |
+| `research`      | `researcher.md`    | `research-report`  | `readonly` | `dev*`                    |
+| `triage`        | `triage.md`        | `triage`           | `readonly` | `dev*`                    |
+| `shape`         | `shaper.md`        | `shape`            | `readonly` | `dev*`                    |
+| `qa`            | `qa.md`            | `verdict`          | `readonly` | `qa*`                     |
+| `research_qa`   | `research-qa.md`   | `verdict`          | `readonly` | `qa*`                     |
+| `shape_qa`      | `shape-qa.md`      | `verdict`          | `readonly` | `qa*`                     |
+| `review`        | `reviewer.md`      | `review-verdict`   | `readonly` | `review*`                 |
+| `operator`      | `operator.md`      | `diagnosis`        | `readonly` | `qa*`                     |
 
 理由和后续计划见 [决定笔记](../../.agents/notes/2026-11-28-loop-role-profiles-and-executors.md)。
 
 - 头部字段只有这些，多写一个字段、少写必填字段或值不合法都会让 Loop 启动失败：`id`（等于文件名）、`description`、`produces`（这个角色交出的结论格式，Loop 的代码按它解析，取值见上表）、`access`（`readonly` 或 `write`）、`agent`（必填 `harness`，默认 agent id；再按 agent id 写 `<agent>: { model, effort }`，两项都可选、非空字符串，子项多写字段或不是对象都会启动失败；例如 `dev.md` 写 `harness: agy`、`agy: {model: gemini-4-neon, effort: medium}`、`claude: {model: sonnet, effort: high}`），以及可选的 `plugins`（下一条）。这个目录不经 biome 格式化（`biome.json` 里排除了），因为 biome 会把头部里缩进的 YAML 压平。
 - 正文是角色的常驻指令。每次任务的输入（工单、diff、验收条件、CI）和结论格式（`<review>` 块、三种结论的含义、"What I checked"）由代码追加，不写在这里：改角色定义能改一个角色怎么做，不能改 Loop 怎么对待它的结论。一个会话的第一条消息以角色定义的正文开头（开发会话被接替时的新会话也是）；同一会话里后面的回合（修复、继续、冲突）不再重复。
 - 每个步骤声明它要的结论格式和权限；角色定义对不上（例如给评审写成 `access: write`，或给开发写成 `readonly`）时 Loop 拒绝启动。只读仍由权限模式、命令策略和工作区快照在代码里执行，`access` 不能放宽它们。
-- loop.json 的 `devAgent` 等字段按上表的组覆盖角色定义（和有角色定义之前覆盖的角色相同）。生效的 agent 是 loop.json 的 `*Agent`，没写就是 `harness`。`model` 优先级：loop.json 的 `*Model` > 角色定义里该生效 agent 的 `model` > 不设（沿用 daemon 默认）；`effort` 同理。loop.json 切到角色定义里没配置的 agent 时，不带别的 agent 的 `model`、`effort`（它们是那个 agent 的模型），只用 loop.json 写的。默认分层：`dev` 默认 `agy`（`gemini-4-neon`/`medium`，切 `claude` 时为 `sonnet`/`high`）；`reviewer` 固定 `claude` 的 `opus`/`high`；`triage` 固定 `claude` 的 `sonnet`/`low`；`researcher` 固定 `claude` 的 `sonnet`/`high`；`qa`、`graph-planner`、`shaper`、`shape-qa`、`research-qa`、`operator` 固定 `claude` 的 `sonnet`/`medium`。
+- `settings` 的 `devAgent` 等字段按上表的组覆盖角色定义（和有角色定义之前覆盖的角色相同）。生效的 agent 是 `settings` 的 `*Agent`，没写就是 `harness`。`model` 优先级：`settings` 的 `*Model` > 角色定义里该生效 agent 的 `model` > 不设（沿用 daemon 默认）；`effort` 同理。`settings` 切到角色定义里没配置的 agent 时，不带别的 agent 的 `model`、`effort`（它们是那个 agent 的模型），只用 `settings` 写的。默认分层：`dev` 默认 `agy`（`gemini-4-neon`/`medium`，切 `claude` 时为 `sonnet`/`high`）；`reviewer` 固定 `claude` 的 `opus`/`high`；`triage` 固定 `claude` 的 `sonnet`/`low`；`researcher` 固定 `claude` 的 `sonnet`/`high`；`qa`、`graph-planner`、`shaper`、`shape-qa`、`research-qa`、`operator` 固定 `claude` 的 `sonnet`/`medium`。
 - `plugins`：这个角色的会话要加载的会话插件名字，插件放在 `packages/clawdot-plugins/session-plugins/`。建会话时 Loop 把名字放进 `_meta["cycle/plugins"]`，daemon 只在这个会话里加载（docs/protocol.md §6「会话插件」），不影响项目和人自己的 skill。规则放在 skill 里按需加载：`dev` 用 `cycle-dev`（skill `dev`，含红绿 TDD、爆炸半径约束、绿灯后精简与卫生自检、仓库红线），`researcher` 和 `research-qa` 用 `cycle-research`（skill `research`），`shaper` 和 `shape-qa` 用 `cycle-shape`（skill `shape`）。正文里要写明让角色去用这个 skill。daemon 没有这个插件，或 agent 不能加载时，会话建不起来，Loop 不会让角色缺了 skill 就开工。
 - `cloud/loop/roles/` 和 `packages/clawdot-plugins/session-plugins/` 在合并下限（path floor）里：改角色指令或它们用的 skill 的 PR 一律由人合并。读取和检查它的 `src/roles.ts` 不在里面。
 - 卫生预检与 `filesHint` 范围对账（`src/hygiene.ts`）：整单验证（`whole-verify.ts`）在跑测试层前先确定性拦截误提交的备份/编辑器/系统残留文件（`*.<ext>-e`、`*.orig`、`*.rej`、`*.bak`、`*.swp`、`*.swo`、`*~`、`.DS_Store`、`Thumbs.db`），直接退回当前 Dev 会话清理；若执行图节点声明了 `filesHint`，QA 与独立 PR 评审的提示会自动附上超出 `filesHint` 范围的改动文件清单，便于重点排查范围蔓延与无关改动。
@@ -63,7 +52,7 @@ stateDir 里有 `loop.db` 就读写 SQLite，没有就读写文件（`runs/`、`
 4. 全部一致：`loop.db.importing` 改名为 `loop.db`，`runs`、`events.jsonl`、`plans` 改名为 `*.imported-<日期>`（不删），写一条 `storage_imported` 事件，照常启动；规划轮次的 `bodies/` 会复制回新的 `plans/`；
 5. 不一致或任何一步出错：删掉 `loop.db.importing`，旧文件不动，进程以非零退出码退出，日志写明哪一项不同。修好原因（或把坏文件挪走）后再启动即可。
 
-进行中的 run 也能导入：拿到锁之后、第一个 step 之前没有 step 在处理 run，导入后从 SQLite 读出并续跑。`pipeline-cli.ts stats` 同样是有 `loop.db` 读 SQLite，否则读文件。
+进行中的 run 也能导入：拿到锁之后、第一个 step 之前没有 step 在处理 run，导入后从 SQLite 读出并续跑。
 
 ## 冲突处理（CYC-411）
 
@@ -106,10 +95,10 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 **`releaseNodeModules`（CYC-450）**：默认关。打开后，进入等 CI 时删除该 worktree 里被 git 忽略、名为 `node_modules` 的目录（约 1.4G），写事件 `node_modules_released`。只有 worktree 没有未提交改动时才删，否则写 `node_modules_kept`（带原因，每个 run、每轮 CI、每种原因只写一次）并保留；删除只用 `rm -rf` 删这些目录，不碰其他文件；`rm` 失败写 `node_modules_release_failed`，run 照常继续，但已记为「已释放」，下次进入 Dev 或 verify 前会重装。只在等 CI 时释放，不在开启自动合并后的等合并阶段再释放：CI 前已经释放过，那一步只在上次没释放成功时才有用，不值得让已开启自动合并的 review 步骤冒失败的风险。回到 Dev 或进入 verify 前先 `bun install`（写 `node_modules_restored`），安装失败走现有 Blocked 路径。例外：Dev 处理合并冲突那一轮不先装（冲突中的 `package.json` 或 `bun.lock` 会让安装失败或改写锁文件），冲突简报会告诉 Dev 依赖未安装，解决清单文件后自己 `bun install`；之后进 verify 时仍会按记录重装。等 CI 的阶段不跑依赖本地 `node_modules` 的命令；独立评审会话只读，`REVIEW.md` 不要求它跑 `bun`。
 
 - 启动时 `tuning` 不合法：报错并以退出码 2 退出。
-- 运行中：每次 `step()` 开始、领单之前重新读一次配置文件里本 Project 的 `tuning`，不用重启。合法就用新值；不合法或读不到，沿用上次的值，打一行日志（同一个问题只打一次），Loop 不停。
+- 运行中：每次 `step()` 开始、领单之前从 gateway 的库里重新读一次本 Project 的 `tuning`，不用重建。合法就用新值；不合法或读不到，沿用上次的值，打一行日志（同一个问题只打一次），Loop 不停。
 - 一张单从领到交付用领单那一步的值，中途改文件不影响正在做的单；改动从下一次 `step()`（下一张单）起生效。多个 worker 时各自按自己那一步的值。
 - 空闲间隔：`--interval` 优先，其次 `intervalSeconds`，再其次 60 秒；每次空闲等待前取当前值。
-- `repoRoot`、`projectKey`、`stateDir`、`planKey`、各 agent、`workers` 运行中不重读，改了要重启。
+- 其他字段（`planKey`、各 agent、`workers` 等）改了，Project 在手头这一步做完后按新配置重建，不用重启 gateway。
 
 启动时按 projectKey 调 `get_project` 解析列、标签和类型 id：列按 stateType 选，同一 stateType 有多列时按看板顺序（`unstarted` 第一列为 Todo；`started` 的第一、二、三列依次为 In Progress、In Review、Blocked）。一个 stateDir 对应一个 Project，锁在 `<stateDir>/loop.lock`。
 
@@ -147,8 +136,7 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 - verify 防抖（CYC-438）：检查命令（测试层或验收命令）非超时失败时，先原地重跑该命令，默认最多重试 1 次（内置默认值 `maxVerifyRetries = 1`，目前不在 `tuning` 可配字段中，写入 `tuning` 会被配置校验拒绝），每次重跑记 `verify_retried` 事件（`round`、`command`、`attempt`、`passed`）。重跑通过则按通过处理，不记 `round_failed`、不扣修复轮数、不唤醒 Dev；重试用完仍失败才按原流程回 Dev。超时的命令不重跑。
 - 无人值守的权限请求（CYC-471、CYC-472）：Claude 的 Dev 会话运行在 `auto` 模式，不走 Loop 的命令白名单；对 Claude 以外的 agent 以及 QA / Review / Research / Planning 等角色，由 `policy.ts` 按整条命令形状白名单放行（多余参数与未加引号通配均不放行），其余留在会话里等人在桌面端批准（只读角色直接拒绝）。
 - 开启自动合并遇 clean status（CYC-544）：GitHub 对已可直接合并（`mergeStateStatus` 为 `CLEAN`）的 PR 拒绝 `gh pr merge --auto`，错误含 `is in clean status`。评审结论为合并、CI 全绿、未碰路径底线时，Loop 改为 `gh pr merge <pr> --squash --match-head-commit <评审过的 head SHA>`（不带 `--auto`），合并后照旧确认合并并交付为自动合并；head 已变 GitHub 拒绝，不重试，按 `merge_failed` 转人。其他失败原因仍记 `merge_failed`、转 In Review。
-- 路径底线（CYC-481）：改到 `cloud/loop/src/supervisor/`、`cloud/loop/src/guard/`、`cloud/loop/roles/`、`packages/clawdot-plugins/session-plugins/`、`REVIEW.md` 或 `.github/` 的 PR，无论评审结论为何都不开启自动合并，强制升级给人合并并记 `floor_hit`。
-- 守护者起停与自更新（CYC-484、CYC-485）：常驻运行推荐使用守护者进程 `bun cloud/loop/src/supervisor/main.ts`（通过 `bun cloud/loop/src/supervisor/install.ts` 安装 launchd / systemd user unit，用 `bun cloud/loop/src/supervisor/ctl.ts status|stop|start|restart` 查看状态与启停）。守护者按心跳保活 Work loop（心跳停超 10 分钟重启、run 超期首次取消回合、二次升格 `stuck` Notice），并从 `~/.cycle/loop-runtime/`（`repo.git`、`versions/<sha>`、`current`/`previous`）每 5 分钟检查更新：安装依赖、自检、排空切换，2 分钟内无心跳自动回滚到 `previous` 且不再重试该 sha；改动碰到 `supervisor/` 时发 Notice 提醒人重启守护者。手工回退办法：先 `ctl.ts stop` 停守护者 → 用备份的 `stateDir`（`loop.db.bak-*`）和上一版本或旧脚本启动旧版本。
+- 路径底线（CYC-481）：改到 `cloud/loop/src/supervisor/`（目录已随 CYC-610 删除，条目保留）、`cloud/loop/src/guard/`、`cloud/loop/roles/`、`packages/clawdot-plugins/session-plugins/`、`REVIEW.md` 或 `.github/` 的 PR，无论评审结论为何都不开启自动合并，强制升级给人合并并记 `floor_hit`。
 - 清理（CYC-379、CYC-449、CYC-473）：每轮选单前检查 Done 和 Blocked 的 run（正在被某个 step 处理的不动）。工单为 Done 且 PR 已合并（调研 run 没有 PR，只看工单在 Done），或工单在 Canceled 时，删除它自己的 worktree、本地分支以及该 run 的临时 HOME（`<stateDir>/home/<key>`）。不强删：有未提交改动则只记一次 `cleanup_skipped_dirty` 事件留给人；不动会话和远端分支，不动人手工开的 worktree。Done 但 PR 被关闭未合并：记一次 `cleanup_skipped_unmerged`，不删。Blocked 超过 `blockedReminderDays`（按最后一次写 run 的时间算）：记一次 `blocked_stale` 事件，只提醒不删；放回 Todo 后重新计时。
 - 验证与安装隔离（CYC-473）：跑验收命令和 `bun install` 时，每个 run 使用独立的临时 HOME（`<stateDir>/home/<key>`），下载缓存（`BUN_INSTALL_CACHE_DIR`、`PLAYWRIGHT_BROWSERS_PATH`、`ELECTRON_CACHE`）指向 `<stateDir>/cache/` 共享目录，环境不带 `GH_TOKEN`、`GITHUB_TOKEN`、`SSH_AUTH_SOCK` 和真实 HOME。剩余风险：同一 OS 用户下，验证或安装执行的代码通过绝对路径仍能读 0600 文件，该风险由容器隔离 Epic（CYC-490）关闭。
 - 状态在 `<stateDir>/runs/<KEY>/`（run.json、criteria.json、progress.md）和 `events.jsonl`，都在 worktree 之外。
@@ -157,7 +145,7 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 
 - 每个 Project 起 N 个 worker 循环，共用一个 `Pipeline`；名字带 `#1`、`#2`（N 为 1 时不带）。`--once`、`--dry-run` 固定 1 个 worker。`--workers` 不是正整数时以退出码 2 退出。不设硬上限，N 大于 4 时打一行警告。
 - 内存：每个 worker 各占一个会话和 worktree，N 越大内存越高，目标机器是 2 核 4 GB，从 2 开始试。
-- Ctrl-C：第一次表示「每个 worker 做完当前这步就退出」，不再领新单；第二次立刻退出（释放锁，进行中的 run 重启后接着走）。
+- 停止：gateway 收到 `SIGTERM` 时，每个 worker 做完当前这步就退出，不再领新单；被杀的话，进行中的 run 在 gateway 重启后接着走。
 - 领单互斥只在进程内；一个 stateDir 只允许一个进程（锁在 `<stateDir>/loop.lock`），不要对同一个 stateDir 起第二个进程。
 
 ## 工单上的 Loop 阶段字段

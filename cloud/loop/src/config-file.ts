@@ -1,9 +1,7 @@
-// The loop's per-Project configuration file (CYC-392). It replaces the AUTO_LOOP_* environment variables: which
-// repository, which itsaplan project, where the state and the lock live. It holds the tracker key, so it is written
-// with mode 0600 and refused when others can read it. Columns, labels and type ids are not here: they are resolved
-// from the tracker at start (project.ts).
+// A Project's Loop configuration (CYC-392): which repository, which itsaplan project, the agents and the tuning. It was a
+// `loop.json` entry; since CYC-610 cloud stores it (`projectConfigFile`) and the same checks apply. Columns, labels and
+// type ids are not here: they are resolved from the tracker at start (project.ts).
 
-import { chmod, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
@@ -175,6 +173,27 @@ export const deliveryRepoParentDir = (baseDir: string, slug: string): string => 
   return join(baseDir, "repos", ...slug.split("/"));
 };
 
+/** A branch name the loop may pass to git: no leading dash, no `..`, nothing but name characters. */
+const branch = z
+  .string()
+  .trim()
+  .regex(/^(?!-)(?!.*\.\.)[\w./-]+$/, "not a branch name");
+
+/** Repository metadata (used for delivery.git and `gh --repo`, CYC-478). */
+const RepoSchema = z.object({
+  url: text,
+  /** Checked in `parseConfigFile`, so the error can name the Project. `github` or `gitlab` (CYC-397). */
+  forge: z.string().optional(),
+  /** GitLab access token (`api` scope, sent as PRIVATE-TOKEN). Only the forge holds it; never logged. */
+  token: text.optional(),
+  /** How GitLab merges; left out keeps the current behaviour (squash). */
+  mergeMethod: z.enum(["squash", "ff"]).optional(),
+  /** Required CI check names; a name also matches parallel shards such as `unit-host 1/2`. Left out means the defaults. */
+  ciChecks: z.array(text).min(1).optional(),
+  /** The branch work items start from and merge into; left out means `main` (CYC-610). */
+  defaultBranch: branch.optional(),
+});
+
 export const ConfigFileSchema = z.object({
   /** Absolute path of the repository, or `@repo/<owner>/<repo>` (may be omitted in `"daemon"` mode, CYC-595). */
   repoRoot: text.optional(),
@@ -203,20 +222,7 @@ export const ConfigFileSchema = z.object({
   reviewEffort: text.optional(),
   /** Workers for this Project (CYC-433); `--workers` overrides it. */
   workers: z.number().int().positive().optional(),
-  /** Optional repository metadata from loop.json (used for delivery.git and `gh --repo`, CYC-478). */
-  repo: z
-    .object({
-      url: text,
-      /** Checked in `parseConfigFile`, so the error can name the Project. `github` or `gitlab` (CYC-397). */
-      forge: z.string().optional(),
-      /** GitLab access token (`api` scope, sent as PRIVATE-TOKEN). Only the forge holds it; never logged. */
-      token: text.optional(),
-      /** How GitLab merges; left out keeps the current behaviour (squash). */
-      mergeMethod: z.enum(["squash", "ff"]).optional(),
-      /** Required CI check names; a name also matches parallel shards such as `unit-host 1/2`. Left out means the defaults. */
-      ciChecks: z.array(text).min(1).optional(),
-    })
-    .optional(),
+  repo: RepoSchema.optional(),
   /** Minutes the loop stops taking new work items while the daemon has a downloaded version waiting to switch (CYC-561). 0 means not at all. */
   daemonUpdateHoldMinutes: whole(0, 60).default(10),
   /** Counts, timeouts and the idle interval (CYC-441). Read again before every step while the loop runs. */
@@ -401,57 +407,63 @@ export const parseConfigFiles = (raw: string, source = "config"): ConfigFile[] =
   return projects;
 };
 
-/** Reads the file; refuses one that group or others can read, because it holds the tracker key. */
-export const loadConfigFiles = async (path: string): Promise<ConfigFile[]> => {
-  const info = await stat(path).catch(() => {
-    throw new Error(`config file not found: ${path}`);
-  });
-  if ((info.mode & 0o077) !== 0)
-    throw new Error(
-      `${path}: permissions ${(info.mode & 0o777).toString(8)} are too open, run chmod 600`,
-    );
-  return parseConfigFiles(await readFile(path, "utf8"), path);
-};
+/**
+ * What cloud keeps of a Project besides its identity (CYC-610): every loop setting, as written in a `loop.json` entry,
+ * minus the fields cloud owns as columns (key, tracker key, repository address and token) and the ones that only
+ * make sense on one machine (`repoRoot`, `stateDir`, `workspaceMode`). Strict, so a misspelt field is refused.
+ */
+export const ProjectSettingsSchema = ConfigFileSchema.omit({
+  repoRoot: true,
+  projectKey: true,
+  stateDir: true,
+  workspaceMode: true,
+  planKey: true,
+  planUrl: true,
+  repo: true,
+})
+  .extend({
+    repo: RepoSchema.pick({ mergeMethod: true, ciChecks: true }).strict().optional(),
+  })
+  .strict();
+export type ProjectSettings = z.input<typeof ProjectSettingsSchema>;
 
-/** The file's top-level `maxConcurrent`, read now; same checks as `loadConfigFiles` on the file itself. */
-export const loadMaxConcurrent = async (path: string): Promise<number | undefined> =>
-  parseMaxConcurrent(await readFile(path, "utf8"), path);
-
-export const loadConfigFile = async (path: string): Promise<ConfigFile> => {
-  const [first] = await loadConfigFiles(path);
-  if (first === undefined) throw new Error(`${path}: no project`);
-  return first;
-};
-
-/** Validates, then writes with mode 0600 (also when the file already existed with a wider mode). */
-export const writeConfigFile = async (path: string, config: z.input<typeof ConfigFileSchema>) => {
-  const valid = parseConfigFile(JSON.stringify(config), path);
-  await writeFile(path, `${JSON.stringify(valid, null, 2)}\n`, { mode: 0o600 });
-  await chmod(path, 0o600);
+/** A Project as cloud stores it (CYC-610). */
+export type CloudProject = {
+  projectKey: string;
+  planUrl: string;
+  planKey: string;
+  repo: { forge: "github" | "gitlab"; url: string; defaultBranch: string; token?: string | null };
+  settings: unknown;
 };
 
 /**
- * One Project's `tuning`, read from the file now. Only this Project's `tuning` is checked: the rest of the file is
- * not looked at, so a change elsewhere cannot stop a running loop. Throws when the file cannot be read, the Project
- * is not in it, or the `tuning` has a bad field (the message names the field).
+ * The loop's configuration for a Project cloud stores: always `"daemon"` mode, checked exactly like a `loop.json`
+ * entry. Throws with the same messages; the message never contains the tracker key or the repository token.
  */
-export const readTuning = async (path: string, projectKey: string): Promise<Tuning> => {
-  let json: unknown;
-  try {
-    json = JSON.parse(await readFile(path, "utf8"));
-  } catch (error) {
+export const projectConfigFile = (project: CloudProject, source = "project"): ConfigFile => {
+  const settings = ProjectSettingsSchema.safeParse(project.settings ?? {});
+  if (!settings.success) {
+    const issue = settings.error.issues[0];
     throw new Error(
-      `${path}: cannot be read (${error instanceof Error ? error.message : String(error)})`,
+      `${source}: invalid settings.${issue?.path.join(".") ?? "value"}: ${issue?.message}`,
     );
   }
-  const list = (json as { projects?: unknown } | null)?.projects;
-  const entries = list === undefined ? [json] : Array.isArray(list) ? list : [];
-  const mine = entries.find(
-    (e) => (e as { projectKey?: unknown } | null)?.projectKey === projectKey,
-  ) as { tuning?: unknown } | undefined;
-  if (mine === undefined) throw new Error(`${path}: Project ${projectKey} not found`);
-  if (mine.tuning === undefined) return {};
-  const parsed = TuningSchema.safeParse(mine.tuning);
-  if (!parsed.success) throw new Error(`${path}: ${describeIssues(parsed.error)}`);
-  return parsed.data;
+  const { repo, ...rest } = settings.data;
+  return parseConfigFile(
+    JSON.stringify({
+      ...rest,
+      projectKey: project.projectKey,
+      planKey: project.planKey,
+      planUrl: project.planUrl,
+      workspaceMode: "daemon",
+      repo: {
+        ...repo,
+        url: project.repo.url,
+        forge: project.repo.forge,
+        defaultBranch: project.repo.defaultBranch,
+        ...(project.repo.token ? { token: project.repo.token } : {}),
+      },
+    }),
+    source,
+  );
 };

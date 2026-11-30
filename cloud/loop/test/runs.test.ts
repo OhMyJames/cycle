@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LoopRunsListResultSchema } from "@cycle/protocol/loop";
@@ -8,7 +7,7 @@ import type { LoopApi } from "../src/api.ts";
 import type { Config } from "../src/config.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { runsList, type StateDirOf } from "../src/runs.ts";
-import { listen } from "../src/server.ts";
+import { rpc } from "./rpc.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "loop-runs-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -194,33 +193,13 @@ describe("runs/list from loop.db", () => {
   });
 });
 
-describe("over the socket", () => {
-  const ask = (
-    sock: string,
-    method: string,
-  ): Promise<{ result?: unknown; error?: { code: number } }> =>
-    new Promise((resolve) => {
-      const socket = connect(sock);
-      socket.once("data", (d) => {
-        socket.end();
-        resolve(JSON.parse(d.toString()));
-      });
-      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method })}\n`);
-    });
-
+describe("over the RPC", () => {
   test("runs/list answers, and -32603 when a state directory is missing", async () => {
-    const good = await listen(config, join(dir, "a.sock"), stateDirOf);
-    const bad = await listen(config, join(dir, "b.sock"), () => undefined);
-    try {
-      const ok = await ask(join(dir, "a.sock"), "runs/list");
-      expect(LoopRunsListResultSchema.parse(ok.result).projects).toHaveLength(2);
-      const err = await ask(join(dir, "b.sock"), "runs/list");
-      expect(err.error?.code).toBe(-32603);
-      expect(JSON.stringify(err)).not.toContain(dir);
-    } finally {
-      good.close();
-      bad.close();
-    }
+    const ok = await rpc(config, "runs/list", undefined, stateDirOf);
+    expect(LoopRunsListResultSchema.parse(ok.result).projects).toHaveLength(2);
+    const err = await rpc(config, "runs/list", undefined, () => undefined);
+    expect(err.error?.code).toBe(-32603);
+    expect(JSON.stringify(err)).not.toContain(dir);
   });
 
   test("with a loopApi, runs/list reads the open SqliteStore", async () => {
@@ -232,14 +211,11 @@ describe("over the socket", () => {
       log: () => {},
       projects: [{ projectKey: "CYC", store }],
     } as unknown as LoopApi;
-    const sock = join(dir, "c.sock");
-    const server = await listen(only, sock, () => undefined, loopApi);
     try {
-      const ok = await ask(sock, "runs/list");
+      const ok = await rpc(only, "runs/list", undefined, () => undefined, loopApi);
       const parsed = LoopRunsListResultSchema.parse(ok.result);
       expect(parsed.projects[0]?.runs.map((r) => [r.key, r.kind, r.state])).toEqual(dbExpected);
     } finally {
-      server.close();
       store.close();
     }
   });

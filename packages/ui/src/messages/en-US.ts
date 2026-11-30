@@ -832,7 +832,7 @@ export const enUS = {
   "loop.loading": "Reading the board",
   "loop.noProjects.title": "No Projects yet",
   "loop.noProjects.body":
-    "The Loop server has no Projects. Add one to its loop.json file, then read again.",
+    "You are not in any Project yet. Ask an admin to add you, then read again.",
   "loop.search": "Search tickets",
   "loop.search.clear": "Clear search",
   "loop.filter.priority": "Priority",

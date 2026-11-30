@@ -79,7 +79,8 @@ sudo visudo -cf /etc/sudoers.d/cycle-deploy
   ```
 - **SQLite 备份位置**：`/opt/cycle-gateway/backups/gateway-<UTC>.db` 与 `/opt/cycle-gateway/backups/loop-<UTC>.db`（每次部署前自动同步热备双库，各自保留最近 14 份）。
 - **回滚**：部署健康检查失败时 `deploy-cycle-gateway` 会自动回滚到 `/opt/cycle-gateway/current-image`；如需手工回滚，直接用上一版 digest 再次执行 `deploy-cycle-gateway` 即可。
-- **紧急暂停云端 Loop**：移走或重命名 `/opt/cycle-gateway/data/loop/loop.json` 并重启 `cycle-gateway` 即可停用 Loop 调度（`/gateway/loop/rpc` 返回 `503 loop_unconfigured`），网关 OIDC 登录与团队模型代理不受任何影响。
+- **紧急暂停云端 Loop**：在 `/opt/cycle-gateway/.env` 加一行 `CYCLE_GATEWAY_LOOP=off` 并重启 `cycle-gateway`，所有 Project 停止调度（`/gateway/loop/rpc` 返回 `503 loop_unconfigured`），网关 OIDC 登录与团队模型代理不受任何影响；项目配置仍在库里，删掉这一行再重启即恢复。只停一个 Project 用管理员 MCP 的 `delete_project`（历史保留，同一个 key 再建回来会接上）。
+- **管理 Project（CYC-610）**：Project 存在 `gateway.db` 里，管理员通过 `/gateway/mcp` 的 `list_projects`、`create_project`、`update_project`、`delete_project`、`add_project_member`、`remove_project_member` 管理，改动立即生效，不用重启。itsaplan 的 key 和 GitLab 令牌只进库，任何工具都不返回。成员只看得到自己参与的 Project，管理员看全部。
 - **更新宿主机脚本/compose**：仅当 `deploy/gateway/compose.yaml` 或 `deploy/gateway/deploy.sh` 变化时，由管理员审核后手工同步到宿主机，CI 不会自行修改宿主机部署脚本或 `.env`。
 
 ## 3. 云端 Loop 停机切换窗口（CYC-595）
@@ -90,8 +91,9 @@ sudo visudo -cf /etc/sudoers.d/cycle-deploy
    - 在个人笔记本停止本地 Loop 进程，确保不再写入旧库或操作工单。
    - 同步更新后的 `deploy/gateway/compose.yaml`（内存上限 `512m`）与 `deploy/gateway/deploy.sh`（双库热备）到 `infra-sgp`，合入 PR 触发 `gateway-deploy.yml` 发布新 `cycle-gateway`。
 2. **初始化 `/opt/cycle-gateway/data/loop/` 并重启网关**：
-   - 在 `infra-sgp` 创建 `/opt/cycle-gateway/data/loop`（属主 `10001:10001`，权限 `0700`），写入云端 `loop.json`（权限 `0600`，无需单项目 `stateDir` 与本地 `repoRoot`）。
-   - 如需保留旧 `infra.CYC` 历史记录，可将旧 `loop.db` 拷入 `/opt/cycle-gateway/data/loop/loop.db`（`10001:10001`，`0600`），启动时自动执行只增迁移；否则空库干净起步即可。
+   - Project 不再写 `loop.json`：网关启动后，管理员通过 `/gateway/mcp` 的 `create_project` 关联 itsaplan 项目（如 `infra.CYC`），把旧 `loop.json` 里该项目除 `repoRoot`、`stateDir`、`workspaceMode`、`planKey`、`planUrl`、`repo.url`、`repo.forge`、`repo.token` 之外的字段原样放进 `settings`；再用 `add_project_member` 加成员。需要全局 `maxConcurrent` 时，在 `/opt/cycle-gateway/data/loop/loop.json`（`10001:10001`，`0600`）里只写这一项。若 `loop.json` 里仍有旧格式的 `projects`，网关启动时会一次性导入库中（成员为空）并把它们从文件里删掉。
+   - **先停旧 Loop、先导历史，再建 Project**:`create_project` 一执行，Loop 立即开始做这个项目的工单。所以必须先确认笔记本上的旧 Loop 已经停了，并按 CYC-616 把旧 `loop.db` 的历史导入，然后才能 `create_project` 建 `infra.CYC`。否则可能两个 Loop 同时做 CYC，或者做到一半的工单在云端找不到记录。
+   - 不要直接把旧 `loop.db` 拷进 `/opt/cycle-gateway/data/loop/loop.db`:旧库里的记录没有 `project_key`,拷进来后云端读不到，历史等于丢了。历史导入走 CYC-616。
    - 重启 `cycle-gateway` 并确认 `curl -fsS http://127.0.0.1:18170/gateway/health` 返回 `{"ok":true}`。
 3. **签发执行器令牌并接入常驻算力机 `daemon`**：
    - 管理员通过 `/gateway/mcp` 调用 `mint_executor_token` 生成专用执行令牌（`loop:executor` scope）。

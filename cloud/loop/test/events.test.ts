@@ -1,14 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LoopEventsListResultSchema } from "@cycle/protocol/loop";
 import type { Config } from "../src/config.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { eventsList } from "../src/events.ts";
-import { listen } from "../src/server.ts";
 import { RunStore } from "../src/store.ts";
+import { rpc } from "./rpc.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "loop-events-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -163,39 +162,19 @@ describe("over the socket", () => {
       },
     ],
   };
-  const ask = (
-    sock: string,
-    params: unknown,
-  ): Promise<{ result?: unknown; error?: { code: number } }> =>
-    new Promise((resolve) => {
-      const socket = connect(sock);
-      socket.once("data", (d) => {
-        socket.end();
-        resolve(JSON.parse(d.toString()));
-      });
-      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events/list", params })}\n`);
-    });
-
-  test("events/list through the server returns events and resumes", async () => {
+  test("events/list through the RPC returns events and resumes", async () => {
     const state = fresh("sock");
     await write(state, 3);
-    const server = await listen(config, join(dir, "e.sock"), (k) =>
-      k === "CYC" ? state : undefined,
-    );
-    try {
-      const all = await ask(join(dir, "e.sock"), { projectKey: "CYC" });
-      expect(LoopEventsListResultSchema.parse(all.result).events.map((e) => e.seq)).toEqual([
-        1, 2, 3,
-      ]);
-      const rest = await ask(join(dir, "e.sock"), { projectKey: "CYC", afterSeq: 2 });
-      expect(LoopEventsListResultSchema.parse(rest.result).events.map((e) => e.seq)).toEqual([3]);
-      expect((await ask(join(dir, "e.sock"), { projectKey: "NOPE" })).error?.code).toBe(-32602);
-      expect((await ask(join(dir, "e.sock"), { projectKey: "CYC", afterSeq: 9 })).error?.code).toBe(
-        -32602,
-      );
-    } finally {
-      server.close();
-    }
+    const stateDirOf = (k: string) => (k === "CYC" ? state : undefined);
+    const ask = (params: unknown) => rpc(config, "events/list", params, stateDirOf);
+    const all = await ask({ projectKey: "CYC" });
+    expect(LoopEventsListResultSchema.parse(all.result).events.map((e) => e.seq)).toEqual([
+      1, 2, 3,
+    ]);
+    const rest = await ask({ projectKey: "CYC", afterSeq: 2 });
+    expect(LoopEventsListResultSchema.parse(rest.result).events.map((e) => e.seq)).toEqual([3]);
+    expect((await ask({ projectKey: "NOPE" })).error?.code).toBe(-32602);
+    expect((await ask({ projectKey: "CYC", afterSeq: 9 })).error?.code).toBe(-32602);
   });
 });
 
@@ -252,22 +231,9 @@ describe("events/list from loop.db (CYC-573)", () => {
         },
       ],
     };
-    const sock = join(dir, "db.sock");
-    const server = await listen(config, sock, (k) => (k === "CYC" ? state : undefined));
-    try {
-      const reply = await new Promise<{ result?: { events: unknown[] } }>((resolve) => {
-        const socket = connect(sock);
-        socket.once("data", (d) => {
-          socket.end();
-          resolve(JSON.parse(d.toString()));
-        });
-        socket.write(
-          `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events/list", params: { projectKey: "CYC" } })}\n`,
-        );
-      });
-      expect(reply.result?.events).toHaveLength(2);
-    } finally {
-      server.close();
-    }
+    const reply = (await rpc(config, "events/list", { projectKey: "CYC" }, (k) =>
+      k === "CYC" ? state : undefined,
+    )) as { result?: { events: unknown[] } };
+    expect(reply.result?.events).toHaveLength(2);
   });
 });

@@ -1,16 +1,13 @@
-import { expect, test } from "bun:test";
-import { chmod, mkdtemp, stat, writeFile } from "node:fs/promises";
+import { describe, expect, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  loadConfigFile,
-  loadMaxConcurrent,
   parseConfigFile,
   parseConfigFiles,
   parseMaxConcurrent,
-  readTuning,
+  projectConfigFile,
   tuningToConfig,
-  writeConfigFile,
 } from "../src/config-file.ts";
 import { resolveProject } from "../src/project.ts";
 import { acquireLock } from "../src/store.ts";
@@ -27,17 +24,6 @@ test("a missing required field is named", () => {
 
 test("relative paths are refused", () => {
   expect(() => parseConfigFile(JSON.stringify({ ...full, repoRoot: "rel" }))).toThrow("absolute");
-});
-
-test("written with 0600, and a wider file is refused on load", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "al-cfg-"));
-  const path = join(dir, "c.json");
-  await writeFile(path, "{}", { mode: 0o644 });
-  await writeConfigFile(path, full);
-  expect((await stat(path)).mode & 0o777).toBe(0o600);
-  expect((await loadConfigFile(path)).projectKey).toBe("CYC");
-  await chmod(path, 0o644);
-  await expect(loadConfigFile(path)).rejects.toThrow("too open");
 });
 
 test("the lock follows the configured stateDir", async () => {
@@ -393,24 +379,6 @@ test("tuning: out of range, wrong type or unknown fields are errors that name th
   expect(() => parseConfigFiles(JSON.stringify({ ...base, tuning: 3 }))).toThrow("tuning");
 });
 
-test("readTuning reads one Project's tuning and throws on an unreadable file or a bad field", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "tuning-"));
-  const path = join(dir, "c.json");
-  const other = { ...base, projectKey: "B", stateDir: "/t", tuning: { maxFixRounds: 99 } };
-  await writeFile(
-    path,
-    JSON.stringify({ projects: [{ ...base, tuning: { maxCiRetries: 4 } }, other] }),
-  );
-  expect(await readTuning(path, "A")).toEqual({ maxCiRetries: 4 });
-  await expect(readTuning(path, "B")).rejects.toThrow("tuning.maxFixRounds");
-  await expect(readTuning(path, "C")).rejects.toThrow("not found");
-  await writeFile(path, JSON.stringify(base));
-  expect(await readTuning(path, "A")).toEqual({});
-  await writeFile(path, "{ nope");
-  await expect(readTuning(path, "A")).rejects.toThrow("cannot be read");
-  await expect(readTuning(join(dir, "missing.json"), "A")).rejects.toThrow("cannot be read");
-});
-
 test("the network retry values are tunable and become milliseconds", () => {
   const t = parseConfigFiles(
     JSON.stringify({
@@ -604,13 +572,6 @@ test("maxConcurrent: 0, negative, fractional and non-numbers are refused by name
   expect(() => parseConfigFiles(JSON.stringify({ ...full, maxConcurrent: 0 }))).toThrow(
     "maxConcurrent",
   );
-});
-
-test("loadMaxConcurrent reads the file", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "al-cfg-"));
-  const path = join(dir, "c.json");
-  await writeFile(path, JSON.stringify({ projects: [full], maxConcurrent: 4 }), { mode: 0o600 });
-  expect(await loadMaxConcurrent(path)).toBe(4);
 });
 
 test("workspaceMode defaults to local, accepts daemon with repo.url, and rejects bad values or missing repo.url", () => {
@@ -969,4 +930,68 @@ test("deliveryRepoParentDir maps owner/repo under <baseDir>/repos/<owner>/<repo>
   expect(() => deliveryRepoParentDir("/data/loop", "../escape")).toThrow();
   expect(() => deliveryRepoParentDir("/data/loop", "a/../b")).toThrow();
   expect(() => deliveryRepoParentDir("/data/loop", "repository")).toThrow();
+});
+
+describe("projectConfigFile (CYC-610)", () => {
+  const base = {
+    projectKey: "CYC",
+    planUrl: "https://plan.test/api/mcp",
+    planKey: "secret-plan-key",
+    repo: {
+      forge: "github" as const,
+      url: "https://github.com/acme/cycle",
+      defaultBranch: "trunk",
+      token: null,
+    },
+    settings: { devAgent: "codex", repo: { ciChecks: ["check"] }, tuning: { maxFixRounds: 4 } },
+  };
+
+  test("a stored Project is a daemon-mode config with its settings, repository and default branch", () => {
+    expect(projectConfigFile(base)).toMatchObject({
+      projectKey: "CYC",
+      planKey: "secret-plan-key",
+      workspaceMode: "daemon",
+      repoRoot: "@repo/acme/cycle",
+      devAgent: "codex",
+      tuning: { maxFixRounds: 4 },
+      repo: {
+        url: "https://github.com/acme/cycle",
+        forge: "github",
+        defaultBranch: "trunk",
+        ciChecks: ["check"],
+      },
+    });
+  });
+
+  test("settings may not carry what cloud keeps as columns or what only fits one machine, nor a misspelt field", () => {
+    for (const settings of [
+      { planKey: "x" },
+      { repoRoot: "/srv/cycle" },
+      { stateDir: "/srv/state" },
+      { repo: { url: "https://github.com/other/repo" } },
+      { devAgnet: "codex" },
+    ]) {
+      expect(() => projectConfigFile({ ...base, settings })).toThrow(/invalid settings/);
+    }
+  });
+
+  test("checked like a loop.json entry, and the message never holds a key", () => {
+    const gitlab = {
+      ...base,
+      repo: {
+        ...base.repo,
+        forge: "gitlab" as const,
+        url: "https://gitlab.example.com/acme/cycle",
+      },
+    };
+    expect(() => projectConfigFile(gitlab)).toThrow(/repo.token is required/);
+    expect(() =>
+      projectConfigFile({ ...base, repo: { ...base.repo, defaultBranch: "--upload-pack=x" } }),
+    ).toThrow(/defaultBranch/);
+    try {
+      projectConfigFile(gitlab);
+    } catch (error) {
+      expect(String(error)).not.toContain("secret-plan-key");
+    }
+  });
 });

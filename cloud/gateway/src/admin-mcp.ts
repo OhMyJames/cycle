@@ -1,7 +1,19 @@
 import { z } from "zod";
 import type { Authenticator } from "./auth.ts";
+import {
+  configFileOf,
+  DEFAULT_PLAN_URL,
+  type LoopControlPlane,
+  PROJECT_KEY_PATTERN,
+} from "./loop-control.ts";
 import { sha256Hex } from "./oidc-broker.ts";
-import type { GatewayStore, GatewayTokenRecord, GuardError } from "./store/types.ts";
+import type {
+  GatewayStore,
+  GatewayTokenRecord,
+  GuardError,
+  ProjectInput,
+  ProjectRecord,
+} from "./store/types.ts";
 import { EXECUTOR_TOKEN_SCOPE, generateGatewayToken } from "./tokens.ts";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -23,6 +35,17 @@ const RpcRequest = z.object({
 const Status = z.enum(["active", "disabled"]);
 const Role = z.enum(["admin", "member"]);
 const Id = z.number().int().positive();
+/** An itsaplan project key: `CYC`, or `<team>.KEY` when the bare key is ambiguous. */
+const ProjectKey = z
+  .string()
+  .trim()
+  .regex(PROJECT_KEY_PATTERN, "not an itsaplan project key")
+  .max(64);
+const Forge = z.enum(["github", "gitlab"]);
+const Secret = z.string().trim().min(1).max(4096);
+const Settings = z.record(z.string(), z.unknown());
+const SETTINGS_HELP =
+  "settings: every other loop setting as written in a loop.json entry (devAgent, qaAgent, reviewAgent, models and efforts, workers, research, design, planning, prReview, operator, concurrency, tuning, daemonUpdateHoldMinutes, autoLabel, featureType, bugType, repo.mergeMethod, repo.ciChecks); left out means the defaults.";
 
 type Tool = {
   name: string;
@@ -88,9 +111,75 @@ const TOOLS = {
     "List loop:executor tokens with owner eligibility and connection status (metadata only, never plaintext or hash). Optional: includeRevoked (default false).",
     z.object({ includeRevoked: z.boolean().optional() }),
   ),
+  list_projects: defineTool(
+    "list_projects",
+    "List Projects with their itsaplan link, repository, settings, members and whether the Loop is running them. Never returns the itsaplan key or the repository token, only whether they are set.",
+    z.object({}),
+  ),
+  create_project: defineTool(
+    "create_project",
+    `Link an existing itsaplan project as a Cycle Project; the Loop starts running it at once. key is the itsaplan project key. planKey is an itsaplan API key for that project (kept on the server, never returned). repo.token is required for GitLab. ${SETTINGS_HELP}`,
+    z.object({
+      key: ProjectKey,
+      name: z.string().trim().min(1).max(100),
+      planKey: Secret,
+      planUrl: z.url().optional(),
+      repo: z.object({
+        forge: Forge,
+        url: z.string().trim().min(1).max(500),
+        defaultBranch: z.string().trim().min(1).max(200).optional(),
+        token: Secret.optional(),
+      }),
+      settings: Settings.optional(),
+    }),
+  ),
+  update_project: defineTool(
+    "update_project",
+    `Change a Project. Only the fields given change; settings, when given, replaces the whole settings object (read it with list_projects first). repo.token: null removes it. The Loop picks up a change when the Project's current step ends; a change to settings.tuning only applies from the next step without a restart. ${SETTINGS_HELP}`,
+    z.object({
+      key: ProjectKey,
+      name: z.string().trim().min(1).max(100).optional(),
+      planKey: Secret.optional(),
+      planUrl: z.url().optional(),
+      repo: z
+        .object({
+          forge: Forge.optional(),
+          url: z.string().trim().min(1).max(500).optional(),
+          defaultBranch: z.string().trim().min(1).max(200).optional(),
+          token: Secret.nullable().optional(),
+        })
+        .optional(),
+      settings: Settings.optional(),
+    }),
+  ),
+  delete_project: defineTool(
+    "delete_project",
+    "Remove a Project and its members from Cycle. The Loop stops it when its current step ends. The itsaplan project and the Loop's run history are kept; creating the same key again picks the history up.",
+    z.object({ key: ProjectKey }),
+  ),
+  add_project_member: defineTool(
+    "add_project_member",
+    "Let a user see a Project (its board, runs and timeline). Admins see every Project without being members.",
+    z.object({ key: ProjectKey, userId: z.string().min(1) }),
+  ),
+  remove_project_member: defineTool(
+    "remove_project_member",
+    "Stop a user from seeing a Project. Takes effect on their next request.",
+    z.object({ key: ProjectKey, userId: z.string().min(1) }),
+  ),
 } as const;
 
 type ToolName = keyof typeof TOOLS;
+
+/** Checks a Project the way the Loop will read it; the message never holds the keys. */
+const checkProject = (input: ProjectInput): string | null => {
+  try {
+    configFileOf(input);
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : "invalid project";
+  }
+};
 
 const tokenMeta = (t: GatewayTokenRecord) => ({
   id: t.id,
@@ -121,8 +210,36 @@ export function createAdminMcp(deps: {
     queued?: boolean;
   }[];
   listDegradedProjects?: () => readonly { projectKey: string; reason: string; at: string }[];
+  loop?: Pick<LoopControlPlane, "projectsChanged" | "runningProjects" | "degradedProjects">;
 }): AdminMcp {
   const { store, auth } = deps;
+
+  /** What an admin sees of a Project: never the itsaplan key or the repository token. */
+  const projectView = (p: ProjectRecord) => {
+    const running = new Set(deps.loop?.runningProjects() ?? []);
+    const degraded = deps.loop?.degradedProjects().find((d) => d.projectKey === p.key);
+    return {
+      key: p.key,
+      name: p.name,
+      planUrl: p.planUrl,
+      hasPlanKey: p.planKey !== "",
+      repo: {
+        forge: p.repo.forge,
+        url: p.repo.url,
+        defaultBranch: p.repo.defaultBranch,
+        hasToken: p.repo.token !== null,
+      },
+      settings: p.settings,
+      members: store.listProjectMembers(p.key).map((m) => {
+        const user = store.getUserById(m.userId);
+        return { userId: m.userId, email: user?.email ?? null, name: user?.name ?? null };
+      }),
+      running: running.has(p.key),
+      ...(degraded !== undefined ? { problem: degraded.reason, problemAt: degraded.at } : {}),
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt,
+    };
+  };
 
   type Outcome = { result: unknown; isError?: boolean };
   const fail = (message: string): Outcome => ({ result: { error: message }, isError: true });
@@ -307,6 +424,140 @@ export function createAdminMcp(deps: {
               : {}),
           },
         };
+      }
+      case "list_projects": {
+        TOOLS.list_projects.schema.parse(args);
+        return { result: { projects: store.listProjects().map(projectView) } };
+      }
+      case "create_project": {
+        const a = TOOLS.create_project.schema.parse(args) as {
+          key: string;
+          name: string;
+          planKey: string;
+          planUrl?: string;
+          repo: { forge: "github" | "gitlab"; url: string; defaultBranch?: string; token?: string };
+          settings?: Record<string, unknown>;
+        };
+        const input: ProjectInput = {
+          key: a.key,
+          name: a.name,
+          planKey: a.planKey,
+          planUrl: a.planUrl ?? DEFAULT_PLAN_URL,
+          repo: {
+            forge: a.repo.forge,
+            url: a.repo.url,
+            defaultBranch: a.repo.defaultBranch ?? "main",
+            token: a.repo.token ?? null,
+          },
+          settings: a.settings ?? {},
+        };
+        const problem = checkProject(input);
+        if (problem !== null) return fail(problem);
+        const created = store.createProject(input);
+        if (created === "exists") return fail(`project ${a.key} already exists`);
+        store.addAuditLog({
+          actorUserId: actor,
+          action: "project.created",
+          targetType: "project",
+          targetId: a.key,
+          meta: { forge: input.repo.forge },
+        });
+        deps.loop?.projectsChanged(a.key);
+        return { result: projectView(created) };
+      }
+      case "update_project": {
+        const a = TOOLS.update_project.schema.parse(args) as {
+          key: string;
+          name?: string;
+          planKey?: string;
+          planUrl?: string;
+          repo?: {
+            forge?: "github" | "gitlab";
+            url?: string;
+            defaultBranch?: string;
+            token?: string | null;
+          };
+          settings?: Record<string, unknown>;
+        };
+        const current = store.getProject(a.key);
+        if (current === null) return fail(`project ${a.key} not found`);
+        const input: ProjectInput = {
+          key: current.key,
+          name: a.name ?? current.name,
+          planKey: a.planKey ?? current.planKey,
+          planUrl: a.planUrl ?? current.planUrl,
+          repo: {
+            forge: a.repo?.forge ?? current.repo.forge,
+            url: a.repo?.url ?? current.repo.url,
+            defaultBranch: a.repo?.defaultBranch ?? current.repo.defaultBranch,
+            token: a.repo?.token === undefined ? current.repo.token : a.repo.token,
+          },
+          settings: a.settings ?? current.settings,
+        };
+        const problem = checkProject(input);
+        if (problem !== null) return fail(problem);
+        const updated = store.updateProject(input);
+        if (updated === "not_found") return fail(`project ${a.key} not found`);
+        // Names of what changed, never the values: two of them are secrets.
+        const changed = [
+          ...(a.name !== undefined ? ["name"] : []),
+          ...(a.planKey !== undefined ? ["planKey"] : []),
+          ...(a.planUrl !== undefined ? ["planUrl"] : []),
+          ...Object.keys(a.repo ?? {}).map((k) => `repo.${k}`),
+          ...(a.settings !== undefined ? ["settings"] : []),
+        ];
+        store.addAuditLog({
+          actorUserId: actor,
+          action: "project.updated",
+          targetType: "project",
+          targetId: a.key,
+          meta: { changed },
+        });
+        deps.loop?.projectsChanged(a.key);
+        return { result: projectView(updated) };
+      }
+      case "delete_project": {
+        const a = TOOLS.delete_project.schema.parse(args) as { key: string };
+        if (!store.deleteProject(a.key)) return fail(`project ${a.key} not found`);
+        store.addAuditLog({
+          actorUserId: actor,
+          action: "project.deleted",
+          targetType: "project",
+          targetId: a.key,
+        });
+        deps.loop?.projectsChanged(a.key);
+        return { result: { key: a.key, deleted: true } };
+      }
+      case "add_project_member": {
+        const a = TOOLS.add_project_member.schema.parse(args) as { key: string; userId: string };
+        const r = store.addProjectMember(a.key, a.userId);
+        if (r === "project_not_found") return fail(`project ${a.key} not found`);
+        if (r === "user_not_found") return fail(`user ${a.userId} not found`);
+        store.addAuditLog({
+          actorUserId: actor,
+          action: "project.member_added",
+          targetType: "project",
+          targetId: a.key,
+          meta: { userId: a.userId },
+        });
+        return { result: { key: a.key, userId: a.userId, member: true } };
+      }
+      case "remove_project_member": {
+        const a = TOOLS.remove_project_member.schema.parse(args) as {
+          key: string;
+          userId: string;
+        };
+        if (store.getProject(a.key) === null) return fail(`project ${a.key} not found`);
+        if (!store.removeProjectMember(a.key, a.userId))
+          return fail(`user ${a.userId} is not a member of ${a.key}`);
+        store.addAuditLog({
+          actorUserId: actor,
+          action: "project.member_removed",
+          targetType: "project",
+          targetId: a.key,
+          meta: { userId: a.userId },
+        });
+        return { result: { key: a.key, userId: a.userId, member: false } };
       }
     }
   };

@@ -56,6 +56,8 @@ describe("migrations", () => {
       "audit_logs",
       "auth_sessions",
       "gateway_tokens",
+      "project_members",
+      "projects",
       "user_identities",
       "users",
     ]);
@@ -306,5 +308,57 @@ describe("audit logs", () => {
       true,
     );
     expect(store.listAuditLogs({ userId: u.id, limit: 200 })).toHaveLength(200);
+  });
+});
+
+describe("projects (CYC-610)", () => {
+  const project = (key: string) => ({
+    key,
+    name: key,
+    planUrl: "https://plan.test/api/mcp",
+    planKey: `k-${key}`,
+    repo: {
+      forge: "github" as const,
+      url: `https://github.com/acme/${key}`,
+      defaultBranch: "main",
+      token: null,
+    },
+    settings: { devAgent: "codex" },
+  });
+
+  test("create refuses a used key; update replaces everything but the key and createdAt", () => {
+    const created = store.createProject(project("CYC"));
+    expect(created).toMatchObject({ key: "CYC", settings: { devAgent: "codex" } });
+    expect(store.createProject(project("CYC"))).toBe("exists");
+    tick();
+    const updated = store.updateProject({
+      ...project("CYC"),
+      name: "Cycle",
+      repo: { ...project("CYC").repo, token: "t" },
+      settings: {},
+    });
+    expect(updated).toMatchObject({ name: "Cycle", repo: { token: "t" }, settings: {} });
+    expect(updated !== "not_found" && updated.createdAt).toBe(
+      created !== "exists" && created.createdAt,
+    );
+    expect(store.updateProject(project("NOPE"))).toBe("not_found");
+  });
+
+  test("members: idempotent add, unknown user or project refused, removed with the project", () => {
+    const u = login("u1");
+    store.createProject(project("CYC"));
+    store.createProject(project("OPS"));
+    expect(store.addProjectMember("CYC", u.id)).toBe("ok");
+    expect(store.addProjectMember("CYC", u.id)).toBe("ok");
+    expect(store.addProjectMember("CYC", "nobody")).toBe("user_not_found");
+    expect(store.addProjectMember("NOPE", u.id)).toBe("project_not_found");
+    expect(store.addProjectMember("OPS", u.id)).toBe("ok");
+    expect(store.listProjectMembers("CYC").map((m) => m.userId)).toEqual([u.id]);
+    expect(store.listProjectKeysOfMember(u.id)).toEqual(["CYC", "OPS"]);
+    expect(store.deleteProject("OPS")).toBe(true);
+    expect(store.listProjectKeysOfMember(u.id)).toEqual(["CYC"]);
+    expect(store.removeProjectMember("CYC", u.id)).toBe(true);
+    expect(store.removeProjectMember("CYC", u.id)).toBe(false);
+    expect(store.deleteProject("OPS")).toBe(false);
   });
 });

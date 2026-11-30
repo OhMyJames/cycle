@@ -1,8 +1,9 @@
 # Agent Note: The Loop server is started as a process and stopped with signals, with no config switch or protocol method
 
-Status: accepted
+Status: superseded
 Date: 2026-11-26
 Basis: CYC-456, which left "config switch, command line or process supervisor" open in the CYC-381 Design; docs/protocol.md §17.
+Superseded by: [Projects in the gateway store; no standalone Loop](2026-11-30-cloud-projects-store-and-member-scope.md)
 
 ## Problem
 

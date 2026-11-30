@@ -18,6 +18,7 @@ describe("loadConfig", () => {
       port: 8787,
       clientId: "cycle-desktop",
       adminEmails: [],
+      loopEnabled: true,
     });
     expect(c.upstream.issuer).toBe(up.CYCLE_GATEWAY_UPSTREAM_ISSUER);
   });
@@ -42,5 +43,10 @@ describe("loadConfig", () => {
       "a@x.io",
       "b@x.io",
     ]);
+  });
+  test("CYCLE_GATEWAY_LOOP=off (or false, 0, no, disabled) pauses the Loop; anything else leaves it on", () => {
+    for (const off of [" OFF ", "false", "0", "no", "disabled"])
+      expect(load({ CYCLE_GATEWAY_LOOP: off }).loopEnabled).toBe(false);
+    expect(load({ CYCLE_GATEWAY_LOOP: "on" }).loopEnabled).toBe(true);
   });
 });

@@ -6,18 +6,11 @@
   "exports": {
     ".": "./src/index.ts"
   },
-  "description": "The Loop server (CYC-386) and the Loop pipeline CLI (CYC-318): runs infra.CYC work items through Dev, independent QA and a pull request.",
+  "description": "The Loop (CYC-386): runs work items through Dev, independent QA and a pull request. Embedded in cloud/gateway (CYC-595, CYC-610); there is no standalone process.",
   "dependencies": {
     "@cycle/client": "workspace:*",
     "@cycle/protocol": "workspace:*",
     "zod": "catalog:"
-  },
-  "scripts": {
-    "start": "bun src/cli.ts",
-    "pipeline": "bun src/pipeline-cli.ts",
-    "supervisor": "bun src/supervisor/main.ts",
-    "supervisor:ctl": "bun src/supervisor/ctl.ts",
-    "supervisor:install": "bun src/supervisor/install.ts"
   },
   "devDependencies": {
     "@cycle/daemon": "workspace:*"

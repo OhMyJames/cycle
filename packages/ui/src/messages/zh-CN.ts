@@ -753,7 +753,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.keyMoved": "itsaplan key 已改由 Loop 保管",
   "loop.loading": "正在读取看板",
   "loop.noProjects.title": "还没有项目",
-  "loop.noProjects.body": "Loop 服务里没有项目。在它的 loop.json 里加一个，然后重新读取。",
+  "loop.noProjects.body": "你还没有加入任何项目。请管理员把你加进项目，然后重新读取。",
   "loop.search": "搜索工单",
   "loop.search.clear": "清空搜索",
   "loop.filter.priority": "优先级",
