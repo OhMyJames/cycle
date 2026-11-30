@@ -37,3 +37,6 @@ __screenshots__/
 **/src/styles/built.css
 **/src/styles/fonts/
 packages/ui/gallery/shots
+
+# local prototypes
+demo/
