@@ -24,5 +24,5 @@ iconmcp 已装为 MCP(`claude mcp add --transport http iconmcp https://iconmcp.c
 
 ## 应用图标
 
-`apps/desktop/assets/icon.svg` 是源文件(iconmcp 的 `agent-loop`,放在靛蓝渐变的圆角方块上),
+`apps/desktop/assets/icon.svg` 是源文件(Cycle 的四色标志放在白色圆角方块上,规则见 `docs/brand/README.md`),
 `bun run scripts/icon.ts`(在 `apps/desktop` 下)生成 `icon.icns`。改了 SVG 就重新生成并一起提交。
