@@ -2,10 +2,12 @@
 // sessions in, and one state with one way on when something stands between it and its first message.
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test } from "vitest";
-import { userEvent } from "vitest/browser";
+import { cdp, userEvent } from "vitest/browser";
+import type { SessionSnapshot } from "../../src/api.ts";
+import { applyUpdate, emptyConversation } from "../../src/model/index.ts";
 import { fakeBridge, summary } from "../fake-bridge.ts";
 import { chosenFolder, openFolders } from "./blank.ts";
-import { boxText, press, ready, write } from "./box.ts";
+import { boxText, press, ready, sleep, write } from "./box.ts";
 import { mountApp } from "./mount.tsx";
 import { renderApp } from "./render-app.tsx";
 
@@ -384,4 +386,130 @@ test("selecting an unavailable agy agent disables sending and shows the install 
   const before = asked;
   await user.click(screen.getByRole("button", { name: "Check again" }));
   await waitFor(() => expect(asked).toBeGreaterThan(before));
+});
+
+const userSnapshot = (text: string): SessionSnapshot => ({
+  conversation: applyUpdate(emptyConversation(), {
+    sessionUpdate: "user_message",
+    messageId: "m1",
+    content: [{ type: "text", text }],
+  } as never),
+  permissions: [],
+  version: 1,
+});
+
+test("promoting a blank session keeps composer focus, collapses blank-where while starting, and avoids layout jump", async () => {
+  let resolveOpen: (snapshot: SessionSnapshot) => void = () => {};
+  const { user } = await mount((script) => {
+    script.bridge.openSession = () =>
+      new Promise<SessionSnapshot>((resolve) => {
+        resolveOpen = resolve;
+      });
+  });
+  await newSession(user);
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  await ready(box);
+  await write(box, "Ship the release");
+  await press(box, "Enter");
+
+  // While openSession is pending, the blank stage is starting with the first message visible and blank-where collapsed.
+  expect(await screen.findByText("Ship the release")).toBeTruthy();
+  const stage = document.querySelector<HTMLElement>('[data-slot="blank-stage"]');
+  expect(stage?.hasAttribute("data-starting")).toBe(true);
+  expect(stage?.hasAttribute("data-settling")).toBe(true);
+  const where = document.querySelector<HTMLElement>('[data-slot="blank-where"]');
+  expect(where).not.toBeNull();
+  expect(where?.getBoundingClientRect().height).toBe(0);
+  expect(getComputedStyle(where as Element).opacity).toBe("0");
+
+  // Wait for the 200ms composer settle animation to finish, then record resting coordinates before promotion.
+  await sleep(260);
+  const startingComposerBox = document
+    .querySelector<HTMLElement>('[data-slot="composer-box"]')
+    ?.getBoundingClientRect();
+  const startingMessage = screen.getByText("Ship the release").getBoundingClientRect();
+  if (startingComposerBox === undefined) throw new Error("no starting composer box");
+
+  resolveOpen(userSnapshot("Ship the release"));
+  await waitFor(() => expect(document.querySelector('[data-slot="blank-stage"]')).toBeNull());
+
+  // Formal session composer holds focus, accepts immediate typing, and lands at the same resting coordinates without a jump.
+  const formalBox = await screen.findByRole("textbox", { name: "Message" });
+  await waitFor(() => expect(document.activeElement).toBe(formalBox));
+  expect(formalBox.getAttribute("contenteditable")).toBe("true");
+  const formalComposerBox = document
+    .querySelector<HTMLElement>('[data-slot="composer-box"]')
+    ?.getBoundingClientRect();
+  const formalMessage = screen.getByText("Ship the release").getBoundingClientRect();
+  if (formalComposerBox === undefined) throw new Error("no formal composer box");
+  expect(Math.abs(formalComposerBox.top - startingComposerBox.top)).toBeLessThanOrEqual(2);
+  expect(Math.abs(formalComposerBox.bottom - startingComposerBox.bottom)).toBeLessThanOrEqual(2);
+  expect(Math.abs(formalMessage.top - startingMessage.top)).toBeLessThanOrEqual(2);
+  await user.keyboard("follow up");
+  await waitFor(() => expect(boxText(formalBox)).toBe("follow up"));
+});
+
+test("promoting a blank session does not steal focus if the user moved focus to the sidebar while starting", async () => {
+  let resolveOpen: (snapshot: SessionSnapshot) => void = () => {};
+  const { user } = await mount((script) => {
+    script.bridge.openSession = () =>
+      new Promise<SessionSnapshot>((resolve) => {
+        resolveOpen = resolve;
+      });
+  });
+  await newSession(user);
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  await ready(box);
+  await write(box, "Check focus");
+  await press(box, "Enter");
+  expect(await screen.findByText("Check focus")).toBeTruthy();
+
+  const searchButton = screen.getByRole("button", { name: /Search/ });
+  searchButton.focus();
+  expect(document.activeElement).toBe(searchButton);
+
+  resolveOpen(userSnapshot("Check focus"));
+  await waitFor(() => expect(document.querySelector('[data-slot="blank-stage"]')).toBeNull());
+  expect(document.activeElement).toBe(searchButton);
+});
+
+test("under prefers-reduced-motion: reduce, entering starting skips composer displacement animation", async () => {
+  await cdp().send("Emulation.setEmulatedMedia", {
+    features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+  });
+  try {
+    let resolveOpen: (snapshot: SessionSnapshot) => void = () => {};
+    const { user } = await mount((script) => {
+      script.bridge.openSession = () =>
+        new Promise<SessionSnapshot>((resolve) => {
+          resolveOpen = resolve;
+        });
+    });
+    await newSession(user);
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    await ready(box);
+    await write(box, "Quiet transition");
+    await press(box, "Enter");
+
+    expect(await screen.findByText("Quiet transition")).toBeTruthy();
+    const stage = document.querySelector<HTMLElement>('[data-slot="blank-stage"]');
+    expect(stage?.hasAttribute("data-starting")).toBe(true);
+    expect(stage?.hasAttribute("data-settling")).toBe(false);
+    const composer = document.querySelector<HTMLElement>('[data-slot="composer"]');
+    expect(getComputedStyle(composer as Element).animationName).toBe("none");
+    const startingBox = document
+      .querySelector<HTMLElement>('[data-slot="composer-box"]')
+      ?.getBoundingClientRect();
+    if (startingBox === undefined) throw new Error("no composer box");
+
+    resolveOpen(userSnapshot("Quiet transition"));
+    await waitFor(() => expect(document.querySelector('[data-slot="blank-stage"]')).toBeNull());
+    const formalBox = document
+      .querySelector<HTMLElement>('[data-slot="composer-box"]')
+      ?.getBoundingClientRect();
+    if (formalBox === undefined) throw new Error("no formal composer box");
+    expect(Math.abs(formalBox.top - startingBox.top)).toBeLessThanOrEqual(2);
+  } finally {
+    await cdp().send("Emulation.setEmulatedMedia", { features: [] });
+  }
 });
