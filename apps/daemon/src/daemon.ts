@@ -28,6 +28,9 @@ import {
   CONNECTORS_CHANGED,
   CycleErrorCode,
   type DaemonUpdateState,
+  DOC_CHANGED,
+  type DocJob,
+  type DocOutcome,
   META,
   NOTIFICATIONS,
   PLAN_USAGE_CHANGED,
@@ -1554,6 +1557,10 @@ export class Daemon {
       (state.state === "running" || state.state === "idle" || state.state === "requires_action")
     )
       session.agentState = state.state;
+    // What the agent says in a turn that answers a comment on a document, kept as it comes (before it is written, so the
+    // turn's end finds all of it). Only the session's own: a sub-agent's words are not the answer.
+    if (session.turnDoc !== undefined && kind === "agent_message_chunk")
+      this.#noteSaid(session.turnDoc, update);
     if (!this.#persistUpdate(session, update)) return;
     const ended = turnEnd(update);
     if (ended !== undefined) this.#onTurnEnd(session, ended);
@@ -1591,6 +1598,8 @@ export class Daemon {
 
   /** A turn ended (an idle that says why, not a snapshot): it is logged, what is queued goes on, and a stale agent can go. */
   #onTurnEnd(session: Session, ended: TurnEnd): void {
+    // Before what waits is sent: the next turn may be another comment's, and takes the place of this one.
+    this.#finishDoc(session, ended.stopReason);
     // How it ended, and the code of a failure: what the agent said about it is in the history, not here.
     if (ended.stopReason === "error")
       this.#log.warn("turn_ended", {
@@ -1675,9 +1684,24 @@ export class Daemon {
       session.heldReason ??= reason;
       return;
     }
-    const returned = session.queue;
+    // A comment on a document is not handed back to a box to be typed again: it is told it was not done.
+    const returned = session.queue.filter((e) => e.doc === undefined);
+    for (const e of session.queue)
+      if (e.doc !== undefined)
+        this.#answerDoc(
+          session,
+          e.doc,
+          reason === "cancelled" ? "cancelled" : "failed",
+          reason === "cancelled"
+            ? "Stopped before the agent started on this."
+            : "This was not given to the agent.",
+        );
     session.queue = [];
     session.heldReason = undefined;
+    if (returned.length === 0) {
+      void this.#publishQueue(session);
+      return;
+    }
     const returnId = randomUUID();
     const batch = { returned, reason, durable: false };
     session.returns.set(returnId, batch);
@@ -1751,10 +1775,13 @@ export class Daemon {
     session.agentState = "running";
     // A new turn: its end, or its failure, is to be put on record (the one before left this set).
     session.turnEnded = false;
+    session.turnDoc =
+      next.doc === undefined ? undefined : { job: next.doc, said: new Map(), lastId: undefined };
     this.#send(session, asPrompt(next.prompt)).catch((error: unknown) => {
       this.#promptFailed(session, error);
-      // It did not go, and what was behind it must not go past it: all of it is handed back, in order.
-      session.queue.unshift(next);
+      // It did not go, and what was behind it must not go past it: all of it is handed back, in order. A comment on a
+      // document is not: the failure has been written to it (`promptFailed`), and it is not the person's to type again.
+      if (next.doc === undefined) session.queue.unshift(next);
       this.#returnQueue(session, "error");
     });
   }
@@ -2195,6 +2222,71 @@ export class Daemon {
     });
   }
 
+  /** Keeps what the agent says of the comment's turn, by message: the last message is the answer. */
+  #noteSaid(turn: NonNullable<Session["turnDoc"]>, update: SessionUpdate): void {
+    const u = update as { messageId?: unknown; content?: { type?: unknown; text?: unknown } };
+    if (u.content?.type !== "text" || typeof u.content.text !== "string") return;
+    const id = typeof u.messageId === "string" ? u.messageId : "";
+    turn.said.set(id, (turn.said.get(id) ?? "") + u.content.text);
+    turn.lastId = id;
+  }
+
+  /**
+   * A turn that was the agent's answer to a comment on a document has ended: what it said is written where the comment
+   * is (docs/protocol.md §8 "文档批注"). A turn that did not end well leaves no half an answer there, only why.
+   */
+  #finishDoc(session: Session, stopReason: string): void {
+    const turn = session.turnDoc;
+    if (turn === undefined) return;
+    session.turnDoc = undefined;
+    if (stopReason === "end_turn") {
+      const said = (turn.lastId === undefined ? "" : (turn.said.get(turn.lastId) ?? "")).trim();
+      this.#answerDoc(
+        session,
+        turn.job,
+        turn.job.intent === "edit" ? "edited" : "answered",
+        said === "" ? "The agent finished without writing a reply." : said,
+      );
+    } else if (stopReason === "cancelled") {
+      this.#answerDoc(session, turn.job, "cancelled", "Stopped before the agent finished.");
+    } else {
+      this.#answerDoc(
+        session,
+        turn.job,
+        "failed",
+        "The agent could not finish this: it stopped with an error.",
+      );
+    }
+  }
+
+  /** Writes the agent's side of a comment, then tells the clients. A thread is resolved only by a change that was made. */
+  #answerDoc(session: Session, job: DocJob, outcome: DocOutcome, text: string): void {
+    void this.#docs
+      .reply(this.#cwdOf(session.id), job.path, job.commentId, {
+        text,
+        author: { name: session.entry.agent, kind: "agent" },
+        resolve: outcome === "edited",
+      })
+      .then(({ version }) => {
+        this.#log.info("doc_turn_done", { session: session.id, outcome });
+        this.#clients.broadcast(DOC_CHANGED, {
+          sessionId: session.id,
+          path: job.path,
+          version,
+          comment: { commentId: job.commentId, outcome },
+        });
+      })
+      .catch((error: unknown) => {
+        // The paths and the words are the person's: only why it could not be written.
+        const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason;
+        this.#log.warn("doc_turn_unwritten", {
+          session: session.id,
+          outcome,
+          reason: typeof reason === "string" ? reason : "error",
+        });
+      });
+  }
+
   /**
    * A turn that ended in failure the agent did not report (it exited, or the prompt could not be sent) is put on record
    * as the end of the turn, once: that record is what makes the session unread. The list is announced again after it
@@ -2203,6 +2295,7 @@ export class Daemon {
   #endTurnWithError(session: Session, code: number, message: string): void {
     if (session.turnEnded) return;
     session.turnEnded = true;
+    this.#finishDoc(session, "error");
     void this.#write(session, {
       kind: "update",
       data: {
@@ -2350,6 +2443,8 @@ export class Daemon {
       definition: (id) => this.#definition(id),
       session: (sessionId) => this.#session(sessionId),
       cwdOf: (sessionId) => this.#cwdOf(sessionId),
+      abandonDoc: (session, job) =>
+        this.#answerDoc(session, job, "cancelled", "Taken back before the agent started on this."),
       watch: (session) => this.#watch(session),
       startAgent: (session, create) => this.#startAgent(session, "new", create),
       ensureAgent: (session) => this.#ensureAgent(session),

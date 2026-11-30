@@ -15,6 +15,7 @@ import type {
   AgentRuntimePatchValue,
   AgentSetupSnapshot,
   DaemonUpdateState,
+  DocJob,
   PlanUsage,
   QueueEntry,
   QueueReason,
@@ -114,6 +115,8 @@ export type Core = {
     session: Session,
     back?: { returnId: string; returned: QueueEntry[]; reason: QueueReason },
   ): Promise<boolean>;
+  /** A comment on a document whose prompt will not run: the document is told so (docs/protocol.md §8 "文档批注"). */
+  abandonDoc(session: Session, job: DocJob): void;
   /** Hands everything waiting back to the clients. */
   returnQueue(session: Session, reason: QueueReason, force?: boolean): void;
   /** Whether the daemon is draining for an update: no new turn starts. */
