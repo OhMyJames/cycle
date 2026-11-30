@@ -1,5 +1,5 @@
 import type { CriteriaBook } from "../../criteria.ts";
-import { tail } from "../../engine/flow.ts";
+import { head, tail } from "../../engine/flow.ts";
 import { deadlineFor, recordHeartbeat } from "../../engine/heartbeat.ts";
 import { mayMerge } from "../../guard/merge-gate.ts";
 import { collectGraphHints, unexpectedChangedFiles } from "../../hygiene.ts";
@@ -25,8 +25,8 @@ export async function review(
   const { config, store } = h.d;
   const worktree = h.need(run.worktree ?? undefined);
   const prUrl = h.need(run.dev.prUrl ?? undefined);
-  const head = await h.d.workspace.head(where(h, worktree));
-  const headSha = head.ok ? head.sha : "";
+  const gitHead = await h.d.workspace.head(where(h, worktree));
+  const headSha = gitHead.ok ? gitHead.sha : "";
 
   // The review itself is the review task's: it confirms CI for this exact HEAD with GitHub, runs the read-only
   // sessions and keeps the conclusion for the commit. This flow acts on the conclusion.
@@ -106,7 +106,7 @@ export async function review(
       : headSha === ""
         ? ({
             kind: "unavailable",
-            reason: `读取 HEAD 提交失败：${tail(head.ok ? "" : head.error)}`,
+            reason: `读取 HEAD 提交失败：${tail(gitHead.ok ? "" : gitHead.error)}`,
           } as const)
         : await reviewTask(h, reviewInput);
   await assertNotClosed(h, run);
@@ -210,10 +210,10 @@ export async function review(
         : "";
       return deliverWith(
         "reject_limit",
-        `已开 PR：${prUrl}\n独立评审拒绝（reject），且已达修复轮数上限（${run.round} 轮），未开启自动合并，升级给人处理：\n${tail(formatted, 1500)}${commentErrorLine}`,
+        `已开 PR：${prUrl}\n独立评审拒绝（reject），且已达修复轮数上限（${run.round} 轮），未开启自动合并，升级给人处理：\n${head(formatted, 1500)}${commentErrorLine}`,
         { decision: "reject_limit", autoMerge: false },
         true,
-        `独立评审拒绝，且已达修复轮数上限（${run.round} 轮）：\n${tail(formatted, 800)}`,
+        `独立评审拒绝，且已达修复轮数上限（${run.round} 轮）：\n${head(formatted, 800)}`,
       );
     }
 

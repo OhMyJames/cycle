@@ -138,6 +138,14 @@ export const branchOf = (number: number) => `auto/cyc-${number}`;
 export const tail = (text: string, max = 800): string =>
   text.length <= max ? text.trim() : `…${text.slice(text.length - max).trim()}`;
 
+/** Keeps the start of a text (e.g. severity-ordered findings) and notes at the end when the rest is omitted. */
+export const head = (text: string, max = 800): string => {
+  const trimmed = text.trim();
+  if (trimmed.length <= max) return trimmed;
+  const kept = trimmed.slice(0, Math.max(0, max)).trimEnd();
+  return `${kept}\n…（后略，共省略 ${trimmed.length - kept.length} 字符）`;
+};
+
 /** The phases as a person reads them, in the comment that says where a run stopped. */
 export const PHASE_NAMES: Record<string, string> = {
   claimed: "领单",

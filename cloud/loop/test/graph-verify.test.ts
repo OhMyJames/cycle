@@ -1,6 +1,7 @@
 // CYC-551: a Dev node's self-test includes the whole-item acceptance, and a failure is fixed in the node's own session.
 import { expect, test } from "bun:test";
 import { CriteriaBook } from "../src/criteria.ts";
+import { head } from "../src/engine/flow.ts";
 import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
 import { type Exec, SessionLost } from "../src/types.ts";
 import { fourDocs, fullFlowIssue, setupFullFlow } from "./full-flow-helpers.ts";
@@ -327,4 +328,127 @@ test("a PR review rejection still appends a fix-1 node and a new Dev session", a
     origin: "fix",
     status: "passed",
   });
+});
+
+test("QA findings over 1500 chars keep leading blocker/major items with an omission hint in the Blocked comment", async () => {
+  const longMinor = "minor detail ".repeat(30);
+  const longQaFail = `${CHECKED}<verdict>${JSON.stringify({
+    pass: false,
+    findings: [
+      {
+        severity: "blocker",
+        where: "packages/core/auth.ts",
+        problem: "critical auth bypass bug",
+        fix: "validate issuer before minting token",
+      },
+      {
+        severity: "major",
+        where: "packages/core/session.ts",
+        problem: "session leak on timeout",
+        fix: "close handle in finally block",
+      },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        severity: "minor",
+        where: `packages/ui/style-${i + 1}.ts`,
+        problem: `${longMinor}#${i + 1}`,
+        fix: "adjust spacing",
+      })),
+      {
+        severity: "minor",
+        where: "packages/ui/tail-only.ts",
+        problem: "TAIL_MINOR_ONLY_SENTINEL",
+        fix: "rename local variable",
+      },
+    ],
+  })}</verdict>`;
+
+  const s = await setupTwoNodes({
+    dev: [done(), done(), done()],
+    qa: [done(longQaFail), done(longQaFail)],
+    review: [done(REVIEW_MERGE)],
+  });
+  const { pipeline } = build(s, { maxFixRounds: 1, failing: () => false });
+  const result = await pipeline.step();
+  expect(result.status).toBe("blocked");
+
+  const comment = s.tracker.comments.find((c) => c.includes("修复了 1 轮仍未通过"));
+  expect(comment).toBeDefined();
+  expect(comment).toContain("[blocker] packages/core/auth.ts: critical auth bypass bug");
+  expect(comment).toContain("[major] packages/core/session.ts: session leak on timeout");
+  expect(comment).not.toContain("TAIL_MINOR_ONLY_SENTINEL");
+  expect(comment).toMatch(/….*省略/);
+});
+
+test("PR review reject_limit over 1500 chars keeps leading blocker/major items with an omission hint", async () => {
+  const longMinor = "minor nitpick ".repeat(30);
+  const longReviewReject = `${CHECKED}<review>${JSON.stringify({
+    decision: "reject",
+    summary: "critical security and correctness issues",
+    reasons: ["token verification is skipped"],
+    findings: [
+      {
+        severity: "blocker",
+        where: "packages/client/src/auth.ts",
+        problem: "skips signature check",
+        fix: "verify signature on every response",
+      },
+      {
+        severity: "major",
+        where: "packages/client/src/retry.ts",
+        problem: "infinite retry loop on 400",
+        fix: "stop retrying on 4xx",
+      },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        severity: "minor",
+        where: `packages/client/src/style-${i + 1}.ts`,
+        problem: `${longMinor}#${i + 1}`,
+        fix: "simplify expression",
+      })),
+      {
+        severity: "minor",
+        where: "packages/client/src/tail.ts",
+        problem: "TAIL_REVIEW_MINOR_SENTINEL",
+        fix: "tidy comment",
+      },
+    ],
+  })}</review>`;
+
+  const s = await setupTwoNodes({
+    dev: [done(), done(), done()],
+    qa: [done(PASS), done(PASS)],
+    review: [done(longReviewReject), done(longReviewReject)],
+  });
+  const { pipeline } = build(s, { maxFixRounds: 1, failing: () => false });
+  const turn = s.sessions.turn.bind(s.sessions);
+  s.world.headSha = "sha-1";
+  s.sessions.turn = async (id, prompt, ctx) => {
+    const out = await turn(id, prompt, ctx);
+    if (ctx.role === "dev" && s.sessions.prompts.filter((p) => p.role === "dev").length === 3)
+      s.world.headSha = "sha-2";
+    return out;
+  };
+
+  expect((await pipeline.step()).status).toBe("delivered");
+
+  const comment = s.tracker.comments.find((c) => c.includes("已达修复轮数上限（1 轮）"));
+  expect(comment).toBeDefined();
+  expect(comment).toContain("[blocker] packages/client/src/auth.ts: skips signature check");
+  expect(comment).toContain("[major] packages/client/src/retry.ts: infinite retry loop on 400");
+  expect(comment).not.toContain("TAIL_REVIEW_MINOR_SENTINEL");
+  expect(comment).toMatch(/….*省略/);
+
+  const notice = (await s.store.notices()).find((n) => n.text.includes("已达修复轮数上限（1 轮）"));
+  expect(notice).toBeDefined();
+  expect(notice?.text).toContain("[blocker] packages/client/src/auth.ts: skips signature check");
+  expect(notice?.text).not.toContain("TAIL_REVIEW_MINOR_SENTINEL");
+  expect(notice?.text).toMatch(/….*省略/);
+});
+
+test("head keeps short text trimmed and truncates long text from the start with an omission hint", () => {
+  expect(head("  short text  ", 20)).toBe("short text");
+  expect(head("a".repeat(20), 20)).toBe("a".repeat(20));
+  const cut = head(`${"A".repeat(15)} ${"B".repeat(20)}`, 16);
+  expect(cut.startsWith("A".repeat(15))).toBe(true);
+  expect(cut).not.toContain("B");
+  expect(cut).toMatch(/\n…（后略，共省略 \d+ 字符）$/);
 });

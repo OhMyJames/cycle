@@ -1,5 +1,5 @@
 import type { CriteriaBook } from "../../criteria.ts";
-import { Blocked, branchOf, type Flow, tail } from "../../engine/flow.ts";
+import { Blocked, branchOf, type Flow, head } from "../../engine/flow.ts";
 import {
   appendQaNode,
   collectUpstreamInputs,
@@ -321,7 +321,7 @@ export async function nextRound(
 ): Promise<void> {
   await h.d.store.event(run.key, "round_failed", { round: run.round });
   if (run.round >= h.d.config.maxFixRounds) {
-    const message = `修复了 ${run.round} 轮仍未通过。最后一次的问题：\n${tail(findings, 1500)}`;
+    const message = `修复了 ${run.round} 轮仍未通过。最后一次的问题：\n${head(findings, 1500)}`;
     // Research put back goes on in the research session with these findings; judging the same reply again would
     // only fail again.
     if (to === "research") {
