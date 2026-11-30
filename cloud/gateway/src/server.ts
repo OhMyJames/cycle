@@ -109,16 +109,11 @@ export function createGatewayHandler(deps: {
       if (path === "/health") {
         if (request.method !== "GET" && request.method !== "HEAD")
           return withHeaders(new Response(null, { status: 405, headers: { allow: "GET, HEAD" } }));
-        const degraded = loop.degradedProjects();
+        // Unauthenticated: only liveness. Project faults go to admins via the admin MCP (CYC-619).
         return withHeaders(
-          new Response(
-            JSON.stringify(
-              degraded.length > 0 ? { ok: true, degradedProjects: degraded } : { ok: true },
-            ),
-            {
-              headers: { "content-type": "application/json", "cache-control": "no-store" },
-            },
-          ),
+          new Response(JSON.stringify({ ok: true }), {
+            headers: { "content-type": "application/json", "cache-control": "no-store" },
+          }),
         );
       }
       if (executorHub !== undefined) {
