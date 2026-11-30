@@ -6,21 +6,22 @@
 
 ## 结构
 
-| 文件                             | 作用                                                                                                                                                                            |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/log/`                       | 事件日志:接口、JSONL 实现、补发(`attach`)                                                                                                                                       |
-| `src/index-file.ts`              | session 索引,整体原子写入                                                                                                                                                       |
-| `src/agents.ts`、`agent-link.ts` | agent 的定义,以及到 agent 的 ACP 连接(daemon 是 client)                                                                                                                         |
-| `src/process-agent.ts`           | 把一个子进程作为 agent 启动,显式环境,不继承                                                                                                                                     |
-| `src/session.ts`                 | 一个已加载的 session 的状态                                                                                                                                                     |
-| `src/daemon.ts`                  | `Daemon` 门面和核心:session 的加载、agent 的启停、日志写入、排队、权限请求,组装面向客户端的应用                                                                                 |
-| `src/facing/`                    | 面向客户端的 ACP 应用,按协议域一个注册模块(连接、session、附着、prompt 与排队、agent、文件与 diff、终端、信任、插件、连接器),都只通过 `core.ts` 的 `Core` 接触 daemon(CYCL-262) |
-| `src/acp.ts`                     | 和 ACP 的类型边界:客户端回答的收窄、`_cycle/*` 方法的结果按 schema 校验(CYCL-259)                                                                                               |
-| `src/clients.ts`                 | 连着的客户端;所有"告诉客户端"的通知都走这里,发不出去会记日志(CYCL-260)                                                                                                          |
-| `src/agent-setup.ts`             | 各 agent 的只读状态探测(`AgentSetupProvider`)、运行时 schema 与三家登录/登出驱动                                                                                                |
-| `src/agent-settings.ts`          | `<数据目录>/agent-settings.json` 原子持久化、per-agent 乐观锁与损坏不覆写保护                                                                                                   |
-| `src/agent-auth.ts`              | 订阅登录/登出流程管理器(互斥锁、连接绑定、单次消费、10 分钟 TTL、断线/退出清理)                                                                                                 |
-| `src/logger.ts`                  | daemon 自己的运行日志:按事件记、过滤凭证、0600、按大小轮转(见"日志")                                                                                                            |
+| 文件                             | 作用                                                                                                                                                                                                |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/log/`                       | 事件日志:接口、JSONL 实现、补发(`attach`)                                                                                                                                                           |
+| `src/index-file.ts`              | session 索引,整体原子写入                                                                                                                                                                           |
+| `src/agents.ts`、`agent-link.ts` | agent 的定义,以及到 agent 的 ACP 连接(daemon 是 client)                                                                                                                                             |
+| `src/process-agent.ts`           | 把一个子进程作为 agent 启动,显式环境,不继承                                                                                                                                                         |
+| `src/session.ts`                 | 一个已加载的 session 的状态                                                                                                                                                                         |
+| `src/daemon.ts`                  | `Daemon` 门面和核心:session 的加载、agent 的启停、日志写入、排队、权限请求,组装面向客户端的应用                                                                                                     |
+| `src/facing/`                    | 面向客户端的 ACP 应用,按协议域一个注册模块(连接、session、附着、prompt 与排队、agent、文件与 diff、终端、信任、插件、连接器、受控 worktree 执行),都只通过 `core.ts` 的 `Core` 接触 daemon(CYCL-262) |
+| `src/worktree-exec.ts`           | 受控 worktree 执行原语(`_cycle/worktree/{verify,git,context}`):隔离临时 `HOME` 验证、加固 Git 与增量 `git bundle` 同步、受控只读上下文(CYC-594)                                                     |
+| `src/acp.ts`                     | 和 ACP 的类型边界:客户端回答的收窄、`_cycle/*` 方法的结果按 schema 校验(CYCL-259)                                                                                                                   |
+| `src/clients.ts`                 | 连着的客户端;所有"告诉客户端"的通知都走这里,发不出去会记日志(CYCL-260)                                                                                                                              |
+| `src/agent-setup.ts`             | 各 agent 的只读状态探测(`AgentSetupProvider`)、运行时 schema 与三家登录/登出驱动                                                                                                                    |
+| `src/agent-settings.ts`          | `<数据目录>/agent-settings.json` 原子持久化、per-agent 乐观锁与损坏不覆写保护                                                                                                                       |
+| `src/agent-auth.ts`              | 订阅登录/登出流程管理器(互斥锁、连接绑定、单次消费、10 分钟 TTL、断线/退出清理)                                                                                                                     |
+| `src/logger.ts`                  | daemon 自己的运行日志:按事件记、过滤凭证、0600、按大小轮转(见"日志")                                                                                                                                |
 
 客户端看到的一切都经过 session 的日志:补发和实时是同一条路径。
 
@@ -56,6 +57,7 @@
   - **只读探测与宿主诊断**(`_cycle/agent_setup/read`):按 agent 返回二进制来源/版本、订阅登录态(无法判定时明确报 `auth_unknown` + 固定 `unknownReason`)、套餐用量(`planUsage`,Codex 支持 `refreshUsage: true` 主动查询;Antigravity 记录被动观测的 `tierObservedAt`)、`config.json` 的 `mtime` 过期提示与变量名列表(`allowEnv`/`envNames`/`viaEnv` 只含变量名,绝不含值)。`agy` 只经 `agy models`(15 秒超时 + 45 秒短 TTL 内存缓存,`forceRefresh` 绕过)探测,绝不触碰 token 文件。
   - **热生效运行时配置**(`_cycle/agent_setup/set_runtime`):Cycle 托管的运行时覆盖存 `<数据目录>/agent-settings.json`(0600,串行写队列 + 原子 rename,per-agent 独立 `revision` 乐观锁,`null` 表示删除覆盖恢复继承,损坏或版本未知时绝不覆写并在快照带 `fileError`)。`processAgent` 的 `env` 与 `maxAhead` 按次动态求值;`warmStart`/`maxWarm` 变更立即执行 warm pool reconciliation(`#reconcileWarmPool`),`progressSummaries`/`agy.sandbox`/`agy.telemetry`/`agy.skipPermissions` 变更标记运行中 session 为 `stale` 并复用 `#restartIfStale`(空闲即回收,忙碌等 turn 与后台任务结束后回收)。
   - **界面内订阅登录与登出**(`_cycle/agent_auth/start|submit|cancel|logout`):`AgentAuthManager` 按 agent 互斥串行(`auth_in_progress`),`flowId` 绑定 `(connectionId, agent, flowId)`,`_cycle/agent_auth_completed` 仅发给发起连接,全局刷新走 `_cycle/agent_setup_changed`。`"code"` 模式采用单向原子状态机(`pending → submitting | cancelled | expired → completed`)单次消费,一次性授权码仅存内存写入子进程 stdin,绝不落盘或进日志。固定 10 分钟 TTL,断线/超时/`daemon.close()` 立即终止登录子进程。Sign out 不中断运行中 turn,立即终止未发言预热进程、标记其余运行中 session `stale` 并清理内存缓存。测试:`test/agent-setup.test.ts`、`test/agent-settings.test.ts`、`test/runtime-hot-reload.test.ts`、`test/agent-auth.test.ts`。
+- **`_cycle/worktree/verify`、`_cycle/worktree/git`、`_cycle/worktree/context` 与 `session/new` worktree 增强**(protocol.md §6、§19,CYC-594,`src/worktree.ts`、`src/worktree-exec.ts`):能力位声明 `worktreeExec: true`。`session/new` 支持 `detach: true` 创建无本地分支的只读 detached worktree,并在响应 `_meta["cycle/worktree"]` 直接返回 `{ path, branch? }`。`_cycle/worktree/verify` 仅在受管 worktree 内放行白名单 `bun` 命令,使用隔离 `<数据目录>/executor-home/<runKey>` 与共享缓存 `<数据目录>/executor-cache/{bun,ms-playwright,electron}`,按独立进程组运行并在超时时回收整组进程。`_cycle/worktree/git` 全部携带加固 `GIT_SAFE` 参数且禁止网络传输,覆盖查询、维护(`install`/`checkpoint`/`remove`)、冲突辅助与无凭据增量 `git bundle` 导入导出(`export_bundle` 校验 `.git/config` 未被篡改且单包不超过 32 MiB)。`_cycle/worktree/context` 在 `<数据目录>/executor-context/<scope>/` 暂存与清理只读上下文文件,并在 worktree 边界内提供不跟随逃逸符号链接的 `read_text`/`check_paths`。Loop 会话(`origin.kind === "loop"`)启动 Claude 时经 `CYCLE_ADAPTER_CONFIG` 传入 `loopRole`,在适配器内注入内存态 `PreToolUse` 守卫拦截 `git push` 与 `.git/config` 篡改。测试:`test/worktree-method.test.ts`、`test/worktree-exec.test.ts`、`test/worktree-git.test.ts`、`harness/claude/test/loop-guard.test.ts`、`cloud/loop/test/daemon-workspace.test.ts`、`cloud/loop/test/e2e-isolation.test.ts`。
 
 ## 停止和升级
 
