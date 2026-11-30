@@ -57,9 +57,21 @@ const safeEqual = (a: string, b: string) => {
   const r = Buffer.from(b);
   return l.length === r.length && timingSafeEqual(l, r);
 };
+const safeWord = (v: unknown): string =>
+  typeof v === "string" && /^[a-z0-9_.-]{1,64}$/i.test(v) ? v : "unknown";
 const slashed = (s: string) => (s.endsWith("/") ? s : `${s}/`);
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** A controlled upstream error whose message is safe to log (never contains secrets, tokens, codes or free text). */
+class UpstreamFailure extends Error {}
+
+const reasonOf = (error: unknown): string =>
+  error instanceof UpstreamFailure
+    ? error.message
+    : error instanceof Error
+      ? error.name
+      : "unknown";
 
 /** Drop expired entries, then the oldest ones past the cap. */
 function prune<T extends { expires: number }>(map: Map<string, T>, now: number) {
@@ -78,10 +90,13 @@ export function createOidcBroker(deps: {
   /** Used for the upstream (Authentik) calls only. */
   fetch?: BrokerFetch;
   now?: () => number;
+  /** Non-sensitive diagnostic logger (never given tokens, codes, secrets or free-text upstream descriptions). */
+  log?: (message: string) => void;
 }): OidcBroker {
   const { config, store, key } = deps;
   const doFetch: BrokerFetch = deps.fetch ?? ((u, i) => fetch(u, i));
   const now = deps.now ?? Date.now;
+  const log = deps.log ?? ((message: string) => console.error(message));
   const txns = new Map<string, Txn>();
   const codes = new Map<string, AuthCode>();
   let upstream: Promise<UpstreamEndpoints> | undefined;
@@ -97,13 +112,14 @@ export function createOidcBroker(deps: {
         },
       );
       const body: unknown = await res.json();
-      if (!res.ok || !isObject(body)) throw new Error("upstream discovery failed");
+      if (!res.ok || !isObject(body))
+        throw new UpstreamFailure(`upstream discovery failed (http ${res.status})`);
       if (slashed(String(body.issuer ?? "")) !== slashed(config.upstream.issuer))
-        throw new Error("upstream discovery names another issuer");
+        throw new UpstreamFailure("upstream discovery names another issuer");
       const authorization = body.authorization_endpoint;
       const token = body.token_endpoint;
       if (typeof authorization !== "string" || typeof token !== "string")
-        throw new Error("upstream discovery has no endpoints");
+        throw new UpstreamFailure("upstream discovery has no endpoints");
       return { authorization, token };
     })();
     // A failed discovery is retried next time.
@@ -146,7 +162,8 @@ export function createOidcBroker(deps: {
     let endpoints: UpstreamEndpoints;
     try {
       endpoints = await discoverUpstream();
-    } catch {
+    } catch (error) {
+      log(`oidc broker upstream discovery failed: ${reasonOf(error)}`);
       return oauthError(502, "temporarily_unavailable", "upstream sign-in is unavailable");
     }
     const upstreamState = random();
@@ -167,7 +184,8 @@ export function createOidcBroker(deps: {
       response_type: "code",
       client_id: config.upstream.clientId,
       redirect_uri: upstreamCallback,
-      scope: "openid profile email offline_access",
+      // Gateway only reads the upstream id_token and mints its own refresh tokens.
+      scope: "openid profile email",
       state: upstreamState,
       nonce: upstreamNonce,
       code_challenge: createHash("sha256").update(upstreamVerifier).digest("base64url"),
@@ -180,19 +198,21 @@ export function createOidcBroker(deps: {
   /** The upstream ID token's claims after the OIDC Core 3.1.3.7 checks (signature: TLS, direct from the token endpoint). */
   const checkUpstreamIdToken = (idToken: string, nonce: string) => {
     const payload = idToken.split(".")[1];
-    if (payload === undefined) throw new Error("unreadable id_token");
+    if (payload === undefined) throw new UpstreamFailure("unreadable id_token");
     const c: unknown = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-    if (!isObject(c)) throw new Error("unreadable id_token");
+    if (!isObject(c)) throw new UpstreamFailure("unreadable id_token");
     const aud = c.aud;
     const audOk =
       aud === config.upstream.clientId ||
       (Array.isArray(aud) && aud.includes(config.upstream.clientId));
     if (slashed(String(c.iss ?? "")) !== slashed(config.upstream.issuer))
-      throw new Error("bad iss");
-    if (!audOk) throw new Error("bad aud");
-    if (typeof c.exp !== "number" || c.exp * 1000 + 60_000 < now()) throw new Error("expired");
-    if (typeof c.nonce !== "string" || !safeEqual(c.nonce, nonce)) throw new Error("bad nonce");
-    if (typeof c.sub !== "string" || c.sub === "") throw new Error("no sub");
+      throw new UpstreamFailure("bad iss");
+    if (!audOk) throw new UpstreamFailure("bad aud");
+    if (typeof c.exp !== "number" || c.exp * 1000 + 60_000 < now())
+      throw new UpstreamFailure("expired");
+    if (typeof c.nonce !== "string" || !safeEqual(c.nonce, nonce))
+      throw new UpstreamFailure("bad nonce");
+    if (typeof c.sub !== "string" || c.sub === "") throw new UpstreamFailure("no sub");
     const text = (v: unknown) => (typeof v === "string" ? v : "");
     const email = text(c.email);
     return { sub: c.sub, email, name: text(c.name) || text(c.preferred_username) || email };
@@ -213,10 +233,12 @@ export function createOidcBroker(deps: {
     if (!txn || txn.expires <= now())
       return oauthError(400, "invalid_request", "unknown or expired sign-in");
     const upstreamError = q.get("error");
-    if (upstreamError !== null)
+    if (upstreamError !== null) {
+      log(`oidc broker upstream authorize error: ${safeWord(upstreamError)}`);
       return backToClient(txn, {
         error: upstreamError === "access_denied" ? "access_denied" : "server_error",
       });
+    }
     const code = q.get("code");
     if (!code) return backToClient(txn, { error: "invalid_request" });
 
@@ -240,11 +262,16 @@ export function createOidcBroker(deps: {
         redirect: "error",
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       });
-      const body: unknown = await res.json();
-      if (!res.ok || !isObject(body) || typeof body.id_token !== "string")
-        throw new Error("upstream token exchange failed");
+      const body: unknown = await res.json().catch(() => undefined);
+      if (!res.ok) {
+        const word = isObject(body) ? safeWord(body.error) : "unknown";
+        throw new UpstreamFailure(`upstream token exchange failed (http ${res.status}, ${word})`);
+      }
+      if (!isObject(body) || typeof body.id_token !== "string")
+        throw new UpstreamFailure("upstream token response missing id_token");
       identity = checkUpstreamIdToken(body.id_token, txn.upstreamNonce);
-    } catch {
+    } catch (error) {
+      log(`oidc broker upstream exchange failed: ${reasonOf(error)}`);
       return backToClient(txn, { error: "server_error" });
     }
 

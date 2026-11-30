@@ -3786,6 +3786,13 @@ div[data-slot="loop-notice-open"]:hover {
 }
 
 /* Console (CYC-556): rows reuse the notice row; the queue head, the pick box and the row's one action. */
+[data-slot="loop-notice-age"] {
+  flex: none;
+  color: var(--cycle-ink-muted);
+  font-size: var(--cycle-text-meta);
+  font-variant-numeric: tabular-nums;
+}
+
 [data-slot="loop-notice-go"] {
   flex: none;
   color: var(--cycle-ink-muted);

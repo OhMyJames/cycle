@@ -13,6 +13,7 @@ import {
   ShieldAlertIcon,
   WarningIcon,
 } from "./icons.tsx";
+import { ColumnAge } from "./loop-ticket.tsx";
 import { Tip } from "./tip.tsx";
 
 /** Most urgent first across all Loop Notice kinds. */
@@ -138,6 +139,11 @@ export function Notices({
                   <span data-slot="loop-notice-detail">{notice.text}</span>
                 ) : null}
               </span>
+              {notice.at !== undefined ? (
+                <span data-slot="loop-notice-age">
+                  <ColumnAge since={notice.at} />
+                </span>
+              ) : null}
               {openable ? (
                 <span data-slot="loop-notice-go">
                   {t(joinsSession(notice) ? "loop.console.join" : "loop.console.view")}
