@@ -257,13 +257,15 @@ export const inspectRepoGitConfig = (
   return { ok: true, hash: hashRepoGitConfig(text) };
 };
 
-const checkDirective = (section: string, entry: string): string | undefined => {
+const checkDirective = (section: string, entry: string, strict: boolean): string | undefined => {
   if (entry === "") return undefined;
   const eq = entry.indexOf("=");
   if (eq === -1) return undefined;
   const key = entry.slice(0, eq).trim().toLowerCase();
   if (key === "sshcommand") return "git config contains forbidden key core.sshCommand";
-  if (key === "attributesfile") return "git config contains forbidden key core.attributesFile";
+  if (strict && key === "attributesfile") {
+    return "git config contains forbidden key core.attributesFile";
+  }
   if (key === "insteadof" || key === "pushinsteadof") {
     return `git config contains forbidden key url.*.${key}`;
   }
@@ -274,7 +276,7 @@ const checkDirective = (section: string, entry: string): string | undefined => {
   if (section === "include" || section === "includeif" || section === "filter") {
     return `git config contains forbidden directive in [${section}]`;
   }
-  if (section === "merge" && key === "driver") {
+  if (strict && section === "merge" && key === "driver") {
     return "git config contains forbidden key merge.*.driver";
   }
   if (section === "diff" && (key === "external" || key === "textconv" || key === "command")) {
@@ -289,11 +291,14 @@ const checkDirective = (section: string, entry: string): string | undefined => {
  * Checks a git config file for directives that can redirect remotes, include arbitrary files, or run commands on
  * fetch/push/diff (CYC-478): `include.*`, `includeIf.*`, `filter.*`, `diff.external`, `diff.*.textconv`,
  * `diff.*.command`, `url.*.insteadOf`, `remote.*.pushurl`, `core.sshCommand`, `remote.*.uploadpack`,
- * `remote.*.receivepack`.
+ * `remote.*.receivepack`. With `{ strict: true }` (daemon mode), also rejects `core.attributesFile` and
+ * `merge.*.driver`.
  */
 export const inspectGitConfig = (
   text: string,
+  options?: { strict?: boolean },
 ): { ok: true; hash: string } | { ok: false; reason: string } => {
+  const strict = options?.strict === true;
   if (text.includes("\0")) {
     return { ok: false, reason: "git config contains NUL byte" };
   }
@@ -313,7 +318,7 @@ export const inspectGitConfig = (
       }
       entry = header.rest;
     }
-    const violation = checkDirective(section, entry);
+    const violation = checkDirective(section, entry, strict);
     if (violation !== undefined) return { ok: false, reason: violation };
   }
   return { ok: true, hash: hashGitConfig(text) };

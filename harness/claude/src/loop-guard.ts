@@ -22,7 +22,7 @@ import type { HookCallback, HookJSONOutput, Options } from "@anthropic-ai/claude
 const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 const PATH_KEY = /^(file_path|notebook_path|path|paths|file|files|dir|directory|target|cwd)$/i;
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
-const SHELL_VALUE_FLAGS = new Set(["-o", "+o"]);
+const SHELL_VALUE_FLAGS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
 const MAX_SCRIPT_INSPECT_BYTES = 256 * 1024;
 const INTERPRETERS = new Set(["node", "bun", "python", "python3", "perl", "ruby", "php"]);
 const WRAPPERS = new Set([
@@ -253,7 +253,12 @@ const isSensitivePath = (raw: string, denyRead: readonly string[], cwd?: string)
 };
 
 type Heredoc = { body: string; quoted: boolean };
-type Segment = { words: string[]; redirections: string[]; heredocs: Heredoc[] };
+type Segment = {
+  words: string[];
+  redirections: string[];
+  heredocs: Heredoc[];
+  pipedFromPrev: boolean;
+};
 type PendingHeredoc = {
   delimiter: string;
   stripTabs: boolean;
@@ -452,12 +457,17 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
   let inWord = false;
   let quote: "'" | '"' | undefined;
   let nextIsRedirect = false;
+  let nextIsHereString = false;
+  let pipedFromPrev = false;
 
   const endWord = () => {
     if (!inWord) return;
     if (nextIsRedirect) {
       redirections.push(word);
       nextIsRedirect = false;
+    } else if (nextIsHereString) {
+      heredocs.push({ body: word, quoted: true });
+      nextIsHereString = false;
     } else {
       words.push(word);
     }
@@ -465,15 +475,17 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
     inWord = false;
   };
 
-  const endSegment = () => {
+  const endSegment = (nextPiped = false) => {
     endWord();
     nextIsRedirect = false;
+    nextIsHereString = false;
     if (words.length > 0 || redirections.length > 0 || heredocs.length > 0) {
-      segments.push({ words, redirections, heredocs });
+      segments.push({ words, redirections, heredocs, pipedFromPrev });
     }
     words = [];
     redirections = [];
     heredocs = [];
+    pipedFromPrev = nextPiped;
   };
 
   for (let i = 0; i < command.length; i++) {
@@ -536,16 +548,24 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
         i = nextPos - 1;
       }
     } else if (c === ";" || c === "(" || c === ")") {
-      endSegment();
-    } else if (c === "|" || c === "&") {
-      if (c === "&" && command[i + 1] === ">") {
+      endSegment(false);
+    } else if (c === "|") {
+      if (command[i + 1] === "|") {
+        i++;
+        endSegment(false);
+      } else {
+        if (command[i + 1] === "&") i++;
+        endSegment(true);
+      }
+    } else if (c === "&") {
+      if (command[i + 1] === ">") {
         endWord();
         i++;
         if (command[i + 1] === ">") i++;
         nextIsRedirect = true;
       } else {
-        if (command[i + 1] === c) i++;
-        endSegment();
+        if (command[i + 1] === "&") i++;
+        endSegment(false);
       }
     } else if (c === ">" || c === "<") {
       // Handle leading fd digits like `2>` or `1>>`
@@ -571,8 +591,9 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
       }
       const next = command[i + 1];
       if (c === "<" && next === "<" && command[i + 2] === "<") {
-        // Here-string (`<<< word`): consume operator, keep word as normal data (not redirect file path).
+        // Here-string (`<<< word`): attach word as heredoc data so stdin-consuming shells/interpreters inspect it.
         i += 2;
+        nextIsHereString = true;
         continue;
       }
       if (
@@ -908,6 +929,7 @@ const checkSegmentWords = (
   cwd: string | undefined,
   depth: number,
   writtenFiles: ReadonlyMap<string, string>,
+  pipedFromPrev = false,
 ): string | undefined => {
   if (depth > 5) return "command nesting depth limit exceeded in Loop session";
   const { words, dangerousEnv, chdir, embeddedCommands } = unwrapCommand(rawWords);
@@ -970,6 +992,13 @@ const checkSegmentWords = (
     if (!sawC && scriptFile !== undefined) {
       const reason = inspectShellScriptFile(scriptFile, denyRead, segCwd, depth, writtenFiles);
       if (reason !== undefined) return reason;
+    }
+    if (
+      !sawC &&
+      pipedFromPrev &&
+      (scriptFile === undefined || scriptFile === "-" || scriptFile === "/dev/stdin")
+    ) {
+      return `piping into ${program} is blocked in Loop sessions`;
     }
     for (const hd of heredocs) {
       const reason = checkBashCommand(hd.body, denyRead, segCwd, depth + 1, writtenFiles);
@@ -1074,6 +1103,7 @@ const checkBashCommand = (
       effectiveCwd,
       depth,
       writtenFiles,
+      segment.pipedFromPrev,
     );
     if (reason !== undefined) return reason;
 
@@ -1127,7 +1157,7 @@ const checkLoopToolUse = (
   denyRead: readonly string[],
   cwd?: string,
 ): string | undefined => {
-  const isReadOnlyRole = role !== "dev" && role !== "unknown";
+  const isReadOnlyRole = role !== "dev";
   if (isReadOnlyRole && WRITE_TOOLS.has(toolName)) {
     return `${toolName} is blocked for read-only Loop role "${role}"`;
   }

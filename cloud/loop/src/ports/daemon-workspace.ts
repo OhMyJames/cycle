@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import { CycleErrorCode, WORKTREE_BUNDLE_MAX_BYTES } from "@cycle/protocol";
-import { NetworkWait } from "../engine/flow.ts";
+import { Blocked, NetworkWait } from "../engine/flow.ts";
 import { GIT_SAFE, gitCleanEnv, gitDeliverAuthArgs, gitDeliverEnv } from "../env.ts";
 import { withRepoLock } from "../git-lock.ts";
 import { floorHits } from "../guard/floor.ts";
@@ -136,7 +136,7 @@ export const daemonWorkspace = (deps: {
       return { ok: false, error: reason };
     }
     const text = readFileSync(delivery.repo.configPath, "utf8");
-    const inspected = inspectGitConfig(text);
+    const inspected = inspectGitConfig(text, { strict: true });
     if (!inspected.ok || inspected.hash !== delivery.repo.configHash) {
       const reason = "delivery.git 配置被改动，拒绝带凭据执行";
       delivery.onTamper?.(reason);
@@ -280,11 +280,11 @@ export const daemonWorkspace = (deps: {
         return { code: 0, output: "", timedOut: false };
       });
     } catch (error) {
+      throwIfDisconnected("sync_ref", error);
       return {
         code: 1,
         output: errText(error),
         timedOut: false,
-        ...(isDisconnectError(error) ? { disconnected: true } : {}),
       };
     }
   };
@@ -491,6 +491,35 @@ export const daemonWorkspace = (deps: {
     ]);
   };
 
+  const gitRangeQuery = async <T extends { truncated?: boolean | undefined }>(
+    op: "diff" | "changed_files" | "log" | "commit_subjects",
+    base: string,
+    fn: () => Promise<T>,
+  ): Promise<T | null> => {
+    try {
+      const r = await fn();
+      if (r.truncated) {
+        throw new Blocked(`worktreeGit:${op} output truncated（输出超过上限，无法安全继续）`);
+      }
+      return r;
+    } catch (error) {
+      if (error instanceof Blocked) throw error;
+      throwIfDisconnected(op, error);
+      if (!isRpcError(error)) throw error;
+      const reason = errReason(error);
+      if (reason === "config_tampered") {
+        delivery?.onTamper?.(`仓库配置被改动（${errText(error)}）`);
+      }
+      if (reason === "not_found") {
+        throw new Blocked(`worktreeGit:${op} 基线引用 ${base} 不可用：${errText(error)}`);
+      }
+      if (reason !== undefined && FATAL_WORKTREE_REASONS.has(reason)) {
+        throw error;
+      }
+      return null;
+    }
+  };
+
   return {
     fetchMain,
     fetchPrBranch,
@@ -505,57 +534,39 @@ export const daemonWorkspace = (deps: {
       }
     },
     diff: async (at, base) => {
-      const r = await soft(
-        "diff",
-        () => client.worktreeGit({ op: "diff", cwd: at.cwd, base, timeoutMs: at.timeoutMs }),
-        null,
+      const r = await gitRangeQuery("diff", base, () =>
+        client.worktreeGit({ op: "diff", cwd: at.cwd, base, timeoutMs: at.timeoutMs }),
       );
-      if (r === null) return "";
-      if (r.truncated) throw new Error("worktreeGit:diff output truncated");
-      return r.output;
+      return r === null ? "" : r.output;
     },
     changedFiles: async (at, base, filter) => {
-      const r = await soft(
-        "changed_files",
-        () =>
-          client.worktreeGit({
-            op: "changed_files",
-            cwd: at.cwd,
-            base,
-            ...(filter !== undefined ? { filter } : {}),
-            timeoutMs: at.timeoutMs,
-          }),
-        null,
+      const r = await gitRangeQuery("changed_files", base, () =>
+        client.worktreeGit({
+          op: "changed_files",
+          cwd: at.cwd,
+          base,
+          ...(filter !== undefined ? { filter } : {}),
+          timeoutMs: at.timeoutMs,
+        }),
       );
-      if (r === null) return [];
-      if (r.truncated) throw new Error("worktreeGit:changed_files output truncated");
-      return r.files;
+      return r === null ? [] : r.files;
     },
     log: async (at, base) => {
-      const r = await soft(
-        "log",
-        () => client.worktreeGit({ op: "log", cwd: at.cwd, base, timeoutMs: at.timeoutMs }),
-        null,
+      const r = await gitRangeQuery("log", base, () =>
+        client.worktreeGit({ op: "log", cwd: at.cwd, base, timeoutMs: at.timeoutMs }),
       );
-      if (r === null) return "";
-      if (r.truncated) throw new Error("worktreeGit:log output truncated");
-      return r.output;
+      return r === null ? "" : r.output;
     },
     commitSubjects: async (at, base) => {
-      const r = await soft(
-        "commit_subjects",
-        () =>
-          client.worktreeGit({
-            op: "commit_subjects",
-            cwd: at.cwd,
-            base,
-            timeoutMs: at.timeoutMs,
-          }),
-        null,
+      const r = await gitRangeQuery("commit_subjects", base, () =>
+        client.worktreeGit({
+          op: "commit_subjects",
+          cwd: at.cwd,
+          base,
+          timeoutMs: at.timeoutMs,
+        }),
       );
-      if (r === null) return "";
-      if (r.truncated) throw new Error("worktreeGit:commit_subjects output truncated");
-      return r.output;
+      return r === null ? "" : r.output;
     },
     async snapshot(at) {
       try {
@@ -732,7 +743,6 @@ export const daemonWorkspace = (deps: {
     conflictProbe: (at, base) =>
       soft("conflict_probe", async () => {
         const fetched = await fetchMain(at);
-        if (fetched.disconnected) throw new NetworkWait("worktreeGit:conflict_probe");
         if (fetched.code !== 0 || fetched.timedOut) return [];
         return (
           await client.worktreeGit({
@@ -810,7 +820,8 @@ export const daemonWorkspace = (deps: {
           timeoutMs: at.timeoutMs,
         });
         return r.status;
-      } catch {
+      } catch (error) {
+        throwIfDisconnected("remove", error);
         return "failed";
       }
     },

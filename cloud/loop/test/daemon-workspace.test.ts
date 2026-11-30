@@ -4,11 +4,11 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon, listenUnix } from "@cycle/daemon";
-import { CycleErrorCode } from "@cycle/protocol";
+import { CycleErrorCode, WORKTREE_CONTEXT_MAX_BYTES } from "@cycle/protocol";
 import { fakeAgent } from "../../../apps/daemon/test/fake-agent.ts";
 import { type ApiTracker, LoopApiHandler, type ProjectApi } from "../src/api.ts";
 import { openLoopStore, type SqliteStore } from "../src/db/store.ts";
-import { NetworkWait } from "../src/engine/flow.ts";
+import { Blocked, NetworkWait } from "../src/engine/flow.ts";
 import { Operator } from "../src/operator/index.ts";
 import { Pipeline } from "../src/pipeline.ts";
 import { daemonWorkspace } from "../src/ports/daemon-workspace.ts";
@@ -854,9 +854,13 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
     await expect(disconnectedWs.checkPaths?.(created.cwd, ["src/app.ts"])).rejects.toBeInstanceOf(
       NetworkWait,
     );
-    // Best-effort cleanup ops still swallow transport disconnects.
+    await expect(disconnectedWs.fetchMain(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.fetchPrBranch(at, "main", "pr-1")).rejects.toBeInstanceOf(
+      NetworkWait,
+    );
+    await expect(disconnectedWs.remove(at, created.cwd, [])).rejects.toBeInstanceOf(NetworkWait);
+    // Best-effort disk telemetry still swallows transport disconnects.
     expect(await disconnectedWs.freeKb(at)).toBeUndefined();
-    expect(await disconnectedWs.remove(at, created.cwd, [])).toBe("failed");
     const ver = await disconnectedWs.verify?.(at, "CYC-596", ["bun", "run", "check"]);
     expect(ver?.disconnected).toBe(true);
   }
@@ -1006,6 +1010,10 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
     repoRoot: daemonRepo,
     stateDir: join(baseDir, "truncated-state"),
   });
+  await expect(truncatedWs.diff(at, "origin/main")).rejects.toBeInstanceOf(Blocked);
+  await expect(truncatedWs.changedFiles(at, "origin/main")).rejects.toBeInstanceOf(Blocked);
+  await expect(truncatedWs.log(at, "origin/main")).rejects.toBeInstanceOf(Blocked);
+  await expect(truncatedWs.commitSubjects(at, "origin/main")).rejects.toBeInstanceOf(Blocked);
   await expect(truncatedWs.diff(at, "origin/main")).rejects.toThrow(/truncated/i);
   await expect(truncatedWs.changedFiles(at, "origin/main")).rejects.toThrow(/truncated/i);
   await expect(truncatedWs.log(at, "origin/main")).rejects.toThrow(/truncated/i);
@@ -2083,3 +2091,178 @@ test("PlanFlow in daemon mode over real DaemonWorkspace and daemon shapes an ite
   const step = await pipeline.step();
   expect(step).toMatchObject({ status: "planned", shaped: 1, stopped: 0 });
 }, 30_000);
+
+test("DaemonWorkspace diff/changedFiles/log/commitSubjects throw Blocked for missing base ref", async () => {
+  const { daemonRepo, sessions, workspace } = await setupRealDaemonEnv();
+  expect((await workspace.fetchMain({ cwd: daemonRepo, timeoutMs: 15_000 })).code).toBe(0);
+  const created = await sessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "[CYC-610] Missing base",
+    cwd: daemonRepo,
+    worktree: { base: "origin/main", name: "auto/cyc-610" },
+  });
+  const atWt = { cwd: created.cwd, timeoutMs: 15_000 };
+  await expect(workspace.diff(atWt, "origin/does-not-exist")).rejects.toBeInstanceOf(Blocked);
+  await expect(workspace.changedFiles(atWt, "origin/does-not-exist")).rejects.toBeInstanceOf(
+    Blocked,
+  );
+  await expect(workspace.log(atWt, "origin/does-not-exist")).rejects.toBeInstanceOf(Blocked);
+  await expect(workspace.commitSubjects(atWt, "origin/does-not-exist")).rejects.toBeInstanceOf(
+    Blocked,
+  );
+}, 30_000);
+
+test("PlanFlow in daemon mode trims oversized bodies and stops cleanly on too_large", async () => {
+  const stateDir = join(baseDir, "plan-stage-bound-state");
+  const clock = new Date("2026-11-30T06:00:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false);
+  const hugeBody = "x".repeat(Math.floor(WORKTREE_CONTEXT_MAX_BYTES * 0.6));
+  const tracker = new FakeTracker([
+    issue({
+      id: 201,
+      number: 201,
+      key: "CYC-201",
+      title: "Huge body 1",
+      description: hugeBody,
+      columnId: 21,
+      labelIds: [],
+      typeId: 20,
+    }),
+    issue({
+      id: 202,
+      number: 202,
+      key: "CYC-202",
+      title: "Huge body 2",
+      description: hugeBody,
+      columnId: 21,
+      labelIds: [],
+      typeId: 20,
+    }),
+  ]);
+
+  let stagedBytes = 0;
+  const makeWs = (stageContext: NonNullable<Workspace["stageContext"]>): Workspace => ({
+    fetchMain: async () => ({ code: 0, output: "", timedOut: false }),
+    push: async () => ({ code: 0, output: "", timedOut: false }),
+    fetchPrBranch: async () => ({ code: 0, output: "", timedOut: false }),
+    head: async () => ({ ok: true, sha: "a".repeat(40) }),
+    diff: async () => "",
+    changedFiles: async () => [],
+    log: async () => "",
+    commitSubjects: async () => "",
+    snapshot: async () => "clean",
+    status: async () => ({ ok: true, porcelain: "" }),
+    checkpoint: async () => {},
+    mergeInProgress: async () => false,
+    mergeMain: async () => ({ ok: true }),
+    abortMerge: async () => ({ ok: true }),
+    resetHard: async () => ({ ok: true }),
+    isAncestor: async () => true,
+    unmergedFiles: async () => [],
+    theirCommits: async () => [],
+    conflictMarkers: async () => ({ kind: "clean" }),
+    stage: async () => {},
+    commitMerge: async () => ({ ok: true }),
+    conflictProbe: async () => [],
+    install: async () => ({ ok: true }),
+    nodeModulesDirs: async () => ({ ok: true, dirs: [] }),
+    releaseNodeModules: async () => ({ ok: true }),
+    freeKb: async () => 1000,
+    remove: async () => "removed",
+    configClean: async () => ({ ok: true }),
+    readText: async () => "## 标题\n规则1\n\n## 正文\n规则2\n\n## 拆分一张工单\n规则3\n",
+    stageContext,
+    cleanContext: async () => {},
+  });
+
+  // 1. Trims bodies so total UTF-8 size stays <= WORKTREE_CONTEXT_MAX_BYTES.
+  const triageReply = [
+    "<triage>",
+    '{"key":"CYC-201","category":"不适合","priority":"low","reason":"too big"}',
+    '{"key":"CYC-202","category":"不适合","priority":"low","reason":"too big"}',
+    "</triage>",
+    "<order></order>",
+  ].join("\n");
+  const pipeline1 = new Pipeline({
+    config: config({
+      repoRoot: "/nonexistent/daemon-repo",
+      stateDir,
+      workspaceMode: "daemon",
+      planning: {
+        labels: { pending: 40, awaitingAnswer: 41, skip: 42, fullProcess: null },
+        backlogColumn: 21,
+        epicTypeId: 17,
+        templates: { feature: "## 验收标准\n", bug: "## 现象\n" },
+        maxPending: 5,
+        intervalMinutes: 30,
+        maxSplit: 4,
+      },
+    }),
+    tracker,
+    sessions: new FakeSessions(
+      { dev: [], qa: [], triage: [done(triageReply)] },
+      "/nonexistent/daemon-repo/.agents/worktree/plan-1",
+    ),
+    exec: async () => {
+      throw new Error("unexpected local exec");
+    },
+    workspace: makeWs(async (_scope, files) => {
+      stagedBytes = Object.values(files).reduce((sum, v) => sum + Buffer.byteLength(v, "utf8"), 0);
+      return "/daemon-data/executor-context/plan-1";
+    }),
+    store,
+    clock: { now: () => clock },
+    log: () => {},
+    env: {},
+    planInIntake: true,
+  });
+  const step1 = await pipeline1.step();
+  expect(step1).toMatchObject({ status: "planned" });
+  expect(stagedBytes).toBeGreaterThan(0);
+  expect(stagedBytes).toBeLessThanOrEqual(WORKTREE_CONTEXT_MAX_BYTES);
+
+  // 2. If daemon still rejects with too_large, PlanFlow stops the round cleanly instead of crashing.
+  const stateDir2 = join(baseDir, "plan-too-large-state");
+  const store2 = openLoopStore(stateDir2, () => clock, false);
+  const pipeline2 = new Pipeline({
+    config: config({
+      repoRoot: "/nonexistent/daemon-repo",
+      stateDir: stateDir2,
+      workspaceMode: "daemon",
+      planning: {
+        labels: { pending: 40, awaitingAnswer: 41, skip: 42, fullProcess: null },
+        backlogColumn: 21,
+        epicTypeId: 17,
+        templates: { feature: "## 验收标准\n", bug: "## 现象\n" },
+        maxPending: 5,
+        intervalMinutes: 30,
+        maxSplit: 4,
+      },
+    }),
+    tracker,
+    sessions: new FakeSessions(
+      { dev: [], qa: [], triage: [] },
+      "/nonexistent/daemon-repo/.agents/worktree/plan-2",
+    ),
+    exec: async () => {
+      throw new Error("unexpected local exec");
+    },
+    workspace: makeWs(async () => {
+      throw Object.assign(new Error("Staged context files exceed size limit"), {
+        code: -32602,
+        data: { reason: "too_large" },
+      });
+    }),
+    store: store2,
+    clock: { now: () => clock },
+    log: () => {},
+    env: {},
+    planInIntake: true,
+  });
+  const step2 = await pipeline2.step();
+  expect(step2).toMatchObject({ status: "plan_stopped" });
+  if (step2.status === "plan_stopped") {
+    expect(step2.reason).toContain("上下文");
+  }
+});

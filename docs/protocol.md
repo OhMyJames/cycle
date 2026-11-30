@@ -1504,10 +1504,10 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 - **只读查询**:
   - `head` `{cwd, timeoutMs?}` → `{op, ok: true, sha} | {op, ok: false, error}`
-  - `diff` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`)
-  - `changed_files` `{cwd, base, filter?, timeoutMs?}` → `{op, files, truncated?}`(超限时保留头部、丢弃末尾半行并标 `truncated: true`)
-  - `log` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`)
-  - `commit_subjects` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`)
+  - `diff` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`;`base` 不存在或 git 返回非零时以 `-32602`/`not_found` 拒绝)
+  - `changed_files` `{cwd, base, filter?, timeoutMs?}` → `{op, files, truncated?}`(超限时保留头部、丢弃末尾半行并标 `truncated: true`;`base` 不存在或 git 返回非零时以 `-32602`/`not_found` 拒绝)
+  - `log` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`;`base` 不存在或 git 返回非零时以 `-32602`/`not_found` 拒绝)
+  - `commit_subjects` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`;`base` 不存在或 git 返回非零时以 `-32602`/`not_found` 拒绝)
   - `snapshot` `{cwd, timeoutMs?}` → `{op, snapshot}`
   - `status` `{cwd, timeoutMs?}` → `{op, ok: true, porcelain} | {op, ok: false, error}`
   - `free_kb` `{cwd, timeoutMs?}` → `{op, freeKb: number | null}`

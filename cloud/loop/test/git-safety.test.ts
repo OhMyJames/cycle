@@ -85,12 +85,18 @@ test("inspectGitConfig rejects include, includeIf, insteadOf, pushurl, sshComman
     "[diff]\n\texternal = /tmp/evil-diff\n",
     '[diff "driver"]\n\ttextconv = id\n',
     '[diff "driver"]\n\tcommand = /tmp/evil-diff\n',
-    '[merge "evil"]\n\tdriver = /tmp/evil-merge %O %A %B\n',
-    "[core]\n\tattributesFile = /tmp/evil-attributes\n",
     '[branch "autosetupmerge\0x"]\n\trebase = false\n',
     "[unclosed\n\tfoo = bar\n",
   ]) {
     expect(inspectGitConfig(bad).ok).toBe(false);
+  }
+  // Local mode keeps rollback behavior unchanged; daemon mode ({ strict: true }) also refuses merge.*.driver and core.attributesFile.
+  for (const daemonOnly of [
+    '[merge "evil"]\n\tdriver = /tmp/evil-merge %O %A %B\n',
+    "[core]\n\tattributesFile = /tmp/evil-attributes\n",
+  ]) {
+    expect(inspectGitConfig(daemonOnly).ok).toBe(true);
+    expect(inspectGitConfig(daemonOnly, { strict: true }).ok).toBe(false);
   }
 });
 

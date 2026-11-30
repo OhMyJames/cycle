@@ -1169,6 +1169,12 @@ export const runWorktreeGit = async (
         "--no-textconv",
         `${params.base}...HEAD`,
       ]);
+      if (r.code !== 0 || r.timedOut) {
+        throw execError(
+          "not_found",
+          `git diff failed for base "${params.base}": ${redactText(`${r.out}${r.err}`).trim()}`,
+        );
+      }
       return { op: "diff", output: r.out, ...(r.truncated ? { truncated: true } : {}) };
     }
 
@@ -1180,6 +1186,12 @@ export const runWorktreeGit = async (
         ...(params.filter !== undefined ? [`--diff-filter=${params.filter}`] : []),
         `${params.base}...HEAD`,
       ]);
+      if (r.code !== 0 || r.timedOut) {
+        throw execError(
+          "not_found",
+          `git diff --name-only failed for base "${params.base}": ${redactText(`${r.out}${r.err}`).trim()}`,
+        );
+      }
       return {
         op: "changed_files",
         files: completeLines(r.out, r.truncated),
@@ -1189,6 +1201,12 @@ export const runWorktreeGit = async (
 
     case "log": {
       const r = await git(wt.path, ["log", "--oneline", `${params.base}..HEAD`]);
+      if (r.code !== 0 || r.timedOut) {
+        throw execError(
+          "not_found",
+          `git log failed for base "${params.base}": ${redactText(`${r.out}${r.err}`).trim()}`,
+        );
+      }
       return { op: "log", output: r.out, ...(r.truncated ? { truncated: true } : {}) };
     }
 
@@ -1200,6 +1218,12 @@ export const runWorktreeGit = async (
         "--format=%s",
         `${params.base}..HEAD`,
       ]);
+      if (r.code !== 0 || r.timedOut) {
+        throw execError(
+          "not_found",
+          `git log failed for base "${params.base}": ${redactText(`${r.out}${r.err}`).trim()}`,
+        );
+      }
       return { op: "commit_subjects", output: r.out, ...(r.truncated ? { truncated: true } : {}) };
     }
 

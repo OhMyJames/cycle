@@ -697,6 +697,13 @@ test("_cycle/worktree/git preserves head and reports truncated flag without part
     expect(diff.truncated).toBe(true);
     expect(diff.output.startsWith("diff --git a/file-00.txt")).toBe(true);
   }
+
+  // Missing base ref must return a structured not_found RPC error instead of empty output.
+  for (const op of ["diff", "changed_files", "log", "commit_subjects"] as const) {
+    await expect(
+      runWorktreeGit(dir, { op, cwd: wt.path, base: "origin/missing-base-ref" }),
+    ).rejects.toMatchObject({ code: -32602, data: { reason: "not_found" } });
+  }
 });
 
 test("internal git and install homes are isolated outside executor-home so client runKeys cannot collide or delete them", async () => {

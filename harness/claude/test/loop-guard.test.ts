@@ -108,10 +108,17 @@ test("dev loop role hard-denies git push in simple, flagged, compound, subshell,
     "git -calias.p=push p origin HEAD",
     "git --config-env alias.p=MY_ALIAS p origin HEAD",
     "git --config-env=alias.p=MY_ALIAS p origin HEAD",
-    // Shell / interpreter heredoc bypasses
+    // Shell / interpreter heredoc, pipe, and option-flag bypasses
     "sh <<'EOF'\ngit push origin main\nEOF",
     "bash <<EOF\ngit push origin main\nEOF",
     "cat <<EOF\n$(git push origin main)\nEOF",
+    "cat <<EOF | sh\ngit push origin main\nEOF",
+    "echo 'git push origin main' | bash",
+    "printf 'git push\\n' | sh -s",
+    "bash -O extglob -c 'git push origin main'",
+    "bash +O globstar -c 'git push origin main'",
+    "bash --rcfile /tmp/rc -c 'git push origin main'",
+    "bash --init-file /tmp/rc -c 'git push origin main'",
   ];
   for (const command of blocked) {
     const decision = await runGuard("dev", "Bash", { command });
@@ -332,6 +339,7 @@ test("read-only loop roles hard-deny Write, Edit, MultiEdit, and NotebookEdit wh
     "shape_qa",
     "graph_planner",
     "operator",
+    "unknown",
   ]) {
     for (const [tool, input] of writeCalls) {
       expect(await runGuard(role, tool, input), `expected deny for ${role} ${tool}`).toMatchObject({
@@ -339,15 +347,10 @@ test("read-only loop roles hard-deny Write, Edit, MultiEdit, and NotebookEdit wh
       });
     }
   }
-  for (const role of ["dev", "unknown"]) {
-    for (const [tool, input] of writeCalls) {
-      expect(
-        await runGuard(role, tool, input),
-        `expected allow for ${role} ${tool}`,
-      ).toBeUndefined();
-    }
+  for (const [tool, input] of writeCalls) {
+    expect(await runGuard("dev", tool, input), `expected allow for dev ${tool}`).toBeUndefined();
   }
-  // Unknown Loop role still enforces Loop-wide git push and .git/config protections.
+  // Unknown Loop role also enforces Loop-wide git push and .git/config protections.
   expect(await runGuard("unknown", "Bash", { command: "git push origin main" })).toMatchObject({
     permissionDecision: "deny",
   });
