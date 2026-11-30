@@ -4,9 +4,38 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CycleClient, connectUnix, type PermissionAnswer } from "@cycle/client";
-import { CycleErrorCode, META } from "@cycle/protocol";
+import {
+  CycleErrorCode,
+  type WorktreeContextParams,
+  type WorktreeContextResultFor,
+  type WorktreeGitParams,
+  type WorktreeGitResultFor,
+  type WorktreeVerifyParams,
+  type WorktreeVerifyResult,
+} from "@cycle/protocol";
 import { answeredAs, answerFor, commandPrefix, decide, kindOf } from "../policy.ts";
 import { SessionLost, type SessionRole, type Sessions, type TurnResult } from "../types.ts";
+
+/** Subset of `CycleClient` used by `DaemonWorkspace` to share one L1 connection with `DaemonSessions` (CYC-594). */
+export type WorktreeClient = {
+  readonly capabilities: Record<string, unknown>;
+  worktreeVerify(params: WorktreeVerifyParams): Promise<WorktreeVerifyResult>;
+  worktreeGit<P extends WorktreeGitParams>(params: P): Promise<WorktreeGitResultFor<P["op"]>>;
+  worktreeContext<P extends WorktreeContextParams>(
+    params: P,
+  ): Promise<WorktreeContextResultFor<P["op"]>>;
+};
+
+/** Raised when the daemon connection is down, closed, or drops mid-call on a worktree RPC (CYC-594). */
+export class DaemonUnavailableError extends Error {
+  constructor(
+    message = "daemon unavailable: the connection did not come back",
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "DaemonUnavailableError";
+  }
+}
 
 /** Writes one event of a run's log (kind and flat data, no free text). */
 export type RecordEvent = (
@@ -96,10 +125,14 @@ type Turn = {
  * A new session takes Cycle's default mode, which for Claude is `auto`: Claude Code's own classifier answers every
  * request and none reaches `decide`, so this file's rules would never be asked (found in the CYC-445 pilot). In
  * `default` mode what Claude Code does not allow by itself comes here, and these roles are refused without waiting.
- * Dev stays in the agent's default on purpose: under this policy it would wait for a person at every command outside
- * the allowlist. Other agents name their modes differently and are left as they are until mapped.
+ * Codex read-only roles use Codex's native `read-only` sandbox policy (CYC-594). Limitation: Codex's `readOnly`
+ * sandbox blocks every filesystem write (including temp dirs and test caches), and `policy.ts` denies `bun test` /
+ * write escalations for read-only roles; QA and review sessions rely on Loop's deterministic `_cycle/worktree/verify`
+ * output rather than executing test suites that write to disk inside Codex's sandbox. Dev stays in the agent's default
+ * on purpose: under this policy it would wait for a person at every command outside the allowlist. Other agents name
+ * their modes differently and are left as they are until mapped.
  */
-const READ_ONLY_MODES: Record<string, string> = { claude: "default" };
+const READ_ONLY_MODES: Record<string, string> = { claude: "default", codex: "read-only" };
 const READ_ONLY_ROLES: readonly SessionRole[] = [
   "qa",
   "review",
@@ -134,8 +167,10 @@ export class DaemonSessions implements Sessions {
   readonly #onPermissionResolved: ((sessionId: string) => void) | undefined;
   readonly #projectKey: string | undefined;
   readonly #pluginsOf: (role: SessionRole) => readonly string[] | undefined;
+  readonly #workspaceMode: "local" | "daemon";
   readonly #left = new LeftRequests();
   readonly #cancelledBySupervisor = new Set<string>();
+  #disconnects = 0;
 
   constructor(
     socketPath: string,
@@ -145,8 +180,10 @@ export class DaemonSessions implements Sessions {
     projectKey?: string,
     /** The session plugins a role's sessions load: their skills are the role's to use (policy.ts). */
     pluginsOf: (role: SessionRole) => readonly string[] | undefined = () => undefined,
+    workspaceMode: "local" | "daemon" = "local",
   ) {
     this.#pluginsOf = pluginsOf;
+    this.#workspaceMode = workspaceMode;
     this.#onWaiting = onWaiting;
     this.#record = record;
     this.#onPermissionResolved = onPermissionResolved;
@@ -172,6 +209,11 @@ export class DaemonSessions implements Sessions {
             this.#onPermissionResolved?.(sessionId);
           }
         },
+        connection: (state) => {
+          if (state === "reconnecting" || state === "closed") {
+            this.#disconnects += 1;
+          }
+        },
       },
     });
   }
@@ -189,6 +231,11 @@ export class DaemonSessions implements Sessions {
     return true;
   }
 
+  async delete(sessionId: string): Promise<void> {
+    await this.#connected();
+    await this.#client.delete(sessionId);
+  }
+
   async updatePending(): Promise<string | null> {
     if (this.#client.state !== "connected") return null;
     const state = await this.#client.readDaemonUpdate().catch(() => undefined);
@@ -197,6 +244,40 @@ export class DaemonSessions implements Sessions {
 
   async close(): Promise<void> {
     await this.#client.close();
+  }
+
+  /** Shared L1 worktree execution client over the same `CycleClient` stream (CYC-594). */
+  get worktreeClient(): WorktreeClient {
+    const client = this.#client;
+    return {
+      get capabilities() {
+        return client.capabilities;
+      },
+      worktreeVerify: (params) => this.#runWorktreeCall(() => client.worktreeVerify(params)),
+      worktreeGit: (params) => this.#runWorktreeCall(() => client.worktreeGit(params)),
+      worktreeContext: (params) => this.#runWorktreeCall(() => client.worktreeContext(params)),
+    };
+  }
+
+  async #runWorktreeCall<T>(fn: () => Promise<T>): Promise<T> {
+    await this.#connected();
+    const disconnectsBefore = this.#disconnects;
+    try {
+      return await fn();
+    } catch (error) {
+      if (error instanceof DaemonUnavailableError) throw error;
+      if (
+        isTransportError(error) &&
+        (this.#disconnects !== disconnectsBefore ||
+          this.#client.state !== "connected" ||
+          (await this.#connectionDropped(disconnectsBefore)))
+      ) {
+        throw new DaemonUnavailableError(error instanceof Error ? error.message : String(error), {
+          cause: error,
+        });
+      }
+      throw error;
+    }
   }
 
   /** Events go out one at a time, in the order they happened. */
@@ -302,10 +383,10 @@ export class DaemonSessions implements Sessions {
     title: string;
     cwd: string;
     run?: string;
-    worktree?: { base: string; name: string };
+    worktree?: { base: string; name: string; detach?: boolean };
     plugins?: string[];
   }): Promise<{ sessionId: string; cwd: string; branch: string | null }> {
-    const sessionId = await this.#client.newSession({
+    const created = await this.#client.createSession({
       cwd: input.cwd,
       agent: input.agent,
       origin: {
@@ -317,6 +398,7 @@ export class DaemonSessions implements Sessions {
       ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
       ...(input.plugins !== undefined ? { plugins: input.plugins } : {}),
     });
+    const sessionId = created.sessionId;
     const mode = readOnlyMode(input.role, input.agent);
     try {
       if (input.model) await this.#client.setConfig(sessionId, "model", input.model);
@@ -340,28 +422,37 @@ export class DaemonSessions implements Sessions {
     let cwd = input.cwd;
     let branch: string | null = null;
     if (input.worktree !== undefined) {
-      // A session nobody has prompted is not in the daemon's list yet, so its row cannot say where the worktree is.
-      // The place is fixed by the protocol (docs/protocol.md §6 "Worktree"): ask git where the main checkout is.
-      const row = (await this.#client.listSessions()).find((r) => r.sessionId === sessionId);
-      const info = row?._meta?.[META.worktree] as { path?: string; branch?: string } | undefined;
-      if (info?.path !== undefined) {
-        cwd = info.path;
-        branch = info.branch ?? null;
+      if (created.worktree !== undefined) {
+        cwd = created.worktree.path;
+        branch = created.worktree.branch ?? null;
+      } else if (this.#workspaceMode === "daemon") {
+        await this.#client.delete(sessionId).catch(() => {});
+        throw new Error(
+          `the daemon did not return a worktree path for ${input.worktree.name} (upgrade daemon)`,
+        );
       } else {
-        const common = Bun.spawnSync([
-          "git",
-          "-C",
-          input.cwd,
-          "rev-parse",
-          "--path-format=absolute",
-          "--git-common-dir",
-        ]);
+        // Local-mode fallback for an older daemon that omits `_meta["cycle/worktree"]` from `session/new`.
+        // An unprompted session is not in `session/list` yet, so ask local git for the main checkout root.
+        const common = Bun.spawnSync(
+          ["git", "-C", input.cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+          {
+            env: {
+              PATH: process.env.PATH ?? "/usr/bin:/bin",
+              GIT_CONFIG_NOSYSTEM: "1",
+            },
+          },
+        );
         const gitDir = common.stdout.toString().trim();
-        if (common.exitCode !== 0 || gitDir === "")
+        if (common.exitCode !== 0 || gitDir === "") {
+          await this.#client.delete(sessionId).catch(() => {});
           throw new Error("could not find the main checkout");
+        }
         cwd = join(dirname(gitDir), ".agents", "worktree", input.worktree.name);
-        branch = `worktree-${input.worktree.name}`;
-        if (!existsSync(cwd)) throw new Error(`the daemon did not make the worktree at ${cwd}`);
+        branch = input.worktree.detach === true ? null : `worktree-${input.worktree.name}`;
+        if (!existsSync(cwd)) {
+          await this.#client.delete(sessionId).catch(() => {});
+          throw new Error(`the daemon did not make the worktree at ${cwd}`);
+        }
       }
     }
     await this.#client.rename(sessionId, input.title).catch(() => {});
@@ -371,7 +462,7 @@ export class DaemonSessions implements Sessions {
   async #connected(limitMs = 120_000): Promise<void> {
     for (let waited = 0; this.#client.state !== "connected"; waited += 250) {
       if (this.#client.state === "closed" || waited >= limitMs)
-        throw new Error("daemon unavailable: the connection did not come back");
+        throw new DaemonUnavailableError("daemon unavailable: the connection did not come back");
       await new Promise((r) => setTimeout(r, 250));
     }
   }
@@ -413,9 +504,14 @@ export class DaemonSessions implements Sessions {
   }
 
   /** Whether the connection is down, or goes down within a moment: the failure may be seen before the close is. */
-  async #connectionDropped(): Promise<boolean> {
+  async #connectionDropped(disconnectsBefore?: number): Promise<boolean> {
     for (let waited = 0; waited <= 1_000; waited += 50) {
-      if (this.#client.state !== "connected") return true;
+      if (
+        this.#client.state !== "connected" ||
+        (disconnectsBefore !== undefined && this.#disconnects !== disconnectsBefore)
+      ) {
+        return true;
+      }
       await new Promise((r) => setTimeout(r, 50));
     }
     return false;

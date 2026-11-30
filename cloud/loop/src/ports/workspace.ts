@@ -5,7 +5,7 @@
 import type { At, Failed } from "./forge.ts";
 
 /** A command's result for the places that need the exit code and the output as they are. */
-export type Out = { code: number; output: string; timedOut: boolean };
+export type Out = { code: number; output: string; timedOut: boolean; disconnected?: boolean };
 
 export type Done = { ok: true } | Failed;
 
@@ -19,6 +19,15 @@ export type NodeModulesDirs =
   | { ok: false; reason: "status_failed" | "dirty" | "list_failed" };
 
 export type Removal = "removed" | "dirty" | "failed";
+
+export type RemoveOptions = {
+  /** Force removal of a detached/read-only worktree even if files were touched. */
+  force?: boolean;
+  /** Run key whose daemon-side executor HOME directory should be removed along with the worktree. */
+  runKey?: string;
+  /** Context scope whose daemon-side staged directory should be removed along with the worktree. */
+  contextScope?: string;
+};
 
 /** What `at.cwd` is: the worktree, unless a method says it is the main checkout. */
 export interface Workspace {
@@ -69,8 +78,18 @@ export interface Workspace {
   releaseNodeModules(at: At, dirs: string[]): Promise<Done>;
   /** Free space of the volume holding `at.cwd`, in 1 KiB blocks; undefined when it cannot be read. */
   freeKb(at: At): Promise<number | undefined>;
-  /** Removes a worktree and its branches, without --force. `at.cwd` is the main checkout. */
-  remove(at: At, worktree: string, branches: string[]): Promise<Removal>;
+  /** Removes a worktree and its branches, without --force unless `options.force` is set. `at.cwd` is the main checkout. */
+  remove(at: At, worktree: string, branches: string[], options?: RemoveOptions): Promise<Removal>;
   /** Whether the git environment is clean. Fixed to ok for now. */
   configClean(at: At): Promise<Done>;
+  /** Runs one allowlisted verification command inside the worktree on the daemon (CYC-594). */
+  verify?(at: At, runKey: string, argv: [string, ...string[]]): Promise<Out>;
+  /** Stages read-only context files under a daemon-managed scope and returns the directory path (CYC-594). */
+  stageContext?(scope: string, files: Record<string, string>): Promise<string>;
+  /** Removes a previously staged daemon-managed read-only context scope (CYC-594). */
+  cleanContext?(scope: string): Promise<void>;
+  /** Reads a relative UTF-8 text file from inside a managed worktree on the daemon (CYC-594). */
+  readText?(cwd: string, relPath: string): Promise<string>;
+  /** Checks whether relative paths exist inside a managed worktree on the daemon (CYC-594). */
+  checkPaths?(cwd: string, paths: string[]): Promise<Record<string, boolean>>;
 }

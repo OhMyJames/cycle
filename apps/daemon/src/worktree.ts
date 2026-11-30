@@ -158,9 +158,18 @@ const exists = (path: string) =>
     () => false,
   );
 
-/** What to start from: the chosen branch; else the remote's default; else where the folder is. */
+/** What to start from: the chosen branch or commit; else the remote's default; else where the folder is. */
 const baseOf = async (root: string, base: string | undefined): Promise<string> => {
   if (base !== undefined) {
+    if (
+      base.length === 0 ||
+      base.startsWith("-") ||
+      base.includes("\0") ||
+      base.includes("\n") ||
+      base.includes("\r")
+    ) {
+      throw new WorktreeError("invalid_base", `Invalid base ref ${base}`);
+    }
     const found = await git(root, ["rev-parse", "--verify", "--quiet", `${base}^{commit}`]);
     if (found.code !== 0) throw new WorktreeError("invalid_base", `There is no branch ${base}`);
     return base;
@@ -176,16 +185,20 @@ export type Made = Worktree & {
 
 /**
  * Makes the worktree `name` for the repository `dir` is in, or finds the one already there. Branch `worktree-<name>`
- * from `base` (a branch name; the remote's default when absent, no fetch).
+ * from `base` (a branch name, remote ref, or commit SHA; the remote's default when absent, no fetch). When `detach`
+ * is true, creates a detached worktree without creating a local branch.
  */
 export const createWorktree = async (
   dir: string,
-  options: { name?: string | undefined; base?: string | undefined } = {},
+  options: {
+    name?: string | undefined;
+    base?: string | undefined;
+    detach?: boolean | undefined;
+  } = {},
 ): Promise<Made> => {
   const root = await mainCheckout(dir);
   const name = checkName(options.name ?? randomName());
   const path = join(root, ".agents", "worktree", name);
-  const branch = `worktree-${name}`;
   if (await exists(path)) {
     const known = (await listWorktrees(root)).find((tree) => resolve(tree.path) === resolve(path));
     if (known === undefined)
@@ -193,6 +206,11 @@ export const createWorktree = async (
     return { ...known, created: false };
   }
   await mkdir(dirname(path), { recursive: true });
+  if (options.detach === true) {
+    await must(root, ["worktree", "add", "--detach", path, await baseOf(root, options.base)]);
+    return { root, path, created: true };
+  }
+  const branch = `worktree-${name}`;
   const taken = await git(root, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
   if (taken.code === 0) {
     // A branch left behind by an earlier worktree: it is reused when no start was asked for, never passed off as

@@ -3,6 +3,7 @@
 // session that reads the exported state and answers with a diagnosis, which is written as an `operator` Notice.
 // Its `<action>` blocks are validated here (`actions.ts`); a rejected one is recorded as an event.
 
+import { WORKTREE_CONTEXT_MAX_BYTES, WORKTREE_CONTEXT_MAX_FILES } from "@cycle/protocol";
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
 import { SqliteStore } from "../db/store.ts";
 import type { StepResult } from "../engine/flow.ts";
@@ -12,13 +13,14 @@ import {
   parseOperatorReply,
   parseOperatorUnreadable,
 } from "../parse/blocks.ts";
+import type { Workspace } from "../ports/workspace.ts";
 import { type OperatorWake, operatorBrief } from "../prompts/operator.ts";
 import { sessionAgent } from "../roles.ts";
 import { computeStats } from "../stats.ts";
 import type { Config, Sessions } from "../types.ts";
 import { type OperatorAction, validateOperatorAction } from "./actions.ts";
 import { executeOperatorAction } from "./execute.ts";
-import { exportDirOf, writeExport } from "./export.ts";
+import { buildBoundedExportFiles, exportDirOf, writeExport } from "./export.ts";
 
 /** How often the wake conditions are looked at: every worker asks, the store is read at most this often. */
 const LOOK_EVERY_MS = 15_000;
@@ -30,6 +32,8 @@ export type OperatorDeps = {
   project: ProjectApi;
   handler: LoopApiHandler;
   sessions: Sessions;
+  /** Optional daemon context staging hook; when present, exports go to daemon instead of local `stateDir` (CYC-594). */
+  workspace?: Pick<Workspace, "stageContext" | "cleanContext">;
   now: () => Date;
   log: (line: string) => void;
   /** Where the events are written: `operator_woken` is what `stats.operatorWakes` counts. */
@@ -273,14 +277,45 @@ export class Operator {
       count: found.runKeys.length,
     });
     log(`operator woken: ${reason} ${found.ref}`);
+    const stageContext = this.#d.workspace?.stageContext;
+    const cleanContext = this.#d.workspace?.cleanContext;
+    const contextScope = `operator-${project.projectKey.replace(/[^A-Za-z0-9._-]/g, "_")}`.slice(
+      0,
+      64,
+    );
+    let stagedOnDaemon = false;
     try {
-      const exportDir = await writeExport({
+      const exportInput = {
         handler: this.#d.handler,
         project,
-        stateDir: config.stateDir,
         runKeys: found.runKeys,
         events: await store.events(),
-      });
+      };
+      let exportDir: string;
+      if (stageContext !== undefined) {
+        const built = await buildBoundedExportFiles({
+          ...exportInput,
+          maxBytes: WORKTREE_CONTEXT_MAX_BYTES,
+          maxFiles: WORKTREE_CONTEXT_MAX_FILES,
+        });
+        if (built.trimmed) {
+          log(
+            `operator export trimmed to fit daemon context limit (${built.beforeBytes} -> ${built.afterBytes} bytes, omitted runs=${built.omittedRuns}, events=${built.omittedEvents}, eventFiles=${built.omittedEventFiles}, notices=${built.omittedNotices})`,
+          );
+          await store.event("operator", "operator_export_trimmed", {
+            beforeBytes: built.beforeBytes,
+            afterBytes: built.afterBytes,
+            omittedRuns: built.omittedRuns,
+            omittedEvents: built.omittedEvents,
+            omittedEventFiles: built.omittedEventFiles,
+            omittedNotices: built.omittedNotices,
+          });
+        }
+        exportDir = await stageContext(contextScope, built.files);
+        stagedOnDaemon = true;
+      } else {
+        exportDir = await writeExport({ ...exportInput, stateDir: config.stateDir });
+      }
       const readRoots = [exportDir, ...(config.research?.readRoots ?? [])];
       const created = await sessions.create({
         role: "operator",
@@ -347,6 +382,10 @@ export class Operator {
     } catch (error) {
       log(`operator failed: ${error instanceof Error ? error.message : String(error)}`);
       await store.event("operator", "operator_failed", { reason, stop: "error" });
+    } finally {
+      if (stagedOnDaemon && cleanContext !== undefined) {
+        await cleanContext(contextScope).catch(() => {});
+      }
     }
   }
 }

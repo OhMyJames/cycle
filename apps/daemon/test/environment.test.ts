@@ -233,6 +233,72 @@ test("each harness hands its adapter the session's variables its own way: Claude
   expect(statSync(agyFile).mode & 0o777).toBe(0o600);
 }, 60_000);
 
+test("Daemon passes loopRole into LaunchContext on new and resume, and claudeHarness forwards it in CYCLE_ADAPTER_CONFIG", async () => {
+  const { chmodSync, existsSync, readFileSync, writeFileSync } = await import("node:fs");
+  const { claudeHarness } = await import("../src/claude-agent.ts");
+  const { ConfigSchema } = await import("../src/config.ts");
+
+  const { daemon, fake } = await start();
+  const c = await connectClient(daemon);
+  const { sessionId } = await c.agent.request(methods.agent.session.new, {
+    cwd: "/tmp",
+    _meta: { "cycle/origin": { kind: "loop", role: "dev", run: "CYC-594" } },
+  });
+  expect(fake.log.launchContexts[0]).toEqual({ sessionId, sessionEnv: {}, loopRole: "dev" });
+
+  // Resuming after an agent crash preserves loopRole.
+  fake.crash();
+  await Bun.sleep(30);
+  await c.agent.request(methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: "text", text: "resume" }],
+  });
+  await until(() => fake.log.resumes.length === 1, "the loop agent to be resumed");
+  expect(fake.log.launchContexts[1]).toEqual({ sessionId, sessionEnv: {}, loopRole: "dev" });
+
+  // Origin with kind "loop" but no explicit role still passes a non-dev sentinel so guards stay active.
+  const noRole = await c.agent.request(methods.agent.session.new, {
+    cwd: "/tmp",
+    _meta: { "cycle/origin": { kind: "loop" } },
+  });
+  expect(fake.log.launchContexts[2]).toEqual({
+    sessionId: noRole.sessionId,
+    sessionEnv: {},
+    loopRole: "unknown",
+  });
+
+  // claudeHarness includes loopRole in CYCLE_ADAPTER_CONFIG only when present.
+  const configs = join(dir, "claude-loop-configs.txt");
+  const self = join(dir, "self-claude.sh");
+  writeFileSync(self, `#!/bin/sh\nprintf '%s\\n' "$CYCLE_ADAPTER_CONFIG" >> "${configs}"\n`);
+  chmodSync(self, 0o755);
+  const claude = claudeHarness.definition({
+    config: ConfigSchema.parse({}),
+    dataDir: dir,
+    inherited: { PATH: "/usr/bin:/bin", HOME: dir },
+    self: [self],
+  });
+  for (const ctx of [
+    { sessionId: "loop-s1", sessionEnv: {}, loopRole: "qa" },
+    { sessionId: "human-s1", sessionEnv: {} },
+  ]) {
+    const before = existsSync(configs) ? readFileSync(configs, "utf8").split("\n").length : 0;
+    const launched = await claude.launch(ctx);
+    await until(
+      () => existsSync(configs) && readFileSync(configs, "utf8").split("\n").length > before,
+      "claude adapter config",
+      15_000,
+    );
+    launched.kill?.();
+  }
+  const [loopCfg, humanCfg] = readFileSync(configs, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(loopCfg).toMatchObject({ loopRole: "qa" });
+  expect(humanCfg).not.toHaveProperty("loopRole");
+}, 60_000);
+
 test("an environment in the index with a name the rules refuse counts as none", async () => {
   const { environmentOf } = await import("../src/environment.ts");
   const entry = {

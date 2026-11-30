@@ -8,6 +8,7 @@ import { effortOptions, sanitizeModels } from "./config-options.ts";
 import type { SdkContent } from "./content.ts";
 import { askContext } from "./context.ts";
 import { announceCommands, announceConfigOptions, aside } from "./events.ts";
+import { loopGuardHooks } from "./loop-guard.ts";
 import { askingOptions } from "./permissions.ts";
 import { spawn } from "./process.ts";
 import { scheduledBy, scheduleHooks } from "./schedules.ts";
@@ -227,11 +228,19 @@ export class Lifecycle {
     session.client = client;
     // A new process sets again what its session had set and is not yet due.
     if (session.schedules.sleeping(false)) this.#tellSchedules(session);
+    const worktree = worktreeHooks(client, session);
+    const loopGuard =
+      this.#config.loopRole !== undefined
+        ? loopGuardHooks(this.#config.loopRole, this.#config.denyRead)
+        : undefined;
     const live = spawn(this.#config, this.#runQuery, session, {
       ...askingOptions({ client, session, canElicit: () => this.canElicit }),
       hooks: {
         ...scheduleHooks(session.schedules, () => this.#tellSchedules(session)),
-        ...worktreeHooks(client, session),
+        ...worktree,
+        ...(loopGuard?.PreToolUse !== undefined
+          ? { PreToolUse: [...loopGuard.PreToolUse, ...(worktree.PreToolUse ?? [])] }
+          : {}),
       },
     });
     // A window is this process's word: one from before is not reused for a usage between turns.

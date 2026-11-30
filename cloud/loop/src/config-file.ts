@@ -147,13 +147,18 @@ export const OperatorSchema = z
   })
   .strict();
 
+/** Execution mode for worktree and verification operations (CYC-594): `"local"` (default) or `"daemon"`. */
+export const WorkspaceModeSchema = z.enum(["local", "daemon"]);
+
 export const ConfigFileSchema = z.object({
-  /** Absolute path of the repository the Project's work happens in. */
+  /** Absolute path of the repository the Project's work happens in (on the daemon host in `"daemon"` mode). */
   repoRoot: text,
   /** itsaplan project key, e.g. `CYC`, or `<team>.KEY` when the bare key is ambiguous. */
   projectKey: text,
   /** Where runs, events and the lock live. One directory per Project. */
   stateDir: text,
+  /** Where worktree git/verify/context operations execute (`"local"` default; `"daemon"` requires `repo.url`). */
+  workspaceMode: WorkspaceModeSchema.default("local"),
   /** itsaplan key. Only the loop holds it. */
   planKey: text,
   planUrl: text.default("https://plan.ops.shrimpdot.ai/api/mcp"),
@@ -238,6 +243,11 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
     const issue = parsed.error.issues[0];
     if (issue?.path[0] === "tuning") throw new Error(`${source}: ${describeIssues(parsed.error)}`);
     throw new Error(`${source}: invalid ${issue?.path.join(".") ?? "value"}: ${issue?.message}`);
+  }
+  if (parsed.data.workspaceMode === "daemon" && parsed.data.repo?.url === undefined) {
+    throw new Error(
+      `${source}: Project ${parsed.data.projectKey}: repo.url is required when workspaceMode is "daemon"`,
+    );
   }
   const forge = parsed.data.repo?.forge;
   if (forge !== undefined && forge !== "github" && forge !== "gitlab")

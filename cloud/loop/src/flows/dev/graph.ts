@@ -157,7 +157,9 @@ async function sizeSmallItem(
         failure = `planner turn ended abnormally (${result.timedOut ? "timeout" : result.stopReason})`;
         break;
       }
-      const checked = await checkPlannerReply(result.text, worktree);
+      const checked = await checkPlannerReply(result.text, worktree, {
+        localFs: config.workspaceMode !== "daemon",
+      });
       if (checked.ok) {
         specs = checked.specs;
         break;
