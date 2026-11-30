@@ -851,13 +851,17 @@ test("blocked row hides Put back in Todo when the ticket is Done or Canceled", a
   const row20 = needs.querySelector<HTMLElement>('[data-slot="loop-notice"][data-id="CYC-20"]');
   const row21 = needs.querySelector<HTMLElement>('[data-slot="loop-notice"][data-id="CYC-21"]');
 
-  await user.click(within(row20 as HTMLElement).getByRole("button", { name: "Actions for CYC-20" }));
+  await user.click(
+    within(row20 as HTMLElement).getByRole("button", { name: "Actions for CYC-20" }),
+  );
   expect(await screen.findByRole("menuitem", { name: "View ticket" })).toBeTruthy();
   expect(screen.getByRole("menuitem", { name: "Dismiss run" })).toBeTruthy();
   expect(screen.queryByRole("menuitem", { name: "Put back in Todo" })).toBeNull();
   await user.keyboard("{Escape}");
 
-  await user.click(within(row21 as HTMLElement).getByRole("button", { name: "Actions for CYC-21" }));
+  await user.click(
+    within(row21 as HTMLElement).getByRole("button", { name: "Actions for CYC-21" }),
+  );
   expect(await screen.findByRole("menuitem", { name: "View ticket" })).toBeTruthy();
   expect(screen.getByRole("menuitem", { name: "Dismiss run" })).toBeTruthy();
   expect(screen.queryByRole("menuitem", { name: "Put back in Todo" })).toBeNull();

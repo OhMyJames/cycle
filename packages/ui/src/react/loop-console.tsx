@@ -883,7 +883,7 @@ export function LoopConsole({
           }}
           title={t("loop.blocked.dismiss.title", { id: dismissing.identifier })}
           description={t("loop.blocked.dismiss.body")}
-          detail={dismissing.text !== "" ? dismissing.text : undefined}
+          {...(dismissing.text !== "" ? { detail: dismissing.text } : {})}
           confirmLabel={t("loop.blocked.dismiss")}
           destructive
           onConfirm={confirmDismiss}
