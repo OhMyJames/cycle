@@ -35,11 +35,10 @@
     },
     "apps/desktop": {
       "name": "@cycle/desktop",
-      "version": "0.3.42",
+      "version": "0.3.43",
       "dependencies": {
         "@cycle/analytics": "workspace:*",
         "@cycle/client": "workspace:*",
-        "@cycle/model-gateway": "workspace:*",
         "@cycle/oidc": "workspace:*",
         "@cycle/protocol": "workspace:*",
         "@cycle/ui": "workspace:*",
