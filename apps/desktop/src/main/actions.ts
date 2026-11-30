@@ -236,6 +236,9 @@ export class LocationActions {
       environment = snapshot;
     }
     const { environmentId: _chosen, ...rest } = params;
+    // A worktree is made by the location's daemon (docs/protocol.md §6 "Worktree") only when it declares the capability.
+    if (params.worktree !== undefined && connection.client.capabilities.worktrees !== true)
+      throw new Error("This daemon is too old to make a worktree");
     let sessionId: string;
     try {
       sessionId = await connection.client.newSession({

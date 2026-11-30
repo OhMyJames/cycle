@@ -1207,6 +1207,60 @@ test("no worktree is offered for a folder outside a repository, nor where the da
   expect(b.named("gitBranches")).toEqual([]);
 });
 
+test("a worktree is offered on a remote SSH location when its daemon supports it, and omitted when it does not", async () => {
+  const remote = {
+    id: "far",
+    name: "Build box",
+    kind: "remote" as const,
+    transport: { type: "ssh" as const, host: "me@box" },
+  };
+  const capable = fakeBridge({
+    connected: true,
+    locations: [remote],
+    capabilities: { queue: true, files: true, folders: true, worktrees: true },
+    branches: { branches: ["main", "topic"], current: "topic", defaultBranch: "main" },
+    preferences: { worktreeAgents: ["fake"] },
+  });
+  const a = await opened(capable);
+  a.store.openBlank({ locationId: "far", cwd: "/srv/repo" });
+  await Bun.sleep(10);
+  expect(a.named("gitBranches")).toEqual([["gitBranches", "far", "/srv/repo"]]);
+  const blankA = a.store.getState().blank;
+  if (blankA === undefined) throw new Error("no blank conversation");
+  expect(blankWorktreeOf(a.store.getState(), blankA, "fake")).toMatchObject({
+    on: true,
+    base: "main",
+  });
+  a.store.chooseBlankWorktree({ on: true, base: "topic" });
+  a.store.drafts.setText(BLANK_KEY, "hi");
+  await a.store.send();
+  expect(a.named("createSession")[0]?.[1]).toBe("far");
+  expect(a.named("createSession")[0]?.[2]).toMatchObject({
+    cwd: "/srv/repo",
+    worktree: { base: "topic" },
+  });
+
+  // A remote daemon without `worktrees` is not asked for branches and offers no worktree.
+  const oldRemote = fakeBridge({
+    connected: true,
+    locations: [remote],
+    capabilities: { queue: true, files: true, folders: true },
+    branches: { branches: ["main"], current: "main", defaultBranch: "main" },
+    preferences: { worktreeAgents: ["fake"] },
+  });
+  const b = await opened(oldRemote);
+  b.store.openBlank({ locationId: "far", cwd: "/srv/repo" });
+  await Bun.sleep(10);
+  expect(b.named("gitBranches")).toEqual([]);
+  const blankB = b.store.getState().blank;
+  if (blankB === undefined) throw new Error("no blank conversation");
+  expect(blankWorktreeOf(b.store.getState(), blankB, "fake")).toBeUndefined();
+  b.store.drafts.setText(BLANK_KEY, "hi");
+  await b.store.send();
+  expect(b.named("createSession")[0]?.[1]).toBe("far");
+  expect(b.named("createSession")[0]?.[2]).not.toHaveProperty("worktree");
+});
+
 test("deleting a session whose worktree holds unsaved work gives back what would be lost, and goes on only when told", async () => {
   const script = fakeBridge({ connected: true });
   const calls: boolean[] = [];
