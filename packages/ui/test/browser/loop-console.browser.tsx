@@ -41,7 +41,12 @@ const col = (id: number, name: string, stateType: string, tickets: LoopTicket[])
   more: false,
 });
 const boardOf = (
-  tickets: { backlog?: LoopTicket[]; doing?: LoopTicket[] } = {},
+  tickets: {
+    backlog?: LoopTicket[];
+    doing?: LoopTicket[];
+    done?: LoopTicket[];
+    canceled?: LoopTicket[];
+  } = {},
 ): LoopBoardAnswer => ({
   kind: "ok",
   stale: false,
@@ -49,7 +54,8 @@ const boardOf = (
     col(1, "Backlog", "backlog", tickets.backlog ?? []),
     col(2, "Todo", "unstarted", []),
     col(3, "In Progress", "started", tickets.doing ?? []),
-    col(4, "Done", "completed", []),
+    col(4, "Done", "completed", tickets.done ?? []),
+    ...(tickets.canceled ? [col(5, "Canceled", "canceled", tickets.canceled)] : []),
   ],
 });
 const notice = (
@@ -749,4 +755,207 @@ test("Running rows keep id, title, stage, graph line and arrow apart with long t
       }
     }
   }
+});
+
+test("blocked row with session lets you view the ticket drawer or put back in Todo; without session omits Join session", async () => {
+  const blockedWithSession = ticket(2, "Blocked");
+  const blockedWithoutSession = ticket(3, "Blocked");
+  const fake = fakeBridge({
+    connected: true,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopBoards: { CYC: boardOf({ doing: [blockedWithSession, blockedWithoutSession] }) },
+    loopTickets: {
+      "CYC-2": detailOf(blockedWithSession),
+      "CYC-3": detailOf(blockedWithoutSession),
+    },
+    loopNotices: {
+      CYC: {
+        kind: "ok",
+        notices: [
+          notice("blocked", 2, { kind: "dev", id: "s-dev-2" }, "Worktree missing"),
+          notice("blocked", 3, null, "Manual check needed"),
+          notice("review", 6),
+        ],
+      },
+    },
+  });
+  fake.bridge.sessions = async () => [
+    { ...summary("s-dev-2"), cwd: "/work", title: "[CYC-2] Dev" },
+  ];
+  await renderApp(fake.bridge);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Console" }));
+
+  const needs = await screen.findByRole("region", { name: "Needs you" });
+  const row2 = needs.querySelector<HTMLElement>('[data-slot="loop-notice"][data-id="CYC-2"]');
+  const row3 = needs.querySelector<HTMLElement>('[data-slot="loop-notice"][data-id="CYC-3"]');
+  const row6 = needs.querySelector<HTMLElement>('[data-slot="loop-notice"][data-id="CYC-6"]');
+  expect(row2).toBeTruthy();
+  expect(row3).toBeTruthy();
+  expect(row6).toBeTruthy();
+
+  // Join session appears only on the blocked row that has a session.
+  expect(within(row2 as HTMLElement).getByText("Join session")).toBeTruthy();
+  expect(within(row3 as HTMLElement).queryByText("Join session")).toBeNull();
+  // Non-blocked rows do not get the blocked actions menu.
+  expect(within(row6 as HTMLElement).queryByRole("button", { name: /Actions for/ })).toBeNull();
+
+  // Even when a live session exists, View ticket opens the drawer instead of joining the session.
+  await user.click(within(row2 as HTMLElement).getByRole("button", { name: "Actions for CYC-2" }));
+  await user.click(await screen.findByRole("menuitem", { name: "View ticket" }));
+  await screen.findByRole("complementary", { name: "CYC-2" });
+  expect(fake.named("openSession")).toEqual([]);
+  expect(tracked(fake.calls).some(([event]) => event === "loop_session_joined")).toBe(false);
+
+  // Put back in Todo reuses to_todo with console surface and shows brief feedback.
+  await user.click(within(row2 as HTMLElement).getByRole("button", { name: "Actions for CYC-2" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Put back in Todo" }));
+  await waitFor(() =>
+    expect(fake.calls.filter(([name]) => name === "loopAct")).toEqual([
+      ["loopAct", "CYC", "CYC-2", "to_todo", true, undefined, undefined, { surface: "console" }],
+    ]),
+  );
+  expect(await screen.findByText("Moved CYC-2 back to Todo.")).toBeTruthy();
+
+  // Without a session, clicking the row opens the ticket drawer directly.
+  await user.click(within(row3 as HTMLElement).getByRole("button", { name: /Blocked/ }));
+  await screen.findByRole("complementary", { name: "CYC-3" });
+
+  // Clicking the row that has a live session still joins that session.
+  await user.click(within(row2 as HTMLElement).getByRole("button", { name: /Join session/ }));
+  await waitFor(() => expect(fake.named("openSession")[0]?.slice(1)).toEqual(["local", "s-dev-2"]));
+  expect(tracked(fake.calls)).toContainEqual(["loop_session_joined", {}]);
+});
+
+test("blocked row hides Put back in Todo when the ticket is Done or Canceled", async () => {
+  const doneTicket = ticket(20, "Done");
+  const canceledTicket = ticket(21, "Canceled");
+  const { user } = await mountConsole({
+    loopBoards: { CYC: boardOf({ done: [doneTicket], canceled: [canceledTicket] }) },
+    loopTickets: {
+      "CYC-20": detailOf(doneTicket),
+      "CYC-21": detailOf(canceledTicket),
+    },
+    loopNotices: {
+      CYC: {
+        kind: "ok",
+        notices: [
+          notice("blocked", 20, { kind: "dev", id: "s-old" }, "Done externally"),
+          notice("blocked", 21, null, "Canceled externally"),
+        ],
+      },
+    },
+  });
+  const needs = await screen.findByRole("region", { name: "Needs you" });
+  const row20 = needs.querySelector<HTMLElement>('[data-slot="loop-notice"][data-id="CYC-20"]');
+  const row21 = needs.querySelector<HTMLElement>('[data-slot="loop-notice"][data-id="CYC-21"]');
+
+  await user.click(within(row20 as HTMLElement).getByRole("button", { name: "Actions for CYC-20" }));
+  expect(await screen.findByRole("menuitem", { name: "View ticket" })).toBeTruthy();
+  expect(screen.getByRole("menuitem", { name: "Dismiss run" })).toBeTruthy();
+  expect(screen.queryByRole("menuitem", { name: "Put back in Todo" })).toBeNull();
+  await user.keyboard("{Escape}");
+
+  await user.click(within(row21 as HTMLElement).getByRole("button", { name: "Actions for CYC-21" }));
+  expect(await screen.findByRole("menuitem", { name: "View ticket" })).toBeTruthy();
+  expect(screen.getByRole("menuitem", { name: "Dismiss run" })).toBeTruthy();
+  expect(screen.queryByRole("menuitem", { name: "Put back in Todo" })).toBeNull();
+});
+
+test("Dismiss run confirms first, cancels via loop/run/cancel, refreshes notices, and keeps feedback", async () => {
+  let dismissed = false;
+  const loopNotices = {
+    get CYC(): { kind: "ok"; notices: LoopNotice[] } {
+      return {
+        kind: "ok",
+        notices: dismissed
+          ? []
+          : [notice("blocked", 328, { kind: "dev", id: "s-328" }, "Worktree missing")],
+      };
+    },
+  };
+  const { user, calls } = await mountConsole({
+    loopBoards: { CYC: boardOf({ done: [ticket(328, "Done")] }) },
+    loopNotices,
+    loopCancelRun: { kind: "ok", cancelled: true },
+  });
+  const original = calls.push.bind(calls);
+  calls.push = (...items) => {
+    if (items.some(([name]) => name === "loopCancelRun")) dismissed = true;
+    return original(...items);
+  };
+
+  await user.click(await screen.findByRole("button", { name: "Actions for CYC-328" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Dismiss run" }));
+
+  // Cancel sends nothing.
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog.textContent).toContain("CYC-328");
+  expect(dialog.textContent).toContain("Worktree missing");
+  await user.click(within(dialog).getByRole("button", { name: /Cancel/ }));
+  expect(calls.some(([name]) => name === "loopCancelRun")).toBe(false);
+
+  // Confirm ends the blocked run, removes the notice, and keeps result feedback visible.
+  await user.click(screen.getByRole("button", { name: "Actions for CYC-328" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Dismiss run" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Dismiss run" }),
+  );
+  await waitFor(() =>
+    expect(calls.filter(([name]) => name === "loopCancelRun")).toEqual([
+      ["loopCancelRun", "CYC", "CYC-328", { from: "console", wasBlocked: true }],
+    ]),
+  );
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Actions for CYC-328" })).toBeNull(),
+  );
+  expect(await screen.findByText("Dismissed the blocked run for CYC-328.")).toBeTruthy();
+});
+
+test("Dismiss run and Put back in Todo show clear errors when the Loop server fails", async () => {
+  const { user } = await mountConsole({
+    loopBoards: { CYC: boardOf({ doing: [ticket(44, "Blocked")] }) },
+    loopNotices: {
+      CYC: { kind: "ok", notices: [notice("blocked", 44, null, "Stuck on build")] },
+    },
+    loopAct: { kind: "failed", reason: "not_allowed" },
+    loopCancelRun: { kind: "failed", reason: "no_server" },
+  });
+
+  await user.click(await screen.findByRole("button", { name: "Actions for CYC-44" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Put back in Todo" }));
+  expect(
+    await screen.findByText(
+      "Nothing was changed: the ticket is no longer where it was. Read the board again.",
+    ),
+  ).toBeTruthy();
+
+  await user.click(screen.getByRole("button", { name: "Actions for CYC-44" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Dismiss run" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Dismiss run" }),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("alertdialog").textContent).toContain(
+      "Nothing was changed: the Loop server is not running.",
+    ),
+  );
+});
+
+test("Dismiss run says so clearly when the blocked run had already ended", async () => {
+  const { user } = await mountConsole({
+    loopBoards: { CYC: boardOf({ done: [ticket(55, "Done")] }) },
+    loopNotices: {
+      CYC: { kind: "ok", notices: [notice("blocked", 55, null, "Stale run")] },
+    },
+    loopCancelRun: { kind: "ok", cancelled: false },
+  });
+
+  await user.click(await screen.findByRole("button", { name: "Actions for CYC-55" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Dismiss run" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Dismiss run" }),
+  );
+  expect(await screen.findByText("The blocked run for CYC-55 had already ended.")).toBeTruthy();
 });
