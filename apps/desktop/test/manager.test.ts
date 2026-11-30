@@ -2113,7 +2113,8 @@ test("a session is made in a worktree from the chosen branch, listed under its m
 
 test("a session with an artifact dir surfaces it in sessions() and reads artifact files via _cycle/fs/read scope", async () => {
   const artifactRoot = join(dir, "artifacts");
-  const fake = fakeAgent();
+  const nativeId = "agy-native-1";
+  const fake = fakeAgent({}, { agentSessionId: () => nativeId });
   fake.definition.sessionArtifactDir = (agentSessionId) => join(artifactRoot, agentSessionId);
   const { manager } = await setup(fake);
   const { m } = await manager();
@@ -2124,13 +2125,17 @@ test("a session with an artifact dir surfaces it in sessions() and reads artifac
 
   const sessionId = await m.createSession("local", { cwd: workspace });
   if (typeof sessionId !== "string") throw new Error("the session was not made");
+  expect(sessionId).not.toBe(nativeId);
   await said(m, sessionId);
 
   const listed = (await m.sessions("local")).find((s) => s.sessionId === sessionId);
-  expect(listed?.artifactDir).toBeDefined();
+  expect(listed?.artifactDir).toBe(join(artifactRoot, nativeId));
   const artifactDir = listed?.artifactDir as string;
   await mkdir(artifactDir, { recursive: true });
   await Bun.write(join(artifactDir, "plan.md"), "# Artifact Plan\n");
+  // Place a decoy under <artifactRoot>/<sessionId> to ensure reads use agentSessionId.
+  await mkdir(join(artifactRoot, sessionId), { recursive: true });
+  await Bun.write(join(artifactRoot, sessionId, "plan.md"), "# Wrong Dir\n");
 
   expect(await m.readFile("local", sessionId, "plan.md", undefined, "artifact")).toMatchObject({
     path: "plan.md",

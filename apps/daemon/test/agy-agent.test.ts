@@ -626,11 +626,16 @@ describe("agy daemon harness", () => {
   });
 
   test("agySessionArtifactDir and agy definition resolve <agyHome>/.gemini/antigravity-cli/brain/<agentSessionId> and reject unsafe ids", () => {
-    expect(agySessionArtifactDir("/data/agy", "conv-123")).toBe(
-      "/data/agy/.gemini/antigravity-cli/brain/conv-123",
+    const dataDir = makeTemp("cycle-agy-artifact-def-");
+    const defaultHome = join(dataDir, "agy");
+    const customHome = join(dataDir, "custom-agy-home");
+    const hostHome = join(dataDir, "host-home");
+
+    expect(agySessionArtifactDir(defaultHome, "conv-123")).toBe(
+      join(defaultHome, ".gemini", "antigravity-cli", "brain", "conv-123"),
     );
     for (const bad of ["", ".", "..", "../other", "a/b", "a\\b", "conv\0id", "/abs"]) {
-      expect(agySessionArtifactDir("/data/agy", bad)).toBeUndefined();
+      expect(agySessionArtifactDir(defaultHome, bad)).toBeUndefined();
     }
     expect(agySessionArtifactDir(undefined, "conv-123")).toBeUndefined();
     expect(agySessionArtifactDir("", "conv-123")).toBeUndefined();
@@ -638,23 +643,23 @@ describe("agy daemon harness", () => {
 
     const defaultDef = agyHarness.definition({
       config: ConfigSchema.parse({}),
-      dataDir: "/data",
-      inherited: { PATH: "/usr/bin", HOME: "/Users/real" },
+      dataDir,
+      inherited: { PATH: "/usr/bin", HOME: hostHome },
       self: ["cycle"],
     });
     expect(defaultDef.sessionArtifactDir?.("conv-123")).toBe(
-      "/data/agy/.gemini/antigravity-cli/brain/conv-123",
+      join(defaultHome, ".gemini", "antigravity-cli", "brain", "conv-123"),
     );
     expect(defaultDef.sessionArtifactDir?.("../escape")).toBeUndefined();
 
     const customDef = agyHarness.definition({
-      config: ConfigSchema.parse({ agy: { home: "/custom/agy-home" } }),
-      dataDir: "/data",
-      inherited: { PATH: "/usr/bin", HOME: "/Users/real" },
+      config: ConfigSchema.parse({ agy: { home: customHome } }),
+      dataDir,
+      inherited: { PATH: "/usr/bin", HOME: hostHome },
       self: ["cycle"],
     });
     expect(customDef.sessionArtifactDir?.("conv-456")).toBe(
-      "/custom/agy-home/.gemini/antigravity-cli/brain/conv-456",
+      join(customHome, ".gemini", "antigravity-cli", "brain", "conv-456"),
     );
   });
 

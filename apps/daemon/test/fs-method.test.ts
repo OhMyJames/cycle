@@ -205,3 +205,59 @@ test("_cycle/fs/read honors scope: 'artifact' confined to the session's own arti
     text: "# Plan A\n",
   });
 });
+
+test("_cycle/fs/read scope: 'artifact' resolves brain/<agentSessionId> when agentSessionId differs from Cycle sessionId", async () => {
+  const agyHome = join(dir, "agy");
+  let nextNative = 0;
+  const makeAgent = () => ({
+    ...fakeAgent({}, { agentSessionId: () => `agy-native-${++nextNative}` }).definition,
+    id: "agy",
+    name: "agy",
+    sessionArtifactDir: (agentSessionId: string) => agySessionArtifactDir(agyHome, agentSessionId),
+  });
+
+  const daemon = await Daemon.start({ dataDir: dir, agents: [makeAgent()] });
+  open.push(daemon);
+  const c = await connectClient(daemon);
+  const created = await c.agent.request(methods.agent.session.new, { cwd: work });
+  const nativeId = "agy-native-1";
+  expect(created.sessionId).not.toBe(nativeId);
+
+  const nativeDir = agySessionArtifactDir(agyHome, nativeId);
+  const decoyCycleIdDir = agySessionArtifactDir(agyHome, created.sessionId);
+  if (nativeDir === undefined || decoyCycleIdDir === undefined)
+    throw new Error("expected artifact dir paths");
+  await mkdir(nativeDir, { recursive: true });
+  await mkdir(decoyCycleIdDir, { recursive: true });
+  await writeFile(join(nativeDir, "plan.md"), "# From agentSessionId\n");
+  await writeFile(join(decoyCycleIdDir, "plan.md"), "# Wrong Cycle sessionId dir\n");
+
+  const readArtifact = (clientConn: typeof c, path: string) =>
+    clientConn.agent.request(
+      "_cycle/fs/read" as never,
+      { sessionId: created.sessionId, path, scope: "artifact" } as never,
+    );
+
+  // Must read from brain/<agentSessionId>, not brain/<sessionId>.
+  expect(await readArtifact(c, "plan.md")).toMatchObject({
+    kind: "text",
+    path: "plan.md",
+    text: "# From agentSessionId\n",
+  });
+  await expect(readArtifact(c, `../${created.sessionId}/plan.md`)).rejects.toMatchObject({
+    code: -32602,
+    data: expect.objectContaining({ reason: "invalid_path" }),
+  });
+
+  // Same after daemon restart when reading from the persisted session index.
+  await daemon.close();
+  open.pop();
+  const restarted = await Daemon.start({ dataDir: dir, agents: [makeAgent()] });
+  open.push(restarted);
+  const c2 = await connectClient(restarted);
+  expect(await readArtifact(c2, "plan.md")).toMatchObject({
+    kind: "text",
+    path: "plan.md",
+    text: "# From agentSessionId\n",
+  });
+});
