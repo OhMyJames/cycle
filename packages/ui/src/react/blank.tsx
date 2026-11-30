@@ -24,9 +24,10 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "@ui-sdk/react/menu";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { agentWord } from "../agent-word.ts";
 import type { LocationConfig } from "../api.ts";
+import type { ContextState } from "../model/conversation.ts";
 import { applyUpdate, emptyConversation } from "../model/index.ts";
 import { BLANK_KEY, type BlankConversation } from "../store/index.ts";
 import { AgentLogo } from "./agent-logos.tsx";
@@ -46,6 +47,13 @@ import { WorktreePicker } from "./worktrees.tsx";
 
 /** A folder offered on the blank page: one the location already has sessions in, newest first. */
 export type RecentFolder = { cwd: string; name: string };
+
+/** Matches a newly promoted session's empty context state so the composer's utility bar keeps the same height during promotion. */
+const STARTING_CONTEXT: ContextState = { usage: undefined, compactions: 0, compacting: false };
+
+/** Bottom edge of the blank stage's composer box, used to compute the FLIP offset on entering `data-starting`. */
+const composerBottomOf = (stage: HTMLElement | null): number | undefined =>
+  stage?.querySelector<HTMLElement>('[data-slot="composer-box"]')?.getBoundingClientRect().bottom;
 
 /** The last part of a path, which is what tells folders apart; the whole path is in the control's name and title. */
 const baseName = (path: string): string => {
@@ -126,7 +134,10 @@ export function BlankConversationView({
   const agentsHeadingId = useId();
   const agentTrigger = useRef<HTMLButtonElement>(null);
   const [agentMenu, setAgentMenu] = useState(false);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const composerBottomRef = useRef<number | undefined>(undefined);
   const answer = async (trusted: boolean | undefined) => {
+    if (trusted !== undefined) composerBottomRef.current = composerBottomOf(stageRef.current);
     setAnswering(true);
     try {
       await store.answerTrust(trusted);
@@ -135,6 +146,37 @@ export function BlankConversationView({
     }
   };
   const starting = blank.starting !== undefined;
+  const wasStartingRef = useRef(starting);
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    const entered = starting && !wasStartingRef.current;
+    wasStartingRef.current = starting;
+    if (stage === null) return;
+    const clearShift = () => {
+      stage.removeAttribute("data-settling");
+      stage.style.removeProperty("--blank-composer-shift");
+    };
+    if (!starting) {
+      clearShift();
+      composerBottomRef.current = composerBottomOf(stage);
+      return;
+    }
+    if (!entered) return;
+    const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+    const beforeBottom = composerBottomRef.current;
+    const afterBottom = composerBottomOf(stage);
+    if (reduced || beforeBottom === undefined || afterBottom === undefined) {
+      clearShift();
+      return;
+    }
+    const delta = beforeBottom - afterBottom;
+    if (Math.abs(delta) < 1) {
+      clearShift();
+      return;
+    }
+    stage.style.setProperty("--blank-composer-shift", `${delta}px`);
+    stage.setAttribute("data-settling", "");
+  }, [starting]);
   const noAgent =
     connected && agents !== undefined && agent === undefined && status?.state === "connected";
   const agentUnavailable =
@@ -406,8 +448,12 @@ export function BlankConversationView({
       connected={connected}
       activity="idle"
       blocked={blocked}
+      context={shown !== undefined ? STARTING_CONTEXT : undefined}
       placeholder={placeholder}
-      onSent={onSent}
+      onSent={() => {
+        composerBottomRef.current = composerBottomOf(stageRef.current);
+        onSent();
+      }}
     />
   );
   // What stands between the page and its first message, said once, with the one thing to do about it. Nothing when all
@@ -575,7 +621,7 @@ export function BlankConversationView({
       </ShellTitle>
       {/* One tree before and after the first message is sent, so the box and the choices keep their focus and state when a
           start fails and they come back: only the stage's layout changes (data-starting). */}
-      <div data-slot="blank-stage" data-starting={shown !== undefined || undefined}>
+      <div ref={stageRef} data-slot="blank-stage" data-starting={shown !== undefined || undefined}>
         {shown !== undefined ? (
           <ConversationView
             sessionKey={BLANK_KEY}
