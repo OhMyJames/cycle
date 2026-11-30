@@ -55,6 +55,8 @@ export function vendorName(vendor: string): string {
 /** A team model: pi-ai's definition plus what the gateway said, and the vendor that made it. */
 export interface CompanyModel extends Model<Api> {
   vendor?: string;
+  vendorName?: string;
+  efforts?: readonly string[];
 }
 
 /**
@@ -139,8 +141,8 @@ function knownModel(id: string, providers: readonly BuiltinProvider[]): Model<Ap
 
 /**
  * The chat models of `entries` as pi-ai models of the team provider, whose id is the gateway's own (route and slash
- * included). OpenAI's models answer on `openai-responses`, every other on `openai-completions`. What the gateway reports of
- * a model's name and size wins over pi-ai's.
+ * included). Uses standardized `cycle` metadata from `cloud/gateway` when present, falling back to pi-ai / route
+ * heuristics otherwise.
  */
 export function parsePortalModels(
   entries: readonly GatewayModel[],
@@ -150,19 +152,27 @@ export function parsePortalModels(
   return entries
     .filter((entry) => isChat(entry.id))
     .map((entry): CompanyModel => {
-      const vendor = vendorOf(entry);
-      const openAi = vendor === "openai";
-      const api: Api = openAi ? "openai-responses" : "openai-completions";
+      const cycle = entry.cycle;
+      const vendor = cycle?.vendor ?? vendorOf(entry);
+      const api: Api =
+        cycle?.api ?? (vendor === "openai" ? "openai-responses" : "openai-completions");
+      const openAi = api === "openai-responses";
       const common = {
         id: entry.id,
         provider: TEAM_PI_PROVIDER,
         baseUrl: `${base}/v1`,
         api,
         ...(vendor === undefined ? {} : { vendor }),
+        ...(cycle?.vendorName === undefined ? {} : { vendorName: cycle.vendorName }),
+        ...(cycle?.efforts === undefined ? {} : { efforts: [...cycle.efforts] }),
       };
+      const contextWindow = cycle?.contextWindow ?? entry.contextLength;
+      const maxTokens = cycle?.maxTokens ?? entry.maxOutputTokens;
       const reported = {
-        ...(entry.contextLength === undefined ? {} : { contextWindow: entry.contextLength }),
-        ...(entry.maxOutputTokens === undefined ? {} : { maxTokens: entry.maxOutputTokens }),
+        ...(contextWindow === undefined ? {} : { contextWindow }),
+        ...(maxTokens === undefined ? {} : { maxTokens }),
+        ...(cycle?.reasoning === undefined ? {} : { reasoning: cycle.reasoning }),
+        ...(cycle?.input === undefined ? {} : { input: [...cycle.input] }),
       };
       const known = knownModel(entry.id, providersFor(entry));
       const compat = {
@@ -180,17 +190,21 @@ export function parsePortalModels(
           compat: openAi ? { ...known.compat, ...compat } : compat,
         };
       }
+      const reasoning = cycle?.reasoning ?? false;
+      const proxyCompat =
+        cycle !== undefined && reasoning && (cycle.efforts?.length ?? 0) > 0
+          ? { ...PROXY_COMPAT, supportsReasoningEffort: true }
+          : PROXY_COMPAT;
       return {
         ...common,
         name: nameOf(entry) ?? entry.id,
-        reasoning: false,
-        input: ["text"],
+        reasoning,
+        input: cycle?.input ? [...cycle.input] : ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: UNKNOWN.contextWindow,
-        maxTokens: UNKNOWN.maxTokens,
-        compat: openAi ? compat : { ...PROXY_COMPAT, ...compat },
+        contextWindow: contextWindow ?? UNKNOWN.contextWindow,
+        maxTokens: maxTokens ?? UNKNOWN.maxTokens,
+        compat: openAi ? compat : { ...proxyCompat, ...compat },
         headers: { ...NO_GATEWAY_TOOLS },
-        ...reported,
       };
     });
 }

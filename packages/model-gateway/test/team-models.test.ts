@@ -1,9 +1,19 @@
-import { expect, test } from "bun:test";
-import type { Api, Model, ProviderStreams } from "@earendil-works/pi-ai";
+import { afterEach, expect, test } from "bun:test";
+import type {
+  Api,
+  AssistantMessage,
+  AssistantMessageEvent,
+  Model,
+  ProviderStreams,
+} from "@earendil-works/pi-ai";
 import {
+  type Gateway,
   type GatewayModel,
+  type ModelStream,
   NO_GATEWAY_TOOLS,
   parsePortalModels,
+  startGateway,
+  teamModelInfo,
   vendorName,
   withAnswerLogprobs,
   withoutRefusedFields,
@@ -185,4 +195,389 @@ test("logprobs are only added where missing", () => {
       { type: "message", role: "assistant", content: [{ type: "output_text", logprobs: [1] }] },
     ]),
   ).toBeUndefined();
+});
+
+test("parsePortalModels and teamModelInfo consume normalized cloud/gateway cycle metadata", () => {
+  const normalized: GatewayModel[] = [
+    {
+      id: "acme/nova-pro",
+      name: "Nova Pro",
+      contextLength: 200_000,
+      maxOutputTokens: 16_384,
+      cycle: {
+        vendor: "moonshot",
+        vendorName: "Moonshot AI",
+        api: "openai-completions",
+        contextWindow: 256_000,
+        maxTokens: 32_768,
+        reasoning: true,
+        efforts: ["low", "medium", "high", "max", "unknown-tier"],
+        input: ["text", "image"],
+      },
+    },
+    {
+      id: "magpie/gpt-6.1-sol",
+      name: "GPT-6.1 Sol",
+      ownedBy: "codex",
+      cycle: {
+        vendor: "openai",
+        vendorName: "OpenAI",
+        api: "openai-responses",
+        contextWindow: 500_000,
+        maxTokens: 64_000,
+        reasoning: true,
+        efforts: ["low", "medium", "high"],
+        input: ["text", "image"],
+      },
+    },
+    {
+      id: "deepseek/deepseek-flash",
+      name: "DeepSeek Flash",
+      cycle: {
+        vendor: "deepseek",
+        vendorName: "DeepSeek",
+        api: "openai-completions",
+        contextWindow: 1_048_576,
+        maxTokens: 393_216,
+        reasoning: false,
+        efforts: [],
+        input: ["text"],
+      },
+    },
+  ];
+
+  const parsed = parsePortalModels(normalized, "https://cycle.ops.shrimpdot.ai/gateway/");
+  expect(parsed).toHaveLength(3);
+
+  const nova = parsed[0];
+  if (!nova) throw new Error("missing nova");
+  expect(nova).toMatchObject({
+    id: "acme/nova-pro",
+    name: "Nova Pro",
+    provider: "cycle-team",
+    baseUrl: "https://cycle.ops.shrimpdot.ai/gateway/v1",
+    api: "openai-completions",
+    vendor: "moonshot",
+    vendorName: "Moonshot AI",
+    contextWindow: 256_000,
+    maxTokens: 32_768,
+    reasoning: true,
+    input: ["text", "image"],
+    headers: NO_GATEWAY_TOOLS,
+    compat: {
+      supportsStore: false,
+      supportsMidConvoSystemMessages: true,
+      supportsReasoningEffort: true,
+    },
+  });
+  expect(teamModelInfo(nova)).toEqual({
+    id: "team/acme/nova-pro",
+    name: "Nova Pro",
+    description: "Moonshot AI",
+    efforts: [
+      { id: "low", description: "" },
+      { id: "medium", description: "" },
+      { id: "high", description: "" },
+      { id: "max", description: "" },
+    ],
+    defaultEffort: "medium",
+    images: true,
+    contextWindow: 256_000,
+    provider: { id: "team:moonshot", name: "Moonshot AI" },
+  });
+
+  const gpt = parsed[1];
+  if (!gpt) throw new Error("missing gpt");
+  expect(gpt).toMatchObject({
+    api: "openai-responses",
+    vendor: "openai",
+    vendorName: "OpenAI",
+    contextWindow: 500_000,
+    maxTokens: 64_000,
+    reasoning: true,
+    input: ["text", "image"],
+    compat: { supportsMidConvoEffort: false },
+  });
+  expect(teamModelInfo(gpt).efforts.map((e) => e.id)).toEqual(["low", "medium", "high"]);
+
+  const flash = parsed[2];
+  if (!flash) throw new Error("missing flash");
+  expect(teamModelInfo(flash)).toMatchObject({
+    efforts: [],
+    defaultEffort: null,
+    images: false,
+    contextWindow: 1_048_576,
+    provider: { id: "team:deepseek", name: "DeepSeek" },
+  });
+});
+
+// ---- startGateway: pre-first-chunk 401 retry & gone team model guidance ----
+
+let activeGateway: Gateway | null = null;
+afterEach(() => {
+  activeGateway?.stop();
+  activeGateway = null;
+});
+
+const TEAM_TEST_MODEL: Model<Api> = {
+  id: "magpie/gpt-6.1-sol",
+  name: "GPT-6.1 Sol",
+  api: "openai-responses",
+  provider: "cycle-team",
+  baseUrl: "https://gw.example.com/v1",
+  reasoning: true,
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 500_000,
+  maxTokens: 32_768,
+};
+
+const assistantMsg = (overrides: Partial<AssistantMessage> = {}): AssistantMessage => ({
+  role: "assistant",
+  content: [{ type: "text", text: "ok" }],
+  api: "openai-responses",
+  provider: "cycle-team",
+  model: "magpie/gpt-6.1-sol",
+  usage: {
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 2,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  },
+  stopReason: "stop",
+  timestamp: 0,
+  ...overrides,
+});
+
+async function* play(events: AssistantMessageEvent[]): AsyncIterable<AssistantMessageEvent> {
+  yield* events;
+}
+
+const okEvents = (text: string): AssistantMessageEvent[] => {
+  const msg = assistantMsg({ content: [{ type: "text", text }] });
+  return [
+    { type: "text_start", contentIndex: 0, partial: msg },
+    { type: "text_delta", contentIndex: 0, delta: text, partial: msg },
+    { type: "text_end", contentIndex: 0, content: text, partial: msg },
+    { type: "done", reason: "stop", message: msg },
+  ];
+};
+
+const errorEvents = (errorMessage: string): AssistantMessageEvent[] => [
+  {
+    type: "error",
+    reason: "error",
+    error: assistantMsg({ content: [], stopReason: "error", errorMessage }),
+  },
+];
+
+async function postResponses(gateway: Gateway, model: string, token = "gw-tok"): Promise<Response> {
+  return fetch(`${gateway.url}/responses`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      model,
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
+    }),
+  });
+}
+
+test("startGateway retries once with refreshed apiKey on pre-first-chunk 401 (both pi-ai formats)", async () => {
+  for (const errText of [
+    '401: {"type":"token_revoked","message":"Gateway token has been revoked."}',
+    'cycle-team API error (401): {"type":"token_revoked","message":"Gateway token has been revoked."}',
+  ]) {
+    let key = "cyc_gw_old";
+    const seenKeys: (string | null)[] = [];
+    const unauthorizedCalls: string[] = [];
+
+    const stream: ModelStream = (_model, _context, request) => {
+      seenKeys.push(request.apiKey);
+      if (request.apiKey === "cyc_gw_old") return play(errorEvents(errText));
+      return play(okEvents("healed"));
+    };
+
+    activeGateway?.stop();
+    activeGateway = startGateway({
+      token: "gw-tok",
+      resolve: (ref) =>
+        ref === "team/magpie/gpt-6.1-sol" ? { model: TEAM_TEST_MODEL, apiKey: key } : null,
+      onUnauthorized: async (ref) => {
+        unauthorizedCalls.push(ref);
+        key = "cyc_gw_fresh";
+        return true;
+      },
+      stream,
+    });
+
+    const response = await postResponses(activeGateway, "team/magpie/gpt-6.1-sol");
+    expect(response.status).toBe(200);
+    const sse = await response.text();
+    expect(sse).toContain('"delta":"healed"');
+    expect(sse).not.toContain("response.failed");
+    expect(unauthorizedCalls).toEqual(["team/magpie/gpt-6.1-sol"]);
+    expect(seenKeys).toEqual(["cyc_gw_old", "cyc_gw_fresh"]);
+  }
+});
+
+test("startGateway stops after a single 401 retry and does not loop when retry also fails", async () => {
+  let attempts = 0;
+  let healCalls = 0;
+  activeGateway = startGateway({
+    token: "gw-tok",
+    resolve: () => ({ model: TEAM_TEST_MODEL, apiKey: `cyc_gw_${attempts}` }),
+    onUnauthorized: async () => {
+      healCalls++;
+      return true;
+    },
+    stream: () => {
+      attempts++;
+      return play(errorEvents("cycle-team API error (401): still revoked"));
+    },
+  });
+
+  const response = await postResponses(activeGateway, "team/magpie/gpt-6.1-sol");
+  expect(response.status).toBe(400);
+  expect(healCalls).toBe(1);
+  expect(attempts).toBe(2);
+});
+
+test("startGateway does not retry when onUnauthorized returns false or throws", async () => {
+  for (const mode of ["false", "throw"] as const) {
+    let attempts = 0;
+    activeGateway?.stop();
+    activeGateway = startGateway({
+      token: "gw-tok",
+      resolve: () => ({ model: TEAM_TEST_MODEL, apiKey: "cyc_gw_old" }),
+      onUnauthorized: async () => {
+        if (mode === "throw") throw new Error("heal exploded");
+        return false;
+      },
+      stream: () => {
+        attempts++;
+        return play(errorEvents("401: revoked"));
+      },
+    });
+    const response = await postResponses(activeGateway, "team/magpie/gpt-6.1-sol");
+    expect(response.status).toBe(400);
+    expect(attempts).toBe(1);
+  }
+});
+
+test("startGateway never invokes onUnauthorized for non-401 errors or mid-stream errors", async () => {
+  for (const errText of [
+    '403: {"type":"account_disabled","message":"User account is disabled."}',
+    'cycle-team API error (403): {"type":"account_disabled"}',
+    "400: invalid request",
+    "404: model_not_found",
+    "429: rate_limited",
+    "500: upstream returned 401",
+  ]) {
+    let healCalls = 0;
+    activeGateway?.stop();
+    activeGateway = startGateway({
+      token: "gw-tok",
+      resolve: () => ({ model: TEAM_TEST_MODEL, apiKey: "cyc_gw_1" }),
+      onUnauthorized: async () => {
+        healCalls++;
+        return true;
+      },
+      stream: () => play(errorEvents(errText)),
+    });
+    await postResponses(activeGateway, "team/magpie/gpt-6.1-sol");
+    expect(healCalls).toBe(0);
+  }
+
+  // Mid-stream 401 after first content event must NOT trigger onUnauthorized.
+  let midStreamHealCalls = 0;
+  activeGateway?.stop();
+  activeGateway = startGateway({
+    token: "gw-tok",
+    resolve: () => ({ model: TEAM_TEST_MODEL, apiKey: "cyc_gw_1" }),
+    onUnauthorized: async () => {
+      midStreamHealCalls++;
+      return true;
+    },
+    stream: () => {
+      const msg = assistantMsg({ content: [{ type: "text", text: "partial" }] });
+      return play([
+        { type: "text_start", contentIndex: 0, partial: msg },
+        { type: "text_delta", contentIndex: 0, delta: "partial", partial: msg },
+        ...errorEvents("401: revoked mid-stream"),
+      ]);
+    },
+  });
+  const res = await postResponses(activeGateway, "team/magpie/gpt-6.1-sol");
+  expect(res.status).toBe(200);
+  const body = await res.text();
+  expect(body).toContain('"delta":"partial"');
+  expect(body).toContain("response.failed");
+  expect(midStreamHealCalls).toBe(0);
+});
+
+test("startGateway returns actionable switch guidance when a team/* model is no longer available", async () => {
+  activeGateway = startGateway({
+    token: "gw-tok",
+    resolve: () => null,
+  });
+
+  const teamRes = await postResponses(activeGateway, "team/magpie/retired-model");
+  expect(teamRes.status).toBe(400);
+  const teamBody = (await teamRes.json()) as { error: { message: string } };
+  expect(teamBody.error.message).toBe(
+    'The team model "magpie/retired-model" is no longer available from the company gateway. Switch to another model in session settings.',
+  );
+
+  const ownRes = await postResponses(activeGateway, "anthropic/claude-gone");
+  expect(ownRes.status).toBe(400);
+  const ownBody = (await ownRes.json()) as { error: { message: string } };
+  expect(ownBody.error.message).toContain("No provider in Cycle's settings offers the model");
+});
+
+test("startGateway reports missing team model when re-resolve returns null after 401 heal", async () => {
+  let available = true;
+  activeGateway = startGateway({
+    token: "gw-tok",
+    resolve: () => (available ? { model: TEAM_TEST_MODEL, apiKey: "cyc_gw_old" } : null),
+    onUnauthorized: async () => {
+      available = false;
+      return true;
+    },
+    stream: () => play(errorEvents("401: token_revoked")),
+  });
+
+  const res = await postResponses(activeGateway, "team/magpie/gpt-6.1-sol");
+  expect(res.status).toBe(400);
+  const body = (await res.json()) as { error: { message: string } };
+  expect(body.error.message).toBe(
+    'The team model "magpie/gpt-6.1-sol" is no longer available from the company gateway. Switch to another model in session settings.',
+  );
+});
+
+test("parsePortalModels falls back per-field when cycle block is partial", () => {
+  const [model] = parsePortalModels(
+    [
+      {
+        id: "magpie-claude-code/claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        contextLength: 1_000_000,
+        cycle: {
+          vendor: "anthropic",
+          efforts: ["low", "medium", "high", "max"],
+        },
+      },
+    ],
+    "https://gw.example.com",
+  );
+  expect(model).toMatchObject({
+    api: "openai-completions",
+    vendor: "anthropic",
+    contextWindow: 1_000_000,
+    compat: { cacheControlFormat: "anthropic" },
+  });
 });

@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import {
-  DEFAULT_TEAM_GATEWAY,
   type Fetcher,
+  InvalidGatewayUrl,
   PortalClient,
   PortalError,
-  resolveTeamGatewayUrl,
+  portalReasonOf,
   validateGatewayUrl,
 } from "../src/index.ts";
 import { type MockPortal, mockPortal } from "./mock-portal.ts";
@@ -15,25 +15,23 @@ afterEach(() => {
   portal = null;
 });
 
-test("the gateway address defaults to the company's and only takes https or loopback http", () => {
-  expect(resolveTeamGatewayUrl({})).toBe(DEFAULT_TEAM_GATEWAY);
-  expect(resolveTeamGatewayUrl({ CYCLE_LLM_PORTAL: "" })).toBe(DEFAULT_TEAM_GATEWAY);
-  expect(resolveTeamGatewayUrl({ CYCLE_LLM_PORTAL: "https://gw.example.com/" })).toBe(
-    "https://gw.example.com",
+test("validateGatewayUrl only accepts https or loopback http without credentials", () => {
+  expect(validateGatewayUrl("https://cycle.ops.shrimpdot.ai/gateway/")).toBe(
+    "https://cycle.ops.shrimpdot.ai/gateway",
   );
   for (const ok of ["http://127.0.0.1:8080", "http://localhost:1", "http://[::1]:9"]) {
     expect(validateGatewayUrl(ok)).toBe(ok);
   }
   for (const bad of [
-    "http://llm-portal.example.com",
+    "http://gateway.example.com",
     "http://10.0.0.1",
     "ftp://127.0.0.1",
     "https://user:pw@gw.example.com",
     "not a url",
   ]) {
-    expect(() => resolveTeamGatewayUrl({ CYCLE_LLM_PORTAL: bad })).toThrow();
+    expect(() => validateGatewayUrl(bad)).toThrow(InvalidGatewayUrl);
   }
-  expect(() => new PortalClient("http://example.com")).toThrow();
+  expect(() => new PortalClient("http://example.com")).toThrow(InvalidGatewayUrl);
 });
 
 test("an error about the address never repeats it", () => {
@@ -44,33 +42,124 @@ test("an error about the address never repeats it", () => {
   }
 });
 
-test("mint, list, models and revoke go through the five endpoints", async () => {
-  portal = mockPortal();
-  const client = new PortalClient(portal.url);
-  expect(await client.healthy()).toEqual({ ok: true, status: 200 });
-  const { id, token } = await client.mint("sso-token", "cycle@mac#abc123");
-  expect(id).toBe(1);
-  expect((await client.models(token)).length).toBe(12);
-  const listed = await client.tokens(token);
-  expect(listed).toEqual([
-    expect.objectContaining({ id, label: "cycle@mac#abc123", revokedAt: undefined }),
+test("models requests /v1/models by default and /v1/models?refresh=1 when force is true", async () => {
+  const requested: { url: string; auth: string | null }[] = [];
+  const spy: Fetcher = async (url, init) => {
+    const headers = new Headers(init?.headers);
+    requested.push({ url, auth: headers.get("authorization") });
+    return Response.json({ object: "list", data: [] });
+  };
+  const client = new PortalClient("https://cycle.ops.shrimpdot.ai/gateway/", { fetch: spy });
+  await client.models("cyc_gw_secret");
+  await client.models("cyc_gw_secret", { force: false });
+  await client.models("cyc_gw_secret", { force: true });
+
+  expect(requested).toEqual([
+    {
+      url: "https://cycle.ops.shrimpdot.ai/gateway/v1/models",
+      auth: "Bearer cyc_gw_secret",
+    },
+    {
+      url: "https://cycle.ops.shrimpdot.ai/gateway/v1/models",
+      auth: "Bearer cyc_gw_secret",
+    },
+    {
+      url: "https://cycle.ops.shrimpdot.ai/gateway/v1/models?refresh=1",
+      auth: "Bearer cyc_gw_secret",
+    },
   ]);
-  expect(await client.revoke(token, id)).toBe(true);
-  expect(portal.tokens[0]?.revoked).toBe(true);
 });
 
-test("revoking a token that is gone is false, not an error", async () => {
-  portal = mockPortal();
-  const client = new PortalClient(portal.url);
-  const { token } = await client.mint("sso-token", "a");
-  expect(await client.revoke(token, 999)).toBe(false);
+test("models parses the cloud/gateway normalized cycle metadata block", async () => {
+  const spy: Fetcher = async () =>
+    Response.json({
+      object: "list",
+      data: [
+        {
+          id: "magpie/gpt-6.1-sol",
+          object: "model",
+          name: "GPT-6.1 Sol",
+          owned_by: "codex",
+          context_length: 500_000,
+          max_output_tokens: 32_768,
+          cycle: {
+            vendor: "openai",
+            vendorName: "OpenAI",
+            api: "openai-responses",
+            contextWindow: 500_000,
+            maxTokens: 32_768,
+            reasoning: true,
+            efforts: ["low", "medium", "high"],
+            input: ["text", "image"],
+          },
+        },
+        {
+          id: "deepseek/deepseek-flash",
+          object: "model",
+          name: "DeepSeek Flash",
+          owned_by: "deepseek",
+          context_length: 1_048_576,
+          max_output_tokens: 393_216,
+          cycle: {
+            vendor: "deepseek",
+            vendorName: "DeepSeek",
+            api: "openai-completions",
+            contextWindow: 1_048_576,
+            maxTokens: 393_216,
+            reasoning: false,
+            efforts: [],
+            input: ["text"],
+          },
+        },
+      ],
+    });
+  const models = await new PortalClient("https://gw.example.com", { fetch: spy }).models(
+    "cyc_gw_1",
+  );
+  expect(models).toEqual([
+    {
+      id: "magpie/gpt-6.1-sol",
+      name: "GPT-6.1 Sol",
+      ownedBy: "codex",
+      contextLength: 500_000,
+      maxOutputTokens: 32_768,
+      cycle: {
+        vendor: "openai",
+        vendorName: "OpenAI",
+        api: "openai-responses",
+        contextWindow: 500_000,
+        maxTokens: 32_768,
+        reasoning: true,
+        efforts: ["low", "medium", "high"],
+        input: ["text", "image"],
+      },
+    },
+    {
+      id: "deepseek/deepseek-flash",
+      name: "DeepSeek Flash",
+      ownedBy: "deepseek",
+      contextLength: 1_048_576,
+      maxOutputTokens: 393_216,
+      cycle: {
+        vendor: "deepseek",
+        vendorName: "DeepSeek",
+        api: "openai-completions",
+        contextWindow: 1_048_576,
+        maxTokens: 393_216,
+        reasoning: false,
+        efforts: [],
+        input: ["text"],
+      },
+    },
+  ]);
 });
 
-test("the models keep the gateway's context window, owner and name", async () => {
+test("models keeps raw gateway fields when no cycle block is present", async () => {
   portal = mockPortal();
+  const seeded = portal.seed("a");
   const client = new PortalClient(portal.url);
-  const { token } = await client.mint("sso-token", "a");
-  const models = await client.models(token);
+  const models = await client.models(seeded.token);
+  expect(models.length).toBe(12);
   expect(models.find((m) => m.id === "deepseek/deepseek-flash")).toEqual({
     id: "deepseek/deepseek-flash",
     ownedBy: "deepseek",
@@ -82,37 +171,68 @@ test("the models keep the gateway's context window, owner and name", async () =>
   );
 });
 
+test("portalReasonOf distinguishes every gateway failure reason accurately", () => {
+  expect(portalReasonOf(new PortalError("down", { network: true }))).toBe("unreachable");
+  expect(
+    portalReasonOf(new PortalError("disabled", { status: 403, type: "account_disabled" })),
+  ).toBe("account_disabled");
+  expect(portalReasonOf(new PortalError("revoked", { status: 401, type: "token_revoked" }))).toBe(
+    "unauthorized",
+  );
+  expect(portalReasonOf(new PortalError("bad", { status: 401 }))).toBe("unauthorized");
+  expect(portalReasonOf(new PortalError("slow down", { status: 429, type: "rate_limited" }))).toBe(
+    "rate_limited",
+  );
+  expect(portalReasonOf(new PortalError("slow down", { status: 429 }))).toBe("rate_limited");
+  expect(portalReasonOf(new PortalError("no budget", { status: 402 }))).toBe("budget_exceeded");
+  expect(
+    portalReasonOf(new PortalError("no budget", { status: 429, type: "budget_exceeded" })),
+  ).toBe("budget_exceeded");
+  expect(
+    portalReasonOf(new PortalError("unconfigured", { status: 503, type: "models_not_configured" })),
+  ).toBe("not_configured");
+  expect(
+    portalReasonOf(new PortalError("upstream auth", { status: 502, type: "upstream_auth_error" })),
+  ).toBe("gateway_error");
+  expect(portalReasonOf(new PortalError("forbidden", { status: 403, type: "other_403" }))).toBe(
+    "gateway_error",
+  );
+  expect(portalReasonOf(new PortalError("unavailable", { status: 503 }))).toBe("gateway_error");
+  expect(portalReasonOf(new PortalError("boom", { status: 500 }))).toBe("gateway_error");
+  expect(portalReasonOf(new Error("non-portal"))).toBe("other");
+  expect(portalReasonOf("oops")).toBe("other");
+});
+
 test("a refusal carries the gateway's words and status, and never the token", async () => {
   portal = mockPortal();
   const client = new PortalClient(portal.url);
-  const error = await client.models("vk-secret-value").catch((e: unknown) => e);
+  const error = await client.models("cyc_gw_secret-value").catch((e: unknown) => e);
   expect(error).toBeInstanceOf(PortalError);
   expect(error).toMatchObject({ status: 401, type: "mock", network: false });
-  expect(String(error)).not.toContain("vk-secret-value");
+  expect(String(error)).not.toContain("cyc_gw_secret-value");
 });
 
 test("an error body that echoes the token has it scrubbed", async () => {
   const echo: Fetcher = async () =>
-    Response.json({ error: { message: "bad key vk-secret-value" } }, { status: 401 });
+    Response.json({ error: { message: "bad key cyc_gw_secret-value" } }, { status: 401 });
   const error = await new PortalClient("https://gw.example.com", { fetch: echo })
-    .models("vk-secret-value")
+    .models("cyc_gw_secret-value")
     .catch((e: unknown) => e);
-  expect(String(error)).not.toContain("vk-secret-value");
+  expect(String(error)).not.toContain("cyc_gw_secret-value");
 });
 
 test("no answer is a network error without the request in it", async () => {
   const down: Fetcher = async () => {
-    throw Object.assign(new Error("fetch failed for Bearer vk-secret-value"), {
+    throw Object.assign(new Error("fetch failed for Bearer cyc_gw_secret-value"), {
       cause: { code: "ECONNREFUSED" },
     });
   };
   const client = new PortalClient("https://gw.example.com", { fetch: down });
-  const error = await client.models("vk-secret-value").catch((e: unknown) => e);
+  const error = await client.models("cyc_gw_secret-value").catch((e: unknown) => e);
   expect(error).toMatchObject({ network: true });
   expect(String(error)).toContain("ECONNREFUSED");
-  expect(String(error)).not.toContain("vk-secret-value");
+  expect(String(error)).not.toContain("cyc_gw_secret-value");
   expect((error as Error).cause).toBeUndefined();
-  expect(await client.healthy()).toEqual({ ok: false, status: 0 });
 });
 
 test("requests refuse redirects", async () => {
@@ -130,6 +250,4 @@ test("an answer of the wrong shape is a PortalError", async () => {
   const odd: Fetcher = async () => Response.json({ nope: 1 });
   const client = new PortalClient("https://gw.example.com", { fetch: odd });
   await expect(client.models("t")).rejects.toBeInstanceOf(PortalError);
-  await expect(client.mint("s", "l")).rejects.toBeInstanceOf(PortalError);
-  await expect(client.tokens("t")).rejects.toBeInstanceOf(PortalError);
 });

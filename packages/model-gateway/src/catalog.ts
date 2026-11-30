@@ -157,8 +157,12 @@ export function modelInfos(config: ProviderConfig): ProviderModelInfo[] {
 /** A team model as a session can choose it: grouped under the maker (`team:<vendor>`), never under the route. */
 export function teamModelInfo(model: CompanyModel): ProviderModelInfo {
   const vendor = model.vendor ?? "team";
-  const name = vendorName(vendor);
-  const levels = model.reasoning ? getSupportedThinkingLevels(model) : [];
+  const name = model.vendorName ?? vendorName(vendor);
+  const levels = !model.reasoning
+    ? []
+    : model.efforts !== undefined
+      ? model.efforts
+      : getSupportedThinkingLevels(model);
   const efforts = EFFORTS.filter((effort) => levels.includes(effort));
   return {
     id: modelRef(TEAM_MODEL_PREFIX, model.id),

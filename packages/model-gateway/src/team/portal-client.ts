@@ -1,10 +1,8 @@
 import { fieldOf } from "./fields.ts";
 
-/** The company model gateway (llm-portal), reachable over NetBird only. */
-export const DEFAULT_TEAM_GATEWAY = "https://llm-portal.ops.shrimpdot.ai";
-
-/** Points the gateway at a stand-in (tests, development). HTTPS, or HTTP on a loopback address. */
-export const TEAM_GATEWAY_ENV = "CYCLE_LLM_PORTAL";
+/** @deprecated Legacy llm-portal default; kept only until apps/desktop drops resolveTeamGatewayUrl in CYC-586. */
+const LEGACY_TEAM_GATEWAY = "https://llm-portal.ops.shrimpdot.ai";
+const LEGACY_TEAM_GATEWAY_ENV = "CYCLE_LLM_PORTAL";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
@@ -38,12 +36,12 @@ export function validateGatewayUrl(given: string): string {
   return given.replace(/\/+$/, "");
 }
 
-/** The gateway to talk to: the company's, or the one `CYCLE_LLM_PORTAL` names. */
+/** @deprecated Legacy llm-portal helper; removed once apps/desktop completes CYC-586 migration. */
 export function resolveTeamGatewayUrl(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string {
-  const given = env[TEAM_GATEWAY_ENV];
-  if (given === undefined || given === "") return DEFAULT_TEAM_GATEWAY;
+  const given = env[LEGACY_TEAM_GATEWAY_ENV];
+  if (given === undefined || given === "") return LEGACY_TEAM_GATEWAY;
   return validateGatewayUrl(given);
 }
 
@@ -51,7 +49,7 @@ export function resolveTeamGatewayUrl(
 export class PortalError extends Error {
   /** The HTTP status; undefined when there was no answer (`network`). */
   readonly status: number | undefined;
-  /** The gateway's own name for the cause (`access_blocked`, `budget_exceeded`, ...), when it gave one. */
+  /** The gateway's own name for the cause (`account_disabled`, `budget_exceeded`, ...), when it gave one. */
   readonly type: string | undefined;
   readonly traceId: string | undefined;
   /** No answer at all: the name did not resolve, nothing listened, the connection broke or timed out. */
@@ -70,12 +68,24 @@ export class PortalError extends Error {
   }
 }
 
-/** One of this person's tokens as the gateway lists them (never the secret). */
-export interface PortalToken {
+/** @deprecated Legacy llm-portal token shape; removed once apps/desktop completes CYC-586 migration. */
+interface PortalToken {
   id: number;
   label: string;
   createdAt: string | undefined;
   revokedAt: string | undefined;
+}
+
+/** Standardized metadata returned by `cloud/gateway` under `data[].cycle` (CYC-585). */
+export interface GatewayModelCycle {
+  vendor?: string;
+  vendorName?: string;
+  api?: "openai-responses" | "openai-completions";
+  contextWindow?: number;
+  maxTokens?: number;
+  reasoning?: boolean;
+  efforts?: readonly string[];
+  input?: readonly ("text" | "image")[];
 }
 
 /** A model as the gateway lists it. Only `id` is certain. */
@@ -86,6 +96,8 @@ export interface GatewayModel {
   ownedBy?: string;
   contextLength?: number;
   maxOutputTokens?: number;
+  /** Standardized metadata from `cloud/gateway`; absent for raw upstream responses. */
+  cycle?: GatewayModelCycle;
 }
 
 /** The part of `fetch` the client uses; a test gives its own. */
@@ -101,6 +113,55 @@ const asPositiveInt = (value: unknown): number | undefined => {
 };
 const asText = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
+const asNonEmptyText = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+};
+const asModelApi = (value: unknown): "openai-responses" | "openai-completions" | undefined =>
+  value === "openai-responses" || value === "openai-completions" ? value : undefined;
+const asBoolean = (value: unknown): boolean | undefined =>
+  typeof value === "boolean" ? value : undefined;
+
+function parseCycleMeta(raw: unknown): GatewayModelCycle | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const vendor = asNonEmptyText(fieldOf(raw, "vendor"));
+  const vendorName = asNonEmptyText(fieldOf(raw, "vendorName"));
+  const api = asModelApi(fieldOf(raw, "api"));
+  const contextWindow = asPositiveInt(fieldOf(raw, "contextWindow"));
+  const maxTokens = asPositiveInt(fieldOf(raw, "maxTokens"));
+  const reasoning = asBoolean(fieldOf(raw, "reasoning"));
+  const rawEfforts = fieldOf(raw, "efforts");
+  const efforts = Array.isArray(rawEfforts)
+    ? [
+        ...new Set(
+          rawEfforts.map(asNonEmptyText).filter((item): item is string => item !== undefined),
+        ),
+      ]
+    : undefined;
+  const rawInput = fieldOf(raw, "input");
+  let input: ("text" | "image")[] | undefined;
+  if (Array.isArray(rawInput)) {
+    const modalities: ("text" | "image")[] = [];
+    for (const item of rawInput) {
+      if ((item === "text" || item === "image") && !modalities.includes(item)) {
+        modalities.push(item);
+      }
+    }
+    if (modalities.length > 0) input = modalities;
+  }
+  const cycle: GatewayModelCycle = {
+    ...(vendor === undefined ? {} : { vendor }),
+    ...(vendorName === undefined ? {} : { vendorName }),
+    ...(api === undefined ? {} : { api }),
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(maxTokens === undefined ? {} : { maxTokens }),
+    ...(reasoning === undefined ? {} : { reasoning }),
+    ...(efforts === undefined ? {} : { efforts }),
+    ...(input === undefined ? {} : { input }),
+  };
+  return Object.keys(cycle).length > 0 ? cycle : undefined;
+}
 
 /** The words and cause the gateway gave in an error body, or the text as it was. */
 function describeBody(text: string): { message: string; type: string | undefined } {
@@ -130,8 +191,8 @@ function scrub(text: string, secrets: readonly string[]): string {
 }
 
 /**
- * The few calls the gateway's token and model endpoints need. Minting takes the SSO access token; listing, revoking and
- * the model list take the token the gateway minted. No message of an error holds a token.
+ * Client for the team model catalog endpoint (`GET /v1/models`) on `cloud/gateway`.
+ * No error message or thrown cause ever holds the bearer token.
  */
 export class PortalClient {
   readonly baseUrl: string;
@@ -142,7 +203,7 @@ export class PortalClient {
     this.#fetch = options.fetch ?? fetch;
   }
 
-  /** Mint a token for the person the SSO token names. The same label again makes another one. */
+  /** @deprecated Legacy llm-portal endpoint; removed once apps/desktop completes CYC-586 migration. */
   async mint(ssoToken: string, label: string): Promise<{ id: number; token: string }> {
     const body = await this.#json("POST", "/v1/tokens", ssoToken, { label });
     const id = asNumber(fieldOf(body, "id"));
@@ -153,7 +214,7 @@ export class PortalClient {
     return { id, token };
   }
 
-  /** This person's tokens, the revoked ones included. */
+  /** @deprecated Legacy llm-portal endpoint; removed once apps/desktop completes CYC-586 migration. */
   async tokens(token: string): Promise<PortalToken[]> {
     const list = fieldOf(await this.#json("GET", "/v1/tokens", token), "tokens");
     if (!Array.isArray(list)) {
@@ -173,7 +234,7 @@ export class PortalClient {
     });
   }
 
-  /** Revoke a token of this person. False when there was none to revoke (404). */
+  /** @deprecated Legacy llm-portal endpoint; removed once apps/daemon & apps/desktop complete CYC-586 migration. */
   async revoke(token: string, id: number): Promise<boolean> {
     try {
       await this.#json("DELETE", `/v1/tokens/${id}`, token);
@@ -184,9 +245,10 @@ export class PortalClient {
     }
   }
 
-  /** The models this person may use, chat or not. */
-  async models(token: string): Promise<GatewayModel[]> {
-    const list = fieldOf(await this.#json("GET", "/v1/models", token), "data");
+  /** The models this environment's credential may use (`force: true` bypasses the cloud catalog cache). */
+  async models(token: string, options: { force?: boolean } = {}): Promise<GatewayModel[]> {
+    const path = options.force === true ? "/v1/models?refresh=1" : "/v1/models";
+    const list = fieldOf(await this.#json("GET", path, token), "data");
     if (!Array.isArray(list)) {
       throw new PortalError("the gateway's list of models is not a list", { status: 200 });
     }
@@ -199,6 +261,7 @@ export class PortalClient {
         asPositiveInt(fieldOf(entry, "context_length")) ??
         asPositiveInt(fieldOf(entry, "max_input_tokens"));
       const maxOutputTokens = asPositiveInt(fieldOf(entry, "max_output_tokens"));
+      const cycle = parseCycleMeta(fieldOf(entry, "cycle"));
       return [
         {
           id,
@@ -206,22 +269,10 @@ export class PortalClient {
           ...(ownedBy === undefined ? {} : { ownedBy }),
           ...(contextLength === undefined ? {} : { contextLength }),
           ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+          ...(cycle === undefined ? {} : { cycle }),
         },
       ];
     });
-  }
-
-  /** Whether the health check, which needs no token, answers 200. */
-  async healthy(): Promise<{ ok: boolean; status: number }> {
-    try {
-      const response = await this.#fetch(`${this.baseUrl}/health`, {
-        redirect: "error",
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
-      return { ok: response.ok, status: response.status };
-    } catch {
-      return { ok: false, status: 0 };
-    }
   }
 
   async #json(method: string, path: string, token: string, body?: object): Promise<unknown> {
@@ -268,12 +319,24 @@ export class PortalClient {
   }
 }
 
+export type PortalFailureReason =
+  | "unauthorized"
+  | "account_disabled"
+  | "unreachable"
+  | "rate_limited"
+  | "budget_exceeded"
+  | "not_configured"
+  | "gateway_error"
+  | "other";
+
 /** Why a call to the gateway failed, as a fixed word (never the error's own text). One mapping for daemon and desktop. */
-export const portalReasonOf = (
-  error: unknown,
-): "unauthorized" | "unreachable" | "gateway_error" | "other" => {
+export const portalReasonOf = (error: unknown): PortalFailureReason => {
   if (!(error instanceof PortalError)) return "other";
   if (error.network) return "unreachable";
-  if (error.status === 401 || error.status === 403) return "unauthorized";
+  if (error.status === 403 && error.type === "account_disabled") return "account_disabled";
+  if (error.status === 401) return "unauthorized";
+  if (error.status === 402 || error.type === "budget_exceeded") return "budget_exceeded";
+  if (error.status === 429) return "rate_limited";
+  if (error.status === 503 && error.type === "models_not_configured") return "not_configured";
   return "gateway_error";
 };
