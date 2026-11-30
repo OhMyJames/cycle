@@ -452,3 +452,28 @@ test("head keeps short text trimmed and truncates long text from the start with 
   expect(cut).not.toContain("B");
   expect(cut).toMatch(/\n…（后略，共省略 \d+ 字符）$/);
 });
+
+test("CYC-598: graph node hitting warnFixRounds (3/5) warns once and continues in its own session", async () => {
+  const s = await setupTwoNodes({
+    dev: [done(), done(), done(), done(), done()],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  // Fail whole-item verify 3 times on n2 (rounds 1, 2, 3 -> warns at round 3), then pass on 4th check.
+  const { pipeline } = build(s, { maxFixRounds: 5, failing: (n) => n <= 3 });
+  expect((await pipeline.step()).status).toBe("delivered");
+
+  const warnEvents = (await s.store.events()).filter((e) => e.kind === "round_warned");
+  expect(warnEvents).toHaveLength(1);
+  expect(warnEvents[0]).toMatchObject({
+    run: "CYC-1",
+    round: 3,
+    maxFixRounds: 5,
+    nodeId: "n2",
+    stage: "verify",
+  });
+  const warnComments = s.tracker.comments.filter((c) => c.includes("节点 `n2`"));
+  expect(warnComments).toHaveLength(1);
+  expect(warnComments[0]).toContain("第 3 轮修复");
+  expect(warnComments[0]).toContain("上限 5 轮");
+});

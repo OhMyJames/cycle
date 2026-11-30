@@ -49,7 +49,7 @@ export const devFlow = (host: FlowHost): Flow => {
       },
       verify: {
         field: "verify",
-        step: ({ run, book, save }) => verify(host, asDev(run), book, save),
+        step: ({ run, issue, book, save }) => verify(host, asDev(run), issue, book, save),
       },
       qa: {
         field: "qa",
@@ -59,7 +59,7 @@ export const devFlow = (host: FlowHost): Flow => {
         field: "ci",
         step: ({ run, issue, book, save }) => deliver(host, asDev(run), issue, book, save),
       },
-      ci: { field: "ci", step: ({ run, save }) => ci(x, asDev(run), save) },
+      ci: { field: "ci", step: ({ run, issue, save }) => ci(x, asDev(run), issue, save) },
       review: {
         field: "review",
         step: async ({ run, issue, book, save }): Promise<StepResult | undefined> => {

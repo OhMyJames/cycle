@@ -13,6 +13,7 @@ import {
   branchOf,
   type Flow,
   type FlowHost,
+  judgeFixRound,
   type Opening,
   type Phase,
   type PhaseDef,
@@ -167,6 +168,13 @@ export class ResearchFlow implements Flow {
   /** Nothing to check again: it goes on from its own phase, and what it has published is in its record. */
   recheck(): Phase | undefined {
     return undefined;
+  }
+
+  #redact(said: string): string {
+    const leaked = findSecrets(said);
+    return leaked.length > 0
+      ? `内容里有疑似凭据（${leaked.join("、")}），没有贴出原文；详情在${this.#p.name}会话和 QA 会话里。`
+      : said;
   }
 
   block(args: BlockArgs) {
@@ -451,6 +459,7 @@ export class ResearchFlow implements Flow {
       await nextRound(
         this.#host,
         run,
+        issue,
         text,
         (patch, also) =>
           save(patch, (tx) => {
@@ -458,6 +467,7 @@ export class ResearchFlow implements Flow {
             also?.(tx);
           }),
         "research",
+        { stage: this.kind, redact: (s) => this.#redact(s) },
       );
       return;
     }
@@ -627,16 +637,18 @@ export class ResearchFlow implements Flow {
       });
     if (!verdict.pass) {
       // At the round limit nothing is saved by the fix round: keep the node's result before it blocks.
-      if (run.round >= config.maxFixRounds) {
+      if (judgeFixRound(run.round, config).action === "block") {
         await store.saveGraph(finished);
         await store.event(run.key, "graph_qa_done", { nodeId: id, verdict: "fail" });
       }
       await nextRound(
         this.#host,
         run,
+        issue,
         `Independent review found:\n${formatFindings(verdict)}`,
         commit,
         "research",
+        { stage: "research_qa", redact: (s) => this.#redact(s) },
       );
       return;
     }

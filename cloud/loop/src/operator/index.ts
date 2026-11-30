@@ -5,7 +5,7 @@
 
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
 import { SqliteStore } from "../db/store.ts";
-import type { StepResult } from "../engine/flow.ts";
+import { ROUND_WARN_NOTICE_PREFIX, type StepResult } from "../engine/flow.ts";
 import {
   parseOperatorActions,
   parseOperatorReply,
@@ -143,7 +143,12 @@ export class Operator {
     const unfinished = await store.unfinished();
     const byKey = new Map(unfinished.map((r) => [r.key, r]));
     for (const n of store.notices()) {
-      if (n.kind !== "stuck" || handled.has(`stuck:${n.dedupe}`)) continue;
+      if (
+        n.kind !== "stuck" ||
+        n.dedupe.startsWith(ROUND_WARN_NOTICE_PREFIX) ||
+        handled.has(`stuck:${n.dedupe}`)
+      )
+        continue;
       const run = byKey.get(n.runKey);
       // A run that is finished, Blocked (a person has it) or gone is no longer stuck.
       if (run === undefined || run.phase === "blocked" || run.phase === "done") continue;

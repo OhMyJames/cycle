@@ -1,5 +1,6 @@
 import type { CriteriaBook } from "../../criteria.ts";
-import { head, tail } from "../../engine/flow.ts";
+import type { StoreOps } from "../../db/store.ts";
+import { head, judgeFixRound, recordRoundWarn, tail } from "../../engine/flow.ts";
 import { deadlineFor, recordHeartbeat } from "../../engine/heartbeat.ts";
 import { mayMerge } from "../../guard/merge-gate.ts";
 import { collectGraphHints, unexpectedChangedFiles } from "../../hygiene.ts";
@@ -189,7 +190,8 @@ export async function review(
 
   // Reject: blocker or major issues -> send back to Dev with review feedback (or escalate if fix round limit hit).
   if (verdict.decision === "reject") {
-    const limitReached = run.round >= config.maxFixRounds;
+    const decision = judgeFixRound(run.round, config);
+    const limitReached = decision.action === "block";
     const commented = await writeAndPostComment(
       renderReviewComment({
         issueKey: run.key,
@@ -221,14 +223,27 @@ export async function review(
     await h.d.store.saveCi(run.key, { greenSha: null });
     await store.event(run.key, "review_done", { decision: "reject", autoMerge: false });
     const findings = `PR review rejected ${prUrl} (decision: reject). Fix the blocker/major issues below, run \`bun run check\`, and commit; the loop will verify, run QA, push to the same branch, wait for CI, and re-review.\n\n${formatted}`;
+    const warnAlso = decision.warn
+      ? (tx: StoreOps) => {
+          recordRoundWarn(tx, {
+            run,
+            issue,
+            nextRound: decision.nextRound,
+            maxFixRounds: config.maxFixRounds,
+            findings: formatted,
+            stage: "review",
+          });
+        }
+      : undefined;
     const scheduled = await scheduleGraphFix(h, run, {
       title: "修复 PR 独立评审问题",
       findings,
       verify: ["bun run check"],
       save,
+      ...(warnAlso !== undefined ? { also: warnAlso } : {}),
     });
     if (!scheduled) {
-      await save({ phase: "dev", round: run.round + 1, findings });
+      await save({ phase: "dev", round: decision.nextRound, findings }, warnAlso);
     }
     return undefined;
   }

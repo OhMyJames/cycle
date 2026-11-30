@@ -82,7 +82,8 @@ test("a comment that fails on Blocked is made up on the next step: Blocked, one 
   };
   expect((await s.pipeline.step()).status).toBe("blocked");
   expect((await s.store.load("CYC-1"))?.phase).toBe("blocked");
-  expect(pending(s.store).map((i) => i.kind)).toEqual(["comment", "move"]);
+  // Round-3 warning comment + Blocked comment + Blocked move are queued in order.
+  expect(pending(s.store).map((i) => i.kind)).toEqual(["comment", "comment", "move"]);
   expect(pending(s.store)[0]?.lastError).toBe("error");
   expect(s.tracker.issues[0]?.columnId).toBe(23);
 
@@ -90,9 +91,9 @@ test("a comment that fails on Blocked is made up on the next step: Blocked, one 
   expect((await s.pipeline.step()).status).toBe("idle");
   expect(pending(s.store)).toEqual([]);
   expect(s.tracker.issues[0]?.columnId).toBe(35);
-  expect(s.tracker.comments).toHaveLength(1);
+  expect(s.tracker.comments).toHaveLength(2);
   await s.pipeline.step();
-  expect(s.tracker.comments).toHaveLength(1);
+  expect(s.tracker.comments).toHaveLength(2);
 });
 
 test("a comment already carrying its marker is not sent again; a work item already in place is done", async () => {
@@ -390,7 +391,8 @@ test("a phase write that always fails does not hold the Blocked comment and move
   const s = setup(undefined, { dev: Array.from({ length: 6 }, () => done()), qa: [] });
   s.tracker.failPhase = true;
   expect((await s.pipeline.step()).status).toBe("blocked");
-  expect(s.tracker.comments).toHaveLength(1);
+  // Round-3 warning comment + Blocked comment are both delivered despite phase write failures.
+  expect(s.tracker.comments).toHaveLength(2);
   expect(s.tracker.issues[0]?.columnId).toBe(35);
   expect(pending(s.store).every((i) => i.kind === "phase")).toBe(true);
 });

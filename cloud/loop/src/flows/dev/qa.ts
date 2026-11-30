@@ -1,5 +1,13 @@
 import type { CriteriaBook } from "../../criteria.ts";
-import { Blocked, branchOf, type Flow, head } from "../../engine/flow.ts";
+import type { StoreOps } from "../../db/store.ts";
+import {
+  Blocked,
+  branchOf,
+  type Flow,
+  head,
+  judgeFixRound,
+  recordRoundWarn,
+} from "../../engine/flow.ts";
 import {
   appendQaNode,
   collectUpstreamInputs,
@@ -207,19 +215,21 @@ export async function qa(
     });
   if (!verdict.pass) {
     // At the round limit nothing is saved by the fix round: keep the node's result before it blocks.
-    if (finished !== undefined && run.round >= config.maxFixRounds) {
+    if (finished !== undefined && judgeFixRound(run.round, config).action === "block") {
       await store.saveGraph(finished);
       await store.event(run.key, "graph_qa_done", { nodeId: node?.id ?? "", verdict: "fail" });
     }
     await nextRound(
       h,
       run,
+      issue,
       `Independent review found:\n${formatFindings(verdict)}`,
       commit,
       "dev",
       {
         fixTitle: "修复独立 QA 审查问题",
         fixVerify: ["bun run check"],
+        stage: "qa",
         ...(finished !== undefined ? { graph: finished } : {}),
       },
     );
@@ -314,13 +324,21 @@ export async function judge(
 export async function nextRound(
   h: FlowHost,
   run: RunRecord,
+  issue: Pick<Issue, "id" | "number">,
   findings: string,
   save: Save,
   to: "dev" | "research" = "dev",
-  graphFix?: { fixTitle: string; fixVerify?: string[]; graph?: TaskGraph },
+  opts?: {
+    fixTitle?: string;
+    fixVerify?: string[];
+    graph?: TaskGraph;
+    stage?: string;
+    redact?: (text: string) => string;
+  },
 ): Promise<void> {
   await h.d.store.event(run.key, "round_failed", { round: run.round });
-  if (run.round >= h.d.config.maxFixRounds) {
+  const decision = judgeFixRound(run.round, h.d.config);
+  if (decision.action === "block") {
     const message = `修复了 ${run.round} 轮仍未通过。最后一次的问题：\n${head(findings, 1500)}`;
     // Research put back goes on in the research session with these findings; judging the same reply again would
     // only fail again.
@@ -330,17 +348,31 @@ export async function nextRound(
     }
     throw new Blocked(message);
   }
+  const warnAlso = decision.warn
+    ? (tx: StoreOps) => {
+        recordRoundWarn(tx, {
+          run,
+          issue,
+          nextRound: decision.nextRound,
+          maxFixRounds: h.d.config.maxFixRounds,
+          findings,
+          stage: opts?.stage ?? (to === "research" ? "research" : "qa"),
+          ...(opts?.redact !== undefined ? { redact: opts.redact } : {}),
+        });
+      }
+    : undefined;
   if (to === "dev" && run.kind === "dev") {
     const scheduled = await scheduleGraphFix(h, asDev(run), {
-      title: graphFix?.fixTitle ?? `修复整单问题 #${run.round + 1}`,
+      title: opts?.fixTitle ?? `修复整单问题 #${decision.nextRound}`,
       findings,
-      ...(graphFix?.fixVerify !== undefined ? { verify: graphFix.fixVerify } : {}),
-      ...(graphFix?.graph !== undefined ? { graph: graphFix.graph } : {}),
+      ...(opts?.fixVerify !== undefined ? { verify: opts.fixVerify } : {}),
+      ...(opts?.graph !== undefined ? { graph: opts.graph } : {}),
       save,
+      ...(warnAlso !== undefined ? { also: warnAlso } : {}),
     });
     if (scheduled) return;
   }
-  await save({ phase: to, round: run.round + 1, findings });
+  await save({ phase: to, round: decision.nextRound, findings }, warnAlso);
 }
 
 export async function newQaSession(
