@@ -813,3 +813,116 @@ test("artifact file:// links and tool locations open in Files with artifact scop
     ],
   ]);
 });
+
+test("artifact @-mentions and code-review findings open in Files with artifact scope while artifact folder mentions stay text", async () => {
+  const artifactDir = "/home/dev/.cycle/agy/.gemini/antigravity-cli/brain/conv-1";
+  const u = (update: object) => update as SessionUpdate;
+  const { user, script, tracked } = await mount({
+    sessions: [{ ...summary("s1"), title: "first", agent: "agy", cwd: "/work", artifactDir }],
+    artifactFiles: {
+      "macmini_migration_plan.md": {
+        path: "macmini_migration_plan.md",
+        size: 32,
+        mtimeMs: 1,
+        kind: "text",
+        text: "# Migration Plan\n\nArtifact body.\n",
+        offset: 0,
+        next: null,
+      },
+      "scratch/notes.ts": {
+        path: "scratch/notes.ts",
+        size: LONG.length,
+        mtimeMs: 1,
+        kind: "text",
+        text: LONG,
+        offset: 0,
+        next: null,
+      },
+    },
+    updates: [
+      u({
+        sessionUpdate: "user_message",
+        messageId: "m1",
+        content: [
+          {
+            type: "text",
+            text: "Review @macmini_migration_plan.md and @scratch/",
+          },
+          {
+            type: "resource_link",
+            name: "macmini_migration_plan.md",
+            uri: `file://${artifactDir}/macmini_migration_plan.md`,
+            _meta: { "cycle/mention": "macmini_migration_plan.md" },
+          },
+          {
+            type: "resource_link",
+            name: "scratch",
+            uri: `file://${artifactDir}/scratch/`,
+            _meta: { "cycle/mention": "scratch" },
+          },
+        ],
+      }),
+      u({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "r1",
+        name: "ReportFindings",
+        status: "pending",
+      }),
+      u({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "r1",
+        status: "completed",
+        rawInput: {
+          level: "high",
+          findings: [
+            {
+              file: `${artifactDir}/scratch/notes.ts`,
+              line: 40,
+              summary: "Artifact script needs cleanup.",
+              failure_scenario: "Line 40 fails.",
+              verdict: "CONFIRMED",
+            },
+            {
+              file: "/etc/hosts",
+              summary: "Outside both roots.",
+              failure_scenario: "Stays plain text.",
+            },
+          ],
+        },
+      }),
+    ],
+  });
+  fitWindow();
+  const log = await screen.findByRole("log", { name: "Conversation" });
+
+  // File @-mention inside artifactDir is a clickable chip; folder @-mention inside artifactDir stays plain text.
+  const chips = [...log.querySelectorAll<HTMLElement>('[data-slot="mention-chip"]')];
+  expect(chips.map((c) => c.textContent)).toEqual(["macmini_migration_plan.md"]);
+  await user.click(chips[0] as HTMLElement);
+  await waitFor(() => expect(panel()).not.toBeNull());
+  const tab = within(panel());
+  expect(await tab.findByRole("heading", { name: "Migration Plan" })).toBeDefined();
+
+  // Review finding inside artifactDir opens in Files at the reported line with artifact scope; outside path stays text.
+  const card = await within(log).findByRole("region", { name: "Code review" });
+  const buttons = within(card).getAllByRole("button", { name: /^Show .* in Files$/ });
+  expect(buttons).toHaveLength(1);
+  await user.click(buttons[0] as HTMLElement);
+  await waitFor(() => expect(seen(lineOf(40))).toBe(true));
+  await waitFor(() => expect(markOf()).not.toBeNull());
+
+  expect(script.calls.filter(([n]) => n === "readFile")).toEqual([
+    ["readFile", "macmini_migration_plan.md", "artifact"],
+    ["readFile", "scratch/notes.ts", "artifact"],
+  ]);
+  expect(tracked().filter(([event]) => event === "file_shown_from_conversation")).toEqual([
+    [
+      "file_shown_from_conversation",
+      { target: "file", from: "mention", line: false, scope: "artifact" },
+    ],
+    [
+      "file_shown_from_conversation",
+      { target: "file", from: "review", line: true, scope: "artifact" },
+    ],
+  ]);
+});

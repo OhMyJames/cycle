@@ -12,9 +12,10 @@ import {
   useRef,
   useState,
 } from "react";
+import type { FileReadScope } from "../api.ts";
 import { resourceName } from "../attachments.ts";
 import { MENTION_META, wordAt } from "../draft.ts";
-import { insideFolder } from "../files-view.ts";
+import { targetInFiles } from "../file-reference.ts";
 import { SESSION_URI_PREFIX, sessionChipText, sessionIdOfUri } from "../mention.ts";
 import {
   type Block,
@@ -136,23 +137,25 @@ function SessionChip({ said, name, sessionId }: SessionMention) {
 /** What a message's words name with @ and draw as a chip: what the words say, and the chip. */
 type Chip = { said: string; chip: (key: string) => ReactNode };
 
+type FileChipTarget = { path: string; scope?: FileReadScope };
+
 /**
- * The files and folders a message names with @ that the Files tab can show (inside the open session's folder): each a
- * chip that shows it there. One it cannot show stays words, as it was.
+ * The files and folders a message names with @ that the Files tab can show (inside the open session's folder, or a file
+ * inside its read-only artifact dir): each a chip that shows it there. One it cannot show stays words, as it was.
  */
 const fileChipsOf = (
   blocks: readonly Block[],
-  inSession: (where: string) => string | undefined,
-  show: (path: string, folder: boolean) => void,
-  label: string,
+  inSession: (where: string, folder: boolean) => FileChipTarget | undefined,
+  show: (target: FileChipTarget, folder: boolean) => void,
+  labelOf: (scope?: FileReadScope) => string,
 ): Chip[] =>
   blocks.flatMap((block) => {
     const said = (block._meta as Record<string, unknown> | undefined)?.[MENTION_META];
     if (block.type !== "resource_link" || typeof block.uri !== "string") return [];
     if (!block.uri.startsWith("file://") || typeof said !== "string" || said === "") return [];
-    const path = inSession(block.uri);
-    if (path === undefined) return [];
     const folder = block.uri.endsWith("/");
+    const target = inSession(block.uri, folder);
+    if (target === undefined) return [];
     // The link names a folder without its slash; the words, and the box's block, say it with one.
     const words = folder && !said.endsWith("/") ? `${said}/` : said;
     return [
@@ -164,8 +167,8 @@ const fileChipsOf = (
             key={key}
             data-slot="mention-chip"
             data-kind={folder ? "folder" : "file"}
-            title={label}
-            onClick={() => show(path, folder)}
+            title={labelOf(target.scope)}
+            onClick={() => show(target, folder)}
           >
             {folder ? <FolderIcon size={12} /> : <FileIcon size={12} />}
             <span data-slot="mention-label">{words}</span>
@@ -212,6 +215,7 @@ function Blocks({ blocks }: { blocks: Block[] }) {
   const { t } = useI18n();
   const store = useAppStore();
   const filesRoot = useScopedFilesRoot();
+  const artifactDir = useScopedArtifactDir();
   const words = blocks.map((b) => (b.type === "text" ? String(b.text) : "")).join("");
   const chips: Chip[] = [
     ...sessionMentionsOf(blocks).map((mention) => ({
@@ -220,16 +224,21 @@ function Blocks({ blocks }: { blocks: Block[] }) {
     })),
     ...fileChipsOf(
       blocks,
-      (where) => (filesRoot !== undefined ? insideFolder(where, filesRoot) : undefined),
-      (path, folder) => {
-        store.showInFiles(path, { folder });
+      (where, folder) =>
+        filesRoot !== undefined
+          ? // Artifact directories have no tree view: only files resolve in `artifactDir`.
+            targetInFiles(where, filesRoot, folder ? undefined : artifactDir)
+          : undefined,
+      (target, folder) => {
+        store.showInFiles(target.path, { folder, scope: target.scope });
         store.track("file_shown_from_conversation", {
           target: folder ? "folder" : "file",
           from: "mention",
           line: false,
+          ...(target.scope === "artifact" ? { scope: "artifact" } : {}),
         });
       },
-      t("files.showInFiles"),
+      (scope) => (scope === "artifact" ? t("files.showArtifactInFiles") : t("files.showInFiles")),
     ),
   ];
   return (

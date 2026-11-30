@@ -153,6 +153,7 @@ export const enUS = {
   "files.emptyFile": "This file is empty",
   "diff.showInDiff": "Show in Diff",
   "files.showInFiles": "Show in Files",
+  "files.showArtifactInFiles": "Show session artifact in Files",
   "overview.noSession": "No session is open",
   "overview.nothing": "Nothing to show yet",
   "overview.loading": "Loading the session",

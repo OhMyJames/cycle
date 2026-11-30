@@ -133,4 +133,6 @@ test("links and inline code inside the session's artifact dir resolve with artif
   expect(linkReference(`file://${ARTIFACT_DIR}/macmini_migration_plan.md`, ROOT)).toBeUndefined();
   // A root slash is never accepted as an artifact dir.
   expect(linkReference("file:///etc/passwd", ROOT, "/")).toBeUndefined();
+  // Artifact link hrefs use their own scheme so reparsing them never resolves against cwd.
+  expect(linkReference("cycle-artifact:plan.md", ROOT, ARTIFACT_DIR)).toBeUndefined();
 });

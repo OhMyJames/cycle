@@ -1,6 +1,7 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test } from "vitest";
 import { server, userEvent } from "vitest/browser";
+import { linkReference } from "../../src/file-reference.ts";
 import { StoreProvider } from "../../src/react/index.ts";
 import { FileLinksContext, FOLD_OVER, Markdown } from "../../src/react/markdown.tsx";
 import { AppStore } from "../../src/store/index.ts";
@@ -369,6 +370,14 @@ test("links and inline code inside artifactDir open with artifact scope while pa
     "plan.md",
     `${artifactDir}/notes.txt:5`,
   ]);
+  // Artifact links mark their scope in href and title so they are never mistaken for workspace files.
+  expect(links[0]?.getAttribute("href")).toBe("cycle-artifact:plan.md");
+  expect(links[0]?.getAttribute("title")).toBe("Show session artifact in Files: plan.md");
+  expect(
+    linkReference(links[0]?.getAttribute("href") ?? undefined, "/work", artifactDir),
+  ).toBeUndefined();
+  expect(links[1]?.getAttribute("href")).toBe("cycle-artifact:notes.txt");
+  expect(links[1]?.getAttribute("title")).toBe("Show session artifact in Files: notes.txt");
   for (const link of links) await user.click(link);
   expect(opened).toEqual([
     { path: "plan.md", scope: "artifact", line: 12 },

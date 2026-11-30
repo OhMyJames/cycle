@@ -142,6 +142,8 @@ export const codeReference = (
  * any scheme it does not know, and would read `app.tsx` as one.
  */
 export const FILE_LINK_SCHEME = "cycle-file:";
+/** Scheme for rendered artifact file links so they are distinct from workspace `cycle-file:` links and never re-resolve against `cwd`. */
+export const ARTIFACT_LINK_SCHEME = "cycle-artifact:";
 
 /**
  * Whether a link's address is a path rather than an address: no scheme (a name before `:12` is not one), not a fragment

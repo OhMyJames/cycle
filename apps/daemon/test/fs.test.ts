@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { FS_LIMITS } from "@cycle/protocol";
 import {
@@ -239,22 +239,67 @@ test("artifact reads are confined to the session's own artifact directory", asyn
     await expect(readArtifactFile(mine, bad)).rejects.toMatchObject(refusal("invalid_path"));
   }
 
-  // Symlink escapes to another session, parent home, or through a linked directory are refused.
+  // Symlink escapes to another session, parent home, or through a linked directory are refused
+  // with an artifact-specific error message (not the workspace folder message).
+  const artifactOutside = {
+    code: -32602,
+    message: "That is outside the session's artifact directory",
+    data: expect.objectContaining({ reason: "outside" }),
+  };
   await symlink(join(other, "other-plan.md"), join(mine, "escape-session.md"));
   await symlink(join(outside, "secrets.env"), join(mine, "escape-home.env"));
   await symlink(other, join(mine, "escape-dir"));
-  await expect(readArtifactFile(mine, "escape-session.md")).rejects.toMatchObject(
-    refusal("outside"),
-  );
-  await expect(readArtifactFile(mine, "escape-home.env")).rejects.toMatchObject(refusal("outside"));
+  await expect(readArtifactFile(mine, "escape-session.md")).rejects.toMatchObject(artifactOutside);
+  await expect(readArtifactFile(mine, "escape-home.env")).rejects.toMatchObject(artifactOutside);
   await expect(readArtifactFile(mine, "escape-dir/other-plan.md")).rejects.toMatchObject(
-    refusal("outside"),
+    artifactOutside,
   );
 
   // A symlinked artifact root itself is refused so it cannot point at another session.
   const linkedRoot = join(brain, "session-symlink");
   await symlink(other, linkedRoot);
   await expect(readArtifactFile(linkedRoot, "other-plan.md")).rejects.toMatchObject(
-    refusal("outside"),
+    artifactOutside,
   );
+});
+
+test("swapping the artifact root between lstat and realpath is refused", async () => {
+  const brain = join(outside, ".gemini", "antigravity-cli", "brain");
+  const mine = join(brain, "session-race");
+  await mkdir(mine, { recursive: true });
+  await writeFile(join(outside, "secrets.env"), "TOKEN=secret");
+
+  // Swap `mine` for a symlink to `outside` right after the initial lstat succeeds.
+  await expect(
+    readArtifactFile(mine, "secrets.env", 0, {
+      beforeRealpath: async () => {
+        await rm(mine, { recursive: true, force: true });
+        await symlink(outside, mine);
+      },
+    }),
+  ).rejects.toMatchObject({
+    code: -32602,
+    message: "That is outside the session's artifact directory",
+    data: expect.objectContaining({ reason: "outside" }),
+  });
+
+  // Also refuse when `mine` is swapped for a different real directory (changed inode).
+  const swapped = join(brain, "session-inode");
+  const decoy = join(brain, "session-decoy");
+  await mkdir(swapped, { recursive: true });
+  await mkdir(decoy, { recursive: true });
+  await writeFile(join(decoy, "other.md"), "# Other");
+  await expect(
+    readArtifactFile(swapped, "other.md", 0, {
+      beforeRealpath: async () => {
+        await rm(swapped, { recursive: true, force: true });
+        await mkdir(swapped, { recursive: true });
+        await writeFile(join(swapped, "other.md"), "# Swapped");
+      },
+    }),
+  ).rejects.toMatchObject({
+    code: -32602,
+    message: "That is outside the session's artifact directory",
+    data: expect.objectContaining({ reason: "outside" }),
+  });
 });

@@ -22,6 +22,7 @@ import {
 } from "streamdown";
 import { type CodeThemeId, codeTheme, themesOf } from "../code-theme.ts";
 import {
+  ARTIFACT_LINK_SCHEME,
   codeReference,
   FILE_LINK_SCHEME,
   type FileReference,
@@ -83,13 +84,16 @@ const selectingIn = (element: Element): boolean => {
 function FileLink({ file, children }: { file: FileReference; children: ReactNode }) {
   const { t } = useI18n();
   const links = useContext(FileLinksContext);
+  const artifact = file.scope === "artifact";
+  const label = artifact ? t("files.showArtifactInFiles") : t("files.showInFiles");
   return (
     <InLink.Provider value={true}>
       <a
-        href={`${FILE_LINK_SCHEME}${encodeURI(file.path)}`}
+        href={`${artifact ? ARTIFACT_LINK_SCHEME : FILE_LINK_SCHEME}${encodeURI(file.path)}`}
         draggable={false}
         data-slot="file-link"
-        title={`${t("files.showInFiles")}: ${file.path}`}
+        data-scope={artifact ? "artifact" : undefined}
+        title={`${label}: ${file.path}`}
         onClick={(event) => {
           event.preventDefault();
           // A key press is never a selection's end.
