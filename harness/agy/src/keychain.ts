@@ -183,11 +183,12 @@ const ensureKeychainImpl = async (
         return;
       }
     }
-    // Without -t/-l, clears macOS's default 5-minute auto-lock and lock-on-sleep (idempotent for existing keychains).
-    if (!(await runChecked("set_keychain_settings", ["set-keychain-settings", keychainPath]))) {
+    // Unlock before updating settings: macOS `set-keychain-settings` prompts for a password on a locked keychain (CYC-591).
+    if (!(await runChecked("unlock_keychain", ["unlock-keychain", "-p", "", keychainPath]))) {
       return;
     }
-    await runChecked("unlock_keychain", ["unlock-keychain", "-p", "", keychainPath]);
+    // Without -t/-l, clears macOS's default 5-minute auto-lock and lock-on-sleep (idempotent for existing keychains).
+    await runChecked("set_keychain_settings", ["set-keychain-settings", keychainPath]);
     return;
   }
 

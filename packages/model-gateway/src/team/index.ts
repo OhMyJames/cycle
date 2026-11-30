@@ -1,15 +1,13 @@
 export { withAnswerLogprobs, withoutRefusedFields } from "./company-request.ts";
 export {
-  DEFAULT_TEAM_GATEWAY,
   type Fetcher,
   type GatewayModel,
+  type GatewayModelCycle,
   InvalidGatewayUrl,
   PortalClient,
   PortalError,
-  type PortalToken,
+  type PortalFailureReason,
   portalReasonOf,
-  resolveTeamGatewayUrl,
-  TEAM_GATEWAY_ENV,
   validateGatewayUrl,
 } from "./portal-client.ts";
 export {

@@ -1,71 +1,80 @@
-// The company's models on each environment (CYC-302, docs/protocol.md §10 "团队模型"). Signed in, main mints a personal
-// Virtual Key at the company gateway for each environment (this computer, every remote daemon), checks it, and hands it
-// to that daemon, one way: no call returns it. A key is minted under a label of its own per environment, and the
-// older keys of the same label are revoked after; other labels are never touched. Signing out revokes the keys and has
-// every connected daemon forget them.
-//
-// The key of a session is kept here in memory only, to revoke it at sign-out (the gateway takes only the key itself for
-// that). After a restart the daemon revokes with the key it saved (`clear({ revoke: true })`).
-import type { EventName, EventProps } from "@cycle/analytics/events";
-import type { PortalClient } from "@cycle/model-gateway";
-import { portalReasonOf } from "@cycle/model-gateway";
-import { Unreachable } from "@cycle/oidc";
-import type { TeamStatus } from "@cycle/protocol";
+// Team models orchestration in the desktop main process (CYC-586, docs/protocol.md §10 / §18).
+// Credentials live in each daemon's `gateway.json` and are provisioned by `GatewayProvisioner` (`cyc_gw_` minted at
+// `cloud/gateway`). This module owns:
+// - Reading team model status, manual refresh (`?refresh=1`), and manual reconnect (force re-mint + refresh);
+// - Handling `_cycle/gateway_auth_needed` from daemons: single-shot 401 auto-heal protected by a 10-minute
+//   `RenewalGuard`, and immediate `account.renewNow()` melt-down on `403 account_disabled` without minting.
+import type { GatewayAuthNeeded, TeamReason, TeamStatus } from "@cycle/protocol";
+import type { GatewayResult, GatewayTrigger } from "./gateway-provisioner.ts";
+import type { Tracker } from "./runtime.ts";
 
-/** The part of the client of a location this uses. */
+/** Minimum interval between automatic 401 credential renewals for the same environment. */
+export const RENEWAL_GUARD_WINDOW_MS = 10 * 60_000;
+
+/**
+ * Per-location anti-loop guard: allows at most one automatic 401 credential renewal per location within `windowMs`
+ * (default 10 minutes), preventing infinite mint-and-revoke loops if a newly minted token is immediately revoked.
+ */
+export class RenewalGuard {
+  readonly #now: () => number;
+  readonly #windowMs: number;
+  readonly #last = new Map<string, number>();
+
+  constructor(now: () => number = Date.now, windowMs: number = RENEWAL_GUARD_WINDOW_MS) {
+    this.#now = now;
+    this.#windowMs = windowMs;
+  }
+
+  /** Returns true and records the timestamp if renewal is allowed; false if already renewed inside the window. */
+  tryAcquire(locationId: string): boolean {
+    const current = this.#now();
+    const previous = this.#last.get(locationId);
+    if (previous !== undefined && current - previous < this.#windowMs) return false;
+    this.#last.set(locationId, current);
+    return true;
+  }
+
+  /** Clears the guard for one location (manual reconnect). */
+  reset(locationId: string): void {
+    this.#last.delete(locationId);
+  }
+
+  /** Clears the guard for every location (sign-out, account switch, or manual gateway sync). */
+  resetAll(): void {
+    this.#last.clear();
+  }
+}
+
+/** The part of a connected location's `CycleClient` used for team models. */
 export type TeamClient = {
   teamStatus(): Promise<TeamStatus>;
-  setTeamCredentials(credentials: {
-    sub: string;
-    tokenId: number;
-    token: string;
-    label: string;
-    gatewayUrl: string;
-  }): Promise<TeamStatus>;
-  clearTeamCredentials(options?: { revoke?: boolean }): Promise<TeamStatus>;
-  refreshTeamModels(): Promise<TeamStatus>;
+  refreshTeamModels(options?: { force?: boolean }): Promise<TeamStatus>;
 };
 
-export type TeamPortal = Pick<PortalClient, "mint" | "tokens" | "revoke" | "models">;
-
-export type TeamAccount = {
-  /** Who is signed in, or undefined. */
-  sub(): string | undefined;
-  accessToken(): Promise<string>;
+/** The part of `GatewayProvisioner` used to force-mint a fresh `cyc_gw_` credential for one location. */
+export type TeamProvisioner = {
+  syncLocation(
+    locationId: string,
+    trigger: GatewayTrigger,
+    options: { force: boolean },
+  ): Promise<GatewayResult>;
 };
 
 export type TeamDeps = {
-  account: TeamAccount;
-  portal: TeamPortal;
-  gatewayUrl: string;
-  /** The locations that are connected now. */
-  connected(): string[];
+  provisioner: TeamProvisioner;
+  /** Re-checks the signed-in account when the gateway reports `account_disabled` (`account.renewNow()`). */
+  renewAccount: () => Promise<unknown>;
   clientOf(locationId: string): TeamClient | undefined;
-  describe(locationId: string): { name: string; kind: "local" | "remote" };
-  /** A stable part of the label for this computer (several computers may share a name). */
-  localId: string;
-  track(name: EventName, props: EventProps<EventName>): void;
-  /** An environment's state changed without its daemon saying so (a failed sync): the page reads it again. */
-  changed?(locationId: string): void;
-  /** A line for the log: words only, never a token. */
-  log(message: string): void;
-};
-
-export type TeamTrigger = "auto" | "reconnect" | "refresh";
-type Reason = NonNullable<TeamStatus["reason"]>;
-
-const MAX_LABEL = 100;
-
-const cleanName = (name: string): string =>
-  name
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60) || "env";
-
-/** `cycle@<name>#<id6>`: one per environment, and never the label of another tool (`shrimpdot-durable@…`). */
-export const teamTokenLabel = (name: string, id: string): string => {
-  const suffix = `#${id.replace(/[^A-Za-z0-9]/g, "").slice(0, 6) || "000000"}`;
-  return `cycle@${cleanName(name)}`.slice(0, MAX_LABEL - suffix.length) + suffix;
+  kindOf(locationId: string): "local" | "remote";
+  track: Tracker;
+  /** An environment's team state changed in main (e.g. `renewal_throttled`): the page reads it again. */
+  changed?: (locationId: string) => void;
+  /** A line for the log: fixed words only, never a token. */
+  log: (message: string) => void;
+  /** Clock for `RenewalGuard`; defaults to `Date.now`. */
+  now?: () => number;
+  /** Cooldown window for `RenewalGuard`; defaults to 10 minutes. */
+  renewalWindowMs?: number;
 };
 
 const disconnected = (): TeamStatus => ({
@@ -78,88 +87,37 @@ const disconnected = (): TeamStatus => ({
   models: [],
 });
 
-/** An older daemon does not know the methods: that is "not connected", not a failure. */
+/** An older daemon does not know the methods: quietly treated as not connected. */
 const unsupported = (error: unknown): boolean =>
   (error as { code?: unknown } | null)?.code === -32601;
 
-/** The SSO login could not give a token: the person has to sign in again. */
-class SsoTokenError extends Error {
-  readonly unreachable: boolean;
-  constructor(message: string, unreachable = false) {
-    super(message);
-    this.unreachable = unreachable;
+const reasonFromGateway = (
+  result: Exclude<GatewayResult, "ok" | "already_synced" | "signed_out" | "unsupported">,
+): TeamReason => {
+  switch (result) {
+    case "offline":
+      return "unreachable";
+    case "unauthorized":
+      return "unauthorized";
+    case "failed":
+      return "gateway_error";
   }
-}
-
-/** Why a call failed, as a fixed word; the same mapping as the daemon's. */
-export const reasonOf = (error: unknown): Reason =>
-  error instanceof SsoTokenError
-    ? error.unreachable
-      ? "unreachable"
-      : "unauthorized"
-    : portalReasonOf(error);
+};
 
 export class TeamModelsManager {
   readonly #deps: TeamDeps;
-  readonly #inflight = new Map<string, Promise<TeamStatus>>();
-  /** What this run minted: the key can be revoked at sign-out. Memory only; never logged. */
-  readonly #minted = new Map<string, { tokenId: number; token: string; sub: string }>();
-  /** Why the last attempt at an environment failed, while the daemon has nothing to say about it. */
-  readonly #failed = new Map<string, Reason>();
-  readonly #triggers = new Map<string, TeamTrigger>();
-  /** Bumped by every sign-out: a sync that began before it must not hand its key over. */
-  #epoch = 0;
-  /** A sign-out is clearing the environments: no sync starts meanwhile (its key would be handed over after the clear). */
-  #signingOut = false;
-  /** Who the environments were last brought to. */
-  #lastSub: string | undefined;
+  readonly #guard: RenewalGuard;
+  /** Environments whose automatic 401 self-heal was paused by `RenewalGuard` until manual reconnect. */
+  readonly #throttled = new Set<string>();
+  /** In-flight 401 auto-heal per location so overlapping notifications coalesce into one mint. */
+  readonly #healing = new Map<string, Promise<void>>();
 
   constructor(deps: TeamDeps) {
     this.#deps = deps;
+    this.#guard = new RenewalGuard(deps.now, deps.renewalWindowMs);
   }
 
-  labelOf(locationId: string): string {
-    const { name, kind } = this.#deps.describe(locationId);
-    return teamTokenLabel(name, kind === "local" ? this.#deps.localId : locationId);
-  }
-
-  /** A location is connected, or the person signed in: bring it to the state of the account. Never throws. */
-  async sync(locationId: string, trigger: TeamTrigger = "auto"): Promise<TeamStatus> {
-    if (this.#signingOut) return disconnected();
-    const running = this.#inflight.get(locationId);
-    // A reconnect joining an auto run waits for it, then runs on its own: that run may end on "connected".
-    if (running !== undefined && !(trigger !== "auto" && this.#triggers.get(locationId) === "auto"))
-      return running;
-    const epoch = this.#epoch;
-    const run = (running === undefined ? Promise.resolve() : running.catch(() => undefined))
-      .then(() => this.#sync(locationId, trigger, epoch))
-      .catch((error: unknown) => {
-        this.#deps.log(`team models: ${reasonOf(error)} at ${locationId}`);
-        return this.#failure(locationId, reasonOf(error), trigger);
-      })
-      .finally(() => {
-        if (this.#inflight.get(locationId) === run) {
-          this.#inflight.delete(locationId);
-          this.#triggers.delete(locationId);
-        }
-      });
-    this.#inflight.set(locationId, run);
-    this.#triggers.set(locationId, trigger);
-    return run;
-  }
-
-  async syncAll(trigger: TeamTrigger = "auto"): Promise<void> {
-    await Promise.all(this.#deps.connected().map((id) => this.sync(id, trigger)));
-  }
-
-  /** The account changed: a sign-in as someone new (first, or a switch) brings every connected environment to it. */
-  onAccount(sub: string | undefined): void {
-    const previous = this.#lastSub;
-    this.#lastSub = sub;
-    if (sub !== undefined && sub !== previous) void this.syncAll("auto");
-  }
-
-  /** The state of an environment for the page: no key in it. */
+  /** The state of an environment for the page: never contains any token. */
   async status(locationId: string): Promise<TeamStatus> {
     const client = this.#deps.clientOf(locationId);
     if (client === undefined) return disconnected();
@@ -170,209 +128,175 @@ export class TeamModelsManager {
       if (!unsupported(error)) this.#deps.log(`team models: status failed at ${locationId}`);
       return disconnected();
     }
-    const failed = this.#failed.get(locationId);
-    if (failed !== undefined && status.state !== "connected" && status.state !== "connecting")
-      return { ...status, state: "error", reason: failed };
-    return status;
+    return this.#applyOverrides(locationId, status);
   }
 
-  /** Reads the catalog again with the key the daemon holds. */
+  /**
+   * Called after a location connects and its `gateway.json` was already synced for this account: if the daemon hit
+   * `unauthorized` or `account_disabled` while no desktop was attached, trigger the guarded auth handler now.
+   */
+  async onConnected(locationId: string): Promise<void> {
+    const client = this.#deps.clientOf(locationId);
+    if (client === undefined) return;
+    let status: TeamStatus;
+    try {
+      status = await client.teamStatus();
+    } catch {
+      return;
+    }
+    if (
+      status.state === "error" &&
+      (status.reason === "unauthorized" || status.reason === "account_disabled")
+    ) {
+      await this.onAuthNeeded(locationId, { reason: status.reason, source: "refresh" });
+    }
+  }
+
+  /** Re-reads the catalog from `cloud/gateway` (bypassing its 60s cache) with the daemon's saved credential. */
   async refresh(locationId: string): Promise<TeamStatus> {
     const client = this.#deps.clientOf(locationId);
     if (client === undefined) return disconnected();
     try {
-      const status = await client.refreshTeamModels();
-      this.#noteSynced(locationId, status, "refresh");
-      return status;
+      const status = await client.refreshTeamModels({ force: true });
+      const effective = this.#applyOverrides(locationId, status);
+      this.#noteSynced(locationId, effective, "refresh");
+      return effective;
     } catch (error) {
       if (unsupported(error)) return disconnected();
-      return this.#failure(locationId, reasonOf(error), "refresh");
+      this.#deps.log(`team models: refresh failed at ${locationId}`);
+      return this.#failure(locationId, "other", "refresh");
     }
   }
 
-  /** Mints a new key and hands it over, whatever the daemon holds. */
-  reconnect(locationId: string): Promise<TeamStatus> {
-    return this.sync(locationId, "reconnect");
-  }
-
-  /**
-   * Before the login ends (sign-out, or a sign-in as someone else): every connected environment's key is revoked and
-   * deleted. A failure is logged and never stops the sign-out.
-   */
-  async signOut(info: { switched?: boolean } = {}): Promise<void> {
-    const trigger = info.switched === true ? "account_switched" : "sign_out";
-    this.#signingOut = true;
-    this.#epoch++;
+  /** Clears the anti-loop guard, forces a fresh `cyc_gw_` token for the location, and refreshes its catalog. */
+  async reconnect(locationId: string): Promise<TeamStatus> {
+    this.resetGuard(locationId);
+    const client = this.#deps.clientOf(locationId);
+    if (client === undefined) return disconnected();
+    const synced = await this.#deps.provisioner
+      .syncLocation(locationId, "manual", { force: true })
+      .catch(() => "failed" as const);
+    if (synced === "unsupported" || synced === "signed_out") return disconnected();
+    if (synced !== "ok" && synced !== "already_synced") {
+      const reason = reasonFromGateway(synced);
+      this.#deps.log(`team models: reconnect ${reason} at ${locationId}`);
+      return this.#failure(locationId, reason, "reconnect");
+    }
     try {
-      await this.#signOut(trigger);
-    } finally {
-      this.#signingOut = false;
+      const status = await client.refreshTeamModels({ force: true });
+      const effective = this.#applyOverrides(locationId, status);
+      this.#noteSynced(locationId, effective, "reconnect");
+      return effective;
+    } catch (error) {
+      if (unsupported(error)) return disconnected();
+      this.#deps.log(`team models: reconnect refresh failed at ${locationId}`);
+      return this.#failure(locationId, "other", "reconnect");
     }
   }
 
-  async #signOut(trigger: "sign_out" | "account_switched"): Promise<void> {
-    // A sync under way would hand a key over after the clear: let it end (it sees the epoch and revokes its key).
-    await Promise.all([...this.#inflight.values()].map((run) => run.catch(() => undefined)));
-    await Promise.all(
-      this.#deps.connected().map(async (id) => {
-        try {
-          await this.#clear(id, trigger);
-        } catch {
-          this.#deps.log(`team models: could not clear ${id}`);
+  /** Handles `_cycle/gateway_auth_needed` from a daemon: auto-heals 401 under `RenewalGuard`, or renews account on 403. */
+  onAuthNeeded(locationId: string, event: GatewayAuthNeeded): Promise<void> {
+    const location = this.#deps.kindOf(locationId);
+    if (event.reason === "account_disabled") {
+      this.#throttled.delete(locationId);
+      this.#deps.log(`team models: account_disabled at ${locationId}`);
+      this.#deps.track("team_models_healed", {
+        result: "account_disabled",
+        trigger: event.source,
+        location,
+      });
+      return this.#deps.renewAccount().then(
+        () => undefined,
+        () => undefined,
+      );
+    }
+
+    const existing = this.#healing.get(locationId);
+    if (existing !== undefined) return existing;
+
+    if (!this.#guard.tryAcquire(locationId)) {
+      this.#throttled.add(locationId);
+      this.#deps.changed?.(locationId);
+      this.#deps.log(`team models: renewal_throttled at ${locationId}`);
+      this.#deps.track("team_models_healed", {
+        result: "throttled",
+        trigger: event.source,
+        location,
+      });
+      return Promise.resolve();
+    }
+
+    this.#throttled.delete(locationId);
+    const run = this.#deps.provisioner
+      .syncLocation(locationId, "auto_heal", { force: true })
+      .catch(() => "failed" as const)
+      .then((result) => {
+        const ok = result === "ok" || result === "already_synced";
+        if (!ok) {
+          this.#guard.reset(locationId);
+          this.#deps.log(`team models: auto_heal ${result} at ${locationId}`);
         }
-      }),
-    );
-    this.#minted.clear();
-    this.#failed.clear();
+        this.#deps.track("team_models_healed", {
+          result: ok ? "ok" : "failed",
+          trigger: event.source,
+          location,
+        });
+      })
+      .finally(() => {
+        if (this.#healing.get(locationId) === run) this.#healing.delete(locationId);
+      });
+    this.#healing.set(locationId, run);
+    return run;
+  }
+
+  /** Clears `RenewalGuard` and throttled state (on manual reconnect, sign-out, account switch, or manual gateway sync). */
+  resetGuard(locationId?: string): void {
+    if (locationId !== undefined) {
+      this.#guard.reset(locationId);
+      if (this.#throttled.delete(locationId)) this.#deps.changed?.(locationId);
+      return;
+    }
+    const affected = [...this.#throttled];
+    this.#guard.resetAll();
+    this.#throttled.clear();
+    for (const id of affected) this.#deps.changed?.(id);
   }
 
   // ---- inside ----
 
-  async #sync(locationId: string, trigger: TeamTrigger, epoch: number): Promise<TeamStatus> {
-    const client = this.#deps.clientOf(locationId);
-    if (client === undefined) return disconnected();
-    let status: TeamStatus;
-    try {
-      status = await client.teamStatus();
-    } catch (error) {
-      if (unsupported(error)) return disconnected();
-      throw error;
-    }
-    const sub = this.#deps.account.sub();
-    if (sub === undefined) {
-      // Not signed in: what the daemon still holds is another time's.
-      if (status.sub !== null) return this.#clear(locationId, "mismatch");
+  #applyOverrides(locationId: string, status: TeamStatus): TeamStatus {
+    if (status.state === "connected" || status.state === "disconnected") {
+      this.#throttled.delete(locationId);
       return status;
     }
-    if (status.sub !== null && status.sub !== sub) {
-      status = await this.#clear(locationId, "mismatch");
-    }
-    // "connecting" with our sub: the daemon is reading the catalog with the key it saved; no new key for that.
     if (
-      trigger === "auto" &&
-      (status.state === "connected" || status.state === "connecting") &&
-      status.sub === sub
-    )
-      return status;
-
-    this.#failed.delete(locationId);
-    const { portal, gatewayUrl } = this.#deps;
-    const label = this.labelOf(locationId);
-    let ssoToken: string;
-    try {
-      ssoToken = await this.#deps.account.accessToken();
-    } catch (error) {
-      throw new SsoTokenError("no SSO token", error instanceof Unreachable);
+      this.#throttled.has(locationId) &&
+      status.state === "error" &&
+      status.reason === "unauthorized"
+    ) {
+      return { ...status, state: "error", reason: "renewal_throttled" };
     }
-    const { id, token } = await portal.mint(ssoToken, label);
-    try {
-      // A key that cannot list the models is not handed over.
-      await portal.models(token);
-    } catch (error) {
-      await portal.revoke(token, id).catch(() => undefined);
-      throw error;
-    }
-    if (epoch !== this.#epoch || this.#deps.account.sub() !== sub) {
-      // Signed out meanwhile: the key goes nowhere.
-      await portal.revoke(token, id).catch(() => undefined);
-      return disconnected();
-    }
-    let set: TeamStatus;
-    try {
-      set = await client.setTeamCredentials({ sub, tokenId: id, token, label, gatewayUrl });
-    } catch (error) {
-      // The daemon may not have it: the key must not stay live where nothing records it.
-      await portal.revoke(token, id).catch(() => undefined);
-      throw error;
-    }
-    this.#minted.set(locationId, { tokenId: id, token, sub });
-    this.#noteSynced(locationId, set, trigger);
-    await this.#retireOld(token, id, label);
-    return set;
+    return status;
   }
 
-  /** Revokes this person's older keys with the same label (never another label's). */
-  async #retireOld(token: string, newId: number, label: string): Promise<void> {
-    try {
-      const all = await this.#deps.portal.tokens(token);
-      for (const entry of all) {
-        if (entry.label !== label || entry.id === newId || entry.revokedAt) continue;
-        try {
-          await this.#deps.portal.revoke(token, entry.id);
-        } catch {
-          this.#deps.log("team models: an older key could not be revoked");
-        }
-      }
-    } catch {
-      this.#deps.log("team models: the older keys could not be listed");
-    }
-  }
-
-  async #clear(
-    locationId: string,
-    trigger: "sign_out" | "account_switched" | "mismatch",
-  ): Promise<TeamStatus> {
-    const client = this.#deps.clientOf(locationId);
-    if (client === undefined) return disconnected();
-    let before: TeamStatus;
-    try {
-      before = await client.teamStatus();
-    } catch (error) {
-      if (unsupported(error)) return disconnected();
-      throw error;
-    }
-    this.#failed.delete(locationId);
-    const minted = this.#minted.get(locationId);
-    this.#minted.delete(locationId);
-    if (before.sub === null && minted === undefined) return before;
-    let revoke: "ok" | "failed" | "skipped" = "skipped";
-    let cleared: TeamStatus;
-    if (minted !== undefined && minted.tokenId === before.tokenId) {
-      try {
-        await this.#deps.portal.revoke(minted.token, minted.tokenId);
-        revoke = "ok";
-      } catch {
-        revoke = "failed";
-        this.#deps.log("team models: the key could not be revoked");
-      }
-      cleared = await client.clearTeamCredentials();
-    } else {
-      // After a restart: the daemon revokes with the key it kept, as far as it can; it does not say whether it did.
-      if (minted !== undefined) {
-        try {
-          await this.#deps.portal.revoke(minted.token, minted.tokenId);
-        } catch {
-          this.#deps.log("team models: the key could not be revoked");
-        }
-      }
-      cleared = await client.clearTeamCredentials({ revoke: true });
-    }
-    this.#deps.track("team_models_cleared", { trigger, revoke_result: revoke });
-    this.#deps.changed?.(locationId);
-    return cleared;
-  }
-
-  #failure(locationId: string, reason: Reason, trigger: TeamTrigger = "auto"): TeamStatus {
-    this.#failed.set(locationId, reason);
-    this.#deps.changed?.(locationId);
+  #failure(locationId: string, reason: TeamReason, trigger: "reconnect" | "refresh"): TeamStatus {
     this.#deps.track("team_models_synced", {
       result: "error",
       reason,
       trigger,
-      location: this.#deps.describe(locationId).kind,
+      location: this.#deps.kindOf(locationId),
       model_count: 0,
     });
     return { ...disconnected(), state: "error", reason };
   }
 
-  #noteSynced(locationId: string, status: TeamStatus, trigger: TeamTrigger): void {
+  #noteSynced(locationId: string, status: TeamStatus, trigger: "reconnect" | "refresh"): void {
     const ok = status.state === "connected";
-    if (ok) this.#failed.delete(locationId);
     this.#deps.track("team_models_synced", {
       result: ok ? "ok" : "error",
       reason: ok ? "none" : (status.reason ?? "other"),
       trigger,
-      location: this.#deps.describe(locationId).kind,
+      location: this.#deps.kindOf(locationId),
       model_count: status.models.length,
     });
   }

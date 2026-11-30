@@ -10,20 +10,29 @@ import type {
   LoopActFailure,
   LoopAction,
   LoopChatFailure,
+  LoopEligibilityReasonCode,
   LoopRunDetail,
   LoopSurface,
   LoopTicket,
   LoopTicketDetail,
+  LoopTicketEligibility,
 } from "../api.ts";
+import type { Translator } from "../i18n.ts";
 import { AgentLink } from "./agent-link.tsx";
 import { ConfirmDialog, FormDialog } from "./dialogs.tsx";
 import { useI18n } from "./i18n.tsx";
 import {
+  AdvanceCardIcon,
+  BugIcon,
   CheckIcon,
   ChevronDownIcon,
   CloseIcon,
+  DraftIcon,
   ErrorCircleIcon,
+  FlaskIcon,
   MessageIcon,
+  PriorityIcon,
+  UndoCardIcon,
   WarningIcon,
 } from "./icons.tsx";
 import { ExecutionGraph } from "./loop-graph.tsx";
@@ -39,6 +48,41 @@ const STAGE_SLOW_MS = 30 * 60_000;
 const ESCAPE_KEY = "Esc";
 
 export const PRIORITIES = ["urgent", "high", "medium", "low"] as const;
+
+const ELIGIBILITY_CODES: readonly LoopEligibilityReasonCode[] = [
+  "unsupported_type",
+  "has_subtasks",
+  "blocked_by_issue",
+  "missing_description",
+  "missing_sections",
+  "missing_criteria",
+  "too_many_criteria",
+  "invalid_verify",
+  "conclusion_written",
+  "full_flow_docs",
+  "unknown",
+];
+
+/** Localized explanation of why a ticket cannot be handed to Loop yet (`codes` first, falling back to `summary`). */
+export const formatEligibility = (
+  eligibility: LoopTicketEligibility | undefined,
+  t: Translator["t"],
+): string | null => {
+  if (eligibility === undefined || eligibility.ok) return null;
+  const known = eligibility.codes.filter((c): c is LoopEligibilityReasonCode =>
+    ELIGIBILITY_CODES.includes(c),
+  );
+  if (known.length > 0) {
+    const unique = [...new Set(known)];
+    const reasons = unique
+      .slice(0, 2)
+      .map((c) => t(`loop.eligibility.code.${c}`))
+      .join(" · ");
+    const rest = unique.length - 2;
+    return rest > 0 ? t("loop.eligibility.more", { reasons, count: rest }) : reasons;
+  }
+  return eligibility.summary;
+};
 
 /** Items with keys that stay unique when two read the same: the text, and how many came before with it. */
 const keyedItems = (items: string[]) => {
@@ -60,19 +104,87 @@ export type Act = (
   surface?: LoopSurface,
 ) => Promise<string | undefined>;
 
-export function PriorityBadge({ priority }: { priority: string | null }) {
+export function PriorityBadge({
+  priority,
+  showLabel = false,
+}: {
+  priority: string | null;
+  showLabel?: boolean | undefined;
+}) {
   const { t } = useI18n();
   if (priority === null) return null;
   const known = (PRIORITIES as readonly string[]).includes(priority);
+  if (!known) {
+    return (
+      <span data-slot="loop-priority" data-priority="other" title={priority}>
+        {priority}
+      </span>
+    );
+  }
+  const level = priority as (typeof PRIORITIES)[number];
+  const label = t(`loop.priority.${level}`);
+  if (showLabel) {
+    return (
+      <span data-slot="loop-priority" data-priority={level} data-labeled="">
+        <PriorityIcon level={level} size={13} />
+        <span>{label}</span>
+      </span>
+    );
+  }
   return (
-    <span data-slot="loop-priority" data-priority={known ? priority : "other"}>
-      {known ? t(`loop.priority.${priority}`) : priority}
+    <span
+      data-slot="loop-priority"
+      data-priority={level}
+      role="img"
+      aria-label={label}
+      title={label}
+    >
+      <PriorityIcon level={level} size={14} />
+    </span>
+  );
+}
+
+/** Signal mark for a ticket's issue type (Bug / Research / Design / Feature) without verbose text labels. */
+export function TicketTypeSignal({ type }: { type: string | null | undefined }) {
+  if (!type) return null;
+  const lower = type.toLowerCase();
+  const kind =
+    lower.includes("bug") || type.includes("缺陷")
+      ? "bug"
+      : lower.includes("research") || type.includes("调研")
+        ? "research"
+        : lower.includes("design") || type.includes("设计")
+          ? "design"
+          : "feature";
+  return (
+    <span data-slot="loop-ticket-type" data-type={kind} role="img" aria-label={type} title={type}>
+      {kind === "bug" ? (
+        <BugIcon size={12} />
+      ) : kind === "research" ? (
+        <FlaskIcon size={12} />
+      ) : kind === "design" ? (
+        <DraftIcon size={12} />
+      ) : (
+        <span data-slot="loop-type-dot" aria-hidden="true" />
+      )}
     </span>
   );
 }
 
 /** The moves that ask first (CYC-387): the dialog names the ticket and where it goes. */
 type ConfirmedAction = "approve" | "to_backlog" | "to_todo";
+
+const actionIconOf = (action: LoopAction) => {
+  switch (action) {
+    case "approve":
+      return <CheckIcon size={12} />;
+    case "to_todo":
+      return <AdvanceCardIcon size={12} />;
+    case "return":
+    case "to_backlog":
+      return <UndoCardIcon size={12} />;
+  }
+};
 
 /** The buttons of one ticket. Approving confirms first; returning asks for an optional reason; the rest go ahead. */
 export function TicketActions({
@@ -107,6 +219,7 @@ export function TicketActions({
     setReturnProblem(undefined);
     setReturning(true);
   };
+  const iconOnly = surface === "card" && !quick;
   return (
     <span data-slot="loop-ticket-actions" data-surface={surface}>
       {ticket.actions.map((action) => {
@@ -114,21 +227,24 @@ export function TicketActions({
         const busy = busyAction === key;
         const variant =
           surface === "drawer" ? (action === "approve" ? "solid" : "outline") : "ghost";
+        const label = t(`loop.act.${action}`);
         return (
           <Button
             key={action}
             data-variant={variant}
             data-kind={`loop-${action}`}
             data-quick={action === "approve" && quick ? "" : undefined}
+            data-icon-only={iconOnly ? "" : undefined}
             disabled={busyAction !== undefined}
             data-busy={busy ? "" : undefined}
-            aria-label={`${t(`loop.act.${action}`)} ${ticket.identifier}`}
+            title={iconOnly ? label : undefined}
+            aria-label={`${label} ${ticket.identifier}`}
             onClick={() => (action === "return" ? openReturn() : setAsking(action))}
           >
-            {action === "approve" && (surface === "drawer" || quick) ? (
-              <CheckIcon size={12} />
-            ) : null}
-            <span>{t(`loop.act.${action}`)}</span>
+            {iconOnly || (action === "approve" && (surface === "drawer" || quick))
+              ? actionIconOf(action)
+              : null}
+            <span>{label}</span>
           </Button>
         );
       })}
@@ -208,8 +324,14 @@ export function ColumnAge({ since }: { since: string }) {
   );
 }
 
-/** Where Loop is on a ticket and for how long: "QA · 3 min". */
-export function TicketStage({ phase }: { phase: NonNullable<LoopTicket["phase"]> }) {
+/** Where Loop is on a ticket and for how long: full "QA · 3 min" in the drawer, or compact signal dot + "3m" on cards. */
+export function TicketStage({
+  phase,
+  compact = false,
+}: {
+  phase: NonNullable<LoopTicket["phase"]>;
+  compact?: boolean | undefined;
+}) {
   const { t } = useI18n();
   const now = useNow();
   const since = Date.parse(phase.since);
@@ -222,10 +344,35 @@ export function TicketStage({ phase }: { phase: NonNullable<LoopTicket["phase"]>
       ? t("loop.stage.hoursMinutes", { hours, minutes: minutes % 60 })
       : t("loop.stage.minutes", { minutes });
   const word = PHASE_WORD[phase.name];
+  const full = t("loop.stage.line", { stage: word ? t(`loop.stage.${word}`) : phase.name, length });
+  const slow = ms > STAGE_SLOW_MS;
+  if (compact) {
+    const short =
+      minutes < 1
+        ? t("loop.age.lessThanMinute")
+        : hours > 0
+          ? minutes % 60 > 0
+            ? `${t("loop.age.hours", { count: hours })} ${t("loop.age.minutes", { count: minutes % 60 })}`
+            : t("loop.age.hours", { count: hours })
+          : t("loop.age.minutes", { count: minutes });
+    return (
+      <span
+        data-slot="loop-ticket-stage"
+        data-compact=""
+        data-slow={slow ? "true" : undefined}
+        role="img"
+        aria-label={full}
+        title={full}
+      >
+        <span data-slot="loop-stage-dot" aria-hidden="true" />
+        <span>{short}</span>
+      </span>
+    );
+  }
   return (
-    <span data-slot="loop-ticket-stage" data-slow={ms > STAGE_SLOW_MS ? "true" : undefined}>
+    <span data-slot="loop-ticket-stage" data-slow={slow ? "true" : undefined}>
       <span data-slot="loop-stage-dot" aria-hidden="true" />
-      {t("loop.stage.line", { stage: word ? t(`loop.stage.${word}`) : phase.name, length })}
+      {full}
     </span>
   );
 }
@@ -379,6 +526,7 @@ export function TicketDrawer({
   projectKey,
   identifier,
   summary,
+  isParent = false,
   closing = false,
   onExited,
   act,
@@ -392,6 +540,8 @@ export function TicketDrawer({
   identifier: string;
   /** The ticket card from the board (when available) so the drawer shows header info immediately while loading details. */
   summary?: LoopTicket | undefined;
+  /** True when another ticket on the board names this ticket as its parent Epic. */
+  isParent?: boolean | undefined;
   /** Playing the slide-out: the drawer is unmounted by the parent once `onExited` is called. */
   closing?: boolean;
   onExited?: () => void;
@@ -469,7 +619,7 @@ export function TicketDrawer({
   }, [store, projectKey, identifier, activity, closing, runKey]);
 
   useEffect(() => {
-    closeRef.current?.focus();
+    closeRef.current?.focus({ preventScroll: true });
   }, []);
 
   // No animation event comes with reduced motion (or if the animation never runs): do not wait for one.
@@ -508,7 +658,7 @@ export function TicketDrawer({
             {headTicket !== undefined ? (
               <span data-slot="loop-drawer-column">{headTicket.column}</span>
             ) : null}
-            {headTicket ? <PriorityBadge priority={headTicket.priority} /> : null}
+            {headTicket ? <PriorityBadge priority={headTicket.priority} showLabel /> : null}
             {isPending ? (
               <span data-slot="loop-pending-badge">
                 <span data-slot="loop-pending-dot" aria-hidden="true" />
@@ -612,6 +762,17 @@ export function TicketDrawer({
                 <section data-slot="loop-pending-callout">
                   <h4>{t("loop.pending.note")}</h4>
                   <p>{summary.pending.reason}</p>
+                </section>
+              ) : null}
+
+              {!isParent &&
+              summary?.type?.toLowerCase() !== "epic" &&
+              summary?.eligibility?.ok === false &&
+              !summary.eligibility.codes.includes("has_subtasks") &&
+              formatEligibility(summary.eligibility, t) !== null ? (
+                <section data-slot="loop-detail-eligibility">
+                  <h4>{t("loop.eligibility.notReady")}</h4>
+                  <p>{formatEligibility(summary.eligibility, t)}</p>
                 </section>
               ) : null}
 
@@ -723,9 +884,9 @@ export function useTicketDrawer(
     lastOpened.current = undefined;
     document
       .querySelector<HTMLElement>(
-        `[data-slot="loop-ticket"][data-id="${CSS.escape(id)}"] > [data-slot="loop-ticket-title"], [data-slot="loop-notice"][data-id="${CSS.escape(id)}"] > [data-slot="loop-notice-open"]`,
+        `[data-slot="loop-ticket"][data-id="${CSS.escape(id)}"] > [data-slot="loop-ticket-title"], [data-slot="loop-lane"][data-key="${CSS.escape(id)}"] > [data-slot="loop-group-title"], [data-slot="loop-notice"][data-id="${CSS.escape(id)}"] > [data-slot="loop-notice-open"]`,
       )
-      ?.focus();
+      ?.focus({ preventScroll: true });
   }, [openIdentifier]);
 
   const request = useAppState((s) => s.loop.request);
@@ -770,24 +931,42 @@ export function useTicketDrawer(
     return undefined;
   }, [board, openIdentifier]);
 
+  const openIsParent = useMemo(() => {
+    if (openIdentifier === undefined || typeof board !== "object" || board.kind !== "ok")
+      return false;
+    return board.columns.some((c) =>
+      c.tickets.some((tk) => tk.parent?.identifier === openIdentifier),
+    );
+  }, [board, openIdentifier]);
+
   // The drawer stays mounted after it is closed until its slide-out has played (CYC-506); a new ticket picked
   // meanwhile replaces it at once, and switching Projects clears any held drawer from the previous Project.
   const [held, setHeld] = useState<{
     projectKey: string;
     identifier: string;
     summary: LoopTicket | undefined;
+    isParent: boolean;
   }>();
   const sameProjectHeld = held?.projectKey === projectKey ? held : undefined;
   if (
     openIdentifier !== undefined &&
-    (sameProjectHeld?.identifier !== openIdentifier || sameProjectHeld.summary !== openSummary)
+    (sameProjectHeld?.identifier !== openIdentifier ||
+      sameProjectHeld.summary !== openSummary ||
+      sameProjectHeld.isParent !== openIsParent)
   ) {
-    setHeld({ projectKey, identifier: openIdentifier, summary: openSummary });
+    setHeld({
+      projectKey,
+      identifier: openIdentifier,
+      summary: openSummary,
+      isParent: openIsParent,
+    });
   } else if (openIdentifier === undefined && held !== undefined && held.projectKey !== projectKey) {
     setHeld(undefined);
   }
   const drawerId = openIdentifier ?? sameProjectHeld?.identifier;
   const drawerSummary = openIdentifier !== undefined ? openSummary : sameProjectHeld?.summary;
+  const drawerIsParent =
+    openIdentifier !== undefined ? openIsParent : (sameProjectHeld?.isParent ?? false);
 
   const alert =
     problem !== undefined ? (
@@ -813,6 +992,7 @@ export function useTicketDrawer(
         projectKey={projectKey}
         identifier={drawerId}
         summary={drawerSummary}
+        isParent={drawerIsParent}
         closing={openIdentifier === undefined}
         onExited={() => setHeld(undefined)}
         act={act}

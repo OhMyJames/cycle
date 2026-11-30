@@ -83,7 +83,6 @@ import {
   optionsCachePath,
   providersPath,
   sessionsDir,
-  teamProviderPath,
   trustPath,
 } from "./data-dir.ts";
 import { AgentDefaults } from "./defaults-file.ts";
@@ -97,6 +96,7 @@ import {
 } from "./errors.ts";
 import type { Core } from "./facing/core.ts";
 import { facing } from "./facing/index.ts";
+import { GatewayCredentialStore } from "./gateway.ts";
 import { type SessionEntry, SessionIndex } from "./index-file.ts";
 import { BlobLogStore } from "./log/blobs.ts";
 import { JsonlLogStore } from "./log/jsonl.ts";
@@ -183,6 +183,8 @@ export type DaemonOptions = {
   configFile?: ConfigFileSnapshotOptions;
   /** For tests: override the 10-minute TTL on in-app agent auth flows. */
   authFlowTtlMs?: number;
+  /** For tests: override the 10-second wait for a fresh `gateway.set` on team model 401 self-heal. */
+  teamAuthWaitTimeoutMs?: number;
   /** The plugins that ship with Cycle: installed for each agent in the background once started. Default: none. */
   builtinPlugins?: BuiltinBundle;
   /** The session plugins: loaded only into a session that names them (docs/protocol.md §6 "会话插件"). Default: none. */
@@ -239,6 +241,7 @@ export class Daemon {
   readonly #optionsCache: AgentOptionsCache;
   readonly #trust: FolderTrust;
   readonly #modelProviders: ModelProviders;
+  readonly #gateway: GatewayCredentialStore;
   readonly #connectors: ConnectorService;
   readonly #plugins: PluginService;
   readonly #terminals: Terminals;
@@ -286,6 +289,8 @@ export class Daemon {
     trust: FolderTrust,
     connectors: ConnectorService,
     modelProviders: ModelProviders,
+    gateway: GatewayCredentialStore,
+    clients: Clients,
   ) {
     this.#version = options.version ?? "dev";
     this.#updateState = options.updateState;
@@ -303,7 +308,7 @@ export class Daemon {
     this.#now = options.now ?? Date.now;
     this.#lastClientAt = this.#now();
     this.#log = options.log ?? silentLogger;
-    this.#clients = new Clients(this.#log);
+    this.#clients = clients;
     this.#agents = new Map(options.agents.map((a) => [a.id, a]));
     this.#store =
       options.store ??
@@ -340,8 +345,12 @@ export class Daemon {
     this.#worktrees = worktrees;
     connectors.useWorktrees(worktrees, ["codex", "agy"]);
     this.#modelProviders = modelProviders;
+    this.#gateway = gateway;
     modelProviders.onChange(() => this.#clients.broadcast(NOTIFICATIONS.providersChanged, {}));
     modelProviders.team?.onChange(() => this.#clients.broadcast(NOTIFICATIONS.teamChanged, {}));
+    modelProviders.team?.onAuthNeeded((event) =>
+      this.#clients.broadcast(NOTIFICATIONS.gatewayAuthNeeded, event),
+    );
     this.#terminals = new Terminals({
       ...(options.terminals ?? defaultTerminals(process.env)),
       log: this.#log,
@@ -376,8 +385,14 @@ export class Daemon {
   ): Promise<Daemon> {
     // The daemon owns the one AgentSettings: the harnesses are made with it, so a runtime change it saves is what they read.
     const agentSettings = await AgentSettings.load(agentSettingsPath(options.dataDir), options.log);
-    const team = await TeamProvider.load(teamProviderPath(options.dataDir), {
+    const clients = new Clients(options.log ?? silentLogger);
+    const gateway = new GatewayCredentialStore(options.dataDir);
+    const team = await TeamProvider.load(gateway, {
       ...(options.log !== undefined ? { log: options.log } : {}),
+      ...(options.teamAuthWaitTimeoutMs !== undefined
+        ? { authWaitTimeoutMs: options.teamAuthWaitTimeoutMs }
+        : {}),
+      hasClients: () => clients.size > 0,
     });
     const providers = await ModelProviders.load(providersPath(options.dataDir), team);
     const agents =
@@ -399,6 +414,8 @@ export class Daemon {
       await FolderTrust.load(trustPath(options.dataDir)),
       options.connectors ?? (await ConnectorService.load(options.dataDir)),
       providers,
+      gateway,
+      clients,
     );
     // Quietly, and not waited for: nothing starts later because of it (a failure is tried again as an agent starts).
     void daemon.#plugins.ensureBuiltins();
@@ -2316,6 +2333,7 @@ export class Daemon {
       optionsCache: this.#optionsCache,
       trust: this.#trust,
       providers: this.#modelProviders,
+      gateway: this.#gateway,
       connectors: this.#connectors,
       plugins: this.#plugins,
       terminals: this.#terminals,

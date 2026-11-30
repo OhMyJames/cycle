@@ -16,11 +16,27 @@ export type StoredGatewayCredential = {
   updatedAt: string;
 };
 
+export type GatewayCredentialChange = "set" | "clear";
+
+type GatewayCredentialListener = (
+  event: GatewayCredentialChange,
+  credential?: StoredGatewayCredential,
+) => void;
+
 export class GatewayCredentialStore {
   /** Changes run one after another. */
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly listeners = new Set<GatewayCredentialListener>();
 
-  constructor(private readonly dataDir: string) {}
+  constructor(readonly dataDir: string) {}
+
+  /** Notified synchronously after `set()` writes `gateway.json` or `clear()` removes it. */
+  onChange(listener: GatewayCredentialListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
 
   /** The whole credential, for the daemon's own later use; never given to a client. Undefined when none or unreadable. */
   async readCredential(): Promise<StoredGatewayCredential | undefined> {
@@ -76,12 +92,20 @@ export class GatewayCredentialStore {
         await rm(temporary, { force: true });
         throw error;
       }
+      this.notify("set", stored);
     });
   }
 
   /** Removes the file; none is already removed. */
   clear(): Promise<void> {
-    return this.enqueue(() => rm(gatewayPath(this.dataDir), { force: true }));
+    return this.enqueue(async () => {
+      await rm(gatewayPath(this.dataDir), { force: true });
+      this.notify("clear");
+    });
+  }
+
+  private notify(event: GatewayCredentialChange, credential?: StoredGatewayCredential): void {
+    for (const listener of [...this.listeners]) listener(event, credential);
   }
 
   private enqueue(job: () => Promise<void>): Promise<void> {

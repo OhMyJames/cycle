@@ -22,7 +22,7 @@ import {
   toResponseEvents,
 } from "./responses.ts";
 import { withoutRefusedFields } from "./team/company-request.ts";
-import { TEAM_PI_PROVIDER } from "./team/portal-models.ts";
+import { TEAM_MODEL_PREFIX, TEAM_PI_PROVIDER } from "./team/portal-models.ts";
 
 export interface StreamRequest {
   apiKey: string | null;
@@ -43,6 +43,15 @@ export interface GatewayOptions {
   token: string;
   /** The model a request names and the key for it, or null when the owner offers no such model. */
   resolve(model: string): { model: Model<Api>; apiKey: string | null } | null;
+  /**
+   * Called once when an upstream model call fails with HTTP 401 before any content event is emitted.
+   * Return `true` when credentials have been refreshed so the gateway re-resolves the model and retries once.
+   */
+  onUnauthorized?: (modelRef: string, failedApiKey: string | null) => Promise<boolean>;
+  /**
+   * Called when an upstream model call fails with HTTP 403 `account_disabled` before any content event is emitted.
+   */
+  onAccountDisabled?: (modelRef: string, failedApiKey: string | null) => void;
   stream?: ModelStream;
   port?: number;
 }
@@ -96,8 +105,40 @@ export const piStream: ModelStream = (model, context, request) =>
     ...(request.sessionId ? { sessionId: request.sessionId } : {}),
   });
 
-/** How pi-ai begins a provider's answer that the same request would get again. */
-const REFUSALS = /^(400|401|403|404|422)\b/;
+/** Extracts a leading HTTP status from a pi-ai error (`401: ...` or `<provider> API error (401): ...`), never body text. */
+const LEADING_STATUS = /^(?:[\w -]+ API error \((\d{3})\):|(\d{3})(?:\s|:|$))/i;
+const REFUSAL_STATUSES = new Set([400, 401, 403, 404, 422]);
+
+function errorStatusOf(message: string): number | null {
+  const match = LEADING_STATUS.exec(message);
+  if (!match) return null;
+  const code = Number(match[1] ?? match[2]);
+  return Number.isInteger(code) ? code : null;
+}
+
+function isAccountDisabledError(status: number | null, message: string): boolean {
+  if (status !== 403) return false;
+  const jsonStart = message.indexOf("{");
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(message.slice(jsonStart)) as Record<string, unknown>;
+      const nested = parsed.error as Record<string, unknown> | undefined;
+      if (parsed.type === "account_disabled" || nested?.type === "account_disabled") return true;
+    } catch {
+      // fall through to token check when message is not valid JSON
+    }
+  }
+  return /\baccount_disabled\b/.test(message);
+}
+
+function missingModelMessage(modelRef: string): string {
+  const prefix = `${TEAM_MODEL_PREFIX}/`;
+  if (modelRef.startsWith(prefix)) {
+    const id = modelRef.slice(prefix.length) || modelRef;
+    return `The team model "${id}" is no longer available from the company gateway. Switch to another model in session settings.`;
+  }
+  return `No provider in Cycle's settings offers the model "${modelRef}". Choose another model.`;
+}
 
 function digest(value: string): Buffer {
   return createHash("sha256").update(value).digest();
@@ -112,23 +153,34 @@ function refuse(status: number, message: string): Response {
  * provider refuses outright (a bad key, an unknown model) is an HTTP error
  * codex reports once, instead of a stream it retries.
  */
-async function firstEvents(
-  events: AsyncGenerator<ResponseEvent>,
-): Promise<{ head: ResponseEvent[]; refused: string | null }> {
+async function firstEvents(events: AsyncGenerator<ResponseEvent>): Promise<{
+  head: ResponseEvent[];
+  refused: string | null;
+  unauthorized: boolean;
+  accountDisabled: boolean;
+}> {
   const head: ResponseEvent[] = [];
   for (;;) {
     const next = await events.next();
-    if (next.done) return { head, refused: null };
+    if (next.done) return { head, refused: null, unauthorized: false, accountDisabled: false };
     head.push(next.value);
     if (next.value.type === "response.failed") {
       const response = next.value.response as { error: { code: string; message: string } };
+      const status = errorStatusOf(response.error.message);
       // Only what asking again cannot mend is refused. The rest codex reads and retries, and
       // when the conversation is too long it makes room first.
-      const final = REFUSALS.test(response.error.message);
+      const final = status !== null && REFUSAL_STATUSES.has(status);
       const overflow = response.error.code === "context_length_exceeded";
-      return { head, refused: final && !overflow ? response.error.message : null };
+      return {
+        head,
+        refused: final && !overflow ? response.error.message : null,
+        unauthorized: status === 401 && !overflow,
+        accountDisabled: !overflow && isAccountDisabledError(status, response.error.message),
+      };
     }
-    if (next.value.type !== "response.created") return { head, refused: null };
+    if (next.value.type !== "response.created") {
+      return { head, refused: null, unauthorized: false, accountDisabled: false };
+    }
   }
 }
 
@@ -164,56 +216,111 @@ export function startGateway(options: GatewayOptions): Gateway {
       }
       if (!Array.isArray(body?.input)) return refuse(400, "The request has no input.");
       const target = options.resolve(body.model);
-      if (!target) {
-        return refuse(
-          400,
-          `No provider in Cycle's settings offers the model "${body.model}". Choose another model.`,
+      if (!target) return refuse(400, missingModelMessage(body.model));
+
+      const originOf = (model: Model<Api>) => ({
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        contextWindow: model.contextWindow,
+      });
+      const sameOrigin = (a: ReturnType<typeof originOf>, b: ReturnType<typeof originOf>) =>
+        a.api === b.api &&
+        a.provider === b.provider &&
+        a.model === b.model &&
+        a.contextWindow === b.contextWindow;
+
+      const initialOrigin = originOf(target.model);
+      const initialTranslated = toContext(body, Date.now(), initialOrigin, signatures);
+      const openStream = (
+        resolved: { model: Model<Api>; apiKey: string | null },
+        responseId: string,
+        reused?: ReturnType<typeof toContext>,
+      ) => {
+        const origin = originOf(resolved.model);
+        const translated = reused ?? toContext(body, Date.now(), origin, signatures);
+        return toResponseEvents(
+          stream(resolved.model, translated.context, {
+            apiKey: resolved.apiKey,
+            effort: translated.effort,
+            sessionId: translated.sessionId,
+            signal: request.signal,
+          }),
+          responseId,
+          translated.names,
+          origin,
+          signatures,
         );
-      }
-      const responseId = `resp_${randomUUID()}`;
-      const origin = {
-        api: target.model.api,
-        provider: target.model.provider,
-        model: target.model.id,
-        contextWindow: target.model.contextWindow,
       };
-      const translated = toContext(body, Date.now(), origin, signatures);
-      const events = toResponseEvents(
-        stream(target.model, translated.context, {
-          apiKey: target.apiKey,
-          effort: translated.effort,
-          sessionId: translated.sessionId,
-          signal: request.signal,
-        }),
-        responseId,
-        translated.names,
-        origin,
-        signatures,
-      );
+
+      let responseId = `resp_${randomUUID()}`;
+      let activeApiKey = target.apiKey;
+      let events = openStream(target, responseId, initialTranslated);
       let first: Awaited<ReturnType<typeof firstEvents>>;
       try {
         first = await firstEvents(events);
       } catch (error) {
         return refuse(502, error instanceof Error ? error.message : String(error));
       }
-      if (first.refused !== null) return refuse(400, first.refused);
+
+      if (first.unauthorized && options.onUnauthorized && !request.signal.aborted) {
+        void events.return(undefined);
+        let recovered = false;
+        try {
+          recovered = await options.onUnauthorized(body.model, activeApiKey);
+        } catch {
+          recovered = false;
+        }
+        if (recovered && !request.signal.aborted) {
+          const retried = options.resolve(body.model);
+          if (!retried) return refuse(400, missingModelMessage(body.model));
+          responseId = `resp_${randomUUID()}`;
+          activeApiKey = retried.apiKey;
+          const reused = sameOrigin(initialOrigin, originOf(retried.model))
+            ? initialTranslated
+            : undefined;
+          events = openStream(retried, responseId, reused);
+          try {
+            first = await firstEvents(events);
+          } catch (error) {
+            return refuse(502, error instanceof Error ? error.message : String(error));
+          }
+        }
+      }
+
+      if (first.accountDisabled && options.onAccountDisabled && !request.signal.aborted) {
+        try {
+          options.onAccountDisabled(body.model, activeApiKey);
+        } catch {
+          // Notification failure must not mask the upstream refusal.
+        }
+      }
+
+      if (first.refused !== null) {
+        void events.return(undefined);
+        return refuse(400, first.refused);
+      }
       const encoder = new TextEncoder();
       const frame = (event: ResponseEvent) =>
         encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      const activeEvents = events;
+      const activeResponseId = responseId;
       const sse = new ReadableStream<Uint8Array>({
         async start(controller) {
           try {
             for (const event of first.head) controller.enqueue(frame(event));
-            for await (const event of events) controller.enqueue(frame(event));
+            for await (const event of activeEvents) controller.enqueue(frame(event));
           } catch (error) {
             controller.enqueue(
-              frame(failure(responseId, error instanceof Error ? error.message : String(error))),
+              frame(
+                failure(activeResponseId, error instanceof Error ? error.message : String(error)),
+              ),
             );
           }
           controller.close();
         },
         cancel() {
-          void events.return(undefined);
+          void activeEvents.return(undefined);
         },
       });
       return new Response(sse, {

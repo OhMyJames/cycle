@@ -6,14 +6,19 @@
 // Nothing here throws at a caller: how a location stands is in its state (`synced`, `offline`, `error`, `unsupported`),
 // and the page is told only the summary of those, never a token, address, name or label.
 
+import { createHash, randomBytes } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
+import { join } from "node:path";
 import { SignInRequired, Unreachable } from "@cycle/oidc";
 import type { GatewaySyncStatus } from "@cycle/ui/api";
 import type { ConnectedLocation, Tracker } from "./runtime.ts";
 
-export type GatewayTrigger = "connect" | "sign_in" | "manual";
+export type GatewayTrigger = "connect" | "sign_in" | "manual" | "auto_heal";
 export type GatewayResult =
   | "ok"
   | "already_synced"
+  | "signed_out"
   | "offline"
   | "unauthorized"
   | "unsupported"
@@ -33,6 +38,8 @@ export type GatewayProvisionerDeps = {
   /** The provider's server said the login is not valid: asks the account to look (`account.renewNow()`). */
   onUnauthorized?: () => void;
   locations: () => ConnectedLocation[];
+  /** Stable per-install identifier so two local installs for the same user do not share one label. */
+  localId?: string;
   fetch?: typeof fetch;
   onChange?: (summary: GatewaySyncStatus | undefined) => void;
   track?: Tracker;
@@ -43,13 +50,47 @@ export type GatewayProvisionerDeps = {
   clearTimeoutMs?: number;
 };
 
-/** The environment's label: stable, unique per location, and what the server replaces an older token by. */
-export const labelOf = (location: {
-  id: string;
-  kind: "local" | "remote";
-  name: string;
-}): string => {
-  if (location.kind === "local") return "cycle@local";
+const LEGACY_LOCAL_LABEL = "cycle@local";
+
+/** Stable per-install id for the local daemon's gateway token label so two Macs never share `cycle@local`. */
+export const readOrCreateLocalId = async (userData: string): Promise<string> => {
+  const path = join(userData, "install-id");
+  try {
+    const existing = (await readFile(path, "utf8")).trim();
+    if (/^[a-zA-Z0-9]{8,}$/.test(existing)) return existing;
+  } catch {
+    // Missing or unreadable; create one below.
+  }
+  const generated = randomBytes(8).toString("hex");
+  try {
+    await writeFile(path, `${generated}\n`, { flag: "wx", mode: 0o600 });
+    return generated;
+  } catch {
+    try {
+      const raced = (await readFile(path, "utf8")).trim();
+      if (/^[a-zA-Z0-9]{8,}$/.test(raced)) return raced;
+    } catch {
+      // Fall back to a deterministic host+path digest if userData is not writable.
+    }
+    return createHash("sha256").update(`${hostname()}:${userData}`).digest("hex");
+  }
+};
+
+/** The environment's label: stable, unique per location (and per install for local), and what the server replaces an older token by. */
+export const labelOf = (
+  location: {
+    id: string;
+    kind: "local" | "remote";
+    name: string;
+  },
+  localId?: string,
+): string => {
+  if (location.kind === "local") {
+    const trimmed = localId?.trim();
+    if (!trimmed) return LEGACY_LOCAL_LABEL;
+    const suffix = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
+    return `${LEGACY_LOCAL_LABEL}#${suffix}`;
+  }
   const name =
     location.name
       .toLowerCase()
@@ -86,7 +127,9 @@ export class GatewayProvisioner {
   readonly #states = new Map<string, LocationState>();
   /** What the server holds of this session's minting, to revoke at a sign-out. */
   readonly #minted = new Map<string, { tokenId: number; kind: "local" | "remote" }>();
-  readonly #inFlight = new Map<string, Promise<void>>();
+  readonly #inFlight = new Map<string, Promise<GatewayResult>>();
+  /** `${baseUrl}\0${sub}` keys whose migrated bare `cycle@local` token still needs server-side revocation. */
+  readonly #pendingLegacyCleanup = new Set<string>();
 
   constructor(deps: GatewayProvisionerDeps) {
     this.#deps = deps;
@@ -117,8 +160,19 @@ export class GatewayProvisioner {
   }
 
   /** A location came up: brought up to date unless it already holds this account's credential. */
-  connected(location: ConnectedLocation): Promise<void> {
+  connected(location: ConnectedLocation): Promise<GatewayResult> {
     return this.#sync(location, "connect", false);
+  }
+
+  /** Brings one connected location up to date (`force`: mint again even if already synced). */
+  syncLocation(
+    locationId: string,
+    trigger: GatewayTrigger,
+    options: { force: boolean },
+  ): Promise<GatewayResult> {
+    const location = this.#deps.locations().find((l) => l.id === locationId);
+    if (location === undefined) return Promise.resolve("failed");
+    return this.#sync(location, trigger, options.force);
   }
 
   /** Every connected location, now. `force`: mint again even where the daemon already holds this account's. */
@@ -182,7 +236,11 @@ export class GatewayProvisioner {
 
   // ---- inside ----
 
-  #sync(location: ConnectedLocation, trigger: GatewayTrigger, force: boolean): Promise<void> {
+  #sync(
+    location: ConnectedLocation,
+    trigger: GatewayTrigger,
+    force: boolean,
+  ): Promise<GatewayResult> {
     const running = this.#inFlight.get(location.id);
     // One at a time per location; a sync that is not forced adds nothing to the one that is under way.
     if (running !== undefined && !force) return running;
@@ -196,9 +254,16 @@ export class GatewayProvisioner {
     return run;
   }
 
-  async #syncOnce(location: ConnectedLocation, trigger: GatewayTrigger, force: boolean) {
+  async #syncOnce(
+    location: ConnectedLocation,
+    trigger: GatewayTrigger,
+    force: boolean,
+  ): Promise<GatewayResult> {
     const identity = this.#deps.accountIdentity();
-    if (identity === undefined) return;
+    if (identity === undefined) {
+      if (trigger === "connect") await this.#clearStaleWhileSignedOut(location);
+      return "signed_out";
+    }
     this.#states.set(location.id, "syncing");
     this.#changed();
     const result = await this.#provision(location, identity.sub, force).catch((error) => {
@@ -218,23 +283,51 @@ export class GatewayProvisioner {
     this.#changed();
     this.#deps.track?.("gateway_credential_synced", { location: location.kind, trigger, result });
     if (result === "unauthorized") this.#deps.onUnauthorized?.();
+    return result;
   }
 
   async #provision(
     location: ConnectedLocation,
     sub: string,
     force: boolean,
-  ): Promise<GatewayResult> {
+  ): Promise<Exclude<GatewayResult, "signed_out">> {
     const baseUrl = trimSlash(this.#deps.baseUrl());
     const ms = this.#deps.timeoutMs ?? 10_000;
-    if (!force) {
+    const label = labelOf(location, this.#deps.localId);
+    const legacyKey = `${baseUrl}\0${sub}`;
+    const checkLegacyLocal = location.kind === "local" && label !== LEGACY_LOCAL_LABEL;
+    if (!force || checkLegacyLocal) {
       try {
         const status = await within(location.client.gatewayStatus(), ms);
-        if (status.configured && status.baseUrl === baseUrl && status.userId === sub)
-          return "already_synced";
+        if (status.configured && status.baseUrl === baseUrl && status.userId === sub) {
+          // Only migrate local daemons still holding the legacy bare `cycle@local` label; remote daemons may be
+          // shared across desktops with different location ids and must not be re-minted on reconnect.
+          const isLegacyLocal = checkLegacyLocal && status.label === LEGACY_LOCAL_LABEL;
+          if (isLegacyLocal) this.#pendingLegacyCleanup.add(legacyKey);
+          if (!force && !isLegacyLocal) {
+            if (
+              checkLegacyLocal &&
+              this.#pendingLegacyCleanup.has(legacyKey) &&
+              this.#deps.isOnline()
+            ) {
+              const access = await within(this.#deps.accessToken(), ms).catch(() => undefined);
+              if (access !== undefined) {
+                const cleaned = await this.#revokeLegacyLabel(
+                  baseUrl,
+                  access,
+                  LEGACY_LOCAL_LABEL,
+                  ms,
+                );
+                if (cleaned) this.#pendingLegacyCleanup.delete(legacyKey);
+              }
+            }
+            return "already_synced";
+          }
+        }
       } catch (error) {
         if (isUnsupported(error)) return "unsupported";
-        throw error;
+        if (!force) throw error;
+        this.#log(`probing legacy gateway label failed (${kindOf(error)}); continuing forced sync`);
       }
     }
     if (!this.#deps.isOnline()) return "offline";
@@ -246,7 +339,7 @@ export class GatewayProvisioner {
       if (error instanceof Unreachable || error instanceof Timeout) return "offline";
       return "failed";
     }
-    const minted = await this.#mint(baseUrl, access, labelOf(location), ms);
+    const minted = await this.#mint(baseUrl, access, label, ms);
     if (minted.kind !== "minted") return minted.kind;
     const identity = this.#deps.accountIdentity();
     try {
@@ -258,7 +351,7 @@ export class GatewayProvisioner {
           token: minted.token,
           userId: sub,
           ...(identity.email !== undefined ? { email: identity.email } : {}),
-          label: labelOf(location),
+          label,
         }),
         ms,
       );
@@ -268,6 +361,10 @@ export class GatewayProvisioner {
       throw error;
     }
     this.#minted.set(location.id, { tokenId: minted.id, kind: location.kind });
+    if (checkLegacyLocal && this.#pendingLegacyCleanup.has(legacyKey)) {
+      const cleaned = await this.#revokeLegacyLabel(baseUrl, access, LEGACY_LOCAL_LABEL, ms);
+      if (cleaned) this.#pendingLegacyCleanup.delete(legacyKey);
+    }
     return "ok";
   }
 
@@ -293,6 +390,30 @@ export class GatewayProvisioner {
     }
   }
 
+  async #clearStaleWhileSignedOut(location: ConnectedLocation): Promise<void> {
+    let configured = false;
+    try {
+      const status = await within(location.client.gatewayStatus(), this.#clearMs());
+      configured = status.configured;
+    } catch (error) {
+      if (!isUnsupported(error)) {
+        this.#log(`reading a daemon's credential while signed out failed (${kindOf(error)})`);
+      }
+      return;
+    }
+    if (!configured) return;
+    // Re-check before clearing in case the person signed in while `gatewayStatus()` was in flight.
+    if (this.#deps.accountIdentity() !== undefined) return;
+    const daemonCleared = await this.#clearDaemon(location);
+    this.#states.delete(location.id);
+    this.#deps.track?.("gateway_credential_cleared", {
+      location: location.kind,
+      reason: "sign_out",
+      daemon_cleared: daemonCleared,
+      server_revoked: false,
+    });
+  }
+
   async #clearDaemon(location: ConnectedLocation): Promise<boolean> {
     try {
       await within(location.client.gatewayClear(), this.#clearMs());
@@ -301,6 +422,37 @@ export class GatewayProvisioner {
       this.#log(
         `clearing a daemon's credential failed (${isUnsupported(error) ? "unsupported" : kindOf(error)})`,
       );
+      return false;
+    }
+  }
+
+  async #revokeLegacyLabel(
+    baseUrl: string,
+    access: string,
+    legacyLabel: string,
+    ms: number,
+  ): Promise<boolean> {
+    try {
+      const response = await this.#fetch(`${baseUrl}/v1/tokens`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${access}` },
+        signal: AbortSignal.timeout(ms),
+      });
+      if (!response.ok) return false;
+      const body = (await response.json()) as {
+        tokens?: { id?: unknown; label?: unknown; revokedAt?: unknown }[];
+      };
+      if (!Array.isArray(body.tokens)) return false;
+      const legacyIds = body.tokens
+        .filter(
+          (t): t is { id: number; label: string; revokedAt: null } =>
+            typeof t.id === "number" && t.label === legacyLabel && t.revokedAt === null,
+        )
+        .map((t) => t.id);
+      const results = await Promise.all(legacyIds.map((id) => this.#revoke(access, id)));
+      return results.every(Boolean);
+    } catch (error) {
+      this.#log(`cleaning up legacy gateway token failed (${kindOf(error)})`);
       return false;
     }
   }

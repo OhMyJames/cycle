@@ -162,16 +162,12 @@ export function Notices({
                   <span data-slot="loop-notice-detail">{notice.text}</span>
                 ) : null}
               </span>
-              {notice.at !== undefined ? (
-                <span data-slot="loop-notice-age">
-                  <ColumnAge since={notice.at} />
-                </span>
-              ) : null}
               {openable ? (
                 <span data-slot="loop-notice-go">
                   {t(joinsSession(notice) ? "loop.console.join" : "loop.console.view")}
                 </span>
               ) : null}
+              {notice.at !== undefined ? <ColumnAge since={notice.at} /> : null}
               {openable ? <ChevronRightIcon size={14} /> : null}
             </Body>
             {notice.kind === "intent_stuck" &&
@@ -243,8 +239,8 @@ export function Notices({
 const BOARD_ALERT_LIMIT = 3;
 
 /**
- * Compact strip at the top of a Project's board when this Project has urgent Notices, so a single-project user who
- * lands straight on Kanban sees Blocked / Permission / Review / Stuck items immediately without leaving the board.
+ * Single-line alert strip at the top of Kanban when this Project has urgent `Needs you` Notices (excluding routine
+ * `operator` suggestions, which live in Console). Non-ticket project notes render as plain text rather than fake buttons.
  */
 export function BoardAlerts({
   projectKey,
@@ -272,13 +268,16 @@ export function BoardAlerts({
     setFeedback((prev) => (prev?.projectKey === projectKey ? prev : undefined));
   }, [projectKey]);
 
+  const urgent = notices.filter((n) => n.kind !== "operator");
   const activeFeedback = feedback?.projectKey === projectKey ? feedback : undefined;
-  if (notices.length === 0 && activeFeedback === undefined) return null;
+  if (urgent.length === 0 && activeFeedback === undefined) return null;
 
-  const sorted = [...notices].sort((a, b) => noticeUrgency(a) - noticeUrgency(b));
+  const sorted = [...urgent].sort((a, b) => noticeUrgency(a) - noticeUrgency(b));
   const shown = sorted.slice(0, BOARD_ALERT_LIMIT);
   const rest = sorted.length - shown.length;
   const urgentTone = sorted.some((n) => isDestructiveNotice(n.kind)) ? "error" : "warning";
+  let consoleLabel = t("loop.notices.openConsole");
+  if (rest > 0) consoleLabel = t("loop.notices.more", { count: rest });
 
   const retry = async (identifier: string) => {
     if (!onRetryIntents) return;
@@ -317,7 +316,6 @@ export function BoardAlerts({
                       : {})}
                     data-slot="loop-board-alert-chip"
                     data-notice={notice.kind}
-                    // Without a ticket number the kind alone says little: the text is the message.
                     title={identifier === null && notice.text !== "" ? notice.text : undefined}
                   >
                     {identifier !== null ? (
@@ -345,12 +343,12 @@ export function BoardAlerts({
                 </span>
               );
             })}
-            {rest > 0 && onOpenConsole !== undefined ? (
-              <Button data-variant="ghost" data-kind="loop-alerts-more" onClick={onOpenConsole}>
-                {t("loop.notices.more", { count: rest })}
-              </Button>
-            ) : null}
           </div>
+          {onOpenConsole !== undefined ? (
+            <Button data-variant="ghost" data-kind="loop-alerts-more" onClick={onOpenConsole}>
+              {consoleLabel}
+            </Button>
+          ) : null}
         </div>
       ) : null}
       {activeFeedback !== undefined ? (

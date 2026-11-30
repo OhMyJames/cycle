@@ -63,7 +63,8 @@ const notice = (
   n: number,
   session: LoopNotice["session"] = null,
   text = "",
-): LoopNotice => ({ id: `CYC:${kind}:${n}`, kind, identifier: `CYC-${n}`, text, session });
+  at = "2026-11-26T00:00:00.000Z",
+): LoopNotice => ({ id: `CYC:${kind}:${n}`, kind, identifier: `CYC-${n}`, text, session, at });
 const waiting = (n: number, priority: string, reason: string) =>
   ticket(n, "Backlog", { priority, pending: { reason } });
 const detailOf = (base: LoopTicket): { kind: "ok"; ticket: LoopTicketDetail } => {
@@ -1097,4 +1098,79 @@ test("Dismiss run distinguishes server not_blocked, busy, unsupported server, un
       "Update Cycle to dismiss blocked runs.",
     ),
   );
+});
+
+test("Notice rows show relative time with full datetime tooltip and hide unparseable times (CYC-587)", async () => {
+  const fiveMinutesAgo = new Date(Date.now() - 5 * 60_000 - 10_000).toISOString();
+  const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60_000 - 10_000).toISOString();
+  await mountConsole({
+    loopNotices: {
+      CYC: {
+        kind: "ok",
+        notices: [
+          notice("operator", 587, null, "Check stagnant run", fiveMinutesAgo),
+          {
+            id: "CYC:operator:project",
+            kind: "operator",
+            identifier: null,
+            text: "Todo is nearly empty",
+            session: null,
+            at: threeHoursAgo,
+          },
+          notice("stuck", 588, null, "No heartbeat", "not-a-date"),
+        ],
+      },
+    },
+  });
+  const operator = await screen.findByRole("region", { name: "Operator suggestions" });
+  const openableRow = operator.querySelector<HTMLElement>(
+    '[data-slot="loop-notice"][data-id="CYC-587"]',
+  );
+  expect(openableRow).not.toBeNull();
+  const openableAge = openableRow?.querySelector<HTMLTimeElement>(
+    'time[data-slot="loop-column-age"]',
+  );
+  expect(openableAge?.textContent).toBe("5m");
+  expect(openableAge?.dateTime).toBe(fiveMinutesAgo);
+  expect(openableAge?.title.trim().length).toBeGreaterThan(0);
+  // Placed after the action text ("View") and before the chevron icon.
+  const openableChildren = Array.from(
+    openableRow?.querySelector('[data-slot="loop-notice-open"]')?.children ?? [],
+  );
+  const goIndex = openableChildren.findIndex(
+    (el) => el.getAttribute("data-slot") === "loop-notice-go",
+  );
+  const ageIndex = openableChildren.findIndex(
+    (el) => el.getAttribute("data-slot") === "loop-column-age",
+  );
+  const chevronIndex = openableChildren.findIndex((el) => el.tagName.toLowerCase() === "svg");
+  expect(goIndex).toBeGreaterThan(-1);
+  expect(ageIndex).toBe(goIndex + 1);
+  expect(chevronIndex).toBe(ageIndex + 1);
+
+  // Project-level notice (not openable): age follows body directly without action text or chevron.
+  const projectRow = Array.from(
+    operator.querySelectorAll<HTMLElement>('[data-slot="loop-notice"]'),
+  ).find((el) => !el.hasAttribute("data-id"));
+  expect(projectRow).not.toBeUndefined();
+  const projectAge = projectRow?.querySelector<HTMLTimeElement>(
+    'time[data-slot="loop-column-age"]',
+  );
+  expect(projectAge?.textContent).toBe("3h");
+  expect(projectAge?.dateTime).toBe(threeHoursAgo);
+  expect(projectAge?.title.trim().length).toBeGreaterThan(0);
+  const projectChildren = Array.from(
+    projectRow?.querySelector('[data-slot="loop-notice-open"]')?.children ?? [],
+  );
+  expect(projectChildren.map((el) => el.getAttribute("data-slot"))).toEqual([
+    "loop-notice-icon",
+    "loop-notice-body",
+    "loop-column-age",
+  ]);
+
+  // Unparseable timestamp renders no time element.
+  const needs = await screen.findByRole("region", { name: "Needs you" });
+  const badRow = needs.querySelector<HTMLElement>('[data-slot="loop-notice"][data-id="CYC-588"]');
+  expect(badRow).not.toBeNull();
+  expect(badRow?.querySelector('time[data-slot="loop-column-age"]')).toBeNull();
 });

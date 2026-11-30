@@ -138,6 +138,8 @@ export const EVENTS = {
   }),
   /** The person opened or folded a Kanban column or Backlog group by hand (not a filter opening one): are the folded defaults right? */
   loop_board_expanded: o({ target: z.enum(["column", "group"]), expanded: z.boolean() }),
+  /** The person switched the Kanban between its active execution board, full-width Backlog list, and Epics progress view. */
+  loop_board_view_changed: o({ view: z.enum(["board", "backlog", "epics"]) }),
   /** A system notification was shown for a Notice (Blocked, escalated review, stuck run or stuck write; never a permission). */
   loop_notice_notified: o({
     kind: z.enum(["blocked", "review", "stuck", "intent_stuck", "supervisor"]),
@@ -233,7 +235,7 @@ export const EVENTS = {
   /** The person opened a Loop Project's Kanban or Timeline view (CYC-533): which view and from where; never which project. */
   loop_project_view_opened: o({
     view: z.enum(["console", "kanban", "timeline"]),
-    from: z.enum(["sidebar", "overview", "timeline", "notification"]),
+    from: z.enum(["sidebar", "overview", "timeline", "notification", "board"]),
   }),
   /** The Console page read a Loop Project's board and Notices (CYC-556): only counts, never which project, ticket or text. */
   loop_console_shown: o({
@@ -308,10 +310,10 @@ export const EVENTS = {
   signed_out: o({ revoked: z.boolean() }),
   /** Someone signed in where an account had been before: whether it was someone else. */
   account_switched: o({ switched: z.boolean() }),
-  /** A cloud gateway credential was brought to a daemon (CYC-579). Never the token, URL, email, name or label. */
+  /** A cloud gateway credential was brought to a daemon (CYC-579 / CYC-586). Never the token, URL, email, name or label. */
   gateway_credential_synced: o({
     location,
-    trigger: z.enum(["connect", "sign_in", "manual"]),
+    trigger: z.enum(["connect", "sign_in", "manual", "auto_heal"]),
     result: z.enum(["ok", "already_synced", "offline", "unauthorized", "unsupported", "failed"]),
   }),
   /** A daemon's gateway credential was removed when the login ended, and whether the server revoked its token. */
@@ -358,25 +360,31 @@ export const EVENTS = {
     state: z.enum(["connected", "reconnecting", "closed"]),
   }),
 
-  /** The team models of a location were read from the company gateway (CYC-302). Fixed words; never a model id, URL or error text. */
+  /** The team models of a location were read from the company gateway (CYC-302 / CYC-586). Fixed words; never a model id, URL or error text. */
   team_models_synced: o({
     result: z.enum(["ok", "error"]),
     reason: z.enum([
       "none",
       "unauthorized",
+      "account_disabled",
       "unreachable",
+      "rate_limited",
+      "budget_exceeded",
+      "not_configured",
       "gateway_error",
       "empty_catalog",
+      "renewal_throttled",
       "other",
     ]),
-    trigger: z.enum(["auto", "reconnect", "refresh"]),
+    trigger: z.enum(["reconnect", "refresh"]),
     location,
     model_count: count,
   }),
-  /** A location's team key was removed (CYC-302). `revoke_result`: whether the key was revoked at the gateway. */
-  team_models_cleared: o({
-    trigger: z.enum(["sign_out", "account_switched", "mismatch"]),
-    revoke_result: z.enum(["ok", "failed", "skipped"]),
+  /** A daemon reported a gateway auth failure and the desktop ran its self-heal handler (CYC-586). Never a token, URL or error text. */
+  team_models_healed: o({
+    result: z.enum(["ok", "throttled", "account_disabled", "failed"]),
+    trigger: z.enum(["refresh", "inference"]),
+    location,
   }),
 
   // ---- sessions ----
@@ -696,6 +704,7 @@ export const UI_EVENTS = [
   "file_previewed",
   "loop_notice_opened",
   "loop_board_expanded",
+  "loop_board_view_changed",
   "loop_tickets_acted",
   "loop_session_joined",
   "loop_run_viewed",

@@ -296,6 +296,14 @@ describe("the dictionary", () => {
   });
 
   test("the run workflow, cancel, intent retry and extended notice events take words and numbers only", () => {
+    expect(isUiEvent("loop_board_view_changed")).toBe(true);
+    expect(EVENTS.loop_board_view_changed.safeParse({ view: "board" }).success).toBe(true);
+    expect(EVENTS.loop_board_view_changed.safeParse({ view: "backlog" }).success).toBe(true);
+    expect(EVENTS.loop_board_view_changed.safeParse({ view: "epics" }).success).toBe(true);
+    expect(EVENTS.loop_board_view_changed.safeParse({ view: "secret" }).success).toBe(false);
+    expect(
+      EVENTS.loop_board_view_changed.safeParse({ view: "backlog", query: "CYC-1" }).success,
+    ).toBe(false);
     expect(isUiEvent("loop_run_viewed")).toBe(true);
     expect(isUiEvent("loop_run_cancelled")).toBe(false);
     expect(isUiEvent("loop_intents_retried")).toBe(false);
@@ -426,6 +434,9 @@ describe("the dictionary", () => {
       EVENTS.loop_project_view_opened.safeParse({ view: "timeline", from: "overview" }).success,
     ).toBe(true);
     expect(
+      EVENTS.loop_project_view_opened.safeParse({ view: "console", from: "board" }).success,
+    ).toBe(true);
+    expect(
       EVENTS.loop_project_view_opened.safeParse({
         view: "kanban",
         from: "sidebar",
@@ -529,5 +540,145 @@ describe("continue hint reasons", () => {
       }
       expect(EVENTS[name].safeParse({ reason: "some free text" }).success).toBe(false);
     }
+  });
+});
+
+describe("CYC-586 team models and gateway self-heal events", () => {
+  const TEAM_SYNC_REASONS = [
+    "none",
+    "unauthorized",
+    "account_disabled",
+    "unreachable",
+    "rate_limited",
+    "budget_exceeded",
+    "not_configured",
+    "gateway_error",
+    "empty_catalog",
+    "renewal_throttled",
+    "other",
+  ] as const;
+
+  test("team_models_synced accepts all fixed reasons and rejects sensitive content", () => {
+    expect(isUiEvent("team_models_synced")).toBe(false);
+    for (const reason of TEAM_SYNC_REASONS) {
+      expect(
+        EVENTS.team_models_synced.safeParse({
+          result: reason === "none" ? "ok" : "error",
+          reason,
+          trigger: "refresh",
+          location: "local",
+          model_count: reason === "none" ? 4 : 0,
+        }).success,
+      ).toBe(true);
+    }
+    expect(
+      EVENTS.team_models_synced.safeParse({
+        result: "ok",
+        reason: "none",
+        trigger: "auto",
+        location: "local",
+        model_count: 1,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      EVENTS.team_models_synced.safeParse({
+        result: "error",
+        reason: "HTTP 502 bad gateway",
+        trigger: "refresh",
+        location: "local",
+        model_count: 0,
+      }).success,
+    ).toBe(false);
+
+    for (const extra of [
+      { token: "cyc_gw_secret" },
+      { url: "https://gateway.internal/v1" },
+      { model: "team/openai/gpt-5" },
+      { error: "401 token revoked" },
+    ]) {
+      expect(
+        EVENTS.team_models_synced.safeParse({
+          result: "error",
+          reason: "unauthorized",
+          trigger: "reconnect",
+          location: "remote",
+          model_count: 0,
+          ...extra,
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  test("team_models_healed emits behavior-only properties and rejects sensitive content", () => {
+    expect(isUiEvent("team_models_healed")).toBe(false);
+    const { analytics, sent } = make();
+    for (const result of ["ok", "throttled", "account_disabled", "failed"] as const) {
+      for (const trigger of ["refresh", "inference"] as const) {
+        analytics.track("team_models_healed", { result, trigger, location: "local" });
+      }
+    }
+    expect(sent).toHaveLength(8);
+    expect(sent[0]?.event).toBe("team_models_healed");
+    expect(sent[0]?.properties).toMatchObject({
+      result: "ok",
+      trigger: "refresh",
+      location: "local",
+    });
+
+    expect(
+      analytics.trackUnchecked("team_models_healed", {
+        result: "ok",
+        trigger: "inference",
+        location: "remote",
+        token: "cyc_gw_secret",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("team_models_healed", {
+        result: "ok",
+        trigger: "inference",
+        location: "remote",
+        error: "401 unauthorized",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(8);
+  });
+
+  test("gateway_credential_synced accepts auto_heal trigger and rejects sensitive fields", () => {
+    expect(isUiEvent("gateway_credential_synced")).toBe(false);
+    const { analytics, sent } = make();
+    analytics.track("gateway_credential_synced", {
+      location: "remote",
+      trigger: "auto_heal",
+      result: "ok",
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.properties).toMatchObject({
+      location: "remote",
+      trigger: "auto_heal",
+      result: "ok",
+    });
+    expect(
+      analytics.trackUnchecked("gateway_credential_synced", {
+        location: "local",
+        trigger: "auto_heal",
+        result: "ok",
+        baseUrl: "https://gateway.internal",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(1);
+  });
+
+  test("retired team_models_cleared event is no longer in the dictionary", () => {
+    const { analytics, sent } = make();
+    expect("team_models_cleared" in EVENTS).toBe(false);
+    expect(
+      analytics.trackUnchecked("team_models_cleared", {
+        trigger: "sign_out",
+        revoke_result: "ok",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(0);
   });
 });

@@ -25,6 +25,7 @@ import type { AgentDefinition } from "../agents.ts";
 import type { Clients } from "../clients.ts";
 import type { ConnectorService } from "../connectors/service.ts";
 import type { AgentDefaults } from "../defaults-file.ts";
+import type { GatewayCredentialStore } from "../gateway.ts";
 import type { SessionEntry, SessionIndex } from "../index-file.ts";
 import type { LogStore, NewRecord } from "../log/types.ts";
 import type { Logger } from "../logger.ts";
@@ -56,6 +57,8 @@ export type Core = {
   readonly trust: FolderTrust;
   /** The owner's model providers, and the gateway that serves them to Codex. */
   readonly providers: ModelProviders;
+  /** The cloud gateway credential store (`gateway.json`), shared with `TeamProvider`. */
+  readonly gateway: GatewayCredentialStore;
   readonly connectors: ConnectorService;
   readonly plugins: PluginService;
   readonly terminals: Terminals;

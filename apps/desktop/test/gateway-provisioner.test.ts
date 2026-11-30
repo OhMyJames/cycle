@@ -14,7 +14,11 @@ import { ACCESS_TOKEN_AUDIENCE } from "../../../cloud/gateway/src/oidc-broker.ts
 import { createGatewayHandler } from "../../../cloud/gateway/src/server.ts";
 import { SqliteGatewayStore } from "../../../cloud/gateway/src/store/sqlite.ts";
 import { fakeAgent } from "../../daemon/test/fake-agent.ts";
-import { GatewayProvisioner, labelOf } from "../src/main/gateway-provisioner.ts";
+import {
+  GatewayProvisioner,
+  labelOf,
+  readOrCreateLocalId,
+} from "../src/main/gateway-provisioner.ts";
 import type { ConnectedLocation } from "../src/main/runtime.ts";
 
 let dir: string;
@@ -159,8 +163,14 @@ const setup = async () => {
 const syncedEvents = (tracked: [string, unknown][]) =>
   tracked.filter(([name]) => name === "gateway_credential_synced").map(([, props]) => props);
 
-test("labels are stable and unique per environment", () => {
+test("labels are stable and unique per environment and per local install", () => {
   expect(labelOf({ id: "local", kind: "local", name: "x" })).toBe("cycle@local");
+  const localA = labelOf({ id: "local", kind: "local", name: "x" }, "install-mac-a");
+  const localB = labelOf({ id: "local", kind: "local", name: "x" }, "install-mac-b");
+  expect(localA).toMatch(/^cycle@local#[0-9a-f]{8}$/);
+  expect(localB).toMatch(/^cycle@local#[0-9a-f]{8}$/);
+  expect(localA).toBe(labelOf({ id: "local", kind: "local", name: "x" }, "install-mac-a"));
+  expect(localA).not.toBe(localB);
   expect(labelOf({ id: "ssh-box-7f3a9c", kind: "remote", name: "Dev Box!" })).toBe(
     "cycle@dev-box#7f3a9c",
   );
@@ -170,6 +180,63 @@ test("labels are stable and unique per environment", () => {
   expect(labelOf({ id: "id-1-aaaaaa", kind: "remote", name: "same" })).not.toBe(
     labelOf({ id: "id-2-bbbbbb", kind: "remote", name: "same" }),
   );
+});
+
+test("two local installs for the same user do not revoke each other's tokens", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const macA = await daemon("mac-a");
+  const macB = await daemon("mac-b");
+  const locA: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: macA.client,
+  };
+  const locB: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: macB.client,
+  };
+  const makeProvisioner = (localId: string, loc: ConnectedLocation) =>
+    new GatewayProvisioner({
+      baseUrl: () => gw.baseUrl,
+      accessToken: async () => gw.access(ada.id),
+      accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+      isOnline: () => true,
+      locations: () => [loc],
+      localId,
+      timeoutMs: 3_000,
+    });
+  const provA = makeProvisioner("install-mac-a", locA);
+  const provB = makeProvisioner("install-mac-b", locB);
+
+  await provA.connected(locA);
+  await provB.connected(locB);
+  // Forced mint on Mac B must not revoke Mac A's token.
+  await provB.syncLocation("local", "auto_heal", { force: true });
+
+  const tokenA = (JSON.parse(readFileSync(macA.file, "utf8")) as { token: string }).token;
+  const tokenB = (JSON.parse(readFileSync(macB.file, "utf8")) as { token: string }).token;
+  expect(tokenA).not.toBe(tokenB);
+  const me = (token: string) =>
+    fetch(`${gw.baseUrl}/v1/me`, { headers: { authorization: `Bearer ${token}` } });
+  expect((await me(tokenA)).status).toBe(200);
+  expect((await me(tokenB)).status).toBe(200);
+  expect(
+    gw.store
+      .listGatewayTokens({ userId: ada.id, includeRevoked: false })
+      .map((t) => t.label)
+      .sort(),
+  ).toEqual([labelOf(locA, "install-mac-a"), labelOf(locB, "install-mac-b")].sort());
+});
+
+test("syncLocation returns signed_out when nobody is signed in", async () => {
+  const t = await setup();
+  t.state.identity = undefined;
+  expect(await t.provisioner.syncLocation("local", "manual", { force: true })).toBe("signed_out");
+  expect(t.state.unauthorized).toBe(0);
 });
 
 test("a connected location is given its own token; connecting again mints nothing", async () => {
@@ -396,4 +463,306 @@ test("a slow daemon does not hold the sign-out back", async () => {
     "gateway_credential_cleared",
     { location: "remote", reason: "sign_out", daemon_cleared: false, server_revoked: false },
   ]);
+});
+
+test("syncLocation forces a fresh token for one location with auto_heal trigger", async () => {
+  const t = await setup();
+  await t.provisioner.syncAll("connect", { force: false });
+  const localBefore = (JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token;
+  const remoteBefore = (JSON.parse(readFileSync(t.remote.file, "utf8")) as { token: string }).token;
+
+  const already = await t.provisioner.syncLocation("local", "manual", { force: false });
+  expect(already).toBe("already_synced");
+  expect((JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token).toBe(
+    localBefore,
+  );
+
+  const healed = await t.provisioner.syncLocation("local", "auto_heal", { force: true });
+  expect(healed).toBe("ok");
+  const localAfter = (JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token;
+  const remoteAfter = (JSON.parse(readFileSync(t.remote.file, "utf8")) as { token: string }).token;
+  expect(localAfter).not.toBe(localBefore);
+  expect(remoteAfter).toBe(remoteBefore);
+  expect(syncedEvents(t.tracked).at(-1)).toEqual({
+    location: "local",
+    trigger: "auto_heal",
+    result: "ok",
+  });
+
+  const missing = await t.provisioner.syncLocation("no-such-location", "manual", { force: true });
+  expect(missing).toBe("failed");
+
+  t.gw.store.setUserStatus(t.ada.id, "disabled");
+  const disabled = await t.provisioner.syncLocation("local", "auto_heal", { force: true });
+  expect(disabled).toBe("unauthorized");
+  expect(t.state.unauthorized).toBe(1);
+});
+
+test("migrating from legacy bare cycle@local mints per-install label and revokes old cycle@local token", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const local = await daemon("legacy-local");
+  const loc: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: local.client,
+  };
+
+  // Older version provisioned the bare `cycle@local` label.
+  const oldProvisioner = new GatewayProvisioner({
+    baseUrl: () => gw.baseUrl,
+    accessToken: async () => gw.access(ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    timeoutMs: 3_000,
+  });
+  expect(await oldProvisioner.connected(loc)).toBe("ok");
+  const legacyToken = (JSON.parse(readFileSync(local.file, "utf8")) as { token: string }).token;
+  expect((await local.client.gatewayStatus()).label).toBe("cycle@local");
+
+  // Upgraded app connects with a per-install localId: migrates and revokes legacy `cycle@local`.
+  const upgraded = new GatewayProvisioner({
+    baseUrl: () => gw.baseUrl,
+    accessToken: async () => gw.access(ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    localId: "install-mac-upgraded",
+    timeoutMs: 3_000,
+  });
+  expect(await upgraded.connected(loc)).toBe("ok");
+
+  const nextStatus = await local.client.gatewayStatus();
+  expect(nextStatus.label).toBe(labelOf(loc, "install-mac-upgraded"));
+  const nextToken = (JSON.parse(readFileSync(local.file, "utf8")) as { token: string }).token;
+  expect(nextToken).not.toBe(legacyToken);
+
+  // Old bare `cycle@local` token must be revoked on cloud/gateway; new token works.
+  const me = (token: string) =>
+    fetch(`${gw.baseUrl}/v1/me`, { headers: { authorization: `Bearer ${token}` } });
+  expect((await me(legacyToken)).status).toBe(401);
+  expect((await me(nextToken)).status).toBe(200);
+  expect(
+    gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: false }).map((t) => t.label),
+  ).toEqual([labelOf(loc, "install-mac-upgraded")]);
+
+  // Connecting again after migration mints nothing.
+  const before = gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length;
+  expect(await upgraded.connected(loc)).toBe("already_synced");
+  expect(gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length).toBe(before);
+});
+
+test("forced first sync on a legacy bare cycle@local daemon revokes the old token, and transient cleanup failures retry", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const local = await daemon("legacy-local-forced");
+  const loc: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: local.client,
+  };
+
+  // Older version provisioned bare `cycle@local`.
+  const oldProvisioner = new GatewayProvisioner({
+    baseUrl: () => gw.baseUrl,
+    accessToken: async () => gw.access(ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    timeoutMs: 3_000,
+  });
+  expect(await oldProvisioner.connected(loc)).toBe("ok");
+  const legacyToken = (JSON.parse(readFileSync(local.file, "utf8")) as { token: string }).token;
+  expect((await local.client.gatewayStatus()).label).toBe("cycle@local");
+
+  // Upgraded app performs a forced first sync (e.g. sign_in / Reconnect / auto_heal), with GET /v1/tokens failing once.
+  let failListOnce = true;
+  const flakyFetch: typeof fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (failListOnce && url.endsWith("/v1/tokens") && (init?.method ?? "GET") === "GET") {
+        failListOnce = false;
+        return new Response("upstream unavailable", { status: 503 });
+      }
+      return fetch(input, init);
+    },
+    { preconnect: fetch.preconnect },
+  );
+  const upgraded = new GatewayProvisioner({
+    baseUrl: () => gw.baseUrl,
+    accessToken: async () => gw.access(ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    localId: "install-mac-forced",
+    fetch: flakyFetch,
+    timeoutMs: 3_000,
+  });
+
+  // Forced sync migrates the daemon label even though force=true, while GET /v1/tokens transiently fails.
+  expect(await upgraded.syncLocation("local", "sign_in", { force: true })).toBe("ok");
+  expect((await local.client.gatewayStatus()).label).toBe(labelOf(loc, "install-mac-forced"));
+
+  const me = (token: string) =>
+    fetch(`${gw.baseUrl}/v1/me`, { headers: { authorization: `Bearer ${token}` } });
+  // Legacy token is still alive because GET /v1/tokens failed on the first attempt.
+  expect((await me(legacyToken)).status).toBe(200);
+
+  // Next connect retries the pending legacy cleanup without minting another token and revokes bare `cycle@local`.
+  const mintedCount = gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length;
+  expect(await upgraded.connected(loc)).toBe("already_synced");
+  expect(gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length).toBe(
+    mintedCount,
+  );
+  expect((await me(legacyToken)).status).toBe(401);
+  expect(
+    gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: false }).map((t) => t.label),
+  ).toEqual([labelOf(loc, "install-mac-forced")]);
+});
+
+test("two desktops sharing one remote daemon do not re-mint on reconnect", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const remote = await daemon("shared-remote");
+  const locDesktopA: ConnectedLocation = {
+    id: "ssh-desktop-a-111111",
+    kind: "remote",
+    name: "Shared Box",
+    client: remote.client,
+  };
+  const locDesktopB: ConnectedLocation = {
+    id: "ssh-desktop-b-222222",
+    kind: "remote",
+    name: "Shared Box",
+    client: remote.client,
+  };
+  const makeProvisioner = (loc: ConnectedLocation) =>
+    new GatewayProvisioner({
+      baseUrl: () => gw.baseUrl,
+      accessToken: async () => gw.access(ada.id),
+      accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+      isOnline: () => true,
+      locations: () => [loc],
+      localId: `install-${loc.id}`,
+      timeoutMs: 3_000,
+    });
+  const provA = makeProvisioner(locDesktopA);
+  const provB = makeProvisioner(locDesktopB);
+
+  expect(await provA.connected(locDesktopA)).toBe("ok");
+  const tokenAfterA = (JSON.parse(readFileSync(remote.file, "utf8")) as { token: string }).token;
+  const totalAfterA = gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length;
+
+  // Desktop B has a different remote location id/label, yet sees same userId + baseUrl -> already_synced!
+  expect(await provB.connected(locDesktopB)).toBe("already_synced");
+  expect(await provA.connected(locDesktopA)).toBe("already_synced");
+  expect(gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length).toBe(
+    totalAfterA,
+  );
+  expect((JSON.parse(readFileSync(remote.file, "utf8")) as { token: string }).token).toBe(
+    tokenAfterA,
+  );
+});
+
+test("readOrCreateLocalId creates, reads, handles concurrent race, and falls back deterministically when unwritable", async () => {
+  const installDir = join(dir, "install-a");
+  await Bun.write(join(installDir, ".keep"), "");
+  const created = await readOrCreateLocalId(installDir);
+  expect(created).toMatch(/^[a-f0-9]{16}$/);
+  expect(statSync(join(installDir, "install-id")).mode & 0o777).toBe(0o600);
+  // Subsequent read returns the exact same id.
+  expect(await readOrCreateLocalId(installDir)).toBe(created);
+
+  // Concurrent creation race: every caller observes the winning id.
+  const raceDir = join(dir, "install-race");
+  await Bun.write(join(raceDir, ".keep"), "");
+  const raced = await Promise.all([
+    readOrCreateLocalId(raceDir),
+    readOrCreateLocalId(raceDir),
+    readOrCreateLocalId(raceDir),
+    readOrCreateLocalId(raceDir),
+  ]);
+  expect(new Set(raced).size).toBe(1);
+  expect(raced[0]).toMatch(/^[a-f0-9]{16}$/);
+
+  // Unwritable userData path (a regular file instead of a directory) falls back deterministically.
+  const notADir = join(dir, "not-a-dir");
+  await Bun.write(notADir, "file");
+  const fallback1 = await readOrCreateLocalId(notADir);
+  const fallback2 = await readOrCreateLocalId(notADir);
+  expect(fallback1).toMatch(/^[a-f0-9]{64}$/);
+  expect(fallback2).toBe(fallback1);
+});
+
+test("a daemon reconnecting while signed out has its stale gateway.json cleared and team status disconnected", async () => {
+  const t = await setup();
+  const [local, remote] = t.locations as [ConnectedLocation, ConnectedLocation];
+  await Promise.all([t.provisioner.connected(local), t.provisioner.connected(remote)]);
+  expect(existsSync(t.local.file)).toBe(true);
+  expect(existsSync(t.remote.file)).toBe(true);
+
+  // Remote daemon is temporarily disconnected during sign-out so clearAll reaches only local.
+  t.locations.splice(1, 1);
+  await t.provisioner.clearAll("sign_out");
+  t.state.identity = undefined;
+  expect(existsSync(t.local.file)).toBe(false);
+  expect(existsSync(t.remote.file)).toBe(true);
+
+  // Remote daemon reconnects while nobody is signed in: its stale gateway.json must be cleared.
+  t.locations.push(remote);
+  expect(await t.provisioner.connected(remote)).toBe("signed_out");
+  expect(existsSync(t.remote.file)).toBe(false);
+  expect(await remote.client.gatewayStatus()).toEqual({ configured: false });
+  expect((await remote.client.teamStatus()).state).toBe("disconnected");
+  expect(t.tracked.at(-1)).toEqual([
+    "gateway_credential_cleared",
+    { location: "remote", reason: "sign_out", daemon_cleared: true, server_revoked: false },
+  ]);
+
+  // Reconnecting again when already cleared is a quiet no-op without emitting another clear event.
+  const eventsBefore = t.tracked.length;
+  expect(await t.provisioner.connected(remote)).toBe("signed_out");
+  expect(t.tracked.length).toBe(eventsBefore);
+});
+
+test("forced local sync continues minting when the legacy-label gatewayStatus probe fails transiently", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const local = await daemon("forced-probe-fail");
+  let statusCalls = 0;
+  const wrappedClient = Object.assign(
+    Object.create(Object.getPrototypeOf(local.client)),
+    local.client,
+    {
+      gatewayStatus: async () => {
+        statusCalls++;
+        throw new Error("transient status rpc error");
+      },
+      gatewaySet: (params: Parameters<typeof local.client.gatewaySet>[0]) =>
+        local.client.gatewaySet(params),
+    },
+  ) as typeof local.client;
+  const loc: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: wrappedClient,
+  };
+  const provisioner = new GatewayProvisioner({
+    baseUrl: () => gw.baseUrl,
+    accessToken: async () => gw.access(ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    localId: "install-mac-flaky",
+    timeoutMs: 3_000,
+  });
+
+  expect(await provisioner.syncLocation("local", "auto_heal", { force: true })).toBe("ok");
+  expect(statusCalls).toBe(1);
+  expect(existsSync(local.file)).toBe(true);
+  expect((await local.client.gatewayStatus()).label).toBe(labelOf(loc, "install-mac-flaky"));
 });

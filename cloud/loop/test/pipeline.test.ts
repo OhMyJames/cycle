@@ -1,14 +1,17 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LOOP_NOTICES_LIST, LoopNoticesListResultSchema } from "@cycle/protocol/loop";
+import { type ApiTracker, LoopApiHandler } from "../src/api.ts";
 import type { Tuning } from "../src/config-file.ts";
 import { CriteriaBook } from "../src/criteria.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { runHomeDir } from "../src/env.ts";
 import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
 import { loadRoles } from "../src/roles.ts";
+import { runCommand } from "../src/runner.ts";
 import { applyPatch, devOf } from "../src/store.ts";
 import {
   type Exec,
@@ -1395,7 +1398,11 @@ test("a PR closed while CI is awaited blocks before CI results are acted on", as
 
 // ---- cleanup after Done and merged (CYC-379) ----
 
+const wtOf = () => join(dir, "wt", "auto", "cyc-1");
+
 const doneRun = async (s: ReturnType<typeof setup>) => {
+  const worktree = wtOf();
+  await mkdir(worktree, { recursive: true });
   await s.store.save({
     key: "CYC-1",
     issueId: 1,
@@ -1403,7 +1410,7 @@ const doneRun = async (s: ReturnType<typeof setup>) => {
     title: "title",
     phase: "done",
     round: 0,
-    worktree: WT,
+    worktree,
     localBranch: "worktree-auto/cyc-1",
     remoteBranch: "auto/cyc-1",
     devSessionId: "dev-1",
@@ -1443,7 +1450,7 @@ test("a Done work item with a merged PR loses its worktree, local branches, and 
   await doneRun(s);
   expect((await s.pipeline.step()).status).toBe("idle");
   expect(removals(s)).toEqual([
-    `git worktree remove ${WT}`,
+    `git worktree remove ${wtOf()}`,
     "git branch -D worktree-auto/cyc-1",
     "git branch -D auto/cyc-1",
   ]);
@@ -1494,7 +1501,7 @@ test("a Canceled work item with a clean worktree loses worktree and local branch
   await doneRun(s);
   await s.pipeline.step();
   expect(removals(s)).toEqual([
-    `git worktree remove ${WT}`,
+    `git worktree remove ${wtOf()}`,
     "git branch -D worktree-auto/cyc-1",
     "git branch -D auto/cyc-1",
   ]);
@@ -1637,7 +1644,7 @@ test("a Blocked run without a worktree leaves Blocked once its work item is Done
 });
 
 test("a Blocked run leaves Blocked and loses its worktree once its work item is Canceled", async () => {
-  for (const worktree of [WT, null]) {
+  for (const worktree of [wtOf(), null]) {
     const s = setup([ready({ columnId: 25 })], { dev: [], qa: [] });
     await blockedRun(s);
     const run = await s.store.load("CYC-1");
@@ -1649,6 +1656,188 @@ test("a Blocked run leaves Blocked and loses its worktree once its work item is 
     expect(after?.blockedReason).toBeNull();
     expect(removals(s).length > 0).toBe(worktree !== null);
   }
+});
+
+const setupMissingWorktreeCleanup = async (
+  columnId: number,
+  prState: string,
+  phase: "blocked" | "done",
+) => {
+  const sub = await mkdtemp(join(dir, "missing-wt-"));
+  const repoRoot = join(sub, "repo");
+  const stateDir = join(sub, "state");
+  const wt = join(repoRoot, ".agents", "worktree", "auto", "cyc-1");
+  await mkdir(repoRoot, { recursive: true });
+  const gitEnv: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  const git = (args: string[]) =>
+    runCommand(["git", ...args], { cwd: repoRoot, env: gitEnv, timeoutMs: 15_000 });
+  expect((await git(["init", "-b", "main"])).code).toBe(0);
+  expect((await git(["config", "user.name", "Test"])).code).toBe(0);
+  expect((await git(["config", "user.email", "test@example.com"])).code).toBe(0);
+  await writeFile(join(repoRoot, "a.txt"), "hello\n");
+  expect((await git(["add", "a.txt"])).code).toBe(0);
+  expect((await git(["commit", "-m", "init"])).code).toBe(0);
+  expect((await git(["worktree", "add", "-b", "worktree-auto/cyc-1", wt])).code).toBe(0);
+  expect((await git(["branch", "auto/cyc-1", "worktree-auto/cyc-1"])).code).toBe(0);
+  // Manually delete the worktree directory on disk while keeping the run record in the store.
+  await rm(wt, { recursive: true, force: true });
+  expect(existsSync(wt)).toBe(false);
+
+  const world: World = {
+    fail: new Set(),
+    calls: [],
+    dirty: false,
+    qaWrites: false,
+    headSha: "abc",
+    ciResponses: [],
+    ciLogs: {},
+    prState,
+    prMerge: [["MERGED", "UNKNOWN"]],
+    mergeTreeOutput: "",
+    ignoredDirs: "",
+  };
+  const fakeExec = makeExec(world);
+  const hybridExec: Exec = (argv, opts) =>
+    argv[0] === "git" ? runCommand(argv, opts) : fakeExec(argv, opts);
+  const now = new Date("2026-11-29T00:00:00Z");
+  const clock = { now: () => now };
+  const store = SqliteStore.open(stateDir, () => clock.now());
+  const tracker = new FakeTracker([ready({ columnId })]);
+  const pipeline = new Pipeline({
+    config: config({ repoRoot, stateDir }),
+    tracker,
+    sessions: new FakeSessions({ dev: [], qa: [] }),
+    exec: hybridExec,
+    store,
+    clock,
+    log: () => {},
+    env: { PATH: gitEnv.PATH, GH_TOKEN: "secret", GIT_CONFIG_NOSYSTEM: "1" },
+    sleep: async () => {},
+  });
+  const baseRun = {
+    key: "CYC-1",
+    issueId: 1,
+    issueNumber: 1,
+    title: "title",
+    phase,
+    round: 0,
+    worktree: wt,
+    localBranch: "worktree-auto/cyc-1",
+    remoteBranch: "auto/cyc-1",
+    devSessionId: "dev-1",
+    qaSessionId: "qa-2",
+    replacedSessions: [],
+    blockedReason: phase === "blocked" ? "stale conflict" : null,
+    resumeFrom: phase === "blocked" ? ("dev" as const) : null,
+    findings: null,
+    cleanedAt: null,
+    cleanupNote: null,
+    kind: "dev" as const,
+    startedAt: "2026-11-25T00:00:00.000Z",
+    updatedAt: "2026-11-25T00:00:00.000Z",
+    dev: {
+      ciRound: 0,
+      ciFailedSha: null,
+      ciWait: null,
+      nodeModulesReleased: false,
+      fullFlowDocs: [],
+      conflictRound: 0,
+      conflict: null,
+      resolvedFiles: [],
+      reviewSessionId: "review-3",
+      prUrl: "https://github.com/o/r/pull/9",
+    },
+  };
+  await store.save(baseRun);
+  const api = new LoopApiHandler({
+    version: "test",
+    startedAt: now,
+    now: () => now,
+    log: () => {},
+    projects: [
+      {
+        projectKey: "CYC",
+        tracker: tracker as unknown as ApiTracker,
+        store,
+        labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+        workers: 1,
+      },
+    ],
+  });
+  const notices = async () =>
+    LoopNoticesListResultSchema.parse(await api.call(LOOP_NOTICES_LIST, { project: "CYC" }))
+      .notices;
+  return { pipeline, store, stateDir, wt, git, notices };
+};
+
+test("a Blocked run whose worktree directory was deleted on disk converges to done and leaves loop/notices/list when Done and PR merged (CYC-589)", async () => {
+  const { pipeline, store, stateDir, git, notices } = await setupMissingWorktreeCleanup(
+    24,
+    "MERGED",
+    "blocked",
+  );
+  const tempHome = runHomeDir(stateDir, "CYC-1");
+  await mkdir(tempHome, { recursive: true });
+  expect((await notices()).some((n) => n.key === "CYC-1" && n.kind === "blocked")).toBe(true);
+
+  await pipeline.step();
+
+  const after = await store.load("CYC-1");
+  expect(after?.phase).toBe("done");
+  expect(after?.blockedReason).toBeNull();
+  expect(after?.resumeFrom).toBeNull();
+  expect(after?.cleanedAt).not.toBeNull();
+  expect(existsSync(tempHome)).toBe(false);
+  expect((await store.events()).map((e) => e.kind)).toContain("cleaned");
+  expect((await git(["worktree", "list", "--porcelain"])).output).not.toContain("auto/cyc-1");
+  expect((await git(["branch", "--list", "worktree-auto/cyc-1", "auto/cyc-1"])).output.trim()).toBe(
+    "",
+  );
+  expect((await notices()).some((n) => n.key === "CYC-1")).toBe(false);
+});
+
+test("a Done run whose worktree directory was deleted on disk is cleaned for Done (merged) and Canceled (CYC-589)", async () => {
+  for (const [columnId, prState] of [
+    [24, "MERGED"],
+    [25, "OPEN"],
+  ] as const) {
+    const { pipeline, store, git } = await setupMissingWorktreeCleanup(columnId, prState, "done");
+    await pipeline.step();
+    const after = await store.load("CYC-1");
+    expect(after?.phase).toBe("done");
+    expect(after?.cleanedAt).not.toBeNull();
+    expect((await store.events()).map((e) => e.kind)).toContain("cleaned");
+    expect((await git(["worktree", "list", "--porcelain"])).output).not.toContain("auto/cyc-1");
+    expect(
+      (await git(["branch", "--list", "worktree-auto/cyc-1", "auto/cyc-1"])).output.trim(),
+    ).toBe("");
+  }
+});
+
+test("a Blocked run whose worktree directory was deleted on disk converges to done and leaves loop/notices/list when Canceled (CYC-589)", async () => {
+  const { pipeline, store, git, notices } = await setupMissingWorktreeCleanup(
+    25,
+    "OPEN",
+    "blocked",
+  );
+  expect((await notices()).some((n) => n.key === "CYC-1" && n.kind === "blocked")).toBe(true);
+
+  await pipeline.step();
+
+  const after = await store.load("CYC-1");
+  expect(after?.phase).toBe("done");
+  expect(after?.blockedReason).toBeNull();
+  expect(after?.resumeFrom).toBeNull();
+  expect(after?.worktree).toBeNull();
+  expect((await store.events()).map((e) => e.kind)).toContain("cleaned");
+  expect((await git(["worktree", "list", "--porcelain"])).output).not.toContain("auto/cyc-1");
+  expect((await git(["branch", "--list", "worktree-auto/cyc-1", "auto/cyc-1"])).output.trim()).toBe(
+    "",
+  );
+  expect((await notices()).some((n) => n.key === "CYC-1")).toBe(false);
 });
 
 // ---- concurrent steps (CYC-410) ----
