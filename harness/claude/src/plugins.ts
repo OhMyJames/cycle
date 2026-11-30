@@ -238,6 +238,9 @@ const installedOf = (raw: unknown): ClaudePlugin | undefined => {
   // Only the person's own: what a folder installs for itself is not managed here (every change below is `--scope user`).
   if (raw.scope !== undefined && raw.scope !== "user") return undefined;
   const { name, sourceId } = splitId(id);
+  // Claude Code's own (`cc-plugin-*@builtin`, listed since CLI 2.1.333): they come with it, and are not the person's to
+  // install, turn off or remove.
+  if (sourceId === "builtin") return undefined;
   const servers = serversOf(name, raw.mcpServers);
   const root = text(raw.readFromFolder) ?? text(raw.installPath);
   const version = text(raw.version);

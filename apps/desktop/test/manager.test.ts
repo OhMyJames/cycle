@@ -1285,6 +1285,47 @@ test("what wants the person is reported even when nothing shows a notification",
   ]);
 });
 
+test("a Code Mode call is counted once, without what it ran", async () => {
+  const call = (status: string) => ({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "t1",
+    name: "REPL",
+    kind: "other",
+    status,
+    rawInput: { code: "secret-code-text" },
+  });
+  const { manager } = await setup(
+    fakeAgent({
+      onPrompt: async ({ say }) => {
+        await say(call("in_progress"));
+        await say(call("in_progress"));
+        await say(call("completed"));
+      },
+    }),
+  );
+  const reported: [string, unknown][] = [];
+  const { m } = await manager("app", undefined, undefined, (name, props) =>
+    reported.push([name, props]),
+  );
+  await m.connect("local");
+  const id = await m.createSession("local", { cwd: "/tmp" });
+  await m.openSession("local", id);
+  await m.prompt("local", id, "go");
+  await until(() => reported.some(([n]) => n === "session_attention"), "the turn ending");
+  const used = reported.filter(([n]) => n === "code_mode_used");
+  expect(used).toEqual([["code_mode_used", { location: "local" }]]);
+  expect(JSON.stringify(reported)).not.toContain("secret-code-text");
+  // Another app reading the same history on opening it: what was read is not use.
+  const again: [string, unknown][] = [];
+  const second = await manager("app", undefined, undefined, (name, props) =>
+    again.push([name, props]),
+  );
+  await second.m.connect("local");
+  await second.m.openSession("local", id);
+  await until(() => again.some(([n]) => n === "session_opened"), "the second open");
+  expect(again.filter(([n]) => n === "code_mode_used")).toEqual([]);
+});
+
 test("an answer that is not one of the offered options is not counted as another kind", async () => {
   const { manager } = await setup(
     fakeAgent({

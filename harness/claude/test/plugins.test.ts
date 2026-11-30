@@ -86,6 +86,8 @@ test("what Claude lists becomes sources, installed plugins with what they bring,
             // The same one again, and one a folder installed for itself: neither is another plugin here.
             { id: "demo@local-market", scope: "user", enabled: true, installPath: root },
             { id: "theirs@local-market", version: "1.0.0", scope: "project", enabled: true },
+            // Claude Code's own plugins: they come with it, and are not listed.
+            { id: "cc-plugin-verbs@builtin", scope: "user", enabled: true },
           ],
           available: [
             {

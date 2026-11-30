@@ -2408,7 +2408,10 @@ test("a suggestion of what to say next is asked for when the prompt wants one, a
     await promptWith(agent, idle, "first", true);
     await settle(updates, 1);
     expect(fake.calls[0]?.options.promptSuggestions).toBe(true);
-    expect(fake.calls[0]?.options.settings).toEqual({ showThinkingSummaries: true });
+    expect(fake.calls[0]?.options.settings).toEqual({
+      showThinkingSummaries: true,
+      env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" },
+    });
     expect(suggestionsIn(updates)).toEqual(["run the tests"]);
     // After the idle that ends the turn, never before it.
     const at = updates.findIndex(

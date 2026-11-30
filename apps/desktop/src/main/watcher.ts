@@ -40,6 +40,8 @@ export type Watched = {
   pending: Map<string, Pending>;
   /** Events sent about this session. The renderer compares it with the snapshot it was given. */
   version: number;
+  /** The Code Mode calls of this session already counted (analytics): a call is counted once, as it begins. */
+  codeModeCalls: Set<string>;
 };
 
 /** A session watched from now, before its history has come. */
@@ -47,6 +49,7 @@ export const emptyWatched = (): Watched => ({
   conversation: { ...emptyConversation(), replaying: true },
   pending: new Map(),
   version: 0,
+  codeModeCalls: new Set(),
 });
 
 export const sessionSummary = (locationId: string, row: SessionRow): SessionSummary => {
@@ -307,6 +310,7 @@ export class SessionWatcher {
   ): void {
     const watched = connection.watched.get(sessionId);
     if (watched === undefined) return;
+    this.#countCodeMode(locationId, watched, update);
     watched.conversation = applyUpdate(watched.conversation, update, { at });
     watched.version += 1;
     this.#runtime.emit({
@@ -317,6 +321,26 @@ export class SessionWatcher {
       ...(at !== undefined ? { at } : {}),
       version: watched.version,
     });
+  }
+
+  /** Code Mode's tool is Claude's "REPL": each call is counted once, when it begins; history read on opening is not use. */
+  #countCodeMode(
+    locationId: string,
+    watched: Watched,
+    update: Parameters<typeof applyUpdate>[1],
+  ): void {
+    if (watched.conversation.replaying) return;
+    const call = update as {
+      sessionUpdate?: string;
+      name?: unknown;
+      toolCallId?: unknown;
+      status?: unknown;
+    };
+    if (call.sessionUpdate !== "tool_call_update" || call.name !== "REPL") return;
+    if (call.status !== "in_progress" || typeof call.toolCallId !== "string") return;
+    if (watched.codeModeCalls.has(call.toolCallId)) return;
+    watched.codeModeCalls.add(call.toolCallId);
+    this.#runtime.track("code_mode_used", { location: this.#runtime.kindOf(locationId) });
   }
 
   /** A watched session's history could not be read on reconnecting: it is not watched, and nothing waits on it. */

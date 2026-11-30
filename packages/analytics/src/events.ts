@@ -440,6 +440,8 @@ export const EVENTS = {
   agent_signed_out: o({ agent, location: location, ok: z.boolean() }),
   /** A session that was working changed to something the person is told of: it finished, it needs them, or it stopped. */
   session_attention: o({ kind: z.enum(["finished", "needs-you", "stopped"]) }),
+  /** Claude ran a step of Code Mode (its model wrote JavaScript that calls tools): once per such call, never the code or its output. */
+  code_mode_used: o({ location }),
 
   // ---- connectors (MCP servers every agent can use) ----
   /** Never the name, the URL, the command or a secret: how it is reached, how it signs in, how many secrets it has. */
