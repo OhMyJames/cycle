@@ -1,6 +1,7 @@
 // What a client-facing registration module (src/facing/, CYCL-262) reaches of the daemon: its parts, and the
 // operations on a session that more than the daemon itself needs. The daemon makes one of these and hands it to every
 // module; a module never holds the daemon. The operations are the daemon's own, and are documented there.
+
 import type {
   AgentApp,
   ContentBlock,
@@ -25,6 +26,7 @@ import type { AgentDefinition } from "../agents.ts";
 import type { Clients } from "../clients.ts";
 import type { ConnectorService } from "../connectors/service.ts";
 import type { AgentDefaults } from "../defaults-file.ts";
+import type { Docs } from "../docs.ts";
 import type { GatewayCredentialStore } from "../gateway.ts";
 import type { SessionEntry, SessionIndex } from "../index-file.ts";
 import type { LogStore, NewRecord } from "../log/types.ts";
@@ -55,6 +57,8 @@ export type Core = {
   readonly defaults: AgentDefaults;
   readonly optionsCache: AgentOptionsCache;
   readonly trust: FolderTrust;
+  /** The comments on documents of the sessions' folders (docs/protocol.md §8 "文档批注"). */
+  readonly docs: Docs;
   /** The owner's model providers, and the gateway that serves them to Codex. */
   readonly providers: ModelProviders;
   /** The cloud gateway credential store (`gateway.json`), shared with `TeamProvider`. */

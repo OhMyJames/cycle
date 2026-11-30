@@ -86,6 +86,7 @@ import {
   trustPath,
 } from "./data-dir.ts";
 import { AgentDefaults } from "./defaults-file.ts";
+import { Docs } from "./docs.ts";
 import { commandVariables } from "./environment.ts";
 import {
   INTERNAL_ERROR,
@@ -240,6 +241,7 @@ export class Daemon {
   readonly #auth: AgentAuthManager;
   readonly #optionsCache: AgentOptionsCache;
   readonly #trust: FolderTrust;
+  readonly #docs = new Docs();
   readonly #modelProviders: ModelProviders;
   readonly #gateway: GatewayCredentialStore;
   readonly #connectors: ConnectorService;
@@ -2334,6 +2336,7 @@ export class Daemon {
       defaults: this.#defaults,
       optionsCache: this.#optionsCache,
       trust: this.#trust,
+      docs: this.#docs,
       providers: this.#modelProviders,
       gateway: this.#gateway,
       connectors: this.#connectors,

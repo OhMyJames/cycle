@@ -597,12 +597,12 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 `_cycle/doc/read`,参数 `{sessionId, path}`,响应 `{path, text, version, threads}`:
 
 - `version` 是文档字节的 SHA-256(十六进制)。`threads` 是 `[{id, resolved, anchor: {startLine, startColumn, endLine, endColumn, quote, lost}, comments: [{id, author, authorKind, intent?, text, timestamp}]}]`,不暴露 MRSF 的类型。
-- 文档和批注文件记录的版本不同(被别处改了)时,daemon 先按选中的文字重新对位再返回;找不到原文的线程保留,`anchor.lost` 为 `true`。
+- 文档和批注文件记录的版本不同(被别处改了)时,daemon 先按选中的文字重新对位再返回;找不到原文的线程保留,`anchor.lost` 为 `true`。重新对位按选中的文字找:同一段文字在文档里出现不止一处时,取离原位置最近的那处,所以很短的、重复的选择可能挪到另一处;读不写,只有回合结束写回时才把新位置存进批注文件。
 - 行从 1 起,列从 0 起,结束列不含;`quote` 是人看到的渲染后的文字,不一定等于源文字。
 
 `_cycle/doc/comment`,参数 `{sessionId, path, version, anchor, intent, text}`,响应 `{commentId}`:
 
-- `version` 是客户端看到的版本。和当前不同时,daemon 先用 `anchor.quote` 在源文字里重新定位;定位不到才以 `-32602` 加 `stale` 拒绝。
+- `version` 是客户端看到的版本。和当前不同,或 `anchor` 指的行列不在当前文档里时,以 `-32602` 加 `stale` 拒绝,批注不写入;客户端重读文档再让人重新选。
 - 响应在批注**写进批注文件之后**立刻返回,不等 agent。daemon 随后把这条批注作为一条 prompt 给这个 session:空闲就发,忙就排队(`QueueEntry.doc`,和其他排队的 prompt 一样占 `QUEUE_LIMIT`,满了以 `SessionBusy` 拒绝,这时批注不写入)。prompt 的内容由 daemon 生成(文档路径、选中的文字和位置、"问不改文档 / 改只改这份文档")。它作为人的一条普通消息出现在会话里。
 - **回合结束时写回**:这个 prompt 的回合结束(`state_update` idle 带 `stopReason`),daemon 取该回合 agent 最后一条消息(最后一个 `messageId` 的所有 `agent_message_chunk`)写进批注文件作为 agent 的回复;`edit` 且 `end_turn` 时同时把线程标为已解决并重新对位。`cancelled` 和 `error` 的回合**不**写半截文字,只写一条说明原因的回复,线程保持待处理。写完发 `_cycle/doc/changed`。
 - daemon 在回合中途重启时这个任务丢失(它只在内存里;排队中的存在队列里,照常恢复):批注停在待处理,没有 agent 的回复。

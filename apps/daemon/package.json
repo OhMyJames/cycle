@@ -13,13 +13,14 @@
     "@agentclientprotocol/sdk": "catalog:",
     "@cycle/client": "workspace:*",
     "@cycle/harness-agy": "workspace:*",
-    "@cycle/harness-codex": "workspace:*",
     "@cycle/harness-claude": "workspace:*",
+    "@cycle/harness-codex": "workspace:*",
     "@cycle/model-gateway": "workspace:*",
     "@cycle/protocol": "workspace:*",
-    "clawdot-plugins": "workspace:*",
+    "@mrsf/cli": "0.8.0",
     "@xterm/addon-serialize": "0.14.0",
     "@xterm/headless": "6.0.0",
+    "clawdot-plugins": "workspace:*",
     "zod": "catalog:"
   },
   "scripts": {
