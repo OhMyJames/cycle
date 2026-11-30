@@ -11,3 +11,4 @@
 !packages/client/src/**
 !packages/protocol/package.json
 !packages/protocol/src/**
+!scripts/integration-suites.ts
