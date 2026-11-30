@@ -13,7 +13,7 @@ import { Operator } from "../src/operator/index.ts";
 import { Pipeline } from "../src/pipeline.ts";
 import { daemonWorkspace } from "../src/ports/daemon-workspace.ts";
 import { initDeliveryRepo } from "../src/ports/git.ts";
-import { DaemonSessions } from "../src/ports/sessions.ts";
+import { DaemonSessions, DaemonUnavailableError } from "../src/ports/sessions.ts";
 import type { Workspace } from "../src/ports/workspace.ts";
 import { runCommand } from "../src/runner.ts";
 import { RunRecordSchema } from "../src/store.ts";
@@ -786,7 +786,7 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
   // Transport disconnect (no numeric JSON-RPC code) and DaemonStopped (-32018) throw NetworkWait instead of returning
   // empty/false fallbacks that would misclassify a mid-call crash as "no changes on branch".
   for (const disconnectErr of [
-    new Error("socket closed"),
+    new DaemonUnavailableError("socket closed"),
     Object.assign(new Error("daemon stopped"), { code: CycleErrorCode.DaemonStopped }),
   ]) {
     const disconnectedWs = daemonWorkspace({
@@ -824,6 +824,17 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
     ).rejects.toBeInstanceOf(NetworkWait);
     await expect(disconnectedWs.stage(at, ["a.ts"])).rejects.toBeInstanceOf(NetworkWait);
     await expect(disconnectedWs.nodeModulesDirs(at)).rejects.toBeInstanceOf(NetworkWait);
+    // Ops that report `{ ok: false }` must not read a lost connection as a merge/install/status failure.
+    await expect(disconnectedWs.mergeMain(at, "origin/main")).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.abortMerge(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.resetHard(at, "a".repeat(40))).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.commitMerge(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.install(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.head(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.status(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.releaseNodeModules(at, ["node_modules"])).rejects.toBeInstanceOf(
+      NetworkWait,
+    );
     const ver = await disconnectedWs.verify?.(at, "CYC-596", ["bun", "run", "check"]);
     expect(ver?.disconnected).toBe(true);
   }
@@ -917,7 +928,7 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
       worktreeVerify: async () => ({ code: 0, output: "", timedOut: false }),
       worktreeGit: (async (params: { op: string }) => {
         if (params.op === "has_commit") {
-          throw new Error("socket closed");
+          throw new DaemonUnavailableError("socket closed");
         }
         return { op: "conflict_probe", files: [] };
       }) as never,
@@ -1701,7 +1712,7 @@ test("DaemonWorkspace.verify reports transport disconnects as retryable network_
     client: {
       capabilities: { worktreeExec: true },
       worktreeVerify: async () => {
-        throw new Error("connection closed");
+        throw new DaemonUnavailableError("connection closed");
       },
       worktreeGit: async () => {
         throw new Error("unused");
@@ -1721,6 +1732,33 @@ test("DaemonWorkspace.verify reports transport disconnects as retryable network_
     "check",
   ]);
   expect(disconnected?.disconnected).toBe(true);
+
+  // A plain error with no numeric code (schema skew, ENOENT, "daemon too old") is a real failure, not a lost connection.
+  const skewWs = daemonWorkspace({
+    client: {
+      capabilities: { worktreeExec: true },
+      worktreeVerify: async () => {
+        throw new Error("This daemon is too old to run worktree operations");
+      },
+      worktreeGit: async () => {
+        throw new Error("This daemon is too old to run worktree operations");
+      },
+      worktreeContext: async () => {
+        throw new Error("unused");
+      },
+    },
+    exec: runCommand,
+    env: {},
+    repoRoot: "/nonexistent/daemon-repo",
+    stateDir,
+  });
+  const skewed = await skewWs.verify?.({ cwd: daemonWt, timeoutMs: 5_000 }, "CYC-602", ["bun"]);
+  expect(skewed?.disconnected).toBeUndefined();
+  expect(skewed?.code).toBe(1);
+  expect(await skewWs.head({ cwd: daemonWt, timeoutMs: 5_000 })).toEqual({
+    ok: false,
+    error: "This daemon is too old to run worktree operations",
+  });
 
   const rpcErrWs = daemonWorkspace({
     client: {

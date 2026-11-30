@@ -17,6 +17,14 @@ import { answeredAs, answerFor, commandPrefix, decide, kindOf } from "../policy.
 import { SessionLost, type SessionRole, type Sessions, type TurnResult } from "../types.ts";
 
 /** Subset of `CycleClient` used by `DaemonWorkspace` to share one L1 connection with `DaemonSessions` (CYC-594). */
+/** The daemon connection is gone or did not come back: the one error class that means "wait and retry", never a fault of the call. */
+export class DaemonUnavailableError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "DaemonUnavailableError";
+  }
+}
+
 export type WorktreeClient = {
   readonly capabilities: Record<string, unknown>;
   worktreeVerify(params: WorktreeVerifyParams): Promise<WorktreeVerifyResult>;
@@ -220,20 +228,24 @@ export class DaemonSessions implements Sessions {
 
   /** Shared L1 worktree execution client over the same `CycleClient` stream (CYC-594). */
   get worktreeClient(): WorktreeClient {
+    // A call that fails while the connection is down is a lost connection; any other failure is the call's own.
+    const guarded = async <T>(call: () => Promise<T>): Promise<T> => {
+      await this.#connected();
+      try {
+        return await call();
+      } catch (error) {
+        if (this.#client.state !== "connected")
+          throw new DaemonUnavailableError("daemon connection lost during a worktree call", {
+            cause: error,
+          });
+        throw error;
+      }
+    };
     return {
       capabilities: this.#client.capabilities,
-      worktreeVerify: async (params) => {
-        await this.#connected();
-        return this.#client.worktreeVerify(params);
-      },
-      worktreeGit: async (params) => {
-        await this.#connected();
-        return this.#client.worktreeGit(params);
-      },
-      worktreeContext: async (params) => {
-        await this.#connected();
-        return this.#client.worktreeContext(params);
-      },
+      worktreeVerify: (params) => guarded(() => this.#client.worktreeVerify(params)),
+      worktreeGit: (params) => guarded(() => this.#client.worktreeGit(params)),
+      worktreeContext: (params) => guarded(() => this.#client.worktreeContext(params)),
     };
   }
 
@@ -415,7 +427,7 @@ export class DaemonSessions implements Sessions {
   async #connected(limitMs = 120_000): Promise<void> {
     for (let waited = 0; this.#client.state !== "connected"; waited += 250) {
       if (this.#client.state === "closed" || waited >= limitMs)
-        throw new Error("daemon unavailable: the connection did not come back");
+        throw new DaemonUnavailableError("daemon unavailable: the connection did not come back");
       await new Promise((r) => setTimeout(r, 250));
     }
   }

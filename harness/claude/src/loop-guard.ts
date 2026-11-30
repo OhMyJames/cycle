@@ -2,7 +2,9 @@
 //
 // In Claude Code's `auto` permission mode, the SDK's classifier handles tool requests without calling `canUseTool`, so
 // outer client policies cannot intercept worktree `git push` or `.git/config` tampering. Registering this guard as an
-// in-memory `PreToolUse` hook enforces hard boundaries inside the adapter process (out of reach of workspace edits):
+// in-memory `PreToolUse` hook denies them inside the adapter process (out of reach of workspace edits). It parses the
+// tool input as text, so it is a best-effort defense in depth, not a hard boundary: the credential boundary is that the
+// daemon never holds the push token and `delivery.git` lives only on the control plane.
 // - Every Loop role: denies `git push`, `git remote` mutations, `git config` writes, dangerous `git -c` overrides,
 //   `.git/config` / `.git/hooks/*` access, and sensitive credential file access across Bash and file tools.
 // - Non-`dev` (read-only) Loop roles: additionally hard-denies Write / Edit / MultiEdit / NotebookEdit.

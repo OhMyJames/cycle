@@ -13,7 +13,7 @@ import { withRepoLock } from "../git-lock.ts";
 import { floorHits } from "../guard/floor.ts";
 import type { Exec } from "../types.ts";
 import { type DeliveryRepo, inspectGitConfig } from "./git.ts";
-import type { WorktreeClient } from "./sessions.ts";
+import { DaemonUnavailableError, type WorktreeClient } from "./sessions.ts";
 import type { Done, Out, Workspace } from "./workspace.ts";
 
 export type DaemonDeliveryConfig = {
@@ -28,9 +28,15 @@ const CHECK_PATHS_BATCH = 256;
 const errText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-const isDisconnectError = (error: unknown): boolean => {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code !== "number" || code === CycleErrorCode.DaemonStopped;
+/** Transport loss is detected positively: the session client's own error, or the daemon reporting it stopped. Anything else (schema skew, fs errors, "daemon too old") is a real failure and must surface as one. */
+const isDisconnectError = (error: unknown): boolean =>
+  error instanceof DaemonUnavailableError ||
+  (error as { code?: unknown } | null)?.code === CycleErrorCode.DaemonStopped;
+
+/** Lets a lost connection wait for the daemon instead of being read as the operation failing. */
+const throwIfDisconnected = (op: string, error: unknown): void => {
+  if (error instanceof NetworkWait) throw error;
+  if (isDisconnectError(error)) throw new NetworkWait(`worktreeGit:${op}`);
 };
 
 const errReason = (error: unknown): string | undefined => {
@@ -374,6 +380,7 @@ export const daemonWorkspace = (deps: {
         timeoutMs: at.timeoutMs,
       });
     } catch (error) {
+      throwIfDisconnected("export_bundle", error);
       const msg = errText(error);
       if (errReason(error) === "config_tampered") {
         delivery.onTamper?.(`仓库配置被改动，未推送（${msg}）`);
@@ -490,6 +497,7 @@ export const daemonWorkspace = (deps: {
         const r = await client.worktreeGit({ op: "head", cwd: at.cwd, timeoutMs: at.timeoutMs });
         return r.ok ? { ok: true, sha: r.sha } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("worktreeGit", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -568,6 +576,7 @@ export const daemonWorkspace = (deps: {
         const r = await client.worktreeGit({ op: "status", cwd: at.cwd, timeoutMs: at.timeoutMs });
         return r.ok ? { ok: true, porcelain: r.porcelain } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("worktreeGit", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -602,6 +611,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("worktreeGit", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -614,6 +624,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("worktreeGit", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -627,6 +638,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("worktreeGit", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -681,6 +693,7 @@ export const daemonWorkspace = (deps: {
         if (r.kind === "found") return { kind: "found", files: r.files };
         return { kind: "error", output: r.output };
       } catch (error) {
+        throwIfDisconnected("worktreeGit", error);
         return { kind: "error", output: errText(error) };
       }
     },
@@ -708,6 +721,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("worktreeGit", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -735,6 +749,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("worktreeGit", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -762,6 +777,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("worktreeGit", error);
         return { ok: false, error: errText(error) };
       }
     },
