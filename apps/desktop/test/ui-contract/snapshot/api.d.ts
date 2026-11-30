@@ -532,12 +532,13 @@ export type TeamModel = {
     contextWindow: number;
     efforts: string[];
 };
+export type TeamReason = "unauthorized" | "account_disabled" | "unreachable" | "rate_limited" | "budget_exceeded" | "not_configured" | "gateway_error" | "empty_catalog" | "renewal_throttled" | "other";
 export type TeamStatus = {
     state: "disconnected" | "connecting" | "connected" | "error";
     sub: string | null;
     tokenId: number | null;
     label: string | null;
-    reason: "unauthorized" | "unreachable" | "gateway_error" | "empty_catalog" | "other" | null;
+    reason: TeamReason | null;
     syncedAt: string | null;
     models: TeamModel[];
 };

@@ -1481,16 +1481,25 @@ export const enUS = {
   "settings.section.apiKeys": "API keys",
   "settings.section.team": "Team",
   "team.lead":
-    "The company's models, for Codex sessions. The key is made for {location} when you sign in, and is never shown.",
+    "The company's models, for Codex sessions. Uses the cloud gateway credential synced for {location}.",
   "team.state.connected": "Connected",
   "team.state.connecting": "Connecting",
   "team.state.disconnected": "Not connected",
   "team.state.error": "Connection failed",
-  "team.reason.unauthorized": "The company did not accept the key",
-  "team.reason.unreachable": "The gateway cannot be reached from here",
-  "team.reason.gateway_error": "The gateway answered with an error",
-  "team.reason.empty_catalog": "The gateway lists no models",
-  "team.reason.other": "Something went wrong",
+  "team.reason.unauthorized":
+    "This location's gateway credential was revoked or rejected. Select Reconnect to renew it.",
+  "team.reason.account_disabled": "This company account is disabled. Contact your administrator.",
+  "team.reason.unreachable":
+    "The gateway cannot be reached from here. Check NetBird or the network; retrying every 30s.",
+  "team.reason.rate_limited":
+    "The gateway rate-limited requests from this account. Try again shortly.",
+  "team.reason.budget_exceeded": "The account's team model budget or quota has been reached.",
+  "team.reason.not_configured": "No team models are configured on the cloud gateway yet.",
+  "team.reason.gateway_error": "The cloud gateway returned an error.",
+  "team.reason.empty_catalog": "The cloud gateway lists no models for this account.",
+  "team.reason.renewal_throttled":
+    "Automatic reconnect is paused after repeated rejections. Select Reconnect to try again.",
+  "team.reason.other": "Could not connect to the cloud gateway.",
   "team.syncedAt": "Synced {time}",
   "team.refresh": "Refresh",
   "team.refreshing": "Refreshing…",
@@ -1499,10 +1508,10 @@ export const enUS = {
   "team.loading": "Reading the team models…",
   "team.unreadable": "Could not read the team models: {reason}",
   "team.body.disconnected":
-    "Sign in with your company account and this location gets its own key, with the company's models in Codex's model menu. Reconnect to try again.",
-  "team.body.connecting": "Getting a key for this location…",
+    "Sign in with your company account to sync the cloud gateway credential to this location and show the company's models in Codex. Select Reconnect to try again.",
+  "team.body.connecting": "Connecting to the cloud gateway for this location…",
   "team.body.error":
-    "This location could not reach the company's models. Refresh or reconnect when the network is back.",
+    "This location cannot use the company's models right now. Once the issue is resolved, select Reconnect.",
   "team.empty": "The company has no models for this account yet.",
   "team.context": "{size} context",
   "settings.subscriptions.open": "Open subscriptions",

@@ -380,11 +380,6 @@ export const EVENTS = {
     trigger: z.enum(["refresh", "inference"]),
     location,
   }),
-  /** A location's team key was removed (CYC-302). `revoke_result`: whether the key was revoked at the gateway. */
-  team_models_cleared: o({
-    trigger: z.enum(["sign_out", "account_switched", "mismatch"]),
-    revoke_result: z.enum(["ok", "failed", "skipped"]),
-  }),
 
   // ---- sessions ----
   session_list_loaded: o({ pages: z.number().int().positive() }),
