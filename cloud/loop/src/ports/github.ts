@@ -58,10 +58,34 @@ const classifyEntry = (name: string, entry: RollupEntry): CiCheckItem => {
   if (status !== "COMPLETED") {
     return { name, status: "pending", rawState: status || "PENDING", detailsUrl };
   }
-  if (conclusion === "SUCCESS") {
-    return { name, status: "passed", rawState: "SUCCESS", detailsUrl };
+  if (conclusion === "SUCCESS" || conclusion === "SKIPPED" || conclusion === "NEUTRAL") {
+    return { name, status: "passed", rawState: conclusion, detailsUrl };
   }
   return { name, status: "failed", rawState: conclusion || "UNKNOWN", detailsUrl };
+};
+
+/**
+ * Grace period after the earliest check run on a head commit started: while all visible checks are already green
+ * within this window, another path-filtered workflow triggered by the same push may still be starting up.
+ */
+export const CI_SETTLE_WINDOW_MS = 15_000;
+const MAX_CLOCK_SKEW_MS = 5_000;
+
+const isWithinSettleWindow = (
+  entries: readonly RollupEntry[],
+  nowMs: number,
+  settleWindowMs: number,
+): boolean => {
+  if (settleWindowMs <= 0) return false;
+  let earliestStartMs = Number.POSITIVE_INFINITY;
+  for (const entry of entries) {
+    if (entry.startedAt == null || entry.startedAt === "") continue;
+    const ms = Date.parse(entry.startedAt);
+    if (!Number.isNaN(ms) && ms < earliestStartMs) earliestStartMs = ms;
+  }
+  if (!Number.isFinite(earliestStartMs)) return false;
+  const ageMs = nowMs - earliestStartMs;
+  return ageMs >= -MAX_CLOCK_SKEW_MS && ageMs < settleWindowMs;
 };
 
 const isNewerEntry = (candidate: RollupEntry, current: RollupEntry): boolean => {
@@ -84,11 +108,16 @@ const isNewerEntry = (candidate: RollupEntry, current: RollupEntry): boolean => 
   return true;
 };
 
-/** Evaluates `gh pr view --json headRefOid,statusCheckRollup` output against the required CI checks. */
+/**
+ * Evaluates `gh pr view --json headRefOid,statusCheckRollup` output: every required check must appear and pass
+ * (missing counts as pending), and every other check present on the head's rollup is also counted.
+ */
 export const evaluateCiStatus = (
   view: z.infer<typeof PrChecksViewSchema>,
   requiredChecks: readonly string[] = DEFAULT_CI_CHECKS,
   expectedHeadSha?: string,
+  nowMs: number = Date.now(),
+  settleWindowMs: number = CI_SETTLE_WINDOW_MS,
 ): CiStatus => {
   const headSha = view.headRefOid ?? null;
   if (expectedHeadSha !== undefined && expectedHeadSha !== "" && headSha !== expectedHeadSha) {
@@ -101,8 +130,9 @@ export const evaluateCiStatus = (
     return { state: "pending", headSha, checks, failed: [], pending: checks };
   }
 
+  const rollup = view.statusCheckRollup ?? [];
   const latestByName = new Map<string, RollupEntry>();
-  for (const entry of view.statusCheckRollup ?? []) {
+  for (const entry of rollup) {
     const name = entry.name ?? entry.context;
     if (name === undefined || name === "") continue;
     const existing = latestByName.get(name);
@@ -111,6 +141,7 @@ export const evaluateCiStatus = (
     }
   }
 
+  const requiredSet = new Set(requiredChecks);
   const checks: CiCheckItem[] = requiredChecks.map((name) => {
     const entry = latestByName.get(name);
     if (entry === undefined) {
@@ -119,10 +150,19 @@ export const evaluateCiStatus = (
     return classifyEntry(name, entry);
   });
 
+  for (const [name, entry] of latestByName) {
+    if (requiredSet.has(name)) continue;
+    checks.push(classifyEntry(name, entry));
+  }
+
   const pending = checks.filter((c) => c.status === "pending");
   const failed = checks.filter((c) => c.status === "failed");
+  const settling =
+    pending.length === 0 &&
+    failed.length === 0 &&
+    isWithinSettleWindow(rollup, nowMs, settleWindowMs);
   const state: CiCheckStatus =
-    pending.length > 0 ? "pending" : failed.length > 0 ? "failed" : "passed";
+    pending.length > 0 || settling ? "pending" : failed.length > 0 ? "failed" : "passed";
   return { state, headSha, checks, failed, pending };
 };
 

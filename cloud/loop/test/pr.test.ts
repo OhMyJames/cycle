@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
 import type { Criterion } from "../src/criteria.ts";
 import type { CiCheckItem } from "../src/ports/forge.ts";
-import { githubForge, parseActionsUrl } from "../src/ports/github.ts";
+import {
+  CI_SETTLE_WINDOW_MS,
+  evaluateCiStatus,
+  githubForge,
+  parseActionsUrl,
+} from "../src/ports/github.ts";
 import {
   DEFAULT_CI_CHECKS,
   hasClosingKeyword,
@@ -168,7 +173,6 @@ test("readCiStatus uses gh pr view with deliverEnv and passes when check, browse
           checkRun("check", "COMPLETED", "SUCCESS"),
           checkRun("browser", "COMPLETED", "SUCCESS"),
           checkRun("integration", "COMPLETED", "SUCCESS"),
-          checkRun("unrelated-bot", "COMPLETED", "FAILURE"),
         ],
       }),
     );
@@ -224,7 +228,7 @@ test("readCiStatus detects red checks, pending/missing checks, stale headRefOid,
         statusCheckRollup: [
           checkRun("check", "COMPLETED", "SUCCESS"),
           checkRun("browser", "COMPLETED", "FAILURE"),
-          checkRun("integration", "COMPLETED", "SKIPPED"),
+          checkRun("integration", "COMPLETED", "CANCELLED"),
         ],
       }),
     ),
@@ -304,6 +308,151 @@ test("readCiStatus detects red checks, pending/missing checks, stale headRefOid,
   expect(failedCmd.ok).toBe(false);
   const badJson = await runWith(okExec("not json"));
   expect(badJson.ok).toBe(false);
+});
+
+test("evaluateCiStatus counts every check on head, treats SKIPPED/NEUTRAL as passed, and settles right after push", () => {
+  const baseGreen = [
+    checkRun("check", "COMPLETED", "SUCCESS"),
+    checkRun("browser", "COMPLETED", "SUCCESS"),
+    checkRun("integration", "COMPLETED", "SUCCESS"),
+  ];
+
+  // Out-of-list `build` fails while required checks pass -> failed with `build` and its detailsUrl.
+  const buildFailed = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        ...baseGreen,
+        checkRun("build", "COMPLETED", "FAILURE", {
+          detailsUrl: "https://github.com/o/r/actions/runs/46465910143/job/999",
+        }),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(buildFailed.state).toBe("failed");
+  expect(buildFailed.failed.map((c) => c.name)).toEqual(["build"]);
+  expect(buildFailed.failed[0]?.detailsUrl).toBe(
+    "https://github.com/o/r/actions/runs/46465910143/job/999",
+  );
+  expect(buildFailed.checks.map((c) => c.name)).toEqual([
+    "check",
+    "browser",
+    "integration",
+    "build",
+  ]);
+
+  // Out-of-list check IN_PROGRESS or QUEUED while required checks pass -> pending.
+  for (const status of ["IN_PROGRESS", "QUEUED"] as const) {
+    const running = evaluateCiStatus(
+      {
+        headRefOid: "sha-1",
+        statusCheckRollup: [...baseGreen, checkRun("build", status, null)],
+      },
+      DEFAULT_CI_CHECKS,
+      "sha-1",
+    );
+    expect(running.state).toBe("pending");
+    expect(running.pending.map((c) => c.name)).toEqual(["build"]);
+  }
+
+  // Out-of-list SKIPPED or NEUTRAL (e.g. deploy) while required checks pass -> passed.
+  for (const conclusion of ["SKIPPED", "NEUTRAL"] as const) {
+    const ok = evaluateCiStatus(
+      {
+        headRefOid: "sha-1",
+        statusCheckRollup: [...baseGreen, checkRun("deploy", "COMPLETED", conclusion)],
+      },
+      DEFAULT_CI_CHECKS,
+      "sha-1",
+    );
+    expect(ok.state).toBe("passed");
+    expect(ok.checks.map((c) => c.name)).toEqual(["check", "browser", "integration", "deploy"]);
+    expect(ok.failed).toEqual([]);
+    expect(ok.pending).toEqual([]);
+  }
+
+  // Required check with SKIPPED or NEUTRAL also counts as passed.
+  const requiredSkipped = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        checkRun("check", "COMPLETED", "SUCCESS"),
+        checkRun("browser", "COMPLETED", "SKIPPED"),
+        checkRun("integration", "COMPLETED", "NEUTRAL"),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(requiredSkipped.state).toBe("passed");
+
+  // No out-of-list check (path-filtered workflow absent) -> passed, not stuck pending.
+  const absent = evaluateCiStatus(
+    { headRefOid: "sha-1", statusCheckRollup: baseGreen },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(absent.state).toBe("passed");
+  expect(absent.checks.map((c) => c.name)).toEqual(["check", "browser", "integration"]);
+
+  // Missing in-list check still stays pending even when an out-of-list check passed.
+  const missingRequired = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        checkRun("check", "COMPLETED", "SUCCESS"),
+        checkRun("build", "COMPLETED", "SUCCESS"),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(missingRequired.state).toBe("pending");
+  expect(missingRequired.pending.map((c) => c.name)).toEqual(["browser", "integration"]);
+
+  // Rerun of an out-of-list check takes the latest attempt by startedAt.
+  const outOfListRerun = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        ...baseGreen,
+        checkRun("build", "COMPLETED", "FAILURE", { startedAt: "2026-11-25T00:01:00Z" }),
+        checkRun("build", "COMPLETED", "SUCCESS", { startedAt: "2026-11-25T00:05:00Z" }),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(outOfListRerun.state).toBe("passed");
+  expect(outOfListRerun.checks.filter((c) => c.name === "build")).toHaveLength(1);
+
+  // Post-push settle window: all checks green right after starting -> pending until window passes.
+  const startMs = Date.parse("2026-11-30T10:00:00.000Z");
+  const justStarted = {
+    headRefOid: "sha-1",
+    statusCheckRollup: [
+      checkRun("check", "COMPLETED", "SUCCESS", { startedAt: "2026-11-30T10:00:00.000Z" }),
+      checkRun("browser", "COMPLETED", "SUCCESS", { startedAt: "2026-11-30T10:00:01.000Z" }),
+      checkRun("integration", "COMPLETED", "SUCCESS", { startedAt: "2026-11-30T10:00:01.000Z" }),
+    ],
+  };
+  const settling = evaluateCiStatus(
+    justStarted,
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+    startMs + CI_SETTLE_WINDOW_MS - 1,
+  );
+  expect(settling.state).toBe("pending");
+
+  const settled = evaluateCiStatus(
+    justStarted,
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+    startMs + CI_SETTLE_WINDOW_MS,
+  );
+  expect(settled.state).toBe("passed");
 });
 
 test("parseActionsUrl and readCiFailureLogs fetch job logs via gh run view with deliverEnv and fallback to runId", async () => {
