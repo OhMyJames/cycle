@@ -1,7 +1,10 @@
-import { Blocked, NetworkWait, type StepResult, tail } from "../../engine/flow.ts";
+import type { StoreOps } from "../../db/store.ts";
+import { Blocked, judgeFixRound, NetworkWait, type StepResult, tail } from "../../engine/flow.ts";
 import { deadlineFor, recordHeartbeat } from "../../engine/heartbeat.ts";
 import { isNetworkError } from "../../network.ts";
 import { readCiOnce } from "../../pr.ts";
+import type { Issue } from "../../types.ts";
+import { recordRoundWarn } from "../rounds.ts";
 import { handleConflict } from "./conflict.ts";
 import type { Dev } from "./context.ts";
 import { type DevRun, type Save, where } from "./context.ts";
@@ -16,7 +19,12 @@ export const CI_RECHECK_MS = 10 * 60_000;
 export const ciSubject = (repoSlug: string | null, prUrl: string, sha: string): string =>
   `ci:${repoSlug ?? prUrl}@${sha}`;
 
-export async function ci(x: Dev, run: DevRun, save: Save): Promise<StepResult | undefined> {
+export async function ci(
+  x: Dev,
+  run: DevRun,
+  issue: Issue,
+  save: Save,
+): Promise<StepResult | undefined> {
   const h = x.h;
   const { config, store, clock } = h.d;
   const worktree = h.need(run.worktree ?? undefined);
@@ -131,7 +139,25 @@ export async function ci(x: Dev, run: DevRun, save: Save): Promise<StepResult | 
         `CI 连续失败（已重试 ${run.dev.ciRound} 次达到上限），失败项：${failedList.join("、")}。\n${tail(result.logs, 1500)}`,
       );
     }
+    const decision = judgeFixRound(run.round, config);
+    const nextRound = run.round + 1;
+    const shouldWarn = decision.action === "continue" && decision.warn;
     const findings = `CI checks failed on PR ${prUrl} (failed: ${failedList.join(", ")}). Fix the failures below, run \`bun run check\`, and commit; the loop will verify, run QA, and push to the same branch.\n\n${result.logs}`;
+    const warnFor = (session?: { kind: string; id: string }) =>
+      shouldWarn
+        ? (tx: StoreOps) => {
+            recordRoundWarn(tx, {
+              run,
+              issue,
+              nextRound,
+              maxFixRounds: config.maxFixRounds,
+              findings: [`CI 检查失败（${failedList.join("、")}）：\n${result.logs}`],
+              stage: "ci",
+              ...(session !== undefined ? { session } : {}),
+            });
+          }
+        : undefined;
+    const graphWarn = warnFor(undefined);
     const scheduled = await scheduleGraphFix(h, run, {
       title: `修复 CI 失败（${failedList.join("、")}）`,
       findings,
@@ -140,14 +166,18 @@ export async function ci(x: Dev, run: DevRun, save: Save): Promise<StepResult | 
       extraPatch: {
         dev: { ciRound: run.dev.ciRound + 1, ciFailedSha: headSha, ciWait: null },
       },
+      ...(graphWarn !== undefined ? { also: graphWarn } : {}),
     });
     if (!scheduled) {
-      await save({
-        phase: "dev",
-        round: run.round + 1,
-        findings,
-        dev: { ciRound: run.dev.ciRound + 1, ciFailedSha: headSha, ciWait: null },
-      });
+      await save(
+        {
+          phase: "dev",
+          round: nextRound,
+          findings,
+          dev: { ciRound: run.dev.ciRound + 1, ciFailedSha: headSha, ciWait: null },
+        },
+        warnFor(run.devSessionId !== null ? { kind: "dev", id: run.devSessionId } : undefined),
+      );
     }
     return undefined;
   }

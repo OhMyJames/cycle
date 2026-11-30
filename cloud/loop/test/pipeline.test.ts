@@ -9,6 +9,7 @@ import type { Tuning } from "../src/config-file.ts";
 import { CriteriaBook } from "../src/criteria.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { runHomeDir } from "../src/env.ts";
+import { recordRoundWarn } from "../src/flows/rounds.ts";
 import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
 import { loadRoles } from "../src/roles.ts";
 import { runCommand } from "../src/runner.ts";
@@ -216,12 +217,9 @@ test("QA failing sends findings back to Dev, then it passes", async () => {
 });
 
 test("checks that keep failing end in Blocked, with sessions and worktree kept", async () => {
-  const { pipeline, tracker, store, sessions } = setup(
-    [ready()],
-    { dev: [done(), done(), done(), done()], qa: [] },
-    {},
-    ["bun run check"],
-  );
+  const { pipeline, tracker, store, sessions } = setup([ready()], { dev: dones(6), qa: [] }, {}, [
+    "bun run check",
+  ]);
   const result = await pipeline.step();
   expect(result.status).toBe("blocked");
   expect(tracker.moves.at(-1)).toBe("CYC-1:blocked");
@@ -229,14 +227,12 @@ test("checks that keep failing end in Blocked, with sessions and worktree kept",
   expect(run?.phase).toBe("blocked");
   expect(run?.resumeFrom).toBe("verify");
   expect(run?.worktree).toBe(WT);
-  expect(run?.round).toBe(3);
+  expect(run?.round).toBe(5);
   expect(sessions.deleted).toBe(0);
 });
 
 test("a blocked run resumes in the same session once the ticket is back in Todo", async () => {
-  const world = setup([ready()], { dev: [done(), done(), done(), done()], qa: [] }, {}, [
-    "bun run check",
-  ]);
+  const world = setup([ready()], { dev: dones(6), qa: [] }, {}, ["bun run check"]);
   await world.pipeline.step();
   // Nothing happens while it stays Blocked.
   expect((await world.pipeline.step()).status).toBe("idle");
@@ -1925,7 +1921,7 @@ test("two steps at once: only one goes on with an unfinished run", async () => {
 });
 
 test("a blocked run put back in Todo is taken up by only one of two steps", async () => {
-  const s = setup([ready()], { dev: dones(5), qa: [] }, {}, ["bun run check"]);
+  const s = setup([ready()], { dev: dones(7), qa: [] }, {}, ["bun run check"]);
   expect((await s.pipeline.step()).status).toBe("blocked");
   s.world.fail.clear();
   s.sessions.script.qa.push(...passes(2));
@@ -2129,9 +2125,7 @@ test("the phase is mirrored from claim to delivery, each once, and cleared on de
 });
 
 test("Blocked clears the phase; put back in Todo, the resumed phase is written again", async () => {
-  const w = setup([ready()], { dev: [done(), done(), done(), done()], qa: [] }, {}, [
-    "bun run check",
-  ]);
+  const w = setup([ready()], { dev: dones(6), qa: [] }, {}, ["bun run check"]);
   await w.pipeline.step();
   expect(w.tracker.phases.at(-1)).toBe("CYC-1:clear");
   w.world.fail.clear();
@@ -2802,9 +2796,7 @@ test("a move to In Review that fails after the review: one ticket comment, one P
 
 // CYC-467: a person edits the body of a blocked work item and puts it back
 const blockedInVerify = async () => {
-  const s = setup([ready()], { dev: Array.from({ length: 8 }, () => done()), qa: [] }, {}, [
-    "bun run check",
-  ]);
+  const s = setup([ready()], { dev: dones(12), qa: [] }, {}, ["bun run check"]);
   expect((await s.pipeline.step()).status).toBe("blocked");
   expect((await s.store.load("CYC-1"))?.resumeFrom).toBe("verify");
   return s;
@@ -3703,7 +3695,7 @@ test("Task Graph: a QA node retried from the graph runs as QA, never as a Dev no
 
 test("Task Graph: whole-item verify failing in a run with an open QA node skips it and reopens the last Dev node", async () => {
   const s = await setupFullFlow([fullFlowIssue({ columnId: 23 })], fourDocs(), {
-    dev: [done(), done(), done()],
+    dev: dones(5),
     qa: [],
     review: [],
   });
@@ -3715,4 +3707,676 @@ test("Task Graph: whole-item verify failing in a run with an open QA node skips 
   expect(graph?.nodes.find((n) => n.id === "fix-1")).toBeUndefined();
   const lastDev = graph?.nodes.filter((n) => n.role === "dev").at(-1);
   expect(lastDev).toMatchObject({ status: "blocked" });
+});
+
+// ---- CYC-598: warnFixRounds warning comment, Notice lifecycle, and round_warned event ----
+
+const makeNoticesReader = (tracker: FakeTracker, store: SqliteStore, now: () => Date) => {
+  const api = new LoopApiHandler({
+    version: "test",
+    startedAt: now(),
+    now,
+    log: () => {},
+    projects: [
+      {
+        projectKey: "CYC",
+        tracker: tracker as unknown as ApiTracker,
+        store,
+        labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+        workers: 1,
+      },
+    ],
+  });
+  return async () =>
+    LoopNoticesListResultSchema.parse(await api.call(LOOP_NOTICES_LIST, { project: "CYC" }))
+      .notices;
+};
+
+test("CYC-598: warns once at round 3 with comment, active Notice, and event, continues running, and clears Notice on done", async () => {
+  const longMinor = "minor detail ".repeat(30);
+  const longQaFail = `${CHECKED}<verdict>${JSON.stringify({
+    pass: false,
+    findings: [
+      {
+        severity: "blocker",
+        where: "packages/core/auth.ts",
+        problem: "critical auth bypass bug",
+        fix: "validate issuer before minting token",
+      },
+      {
+        severity: "major",
+        where: "packages/core/session.ts",
+        problem: "session leak on timeout",
+        fix: "close handle in finally block",
+      },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        severity: "minor",
+        where: `packages/ui/style-${i + 1}.ts`,
+        problem: `${longMinor}#${i + 1}`,
+        fix: "adjust spacing",
+      })),
+      {
+        severity: "minor",
+        where: "packages/ui/tail-only.ts",
+        problem: "TAIL_WARN_MINOR_SENTINEL",
+        fix: "rename local variable",
+      },
+    ],
+  })}</verdict>`;
+
+  // Fails QA at round 0, 1, 2 (enters round 3 -> warns!), passes QA at round 3 -> delivered.
+  const s = setup([ready()], {
+    dev: dones(4),
+    qa: [done(FAIL), done(FAIL), done(longQaFail), done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  let clockMs = new Date("2026-11-25T00:00:00Z").getTime();
+  const notices = makeNoticesReader(s.tracker, s.store, () => new Date(clockMs));
+
+  // Observe Notice while the run is actively executing round 3 (after run.updatedAt advances).
+  let noticesDuringRound3: Awaited<ReturnType<typeof notices>> = [];
+  const origTurn = s.sessions.turn.bind(s.sessions);
+  let devTurns = 0;
+  s.sessions.turn = async (id, prompt, ctx) => {
+    // Advance clock before each turn so run.updatedAt moves past the warning Notice's createdAt.
+    s.advance(10_000);
+    clockMs += 10_000;
+    if (ctx.role === "dev") {
+      devTurns++;
+      if (devTurns === 4) {
+        // Round 3 Dev turn is running; run is active and updatedAt may advance further.
+        noticesDuringRound3 = await notices();
+      }
+    }
+    return origTurn(id, prompt, ctx);
+  };
+
+  const result = await s.pipeline.step();
+  expect(result.status).toBe("delivered");
+  expect((await s.store.load("CYC-1"))?.round).toBe(3);
+
+  // Warning Notice was visible during active round 3.
+  const activeWarn = noticesDuringRound3.filter((n) => n.key === "CYC-1" && n.kind === "stuck");
+  expect(activeWarn).toHaveLength(1);
+  expect(activeWarn[0]?.text).toContain("3");
+  expect(activeWarn[0]?.text).toContain("5");
+
+  // Warning comment was posted once and preserves leading blocker/major findings via head().
+  const warnComments = s.tracker.comments.filter((c) => c.includes("第 3 轮修复"));
+  expect(warnComments).toHaveLength(1);
+  expect(warnComments[0]).toContain("5");
+  expect(warnComments[0]).toContain("将停止自动修复并交给人处理");
+  expect(warnComments[0]).toContain("[blocker] packages/core/auth.ts: critical auth bypass bug");
+  expect(warnComments[0]).toContain("[major] packages/core/session.ts: session leak on timeout");
+  expect(warnComments[0]).not.toContain("TAIL_WARN_MINOR_SENTINEL");
+  expect(warnComments[0]).toMatch(/….*省略/);
+
+  // Structured round_warned event recorded exactly once.
+  const warnEvents = (await s.store.events()).filter((e) => e.kind === "round_warned");
+  expect(warnEvents).toHaveLength(1);
+  expect(warnEvents[0]).toMatchObject({ run: "CYC-1", round: 3, maxFixRounds: 5 });
+
+  // After delivery (phase: done), warning Notice disappears.
+  const afterDone = await notices();
+  expect(afterDone.some((n) => n.key === "CYC-1" && n.kind === "stuck")).toBe(false);
+});
+
+test("CYC-598: warns once at round 3, blocks at round 5, clears warning Notice on Blocked and after round reset", async () => {
+  // Fails QA at rounds 0, 1, 2 (warns at 3), 3, 4, 5 (blocks at 5).
+  const s = setup([ready()], {
+    dev: dones(6),
+    qa: Array.from({ length: 6 }, () => done(FAIL)),
+    review: [],
+  });
+  let clockMs = new Date("2026-11-25T00:00:00Z").getTime();
+  const notices = makeNoticesReader(s.tracker, s.store, () => new Date(clockMs));
+
+  let noticesDuringRound4: Awaited<ReturnType<typeof notices>> = [];
+  const origTurn = s.sessions.turn.bind(s.sessions);
+  let devTurns = 0;
+  s.sessions.turn = async (id, prompt, ctx) => {
+    s.advance(10_000);
+    clockMs += 10_000;
+    if (ctx.role === "dev") {
+      devTurns++;
+      if (devTurns === 5) {
+        // Round 4 Dev turn (after round 3 already ran and updated run.updatedAt): Notice must STILL be visible!
+        noticesDuringRound4 = await notices();
+      }
+    }
+    return origTurn(id, prompt, ctx);
+  };
+
+  const result = await s.pipeline.step();
+  expect(result.status).toBe("blocked");
+  const blockedRun = await s.store.load("CYC-1");
+  expect(blockedRun?.phase).toBe("blocked");
+  expect(blockedRun?.round).toBe(5);
+
+  // Warning Notice persisted through active round 4.
+  expect(noticesDuringRound4.filter((n) => n.key === "CYC-1" && n.kind === "stuck")).toHaveLength(
+    1,
+  );
+
+  // Only ONE warning comment and ONE round_warned event across rounds 3, 4, 5.
+  expect(s.tracker.comments.filter((c) => c.includes("第 3 轮修复"))).toHaveLength(1);
+  expect((await s.store.events()).filter((e) => e.kind === "round_warned")).toHaveLength(1);
+
+  // Once Blocked, the warning Notice disappears (only blocked Notice remains).
+  const whileBlocked = await notices();
+  expect(whileBlocked.some((n) => n.key === "CYC-1" && n.kind === "stuck")).toBe(false);
+  expect(whileBlocked.some((n) => n.key === "CYC-1" && n.kind === "blocked")).toBe(true);
+
+  // If put back in Todo (round reset to 0) and fails once (round = 1), old warning Notice must NOT reappear.
+  const found = s.tracker.issues[0] as Issue;
+  found.columnId = 22;
+  s.sessions.script.dev.push(done(), done());
+  s.sessions.script.qa.push(done(FAIL), done(PASS));
+  s.sessions.script.review = [done(REVIEW_MERGE)];
+  let noticesAfterResetRound1: Awaited<ReturnType<typeof notices>> = [];
+  let resumedDevTurns = 0;
+  s.sessions.turn = async (id, prompt, ctx) => {
+    s.advance(10_000);
+    clockMs += 10_000;
+    if (ctx.role === "dev") {
+      resumedDevTurns++;
+      if (resumedDevTurns === 2) {
+        // After put-back (round 0 -> fail -> round 1): old cycle's round-3 warning must NOT reappear!
+        noticesAfterResetRound1 = await notices();
+      }
+    }
+    return origTurn(id, prompt, ctx);
+  };
+  const resumed = await s.pipeline.step();
+  expect(resumed.status).toBe("delivered");
+  expect(noticesAfterResetRound1.some((n) => n.key === "CYC-1" && n.kind === "stuck")).toBe(false);
+});
+
+test("CYC-598: warns when mixed QA, CI, and PR review failures reach round 3, and clears Notice on done", async () => {
+  const redCi = (headRefOid: string): CiResponse => ({
+    headRefOid,
+    statusCheckRollup: [
+      { name: "check", status: "COMPLETED", conclusion: "SUCCESS" },
+      {
+        name: "browser",
+        status: "COMPLETED",
+        conclusion: "FAILURE",
+        detailsUrl: "https://github.com/o/r/actions/runs/20/job/777",
+      },
+      { name: "integration", status: "COMPLETED", conclusion: "SUCCESS" },
+    ],
+  });
+  // Round 0->1: QA fail; Round 1->2: CI fail; Round 2->3: PR review reject (triggers warn!); Round 3: passes & merges!
+  const s = setup(
+    [ready()],
+    {
+      dev: dones(4),
+      qa: [done(FAIL), done(PASS), done(PASS), done(PASS)],
+      review: [done(REVIEW_REJECT), done(REVIEW_MERGE)],
+    },
+    {},
+    [],
+    {
+      responses: [redCi("sha-2"), greenCi("sha-3"), greenCi("sha-4")],
+      logs: { "777": "browser test failed on line 42" },
+    },
+  );
+  let devTurns = 0;
+  const origTurn = s.sessions.turn.bind(s.sessions);
+  s.sessions.turn = async (id, prompt, ctx) => {
+    const out = await origTurn(id, prompt, ctx);
+    if (ctx.role === "dev") s.world.headSha = `sha-${++devTurns}`;
+    return out;
+  };
+  const result = await settle(s);
+  expect(result.status).toBe("delivered");
+  expect((await s.store.load("CYC-1"))?.round).toBe(3);
+
+  const warnEvents = (await s.store.events()).filter((e) => e.kind === "round_warned");
+  expect(warnEvents).toHaveLength(1);
+  expect(warnEvents[0]).toMatchObject({ run: "CYC-1", round: 3, maxFixRounds: 5, stage: "review" });
+  expect(s.tracker.comments.filter((c) => c.includes("第 3 轮修复"))).toHaveLength(1);
+});
+
+test("CYC-598: warnFixRounds = 0 or >= maxFixRounds triggers no warning comment, Notice, or event", async () => {
+  for (const over of [
+    { maxFixRounds: 5, warnFixRounds: 0 },
+    { maxFixRounds: 5, warnFixRounds: 5 },
+    { maxFixRounds: 4, warnFixRounds: 6 },
+  ]) {
+    const rounds = over.maxFixRounds;
+    const s = setup(
+      [ready()],
+      { dev: dones(rounds + 1), qa: Array.from({ length: rounds + 1 }, () => done(FAIL)) },
+      over,
+    );
+    const result = await s.pipeline.step();
+    expect(result.status).toBe("blocked");
+    expect(s.tracker.comments.some((c) => c.includes("轮修复"))).toBe(false);
+    expect((await s.store.events()).filter((e) => e.kind === "round_warned")).toHaveLength(0);
+    expect(s.store.notices().filter((n) => n.kind === "stuck")).toHaveLength(0);
+  }
+});
+
+test("CYC-598: resetting run.round to 0 hides an active round-warning Notice immediately", async () => {
+  const s = setup([ready()], { dev: [], qa: [] });
+  const now = new Date("2026-11-25T00:00:00Z");
+  const notices = makeNoticesReader(s.tracker, s.store, () => now);
+  const run = await s.store.save({
+    key: "CYC-1",
+    kind: "dev",
+    issueId: 1,
+    issueNumber: 1,
+    title: "Test",
+    phase: "dev",
+    round: 3,
+    worktree: WT,
+    localBranch: "worktree-auto/cyc-1",
+    remoteBranch: "auto/cyc-1",
+    devSessionId: "dev-1",
+    qaSessionId: null,
+    replacedSessions: [],
+    blockedReason: null,
+    resumeFrom: null,
+    findings: "x",
+    cleanedAt: null,
+    cleanupNote: null,
+    startedAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+    dev: {
+      ciRound: 0,
+      ciFailedSha: null,
+      ciWait: null,
+      nodeModulesReleased: false,
+      conflictRound: 0,
+      conflict: null,
+      resolvedFiles: [],
+      reviewSessionId: null,
+      prUrl: null,
+      fullFlowDocs: [],
+    },
+  });
+  s.store.notice("CYC-1", "stuck", "已进入第 3/5 轮修复", "round_warn:CYC-1:0-0:3", {
+    kind: "dev",
+    id: "dev-1",
+  });
+  expect((await notices()).some((n) => n.key === "CYC-1" && n.kind === "stuck")).toBe(true);
+
+  await s.store.save({ ...run, round: 0 });
+  expect((await notices()).some((n) => n.key === "CYC-1" && n.kind === "stuck")).toBe(false);
+});
+
+test("CYC-598: retrying the same fix round does not duplicate warning comment, Notice, or round_warned event", async () => {
+  const s = setup([ready()], { dev: [], qa: [] });
+  const run = { key: "CYC-1" };
+  const target = { id: 1, number: 1 };
+
+  const first = s.store.transaction((tx) =>
+    recordRoundWarn(tx, {
+      run,
+      issue: target,
+      nextRound: 3,
+      maxFixRounds: 5,
+      findings: "[blocker] a.ts: boom",
+      stage: "qa",
+      session: { kind: "dev", id: "dev-1" },
+    }),
+  );
+  const second = s.store.transaction((tx) =>
+    recordRoundWarn(tx, {
+      run,
+      issue: target,
+      nextRound: 3,
+      maxFixRounds: 5,
+      findings: "[blocker] a.ts: boom (retried)",
+      stage: "qa",
+      session: { kind: "dev", id: "dev-1" },
+    }),
+  );
+
+  expect(first).toBe(true);
+  expect(second).toBe(false);
+  expect(s.store.pendingIntents().filter((i) => i.kind === "comment")).toHaveLength(1);
+  expect(s.store.notices().filter((n) => n.kind === "stuck")).toHaveLength(1);
+  expect((await s.store.events()).filter((e) => e.kind === "round_warned")).toHaveLength(1);
+});
+
+test("CYC-598: research flow warns once at round 3, continues, and clears Notice on done", async () => {
+  const RESEARCH_TYPE = 23;
+  const researchDesc = `## 背景
+x
+
+## 要回答的问题
+
+1. 有多少 worktree？
+
+## 方法与范围
+只读本地文件。
+
+## 产出形式
+一份报告。
+
+## 结论
+
+（做完后回填）
+`;
+  const goodReply = `<summary>能删一半。</summary>
+<report>
+## 问题 1
+12 个。依据：\`ls .agents/worktree\`。
+</report>`;
+  const badReply = "<summary>missing report</summary>";
+  const researchWt = join(dir, "wt", "auto", "cyc-1");
+  await mkdir(researchWt, { recursive: true });
+  const s = setup(
+    [issue({ typeId: RESEARCH_TYPE, description: researchDesc })],
+    {
+      dev: [],
+      qa: [],
+      // Fails rule check at round 0, 1, 2 (warns entering round 3!), then passes at round 3 -> QA passes -> done.
+      research: [done(badReply), done(badReply), done(badReply), done(goodReply)],
+      research_qa: [done(PASS)],
+    },
+    {
+      allowedTypeIds: [20, 25, RESEARCH_TYPE],
+      research: {
+        typeId: RESEARCH_TYPE,
+        backlogColumn: 21,
+        folderId: 10,
+        readRoots: ["/repo"],
+        maxFollowups: 5,
+      },
+    },
+  );
+  // Point FakeSessions worktree to the existing researchWt directory.
+  const origCreate = s.sessions.create.bind(s.sessions);
+  s.sessions.create = async (input) => {
+    const out = await origCreate(input);
+    return { ...out, cwd: researchWt };
+  };
+  let clockMs = new Date("2026-11-25T00:00:00Z").getTime();
+  const notices = makeNoticesReader(s.tracker, s.store, () => new Date(clockMs));
+
+  let noticesAtRound3: Awaited<ReturnType<typeof notices>> = [];
+  const origTurn = s.sessions.turn.bind(s.sessions);
+  let researchTurns = 0;
+  s.sessions.turn = async (id, prompt, ctx) => {
+    s.advance(10_000);
+    clockMs += 10_000;
+    if (ctx.role === "research") {
+      researchTurns++;
+      if (researchTurns === 4) noticesAtRound3 = await notices();
+    }
+    return origTurn(id, prompt, ctx);
+  };
+
+  const result = await s.pipeline.step();
+  expect(result.status).toBe("researched");
+  expect(noticesAtRound3.filter((n) => n.key === "CYC-1" && n.kind === "stuck")).toHaveLength(1);
+  expect((await s.store.events()).filter((e) => e.kind === "round_warned")).toHaveLength(1);
+  expect(s.tracker.comments.filter((c) => c.includes("第 3 轮修复"))).toHaveLength(1);
+  expect((await notices()).some((n) => n.key === "CYC-1" && n.kind === "stuck")).toBe(false);
+});
+
+test("CYC-598: CI failure after QA passes at maxFixRounds still retries up to maxCiRetries instead of blocking", async () => {
+  const redCi = (headRefOid: string): CiResponse => ({
+    headRefOid,
+    statusCheckRollup: [
+      { name: "check", status: "COMPLETED", conclusion: "SUCCESS" },
+      {
+        name: "browser",
+        status: "COMPLETED",
+        conclusion: "FAILURE",
+        detailsUrl: "https://github.com/o/r/actions/runs/30/job/888",
+      },
+      { name: "integration", status: "COMPLETED", conclusion: "SUCCESS" },
+    ],
+  });
+  // maxFixRounds = 2: QA fails at round 0 and round 1, passes at round 2 -> first CI fails (ciRound = 0 < maxCiRetries = 2).
+  // Must NOT block on maxFixRounds; should run a CI fix round, pass QA, pass CI, and deliver.
+  const s = setup(
+    [ready()],
+    {
+      dev: dones(4),
+      qa: [done(FAIL), done(FAIL), done(PASS), done(PASS)],
+      review: [done(REVIEW_MERGE)],
+    },
+    { maxFixRounds: 2, warnFixRounds: 1, maxCiRetries: 2 },
+    [],
+    {
+      responses: [redCi("sha-3"), greenCi("sha-4")],
+      logs: { "888": "browser flake on linux" },
+    },
+  );
+  let devTurns = 0;
+  const origTurn = s.sessions.turn.bind(s.sessions);
+  s.sessions.turn = async (id, prompt, ctx) => {
+    const out = await origTurn(id, prompt, ctx);
+    if (ctx.role === "dev") s.world.headSha = `sha-${++devTurns}`;
+    return out;
+  };
+  const result = await settle(s);
+  expect(result.status).toBe("delivered");
+  const saved = await s.store.load("CYC-1");
+  expect(saved?.kind === "dev" ? saved.dev.ciRound : -1).toBe(1);
+});
+
+test("CYC-598: passing a node with a node-level warning does not hide a still-valid run-level warning Notice", async () => {
+  const s = setup([ready()], { dev: [], qa: [] });
+  const now = new Date("2026-11-25T00:00:00Z");
+  const nowIso = now.toISOString();
+  const notices = makeNoticesReader(s.tracker, s.store, () => now);
+  await s.store.save({
+    key: "CYC-1",
+    kind: "dev",
+    issueId: 1,
+    issueNumber: 1,
+    title: "Test",
+    phase: "dev",
+    round: 3,
+    worktree: WT,
+    localBranch: "worktree-auto/cyc-1",
+    remoteBranch: "auto/cyc-1",
+    devSessionId: "dev-1",
+    qaSessionId: null,
+    replacedSessions: [],
+    blockedReason: null,
+    resumeFrom: null,
+    findings: "x",
+    cleanedAt: null,
+    cleanupNote: null,
+    startedAt: nowIso,
+    updatedAt: nowIso,
+    dev: {
+      ciRound: 0,
+      ciFailedSha: null,
+      ciWait: null,
+      nodeModulesReleased: false,
+      conflictRound: 0,
+      conflict: null,
+      resolvedFiles: [],
+      reviewSessionId: null,
+      prUrl: null,
+      fullFlowDocs: [],
+    },
+  });
+  await s.store.saveGraph({
+    runKey: "CYC-1",
+    source: "plan_doc",
+    revision: 1,
+    currentNodeId: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    nodes: [
+      {
+        id: "fix-1",
+        position: 0,
+        origin: "fix",
+        role: "dev",
+        title: "fix-1",
+        goal: "fix",
+        dependsOn: [],
+        filesHint: [],
+        verify: ["bun run check"],
+        status: "passed",
+        sessionId: "dev-2",
+        commitSha: "abc",
+        rounds: 3,
+        lastError: null,
+        summary: "done",
+        verdict: null,
+        report: null,
+        inputs: [],
+        artifacts: [],
+        verdictRef: null,
+        startedAt: nowIso,
+        finishedAt: nowIso,
+      },
+    ],
+  });
+  // Run-level warning written first, then a node-level warning whose node later passed.
+  s.store.notice(
+    "CYC-1",
+    "stuck",
+    "已进入第 3/5 轮修复（run）",
+    "round_warn:CYC-1:0-0:3",
+    undefined,
+  );
+  s.store.notice(
+    "CYC-1",
+    "stuck",
+    "节点 fix-1 已进入第 3/5 轮修复",
+    "round_warn:CYC-1:0-0:node:fix-1:3",
+    { kind: "dev", id: "dev-2" },
+  );
+
+  const visible = (await notices()).filter((n) => n.key === "CYC-1" && n.kind === "stuck");
+  expect(visible).toHaveLength(1);
+  expect(visible[0]?.text).toContain("已进入第 3/5 轮修复（run）");
+});
+
+test("CYC-598: re-claiming a done ticket gets a fresh round-warning comment, Notice, and round_warned event", async () => {
+  const failWith = (problem: string) =>
+    `${CHECKED}<verdict>${JSON.stringify({
+      pass: false,
+      findings: [{ severity: "blocker", where: "src/a.ts", problem, fix: "fix it" }],
+    })}</verdict>`;
+  // Run 1 (maxFixRounds=2, warnFixRounds=1): fails at round 0 (warns at round 1), 1, 2 (blocks) -> canceled -> done.
+  // Run 2: ticket moved back to Todo -> claimed again (claimed=2, resumed=0) -> fails at round 0 (warns at round 1) -> passes -> delivered.
+  const s = setup(
+    [ready()],
+    {
+      dev: dones(3),
+      qa: [
+        done(failWith("RUN1_OLD_FINDING_SENTINEL")),
+        done(failWith("RUN1_R2")),
+        done(failWith("RUN1_BLOCK")),
+      ],
+      review: [],
+    },
+    { maxFixRounds: 2, warnFixRounds: 1 },
+  );
+  let clockMs = new Date("2026-11-25T00:00:00Z").getTime();
+  const notices = makeNoticesReader(s.tracker, s.store, () => new Date(clockMs));
+
+  const run1 = await s.pipeline.step();
+  expect(run1.status).toBe("blocked");
+  expect((await s.store.events()).filter((e) => e.kind === "round_warned")).toHaveLength(1);
+  expect(s.tracker.comments.filter((c) => c.includes("RUN1_OLD_FINDING_SENTINEL"))).toHaveLength(1);
+
+  // Move to Canceled so cleanup finishes the blocked run (phase: "done", worktree removed).
+  const found = s.tracker.issues[0] as Issue;
+  found.columnId = 25;
+  expect((await s.pipeline.step()).status).toBe("idle");
+  expect((await s.store.load("CYC-1"))?.phase).toBe("done");
+
+  // Put ticket back in Todo with `auto` -> engine claims it afresh (`claimed` increments, `resumed` stays 0).
+  found.columnId = 22;
+  s.sessions.script.dev.push(done(), done());
+  s.sessions.script.qa.push(done(failWith("RUN2_FRESH_FINDING_SENTINEL")), done(PASS));
+  s.sessions.script.review.push(done(REVIEW_MERGE));
+
+  let noticesDuringRun2Round1: Awaited<ReturnType<typeof notices>> = [];
+  const origTurn = s.sessions.turn.bind(s.sessions);
+  let run2DevTurns = 0;
+  s.sessions.turn = async (id, prompt, ctx) => {
+    s.advance(10_000);
+    clockMs += 10_000;
+    if (ctx.role === "dev") {
+      run2DevTurns++;
+      if (run2DevTurns === 2) noticesDuringRun2Round1 = await notices();
+    }
+    return origTurn(id, prompt, ctx);
+  };
+
+  const run2 = await s.pipeline.step();
+  expect(run2.status).toBe("delivered");
+
+  // Run 2's active warning Notice must carry Run 2's fresh text, not Run 1's stale text.
+  const activeRun2 = noticesDuringRun2Round1.filter((n) => n.key === "CYC-1" && n.kind === "stuck");
+  expect(activeRun2).toHaveLength(1);
+  expect(activeRun2[0]?.text).toContain("RUN2_FRESH_FINDING_SENTINEL");
+  expect(activeRun2[0]?.text).not.toContain("RUN1_OLD_FINDING_SENTINEL");
+
+  // Two distinct round_warned events and two distinct warning comments (one per claimed run).
+  expect((await s.store.events()).filter((e) => e.kind === "round_warned")).toHaveLength(2);
+  expect(
+    s.tracker.comments.filter(
+      (c) => c.includes("第 1 轮修复") && c.includes("RUN2_FRESH_FINDING_SENTINEL"),
+    ),
+  ).toHaveLength(1);
+  expect((await notices()).some((n) => n.key === "CYC-1" && n.kind === "stuck")).toBe(false);
+});
+
+test("CYC-598: single-command whole-item verify failure over 1500 chars keeps trailing error in nextRound warning and Blocked comments", async () => {
+  const passingNoise = Array.from(
+    { length: 70 },
+    (_, i) => `✓ test case #${i + 1} passed in 1ms`,
+  ).join("\n");
+  const longCmdOutput = `${passingNoise}\nAssertionError: NEXTROUND_TAIL_ERROR_SENTINEL expected true`;
+  expect(longCmdOutput.length).toBeGreaterThan(1800);
+  expect(longCmdOutput.length).toBeLessThan(3000);
+
+  const world: World = {
+    fail: new Set(),
+    calls: [],
+    dirty: false,
+    qaWrites: false,
+    headSha: "abc",
+    ciResponses: [],
+    ciLogs: {},
+    prState: "OPEN",
+    prMerge: [["MERGED", "UNKNOWN"]],
+    mergeTreeOutput: "",
+    ignoredDirs: "",
+  };
+  const baseExec = makeExec(world);
+  const s = setup(
+    [ready()],
+    { dev: dones(3), qa: [] },
+    { maxFixRounds: 2, warnFixRounds: 1, maxVerifyRetries: 0 },
+    [],
+    {},
+    {
+      exec: async (argv, o) => {
+        if (argv.join(" ") === "bun run check") {
+          return { code: 1, output: longCmdOutput, timedOut: false };
+        }
+        return baseExec(argv, o);
+      },
+    },
+  );
+
+  const result = await s.pipeline.step();
+  expect(result.status).toBe("blocked");
+
+  const warnComment = s.tracker.comments.find((c) => c.includes("第 1 轮修复"));
+  expect(warnComment).toBeDefined();
+  expect(warnComment).toContain("`bun run check` failed (exit 1):");
+  expect(warnComment).toContain("NEXTROUND_TAIL_ERROR_SENTINEL");
+
+  const blockedComment = s.tracker.comments.find((c) => c.includes("修复了 2 轮仍未通过"));
+  expect(blockedComment).toBeDefined();
+  expect(blockedComment).toContain("`bun run check` failed (exit 1):");
+  expect(blockedComment).toContain("NEXTROUND_TAIL_ERROR_SENTINEL");
 });

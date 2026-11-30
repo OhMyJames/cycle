@@ -319,4 +319,61 @@ describe("titles, switch and withdrawal", () => {
     m.alert("CYC", notice("blocked", "CYC-1") as Alertable);
     expect(m.shown).toEqual([]);
   });
+
+  test("CYC-598: stuck escalation and stale heartbeat still alert while a round-warning stuck Notice is visible", async () => {
+    const project = {
+      name: "C",
+      projectKey: "CYC",
+      repo: { displayName: "o/r", forge: "github" as const },
+    };
+    const roundWarn: LoopNotice = {
+      ...notice("stuck", "CYC-1"),
+      id: "CYC:notice:10",
+      text: "已进入第 3/5 轮修复（仍在自动运行）",
+    };
+    const staleHeartbeat: LoopNotice = {
+      ...notice("stuck", "CYC-1"),
+      id: "CYC:stuck:CYC-1",
+      text: "no sign of life since 2026-11-26T00:00:00.000Z",
+    };
+    const watchdogEscalation: LoopNotice = {
+      ...notice("stuck", "CYC-1"),
+      id: "CYC:notice:11",
+      text: "任务连续超时两次，守护者不再自动取消，请人工介入。",
+    };
+
+    let answer: LoopNoticesAnswer = { kind: "ok", notices: [] };
+    const alerted: string[] = [];
+    const dismissed: string[] = [];
+    const poller = noticePoller({
+      projects: async () => [project],
+      read: async () => answer,
+      alert: (_p, n) => alerted.push(n.id),
+      dismiss: (_p, n) => dismissed.push(n.id),
+    });
+
+    await poller.tick(); // first read: baseline
+    answer = { kind: "ok", notices: [roundWarn] };
+    await poller.tick();
+    expect(alerted).toEqual(["CYC:notice:10"]);
+
+    // While roundWarn stays up, a stale heartbeat arrives -> must still notify!
+    answer = { kind: "ok", notices: [roundWarn, staleHeartbeat] };
+    await poller.tick();
+    expect(alerted).toEqual(["CYC:notice:10", "CYC:stuck:CYC-1"]);
+
+    // While both stay up, a watchdog escalation arrives -> must still notify!
+    answer = { kind: "ok", notices: [roundWarn, staleHeartbeat, watchdogEscalation] };
+    await poller.tick();
+    expect(alerted).toEqual(["CYC:notice:10", "CYC:stuck:CYC-1", "CYC:notice:11"]);
+
+    // Stable across further polls: no repeats.
+    await poller.tick();
+    expect(alerted).toEqual(["CYC:notice:10", "CYC:stuck:CYC-1", "CYC:notice:11"]);
+
+    // Only the gone Notice is dismissed.
+    answer = { kind: "ok", notices: [staleHeartbeat, watchdogEscalation] };
+    await poller.tick();
+    expect(dismissed).toEqual(["CYC:notice:10"]);
+  });
 });

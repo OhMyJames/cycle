@@ -16,7 +16,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { StepResult } from "../../engine/flow.ts";
-import { Blocked, type FlowHost, type Intake, type OwnRun, tail } from "../../engine/flow.ts";
+import { Blocked, type FlowHost, head, type Intake, type OwnRun, tail } from "../../engine/flow.ts";
 import { GIT_SAFE, gitCleanEnv } from "../../env.ts";
 import { withRepoLock } from "../../git-lock.ts";
 import { isNetworkError } from "../../network.ts";
@@ -535,7 +535,7 @@ export class PlanFlow {
         }
         if (ctx.round.triageRound >= config.maxFixRounds)
           throw new Blocked(
-            `盘点修复了 ${ctx.round.triageRound} 轮仍未通过：${tail(checked.findings.join("；"), 600)}`,
+            `盘点修复了 ${ctx.round.triageRound} 轮仍未通过：${head(checked.findings.join("；"), 600)}`,
           );
         await ctx.save({
           triageRound: ctx.round.triageRound + 1,
@@ -947,7 +947,7 @@ export class PlanFlow {
   ): Promise<void> {
     if (item.round >= this.#d.config.maxFixRounds)
       throw new Blocked(
-        `修复了 ${item.round} 轮仍未通过。最后一次的问题：\n${tail(findings, 1500)}`,
+        `修复了 ${item.round} 轮仍未通过。最后一次的问题：\n${head(findings, 1500)}`,
       );
     await save({ state: "shape", round: item.round + 1, findings });
   }

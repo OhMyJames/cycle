@@ -1,5 +1,6 @@
 import type { CriteriaBook } from "../../criteria.ts";
-import { Blocked, branchOf, type Flow, tail } from "../../engine/flow.ts";
+import type { StoreOps } from "../../db/store.ts";
+import { Blocked, branchOf, type Flow, head, judgeFixRound } from "../../engine/flow.ts";
 import {
   appendQaNode,
   collectUpstreamInputs,
@@ -18,6 +19,7 @@ import {
 import { sessionAgent } from "../../roles.ts";
 import type { RunRecord } from "../../store.ts";
 import { type Issue, SessionLost, type TurnResult } from "../../types.ts";
+import { clipFailureEntries, recordRoundWarn } from "../rounds.ts";
 import { asDev, type DevRun, type FlowHost, type Save, where } from "./context.ts";
 import { docTexts } from "./docs.ts";
 import { scheduleGraphFix } from "./graph.ts";
@@ -207,19 +209,21 @@ export async function qa(
     });
   if (!verdict.pass) {
     // At the round limit nothing is saved by the fix round: keep the node's result before it blocks.
-    if (finished !== undefined && run.round >= config.maxFixRounds) {
+    if (finished !== undefined && judgeFixRound(run.round, config).action === "block") {
       await store.saveGraph(finished);
       await store.event(run.key, "graph_qa_done", { nodeId: node?.id ?? "", verdict: "fail" });
     }
     await nextRound(
       h,
       run,
+      issue,
       `Independent review found:\n${formatFindings(verdict)}`,
       commit,
       "dev",
       {
         fixTitle: "修复独立 QA 审查问题",
         fixVerify: ["bun run check"],
+        stage: "qa",
         ...(finished !== undefined ? { graph: finished } : {}),
       },
     );
@@ -314,14 +318,28 @@ export async function judge(
 export async function nextRound(
   h: FlowHost,
   run: RunRecord,
+  issue: Pick<Issue, "id" | "number">,
   findings: string,
   save: Save,
   to: "dev" | "research" = "dev",
-  graphFix?: { fixTitle: string; fixVerify?: string[]; graph?: TaskGraph },
+  opts?: {
+    fixTitle?: string;
+    fixVerify?: string[];
+    graph?: TaskGraph;
+    stage?: string;
+    failureEntries?: readonly string[];
+    redact?: (text: string) => string;
+    session?: { kind: string; id: string };
+  },
 ): Promise<void> {
   await h.d.store.event(run.key, "round_failed", { round: run.round });
-  if (run.round >= h.d.config.maxFixRounds) {
-    const message = `修复了 ${run.round} 轮仍未通过。最后一次的问题：\n${tail(findings, 1500)}`;
+  const decision = judgeFixRound(run.round, h.d.config);
+  if (decision.action === "block") {
+    const summary =
+      opts?.failureEntries !== undefined
+        ? clipFailureEntries(opts.failureEntries, 1500)
+        : head(findings, 1500);
+    const message = `修复了 ${run.round} 轮仍未通过。最后一次的问题：\n${summary}`;
     // Research put back goes on in the research session with these findings; judging the same reply again would
     // only fail again.
     if (to === "research") {
@@ -330,17 +348,37 @@ export async function nextRound(
     }
     throw new Blocked(message);
   }
+  const warnFor = (session?: { kind: string; id: string }) =>
+    decision.warn
+      ? (tx: StoreOps) => {
+          recordRoundWarn(tx, {
+            run,
+            issue,
+            nextRound: decision.nextRound,
+            maxFixRounds: h.d.config.maxFixRounds,
+            findings: opts?.failureEntries ?? findings,
+            stage: opts?.stage ?? (to === "research" ? "research" : "qa"),
+            ...(opts?.redact !== undefined ? { redact: opts.redact } : {}),
+            ...(session !== undefined ? { session } : {}),
+          });
+        }
+      : undefined;
   if (to === "dev" && run.kind === "dev") {
+    const graphWarn = warnFor(undefined);
     const scheduled = await scheduleGraphFix(h, asDev(run), {
-      title: graphFix?.fixTitle ?? `修复整单问题 #${run.round + 1}`,
+      title: opts?.fixTitle ?? `修复整单问题 #${decision.nextRound}`,
       findings,
-      ...(graphFix?.fixVerify !== undefined ? { verify: graphFix.fixVerify } : {}),
-      ...(graphFix?.graph !== undefined ? { graph: graphFix.graph } : {}),
+      ...(opts?.fixVerify !== undefined ? { verify: opts.fixVerify } : {}),
+      ...(opts?.graph !== undefined ? { graph: opts.graph } : {}),
       save,
+      ...(graphWarn !== undefined ? { also: graphWarn } : {}),
     });
     if (scheduled) return;
   }
-  await save({ phase: to, round: run.round + 1, findings });
+  const fallbackSession =
+    opts?.session ??
+    (to === "dev" && run.devSessionId !== null ? { kind: "dev", id: run.devSessionId } : undefined);
+  await save({ phase: to, round: decision.nextRound, findings }, warnFor(fallbackSession));
 }
 
 export async function newQaSession(
