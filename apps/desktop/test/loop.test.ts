@@ -1419,16 +1419,19 @@ describe("run detail, cancel, intent retry and activity feed", () => {
     expect(await answerRun(undefined, "CYC", "CYC-9")).toEqual({ kind: "no_server" });
   });
 
-  test("cancelLoopRun calls loop/run/cancel and reports behaviour-only outcome", async () => {
+  test("cancelLoopRun calls loop/run/cancel with explicit expect and reports server-verified was_blocked", async () => {
     const socket = sock();
-    let cancelled = true;
-    const server = await fakeLoop(socket, () => ({ result: { cancelled } }));
+    let reply: { result: unknown } | { error: { code: number; data?: { reason: string } } } = {
+      result: { cancelled: true, fromPhase: "active" },
+    };
+    const server = await fakeLoop(socket, () => reply);
     const events: unknown[] = [];
     const track = (e: string, p: unknown) => events.push([e, p]);
     expect(await cancelLoopRun({ socket, actor: () => "小明" }, "CYC", "CYC-9", track)).toEqual({
       kind: "ok",
       cancelled: true,
     });
+    reply = { result: { cancelled: true, fromPhase: "blocked" } };
     expect(
       await cancelLoopRun({ socket, actor: () => "小明" }, "CYC", "CYC-9", track, {
         from: "console",
@@ -1438,7 +1441,41 @@ describe("run detail, cancel, intent retry and activity feed", () => {
       kind: "ok",
       cancelled: true,
     });
-    cancelled = false;
+    // Server says nothing changed (e.g. already ended or older server): was_blocked must be false even from Console.
+    reply = { result: { cancelled: false } };
+    expect(
+      await cancelLoopRun({ socket }, "CYC", "CYC-9", track, {
+        from: "console",
+        wasBlocked: true,
+      }),
+    ).toEqual({
+      kind: "ok",
+      cancelled: false,
+    });
+    // Server cancelled an active turn or omitted fromPhase: was_blocked must be false even if caller passed wasBlocked.
+    reply = { result: { cancelled: true, fromPhase: "active" } };
+    expect(
+      await cancelLoopRun({ socket }, "CYC", "CYC-9", track, {
+        from: "console",
+        wasBlocked: true,
+      }),
+    ).toEqual({
+      kind: "ok",
+      cancelled: true,
+    });
+    // Conflict from server reports conflict and was_blocked: false.
+    reply = { error: { code: -32602, data: { reason: "conflict" } } };
+    expect(
+      await cancelLoopRun({ socket }, "CYC", "CYC-9", track, {
+        from: "console",
+        wasBlocked: true,
+      }),
+    ).toEqual({
+      kind: "failed",
+      reason: "conflict",
+    });
+    // Untrusted/garbage options fall back cleanly without leaking strings.
+    reply = { result: { cancelled: false } };
     expect(
       await cancelLoopRun({ socket }, "CYC", "CYC-9", track, {
         from: "/Users/me/secret",
@@ -1462,11 +1499,24 @@ describe("run detail, cancel, intent retry and activity feed", () => {
       method: "loop/run/cancel",
       params: { project: "CYC", key: "CYC-9", actor: "小明", actorKind: "desktop" },
     });
+    expect(server.asked[1]).toEqual({
+      method: "loop/run/cancel",
+      params: {
+        project: "CYC",
+        key: "CYC-9",
+        actor: "小明",
+        actorKind: "desktop",
+        expect: "blocked",
+      },
+    });
     expect(events).toEqual([
       ["loop_run_cancelled", { result: "ok", from: "drawer", was_blocked: false }],
       ["loop_run_cancelled", { result: "ok", from: "console", was_blocked: true }],
+      ["loop_run_cancelled", { result: "not_running", from: "console", was_blocked: false }],
+      ["loop_run_cancelled", { result: "ok", from: "console", was_blocked: false }],
+      ["loop_run_cancelled", { result: "conflict", from: "console", was_blocked: false }],
       ["loop_run_cancelled", { result: "not_running", from: "drawer", was_blocked: false }],
-      ["loop_run_cancelled", { result: "no_server", from: "console", was_blocked: true }],
+      ["loop_run_cancelled", { result: "no_server", from: "console", was_blocked: false }],
     ]);
     expect(JSON.stringify(events)).not.toContain("CYC-9");
     expect(JSON.stringify(events)).not.toContain("/Users/me/secret");

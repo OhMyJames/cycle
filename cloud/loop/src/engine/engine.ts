@@ -157,6 +157,17 @@ export class Engine {
       : false;
   }
 
+  /** Runs `fn` under `#exclusive` when `key` is not in `#active`, preventing races with `#choose`/`#resume` (CYC-590). */
+  runIfInactive<T>(
+    key: string,
+    fn: () => T | Promise<T>,
+  ): Promise<{ status: "ok"; value: T } | { status: "active" }> {
+    if (this.#active.has(key)) return Promise.resolve({ status: "active" });
+    return this.#exclusive(async () =>
+      this.#active.has(key) ? { status: "active" } : { status: "ok", value: await fn() },
+    );
+  }
+
   /** Takes up one thing: a run to go on with, or else the next work item. Several steps may run at once. */
   async step(): Promise<StepResult> {
     await this.#reloadTuning();
@@ -226,12 +237,8 @@ export class Engine {
     try {
       if ("own" in chosen) return await goOwn(this.#d, chosen.own);
       if (chosen.resume !== undefined) {
-        return await this.#resume(
-          chosen.resume.run,
-          chosen.resume.issue,
-          chosen.resume.byPerson,
-          chosen.resume.woken,
-        );
+        const { run, issue, byPerson, woken } = chosen.resume;
+        return await this.#resume(run, issue, byPerson, woken);
       }
       return await this.#drive(chosen.run, chosen.issue, chosen.book, false);
     } finally {
@@ -367,12 +374,7 @@ export class Engine {
   }
 
   async #cleanup(): Promise<void> {
-    await runCleanup({
-      deps: this.#d,
-      flows: this.#flows,
-      plan: this.#plan,
-      active: this.#active,
-    });
+    await runCleanup({ deps: this.#d, flows: this.#flows, plan: this.#plan, active: this.#active });
   }
 
   /** `--dry-run`: pick and check, and say what would happen. Writes nothing anywhere. */

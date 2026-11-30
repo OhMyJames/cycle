@@ -818,6 +818,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
     "会将这条阻塞运行标记为已结束并从「需要你处理」移除，不会改动工单内容和所在列。",
   "loop.blocked.dismiss.done": "已结束 {id} 的阻塞运行。",
   "loop.blocked.dismiss.alreadyEnded": "{id} 的阻塞运行已经结束。",
+  "loop.blocked.dismiss.unchanged": "{id} 未作改动。当前 Loop 服务可能不支持结束阻塞运行。",
   "loop.notice.stuck": "没有进展",
   "loop.notice.intent_stuck": "写入卡住",
   "loop.notice.supervisor": "监督提醒",

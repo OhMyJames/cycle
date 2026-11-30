@@ -1377,6 +1377,7 @@ describe("loop/operator/actions", () => {
 describe("loop/run/cancel (CYC-484, CYC-590)", () => {
   const cancelTracker = new FakeTracker();
   const activeTurns = new Set<string>();
+  const steppingKeys = new Set<string>();
   let cancelStore: SqliteStore;
   let cancelSock: string;
   let cancelSrv: Awaited<ReturnType<typeof listen>>;
@@ -1439,13 +1440,17 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
           labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
           workers: 1,
           cancelRun: async (key) => activeTurns.delete(key),
+          runIfInactive: async (key, fn) =>
+            steppingKeys.has(key)
+              ? { status: "active" as const }
+              : { status: "ok" as const, value: await fn() },
         },
       ],
     });
   });
   afterAll(() => cancelSrv.close());
 
-  test("ends a blocked run to done, records actor audit/event, removes blocked notice, and does not touch tracker", async () => {
+  test("ends a blocked run to done with expect=blocked, records actor audit/event, removes blocked notice, and does not touch tracker", async () => {
     cancelTracker.seed(301, 4, []);
     cancelTracker.writes.length = 0;
     await cancelStore.save(
@@ -1467,8 +1472,10 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
     const beforeEvents = (await cancelStore.events()).filter((e) => e.run === "CYC-301").length;
 
     clock += 1000;
-    const result = LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-301" })).result);
-    expect(result).toEqual({ cancelled: true });
+    const result = LoopRunCancelResultSchema.parse(
+      (await cancel({ key: "CYC-301", expect: "blocked" })).result,
+    );
+    expect(result).toEqual({ cancelled: true, fromPhase: "blocked" });
 
     const saved = await cancelStore.load("CYC-301");
     expect(saved).toMatchObject({
@@ -1510,7 +1517,7 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
     expect(cancelTracker.issues.get(301)?.columnId).toBe(4);
   });
 
-  test("active run cancel keeps current semantics and return contract without marking done", async () => {
+  test("active run cancel keeps current semantics and return contract without marking done, and never ends a blocked run", async () => {
     await cancelStore.save(run("CYC-302", { phase: "dev", devSessionId: "s-302" }));
     activeTurns.add("CYC-302");
     const beforeActions = cancelStore.actions("CYC-302").length;
@@ -1519,7 +1526,7 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
     const result = LoopRunCancelResultSchema.parse(
       (await cancel({ key: "CYC-302", actor: "ops", actorKind: "operator" })).result,
     );
-    expect(result).toEqual({ cancelled: true });
+    expect(result).toEqual({ cancelled: true, fromPhase: "active" });
     expect(activeTurns.has("CYC-302")).toBe(false);
 
     // Active cancel interrupts the turn; it does not converge the run to done.
@@ -1535,6 +1542,43 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
 
     const events = (await cancelStore.events()).filter((e) => e.run === "CYC-302");
     expect(events).toHaveLength(beforeEvents);
+
+    // Default expect="active" (operator / watchdog / drawer) must NEVER dismiss a blocked run.
+    const blockedRun = await cancelStore.save(
+      run("CYC-306", { phase: "blocked", blockedReason: "needs human", resumeFrom: "dev" }),
+    );
+    expect(
+      LoopRunCancelResultSchema.parse(
+        (await cancel({ key: "CYC-306", actor: "supervisor", actorKind: "supervisor" })).result,
+      ),
+    ).toEqual({ cancelled: false });
+    expect(await cancelStore.load("CYC-306")).toEqual(blockedRun);
+  });
+
+  test("expect=blocked on a run with a live turn does not cancel the turn and returns cancelled:false", async () => {
+    await cancelStore.save(run("CYC-307", { phase: "dev", devSessionId: "s-307" }));
+    activeTurns.add("CYC-307");
+    const result = LoopRunCancelResultSchema.parse(
+      (await cancel({ key: "CYC-307", expect: "blocked" })).result,
+    );
+    expect(result).toEqual({ cancelled: false });
+    expect(activeTurns.has("CYC-307")).toBe(true);
+    expect((await cancelStore.load("CYC-307"))?.phase).toBe("dev");
+    activeTurns.delete("CYC-307");
+  });
+
+  test("expect=blocked refuses with conflict while the engine is actively stepping the key", async () => {
+    const blockedRun = await cancelStore.save(
+      run("CYC-308", { phase: "blocked", blockedReason: "stuck", resumeFrom: "dev" }),
+    );
+    steppingKeys.add("CYC-308");
+    try {
+      const reply = await cancel({ key: "CYC-308", expect: "blocked" });
+      expect(reply.error).toMatchObject({ code: -32602, data: { reason: "conflict" } });
+      expect(await cancelStore.load("CYC-308")).toEqual(blockedRun);
+    } finally {
+      steppingKeys.delete("CYC-308");
+    }
   });
 
   test("done or non-active non-blocked run returns cancelled:false and changes nothing", async () => {
@@ -1544,13 +1588,17 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
     const beforeIdleEvents = (await cancelStore.events()).filter((e) => e.run === "CYC-304").length;
 
     clock += 5000;
-    expect(LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-303" })).result)).toEqual({
+    expect(
+      LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-303", expect: "blocked" })).result),
+    ).toEqual({
       cancelled: false,
     });
     expect(LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-304" })).result)).toEqual({
       cancelled: false,
     });
-    expect(LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-999" })).result)).toEqual({
+    expect(
+      LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-999", expect: "blocked" })).result),
+    ).toEqual({
       cancelled: false,
     });
 
@@ -1575,10 +1623,10 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
     const beforeActions = cancelStore.actions("CYC-305").length;
 
     for (const over of [
-      { key: "CYC-305", actor: undefined },
-      { key: "CYC-305", actor: "" },
-      { key: "CYC-305", actorKind: undefined },
-      { key: "CYC-305", actorKind: "stranger" },
+      { key: "CYC-305", expect: "blocked", actor: undefined },
+      { key: "CYC-305", expect: "blocked", actor: "" },
+      { key: "CYC-305", expect: "blocked", actorKind: undefined },
+      { key: "CYC-305", expect: "blocked", actorKind: "stranger" },
     ]) {
       const reply = await cancel(over);
       expect(reply.error).toMatchObject({ code: -32602, data: { reason: "actor_required" } });

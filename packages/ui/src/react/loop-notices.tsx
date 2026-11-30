@@ -83,14 +83,14 @@ export const joinsSession = (n: LoopNotice): boolean =>
 export type BlockedNoticeActions = {
   /** Opens the ticket drawer directly, even when the notice also names a session. */
   onViewTicket: (identifier: string) => void;
-  /** Requeues the ticket back in Todo (`to_todo`). */
+  /** Starts confirmed requeueing of the ticket back in Todo (`to_todo`). */
   onPutBackInTodo: (identifier: string) => void;
-  /** False when the ticket is already Done or Canceled, hiding Put back in Todo. */
+  /** True only when the board ticket's server-computed actions include `to_todo`. */
   canPutBackInTodo: (identifier: string) => boolean;
   /** Starts confirmed dismissal of the blocked run (`loop/run/cancel`). */
   onDismissRun: (notice: LoopNotice & { identifier: string }) => void;
-  /** Ticket identifier whose blocked action is currently running. */
-  busyIdentifier?: string | undefined;
+  /** Ticket identifiers whose blocked action is currently running. */
+  busyIdentifiers?: ReadonlySet<string> | undefined;
 };
 
 /**
@@ -115,6 +115,7 @@ export function Notices({
 }) {
   const { t } = useI18n();
   const [retrying, setRetrying] = useState<string | undefined>();
+  const [openBlocked, setOpenBlocked] = useState<string | undefined>();
   if (notices.length === 0) return null;
 
   const retry = async (identifier: string) => {
@@ -190,38 +191,48 @@ export function Notices({
                 </Button>
               </div>
             ) : null}
-            {notice.kind === "blocked" && identifier !== null && blockedActions !== undefined ? (
-              <div data-slot="loop-notice-action">
-                <Menu
-                  onAction={(value) => {
-                    if (value === "view") blockedActions.onViewTicket(identifier);
-                    else if (value === "to_todo") blockedActions.onPutBackInTodo(identifier);
-                    else if (value === "dismiss")
-                      blockedActions.onDismissRun({ ...notice, identifier });
-                  }}
-                >
-                  <Tip label={t("loop.blocked.actions", { id: identifier })}>
-                    <MenuTrigger
-                      data-variant="ghost"
-                      data-kind="loop-blocked-actions"
-                      disabled={blockedActions.busyIdentifier === identifier}
-                    >
-                      <MoreIcon size={14} />
-                    </MenuTrigger>
-                  </Tip>
-                  <MenuContent align="end">
-                    <MenuItem value="view">{t("loop.blocked.viewTicket")}</MenuItem>
-                    {blockedActions.canPutBackInTodo(identifier) ? (
-                      <MenuItem value="to_todo">{t("loop.blocked.toTodo")}</MenuItem>
-                    ) : null}
-                    <MenuSeparator />
-                    <MenuItem value="dismiss" data-destructive>
-                      {t("loop.blocked.dismiss")}
-                    </MenuItem>
-                  </MenuContent>
-                </Menu>
-              </div>
-            ) : null}
+            {notice.kind === "blocked" && identifier !== null && blockedActions !== undefined
+              ? (() => {
+                  const isBusy = blockedActions.busyIdentifiers?.has(identifier) === true;
+                  return (
+                    <div data-slot="loop-notice-action">
+                      <Menu
+                        open={openBlocked === identifier && !isBusy}
+                        onOpenChange={(next) =>
+                          setOpenBlocked(next && !isBusy ? identifier : undefined)
+                        }
+                        onAction={(value) => {
+                          if (isBusy) return;
+                          if (value === "view") blockedActions.onViewTicket(identifier);
+                          else if (value === "to_todo") blockedActions.onPutBackInTodo(identifier);
+                          else if (value === "dismiss")
+                            blockedActions.onDismissRun({ ...notice, identifier });
+                        }}
+                      >
+                        <Tip label={t("loop.blocked.actions", { id: identifier })}>
+                          <MenuTrigger
+                            data-variant="ghost"
+                            data-kind="loop-blocked-actions"
+                            aria-disabled={isBusy || undefined}
+                          >
+                            <MoreIcon size={14} />
+                          </MenuTrigger>
+                        </Tip>
+                        <MenuContent align="end">
+                          <MenuItem value="view">{t("loop.blocked.viewTicket")}</MenuItem>
+                          {blockedActions.canPutBackInTodo(identifier) ? (
+                            <MenuItem value="to_todo">{t("loop.blocked.toTodo")}</MenuItem>
+                          ) : null}
+                          <MenuSeparator />
+                          <MenuItem value="dismiss" data-destructive>
+                            {t("loop.blocked.dismiss")}
+                          </MenuItem>
+                        </MenuContent>
+                      </Menu>
+                    </div>
+                  );
+                })()
+              : null}
           </li>
         );
       })}

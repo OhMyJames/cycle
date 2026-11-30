@@ -112,6 +112,11 @@ export type ProjectApi = {
   workers: number;
   /** Cancels an active turn for `key` (CYC-484). */
   cancelRun?: (key: string) => Promise<boolean>;
+  /** Coordinates a blocked-run mutation with the engine's `#exclusive` lock and `#active` set (CYC-590). */
+  runIfInactive?: <T>(
+    key: string,
+    fn: () => T | Promise<T>,
+  ) => Promise<{ status: "ok"; value: T } | { status: "active" }>;
 };
 
 export type LoopApi = {
@@ -1399,39 +1404,56 @@ export class LoopApiHandler {
       throw invalid(missing ? "actor_required" : "invalid_params");
     }
     const { key, actor, actorKind } = p.data;
+    const expect = p.data.expect ?? "active";
     const project = this.#project(p.data.project);
     const db = sqlite(project.store);
-    const activeCancelled = (await project.cancelRun?.(key)) ?? false;
-    if (activeCancelled) {
-      db?.action(key, "run_cancel", { actor, actorKind, cancelled: true });
-      return { cancelled: true };
+    if (expect === "active") {
+      const activeCancelled = (await project.cancelRun?.(key)) ?? false;
+      db?.action(key, "run_cancel", { actor, actorKind, cancelled: activeCancelled });
+      return activeCancelled ? { cancelled: true, fromPhase: "active" } : { cancelled: false };
     }
-    if (db !== null) {
-      const endedBlocked = db.transaction((tx) => {
-        const run = tx.load(key);
-        if (run === undefined || run.phase !== "blocked") {
-          tx.action(key, "run_cancel", { actor, actorKind, cancelled: false });
-          return false;
-        }
-        tx.save({ ...run, phase: "done", blockedReason: null, resumeFrom: null });
-        tx.action(key, "run_cancel", {
+    const finishBlocked = async (): Promise<boolean> => {
+      if (db !== null) {
+        return db.transaction((tx) => {
+          const run = tx.load(key);
+          if (run === undefined || run.phase !== "blocked") {
+            tx.action(key, "run_cancel", { actor, actorKind, cancelled: false });
+            return false;
+          }
+          tx.save({ ...run, phase: "done", blockedReason: null, resumeFrom: null });
+          tx.action(key, "run_cancel", {
+            actor,
+            actorKind,
+            cancelled: true,
+            fromPhase: "blocked",
+          });
+          tx.event(key, "run_cancelled", { actor, actorKind, fromPhase: "blocked" });
+          return true;
+        });
+      }
+      const run = await project.store.load(key);
+      if (run !== undefined && run.phase === "blocked") {
+        await project.store.save({ ...run, phase: "done", blockedReason: null, resumeFrom: null });
+        await project.store.event(key, "run_cancelled", {
           actor,
           actorKind,
-          cancelled: true,
           fromPhase: "blocked",
         });
-        tx.event(key, "run_cancelled", { actor, actorKind, fromPhase: "blocked" });
         return true;
-      });
-      if (endedBlocked) this.#boards.delete(project.projectKey);
-      return { cancelled: endedBlocked };
+      }
+      return false;
+    };
+    let endedBlocked: boolean;
+    if (project.runIfInactive !== undefined) {
+      const guarded = await project.runIfInactive(key, finishBlocked);
+      if (guarded.status === "active") throw invalid("conflict");
+      endedBlocked = guarded.value;
+    } else {
+      endedBlocked = await finishBlocked();
     }
-    const run = await project.store.load(key);
-    if (run !== undefined && run.phase === "blocked") {
-      await project.store.save({ ...run, phase: "done", blockedReason: null, resumeFrom: null });
-      await project.store.event(key, "run_cancelled", { actor, actorKind, fromPhase: "blocked" });
+    if (endedBlocked) {
       this.#boards.delete(project.projectKey);
-      return { cancelled: true };
+      return { cancelled: true, fromPhase: "blocked" };
     }
     return { cancelled: false };
   }

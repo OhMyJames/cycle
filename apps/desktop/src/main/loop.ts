@@ -630,8 +630,8 @@ export const cancelLoopRun = async (
   options?: unknown,
 ): Promise<LoopCancelRunResult> => {
   const from = cancelFromOf(options);
-  const was_blocked = cancelWasBlockedOf(options);
-  const done = (result: LoopCancelRunResult): LoopCancelRunResult => {
+  const expectBlocked = cancelWasBlockedOf(options);
+  const done = (result: LoopCancelRunResult, was_blocked = false): LoopCancelRunResult => {
     track("loop_run_cancelled", {
       result:
         result.kind === "ok"
@@ -654,13 +654,16 @@ export const cancelLoopRun = async (
     key,
     actor: actorOf(loop),
     actorKind: "desktop",
+    ...(expectBlocked ? { expect: "blocked" } : {}),
   });
   if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
   if (called.kind === "error") return done({ kind: "failed", reason: failureOf(called.reason) });
   const parsed = LoopRunCancelResultSchema.safeParse(called.result);
-  return parsed.success
-    ? done({ kind: "ok", cancelled: parsed.data.cancelled })
-    : done({ kind: "failed", reason: "refused" });
+  if (!parsed.success) return done({ kind: "failed", reason: "refused" });
+  return done(
+    { kind: "ok", cancelled: parsed.data.cancelled },
+    parsed.data.cancelled && parsed.data.fromPhase === "blocked",
+  );
 };
 
 /**

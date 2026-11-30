@@ -525,18 +525,27 @@ export const LoopTicketDetailSchema = z.object({
 export type LoopTicketDetail = z.infer<typeof LoopTicketDetailSchema>;
 
 /**
- * `loop/run/cancel` (CYC-484, CYC-590): cancels an active turn of a running ticket, or ends a `blocked` run
- * (`phase = "done"`, clearing `blockedReason` and `resumeFrom`) without touching the tracker. Non-active, non-blocked
- * runs return `{ cancelled: false }` and change nothing.
+ * `loop/run/cancel` (CYC-484, CYC-590): `expect: "active"` (default) cancels an active turn of a running ticket and
+ * never touches a `blocked` run; `expect: "blocked"` ends a `blocked` run (`phase = "done"`, clearing `blockedReason`
+ * and `resumeFrom`) without touching the tracker or cancelling any live turn. Returns `fromPhase` when `cancelled` is
+ * true (absent when false or on older servers).
  */
+export const LoopRunCancelExpectSchema = z.enum(["active", "blocked"]);
+export type LoopRunCancelExpect = z.infer<typeof LoopRunCancelExpectSchema>;
 export const LoopRunCancelParamsSchema = z.object({
   project: z.string().min(1),
   key: z.string().min(1),
   actor: z.string().min(1).max(100),
   actorKind: z.enum(["desktop", "operator", "supervisor"]),
+  /** Which branch the caller intends; defaults to `"active"` for backward compatibility. */
+  expect: LoopRunCancelExpectSchema.optional(),
 });
 export type LoopRunCancelParams = z.infer<typeof LoopRunCancelParamsSchema>;
-export const LoopRunCancelResultSchema = z.object({ cancelled: z.boolean() });
+export const LoopRunCancelResultSchema = z.object({
+  cancelled: z.boolean(),
+  /** Which branch actually ran (`"active"` turn cancelled, or `"blocked"` run ended). Absent when `cancelled` is false or on older servers. */
+  fromPhase: LoopRunCancelExpectSchema.optional(),
+});
 export type LoopRunCancelResult = z.infer<typeof LoopRunCancelResultSchema>;
 
 export const LoopStatusResultSchema = z.object({

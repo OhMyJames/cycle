@@ -217,7 +217,10 @@ export function LoopConsole({
   const [noticeFeedback, setNoticeFeedback] = useState<
     { ok: boolean; message: string } | undefined
   >();
-  const [blockedBusy, setBlockedBusy] = useState<string | undefined>();
+  const [blockedBusy, setBlockedBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const [requeuing, setRequeuing] = useState<
+    { identifier: string; title: string | undefined } | undefined
+  >();
   const [dismissing, setDismissing] = useState<(LoopNotice & { identifier: string }) | undefined>();
   const [problem, setProblem] = useState<string | undefined>();
   const [outcome, setOutcome] = useState<LoopManyResult | undefined>();
@@ -245,12 +248,6 @@ export function LoopConsole({
   const tickets = useMemo(() => {
     const map = new Map<string, LoopTicket>();
     for (const c of columns) for (const tk of c.tickets) map.set(tk.identifier, tk);
-    return map;
-  }, [columns]);
-
-  const ticketStateTypes = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const c of columns) for (const tk of c.tickets) map.set(tk.identifier, c.stateType);
     return map;
   }, [columns]);
 
@@ -342,7 +339,8 @@ export function LoopConsole({
     setOutcome(undefined);
     setProblem(undefined);
     setNoticeFeedback(undefined);
-    setBlockedBusy(undefined);
+    setBlockedBusy(new Set());
+    setRequeuing(undefined);
     setDismissing(undefined);
     setFilter("all");
     setUndoing(undefined);
@@ -383,15 +381,22 @@ export function LoopConsole({
     openTicket(identifier);
   };
 
-  const canPutBackInTodo = (identifier: string) => {
-    const stateType = ticketStateTypes.get(identifier);
-    return stateType !== "completed" && stateType !== "canceled";
-  };
+  const canPutBackInTodo = (identifier: string) =>
+    tickets.get(identifier)?.actions?.includes("to_todo") === true;
 
-  const putBackInTodo = async (identifier: string) => {
+  const setRowBusy = (identifier: string, isBusy: boolean) =>
+    setBlockedBusy((prev) => {
+      const next = new Set(prev);
+      if (isBusy) next.add(identifier);
+      else next.delete(identifier);
+      return next;
+    });
+
+  const confirmPutBackInTodo = async (): Promise<string | undefined> => {
+    if (requeuing === undefined) return undefined;
     const requestedFor = projectKey;
-    setBlockedBusy(identifier);
-    setNoticeFeedback(undefined);
+    const identifier = requeuing.identifier;
+    setRowBusy(identifier, true);
     try {
       const result = await store.actOnLoopTicket(
         requestedFor,
@@ -401,16 +406,16 @@ export function LoopConsole({
         undefined,
         "console",
       );
-      if (shownFor.current !== requestedFor) return;
-      setNoticeFeedback(
-        result.kind === "failed"
-          ? { ok: false, message: t(`loop.fail.${result.reason}`) }
-          : { ok: true, message: t("loop.blocked.toTodo.done", { id: identifier }) },
-      );
-    } finally {
+      if (result.kind === "failed") return t(`loop.fail.${result.reason}`);
       if (shownFor.current === requestedFor) {
-        setBlockedBusy((current) => (current === identifier ? undefined : current));
+        setNoticeFeedback({
+          ok: true,
+          message: t("loop.blocked.toTodo.done", { id: identifier }),
+        });
       }
+      return undefined;
+    } finally {
+      if (shownFor.current === requestedFor) setRowBusy(identifier, false);
     }
   };
 
@@ -418,24 +423,41 @@ export function LoopConsole({
     if (dismissing === undefined) return undefined;
     const requestedFor = projectKey;
     const target = dismissing;
-    const result = await store.cancelLoopRun(requestedFor, target.identifier, {
-      from: "console",
-      wasBlocked: true,
-    });
-    if (result.kind === "failed") {
-      const words = t(`loop.fail.${result.reason}`);
-      if (shownFor.current === requestedFor) setNoticeFeedback({ ok: false, message: words });
-      return words;
-    }
-    if (shownFor.current === requestedFor) {
-      setNoticeFeedback({
-        ok: true,
-        message: result.cancelled
-          ? t("loop.blocked.dismiss.done", { id: target.identifier })
-          : t("loop.blocked.dismiss.alreadyEnded", { id: target.identifier }),
+    setRowBusy(target.identifier, true);
+    try {
+      const result = await store.cancelLoopRun(requestedFor, target.identifier, {
+        from: "console",
+        wasBlocked: true,
       });
+      if (result.kind === "failed") return t(`loop.fail.${result.reason}`);
+      if (shownFor.current === requestedFor) {
+        if (result.cancelled) {
+          setNoticeFeedback({
+            ok: true,
+            message: t("loop.blocked.dismiss.done", { id: target.identifier }),
+          });
+        } else {
+          const latest = store.getState().loop.notices[requestedFor];
+          const gone =
+            latest?.kind === "ok" &&
+            !latest.notices.some((n) => n.kind === "blocked" && n.identifier === target.identifier);
+          setNoticeFeedback(
+            gone
+              ? {
+                  ok: true,
+                  message: t("loop.blocked.dismiss.alreadyEnded", { id: target.identifier }),
+                }
+              : {
+                  ok: false,
+                  message: t("loop.blocked.dismiss.unchanged", { id: target.identifier }),
+                },
+          );
+        }
+      }
+      return undefined;
+    } finally {
+      if (shownFor.current === requestedFor) setRowBusy(target.identifier, false);
     }
-    return undefined;
   };
 
   const togglePick = (identifier: string) =>
@@ -571,13 +593,16 @@ export function LoopConsole({
                   onRetryIntents={retryIntents}
                   blockedActions={{
                     onViewTicket: viewBlockedTicket,
-                    onPutBackInTodo: (id) => void putBackInTodo(id),
+                    onPutBackInTodo: (id) => {
+                      setNoticeFeedback(undefined);
+                      setRequeuing({ identifier: id, title: tickets.get(id)?.title });
+                    },
                     canPutBackInTodo,
                     onDismissRun: (notice) => {
                       setNoticeFeedback(undefined);
                       setDismissing(notice);
                     },
-                    busyIdentifier: blockedBusy,
+                    busyIdentifiers: blockedBusy,
                   }}
                 />
               ) : null}
@@ -873,6 +898,21 @@ export function LoopConsole({
           confirmLabel={t("loop.operator.undo")}
           destructive
           onConfirm={confirmUndo}
+        />
+      ) : null}
+      {requeuing !== undefined ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setRequeuing(undefined);
+          }}
+          title={t("loop.to_todo.title", { id: requeuing.identifier })}
+          description={t("loop.to_todo.body")}
+          {...(requeuing.title !== undefined && requeuing.title !== ""
+            ? { detail: requeuing.title }
+            : {})}
+          confirmLabel={t("loop.act.to_todo")}
+          onConfirm={confirmPutBackInTodo}
         />
       ) : null}
       {dismissing !== undefined ? (
