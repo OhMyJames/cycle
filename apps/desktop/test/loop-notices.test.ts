@@ -16,6 +16,7 @@ const notice = (kind: LoopNotice["kind"], identifier: string): LoopNotice => ({
   identifier,
   text: "",
   session: null,
+  at: "2026-11-26T00:00:00.000Z",
 });
 
 describe("system notifications", () => {

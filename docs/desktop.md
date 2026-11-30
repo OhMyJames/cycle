@@ -105,23 +105,18 @@ type LocationConfig = {
 Loop 项目页的分工(CYC-556):
 
 - **Console**:进项目的默认入口,回答"现在要我做什么、Loop 在做什么"。左边一张列表,顶上可以只看其中一部分:「需要你」(permission、blocked、stuck、intent_stuck、supervisor、review 的 Notice,之后是待批准队列,可整批批准或退回,批准先确认)、「运营 agent 的建议」(`operator` Notice)、「正在做」(在跑的工单一行一张)、「接下来」(第一个待办列里的工单,按优先级)、「今天完成」(今天进入完成列的工单,靠看板给的 `statusSince`,老的 Loop 服务不给时这一组为空)。窗口够宽时,点开的工单停靠在右边,否则是盖在上面的抽屉。
-- **Kanban**:看板,回答"每个 Epic 做到哪了、接下来排什么"。行是泳道(父单和它的子单),列是状态,从 Backlog 到 Done;父单是泳道的头,不再是卡片。待批准的行只保留单张「批准」和「退回」,没有批量选择。版式见 DESIGN.md §4.7。
+- **Kanban**:看板,顶部分段切换 **执行看板(`Board`)**、**需求池(`Backlog`)** 与 **Epic 进度(`Epics`,无父单时不显示)**,分别回答"正在流转的列里各有什么"、"需求池里挑哪张进 Todo / 批哪张草案"与"每个 Epic 整体做到哪了"。版式见 DESIGN.md §4.7。
 - **Timeline**:Loop 的会话时间轴,观测用。
 - **Overview**:跨项目,每个项目一行汇总(运行状态、各列计数、待批准数、「要你处理 N 件」),点一行进该项目的 Console;不再列具体事项。
 - 工单抽屉盖在打开它的页上(Console 或 Kanban),关掉回到那一页;从 Timeline 打开落在 Kanban。系统通知点开工单落在 Console 并打开抽屉。
 
-Kanban 的列和 Backlog 分组(CYC-555):
+Kanban 的三段视图与分组:
 
-- **列的顺序**:按状态从左到右 started(In Progress、In Review、Blocked)→ unstarted(Todo、Paused)→ backlog → completed(Done)→ canceled(Canceled);同一状态内保持服务端顺序。Loop 在做的列因此在最左。待批准计数、工单查找和 `columnRoleOf` 仍用服务端顺序。
-- **默认收起**:completed、canceled 列,以及除第一个以外的 unstarted 列。收起的列是一条窄列,显示列名和数量,整条是按钮(`aria-expanded`),点开后变成普通列,列头有收起按钮。空列不自动收起。展开状态在切换项目时重置,不持久化。「第一个 unstarted 列是 Todo」和 `columnRoleOf` 一样是按位置的约定,不按列名判断;等看板接口给出列的角色(CYC-557)后一起换掉。筛选时收起的列仍收起,数量显示 `n/总数`。
-- **Backlog 分组**:从上到下是待批准的卡片(置顶,不进组,行为不变)→ Epic 组 → 父单在别的列的组 → 不属于任何组的卡片。
-  - Epic 组:Backlog 里被看板上任一工单当作父单的卡片是组头(不看类型名),组内是它在 Backlog 里、不待批准的子单。组间按组头优先级、组内按优先级,都是稳定排序。
-  - 父单不在 Backlog 的子单按父单归组,组头显示父单编号和标题并注明「Epic 在别的列」,点开是父单的抽屉。
-  - 组头有展开/收起按钮、编号、类型、标题、优先级和进度「完成数/总数」(数整块看板上的子单,completed 算完成,canceled 不计)。组默认收起;点标题打开 Epic 的抽屉,点箭头只展开收起。
-- **每张工单只出现一次**:Backlog 里每张工单恰好出现一次,子单不再同时作为父卡上的折叠清单和独立卡片出现(取代 CYC-503 的做法;「Subtasks」清单已删)。非 Backlog 列里的子单是普通卡片,带「↑ 父单编号」;非 Backlog 列里有子单的卡片在脚部只读地显示进度。
-- **分页和筛选**:Backlog 首屏 20 行,「Show N more」每次再加 20 行,一个组算一行。筛选时组头或任一子单匹配则显示该组:组头匹配显示全部子单,否则只显示匹配的子单;有匹配的组筛选期间显示为展开,清掉筛选后回到人设的状态。
-- **卡片**:卡头在编号后显示类型(服务端给的名字原样显示),为 null 时不显示;优先级为 null 时不显示 badge。
-- **埋点**:人点开或收起列、组时发 `loop_board_expanded`(`target`、`expanded`),筛选引起的自动展开不发,见 `docs/analytics.md`。
+- **顶部分段(`Board` / `Backlog` / `Epics`)**:左侧 `SegmentedControl` 在执行看板(`Board`,默认)、整宽需求池(`Backlog`)与 Epic 进度(`Epics`,无父单时不出现)之间切换,各自带计数(`Backlog` 含待批准工单时计数用 `attention` 色提示)。搜索与优先级筛选跨三段共享,计数实时反映匹配数。切换视图发 `loop_board_view_changed`(`view`:`board`/`backlog`/`epics`)。
+- **`Board`(执行看板)**:按工单流转方向从左到右排非 Backlog 列:unstarted(Todo 等)→ started(In Progress、In Review、Blocked)→ completed(Done)→ canceled(Canceled);同一状态内保持服务端顺序。每列独立纵向堆叠卡片(列宽 `14.5rem–18.5rem`,不提供列手动收起/展开),无跨列子网格。标准四列(首个 unstarted、主进行中、review、首个 completed)常驻展开(空列提示「这里没有工单」,Done 直接展示两行紧凑已完成卡片);其余次要列(后续 unstarted、blocked、canceled)仅在有叶子卡片时出现。被其他工单指向的父单不作为列内卡片计数;卡片采用信号优先布局:顶部为类型点/图标、工单号、异常优先警示图标(关联紧急 Notice 或未满足预检时显示,悬停读本地化原因)与三格优先级信号图标,悬停或聚焦时原位切换为紧凑图标操作按钮;底行展示阶段呼吸点加短耗时、执行图进度环加 `passed/total`、弱化的 `↳ 父 Epic 标题` 与在列时长。
+- **`Backlog`(整宽需求池)**:在最大 `66rem` 的单列视野里依次展示:待批准卡片(置顶,显示完整原因与常驻单张「批准」「退回」)→ 各 Epic 折叠卡片组(左箭头专职折叠,点编号或标题打开父单抽屉;显示全看板 `已完成 n/总数` 进度环与组内 Backlog 子单)→ 未归组散单。普通 Backlog 行为定宽工单号加完整单行标题,行尾以绿点标已满足预检、图标标类型与优先级,悬停或聚焦切换图标操作。每组首屏 20 行,支持 `Show N more`。
+- **`Epics`(进度总览)**:按离开工远近列出全部父单卡片,展示进度环、各列张数及名下全部子单当前所在列。
+- **埋点**:人切换视图发 `loop_board_view_changed`(`view`),在 `Backlog` / `Epics` 中手动展开或收起分组时发 `loop_board_expanded`(`target`、`expanded`),筛选引起的自动展开不发,见 `docs/analytics.md`。
 
 当前 workspace 里的会话分组:**Needs you**(`requires_action`)、**Running**(`running`,以及有后台子 agent 的)、然后 Today / Yesterday / Earlier,按本地日界线分,用 `updatedAt`。每个 workspace 默认显示 20 条,"Show N more";有状态的和当前打开的永远显示。
 

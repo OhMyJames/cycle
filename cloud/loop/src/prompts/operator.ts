@@ -40,6 +40,7 @@ export const OPERATOR_OUTPUT = `End your last reply with this block, then any ac
 One paragraph in Chinese: what is wrong, the evidence (a file path, a run key, an event), and what you suggest a person do.
 </diagnosis>
 For a scheduled inspection with nothing to report, write an empty <diagnosis></diagnosis>.
+If you cannot read the export (a command was refused), do not write a diagnosis about it: write one line <unreadable>what was refused</unreadable> and nothing else. Name files by absolute path and run one command at a time: no cd, no &&, no pipes, no globs.
 
 After the closing </diagnosis> you may propose zero or more actions, each as
 <action verb="VERB" run="KEY">body</action>

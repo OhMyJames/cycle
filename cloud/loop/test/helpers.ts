@@ -297,7 +297,10 @@ export class FakeSessions implements Sessions {
     operator: (TurnResult | Error)[];
     createError: Partial<Record<SessionRole, Error | (Error | null)[]>>;
   };
-  constructor(script: Script) {
+  constructor(
+    script: Script,
+    private readonly worktree = WT,
+  ) {
     const createError: Partial<Record<SessionRole, Error | (Error | null)[]>> = {};
     for (const [role, entry] of Object.entries(script.createError ?? {})) {
       createError[role as SessionRole] = Array.isArray(entry) ? [...entry] : entry;
@@ -340,7 +343,7 @@ export class FakeSessions implements Sessions {
     this.titles.push({ id, role: input.role, title: input.title });
     return {
       sessionId: id,
-      cwd: input.role === "dev" || input.role === "research" ? WT : input.cwd,
+      cwd: input.role === "dev" || input.role === "research" ? this.worktree : input.cwd,
       branch: "worktree-auto/cyc-1",
     };
   }

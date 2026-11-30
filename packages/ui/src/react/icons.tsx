@@ -535,3 +535,120 @@ export const WrapIcon = ({ size = 16, ...rest }: IconProps) => (
     </g>
   </Svg>
 );
+
+/** Priority signal: urgent alert box or 3-bar ascending meter (1, 2, or 3 active bars). */
+export const PriorityIcon = ({
+  level,
+  size = 14,
+  ...rest
+}: IconProps & { level: "urgent" | "high" | "medium" | "low" }) => {
+  if (level === "urgent") {
+    return (
+      <Svg size={size} {...rest}>
+        <g>
+          <rect
+            x="2.25"
+            y="2.25"
+            width="11.5"
+            height="11.5"
+            rx="2.5"
+            fill="currentColor"
+            fillOpacity={0.16}
+          />
+          <line x1="8" y1="5.25" x2="8" y2="8.5" />
+          <circle cx="8" cy="11" r="0.95" fill="currentColor" stroke="none" />
+        </g>
+      </Svg>
+    );
+  }
+  const bars = level === "high" ? 3 : level === "medium" ? 2 : 1;
+  return (
+    <Svg size={size} {...rest}>
+      <g fill="currentColor" stroke="none">
+        <rect x="2.25" y="9" width="2.5" height="4.5" rx="0.9" />
+        <rect x="6.75" y="6" width="2.5" height="7.5" rx="0.9" opacity={bars >= 2 ? 1 : 0.24} />
+        <rect x="11.25" y="3" width="2.5" height="10.5" rx="0.9" opacity={bars >= 3 ? 1 : 0.24} />
+      </g>
+    </Svg>
+  );
+};
+
+/** iconmcp: bug (ticket type signal) */
+export const BugIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <g>
+      <rect x="5" y="5.25" width="6" height="7.5" rx="3" />
+      <path d="M6.25 5.25 V4.5 C6.25 3.534 7.034 2.75 8 2.75 C8.966 2.75 9.75 3.534 9.75 4.5 V5.25" />
+      <line x1="2.5" y1="8.5" x2="5" y2="8.5" />
+      <line x1="11" y1="8.5" x2="13.5" y2="8.5" />
+      <path d="M3.25 5.5 L5.15 6.75" />
+      <path d="M12.75 5.5 L10.85 6.75" />
+      <path d="M3.25 11.75 L5.15 10.5" />
+      <path d="M12.75 11.75 L10.85 10.5" />
+    </g>
+  </Svg>
+);
+
+/** iconmcp: corner-down-right (subtask / parent Epic attribution) */
+export const SubtaskIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <g>
+      <path d="M4 3.25 V8.5 C4 9.605 4.895 10.5 6 10.5 H12.25" />
+      <path d="M9.5 7.75 L12.25 10.5 L9.5 13.25" />
+    </g>
+  </Svg>
+);
+
+/** iconmcp: corner-up-left (return to Backlog / return ticket) */
+export const UndoCardIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <g>
+      <path d="M6.5 4.25 L3.5 7.25 L6.5 10.25" />
+      <path d="M3.75 7.25 H9.75 C11.407 7.25 12.75 8.593 12.75 10.25 V12.25" />
+    </g>
+  </Svg>
+);
+
+/** iconmcp: arrow-right (move forward to Todo) */
+export const AdvanceCardIcon = ({ size = 16, ...rest }: IconProps) => (
+  <Svg size={size} {...rest}>
+    <g>
+      <line x1="3" y1="8" x2="12.75" y2="8" />
+      <path d="M8.75 4 L12.75 8 L8.75 12" />
+    </g>
+  </Svg>
+);
+
+/** Circular completion ring for Epics and Task Graph progress (`done/total`). */
+export const ProgressRingIcon = ({
+  done,
+  total,
+  size = 14,
+  ...rest
+}: IconProps & { done: number; total: number }) => {
+  const length = 2 * Math.PI * 5;
+  const part = total > 0 ? Math.min(1, done / total) : 0;
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 14 14"
+      aria-hidden="true"
+      focusable="false"
+      {...rest}
+    >
+      <circle data-part="track" cx={7} cy={7} r={5} fill="none" strokeWidth={2} />
+      <circle
+        data-part="value"
+        cx={7}
+        cy={7}
+        r={5}
+        fill="none"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeDasharray={`${length * part} ${length}`}
+        transform="rotate(-90 7 7)"
+      />
+    </svg>
+  );
+};

@@ -1202,6 +1202,7 @@ export type LoopNotice = {
         kind: string;
         id: string;
     } | null;
+    at?: string;
 };
 export type LoopNoticesAnswer = {
     kind: "ok";

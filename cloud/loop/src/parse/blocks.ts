@@ -159,6 +159,12 @@ export const parseOperatorReply = (
   };
 };
 
+/** The `<unreadable>` block of an operator that could not read the export: why, or null when it wrote none. */
+export const parseOperatorUnreadable = (text: string): string | null => {
+  const why = last(text, "unreadable");
+  return why === null || why === "" ? null : why;
+};
+
 /** An `<action verb="…" run="…">body</action>` as written, before the verb or the target is checked. */
 export type RawOperatorAction = { verb: string | undefined; run: string | undefined; body: string };
 

@@ -22,7 +22,6 @@ import {
   readyDescription,
   type Script,
   type World,
-  WT,
 } from "./helpers.ts";
 
 const RESEARCH_TYPE = 23;
@@ -65,8 +64,11 @@ ${readyDescription}</followup>
 ${fullBug}</followup>`;
 
 let dir: string;
+let researchWt: string;
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "auto-loop-research-"));
+  researchWt = join(dir, "wt", "auto", "cyc-1");
+  await mkdir(researchWt, { recursive: true });
 });
 afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
@@ -106,7 +108,7 @@ const world = (): World => ({
 const setup = (script: Partial<Script>, over = {}, issues: Issue[] = [researchIssue()]) => {
   const cfg = researchConfig(over);
   const tracker = new FakeTracker(issues);
-  const sessions = new FakeSessions({ dev: [], qa: [], ...script });
+  const sessions = new FakeSessions({ dev: [], qa: [], ...script }, researchWt);
   const w = world();
   const clock = { now: () => new Date("2026-11-25T00:00:00Z") };
   const store = SqliteStore.open(cfg.stateDir, () => clock.now());
@@ -589,7 +591,7 @@ test("a Done research run loses its worktree and local branches, with no pull re
   expect(removals(s)).toEqual([]);
   expect((await s.pipeline.step()).status).toBe("idle");
   expect(removals(s)).toEqual([
-    `git worktree remove ${WT}`,
+    `git worktree remove ${researchWt}`,
     "git branch -D worktree-auto/cyc-1",
     "git branch -D auto/cyc-1",
   ]);

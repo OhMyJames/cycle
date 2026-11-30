@@ -33,7 +33,13 @@ import {
   RetryFeedback,
   type RetryIntents,
 } from "./loop-notices.tsx";
-import { ColumnAge, PriorityBadge, TicketStage, useTicketDrawer } from "./loop-ticket.tsx";
+import {
+  ColumnAge,
+  formatEligibility,
+  PriorityBadge,
+  TicketStage,
+  useTicketDrawer,
+} from "./loop-ticket.tsx";
 import { PageGroup } from "./page-layout.tsx";
 import { usePlaceActive } from "./shell.tsx";
 import { StateBlock } from "./state-block.tsx";
@@ -715,24 +721,27 @@ export function LoopConsole({
                 <p data-slot="loop-console-idle">{t("loop.console.next.empty")}</p>
               ) : (
                 <ul data-slot="loop-notice-list">
-                  {next.map((tk) => (
-                    <TicketRow
-                      key={tk.identifier}
-                      kind="next"
-                      identifier={tk.identifier}
-                      ticket={tk}
-                      active={openIdentifier === tk.identifier}
-                      onOpen={openTicket}
-                    >
-                      {tk.eligibility?.ok === false && tk.eligibility.summary ? (
-                        <span data-slot="loop-eligibility" data-ok="false">
-                          <span data-slot="loop-eligibility-dot" aria-hidden="true" />
-                          {tk.eligibility.summary}
-                        </span>
-                      ) : null}
-                      <PriorityBadge priority={tk.priority} />
-                    </TicketRow>
-                  ))}
+                  {next.map((tk) => {
+                    const reason = formatEligibility(tk.eligibility, t);
+                    return (
+                      <TicketRow
+                        key={tk.identifier}
+                        kind="next"
+                        identifier={tk.identifier}
+                        ticket={tk}
+                        active={openIdentifier === tk.identifier}
+                        onOpen={openTicket}
+                      >
+                        {reason !== null ? (
+                          <span data-slot="loop-eligibility" data-ok="false">
+                            <span data-slot="loop-eligibility-dot" aria-hidden="true" />
+                            {reason}
+                          </span>
+                        ) : null}
+                        <PriorityBadge priority={tk.priority} />
+                      </TicketRow>
+                    );
+                  })}
                 </ul>
               )}
             </PageGroup>

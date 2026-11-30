@@ -26,14 +26,17 @@ let gateway: ReturnType<typeof Bun.serve>;
 let base: string;
 let key = generateSigningKey();
 let clock: number;
+let logs: string[];
 const stoppers: (() => void)[] = [];
 
 beforeEach(async () => {
   clock = Date.now();
+  logs = [];
   key = generateSigningKey();
   idp = await startMockIdp({
     user: { sub: "authentik-1", name: "Ada", email: "Ada@Example.com" },
     redirectPaths: [`${PREFIX}/oauth/callback`],
+    requireOfflineAccess: false,
   });
   store = new SqliteGatewayStore(":memory:", { now: () => new Date(clock) });
   let handler: (r: Request) => Promise<Response> = async () =>
@@ -47,7 +50,13 @@ beforeEach(async () => {
     CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET: SECRET,
     CYCLE_GATEWAY_ADMIN_EMAILS: " ada@example.com ",
   });
-  const broker = createOidcBroker({ config, store, key, now: () => clock });
+  const broker = createOidcBroker({
+    config,
+    store,
+    key,
+    now: () => clock,
+    log: (m) => logs.push(m),
+  });
   handler = async (request) => {
     const { pathname } = new URL(request.url);
     if (!pathname.startsWith(`${PREFIX}/`)) return new Response("nope", { status: 404 });
@@ -140,7 +149,9 @@ describe("authorize validation", () => {
   test("a good request redirects upstream; bad ones are refused without redirecting", async () => {
     const ok = await fetch(good(), { redirect: "manual" });
     expect(ok.status).toBe(302);
-    expect(ok.headers.get("location")).toStartWith(`${idp.issuer}authorize`);
+    const loc = ok.headers.get("location") ?? "";
+    expect(loc).toStartWith(`${idp.issuer}authorize`);
+    expect(new URL(loc).searchParams.get("scope")).toBe("openid profile email");
     for (const bad of [
       { redirect_uri: "http://127.0.0.1:5555/other" },
       { redirect_uri: "http://localhost:5555/callback" },
@@ -275,6 +286,28 @@ describe("login", () => {
     idp.controls.deny = true;
     const { callback } = await browserLogin();
     expect(callback?.searchParams.get("error")).toBe("access_denied");
+    expect(logs).toContain("oidc broker upstream authorize error: access_denied");
+  });
+
+  test("an upstream authorize error logs only the error word without descriptions or secrets", async () => {
+    const endpoints = await discover(fetch, base);
+    const cb = catcher();
+    const attempt = newAttempt(cb.redirectUri);
+    const res = await fetch(authorizeUrl(endpoints, client(), attempt), { redirect: "manual" });
+    const upstream = new URL(res.headers.get("location") ?? "");
+    const upstreamState = upstream.searchParams.get("state") ?? "";
+    const back = await fetch(
+      `${base}/oauth/callback?error=invalid_request&error_description=sensitive-free-text&state=${encodeURIComponent(upstreamState)}`,
+      { redirect: "manual" },
+    );
+    expect(back.status).toBe(302);
+    const clientUrl = new URL(back.headers.get("location") ?? "");
+    expect(clientUrl.searchParams.get("error")).toBe("server_error");
+    expect(clientUrl.searchParams.get("state")).toBe(attempt.state);
+    expect(logs).toEqual(["oidc broker upstream authorize error: invalid_request"]);
+    expect(logs.join("\n")).not.toContain("sensitive-free-text");
+    expect(logs.join("\n")).not.toContain(upstreamState);
+    expect(logs.join("\n")).not.toContain(SECRET);
   });
 
   test("an upstream id_token for another nonce is refused", async () => {
@@ -293,6 +326,8 @@ describe("login", () => {
     expect(status).toBe(200);
     expect(cb.seen()?.searchParams.get("error")).toBe("server_error");
     expect(store.listUsers()).toHaveLength(0);
+    expect(logs.some((l) => l.startsWith("oidc broker upstream exchange failed:"))).toBe(true);
+    expect(logs.join("\n")).not.toContain(SECRET);
   });
 });
 

@@ -1725,6 +1725,8 @@ export type LoopNotice = {
   identifier: string | null;
   text: string;
   session: { kind: string; id: string } | null;
+  /** When the Notice was written (ISO), shown as its age; absent from an older app. */
+  at?: string;
 };
 export type LoopNoticesAnswer =
   | { kind: "ok"; notices: LoopNotice[] }

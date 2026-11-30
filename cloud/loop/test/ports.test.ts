@@ -1,9 +1,12 @@
-import { expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { afterEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GIT_SAFE, gitDeliverAuthArgs } from "../src/env.ts";
 import { gitWorkspace } from "../src/ports/git.ts";
 import { githubForge, isCleanStatusError } from "../src/ports/github.ts";
+import { runCommand } from "../src/runner.ts";
 import type { Exec } from "../src/types.ts";
 
 const src = (name: string) => readFile(join(import.meta.dir, "../src", name), "utf8");
@@ -200,4 +203,69 @@ test("isCleanStatusError recognises only GitHub refusing auto-merge on a clean P
   ]) {
     expect(isCleanStatusError(other)).toBe(false);
   }
+});
+
+const tempDirs: string[] = [];
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop() as string, { recursive: true, force: true });
+  }
+});
+
+const makeRepoWithWorktree = async () => {
+  const base = await mkdtemp(join(tmpdir(), "loop-ports-remove-"));
+  tempDirs.push(base);
+  const repoRoot = join(base, "repo");
+  const wt = join(repoRoot, ".agents", "worktree", "auto", "cyc-1");
+  await mkdir(repoRoot, { recursive: true });
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  const git = (args: string[], cwd = repoRoot) =>
+    runCommand(["git", ...args], { cwd, env, timeoutMs: 15_000 });
+  expect((await git(["init", "-b", "main"])).code).toBe(0);
+  expect((await git(["config", "user.name", "Test"])).code).toBe(0);
+  expect((await git(["config", "user.email", "test@example.com"])).code).toBe(0);
+  await writeFile(join(repoRoot, "a.txt"), "hello\n");
+  expect((await git(["add", "a.txt"])).code).toBe(0);
+  expect((await git(["commit", "-m", "init"])).code).toBe(0);
+  expect((await git(["worktree", "add", "-b", "worktree-auto/cyc-1", wt])).code).toBe(0);
+  expect((await git(["branch", "auto/cyc-1", "worktree-auto/cyc-1"])).code).toBe(0);
+  const ws = gitWorkspace({ exec: runCommand, env, repoRoot, remote: "origin" });
+  return { repoRoot, wt, ws, at: { cwd: repoRoot, timeoutMs: 15_000 }, git };
+};
+
+test("workspace.remove prunes and deletes branches when the worktree directory is already gone (CYC-589)", async () => {
+  const { wt, ws, at, git } = await makeRepoWithWorktree();
+  await rm(wt, { recursive: true, force: true });
+  expect(existsSync(wt)).toBe(false);
+
+  expect(await ws.remove(at, wt, ["worktree-auto/cyc-1", "auto/cyc-1"])).toBe("removed");
+  const list = await git(["worktree", "list", "--porcelain"]);
+  expect(list.code).toBe(0);
+  expect(list.output).not.toContain("auto/cyc-1");
+  const branches = await git(["branch", "--list", "worktree-auto/cyc-1", "auto/cyc-1"]);
+  expect(branches.code).toBe(0);
+  expect(branches.output.trim()).toBe("");
+});
+
+test("workspace.remove keeps an existing dirty worktree and its branches", async () => {
+  const { wt, ws, at, git } = await makeRepoWithWorktree();
+  await writeFile(join(wt, "dirty.txt"), "uncommitted\n");
+
+  expect(await ws.remove(at, wt, ["worktree-auto/cyc-1", "auto/cyc-1"])).toBe("dirty");
+  expect(existsSync(wt)).toBe(true);
+  expect(existsSync(join(wt, "dirty.txt"))).toBe(true);
+  const branches = await git(["branch", "--list", "worktree-auto/cyc-1"]);
+  expect(branches.output).toContain("worktree-auto/cyc-1");
+});
+
+test("workspace.remove removes an existing clean worktree and its local branches", async () => {
+  const { wt, ws, at, git } = await makeRepoWithWorktree();
+
+  expect(await ws.remove(at, wt, ["worktree-auto/cyc-1", "auto/cyc-1"])).toBe("removed");
+  expect(existsSync(wt)).toBe(false);
+  const branches = await git(["branch", "--list", "worktree-auto/cyc-1", "auto/cyc-1"]);
+  expect(branches.output.trim()).toBe("");
 });
