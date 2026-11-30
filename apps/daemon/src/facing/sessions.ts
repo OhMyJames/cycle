@@ -157,11 +157,7 @@ export type SessionGuard = {
   }) => Promise<{ cwd: string; additionalDirectories?: string[] | undefined }>;
 };
 
-export const registerSessions = (
-  app: AgentApp,
-  core: Core,
-  guard: SessionGuard = {},
-): void => {
+export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard = {}): void => {
   const cycle = cycleOn(app, core.log);
   app.onRequest(methods.agent.session.new, async ({ params }) => {
     const meta = (params._meta ?? {}) as Record<string, unknown>;
@@ -451,9 +447,10 @@ export const registerSessions = (
     const said =
       (params?._meta as Record<string, unknown> | null | undefined)?.[META.onlyPrompted] === true;
     const page = sessionPage(core.index, params ?? {});
+    const allowListed = guard.allowListed;
     const allowedEntries =
-      guard.allowListed !== undefined
-        ? page.entries.filter(([, entry]) => guard.allowListed!(entry))
+      allowListed !== undefined
+        ? page.entries.filter(([, entry]) => allowListed(entry))
         : page.entries;
     // A session not loaded yet is read from disk to be listed: a few at a time, not one after another (CYCL-261), and
     // not all at once (each read holds its whole log in memory).

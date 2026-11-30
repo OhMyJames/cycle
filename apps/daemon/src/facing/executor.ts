@@ -1,7 +1,11 @@
 // Narrow L1 surface for the outbound cloud Loop executor connection (docs/protocol.md §20, CYC-595).
 // Physically registers only Loop-required methods, enforces `origin.kind === "loop"` and managed-repository
 // boundaries, and refuses all private sessions, terminals, folders, connectors, plugins, and credentials.
-import { type AgentApp, agent as acpAgent, methods } from "@agentclientprotocol/sdk/experimental/v2";
+import {
+  type AgentApp,
+  agent as acpAgent,
+  methods,
+} from "@agentclientprotocol/sdk/experimental/v2";
 import { CYCLE_PROTOCOL_VERSION, CycleErrorCode, META } from "@cycle/protocol";
 import { INVALID_PARAMS, RpcError, sessionNotFound, UNSUPPORTED_VERSION } from "../errors.ts";
 import type { ExecutorRepoResolver } from "../executor-repos.ts";

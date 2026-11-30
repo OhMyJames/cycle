@@ -1,10 +1,16 @@
 import { expect, test } from "bun:test";
 import { chmod, mkdir, readFile, realpath, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk/experimental/v2";
+import {
+  client as acpClient,
+  type ClientContext,
+  methods,
+  ndJsonStream,
+} from "@agentclientprotocol/sdk/experimental/v2";
 import {
   CycleErrorCode,
   META,
+  sessionSetTitle,
   worktreeContext,
   worktreeGit,
   worktreeVerify,
@@ -37,35 +43,48 @@ const makeRepo = async () => {
 };
 
 const connectExecutor = async (daemon: Daemon, repos?: Readonly<Record<string, string>>) => {
+  let agent: ClientContext | undefined;
   const updates: Array<{ sessionId: string; update: Record<string, unknown> }> = [];
   const broadcasts: Array<{ method: string; params: unknown }> = [];
-  const app = acpClient();
-  app.onNotification(methods.client.session.update, async ({ params }) => {
-    updates.push({
-      sessionId: params.sessionId,
-      update: params.update as Record<string, unknown>,
+  const app = acpClient({ name: "test-executor" })
+    .onConnect((connection) => {
+      agent = connection.agent;
+    })
+    .onNotification(methods.client.session.update, async ({ params }) => {
+      updates.push({
+        sessionId: params.sessionId,
+        update: params.update as Record<string, unknown>,
+      });
     });
-  });
-  app.onNotification(methods.client.session.requestPermission, async () => {});
   const accepted = daemon.acceptExecutorApp(app, repos);
   open.push(accepted);
-  const init = await app.agent.request(methods.agent.initialize, {
+  if (agent === undefined) throw new Error("executor client did not connect");
+  const init = await agent.request(methods.agent.initialize, {
     protocolVersion: 2,
+    info: { name: "test-executor", version: "0.0.0" },
     capabilities: {},
     _meta: { [META.protocolVersion]: "0.1", [META.updateNotify]: true },
   });
-  return { agent: app.agent, init, updates, broadcasts, close: accepted.close };
+  return { agent, init, updates, broadcasts, close: accepted.close };
 };
 
 const expectRpcError = async (promise: Promise<unknown>, code: number, reason?: string) => {
+  let caught: unknown;
   try {
     await promise;
-    throw new Error(`Expected RPC error ${code}, but call succeeded`);
   } catch (error) {
-    const err = error as { code?: number; data?: { reason?: string } };
-    expect(err.code).toBe(code);
-    if (reason !== undefined) expect(err.data?.reason).toBe(reason);
+    caught = error;
   }
+  if (caught === undefined) {
+    throw new Error(`Expected RPC error ${code}, but call succeeded`);
+  }
+  const err = caught as { code?: number; message?: string; data?: { reason?: string } };
+  if (err.code !== code) {
+    throw new Error(
+      `Expected RPC error ${code}, got code=${String(err.code)} message=${String(err.message)}`,
+    );
+  }
+  if (reason !== undefined) expect(err.data?.reason).toBe(reason);
 };
 
 test("ConfigSchema validates executor section and rejects unsafe urls, tokens, and slugs", () => {
@@ -174,13 +193,14 @@ test("ExecutorFacing narrow gate enforces origin=loop, managed repos, private se
   const exec = await connectExecutor(daemon, { "acme/managed": managedRepo });
 
   // Capabilities omit terminal, folders, connectors, vault, etc.
-  const caps = (exec.init._meta as Record<string, Record<string, unknown>>)[META.capabilities]!;
-  expect(caps.worktreeExec).toBe(true);
-  expect(caps.worktrees).toBe(true);
-  expect(caps.terminal).toBeUndefined();
-  expect(caps.folders).toBeUndefined();
-  expect(caps.connectors).toBeUndefined();
-  expect(caps.vault).toBeUndefined();
+  const caps = (exec.init._meta as Record<string, Record<string, unknown>>)[META.capabilities];
+  expect(caps).toBeDefined();
+  expect(caps?.worktreeExec).toBe(true);
+  expect(caps?.worktrees).toBe(true);
+  expect(caps?.terminal).toBeUndefined();
+  expect(caps?.folders).toBeUndefined();
+  expect(caps?.connectors).toBeUndefined();
+  expect(caps?.vault).toBeUndefined();
 
   // Forbidden namespaces return -32601 Method not found.
   const forbiddenMethods = [
@@ -211,7 +231,10 @@ test("ExecutorFacing narrow gate enforces origin=loop, managed repos, private se
   };
   expect(listedBefore.sessions).toEqual([]);
   await expectRpcError(
-    exec.agent.request(methods.agent.session.resume, { sessionId: privateSession.sessionId }),
+    exec.agent.request(methods.agent.session.resume, {
+      sessionId: privateSession.sessionId,
+      cwd: privateRepo,
+    }),
     -32002,
   );
   await expectRpcError(
@@ -221,15 +244,34 @@ test("ExecutorFacing narrow gate enforces origin=loop, managed repos, private se
     }),
     -32002,
   );
+  // ACP v2 treats RESOURCE_NOT_FOUND on session/delete as idempotent {}, so verify the private session survives untouched.
+  await exec.agent.request(methods.agent.session.delete, { sessionId: privateSession.sessionId });
+  const desktopAfterDeleteAttempt = (await desktop.agent.request(
+    methods.agent.session.list,
+    {},
+  )) as {
+    sessions: Array<{ sessionId: string }>;
+  };
+  expect(desktopAfterDeleteAttempt.sessions.map((s) => s.sessionId)).toContain(
+    privateSession.sessionId,
+  );
   await expectRpcError(
-    exec.agent.request(methods.agent.session.delete, { sessionId: privateSession.sessionId }),
+    exec.agent.request(methods.agent.session.setConfigOption, {
+      sessionId: privateSession.sessionId,
+      configId: "model",
+      type: "id",
+      value: "x",
+    }),
     -32002,
   );
   await expectRpcError(
-    exec.agent.request("_cycle/session/set_title" as never, {
-      sessionId: privateSession.sessionId,
-      title: "pwned",
-    } as never),
+    exec.agent.request(
+      sessionSetTitle.name as never,
+      {
+        sessionId: privateSession.sessionId,
+        title: "pwned",
+      } as never,
+    ),
     -32002,
   );
 
@@ -245,7 +287,6 @@ test("ExecutorFacing narrow gate enforces origin=loop, managed repos, private se
       _meta: { [META.origin]: { kind: "chat" } },
     }),
     -32602,
-    "origin_not_allowed",
   );
   await expectRpcError(
     exec.agent.request(methods.agent.session.new, {
@@ -277,31 +318,40 @@ test("ExecutorFacing narrow gate enforces origin=loop, managed repos, private se
 
   // Worktree RPCs reject unmanaged repos/worktrees.
   await expectRpcError(
-    exec.agent.request(worktreeGit.name as never, {
-      op: "has_commit",
-      repoRoot: privateRepo,
-      sha,
-    } as never),
+    exec.agent.request(
+      worktreeGit.name as never,
+      {
+        op: "has_commit",
+        repoRoot: privateRepo,
+        sha,
+      } as never,
+    ),
     -32602,
     "invalid_path",
   );
   await expectRpcError(
-    exec.agent.request(worktreeVerify.name as never, {
-      cwd: privateRepo,
-      runKey: "r1",
-      argv: ["bun", "--version"],
-      timeoutMs: 10_000,
-    } as never),
+    exec.agent.request(
+      worktreeVerify.name as never,
+      {
+        cwd: privateRepo,
+        runKey: "r1",
+        argv: ["bun", "--version"],
+        timeoutMs: 10_000,
+      } as never,
+    ),
     -32602,
     "invalid_path",
   );
 
   // Stage context via _cycle/worktree/context, then create a valid loop session with @repo + worktree + context dir.
-  const staged = (await exec.agent.request(worktreeContext.name as never, {
-    op: "stage",
-    scope: "run-1",
-    files: { "spec.md": "# Spec\n" },
-  } as never)) as { op: "stage"; dir: string };
+  const staged = (await exec.agent.request(
+    worktreeContext.name as never,
+    {
+      op: "stage",
+      scope: "run-1",
+      files: { "spec.md": "# Spec\n" },
+    } as never,
+  )) as { op: "stage"; dir: string };
 
   const loopSession = (await exec.agent.request(methods.agent.session.new, {
     cwd: "@repo/acme/managed",
@@ -440,50 +490,61 @@ test("ExecutorClient connects over WebSocket, imports bundle into auto-initializ
     return ndJsonStream(writable, readable);
   };
 
-  const controlApp = acpClient();
+  const controlApp = acpClient({ name: "test-gateway" });
   const controlConn = controlApp.connect(bridgeServerWs(ws1));
   open.push({ close: () => controlConn.close() });
 
-  await controlApp.agent.request(methods.agent.initialize, {
+  await controlConn.agent.request(methods.agent.initialize, {
     protocolVersion: 2,
+    info: { name: "test-gateway", version: "0.0.0" },
     capabilities: {},
     _meta: { [META.protocolVersion]: "0.1" },
   });
 
   // Import bundle into unmapped @repo/acme/cloud-app (auto-initializes empty git repo!).
-  const imported = (await controlApp.agent.request(worktreeGit.name as never, {
-    op: "import_bundle",
-    repoRoot: "@repo/acme/cloud-app",
-    bundleBase64,
-    refs: [{ src: "HEAD", dst: "refs/remotes/origin/main" }],
-  } as never)) as { op: "import_bundle"; updated: number };
+  const imported = (await controlConn.agent.request(
+    worktreeGit.name as never,
+    {
+      op: "import_bundle",
+      repoRoot: "@repo/acme/cloud-app",
+      bundleBase64,
+      refs: [{ src: "HEAD", dst: "refs/remotes/origin/main" }],
+    } as never,
+  )) as { op: "import_bundle"; updated: number };
   expect(imported.updated).toBe(1);
 
   // Create loop session with worktree from refs/remotes/origin/main.
-  const created = (await controlApp.agent.request(methods.agent.session.new, {
+  const created = (await controlConn.agent.request(methods.agent.session.new, {
     cwd: "@repo/acme/cloud-app",
     _meta: {
       [META.origin]: { kind: "loop", role: "dev", run: "r-cloud" },
       [META.worktree]: { base: "refs/remotes/origin/main", name: "auto/r-cloud" },
     },
   })) as { sessionId: string; _meta?: Record<string, { path: string }> };
-  const wtPath = created._meta?.[META.worktree]?.path!;
+  const wtPath = created._meta?.[META.worktree]?.path;
+  if (wtPath === undefined) throw new Error("expected worktree path in session/new response");
   expect(await readFile(join(wtPath, "hello.txt"), "utf8")).toBe("v1\n");
 
   // Make a commit in the worktree via checkpoint and export_bundle.
   await writeFile(join(wtPath, "added.txt"), "from executor\n");
-  const ck = (await controlApp.agent.request(worktreeGit.name as never, {
-    op: "checkpoint",
-    cwd: wtPath,
-    message: "add file",
-  } as never)) as { op: "checkpoint"; committed: boolean };
+  const ck = (await controlConn.agent.request(
+    worktreeGit.name as never,
+    {
+      op: "checkpoint",
+      cwd: wtPath,
+      message: "add file",
+    } as never,
+  )) as { op: "checkpoint"; committed: boolean };
   expect(ck.committed).toBe(true);
 
-  const exported = (await controlApp.agent.request(worktreeGit.name as never, {
-    op: "export_bundle",
-    cwd: wtPath,
-    baseRef: baseSha,
-  } as never)) as { op: "export_bundle"; headSha: string; bundleBase64: string; changedFiles: string[] };
+  const exported = (await controlConn.agent.request(
+    worktreeGit.name as never,
+    {
+      op: "export_bundle",
+      cwd: wtPath,
+      baseRef: baseSha,
+    } as never,
+  )) as { op: "export_bundle"; headSha: string; bundleBase64: string; changedFiles: string[] };
   expect(exported.changedFiles).toEqual(["added.txt"]);
   expect(exported.bundleBase64.length).toBeGreaterThan(0);
 

@@ -178,7 +178,12 @@ export class ExecutorClient {
         clearTimeout(this.#timer);
         this.#timer = undefined;
       }
-    } else if (this.#started && !this.#stopped && this.#ws === undefined && this.#timer === undefined) {
+    } else if (
+      this.#started &&
+      !this.#stopped &&
+      this.#ws === undefined &&
+      this.#timer === undefined
+    ) {
       this.#connectSoon(0);
     }
   }
@@ -193,7 +198,10 @@ export class ExecutorClient {
     this.#ws = undefined;
     const accepted = this.#accepted;
     this.#accepted = undefined;
-    if (ws !== undefined && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      ws !== undefined &&
+      (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
+    ) {
       ws.close(1000, "daemon stopping");
     }
     accepted?.close();
