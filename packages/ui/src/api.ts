@@ -1712,7 +1712,7 @@ export type LoopNotice = {
   identifier: string | null;
   text: string;
   session: { kind: string; id: string } | null;
-  /** ISO time the Notice was raised; absent from an older app. */
+  /** When the Notice was written (ISO), shown as its age; absent from an older app. */
   at?: string;
 };
 export type LoopNoticesAnswer =

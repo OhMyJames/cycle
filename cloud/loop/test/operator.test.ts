@@ -378,6 +378,25 @@ describe("scheduled inspection", () => {
     expect(await again.tick()).toBe(true);
   });
 
+  test("an unreadable export is an operator_failed event, not a Notice, and not a clean inspection", async () => {
+    setup(["<unreadable>cd was refused</unreadable>"]);
+    at(61);
+    expect(await operator.tick()).toBe(true);
+    expect(operatorNotices()).toHaveLength(0);
+    expect(await events("operator_inspected")).toHaveLength(0);
+    const failed = await events("operator_failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ stop: "unreadable", detail: "cd was refused" });
+  });
+
+  test("a diagnosis wins over an <unreadable> block in the same reply", async () => {
+    setup(["<unreadable>x</unreadable><diagnosis>real finding</diagnosis>"]);
+    at(61);
+    await operator.tick();
+    expect(operatorNotices()).toHaveLength(1);
+    expect(await events("operator_failed")).toHaveLength(0);
+  });
+
   test("a truncated diagnosis is a failure, not a clean inspection", async () => {
     setup(["<diagnosis>半截"]);
     at(61);

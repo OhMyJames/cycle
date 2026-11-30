@@ -226,6 +226,14 @@ test("research: reads outside the read roots are denied, and so is one that name
   expect(decide(read(`${W}/README.md`), { role: "research", worktree: W }).decision).toBe("allow");
 });
 
+test("research: cd is not allowed: later relative paths would be read from where it went", () => {
+  each((ctx) => {
+    expect(r(run(`cd ${ROOT}/sub`), ctx)).toBe("deny");
+    expect(r(run("cd && cat .ssh/id_rsa"), ctx)).toBe("deny");
+    expect(r(run(`cd ${ROOT}/sub && cat a.txt`), ctx)).toBe("deny");
+  });
+});
+
 const SECRETS = [
   ".env",
   ".env.local",

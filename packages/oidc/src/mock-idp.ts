@@ -51,9 +51,12 @@ export async function startMockIdp(
     clientId?: string;
     /** Extra redirect paths to accept besides /callback, for a broker whose callback lives under a prefix. */
     redirectPaths?: string[];
+    /** Require `offline_access` in the authorize scope (true for public clients; false for confidential brokers). */
+    requireOfflineAccess?: boolean;
   } = {},
 ): Promise<MockIdp> {
   const clientId = options.clientId ?? "clawdot-team";
+  const requireOfflineAccess = options.requireOfflineAccess ?? true;
   const controls: MockIdp["controls"] = {
     user: options.user ?? { sub: "user-1", name: "Ada Lovelace", email: "ada@example.com" },
     accessSeconds: options.accessSeconds ?? 3600,
@@ -131,7 +134,7 @@ export async function startMockIdp(
         !query.get("code_challenge") ||
         !query.get("state") ||
         !query.get("nonce") ||
-        !(query.get("scope") ?? "").split(" ").includes("offline_access")
+        (requireOfflineAccess && !(query.get("scope") ?? "").split(" ").includes("offline_access"))
       )
         return json(response, 400, { error: "invalid_request" });
       stats.authorized++;
