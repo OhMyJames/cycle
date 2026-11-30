@@ -1030,7 +1030,7 @@ export type AppApi = {
     loopTicket(projectKey: string, identifier: string): Promise<LoopTicketAnswer>;
     loopRun(projectKey: string, identifier: string): Promise<LoopRunAnswer>;
     loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
-    loopDismissBlockedRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
+    loopDismissBlockedRun(projectKey: string, identifier: string): Promise<LoopDismissBlockedRunResult>;
     loopOperatorActions(projectKey: string): Promise<LoopOperatorActionsAnswer>;
     loopUndoOperatorAction(projectKey: string, actionId: number, verb: LoopOperatorVerb): Promise<LoopOperatorUndoResult>;
     loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
@@ -1288,6 +1288,16 @@ export type LoopCancelRunResult = {
 } | {
     kind: "failed";
     reason: LoopActFailure;
+};
+export type LoopDismissFailure = LoopActFailure | "busy" | "unsupported";
+export type LoopDismissBlockedRunResult = {
+    kind: "ok";
+    cancelled: boolean;
+    fromPhase?: LoopCancelRunFromPhase;
+    reason?: "not_blocked";
+} | {
+    kind: "failed";
+    reason: LoopDismissFailure;
 };
 export type LoopOperatorVerb = "cancel_turn" | "restart_run" | "note_dev" | "edit_criteria" | "resolve_conflict";
 export type LoopOperatorAction = {

@@ -1,6 +1,7 @@
 // The Loop page's reads (docs/protocol.md §17): the Projects of the Loop server on this computer, and each Project's
 // board. Both come through main, which asks the Loop server; no itsaplan key is here or in main.
 import type {
+  LoopDismissBlockedRunResult as BridgeDismissBlockedRunResult,
   LoopAction,
   LoopActResult,
   LoopActSurface,
@@ -40,7 +41,7 @@ const isUnsupportedAppMethod = (error: unknown): boolean => {
 };
 
 export type LoopDismissBlockedRunResult =
-  | LoopCancelRunResult
+  | BridgeDismissBlockedRunResult
   | { kind: "failed"; reason: "unsupported_app" };
 
 export type LoopTimelineState =
@@ -496,7 +497,7 @@ export class LoopSlice {
     const result = await this.#kit.bridge.loopDismissBlockedRun(projectKey, identifier).catch(
       (error): LoopDismissBlockedRunResult => ({
         kind: "failed",
-        reason: isUnsupportedAppMethod(error) ? "unsupported_app" : "offline",
+        reason: isUnsupportedAppMethod(error) ? "unsupported_app" : "no_server",
       }),
     );
     if (result.kind === "ok")

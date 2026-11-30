@@ -1374,10 +1374,11 @@ describe("loop/operator/actions", () => {
   });
 });
 
-describe("loop/run/cancel (CYC-484, CYC-590)", () => {
+describe("loop/run/cancel and loop/run/dismiss (CYC-484, CYC-590)", () => {
   const cancelTracker = new FakeTracker();
   const activeTurns = new Set<string>();
   const steppingKeys = new Set<string>();
+  let lockBusy = false;
   let cancelStore: SqliteStore;
   let cancelSock: string;
   let cancelSrv: Awaited<ReturnType<typeof listen>>;
@@ -1400,6 +1401,15 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
 
   const cancel = (over: Record<string, unknown>) =>
     ask("loop/run/cancel", {
+      project: "CYC",
+      key: "CYC-301",
+      actor: "james",
+      actorKind: "desktop",
+      ...over,
+    });
+
+  const dismiss = (over: Record<string, unknown>) =>
+    ask("loop/run/dismiss", {
       project: "CYC",
       key: "CYC-301",
       actor: "james",
@@ -1443,7 +1453,9 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
           runIfInactive: async (key, fn) =>
             steppingKeys.has(key)
               ? { status: "active" as const }
-              : { status: "ok" as const, value: await fn() },
+              : lockBusy
+                ? { status: "busy" as const }
+                : { status: "ok" as const, value: await fn() },
         },
       ],
     });
@@ -1636,5 +1648,76 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
 
     expect(await cancelStore.load("CYC-305")).toEqual(blocked);
     expect(cancelStore.actions("CYC-305")).toHaveLength(beforeActions);
+  });
+
+  test("loop/run/dismiss ends a blocked run, never cancels active turns, and distinguishes conflict vs busy", async () => {
+    cancelTracker.seed(309, 4, []);
+    cancelTracker.writes.length = 0;
+    const blocked = await cancelStore.save(
+      run("CYC-309", {
+        phase: "blocked",
+        blockedReason: "needs human",
+        resumeFrom: "dev",
+        devSessionId: "s-309",
+        cleanedAt: null,
+      }),
+    );
+
+    // Busy lock returns busy (distinct from conflict for an active key) and leaves the run untouched.
+    lockBusy = true;
+    try {
+      const busyReply = await dismiss({ key: "CYC-309" });
+      expect(busyReply.error).toMatchObject({ code: -32602, data: { reason: "busy" } });
+      expect(await cancelStore.load("CYC-309")).toEqual(blocked);
+    } finally {
+      lockBusy = false;
+    }
+
+    // Active key returns conflict and leaves the run untouched.
+    steppingKeys.add("CYC-309");
+    try {
+      const conflictReply = await dismiss({ key: "CYC-309" });
+      expect(conflictReply.error).toMatchObject({ code: -32602, data: { reason: "conflict" } });
+      expect(await cancelStore.load("CYC-309")).toEqual(blocked);
+    } finally {
+      steppingKeys.delete("CYC-309");
+    }
+
+    // Missing/invalid actor returns actor_required.
+    expect((await dismiss({ key: "CYC-309", actor: "" })).error).toMatchObject({
+      code: -32602,
+      data: { reason: "actor_required" },
+    });
+
+    // Idle blocked run converges to done, records action/event, removes notice, leaves tracker untouched.
+    expect((await dismiss({ key: "CYC-309" })).result).toEqual({ dismissed: true });
+    expect(await cancelStore.load("CYC-309")).toMatchObject({
+      phase: "done",
+      blockedReason: null,
+      resumeFrom: null,
+      cleanedAt: null,
+    });
+    expect(cancelTracker.writes).toEqual([]);
+    const afterNotices = LoopNoticesListResultSchema.parse(
+      (await ask("loop/notices/list", { project: "CYC" })).result,
+    ).notices;
+    expect(afterNotices.some((n) => n.key === "CYC-309")).toBe(false);
+
+    // Already done or active turn -> dismissed:false with reason:not_blocked, active turn untouched.
+    expect((await dismiss({ key: "CYC-309" })).result).toEqual({
+      dismissed: false,
+      reason: "not_blocked",
+    });
+    await cancelStore.save(run("CYC-310", { phase: "dev", devSessionId: "s-310" }));
+    activeTurns.add("CYC-310");
+    try {
+      expect((await dismiss({ key: "CYC-310" })).result).toEqual({
+        dismissed: false,
+        reason: "not_blocked",
+      });
+      expect(activeTurns.has("CYC-310")).toBe(true);
+    } finally {
+      activeTurns.delete("CYC-310");
+    }
   });
 });

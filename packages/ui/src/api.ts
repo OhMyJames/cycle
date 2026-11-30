@@ -1442,8 +1442,11 @@ export type AppApi = {
   loopRun(projectKey: string, identifier: string): Promise<LoopRunAnswer>;
   /** Cancels the active turn of a running Loop ticket (`loop/run/cancel`). */
   loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
-  /** Ends a blocked Loop run (`loop/run/cancel` with `expect: "blocked"`, CYC-590). */
-  loopDismissBlockedRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
+  /** Ends a blocked Loop run (`loop/run/dismiss`, CYC-590). Never cancels an active turn. */
+  loopDismissBlockedRun(
+    projectKey: string,
+    identifier: string,
+  ): Promise<LoopDismissBlockedRunResult>;
   /** The operator agent's recent actions from `loop/operator/actions/list` (CYC-567); `unsupported` for an older Loop server. */
   loopOperatorActions(projectKey: string): Promise<LoopOperatorActionsAnswer>;
   /** Takes back an operator action the person confirmed (`loop/operator/actions/undo`); `verb` only labels the event. */
@@ -1786,6 +1789,17 @@ export type LoopCancelRunResult =
       reason?: "not_blocked";
     }
   | { kind: "failed"; reason: LoopActFailure };
+
+/** Why dismissing a blocked run failed: includes `busy` (engine lock busy) and `unsupported` (older Loop server). */
+export type LoopDismissFailure = LoopActFailure | "busy" | "unsupported";
+export type LoopDismissBlockedRunResult =
+  | {
+      kind: "ok";
+      cancelled: boolean;
+      fromPhase?: LoopCancelRunFromPhase;
+      reason?: "not_blocked";
+    }
+  | { kind: "failed"; reason: LoopDismissFailure };
 
 export type LoopOperatorVerb =
   | "cancel_turn"

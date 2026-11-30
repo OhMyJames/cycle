@@ -1232,4 +1232,12 @@ test("loop store forwards console surface and uses dedicated loopDismissBlockedR
     kind: "failed",
     reason: "unsupported_app",
   });
+  // Other rejections from loopDismissBlockedRun map to no_server (never itsaplan "offline").
+  const brokenSocket = withSessions({
+    loopDismissBlockedRun: () => Promise.reject(new Error("socket closed")),
+  });
+  expect(await brokenSocket.store.dismissBlockedLoopRun("CYC", "CYC-590")).toEqual({
+    kind: "failed",
+    reason: "no_server",
+  });
 });

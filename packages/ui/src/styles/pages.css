@@ -3720,7 +3720,7 @@ div[data-slot="loop-notice-open"]:hover {
   border-radius: var(--ui-radius);
 }
 
-[data-kind="loop-console"] [data-slot="loop-notice-action"] {
+[data-kind="loop-console"] [data-slot="loop-notice-action"][data-kind="loop-blocked-action"] {
   display: flex;
   align-items: center;
   padding-inline: 0.25rem;

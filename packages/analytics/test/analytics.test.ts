@@ -331,6 +331,20 @@ describe("the dictionary", () => {
         was_blocked: true,
       }).success,
     ).toBe(true);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "busy",
+        from: "console",
+        was_blocked: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "unsupported",
+        from: "console",
+        was_blocked: false,
+      }).success,
+    ).toBe(true);
     expect(EVENTS.loop_run_cancelled.safeParse({ result: "ok" }).success).toBe(false);
     expect(
       EVENTS.loop_run_cancelled.safeParse({ result: "ok", from: "board", was_blocked: true })

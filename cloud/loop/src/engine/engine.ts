@@ -34,7 +34,7 @@ import { goOwn, openOwn } from "./own.ts";
 import { stopIfMoved, waitingForBlockers } from "./person.ts";
 import { Reconciler, writeIntent } from "./reconcile.ts";
 import { putBackRun } from "./reread.ts";
-import { waitStateOf, wake } from "./waiting.ts";
+import { runWhenIdle, waitStateOf, wake } from "./waiting.ts";
 
 /** What the engine runs with beyond `Deps`: the flows and intakes, made with the host they may use. */
 export type Wiring = {
@@ -158,10 +158,11 @@ export class Engine {
       : false;
   }
 
-  /** Runs `fn` when `key` is inactive and `#exclusive` is idle; never queues behind a step (CYC-590). */
-  async runIfInactive<T>(key: string, fn: () => T | Promise<T>) {
-    if (this.#active.has(key) || this.#exclusiveBusy > 0) return { status: "active" as const };
-    return this.#exclusive(async () => ({ status: "ok" as const, value: await fn() }));
+  /** Runs `fn` when `key` is inactive, waiting briefly for `#exclusive` before returning `busy` (CYC-590). */
+  runIfInactive<T>(key: string, fn: () => T | Promise<T>, waitMs = 1500) {
+    const busy = () => (this.#exclusiveBusy > 0 ? this.#lock : undefined);
+    const run = <R>(r: () => Promise<R>) => this.#exclusive(r);
+    return runWhenIdle(busy, () => this.#active.has(key), run, waitMs, fn);
   }
 
   /** Takes up one thing: a run to go on with, or else the next work item. Several steps may run at once. */

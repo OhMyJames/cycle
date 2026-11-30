@@ -149,21 +149,41 @@ test("runIfInactive refuses while a blocked run is being chosen or resumed by st
       }),
     );
 
-    // 1. While #choose holds #exclusive (before #active.add), runIfInactive returns active immediately without queuing.
+    // 1a. While #choose holds #exclusive longer than waitMs, runIfInactive returns busy (not active) without queuing.
     const stepPromise = engine.step();
     await inChoose;
     let called = false;
-    const immediate = await Promise.race([
-      engine.runIfInactive("CYC-590", () => {
-        called = true;
-        return "dismissed";
-      }),
-      Bun.sleep(200).then(() => "timed_out" as const),
+    const busyResult = await Promise.race([
+      engine.runIfInactive(
+        "CYC-999",
+        () => {
+          called = true;
+          return "dismissed";
+        },
+        20,
+      ),
+      Bun.sleep(300).then(() => "timed_out" as const),
     ]);
-    expect(immediate).toEqual({ status: "active" });
+    expect(busyResult).toEqual({ status: "busy" });
     expect(called).toBe(false);
+
+    // 1b. When #choose releases #exclusive within waitMs:
+    //     - an unrelated idle key proceeds and runs fn;
+    //     - the key that #choose just activated is refused as active without running fn.
+    const waitUnrelated = engine.runIfInactive("CYC-999", () => "after-choose", 500);
+    const waitChosen = engine.runIfInactive(
+      "CYC-590",
+      () => {
+        called = true;
+        return "should-not-run";
+      },
+      500,
+    );
     releaseChoose();
     await inResume;
+    expect(await waitUnrelated).toEqual({ status: "ok", value: "after-choose" });
+    expect(await waitChosen).toEqual({ status: "active" });
+    expect(called).toBe(false);
 
     // 2. While #resume holds #active (after #exclusive released), runIfInactive refuses CYC-590 immediately,
     //    and allows an unrelated key because #exclusive is no longer held.

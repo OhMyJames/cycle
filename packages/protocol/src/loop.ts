@@ -107,6 +107,7 @@ export const LOOP_INTENTS_RETRY = "loop/intents/retry";
 export const LOOP_STATUS = "loop/status";
 export const LOOP_GRAPH_ACT = "loop/graph/act";
 export const LOOP_RUN_CANCEL = "loop/run/cancel";
+export const LOOP_RUN_DISMISS = "loop/run/dismiss";
 export const LOOP_TIMELINE_LIST = "loop/timeline/list";
 export const LOOP_STATS_GET = "loop/stats/get";
 export const LOOP_OPERATOR_ACTIONS_LIST = "loop/operator/actions/list";
@@ -549,6 +550,25 @@ export const LoopRunCancelResultSchema = z.object({
   reason: z.enum(["not_blocked"]).optional(),
 });
 export type LoopRunCancelResult = z.infer<typeof LoopRunCancelResultSchema>;
+
+/**
+ * `loop/run/dismiss` (CYC-590): dedicated method for ending a `blocked` run (`phase = "done"`, clearing
+ * `blockedReason` and `resumeFrom`) without touching the tracker or cancelling any active turn. Older Loop servers
+ * reject this method with `-32601` instead of silently falling through to active-turn `loop/run/cancel`.
+ */
+export const LoopRunDismissParamsSchema = z.object({
+  project: z.string().min(1),
+  key: z.string().min(1),
+  actor: z.string().min(1).max(100),
+  actorKind: z.enum(["desktop", "operator", "supervisor"]),
+});
+export type LoopRunDismissParams = z.infer<typeof LoopRunDismissParamsSchema>;
+export const LoopRunDismissResultSchema = z.object({
+  dismissed: z.boolean(),
+  /** Present (`"not_blocked"`) when no blocked run exists for `key`. */
+  reason: z.enum(["not_blocked"]).optional(),
+});
+export type LoopRunDismissResult = z.infer<typeof LoopRunDismissResultSchema>;
 
 export const LoopStatusResultSchema = z.object({
   version: z.string().min(1),

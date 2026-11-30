@@ -21,3 +21,31 @@ export const wake = async (store: LoopStore, key: string, phase: string): Promis
   });
   await store.event(key, "woken", { phase, on: subjects.join(",") });
 };
+
+/** Waits up to `waitMs` while `busyLock()` returns a lock promise, then runs `fn` under `exclusive` if inactive. */
+export const runWhenIdle = async <T>(
+  busyLock: () => Promise<void> | undefined,
+  active: () => boolean,
+  exclusive: <R>(run: () => Promise<R>) => Promise<R>,
+  waitMs: number,
+  fn: () => T | Promise<T>,
+): Promise<{ status: "ok"; value: T } | { status: "active" } | { status: "busy" }> => {
+  const deadline = Date.now() + waitMs;
+  for (let lock = busyLock(); lock !== undefined; lock = busyLock()) {
+    if (active()) return { status: "active" };
+    const left = deadline - Date.now();
+    if (left <= 0) return { status: "busy" };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      lock,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, left);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+  if (active()) return { status: "active" };
+  return exclusive(async () =>
+    active() ? { status: "active" as const } : { status: "ok" as const, value: await fn() },
+  );
+};

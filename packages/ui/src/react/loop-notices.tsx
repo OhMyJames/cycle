@@ -87,7 +87,7 @@ export type BlockedNoticeActions = {
   onPutBackInTodo: (identifier: string) => void;
   /** True only when the board ticket's server-computed actions include `to_todo`. */
   canPutBackInTodo: (identifier: string) => boolean;
-  /** Starts confirmed dismissal of the blocked run (`loop/run/cancel`). */
+  /** Starts confirmed dismissal of the blocked run (`loop/run/dismiss`). */
   onDismissRun: (notice: LoopNotice & { identifier: string }) => void;
   /** Ticket identifiers whose blocked action is currently running. */
   busyIdentifiers?: ReadonlySet<string> | undefined;
@@ -195,7 +195,7 @@ export function Notices({
               ? (() => {
                   const isBusy = blockedActions.busyIdentifiers?.has(identifier) === true;
                   return (
-                    <div data-slot="loop-notice-action">
+                    <div data-slot="loop-notice-action" data-kind="loop-blocked-action">
                       <Menu
                         open={openBlocked === identifier && !isBusy}
                         onOpenChange={(next) =>
@@ -221,7 +221,7 @@ export function Notices({
                         <MenuContent align="end">
                           <MenuItem value="view">{t("loop.blocked.viewTicket")}</MenuItem>
                           {blockedActions.canPutBackInTodo(identifier) ? (
-                            <MenuItem value="to_todo">{t("loop.blocked.toTodo")}</MenuItem>
+                            <MenuItem value="to_todo">{t("loop.act.to_todo")}</MenuItem>
                           ) : null}
                           <MenuSeparator />
                           <MenuItem value="dismiss" data-destructive>

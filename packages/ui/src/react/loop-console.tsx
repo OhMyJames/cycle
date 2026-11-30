@@ -4,7 +4,7 @@
 // window, the ticket that was picked (the same drawer the board opens, docked); in a narrow one it slides over. It reads what the
 // Loop server answers (Notices, the board, the runs) and writes through a ticket's drawer (`useTicketDrawer`),
 // `loop/intents/retry`, blocked-row actions (`to_todo` via `loop/tickets/act` and dismissing a blocked run via
-// `loopDismissBlockedRun` / `loop/run/cancel` with `expect: "blocked"`, CYC-590), operator action undo
+// `loopDismissBlockedRun` / `loop/run/dismiss`, CYC-590), operator action undo
 // (`loop/operator/actions/undo`), and the batch approve / return of awaiting tickets (CYC-451, CYC-387).
 import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
@@ -429,9 +429,10 @@ export function LoopConsole({
     try {
       const result = await store.dismissBlockedLoopRun(requestedFor, target.identifier);
       if (result.kind === "failed") {
-        return result.reason === "unsupported_app"
-          ? t("loop.blocked.dismiss.unsupportedApp")
-          : t(`loop.fail.${result.reason}`);
+        if (result.reason === "unsupported_app") return t("loop.blocked.dismiss.unsupportedApp");
+        if (result.reason === "unsupported") return t("loop.blocked.dismiss.unsupportedServer");
+        if (result.reason === "busy") return t("loop.blocked.dismiss.busy");
+        return t(`loop.fail.${result.reason}`);
       }
       if (shownFor.current === requestedFor) {
         if (result.cancelled && result.fromPhase === "blocked") {
@@ -442,7 +443,7 @@ export function LoopConsole({
         } else if (result.cancelled) {
           setNoticeFeedback({
             ok: false,
-            message: t("loop.blocked.dismiss.unsupportedServer"),
+            message: t("loop.blocked.dismiss.unexpectedActive"),
           });
         } else if (result.reason === "not_blocked") {
           setNoticeFeedback({
