@@ -447,12 +447,15 @@ export class Daemon {
   acceptExecutor(
     stream: Stream,
     repos?: Readonly<Record<string, string>>,
+    options?: { onInitialized?: () => void },
   ): { closed: Promise<void>; close: () => void } {
     const holder: { value?: ClientConn } = {};
     const resolver = new ExecutorRepoResolver({ dataDir: this.#dataDir, repos });
-    return this.#register(holder, executorFacing(this.#core, holder, resolver).connect(stream), {
-      executor: true,
-    });
+    return this.#register(
+      holder,
+      executorFacing(this.#core, holder, resolver, options).connect(stream),
+      { executor: true },
+    );
   }
 
   /** Serves an in-process executor client app over `ExecutorFacing`. For tests. */

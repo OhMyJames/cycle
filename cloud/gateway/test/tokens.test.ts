@@ -237,6 +237,81 @@ describe("tokens", () => {
     expect((await ok.json()) as { scopes: string[] }).toMatchObject({ scopes: ["models:read"] });
   });
 
+  test("rejects loop:executor tokens on /v1/me, /v1/tokens, and DELETE /v1/tokens/:id with 403", async () => {
+    const admin = store.upsertIdentityUser({
+      provider: "authentik",
+      subject: "adm-exec",
+      email: "adm-exec@x.io",
+      name: "adm",
+      adminEmails: ["adm-exec@x.io"],
+    });
+    const execToken = "cyc_gw_admin_executor_only_token";
+    const { token: execRec } = store.mintGatewayTokenReplacingLabel({
+      userId: admin.id,
+      label: "mac-mini",
+      tokenHash: sha256Hex(execToken),
+      scopes: ["loop:executor"],
+    });
+    const normal = await mint(access(admin.id), "laptop");
+
+    expect((await call("GET", "/v1/me", execToken)).status).toBe(403);
+    expect((await call("GET", "/v1/tokens", execToken)).status).toBe(403);
+    expect((await call("POST", "/v1/tokens", execToken, { label: "stolen" })).status).toBe(403);
+    expect((await call("DELETE", `/v1/tokens/${normal.id}`, execToken)).status).toBe(403);
+    expect(store.getGatewayToken(normal.id)?.revokedAt).toBeNull();
+    expect(store.getGatewayToken(execRec.id)?.lastUsedAt).toBeNull();
+
+    // Default authenticate() fails closed; explicit allowExecutorToken opts in for /loop/executor only.
+    const req = new Request("https://cycle.test/gateway/loop/executor", {
+      headers: { authorization: `Bearer ${execToken}` },
+    });
+    expect(auth.authenticate(req)).toBeNull();
+    expect(auth.authenticateDetailed(req)).toEqual({ ok: false, reason: "forbidden_scope" });
+    expect(auth.authenticateDetailed(req, { allowExecutorToken: true })).toMatchObject({
+      ok: true,
+      ctx: { user: admin, authKind: "gateway_token", tokenId: execRec.id },
+    });
+  });
+
+  test("label replacement is scope-aware so normal tokens never revoke executor tokens of the same label", async () => {
+    const admin = store.upsertIdentityUser({
+      provider: "authentik",
+      subject: "adm-label",
+      email: "adm-label@x.io",
+      name: "adm",
+      adminEmails: ["adm-label@x.io"],
+    });
+    const { token: execRec } = store.mintGatewayTokenReplacingLabel({
+      userId: admin.id,
+      label: "mac-mini",
+      tokenHash: sha256Hex("cyc_gw_exec_same_label"),
+      scopes: ["loop:executor"],
+    });
+
+    // Minting a normal token with the same label leaves the executor token active.
+    const normal1 = await mint(access(admin.id), "mac-mini");
+    expect(store.getGatewayToken(execRec.id)?.revokedAt).toBeNull();
+    expect(store.getGatewayToken(normal1.id)?.revokedAt).toBeNull();
+
+    // Minting another normal token with the same label revokes only the previous normal token.
+    const normal2 = await mint(access(admin.id), "mac-mini");
+    expect(store.getGatewayToken(execRec.id)?.revokedAt).toBeNull();
+    expect(store.getGatewayToken(normal1.id)?.revokedAt).not.toBeNull();
+    expect(store.getGatewayToken(normal2.id)?.revokedAt).toBeNull();
+
+    // Replacing the executor token revokes only the previous executor token, not the normal token.
+    const { token: execRec2, revokedCount } = store.mintGatewayTokenReplacingLabel({
+      userId: admin.id,
+      label: "mac-mini",
+      tokenHash: sha256Hex("cyc_gw_exec_same_label_2"),
+      scopes: ["loop:executor"],
+    });
+    expect(revokedCount).toBe(1);
+    expect(store.getGatewayToken(execRec.id)?.revokedAt).not.toBeNull();
+    expect(store.getGatewayToken(execRec2.id)?.revokedAt).toBeNull();
+    expect(store.getGatewayToken(normal2.id)?.revokedAt).toBeNull();
+  });
+
   test("non-/v1 paths are not handled; wrong methods are 405", async () => {
     const jwt = access(user("a").id);
     expect(await api.handle(new Request("https://cycle.test/x"), "/x")).toBeNull();

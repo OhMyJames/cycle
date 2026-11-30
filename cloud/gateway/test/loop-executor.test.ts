@@ -12,6 +12,10 @@ import {
 } from "@cycle/loop";
 import { loadConfig } from "../src/config.ts";
 import { generateSigningKey, signJwt } from "../src/keys.ts";
+import {
+  EXECUTOR_BACKPRESSURE_LIMIT_BYTES,
+  EXECUTOR_MAX_PAYLOAD_BYTES,
+} from "../src/loop-executor.ts";
 import { ACCESS_TOKEN_AUDIENCE, sha256Hex } from "../src/oidc-broker.ts";
 import { createGatewayApp } from "../src/server.ts";
 import { SqliteGatewayStore } from "../src/store/sqlite.ts";
@@ -424,5 +428,90 @@ describe("WSS /loop/executor auth, revocation, and end-to-end daemon drive", () 
     // Verify commit landed in /data/loop/repos/acme/demo/delivery.git AND remote.git
     expect(git(deliveryRepo.dir, "rev-parse", "refs/loop/loop/demo-1")).toBe(featureSha);
     expect(git(remoteDir, "rev-parse", "refs/heads/loop/demo-1")).toBe(featureSha);
+  });
+
+  test("configures >=64 MiB payload/backpressure limits and drops closed queued channels before waitForChannel", async () => {
+    const dataDir = makeTempDir();
+    const store = new SqliteGatewayStore(":memory:");
+    const key = generateSigningKey();
+    const config = loadConfig(
+      {
+        CYCLE_GATEWAY_BASE_URL: "http://127.0.0.1:0/gateway",
+        CYCLE_GATEWAY_DATA_DIR: dataDir,
+        CYCLE_GATEWAY_UPSTREAM_ISSUER: "https://auth.test/application/o/cycle-gateway/",
+        CYCLE_GATEWAY_UPSTREAM_CLIENT_ID: "cid",
+        CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET: "secret",
+      },
+      { mkdir: true },
+    );
+
+    const app = await createGatewayApp({ config, store, key, executorHeartbeatMs: 15_000 });
+    expect(app.websocket.maxPayloadLength).toBe(EXECUTOR_MAX_PAYLOAD_BYTES);
+    expect(app.websocket.maxPayloadLength).toBeGreaterThanOrEqual(64 * 1024 * 1024);
+    expect(app.websocket.backpressureLimit).toBe(EXECUTOR_BACKPRESSURE_LIMIT_BYTES);
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: app.fetch,
+      websocket: app.websocket,
+    });
+    cleanups.push(async () => {
+      await app.close();
+      server.stop(true);
+      store.close();
+    });
+
+    const admin = store.upsertIdentityUser({
+      provider: "authentik",
+      subject: "adm-queue",
+      email: "adm-queue@example.com",
+      name: "Admin",
+      adminEmails: ["adm-queue@example.com"],
+    });
+    const execToken = "cyc_gw_queue_exec_token";
+    store.mintGatewayTokenReplacingLabel({
+      userId: admin.id,
+      label: "mac-mini-q",
+      tokenHash: sha256Hex(execToken),
+      scopes: [EXECUTOR_TOKEN_SCOPE],
+    });
+
+    // Connect a queued WebSocket and close it BEFORE sharedClient starts waiting for a channel.
+    const wsUrl = `ws://127.0.0.1:${server.port}/gateway/loop/executor`;
+    const deadWs = new WebSocket(wsUrl, {
+      headers: { Authorization: `Bearer ${execToken}` },
+    } as unknown as string[]);
+    await new Promise<void>((resolve, reject) => {
+      deadWs.addEventListener("open", () => resolve());
+      deadWs.addEventListener("error", () => reject(new Error("deadWs failed to open")));
+    });
+    expect(app.executorHub.listConnectedExecutors()[0]?.queued).toBe(true);
+    deadWs.close(1000, "gone");
+    await waitUntil(() => app.executorHub.listConnectedExecutors().length === 0, 2_000);
+
+    // Now start sharedClient and a real daemon; it must skip the dead channel and connect immediately.
+    const daemonDataDir = makeTempDir("gw-daemon-q-");
+    const daemon = await Daemon.start({ dataDir: daemonDataDir, agents: [] });
+    const execClient = new ExecutorClient({
+      daemon,
+      dataDir: daemonDataDir,
+      config: {
+        gatewayUrl: `http://127.0.0.1:${server.port}/gateway`,
+        token: execToken,
+      },
+      initialBackoffMs: 25,
+      maxBackoffMs: 100,
+    });
+    cleanups.push(async () => {
+      await execClient.close();
+      await daemon.close();
+    });
+
+    app.executorHub.sharedClient.startInBackground();
+    execClient.start();
+    await waitUntil(() => app.executorHub.sharedClient.state === "connected", 5_000);
+    expect(app.executorHub.listConnectedExecutors()).toHaveLength(1);
+    expect(app.executorHub.listConnectedExecutors()[0]?.queued).toBeUndefined();
   });
 });

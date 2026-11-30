@@ -11,6 +11,8 @@ import { errorText, type Logger, silentLogger } from "./logger.ts";
 
 const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
+const DEFAULT_STABLE_RESET_MS = 10_000;
+const EXECUTOR_REVOKED_CLOSE_CODE = 4001;
 
 /** Converts a validated gateway HTTP(S) base URL to its `ws(s)://.../loop/executor` endpoint. */
 export const executorWsUrl = (gatewayUrl: string): string => {
@@ -130,6 +132,8 @@ export type ExecutorClientOptions = {
   log?: Logger;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
+  /** Minimum open duration (without `initialize`) before reconnect backoff resets. */
+  stableResetMs?: number;
 };
 
 /**
@@ -144,6 +148,7 @@ export class ExecutorClient {
   readonly #log: Logger;
   readonly #initialBackoffMs: number;
   readonly #maxBackoffMs: number;
+  readonly #stableResetMs: number;
 
   #started = false;
   #stopped = false;
@@ -161,6 +166,7 @@ export class ExecutorClient {
     this.#log = options.log ?? silentLogger;
     this.#initialBackoffMs = options.initialBackoffMs ?? DEFAULT_INITIAL_BACKOFF_MS;
     this.#maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+    this.#stableResetMs = options.stableResetMs ?? DEFAULT_STABLE_RESET_MS;
     this.#backoffMs = this.#initialBackoffMs;
   }
 
@@ -253,24 +259,46 @@ export class ExecutorClient {
     }
     this.#ws = ws;
 
-    await new Promise<void>((resolve) => {
+    const closeCode = await new Promise<number | undefined>((resolve) => {
       let settled = false;
-      const done = () => {
+      let healthy = false;
+      let stableTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearStable = () => {
+        if (stableTimer !== undefined) {
+          clearTimeout(stableTimer);
+          stableTimer = undefined;
+        }
+      };
+      const done = (code?: number) => {
         if (settled) return;
         settled = true;
+        clearStable();
         if (this.#ws === ws) this.#ws = undefined;
-        resolve();
+        // Reset backoff only after `initialize` succeeded or the connection stayed up past `stableResetMs`,
+        // and never when the gateway closed with 4001 (revoked/ineligible).
+        if (healthy && code !== EXECUTOR_REVOKED_CLOSE_CODE) {
+          this.#backoffMs = this.#initialBackoffMs;
+        }
+        resolve(code);
       };
 
       ws.addEventListener("open", () => {
         if (this.#stopped) {
           ws.close(1000, "daemon stopping");
-          done();
+          done(1000);
           return;
         }
-        this.#backoffMs = this.#initialBackoffMs;
+        stableTimer = setTimeout(() => {
+          stableTimer = undefined;
+          healthy = true;
+        }, this.#stableResetMs);
+        stableTimer.unref?.();
         this.#log.info("executor_connected", { gatewayUrl: this.#config.gatewayUrl });
-        const accepted = this.#daemon.acceptExecutor(webSocketStream(ws), this.#config.repos);
+        const accepted = this.#daemon.acceptExecutor(webSocketStream(ws), this.#config.repos, {
+          onInitialized: () => {
+            healthy = true;
+          },
+        });
         this.#accepted = accepted;
         void accepted.closed.finally(() => {
           if (this.#accepted === accepted) this.#accepted = undefined;
@@ -282,7 +310,7 @@ export class ExecutorClient {
           code: event.code,
           ...(event.reason !== "" ? { reason: event.reason } : {}),
         });
-        done();
+        done(event.code);
       });
 
       ws.addEventListener("error", () => {
@@ -290,6 +318,10 @@ export class ExecutorClient {
       });
     });
 
+    if (closeCode === EXECUTOR_REVOKED_CLOSE_CODE && this.#backoffMs === this.#initialBackoffMs) {
+      // Back off immediately on revocation so a rejected token never loops at the minimum interval.
+      this.#backoffMs = Math.min(this.#backoffMs * 2, this.#maxBackoffMs);
+    }
     this.#scheduleReconnect();
   }
 }

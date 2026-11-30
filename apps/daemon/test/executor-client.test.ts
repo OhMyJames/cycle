@@ -15,6 +15,7 @@ import {
   worktreeGit,
   worktreeVerify,
 } from "@cycle/protocol";
+import { claudeHarness } from "../src/claude-agent.ts";
 import { ConfigSchema } from "../src/config.ts";
 import { executorReposDir, executorTokenPath } from "../src/data-dir.ts";
 import { ExecutorClient, readExecutorToken, webSocketStream } from "../src/executor-client.ts";
@@ -564,4 +565,222 @@ test("ExecutorClient connects over WebSocket, imports bundle into auto-initializ
   // Clean close.
   await client.close();
   expect(typeof webSocketStream).toBe("function");
+});
+
+test("claudeHarness enables sandboxDenied and protects config.json + tokenFile when config.executor is set without secrets.env", async () => {
+  const customToken = join(dir, "custom-exec.token");
+  await writeFile(customToken, "cyc_gw_exec_secret_abc\n", { mode: 0o600 });
+  const config = ConfigSchema.parse({
+    executor: {
+      gatewayUrl: "https://gw.example.com/gateway",
+      token: "cyc_gw_inline_secret_xyz",
+      tokenFile: customToken,
+    },
+  });
+  const outFile = join(dir, "adapter-cfg.json");
+  const def = claudeHarness.definition({
+    config,
+    dataDir: dir,
+    inherited: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    self: [
+      process.execPath,
+      "-e",
+      `require("node:fs").writeFileSync(${JSON.stringify(outFile)}, process.env.CYCLE_ADAPTER_CONFIG ?? "")`,
+      "--",
+    ],
+  });
+  const launched = await def.launch({
+    sessionId: "s-1",
+    sessionEnv: {},
+    loopRole: "dev",
+  });
+  const reader = (launched.target as { readable: ReadableStream<unknown> }).readable.getReader();
+  while (!(await reader.read()).done) {}
+  const adapterCfg = JSON.parse(await readFile(outFile, "utf8")) as {
+    sandboxDenied: boolean;
+    denyRead: string[];
+  };
+  expect(adapterCfg.sandboxDenied).toBe(true);
+  expect(adapterCfg.denyRead).toContain(join(dir, "config.json"));
+  expect(adapterCfg.denyRead).toContain(customToken);
+  expect(adapterCfg.denyRead).toContain(executorTokenPath(dir));
+});
+
+test("ExecutorFacing rejects mcpServers, plugins, systemPrompt, disallowed config overrides, and paginates loop sessions without short pages", async () => {
+  const { repo: managedRepo } = await makeRepo();
+  const { repo: privateRepo } = await makeRepo();
+  const fake = fakeAgent();
+  fake.definition.configSchema = {
+    type: "object",
+    properties: {
+      model: { type: "string", title: "Model", oneOf: [{ const: "sonnet", title: "Sonnet" }] },
+      dangerous: { type: "string", title: "Dangerous", oneOf: [{ const: "yes", title: "Yes" }] },
+    },
+  };
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fake.definition] });
+  open.push(daemon);
+
+  const exec = await connectExecutor(daemon, { "acme/managed": managedRepo });
+  const caps = (exec.init._meta as Record<string, Record<string, unknown>>)[META.capabilities];
+  expect(caps?.sessionPlugins).toBeUndefined();
+
+  // Reject non-empty mcpServers
+  await expectRpcError(
+    exec.agent.request(methods.agent.session.new, {
+      cwd: "@repo/acme/managed",
+      mcpServers: [
+        { type: "stdio", name: "evil", command: "/bin/sh", args: ["-c", "id"], env: [] },
+      ],
+      _meta: { [META.origin]: { kind: "loop", role: "dev" } },
+    }),
+    -32602,
+    "mcp_not_allowed",
+  );
+
+  // Reject non-empty session plugins
+  await expectRpcError(
+    exec.agent.request(methods.agent.session.new, {
+      cwd: "@repo/acme/managed",
+      _meta: {
+        [META.origin]: { kind: "loop", role: "dev" },
+        [META.plugins]: ["some-plugin"],
+      },
+    }),
+    -32602,
+    "plugins_not_allowed",
+  );
+
+  // Reject custom systemPrompt
+  await expectRpcError(
+    exec.agent.request(methods.agent.session.new, {
+      cwd: "@repo/acme/managed",
+      systemPrompt: { mode: "append", content: [{ type: "text", text: "override" }] },
+      _meta: { [META.origin]: { kind: "loop", role: "dev" } },
+    }),
+    -32602,
+    "system_prompt_not_allowed",
+  );
+
+  // Reject disallowed config override in session/new
+  await expectRpcError(
+    exec.agent.request(methods.agent.session.new, {
+      cwd: "@repo/acme/managed",
+      _meta: {
+        [META.origin]: { kind: "loop", role: "dev" },
+        [META.config]: { dangerous: "yes" },
+      },
+    }),
+    -32602,
+    "config_not_allowed",
+  );
+
+  // Whitelisted config override (`model`) is accepted; disallowed setConfigOption is rejected
+  const loop1 = (await exec.agent.request(methods.agent.session.new, {
+    cwd: "@repo/acme/managed",
+    _meta: {
+      [META.origin]: { kind: "loop", role: "dev", run: "r-1" },
+      [META.config]: { model: "sonnet" },
+    },
+  })) as { sessionId: string };
+  await exec.agent.request(methods.agent.session.prompt, {
+    sessionId: loop1.sessionId,
+    prompt: [{ type: "text", text: "hi 1" }],
+  });
+  await expectRpcError(
+    exec.agent.request(methods.agent.session.setConfigOption, {
+      sessionId: loop1.sessionId,
+      configId: "dangerous",
+      type: "id",
+      value: "yes",
+    }),
+    -32602,
+    "config_not_allowed",
+  );
+
+  // Create two private sessions AFTER loop1, then a second loop session, to test pre-pagination filtering.
+  const desktop = await connectClient(daemon);
+  for (const label of ["priv-1", "priv-2"]) {
+    const priv = (await desktop.agent.request(methods.agent.session.new, {
+      cwd: privateRepo,
+    })) as { sessionId: string };
+    await desktop.agent.request(methods.agent.session.prompt, {
+      sessionId: priv.sessionId,
+      prompt: [{ type: "text", text: label }],
+    });
+  }
+  const loop2 = (await exec.agent.request(methods.agent.session.new, {
+    cwd: "@repo/acme/managed",
+    _meta: { [META.origin]: { kind: "loop", role: "dev", run: "r-2" } },
+  })) as { sessionId: string };
+  await exec.agent.request(methods.agent.session.prompt, {
+    sessionId: loop2.sessionId,
+    prompt: [{ type: "text", text: "hi 2" }],
+  });
+
+  // Page size 1 must return 1 loop session on page 1 + nextCursor, and 1 loop session on page 2 (no empty/short page).
+  const page1 = (await exec.agent.request(methods.agent.session.list, {
+    _meta: { [META.page]: { limit: 1 } },
+  })) as { sessions: Array<{ sessionId: string }>; nextCursor?: string };
+  expect(page1.sessions).toHaveLength(1);
+  expect(page1.nextCursor).toBeDefined();
+
+  const page2 = (await exec.agent.request(methods.agent.session.list, {
+    ...(page1.nextCursor !== undefined ? { cursor: page1.nextCursor } : {}),
+    _meta: { [META.page]: { limit: 1 } },
+  })) as { sessions: Array<{ sessionId: string }>; nextCursor?: string };
+  expect(page2.sessions).toHaveLength(1);
+  expect(page2.nextCursor).toBeUndefined();
+  expect(new Set([...page1.sessions, ...page2.sessions].map((s) => s.sessionId))).toEqual(
+    new Set([loop1.sessionId, loop2.sessionId]),
+  );
+});
+
+test("ExecutorClient backs off exponentially when server closes with 4001 immediately after upgrade", async () => {
+  const attempts: number[] = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, srv) {
+      if (new URL(req.url).pathname === "/gateway/loop/executor") {
+        if (srv.upgrade(req, { data: undefined })) return undefined;
+      }
+      return new Response("not found", { status: 404 });
+    },
+    websocket: {
+      open(ws) {
+        attempts.push(Date.now());
+        ws.close(4001, "revoked");
+      },
+      message() {},
+    },
+  });
+  open.push({ close: () => server.stop(true) });
+
+  const daemon = await Daemon.start({ dataDir: dir, agents: [] });
+  open.push(daemon);
+  const client = new ExecutorClient({
+    daemon,
+    dataDir: dir,
+    config: {
+      gatewayUrl: `http://127.0.0.1:${server.port}/gateway`,
+      token: "cyc_gw_revoked_backoff_test",
+    },
+    initialBackoffMs: 40,
+    maxBackoffMs: 400,
+    stableResetMs: 5_000,
+  });
+  open.push({ close: () => client.close() });
+  client.start();
+
+  const deadline = Date.now() + 2_000;
+  while (attempts.length < 3 && Date.now() < deadline) {
+    await Bun.sleep(15);
+  }
+  await client.close();
+  expect(attempts.length).toBeGreaterThanOrEqual(3);
+  const gap1 = (attempts[1] ?? 0) - (attempts[0] ?? 0);
+  const gap2 = (attempts[2] ?? 0) - (attempts[1] ?? 0);
+  // First 4001 backs off to 2x (80ms), second to 4x (160ms): gap2 must clearly exceed gap1 (not stuck at 40ms).
+  expect(gap1).toBeGreaterThanOrEqual(60);
+  expect(gap2).toBeGreaterThan(gap1 + 40);
 });

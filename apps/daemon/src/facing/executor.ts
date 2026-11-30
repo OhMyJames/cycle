@@ -17,11 +17,15 @@ import { registerPrompts } from "./prompts.ts";
 import { registerSessions } from "./sessions.ts";
 import { registerWorktreeExec } from "./worktree-exec.ts";
 
+/** Config keys that the cloud Loop control plane may set on executor sessions. */
+const EXECUTOR_ALLOWED_CONFIG_KEYS = new Set(["model", "effort", "mode", "advisor"]);
+
 /** Narrow `AgentApp` for outbound executor connections: never exposes desktop-only or private methods. */
 export const executorFacing = (
   core: Core,
   holder: { value?: ClientConn },
   repos: ExecutorRepoResolver,
+  options: { onInitialized?: () => void } = {},
 ): AgentApp => {
   const me: Me = () => {
     if (holder.value === undefined) throw new Error("connection not ready");
@@ -45,6 +49,7 @@ export const executorFacing = (
         requested,
       });
     }
+    options.onInitialized?.();
     return {
       protocolVersion: 2,
       info: { name: "cycle", version: core.version },
@@ -57,7 +62,6 @@ export const executorFacing = (
           sessionOps: ["delete", "rename"],
           worktrees: true,
           worktreeExec: true,
-          ...(core.plugins.hasSessionPlugins() ? { sessionPlugins: true } : {}),
           selfUpdate: true,
           selfUpdateDrain: true,
         },
@@ -72,11 +76,31 @@ export const executorFacing = (
     }
   };
 
+  const checkConfigKey = (configId: string): void => {
+    if (!EXECUTOR_ALLOWED_CONFIG_KEYS.has(configId)) {
+      throw new RpcError(
+        INVALID_PARAMS,
+        `Executor channel does not allow config override: ${configId}`,
+        { reason: "config_not_allowed" },
+      );
+    }
+  };
+
   registerSessions(app, core, {
     executorOnly: true,
     checkSession: requireLoopSession,
+    checkConfigKey,
     allowListed: (entry) => entry.origin?.kind === "loop",
-    checkNew: async ({ cwd, additionalDirectories, origin, hasEnvironment }) => {
+    checkNew: async ({
+      cwd,
+      additionalDirectories,
+      origin,
+      hasEnvironment,
+      mcpServers,
+      plugins,
+      systemPrompt,
+      configOverrides,
+    }) => {
       if (core.draining()) {
         throw new RpcError(
           CycleErrorCode.DaemonStopped,
@@ -90,6 +114,32 @@ export const executorFacing = (
       }
       if (hasEnvironment) {
         throw new RpcError(INVALID_PARAMS, "Executor channel does not allow session environments");
+      }
+      if (mcpServers !== undefined && mcpServers.length > 0) {
+        throw new RpcError(INVALID_PARAMS, "Executor channel does not allow MCP servers", {
+          reason: "mcp_not_allowed",
+        });
+      }
+      if (
+        plugins !== undefined &&
+        plugins !== null &&
+        (!Array.isArray(plugins) || plugins.length > 0)
+      ) {
+        throw new RpcError(INVALID_PARAMS, "Executor channel does not allow session plugins", {
+          reason: "plugins_not_allowed",
+        });
+      }
+      if (systemPrompt !== undefined && systemPrompt !== null) {
+        throw new RpcError(
+          INVALID_PARAMS,
+          "Executor channel does not allow custom system prompts",
+          {
+            reason: "system_prompt_not_allowed",
+          },
+        );
+      }
+      for (const key of Object.keys(configOverrides)) {
+        checkConfigKey(key);
       }
       const resolvedCwd = await repos.resolveSessionCwd(cwd);
       let resolvedAdditional: string[] | undefined;

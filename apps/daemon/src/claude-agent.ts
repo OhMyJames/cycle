@@ -211,17 +211,21 @@ export const claudeHarness: Harness = {
       env: ({ sessionId, sessionEnv, loopRole }) => {
         const runtime = claudeEffectiveRuntime(config.claude, agentSettings).values;
         const sessionEnvFile = writeSessionEnvFile(envFiles, sessionId, sessionEnv);
+        const executorFiles =
+          config.executor === undefined
+            ? []
+            : [
+                join(dataDir, "config.json"),
+                ...(config.executor.tokenFile !== undefined ? [config.executor.tokenFile] : []),
+              ];
         return {
           PATH: inherited.PATH ?? "",
           CYCLE_ADAPTER_CONFIG: JSON.stringify({
             env: claudeEnv(config.claude, dataDir, inherited),
             ...(sessionEnvFile !== undefined ? { sessionEnvFile } : {}),
-            // The secrets are kept from Claude's file tools always, and from its commands when there is one to keep.
-            denyRead: protectedFiles(
-              dataDir,
-              config.executor?.tokenFile !== undefined ? [config.executor.tokenFile] : [],
-            ),
-            sandboxDenied: hasSecrets(dataDir),
+            // The secrets and executor credentials are kept from Claude's file tools always, and from its commands when present.
+            denyRead: protectedFiles(dataDir, executorFiles),
+            sandboxDenied: hasSecrets(dataDir) || config.executor !== undefined,
             ...(loopRole !== undefined ? { loopRole } : {}),
             warmStart: runtime.warmStart,
             progressSummaries: runtime.progressSummaries,

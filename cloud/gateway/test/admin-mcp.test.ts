@@ -96,6 +96,27 @@ describe("access control", () => {
     expect((await rpc("x", {}, "GET")).status).toBe(405);
     expect(await mcp.handle(new Request(`${BASE}/x`), "/x")).toBeNull();
   });
+
+  test("403 when an admin's loop:executor token is used on /mcp", async () => {
+    const admin = mk("a", ["a@x.io"]);
+    const execToken = "cyc_gw_admin_exec_for_mcp";
+    store.mintGatewayTokenReplacingLabel({
+      userId: admin.id,
+      label: "mac-mini",
+      tokenHash: sha256Hex(execToken),
+      scopes: ["loop:executor"],
+    });
+    const listRes = await rpc(execToken, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(listRes.status).toBe(403);
+    expect(await listRes.text()).not.toContain("list_users");
+    const callRes = await rpc(execToken, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "mint_executor_token", arguments: { label: "escalated" } },
+    });
+    expect(callRes.status).toBe(403);
+  });
 });
 
 describe("protocol", () => {

@@ -272,6 +272,11 @@ export class StoreOps {
     return value.startsWith(prefix) ? value.slice(prefix.length) : value;
   }
 
+  #scopePrefixLike(): string {
+    const escaped = this.projectKey.replace(/[\\%_]/g, (c) => `\\${c}`);
+    return `${escaped}:%`;
+  }
+
   load(key: string): RunRecord | undefined {
     const row = this.db
       .query("SELECT * FROM runs WHERE key = ? AND project_key = ?")
@@ -992,30 +997,53 @@ export class StoreOps {
         `INSERT INTO waits (owner, subject, recheck_at, created_at) VALUES (?, ?, ?, ?)
          ON CONFLICT (owner, subject) DO UPDATE SET recheck_at = excluded.recheck_at, woken_at = NULL`,
       )
-      .run(owner, subject, recheckAt, this.now().toISOString());
+      .run(this.#scope(owner), this.#scope(subject), recheckAt, this.now().toISOString());
   }
 
   clearWaits(owner: string): void {
-    this.db.query("DELETE FROM waits WHERE owner = ?").run(owner);
+    this.db.query("DELETE FROM waits WHERE owner = ?").run(this.#scope(owner));
   }
 
   waits(owner?: string): Wait[] {
     const rows = (
-      owner === undefined
-        ? this.db.query("SELECT * FROM waits ORDER BY owner, subject").all()
-        : this.db.query("SELECT * FROM waits WHERE owner = ? ORDER BY subject").all(owner)
+      owner !== undefined
+        ? this.db
+            .query("SELECT * FROM waits WHERE owner = ? ORDER BY subject")
+            .all(this.#scope(owner))
+        : this.projectKey === ""
+          ? this.db.query("SELECT * FROM waits ORDER BY owner, subject").all()
+          : this.db
+              .query("SELECT * FROM waits WHERE owner LIKE ? ESCAPE '\\' ORDER BY owner, subject")
+              .all(this.#scopePrefixLike())
     ) as WaitRow[];
-    return rows.map(toWait);
+    return rows.map((r) => ({
+      ...toWait(r),
+      owner: this.#unscope(r.owner),
+      subject: this.#unscope(r.subject),
+    }));
   }
 
   /** Waits that were woken or whose time has come. */
   dueWaits(): Wait[] {
-    const rows = this.db
-      .query(
-        "SELECT * FROM waits WHERE woken_at IS NOT NULL OR recheck_at <= ? ORDER BY owner, subject",
-      )
-      .all(this.now().toISOString()) as WaitRow[];
-    return rows.map(toWait);
+    const nowIso = this.now().toISOString();
+    const rows = (
+      this.projectKey === ""
+        ? this.db
+            .query(
+              "SELECT * FROM waits WHERE woken_at IS NOT NULL OR recheck_at <= ? ORDER BY owner, subject",
+            )
+            .all(nowIso)
+        : this.db
+            .query(
+              "SELECT * FROM waits WHERE owner LIKE ? ESCAPE '\\' AND (woken_at IS NOT NULL OR recheck_at <= ?) ORDER BY owner, subject",
+            )
+            .all(this.#scopePrefixLike(), nowIso)
+    ) as WaitRow[];
+    return rows.map((r) => ({
+      ...toWait(r),
+      owner: this.#unscope(r.owner),
+      subject: this.#unscope(r.subject),
+    }));
   }
 
   /**
@@ -1024,16 +1052,17 @@ export class StoreOps {
    */
   signal(dedupe: string, subject: string, source: string): boolean {
     const at = this.now().toISOString();
+    const scopedSubject = this.#scope(subject);
     const inserted =
       this.db
         .query(
           "INSERT INTO signals (dedupe, subject, source, at) VALUES (?, ?, ?, ?) ON CONFLICT (dedupe) DO NOTHING",
         )
-        .run(dedupe, subject, source, at).changes > 0;
+        .run(this.#scope(dedupe), scopedSubject, source, at).changes > 0;
     if (!inserted) return false;
     this.db
       .query("UPDATE waits SET woken_at = ? WHERE subject = ? AND woken_at IS NULL")
-      .run(at, subject);
+      .run(at, scopedSubject);
     return true;
   }
 

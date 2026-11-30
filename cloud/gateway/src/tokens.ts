@@ -1,13 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import { type Authenticator, GATEWAY_TOKEN_PREFIX } from "./auth.ts";
+import { type Authenticator, GATEWAY_TOKEN_PREFIX, isPrivilegedLoopScope } from "./auth.ts";
 import { sha256Hex } from "./oidc-broker.ts";
 import type { GatewayStore, GatewayTokenRecord } from "./store/types.ts";
 
 export const EXECUTOR_TOKEN_SCOPE = "loop:executor";
-
-const isPrivilegedScope = (scope: string): boolean =>
-  scope.trim().toLowerCase().startsWith("loop:");
 
 export const generateGatewayToken = (): string =>
   `${GATEWAY_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
@@ -53,8 +50,13 @@ export function createTokensApi(deps: { store: GatewayStore; auth: Authenticator
     async handle(request, path) {
       if (path !== "/v1/me" && path !== "/v1/tokens" && !/^\/v1\/tokens\/[^/]+$/.test(path))
         return null;
-      const ctx = auth.authenticate(request);
-      if (!ctx) return unauthorized();
+      const attempt = auth.authenticateDetailed(request);
+      if (!attempt.ok) {
+        return attempt.reason === "forbidden_scope"
+          ? json(403, { error: "forbidden" })
+          : unauthorized();
+      }
+      const { ctx } = attempt;
       const { user } = ctx;
       const method = request.method;
 
@@ -86,7 +88,7 @@ export function createTokensApi(deps: { store: GatewayStore; auth: Authenticator
           const parsed = MintBody.safeParse(raw);
           if (!parsed.success) return json(400, { error: "invalid_request" });
           const scopes = parsed.data.scopes ?? [];
-          if (scopes.some(isPrivilegedScope)) return json(403, { error: "forbidden_scope" });
+          if (scopes.some(isPrivilegedLoopScope)) return json(403, { error: "forbidden_scope" });
           const token = generateGatewayToken();
           const { token: record, revokedCount } = store.mintGatewayTokenReplacingLabel({
             userId: user.id,

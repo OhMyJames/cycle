@@ -765,6 +765,45 @@ test("single loop.db isolates project-scoped tables by project_key while sharing
   db.close();
 });
 
+test("single-DB multi-project isolates signals and waits across two projects watching the same repo PR", async () => {
+  const dir = await tmp();
+  const db = openDb(dir);
+  const storeA = SqliteStore.forProject(db, dir, "PROJ_A", now);
+  const storeB = SqliteStore.forProject(db, dir, "PROJ_B", now);
+
+  const future = new Date(now().getTime() + 60_000).toISOString();
+  const subject = "pr:acme/shared#42";
+  const dedupe = "pr:acme/shared#42@deadbeef";
+
+  // Both projects wait on the same PR subject in the shared repo.
+  storeA.wait("A-1", subject, future);
+  storeB.wait("B-1", subject, future);
+
+  expect(storeA.waits().map((w) => [w.owner, w.subject])).toEqual([["A-1", subject]]);
+  expect(storeB.waits().map((w) => [w.owner, w.subject])).toEqual([["B-1", subject]]);
+  expect(storeA.dueWaits()).toEqual([]);
+  expect(storeB.dueWaits()).toEqual([]);
+
+  // Signal in PROJ_A wakes only PROJ_A and does NOT consume PROJ_B's dedupe key.
+  expect(storeA.signal(dedupe, subject, "poll")).toBe(true);
+  expect(storeA.signal(dedupe, subject, "poll")).toBe(false);
+  expect(storeA.dueWaits().map((w) => w.owner)).toEqual(["A-1"]);
+  expect(storeB.dueWaits()).toEqual([]);
+
+  // Signal with the exact same dedupe in PROJ_B succeeds and wakes PROJ_B's wait.
+  expect(storeB.signal(dedupe, subject, "poll")).toBe(true);
+  expect(storeB.dueWaits().map((w) => w.owner)).toEqual(["B-1"]);
+
+  // Clearing waits in PROJ_A leaves PROJ_B's waits intact.
+  storeA.clearWaits("A-1");
+  expect(storeA.waits()).toEqual([]);
+  expect(storeB.waits().map((w) => w.owner)).toEqual(["B-1"]);
+
+  storeA.close();
+  storeB.close();
+  db.close();
+});
+
 test("upgrading from before project_key migrations defaults existing rows to empty project_key", async () => {
   const dir = await tmp();
   const cut = MIGRATIONS.findIndex((m) => /ALTER TABLE runs ADD COLUMN project_key\b/.test(m));

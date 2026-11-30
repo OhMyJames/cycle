@@ -39,11 +39,91 @@ import type { Authenticator } from "./auth.ts";
 import type { User } from "./store/types.ts";
 
 const noStore = { "cache-control": "no-store" };
+export const MAX_LOOP_RPC_BODY_BYTES = 1024 * 1024;
 const json = (status: number, body: unknown, extra: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), {
     status,
     headers: { "content-type": "application/json", ...noStore, ...extra },
   });
+
+const authRpc = (request: Request, auth: Authenticator) => {
+  const attempt = auth.authenticateDetailed(request);
+  if (!attempt.ok) {
+    return {
+      ok: false as const,
+      response:
+        attempt.reason === "forbidden_scope"
+          ? json(403, { error: "forbidden" })
+          : json(
+              401,
+              { error: "unauthorized" },
+              { "www-authenticate": 'Bearer realm="cycle-gateway"' },
+            ),
+    };
+  }
+  return { ok: true as const, ctx: attempt.ctx };
+};
+
+const readBoundedJson = async (
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> => {
+  const lengthHeader = request.headers.get("content-length");
+  if (lengthHeader !== null) {
+    const declared = Number(lengthHeader.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, response: json(413, { error: "payload_too_large" }) };
+    }
+  }
+  if (request.body === null) {
+    return {
+      ok: false,
+      response: json(400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      }),
+    };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, response: json(413, { error: "payload_too_large" }) };
+        }
+        chunks.push(value);
+      }
+    }
+  } catch {
+    return {
+      ok: false,
+      response: json(400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      }),
+    };
+  }
+  try {
+    return { ok: true, value: JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown };
+  } catch {
+    return {
+      ok: false,
+      response: json(400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      }),
+    };
+  }
+};
 
 /** Every Loop RPC write method that accepts an `actor` (and `actorKind`). */
 const ACTOR_WRITE_METHODS = new Set<string>([
@@ -152,14 +232,8 @@ export function createUnconfiguredLoopControlPlane(): LoopControlPlane {
     configured: false,
     async handleRpc(request, path, auth) {
       if (path !== "/loop/rpc") return null;
-      const ctx = auth.authenticate(request);
-      if (!ctx) {
-        return json(
-          401,
-          { error: "unauthorized" },
-          { "www-authenticate": 'Bearer realm="cycle-gateway"' },
-        );
-      }
+      const checked = authRpc(request, auth);
+      if (!checked.ok) return checked.response;
       if (request.method !== "POST") {
         return new Response(null, { status: 405, headers: { allow: "POST", ...noStore } });
       }
@@ -217,6 +291,11 @@ export async function createLoopControlPlane(
     const reason = error instanceof Error ? error.message : String(error);
     degraded.set(projectKey, { projectKey, reason, at: now().toISOString() });
     log(`[${projectKey}] degraded: ${reason}`);
+  };
+  const clearDegraded = (projectKey: string) => {
+    if (degraded.delete(projectKey)) {
+      log(`[${projectKey}] recovered from degraded state`);
+    }
   };
 
   for (const file of files) {
@@ -290,9 +369,10 @@ export async function createLoopControlPlane(
               if (stopped.value) return { status: "idle" };
               try {
                 const run = () => unit.pipeline.step();
-                return gate === undefined
-                  ? await run()
-                  : await gateStep(run, gate, unit.name, log)();
+                const res =
+                  gate === undefined ? await run() : await gateStep(run, gate, unit.name, log)();
+                clearDegraded(unit.name);
+                return res;
               } catch (error) {
                 markDegraded(unit.name, error);
                 return { status: "idle" };
@@ -332,28 +412,16 @@ export async function createLoopControlPlane(
 
     async handleRpc(request, path, auth) {
       if (path !== "/loop/rpc") return null;
-      const ctx = auth.authenticate(request);
-      if (!ctx) {
-        return json(
-          401,
-          { error: "unauthorized" },
-          { "www-authenticate": 'Bearer realm="cycle-gateway"' },
-        );
-      }
+      const checked = authRpc(request, auth);
+      if (!checked.ok) return checked.response;
+      const { ctx } = checked;
       if (request.method !== "POST") {
         return new Response(null, { status: 405, headers: { allow: "POST", ...noStore } });
       }
 
-      let raw: unknown;
-      try {
-        raw = await request.json();
-      } catch {
-        return json(400, {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32700, message: "Parse error" },
-        });
-      }
+      const body = await readBoundedJson(request, MAX_LOOP_RPC_BODY_BYTES);
+      if (!body.ok) return body.response;
+      const raw = body.value;
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
         return json(400, {
           jsonrpc: "2.0",

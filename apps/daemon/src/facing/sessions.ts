@@ -146,7 +146,9 @@ export type SessionGuard = {
   executorOnly?: boolean;
   /** Checks whether an existing session may be accessed; throws `sessionNotFound` when forbidden. */
   checkSession?: (sessionId: string) => void;
-  /** Filters entries returned by `session/list`. */
+  /** Checks whether a config option key may be changed on this channel. */
+  checkConfigKey?: (configId: string) => void;
+  /** Filters entries returned by `session/list` before pagination. */
   allowListed?: (entry: SessionEntry) => boolean;
   /** Validates and resolves `session/new` inputs before any directory or worktree is touched. */
   checkNew?: (input: {
@@ -154,6 +156,10 @@ export type SessionGuard = {
     additionalDirectories?: string[] | undefined;
     origin: SessionEntry["origin"];
     hasEnvironment: boolean;
+    mcpServers?: unknown[] | undefined;
+    plugins?: unknown;
+    systemPrompt?: unknown;
+    configOverrides: Record<string, string>;
   }) => Promise<{ cwd: string; additionalDirectories?: string[] | undefined }>;
 };
 
@@ -185,6 +191,10 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
         additionalDirectories: params.additionalDirectories,
         origin,
         hasEnvironment: meta[META.environment] !== undefined && meta[META.environment] !== null,
+        mcpServers: params.mcpServers,
+        plugins: meta[META.plugins],
+        systemPrompt: params.systemPrompt,
+        configOverrides: overrides,
       });
       params = {
         ...params,
@@ -446,15 +456,10 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
     // just made by finding it in the list (docs/protocol.md §6).
     const said =
       (params?._meta as Record<string, unknown> | null | undefined)?.[META.onlyPrompted] === true;
-    const page = sessionPage(core.index, params ?? {});
-    const allowListed = guard.allowListed;
-    const allowedEntries =
-      allowListed !== undefined
-        ? page.entries.filter(([, entry]) => allowListed(entry))
-        : page.entries;
+    const page = sessionPage(core.index, params ?? {}, guard.allowListed);
     // A session not loaded yet is read from disk to be listed: a few at a time, not one after another (CYCL-261), and
     // not all at once (each read holds its whole log in memory).
-    const rows = await mapBounded(allowedEntries, LIST_LOADS, async ([sessionId, entry]) => {
+    const rows = await mapBounded(page.entries, LIST_LOADS, async ([sessionId, entry]) => {
       try {
         return await row(core, sessionId, entry, said);
       } catch (error) {
@@ -480,6 +485,7 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
 
   app.onRequest(methods.agent.session.setConfigOption, async ({ params }) => {
     guard.checkSession?.(params.sessionId);
+    guard.checkConfigKey?.(params.configId);
     const session = await core.session(params.sessionId);
     const link = await core.ensureAgent(session);
     const answer = await link.agent.request(methods.agent.session.setConfigOption, {

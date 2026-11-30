@@ -13,6 +13,9 @@ import { EXECUTOR_TOKEN_SCOPE } from "./tokens.ts";
 
 export const DEFAULT_EXECUTOR_HEARTBEAT_MS = 15_000;
 export const EXECUTOR_REVOKED_CLOSE_CODE = 4001;
+/** Must exceed the 32 MiB git bundle limit after base64 + JSON envelope (~43 MiB). */
+export const EXECUTOR_MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
+export const EXECUTOR_BACKPRESSURE_LIMIT_BYTES = 64 * 1024 * 1024;
 
 export type ExecutorWsData = {
   tokenId: number;
@@ -48,7 +51,7 @@ export type ExecutorHub = {
   readonly websocket: WebSocketHandler<ExecutorWsData>;
   readonly sharedClient: SharedDaemonClient;
   /** Live connected executors for `admin-mcp` `list_executors`. */
-  listConnectedExecutors(): readonly { tokenId: number; connectedAt: string }[];
+  listConnectedExecutors(): readonly { tokenId: number; connectedAt: string; queued?: boolean }[];
   /** Re-validates all connected executors against the store, closing any revoked/disabled/demoted ones immediately. */
   revalidate(): void;
   close(): Promise<void>;
@@ -76,7 +79,12 @@ export function createExecutorHub(deps: {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const connections = new Map<ServerWebSocket<ExecutorWsData>, WsBridge>();
-  const pendingChannels: Channel[] = [];
+  type PendingChannel = {
+    ws: ServerWebSocket<ExecutorWsData>;
+    channel: Channel;
+    closed: boolean;
+  };
+  const pendingChannels: PendingChannel[] = [];
   let channelWaiter: { resolve: (ch: Channel) => void; reject: (err: Error) => void } | undefined;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
@@ -104,10 +112,24 @@ export function createExecutorHub(deps: {
     heartbeatTimer.unref?.();
   };
 
+  const removePendingFor = (ws: ServerWebSocket<ExecutorWsData>) => {
+    for (let i = pendingChannels.length - 1; i >= 0; i--) {
+      const entry = pendingChannels[i];
+      if (entry?.ws === ws) {
+        entry.closed = true;
+        pendingChannels.splice(i, 1);
+      }
+    }
+  };
+
   const waitForChannel = (): Promise<Channel> => {
     if (closed) return Promise.reject(new Error("executor hub closed"));
-    const next = pendingChannels.shift();
-    if (next !== undefined) return Promise.resolve(next);
+    while (pendingChannels.length > 0) {
+      const next = pendingChannels.shift();
+      if (next !== undefined && !next.closed && connections.has(next.ws)) {
+        return Promise.resolve(next.channel);
+      }
+    }
     return new Promise<Channel>((resolve, reject) => {
       if (channelWaiter !== undefined) {
         channelWaiter.reject(new Error("superseded by new channel wait"));
@@ -116,7 +138,7 @@ export function createExecutorHub(deps: {
     });
   };
 
-  const deliverChannel = (channel: Channel) => {
+  const deliverChannel = (ws: ServerWebSocket<ExecutorWsData>, channel: Channel) => {
     if (closed) {
       channel.close();
       return;
@@ -127,12 +149,14 @@ export function createExecutorHub(deps: {
       waiter.resolve(channel);
       return;
     }
-    pendingChannels.push(channel);
+    pendingChannels.push({ ws, channel, closed: false });
   };
 
   const sharedClient = new SharedDaemonClient(waitForChannel, "cloud-loop");
 
   const websocket: WebSocketHandler<ExecutorWsData> = {
+    maxPayloadLength: EXECUTOR_MAX_PAYLOAD_BYTES,
+    backpressureLimit: EXECUTOR_BACKPRESSURE_LIMIT_BYTES,
     open(ws) {
       if (closed || !isExecutorEligible(store, ws.data.tokenId, ws.data.userId)) {
         try {
@@ -169,7 +193,12 @@ export function createExecutorHub(deps: {
           if (readableClosed || !connections.has(ws)) {
             throw new Error("executor WebSocket is closed");
           }
-          ws.send(decoder.decode(chunk));
+          const sent = ws.send(decoder.decode(chunk));
+          if (sent === 0) {
+            throw new Error(
+              "executor WebSocket send dropped (connection closed or backpressure limit exceeded)",
+            );
+          }
         },
         close() {
           try {
@@ -199,9 +228,10 @@ export function createExecutorHub(deps: {
       connections.set(ws, bridge);
       ensureHeartbeat();
 
-      deliverChannel({
+      deliverChannel(ws, {
         stream: ndJsonStream(writable, readable),
         close: () => {
+          removePendingFor(ws);
           closeReadable();
           try {
             ws.close(1000, "channel closed");
@@ -221,6 +251,7 @@ export function createExecutorHub(deps: {
     },
 
     close(ws) {
+      removePendingFor(ws);
       const bridge = connections.get(ws);
       if (bridge !== undefined) {
         connections.delete(ws);
@@ -233,7 +264,7 @@ export function createExecutorHub(deps: {
   return {
     handleUpgrade(request, path, server) {
       if (path !== "/loop/executor") return null;
-      const attempt = auth.authenticateDetailed(request);
+      const attempt = auth.authenticateDetailed(request, { allowExecutorToken: true });
       if (!attempt.ok) {
         return json(
           401,
@@ -267,9 +298,11 @@ export function createExecutorHub(deps: {
     sharedClient,
 
     listConnectedExecutors() {
+      const queuedWs = new Set(pendingChannels.filter((p) => !p.closed).map((p) => p.ws));
       return [...connections.values()].map((c) => ({
         tokenId: c.data.tokenId,
         connectedAt: c.data.connectedAt,
+        ...(queuedWs.has(c.ws) ? { queued: true } : {}),
       }));
     },
 
@@ -285,7 +318,11 @@ export function createExecutorHub(deps: {
         waiter.reject(new Error("executor hub closed"));
       }
       while (pendingChannels.length > 0) {
-        pendingChannels.pop()?.close();
+        const entry = pendingChannels.pop();
+        if (entry) {
+          entry.closed = true;
+          entry.channel.close();
+        }
       }
       for (const [ws, bridge] of [...connections]) {
         connections.delete(ws);

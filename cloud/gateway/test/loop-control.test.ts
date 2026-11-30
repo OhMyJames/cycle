@@ -5,7 +5,11 @@ import { join } from "node:path";
 import { type ApiTracker, type ConfigFile, type ProjectUnit, SqliteStore } from "@cycle/loop";
 import { loadConfig } from "../src/config.ts";
 import { generateSigningKey } from "../src/keys.ts";
-import { createLoopControlPlane, type LoopControlPlane } from "../src/loop-control.ts";
+import {
+  createLoopControlPlane,
+  type LoopControlPlane,
+  MAX_LOOP_RPC_BODY_BYTES,
+} from "../src/loop-control.ts";
 import { sha256Hex } from "../src/oidc-broker.ts";
 import { createGatewayHandler } from "../src/server.ts";
 import { SqliteGatewayStore } from "../src/store/sqlite.ts";
@@ -125,13 +129,13 @@ const makeTestUnit = (
   sharedDb: import("bun:sqlite").Database,
   loopDir: string,
   tracker: ApiTracker,
-  opts: { step?: () => Promise<{ status: string }> } = {},
+  opts: { step?: () => Promise<{ status: string }>; intervalSeconds?: number } = {},
 ): { unit: ProjectUnit; store: SqliteStore } => {
   const store = SqliteStore.forProject(sharedDb, loopDir, file.projectKey, () => new Date());
   const unit: ProjectUnit = {
     name: file.projectKey,
     pipeline: {
-      intervalSeconds: 60,
+      intervalSeconds: opts.intervalSeconds ?? 60,
       watch: async () => {},
       step: opts.step ?? (async () => ({ status: "idle" })),
     },
@@ -483,7 +487,12 @@ describe("cloud/gateway Loop control plane (/loop/rpc)", () => {
         loop,
       });
 
-      expect((await handler(new Request(`${ORIGIN}/gateway/health`))).status).toBe(200);
+      const healthRes = await handler(new Request(`${ORIGIN}/gateway/health`));
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toMatchObject({
+        ok: true,
+        degradedProjects: [{ projectKey: "team.BROKEN", reason: "tracker unreachable" }],
+      });
       expect(
         (await handler(new Request(`${ORIGIN}/gateway/.well-known/openid-configuration`))).status,
       ).toBe(200);
@@ -497,12 +506,68 @@ describe("cloud/gateway Loop control plane (/loop/rpc)", () => {
         name: "Member",
         adminEmails: [],
       });
+      const admin = gwStore.upsertIdentityUser({
+        provider: "authentik",
+        subject: "sub-adm",
+        email: "adm@example.com",
+        name: "Admin",
+        adminEmails: ["adm@example.com"],
+      });
       gwStore.mintGatewayTokenReplacingLabel({
         userId: member.id,
         label: "m",
         tokenHash: sha256Hex("cyc_gw_m"),
         scopes: [],
       });
+      gwStore.mintGatewayTokenReplacingLabel({
+        userId: admin.id,
+        label: "adm",
+        tokenHash: sha256Hex("cyc_gw_adm"),
+        scopes: [],
+      });
+      gwStore.mintGatewayTokenReplacingLabel({
+        userId: admin.id,
+        label: "exec",
+        tokenHash: sha256Hex("cyc_gw_exec_forbidden"),
+        scopes: ["loop:executor"],
+      });
+
+      // loop:executor token is rejected on /loop/rpc with 403
+      expect((await handler(rpcReq("cyc_gw_exec_forbidden", "loop/status"))).status).toBe(403);
+
+      // Oversized RPC body is rejected with 413 payload_too_large
+      const oversized = await handler(
+        new Request(`${ORIGIN}/gateway/loop/rpc`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer cyc_gw_m",
+            "content-type": "application/json",
+          },
+          body: "x".repeat(MAX_LOOP_RPC_BODY_BYTES + 16),
+        }),
+      );
+      expect(oversized.status).toBe(413);
+      expect(await oversized.json()).toEqual({ error: "payload_too_large" });
+
+      // Admin MCP list_executors also exposes degradedProjects
+      const mcpRes = await handler(
+        new Request(`${ORIGIN}/gateway/mcp`, {
+          method: "POST",
+          headers: { authorization: "Bearer cyc_gw_adm", "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "list_executors", arguments: {} },
+          }),
+        }),
+      );
+      expect(mcpRes.status).toBe(200);
+      const mcpBody = (await mcpRes.json()) as { result: { content: { text: string }[] } };
+      const mcpData = JSON.parse(mcpBody.result.content[0]?.text ?? "{}") as {
+        degradedProjects?: { projectKey: string }[];
+      };
+      expect(mcpData.degradedProjects?.map((d) => d.projectKey)).toEqual(["team.BROKEN"]);
 
       const statusRes = (await (await handler(rpcReq("cyc_gw_m", "loop/status"))).json()) as {
         result: { projects: { project: string }[] };
@@ -511,6 +576,52 @@ describe("cloud/gateway Loop control plane (/loop/rpc)", () => {
     } finally {
       await loop?.close();
       gwStore.close();
+    }
+  });
+
+  test("clears degraded state on the next successful worker step", async () => {
+    const dataDir = makeTempDir();
+    writeLoopJson(dataDir, {
+      projects: [
+        {
+          name: "Flaky",
+          projectKey: "team.FLAKY",
+          planKey: "plan-key-flaky",
+          workspaceMode: "daemon",
+          repo: { url: "https://github.com/acme/flaky" },
+        },
+      ],
+    });
+
+    let calls = 0;
+    let loop: LoopControlPlane | undefined;
+    try {
+      loop = await createLoopControlPlane({
+        dataDir,
+        startWorkers: true,
+        setUpProject: async (file, opts) => {
+          if (!opts.sharedDb || !opts.loopDir) throw new Error("expected sharedDb and loopDir");
+          const fake = makeFakeTracker(file.projectKey);
+          const { unit } = makeTestUnit(file, opts.sharedDb, opts.loopDir, fake.tracker, {
+            intervalSeconds: 0.02,
+            step: async () => {
+              calls++;
+              if (calls === 1) throw new Error("transient tracker outage");
+              return { status: "idle" };
+            },
+          });
+          return unit;
+        },
+      });
+
+      const deadline = Date.now() + 3_000;
+      while (calls < 2 && Date.now() < deadline) {
+        await Bun.sleep(20);
+      }
+      expect(calls).toBeGreaterThanOrEqual(2);
+      expect(loop.degradedProjects()).toEqual([]);
+    } finally {
+      await loop?.close();
     }
   });
 });

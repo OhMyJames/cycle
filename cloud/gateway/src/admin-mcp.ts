@@ -115,7 +115,12 @@ export type AdminMcp = {
 export function createAdminMcp(deps: {
   store: GatewayStore;
   auth: Authenticator;
-  listConnectedExecutors?: () => readonly { tokenId: number; connectedAt: string }[];
+  listConnectedExecutors?: () => readonly {
+    tokenId: number;
+    connectedAt: string;
+    queued?: boolean;
+  }[];
+  listDegradedProjects?: () => readonly { projectKey: string; reason: string; at: string }[];
 }): AdminMcp {
   const { store, auth } = deps;
 
@@ -291,9 +296,17 @@ export function createAdminMcp(deps: {
                 t.revokedAt === null && owner?.status === "active" && owner?.role === "admin",
               connected: live !== undefined,
               ...(live ? { connectedAt: live.connectedAt } : {}),
+              ...(live?.queued ? { queued: true } : {}),
             };
           });
-        return { result: { executors } };
+        return {
+          result: {
+            executors,
+            ...(deps.listDegradedProjects !== undefined
+              ? { degradedProjects: deps.listDegradedProjects() }
+              : {}),
+          },
+        };
       }
     }
   };
@@ -329,13 +342,16 @@ export function createAdminMcp(deps: {
       if (path !== "/mcp") return null;
       if (request.method !== "POST")
         return new Response(null, { status: 405, headers: { allow: "POST", ...noStore } });
-      const ctx = auth.authenticate(request);
-      if (!ctx)
+      const attempt = auth.authenticateDetailed(request);
+      if (!attempt.ok) {
+        if (attempt.reason === "forbidden_scope") return json(403, { error: "forbidden" });
         return json(
           401,
           { error: "unauthorized" },
           { "www-authenticate": 'Bearer realm="cycle-gateway"' },
         );
+      }
+      const { ctx } = attempt;
       if (ctx.user.role !== "admin") return json(403, { error: "forbidden" });
 
       let raw: unknown;
