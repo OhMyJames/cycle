@@ -16,16 +16,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { StepResult } from "../../engine/flow.ts";
-import {
-  Blocked,
-  type FlowHost,
-  formatRoundWarnComment,
-  head,
-  type Intake,
-  judgeFixRound,
-  type OwnRun,
-  tail,
-} from "../../engine/flow.ts";
+import { Blocked, type FlowHost, head, type Intake, type OwnRun, tail } from "../../engine/flow.ts";
 import { GIT_SAFE, gitCleanEnv } from "../../env.ts";
 import { withRepoLock } from "../../git-lock.ts";
 import { isNetworkError } from "../../network.ts";
@@ -542,28 +533,12 @@ export class PlanFlow {
           });
           break;
         }
-        const triageDecision = judgeFixRound(ctx.round.triageRound, config);
-        if (triageDecision.action === "block")
+        if (ctx.round.triageRound >= config.maxFixRounds)
           throw new Blocked(
             `盘点修复了 ${ctx.round.triageRound} 轮仍未通过：${head(checked.findings.join("；"), 600)}`,
           );
-        if (triageDecision.warn) {
-          const prior = await this.#d.store.eventsOfKinds(["round_warned"], ctx.key);
-          const already = prior.some(
-            (e) =>
-              (e as Record<string, unknown>).stage === "triage" &&
-              (e as Record<string, unknown>).round === triageDecision.nextRound,
-          );
-          if (!already) {
-            await this.#d.store.event(ctx.key, "round_warned", {
-              round: triageDecision.nextRound,
-              maxFixRounds: config.maxFixRounds,
-              stage: "triage",
-            });
-          }
-        }
         await ctx.save({
-          triageRound: triageDecision.nextRound,
+          triageRound: ctx.round.triageRound + 1,
           triageFindings: checked.findings,
         });
       }
@@ -966,49 +941,15 @@ export class PlanFlow {
   }
 
   async #nextRound(
-    ctx: Ctx,
-    issue: Issue,
     item: ShapeItem,
     findings: string,
     save: (patch: Partial<ShapeItem>) => Promise<void>,
-    stage: "plan" | "plan_qa",
   ): Promise<void> {
-    const decision = judgeFixRound(item.round, this.#d.config);
-    if (decision.action === "block")
+    if (item.round >= this.#d.config.maxFixRounds)
       throw new Blocked(
         `修复了 ${item.round} 轮仍未通过。最后一次的问题：\n${head(findings, 1500)}`,
       );
-    if (decision.warn) {
-      const leaked = findSecrets(findings);
-      const safeFindings =
-        leaked.length > 0
-          ? `问题摘要里有疑似凭据（${leaked.join("、")}），没有贴出原文。`
-          : findings;
-      await this.#commentOnce(
-        issue,
-        formatRoundWarnComment({
-          nextRound: decision.nextRound,
-          maxFixRounds: this.#d.config.maxFixRounds,
-          findings: safeFindings,
-          limitAction: "将停止本轮规划加工",
-        }),
-      );
-      const prior = await this.#d.store.eventsOfKinds(["round_warned"], ctx.key);
-      const already = prior.some(
-        (e) =>
-          (e as Record<string, unknown>).issue === item.key &&
-          (e as Record<string, unknown>).round === decision.nextRound,
-      );
-      if (!already) {
-        await this.#d.store.event(ctx.key, "round_warned", {
-          issue: item.key,
-          round: decision.nextRound,
-          maxFixRounds: this.#d.config.maxFixRounds,
-          stage,
-        });
-      }
-    }
-    await save({ state: "shape", round: decision.nextRound, findings });
+    await save({ state: "shape", round: item.round + 1, findings });
   }
 
   async #shape(
@@ -1073,12 +1014,9 @@ export class PlanFlow {
     const found = checkShape(output, issue, rules);
     if (found.length > 0)
       return this.#nextRound(
-        ctx,
-        issue,
         item,
         `The loop's checks found:\n${found.map((f) => `- ${f}`).join("\n")}`,
         save,
-        "plan",
       );
     if (shapeKind(output) === "questions") {
       await save({ state: "asked", questions: output.questions ?? [], findings: null });
@@ -1147,14 +1085,7 @@ export class PlanFlow {
         `规划 QA 系统故障（不是加工结果的问题）：共尝试 ${attempts} 次仍没有可用的审查结论。最后一次：${last}`,
       );
     if (!verdict.pass)
-      return this.#nextRound(
-        ctx,
-        issue,
-        item,
-        `Independent review found:\n${formatFindings(verdict)}`,
-        save,
-        "plan_qa",
-      );
+      return this.#nextRound(item, `Independent review found:\n${formatFindings(verdict)}`, save);
     await save({ state: "writing" });
   }
 

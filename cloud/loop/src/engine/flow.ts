@@ -142,7 +142,13 @@ export const tail = (text: string, max = 800): string =>
 export const head = (text: string, max = 800): string => {
   const trimmed = text.trim();
   if (trimmed.length <= max) return trimmed;
-  const kept = trimmed.slice(0, Math.max(0, max)).trimEnd();
+  let end = Math.max(0, max);
+  if (end > 0 && end < trimmed.length) {
+    const prev = trimmed.charCodeAt(end - 1);
+    const next = trimmed.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+  }
+  const kept = trimmed.slice(0, end).trimEnd();
   return `${kept}\n…（后略，共省略 ${trimmed.length - kept.length} 字符）`;
 };
 
@@ -200,21 +206,19 @@ export const parseRoundWarnDedupe = (dedupe: string): ParsedRoundWarn | undefine
 };
 
 /** Formats the tracker warning comment posted when a run (or graph node) enters `warnFixRounds`. */
-export const formatRoundWarnComment = (args: {
+const formatRoundWarnComment = (args: {
   nextRound: number;
   maxFixRounds: number;
   findings: string;
   node?: { id: string; title: string };
-  limitAction?: string;
 }): string => {
   const subject =
     args.node !== undefined ? `节点 \`${args.node.id}\`（${args.node.title}）` : "当前任务";
-  const action = args.limitAction ?? "将自动转 Blocked";
-  return `提醒：${subject}已进入第 ${args.nextRound} 轮修复（上限 ${args.maxFixRounds} 轮，达到上限仍未通过${action}），Loop 会继续自动修复，无需立刻介入。\n\n当前核心问题：\n${head(args.findings, 1500)}`;
+  return `提醒：${subject}已进入第 ${args.nextRound} 轮修复（上限 ${args.maxFixRounds} 轮，达到上限仍未通过将停止自动修复并交给人处理），Loop 会继续自动修复，无需立刻介入。\n\n当前核心问题：\n${head(args.findings, 1500)}`;
 };
 
 type RoundWarnArgs = {
-  run: Pick<RunRecord, "key" | "kind" | "devSessionId">;
+  run: Pick<RunRecord, "key">;
   issue: Pick<Issue, "id" | "number">;
   nextRound: number;
   maxFixRounds: number;
@@ -222,7 +226,7 @@ type RoundWarnArgs = {
   node?: { id: string; title: string };
   stage?: string;
   redact?: (text: string) => string;
-  limitAction?: string;
+  session?: { kind: string; id: string };
 };
 
 /**
@@ -241,17 +245,12 @@ export const recordRoundWarn = (tx: StoreOps, args: RoundWarnArgs): boolean => {
     maxFixRounds: args.maxFixRounds,
     findings: safeFindings,
     ...(args.node !== undefined ? { node: args.node } : {}),
-    ...(args.limitAction !== undefined ? { limitAction: args.limitAction } : {}),
   });
   const prefix =
     args.node !== undefined
       ? `节点 ${args.node.id} 已进入第 ${args.nextRound}/${args.maxFixRounds} 轮修复（仍在自动运行）`
       : `已进入第 ${args.nextRound}/${args.maxFixRounds} 轮修复（仍在自动运行）`;
   const noticeText = `${prefix}：${head(safeFindings, 300)}`;
-  const session =
-    args.run.devSessionId !== null
-      ? { kind: args.run.kind === "dev" ? "dev" : "research", id: args.run.devSessionId }
-      : undefined;
 
   const commentCreated = writeIntent(tx, {
     run: args.run.key,
@@ -260,7 +259,7 @@ export const recordRoundWarn = (tx: StoreOps, args: RoundWarnArgs): boolean => {
     dedupe,
     payload: { body },
   });
-  const noticeCreated = tx.notice(args.run.key, "stuck", noticeText, dedupe, session);
+  const noticeCreated = tx.notice(args.run.key, "stuck", noticeText, dedupe, args.session);
   if (commentCreated || noticeCreated) {
     tx.event(args.run.key, "round_warned", {
       round: args.nextRound,

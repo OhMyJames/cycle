@@ -10,6 +10,7 @@ import type { StoreOps } from "../../db/store.ts";
 import {
   Blocked,
   branchOf,
+  head,
   judgeFixRound,
   NetworkWait,
   recordRoundWarn,
@@ -480,7 +481,7 @@ async function readOnlyNode(
         blocked: true,
       });
       throw new Blocked(
-        `调研节点 \`${node.id}\`（${node.title}）的产出检查失败 ${nextRounds} 次达到上限：\n${tail(errorText, 1200)}`,
+        `调研节点 \`${node.id}\`（${node.title}）的产出检查失败 ${nextRounds} 次达到上限：\n${head(errorText, 1500)}`,
         "dev",
       );
     }
@@ -507,6 +508,7 @@ async function readOnlyNode(
           findings: errorText,
           node: { id: node.id, title: node.title },
           stage: node.role,
+          session: { kind: "research", id: sessionId },
           redact: (said) => {
             const leaked = findSecrets(said);
             return leaked.length > 0
@@ -691,7 +693,7 @@ async function failNode(
       });
     });
     throw new Blocked(
-      `节点 \`${node.id}\`（${node.title}）${what}失败 ${nextRounds} 次达到上限：\n${tail(errorText, 1200)}`,
+      `节点 \`${node.id}\`（${node.title}）${what}失败 ${nextRounds} 次达到上限：\n${head(errorText, 1500)}`,
       "dev",
     );
   }
@@ -719,6 +721,7 @@ async function failNode(
         findings: errorText,
         node: { id: node.id, title: node.title },
         stage: scope === "whole" ? "verify" : "node",
+        ...(node.sessionId !== null ? { session: { kind: "dev", id: node.sessionId } } : {}),
       });
     }
   });

@@ -467,7 +467,11 @@ export class ResearchFlow implements Flow {
             also?.(tx);
           }),
         "research",
-        { stage: this.kind, redact: (s) => this.#redact(s) },
+        {
+          stage: this.kind,
+          redact: (s) => this.#redact(s),
+          session: { kind: "research", id: sessionId },
+        },
       );
       return;
     }

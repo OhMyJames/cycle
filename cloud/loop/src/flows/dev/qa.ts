@@ -334,6 +334,7 @@ export async function nextRound(
     graph?: TaskGraph;
     stage?: string;
     redact?: (text: string) => string;
+    session?: { kind: string; id: string };
   },
 ): Promise<void> {
   await h.d.store.event(run.key, "round_failed", { round: run.round });
@@ -348,31 +349,37 @@ export async function nextRound(
     }
     throw new Blocked(message);
   }
-  const warnAlso = decision.warn
-    ? (tx: StoreOps) => {
-        recordRoundWarn(tx, {
-          run,
-          issue,
-          nextRound: decision.nextRound,
-          maxFixRounds: h.d.config.maxFixRounds,
-          findings,
-          stage: opts?.stage ?? (to === "research" ? "research" : "qa"),
-          ...(opts?.redact !== undefined ? { redact: opts.redact } : {}),
-        });
-      }
-    : undefined;
+  const warnFor = (session?: { kind: string; id: string }) =>
+    decision.warn
+      ? (tx: StoreOps) => {
+          recordRoundWarn(tx, {
+            run,
+            issue,
+            nextRound: decision.nextRound,
+            maxFixRounds: h.d.config.maxFixRounds,
+            findings,
+            stage: opts?.stage ?? (to === "research" ? "research" : "qa"),
+            ...(opts?.redact !== undefined ? { redact: opts.redact } : {}),
+            ...(session !== undefined ? { session } : {}),
+          });
+        }
+      : undefined;
   if (to === "dev" && run.kind === "dev") {
+    const graphWarn = warnFor(undefined);
     const scheduled = await scheduleGraphFix(h, asDev(run), {
       title: opts?.fixTitle ?? `修复整单问题 #${decision.nextRound}`,
       findings,
       ...(opts?.fixVerify !== undefined ? { verify: opts.fixVerify } : {}),
       ...(opts?.graph !== undefined ? { graph: opts.graph } : {}),
       save,
-      ...(warnAlso !== undefined ? { also: warnAlso } : {}),
+      ...(graphWarn !== undefined ? { also: graphWarn } : {}),
     });
     if (scheduled) return;
   }
-  await save({ phase: to, round: decision.nextRound, findings }, warnAlso);
+  const fallbackSession =
+    opts?.session ??
+    (to === "dev" && run.devSessionId !== null ? { kind: "dev", id: run.devSessionId } : undefined);
+  await save({ phase: to, round: decision.nextRound, findings }, warnFor(fallbackSession));
 }
 
 export async function newQaSession(

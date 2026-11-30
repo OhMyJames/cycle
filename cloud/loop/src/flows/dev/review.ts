@@ -223,27 +223,33 @@ export async function review(
     await h.d.store.saveCi(run.key, { greenSha: null });
     await store.event(run.key, "review_done", { decision: "reject", autoMerge: false });
     const findings = `PR review rejected ${prUrl} (decision: reject). Fix the blocker/major issues below, run \`bun run check\`, and commit; the loop will verify, run QA, push to the same branch, wait for CI, and re-review.\n\n${formatted}`;
-    const warnAlso = decision.warn
-      ? (tx: StoreOps) => {
-          recordRoundWarn(tx, {
-            run,
-            issue,
-            nextRound: decision.nextRound,
-            maxFixRounds: config.maxFixRounds,
-            findings: formatted,
-            stage: "review",
-          });
-        }
-      : undefined;
+    const warnFor = (session?: { kind: string; id: string }) =>
+      decision.warn
+        ? (tx: StoreOps) => {
+            recordRoundWarn(tx, {
+              run,
+              issue,
+              nextRound: decision.nextRound,
+              maxFixRounds: config.maxFixRounds,
+              findings: formatted,
+              stage: "review",
+              ...(session !== undefined ? { session } : {}),
+            });
+          }
+        : undefined;
+    const graphWarn = warnFor(undefined);
     const scheduled = await scheduleGraphFix(h, run, {
       title: "修复 PR 独立评审问题",
       findings,
       verify: ["bun run check"],
       save,
-      ...(warnAlso !== undefined ? { also: warnAlso } : {}),
+      ...(graphWarn !== undefined ? { also: graphWarn } : {}),
     });
     if (!scheduled) {
-      await save({ phase: "dev", round: decision.nextRound, findings }, warnAlso);
+      await save(
+        { phase: "dev", round: decision.nextRound, findings },
+        warnFor(run.devSessionId !== null ? { kind: "dev", id: run.devSessionId } : undefined),
+      );
     }
     return undefined;
   }

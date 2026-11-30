@@ -146,24 +146,24 @@ export async function ci(
       );
     }
     const decision = judgeFixRound(run.round, config);
-    if (decision.action === "block") {
-      throw new Blocked(
-        `修复了 ${run.round} 轮仍未通过（CI 失败项：${failedList.join("、")}）。最后一次的日志：\n${tail(result.logs, 1500)}`,
-      );
-    }
+    const nextRound = run.round + 1;
+    const shouldWarn = decision.action === "continue" && decision.warn;
     const findings = `CI checks failed on PR ${prUrl} (failed: ${failedList.join(", ")}). Fix the failures below, run \`bun run check\`, and commit; the loop will verify, run QA, and push to the same branch.\n\n${result.logs}`;
-    const warnAlso = decision.warn
-      ? (tx: StoreOps) => {
-          recordRoundWarn(tx, {
-            run,
-            issue,
-            nextRound: decision.nextRound,
-            maxFixRounds: config.maxFixRounds,
-            findings: `CI 检查失败（${failedList.join("、")}）：\n${tail(result.logs, 1200)}`,
-            stage: "ci",
-          });
-        }
-      : undefined;
+    const warnFor = (session?: { kind: string; id: string }) =>
+      shouldWarn
+        ? (tx: StoreOps) => {
+            recordRoundWarn(tx, {
+              run,
+              issue,
+              nextRound,
+              maxFixRounds: config.maxFixRounds,
+              findings: `CI 检查失败（${failedList.join("、")}）：\n${tail(result.logs, 1200)}`,
+              stage: "ci",
+              ...(session !== undefined ? { session } : {}),
+            });
+          }
+        : undefined;
+    const graphWarn = warnFor(undefined);
     const scheduled = await scheduleGraphFix(h, run, {
       title: `修复 CI 失败（${failedList.join("、")}）`,
       findings,
@@ -172,17 +172,17 @@ export async function ci(
       extraPatch: {
         dev: { ciRound: run.dev.ciRound + 1, ciFailedSha: headSha, ciWait: null },
       },
-      ...(warnAlso !== undefined ? { also: warnAlso } : {}),
+      ...(graphWarn !== undefined ? { also: graphWarn } : {}),
     });
     if (!scheduled) {
       await save(
         {
           phase: "dev",
-          round: decision.nextRound,
+          round: nextRound,
           findings,
           dev: { ciRound: run.dev.ciRound + 1, ciFailedSha: headSha, ciWait: null },
         },
-        warnAlso,
+        warnFor(run.devSessionId !== null ? { kind: "dev", id: run.devSessionId } : undefined),
       );
     }
     return undefined;

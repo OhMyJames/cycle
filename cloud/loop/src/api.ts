@@ -1020,17 +1020,23 @@ export class LoopApiHandler {
     const latestPermission = new Map<string, number>();
     const latestReview = new Map<string, number>();
     const latestRoundWarn = new Map<string, number>();
+    const roundWarnScopeKey = (
+      runKey: string,
+      parsed: NonNullable<ReturnType<typeof parseRoundWarnDedupe>>,
+    ) => (parsed.scope === "run" ? `${runKey}:run` : `${runKey}:node:${parsed.nodeId}`);
     const stored = db.notices();
     for (const n of stored) {
       if (n.kind === "permission") latestPermission.set(n.runKey, n.id);
       if (n.kind === "review") latestReview.set(n.runKey, n.id);
-      if (parseRoundWarnDedupe(n.dedupe) !== undefined) latestRoundWarn.set(n.runKey, n.id);
+      const parsedWarn = parseRoundWarnDedupe(n.dedupe);
+      if (parsedWarn !== undefined)
+        latestRoundWarn.set(roundWarnScopeKey(n.runKey, parsedWarn), n.id);
     }
     for (const n of stored) {
       const run = runs.get(n.runKey);
       const roundWarn = parseRoundWarnDedupe(n.dedupe);
       if (roundWarn !== undefined) {
-        if (latestRoundWarn.get(n.runKey) !== n.id) continue;
+        if (latestRoundWarn.get(roundWarnScopeKey(n.runKey, roundWarn)) !== n.id) continue;
         // A fix-round warning lasts while its run is active (not done, not blocked), in the same resume cycle, and
         // its fix-round counter has not been reset to 0.
         if (run === undefined || run.phase === "done" || run.phase === "blocked") continue;

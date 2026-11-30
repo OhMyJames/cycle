@@ -453,6 +453,15 @@ test("head keeps short text trimmed and truncates long text from the start with 
   expect(cut).toMatch(/\n…（后略，共省略 \d+ 字符）$/);
 });
 
+test("head does not split a UTF-16 surrogate pair (emoji) across the truncation boundary", () => {
+  // "aaaaaaaaa" (9) + "🔥" (2 UTF-16 code units, indices 9..10) + "bbbbbbbbbb" (10)
+  const text = `${"a".repeat(9)}🔥${"b".repeat(10)}`;
+  const cut = head(text, 10);
+  expect(cut.startsWith(`${"a".repeat(9)}\n`)).toBe(true);
+  expect(/[\uD800-\uDFFF]/.test(cut)).toBe(false);
+  expect(cut).toMatch(/\n…（后略，共省略 \d+ 字符）$/);
+});
+
 test("CYC-598: graph node hitting warnFixRounds (3/5) warns once and continues in its own session", async () => {
   const s = await setupTwoNodes({
     dev: [done(), done(), done(), done(), done()],
@@ -476,4 +485,118 @@ test("CYC-598: graph node hitting warnFixRounds (3/5) warns once and continues i
   expect(warnComments).toHaveLength(1);
   expect(warnComments[0]).toContain("第 3 轮修复");
   expect(warnComments[0]).toContain("上限 5 轮");
+});
+
+test("CYC-598: graph node whole-item check failure over 1500 chars keeps leading criteria in Blocked comment", async () => {
+  const s = await setupTwoNodes({
+    dev: [done(), done(), done()],
+    qa: [],
+    review: [],
+  });
+  const detail = "verbose criterion failure detail ".repeat(14);
+  s.tracker.docContent[101] = `# Spec
+
+## 验收标准
+
+1. CRITERION_1_BLOCKER_SENTINEL 必须通过。验证：\`bun test ./cloud/loop/test/c1.test.ts\`
+2. 次要标准二。验证：\`bun test ./cloud/loop/test/c2.test.ts\`
+3. 次要标准三。验证：\`bun test ./cloud/loop/test/c3.test.ts\`
+4. 次要标准四。验证：\`bun test ./cloud/loop/test/c4.test.ts\`
+5. 次要标准五。验证：\`bun test ./cloud/loop/test/c5.test.ts\`
+6. CRITERION_TAIL_SENTINEL 尾部标准。验证：\`bun test ./cloud/loop/test/c6.test.ts\`
+`;
+  const base = makeExec(s.world);
+  const exec: Exec = async (argv, o) => {
+    const cmd = argv.join(" ");
+    if (cmd.includes("/cloud/loop/test/c1.test.ts")) {
+      return { code: 1, output: `FAIL c1: LEADING_AUTH_FAILURE ${detail}`, timedOut: false };
+    }
+    if (/\/cloud\/loop\/test\/c[2-5]\.test\.ts/.test(cmd)) {
+      return { code: 1, output: `FAIL mid: ${detail}`, timedOut: false };
+    }
+    if (cmd.includes("/cloud/loop/test/c6.test.ts")) {
+      return { code: 1, output: `FAIL c6: TAIL_CRITERION_OUTPUT ${detail}`, timedOut: false };
+    }
+    return base(argv, o);
+  };
+  const pipeline = new Pipeline({
+    config: { ...s.cfg, maxFixRounds: 2, warnFixRounds: 1, maxVerifyRetries: 0 },
+    tracker: s.tracker,
+    sessions: s.sessions,
+    exec,
+    store: s.store,
+    clock: { now: () => new Date("2026-11-25T00:00:00Z") },
+    log: () => {},
+    env: { PATH: "/bin", GH_TOKEN: "secret", AUTO_LOOP_PLAN_KEY: "k" },
+    sleep: async () => {},
+    stopped: () => false,
+  } as Deps);
+
+  const result = await pipeline.step();
+  expect(result.status).toBe("blocked");
+
+  const blockedComment = s.tracker.comments.find((c) => c.includes("整单验收失败 2 次达到上限"));
+  expect(blockedComment).toBeDefined();
+  expect(blockedComment).toContain("CRITERION_1_BLOCKER_SENTINEL");
+  expect(blockedComment).toContain("LEADING_AUTH_FAILURE");
+  expect(blockedComment).not.toContain("CRITERION_TAIL_SENTINEL");
+  expect(blockedComment).toMatch(/….*省略/);
+});
+
+test("CYC-598: reopened node warning Notice points to reopened node session, and graph fix node warning has no stale session", async () => {
+  // 1) reopenLastDevNode: run.devSessionId is stale ("stale-session"), target node n2 has "old-n2".
+  const s1 = await setupTwoNodes({
+    dev: [done()],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  await seedDirectVerify(s1);
+  const seeded = await s1.store.load("CYC-1");
+  if (seeded !== undefined) await s1.store.save({ ...seeded, devSessionId: "stale-session" });
+  const pipeline1 = new Pipeline({
+    config: { ...s1.cfg, maxFixRounds: 5, warnFixRounds: 1, maxVerifyRetries: 0 },
+    tracker: s1.tracker,
+    sessions: s1.sessions,
+    exec: async (argv, o) => {
+      if (argv.join(" ") === "bun run check" && s1.sessions.prompts.length === 0) {
+        return { code: 1, output: "gate boom", timedOut: false };
+      }
+      return makeExec(s1.world)(argv, o);
+    },
+    store: s1.store,
+    clock: { now: () => new Date("2026-11-25T00:00:00Z") },
+    log: () => {},
+    env: { PATH: "/bin", GH_TOKEN: "secret", AUTO_LOOP_PLAN_KEY: "k" },
+    sleep: async () => {},
+    stopped: () => false,
+  } as Deps);
+  expect((await pipeline1.step()).status).toBe("delivered");
+  const reopenNotice = s1.store.notices().find((n) => n.dedupe.startsWith("round_warn:"));
+  expect(reopenNotice).toBeDefined();
+  expect(reopenNotice?.sessionId).toBe("old-n2");
+  expect(reopenNotice?.sessionKind).toBe("dev");
+
+  // 2) QA rejection appending fix-1: fix-1 session does not exist yet, so warning Notice has no session.
+  const s2 = await setupTwoNodes({
+    dev: [done(), done(), done()],
+    qa: [done(FAIL), done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  const pipeline2 = new Pipeline({
+    config: { ...s2.cfg, maxFixRounds: 5, warnFixRounds: 1, maxVerifyRetries: 0 },
+    tracker: s2.tracker,
+    sessions: s2.sessions,
+    exec: makeExec(s2.world),
+    store: s2.store,
+    clock: { now: () => new Date("2026-11-25T00:00:00Z") },
+    log: () => {},
+    env: { PATH: "/bin", GH_TOKEN: "secret", AUTO_LOOP_PLAN_KEY: "k" },
+    sleep: async () => {},
+    stopped: () => false,
+  } as Deps);
+  expect((await pipeline2.step()).status).toBe("delivered");
+  const fixNotice = s2.store.notices().find((n) => n.dedupe.startsWith("round_warn:"));
+  expect(fixNotice).toBeDefined();
+  expect(fixNotice?.sessionId).toBeNull();
+  expect(fixNotice?.sessionKind).toBeNull();
 });
