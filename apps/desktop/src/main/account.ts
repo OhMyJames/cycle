@@ -104,6 +104,30 @@ export type SignInHook = () => void;
 const kindOf = (error: unknown): string =>
   error instanceof Error ? error.name : typeof error === "string" ? "string" : "unknown";
 
+/**
+ * Thrown when a caller asks `Account.tokenFor(expectedIssuer)` for an access token intended for a service whose
+ * issuer does not match the signed-in account's OIDC issuer. Never contains any token, credential, URL, or user data.
+ */
+export class IssuerMismatchError extends Error {
+  override name = "IssuerMismatchError";
+  constructor() {
+    super("Target service issuer does not match the signed-in account issuer");
+  }
+}
+
+/**
+ * Normalizes an OIDC issuer or target service base URL for exact origin + path comparison: parses via `URL`
+ * (canonicalizing scheme, host casing, default port, and dot-segments), rejects whitespace, non-HTTP(S) schemes,
+ * userinfo, query strings, or fragments, and strips trailing slashes.
+ */
+export const normalizeIssuer = (issuer: string): string | undefined => {
+  if (/[\s?#]/.test(issuer) || !URL.canParse(issuer)) return undefined;
+  const parsed = new URL(issuer);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return undefined;
+  if (parsed.username !== "" || parsed.password !== "") return undefined;
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+};
+
 export class Account {
   readonly #deps: AccountDeps;
   readonly #fetch: Fetch;
@@ -215,11 +239,17 @@ export class Account {
   }
 
   /**
-   * An access token for the SSO, renewed first when it has less than two minutes left. Throws `SignInRequired` when
-   * there is no login or the provider refused it, `Unreachable` when it could not be asked. Main's only: never sent to
-   * the page or a daemon.
+   * An access token for the service at `expectedIssuer`, renewed first when it has less than two minutes left.
+   * Rejects immediately with `IssuerMismatchError` (without refreshing or touching the network) if `expectedIssuer`
+   * does not match this account's OIDC issuer after trailing-slash normalization. Throws `SignInRequired` when there
+   * is no login or the provider refused it, `Unreachable` when it could not be asked. Main's only: never sent to the
+   * page or a daemon.
    */
-  async accessToken(): Promise<string> {
+  async tokenFor(expectedIssuer: string): Promise<string> {
+    const expected = normalizeIssuer(expectedIssuer);
+    const actual = normalizeIssuer(this.#deps.client.issuer);
+    if (expected === undefined || actual === undefined || expected !== actual)
+      throw new IssuerMismatchError();
     const tokens = this.#tokens;
     if (tokens !== undefined && tokens.expiresAt - this.#now() > REFRESH_MARGIN_MS)
       return tokens.accessToken;
@@ -540,7 +570,7 @@ export class Account {
     this.#deps.log?.(message);
   }
 
-  /** For a test: renew now, as a caller of `accessToken` would when the token is old. */
+  /** For a test: renew now, as a caller of `tokenFor` would when the token is old. */
   renewNow(): Promise<Tokens> {
     return this.#renew();
   }

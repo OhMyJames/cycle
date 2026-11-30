@@ -16,6 +16,7 @@ import { ACCESS_TOKEN_AUDIENCE } from "../../../cloud/gateway/src/oidc-broker.ts
 import { createGatewayHandler } from "../../../cloud/gateway/src/server.ts";
 import { SqliteGatewayStore } from "../../../cloud/gateway/src/store/sqlite.ts";
 import { fakeAgent } from "../../daemon/test/fake-agent.ts";
+import { IssuerMismatchError, normalizeIssuer } from "../src/main/account.ts";
 import { GatewayProvisioner, type GatewayResult } from "../src/main/gateway-provisioner.ts";
 import { ConnectionManager } from "../src/main/manager.ts";
 import { LOCAL_LOCATION } from "../src/main/settings.ts";
@@ -449,7 +450,9 @@ const startE2E = async () => {
 
   provisioner = new GatewayProvisioner({
     baseUrl: () => baseUrl,
-    accessToken: async () => {
+    tokenFor: async (expectedIssuer) => {
+      if (normalizeIssuer(expectedIssuer) !== normalizeIssuer(baseUrl))
+        throw new IssuerMismatchError();
       if (state.identity === undefined) throw new SignInRequired("Not signed in");
       return access(state.identity.sub);
     },
@@ -720,7 +723,9 @@ test("E2E: daemon starting with a revoked token heals automatically when desktop
   });
   provisioner2 = new GatewayProvisioner({
     baseUrl: () => t.baseUrl,
-    accessToken: async () => {
+    tokenFor: async (expectedIssuer) => {
+      if (normalizeIssuer(expectedIssuer) !== normalizeIssuer(t.baseUrl))
+        throw new IssuerMismatchError();
       const iat = Math.floor(Date.now() / 1000);
       return signJwt(t.key, {
         iss: t.baseUrl,

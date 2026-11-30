@@ -12,6 +12,8 @@ import {
   Account,
   type AccountDeps,
   GRACE_MS,
+  IssuerMismatchError,
+  normalizeIssuer,
   type SavedAccount,
   ssoClientFor,
 } from "../src/main/account.ts";
@@ -97,7 +99,7 @@ test("signing in with the browser: the login is kept, and the page is told who, 
   const callback = new URL(opened[0] ?? "").searchParams.get("redirect_uri") ?? "";
   await expect(fetch(callback, { signal: AbortSignal.timeout(1_000) })).rejects.toThrow();
   // An access token is there for main, and nothing the page was told has it.
-  const token = await account.accessToken();
+  const token = await account.tokenFor(idp.issuer);
   expect(JSON.stringify(statuses)).not.toContain(token);
   expect(JSON.stringify(statuses)).not.toContain(kept?.refreshToken);
 });
@@ -176,7 +178,7 @@ test("two callers at once: one renewal, and the new refresh token is what is kep
   expect(kept?.refreshToken).toBe(a.refreshToken ?? "");
   expect(idp.live(afterStart ?? "")).toBe(false);
   // An access token with time left is used as it is.
-  expect(await account.accessToken()).toBe(a.accessToken);
+  expect(await account.tokenFor(idp.issuer)).toBe(a.accessToken);
   expect(idp.stats.refreshed).toBe(2);
 });
 
@@ -185,9 +187,9 @@ test("an access token about to expire is renewed before it is used, by the clock
   const { account, store } = make({ now: () => now });
   await store.save(saved({ renewedAt: now }));
   await account.start();
-  const first = await account.accessToken();
+  const first = await account.tokenFor(idp.issuer);
   now += 3600_000 - 60_000; // a minute left: less than the two-minute margin
-  const second = await account.accessToken();
+  const second = await account.tokenFor(idp.issuer);
   expect(second).not.toBe(first);
   expect(idp.stats.refreshed).toBe(2);
 });
@@ -317,7 +319,7 @@ test("signing out revokes the refresh token, runs what was registered, and keeps
   expect((await store.load())?.refreshToken).toBeUndefined();
   expect(account.status()).toEqual({ state: "signed-out", open: false, signingIn: false });
   expect(tracked).toContainEqual(["signed_out", { revoked: true }]);
-  await expect(account.accessToken()).rejects.toBeInstanceOf(SignInRequired);
+  await expect(account.tokenFor(idp.issuer)).rejects.toBeInstanceOf(SignInRequired);
 });
 
 test("signing out works when the provider cannot be reached: it is only logged", async () => {
@@ -527,4 +529,118 @@ test("a sign-in whose code comes back after a sign-out is not kept, and its refr
   expect(await store.load()).toBeUndefined();
   for (let i = 0; i < 100 && idp.stats.revoked === 0; i++) await Bun.sleep(10);
   expect(idp.stats.revoked).toBe(1);
+});
+
+test("tokenFor matches normalized issuers (trailing slashes) and forbids bare accessToken", async () => {
+  const { account } = make();
+  expect("accessToken" in account).toBe(false);
+  await account.start();
+  await account.signIn();
+
+  const withoutSlash = idp.issuer.replace(/\/+$/, "");
+  const tokenExact = await account.tokenFor(idp.issuer);
+  const tokenNoSlash = await account.tokenFor(withoutSlash);
+  const tokenMultiSlash = await account.tokenFor(`${withoutSlash}///`);
+  expect(tokenNoSlash).toBe(tokenExact);
+  expect(tokenMultiSlash).toBe(tokenExact);
+  expect(idp.stats.refreshed).toBe(0);
+
+  // Path-prefixed production issuers normalize trailing slashes identically.
+  expect(normalizeIssuer("https://cycle.ops.shrimpdot.ai/gateway/")).toBe(
+    normalizeIssuer("https://cycle.ops.shrimpdot.ai/gateway"),
+  );
+  expect(normalizeIssuer("https://cycle.ops.shrimpdot.ai/gateway/v1")).not.toBe(
+    normalizeIssuer("https://cycle.ops.shrimpdot.ai/gateway"),
+  );
+  expect(normalizeIssuer("https://cycle.ops.shrimpdot.ai/gateway?x=1")).toBeUndefined();
+  expect(normalizeIssuer("https://cycle.ops.shrimpdot.ai/gateway#frag")).toBeUndefined();
+  expect(normalizeIssuer("not-a-url")).toBeUndefined();
+});
+
+test("tokenFor rejects mismatched domain, port, scheme, or path prefix without refreshing or leaking tokens", async () => {
+  let now = Date.now();
+  let fetchCalls = 0;
+  const { account, store, logs } = make({
+    now: () => now,
+    fetch: async (input, init) => {
+      fetchCalls++;
+      return fetch(input, init);
+    },
+  });
+  await store.save(saved({ renewedAt: now }));
+  await account.start();
+  const validToken = await account.tokenFor(idp.issuer);
+  const keptRefresh = (await store.load())?.refreshToken ?? "";
+
+  // Expire cached access token so a buggy implementation would attempt a refresh before checking issuer.
+  now += 3600_000;
+  const refreshedBefore = idp.stats.refreshed;
+  const fetchesBefore = fetchCalls;
+  const parsed = new URL(idp.issuer);
+  const wrongPort = Number(parsed.port) + 1;
+  const mismatched = [
+    "https://llm-portal.ops.shrimpdot.ai/",
+    `http://localhost:${parsed.port}/`,
+    `http://127.0.0.1:${wrongPort}/`,
+    `https://127.0.0.1:${parsed.port}/`,
+    `${idp.issuer}other`,
+    `${idp.issuer}gateway`,
+    `${idp.issuer}?a=1`,
+    `${idp.issuer}#hash`,
+    "",
+    "not-a-url",
+  ];
+
+  const errorTexts: string[] = [];
+  for (const target of mismatched) {
+    let caught: unknown;
+    try {
+      await account.tokenFor(target);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(IssuerMismatchError);
+    const err = caught as Error;
+    expect(err.name).toBe("IssuerMismatchError");
+    errorTexts.push(`${err.name}: ${err.message}`);
+  }
+
+  expect(idp.stats.refreshed).toBe(refreshedBefore);
+  expect(fetchCalls).toBe(fetchesBefore);
+  const output = JSON.stringify({ errorTexts, logs });
+  expect(output).not.toContain(validToken);
+  expect(output).not.toContain(keptRefresh);
+  expect(output).not.toContain("ada@example.com");
+});
+
+test("tokenFor distinguishes path-prefixed issuers (e.g. /gateway vs /gateway/v1 or /other)", async () => {
+  let fetches = 0;
+  const { account } = make({
+    client: { issuer: "https://cycle.ops.shrimpdot.ai/gateway", clientId: "cycle-desktop" },
+    fetch: async () => {
+      fetches++;
+      return new Response(null, { status: 500 });
+    },
+  });
+
+  // Matching issuer (with or without trailing slash) passes the issuer guard and reaches the login check.
+  await expect(account.tokenFor("https://cycle.ops.shrimpdot.ai/gateway")).rejects.toBeInstanceOf(
+    SignInRequired,
+  );
+  await expect(account.tokenFor("https://cycle.ops.shrimpdot.ai/gateway/")).rejects.toBeInstanceOf(
+    SignInRequired,
+  );
+
+  // Different path prefix or host fails immediately with IssuerMismatchError (never SignInRequired, never fetch).
+  for (const wrong of [
+    "https://cycle.ops.shrimpdot.ai/",
+    "https://cycle.ops.shrimpdot.ai/other",
+    "https://cycle.ops.shrimpdot.ai/gateway/v1",
+    "https://cycle.ops.shrimpdot.ai/gateway-2",
+    "https://llm-portal.ops.shrimpdot.ai/gateway",
+    "https://cycle.ops.shrimpdot.ai:8443/gateway",
+  ]) {
+    await expect(account.tokenFor(wrong)).rejects.toBeInstanceOf(IssuerMismatchError);
+  }
+  expect(fetches).toBe(0);
 });

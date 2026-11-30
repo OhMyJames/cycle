@@ -8,13 +8,17 @@ import { join } from "node:path";
 import { CycleClient, connectUnix } from "@cycle/client";
 import { Daemon, listenUnix } from "@cycle/daemon";
 import { SignInRequired } from "@cycle/oidc";
+import { startMockIdp } from "@cycle/oidc/mock-idp";
 import { loadConfig } from "../../../cloud/gateway/src/config.ts";
 import { generateSigningKey, signJwt } from "../../../cloud/gateway/src/keys.ts";
 import { ACCESS_TOKEN_AUDIENCE } from "../../../cloud/gateway/src/oidc-broker.ts";
 import { createGatewayHandler } from "../../../cloud/gateway/src/server.ts";
 import { SqliteGatewayStore } from "../../../cloud/gateway/src/store/sqlite.ts";
 import { fakeAgent } from "../../daemon/test/fake-agent.ts";
+import { Account, IssuerMismatchError, normalizeIssuer } from "../src/main/account.ts";
+import { fileAccountStore } from "../src/main/account-store.ts";
 import {
+  createGatewayProvisionerForAccount,
   GatewayProvisioner,
   labelOf,
   readOrCreateLocalId,
@@ -80,7 +84,16 @@ const gateway = () => {
       exp: iat + 3600,
     });
   };
-  return { store, baseUrl, user, access };
+  const tokenFor =
+    (sub: () => string | undefined) =>
+    async (expectedIssuer: string): Promise<string> => {
+      if (normalizeIssuer(expectedIssuer) !== normalizeIssuer(baseUrl))
+        throw new IssuerMismatchError();
+      const current = sub();
+      if (current === undefined) throw new SignInRequired("Not signed in");
+      return access(current);
+    };
+  return { store, baseUrl, user, access, tokenFor };
 };
 
 let sockets = 0;
@@ -127,10 +140,7 @@ const setup = async () => {
   const summaries: unknown[] = [];
   const provisioner = new GatewayProvisioner({
     baseUrl: () => gw.baseUrl,
-    accessToken: async () => {
-      if (state.identity === undefined) throw new SignInRequired("Not signed in");
-      return gw.access(state.identity.sub);
-    },
+    tokenFor: gw.tokenFor(() => state.identity?.sub),
     accountIdentity: () => state.identity,
     isOnline: () => state.online,
     onUnauthorized: () => {
@@ -202,7 +212,7 @@ test("two local installs for the same user do not revoke each other's tokens", a
   const makeProvisioner = (localId: string, loc: ConnectedLocation) =>
     new GatewayProvisioner({
       baseUrl: () => gw.baseUrl,
-      accessToken: async () => gw.access(ada.id),
+      tokenFor: gw.tokenFor(() => ada.id),
       accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
       isOnline: () => true,
       locations: () => [loc],
@@ -350,7 +360,11 @@ test("a gateway that cannot be reached is offline", async () => {
   const t = await setup();
   const lost = new GatewayProvisioner({
     baseUrl: () => "http://127.0.0.1:1/gateway",
-    accessToken: async () => "x",
+    tokenFor: async (expectedIssuer) => {
+      if (normalizeIssuer(expectedIssuer) !== normalizeIssuer("http://127.0.0.1:1/gateway"))
+        throw new IssuerMismatchError();
+      return "x";
+    },
     accountIdentity: () => t.state.identity,
     isOnline: () => true,
     locations: () => t.locations,
@@ -449,7 +463,7 @@ test("a slow daemon does not hold the sign-out back", async () => {
   t.locations.push(slow);
   const quick = new GatewayProvisioner({
     baseUrl: () => t.gw.baseUrl,
-    accessToken: async () => "x",
+    tokenFor: t.gw.tokenFor(() => t.state.identity?.sub),
     accountIdentity: () => t.state.identity,
     isOnline: () => true,
     locations: () => [slow],
@@ -512,7 +526,7 @@ test("migrating from legacy bare cycle@local mints per-install label and revokes
   // Older version provisioned the bare `cycle@local` label.
   const oldProvisioner = new GatewayProvisioner({
     baseUrl: () => gw.baseUrl,
-    accessToken: async () => gw.access(ada.id),
+    tokenFor: gw.tokenFor(() => ada.id),
     accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
     isOnline: () => true,
     locations: () => [loc],
@@ -525,7 +539,7 @@ test("migrating from legacy bare cycle@local mints per-install label and revokes
   // Upgraded app connects with a per-install localId: migrates and revokes legacy `cycle@local`.
   const upgraded = new GatewayProvisioner({
     baseUrl: () => gw.baseUrl,
-    accessToken: async () => gw.access(ada.id),
+    tokenFor: gw.tokenFor(() => ada.id),
     accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
     isOnline: () => true,
     locations: () => [loc],
@@ -568,7 +582,7 @@ test("forced first sync on a legacy bare cycle@local daemon revokes the old toke
   // Older version provisioned bare `cycle@local`.
   const oldProvisioner = new GatewayProvisioner({
     baseUrl: () => gw.baseUrl,
-    accessToken: async () => gw.access(ada.id),
+    tokenFor: gw.tokenFor(() => ada.id),
     accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
     isOnline: () => true,
     locations: () => [loc],
@@ -593,7 +607,7 @@ test("forced first sync on a legacy bare cycle@local daemon revokes the old toke
   );
   const upgraded = new GatewayProvisioner({
     baseUrl: () => gw.baseUrl,
-    accessToken: async () => gw.access(ada.id),
+    tokenFor: gw.tokenFor(() => ada.id),
     accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
     isOnline: () => true,
     locations: () => [loc],
@@ -642,7 +656,7 @@ test("two desktops sharing one remote daemon do not re-mint on reconnect", async
   const makeProvisioner = (loc: ConnectedLocation) =>
     new GatewayProvisioner({
       baseUrl: () => gw.baseUrl,
-      accessToken: async () => gw.access(ada.id),
+      tokenFor: gw.tokenFor(() => ada.id),
       accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
       isOnline: () => true,
       locations: () => [loc],
@@ -753,7 +767,7 @@ test("forced local sync continues minting when the legacy-label gatewayStatus pr
   };
   const provisioner = new GatewayProvisioner({
     baseUrl: () => gw.baseUrl,
-    accessToken: async () => gw.access(ada.id),
+    tokenFor: gw.tokenFor(() => ada.id),
     accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
     isOnline: () => true,
     locations: () => [loc],
@@ -765,4 +779,152 @@ test("forced local sync continues minting when the legacy-label gatewayStatus pr
   expect(statusCalls).toBe(1);
   expect(existsSync(local.file)).toBe(true);
   expect((await local.client.gatewayStatus()).label).toBe(labelOf(loc, "install-mac-flaky"));
+});
+
+test("issuer mismatch fails GatewayProvisioner before sending any Authorization header or leaking tokens", async () => {
+  const idp = await startMockIdp();
+  cleanup.push(() => idp.close());
+  const store = fileAccountStore(join(dir, "account.json"));
+  const account = new Account({
+    client: { issuer: idp.issuer, clientId: idp.clientId },
+    store,
+    open: async (url) => {
+      void idp.browse(url);
+    },
+  });
+  cleanup.push(() => account.close());
+  await account.start();
+  await account.signIn();
+  const validAccessToken = await account.tokenFor(idp.issuer);
+
+  const received: { url: string; auth: string | null }[] = [];
+  const sink = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (request) => {
+      received.push({ url: request.url, auth: request.headers.get("authorization") });
+      return new Response("unexpected", { status: 401 });
+    },
+  });
+  cleanup.push(() => sink.stop(true));
+
+  const local = await daemon("issuer-mismatch");
+  const loc: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: local.client,
+  };
+  const tracked: [string, unknown][] = [];
+  const logs: string[] = [];
+  let fetchCalled = 0;
+  const spyFetch: typeof fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      fetchCalled++;
+      return fetch(input, init);
+    },
+    { preconnect: fetch.preconnect },
+  );
+
+  for (const wrongBaseUrl of [
+    `http://127.0.0.1:${sink.port}/gateway`,
+    `${idp.issuer}other-prefix`,
+    "https://llm-portal.ops.shrimpdot.ai/api",
+  ]) {
+    const provisioner = createGatewayProvisionerForAccount(account, {
+      baseUrl: () => wrongBaseUrl,
+      locations: () => [loc],
+      fetch: spyFetch,
+      track: (name, props) => tracked.push([name, props]),
+      log: (line) => logs.push(line),
+      timeoutMs: 3_000,
+    });
+    expect(await provisioner.connected(loc)).toBe("failed");
+    expect(provisioner.summary()).toEqual({
+      state: "error",
+      syncedLocations: 0,
+      totalLocations: 1,
+    });
+  }
+
+  expect(received).toEqual([]);
+  expect(fetchCalled).toBe(0);
+  expect(idp.stats.refreshed).toBe(0);
+  expect(existsSync(local.file)).toBe(false);
+  expect(tracked.every(([, props]) => (props as { result?: string }).result === "failed")).toBe(
+    true,
+  );
+  const said = JSON.stringify({ tracked, logs });
+  expect(said).not.toContain(validAccessToken);
+  expect(said).not.toContain("ada@example.com");
+
+  // Also verify clearAll never sends an Authorization header to a mismatched target URL.
+  const gw = gateway();
+  const ada = gw.user("ada");
+  let activeBaseUrl = gw.baseUrl;
+  const clearLogs: string[] = [];
+  const clearTracked: [string, unknown][] = [];
+  const clearProvisioner = new GatewayProvisioner({
+    baseUrl: () => activeBaseUrl,
+    tokenFor: gw.tokenFor(() => ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    track: (name, props) => clearTracked.push([name, props]),
+    log: (line) => clearLogs.push(line),
+    timeoutMs: 3_000,
+  });
+  expect(await clearProvisioner.connected(loc)).toBe("ok");
+  expect(existsSync(local.file)).toBe(true);
+  activeBaseUrl = `http://127.0.0.1:${sink.port}/gateway`;
+  await clearProvisioner.clearAll("sign_out");
+  expect(existsSync(local.file)).toBe(false);
+  expect(received).toEqual([]);
+  expect(clearLogs.some((line) => line.includes("IssuerMismatchError"))).toBe(true);
+  expect(clearTracked.at(-1)).toEqual([
+    "gateway_credential_cleared",
+    { location: "local", reason: "sign_out", daemon_cleared: true, server_revoked: false },
+  ]);
+});
+
+test("createGatewayProvisionerForAccount normalizes trailing slashes and blocks bare accessToken bypass in main", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const local = await daemon("slash-normalized");
+  const loc: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: local.client,
+  };
+
+  // Account client issuer has a trailing slash while GatewayProvisioner strips trailing slashes when minting.
+  const accountStub = {
+    client: () => ({ issuer: `${gw.baseUrl}/`, clientId: "cycle-desktop" }),
+    tokenFor: gw.tokenFor(() => ada.id),
+    identity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    status: () => ({
+      state: "signed-in" as const,
+      open: true,
+      signingIn: false,
+      user: { name: "Ada", email: "ada@example.com" },
+    }),
+    renewNow: async () => {
+      throw new Error("should not renew");
+    },
+  };
+  const provisioner = createGatewayProvisionerForAccount(accountStub, {
+    locations: () => [loc],
+    timeoutMs: 3_000,
+  });
+  expect(await provisioner.connected(loc)).toBe("ok");
+  expect(existsSync(local.file)).toBe(true);
+
+  // Main-process wiring invariant: Account has no bare accessToken, and app.ts wires GatewayProvisioner via tokenFor.
+  const appSource = readFileSync(new URL("../src/main/app.ts", import.meta.url), "utf8");
+  const accountSource = readFileSync(new URL("../src/main/account.ts", import.meta.url), "utf8");
+  expect(accountSource).not.toMatch(/\baccessToken\s*\(/);
+  expect(appSource).not.toMatch(/\baccessToken\s*\(/);
+  expect(appSource).toContain("createGatewayProvisionerForAccount(account,");
+  expect(appSource).not.toMatch(/\bnew\s+GatewayProvisioner\s*\(/);
 });
