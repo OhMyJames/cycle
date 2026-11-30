@@ -20,6 +20,9 @@ export const WORKER_BEAT_KEY = "__worker__";
 
 const MINUTE = 60_000;
 
+/** Default throttle interval for renewing a run's heartbeat during active session updates (CYC-600). */
+export const HEARTBEAT_RENEW_INTERVAL_MS = MINUTE;
+
 /** Computes the overdue deadline for a wait kind, or null when waiting on a person or idle. */
 export const deadlineFor = (
   waitingOn: WaitingOn,
@@ -51,6 +54,36 @@ export const recordHeartbeat = (
 ): void => {
   if (!(store instanceof SqliteStore)) return;
   store.beat(runKey, JSON.stringify({ ...payload, pid: payload.pid ?? process.pid }));
+};
+
+/**
+ * Records a turn's initial heartbeat and returns a throttled activity callback that refreshes `heartbeats.at` while
+ * preserving the current structured payload (including its original `deadline`, never pushing out the turn timeout).
+ * Refreshes are skipped while the stored heartbeat is waiting on a person or idle.
+ */
+export const startTurnHeartbeat = (
+  store: LoopStore,
+  runKey: string,
+  payload: HeartbeatPayload,
+  clock: { now(): Date },
+  intervalMs = HEARTBEAT_RENEW_INTERVAL_MS,
+): (() => void) => {
+  recordHeartbeat(store, runKey, payload);
+  let lastBeatMs = clock.now().getTime();
+  return () => {
+    if (!(store instanceof SqliteStore)) return;
+    const nowMs = clock.now().getTime();
+    if (nowMs - lastBeatMs < intervalMs) return;
+    const current = store.heartbeats().find((h) => h.runKey === runKey);
+    const parsed = parseHeartbeat(current?.detail ?? null);
+    if (parsed !== null && (parsed.waitingOn === "person" || parsed.waitingOn === "idle")) return;
+    lastBeatMs = nowMs;
+    if (current !== undefined && current.detail !== null) {
+      store.beat(runKey, current.detail);
+    } else {
+      recordHeartbeat(store, runKey, payload);
+    }
+  };
 };
 
 /** Parses the JSON detail written by `recordHeartbeat`; returns null for legacy plain-text details. */

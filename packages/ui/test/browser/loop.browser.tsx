@@ -2122,6 +2122,148 @@ test("an In Progress ticket drawer shows run progress, translated stage, heartbe
   expect(sent.includes("Ticket 900")).toBe(false);
 });
 
+test("structured heartbeat JSON renders readable status without raw JSON, and person/idle waits over 15 min are not stale (CYC-600)", async () => {
+  const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+  const qaTicket: LoopTicket = {
+    ...ticket(901, "In Progress"),
+    phase: { name: "qa", since: ago(17) },
+  };
+  const personTicket: LoopTicket = {
+    ...ticket(902, "In Progress"),
+    phase: { name: "dev", since: ago(22) },
+  };
+  const legacyTicket: LoopTicket = {
+    ...ticket(903, "In Progress"),
+    phase: { name: "ci", since: ago(20) },
+  };
+  const user = userEvent.setup();
+  const fake = fakeBridge({
+    connected: true,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopBoards: {
+      CYC: withTickets({ "In Progress": [qaTicket, personTicket, legacyTicket] }),
+    },
+    loopTickets: {
+      "CYC-901": detailOf(qaTicket, { chat: "watch" }),
+      "CYC-902": detailOf(personTicket, { chat: "watch" }),
+      "CYC-903": detailOf(legacyTicket, { chat: "watch" }),
+    },
+    loopRunDetails: {
+      "CYC-901": {
+        kind: "ok",
+        run: {
+          key: "CYC-901",
+          title: "Ticket 901",
+          kind: "dev",
+          phase: "qa",
+          state: "active",
+          round: 1,
+          startedAt: ago(17),
+          updatedAt: ago(1),
+          blockedReason: null,
+          sessions: [{ kind: "qa", id: "sess-901" }],
+          prUrl: null,
+          events: [],
+          heartbeat: {
+            at: ago(1),
+            detail: JSON.stringify({
+              phase: "qa",
+              waitingOn: "session",
+              deadline: "2026-11-30T12:00:00.000Z",
+              pid: 42,
+            }),
+          },
+        },
+      },
+      "CYC-902": {
+        kind: "ok",
+        run: {
+          key: "CYC-902",
+          title: "Ticket 902",
+          kind: "dev",
+          phase: "dev",
+          state: "active",
+          round: 1,
+          startedAt: ago(22),
+          updatedAt: ago(22),
+          blockedReason: null,
+          sessions: [{ kind: "dev", id: "sess-902" }],
+          prUrl: null,
+          events: [],
+          heartbeat: {
+            at: ago(20),
+            detail: JSON.stringify({
+              phase: "dev",
+              waitingOn: "person",
+              deadline: null,
+              pid: 42,
+            }),
+          },
+        },
+      },
+      "CYC-903": {
+        kind: "ok",
+        run: {
+          key: "CYC-903",
+          title: "Ticket 903",
+          kind: "dev",
+          phase: "ci",
+          state: "active",
+          round: 1,
+          startedAt: ago(20),
+          updatedAt: ago(20),
+          blockedReason: null,
+          sessions: [],
+          prUrl: null,
+          events: [],
+          heartbeat: {
+            at: ago(20),
+            detail: "Waiting for CI checks",
+          },
+        },
+      },
+    },
+  });
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Kanban" }));
+
+  // 1. Structured JSON heartbeat renders human-readable text and never leaks raw JSON.
+  await user.click(await screen.findByRole("button", { name: "Ticket 901" }));
+  const drawer901 = await screen.findByRole("complementary", { name: "CYC-901" });
+  expect(await within(drawer901).findByText("Waiting on session")).toBeTruthy();
+  expect(drawer901.textContent).not.toContain('{"phase"');
+  expect(drawer901.textContent).not.toContain('"waitingOn"');
+  const detailEl901 = drawer901.querySelector('[data-slot="loop-run-heartbeat-detail"]');
+  expect(detailEl901?.getAttribute("title")).toBe("Waiting on session");
+  expect(
+    drawer901.querySelector('[data-slot="loop-run-heartbeat"]')?.getAttribute("data-stale"),
+  ).toBeNull();
+
+  // 2. waitingOn: "person" over 15 min is NOT marked data-stale="true" and shows readable status.
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-901" })).toBeNull());
+  await user.click(await screen.findByRole("button", { name: "Ticket 902" }));
+  const drawer902 = await screen.findByRole("complementary", { name: "CYC-902" });
+  expect(await within(drawer902).findByText("Waiting for your answer")).toBeTruthy();
+  expect(drawer902.textContent).not.toContain('{"phase"');
+  expect(drawer902.textContent).not.toContain('"waitingOn"');
+  expect(drawer902.textContent).not.toContain("No heartbeat for");
+  expect(
+    drawer902.querySelector('[data-slot="loop-run-heartbeat"]')?.getAttribute("data-stale"),
+  ).toBeNull();
+
+  // 3. Legacy plain-text heartbeat detail still falls back and marks stale after 15 min.
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-902" })).toBeNull());
+  await user.click(await screen.findByRole("button", { name: "Ticket 903" }));
+  const drawer903 = await screen.findByRole("complementary", { name: "CYC-903" });
+  expect(await within(drawer903).findByText("Waiting for CI checks")).toBeTruthy();
+  expect(
+    drawer903.querySelector('[data-slot="loop-run-heartbeat"]')?.getAttribute("data-stale"),
+  ).toBe("true");
+});
+
 test("a Project-level Notice shows no ticket number and opens no ticket", async () => {
   const user = userEvent.setup();
   const fake = fakeBridge({

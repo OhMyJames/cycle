@@ -86,6 +86,7 @@ type Turn = {
   held?: boolean;
   /** Permission requests nobody has answered yet: the time they wait does not count against the turn. */
   waiting: number;
+  onActivity: (() => void) | undefined;
   finish: () => void;
 };
 
@@ -110,6 +111,16 @@ const READ_ONLY_ROLES: readonly SessionRole[] = [
   "graph_planner",
   "operator",
 ];
+
+/** Session updates that reflect prompt echoes, state snapshots or daemon housekeeping rather than agent progress. */
+const NON_ACTIVITY_UPDATES: ReadonlySet<unknown> = new Set([
+  "_cycle/queue_update",
+  "replay_complete",
+  "state_update",
+  "user_message",
+  "user_message_chunk",
+  "notice",
+]);
 
 export const readOnlyMode = (role: SessionRole, agent: string): string | undefined =>
   READ_ONLY_ROLES.includes(role) ? READ_ONLY_MODES[agent] : undefined;
@@ -224,7 +235,11 @@ export class DaemonSessions implements Sessions {
           error?.code === CycleErrorCode.DaemonStopped ||
           this.#cancelledBySupervisor.delete(sessionId);
         turn.finish();
+        return;
       }
+    }
+    if (turn.waiting === 0 && !NON_ACTIVITY_UPDATES.has(update.sessionUpdate)) {
+      turn.onActivity?.();
     }
   }
 
@@ -415,6 +430,7 @@ export class DaemonSessions implements Sessions {
       worktree: string;
       timeoutMs: number;
       readRoots?: string[];
+      onActivity?: () => void;
     },
   ): Promise<TurnResult> {
     // After an update of Cycle the connection is down or coming back: a prompt sent now would be lost.
@@ -440,6 +456,7 @@ export class DaemonSessions implements Sessions {
       stop: undefined,
       interrupted: false,
       waiting: 0,
+      onActivity: context.onActivity,
       finish,
     };
     this.#left.turnStarts(sessionId);

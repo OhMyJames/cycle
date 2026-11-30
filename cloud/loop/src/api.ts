@@ -65,6 +65,7 @@ import {
 } from "@cycle/protocol/loop";
 import { parseVerify } from "./criteria.ts";
 import { SqliteStore } from "./db/store.ts";
+import { parseHeartbeat } from "./engine/heartbeat.ts";
 import {
   type DeepConfig,
   deepEligibility,
@@ -1102,6 +1103,9 @@ export class LoopApiHandler {
     for (const beat of db.heartbeats()) {
       const run = runs.get(beat.runKey);
       if (run === undefined || run.phase === "done" || run.phase === "blocked") continue;
+      const parsed = parseHeartbeat(beat.detail);
+      if (parsed !== null && (parsed.waitingOn === "person" || parsed.waitingOn === "idle"))
+        continue;
       if (now - Date.parse(beat.at) < STALE_HEARTBEAT_MS) continue;
       out.push({
         id: `${id}:stuck:${run.key}`,
