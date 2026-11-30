@@ -13,7 +13,7 @@ import { Operator } from "../src/operator/index.ts";
 import { Pipeline } from "../src/pipeline.ts";
 import { daemonWorkspace } from "../src/ports/daemon-workspace.ts";
 import { initDeliveryRepo } from "../src/ports/git.ts";
-import { DaemonSessions } from "../src/ports/sessions.ts";
+import { DaemonSessions, DaemonUnavailableError } from "../src/ports/sessions.ts";
 import type { Workspace } from "../src/ports/workspace.ts";
 import { runCommand } from "../src/runner.ts";
 import { RunRecordSchema } from "../src/store.ts";
@@ -783,10 +783,16 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
   expect(await rpcFailingWs.conflictProbe(at, "origin/main")).toEqual([]);
   expect(await rpcFailingWs.nodeModulesDirs(at)).toEqual({ ok: false, reason: "status_failed" });
 
-  // Transport disconnect (no numeric JSON-RPC code) and DaemonStopped (-32018) throw NetworkWait instead of returning
-  // empty/false fallbacks that would misclassify a mid-call crash as "no changes on branch".
+  // Transport disconnect (DaemonUnavailableError or DaemonStopped -32018) throws NetworkWait across all non-cleanup
+  // operations instead of returning empty/false/{ok:false} fallbacks that would misclassify a mid-call drop.
+  const disconnectDelivery = await initDeliveryRepo(
+    join(baseDir, "disconnect-delivery"),
+    join(baseDir, "upstream.git"),
+    runCommand,
+    process.env,
+  );
   for (const disconnectErr of [
-    new Error("socket closed"),
+    new DaemonUnavailableError("socket closed"),
     Object.assign(new Error("daemon stopped"), { code: CycleErrorCode.DaemonStopped }),
   ]) {
     const disconnectedWs = daemonWorkspace({
@@ -806,6 +812,7 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
       env: {},
       repoRoot: daemonRepo,
       stateDir: join(baseDir, "disconnect-state"),
+      delivery: { repo: disconnectDelivery },
     });
     await expect(disconnectedWs.changedFiles(at, "origin/main")).rejects.toBeInstanceOf(
       NetworkWait,
@@ -815,6 +822,7 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
     await expect(disconnectedWs.commitSubjects(at, "origin/main")).rejects.toBeInstanceOf(
       NetworkWait,
     );
+    await expect(disconnectedWs.snapshot(at)).rejects.toBeInstanceOf(NetworkWait);
     await expect(disconnectedWs.checkpoint(at, "msg")).rejects.toBeInstanceOf(NetworkWait);
     await expect(disconnectedWs.mergeInProgress(at)).rejects.toBeInstanceOf(NetworkWait);
     await expect(disconnectedWs.isAncestor(at, "origin/main")).rejects.toBeInstanceOf(NetworkWait);
@@ -824,8 +832,122 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
     ).rejects.toBeInstanceOf(NetworkWait);
     await expect(disconnectedWs.stage(at, ["a.ts"])).rejects.toBeInstanceOf(NetworkWait);
     await expect(disconnectedWs.nodeModulesDirs(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.head(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.status(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.mergeMain(at, "origin/main")).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.abortMerge(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.resetHard(at, "a".repeat(40))).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.commitMerge(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.install(at, "CYC-596")).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.conflictMarkers(at, ["a.ts"])).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.releaseNodeModules(at, ["node_modules"])).rejects.toBeInstanceOf(
+      NetworkWait,
+    );
+    await expect(disconnectedWs.push(at, "auto/cyc-596")).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.stageContext?.("scope-x", { "a.txt": "1" })).rejects.toBeInstanceOf(
+      NetworkWait,
+    );
+    await expect(disconnectedWs.cleanContext?.("scope-x")).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.readText?.(created.cwd, "src/app.ts")).rejects.toBeInstanceOf(
+      NetworkWait,
+    );
+    await expect(disconnectedWs.checkPaths?.(created.cwd, ["src/app.ts"])).rejects.toBeInstanceOf(
+      NetworkWait,
+    );
+    // Best-effort cleanup ops still swallow transport disconnects.
+    expect(await disconnectedWs.freeKb(at)).toBeUndefined();
+    expect(await disconnectedWs.remove(at, created.cwd, [])).toBe("failed");
     const ver = await disconnectedWs.verify?.(at, "CYC-596", ["bun", "run", "check"]);
     expect(ver?.disconnected).toBe(true);
+  }
+
+  // Non-transport errors without a numeric JSON-RPC code (e.g. "daemon too old", Node fs ENOENT, zod parse errors)
+  // must NOT be misclassified as transport disconnects or NetworkWait; they fail visibly.
+  for (const nonTransportErr of [
+    new Error("This daemon is too old to run worktree operations"),
+    Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" }),
+    new SyntaxError("zod parse error: unexpected response shape"),
+  ]) {
+    const permanentErrWs = daemonWorkspace({
+      client: {
+        capabilities: { worktreeExec: true },
+        worktreeVerify: async () => {
+          throw nonTransportErr;
+        },
+        worktreeGit: async () => {
+          throw nonTransportErr;
+        },
+        worktreeContext: async () => {
+          throw nonTransportErr;
+        },
+      },
+      exec: async () => ({ code: 0, output: "a".repeat(40), timedOut: false }),
+      env: {},
+      repoRoot: daemonRepo,
+      stateDir: join(baseDir, "permanent-err-state"),
+      delivery: { repo: disconnectDelivery },
+    });
+    for (const call of [
+      () => permanentErrWs.diff(at, "origin/main"),
+      () => permanentErrWs.changedFiles(at, "origin/main"),
+      () => permanentErrWs.log(at, "origin/main"),
+      () => permanentErrWs.commitSubjects(at, "origin/main"),
+      () => permanentErrWs.snapshot(at),
+      () => permanentErrWs.checkpoint(at, "msg"),
+      () => permanentErrWs.mergeInProgress(at),
+      () => permanentErrWs.isAncestor(at, "origin/main"),
+      () => permanentErrWs.unmergedFiles(at),
+      () => permanentErrWs.theirCommits(at, "a".repeat(40), "origin/main", ["a.ts"]),
+      () => permanentErrWs.stage(at, ["a.ts"]),
+      () => permanentErrWs.nodeModulesDirs(at),
+    ]) {
+      try {
+        await call();
+        throw new Error("expected call to reject");
+      } catch (err) {
+        expect(err).toBe(nonTransportErr);
+        expect(err).not.toBeInstanceOf(NetworkWait);
+      }
+    }
+    expect(await permanentErrWs.head(at)).toEqual({ ok: false, error: nonTransportErr.message });
+    expect(await permanentErrWs.status(at)).toEqual({ ok: false, error: nonTransportErr.message });
+    expect(await permanentErrWs.mergeMain(at, "origin/main")).toEqual({
+      ok: false,
+      error: nonTransportErr.message,
+    });
+    expect(await permanentErrWs.abortMerge(at)).toEqual({
+      ok: false,
+      error: nonTransportErr.message,
+    });
+    expect(await permanentErrWs.resetHard(at, "a".repeat(40))).toEqual({
+      ok: false,
+      error: nonTransportErr.message,
+    });
+    expect(await permanentErrWs.commitMerge(at)).toEqual({
+      ok: false,
+      error: nonTransportErr.message,
+    });
+    expect(await permanentErrWs.install(at, "CYC-596")).toEqual({
+      ok: false,
+      error: nonTransportErr.message,
+    });
+    expect(await permanentErrWs.conflictMarkers(at, ["a.ts"])).toEqual({
+      kind: "error",
+      output: nonTransportErr.message,
+    });
+    expect(await permanentErrWs.releaseNodeModules(at, ["node_modules"])).toEqual({
+      ok: false,
+      error: nonTransportErr.message,
+    });
+    const pushed = await permanentErrWs.push(at, "auto/cyc-596");
+    expect(pushed.code).toBe(1);
+    expect(pushed.output).toBe(nonTransportErr.message);
+    const ver = await permanentErrWs.verify?.(at, "CYC-596", ["bun", "run", "check"]);
+    expect(ver?.code).toBe(1);
+    expect(ver?.disconnected).toBeUndefined();
+    const fetched = await permanentErrWs.fetchMain(at);
+    expect(fetched.code).toBe(1);
+    expect(fetched.disconnected).toBeUndefined();
   }
 
   // Fatal security/boundary RPC errors (config_tampered, not_a_worktree, invalid_path) must surface instead of
@@ -917,7 +1039,7 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
       worktreeVerify: async () => ({ code: 0, output: "", timedOut: false }),
       worktreeGit: (async (params: { op: string }) => {
         if (params.op === "has_commit") {
-          throw new Error("socket closed");
+          throw new DaemonUnavailableError("socket closed");
         }
         return { op: "conflict_probe", files: [] };
       }) as never,
@@ -1695,13 +1817,13 @@ test("DaemonWorkspace.verify reports transport disconnects as retryable network_
   ]);
   const daemonWt = "/nonexistent/daemon-repo/.agents/worktree/auto/cyc-602";
 
-  // 1. DaemonWorkspace.verify marks transport errors (no numeric RPC code) as disconnected,
-  // while JSON-RPC errors (with numeric code) stay normal non-disconnected failures.
+  // 1. DaemonWorkspace.verify marks DaemonUnavailableError and DaemonStopped as disconnected,
+  // while JSON-RPC errors and non-transport errors stay normal non-disconnected failures.
   const disconnectWs = daemonWorkspace({
     client: {
       capabilities: { worktreeExec: true },
       worktreeVerify: async () => {
-        throw new Error("connection closed");
+        throw new DaemonUnavailableError("connection closed");
       },
       worktreeGit: async () => {
         throw new Error("unused");

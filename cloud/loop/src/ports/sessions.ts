@@ -26,6 +26,17 @@ export type WorktreeClient = {
   ): Promise<WorktreeContextResultFor<P["op"]>>;
 };
 
+/** Raised when the daemon connection is down, closed, or drops mid-call on a worktree RPC (CYC-594). */
+export class DaemonUnavailableError extends Error {
+  constructor(
+    message = "daemon unavailable: the connection did not come back",
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "DaemonUnavailableError";
+  }
+}
+
 /** Writes one event of a run's log (kind and flat data, no free text). */
 export type RecordEvent = (
   run: string,
@@ -148,6 +159,7 @@ export class DaemonSessions implements Sessions {
   readonly #workspaceMode: "local" | "daemon";
   readonly #left = new LeftRequests();
   readonly #cancelledBySupervisor = new Set<string>();
+  #disconnects = 0;
 
   constructor(
     socketPath: string,
@@ -186,6 +198,11 @@ export class DaemonSessions implements Sessions {
             this.#onPermissionResolved?.(sessionId);
           }
         },
+        connection: (state) => {
+          if (state === "reconnecting" || state === "closed") {
+            this.#disconnects += 1;
+          }
+        },
       },
     });
   }
@@ -220,21 +237,36 @@ export class DaemonSessions implements Sessions {
 
   /** Shared L1 worktree execution client over the same `CycleClient` stream (CYC-594). */
   get worktreeClient(): WorktreeClient {
+    const client = this.#client;
     return {
-      capabilities: this.#client.capabilities,
-      worktreeVerify: async (params) => {
-        await this.#connected();
-        return this.#client.worktreeVerify(params);
+      get capabilities() {
+        return client.capabilities;
       },
-      worktreeGit: async (params) => {
-        await this.#connected();
-        return this.#client.worktreeGit(params);
-      },
-      worktreeContext: async (params) => {
-        await this.#connected();
-        return this.#client.worktreeContext(params);
-      },
+      worktreeVerify: (params) => this.#runWorktreeCall(() => client.worktreeVerify(params)),
+      worktreeGit: (params) => this.#runWorktreeCall(() => client.worktreeGit(params)),
+      worktreeContext: (params) => this.#runWorktreeCall(() => client.worktreeContext(params)),
     };
+  }
+
+  async #runWorktreeCall<T>(fn: () => Promise<T>): Promise<T> {
+    await this.#connected();
+    const disconnectsBefore = this.#disconnects;
+    try {
+      return await fn();
+    } catch (error) {
+      if (error instanceof DaemonUnavailableError) throw error;
+      if (
+        isTransportError(error) &&
+        (this.#disconnects !== disconnectsBefore ||
+          this.#client.state !== "connected" ||
+          (await this.#connectionDropped(disconnectsBefore)))
+      ) {
+        throw new DaemonUnavailableError(error instanceof Error ? error.message : String(error), {
+          cause: error,
+        });
+      }
+      throw error;
+    }
   }
 
   /** Events go out one at a time, in the order they happened. */
@@ -415,7 +447,7 @@ export class DaemonSessions implements Sessions {
   async #connected(limitMs = 120_000): Promise<void> {
     for (let waited = 0; this.#client.state !== "connected"; waited += 250) {
       if (this.#client.state === "closed" || waited >= limitMs)
-        throw new Error("daemon unavailable: the connection did not come back");
+        throw new DaemonUnavailableError("daemon unavailable: the connection did not come back");
       await new Promise((r) => setTimeout(r, 250));
     }
   }
@@ -457,9 +489,14 @@ export class DaemonSessions implements Sessions {
   }
 
   /** Whether the connection is down, or goes down within a moment: the failure may be seen before the close is. */
-  async #connectionDropped(): Promise<boolean> {
+  async #connectionDropped(disconnectsBefore?: number): Promise<boolean> {
     for (let waited = 0; waited <= 1_000; waited += 50) {
-      if (this.#client.state !== "connected") return true;
+      if (
+        this.#client.state !== "connected" ||
+        (disconnectsBefore !== undefined && this.#disconnects !== disconnectsBefore)
+      ) {
+        return true;
+      }
       await new Promise((r) => setTimeout(r, 50));
     }
     return false;

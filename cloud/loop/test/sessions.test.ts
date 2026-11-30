@@ -10,6 +10,7 @@ import { CycleErrorCode } from "@cycle/protocol";
 import { fakeAgent } from "../../../apps/daemon/test/fake-agent.ts";
 import {
   DaemonSessions,
+  DaemonUnavailableError,
   LeftRequests,
   type RecordEvent,
   readOnlyMode,
@@ -718,4 +719,77 @@ test("DaemonSessions.create against an older daemon without session/new worktree
     }),
   ).rejects.toThrow("upgrade daemon");
   expect(listCalls).toBe(0);
+
+  // Older daemon without `worktreeExec` fails with a normal Error, NOT DaemonUnavailableError.
+  try {
+    await daemonSessions.worktreeClient.worktreeGit({ op: "head", cwd: repo, timeoutMs: 5_000 });
+    throw new Error("expected worktreeGit to reject on legacy daemon");
+  } catch (err) {
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(DaemonUnavailableError);
+    expect((err as Error).message).toContain("too old");
+  }
+}, 15_000);
+
+test("DaemonSessions.worktreeClient throws DaemonUnavailableError on mid-call disconnect and closed client", async () => {
+  const socket = join(dir, "drop-mid-call.sock");
+  let dropCurrent: (() => void) | undefined;
+  const server = await listenUnix({
+    path: socket,
+    onConnection: ({ stream, close }) => {
+      dropCurrent = close;
+      const reader = stream.readable.getReader();
+      const writer = stream.writable.getWriter();
+      void (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const msg = value as { id?: number; method?: string };
+            if (msg.id === undefined) continue;
+            if (msg.method === "initialize") {
+              await writer.write({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: 2,
+                  info: { name: "cycle", version: "0.1.0" },
+                  capabilities: { session: {} },
+                  _meta: { "cycle/capabilities": { worktrees: true, worktreeExec: true } },
+                },
+              });
+            } else if (msg.method === "_cycle/worktree/git") {
+              // Simulate the daemon crashing / socket dropping while an RPC is in flight.
+              close();
+              break;
+            }
+          }
+        } catch {
+          // Connection closed.
+        }
+      })();
+    },
+  });
+  cleanup.push(() => server.close());
+
+  const sessions = new DaemonSessions(socket, () => {});
+  await sessions.start();
+  cleanup.push(() => sessions.close());
+
+  // 1. Mid-call socket drop -> DaemonUnavailableError.
+  await expect(
+    sessions.worktreeClient.worktreeGit({ op: "head", cwd: "/tmp", timeoutMs: 5_000 }),
+  ).rejects.toBeInstanceOf(DaemonUnavailableError);
+  expect(dropCurrent).toBeDefined();
+
+  // 2. Closed client -> DaemonUnavailableError.
+  await sessions.close();
+  await expect(
+    sessions.worktreeClient.worktreeVerify({
+      cwd: "/tmp",
+      runKey: "CYC-1",
+      argv: ["bun", "-v"],
+      timeoutMs: 5_000,
+    }),
+  ).rejects.toBeInstanceOf(DaemonUnavailableError);
 }, 15_000);

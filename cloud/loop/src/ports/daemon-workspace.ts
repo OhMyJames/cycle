@@ -13,7 +13,7 @@ import { withRepoLock } from "../git-lock.ts";
 import { floorHits } from "../guard/floor.ts";
 import type { Exec } from "../types.ts";
 import { type DeliveryRepo, inspectGitConfig } from "./git.ts";
-import type { WorktreeClient } from "./sessions.ts";
+import { DaemonUnavailableError, type WorktreeClient } from "./sessions.ts";
 import type { Done, Out, Workspace } from "./workspace.ts";
 
 export type DaemonDeliveryConfig = {
@@ -28,9 +28,13 @@ const CHECK_PATHS_BATCH = 256;
 const errText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+const isRpcError = (error: unknown): boolean =>
+  typeof (error as { code?: unknown } | null)?.code === "number";
+
 const isDisconnectError = (error: unknown): boolean => {
+  if (error instanceof DaemonUnavailableError) return true;
   const code = (error as { code?: unknown } | null)?.code;
-  return typeof code !== "number" || code === CycleErrorCode.DaemonStopped;
+  return code === CycleErrorCode.DaemonStopped;
 };
 
 const errReason = (error: unknown): string | undefined => {
@@ -83,17 +87,22 @@ export const daemonWorkspace = (deps: {
 
   const deliveryCwd = () => (delivery !== undefined ? dirname(delivery.repo.dir) : stateDir);
 
+  const throwIfDisconnected = (op: string, error: unknown): void => {
+    if (error instanceof NetworkWait) throw error;
+    if (isDisconnectError(error)) throw new NetworkWait(`worktreeGit:${op}`);
+  };
+
   /**
-   * Maps benign structured daemon JSON-RPC errors to local-compatible fallbacks while propagating transport
+   * Maps benign structured daemon JSON-RPC errors to local-compatible fallbacks while propagating positive transport
    * disconnects as `NetworkWait` and surfacing fatal security/boundary errors (`config_tampered`, `not_a_worktree`,
-   * `not_a_repository`, `invalid_path`).
+   * `not_a_repository`, `invalid_path`) and non-RPC faults (e.g. version skew, fs errors, "daemon too old").
    */
   const soft = async <T>(op: string, fn: () => Promise<T>, fallback: T): Promise<T> => {
     try {
       return await fn();
     } catch (error) {
-      if (error instanceof NetworkWait) throw error;
-      if (isDisconnectError(error)) throw new NetworkWait(`worktreeGit:${op}`);
+      throwIfDisconnected(op, error);
+      if (!isRpcError(error)) throw error;
       const reason = errReason(error);
       if (reason === "config_tampered") {
         delivery?.onTamper?.(`仓库配置被改动（${errText(error)}）`);
@@ -374,6 +383,7 @@ export const daemonWorkspace = (deps: {
         timeoutMs: at.timeoutMs,
       });
     } catch (error) {
+      throwIfDisconnected("export_bundle", error);
       const msg = errText(error);
       if (errReason(error) === "config_tampered") {
         delivery.onTamper?.(`仓库配置被改动，未推送（${msg}）`);
@@ -490,6 +500,7 @@ export const daemonWorkspace = (deps: {
         const r = await client.worktreeGit({ op: "head", cwd: at.cwd, timeoutMs: at.timeoutMs });
         return r.ok ? { ok: true, sha: r.sha } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("head", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -551,7 +562,8 @@ export const daemonWorkspace = (deps: {
         return (await client.worktreeGit({ op: "snapshot", cwd: at.cwd, timeoutMs: at.timeoutMs }))
           .snapshot;
       } catch (error) {
-        if (isDisconnectError(error)) throw new NetworkWait("worktreeGit:snapshot");
+        throwIfDisconnected("snapshot", error);
+        if (!isRpcError(error)) throw error;
         const reason = errReason(error);
         if (reason === "config_tampered") {
           delivery?.onTamper?.(`仓库配置被改动（${errText(error)}）`);
@@ -568,6 +580,7 @@ export const daemonWorkspace = (deps: {
         const r = await client.worktreeGit({ op: "status", cwd: at.cwd, timeoutMs: at.timeoutMs });
         return r.ok ? { ok: true, porcelain: r.porcelain } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("status", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -602,6 +615,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("merge_base", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -614,6 +628,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("abort_merge", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -627,6 +642,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("reset_hard", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -681,6 +697,7 @@ export const daemonWorkspace = (deps: {
         if (r.kind === "found") return { kind: "found", files: r.files };
         return { kind: "error", output: r.output };
       } catch (error) {
+        throwIfDisconnected("conflict_markers", error);
         return { kind: "error", output: errText(error) };
       }
     },
@@ -708,6 +725,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("commit_merge", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -735,6 +753,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("install", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -762,6 +781,7 @@ export const daemonWorkspace = (deps: {
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
+        throwIfDisconnected("release_node_modules", error);
         return { ok: false, error: errText(error) };
       }
     },
@@ -817,18 +837,33 @@ export const daemonWorkspace = (deps: {
       }
     },
     async stageContext(scope, files) {
-      const r = await client.worktreeContext({ op: "stage", scope, files });
-      return r.dir;
+      try {
+        const r = await client.worktreeContext({ op: "stage", scope, files });
+        return r.dir;
+      } catch (error) {
+        throwIfDisconnected("stage_context", error);
+        throw error;
+      }
     },
     async cleanContext(scope) {
-      await client.worktreeContext({ op: "clean", scope });
+      try {
+        await client.worktreeContext({ op: "clean", scope });
+      } catch (error) {
+        throwIfDisconnected("clean_context", error);
+        throw error;
+      }
     },
     async readText(cwd, relPath) {
-      const r = await client.worktreeContext({ op: "read_text", cwd, path: relPath });
-      if (r.truncated) {
-        throw new Error(`文件过大已被截断，无法完整读取：${relPath}`);
+      try {
+        const r = await client.worktreeContext({ op: "read_text", cwd, path: relPath });
+        if (r.truncated) {
+          throw new Error(`文件过大已被截断，无法完整读取：${relPath}`);
+        }
+        return r.content;
+      } catch (error) {
+        throwIfDisconnected("read_text", error);
+        throw error;
       }
-      return r.content;
     },
     async checkPaths(cwd, paths) {
       const out: Record<string, boolean> = {};
@@ -848,10 +883,15 @@ export const daemonWorkspace = (deps: {
         }
       }
       const checked: Record<string, boolean> = {};
-      for (let i = 0; i < uniqueWire.length; i += CHECK_PATHS_BATCH) {
-        const batch = uniqueWire.slice(i, i + CHECK_PATHS_BATCH);
-        const r = await client.worktreeContext({ op: "check_paths", cwd, paths: batch });
-        Object.assign(checked, r.exists);
+      try {
+        for (let i = 0; i < uniqueWire.length; i += CHECK_PATHS_BATCH) {
+          const batch = uniqueWire.slice(i, i + CHECK_PATHS_BATCH);
+          const r = await client.worktreeContext({ op: "check_paths", cwd, paths: batch });
+          Object.assign(checked, r.exists);
+        }
+      } catch (error) {
+        throwIfDisconnected("check_paths", error);
+        throw error;
       }
       for (const { original, wire } of requestByOriginal) {
         out[original] = checked[wire] === true;
