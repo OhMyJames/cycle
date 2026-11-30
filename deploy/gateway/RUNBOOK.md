@@ -77,6 +77,24 @@ sudo visudo -cf /etc/sudoers.d/cycle-deploy
   ```bash
   sudo /usr/local/sbin/deploy-cycle-gateway ghcr.io/ohmyjames/cycle-gateway@sha256:<digest>
   ```
-- **SQLite 备份位置**：`/opt/cycle-gateway/backups/gateway-<UTC>.db`（每次部署前自动热备，保留最近 14 份）。
+- **SQLite 备份位置**：`/opt/cycle-gateway/backups/gateway-<UTC>.db` 与 `/opt/cycle-gateway/backups/loop-<UTC>.db`（每次部署前自动同步热备双库，各自保留最近 14 份）。
 - **回滚**：部署健康检查失败时 `deploy-cycle-gateway` 会自动回滚到 `/opt/cycle-gateway/current-image`；如需手工回滚，直接用上一版 digest 再次执行 `deploy-cycle-gateway` 即可。
+- **紧急暂停云端 Loop**：移走或重命名 `/opt/cycle-gateway/data/loop/loop.json` 并重启 `cycle-gateway` 即可停用 Loop 调度（`/gateway/loop/rpc` 返回 `503 loop_unconfigured`），网关 OIDC 登录与团队模型代理不受任何影响。
 - **更新宿主机脚本/compose**：仅当 `deploy/gateway/compose.yaml` 或 `deploy/gateway/deploy.sh` 变化时，由管理员审核后手工同步到宿主机，CI 不会自行修改宿主机部署脚本或 `.env`。
+
+## 3. 云端 Loop 停机切换窗口（CYC-595）
+
+将个人笔记本上的本地 Loop 切换至 `cycle-gateway` 内嵌控制面与常驻算力机外连执行，按以下顺序一次性完成：
+
+1. **停掉本机旧 Loop 并发布新网关**：
+   - 在个人笔记本停止本地 Loop 进程，确保不再写入旧库或操作工单。
+   - 同步更新后的 `deploy/gateway/compose.yaml`（内存上限 `512m`）与 `deploy/gateway/deploy.sh`（双库热备）到 `infra-sgp`，合入 PR 触发 `gateway-deploy.yml` 发布新 `cycle-gateway`。
+2. **初始化 `/opt/cycle-gateway/data/loop/` 并重启网关**：
+   - 在 `infra-sgp` 创建 `/opt/cycle-gateway/data/loop`（属主 `10001:10001`，权限 `0700`），写入云端 `loop.json`（权限 `0600`，无需单项目 `stateDir` 与本地 `repoRoot`）。
+   - 如需保留旧 `infra.CYC` 历史记录，可将旧 `loop.db` 拷入 `/opt/cycle-gateway/data/loop/loop.db`（`10001:10001`，`0600`），启动时自动执行只增迁移；否则空库干净起步即可。
+   - 重启 `cycle-gateway` 并确认 `curl -fsS http://127.0.0.1:18170/gateway/health` 返回 `{"ok":true}`。
+3. **签发执行器令牌并接入常驻算力机 `daemon`**：
+   - 管理员通过 `/gateway/mcp` 调用 `mint_executor_token` 生成专用执行令牌（`loop:executor` scope）。
+   - 在常开算力机（如 Mac mini）的 `<dataDir>/executor.token`（`0600`）写入令牌，并在 `<dataDir>/config.json` 配置 `executor.gatewayUrl`（以及可选 `executor.repos`），重启 `daemon` 后通过管理员 MCP `list_executors` 确认算力机在线。
+4. **发版更新团队桌面端**：
+   - 团队成员更新至直连网关 `/loop/rpc` 的新版桌面端，登录即可共享实时看板、Timeline 与真名审批。

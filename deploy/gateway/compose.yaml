@@ -6,7 +6,7 @@
 #   /opt/cycle-gateway/compose.yaml   (synced from deploy/gateway/compose.yaml)
 #   /opt/cycle-gateway/.env           (root:root 0600, runtime secrets; never managed by CI)
 #   /opt/cycle-gateway/image.env      (CYCLE_GATEWAY_IMAGE=ghcr.io/ohmyjames/cycle-gateway@sha256:...)
-#   /opt/cycle-gateway/data           (10001:10001 0700, gateway.db + signing-key.json)
+#   /opt/cycle-gateway/data           (10001:10001 0700, gateway.db + signing-key.json + loop/loop.db + loop/loop.json)
 #   /opt/cycle-gateway/backups        (root:root 0700, pre-deploy SQLite online backups)
 
 name: cycle-gateway
@@ -55,4 +55,4 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256m
+          memory: 512m

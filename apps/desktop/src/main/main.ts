@@ -160,10 +160,9 @@ const main = async () => {
     preloadPath: join(here, "preload.cjs"),
     localCommand: [...daemon, "proxy"],
     localEnv,
-    // Where the Loop server listens is where the local daemon keeps its data (docs/protocol.md §17). The desktop holds
-    // no itsaplan key: the file an older version read is only removed (`oldKeyFile`).
+    // Loop runs in the cloud gateway (POST <issuer>/loop/rpc, docs/protocol.md §17). The desktop holds no itsaplan key
+    // (the file an older version read is removed via `oldKeyFile`); ticket chat sessions still run on the local daemon.
     loop: {
-      socket: join(dataHome ?? join(homedir(), ".cycle"), "loop.sock"),
       oldKeyFile: join(userData, "itsaplan-key"),
       chatCwd: join(dataHome ?? join(homedir(), ".cycle"), "ticket-chat"),
     },

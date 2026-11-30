@@ -1,11 +1,10 @@
-// What the page shows of Loop (docs/protocol.md §17): the Loop server on this computer answers everything over its unix
-// socket (`loop/…` methods). This file is that socket's client and nothing more: it holds no itsaplan key, makes no
-// itsaplan request, parses no comment and knows no label name. The Loop server's code is not imported: only the
-// protocol's types are.
+// What the page shows of Loop (docs/protocol.md §17): the cloud gateway answers everything over HTTPS
+// (`POST <gatewayUrl>/loop/rpc`, authenticated via `Account.tokenFor(gatewayUrl)`). This file is that RPC client
+// and nothing more: it holds no itsaplan key, makes no itsaplan request, parses no comment and knows no label name.
+// The Loop server's code is not imported: only the protocol's types are.
 
 import { execFile } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
-import { connect } from "node:net";
 import { isAbsolute } from "node:path";
 import { agentOf, type EventProps } from "@cycle/analytics/events";
 import {
@@ -68,9 +67,22 @@ import type {
   LoopTimelineAnswer,
 } from "@cycle/ui/api";
 
+export type LoopGateway = {
+  /** Signed-in status of the account; when present, calls are skipped unless signed in and online. */
+  status?: () => { open: boolean; state: string };
+  /** The OIDC client whose `issuer` is the cloud gateway base URL. */
+  client: () => { issuer: string };
+  /** Obtains an access token scoped to `expectedIssuer` (`Account.tokenFor`). */
+  tokenFor: (expectedIssuer: string) => Promise<string>;
+  /** Forces a token renewal on HTTP 401 (`Account.renewNow`). */
+  renewNow: () => Promise<unknown>;
+  /** Injectable fetch for tests; defaults to global `fetch`. */
+  fetch?: typeof fetch;
+};
+
 export type LoopOptions = {
-  /** The Loop server's unix socket. */
-  socket: string;
+  /** The signed-in Cycle account / gateway client used to call `POST <issuer>/loop/rpc`. */
+  gateway: LoopGateway;
   /** The person's name in itsaplan (Settings), read at each write; empty when they gave none. */
   actor?: () => string;
 };
@@ -85,60 +97,94 @@ export type Called =
   | { kind: "ok"; result: unknown }
   /** The server answered with an error (`code`, `data.reason`). */
   | { kind: "error"; code: number; reason: string | undefined }
-  /** Nothing answered: no socket, a closed connection, a timeout, or a line that is not JSON. */
+  /** Nothing answered: not signed in, offline, 503 unconfigured, timeout, or non-JSON response. */
   | { kind: "no_server" };
 
-/** One request line, one reply line. Never throws. */
-export const callLoop = (
-  socketPath: string,
+/** Sends one JSON-RPC request to `POST <issuer>/loop/rpc`. Never throws. */
+export const callLoop = async (
+  gateway: LoopGateway,
   method: string,
   params?: unknown,
   timeoutMs = CALL_TIMEOUT_MS,
-): Promise<Called> =>
-  new Promise((resolve) => {
-    const socket = connect(socketPath);
-    let buffer = "";
-    let settled = false;
-    const finish = (answer: Called) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(answer);
-    };
-    const timer = setTimeout(() => finish({ kind: "no_server" }), timeoutMs);
-    socket.on("error", () => finish({ kind: "no_server" }));
-    socket.on("close", () => finish({ kind: "no_server" }));
-    socket.on("connect", () =>
-      socket.write(
-        `${JSON.stringify({ jsonrpc: "2.0", id: 1, method, ...(params === undefined ? {} : { params }) })}\n`,
-      ),
-    );
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      const end = buffer.indexOf("\n");
-      if (end === -1) return;
-      try {
-        const reply = JSON.parse(buffer.slice(0, end)) as {
-          result?: unknown;
-          error?: { code?: unknown; data?: { reason?: unknown } };
-        };
-        if (reply.error !== undefined)
-          finish({
-            kind: "error",
-            code: typeof reply.error.code === "number" ? reply.error.code : 0,
-            reason:
-              typeof reply.error.data?.reason === "string" ? reply.error.data.reason : undefined,
-          });
-        else finish({ kind: "ok", result: reply.result });
-      } catch {
-        finish({ kind: "no_server" });
-      }
-    });
+): Promise<Called> => {
+  const status = gateway.status?.();
+  if (status !== undefined && (!status.open || status.state !== "signed-in")) {
+    return { kind: "no_server" };
+  }
+  const issuer = gateway.client().issuer.replace(/\/+$/, "");
+  if (issuer === "") return { kind: "no_server" };
+
+  let token: string;
+  try {
+    token = await gateway.tokenFor(issuer);
+  } catch {
+    return { kind: "no_server" };
+  }
+
+  const doFetch = gateway.fetch ?? fetch;
+  const url = `${issuer}/loop/rpc`;
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method,
+    ...(params === undefined ? {} : { params }),
   });
 
-export const readLoopProjects = async (socketPath: string): Promise<LoopProjectsAnswer> => {
-  const called = await callLoop(socketPath, LOOP_API_PROJECTS_LIST, undefined, 3000);
+  const post = async (bearer: string): Promise<Response | undefined> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await doFetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${bearer}`,
+        },
+        body,
+        signal: controller.signal,
+      });
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let response = await post(token);
+  if (response === undefined) return { kind: "no_server" };
+  if (response.status === 401) {
+    try {
+      await gateway.renewNow();
+      token = await gateway.tokenFor(issuer);
+    } catch {
+      return { kind: "no_server" };
+    }
+    response = await post(token);
+    if (response === undefined) return { kind: "no_server" };
+  }
+  if (response.status !== 200) return { kind: "no_server" };
+
+  try {
+    const reply = (await response.json()) as {
+      result?: unknown;
+      error?: { code?: unknown; data?: { reason?: unknown } };
+    };
+    if (reply === null || typeof reply !== "object") return { kind: "no_server" };
+    if (reply.error !== undefined) {
+      return {
+        kind: "error",
+        code: typeof reply.error.code === "number" ? reply.error.code : 0,
+        reason: typeof reply.error.data?.reason === "string" ? reply.error.data.reason : undefined,
+      };
+    }
+    return { kind: "ok", result: reply.result };
+  } catch {
+    return { kind: "no_server" };
+  }
+};
+
+export const readLoopProjects = async (gateway: LoopGateway): Promise<LoopProjectsAnswer> => {
+  const called = await callLoop(gateway, LOOP_API_PROJECTS_LIST, undefined, 3000);
   if (called.kind !== "ok") return { kind: "disconnected" };
   const parsed = LoopProjectsListResultSchema.safeParse(called.result);
   return parsed.success ? { kind: "ok", projects: parsed.data.projects } : { kind: "disconnected" };
@@ -177,8 +223,8 @@ export type FeedDeps = {
   lazy?: boolean;
 };
 
-export const readLoopRuns = async (socketPath: string): Promise<LoopRunsAnswer> =>
-  runningOf(await callLoop(socketPath, LOOP_RUNS_LIST, undefined, 3000));
+export const readLoopRuns = async (gateway: LoopGateway): Promise<LoopRunsAnswer> =>
+  runningOf(await callLoop(gateway, LOOP_RUNS_LIST, undefined, 3000));
 
 /** The most pages one poll of one Project takes in a row: a server that always says `hasMore` cannot keep it here. */
 const FEED_PAGES = 20;
@@ -374,7 +420,7 @@ export const answerBoard = async (
   // Nothing was attempted: not reported.
   if (!loop) return { kind: "no_server" };
   if (!validKey(projectKey)) return { kind: "unreachable" };
-  const called = await callLoop(loop.socket, LOOP_BOARD_GET, { project: projectKey });
+  const called = await callLoop(loop.gateway, LOOP_BOARD_GET, { project: projectKey });
   const parsed = called.kind === "ok" ? LoopBoardSchema.safeParse(called.result) : undefined;
   const answer: LoopBoardAnswer =
     called.kind === "no_server"
@@ -421,7 +467,7 @@ export const answerNotices = async (
 ): Promise<LoopNoticesAnswer> => {
   if (!loop) return { kind: "no_server" };
   if (!validKey(projectKey)) return { kind: "unreachable" };
-  const called = await callLoop(loop.socket, LOOP_NOTICES_LIST, { project: projectKey });
+  const called = await callLoop(loop.gateway, LOOP_NOTICES_LIST, { project: projectKey });
   if (called.kind === "no_server") return { kind: "no_server" };
   const parsed =
     called.kind === "ok" ? LoopNoticesListResultSchema.safeParse(called.result) : undefined;
@@ -491,7 +537,7 @@ export const actOnMany = async (
   if (!loop) return { kind: "failed", reason: "no_server" };
   const why = typeof reason === "string" ? reason.trim().slice(0, REASON_MAX) : "";
   const keys = [...new Set(identifiers as string[])];
-  const called = await callLoop(loop.socket, LOOP_TICKETS_ACT, {
+  const called = await callLoop(loop.gateway, LOOP_TICKETS_ACT, {
     project: projectKey,
     verb: action === "approve_many" ? "approve" : "return",
     keys,
@@ -543,7 +589,7 @@ const readTicket = async (
   projectKey: string,
   key: string,
 ): Promise<LoopTicketAnswer> => {
-  const called = await callLoop(loop.socket, LOOP_TICKET_GET, {
+  const called = await callLoop(loop.gateway, LOOP_TICKET_GET, {
     project: projectKey,
     key,
     roles: GRAPH_ROLES,
@@ -597,7 +643,7 @@ export const answerRun = async (
   if (!loop) return { kind: "no_server" };
   const key = identifierOf(projectKey, identifier);
   if (key === undefined) return { kind: "unreachable" };
-  const called = await callLoop(loop.socket, LOOP_RUN_GET, {
+  const called = await callLoop(loop.gateway, LOOP_RUN_GET, {
     project: projectKey,
     key,
     roles: GRAPH_ROLES,
@@ -645,7 +691,7 @@ export const cancelLoopRun = async (
   const key = identifierOf(projectKey, identifier);
   if (key === undefined) return { kind: "failed", reason: "refused" };
   if (!loop) return done({ kind: "failed", reason: "no_server" });
-  const called = await callLoop(loop.socket, LOOP_RUN_CANCEL, {
+  const called = await callLoop(loop.gateway, LOOP_RUN_CANCEL, {
     project: projectKey,
     key,
     actor: actorOf(loop),
@@ -681,7 +727,7 @@ export const dismissBlockedLoopRun = async (
   const key = identifierOf(projectKey, identifier);
   if (key === undefined) return { kind: "failed", reason: "refused" };
   if (!loop) return done({ kind: "failed", reason: "no_server" });
-  const called = await callLoop(loop.socket, LOOP_RUN_DISMISS, {
+  const called = await callLoop(loop.gateway, LOOP_RUN_DISMISS, {
     project: projectKey,
     key,
     actor: actorOf(loop),
@@ -715,7 +761,7 @@ export const answerOperatorActions = async (
 ): Promise<LoopOperatorActionsAnswer> => {
   if (loop === undefined) return { kind: "no_server" };
   if (!validKey(projectKey)) return { kind: "unreachable" };
-  const reply = await callLoop(loop.socket, LOOP_OPERATOR_ACTIONS_LIST, { project: projectKey });
+  const reply = await callLoop(loop.gateway, LOOP_OPERATOR_ACTIONS_LIST, { project: projectKey });
   if (reply.kind === "no_server") return { kind: "no_server" };
   if (reply.kind === "error")
     return reply.code === -32601 ? { kind: "unsupported" } : { kind: "unreachable" };
@@ -750,7 +796,7 @@ export const undoOperatorAction = async (
   )
     return done({ kind: "failed", reason: "refused" });
   if (!loop) return done({ kind: "failed", reason: "no_server" });
-  const called = await callLoop(loop.socket, LOOP_OPERATOR_ACTIONS_UNDO, {
+  const called = await callLoop(loop.gateway, LOOP_OPERATOR_ACTIONS_UNDO, {
     project: projectKey,
     actionId,
     confirmed: true,
@@ -785,7 +831,7 @@ export const retryLoopIntents = async (
   const key = identifierOf(projectKey, identifier);
   if (key === undefined) return { kind: "failed", reason: "refused" };
   if (!loop) return done({ kind: "failed", reason: "no_server" });
-  const called = await callLoop(loop.socket, LOOP_INTENTS_RETRY, {
+  const called = await callLoop(loop.gateway, LOOP_INTENTS_RETRY, {
     project: projectKey,
     key,
     actor: actorOf(loop),
@@ -840,7 +886,7 @@ export const actOnTicket = async (
     return done({ kind: "failed", reason: "unconfirmed" });
   if (!loop) return done({ kind: "failed", reason: "no_server" });
   const why = typeof reason === "string" ? reason.trim().slice(0, REASON_MAX) : "";
-  const called = await callLoop(loop.socket, LOOP_TICKETS_ACT, {
+  const called = await callLoop(loop.gateway, LOOP_TICKETS_ACT, {
     project: projectKey,
     verb: action,
     keys: [key],
@@ -931,7 +977,7 @@ export const actOnGraph = async (
   )
     return { kind: "failed", reason: "refused" };
   if (!loop) return done({ kind: "failed", reason: "no_server" });
-  const called = await callLoop(loop.socket, LOOP_GRAPH_ACT, {
+  const called = await callLoop(loop.gateway, LOOP_GRAPH_ACT, {
     project: projectKey,
     key,
     nodeId,
@@ -1137,7 +1183,7 @@ export const answerTimeline = async (
       ? opts.limit
       : undefined;
   const before = typeof opts.before === "string" && opts.before !== "" ? opts.before : undefined;
-  const reply = await callLoop(loop.socket, LOOP_TIMELINE_LIST, {
+  const reply = await callLoop(loop.gateway, LOOP_TIMELINE_LIST, {
     project: projectKey,
     ...(limit !== undefined ? { limit } : {}),
     ...(before !== undefined ? { before } : {}),
@@ -1166,7 +1212,7 @@ export const answerStats = async (
   if (loop === undefined) answer = { kind: "no_server" };
   else if (!validKey(projectKey)) answer = { kind: "unreachable" };
   else {
-    const reply = await callLoop(loop.socket, LOOP_STATS_GET, { project: projectKey });
+    const reply = await callLoop(loop.gateway, LOOP_STATS_GET, { project: projectKey });
     if (reply.kind === "no_server") answer = { kind: "no_server" };
     else if (reply.kind === "error")
       answer = reply.code === -32601 ? { kind: "unsupported" } : { kind: "unreachable" };

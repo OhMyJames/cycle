@@ -1,28 +1,90 @@
-// A stand-in for the Loop server: a unix socket that answers one JSON line with one JSON line, and remembers what it
-// was asked. The desktop talks to nothing else (CYC-483).
-import { createServer, type Server } from "node:net";
+// A stand-in for the gateway's `POST /loop/rpc` endpoint: answers JSON-RPC requests over HTTP and remembers what it
+// was asked, including the Authorization header (CYC-595).
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { LoopGateway } from "../src/main/loop.ts";
 
-export type Asked = { method: string; params: Record<string, unknown> | undefined };
-export type Answer = { result: unknown } | { error: { code: number; data?: { reason?: string } } };
+export type Asked = {
+  method: string;
+  params: Record<string, unknown> | undefined;
+};
+export type Answer =
+  | { result: unknown }
+  | { error: { code: number; data?: { reason?: string } } }
+  | { httpStatus: number; body?: unknown };
+
+export type FakeLoopServer = {
+  /** Base gateway URL (issuer), e.g. `http://127.0.0.1:<port>/gateway`. */
+  url: string;
+  /** Ready-to-use `LoopGateway` pointing at this stand-in server. */
+  gateway: LoopGateway;
+  asked: Asked[];
+  authHeaders: (string | undefined)[];
+  close: () => Promise<void>;
+};
+
+const readBody = (req: IncomingMessage): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
 
 export const fakeLoop = async (
-  socket: string,
-  answer: (asked: Asked) => Answer,
-): Promise<{ asked: Asked[]; close: () => Promise<void> }> => {
+  answer: (asked: Asked, authHeader: string | undefined) => Answer | Promise<Answer>,
+  options: { token?: string; basePath?: string } = {},
+): Promise<FakeLoopServer> => {
   const asked: Asked[] = [];
-  const server: Server = createServer((connection) => {
-    let buffer = "";
-    connection.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      const end = buffer.indexOf("\n");
-      if (end === -1) return;
-      const request = JSON.parse(buffer.slice(0, end)) as Asked & { id: number };
-      const one = { method: request.method, params: request.params };
+  const authHeaders: (string | undefined)[] = [];
+  const basePath = options.basePath ?? "/gateway";
+  const expectedPath = `${basePath}/loop/rpc`;
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    void (async () => {
+      if (req.method !== "POST" || req.url !== expectedPath) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "not_found" }));
+        return;
+      }
+      const raw = await readBody(req);
+      const request = JSON.parse(raw) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+      };
+      const one: Asked = { method: request.method, params: request.params };
+      const authHeader =
+        typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
       asked.push(one);
-      connection.end(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...answer(one) })}\n`);
-    });
-    connection.on("error", () => {});
+      authHeaders.push(authHeader);
+      const reply = await answer(one, authHeader);
+      if ("httpStatus" in reply) {
+        res.writeHead(reply.httpStatus, { "content-type": "application/json" });
+        res.end(reply.body === undefined ? "" : JSON.stringify(reply.body));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply }));
+    })();
   });
-  await new Promise<void>((resolve) => server.listen(socket, resolve));
-  return { asked, close: () => new Promise((resolve) => server.close(() => resolve())) };
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address !== null ? address.port : 0;
+  const url = `http://127.0.0.1:${port}${basePath}`;
+  const token = options.token ?? "test-access-token";
+  const gateway: LoopGateway = {
+    status: () => ({ open: true, state: "signed-in" }),
+    client: () => ({ issuer: url }),
+    tokenFor: async (expectedIssuer) => {
+      if (expectedIssuer.replace(/\/+$/, "") !== url) throw new Error("issuer mismatch");
+      return token;
+    },
+    renewNow: async () => ({}),
+  };
+  return {
+    url,
+    gateway,
+    asked,
+    authHeaders,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
 };

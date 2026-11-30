@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LoopActFailure, LoopAction } from "@cycle/ui/api";
@@ -20,6 +20,7 @@ import {
   callLoop,
   cancelLoopRun,
   dismissBlockedLoopRun,
+  type LoopGateway,
   loopFeed,
   readLoopProjects,
   readLoopRuns,
@@ -34,8 +35,20 @@ import { type Answer, type Asked, fakeLoop } from "./loop-server.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "desktop-loop-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
-let n = 0;
-const sock = () => join(dir, `s${++n}.sock`);
+
+/** A signed-in gateway client whose network requests always fail (unreachable server). */
+const deadGateway = (): LoopGateway => ({
+  status: () => ({ open: true, state: "signed-in" }),
+  client: () => ({ issuer: "http://127.0.0.1:1/gateway" }),
+  tokenFor: async () => "test-access-token",
+  renewNow: async () => ({}),
+  fetch: Object.assign(
+    async () => {
+      throw new Error("ECONNREFUSED");
+    },
+    { preconnect: fetch.preconnect },
+  ),
+});
 
 const card = (key: string, extra: Record<string, unknown> = {}) => ({
   key,
@@ -75,12 +88,14 @@ const board = (stale = false) => ({
 
 describe("the board comes from the Loop server and nowhere else", () => {
   test("columns and cards are the server's; stale is passed on; only the kind is reported", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({ result: board(true) }));
+    const server = await fakeLoop(() => ({ result: board(true) }));
     const events: unknown[] = [];
-    const answer = await answerBoard({ socket }, "CYC", (e, p) => events.push([e, p]));
+    const answer = await answerBoard({ gateway: server.gateway }, "CYC", (e, p) =>
+      events.push([e, p]),
+    );
     await server.close();
     expect(server.asked).toEqual([{ method: "loop/board/get", params: { project: "CYC" } }]);
+    expect(server.authHeaders).toEqual(["Bearer test-access-token"]);
     if (answer.kind !== "ok") throw new Error("expected a board");
     expect(answer.stale).toBe(true);
     expect(answer.columns.map((c) => c.name)).toEqual(["Backlog", "Doing"]);
@@ -99,13 +114,12 @@ describe("the board comes from the Loop server and nowhere else", () => {
   });
 
   test("role, actions, chat, statusSince and eligibility are passed through; an older server leaves them out", async () => {
-    const socket = sock();
     const eligibility = {
       ok: false,
       codes: ["missing_criteria"],
       summary: "不能交给 Loop · 缺少验收标准",
     };
-    const server = await fakeLoop(socket, () => ({
+    const server = await fakeLoop(() => ({
       result: {
         ...board(),
         columns: [
@@ -128,7 +142,7 @@ describe("the board comes from the Loop server and nowhere else", () => {
         ],
       },
     }));
-    const answer = await answerBoard({ socket }, "CYC", () => {});
+    const answer = await answerBoard({ gateway: server.gateway }, "CYC", () => {});
     await server.close();
     if (answer.kind !== "ok") throw new Error("expected a board");
     expect(answer.columns.map((c) => c.role)).toEqual([null, "review", undefined]);
@@ -144,24 +158,28 @@ describe("the board comes from the Loop server and nowhere else", () => {
     expect(answer.columns[2]).not.toHaveProperty("role");
   });
 
-  test("no server on the socket is no_server, and is reported as such", async () => {
+  test("unreachable gateway is no_server, and is reported as such", async () => {
     const events: unknown[] = [];
-    expect(await answerBoard({ socket: sock() }, "CYC", (e, p) => events.push([e, p]))).toEqual({
+    expect(
+      await answerBoard({ gateway: deadGateway() }, "CYC", (e, p) => events.push([e, p])),
+    ).toEqual({
       kind: "no_server",
     });
     expect(events).toEqual([["loop_board_read", { result: "no_server" }]]);
   });
 
   test("an error or an answer that is not the protocol's is unreachable", async () => {
-    const a = sock();
-    const err = await fakeLoop(a, () => ({
+    const err = await fakeLoop(() => ({
       error: { code: -32603, data: { reason: "tracker_unreachable" } },
     }));
-    expect(await answerBoard({ socket: a }, "CYC", () => {})).toEqual({ kind: "unreachable" });
+    expect(await answerBoard({ gateway: err.gateway }, "CYC", () => {})).toEqual({
+      kind: "unreachable",
+    });
     await err.close();
-    const b = sock();
-    const odd = await fakeLoop(b, () => ({ result: { columns: "no" } }));
-    expect(await answerBoard({ socket: b }, "CYC", () => {})).toEqual({ kind: "unreachable" });
+    const odd = await fakeLoop(() => ({ result: { columns: "no" } }));
+    expect(await answerBoard({ gateway: odd.gateway }, "CYC", () => {})).toEqual({
+      kind: "unreachable",
+    });
     await odd.close();
   });
 
@@ -170,11 +188,12 @@ describe("the board comes from the Loop server and nowhere else", () => {
     expect(await answerBoard(undefined, "CYC", (e) => events.push(e))).toEqual({
       kind: "no_server",
     });
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({ result: board() }));
-    expect(await answerBoard({ socket }, "../x?y", (e) => events.push(e))).toEqual({
-      kind: "unreachable",
-    });
+    const server = await fakeLoop(() => ({ result: board() }));
+    expect(await answerBoard({ gateway: server.gateway }, "../x?y", (e) => events.push(e))).toEqual(
+      {
+        kind: "unreachable",
+      },
+    );
     await server.close();
     expect(events).toEqual([]);
     expect(server.asked).toEqual([]);
@@ -182,20 +201,19 @@ describe("the board comes from the Loop server and nowhere else", () => {
 });
 
 describe("projects", () => {
-  test("no server on the socket is disconnected", async () => {
-    expect(await readLoopProjects(sock())).toEqual({ kind: "disconnected" });
+  test("unreachable gateway is disconnected", async () => {
+    expect(await readLoopProjects(deadGateway())).toEqual({ kind: "disconnected" });
   });
 
   test("a server's projects are read and checked against the protocol", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({
+    const server = await fakeLoop(() => ({
       result: {
         projects: [
           { name: "Cycle", projectKey: "CYC", repo: { displayName: "o/r", forge: "github" } },
         ],
       },
     }));
-    const answer = await readLoopProjects(socket);
+    const answer = await readLoopProjects(server.gateway);
     await server.close();
     expect(answer).toEqual({
       kind: "ok",
@@ -206,19 +224,30 @@ describe("projects", () => {
   });
 
   test("an answer that is not the protocol's is disconnected", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({ result: { projects: [{ name: 1 }] } }));
-    expect(await readLoopProjects(socket)).toEqual({ kind: "disconnected" });
+    const server = await fakeLoop(() => ({ result: { projects: [{ name: 1 }] } }));
+    expect(await readLoopProjects(server.gateway)).toEqual({ kind: "disconnected" });
     await server.close();
   });
 
   test("a server that never answers is given up on", async () => {
-    const socket = sock();
-    const { createServer } = await import("node:net");
     const silent = createServer(() => {});
-    await new Promise<void>((r) => silent.listen(socket, r));
-    expect(await callLoop(socket, "loop/status", undefined, 100)).toEqual({ kind: "no_server" });
-    silent.close();
+    await new Promise<void>((r) => silent.listen(0, "127.0.0.1", r));
+    const addr = silent.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+    const url = `http://127.0.0.1:${port}/gateway`;
+    const gateway: LoopGateway = {
+      status: () => ({ open: true, state: "signed-in" }),
+      client: () => ({ issuer: url }),
+      tokenFor: async () => "test-token",
+      renewNow: async () => ({}),
+    };
+    try {
+      expect(await callLoop(gateway, "loop/status", undefined, 100)).toEqual({
+        kind: "no_server",
+      });
+    } finally {
+      silent.close();
+    }
   });
 });
 
@@ -234,8 +263,7 @@ describe("Notices", () => {
   });
 
   test("research and QA sessions come through as the server names them; counts are reported, not content", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({
+    const server = await fakeLoop(() => ({
       result: {
         notices: [
           notice("permission", "CYC-1", { kind: "research", id: "s-r" }),
@@ -246,7 +274,9 @@ describe("Notices", () => {
       },
     }));
     const events: unknown[] = [];
-    const answer = await answerNotices({ socket }, "CYC", (e, p) => events.push([e, p]));
+    const answer = await answerNotices({ gateway: server.gateway }, "CYC", (e, p) =>
+      events.push([e, p]),
+    );
     await server.close();
     expect(server.asked).toEqual([{ method: "loop/notices/list", params: { project: "CYC" } }]);
     if (answer.kind !== "ok") throw new Error("expected notices");
@@ -262,10 +292,13 @@ describe("Notices", () => {
   });
 
   test("no server, and an error, are said as they are", async () => {
-    expect(await answerNotices({ socket: sock() }, "CYC", () => {})).toEqual({ kind: "no_server" });
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({ error: { code: -32603 } }));
-    expect(await answerNotices({ socket }, "CYC", () => {})).toEqual({ kind: "unreachable" });
+    expect(await answerNotices({ gateway: deadGateway() }, "CYC", () => {})).toEqual({
+      kind: "no_server",
+    });
+    const server = await fakeLoop(() => ({ error: { code: -32603 } }));
+    expect(await answerNotices({ gateway: server.gateway }, "CYC", () => {})).toEqual({
+      kind: "unreachable",
+    });
     await server.close();
   });
 });
@@ -277,9 +310,7 @@ describe("approving and returning a batch", () => {
       asked.method === "loop/tickets/act" ? { result: { results } } : { error: { code: -32601 } };
 
   test("approving sends the person's name as actor, and maps each ticket's result", async () => {
-    const socket = sock();
     const server = await fakeLoop(
-      socket,
       act([
         { key: "CYC-1", status: "ok" },
         { key: "CYC-2", status: "skipped", reason: "not_pending" },
@@ -287,7 +318,7 @@ describe("approving and returning a batch", () => {
       ]),
     );
     const result = await actOnMany(
-      { socket, actor: () => " 小明 " },
+      { gateway: server.gateway, actor: () => " 小明 " },
       "CYC",
       "approve_many",
       ["CYC-1", "CYC-2", "CYC-3", "CYC-1"],
@@ -319,9 +350,15 @@ describe("approving and returning a batch", () => {
   });
 
   test("with no name given the actor says where it came from; returning sends the reason", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, act([{ key: "CYC-1", status: "ok" }]));
-    await actOnMany({ socket, actor: () => "" }, "CYC", "return_many", ["CYC-1"], true, " 不合适 ");
+    const server = await fakeLoop(act([{ key: "CYC-1", status: "ok" }]));
+    await actOnMany(
+      { gateway: server.gateway, actor: () => "" },
+      "CYC",
+      "return_many",
+      ["CYC-1"],
+      true,
+      " 不合适 ",
+    );
     await server.close();
     expect(server.asked[0]?.params).toMatchObject({
       verb: "return",
@@ -332,9 +369,8 @@ describe("approving and returning a batch", () => {
   });
 
   test("nothing is sent without confirmation, with no tickets, with too many, or with a bad action", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, act([]));
-    const loop = { socket };
+    const server = await fakeLoop(act([]));
+    const loop = { gateway: server.gateway };
     expect(await actOnMany(loop, "CYC", "approve_many", ["CYC-1"], false, "")).toEqual({
       kind: "failed",
       reason: "unconfirmed",
@@ -357,17 +393,18 @@ describe("approving and returning a batch", () => {
   });
 
   test("no server is no_server; a server error is said in a fixed word", async () => {
-    expect(await actOnMany({ socket: sock() }, "CYC", "approve_many", ["CYC-1"], true, "")).toEqual(
-      {
-        kind: "failed",
-        reason: "no_server",
-      },
-    );
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({
+    expect(
+      await actOnMany({ gateway: deadGateway() }, "CYC", "approve_many", ["CYC-1"], true, ""),
+    ).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+    const server = await fakeLoop(() => ({
       error: { code: -32602, data: { reason: "actor_required" } },
     }));
-    expect(await actOnMany({ socket }, "CYC", "return_many", ["CYC-1"], true, "")).toEqual({
+    expect(
+      await actOnMany({ gateway: server.gateway }, "CYC", "return_many", ["CYC-1"], true, ""),
+    ).toEqual({
       kind: "failed",
       reason: "refused",
     });
@@ -407,15 +444,15 @@ const ticketServer =
 
 describe("the ticket page (loop/ticket/get)", () => {
   test("the text, criteria, links, buttons and chat are the server's; the event carries no content", async () => {
-    const socket = sock();
     const server = await fakeLoop(
-      socket,
       ticketServer({
         attention: { kind: "review", text: "Look", prUrl: "https://example.com/pr/1" },
       }),
     );
     const events: unknown[] = [];
-    const answer = await answerTicket({ socket }, "CYC", "CYC-9", (e, p) => events.push([e, p]));
+    const answer = await answerTicket({ gateway: server.gateway }, "CYC", "CYC-9", (e, p) =>
+      events.push([e, p]),
+    );
     await server.close();
     expect(server.asked).toEqual([
       {
@@ -434,16 +471,15 @@ describe("the ticket page (loop/ticket/get)", () => {
   });
 
   test("no server, a wrong answer, a ticket of another Project: said, and nothing sent for the last", async () => {
-    expect(await answerTicket({ socket: sock() }, "CYC", "CYC-9", () => {})).toEqual({
+    expect(await answerTicket({ gateway: deadGateway() }, "CYC", "CYC-9", () => {})).toEqual({
       kind: "no_server",
     });
     expect(await answerTicket(undefined, "CYC", "CYC-9", () => {})).toEqual({ kind: "no_server" });
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({ result: { nope: true } }));
-    expect(await answerTicket({ socket }, "CYC", "CYC-9", () => {})).toEqual({
+    const server = await fakeLoop(() => ({ result: { nope: true } }));
+    expect(await answerTicket({ gateway: server.gateway }, "CYC", "CYC-9", () => {})).toEqual({
       kind: "unreachable",
     });
-    expect(await answerTicket({ socket }, "CYC", "OTHER-9", () => {})).toEqual({
+    expect(await answerTicket({ gateway: server.gateway }, "CYC", "OTHER-9", () => {})).toEqual({
       kind: "unreachable",
     });
     await server.close();
@@ -460,11 +496,10 @@ describe("state buttons (loop/tickets/act with one key)", () => {
         : { error: { code: -32601 } };
 
   test("a confirmed approval is one act with the person's name; the event is the action and the result", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, one({ status: "ok" }));
+    const server = await fakeLoop(one({ status: "ok" }));
     const events: unknown[] = [];
     const result = await actOnTicket(
-      { socket, actor: () => "小明" },
+      { gateway: server.gateway, actor: () => "小明" },
       "CYC",
       "CYC-9",
       "approve",
@@ -494,28 +529,19 @@ describe("state buttons (loop/tickets/act with one key)", () => {
   test("the surface is reported as a fixed word, defaulting to the drawer", async () => {
     const events: unknown[] = [];
     const track = (e: unknown, p: unknown) => events.push([e, p]);
-    const socket = sock();
-    const server = await fakeLoop(socket, one({ status: "ok" }));
-    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", true, track, undefined, "card");
-    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, "console");
-    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, undefined, {
+    const server = await fakeLoop(one({ status: "ok" }));
+    const loop = { gateway: server.gateway };
+    await actOnTicket(loop, "CYC", "CYC-9", "to_todo", true, track, undefined, "card");
+    await actOnTicket(loop, "CYC", "CYC-9", "to_todo", false, track, undefined, "console");
+    await actOnTicket(loop, "CYC", "CYC-9", "to_todo", false, track, undefined, undefined, {
       surface: "console",
     });
-    await actOnTicket(
-      { socket },
-      "CYC",
-      "CYC-9",
-      "to_todo",
-      true,
-      track,
-      undefined,
-      "CYC-9 secret",
-    );
-    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, undefined, {
+    await actOnTicket(loop, "CYC", "CYC-9", "to_todo", true, track, undefined, "CYC-9 secret");
+    await actOnTicket(loop, "CYC", "CYC-9", "to_todo", false, track, undefined, undefined, {
       surface: "/Users/me/secret",
     });
     // Invalid options.surface must NOT override a valid positional surface.
-    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, "card", {
+    await actOnTicket(loop, "CYC", "CYC-9", "to_todo", false, track, undefined, "card", {
       surface: "x",
     });
     await server.close();
@@ -545,11 +571,10 @@ describe("state buttons (loop/tickets/act with one key)", () => {
   });
 
   test("returning a single pending ticket forwards the optional reason and reports only words", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, one({ status: "ok" }));
+    const server = await fakeLoop(one({ status: "ok" }));
     const events: unknown[] = [];
     const result = await actOnTicket(
-      { socket, actor: () => "小明" },
+      { gateway: server.gateway, actor: () => "小明" },
       "CYC",
       "CYC-9",
       "return",
@@ -579,10 +604,17 @@ describe("state buttons (loop/tickets/act with one key)", () => {
     expect(JSON.stringify(events)).not.toContain("范围太大");
 
     // Whitespace-only reason omits `reason`; a server `skipped` maps to `not_allowed`.
-    const sock2 = sock();
-    const srv2 = await fakeLoop(sock2, one({ status: "skipped", reason: "not_pending" }));
+    const srv2 = await fakeLoop(one({ status: "skipped", reason: "not_pending" }));
     expect(
-      await actOnTicket({ socket: sock2 }, "CYC", "CYC-9", "return", false, () => {}, "   "),
+      await actOnTicket(
+        { gateway: srv2.gateway },
+        "CYC",
+        "CYC-9",
+        "return",
+        false,
+        () => {},
+        "   ",
+      ),
     ).toEqual({ kind: "failed", reason: "not_allowed" });
     await srv2.close();
     expect(srv2.asked[0]?.params).not.toHaveProperty("reason");
@@ -590,9 +622,10 @@ describe("state buttons (loop/tickets/act with one key)", () => {
 
   test("back to Backlog and to Todo are verbs of their own, and need no confirmation", async () => {
     for (const action of ["to_backlog", "to_todo"]) {
-      const socket = sock();
-      const server = await fakeLoop(socket, one({ status: "ok" }));
-      expect(await actOnTicket({ socket }, "CYC", "CYC-9", action, false, () => {})).toEqual({
+      const server = await fakeLoop(one({ status: "ok" }));
+      expect(
+        await actOnTicket({ gateway: server.gateway }, "CYC", "CYC-9", action, false, () => {}),
+      ).toEqual({
         kind: "ok",
       });
       await server.close();
@@ -601,9 +634,8 @@ describe("state buttons (loop/tickets/act with one key)", () => {
   });
 
   test("approving without confirmation, a bad action, or another Project's ticket sends nothing", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, one({ status: "ok" }));
-    const loop = { socket };
+    const server = await fakeLoop(one({ status: "ok" }));
+    const loop = { gateway: server.gateway };
     expect(await actOnTicket(loop, "CYC", "CYC-9", "approve", false, () => {})).toEqual({
       kind: "failed",
       reason: "unconfirmed",
@@ -629,11 +661,10 @@ describe("state buttons (loop/tickets/act with one key)", () => {
       [{ status: "failed", reason: "label_missing" }, "refused"],
     ];
     for (const [status, reason] of cases) {
-      const socket = sock();
-      const server = await fakeLoop(socket, one(status));
+      const server = await fakeLoop(one(status));
       const events: unknown[] = [];
       expect(
-        await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, (e, p) =>
+        await actOnTicket({ gateway: server.gateway }, "CYC", "CYC-9", "to_todo", false, (e, p) =>
           events.push([e, p]),
         ),
       ).toEqual({ kind: "failed", reason });
@@ -643,7 +674,7 @@ describe("state buttons (loop/tickets/act with one key)", () => {
       ]);
     }
     expect(
-      await actOnTicket({ socket: sock() }, "CYC", "CYC-9", "to_todo", false, () => {}),
+      await actOnTicket({ gateway: deadGateway() }, "CYC", "CYC-9", "to_todo", false, () => {}),
     ).toEqual({
       kind: "failed",
       reason: "no_server",
@@ -672,9 +703,8 @@ describe("a conversation about a ticket (CYC-389)", () => {
     return { made, prompts, events, deps, track };
   };
   const withChat = async (chat: string) => {
-    const socket = sock();
-    const server = await fakeLoop(socket, ticketServer({ chat }));
-    return { loop: { socket }, close: server.close };
+    const server = await fakeLoop(ticketServer({ chat }));
+    return { loop: { gateway: server.gateway }, close: server.close };
   };
 
   test("a ticket the server says is new gets a session with its number and the default model", async () => {
@@ -723,7 +753,7 @@ describe("a conversation about a ticket (CYC-389)", () => {
 
   test("no server is said so; no key is not a word any more", async () => {
     const { deps, track, events } = setup({ model: "m" });
-    expect(await startTicketChat({ socket: sock() }, deps, "CYC", "CYC-9", track)).toEqual({
+    expect(await startTicketChat({ gateway: deadGateway() }, deps, "CYC", "CYC-9", track)).toEqual({
       kind: "failed",
       reason: "no_server",
     });
@@ -885,7 +915,7 @@ describe("a conversation about a ticket (CYC-389)", () => {
 
 type Reply = (method: string, params: Record<string, unknown>) => unknown;
 
-/** A Loop server on a unix socket: answers `runs/list` from `runs`, and `events/list` and the rest through `reply`. */
+/** A Loop server over HTTP `/gateway/loop/rpc`: answers `runs/list` from `runs`, and `events/list` and the rest through `reply`. */
 const run = (key: string, state: "active" | "blocked" | "done") => ({
   key,
   kind: "dev" as const,
@@ -894,48 +924,44 @@ const run = (key: string, state: "active" | "blocked" | "done") => ({
   updatedAt: "2026-11-26T02:00:00.000Z",
 });
 
-const loopServer = async (
-  socket: string,
-  options: { runs?: [string, ReturnType<typeof run>[]][]; reply?: Reply },
-) => {
-  const server = createServer((c) =>
-    c.on("data", (chunk) => {
-      const req = JSON.parse(chunk.toString("utf8").split("\n")[0] ?? "{}") as {
-        method: string;
-        params?: Record<string, unknown>;
-      };
-      const result =
-        req.method === "runs/list"
-          ? { projects: (options.runs ?? []).map(([projectKey, runs]) => ({ projectKey, runs })) }
-          : options.reply?.(req.method, req.params ?? {});
-      const body =
-        result && typeof result === "object" && "error" in result
-          ? { jsonrpc: "2.0", id: 1, ...result }
-          : { jsonrpc: "2.0", id: 1, result };
-      c.write(`${JSON.stringify(body)}\n`);
-    }),
-  );
-  await new Promise<void>((r) => server.listen(socket, r));
-  return server;
+const loopServer = async (options: {
+  runs?: () => [string, ReturnType<typeof run>[]][];
+  reply?: Reply;
+  online?: () => boolean;
+}) => {
+  return fakeLoop((asked) => {
+    if (options.online && !options.online()) {
+      return { httpStatus: 503, body: { error: "loop_unconfigured" } };
+    }
+    const result =
+      asked.method === "runs/list"
+        ? {
+            projects: (options.runs?.() ?? []).map(([projectKey, runs]) => ({ projectKey, runs })),
+          }
+        : options.reply?.(asked.method, asked.params ?? {});
+    if (result && typeof result === "object" && "error" in result) {
+      return result as Answer;
+    }
+    return { result };
+  });
 };
 
 describe("where Loop is running (CYC-458)", () => {
   test("only an active record is running, and a server that does not answer says nothing runs", async () => {
-    const socket = join(dir, "runs.sock");
-    expect(await readLoopRuns(socket)).toEqual({ kind: "disconnected" });
-    const server = await loopServer(socket, {
-      runs: [
+    expect(await readLoopRuns(deadGateway())).toEqual({ kind: "disconnected" });
+    const server = await loopServer({
+      runs: () => [
         ["CYC", [run("CYC-1", "active"), run("CYC-2", "done"), run("CYC-3", "blocked")]],
         ["OPS", []],
       ],
     });
     try {
-      expect(await readLoopRuns(socket)).toEqual({
+      expect(await readLoopRuns(server.gateway)).toEqual({
         kind: "ok",
         running: { CYC: ["CYC-1"], OPS: [] },
       });
     } finally {
-      server.close();
+      await server.close();
     }
   });
 
@@ -947,9 +973,9 @@ describe("where Loop is running (CYC-458)", () => {
   });
 
   test("after a disconnect the next request carries the last seq, and a seq is applied once", async () => {
-    const socket = join(dir, "feed.sock");
     const asked: unknown[] = [];
     let active = true;
+    let online = true;
     // The server resends seq 2 with the new one after it comes back: a client must not apply 2 a second time.
     let pages: Record<number, ReturnType<typeof event>[]> = { 0: [event(1), event(2)] };
     const reply: Reply = (method, params) => {
@@ -964,15 +990,14 @@ describe("where Loop is running (CYC-458)", () => {
         hasMore: false,
       };
     };
-    const start = () =>
-      loopServer(socket, {
-        runs: [["CYC", active ? [run("CYC-1", "active")] : [run("CYC-1", "done")]]],
-        reply,
-      });
-    let server = await start();
+    const server = await loopServer({
+      runs: () => [["CYC", active ? [run("CYC-1", "active")] : [run("CYC-1", "done")]]],
+      reply,
+      online: () => online,
+    });
     const told: unknown[] = [];
     const feed = loopFeed({
-      call: (method, params) => callLoop(socket, method, params, 3000),
+      call: (method, params) => callLoop(server.gateway, method, params, 3000),
       changed: (runs) => told.push(runs),
     });
     try {
@@ -982,7 +1007,7 @@ describe("where Loop is running (CYC-458)", () => {
       expect(asked).toEqual([0]);
 
       // The server goes away: nothing is asked of it, and the last seq is kept.
-      await new Promise((r) => server.close(r));
+      online = false;
       // One or two misses keep what was known; the third in a row says the server is away.
       await feed.tick();
       await feed.tick();
@@ -993,7 +1018,7 @@ describe("where Loop is running (CYC-458)", () => {
       // It comes back: the Loop has finished meanwhile. The request carries 2; seq 2 comes back again, 3 is new.
       active = false;
       pages = { 2: [event(2), event(3)] };
-      server = await start();
+      online = true;
       await feed.tick();
       expect(asked.slice(1)).toEqual([2]);
       expect(feed.lastSeq("CYC")).toBe(3);
@@ -1009,16 +1034,19 @@ describe("where Loop is running (CYC-458)", () => {
       expect(asked.at(-1)).toBe(3);
       expect(told).toHaveLength(3);
     } finally {
-      server.close();
+      await server.close();
     }
   });
 
   test("a read the page asked for is pushed too when it differs from what was told", async () => {
-    const socket = join(dir, "read.sock");
-    const server = await loopServer(socket, { runs: [["CYC", [run("CYC-1", "active")]]] });
+    let online = true;
+    const server = await loopServer({
+      runs: () => [["CYC", [run("CYC-1", "active")]]],
+      online: () => online,
+    });
     const told: unknown[] = [];
     const feed = loopFeed({
-      call: (method, params) => callLoop(socket, method, params, 3000),
+      call: (method, params) => callLoop(server.gateway, method, params, 3000),
       changed: (runs) => told.push(runs),
     });
     try {
@@ -1026,40 +1054,31 @@ describe("where Loop is running (CYC-458)", () => {
       expect(told).toHaveLength(1);
       expect(await feed.read()).toEqual({ kind: "ok", running: { CYC: ["CYC-1"] } });
       expect(told).toHaveLength(1);
-      await new Promise((r) => server.close(r));
+      online = false;
       expect((await feed.read()).kind).toBe("ok");
       expect((await feed.read()).kind).toBe("ok");
       expect(told).toHaveLength(1);
       expect(await feed.read()).toEqual({ kind: "disconnected" });
       expect(told).toHaveLength(2);
     } finally {
-      server.close();
+      await server.close();
     }
   });
 
   test("events/list that keeps failing does not make runs/list be read every tick, and backs off", async () => {
-    const socket = join(dir, "broken.sock");
     let runsReads = 0;
     let eventAsks = 0;
-    const server = createServer((c) =>
-      c.on("data", (chunk) => {
-        const req = JSON.parse(chunk.toString("utf8").split("\n")[0] ?? "{}") as { method: string };
-        if (req.method === "runs/list") {
-          runsReads++;
-          const result = { projects: [{ projectKey: "CYC", runs: [run("CYC-1", "active")] }] };
-          c.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, result })}\n`);
-        } else {
-          eventAsks++;
-          c.write(
-            `${JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "Internal error" } })}\n`,
-          );
-        }
-      }),
-    );
-    await new Promise<void>((r) => server.listen(socket, r));
+    const server = await fakeLoop((asked) => {
+      if (asked.method === "runs/list") {
+        runsReads++;
+        return { result: { projects: [{ projectKey: "CYC", runs: [run("CYC-1", "active")] }] } };
+      }
+      eventAsks++;
+      return { error: { code: -32603 } };
+    });
     try {
       const feed = loopFeed({
-        call: (method, params) => callLoop(socket, method, params, 3000),
+        call: (method, params) => callLoop(server.gateway, method, params, 3000),
         changed: () => {},
       });
       for (let i = 0; i < 12; i++) await feed.tick();
@@ -1067,14 +1086,13 @@ describe("where Loop is running (CYC-458)", () => {
       expect(runsReads).toBeLessThanOrEqual(3);
       expect(eventAsks).toBeLessThanOrEqual(6);
     } finally {
-      server.close();
+      await server.close();
     }
   });
 
   test("the log that was there at the start is read to its end, and is not news", async () => {
-    const socket = join(dir, "cold.sock");
-    const server = await loopServer(socket, {
-      runs: [["CYC", [run("CYC-1", "active")]]],
+    const server = await loopServer({
+      runs: () => [["CYC", [run("CYC-1", "active")]]],
       reply: (_method, params) => {
         const after = Number(params.afterSeq);
         const events = [event(1), event(2), event(3)].filter((e) => e.seq > after);
@@ -1083,7 +1101,7 @@ describe("where Loop is running (CYC-458)", () => {
     });
     try {
       const feed = loopFeed({
-        call: (method, params) => callLoop(socket, method, params, 3000),
+        call: (method, params) => callLoop(server.gateway, method, params, 3000),
         changed: () => {},
       });
       await feed.tick();
@@ -1092,7 +1110,7 @@ describe("where Loop is running (CYC-458)", () => {
       await feed.tick();
       expect(feed.lastSeq("CYC")).toBe(3);
     } finally {
-      server.close();
+      await server.close();
     }
   });
 
@@ -1110,23 +1128,25 @@ describe("where Loop is running (CYC-458)", () => {
   });
 
   test("a Loop that was away for several ticks is seen on the first tick after it is back", async () => {
-    const socket = join(dir, "back.sock");
+    let online = false;
+    const server = await loopServer({
+      runs: () => [["CYC", [run("CYC-1", "active")]]],
+      reply: () => ({ projectKey: "CYC", events: [], lastSeq: 0, hasMore: false }),
+      online: () => online,
+    });
     const told: unknown[] = [];
     const feed = loopFeed({
-      call: (method, params) => callLoop(socket, method, params, 3000),
+      call: (method, params) => callLoop(server.gateway, method, params, 3000),
       changed: (runs) => told.push(runs),
     });
-    for (let i = 0; i < 6; i++) await feed.tick();
-    expect(told).toEqual([{ kind: "disconnected" }]);
-    const server = await loopServer(socket, {
-      runs: [["CYC", [run("CYC-1", "active")]]],
-      reply: () => ({ projectKey: "CYC", events: [], lastSeq: 0, hasMore: false }),
-    });
     try {
+      for (let i = 0; i < 6; i++) await feed.tick();
+      expect(told).toEqual([{ kind: "disconnected" }]);
+      online = true;
       await feed.tick();
       expect(told.at(-1)).toEqual({ kind: "ok", running: { CYC: ["CYC-1"] } });
     } finally {
-      server.close();
+      await server.close();
     }
   });
 
@@ -1151,37 +1171,27 @@ describe("where Loop is running (CYC-458)", () => {
   });
 
   test("one Project whose events are broken does not hold back a healthy one", async () => {
-    const socket = join(dir, "two.sock");
     let ops: string[] = ["CYC-5"];
     let ops2seq = 1;
-    const server = createServer((c) =>
-      c.on("data", (chunk) => {
-        const req = JSON.parse(chunk.toString("utf8").split("\n")[0] ?? "{}") as {
-          method: string;
-          params?: { projectKey?: string; afterSeq?: number };
+    const server = await fakeLoop((asked) => {
+      if (asked.method === "runs/list")
+        return {
+          result: {
+            projects: [
+              { projectKey: "BAD", runs: [] },
+              { projectKey: "OPS", runs: ops.map((k) => run(k, "active")) },
+            ],
+          },
         };
-        const send = (o: object) => c.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, ...o })}\n`);
-        if (req.method === "runs/list")
-          return send({
-            result: {
-              projects: [
-                { projectKey: "BAD", runs: [] },
-                { projectKey: "OPS", runs: ops.map((k) => run(k, "active")) },
-              ],
-            },
-          });
-        if (req.params?.projectKey === "BAD")
-          return send({ error: { code: -32603, message: "Internal error" } });
-        const after = req.params?.afterSeq ?? 0;
-        const events = after < ops2seq ? [event(ops2seq)] : [];
-        send({ result: { projectKey: "OPS", events, lastSeq: ops2seq, hasMore: false } });
-      }),
-    );
-    await new Promise<void>((r) => server.listen(socket, r));
+      if (asked.params?.projectKey === "BAD") return { error: { code: -32603 } };
+      const after = Number(asked.params?.afterSeq ?? 0);
+      const events = after < ops2seq ? [event(ops2seq)] : [];
+      return { result: { projectKey: "OPS", events, lastSeq: ops2seq, hasMore: false } };
+    });
     const told: unknown[] = [];
     try {
       const feed = loopFeed({
-        call: (method, params) => callLoop(socket, method, params, 3000),
+        call: (method, params) => callLoop(server.gateway, method, params, 3000),
         changed: (runs) => told.push(runs),
       });
       for (let i = 0; i < 4; i++) await feed.tick();
@@ -1191,16 +1201,15 @@ describe("where Loop is running (CYC-458)", () => {
       await feed.tick();
       expect(told.at(-1)).toEqual({ kind: "ok", running: { BAD: [], OPS: ["CYC-5", "CYC-6"] } });
     } finally {
-      server.close();
+      await server.close();
     }
   });
 
   test("a seq past the end of the log starts again from 0", async () => {
-    const socket = join(dir, "ahead.sock");
     const asked: unknown[] = [];
     let lines = 5;
-    const server = await loopServer(socket, {
-      runs: [["CYC", [run("CYC-1", "active")]]],
+    const server = await loopServer({
+      runs: () => [["CYC", [run("CYC-1", "active")]]],
       reply: (method, params) => {
         if (method !== "events/list") return {};
         const after = Number(params.afterSeq);
@@ -1215,7 +1224,7 @@ describe("where Loop is running (CYC-458)", () => {
     });
     try {
       const feed = loopFeed({
-        call: (method, params) => callLoop(socket, method, params, 3000),
+        call: (method, params) => callLoop(server.gateway, method, params, 3000),
         changed: () => {},
       });
       await feed.tick();
@@ -1225,7 +1234,7 @@ describe("where Loop is running (CYC-458)", () => {
       expect(asked).toEqual([0, 5, 0]);
       expect(feed.lastSeq("CYC")).toBe(2);
     } finally {
-      server.close();
+      await server.close();
     }
   });
 });
@@ -1265,11 +1274,10 @@ describe("graph nodes (loop/graph/act)", () => {
       : { error: { code: -32601 } };
 
   test("a retry is one act with the node and the person; the event is the action and result only", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, ok);
+    const server = await fakeLoop(ok);
     const events: unknown[] = [];
     const result = await actOnGraph(
-      { socket, actor: () => "小明" },
+      { gateway: server.gateway, actor: () => "小明" },
       "CYC",
       "CYC-9",
       "n1",
@@ -1296,27 +1304,34 @@ describe("graph nodes (loop/graph/act)", () => {
   });
 
   test("a node that may not be acted on, no server, and bad input come out as words", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({
+    const server = await fakeLoop(() => ({
       error: { code: -32602, data: { reason: "node_not_allowed" } },
     }));
     const events: unknown[] = [];
     const track = (e: string, p: unknown) => events.push([e, p]);
-    expect(await actOnGraph({ socket }, "CYC", "CYC-9", "n1", "skip_node", track)).toEqual({
+    expect(
+      await actOnGraph({ gateway: server.gateway }, "CYC", "CYC-9", "n1", "skip_node", track),
+    ).toEqual({
       kind: "failed",
       reason: "not_allowed",
     });
     await server.close();
-    expect(await actOnGraph({ socket: sock() }, "CYC", "CYC-9", "n1", "skip_node", track)).toEqual({
+    expect(
+      await actOnGraph({ gateway: deadGateway() }, "CYC", "CYC-9", "n1", "skip_node", track),
+    ).toEqual({
       kind: "failed",
       reason: "no_server",
     });
     // Not sent, not reported.
-    expect(await actOnGraph({ socket }, "CYC", "CYC-9", "n1", "edit_node", track)).toEqual({
+    expect(
+      await actOnGraph({ gateway: server.gateway }, "CYC", "CYC-9", "n1", "edit_node", track),
+    ).toEqual({
       kind: "failed",
       reason: "refused",
     });
-    expect(await actOnGraph({ socket }, "CYC", "OTHER-9", "n1", "retry_node", track)).toEqual({
+    expect(
+      await actOnGraph({ gateway: server.gateway }, "CYC", "OTHER-9", "n1", "retry_node", track),
+    ).toEqual({
       kind: "failed",
       reason: "refused",
     });
@@ -1327,20 +1342,27 @@ describe("graph nodes (loop/graph/act)", () => {
   });
 
   test("edit_node sends trimmed edits, maps invalid_verify, and never reports node content", async () => {
-    const socket = sock();
     let reply: Answer = {
       result: { key: "CYC-9", nodeId: "n1", action: "edit_node", phase: "graph_plan", graph },
     };
-    const server = await fakeLoop(socket, () => reply);
+    const server = await fakeLoop(() => reply);
     const events: unknown[] = [];
     const track = (e: string, p: unknown) => events.push([e, p]);
 
     expect(
-      await actOnGraph({ socket, actor: () => "小明" }, "CYC", "CYC-9", "n1", "edit_node", track, {
-        title: " Better title ",
-        goal: " Better goal ",
-        verify: [" bun test "],
-      }),
+      await actOnGraph(
+        { gateway: server.gateway, actor: () => "小明" },
+        "CYC",
+        "CYC-9",
+        "n1",
+        "edit_node",
+        track,
+        {
+          title: " Better title ",
+          goal: " Better goal ",
+          verify: [" bun test "],
+        },
+      ),
     ).toEqual({ kind: "ok" });
     for (const bad of [
       {},
@@ -1350,7 +1372,17 @@ describe("graph nodes (loop/graph/act)", () => {
       { verify: Array.from({ length: 21 }, () => "bun test") },
       { verify: ["x".repeat(501)] },
     ]) {
-      expect(await actOnGraph({ socket }, "CYC", "CYC-9", "n1", "edit_node", track, bad)).toEqual({
+      expect(
+        await actOnGraph(
+          { gateway: server.gateway },
+          "CYC",
+          "CYC-9",
+          "n1",
+          "edit_node",
+          track,
+          bad,
+        ),
+      ).toEqual({
         kind: "failed",
         reason: "refused",
       });
@@ -1374,7 +1406,7 @@ describe("graph nodes (loop/graph/act)", () => {
 
     reply = { error: { code: -32602, data: { reason: "invalid_verify" } } };
     expect(
-      await actOnGraph({ socket }, "CYC", "CYC-9", "n1", "edit_node", track, {
+      await actOnGraph({ gateway: server.gateway }, "CYC", "CYC-9", "n1", "edit_node", track, {
         verify: ["rm -rf /"],
       }),
     ).toEqual({ kind: "failed", reason: "invalid_verify" });
@@ -1408,39 +1440,50 @@ describe("run detail, cancel, intent retry and activity feed", () => {
   };
 
   test("answerRun parses a run, maps unknown_run to none, and guards project keys", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, (asked) =>
+    const server = await fakeLoop((asked) =>
       asked.params?.key === "CYC-9"
         ? { result: runDetail }
         : { error: { code: -32602, data: { reason: "unknown_run" } } },
     );
-    expect(await answerRun({ socket }, "CYC", "CYC-9")).toEqual({
+    expect(await answerRun({ gateway: server.gateway }, "CYC", "CYC-9")).toEqual({
       kind: "ok",
       run: runDetail,
     });
-    expect(await answerRun({ socket }, "CYC", "CYC-99")).toEqual({ kind: "none" });
-    expect(await answerRun({ socket }, "CYC", "OTHER-9")).toEqual({ kind: "unreachable" });
+    expect(await answerRun({ gateway: server.gateway }, "CYC", "CYC-99")).toEqual({
+      kind: "none",
+    });
+    expect(await answerRun({ gateway: server.gateway }, "CYC", "OTHER-9")).toEqual({
+      kind: "unreachable",
+    });
     await server.close();
-    expect(await answerRun({ socket: sock() }, "CYC", "CYC-9")).toEqual({ kind: "no_server" });
+    expect(await answerRun({ gateway: deadGateway() }, "CYC", "CYC-9")).toEqual({
+      kind: "no_server",
+    });
     expect(await answerRun(undefined, "CYC", "CYC-9")).toEqual({ kind: "no_server" });
   });
 
   test("cancelLoopRun uses loop/run/cancel while dismissBlockedLoopRun uses loop/run/dismiss and maps -32601/busy safely", async () => {
-    const socket = sock();
     let reply: { result: unknown } | { error: { code: number; data?: { reason: string } } } = {
       result: { cancelled: true, fromPhase: "active" },
     };
-    const server = await fakeLoop(socket, () => reply);
+    const server = await fakeLoop(() => reply);
     const events: unknown[] = [];
     const track = (e: string, p: unknown) => events.push([e, p]);
-    expect(await cancelLoopRun({ socket, actor: () => "小明" }, "CYC", "CYC-9", track)).toEqual({
+    expect(
+      await cancelLoopRun({ gateway: server.gateway, actor: () => "小明" }, "CYC", "CYC-9", track),
+    ).toEqual({
       kind: "ok",
       cancelled: true,
       fromPhase: "active",
     });
     reply = { result: { dismissed: true } };
     expect(
-      await dismissBlockedLoopRun({ socket, actor: () => "小明" }, "CYC", "CYC-9", track),
+      await dismissBlockedLoopRun(
+        { gateway: server.gateway, actor: () => "小明" },
+        "CYC",
+        "CYC-9",
+        track,
+      ),
     ).toEqual({
       kind: "ok",
       cancelled: true,
@@ -1448,31 +1491,39 @@ describe("run detail, cancel, intent retry and activity feed", () => {
     });
     // Server says run is no longer blocked: passes reason through, was_blocked: false.
     reply = { result: { dismissed: false, reason: "not_blocked" } };
-    expect(await dismissBlockedLoopRun({ socket }, "CYC", "CYC-9", track)).toEqual({
-      kind: "ok",
-      cancelled: false,
-      reason: "not_blocked",
-    });
+    expect(await dismissBlockedLoopRun({ gateway: server.gateway }, "CYC", "CYC-9", track)).toEqual(
+      {
+        kind: "ok",
+        cancelled: false,
+        reason: "not_blocked",
+      },
+    );
     // Older Loop server does not implement loop/run/dismiss (-32601): fails as unsupported without ever calling loop/run/cancel.
     reply = { error: { code: -32601 } };
-    expect(await dismissBlockedLoopRun({ socket }, "CYC", "CYC-9", track)).toEqual({
-      kind: "failed",
-      reason: "unsupported",
-    });
+    expect(await dismissBlockedLoopRun({ gateway: server.gateway }, "CYC", "CYC-9", track)).toEqual(
+      {
+        kind: "failed",
+        reason: "unsupported",
+      },
+    );
     // Busy engine lock returns busy (distinct from conflict).
     reply = { error: { code: -32602, data: { reason: "busy" } } };
-    expect(await dismissBlockedLoopRun({ socket }, "CYC", "CYC-9", track)).toEqual({
-      kind: "failed",
-      reason: "busy",
-    });
+    expect(await dismissBlockedLoopRun({ gateway: server.gateway }, "CYC", "CYC-9", track)).toEqual(
+      {
+        kind: "failed",
+        reason: "busy",
+      },
+    );
     // Conflict from server reports conflict and was_blocked: false.
     reply = { error: { code: -32602, data: { reason: "conflict" } } };
-    expect(await dismissBlockedLoopRun({ socket }, "CYC", "CYC-9", track)).toEqual({
-      kind: "failed",
-      reason: "conflict",
-    });
+    expect(await dismissBlockedLoopRun({ gateway: server.gateway }, "CYC", "CYC-9", track)).toEqual(
+      {
+        kind: "failed",
+        reason: "conflict",
+      },
+    );
     await server.close();
-    expect(await dismissBlockedLoopRun({ socket: sock() }, "CYC", "CYC-9", track)).toEqual({
+    expect(await dismissBlockedLoopRun({ gateway: deadGateway() }, "CYC", "CYC-9", track)).toEqual({
       kind: "failed",
       reason: "no_server",
     });
@@ -1504,16 +1555,22 @@ describe("run detail, cancel, intent retry and activity feed", () => {
   });
 
   test("retryLoopIntents calls loop/intents/retry and reports outcome and count only", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({ result: { retried: 2 } }));
+    const server = await fakeLoop(() => ({ result: { retried: 2 } }));
     const events: unknown[] = [];
     const track = (e: string, p: unknown) => events.push([e, p]);
-    expect(await retryLoopIntents({ socket, actor: () => "小明" }, "CYC", "CYC-9", track)).toEqual({
+    expect(
+      await retryLoopIntents(
+        { gateway: server.gateway, actor: () => "小明" },
+        "CYC",
+        "CYC-9",
+        track,
+      ),
+    ).toEqual({
       kind: "ok",
       retried: 2,
     });
     await server.close();
-    expect(await retryLoopIntents({ socket: sock() }, "CYC", "CYC-9", track)).toEqual({
+    expect(await retryLoopIntents({ gateway: deadGateway() }, "CYC", "CYC-9", track)).toEqual({
       kind: "failed",
       reason: "no_server",
     });
@@ -1618,7 +1675,6 @@ describe("workspace git remote normalisation for Loop matching (CYC-533)", () =>
 
 describe("timeline (loop/timeline/list, CYC-534)", () => {
   test("answerTimeline keeps a graph step's node role, verdict, version and artifacts", async () => {
-    const path = sock();
     const step = {
       id: "n2",
       label: "QA",
@@ -1635,7 +1691,7 @@ describe("timeline (loop/timeline/list, CYC-534)", () => {
       verdictRef: "a1b2c3d4e5f6",
       artifacts: [{ kind: "report", label: "QA 报告" }],
     };
-    const srv = await fakeLoop(path, () => ({
+    const srv = await fakeLoop(() => ({
       result: {
         project: "CYC",
         entries: [
@@ -1664,7 +1720,12 @@ describe("timeline (loop/timeline/list, CYC-534)", () => {
       },
     }));
     try {
-      const answer = await answerTimeline({ socket: path }, "CYC", undefined, () => undefined);
+      const answer = await answerTimeline(
+        { gateway: srv.gateway },
+        "CYC",
+        undefined,
+        () => undefined,
+      );
       if (answer.kind !== "ok") throw new Error("expected ok");
       const first = answer.entries[0];
       if (first?.entryKind !== "run") throw new Error("expected a run entry");
@@ -1677,15 +1738,14 @@ describe("timeline (loop/timeline/list, CYC-534)", () => {
         artifacts: [{ kind: "report", label: "QA 报告" }],
       });
     } finally {
-      srv.close();
+      await srv.close();
     }
   });
 
   test("answerTimeline reads paginated entries, forwards limit/before, and tracks outcome only", async () => {
     const seen: unknown[] = [];
     const tracked: [string, Record<string, unknown>][] = [];
-    const path = sock();
-    const srv = await fakeLoop(path, (asked) => {
+    const srv = await fakeLoop((asked) => {
       seen.push([asked.method, asked.params]);
       return {
         result: {
@@ -1699,7 +1759,7 @@ describe("timeline (loop/timeline/list, CYC-534)", () => {
     });
     try {
       const answer = await answerTimeline(
-        { socket: path },
+        { gateway: srv.gateway },
         "CYC",
         { limit: 15, before: "2026-11-28T01:00:00.000Z|run:CYC-1" },
         (e, p) => tracked.push([e, p]),
@@ -1720,14 +1780,11 @@ describe("timeline (loop/timeline/list, CYC-534)", () => {
       ]);
       expect(tracked).toEqual([["loop_timeline_read", { result: "ok" }]]);
     } finally {
-      srv.close();
+      await srv.close();
     }
 
-    const noServer = await answerTimeline(
-      { socket: join(dir, "missing-timeline.sock") },
-      "CYC",
-      undefined,
-      (e, p) => tracked.push([e, p]),
+    const noServer = await answerTimeline({ gateway: deadGateway() }, "CYC", undefined, (e, p) =>
+      tracked.push([e, p]),
     );
     expect(noServer).toEqual({ kind: "no_server" });
     expect(tracked[1]).toEqual(["loop_timeline_read", { result: "no_server" }]);
@@ -1764,9 +1821,8 @@ describe("stats (loop/stats/get, CYC-391)", () => {
       reversible: true,
       undoneAt: null,
     };
-    const path = sock();
-    const srv = await fakeLoop(path, () => ({ result: { project: "CYC", actions: [action] } }));
-    expect(await answerOperatorActions({ socket: path }, "CYC")).toEqual({
+    const srv = await fakeLoop(() => ({ result: { project: "CYC", actions: [action] } }));
+    expect(await answerOperatorActions({ gateway: srv.gateway }, "CYC")).toEqual({
       kind: "ok",
       actions: [action],
     });
@@ -1775,37 +1831,49 @@ describe("stats (loop/stats/get, CYC-391)", () => {
       params: { project: "CYC" },
     });
     await srv.close();
-    const old = sock();
-    const oldSrv = await fakeLoop(old, () => ({
+    const oldSrv = await fakeLoop(() => ({
       error: { code: -32601, message: "Method not found" },
     }));
-    expect(await answerOperatorActions({ socket: old }, "CYC")).toEqual({ kind: "unsupported" });
+    expect(await answerOperatorActions({ gateway: oldSrv.gateway }, "CYC")).toEqual({
+      kind: "unsupported",
+    });
     await oldSrv.close();
-    expect(await answerOperatorActions({ socket: sock() }, "CYC")).toEqual({ kind: "no_server" });
+    expect(await answerOperatorActions({ gateway: deadGateway() }, "CYC")).toEqual({
+      kind: "no_server",
+    });
     expect(await answerOperatorActions(undefined, "CYC")).toEqual({ kind: "no_server" });
-    expect(await answerOperatorActions({ socket: old }, 5)).toEqual({ kind: "unreachable" });
+    expect(await answerOperatorActions({ gateway: oldSrv.gateway }, 5)).toEqual({
+      kind: "unreachable",
+    });
   });
 
   test("undoOperatorAction sends confirmed, and tracks only the verb word and outcome", async () => {
-    const socket = sock();
-    const server = await fakeLoop(socket, () => ({
+    const server = await fakeLoop(() => ({
       result: { project: "CYC", actionId: 3, undoActionId: 4 },
     }));
     const events: unknown[] = [];
     const track = (e: string, p: unknown) => events.push([e, p]);
     expect(
-      await undoOperatorAction({ socket, actor: () => "小明" }, "CYC", 3, "edit_criteria", track),
+      await undoOperatorAction(
+        { gateway: server.gateway, actor: () => "小明" },
+        "CYC",
+        3,
+        "edit_criteria",
+        track,
+      ),
     ).toEqual({ kind: "ok" });
     expect(server.asked[0]).toEqual({
       method: "loop/operator/actions/undo",
       params: { project: "CYC", actionId: 3, confirmed: true, actor: "小明" },
     });
     await server.close();
-    expect(await undoOperatorAction({ socket: sock() }, "CYC", 3, "weird", track)).toEqual({
+    expect(await undoOperatorAction({ gateway: deadGateway() }, "CYC", 3, "weird", track)).toEqual({
       kind: "failed",
       reason: "no_server",
     });
-    expect(await undoOperatorAction({ socket }, "CYC", 0, "note_dev", track)).toEqual({
+    expect(
+      await undoOperatorAction({ gateway: server.gateway }, "CYC", 0, "note_dev", track),
+    ).toEqual({
       kind: "failed",
       reason: "refused",
     });
@@ -1819,41 +1887,41 @@ describe("stats (loop/stats/get, CYC-391)", () => {
   test("answerStats passes the call through and tracks the result word only", async () => {
     const seen: unknown[] = [];
     const tracked: [string, Record<string, unknown>][] = [];
-    const path = sock();
-    const srv = await fakeLoop(path, (asked) => {
+    const srv = await fakeLoop((asked) => {
       seen.push([asked.method, asked.params]);
       return { result: stats };
     });
     try {
-      const answer = await answerStats({ socket: path }, "CYC", (e, p) => tracked.push([e, p]));
+      const answer = await answerStats({ gateway: srv.gateway }, "CYC", (e, p) =>
+        tracked.push([e, p]),
+      );
       expect(answer).toEqual({ kind: "ok", stats });
       expect(seen).toEqual([["loop/stats/get", { project: "CYC" }]]);
       expect(tracked).toEqual([["loop_stats_read", { result: "ok" }]]);
     } finally {
-      srv.close();
+      await srv.close();
     }
   });
 
   test("answerStats maps Method not found to unsupported, and a missing server to no_server", async () => {
     const tracked: [string, Record<string, unknown>][] = [];
-    const path = sock();
-    const srv = await fakeLoop(path, () => ({ error: { code: -32601 } }));
+    const srv = await fakeLoop(() => ({ error: { code: -32601 } }));
     try {
-      expect(await answerStats({ socket: path }, "CYC", (e, p) => tracked.push([e, p]))).toEqual({
+      expect(
+        await answerStats({ gateway: srv.gateway }, "CYC", (e, p) => tracked.push([e, p])),
+      ).toEqual({
         kind: "unsupported",
       });
     } finally {
-      srv.close();
+      await srv.close();
     }
     expect(
-      await answerStats({ socket: join(dir, "missing-stats.sock") }, "CYC", (e, p) =>
-        tracked.push([e, p]),
-      ),
+      await answerStats({ gateway: deadGateway() }, "CYC", (e, p) => tracked.push([e, p])),
     ).toEqual({ kind: "no_server" });
     expect(await answerStats(undefined, "CYC", (e, p) => tracked.push([e, p]))).toEqual({
       kind: "no_server",
     });
-    expect(await answerStats({ socket: path }, 5, (e, p) => tracked.push([e, p]))).toEqual({
+    expect(await answerStats({ gateway: srv.gateway }, 5, (e, p) => tracked.push([e, p]))).toEqual({
       kind: "unreachable",
     });
     expect(tracked.map(([, p]) => p.result)).toEqual([
@@ -1863,5 +1931,136 @@ describe("stats (loop/stats/get, CYC-391)", () => {
       "unreachable",
     ]);
     expect(JSON.stringify(tracked)).not.toContain("CYC");
+  });
+});
+
+describe("gateway HTTP transport, tokenFor, 401 renewal, 503 and offline (CYC-595)", () => {
+  test("calls POST <issuer>/loop/rpc with tokenFor(issuer) and retries once after 401 via renewNow()", async () => {
+    let currentToken = "expired-token";
+    let renewed = 0;
+    const seenIssuers: string[] = [];
+    const server = await fakeLoop((_asked, authHeader) => {
+      if (authHeader !== "Bearer fresh-token") {
+        return { httpStatus: 401, body: { error: "unauthorized" } };
+      }
+      return { result: { projects: [] } };
+    });
+    const gateway: LoopGateway = {
+      status: () => ({ open: true, state: "signed-in" }),
+      client: () => ({ issuer: `${server.url}/` }),
+      tokenFor: async (expectedIssuer) => {
+        seenIssuers.push(expectedIssuer);
+        return currentToken;
+      },
+      renewNow: async () => {
+        renewed++;
+        currentToken = "fresh-token";
+        return {};
+      },
+    };
+    try {
+      expect(await callLoop(gateway, "projects/list")).toEqual({
+        kind: "ok",
+        result: { projects: [] },
+      });
+      expect(renewed).toBe(1);
+      expect(seenIssuers).toEqual([server.url, server.url]);
+      expect(server.authHeaders).toEqual(["Bearer expired-token", "Bearer fresh-token"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("returns no_server when 401 persists after one renewal or renewNow() fails", async () => {
+    let renewed = 0;
+    const server = await fakeLoop(() => ({ httpStatus: 401, body: { error: "unauthorized" } }));
+    const gateway: LoopGateway = {
+      status: () => ({ open: true, state: "signed-in" }),
+      client: () => ({ issuer: server.url }),
+      tokenFor: async () => "still-bad",
+      renewNow: async () => {
+        renewed++;
+        return {};
+      },
+    };
+    try {
+      expect(await callLoop(gateway, "projects/list")).toEqual({ kind: "no_server" });
+      expect(renewed).toBe(1);
+      expect(server.asked).toHaveLength(2);
+    } finally {
+      await server.close();
+    }
+
+    const failingRenew: LoopGateway = {
+      ...gateway,
+      renewNow: async () => {
+        throw new Error("revoked");
+      },
+    };
+    const server2 = await fakeLoop(() => ({ httpStatus: 401, body: { error: "unauthorized" } }));
+    try {
+      expect(
+        await callLoop(
+          { ...failingRenew, client: () => ({ issuer: server2.url }) },
+          "projects/list",
+        ),
+      ).toEqual({ kind: "no_server" });
+      expect(server2.asked).toHaveLength(1);
+    } finally {
+      await server2.close();
+    }
+  });
+
+  test("maps HTTP 503 loop_unconfigured to no_server without calling renewNow()", async () => {
+    let renewed = 0;
+    const server = await fakeLoop(() => ({
+      httpStatus: 503,
+      body: { error: "loop_unconfigured" },
+    }));
+    const gateway: LoopGateway = {
+      ...server.gateway,
+      renewNow: async () => {
+        renewed++;
+        return {};
+      },
+    };
+    try {
+      expect(await callLoop(gateway, "projects/list")).toEqual({ kind: "no_server" });
+      expect(await readLoopProjects(gateway)).toEqual({ kind: "disconnected" });
+      expect(renewed).toBe(0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("signed-out, reauth, and offline states return no_server without calling tokenFor or network", async () => {
+    let tokenCalls = 0;
+    let fetchCalls = 0;
+    const trapFetch = Object.assign(
+      async () => {
+        fetchCalls++;
+        return new Response("should not be called", { status: 500 });
+      },
+      { preconnect: fetch.preconnect },
+    );
+    for (const status of [
+      { open: false, state: "signed-out" },
+      { open: true, state: "offline" },
+      { open: true, state: "reauth" },
+    ]) {
+      const gateway: LoopGateway = {
+        status: () => status,
+        client: () => ({ issuer: "https://cycle.ops.shrimpdot.ai/gateway" }),
+        tokenFor: async () => {
+          tokenCalls++;
+          return "never";
+        },
+        renewNow: async () => ({}),
+        fetch: trapFetch,
+      };
+      expect(await callLoop(gateway, "projects/list")).toEqual({ kind: "no_server" });
+    }
+    expect(tokenCalls).toBe(0);
+    expect(fetchCalls).toBe(0);
   });
 });
