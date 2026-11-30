@@ -218,17 +218,27 @@ export function startGateway(options: GatewayOptions): Gateway {
       const target = options.resolve(body.model);
       if (!target) return refuse(400, missingModelMessage(body.model));
 
+      const originOf = (model: Model<Api>) => ({
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        contextWindow: model.contextWindow,
+      });
+      const sameOrigin = (a: ReturnType<typeof originOf>, b: ReturnType<typeof originOf>) =>
+        a.api === b.api &&
+        a.provider === b.provider &&
+        a.model === b.model &&
+        a.contextWindow === b.contextWindow;
+
+      const initialOrigin = originOf(target.model);
+      const initialTranslated = toContext(body, Date.now(), initialOrigin, signatures);
       const openStream = (
         resolved: { model: Model<Api>; apiKey: string | null },
         responseId: string,
+        reused?: ReturnType<typeof toContext>,
       ) => {
-        const origin = {
-          api: resolved.model.api,
-          provider: resolved.model.provider,
-          model: resolved.model.id,
-          contextWindow: resolved.model.contextWindow,
-        };
-        const translated = toContext(body, Date.now(), origin, signatures);
+        const origin = originOf(resolved.model);
+        const translated = reused ?? toContext(body, Date.now(), origin, signatures);
         return toResponseEvents(
           stream(resolved.model, translated.context, {
             apiKey: resolved.apiKey,
@@ -244,7 +254,7 @@ export function startGateway(options: GatewayOptions): Gateway {
       };
 
       let responseId = `resp_${randomUUID()}`;
-      let events = openStream(target, responseId);
+      let events = openStream(target, responseId, initialTranslated);
       let first: Awaited<ReturnType<typeof firstEvents>>;
       try {
         first = await firstEvents(events);
@@ -264,7 +274,10 @@ export function startGateway(options: GatewayOptions): Gateway {
           const retried = options.resolve(body.model);
           if (!retried) return refuse(400, missingModelMessage(body.model));
           responseId = `resp_${randomUUID()}`;
-          events = openStream(retried, responseId);
+          const reused = sameOrigin(initialOrigin, originOf(retried.model))
+            ? initialTranslated
+            : undefined;
+          events = openStream(retried, responseId, reused);
           try {
             first = await firstEvents(events);
           } catch (error) {

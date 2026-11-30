@@ -1490,7 +1490,7 @@ export const enUS = {
     "This location's gateway credential was revoked or rejected. Select Reconnect to renew it.",
   "team.reason.account_disabled": "This company account is disabled. Contact your administrator.",
   "team.reason.unreachable":
-    "The gateway cannot be reached from here. Check NetBird or the network; retrying every 30s.",
+    "The gateway cannot be reached from here. Check NetBird or the network.",
   "team.reason.rate_limited":
     "The gateway rate-limited requests from this account. Try again shortly.",
   "team.reason.budget_exceeded": "The account's team model budget or quota has been reached.",

@@ -109,8 +109,6 @@ export class TeamModelsManager {
   readonly #guard: RenewalGuard;
   /** Environments whose automatic 401 self-heal was paused by `RenewalGuard` until manual reconnect. */
   readonly #throttled = new Set<string>();
-  /** Local failure reason recorded when manual reconnect failed before reaching the daemon. */
-  readonly #failed = new Map<string, TeamReason>();
   /** In-flight 401 auto-heal per location so overlapping notifications coalesce into one mint. */
   readonly #healing = new Map<string, Promise<void>>();
 
@@ -201,7 +199,6 @@ export class TeamModelsManager {
     const location = this.#deps.kindOf(locationId);
     if (event.reason === "account_disabled") {
       this.#throttled.delete(locationId);
-      this.#failed.delete(locationId);
       this.#deps.log(`team models: account_disabled at ${locationId}`);
       this.#deps.track("team_models_healed", {
         result: "account_disabled",
@@ -230,13 +227,15 @@ export class TeamModelsManager {
     }
 
     this.#throttled.delete(locationId);
-    this.#failed.delete(locationId);
     const run = this.#deps.provisioner
       .syncLocation(locationId, "auto_heal", { force: true })
       .catch(() => "failed" as const)
       .then((result) => {
         const ok = result === "ok" || result === "already_synced";
-        if (!ok) this.#deps.log(`team models: auto_heal ${result} at ${locationId}`);
+        if (!ok) {
+          this.#guard.reset(locationId);
+          this.#deps.log(`team models: auto_heal ${result} at ${locationId}`);
+        }
         this.#deps.track("team_models_healed", {
           result: ok ? "ok" : "failed",
           trigger: event.source,
@@ -250,32 +249,25 @@ export class TeamModelsManager {
     return run;
   }
 
-  /** Clears `RenewalGuard` and local overrides (on manual reconnect, sign-out, account switch, or manual gateway sync). */
+  /** Clears `RenewalGuard` and throttled state (on manual reconnect, sign-out, account switch, or manual gateway sync). */
   resetGuard(locationId?: string): void {
     if (locationId !== undefined) {
       this.#guard.reset(locationId);
-      const wasThrottled = this.#throttled.delete(locationId);
-      const wasFailed = this.#failed.delete(locationId);
-      if (wasThrottled || wasFailed) this.#deps.changed?.(locationId);
+      if (this.#throttled.delete(locationId)) this.#deps.changed?.(locationId);
       return;
     }
-    const affected = new Set([...this.#throttled, ...this.#failed.keys()]);
+    const affected = [...this.#throttled];
     this.#guard.resetAll();
     this.#throttled.clear();
-    this.#failed.clear();
     for (const id of affected) this.#deps.changed?.(id);
   }
 
   // ---- inside ----
 
   #applyOverrides(locationId: string, status: TeamStatus): TeamStatus {
-    if (status.state === "connected") {
+    if (status.state === "connected" || status.state === "disconnected") {
       this.#throttled.delete(locationId);
-      this.#failed.delete(locationId);
       return status;
-    }
-    if (status.state === "disconnected") {
-      this.#throttled.delete(locationId);
     }
     if (
       this.#throttled.has(locationId) &&
@@ -284,20 +276,10 @@ export class TeamModelsManager {
     ) {
       return { ...status, state: "error", reason: "renewal_throttled" };
     }
-    const failed = this.#failed.get(locationId);
-    if (
-      failed !== undefined &&
-      status.state !== "connecting" &&
-      status.reason !== "account_disabled"
-    ) {
-      return { ...status, state: "error", reason: failed };
-    }
     return status;
   }
 
   #failure(locationId: string, reason: TeamReason, trigger: "reconnect" | "refresh"): TeamStatus {
-    this.#failed.set(locationId, reason);
-    this.#deps.changed?.(locationId);
     this.#deps.track("team_models_synced", {
       result: "error",
       reason,
@@ -310,7 +292,6 @@ export class TeamModelsManager {
 
   #noteSynced(locationId: string, status: TeamStatus, trigger: "reconnect" | "refresh"): void {
     const ok = status.state === "connected";
-    if (ok) this.#failed.delete(locationId);
     this.#deps.track("team_models_synced", {
       result: ok ? "ok" : "error",
       reason: ok ? "none" : (status.reason ?? "other"),

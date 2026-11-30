@@ -554,6 +554,75 @@ test("migrating from legacy bare cycle@local mints per-install label and revokes
   expect(gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length).toBe(before);
 });
 
+test("forced first sync on a legacy bare cycle@local daemon revokes the old token, and transient cleanup failures retry", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const local = await daemon("legacy-local-forced");
+  const loc: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: local.client,
+  };
+
+  // Older version provisioned bare `cycle@local`.
+  const oldProvisioner = new GatewayProvisioner({
+    baseUrl: () => gw.baseUrl,
+    accessToken: async () => gw.access(ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    timeoutMs: 3_000,
+  });
+  expect(await oldProvisioner.connected(loc)).toBe("ok");
+  const legacyToken = (JSON.parse(readFileSync(local.file, "utf8")) as { token: string }).token;
+  expect((await local.client.gatewayStatus()).label).toBe("cycle@local");
+
+  // Upgraded app performs a forced first sync (e.g. sign_in / Reconnect / auto_heal), with GET /v1/tokens failing once.
+  let failListOnce = true;
+  const flakyFetch: typeof fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (failListOnce && url.endsWith("/v1/tokens") && (init?.method ?? "GET") === "GET") {
+        failListOnce = false;
+        return new Response("upstream unavailable", { status: 503 });
+      }
+      return fetch(input, init);
+    },
+    { preconnect: fetch.preconnect },
+  );
+  const upgraded = new GatewayProvisioner({
+    baseUrl: () => gw.baseUrl,
+    accessToken: async () => gw.access(ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    localId: "install-mac-forced",
+    fetch: flakyFetch,
+    timeoutMs: 3_000,
+  });
+
+  // Forced sync migrates the daemon label even though force=true, while GET /v1/tokens transiently fails.
+  expect(await upgraded.syncLocation("local", "sign_in", { force: true })).toBe("ok");
+  expect((await local.client.gatewayStatus()).label).toBe(labelOf(loc, "install-mac-forced"));
+
+  const me = (token: string) =>
+    fetch(`${gw.baseUrl}/v1/me`, { headers: { authorization: `Bearer ${token}` } });
+  // Legacy token is still alive because GET /v1/tokens failed on the first attempt.
+  expect((await me(legacyToken)).status).toBe(200);
+
+  // Next connect retries the pending legacy cleanup without minting another token and revokes bare `cycle@local`.
+  const mintedCount = gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length;
+  expect(await upgraded.connected(loc)).toBe("already_synced");
+  expect(gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length).toBe(
+    mintedCount,
+  );
+  expect((await me(legacyToken)).status).toBe(401);
+  expect(
+    gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: false }).map((t) => t.label),
+  ).toEqual([labelOf(loc, "install-mac-forced")]);
+});
+
 test("two desktops sharing one remote daemon do not re-mint on reconnect", async () => {
   const gw = gateway();
   const ada = gw.user("ada");

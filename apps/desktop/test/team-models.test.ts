@@ -192,8 +192,7 @@ test("onAuthNeeded coalesces concurrent unauthorized heals, throttles repeats, a
   });
 });
 
-test("resetGuard clears both #throttled and #failed unconditionally, and refresh/reconnect map RPC failures to other and signed_out to disconnected", async () => {
-  let now = 10_000;
+test("failed refresh/reconnect does not override later daemon statuses, and signed_out maps to disconnected", async () => {
   let daemonStatus: TeamStatus = { ...emptyStatus, state: "error", reason: "unauthorized" };
   let syncResult: GatewayResult = "offline";
   let refreshError: Error | undefined;
@@ -211,25 +210,18 @@ test("resetGuard clears both #throttled and #failed unconditionally, and refresh
     kindOf: () => "remote",
     track: () => {},
     log: () => {},
-    now: () => now,
   });
 
-  // 1. Set both #failed and #throttled, then call resetGuard(id): neither may survive.
-  syncResult = "ok";
-  await manager.onAuthNeeded("r1", { reason: "unauthorized", source: "refresh" }); // acquires guard
-  // Re-introduce #failed while guard is still hot, then trip #throttled.
+  // 1. A failed refresh RPC returns error/other, but does NOT poison subsequent status() reads
+  //    (e.g. another client cleared gateway -> disconnected, or daemon reports budget_exceeded).
   refreshError = new Error("Request timed out");
   expect(await manager.refresh("r1")).toMatchObject({ state: "error", reason: "other" });
-  now += 1_000;
-  await manager.onAuthNeeded("r1", { reason: "unauthorized", source: "refresh" }); // trips #throttled while #failed is set
-  expect(await manager.status("r1")).toMatchObject({ state: "error", reason: "renewal_throttled" });
+  daemonStatus = { ...emptyStatus, state: "disconnected", reason: null };
+  expect(await manager.status("r1")).toMatchObject({ state: "disconnected", reason: null });
+  daemonStatus = { ...emptyStatus, state: "error", reason: "budget_exceeded" };
+  expect(await manager.status("r1")).toMatchObject({ state: "error", reason: "budget_exceeded" });
 
-  daemonStatus = { ...emptyStatus, state: "error", reason: "gateway_error" };
-  manager.resetGuard("r1");
-  // Must reflect daemon's actual reason ("gateway_error"), NOT a surviving #failed ("other").
-  expect(await manager.status("r1")).toMatchObject({ state: "error", reason: "gateway_error" });
-
-  // 2. RPC disconnect on reconnect refresh maps to "other" (never promising a 30s auto-retry).
+  // 2. RPC disconnect on reconnect refresh maps to "other".
   syncResult = "ok";
   refreshError = new Error("Not connected to the daemon");
   expect(await manager.reconnect("r1")).toMatchObject({ state: "error", reason: "other" });
@@ -240,7 +232,7 @@ test("resetGuard clears both #throttled and #failed unconditionally, and refresh
   expect(await manager.reconnect("r1")).toMatchObject({ state: "disconnected", reason: null });
 });
 
-test("failed auto_heal records failed analytics and holds guard; manual reconnect maps provisioner errors", async () => {
+test("failed auto_heal records failed analytics and releases guard; manual reconnect maps provisioner errors", async () => {
   let now = 10_000;
   let nextResult: GatewayResult = "offline";
   const tracked: [string, Record<string, unknown>][] = [];
@@ -263,13 +255,23 @@ test("failed auto_heal records failed analytics and holds guard; manual reconnec
     now: () => now,
   });
 
+  // Offline / failed auto_heal must NOT consume the 10-minute RenewalGuard window.
   await manager.onAuthNeeded("local", { reason: "unauthorized", source: "refresh" });
   expect(tracked.at(-1)).toEqual([
     "team_models_healed",
     { result: "failed", trigger: "refresh", location: "local" },
   ]);
 
-  // Second attempt within window is throttled instead of hammering the gateway.
+  // Once back online within 10 minutes, the real heal succeeds instead of showing renewal_throttled.
+  now += 1_000;
+  nextResult = "ok";
+  await manager.onAuthNeeded("local", { reason: "unauthorized", source: "refresh" });
+  expect(tracked.at(-1)).toEqual([
+    "team_models_healed",
+    { result: "ok", trigger: "refresh", location: "local" },
+  ]);
+
+  // Only AFTER a real mint succeeded does a repeat within 10 minutes trip RenewalGuard.
   now += 1_000;
   await manager.onAuthNeeded("local", { reason: "unauthorized", source: "refresh" });
   expect(tracked.at(-1)).toEqual([

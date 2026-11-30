@@ -1343,7 +1343,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "team.state.error": "连接失败",
   "team.reason.unauthorized": "这个位置的云端网关凭证已被撤销或失效,请点重连重新获取。",
   "team.reason.account_disabled": "你的公司账号已被停用,请联系管理员。",
-  "team.reason.unreachable": "从这里连不上云端网关,请检查 NetBird 或网络连接,将每 30 秒自动重试。",
+  "team.reason.unreachable": "从这里连不上云端网关，请检查 NetBird 或网络连接。",
   "team.reason.rate_limited": "云端网关触发限流,请稍后再试。",
   "team.reason.budget_exceeded": "当前账号的团队模型额度或预算已用完。",
   "team.reason.not_configured": "云端网关尚未配置团队模型。",

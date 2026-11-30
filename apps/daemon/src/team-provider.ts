@@ -81,8 +81,8 @@ export class TeamProvider {
     credentialVersion: number;
     force: boolean;
   } | null = null;
-  /** Count of `refresh()` calls currently blocked in `#recoverAuth("refresh")`. */
-  #refreshAuthWaiters = 0;
+  /** `refresh()` calls currently blocked in `recoverAuth("refresh")`, keyed by `seq -> epoch`. */
+  readonly #refreshAuthWaiters = new Map<number, number>();
   /** Bumped on clear, close, or identity/gateway change so stale fetches are discarded. */
   #epoch = 0;
   /** Bumped on every `gateway.set`. */
@@ -338,7 +338,7 @@ export class TeamProvider {
       }
       const reason = portalReasonOf(error);
       if (reason === "unauthorized") {
-        this.#refreshAuthWaiters++;
+        this.#refreshAuthWaiters.set(seq, epoch);
         let healed = false;
         try {
           healed = await this.recoverAuth("refresh", {
@@ -346,7 +346,7 @@ export class TeamProvider {
             token: cred.token,
           });
         } finally {
-          this.#refreshAuthWaiters--;
+          this.#refreshAuthWaiters.delete(seq);
         }
         if (
           this.#closed ||
@@ -472,7 +472,8 @@ export class TeamProvider {
       statusChanged = true;
     }
 
-    const refreshWasWaiting = this.#refreshAuthWaiters > 0 && !identityChanged;
+    const refreshWasWaiting =
+      !identityChanged && this.#refreshAuthWaiters.get(this.#refreshSeq) === this.#epoch;
     if (statusChanged) this.#changed();
     if (modelsCleared) this.#modelsChanged();
     if (!refreshWasWaiting) void this.refresh();
@@ -483,7 +484,7 @@ export class TeamProvider {
   }
 
   #waitForCredentialUpdate(source: GatewayAuthNeededSource): Promise<boolean> {
-    if (this.#state !== "connecting") {
+    if (this.#state !== "connecting" && !(source === "inference" && this.#state === "connected")) {
       this.#state = "connecting";
       this.#reason = null;
       this.#changed();

@@ -128,6 +128,8 @@ export class GatewayProvisioner {
   /** What the server holds of this session's minting, to revoke at a sign-out. */
   readonly #minted = new Map<string, { tokenId: number; kind: "local" | "remote" }>();
   readonly #inFlight = new Map<string, Promise<GatewayResult>>();
+  /** `${baseUrl}\0${sub}` keys whose migrated bare `cycle@local` token still needs server-side revocation. */
+  readonly #pendingLegacyCleanup = new Set<string>();
 
   constructor(deps: GatewayProvisionerDeps) {
     this.#deps = deps;
@@ -289,18 +291,35 @@ export class GatewayProvisioner {
     const baseUrl = trimSlash(this.#deps.baseUrl());
     const ms = this.#deps.timeoutMs ?? 10_000;
     const label = labelOf(location, this.#deps.localId);
-    let migratingLegacyLocal = false;
-    if (!force) {
+    const legacyKey = `${baseUrl}\0${sub}`;
+    const checkLegacyLocal = location.kind === "local" && label !== LEGACY_LOCAL_LABEL;
+    if (!force || checkLegacyLocal) {
       try {
         const status = await within(location.client.gatewayStatus(), ms);
         if (status.configured && status.baseUrl === baseUrl && status.userId === sub) {
           // Only migrate local daemons still holding the legacy bare `cycle@local` label; remote daemons may be
           // shared across desktops with different location ids and must not be re-minted on reconnect.
-          migratingLegacyLocal =
-            location.kind === "local" &&
-            label !== LEGACY_LOCAL_LABEL &&
-            status.label === LEGACY_LOCAL_LABEL;
-          if (!migratingLegacyLocal) return "already_synced";
+          const isLegacyLocal = checkLegacyLocal && status.label === LEGACY_LOCAL_LABEL;
+          if (isLegacyLocal) this.#pendingLegacyCleanup.add(legacyKey);
+          if (!force && !isLegacyLocal) {
+            if (
+              checkLegacyLocal &&
+              this.#pendingLegacyCleanup.has(legacyKey) &&
+              this.#deps.isOnline()
+            ) {
+              const access = await within(this.#deps.accessToken(), ms).catch(() => undefined);
+              if (access !== undefined) {
+                const cleaned = await this.#revokeLegacyLabel(
+                  baseUrl,
+                  access,
+                  LEGACY_LOCAL_LABEL,
+                  ms,
+                );
+                if (cleaned) this.#pendingLegacyCleanup.delete(legacyKey);
+              }
+            }
+            return "already_synced";
+          }
         }
       } catch (error) {
         if (isUnsupported(error)) return "unsupported";
@@ -338,8 +357,9 @@ export class GatewayProvisioner {
       throw error;
     }
     this.#minted.set(location.id, { tokenId: minted.id, kind: location.kind });
-    if (migratingLegacyLocal) {
-      await this.#revokeLegacyLabel(baseUrl, access, LEGACY_LOCAL_LABEL, ms);
+    if (checkLegacyLocal && this.#pendingLegacyCleanup.has(legacyKey)) {
+      const cleaned = await this.#revokeLegacyLabel(baseUrl, access, LEGACY_LOCAL_LABEL, ms);
+      if (cleaned) this.#pendingLegacyCleanup.delete(legacyKey);
     }
     return "ok";
   }
@@ -383,27 +403,29 @@ export class GatewayProvisioner {
     access: string,
     legacyLabel: string,
     ms: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       const response = await this.#fetch(`${baseUrl}/v1/tokens`, {
         method: "GET",
         headers: { authorization: `Bearer ${access}` },
         signal: AbortSignal.timeout(ms),
       });
-      if (!response.ok) return;
+      if (!response.ok) return false;
       const body = (await response.json()) as {
         tokens?: { id?: unknown; label?: unknown; revokedAt?: unknown }[];
       };
-      if (!Array.isArray(body.tokens)) return;
+      if (!Array.isArray(body.tokens)) return false;
       const legacyIds = body.tokens
         .filter(
           (t): t is { id: number; label: string; revokedAt: null } =>
             typeof t.id === "number" && t.label === legacyLabel && t.revokedAt === null,
         )
         .map((t) => t.id);
-      await Promise.all(legacyIds.map((id) => this.#revoke(access, id)));
+      const results = await Promise.all(legacyIds.map((id) => this.#revoke(access, id)));
+      return results.every(Boolean);
     } catch (error) {
       this.#log(`cleaning up legacy gateway token failed (${kindOf(error)})`);
+      return false;
     }
   }
 

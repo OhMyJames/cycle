@@ -1007,3 +1007,80 @@ test("inference 401 retry waits for catalog refresh when healed credential chang
     await providers.close();
   }
 });
+
+test("gateway.set refetches when a waiting 401 refresh was superseded by a failed forced refresh", async () => {
+  const store = new GatewayCredentialStore(dir);
+  let authWaitStarted!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    authWaitStarted = resolve;
+  });
+  let failForcedNetwork = false;
+  const customFetch = async (input: string, init?: RequestInit) => {
+    if (failForcedNetwork && input.includes("refresh=1")) {
+      throw new TypeError("connection refused");
+    }
+    return fetch(input, init);
+  };
+  const team = await TeamProvider.load(store, {
+    fetch: customFetch,
+    retryIntervalMs: 30_000,
+    authWaitTimeoutMs: 5_000,
+    onAuthNeeded: (event) => {
+      if (event.reason === "unauthorized" && event.source === "refresh") authWaitStarted();
+    },
+  });
+  try {
+    // 1. Refresh A (seq 1) hits 401 and blocks inside recoverAuth.
+    await store.set(cred("cyc_gw_revoked_a"));
+    await waiting;
+
+    // 2. Forced user refresh B (seq 2) supersedes seq 1 and fails unreachable (schedules retry).
+    failForcedNetwork = true;
+    const forcedStatus = await team.refresh({ force: true });
+    expect(forcedStatus).toMatchObject({ state: "error", reason: "unreachable" });
+
+    // 3. Desktop's heal writes a fresh token via gateway.set: must start a new refresh instead of
+    //    relying on the stale seq 1 waiter and getting stuck in "connecting".
+    failForcedNetwork = false;
+    validTokens.add("cyc_gw_healed_after_superseded");
+    await store.set(cred("cyc_gw_healed_after_superseded"));
+    await until(() => team.status().state === "connected", "recovered to connected");
+    expect(team.status().models.length).toBe(3);
+    expect(team.resolve("openai/gpt-5.4")?.apiKey).toBe("cyc_gw_healed_after_superseded");
+  } finally {
+    await team.close();
+  }
+});
+
+test("inference 401 heal keeps status connected while waiting for credential update", async () => {
+  const store = new GatewayCredentialStore(dir);
+  let authWaitStarted!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    authWaitStarted = resolve;
+  });
+  const statesSeen: string[] = [];
+  const team = await TeamProvider.load(store, {
+    authWaitTimeoutMs: 2_000,
+    onAuthNeeded: (event) => {
+      if (event.reason === "unauthorized" && event.source === "inference") authWaitStarted();
+    },
+  });
+  try {
+    await store.set(cred("cyc_gw_validtoken1"));
+    await until(() => team.status().state === "connected", "connected");
+    team.onChange(() => statesSeen.push(team.status().state));
+
+    const healPromise = team.recoverAuth("inference", { token: "cyc_gw_validtoken1" });
+    await waiting;
+    expect(team.status().state).toBe("connected");
+    expect(statesSeen).toEqual([]);
+
+    validTokens.add("cyc_gw_healed_quiet");
+    await store.set(cred("cyc_gw_healed_quiet"));
+    expect(await healPromise).toBe(true);
+    await until(() => team.resolve("openai/gpt-5.4")?.apiKey === "cyc_gw_healed_quiet", "rotated");
+    expect(statesSeen).not.toContain("connecting");
+  } finally {
+    await team.close();
+  }
+});
