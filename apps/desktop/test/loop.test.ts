@@ -249,11 +249,11 @@ describe("Notices", () => {
     await server.close();
     expect(server.asked).toEqual([{ method: "loop/notices/list", params: { project: "CYC" } }]);
     if (answer.kind !== "ok") throw new Error("expected notices");
-    expect(answer.notices.map((x) => [x.identifier, x.session?.kind])).toEqual([
-      ["CYC-1", "research"],
-      ["CYC-2", "qa"],
-      ["CYC-3", "dev"],
-      ["CYC-4", undefined],
+    expect(answer.notices.map((x) => [x.identifier, x.session?.kind, x.at])).toEqual([
+      ["CYC-1", "research", "2026-11-26T00:00:00.000Z"],
+      ["CYC-2", "qa", "2026-11-26T00:00:00.000Z"],
+      ["CYC-3", "dev", "2026-11-26T00:00:00.000Z"],
+      ["CYC-4", undefined, "2026-11-26T00:00:00.000Z"],
     ]);
     expect(events).toEqual([
       ["loop_notices_read", { permission: 2, blocked: 1, review: 0, stuck: 1, intent_stuck: 0 }],

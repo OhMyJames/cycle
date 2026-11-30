@@ -139,16 +139,12 @@ export function Notices({
                   <span data-slot="loop-notice-detail">{notice.text}</span>
                 ) : null}
               </span>
-              {notice.at !== undefined ? (
-                <span data-slot="loop-notice-age">
-                  <ColumnAge since={notice.at} />
-                </span>
-              ) : null}
               {openable ? (
                 <span data-slot="loop-notice-go">
                   {t(joinsSession(notice) ? "loop.console.join" : "loop.console.view")}
                 </span>
               ) : null}
+              {notice.at !== undefined ? <ColumnAge since={notice.at} /> : null}
               {openable ? <ChevronRightIcon size={14} /> : null}
             </Body>
             {notice.kind === "intent_stuck" &&
