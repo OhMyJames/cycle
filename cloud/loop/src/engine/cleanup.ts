@@ -109,17 +109,25 @@ async function removeWorktree(
   merged = false,
 ): Promise<void> {
   const { config, store, clock, workspace } = deps;
-  const branches = [...new Set([run.localBranch, branchOf(run.issueNumber)])].filter(
-    (b): b is string => b !== null,
+  const fallbackBranch =
+    config.workspaceMode === "daemon"
+      ? `worktree-${branchOf(run.issueNumber)}`
+      : branchOf(run.issueNumber);
+  const branches = [...new Set([run.localBranch, fallbackBranch])].filter(
+    (b): b is string =>
+      b !== null && (config.workspaceMode !== "daemon" || b.startsWith("worktree-")),
   );
   const removal = await workspace.remove(
     { cwd: config.repoRoot, timeoutMs: config.commandTimeoutMs },
     worktree,
     branches,
+    { runKey: run.key },
   );
   if (removal === "failed") return note("cleanup_failed");
   if (removal === "dirty") return note("cleanup_skipped_dirty");
-  await rm(runHomeDir(config.stateDir, run.key), { recursive: true, force: true });
+  if (config.workspaceMode !== "daemon") {
+    await rm(runHomeDir(config.stateDir, run.key), { recursive: true, force: true });
+  }
   await store.event(run.key, "cleaned");
   if (run.phase !== "done" && !merged) {
     const wasBlocked = run.phase === "blocked";

@@ -134,7 +134,13 @@ export type PlannedIssue = {
   priority: Priority;
 };
 
-export type ExecResult = { code: number; output: string; timedOut: boolean };
+export type ExecResult = {
+  code: number;
+  output: string;
+  timedOut: boolean;
+  /** True when remote daemon verification failed due to transport/connection loss rather than command exit. */
+  disconnected?: boolean;
+};
 
 export type Exec = (
   argv: string[],
@@ -147,11 +153,16 @@ export interface Clock {
 
 export type Logger = (line: string) => void;
 
+/** Where worktree operations and verification commands execute: locally on this machine or via daemon L1 RPC (CYC-594). */
+export type WorkspaceMode = "local" | "daemon";
+
 export type Config = AgentOverrides & {
   /** The repository the loop works on: the main checkout, where `git fetch` runs and worktrees are made. */
   repoRoot: string;
   /** Where run records, criteria, progress notes and the event log live. Never inside a worktree. */
   stateDir: string;
+  /** Execution mode for workspace/verify operations (`"local"` default, `"daemon"` routes through `_cycle/worktree/*`). */
+  workspaceMode: WorkspaceMode;
   remote: string;
   /** `origin/main`: what a worktree starts from and what the diff is taken against. */
   baseRef: string;
@@ -310,6 +321,7 @@ export const defaultConfig = (
     | "bugTypeId"
   >,
 ): Config => ({
+  workspaceMode: "local",
   remote: "origin",
   baseRef: "origin/main",
   baseBranch: "main",
@@ -390,7 +402,7 @@ export interface Sessions {
     cwd: string;
     /** Run key (`CYC-517`) or plan id (`plan-...`) for `_meta["cycle/origin"]` (CYC-534). */
     run?: string;
-    worktree?: { base: string; name: string };
+    worktree?: { base: string; name: string; detach?: boolean };
     /** Session plugins it loads, by name (the role's profile, `_meta["cycle/plugins"]`). */
     plugins?: string[];
   }): Promise<{ sessionId: string; cwd: string; branch: string | null }>;
@@ -413,6 +425,8 @@ export interface Sessions {
   ): Promise<TurnResult>;
   /** Cancels an in-flight turn for `sessionId` when supported (CYC-484). */
   cancel?(sessionId: string): Promise<boolean>;
+  /** Deletes a replaced or obsolete session on the daemon when supported (CYC-594). */
+  delete?(sessionId: string): Promise<void>;
   /**
    * The version the daemon has waiting to switch to once idle (docs/protocol.md §3, CYC-538), or null when none is
    * waiting. The loop then takes no new work item, so the daemon gets to idle. Null for a daemon that cannot say.

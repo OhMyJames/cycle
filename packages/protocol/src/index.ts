@@ -24,3 +24,4 @@ export * from "./team.ts";
 export * from "./terminal.ts";
 export * from "./vault.ts";
 export * from "./worktree.ts";
+export * from "./worktree-exec.ts";

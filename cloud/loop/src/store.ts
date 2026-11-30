@@ -325,6 +325,8 @@ export const PlanRoundSchema = z.object({
   phase: z.enum(PLAN_PHASES),
   /** The detached worktree the round's sessions read, or null before it is made and after it is removed. */
   worktree: z.string().nullable(),
+  /** Staged bodies directory on the daemon when running in `workspaceMode: "daemon"` (CYC-594). */
+  bodiesDir: z.string().nullable().default(null),
   triageSessionId: z.string().nullable(),
   /** Keys of the Backlog work items the round looked at. */
   candidates: z.array(z.string()),

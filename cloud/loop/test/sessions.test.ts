@@ -10,6 +10,7 @@ import { CycleErrorCode } from "@cycle/protocol";
 import { fakeAgent } from "../../../apps/daemon/test/fake-agent.ts";
 import {
   DaemonSessions,
+  DaemonUnavailableError,
   LeftRequests,
   type RecordEvent,
   readOnlyMode,
@@ -412,11 +413,12 @@ test("create asks the daemon for the session plugins it is given, by name, and n
 });
 
 // CYC-445 pilot: in Claude's `auto` mode no request reached the policy. The read-only roles are put in `default`.
-test("create puts a Claude session of a read-only role in default mode, and leaves dev alone", async () => {
+// CYC-594: Codex read-only roles enter Codex's native `read-only` sandbox mode.
+test("create puts read-only roles in default mode for Claude and read-only mode for Codex, and leaves dev alone", async () => {
   const fake = fakeAgent({}, { configOptions: [] });
   const { sessions } = await setup(fake);
   const modes = () => fake.log.configs.filter((c) => c.configId === "mode").map((c) => c.value);
-  for (const role of [
+  const readOnlyRoles = [
     "qa",
     "review",
     "research",
@@ -424,27 +426,72 @@ test("create puts a Claude session of a read-only role in default mode, and leav
     "triage",
     "shape",
     "shape_qa",
-  ] as const) {
+    "graph_planner",
+    "operator",
+  ] as const;
+  for (const role of readOnlyRoles) {
     fake.log.configs.length = 0;
     await sessions.create({ role, agent: "claude", title: "t", cwd: "/tmp" });
     expect(modes()).toEqual(["default"]);
+    fake.log.configs.length = 0;
+    await sessions.create({ role, agent: "codex", title: "t", cwd: "/tmp" });
+    expect(modes()).toEqual(["read-only"]);
   }
   fake.log.configs.length = 0;
   await sessions.create({ role: "dev", agent: "claude", title: "t", cwd: "/tmp" });
-  await sessions.create({ role: "qa", agent: "codex", title: "t", cwd: "/tmp" });
+  await sessions.create({ role: "dev", agent: "codex", title: "t", cwd: "/tmp" });
+  await sessions.create({ role: "qa", agent: "fake", title: "t", cwd: "/tmp" });
   expect(modes()).toEqual([]);
 });
 
-test("readOnlyMode maps only the read-only roles of a known agent", () => {
-  expect(readOnlyMode("research", "claude")).toBe("default");
-  // The planning node's roles (CYC-322) too.
-  for (const role of ["triage", "shape", "shape_qa"] as const) {
+test("readOnlyMode maps all 9 read-only roles for Claude and Codex, and leaves dev and unknown agents alone", () => {
+  const readOnlyRoles = [
+    "qa",
+    "review",
+    "research",
+    "research_qa",
+    "triage",
+    "shape",
+    "shape_qa",
+    "graph_planner",
+    "operator",
+  ] as const;
+  for (const role of readOnlyRoles) {
     expect(readOnlyMode(role, "claude")).toBe("default");
-    expect(readOnlyMode(role, "codex")).toBeUndefined();
+    expect(readOnlyMode(role, "codex")).toBe("read-only");
+    expect(readOnlyMode(role, "agy")).toBeUndefined();
   }
   expect(readOnlyMode("dev", "claude")).toBeUndefined();
-  expect(readOnlyMode("qa", "codex")).toBeUndefined();
+  expect(readOnlyMode("dev", "codex")).toBeUndefined();
 });
+
+test("codex qa session enters read-only mode and policy denies escalated bun test writes without waiting for a person", async () => {
+  const { events, record } = recorder();
+  let answer: unknown;
+  const fake = fakeAgent({
+    onPrompt: async ({ ask }) => {
+      answer = await ask(call("bun test ./cloud/loop/test/sessions.test.ts"));
+      return undefined;
+    },
+  });
+  const { sessions } = await setup(fake, record);
+  const created = await sessions.create({
+    role: "qa",
+    agent: "codex",
+    title: "codex qa",
+    cwd: "/tmp",
+  });
+  expect(fake.log.configs.some((c) => c.configId === "mode" && c.value === "read-only")).toBe(true);
+  await sessions.turn(created.sessionId, "review", { ...context, role: "qa" });
+  expect(events).toHaveLength(1);
+  expect(events[0]?.data).toMatchObject({
+    role: "qa",
+    tool: "execute",
+    command: "bun test",
+    decision: "deny",
+  });
+  expect(JSON.stringify(answer)).not.toContain("allow");
+}, 15_000);
 
 test("create removes the new session and names the mode when it cannot be set", async () => {
   const fake = fakeAgent({}, { configOptions: [] });
@@ -554,6 +601,207 @@ test("a prompt queued while the daemon drains is run once, by the new daemon, an
   expect(result.stopReason).toBe("end_turn");
   expect(seen).toHaveLength(2);
 }, 20_000);
+
+test("DaemonSessions.create against an older daemon without session/new worktree meta falls back in local mode and fails clearly in daemon mode without listSessions", async () => {
+  const { realpath, writeFile } = await import("node:fs/promises");
+  const { createWorktree } = await import("../../../apps/daemon/src/worktree.ts");
+
+  const repo = await realpath(await mkdtemp(join(dir, "old-daemon-repo-")));
+  const runGit = (...args: string[]) => {
+    const r = Bun.spawnSync(["git", "-C", repo, ...args], {
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@t",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@t",
+      },
+    });
+    expect(r.exitCode).toBe(0);
+  };
+  runGit("init", "-q", "-b", "main");
+  await writeFile(join(repo, "a.txt"), "hi\n");
+  runGit("add", "-A");
+  runGit("commit", "-q", "-m", "init");
+
+  const socket = join(dir, "legacy-daemon.sock");
+  let listCalls = 0;
+  let seq = 0;
+  const server = await listenUnix({
+    path: socket,
+    onConnection: ({ stream }) => {
+      // Simulate an older daemon that creates the worktree on disk but omits `_meta["cycle/worktree"]` from session/new.
+      const reader = stream.readable.getReader();
+      const writer = stream.writable.getWriter();
+      void (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const msg = value as { id?: number; method?: string; params?: Record<string, unknown> };
+            if (msg.id === undefined) continue;
+            if (msg.method === "initialize") {
+              await writer.write({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: 2,
+                  info: { name: "cycle", version: "0.1.0" },
+                  capabilities: { session: {} },
+                  _meta: { "cycle/capabilities": { worktrees: true } },
+                },
+              });
+            } else if (msg.method === "session/new") {
+              const wtReq = (msg.params?._meta as Record<string, unknown> | undefined)?.[
+                "cycle/worktree"
+              ] as { name?: string; base?: string; detach?: boolean } | undefined;
+              if (wtReq?.name !== undefined) {
+                await createWorktree(repo, {
+                  name: wtReq.name,
+                  ...(wtReq.base !== undefined ? { base: wtReq.base } : {}),
+                  ...(wtReq.detach === true ? { detach: true } : {}),
+                });
+              }
+              seq += 1;
+              await writer.write({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { sessionId: `legacy-${seq}` },
+              });
+            } else if (msg.method === "session/list") {
+              listCalls += 1;
+              await writer.write({ jsonrpc: "2.0", id: msg.id, result: { sessions: [] } });
+            } else {
+              await writer.write({ jsonrpc: "2.0", id: msg.id, result: {} });
+            }
+          }
+        } catch {
+          // Connection closed.
+        }
+      })();
+    },
+  });
+  cleanup.push(() => server.close());
+
+  // Local mode: falls back to local git common-dir check and succeeds without calling session/list.
+  const localSessions = new DaemonSessions(
+    socket,
+    () => {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "local",
+  );
+  await localSessions.start();
+  cleanup.push(() => localSessions.close());
+  const localCreated = await localSessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "Local legacy",
+    cwd: repo,
+    worktree: { base: "main", name: "auto/cyc-legacy-local" },
+  });
+  expect(localCreated.cwd).toBe(join(repo, ".agents", "worktree", "auto", "cyc-legacy-local"));
+  expect(localCreated.branch).toBe("worktree-auto/cyc-legacy-local");
+  expect(listCalls).toBe(0);
+
+  // Daemon mode: refuses clearly without touching local git or calling session/list.
+  const daemonSessions = new DaemonSessions(
+    socket,
+    () => {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "daemon",
+  );
+  await daemonSessions.start();
+  cleanup.push(() => daemonSessions.close());
+  await expect(
+    daemonSessions.create({
+      role: "dev",
+      agent: "fake",
+      title: "Daemon legacy",
+      cwd: repo,
+      worktree: { base: "main", name: "auto/cyc-legacy-daemon" },
+    }),
+  ).rejects.toThrow("upgrade daemon");
+  expect(listCalls).toBe(0);
+
+  // Older daemon without `worktreeExec` fails with a normal Error, NOT DaemonUnavailableError.
+  try {
+    await daemonSessions.worktreeClient.worktreeGit({ op: "head", cwd: repo, timeoutMs: 5_000 });
+    throw new Error("expected worktreeGit to reject on legacy daemon");
+  } catch (err) {
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(DaemonUnavailableError);
+    expect((err as Error).message).toContain("too old");
+  }
+}, 15_000);
+
+test("DaemonSessions.worktreeClient throws DaemonUnavailableError on mid-call disconnect and closed client", async () => {
+  const socket = join(dir, "drop-mid-call.sock");
+  let dropCurrent: (() => void) | undefined;
+  const server = await listenUnix({
+    path: socket,
+    onConnection: ({ stream, close }) => {
+      dropCurrent = close;
+      const reader = stream.readable.getReader();
+      const writer = stream.writable.getWriter();
+      void (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const msg = value as { id?: number; method?: string };
+            if (msg.id === undefined) continue;
+            if (msg.method === "initialize") {
+              await writer.write({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: 2,
+                  info: { name: "cycle", version: "0.1.0" },
+                  capabilities: { session: {} },
+                  _meta: { "cycle/capabilities": { worktrees: true, worktreeExec: true } },
+                },
+              });
+            } else if (msg.method === "_cycle/worktree/git") {
+              // Simulate the daemon crashing / socket dropping while an RPC is in flight.
+              close();
+              break;
+            }
+          }
+        } catch {
+          // Connection closed.
+        }
+      })();
+    },
+  });
+  cleanup.push(() => server.close());
+
+  const sessions = new DaemonSessions(socket, () => {});
+  await sessions.start();
+  cleanup.push(() => sessions.close());
+
+  // 1. Mid-call socket drop -> DaemonUnavailableError.
+  await expect(
+    sessions.worktreeClient.worktreeGit({ op: "head", cwd: "/tmp", timeoutMs: 5_000 }),
+  ).rejects.toBeInstanceOf(DaemonUnavailableError);
+  expect(dropCurrent).toBeDefined();
+
+  // 2. Closed client -> DaemonUnavailableError.
+  await sessions.close();
+  await expect(
+    sessions.worktreeClient.worktreeVerify({
+      cwd: "/tmp",
+      runKey: "CYC-1",
+      argv: ["bun", "-v"],
+      timeoutMs: 5_000,
+    }),
+  ).rejects.toBeInstanceOf(DaemonUnavailableError);
+}, 15_000);
 
 test("active session updates invoke onActivity, permission waits do not, and silent turns still time out (CYC-600)", async () => {
   let activities = 0;

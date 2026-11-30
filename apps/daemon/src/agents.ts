@@ -9,7 +9,12 @@ import type { PluginProvider } from "./plugins.ts";
  * variables are what its environment sets for the commands the agent runs (docs/protocol.md §6 "环境"); never the
  * agent's own settings, which the definition keeps.
  */
-export type LaunchContext = { sessionId: string; sessionEnv: Record<string, string> };
+export type LaunchContext = {
+  sessionId: string;
+  sessionEnv: Record<string, string>;
+  /** Present when the session's `origin.kind === "loop"`: the loop role name, or `"unknown"` when omitted. */
+  loopRole?: string;
+};
 
 /** Where an agent is reached: a stream to a process, or an app in this process (tests). */
 export type AgentTarget = { target: Stream | AgentApp; kill?: () => void };
@@ -51,6 +56,11 @@ export type AgentDefinition = {
    * with their own `LaunchContext`, CYC-314). None when absent.
    */
   standby?: boolean;
+  /**
+   * Its launch context consumes `LaunchContext.loopRole` (e.g. Claude's in-memory `PreToolUse` Loop guard), so Loop
+   * sessions must not adopt a generic prewarmed standby process. Agents without it keep standby reuse on Loop sessions.
+   */
+  usesLoopRole?: boolean;
   /**
    * It loads the session plugins it is told of in `_meta["cycle/plugins"]` of `session/new` and `session/resume`, into
    * that session only (docs/protocol.md §6 "会话插件"). A session that asks for them is refused by an agent without it.

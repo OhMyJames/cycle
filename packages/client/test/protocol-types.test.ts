@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { type AgentInfo, agentsList, type ResultOf } from "@cycle/protocol";
+import {
+  type AgentInfo,
+  agentsList,
+  type ResultOf,
+  type WorktreeContextResultFor,
+  type WorktreeGitResultFor,
+  type worktreeVerify,
+} from "@cycle/protocol";
 import type { CycleClient } from "../src/index.ts";
 
 type Equal<A, B> =
@@ -8,6 +15,16 @@ const same = <T extends true>(_proof?: T) => undefined;
 
 // The same type, not one that looks like it: a field added to the schema reaches the client by itself.
 same<Equal<Awaited<ReturnType<CycleClient["agents"]>>, ResultOf<typeof agentsList>>>(true);
+same<Equal<Awaited<ReturnType<CycleClient["worktreeVerify"]>>, ResultOf<typeof worktreeVerify>>>(
+  true,
+);
+const probeClient = {} as CycleClient;
+const headCall = () => probeClient.worktreeGit({ op: "head", cwd: "/wt" });
+const stageCall = () => probeClient.worktreeContext({ op: "stage", scope: "s", files: {} });
+same<Equal<Awaited<ReturnType<typeof headCall>>, WorktreeGitResultFor<"head">>>(true);
+same<Equal<Awaited<ReturnType<typeof stageCall>>, WorktreeContextResultFor<"stage">>>(true);
+void headCall;
+void stageCall;
 const agent = {} as AgentInfo;
 // Both can be read, and either can be absent.
 const steer: boolean | undefined = agent.steer;

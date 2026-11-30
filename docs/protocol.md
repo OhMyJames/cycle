@@ -61,7 +61,8 @@ ACP 方法和类型已对照 `@agentclientprotocol/sdk` 2.7.0 的 v2 稳定版 J
   "search": true,
   "terminal": true,
   "selfUpdate": true,
-  "selfUpdateDrain": true
+  "selfUpdateDrain": true,
+  "worktreeExec": true
 }
 ```
 
@@ -120,6 +121,9 @@ ACP 方法和类型已对照 `@agentclientprotocol/sdk` 2.7.0 的 v2 稳定版 J
 | `_cycle/storage/*`           | 客户端 → daemon | daemon 处理:各 agent 的 HOME 里占了多少、清掉其中的缓存,见 §16 "本地存储"                                     |
 | `_cycle/agent_setup/*`       | 客户端 → daemon | daemon 处理:读取 agent 状态/宿主诊断与热改运行项,见 §16                                                       |
 | `_cycle/agent_auth/*`        | 客户端 → daemon | daemon 处理:发起、提交、取消订阅登录与登出,见 §16                                                             |
+| `_cycle/worktree/verify`     | 客户端 → daemon | daemon 处理:在受管 worktree 与隔离临时 `HOME` 中执行白名单验证命令,见 §19                                     |
+| `_cycle/worktree/git`        | 客户端 → daemon | daemon 处理:受控 Git 查询、维护、冲突辅助与无凭据增量 `git bundle` 同步,见 §19                                |
+| `_cycle/worktree/context`    | 客户端 → daemon | daemon 处理:受控只读上下文文件暂存/清理与工作区内相对路径读取/校验,见 §19                                     |
 | `session/cancel`             | 客户端 → daemon | 转发(通知)                                                                                                    |
 | `session/close`              | 客户端 → daemon | daemon 处理:停止 agent 进程,保留历史                                                                          |
 | `session/delete`             | 客户端 → daemon | daemon 处理:删除日志和索引,客户端必须先向用户确认                                                             |
@@ -298,9 +302,11 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 
 **位置和名字**:`<主 checkout>/.agents/worktree/<name>`,分支 `worktree-<name>`。和仓库里 Claude 的 `WorktreeCreate` hook 完全一样,两边做出来的 worktree 互相认得。`name` 是用 `/` 分段的若干段,每段只含字母、数字、`.`、`_`、`-`,总长不超过 64;没给就随机生成(`wt-<8 位十六进制>`)。同名目录已经是这个仓库的 worktree 就直接用,不再跑 setup。
 
-**创建时带上**:`session/new` 的 `_meta["cycle/worktree"]`:`{ "base"?: string, "name"?: string }`。daemon 在 session 创建之前建好 worktree,把它的路径作为 `cwd` 交给 agent;session 的 `cwd` 就是这个路径。
+**创建时带上**:`session/new` 的 `_meta["cycle/worktree"]`:`{ "base"?: string, "name"?: string, "detach"?: boolean }`。daemon 在 session 创建之前建好 worktree,把它的路径作为 `cwd` 交给 agent;session 的 `cwd` 就是这个路径。
 
-- `base`:起始分支,本地分支名,或远端默认分支 `origin/<name>`。不给时用远端默认分支(`refs/remotes/origin/HEAD`),没有就用 `HEAD`。**不 fetch**:用本地已有的引用。
+- `base`:起始分支、远端引用(`origin/<name>`、`refs/loop-pr/<name>` 等)或 commit SHA。不给时用远端默认分支(`refs/remotes/origin/HEAD`),没有就用 `HEAD`。**不 fetch**:用本地已有的引用。
+- `detach`(CYC-594,需能力 `worktreeExec: true`):为 `true` 时用 `git worktree add --detach` 创建无本地分支的只读 detached worktree(供 Loop 规划轮次等场景使用),不建 `worktree-<name>` 分支。
+- **响应返回(CYC-594)**:当请求带了 `_meta["cycle/worktree"]` 时,`session/new` 响应的 `_meta["cycle/worktree"]` 直接返回 `{ path, branch? }`(`detach: true` 时省略 `branch`),调用方无需在发送首条 prompt 前再查列表或本地 `git`。旧 daemon 省略该字段,新客户端按可选处理。
 - 目录不是 git 仓库时以 `-32602`、`reason: "not_a_repository"` 拒绝。worktree 总是在 daemon 自己所在的机器上建,所以本机和远程(SSH)工作位置没有区别:客户端对任何 `initialize` 里带 `worktrees` 能力的 daemon 都可以发这个字段。
 - 校验失败以 `-32602` 拒绝,`data.reason`:`not_a_repository`、`invalid_name`、`invalid_base`、`not_a_worktree`。session 创建失败时,这次请求新建的 worktree 一并删掉。
 - **setup**:这次新建了 worktree 且环境带 setup 时,在 worktree 根目录运行一次(超时 10 分钟)。**失败不阻止 session 创建**:worktree 保留,session 照常启动,输出的末尾 8 KiB 放进 `session/list` 行 `_meta["cycle/worktree"].setupFailed`,由客户端显示。
@@ -546,12 +552,12 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 **路径**:两个方法的 `path` 都**相对作用域根目录**(`_cycle/fs/list` 和缺省 `_cycle/fs/read` 为 `cwd`;`_cycle/fs/read` 带 `scope: "artifact"` 时为该 session 自己的只读产物目录),用 `/` 分隔,`""` 是根目录自己。以 `/` 开头、含 `.`、`..` 或空的段(`a//b`)、含 NUL 的,以 `-32602` 拒绝,`data.reason` 为 `invalid_path`。
 
-**只在作用域目录内**:每次请求,daemon 都重新取作用域根目录(`cwd` 或该 session 自己的产物目录)和目标的 `realpath`,目标不在该根目录的真实路径之内就以 `-32602` 拒绝,`data.reason` 为 `outside`。所以符号链接可以列出、可以走进,但走不出根目录;列出时检查过的,打开时再检查一遍(agent 在这里执行命令,链接随时可能被换掉):文件以不跟随最后一级链接的方式打开,打开后再核对它仍在根目录之内、且就是真实路径所指的那个文件,所有字节都从这一个句柄读。`scope: "artifact"` 同样受此限制,只能读当前 session 自己的产物目录,不能越界到其他会话目录或父目录(`<agyHome>`、`<dataDir>`)。session 不存在、根目录(`cwd` 或产物目录)在磁盘上不存在、目标不存在,都是 `-32002`。读不了的是 `-32602`,`data.reason` 为 `unreadable`。
+**只在作用域目录内**:每次请求,daemon 都重新取作用域根目录(`cwd` 或该 session 自己的产物目录)和目标的 `realpath`,目标不在该根目录的真实路径之内就以 `-32602` 拒绝,`data.reason` 为 `outside`。**唯一的例外是缺省/`scope: "cwd"` 的 `_cycle/fs/read`**:当 `cwd` 位于**已信任**的 git 仓库内时(信任规则同下方 `_cycle/fs/list` 和 `_cycle/diff/*`),允许读取同一仓库其他 worktree(以 `git worktree list` 为准)内的文件(若 `cwd` 中不存在该相对路径,则在同仓库其他 worktree 中按相对路径查找,多处都有时取最近写过的那一份,响应不标明来自哪个 worktree;只认 `git worktree list` 中未标 prunable、且自己的 `.git` 文件指回主仓库 `.git/worktrees/` 登记项的 worktree。登记项在 agent 可写的 `.git` 里,所以这个边界是 agent 可以扩展到另一个这样建出来的 worktree 的,不是沙箱;符号链接解析后的真实路径也必须落在 `cwd` 或同仓库其他 worktree 根目录之内,不能越界到 `cwd` 所在 worktree 中 `cwd` 之外的父目录,也不能越界到仓库之外,否则仍以 `outside` 拒绝)。未信任的仓库保持仅限 `cwd` 内。`_cycle/fs/list`、`scope: "artifact"` 及 `_cycle/diff/*` 不放宽此边界。所以符号链接可以列出、可以走进,但走不出允许的根目录;列出时检查过的,打开时再检查一遍(agent 在这里执行命令,链接随时可能被换掉):文件以不跟随最后一级链接的方式打开,打开后再核对它仍在允许的根目录之内、且就是真实路径所指的那个文件,所有字节都从这一个句柄读。`scope: "artifact"` 同样受此限制,只能读当前 session 自己的产物目录,不能越界到其他会话目录或父目录(`<agyHome>`、`<dataDir>`)。session 不存在、根目录(`cwd` 或产物目录)在磁盘上不存在、目标不存在,都是 `-32002`。读不了的是 `-32602`,`data.reason` 为 `unreadable`。
 
 `_cycle/fs/list`,参数 `{sessionId, path}`,响应 `{root, path, entries: [{name, kind, link?, size?, ignored?}], truncated}`:
 
 - 只列一层(懒加载),不递归。`root` 是 session 的 `cwd`(和 `_cycle/files/search` 的 `root` 一样),`path` 是请求的 `path`。目标不是文件夹以 `-32602` 拒绝,`data.reason` 为 `not_a_folder`。
-- `kind`:`"file"`、`"folder"`,或 `"other"`(指向 `cwd` 外面、或已断开的符号链接，以及设备、管道、socket 这类):`other` 只列出，不能打开。符号链接带 `link: true`,`kind` 是它指向的东西的。`size` 只有文件有，单位字节。
+- `kind`:`"file"`、`"folder"`,或 `"other"`(指向 `cwd` 外面——包括指向同仓库其他 worktree、或已断开的符号链接，以及设备、管道、socket 这类):`other` 只列出，不能在目录树中打开(注:指向同仓库其他 worktree 的符号链接在已信任仓库下可通过 `_cycle/fs/read` 直接读取，但 `_cycle/fs/list` 仍按 `cwd` 边界标为 `other`)。符号链接带 `link: true`,`kind` 是它指向的东西的。`size` 只有文件有，单位字节。
 - `.git` 不列。名字以 `.` 开头的照常列出，显不显示由客户端决定。
 - `ignored: true` 表示按 git 的忽略规则被忽略(客户端画淡，不藏)。只在 `cwd` 位于 git 仓库里、且**仓库的根目录被信任**时给:git 读的是仓库的配置，所以看的是仓库根目录的信任，不是 `cwd` 的(规则见下面"信任文件夹"和决定笔记);其余情况一律不带这个字段，客户端把缺失当作"不知道",不是"没被忽略"。
 - 排序：文件夹在前，其余在后；同类按名字，不分大小写，同序的以字节序为准。
@@ -559,7 +565,7 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 `_cycle/fs/read`,参数 `{sessionId, path, offset?, scope?}`,响应 `{path, size, mtimeMs, kind, ...}`,`kind` 决定其余字段:
 
-- `scope`(可选):`"cwd"`(缺省,保持向后兼容)或 `"artifact"`(读该 session 自己的只读产物目录 `cycle/artifactDir` 内的相对路径)。该 session 的 agent 没有产物目录时以 `-32602` 拒绝,`data.reason` 为 `no_artifact_dir`;产物目录尚未创建或目标文件不存在时以 `-32002` 拒绝。旧 daemon 不会在 `session/list` 里下发 `cycle/artifactDir`,客户端只对带有 `cycle/artifactDir` 的 session 发 `scope: "artifact"`,读 `cwd` 时省略 `scope`。
+- `scope`(可选):`"cwd"`(缺省,保持向后兼容;当 `cwd` 位于已信任的 git 仓库内时,也允许读同一仓库其他 worktree 内的文件)或 `"artifact"`(读该 session 自己的只读产物目录 `cycle/artifactDir` 内的相对路径)。该 session 的 agent 没有产物目录时以 `-32602` 拒绝,`data.reason` 为 `no_artifact_dir`;产物目录尚未创建或目标文件不存在时以 `-32002` 拒绝。旧 daemon 不会在 `session/list` 里下发 `cycle/artifactDir`,客户端只对带有 `cycle/artifactDir` 的 session 发 `scope: "artifact"`,读 `cwd` 时省略 `scope`。
 - `"text"`:`{text, offset, next}`。从字节偏移 `offset`(缺省 0)读最多 1 MiB,在 UTF-8 字符边界处截断;`next` 是下一块的偏移，读到末尾为 `null`。客户端按 `next` 一块块要，不要一次读完大文件。`offset` 超过文件大小、或落在一个字符中间，以 `-32602` 拒绝,`data.reason` 为 `invalid_offset`。开头之后不合法的 UTF-8 字节换成 U+FFFD,不拒绝。
 - `"image"`:PNG、JPEG、GIF、WebP(按扩展名),`{mimeType, data}`,`data` 是 base64。大于 10 MiB 的不给 `data`,带 `tooLarge: true`。SVG 是文本，按 `"text"` 给。
 - `"binary"`:只有 `size`,没有内容。文件的前 8 KiB 里有 NUL,或不是合法的 UTF-8(在末尾截断的字符除外),就是二进制；不管 `offset` 是多少，都按开头判断。
@@ -1500,3 +1506,79 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
   - 令牌不进任何 agent 子进程的环境,不写日志,不进错误消息;
   - 每个 daemon 只持有属于自己那台环境的令牌,不与其他环境共享。
 - **兼容**:这三个方法不设能力位。旧 daemon 不认识它们,回 JSON-RPC `-32601`;桌面端据此把该环境记为"不支持",不影响其他功能。
+
+## 19. 工作区受控执行(`_cycle/worktree/*`,CYC-594)
+
+为把 Loop 对代码目录的直接读写、验证命令执行与代码打包全部收口进 daemon,本节定义三个薄 L1 方法。schema 在 `@cycle/protocol`(`packages/protocol/src/worktree-exec.ts`),客户端方法为 `worktreeVerify()`、`worktreeGit()`、`worktreeContext()`。安全边界与设计取舍见决定笔记 [2026-11-30-loop-daemon-worktree-exec-and-bundle-boundary](../.agents/notes/2026-11-30-loop-daemon-worktree-exec-and-bundle-boundary.md)。
+
+**能力**:daemon 在 `initialize` 的 `_meta["cycle/capabilities"]` 中声明 `"worktreeExec": true` 才接受本节三个方法以及 `session/new` 的 `cycle/worktree.detach`。旧 daemon 未声明该能力时,客户端拒绝调用。
+
+| 方法                      | 方向            | 参数 / 响应                                                       |
+| ------------------------- | --------------- | ----------------------------------------------------------------- |
+| `_cycle/worktree/verify`  | client → daemon | `{cwd, runKey, argv, timeoutMs}` → `{code, output, timedOut}`     |
+| `_cycle/worktree/git`     | client → daemon | 按 `op` 区分的判别联合,返回对应 `op` 的结构化结果                 |
+| `_cycle/worktree/context` | client → daemon | 按 `op` 区分的判别联合(`stage`/`clean`/`read_text`/`check_paths`) |
+
+### `_cycle/worktree/verify`
+
+在指定受管 worktree 内执行单条白名单验证命令:
+
+- 参数:`{ cwd, runKey, argv: [string, ...string[]], timeoutMs }`。`runKey` 仅允许 `[A-Za-z0-9._-]{1,64}` 且不含 `..`;`cwd` 经 `realpath` 解析后必须是有效 git worktree(不能是主 checkout 根目录);daemon 侧仅校验可执行名 `argv[0] === "bun"`(保持与具体项目脚本解耦,由 Loop 的 `parseVerify` 负责收紧子命令语法);`timeoutMs` 为整数毫秒,范围 `1..14_400_000`(上限 240 分钟,与 Loop 的 `tuning.commandTimeoutMinutes` 一致,`_cycle/worktree/git` 的可选 `timeoutMs` 适用同一上限)。
+- 隔离执行:`HOME` 设为 `<dataDir>/executor-home/<runKey>`(模式 `0700`;daemon 内部 git / 无 `runKey` 的 install 使用独立的 `<dataDir>/executor-internal/{git-home,install-home}`,与客户端 `runKey` 命名空间完全隔离),共享缓存指向 `<dataDir>/executor-cache/{bun,ms-playwright,electron}`,环境变量严格清洗(仅保留基础 `PATH`、`LANG`、`LC_ALL`、`TERM`、`TMPDIR`、`TZ`、`CI=1` 及上述缓存路径,绝不含宿主凭据、网关令牌或 agent 登录目录)。进程在独立进程组启动,超时发送 `SIGTERM` → `SIGKILL` 回收整组子进程;正常退出后若有后台孙进程继续占用 stdout/stderr,等待宽限期后保留已读尾部输出并回收整个进程组。daemon 追踪所有在途的 `_cycle/worktree/verify` 与 `_cycle/worktree/git` 进程组,计入 `activity()` 并阻止自动更新切换(`quietForUpdate` / `drainedForUpdate`);发起连接断开或 daemon 关闭时立即终止其进程组,若响应仍能送出则返回可重试的 `DaemonStopped`(`-32018`)错误。
+- 响应:`{ code, output, timedOut }`,`output` 按上限截断并脱敏。
+
+### `_cycle/worktree/git`
+
+全部子操作均携带加固 `GIT_SAFE` 参数与 `GIT_CONFIG_NOSYSTEM=1`,**绝不执行任何带网络的远端读写(`git push`、远端 `git fetch`)**。请求与响应均以 `op` 区分:
+
+- **只读查询**:
+  - `head` `{cwd, timeoutMs?}` → `{op, ok: true, sha} | {op, ok: false, error}`
+  - `diff` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`;`base` 不存在或 git 返回非零时以 `-32602`/`not_found` 拒绝)
+  - `changed_files` `{cwd, base, filter?, timeoutMs?}` → `{op, files, truncated?}`(超限时保留头部、丢弃末尾半行并标 `truncated: true`;`base` 不存在或 git 返回非零时以 `-32602`/`not_found` 拒绝)
+  - `log` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`;`base` 不存在或 git 返回非零时以 `-32602`/`not_found` 拒绝)
+  - `commit_subjects` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`;`base` 不存在或 git 返回非零时以 `-32602`/`not_found` 拒绝)
+  - `snapshot` `{cwd, timeoutMs?}` → `{op, snapshot}`
+  - `status` `{cwd, timeoutMs?}` → `{op, ok: true, porcelain} | {op, ok: false, error}`
+  - `free_kb` `{cwd, timeoutMs?}` → `{op, freeKb: number | null}`
+  - `node_modules_dirs` `{cwd, timeoutMs?}` → `{op, ok: true, dirs} | {op, ok: false, reason: "status_failed" | "dirty" | "list_failed"}`
+  - `has_commit` `{repoRoot, sha?, ref?, timeoutMs?}` → `{op, exists, refSha: string | null, isAncestor?}`:查询 `sha` 是否已在仓库中,并返回 `ref`(默认 `refs/remotes/origin/main`)的当前 SHA;当 `sha` 与 `refSha` 均存在时同时返回 `isAncestor`(`sha` 是否为 `refSha` 的祖先),供控制面计算最小增量 bundle 并避免回卷已领先的远端引用。
+- **工作区维护**:
+  - `install` `{cwd, runKey?, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`:在隔离 `HOME` 与共享缓存下运行 `bun install`。
+  - `release_node_modules` `{cwd, dirs, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
+  - `checkpoint` `{cwd, message, timeoutMs?}` → `{op, committed}`
+  - `remove` `{repoRoot, worktree, branches, force?, runKey?, contextScope?, timeoutMs?}` → `{op, status: "removed" | "dirty" | "failed"}`:移除受管 worktree 和本地分支,并一并清理 `<dataDir>/executor-home/<runKey>` 与关联 context 目录;`branches` 仅允许该 worktree 自身检出的分支或其对应的 `worktree-<worktree相对路径>` 分支,其它分支(含其它 worktree 的 `worktree-*` 分支)一律以 `-32602`(`invalid_path`)拒绝。
+- **冲突合并辅助**:
+  - `merge_state` `{cwd, timeoutMs?}` → `{op, inProgress, unmergedFiles}`
+  - `merge_base` `{cwd, base, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`(`git merge --no-edit <base>`)
+  - `abort_merge` `{cwd, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
+  - `reset_hard` `{cwd, sha, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
+  - `is_ancestor` `{cwd, ref, timeoutMs?}` → `{op, isAncestor}`
+  - `their_commits` `{cwd, preMergeSha, base, files, timeoutMs?}` → `{op, subjects}`
+  - `conflict_markers` `{cwd, files, timeoutMs?}` → `{op, kind: "clean"} | {op, kind: "found", files} | {op, kind: "error", output}`
+  - `stage` `{cwd, files, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
+  - `commit_merge` `{cwd, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
+  - `conflict_probe` `{cwd, base, timeoutMs?}` → `{op, files}`
+- **无凭据 Bundle 同步**:
+  - `import_bundle` `{repoRoot, bundleBase64?, refs: [{src, dst}], timeoutMs?}` → `{op, updated}`:先校验仓库 `.git/config` 未被注入危险指令,再将控制面生成的增量 `git bundle` 写入临时文件、经 `git bundle verify` 后无网络更新本地受管引用(`refs/remotes/origin/*`、`refs/loop-pr/*`、`refs/heads/loop-pr/*`;Loop 的 PR 同步写入 `refs/loop-pr/<name>` 以避免与已检出分支冲突)并删除临时文件;若目标提交已存在本地,可省略 `bundleBase64` 直接零字节更新受管引用。
+  - `export_bundle` `{cwd, baseRef, timeoutMs?}` → `{op, headSha, bundleBase64, changedFiles, commitSubjects}`:先校验仓库 `.git/config` 未被注入危险指令(含 `merge.*.driver`、`core.attributesFile` 等;写工作区/索引类 `checkpoint`/`stage`/`merge_base`/`abort_merge`/`reset_hard`/`commit_merge`/`remove`/`has_commit` 亦在执行前校验),再将 `<baseRef>..HEAD` 打成增量 bundle 返回;单次 bundle 上限 32 MiB(`WORKTREE_BUNDLE_MAX_BYTES`),超限以 `-32602`(`bundle_too_large`)拒绝。控制面在 `<stateDir>/delivery.git` 解包后暂存 `refs/loop/<branch>`,校验配置完整性并在 `delivery.git` 做 `floor.ts` 路径底线告警检查(记录 `push_floor_hit` 事件及按 `(project, branch, headSha)` 去重的 supervisor 通知;强拦截仍在合并门禁执行)后再推送 `<headSha>:refs/heads/<branch>`。
+
+### `_cycle/worktree/context`
+
+消除 Loop 控制面与 daemon 共享本地磁盘路径的假设,提供受控只读上下文暂存与工作区内安全文件检查:
+
+- `stage` `{scope, files}` → `{op, dir}`:在 `<dataDir>/executor-context/<scope>/` 写入只读文本文件(严格校验相对路径不含 `..`、`.`、反斜杠或控制字符,单 scope 上限 512 个文件与 4 MiB 总大小),返回供会话 `readRoots` 使用的目录路径。Loop 运营导出在超出预算时按「活跃/阻塞 run 与最新事件优先」裁剪并记录 `operator_export_trimmed` 事件。
+- `clean` `{scope}` → `{op, removed}`:清理 `<dataDir>/executor-context/<scope>/`。
+- `read_text` `{cwd, path, maxBytes?}` → `{op, content, truncated}`:在指定 worktree 内安全读取单个相对路径文本文件(上限 512 KiB),不跟随逃逸工作区的符号链接。Loop 读取规范文件时若 `truncated: true` 直接报错,不静默使用半截内容。
+- `check_paths` `{cwd, paths}` → `{op, exists}`:批量校验相对路径在指定 worktree 内是否存在(不跟随逃逸符号链接;指向 worktree 根目录的 `.`、`./`、`./.` 等相对路径返回 `true`)。
+
+### 错误与安全边界
+
+- 校验拒绝返回 JSON-RPC `-32602`,`data.reason` 取自 `WORKTREE_EXEC_REASONS`:`not_a_repository`、`not_a_worktree`、`invalid_path`、`invalid_run_key`、`invalid_scope`、`command_not_allowed`、`bundle_too_large`、`invalid_bundle`、`config_tampered`、`not_found`、`too_large`;在途命令因连接断开或 daemon 关闭被中止时返回 `CycleErrorCode.DaemonStopped`(`-32018`)。
+- 所有路径参数经 `realpath` 与工作区边界检查,拒绝符号链接逃逸与非受管目录访问;所有 git ref 拒绝前导 `-` 与控制字符。
+
+### 实现说明与偏差(CYC-594)
+
+- **相对原 Design 的等价调整**:原规划的远端 `Exec` 路由落地为 `Workspace` 接口的可选方法 `verify`(及 `stageContext`/`cleanContext`/`readText`/`checkPaths`);PR 同步写入 `refs/loop-pr/<name>`(而非 `refs/heads/loop-pr/<n>`)以避免与已检出分支冲突;推送在 `delivery.git` 暂存 `refs/loop/<branch>` 后推送 `<headSha>:refs/heads/<branch>`;`_cycle/worktree/verify` 的干净环境额外保留 `LC_ALL`、`TMPDIR` 与 `TZ`。
+- **路径底线职责**:推送前在 `delivery.git` 运行 `floor.ts` 检查属于告警/可观测性(写 `push_floor_hit` 事件及按 `(project, branch, headSha)` 去重的 supervisor 通知),强制人工合并仍由合并门禁执行。
+- **Codex `read-only` 沙箱限制**:Codex 的 9 个只读角色均进入原生 `read-only` 沙箱(禁止一切文件系统写入),且 `policy.ts` 对只读角色拒绝 `bun test` 与写操作升级;QA/Review 会话依赖 Loop 经 `_cycle/worktree/verify` 产出的确定性验证结果,不依赖在 Codex 沙箱内写临时文件或缓存。
+- **验收测试覆盖映射**:验收标准 4 的 Claude `PreToolUse` 守卫由 `harness/claude/test/loop-guard.test.ts` 覆盖,Codex `read-only` 模式由 `cloud/loop/test/sessions.test.ts` 覆盖(`harness/claude` 不跨越包边界导入 `cloud/loop`);验收标准 6 的配置校验与 daemon/local 上下文切换由 `cloud/loop/test/config-file.test.ts`、`cloud/loop/test/daemon-workspace.test.ts` 与 `cloud/loop/test/e2e-isolation.test.ts` 共同覆盖。

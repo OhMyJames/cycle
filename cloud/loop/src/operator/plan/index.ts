@@ -15,6 +15,7 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { WORKTREE_CONTEXT_MAX_BYTES, WORKTREE_CONTEXT_MAX_FILES } from "@cycle/protocol";
 import type { StepResult } from "../../engine/flow.ts";
 import { Blocked, type FlowHost, head, type Intake, type OwnRun, tail } from "../../engine/flow.ts";
 import { GIT_SAFE, gitCleanEnv } from "../../env.ts";
@@ -31,6 +32,7 @@ import {
   candidates,
   checkShape,
   checkTriage,
+  collectShapeTestPaths,
   integrationSuites,
   latestCommentAt,
   openingParagraph,
@@ -95,6 +97,8 @@ type Ctx = {
   /** What every session of the round is told and given, worked out once per step. */
   rules?: string;
   example?: { key: string; title: string; description: string };
+  /** Staged bodies directory on the daemon in `workspaceMode: "daemon"` (CYC-594). */
+  bodiesDir?: string;
 };
 
 /** A session changed the round's worktree: what it said is not trusted, and asking again would not help. */
@@ -107,6 +111,63 @@ const errorKind = (error: unknown): string =>
       ? "tracker"
       : error.name
     : "unknown";
+
+const trimUtf8Bytes = (text: string, maxBytes: number): string => {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffix = "\n…（正文过长已截断）\n";
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  if (budget === 0) return "";
+  let end = Math.min(text.length, budget);
+  let slice = text.slice(0, end);
+  while (end > 0 && Buffer.byteLength(slice, "utf8") > budget) {
+    end -= Math.max(1, Math.floor((Buffer.byteLength(slice, "utf8") - budget) / 2));
+    slice = text.slice(0, end);
+  }
+  if (end > 0 && end < text.length) {
+    const prev = text.charCodeAt(end - 1);
+    const next = text.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      slice = text.slice(0, end - 1);
+    }
+  }
+  return `${slice}${suffix}`;
+};
+
+const buildBoundedPlanBodies = (issues: readonly Issue[]): Record<string, string> => {
+  const capped = issues.slice(0, WORKTREE_CONTEXT_MAX_FILES);
+  const rawEntries = capped.map((issue) => ({
+    name: `${issue.key}.md`,
+    content: `# ${issue.key} ${issue.title}\n\n${issue.description}\n`,
+  }));
+  const rawTotal = rawEntries.reduce((sum, e) => sum + Buffer.byteLength(e.content, "utf8"), 0);
+  const files: Record<string, string> = {};
+  if (rawTotal <= WORKTREE_CONTEXT_MAX_BYTES) {
+    for (const entry of rawEntries) files[entry.name] = entry.content;
+    return files;
+  }
+  const perFileBudget = Math.max(
+    1,
+    Math.floor(WORKTREE_CONTEXT_MAX_BYTES / Math.max(1, rawEntries.length)),
+  );
+  let remaining = WORKTREE_CONTEXT_MAX_BYTES;
+  for (let i = 0; i < rawEntries.length; i++) {
+    const entry = rawEntries[i] as { name: string; content: string };
+    const leftCount = rawEntries.length - i;
+    const budget = Math.min(remaining, Math.max(perFileBudget, Math.floor(remaining / leftCount)));
+    const trimmed = trimUtf8Bytes(entry.content, budget);
+    const bytes = Buffer.byteLength(trimmed, "utf8");
+    if (bytes > remaining) break;
+    files[entry.name] = trimmed;
+    remaining -= bytes;
+  }
+  return files;
+};
+
+const isTooLargeError = (error: unknown): boolean => {
+  const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason;
+  return reason === "too_large";
+};
 
 const ENDED: ReadonlySet<PlanRound["phase"]> = new Set(["finished", "abandoned"]);
 const ITEM_DONE: ReadonlySet<ShapeItem["state"]> = new Set(["done", "abandoned"]);
@@ -251,6 +312,7 @@ export class PlanFlow {
           updatedAt: now,
           phase: "triage",
           worktree: null,
+          bodiesDir: null,
           triageSessionId: null,
           candidates: keys,
           triage: null,
@@ -285,10 +347,11 @@ export class PlanFlow {
         if (!ITEM_DONE.has(q.state)) await this.#clearPhaseQuietly(q.key, q.number);
       let worktree = round.worktree;
       try {
-        if (worktree !== null && (await this.#removeWorktree(worktree))) worktree = null;
+        if (worktree !== null && (await this.#removeWorktree(worktree, id))) worktree = null;
       } catch {
         // kept in the leftovers below, for cleanup
       }
+      if (worktree === null) await this.#d.workspace.cleanContext?.(key).catch(() => {});
       await store.savePlan({
         ...round,
         phase: "abandoned",
@@ -325,7 +388,10 @@ export class PlanFlow {
     if (index.leftovers.length === 0) return;
     const left = [];
     for (const entry of index.leftovers) {
-      if (active.has(planKey(entry.id)) || !(await this.#removeWorktree(entry.worktree))) {
+      if (
+        active.has(planKey(entry.id)) ||
+        !(await this.#removeWorktree(entry.worktree, entry.id))
+      ) {
         left.push(entry);
         continue;
       }
@@ -341,9 +407,11 @@ export class PlanFlow {
 
   async #run(id: string): Promise<StepResult> {
     const { store } = this.#d;
+    const loaded = this.#host.need(await store.loadPlan(id));
     const ctx: Ctx = {
-      round: this.#host.need(await store.loadPlan(id)),
+      round: loaded,
       key: planKey(id),
+      ...(loaded.bodiesDir !== null ? { bodiesDir: loaded.bodiesDir } : {}),
       save: async (patch) => {
         ctx.round = await store.savePlan({ ...ctx.round, ...patch });
       },
@@ -361,6 +429,14 @@ export class PlanFlow {
       return { status: "plan_stopped", key: ctx.key, reason: ctx.round.stoppedReason };
     }
     if (ctx.round.phase === "shaping") {
+      try {
+        await this.#ensureBodiesDir(ctx);
+      } catch (error) {
+        if (!(error instanceof Blocked)) throw error;
+        await ctx.save({ stoppedReason: error.message });
+        await this.#end(ctx);
+        return { status: "plan_stopped", key: ctx.key, reason: error.message };
+      }
       for (let i = 0; i < ctx.round.queue.length; i++) await this.#shapeItem(ctx, i);
     }
     await this.#end(ctx);
@@ -385,8 +461,44 @@ export class PlanFlow {
   }
 
   /** The read roots of the round's sessions: research's, and the round's bodies. */
-  #readRoots(id: string): string[] {
-    return [...(this.#d.config.research?.readRoots ?? []), this.#d.store.planBodiesDir(id)];
+  #readRoots(ctx: Ctx): string[] {
+    const base = this.#d.config.research?.readRoots ?? [];
+    if (this.#d.workspace.stageContext !== undefined) {
+      const staged = ctx.bodiesDir ?? ctx.round.bodiesDir ?? undefined;
+      return staged !== undefined ? [...base, staged] : [...base];
+    }
+    return [...base, this.#d.store.planBodiesDir(ctx.round.id)];
+  }
+
+  /** Stages bounded candidate bodies on the daemon, converting `too_large` into a clean round stop. */
+  async #stageBodies(ctx: Ctx, issues: readonly Issue[]): Promise<string> {
+    const stageContext = this.#host.need(this.#d.workspace.stageContext);
+    const files = buildBoundedPlanBodies(issues);
+    try {
+      const bodiesDir = await stageContext(ctx.key, files);
+      ctx.bodiesDir = bodiesDir;
+      await ctx.save({ bodiesDir });
+      return bodiesDir;
+    } catch (error) {
+      if (isTooLargeError(error)) {
+        throw new Blocked("候选工单正文超出 daemon 上下文限制，无法继续本轮规划");
+      }
+      throw error;
+    }
+  }
+
+  /** Re-stages candidate bodies on the daemon when resuming `shaping` without a saved `bodiesDir`. */
+  async #ensureBodiesDir(ctx: Ctx): Promise<void> {
+    if (
+      this.#d.workspace.stageContext === undefined ||
+      ctx.bodiesDir !== undefined ||
+      ctx.round.candidates.length === 0
+    ) {
+      return;
+    }
+    const read = await Promise.all(ctx.round.candidates.map((k) => this.#read(numberOf(k))));
+    const issues = read.filter((i): i is Issue => i !== undefined);
+    await this.#stageBodies(ctx, issues);
   }
 
   async #git(args: string[], cwd: string) {
@@ -415,8 +527,17 @@ export class PlanFlow {
   }
 
   /** Forced: the worktree is the round's own, detached and read-only, and holds nothing of a person's. */
-  async #removeWorktree(path: string): Promise<boolean> {
+  async #removeWorktree(path: string, id?: string): Promise<boolean> {
     const { config } = this.#d;
+    if (config.workspaceMode === "daemon") {
+      const removal = await this.#d.workspace.remove(
+        { cwd: config.repoRoot, timeoutMs: config.commandTimeoutMs },
+        path,
+        [],
+        { force: true, ...(id !== undefined ? { contextScope: planKey(id) } : {}) },
+      );
+      return removal === "removed";
+    }
     if (!existsSync(path)) return true;
     const removed = await withRepoLock(config.repoRoot, () =>
       this.#git(["worktree", "remove", "--force", path], config.repoRoot),
@@ -429,7 +550,10 @@ export class PlanFlow {
     if (ctx.rules !== undefined) return;
     let skill: string;
     try {
-      skill = await readFile(join(worktree, WORKFLOW_SKILL), "utf8");
+      skill =
+        this.#d.workspace.readText !== undefined
+          ? await this.#d.workspace.readText(worktree, WORKFLOW_SKILL)
+          : await readFile(join(worktree, WORKFLOW_SKILL), "utf8");
       ctx.rules = workflowRules(skill);
     } catch (error) {
       throw new Blocked(
@@ -484,7 +608,34 @@ export class PlanFlow {
       await ctx.save({ candidates: found.map((i) => i.key) });
     }
 
-    if (ctx.round.worktree === null) await ctx.save({ worktree: await this.#makeWorktree(ctx) });
+    if (ctx.round.worktree === null) {
+      if (config.workspaceMode === "daemon") {
+        const fetched = await this.#host.netExec(ctx.key, "git fetch", () =>
+          this.#d.workspace.fetchMain({
+            cwd: config.repoRoot,
+            timeoutMs: config.commandTimeoutMs,
+          }),
+        );
+        if (fetched.code !== 0) throw new Blocked(`git fetch 失败：${tail(fetched.output)}`);
+        const created = await this.#d.sessions.create({
+          role: "triage",
+          run: ctx.key,
+          ...sessionAgent(config, "triage"),
+          title: `[${ctx.key}] Triage`,
+          cwd: config.repoRoot,
+          worktree: { base: config.baseRef, name: ctx.key, detach: true },
+        });
+        if (ctx.round.triageSessionId !== null && ctx.round.triageSessionId !== created.sessionId) {
+          await this.#d.sessions.delete?.(ctx.round.triageSessionId).catch(() => {});
+        }
+        await ctx.save({
+          worktree: created.cwd,
+          triageSessionId: created.sessionId,
+        });
+      } else {
+        await ctx.save({ worktree: await this.#makeWorktree(ctx) });
+      }
+    }
     const worktree = this.#host.need(ctx.round.worktree ?? undefined);
     await this.#prepare(ctx, worktree);
 
@@ -494,17 +645,23 @@ export class PlanFlow {
       const issues = read.filter((i): i is Issue => i !== undefined);
       if (issues.length !== ctx.round.candidates.length)
         await ctx.save({ candidates: issues.map((i) => i.key) });
-      for (const issue of issues)
-        await store.writePlanBody(
-          ctx.round.id,
-          issue.key,
-          `# ${issue.key} ${issue.title}\n\n${issue.description}\n`,
-        );
+      let bodiesDir: string;
+      if (this.#d.workspace.stageContext !== undefined) {
+        bodiesDir = await this.#stageBodies(ctx, issues);
+      } else {
+        for (const issue of issues)
+          await store.writePlanBody(
+            ctx.round.id,
+            issue.key,
+            `# ${issue.key} ${issue.title}\n\n${issue.description}\n`,
+          );
+        bodiesDir = store.planBodiesDir(ctx.round.id);
+      }
       const brief = triageBrief(this.#d.config.roles.triage.instructions, {
         candidates: await this.#summaries(issues, backlog),
         board: await this.#board(issues, backlog),
-        bodiesDir: store.planBodiesDir(ctx.round.id),
-        readRoots: this.#readRoots(ctx.round.id),
+        bodiesDir,
+        readRoots: this.#readRoots(ctx),
         maxCriteria: config.maxCriteria,
       });
       for (;;) {
@@ -800,7 +957,7 @@ export class PlanFlow {
       role,
       worktree,
       timeoutMs: this.#d.config.turnTimeoutMs,
-      readRoots: this.#readRoots(ctx.round.id),
+      readRoots: this.#readRoots(ctx),
     };
     const before = await this.#host.snapshot(worktree);
     let sessionId = s.sessionId;
@@ -841,7 +998,11 @@ export class PlanFlow {
       // The round's own worktree, by name: the daemon finds it there (it makes none, and no branch) and files the
       // session under the project, as it does a dev session. A `cwd` inside it would make it a workspace of its own.
       cwd: config.repoRoot,
-      worktree: { base: config.baseRef, name: basename(worktree) },
+      worktree: {
+        base: config.baseRef,
+        name: basename(worktree),
+        ...(config.workspaceMode === "daemon" ? { detach: true } : {}),
+      },
     });
     return created.sessionId;
   }
@@ -989,7 +1150,7 @@ export class PlanFlow {
       },
       rules: this.#host.need(ctx.rules),
       maxCriteria: config.maxCriteria,
-      readRoots: this.#readRoots(ctx.round.id),
+      readRoots: this.#readRoots(ctx),
       ...(ctx.example !== undefined ? { example: ctx.example } : {}),
     });
     const findings = item.findings;
@@ -1005,10 +1166,18 @@ export class PlanFlow {
       who: "加工",
     });
     const output = parseShape(result.text);
+    let exists: (path: string) => boolean;
+    if (this.#d.workspace.checkPaths !== undefined) {
+      const paths = collectShapeTestPaths(output);
+      const checked = paths.length > 0 ? await this.#d.workspace.checkPaths(worktree, paths) : {};
+      exists = (path) => path === "." || checked[path] === true;
+    } else {
+      exists = (path) => existsSync(join(worktree, path));
+    }
     const rules: ShapeRules = {
       ...config,
       maxSplit: planning.maxSplit,
-      exists: (path) => existsSync(join(worktree, path)),
+      exists,
       suites: integrationSuites(),
     };
     const found = checkShape(output, issue, rules);
@@ -1044,7 +1213,7 @@ export class PlanFlow {
       comments: await tracker.listComments(issue),
       output: unshaped(this.#host.need(item.output ?? undefined)),
       rules: this.#host.need(ctx.rules),
-      readRoots: this.#readRoots(ctx.round.id),
+      readRoots: this.#readRoots(ctx),
     });
     const attempts = Math.max(1, config.maxQaRetries + 1);
     let verdict: Verdict | undefined;
@@ -1344,7 +1513,8 @@ export class PlanFlow {
     }
     const snapshot = await this.#snapshot(await tracker.listBacklogRows());
     let worktree = ctx.round.worktree;
-    if (worktree !== null && (await this.#removeWorktree(worktree))) worktree = null;
+    if (worktree !== null && (await this.#removeWorktree(worktree, ctx.round.id))) worktree = null;
+    if (worktree === null) await this.#d.workspace.cleanContext?.(ctx.key).catch(() => {});
     const count = (state: ShapeItem["state"]) =>
       ctx.round.queue.filter((q) => q.state === state).length;
     await store.event(ctx.key, "plan_finished", {

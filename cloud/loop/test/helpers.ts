@@ -279,11 +279,12 @@ export class FakeSessions implements Sessions {
   places: {
     role: SessionRole;
     cwd: string;
-    worktree: { base: string; name: string } | undefined;
+    worktree: { base: string; name: string; detach?: boolean } | undefined;
   }[] = [];
   turns: string[] = [];
   prompts: { sessionId: string; role: SessionRole; prompt: string; readRoots?: string[] }[] = [];
   deleted = 0;
+  deletedIds: string[] = [];
   readonly script: {
     dev: (TurnResult | Error)[];
     qa: (TurnResult | Error)[];
@@ -325,7 +326,7 @@ export class FakeSessions implements Sessions {
     cwd: string;
     model?: string;
     effort?: string;
-    worktree?: { base: string; name: string };
+    worktree?: { base: string; name: string; detach?: boolean };
     plugins?: string[];
   }) {
     this.inputs.push({ role: input.role, model: input.model, effort: input.effort });
@@ -343,8 +344,11 @@ export class FakeSessions implements Sessions {
     this.titles.push({ id, role: input.role, title: input.title });
     return {
       sessionId: id,
-      cwd: input.role === "dev" || input.role === "research" ? this.worktree : input.cwd,
-      branch: "worktree-auto/cyc-1",
+      cwd:
+        input.role === "dev" || input.role === "research" || input.worktree?.detach === true
+          ? this.worktree
+          : input.cwd,
+      branch: input.worktree?.detach === true ? null : "worktree-auto/cyc-1",
     };
   }
   async turn(sessionId: string, prompt: string, ctx: { role: SessionRole; readRoots?: string[] }) {
@@ -359,6 +363,10 @@ export class FakeSessions implements Sessions {
     if (next === undefined) throw new Error(`no scripted ${ctx.role} turn`);
     if (next instanceof Error) throw next;
     return next;
+  }
+  async delete(sessionId: string) {
+    this.deleted += 1;
+    this.deletedIds.push(sessionId);
   }
 }
 

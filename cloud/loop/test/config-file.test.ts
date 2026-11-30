@@ -612,3 +612,296 @@ test("loadMaxConcurrent reads the file", async () => {
   await writeFile(path, JSON.stringify({ projects: [full], maxConcurrent: 4 }), { mode: 0o600 });
   expect(await loadMaxConcurrent(path)).toBe(4);
 });
+
+test("workspaceMode defaults to local, accepts daemon with repo.url, and rejects bad values or missing repo.url", () => {
+  expect(parseConfigFile(JSON.stringify(full)).workspaceMode).toBe("local");
+  expect(parseConfigFile(JSON.stringify({ ...full, workspaceMode: "local" })).workspaceMode).toBe(
+    "local",
+  );
+  const daemonCfg = parseConfigFile(
+    JSON.stringify({
+      ...full,
+      workspaceMode: "daemon",
+      repo: { url: "https://github.com/org/repo.git" },
+    }),
+  );
+  expect(daemonCfg.workspaceMode).toBe("daemon");
+  for (const bad of ["remote", "", 123, true]) {
+    expect(() => parseConfigFile(JSON.stringify({ ...full, workspaceMode: bad }))).toThrow(
+      "workspaceMode",
+    );
+  }
+  expect(() => parseConfigFile(JSON.stringify({ ...full, workspaceMode: "daemon" }))).toThrow(
+    /repo\.url/,
+  );
+});
+
+test("workspaceMode daemon stages operator export via context hook while local writes to stateDir", async () => {
+  const { existsSync } = await import("node:fs");
+  const { LoopApiHandler } = await import("../src/api.ts");
+  const { openLoopStore } = await import("../src/db/store.ts");
+  const { Operator } = await import("../src/operator/index.ts");
+  const { RunRecordSchema } = await import("../src/store.ts");
+  const { done, FakeSessions } = await import("./helpers.ts");
+
+  const makeApiProject = (stateDir: string, clock: Date) => {
+    const store = openLoopStore(stateDir, () => clock, false);
+    const project = {
+      projectKey: "CYC",
+      tracker: {
+        getProject: async () => ({
+          data: { columns: [{ id: 23, name: "Doing", stateType: "started", position: 0 }] },
+        }),
+        listRows: async () => [],
+        get: async () => {
+          throw new Error("unused");
+        },
+        listComments: async () => [],
+        moveToColumn: async () => {},
+        setLabelIds: async () => {},
+        comment: async () => {},
+      },
+      store,
+      labels: { auto: "auto", pending: "p", skip: "s" },
+      workers: 1,
+    };
+    return { store, project };
+  };
+
+  const clock = new Date("2026-11-30T11:00:00.000Z");
+  // Daemon mode stages export via workspace.stageContext and does not touch local stateDir/operator-export.
+  const daemonState = await mkdtemp(join(tmpdir(), "al-cfg-daemon-op-"));
+  const { store: dStore, project: dProject } = makeApiProject(daemonState, clock);
+  await dStore.save(
+    RunRecordSchema.parse({
+      key: "CYC-1",
+      kind: "dev",
+      issueId: 1,
+      issueNumber: 1,
+      title: "Stuck",
+      phase: "dev",
+      round: 1,
+      worktree: "/nonexistent/wt",
+      localBranch: null,
+      remoteBranch: "auto/cyc-1",
+      devSessionId: null,
+      qaSessionId: null,
+      replacedSessions: [],
+      blockedReason: null,
+      resumeFrom: null,
+      findings: null,
+      startedAt: clock.toISOString(),
+      updatedAt: clock.toISOString(),
+      dev: {},
+    }),
+  );
+  (dStore as import("../src/db/store.ts").SqliteStore).notice(
+    "CYC-1",
+    "stuck",
+    "stuck",
+    "stuck:CYC-1:1",
+  );
+  const staged: string[] = [];
+  const dSessions = new FakeSessions({
+    dev: [],
+    qa: [],
+    operator: [done("<diagnosis>ok</diagnosis>")],
+  });
+  const dOp = new Operator({
+    config: config({
+      repoRoot: "/nonexistent/repo",
+      stateDir: daemonState,
+      workspaceMode: "daemon",
+    }),
+    project: dProject,
+    handler: new LoopApiHandler({
+      version: "t",
+      startedAt: clock,
+      now: () => clock,
+      log: () => {},
+      projects: [dProject],
+    }),
+    sessions: dSessions,
+    workspace: {
+      stageContext: async (scope) => {
+        staged.push(scope);
+        return `/daemon/context/${scope}`;
+      },
+      cleanContext: async () => {},
+    },
+    now: () => clock,
+    log: () => {},
+  });
+  expect(await dOp.tick()).toBe(true);
+  expect(staged).toEqual(["operator-CYC"]);
+  expect(existsSync(join(daemonState, "operator-export"))).toBe(false);
+
+  // Local mode continues writing to local stateDir/operator-export.
+  const localState = await mkdtemp(join(tmpdir(), "al-cfg-local-op-"));
+  const { store: lStore, project: lProject } = makeApiProject(localState, clock);
+  await lStore.save(
+    RunRecordSchema.parse({
+      key: "CYC-2",
+      kind: "dev",
+      issueId: 2,
+      issueNumber: 2,
+      title: "Stuck local",
+      phase: "dev",
+      round: 1,
+      worktree: "/wt",
+      localBranch: null,
+      remoteBranch: "auto/cyc-2",
+      devSessionId: null,
+      qaSessionId: null,
+      replacedSessions: [],
+      blockedReason: null,
+      resumeFrom: null,
+      findings: null,
+      startedAt: clock.toISOString(),
+      updatedAt: clock.toISOString(),
+      dev: {},
+    }),
+  );
+  (lStore as import("../src/db/store.ts").SqliteStore).notice(
+    "CYC-2",
+    "stuck",
+    "stuck",
+    "stuck:CYC-2:1",
+  );
+  const lSessions = new FakeSessions({
+    dev: [],
+    qa: [],
+    operator: [done("<diagnosis>ok</diagnosis>")],
+  });
+  const lOp = new Operator({
+    config: config({ repoRoot: "/repo", stateDir: localState, workspaceMode: "local" }),
+    project: lProject,
+    handler: new LoopApiHandler({
+      version: "t",
+      startedAt: clock,
+      now: () => clock,
+      log: () => {},
+      projects: [lProject],
+    }),
+    sessions: lSessions,
+    now: () => clock,
+    log: () => {},
+  });
+  expect(await lOp.tick()).toBe(true);
+  expect(existsSync(join(localState, "operator-export", "runs.json"))).toBe(true);
+});
+
+test("workspaceMode daemon stages PlanFlow candidate bodies via context RPC without writing local stateDir/plans", async () => {
+  const { existsSync } = await import("node:fs");
+  const { openLoopStore } = await import("../src/db/store.ts");
+  const { Pipeline } = await import("../src/pipeline.ts");
+  const { done, FakeSessions, FakeTracker, issue, PASS, readyDescription } = await import(
+    "./helpers.ts"
+  );
+
+  const stateDir = await mkdtemp(join(tmpdir(), "al-cfg-daemon-plan-"));
+  const clock = new Date("2026-11-30T11:30:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false);
+  const tracker = new FakeTracker([
+    issue({
+      id: 701,
+      number: 701,
+      key: "CYC-701",
+      title: "Rough backlog idea",
+      description: "Make something clear",
+      columnId: 21,
+      labelIds: [],
+      typeId: 20,
+    }),
+  ]);
+  const staged: string[] = [];
+  const daemonWt = "/nonexistent/daemon-repo/.agents/worktree/plan-2026-11-30T11-30-00-000Z";
+  const sessions = new FakeSessions(
+    {
+      dev: [],
+      qa: [],
+      triage: [
+        done(
+          '<triage>\n{"key":"CYC-701","category":"能做","priority":"medium","reason":"ready"}\n</triage>\n<order>CYC-701</order>',
+        ),
+      ],
+      shape: [
+        done(
+          `<title>Clear shaped title</title>\n<description>Opening sentence explaining what and why.\n\n${readyDescription.replace("cloud/loop/test/a.test.ts", "./cloud/loop/test/a.test.ts")}</description>\n<notes>Shaped clearly.</notes>`,
+        ),
+      ],
+      shape_qa: [done(PASS)],
+    },
+    daemonWt,
+  );
+  const pipeline = new Pipeline({
+    config: config({
+      repoRoot: "/nonexistent/daemon-repo",
+      stateDir,
+      workspaceMode: "daemon",
+      planning: {
+        labels: { pending: 40, awaitingAnswer: 41, skip: 42, fullProcess: null },
+        backlogColumn: 21,
+        epicTypeId: 17,
+        templates: { feature: "## 验收标准\n", bug: "## 现象\n" },
+        maxPending: 5,
+        intervalMinutes: 30,
+        maxSplit: 4,
+      },
+    }),
+    tracker,
+    sessions,
+    exec: async () => {
+      throw new Error("unexpected local exec in daemon mode");
+    },
+    workspace: {
+      fetchMain: async () => ({ code: 0, output: "", timedOut: false }),
+      push: async () => ({ code: 0, output: "", timedOut: false }),
+      fetchPrBranch: async () => ({ code: 0, output: "", timedOut: false }),
+      head: async () => ({ ok: true, sha: "a".repeat(40) }),
+      diff: async () => "",
+      changedFiles: async () => [],
+      log: async () => "",
+      commitSubjects: async () => "",
+      snapshot: async () => "clean",
+      status: async () => ({ ok: true, porcelain: "" }),
+      checkpoint: async () => {},
+      mergeInProgress: async () => false,
+      mergeMain: async () => ({ ok: true }),
+      abortMerge: async () => ({ ok: true }),
+      resetHard: async () => ({ ok: true }),
+      isAncestor: async () => true,
+      unmergedFiles: async () => [],
+      theirCommits: async () => [],
+      conflictMarkers: async () => ({ kind: "clean" }),
+      stage: async () => {},
+      commitMerge: async () => ({ ok: true }),
+      conflictProbe: async () => [],
+      install: async () => ({ ok: true }),
+      nodeModulesDirs: async () => ({ ok: true, dirs: [] }),
+      releaseNodeModules: async () => ({ ok: true }),
+      freeKb: async () => 1000,
+      remove: async () => "removed",
+      configClean: async () => ({ ok: true }),
+      stageContext: async (scope) => {
+        staged.push(scope);
+        return `/daemon/context/${scope}`;
+      },
+      cleanContext: async () => {},
+      readText: async () => "## 标题\n规则\n\n## 正文\n规则\n\n## 拆分一张工单\n规则\n",
+      checkPaths: async (_cwd, paths) => Object.fromEntries(paths.map((p) => [p, true])),
+    },
+    store,
+    clock: { now: () => clock },
+    log: () => {},
+    env: {},
+    planInIntake: true,
+  });
+
+  const step = await pipeline.step();
+  expect(step.status).toBe("planned");
+  expect(staged).toEqual(["plan-2026-11-30T11-30-00-000Z"]);
+  expect(
+    existsSync(join(stateDir, "plans", "2026-11-30T11-30-00-000Z", "bodies", "CYC-701.md")),
+  ).toBe(false);
+});

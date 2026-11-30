@@ -44,6 +44,7 @@ export const runCommand: Exec = async (argv, { cwd, env, timeoutMs }) => {
       read(proc.stderr, (t) => (err = t)),
     ]);
     await proc.exited;
+    clearTimeout(timer);
     // A grandchild that outlives the command may hold the pipes open: wait a moment for the tail, then go on.
     await Promise.race([reading, Bun.sleep(2000)]);
     return { code: proc.exitCode ?? 1, output: `${out}${err}`, timedOut };

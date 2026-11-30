@@ -138,6 +138,7 @@ import {
 import { checkToolResult } from "./tool-result.ts";
 import { FolderTrust, realFolder, within } from "./trust-file.ts";
 import { type Activity, isUserMessage, opensOrEndsTurn, turnLeftOpen } from "./turns.ts";
+import { WorktreeExecTracker } from "./worktree-exec.ts";
 import { worktreeHost } from "./worktree-host.ts";
 
 /**
@@ -250,6 +251,7 @@ export class Daemon {
   readonly #connectors: ConnectorService;
   readonly #plugins: PluginService;
   readonly #terminals: Terminals;
+  readonly #worktreeExec: WorktreeExecTracker;
   readonly #agentIdleMs: number | undefined;
   readonly #attachedAgentIdleMs: number | undefined;
   readonly #standbyMs: number;
@@ -362,6 +364,10 @@ export class Daemon {
       onChanged: (sessionId, terminals) =>
         this.#clients.broadcast(TERMINAL_NOTIFICATIONS.changed, { sessionId, terminals }),
     });
+    this.#worktreeExec = new WorktreeExecTracker({
+      now: this.#now,
+      ...(this.#onSettled !== undefined ? { onSettled: this.#onSettled } : {}),
+    });
     const providers = new Map<string, PluginProvider>();
     for (const agent of options.agents) {
       if (agent.plugins !== undefined) providers.set(agent.id, agent.plugins);
@@ -473,6 +479,7 @@ export class Daemon {
         queued: session.queue.length,
       });
     }
+    active.push(...this.#worktreeExec.activities());
     return active;
   }
 
@@ -541,6 +548,7 @@ export class Daemon {
       if (session.starting !== undefined) return undefined;
       since = Math.max(since, session.lastActive);
     }
+    if (this.#worktreeExec.lastActive > 0) since = Math.max(since, this.#worktreeExec.lastActive);
     return since;
   }
 
@@ -553,6 +561,8 @@ export class Daemon {
     if (this.#closing || this.#loading.size > 0) return false;
     if (this.activity().length > 0) return false;
     const now = this.#now();
+    if (this.#worktreeExec.lastActive > 0 && now - this.#worktreeExec.lastActive < quietMs)
+      return false;
     for (const session of this.#sessions.values()) {
       if (session.closed) continue;
       if (session.starting !== undefined) return false;
@@ -649,6 +659,7 @@ export class Daemon {
         },
       });
     }
+    background += this.#worktreeExec.size;
     return { sessions, background };
   }
 
@@ -674,6 +685,7 @@ export class Daemon {
     // Terminals do not outlive the daemon (docs/protocol.md §8 "终端"). Their shells are hung up now and given their
     // grace while the sessions stop, not before.
     const terminals = this.#terminals.closeAll();
+    const worktreeExec = this.#worktreeExec.closeAll();
     for (const agentId of [...this.#standby.keys()]) this.#dropStandby(agentId);
     const authCleanup = this.#auth.close();
     for (const session of this.#sessions.values()) {
@@ -693,12 +705,14 @@ export class Daemon {
     await this.#index.flush();
     await this.#optionsCache.flush();
     await terminals;
+    await worktreeExec;
     await authCleanup;
   }
 
   #dropped(conn: ClientConn): void {
     this.#clients.delete(conn);
     this.#terminals.detachAll(conn.id);
+    this.#worktreeExec.abortConnection(conn.id);
     this.#auth.onConnectionClosed(conn.id);
     this.#lastClientAt = this.#now();
     for (const session of this.#sessions.values()) {
@@ -1034,7 +1048,12 @@ export class Daemon {
     // since it is that much of the way there. Only a new session without environment variables: one resumed, or one whose
     // commands need per-session launch variables (e.g. agy's ZDOTDIR/BASH_ENV, CYC-314), launches with its own context.
     const sessionEnv = commandVariables(session.entry);
-    const canTakeStandby = mode === "new" && Object.keys(sessionEnv).length === 0;
+    const loopRole =
+      session.entry.origin?.kind === "loop" ? (session.entry.origin.role ?? "unknown") : undefined;
+    const canTakeStandby =
+      mode === "new" &&
+      Object.keys(sessionEnv).length === 0 &&
+      !(loopRole !== undefined && definition.usesLoopRole === true);
     if (canTakeStandby) await this.#standbyStarting.get(session.entry.agent);
     const ahead = canTakeStandby ? this.#takeStandby(session.entry.agent) : undefined;
     if (ahead !== undefined) this.#log.info("agent_standby_taken", { agent: session.entry.agent });
@@ -1044,7 +1063,7 @@ export class Daemon {
         definition,
         handlers,
         // Its environment's variables, for the commands it runs (docs/protocol.md §6 "环境").
-        { sessionId: session.id, sessionEnv },
+        { sessionId: session.id, sessionEnv, ...(loopRole !== undefined ? { loopRole } : {}) },
       ));
     ahead?.adopt(handlers);
     connected = link;
@@ -2464,6 +2483,7 @@ export class Daemon {
       connectors: this.#connectors,
       plugins: this.#plugins,
       terminals: this.#terminals,
+      worktreeExec: this.#worktreeExec,
       clients: this.#clients,
       planUsage: this.#planUsage,
       updateState: () =>

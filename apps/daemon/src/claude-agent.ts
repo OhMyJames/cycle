@@ -185,6 +185,7 @@ export const claudeHarness: Harness = {
       promptCapabilities: CLAUDE_PROMPT_CAPABILITIES,
       steer: true,
       sessionPlugins: true,
+      usesLoopRole: true,
       // In the executable, the Claude binary shipped beside it must be there: say so now, not on the first prompt.
       available: () => claudeExecutable() === undefined || existsSync(claudeExecutable() as string),
       // Each session has a process of its own once it is made (decision 0014): 0 when warmStart is off (never unlimited).
@@ -207,7 +208,7 @@ export const claudeHarness: Harness = {
         locateBinary: locateClaudeBinary,
       }),
       ...(log !== undefined ? { log } : {}),
-      env: ({ sessionId, sessionEnv }) => {
+      env: ({ sessionId, sessionEnv, loopRole }) => {
         const runtime = claudeEffectiveRuntime(config.claude, agentSettings).values;
         const sessionEnvFile = writeSessionEnvFile(envFiles, sessionId, sessionEnv);
         return {
@@ -218,6 +219,7 @@ export const claudeHarness: Harness = {
             // The secrets are kept from Claude's file tools always, and from its commands when there is one to keep.
             denyRead: protectedFiles(dataDir),
             sandboxDenied: hasSecrets(dataDir),
+            ...(loopRole !== undefined ? { loopRole } : {}),
             warmStart: runtime.warmStart,
             progressSummaries: runtime.progressSummaries,
             ...(claudeExecutable() !== undefined ? { claudeExecutable: claudeExecutable() } : {}),

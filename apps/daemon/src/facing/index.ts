@@ -20,6 +20,7 @@ import { registerTeam } from "./team.ts";
 import { registerTerminals } from "./terminals.ts";
 import { registerTrust } from "./trust.ts";
 import { registerVault } from "./vault.ts";
+import { registerWorktreeExec } from "./worktree-exec.ts";
 
 /** The app for one connection. `holder` gets the connection's client once it is connected. */
 export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => {
@@ -45,5 +46,6 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
   registerProviders(app, core);
   registerTeam(app, core);
   registerVault(app, core);
+  registerWorktreeExec(app, core, me);
   return app;
 };

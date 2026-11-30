@@ -69,6 +69,7 @@ export const registerConnection = (app: AgentApp, core: Core, me: Me): void => {
           terminal: true,
           environments: true,
           worktrees: true,
+          worktreeExec: true,
           ...(core.plugins.hasSessionPlugins() ? { sessionPlugins: true } : {}),
           vault: true,
           search: true,

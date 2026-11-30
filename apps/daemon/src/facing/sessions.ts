@@ -370,7 +370,20 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
       // Made stale while inside session/new (a sign-in/out or runtime change it was not yet listed for): it holds a
       // process made with the old state, and nothing has been asked of it yet, so it goes now.
       core.restartIfStale(session);
-      return { sessionId: id, configOptions: options };
+      return {
+        sessionId: id,
+        configOptions: options,
+        ...(worktree !== undefined
+          ? {
+              _meta: {
+                [META.worktree]: {
+                  path: worktree.path,
+                  ...(worktree.branch !== undefined ? { branch: worktree.branch } : {}),
+                },
+              },
+            }
+          : {}),
+      };
     } catch (error) {
       session.closed = true;
       session.link?.kill();
