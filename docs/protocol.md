@@ -298,7 +298,7 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 **创建时带上**:`session/new` 的 `_meta["cycle/worktree"]`:`{ "base"?: string, "name"?: string }`。daemon 在 session 创建之前建好 worktree,把它的路径作为 `cwd` 交给 agent;session 的 `cwd` 就是这个路径。
 
 - `base`:起始分支,本地分支名,或远端默认分支 `origin/<name>`。不给时用远端默认分支(`refs/remotes/origin/HEAD`),没有就用 `HEAD`。**不 fetch**:用本地已有的引用。
-- 目录不是 git 仓库时以 `-32602`、`reason: "not_a_repository"` 拒绝。第一版不支持远程(SSH)工作位置:daemon 不知道自己是不是被远程连接的,所以由客户端不给远程位置发这个字段。
+- 目录不是 git 仓库时以 `-32602`、`reason: "not_a_repository"` 拒绝。worktree 总是在 daemon 自己所在的机器上建,所以本机和远程(SSH)工作位置没有区别:客户端对任何 `initialize` 里带 `worktrees` 能力的 daemon 都可以发这个字段。
 - 校验失败以 `-32602` 拒绝,`data.reason`:`not_a_repository`、`invalid_name`、`invalid_base`、`not_a_worktree`。session 创建失败时,这次请求新建的 worktree 一并删掉。
 - **setup**:这次新建了 worktree 且环境带 setup 时,在 worktree 根目录运行一次(超时 10 分钟)。**失败不阻止 session 创建**:worktree 保留,session 照常启动,输出的末尾 8 KiB 放进 `session/list` 行 `_meta["cycle/worktree"].setupFailed`,由客户端显示。
 
@@ -964,7 +964,7 @@ session 索引是另一个文件,记录 sessionId、agent id、agent 侧 session
 - `attentionSeq` 里"值得看"的记录是否还要包括用户取消的 turn(`stopReason: cancelled`)。现在按"都算",因为取消时用户通常在看,客户端会立刻标记已读。
 - `cycle/background` 要不要在 daemon 重启后重建:agent 进程已不在,v1 不重建。
 - connector(§14):loopback 回调的随机端口哪些授权服务器接受(没有在真实服务器上验证);agent 在云端 sandbox 时网关的地址;正在运行的 agent 要不要在 connector 变化后重启。
-- Worktree(§6):Claude 原生 `EnterWorktree` 之后 session 的 `cwd` 变化怎么观察(setup/cleanup 已经触发),以及 daemon 重启后怎么记得哪些是 Claude 建的;agy 恢复时换 `cwd` 的真实验证;远程(SSH)工作位置;起始分支是否允许先 fetch。
+- Worktree(§6):Claude 原生 `EnterWorktree` 之后 session 的 `cwd` 变化怎么观察(setup/cleanup 已经触发),以及 daemon 重启后怎么记得哪些是 Claude 建的;agy 恢复时换 `cwd` 的真实验证;起始分支是否允许先 fetch。
 - plugin(§15):项目级范围;运行中的 session 即时生效(Claude 有 `reloadPlugins`);来源自己声明要运行命令才能取到的 plugin;agent 给 plugin 服务器起的名字变了时怎么发现。
 
 ## 14. Connector

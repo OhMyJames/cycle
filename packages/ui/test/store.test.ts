@@ -1154,6 +1154,34 @@ test("a worktree is offered once the folder's branches are read, follows the age
   });
 });
 
+test("a remote location is offered a worktree like this computer, and the page sends it", async () => {
+  const script = fakeBridge({
+    connected: true,
+    capabilities: { queue: true, files: true, folders: true, worktrees: true },
+    locations: [
+      { id: "ssh-1", name: "Mini", kind: "remote", transport: { type: "ssh", host: "mini" } },
+    ],
+    branches: { branches: ["main", "topic"], current: "main", defaultBranch: "main" },
+    preferences: { worktreeAgents: ["fake"] },
+  });
+  const { store, named } = await opened(script);
+  store.openBlank({ locationId: "ssh-1", cwd: "/srv/app" });
+  await Bun.sleep(10);
+  expect(named("gitBranches")[0]?.slice(1, 3)).toEqual(["ssh-1", "/srv/app"]);
+  const blank = store.getState().blank;
+  if (blank === undefined) throw new Error("no blank conversation");
+  expect(blankWorktreeOf(store.getState(), blank, "fake")).toMatchObject({
+    on: true,
+    base: "main",
+  });
+  store.drafts.setText(BLANK_KEY, "hi");
+  await store.send();
+  expect(named("createSession")[0]?.[2]).toMatchObject({
+    cwd: "/srv/app",
+    worktree: { base: "main" },
+  });
+});
+
 test("no worktree is offered for a folder outside a repository, nor where the daemon cannot, and none is sent", async () => {
   const outside = fakeBridge({
     connected: true,

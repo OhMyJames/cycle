@@ -1944,7 +1944,7 @@ export const enUS = {
   "session.deleteDiscard": "Discard and delete",
   "settings.worktree": "Worktrees",
   "settings.worktree.description":
-    "New sessions of these agents start in a worktree of their own, from a branch you choose, unless you turn it off on the new session. Only on this computer, in a git repository.",
+    "New sessions of these agents start in a worktree of their own, from a branch you choose, unless you turn it off on the new session. Only in a git repository.",
   "session.environment.actions": "Environment actions",
   "session.environment.more": "More actions",
   "session.environment.run": "Run {name} in a new terminal",
