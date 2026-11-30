@@ -5,6 +5,7 @@ import { promptBlocks } from "../draft.ts";
 import { environmentProblem } from "../environments.ts";
 import { messageOf, type StoreKit } from "./core.ts";
 import { blankEnvironmentOf, environmentDefaultOf } from "./environments.ts";
+import type { PromoteOptions } from "./sessions.ts";
 import { BLANK_KEY, type BlankConversation, viewKey } from "./state.ts";
 import { blankWorktreeOf } from "./worktrees.ts";
 
@@ -17,8 +18,12 @@ const PREWARM_REPEAT_MS = 60_000;
 
 export class BlankSlice {
   readonly #kit: StoreKit;
-  /** Opens the session its first message made. */
-  readonly #select: (locationId: string, sessionId: string) => Promise<void>;
+  /** Preloads and atomically switches to the session its first message made. */
+  readonly #promote: (
+    locationId: string,
+    sessionId: string,
+    options: PromoteOptions,
+  ) => Promise<boolean>;
   /** The blank conversation's folder is being looked up for trust: a second send waits for the first. */
   #checkingTrust = false;
   /** When the blank conversation now open was opened: how long it took to send its first message is reported. */
@@ -37,11 +42,11 @@ export class BlankSlice {
 
   constructor(
     kit: StoreKit,
-    select: (locationId: string, sessionId: string) => Promise<void>,
+    promote: (locationId: string, sessionId: string, options: PromoteOptions) => Promise<boolean>,
     setDefault: (locationId: string, cwd: string, environmentId: string | null) => Promise<void>,
   ) {
     this.#kit = kit;
-    this.#select = select;
+    this.#promote = promote;
     this.#setDefault = setDefault;
   }
 
@@ -442,14 +447,18 @@ export class BlankSlice {
       await bridge.prompt(locationId, sessionId, content);
       return true;
     });
-    const stayed = state().blank === starting;
-    // What could not go comes back where the person can find it: the session's box if they are still here (it opens),
-    // else the blank conversation's, since a session nothing was said in is not in the list.
-    if (sent !== true)
-      drafts.restore(stayed ? viewKey(locationId, sessionId) : BLANK_KEY, [content]);
-    // The person may have gone elsewhere meanwhile: nothing is taken from them.
-    if (!stayed) return;
-    set({ blank: undefined });
-    await this.#select(locationId, sessionId);
+    // The person may have gone elsewhere meanwhile: nothing is taken from them, and an unsent message returns to blank
+    // since a session nothing was said in is not in the list.
+    if (state().blank !== starting) {
+      if (sent !== true) drafts.restore(BLANK_KEY, [content]);
+      return;
+    }
+    const opened = await this.#promote(locationId, sessionId, {
+      stillActive: () => state().blank === starting,
+      ...(sent === true
+        ? { seed: content }
+        : { beforeCommit: () => drafts.restore(viewKey(locationId, sessionId), [content]) }),
+    });
+    if (!opened && sent !== true) drafts.restore(BLANK_KEY, [content]);
   }
 }

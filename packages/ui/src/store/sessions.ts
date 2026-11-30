@@ -15,12 +15,53 @@ import type {
   WorkspaceStatus,
 } from "../api.ts";
 import { againBlocks, promptBlocks, returnedId } from "../draft.ts";
-import { applyUpdate, emptyConversation, type Resend, type Returned } from "../model/index.ts";
+import {
+  applyUpdate,
+  type Conversation,
+  emptyConversation,
+  type Resend,
+  type Returned,
+} from "../model/index.ts";
 import { messageOf, type StoreKit } from "./core.ts";
 import { type SessionView, viewKey } from "./state.ts";
 
 /** An event of one session's view: each comes with the version of main's state it brings that view to. */
 type SessionEvent = AppEvent & { type: "update" | "permission" | "permission-closed" };
+type UpdatePayload = Extract<SessionEvent, { type: "update" }>["update"];
+
+/** Message id used for the optimistic first message carried over from a blank conversation until the daemon echoes it. */
+const STARTING_MESSAGE_ID = "starting";
+
+const seedConversation = (conversation: Conversation, blocks: PromptBlock[]): Conversation =>
+  applyUpdate(conversation, {
+    sessionUpdate: "user_message",
+    messageId: STARTING_MESSAGE_ID,
+    content: blocks,
+  } as never);
+
+/** Replaces the seeded blank-conversation message in place with the daemon's real first user message. */
+const replaceSeeded = (
+  conversation: Conversation,
+  update: UpdatePayload,
+  at?: number,
+): Conversation => {
+  const atIndex = conversation.items.findIndex(
+    (item) => item.kind === "user" && item.id === STARTING_MESSAGE_ID,
+  );
+  if (atIndex === -1) return applyUpdate(conversation, update, { at });
+  const without: Conversation = {
+    ...conversation,
+    items: [...conversation.items.slice(0, atIndex), ...conversation.items.slice(atIndex + 1)],
+  };
+  const applied = applyUpdate(without, update, { at });
+  if (atIndex >= applied.items.length - 1) return applied;
+  const added = applied.items.at(-1);
+  if (added === undefined) return applied;
+  return {
+    ...applied,
+    items: [...applied.items.slice(0, atIndex), added, ...applied.items.slice(atIndex, -1)],
+  };
+};
 
 const applyToView = (view: SessionView, event: SessionEvent): SessionView => {
   if (event.type === "update") {
@@ -49,10 +90,21 @@ const applyToView = (view: SessionView, event: SessionEvent): SessionView => {
 
 export type SessionTarget = { locationId: string; sessionId: string };
 
+export type PromoteOptions = {
+  /** Still waiting for this session to take over from the blank conversation; false once the person moved elsewhere. */
+  stillActive: () => boolean;
+  /** The first message just sent, kept in the view if the snapshot arrives before the daemon echoes it. */
+  seed?: PromptBlock[] | undefined;
+  /** Runs right before the atomic switch out of blank when still active (e.g. placing an unsent draft in the session's box). */
+  beforeCommit?: () => void;
+};
+
 export class SessionsSlice {
   readonly #kit: StoreKit;
   /** Events about a session that is still being opened, held until its snapshot is in. */
   readonly #held = new Map<string, SessionEvent[]>();
+  /** Views currently holding a synthetic first message carried over from a blank conversation until echoed by the daemon. */
+  readonly #seeded = new Set<string>();
   readonly #acks = new WeakSet<Returned>();
   /** View keys, least recently used first: a view is used when it is set or its session is selected. */
   #recent: string[] = [];
@@ -93,10 +145,15 @@ export class SessionsSlice {
       event.type === "permission"
         ? viewKey(event.request.locationId, event.request.sessionId)
         : viewKey(event.locationId, event.sessionId);
+    const held = this.#held.get(key);
+    if (held !== undefined) {
+      held.push(event);
+      return false;
+    }
     const view = this.#kit.state().views[key];
     if (view === undefined) return false;
     if (view.loading) {
-      this.#held.set(key, [...(this.#held.get(key) ?? []), event]);
+      this.#held.set(key, [event]);
       return false;
     }
     if (event.version <= view.version) return false;
@@ -105,8 +162,47 @@ export class SessionsSlice {
       void this.#kit.attempt(() => this.#load(view.locationId, view.sessionId));
       return false;
     }
-    this.#setView(key, applyToView(view, event));
+    this.#setView(key, this.#applyEvent(key, view, event));
     return true;
+  }
+
+  #applyEvent(key: string, view: SessionView, event: SessionEvent): SessionView {
+    if (event.type === "update" && this.#seeded.has(key)) {
+      const kind = (event.update as { sessionUpdate?: unknown }).sessionUpdate;
+      if (view.conversation.turns > 0) {
+        this.#seeded.delete(key);
+      } else if (kind === "user_message" || kind === "user_message_chunk") {
+        this.#seeded.delete(key);
+        return {
+          ...view,
+          conversation: replaceSeeded(view.conversation, event.update, event.at),
+          version: event.version,
+        };
+      }
+    }
+    return applyToView(view, event);
+  }
+
+  #buildView(
+    key: string,
+    locationId: string,
+    sessionId: string,
+    snapshot: SessionSnapshot,
+  ): SessionView {
+    let view: SessionView = {
+      locationId,
+      sessionId,
+      conversation: snapshot.conversation,
+      permissions: snapshot.permissions,
+      version: snapshot.version,
+      loading: false,
+    };
+    for (const event of this.#held.get(key) ?? []) {
+      if (event.version === view.version + 1) view = applyToView(view, event);
+    }
+    this.#held.delete(key);
+    this.#seeded.delete(key);
+    return view;
   }
 
   #setView(key: string, view: SessionView): void {
@@ -154,6 +250,7 @@ export class SessionsSlice {
     for (const key of dropped) {
       this.#held.delete(key);
       this.#latestLoad.delete(key);
+      this.#seeded.delete(key);
     }
     this.#recent = this.#recent.filter((k) => !dropped.has(k));
     this.#kit.set((s) => ({
@@ -240,20 +337,95 @@ export class SessionsSlice {
     }
     if (dropped()) return;
     this.#latestLoad.delete(key);
-    let view: SessionView = {
-      locationId,
-      sessionId,
-      conversation: snapshot.conversation,
-      permissions: snapshot.permissions,
-      version: snapshot.version,
-      loading: false,
-    };
-    for (const event of this.#held.get(key) ?? []) {
-      if (event.version === view.version + 1) view = applyToView(view, event);
-    }
-    this.#held.delete(key);
-    this.#setView(key, view);
+    this.#setView(key, this.#buildView(key, locationId, sessionId, snapshot));
   }
+
+  /**
+   * Transitions a blank conversation into the session its first message made: preloads the snapshot while the blank
+   * conversation stays visible (holding live events in `#held` without writing a loading placeholder), then swaps the
+   * ready view in and clears `blank` in one atomic state update. Returns false if the person left meanwhile or the
+   * session could not be opened.
+   */
+  promote = async (
+    locationId: string,
+    sessionId: string,
+    options: PromoteOptions,
+  ): Promise<boolean> => {
+    const { state: now, set } = this.#kit;
+    const key = viewKey(locationId, sessionId);
+    const commit = (view: SessionView): boolean => {
+      this.#takeBack(key, view);
+      options.beforeCommit?.();
+      set((s) => ({
+        views: { ...s.views, [key]: view },
+        selectedLocation: locationId,
+        selectedSession: sessionId,
+        blank: undefined,
+      }));
+      this.#touch(key);
+      return true;
+    };
+
+    const status = now().status[locationId]?.state;
+    if (status !== "connected") {
+      if (!options.stillActive()) return false;
+      if (options.seed !== undefined) {
+        this.#seeded.add(key);
+        return commit({
+          locationId,
+          sessionId,
+          conversation: seedConversation(emptyConversation(), options.seed),
+          permissions: [],
+          version: -1,
+          loading: false,
+        });
+      }
+      const name = now().locations.find((h) => h.id === locationId)?.name ?? locationId;
+      set({
+        blank: undefined,
+        error: { key: "session.awayCannotOpen", params: { location: name } },
+      });
+      return false;
+    }
+
+    const id = ++this.#loads;
+    this.#latestLoad.set(key, id);
+    this.#held.set(key, []);
+    /** Claims completion if this preload is still the latest and the blank conversation is still active. */
+    const settled = (): boolean => {
+      const latest = this.#latestLoad.get(key);
+      const active = options.stillActive();
+      if (latest !== id) {
+        if (latest === undefined && active) set({ blank: undefined });
+        return false;
+      }
+      this.#latestLoad.delete(key);
+      if (active) return true;
+      this.#held.delete(key);
+      return false;
+    };
+    let snapshot: SessionSnapshot;
+    try {
+      snapshot = await this.#kit.bridge.openSession(locationId, sessionId);
+    } catch (error) {
+      if (!settled()) return false;
+      this.#held.delete(key);
+      set({
+        selectedLocation: locationId,
+        selectedSession: sessionId,
+        blank: undefined,
+        error: messageOf(error),
+      });
+      return false;
+    }
+    if (!settled()) return false;
+    let view = this.#buildView(key, locationId, sessionId, snapshot);
+    if (options.seed !== undefined && view.conversation.items.length === 0) {
+      this.#seeded.add(key);
+      view = { ...view, conversation: seedConversation(view.conversation, options.seed) };
+    }
+    return commit(view);
+  };
 
   /** Shows a session of any location: a notification about it was pressed. */
   focus = async (
@@ -575,6 +747,7 @@ export class SessionsSlice {
     this.#kit.filesViews.forget(key);
     this.#held.delete(key);
     this.#latestLoad.delete(key);
+    this.#seeded.delete(key);
     this.#kit.set((s) => {
       const { [key]: _gone, ...views } = s.views;
       const { [key]: _closed, ...terminals } = s.terminals;

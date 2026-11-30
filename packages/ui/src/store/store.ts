@@ -84,7 +84,7 @@ export class AppStore extends StoreBase {
   readonly #environments = new EnvironmentsSlice(this.kit);
   readonly #blank = new BlankSlice(
     this.kit,
-    (locationId, sessionId) => this.#sessions.select(locationId, sessionId),
+    (locationId, sessionId, options) => this.#sessions.promote(locationId, sessionId, options),
     (locationId, cwd, environmentId) =>
       this.#environments.setDefault(locationId, cwd, environmentId),
   );
