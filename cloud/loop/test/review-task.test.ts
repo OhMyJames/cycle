@@ -86,7 +86,10 @@ test("one task and one review per repo, PR and commit; the comment is made once"
   const first = await reviewTask(t.h, t.input());
   const again = await reviewTask(t.h, t.input({ origin: "dev:x" }));
   expect(first.kind).toBe("concluded");
-  expect(again).toEqual(first.kind === "concluded" ? { ...first, ciReadGreen: false } : first);
+  if (first.kind === "concluded") {
+    const { ciStatus: _ciStatus, ...rest } = first;
+    expect(again).toEqual({ ...rest, ciReadGreen: false });
+  }
   expect(t.sessions.created).toHaveLength(1);
   expect(t.comments).toHaveLength(1);
   expect(t.fetched).toEqual(["feature"]);

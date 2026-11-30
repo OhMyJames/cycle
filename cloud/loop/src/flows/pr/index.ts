@@ -266,6 +266,7 @@ export class PrFlow {
         return done("waiting-ci");
       }
       if (ci.status.state === "failed") return this.#ciFailed(key, slug, sha);
+      input.ciStatus = ci.status;
     }
 
     const result = await reviewTask(h, input);

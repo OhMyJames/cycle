@@ -182,7 +182,7 @@ export async function ci(
     return undefined;
   }
 
-  x.greenSeen.set(run.key, headSha);
+  x.greenSeen.set(run.key, { sha: headSha, status: result.status });
   await h.d.store.saveCi(run.key, { greenSha: headSha });
   await store.event(run.key, "ci_passed", { ciRound: run.dev.ciRound });
   await save({ phase: "review", dev: { prUrl, ciWait: null } });

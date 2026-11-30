@@ -8,12 +8,14 @@ import {
   parseActionsUrl,
 } from "../src/ports/github.ts";
 import {
+  countedCiCheckNames,
   DEFAULT_CI_CHECKS,
   hasClosingKeyword,
   MAX_PR_TITLE_LENGTH,
   readCiOnce as readCiOnceWith,
   renderPr,
   renderPrTitle,
+  renderReviewComment,
   validatePr,
 } from "../src/pr.ts";
 import type { Exec, ExecResult } from "../src/types.ts";
@@ -828,4 +830,76 @@ test("readAutoMerge and disableAutoMerge use gh with deliverEnv; failures and ti
     expect(c.env.GH_TOKEN).toBeDefined();
     expect(c.env.OPENAI_API_KEY).toBeUndefined();
   }
+});
+
+test("renderReviewComment lists every check counted in CiStatus.checks, not just the required list", () => {
+  const status = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        checkRun("check", "COMPLETED", "SUCCESS"),
+        checkRun("browser", "COMPLETED", "SUCCESS"),
+        checkRun("integration", "COMPLETED", "SUCCESS"),
+        checkRun("build", "COMPLETED", "SUCCESS"),
+        checkRun("deploy", "COMPLETED", "SKIPPED"),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(status.state).toBe("passed");
+  expect(countedCiCheckNames(status, DEFAULT_CI_CHECKS)).toEqual([
+    "check",
+    "browser",
+    "integration",
+    "build",
+    "deploy",
+  ]);
+
+  const mergeComment = renderReviewComment({
+    issueKey: "CYC-608",
+    ciChecks: DEFAULT_CI_CHECKS,
+    ciStatus: status,
+    ciGreen: true,
+    sessionId: "review-1",
+    verdict: {
+      decision: "merge",
+      summary: "改动清晰",
+      reasons: ["检查通过"],
+      findings: [],
+    },
+  });
+  expect(mergeComment).toContain("CI（check / browser / integration / build / deploy）：✅ 全绿");
+
+  const redStatus = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        checkRun("check", "COMPLETED", "SUCCESS"),
+        checkRun("browser", "COMPLETED", "SUCCESS"),
+        checkRun("integration", "COMPLETED", "SUCCESS"),
+        checkRun("build", "COMPLETED", "FAILURE"),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  const notGreenComment = renderReviewComment({
+    issueKey: "CYC-608",
+    ciChecks: DEFAULT_CI_CHECKS,
+    ciStatus: redStatus,
+    ciGreen: false,
+    sessionId: "review-2",
+  });
+  expect(notGreenComment).toContain("CI（check / browser / integration / build）：❌ 未确认全绿");
+
+  // Falls back to ciChecks when ciStatus is omitted or has no checks.
+  const fallbackComment = renderReviewComment({
+    issueKey: "CYC-608",
+    ciChecks: DEFAULT_CI_CHECKS,
+    ciGreen: true,
+    sessionId: "review-3",
+  });
+  expect(fallbackComment).toContain("CI（check / browser / integration）：✅ 全绿");
+  expect(countedCiCheckNames({ checks: [] }, DEFAULT_CI_CHECKS)).toEqual([...DEFAULT_CI_CHECKS]);
 });

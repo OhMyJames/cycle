@@ -1,7 +1,7 @@
 // What the dev flow's parts share: the host they run on, and the small helpers for talking to the ports.
 
 import type { FlowHost, Save } from "../../engine/flow.ts";
-import type { At } from "../../ports/forge.ts";
+import type { At, CiStatus } from "../../ports/forge.ts";
 import type { DevState, RunCommon } from "../../store.ts";
 
 export type { FlowHost, Save };
@@ -37,8 +37,9 @@ export type Dev = {
   /** `node_modules_kept` events already written, by run, CI round and reason; a run's entries go when it ends. */
   readonly kept: Set<string>;
   /**
-   * The commit each run's CI was seen green on by this process. `ci_state.greenSha` is not read for this: after a
-   * restart the PR may have new commits or `ciChecks` may have changed, so the first review asks GitHub again.
+   * The commit and counted CI status each run's CI was seen green on by this process. `ci_state.greenSha` is not read
+   * for this: after a restart the PR may have new commits or `ciChecks` may have changed, so the first review asks
+   * GitHub again.
    */
-  readonly greenSeen: Map<string, string>;
+  readonly greenSeen: Map<string, { sha: string; status: CiStatus }>;
 };

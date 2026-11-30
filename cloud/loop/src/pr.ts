@@ -210,20 +210,42 @@ export const readCiOnce = async (input: {
 };
 
 /**
+ * Lists the unique check names actually counted in `status.checks`, preserving order.
+ * Falls back to `fallback` (typically `config.ciChecks`) when `status` is absent or has no checks.
+ */
+export const countedCiCheckNames = (
+  status: Pick<CiStatus, "checks"> | null | undefined,
+  fallback: readonly string[] = [],
+): string[] => {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const check of status?.checks ?? []) {
+    const name = check.name.trim();
+    if (name === "" || seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  return names.length > 0 ? names : [...fallback];
+};
+
+/**
  * Formats the independent PR review conclusion posted as a GitHub PR comment (CYC-332).
  */
 export const renderReviewComment = (input: {
   issueKey: string;
   ciChecks: readonly string[];
+  /** Actual CI status read for this commit; when present with checks, its counted checks are listed instead of `ciChecks`. */
+  ciStatus?: Pick<CiStatus, "checks"> | undefined;
   ciGreen: boolean;
   sessionId: string | null;
   verdict?: ReviewVerdict | undefined;
   rejectLimitReached?: boolean | undefined;
   systemError?: { reason: string; attempts: number } | null | undefined;
 }): string => {
+  const checks = countedCiCheckNames(input.ciStatus, input.ciChecks);
   const ciLine = input.ciGreen
-    ? `CI（${input.ciChecks.join(" / ")}）：✅ 全绿`
-    : `CI（${input.ciChecks.join(" / ")}）：❌ 未确认全绿`;
+    ? `CI（${checks.join(" / ")}）：✅ 全绿`
+    : `CI（${checks.join(" / ")}）：❌ 未确认全绿`;
   const sessionLine = `评审会话：\`${input.sessionId ?? "-"}\` · 依据：\`REVIEW.md\` · 工单：${input.issueKey}`;
 
   if (input.systemError != null) {
