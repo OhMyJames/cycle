@@ -89,17 +89,31 @@ export const submitPrompt = async (
   session.turnEnded = false;
   // The comment this turn answers, if it is one: taken when the turn ends (`Daemon.#finishDoc`).
   session.turnDoc =
-    input.doc === undefined ? undefined : { job: input.doc, said: new Map(), lastId: undefined };
+    input.doc === undefined
+      ? undefined
+      : {
+          job: input.doc,
+          said: new Map(),
+          lastId: undefined,
+          before: core.docs.versionOrUndefined(core.cwdOf(session.id), input.doc.path),
+        };
   core.changed();
   try {
+    // The document as it is before the agent starts on it: what is compared when the turn ends.
+    if (session.turnDoc !== undefined) await session.turnDoc.before;
     return await core.send(session, input.prompt);
   } catch (error) {
     core.promptFailed(session, error);
+    if (input.doc !== undefined && typeof error === "object" && error !== null)
+      docWritten.add(error);
     // The prompt never reached the agent, so no turn will end to send or return what was queued behind it.
     core.returnQueue(session, "error");
     throw error;
   }
 };
+
+/** Errors of a comment's prompt whose failure `promptFailed` has already written to the document. */
+export const docWritten = new WeakSet<object>();
 
 export const registerPrompts = (app: AgentApp, core: Core, me: Me): void => {
   const cycle = cycleOn(app, core.log);

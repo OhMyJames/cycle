@@ -608,7 +608,7 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 - daemon 在回合中途重启时这个任务丢失(它只在内存里;排队中的存在队列里,照常恢复):批注停在待处理,没有 agent 的回复。
 - 同一份批注文件的读改写按文件串行。
 
-`_cycle/doc/changed`(daemon → 所有客户端),参数 `{sessionId, path, version, comment?}`:文档或它的批注变了;`comment` 是刚结束回合的 `{commentId, outcome}`,`outcome` 为 `answered`、`edited`、`failed`、`cancelled`。客户端据此重读,不据此推断内容。
+`_cycle/doc/changed`(daemon → 所有客户端),参数 `{sessionId, path, version, comment?}`:文档或它的批注变了;`comment` 是刚结束回合的 `{commentId, outcome}`,`outcome` 为 `answered`、`edited`、`failed`、`cancelled`。`edit` 的回合正常结束但文档字节没变时是 `answered`,线程不标已解决:只有真的改了才算 `edited`。客户端据此重读,不据此推断内容。
 
 **固定错误词**(`-32602` 的 `data.reason`):`outside`、`invalid_path`、`not_markdown`、`too_large`、`stale`、`conflict_markers`、`no_session`(这个 session 已不能收 prompt)。
 

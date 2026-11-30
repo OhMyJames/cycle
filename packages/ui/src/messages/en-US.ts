@@ -128,8 +128,9 @@ export const enUS = {
   "docs.loading": "Reading the document",
   "docs.readFailed": "The document could not be read",
   "docs.retry": "Try again",
-  "docs.conflict": "The comments file has merge conflicts",
-  "docs.conflictBody": "Resolve them in git, then read the document again.",
+  "docs.conflict": "The comments file cannot be read",
+  "docs.conflictBody":
+    "It has merge conflicts or is not valid YAML. Fix it, then read the document again.",
   "docs.notMarkdown": "Only Markdown documents can be commented on",
   "docs.tooLarge": "This document is too large to comment on",
   "docs.counts": "{open} open, {resolved} resolved",

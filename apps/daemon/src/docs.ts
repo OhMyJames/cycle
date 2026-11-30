@@ -4,7 +4,7 @@
 // (parse, anchor again, write out); every read and write of a file goes through `fs.ts`, which keeps it in the folder.
 import { createHash } from "node:crypto";
 import { userInfo } from "node:os";
-import { basename } from "node:path";
+import { basename, relative, sep } from "node:path";
 import {
   DOC_LIMITS,
   type DocAnchor,
@@ -131,11 +131,13 @@ export class Docs {
   }
 
   async #load(cwd: string, path: string): Promise<Loaded & { sidecar: string }> {
-    const { sidecar } = await confineDoc(cwd, path);
+    const { root, sidecar } = await confineDoc(cwd, path);
+    // Beside the document's real file, where it is written: a document opened through a link has its comments there.
+    const sidecarPath = relative(root, sidecar).split(sep).join("/");
     const { text, bytes } = await readTextInside(cwd, path, DOC_LIMITS.bytes, "too_large");
     let yaml: string | undefined;
     try {
-      yaml = (await readTextInside(cwd, `${path}.review.yaml`, SIDECAR_BYTES, "too_large")).text;
+      yaml = (await readTextInside(cwd, sidecarPath, SIDECAR_BYTES, "too_large")).text;
     } catch (error) {
       // No file of comments yet: the document has none. Anything else is why it cannot be read.
       if (!(error instanceof RpcError && error.code === RESOURCE_NOT_FOUND)) throw error;
@@ -233,6 +235,14 @@ export class Docs {
   async text(cwd: string, path: string): Promise<{ text: string; version: string }> {
     const { text, bytes } = await readTextInside(cwd, path, DOC_LIMITS.bytes, "too_large");
     return { text, version: versionOf(bytes) };
+  }
+
+  /** The version of a document, or nothing when it cannot be read. */
+  versionOrUndefined(cwd: string, path: string): Promise<string | undefined> {
+    return this.text(cwd, path).then(
+      (r) => r.version,
+      () => undefined,
+    );
   }
 
   /** The thread's comments in order, as a prompt gives them to the agent. */

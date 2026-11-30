@@ -59,7 +59,15 @@ export class Session {
    * what the agent has said in it, by message. Set when the prompt is given to the agent, taken when the turn ends.
    * In memory only: a daemon that restarts mid-turn leaves the comment without an answer.
    */
-  turnDoc: { job: DocJob; said: Map<string, string>; lastId: string | undefined } | undefined;
+  turnDoc:
+    | {
+        job: DocJob;
+        said: Map<string, string>;
+        lastId: string | undefined;
+        /** The document's version when the turn started: an edit that left it as it was changed nothing. */
+        before: Promise<string | undefined>;
+      }
+    | undefined;
   /**
    * Whether the last prompt that said so wants a suggestion of what to say next (`cycle/promptSuggestions`,
    * docs/protocol.md §8). Given to the agent with every prompt; only in memory. Unknown until a prompt says.

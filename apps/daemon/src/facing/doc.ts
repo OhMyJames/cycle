@@ -7,7 +7,7 @@ import { docPrompt } from "../doc-prompt.ts";
 import { humanAuthor } from "../docs.ts";
 import { logUnavailable, queueFull } from "../errors.ts";
 import { type Core, cycleOn } from "./core.ts";
-import { submitPrompt } from "./prompts.ts";
+import { docWritten, submitPrompt } from "./prompts.ts";
 
 export const registerDoc = (app: AgentApp, core: Core): void => {
   const cycle = cycleOn(app, core.log);
@@ -17,7 +17,8 @@ export const registerDoc = (app: AgentApp, core: Core): void => {
     if (session.historyError !== undefined) throw logUnavailable(session.id, session.historyError);
     // Before anything is written: a comment that could not be given to the agent would stay with no answer coming.
     const busy = session.status() !== "idle" && session.status() !== "stopped";
-    if (busy && session.queue.length >= QUEUE_LIMIT) throw queueFull(session.id, QUEUE_LIMIT);
+    if ((busy || core.draining()) && session.queue.length >= QUEUE_LIMIT)
+      throw queueFull(session.id, QUEUE_LIMIT);
     const cwd = core.cwdOf(session.id);
     const { commentId } = await core.docs.addThread(cwd, params.path, {
       version: params.version,
@@ -43,6 +44,8 @@ export const registerDoc = (app: AgentApp, core: Core): void => {
         doc: { path: params.path, commentId, intent: params.intent },
       });
     } catch (error) {
+      // The prompt that failed on its way to the agent has said so on the document already.
+      if (typeof error === "object" && error !== null && docWritten.has(error)) throw error;
       // It is on the document but never reached the agent: say so there, and tell the one who asked.
       await core.docs
         .reply(cwd, params.path, commentId, {

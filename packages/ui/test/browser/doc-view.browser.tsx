@@ -261,7 +261,7 @@ test("a comments file with merge conflicts is said to be, with the way on, and a
     },
   });
   await openDoc(app);
-  expect(await screen.findByText("The comments file has merge conflicts")).toBeDefined();
+  expect(await screen.findByText("The comments file cannot be read")).toBeDefined();
   await app.user.click(screen.getByRole("button", { name: "Try again" }));
   expect(await screen.findByText("The document could not be read")).toBeDefined();
   expect(screen.getByText("EIO: it broke")).toBeDefined();

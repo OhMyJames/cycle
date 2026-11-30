@@ -1561,6 +1561,8 @@ export class Daemon {
     // turn's end finds all of it). Only the session's own: a sub-agent's words are not the answer.
     if (session.turnDoc !== undefined && kind === "agent_message_chunk")
       this.#noteSaid(session.turnDoc, update);
+    // An agent that gives its messages no id: what it said before a tool call is narration, not the answer.
+    if (session.turnDoc !== undefined && kind === "tool_call") session.turnDoc.said.delete("");
     if (!this.#persistUpdate(session, update)) return;
     const ended = turnEnd(update);
     if (ended !== undefined) this.#onTurnEnd(session, ended);
@@ -1776,8 +1778,20 @@ export class Daemon {
     // A new turn: its end, or its failure, is to be put on record (the one before left this set).
     session.turnEnded = false;
     session.turnDoc =
-      next.doc === undefined ? undefined : { job: next.doc, said: new Map(), lastId: undefined };
-    this.#send(session, asPrompt(next.prompt)).catch((error: unknown) => {
+      next.doc === undefined
+        ? undefined
+        : {
+            job: next.doc,
+            said: new Map(),
+            lastId: undefined,
+            before: this.#docs.versionOrUndefined(this.#cwdOf(session.id), next.doc.path),
+          };
+    // The document as it is before the agent starts on it: what is compared when the turn ends.
+    const sent =
+      session.turnDoc === undefined
+        ? this.#send(session, asPrompt(next.prompt))
+        : session.turnDoc.before.then(() => this.#send(session, asPrompt(next.prompt)));
+    sent.catch((error: unknown) => {
       this.#promptFailed(session, error);
       // It did not go, and what was behind it must not go past it: all of it is handed back, in order. A comment on a
       // document is not: the failure has been written to it (`promptFailed`), and it is not the person's to type again.
@@ -2241,12 +2255,18 @@ export class Daemon {
     session.turnDoc = undefined;
     if (stopReason === "end_turn") {
       const said = (turn.lastId === undefined ? "" : (turn.said.get(turn.lastId) ?? "")).trim();
-      this.#answerDoc(
-        session,
-        turn.job,
-        turn.job.intent === "edit" ? "edited" : "answered",
-        said === "" ? "The agent finished without writing a reply." : said,
-      );
+      const text = said === "" ? "The agent finished without writing a reply." : said;
+      // A thread is resolved by a change that was made, not by an agent that says it will or cannot.
+      const outcome: Promise<DocOutcome> =
+        turn.job.intent === "edit"
+          ? Promise.all([
+              turn.before,
+              this.#docs.versionOrUndefined(this.#cwdOf(session.id), turn.job.path),
+            ]).then(([before, now]) =>
+              before !== undefined && now !== undefined && before !== now ? "edited" : "answered",
+            )
+          : Promise.resolve("answered");
+      this.#answerDoc(session, turn.job, outcome, text);
     } else if (stopReason === "cancelled") {
       this.#answerDoc(session, turn.job, "cancelled", "Stopped before the agent finished.");
     } else {
@@ -2260,12 +2280,21 @@ export class Daemon {
   }
 
   /** Writes the agent's side of a comment, then tells the clients. A thread is resolved only by a change that was made. */
-  #answerDoc(session: Session, job: DocJob, outcome: DocOutcome, text: string): void {
-    void this.#docs
-      .reply(this.#cwdOf(session.id), job.path, job.commentId, {
-        text,
-        author: { name: session.entry.agent, kind: "agent" },
-        resolve: outcome === "edited",
+  #answerDoc(
+    session: Session,
+    job: DocJob,
+    outcomeOf: DocOutcome | Promise<DocOutcome>,
+    text: string,
+  ): void {
+    let outcome: DocOutcome = "failed";
+    void Promise.resolve(outcomeOf)
+      .then((o) => {
+        outcome = o;
+        return this.#docs.reply(this.#cwdOf(session.id), job.path, job.commentId, {
+          text,
+          author: { name: session.entry.agent, kind: "agent" },
+          resolve: o === "edited",
+        });
       })
       .then(({ version }) => {
         this.#log.info("doc_turn_done", { session: session.id, outcome });

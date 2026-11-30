@@ -194,3 +194,16 @@ test("text in a code block is not commented on", () => {
   const root = draw(DOC);
   expect(selected(root, "const apple = 1;")).toEqual({ ok: false, reason: "code" });
 });
+
+test("the first characters of an item are not found in its own number or bullet", () => {
+  const source = "1. 1st place\n2. 2 apples\n\n- - a\n\n# #1 topic\n";
+  const root = draw(source);
+  const maps = alignText(root, source);
+  const at = (text: string) => {
+    const node = [...maps.keys()].find((n) => n.data === text);
+    return node === undefined ? undefined : maps.get(node)?.[0];
+  };
+  expect(at("1st place")).toBe(source.indexOf("1st place"));
+  expect(at("2 apples")).toBe(source.indexOf("2 apples"));
+  expect(at("#1 topic")).toBe(source.indexOf("#1 topic"));
+});

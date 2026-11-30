@@ -146,6 +146,21 @@ test("a change: the agent edits the document, the thread is resolved, and anothe
   expect((await thread(other.commentId))?.anchor).toMatchObject({ startLine: 5, lost: false });
 });
 
+test("a change the agent did not make leaves the thread open: it only answered", async () => {
+  const { comment, thread, answered } = await start({
+    onPrompt: async ({ say }) => {
+      await say({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "m1",
+        content: { type: "text", text: "I would not: it is the point of the page." },
+      });
+    },
+  });
+  const { commentId } = await comment(first, "edit", "Remove this");
+  await waitFor(answered(commentId), "the reply");
+  expect((await thread(commentId))?.resolved).toBe(false);
+});
+
 test("a turn that was stopped or failed leaves a reason, not half an answer, and the thread waits", async () => {
   for (const stopReason of ["cancelled", "error"]) {
     const { comment, thread, answered } = await start({

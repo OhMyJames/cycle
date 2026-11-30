@@ -6,6 +6,11 @@ import { sourceRangeOf } from "./positions.ts";
 /** A character that is drawn but has nothing in the source (the newline a hard break leaves). */
 export const NO_SOURCE = -1;
 
+/** What a block's source begins with that is not drawn as its text: a list number or bullet, a task box, `#`s, `>`. */
+const BLOCK_MARKER =
+  /^(?:[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?|#{1,6}[ \t]+|>[ \t]?)+/;
+const MARKED = new Set(["LI", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE"]);
+
 /**
  * For each text node under `root`, the source offset (UTF-16) of each of its characters, `NO_SOURCE` where there is none.
  *
@@ -17,7 +22,10 @@ export const NO_SOURCE = -1;
 export const alignText = (root: Element, source: string): Map<Text, number[]> => {
   const out = new Map<Text, number[]>();
   const visit = (el: Element, from: number, to: number): void => {
-    let cursor = from;
+    // Past the marker a block begins with, so that `2` of `2. 2 apples` is not found in the list's number.
+    let cursor = MARKED.has(el.tagName)
+      ? from + (BLOCK_MARKER.exec(source.slice(from, to))?.[0].length ?? 0)
+      : from;
     const kids = [...el.childNodes];
     for (let i = 0; i < kids.length; i++) {
       const kid = kids[i];
@@ -37,8 +45,9 @@ export const alignText = (root: Element, source: string): Map<Text, number[]> =>
         const map: number[] = [];
         let at = cursor;
         for (const ch of text.data) {
-          const found = source.indexOf(ch, at);
-          const hit = found >= 0 && found < limit ? found : NO_SOURCE;
+          // Only up to the limit: a character that is not in the source must not scan the rest of the document.
+          const found = at < limit ? source.slice(at, limit).indexOf(ch) : -1;
+          const hit = found >= 0 ? at + found : NO_SOURCE;
           for (let u = 0; u < ch.length; u++) map.push(hit >= 0 ? hit + u : NO_SOURCE);
           if (hit >= 0) at = hit + ch.length;
         }
