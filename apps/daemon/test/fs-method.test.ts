@@ -262,28 +262,37 @@ test("_cycle/fs/read scope: 'artifact' resolves brain/<agentSessionId> when agen
   });
 });
 
-test("_cycle/fs/read reads files from another worktree of the same repository while refusing outside and unrelated-repo paths", async () => {
+test("_cycle/fs/read reads files from another worktree of the same trusted repository while enforcing trust and confinement", async () => {
   const { dir: base, dispose: disposeBase } = await tempDir();
   try {
     const baseReal = await realpath(base);
     const mainRepo = join(baseReal, "cycle");
     const siblingWt = join(baseReal, "cycle-artifact-demo");
+    const nestedWt = join(mainRepo, ".agents", "worktree", "auto", "nested-wt");
     const otherRepo = join(baseReal, "other-repo");
     const outsideDir = join(baseReal, "outside");
-    await mkdir(mainRepo, { recursive: true });
+    await mkdir(join(mainRepo, "sub"), { recursive: true });
     await mkdir(otherRepo, { recursive: true });
     await mkdir(outsideDir, { recursive: true });
 
     // Set up main repo with an initial commit so git worktree add works.
     await writeFile(join(mainRepo, "README.md"), "# Main\n");
+    await writeFile(join(mainRepo, "parent-secret.txt"), "parent-only\n");
+    await writeFile(join(mainRepo, "as-file"), "not a folder\n");
     gitIn(mainRepo, "init", "-q");
     gitIn(mainRepo, "add", "README.md");
     gitIn(mainRepo, "commit", "-q", "-m", "init");
 
-    // Agent creates a sibling worktree outside .agents/worktree/ and writes a file there.
+    // Agent creates a sibling worktree outside .agents/worktree/ and a nested Cycle worktree.
     gitIn(mainRepo, "worktree", "add", "-q", "-b", "demo/artifact-review", siblingWt);
+    gitIn(mainRepo, "worktree", "add", "-q", "-b", "worktree-auto/nested-wt", nestedWt);
     await mkdir(join(siblingWt, "docs"), { recursive: true });
+    await mkdir(join(siblingWt, "as-file"), { recursive: true });
     await writeFile(join(siblingWt, "docs", "spec-artifacts.md"), "# Spec Artifacts\n");
+    await writeFile(
+      join(siblingWt, "as-file", "child.md"),
+      "# Should Not Be Reached Via ENOTDIR\n",
+    );
     await writeFile(join(siblingWt, "README.md"), "# Worktree Version\n");
 
     // Unrelated repo and outside directory.
@@ -293,7 +302,7 @@ test("_cycle/fs/read reads files from another worktree of the same repository wh
     gitIn(otherRepo, "commit", "-q", "-m", "init");
     await writeFile(join(outsideDir, "secret.txt"), "top-secret\n");
 
-    // Symlinks: one into the same-repo worktree (allowed), others escaping (refused).
+    // Symlinks: one into the same-repo worktree (allowed when trusted), others escaping (refused).
     await symlink(
       join(siblingWt, "docs", "spec-artifacts.md"),
       join(mainRepo, "link-to-worktree.md"),
@@ -302,13 +311,27 @@ test("_cycle/fs/read reads files from another worktree of the same repository wh
     await symlink(join(otherRepo, "other.md"), join(mainRepo, "link-to-other-repo.md"));
     await symlink(join(outsideDir, "secret.txt"), join(siblingWt, "wt-link-to-outside.txt"));
     await symlink(join(otherRepo, "other.md"), join(siblingWt, "wt-link-to-other-repo.md"));
+    await symlink(
+      join(mainRepo, "parent-secret.txt"),
+      join(mainRepo, "sub", "escape-to-parent.txt"),
+    );
 
     const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
     open.push(daemon);
     const c = await connectClient(daemon);
     const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: mainRepo });
-    const read = (path: string) =>
-      c.agent.request("_cycle/fs/read" as never, { sessionId, path } as never);
+    const read = (path: string, sid = sessionId) =>
+      c.agent.request("_cycle/fs/read" as never, { sessionId: sid, path } as never);
+
+    // Untrusted repository: keeps strict cwd-only behavior and does not read from sibling worktrees.
+    await expect(read("docs/spec-artifacts.md")).rejects.toMatchObject({ code: -32002 });
+    await expect(read("link-to-worktree.md")).rejects.toMatchObject({
+      code: -32602,
+      data: expect.objectContaining({ reason: "outside" }),
+    });
+
+    // Trust mainRepo: sibling worktree reads are now allowed.
+    await c.agent.request("_cycle/trust/set" as never, { path: mainRepo, trusted: true } as never);
 
     // File written only in the sibling worktree is readable.
     expect(await read("docs/spec-artifacts.md")).toMatchObject({
@@ -334,6 +357,9 @@ test("_cycle/fs/read reads files from another worktree of the same repository wh
       next: null,
     });
 
+    // ENOTDIR in cwd (path through a file) does not fall back to another worktree.
+    await expect(read("as-file/child.md")).rejects.toMatchObject({ code: -32002 });
+
     // Outside paths and unrelated repo paths are still refused.
     await expect(read("other.md")).rejects.toMatchObject({ code: -32002 });
     await expect(read("../cycle-artifact-demo/docs/spec-artifacts.md")).rejects.toMatchObject({
@@ -356,15 +382,38 @@ test("_cycle/fs/read reads files from another worktree of the same repository wh
       });
     }
 
-    // Also works when the session's cwd is a linked worktree and a file is written in main checkout.
+    // Subdirectory cwd: symlink escaping to parent directory of the same worktree is refused as outside,
+    // while files in another worktree are still readable.
+    const subSession = await c.agent.request(methods.agent.session.new, {
+      cwd: join(mainRepo, "sub"),
+    });
+    await expect(read("escape-to-parent.txt", subSession.sessionId)).rejects.toMatchObject({
+      code: -32602,
+      data: expect.objectContaining({ reason: "outside" }),
+    });
+    expect(await read("docs/spec-artifacts.md", subSession.sessionId)).toMatchObject({
+      kind: "text",
+      path: "docs/spec-artifacts.md",
+      text: "# Spec Artifacts\n",
+      next: null,
+    });
+
+    // Nested Cycle worktree cwd (<main>/.agents/worktree/auto/nested-wt) inherits mainRepo's trust
+    // and can read main-only files because ownWorktree selects the deepest containing worktree.
     await writeFile(join(mainRepo, "main-only.md"), "# Main Only\n");
+    const nestedSession = await c.agent.request(methods.agent.session.new, { cwd: nestedWt });
+    expect(await read("main-only.md", nestedSession.sessionId)).toMatchObject({
+      kind: "text",
+      path: "main-only.md",
+      text: "# Main Only\n",
+      next: null,
+    });
+
+    // Sibling worktree cwd (outside mainRepo) requires its own trust before reading main-only files.
     const wtSession = await c.agent.request(methods.agent.session.new, { cwd: siblingWt });
-    expect(
-      await c.agent.request(
-        "_cycle/fs/read" as never,
-        { sessionId: wtSession.sessionId, path: "main-only.md" } as never,
-      ),
-    ).toMatchObject({
+    await expect(read("main-only.md", wtSession.sessionId)).rejects.toMatchObject({ code: -32002 });
+    await c.agent.request("_cycle/trust/set" as never, { path: siblingWt, trusted: true } as never);
+    expect(await read("main-only.md", wtSession.sessionId)).toMatchObject({
       kind: "text",
       path: "main-only.md",
       text: "# Main Only\n",

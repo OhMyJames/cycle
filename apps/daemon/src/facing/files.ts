@@ -17,7 +17,7 @@ import { INVALID_PARAMS, RpcError, sessionNotFound } from "../errors.ts";
 import { searchFiles } from "../files.ts";
 import { listFolders } from "../folders.ts";
 import { listFolder, readArtifactFile, readFile } from "../fs.ts";
-import { ignoredNames } from "../git.ts";
+import { ignoredNames, worktreeRootsOf } from "../git.ts";
 import { type Core, cycleOn } from "./core.ts";
 
 /** The session's read-only artifact directory, from the index without loading its log (docs/protocol.md §8). */
@@ -63,7 +63,9 @@ export const registerFiles = (app: AgentApp, core: Core): void => {
   cycle(fsRead, (params) =>
     params.scope === "artifact"
       ? readArtifactFile(artifactDirOf(core, params.sessionId), params.path, params.offset)
-      : readFile(core.cwdOf(params.sessionId), params.path, params.offset),
+      : readFile(core.cwdOf(params.sessionId), params.path, params.offset, (root) =>
+          worktreeRootsOf(root, trusted),
+        ),
   );
   cycle(diffStatus, (params) => workspaceStatus(core.cwdOf(params.sessionId), trusted));
   cycle(diffFile, (params) => workspaceFile(core.cwdOf(params.sessionId), params.path, trusted));

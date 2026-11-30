@@ -1,7 +1,7 @@
 // Git, as the daemon runs it to look at a session's folder: only for a repository the person trusts, since a repository's
 // own configuration can make git run commands (.agents/notes/2026-11-22-files-and-diff-sources.md), and even then with
 // what can be turned off turned off, an environment it is given rather than the daemon's, and a time limit.
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 /** What git may run for: a listing waits on it. */
@@ -156,20 +156,30 @@ export const ignoredNames = async (
 };
 
 /**
- * Canonical real paths of all non-bare worktrees of the git repository `dir` is in (`git worktree list --porcelain`).
- * Empty when `dir` is not in a git repository or git cannot say.
+ * Canonical real paths of all non-bare worktrees of the git repository `dir` is in (`git worktree list --porcelain -z`).
+ * Only runs git when the repository is trusted (same rule as `ignoredNames`). Skips spawning git when the main
+ * checkout has no linked worktrees under `.git/worktrees`.
  */
-export const worktreeRootsOf = async (dir: string): Promise<string[]> => {
+export const worktreeRootsOf = async (
+  dir: string,
+  trusts: (repository: string) => boolean,
+): Promise<string[]> => {
   const repository = await repositoryOf(dir);
-  if (repository === undefined) return [];
-  const result = await runGit(dir, repository, ["worktree", "list", "--porcelain"]);
+  if (repository === undefined || !trusts(repository)) return [];
+  const dotGit = await lstat(join(repository, ".git")).catch(() => undefined);
+  if (dotGit === undefined) return [];
+  if (dotGit.isDirectory()) {
+    const linked = await readdir(join(repository, ".git", "worktrees")).catch(() => []);
+    if (linked.length === 0) return [];
+  }
+  const result = await runGit(dir, repository, ["worktree", "list", "--porcelain", "-z"]);
   if (result === undefined || result.code !== 0) return [];
   const text = new TextDecoder().decode(result.stdout);
   const paths: string[] = [];
-  for (const block of text.split("\n\n")) {
+  for (const block of text.split("\0\0")) {
     let path: string | undefined;
     let bare = false;
-    for (const line of block.split("\n")) {
+    for (const line of block.split("\0")) {
       if (line.startsWith("worktree ")) path = line.slice(9);
       else if (line === "bare") bare = true;
     }

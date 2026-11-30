@@ -549,12 +549,12 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 **路径**:两个方法的 `path` 都**相对作用域根目录**(`_cycle/fs/list` 和缺省 `_cycle/fs/read` 为 `cwd`;`_cycle/fs/read` 带 `scope: "artifact"` 时为该 session 自己的只读产物目录),用 `/` 分隔,`""` 是根目录自己。以 `/` 开头、含 `.`、`..` 或空的段(`a//b`)、含 NUL 的,以 `-32602` 拒绝,`data.reason` 为 `invalid_path`。
 
-**只在作用域目录内**:每次请求,daemon 都重新取作用域根目录(`cwd` 或该 session 自己的产物目录)和目标的 `realpath`,目标不在该根目录的真实路径之内就以 `-32602` 拒绝,`data.reason` 为 `outside`。**唯一的例外是缺省/`scope: "cwd"` 的 `_cycle/fs/read`**:当 `cwd` 位于 git 仓库内时,允许读取同一仓库其他 worktree(以 `git worktree list` 为准)内的文件(若 `cwd` 中不存在该相对路径,则在同仓库其他 worktree 中按相对路径查找;符号链接解析后的真实路径也必须落在 `cwd` 或同仓库某个 worktree 根目录之内,否则仍以 `outside` 拒绝)。`_cycle/fs/list`、`scope: "artifact"` 及 `_cycle/diff/*` 不放宽此边界。所以符号链接可以列出、可以走进,但走不出允许的根目录;列出时检查过的,打开时再检查一遍(agent 在这里执行命令,链接随时可能被换掉):文件以不跟随最后一级链接的方式打开,打开后再核对它仍在允许的根目录之内、且就是真实路径所指的那个文件,所有字节都从这一个句柄读。`scope: "artifact"` 同样受此限制,只能读当前 session 自己的产物目录,不能越界到其他会话目录或父目录(`<agyHome>`、`<dataDir>`)。session 不存在、根目录(`cwd` 或产物目录)在磁盘上不存在、目标不存在,都是 `-32002`。读不了的是 `-32602`,`data.reason` 为 `unreadable`。
+**只在作用域目录内**:每次请求,daemon 都重新取作用域根目录(`cwd` 或该 session 自己的产物目录)和目标的 `realpath`,目标不在该根目录的真实路径之内就以 `-32602` 拒绝,`data.reason` 为 `outside`。**唯一的例外是缺省/`scope: "cwd"` 的 `_cycle/fs/read`**:当 `cwd` 位于**已信任**的 git 仓库内时(信任规则同下方 `_cycle/fs/list` 和 `_cycle/diff/*`),允许读取同一仓库其他 worktree(以 `git worktree list` 为准)内的文件(若 `cwd` 中不存在该相对路径,则在同仓库其他 worktree 中按相对路径查找;符号链接解析后的真实路径也必须落在 `cwd` 或同仓库其他 worktree 根目录之内,不能越界到 `cwd` 所在 worktree 中 `cwd` 之外的父目录,也不能越界到仓库之外,否则仍以 `outside` 拒绝)。未信任的仓库保持仅限 `cwd` 内。`_cycle/fs/list`、`scope: "artifact"` 及 `_cycle/diff/*` 不放宽此边界。所以符号链接可以列出、可以走进,但走不出允许的根目录;列出时检查过的,打开时再检查一遍(agent 在这里执行命令,链接随时可能被换掉):文件以不跟随最后一级链接的方式打开,打开后再核对它仍在允许的根目录之内、且就是真实路径所指的那个文件,所有字节都从这一个句柄读。`scope: "artifact"` 同样受此限制,只能读当前 session 自己的产物目录,不能越界到其他会话目录或父目录(`<agyHome>`、`<dataDir>`)。session 不存在、根目录(`cwd` 或产物目录)在磁盘上不存在、目标不存在,都是 `-32002`。读不了的是 `-32602`,`data.reason` 为 `unreadable`。
 
 `_cycle/fs/list`,参数 `{sessionId, path}`,响应 `{root, path, entries: [{name, kind, link?, size?, ignored?}], truncated}`:
 
 - 只列一层(懒加载),不递归。`root` 是 session 的 `cwd`(和 `_cycle/files/search` 的 `root` 一样),`path` 是请求的 `path`。目标不是文件夹以 `-32602` 拒绝,`data.reason` 为 `not_a_folder`。
-- `kind`:`"file"`、`"folder"`,或 `"other"`(指向 `cwd` 外面、或已断开的符号链接，以及设备、管道、socket 这类):`other` 只列出，不能打开。符号链接带 `link: true`,`kind` 是它指向的东西的。`size` 只有文件有，单位字节。
+- `kind`:`"file"`、`"folder"`,或 `"other"`(指向 `cwd` 外面——包括指向同仓库其他 worktree、或已断开的符号链接，以及设备、管道、socket 这类):`other` 只列出，不能在目录树中打开(注:指向同仓库其他 worktree 的符号链接在已信任仓库下可通过 `_cycle/fs/read` 直接读取，但 `_cycle/fs/list` 仍按 `cwd` 边界标为 `other`)。符号链接带 `link: true`,`kind` 是它指向的东西的。`size` 只有文件有，单位字节。
 - `.git` 不列。名字以 `.` 开头的照常列出，显不显示由客户端决定。
 - `ignored: true` 表示按 git 的忽略规则被忽略(客户端画淡，不藏)。只在 `cwd` 位于 git 仓库里、且**仓库的根目录被信任**时给:git 读的是仓库的配置，所以看的是仓库根目录的信任，不是 `cwd` 的(规则见下面"信任文件夹"和决定笔记);其余情况一律不带这个字段，客户端把缺失当作"不知道",不是"没被忽略"。
 - 排序：文件夹在前，其余在后；同类按名字，不分大小写，同序的以字节序为准。
