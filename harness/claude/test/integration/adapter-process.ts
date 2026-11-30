@@ -34,6 +34,21 @@ export type Options = {
 };
 
 /**
+ * Whether a session update marks a turn's end (`state: "idle"` with a `stopReason`).
+ * `session/resume` also sends an idle `state_update` without `stopReason` to report the session's
+ * current state; that notification can arrive after `resume` resolves and must not resolve a
+ * subsequent `idle()` waiter before the prompted turn finishes.
+ */
+export const isTurnIdle = (update: SessionUpdate): boolean => {
+  const state = update as { sessionUpdate?: string; state?: string; stopReason?: string };
+  return (
+    state.sessionUpdate === "state_update" &&
+    state.state === "idle" &&
+    state.stopReason !== undefined
+  );
+};
+
+/**
  * Starts the adapter as its own process, as the daemon will, with an explicit environment and
  * nothing inherited, and speaks ACP v2 to it over stdio. Resolves when `body` is done.
  */
@@ -73,8 +88,7 @@ export const withAdapter = async <T>(
   const app = client()
     .onNotification(methods.client.session.update, ({ params }) => {
       updates.push(params.update);
-      const update = params.update as { sessionUpdate: string; state?: string };
-      if (update.sessionUpdate === "state_update" && update.state === "idle") {
+      if (isTurnIdle(params.update)) {
         for (const resolve of waiting.splice(0)) resolve(params.update);
       }
     })
