@@ -17,15 +17,8 @@ COPY packages/protocol/package.json ./packages/protocol/package.json
 
 # Resolve runtime external deps (zod, @agentclientprotocol/sdk) at the exact catalog versions pinned in
 # the root package.json, and link workspace packages (@cycle/loop, @cycle/client, @cycle/protocol).
-RUN bun -e '
-  const pkg = await Bun.file("package.json").json();
-  const catalog = pkg.workspaces.catalog;
-  const deps = {
-    zod: catalog.zod,
-    "@agentclientprotocol/sdk": catalog["@agentclientprotocol/sdk"],
-  };
-  await Bun.write("/deps/package.json", JSON.stringify({ private: true, dependencies: deps }, null, 2) + "\n");
-' \
+RUN mkdir -p /deps \
+    && bun -e 'const c=(await Bun.file("package.json").json()).workspaces.catalog; await Bun.write("/deps/package.json", JSON.stringify({private:true,dependencies:{zod:c.zod,"@agentclientprotocol/sdk":c["@agentclientprotocol/sdk"]}})+"\n");' \
     && cd /deps \
     && bun install --production --ignore-scripts \
     && mkdir -p /deps/node_modules/@cycle \
