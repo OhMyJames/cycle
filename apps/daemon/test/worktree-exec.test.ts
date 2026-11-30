@@ -1,0 +1,208 @@
+import { expect, test } from "bun:test";
+import { realpath, stat, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  type WorktreeVerifyParams,
+  type WorktreeVerifyResult,
+  worktreeVerify,
+} from "@cycle/protocol";
+import { Daemon } from "../src/index.ts";
+import { createWorktree } from "../src/worktree.ts";
+import { connectClient } from "./client.ts";
+import { fakeAgent } from "./fake-agent.ts";
+import { daemonHarness, gitIn, tempDir } from "./support.ts";
+
+let dir: string;
+const open = daemonHarness<{ close(): unknown }>((made) => {
+  dir = made;
+});
+
+const setupWorktree = async () => {
+  const { dir: raw, dispose } = await tempDir();
+  open.push({ close: dispose });
+  const repo = await realpath(raw);
+  gitIn(repo, "init", "-q", "-b", "main");
+  await writeFile(join(repo, "a.txt"), "hello\n");
+  gitIn(repo, "add", "-A");
+  gitIn(repo, "commit", "-q", "-m", "init");
+  const wt = await createWorktree(repo, { name: "exec-wt" });
+  return { repo, wt };
+};
+
+const verifyCall = (
+  c: Awaited<ReturnType<typeof connectClient>>,
+  params: WorktreeVerifyParams,
+): Promise<WorktreeVerifyResult> =>
+  c.agent.request(worktreeVerify.name as never, params as never) as Promise<WorktreeVerifyResult>;
+
+test("_cycle/worktree/verify runs in isolated HOME with shared caches and strips daemon credentials", async () => {
+  const { wt } = await setupWorktree();
+  const prevGh = process.env.GH_TOKEN;
+  const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+  const prevSecret = process.env.CYCLE_TEST_SECRET_TOKEN;
+  process.env.GH_TOKEN = "ghp_0123456789abcdef0123456789abcdef0123";
+  process.env.ANTHROPIC_API_KEY = "sk-ant-secretvalue1234567890";
+  process.env.CYCLE_TEST_SECRET_TOKEN = "super-secret-value";
+  try {
+    const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
+    open.push(daemon);
+    const c = await connectClient(daemon);
+
+    const res = await verifyCall(c, {
+      cwd: wt.path,
+      runKey: "CYC-594",
+      argv: [
+        "bun",
+        "-e",
+        [
+          "console.log(JSON.stringify({",
+          "  home: process.env.HOME,",
+          "  bunCache: process.env.BUN_INSTALL_CACHE_DIR,",
+          "  playwright: process.env.PLAYWRIGHT_BROWSERS_PATH,",
+          "  electron: process.env.ELECTRON_CACHE,",
+          "  ci: process.env.CI,",
+          "  gh: process.env.GH_TOKEN ?? null,",
+          "  anthropic: process.env.ANTHROPIC_API_KEY ?? null,",
+          "  secret: process.env.CYCLE_TEST_SECRET_TOKEN ?? null,",
+          "}));",
+        ].join("\n"),
+      ],
+      timeoutMs: 15_000,
+    });
+    expect(res.code).toBe(0);
+    expect(res.timedOut).toBe(false);
+    const env = JSON.parse(res.output.trim()) as Record<string, string | null>;
+    const realDataDir = await realpath(dir);
+    expect(await realpath(env.home ?? "")).toBe(join(realDataDir, "executor-home", "CYC-594"));
+    expect(await realpath(env.bunCache ?? "")).toBe(join(realDataDir, "executor-cache", "bun"));
+    expect(await realpath(env.playwright ?? "")).toBe(
+      join(realDataDir, "executor-cache", "ms-playwright"),
+    );
+    expect(await realpath(env.electron ?? "")).toBe(
+      join(realDataDir, "executor-cache", "electron"),
+    );
+    expect(env.ci).toBe("1");
+    expect(env.gh).toBeNull();
+    expect(env.anthropic).toBeNull();
+    expect(env.secret).toBeNull();
+    expect((await stat(join(dir, "executor-home", "CYC-594"))).mode & 0o777).toBe(0o700);
+  } finally {
+    if (prevGh === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = prevGh;
+    if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropic;
+    if (prevSecret === undefined) delete process.env.CYCLE_TEST_SECRET_TOKEN;
+    else process.env.CYCLE_TEST_SECRET_TOKEN = prevSecret;
+  }
+});
+
+test("_cycle/worktree/verify redacts credentials in output and terminates timed-out process groups", async () => {
+  const { wt } = await setupWorktree();
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
+  open.push(daemon);
+  const c = await connectClient(daemon);
+
+  // Redacts credential-shaped tokens printed by the command.
+  const leaked = await verifyCall(c, {
+    cwd: wt.path,
+    runKey: "CYC-594-redact",
+    argv: [
+      "bun",
+      "-e",
+      'console.log("token=ghp_0123456789abcdef0123456789abcdef0123"); process.exit(2);',
+    ],
+    timeoutMs: 10_000,
+  });
+  expect(leaked.code).toBe(2);
+  expect(leaked.timedOut).toBe(false);
+  expect(leaked.output).not.toContain("ghp_0123456789abcdef0123456789abcdef0123");
+  expect(leaked.output).toContain("[redacted]");
+
+  // Kills process group (including child process) on timeout.
+  const pidFile = join(wt.path, "grandchild.pid");
+  const timed = await verifyCall(c, {
+    cwd: wt.path,
+    runKey: "CYC-594-timeout",
+    argv: [
+      "bun",
+      "-e",
+      `const child = Bun.spawn(["bun", "-e", "setInterval(() => {}, 1000)"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+       await Bun.write(${JSON.stringify(pidFile)}, String(child.pid));
+       await new Promise(() => {});`,
+    ],
+    timeoutMs: 400,
+  });
+  expect(timed.timedOut).toBe(true);
+  expect(timed.code).not.toBe(0);
+  // Give the OS a moment to reap the killed grandchild.
+  await Bun.sleep(150);
+  const pidText = await Bun.file(pidFile)
+    .text()
+    .catch(() => "");
+  if (pidText !== "") {
+    const pid = Number(pidText.trim());
+    let alive = false;
+    try {
+      process.kill(pid, 0);
+      alive = true;
+    } catch {
+      alive = false;
+    }
+    expect(alive).toBe(false);
+  }
+});
+
+test("_cycle/worktree/verify rejects non-allowlisted commands, main checkout, and unmanaged paths", async () => {
+  const { repo, wt } = await setupWorktree();
+  const { dir: outside, dispose: disposeOutside } = await tempDir();
+  open.push({ close: disposeOutside });
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
+  open.push(daemon);
+  const c = await connectClient(daemon);
+
+  // Disallowed executables.
+  for (const argv of [
+    ["sh", "-c", "echo hi"],
+    ["/bin/sh", "-c", "id"],
+    ["node", "-e", "console.log(1)"],
+    ["git", "status"],
+  ] as [string, ...string[]][]) {
+    await expect(
+      verifyCall(c, { cwd: wt.path, runKey: "CYC-1", argv, timeoutMs: 5_000 }),
+    ).rejects.toMatchObject({ code: -32602, data: { reason: "command_not_allowed" } });
+  }
+
+  // Main checkout is rejected (not a worktree).
+  await expect(
+    verifyCall(c, { cwd: repo, runKey: "CYC-1", argv: ["bun", "--version"], timeoutMs: 5_000 }),
+  ).rejects.toMatchObject({ code: -32602, data: { reason: "not_a_worktree" } });
+
+  // Non-git directory is rejected.
+  await expect(
+    verifyCall(c, { cwd: outside, runKey: "CYC-1", argv: ["bun", "--version"], timeoutMs: 5_000 }),
+  ).rejects.toMatchObject({ code: -32602, data: { reason: "not_a_worktree" } });
+
+  // Unmanaged worktree created outside .agents/worktree is rejected.
+  const unmanaged = join(outside, "stray-wt");
+  gitIn(repo, "worktree", "add", "-b", "stray-branch", unmanaged, "main");
+  await expect(
+    verifyCall(c, {
+      cwd: unmanaged,
+      runKey: "CYC-1",
+      argv: ["bun", "--version"],
+      timeoutMs: 5_000,
+    }),
+  ).rejects.toMatchObject({ code: -32602, data: { reason: "not_a_worktree" } });
+
+  // Symlink pointing at main checkout is rejected.
+  const linkToMain = join(repo, ".agents", "worktree", "escape-link");
+  await symlink(repo, linkToMain);
+  await expect(
+    verifyCall(c, {
+      cwd: linkToMain,
+      runKey: "CYC-1",
+      argv: ["bun", "--version"],
+      timeoutMs: 5_000,
+    }),
+  ).rejects.toMatchObject({ code: -32602, data: { reason: "not_a_worktree" } });
+});
