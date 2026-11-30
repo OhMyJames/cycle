@@ -333,6 +333,9 @@ test("active _cycle/worktree/verify is tracked in activity/update checks and kil
   const killDeadline1 = Date.now() + 5_000;
   while (pidAlive(pid1) && Date.now() < killDeadline1) await Bun.sleep(30);
   expect(pidAlive(pid1)).toBe(false);
+  // The tracker entry is released once the aborted run settles, which can land just after the process is gone.
+  const idleDeadline1 = Date.now() + 5_000;
+  while (daemon.activity().length > 0 && Date.now() < idleDeadline1) await Bun.sleep(20);
   expect(daemon.activity()).toEqual([]);
   // Quiet window applies after worktree-exec settles; drainedForUpdate becomes true immediately.
   expect(await daemon.drainedForUpdate()).toBe(true);

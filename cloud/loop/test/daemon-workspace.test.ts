@@ -44,6 +44,11 @@ afterEach(async () => {
 const gitEnv = (): Record<string, string> => ({
   PATH: process.env.PATH ?? "/usr/bin:/bin",
   GIT_CONFIG_NOSYSTEM: "1",
+  // CI runners have no global git identity; commits made by these helpers must not depend on one.
+  GIT_AUTHOR_NAME: "test",
+  GIT_AUTHOR_EMAIL: "test@example.com",
+  GIT_COMMITTER_NAME: "test",
+  GIT_COMMITTER_EMAIL: "test@example.com",
 });
 
 const runGit = async (cwd: string, args: string[]) => {
