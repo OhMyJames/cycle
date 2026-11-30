@@ -85,7 +85,10 @@ export const codexHarness: Harness = {
           CYCLE_ADAPTER_CONFIG: JSON.stringify({
             env,
             sessionEnv,
-            denyRead: protectedFiles(dataDir),
+            denyRead: protectedFiles(
+              dataDir,
+              config.executor?.tokenFile !== undefined ? [config.executor.tokenFile] : [],
+            ),
             codexExecutable: settings.executable,
             ...(own !== undefined ? { providers: own } : {}),
           }),

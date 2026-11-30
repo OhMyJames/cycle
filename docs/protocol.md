@@ -1553,3 +1553,41 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 - **路径底线职责**:推送前在 `delivery.git` 运行 `floor.ts` 检查属于告警/可观测性(写 `push_floor_hit` 事件及按 `(project, branch, headSha)` 去重的 supervisor 通知),强制人工合并仍由合并门禁执行。
 - **Codex `read-only` 沙箱限制**:Codex 的 9 个只读角色均进入原生 `read-only` 沙箱(禁止一切文件系统写入),且 `policy.ts` 对只读角色拒绝 `bun test` 与写操作升级;QA/Review 会话依赖 Loop 经 `_cycle/worktree/verify` 产出的确定性验证结果,不依赖在 Codex 沙箱内写临时文件或缓存。
 - **验收测试覆盖映射**:验收标准 4 的 Claude `PreToolUse` 守卫由 `harness/claude/test/loop-guard.test.ts` 覆盖,Codex `read-only` 模式由 `cloud/loop/test/sessions.test.ts` 覆盖(`harness/claude` 不跨越包边界导入 `cloud/loop`);验收标准 6 的配置校验与 daemon/local 上下文切换由 `cloud/loop/test/config-file.test.ts`、`cloud/loop/test/daemon-workspace.test.ts` 与 `cloud/loop/test/e2e-isolation.test.ts` 共同覆盖。
+
+## 20. 算力机外连与窄门卫(`ExecutorFacing`,CYC-595)
+
+常驻算力机上的 `daemon` 可通过 `<dataDir>/config.json` 的可选 `executor` 配置段主动向 `cloud/gateway` 建立出站 WebSocket 长连接,承接云端 Loop 控制面下发的自动化任务,并与本机私人会话和凭据严格隔离。
+
+### 配置与凭证保护
+
+- `config.json` 新增可选 `executor` 段:
+  - `gatewayUrl`:网关基础地址(沿用 §18 `GatewayBaseUrlSchema`:仅允许 `https:` 或回环 `http:`,不含 query/fragment/凭据,去末尾 `/`)。
+  - `token` / `tokenFile`:管理员经网关 MCP `mint_executor_token` 签发的 `cyc_gw_` 专用执行令牌(带 `loop:executor` scope)。省略两者时默认读取 `<dataDir>/executor.token`;读取 `tokenFile` 前自动收紧为 `0600`。
+  - `repos`:可选的 `<owner>/<repo>` → 本机绝对路径映射表,键名须为合法仓库 slug(不含 `..` 或保留名)。
+- `<dataDir>/executor.token` 以及显式配置的 `executor.tokenFile` 均列入 `protectedFiles`,禁止向任何 Agent 暴露;令牌不进日志、不进错误消息、不进 Agent 环境变量。
+
+### 传输与重连
+
+- 端点:将 `gatewayUrl` 的 `https:`/`http:` 转为 `wss:`/`ws:` 后拼 `/loop/executor`,握手携带 `Authorization: Bearer <token>`。
+- 帧格式:WebSocket 文本帧承载与 L1 相同的 NDJSON JSON-RPC 流(`cloud/gateway` 侧 `CycleClient` 为客户端,`daemon` 侧 `ExecutorFacing` 为服务端)。
+- 断线重连:连接断开后按指数退避重连(每次重连重新读取 `tokenFile` 以支持令牌轮换);进入自更新 `draining` 状态时暂停接新单(现有在途 turn 仍可在已建连接上跑完,断开后在 draining 期间不再重连),停止 `daemon` 时主动关闭连接。
+
+### 虚拟仓库标识(`@repo/<owner>/<repo>`)
+
+- 在外连通道的 `session/new`(`cwd`)与 `_cycle/worktree/git`(`has_commit`/`import_bundle`/`remove` 的 `repoRoot`)中,控制面可传逻辑标识 `@repo/<owner>/<repo>`。
+- 解析顺序:优先查 `executor.repos["<owner>/<repo>"]`;未配置时自动在 `<dataDir>/executor-repos/<owner>/<repo>` 创建 `0700` 目录并执行无凭据 `git init -q` 初始化空仓,用于承接 `import_bundle` 与创建受管 worktree。
+- 外连通道同时拒绝任何落在受管仓库列表(`executor.repos` 与 `<dataDir>/executor-repos/`)之外的绝对路径。
+
+### 窄门卫隔离(`ExecutorFacing`)
+
+外连通道不挂载桌面端完整接口,仅物理注册 Loop 执行所需的最小方法集;其余方法一律返回 JSON-RPC `-32601`(Method not found):
+
+- **允许注册**:
+  - 连接:`initialize`(仅声明 `replay`、`agents`、`sessionOps: ["delete", "rename"]`、`worktrees`、`worktreeExec`、`sessionPlugins`、`selfUpdate`、`selfUpdateDrain`)。
+  - 会话:`session/new`、`session/list`、`session/resume`、`session/prompt`、`session/cancel`、`_cycle/prompt/ack_return`、`_cycle/prompt/dequeue`、`session/set_config_option`、`session/close`、`session/delete`、`_cycle/session/set_title`。
+    - `session/new` 强制要求 `_meta["cycle/origin"].kind === "loop"`,禁止携带 `_meta["cycle/environment"]`,校验 `cwd` 属于受管仓库/受管 worktree、`additionalDirectories` 仅限 `<dataDir>/executor-context/` 或受管仓库/worktree,并在 `draining` 时以 `DaemonStopped`(`-32018`)拒绝接新单。
+    - `session/list` 仅返回 `origin.kind === "loop"` 的会话;其余会话操作对非 `loop` 会话一律返回 `RESOURCE_NOT_FOUND`(`-32002`),不泄露私人会话存在与否。
+  - Agent 只读查询:`_cycle/agents/list`、`_cycle/daemon/update/read`。
+  - 工作区受控执行:`_cycle/worktree/verify`、`_cycle/worktree/git`、`_cycle/worktree/context`,均校验目标仓库/worktree 属于受管仓库集合。
+- **物理拒绝(不注册)**:`_cycle/terminal/*`、`_cycle/folders/*`、`_cycle/files/*`、`_cycle/fs/*`、`_cycle/diff/*`、`_cycle/search/*`、`_cycle/connectors/*`、`_cycle/plugins/*`、`_cycle/agent_auth/*`、`_cycle/agent_setup/*`、`_cycle/agent/defaults/*`、`_cycle/agent/prewarm`、`_cycle/plan_usage/read`、`_cycle/gateway/*`、`_cycle/providers/*`、`_cycle/team/*`、`_cycle/vault/*`、`_cycle/trust/*`、`_cycle/storage/*`。
+- **广播隔离**:外连连接不接收面向桌面端的全局广播(如终端变更、会话列表变更、凭证/连接器/插件/提供方变更),仅接收其已附着 `loop` 会话的 `session/update`、`request_resolved` 以及 `_cycle/daemon/update`。

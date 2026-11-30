@@ -36,8 +36,14 @@ const deliver = (core: Core, session: Session, attachment: Attachment) => {
   };
 };
 
-export const registerAttach = (app: AgentApp, core: Core, me: Me): void => {
+export const registerAttach = (
+  app: AgentApp,
+  core: Core,
+  me: Me,
+  options: { checkSession?: (sessionId: string) => void } = {},
+): void => {
   app.onRequest(methods.agent.session.resume, async ({ params }) => {
+    options.checkSession?.(params.sessionId);
     const session = await core.session(params.sessionId);
     const raw = params.replayFrom as { type?: string } | null | undefined;
     let after = session.log.lastSeq();

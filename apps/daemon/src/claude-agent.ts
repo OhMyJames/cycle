@@ -217,7 +217,10 @@ export const claudeHarness: Harness = {
             env: claudeEnv(config.claude, dataDir, inherited),
             ...(sessionEnvFile !== undefined ? { sessionEnvFile } : {}),
             // The secrets are kept from Claude's file tools always, and from its commands when there is one to keep.
-            denyRead: protectedFiles(dataDir),
+            denyRead: protectedFiles(
+              dataDir,
+              config.executor?.tokenFile !== undefined ? [config.executor.tokenFile] : [],
+            ),
             sandboxDenied: hasSecrets(dataDir),
             ...(loopRole !== undefined ? { loopRole } : {}),
             warmStart: runtime.warmStart,

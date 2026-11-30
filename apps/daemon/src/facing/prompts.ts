@@ -17,9 +17,15 @@ import { firstTitle } from "../first-title.ts";
 import { HISTORY_NOT_SAVED } from "../session.ts";
 import { type Core, cycleOn, type Me } from "./core.ts";
 
-export const registerPrompts = (app: AgentApp, core: Core, me: Me): void => {
+export const registerPrompts = (
+  app: AgentApp,
+  core: Core,
+  me: Me,
+  options: { checkSession?: (sessionId: string) => void } = {},
+): void => {
   const cycle = cycleOn(app, core.log);
   app.onRequest(methods.agent.session.prompt, async ({ params }) => {
+    options.checkSession?.(params.sessionId);
     const session = await core.session(params.sessionId);
     // A turn that could not be written down is not started: it would be lost on the next restart.
     if (session.historyError !== undefined) throw logUnavailable(session.id, session.historyError);
@@ -99,6 +105,13 @@ export const registerPrompts = (app: AgentApp, core: Core, me: Me): void => {
   });
 
   app.onNotification(methods.agent.session.cancel, async ({ params }) => {
+    if (options.checkSession !== undefined) {
+      try {
+        options.checkSession(params.sessionId);
+      } catch {
+        return;
+      }
+    }
     const session = core.sessions.get(params.sessionId);
     if (session === undefined) return;
     // ACP: every pending permission request is answered "cancelled" when a turn is cancelled.
@@ -115,11 +128,13 @@ export const registerPrompts = (app: AgentApp, core: Core, me: Me): void => {
   });
 
   cycle(promptAckReturn, async ({ sessionId, returnId }) => {
+    options.checkSession?.(sessionId);
     return {
       acknowledged: await core.ackReturn(await core.session(sessionId), me(), returnId),
     };
   });
   cycle(promptDequeue, async (params) => {
+    options.checkSession?.(params.sessionId);
     const session = await core.session(params.sessionId);
     const at = session.queue.findIndex((entry) => entry.queueId === params.queueId);
     const [entry] = at < 0 ? [] : session.queue.splice(at, 1);

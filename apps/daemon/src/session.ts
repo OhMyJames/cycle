@@ -16,6 +16,8 @@ export type ClientConn = {
   ackReturns: boolean;
   /** Whether the client said, in `initialize`, that it takes `_cycle/daemon/update` (`META.updateNotify`). */
   updateNotify: boolean;
+  /** True for outbound cloud Loop executor connections (`ExecutorFacing`): skips desktop-only broadcasts. */
+  readonly executor?: boolean;
 };
 
 /** A client watching one session: what it is sent comes through the session's log. */
