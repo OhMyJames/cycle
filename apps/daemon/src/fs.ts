@@ -3,9 +3,10 @@
 // commands here, so a link looked at a moment ago may lead elsewhere now.
 import { constants, type Dirent, type Stats } from "node:fs";
 import { type FileHandle, lstat, open, readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { FS_LIMITS, type FsEntry, type FsList, type FsRead } from "@cycle/protocol";
 import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
+import { worktreeRootsOf } from "./git.ts";
 import { within } from "./trust-file.ts";
 
 /** How many links are looked into at once. */
@@ -126,7 +127,7 @@ export const listFolder = async (
     const before = await stat(real);
     if (!before.isDirectory()) throw refused(path, "not_a_folder", "That is not a folder");
     items = await readdir(real, { withFileTypes: true });
-    await stillInside(root, real, before, path);
+    await stillInside([root], real, before, path);
   } catch (error) {
     if (error instanceof RpcError) throw error;
     throw refused(path, "unreadable", "It cannot be read");
@@ -180,12 +181,15 @@ export const looksLikeText = (head: Uint8Array): boolean => {
   }
 };
 
+const withinAny = (path: string, roots: readonly string[]): boolean =>
+  roots.some((root) => within(path, root));
+
 /**
- * What was opened or listed is what was checked: still inside the folder, and the same thing (`dev` and `ino`) that the
- * real path names now, not something a link swapped in meanwhile led to. The agent runs commands here.
+ * What was opened or listed is what was checked: still inside an allowed root, and the same thing (`dev` and `ino`)
+ * that the real path names now, not something a link swapped in meanwhile led to. The agent runs commands here.
  */
 const stillInside = async (
-  root: string,
+  roots: readonly string[],
   real: string,
   opened: Stats,
   path: string,
@@ -196,7 +200,7 @@ const stillInside = async (
   if (
     again === undefined ||
     now === undefined ||
-    !within(again, root) ||
+    !withinAny(again, roots) ||
     now.dev !== opened.dev ||
     now.ino !== opened.ino
   )
@@ -214,18 +218,18 @@ export const readAt = async (
 };
 
 /**
- * A plain file inside an already-verified canonical `root`, opened without following a last link and without waiting on
- * a pipe, then checked again to be the same file inside `root`. `use` reads through the handle, which is closed after.
+ * A plain file at an already-verified canonical `real` path inside `roots`, opened without following a last link and
+ * without waiting on a pipe, then checked again to be the same file inside `roots`. `use` reads through the handle,
+ * which is closed after.
  */
-const withFileInRoot = async <T>(
-  root: string,
-  segments: readonly string[],
+const openFileInRoots = async <T>(
+  roots: readonly string[],
+  real: string,
   path: string,
   use: (handle: FileHandle, opened: Stats) => Promise<T>,
   outsideMessage = OUTSIDE_FOLDER,
 ): Promise<T> => {
-  const { real } = await confineInRoot(root, segments, path, outsideMessage);
-  if (real === root) throw refused(path, "not_a_file", "That is not a file");
+  if (roots.includes(real)) throw refused(path, "not_a_file", "That is not a file");
   let handle: FileHandle;
   try {
     // Not blocking: a pipe would wait for a writer before it even opened.
@@ -241,7 +245,7 @@ const withFileInRoot = async <T>(
     const opened = await handle.stat();
     // A pipe or a device would never end: only plain files are read.
     if (!opened.isFile()) throw refused(path, "not_a_file", "That is not a file");
-    await stillInside(root, real, opened, path, outsideMessage);
+    await stillInside(roots, real, opened, path, outsideMessage);
     return await use(handle, opened);
   } catch (error) {
     if (error instanceof RpcError) throw error;
@@ -249,6 +253,21 @@ const withFileInRoot = async <T>(
   } finally {
     await handle.close();
   }
+};
+
+/**
+ * A plain file inside an already-verified canonical `root`, opened without following a last link and without waiting on
+ * a pipe, then checked again to be the same file inside `root`. `use` reads through the handle, which is closed after.
+ */
+const withFileInRoot = async <T>(
+  root: string,
+  segments: readonly string[],
+  path: string,
+  use: (handle: FileHandle, opened: Stats) => Promise<T>,
+  outsideMessage = OUTSIDE_FOLDER,
+): Promise<T> => {
+  const { real } = await confineInRoot(root, segments, path, outsideMessage);
+  return openFileInRoots([root], real, path, use, outsideMessage);
 };
 
 /**
@@ -300,8 +319,71 @@ const readOpenFile = async (
   return { ...head, kind: "text", text, offset, next };
 };
 
-export const readFile = (cwd: string, path: string, offset = 0): Promise<FsRead> =>
-  withFileInside(cwd, path, (handle, opened) => readOpenFile(path, offset, handle, opened));
+/**
+ * Resolves `path` in `root`, falling back to other worktrees of the same git repository (`git worktree list`) when
+ * missing from `root` or reached via a link into a sibling worktree. Refuses anything outside `root` and those
+ * worktree roots.
+ */
+const resolveInWorktrees = async (
+  root: string,
+  segments: readonly string[],
+  path: string,
+): Promise<{ roots: readonly string[]; real: string }> => {
+  let primaryError: NodeJS.ErrnoException | undefined;
+  let primaryReal: string | undefined;
+  try {
+    primaryReal = await realpath(join(root, ...segments));
+  } catch (error) {
+    primaryError = error as NodeJS.ErrnoException;
+  }
+  if (primaryReal !== undefined && within(primaryReal, root)) {
+    return { roots: [root], real: primaryReal };
+  }
+  if (
+    primaryError !== undefined &&
+    primaryError.code !== "ENOENT" &&
+    primaryError.code !== "ENOTDIR"
+  ) {
+    throw refused(path, "unreadable", "It cannot be read");
+  }
+  const worktrees = await worktreeRootsOf(root);
+  const allowed = [root, ...worktrees.filter((wt) => wt !== root)];
+  if (primaryReal !== undefined) {
+    if (!withinAny(primaryReal, allowed)) throw refused(path, "outside", OUTSIDE_FOLDER);
+    return { roots: allowed, real: primaryReal };
+  }
+  const ownWorktree = worktrees.find((wt) => within(root, wt));
+  const relFromOwn =
+    ownWorktree !== undefined && ownWorktree !== root ? relative(ownWorktree, root) : "";
+  for (const wt of worktrees) {
+    if (wt === root || wt === ownWorktree) continue;
+    const candidates =
+      relFromOwn !== ""
+        ? [join(wt, relFromOwn, ...segments), join(wt, ...segments)]
+        : [join(wt, ...segments)];
+    for (const candidate of candidates) {
+      let real: string;
+      try {
+        real = await realpath(candidate);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        throw refused(path, "unreadable", "It cannot be read");
+      }
+      if (!withinAny(real, allowed)) throw refused(path, "outside", OUTSIDE_FOLDER);
+      return { roots: allowed, real };
+    }
+  }
+  throw notFound(path);
+};
+
+export const readFile = async (cwd: string, path: string, offset = 0): Promise<FsRead> => {
+  const { root, segments } = await resolveRoot(cwd, path);
+  const { roots, real } = await resolveInWorktrees(root, segments, path);
+  return openFileInRoots(roots, real, path, (handle, opened) =>
+    readOpenFile(path, offset, handle, opened),
+  );
+};
 
 /**
  * A file inside a session's read-only artifact directory (docs/protocol.md §8 "浏览和预览文件"): the same confinement,

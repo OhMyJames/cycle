@@ -1,7 +1,7 @@
 // Git, as the daemon runs it to look at a session's folder: only for a repository the person trusts, since a repository's
 // own configuration can make git run commands (.agents/notes/2026-11-22-files-and-diff-sources.md), and even then with
 // what can be turned off turned off, an environment it is given rather than the daemon's, and a time limit.
-import { lstat } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 /** What git may run for: a listing waits on it. */
@@ -153,4 +153,28 @@ export const ignoredNames = async (
       .filter((name) => name !== "")
       .map((name) => (name.startsWith("./") ? name.slice(2) : name)),
   );
+};
+
+/**
+ * Canonical real paths of all non-bare worktrees of the git repository `dir` is in (`git worktree list --porcelain`).
+ * Empty when `dir` is not in a git repository or git cannot say.
+ */
+export const worktreeRootsOf = async (dir: string): Promise<string[]> => {
+  const repository = await repositoryOf(dir);
+  if (repository === undefined) return [];
+  const result = await runGit(dir, repository, ["worktree", "list", "--porcelain"]);
+  if (result === undefined || result.code !== 0) return [];
+  const text = new TextDecoder().decode(result.stdout);
+  const paths: string[] = [];
+  for (const block of text.split("\n\n")) {
+    let path: string | undefined;
+    let bare = false;
+    for (const line of block.split("\n")) {
+      if (line.startsWith("worktree ")) path = line.slice(9);
+      else if (line === "bare") bare = true;
+    }
+    if (path !== undefined && !bare) paths.push(path);
+  }
+  const resolved = await Promise.all(paths.map((p) => realpath(p).catch(() => undefined)));
+  return [...new Set(resolved.filter((p): p is string => p !== undefined))];
 };

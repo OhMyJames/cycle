@@ -261,3 +261,116 @@ test("_cycle/fs/read scope: 'artifact' resolves brain/<agentSessionId> when agen
     text: "# From agentSessionId\n",
   });
 });
+
+test("_cycle/fs/read reads files from another worktree of the same repository while refusing outside and unrelated-repo paths", async () => {
+  const { dir: base, dispose: disposeBase } = await tempDir();
+  try {
+    const baseReal = await realpath(base);
+    const mainRepo = join(baseReal, "cycle");
+    const siblingWt = join(baseReal, "cycle-artifact-demo");
+    const otherRepo = join(baseReal, "other-repo");
+    const outsideDir = join(baseReal, "outside");
+    await mkdir(mainRepo, { recursive: true });
+    await mkdir(otherRepo, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+
+    // Set up main repo with an initial commit so git worktree add works.
+    await writeFile(join(mainRepo, "README.md"), "# Main\n");
+    gitIn(mainRepo, "init", "-q");
+    gitIn(mainRepo, "add", "README.md");
+    gitIn(mainRepo, "commit", "-q", "-m", "init");
+
+    // Agent creates a sibling worktree outside .agents/worktree/ and writes a file there.
+    gitIn(mainRepo, "worktree", "add", "-q", "-b", "demo/artifact-review", siblingWt);
+    await mkdir(join(siblingWt, "docs"), { recursive: true });
+    await writeFile(join(siblingWt, "docs", "spec-artifacts.md"), "# Spec Artifacts\n");
+    await writeFile(join(siblingWt, "README.md"), "# Worktree Version\n");
+
+    // Unrelated repo and outside directory.
+    await writeFile(join(otherRepo, "other.md"), "# Other Repo\n");
+    gitIn(otherRepo, "init", "-q");
+    gitIn(otherRepo, "add", "other.md");
+    gitIn(otherRepo, "commit", "-q", "-m", "init");
+    await writeFile(join(outsideDir, "secret.txt"), "top-secret\n");
+
+    // Symlinks: one into the same-repo worktree (allowed), others escaping (refused).
+    await symlink(
+      join(siblingWt, "docs", "spec-artifacts.md"),
+      join(mainRepo, "link-to-worktree.md"),
+    );
+    await symlink(join(outsideDir, "secret.txt"), join(mainRepo, "link-to-outside.txt"));
+    await symlink(join(otherRepo, "other.md"), join(mainRepo, "link-to-other-repo.md"));
+    await symlink(join(outsideDir, "secret.txt"), join(siblingWt, "wt-link-to-outside.txt"));
+    await symlink(join(otherRepo, "other.md"), join(siblingWt, "wt-link-to-other-repo.md"));
+
+    const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
+    open.push(daemon);
+    const c = await connectClient(daemon);
+    const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: mainRepo });
+    const read = (path: string) =>
+      c.agent.request("_cycle/fs/read" as never, { sessionId, path } as never);
+
+    // File written only in the sibling worktree is readable.
+    expect(await read("docs/spec-artifacts.md")).toMatchObject({
+      kind: "text",
+      path: "docs/spec-artifacts.md",
+      text: "# Spec Artifacts\n",
+      next: null,
+    });
+
+    // File present in both cwd and sibling worktree reads from cwd.
+    expect(await read("README.md")).toMatchObject({
+      kind: "text",
+      path: "README.md",
+      text: "# Main\n",
+      next: null,
+    });
+
+    // Symlink inside cwd pointing to the same-repo worktree is allowed.
+    expect(await read("link-to-worktree.md")).toMatchObject({
+      kind: "text",
+      path: "link-to-worktree.md",
+      text: "# Spec Artifacts\n",
+      next: null,
+    });
+
+    // Outside paths and unrelated repo paths are still refused.
+    await expect(read("other.md")).rejects.toMatchObject({ code: -32002 });
+    await expect(read("../cycle-artifact-demo/docs/spec-artifacts.md")).rejects.toMatchObject({
+      code: -32602,
+      data: expect.objectContaining({ reason: "invalid_path" }),
+    });
+    await expect(read(join(siblingWt, "docs", "spec-artifacts.md"))).rejects.toMatchObject({
+      code: -32602,
+      data: expect.objectContaining({ reason: "invalid_path" }),
+    });
+    for (const escaping of [
+      "link-to-outside.txt",
+      "link-to-other-repo.md",
+      "wt-link-to-outside.txt",
+      "wt-link-to-other-repo.md",
+    ]) {
+      await expect(read(escaping)).rejects.toMatchObject({
+        code: -32602,
+        data: expect.objectContaining({ reason: "outside" }),
+      });
+    }
+
+    // Also works when the session's cwd is a linked worktree and a file is written in main checkout.
+    await writeFile(join(mainRepo, "main-only.md"), "# Main Only\n");
+    const wtSession = await c.agent.request(methods.agent.session.new, { cwd: siblingWt });
+    expect(
+      await c.agent.request(
+        "_cycle/fs/read" as never,
+        { sessionId: wtSession.sessionId, path: "main-only.md" } as never,
+      ),
+    ).toMatchObject({
+      kind: "text",
+      path: "main-only.md",
+      text: "# Main Only\n",
+      next: null,
+    });
+  } finally {
+    await disposeBase();
+  }
+});
