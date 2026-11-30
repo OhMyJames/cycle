@@ -22,6 +22,7 @@ import {
 } from "streamdown";
 import { type CodeThemeId, codeTheme, themesOf } from "../code-theme.ts";
 import {
+  ARTIFACT_LINK_SCHEME,
   codeReference,
   FILE_LINK_SCHEME,
   type FileReference,
@@ -57,10 +58,14 @@ export const isSafeLink = (href: string | undefined): boolean => {
 
 /**
  * What lets a reply open the files it names in the Files tab: the session's folder, which a relative path is read from
- * and outside which nothing is opened, and how to open one. Given by the conversation; without it (a document previewed
- * in Files, a test) a path stays text.
+ * and outside which nothing is opened (except absolute/`file:` paths inside `artifactDir`, when the session has one),
+ * and how to open one. Given by the conversation; without it (a document previewed in Files, a test) a path stays text.
  */
-export type FileLinks = { root: string; open: (file: FileReference) => void };
+export type FileLinks = {
+  root: string;
+  artifactDir?: string | undefined;
+  open: (file: FileReference) => void;
+};
 export const FileLinksContext = createContext<FileLinks | undefined>(undefined);
 
 /** The words are a link's already: code in them is not a link of its own. */
@@ -79,13 +84,16 @@ const selectingIn = (element: Element): boolean => {
 function FileLink({ file, children }: { file: FileReference; children: ReactNode }) {
   const { t } = useI18n();
   const links = useContext(FileLinksContext);
+  const artifact = file.scope === "artifact";
+  const label = artifact ? t("files.showArtifactInFiles") : t("files.showInFiles");
   return (
     <InLink.Provider value={true}>
       <a
-        href={`${FILE_LINK_SCHEME}${encodeURI(file.path)}`}
+        href={`${artifact ? ARTIFACT_LINK_SCHEME : FILE_LINK_SCHEME}${encodeURI(file.path)}`}
         draggable={false}
         data-slot="file-link"
-        title={`${t("files.showInFiles")}: ${file.path}`}
+        data-scope={artifact ? "artifact" : undefined}
+        title={`${label}: ${file.path}`}
         onClick={(event) => {
           event.preventDefault();
           // A key press is never a selection's end.
@@ -131,7 +139,7 @@ function InlineCode({
   );
   const file =
     links !== undefined && !inLink && !streaming
-      ? codeReference(nodeText(node), links.root)
+      ? codeReference(nodeText(node), links.root, links.artifactDir)
       : undefined;
   return file !== undefined ? <FileLink file={file}>{code}</FileLink> : code;
 }
@@ -140,9 +148,12 @@ function SafeLink({ href, children }: { href?: string | undefined; children?: Re
   const store = useOptionalAppStore();
   const links = useContext(FileLinksContext);
   const streaming = useContext(Streaming);
-  // A path in the session's folder (relative, absolute or `file:`) opens in Files, once the reply is written; any other
-  // one is its words.
-  const file = links !== undefined && !streaming ? linkReference(href, links.root) : undefined;
+  // A path in the session's folder (relative, absolute or `file:`) or its artifact dir (absolute or `file:`) opens in
+  // Files, once the reply is written; any other one is its words.
+  const file =
+    links !== undefined && !streaming
+      ? linkReference(href, links.root, links.artifactDir)
+      : undefined;
   if (file !== undefined) return <FileLink file={file}>{children}</FileLink>;
   if (href === undefined || !isSafeLink(href))
     return <span data-slot="unsafe-link">{children}</span>;

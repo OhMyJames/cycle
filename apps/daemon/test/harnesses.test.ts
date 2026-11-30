@@ -31,9 +31,17 @@ test("every harness has what the daemon reads by its id: a section in config.jso
   // The agents are made in the registry's order: the first is what a session with none named gets.
   const settings = await AgentSettings.load(join(dir, "agent-settings.json"));
   const providers = await ModelProviders.load(join(dir, "providers.json"));
-  expect(agentsFor(config, dir, { PATH: "/bin" })(settings, providers).map((a) => a.id)).toEqual(
-    ids,
-  );
+  const built = agentsFor(config, dir, { PATH: "/bin" })(settings, providers);
+  expect(built.map((a) => a.id)).toEqual(ids);
+  for (const agent of built) {
+    if (agent.id === "agy") {
+      expect(agent.sessionArtifactDir?.("conv-1")).toBe(
+        join(dir, "agy", ".gemini", "antigravity-cli", "brain", "conv-1"),
+      );
+    } else {
+      expect(agent.sessionArtifactDir?.("conv-1")).toBeUndefined();
+    }
+  }
 });
 
 test("a second agent goes the whole way: listed, a session made with it, a prompt answered by its own adapter process, and resumed by the next daemon (CYCL-155)", async () => {

@@ -2,8 +2,8 @@
 // piece at a time, read-only, and never outside the folder. Every request finds the real path again: the agent runs
 // commands here, so a link looked at a moment ago may lead elsewhere now.
 import { constants, type Dirent, type Stats } from "node:fs";
-import { type FileHandle, open, readdir, realpath, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { type FileHandle, lstat, open, readdir, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { FS_LIMITS, type FsEntry, type FsList, type FsRead } from "@cycle/protocol";
 import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
 import { within } from "./trust-file.ts";
@@ -19,6 +19,9 @@ const IMAGES: Record<string, string> = {
   webp: "image/webp",
 };
 
+const OUTSIDE_FOLDER = "That is outside the session's folder";
+const OUTSIDE_ARTIFACT = "That is outside the session's artifact directory";
+
 const refused = (path: string, reason: string, message: string) =>
   new RpcError(INVALID_PARAMS, message, { path, reason });
 const notFound = (path: string) =>
@@ -33,18 +36,13 @@ export const segmentsOf = (path: string): string[] => {
   return segments;
 };
 
-/** The real paths of the folder and of `path` in it, or a refusal when `path` leads out of it. */
-export const confine = async (
-  cwd: string,
+/** The real path of `path` inside an already-resolved `root`, or a refusal when `path` leads out of it. */
+const confineInRoot = async (
+  root: string,
+  segments: readonly string[],
   path: string,
+  outsideMessage = OUTSIDE_FOLDER,
 ): Promise<{ root: string; real: string }> => {
-  const segments = segmentsOf(path);
-  let root: string;
-  try {
-    root = await realpath(cwd);
-  } catch {
-    throw notFound(path);
-  }
   let real: string;
   try {
     real = await realpath(join(root, ...segments));
@@ -54,8 +52,30 @@ export const confine = async (
     if (code === "ENOENT" || code === "ENOTDIR") throw notFound(path);
     throw refused(path, "unreadable", "It cannot be read");
   }
-  if (!within(real, root)) throw refused(path, "outside", "That is outside the session's folder");
+  if (!within(real, root)) throw refused(path, "outside", outsideMessage);
   return { root, real };
+};
+
+/** Resolves `cwd` to its canonical real path, rejecting invalid `path` segments up front. */
+const resolveRoot = async (
+  cwd: string,
+  path: string,
+): Promise<{ root: string; segments: string[] }> => {
+  const segments = segmentsOf(path);
+  try {
+    return { root: await realpath(cwd), segments };
+  } catch {
+    throw notFound(path);
+  }
+};
+
+/** The real paths of the folder and of `path` in it, or a refusal when `path` leads out of it. */
+export const confine = async (
+  cwd: string,
+  path: string,
+): Promise<{ root: string; real: string }> => {
+  const { root, segments } = await resolveRoot(cwd, path);
+  return confineInRoot(root, segments, path);
 };
 
 const byName = (a: FsEntry, b: FsEntry): number => {
@@ -164,7 +184,13 @@ export const looksLikeText = (head: Uint8Array): boolean => {
  * What was opened or listed is what was checked: still inside the folder, and the same thing (`dev` and `ino`) that the
  * real path names now, not something a link swapped in meanwhile led to. The agent runs commands here.
  */
-const stillInside = async (root: string, real: string, opened: Stats, path: string) => {
+const stillInside = async (
+  root: string,
+  real: string,
+  opened: Stats,
+  path: string,
+  outsideMessage = OUTSIDE_FOLDER,
+) => {
   const again = await realpath(real).catch(() => undefined);
   const now = again === undefined ? undefined : await stat(again).catch(() => undefined);
   if (
@@ -174,7 +200,7 @@ const stillInside = async (root: string, real: string, opened: Stats, path: stri
     now.dev !== opened.dev ||
     now.ino !== opened.ino
   )
-    throw refused(path, "outside", "That is outside the session's folder");
+    throw refused(path, "outside", outsideMessage);
 };
 
 export const readAt = async (
@@ -188,10 +214,43 @@ export const readAt = async (
 };
 
 /**
- * A file of the session's folder, as the Files tab shows it: text a piece at a time from `offset`, an image whole (when
- * it is not too large), anything else only by its size. One handle, opened without following a last link and checked
- * after it is open, is what every byte comes through.
+ * A plain file inside an already-verified canonical `root`, opened without following a last link and without waiting on
+ * a pipe, then checked again to be the same file inside `root`. `use` reads through the handle, which is closed after.
  */
+const withFileInRoot = async <T>(
+  root: string,
+  segments: readonly string[],
+  path: string,
+  use: (handle: FileHandle, opened: Stats) => Promise<T>,
+  outsideMessage = OUTSIDE_FOLDER,
+): Promise<T> => {
+  const { real } = await confineInRoot(root, segments, path, outsideMessage);
+  if (real === root) throw refused(path, "not_a_file", "That is not a file");
+  let handle: FileHandle;
+  try {
+    // Not blocking: a pipe would wait for a writer before it even opened.
+    handle = await open(real, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") throw notFound(path);
+    // A link put where the file was after it was looked at.
+    if (code === "ELOOP") throw refused(path, "outside", outsideMessage);
+    throw refused(path, "unreadable", "It cannot be read");
+  }
+  try {
+    const opened = await handle.stat();
+    // A pipe or a device would never end: only plain files are read.
+    if (!opened.isFile()) throw refused(path, "not_a_file", "That is not a file");
+    await stillInside(root, real, opened, path, outsideMessage);
+    return await use(handle, opened);
+  } catch (error) {
+    if (error instanceof RpcError) throw error;
+    throw refused(path, "unreadable", "It cannot be read");
+  } finally {
+    await handle.close();
+  }
+};
+
 /**
  * A plain file of the session's folder, opened to be read, and what it is: confined, opened without following a last
  * link and without waiting on a pipe, then checked again to be the file inside the folder. `use` reads through the
@@ -202,55 +261,99 @@ export const withFileInside = async <T>(
   path: string,
   use: (handle: FileHandle, opened: Stats) => Promise<T>,
 ): Promise<T> => {
-  const { root, real } = await confine(cwd, path);
-  let handle: FileHandle;
-  try {
-    // Not blocking: a pipe would wait for a writer before it even opened.
-    handle = await open(real, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") throw notFound(path);
-    // A link put where the file was after it was looked at.
-    if (code === "ELOOP") throw refused(path, "outside", "That is outside the session's folder");
-    throw refused(path, "unreadable", "It cannot be read");
+  const { root, segments } = await resolveRoot(cwd, path);
+  return withFileInRoot(root, segments, path, use);
+};
+
+/**
+ * Reads an already-opened plain file as the Files tab shows it: text a piece at a time from `offset`, an image whole
+ * (when it is not too large), anything else only by its size.
+ */
+const readOpenFile = async (
+  path: string,
+  offset: number,
+  handle: FileHandle,
+  opened: Stats,
+): Promise<FsRead> => {
+  const { size, mtimeMs } = opened;
+  const head = { path, size, mtimeMs };
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const mimeType = name.includes(".")
+    ? IMAGES[name.slice(name.lastIndexOf(".") + 1).toLowerCase()]
+    : undefined;
+  if (mimeType !== undefined) {
+    if (size > FS_LIMITS.image) return { ...head, kind: "image", mimeType, tooLarge: true };
+    const bytes = await readAt(handle, 0, size);
+    return { ...head, kind: "image", mimeType, data: Buffer.from(bytes).toString("base64") };
   }
-  try {
-    const opened = await handle.stat();
-    // A pipe or a device would never end: only plain files are read.
-    if (!opened.isFile()) throw refused(path, "not_a_file", "That is not a file");
-    await stillInside(root, real, opened, path);
-    return await use(handle, opened);
-  } catch (error) {
-    if (error instanceof RpcError) throw error;
-    throw refused(path, "unreadable", "It cannot be read");
-  } finally {
-    await handle.close();
-  }
+  if (!looksLikeText(await readAt(handle, 0, Math.min(size, FS_LIMITS.sniff))))
+    return { ...head, kind: "binary" };
+  if (offset > size) throw refused(path, "invalid_offset", "The offset is past the end");
+  const bytes = await readAt(handle, offset, Math.min(FS_LIMITS.textChunk, size - offset));
+  // A piece starts where a character does: the offsets given out are such places.
+  if (offset > 0 && bytes.length > 0 && ((bytes[0] ?? 0) & 0xc0) === 0x80)
+    throw refused(path, "invalid_offset", "The offset is inside a character");
+  const end = offset + bytes.length < size ? characterBoundary(bytes) : bytes.length;
+  // Past the first bytes a file may stop being UTF-8: what is not becomes U+FFFD, it is not refused.
+  const text = new TextDecoder().decode(bytes.subarray(0, end));
+  const next = offset + end < size ? offset + end : null;
+  return { ...head, kind: "text", text, offset, next };
 };
 
 export const readFile = (cwd: string, path: string, offset = 0): Promise<FsRead> =>
-  withFileInside(cwd, path, async (handle, opened) => {
-    const { size, mtimeMs } = opened;
-    const head = { path, size, mtimeMs };
-    const name = path.slice(path.lastIndexOf("/") + 1);
-    const mimeType = name.includes(".")
-      ? IMAGES[name.slice(name.lastIndexOf(".") + 1).toLowerCase()]
-      : undefined;
-    if (mimeType !== undefined) {
-      if (size > FS_LIMITS.image) return { ...head, kind: "image", mimeType, tooLarge: true };
-      const bytes = await readAt(handle, 0, size);
-      return { ...head, kind: "image", mimeType, data: Buffer.from(bytes).toString("base64") };
-    }
-    if (!looksLikeText(await readAt(handle, 0, Math.min(size, FS_LIMITS.sniff))))
-      return { ...head, kind: "binary" };
-    if (offset > size) throw refused(path, "invalid_offset", "The offset is past the end");
-    const bytes = await readAt(handle, offset, Math.min(FS_LIMITS.textChunk, size - offset));
-    // A piece starts where a character does: the offsets given out are such places.
-    if (offset > 0 && bytes.length > 0 && ((bytes[0] ?? 0) & 0xc0) === 0x80)
-      throw refused(path, "invalid_offset", "The offset is inside a character");
-    const end = offset + bytes.length < size ? characterBoundary(bytes) : bytes.length;
-    // Past the first bytes a file may stop being UTF-8: what is not becomes U+FFFD, it is not refused.
-    const text = new TextDecoder().decode(bytes.subarray(0, end));
-    const next = offset + end < size ? offset + end : null;
-    return { ...head, kind: "text", text, offset, next };
-  });
+  withFileInside(cwd, path, (handle, opened) => readOpenFile(path, offset, handle, opened));
+
+/**
+ * A file inside a session's read-only artifact directory (docs/protocol.md §8 "浏览和预览文件"): the same confinement,
+ * no-follow open, and post-open identity checks as `readFile`, while refusing sessions with no artifact directory or a
+ * symlinked/swapped artifact root. Resolves the canonical root once and verifies its `(dev, ino)` against the initial
+ * `lstat` before passing that checked root into confinement.
+ */
+export const readArtifactFile = async (
+  artifactDir: string | undefined,
+  path: string,
+  offset = 0,
+  hooks?: { beforeRealpath?: () => Promise<void> | void },
+): Promise<FsRead> => {
+  if (artifactDir === undefined || !isAbsolute(artifactDir) || artifactDir.includes("\0"))
+    throw refused(path, "no_artifact_dir", "This session has no artifact directory");
+  // Check path shape before touching the filesystem so `..` or absolute paths never report `-32002`.
+  const segments = segmentsOf(path);
+  let rootInfo: Stats;
+  try {
+    rootInfo = await lstat(artifactDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw notFound(path);
+    throw refused(path, "unreadable", "It cannot be read");
+  }
+  if (rootInfo.isSymbolicLink()) throw refused(path, "outside", OUTSIDE_ARTIFACT);
+  if (!rootInfo.isDirectory()) throw notFound(path);
+  await hooks?.beforeRealpath?.();
+  let root: string;
+  let resolvedInfo: Stats;
+  try {
+    root = await realpath(artifactDir);
+    resolvedInfo = await lstat(root);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw notFound(path);
+    if (code === "ELOOP") throw refused(path, "outside", OUTSIDE_ARTIFACT);
+    throw refused(path, "unreadable", "It cannot be read");
+  }
+  if (
+    resolvedInfo.isSymbolicLink() ||
+    !resolvedInfo.isDirectory() ||
+    resolvedInfo.dev !== rootInfo.dev ||
+    resolvedInfo.ino !== rootInfo.ino
+  ) {
+    throw refused(path, "outside", OUTSIDE_ARTIFACT);
+  }
+  return withFileInRoot(
+    root,
+    segments,
+    path,
+    (handle, opened) => readOpenFile(path, offset, handle, opened),
+    OUTSIDE_ARTIFACT,
+  );
+};

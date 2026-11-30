@@ -60,5 +60,10 @@ export type AgentDefinition = {
   plugins?: PluginProvider;
   /** Read-only status, diagnostics, auth, and runtime settings provider (docs/protocol.md §16). */
   setup?: AgentSetupProvider;
+  /**
+   * The session's own read-only artifact directory on this machine, when this agent keeps one per session
+   * (docs/protocol.md §6, §8). Given `entry.agentSessionId`; absent or returning `undefined` means none.
+   */
+  sessionArtifactDir?: (agentSessionId: string) => string | undefined;
   launch: (context?: LaunchContext) => Promise<AgentTarget>;
 };

@@ -75,6 +75,7 @@ export type SessionSummary = {
     environment?: SessionEnvironmentSummary;
     worktree?: WorktreeSummary;
     origin?: SessionOrigin;
+    artifactDir?: string;
 };
 export type SessionOriginRole = "dev" | "qa" | "review" | "research" | "research_qa" | "triage" | "shape" | "shape_qa" | "graph_planner" | "operator";
 export type SessionOrigin = {
@@ -326,6 +327,7 @@ export type FileListing = {
     entries: FileEntry[];
     truncated: boolean;
 };
+export type FileReadScope = "cwd" | "artifact";
 export type FileContent = {
     path: string;
     size: number;
@@ -873,7 +875,7 @@ export type AppApi = {
         cwd: string;
     }, query: string): Promise<FileSearch>;
     listFiles(locationId: string, sessionId: string, path: string): Promise<FileListing>;
-    readFile(locationId: string, sessionId: string, path: string, offset?: number): Promise<FileContent>;
+    readFile(locationId: string, sessionId: string, path: string, offset?: number, scope?: FileReadScope): Promise<FileContent>;
     workspaceStatus(locationId: string, sessionId: string): Promise<WorkspaceStatus>;
     workspaceFile(locationId: string, sessionId: string, path: string): Promise<WorkspacePatch>;
     listTerminals(locationId: string, sessionId: string): Promise<TerminalInfo[]>;

@@ -7,6 +7,8 @@ import {
   checkPrompt,
   DaemonUpdateStateSchema,
   describePromptProblem,
+  FsReadScopeSchema,
+  fsRead,
   META,
   NOTIFICATIONS,
   normalizePrompt,
@@ -559,4 +561,30 @@ test("LoopColumnSchema and LoopCardSchema take the new optional board fields", (
       eligibility: { ok: false, codes: ["unknown"], summary: "x".repeat(141) },
     }).success,
   ).toBe(false);
+});
+
+test("fsRead params accept optional scope ('cwd' or 'artifact') and reject unknown scopes", () => {
+  expect(FsReadScopeSchema.options).toEqual(["cwd", "artifact"]);
+  expect(fsRead.params.parse({ sessionId: "s1", path: "plan.md" })).toEqual({
+    sessionId: "s1",
+    path: "plan.md",
+  });
+  expect(fsRead.params.parse({ sessionId: "s1", path: "plan.md", scope: "cwd" })).toEqual({
+    sessionId: "s1",
+    path: "plan.md",
+    scope: "cwd",
+  });
+  expect(
+    fsRead.params.parse({ sessionId: "s1", path: "plan.md", offset: 0, scope: "artifact" }),
+  ).toEqual({
+    sessionId: "s1",
+    path: "plan.md",
+    offset: 0,
+    scope: "artifact",
+  });
+  for (const bad of ["", "home", "session", 123]) {
+    expect(fsRead.params.safeParse({ sessionId: "s1", path: "plan.md", scope: bad }).success).toBe(
+      false,
+    );
+  }
 });

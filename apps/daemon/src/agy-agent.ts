@@ -1,5 +1,5 @@
 import { accessSync, constants } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import {
   AGY_CONFIG_SCHEMA,
   AGY_MIN_VERSION,
@@ -109,6 +109,28 @@ export const agyEnv = (
   });
 };
 
+/**
+ * Where `agy` writes artifacts for one conversation: `<agyHome>/.gemini/antigravity-cli/brain/<agentSessionId>`.
+ * Only an absolute `agyHome` and a single safe directory name are accepted, so a malformed id can never climb out of
+ * `brain/` into `<agyHome>/.gemini/antigravity-cli`.
+ */
+export const agySessionArtifactDir = (
+  agyHome: string | undefined,
+  agentSessionId: string,
+): string | undefined => {
+  if (
+    !agyHome ||
+    !isAbsolute(agyHome) ||
+    agentSessionId === "" ||
+    agentSessionId === "." ||
+    agentSessionId === ".." ||
+    /[/\\\0]/.test(agentSessionId)
+  ) {
+    return undefined;
+  }
+  return join(agyHome, ".gemini", "antigravity-cli", "brain", agentSessionId);
+};
+
 export type AgyDefinitionOptions = {
   /** Injectable for tests; defaults to `ensureKeychain` from `@cycle/harness-agy`. */
   ensureKeychain?: typeof ensureKeychain;
@@ -147,6 +169,7 @@ export const createAgyDefinition = (
     // Its adapter and agy start and initialise whatever the session is: they can be up before there is one (CYC-294).
     // Sessions with environment variables skip standby in Daemon.#startAgent so they launch with their own sessionEnvDir.
     standby: true,
+    sessionArtifactDir: (agentSessionId) => agySessionArtifactDir(env.HOME, agentSessionId),
     command: [...self, "adapter", "agy"],
     env: ({ sessionId, sessionEnv }) => {
       const runtime = agyEffectiveRuntime(settings, agentSettings).values;

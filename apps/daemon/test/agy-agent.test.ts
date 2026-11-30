@@ -17,7 +17,13 @@ import {
   FakeV1Agent,
 } from "../../../harness/agy/test/fake-v1.ts";
 import type { AgentDefinition } from "../src/agents.ts";
-import { agyEnv, agyHarness, findAgyExecutable, isAgyVersionSupported } from "../src/agy-agent.ts";
+import {
+  agyEnv,
+  agyHarness,
+  agySessionArtifactDir,
+  findAgyExecutable,
+  isAgyVersionSupported,
+} from "../src/agy-agent.ts";
 import { ConfigSchema } from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
 import { agentsFor } from "../src/harnesses.ts";
@@ -612,6 +618,230 @@ describe("agy daemon harness", () => {
         info: { name: "test", version: "1" },
       })) as { _meta?: Record<string, { plugins?: string[] }> };
       expect(init._meta?.["cycle/capabilities"]?.plugins).toContain("agy");
+    } finally {
+      clientConn.close();
+      serverConn.close();
+      await daemon.close();
+    }
+  });
+
+  test("agySessionArtifactDir and agy definition resolve <agyHome>/.gemini/antigravity-cli/brain/<agentSessionId> and reject unsafe ids", () => {
+    const dataDir = makeTemp("cycle-agy-artifact-def-");
+    const defaultHome = join(dataDir, "agy");
+    const customHome = join(dataDir, "custom-agy-home");
+    const hostHome = join(dataDir, "host-home");
+
+    expect(agySessionArtifactDir(defaultHome, "conv-123")).toBe(
+      join(defaultHome, ".gemini", "antigravity-cli", "brain", "conv-123"),
+    );
+    for (const bad of ["", ".", "..", "../other", "a/b", "a\\b", "conv\0id", "/abs"]) {
+      expect(agySessionArtifactDir(defaultHome, bad)).toBeUndefined();
+    }
+    expect(agySessionArtifactDir(undefined, "conv-123")).toBeUndefined();
+    expect(agySessionArtifactDir("", "conv-123")).toBeUndefined();
+    expect(agySessionArtifactDir("relative/agy", "conv-123")).toBeUndefined();
+
+    const defaultDef = agyHarness.definition({
+      config: ConfigSchema.parse({}),
+      dataDir,
+      inherited: { PATH: "/usr/bin", HOME: hostHome },
+      self: ["cycle"],
+    });
+    expect(defaultDef.sessionArtifactDir?.("conv-123")).toBe(
+      join(defaultHome, ".gemini", "antigravity-cli", "brain", "conv-123"),
+    );
+    expect(defaultDef.sessionArtifactDir?.("../escape")).toBeUndefined();
+
+    const customDef = agyHarness.definition({
+      config: ConfigSchema.parse({ agy: { home: customHome } }),
+      dataDir,
+      inherited: { PATH: "/usr/bin", HOME: hostHome },
+      self: ["cycle"],
+    });
+    expect(customDef.sessionArtifactDir?.("conv-456")).toBe(
+      join(customHome, ".gemini", "antigravity-cli", "brain", "conv-456"),
+    );
+  });
+
+  test("session/list populates cycle/artifactDir from sessionArtifactDir using agentSessionId and omits it otherwise", async () => {
+    const dataDir = makeTemp("cycle-agy-artifact-data-");
+    const workDir = makeTemp("cycle-agy-artifact-work-");
+    const agyHome = join(dataDir, "agy");
+
+    const makeAgyDef = (): AgentDefinition => ({
+      id: "agy",
+      name: "Antigravity",
+      available: () => true,
+      configSchema: AGY_CONFIG_SCHEMA,
+      promptCapabilities: AGY_PROMPT_CAPABILITIES,
+      steer: true,
+      sessionArtifactDir: (agentSessionId) => agySessionArtifactDir(agyHome, agentSessionId),
+      launch: async () => {
+        const handler: FakeRequestHandler = (method) => {
+          if (method === "initialize") return defaultInitResult("1.5.15");
+          if (method === "session/new") return defaultSessionResponse("agy-conv-uuid-1");
+          return {};
+        };
+        const adapter = createAdapter({
+          env: { HOME: agyHome },
+          agyExecutable: "/fake/agy",
+          connect: (handlers) => new FakeV1Agent(handlers, handler),
+        });
+        return { target: adapter.app, kill: () => adapter.close() };
+      },
+    });
+
+    const plainDef: AgentDefinition = {
+      id: "plain",
+      name: "Plain",
+      available: () => true,
+      configSchema: { type: "object", properties: {} },
+      launch: async () => {
+        const handler: FakeRequestHandler = (method) => {
+          if (method === "initialize") return defaultInitResult("1.5.15");
+          if (method === "session/new") return defaultSessionResponse("plain-conv-1");
+          return {};
+        };
+        const adapter = createAdapter({
+          env: { HOME: agyHome },
+          agyExecutable: "/fake/agy",
+          connect: (handlers) => new FakeV1Agent(handlers, handler),
+        });
+        return { target: adapter.app, kill: () => adapter.close() };
+      },
+    };
+
+    const daemon = await Daemon.start({ dataDir, agents: [makeAgyDef(), plainDef] });
+    const c2s = new TransformStream<Uint8Array, Uint8Array>();
+    const s2c = new TransformStream<Uint8Array, Uint8Array>();
+    const serverConn = daemon.accept(ndJsonStream(s2c.writable, c2s.readable));
+    const clientConn = client().connect(ndJsonStream(c2s.writable, s2c.readable));
+    try {
+      await clientConn.agent.request(methods.agent.initialize, {
+        protocolVersion: 2,
+        capabilities: {},
+        info: { name: "test", version: "1" },
+      });
+      const agyCreated = (await clientConn.agent.request(methods.agent.session.new, {
+        cwd: workDir,
+        _meta: { [META.agent]: "agy" },
+      } as never)) as { sessionId: string };
+      const plainCreated = (await clientConn.agent.request(methods.agent.session.new, {
+        cwd: workDir,
+        _meta: { [META.agent]: "plain" },
+      } as never)) as { sessionId: string };
+
+      const listed = (await clientConn.agent.request(methods.agent.session.list, {})) as {
+        sessions: Array<{ sessionId: string; _meta?: Record<string, unknown> }>;
+      };
+      const agyRow = listed.sessions.find((s) => s.sessionId === agyCreated.sessionId);
+      const plainRow = listed.sessions.find((s) => s.sessionId === plainCreated.sessionId);
+
+      expect(agyCreated.sessionId).not.toBe("agy-conv-uuid-1");
+      expect(agyRow?._meta?.[META.artifactDir]).toBe(
+        join(agyHome, ".gemini", "antigravity-cli", "brain", "agy-conv-uuid-1"),
+      );
+      expect(plainRow?._meta).toBeDefined();
+      expect(META.artifactDir in (plainRow?._meta ?? {})).toBe(false);
+    } finally {
+      clientConn.close();
+      serverConn.close();
+      await daemon.close();
+    }
+  });
+
+  test("announces _cycle/session_list_changed when session/resume replaces agentSessionId", async () => {
+    const dataDir = makeTemp("cycle-agy-resume-id-data-");
+    const workDir = makeTemp("cycle-agy-resume-id-work-");
+    const agyHome = join(dataDir, "agy");
+    let listChanged = 0;
+    let nextNewId = 1;
+
+    const agyDef: AgentDefinition = {
+      id: "agy",
+      name: "Antigravity",
+      available: () => true,
+      configSchema: AGY_CONFIG_SCHEMA,
+      promptCapabilities: AGY_PROMPT_CAPABILITIES,
+      steer: true,
+      sessionArtifactDir: (agentSessionId) => agySessionArtifactDir(agyHome, agentSessionId),
+      launch: async () => {
+        const handler: FakeRequestHandler = (method, params) => {
+          if (method === "initialize") return defaultInitResult("1.5.15");
+          if (method === "session/new")
+            return defaultSessionResponse(nextNewId++ === 1 ? "agy-conv-old" : "agy-conv-new");
+          if (method === "session/resume") {
+            const sid = (params as { sessionId: string }).sessionId;
+            // Simulate agy failing to find the unturned session so the adapter creates a replacement id.
+            throw new AgyRpcError(-32603, `Failed to read session ${sid}: no such file`);
+          }
+          if (method === "session/set_config_option") {
+            const { value } = params as { value?: string };
+            if (value === "bad-model") throw new AgyRpcError(-32602, "unknown model");
+            return { configOptions: defaultSessionResponse("agy-conv-new").configOptions };
+          }
+          return {};
+        };
+        const adapter = createAdapter({
+          env: { HOME: agyHome },
+          agyExecutable: "/fake/agy",
+          connect: (handlers) => new FakeV1Agent(handlers, handler),
+        });
+        return { target: adapter.app, kill: () => adapter.close() };
+      },
+    };
+
+    const daemon = await Daemon.start({ dataDir, agents: [agyDef] });
+    const c2s = new TransformStream<Uint8Array, Uint8Array>();
+    const s2c = new TransformStream<Uint8Array, Uint8Array>();
+    const serverConn = daemon.accept(ndJsonStream(s2c.writable, c2s.readable));
+    const app = client().onNotification(
+      "_cycle/session_list_changed",
+      (p: unknown) => p as object,
+      () => {
+        listChanged += 1;
+      },
+    );
+    const clientConn = app.connect(ndJsonStream(c2s.writable, s2c.readable));
+    try {
+      await clientConn.agent.request(methods.agent.initialize, {
+        protocolVersion: 2,
+        capabilities: {},
+        info: { name: "test", version: "1" },
+      });
+      const created = (await clientConn.agent.request(methods.agent.session.new, {
+        cwd: workDir,
+        _meta: { [META.agent]: "agy" },
+      } as never)) as { sessionId: string };
+      // Close the agent process so the next call resumes it.
+      await clientConn.agent.request(methods.agent.session.close, {
+        sessionId: created.sessionId,
+      });
+      // Wait for any list notifications triggered by session/new or session/close to settle.
+      await Bun.sleep(30);
+      const before = listChanged;
+
+      // setConfigOption resumes the agent (replacing agentSessionId) then rejects on the agent side
+      // so setConfigOption itself does NOT call core.changed().
+      await expect(
+        clientConn.agent.request(methods.agent.session.setConfigOption, {
+          sessionId: created.sessionId,
+          configId: "model",
+          type: "id",
+          value: "bad-model",
+        }),
+      ).rejects.toThrow();
+
+      await Bun.sleep(30);
+      expect(listChanged).toBeGreaterThan(before);
+
+      const listed = (await clientConn.agent.request(methods.agent.session.list, {})) as {
+        sessions: Array<{ sessionId: string; _meta?: Record<string, unknown> }>;
+      };
+      const row = listed.sessions.find((s) => s.sessionId === created.sessionId);
+      expect(row?._meta?.[META.artifactDir]).toBe(
+        join(agyHome, ".gemini", "antigravity-cli", "brain", "agy-conv-new"),
+      );
     } finally {
       clientConn.close();
       serverConn.close();

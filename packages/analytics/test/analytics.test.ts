@@ -682,3 +682,49 @@ describe("CYC-586 team models and gateway self-heal events", () => {
     expect(sent).toHaveLength(0);
   });
 });
+
+describe("CYC-592 artifact link analytics", () => {
+  test("file_shown_from_conversation accepts optional scope word and rejects paths or unknown scopes", () => {
+    expect(isUiEvent("file_shown_from_conversation")).toBe(true);
+    expect(
+      EVENTS.file_shown_from_conversation.safeParse({
+        target: "file",
+        from: "message",
+        line: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.file_shown_from_conversation.safeParse({
+        target: "file",
+        from: "message",
+        line: true,
+        scope: "artifact",
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.file_shown_from_conversation.safeParse({
+        target: "file",
+        from: "tool",
+        line: false,
+        scope: "cwd",
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.file_shown_from_conversation.safeParse({
+        target: "file",
+        from: "message",
+        line: false,
+        scope: "/home/dev/.cycle/agy",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.file_shown_from_conversation.safeParse({
+        target: "file",
+        from: "message",
+        line: false,
+        scope: "artifact",
+        path: "plan.md",
+      }).success,
+    ).toBe(false);
+  });
+});

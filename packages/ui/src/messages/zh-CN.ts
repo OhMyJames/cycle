@@ -135,6 +135,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "files.emptyFile": "这个文件是空的",
   "diff.showInDiff": "在 Diff 中查看",
   "files.showInFiles": "在文件中显示",
+  "files.showArtifactInFiles": "在文件中显示会话产物",
   "overview.noSession": "没有打开的会话",
   "overview.nothing": "暂时没有内容",
   "overview.loading": "正在加载会话",

@@ -570,12 +570,14 @@ export const EVENTS = {
   }),
   /**
    * A file or folder named in the conversation was shown in the Files tab: what it was and where it was named. `line`: it
-   * was named with a line (`app.tsx:12`), asked to be shown at that line (never which line).
+   * was named with a line (`app.tsx:12`), asked to be shown at that line (never which line). `scope`: absent or `cwd` for
+   * workspace files, `artifact` for a file in the session's read-only artifact directory (CYC-592).
    */
   file_shown_from_conversation: o({
     target: z.enum(["file", "folder"]),
     from: z.enum(["tool", "mention", "message", "review"]),
     line: z.boolean(),
+    scope: z.enum(["cwd", "artifact"]).optional(),
   }),
   tool_copied: o({ part: z.enum(["command", "output"]) }),
   tool_output_expanded: o({}),

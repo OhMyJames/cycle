@@ -78,6 +78,9 @@ export const sessionSummary = (locationId: string, row: SessionRow): SessionSumm
     ...environmentSummaryOf(meta["cycle/environment"]),
     ...worktreeSummaryOf(meta["cycle/worktree"]),
     ...sessionOriginOf(meta["cycle/origin"]),
+    ...(typeof meta["cycle/artifactDir"] === "string" && meta["cycle/artifactDir"] !== ""
+      ? { artifactDir: meta["cycle/artifactDir"] }
+      : {}),
   };
 };
 
