@@ -85,7 +85,7 @@ type Job = {
   allow_failure?: boolean;
 };
 
-const jobStatus = (job: Job): CiCheckStatus => {
+const jobStatus = (job: Job, required: boolean): CiCheckStatus => {
   switch (job.status) {
     case "success":
       return "passed";
@@ -95,9 +95,9 @@ const jobStatus = (job: Job): CiCheckStatus => {
       // Skipped by rules: not a failure, and nothing to retry.
       return "passed";
     case "manual":
-      // Optional manual jobs default to allow_failure: true and do not block a pipeline;
-      // explicit allow_failure: false marks a blocking manual gate.
-      return job.allow_failure === false ? "pending" : "passed";
+      // Loop cannot play manual jobs; non-required manual jobs (even with allow_failure: false)
+      // must not stall CI until timeout. Required blocking manual jobs still stay pending.
+      return required && job.allow_failure === false ? "pending" : "passed";
     case "canceled":
     case "canceling":
       return "failed";
@@ -363,9 +363,9 @@ export const gitlabForge = (deps: {
       }
       const jobs = await pages<Job>(at, `/pipelines/${pipeline.id}/jobs`);
       if (!jobs.ok) return jobs;
-      const toCheck = (j: Job): CiCheckItem => ({
+      const toCheck = (j: Job, requiredJob: boolean): CiCheckItem => ({
         name: j.name,
-        status: jobStatus(j),
+        status: jobStatus(j, requiredJob),
         rawState: j.status.toUpperCase(),
         detailsUrl: j.web_url ?? null,
       });
@@ -383,13 +383,13 @@ export const gitlabForge = (deps: {
         for (const j of matched) {
           if (seen.has(j)) continue;
           seen.add(j);
-          checks.push(toCheck(j));
+          checks.push(toCheck(j, true));
         }
       }
       for (const j of jobs.items) {
         if (seen.has(j)) continue;
         seen.add(j);
-        checks.push(toCheck(j));
+        checks.push(toCheck(j, false));
       }
       return finish(checks);
     },

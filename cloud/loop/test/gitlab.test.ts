@@ -274,7 +274,7 @@ test("ciStatus counts non-required pipeline jobs without double-counting require
   expect(r.status.failed).toEqual([]);
   expect(r.status.pending).toEqual([]);
 
-  // Blocking manual job (allow_failure: false) stays pending.
+  // Non-required blocking manual job (allow_failure: false) does not stall CI since Loop cannot play it.
   list = jobs([
     [1, "check", "success"],
     [2, "unit 1/2", "success"],
@@ -283,8 +283,19 @@ test("ciStatus counts non-required pipeline jobs without double-counting require
   ]);
   r = await forge.ciStatus(at, "7", SHA, required);
   if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+  expect(r.status.pending).toEqual([]);
+
+  // Required blocking manual job (allow_failure: false) still stays pending.
+  list = jobs([
+    [1, "check", "manual", false],
+    [2, "unit 1/2", "success"],
+    [3, "unit 2/2", "success"],
+  ]);
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
   expect(r.status.state).toBe("pending");
-  expect(r.status.pending.map((c) => c.name)).toEqual(["approval"]);
+  expect(r.status.pending.map((c) => c.name)).toEqual(["check"]);
 
   // Absent non-required jobs do not cause pending when required jobs pass.
   list = jobs([

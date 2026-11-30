@@ -41,6 +41,7 @@ const setup = async (
   const state = {
     prs: opts.prs ?? [pr()],
     ci: "passed" as CiStatus["state"],
+    ciChecks: [] as CiStatus["checks"],
     permission: "write",
     paths: opts.paths ?? ["src/a.ts"],
     prState: "OPEN" as "OPEN" | "MERGED",
@@ -80,7 +81,7 @@ const setup = async (
       status: {
         state: state.ci,
         headSha: headOf(Number(ref)),
-        checks: [],
+        checks: state.ciChecks,
         failed: [],
         pending: [],
       },
@@ -216,6 +217,30 @@ test("a review whose comment did not get onto the pull request is not merged", a
   const r = await t.pipeline.step();
   expect(r).toMatchObject({ status: "pr_step", outcome: "comment-failed" });
   expect(t.calls.some((c) => c.startsWith("merge"))).toBe(false);
+});
+
+test("a retried review comment still lists every counted CI check", async () => {
+  const t = await setup({
+    review: [{ text: REVIEW_MERGE, stopReason: "end_turn", timedOut: false }],
+  });
+  t.state.ciChecks = [
+    { name: "check", status: "passed", rawState: "SUCCESS", detailsUrl: null },
+    { name: "browser", status: "passed", rawState: "SUCCESS", detailsUrl: null },
+    { name: "integration", status: "passed", rawState: "SUCCESS", detailsUrl: null },
+    { name: "build", status: "passed", rawState: "SUCCESS", detailsUrl: null },
+  ];
+  t.state.failCommentsFrom = 1;
+  const r1 = await t.pipeline.step();
+  expect(r1).toMatchObject({ status: "pr_step", outcome: "comment-failed" });
+  expect(t.comments).toEqual([]);
+
+  // Comment retry succeeds on the next step and includes the out-of-list `build` check.
+  t.state.failCommentsFrom = undefined;
+  t.advance(31_000);
+  const r2 = await t.pipeline.step();
+  expect(r2).toMatchObject({ status: "pr_step", outcome: "merged" });
+  expect(t.comments).toHaveLength(1);
+  expect(t.comments[0]).toContain("CI（check / browser / integration / build）：✅ 全绿");
 });
 
 test("a merge conclusion on a change to the path floor is refused with a comment", async () => {

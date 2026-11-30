@@ -5,7 +5,7 @@ import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node
 import { z } from "zod";
 import { deliverEnv, ensureGhDirs, ghEnv } from "../env.ts";
 import { redactSecrets, type SecretKind } from "../secrets.ts";
-import type { Exec } from "../types.ts";
+import type { Clock, Exec } from "../types.ts";
 import {
   type At,
   type CiCheckItem,
@@ -24,6 +24,7 @@ import {
 const RollupEntrySchema = z.object({
   __typename: z.string().optional(),
   name: z.string().optional(),
+  workflowName: z.string().nullable().optional(),
   status: z.string().optional(),
   conclusion: z.string().nullable().optional(),
   detailsUrl: z.string().nullable().optional(),
@@ -41,7 +42,11 @@ const PrChecksViewSchema = z.object({
 
 type RollupEntry = z.infer<typeof RollupEntrySchema>;
 
-const classifyEntry = (name: string, entry: RollupEntry): CiCheckItem => {
+const classifyEntry = (
+  name: string,
+  entry: RollupEntry,
+  options: { allowSkippedOrNeutral: boolean },
+): CiCheckItem => {
   const detailsUrl = entry.detailsUrl ?? entry.targetUrl ?? null;
   const isStatusContext =
     entry.__typename === "StatusContext" ||
@@ -58,7 +63,10 @@ const classifyEntry = (name: string, entry: RollupEntry): CiCheckItem => {
   if (status !== "COMPLETED") {
     return { name, status: "pending", rawState: status || "PENDING", detailsUrl };
   }
-  if (conclusion === "SUCCESS" || conclusion === "SKIPPED" || conclusion === "NEUTRAL") {
+  if (
+    conclusion === "SUCCESS" ||
+    (options.allowSkippedOrNeutral && (conclusion === "SKIPPED" || conclusion === "NEUTRAL"))
+  ) {
     return { name, status: "passed", rawState: conclusion, detailsUrl };
   }
   return { name, status: "failed", rawState: conclusion || "UNKNOWN", detailsUrl };
@@ -131,38 +139,51 @@ export const evaluateCiStatus = (
   }
 
   const rollup = view.statusCheckRollup ?? [];
-  const latestByName = new Map<string, RollupEntry>();
+  // Key by workflow + check name so same-named checks from different workflows never collapse and hide a failure.
+  const latestByKey = new Map<string, { name: string; entry: RollupEntry }>();
   for (const entry of rollup) {
     const name = entry.name ?? entry.context;
     if (name === undefined || name === "") continue;
-    const existing = latestByName.get(name);
-    if (existing === undefined || isNewerEntry(entry, existing)) {
-      latestByName.set(name, entry);
+    const key = `${entry.workflowName ?? ""}\0${name}`;
+    const existing = latestByKey.get(key);
+    if (existing === undefined || isNewerEntry(entry, existing.entry)) {
+      latestByKey.set(key, { name, entry });
     }
   }
 
-  const requiredSet = new Set(requiredChecks);
-  const checks: CiCheckItem[] = requiredChecks.map((name) => {
-    const entry = latestByName.get(name);
-    if (entry === undefined) {
-      return { name, status: "pending", rawState: "MISSING", detailsUrl: null };
+  const checks: CiCheckItem[] = [];
+  const seenKeys = new Set<string>();
+  for (const name of requiredChecks) {
+    let matched = false;
+    for (const [key, item] of latestByKey) {
+      if (item.name !== name) continue;
+      matched = true;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      checks.push(classifyEntry(item.name, item.entry, { allowSkippedOrNeutral: false }));
     }
-    return classifyEntry(name, entry);
-  });
+    if (!matched) {
+      checks.push({ name, status: "pending", rawState: "MISSING", detailsUrl: null });
+    }
+  }
 
-  for (const [name, entry] of latestByName) {
-    if (requiredSet.has(name)) continue;
-    checks.push(classifyEntry(name, entry));
+  for (const [key, item] of latestByKey) {
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    checks.push(classifyEntry(item.name, item.entry, { allowSkippedOrNeutral: true }));
   }
 
   const pending = checks.filter((c) => c.status === "pending");
   const failed = checks.filter((c) => c.status === "failed");
-  const settling =
+  if (
     pending.length === 0 &&
     failed.length === 0 &&
-    isWithinSettleWindow(rollup, nowMs, settleWindowMs);
+    isWithinSettleWindow(rollup, nowMs, settleWindowMs)
+  ) {
+    pending.push({ name: "SETTLING", status: "pending", rawState: "SETTLING", detailsUrl: null });
+  }
   const state: CiCheckStatus =
-    pending.length > 0 || settling ? "pending" : failed.length > 0 ? "failed" : "passed";
+    pending.length > 0 ? "pending" : failed.length > 0 ? "failed" : "passed";
   return { state, headSha, checks, failed, pending };
 };
 
@@ -185,6 +206,7 @@ const readCiStatus = async (input: {
   prRef: string;
   requiredChecks?: readonly string[] | undefined;
   expectedHeadSha?: string | undefined;
+  nowMs?: number | undefined;
   exec: Exec;
   cwd: string;
   env: Record<string, string | undefined>;
@@ -217,6 +239,7 @@ const readCiStatus = async (input: {
       parsed,
       input.requiredChecks ?? DEFAULT_CI_CHECKS,
       input.expectedHeadSha,
+      input.nowMs,
     ),
   };
 };
@@ -597,9 +620,10 @@ export const githubForge = (deps: {
   env: Record<string, string | undefined>;
   repo?: string;
   stateDir?: string;
+  clock?: Clock;
   onRedact?: (kinds: SecretKind[]) => void;
 }): Forge => {
-  const { exec, env, repo, stateDir, onRedact } = deps;
+  const { exec, env, repo, stateDir, clock, onRedact } = deps;
   const ghExec: Exec = (argv, options) => {
     // `gh api` takes no `--repo`; its callers put the repository in the path.
     const withRepo =
@@ -693,6 +717,7 @@ export const githubForge = (deps: {
         prRef: pr,
         requiredChecks: required,
         expectedHeadSha: headSha,
+        nowMs: clock?.now().getTime(),
         exec: ghExec,
         ...base(at),
       }),

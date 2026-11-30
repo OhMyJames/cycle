@@ -356,6 +356,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       : githubForge({
           exec: runCommand,
           env: process.env,
+          clock,
           ...(repoSlug !== undefined && repoSlug !== "repository" ? { repo: repoSlug } : {}),
           ...(!dryRun ? { stateDir } : {}),
           onRedact: (kinds) => onRedact(kinds, "forge"),

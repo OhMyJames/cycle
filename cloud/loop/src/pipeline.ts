@@ -24,7 +24,7 @@ export class Pipeline extends Engine {
     super(
       {
         ...input,
-        forge: input.forge ?? githubForge({ exec: input.exec, env: input.env }),
+        forge: input.forge ?? githubForge({ exec: input.exec, env: input.env, clock: input.clock }),
         workspace:
           input.workspace ??
           gitWorkspace({

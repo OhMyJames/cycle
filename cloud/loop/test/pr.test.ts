@@ -230,7 +230,7 @@ test("readCiStatus detects red checks, pending/missing checks, stale headRefOid,
         statusCheckRollup: [
           checkRun("check", "COMPLETED", "SUCCESS"),
           checkRun("browser", "COMPLETED", "FAILURE"),
-          checkRun("integration", "COMPLETED", "CANCELLED"),
+          checkRun("integration", "COMPLETED", "SKIPPED"),
         ],
       }),
     ),
@@ -375,8 +375,8 @@ test("evaluateCiStatus counts every check on head, treats SKIPPED/NEUTRAL as pas
     expect(ok.pending).toEqual([]);
   }
 
-  // Required check with SKIPPED or NEUTRAL also counts as passed.
-  const requiredSkipped = evaluateCiStatus(
+  // Required checks with SKIPPED or NEUTRAL still fail (required-list gate is not loosened).
+  const requiredSkippedOrNeutral = evaluateCiStatus(
     {
       headRefOid: "sha-1",
       statusCheckRollup: [
@@ -388,7 +388,8 @@ test("evaluateCiStatus counts every check on head, treats SKIPPED/NEUTRAL as pas
     DEFAULT_CI_CHECKS,
     "sha-1",
   );
-  expect(requiredSkipped.state).toBe("passed");
+  expect(requiredSkippedOrNeutral.state).toBe("failed");
+  expect(requiredSkippedOrNeutral.failed.map((c) => c.name)).toEqual(["browser", "integration"]);
 
   // No out-of-list check (path-filtered workflow absent) -> passed, not stuck pending.
   const absent = evaluateCiStatus(
@@ -447,6 +448,9 @@ test("evaluateCiStatus counts every check on head, treats SKIPPED/NEUTRAL as pas
     startMs + CI_SETTLE_WINDOW_MS - 1,
   );
   expect(settling.state).toBe("pending");
+  expect(settling.pending).toEqual([
+    { name: "SETTLING", status: "pending", rawState: "SETTLING", detailsUrl: null },
+  ]);
 
   const settled = evaluateCiStatus(
     justStarted,
@@ -455,6 +459,99 @@ test("evaluateCiStatus counts every check on head, treats SKIPPED/NEUTRAL as pas
     startMs + CI_SETTLE_WINDOW_MS,
   );
   expect(settled.state).toBe("passed");
+  expect(settled.pending).toEqual([]);
+
+  // Same-named checks from different workflows do not collapse and hide a failure.
+  const crossWorkflow = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        ...baseGreen,
+        checkRun("build", "COMPLETED", "FAILURE", {
+          workflowName: "gateway-deploy",
+          startedAt: "2026-11-25T00:01:00Z",
+          detailsUrl: "https://github.com/o/r/actions/runs/46465910143/job/999",
+        }),
+        checkRun("build", "COMPLETED", "SUCCESS", {
+          workflowName: "CI",
+          startedAt: "2026-11-25T00:05:00Z",
+          detailsUrl: "https://github.com/o/r/actions/runs/46465910999/job/1000",
+        }),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(crossWorkflow.state).toBe("failed");
+  expect(crossWorkflow.failed).toEqual([
+    {
+      name: "build",
+      status: "failed",
+      rawState: "FAILURE",
+      detailsUrl: "https://github.com/o/r/actions/runs/46465910143/job/999",
+    },
+  ]);
+
+  // Reruns within the same workflow still collapse to the latest attempt.
+  const sameWorkflowRerun = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        ...baseGreen,
+        checkRun("build", "COMPLETED", "FAILURE", {
+          workflowName: "gateway-deploy",
+          startedAt: "2026-11-25T00:01:00Z",
+        }),
+        checkRun("build", "COMPLETED", "SUCCESS", {
+          workflowName: "gateway-deploy",
+          startedAt: "2026-11-25T00:05:00Z",
+        }),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(sameWorkflowRerun.state).toBe("passed");
+});
+
+test("githubForge uses the injected clock for the CI settle window", async () => {
+  const startMs = Date.parse("2026-11-30T10:00:00.000Z");
+  let nowMs = startMs + CI_SETTLE_WINDOW_MS - 1;
+  const forge = githubForge({
+    exec: async () =>
+      okExec(
+        JSON.stringify({
+          headRefOid: "sha-1",
+          statusCheckRollup: [
+            checkRun("check", "COMPLETED", "SUCCESS", { startedAt: "2026-11-30T10:00:00.000Z" }),
+            checkRun("browser", "COMPLETED", "SUCCESS", { startedAt: "2026-11-30T10:00:01.000Z" }),
+            checkRun("integration", "COMPLETED", "SUCCESS", {
+              startedAt: "2026-11-30T10:00:01.000Z",
+            }),
+          ],
+        }),
+      ),
+    env: fullEnv,
+    clock: { now: () => new Date(nowMs) },
+  });
+
+  const before = await forge.ciStatus(
+    { cwd: "/wt", timeoutMs: 5000 },
+    "https://github.com/o/r/pull/9",
+    "sha-1",
+    DEFAULT_CI_CHECKS,
+  );
+  expect(before.ok && before.status.state).toBe("pending");
+  if (before.ok) expect(before.status.pending.map((c) => c.name)).toEqual(["SETTLING"]);
+
+  nowMs = startMs + CI_SETTLE_WINDOW_MS;
+  const after = await forge.ciStatus(
+    { cwd: "/wt", timeoutMs: 5000 },
+    "https://github.com/o/r/pull/9",
+    "sha-1",
+    DEFAULT_CI_CHECKS,
+  );
+  expect(after.ok && after.status.state).toBe("passed");
 });
 
 test("parseActionsUrl and readCiFailureLogs fetch job logs via gh run view with deliverEnv and fallback to runId", async () => {

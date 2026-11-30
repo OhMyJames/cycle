@@ -267,6 +267,14 @@ export class PrFlow {
       }
       if (ci.status.state === "failed") return this.#ciFailed(key, slug, sha);
       input.ciStatus = ci.status;
+    } else if (
+      existing.decision !== null &&
+      !existing.commented.includes(`${sha}:${existing.decision}`)
+    ) {
+      const ci = await read("gh pr view", () =>
+        this.#d.forge.ciStatus(at, ref, sha, config.ciChecks),
+      );
+      if (ci.ok) input.ciStatus = ci.status;
     }
 
     const result = await reviewTask(h, input);
