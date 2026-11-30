@@ -429,6 +429,7 @@ export const answerNotices = async (
     identifier: n.key,
     text: n.text,
     session: n.session,
+    at: n.at,
   }));
   const count = (kind: string) => notices.filter((n) => n.kind === kind).length;
   track("loop_notices_read", {

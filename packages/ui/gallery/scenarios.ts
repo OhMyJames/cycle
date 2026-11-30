@@ -3659,6 +3659,7 @@ export const scenarios: Record<string, Scenario> = {
               identifier: "CYC-412",
               text: "评审升级给你：改动碰到了 Loop 的写入权限边界",
               session: null,
+              at: new Date(Date.now() - 18 * 60_000).toISOString(),
             },
             {
               id: "n2",
@@ -3666,6 +3667,7 @@ export const scenarios: Record<string, Scenario> = {
               identifier: null,
               text: "Todo 只剩 3 张，按现在的速度今晚会做完，可以从 Backlog 再排几张",
               session: null,
+              at: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
             },
           ],
         },
@@ -3942,6 +3944,7 @@ export const scenarios: Record<string, Scenario> = {
               identifier: "CYC-494",
               text: "自动化在「开发」卡住了：需要确认是否保留旧协议的兼容字段。",
               session: null,
+              at: new Date(Date.now() - 45 * 60_000).toISOString(),
             },
             {
               id: "n-469",
@@ -3949,6 +3952,7 @@ export const scenarios: Record<string, Scenario> = {
               identifier: "CYC-469",
               text: "升级给人：PR 修改了主进程加载路径，需负责人确认安全边界。",
               session: null,
+              at: new Date(Date.now() - 3 * 60 * 60_000).toISOString(),
             },
           ],
         },

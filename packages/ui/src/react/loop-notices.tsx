@@ -13,6 +13,7 @@ import {
   ShieldAlertIcon,
   WarningIcon,
 } from "./icons.tsx";
+import { ColumnAge } from "./loop-ticket.tsx";
 import { Tip } from "./tip.tsx";
 
 /** Most urgent first across all Loop Notice kinds. */
@@ -143,6 +144,7 @@ export function Notices({
                   {t(joinsSession(notice) ? "loop.console.join" : "loop.console.view")}
                 </span>
               ) : null}
+              {notice.at !== undefined ? <ColumnAge since={notice.at} /> : null}
               {openable ? <ChevronRightIcon size={14} /> : null}
             </Body>
             {notice.kind === "intent_stuck" &&

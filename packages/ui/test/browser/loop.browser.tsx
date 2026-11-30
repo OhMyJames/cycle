@@ -421,6 +421,7 @@ test("Needs you is on the project's Console, not on the overview or the board", 
     identifier: "CYC-9",
     text: "stuck",
     session: null,
+    at: "2026-11-26T00:00:00.000Z",
   };
   const { user } = await mount(
     overviewScript({
@@ -816,6 +817,7 @@ test("Notices show research and QA sessions too, and pressing one joins its sess
     identifier: key,
     text: "",
     session: { kind: sk, id: session },
+    at: "2026-11-26T00:00:00.000Z",
   });
   const user = userEvent.setup();
   const fake = fakeBridge({
@@ -2079,6 +2081,7 @@ test("a Project-level Notice shows no ticket number and opens no ticket", async 
             identifier: null,
             text: "A new supervisor version is out",
             session: null,
+            at: "2026-11-26T00:00:00.000Z",
           },
         ],
       },
@@ -2206,6 +2209,7 @@ test("board alert strip, sidebar notice badge, intent retry, and loop-activity l
             identifier: "CYC-386",
             text: "write stuck",
             session: null,
+            at: "2026-11-26T00:00:00.000Z",
           },
           {
             id: "CYC:stuck:CYC-387",
@@ -2213,6 +2217,7 @@ test("board alert strip, sidebar notice badge, intent retry, and loop-activity l
             identifier: "CYC-387",
             text: "no heartbeat",
             session: null,
+            at: "2026-11-26T00:00:00.000Z",
           },
         ],
       },
