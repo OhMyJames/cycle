@@ -206,14 +206,13 @@ test("shipped profiles: every role has explicit model and effort tiers, with loo
   for (const role of ALL) expect(roles[role].agent.harness).toBe(role === "dev" ? "agy" : "claude");
   expect(roles.dev.agent).toEqual({
     harness: "agy",
-    agy: { model: "gemini-4-neon", effort: "high" },
+    agy: { model: "gemini-4-neon", effort: "medium" },
     claude: { model: "sonnet", effort: "high" },
   });
-  for (const role of ["qa", "review"] as const)
-    expect(roles[role].agent).toEqual({
-      harness: "claude",
-      claude: { model: "opus", effort: "high" },
-    });
+  expect(roles.review.agent).toEqual({
+    harness: "claude",
+    claude: { model: "opus", effort: "high" },
+  });
   expect(roles.triage.agent).toEqual({
     harness: "claude",
     claude: { model: "sonnet", effort: "low" },
@@ -222,7 +221,14 @@ test("shipped profiles: every role has explicit model and effort tiers, with loo
     harness: "claude",
     claude: { model: "sonnet", effort: "high" },
   });
-  for (const role of ["graph_planner", "shape", "shape_qa", "research_qa", "operator"] as const)
+  for (const role of [
+    "qa",
+    "graph_planner",
+    "shape",
+    "shape_qa",
+    "research_qa",
+    "operator",
+  ] as const)
     expect(roles[role].agent).toEqual({
       harness: "claude",
       claude: { model: "sonnet", effort: "medium" },
@@ -230,8 +236,18 @@ test("shipped profiles: every role has explicit model and effort tiers, with loo
   expect(sessionAgent(config({ roles }), "dev")).toEqual({
     agent: "agy",
     model: "gemini-4-neon",
-    effort: "high",
+    effort: "medium",
     plugins: ["cycle-dev"],
+  });
+  expect(sessionAgent(config({ roles }), "qa")).toEqual({
+    agent: "claude",
+    model: "sonnet",
+    effort: "medium",
+  });
+  expect(sessionAgent(config({ roles }), "review")).toEqual({
+    agent: "claude",
+    model: "opus",
+    effort: "high",
   });
   expect(sessionAgent(config({ roles, devAgent: "claude" }), "dev")).toEqual({
     agent: "claude",

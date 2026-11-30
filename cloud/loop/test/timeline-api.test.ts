@@ -332,6 +332,141 @@ describe("loop/timeline/list (CYC-534)", () => {
     expect(page2.nextBefore).toBeNull();
   });
 
+  test("marks runs escalated to In Review with active review Notices as awaitingReview and returns to done once the Notice clears", async () => {
+    const t0 = "2026-11-28T02:00:00.000Z";
+    const t1 = "2026-11-28T03:00:00.000Z"; // matches `now()` used by `tx.notice`
+    const tAfter = "2026-11-28T03:05:00.000Z";
+
+    store.transaction((tx) => {
+      // 1. reject_limit escalated to In Review
+      tx.put(
+        run("CYC-598", {
+          phase: "done",
+          round: 3,
+          updatedAt: t0,
+          dev: {
+            prUrl: "https://github.com/clawdot/cycle/pull/485",
+            reviewSessionId: "sess-rev-598",
+            reviewCommented: "sha598:reject",
+          },
+        }),
+      );
+      tx.notice(
+        "CYC-598",
+        "review",
+        "独立评审拒绝，且已达修复轮数上限（3 轮）：\n- [blocker] missing guard",
+        "review:CYC-598:sha598:reject_limit:1",
+      );
+
+      // 2. floor_hit escalated to In Review
+      tx.put(
+        run("CYC-601", {
+          phase: "done",
+          round: 1,
+          updatedAt: t0,
+          dev: {
+            prUrl: "https://github.com/clawdot/cycle/pull/486",
+            reviewSessionId: "sess-rev-601",
+            reviewCommented: "sha601:floor_hit",
+          },
+        }),
+      );
+      tx.notice(
+        "CYC-601",
+        "review",
+        "改动涉及需要人合并的路径：packages/protocol/src/loop.ts，未开启自动合并，等待人工合并。",
+        "review:CYC-601:sha601:floor_hit:1",
+      );
+
+      // 3. escalate (with an older and newer review Notice — latest wins)
+      tx.put(
+        run("CYC-602", {
+          phase: "done",
+          round: 1,
+          updatedAt: t0,
+          dev: {
+            prUrl: "https://github.com/clawdot/cycle/pull/487",
+            reviewSessionId: "sess-rev-602",
+            reviewCommented: "sha602:escalate",
+          },
+        }),
+      );
+      tx.notice("CYC-602", "review", "stale review note", "review:CYC-602:sha602:escalate:1");
+      tx.notice(
+        "CYC-602",
+        "review",
+        "needs human judgment on API contract",
+        "review:CYC-602:sha602:escalate:2",
+      );
+
+      // 4. autoMerge completed run (no review Notice)
+      tx.put(
+        run("CYC-603", {
+          phase: "done",
+          round: 1,
+          updatedAt: t0,
+          dev: {
+            prUrl: "https://github.com/clawdot/cycle/pull/488",
+            reviewSessionId: "sess-rev-603",
+            reviewCommented: "sha603:merge",
+          },
+        }),
+      );
+      tx.event("CYC-603", "review_done", { decision: "merge", autoMerge: true });
+      tx.event("CYC-603", "delivered", {
+        prUrl: "https://github.com/clawdot/cycle/pull/488",
+        rounds: 1,
+        autoMerge: true,
+      });
+    });
+
+    const first = LoopTimelineListResultSchema.parse(
+      await handler.call(LOOP_TIMELINE_LIST, { project: "CYC" }),
+    );
+    const runOf = (res: typeof first, key: string) => {
+      const e = res.entries.find((x) => x.id === `run:${key}`);
+      if (e?.entryKind !== "run") throw new Error(`missing run:${key}`);
+      return e;
+    };
+
+    const rejectRun = runOf(first, "CYC-598");
+    expect(rejectRun.phase).toBe("done");
+    expect(rejectRun.state).toBe("done");
+    expect(rejectRun.awaitingReview).toBe(true);
+    expect(rejectRun.reviewReason).toContain("已达修复轮数上限（3 轮）");
+
+    const floorRun = runOf(first, "CYC-601");
+    expect(floorRun.awaitingReview).toBe(true);
+    expect(floorRun.reviewReason).toContain("packages/protocol/src/loop.ts");
+
+    const escalateRun = runOf(first, "CYC-602");
+    expect(escalateRun.awaitingReview).toBe(true);
+    expect(escalateRun.reviewReason).toBe("needs human judgment on API contract");
+
+    const mergedRun = runOf(first, "CYC-603");
+    expect(mergedRun.awaitingReview).toBe(false);
+    expect(mergedRun.reviewReason).toBeNull();
+
+    // Once the review Notice disappears (cleanup after external merge, explicit delete, or newer update),
+    // the runs return to ordinary done without awaitingReview.
+    store.transaction((tx) => {
+      const r598 = tx.load("CYC-598");
+      if (r598 !== undefined) tx.put({ ...r598, cleanedAt: t1, updatedAt: t1 });
+      tx.deleteNotice("review:CYC-601:sha601:floor_hit:1");
+      const r602 = tx.load("CYC-602");
+      if (r602 !== undefined) tx.put({ ...r602, updatedAt: tAfter });
+    });
+
+    const second = LoopTimelineListResultSchema.parse(
+      await handler.call(LOOP_TIMELINE_LIST, { project: "CYC" }),
+    );
+    for (const key of ["CYC-598", "CYC-601", "CYC-602", "CYC-603"]) {
+      const entry = runOf(second, key);
+      expect(entry.awaitingReview).toBe(false);
+      expect(entry.reviewReason).toBeNull();
+    }
+  });
+
   test("rejects unknown project and invalid params", async () => {
     await expect(handler.call(LOOP_TIMELINE_LIST, { project: "NOPE" })).rejects.toMatchObject({
       code: -32602,

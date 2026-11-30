@@ -3389,3 +3389,151 @@ test("board alerts strip excludes routine operator suggestions and styles projec
     { view: "console", from: "board" },
   ]);
 });
+
+test("CYC-599: Timeline shows runs escalated to In Review with attention state, reason, and Needs attention filter (en-US and zh-CN)", async () => {
+  const nowIso = new Date().toISOString();
+  const makeEntries = () => [
+    {
+      entryKind: "run" as const,
+      id: "run:CYC-598",
+      key: "CYC-598",
+      title: "Escalated after 3 review rejects",
+      kind: "dev" as const,
+      phase: "done",
+      state: "done" as const,
+      round: 3,
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      prUrl: "https://github.com/clawdot/cycle/pull/485",
+      blockedReason: null,
+      awaitingReview: true,
+      reviewReason: "独立评审拒绝，且已达修复轮数上限（3 轮）：需要人工处理",
+      graph: null,
+      steps: [],
+    },
+    {
+      entryKind: "run" as const,
+      id: "run:CYC-596",
+      key: "CYC-596",
+      title: "Escalated without detailed reason",
+      kind: "dev" as const,
+      phase: "done",
+      state: "done" as const,
+      round: 1,
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      prUrl: "https://github.com/clawdot/cycle/pull/483",
+      blockedReason: null,
+      awaitingReview: true,
+      reviewReason: null,
+      graph: null,
+      steps: [],
+    },
+    {
+      entryKind: "run" as const,
+      id: "run:CYC-597",
+      key: "CYC-597",
+      title: "Auto-merged ticket",
+      kind: "dev" as const,
+      phase: "done",
+      state: "done" as const,
+      round: 1,
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      prUrl: "https://github.com/clawdot/cycle/pull/484",
+      blockedReason: null,
+      awaitingReview: false,
+      reviewReason: null,
+      graph: null,
+      steps: [],
+    },
+  ];
+
+  // English (en-US)
+  const user = userEvent.setup();
+  const fakeEn = fakeBridge({
+    connected: true,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopBoards: { CYC: board },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: makeEntries(),
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    },
+  });
+  await renderApp(fakeEn.bridge);
+  await user.click(await screen.findByRole("button", { name: "Timeline" }));
+  await screen.findByText("Escalated after 3 review rejects");
+
+  const itemsEn = Array.from(
+    document.querySelectorAll<HTMLElement>('[data-slot="loop-timeline-item"]'),
+  );
+  const escalatedEn = itemsEn.find((el) => el.textContent?.includes("CYC-598"));
+  const fallbackEn = itemsEn.find((el) => el.textContent?.includes("CYC-596"));
+  const mergedEn = itemsEn.find((el) => el.textContent?.includes("CYC-597"));
+  expect(escalatedEn?.getAttribute("data-state")).toBe("attention");
+  expect(
+    escalatedEn?.querySelector('[data-slot="loop-timeline-dot"]')?.getAttribute("data-state"),
+  ).toBe("attention");
+  const escalatedPhaseEn = escalatedEn?.querySelector('[data-slot="loop-timeline-phase"]');
+  expect(escalatedPhaseEn?.getAttribute("data-state")).toBe("attention");
+  expect(escalatedPhaseEn?.textContent).toBe("Awaiting review");
+  expect(escalatedEn?.textContent).toContain(
+    "独立评审拒绝，且已达修复轮数上限（3 轮）：需要人工处理",
+  );
+  expect(fallbackEn?.textContent).toContain("Moved to In Review for human review.");
+
+  expect(mergedEn?.getAttribute("data-state")).toBe("done");
+  expect(mergedEn?.querySelector('[data-slot="loop-timeline-phase"]')?.textContent).toBe("Done");
+
+  await user.click(screen.getByRole("button", { name: "Needs attention" }));
+  expect(screen.getByText("Escalated after 3 review rejects")).toBeTruthy();
+  expect(screen.getByText("Escalated without detailed reason")).toBeTruthy();
+  expect(screen.queryByText("Auto-merged ticket")).toBeNull();
+
+  // Chinese (zh-CN)
+  cleanup();
+  const fakeZh = fakeBridge({
+    connected: true,
+    preferences: { language: "zh-CN" },
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopBoards: { CYC: board },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: makeEntries(),
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    },
+  });
+  await renderApp(fakeZh.bridge);
+  await user.click(await screen.findByRole("button", { name: "时间轴" }));
+  await screen.findByText("Escalated after 3 review rejects");
+
+  const itemsZh = Array.from(
+    document.querySelectorAll<HTMLElement>('[data-slot="loop-timeline-item"]'),
+  );
+  const escalatedZh = itemsZh.find((el) => el.textContent?.includes("CYC-598"));
+  const fallbackZh = itemsZh.find((el) => el.textContent?.includes("CYC-596"));
+  const mergedZh = itemsZh.find((el) => el.textContent?.includes("CYC-597"));
+  const escalatedPhaseZh = escalatedZh?.querySelector('[data-slot="loop-timeline-phase"]');
+  expect(escalatedPhaseZh?.getAttribute("data-state")).toBe("attention");
+  expect(escalatedPhaseZh?.textContent).toBe("待评审");
+  expect(fallbackZh?.textContent).toContain("已移入 In Review，等待人工评审。");
+  expect(mergedZh?.querySelector('[data-slot="loop-timeline-phase"]')?.textContent).toBe("已完成");
+
+  await user.click(screen.getByRole("button", { name: "需关注" }));
+  expect(screen.getByText("Escalated after 3 review rejects")).toBeTruthy();
+  expect(screen.getByText("Escalated without detailed reason")).toBeTruthy();
+  expect(screen.queryByText("Auto-merged ticket")).toBeNull();
+});

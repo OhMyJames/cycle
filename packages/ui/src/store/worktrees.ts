@@ -11,9 +11,9 @@ export type BlankWorktree = {
 };
 
 /**
- * What the blank conversation offers for a worktree, or undefined when it offers none: a daemon that cannot, a folder
- * that is not in a repository (or not read yet). The switch follows the agent's default until the person moves it; the
- * branch is the remote's default, else the one checked out.
+ * What the blank conversation offers for a worktree, or undefined when it offers none: a daemon that cannot (this
+ * computer or a remote one alike), a folder that is not in a repository (or not read yet). The switch follows the
+ * agent's default until the person moves it; the branch is the remote's default, else the one checked out.
  */
 export const blankWorktreeOf = (
   state: AppState,

@@ -685,6 +685,8 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.timeline.planItem.stopped": "已停止",
   "loop.timeline.planItem.asked": "已提问",
   "loop.timeline.planItem.abandoned": "已放弃",
+  "loop.timeline.awaitingReview": "待评审",
+  "loop.timeline.awaitingReviewHint": "已移入 In Review，等待人工评审。",
   "loop.col.doing": "进行中",
   "loop.col.todo": "待办",
   "loop.col.backlog": "待整理",
