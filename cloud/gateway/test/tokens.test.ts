@@ -202,6 +202,41 @@ describe("tokens", () => {
     expect(JSON.stringify(logs)).not.toContain(t.token);
   });
 
+  test("rejects loop:* scopes with 403 forbidden_scope for members and admins alike", async () => {
+    const member = user("m");
+    const admin = store.upsertIdentityUser({
+      provider: "authentik",
+      subject: "adm",
+      email: "adm@x.io",
+      name: "adm",
+      adminEmails: ["adm@x.io"],
+    });
+    for (const u of [member, admin]) {
+      const jwt = access(u.id);
+      for (const scopes of [
+        ["loop:executor"],
+        ["loop:admin"],
+        ["models:read", "loop:anything"],
+        ["LOOP:executor"],
+        [" loop:executor"],
+      ]) {
+        const res = await call("POST", "/v1/tokens", jwt, { label: "exec", scopes });
+        expect(res.status).toBe(403);
+        expect(await res.json()).toEqual({ error: "forbidden_scope" });
+      }
+      expect(store.listGatewayTokens({ userId: u.id, includeRevoked: true })).toHaveLength(0);
+      expect(store.listAuditLogs({ userId: u.id, action: "token.minted" })).toHaveLength(0);
+    }
+
+    // Non-privileged scopes and empty/omitted scopes continue to work.
+    const ok = await call("POST", "/v1/tokens", access(member.id), {
+      label: "normal",
+      scopes: ["models:read"],
+    });
+    expect(ok.status).toBe(201);
+    expect((await ok.json()) as { scopes: string[] }).toMatchObject({ scopes: ["models:read"] });
+  });
+
   test("non-/v1 paths are not handled; wrong methods are 405", async () => {
     const jwt = access(user("a").id);
     expect(await api.handle(new Request("https://cycle.test/x"), "/x")).toBeNull();

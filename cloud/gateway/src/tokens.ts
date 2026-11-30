@@ -4,6 +4,14 @@ import { type Authenticator, GATEWAY_TOKEN_PREFIX } from "./auth.ts";
 import { sha256Hex } from "./oidc-broker.ts";
 import type { GatewayStore, GatewayTokenRecord } from "./store/types.ts";
 
+export const EXECUTOR_TOKEN_SCOPE = "loop:executor";
+
+const isPrivilegedScope = (scope: string): boolean =>
+  scope.trim().toLowerCase().startsWith("loop:");
+
+export const generateGatewayToken = (): string =>
+  `${GATEWAY_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
+
 const MintBody = z.object({
   label: z.string().min(1).max(100),
   scopes: z.array(z.string().min(1).max(100)).max(50).optional(),
@@ -77,12 +85,14 @@ export function createTokensApi(deps: { store: GatewayStore; auth: Authenticator
           }
           const parsed = MintBody.safeParse(raw);
           if (!parsed.success) return json(400, { error: "invalid_request" });
-          const token = `${GATEWAY_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
+          const scopes = parsed.data.scopes ?? [];
+          if (scopes.some(isPrivilegedScope)) return json(403, { error: "forbidden_scope" });
+          const token = generateGatewayToken();
           const { token: record, revokedCount } = store.mintGatewayTokenReplacingLabel({
             userId: user.id,
             label: parsed.data.label,
             tokenHash: sha256Hex(token),
-            scopes: parsed.data.scopes ?? [],
+            scopes,
           });
           store.addAuditLog({
             actorUserId: user.id,
