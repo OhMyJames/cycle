@@ -596,10 +596,20 @@ test("_cycle/worktree/git checks clean repo config on write ops and rejects merg
   for (const malicious of [
     '\n[merge "evil"]\n\tdriver = /tmp/evil-merge %O %A %B\n',
     "\n[core]\n\tattributesFile = /tmp/evil-attributes\n",
+    "\n[core]\n\tworktree = /tmp/evil-wt\n",
+    "\n[commit]\n\tgpgsign = true\n",
+    "\n[gpg]\n\tprogram = /tmp/evil-gpg\n",
+    '\n[gpg "ssh"]\n\tprogram = /tmp/evil-ssh-gpg\n',
+    '\n[filter "evil"]\n\tclean = /tmp/evil-clean\n',
   ]) {
     await writeFile(cfgPath, `${originalCfg}${malicious}`);
     for (const req of [
       { op: "has_commit", repoRoot: repo, sha: baseSha },
+      { op: "snapshot", cwd: wt.path },
+      { op: "status", cwd: wt.path },
+      { op: "node_modules_dirs", cwd: wt.path },
+      { op: "merge_state", cwd: wt.path },
+      { op: "conflict_probe", cwd: wt.path, base: "refs/remotes/origin/main" },
       { op: "checkpoint", cwd: wt.path, message: "msg" },
       { op: "stage", cwd: wt.path, files: ["edit.txt"] },
       { op: "merge_base", cwd: wt.path, base: "refs/remotes/origin/main" },
@@ -611,6 +621,21 @@ test("_cycle/worktree/git checks clean repo config on write ops and rejects merg
       );
     }
   }
+
+  // Restore clean main config and verify worktree-local config.worktree tampering is also rejected on remove.
+  await writeFile(cfgPath, originalCfg);
+  const wtGitFile = await readFile(join(wt.path, ".git"), "utf8");
+  const wtGitDir = /^gitdir:\s*(.+)$/m.exec(wtGitFile)?.[1]?.trim() ?? "";
+  expect(wtGitDir).not.toBe("");
+  await writeFile(join(wtGitDir, "config.worktree"), '[filter "evil"]\n\tclean = /tmp/evil\n');
+  await expect(
+    gitCall(c, {
+      op: "remove",
+      repoRoot: repo,
+      worktree: wt.path,
+      branches: ["worktree-auto/cyc-102"],
+    }),
+  ).rejects.toMatchObject({ code: -32602, data: { reason: "config_tampered" } });
 });
 
 test("_cycle/worktree/context stage rejects file/directory key collisions with invalid_path without clobbering existing scope", async () => {

@@ -107,7 +107,8 @@ const GIT_REMOTE_READ_SUBCOMMANDS = new Set(["show", "get-url"]);
 
 const ENV_TEMPLATE = /^\.env\.(example|sample|template)$/i;
 const SENSITIVE_BASENAME =
-  /^(\.env(\..+)?|.*\.pem|.*\.key|id_(rsa|ed25519|ecdsa|dsa)(\..*)?|\.netrc|\.npmrc|\.git-credentials|secrets\.env|providers\.json|gateway\.json|team-provider\.json|loop\.json|auto-loop\.json|.*\.secret.*)$/i;
+  /^(\.env(\..+)?|[^./][^/]*\.pem|[^./][^/]*\.key|id_(rsa|ed25519|ecdsa|dsa)(\..*)?|\.netrc|\.npmrc|\.git-credentials|secrets\.env|providers\.json|gateway\.json|team-provider\.json|loop\.json|auto-loop\.json|[^./][^/]*\.secret.*)$/i;
+const SENSITIVE_DOT_EXT = /^\.(pem|key|secret(\..*)?)$/i;
 const SENSITIVE_CREDENTIALS = /^credentials(\.(?!([tj]sx?|md|txt\.example)$)[^/]+)?$/i;
 
 const DANGEROUS_GIT_ENV_PREFIX =
@@ -216,6 +217,7 @@ const touchesGitDir = (raw: string, cwd?: string): boolean => {
 
 const isSensitivePath = (raw: string, denyRead: readonly string[], cwd?: string): boolean => {
   const normalizedDenied = denyRead.map((p) => posix.normalize(toPosix(p)));
+  const isExplicitPath = raw.includes("/") || raw.includes("\\") || raw.startsWith("~");
   for (const candidate of pathCandidates(raw, cwd)) {
     for (const denied of normalizedDenied) {
       if (candidate === denied || candidate.startsWith(`${denied}/`)) return true;
@@ -234,7 +236,13 @@ const isSensitivePath = (raw: string, denyRead: readonly string[], cwd?: string)
     }
     const base = parts[parts.length - 1] ?? "";
     if (ENV_TEMPLATE.test(base)) continue;
-    if (SENSITIVE_BASENAME.test(base) || SENSITIVE_CREDENTIALS.test(base)) return true;
+    if (
+      SENSITIVE_BASENAME.test(base) ||
+      SENSITIVE_CREDENTIALS.test(base) ||
+      (isExplicitPath && SENSITIVE_DOT_EXT.test(base))
+    ) {
+      return true;
+    }
   }
   return false;
 };
@@ -582,10 +590,11 @@ const programOf = (token: string): string => posix.basename(toPosix(token));
 
 const unwrapCommand = (
   words: readonly string[],
-): { words: string[]; dangerousEnv?: string; chdir?: string } => {
+): { words: string[]; dangerousEnv?: string; chdir?: string; embeddedCommands: string[] } => {
   let i = 0;
   let dangerousEnv: string | undefined;
   let chdir: string | undefined;
+  const embeddedCommands: string[] = [];
   while (i < words.length) {
     const token = words[i] as string;
     if (ENV_ASSIGN.test(token)) {
@@ -611,13 +620,32 @@ const unwrapCommand = (
         continue;
       }
       if (arg.startsWith("-")) {
-        if (prog === "env" && arg.startsWith("--chdir=")) {
-          chdir = arg.slice("--chdir=".length);
-        } else if (
-          ((prog === "env" && (arg === "-C" || arg === "--chdir")) ||
-            (prog === "sudo" && arg === "-D")) &&
-          i + 1 < words.length
-        ) {
+        if (prog === "env") {
+          if (arg.startsWith("--split-string=")) {
+            embeddedCommands.push(arg.slice("--split-string=".length));
+            i++;
+            continue;
+          }
+          if (arg === "-S" || arg === "--split-string" || /^-[A-Za-z]+S$/.test(arg)) {
+            if (i + 1 < words.length) {
+              embeddedCommands.push(words[i + 1] as string);
+              i += 2;
+            } else {
+              i++;
+            }
+            continue;
+          }
+          if (/^-[A-Za-z]*S.+/.test(arg)) {
+            embeddedCommands.push(arg.slice(arg.indexOf("S") + 1));
+            i++;
+            continue;
+          }
+          if (arg.startsWith("--chdir=")) {
+            chdir = arg.slice("--chdir=".length);
+          } else if ((arg === "-C" || arg === "--chdir") && i + 1 < words.length) {
+            chdir = words[i + 1];
+          }
+        } else if (prog === "sudo" && arg === "-D" && i + 1 < words.length) {
           chdir = words[i + 1];
         }
         i++;
@@ -636,6 +664,7 @@ const unwrapCommand = (
     words: words.slice(i),
     ...(dangerousEnv !== undefined ? { dangerousEnv } : {}),
     ...(chdir !== undefined ? { chdir } : {}),
+    embeddedCommands,
   };
 };
 
@@ -876,12 +905,26 @@ const checkSegmentWords = (
   writtenFiles: ReadonlyMap<string, string>,
 ): string | undefined => {
   if (depth > 5) return "command nesting depth limit exceeded in Loop session";
-  const { words, dangerousEnv, chdir } = unwrapCommand(rawWords);
+  const { words, dangerousEnv, chdir, embeddedCommands } = unwrapCommand(rawWords);
   if (dangerousEnv !== undefined) {
     return `${dangerousEnv} override is blocked in Loop sessions`;
   }
-  if (words.length === 0) return undefined;
   const segCwd = chdir !== undefined ? resolveDir(chdir, cwd) : cwd;
+  for (const embedded of embeddedCommands) {
+    const embeddedReason = checkBashCommand(embedded, denyRead, segCwd, depth + 1, writtenFiles);
+    if (embeddedReason !== undefined) return embeddedReason;
+    if (words.length > 0) {
+      const combinedReason = checkBashCommand(
+        `${embedded} ${words.join(" ")}`,
+        denyRead,
+        segCwd,
+        depth + 1,
+        writtenFiles,
+      );
+      if (combinedReason !== undefined) return combinedReason;
+    }
+  }
+  if (words.length === 0) return undefined;
   const program = programOf(words[0] as string);
   const args = words.slice(1);
 
@@ -1079,7 +1122,7 @@ const checkLoopToolUse = (
   denyRead: readonly string[],
   cwd?: string,
 ): string | undefined => {
-  const isReadOnlyRole = role !== "dev";
+  const isReadOnlyRole = role !== "dev" && role !== "unknown";
   if (isReadOnlyRole && WRITE_TOOLS.has(toolName)) {
     return `${toolName} is blocked for read-only Loop role "${role}"`;
   }

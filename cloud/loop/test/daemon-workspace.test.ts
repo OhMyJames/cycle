@@ -823,9 +823,124 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
       disconnectedWs.theirCommits(at, "a".repeat(40), "origin/main", ["a.ts"]),
     ).rejects.toBeInstanceOf(NetworkWait);
     await expect(disconnectedWs.stage(at, ["a.ts"])).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.nodeModulesDirs(at)).rejects.toBeInstanceOf(NetworkWait);
     const ver = await disconnectedWs.verify?.(at, "CYC-596", ["bun", "run", "check"]);
     expect(ver?.disconnected).toBe(true);
   }
+
+  // Fatal security/boundary RPC errors (config_tampered, not_a_worktree, invalid_path) must surface instead of
+  // silently collapsing to empty fallbacks.
+  for (const reason of ["config_tampered", "not_a_worktree", "invalid_path"] as const) {
+    const fatalErr = Object.assign(new Error(`fatal:${reason}`), {
+      code: -32602,
+      data: { reason },
+    });
+    const fatalWs = daemonWorkspace({
+      client: {
+        capabilities: { worktreeExec: true },
+        worktreeVerify: async () => {
+          throw fatalErr;
+        },
+        worktreeGit: async () => {
+          throw fatalErr;
+        },
+        worktreeContext: async () => {
+          throw fatalErr;
+        },
+      },
+      exec: runCommand,
+      env: {},
+      repoRoot: daemonRepo,
+      stateDir: join(baseDir, `fatal-${reason}`),
+    });
+    await expect(fatalWs.diff(at, "origin/main")).rejects.toThrow(`fatal:${reason}`);
+    await expect(fatalWs.changedFiles(at, "origin/main")).rejects.toThrow(`fatal:${reason}`);
+    await expect(fatalWs.log(at, "origin/main")).rejects.toThrow(`fatal:${reason}`);
+    await expect(fatalWs.commitSubjects(at, "origin/main")).rejects.toThrow(`fatal:${reason}`);
+    await expect(fatalWs.checkpoint(at, "msg")).rejects.toThrow(`fatal:${reason}`);
+    await expect(fatalWs.nodeModulesDirs(at)).rejects.toThrow(`fatal:${reason}`);
+  }
+
+  // Truncated git query responses must throw instead of silently returning incomplete diff/file lists.
+  const truncatedWs = daemonWorkspace({
+    client: {
+      capabilities: { worktreeExec: true },
+      worktreeVerify: async () => ({ code: 0, output: "", timedOut: false }),
+      worktreeGit: (async (params: { op: string }) => {
+        if (params.op === "diff") return { op: "diff", output: "partial", truncated: true };
+        if (params.op === "changed_files")
+          return { op: "changed_files", files: ["a.ts"], truncated: true };
+        if (params.op === "log") return { op: "log", output: "abc msg\n", truncated: true };
+        if (params.op === "commit_subjects")
+          return { op: "commit_subjects", output: "msg\n", truncated: true };
+        throw new Error(`unexpected op: ${params.op}`);
+      }) as never,
+      worktreeContext: async () => {
+        throw new Error("unused");
+      },
+    },
+    exec: runCommand,
+    env: {},
+    repoRoot: daemonRepo,
+    stateDir: join(baseDir, "truncated-state"),
+  });
+  await expect(truncatedWs.diff(at, "origin/main")).rejects.toThrow(/truncated/i);
+  await expect(truncatedWs.changedFiles(at, "origin/main")).rejects.toThrow(/truncated/i);
+  await expect(truncatedWs.log(at, "origin/main")).rejects.toThrow(/truncated/i);
+  await expect(truncatedWs.commitSubjects(at, "origin/main")).rejects.toThrow(/truncated/i);
+
+  // conflictProbe must stop if fetchMain fails and propagate NetworkWait on transport disconnects.
+  let probeCalled = false;
+  const fetchFailProbeWs = daemonWorkspace({
+    client: {
+      capabilities: { worktreeExec: true },
+      worktreeVerify: async () => ({ code: 0, output: "", timedOut: false }),
+      worktreeGit: (async () => {
+        probeCalled = true;
+        return { op: "conflict_probe", files: ["should-not-run.ts"] };
+      }) as never,
+      worktreeContext: async () => {
+        throw new Error("unused");
+      },
+    },
+    exec: runCommand,
+    env: {},
+    repoRoot: daemonRepo,
+    stateDir: join(baseDir, "probe-fetch-fail"),
+  });
+  expect(await fetchFailProbeWs.conflictProbe(at, "origin/main")).toEqual([]);
+  expect(probeCalled).toBe(false);
+
+  const probeDisconnectWs = daemonWorkspace({
+    client: {
+      capabilities: { worktreeExec: true },
+      worktreeVerify: async () => ({ code: 0, output: "", timedOut: false }),
+      worktreeGit: (async (params: { op: string }) => {
+        if (params.op === "has_commit") {
+          throw new Error("socket closed");
+        }
+        return { op: "conflict_probe", files: [] };
+      }) as never,
+      worktreeContext: async () => {
+        throw new Error("unused");
+      },
+    },
+    exec: async (_argv) => ({ code: 0, output: "a".repeat(40), timedOut: false }),
+    env: {},
+    repoRoot: daemonRepo,
+    stateDir: join(baseDir, "probe-disconnect"),
+    delivery: {
+      repo: await initDeliveryRepo(
+        join(baseDir, "probe-disconnect"),
+        join(baseDir, "upstream.git"),
+        runCommand,
+        process.env,
+      ),
+    },
+  });
+  await expect(probeDisconnectWs.conflictProbe(at, "origin/main")).rejects.toBeInstanceOf(
+    NetworkWait,
+  );
 }, 30_000);
 
 test("PlanFlow in daemon mode preserves staged bodiesDir on resumed shaping round and accepts bun test ./", async () => {

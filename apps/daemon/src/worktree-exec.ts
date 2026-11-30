@@ -67,6 +67,12 @@ const GIT_SAFE = [
   "core.pager=cat",
   "-c",
   "protocol.ext.allow=never",
+  "-c",
+  "commit.gpgsign=false",
+  "-c",
+  "tag.gpgSign=false",
+  "-c",
+  "gpg.program=/bin/false",
 ] as const;
 
 const EXECUTOR_GITCONFIG =
@@ -415,6 +421,8 @@ const spawnIsolated = async (
   }
   let timedOut = false;
   let aborted = false;
+  let exited = false;
+  let reaped = false;
   let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
   let abortForceTimer: ReturnType<typeof setTimeout> | undefined;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -422,11 +430,16 @@ const spawnIsolated = async (
   const done = new Promise<void>((r) => {
     resolveDone = r;
   });
+  const reapGroup = () => {
+    if (reaped) return;
+    reaped = true;
+    killGroup(proc, "SIGKILL");
+  };
   const abort = () => {
     if (aborted) return;
     aborted = true;
     killGroup(proc, "SIGTERM");
-    abortForceTimer = setTimeout(() => killGroup(proc, "SIGKILL"), KILL_GRACE_MS);
+    abortForceTimer = setTimeout(reapGroup, KILL_GRACE_MS);
   };
   const unregister = options.tracker?.register({
     connectionId: options.connectionId,
@@ -437,7 +450,7 @@ const spawnIsolated = async (
   const timer = setTimeout(() => {
     timedOut = true;
     killGroup(proc, "SIGTERM");
-    forceKillTimer = setTimeout(() => killGroup(proc, "SIGKILL"), KILL_GRACE_MS);
+    forceKillTimer = setTimeout(reapGroup, KILL_GRACE_MS);
   }, options.timeoutMs);
   let out = "";
   let err = "";
@@ -456,12 +469,13 @@ const spawnIsolated = async (
       }),
     ]);
     await proc.exited;
+    exited = true;
     clearTimeout(timer);
     if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
     if (abortForceTimer !== undefined) clearTimeout(abortForceTimer);
     if (timedOut || aborted) {
       // Ensure any lingering grandchildren in the process group are gone immediately.
-      killGroup(proc, "SIGKILL");
+      reapGroup();
       if (aborted) {
         void reading.catch(() => undefined);
         throw new RpcError(
@@ -471,15 +485,18 @@ const spawnIsolated = async (
       }
     } else {
       // A grandchild that outlives the command may hold stdout/stderr open: wait briefly for buffered output, then
-      // reap the entire process group while preserving everything read so far.
+      // reap the process group only if streams are still open (avoiding signaling a recycled pgid after clean exit).
+      let readingDone = false;
       await Promise.race([
-        reading,
+        reading.then(() => {
+          readingDone = true;
+        }),
         new Promise<void>((resolveGrace) => {
           graceTimer = setTimeout(resolveGrace, 2_000);
         }),
       ]);
       if (graceTimer !== undefined) clearTimeout(graceTimer);
-      killGroup(proc, "SIGKILL");
+      if (!readingDone) reapGroup();
     }
     void reading.catch(() => undefined);
     return {
@@ -494,7 +511,7 @@ const spawnIsolated = async (
     if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
     if (abortForceTimer !== undefined) clearTimeout(abortForceTimer);
     if (graceTimer !== undefined) clearTimeout(graceTimer);
-    killGroup(proc, "SIGKILL");
+    if (!exited || timedOut || aborted) reapGroup();
     unregister?.();
     resolveDone();
   }
@@ -753,6 +770,15 @@ const checkGitDirective = (section: string, entry: string): string | undefined =
   const key = entry.slice(0, eq).trim().toLowerCase();
   if (key === "sshcommand") return "git config contains forbidden key core.sshCommand";
   if (key === "attributesfile") return "git config contains forbidden key core.attributesFile";
+  if (section === "core" && key === "worktree") {
+    return "git config contains forbidden key core.worktree";
+  }
+  if ((section === "commit" || section === "tag") && key === "gpgsign") {
+    return `git config contains forbidden key ${section}.gpgsign`;
+  }
+  if (section === "gpg" && key === "program") {
+    return "git config contains forbidden key gpg.program";
+  }
   if (key === "insteadof" || key === "pushinsteadof") {
     return `git config contains forbidden key url.*.${key}`;
   }
@@ -825,10 +851,8 @@ const assertCleanMainRepoConfig = async (repoRoot: string): Promise<void> => {
   }
 };
 
-const assertCleanRepoConfig = async (wt: ManagedWorktree): Promise<void> => {
-  await assertCleanMainRepoConfig(wt.root);
-  // Also inspect worktree-local `config.worktree` if present.
-  const wtGitDir = await resolveGitDir(wt.path);
+const assertCleanWorktreeConfig = async (wtPath: string): Promise<void> => {
+  const wtGitDir = await resolveGitDir(wtPath);
   if (wtGitDir !== undefined) {
     const wtConfigText = await readFile(join(wtGitDir, "config.worktree"), "utf8").catch(
       () => undefined,
@@ -840,6 +864,11 @@ const assertCleanRepoConfig = async (wt: ManagedWorktree): Promise<void> => {
       }
     }
   }
+};
+
+const assertCleanRepoConfig = async (wt: ManagedWorktree): Promise<void> => {
+  await assertCleanMainRepoConfig(wt.root);
+  await assertCleanWorktreeConfig(wt.path);
 };
 
 // Per-repo serialization for bundle imports to prevent concurrent ref-update races.
@@ -1077,6 +1106,7 @@ export const runWorktreeGit = async (
         () => false,
       );
       if (existsOnDisk) {
+        await assertCleanWorktreeConfig(resolvedWt);
         if (params.force !== true) {
           const st = await git(resolvedWt, ["status", "--porcelain"]);
           if (st.code !== 0) return { op: "remove", status: "failed" };
@@ -1120,8 +1150,9 @@ export const runWorktreeGit = async (
       break;
   }
 
-  // All remaining ops target a managed worktree.
+  // All remaining ops target a managed worktree; verify main + worktree git config before touching the worktree or index.
   const wt = await resolveManagedWorktree(dataDir, params.cwd);
+  await assertCleanRepoConfig(wt);
 
   switch (params.op) {
     case "head": {
@@ -1342,7 +1373,6 @@ export const runWorktreeGit = async (
     }
 
     case "checkpoint": {
-      await assertCleanRepoConfig(wt);
       const dirty = await git(wt.path, ["status", "--porcelain"]);
       if (dirty.code !== 0 || dirty.out.trim() === "") {
         return { op: "checkpoint", committed: false };
@@ -1369,19 +1399,16 @@ export const runWorktreeGit = async (
     }
 
     case "merge_base": {
-      await assertCleanRepoConfig(wt);
       const r = await git(wt.path, ["merge", "--no-edit", params.base]);
       return doneOf("merge_base", r);
     }
 
     case "abort_merge": {
-      await assertCleanRepoConfig(wt);
       const r = await git(wt.path, ["merge", "--abort"]);
       return doneOf("abort_merge", r);
     }
 
     case "reset_hard": {
-      await assertCleanRepoConfig(wt);
       const r = await git(wt.path, ["reset", "--hard", params.sha]);
       return doneOf("reset_hard", r);
     }
@@ -1430,14 +1457,12 @@ export const runWorktreeGit = async (
     }
 
     case "stage": {
-      await assertCleanRepoConfig(wt);
       for (const file of params.files) await assertConfinedFile(wt.path, file);
       const r = await git(wt.path, ["--literal-pathspecs", "add", "-A", "--", ...params.files]);
       return doneOf("stage", r);
     }
 
     case "commit_merge": {
-      await assertCleanRepoConfig(wt);
       const r = await git(wt.path, ["commit", "--no-edit"]);
       return doneOf("commit_merge", r);
     }
@@ -1459,7 +1484,6 @@ export const runWorktreeGit = async (
     }
 
     case "export_bundle": {
-      await assertCleanRepoConfig(wt);
       const headRes = await git(wt.path, ["rev-parse", "--verify", "HEAD"]);
       if (headRes.code !== 0) {
         throw execError(

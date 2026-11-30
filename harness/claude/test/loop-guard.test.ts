@@ -84,7 +84,13 @@ test("dev loop role hard-denies git push in simple, flagged, compound, subshell,
     "echo $(git push origin main)",
     "echo `git push`",
     "git send-pack origin HEAD",
-    // Wrapper & indirect invocation bypasses (CYC-594 fix-3)
+    // Wrapper & indirect invocation bypasses (CYC-594 fix-3, fix-5)
+    "env -S 'git push origin main'",
+    "env --split-string='git push origin main'",
+    "env --split-string 'git push origin HEAD'",
+    "env -iS 'git push origin main'",
+    "env -S'git push origin main'",
+    "env -S 'git' push origin main",
     "timeout 60 git push origin HEAD",
     "timeout -k 5 60 git push origin HEAD",
     "xargs git push",
@@ -167,6 +173,11 @@ test("dev loop role hard-denies git remote mutations and git config writes, whil
     "bun test ./harness/claude/test/loop-guard.test.ts",
     "bun run check",
     'rg "git push" harness/claude/src',
+    "jq .key package.json",
+    "jq '.nested.key' package.json",
+    "jq .secret package.json",
+    "yq .key config.yaml",
+    "env -S 'echo hello'",
   ];
   for (const command of allowed) {
     const decision = await runGuard("dev", "Bash", { command });
@@ -235,6 +246,10 @@ test("all loop roles hard-deny .git/config, .git/hooks, and sensitive credential
       "cat ~/.ssh/id_rsa",
       "cat /data/secrets.env",
       "cat .env",
+      "cat server.key",
+      "cat ./.key",
+      "env -S 'cat .git/config'",
+      "env -C .git -S 'cat config'",
       "node -e \"require('fs').writeFileSync('.git/config', 'x')\"",
       "node -p \"require('fs').writeFileSync('../../../.git/config', 'x')\"",
       "node --print \"require('fs').writeFileSync('../../../.git/config', 'x')\"",
@@ -317,7 +332,6 @@ test("read-only loop roles hard-deny Write, Edit, MultiEdit, and NotebookEdit wh
     "shape_qa",
     "graph_planner",
     "operator",
-    "unknown",
   ]) {
     for (const [tool, input] of writeCalls) {
       expect(await runGuard(role, tool, input), `expected deny for ${role} ${tool}`).toMatchObject({
@@ -325,9 +339,25 @@ test("read-only loop roles hard-deny Write, Edit, MultiEdit, and NotebookEdit wh
       });
     }
   }
-  for (const [tool, input] of writeCalls) {
-    expect(await runGuard("dev", tool, input), `expected allow for dev ${tool}`).toBeUndefined();
+  for (const role of ["dev", "unknown"]) {
+    for (const [tool, input] of writeCalls) {
+      expect(
+        await runGuard(role, tool, input),
+        `expected allow for ${role} ${tool}`,
+      ).toBeUndefined();
+    }
   }
+  // Unknown Loop role still enforces Loop-wide git push and .git/config protections.
+  expect(await runGuard("unknown", "Bash", { command: "git push origin main" })).toMatchObject({
+    permissionDecision: "deny",
+  });
+  expect(
+    await runGuard("unknown", "Edit", {
+      file_path: "/repo/.git/config",
+      old_string: "a",
+      new_string: "b",
+    }),
+  ).toMatchObject({ permissionDecision: "deny" });
 });
 
 test("createAgent registers the in-memory PreToolUse loop guard even in auto mode, preserves worktree hooks, and skips it for non-loop sessions", async () => {

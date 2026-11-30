@@ -33,32 +33,17 @@ const isDisconnectError = (error: unknown): boolean => {
   return typeof code !== "number" || code === CycleErrorCode.DaemonStopped;
 };
 
-/**
- * Maps structured daemon JSON-RPC errors (e.g. invalid ref) to local-compatible fallbacks while propagating
- * transport disconnects and `DaemonStopped` as `NetworkWait` so mid-call daemon crashes pause cleanly instead of
- * misreporting empty diffs/changedFiles or silently dropping checkpoints.
- */
-const soft = async <T>(op: string, fn: () => Promise<T>, fallback: T): Promise<T> => {
-  try {
-    return await fn();
-  } catch (error) {
-    if (isDisconnectError(error)) throw new NetworkWait(`worktreeGit:${op}`);
-    return fallback;
-  }
-};
-
-const bestEffort = async <T>(fn: () => Promise<T>, fallback: T): Promise<T> => {
-  try {
-    return await fn();
-  } catch {
-    return fallback;
-  }
-};
-
 const errReason = (error: unknown): string | undefined => {
   const data = (error as { data?: { reason?: unknown } } | null)?.data;
   return typeof data?.reason === "string" ? data.reason : undefined;
 };
+
+const FATAL_WORKTREE_REASONS = new Set([
+  "config_tampered",
+  "not_a_worktree",
+  "not_a_repository",
+  "invalid_path",
+]);
 
 const isSafeCheckPath = (path: string): boolean => {
   if (
@@ -97,6 +82,28 @@ export const daemonWorkspace = (deps: {
   const originMainRef = `refs/remotes/origin/${baseBranch}`;
 
   const deliveryCwd = () => (delivery !== undefined ? dirname(delivery.repo.dir) : stateDir);
+
+  /**
+   * Maps benign structured daemon JSON-RPC errors to local-compatible fallbacks while propagating transport
+   * disconnects as `NetworkWait` and surfacing fatal security/boundary errors (`config_tampered`, `not_a_worktree`,
+   * `not_a_repository`, `invalid_path`).
+   */
+  const soft = async <T>(op: string, fn: () => Promise<T>, fallback: T): Promise<T> => {
+    try {
+      return await fn();
+    } catch (error) {
+      if (error instanceof NetworkWait) throw error;
+      if (isDisconnectError(error)) throw new NetworkWait(`worktreeGit:${op}`);
+      const reason = errReason(error);
+      if (reason === "config_tampered") {
+        delivery?.onTamper?.(`仓库配置被改动（${errText(error)}）`);
+      }
+      if (reason !== undefined && FATAL_WORKTREE_REASONS.has(reason)) {
+        throw error;
+      }
+      return fallback;
+    }
+  };
 
   const gitControl = (timeoutMs: number, args: string[]) =>
     exec(["git", ...GIT_SAFE, ...args], {
@@ -264,7 +271,12 @@ export const daemonWorkspace = (deps: {
         return { code: 0, output: "", timedOut: false };
       });
     } catch (error) {
-      return { code: 1, output: errText(error), timedOut: false };
+      return {
+        code: 1,
+        output: errText(error),
+        timedOut: false,
+        ...(isDisconnectError(error) ? { disconnected: true } : {}),
+      };
     }
   };
 
@@ -481,56 +493,72 @@ export const daemonWorkspace = (deps: {
         return { ok: false, error: errText(error) };
       }
     },
-    diff: (at, base) =>
-      soft(
+    diff: async (at, base) => {
+      const r = await soft(
         "diff",
-        async () =>
-          (await client.worktreeGit({ op: "diff", cwd: at.cwd, base, timeoutMs: at.timeoutMs }))
-            .output,
-        "",
-      ),
-    changedFiles: (at, base, filter) =>
-      soft(
+        () => client.worktreeGit({ op: "diff", cwd: at.cwd, base, timeoutMs: at.timeoutMs }),
+        null,
+      );
+      if (r === null) return "";
+      if (r.truncated) throw new Error("worktreeGit:diff output truncated");
+      return r.output;
+    },
+    changedFiles: async (at, base, filter) => {
+      const r = await soft(
         "changed_files",
-        async () =>
-          (
-            await client.worktreeGit({
-              op: "changed_files",
-              cwd: at.cwd,
-              base,
-              ...(filter !== undefined ? { filter } : {}),
-              timeoutMs: at.timeoutMs,
-            })
-          ).files,
-        [],
-      ),
-    log: (at, base) =>
-      soft(
+        () =>
+          client.worktreeGit({
+            op: "changed_files",
+            cwd: at.cwd,
+            base,
+            ...(filter !== undefined ? { filter } : {}),
+            timeoutMs: at.timeoutMs,
+          }),
+        null,
+      );
+      if (r === null) return [];
+      if (r.truncated) throw new Error("worktreeGit:changed_files output truncated");
+      return r.files;
+    },
+    log: async (at, base) => {
+      const r = await soft(
         "log",
-        async () =>
-          (await client.worktreeGit({ op: "log", cwd: at.cwd, base, timeoutMs: at.timeoutMs }))
-            .output,
-        "",
-      ),
-    commitSubjects: (at, base) =>
-      soft(
+        () => client.worktreeGit({ op: "log", cwd: at.cwd, base, timeoutMs: at.timeoutMs }),
+        null,
+      );
+      if (r === null) return "";
+      if (r.truncated) throw new Error("worktreeGit:log output truncated");
+      return r.output;
+    },
+    commitSubjects: async (at, base) => {
+      const r = await soft(
         "commit_subjects",
-        async () =>
-          (
-            await client.worktreeGit({
-              op: "commit_subjects",
-              cwd: at.cwd,
-              base,
-              timeoutMs: at.timeoutMs,
-            })
-          ).output,
-        "",
-      ),
+        () =>
+          client.worktreeGit({
+            op: "commit_subjects",
+            cwd: at.cwd,
+            base,
+            timeoutMs: at.timeoutMs,
+          }),
+        null,
+      );
+      if (r === null) return "";
+      if (r.truncated) throw new Error("worktreeGit:commit_subjects output truncated");
+      return r.output;
+    },
     async snapshot(at) {
       try {
         return (await client.worktreeGit({ op: "snapshot", cwd: at.cwd, timeoutMs: at.timeoutMs }))
           .snapshot;
-      } catch {
+      } catch (error) {
+        if (isDisconnectError(error)) throw new NetworkWait("worktreeGit:snapshot");
+        const reason = errReason(error);
+        if (reason === "config_tampered") {
+          delivery?.onTamper?.(`仓库配置被改动（${errText(error)}）`);
+        }
+        if (reason !== undefined && FATAL_WORKTREE_REASONS.has(reason)) {
+          throw error;
+        }
         // Unique sentinel per failed call so before/after tamper comparisons always fail closed.
         return `snapshot-error:${randomBytes(8).toString("hex")}\n`;
       }
@@ -684,8 +712,10 @@ export const daemonWorkspace = (deps: {
       }
     },
     conflictProbe: (at, base) =>
-      bestEffort(async () => {
-        await fetchMain(at);
+      soft("conflict_probe", async () => {
+        const fetched = await fetchMain(at);
+        if (fetched.disconnected) throw new NetworkWait("worktreeGit:conflict_probe");
+        if (fetched.code !== 0 || fetched.timedOut) return [];
         return (
           await client.worktreeGit({
             op: "conflict_probe",
@@ -709,7 +739,8 @@ export const daemonWorkspace = (deps: {
       }
     },
     nodeModulesDirs: (at) =>
-      bestEffort(
+      soft(
+        "node_modules_dirs",
         async () => {
           const r = await client.worktreeGit({
             op: "node_modules_dirs",
