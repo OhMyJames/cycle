@@ -7,7 +7,7 @@
 import type { CriteriaBook } from "../../criteria.ts";
 import { parseVerify, verifyOutcome, withStrict } from "../../criteria.ts";
 import type { StoreOps } from "../../db/store.ts";
-import { Blocked, branchOf, NetworkWait, tail } from "../../engine/flow.ts";
+import { Blocked, branchOf, head, judgeFixRound, NetworkWait, tail } from "../../engine/flow.ts";
 import { writeIntent } from "../../engine/reconcile.ts";
 import { summarizeFailure } from "../../failure.ts";
 import {
@@ -40,9 +40,11 @@ import {
   parseQuestion,
 } from "../../prompts/index.ts";
 import { sessionAgent } from "../../roles.ts";
+import { findSecrets } from "../../secrets.ts";
 import type { RunPatch } from "../../store.ts";
 import { type Issue, SessionLost, type TurnResult } from "../../types.ts";
 import { checkResearch, parseResearch } from "../research/output.ts";
+import { clipFailureEntries, recordRoundWarn } from "../rounds.ts";
 import { type DevRun, type FlowHost, type Save, where } from "./context.ts";
 import { docTexts } from "./docs.ts";
 import { restoreNodeModules } from "./node-modules.ts";
@@ -453,9 +455,10 @@ async function readOnlyNode(
   const nowIso = clock.now().toISOString();
   if (findings.length > 0) {
     const errorText = `The loop's checks found:\n${findings.map((f) => `- ${f}`).join("\n")}`;
+    const decision = judgeFixRound(node.rounds, config, "exclusive");
     const nextRounds = node.rounds + 1;
     await store.appendProgress(run.key, run.round, `[${node.id}] ${errorText}`);
-    if (nextRounds >= Math.max(1, config.maxFixRounds)) {
+    if (decision.action === "block") {
       await store.saveGraph(
         updateGraphNode(
           graph,
@@ -471,14 +474,14 @@ async function readOnlyNode(
         blocked: true,
       });
       throw new Blocked(
-        `调研节点 \`${node.id}\`（${node.title}）的产出检查失败 ${nextRounds} 次达到上限：\n${tail(errorText, 1200)}`,
+        `调研节点 \`${node.id}\`（${node.title}）的产出检查失败 ${nextRounds} 次达到上限：\n${head(errorText, 1500)}`,
         "dev",
       );
     }
     const retryGraph = updateGraphNode(
       graph,
       node.id,
-      { status: "running", rounds: nextRounds, lastError: errorText },
+      { status: "running", rounds: decision.nextRound, lastError: errorText },
       nowIso,
       node.id,
     );
@@ -486,9 +489,27 @@ async function readOnlyNode(
       tx.saveGraph(retryGraph);
       tx.event(run.key, "graph_node_failed", {
         nodeId: node.id,
-        rounds: nextRounds,
+        rounds: decision.nextRound,
         blocked: false,
       });
+      if (decision.warn) {
+        recordRoundWarn(tx, {
+          run,
+          issue,
+          nextRound: decision.nextRound,
+          maxFixRounds: Math.max(1, config.maxFixRounds),
+          findings: errorText,
+          node: { id: node.id, title: node.title },
+          stage: node.role,
+          session: { kind: "research", id: sessionId },
+          redact: (said) => {
+            const leaked = findSecrets(said);
+            return leaked.length > 0
+              ? `问题摘要里有疑似凭据（${leaked.join("、")}），没有贴出原文；详情在对应会话里。`
+              : said;
+          },
+        });
+      }
     });
     return;
   }
@@ -523,6 +544,7 @@ async function readOnlyNode(
 export async function nodeVerify(
   h: FlowHost,
   run: DevRun,
+  issue: Issue,
   book: CriteriaBook,
   save: Save,
 ): Promise<void> {
@@ -562,7 +584,7 @@ export async function nodeVerify(
 
   const nowIso = clock.now().toISOString();
   if (failures.length > 0) {
-    await failNode(h, run, graph, node, failures.join("\n\n"), "node", save);
+    await failNode(h, run, issue, graph, node, failures, "node", save);
     return;
   }
 
@@ -574,15 +596,7 @@ export async function nodeVerify(
   if (isLastNode) {
     const whole = await runWholeVerify(h, run, book, save);
     if (!whole.ok) {
-      await failNode(
-        h,
-        run,
-        graph,
-        node,
-        `${WHOLE_VERIFY_MARKER}\n${whole.failures.join("\n\n")}`,
-        "whole",
-        save,
-      );
+      await failNode(h, run, issue, graph, node, whole.failures, "whole", save);
       return;
     }
   }
@@ -632,18 +646,22 @@ export async function nodeVerify(
 async function failNode(
   h: FlowHost,
   run: DevRun,
+  issue: Issue,
   graph: TaskGraph,
   node: TaskNode,
-  errorText: string,
+  failures: readonly string[],
   scope: "node" | "whole",
   save: Save,
   patch: RunPatch = {},
 ): Promise<void> {
   const nowIso = h.d.clock.now().toISOString();
+  const errorText =
+    scope === "whole" ? `${WHOLE_VERIFY_MARKER}\n${failures.join("\n\n")}` : failures.join("\n\n");
+  const decision = judgeFixRound(node.rounds, h.d.config, "exclusive");
   const nextRounds = node.rounds + 1;
   const limit = Math.max(1, h.d.config.maxFixRounds);
   const what = scope === "whole" ? "整单验收" : "局部验证";
-  if (nextRounds >= limit) {
+  if (decision.action === "block") {
     const blockedGraph = updateGraphNode(
       graph,
       node.id,
@@ -661,14 +679,14 @@ async function failNode(
       });
     });
     throw new Blocked(
-      `节点 \`${node.id}\`（${node.title}）${what}失败 ${nextRounds} 次达到上限：\n${tail(errorText, 1200)}`,
+      `节点 \`${node.id}\`（${node.title}）${what}失败 ${nextRounds} 次达到上限：\n${clipFailureEntries(failures, 1500)}`,
       "dev",
     );
   }
   const retryGraph = updateGraphNode(
     graph,
     node.id,
-    { status: "running", rounds: nextRounds, lastError: errorText, finishedAt: null },
+    { status: "running", rounds: decision.nextRound, lastError: errorText, finishedAt: null },
     nowIso,
     node.id,
   );
@@ -676,10 +694,22 @@ async function failNode(
     tx.saveGraph(retryGraph);
     tx.event(run.key, "graph_node_failed", {
       nodeId: node.id,
-      rounds: nextRounds,
+      rounds: decision.nextRound,
       scope,
       blocked: false,
     });
+    if (decision.warn) {
+      recordRoundWarn(tx, {
+        run,
+        issue,
+        nextRound: decision.nextRound,
+        maxFixRounds: limit,
+        findings: failures,
+        node: { id: node.id, title: node.title },
+        stage: scope === "whole" ? "verify" : "node",
+        ...(node.sessionId !== null ? { session: { kind: "dev", id: node.sessionId } } : {}),
+      });
+    }
   });
 }
 
@@ -691,7 +721,8 @@ async function failNode(
 export async function reopenLastDevNode(
   h: FlowHost,
   run: DevRun,
-  findings: string,
+  issue: Issue,
+  failures: readonly string[],
   save: Save,
 ): Promise<boolean> {
   const graph = await h.d.store.loadGraph(run.key);
@@ -718,9 +749,10 @@ export async function reopenLastDevNode(
   await failNode(
     h,
     run,
+    issue,
     reopened,
     { ...target, rounds: target.rounds },
-    `${WHOLE_VERIFY_MARKER}\n${findings}`,
+    failures,
     "whole",
     save,
     {
@@ -797,6 +829,7 @@ export async function scheduleGraphFix(
     graph?: TaskGraph;
     save: Save;
     extraPatch?: RunPatch;
+    also?: (tx: StoreOps) => void;
   },
 ): Promise<boolean> {
   const graph = input.graph ?? (await h.d.store.loadGraph(run.key));
@@ -840,6 +873,7 @@ export async function scheduleGraphFix(
         round: run.round + 1,
         totalNodes: activeGraph.nodes.length,
       });
+      input.also?.(tx);
     },
   );
   return true;

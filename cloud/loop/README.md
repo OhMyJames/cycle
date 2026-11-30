@@ -79,26 +79,27 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 
 每个 Project 可选写一个 `tuning` 对象，字段都可不写，不写就用默认值；单位写在字段名里。
 
-| 字段                                                     | 默认       | 范围   |
-| -------------------------------------------------------- | ---------- | ------ |
-| `intervalSeconds`（空闲时查 Todo 的间隔）                | 60         | 1–3600 |
-| `maxCriteria`                                            | 12         | 1–20   |
-| `maxFixRounds`                                           | 3          | 1–10   |
-| `maxCiRetries`                                           | 2          | 0–10   |
-| `maxReviewRetries`                                       | 2          | 0–10   |
-| `maxInterruptRetries`                                    | 3          | 0–10   |
-| `maxQaRetries`                                           | 2          | 0–10   |
-| `maxNetworkRetries`                                      | 3          | 0–10   |
-| `networkRetryDelaysSeconds`（数组，1–10 项，每项 1–600） | 10, 30, 60 | —      |
-| `ciPollIntervalSeconds`（等 CI 检查器的间隔）            | 30         | 5–600  |
-| `ciTimeoutMinutes`                                       | 30         | 1–240  |
-| `mergePollIntervalSeconds`                               | 30         | 5–600  |
-| `mergeTimeoutMinutes`                                    | 10         | 1–240  |
-| `turnTimeoutMinutes`                                     | 30         | 1–240  |
-| `commandTimeoutMinutes`                                  | 20         | 1–240  |
-| `trackerTimeoutSeconds`（itsaplan 每个请求的超时）       | 30         | 5–120  |
-| `releaseNodeModules`（布尔，见下）                       | false      | —      |
-| `blockedReminderDays`（Blocked 多少天后提醒，0 为关闭）  | 7          | 0–365  |
+| 字段                                                                                                         | 默认       | 范围   |
+| ------------------------------------------------------------------------------------------------------------ | ---------- | ------ |
+| `intervalSeconds`（空闲时查 Todo 的间隔）                                                                    | 60         | 1–3600 |
+| `maxCriteria`                                                                                                | 12         | 1–20   |
+| `maxFixRounds`（Dev / Research / 规划节点共用；CI 重试单独受 `maxCiRetries` 上限控制）                       | 5          | 1–10   |
+| `warnFixRounds`（Dev / Research 第几轮修复失败时提醒而不中断；0 关闭，`>= maxFixRounds` 不提醒；规划不提醒） | 3          | 0–10   |
+| `maxCiRetries`                                                                                               | 2          | 0–10   |
+| `maxReviewRetries`                                                                                           | 2          | 0–10   |
+| `maxInterruptRetries`                                                                                        | 3          | 0–10   |
+| `maxQaRetries`                                                                                               | 2          | 0–10   |
+| `maxNetworkRetries`                                                                                          | 3          | 0–10   |
+| `networkRetryDelaysSeconds`（数组，1–10 项，每项 1–600）                                                     | 10, 30, 60 | —      |
+| `ciPollIntervalSeconds`（等 CI 检查器的间隔）                                                                | 30         | 5–600  |
+| `ciTimeoutMinutes`                                                                                           | 30         | 1–240  |
+| `mergePollIntervalSeconds`                                                                                   | 30         | 5–600  |
+| `mergeTimeoutMinutes`                                                                                        | 10         | 1–240  |
+| `turnTimeoutMinutes`                                                                                         | 30         | 1–240  |
+| `commandTimeoutMinutes`                                                                                      | 20         | 1–240  |
+| `trackerTimeoutSeconds`（itsaplan 每个请求的超时）                                                           | 30         | 5–120  |
+| `releaseNodeModules`（布尔，见下）                                                                           | false      | —      |
+| `blockedReminderDays`（Blocked 多少天后提醒，0 为关闭）                                                      | 7          | 0–365  |
 
 除 `networkRetryDelaysSeconds`（整数数组）和 `releaseNodeModules`（布尔）外全部是整数。超出范围、类型不对、或写了表里没有的字段（如 `ciChecks`，不开放），整份 `tuning` 都不用，错误里写明字段名。
 

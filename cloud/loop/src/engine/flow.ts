@@ -138,6 +138,44 @@ export const branchOf = (number: number) => `auto/cyc-${number}`;
 export const tail = (text: string, max = 800): string =>
   text.length <= max ? text.trim() : `…${text.slice(text.length - max).trim()}`;
 
+/** Keeps the start of a text (e.g. severity-ordered findings) and notes at the end when the rest is omitted. */
+export const head = (text: string, max = 800): string => {
+  const trimmed = text.trim();
+  if (trimmed.length <= max) return trimmed;
+  let end = Math.max(0, max);
+  if (end > 0 && end < trimmed.length) {
+    const prev = trimmed.charCodeAt(end - 1);
+    const next = trimmed.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+  }
+  const kept = trimmed.slice(0, end).trimEnd();
+  const omitted = [...trimmed.slice(end).trimStart()].length;
+  return omitted > 0 ? `${kept}\n…（后略，共省略 ${omitted} 字符）` : kept;
+};
+
+type FixRoundDecision =
+  | { action: "block" }
+  | { action: "continue"; nextRound: number; warn: boolean };
+
+/**
+ * Shared fix-round judgment (CYC-598): decides whether a failure has reached `maxFixRounds` or advances to
+ * `nextRound = round + 1`, and whether entering `nextRound` triggers the non-blocking `warnFixRounds` warning.
+ * `limitMode: "exclusive"` is for 0-based per-node counters (`node.rounds`) where `nextRound >= maxFixRounds` blocks.
+ */
+export const judgeFixRound = (
+  round: number,
+  config: Pick<Config, "maxFixRounds" | "warnFixRounds">,
+  limitMode: "inclusive" | "exclusive" = "inclusive",
+): FixRoundDecision => {
+  const limit = limitMode === "exclusive" ? Math.max(1, config.maxFixRounds) : config.maxFixRounds;
+  const nextRound = round + 1;
+  const reachedLimit = limitMode === "exclusive" ? nextRound >= limit : round >= limit;
+  if (reachedLimit) return { action: "block" };
+  const warn =
+    config.warnFixRounds > 0 && config.warnFixRounds < limit && nextRound === config.warnFixRounds;
+  return { action: "continue", nextRound, warn };
+};
+
 /** The phases as a person reads them, in the comment that says where a run stopped. */
 export const PHASE_NAMES: Record<string, string> = {
   claimed: "领单",

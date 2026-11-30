@@ -19,7 +19,10 @@ const KINDS: ReadonlySet<string> = new Set([
   "supervisor",
 ]);
 
-const keyOf = (n: LoopNotice): string => `${n.kind}:${n.identifier ?? `#${n.id}`}`;
+// `stuck` Notices are keyed by notice id so a long-lived round-warning Notice on a ticket does not suppress a later
+// stale-heartbeat or watchdog escalation on the same ticket. Other kinds deduplicate per kind+ticket.
+const keyOf = (n: LoopNotice): string =>
+  n.kind === "stuck" ? `${n.kind}:${n.id}` : `${n.kind}:${n.identifier ?? `#${n.id}`}`;
 
 /**
  * The Notices to tell now: the ones of a told kind not in `before`, deduplicated by kind+ticket within the same poll
