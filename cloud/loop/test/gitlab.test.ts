@@ -147,8 +147,14 @@ test("state, merge status and head", async () => {
   });
 });
 
-const jobs = (list: [number, string, string][]) =>
-  list.map(([id, name, status]) => ({ id, name, status, web_url: `https://gl/g/p/-/jobs/${id}` }));
+const jobs = (list: [number, string, string, boolean?][]) =>
+  list.map(([id, name, status, allow_failure]) => ({
+    id,
+    name,
+    status,
+    web_url: `https://gl/g/p/-/jobs/${id}`,
+    ...(allow_failure !== undefined ? { allow_failure } : {}),
+  }));
 
 test("ciStatus checks jobs by name and prefix-matched shards", async () => {
   let list = jobs([
@@ -165,7 +171,22 @@ test("ciStatus checks jobs by name and prefix-matched shards", async () => {
   let r = await forge.ciStatus(at, pr, SHA, ["check", "unit-host"]);
   if (!r.ok) throw new Error(r.error);
   expect(r.status.state).toBe("pending");
-  expect(r.status.checks.map((c) => c.name)).toEqual(["check", "unit-host 1/2", "unit-host 2/2"]);
+  expect(r.status.checks.map((c) => c.name)).toEqual([
+    "check",
+    "unit-host 1/2",
+    "unit-host 2/2",
+    "unit-hostile",
+  ]);
+  expect(r.status.failed.map((c) => c.name)).toEqual(["unit-hostile"]);
+  // A similarly prefixed job must not satisfy a required shard name.
+  list = jobs([
+    [1, "check", "success"],
+    [4, "unit-hostile", "success"],
+  ]);
+  r = await forge.ciStatus(at, pr, SHA, ["check", "unit-host"]);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("pending");
+  expect(r.status.pending).toMatchObject([{ name: "unit-host", rawState: "MISSING" }]);
   list = jobs([
     [1, "check", "success"],
     [2, "unit-host 1/2", "failed"],
@@ -185,6 +206,96 @@ test("ciStatus checks jobs by name and prefix-matched shards", async () => {
   r = await forge.ciStatus(at, pr, "b".repeat(40), ["check"]);
   if (!r.ok) throw new Error(r.error);
   expect(r.status.pending[0]?.rawState).toBe("STALE_HEAD");
+});
+
+test("ciStatus counts non-required pipeline jobs without double-counting required ones", async () => {
+  let list = jobs([
+    [1, "check", "success"],
+    [2, "unit 1/2", "success"],
+    [3, "unit 2/2", "success"],
+    [4, "build", "failed"],
+  ]);
+  const { forge } = setup({
+    [`GET ${P}/merge_requests/7`]: () => J(mr()),
+    [`GET ${P}/pipelines/99/jobs`]: () => J(list),
+  });
+  const required = ["check", "unit"];
+
+  // Extra failed job blocks CI and carries its link.
+  let r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("failed");
+  expect(r.status.checks.map((c) => c.name)).toEqual(["check", "unit 1/2", "unit 2/2", "build"]);
+  expect(r.status.failed).toEqual([
+    {
+      name: "build",
+      status: "failed",
+      rawState: "FAILED",
+      detailsUrl: "https://gl/g/p/-/jobs/4",
+    },
+  ]);
+
+  // Extra running/queued job keeps CI pending.
+  list = jobs([
+    [1, "check", "success"],
+    [2, "unit 1/2", "success"],
+    [3, "unit 2/2", "success"],
+    [4, "build", "running"],
+  ]);
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("pending");
+  expect(r.status.pending.map((c) => c.name)).toEqual(["build"]);
+
+  // Extra success, skipped, allow_failure, and optional manual jobs count as passed.
+  list = jobs([
+    [1, "check", "success"],
+    [2, "unit 1/2", "success"],
+    [3, "unit 2/2", "success"],
+    [4, "build", "success"],
+    [5, "deploy", "skipped"],
+    [6, "release", "manual"],
+    [7, "rollback", "manual", true],
+    [8, "advisory", "failed", true],
+  ]);
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+  expect(r.status.checks.map((c) => c.name)).toEqual([
+    "check",
+    "unit 1/2",
+    "unit 2/2",
+    "build",
+    "deploy",
+    "release",
+    "rollback",
+    "advisory",
+  ]);
+  expect(r.status.failed).toEqual([]);
+  expect(r.status.pending).toEqual([]);
+
+  // Blocking manual job (allow_failure: false) stays pending.
+  list = jobs([
+    [1, "check", "success"],
+    [2, "unit 1/2", "success"],
+    [3, "unit 2/2", "success"],
+    [6, "approval", "manual", false],
+  ]);
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("pending");
+  expect(r.status.pending.map((c) => c.name)).toEqual(["approval"]);
+
+  // Absent non-required jobs do not cause pending when required jobs pass.
+  list = jobs([
+    [1, "check", "success"],
+    [2, "unit 1/2", "success"],
+    [3, "unit 2/2", "success"],
+  ]);
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+  expect(r.status.checks.map((c) => c.name)).toEqual(["check", "unit 1/2", "unit 2/2"]);
 });
 
 test("ciStatus uses configured default checks and reads pending without a pipeline", async () => {

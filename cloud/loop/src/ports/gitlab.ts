@@ -94,6 +94,10 @@ const jobStatus = (job: Job): CiCheckStatus => {
     case "skipped":
       // Skipped by rules: not a failure, and nothing to retry.
       return "passed";
+    case "manual":
+      // Optional manual jobs default to allow_failure: true and do not block a pipeline;
+      // explicit allow_failure: false marks a blocking manual gate.
+      return job.allow_failure === false ? "pending" : "passed";
     case "canceled":
     case "canceling":
       return "failed";
@@ -359,7 +363,14 @@ export const gitlabForge = (deps: {
       }
       const jobs = await pages<Job>(at, `/pipelines/${pipeline.id}/jobs`);
       if (!jobs.ok) return jobs;
+      const toCheck = (j: Job): CiCheckItem => ({
+        name: j.name,
+        status: jobStatus(j),
+        rawState: j.status.toUpperCase(),
+        detailsUrl: j.web_url ?? null,
+      });
       const checks: CiCheckItem[] = [];
+      const seen = new Set<Job>();
       for (const name of names) {
         // A required name is a job of that name or a parallel shard of it: `unit-host 1/2`.
         const matched = jobs.items.filter(
@@ -369,13 +380,16 @@ export const gitlabForge = (deps: {
         );
         if (matched.length === 0)
           checks.push({ name, status: "pending", rawState: "MISSING", detailsUrl: null });
-        for (const j of matched)
-          checks.push({
-            name: j.name,
-            status: jobStatus(j),
-            rawState: j.status.toUpperCase(),
-            detailsUrl: j.web_url ?? null,
-          });
+        for (const j of matched) {
+          if (seen.has(j)) continue;
+          seen.add(j);
+          checks.push(toCheck(j));
+        }
+      }
+      for (const j of jobs.items) {
+        if (seen.has(j)) continue;
+        seen.add(j);
+        checks.push(toCheck(j));
       }
       return finish(checks);
     },
