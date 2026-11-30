@@ -192,6 +192,7 @@ test.skipIf(!ready)(
           "loopTicket",
           "loopRun",
           "loopCancelRun",
+          "loopDismissBlockedRun",
           "loopRetryIntents",
           "loopAct",
           "loopGraphAct",

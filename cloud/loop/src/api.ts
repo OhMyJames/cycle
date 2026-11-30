@@ -11,6 +11,7 @@ import {
   LOOP_OPERATOR_ACTIONS_LIST,
   LOOP_OPERATOR_ACTIONS_UNDO,
   LOOP_RUN_CANCEL,
+  LOOP_RUN_DISMISS,
   LOOP_RUN_GET,
   LOOP_STATS_GET,
   LOOP_STATUS,
@@ -40,6 +41,8 @@ import {
   LoopRunCancelParamsSchema,
   type LoopRunCancelResult,
   type LoopRunDetail,
+  LoopRunDismissParamsSchema,
+  type LoopRunDismissResult,
   LoopRunGetParamsSchema,
   type LoopRunSummary,
   type LoopSessionKind,
@@ -112,6 +115,11 @@ export type ProjectApi = {
   workers: number;
   /** Cancels an active turn for `key` (CYC-484). */
   cancelRun?: (key: string) => Promise<boolean>;
+  /** Coordinates a blocked-run mutation with the engine's `#exclusive` lock and `#active` set (CYC-590). */
+  runIfInactive?: <T>(
+    key: string,
+    fn: () => T | Promise<T>,
+  ) => Promise<{ status: "ok"; value: T } | { status: "active" } | { status: "busy" }>;
 };
 
 export type LoopApi = {
@@ -488,6 +496,7 @@ export class LoopApiHandler {
       LOOP_INTENTS_RETRY,
       LOOP_GRAPH_ACT,
       LOOP_RUN_CANCEL,
+      LOOP_RUN_DISMISS,
       LOOP_TIMELINE_LIST,
       LOOP_STATS_GET,
       LOOP_OPERATOR_ACTIONS_LIST,
@@ -547,6 +556,8 @@ export class LoopApiHandler {
         return this.#graphAct(params);
       case LOOP_RUN_CANCEL:
         return this.#cancelRun(params);
+      case LOOP_RUN_DISMISS:
+        return this.#dismissRun(params);
       case LOOP_TIMELINE_LIST: {
         const p = LoopTimelineListParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
@@ -1386,18 +1397,96 @@ export class LoopApiHandler {
     return { key, status: "ok" };
   }
 
+  #missingRunActor(params: unknown): boolean {
+    const given = rec(params);
+    return (
+      typeof given.actor !== "string" ||
+      given.actor === "" ||
+      (given.actorKind !== "desktop" &&
+        given.actorKind !== "operator" &&
+        given.actorKind !== "supervisor")
+    );
+  }
+
+  async #endBlockedRun(
+    project: ProjectApi,
+    key: string,
+    actor: string,
+    actorKind: "desktop" | "operator" | "supervisor",
+  ): Promise<boolean> {
+    const db = sqlite(project.store);
+    const finishBlocked = async (): Promise<boolean> => {
+      if (db !== null) {
+        return db.transaction((tx) => {
+          const run = tx.load(key);
+          if (run === undefined || run.phase !== "blocked") {
+            tx.action(key, "run_cancel", { actor, actorKind, cancelled: false });
+            return false;
+          }
+          tx.save({ ...run, phase: "done", blockedReason: null, resumeFrom: null });
+          tx.action(key, "run_cancel", {
+            actor,
+            actorKind,
+            cancelled: true,
+            fromPhase: "blocked",
+          });
+          tx.event(key, "run_cancelled", { actor, actorKind, fromPhase: "blocked" });
+          return true;
+        });
+      }
+      // Non-SQLite fallback (dry-run/test store only): no `actions` table or SQLite transaction.
+      const run = await project.store.load(key);
+      if (run !== undefined && run.phase === "blocked") {
+        await project.store.save({ ...run, phase: "done", blockedReason: null, resumeFrom: null });
+        await project.store.event(key, "run_cancelled", {
+          actor,
+          actorKind,
+          fromPhase: "blocked",
+        });
+        return true;
+      }
+      return false;
+    };
+    let endedBlocked: boolean;
+    if (project.runIfInactive !== undefined) {
+      const guarded = await project.runIfInactive(key, finishBlocked);
+      if (guarded.status === "active") throw invalid("conflict");
+      if (guarded.status === "busy") throw invalid("busy");
+      endedBlocked = guarded.value;
+    } else {
+      endedBlocked = await finishBlocked();
+    }
+    if (endedBlocked) this.#boards.delete(project.projectKey);
+    return endedBlocked;
+  }
+
   async #cancelRun(params: unknown): Promise<LoopRunCancelResult> {
     const p = LoopRunCancelParamsSchema.safeParse(params);
-    if (!p.success) throw invalid("invalid_params");
+    if (!p.success)
+      throw invalid(this.#missingRunActor(params) ? "actor_required" : "invalid_params");
+    const { key, actor, actorKind } = p.data;
+    const expect = p.data.expect ?? "active";
     const project = this.#project(p.data.project);
-    const cancelled = (await project.cancelRun?.(p.data.key)) ?? false;
-    const db = sqlite(project.store);
-    db?.action(p.data.key, "run_cancel", {
-      actor: p.data.actor,
-      actorKind: p.data.actorKind,
-      cancelled,
-    });
-    return { cancelled };
+    if (expect === "active") {
+      const db = sqlite(project.store);
+      const activeCancelled = (await project.cancelRun?.(key)) ?? false;
+      db?.action(key, "run_cancel", { actor, actorKind, cancelled: activeCancelled });
+      return activeCancelled ? { cancelled: true, fromPhase: "active" } : { cancelled: false };
+    }
+    const endedBlocked = await this.#endBlockedRun(project, key, actor, actorKind);
+    return endedBlocked
+      ? { cancelled: true, fromPhase: "blocked" }
+      : { cancelled: false, reason: "not_blocked" };
+  }
+
+  async #dismissRun(params: unknown): Promise<LoopRunDismissResult> {
+    const p = LoopRunDismissParamsSchema.safeParse(params);
+    if (!p.success)
+      throw invalid(this.#missingRunActor(params) ? "actor_required" : "invalid_params");
+    const { key, actor, actorKind } = p.data;
+    const project = this.#project(p.data.project);
+    const dismissed = await this.#endBlockedRun(project, key, actor, actorKind);
+    return dismissed ? { dismissed: true } : { dismissed: false, reason: "not_blocked" };
   }
 
   // ---- timeline (CYC-534) ----

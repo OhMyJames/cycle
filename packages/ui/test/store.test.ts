@@ -1193,3 +1193,51 @@ test("a read that comes back after a later selection is dropped", async () => {
     "content of b",
   );
 });
+
+test("loop store forwards console surface and uses dedicated loopDismissBlockedRun method", async () => {
+  const { store, named } = withSessions();
+  await store.actOnLoopTicket("CYC", "CYC-590", "to_todo", false, undefined, "console");
+  await store.actOnLoopTicket("CYC", "CYC-590", "to_todo", false, undefined, "card");
+  await store.cancelLoopRun("CYC", "CYC-590");
+  expect(await store.dismissBlockedLoopRun("CYC", "CYC-590")).toEqual({
+    kind: "ok",
+    cancelled: true,
+    fromPhase: "blocked",
+  });
+  expect(named("loopAct")).toEqual([
+    ["loopAct", "CYC", "CYC-590", "to_todo", false, undefined, undefined, { surface: "console" }],
+    ["loopAct", "CYC", "CYC-590", "to_todo", false, undefined, "card"],
+  ]);
+  expect(named("loopCancelRun")).toEqual([["loopCancelRun", "CYC", "CYC-590"]]);
+  expect(named("loopDismissBlockedRun")).toEqual([["loopDismissBlockedRun", "CYC", "CYC-590"]]);
+
+  // Older app lacking loopDismissBlockedRun rejects with notInThisApp / dispatch error -> unsupported_app.
+  const olderApp = withSessions({
+    loopDismissBlockedRun: () =>
+      Promise.reject(
+        new Error(
+          "This version of Cycle cannot do loopDismissBlockedRun yet. Update Cycle to use it.",
+        ),
+      ),
+  });
+  expect(await olderApp.store.dismissBlockedLoopRun("CYC", "CYC-590")).toEqual({
+    kind: "failed",
+    reason: "unsupported_app",
+  });
+  const olderDispatch = withSessions({
+    loopDismissBlockedRun: () =>
+      Promise.reject(new Error("loopDismissBlockedRun is not answered here")),
+  });
+  expect(await olderDispatch.store.dismissBlockedLoopRun("CYC", "CYC-590")).toEqual({
+    kind: "failed",
+    reason: "unsupported_app",
+  });
+  // Other rejections from loopDismissBlockedRun map to no_server (never itsaplan "offline").
+  const brokenSocket = withSessions({
+    loopDismissBlockedRun: () => Promise.reject(new Error("socket closed")),
+  });
+  expect(await brokenSocket.store.dismissBlockedLoopRun("CYC", "CYC-590")).toEqual({
+    kind: "failed",
+    reason: "no_server",
+  });
+});

@@ -925,6 +925,23 @@ export const enUS = {
     other: "Queued {count} writes to retry.",
   },
   "loop.notices.retryNone": "No stuck writes left to retry.",
+  "loop.blocked.actions": "Actions for {id}",
+  "loop.blocked.viewTicket": "View ticket",
+  "loop.blocked.toTodo.done": "Moved {id} back to Todo.",
+  "loop.blocked.dismiss": "Dismiss run",
+  "loop.blocked.dismiss.title": "Dismiss blocked run for {id}?",
+  "loop.blocked.dismiss.body":
+    "Marks this blocked run done and removes it from Needs you. The ticket and its board column are not changed.",
+  "loop.blocked.dismiss.done": "Dismissed the blocked run for {id}.",
+  "loop.blocked.dismiss.notBlocked": "The run for {id} is no longer blocked.",
+  "loop.blocked.dismiss.busy": "Loop is busy right now. Try again in a moment.",
+  "loop.blocked.dismiss.unchanged":
+    "Nothing was changed for {id}. This Loop server may not support dismissing blocked runs.",
+  "loop.blocked.dismiss.unsupportedServer":
+    "This Loop server does not support dismissing blocked runs.",
+  "loop.blocked.dismiss.unexpectedActive":
+    "This Loop server does not support dismissing blocked runs; an active turn may have been cancelled.",
+  "loop.blocked.dismiss.unsupportedApp": "Update Cycle to dismiss blocked runs.",
   "loop.notice.stuck": "No progress",
   "loop.notice.intent_stuck": "A write is stuck",
   "loop.notice.supervisor": "Supervisor note",

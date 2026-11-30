@@ -180,6 +180,7 @@ export const startWebApp = async (options: WebAppOptions): Promise<WebApp> => {
     loopTicket: () => ({ kind: "no_server" }),
     loopRun: () => ({ kind: "none" }),
     loopCancelRun: () => ({ kind: "failed", reason: "no_server" }),
+    loopDismissBlockedRun: () => ({ kind: "failed", reason: "no_server" }),
     loopRetryIntents: () => ({ kind: "failed", reason: "no_server" }),
     loopAct: () => ({ kind: "failed", reason: "no_server" }),
     loopGraphAct: () => ({ kind: "failed", reason: "no_server" }),
