@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { codeReference, isPathLink, linkReference, pathLinkUrl } from "../src/file-reference.ts";
 
 const ROOT = "/home/dev/cycle";
+const ARTIFACT_DIR = "/home/dev/.cycle/agy/.gemini/antigravity-cli/brain/conv-1";
 
 test("inline code that names a file of the folder, relative or absolute, with a line or without", () => {
   expect(codeReference("packages/ui/src/app.tsx", ROOT)).toEqual({
@@ -78,4 +79,58 @@ test("a link to a file is made a path the link checks keep, an address is not to
   expect(pathLinkUrl("src/app.tsx:12")).toBe("src/app.tsx:12");
   expect(pathLinkUrl("https://bun.sh")).toBe("https://bun.sh");
   expect(pathLinkUrl("mailto:a@b.c")).toBe("mailto:a@b.c");
+});
+
+test("links and inline code inside the session's artifact dir resolve with artifact scope, while paths outside both roots are rejected", () => {
+  expect(
+    linkReference(`file://${ARTIFACT_DIR}/macmini_migration_plan.md`, ROOT, ARTIFACT_DIR),
+  ).toEqual({
+    path: "macmini_migration_plan.md",
+    scope: "artifact",
+  });
+  expect(
+    linkReference(`cycle-file:${ARTIFACT_DIR}/my%20plan.md#L12-L20`, ROOT, ARTIFACT_DIR),
+  ).toEqual({
+    path: "my plan.md",
+    scope: "artifact",
+    line: 12,
+    end: 20,
+  });
+  expect(linkReference(`${ARTIFACT_DIR}/scratch/notes.ts:40`, ROOT, ARTIFACT_DIR)).toEqual({
+    path: "scratch/notes.ts",
+    scope: "artifact",
+    line: 40,
+  });
+  expect(codeReference(`${ARTIFACT_DIR}/scratch/notes.ts#L5-L9`, ROOT, ARTIFACT_DIR)).toEqual({
+    path: "scratch/notes.ts",
+    scope: "artifact",
+    line: 5,
+    end: 9,
+  });
+  // Paths inside cwd still resolve as cwd (no artifact scope).
+  expect(linkReference(`file://${ROOT}/README.md`, ROOT, ARTIFACT_DIR)).toEqual({
+    path: "README.md",
+  });
+  // Relative paths resolve only against cwd, never artifactDir.
+  expect(linkReference("macmini_migration_plan.md", ROOT, ARTIFACT_DIR)).toEqual({
+    path: "macmini_migration_plan.md",
+  });
+  // Directory links inside artifactDir cannot be listed in the cwd tree, so they are rejected.
+  expect(linkReference(`file://${ARTIFACT_DIR}/scratch/`, ROOT, ARTIFACT_DIR)).toBeUndefined();
+  expect(linkReference(`file://${ARTIFACT_DIR}/`, ROOT, ARTIFACT_DIR)).toBeUndefined();
+  // Paths escaping artifactDir, targeting sibling/other sessions, or outside both roots stay rejected.
+  for (const outside of [
+    `file://${ARTIFACT_DIR}/../conv-2/other.md`,
+    `file://${ARTIFACT_DIR}-extra/plan.md`,
+    "file:///home/dev/.cycle/secrets.env",
+    "/etc/passwd",
+    `${ARTIFACT_DIR}/../../secrets.env`,
+  ]) {
+    expect(linkReference(outside, ROOT, ARTIFACT_DIR)).toBeUndefined();
+    expect(codeReference(outside, ROOT, ARTIFACT_DIR)).toBeUndefined();
+  }
+  // Without artifactDir, artifact paths are rejected.
+  expect(linkReference(`file://${ARTIFACT_DIR}/macmini_migration_plan.md`, ROOT)).toBeUndefined();
+  // A root slash is never accepted as an artifact dir.
+  expect(linkReference("file:///etc/passwd", ROOT, "/")).toBeUndefined();
 });

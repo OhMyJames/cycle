@@ -58,13 +58,20 @@ function ReviewProse({ text }: { text: string }) {
         ? undefined
         : {
             root: links.root,
+            artifactDir: links.artifactDir,
             open: (file) => {
               const folder = file.folder === true;
-              store.showInFiles(file.path, { folder, line: file.line, end: file.end });
+              store.showInFiles(file.path, {
+                folder,
+                line: file.line,
+                end: file.end,
+                scope: file.scope,
+              });
               store.track("file_shown_from_conversation", {
                 target: folder ? "folder" : "file",
                 from: "review",
                 line: file.line !== undefined,
+                ...(file.scope === "artifact" ? { scope: "artifact" } : {}),
               });
             },
           },

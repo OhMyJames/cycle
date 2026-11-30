@@ -347,3 +347,32 @@ test("without a session's folder, a path in a reply is only its words", () => {
   expect(container.querySelector('[data-slot="file-link"]')).toBeNull();
   expect(container.querySelector('[data-slot="unsafe-link"]')?.textContent).toBe("it");
 });
+
+test("links and inline code inside artifactDir open with artifact scope while paths outside both roots stay unsafe-link", async () => {
+  const artifactDir = "/home/dev/.cycle/agy/.gemini/antigravity-cli/brain/conv-1";
+  const opened: unknown[] = [];
+  const { container } = render(
+    <FileLinksContext.Provider
+      value={{ root: "/work", artifactDir, open: (file) => opened.push(file) }}
+    >
+      <Markdown
+        text={
+          `Read [plan.md](file://${artifactDir}/plan.md#L12) and \`${artifactDir}/notes.txt:5\`, ` +
+          "not [secret](file:///home/dev/.cycle/secrets.env)."
+        }
+      />
+    </FileLinksContext.Provider>,
+  );
+  const user = userEvent.setup();
+  const links = container.querySelectorAll<HTMLElement>('[data-slot="file-link"]');
+  expect([...links].map((link) => link.textContent)).toEqual([
+    "plan.md",
+    `${artifactDir}/notes.txt:5`,
+  ]);
+  for (const link of links) await user.click(link);
+  expect(opened).toEqual([
+    { path: "plan.md", scope: "artifact", line: 12 },
+    { path: "notes.txt", scope: "artifact", line: 5 },
+  ]);
+  expect(container.querySelector('[data-slot="unsafe-link"]')?.textContent).toBe("secret");
+});

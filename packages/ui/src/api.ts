@@ -131,6 +131,11 @@ export type SessionSummary = {
   worktree?: WorktreeSummary;
   /** Who started the session (`cycle/origin`, CYC-534). Absent for human sessions. */
   origin?: SessionOrigin;
+  /**
+   * The session's own read-only artifact directory on the daemon's machine (`cycle/artifactDir`, docs/protocol.md §6, §8).
+   * Absent when the agent has none, and from older daemons.
+   */
+  artifactDir?: string;
 };
 
 /** Fixed role names for automated Loop sessions (mirrors `@cycle/protocol`, CYC-534). */
@@ -438,7 +443,10 @@ export type FileEntry = {
 /** One folder of the session's folder: `path` relative to `root`, `""` for `root` itself. */
 export type FileListing = { root: string; path: string; entries: FileEntry[]; truncated: boolean };
 
-/** A file of the session's folder, as the daemon gives it to be shown. */
+/** Which root `readFile` resolves `path` against (docs/protocol.md §8 "浏览和预览文件"). */
+export type FileReadScope = "cwd" | "artifact";
+
+/** A file of the session's folder or read-only artifact directory, as the daemon gives it to be shown. */
 export type FileContent = { path: string; size: number; mtimeMs: number } & (
   | { kind: "text"; text: string; offset: number; next: number | null }
   | { kind: "image"; mimeType: string; data?: string | undefined; tooLarge?: boolean | undefined }
@@ -1117,12 +1125,13 @@ export type AppApi = {
   ): Promise<FileSearch>;
   /** One folder of a session's folder, `path` relative to it. Fails with the daemon's reason, or when it is too old. */
   listFiles(locationId: string, sessionId: string, path: string): Promise<FileListing>;
-  /** A file of a session's folder, text from `offset`. Fails with the daemon's reason, or when it is too old. */
+  /** A file of a session's folder (or, with `scope: "artifact"`, its read-only artifact directory), text from `offset`. Fails with the daemon's reason, or when it is too old. */
   readFile(
     locationId: string,
     sessionId: string,
     path: string,
     offset?: number,
+    scope?: FileReadScope,
   ): Promise<FileContent>;
   /** Which files of a session's folder differ from HEAD. Fails with the daemon's reason, or when it is too old. */
   workspaceStatus(locationId: string, sessionId: string): Promise<WorkspaceStatus>;

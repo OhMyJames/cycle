@@ -3,6 +3,7 @@ import type {
   AppEvent,
   FileContent,
   FileListing,
+  FileReadScope,
   FileSearch,
   FormAnswer,
   PromptBlock,
@@ -438,13 +439,17 @@ export class SessionsSlice {
   listFiles = (locationId: string, sessionId: string, path: string): Promise<FileListing> =>
     this.#kit.bridge.listFiles(locationId, sessionId, path);
 
-  /** A file of a session's folder, text from `offset`. The caller says why it failed. */
+  /** A file of a session's folder (or, with `scope: "artifact"`, its read-only artifact directory), text from `offset`. The caller says why it failed. */
   readFile = (
     locationId: string,
     sessionId: string,
     path: string,
     offset?: number,
-  ): Promise<FileContent> => this.#kit.bridge.readFile(locationId, sessionId, path, offset);
+    scope?: FileReadScope,
+  ): Promise<FileContent> =>
+    scope === "artifact"
+      ? this.#kit.bridge.readFile(locationId, sessionId, path, offset, scope)
+      : this.#kit.bridge.readFile(locationId, sessionId, path, offset);
 
   /** A session's folder against HEAD, for the Diff tab. The caller says why it failed. */
   workspaceStatus = (locationId: string, sessionId: string): Promise<WorkspaceStatus> =>

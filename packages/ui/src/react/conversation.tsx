@@ -45,7 +45,7 @@ import { SessionMentionView } from "./mention-node.tsx";
 import { MessageTime } from "./message-time.tsx";
 import { PlanBlock } from "./plan.tsx";
 import { ReviewCard } from "./review.tsx";
-import { useScopedFilesRoot, useSessionScope } from "./session-scope.tsx";
+import { useScopedArtifactDir, useScopedFilesRoot, useSessionScope } from "./session-scope.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { SubagentCard, subagentWorkOf } from "./subagent.tsx";
@@ -1043,25 +1043,33 @@ export function ConversationView({
 
   // The thought still arriving: the last thing the turn that is going has said.
   const lastItem = conversation.items.at(-1);
-  // A file a reply names, in the session's folder, opens in the Files tab.
+  // A file a reply names, in the session's folder or read-only artifact dir, opens in the Files tab.
   const filesRoot = useScopedFilesRoot();
+  const artifactDir = useScopedArtifactDir();
   const fileLinks = useMemo<FileLinks | undefined>(
     () =>
       filesRoot === undefined
         ? undefined
         : {
             root: filesRoot,
+            artifactDir,
             open: (file) => {
               const folder = file.folder === true;
-              store.showInFiles(file.path, { folder, line: file.line, end: file.end });
+              store.showInFiles(file.path, {
+                folder,
+                line: file.line,
+                end: file.end,
+                scope: file.scope,
+              });
               store.track("file_shown_from_conversation", {
                 target: folder ? "folder" : "file",
                 from: "message",
                 line: file.line !== undefined,
+                ...(file.scope === "artifact" ? { scope: "artifact" } : {}),
               });
             },
           },
-    [filesRoot, store],
+    [filesRoot, artifactDir, store],
   );
   // What is drawn, with a gap as tall as each stretch not drawn between.
   const rows: ReactNode[] = [];

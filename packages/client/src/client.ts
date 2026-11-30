@@ -46,6 +46,7 @@ import {
   diffFile,
   diffStatus,
   type FolderList,
+  type FsReadScope,
   filesSearch,
   foldersList,
   fsList,
@@ -580,14 +581,20 @@ export class CycleClient {
     return this.#call(fsList, { sessionId, path });
   }
 
-  /** A file of the session's folder: text a piece at a time from `offset`, an image whole, anything else by its size. */
+  /** A file of the session's folder or read-only artifact directory: text a piece at a time from `offset`, an image whole, anything else by its size. */
   async readFile(
     sessionId: string,
     path: string,
     offset?: number,
+    scope?: FsReadScope,
   ): Promise<ResultOf<typeof fsRead>> {
     this.#canShowFiles();
-    return this.#call(fsRead, { sessionId, path, ...(offset !== undefined ? { offset } : {}) });
+    return this.#call(fsRead, {
+      sessionId,
+      path,
+      ...(offset !== undefined ? { offset } : {}),
+      ...(scope === "artifact" ? { scope } : {}),
+    });
   }
 
   /**

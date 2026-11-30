@@ -8,6 +8,7 @@ import type {
   AccountStatus,
   AppEvent,
   BrowserBounds,
+  FileReadScope,
   FolderListing,
   FolderTrust,
   ImageSaved,
@@ -494,18 +495,24 @@ export class AppStore extends StoreBase {
 
   /**
    * Shows a file (or, `folder`, a folder in the tree) of the open session in its Files tab, opening the panel. With
-   * `line`, the file is shown at that line (to `end`, for a range), the file already shown too.
+   * `line`, the file is shown at that line (to `end`, for a range), the file already shown too. With `scope: "artifact"`,
+   * reads from the session's read-only artifact directory instead of `cwd`.
    */
   showInFiles = (
     path: string,
-    options: { folder?: boolean; line?: number | undefined; end?: number | undefined } = {},
+    options: {
+      folder?: boolean;
+      line?: number | undefined;
+      end?: number | undefined;
+      scope?: FileReadScope | undefined;
+    } = {},
   ): void => {
     const { selectedLocation: locationId, selectedSession: sessionId } = this.getState();
     if (locationId === undefined || sessionId === undefined) return;
     const key = viewKey(locationId, sessionId);
-    const { line, end } = options;
+    const { line, end, scope } = options;
     if (options.folder === true) this.filesViews.reveal(key, path);
-    else this.filesViews.show(key, path, line === undefined ? undefined : { line, end });
+    else this.filesViews.show(key, path, line === undefined ? undefined : { line, end }, scope);
     this.sidePanels.show(key, "files");
   };
 

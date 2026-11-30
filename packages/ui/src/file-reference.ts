@@ -3,13 +3,21 @@
 // (`packages/ui/src/content/file-reference.ts`): inline code is full of things that look like paths and are not (
 // `state.active`, `process.env`, a command, a glob, a package), so only what can only be a path counts.
 
+import type { FileReadScope } from "./api.ts";
 import { insideFolder } from "./files-view.ts";
 
 /**
- * A file named in a reply: where it is, inside the session's folder, and the line named with it, if any, with the last
- * line of a range (`a.ts:12-20`, `a.ts#L12-L20`) when one is named past it. A link that ends in `/` names a folder.
+ * A file named in a reply: where it is, inside the session's folder (or, with `scope: "artifact"`, inside the session's
+ * own read-only artifact directory), and the line named with it, if any, with the last line of a range (`a.ts:12-20`,
+ * `a.ts#L12-L20`) when one is named past it. A link that ends in `/` names a folder (workspace only).
  */
-export type FileReference = { path: string; line?: number; end?: number; folder?: true };
+export type FileReference = {
+  path: string;
+  scope?: FileReadScope;
+  line?: number;
+  end?: number;
+  folder?: true;
+};
 
 /**
  * A bare name counts as a file only with one of these extensions, since inline code is full of `state.active` and
@@ -59,24 +67,61 @@ const inside = (path: string, root: string): string | undefined => {
   return insideFolder(`/${parts.join("/")}`, root);
 };
 
+/** A valid non-root absolute artifact directory path. */
+const isArtifactRoot = (dir: string | undefined): dir is string =>
+  dir?.startsWith("/") === true && dir.replace(/\/+$/, "") !== "";
+
+/**
+ * Resolves a path inside `root` (workspace `cwd`), or — for absolute paths to files — inside `artifactDir`.
+ * Shared by markdown links, inline code, and tool file jumps.
+ */
+export const targetInFiles = (
+  where: string,
+  root: string,
+  artifactDir?: string,
+): { path: string; scope?: FileReadScope } | undefined => {
+  const inCwd = insideFolder(where, root);
+  if (inCwd !== undefined) return { path: inCwd };
+  if (isArtifactRoot(artifactDir)) {
+    const inArtifact = insideFolder(where, artifactDir);
+    if (inArtifact !== undefined) return { path: inArtifact, scope: "artifact" };
+  }
+  return undefined;
+};
+
 const found = (
   { path, line, end }: Located,
   root: string,
   folder = false,
+  artifactDir?: string,
 ): FileReference | undefined => {
-  const at = inside(path, root);
-  if (at === undefined) return undefined;
-  if (folder) return { path: at, folder: true };
-  if (line === undefined) return { path: at };
-  return end === undefined ? { path: at, line } : { path: at, line, end };
+  const inCwd = inside(path, root);
+  if (inCwd !== undefined) {
+    if (folder) return { path: inCwd, folder: true };
+    if (line === undefined) return { path: inCwd };
+    return end === undefined ? { path: inCwd, line } : { path: inCwd, line, end };
+  }
+  // Only absolute paths (including stripped `file:///` links) to files can resolve inside `artifactDir`:
+  // relative paths belong to `cwd`, and artifact folders have no tree view.
+  if (folder || !path.startsWith("/") || !isArtifactRoot(artifactDir)) return undefined;
+  const inArtifact = inside(path, artifactDir);
+  if (inArtifact === undefined) return undefined;
+  if (line === undefined) return { path: inArtifact, scope: "artifact" };
+  return end === undefined
+    ? { path: inArtifact, scope: "artifact", line }
+    : { path: inArtifact, scope: "artifact", line, end };
 };
 
 /** `github.com/user/repo.git`, `example.com/index.html`: an address without its scheme, not a folder of the session. */
 const DOMAIN =
   /^[a-z\d-]+(?:\.[a-z\d-]+)*\.(?:com|org|net|io|dev|app|ai|co|edu|gov|sh|so|xyz|me|us|uk|cn|de)\//i;
 
-/** The file a reply's inline code names, inside `root`. Anything that could as well be code, a command or a package stays text. */
-export const codeReference = (text: string, root: string): FileReference | undefined => {
+/** The file a reply's inline code names, inside `root` (or, for an absolute path, `artifactDir`). Anything that could as well be code, a command or a package stays text. */
+export const codeReference = (
+  text: string,
+  root: string,
+  artifactDir?: string,
+): FileReference | undefined => {
   const trimmed = text.trim();
   if (trimmed === "" || trimmed.includes("://") || NOT_A_PATH.test(trimmed)) return undefined;
   if (/^[~@-]/.test(trimmed)) return undefined;
@@ -88,7 +133,7 @@ export const codeReference = (text: string, root: string): FileReference | undef
   const extension = /\.([A-Za-z][\w-]*)$/.exec(name)?.[1];
   if (extension === undefined) return undefined;
   if (!path.includes("/") && !NAME_EXTENSIONS.has(extension.toLowerCase())) return undefined;
-  return found(where, root);
+  return found(where, root, false, artifactDir);
 };
 
 /**
@@ -107,10 +152,11 @@ export const isPathLink = (href: string): boolean =>
   !href.startsWith("#") &&
   (/^file:\/\/\//i.test(href) || !/^[a-z][a-z\d+.-]*:(?!\d)/i.test(href));
 
-/** The file a reply's link points at, inside `root`: `src/app.tsx`, `/abs/src/app.tsx#L12`, `file:///abs/app.tsx`. */
+/** The file a reply's link points at, inside `root` (or, for `file:///` or an absolute path, `artifactDir`): `src/app.tsx`, `/abs/src/app.tsx#L12`, `file:///abs/app.tsx`. */
 export const linkReference = (
   href: string | undefined,
   root: string,
+  artifactDir?: string,
 ): FileReference | undefined => {
   if (href === undefined) return undefined;
   const local = (
@@ -126,7 +172,9 @@ export const linkReference = (
   const [beforeQuery = ""] = decoded.split("?");
   const where = located(beforeQuery);
   const [bare = ""] = where.path.split("#");
-  return bare === "" ? undefined : found({ ...where, path: bare }, root, bare.endsWith("/"));
+  return bare === ""
+    ? undefined
+    : found({ ...where, path: bare }, root, bare.endsWith("/"), artifactDir);
 };
 
 /**
