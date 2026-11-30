@@ -1,6 +1,6 @@
 import type { CriteriaBook } from "../../criteria.ts";
 import type { StoreOps } from "../../db/store.ts";
-import { head, judgeFixRound, recordRoundWarn, tail } from "../../engine/flow.ts";
+import { head, judgeFixRound, tail } from "../../engine/flow.ts";
 import { deadlineFor, recordHeartbeat } from "../../engine/heartbeat.ts";
 import { mayMerge } from "../../guard/merge-gate.ts";
 import { collectGraphHints, unexpectedChangedFiles } from "../../hygiene.ts";
@@ -9,6 +9,7 @@ import { renderReviewComment } from "../../pr.ts";
 import { formatReviewFindings, type ReviewVerdict } from "../../prompts/index.ts";
 import type { Issue } from "../../types.ts";
 import { commentOnce, type ReviewInput, reviewTask } from "../review/index.ts";
+import { recordRoundWarn } from "../rounds.ts";
 import { tellTicket } from "../ticket.ts";
 import { handleConflict } from "./conflict.ts";
 import { type Dev, type DevRun, type Save, where } from "./context.ts";

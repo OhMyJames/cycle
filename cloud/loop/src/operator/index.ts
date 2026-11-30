@@ -5,7 +5,8 @@
 
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
 import { SqliteStore } from "../db/store.ts";
-import { ROUND_WARN_NOTICE_PREFIX, type StepResult } from "../engine/flow.ts";
+import type { StepResult } from "../engine/flow.ts";
+import { ROUND_WARN_NOTICE_PREFIX } from "../flows/rounds.ts";
 import {
   parseOperatorActions,
   parseOperatorReply,

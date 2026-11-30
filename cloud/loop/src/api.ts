@@ -72,7 +72,7 @@ import {
   structuralEligibility,
   UNKNOWN_ELIGIBILITY,
 } from "./eligibility.ts";
-import { parseRoundWarnDedupe, roundWarnCycle } from "./engine/flow.ts";
+import { parseRoundWarnDedupe, roundWarnCycle } from "./flows/rounds.ts";
 import type { TaskGraph } from "./graph.ts";
 import { criteriaUndoable, undoOperatorAction } from "./operator/execute.ts";
 import { NOTE_EVENTS, pendingNotes } from "./operator/notes.ts";
