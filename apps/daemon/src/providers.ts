@@ -145,7 +145,7 @@ export class ModelProviders {
   ) {
     this.#file = new JsonFile(path, providers, (value) => ({ version: 1, providers: value }));
     this.team = team;
-    team?.onChange(() => this.#changed());
+    team?.onModelsChange(() => this.#changed());
   }
 
   static async load(path: string, team?: TeamProvider): Promise<ModelProviders> {
@@ -250,6 +250,11 @@ export class ModelProviders {
         const config = parts && this.#file.value.find(({ id }) => id === parts.providerId);
         const model = config && parts ? piModel(config, parts.modelId) : null;
         return config && model ? { model, apiKey: config.apiKey } : null;
+      },
+      onUnauthorized: async (ref) => {
+        const parts = splitModelRef(ref);
+        if (parts?.providerId !== TEAM_MODEL_PREFIX || this.team === undefined) return false;
+        return this.team.recoverAuth("inference");
       },
     });
     return { url: this.#gateway.url, token, models };

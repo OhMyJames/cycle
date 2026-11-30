@@ -83,7 +83,6 @@ import {
   optionsCachePath,
   providersPath,
   sessionsDir,
-  teamProviderPath,
   trustPath,
 } from "./data-dir.ts";
 import { AgentDefaults } from "./defaults-file.ts";
@@ -97,6 +96,7 @@ import {
 } from "./errors.ts";
 import type { Core } from "./facing/core.ts";
 import { facing } from "./facing/index.ts";
+import { GatewayCredentialStore } from "./gateway.ts";
 import { type SessionEntry, SessionIndex } from "./index-file.ts";
 import { BlobLogStore } from "./log/blobs.ts";
 import { JsonlLogStore } from "./log/jsonl.ts";
@@ -239,6 +239,7 @@ export class Daemon {
   readonly #optionsCache: AgentOptionsCache;
   readonly #trust: FolderTrust;
   readonly #modelProviders: ModelProviders;
+  readonly #gateway: GatewayCredentialStore;
   readonly #connectors: ConnectorService;
   readonly #plugins: PluginService;
   readonly #terminals: Terminals;
@@ -286,6 +287,7 @@ export class Daemon {
     trust: FolderTrust,
     connectors: ConnectorService,
     modelProviders: ModelProviders,
+    gateway: GatewayCredentialStore,
   ) {
     this.#version = options.version ?? "dev";
     this.#updateState = options.updateState;
@@ -340,8 +342,12 @@ export class Daemon {
     this.#worktrees = worktrees;
     connectors.useWorktrees(worktrees, ["codex", "agy"]);
     this.#modelProviders = modelProviders;
+    this.#gateway = gateway;
     modelProviders.onChange(() => this.#clients.broadcast(NOTIFICATIONS.providersChanged, {}));
     modelProviders.team?.onChange(() => this.#clients.broadcast(NOTIFICATIONS.teamChanged, {}));
+    modelProviders.team?.onAuthNeeded((event) =>
+      this.#clients.broadcast(NOTIFICATIONS.gatewayAuthNeeded, event),
+    );
     this.#terminals = new Terminals({
       ...(options.terminals ?? defaultTerminals(process.env)),
       log: this.#log,
@@ -376,7 +382,8 @@ export class Daemon {
   ): Promise<Daemon> {
     // The daemon owns the one AgentSettings: the harnesses are made with it, so a runtime change it saves is what they read.
     const agentSettings = await AgentSettings.load(agentSettingsPath(options.dataDir), options.log);
-    const team = await TeamProvider.load(teamProviderPath(options.dataDir), {
+    const gateway = new GatewayCredentialStore(options.dataDir);
+    const team = await TeamProvider.load(gateway, {
       ...(options.log !== undefined ? { log: options.log } : {}),
     });
     const providers = await ModelProviders.load(providersPath(options.dataDir), team);
@@ -399,6 +406,7 @@ export class Daemon {
       await FolderTrust.load(trustPath(options.dataDir)),
       options.connectors ?? (await ConnectorService.load(options.dataDir)),
       providers,
+      gateway,
     );
     // Quietly, and not waited for: nothing starts later because of it (a failure is tried again as an agent starts).
     void daemon.#plugins.ensureBuiltins();
@@ -2316,6 +2324,7 @@ export class Daemon {
       optionsCache: this.#optionsCache,
       trust: this.#trust,
       providers: this.#modelProviders,
+      gateway: this.#gateway,
       connectors: this.#connectors,
       plugins: this.#plugins,
       terminals: this.#terminals,
