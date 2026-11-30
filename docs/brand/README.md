@@ -54,7 +54,7 @@
 
 ## 应用图标
 
-白底，标志占底板宽度的 62%，居中。底板有一圈 8% 黑的细描边，让它在白色背景上有边界。改了 `apps/desktop/assets/icon.svg` 之后，在 `apps/desktop` 下运行 `bun run scripts/icon.ts` 重新生成 `icon.icns`，两个文件一起提交。
+白底，标志占底板宽度的 76%，居中（和 Dock 里其他应用的图形大小相当；再大，最大的圆离底板边缘就不足 10%）。底板有一圈 8% 黑的细描边，让它在白色背景上有边界。改了 `apps/desktop/assets/icon.svg` 之后，在 `apps/desktop` 下运行 `bun run scripts/icon.ts` 重新生成 `icon.icns`，两个文件一起提交。
 
 ## 不要做的事
 
