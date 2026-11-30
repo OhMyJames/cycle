@@ -3,6 +3,7 @@ import type { StoreOps } from "../../db/store.ts";
 import {
   Blocked,
   branchOf,
+  clipFailureEntries,
   type Flow,
   head,
   judgeFixRound,
@@ -333,6 +334,7 @@ export async function nextRound(
     fixVerify?: string[];
     graph?: TaskGraph;
     stage?: string;
+    failureEntries?: readonly string[];
     redact?: (text: string) => string;
     session?: { kind: string; id: string };
   },
@@ -340,7 +342,11 @@ export async function nextRound(
   await h.d.store.event(run.key, "round_failed", { round: run.round });
   const decision = judgeFixRound(run.round, h.d.config);
   if (decision.action === "block") {
-    const message = `修复了 ${run.round} 轮仍未通过。最后一次的问题：\n${head(findings, 1500)}`;
+    const summary =
+      opts?.failureEntries !== undefined
+        ? clipFailureEntries(opts.failureEntries, 1500)
+        : head(findings, 1500);
+    const message = `修复了 ${run.round} 轮仍未通过。最后一次的问题：\n${summary}`;
     // Research put back goes on in the research session with these findings; judging the same reply again would
     // only fail again.
     if (to === "research") {
@@ -357,7 +363,7 @@ export async function nextRound(
             issue,
             nextRound: decision.nextRound,
             maxFixRounds: h.d.config.maxFixRounds,
-            findings,
+            findings: opts?.failureEntries ?? findings,
             stage: opts?.stage ?? (to === "research" ? "research" : "qa"),
             ...(opts?.redact !== undefined ? { redact: opts.redact } : {}),
             ...(session !== undefined ? { session } : {}),

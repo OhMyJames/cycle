@@ -157,7 +157,7 @@ export async function ci(
               issue,
               nextRound,
               maxFixRounds: config.maxFixRounds,
-              findings: `CI 检查失败（${failedList.join("、")}）：\n${tail(result.logs, 1200)}`,
+              findings: [`CI 检查失败（${failedList.join("、")}）：\n${result.logs}`],
               stage: "ci",
               ...(session !== undefined ? { session } : {}),
             });

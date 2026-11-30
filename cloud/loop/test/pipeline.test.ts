@@ -3996,7 +3996,7 @@ test("CYC-598: resetting run.round to 0 hides an active round-warning Notice imm
       fullFlowDocs: [],
     },
   });
-  s.store.notice("CYC-1", "stuck", "已进入第 3/5 轮修复", "round_warn:CYC-1:0:3", {
+  s.store.notice("CYC-1", "stuck", "已进入第 3/5 轮修复", "round_warn:CYC-1:0-0:3", {
     kind: "dev",
     id: "dev-1",
   });
@@ -4235,16 +4235,148 @@ test("CYC-598: passing a node with a node-level warning does not hide a still-va
     ],
   });
   // Run-level warning written first, then a node-level warning whose node later passed.
-  s.store.notice("CYC-1", "stuck", "已进入第 3/5 轮修复（run）", "round_warn:CYC-1:0:3", undefined);
+  s.store.notice(
+    "CYC-1",
+    "stuck",
+    "已进入第 3/5 轮修复（run）",
+    "round_warn:CYC-1:0-0:3",
+    undefined,
+  );
   s.store.notice(
     "CYC-1",
     "stuck",
     "节点 fix-1 已进入第 3/5 轮修复",
-    "round_warn:CYC-1:0:node:fix-1:3",
+    "round_warn:CYC-1:0-0:node:fix-1:3",
     { kind: "dev", id: "dev-2" },
   );
 
   const visible = (await notices()).filter((n) => n.key === "CYC-1" && n.kind === "stuck");
   expect(visible).toHaveLength(1);
   expect(visible[0]?.text).toContain("已进入第 3/5 轮修复（run）");
+});
+
+test("CYC-598: re-claiming a done ticket gets a fresh round-warning comment, Notice, and round_warned event", async () => {
+  const failWith = (problem: string) =>
+    `${CHECKED}<verdict>${JSON.stringify({
+      pass: false,
+      findings: [{ severity: "blocker", where: "src/a.ts", problem, fix: "fix it" }],
+    })}</verdict>`;
+  // Run 1 (maxFixRounds=2, warnFixRounds=1): fails at round 0 (warns at round 1), 1, 2 (blocks) -> canceled -> done.
+  // Run 2: ticket moved back to Todo -> claimed again (claimed=2, resumed=0) -> fails at round 0 (warns at round 1) -> passes -> delivered.
+  const s = setup(
+    [ready()],
+    {
+      dev: dones(3),
+      qa: [
+        done(failWith("RUN1_OLD_FINDING_SENTINEL")),
+        done(failWith("RUN1_R2")),
+        done(failWith("RUN1_BLOCK")),
+      ],
+      review: [],
+    },
+    { maxFixRounds: 2, warnFixRounds: 1 },
+  );
+  let clockMs = new Date("2026-11-25T00:00:00Z").getTime();
+  const notices = makeNoticesReader(s.tracker, s.store, () => new Date(clockMs));
+
+  const run1 = await s.pipeline.step();
+  expect(run1.status).toBe("blocked");
+  expect((await s.store.events()).filter((e) => e.kind === "round_warned")).toHaveLength(1);
+  expect(s.tracker.comments.filter((c) => c.includes("RUN1_OLD_FINDING_SENTINEL"))).toHaveLength(1);
+
+  // Move to Canceled so cleanup finishes the blocked run (phase: "done", worktree removed).
+  const found = s.tracker.issues[0] as Issue;
+  found.columnId = 25;
+  expect((await s.pipeline.step()).status).toBe("idle");
+  expect((await s.store.load("CYC-1"))?.phase).toBe("done");
+
+  // Put ticket back in Todo with `auto` -> engine claims it afresh (`claimed` increments, `resumed` stays 0).
+  found.columnId = 22;
+  s.sessions.script.dev.push(done(), done());
+  s.sessions.script.qa.push(done(failWith("RUN2_FRESH_FINDING_SENTINEL")), done(PASS));
+  s.sessions.script.review.push(done(REVIEW_MERGE));
+
+  let noticesDuringRun2Round1: Awaited<ReturnType<typeof notices>> = [];
+  const origTurn = s.sessions.turn.bind(s.sessions);
+  let run2DevTurns = 0;
+  s.sessions.turn = async (id, prompt, ctx) => {
+    s.advance(10_000);
+    clockMs += 10_000;
+    if (ctx.role === "dev") {
+      run2DevTurns++;
+      if (run2DevTurns === 2) noticesDuringRun2Round1 = await notices();
+    }
+    return origTurn(id, prompt, ctx);
+  };
+
+  const run2 = await s.pipeline.step();
+  expect(run2.status).toBe("delivered");
+
+  // Run 2's active warning Notice must carry Run 2's fresh text, not Run 1's stale text.
+  const activeRun2 = noticesDuringRun2Round1.filter((n) => n.key === "CYC-1" && n.kind === "stuck");
+  expect(activeRun2).toHaveLength(1);
+  expect(activeRun2[0]?.text).toContain("RUN2_FRESH_FINDING_SENTINEL");
+  expect(activeRun2[0]?.text).not.toContain("RUN1_OLD_FINDING_SENTINEL");
+
+  // Two distinct round_warned events and two distinct warning comments (one per claimed run).
+  expect((await s.store.events()).filter((e) => e.kind === "round_warned")).toHaveLength(2);
+  expect(
+    s.tracker.comments.filter(
+      (c) => c.includes("第 1 轮修复") && c.includes("RUN2_FRESH_FINDING_SENTINEL"),
+    ),
+  ).toHaveLength(1);
+  expect((await notices()).some((n) => n.key === "CYC-1" && n.kind === "stuck")).toBe(false);
+});
+
+test("CYC-598: single-command whole-item verify failure over 1500 chars keeps trailing error in nextRound warning and Blocked comments", async () => {
+  const passingNoise = Array.from(
+    { length: 70 },
+    (_, i) => `✓ test case #${i + 1} passed in 1ms`,
+  ).join("\n");
+  const longCmdOutput = `${passingNoise}\nAssertionError: NEXTROUND_TAIL_ERROR_SENTINEL expected true`;
+  expect(longCmdOutput.length).toBeGreaterThan(1800);
+  expect(longCmdOutput.length).toBeLessThan(3000);
+
+  const world: World = {
+    fail: new Set(),
+    calls: [],
+    dirty: false,
+    qaWrites: false,
+    headSha: "abc",
+    ciResponses: [],
+    ciLogs: {},
+    prState: "OPEN",
+    prMerge: [["MERGED", "UNKNOWN"]],
+    mergeTreeOutput: "",
+    ignoredDirs: "",
+  };
+  const baseExec = makeExec(world);
+  const s = setup(
+    [ready()],
+    { dev: dones(3), qa: [] },
+    { maxFixRounds: 2, warnFixRounds: 1, maxVerifyRetries: 0 },
+    [],
+    {},
+    {
+      exec: async (argv, o) => {
+        if (argv.join(" ") === "bun run check") {
+          return { code: 1, output: longCmdOutput, timedOut: false };
+        }
+        return baseExec(argv, o);
+      },
+    },
+  );
+
+  const result = await s.pipeline.step();
+  expect(result.status).toBe("blocked");
+
+  const warnComment = s.tracker.comments.find((c) => c.includes("第 1 轮修复"));
+  expect(warnComment).toBeDefined();
+  expect(warnComment).toContain("`bun run check` failed (exit 1):");
+  expect(warnComment).toContain("NEXTROUND_TAIL_ERROR_SENTINEL");
+
+  const blockedComment = s.tracker.comments.find((c) => c.includes("修复了 2 轮仍未通过"));
+  expect(blockedComment).toBeDefined();
+  expect(blockedComment).toContain("`bun run check` failed (exit 1):");
+  expect(blockedComment).toContain("NEXTROUND_TAIL_ERROR_SENTINEL");
 });

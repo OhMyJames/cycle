@@ -10,6 +10,7 @@ import type { StoreOps } from "../../db/store.ts";
 import {
   Blocked,
   branchOf,
+  clipFailureEntries,
   head,
   judgeFixRound,
   NetworkWait,
@@ -591,7 +592,7 @@ export async function nodeVerify(
 
   const nowIso = clock.now().toISOString();
   if (failures.length > 0) {
-    await failNode(h, run, issue, graph, node, failures.join("\n\n"), "node", save);
+    await failNode(h, run, issue, graph, node, failures, "node", save);
     return;
   }
 
@@ -603,16 +604,7 @@ export async function nodeVerify(
   if (isLastNode) {
     const whole = await runWholeVerify(h, run, book, save);
     if (!whole.ok) {
-      await failNode(
-        h,
-        run,
-        issue,
-        graph,
-        node,
-        `${WHOLE_VERIFY_MARKER}\n${whole.failures.join("\n\n")}`,
-        "whole",
-        save,
-      );
+      await failNode(h, run, issue, graph, node, whole.failures, "whole", save);
       return;
     }
   }
@@ -665,12 +657,14 @@ async function failNode(
   issue: Issue,
   graph: TaskGraph,
   node: TaskNode,
-  errorText: string,
+  failures: readonly string[],
   scope: "node" | "whole",
   save: Save,
   patch: RunPatch = {},
 ): Promise<void> {
   const nowIso = h.d.clock.now().toISOString();
+  const errorText =
+    scope === "whole" ? `${WHOLE_VERIFY_MARKER}\n${failures.join("\n\n")}` : failures.join("\n\n");
   const decision = judgeFixRound(node.rounds, h.d.config, "exclusive");
   const nextRounds = node.rounds + 1;
   const limit = Math.max(1, h.d.config.maxFixRounds);
@@ -693,7 +687,7 @@ async function failNode(
       });
     });
     throw new Blocked(
-      `节点 \`${node.id}\`（${node.title}）${what}失败 ${nextRounds} 次达到上限：\n${head(errorText, 1500)}`,
+      `节点 \`${node.id}\`（${node.title}）${what}失败 ${nextRounds} 次达到上限：\n${clipFailureEntries(failures, 1500)}`,
       "dev",
     );
   }
@@ -718,7 +712,7 @@ async function failNode(
         issue,
         nextRound: decision.nextRound,
         maxFixRounds: limit,
-        findings: errorText,
+        findings: failures,
         node: { id: node.id, title: node.title },
         stage: scope === "whole" ? "verify" : "node",
         ...(node.sessionId !== null ? { session: { kind: "dev", id: node.sessionId } } : {}),
@@ -736,7 +730,7 @@ export async function reopenLastDevNode(
   h: FlowHost,
   run: DevRun,
   issue: Issue,
-  findings: string,
+  failures: readonly string[],
   save: Save,
 ): Promise<boolean> {
   const graph = await h.d.store.loadGraph(run.key);
@@ -766,7 +760,7 @@ export async function reopenLastDevNode(
     issue,
     reopened,
     { ...target, rounds: target.rounds },
-    `${WHOLE_VERIFY_MARKER}\n${findings}`,
+    failures,
     "whole",
     save,
     {

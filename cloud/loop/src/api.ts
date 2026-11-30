@@ -72,7 +72,7 @@ import {
   structuralEligibility,
   UNKNOWN_ELIGIBILITY,
 } from "./eligibility.ts";
-import { parseRoundWarnDedupe } from "./engine/flow.ts";
+import { parseRoundWarnDedupe, roundWarnCycle } from "./engine/flow.ts";
 import type { TaskGraph } from "./graph.ts";
 import { criteriaUndoable, undoOperatorAction } from "./operator/execute.ts";
 import { NOTE_EVENTS, pendingNotes } from "./operator/notes.ts";
@@ -1037,11 +1037,10 @@ export class LoopApiHandler {
       const roundWarn = parseRoundWarnDedupe(n.dedupe);
       if (roundWarn !== undefined) {
         if (latestRoundWarn.get(roundWarnScopeKey(n.runKey, roundWarn)) !== n.id) continue;
-        // A fix-round warning lasts while its run is active (not done, not blocked), in the same resume cycle, and
-        // its fix-round counter has not been reset to 0.
+        // A fix-round warning lasts while its run is active (not done, not blocked), in the same claim/resume cycle,
+        // and its fix-round counter has not been reset to 0.
         if (run === undefined || run.phase === "done" || run.phase === "blocked") continue;
-        if (db.transaction((tx) => tx.countEvents(run.key, "resumed")) !== roundWarn.cycle)
-          continue;
+        if (db.transaction((tx) => roundWarnCycle(tx, run.key)) !== roundWarn.cycle) continue;
         if (roundWarn.scope === "run") {
           if (run.round === 0 || run.round < roundWarn.round) continue;
         } else {

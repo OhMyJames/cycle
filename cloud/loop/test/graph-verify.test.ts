@@ -450,7 +450,7 @@ test("head keeps short text trimmed and truncates long text from the start with 
   const cut = head(`${"A".repeat(15)} ${"B".repeat(20)}`, 16);
   expect(cut.startsWith("A".repeat(15))).toBe(true);
   expect(cut).not.toContain("B");
-  expect(cut).toMatch(/\n…（后略，共省略 \d+ 字符）$/);
+  expect(cut).toEndWith("\n…（后略，共省略 20 字符）");
 });
 
 test("head does not split a UTF-16 surrogate pair (emoji) across the truncation boundary", () => {
@@ -459,7 +459,7 @@ test("head does not split a UTF-16 surrogate pair (emoji) across the truncation 
   const cut = head(text, 10);
   expect(cut.startsWith(`${"a".repeat(9)}\n`)).toBe(true);
   expect(/[\uD800-\uDFFF]/.test(cut)).toBe(false);
-  expect(cut).toMatch(/\n…（后略，共省略 \d+ 字符）$/);
+  expect(cut).toEndWith("\n…（后略，共省略 11 字符）");
 });
 
 test("CYC-598: graph node hitting warnFixRounds (3/5) warns once and continues in its own session", async () => {
@@ -483,8 +483,8 @@ test("CYC-598: graph node hitting warnFixRounds (3/5) warns once and continues i
   });
   const warnComments = s.tracker.comments.filter((c) => c.includes("节点 `n2`"));
   expect(warnComments).toHaveLength(1);
-  expect(warnComments[0]).toContain("第 3 轮修复");
-  expect(warnComments[0]).toContain("上限 5 轮");
+  expect(warnComments[0]).toContain("已连续失败 3 次");
+  expect(warnComments[0]).toContain("第 5 次失败将停止自动修复");
 });
 
 test("CYC-598: graph node whole-item check failure over 1500 chars keeps leading criteria in Blocked comment", async () => {
@@ -599,4 +599,90 @@ test("CYC-598: reopened node warning Notice points to reopened node session, and
   expect(fixNotice).toBeDefined();
   expect(fixNotice?.sessionId).toBeNull();
   expect(fixNotice?.sessionKind).toBeNull();
+});
+
+test("CYC-598: single command output over 1500 chars keeps trailing error in node-local and whole-item Blocked and warning comments", async () => {
+  // ~2150 chars of passing output (< 3000 so summarizeFailure returns it unchanged) with the failure at the end.
+  const passingNoise = Array.from(
+    { length: 70 },
+    (_, i) => `✓ test case #${i + 1} passed in 1ms`,
+  ).join("\n");
+  const nodeOutput = `${passingNoise}\nAssertionError: NODE_TAIL_ASSERTION_SENTINEL expected 1 to be 2`;
+  const wholeOutput = `${passingNoise}\nAssertionError: WHOLE_TAIL_ASSERTION_SENTINEL expected ok`;
+  expect(nodeOutput.length).toBeGreaterThan(1800);
+  expect(nodeOutput.length).toBeLessThan(3000);
+
+  // 1) Node-local verify (scope: "node") on n1: fails once (warns at round 1), fails twice (blocks at 2).
+  const s1 = await setupTwoNodes({
+    dev: [done(), done()],
+    qa: [],
+    review: [],
+  });
+  const base1 = makeExec(s1.world);
+  const pipeline1 = new Pipeline({
+    config: { ...s1.cfg, maxFixRounds: 2, warnFixRounds: 1, maxVerifyRetries: 0 },
+    tracker: s1.tracker,
+    sessions: s1.sessions,
+    exec: async (argv, o) => {
+      if (argv.join(" ").includes("db.test.ts")) {
+        return { code: 1, output: nodeOutput, timedOut: false };
+      }
+      return base1(argv, o);
+    },
+    store: s1.store,
+    clock: { now: () => new Date("2026-11-25T00:00:00Z") },
+    log: () => {},
+    env: { PATH: "/bin", GH_TOKEN: "secret", AUTO_LOOP_PLAN_KEY: "k" },
+    sleep: async () => {},
+    stopped: () => false,
+  } as Deps);
+  expect((await pipeline1.step()).status).toBe("blocked");
+
+  const nodeWarnComment = s1.tracker.comments.find(
+    (c) => c.includes("节点 `n1`") && c.includes("提醒"),
+  );
+  expect(nodeWarnComment).toBeDefined();
+  expect(nodeWarnComment).toContain("NODE_TAIL_ASSERTION_SENTINEL");
+  const nodeBlockedComment = s1.tracker.comments.find((c) =>
+    c.includes("局部验证失败 2 次达到上限"),
+  );
+  expect(nodeBlockedComment).toBeDefined();
+  expect(nodeBlockedComment).toContain("NODE_TAIL_ASSERTION_SENTINEL");
+
+  // 2) Whole-item single-command verify (bun run check) on n2 (scope: "whole"): fails once (warns), fails twice (blocks).
+  const s2 = await setupTwoNodes({
+    dev: [done(), done(), done()],
+    qa: [],
+    review: [],
+  });
+  const base2 = makeExec(s2.world);
+  const pipeline2 = new Pipeline({
+    config: { ...s2.cfg, maxFixRounds: 2, warnFixRounds: 1, maxVerifyRetries: 0 },
+    tracker: s2.tracker,
+    sessions: s2.sessions,
+    exec: async (argv, o) => {
+      if (argv.join(" ") === "bun run check") {
+        return { code: 1, output: wholeOutput, timedOut: false };
+      }
+      return base2(argv, o);
+    },
+    store: s2.store,
+    clock: { now: () => new Date("2026-11-25T00:00:00Z") },
+    log: () => {},
+    env: { PATH: "/bin", GH_TOKEN: "secret", AUTO_LOOP_PLAN_KEY: "k" },
+    sleep: async () => {},
+    stopped: () => false,
+  } as Deps);
+  expect((await pipeline2.step()).status).toBe("blocked");
+
+  const wholeWarnComment = s2.tracker.comments.find(
+    (c) => c.includes("节点 `n2`") && c.includes("提醒"),
+  );
+  expect(wholeWarnComment).toBeDefined();
+  expect(wholeWarnComment).toContain("WHOLE_TAIL_ASSERTION_SENTINEL");
+  const wholeBlockedComment = s2.tracker.comments.find((c) =>
+    c.includes("整单验收失败 2 次达到上限"),
+  );
+  expect(wholeBlockedComment).toBeDefined();
+  expect(wholeBlockedComment).toContain("WHOLE_TAIL_ASSERTION_SENTINEL");
 });

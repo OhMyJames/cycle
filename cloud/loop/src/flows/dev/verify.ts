@@ -24,7 +24,7 @@ export async function verify(
   const whole = await runWholeVerify(h, run, book, save);
   if (!whole.ok) {
     const failures = whole.failures;
-    if (await reopenLastDevNode(h, run, issue, failures.join("\n\n"), save)) return;
+    if (await reopenLastDevNode(h, run, issue, failures, save)) return;
     const failedVerify = book.items
       .filter((c) => c.status === "failed")
       .flatMap((c) => c.verify.map((argv) => argv.join(" ")));
@@ -32,6 +32,7 @@ export async function verify(
       fixTitle: "修复整单验收失败",
       fixVerify: failedVerify.length > 0 ? failedVerify : ["bun run check"],
       stage: "verify",
+      failureEntries: failures,
     });
     return;
   }
