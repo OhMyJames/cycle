@@ -216,12 +216,9 @@ test("QA failing sends findings back to Dev, then it passes", async () => {
 });
 
 test("checks that keep failing end in Blocked, with sessions and worktree kept", async () => {
-  const { pipeline, tracker, store, sessions } = setup(
-    [ready()],
-    { dev: [done(), done(), done(), done()], qa: [] },
-    {},
-    ["bun run check"],
-  );
+  const { pipeline, tracker, store, sessions } = setup([ready()], { dev: dones(6), qa: [] }, {}, [
+    "bun run check",
+  ]);
   const result = await pipeline.step();
   expect(result.status).toBe("blocked");
   expect(tracker.moves.at(-1)).toBe("CYC-1:blocked");
@@ -229,14 +226,12 @@ test("checks that keep failing end in Blocked, with sessions and worktree kept",
   expect(run?.phase).toBe("blocked");
   expect(run?.resumeFrom).toBe("verify");
   expect(run?.worktree).toBe(WT);
-  expect(run?.round).toBe(3);
+  expect(run?.round).toBe(5);
   expect(sessions.deleted).toBe(0);
 });
 
 test("a blocked run resumes in the same session once the ticket is back in Todo", async () => {
-  const world = setup([ready()], { dev: [done(), done(), done(), done()], qa: [] }, {}, [
-    "bun run check",
-  ]);
+  const world = setup([ready()], { dev: dones(6), qa: [] }, {}, ["bun run check"]);
   await world.pipeline.step();
   // Nothing happens while it stays Blocked.
   expect((await world.pipeline.step()).status).toBe("idle");
@@ -1925,7 +1920,7 @@ test("two steps at once: only one goes on with an unfinished run", async () => {
 });
 
 test("a blocked run put back in Todo is taken up by only one of two steps", async () => {
-  const s = setup([ready()], { dev: dones(5), qa: [] }, {}, ["bun run check"]);
+  const s = setup([ready()], { dev: dones(7), qa: [] }, {}, ["bun run check"]);
   expect((await s.pipeline.step()).status).toBe("blocked");
   s.world.fail.clear();
   s.sessions.script.qa.push(...passes(2));
@@ -2129,9 +2124,7 @@ test("the phase is mirrored from claim to delivery, each once, and cleared on de
 });
 
 test("Blocked clears the phase; put back in Todo, the resumed phase is written again", async () => {
-  const w = setup([ready()], { dev: [done(), done(), done(), done()], qa: [] }, {}, [
-    "bun run check",
-  ]);
+  const w = setup([ready()], { dev: dones(6), qa: [] }, {}, ["bun run check"]);
   await w.pipeline.step();
   expect(w.tracker.phases.at(-1)).toBe("CYC-1:clear");
   w.world.fail.clear();
@@ -2802,9 +2795,7 @@ test("a move to In Review that fails after the review: one ticket comment, one P
 
 // CYC-467: a person edits the body of a blocked work item and puts it back
 const blockedInVerify = async () => {
-  const s = setup([ready()], { dev: Array.from({ length: 8 }, () => done()), qa: [] }, {}, [
-    "bun run check",
-  ]);
+  const s = setup([ready()], { dev: dones(12), qa: [] }, {}, ["bun run check"]);
   expect((await s.pipeline.step()).status).toBe("blocked");
   expect((await s.store.load("CYC-1"))?.resumeFrom).toBe("verify");
   return s;
@@ -3703,7 +3694,7 @@ test("Task Graph: a QA node retried from the graph runs as QA, never as a Dev no
 
 test("Task Graph: whole-item verify failing in a run with an open QA node skips it and reopens the last Dev node", async () => {
   const s = await setupFullFlow([fullFlowIssue({ columnId: 23 })], fourDocs(), {
-    dev: [done(), done(), done()],
+    dev: dones(5),
     qa: [],
     review: [],
   });

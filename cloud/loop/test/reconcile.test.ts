@@ -73,7 +73,7 @@ const reconciler = (s: ReturnType<typeof setup>) =>
 const pending = (store: SqliteStore) => store.transaction((tx) => tx.pendingIntents());
 
 test("a comment that fails on Blocked is made up on the next step: Blocked, one comment", async () => {
-  const s = setup(undefined, { dev: [done(), done(), done(), done()], qa: [] });
+  const s = setup(undefined, { dev: Array.from({ length: 6 }, () => done()), qa: [] });
   const send = s.tracker.comment.bind(s.tracker);
   let failing = true;
   s.tracker.comment = async (i, text) => {
@@ -332,7 +332,7 @@ test("a stale move does not undo what the run has become", async () => {
   // A delivered run: a pending move to In Progress is dropped.
   const run = {
     ...(await (async () => {
-      const w = setup(undefined, { dev: [done(), done(), done(), done()], qa: [] });
+      const w = setup(undefined, { dev: Array.from({ length: 6 }, () => done()), qa: [] });
       await w.pipeline.step();
       return (await w.store.load("CYC-1")) as NonNullable<Awaited<ReturnType<SqliteStore["load"]>>>;
     })()),
@@ -387,7 +387,7 @@ test("a stale move does not undo what the run has become", async () => {
 });
 
 test("a phase write that always fails does not hold the Blocked comment and move", async () => {
-  const s = setup(undefined, { dev: [done(), done(), done(), done()], qa: [] });
+  const s = setup(undefined, { dev: Array.from({ length: 6 }, () => done()), qa: [] });
   s.tracker.failPhase = true;
   expect((await s.pipeline.step()).status).toBe("blocked");
   expect(s.tracker.comments).toHaveLength(1);
