@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DocJobSchema } from "./doc.ts";
 import { cycleMethod } from "./method.ts";
 
 /** How many prompts a session holds while its agent works (docs/protocol.md §8). */
@@ -13,6 +14,8 @@ export const QueueEntrySchema = z.object({
   prompt: z.array(z.unknown()),
   /** Queued while the daemon drained for an update: sent after the switch, not handed back (docs/protocol.md §8). */
   hold: z.literal("update").optional(),
+  /** A comment on a document that this prompt is the agent's turn on (docs/protocol.md §8 "文档批注"). */
+  doc: DocJobSchema.optional(),
 });
 export type QueueEntry = z.infer<typeof QueueEntrySchema>;
 

@@ -144,7 +144,7 @@ function InlineCode({
   return file !== undefined ? <FileLink file={file}>{code}</FileLink> : code;
 }
 
-function SafeLink({ href, children }: { href?: string | undefined; children?: ReactNode }) {
+export function SafeLink({ href, children }: { href?: string | undefined; children?: ReactNode }) {
   const store = useOptionalAppStore();
   const links = useContext(FileLinksContext);
   const streaming = useContext(Streaming);
@@ -351,6 +351,41 @@ const CONTROLS = {
 };
 
 /**
+ * What a reply and a document drawn as Markdown have in common: the safety rules (no raw HTML, only some links, no images
+ * fetched), how code, links and images are drawn, and how it is coloured. A document adds to it (`DocMarkdown`) and a
+ * reply streams (`Markdown`), so they look alike and neither can drift from the other's rules.
+ */
+export const markdownProps = (theme: CodeThemeId) => ({
+  codeBlockMaxHeight: "none" as const,
+  tableMaxHeight: "none" as const,
+  skipHtml: true as const,
+  rehypePlugins,
+  remarkPlugins,
+  components,
+  plugins: { code: pluginFor(theme) },
+  controls: CONTROLS,
+  lineNumbers: false as const,
+  shikiTheme: [...themesOf(theme)] as never,
+});
+
+/** What the pieces `components` draws read from where they are: whether it is streaming, how far code is unfolded. */
+export function MarkdownFrame({
+  streaming = false,
+  unfold = 0,
+  children,
+}: {
+  streaming?: boolean;
+  unfold?: number;
+  children: ReactNode;
+}) {
+  return (
+    <Streaming.Provider value={streaming}>
+      <Unfold.Provider value={unfold}>{children}</Unfold.Provider>
+    </Streaming.Provider>
+  );
+}
+
+/**
  * New words fade in a character at a time, so a batch of a few or a few dozen reads as flowing rather than jumping in.
  * Characters, not words, since Chinese has no spaces. What waits to fade is never more than 200ms behind, so a fast
  * model is not held back by it.
@@ -406,29 +441,18 @@ export function Markdown({
   // The last words fade in after the reply is done: Streamdown animates only while it is told the reply is going.
   const animating = useLinger(streaming, fading ? FADE_TAIL_MS : 0);
   return (
-    <Streaming.Provider value={streaming}>
-      <Unfold.Provider value={unfold}>
-        <Streamdown
-          // The root of a reply's blocks, for the stylesheet's one rhythm between them (`[data-markdown]`).
-          data-markdown=""
-          mode="streaming"
-          isAnimating={animating}
-          animated={fading ? FADE : false}
-          parseIncompleteMarkdown={streaming}
-          codeBlockMaxHeight="none"
-          tableMaxHeight="none"
-          skipHtml
-          rehypePlugins={rehypePlugins}
-          remarkPlugins={remarkPlugins}
-          components={components}
-          plugins={{ code: pluginFor(theme) }}
-          controls={CONTROLS}
-          lineNumbers={false}
-          shikiTheme={[...themesOf(theme)] as never}
-        >
-          {streaming ? mendStreaming(text) : text}
-        </Streamdown>
-      </Unfold.Provider>
-    </Streaming.Provider>
+    <MarkdownFrame streaming={streaming} unfold={unfold}>
+      <Streamdown
+        // The root of a reply's blocks, for the stylesheet's one rhythm between them (`[data-markdown]`).
+        data-markdown=""
+        mode="streaming"
+        isAnimating={animating}
+        animated={fading ? FADE : false}
+        parseIncompleteMarkdown={streaming}
+        {...markdownProps(theme)}
+      >
+        {streaming ? mendStreaming(text) : text}
+      </Streamdown>
+    </MarkdownFrame>
   );
 }

@@ -57,6 +57,7 @@ export const registerConnection = (app: AgentApp, core: Core, me: Me): void => {
           filesInFolder: true,
           fs: true,
           diff: true,
+          docs: true,
           trust: true,
           connectors: true,
           plugins: core.plugins.agents(),

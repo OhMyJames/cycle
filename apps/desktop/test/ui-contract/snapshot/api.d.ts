@@ -1,5 +1,45 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 import type { Conversation } from "./model/index.ts";
+export type DocIntent = "ask" | "edit";
+export type DocAnchor = {
+    startLine: number;
+    startColumn: number;
+    endLine: number;
+    endColumn: number;
+    quote: string;
+};
+export type DocComment = {
+    id: string;
+    author: string;
+    authorKind: "human" | "agent";
+    intent?: DocIntent | undefined;
+    text: string;
+    timestamp: string;
+};
+export type DocThread = {
+    id: string;
+    resolved: boolean;
+    anchor: DocAnchor & {
+        lost: boolean;
+    };
+    comments: DocComment[];
+};
+export type DocRead = {
+    path: string;
+    text: string;
+    version: string;
+    threads: DocThread[];
+};
+export type DocOutcome = "answered" | "edited" | "failed" | "cancelled";
+export type DocChanged = {
+    sessionId: string;
+    path: string;
+    version: string;
+    comment?: {
+        commentId: string;
+        outcome: DocOutcome;
+    } | undefined;
+};
 export type LocationTransport = {
     type: "ssh";
     host: string;
@@ -35,6 +75,7 @@ export type LocationStatus = {
         agentPrewarm?: boolean;
         sessionMentions?: boolean;
         fs?: boolean;
+        docs?: boolean;
         diff?: boolean;
         terminal?: boolean;
         environments?: boolean;
@@ -750,7 +791,10 @@ export type AppEvent = {
     locationId: string;
     agent: string;
     usage: PlanUsage;
-} | {
+} | ({
+    type: "doc-changed";
+    locationId: string;
+} & DocChanged) | {
     type: "connectors";
     locationId: string;
 } | {
@@ -876,6 +920,16 @@ export type AppApi = {
     }, query: string): Promise<FileSearch>;
     listFiles(locationId: string, sessionId: string, path: string): Promise<FileListing>;
     readFile(locationId: string, sessionId: string, path: string, offset?: number, scope?: FileReadScope): Promise<FileContent>;
+    docRead(locationId: string, sessionId: string, path: string): Promise<DocRead>;
+    docComment(locationId: string, sessionId: string, comment: {
+        path: string;
+        version: string;
+        anchor: DocAnchor;
+        intent: DocIntent;
+        text: string;
+    }): Promise<{
+        commentId: string;
+    }>;
     workspaceStatus(locationId: string, sessionId: string): Promise<WorkspaceStatus>;
     workspaceFile(locationId: string, sessionId: string, path: string): Promise<WorkspacePatch>;
     listTerminals(locationId: string, sessionId: string): Promise<TerminalInfo[]>;

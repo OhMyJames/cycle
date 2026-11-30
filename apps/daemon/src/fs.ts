@@ -1,9 +1,20 @@
 // The Files tab's reading of a session's folder (docs/protocol.md §8 "浏览和预览文件"): one folder at a time, a file a
 // piece at a time, read-only, and never outside the folder. Every request finds the real path again: the agent runs
 // commands here, so a link looked at a moment ago may lead elsewhere now.
+
+import { randomUUID } from "node:crypto";
 import { constants, type Dirent, type Stats } from "node:fs";
-import { type FileHandle, lstat, open, readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import {
+  type FileHandle,
+  lstat,
+  open,
+  readdir,
+  realpath,
+  rename,
+  stat,
+  unlink,
+} from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { FS_LIMITS, type FsEntry, type FsList, type FsRead } from "@cycle/protocol";
 import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
 import { within } from "./trust-file.ts";
@@ -22,7 +33,7 @@ const IMAGES: Record<string, string> = {
 const OUTSIDE_FOLDER = "That is outside the session's folder";
 const OUTSIDE_ARTIFACT = "That is outside the session's artifact directory";
 
-const refused = (path: string, reason: string, message: string) =>
+export const refused = (path: string, reason: string, message: string) =>
   new RpcError(INVALID_PARAMS, message, { path, reason });
 const notFound = (path: string) =>
   new RpcError(RESOURCE_NOT_FOUND, "No such file or folder", { path });
@@ -315,6 +326,87 @@ export const withFileInside = async <T>(
 ): Promise<T> => {
   const { root, segments } = await resolveRoot(cwd, path);
   return withFileInRoot(root, segments, path, use);
+};
+
+/** What is written beside a document (docs/protocol.md §8 "文档批注"). */
+export const SIDECAR_SUFFIX = ".review.yaml";
+
+/**
+ * The real paths of a Markdown document inside the session's folder and of the file its comments live in, beside it.
+ * Refused when `path` is not a `.md`, leads out of the folder, or is not a plain file.
+ */
+export const confineDoc = async (
+  cwd: string,
+  path: string,
+): Promise<{ root: string; real: string; sidecar: string }> => {
+  const segments = segmentsOf(path);
+  if (!path.toLowerCase().endsWith(".md"))
+    throw refused(path, "not_markdown", "That is not Markdown");
+  const { root } = await resolveRoot(cwd, path);
+  const { real } = await confineInRoot(root, segments, path);
+  const info = await lstat(real).catch(() => undefined);
+  if (info === undefined) throw notFound(path);
+  if (!info.isFile()) throw refused(path, "not_a_file", "That is not a file");
+  return { root, real, sidecar: real + SIDECAR_SUFFIX };
+};
+
+/**
+ * Reads a whole plain file of the folder as text: at most `limit` bytes, UTF-8 only. A file that is larger, or not text,
+ * is refused with `reason`. Everything is read through one handle (`withFileInside`).
+ */
+export const readTextInside = (
+  cwd: string,
+  path: string,
+  limit: number,
+  tooLarge: string,
+): Promise<{ text: string; bytes: Uint8Array }> =>
+  withFileInside(cwd, path, async (handle, opened) => {
+    if (opened.size > limit) throw refused(path, tooLarge, "It is too large");
+    const bytes = await readAt(handle, 0, opened.size);
+    try {
+      return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), bytes };
+    } catch {
+      throw refused(path, "not_markdown", "It is not text");
+    }
+  });
+
+/**
+ * Writes the file of comments beside a document, and nothing else. This is the only write the daemon makes on a
+ * session's folder for a client, so it is narrow: the document must be a plain file inside the folder, the target is
+ * `<document>.review.yaml` in the document's real directory, a target that is a link or not a plain file is refused (it
+ * is never followed), the bytes go to a new file made there that no link can stand in for (`wx`, no follow), and are
+ * moved over the target by a rename, which replaces a link instead of following it. The directory is looked at again
+ * before the rename: an agent runs commands here, and may have swapped a part of its path for a link.
+ */
+export const writeSidecarInside = async (
+  cwd: string,
+  path: string,
+  content: string,
+): Promise<void> => {
+  const { root, real, sidecar } = await confineDoc(cwd, path);
+  const dir = dirname(real);
+  const target = await lstat(sidecar).catch(() => undefined);
+  if (target !== undefined && !target.isFile()) throw refused(path, "outside", OUTSIDE_FOLDER);
+  const temp = join(dir, `.${basename(sidecar)}.${randomUUID()}.tmp`);
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(
+      temp,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o644,
+    );
+    await handle.writeFile(content, "utf8");
+    await handle.close();
+    handle = undefined;
+    const again = await realpath(dir).catch(() => undefined);
+    if (again !== dir || !within(again, root)) throw refused(path, "outside", OUTSIDE_FOLDER);
+    await rename(temp, sidecar);
+  } catch (error) {
+    await handle?.close().catch(() => undefined);
+    await unlink(temp).catch(() => undefined);
+    if (error instanceof RpcError) throw error;
+    throw refused(path, "unreadable", "It cannot be written");
+  }
 };
 
 /**

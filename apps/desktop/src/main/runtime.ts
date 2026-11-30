@@ -346,6 +346,7 @@ export class Runtime {
         daemonUpdate: (state) => this.emit(drainingEvent(locationId, state)),
         pluginsChanged: (agentId) => this.emit({ type: "plugins", locationId, agentId }),
         planUsage: (agent, usage) => this.emit({ type: "plan-usage", locationId, agent, usage }),
+        docChanged: (changed) => this.emit({ type: "doc-changed", locationId, ...changed }),
         terminalsChanged: (sessionId, terminals) =>
           this.emit({ type: "terminals", locationId, sessionId, terminals }),
         terminalOutput: (output) => this.emit({ type: "terminal-output", locationId, ...output }),
@@ -595,6 +596,7 @@ const capabilitiesOf = (client: CycleClient): NonNullable<LocationStatus["capabi
   agentPrewarm: client.capabilities.agentPrewarm === true,
   sessionMentions: client.capabilities.sessionMentions === true,
   fs: client.capabilities.fs === true,
+  docs: client.capabilities.docs === true,
   diff: client.capabilities.diff === true,
   terminal: client.capabilities.terminal === true,
   environments: client.capabilities.environments === true,

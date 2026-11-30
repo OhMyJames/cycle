@@ -21,11 +21,14 @@ export function PanelAction({
   pressed,
   onClick,
   children,
+  opens,
 }: {
   label: string;
   pressed?: boolean;
   onClick: () => void;
   children: ReactElement;
+  /** What a way back to this button finds it by (`[data-opens="doc"]`): the page it opens. */
+  opens?: string;
 }) {
   return (
     <Tip label={label} side="bottom">
@@ -34,6 +37,7 @@ export function PanelAction({
         data-kind="panel-action"
         aria-pressed={pressed}
         onClick={onClick}
+        data-opens={opens}
       >
         {children}
       </Button>

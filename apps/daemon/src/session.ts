@@ -1,5 +1,5 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
-import { META, type QueueEntry, type QueueReason } from "@cycle/protocol";
+import { type DocJob, META, type QueueEntry, type QueueReason } from "@cycle/protocol";
 import type { AgentLink } from "./agent-link.ts";
 import type { SessionEntry } from "./index-file.ts";
 import type { SessionLog } from "./log/types.ts";
@@ -54,6 +54,20 @@ export class Session {
   /** The turn in progress has a turn end on record (the agent's, or the daemon's for a failure): a second is not written. */
   turnEnded = true;
   readonly pending = new Map<string, Pending>();
+  /**
+   * The comment on a document that the turn in progress is the agent's answer to (docs/protocol.md §8 "文档批注"), and
+   * what the agent has said in it, by message. Set when the prompt is given to the agent, taken when the turn ends.
+   * In memory only: a daemon that restarts mid-turn leaves the comment without an answer.
+   */
+  turnDoc:
+    | {
+        job: DocJob;
+        said: Map<string, string>;
+        lastId: string | undefined;
+        /** The document's version when the turn started: an edit that left it as it was changed nothing. */
+        before: Promise<string | undefined>;
+      }
+    | undefined;
   /**
    * Whether the last prompt that said so wants a suggestion of what to say next (`cycle/promptSuggestions`,
    * docs/protocol.md §8). Given to the agent with every prompt; only in memory. Unknown until a prompt says.

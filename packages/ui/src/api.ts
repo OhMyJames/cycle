@@ -6,6 +6,42 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 import type { Conversation } from "./model/index.ts";
 
+/** What a person asks of a stretch of a document: to be told something, or to have it changed (mirrors `@cycle/protocol`). */
+export type DocIntent = "ask" | "edit";
+/** Where a comment points in the document's source: lines from 1, columns from 0, the end column not included. `quote` is the text as it was drawn. */
+export type DocAnchor = {
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+  quote: string;
+};
+export type DocComment = {
+  id: string;
+  author: string;
+  authorKind: "human" | "agent";
+  intent?: DocIntent | undefined;
+  text: string;
+  timestamp: string;
+};
+export type DocThread = {
+  id: string;
+  resolved: boolean;
+  /** `lost`: the text it was about is not found any more; the thread is kept. */
+  anchor: DocAnchor & { lost: boolean };
+  comments: DocComment[];
+};
+/** A document and the threads of comments on it; `version` is what a comment is made against (docs/protocol.md §8 "文档批注"). */
+export type DocRead = { path: string; text: string; version: string; threads: DocThread[] };
+/** How the agent's turn on a comment ended. */
+export type DocOutcome = "answered" | "edited" | "failed" | "cancelled";
+export type DocChanged = {
+  sessionId: string;
+  path: string;
+  version: string;
+  comment?: { commentId: string; outcome: DocOutcome } | undefined;
+};
+
 /**
  * How a remote location is reached. SSH is one way, not what "remote" means: another transport (a WebSocket) is
  * another `type`, and nothing but the one place that opens the channel reads it.
@@ -61,6 +97,8 @@ export type LocationStatus = {
     sessionMentions?: boolean;
     /** The session's folder can be listed and its files read, for the Files tab (docs/protocol.md §8). */
     fs?: boolean;
+    /** Comments on a document of the session's folder can be made and read (docs/protocol.md §8 "文档批注"). */
+    docs?: boolean;
     /** The session's folder can be compared with HEAD, for the Diff tab's workspace view (docs/protocol.md §8). */
     diff?: boolean;
     /** Shells can be opened beside a session, for the Terminal tabs (docs/protocol.md §8 "终端"). */
@@ -949,6 +987,8 @@ export type AppEvent =
     }
   /** An agent on that location told how much of its account's plan limits is used. */
   | { type: "plan-usage"; locationId: string; agent: string; usage: PlanUsage }
+  /** A document's comments changed because an agent's turn on one ended (docs/protocol.md §8 "文档批注"). */
+  | ({ type: "doc-changed"; locationId: string } & DocChanged)
   /** The location's connectors changed, here or elsewhere: read them again. */
   | { type: "connectors"; locationId: string }
   /** The location's model providers changed, here or elsewhere: read them, and its agents, again. */
@@ -1133,6 +1173,20 @@ export type AppApi = {
     offset?: number,
     scope?: FileReadScope,
   ): Promise<FileContent>;
+  /** A Markdown document of a session's folder with the threads of comments on it. Fails with the daemon's reason, or when it is too old. */
+  docRead(locationId: string, sessionId: string, path: string): Promise<DocRead>;
+  /** A comment on a stretch of a document, given to the session's agent. The answer comes as a `doc-changed` event. */
+  docComment(
+    locationId: string,
+    sessionId: string,
+    comment: {
+      path: string;
+      version: string;
+      anchor: DocAnchor;
+      intent: DocIntent;
+      text: string;
+    },
+  ): Promise<{ commentId: string }>;
   /** Which files of a session's folder differ from HEAD. Fails with the daemon's reason, or when it is too old. */
   workspaceStatus(locationId: string, sessionId: string): Promise<WorkspaceStatus>;
   /** One file's patch against HEAD. Fails with the daemon's reason, or when it is too old. */
@@ -2010,6 +2064,8 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   searchFiles: true,
   listFiles: true,
   readFile: true,
+  docRead: true,
+  docComment: true,
   workspaceStatus: true,
   workspaceFile: true,
   listTerminals: true,
