@@ -8,7 +8,6 @@ export {
   PortalError,
   type PortalFailureReason,
   portalReasonOf,
-  resolveTeamGatewayUrl,
   validateGatewayUrl,
 } from "./portal-client.ts";
 export {

@@ -6,32 +6,12 @@ import {
   NOTIFICATIONS,
   TEAM_REASONS,
   TEAM_STATES,
-  TeamCredentialsSchema,
   TeamStatusSchema,
-  teamClear,
   teamRefresh,
+  teamStatus,
 } from "../src/index.ts";
 
 describe("team models", () => {
-  const creds = { sub: "u", tokenId: 1, token: "t", label: "cycle@mac#abc123" };
-  test("accepts https and loopback http gateways, refuses the rest", () => {
-    for (const gatewayUrl of [
-      "https://llm-portal.ops.shrimpdot.ai",
-      "http://127.0.0.1:8080",
-      "http://localhost:3000",
-      "http://[::1]:3000",
-    ]) {
-      expect(TeamCredentialsSchema.safeParse({ ...creds, gatewayUrl }).success).toBe(true);
-    }
-    for (const gatewayUrl of [
-      "http://llm-portal.ops.shrimpdot.ai",
-      "https://user:pw@llm-portal.ops.shrimpdot.ai",
-      "ftp://127.0.0.1",
-      "nope",
-    ]) {
-      expect(TeamCredentialsSchema.safeParse({ ...creds, gatewayUrl }).success).toBe(false);
-    }
-  });
   test("a status has fixed states and reasons, and no token field", () => {
     expect(TEAM_STATES).toEqual(["disconnected", "connecting", "connected", "error"]);
     expect(TEAM_REASONS).toEqual([
@@ -61,10 +41,12 @@ describe("team models", () => {
     }
     expect(TeamStatusSchema.safeParse({ ...base, reason: "boom" }).success).toBe(false);
   });
-  test("names the notifications, accepts optional refresh force and revoke", () => {
+  test("names the methods and notifications, and accepts optional refresh force", () => {
+    expect(teamStatus.name).toBe("_cycle/team/status");
+    expect(teamRefresh.name).toBe("_cycle/team/refresh");
     expect(NOTIFICATIONS.teamChanged).toBe("_cycle/team_changed");
     expect(NOTIFICATIONS.gatewayAuthNeeded).toBe("_cycle/gateway_auth_needed");
-    expect(teamClear.params.parse({ revoke: true })).toEqual({ revoke: true });
+    expect(teamStatus.params.parse({})).toEqual({});
     expect(teamRefresh.params.parse({})).toEqual({});
     expect(teamRefresh.params.parse({ force: true })).toEqual({ force: true });
     expect(teamRefresh.params.parse({ force: false })).toEqual({ force: false });

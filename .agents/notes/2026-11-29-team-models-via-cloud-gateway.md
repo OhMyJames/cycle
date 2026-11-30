@@ -16,7 +16,6 @@ CYC-579 将桌面端登录切至 `cloud/gateway` 后，`account.accessToken()` �
    - `TeamReason` 扩展为 10 个固定词（新增 `account_disabled`、`rate_limited`、`budget_exceeded`、`not_configured`、`renewal_throttled`），严禁传原始报错正文；
    - `_cycle/team/refresh` 增加可选 `{ force?: boolean }`，穿透云端 60s 目录缓存（`?refresh=1`）；
    - 新增 daemon → 客户端通知 `_cycle/gateway_auth_needed({ reason: "unauthorized" | "account_disabled", source: "refresh" | "inference" })`，只带固定词，供桌面端主进程在 10 分钟防循环守卫（`RenewalGuard`）内自动重铸 `cyc_gw_`，或对 `account_disabled` 立即熔断并触发账号刷新。
-3. **本笔记记录已采纳的设计决策，不代表全部下游实现与验收已完成**（实现按 CYC-586 任务图分节点推进）。
 
 ## Alternatives considered
 
@@ -27,7 +26,7 @@ CYC-579 将桌面端登录切至 `cloud/gateway` 后，`account.accessToken()` �
 
 - **收益**：每个环境只持有一把 `cyc_gw_` 令牌，登录下发、登出/换号吊销、停用熔断与运行期 401 自愈全部收口到 `cloud/gateway` + `gateway.json` 一套链路；团队模型目录与 Codex 推理统一走 `cloud/gateway` 直连 Bifrost。
 - **成本与约束**：`gateway.json` 成为团队模型与后续团队 MCP Hub 的共用凭证，任何 `set` / `clear` 变更须即时联动 `TeamProvider`，且 `401` 自愈必须由主进程的 10 分钟 `RenewalGuard` 限制频率，避免被吊销令牌触发无限重铸。
-- **已知限制**：旧 daemon 不认识 `_cycle/gateway/*` 或 `_cycle/team/*` 时仍按 `-32601` 处理；`CYC-302` 的 `_cycle/team/set` 与 `_cycle/team/clear` 由桌面端停用，旧方法清理随 daemon/desktop 改造节点同步收尾。
+- **已知限制**：旧 daemon 不认识 `_cycle/gateway/*` 或 `_cycle/team/*` 时仍按 `-32601` 处理；`CYC-302` 的 `_cycle/team/set` 与 `_cycle/team/clear` 已随本次收口从协议、客户端与 daemon 中一并移除。
 
 ## Related
 

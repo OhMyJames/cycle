@@ -1,9 +1,5 @@
 import { fieldOf } from "./fields.ts";
 
-/** @deprecated Legacy llm-portal default; kept only until apps/desktop drops resolveTeamGatewayUrl in CYC-586. */
-const LEGACY_TEAM_GATEWAY = "https://llm-portal.ops.shrimpdot.ai";
-const LEGACY_TEAM_GATEWAY_ENV = "CYCLE_LLM_PORTAL";
-
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 /** The address is not one this app may send a token to. It never repeats the address (it may hold a password). */
@@ -36,15 +32,6 @@ export function validateGatewayUrl(given: string): string {
   return given.replace(/\/+$/, "");
 }
 
-/** @deprecated Legacy llm-portal helper; removed once apps/desktop completes CYC-586 migration. */
-export function resolveTeamGatewayUrl(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): string {
-  const given = env[LEGACY_TEAM_GATEWAY_ENV];
-  if (given === undefined || given === "") return LEGACY_TEAM_GATEWAY;
-  return validateGatewayUrl(given);
-}
-
 /** The model gateway answered with an error, or did not answer. */
 export class PortalError extends Error {
   /** The HTTP status; undefined when there was no answer (`network`). */
@@ -66,14 +53,6 @@ export class PortalError extends Error {
     this.traceId = options.traceId;
     this.network = options.network ?? false;
   }
-}
-
-/** @deprecated Legacy llm-portal token shape; removed once apps/desktop completes CYC-586 migration. */
-interface PortalToken {
-  id: number;
-  label: string;
-  createdAt: string | undefined;
-  revokedAt: string | undefined;
 }
 
 /** Standardized metadata returned by `cloud/gateway` under `data[].cycle` (CYC-585). */
@@ -203,52 +182,10 @@ export class PortalClient {
     this.#fetch = options.fetch ?? fetch;
   }
 
-  /** @deprecated Legacy llm-portal endpoint; removed once apps/desktop completes CYC-586 migration. */
-  async mint(ssoToken: string, label: string): Promise<{ id: number; token: string }> {
-    const body = await this.#json("POST", "/v1/tokens", ssoToken, { label });
-    const id = asNumber(fieldOf(body, "id"));
-    const token = fieldOf(body, "token");
-    if (id === undefined || typeof token !== "string" || token === "") {
-      throw new PortalError("the gateway's answer to a new token has no token", { status: 200 });
-    }
-    return { id, token };
-  }
-
-  /** @deprecated Legacy llm-portal endpoint; removed once apps/desktop completes CYC-586 migration. */
-  async tokens(token: string): Promise<PortalToken[]> {
-    const list = fieldOf(await this.#json("GET", "/v1/tokens", token), "tokens");
-    if (!Array.isArray(list)) {
-      throw new PortalError("the gateway's list of tokens is not a list", { status: 200 });
-    }
-    return list.flatMap((entry: unknown) => {
-      const id = asNumber(fieldOf(entry, "id"));
-      if (id === undefined) return [];
-      return [
-        {
-          id,
-          label: asText(fieldOf(entry, "label")) ?? "",
-          createdAt: asText(fieldOf(entry, "created_at")),
-          revokedAt: asText(fieldOf(entry, "revoked_at")),
-        },
-      ];
-    });
-  }
-
-  /** @deprecated Legacy llm-portal endpoint; removed once apps/daemon & apps/desktop complete CYC-586 migration. */
-  async revoke(token: string, id: number): Promise<boolean> {
-    try {
-      await this.#json("DELETE", `/v1/tokens/${id}`, token);
-      return true;
-    } catch (error) {
-      if (error instanceof PortalError && error.status === 404) return false;
-      throw error;
-    }
-  }
-
   /** The models this environment's credential may use (`force: true` bypasses the cloud catalog cache). */
   async models(token: string, options: { force?: boolean } = {}): Promise<GatewayModel[]> {
     const path = options.force === true ? "/v1/models?refresh=1" : "/v1/models";
-    const list = fieldOf(await this.#json("GET", path, token), "data");
+    const list = fieldOf(await this.#getJson(path, token), "data");
     if (!Array.isArray(list)) {
       throw new PortalError("the gateway's list of models is not a list", { status: 200 });
     }
@@ -275,17 +212,15 @@ export class PortalClient {
     });
   }
 
-  async #json(method: string, path: string, token: string, body?: object): Promise<unknown> {
+  async #getJson(path: string, token: string): Promise<unknown> {
     let response: Response;
     try {
       response = await this.#fetch(`${this.baseUrl}${path}`, {
-        method,
+        method: "GET",
         headers: {
           authorization: `Bearer ${token}`,
-          ...(body === undefined ? {} : { "content-type": "application/json" }),
           accept: "application/json",
         },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         redirect: "error",
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });

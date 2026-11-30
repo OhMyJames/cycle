@@ -107,10 +107,10 @@ ACP 方法和类型已对照 `@agentclientprotocol/sdk` 2.7.0 的 v2 稳定版 J
 | `_cycle/providers/save`      | 客户端 → daemon | daemon 处理:新增或修改一个服务商。key 只进不出                                                                |
 | `_cycle/providers/remove`    | 客户端 → daemon | daemon 处理:删除一个服务商                                                                                    |
 | `_cycle/team/status`         | 客户端 → daemon | daemon 处理:团队模型的连接状态和模型摘要,绝不含 token,见 §10 "团队模型"                                       |
-| `_cycle/team/set`            | 客户端 → daemon | daemon 处理:主进程单向下发本环境的个人 Virtual Key。token 只进不出                                            |
-| `_cycle/team/clear`          | 客户端 → daemon | daemon 处理:删除团队凭证和目录缓存,可选 `revoke: true`                                                        |
-| `_cycle/team/refresh`        | 客户端 → daemon | daemon 处理:用已存的 Key 重新读团队模型目录                                                                   |
+| `_cycle/team/refresh`        | 客户端 → daemon | daemon 处理:用 `gateway.json` 重新读团队模型目录,可选 `{force: true}` 穿透缓存,见 §10 "团队模型"              |
 | `_cycle/team_changed`        | daemon → 客户端 | 团队状态或目录变了,参数 `{}`,客户端重读 `_cycle/team/status`                                                  |
+| `_cycle/gateway/*`           | 客户端 → daemon | daemon 处理:云端网关环境凭证 `status` / `set` / `clear`,token 只进不出,见 §18                                 |
+| `_cycle/gateway_auth_needed` | daemon → 客户端 | daemon 调云端网关遇 401/停用,只带固定词 `{reason, source}`,见 §10 / §18                                       |
 | `_cycle/plan_usage/read`     | 客户端 → daemon | daemon 处理:各 agent 账号的套餐用量,见 §8 "套餐用量"                                                          |
 | `_cycle/connectors/*`        | 客户端 → daemon | daemon 处理:管理 connector 和授权,见 §14                                                                      |
 | `_cycle/plugins/*`           | 客户端 → daemon | daemon 处理:浏览、安装、启停各 agent 的 plugin,见 §15                                                         |
@@ -838,7 +838,7 @@ session 里 ACP 的 `configOptions` 用 ACP 自己的字段表达同样的东西
 
 - `_cycle/team/status`:参数 `{}`，答复当前环境基于 `gateway.json` 的 `TeamStatus`：`state`(`disconnected` / `connecting` / `connected` / `error`)、`sub`（取自 `gateway.json.userId`）、`tokenId`（统一为 `null`，保留字段兼容 UI 契约）、`label`（取自 `gateway.json.label`）、`reason`（固定词或 `null`，永不含报错正文：`unauthorized` / `account_disabled` / `unreachable` / `rate_limited` / `budget_exceeded` / `not_configured` / `gateway_error` / `empty_catalog` / `renewal_throttled` / `other`）、`syncedAt`，以及 `models`（每项 `id`、`ref`、`name`、`vendor`、`vendorName`、`contextWindow`、`efforts`）。
 - `_cycle/team/refresh`:参数 `{force?: boolean}`，用 `gateway.json` 的 `cyc_gw_` 重新拉取 `<baseUrl>/v1/models`（`force: true` 时附带 `?refresh=1` 穿透云端 60s 目录缓存）。答复最新 `TeamStatus`。
-- `_cycle/team/set` / `_cycle/team/clear`（旧 CYC-302 方法）：团队模型凭证已收编至 §18 `_cycle/gateway/*`，桌面端不再调用这两个旧方法。
+- `_cycle/team/set` / `_cycle/team/clear`（旧 CYC-302 方法）：已移除；团队模型凭证统一收编至 §18 `_cycle/gateway/*`。
 - **token 只进不出**:任何答复、通知和日志都不含 `token` 原文或原始异常堆栈。
 - 状态或目录变化时 daemon 向所有客户端发 `_cycle/team_changed`(参数 `{}`,不含密钥),模型列表变化或清除时另发 `_cycle/providers_changed`,客户端重读 `_cycle/agents`。团队模型的引用是 `team/<网关模型 id>`,由 daemon 现算追加到 codex 的 `configSchema`,`_meta["cycle/provider"] = {id: "team:<vendor>", name: <厂商名>}`(`OpenAI` / `Anthropic` / `DeepSeek` / `Z.AI`),不进缓存。
 - 当 daemon 持 `gateway.json` 访问 `cloud/gateway`（拉取模型目录或推理首包前）收到 `401` 或 `403 account_disabled` 时，向已连接客户端发出 `_cycle/gateway_auth_needed` 通知（参数 `{reason: "unauthorized" | "account_disabled", source: "refresh" | "inference"}`，详见 §18），由桌面端主进程按防循环策略决定自愈重铸或触发账号刷新。

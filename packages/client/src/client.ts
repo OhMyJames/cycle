@@ -103,7 +103,6 @@ import {
   storageClean,
   storageRead,
   TERMINAL_NOTIFICATIONS,
-  type TeamCredentials,
   type TeamStatus,
   type TerminalAttached,
   TerminalChangedSchema,
@@ -113,9 +112,7 @@ import {
   type TerminalReset,
   TerminalResetSchema,
   type Trust,
-  teamClear,
   teamRefresh,
-  teamSet,
   teamStatus,
   terminalAttach,
   terminalClose,
@@ -772,16 +769,6 @@ export class CycleClient {
   /** The state and models of the team catalog. The key is never in it. */
   async teamStatus(): Promise<TeamStatus> {
     return this.#call(teamStatus, {});
-  }
-
-  /** Hands the daemon this environment's key. It goes in and never comes out. */
-  async setTeamCredentials(credentials: TeamCredentials): Promise<TeamStatus> {
-    return this.#call(teamSet, credentials);
-  }
-
-  /** Deletes the daemon's saved key and catalog; `revoke` asks it to try to revoke the key first. */
-  async clearTeamCredentials(options: { revoke?: boolean } = {}): Promise<TeamStatus> {
-    return this.#call(teamClear, options.revoke === undefined ? {} : { revoke: options.revoke });
   }
 
   /** Reads the catalog again with the saved gateway credential; `force` bypasses the cloud gateway's catalog cache. */

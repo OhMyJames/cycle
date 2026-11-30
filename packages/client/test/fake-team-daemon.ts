@@ -3,26 +3,26 @@ import { agent as acpAgent, methods } from "@agentclientprotocol/sdk/experimenta
 import { listenUnix } from "@cycle/daemon";
 import {
   CYCLE_PROTOCOL_VERSION,
+  type GatewaySetParams,
+  gatewayClear,
+  gatewaySet,
   META,
   NOTIFICATIONS,
-  type TeamCredentials,
   type TeamStatus,
-  teamClear,
   teamRefresh,
-  teamSet,
   teamStatus,
 } from "@cycle/protocol";
 
-/** A daemon that only keeps team credentials: it records what reached it, and answers without the token. */
+/** A daemon that keeps a gateway credential and serves team status/refresh without leaking the token. */
 export const teamDaemon = async (dir: string) => {
-  let creds: TeamCredentials | null = null;
+  let creds: GatewaySetParams | null = null;
   const received: unknown[] = [];
   const refreshes: unknown[] = [];
   const clients: { notify: (method: string, params: unknown) => Promise<void> }[] = [];
   const status = (): TeamStatus => ({
     state: creds === null ? "disconnected" : "connected",
-    sub: creds?.sub ?? null,
-    tokenId: creds?.tokenId ?? null,
+    sub: creds?.userId ?? null,
+    tokenId: null,
     label: creds?.label ?? null,
     reason: null,
     syncedAt: creds === null ? null : "2026-11-29T00:00:00.000Z",
@@ -56,17 +56,17 @@ export const teamDaemon = async (dir: string) => {
   }));
   app.onRequest(methods.agent.session.list, async () => ({ sessions: [] }) as never);
   app.onRequest(teamStatus.name as `_${string}`, teamStatus.params, async () => status());
-  app.onRequest(teamSet.name as `_${string}`, teamSet.params, async (request) => {
+  app.onRequest(gatewaySet.name as `_${string}`, gatewaySet.params, async (request) => {
     received.push(request.params);
-    creds = request.params as TeamCredentials;
+    creds = request.params as GatewaySetParams;
     changed();
-    return status();
+    return {};
   });
-  app.onRequest(teamClear.name as `_${string}`, teamClear.params, async (request) => {
+  app.onRequest(gatewayClear.name as `_${string}`, gatewayClear.params, async (request) => {
     received.push(request.params);
     creds = null;
     changed();
-    return status();
+    return {};
   });
   app.onRequest(teamRefresh.name as `_${string}`, teamRefresh.params, async (request) => {
     refreshes.push(request.params);
