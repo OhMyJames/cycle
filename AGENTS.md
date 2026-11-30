@@ -28,6 +28,14 @@ v1 已可用(桌面应用加 Linux daemon),在迭代功能。协议先行:改行
 - v1 桌面端规划包括右侧面板、diff 视图、交互式终端、内置浏览器及 browser use、plugins 和 settings 页。后续设计沿用三份决定笔记：[右侧面板（CYCL-89）](.agents/notes/2026-11-19-right-panel-scope.md)、[终端（CYCL-96）](.agents/notes/2026-11-19-desktop-terminal-scope.md)、[browser use（CYCL-100）](.agents/notes/2026-11-19-browser-use-scope.md)。
 - 独立 Web 端仍在 v1 范围外。git worktree 由 daemon 管,见 [决定笔记](.agents/notes/2026-11-24-worktree-is-cycles.md)(CYC-273)。多个 agent(以及它们各自的模型 provider)已在范围内，见上面"agent 是可替换的接口"一条和 `docs/adapters/`。
 
+## 概念预算
+
+下一阶段以 cloud 为核心,见 [docs/intent-cloud-core.md](docs/intent-cloud-core.md)。主线是项目,用文档串起工作,对话长在文档和工单上。用户能看到的概念只有 6 个:**项目、意图、工单、文档(产物)、对话、团队**。机器和 agent 退到幕后:需要时能看到、能选,但不是主线。其他名字(gateway、vault、connector、role、executor 等)都是实现细节,留在内部,不出现在界面上,也不作为新的顶层协议概念。
+
+- **新概念要有交换**:加一个用户可见的概念,必须合并或删掉一个旧的,或者写清楚为什么现有的 6 个装不下。
+- **第二个真实用例出现才抽象**:不为"将来可能"写接口、端口或可替换层。
+- **取代就要删**:决定笔记或新功能取代了旧的,旧代码和旧概念在同一批工作里删掉,不只写笔记。
+
 ## 界面
 
 改 `packages/ui` 或 `apps/desktop` 渲染进程前,先读 [DESIGN.md](DESIGN.md)(五层设计系统,令牌、材质、组件、范式的单一事实源)和 `.claude/skills/cycle-design-taste`(怎么写、怎么审)。控件工程边界见 `packages/ui/AGENTS.md`。判断标准有两条:用户的注意力应该在 agent 在做什么上;复杂留给系统,不留给用户(细则在 DESIGN.md 的"定位与原则")。
