@@ -24,15 +24,20 @@ RUN mkdir -p /deps \
     && mkdir -p /deps/node_modules/@cycle \
     && ln -s /src/cloud/loop /deps/node_modules/@cycle/loop \
     && ln -s /src/packages/client /deps/node_modules/@cycle/client \
-    && ln -s /src/packages/protocol /deps/node_modules/@cycle/protocol
+    && ln -s /src/packages/protocol /deps/node_modules/@cycle/protocol \
+    && ln -s /deps/node_modules /src/node_modules
 
 COPY cloud/gateway/src ./cloud/gateway/src
 COPY cloud/loop/src ./cloud/loop/src
 COPY cloud/loop/roles ./cloud/loop/roles
 COPY packages/client/src ./packages/client/src
 COPY packages/protocol/src ./packages/protocol/src
+# cloud/loop/src/planning.ts reads the integration suite names from here.
+COPY scripts/integration-suites.ts ./scripts/integration-suites.ts
 
-RUN NODE_PATH=/deps/node_modules bun build /src/cloud/gateway/src/main.ts \
+# Bare imports resolve by walking up to /src/node_modules: with NODE_PATH, bun build did not resolve package subpath
+# exports or the linked workspace packages.
+RUN bun build /src/cloud/gateway/src/main.ts \
     --target=bun \
     --outfile=/out/dist/main.js
 
