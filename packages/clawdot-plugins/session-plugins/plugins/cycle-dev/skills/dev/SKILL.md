@@ -25,11 +25,17 @@ Once tests are green and before finishing your turn:
 2. **Re-run verification** after simplifying to confirm everything stays green.
 3. **Check worktree hygiene**: inspect `git status` and `git diff --stat` against the base branch. Remove any stray backup, editor, or debug artifacts (`*-e`, `*.orig`, `*.rej`, `*.bak`, `*.swp`, `*~`, `.DS_Store`, temporary debug logs) before committing.
 
-## 4. Cycle repository red flags
+## 4. Fixing QA or PR review findings
+
+- Address the root cause and align with the work item and Spec instead of layering partial compatibility flags or narrow allowlists.
+- Re-check every listed finding against the full affected code path (including older-client/server compatibility and callers) before finishing so the same finding does not bounce back on the next review.
+
+## 5. Cycle repository red flags
 
 Never hand off a change that hits any of these red flags:
 
 - **Protocol first**: protocol behavior changes without updating `docs/protocol.md`, broken L1/L2/L3 layer boundaries, or ACP imports from anywhere other than `@agentclientprotocol/sdk/experimental/v2`.
+- **Loop engine boundary**: putting flow logic into `cloud/loop/src/engine/` or growing it unnecessarily (keep flow logic in `cloud/loop/src/flows/`).
 - **Missing or leaky analytics**: user-visible feature changes without behavior-only analytics (`packages/analytics/src/events.ts`, `docs/analytics.md`, and tests), or free-text `z.string()` / prompt / path / error content in event payloads.
-- **Security red lines**: letting agents inherit ambient environment variables, pointing tests at real `~/.claude` / `~/.agents` / `~/.gemini` / real Cycle data directories, or leaking tokens/credentials into agent environments or logs.
+- **Security red lines**: letting agents inherit ambient environment variables, pointing tests at real `~/.claude` / `~/.agents` / `~/.gemini` / real Cycle data directories or hardcoded absolute host paths (always use temporary directories in tests), or leaking tokens/credentials into agent environments or logs.
 - **Bypassed checks**: using `--no-verify`, `@ts-ignore`, `@ts-expect-error`, or `biome-ignore` to silence failures instead of fixing the root cause.
