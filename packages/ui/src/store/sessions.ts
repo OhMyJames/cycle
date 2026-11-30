@@ -1,6 +1,9 @@
 // The sessions: each one's view as main's events build it, and what the person does in the one that is open.
 import type {
   AppEvent,
+  DocAnchor,
+  DocIntent,
+  DocRead,
   FileContent,
   FileListing,
   FileReadScope,
@@ -622,6 +625,17 @@ export class SessionsSlice {
     scope === "artifact"
       ? this.#kit.bridge.readFile(locationId, sessionId, path, offset, scope)
       : this.#kit.bridge.readFile(locationId, sessionId, path, offset);
+
+  /** A document of a session's folder with its comments. The caller says why it failed. */
+  docRead = (locationId: string, sessionId: string, path: string): Promise<DocRead> =>
+    this.#kit.bridge.docRead(locationId, sessionId, path);
+
+  /** A comment on a stretch of a document, given to the session's agent. The caller says why it failed. */
+  docComment = (
+    locationId: string,
+    sessionId: string,
+    comment: { path: string; version: string; anchor: DocAnchor; intent: DocIntent; text: string },
+  ): Promise<{ commentId: string }> => this.#kit.bridge.docComment(locationId, sessionId, comment);
 
   /** A session's folder against HEAD, for the Diff tab. The caller says why it failed. */
   workspaceStatus = (locationId: string, sessionId: string): Promise<WorkspaceStatus> =>

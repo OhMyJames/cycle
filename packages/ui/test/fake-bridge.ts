@@ -309,6 +309,13 @@ export const fakeBridge = (
       offset: 0,
       next: null,
     })),
+    docRead: record("docRead", async (_e: string, _s: string, path: string) => ({
+      path,
+      text: "",
+      version: "0".repeat(64),
+      threads: [],
+    })),
+    docComment: record("docComment", async () => ({ commentId: "c1" })),
     workspaceStatus: record("workspaceStatus", async () => ({ state: "not_git" as const })),
     workspaceFile: record("workspaceFile", async (_e: string, _s: string, path: string) => ({
       path,

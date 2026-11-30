@@ -11,6 +11,9 @@ import type {
   ConnectorDraft,
   ConnectorInfo,
   ConnectorProblem,
+  DocAnchor,
+  DocIntent,
+  DocRead,
   Environment,
   EnvironmentRefusal,
   FileContent,
@@ -353,6 +356,18 @@ export class LocationActions {
     return this.#runtime
       .connection(locationId)
       .client.readFile(sessionId, path, offset, scope === "artifact" ? "artifact" : undefined);
+  }
+
+  async docRead(locationId: string, sessionId: string, path: string): Promise<DocRead> {
+    return this.#runtime.connection(locationId).client.docRead(sessionId, path);
+  }
+
+  async docComment(
+    locationId: string,
+    sessionId: string,
+    comment: { path: string; version: string; anchor: DocAnchor; intent: DocIntent; text: string },
+  ): Promise<{ commentId: string }> {
+    return this.#runtime.connection(locationId).client.docComment({ sessionId, ...comment });
   }
 
   async listTerminals(locationId: string, sessionId: string): Promise<TerminalInfo[]> {

@@ -27,7 +27,7 @@ import { LoopSlice } from "./loop.ts";
 import { PluginsSlice } from "./plugins.ts";
 import { ProvidersSlice } from "./providers.ts";
 import { SessionsSlice, type SessionTarget } from "./sessions.ts";
-import { BLANK_KEY, viewKey } from "./state.ts";
+import { BLANK_KEY, docKey, viewKey } from "./state.ts";
 import { TeamSlice } from "./team.ts";
 import { TerminalsSlice } from "./terminals.ts";
 import { VaultSlice } from "./vault.ts";
@@ -206,6 +206,18 @@ export class AppStore extends StoreBase {
       case "plan-usage":
         this.#locations.planUsageTold(event);
         return;
+      case "doc-changed":
+        this.set((s) => ({
+          docChanges: {
+            ...s.docChanges,
+            [docKey(event.locationId, event.sessionId, event.path)]: {
+              version: event.version,
+              at: Date.now(),
+              ...(event.comment !== undefined ? { comment: event.comment } : {}),
+            },
+          },
+        }));
+        return;
       case "daemon-update":
         this.set((s) => {
           const { [event.locationId]: _gone, ...rest } = s.daemonDraining;
@@ -373,6 +385,8 @@ export class AppStore extends StoreBase {
   searchFiles = this.#sessions.searchFiles;
   listFiles = this.#sessions.listFiles;
   readFile = this.#sessions.readFile;
+  docRead = this.#sessions.docRead;
+  docComment = this.#sessions.docComment;
   workspaceStatus = this.#sessions.workspaceStatus;
   workspaceFile = this.#sessions.workspaceFile;
   dequeue = this.#sessions.dequeue;

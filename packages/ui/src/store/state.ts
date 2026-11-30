@@ -6,6 +6,7 @@ import type {
   BrowserState,
   ConnectorInfo,
   DaemonDraining,
+  DocOutcome,
   EnvironmentsState,
   GitBranches,
   InterfaceState,
@@ -30,6 +31,10 @@ import { initialLoop, type LoopState } from "./loop.ts";
 
 export const viewKey = (locationId: string, sessionId: string): string =>
   `${locationId}:${sessionId}`;
+
+/** Where a document's last change is kept in the state (`docChanges`): `path` is relative to the session's folder. */
+export const docKey = (locationId: string, sessionId: string, path: string): string =>
+  `${locationId}:${sessionId}:${path}`;
 
 /** Where an agent's plugins on a location are kept in the state. */
 export const pluginsKey = (locationId: string, agentId: string): string =>
@@ -145,6 +150,14 @@ export type AppState = {
    * the page has asked for.
    */
   plugins: Record<string, { sources?: PluginSourceInfo[]; list?: PluginInfo[]; error?: string }>;
+  /**
+   * The last thing a turn did to each document that has comments (by `docKey`): a view of it reads the document again
+   * when this changes (docs/protocol.md §8 "文档批注").
+   */
+  docChanges: Record<
+    string,
+    { version: string; at: number; comment?: { commentId: string; outcome: DocOutcome } }
+  >;
   /** Each location's plan usage, by agent: the latest its daemon heard (docs/protocol.md §8 "套餐用量"). */
   planUsage: Record<string, Record<string, PlanUsage>>;
   /** Each location whose daemon is draining for its own update (CYC-547); absent while it is not. */
@@ -200,6 +213,7 @@ export const initialState = (): AppState => ({
   vault: {},
   plugins: {},
   planUsage: {},
+  docChanges: {},
   daemonDraining: {},
   environments: undefined,
   selectedLocation: undefined,
