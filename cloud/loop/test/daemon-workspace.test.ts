@@ -1,0 +1,714 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Daemon, listenUnix } from "@cycle/daemon";
+import { fakeAgent } from "../../../apps/daemon/test/fake-agent.ts";
+import { type ApiTracker, LoopApiHandler, type ProjectApi } from "../src/api.ts";
+import { openLoopStore, type SqliteStore } from "../src/db/store.ts";
+import { Operator } from "../src/operator/index.ts";
+import { Pipeline } from "../src/pipeline.ts";
+import { daemonWorkspace } from "../src/ports/daemon-workspace.ts";
+import { initDeliveryRepo } from "../src/ports/git.ts";
+import { DaemonSessions } from "../src/ports/sessions.ts";
+import type { Workspace } from "../src/ports/workspace.ts";
+import { runCommand } from "../src/runner.ts";
+import { RunRecordSchema } from "../src/store.ts";
+import {
+  config,
+  done,
+  FakeSessions,
+  FakeTracker,
+  issue,
+  PASS,
+  readyDescription,
+} from "./helpers.ts";
+
+let baseDir: string;
+const cleanups: (() => void | Promise<void>)[] = [];
+
+beforeEach(async () => {
+  baseDir = await mkdtemp(join(tmpdir(), "loop-daemon-ws-"));
+});
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()?.();
+  }
+  await rm(baseDir, { recursive: true, force: true });
+});
+
+const gitEnv = (): Record<string, string> => ({
+  PATH: process.env.PATH ?? "/usr/bin:/bin",
+  GIT_CONFIG_NOSYSTEM: "1",
+});
+
+const runGit = async (cwd: string, args: string[]) => {
+  const res = await runCommand(["git", ...args], {
+    cwd,
+    env: gitEnv(),
+    timeoutMs: 15_000,
+  });
+  expect(res.code).toBe(0);
+  return res.output.trim();
+};
+
+const setupRealDaemonEnv = async () => {
+  const upstream = join(baseDir, "upstream.git");
+  const seed = join(baseDir, "seed");
+  const daemonRepo = join(baseDir, "daemon-repo");
+  const daemonData = join(baseDir, "daemon-data");
+  const stateDir = join(baseDir, "loop-state");
+  await mkdir(seed, { recursive: true });
+  await mkdir(daemonData, { recursive: true });
+  await mkdir(stateDir, { recursive: true });
+
+  // Upstream bare repo (simulates remote GitHub/GitLab).
+  await runGit(baseDir, ["init", "--bare", "-b", "main", upstream]);
+
+  // Seed initial commit and push to upstream.
+  await runGit(seed, ["init", "-b", "main"]);
+  await runGit(seed, ["config", "user.name", "Seed"]);
+  await runGit(seed, ["config", "user.email", "seed@example.com"]);
+  await runGit(seed, ["remote", "add", "origin", upstream]);
+  await mkdir(join(seed, "src"), { recursive: true });
+  await mkdir(join(seed, ".claude", "skills", "cycle-workflow"), { recursive: true });
+  await writeFile(join(seed, "src", "app.ts"), "export const x = 1;\n");
+  await writeFile(
+    join(seed, ".claude", "skills", "cycle-workflow", "SKILL.md"),
+    "## 标题\n规则1\n\n## 正文\n规则2\n\n## 拆分一张工单\n规则3\n",
+  );
+  await writeFile(join(seed, ".gitignore"), "node_modules/\n");
+  await runGit(seed, ["add", "-A"]);
+  await runGit(seed, ["commit", "-m", "initial"]);
+  await runGit(seed, ["push", "-u", "origin", "main"]);
+
+  // Daemon's local repo clone (notice: its origin URL is broken on purpose to prove daemon never talks to upstream!).
+  await runGit(baseDir, ["clone", upstream, daemonRepo]);
+  await runGit(daemonRepo, ["remote", "set-url", "origin", "file:///nonexistent-remote.git"]);
+
+  // Start a real Cycle daemon.
+  const fake = fakeAgent();
+  const daemon = await Daemon.start({
+    dataDir: daemonData,
+    agents: [fake.definition],
+  });
+  const socket = join(baseDir, "daemon.sock");
+  const server = await listenUnix({
+    path: socket,
+    onConnection: ({ stream }) => void daemon.accept(stream),
+  });
+  const sessions = new DaemonSessions(socket, () => {});
+  await sessions.start();
+  cleanups.push(async () => {
+    await sessions.close();
+    server.close();
+    await daemon.close();
+  });
+
+  // Control plane delivery.git points to upstream (never reads daemonRepo/.git/config).
+  const deliveryRepo = await initDeliveryRepo(stateDir, upstream, runCommand, process.env);
+
+  const floorHitsSeen: string[][] = [];
+  const tampersSeen: string[] = [];
+  const workspace = daemonWorkspace({
+    client: sessions.worktreeClient,
+    exec: runCommand,
+    env: process.env,
+    repoRoot: daemonRepo,
+    baseBranch: "main",
+    baseRef: "origin/main",
+    stateDir,
+    delivery: {
+      repo: deliveryRepo,
+      onTamper: (reason) => tampersSeen.push(reason),
+    },
+    onFloorHit: (hits) => floorHitsSeen.push(hits),
+  });
+
+  return {
+    upstream,
+    seed,
+    daemonRepo,
+    daemonData,
+    stateDir,
+    sessions,
+    deliveryRepo,
+    workspace,
+    floorHitsSeen,
+    tampersSeen,
+  };
+};
+
+test("DaemonWorkspace end-to-end: bundle sync, verify, conflict merge, push, and cleanup", async () => {
+  const {
+    upstream,
+    seed,
+    daemonRepo,
+    daemonData,
+    sessions,
+    deliveryRepo,
+    workspace,
+    floorHitsSeen,
+    tampersSeen,
+  } = await setupRealDaemonEnv();
+  const atRoot = { cwd: daemonRepo, timeoutMs: 30_000 };
+
+  // 1. Add a new commit to upstream after daemon cloned; fetchMain must sync it via incremental bundle.
+  await writeFile(join(seed, "src", "app.ts"), "export const x = 2;\n");
+  await runGit(seed, ["add", "src/app.ts"]);
+  await runGit(seed, ["commit", "-m", "upstream main v2"]);
+  await runGit(seed, ["push", "origin", "main"]);
+  const mainV2 = await runGit(seed, ["rev-parse", "HEAD"]);
+
+  const fetched1 = await workspace.fetchMain(atRoot);
+  expect(fetched1.code).toBe(0);
+  expect(await runGit(daemonRepo, ["rev-parse", "refs/remotes/origin/main"])).toBe(mainV2);
+
+  // Calling fetchMain again when up-to-date succeeds with zero-byte transfer.
+  const fetched2 = await workspace.fetchMain(atRoot);
+  expect(fetched2.code).toBe(0);
+
+  // 2. Push a human PR branch on upstream; fetchPrBranch syncs it to daemon's refs/loop-pr/pr-7.
+  await runGit(seed, ["checkout", "-b", "feat/human-pr"]);
+  await writeFile(join(seed, "src", "pr.ts"), "export const pr = true;\n");
+  await runGit(seed, ["add", "src/pr.ts"]);
+  await runGit(seed, ["commit", "-m", "human pr commit"]);
+  await runGit(seed, ["push", "origin", "feat/human-pr"]);
+  const prSha = await runGit(seed, ["rev-parse", "HEAD"]);
+  await runGit(seed, ["checkout", "main"]);
+
+  const fetchedPr = await workspace.fetchPrBranch(atRoot, "feat/human-pr", "pr-7", prSha);
+  expect(fetchedPr.code).toBe(0);
+  expect(await runGit(daemonRepo, ["rev-parse", "refs/loop-pr/pr-7"])).toBe(prSha);
+
+  // 3. Create a dev session worktree via DaemonSessions.create (returns path+branch directly from daemon).
+  const created = await sessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "[CYC-594] Dev",
+    cwd: daemonRepo,
+    worktree: { base: "origin/main", name: "auto/cyc-594" },
+  });
+  expect(created.cwd).toContain(".agents/worktree/auto/cyc-594");
+  expect(created.branch).toBe("worktree-auto/cyc-594");
+  const atWt = { cwd: created.cwd, timeoutMs: 30_000 };
+
+  // 4. Verify command runs on daemon in isolated HOME without leaking ambient secrets.
+  process.env.LOOP_TEST_SECRET_TOKEN = "ghp_shouldNeverLeakToVerify1234567890";
+  try {
+    const verifyRes = await workspace.verify?.(atWt, "CYC-594", [
+      "bun",
+      "-e",
+      "console.log(process.env.HOME); console.log(process.env.LOOP_TEST_SECRET_TOKEN ?? 'CLEAN')",
+    ]);
+    expect(verifyRes?.code).toBe(0);
+    expect(verifyRes?.timedOut).toBe(false);
+    expect(verifyRes?.output).toContain(join(daemonData, "executor-home", "CYC-594"));
+    expect(verifyRes?.output).toContain("CLEAN");
+    expect(verifyRes?.output).not.toContain("shouldNeverLeakToVerify");
+  } finally {
+    delete process.env.LOOP_TEST_SECRET_TOKEN;
+  }
+
+  // 5. Make changes in worktree (including a floor path to verify delivery.git floor detection), checkpoint & inspect.
+  await mkdir(join(created.cwd, "cloud", "loop", "src", "guard"), { recursive: true });
+  await writeFile(join(created.cwd, "src", "app.ts"), "export const x = 20;\n");
+  await writeFile(
+    join(created.cwd, "cloud", "loop", "src", "guard", "note.ts"),
+    "export const g = 1;\n",
+  );
+  await workspace.checkpoint(atWt, "feat: branch edit");
+
+  const head = await workspace.head(atWt);
+  expect(head.ok).toBe(true);
+  expect(await workspace.changedFiles(atWt, "origin/main")).toEqual([
+    "cloud/loop/src/guard/note.ts",
+    "src/app.ts",
+  ]);
+  expect(await workspace.commitSubjects(atWt, "origin/main")).toContain("feat: branch edit");
+  expect(await workspace.log(atWt, "origin/main")).toContain("feat: branch edit");
+  expect(await workspace.diff(atWt, "origin/main")).toContain("export const x = 20;");
+  expect(await workspace.freeKb(atWt)).toBeGreaterThan(0);
+
+  // 6. Create a conflicting upstream commit on main, fetchMain, mergeMain, resolve conflict, commitMerge.
+  await writeFile(join(seed, "src", "app.ts"), "export const x = 3;\n");
+  await runGit(seed, ["add", "src/app.ts"]);
+  await runGit(seed, ["commit", "-m", "upstream conflict commit"]);
+  await runGit(seed, ["push", "origin", "main"]);
+
+  const probe = await workspace.conflictProbe(atWt, "origin/main");
+  expect(probe).toContain("src/app.ts");
+
+  const preMerge = await workspace.head(atWt);
+  expect(preMerge.ok).toBe(true);
+  const preMergeSha = preMerge.ok ? preMerge.sha : "";
+  const merged = await workspace.mergeMain(atWt, "origin/main");
+  expect(merged.ok).toBe(false);
+  expect(await workspace.mergeInProgress(atWt)).toBe(true);
+  expect(await workspace.unmergedFiles(atWt)).toEqual(["src/app.ts"]);
+  expect(await workspace.theirCommits(atWt, preMergeSha, "origin/main", ["src/app.ts"])).toContain(
+    "upstream conflict commit",
+  );
+  expect(await workspace.conflictMarkers(atWt, ["src/app.ts"])).toEqual({
+    kind: "found",
+    files: ["src/app.ts"],
+  });
+
+  // Resolve conflict, stage, verify clean markers, and commit merge.
+  await writeFile(join(created.cwd, "src", "app.ts"), "export const x = 23;\n");
+  expect(await workspace.conflictMarkers(atWt, ["src/app.ts"])).toEqual({ kind: "clean" });
+  await workspace.stage(atWt, ["src/app.ts"]);
+  expect((await workspace.commitMerge(atWt)).ok).toBe(true);
+  expect(await workspace.mergeInProgress(atWt)).toBe(false);
+  expect(await workspace.isAncestor(atWt, "origin/main")).toBe(true);
+
+  // 7. Push exports bundle from daemon -> delivery.git -> upstream!
+  expect((await workspace.configClean(atWt)).ok).toBe(true);
+  const pushed = await workspace.push(atWt, "auto/cyc-594");
+  expect(pushed.code).toBe(0);
+  const wtHead = await workspace.head(atWt);
+  expect(wtHead.ok).toBe(true);
+  const remoteSha = await runGit(upstream, ["rev-parse", "refs/heads/auto/cyc-594"]);
+  expect(remoteSha).toBe(wtHead.ok ? wtHead.sha : "");
+  // Floor hit detected authoritatively inside delivery.git.
+  expect(floorHitsSeen).toEqual([["cloud/loop/src/guard/note.ts"]]);
+  expect(tampersSeen).toEqual([]);
+
+  // 8. Context staging, reading worktree text, checking relative paths, and cleanup.
+  const stagedDir = await workspace.stageContext?.("scope-1", { "CYC-1.md": "# Title\n" });
+  expect(stagedDir).toBeDefined();
+  expect(await readFile(join(stagedDir as string, "CYC-1.md"), "utf8")).toBe("# Title\n");
+  expect(
+    await workspace.readText?.(created.cwd, ".claude/skills/cycle-workflow/SKILL.md"),
+  ).toContain("## 标题");
+  expect(
+    await workspace.checkPaths?.(created.cwd, ["src/app.ts", "src/missing.ts", "../escape"]),
+  ).toEqual({
+    "src/app.ts": true,
+    "src/missing.ts": false,
+    "../escape": false,
+  });
+
+  // 9. Remove worktree, local branch, daemon executor-home and context scope.
+  const removed = await workspace.remove(atRoot, created.cwd, ["worktree-auto/cyc-594"], {
+    runKey: "CYC-594",
+    contextScope: "scope-1",
+  });
+  expect(removed).toBe("removed");
+  expect(existsSync(created.cwd)).toBe(false);
+  expect(existsSync(join(daemonData, "executor-home", "CYC-594"))).toBe(false);
+  expect(existsSync(stagedDir as string)).toBe(false);
+
+  // 10. Tampering delivery.git/config blocks push and notifies onTamper.
+  await appendFile(deliveryRepo.configPath, "\n[core]\n\tsshCommand = evil\n");
+  expect((await workspace.configClean(atRoot)).ok).toBe(false);
+  expect(tampersSeen.length).toBeGreaterThan(0);
+}, 30_000);
+
+test("DaemonWorkspace.push refuses when daemon repo .git/config is tampered", async () => {
+  const { daemonRepo, sessions, workspace, tampersSeen } = await setupRealDaemonEnv();
+  const atRoot = { cwd: daemonRepo, timeoutMs: 30_000 };
+  expect((await workspace.fetchMain(atRoot)).code).toBe(0);
+  const created = await sessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "[CYC-595] Dev",
+    cwd: daemonRepo,
+    worktree: { base: "origin/main", name: "auto/cyc-595" },
+  });
+  await writeFile(join(created.cwd, "src", "app.ts"), "export const x = 99;\n");
+  await workspace.checkpoint({ cwd: created.cwd, timeoutMs: 30_000 }, "edit");
+  await appendFile(join(daemonRepo, ".git", "config"), "\n[core]\n\tsshCommand = evil\n");
+
+  const pushed = await workspace.push({ cwd: created.cwd, timeoutMs: 30_000 }, "auto/cyc-595");
+  expect(pushed.code).not.toBe(0);
+  expect(tampersSeen.length).toBeGreaterThan(0);
+}, 20_000);
+
+test("Operator in daemon mode stages export via context RPC without writing local stateDir/operator-export", async () => {
+  const stateDir = join(baseDir, "op-state");
+  const clock = new Date("2026-11-30T03:00:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false) as SqliteStore;
+  const sessions = new FakeSessions({
+    dev: [],
+    qa: [],
+    operator: [done("<diagnosis>all good</diagnosis>")],
+  });
+  const staged: { scope: string; files: Record<string, string> }[] = [];
+  const cleaned: string[] = [];
+  const fakeDaemonContext: Pick<Workspace, "stageContext" | "cleanContext"> = {
+    stageContext: async (scope, files) => {
+      staged.push({ scope, files });
+      return `/daemon-data/executor-context/${scope}`;
+    },
+    cleanContext: async (scope) => {
+      cleaned.push(scope);
+    },
+  };
+  const cfg = config({
+    repoRoot: "/nonexistent/daemon-only/repo",
+    stateDir,
+    workspaceMode: "daemon",
+  });
+  const tracker: ApiTracker = {
+    getProject: async () => ({
+      data: { columns: [{ id: 23, name: "Doing", stateType: "started", position: 0 }] },
+    }),
+    listRows: async () => [],
+    get: async () => {
+      throw new Error("unused");
+    },
+    listComments: async () => [],
+    moveToColumn: async () => {},
+    setLabelIds: async () => {},
+    comment: async () => {},
+  };
+  const project: ProjectApi = {
+    projectKey: "CYC",
+    tracker,
+    store,
+    labels: { auto: "auto", pending: "p", skip: "s" },
+    workers: 1,
+  };
+  await store.save(
+    RunRecordSchema.parse({
+      key: "CYC-1",
+      kind: "dev",
+      issueId: 1,
+      issueNumber: 1,
+      title: "Run CYC-1",
+      phase: "dev",
+      round: 1,
+      worktree: "/nonexistent/daemon-only/repo/.agents/worktree/auto/cyc-1",
+      localBranch: null,
+      remoteBranch: "auto/cyc-1",
+      devSessionId: null,
+      qaSessionId: null,
+      replacedSessions: [],
+      blockedReason: null,
+      resumeFrom: null,
+      findings: null,
+      startedAt: "2026-11-30T01:00:00.000Z",
+      updatedAt: "2026-11-30T01:00:00.000Z",
+      dev: {},
+    }),
+  );
+  store.notice("CYC-1", "stuck", "连续超时两次", "stuck:CYC-1:dev:1");
+
+  const operator = new Operator({
+    config: cfg,
+    project,
+    handler: new LoopApiHandler({
+      version: "t",
+      startedAt: clock,
+      now: () => clock,
+      log: () => {},
+      projects: [project],
+    }),
+    sessions,
+    workspace: fakeDaemonContext,
+    now: () => clock,
+    log: () => {},
+  });
+
+  expect(await operator.tick()).toBe(true);
+  expect(staged).toHaveLength(1);
+  const stagedScope = staged[0]?.scope ?? "";
+  expect(stagedScope).toBe("operator-CYC");
+  expect(Object.keys(staged[0]?.files ?? {}).sort()).toEqual([
+    "board.json",
+    "events/CYC-1.json",
+    "notices.json",
+    "runs.json",
+  ]);
+  expect(cleaned).toEqual([stagedScope]);
+  // Local stateDir/operator-export must NOT be created in daemon mode.
+  expect(existsSync(join(stateDir, "operator-export"))).toBe(false);
+  // Session turn got the daemon-staged read root.
+  expect(sessions.prompts[0]?.readRoots?.[0]).toBe(`/daemon-data/executor-context/${stagedScope}`);
+});
+
+test("PlanFlow in daemon mode uses detached session worktree and context RPC without touching local repoRoot", async () => {
+  const stateDir = join(baseDir, "plan-state");
+  const clock = new Date("2026-11-30T04:00:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false);
+  const tracker = new FakeTracker([
+    issue({
+      id: 101,
+      number: 101,
+      key: "CYC-101",
+      title: "Rough idea",
+      description: "Make something better",
+      columnId: 21,
+      labelIds: [],
+      typeId: 20,
+    }),
+  ]);
+  const staged: { scope: string; files: Record<string, string> }[] = [];
+  const cleaned: string[] = [];
+  const removedCalls: { worktree: string; force?: boolean; contextScope?: string }[] = [];
+  const checkPathsCalls: string[][] = [];
+  const localExecCalled: string[][] = [];
+
+  const daemonWtPath = "/nonexistent/daemon-repo/.agents/worktree/plan-2026-11-30T04-00-00-000Z";
+  const sessions = new FakeSessions(
+    {
+      dev: [],
+      qa: [],
+      triage: [
+        done(
+          '<triage>\n{"key":"CYC-101","category":"能做","priority":"medium","reason":"ready"}\n</triage>\n<order>CYC-101</order>',
+        ),
+      ],
+      shape: [
+        done(
+          `<title>Clear shaped title</title>\n<description>Opening sentence explaining what and why.\n\n${readyDescription.replace("cloud/loop/test/a.test.ts", "./cloud/loop/test/a.test.ts")}</description>\n<notes>Shaped clearly.</notes>`,
+        ),
+      ],
+      shape_qa: [done(PASS)],
+    },
+    daemonWtPath,
+  );
+
+  const ws: Workspace = {
+    fetchMain: async () => ({ code: 0, output: "", timedOut: false }),
+    push: async () => ({ code: 0, output: "", timedOut: false }),
+    fetchPrBranch: async () => ({ code: 0, output: "", timedOut: false }),
+    head: async () => ({ ok: true, sha: "a".repeat(40) }),
+    diff: async () => "",
+    changedFiles: async () => [],
+    log: async () => "",
+    commitSubjects: async () => "",
+    snapshot: async () => "clean",
+    status: async () => ({ ok: true, porcelain: "" }),
+    checkpoint: async () => {},
+    mergeInProgress: async () => false,
+    mergeMain: async () => ({ ok: true }),
+    abortMerge: async () => ({ ok: true }),
+    resetHard: async () => ({ ok: true }),
+    isAncestor: async () => true,
+    unmergedFiles: async () => [],
+    theirCommits: async () => [],
+    conflictMarkers: async () => ({ kind: "clean" }),
+    stage: async () => {},
+    commitMerge: async () => ({ ok: true }),
+    conflictProbe: async () => [],
+    install: async () => ({ ok: true }),
+    nodeModulesDirs: async () => ({ ok: true, dirs: [] }),
+    releaseNodeModules: async () => ({ ok: true }),
+    freeKb: async () => 1000,
+    remove: async (_at, worktree, _branches, options) => {
+      removedCalls.push({
+        worktree,
+        ...(options?.force !== undefined ? { force: options.force } : {}),
+        ...(options?.contextScope !== undefined ? { contextScope: options.contextScope } : {}),
+      });
+      return "removed";
+    },
+    configClean: async () => ({ ok: true }),
+    stageContext: async (scope, files) => {
+      staged.push({ scope, files });
+      return `/daemon-data/executor-context/${scope}`;
+    },
+    cleanContext: async (scope) => {
+      cleaned.push(scope);
+    },
+    readText: async (_cwd, relPath) => {
+      expect(relPath).toBe(".claude/skills/cycle-workflow/SKILL.md");
+      return "## 标题\n标题规则\n\n## 正文\n正文规则\n\n## 拆分一张工单\n拆分规则\n";
+    },
+    checkPaths: async (_cwd, paths) => {
+      checkPathsCalls.push(paths);
+      return Object.fromEntries(paths.map((p) => [p, true]));
+    },
+  };
+
+  const pipeline = new Pipeline({
+    config: config({
+      repoRoot: "/nonexistent/daemon-repo",
+      stateDir,
+      workspaceMode: "daemon",
+      planning: {
+        labels: { pending: 40, awaitingAnswer: 41, skip: 42, fullProcess: null },
+        backlogColumn: 21,
+        epicTypeId: 17,
+        templates: { feature: "## 验收标准\n", bug: "## 现象\n" },
+        maxPending: 5,
+        intervalMinutes: 30,
+        maxSplit: 4,
+      },
+    }),
+    tracker,
+    sessions,
+    exec: async (argv) => {
+      localExecCalled.push(argv);
+      throw new Error(`unexpected local exec in daemon mode: ${argv.join(" ")}`);
+    },
+    workspace: ws,
+    store,
+    clock: { now: () => clock },
+    log: () => {},
+    env: {},
+    planInIntake: true,
+  });
+
+  const step = await pipeline.step();
+  expect(step.status).toBe("planned");
+  expect(localExecCalled).toEqual([]);
+  // Triage session requested detached worktree.
+  expect(sessions.places[0]?.worktree?.detach).toBe(true);
+  // Candidate body staged via daemon context RPC.
+  expect(staged).toHaveLength(1);
+  expect(Object.keys(staged[0]?.files ?? {})).toEqual(["CYC-101.md"]);
+  // checkShape verified test path via daemon check_paths RPC.
+  expect(checkPathsCalls.length).toBeGreaterThan(0);
+  // Detached worktree and staged context cleaned via daemon remove/clean.
+  expect(removedCalls).toHaveLength(1);
+  expect(removedCalls[0]?.worktree).toBe(daemonWtPath);
+  expect(removedCalls[0]?.force).toBe(true);
+  expect(removedCalls[0]?.contextScope).toBe(staged[0]?.scope);
+});
+
+test("dev flow in daemon mode runs verify via workspace.verify without local exec or local stateDir/home", async () => {
+  const stateDir = join(baseDir, "dev-verify-state");
+  const clock = new Date("2026-11-30T05:00:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false);
+  const tracker = new FakeTracker([
+    issue({
+      id: 201,
+      number: 201,
+      key: "CYC-201",
+      title: "Small fix",
+      description: readyDescription,
+      columnId: 22,
+      labelIds: [11],
+      typeId: 20,
+    }),
+  ]);
+  const verifyCalls: { cwd: string; runKey: string; argv: string[] }[] = [];
+  const removeCalls: { worktree: string; runKey?: string }[] = [];
+  const localExecCalled: string[][] = [];
+  const daemonWt = "/nonexistent/daemon-repo/.agents/worktree/auto/cyc-201";
+  const sessions = new FakeSessions(
+    {
+      dev: [done("<progress>done: fixed\nnext: nothing</progress>")],
+      qa: [done(PASS)],
+    },
+    daemonWt,
+  );
+  let verifyAttempts = 0;
+  const ws: Workspace = {
+    fetchMain: async () => ({ code: 0, output: "", timedOut: false }),
+    push: async () => ({ code: 0, output: "", timedOut: false }),
+    fetchPrBranch: async () => ({ code: 0, output: "", timedOut: false }),
+    head: async () => ({ ok: true, sha: "b".repeat(40) }),
+    diff: async () => "diff --git a/cloud/loop/test/a.test.ts b/cloud/loop/test/a.test.ts\n",
+    changedFiles: async () => ["cloud/loop/test/a.test.ts"],
+    log: async () => "bbbbbbb fix\n",
+    commitSubjects: async () => "fix\n",
+    snapshot: async () => "clean",
+    status: async () => ({ ok: true, porcelain: "" }),
+    checkpoint: async () => {},
+    mergeInProgress: async () => false,
+    mergeMain: async () => ({ ok: true }),
+    abortMerge: async () => ({ ok: true }),
+    resetHard: async () => ({ ok: true }),
+    isAncestor: async () => true,
+    unmergedFiles: async () => [],
+    theirCommits: async () => [],
+    conflictMarkers: async () => ({ kind: "clean" }),
+    stage: async () => {},
+    commitMerge: async () => ({ ok: true }),
+    conflictProbe: async () => [],
+    install: async () => ({ ok: true }),
+    nodeModulesDirs: async () => ({ ok: true, dirs: [] }),
+    releaseNodeModules: async () => ({ ok: true }),
+    freeKb: async () => 1000,
+    remove: async (_at, worktree, _branches, options) => {
+      removeCalls.push({
+        worktree,
+        ...(options?.runKey !== undefined ? { runKey: options.runKey } : {}),
+      });
+      return "removed";
+    },
+    configClean: async () => ({ ok: true }),
+    verify: async (at, runKey, argv) => {
+      verifyCalls.push({ cwd: at.cwd, runKey, argv: [...argv] });
+      verifyAttempts += 1;
+      // First attempt fails transiently to exercise retry budget over daemon verify RPC.
+      if (verifyAttempts === 1) return { code: 1, output: "transient flake", timedOut: false };
+      return { code: 0, output: " 1 pass\n 0 fail\n", timedOut: false };
+    },
+  };
+  const forge = {
+    prFor: async () => ({ ok: false as const, error: "none" }),
+    createPr: async () => ({ ok: true as const, url: "https://github.com/o/r/pull/42" }),
+    editPr: async () => ({ ok: true as const }),
+    prState: async () => ({ ok: true as const, state: "MERGED" as const }),
+    prMergeStatus: async () => ({ ok: true as const, status: "merged" as const }),
+    ciStatus: async () => ({
+      ok: true as const,
+      status: {
+        state: "passed" as const,
+        headSha: "b".repeat(40),
+        checks: [],
+        failed: [],
+        pending: [],
+      },
+    }),
+    failedLogs: async () => "",
+    rerunFailed: async () => ({ ok: true as const, runIds: [] }),
+    comment: async () => ({ ok: true as const }),
+    autoMerge: async () => ({ ok: true as const }),
+    autoMergeOn: async () => ({ ok: true as const, enabled: true }),
+    changedPaths: async () => ({ ok: true as const, paths: ["cloud/loop/test/a.test.ts"] }),
+    openPrs: async () => ({ ok: true as const, prs: [] }),
+    authorPermission: async () => ({ ok: true as const, permission: "write" }),
+    mergeAt: async () => ({ ok: true as const }),
+    prHead: async () => ({
+      ok: true as const,
+      sha: "b".repeat(40),
+      state: "OPEN" as const,
+      isDraft: false,
+      baseBranch: "main",
+    }),
+    cancelPipeline: async () => ({ ok: true as const }),
+  };
+
+  const pipeline = new Pipeline({
+    config: config({
+      repoRoot: "/nonexistent/daemon-repo",
+      stateDir,
+      workspaceMode: "daemon",
+    }),
+    tracker,
+    sessions,
+    exec: async (argv) => {
+      localExecCalled.push(argv);
+      throw new Error(`unexpected local exec in daemon mode: ${argv.join(" ")}`);
+    },
+    forge,
+    workspace: ws,
+    store,
+    clock: { now: () => clock },
+    log: () => {},
+    env: {},
+  });
+
+  const step = await pipeline.step();
+  expect(step.status).toBe("delivered");
+  expect(localExecCalled).toEqual([]);
+  expect(verifyCalls.length).toBeGreaterThanOrEqual(2);
+  expect(verifyCalls[0]?.runKey).toBe("CYC-201");
+  expect(verifyCalls[0]?.cwd).toBe(daemonWt);
+  // No local per-run HOME directory created under Loop's stateDir in daemon mode.
+  expect(existsSync(join(stateDir, "home", "CYC-201"))).toBe(false);
+
+  // Move ticket to Done and trigger cleanup: must forward runKey to daemon workspace.remove.
+  const ticket = tracker.issues[0];
+  if (ticket !== undefined) ticket.columnId = 24;
+  await pipeline.step();
+  expect(removeCalls).toEqual([{ worktree: daemonWt, runKey: "CYC-201" }]);
+});

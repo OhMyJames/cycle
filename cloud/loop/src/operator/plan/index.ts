@@ -31,6 +31,7 @@ import {
   candidates,
   checkShape,
   checkTriage,
+  collectShapeTestPaths,
   integrationSuites,
   latestCommentAt,
   openingParagraph,
@@ -95,6 +96,8 @@ type Ctx = {
   /** What every session of the round is told and given, worked out once per step. */
   rules?: string;
   example?: { key: string; title: string; description: string };
+  /** Staged bodies directory on the daemon in `workspaceMode: "daemon"` (CYC-594). */
+  bodiesDir?: string;
 };
 
 /** A session changed the round's worktree: what it said is not trusted, and asking again would not help. */
@@ -285,10 +288,11 @@ export class PlanFlow {
         if (!ITEM_DONE.has(q.state)) await this.#clearPhaseQuietly(q.key, q.number);
       let worktree = round.worktree;
       try {
-        if (worktree !== null && (await this.#removeWorktree(worktree))) worktree = null;
+        if (worktree !== null && (await this.#removeWorktree(worktree, id))) worktree = null;
       } catch {
         // kept in the leftovers below, for cleanup
       }
+      if (worktree === null) await this.#d.workspace.cleanContext?.(key).catch(() => {});
       await store.savePlan({
         ...round,
         phase: "abandoned",
@@ -325,7 +329,10 @@ export class PlanFlow {
     if (index.leftovers.length === 0) return;
     const left = [];
     for (const entry of index.leftovers) {
-      if (active.has(planKey(entry.id)) || !(await this.#removeWorktree(entry.worktree))) {
+      if (
+        active.has(planKey(entry.id)) ||
+        !(await this.#removeWorktree(entry.worktree, entry.id))
+      ) {
         left.push(entry);
         continue;
       }
@@ -385,8 +392,12 @@ export class PlanFlow {
   }
 
   /** The read roots of the round's sessions: research's, and the round's bodies. */
-  #readRoots(id: string): string[] {
-    return [...(this.#d.config.research?.readRoots ?? []), this.#d.store.planBodiesDir(id)];
+  #readRoots(ctx: Ctx): string[] {
+    const base = this.#d.config.research?.readRoots ?? [];
+    if (this.#d.workspace.stageContext !== undefined) {
+      return ctx.bodiesDir !== undefined ? [...base, ctx.bodiesDir] : [...base];
+    }
+    return [...base, this.#d.store.planBodiesDir(ctx.round.id)];
   }
 
   async #git(args: string[], cwd: string) {
@@ -415,8 +426,17 @@ export class PlanFlow {
   }
 
   /** Forced: the worktree is the round's own, detached and read-only, and holds nothing of a person's. */
-  async #removeWorktree(path: string): Promise<boolean> {
+  async #removeWorktree(path: string, id?: string): Promise<boolean> {
     const { config } = this.#d;
+    if (config.workspaceMode === "daemon") {
+      const removal = await this.#d.workspace.remove(
+        { cwd: config.repoRoot, timeoutMs: config.commandTimeoutMs },
+        path,
+        [],
+        { force: true, ...(id !== undefined ? { contextScope: planKey(id) } : {}) },
+      );
+      return removal === "removed";
+    }
     if (!existsSync(path)) return true;
     const removed = await withRepoLock(config.repoRoot, () =>
       this.#git(["worktree", "remove", "--force", path], config.repoRoot),
@@ -429,7 +449,10 @@ export class PlanFlow {
     if (ctx.rules !== undefined) return;
     let skill: string;
     try {
-      skill = await readFile(join(worktree, WORKFLOW_SKILL), "utf8");
+      skill =
+        this.#d.workspace.readText !== undefined
+          ? await this.#d.workspace.readText(worktree, WORKFLOW_SKILL)
+          : await readFile(join(worktree, WORKFLOW_SKILL), "utf8");
       ctx.rules = workflowRules(skill);
     } catch (error) {
       throw new Blocked(
@@ -484,7 +507,31 @@ export class PlanFlow {
       await ctx.save({ candidates: found.map((i) => i.key) });
     }
 
-    if (ctx.round.worktree === null) await ctx.save({ worktree: await this.#makeWorktree(ctx) });
+    if (ctx.round.worktree === null) {
+      if (config.workspaceMode === "daemon") {
+        const fetched = await this.#host.netExec(ctx.key, "git fetch", () =>
+          this.#d.workspace.fetchMain({
+            cwd: config.repoRoot,
+            timeoutMs: config.commandTimeoutMs,
+          }),
+        );
+        if (fetched.code !== 0) throw new Blocked(`git fetch 失败：${tail(fetched.output)}`);
+        const created = await this.#d.sessions.create({
+          role: "triage",
+          run: ctx.key,
+          ...sessionAgent(config, "triage"),
+          title: `[${ctx.key}] Triage`,
+          cwd: config.repoRoot,
+          worktree: { base: config.baseRef, name: ctx.key, detach: true },
+        });
+        await ctx.save({
+          worktree: created.cwd,
+          triageSessionId: ctx.round.triageSessionId ?? created.sessionId,
+        });
+      } else {
+        await ctx.save({ worktree: await this.#makeWorktree(ctx) });
+      }
+    }
     const worktree = this.#host.need(ctx.round.worktree ?? undefined);
     await this.#prepare(ctx, worktree);
 
@@ -494,17 +541,28 @@ export class PlanFlow {
       const issues = read.filter((i): i is Issue => i !== undefined);
       if (issues.length !== ctx.round.candidates.length)
         await ctx.save({ candidates: issues.map((i) => i.key) });
-      for (const issue of issues)
-        await store.writePlanBody(
-          ctx.round.id,
-          issue.key,
-          `# ${issue.key} ${issue.title}\n\n${issue.description}\n`,
-        );
+      let bodiesDir: string;
+      if (this.#d.workspace.stageContext !== undefined) {
+        const files: Record<string, string> = {};
+        for (const issue of issues) {
+          files[`${issue.key}.md`] = `# ${issue.key} ${issue.title}\n\n${issue.description}\n`;
+        }
+        bodiesDir = await this.#d.workspace.stageContext(ctx.key, files);
+        ctx.bodiesDir = bodiesDir;
+      } else {
+        for (const issue of issues)
+          await store.writePlanBody(
+            ctx.round.id,
+            issue.key,
+            `# ${issue.key} ${issue.title}\n\n${issue.description}\n`,
+          );
+        bodiesDir = store.planBodiesDir(ctx.round.id);
+      }
       const brief = triageBrief(this.#d.config.roles.triage.instructions, {
         candidates: await this.#summaries(issues, backlog),
         board: await this.#board(issues, backlog),
-        bodiesDir: store.planBodiesDir(ctx.round.id),
-        readRoots: this.#readRoots(ctx.round.id),
+        bodiesDir,
+        readRoots: this.#readRoots(ctx),
         maxCriteria: config.maxCriteria,
       });
       for (;;) {
@@ -800,7 +858,7 @@ export class PlanFlow {
       role,
       worktree,
       timeoutMs: this.#d.config.turnTimeoutMs,
-      readRoots: this.#readRoots(ctx.round.id),
+      readRoots: this.#readRoots(ctx),
     };
     const before = await this.#host.snapshot(worktree);
     let sessionId = s.sessionId;
@@ -841,7 +899,11 @@ export class PlanFlow {
       // The round's own worktree, by name: the daemon finds it there (it makes none, and no branch) and files the
       // session under the project, as it does a dev session. A `cwd` inside it would make it a workspace of its own.
       cwd: config.repoRoot,
-      worktree: { base: config.baseRef, name: basename(worktree) },
+      worktree: {
+        base: config.baseRef,
+        name: basename(worktree),
+        ...(config.workspaceMode === "daemon" ? { detach: true } : {}),
+      },
     });
     return created.sessionId;
   }
@@ -989,7 +1051,7 @@ export class PlanFlow {
       },
       rules: this.#host.need(ctx.rules),
       maxCriteria: config.maxCriteria,
-      readRoots: this.#readRoots(ctx.round.id),
+      readRoots: this.#readRoots(ctx),
       ...(ctx.example !== undefined ? { example: ctx.example } : {}),
     });
     const findings = item.findings;
@@ -1005,10 +1067,18 @@ export class PlanFlow {
       who: "加工",
     });
     const output = parseShape(result.text);
+    let exists: (path: string) => boolean;
+    if (this.#d.workspace.checkPaths !== undefined) {
+      const paths = collectShapeTestPaths(output);
+      const checked = paths.length > 0 ? await this.#d.workspace.checkPaths(worktree, paths) : {};
+      exists = (path) => checked[path] === true;
+    } else {
+      exists = (path) => existsSync(join(worktree, path));
+    }
     const rules: ShapeRules = {
       ...config,
       maxSplit: planning.maxSplit,
-      exists: (path) => existsSync(join(worktree, path)),
+      exists,
       suites: integrationSuites(),
     };
     const found = checkShape(output, issue, rules);
@@ -1044,7 +1114,7 @@ export class PlanFlow {
       comments: await tracker.listComments(issue),
       output: unshaped(this.#host.need(item.output ?? undefined)),
       rules: this.#host.need(ctx.rules),
-      readRoots: this.#readRoots(ctx.round.id),
+      readRoots: this.#readRoots(ctx),
     });
     const attempts = Math.max(1, config.maxQaRetries + 1);
     let verdict: Verdict | undefined;
@@ -1344,7 +1414,8 @@ export class PlanFlow {
     }
     const snapshot = await this.#snapshot(await tracker.listBacklogRows());
     let worktree = ctx.round.worktree;
-    if (worktree !== null && (await this.#removeWorktree(worktree))) worktree = null;
+    if (worktree !== null && (await this.#removeWorktree(worktree, ctx.round.id))) worktree = null;
+    if (worktree === null) await this.#d.workspace.cleanContext?.(ctx.key).catch(() => {});
     const count = (state: ShapeItem["state"]) =>
       ctx.round.queue.filter((q) => q.state === state).length;
     await store.event(ctx.key, "plan_finished", {

@@ -89,8 +89,12 @@ export const routeSmallItem = (
 const underWorktree = (root: string, path: string): boolean =>
   path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 
-/** Why a `filesHint` entry leaves the worktree, or undefined when it stays inside (symlinks followed). */
-const hintProblem = async (worktree: string, hint: string): Promise<string | undefined> => {
+/** Why a `filesHint` entry leaves the worktree, or undefined when it stays inside (symlinks followed when `localFs` is true). */
+const hintProblem = async (
+  worktree: string,
+  hint: string,
+  localFs = true,
+): Promise<string | undefined> => {
   if (
     isAbsolute(hint) ||
     hint.startsWith("/") ||
@@ -103,6 +107,7 @@ const hintProblem = async (worktree: string, hint: string): Promise<string | und
     return `\`${hint}\` contains "..": it must stay inside the worktree`;
   const normal = posix.normalize(hint);
   if (normal === ".." || normal.startsWith("../")) return `\`${hint}\` escapes the worktree`;
+  if (!localFs) return undefined;
   let root = worktree;
   try {
     root = await realpath(worktree);
@@ -129,7 +134,11 @@ const FENCED = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
 export type PlannerCheck = { ok: true; specs: TaskNodeSpec[] } | { ok: false; reasons: string[] };
 
 /** Checks one planner reply: a fenced `json` block holding 2–4 valid nodes whose `filesHint`s stay in the worktree. */
-export const checkPlannerReply = async (text: string, worktree: string): Promise<PlannerCheck> => {
+export const checkPlannerReply = async (
+  text: string,
+  worktree: string,
+  options?: { localFs?: boolean },
+): Promise<PlannerCheck> => {
   const block = Array.from(text.matchAll(FENCED)).at(-1);
   if (block === undefined)
     return {
@@ -163,7 +172,7 @@ export const checkPlannerReply = async (text: string, worktree: string): Promise
   const reasons: string[] = [];
   for (const spec of checked.specs) {
     for (const hint of spec.filesHint) {
-      const problem = await hintProblem(worktree, hint);
+      const problem = await hintProblem(worktree, hint, options?.localFs ?? true);
       if (problem !== undefined) reasons.push(`Node "${spec.id}" filesHint: ${problem}.`);
     }
   }

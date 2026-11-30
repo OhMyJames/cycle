@@ -589,3 +589,26 @@ test("loadMaxConcurrent reads the file", async () => {
   await writeFile(path, JSON.stringify({ projects: [full], maxConcurrent: 4 }), { mode: 0o600 });
   expect(await loadMaxConcurrent(path)).toBe(4);
 });
+
+test("workspaceMode defaults to local, accepts daemon with repo.url, and rejects bad values or missing repo.url", () => {
+  expect(parseConfigFile(JSON.stringify(full)).workspaceMode).toBe("local");
+  expect(parseConfigFile(JSON.stringify({ ...full, workspaceMode: "local" })).workspaceMode).toBe(
+    "local",
+  );
+  const daemonCfg = parseConfigFile(
+    JSON.stringify({
+      ...full,
+      workspaceMode: "daemon",
+      repo: { url: "https://github.com/org/repo.git" },
+    }),
+  );
+  expect(daemonCfg.workspaceMode).toBe("daemon");
+  for (const bad of ["remote", "", 123, true]) {
+    expect(() => parseConfigFile(JSON.stringify({ ...full, workspaceMode: bad }))).toThrow(
+      "workspaceMode",
+    );
+  }
+  expect(() => parseConfigFile(JSON.stringify({ ...full, workspaceMode: "daemon" }))).toThrow(
+    /repo\.url/,
+  );
+});

@@ -523,6 +523,32 @@ const bodyFindings = (description: string, label: string): string[] => {
   return findings;
 };
 
+/** Collects every normalized `bun test ./path` file and parent directory referenced in a shaping output (CYC-594). */
+export const collectShapeTestPaths = (output: ShapeOutput): string[] => {
+  const descriptions: string[] = [];
+  if (output.description !== null) descriptions.push(output.description);
+  if (output.split !== null) {
+    for (const part of output.split) descriptions.push(part.description);
+  }
+  const paths = new Set<string>();
+  for (const description of descriptions) {
+    for (const criterion of parseCriteria(description)) {
+      for (const command of criterion.commands) {
+        const argv = parseVerify(command);
+        if (argv?.[1] !== "test") continue;
+        for (const path of argv.slice(2)) {
+          if (!path.startsWith("./")) continue;
+          const relative = posix.normalize(path);
+          paths.add(relative);
+          const dir = posix.dirname(relative);
+          if (dir !== ".") paths.add(dir);
+        }
+      }
+    }
+  }
+  return [...paths];
+};
+
 /** `bun test` paths and integration suites the criteria name, beyond what `preflight` checks. */
 const commandFindings = (description: string, label: string, rules: ShapeRules): string[] => {
   const findings: string[] = [];

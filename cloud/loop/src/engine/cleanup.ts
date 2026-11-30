@@ -116,10 +116,13 @@ async function removeWorktree(
     { cwd: config.repoRoot, timeoutMs: config.commandTimeoutMs },
     worktree,
     branches,
+    { runKey: run.key },
   );
   if (removal === "failed") return note("cleanup_failed");
   if (removal === "dirty") return note("cleanup_skipped_dirty");
-  await rm(runHomeDir(config.stateDir, run.key), { recursive: true, force: true });
+  if (config.workspaceMode !== "daemon") {
+    await rm(runHomeDir(config.stateDir, run.key), { recursive: true, force: true });
+  }
   await store.event(run.key, "cleaned");
   if (run.phase !== "done" && !merged) {
     const wasBlocked = run.phase === "blocked";

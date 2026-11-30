@@ -147,11 +147,16 @@ export interface Clock {
 
 export type Logger = (line: string) => void;
 
+/** Where worktree operations and verification commands execute: locally on this machine or via daemon L1 RPC (CYC-594). */
+export type WorkspaceMode = "local" | "daemon";
+
 export type Config = AgentOverrides & {
   /** The repository the loop works on: the main checkout, where `git fetch` runs and worktrees are made. */
   repoRoot: string;
   /** Where run records, criteria, progress notes and the event log live. Never inside a worktree. */
   stateDir: string;
+  /** Execution mode for workspace/verify operations (`"local"` default, `"daemon"` routes through `_cycle/worktree/*`). */
+  workspaceMode: WorkspaceMode;
   remote: string;
   /** `origin/main`: what a worktree starts from and what the diff is taken against. */
   baseRef: string;
@@ -308,6 +313,7 @@ export const defaultConfig = (
     | "bugTypeId"
   >,
 ): Config => ({
+  workspaceMode: "local",
   remote: "origin",
   baseRef: "origin/main",
   baseBranch: "main",
@@ -387,7 +393,7 @@ export interface Sessions {
     cwd: string;
     /** Run key (`CYC-517`) or plan id (`plan-...`) for `_meta["cycle/origin"]` (CYC-534). */
     run?: string;
-    worktree?: { base: string; name: string };
+    worktree?: { base: string; name: string; detach?: boolean };
     /** Session plugins it loads, by name (the role's profile, `_meta["cycle/plugins"]`). */
     plugins?: string[];
   }): Promise<{ sessionId: string; cwd: string; branch: string | null }>;

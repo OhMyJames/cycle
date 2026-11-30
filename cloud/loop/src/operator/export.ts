@@ -15,17 +15,14 @@ export const exportDirOf = (stateDir: string): string => join(stateDir, EXPORT_D
 
 const json = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
 
-/** Writes board, runs, notices and the events of `runKeys`; returns the directory. Each wake starts from an empty one. */
-export const writeExport = async (o: {
+/** Builds the read-only export files map (`board.json`, `runs.json`, `notices.json`, `events/<key>.json`). */
+export const buildExportFiles = async (o: {
   handler: LoopApiHandler;
   project: ProjectApi;
-  stateDir: string;
   runKeys: string[];
   events: { run: string }[];
-}): Promise<string> => {
-  const dir = exportDirOf(o.stateDir);
-  await rm(dir, { recursive: true, force: true });
-  await mkdir(join(dir, "events"), { recursive: true });
+}): Promise<Record<string, string>> => {
+  const files: Record<string, string> = {};
   const params = { project: o.project.projectKey };
   // A part that cannot be read says so in its file; the session still gets the others.
   const part = async (file: string, method: string) => {
@@ -40,17 +37,32 @@ export const writeExport = async (o: {
             : "failed",
       };
     }
-    await writeFile(join(dir, file), json(body));
+    files[file] = json(body);
   };
   await part("board.json", LOOP_BOARD_GET);
   await part("runs.json", LOOP_API_RUNS_LIST);
   await part("notices.json", LOOP_NOTICES_LIST);
   for (const key of new Set(o.runKeys)) {
     if (!SAFE_KEY.test(key)) continue;
-    await writeFile(
-      join(dir, "events", `${key}.json`),
-      json(o.events.filter((e) => e.run === key)),
-    );
+    files[`events/${key}.json`] = json(o.events.filter((e) => e.run === key));
+  }
+  return files;
+};
+
+/** Writes board, runs, notices and the events of `runKeys`; returns the directory. Each wake starts from an empty one. */
+export const writeExport = async (o: {
+  handler: LoopApiHandler;
+  project: ProjectApi;
+  stateDir: string;
+  runKeys: string[];
+  events: { run: string }[];
+}): Promise<string> => {
+  const files = await buildExportFiles(o);
+  const dir = exportDirOf(o.stateDir);
+  await rm(dir, { recursive: true, force: true });
+  await mkdir(join(dir, "events"), { recursive: true });
+  for (const [name, content] of Object.entries(files)) {
+    await writeFile(join(dir, name), content);
   }
   return dir;
 };

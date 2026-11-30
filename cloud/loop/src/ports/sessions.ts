@@ -1,12 +1,29 @@
 // `Sessions` over a running Cycle daemon: the loop is one more client of it, so every session it makes is one a person
 // can open in the desktop app, read, and step into (CYC-318).
 
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { CycleClient, connectUnix, type PermissionAnswer } from "@cycle/client";
-import { CycleErrorCode, META } from "@cycle/protocol";
+import {
+  CycleErrorCode,
+  META,
+  type WorktreeContextParams,
+  type WorktreeContextResultFor,
+  type WorktreeGitParams,
+  type WorktreeGitResultFor,
+  type WorktreeVerifyParams,
+  type WorktreeVerifyResult,
+} from "@cycle/protocol";
 import { answeredAs, answerFor, commandPrefix, decide, kindOf } from "../policy.ts";
 import { SessionLost, type SessionRole, type Sessions, type TurnResult } from "../types.ts";
+
+/** Subset of `CycleClient` used by `DaemonWorkspace` to share one L1 connection with `DaemonSessions` (CYC-594). */
+export type WorktreeClient = {
+  readonly capabilities: Record<string, unknown>;
+  worktreeVerify(params: WorktreeVerifyParams): Promise<WorktreeVerifyResult>;
+  worktreeGit<P extends WorktreeGitParams>(params: P): Promise<WorktreeGitResultFor<P["op"]>>;
+  worktreeContext<P extends WorktreeContextParams>(
+    params: P,
+  ): Promise<WorktreeContextResultFor<P["op"]>>;
+};
 
 /** Writes one event of a run's log (kind and flat data, no free text). */
 export type RecordEvent = (
@@ -189,6 +206,25 @@ export class DaemonSessions implements Sessions {
     await this.#client.close();
   }
 
+  /** Shared L1 worktree execution client over the same `CycleClient` stream (CYC-594). */
+  get worktreeClient(): WorktreeClient {
+    return {
+      capabilities: this.#client.capabilities,
+      worktreeVerify: async (params) => {
+        await this.#connected();
+        return this.#client.worktreeVerify(params);
+      },
+      worktreeGit: async (params) => {
+        await this.#connected();
+        return this.#client.worktreeGit(params);
+      },
+      worktreeContext: async (params) => {
+        await this.#connected();
+        return this.#client.worktreeContext(params);
+      },
+    };
+  }
+
   /** Events go out one at a time, in the order they happened. */
   #queue: Promise<void> = Promise.resolve();
 
@@ -288,10 +324,10 @@ export class DaemonSessions implements Sessions {
     title: string;
     cwd: string;
     run?: string;
-    worktree?: { base: string; name: string };
+    worktree?: { base: string; name: string; detach?: boolean };
     plugins?: string[];
   }): Promise<{ sessionId: string; cwd: string; branch: string | null }> {
-    const sessionId = await this.#client.newSession({
+    const created = await this.#client.createSession({
       cwd: input.cwd,
       agent: input.agent,
       origin: {
@@ -303,6 +339,7 @@ export class DaemonSessions implements Sessions {
       ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
       ...(input.plugins !== undefined ? { plugins: input.plugins } : {}),
     });
+    const sessionId = created.sessionId;
     const mode = readOnlyMode(input.role, input.agent);
     try {
       if (input.model) await this.#client.setConfig(sessionId, "model", input.model);
@@ -326,28 +363,20 @@ export class DaemonSessions implements Sessions {
     let cwd = input.cwd;
     let branch: string | null = null;
     if (input.worktree !== undefined) {
-      // A session nobody has prompted is not in the daemon's list yet, so its row cannot say where the worktree is.
-      // The place is fixed by the protocol (docs/protocol.md §6 "Worktree"): ask git where the main checkout is.
-      const row = (await this.#client.listSessions()).find((r) => r.sessionId === sessionId);
-      const info = row?._meta?.[META.worktree] as { path?: string; branch?: string } | undefined;
-      if (info?.path !== undefined) {
+      if (created.worktree !== undefined) {
+        cwd = created.worktree.path;
+        branch = created.worktree.branch ?? null;
+      } else {
+        // Fallback for an older daemon that omits `_meta["cycle/worktree"]` from `session/new` (no local git touch).
+        const row = (await this.#client.listSessions()).find((r) => r.sessionId === sessionId);
+        const info = row?._meta?.[META.worktree] as { path?: string; branch?: string } | undefined;
+        if (info?.path === undefined) {
+          throw new Error(
+            `the daemon did not return a worktree path for ${input.worktree.name} (upgrade daemon)`,
+          );
+        }
         cwd = info.path;
         branch = info.branch ?? null;
-      } else {
-        const common = Bun.spawnSync([
-          "git",
-          "-C",
-          input.cwd,
-          "rev-parse",
-          "--path-format=absolute",
-          "--git-common-dir",
-        ]);
-        const gitDir = common.stdout.toString().trim();
-        if (common.exitCode !== 0 || gitDir === "")
-          throw new Error("could not find the main checkout");
-        cwd = join(dirname(gitDir), ".agents", "worktree", input.worktree.name);
-        branch = `worktree-${input.worktree.name}`;
-        if (!existsSync(cwd)) throw new Error(`the daemon did not make the worktree at ${cwd}`);
       }
     }
     await this.#client.rename(sessionId, input.title).catch(() => {});

@@ -12,8 +12,10 @@ import { effectiveWorkers } from "./loop.ts";
 import { Operator } from "./operator/index.ts";
 import { Pipeline } from "./pipeline.ts";
 import { DEFAULT_TIMEOUT_MS, PlanTracker } from "./plan-mcp.ts";
+import { daemonWorkspace } from "./ports/daemon-workspace.ts";
 import {
   type DeliveryConfig,
+  type DeliveryRepo,
   gitWorkspace,
   initDeliveryRepo,
   inspectRepoGitConfig,
@@ -114,6 +116,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
   tracker.setLoopFields(loopFields);
   const config = {
     ...defaultConfig({ repoRoot: file.repoRoot, stateDir, ...setup }),
+    workspaceMode: file.workspaceMode,
     docsBase: docsBaseOf(file.planUrl, file.projectKey),
     ...(file.repo?.ciChecks !== undefined ? { ciChecks: [...file.repo.ciChecks] } : {}),
     daemonUpdateHoldMinutes: file.daemonUpdateHoldMinutes,
@@ -253,42 +256,62 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
   tracker.setOnRedact((kinds, issueKey) => onRedact(kinds, issueKey));
 
   let delivery: DeliveryConfig | undefined;
+  let deliveryRepo: DeliveryRepo | undefined;
   let effectiveRepoUrl = file.repo?.url;
+  const onTamper = (reason: string) => {
+    plog(`security notice: ${reason}`);
+    if (store instanceof SqliteStore) {
+      store.notice(
+        file.projectKey,
+        "supervisor",
+        reason,
+        `git-tamper:${file.projectKey}:${clock.now().toISOString()}`,
+      );
+    }
+  };
   try {
     if (!dryRun) {
-      const cfgPath = repoGitConfigPath(config.repoRoot);
-      if (cfgPath !== undefined) {
-        const cfgText = readFileSync(cfgPath, "utf8");
-        const inspected = inspectRepoGitConfig(cfgText);
-        if (!inspected.ok) {
-          throw new Error(`refusing to start: ${config.repoRoot} ${inspected.reason}`);
-        }
-        effectiveRepoUrl ??= originUrlFromGitConfig(cfgText);
-        if (effectiveRepoUrl !== undefined) {
-          const deliveryRepo = await initDeliveryRepo(
-            stateDir,
-            effectiveRepoUrl,
-            runCommand,
-            process.env,
+      if (file.workspaceMode === "daemon") {
+        // CYC-594: in daemon mode Loop never touches local repoRoot/.git/config; delivery.git uses repo.url directly.
+        if (effectiveRepoUrl === undefined) {
+          throw new Error(
+            `refusing to start: Project ${file.projectKey} requires repo.url when workspaceMode is "daemon"`,
           );
-          delivery = {
-            repo: deliveryRepo,
-            repoConfigHash: inspected.hash,
-            onTamper: (reason) => {
-              plog(`security notice: ${reason}`);
-              if (store instanceof SqliteStore) {
-                store.notice(
-                  file.projectKey,
-                  "supervisor",
-                  reason,
-                  `git-tamper:${file.projectKey}:${clock.now().toISOString()}`,
-                );
-              }
-            },
-          };
+        }
+        deliveryRepo = await initDeliveryRepo(stateDir, effectiveRepoUrl, runCommand, process.env);
+      } else {
+        const cfgPath = repoGitConfigPath(config.repoRoot);
+        if (cfgPath !== undefined) {
+          const cfgText = readFileSync(cfgPath, "utf8");
+          const inspected = inspectRepoGitConfig(cfgText);
+          if (!inspected.ok) {
+            throw new Error(`refusing to start: ${config.repoRoot} ${inspected.reason}`);
+          }
+          effectiveRepoUrl ??= originUrlFromGitConfig(cfgText);
+          if (effectiveRepoUrl !== undefined) {
+            deliveryRepo = await initDeliveryRepo(
+              stateDir,
+              effectiveRepoUrl,
+              runCommand,
+              process.env,
+            );
+            delivery = {
+              repo: deliveryRepo,
+              repoConfigHash: inspected.hash,
+              onTamper,
+            };
+          }
         }
       }
       await sessions.start();
+      if (
+        file.workspaceMode === "daemon" &&
+        sessions.worktreeClient.capabilities.worktreeExec !== true
+      ) {
+        throw new Error(
+          'refusing to start: daemon does not support worktreeExec (required for workspaceMode "daemon")',
+        );
+      }
     }
   } catch (error) {
     await sessions.close().catch(() => {});
@@ -316,6 +339,26 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
           ...(!dryRun ? { stateDir } : {}),
           onRedact: (kinds) => onRedact(kinds, "forge"),
         });
+  const workspace =
+    file.workspaceMode === "daemon"
+      ? daemonWorkspace({
+          client: sessions.worktreeClient,
+          exec: runCommand,
+          env: process.env,
+          repoRoot: config.repoRoot,
+          baseBranch: config.baseBranch,
+          baseRef: config.baseRef,
+          stateDir: config.stateDir,
+          ...(deliveryRepo !== undefined ? { delivery: { repo: deliveryRepo, onTamper } } : {}),
+        })
+      : gitWorkspace({
+          exec: runCommand,
+          env: process.env,
+          repoRoot: config.repoRoot,
+          remote: config.remote,
+          stateDir: config.stateDir,
+          ...(delivery !== undefined ? { delivery } : {}),
+        });
   const pipeline = new Pipeline({
     config: {
       ...config,
@@ -325,14 +368,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     sessions,
     exec: runCommand,
     forge,
-    workspace: gitWorkspace({
-      exec: runCommand,
-      env: process.env,
-      repoRoot: config.repoRoot,
-      remote: config.remote,
-      stateDir: config.stateDir,
-      ...(delivery !== undefined ? { delivery } : {}),
-    }),
+    workspace,
     store,
     clock,
     log: plog,
@@ -402,6 +438,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       projects: [api],
     }),
     sessions,
+    workspace,
     now: clock.now,
     log: plog,
     stopped: o.stopped,
