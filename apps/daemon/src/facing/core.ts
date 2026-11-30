@@ -37,6 +37,7 @@ import type { Attachment, ClientConn, Pending, Session } from "../session.ts";
 import type { AgentHome } from "../storage.ts";
 import type { Terminals } from "../terminals.ts";
 import type { FolderTrust } from "../trust-file.ts";
+import type { WorktreeExecTracker } from "../worktree-exec.ts";
 
 export type Core = {
   // ---- the daemon's parts ----
@@ -62,6 +63,7 @@ export type Core = {
   readonly connectors: ConnectorService;
   readonly plugins: PluginService;
   readonly terminals: Terminals;
+  readonly worktreeExec: WorktreeExecTracker;
   readonly clients: Clients;
   /** The latest plan usage each agent told. */
   readonly planUsage: ReadonlyMap<string, PlanUsage>;

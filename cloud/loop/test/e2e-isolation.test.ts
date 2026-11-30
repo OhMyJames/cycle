@@ -912,11 +912,15 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
     bugType: "Bug",
   };
 
-  // 1. Start in `workspaceMode: "daemon"` with a `repoRoot` that DOES NOT EXIST on the control plane!
+  // 1. Start in `workspaceMode: "daemon"` with a separate daemon-side repo whose origin URL is broken
+  // (proving Loop initializes delivery.git from repo.url and probes the repo via daemon RPC, never local disk).
+  const daemonSideRepo = join(baseDir, "daemon-only-repo");
+  await runGit(baseDir, ["clone", upstream, daemonSideRepo]);
+  await runGit(daemonSideRepo, ["remote", "set-url", "origin", "file:///broken-origin.git"]);
   const daemonConfig = parseConfigFile(
     JSON.stringify({
       ...baseJson,
-      repoRoot: "/nonexistent/remote-daemon-host/cycle-v1",
+      repoRoot: daemonSideRepo,
       workspaceMode: "daemon",
       repo: { url: upstream },
     }),
@@ -1048,8 +1052,29 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
     }),
   ).rejects.toThrow(/worktreeExec/);
 
-  // 4. Starting in `workspaceMode: "daemon"` refuses immediately when the daemon repo's `.git/config` is tampered.
+  // 4. Starting in `workspaceMode: "daemon"` refuses immediately when the daemon repo does not exist (not_a_repository)
+  // or when its `.git/config` is tampered.
   process.env.CYCLE_SOCKET = socket;
+  const missingRepoDaemonCfg = parseConfigFile(
+    JSON.stringify({
+      ...baseJson,
+      repoRoot: "/nonexistent/remote-daemon-host/cycle-v1",
+      workspaceMode: "daemon",
+      repo: { url: upstream },
+    }),
+  );
+  await expect(
+    setUpProject(missingRepoDaemonCfg, {
+      dataDir: daemonData,
+      configPath: join(baseDir, "loop.json"),
+      once: true,
+      dryRun: false,
+      workersFlag: 1,
+      stopped: () => false,
+      log: () => {},
+    }),
+  ).rejects.toThrow(/refusing to start.*(not a git repository|does not exist|probe)/i);
+
   const { appendFile } = await import("node:fs/promises");
   await appendFile(
     join(localCheckout, ".git", "config"),

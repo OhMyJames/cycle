@@ -17,12 +17,47 @@ const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 const PATH_KEY = /^(file_path|notebook_path|path|paths|file|files|dir|directory|target|cwd)$/i;
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const INTERPRETERS = new Set(["node", "bun", "python", "python3", "perl", "ruby", "php"]);
-const WRAPPERS = new Set(["env", "command", "builtin", "exec", "sudo", "nohup", "time"]);
+const WRAPPERS = new Set([
+  "env",
+  "command",
+  "builtin",
+  "exec",
+  "sudo",
+  "nohup",
+  "time",
+  "timeout",
+  "xargs",
+  "nice",
+  "stdbuf",
+  "setsid",
+  "ionice",
+  "chrt",
+  "taskset",
+]);
+const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
+  env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
+  sudo: new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"]),
+  exec: new Set(["-a"]),
+  timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
+  nice: new Set(["-n", "--adjustment"]),
+  stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
+  ionice: new Set(["-c", "--class", "-n", "--classdata", "-p", "-P", "-u"]),
+  xargs: new Set(["-I", "-J", "-L", "-l", "-n", "-P", "-s", "-E", "-d", "-a", "-R", "-S"]),
+  chrt: new Set(["-p"]),
+  taskset: new Set(["-c"]),
+};
+const WRAPPER_POSITIONAL_ARGS: Record<string, number> = {
+  timeout: 1,
+  chrt: 1,
+  taskset: 1,
+};
+const EXPORT_BUILTINS = new Set(["export", "declare", "typeset", "local", "readonly"]);
+const FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 const SEARCH_PROGRAMS = new Set(["rg", "grep", "egrep", "fgrep"]);
 const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 const DANGEROUS_GIT_CONFIG_KEY =
-  /^(core\.(hooksPath|sshCommand|fsmonitor|pager|editor|gitProxy|askPass)|credential\.|url\.|remote\..*\.url)/i;
+  /^(alias\.|core\.(hooksPath|sshCommand|fsmonitor|pager|editor|gitProxy|askPass|attributesFile)|credential\.|url\.|remote\..*\.(url|pushurl|uploadpack|receivepack)|merge\..*\.driver|diff\.(external|.*\.textconv|.*\.command)|include\.|includeIf\.|filter\.)/i;
 
 const GIT_GLOBAL_VALUE_FLAGS = new Set([
   "-C",
@@ -72,6 +107,8 @@ const SENSITIVE_BASENAME =
   /^(\.env(\..+)?|.*\.pem|.*\.key|id_(rsa|ed25519|ecdsa|dsa)(\..*)?|\.netrc|\.npmrc|\.git-credentials|secrets\.env|providers\.json|gateway\.json|team-provider\.json|loop\.json|auto-loop\.json|.*\.secret.*)$/i;
 const SENSITIVE_CREDENTIALS = /^credentials(\.(?!([tj]sx?|md|txt\.example)$)[^/]+)?$/i;
 
+const DANGEROUS_GIT_ENV_PREFIX =
+  /^(GIT_CONFIG|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS)(?:=|$)/;
 const DANGEROUS_GIT_ENV =
   /^(GIT_CONFIG|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS)=/;
 
@@ -87,6 +124,42 @@ const deny = (reason: string): HookJSONOutput => ({
 });
 
 const toPosix = (raw: string): string => raw.replaceAll("\\", "/");
+const hasGlob = (part: string): boolean => /[*?[\]]/.test(part);
+
+const globMatches = (pattern: string, literal: string): boolean => {
+  let src = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i] as string;
+    if (ch === "*") {
+      src += ".*";
+    } else if (ch === "?") {
+      src += ".";
+    } else if (ch === "[") {
+      const close = pattern.indexOf("]", i + 1);
+      if (close === -1) {
+        src += "\\[";
+      } else {
+        let cls = pattern.slice(i + 1, close);
+        if (cls.startsWith("!")) cls = `^${cls.slice(1)}`;
+        src += `[${cls}]`;
+        i = close;
+      }
+    } else if (/[.+^${}()|\\]/.test(ch)) {
+      src += `\\${ch}`;
+    } else {
+      src += ch;
+    }
+  }
+  src += "$";
+  try {
+    return new RegExp(src, "i").test(literal);
+  } catch {
+    return true;
+  }
+};
+
+const isDotGitPart = (part: string): boolean =>
+  part === ".git" || (part.startsWith(".") && hasGlob(part) && globMatches(part, ".git"));
 
 const pathCandidates = (raw: string, cwd?: string): string[] => {
   const p = toPosix(raw.trim());
@@ -102,9 +175,11 @@ const isGitInternalPath = (raw: string, cwd?: string): boolean => {
   for (const candidate of pathCandidates(raw, cwd)) {
     const parts = candidate.split("/").filter(Boolean);
     for (let i = 0; i < parts.length; i++) {
-      if (parts[i] !== ".git") continue;
+      if (!isDotGitPart(parts[i] as string)) continue;
       const tail = parts.slice(i + 1);
-      if (tail.some((part) => part === "hooks" || /^config(\..*)?$/i.test(part))) return true;
+      if (tail.some((part) => part === "hooks" || /^config(\..*)?$/i.test(part) || hasGlob(part))) {
+        return true;
+      }
     }
   }
   return false;
@@ -113,7 +188,7 @@ const isGitInternalPath = (raw: string, cwd?: string): boolean => {
 const touchesGitDir = (raw: string, cwd?: string): boolean => {
   for (const candidate of pathCandidates(raw, cwd)) {
     const parts = candidate.split("/").filter(Boolean);
-    if (parts.includes(".git")) return true;
+    if (parts.some((part) => isDotGitPart(part))) return true;
   }
   return false;
 };
@@ -143,17 +218,202 @@ const isSensitivePath = (raw: string, denyRead: readonly string[], cwd?: string)
   return false;
 };
 
-type Segment = { words: string[]; redirections: string[] };
+type Heredoc = { body: string; quoted: boolean };
+type Segment = { words: string[]; redirections: string[]; heredocs: Heredoc[] };
+type PendingHeredoc = {
+  delimiter: string;
+  stripTabs: boolean;
+  quoted: boolean;
+  target: Heredoc[];
+};
+
+const parseHeredocOperator = (
+  source: string,
+  start: number,
+): { delimiter: string; stripTabs: boolean; quoted: boolean; end: number } | undefined => {
+  if (source[start] !== "<" || source[start + 1] !== "<" || source[start + 2] === "<") {
+    return undefined;
+  }
+  let j = start + 2;
+  let stripTabs = false;
+  if (source[j] === "-") {
+    stripTabs = true;
+    j++;
+  }
+  while (j < source.length && (source[j] === " " || source[j] === "\t")) j++;
+  let delimiter = "";
+  let quoted = false;
+  let q: "'" | '"' | undefined;
+  while (j < source.length) {
+    const ch = source[j] as string;
+    if (q === "'") {
+      if (ch === "'") q = undefined;
+      else delimiter += ch;
+      j++;
+      continue;
+    }
+    if (q === '"') {
+      if (ch === '"') q = undefined;
+      else if (ch === "\\") {
+        j++;
+        delimiter += source[j] ?? "";
+      } else delimiter += ch;
+      j++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quoted = true;
+      q = ch;
+      j++;
+      continue;
+    }
+    if (ch === "\\") {
+      quoted = true;
+      j++;
+      delimiter += source[j] ?? "";
+      j++;
+      continue;
+    }
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\n" ||
+      ch === "\r" ||
+      ch === ";" ||
+      ch === "|" ||
+      ch === "&" ||
+      ch === "<" ||
+      ch === ">" ||
+      ch === "(" ||
+      ch === ")"
+    ) {
+      break;
+    }
+    delimiter += ch;
+    j++;
+  }
+  if (delimiter === "") return undefined;
+  return { delimiter, stripTabs, quoted, end: j };
+};
+
+const consumeHeredocs = (
+  source: string,
+  startAfterNewline: number,
+  pending: readonly PendingHeredoc[],
+): number => {
+  let pos = startAfterNewline;
+  for (const hd of pending) {
+    const bodyLines: string[] = [];
+    while (pos < source.length) {
+      const nl = source.indexOf("\n", pos);
+      const lineEnd = nl === -1 ? source.length : nl;
+      let line = source.slice(pos, lineEnd);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      pos = nl === -1 ? source.length : nl + 1;
+      const candidate = hd.stripTabs ? line.replace(/^\t+/, "") : line;
+      if (candidate === hd.delimiter) break;
+      bodyLines.push(line);
+    }
+    hd.target.push({ body: bodyLines.join("\n"), quoted: hd.quoted });
+  }
+  return pos;
+};
+
+/** Scans a `$(...)` starting at index `open` (pointing at `$`), skipping quotes and heredoc bodies inside it. */
+const scanDollarParen = (source: string, open: number): { inner: string; end: number } => {
+  let depth = 1;
+  let j = open + 2;
+  let innerQuote: "'" | '"' | undefined;
+  let pending: PendingHeredoc[] = [];
+  while (j < source.length && depth > 0) {
+    const ch = source[j] as string;
+    if (innerQuote === "'") {
+      if (ch === "'") innerQuote = undefined;
+      j++;
+      continue;
+    }
+    if (innerQuote === '"') {
+      if (ch === "\\") {
+        j += 2;
+        continue;
+      }
+      if (ch === '"') innerQuote = undefined;
+      j++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      innerQuote = ch;
+      j++;
+      continue;
+    }
+    if (ch === "\\") {
+      j += 2;
+      continue;
+    }
+    if (ch === "<") {
+      const hd = parseHeredocOperator(source, j);
+      if (hd !== undefined) {
+        pending.push({
+          delimiter: hd.delimiter,
+          stripTabs: hd.stripTabs,
+          quoted: hd.quoted,
+          target: [],
+        });
+        j = hd.end;
+        continue;
+      }
+    }
+    if (ch === "\n" && pending.length > 0) {
+      j = consumeHeredocs(source, j + 1, pending);
+      pending = [];
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    j++;
+  }
+  return { inner: source.slice(open + 2, depth === 0 ? j - 1 : j), end: j };
+};
+
+/** Extracts `$(...)` and `` `...` `` command substitutions from an unquoted heredoc body. */
+const extractUnquotedSubstitutions = (body: string): string[] => {
+  const subs: string[] = [];
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i] as string;
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === "$" && body[i + 1] === "(") {
+      const { inner, end } = scanDollarParen(body, i);
+      subs.push(inner);
+      i = end - 1;
+      continue;
+    }
+    if (c === "`") {
+      let j = i + 1;
+      while (j < body.length && body[j] !== "`") {
+        if (body[j] === "\\") j++;
+        j++;
+      }
+      subs.push(body.slice(i + 1, j));
+      i = j;
+    }
+  }
+  return subs;
+};
 
 /**
- * Splits a shell command into segments while preserving redirection targets and extracting `$(...)` / `` `...` ``
- * command substitutions for recursive inspection.
+ * Splits a shell command into segments while preserving redirection targets, consuming `<<WORD` / `<<-WORD` heredoc
+ * bodies as data attached to their owning segment, and extracting `$(...)` / `` `...` `` command substitutions.
  */
 const parseShell = (command: string): { segments: Segment[]; substitutions: string[] } => {
   const segments: Segment[] = [];
   const substitutions: string[] = [];
   let words: string[] = [];
   let redirections: string[] = [];
+  let heredocs: Heredoc[] = [];
+  let pendingHeredocs: PendingHeredoc[] = [];
   let word = "";
   let inWord = false;
   let quote: "'" | '"' | undefined;
@@ -174,9 +434,12 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
   const endSegment = () => {
     endWord();
     nextIsRedirect = false;
-    if (words.length > 0 || redirections.length > 0) segments.push({ words, redirections });
+    if (words.length > 0 || redirections.length > 0 || heredocs.length > 0) {
+      segments.push({ words, redirections, heredocs });
+    }
     words = [];
     redirections = [];
+    heredocs = [];
   };
 
   for (let i = 0; i < command.length; i++) {
@@ -188,26 +451,11 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
     }
     // Extract $(...) command substitutions in unquoted and double-quoted contexts.
     if (c === "$" && command[i + 1] === "(") {
-      let depth = 1;
-      let j = i + 2;
-      let innerQuote: "'" | '"' | undefined;
-      while (j < command.length && depth > 0) {
-        const ch = command[j] as string;
-        if (innerQuote === "'") {
-          if (ch === "'") innerQuote = undefined;
-        } else if (innerQuote === '"') {
-          if (ch === "\\") j++;
-          else if (ch === '"') innerQuote = undefined;
-        } else if (ch === "'" || ch === '"') innerQuote = ch;
-        else if (ch === "\\") j++;
-        else if (ch === "(") depth++;
-        else if (ch === ")") depth--;
-        j++;
-      }
-      substitutions.push(command.slice(i + 2, depth === 0 ? j - 1 : j));
-      word += command.slice(i, j);
+      const { inner, end } = scanDollarParen(command, i);
+      substitutions.push(inner);
+      word += command.slice(i, end);
       inWord = true;
-      i = j - 1;
+      i = end - 1;
       continue;
     }
     // Extract `...` command substitutions in unquoted and double-quoted contexts.
@@ -240,7 +488,20 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
       inWord = true;
     } else if (c === " " || c === "\t") {
       endWord();
-    } else if (c === "\n" || c === ";" || c === "(" || c === ")") {
+    } else if (c === "\n") {
+      endSegment();
+      if (pendingHeredocs.length > 0) {
+        const nextPos = consumeHeredocs(command, i + 1, pendingHeredocs);
+        for (const hd of pendingHeredocs) {
+          const latest = hd.target[hd.target.length - 1];
+          if (latest !== undefined && !latest.quoted) {
+            substitutions.push(...extractUnquotedSubstitutions(latest.body));
+          }
+        }
+        pendingHeredocs = [];
+        i = nextPos - 1;
+      }
+    } else if (c === ";" || c === "(" || c === ")") {
       endSegment();
     } else if (c === "|" || c === "&") {
       if (c === "&" && command[i + 1] === ">") {
@@ -260,7 +521,26 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
       } else {
         endWord();
       }
+      if (c === "<") {
+        const hd = parseHeredocOperator(command, i);
+        if (hd !== undefined) {
+          // Ensure this segment owns the heredoc even if no more words follow on the line.
+          pendingHeredocs.push({
+            delimiter: hd.delimiter,
+            stripTabs: hd.stripTabs,
+            quoted: hd.quoted,
+            target: heredocs,
+          });
+          i = hd.end - 1;
+          continue;
+        }
+      }
       const next = command[i + 1];
+      if (c === "<" && next === "<" && command[i + 2] === "<") {
+        // Here-string (`<<< word`): consume operator, keep word as normal data (not redirect file path).
+        i += 2;
+        continue;
+      }
       if (
         (c === ">" && (next === ">" || next === "|" || next === "&")) ||
         (c === "<" && next === ">")
@@ -292,19 +572,27 @@ const unwrapCommand = (words: readonly string[]): { words: string[]; dangerousEn
     const prog = programOf(token);
     if (!WRAPPERS.has(prog)) break;
     i++;
-    // Skip flags of wrapper commands (e.g. `env -i`, `command -p`, `sudo -E`).
+    const valueFlags = WRAPPER_VALUE_FLAGS[prog];
+    let positionalRemaining = WRAPPER_POSITIONAL_ARGS[prog] ?? 0;
+    // Skip flags (with optional flag arguments), env assignments, and wrapper-specific positional args (e.g. timeout duration).
     while (i < words.length) {
       const arg = words[i] as string;
       if (arg === "--") {
         i++;
         break;
       }
-      if (prog === "env" && ENV_ASSIGN.test(arg)) {
+      if ((prog === "env" || prog === "sudo") && ENV_ASSIGN.test(arg)) {
         if (DANGEROUS_GIT_ENV.test(arg)) dangerousEnv = arg.slice(0, arg.indexOf("="));
         i++;
         continue;
       }
       if (arg.startsWith("-")) {
+        i++;
+        if (valueFlags?.has(arg) && i < words.length) i++;
+        continue;
+      }
+      if (positionalRemaining > 0) {
+        positionalRemaining--;
         i++;
         continue;
       }
@@ -409,6 +697,18 @@ const checkGitCommand = (args: readonly string[]): string | undefined => {
   return undefined;
 };
 
+const checkInlineCode = (code: string, denyRead: readonly string[]): string | undefined => {
+  if (INLINE_SCRIPT_DENY.test(code)) {
+    return "inline script modifying git config/hooks or pushing is blocked in Loop sessions";
+  }
+  for (const denied of denyRead) {
+    if (denied !== "" && code.includes(denied)) {
+      return "inline script accessing protected credential files is blocked in Loop sessions";
+    }
+  }
+  return undefined;
+};
+
 const checkInlineScript = (
   program: string,
   args: readonly string[],
@@ -438,14 +738,8 @@ const checkInlineScript = (
       code = arg.slice(2);
     }
     if (code === undefined) continue;
-    if (INLINE_SCRIPT_DENY.test(code)) {
-      return "inline script modifying git config/hooks or pushing is blocked in Loop sessions";
-    }
-    for (const denied of denyRead) {
-      if (denied !== "" && code.includes(denied)) {
-        return "inline script accessing protected credential files is blocked in Loop sessions";
-      }
-    }
+    const reason = checkInlineCode(code, denyRead);
+    if (reason !== undefined) return reason;
   }
   return undefined;
 };
@@ -457,7 +751,11 @@ const skippedArgIndices = (program: string, words: readonly string[]): Set<numbe
     const commitIdx = words.indexOf("commit");
     if (commitIdx > 0) {
       for (let i = commitIdx + 1; i < words.length; i++) {
-        if (words[i] === "-m" || words[i] === "--message") skipped.add(i + 1);
+        const arg = words[i] as string;
+        if (arg === "-m" || arg === "--message") skipped.add(i + 1);
+        else if ((arg.startsWith("-m") && arg.length > 2) || arg.startsWith("--message=")) {
+          skipped.add(i);
+        }
       }
     }
   } else if (SEARCH_PROGRAMS.has(program)) {
@@ -479,6 +777,106 @@ const skippedArgIndices = (program: string, words: readonly string[]): Set<numbe
     }
   }
   return skipped;
+};
+
+const checkSegmentWords = (
+  rawWords: readonly string[],
+  heredocs: readonly Heredoc[],
+  denyRead: readonly string[],
+  cwd: string | undefined,
+  depth: number,
+): string | undefined => {
+  if (depth > 5) return "command nesting depth limit exceeded in Loop session";
+  const { words, dangerousEnv } = unwrapCommand(rawWords);
+  if (dangerousEnv !== undefined) {
+    return `${dangerousEnv} override is blocked in Loop sessions`;
+  }
+  if (words.length === 0) return undefined;
+  const program = programOf(words[0] as string);
+  const args = words.slice(1);
+
+  if (EXPORT_BUILTINS.has(program)) {
+    for (const arg of args) {
+      if (arg.startsWith("-")) continue;
+      const match = DANGEROUS_GIT_ENV_PREFIX.exec(arg);
+      if (match?.[1] !== undefined) {
+        return `${match[1]} override is blocked in Loop sessions`;
+      }
+    }
+  } else if (SHELLS.has(program)) {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      if (arg === "-c" || /^-[A-Za-z]*c[A-Za-z]*$/.test(arg)) {
+        const script = args[i + 1];
+        if (script !== undefined) {
+          const reason = checkBashCommand(script, denyRead, cwd, depth + 1);
+          if (reason !== undefined) return reason;
+        }
+        break;
+      }
+    }
+    for (const hd of heredocs) {
+      const reason = checkBashCommand(hd.body, denyRead, cwd, depth + 1);
+      if (reason !== undefined) return reason;
+    }
+  } else if (program === "eval" && args.length > 0) {
+    const reason = checkBashCommand(args.join(" "), denyRead, cwd, depth + 1);
+    if (reason !== undefined) return reason;
+  } else if (program === "git") {
+    const reason = checkGitCommand(args);
+    if (reason !== undefined) return reason;
+  } else if (INTERPRETERS.has(program)) {
+    const reason = checkInlineScript(program, args, denyRead);
+    if (reason !== undefined) return reason;
+    for (const hd of heredocs) {
+      const hdReason = checkInlineCode(hd.body, denyRead);
+      if (hdReason !== undefined) return hdReason;
+    }
+  } else if (program === "find") {
+    for (let i = 0; i < args.length; i++) {
+      if (!FIND_EXEC_FLAGS.has(args[i] as string)) continue;
+      const execWords: string[] = [];
+      let j = i + 1;
+      while (j < args.length && args[j] !== ";" && args[j] !== "+") {
+        execWords.push(args[j] as string);
+        j++;
+      }
+      if (execWords.length > 0) {
+        const reason = checkSegmentWords(execWords, [], denyRead, cwd, depth + 1);
+        if (reason !== undefined) return reason;
+      }
+      i = j;
+    }
+  }
+
+  const skipped = skippedArgIndices(program, words);
+  // Defense in depth: catch any later `git` invocation nested inside an unrecognized wrapper command.
+  if (program !== "git" && !SEARCH_PROGRAMS.has(program)) {
+    for (let i = 1; i < words.length; i++) {
+      if (skipped.has(i)) continue;
+      if (programOf(words[i] as string) === "git") {
+        const reason = checkGitCommand(words.slice(i + 1));
+        if (reason !== undefined) return reason;
+      }
+    }
+  }
+
+  for (let i = 1; i < words.length; i++) {
+    if (skipped.has(i)) continue;
+    const token = words[i] as string;
+    const parts = token.includes("=") ? [token, token.slice(token.indexOf("=") + 1)] : [token];
+    for (const part of parts) {
+      if (part === "") continue;
+      if (isGitInternalPath(part, cwd)) {
+        return "access to .git/config or .git/hooks is blocked in Loop sessions";
+      }
+      if (isSensitivePath(part, denyRead, cwd)) {
+        return "access to sensitive credential files is blocked in Loop sessions";
+      }
+    }
+  }
+
+  return undefined;
 };
 
 const checkBashCommand = (
@@ -504,53 +902,8 @@ const checkBashCommand = (
         return "accessing sensitive credential files is blocked in Loop sessions";
       }
     }
-
-    const { words, dangerousEnv } = unwrapCommand(segment.words);
-    if (dangerousEnv !== undefined) {
-      return `${dangerousEnv} override is blocked in Loop sessions`;
-    }
-    if (words.length === 0) continue;
-    const program = programOf(words[0] as string);
-    const args = words.slice(1);
-
-    if (SHELLS.has(program)) {
-      for (let i = 0; i < args.length; i++) {
-        const arg = args[i] as string;
-        if (arg === "-c" || /^-[A-Za-z]*c[A-Za-z]*$/.test(arg)) {
-          const script = args[i + 1];
-          if (script !== undefined) {
-            const reason = checkBashCommand(script, denyRead, cwd, depth + 1);
-            if (reason !== undefined) return reason;
-          }
-          break;
-        }
-      }
-    } else if (program === "eval" && args.length > 0) {
-      const reason = checkBashCommand(args.join(" "), denyRead, cwd, depth + 1);
-      if (reason !== undefined) return reason;
-    } else if (program === "git") {
-      const reason = checkGitCommand(args);
-      if (reason !== undefined) return reason;
-    } else if (INTERPRETERS.has(program)) {
-      const reason = checkInlineScript(program, args, denyRead);
-      if (reason !== undefined) return reason;
-    }
-
-    const skipped = skippedArgIndices(program, words);
-    for (let i = 1; i < words.length; i++) {
-      if (skipped.has(i)) continue;
-      const token = words[i] as string;
-      const parts = token.includes("=") ? [token, token.slice(token.indexOf("=") + 1)] : [token];
-      for (const part of parts) {
-        if (part === "") continue;
-        if (isGitInternalPath(part, cwd)) {
-          return "access to .git/config or .git/hooks is blocked in Loop sessions";
-        }
-        if (isSensitivePath(part, denyRead, cwd)) {
-          return "access to sensitive credential files is blocked in Loop sessions";
-        }
-      }
-    }
+    const reason = checkSegmentWords(segment.words, segment.heredocs, denyRead, cwd, depth);
+    if (reason !== undefined) return reason;
   }
 
   return undefined;

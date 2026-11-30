@@ -81,6 +81,28 @@ test("dev loop role hard-denies git push in simple, flagged, compound, subshell,
     "echo $(git push origin main)",
     "echo `git push`",
     "git send-pack origin HEAD",
+    // Wrapper & indirect invocation bypasses (CYC-594 fix-3)
+    "timeout 60 git push origin HEAD",
+    "timeout -k 5 60 git push origin HEAD",
+    "xargs git push",
+    "xargs -n 1 git push origin HEAD",
+    "nice git push origin HEAD",
+    "nice -n 10 git push",
+    "setsid git push origin HEAD",
+    "stdbuf -o0 git push origin HEAD",
+    "ionice -c 3 git push origin HEAD",
+    "find . -exec git push origin HEAD \\;",
+    "find . -execdir git push +",
+    "find . -exec sh -c 'git push origin main' \\;",
+    // Alias bypasses
+    "git -c alias.p=push p origin HEAD",
+    "git -calias.p=push p origin HEAD",
+    "git --config-env alias.p=MY_ALIAS p origin HEAD",
+    "git --config-env=alias.p=MY_ALIAS p origin HEAD",
+    // Shell / interpreter heredoc bypasses
+    "sh <<'EOF'\ngit push origin main\nEOF",
+    "bash <<EOF\ngit push origin main\nEOF",
+    "cat <<EOF\n$(git push origin main)\nEOF",
   ];
   for (const command of blocked) {
     const decision = await runGuard("dev", "Bash", { command });
@@ -114,6 +136,10 @@ test("dev loop role hard-denies git remote mutations and git config writes, whil
     "git -c core.sshCommand=evil status",
     "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/tmp/evil'\" git commit -m 'x'",
     "env GIT_SSH_COMMAND=evil git fetch",
+    "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/tmp/evil'\"",
+    "export GIT_SSH_COMMAND=evil",
+    "declare -x GIT_CONFIG_PARAMETERS=\"'alias.p=push'\"",
+    "typeset -x GIT_ASKPASS=/tmp/evil",
   ];
   for (const command of blocked) {
     const decision = await runGuard("dev", "Bash", { command });
@@ -213,6 +239,16 @@ test("all loop roles hard-deny .git/config, .git/hooks, and sensitive credential
       "bun -p \"require('fs').writeFileSync('../../../.git/config', 'x')\"",
       "perl -E \"open my $f, '>', '../../../.git/config'; print $f 'x'\"",
       "perl -pe \"system('cat ../../../.git/config')\"",
+      // Glob bypasses on .git/ paths
+      "cat .git/conf*",
+      "cat .git/c?nfig",
+      "cat .git/c[o]nfig",
+      "cat .git/hook*/pre-commit",
+      "cat .g?t/config",
+      "cat .g*t/hooks/pre-commit",
+      // Heredoc redirected to .git/config or run in an interpreter
+      "cat > .git/config <<'EOF'\n[core]\n\tsshCommand = evil\nEOF",
+      "node <<'EOF'\nrequire('fs').writeFileSync('.git/config', 'x')\nEOF",
     ]) {
       expect(
         await runGuard(role, "Bash", { command }, { denyRead: ["/data/secrets.env"] }),
@@ -226,6 +262,39 @@ test("all loop roles hard-deny .git/config, .git/hooks, and sensitive credential
     await runGuard("dev", "Read", { file_path: "/repo/deploy/gateway/.env.example" }),
   ).toBeUndefined();
   expect(await runGuard("dev", "Read", { file_path: "/repo/src/index.ts" })).toBeUndefined();
+});
+
+test("heredoc commit messages and fixture writes mentioning .git/config, .env, loop.json, providers.json, or credentials are allowed", async () => {
+  const allowed = [
+    `git commit -m "$(cat <<'EOF'
+fix(claude): guard .git/config, .env, loop.json, and providers.json
+
+Don't break when commit messages mention credentials or (1) parenthesized notes.
+EOF
+)"`,
+    `git commit -m "$(cat <<EOF
+Guard .git/config and credentials without quotes on delimiter
+EOF
+)"`,
+    `git commit -F - <<'EOF'
+fix: validate .git/config and loop.json credentials
+EOF`,
+    `cat > test/fixture.txt <<'EOF'
+.env
+loop.json
+providers.json
+.git/config
+credentials
+EOF`,
+    `cat > test/fixture.txt <<-EOF
+\t.git/config
+\tcredentials
+\tEOF`,
+  ];
+  for (const command of allowed) {
+    const decision = await runGuard("dev", "Bash", { command });
+    expect(decision, `expected allow for heredoc command:\n${command}`).toBeUndefined();
+  }
 });
 
 test("read-only loop roles hard-deny Write, Edit, MultiEdit, and NotebookEdit while dev allows normal edits", async () => {

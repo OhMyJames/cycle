@@ -134,7 +134,13 @@ export type PlannedIssue = {
   priority: Priority;
 };
 
-export type ExecResult = { code: number; output: string; timedOut: boolean };
+export type ExecResult = {
+  code: number;
+  output: string;
+  timedOut: boolean;
+  /** True when remote daemon verification failed due to transport/connection loss rather than command exit. */
+  disconnected?: boolean;
+};
 
 export type Exec = (
   argv: string[],

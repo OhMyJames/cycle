@@ -63,7 +63,7 @@ test("_cycle/worktree/git supports queries, checkpoint, node_modules release, an
   expect(head).toEqual({ op: "head", ok: true, sha: baseSha });
 
   const has = await gitCall(c, { op: "has_commit", repoRoot: repo, sha: baseSha });
-  expect(has).toEqual({ op: "has_commit", exists: true, refSha: baseSha });
+  expect(has).toEqual({ op: "has_commit", exists: true, refSha: baseSha, isAncestor: true });
   expect(await gitCall(c, { op: "has_commit", repoRoot: repo, sha: "0".repeat(40) })).toEqual({
     op: "has_commit",
     exists: false,
@@ -335,6 +335,7 @@ test("_cycle/worktree/git supports credential-free incremental import_bundle and
     op: "has_commit",
     exists: true,
     refSha: v2,
+    isAncestor: true,
   });
 
   // Zero-byte update when commit already exists.
@@ -534,8 +535,15 @@ test("_cycle/worktree/git stage returns ok:false on git add failure and remove r
   const staged = await gitCall(c, { op: "stage", cwd: wt.path, files: ["does-not-exist.ts"] });
   expect(staged).toMatchObject({ op: "stage", ok: false });
 
-  // remove refuses to delete unrelated local branches (main or arbitrary branches).
-  for (const forbidden of ["main", "feat/unrelated"]) {
+  // remove refuses to delete unrelated local branches (main, arbitrary branches, or another worktree's branch).
+  const otherWt = await createWorktree(repo, {
+    name: "human-feature",
+    base: "refs/remotes/origin/main",
+  });
+  await writeFile(join(otherWt.path, "human.txt"), "unmerged human work\n");
+  gitIn(otherWt.path, "add", "-A");
+  gitIn(otherWt.path, "commit", "-q", "-m", "human commit");
+  for (const forbidden of ["main", "feat/unrelated", "worktree-human-feature"]) {
     await expect(
       gitCall(c, {
         op: "remove",
@@ -548,6 +556,9 @@ test("_cycle/worktree/git stage returns ok:false on git add failure and remove r
   }
   expect(existsSync(wt.path)).toBe(true);
   expect(gitIn(repo, "branch", "--list", "feat/unrelated").trim()).toBe("feat/unrelated");
+  expect(gitIn(repo, "branch", "--list", "worktree-human-feature").trim()).toContain(
+    "worktree-human-feature",
+  );
   expect(gitIn(repo, "branch", "--list", "main").trim()).toContain("main");
 
   // Removing with the worktree's own branch succeeds.
@@ -595,5 +606,66 @@ test("_cycle/worktree/git checks clean repo config on write ops and rejects merg
         { code: -32602, data: { reason: "config_tampered" } },
       );
     }
+  }
+});
+
+test("_cycle/worktree/context stage rejects file/directory key collisions with invalid_path without clobbering existing scope", async () => {
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
+  open.push(daemon);
+  const c = await connectClient(daemon);
+
+  const initial = await contextCall(c, {
+    op: "stage",
+    scope: "collide-scope",
+    files: { "keep.md": "original" },
+  });
+
+  await expect(
+    contextCall(c, {
+      op: "stage",
+      scope: "collide-scope",
+      files: { a: "file-a", "a/b": "file-b" },
+    }),
+  ).rejects.toMatchObject({ code: -32602, data: { reason: "invalid_path" } });
+
+  // Existing scope files remain intact (not half-written or wiped).
+  expect(await readFile(join(initial.dir, "keep.md"), "utf8")).toBe("original");
+});
+
+test("_cycle/worktree/git preserves head and reports truncated flag without partial paths when git output exceeds limit", async () => {
+  const { repo } = await setupRepo();
+  const wt = await createWorktree(repo, {
+    name: "auto/cyc-103",
+    base: "refs/remotes/origin/main",
+  });
+  for (let i = 0; i < 12; i += 1) {
+    await writeFile(join(wt.path, `file-${String(i).padStart(2, "0")}.txt`), `content-${i}\n`);
+  }
+  await runWorktreeGit(dir, { op: "checkpoint", cwd: wt.path, message: "feat: many files" });
+
+  // Small maxGitOutputChars triggers truncation on changed_files and diff.
+  const changed = await runWorktreeGit(
+    dir,
+    { op: "changed_files", cwd: wt.path, base: "origin/main" },
+    { maxGitOutputChars: 45 },
+  );
+  expect(changed.op).toBe("changed_files");
+  if (changed.op === "changed_files") {
+    expect(changed.truncated).toBe(true);
+    // Must keep the beginning of the list and drop any partial trailing line.
+    expect(changed.files[0]).toBe("file-00.txt");
+    expect(changed.files.every((f) => /^file-\d\d\.txt$/.test(f))).toBe(true);
+    expect(changed.files.length).toBeLessThan(12);
+  }
+
+  const diff = await runWorktreeGit(
+    dir,
+    { op: "diff", cwd: wt.path, base: "origin/main" },
+    { maxGitOutputChars: 80 },
+  );
+  expect(diff.op).toBe("diff");
+  if (diff.op === "diff") {
+    expect(diff.truncated).toBe(true);
+    expect(diff.output.startsWith("diff --git a/file-00.txt")).toBe(true);
   }
 });

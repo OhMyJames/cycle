@@ -276,3 +276,93 @@ test("_cycle/worktree/verify does not report timedOut when command exits cleanly
   expect(res.timedOut).toBe(false);
   expect(res.output).toContain("exiting cleanly");
 }, 15_000);
+
+test("active _cycle/worktree/verify is tracked in activity/update checks and killed on client disconnect and daemon close", async () => {
+  const { wt } = await setupWorktree();
+  let clock = 1_000_000;
+  const daemon = await Daemon.start({
+    dataDir: dir,
+    agents: [fakeAgent().definition],
+    now: () => clock,
+  });
+  open.push(daemon);
+  const c1 = await connectClient(daemon);
+
+  const pidAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // 1. While verify is running, daemon reports activity and refuses quietForUpdate/drainedForUpdate;
+  // disconnecting the initiating client kills its process group (including grandchildren).
+  const pidFile1 = join(wt.path, "disconnect-child.pid");
+  const running1 = verifyCall(c1, {
+    cwd: wt.path,
+    runKey: "CYC-594-track-1",
+    argv: [
+      "bun",
+      "-e",
+      `import { writeFileSync } from "node:fs";
+       const child = Bun.spawn(["bun", "-e", "setInterval(() => {}, 1000)"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+       writeFileSync(${JSON.stringify(pidFile1)}, String(child.pid));
+       await new Promise(() => {});`,
+    ],
+    timeoutMs: 30_000,
+  });
+
+  const deadline1 = Date.now() + 5_000;
+  while (!(await Bun.file(pidFile1).exists()) && Date.now() < deadline1) await Bun.sleep(20);
+  const pid1 = Number((await Bun.file(pidFile1).text()).trim());
+  expect(Number.isInteger(pid1) && pid1 > 0).toBe(true);
+  expect(pidAlive(pid1)).toBe(true);
+
+  expect(daemon.activity().length).toBeGreaterThan(0);
+  expect(await daemon.quietForUpdate(15_000)).toBe(false);
+  expect(await daemon.drainedForUpdate()).toBe(false);
+
+  c1.close();
+  await c1.closed;
+  await running1.catch(() => undefined);
+
+  const killDeadline1 = Date.now() + 5_000;
+  while (pidAlive(pid1) && Date.now() < killDeadline1) await Bun.sleep(30);
+  expect(pidAlive(pid1)).toBe(false);
+  expect(daemon.activity()).toEqual([]);
+  // Quiet window applies after worktree-exec settles; drainedForUpdate becomes true immediately.
+  expect(await daemon.drainedForUpdate()).toBe(true);
+  expect(await daemon.quietForUpdate(15_000)).toBe(false);
+  clock += 16_000;
+  expect(await daemon.quietForUpdate(15_000)).toBe(true);
+
+  // 2. daemon.close() kills any still-running worktree-exec process group.
+  const c2 = await connectClient(daemon);
+  const pidFile2 = join(wt.path, "close-child.pid");
+  const running2 = verifyCall(c2, {
+    cwd: wt.path,
+    runKey: "CYC-594-track-2",
+    argv: [
+      "bun",
+      "-e",
+      `import { writeFileSync } from "node:fs";
+       const child = Bun.spawn(["bun", "-e", "setInterval(() => {}, 1000)"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+       writeFileSync(${JSON.stringify(pidFile2)}, String(child.pid));
+       await new Promise(() => {});`,
+    ],
+    timeoutMs: 30_000,
+  });
+
+  const deadline2 = Date.now() + 5_000;
+  while (!(await Bun.file(pidFile2).exists()) && Date.now() < deadline2) await Bun.sleep(20);
+  const pid2 = Number((await Bun.file(pidFile2).text()).trim());
+  expect(pidAlive(pid2)).toBe(true);
+
+  await daemon.close();
+  await running2.catch(() => undefined);
+  const killDeadline2 = Date.now() + 5_000;
+  while (pidAlive(pid2) && Date.now() < killDeadline2) await Bun.sleep(30);
+  expect(pidAlive(pid2)).toBe(false);
+}, 20_000);

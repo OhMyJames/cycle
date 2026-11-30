@@ -44,6 +44,6 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
   registerProviders(app, core);
   registerTeam(app, core);
   registerVault(app, core);
-  registerWorktreeExec(app, core);
+  registerWorktreeExec(app, core, me);
   return app;
 };

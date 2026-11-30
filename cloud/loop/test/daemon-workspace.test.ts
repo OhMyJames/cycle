@@ -1310,6 +1310,19 @@ test("DaemonWorkspace.syncRefToDaemon skips rewinding an ahead ref and rejects m
   // Daemon's origin/main must NOT be rewound back to v1!
   expect(await runGit(daemonRepo, ["rev-parse", "refs/remotes/origin/main"])).toBe(v2);
 
+  // 1b. Also skip rewinding when daemon's origin/main is ahead at a commit that delivery.git does NOT know
+  // (e.g. someone ran a fetch directly on the daemon host), so targetSha is an ancestor of refSha on the daemon.
+  await runGit(daemonRepo, ["checkout", "-B", "local-ahead", v2]);
+  await writeFile(join(daemonRepo, "daemon-ahead.txt"), "ahead\n");
+  await runGit(daemonRepo, ["add", "daemon-ahead.txt"]);
+  await runGit(daemonRepo, ["commit", "-m", "daemon-only ahead commit"]);
+  const daemonAheadSha = await runGit(daemonRepo, ["rev-parse", "HEAD"]);
+  await runGit(daemonRepo, ["update-ref", "refs/remotes/origin/main", daemonAheadSha]);
+  const resUnknownAhead = await workspace.fetchMain(atRoot);
+  expect(resUnknownAhead.code).toBe(0);
+  // Daemon's origin/main must NOT be rewound back to v1 even though delivery.git lacks daemonAheadSha!
+  expect(await runGit(daemonRepo, ["rev-parse", "refs/remotes/origin/main"])).toBe(daemonAheadSha);
+
   // 2. If daemon's origin/main points to an unrelated commit missing from delivery.git, refuse cleanly without full-bundle fallback.
   await runGit(seed, ["push", "--force", "origin", `${v2}:refs/heads/main`]);
   await runGit(daemonRepo, ["checkout", "--orphan", "unrelated-orphan"]);
@@ -1496,3 +1509,147 @@ test("runCleanup in daemon mode cleans up a Done run whose localBranch has a leg
   expect(after?.cleanupNote).toBeNull();
   expect(existsSync(created.cwd)).toBe(false);
 }, 30_000);
+
+test("DaemonWorkspace.verify reports transport disconnects as retryable network_wait instead of failing criteria", async () => {
+  const stateDir = join(baseDir, "verify-disconnect-state");
+  const clock = new Date("2026-11-30T11:00:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false);
+  const tracker = new FakeTracker([
+    issue({
+      id: 602,
+      number: 602,
+      key: "CYC-602",
+      title: "Verify disconnect handling",
+      description: readyDescription,
+      columnId: 22,
+      labelIds: [11],
+      typeId: 20,
+    }),
+  ]);
+  const daemonWt = "/nonexistent/daemon-repo/.agents/worktree/auto/cyc-602";
+
+  // 1. DaemonWorkspace.verify marks transport errors (no numeric RPC code) as disconnected,
+  // while JSON-RPC errors (with numeric code) stay normal non-disconnected failures.
+  const disconnectWs = daemonWorkspace({
+    client: {
+      capabilities: { worktreeExec: true },
+      worktreeVerify: async () => {
+        throw new Error("connection closed");
+      },
+      worktreeGit: async () => {
+        throw new Error("unused");
+      },
+      worktreeContext: async () => {
+        throw new Error("unused");
+      },
+    },
+    exec: runCommand,
+    env: {},
+    repoRoot: "/nonexistent/daemon-repo",
+    stateDir,
+  });
+  const disconnected = await disconnectWs.verify?.({ cwd: daemonWt, timeoutMs: 5_000 }, "CYC-602", [
+    "bun",
+    "run",
+    "check",
+  ]);
+  expect(disconnected?.disconnected).toBe(true);
+
+  const rpcErrWs = daemonWorkspace({
+    client: {
+      capabilities: { worktreeExec: true },
+      worktreeVerify: async () => {
+        throw Object.assign(new Error("command not allowed"), { code: -32602 });
+      },
+      worktreeGit: async () => {
+        throw new Error("unused");
+      },
+      worktreeContext: async () => {
+        throw new Error("unused");
+      },
+    },
+    exec: runCommand,
+    env: {},
+    repoRoot: "/nonexistent/daemon-repo",
+    stateDir,
+  });
+  const rpcFailed = await rpcErrWs.verify?.({ cwd: daemonWt, timeoutMs: 5_000 }, "CYC-602", [
+    "bun",
+    "run",
+    "check",
+  ]);
+  expect(rpcFailed?.disconnected).toBeUndefined();
+
+  // 2. Inside Pipeline verify phase, persistent daemon disconnect yields retryable `network_wait`
+  // rather than marking the criterion failed with "connection closed" or burning a dev fix round.
+  const sessions = new FakeSessions(
+    {
+      dev: [done("<progress>done: edited\nnext: nothing</progress>")],
+      qa: [],
+    },
+    daemonWt,
+  );
+  let verifyAttempts = 0;
+  const ws: Workspace = {
+    fetchMain: async () => ({ code: 0, output: "", timedOut: false }),
+    push: async () => ({ code: 0, output: "", timedOut: false }),
+    fetchPrBranch: async () => ({ code: 0, output: "", timedOut: false }),
+    head: async () => ({ ok: true, sha: "c".repeat(40) }),
+    diff: async () => "diff --git a/cloud/loop/test/a.test.ts b/cloud/loop/test/a.test.ts\n",
+    changedFiles: async () => ["cloud/loop/test/a.test.ts"],
+    log: async () => "ccccccc edit\n",
+    commitSubjects: async () => "edit\n",
+    snapshot: async () => "clean",
+    status: async () => ({ ok: true, porcelain: "" }),
+    checkpoint: async () => {},
+    mergeInProgress: async () => false,
+    mergeMain: async () => ({ ok: true }),
+    abortMerge: async () => ({ ok: true }),
+    resetHard: async () => ({ ok: true }),
+    isAncestor: async () => true,
+    unmergedFiles: async () => [],
+    theirCommits: async () => [],
+    conflictMarkers: async () => ({ kind: "clean" }),
+    stage: async () => {},
+    commitMerge: async () => ({ ok: true }),
+    conflictProbe: async () => [],
+    install: async () => ({ ok: true }),
+    nodeModulesDirs: async () => ({ ok: true, dirs: [] }),
+    releaseNodeModules: async () => ({ ok: true }),
+    freeKb: async () => 1000,
+    remove: async () => "removed",
+    configClean: async () => ({ ok: true }),
+    verify: async () => {
+      verifyAttempts += 1;
+      return { code: 1, output: "connection closed", timedOut: false, disconnected: true };
+    },
+  };
+  const pipeline = new Pipeline({
+    config: config({
+      repoRoot: "/nonexistent/daemon-repo",
+      stateDir,
+      workspaceMode: "daemon",
+      maxInterruptRetries: 1,
+    }),
+    tracker,
+    sessions,
+    exec: async () => {
+      throw new Error("unexpected local exec");
+    },
+    workspace: ws,
+    store,
+    clock: { now: () => clock },
+    sleep: async () => {},
+    log: () => {},
+    env: {},
+  });
+
+  const step = await pipeline.step();
+  expect(step).toMatchObject({ status: "network_wait", key: "CYC-602" });
+  expect(verifyAttempts).toBe(2); // initial + 1 interrupt retry
+  const run = await store.load("CYC-602");
+  expect(run?.phase).toBe("verify");
+  expect(run?.round).toBe(0);
+  const criteria = await store.loadCriteria("CYC-602");
+  expect(criteria.items.every((c) => c.status === "pending")).toBe(true);
+});

@@ -178,7 +178,9 @@ export const daemonWorkspace = (deps: {
         if (
           prerequisiteRef === refName &&
           has.refSha !== null &&
-          (await isAncestorInDelivery(targetSha, has.refSha, timeoutMs))
+          (has.isAncestor === true ||
+            (has.isAncestor === undefined &&
+              (await isAncestorInDelivery(targetSha, has.refSha, timeoutMs))))
         ) {
           return { code: 0, output: "", timedOut: false };
         }
@@ -727,7 +729,14 @@ export const daemonWorkspace = (deps: {
           timeoutMs: at.timeoutMs,
         });
       } catch (error) {
-        return { code: 1, output: errText(error), timedOut: false };
+        // Distinguish transport/connection loss (no numeric JSON-RPC code) from daemon RPC rejection.
+        const disconnected = typeof (error as { code?: unknown } | null)?.code !== "number";
+        return {
+          code: 1,
+          output: errText(error),
+          timedOut: false,
+          ...(disconnected ? { disconnected: true } : {}),
+        };
       }
     },
     async stageContext(scope, files) {

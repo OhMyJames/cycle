@@ -314,19 +314,17 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
         );
       }
       if (file.workspaceMode === "daemon") {
-        // Verify daemon repo `.git/config` is clean at startup when the repository exists on the daemon host.
+        // Verify the configured repoRoot exists as a clean git repository on the daemon host at startup.
         try {
           await sessions.worktreeClient.worktreeGit({
             op: "has_commit",
             repoRoot: config.repoRoot,
           });
         } catch (error) {
-          const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason;
-          if (reason === "config_tampered") {
-            throw new Error(
-              `refusing to start: ${config.repoRoot} ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
+          const msg = error instanceof Error ? error.message : String(error);
+          throw new Error(
+            `refusing to start: daemon repository probe failed for ${config.repoRoot}: ${msg}`,
+          );
         }
       }
     }

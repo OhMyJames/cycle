@@ -767,3 +767,118 @@ test("workspaceMode daemon stages operator export via context hook while local w
   expect(await lOp.tick()).toBe(true);
   expect(existsSync(join(localState, "operator-export", "runs.json"))).toBe(true);
 });
+
+test("workspaceMode daemon stages PlanFlow candidate bodies via context RPC without writing local stateDir/plans", async () => {
+  const { existsSync } = await import("node:fs");
+  const { openLoopStore } = await import("../src/db/store.ts");
+  const { Pipeline } = await import("../src/pipeline.ts");
+  const { done, FakeSessions, FakeTracker, issue, PASS, readyDescription } = await import(
+    "./helpers.ts"
+  );
+
+  const stateDir = await mkdtemp(join(tmpdir(), "al-cfg-daemon-plan-"));
+  const clock = new Date("2026-11-30T11:30:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false);
+  const tracker = new FakeTracker([
+    issue({
+      id: 701,
+      number: 701,
+      key: "CYC-701",
+      title: "Rough backlog idea",
+      description: "Make something clear",
+      columnId: 21,
+      labelIds: [],
+      typeId: 20,
+    }),
+  ]);
+  const staged: string[] = [];
+  const daemonWt = "/nonexistent/daemon-repo/.agents/worktree/plan-2026-11-30T11-30-00-000Z";
+  const sessions = new FakeSessions(
+    {
+      dev: [],
+      qa: [],
+      triage: [
+        done(
+          '<triage>\n{"key":"CYC-701","category":"能做","priority":"medium","reason":"ready"}\n</triage>\n<order>CYC-701</order>',
+        ),
+      ],
+      shape: [
+        done(
+          `<title>Clear shaped title</title>\n<description>Opening sentence explaining what and why.\n\n${readyDescription.replace("cloud/loop/test/a.test.ts", "./cloud/loop/test/a.test.ts")}</description>\n<notes>Shaped clearly.</notes>`,
+        ),
+      ],
+      shape_qa: [done(PASS)],
+    },
+    daemonWt,
+  );
+  const pipeline = new Pipeline({
+    config: config({
+      repoRoot: "/nonexistent/daemon-repo",
+      stateDir,
+      workspaceMode: "daemon",
+      planning: {
+        labels: { pending: 40, awaitingAnswer: 41, skip: 42, fullProcess: null },
+        backlogColumn: 21,
+        epicTypeId: 17,
+        templates: { feature: "## 验收标准\n", bug: "## 现象\n" },
+        maxPending: 5,
+        intervalMinutes: 30,
+        maxSplit: 4,
+      },
+    }),
+    tracker,
+    sessions,
+    exec: async () => {
+      throw new Error("unexpected local exec in daemon mode");
+    },
+    workspace: {
+      fetchMain: async () => ({ code: 0, output: "", timedOut: false }),
+      push: async () => ({ code: 0, output: "", timedOut: false }),
+      fetchPrBranch: async () => ({ code: 0, output: "", timedOut: false }),
+      head: async () => ({ ok: true, sha: "a".repeat(40) }),
+      diff: async () => "",
+      changedFiles: async () => [],
+      log: async () => "",
+      commitSubjects: async () => "",
+      snapshot: async () => "clean",
+      status: async () => ({ ok: true, porcelain: "" }),
+      checkpoint: async () => {},
+      mergeInProgress: async () => false,
+      mergeMain: async () => ({ ok: true }),
+      abortMerge: async () => ({ ok: true }),
+      resetHard: async () => ({ ok: true }),
+      isAncestor: async () => true,
+      unmergedFiles: async () => [],
+      theirCommits: async () => [],
+      conflictMarkers: async () => ({ kind: "clean" }),
+      stage: async () => {},
+      commitMerge: async () => ({ ok: true }),
+      conflictProbe: async () => [],
+      install: async () => ({ ok: true }),
+      nodeModulesDirs: async () => ({ ok: true, dirs: [] }),
+      releaseNodeModules: async () => ({ ok: true }),
+      freeKb: async () => 1000,
+      remove: async () => "removed",
+      configClean: async () => ({ ok: true }),
+      stageContext: async (scope) => {
+        staged.push(scope);
+        return `/daemon/context/${scope}`;
+      },
+      cleanContext: async () => {},
+      readText: async () => "## 标题\n规则\n\n## 正文\n规则\n\n## 拆分一张工单\n规则\n",
+      checkPaths: async (_cwd, paths) => Object.fromEntries(paths.map((p) => [p, true])),
+    },
+    store,
+    clock: { now: () => clock },
+    log: () => {},
+    env: {},
+    planInIntake: true,
+  });
+
+  const step = await pipeline.step();
+  expect(step.status).toBe("planned");
+  expect(staged).toEqual(["plan-2026-11-30T11-30-00-000Z"]);
+  expect(
+    existsSync(join(stateDir, "plans", "2026-11-30T11-30-00-000Z", "bodies", "CYC-701.md")),
+  ).toBe(false);
+});

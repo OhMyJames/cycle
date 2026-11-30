@@ -5,7 +5,7 @@
 import type { At, Failed } from "./forge.ts";
 
 /** A command's result for the places that need the exit code and the output as they are. */
-export type Out = { code: number; output: string; timedOut: boolean };
+export type Out = { code: number; output: string; timedOut: boolean; disconnected?: boolean };
 
 export type Done = { ok: true } | Failed;
 

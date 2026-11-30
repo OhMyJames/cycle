@@ -16,7 +16,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   WORKTREE_BUNDLE_MAX_BYTES,
   WORKTREE_CONTEXT_MAX_BYTES,
@@ -33,6 +33,7 @@ import { INVALID_PARAMS, RpcError } from "./errors.ts";
 import { characterBoundary } from "./fs.ts";
 import { redactText } from "./redact.ts";
 import { within } from "./trust-file.ts";
+import type { Activity } from "./turns.ts";
 
 const SAFE_KEY = /^[A-Za-z0-9._-]{1,64}$/;
 const MANAGED_REF = /^refs\/(?:remotes\/origin|loop-pr|heads\/loop-pr)\/[A-Za-z0-9._/-]+$/;
@@ -205,26 +206,155 @@ const buildGitEnv = async (
   };
 };
 
-type SpawnResult = { code: number; out: string; err: string; timedOut: boolean };
+type SpawnResult = {
+  code: number;
+  out: string;
+  err: string;
+  timedOut: boolean;
+  truncated: boolean;
+};
 
-const readStreamTail = async (
+type TrackedProc = {
+  id: number;
+  connectionId: string | undefined;
+  label: string;
+  kill: () => void;
+  done: Promise<void>;
+};
+
+/**
+ * Tracks live worktree-exec process groups (`_cycle/worktree/verify` and `_cycle/worktree/git`) so daemon idle/update
+ * checks wait for them, and client disconnect or daemon shutdown reaps their process groups cleanly.
+ */
+export class WorktreeExecTracker {
+  readonly #now: () => number;
+  readonly #onSettled: (() => void) | undefined;
+  readonly #active = new Map<number, TrackedProc>();
+  #seq = 0;
+  #lastActive = 0;
+  #closed = false;
+
+  constructor(options: { now?: () => number; onSettled?: () => void } = {}) {
+    this.#now = options.now ?? Date.now;
+    this.#onSettled = options.onSettled;
+  }
+
+  get size(): number {
+    return this.#active.size;
+  }
+
+  get lastActive(): number {
+    return this.#lastActive;
+  }
+
+  activities(): Activity[] {
+    return [...this.#active.values()].map((entry) => ({
+      sessionId: `worktree-exec:${entry.id}`,
+      title: entry.label,
+      turn: false,
+      pending: 0,
+      background: 1,
+      queued: 0,
+    }));
+  }
+
+  register(entry: {
+    connectionId?: string | undefined;
+    label: string;
+    kill: () => void;
+    done: Promise<void>;
+  }): () => void {
+    const id = ++this.#seq;
+    if (this.#closed) {
+      entry.kill();
+      return () => undefined;
+    }
+    this.#active.set(id, {
+      id,
+      connectionId: entry.connectionId,
+      label: entry.label,
+      kill: entry.kill,
+      done: entry.done,
+    });
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.#active.delete(id);
+      this.#lastActive = this.#now();
+      if (this.#active.size === 0) this.#onSettled?.();
+    };
+  }
+
+  abortConnection(connectionId: string): void {
+    for (const entry of [...this.#active.values()]) {
+      if (entry.connectionId === connectionId) entry.kill();
+    }
+  }
+
+  async closeAll(): Promise<void> {
+    this.#closed = true;
+    const pending: Promise<void>[] = [];
+    for (const entry of [...this.#active.values()]) {
+      entry.kill();
+      pending.push(entry.done);
+    }
+    if (pending.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolveWait) => {
+        timer = setTimeout(resolveWait, KILL_GRACE_MS + 1_500);
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export type ExecTracking = {
+  tracker?: WorktreeExecTracker;
+  connectionId?: string;
+};
+
+const readStream = async (
   stream: ReadableStream<Uint8Array>,
   maxChars: number,
-  onUpdate: (text: string) => void,
+  mode: "head" | "tail",
+  onUpdate: (text: string, truncated: boolean) => void,
 ): Promise<void> => {
   const decoder = new TextDecoder();
   let text = "";
+  let truncated = false;
+  const push = (chunkText: string) => {
+    if (chunkText === "") return;
+    if (mode === "head") {
+      if (text.length < maxChars) {
+        const remaining = maxChars - text.length;
+        if (chunkText.length <= remaining) {
+          text += chunkText;
+        } else {
+          text += chunkText.slice(0, remaining);
+          truncated = true;
+        }
+      } else {
+        truncated = true;
+      }
+    } else {
+      text += chunkText;
+      if (text.length > maxChars) {
+        text = text.slice(text.length - maxChars);
+        truncated = true;
+      }
+    }
+    onUpdate(text, truncated);
+  };
   try {
     for await (const chunk of stream) {
-      text += decoder.decode(chunk, { stream: true });
-      if (text.length > maxChars) text = text.slice(text.length - maxChars);
-      onUpdate(text);
+      push(decoder.decode(chunk, { stream: true }));
     }
-    text += decoder.decode();
-    if (text.length > maxChars) text = text.slice(text.length - maxChars);
-    onUpdate(text);
+    push(decoder.decode());
   } catch {
-    // Stream aborted when process group was reaped; keep whatever tail was already read.
+    // Stream aborted when process group was reaped; keep whatever was already read.
   }
 };
 
@@ -250,6 +380,10 @@ const spawnIsolated = async (
     env: Record<string, string>;
     timeoutMs: number;
     maxChars: number;
+    keep?: "head" | "tail";
+    tracker?: WorktreeExecTracker;
+    connectionId?: string;
+    label?: string;
   },
 ): Promise<SpawnResult> => {
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
@@ -263,11 +397,29 @@ const spawnIsolated = async (
       detached: true,
     });
   } catch (error) {
-    return { code: 127, out: "", err: String(error), timedOut: false };
+    return { code: 127, out: "", err: String(error), timedOut: false, truncated: false };
   }
   let timedOut = false;
+  let aborted = false;
   let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+  let abortForceTimer: ReturnType<typeof setTimeout> | undefined;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  let resolveDone!: () => void;
+  const done = new Promise<void>((r) => {
+    resolveDone = r;
+  });
+  const abort = () => {
+    if (aborted) return;
+    aborted = true;
+    killGroup(proc, "SIGTERM");
+    abortForceTimer = setTimeout(() => killGroup(proc, "SIGKILL"), KILL_GRACE_MS);
+  };
+  const unregister = options.tracker?.register({
+    connectionId: options.connectionId,
+    label: options.label ?? argv[0],
+    kill: abort,
+    done,
+  });
   const timer = setTimeout(() => {
     timedOut = true;
     killGroup(proc, "SIGTERM");
@@ -275,43 +427,55 @@ const spawnIsolated = async (
   }, options.timeoutMs);
   let out = "";
   let err = "";
+  let outTruncated = false;
+  let errTruncated = false;
+  const mode = options.keep ?? "tail";
   try {
     const reading = Promise.all([
-      readStreamTail(proc.stdout, options.maxChars, (text) => {
+      readStream(proc.stdout, options.maxChars, mode, (text, trunc) => {
         out = text;
+        outTruncated = trunc;
       }),
-      readStreamTail(proc.stderr, options.maxChars, (text) => {
+      readStream(proc.stderr, options.maxChars, mode, (text, trunc) => {
         err = text;
+        errTruncated = trunc;
       }),
     ]);
     await proc.exited;
     clearTimeout(timer);
     if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
-    if (timedOut) {
-      // Ensure any lingering grandchildren in the process group are gone too.
+    if (abortForceTimer !== undefined) clearTimeout(abortForceTimer);
+    if (timedOut || aborted) {
+      // Ensure any lingering grandchildren in the process group are gone immediately.
+      killGroup(proc, "SIGKILL");
+    } else {
+      // A grandchild that outlives the command may hold stdout/stderr open: wait briefly for buffered output, then
+      // reap the entire process group while preserving everything read so far.
+      await Promise.race([
+        reading,
+        new Promise<void>((resolveGrace) => {
+          graceTimer = setTimeout(resolveGrace, 2_000);
+        }),
+      ]);
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
       killGroup(proc, "SIGKILL");
     }
-    // A grandchild that outlives the command may hold stdout/stderr open: wait briefly for buffered tail, then reap
-    // the entire process group while preserving everything read so far.
-    await Promise.race([
-      reading,
-      new Promise<void>((resolveGrace) => {
-        graceTimer = setTimeout(resolveGrace, 2_000);
-      }),
-    ]);
-    if (graceTimer !== undefined) clearTimeout(graceTimer);
-    killGroup(proc, "SIGKILL");
     void reading.catch(() => undefined);
     return {
       code: proc.exitCode ?? 1,
       out,
       err,
       timedOut,
+      truncated: outTruncated || errTruncated,
     };
   } finally {
     clearTimeout(timer);
     if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
+    if (abortForceTimer !== undefined) clearTimeout(abortForceTimer);
     if (graceTimer !== undefined) clearTimeout(graceTimer);
+    killGroup(proc, "SIGKILL");
+    unregister?.();
+    resolveDone();
   }
 };
 
@@ -320,12 +484,17 @@ const runHardenedGit = async (
   cwd: string,
   args: readonly string[],
   timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+  options: ExecTracking & { maxChars?: number; keep?: "head" | "tail"; label?: string } = {},
 ): Promise<SpawnResult> =>
   spawnIsolated(["git", "-C", cwd, ...GIT_SAFE, ...args], {
     cwd,
     env: await buildGitEnv(dataDir),
     timeoutMs,
-    maxChars: MAX_GIT_OUTPUT,
+    maxChars: options.maxChars ?? MAX_GIT_OUTPUT,
+    keep: options.keep ?? "head",
+    ...(options.tracker !== undefined ? { tracker: options.tracker } : {}),
+    ...(options.connectionId !== undefined ? { connectionId: options.connectionId } : {}),
+    label: options.label ?? `git:${args[0] ?? "op"}`,
   });
 
 const lines = (text: string): string[] =>
@@ -333,6 +502,12 @@ const lines = (text: string): string[] =>
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "");
+
+const completeLines = (text: string, truncated: boolean): string[] => {
+  if (!truncated) return lines(text);
+  const lastNl = text.lastIndexOf("\n");
+  return lastNl === -1 ? [] : lines(text.slice(0, lastNl));
+};
 
 type ListedWorktree = { path: string; branch?: string };
 
@@ -670,6 +845,7 @@ const withRepoLock = async <T>(repoRoot: string, fn: () => Promise<T>): Promise<
 export const runWorktreeVerify = async (
   dataDir: string,
   params: WorktreeVerifyParams,
+  tracking: ExecTracking = {},
 ): Promise<WorktreeVerifyResult> => {
   const runKey = assertSafeKey(params.runKey, "invalid_run_key");
   const wt = await resolveManagedWorktree(dataDir, params.cwd);
@@ -684,6 +860,10 @@ export const runWorktreeVerify = async (
     env,
     timeoutMs: params.timeoutMs,
     maxChars: MAX_VERIFY_OUTPUT,
+    keep: "tail",
+    ...(tracking.tracker !== undefined ? { tracker: tracking.tracker } : {}),
+    ...(tracking.connectionId !== undefined ? { connectionId: tracking.connectionId } : {}),
+    label: `verify:${runKey}`,
   });
   let combined = `${res.out}${res.err}`;
   if (combined.length > MAX_VERIFY_OUTPUT) {
@@ -709,34 +889,41 @@ const doneOf = <Op extends string>(
 export const runWorktreeGit = async (
   dataDir: string,
   params: WorktreeGitParams,
-  options: { maxBundleBytes?: number } = {},
+  options: ExecTracking & { maxBundleBytes?: number; maxGitOutputChars?: number } = {},
 ): Promise<WorktreeGitResult> => {
   const timeoutMs = params.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
   const maxBundleBytes = options.maxBundleBytes ?? WORKTREE_BUNDLE_MAX_BYTES;
+  const gitOpts = {
+    ...(options.tracker !== undefined ? { tracker: options.tracker } : {}),
+    ...(options.connectionId !== undefined ? { connectionId: options.connectionId } : {}),
+    ...(options.maxGitOutputChars !== undefined ? { maxChars: options.maxGitOutputChars } : {}),
+  };
+  const git = (cwd: string, args: readonly string[]) =>
+    runHardenedGit(dataDir, cwd, args, timeoutMs, gitOpts);
 
   switch (params.op) {
     case "has_commit": {
       const root = await resolveRepoRoot(dataDir, params.repoRoot);
       await assertCleanMainRepoConfig(root);
       const targetRef = params.ref ?? "refs/remotes/origin/main";
-      const refRes = await runHardenedGit(
-        dataDir,
-        root,
-        ["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`],
-        timeoutMs,
-      );
+      const refRes = await git(root, ["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`]);
       const refSha = refRes.code === 0 ? refRes.out.trim() : null;
       let exists = refSha !== null;
+      let isAncestor: boolean | undefined;
       if (params.sha !== undefined) {
-        const hasRes = await runHardenedGit(
-          dataDir,
-          root,
-          ["cat-file", "-e", `${params.sha}^{commit}`],
-          timeoutMs,
-        );
+        const hasRes = await git(root, ["cat-file", "-e", `${params.sha}^{commit}`]);
         exists = hasRes.code === 0;
+        if (exists && refSha !== null) {
+          const anc = await git(root, ["merge-base", "--is-ancestor", params.sha, refSha]);
+          isAncestor = anc.code === 0;
+        }
       }
-      return { op: "has_commit", exists, refSha };
+      return {
+        op: "has_commit",
+        exists,
+        refSha,
+        ...(isAncestor !== undefined ? { isAncestor } : {}),
+      };
     }
 
     case "import_bundle": {
@@ -746,21 +933,11 @@ export const runWorktreeGit = async (
       return withRepoLock(root, async () => {
         if (params.bundleBase64 === undefined) {
           for (const { src, dst } of params.refs) {
-            const rev = await runHardenedGit(
-              dataDir,
-              root,
-              ["rev-parse", "--verify", "--quiet", `${src}^{commit}`],
-              timeoutMs,
-            );
+            const rev = await git(root, ["rev-parse", "--verify", "--quiet", `${src}^{commit}`]);
             if (rev.code !== 0) {
               throw execError("invalid_bundle", `Commit ${src} does not exist in repository`);
             }
-            const upd = await runHardenedGit(
-              dataDir,
-              root,
-              ["update-ref", dst, rev.out.trim()],
-              timeoutMs,
-            );
+            const upd = await git(root, ["update-ref", dst, rev.out.trim()]);
             if (upd.code !== 0) {
               throw execError(
                 "invalid_bundle",
@@ -784,24 +961,14 @@ export const runWorktreeGit = async (
 
         return withTempBundle(dataDir, "import", async (tmpFile) => {
           await writeFile(tmpFile, bytes, { mode: 0o600 });
-          const verified = await runHardenedGit(
-            dataDir,
-            root,
-            ["bundle", "verify", tmpFile],
-            timeoutMs,
-          );
+          const verified = await git(root, ["bundle", "verify", tmpFile]);
           if (verified.code !== 0) {
             throw execError(
               "invalid_bundle",
               `Bundle verification failed: ${redactText(`${verified.out}${verified.err}`).trim()}`,
             );
           }
-          const unbundled = await runHardenedGit(
-            dataDir,
-            root,
-            ["bundle", "unbundle", tmpFile],
-            timeoutMs,
-          );
+          const unbundled = await git(root, ["bundle", "unbundle", tmpFile]);
           if (unbundled.code !== 0) {
             throw execError(
               "invalid_bundle",
@@ -819,18 +986,13 @@ export const runWorktreeGit = async (
           for (const { src, dst } of params.refs) {
             let sha = bundleRefs.get(src);
             if (sha === undefined) {
-              const rev = await runHardenedGit(
-                dataDir,
-                root,
-                ["rev-parse", "--verify", "--quiet", `${src}^{commit}`],
-                timeoutMs,
-              );
+              const rev = await git(root, ["rev-parse", "--verify", "--quiet", `${src}^{commit}`]);
               if (rev.code === 0) sha = rev.out.trim();
             }
             if (sha === undefined) {
               throw execError("invalid_bundle", `Source ref ${src} not found in bundle`);
             }
-            const upd = await runHardenedGit(dataDir, root, ["update-ref", dst, sha], timeoutMs);
+            const upd = await git(root, ["update-ref", dst, sha]);
             if (upd.code !== 0) {
               throw execError(
                 "invalid_bundle",
@@ -867,8 +1029,8 @@ export const runWorktreeGit = async (
           `Worktree ${params.worktree} is outside the managed .agents/worktree directory`,
         );
       }
-      // Confine branch deletions to this worktree's own branch or `worktree-`-prefixed local branches before mutating.
-      const listed = await runHardenedGit(dataDir, root, ["worktree", "list", "--porcelain"]);
+      // Confine branch deletions strictly to this worktree's own checked-out branch or its exact `worktree-<relPath>` branch.
+      const listed = await git(root, ["worktree", "list", "--porcelain"]);
       let worktreeBranch: string | undefined;
       if (listed.code === 0) {
         for (const entry of parseWorktreeList(listed.out)) {
@@ -879,8 +1041,10 @@ export const runWorktreeGit = async (
           }
         }
       }
+      const relWt = relative(realBase, resolvedWt).replaceAll("\\", "/");
+      const expectedBranch = `worktree-${relWt}`;
       for (const branch of params.branches) {
-        if (!branch.startsWith("worktree-") && branch !== worktreeBranch) {
+        if (branch !== worktreeBranch && branch !== expectedBranch) {
           throw execError(
             "invalid_path",
             `Refusing to delete branch outside worktree scope: ${branch}`,
@@ -893,35 +1057,30 @@ export const runWorktreeGit = async (
       );
       if (existsOnDisk) {
         if (params.force !== true) {
-          const st = await runHardenedGit(
-            dataDir,
-            resolvedWt,
-            ["status", "--porcelain"],
-            timeoutMs,
-          );
+          const st = await git(resolvedWt, ["status", "--porcelain"]);
           if (st.code !== 0) return { op: "remove", status: "failed" };
           if (st.out.trim() !== "") return { op: "remove", status: "dirty" };
         }
-        const removed = await runHardenedGit(
-          dataDir,
-          root,
-          ["worktree", "remove", ...(params.force === true ? ["--force"] : []), resolvedWt],
-          timeoutMs,
-        );
+        const removed = await git(root, [
+          "worktree",
+          "remove",
+          ...(params.force === true ? ["--force"] : []),
+          resolvedWt,
+        ]);
         if (removed.code !== 0) return { op: "remove", status: "failed" };
       } else {
-        const pruned = await runHardenedGit(dataDir, root, ["worktree", "prune"], timeoutMs);
+        const pruned = await git(root, ["worktree", "prune"]);
         if (pruned.code !== 0) return { op: "remove", status: "failed" };
       }
       for (const branch of params.branches) {
-        const exists = await runHardenedGit(
-          dataDir,
-          root,
-          ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
-          timeoutMs,
-        );
+        const exists = await git(root, [
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          `refs/heads/${branch}`,
+        ]);
         if (exists.code !== 0) continue;
-        const deleted = await runHardenedGit(dataDir, root, ["branch", "-D", branch], timeoutMs);
+        const deleted = await git(root, ["branch", "-D", branch]);
         if (deleted.code !== 0) return { op: "remove", status: "failed" };
       }
       if (params.runKey !== undefined) {
@@ -945,61 +1104,56 @@ export const runWorktreeGit = async (
 
   switch (params.op) {
     case "head": {
-      const r = await runHardenedGit(dataDir, wt.path, ["rev-parse", "HEAD"], timeoutMs);
+      const r = await git(wt.path, ["rev-parse", "HEAD"]);
       return r.code === 0
         ? { op: "head", ok: true, sha: r.out.trim() }
         : { op: "head", ok: false, error: redactText(`${r.out}${r.err}`) };
     }
 
     case "diff": {
-      const r = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["diff", "--no-ext-diff", "--no-textconv", `${params.base}...HEAD`],
-        timeoutMs,
-      );
-      return { op: "diff", output: r.out };
+      const r = await git(wt.path, [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        `${params.base}...HEAD`,
+      ]);
+      return { op: "diff", output: r.out, ...(r.truncated ? { truncated: true } : {}) };
     }
 
     case "changed_files": {
-      const r = await runHardenedGit(
-        dataDir,
-        wt.path,
-        [
-          "diff",
-          "--no-ext-diff",
-          "--name-only",
-          ...(params.filter !== undefined ? [`--diff-filter=${params.filter}`] : []),
-          `${params.base}...HEAD`,
-        ],
-        timeoutMs,
-      );
-      return { op: "changed_files", files: lines(r.out) };
+      const r = await git(wt.path, [
+        "diff",
+        "--no-ext-diff",
+        "--name-only",
+        ...(params.filter !== undefined ? [`--diff-filter=${params.filter}`] : []),
+        `${params.base}...HEAD`,
+      ]);
+      return {
+        op: "changed_files",
+        files: completeLines(r.out, r.truncated),
+        ...(r.truncated ? { truncated: true } : {}),
+      };
     }
 
     case "log": {
-      const r = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["log", "--oneline", `${params.base}..HEAD`],
-        timeoutMs,
-      );
-      return { op: "log", output: r.out };
+      const r = await git(wt.path, ["log", "--oneline", `${params.base}..HEAD`]);
+      return { op: "log", output: r.out, ...(r.truncated ? { truncated: true } : {}) };
     }
 
     case "commit_subjects": {
-      const r = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["log", "--reverse", "--no-merges", "--format=%s", `${params.base}..HEAD`],
-        timeoutMs,
-      );
-      return { op: "commit_subjects", output: r.out };
+      const r = await git(wt.path, [
+        "log",
+        "--reverse",
+        "--no-merges",
+        "--format=%s",
+        `${params.base}..HEAD`,
+      ]);
+      return { op: "commit_subjects", output: r.out, ...(r.truncated ? { truncated: true } : {}) };
     }
 
     case "snapshot": {
-      const head = await runHardenedGit(dataDir, wt.path, ["rev-parse", "HEAD"], timeoutMs);
-      const status = await runHardenedGit(dataDir, wt.path, ["status", "--porcelain"], timeoutMs);
+      const head = await git(wt.path, ["rev-parse", "HEAD"]);
+      const status = await git(wt.path, ["status", "--porcelain"]);
       if (head.code !== 0 || status.code !== 0) {
         return {
           op: "snapshot",
@@ -1010,7 +1164,7 @@ export const runWorktreeGit = async (
     }
 
     case "status": {
-      const r = await runHardenedGit(dataDir, wt.path, ["status", "--porcelain"], timeoutMs);
+      const r = await git(wt.path, ["status", "--porcelain"]);
       return r.code === 0
         ? { op: "status", ok: true, porcelain: r.out }
         : { op: "status", ok: false, error: redactText(`${r.out}${r.err}`) };
@@ -1022,6 +1176,9 @@ export const runWorktreeGit = async (
         env: pickBaseEnv(process.env),
         timeoutMs: Math.min(timeoutMs, 10_000),
         maxChars: 4096,
+        ...(options.tracker !== undefined ? { tracker: options.tracker } : {}),
+        ...(options.connectionId !== undefined ? { connectionId: options.connectionId } : {}),
+        label: "git:free_kb",
       });
       if (res.code !== 0 || res.timedOut) return { op: "free_kb", freeKb: null };
       const rows = res.out.trim().split("\n");
@@ -1035,17 +1192,22 @@ export const runWorktreeGit = async (
     }
 
     case "node_modules_dirs": {
-      const status = await runHardenedGit(dataDir, wt.path, ["status", "--porcelain"], timeoutMs);
+      const status = await git(wt.path, ["status", "--porcelain"]);
       if (status.code !== 0) return { op: "node_modules_dirs", ok: false, reason: "status_failed" };
       if (status.out.trim() !== "") return { op: "node_modules_dirs", ok: false, reason: "dirty" };
-      const listed = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
-        timeoutMs,
-      );
+      const listed = await git(wt.path, [
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+      ]);
       if (listed.code !== 0) return { op: "node_modules_dirs", ok: false, reason: "list_failed" };
-      const dirs = listed.out
+      const rawOut = listed.truncated
+        ? listed.out.slice(0, Math.max(0, listed.out.lastIndexOf("\0")))
+        : listed.out;
+      const dirs = rawOut
         .split("\0")
         .map((entry) => entry.trim().replace(/\/+$/, ""))
         .filter(
@@ -1067,12 +1229,25 @@ export const runWorktreeGit = async (
         env: buildVerifyEnv(dirs),
         timeoutMs: params.timeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS,
         maxChars: MAX_VERIFY_OUTPUT,
+        keep: "tail",
+        ...(options.tracker !== undefined ? { tracker: options.tracker } : {}),
+        ...(options.connectionId !== undefined ? { connectionId: options.connectionId } : {}),
+        label: `install:${runKey}`,
       });
       return doneOf("install", res);
     }
 
     case "release_node_modules": {
-      const targets: string[] = [];
+      type ValidatedTarget = {
+        dir: string;
+        target: string;
+        parentPath: string;
+        parentDev: number | undefined;
+        parentIno: number | undefined;
+        targetDev: number | undefined;
+        targetIno: number | undefined;
+      };
+      const targets: ValidatedTarget[] = [];
       for (const dir of params.dirs) {
         assertSafeRelativePath(dir);
         const trimmed = dir.replace(/\/+$/, "");
@@ -1088,18 +1263,55 @@ export const runWorktreeGit = async (
         if (linkInfo?.isSymbolicLink()) {
           throw execError("invalid_path", `Refusing to remove symlinked node_modules: ${dir}`);
         }
-        const parentReal = await resolveWithExistingAncestor(dirname(candidate));
+        const parentPath = dirname(candidate);
+        const parentLink = await lstat(parentPath).catch(() => undefined);
+        if (parentLink?.isSymbolicLink()) {
+          throw execError("invalid_path", `Directory parent is a symlink: ${dir}`);
+        }
+        const parentReal = await resolveWithExistingAncestor(parentPath);
         if (!within(parentReal, wt.path)) {
           throw execError("invalid_path", `Directory parent escapes worktree via symlink: ${dir}`);
         }
-        targets.push(candidate);
+        targets.push({
+          dir,
+          target: candidate,
+          parentPath,
+          parentDev: parentLink?.dev,
+          parentIno: parentLink?.ino,
+          targetDev: linkInfo?.dev,
+          targetIno: linkInfo?.ino,
+        });
       }
       try {
-        for (const target of targets) {
-          await rm(target, { recursive: true, force: true });
+        for (const item of targets) {
+          // Re-verify parent & target identity immediately before rm to narrow TOCTOU symlink swaps.
+          const curTarget = await lstat(item.target).catch(() => undefined);
+          if (curTarget === undefined) continue;
+          if (
+            curTarget.isSymbolicLink() ||
+            (item.targetDev !== undefined &&
+              (curTarget.dev !== item.targetDev || curTarget.ino !== item.targetIno))
+          ) {
+            throw execError("invalid_path", `Target changed before removal: ${item.dir}`);
+          }
+          const curParent = await lstat(item.parentPath).catch(() => undefined);
+          if (
+            curParent === undefined ||
+            curParent.isSymbolicLink() ||
+            (item.parentDev !== undefined &&
+              (curParent.dev !== item.parentDev || curParent.ino !== item.parentIno))
+          ) {
+            throw execError("invalid_path", `Parent changed before removal: ${item.dir}`);
+          }
+          const curParentReal = await realpath(item.parentPath).catch(() => undefined);
+          if (curParentReal === undefined || !within(curParentReal, wt.path)) {
+            throw execError("invalid_path", `Parent escapes worktree before removal: ${item.dir}`);
+          }
+          await rm(item.target, { recursive: true, force: true });
         }
         return { op: "release_node_modules", ok: true };
       } catch (error) {
+        if (error instanceof RpcError) throw error;
         return {
           op: "release_node_modules",
           ok: false,
@@ -1110,112 +1322,88 @@ export const runWorktreeGit = async (
 
     case "checkpoint": {
       await assertCleanRepoConfig(wt);
-      const dirty = await runHardenedGit(dataDir, wt.path, ["status", "--porcelain"], timeoutMs);
+      const dirty = await git(wt.path, ["status", "--porcelain"]);
       if (dirty.code !== 0 || dirty.out.trim() === "") {
         return { op: "checkpoint", committed: false };
       }
-      const added = await runHardenedGit(dataDir, wt.path, ["add", "-A"], timeoutMs);
+      const added = await git(wt.path, ["add", "-A"]);
       if (added.code !== 0) return { op: "checkpoint", committed: false };
-      const committed = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["commit", "-m", params.message],
-        timeoutMs,
-      );
+      const committed = await git(wt.path, ["commit", "-m", params.message]);
       return { op: "checkpoint", committed: committed.code === 0 };
     }
 
     case "merge_state": {
-      const head = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-        timeoutMs,
-      );
-      const unmerged = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["diff", "--no-ext-diff", "--name-only", "--diff-filter=U"],
-        timeoutMs,
-      );
+      const head = await git(wt.path, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+      const unmerged = await git(wt.path, [
+        "diff",
+        "--no-ext-diff",
+        "--name-only",
+        "--diff-filter=U",
+      ]);
       return {
         op: "merge_state",
         inProgress: head.code === 0,
-        unmergedFiles: lines(unmerged.out),
+        unmergedFiles: completeLines(unmerged.out, unmerged.truncated),
       };
     }
 
     case "merge_base": {
       await assertCleanRepoConfig(wt);
-      const r = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["merge", "--no-edit", params.base],
-        timeoutMs,
-      );
+      const r = await git(wt.path, ["merge", "--no-edit", params.base]);
       return doneOf("merge_base", r);
     }
 
     case "abort_merge": {
       await assertCleanRepoConfig(wt);
-      const r = await runHardenedGit(dataDir, wt.path, ["merge", "--abort"], timeoutMs);
+      const r = await git(wt.path, ["merge", "--abort"]);
       return doneOf("abort_merge", r);
     }
 
     case "reset_hard": {
       await assertCleanRepoConfig(wt);
-      const r = await runHardenedGit(dataDir, wt.path, ["reset", "--hard", params.sha], timeoutMs);
+      const r = await git(wt.path, ["reset", "--hard", params.sha]);
       return doneOf("reset_hard", r);
     }
 
     case "is_ancestor": {
-      const r = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["merge-base", "--is-ancestor", params.ref, "HEAD"],
-        timeoutMs,
-      );
+      const r = await git(wt.path, ["merge-base", "--is-ancestor", params.ref, "HEAD"]);
       return { op: "is_ancestor", isAncestor: r.code === 0 };
     }
 
     case "their_commits": {
       for (const file of params.files) assertSafeRelativePath(file);
-      const r = await runHardenedGit(
-        dataDir,
-        wt.path,
-        [
-          "--literal-pathspecs",
-          "log",
-          "--format=%s",
-          `${params.preMergeSha}..${params.base}`,
-          "--",
-          ...params.files,
-        ],
-        timeoutMs,
-      );
-      return { op: "their_commits", subjects: lines(r.out) };
+      const r = await git(wt.path, [
+        "--literal-pathspecs",
+        "log",
+        "--format=%s",
+        `${params.preMergeSha}..${params.base}`,
+        "--",
+        ...params.files,
+      ]);
+      return { op: "their_commits", subjects: completeLines(r.out, r.truncated) };
     }
 
     case "conflict_markers": {
       if (params.files.length === 0) return { op: "conflict_markers", kind: "clean" };
       for (const file of params.files) await assertConfinedFile(wt.path, file);
-      const r = await runHardenedGit(
-        dataDir,
-        wt.path,
-        [
-          "--literal-pathspecs",
-          "grep",
-          "--no-index",
-          "-l",
-          "-E",
-          "-e",
-          `^(${"<".repeat(7)}|${">".repeat(7)})( |$)`,
-          "--",
-          ...params.files,
-        ],
-        timeoutMs,
-      );
-      if (r.code === 0) return { op: "conflict_markers", kind: "found", files: lines(r.out) };
+      const r = await git(wt.path, [
+        "--literal-pathspecs",
+        "grep",
+        "--no-index",
+        "-l",
+        "-E",
+        "-e",
+        `^(${"<".repeat(7)}|${">".repeat(7)})( |$)`,
+        "--",
+        ...params.files,
+      ]);
+      if (r.code === 0) {
+        return {
+          op: "conflict_markers",
+          kind: "found",
+          files: completeLines(r.out, r.truncated),
+        };
+      }
       if (r.code === 1) return { op: "conflict_markers", kind: "clean" };
       return { op: "conflict_markers", kind: "error", output: redactText(`${r.out}${r.err}`) };
     }
@@ -1223,40 +1411,35 @@ export const runWorktreeGit = async (
     case "stage": {
       await assertCleanRepoConfig(wt);
       for (const file of params.files) await assertConfinedFile(wt.path, file);
-      const r = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["--literal-pathspecs", "add", "-A", "--", ...params.files],
-        timeoutMs,
-      );
+      const r = await git(wt.path, ["--literal-pathspecs", "add", "-A", "--", ...params.files]);
       return doneOf("stage", r);
     }
 
     case "commit_merge": {
       await assertCleanRepoConfig(wt);
-      const r = await runHardenedGit(dataDir, wt.path, ["commit", "--no-edit"], timeoutMs);
+      const r = await git(wt.path, ["commit", "--no-edit"]);
       return doneOf("commit_merge", r);
     }
 
     case "conflict_probe": {
-      const merged = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", params.base],
-        timeoutMs,
-      );
+      const merged = await git(wt.path, [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "HEAD",
+        params.base,
+      ]);
       if (merged.code !== 1) return { op: "conflict_probe", files: [] };
-      return { op: "conflict_probe", files: lines(merged.out.split("\n").slice(1).join("\n")) };
+      return {
+        op: "conflict_probe",
+        files: completeLines(merged.out.split("\n").slice(1).join("\n"), merged.truncated),
+      };
     }
 
     case "export_bundle": {
       await assertCleanRepoConfig(wt);
-      const headRes = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["rev-parse", "--verify", "HEAD"],
-        timeoutMs,
-      );
+      const headRes = await git(wt.path, ["rev-parse", "--verify", "HEAD"]);
       if (headRes.code !== 0) {
         throw execError(
           "invalid_bundle",
@@ -1264,34 +1447,19 @@ export const runWorktreeGit = async (
         );
       }
       const headSha = headRes.out.trim();
-      const baseRes = await runHardenedGit(
-        dataDir,
-        wt.path,
-        ["rev-parse", "--verify", "--quiet", `${params.baseRef}^{commit}`],
-        timeoutMs,
-      );
+      const baseRes = await git(wt.path, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        `${params.baseRef}^{commit}`,
+      ]);
       if (baseRes.code !== 0) {
         throw execError("invalid_bundle", `Base ref does not exist: ${params.baseRef}`);
       }
       const [changedRes, subjectsRes, countRes] = await Promise.all([
-        runHardenedGit(
-          dataDir,
-          wt.path,
-          ["diff", "--no-ext-diff", "--name-only", `${params.baseRef}...HEAD`],
-          timeoutMs,
-        ),
-        runHardenedGit(
-          dataDir,
-          wt.path,
-          ["log", "--reverse", "--no-merges", "--format=%s", `${params.baseRef}..HEAD`],
-          timeoutMs,
-        ),
-        runHardenedGit(
-          dataDir,
-          wt.path,
-          ["rev-list", "--count", `${params.baseRef}..HEAD`],
-          timeoutMs,
-        ),
+        git(wt.path, ["diff", "--no-ext-diff", "--name-only", `${params.baseRef}...HEAD`]),
+        git(wt.path, ["log", "--reverse", "--no-merges", "--format=%s", `${params.baseRef}..HEAD`]),
+        git(wt.path, ["rev-list", "--count", `${params.baseRef}..HEAD`]),
       ]);
       const commitCount = Number(countRes.out.trim());
       if (countRes.code === 0 && commitCount === 0) {
@@ -1299,17 +1467,17 @@ export const runWorktreeGit = async (
           op: "export_bundle",
           headSha,
           bundleBase64: "",
-          changedFiles: lines(changedRes.out),
+          changedFiles: completeLines(changedRes.out, changedRes.truncated),
           commitSubjects: subjectsRes.out,
         };
       }
       return withTempBundle(dataDir, "export", async (tmpFile) => {
-        const created = await runHardenedGit(
-          dataDir,
-          wt.path,
-          ["bundle", "create", tmpFile, `${params.baseRef}..HEAD`],
-          timeoutMs,
-        );
+        const created = await git(wt.path, [
+          "bundle",
+          "create",
+          tmpFile,
+          `${params.baseRef}..HEAD`,
+        ]);
         if (created.code !== 0) {
           throw execError(
             "invalid_bundle",
@@ -1328,7 +1496,7 @@ export const runWorktreeGit = async (
           op: "export_bundle",
           headSha,
           bundleBase64: bytes.toString("base64"),
-          changedFiles: lines(changedRes.out),
+          changedFiles: completeLines(changedRes.out, changedRes.truncated),
           commitSubjects: subjectsRes.out,
         };
       });
@@ -1347,19 +1515,31 @@ export const runWorktreeContext = async (
       const scope = assertSafeKey(params.scope, "invalid_scope");
       const entries = Object.entries(params.files);
       let totalBytes = 0;
+      const fileKeys = new Set<string>();
+      const dirPrefixes = new Set<string>();
       for (const [key, content] of entries) {
+        const parts = key.split("/");
         if (
           key.startsWith("/") ||
           key.endsWith("/") ||
           key.includes("\\") ||
           hasControlChar(key) ||
-          key.split("/").some((part) => part === "" || part === "." || part === "..")
+          parts.some((part) => part === "" || part === "." || part === "..")
         ) {
           throw execError("invalid_path", `Invalid context file path: ${key}`);
+        }
+        fileKeys.add(key);
+        for (let i = 1; i < parts.length; i += 1) {
+          dirPrefixes.add(parts.slice(0, i).join("/"));
         }
         totalBytes += Buffer.byteLength(content, "utf8");
         if (totalBytes > WORKTREE_CONTEXT_MAX_BYTES) {
           throw execError("too_large", "Staged context files exceed size limit");
+        }
+      }
+      for (const key of fileKeys) {
+        if (dirPrefixes.has(key)) {
+          throw execError("invalid_path", `Conflicting file and directory context key: ${key}`);
         }
       }
       const dir = executorContextDir(dataDir, scope);
@@ -1398,17 +1578,35 @@ export const runWorktreeContext = async (
       }
       const { real } = await assertConfinedFile(wt.path, params.path, { requireExisting: true });
       if (real === undefined) throw execError("not_found", `File not found: ${params.path}`);
-      const preInfo = await stat(real).catch(() => undefined);
+      const preInfo = await lstat(real).catch(() => undefined);
       if (preInfo === undefined) throw execError("not_found", `File not found: ${params.path}`);
       if (!preInfo.isFile()) {
         throw execError("invalid_path", `Not a regular file: ${params.path}`);
       }
-      const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
-      const handle = await open(real, openFlags);
+      const openFlags =
+        fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+      let handle: Awaited<ReturnType<typeof open>>;
+      try {
+        handle = await open(real, openFlags);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") throw execError("not_found", `File not found: ${params.path}`);
+        if (code === "ELOOP") {
+          throw execError("invalid_path", `Refusing to follow symlink during read: ${params.path}`);
+        }
+        throw execError("invalid_path", `Cannot open file: ${params.path}`);
+      }
       try {
         const info = await handle.stat();
         if (!info.isFile()) {
           throw execError("invalid_path", `Not a regular file: ${params.path}`);
+        }
+        if (info.dev !== preInfo.dev || info.ino !== preInfo.ino) {
+          throw execError("invalid_path", `File changed during read: ${params.path}`);
+        }
+        const parentReal = await realpath(dirname(real)).catch(() => undefined);
+        if (parentReal === undefined || !within(parentReal, wt.path)) {
+          throw execError("invalid_path", `File parent escaped worktree: ${params.path}`);
         }
         const buf = Buffer.alloc(limit + 1);
         const { bytesRead } = await handle.read(buf, 0, limit + 1, 0);

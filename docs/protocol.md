@@ -1474,7 +1474,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 ## 19. 工作区受控执行(`_cycle/worktree/*`,CYC-594)
 
-为把 Loop 对代码目录的直接读写、验证命令执行与代码打包全部收口进 daemon,本节定义三个薄 L1 方法。schema 在 `@cycle/protocol`(`packages/protocol/src/worktree-exec.ts`),客户端方法为 `worktreeVerify()`、`worktreeGit()`、`worktreeContext()`。
+为把 Loop 对代码目录的直接读写、验证命令执行与代码打包全部收口进 daemon,本节定义三个薄 L1 方法。schema 在 `@cycle/protocol`(`packages/protocol/src/worktree-exec.ts`),客户端方法为 `worktreeVerify()`、`worktreeGit()`、`worktreeContext()`。安全边界与设计取舍见决定笔记 [2026-11-30-loop-daemon-worktree-exec-and-bundle-boundary](../.agents/notes/2026-11-30-loop-daemon-worktree-exec-and-bundle-boundary.md)。
 
 **能力**:daemon 在 `initialize` 的 `_meta["cycle/capabilities"]` 中声明 `"worktreeExec": true` 才接受本节三个方法以及 `session/new` 的 `cycle/worktree.detach`。旧 daemon 未声明该能力时,客户端拒绝调用。
 
@@ -1489,7 +1489,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 在指定受管 worktree 内执行单条白名单验证命令:
 
 - 参数:`{ cwd, runKey, argv: [string, ...string[]], timeoutMs }`。`runKey` 仅允许 `[A-Za-z0-9._-]{1,64}` 且不含 `..`;`cwd` 经 `realpath` 解析后必须是有效 git worktree(不能是主 checkout 根目录);`argv[0]` 仅放行与 Loop `parseVerify` 一致的白名单可执行名(`bun`);`timeoutMs` 为整数毫秒,范围 `1..14_400_000`(上限 240 分钟,与 Loop 的 `tuning.commandTimeoutMinutes` 一致,`_cycle/worktree/git` 的可选 `timeoutMs` 适用同一上限)。
-- 隔离执行:`HOME` 设为 `<dataDir>/executor-home/<runKey>`(模式 `0700`),共享缓存指向 `<dataDir>/executor-cache/{bun,ms-playwright,electron}`,环境变量严格清洗(仅保留基础 `PATH`、`LANG`、`LC_ALL`、`TERM`、`TMPDIR`、`TZ`、`CI=1` 及上述缓存路径,绝不含宿主凭据、网关令牌或 agent 登录目录)。进程在独立进程组启动,超时发送 `SIGTERM` → `SIGKILL` 回收整组子进程;正常退出后若有后台孙进程继续占用 stdout/stderr,等待宽限期后保留已读尾部输出并回收整个进程组。
+- 隔离执行:`HOME` 设为 `<dataDir>/executor-home/<runKey>`(模式 `0700`),共享缓存指向 `<dataDir>/executor-cache/{bun,ms-playwright,electron}`,环境变量严格清洗(仅保留基础 `PATH`、`LANG`、`LC_ALL`、`TERM`、`TMPDIR`、`TZ`、`CI=1` 及上述缓存路径,绝不含宿主凭据、网关令牌或 agent 登录目录)。进程在独立进程组启动,超时发送 `SIGTERM` → `SIGKILL` 回收整组子进程;正常退出后若有后台孙进程继续占用 stdout/stderr,等待宽限期后保留已读尾部输出并回收整个进程组。daemon 追踪所有在途的 `_cycle/worktree/verify` 与 `_cycle/worktree/git` 进程组,计入 `activity()` 并阻止自动更新切换(`quietForUpdate` / `drainedForUpdate`);发起连接断开或 daemon 关闭时立即终止其进程组。
 - 响应:`{ code, output, timedOut }`,`output` 按上限截断并脱敏。
 
 ### `_cycle/worktree/git`
@@ -1498,20 +1498,20 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 - **只读查询**:
   - `head` `{cwd, timeoutMs?}` → `{op, ok: true, sha} | {op, ok: false, error}`
-  - `diff` `{cwd, base, timeoutMs?}` → `{op, output}`
-  - `changed_files` `{cwd, base, filter?, timeoutMs?}` → `{op, files}`
-  - `log` `{cwd, base, timeoutMs?}` → `{op, output}`
-  - `commit_subjects` `{cwd, base, timeoutMs?}` → `{op, output}`
+  - `diff` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`)
+  - `changed_files` `{cwd, base, filter?, timeoutMs?}` → `{op, files, truncated?}`(超限时保留头部、丢弃末尾半行并标 `truncated: true`)
+  - `log` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`)
+  - `commit_subjects` `{cwd, base, timeoutMs?}` → `{op, output, truncated?}`(超限时保留头部并标 `truncated: true`)
   - `snapshot` `{cwd, timeoutMs?}` → `{op, snapshot}`
   - `status` `{cwd, timeoutMs?}` → `{op, ok: true, porcelain} | {op, ok: false, error}`
   - `free_kb` `{cwd, timeoutMs?}` → `{op, freeKb: number | null}`
   - `node_modules_dirs` `{cwd, timeoutMs?}` → `{op, ok: true, dirs} | {op, ok: false, reason: "status_failed" | "dirty" | "list_failed"}`
-  - `has_commit` `{repoRoot, sha?, ref?, timeoutMs?}` → `{op, exists, refSha: string | null}`:查询 `sha` 是否已在仓库中,并返回 `ref`(默认 `refs/remotes/origin/main`)的当前 SHA,供控制面计算最小增量 bundle。
+  - `has_commit` `{repoRoot, sha?, ref?, timeoutMs?}` → `{op, exists, refSha: string | null, isAncestor?}`:查询 `sha` 是否已在仓库中,并返回 `ref`(默认 `refs/remotes/origin/main`)的当前 SHA;当 `sha` 与 `refSha` 均存在时同时返回 `isAncestor`(`sha` 是否为 `refSha` 的祖先),供控制面计算最小增量 bundle 并避免回卷已领先的远端引用。
 - **工作区维护**:
   - `install` `{cwd, runKey?, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`:在隔离 `HOME` 与共享缓存下运行 `bun install`。
   - `release_node_modules` `{cwd, dirs, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
   - `checkpoint` `{cwd, message, timeoutMs?}` → `{op, committed}`
-  - `remove` `{repoRoot, worktree, branches, force?, runKey?, contextScope?, timeoutMs?}` → `{op, status: "removed" | "dirty" | "failed"}`:移除受管 worktree 和本地分支,并一并清理 `<dataDir>/executor-home/<runKey>` 与关联 context 目录;`branches` 仅允许该 worktree 自身检出的分支或 `worktree-` 前缀的本地分支,其它分支以 `-32602`(`invalid_path`)拒绝。
+  - `remove` `{repoRoot, worktree, branches, force?, runKey?, contextScope?, timeoutMs?}` → `{op, status: "removed" | "dirty" | "failed"}`:移除受管 worktree 和本地分支,并一并清理 `<dataDir>/executor-home/<runKey>` 与关联 context 目录;`branches` 仅允许该 worktree 自身检出的分支或其对应的 `worktree-<worktree相对路径>` 分支,其它分支(含其它 worktree 的 `worktree-*` 分支)一律以 `-32602`(`invalid_path`)拒绝。
 - **冲突合并辅助**:
   - `merge_state` `{cwd, timeoutMs?}` → `{op, inProgress, unmergedFiles}`
   - `merge_base` `{cwd, base, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`(`git merge --no-edit <base>`)
