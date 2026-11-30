@@ -14,6 +14,10 @@ on:
     paths:
       - "cloud/gateway/**"
       - "deploy/gateway/**"
+      - "cloud/loop/**"
+      - "packages/protocol/**"
+      - "packages/client/**"
+      - "scripts/integration-suites.ts"
       - ".github/workflows/gateway-deploy.yml"
       - "package.json"
       - "bun.lock"
@@ -21,6 +25,10 @@ on:
     paths:
       - "cloud/gateway/**"
       - "deploy/gateway/**"
+      - "cloud/loop/**"
+      - "packages/protocol/**"
+      - "packages/client/**"
+      - "scripts/integration-suites.ts"
       - ".github/workflows/gateway-deploy.yml"
   workflow_dispatch:
 
