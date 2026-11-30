@@ -241,11 +241,23 @@ describe("the dictionary", () => {
         .success,
     ).toBe(true);
     expect(
+      EVENTS.loop_ticket_acted.safeParse({ action: "to_todo", surface: "console", result: "ok" })
+        .success,
+    ).toBe(true);
+    expect(
       EVENTS.loop_ticket_acted.safeParse({
         action: "return",
         surface: "card",
         result: "ok",
         reason: "too big",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_acted.safeParse({
+        action: "to_todo",
+        surface: "console",
+        result: "ok",
+        ticket: "CYC-590",
       }).success,
     ).toBe(false);
     expect(
@@ -298,9 +310,52 @@ describe("the dictionary", () => {
         title: "CYC-1",
       }).success,
     ).toBe(false);
-    expect(EVENTS.loop_run_cancelled.safeParse({ result: "ok" }).success).toBe(true);
-    expect(EVENTS.loop_run_cancelled.safeParse({ result: "not_running" }).success).toBe(true);
-    expect(EVENTS.loop_run_cancelled.safeParse({ result: "ok", key: "CYC-1" }).success).toBe(false);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "ok",
+        from: "drawer",
+        was_blocked: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "ok",
+        from: "console",
+        was_blocked: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "not_running",
+        from: "console",
+        was_blocked: true,
+      }).success,
+    ).toBe(true);
+    expect(EVENTS.loop_run_cancelled.safeParse({ result: "ok" }).success).toBe(false);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({ result: "ok", from: "board", was_blocked: true })
+        .success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({ result: "ok", from: "console", was_blocked: "yes" })
+        .success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "ok",
+        from: "console",
+        was_blocked: true,
+        key: "CYC-1",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "ok",
+        from: "console",
+        was_blocked: true,
+        error: "/tmp/worktree failed",
+      }).success,
+    ).toBe(false);
     expect(EVENTS.loop_intents_retried.safeParse({ result: "ok", retried: 3 }).success).toBe(true);
     expect(
       EVENTS.loop_intents_retried.safeParse({ result: "ok", retried: 1, error: "secret" }).success,

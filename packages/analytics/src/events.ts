@@ -108,7 +108,7 @@ export const EVENTS = {
   /** The person pressed a state button on the Loop page: which, and how it came out; never which ticket. */
   loop_ticket_acted: o({
     action: z.enum(["approve", "return", "to_backlog", "to_todo"]),
-    surface: z.enum(["card", "drawer"]),
+    surface: z.enum(["card", "drawer", "console"]),
     result: z.enum([
       "ok",
       "unconfirmed",
@@ -163,7 +163,7 @@ export const EVENTS = {
     state: z.enum(["active", "blocked", "done"]),
     sessions: count,
   }),
-  /** The person cancelled an active Loop run from the ticket drawer (`loop/run/cancel`). */
+  /** The person cancelled an active Loop run or ended a blocked run (`loop/run/cancel`). */
   loop_run_cancelled: o({
     result: z.enum([
       "ok",
@@ -175,6 +175,8 @@ export const EVENTS = {
       "offline",
       "refused",
     ]),
+    from: z.enum(["drawer", "console"]),
+    was_blocked: z.boolean(),
   }),
   /** The person retried stuck tracker writes for a ticket (`loop/intents/retry`). */
   loop_intents_retried: o({

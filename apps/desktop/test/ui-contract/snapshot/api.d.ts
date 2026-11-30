@@ -1029,13 +1029,13 @@ export type AppApi = {
     loopStats(projectKey: string): Promise<LoopStatsAnswer>;
     loopTicket(projectKey: string, identifier: string): Promise<LoopTicketAnswer>;
     loopRun(projectKey: string, identifier: string): Promise<LoopRunAnswer>;
-    loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
+    loopCancelRun(projectKey: string, identifier: string, options?: LoopCancelRunOptions): Promise<LoopCancelRunResult>;
     loopOperatorActions(projectKey: string): Promise<LoopOperatorActionsAnswer>;
     loopUndoOperatorAction(projectKey: string, actionId: number, verb: LoopOperatorVerb): Promise<LoopOperatorUndoResult>;
     loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
     loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
     loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;
-    loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface): Promise<LoopActResult>;
+    loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface, options?: LoopActOptions): Promise<LoopActResult>;
     loopGraphAct(projectKey: string, identifier: string, nodeId: string, action: LoopGraphNodeAction, edits?: LoopGraphNodeEdits): Promise<LoopActResult>;
     loopActMany(projectKey: string, action: LoopManyAction, identifiers: string[], confirmed?: boolean, reason?: string): Promise<LoopManyResult>;
 };
@@ -1090,6 +1090,15 @@ export type LoopTicketEligibility = {
     summary: string | null;
 };
 export type LoopSurface = "card" | "drawer";
+export type LoopActSurface = LoopSurface | "console";
+export type LoopActOptions = {
+    surface?: LoopActSurface;
+};
+export type LoopCancelRunFrom = "drawer" | "console";
+export type LoopCancelRunOptions = {
+    from?: LoopCancelRunFrom;
+    wasBlocked?: boolean;
+};
 export type LoopGraphSource = "single" | "plan_doc" | "auto_plan" | "auto_planner" | "edited";
 export type LoopGraphNodeStatus = "pending" | "running" | "passed" | "failed" | "blocked" | "skipped";
 export type LoopGraphNodeAction = "retry_node" | "skip_node" | "edit_node";

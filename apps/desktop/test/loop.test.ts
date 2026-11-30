@@ -496,6 +496,10 @@ describe("state buttons (loop/tickets/act with one key)", () => {
     const socket = sock();
     const server = await fakeLoop(socket, one({ status: "ok" }));
     await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", true, track, undefined, "card");
+    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, "console");
+    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, undefined, {
+      surface: "console",
+    });
     await actOnTicket(
       { socket },
       "CYC",
@@ -506,12 +510,19 @@ describe("state buttons (loop/tickets/act with one key)", () => {
       undefined,
       "CYC-9 secret",
     );
+    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, undefined, {
+      surface: "/Users/me/secret",
+    });
     await server.close();
     expect(events).toEqual([
       ["loop_ticket_acted", { action: "to_todo", surface: "card", result: "ok" }],
+      ["loop_ticket_acted", { action: "to_todo", surface: "console", result: "ok" }],
+      ["loop_ticket_acted", { action: "to_todo", surface: "console", result: "ok" }],
+      ["loop_ticket_acted", { action: "to_todo", surface: "drawer", result: "ok" }],
       ["loop_ticket_acted", { action: "to_todo", surface: "drawer", result: "ok" }],
     ]);
     expect(JSON.stringify(events)).not.toContain("CYC-9");
+    expect(JSON.stringify(events)).not.toContain("/Users/me/secret");
     const chatEvents: unknown[] = [];
     await startTicketChat(
       undefined,
@@ -1418,13 +1429,32 @@ describe("run detail, cancel, intent retry and activity feed", () => {
       kind: "ok",
       cancelled: true,
     });
+    expect(
+      await cancelLoopRun({ socket, actor: () => "小明" }, "CYC", "CYC-9", track, {
+        from: "console",
+        wasBlocked: true,
+      }),
+    ).toEqual({
+      kind: "ok",
+      cancelled: true,
+    });
     cancelled = false;
-    expect(await cancelLoopRun({ socket }, "CYC", "CYC-9", track)).toEqual({
+    expect(
+      await cancelLoopRun({ socket }, "CYC", "CYC-9", track, {
+        from: "/Users/me/secret",
+        wasBlocked: "CYC-9",
+      }),
+    ).toEqual({
       kind: "ok",
       cancelled: false,
     });
     await server.close();
-    expect(await cancelLoopRun({ socket: sock() }, "CYC", "CYC-9", track)).toEqual({
+    expect(
+      await cancelLoopRun({ socket: sock() }, "CYC", "CYC-9", track, {
+        from: "console",
+        wasBlocked: true,
+      }),
+    ).toEqual({
       kind: "failed",
       reason: "no_server",
     });
@@ -1433,11 +1463,13 @@ describe("run detail, cancel, intent retry and activity feed", () => {
       params: { project: "CYC", key: "CYC-9", actor: "小明", actorKind: "desktop" },
     });
     expect(events).toEqual([
-      ["loop_run_cancelled", { result: "ok" }],
-      ["loop_run_cancelled", { result: "not_running" }],
-      ["loop_run_cancelled", { result: "no_server" }],
+      ["loop_run_cancelled", { result: "ok", from: "drawer", was_blocked: false }],
+      ["loop_run_cancelled", { result: "ok", from: "console", was_blocked: true }],
+      ["loop_run_cancelled", { result: "not_running", from: "drawer", was_blocked: false }],
+      ["loop_run_cancelled", { result: "no_server", from: "console", was_blocked: true }],
     ]);
     expect(JSON.stringify(events)).not.toContain("CYC-9");
+    expect(JSON.stringify(events)).not.toContain("/Users/me/secret");
   });
 
   test("retryLoopIntents calls loop/intents/retry and reports outcome and count only", async () => {

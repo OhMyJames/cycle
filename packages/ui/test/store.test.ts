@@ -1193,3 +1193,19 @@ test("a read that comes back after a later selection is dropped", async () => {
     "content of b",
   );
 });
+
+test("loop store forwards console surface and cancel options without breaking contract major 2", async () => {
+  const { store, named } = withSessions();
+  await store.actOnLoopTicket("CYC", "CYC-590", "to_todo", false, undefined, "console");
+  await store.actOnLoopTicket("CYC", "CYC-590", "to_todo", false, undefined, "card");
+  await store.cancelLoopRun("CYC", "CYC-590");
+  await store.cancelLoopRun("CYC", "CYC-590", { from: "console", wasBlocked: true });
+  expect(named("loopAct")).toEqual([
+    ["loopAct", "CYC", "CYC-590", "to_todo", false, undefined, undefined, { surface: "console" }],
+    ["loopAct", "CYC", "CYC-590", "to_todo", false, undefined, "card"],
+  ]);
+  expect(named("loopCancelRun")).toEqual([
+    ["loopCancelRun", "CYC", "CYC-590"],
+    ["loopCancelRun", "CYC", "CYC-590", { from: "console", wasBlocked: true }],
+  ]);
+});

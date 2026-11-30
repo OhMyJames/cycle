@@ -526,9 +526,13 @@ export const startApp = async (options: AppOptions) => {
       ),
     loopRun: (projectKey: unknown, identifier: unknown) =>
       answerRun(loopOptions(), projectKey, identifier),
-    loopCancelRun: (projectKey: unknown, identifier: unknown) =>
-      cancelLoopRun(loopOptions(), projectKey, identifier, (event, props) =>
-        analytics.track(event, props),
+    loopCancelRun: (projectKey: unknown, identifier: unknown, options?: unknown) =>
+      cancelLoopRun(
+        loopOptions(),
+        projectKey,
+        identifier,
+        (event, props) => analytics.track(event, props),
+        options,
       ),
     loopOperatorActions: (projectKey: unknown) => answerOperatorActions(loopOptions(), projectKey),
     loopUndoOperatorAction: (projectKey: unknown, actionId: unknown, verb: unknown) =>
@@ -546,6 +550,7 @@ export const startApp = async (options: AppOptions) => {
       confirmed: unknown,
       reason: unknown,
       surface?: unknown,
+      options?: unknown,
     ) =>
       actOnTicket(
         loopOptions(),
@@ -556,6 +561,7 @@ export const startApp = async (options: AppOptions) => {
         (event, props) => analytics.track(event, props),
         reason,
         surface,
+        options,
       ),
     loopGraphAct: (
       projectKey: unknown,

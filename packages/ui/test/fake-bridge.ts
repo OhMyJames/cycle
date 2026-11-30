@@ -12,8 +12,10 @@ import type {
   InterfaceState,
   LocationConfig,
   LoopAction,
+  LoopActOptions,
   LoopActResult,
   LoopBoardAnswer,
+  LoopCancelRunOptions,
   LoopCancelRunResult,
   LoopChatResult,
   LoopGraphNodeAction,
@@ -28,6 +30,7 @@ import type {
   LoopRunAnswer,
   LoopRunsAnswer,
   LoopStatsAnswer,
+  LoopSurface,
   LoopTicketAnswer,
   LoopTimelineAnswer,
   PlanUsage,
@@ -803,8 +806,11 @@ export const fakeBridge = (
     ),
     loopCancelRun: record(
       "loopCancelRun",
-      async (_projectKey: string, _identifier: string): Promise<LoopCancelRunResult> =>
-        options.loopCancelRun ?? { kind: "ok", cancelled: true },
+      async (
+        _projectKey: string,
+        _identifier: string,
+        _options?: LoopCancelRunOptions,
+      ): Promise<LoopCancelRunResult> => options.loopCancelRun ?? { kind: "ok", cancelled: true },
     ),
     loopRetryIntents: record(
       "loopRetryIntents",
@@ -813,7 +819,12 @@ export const fakeBridge = (
     ),
     loopChat: record(
       "loopChat",
-      async (_projectKey: string, _identifier: string, _agent?: string): Promise<LoopChatResult> =>
+      async (
+        _projectKey: string,
+        _identifier: string,
+        _agent?: string,
+        _surface?: LoopSurface,
+      ): Promise<LoopChatResult> =>
         options.loopChat ?? { kind: "started", locationId: "local", sessionId: "chat-1" },
     ),
     loopAct: record(
@@ -824,6 +835,8 @@ export const fakeBridge = (
         _action: LoopAction,
         _confirmed?: boolean,
         _reason?: string,
+        _surface?: LoopSurface,
+        _options?: LoopActOptions,
       ): Promise<LoopActResult> => options.loopAct ?? { kind: "ok" },
     ),
     loopGraphAct: record(

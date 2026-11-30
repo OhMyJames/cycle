@@ -442,8 +442,31 @@ export const answerNotices = async (
   return { kind: "ok", notices };
 };
 
-/** Where the button was pressed; anything but `card` is the drawer, so an older page still works. */
+/** Where a chat button was pressed; anything but `card` is the drawer, so an older page still works. */
 const surfaceOf = (surface: unknown): "card" | "drawer" => (surface === "card" ? "card" : "drawer");
+
+/** Where a ticket state button was pressed; checks `options.surface` first so `"console"` fits contract major 2. */
+const actSurfaceOf = (surface: unknown, options?: unknown): "card" | "drawer" | "console" => {
+  const fromOptions =
+    typeof options === "object" && options !== null
+      ? (options as { surface?: unknown }).surface
+      : undefined;
+  const value = fromOptions ?? surface;
+  return value === "card" || value === "console" ? value : "drawer";
+};
+
+/** Behaviour-only context for `loop/run/cancel`; defaults to an active run cancelled from the drawer. */
+const cancelFromOf = (options: unknown): "drawer" | "console" =>
+  typeof options === "object" &&
+  options !== null &&
+  (options as { from?: unknown }).from === "console"
+    ? "console"
+    : "drawer";
+
+const cancelWasBlockedOf = (options: unknown): boolean =>
+  typeof options === "object" &&
+  options !== null &&
+  (options as { wasBlocked?: unknown }).wasBlocked === true;
 
 const failureOf = (reason: string | undefined): LoopActFailure =>
   reason === "forbidden" || reason === "conflict" || reason === "offline" ? reason : "refused";
@@ -598,13 +621,16 @@ export const answerRun = async (
   return { kind: "ok", run: { ...rest, ...(graph !== undefined ? { graph } : {}) } };
 };
 
-/** Cancels the active turn of a running Loop ticket (`loop/run/cancel`). Reports only the outcome word. */
+/** Cancels the active turn of a running Loop ticket, or ends a blocked run (`loop/run/cancel`). Reports behaviour-only outcome. */
 export const cancelLoopRun = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
   identifier: unknown,
   track: Track,
+  options?: unknown,
 ): Promise<LoopCancelRunResult> => {
+  const from = cancelFromOf(options);
+  const was_blocked = cancelWasBlockedOf(options);
   const done = (result: LoopCancelRunResult): LoopCancelRunResult => {
     track("loop_run_cancelled", {
       result:
@@ -615,6 +641,8 @@ export const cancelLoopRun = async (
           : result.reason === "unconfirmed" || result.reason === "invalid_verify"
             ? "refused"
             : result.reason,
+      from,
+      was_blocked,
     });
     return result;
   };
@@ -743,6 +771,7 @@ export const actOnTicket = async (
   track: Track,
   reason?: unknown,
   surface?: unknown,
+  options?: unknown,
 ): Promise<LoopActResult> => {
   if (
     action !== "approve" &&
@@ -754,7 +783,7 @@ export const actOnTicket = async (
   const done = (result: LoopActResult): LoopActResult => {
     track("loop_ticket_acted", {
       action: action as LoopAction,
-      surface: surfaceOf(surface),
+      surface: actSurfaceOf(surface, options),
       result:
         result.kind === "ok"
           ? "ok"

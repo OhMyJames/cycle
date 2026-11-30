@@ -3,7 +3,9 @@
 import type {
   LoopAction,
   LoopActResult,
+  LoopActSurface,
   LoopBoardAnswer,
+  LoopCancelRunOptions,
   LoopCancelRunResult,
   LoopChatResult,
   LoopGraphNodeAction,
@@ -462,11 +464,19 @@ export class LoopSlice {
       .loopRun(projectKey, identifier)
       .catch(() => ({ kind: "unreachable" }) as const);
 
-  /** Cancels the active turn of a running Loop ticket; refreshes board and notices when accepted. */
-  cancelRun = async (projectKey: string, identifier: string): Promise<LoopCancelRunResult> => {
-    const result = await this.#kit.bridge
-      .loopCancelRun(projectKey, identifier)
-      .catch((): LoopCancelRunResult => ({ kind: "failed", reason: "offline" }));
+  /** Cancels the active turn of a running Loop ticket, or ends a blocked run; refreshes board and notices when accepted. */
+  cancelRun = async (
+    projectKey: string,
+    identifier: string,
+    options?: LoopCancelRunOptions,
+  ): Promise<LoopCancelRunResult> => {
+    const req =
+      options !== undefined
+        ? this.#kit.bridge.loopCancelRun(projectKey, identifier, options)
+        : this.#kit.bridge.loopCancelRun(projectKey, identifier);
+    const result = await req.catch(
+      (): LoopCancelRunResult => ({ kind: "failed", reason: "offline" }),
+    );
     if (result.kind === "ok")
       await Promise.all([this.loadBoard(projectKey), this.loadNotices(projectKey)]);
     return result;
@@ -492,14 +502,18 @@ export class LoopSlice {
     action: LoopAction,
     confirmed = false,
     reason?: string,
-    surface?: LoopSurface,
+    surface?: LoopActSurface,
   ): Promise<LoopActResult> => {
     const req =
-      surface !== undefined
-        ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason, surface)
-        : reason !== undefined
-          ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason)
-          : this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed);
+      surface === "console"
+        ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason, undefined, {
+            surface: "console",
+          })
+        : surface !== undefined
+          ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason, surface)
+          : reason !== undefined
+            ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason)
+            : this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed);
     const result = await req.catch((): LoopActResult => ({ kind: "failed", reason: "offline" }));
     if (result.kind === "ok")
       await Promise.all([this.loadBoard(projectKey), this.loadNotices(projectKey)]);
