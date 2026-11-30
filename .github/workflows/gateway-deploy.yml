@@ -78,7 +78,8 @@ jobs:
       - name: Smoke-test container (/gateway/health and OIDC discovery)
         run: |
           DATA_DIR="$(mktemp -d)"
-          trap 'docker rm -f cycle-gateway-smoke >/dev/null 2>&1 || true; rm -rf "$DATA_DIR"' EXIT
+          # The container (uid 10001) creates data/loop with mode 0700, which the runner user cannot remove.
+          trap 'docker rm -f cycle-gateway-smoke >/dev/null 2>&1 || true; sudo rm -rf "$DATA_DIR" || true' EXIT
           chmod 0777 "$DATA_DIR"
           docker run -d --name cycle-gateway-smoke \
             --read-only \
