@@ -97,3 +97,42 @@ export const anchorOf = (
     },
   };
 };
+
+/**
+ * The drawn text a comment is about, as a range: from the first drawn character that is in the anchor's part of the
+ * source to the last. The other way from `anchorOf`. Undefined when none of it is drawn (the text is gone, or is only a
+ * marker).
+ */
+export const rangeOf = (
+  root: Element,
+  source: string,
+  maps: ReadonlyMap<Text, readonly number[]>,
+  anchor: Pick<DocAnchor, "startLine" | "startColumn" | "endLine" | "endColumn">,
+): Range | undefined => {
+  const starts = lineStartsOf(source);
+  const lineAt = (line: number) => starts[line - 1];
+  const a = lineAt(anchor.startLine);
+  const b = lineAt(anchor.endLine);
+  if (a === undefined || b === undefined) return undefined;
+  const from = a + anchor.startColumn;
+  const to = b + anchor.endColumn;
+  let first: { text: Text; at: number } | undefined;
+  let last: { text: Text; at: number } | undefined;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+    const text = node as Text;
+    const map = maps.get(text);
+    if (map === undefined) continue;
+    for (let i = 0; i < map.length; i++) {
+      const at = map[i] ?? NO_SOURCE;
+      if (at === NO_SOURCE || at < from || at >= to || /\s/.test(text.data[i] ?? "")) continue;
+      first ??= { text, at: i };
+      last = { text, at: i };
+    }
+  }
+  if (first === undefined || last === undefined) return undefined;
+  const range = document.createRange();
+  range.setStart(first.text, first.at);
+  range.setEnd(last.text, last.at + 1);
+  return range;
+};

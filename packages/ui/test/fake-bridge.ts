@@ -142,6 +142,7 @@ export const fakeBridge = (
       agentPrewarm?: boolean;
       sessionMentions?: boolean;
       fs?: boolean;
+      docs?: boolean;
       diff?: boolean;
       terminal?: boolean;
       worktrees?: boolean;

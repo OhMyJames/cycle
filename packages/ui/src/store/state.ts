@@ -189,6 +189,8 @@ export type AppState = {
   terminals: Record<string, TerminalTab[]>;
   /** Counts the times a notification was pressed: its session is shown, over whatever page is open. */
   focusRequests: number;
+  /** A press of "Comment" in Files asked for a document's page (docs/protocol.md §8 "文档批注"); the window takes it, once. */
+  docRequest?: { n: number; locationId: string; sessionId: string; path: string };
   /** A pressed notification asked to bring this session's waiting permission request into view; cleared once it was. */
   locatePermission: { locationId: string; sessionId: string } | undefined;
   /** Counts the times something asked for the input box to take the focus (a message put back to send again). */

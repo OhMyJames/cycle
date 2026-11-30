@@ -30,6 +30,7 @@ import { ConnectorsPage } from "./connectors.tsx";
 import { ContinueNotice } from "./continue-hint.tsx";
 import { ConversationView } from "./conversation.tsx";
 import { ConfirmDialog, LocationDialog, type RemoteLocation } from "./dialogs.tsx";
+import { DocPage } from "./doc-view.tsx";
 import { I18nProvider, useI18n } from "./i18n.tsx";
 import { ErrorCircleIcon, SidebarIcon, TimelineIcon } from "./icons.tsx";
 import { LoopMain } from "./loop.tsx";
@@ -488,7 +489,9 @@ function AppWindow() {
         ? "settings.title"
         : place.id === "connectors"
           ? "connectors.title"
-          : "sessions.label",
+          : place.id === "doc"
+            ? "docs.title"
+            : "sessions.label",
   );
   // The way back from a page says where it goes.
   const backLabel = t(places.base === "loop" ? "settings.backToLoop" : "settings.back");
@@ -847,6 +850,16 @@ function AppWindow() {
                 setTargetLocation(id);
                 open("remove-location");
               }}
+            />
+          </Place>
+        ) : null}
+        {place.id === "doc" ? (
+          <Place id="doc" active>
+            <DocPage
+              locationId={place.locationId}
+              sessionId={place.sessionId}
+              path={place.path}
+              onClose={places.leaveDoc}
             />
           </Place>
         ) : null}

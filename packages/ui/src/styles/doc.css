@@ -1,0 +1,265 @@
+/* The page for commenting on a document (doc-view.tsx): a sheet and the comments beside it. */
+
+[data-slot="doc-page"] {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* The rail goes under the sheet when the page is narrow: asked of the page, not of the window, which has a sidebar. */
+  container-type: inline-size;
+  padding: 1rem var(--cycle-column-pad, 1.5rem) 2rem;
+}
+
+[data-slot="doc-layout"] {
+  display: grid;
+  grid-template-columns: minmax(0, 46rem) minmax(15rem, 21rem);
+  gap: 1.5rem;
+  justify-content: center;
+  align-items: start;
+}
+
+@container (max-width: 62rem) {
+  [data-slot="doc-layout"] {
+    grid-template-columns: minmax(0, 46rem);
+  }
+}
+
+[data-slot="doc-name"] {
+  font-family: var(--cycle-font-display);
+  font-weight: 600;
+  letter-spacing: var(--cycle-tracking-display);
+}
+
+/* The sheet: a card the document is read on. */
+[data-slot="doc-paper"] {
+  position: relative;
+  min-width: 0;
+  padding: 1.25rem 1.75rem 2rem;
+  background: var(--cycle-surface-raised);
+  border: 1px solid var(--cycle-border-default);
+  border-radius: var(--cycle-radius-card);
+  box-shadow: var(--cycle-edge-hardware);
+}
+
+[data-slot="doc-paper-head"] {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid var(--cycle-border-subtle);
+}
+
+/* Where the document is: its folder quiet, its name in ink, cut from the front when it is long. */
+[data-slot="doc-paper-head"] [data-slot="path-label"] {
+  min-width: 0;
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+}
+
+[data-slot="doc-counts"] {
+  flex: none;
+  margin: 0;
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+  color: var(--cycle-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-slot="doc-text"] {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+/* What is marked in the text. The selection being commented on keeps a ground until it is sent; text with a comment is
+   underlined, the open ones in the accent and the resolved ones quietly; the one being read has a ground too. */
+::highlight(doc-draft) {
+  background-color: color-mix(in srgb, var(--cycle-accent) 22%, transparent);
+}
+
+::highlight(doc-open) {
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: var(--cycle-accent);
+  text-decoration-thickness: 2px;
+}
+
+::highlight(doc-resolved) {
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: var(--cycle-ink-disabled);
+}
+
+::highlight(doc-current) {
+  background-color: var(--cycle-attention-soft);
+  text-decoration-line: underline;
+  text-decoration-color: var(--cycle-accent);
+  text-decoration-thickness: 2px;
+}
+
+/* Over the sheet, under the selection: the two buttons, then the box for the comment. */
+[data-slot="doc-toolbar"],
+[data-slot="doc-box"] {
+  position: absolute;
+  z-index: 2;
+  top: var(--doc-y);
+  left: min(var(--doc-x), calc(100% - var(--doc-over-width)));
+  background: var(--cycle-surface-raised);
+  border: 1px solid var(--cycle-border-default);
+  border-radius: var(--cycle-radius-card);
+  box-shadow: var(--cycle-edge-hardware), var(--cycle-shadow-popover);
+  animation: doc-in var(--cycle-motion-enter) var(--cycle-ease);
+}
+
+[data-slot="doc-toolbar"] {
+  --doc-over-width: 8rem;
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.375rem;
+}
+
+[data-slot="doc-box"] {
+  --doc-over-width: 21rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  width: min(20rem, calc(100% - 1.5rem));
+  padding: 0.5rem;
+}
+
+[data-slot="doc-box"] textarea {
+  width: 100%;
+  resize: none;
+}
+
+[data-slot="doc-box-actions"] {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.375rem;
+}
+
+[data-slot="doc-problem"] {
+  margin: 0;
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+  color: var(--cycle-attention);
+}
+
+[data-slot="doc-hint"] {
+  position: absolute;
+  top: 0.75rem;
+  right: 1.75rem;
+  margin: 0;
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+  color: var(--cycle-ink-muted);
+}
+
+@keyframes doc-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+}
+
+/* The comments, in the order of the text they are about. */
+[data-slot="doc-rail"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+[data-slot="doc-thread"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  background: var(--cycle-surface-raised);
+  border: 1px solid var(--cycle-border-default);
+  border-radius: var(--cycle-radius-card);
+  box-shadow: var(--cycle-edge-hardware);
+}
+
+[data-slot="doc-thread"][data-active] {
+  background: var(--cycle-surface-message);
+  border-color: var(--cycle-input-border);
+}
+
+[data-slot="doc-thread"][data-resolved] [data-slot="doc-comment"] {
+  color: var(--cycle-ink-secondary);
+}
+
+[data-slot="doc-quote"] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  padding: 0 0 0 0.5rem;
+  border: 0;
+  border-inline-start: 2px solid var(--cycle-border-default);
+  background: none;
+  font: inherit;
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+  color: var(--cycle-ink-muted);
+  text-align: start;
+  cursor: pointer;
+}
+
+[data-slot="doc-quote"]:disabled {
+  cursor: default;
+}
+
+[data-slot="doc-note"],
+[data-slot="doc-resolved-note"],
+[data-slot="doc-working"] {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  margin: 0;
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+  color: var(--cycle-ink-muted);
+}
+
+[data-slot="doc-note"] {
+  color: var(--cycle-attention);
+}
+
+[data-slot="doc-comment"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+  font-size: var(--cycle-text-ui);
+  line-height: var(--cycle-leading-ui);
+}
+
+[data-slot="doc-comment-head"] {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+  color: var(--cycle-ink-muted);
+}
+
+[data-slot="doc-author"] {
+  font-weight: 500;
+  color: var(--cycle-ink);
+}
+
+[data-slot="doc-tag"] {
+  padding: 0 0.375rem;
+  background: var(--cycle-surface-message);
+  border-radius: var(--cycle-radius-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="doc-toolbar"],
+  [data-slot="doc-box"] {
+    animation: none;
+  }
+}

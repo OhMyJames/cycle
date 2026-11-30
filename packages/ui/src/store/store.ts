@@ -435,6 +435,11 @@ export class AppStore extends StoreBase {
   loadLoopStats = this.#loop.loadStats;
   takeLoopRequest = this.#loop.takeRequest;
 
+  #docRequests = 0;
+  /** Asks the window to show a document of a session's folder, to comment on (`Files`' "Comment on this document"). */
+  requestDoc = (locationId: string, sessionId: string, path: string): void =>
+    this.set(() => ({ docRequest: { n: ++this.#docRequests, locationId, sessionId, path } }));
+
   /** Finds which location holds a non-archived session by id, or undefined when none has it. */
   findLoopSessionLocation = (sessionId: string): string | undefined =>
     Object.entries(this.getState().sessions)

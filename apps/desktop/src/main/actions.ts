@@ -201,6 +201,21 @@ const runAction = async <T extends object, F extends object>(
 const pluginResultOf = (answer: object): PluginProblem | "ok" =>
   "problem" in answer ? (answer as PluginFailure).problem : "ok";
 
+/**
+ * What a refusal of the document methods says in the page: the daemon's fixed word for why, in front of its own words
+ * (`[conflict_markers] The comments file has merge conflicts`). An error crosses to the page as its message only.
+ */
+const withDocReason = async <T>(run: () => Promise<T>): Promise<T> => {
+  try {
+    return await run();
+  } catch (error) {
+    const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason;
+    if (typeof reason === "string" && error instanceof Error)
+      throw new Error(`[${reason}] ${error.message}`, { cause: error });
+    throw error;
+  }
+};
+
 export class LocationActions {
   readonly #runtime: Runtime;
   readonly #watcher: SessionWatcher;
@@ -359,7 +374,9 @@ export class LocationActions {
   }
 
   async docRead(locationId: string, sessionId: string, path: string): Promise<DocRead> {
-    return this.#runtime.connection(locationId).client.docRead(sessionId, path);
+    return withDocReason(() =>
+      this.#runtime.connection(locationId).client.docRead(sessionId, path),
+    );
   }
 
   async docComment(
@@ -367,7 +384,9 @@ export class LocationActions {
     sessionId: string,
     comment: { path: string; version: string; anchor: DocAnchor; intent: DocIntent; text: string },
   ): Promise<{ commentId: string }> {
-    return this.#runtime.connection(locationId).client.docComment({ sessionId, ...comment });
+    return withDocReason(() =>
+      this.#runtime.connection(locationId).client.docComment({ sessionId, ...comment }),
+    );
   }
 
   async listTerminals(locationId: string, sessionId: string): Promise<TerminalInfo[]> {

@@ -547,6 +547,15 @@ export const EVENTS = {
   files_found: o({}),
   /** The Files tab went back to the tree at a folder: from a part of a file's path in its bar, or a folder found by name. */
   files_folder_revealed: o({ from: z.enum(["crumb", "found"]) }),
+  /** A document was opened to comment on (CYC-604), from where: never which document. */
+  doc_opened: o({ from: z.enum(["files"]) }),
+  /** A comment on a document was sent: a question or a request to change it. Never what it said or about what. */
+  doc_comment_sent: o({ intent: z.enum(["ask", "edit"]) }),
+  /** The agent's turn on a comment ended: how, for the kind of comment it was. */
+  doc_comment_done: o({
+    intent: z.enum(["ask", "edit"]),
+    outcome: z.enum(["answered", "edited", "failed", "cancelled"]),
+  }),
   /** A call's change, from the head of its diff in the conversation, opened in the Diff tab (CYCL-133). */
   diff_shown_from_conversation: o({}),
   /** The Diff tab took the conversation to the call that made an edit. */
@@ -723,6 +732,9 @@ export const UI_EVENTS = [
   "diff_wrap_toggled",
   "files_found",
   "files_folder_revealed",
+  "doc_opened",
+  "doc_comment_sent",
+  "doc_comment_done",
   "diff_edit_revealed",
   "diff_shown_from_conversation",
   "terminal_opened",
