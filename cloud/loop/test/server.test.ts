@@ -494,10 +494,7 @@ describe("loop/notices/list", () => {
       "CYC-32",
       JSON.stringify({ phase: "qa", waitingOn: "session", deadline: "2026-11-26T10:35:00.000Z" }),
     );
-    store.beat(
-      "CYC-33",
-      JSON.stringify({ phase: "dev", waitingOn: "person", deadline: null }),
-    );
+    store.beat("CYC-33", JSON.stringify({ phase: "dev", waitingOn: "person", deadline: null }));
     store.beat("CYC-34", JSON.stringify({ phase: "dev", waitingOn: "idle", deadline: null }));
     store.beat("CYC-35", "Waiting for CI checks");
 

@@ -255,11 +255,7 @@ test("active turn throttles heartbeat.at renewal without extending deadline, and
 
     const sessions = {
       create: async () => ({ sessionId: "s-600", cwd: "/tmp/wt", branch: null }),
-      turn: async (
-        _sessionId: string,
-        _prompt: string,
-        ctx: { onActivity?: () => void },
-      ) => {
+      turn: async (_sessionId: string, _prompt: string, ctx: { onActivity?: () => void }) => {
         const initialBeat = beatOf();
         const initialDeadline = detailOf().deadline;
         expect(initialBeat?.at).toBe("2026-11-30T10:00:00.000Z");

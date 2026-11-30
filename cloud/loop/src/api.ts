@@ -65,7 +65,6 @@ import {
 } from "@cycle/protocol/loop";
 import { parseVerify } from "./criteria.ts";
 import { SqliteStore } from "./db/store.ts";
-import { parseHeartbeat } from "./engine/heartbeat.ts";
 import {
   type DeepConfig,
   deepEligibility,
@@ -73,6 +72,7 @@ import {
   structuralEligibility,
   UNKNOWN_ELIGIBILITY,
 } from "./eligibility.ts";
+import { parseHeartbeat } from "./engine/heartbeat.ts";
 import { parseRoundWarnDedupe, roundWarnCycle } from "./flows/rounds.ts";
 import type { TaskGraph } from "./graph.ts";
 import { criteriaUndoable, undoOperatorAction } from "./operator/execute.ts";
