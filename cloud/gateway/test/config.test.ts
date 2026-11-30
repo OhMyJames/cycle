@@ -44,8 +44,9 @@ describe("loadConfig", () => {
       "b@x.io",
     ]);
   });
-  test("CYCLE_GATEWAY_LOOP=off pauses the Loop; anything else leaves it on", () => {
-    expect(load({ CYCLE_GATEWAY_LOOP: " OFF " }).loopEnabled).toBe(false);
+  test("CYCLE_GATEWAY_LOOP=off (or false, 0, no, disabled) pauses the Loop; anything else leaves it on", () => {
+    for (const off of [" OFF ", "false", "0", "no", "disabled"])
+      expect(load({ CYCLE_GATEWAY_LOOP: off }).loopEnabled).toBe(false);
     expect(load({ CYCLE_GATEWAY_LOOP: "on" }).loopEnabled).toBe(true);
   });
 });

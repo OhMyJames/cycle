@@ -1093,3 +1093,177 @@ describe("Projects in cloud with workers running (CYC-610)", () => {
     }
   });
 });
+
+describe("review fixes (CYC-610)", () => {
+  test("a partial import keeps only the failed entries in loop.json, tightens its mode, and a deleted Project does not return", async () => {
+    const dataDir = makeTempDir();
+    const file = writeLoopJson(
+      dataDir,
+      {
+        maxConcurrent: 3,
+        projects: [
+          {
+            name: "Good",
+            projectKey: "team.GOOD",
+            planKey: "k-good",
+            workspaceMode: "daemon",
+            repo: { url: "https://github.com/acme/good" },
+          },
+          {
+            name: "Bad",
+            projectKey: "team.BAD",
+            planKey: "k-bad",
+            workspaceMode: "daemon",
+            repo: { url: "https://github.com/acme/bad", forge: "bitbucket" },
+          },
+        ],
+      },
+      0o644,
+    );
+    const store = new SqliteGatewayStore(":memory:");
+    const setUp = async (f: ConfigFile, opts: import("@cycle/loop").SetUpOptions) => {
+      if (!opts.sharedDb || !opts.loopDir) throw new Error("expected sharedDb and loopDir");
+      return makeTestUnit(f, opts.sharedDb, opts.loopDir, makeFakeTracker(f.projectKey).tracker)
+        .unit;
+    };
+    try {
+      const first = await createLoopControlPlane({
+        dataDir,
+        store,
+        startWorkers: false,
+        setUpProject: setUp,
+      });
+      await first.settled();
+      expect(store.listProjects().map((p) => p.key)).toEqual(["team.GOOD"]);
+      const kept = JSON.parse(await Bun.file(file).text()) as {
+        maxConcurrent: number;
+        projects: { projectKey: string }[];
+      };
+      expect(kept.maxConcurrent).toBe(3);
+      expect(kept.projects.map((p) => p.projectKey)).toEqual(["team.BAD"]);
+      expect((statSync(file).mode & 0o777).toString(8)).toBe("600");
+      await first.close();
+
+      store.deleteProject("team.GOOD");
+      const second = await createLoopControlPlane({
+        dataDir,
+        store,
+        startWorkers: false,
+        setUpProject: setUp,
+      });
+      await second.settled();
+      expect(store.listProjects()).toEqual([]);
+      await second.close();
+    } finally {
+      store.close();
+    }
+  });
+
+  test("an unreadable loop.json does not keep the gateway from starting", async () => {
+    const dataDir = makeTempDir();
+    writeLoopJson(dataDir, "{not json");
+    const store = new SqliteGatewayStore(":memory:");
+    try {
+      const loop = await createLoopControlPlane({ dataDir, store, startWorkers: false });
+      expect(loop.configured).toBe(true);
+      await loop.close();
+    } finally {
+      store.close();
+    }
+  });
+
+  test("deleting a Project interrupts the turns it has in flight; a settings change does not", async () => {
+    const dataDir = makeTempDir();
+    const gwStore = new SqliteGatewayStore(":memory:");
+    const cancelled: string[] = [];
+    const loop = await createLoopControlPlane({
+      dataDir,
+      store: gwStore,
+      startWorkers: false,
+      setUpProject: async (file, opts) => {
+        if (!opts.sharedDb || !opts.loopDir) throw new Error("expected sharedDb and loopDir");
+        const made = makeTestUnit(
+          file,
+          opts.sharedDb,
+          opts.loopDir,
+          makeFakeTracker(file.projectKey).tracker,
+        );
+        await made.store.save({
+          key: "DEL-1",
+          issueId: 1,
+          issueNumber: 1,
+          title: "t",
+          kind: "dev",
+          phase: "dev",
+          round: 1,
+          worktree: "/tmp/wt/del-1",
+          localBranch: "b",
+          remoteBranch: "b",
+          devSessionId: null,
+          qaSessionId: null,
+          replacedSessions: [],
+          blockedReason: null,
+          resumeFrom: null,
+          findings: null,
+          cleanedAt: null,
+          cleanupNote: null,
+          startedAt: "2026-11-30T00:00:00.000Z",
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          dev: {
+            ciRound: 0,
+            ciFailedSha: null,
+            ciWait: null,
+            nodeModulesReleased: false,
+            fullFlowDocs: [],
+            conflictRound: 0,
+            conflict: null,
+            resolvedFiles: [],
+            reviewSessionId: null,
+            prUrl: null,
+          },
+        });
+        const api = made.unit.api;
+        if (api === undefined) throw new Error("expected api");
+        return {
+          ...made.unit,
+          api: {
+            ...api,
+            cancelRun: async (key: string) => {
+              cancelled.push(key);
+              return true;
+            },
+          },
+        };
+      },
+    });
+    const project = (devAgent: string) => ({
+      key: "team.DEL",
+      name: "Del",
+      planUrl: "https://plan.test/api/mcp",
+      planKey: "k",
+      repo: {
+        forge: "github" as const,
+        url: "https://github.com/acme/del",
+        defaultBranch: "main",
+        token: null,
+      },
+      settings: { devAgent },
+    });
+    try {
+      gwStore.createProject(project("claude"));
+      loop.projectsChanged("team.DEL");
+      await loop.settled();
+      gwStore.updateProject(project("codex"));
+      loop.projectsChanged("team.DEL");
+      await loop.settled();
+      expect(cancelled).toEqual([]);
+      gwStore.deleteProject("team.DEL");
+      loop.projectsChanged("team.DEL");
+      await loop.settled();
+      expect(cancelled).toEqual(["DEL-1"]);
+    } finally {
+      await loop.close();
+      gwStore.close();
+    }
+  });
+});

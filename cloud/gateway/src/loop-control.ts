@@ -7,7 +7,7 @@
 
 import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
-import { chmod, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   answerLoopMessage,
@@ -277,6 +277,11 @@ export const importLoopJson = async (
   log: (line: string) => void,
 ): Promise<number | undefined> => {
   if (!existsSync(path)) return undefined;
+  // It held tracker keys: one others could read is still imported, then tightened and reported.
+  if (((await stat(path)).mode & 0o077) !== 0) {
+    log("loop.json: permissions were too open (it holds keys); set to 0600");
+    await chmod(path, 0o600);
+  }
   let raw: Record<string, unknown>;
   try {
     const parsed = JSON.parse(await readFile(path, "utf8")) as unknown;
@@ -298,23 +303,29 @@ export const importLoopJson = async (
       ? [raw]
       : [];
   if (entries.length === 0) return maxConcurrent;
-  let left = 0;
+  const left: unknown[] = [];
   for (const [at, entry] of entries.entries()) {
     if (typeof entry !== "object" || entry === null) {
-      left++;
+      left.push(entry);
       log(`loop.json: projects[${at}] not imported: not an object`);
+      continue;
+    }
+    const forge = (entry as { repo?: { forge?: unknown } }).repo?.forge;
+    if (forge !== undefined && forge !== "github" && forge !== "gitlab") {
+      left.push(entry);
+      log(`loop.json: projects[${at}] not imported: unsupported repo.forge`);
       continue;
     }
     const project = projectFromLoopJsonEntry(entry as Record<string, unknown>);
     if (!PROJECT_KEY_PATTERN.test(project.key)) {
-      left++;
+      left.push(entry);
       log(`loop.json: projects[${at}] not imported: projectKey is not an itsaplan project key`);
       continue;
     }
     try {
       configFileOf(project);
     } catch (error) {
-      left++;
+      left.push(entry);
       log(
         `loop.json: projects[${at}] not imported: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -333,15 +344,19 @@ export const importLoopJson = async (
       });
     }
   }
-  if (left > 0) {
-    log(`loop.json: ${left} project(s) not imported; the file is kept as it is`);
-    return maxConcurrent;
-  }
-  const next = `${JSON.stringify(maxConcurrent === undefined ? {} : { maxConcurrent }, null, 2)}\n`;
+  // Imported entries leave the file, so a Project deleted later does not come back; ones that failed stay to be fixed.
+  const kept = {
+    ...(maxConcurrent === undefined ? {} : { maxConcurrent }),
+    ...(left.length > 0 ? { projects: left } : {}),
+  };
+  if (left.length > 0)
+    log(`loop.json: ${left.length} project(s) not imported; they stay in the file to be fixed`);
+  const next = `${JSON.stringify(kept, null, 2)}\n`;
   await writeFile(`${path}.tmp`, next, { mode: 0o600 });
   await chmod(`${path}.tmp`, 0o600);
   await rename(`${path}.tmp`, path);
-  log("loop.json: projects moved to the store; the file keeps only maxConcurrent");
+  if (left.length === 0)
+    log("loop.json: projects moved to the store; the file keeps only maxConcurrent");
   return maxConcurrent;
 };
 
@@ -392,7 +407,13 @@ export async function createLoopControlPlane(
     );
     return createUnconfiguredLoopControlPlane();
   }
-  const maxConcurrent = await importLoopJson(join(loopDir, "loop.json"), store, log);
+  // A broken or unwritable loop.json must not keep the gateway (login, models) from starting.
+  const maxConcurrent = await importLoopJson(join(loopDir, "loop.json"), store, log).catch(
+    (error: unknown) => {
+      log(`loop.json: import failed: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    },
+  );
 
   const stopped = { value: false };
   const startWorkers = options.startWorkers !== false;
@@ -429,15 +450,24 @@ export async function createLoopControlPlane(
 
   /** The tuning stored now; the loop asks before every step. */
   const tuningOf = (key: string) => async () => {
-    const tuning = store.getProject(key)?.settings.tuning;
+    const record = store.getProject(key);
+    // Gone mid-step: keep the tuning in use rather than fall back to the defaults.
+    if (record === null) throw new Error(`project ${key} not found`);
+    const tuning = record.settings.tuning;
     const parsed = TuningSchema.safeParse(tuning ?? {});
     if (!parsed.success) throw new Error(`project ${key}: invalid settings.tuning`);
     return parsed.data;
   };
 
-  const stopOne = async (r: Running) => {
+  /** Stops one Project after its current step. `cancel` also interrupts the turns in flight (the Project is gone). */
+  const stopOne = async (r: Running, cancel = false) => {
     r.stopped.value = true;
     if (r.watch !== undefined) clearInterval(r.watch);
+    const api = r.unit.api;
+    if (cancel && api?.cancelRun !== undefined) {
+      const runs = await api.store.unfinished().catch(() => []);
+      await Promise.allSettled(runs.map((run) => api.cancelRun?.(run.key)));
+    }
     await r.done;
     await r.unit.close().catch((error: unknown) => markDegraded(r.key, error));
   };
@@ -494,7 +524,9 @@ export async function createLoopControlPlane(
             step: async () => {
               if (isStopped()) return { status: "idle" };
               try {
-                const run = () => unit.pipeline.step();
+                // A Project stopped while this worker waited for a gate permit must not start a step.
+                const run = async () =>
+                  isStopped() ? { status: "idle" } : await unit.pipeline.step();
                 const res =
                   gate === undefined ? await run() : await gateStep(run, gate, key, log)();
                 clearDegraded(key);
@@ -540,7 +572,7 @@ export async function createLoopControlPlane(
         // Gone (or unusable): hidden at once, stopped when its step ends.
         running.delete(key);
         publish();
-        await stopOne(current);
+        await stopOne(current, true);
         log(`[${key}] stopped`);
       } else {
         // Changed: the old one keeps answering until its step ends, then the new one takes over.
@@ -692,7 +724,7 @@ export async function createLoopControlPlane(
       const all = [...running.values()];
       for (const r of all) r.stopped.value = true;
       await Promise.race([
-        Promise.allSettled(all.map((r) => r.done)),
+        Promise.allSettled([...all.map((r) => r.done), ...chains.values()]),
         new Promise((r) => setTimeout(r, 2_000)),
       ]);
       await Promise.allSettled(all.map((r) => r.unit.close()));

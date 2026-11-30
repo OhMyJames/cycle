@@ -162,6 +162,8 @@ export function loadConfig(
     },
     adminEmails: parseAdminEmails(env.CYCLE_GATEWAY_ADMIN_EMAILS),
     ...(bifrost ? { bifrost } : {}),
-    loopEnabled: env.CYCLE_GATEWAY_LOOP?.trim().toLowerCase() !== "off",
+    loopEnabled: !["off", "false", "0", "no", "disabled"].includes(
+      env.CYCLE_GATEWAY_LOOP?.trim().toLowerCase() ?? "",
+    ),
   };
 }

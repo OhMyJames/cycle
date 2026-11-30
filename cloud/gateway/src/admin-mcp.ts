@@ -547,6 +547,7 @@ export function createAdminMcp(deps: {
           key: string;
           userId: string;
         };
+        if (store.getProject(a.key) === null) return fail(`project ${a.key} not found`);
         if (!store.removeProjectMember(a.key, a.userId))
           return fail(`user ${a.userId} is not a member of ${a.key}`);
         store.addAuditLog({
