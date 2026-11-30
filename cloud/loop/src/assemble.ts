@@ -8,7 +8,7 @@ import {
   type ConfigFile,
   deliveryRepoParentDir,
   parseRepoSlug,
-  readTuning,
+  type Tuning,
 } from "./config-file.ts";
 import { type ImportResult, importLegacyState, needsImport } from "./db/import.ts";
 import { openLoopStore, SqliteStore } from "./db/store.ts";
@@ -41,7 +41,6 @@ import { DEFAULT_CHECK_MINUTES, DEFAULT_MAX_ASK, defaultConfig } from "./types.t
 
 export type SetUpOptions = {
   dataDir: string;
-  configPath: string;
   once: boolean;
   dryRun: boolean;
   workersFlag: number | undefined;
@@ -53,6 +52,8 @@ export type SetUpOptions = {
   loopDir?: string;
   /** Shared reverse-connected executor client in `cloud/gateway` mode (CYC-595). When set, skips local daemon.sock and blocking startup probe. */
   sharedClient?: SharedDaemonClient;
+  /** Reads this Project's `tuning` now; asked before every step (CYC-610: cloud keeps it in its own store). */
+  readTuning: () => Promise<Tuning>;
 };
 
 export type ProjectUnit = {
@@ -70,7 +71,7 @@ export type ProjectUnit = {
 };
 
 export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<ProjectUnit> => {
-  const { dataDir, configPath, once, dryRun, workersFlag, sharedDb } = o;
+  const { dataDir, once, dryRun, workersFlag, sharedDb } = o;
   const clock = { now: () => new Date() };
   const baseDir = o.loopDir ?? file.stateDir ?? dataDir;
   const stateDir = file.stateDir ?? baseDir;
@@ -130,6 +131,9 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
   const config = {
     ...defaultConfig({ repoRoot: file.repoRoot, stateDir, ...setup }),
     workspaceMode: file.workspaceMode,
+    ...(file.repo?.defaultBranch !== undefined
+      ? { baseBranch: file.repo.defaultBranch, baseRef: `origin/${file.repo.defaultBranch}` }
+      : {}),
     docsBase: docsBaseOf(file.planUrl, file.projectKey),
     ...(file.repo?.ciChecks !== undefined ? { ciChecks: [...file.repo.ciChecks] } : {}),
     daemonUpdateHoldMinutes: file.daemonUpdateHoldMinutes,
@@ -173,7 +177,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
   const tuning = {
     initial: file.tuning ?? {},
     reload: async () => {
-      const next = await readTuning(configPath, file.projectKey);
+      const next = await o.readTuning();
       tracker.setTimeoutMs(
         next.trackerTimeoutSeconds !== undefined
           ? next.trackerTimeoutSeconds * 1000

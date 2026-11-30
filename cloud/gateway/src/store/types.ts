@@ -80,6 +80,28 @@ export type AuditFilter = { userId?: string; action?: string; limit?: number };
 
 export type UserSummary = User & { activeTokenCount: number };
 
+export type Forge = "github" | "gitlab";
+
+/**
+ * A Project as cloud keeps it (CYC-610): the itsaplan project it is linked to, its repository, and every other loop
+ * setting as one JSON object. `planKey` and `repo.token` are secrets: only the loop reads them, no API returns them.
+ */
+export type ProjectRecord = {
+  /** itsaplan project key (`CYC`, or `<team>.KEY`); also the Loop's `project_key`, so it never changes. */
+  key: string;
+  name: string;
+  planUrl: string;
+  planKey: string;
+  repo: { forge: Forge; url: string; defaultBranch: string; token: string | null };
+  settings: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ProjectInput = Omit<ProjectRecord, "createdAt" | "updatedAt">;
+
+export type ProjectMember = { userId: string; addedAt: string };
+
 /**
  * Persistence for the gateway. Multi-step operations are single atomic methods so a later PostgreSQL
  * implementation only has to honour the same contract. Timestamps are ISO-8601 strings; `now` is injectable.
@@ -129,6 +151,21 @@ export interface GatewayStore {
   /** Revoke one token; false if missing or already revoked. When userId is given it must own the token. */
   revokeGatewayToken(id: number, userId?: string): boolean;
   revokeUserGatewayTokens(userId: string): number;
+
+  listProjects(): ProjectRecord[];
+  getProject(key: string): ProjectRecord | null;
+  /** Refuses a key that is already used. */
+  createProject(input: ProjectInput): ProjectRecord | "exists";
+  /** Replaces everything but the key and `createdAt`. */
+  updateProject(input: ProjectInput): ProjectRecord | "not_found";
+  /** Removes the Project and its members; the Loop's history (in `loop.db`) is not touched. */
+  deleteProject(key: string): boolean;
+  listProjectMembers(key: string): ProjectMember[];
+  /** Idempotent: adding a member twice is fine. */
+  addProjectMember(key: string, userId: string): "ok" | "project_not_found" | "user_not_found";
+  removeProjectMember(key: string, userId: string): boolean;
+  /** Keys of the Projects that list the user as a member. */
+  listProjectKeysOfMember(userId: string): string[];
 
   addAuditLog(input: AuditInput): void;
   listAuditLogs(filter?: AuditFilter): AuditLog[];

@@ -1,8 +1,6 @@
-// The Loop server's configuration: which Projects it serves and the token each one needs. The file holds tokens, so it
-// is refused unless only its owner can read it (docs/protocol.md §17).
+// What the Loop's RPC answers about its Projects: name, key, repository and the tracker key (docs/protocol.md §17).
+// `cloud/gateway` builds it from the Projects it stores (CYC-610).
 
-import { statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { LoopForgeSchema } from "@cycle/protocol/loop";
 import { z } from "zod";
 
@@ -22,25 +20,3 @@ export const ConfigSchema = z.object({
     ),
 });
 export type Config = z.infer<typeof ConfigSchema>;
-
-/** Why the server cannot start: a fixed word, never the path or anything in the file. */
-export class ConfigError extends Error {
-  constructor(readonly reason: "config_missing" | "config_mode" | "config_invalid") {
-    super(reason);
-  }
-}
-
-export const loadConfig = async (path: string): Promise<Config> => {
-  let mode: number;
-  try {
-    mode = statSync(path).mode;
-  } catch {
-    throw new ConfigError("config_missing");
-  }
-  if ((mode & 0o077) !== 0) throw new ConfigError("config_mode");
-  try {
-    return ConfigSchema.parse(JSON.parse(await readFile(path, "utf8")));
-  } catch {
-    throw new ConfigError("config_invalid");
-  }
-};

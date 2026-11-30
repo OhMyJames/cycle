@@ -1,10 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { connect } from "node:net";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  LOOP_MAX_LINE_BYTES,
   LoopApiRunsListResultSchema,
   LoopBoardSchema,
   LoopNoticesListResultSchema,
@@ -19,11 +17,12 @@ import {
   LoopTicketDetailSchema,
   LoopTicketsActResultSchema,
 } from "@cycle/protocol/loop";
-import { type ApiTracker, sessionOfId } from "../src/api.ts";
-import { loadConfig } from "../src/config.ts";
+import { type ApiTracker, type LoopApi, LoopApiHandler, sessionOfId } from "../src/api.ts";
+import { type Config, ConfigSchema } from "../src/config.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { toIssue } from "../src/plan-mcp.ts";
-import { listen } from "../src/server.ts";
+import type { StateDirOf } from "../src/runs.ts";
+import { answerLoopMessage } from "../src/server.ts";
 import { computeStats } from "../src/stats.ts";
 import { type RunRecord, RunRecordSchema } from "../src/store.ts";
 import type { Issue, IssueComment } from "../src/types.ts";
@@ -149,8 +148,7 @@ const run = (key: string, over: Record<string, unknown> = {}): RunRecord =>
 
 const tracker = new FakeTracker();
 let store: SqliteStore;
-let socketPath: string;
-let server: Awaited<ReturnType<typeof listen>>;
+let server: InProcess;
 const logs: string[] = [];
 
 beforeAll(async () => {
@@ -170,22 +168,25 @@ beforeAll(async () => {
   );
   chmodSync(configPath, 0o600);
   store = SqliteStore.open(join(dir), now);
-  socketPath = join(dir, "loop.sock");
-  server = await listen(await loadConfig(configPath), socketPath, () => undefined, {
-    version: "9.9.9",
-    startedAt: new Date("2026-11-26T07:00:00.000Z"),
-    now,
-    log: (line) => logs.push(line),
-    projects: [
-      {
-        projectKey: "CYC",
-        tracker,
-        store,
-        labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
-        workers: 2,
-      },
-    ],
-  });
+  server = await serve(
+    ConfigSchema.parse(JSON.parse(readFileSync(configPath, "utf8"))),
+    () => undefined,
+    {
+      version: "9.9.9",
+      startedAt: new Date("2026-11-26T07:00:00.000Z"),
+      now,
+      log: (line) => logs.push(line),
+      projects: [
+        {
+          projectKey: "CYC",
+          tracker,
+          store,
+          labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+          workers: 2,
+        },
+      ],
+    },
+  );
 });
 afterAll(() => server.close());
 
@@ -193,21 +194,33 @@ type Reply = {
   result?: unknown;
   error?: { code: number; message: string; data?: { reason?: string } };
 };
-const call = (method: string, params?: unknown): Promise<Reply> =>
-  new Promise((resolve, reject) => {
-    const socket = connect(socketPath);
-    let text = "";
-    const timer = setTimeout(() => reject(new Error("no reply")), 3000);
-    socket.on("data", (data) => {
-      text += data.toString();
-      if (text.includes("\n")) {
-        clearTimeout(timer);
-        socket.end();
-        resolve(JSON.parse(text) as Reply);
-      }
-    });
-    socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })}\n`);
-  });
+
+type InProcess = { ask: (method: string, params?: unknown) => Promise<Reply>; close: () => void };
+
+/** The Loop's RPC answered in process, with the message round-tripped through JSON as a transport would. */
+const serve = async (config: Config, stateDirOf: StateDirOf, api: LoopApi): Promise<InProcess> => {
+  const handler = new LoopApiHandler(api);
+  return {
+    ask: async (method, params) =>
+      JSON.parse(
+        JSON.stringify(
+          await answerLoopMessage(
+            config,
+            {
+              id: 1,
+              method,
+              params: params === undefined ? undefined : JSON.parse(JSON.stringify(params)),
+            },
+            stateDirOf,
+            handler,
+            api,
+          ),
+        ),
+      ) as Reply,
+    close: () => {},
+  };
+};
+const call = (method: string, params?: unknown): Promise<Reply> => server.ask(method, params);
 
 describe("loop/ methods answer in their schemas", () => {
   test("projects, board, runs, run, notices, status", async () => {
@@ -1076,27 +1089,7 @@ describe("loop/ticket/get and the move verbs", () => {
   });
 });
 
-describe("the socket", () => {
-  test("is 0600", () => {
-    expect(statSync(socketPath).mode & 0o777).toBe(0o600);
-  });
-
-  test("a line over 1 MB closes the connection, a line under it is answered", async () => {
-    const closed = await new Promise<boolean>((resolve) => {
-      const socket = connect(socketPath);
-      const timer = setTimeout(() => resolve(false), 3000);
-      socket.on("error", () => {});
-      socket.on("close", () => {
-        clearTimeout(timer);
-        resolve(true);
-      });
-      socket.write(Buffer.alloc(LOOP_MAX_LINE_BYTES + 10, 0x61));
-    });
-    expect(closed).toBe(true);
-    const padded = await call("loop/status", { pad: "x".repeat(900_000) });
-    expect(padded.result).toBeDefined();
-  });
-
+describe("runs and events", () => {
   test("runs/list and events/list read what the SqliteStore holds (CYC-573)", async () => {
     store.transaction((tx) => {
       tx.put({
@@ -1171,23 +1164,8 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
     }
   }
   const t = new CountingTracker();
-  let sock: string;
-  let srv: Awaited<ReturnType<typeof listen>>;
-  const ask = (method: string, params?: unknown): Promise<Reply> =>
-    new Promise((resolve, reject) => {
-      const socket = connect(sock);
-      let text = "";
-      const timer = setTimeout(() => reject(new Error("no reply")), 3000);
-      socket.on("data", (data) => {
-        text += data.toString();
-        if (text.includes("\n")) {
-          clearTimeout(timer);
-          socket.end();
-          resolve(JSON.parse(text) as Reply);
-        }
-      });
-      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })}\n`);
-    });
+  let srv: InProcess;
+  const ask = (method: string, params?: unknown): Promise<Reply> => srv.ask(method, params);
   const board = async (advance = 16_000) => {
     clock += advance; // past the board cache
     return LoopBoardSchema.parse((await ask("loop/board/get", { project: "CYC" })).result);
@@ -1213,22 +1191,25 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
       }),
     );
     chmodSync(configPath, 0o600);
-    sock = join(sub, "loop.sock");
-    srv = await listen(await loadConfig(configPath), sock, () => undefined, {
-      version: "9.9.9",
-      startedAt: new Date("2026-11-26T07:00:00.000Z"),
-      now,
-      log: () => undefined,
-      projects: [
-        {
-          projectKey: "CYC",
-          tracker: t,
-          store: SqliteStore.open(sub, now),
-          labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
-          workers: 1,
-        },
-      ],
-    });
+    srv = await serve(
+      ConfigSchema.parse(JSON.parse(readFileSync(configPath, "utf8"))),
+      () => undefined,
+      {
+        version: "9.9.9",
+        startedAt: new Date("2026-11-26T07:00:00.000Z"),
+        now,
+        log: () => undefined,
+        projects: [
+          {
+            projectKey: "CYC",
+            tracker: t,
+            store: SqliteStore.open(sub, now),
+            labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+            workers: 1,
+          },
+        ],
+      },
+    );
     t.ready(10, 1);
     t.ready(11, 2, [11]);
     t.seed(12, 1, []); // no description
@@ -1413,24 +1394,9 @@ describe("loop/run/cancel and loop/run/dismiss (CYC-484, CYC-590)", () => {
   const steppingKeys = new Set<string>();
   let lockBusy = false;
   let cancelStore: SqliteStore;
-  let cancelSock: string;
-  let cancelSrv: Awaited<ReturnType<typeof listen>>;
+  let cancelSrv: InProcess;
 
-  const ask = (method: string, params?: unknown): Promise<Reply> =>
-    new Promise((resolve, reject) => {
-      const socket = connect(cancelSock);
-      let text = "";
-      const timer = setTimeout(() => reject(new Error("no reply")), 3000);
-      socket.on("data", (data) => {
-        text += data.toString();
-        if (text.includes("\n")) {
-          clearTimeout(timer);
-          socket.end();
-          resolve(JSON.parse(text) as Reply);
-        }
-      });
-      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })}\n`);
-    });
+  const ask = (method: string, params?: unknown): Promise<Reply> => cancelSrv.ask(method, params);
 
   const cancel = (over: Record<string, unknown>) =>
     ask("loop/run/cancel", {
@@ -1469,29 +1435,32 @@ describe("loop/run/cancel and loop/run/dismiss (CYC-484, CYC-590)", () => {
     );
     chmodSync(configPath, 0o600);
     cancelStore = SqliteStore.open(sub, now);
-    cancelSock = join(sub, "loop.sock");
-    cancelSrv = await listen(await loadConfig(configPath), cancelSock, () => undefined, {
-      version: "9.9.9",
-      startedAt: new Date("2026-11-26T07:00:00.000Z"),
-      now,
-      log: () => undefined,
-      projects: [
-        {
-          projectKey: "CYC",
-          tracker: cancelTracker,
-          store: cancelStore,
-          labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
-          workers: 1,
-          cancelRun: async (key) => activeTurns.delete(key),
-          runIfInactive: async (key, fn) =>
-            steppingKeys.has(key)
-              ? { status: "active" as const }
-              : lockBusy
-                ? { status: "busy" as const }
-                : { status: "ok" as const, value: await fn() },
-        },
-      ],
-    });
+    cancelSrv = await serve(
+      ConfigSchema.parse(JSON.parse(readFileSync(configPath, "utf8"))),
+      () => undefined,
+      {
+        version: "9.9.9",
+        startedAt: new Date("2026-11-26T07:00:00.000Z"),
+        now,
+        log: () => undefined,
+        projects: [
+          {
+            projectKey: "CYC",
+            tracker: cancelTracker,
+            store: cancelStore,
+            labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+            workers: 1,
+            cancelRun: async (key) => activeTurns.delete(key),
+            runIfInactive: async (key, fn) =>
+              steppingKeys.has(key)
+                ? { status: "active" as const }
+                : lockBusy
+                  ? { status: "busy" as const }
+                  : { status: "ok" as const, value: await fn() },
+          },
+        ],
+      },
+    );
   });
   afterAll(() => cancelSrv.close());
 

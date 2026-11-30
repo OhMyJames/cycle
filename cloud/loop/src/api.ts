@@ -134,6 +134,9 @@ export type LoopApi = {
   projects: ProjectApi[];
 };
 
+/** Whether the caller may see a Project, by its key. */
+export type ProjectScope = (projectKey: string) => boolean;
+
 export class ApiError extends Error {
   constructor(
     readonly code: number,
@@ -489,8 +492,16 @@ export class LoopApiHandler {
     this.#api = api;
   }
 
-  #project(key: string): ProjectApi {
-    const found = this.#api.projects.find((p) => p.projectKey === key);
+  /** The Projects a call may see: all of them, or only those `scope` lets through (CYC-610). */
+  #projects(scope: ProjectScope | undefined): ProjectApi[] {
+    return scope === undefined
+      ? this.#api.projects
+      : this.#api.projects.filter((p) => scope(p.projectKey));
+  }
+
+  /** A Project the caller may not see is answered exactly like one that does not exist. */
+  #project(key: string, scope: ProjectScope | undefined): ProjectApi {
+    const found = this.#projects(scope).find((p) => p.projectKey === key);
     if (found === undefined) throw invalid("unknown_project");
     return found;
   }
@@ -516,23 +527,28 @@ export class LoopApiHandler {
     ].includes(method);
   }
 
-  async call(method: string, params: unknown): Promise<unknown> {
-    const result = await this.#dispatch(method, params);
+  /** `scope` narrows the Projects this call may see; left out, it sees all of them. */
+  async call(method: string, params: unknown, scope?: ProjectScope): Promise<unknown> {
+    const result = await this.#dispatch(method, params, scope);
     this.#api.log(`loop api ${method} ${counts(method, result)}`);
     return result;
   }
 
-  async #dispatch(method: string, params: unknown): Promise<unknown> {
+  async #dispatch(
+    method: string,
+    params: unknown,
+    scope: ProjectScope | undefined,
+  ): Promise<unknown> {
     switch (method) {
       case LOOP_BOARD_GET: {
         const p = LoopProjectParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
-        return this.board(this.#project(p.data.project));
+        return this.board(this.#project(p.data.project, scope));
       }
       case LOOP_API_RUNS_LIST: {
         const p = LoopApiRunsListParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
-        const project = this.#project(p.data.project);
+        const project = this.#project(p.data.project, scope);
         const state = p.data.filter?.state;
         const runs = (await project.store.all())
           .map(summaryOf)
@@ -543,13 +559,15 @@ export class LoopApiHandler {
       case LOOP_RUN_GET: {
         const p = LoopRunGetParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
-        return this.#run(this.#project(p.data.project), p.data.key, p.data.roles);
+        return this.#run(this.#project(p.data.project, scope), p.data.key, p.data.roles);
       }
       case LOOP_NOTICES_LIST: {
         const p = LoopNoticesListParamsSchema.safeParse(params ?? {});
         if (!p.success) throw invalid("invalid_params");
         const projects =
-          p.data.project === undefined ? this.#api.projects : [this.#project(p.data.project)];
+          p.data.project === undefined
+            ? this.#projects(scope)
+            : [this.#project(p.data.project, scope)];
         const notices = (await Promise.all(projects.map((x) => this.#notices(x)))).flat();
         notices.sort((a, b) => b.at.localeCompare(a.at));
         return { notices };
@@ -557,37 +575,37 @@ export class LoopApiHandler {
       case LOOP_TICKET_GET: {
         const p = LoopTicketGetParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
-        return this.#ticket(this.#project(p.data.project), p.data.key, p.data.roles);
+        return this.#ticket(this.#project(p.data.project, scope), p.data.key, p.data.roles);
       }
       case LOOP_TICKETS_ACT:
-        return this.#act(params);
+        return this.#act(params, scope);
       case LOOP_INTENTS_RETRY:
-        return this.#retry(params);
+        return this.#retry(params, scope);
       case LOOP_GRAPH_ACT:
-        return this.#graphAct(params);
+        return this.#graphAct(params, scope);
       case LOOP_RUN_CANCEL:
-        return this.#cancelRun(params);
+        return this.#cancelRun(params, scope);
       case LOOP_RUN_DISMISS:
-        return this.#dismissRun(params);
+        return this.#dismissRun(params, scope);
       case LOOP_TIMELINE_LIST: {
         const p = LoopTimelineListParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
-        return this.#timeline(this.#project(p.data.project), p.data.limit, p.data.before);
+        return this.#timeline(this.#project(p.data.project, scope), p.data.limit, p.data.before);
       }
       case LOOP_STATS_GET: {
         const p = LoopStatsGetParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
-        return this.#stats(this.#project(p.data.project));
+        return this.#stats(this.#project(p.data.project, scope));
       }
       case LOOP_OPERATOR_ACTIONS_LIST: {
         const p = LoopOperatorActionsListParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
-        return this.#operatorActions(this.#project(p.data.project), p.data.limit);
+        return this.#operatorActions(this.#project(p.data.project, scope), p.data.limit);
       }
       case LOOP_OPERATOR_ACTIONS_UNDO:
-        return this.#operatorUndo(params);
+        return this.#operatorUndo(params, scope);
       case LOOP_STATUS:
-        return this.#status();
+        return this.#status(scope);
       default:
         throw new ApiError(-32601, "Method not found");
     }
@@ -942,12 +960,15 @@ export class LoopApiHandler {
   }
 
   /** Takes an operator action back on a person's confirmation; the reason of a refusal is a fixed word. */
-  async #operatorUndo(raw: unknown): Promise<LoopOperatorActionsUndoResult> {
+  async #operatorUndo(
+    raw: unknown,
+    scope: ProjectScope | undefined,
+  ): Promise<LoopOperatorActionsUndoResult> {
     const p = LoopOperatorActionsUndoParamsSchema.safeParse(raw);
     if (!p.success) {
       throw invalid(rec(raw).confirmed === true ? "invalid_params" : "confirmation_required");
     }
-    const project = this.#project(p.data.project);
+    const project = this.#project(p.data.project, scope);
     const db = sqlite(project.store);
     if (db === null) throw invalid("invalid_params");
     const done = await undoOperatorAction({ store: db, project, handler: this }, p.data.actionId, {
@@ -1125,7 +1146,7 @@ export class LoopApiHandler {
 
   // ---- intents/retry ----
 
-  #retry(raw: unknown): { retried: number } {
+  #retry(raw: unknown, scope: ProjectScope | undefined): { retried: number } {
     const p = LoopIntentsRetryParamsSchema.safeParse(raw);
     if (!p.success) {
       const given = rec(raw);
@@ -1136,7 +1157,7 @@ export class LoopApiHandler {
       throw invalid(missing ? "actor_required" : "invalid_params");
     }
     const { id, key, actor, actorKind } = p.data;
-    const project = this.#project(p.data.project);
+    const project = this.#project(p.data.project, scope);
     const db = sqlite(project.store);
     if (db === null) throw invalid("invalid_params");
     const retried = db.transaction((tx) => {
@@ -1160,7 +1181,7 @@ export class LoopApiHandler {
   // ---- graph/act ----
 
   /** `retry_node`, `skip_node`, `edit_node`: checked and written in one transaction, with its audit row. */
-  #graphAct(raw: unknown): LoopGraphActResult {
+  #graphAct(raw: unknown, scope: ProjectScope | undefined): LoopGraphActResult {
     const p = LoopGraphActParamsSchema.safeParse(raw);
     if (!p.success) {
       const given = rec(raw);
@@ -1171,7 +1192,7 @@ export class LoopApiHandler {
       throw invalid(missing ? "actor_required" : "invalid_params");
     }
     const { key, nodeId, action, actor, actorKind } = p.data;
-    const project = this.#project(p.data.project);
+    const project = this.#project(p.data.project, scope);
     const db = sqlite(project.store);
     if (db === null) throw invalid("invalid_params");
     if (p.data.verify?.some((c) => parseVerify(c) === undefined)) throw invalid("invalid_verify");
@@ -1232,7 +1253,10 @@ export class LoopApiHandler {
 
   // ---- tickets/act ----
 
-  async #act(raw: unknown): Promise<{ results: LoopTicketResult[] }> {
+  async #act(
+    raw: unknown,
+    scope: ProjectScope | undefined,
+  ): Promise<{ results: LoopTicketResult[] }> {
     const p = LoopTicketsActParamsSchema.safeParse(raw);
     if (!p.success) {
       const given = rec(raw);
@@ -1243,7 +1267,7 @@ export class LoopApiHandler {
       throw invalid(missing ? "actor_required" : "invalid_params");
     }
     const { verb, keys, reason, confirmed, actor, actorKind } = p.data;
-    const project = this.#project(p.data.project);
+    const project = this.#project(p.data.project, scope);
     if (verb === "approve" && actorKind !== "desktop") throw invalid("desktop_only");
     if (verb === "approve" && !confirmed) throw invalid("unconfirmed");
     // One write call at a time per Project: two clients approving the same card must not both write.
@@ -1499,13 +1523,13 @@ export class LoopApiHandler {
     return endedBlocked;
   }
 
-  async #cancelRun(params: unknown): Promise<LoopRunCancelResult> {
+  async #cancelRun(params: unknown, scope: ProjectScope | undefined): Promise<LoopRunCancelResult> {
     const p = LoopRunCancelParamsSchema.safeParse(params);
     if (!p.success)
       throw invalid(this.#missingRunActor(params) ? "actor_required" : "invalid_params");
     const { key, actor, actorKind } = p.data;
     const expect = p.data.expect ?? "active";
-    const project = this.#project(p.data.project);
+    const project = this.#project(p.data.project, scope);
     if (expect === "active") {
       const db = sqlite(project.store);
       const activeCancelled = (await project.cancelRun?.(key)) ?? false;
@@ -1518,12 +1542,15 @@ export class LoopApiHandler {
       : { cancelled: false, reason: "not_blocked" };
   }
 
-  async #dismissRun(params: unknown): Promise<LoopRunDismissResult> {
+  async #dismissRun(
+    params: unknown,
+    scope: ProjectScope | undefined,
+  ): Promise<LoopRunDismissResult> {
     const p = LoopRunDismissParamsSchema.safeParse(params);
     if (!p.success)
       throw invalid(this.#missingRunActor(params) ? "actor_required" : "invalid_params");
     const { key, actor, actorKind } = p.data;
-    const project = this.#project(p.data.project);
+    const project = this.#project(p.data.project, scope);
     const dismissed = await this.#endBlockedRun(project, key, actor, actorKind);
     return dismissed ? { dismissed: true } : { dismissed: false, reason: "not_blocked" };
   }
@@ -1688,9 +1715,9 @@ export class LoopApiHandler {
 
   // ---- status ----
 
-  async #status(): Promise<LoopStatusResult> {
+  async #status(scope: ProjectScope | undefined): Promise<LoopStatusResult> {
     const projects = await Promise.all(
-      this.#api.projects.map(async (p) => ({
+      this.#projects(scope).map(async (p) => ({
         project: p.projectKey,
         workers: p.workers,
         working: (await p.store.unfinished())

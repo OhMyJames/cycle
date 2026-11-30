@@ -5,9 +5,13 @@ import type {
   AuditLog,
   AuthSession,
   DisableUserCascadeResult,
+  Forge,
   GatewayStore,
   GatewayTokenRecord,
   GuardError,
+  ProjectInput,
+  ProjectMember,
+  ProjectRecord,
   Role,
   RotateRefreshResult,
   TokenListFilter,
@@ -77,6 +81,30 @@ CREATE TABLE audit_logs (
 );
 CREATE INDEX idx_audit_logs_created ON audit_logs(created_at DESC);
 `,
+  // CYC-610: Projects and their members live in cloud.
+  `
+CREATE TABLE projects (
+  key TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  plan_url TEXT NOT NULL,
+  plan_key TEXT NOT NULL,
+  repo_forge TEXT NOT NULL CHECK (repo_forge IN ('github', 'gitlab')),
+  repo_url TEXT NOT NULL,
+  repo_default_branch TEXT NOT NULL,
+  repo_token TEXT,
+  settings_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE project_members (
+  project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_key, user_id)
+);
+CREATE INDEX idx_project_members_user ON project_members(user_id);
+`,
 ];
 
 type Row = Record<string, string | number | null>;
@@ -122,6 +150,22 @@ const toAudit = (r: Row): AuditLog => ({
   targetId: r.target_id as string,
   meta: JSON.parse(r.meta_json as string) as Record<string, unknown>,
   createdAt: r.created_at as string,
+});
+
+const toProject = (r: Row): ProjectRecord => ({
+  key: r.key as string,
+  name: r.name as string,
+  planUrl: r.plan_url as string,
+  planKey: r.plan_key as string,
+  repo: {
+    forge: r.repo_forge as Forge,
+    url: r.repo_url as string,
+    defaultBranch: r.repo_default_branch as string,
+    token: r.repo_token as string | null,
+  },
+  settings: JSON.parse(r.settings_json as string) as Record<string, unknown>,
+  createdAt: r.created_at as string,
+  updatedAt: r.updated_at as string,
 });
 
 export class SqliteGatewayStore implements GatewayStore {
@@ -485,6 +529,105 @@ export class SqliteGatewayStore implements GatewayStore {
         JSON.stringify(input.meta ?? {}),
         this.#ts(),
       );
+  }
+
+  listProjects(): ProjectRecord[] {
+    return (this.#db.query("SELECT * FROM projects ORDER BY key").all() as Row[]).map(toProject);
+  }
+
+  getProject(key: string): ProjectRecord | null {
+    const row = this.#db.query("SELECT * FROM projects WHERE key = ?").get(key) as Row | null;
+    return row ? toProject(row) : null;
+  }
+
+  createProject(input: ProjectInput): ProjectRecord | "exists" {
+    return this.#tx(() => {
+      if (this.getProject(input.key) !== null) return "exists";
+      const now = this.#ts();
+      this.#db
+        .query(
+          `INSERT INTO projects (key, name, plan_url, plan_key, repo_forge, repo_url, repo_default_branch, repo_token,
+             settings_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.key,
+          input.name,
+          input.planUrl,
+          input.planKey,
+          input.repo.forge,
+          input.repo.url,
+          input.repo.defaultBranch,
+          input.repo.token,
+          JSON.stringify(input.settings),
+          now,
+          now,
+        );
+      return this.getProject(input.key) as ProjectRecord;
+    });
+  }
+
+  updateProject(input: ProjectInput): ProjectRecord | "not_found" {
+    const changed = this.#db
+      .query(
+        `UPDATE projects SET name = ?, plan_url = ?, plan_key = ?, repo_forge = ?, repo_url = ?, repo_default_branch = ?,
+           repo_token = ?, settings_json = ?, updated_at = ? WHERE key = ?`,
+      )
+      .run(
+        input.name,
+        input.planUrl,
+        input.planKey,
+        input.repo.forge,
+        input.repo.url,
+        input.repo.defaultBranch,
+        input.repo.token,
+        JSON.stringify(input.settings),
+        this.#ts(),
+        input.key,
+      ).changes;
+    return changed === 0 ? "not_found" : (this.getProject(input.key) as ProjectRecord);
+  }
+
+  deleteProject(key: string): boolean {
+    return this.#db.query("DELETE FROM projects WHERE key = ?").run(key).changes > 0;
+  }
+
+  listProjectMembers(key: string): ProjectMember[] {
+    return (
+      this.#db
+        .query(
+          "SELECT user_id, created_at FROM project_members WHERE project_key = ? ORDER BY created_at, user_id",
+        )
+        .all(key) as Row[]
+    ).map((r) => ({ userId: r.user_id as string, addedAt: r.created_at as string }));
+  }
+
+  addProjectMember(key: string, userId: string): "ok" | "project_not_found" | "user_not_found" {
+    return this.#tx(() => {
+      if (this.getProject(key) === null) return "project_not_found";
+      if (this.#user(userId) === null) return "user_not_found";
+      this.#db
+        .query(
+          "INSERT OR IGNORE INTO project_members (project_key, user_id, created_at) VALUES (?, ?, ?)",
+        )
+        .run(key, userId, this.#ts());
+      return "ok";
+    });
+  }
+
+  removeProjectMember(key: string, userId: string): boolean {
+    return (
+      this.#db
+        .query("DELETE FROM project_members WHERE project_key = ? AND user_id = ?")
+        .run(key, userId).changes > 0
+    );
+  }
+
+  listProjectKeysOfMember(userId: string): string[] {
+    return (
+      this.#db
+        .query("SELECT project_key FROM project_members WHERE user_id = ? ORDER BY project_key")
+        .all(userId) as Row[]
+    ).map((r) => r.project_key as string);
   }
 
   listAuditLogs(filter: AuditFilter = {}): AuditLog[] {

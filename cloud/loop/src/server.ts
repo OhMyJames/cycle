@@ -1,16 +1,14 @@
-// JSON-RPC 2.0 over a unix socket, one message a line (docs/protocol.md §2, §17).
+// The Loop's JSON-RPC 2.0 answers (docs/protocol.md §17). `cloud/gateway` serves them on `POST /loop/rpc`; there is
+// no standalone server or unix socket any more (CYC-610).
 
-import { chmodSync, rmSync } from "node:fs";
-import { connect, createServer, type Server } from "node:net";
 import {
   LOOP_API_PROJECTS_LIST,
   LOOP_EVENTS_LIST,
-  LOOP_MAX_LINE_BYTES,
   LOOP_PROJECTS_LIST,
   LOOP_RUNS_LIST,
   LoopEventsListParamsSchema,
 } from "@cycle/protocol/loop";
-import { ApiError, type LoopApi, LoopApiHandler } from "./api.ts";
+import { ApiError, type LoopApi, LoopApiHandler, type ProjectScope } from "./api.ts";
 import type { Config } from "./config.ts";
 import { SqliteStore } from "./db/store.ts";
 import { eventsList } from "./events.ts";
@@ -40,13 +38,19 @@ export type LoopRpcResponse =
     };
 
 export const answerLoopMessage = async (
-  config: Config,
+  fullConfig: Config,
   message: LoopRpcMessage,
   stateDirOf: StateDirOf,
   api: LoopApiHandler | undefined,
   loopApi?: LoopApi,
+  /** Narrows every method to the Projects the caller may see (CYC-610); one it may not see is answered as unknown. */
+  scope?: ProjectScope,
 ): Promise<LoopRpcResponse | undefined> => {
   const id = message.id ?? null;
+  const config =
+    scope === undefined
+      ? fullConfig
+      : { ...fullConfig, projects: fullConfig.projects.filter((p) => scope(p.projectKey)) };
   // A notification has no id and gets no answer.
   if (message.id === undefined) return undefined;
   if (message.method === LOOP_PROJECTS_LIST || message.method === LOOP_API_PROJECTS_LIST)
@@ -60,7 +64,7 @@ export const answerLoopMessage = async (
       return {
         jsonrpc: "2.0",
         id,
-        result: await api.call(message.method, message.params),
+        result: await api.call(message.method, message.params, scope),
       };
     } catch (error) {
       return {
@@ -122,76 +126,4 @@ export const answerLoopMessage = async (
     id,
     error: { code: -32601, message: "Method not found" },
   };
-};
-
-const answer = async (
-  config: Config,
-  line: string,
-  stateDirOf: StateDirOf,
-  api: LoopApiHandler | undefined,
-  loopApi?: LoopApi,
-): Promise<string | undefined> => {
-  let id: unknown = null;
-  try {
-    const message = JSON.parse(line) as LoopRpcMessage;
-    if (typeof message !== "object" || message === null) throw new Error();
-    id = message.id ?? null;
-    const response = await answerLoopMessage(config, message, stateDirOf, api, loopApi);
-    return response === undefined ? undefined : JSON.stringify(response);
-  } catch {
-    return JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32700, message: "Parse error" } });
-  }
-};
-
-/** Whether something is accepting connections at the path: a server that is running, not a file left by one that died. */
-const alive = (socketPath: string): Promise<boolean> =>
-  new Promise((resolve) => {
-    const probe = connect(socketPath);
-    probe.once("connect", () => {
-      probe.destroy();
-      resolve(true);
-    });
-    probe.once("error", () => resolve(false));
-  });
-
-export const listen = async (
-  config: Config,
-  socketPath: string,
-  stateDirOf: StateDirOf = () => undefined,
-  loopApi?: LoopApi,
-): Promise<Server> => {
-  const api = loopApi === undefined ? undefined : new LoopApiHandler(loopApi);
-  if (await alive(socketPath)) throw new Error("already_running");
-  return new Promise((resolve, reject) => {
-    rmSync(socketPath, { force: true });
-    // Born closed to everyone but its owner: a chmod after listen leaves a moment when it is not.
-    const umask = process.umask(0o177);
-    const server = createServer((socket) => {
-      socket.on("error", () => {});
-      // Lines are cut here, not by readline: one that grows past the limit without a newline closes the connection
-      // before it is held in memory.
-      let pending: Buffer = Buffer.alloc(0);
-      socket.on("data", (chunk: Buffer) => {
-        pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
-        for (;;) {
-          const end = pending.indexOf(0x0a);
-          if (end === -1) break;
-          if (end > LOOP_MAX_LINE_BYTES) return socket.destroy();
-          const line = pending.subarray(0, end).toString("utf8").replace(/\r$/, "");
-          pending = pending.subarray(end + 1);
-          if (line.trim() === "") continue;
-          void answer(config, line, stateDirOf, api, loopApi).then((reply) => {
-            if (reply !== undefined && !socket.destroyed) socket.write(`${reply}\n`);
-          });
-        }
-        if (pending.length > LOOP_MAX_LINE_BYTES) socket.destroy();
-      });
-    });
-    server.once("error", reject);
-    server.listen(socketPath, () => {
-      process.umask(umask);
-      chmodSync(socketPath, 0o600);
-      resolve(server);
-    });
-  });
 };

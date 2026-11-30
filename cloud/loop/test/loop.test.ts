@@ -1,8 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { loadConfigFiles, parseConfigFiles } from "../src/config-file.ts";
+import { parseConfigFiles } from "../src/config-file.ts";
 import {
   effectiveWorkers,
   idleIntervalMs,
@@ -79,13 +76,9 @@ test("a list of Projects is parsed; a single-Project file is a list of one", () 
   expect(() => parseConfigFiles(JSON.stringify({ projects: [] }))).toThrow("non-empty");
 });
 
-test("two Projects with the same stateDir fail at start", async () => {
+test("two Projects with the same stateDir fail at start", () => {
   const raw = JSON.stringify({ projects: [p("A", "/same"), p("B", "/same/")] });
   expect(() => parseConfigFiles(raw)).toThrow("share stateDir");
-  const dir = await mkdtemp(join(tmpdir(), "al-multi-"));
-  const path = join(dir, "c.json");
-  await writeFile(path, raw, { mode: 0o600 });
-  await expect(loadConfigFiles(path)).rejects.toThrow("share stateDir");
 });
 
 test("a bad Project is named by its position", () => {

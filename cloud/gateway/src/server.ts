@@ -96,6 +96,7 @@ export function createGatewayHandler(deps: {
     auth,
     ...(executorHub ? { listConnectedExecutors: () => executorHub.listConnectedExecutors() } : {}),
     ...(deps.loop ? { listDegradedProjects: () => loop.degradedProjects() } : {}),
+    loop,
   });
   const { basePath } = config;
 
@@ -173,7 +174,7 @@ export async function createGatewayApp(deps: {
   fetch?: BrokerFetch;
   now?: () => number;
   executorHeartbeatMs?: number;
-  loopOptions?: Omit<LoopControlPlaneOptions, "dataDir" | "sharedClient">;
+  loopOptions?: Omit<LoopControlPlaneOptions, "dataDir" | "sharedClient" | "store">;
 }): Promise<GatewayApp> {
   const auth = createAuthenticator({
     store: deps.store,
@@ -187,11 +188,14 @@ export async function createGatewayApp(deps: {
     ...(deps.now ? { now: deps.now } : {}),
     ...(deps.executorHeartbeatMs !== undefined ? { heartbeatMs: deps.executorHeartbeatMs } : {}),
   });
-  const loop = await createLoopControlPlane({
-    dataDir: deps.config.dataDir,
-    sharedClient: executorHub.sharedClient,
-    ...(deps.loopOptions ?? {}),
-  });
+  const loop = !deps.config.loopEnabled
+    ? createUnconfiguredLoopControlPlane()
+    : await createLoopControlPlane({
+        dataDir: deps.config.dataDir,
+        store: deps.store,
+        sharedClient: executorHub.sharedClient,
+        ...(deps.loopOptions ?? {}),
+      });
   const handler = createGatewayHandler({
     config: deps.config,
     store: deps.store,

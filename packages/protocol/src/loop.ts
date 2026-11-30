@@ -113,9 +113,6 @@ export const LOOP_STATS_GET = "loop/stats/get";
 export const LOOP_OPERATOR_ACTIONS_LIST = "loop/operator/actions/list";
 export const LOOP_OPERATOR_ACTIONS_UNDO = "loop/operator/actions/undo";
 
-/** The most bytes of one request line; a connection that sends more without a newline is closed. */
-export const LOOP_MAX_LINE_BYTES = 1_048_576;
-
 /** The kind of session a run has, by the role it plays. */
 export const LoopSessionKindSchema = z.enum([
   "dev",

@@ -1,6 +1,9 @@
 // One Project's loop, and a set of them side by side in one process (CYC-421). Each loop has its own step, its own
 // failure handling and its own sleeping, so one that is stuck inside a step (or failing) never holds up another.
 
+/** How often the checker is offered a turn; the flow decides when it really looks. */
+export const WATCH_TICK_MS = 5000;
+
 export type LoopSpec = {
   name: string;
   step: () => Promise<{ status: string }>;

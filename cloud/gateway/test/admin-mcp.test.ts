@@ -143,15 +143,21 @@ describe("protocol", () => {
     ).json()) as RpcBody;
     expect(list.result.tools.map((t: { name: string }) => t.name).sort()).toEqual(
       [
+        "add_project_member",
+        "create_project",
+        "delete_project",
         "list_audit_logs",
         "list_executors",
+        "list_projects",
         "list_tokens",
         "list_users",
         "mint_executor_token",
+        "remove_project_member",
         "revoke_token",
         "revoke_user_tokens",
         "set_user_role",
         "set_user_status",
+        "update_project",
       ].sort(),
     );
     expect(list.result.tools[0]?.inputSchema.type).toBe("object");

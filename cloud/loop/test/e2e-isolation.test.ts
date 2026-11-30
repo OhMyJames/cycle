@@ -927,7 +927,7 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
   );
   const unitDaemon = await setUpProject(daemonConfig, {
     dataDir: daemonData,
-    configPath: join(baseDir, "loop.json"),
+    readTuning: async () => ({}),
     once: true,
     dryRun: false,
     workersFlag: 1,
@@ -982,7 +982,7 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
   expect(localConfig.workspaceMode).toBe("local");
   const unitLocal = await setUpProject(localConfig, {
     dataDir: daemonData,
-    configPath: join(baseDir, "loop.json"),
+    readTuning: async () => ({}),
     once: true,
     dryRun: false,
     workersFlag: 1,
@@ -1043,7 +1043,7 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
   await expect(
     setUpProject(daemonConfig, {
       dataDir: daemonData,
-      configPath: join(baseDir, "loop.json"),
+      readTuning: async () => ({}),
       once: true,
       dryRun: false,
       workersFlag: 1,
@@ -1066,7 +1066,7 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
   await expect(
     setUpProject(missingRepoDaemonCfg, {
       dataDir: daemonData,
-      configPath: join(baseDir, "loop.json"),
+      readTuning: async () => ({}),
       once: true,
       dryRun: false,
       workersFlag: 1,
@@ -1091,7 +1091,7 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
   await expect(
     setUpProject(tamperedDaemonCfg, {
       dataDir: daemonData,
-      configPath: join(baseDir, "loop.json"),
+      readTuning: async () => ({}),
       once: true,
       dryRun: false,
       workersFlag: 1,
@@ -1120,7 +1120,7 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
   await expect(
     setUpProject(missingRefCfg, {
       dataDir: daemonData,
-      configPath: join(baseDir, "loop.json"),
+      readTuning: async () => ({}),
       once: true,
       dryRun: false,
       workersFlag: 1,

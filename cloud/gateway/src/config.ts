@@ -25,6 +25,8 @@ export type GatewayConfig = {
   upstream: { issuer: string; clientId: string; clientSecret: string };
   adminEmails: string[];
   bifrost?: BifrostConfig;
+  /** `CYCLE_GATEWAY_LOOP=off` pauses the embedded Loop: `/loop/rpc` answers 503, login and models are untouched. */
+  loopEnabled: boolean;
 };
 
 const PortSchema = z.coerce.number().int().min(0).max(65535);
@@ -160,5 +162,6 @@ export function loadConfig(
     },
     adminEmails: parseAdminEmails(env.CYCLE_GATEWAY_ADMIN_EMAILS),
     ...(bifrost ? { bifrost } : {}),
+    loopEnabled: env.CYCLE_GATEWAY_LOOP?.trim().toLowerCase() !== "off",
   };
 }
