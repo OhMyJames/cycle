@@ -296,9 +296,11 @@ export class TeamProvider {
   /**
    * Immediately clears the team model catalog and notifies connected clients when the cloud gateway reports
    * `403 account_disabled` (on either catalog refresh or inference). Never retries.
+   * Ignores a stale inference refusal whose `failed.token` no longer matches the current credential.
    */
-  reportAccountDisabled(source: GatewayAuthNeededSource): void {
+  reportAccountDisabled(source: GatewayAuthNeededSource, failed?: { token?: string }): void {
     if (this.#closed || this.#credential === null) return;
+    if (failed?.token !== undefined && this.#credential.token !== failed.token) return;
     this.#epoch++;
     this.#refreshSeq++;
     this.#cancelRetry();

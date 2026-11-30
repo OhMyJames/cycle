@@ -655,14 +655,14 @@ test("startGateway passes failedApiKey to onUnauthorized and notifies onAccountD
     'cycle-team API error (403): {"type":"account_disabled","message":"User account is disabled."}',
     '403: {"detail":{"code":"account_disabled","message":"User account is disabled."}}',
   ]) {
-    const disabledCalls: string[] = [];
+    const disabledCalls: { ref: string; apiKey: string | null }[] = [];
     let attempts = 0;
     activeGateway?.stop();
     activeGateway = startGateway({
       token: "gw-tok",
       resolve: () => ({ model: TEAM_TEST_MODEL, apiKey: "cyc_gw_1" }),
-      onAccountDisabled: (ref) => {
-        disabledCalls.push(ref);
+      onAccountDisabled: (ref, failedApiKey) => {
+        disabledCalls.push({ ref, apiKey: failedApiKey });
       },
       stream: () => {
         attempts++;
@@ -672,7 +672,7 @@ test("startGateway passes failedApiKey to onUnauthorized and notifies onAccountD
     const res = await postResponses(activeGateway, "team/magpie/gpt-6.1-sol");
     expect(res.status).toBe(400);
     expect(attempts).toBe(1);
-    expect(disabledCalls).toEqual(["team/magpie/gpt-6.1-sol"]);
+    expect(disabledCalls).toEqual([{ ref: "team/magpie/gpt-6.1-sol", apiKey: "cyc_gw_1" }]);
   }
 
   // Other 403 or non-403 mentioning account_disabled must NOT trigger onAccountDisabled.

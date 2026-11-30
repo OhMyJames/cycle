@@ -51,7 +51,7 @@ export interface GatewayOptions {
   /**
    * Called when an upstream model call fails with HTTP 403 `account_disabled` before any content event is emitted.
    */
-  onAccountDisabled?: (modelRef: string) => void;
+  onAccountDisabled?: (modelRef: string, failedApiKey: string | null) => void;
   stream?: ModelStream;
   port?: number;
 }
@@ -254,6 +254,7 @@ export function startGateway(options: GatewayOptions): Gateway {
       };
 
       let responseId = `resp_${randomUUID()}`;
+      let activeApiKey = target.apiKey;
       let events = openStream(target, responseId, initialTranslated);
       let first: Awaited<ReturnType<typeof firstEvents>>;
       try {
@@ -266,7 +267,7 @@ export function startGateway(options: GatewayOptions): Gateway {
         void events.return(undefined);
         let recovered = false;
         try {
-          recovered = await options.onUnauthorized(body.model, target.apiKey);
+          recovered = await options.onUnauthorized(body.model, activeApiKey);
         } catch {
           recovered = false;
         }
@@ -274,6 +275,7 @@ export function startGateway(options: GatewayOptions): Gateway {
           const retried = options.resolve(body.model);
           if (!retried) return refuse(400, missingModelMessage(body.model));
           responseId = `resp_${randomUUID()}`;
+          activeApiKey = retried.apiKey;
           const reused = sameOrigin(initialOrigin, originOf(retried.model))
             ? initialTranslated
             : undefined;
@@ -288,7 +290,7 @@ export function startGateway(options: GatewayOptions): Gateway {
 
       if (first.accountDisabled && options.onAccountDisabled && !request.signal.aborted) {
         try {
-          options.onAccountDisabled(body.model);
+          options.onAccountDisabled(body.model, activeApiKey);
         } catch {
           // Notification failure must not mask the upstream refusal.
         }

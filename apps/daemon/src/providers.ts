@@ -259,9 +259,14 @@ export class ModelProviders {
           failedApiKey !== null ? { token: failedApiKey } : undefined,
         );
       },
-      onAccountDisabled: (ref) => {
+      onAccountDisabled: (ref, failedApiKey) => {
         const parts = splitModelRef(ref);
-        if (parts?.providerId === TEAM_MODEL_PREFIX) this.team?.reportAccountDisabled("inference");
+        if (parts?.providerId === TEAM_MODEL_PREFIX) {
+          this.team?.reportAccountDisabled(
+            "inference",
+            failedApiKey !== null ? { token: failedApiKey } : undefined,
+          );
+        }
       },
     });
     return { url: this.#gateway.url, token, models };

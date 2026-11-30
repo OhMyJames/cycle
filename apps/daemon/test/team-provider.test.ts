@@ -851,7 +851,7 @@ test("reportAccountDisabled during pending 401 refresh and inference wait is nev
     await waiting;
     const pendingInferenceHeal = team.recoverAuth("inference", { token: "cyc_gw_validtoken1" });
 
-    team.reportAccountDisabled("inference");
+    team.reportAccountDisabled("inference", { token: "cyc_gw_validtoken1" });
 
     const refreshStatus = await pendingRefresh;
     expect(await pendingInferenceHeal).toBe(false);
@@ -869,6 +869,42 @@ test("reportAccountDisabled during pending 401 refresh and inference wait is nev
       { reason: "unauthorized", source: "refresh" },
       { reason: "account_disabled", source: "inference" },
     ]);
+  } finally {
+    await team.close();
+  }
+});
+
+test("reportAccountDisabled ignores a stale failed token after gateway.set rotated credentials", async () => {
+  const store = new GatewayCredentialStore(dir);
+  const authEvents: GatewayAuthNeeded[] = [];
+  const team = await TeamProvider.load(store, {
+    onAuthNeeded: (event) => authEvents.push(event),
+  });
+  try {
+    validTokens.add("cyc_gw_fresh_token2");
+    await store.set(cred("cyc_gw_validtoken1"));
+    await until(() => team.status().state === "connected", "connected v1");
+
+    await store.set(cred("cyc_gw_fresh_token2"));
+    await until(
+      () => team.resolve("openai/gpt-5.4")?.apiKey === "cyc_gw_fresh_token2",
+      "rotated to v2",
+    );
+
+    // A late 403 from the old token must not wipe the fresh credential's catalog or emit auth_needed.
+    team.reportAccountDisabled("inference", { token: "cyc_gw_validtoken1" });
+    expect(team.status().state).toBe("connected");
+    expect(team.status().models.length).toBeGreaterThan(0);
+    expect(authEvents).toEqual([]);
+
+    // A 403 matching the current token still transitions immediately to account_disabled.
+    team.reportAccountDisabled("inference", { token: "cyc_gw_fresh_token2" });
+    expect(team.status()).toMatchObject({
+      state: "error",
+      reason: "account_disabled",
+      models: [],
+    });
+    expect(authEvents).toEqual([{ reason: "account_disabled", source: "inference" }]);
   } finally {
     await team.close();
   }

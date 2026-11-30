@@ -696,3 +696,73 @@ test("readOrCreateLocalId creates, reads, handles concurrent race, and falls bac
   expect(fallback1).toMatch(/^[a-f0-9]{64}$/);
   expect(fallback2).toBe(fallback1);
 });
+
+test("a daemon reconnecting while signed out has its stale gateway.json cleared and team status disconnected", async () => {
+  const t = await setup();
+  const [local, remote] = t.locations as [ConnectedLocation, ConnectedLocation];
+  await Promise.all([t.provisioner.connected(local), t.provisioner.connected(remote)]);
+  expect(existsSync(t.local.file)).toBe(true);
+  expect(existsSync(t.remote.file)).toBe(true);
+
+  // Remote daemon is temporarily disconnected during sign-out so clearAll reaches only local.
+  t.locations.splice(1, 1);
+  await t.provisioner.clearAll("sign_out");
+  t.state.identity = undefined;
+  expect(existsSync(t.local.file)).toBe(false);
+  expect(existsSync(t.remote.file)).toBe(true);
+
+  // Remote daemon reconnects while nobody is signed in: its stale gateway.json must be cleared.
+  t.locations.push(remote);
+  expect(await t.provisioner.connected(remote)).toBe("signed_out");
+  expect(existsSync(t.remote.file)).toBe(false);
+  expect(await remote.client.gatewayStatus()).toEqual({ configured: false });
+  expect((await remote.client.teamStatus()).state).toBe("disconnected");
+  expect(t.tracked.at(-1)).toEqual([
+    "gateway_credential_cleared",
+    { location: "remote", reason: "sign_out", daemon_cleared: true, server_revoked: false },
+  ]);
+
+  // Reconnecting again when already cleared is a quiet no-op without emitting another clear event.
+  const eventsBefore = t.tracked.length;
+  expect(await t.provisioner.connected(remote)).toBe("signed_out");
+  expect(t.tracked.length).toBe(eventsBefore);
+});
+
+test("forced local sync continues minting when the legacy-label gatewayStatus probe fails transiently", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const local = await daemon("forced-probe-fail");
+  let statusCalls = 0;
+  const wrappedClient = Object.assign(
+    Object.create(Object.getPrototypeOf(local.client)),
+    local.client,
+    {
+      gatewayStatus: async () => {
+        statusCalls++;
+        throw new Error("transient status rpc error");
+      },
+      gatewaySet: (params: Parameters<typeof local.client.gatewaySet>[0]) =>
+        local.client.gatewaySet(params),
+    },
+  ) as typeof local.client;
+  const loc: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: wrappedClient,
+  };
+  const provisioner = new GatewayProvisioner({
+    baseUrl: () => gw.baseUrl,
+    accessToken: async () => gw.access(ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    localId: "install-mac-flaky",
+    timeoutMs: 3_000,
+  });
+
+  expect(await provisioner.syncLocation("local", "auto_heal", { force: true })).toBe("ok");
+  expect(statusCalls).toBe(1);
+  expect(existsSync(local.file)).toBe(true);
+  expect((await local.client.gatewayStatus()).label).toBe(labelOf(loc, "install-mac-flaky"));
+});

@@ -260,7 +260,10 @@ export class GatewayProvisioner {
     force: boolean,
   ): Promise<GatewayResult> {
     const identity = this.#deps.accountIdentity();
-    if (identity === undefined) return "signed_out";
+    if (identity === undefined) {
+      if (trigger === "connect") await this.#clearStaleWhileSignedOut(location);
+      return "signed_out";
+    }
     this.#states.set(location.id, "syncing");
     this.#changed();
     const result = await this.#provision(location, identity.sub, force).catch((error) => {
@@ -323,7 +326,8 @@ export class GatewayProvisioner {
         }
       } catch (error) {
         if (isUnsupported(error)) return "unsupported";
-        throw error;
+        if (!force) throw error;
+        this.#log(`probing legacy gateway label failed (${kindOf(error)}); continuing forced sync`);
       }
     }
     if (!this.#deps.isOnline()) return "offline";
@@ -384,6 +388,30 @@ export class GatewayProvisioner {
         kind: error instanceof TypeError || error instanceof DOMException ? "offline" : "failed",
       };
     }
+  }
+
+  async #clearStaleWhileSignedOut(location: ConnectedLocation): Promise<void> {
+    let configured = false;
+    try {
+      const status = await within(location.client.gatewayStatus(), this.#clearMs());
+      configured = status.configured;
+    } catch (error) {
+      if (!isUnsupported(error)) {
+        this.#log(`reading a daemon's credential while signed out failed (${kindOf(error)})`);
+      }
+      return;
+    }
+    if (!configured) return;
+    // Re-check before clearing in case the person signed in while `gatewayStatus()` was in flight.
+    if (this.#deps.accountIdentity() !== undefined) return;
+    const daemonCleared = await this.#clearDaemon(location);
+    this.#states.delete(location.id);
+    this.#deps.track?.("gateway_credential_cleared", {
+      location: location.kind,
+      reason: "sign_out",
+      daemon_cleared: daemonCleared,
+      server_revoked: false,
+    });
   }
 
   async #clearDaemon(location: ConnectedLocation): Promise<boolean> {
