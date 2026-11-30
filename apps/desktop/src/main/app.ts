@@ -38,7 +38,11 @@ import { createBrowserHost } from "./browser-host.ts";
 import { createBrowserView } from "./browser-view.ts";
 import { dispatch, type Handlers } from "./dispatch.ts";
 import { fileEnvironments } from "./environments.ts";
-import { GatewayProvisioner, readOrCreateLocalId } from "./gateway-provisioner.ts";
+import {
+  createGatewayProvisionerForAccount,
+  type GatewayProvisioner,
+  readOrCreateLocalId,
+} from "./gateway-provisioner.ts";
 import { extensionOf, imageBytes, imageFileName, isClipboardType } from "./image-out.ts";
 import {
   actOnGraph,
@@ -332,12 +336,7 @@ export const startApp = async (options: AppOptions) => {
     revealPath: (path) => shell.showItemInFolder(path),
   });
   const localId = await readOrCreateLocalId(app.getPath("userData"));
-  provisioner = new GatewayProvisioner({
-    baseUrl: () => account.client().issuer,
-    accessToken: () => account.accessToken(),
-    accountIdentity: () => account.identity(),
-    isOnline: () => account.status().state === "signed-in",
-    onUnauthorized: () => void account.renewNow().catch(() => undefined),
+  provisioner = createGatewayProvisionerForAccount(account, {
     locations: () => manager.connectedLocations(),
     localId,
     onChange: () => emit({ type: "account", account: withGateway(account.status()) }),

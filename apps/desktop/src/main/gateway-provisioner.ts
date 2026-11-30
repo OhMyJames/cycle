@@ -12,6 +12,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { SignInRequired, Unreachable } from "@cycle/oidc";
 import type { GatewaySyncStatus } from "@cycle/ui/api";
+import type { Account } from "./account.ts";
 import type { ConnectedLocation, Tracker } from "./runtime.ts";
 
 export type GatewayTrigger = "connect" | "sign_in" | "manual" | "auto_heal";
@@ -30,7 +31,8 @@ type LocationState = "synced" | "syncing" | "offline" | "error" | "unsupported";
 export type GatewayProvisionerDeps = {
   /** The gateway's address (the account's issuer). */
   baseUrl: () => string;
-  accessToken: () => Promise<string>;
+  /** Obtains an access token scoped to `expectedIssuer` (bound to `account.tokenFor` in main). */
+  tokenFor: (expectedIssuer: string) => Promise<string>;
   /** Who is signed in; undefined when nobody is. */
   accountIdentity: () => { sub: string; email?: string } | undefined;
   /** Whether the account is reaching the provider (not in its offline grace). */
@@ -198,12 +200,13 @@ export class GatewayProvisioner {
    * server. Each location has its own short time; a failure is only a word in the report.
    */
   async clearAll(reason: GatewayClearReason): Promise<void> {
+    const baseUrl = trimSlash(this.#deps.baseUrl());
     const locations = this.#deps.locations();
     const ids = new Set([...locations.map((l) => l.id), ...this.#minted.keys()]);
     let access: string | undefined;
     if (this.#minted.size > 0) {
       try {
-        access = await within(this.#deps.accessToken(), this.#clearMs());
+        access = await within(this.#deps.tokenFor(baseUrl), this.#clearMs());
       } catch (error) {
         this.#log(`no access token to revoke with (${kindOf(error)})`);
       }
@@ -219,7 +222,7 @@ export class GatewayProvisioner {
           location === undefined ? false : this.#clearDaemon(location),
           record === undefined || access === undefined
             ? false
-            : this.#revoke(access, record.tokenId),
+            : this.#revoke(baseUrl, access, record.tokenId),
         ]);
         this.#deps.track?.("gateway_credential_cleared", {
           location: kind,
@@ -310,7 +313,7 @@ export class GatewayProvisioner {
               this.#pendingLegacyCleanup.has(legacyKey) &&
               this.#deps.isOnline()
             ) {
-              const access = await within(this.#deps.accessToken(), ms).catch(() => undefined);
+              const access = await within(this.#deps.tokenFor(baseUrl), ms).catch(() => undefined);
               if (access !== undefined) {
                 const cleaned = await this.#revokeLegacyLabel(
                   baseUrl,
@@ -333,10 +336,11 @@ export class GatewayProvisioner {
     if (!this.#deps.isOnline()) return "offline";
     let access: string;
     try {
-      access = await within(this.#deps.accessToken(), ms);
+      access = await within(this.#deps.tokenFor(baseUrl), ms);
     } catch (error) {
       if (error instanceof SignInRequired) return "unauthorized";
       if (error instanceof Unreachable || error instanceof Timeout) return "offline";
+      this.#log(`obtaining a gateway access token failed (${kindOf(error)})`);
       return "failed";
     }
     const minted = await this.#mint(baseUrl, access, label, ms);
@@ -356,7 +360,7 @@ export class GatewayProvisioner {
         ms,
       );
     } catch (error) {
-      await this.#revoke(access, minted.id);
+      await this.#revoke(baseUrl, access, minted.id);
       if (isUnsupported(error)) return "unsupported";
       throw error;
     }
@@ -449,7 +453,7 @@ export class GatewayProvisioner {
             typeof t.id === "number" && t.label === legacyLabel && t.revokedAt === null,
         )
         .map((t) => t.id);
-      const results = await Promise.all(legacyIds.map((id) => this.#revoke(access, id)));
+      const results = await Promise.all(legacyIds.map((id) => this.#revoke(baseUrl, access, id)));
       return results.every(Boolean);
     } catch (error) {
       this.#log(`cleaning up legacy gateway token failed (${kindOf(error)})`);
@@ -457,16 +461,13 @@ export class GatewayProvisioner {
     }
   }
 
-  async #revoke(access: string, tokenId: number): Promise<boolean> {
+  async #revoke(baseUrl: string, access: string, tokenId: number): Promise<boolean> {
     try {
-      const response = await this.#fetch(
-        `${trimSlash(this.#deps.baseUrl())}/v1/tokens/${tokenId}`,
-        {
-          method: "DELETE",
-          headers: { authorization: `Bearer ${access}` },
-          signal: AbortSignal.timeout(this.#clearMs()),
-        },
-      );
+      const response = await this.#fetch(`${baseUrl}/v1/tokens/${tokenId}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${access}` },
+        signal: AbortSignal.timeout(this.#clearMs()),
+      });
       return response.status === 204 || response.status === 404;
     } catch (error) {
       this.#log(`revoking a token failed (${kindOf(error)})`);
@@ -486,3 +487,33 @@ export class GatewayProvisioner {
     this.#deps.log?.(message);
   }
 }
+
+/** The slice of `Account` that `GatewayProvisioner` binds to in the main process. */
+export type GatewayAccount = Pick<
+  Account,
+  "client" | "tokenFor" | "identity" | "status" | "renewNow"
+>;
+
+/**
+ * Wires `GatewayProvisioner` to `account` in the main process: `baseUrl` follows `account.client().issuer` and
+ * every token request goes through `account.tokenFor(expectedIssuer)` so a mismatched target URL fails before any
+ * HTTP request is sent.
+ */
+export const createGatewayProvisionerForAccount = (
+  account: GatewayAccount,
+  deps: Omit<
+    GatewayProvisionerDeps,
+    "baseUrl" | "tokenFor" | "accountIdentity" | "isOnline" | "onUnauthorized"
+  > & {
+    /** Override target URL (tests only); still verified against `account.tokenFor(expectedIssuer)`. */
+    baseUrl?: () => string;
+  },
+): GatewayProvisioner =>
+  new GatewayProvisioner({
+    ...deps,
+    baseUrl: deps.baseUrl ?? (() => account.client().issuer),
+    tokenFor: (expectedIssuer) => account.tokenFor(expectedIssuer),
+    accountIdentity: () => account.identity(),
+    isOnline: () => account.status().state === "signed-in",
+    onUnauthorized: () => void account.renewNow().catch(() => undefined),
+  });
