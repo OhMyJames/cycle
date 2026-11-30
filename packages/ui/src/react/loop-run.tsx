@@ -21,6 +21,32 @@ import { useAppStore } from "./store-context.tsx";
 /** A heartbeat older than this while a run is active warns the person (matches Loop server `STALE_HEARTBEAT_MS`). */
 const HEARTBEAT_STALE_MS = 15 * 60_000;
 
+const KNOWN_WAITING_ON: ReadonlySet<string> = new Set([
+  "session",
+  "ci",
+  "merge",
+  "person",
+  "tracker",
+  "command",
+  "idle",
+]);
+
+/** Parses structured heartbeat JSON (`{ phase, waitingOn, ... }`); returns null for legacy plain-text details. */
+const parseHeartbeatDetail = (
+  detail: string | null | undefined,
+): { phase: string; waitingOn: string } | null => {
+  if (typeof detail !== "string") return null;
+  const trimmed = detail.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const raw = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof raw.phase !== "string" || typeof raw.waitingOn !== "string") return null;
+    return { phase: raw.phase, waitingOn: raw.waitingOn };
+  } catch {
+    return null;
+  }
+};
+
 /** All Loop run phases mapped to their `loop.stage.*` i18n suffix; unknown phases fall back to their raw name. */
 export const PHASE_WORD: Record<string, string> = {
   claimed: "claimed",
@@ -214,7 +240,11 @@ export function RunWorkflow({
 
   const beatAt = run.heartbeat !== null ? Date.parse(run.heartbeat.at) : Number.NaN;
   const beatAgeMs = !Number.isNaN(beatAt) ? Math.max(0, now - beatAt) : undefined;
-  const beatStale = beatAgeMs !== undefined && beatAgeMs >= HEARTBEAT_STALE_MS;
+  const parsedBeat = parseHeartbeatDetail(run.heartbeat?.detail);
+  const beatWaitingIndefinitely =
+    parsedBeat !== null && (parsedBeat.waitingOn === "person" || parsedBeat.waitingOn === "idle");
+  const beatStale =
+    !beatWaitingIndefinitely && beatAgeMs !== undefined && beatAgeMs >= HEARTBEAT_STALE_MS;
   const beatLabel =
     beatAgeMs === undefined
       ? undefined
@@ -223,6 +253,15 @@ export function RunWorkflow({
         : beatAgeMs < 60_000
           ? t("loop.run.heartbeatJustNow")
           : t("loop.run.heartbeat", { ago: formatDuration(beatAgeMs, t) });
+  const rawDetail = run.heartbeat?.detail?.trim() ?? "";
+  const beatDetail =
+    parsedBeat !== null
+      ? KNOWN_WAITING_ON.has(parsedBeat.waitingOn)
+        ? t(`loop.run.waiting.${parsedBeat.waitingOn}`)
+        : parsedBeat.waitingOn || undefined
+      : rawDetail !== "" && !rawDetail.startsWith("{")
+        ? run.heartbeat?.detail || undefined
+        : undefined;
 
   const sessionLabel = (kind: string): string =>
     KNOWN_SESSION_KINDS.has(kind)
@@ -308,9 +347,9 @@ export function RunWorkflow({
         <div data-slot="loop-run-heartbeat" data-stale={beatStale ? "true" : undefined}>
           <span data-slot="loop-run-heartbeat-dot" aria-hidden="true" />
           <span>{beatLabel}</span>
-          {run.heartbeat?.detail ? (
-            <span data-slot="loop-run-heartbeat-detail" title={run.heartbeat.detail}>
-              {run.heartbeat.detail}
+          {beatDetail !== undefined ? (
+            <span data-slot="loop-run-heartbeat-detail" title={beatDetail}>
+              {beatDetail}
             </span>
           ) : null}
         </div>

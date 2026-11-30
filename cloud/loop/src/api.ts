@@ -72,6 +72,7 @@ import {
   structuralEligibility,
   UNKNOWN_ELIGIBILITY,
 } from "./eligibility.ts";
+import { parseHeartbeat } from "./engine/heartbeat.ts";
 import { parseRoundWarnDedupe, roundWarnCycle } from "./flows/rounds.ts";
 import type { TaskGraph } from "./graph.ts";
 import { criteriaUndoable, undoOperatorAction } from "./operator/execute.ts";
@@ -1105,6 +1106,9 @@ export class LoopApiHandler {
     for (const beat of db.heartbeats()) {
       const run = runs.get(beat.runKey);
       if (run === undefined || run.phase === "done" || run.phase === "blocked") continue;
+      const parsed = parseHeartbeat(beat.detail);
+      if (parsed !== null && (parsed.waitingOn === "person" || parsed.waitingOn === "idle"))
+        continue;
       if (now - Date.parse(beat.at) < STALE_HEARTBEAT_MS) continue;
       out.push({
         id: `${id}:stuck:${run.key}`,
