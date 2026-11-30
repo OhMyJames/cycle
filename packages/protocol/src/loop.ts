@@ -524,6 +524,11 @@ export const LoopTicketDetailSchema = z.object({
 });
 export type LoopTicketDetail = z.infer<typeof LoopTicketDetailSchema>;
 
+/**
+ * `loop/run/cancel` (CYC-484, CYC-590): cancels an active turn of a running ticket, or ends a `blocked` run
+ * (`phase = "done"`, clearing `blockedReason` and `resumeFrom`) without touching the tracker. Non-active, non-blocked
+ * runs return `{ cancelled: false }` and change nothing.
+ */
 export const LoopRunCancelParamsSchema = z.object({
   project: z.string().min(1),
   key: z.string().min(1),

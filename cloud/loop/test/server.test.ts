@@ -10,6 +10,7 @@ import {
   LoopNoticesListResultSchema,
   LoopOperatorActionsListResultSchema,
   LoopProjectsListResultSchema,
+  LoopRunCancelResultSchema,
   LoopRunDetailSchema,
   LoopStatsGetResultSchema,
   LoopStatusResultSchema,
@@ -1370,5 +1371,220 @@ describe("loop/operator/actions", () => {
       confirmed: true,
     });
     expect(refused.error?.data?.reason).toBe("not_undoable");
+  });
+});
+
+describe("loop/run/cancel (CYC-484, CYC-590)", () => {
+  const cancelTracker = new FakeTracker();
+  const activeTurns = new Set<string>();
+  let cancelStore: SqliteStore;
+  let cancelSock: string;
+  let cancelSrv: Awaited<ReturnType<typeof listen>>;
+
+  const ask = (method: string, params?: unknown): Promise<Reply> =>
+    new Promise((resolve, reject) => {
+      const socket = connect(cancelSock);
+      let text = "";
+      const timer = setTimeout(() => reject(new Error("no reply")), 3000);
+      socket.on("data", (data) => {
+        text += data.toString();
+        if (text.includes("\n")) {
+          clearTimeout(timer);
+          socket.end();
+          resolve(JSON.parse(text) as Reply);
+        }
+      });
+      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })}\n`);
+    });
+
+  const cancel = (over: Record<string, unknown>) =>
+    ask("loop/run/cancel", {
+      project: "CYC",
+      key: "CYC-301",
+      actor: "james",
+      actorKind: "desktop",
+      ...over,
+    });
+
+  beforeAll(async () => {
+    const sub = join(dir, "cancel");
+    mkdirSync(sub);
+    const configPath = join(sub, "loop.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        projects: [
+          {
+            name: "Cycle",
+            projectKey: "CYC",
+            repo: { url: "https://github.com/clawdot/cycle.git", forge: "github" },
+            token: "ghp_X",
+          },
+        ],
+      }),
+    );
+    chmodSync(configPath, 0o600);
+    cancelStore = SqliteStore.open(sub, now);
+    cancelSock = join(sub, "loop.sock");
+    cancelSrv = await listen(await loadConfig(configPath), cancelSock, () => undefined, {
+      version: "9.9.9",
+      startedAt: new Date("2026-11-26T07:00:00.000Z"),
+      now,
+      log: () => undefined,
+      projects: [
+        {
+          projectKey: "CYC",
+          tracker: cancelTracker,
+          store: cancelStore,
+          labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+          workers: 1,
+          cancelRun: async (key) => activeTurns.delete(key),
+        },
+      ],
+    });
+  });
+  afterAll(() => cancelSrv.close());
+
+  test("ends a blocked run to done, records actor audit/event, removes blocked notice, and does not touch tracker", async () => {
+    cancelTracker.seed(301, 4, []);
+    cancelTracker.writes.length = 0;
+    await cancelStore.save(
+      run("CYC-301", {
+        phase: "blocked",
+        blockedReason: "worktree missing",
+        resumeFrom: "dev",
+        devSessionId: "s-301",
+        cleanedAt: null,
+      }),
+    );
+
+    const beforeNotices = LoopNoticesListResultSchema.parse(
+      (await ask("loop/notices/list", { project: "CYC" })).result,
+    ).notices;
+    expect(beforeNotices.some((n) => n.key === "CYC-301" && n.kind === "blocked")).toBe(true);
+
+    const beforeActions = cancelStore.actions("CYC-301").length;
+    const beforeEvents = (await cancelStore.events()).filter((e) => e.run === "CYC-301").length;
+
+    clock += 1000;
+    const result = LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-301" })).result);
+    expect(result).toEqual({ cancelled: true });
+
+    const saved = await cancelStore.load("CYC-301");
+    expect(saved).toMatchObject({
+      phase: "done",
+      blockedReason: null,
+      resumeFrom: null,
+      cleanedAt: null,
+    });
+
+    const actions = cancelStore.actions("CYC-301");
+    expect(actions).toHaveLength(beforeActions + 1);
+    expect(actions.at(-1)).toMatchObject({
+      kind: "run_cancel",
+      data: {
+        actor: "james",
+        actorKind: "desktop",
+        cancelled: true,
+        fromPhase: "blocked",
+      },
+    });
+
+    const events = (await cancelStore.events()).filter((e) => e.run === "CYC-301");
+    expect(events).toHaveLength(beforeEvents + 1);
+    expect(events.at(-1)).toMatchObject({
+      run: "CYC-301",
+      kind: "run_cancelled",
+      actor: "james",
+      actorKind: "desktop",
+      fromPhase: "blocked",
+    });
+
+    const afterNotices = LoopNoticesListResultSchema.parse(
+      (await ask("loop/notices/list", { project: "CYC" })).result,
+    ).notices;
+    expect(afterNotices.some((n) => n.key === "CYC-301")).toBe(false);
+
+    // Tracker ticket column is untouched (already Done).
+    expect(cancelTracker.writes).toEqual([]);
+    expect(cancelTracker.issues.get(301)?.columnId).toBe(4);
+  });
+
+  test("active run cancel keeps current semantics and return contract without marking done", async () => {
+    await cancelStore.save(run("CYC-302", { phase: "dev", devSessionId: "s-302" }));
+    activeTurns.add("CYC-302");
+    const beforeActions = cancelStore.actions("CYC-302").length;
+    const beforeEvents = (await cancelStore.events()).filter((e) => e.run === "CYC-302").length;
+
+    const result = LoopRunCancelResultSchema.parse(
+      (await cancel({ key: "CYC-302", actor: "ops", actorKind: "operator" })).result,
+    );
+    expect(result).toEqual({ cancelled: true });
+    expect(activeTurns.has("CYC-302")).toBe(false);
+
+    // Active cancel interrupts the turn; it does not converge the run to done.
+    const saved = await cancelStore.load("CYC-302");
+    expect(saved?.phase).toBe("dev");
+
+    const actions = cancelStore.actions("CYC-302");
+    expect(actions).toHaveLength(beforeActions + 1);
+    expect(actions.at(-1)).toMatchObject({
+      kind: "run_cancel",
+      data: { actor: "ops", actorKind: "operator", cancelled: true },
+    });
+
+    const events = (await cancelStore.events()).filter((e) => e.run === "CYC-302");
+    expect(events).toHaveLength(beforeEvents);
+  });
+
+  test("done or non-active non-blocked run returns cancelled:false and changes nothing", async () => {
+    const doneRun = await cancelStore.save(run("CYC-303", { phase: "done" }));
+    const idleDevRun = await cancelStore.save(run("CYC-304", { phase: "dev" }));
+    const beforeDoneEvents = (await cancelStore.events()).filter((e) => e.run === "CYC-303").length;
+    const beforeIdleEvents = (await cancelStore.events()).filter((e) => e.run === "CYC-304").length;
+
+    clock += 5000;
+    expect(LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-303" })).result)).toEqual({
+      cancelled: false,
+    });
+    expect(LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-304" })).result)).toEqual({
+      cancelled: false,
+    });
+    expect(LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-999" })).result)).toEqual({
+      cancelled: false,
+    });
+
+    expect(await cancelStore.load("CYC-303")).toEqual(doneRun);
+    expect(await cancelStore.load("CYC-304")).toEqual(idleDevRun);
+    expect((await cancelStore.events()).filter((e) => e.run === "CYC-303")).toHaveLength(
+      beforeDoneEvents,
+    );
+    expect((await cancelStore.events()).filter((e) => e.run === "CYC-304")).toHaveLength(
+      beforeIdleEvents,
+    );
+    expect(cancelStore.actions("CYC-303").at(-1)).toMatchObject({
+      kind: "run_cancel",
+      data: { actor: "james", actorKind: "desktop", cancelled: false },
+    });
+  });
+
+  test("refuses missing or invalid actor / actorKind without modifying a blocked run", async () => {
+    const blocked = await cancelStore.save(
+      run("CYC-305", { phase: "blocked", blockedReason: "stuck", resumeFrom: "qa" }),
+    );
+    const beforeActions = cancelStore.actions("CYC-305").length;
+
+    for (const over of [
+      { key: "CYC-305", actor: undefined },
+      { key: "CYC-305", actor: "" },
+      { key: "CYC-305", actorKind: undefined },
+      { key: "CYC-305", actorKind: "stranger" },
+    ]) {
+      const reply = await cancel(over);
+      expect(reply.error).toMatchObject({ code: -32602, data: { reason: "actor_required" } });
+    }
+
+    expect(await cancelStore.load("CYC-305")).toEqual(blocked);
+    expect(cancelStore.actions("CYC-305")).toHaveLength(beforeActions);
   });
 });
