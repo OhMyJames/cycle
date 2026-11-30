@@ -253,9 +253,11 @@ test("active turn throttles heartbeat.at renewal without extending deadline, and
     const beatOf = () => store.heartbeats().find((h) => h.runKey === "CYC-600");
     const detailOf = () => JSON.parse(beatOf()?.detail ?? "{}") as Record<string, unknown>;
 
+    let turnCalls = 0;
     const sessions = {
       create: async () => ({ sessionId: "s-600", cwd: "/tmp/wt", branch: null }),
       turn: async (_sessionId: string, _prompt: string, ctx: { onActivity?: () => void }) => {
+        turnCalls++;
         const initialBeat = beatOf();
         const initialDeadline = detailOf().deadline;
         expect(initialBeat?.at).toBe("2026-11-30T10:00:00.000Z");
@@ -275,13 +277,15 @@ test("active turn throttles heartbeat.at renewal without extending deadline, and
         expect(detailOf().deadline).toBe(initialDeadline);
         expect(detailOf().waitingOn).toBe("session");
 
-        // If the run switches to waiting on a person mid-turn, onActivity must not clobber it.
+        // If the run switches to waiting on a person mid-turn, onActivity must not clobber or refresh it.
         store.beat(
           "CYC-600",
           JSON.stringify({ phase: "dev", waitingOn: "person", deadline: null }),
         );
+        const personBeatAt = beatOf()?.at;
         nowMs += 120_000;
         ctx.onActivity?.();
+        expect(beatOf()?.at).toBe(personBeatAt);
         expect(detailOf().waitingOn).toBe("person");
         expect(detailOf().deadline).toBeNull();
 
@@ -359,6 +363,7 @@ test("active turn throttles heartbeat.at renewal without extending deadline, and
     );
 
     await engine.step();
+    expect(turnCalls).toBe(1);
     store.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

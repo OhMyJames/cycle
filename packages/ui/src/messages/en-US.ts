@@ -965,7 +965,7 @@ export const enUS = {
   "loop.run.waiting.merge": "Waiting to merge",
   "loop.run.waiting.person": "Waiting for your answer",
   "loop.run.waiting.tracker": "Waiting on tracker",
-  "loop.run.waiting.command": "Running check",
+  "loop.run.waiting.command": "Running a command",
   "loop.run.waiting.idle": "Idle",
   "loop.run.sessions": "Run sessions",
   "loop.run.session.dev": "Dev session",

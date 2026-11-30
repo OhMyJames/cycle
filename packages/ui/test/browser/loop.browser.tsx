@@ -2136,18 +2136,25 @@ test("structured heartbeat JSON renders readable status without raw JSON, and pe
     ...ticket(903, "In Progress"),
     phase: { name: "ci", since: ago(20) },
   };
+  const malformedJsonTicket: LoopTicket = {
+    ...ticket(904, "In Progress"),
+    phase: { name: "dev", since: ago(2) },
+  };
   const user = userEvent.setup();
   const fake = fakeBridge({
     connected: true,
     loopProjects: { kind: "ok", projects: [cycle] },
     workspaceRepos: { "/work": cycle.repo.displayName },
     loopBoards: {
-      CYC: withTickets({ "In Progress": [qaTicket, personTicket, legacyTicket] }),
+      CYC: withTickets({
+        "In Progress": [qaTicket, personTicket, legacyTicket, malformedJsonTicket],
+      }),
     },
     loopTickets: {
       "CYC-901": detailOf(qaTicket, { chat: "watch" }),
       "CYC-902": detailOf(personTicket, { chat: "watch" }),
       "CYC-903": detailOf(legacyTicket, { chat: "watch" }),
+      "CYC-904": detailOf(malformedJsonTicket, { chat: "watch" }),
     },
     loopRunDetails: {
       "CYC-901": {
@@ -2223,6 +2230,27 @@ test("structured heartbeat JSON renders readable status without raw JSON, and pe
           },
         },
       },
+      "CYC-904": {
+        kind: "ok",
+        run: {
+          key: "CYC-904",
+          title: "Ticket 904",
+          kind: "dev",
+          phase: "dev",
+          state: "active",
+          round: 1,
+          startedAt: ago(2),
+          updatedAt: ago(1),
+          blockedReason: null,
+          sessions: [],
+          prUrl: null,
+          events: [],
+          heartbeat: {
+            at: ago(1),
+            detail: '{"unexpected":true}',
+          },
+        },
+      },
     },
   });
   await renderApp(fake.bridge);
@@ -2262,6 +2290,15 @@ test("structured heartbeat JSON renders readable status without raw JSON, and pe
   expect(
     drawer903.querySelector('[data-slot="loop-run-heartbeat"]')?.getAttribute("data-stale"),
   ).toBe("true");
+
+  // 4. Unknown-shape JSON detail is omitted instead of leaking raw JSON.
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-903" })).toBeNull());
+  await user.click(await screen.findByRole("button", { name: "Ticket 904" }));
+  const drawer904 = await screen.findByRole("complementary", { name: "CYC-904" });
+  expect(await within(drawer904).findByText("Heartbeat 1 min ago")).toBeTruthy();
+  expect(drawer904.textContent).not.toContain("unexpected");
+  expect(drawer904.querySelector('[data-slot="loop-run-heartbeat-detail"]')).toBeNull();
 });
 
 test("a Project-level Notice shows no ticket number and opens no ticket", async () => {

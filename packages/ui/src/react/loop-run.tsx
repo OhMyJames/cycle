@@ -35,9 +35,11 @@ const KNOWN_WAITING_ON: ReadonlySet<string> = new Set([
 const parseHeartbeatDetail = (
   detail: string | null | undefined,
 ): { phase: string; waitingOn: string } | null => {
-  if (typeof detail !== "string" || !detail.startsWith("{")) return null;
+  if (typeof detail !== "string") return null;
+  const trimmed = detail.trim();
+  if (!trimmed.startsWith("{")) return null;
   try {
-    const raw = JSON.parse(detail) as Record<string, unknown>;
+    const raw = JSON.parse(trimmed) as Record<string, unknown>;
     if (typeof raw.phase !== "string" || typeof raw.waitingOn !== "string") return null;
     return { phase: raw.phase, waitingOn: raw.waitingOn };
   } catch {
@@ -251,12 +253,15 @@ export function RunWorkflow({
         : beatAgeMs < 60_000
           ? t("loop.run.heartbeatJustNow")
           : t("loop.run.heartbeat", { ago: formatDuration(beatAgeMs, t) });
+  const rawDetail = run.heartbeat?.detail?.trim() ?? "";
   const beatDetail =
     parsedBeat !== null
       ? KNOWN_WAITING_ON.has(parsedBeat.waitingOn)
         ? t(`loop.run.waiting.${parsedBeat.waitingOn}`)
         : parsedBeat.waitingOn || undefined
-      : run.heartbeat?.detail || undefined;
+      : rawDetail !== "" && !rawDetail.startsWith("{")
+        ? run.heartbeat?.detail || undefined
+        : undefined;
 
   const sessionLabel = (kind: string): string =>
     KNOWN_SESSION_KINDS.has(kind)

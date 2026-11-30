@@ -867,7 +867,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.run.waiting.merge": "等待合并",
   "loop.run.waiting.person": "等待人工确认",
   "loop.run.waiting.tracker": "等待工单系统",
-  "loop.run.waiting.command": "等待命令执行",
+  "loop.run.waiting.command": "正在执行命令",
   "loop.run.waiting.idle": "空闲",
   "loop.run.sessions": "运行会话",
   "loop.run.session.dev": "开发会话",
