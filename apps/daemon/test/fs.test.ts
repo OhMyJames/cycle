@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { FS_LIMITS } from "@cycle/protocol";
 import {
@@ -273,7 +273,7 @@ test("swapping the artifact root between lstat and realpath is refused", async (
   await expect(
     readArtifactFile(mine, "secrets.env", 0, {
       beforeRealpath: async () => {
-        await rm(mine, { recursive: true, force: true });
+        await rename(mine, join(brain, "session-race-original"));
         await symlink(outside, mine);
       },
     }),
@@ -283,8 +283,11 @@ test("swapping the artifact root between lstat and realpath is refused", async (
     data: expect.objectContaining({ reason: "outside" }),
   });
 
-  // Also refuse when `mine` is swapped for a different real directory (changed inode).
+  // Also refuse when `swapped` is replaced with a different existing directory (distinct inode).
+  // Keep the original directory alive via `rename` so filesystems like Linux ext4/tmpfs cannot
+  // recycle its inode onto the replacement directory.
   const swapped = join(brain, "session-inode");
+  const original = join(brain, "session-inode-original");
   const decoy = join(brain, "session-decoy");
   await mkdir(swapped, { recursive: true });
   await mkdir(decoy, { recursive: true });
@@ -292,9 +295,8 @@ test("swapping the artifact root between lstat and realpath is refused", async (
   await expect(
     readArtifactFile(swapped, "other.md", 0, {
       beforeRealpath: async () => {
-        await rm(swapped, { recursive: true, force: true });
-        await mkdir(swapped, { recursive: true });
-        await writeFile(join(swapped, "other.md"), "# Swapped");
+        await rename(swapped, original);
+        await rename(decoy, swapped);
       },
     }),
   ).rejects.toMatchObject({
