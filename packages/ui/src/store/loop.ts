@@ -1,8 +1,10 @@
 // The Loop page's reads (docs/protocol.md §17): the Projects of the Loop server on this computer, and each Project's
 // board. Both come through main, which asks the Loop server; no itsaplan key is here or in main.
 import type {
+  LoopDismissBlockedRunResult as BridgeDismissBlockedRunResult,
   LoopAction,
   LoopActResult,
+  LoopActSurface,
   LoopBoardAnswer,
   LoopCancelRunResult,
   LoopChatResult,
@@ -26,6 +28,21 @@ import type {
   LoopTimelineEntry,
 } from "../api.ts";
 import type { StoreKit } from "./core.ts";
+
+/** Matches the rejections an older app's preload fill-in or IPC dispatch gives for a method it lacks. */
+const isUnsupportedAppMethod = (error: unknown): boolean => {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    /cannot do .* yet\. Update Cycle/i.test(message) ||
+    /is not answered here/i.test(message) ||
+    /is not a method of the app/i.test(message) ||
+    /No handler registered/i.test(message)
+  );
+};
+
+export type LoopDismissBlockedRunResult =
+  | BridgeDismissBlockedRunResult
+  | { kind: "failed"; reason: "unsupported_app" };
 
 export type LoopTimelineState =
   | "loading"
@@ -472,6 +489,22 @@ export class LoopSlice {
     return result;
   };
 
+  /** Ends a blocked Loop run via the dedicated bridge method; refreshes board and notices when accepted. */
+  dismissBlockedRun = async (
+    projectKey: string,
+    identifier: string,
+  ): Promise<LoopDismissBlockedRunResult> => {
+    const result = await this.#kit.bridge.loopDismissBlockedRun(projectKey, identifier).catch(
+      (error): LoopDismissBlockedRunResult => ({
+        kind: "failed",
+        reason: isUnsupportedAppMethod(error) ? "unsupported_app" : "no_server",
+      }),
+    );
+    if (result.kind === "ok")
+      await Promise.all([this.loadBoard(projectKey), this.loadNotices(projectKey)]);
+    return result;
+  };
+
   /** Requeues stuck tracker write intents for a ticket; refreshes notices and board when accepted. */
   retryIntents = async (
     projectKey: string,
@@ -492,14 +525,18 @@ export class LoopSlice {
     action: LoopAction,
     confirmed = false,
     reason?: string,
-    surface?: LoopSurface,
+    surface?: LoopActSurface,
   ): Promise<LoopActResult> => {
     const req =
-      surface !== undefined
-        ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason, surface)
-        : reason !== undefined
-          ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason)
-          : this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed);
+      surface === "console"
+        ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason, undefined, {
+            surface: "console",
+          })
+        : surface !== undefined
+          ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason, surface)
+          : reason !== undefined
+            ? this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed, reason)
+            : this.#kit.bridge.loopAct(projectKey, identifier, action, confirmed);
     const result = await req.catch((): LoopActResult => ({ kind: "failed", reason: "offline" }));
     if (result.kind === "ok")
       await Promise.all([this.loadBoard(projectKey), this.loadNotices(projectKey)]);

@@ -75,6 +75,7 @@ const mount = async (
     updates?: SessionUpdate[];
     failList?: boolean;
     sessions?: SessionSummary[];
+    artifactFiles?: Record<string, FileContent>;
   } = {},
 ) => {
   let failing = options.failList === true;
@@ -106,9 +107,10 @@ const mount = async (
           };
         return { root: "/work", path, entries: FOLDERS[path] ?? [], truncated: false };
       };
-      script.bridge.readFile = async (_e, _s, path) => {
-        script.calls.push(["readFile", path]);
-        const file = FILES[path];
+      script.bridge.readFile = async (_e, _s, path, _offset, scope) => {
+        script.calls.push(scope === undefined ? ["readFile", path] : ["readFile", path, scope]);
+        const source = scope === "artifact" ? (options.artifactFiles ?? {}) : FILES;
+        const file = source[path];
         if (file === undefined) throw new Error("No such file or folder");
         return file;
       };
@@ -692,4 +694,235 @@ test("the code-review skill shows nothing while it runs; a result with no findin
     expect(within(again).queryByRole("region", { name: "Code review" })).toBeNull();
     cleanup();
   }
+});
+
+test("artifact file:// links and tool locations open in Files with artifact scope while outside file:// links stay unsafe-link", async () => {
+  const artifactDir = "/home/dev/.cycle/agy/.gemini/antigravity-cli/brain/conv-1";
+  const u = (update: object) => update as SessionUpdate;
+  const { user, script, tracked } = await mount({
+    sessions: [{ ...summary("s1"), title: "first", agent: "agy", cwd: "/work", artifactDir }],
+    artifactFiles: {
+      "macmini_migration_plan.md": {
+        path: "macmini_migration_plan.md",
+        size: 32,
+        mtimeMs: 1,
+        kind: "text",
+        text: "# Migration Plan\n\nArtifact body.\n",
+        offset: 0,
+        next: null,
+      },
+      "scratch/notes.ts": {
+        path: "scratch/notes.ts",
+        size: LONG.length,
+        mtimeMs: 1,
+        kind: "text",
+        text: LONG,
+        offset: 0,
+        next: null,
+      },
+      "diagram.png": {
+        path: "diagram.png",
+        size: 4,
+        mtimeMs: 1,
+        kind: "image",
+        mimeType: "image/png",
+        data: "iVBORw==",
+      },
+    },
+    updates: [
+      say(
+        `See [macmini_migration_plan.md](file://${artifactDir}/macmini_migration_plan.md), ` +
+          `[notes.ts](file://${artifactDir}/scratch/notes.ts#L40), ` +
+          `[diagram.png](file://${artifactDir}/diagram.png), ` +
+          `[secrets.env](file:///home/dev/.cycle/secrets.env), and ` +
+          `[other.md](file:///home/dev/.cycle/agy/.gemini/antigravity-cli/brain/conv-2/other.md).`,
+      ),
+      u({ sessionUpdate: "tool_call_update", toolCallId: "t1", name: "Read", status: "pending" }),
+      u({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "t1",
+        status: "completed",
+        kind: "read",
+        rawInput: { file_path: `${artifactDir}/macmini_migration_plan.md` },
+        locations: [{ path: `${artifactDir}/macmini_migration_plan.md` }],
+      }),
+    ],
+  });
+  fitWindow();
+  const log = await screen.findByRole("log", { name: "Conversation" });
+
+  // Paths outside cwd and the session's own artifact dir stay unsafe-link (not clickable).
+  const unsafe = [...log.querySelectorAll('[data-slot="unsafe-link"]')].map((el) => el.textContent);
+  expect(unsafe).toEqual(["secrets.env", "other.md"]);
+  expect(within(log).queryByRole("link", { name: "secrets.env" })).toBeNull();
+  expect(within(log).queryByRole("link", { name: "other.md" })).toBeNull();
+
+  // Clicking the Markdown artifact link previews it via artifact scope.
+  await user.click(await within(log).findByRole("link", { name: "macmini_migration_plan.md" }));
+  await waitFor(() => expect(panel()).not.toBeNull());
+  const tab = within(panel());
+  expect(await tab.findByRole("heading", { name: "Migration Plan" })).toBeDefined();
+
+  // Clicking a nested text artifact with a line anchor scrolls to and marks that line,
+  // and keeps its folder crumb non-clickable (it is not a folder of the cwd tree).
+  await user.click(within(log).getByRole("link", { name: "notes.ts" }));
+  await waitFor(() => expect(seen(lineOf(40))).toBe(true));
+  await waitFor(() => expect(markOf()).not.toBeNull());
+  const crumbs = tab.getByRole("navigation", { name: "Where this file is" });
+  expect(crumbs.textContent).toBe("scratch/notes.ts");
+  expect(within(crumbs).queryByRole("button", { name: "scratch" })).toBeNull();
+
+  // Clicking an image artifact previews the image via artifact scope.
+  await user.click(within(log).getByRole("link", { name: "diagram.png" }));
+  const image = (await tab.findByRole("img", { name: "diagram.png" })) as HTMLImageElement;
+  expect(image.src.startsWith("data:image/png;base64,")).toBe(true);
+
+  // Back returns to the workspace cwd file tree without trying to list artifact subfolders in cwd.
+  await user.click(tab.getByRole("button", { name: "Back to files" }));
+  expect(await tab.findByRole("button", { name: "src" })).toBeDefined();
+  expect(tab.getByRole("button", { name: "README.md" })).toBeDefined();
+  expect(script.calls.filter(([n]) => n === "listFiles").map(([, p]) => p)).toEqual([""]);
+
+  // A tool card whose location is inside the session's artifact dir also opens in Files with artifact scope.
+  await user.click(within(log).getByRole("button", { name: /macmini_migration_plan\.md/ }));
+  await user.click(await within(log).findByRole("button", { name: "Show in Files" }));
+  expect(await tab.findByRole("heading", { name: "Migration Plan" })).toBeDefined();
+
+  expect(script.calls.filter(([n]) => n === "readFile")).toEqual([
+    ["readFile", "macmini_migration_plan.md", "artifact"],
+    ["readFile", "scratch/notes.ts", "artifact"],
+    ["readFile", "diagram.png", "artifact"],
+    ["readFile", "macmini_migration_plan.md", "artifact"],
+  ]);
+  expect(tracked().filter(([event]) => event === "file_shown_from_conversation")).toEqual([
+    [
+      "file_shown_from_conversation",
+      { target: "file", from: "message", line: false, scope: "artifact" },
+    ],
+    [
+      "file_shown_from_conversation",
+      { target: "file", from: "message", line: true, scope: "artifact" },
+    ],
+    [
+      "file_shown_from_conversation",
+      { target: "file", from: "message", line: false, scope: "artifact" },
+    ],
+    [
+      "file_shown_from_conversation",
+      { target: "file", from: "tool", line: false, scope: "artifact" },
+    ],
+  ]);
+});
+
+test("artifact @-mentions and code-review findings open in Files with artifact scope while artifact folder mentions stay text", async () => {
+  const artifactDir = "/home/dev/.cycle/agy/.gemini/antigravity-cli/brain/conv-1";
+  const u = (update: object) => update as SessionUpdate;
+  const { user, script, tracked } = await mount({
+    sessions: [{ ...summary("s1"), title: "first", agent: "agy", cwd: "/work", artifactDir }],
+    artifactFiles: {
+      "macmini_migration_plan.md": {
+        path: "macmini_migration_plan.md",
+        size: 32,
+        mtimeMs: 1,
+        kind: "text",
+        text: "# Migration Plan\n\nArtifact body.\n",
+        offset: 0,
+        next: null,
+      },
+      "scratch/notes.ts": {
+        path: "scratch/notes.ts",
+        size: LONG.length,
+        mtimeMs: 1,
+        kind: "text",
+        text: LONG,
+        offset: 0,
+        next: null,
+      },
+    },
+    updates: [
+      u({
+        sessionUpdate: "user_message",
+        messageId: "m1",
+        content: [
+          {
+            type: "text",
+            text: "Review @macmini_migration_plan.md and @scratch/",
+          },
+          {
+            type: "resource_link",
+            name: "macmini_migration_plan.md",
+            uri: `file://${artifactDir}/macmini_migration_plan.md`,
+            _meta: { "cycle/mention": "macmini_migration_plan.md" },
+          },
+          {
+            type: "resource_link",
+            name: "scratch",
+            uri: `file://${artifactDir}/scratch/`,
+            _meta: { "cycle/mention": "scratch" },
+          },
+        ],
+      }),
+      u({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "r1",
+        name: "ReportFindings",
+        status: "pending",
+      }),
+      u({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "r1",
+        status: "completed",
+        rawInput: {
+          level: "high",
+          findings: [
+            {
+              file: `${artifactDir}/scratch/notes.ts`,
+              line: 40,
+              summary: "Artifact script needs cleanup.",
+              failure_scenario: "Line 40 fails.",
+              verdict: "CONFIRMED",
+            },
+            {
+              file: "/etc/hosts",
+              summary: "Outside both roots.",
+              failure_scenario: "Stays plain text.",
+            },
+          ],
+        },
+      }),
+    ],
+  });
+  fitWindow();
+  const log = await screen.findByRole("log", { name: "Conversation" });
+
+  // File @-mention inside artifactDir is a clickable chip; folder @-mention inside artifactDir stays plain text.
+  const chips = [...log.querySelectorAll<HTMLElement>('[data-slot="mention-chip"]')];
+  expect(chips.map((c) => c.textContent)).toEqual(["macmini_migration_plan.md"]);
+  await user.click(chips[0] as HTMLElement);
+  await waitFor(() => expect(panel()).not.toBeNull());
+  const tab = within(panel());
+  expect(await tab.findByRole("heading", { name: "Migration Plan" })).toBeDefined();
+
+  // Review finding inside artifactDir opens in Files at the reported line with artifact scope; outside path stays text.
+  const card = await within(log).findByRole("region", { name: "Code review" });
+  const buttons = within(card).getAllByRole("button", { name: /^Show .* in Files$/ });
+  expect(buttons).toHaveLength(1);
+  await user.click(buttons[0] as HTMLElement);
+  await waitFor(() => expect(seen(lineOf(40))).toBe(true));
+  await waitFor(() => expect(markOf()).not.toBeNull());
+
+  expect(script.calls.filter(([n]) => n === "readFile")).toEqual([
+    ["readFile", "macmini_migration_plan.md", "artifact"],
+    ["readFile", "scratch/notes.ts", "artifact"],
+  ]);
+  expect(tracked().filter(([event]) => event === "file_shown_from_conversation")).toEqual([
+    [
+      "file_shown_from_conversation",
+      { target: "file", from: "mention", line: false, scope: "artifact" },
+    ],
+    [
+      "file_shown_from_conversation",
+      { target: "file", from: "review", line: true, scope: "artifact" },
+    ],
+  ]);
 });

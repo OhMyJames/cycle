@@ -65,3 +65,20 @@ test("a file's text is fenced past any run of backticks in it", () => {
   expect(fenced("let x = 1;", "ts")).toBe("```ts\nlet x = 1;\n```");
   expect(fenced("a ```` b\n", "md")).toBe("`````md\na ```` b\n`````");
 });
+
+test("showing an artifact file keeps its scope across line landings, does not touch cwd tree folders, and clears on back", () => {
+  const views = new FilesViews();
+  views.toggle("k", "docs");
+  views.show("k", "scratch/plan.md", { line: 10 }, "artifact");
+  expect(views.get("k").file).toBe("scratch/plan.md");
+  expect(views.get("k").scope).toBe("artifact");
+  expect([...views.get("k").expanded]).toEqual(["docs"]);
+  const serial = views.get("k").lines?.serial ?? 0;
+  views.landed("k", serial);
+  expect(views.get("k").lines).toBeUndefined();
+  expect(views.get("k").scope).toBe("artifact");
+  views.back("k");
+  expect(views.get("k").file).toBeUndefined();
+  expect(views.get("k").scope).toBeUndefined();
+  expect([...views.get("k").expanded]).toEqual(["docs"]);
+});

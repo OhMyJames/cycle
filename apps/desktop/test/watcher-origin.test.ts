@@ -17,6 +17,29 @@ test("an unknown role is dropped", () => {
   expect(sessionSummary("loc", rowWithRole("nope")).origin?.role).toBeUndefined();
 });
 
+test("cycle/artifactDir is mapped onto SessionSummary when present and omitted otherwise", () => {
+  const withArtifact = sessionSummary("loc", {
+    sessionId: "s1",
+    cwd: "/tmp",
+    _meta: { "cycle/artifactDir": "/home/dev/.cycle/agy/.gemini/antigravity-cli/brain/conv-1" },
+  } as unknown as SessionRow);
+  expect(withArtifact.artifactDir).toBe(
+    "/home/dev/.cycle/agy/.gemini/antigravity-cli/brain/conv-1",
+  );
+  const withoutArtifact = sessionSummary("loc", {
+    sessionId: "s2",
+    cwd: "/tmp",
+    _meta: {},
+  } as unknown as SessionRow);
+  expect(withoutArtifact.artifactDir).toBeUndefined();
+  const emptyArtifact = sessionSummary("loc", {
+    sessionId: "s3",
+    cwd: "/tmp",
+    _meta: { "cycle/artifactDir": "" },
+  } as unknown as SessionRow);
+  expect(emptyArtifact.artifactDir).toBeUndefined();
+});
+
 const listed = (state: string, id = "s1") =>
   ({
     sessionId: id,

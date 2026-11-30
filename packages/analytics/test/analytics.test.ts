@@ -241,11 +241,23 @@ describe("the dictionary", () => {
         .success,
     ).toBe(true);
     expect(
+      EVENTS.loop_ticket_acted.safeParse({ action: "to_todo", surface: "console", result: "ok" })
+        .success,
+    ).toBe(true);
+    expect(
       EVENTS.loop_ticket_acted.safeParse({
         action: "return",
         surface: "card",
         result: "ok",
         reason: "too big",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_acted.safeParse({
+        action: "to_todo",
+        surface: "console",
+        result: "ok",
+        ticket: "CYC-590",
       }).success,
     ).toBe(false);
     expect(
@@ -306,9 +318,66 @@ describe("the dictionary", () => {
         title: "CYC-1",
       }).success,
     ).toBe(false);
-    expect(EVENTS.loop_run_cancelled.safeParse({ result: "ok" }).success).toBe(true);
-    expect(EVENTS.loop_run_cancelled.safeParse({ result: "not_running" }).success).toBe(true);
-    expect(EVENTS.loop_run_cancelled.safeParse({ result: "ok", key: "CYC-1" }).success).toBe(false);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "ok",
+        from: "drawer",
+        was_blocked: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "ok",
+        from: "console",
+        was_blocked: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "not_running",
+        from: "console",
+        was_blocked: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "busy",
+        from: "console",
+        was_blocked: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "unsupported",
+        from: "console",
+        was_blocked: false,
+      }).success,
+    ).toBe(true);
+    expect(EVENTS.loop_run_cancelled.safeParse({ result: "ok" }).success).toBe(false);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({ result: "ok", from: "board", was_blocked: true })
+        .success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({ result: "ok", from: "console", was_blocked: "yes" })
+        .success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "ok",
+        from: "console",
+        was_blocked: true,
+        key: "CYC-1",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_run_cancelled.safeParse({
+        result: "ok",
+        from: "console",
+        was_blocked: true,
+        error: "/tmp/worktree failed",
+      }).success,
+    ).toBe(false);
     expect(EVENTS.loop_intents_retried.safeParse({ result: "ok", retried: 3 }).success).toBe(true);
     expect(
       EVENTS.loop_intents_retried.safeParse({ result: "ok", retried: 1, error: "secret" }).success,
@@ -611,5 +680,51 @@ describe("CYC-586 team models and gateway self-heal events", () => {
       }),
     ).toBe(false);
     expect(sent).toHaveLength(0);
+  });
+});
+
+describe("CYC-592 artifact link analytics", () => {
+  test("file_shown_from_conversation accepts optional scope word and rejects paths or unknown scopes", () => {
+    expect(isUiEvent("file_shown_from_conversation")).toBe(true);
+    expect(
+      EVENTS.file_shown_from_conversation.safeParse({
+        target: "file",
+        from: "message",
+        line: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.file_shown_from_conversation.safeParse({
+        target: "file",
+        from: "message",
+        line: true,
+        scope: "artifact",
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.file_shown_from_conversation.safeParse({
+        target: "file",
+        from: "tool",
+        line: false,
+        scope: "cwd",
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.file_shown_from_conversation.safeParse({
+        target: "file",
+        from: "message",
+        line: false,
+        scope: "/home/dev/.cycle/agy",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.file_shown_from_conversation.safeParse({
+        target: "file",
+        from: "message",
+        line: false,
+        scope: "artifact",
+        path: "plan.md",
+      }).success,
+    ).toBe(false);
   });
 });

@@ -1,6 +1,14 @@
 import { Button } from "@ui-sdk/react/button";
 import { ToastRegion } from "@ui-sdk/react/toast";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { AccountStatus, SessionSummary, UnsavedWork } from "../api.ts";
 import { SOURCE_LOCALE } from "../i18n.ts";
 import { resolveLanguage, translatorFor } from "../languages.ts";
@@ -44,6 +52,84 @@ import { WorktreeSetupNotice } from "./worktrees.tsx";
 
 /** What the sign-in page shows when main has not said how the account stands (it could not be asked). */
 const SIGNED_OUT: AccountStatus = { state: "signed-out", open: false, signingIn: false };
+
+/** Whether `node` sits inside a composer (its input, send button, or toolbar). */
+const isInsideComposer = (node: Element | null): boolean =>
+  node !== null && node.closest('[data-slot="composer"]') !== null;
+
+/**
+ * Hands composer focus across the blank -> formal session transition when the first message was sent from the
+ * composer (or focus returned there while starting), without stealing focus if the user moved it elsewhere.
+ */
+function useBlankFocusHandoff({
+  appRef,
+  blankOpen,
+  blankStarting,
+  blankAsking,
+  sessionReady,
+  canFocus,
+}: {
+  appRef: RefObject<HTMLDivElement | null>;
+  blankOpen: boolean;
+  blankStarting: boolean;
+  blankAsking: boolean;
+  sessionReady: boolean;
+  canFocus: boolean;
+}) {
+  const keepFocus = useRef(false);
+  const prevStarting = useRef(false);
+
+  useEffect(() => {
+    if (!blankStarting) return;
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      keepFocus.current = isInsideComposer(target);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (isInsideComposer(target)) keepFocus.current = true;
+    };
+    document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [blankStarting]);
+
+  useLayoutEffect(() => {
+    const wasStarting = prevStarting.current;
+    prevStarting.current = blankStarting;
+    if (blankStarting && !wasStarting) {
+      // Runs before MarkdownInput's useEffect sets contenteditable="false", so a focused input is still activeElement.
+      if (isInsideComposer(document.activeElement)) keepFocus.current = true;
+      return;
+    }
+    if (!blankStarting && !blankAsking) {
+      if (wasStarting && !blankOpen && sessionReady && canFocus && keepFocus.current) {
+        const active = document.activeElement;
+        if (active === null || active === document.body || isInsideComposer(active)) {
+          const input = appRef.current?.querySelector<HTMLElement>(
+            '[data-slot="place"][data-place="sessions"] [data-slot="composer"] [data-slot="composer-input"]',
+          );
+          if (input != null && input.closest("[inert]") === null) {
+            input.focus({ preventScroll: true });
+          }
+        }
+      }
+      keepFocus.current = false;
+    }
+  }, [appRef, blankOpen, blankStarting, blankAsking, sessionReady, canFocus]);
+
+  return {
+    noteSent: () => {
+      if (isInsideComposer(document.activeElement)) keepFocus.current = true;
+    },
+    cancel: () => {
+      keepFocus.current = false;
+    },
+  };
+}
 
 /** The dialogs the window opens over what it shows, one at a time. */
 type Panel =
@@ -204,6 +290,14 @@ function AppWindow() {
   });
   const trust = useWorkspaceTrust(nav.current, status, panel !== "none");
   useMarkRead(session, status, places.base === "sessions");
+  const blankFocus = useBlankFocusHandoff({
+    appRef,
+    blankOpen: blank !== undefined,
+    blankStarting: blank?.starting !== undefined,
+    blankAsking: blank?.asking !== undefined,
+    sessionReady: view !== undefined && !view.loading,
+    canFocus: place.id === "sessions" && panel === "none",
+  });
 
   // Discover Loop Projects once signed in so a matched local workspace shows Kanban and Timeline in the sidebar (CYC-533).
   useEffect(() => {
@@ -346,7 +440,10 @@ function AppWindow() {
       order: nav.list.order,
       open: session,
       away: nav.away,
-      select: (next) => void store.selectSession(next.locationId, next.sessionId),
+      select: (next) => {
+        blankFocus.cancel();
+        void store.selectSession(next.locationId, next.sessionId);
+      },
     },
   });
 
@@ -452,6 +549,7 @@ function AppWindow() {
         showArchived={nav.showArchived}
         pinned={pinned}
         onSelectSession={(chosen) => {
+          blankFocus.cancel();
           setTimelineReturn(undefined);
           const alreadyOpen =
             blank === undefined &&
@@ -616,7 +714,10 @@ function AppWindow() {
               recent={nav.blankRecent}
               connected={connected}
               follow={sent}
-              onSent={() => setSent((n) => n + 1)}
+              onSent={() => {
+                blankFocus.noteSent();
+                setSent((n) => n + 1);
+              }}
               onOpenHarnessSettings={places.openHarnessSettings}
             />
           ) : null}
@@ -774,6 +875,7 @@ function AppWindow() {
         agents={agentsByLocation}
         knownLoopSessionIds={knownLoopSessionIds}
         onPick={async (locationId, sessionId) => {
+          blankFocus.cancel();
           // An archived session is not in the list unless archived ones are shown: show them, or the pick would select a hidden row.
           if (sessionsByLocation[locationId]?.find((s) => s.sessionId === sessionId)?.archived)
             nav.setShowArchived(true);

@@ -69,6 +69,7 @@ const needsAttention = (entry: LoopTimelineEntry): boolean => {
   if (entry.entryKind === "run") {
     return (
       entry.state === "blocked" ||
+      entry.awaitingReview === true ||
       entry.steps.some((s) => s.status === "blocked" || s.status === "failed")
     );
   }
@@ -252,7 +253,10 @@ export function LoopTimeline({
   const isExpanded = (entry: LoopTimelineEntry): boolean => {
     const explicit = toggled[entry.id];
     if (explicit !== undefined) return explicit;
-    return entry.state === "active" || (entry.entryKind === "run" && entry.state === "blocked");
+    return (
+      entry.state === "active" ||
+      (entry.entryKind === "run" && (entry.state === "blocked" || entry.awaitingReview === true))
+    );
   };
   const toggleEntry = (entry: LoopTimelineEntry) =>
     setToggled((prev) => ({ ...prev, [entry.id]: !isExpanded(entry) }));
@@ -409,10 +413,19 @@ function RunTimelineCard({
   onOpenSession: (sessionId: string, role: SessionOriginRole) => void;
 }) {
   const { t } = useI18n();
+  const awaitingReview = entry.awaitingReview === true;
   const tone =
-    entry.state === "blocked" ? "attention" : entry.state === "active" ? "running" : "done";
+    entry.state === "blocked" || awaitingReview
+      ? "attention"
+      : entry.state === "active"
+        ? "running"
+        : "done";
   const phaseSuffix = PHASE_WORD[entry.phase];
-  const phaseLabel = phaseSuffix !== undefined ? t(`loop.stage.${phaseSuffix}`) : entry.phase;
+  const phaseLabel = awaitingReview
+    ? t("loop.timeline.awaitingReview")
+    : phaseSuffix !== undefined
+      ? t(`loop.stage.${phaseSuffix}`)
+      : entry.phase;
   const totalDur = entry.state === "done" ? durationText(entry.startedAt, entry.updatedAt) : null;
   // Task Graph nodes that wait for one another are drawn as the graph; the sessions of the run's other phases follow it.
   const graphSteps = entry.steps.filter((s) => s.id.startsWith("node:"));
@@ -467,6 +480,15 @@ function RunTimelineCard({
           <div data-slot="loop-timeline-body">
             {entry.blockedReason !== null ? (
               <p data-slot="loop-timeline-alert">{entry.blockedReason}</p>
+            ) : null}
+            {awaitingReview ? (
+              <p data-slot="loop-timeline-alert">
+                {entry.reviewReason !== null &&
+                entry.reviewReason !== undefined &&
+                entry.reviewReason.trim() !== ""
+                  ? entry.reviewReason
+                  : t("loop.timeline.awaitingReviewHint")}
+              </p>
             ) : null}
             {entry.prUrl?.startsWith("https://") ? (
               <div data-slot="loop-timeline-pr">

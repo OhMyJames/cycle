@@ -39,6 +39,8 @@ export type ProcessAgentOptions = {
   plugins?: PluginProvider;
   /** See `AgentDefinition`. */
   setup?: AgentSetupProvider;
+  /** See `AgentDefinition`. */
+  sessionArtifactDir?: (agentSessionId: string) => string | undefined;
   /**
    * Where what the process says on stderr goes, line by line, and how it exited (docs/daemon.md "日志"). Its stdout
    * is the protocol and is never logged. Without it stderr is the daemon's own.
@@ -83,6 +85,9 @@ export const processAgent = (options: ProcessAgentOptions): AgentDefinition => (
   ...(options.usesLoopRole === true ? { usesLoopRole: true } : {}),
   ...(options.plugins !== undefined ? { plugins: options.plugins } : {}),
   ...(options.setup !== undefined ? { setup: options.setup } : {}),
+  ...(options.sessionArtifactDir !== undefined
+    ? { sessionArtifactDir: options.sessionArtifactDir }
+    : {}),
   launch: async (context = { sessionId: "", sessionEnv: {} }) => {
     const env = typeof options.env === "function" ? options.env(context) : options.env;
     const proc = Bun.spawn(options.command, {

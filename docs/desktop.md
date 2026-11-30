@@ -128,7 +128,7 @@ Kanban 的三段视图与分组:
 
 交互参考 shrimpdot-durable 的分支与 worktree 选择(它的决定笔记 `2026-10-09-branch-worktree-picker`),按 Cycle 的范围取舍。
 
-- **新会话页的两个 chip**(文件夹、权限那一行,只在本机、daemon 有 `worktrees` 能力、文件夹在 git 仓库里时出现;否则两个都不显示):
+- **新会话页的两个 chip**(文件夹、权限那一行,本机和远程(SSH)位置一样,daemon 有 `worktrees` 能力、文件夹在 git 仓库里时出现;否则两个都不显示):
   - **分支 chip**:始终显示一个分支名,没选时是当前检出的分支。菜单顶部是搜索框(打开就在里面,直接打字;↓ 进列表,Enter 选第一项,输入法组字中的 Enter 不算),下面是"本地分支",当前分支标"Current"、行尾打勾,远端默认分支(如果没有同名本地分支)排在最前。没有匹配时写"No matching branches"。
   - **Worktree 开关**:一个文字加对勾的 chip(`role="switch"`),默认值来自设置里该 agent 的开关。
   - 选当前分支以外的分支会**自动打开** Worktree,因为 Cycle 不切换用户自己的检出(shrimpdot 的"切换分支"这里不做);关掉开关,chip 回到当前分支。选当前分支且开关是关的,什么都不变。

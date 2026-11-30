@@ -18,6 +18,7 @@ import {
   LOOP_OPERATOR_ACTIONS_LIST,
   LOOP_OPERATOR_ACTIONS_UNDO,
   LOOP_RUN_CANCEL,
+  LOOP_RUN_DISMISS,
   LOOP_RUN_GET,
   LOOP_RUNS_LIST,
   LOOP_STATS_GET,
@@ -35,6 +36,7 @@ import {
   LoopProjectsListResultSchema,
   LoopRunCancelResultSchema,
   LoopRunDetailSchema,
+  LoopRunDismissResultSchema,
   LoopRunsListResultSchema,
   LoopStatsGetResultSchema,
   LoopTicketDetailSchema,
@@ -49,6 +51,7 @@ import type {
   LoopCancelRunResult,
   LoopChatFailure,
   LoopChatResult,
+  LoopDismissBlockedRunResult,
   LoopGraphNodeAction,
   LoopGraphNodeEdits,
   LoopManyItem,
@@ -442,8 +445,18 @@ export const answerNotices = async (
   return { kind: "ok", notices };
 };
 
-/** Where the button was pressed; anything but `card` is the drawer, so an older page still works. */
+/** Where a chat button was pressed; anything but `card` is the drawer, so an older page still works. */
 const surfaceOf = (surface: unknown): "card" | "drawer" => (surface === "card" ? "card" : "drawer");
+
+/** Where a ticket state button was pressed; uses `options.surface` only when valid, else falls back to positional. */
+const actSurfaceOf = (surface: unknown, options?: unknown): "card" | "drawer" | "console" => {
+  const fromOptions =
+    typeof options === "object" && options !== null
+      ? (options as { surface?: unknown }).surface
+      : undefined;
+  if (fromOptions === "card" || fromOptions === "console") return fromOptions;
+  return surface === "card" || surface === "console" ? surface : "drawer";
+};
 
 const failureOf = (reason: string | undefined): LoopActFailure =>
   reason === "forbidden" || reason === "conflict" || reason === "offline" ? reason : "refused";
@@ -598,7 +611,27 @@ export const answerRun = async (
   return { kind: "ok", run: { ...rest, ...(graph !== undefined ? { graph } : {}) } };
 };
 
-/** Cancels the active turn of a running Loop ticket (`loop/run/cancel`). Reports only the outcome word. */
+const trackRunCancel = (
+  track: Track,
+  from: "drawer" | "console",
+  result: LoopCancelRunResult | LoopDismissBlockedRunResult,
+): void => {
+  const was_blocked = result.kind === "ok" && result.cancelled && result.fromPhase === "blocked";
+  track("loop_run_cancelled", {
+    result:
+      result.kind === "ok"
+        ? result.cancelled
+          ? "ok"
+          : "not_running"
+        : result.reason === "unconfirmed" || result.reason === "invalid_verify"
+          ? "refused"
+          : result.reason,
+    from,
+    was_blocked,
+  });
+};
+
+/** Cancels the active turn of a running Loop ticket (`loop/run/cancel`, default `expect: "active"`). */
 export const cancelLoopRun = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -606,16 +639,7 @@ export const cancelLoopRun = async (
   track: Track,
 ): Promise<LoopCancelRunResult> => {
   const done = (result: LoopCancelRunResult): LoopCancelRunResult => {
-    track("loop_run_cancelled", {
-      result:
-        result.kind === "ok"
-          ? result.cancelled
-            ? "ok"
-            : "not_running"
-          : result.reason === "unconfirmed" || result.reason === "invalid_verify"
-            ? "refused"
-            : result.reason,
-    });
+    trackRunCancel(track, "drawer", result);
     return result;
   };
   const key = identifierOf(projectKey, identifier);
@@ -630,9 +654,54 @@ export const cancelLoopRun = async (
   if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
   if (called.kind === "error") return done({ kind: "failed", reason: failureOf(called.reason) });
   const parsed = LoopRunCancelResultSchema.safeParse(called.result);
-  return parsed.success
-    ? done({ kind: "ok", cancelled: parsed.data.cancelled })
-    : done({ kind: "failed", reason: "refused" });
+  if (!parsed.success) return done({ kind: "failed", reason: "refused" });
+  const { cancelled, fromPhase, reason } = parsed.data;
+  return done({
+    kind: "ok",
+    cancelled,
+    ...(fromPhase !== undefined ? { fromPhase } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+  });
+};
+
+/**
+ * Ends a blocked Loop run via the dedicated `loop/run/dismiss` method (CYC-590). Never calls `loop/run/cancel`, so
+ * an older Loop server rejects with `-32601` (`unsupported`) rather than interrupting a live active turn.
+ */
+export const dismissBlockedLoopRun = async (
+  loop: LoopOptions | undefined,
+  projectKey: unknown,
+  identifier: unknown,
+  track: Track,
+): Promise<LoopDismissBlockedRunResult> => {
+  const done = (result: LoopDismissBlockedRunResult): LoopDismissBlockedRunResult => {
+    trackRunCancel(track, "console", result);
+    return result;
+  };
+  const key = identifierOf(projectKey, identifier);
+  if (key === undefined) return { kind: "failed", reason: "refused" };
+  if (!loop) return done({ kind: "failed", reason: "no_server" });
+  const called = await callLoop(loop.socket, LOOP_RUN_DISMISS, {
+    project: projectKey,
+    key,
+    actor: actorOf(loop),
+    actorKind: "desktop",
+  });
+  if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
+  if (called.kind === "error") {
+    if (called.code === -32601) return done({ kind: "failed", reason: "unsupported" });
+    if (called.reason === "busy") return done({ kind: "failed", reason: "busy" });
+    return done({ kind: "failed", reason: failureOf(called.reason) });
+  }
+  const parsed = LoopRunDismissResultSchema.safeParse(called.result);
+  if (!parsed.success) return done({ kind: "failed", reason: "refused" });
+  const { dismissed, reason } = parsed.data;
+  return done({
+    kind: "ok",
+    cancelled: dismissed,
+    ...(dismissed ? { fromPhase: "blocked" as const } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+  });
 };
 
 /**
@@ -743,6 +812,7 @@ export const actOnTicket = async (
   track: Track,
   reason?: unknown,
   surface?: unknown,
+  options?: unknown,
 ): Promise<LoopActResult> => {
   if (
     action !== "approve" &&
@@ -754,7 +824,7 @@ export const actOnTicket = async (
   const done = (result: LoopActResult): LoopActResult => {
     track("loop_ticket_acted", {
       action: action as LoopAction,
-      surface: surfaceOf(surface),
+      surface: actSurfaceOf(surface, options),
       result:
         result.kind === "ok"
           ? "ok"

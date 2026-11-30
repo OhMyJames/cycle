@@ -12,10 +12,12 @@ import type {
   InterfaceState,
   LocationConfig,
   LoopAction,
+  LoopActOptions,
   LoopActResult,
   LoopBoardAnswer,
   LoopCancelRunResult,
   LoopChatResult,
+  LoopDismissBlockedRunResult,
   LoopGraphNodeAction,
   LoopGraphNodeEdits,
   LoopManyAction,
@@ -28,6 +30,7 @@ import type {
   LoopRunAnswer,
   LoopRunsAnswer,
   LoopStatsAnswer,
+  LoopSurface,
   LoopTicketAnswer,
   LoopTimelineAnswer,
   PlanUsage,
@@ -107,6 +110,9 @@ export const fakeBridge = (
     loopTickets?: Record<string, LoopTicketAnswer>;
     loopRunDetails?: Record<string, LoopRunAnswer>;
     loopCancelRun?: LoopCancelRunResult;
+    loopDismissBlockedRun?:
+      | LoopDismissBlockedRunResult
+      | ((identifier: string) => Promise<LoopDismissBlockedRunResult>);
     loopRetryIntents?: LoopRetryIntentsResult;
     /** What a state button comes to. Default: it worked. */
     loopAct?: LoopActResult;
@@ -806,6 +812,17 @@ export const fakeBridge = (
       async (_projectKey: string, _identifier: string): Promise<LoopCancelRunResult> =>
         options.loopCancelRun ?? { kind: "ok", cancelled: true },
     ),
+    loopDismissBlockedRun: record(
+      "loopDismissBlockedRun",
+      async (_projectKey: string, identifier: string): Promise<LoopDismissBlockedRunResult> =>
+        typeof options.loopDismissBlockedRun === "function"
+          ? options.loopDismissBlockedRun(identifier)
+          : (options.loopDismissBlockedRun ?? {
+              kind: "ok",
+              cancelled: true,
+              fromPhase: "blocked",
+            }),
+    ),
     loopRetryIntents: record(
       "loopRetryIntents",
       async (_projectKey: string, _identifier: string): Promise<LoopRetryIntentsResult> =>
@@ -813,7 +830,12 @@ export const fakeBridge = (
     ),
     loopChat: record(
       "loopChat",
-      async (_projectKey: string, _identifier: string, _agent?: string): Promise<LoopChatResult> =>
+      async (
+        _projectKey: string,
+        _identifier: string,
+        _agent?: string,
+        _surface?: LoopSurface,
+      ): Promise<LoopChatResult> =>
         options.loopChat ?? { kind: "started", locationId: "local", sessionId: "chat-1" },
     ),
     loopAct: record(
@@ -824,6 +846,8 @@ export const fakeBridge = (
         _action: LoopAction,
         _confirmed?: boolean,
         _reason?: string,
+        _surface?: LoopSurface,
+        _options?: LoopActOptions,
       ): Promise<LoopActResult> => options.loopAct ?? { kind: "ok" },
     ),
     loopGraphAct: record(

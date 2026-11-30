@@ -131,6 +131,11 @@ export type SessionSummary = {
   worktree?: WorktreeSummary;
   /** Who started the session (`cycle/origin`, CYC-534). Absent for human sessions. */
   origin?: SessionOrigin;
+  /**
+   * The session's own read-only artifact directory on the daemon's machine (`cycle/artifactDir`, docs/protocol.md §6, §8).
+   * Absent when the agent has none, and from older daemons.
+   */
+  artifactDir?: string;
 };
 
 /** Fixed role names for automated Loop sessions (mirrors `@cycle/protocol`, CYC-534). */
@@ -438,7 +443,10 @@ export type FileEntry = {
 /** One folder of the session's folder: `path` relative to `root`, `""` for `root` itself. */
 export type FileListing = { root: string; path: string; entries: FileEntry[]; truncated: boolean };
 
-/** A file of the session's folder, as the daemon gives it to be shown. */
+/** Which root `readFile` resolves `path` against (docs/protocol.md §8 "浏览和预览文件"). */
+export type FileReadScope = "cwd" | "artifact";
+
+/** A file of the session's folder or read-only artifact directory, as the daemon gives it to be shown. */
 export type FileContent = { path: string; size: number; mtimeMs: number } & (
   | { kind: "text"; text: string; offset: number; next: number | null }
   | { kind: "image"; mimeType: string; data?: string | undefined; tooLarge?: boolean | undefined }
@@ -1117,12 +1125,13 @@ export type AppApi = {
   ): Promise<FileSearch>;
   /** One folder of a session's folder, `path` relative to it. Fails with the daemon's reason, or when it is too old. */
   listFiles(locationId: string, sessionId: string, path: string): Promise<FileListing>;
-  /** A file of a session's folder, text from `offset`. Fails with the daemon's reason, or when it is too old. */
+  /** A file of a session's folder (or, with `scope: "artifact"`, its read-only artifact directory), text from `offset`. Fails with the daemon's reason, or when it is too old. */
   readFile(
     locationId: string,
     sessionId: string,
     path: string,
     offset?: number,
+    scope?: FileReadScope,
   ): Promise<FileContent>;
   /** Which files of a session's folder differ from HEAD. Fails with the daemon's reason, or when it is too old. */
   workspaceStatus(locationId: string, sessionId: string): Promise<WorkspaceStatus>;
@@ -1455,6 +1464,11 @@ export type AppApi = {
   loopRun(projectKey: string, identifier: string): Promise<LoopRunAnswer>;
   /** Cancels the active turn of a running Loop ticket (`loop/run/cancel`). */
   loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
+  /** Ends a blocked Loop run (`loop/run/dismiss`, CYC-590). Never cancels an active turn. */
+  loopDismissBlockedRun(
+    projectKey: string,
+    identifier: string,
+  ): Promise<LoopDismissBlockedRunResult>;
   /** The operator agent's recent actions from `loop/operator/actions/list` (CYC-567); `unsupported` for an older Loop server. */
   loopOperatorActions(projectKey: string): Promise<LoopOperatorActionsAnswer>;
   /** Takes back an operator action the person confirmed (`loop/operator/actions/undo`); `verb` only labels the event. */
@@ -1488,6 +1502,7 @@ export type AppApi = {
     confirmed?: boolean,
     reason?: string,
     surface?: LoopSurface,
+    options?: LoopActOptions,
   ): Promise<LoopActResult>;
   /**
    * Retries, skips or edits one node of a work item's Task Graph through the Loop server (`loop/graph/act`, CYC-513).
@@ -1584,6 +1599,12 @@ export type LoopTicketEligibility = {
 };
 /** Where a state button or chat was pressed. */
 export type LoopSurface = "card" | "drawer";
+/** Where a ticket state action was pressed (`console` added for CYC-590). */
+export type LoopActSurface = LoopSurface | "console";
+/** Extra options for `loopAct` without widening the positional `surface` argument across contract majors. */
+export type LoopActOptions = {
+  surface?: LoopActSurface;
+};
 
 /** Where a Task Graph came from (mirrors the protocol; the page may not import it). */
 export type LoopGraphSource = "single" | "plan_doc" | "auto_plan" | "auto_planner" | "edited";
@@ -1780,9 +1801,27 @@ export type LoopRunAnswer =
   | { kind: "no_server" }
   | { kind: "unreachable" };
 
+/** Which branch `loop/run/cancel` actually took (`"active"` turn cancelled, or `"blocked"` run ended). */
+export type LoopCancelRunFromPhase = "active" | "blocked";
 export type LoopCancelRunResult =
-  | { kind: "ok"; cancelled: boolean }
+  | {
+      kind: "ok";
+      cancelled: boolean;
+      fromPhase?: LoopCancelRunFromPhase;
+      reason?: "not_blocked";
+    }
   | { kind: "failed"; reason: LoopActFailure };
+
+/** Why dismissing a blocked run failed: includes `busy` (engine lock busy) and `unsupported` (older Loop server). */
+export type LoopDismissFailure = LoopActFailure | "busy" | "unsupported";
+export type LoopDismissBlockedRunResult =
+  | {
+      kind: "ok";
+      cancelled: boolean;
+      fromPhase?: LoopCancelRunFromPhase;
+      reason?: "not_blocked";
+    }
+  | { kind: "failed"; reason: LoopDismissFailure };
 
 export type LoopOperatorVerb =
   | "cancel_turn"
@@ -1872,6 +1911,10 @@ export type LoopTimelineRunEntry = {
   updatedAt: string;
   prUrl: string | null;
   blockedReason: string | null;
+  /** True when the run finished by escalating to In Review with an active `review` Notice; absent on older servers/apps. */
+  awaitingReview?: boolean | undefined;
+  /** Why the escalated run awaits human review (from the active `review` Notice); null or absent when none. */
+  reviewReason?: string | null | undefined;
   graph: LoopGraphSummary | null;
   steps: LoopTimelineStep[];
 };
@@ -2069,6 +2112,7 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   loopTicket: true,
   loopRun: true,
   loopCancelRun: true,
+  loopDismissBlockedRun: true,
   loopRetryIntents: true,
   loopOperatorActions: true,
   loopUndoOperatorAction: true,

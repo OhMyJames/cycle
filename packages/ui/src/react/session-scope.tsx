@@ -41,3 +41,13 @@ export function useScopedFilesRoot(): string | undefined {
     return state.sessions[locationId]?.find((s) => s.sessionId === sessionId)?.cwd;
   });
 }
+
+/** The read-only artifact directory of the scoped session when it owns a Files tab that can read it; undefined otherwise. */
+export function useScopedArtifactDir(): string | undefined {
+  const { locationId, sessionId, hasSidePanel } = useSessionScope();
+  return useAppState((state: AppState) => {
+    if (!hasSidePanel || locationId === undefined || sessionId === undefined) return undefined;
+    if (state.status[locationId]?.capabilities?.fs !== true) return undefined;
+    return state.sessions[locationId]?.find((s) => s.sessionId === sessionId)?.artifactDir;
+  });
+}

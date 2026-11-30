@@ -34,7 +34,7 @@ import { goOwn, openOwn } from "./own.ts";
 import { stopIfMoved, waitingForBlockers } from "./person.ts";
 import { Reconciler, writeIntent } from "./reconcile.ts";
 import { putBackRun } from "./reread.ts";
-import { waitStateOf, wake } from "./waiting.ts";
+import { runWhenIdle, waitStateOf, wake } from "./waiting.ts";
 
 /** What the engine runs with beyond `Deps`: the flows and intakes, made with the host they may use. */
 export type Wiring = {
@@ -65,6 +65,7 @@ export class Engine {
   /** In-flight session id per run key, for supervisor `loop/run/cancel` (CYC-484). */
   readonly #activeSessions = new Map<string, string>();
   #lock: Promise<void> = Promise.resolve();
+  #exclusiveBusy = 0;
   #watching = false;
   readonly #reconcile = new Reconciler(() => this.#d);
 
@@ -157,6 +158,13 @@ export class Engine {
       : false;
   }
 
+  /** Runs `fn` when `key` is inactive, waiting briefly for `#exclusive` before returning `busy` (CYC-590). */
+  runIfInactive<T>(key: string, fn: () => T | Promise<T>, waitMs = 1500) {
+    const busy = () => (this.#exclusiveBusy > 0 ? this.#lock : undefined);
+    const run = <R>(r: () => Promise<R>) => this.#exclusive(r);
+    return runWhenIdle(busy, () => this.#active.has(key), run, waitMs, fn);
+  }
+
   /** Takes up one thing: a run to go on with, or else the next work item. Several steps may run at once. */
   async step(): Promise<StepResult> {
     await this.#reloadTuning();
@@ -226,12 +234,8 @@ export class Engine {
     try {
       if ("own" in chosen) return await goOwn(this.#d, chosen.own);
       if (chosen.resume !== undefined) {
-        return await this.#resume(
-          chosen.resume.run,
-          chosen.resume.issue,
-          chosen.resume.byPerson,
-          chosen.resume.woken,
-        );
+        const { run, issue, byPerson, woken } = chosen.resume;
+        return await this.#resume(run, issue, byPerson, woken);
       }
       return await this.#drive(chosen.run, chosen.issue, chosen.book, false);
     } finally {
@@ -241,11 +245,10 @@ export class Engine {
 
   /** Runs `fn` after every earlier call has finished, one at a time. A failure does not stop the later ones. */
   #exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    this.#exclusiveBusy++;
     const result = this.#lock.then(fn);
-    this.#lock = result.then(
-      () => undefined,
-      () => undefined,
-    );
+    const done = () => void this.#exclusiveBusy--;
+    this.#lock = result.then(done, done);
     return result;
   }
 
@@ -367,12 +370,7 @@ export class Engine {
   }
 
   async #cleanup(): Promise<void> {
-    await runCleanup({
-      deps: this.#d,
-      flows: this.#flows,
-      plan: this.#plan,
-      active: this.#active,
-    });
+    await runCleanup({ deps: this.#d, flows: this.#flows, plan: this.#plan, active: this.#active });
   }
 
   /** `--dry-run`: pick and check, and say what would happen. Writes nothing anywhere. */

@@ -436,6 +436,199 @@ test("leaving a blank conversation while it starts does not pull the person back
   expect(store.getState().blank).toBeUndefined();
 });
 
+const userMsg = (t: string, id = "u1") =>
+  ({
+    sessionUpdate: "user_message",
+    messageId: id,
+    content: [{ type: "text", text: t }],
+  }) as unknown as SessionUpdate;
+
+test("promoting a blank conversation preloads the session before leaving blank, never flashes empty or loading, and replays live events seamlessly", async () => {
+  let releaseOpen: (s: SessionSnapshot) => void = () => {};
+  const script = fakeBridge({
+    connected: true,
+    snapshot: (_loc, id) => {
+      if (id === "s2")
+        return new Promise<SessionSnapshot>((resolve) => {
+          releaseOpen = resolve;
+        });
+      return { conversation: emptyConversation(), permissions: [], version: 0 };
+    },
+  });
+  const { store, emit, named } = await opened(script);
+  store.openBlank({ locationId: "local", cwd: "/work" });
+  await Bun.sleep(1);
+  store.drafts.setText(BLANK_KEY, "hi");
+
+  const key = viewKey("local", "s2");
+  const seen: ReturnType<typeof store.getState>[] = [];
+  const stop = store.subscribe(() => seen.push(store.getState()));
+
+  const sending = store.send();
+  for (let i = 0; i < 50 && !named("openSession").some((c) => c[2] === "s2"); i += 1)
+    await Bun.sleep(1);
+  expect(named("openSession").some((c) => c[2] === "s2")).toBe(true);
+
+  // While openSession is pending, blank stays on screen with the first message and no loading placeholder is written.
+  expect(store.getState().blank?.starting).toEqual([{ type: "text", text: "hi" }]);
+  expect(store.getState().selectedSession).toBeUndefined();
+  expect(store.getState().views[key]).toBeUndefined();
+
+  // Live events arriving during openSession: v1 is already in the snapshot (must not duplicate), v2 is newer (must apply).
+  emit(update(1, userMsg("hi", "u1"), "s2"));
+  emit(update(2, text("Hel"), "s2"));
+
+  releaseOpen({
+    conversation: applyUpdate(emptyConversation(), userMsg("hi", "u1")),
+    permissions: [],
+    version: 1,
+  });
+  await sending;
+  stop();
+
+  // No intermediate state leaves blank without a ready, non-loading target view containing the first message.
+  for (const state of seen) {
+    const view = state.views[key];
+    expect(view?.loading).not.toBe(true);
+    if (state.blank === undefined) {
+      expect(state.selectedSession).toBe("s2");
+      expect(view).toBeDefined();
+      expect(view?.loading).toBe(false);
+      expect(view?.conversation.items.some((item) => item.kind === "user")).toBe(true);
+    }
+  }
+
+  const promoted = store.getState().views[key];
+  expect(promoted?.version).toBe(2);
+  expect(promoted?.conversation.items.filter((i) => i.kind === "user")).toHaveLength(1);
+  expect(JSON.stringify(promoted?.conversation.items)).toContain("Hel");
+
+  // Subsequent live events continue seamlessly with no drops or duplicates.
+  emit(update(3, text("lo"), "s2"));
+  const after = store.getState().views[key];
+  expect(after?.version).toBe(3);
+  expect(after?.conversation.items.filter((i) => i.kind === "user")).toHaveLength(1);
+  expect(JSON.stringify(after?.conversation.items)).toContain("Hello");
+});
+
+test("promoting a blank conversation seeds the first message when the snapshot is empty and replaces it cleanly once echoed", async () => {
+  const script = fakeBridge({ connected: true });
+  const { store, emit } = await opened(script);
+  store.openBlank({ locationId: "local", cwd: "/work" });
+  await Bun.sleep(1);
+  store.drafts.setText(BLANK_KEY, "first message");
+
+  const key = viewKey("local", "s2");
+  const seen: ReturnType<typeof store.getState>[] = [];
+  const stop = store.subscribe(() => seen.push(store.getState()));
+  await store.send();
+  stop();
+
+  for (const state of seen) {
+    expect(state.views[key]?.loading).not.toBe(true);
+    if (state.blank === undefined) {
+      expect(state.selectedSession).toBe("s2");
+      expect(state.views[key]?.loading).toBe(false);
+      expect(state.views[key]?.conversation.items).toHaveLength(1);
+      expect(JSON.stringify(state.views[key]?.conversation.items)).toContain("first message");
+    }
+  }
+
+  // Status update arrives before the daemon echoes user_message: seeded message stays visible.
+  emit(update(1, { sessionUpdate: "state_update", state: "running" } as SessionUpdate, "s2"));
+  expect(store.getState().views[key]?.conversation.status).toBe("running");
+  expect(
+    store.getState().views[key]?.conversation.items.filter((i) => i.kind === "user"),
+  ).toHaveLength(1);
+
+  // Daemon echoes the real user_message: replaces the seed without duplicating.
+  emit(update(2, userMsg("first message", "real-1"), "s2"));
+  emit(update(3, text("reply"), "s2"));
+  const finalView = store.getState().views[key];
+  expect(finalView?.version).toBe(3);
+  const users = finalView?.conversation.items.filter((i) => i.kind === "user") ?? [];
+  expect(users).toHaveLength(1);
+  expect(users[0]?.id).toBe("real-1");
+  expect(finalView?.conversation.items.map((i) => i.kind)).toEqual(["user", "agent"]);
+});
+
+test("leaving a blank conversation while its new session is preloading does not steal focus or lose an unsent draft", async () => {
+  // Case 1: prompt succeeded, user switches away during openSession.
+  let releaseA: (s: SessionSnapshot) => void = () => {};
+  const scriptA = fakeBridge({
+    connected: true,
+    snapshot: (_loc, id) =>
+      id === "s2"
+        ? new Promise<SessionSnapshot>((resolve) => {
+            releaseA = resolve;
+          })
+        : { conversation: emptyConversation(), permissions: [], version: 0 },
+  });
+  const a = await opened(scriptA);
+  a.store.openBlank({ locationId: "local", cwd: "/work" });
+  await Bun.sleep(1);
+  a.store.drafts.setText(BLANK_KEY, "hi");
+  const sendingA = a.store.send();
+  for (let i = 0; i < 50 && !a.named("openSession").some((c) => c[2] === "s2"); i += 1)
+    await Bun.sleep(1);
+  await a.store.selectSession("local", "s1");
+  releaseA({
+    conversation: applyUpdate(emptyConversation(), userMsg("hi")),
+    permissions: [],
+    version: 1,
+  });
+  await sendingA;
+  expect(a.store.getState().selectedSession).toBe("s1");
+  expect(a.store.getState().blank).toBeUndefined();
+  expect(a.store.getState().views[viewKey("local", "s2")]).toBeUndefined();
+
+  // Case 2: prompt failed, user switches away during openSession -> draft goes back to BLANK_KEY.
+  let releaseB: (s: SessionSnapshot) => void = () => {};
+  const scriptB = fakeBridge({
+    connected: true,
+    snapshot: (_loc, id) =>
+      id === "s2"
+        ? new Promise<SessionSnapshot>((resolve) => {
+            releaseB = resolve;
+          })
+        : { conversation: emptyConversation(), permissions: [], version: 0 },
+  });
+  scriptB.bridge.prompt = async () => {
+    throw new Error("The agent cannot start");
+  };
+  const b = await opened(scriptB);
+  b.store.openBlank({ locationId: "local", cwd: "/work" });
+  await Bun.sleep(1);
+  b.store.drafts.setText(BLANK_KEY, "retry me");
+  const sendingB = b.store.send();
+  for (let i = 0; i < 50 && !b.named("openSession").some((c) => c[2] === "s2"); i += 1)
+    await Bun.sleep(1);
+  await b.store.selectSession("local", "s1");
+  releaseB({ conversation: emptyConversation(), permissions: [], version: 0 });
+  await sendingB;
+  expect(b.store.getState().selectedSession).toBe("s1");
+  expect(b.store.drafts.get(BLANK_KEY).text).toBe("retry me");
+  expect(b.store.drafts.get(viewKey("local", "s2")).text).toBe("");
+});
+
+test("a blank conversation whose new session fails to open clears starting and surfaces the error", async () => {
+  const script = fakeBridge({
+    connected: true,
+    snapshot: (_loc, id) => {
+      if (id === "s2") throw new Error("Session lost");
+      return { conversation: emptyConversation(), permissions: [], version: 0 };
+    },
+  });
+  const { store } = await opened(script);
+  store.openBlank({ locationId: "local", cwd: "/work" });
+  await Bun.sleep(1);
+  store.drafts.setText(BLANK_KEY, "hi");
+  await store.send();
+  expect(store.getState().blank).toBeUndefined();
+  expect(store.getState().error).toBe("Session lost");
+  expect(store.getState().views[viewKey("local", "s2")]).toBeUndefined();
+});
+
 test("the update state is read at the start, follows main's events, and the user can ask for a check", async () => {
   const { bridge, named, emit } = fakeBridge();
   const store = new AppStore(bridge);
@@ -961,6 +1154,34 @@ test("a worktree is offered once the folder's branches are read, follows the age
   });
 });
 
+test("a remote location is offered a worktree like this computer, and the page sends it", async () => {
+  const script = fakeBridge({
+    connected: true,
+    capabilities: { queue: true, files: true, folders: true, worktrees: true },
+    locations: [
+      { id: "ssh-1", name: "Mini", kind: "remote", transport: { type: "ssh", host: "mini" } },
+    ],
+    branches: { branches: ["main", "topic"], current: "main", defaultBranch: "main" },
+    preferences: { worktreeAgents: ["fake"] },
+  });
+  const { store, named } = await opened(script);
+  store.openBlank({ locationId: "ssh-1", cwd: "/srv/app" });
+  await Bun.sleep(10);
+  expect(named("gitBranches")[0]?.slice(1, 3)).toEqual(["ssh-1", "/srv/app"]);
+  const blank = store.getState().blank;
+  if (blank === undefined) throw new Error("no blank conversation");
+  expect(blankWorktreeOf(store.getState(), blank, "fake")).toMatchObject({
+    on: true,
+    base: "main",
+  });
+  store.drafts.setText(BLANK_KEY, "hi");
+  await store.send();
+  expect(named("createSession")[0]?.[2]).toMatchObject({
+    cwd: "/srv/app",
+    worktree: { base: "main" },
+  });
+});
+
 test("no worktree is offered for a folder outside a repository, nor where the daemon cannot, and none is sent", async () => {
   const outside = fakeBridge({
     connected: true,
@@ -1192,4 +1413,52 @@ test("a read that comes back after a later selection is dropped", async () => {
   expect(JSON.stringify(s.views[viewKey("local", "b")]?.conversation.items)).toContain(
     "content of b",
   );
+});
+
+test("loop store forwards console surface and uses dedicated loopDismissBlockedRun method", async () => {
+  const { store, named } = withSessions();
+  await store.actOnLoopTicket("CYC", "CYC-590", "to_todo", false, undefined, "console");
+  await store.actOnLoopTicket("CYC", "CYC-590", "to_todo", false, undefined, "card");
+  await store.cancelLoopRun("CYC", "CYC-590");
+  expect(await store.dismissBlockedLoopRun("CYC", "CYC-590")).toEqual({
+    kind: "ok",
+    cancelled: true,
+    fromPhase: "blocked",
+  });
+  expect(named("loopAct")).toEqual([
+    ["loopAct", "CYC", "CYC-590", "to_todo", false, undefined, undefined, { surface: "console" }],
+    ["loopAct", "CYC", "CYC-590", "to_todo", false, undefined, "card"],
+  ]);
+  expect(named("loopCancelRun")).toEqual([["loopCancelRun", "CYC", "CYC-590"]]);
+  expect(named("loopDismissBlockedRun")).toEqual([["loopDismissBlockedRun", "CYC", "CYC-590"]]);
+
+  // Older app lacking loopDismissBlockedRun rejects with notInThisApp / dispatch error -> unsupported_app.
+  const olderApp = withSessions({
+    loopDismissBlockedRun: () =>
+      Promise.reject(
+        new Error(
+          "This version of Cycle cannot do loopDismissBlockedRun yet. Update Cycle to use it.",
+        ),
+      ),
+  });
+  expect(await olderApp.store.dismissBlockedLoopRun("CYC", "CYC-590")).toEqual({
+    kind: "failed",
+    reason: "unsupported_app",
+  });
+  const olderDispatch = withSessions({
+    loopDismissBlockedRun: () =>
+      Promise.reject(new Error("loopDismissBlockedRun is not answered here")),
+  });
+  expect(await olderDispatch.store.dismissBlockedLoopRun("CYC", "CYC-590")).toEqual({
+    kind: "failed",
+    reason: "unsupported_app",
+  });
+  // Other rejections from loopDismissBlockedRun map to no_server (never itsaplan "offline").
+  const brokenSocket = withSessions({
+    loopDismissBlockedRun: () => Promise.reject(new Error("socket closed")),
+  });
+  expect(await brokenSocket.store.dismissBlockedLoopRun("CYC", "CYC-590")).toEqual({
+    kind: "failed",
+    reason: "no_server",
+  });
 });

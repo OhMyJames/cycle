@@ -1,6 +1,8 @@
 // What needs a person, most urgent first, as the Loop server lists it. A Notice that names a session opens that
-// session; the others take the person to the ticket. `intent_stuck` offers an inline Retry write action.
+// session; the others take the person to the ticket. `intent_stuck` offers an inline Retry write action, and
+// `blocked` offers a light action menu to view the ticket, put it back in Todo, or dismiss the blocked run.
 import { Button } from "@ui-sdk/react/button";
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu";
 import { useEffect, useRef, useState } from "react";
 import type { LoopNotice } from "../api.ts";
 import { useI18n } from "./i18n.tsx";
@@ -9,6 +11,7 @@ import {
   ChevronRightIcon,
   CloseIcon,
   ErrorCircleIcon,
+  MoreIcon,
   RefreshIcon,
   ShieldAlertIcon,
   WarningIcon,
@@ -77,23 +80,42 @@ export function RetryFeedback({
 export const joinsSession = (n: LoopNotice): boolean =>
   n.session !== null && (n.kind === "permission" || n.kind === "blocked" || n.identifier === null);
 
+export type BlockedNoticeActions = {
+  /** Opens the ticket drawer directly, even when the notice also names a session. */
+  onViewTicket: (identifier: string) => void;
+  /** Starts confirmed requeueing of the ticket back in Todo (`to_todo`). */
+  onPutBackInTodo: (identifier: string) => void;
+  /** True only when the board ticket's server-computed actions include `to_todo`. */
+  canPutBackInTodo: (identifier: string) => boolean;
+  /** Starts confirmed dismissal of the blocked run (`loop/run/dismiss`). */
+  onDismissRun: (notice: LoopNotice & { identifier: string }) => void;
+  /** Ticket identifiers whose blocked action is currently running. */
+  busyIdentifiers?: ReadonlySet<string> | undefined;
+};
+
 /**
  * The rows of Notices, in the order given (the caller sorts), each one button with one main action named on its right.
- * `intent_stuck` also has an inline Retry write. The group's title is the caller's.
+ * `intent_stuck` also has an inline Retry write; `blocked` offers a light action menu. The group's title is the caller's.
  */
 export function Notices({
   projectKey,
   notices,
+  activeIdentifier,
   onOpen,
   onRetryIntents,
+  blockedActions,
 }: {
   projectKey: string;
   notices: LoopNotice[];
+  /** Ticket currently shown beside the Console list, if any. */
+  activeIdentifier?: string | undefined;
   onOpen: (notice: LoopNotice) => void;
   onRetryIntents?: RetryIntents | undefined;
+  blockedActions?: BlockedNoticeActions | undefined;
 }) {
   const { t } = useI18n();
   const [retrying, setRetrying] = useState<string | undefined>();
+  const [openBlocked, setOpenBlocked] = useState<string | undefined>();
   if (notices.length === 0) return null;
 
   const retry = async (identifier: string) => {
@@ -118,6 +140,7 @@ export function Notices({
             data-slot="loop-notice"
             data-notice={notice.kind}
             data-id={identifier ?? undefined}
+            data-active={identifier !== null && activeIdentifier === identifier ? "" : undefined}
           >
             <Body
               {...(openable ? { type: "button" as const, onClick: () => onOpen(notice) } : {})}
@@ -164,6 +187,48 @@ export function Notices({
                 </Button>
               </div>
             ) : null}
+            {notice.kind === "blocked" && identifier !== null && blockedActions !== undefined
+              ? (() => {
+                  const isBusy = blockedActions.busyIdentifiers?.has(identifier) === true;
+                  return (
+                    <div data-slot="loop-notice-action" data-kind="loop-blocked-action">
+                      <Menu
+                        open={openBlocked === identifier && !isBusy}
+                        onOpenChange={(next) =>
+                          setOpenBlocked(next && !isBusy ? identifier : undefined)
+                        }
+                        onAction={(value) => {
+                          if (isBusy) return;
+                          if (value === "view") blockedActions.onViewTicket(identifier);
+                          else if (value === "to_todo") blockedActions.onPutBackInTodo(identifier);
+                          else if (value === "dismiss")
+                            blockedActions.onDismissRun({ ...notice, identifier });
+                        }}
+                      >
+                        <Tip label={t("loop.blocked.actions", { id: identifier })}>
+                          <MenuTrigger
+                            data-variant="ghost"
+                            data-kind="loop-blocked-actions"
+                            aria-disabled={isBusy || undefined}
+                          >
+                            <MoreIcon size={14} />
+                          </MenuTrigger>
+                        </Tip>
+                        <MenuContent align="end">
+                          <MenuItem value="view">{t("loop.blocked.viewTicket")}</MenuItem>
+                          {blockedActions.canPutBackInTodo(identifier) ? (
+                            <MenuItem value="to_todo">{t("loop.act.to_todo")}</MenuItem>
+                          ) : null}
+                          <MenuSeparator />
+                          <MenuItem value="dismiss" data-destructive>
+                            {t("loop.blocked.dismiss")}
+                          </MenuItem>
+                        </MenuContent>
+                      </Menu>
+                    </div>
+                  );
+                })()
+              : null}
           </li>
         );
       })}

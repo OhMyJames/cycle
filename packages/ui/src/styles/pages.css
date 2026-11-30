@@ -15,11 +15,43 @@
   overflow-y: auto;
 }
 
-/* Once the first message is sent, it shows as the conversation and the box is at the foot, as in a session. */
+/* Once the first message is sent, it shows as the conversation and the box is at the foot, matching a formal session's
+   exact geometry (gap: 0, collapsed blank-where) so promotion causes zero jump. */
 [data-slot="blank-stage"][data-starting] {
   justify-content: flex-start;
+  gap: 0;
   padding-bottom: 0;
   overflow: hidden;
+}
+
+/* Composer glide from centered idle position to session footer (transform-only FLIP, set by blank.tsx). */
+@keyframes blank-composer-settle {
+  from {
+    transform: translateY(var(--blank-composer-shift, 0px));
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+/* First message enters gently as the conversation opens above the settling composer. */
+@keyframes blank-conversation-enter {
+  from {
+    opacity: 0;
+    transform: translateY(0.375rem);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+[data-slot="blank-stage"][data-starting][data-settling] > [data-slot="composer"] {
+  animation: blank-composer-settle var(--cycle-motion-enter) var(--cycle-ease) both;
+}
+
+[data-slot="blank-stage"][data-starting] > [data-slot="conversation"] {
+  animation: blank-conversation-enter var(--cycle-motion-disclosure) var(--cycle-ease) both;
 }
 
 /* The page's one left edge is the box's outer border (CYCL-220): the heading, the state above, the line of choices and the
@@ -42,6 +74,37 @@
   /* A chip's clear 1px border and its padding: its icon and words start on the edge. */
   padding-inline-start: calc(var(--cycle-column-pad) - 0.375rem - 1px);
   border: 0;
+  transition:
+    opacity var(--cycle-motion-state) var(--cycle-ease),
+    transform var(--cycle-motion-state) var(--cycle-ease);
+}
+
+/* Collapsed out of flow while starting so choices do not sit above the composer and jump on promotion; kept in the DOM
+   and disabled so a failed start restores them with their state intact. */
+[data-slot="blank-stage"][data-starting] > [data-slot="blank-where"] {
+  flex: none;
+  height: 0;
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-0.25rem);
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="blank-stage"][data-starting][data-settling] > [data-slot="composer"],
+  [data-slot="blank-stage"][data-starting] > [data-slot="conversation"] {
+    animation: none;
+  }
+
+  [data-slot="blank-where"] {
+    transition: none;
+  }
+
+  [data-slot="blank-stage"][data-starting] > [data-slot="blank-where"] {
+    transform: none;
+  }
 }
 
 /* The agent and the folder: borderless chips with the measures of the permission and model chips (setting-chip), no
@@ -2383,6 +2446,13 @@ button[data-slot="loop-ticket-title"] {
   animation: cycle-spin 0.9s linear infinite;
 }
 
+[data-kind="loop-blocked-actions"] {
+  width: 1.75rem;
+  height: 1.75rem;
+  padding: 0;
+  color: var(--cycle-ink-secondary);
+}
+
 [data-slot="loop-notice-body"] {
   flex: 1;
   min-width: 0;
@@ -3474,6 +3544,7 @@ div[data-slot="loop-notice-open"]:hover {
   color: var(--cycle-ink);
   font-size: var(--cycle-text-meta);
   line-height: var(--cycle-leading-meta);
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
 }
@@ -3913,6 +3984,12 @@ div[data-slot="loop-notice-open"]:hover {
   min-height: 2.25rem;
   padding: 0.375rem 0.5rem;
   border-radius: var(--ui-radius);
+}
+
+[data-kind="loop-console"] [data-slot="loop-notice-action"][data-kind="loop-blocked-action"] {
+  display: flex;
+  align-items: center;
+  padding-inline: 0.25rem;
 }
 
 [data-kind="loop-console"] [data-slot="loop-notice-icon"] {

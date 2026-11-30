@@ -1,10 +1,11 @@
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible";
 import { useContext, useMemo } from "react";
+import { targetInFiles } from "../file-reference.ts";
 import { agentPathInFolder } from "../files-view.ts";
 import { type Finding, type Review, reviewTally, type ToolItem } from "../model/index.ts";
 import { useI18n } from "./i18n.tsx";
 import { type FileLinks, FileLinksContext, Markdown } from "./markdown.tsx";
-import { useScopedFilesRoot } from "./session-scope.tsx";
+import { useScopedArtifactDir, useScopedFilesRoot } from "./session-scope.tsx";
 import { useAppStore } from "./store-context.tsx";
 
 /**
@@ -58,13 +59,20 @@ function ReviewProse({ text }: { text: string }) {
         ? undefined
         : {
             root: links.root,
+            artifactDir: links.artifactDir,
             open: (file) => {
               const folder = file.folder === true;
-              store.showInFiles(file.path, { folder, line: file.line, end: file.end });
+              store.showInFiles(file.path, {
+                folder,
+                line: file.line,
+                end: file.end,
+                scope: file.scope,
+              });
               store.track("file_shown_from_conversation", {
                 target: folder ? "folder" : "file",
                 from: "review",
                 line: file.line !== undefined,
+                ...(file.scope === "artifact" ? { scope: "artifact" } : {}),
               });
             },
           },
@@ -85,12 +93,26 @@ function ReviewProse({ text }: { text: string }) {
 const placeOf = (finding: Finding): string =>
   finding.line !== undefined ? `${finding.file}:${finding.line}` : finding.file;
 
+/** Resolves a finding's file inside `root` (relative, absolute, or `file://`) or `artifactDir` (absolute or `file://`). */
+const findingInFiles = (
+  file: string,
+  root: string | undefined,
+  artifactDir: string | undefined,
+) => {
+  if (root === undefined) return undefined;
+  const inCwd = agentPathInFolder(file, root);
+  if (inCwd !== undefined) return { path: inCwd, scope: undefined };
+  if (file.includes("\\") || /^[a-zA-Z]:/.test(file)) return undefined;
+  return targetInFiles(file, root, artifactDir);
+};
+
 function FindingRow({ finding }: { finding: Finding }) {
   const { t } = useI18n();
   const store = useAppStore();
   const filesRoot = useScopedFilesRoot();
-  // A path inside the session's folder can be shown in Files; one outside it, or that climbs out, is only text.
-  const inFiles = filesRoot === undefined ? undefined : agentPathInFolder(finding.file, filesRoot);
+  const artifactDir = useScopedArtifactDir();
+  // A path inside the session's folder or its artifact dir can be shown in Files; anything else stays text.
+  const inFiles = findingInFiles(finding.file, filesRoot, artifactDir);
   const place = placeOf(finding);
   return (
     <li data-slot="review-finding" data-verdict={finding.verdict} data-outcome={finding.outcome}>
@@ -119,11 +141,12 @@ function FindingRow({ finding }: { finding: Finding }) {
               title={place}
               onClick={() => {
                 // At the finding's line, when it names one (CYCL-136).
-                store.showInFiles(inFiles, { line: finding.line });
+                store.showInFiles(inFiles.path, { line: finding.line, scope: inFiles.scope });
                 store.track("file_shown_from_conversation", {
                   target: "file",
                   from: "review",
                   line: finding.line !== undefined,
+                  ...(inFiles.scope === "artifact" ? { scope: "artifact" } : {}),
                 });
               }}
             >

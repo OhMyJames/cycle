@@ -15,6 +15,7 @@ import type {
   EnvironmentRefusal,
   FileContent,
   FileListing,
+  FileReadScope,
   FileSearch,
   FolderListing,
   FolderTrust,
@@ -235,9 +236,6 @@ export class LocationActions {
       environment = snapshot;
     }
     const { environmentId: _chosen, ...rest } = params;
-    // A worktree is made on this computer only (docs/desktop.md "Worktree"): a remote location is not asked for one.
-    if (params.worktree !== undefined && this.#runtime.kindOf(locationId) !== "local")
-      throw new Error("A worktree can only be made on this computer");
     let sessionId: string;
     try {
       sessionId = await connection.client.newSession({
@@ -347,8 +345,11 @@ export class LocationActions {
     sessionId: string,
     path: string,
     offset?: number,
+    scope?: FileReadScope,
   ): Promise<FileContent> {
-    return this.#runtime.connection(locationId).client.readFile(sessionId, path, offset);
+    return this.#runtime
+      .connection(locationId)
+      .client.readFile(sessionId, path, offset, scope === "artifact" ? "artifact" : undefined);
   }
 
   async listTerminals(locationId: string, sessionId: string): Promise<TerminalInfo[]> {

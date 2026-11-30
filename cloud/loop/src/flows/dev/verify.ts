@@ -1,4 +1,5 @@
 import type { CriteriaBook } from "../../criteria.ts";
+import type { Issue } from "../../types.ts";
 import type { DevRun, FlowHost, Save } from "./context.ts";
 import { nodeVerify, reopenLastDevNode } from "./graph.ts";
 import { nextRound } from "./qa.ts";
@@ -7,6 +8,7 @@ import { runWholeVerify } from "./whole-verify.ts";
 export async function verify(
   h: FlowHost,
   run: DevRun,
+  issue: Issue,
   book: CriteriaBook,
   save: Save,
 ): Promise<void> {
@@ -15,20 +17,22 @@ export async function verify(
     const graph = await h.d.store.loadGraph(run.key);
     const active = graph?.nodes.find((n) => n.id === run.dev.activeNodeId);
     if (active === undefined || active.role === "dev") {
-      await nodeVerify(h, run, book, save);
+      await nodeVerify(h, run, issue, book, save);
       return;
     }
   }
   const whole = await runWholeVerify(h, run, book, save);
   if (!whole.ok) {
     const failures = whole.failures;
-    if (await reopenLastDevNode(h, run, failures.join("\n\n"), save)) return;
+    if (await reopenLastDevNode(h, run, issue, failures, save)) return;
     const failedVerify = book.items
       .filter((c) => c.status === "failed")
       .flatMap((c) => c.verify.map((argv) => argv.join(" ")));
-    await nextRound(h, run, failures.join("\n\n"), save, "dev", {
+    await nextRound(h, run, issue, failures.join("\n\n"), save, "dev", {
       fixTitle: "修复整单验收失败",
       fixVerify: failedVerify.length > 0 ? failedVerify : ["bun run check"],
+      stage: "verify",
+      failureEntries: failures,
     });
     return;
   }

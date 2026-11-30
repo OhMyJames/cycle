@@ -43,10 +43,10 @@ bun cloud/loop/src/pipeline-cli.ts stats       # 自主完成率（只算 Loop �
 
 理由和后续计划见 [决定笔记](../../.agents/notes/2026-11-28-loop-role-profiles-and-executors.md)。
 
-- 头部字段只有这些，多写一个字段、少写必填字段或值不合法都会让 Loop 启动失败：`id`（等于文件名）、`description`、`produces`（这个角色交出的结论格式，Loop 的代码按它解析，取值见上表）、`access`（`readonly` 或 `write`）、`agent`（必填 `harness`，默认 agent id；再按 agent id 写 `<agent>: { model, effort }`，两项都可选、非空字符串，子项多写字段或不是对象都会启动失败；例如 `dev.md` 写 `harness: agy`、`agy: {model: gemini-4-neon, effort: high}`、`claude: {model: sonnet, effort: high}`），以及可选的 `plugins`（下一条）。这个目录不经 biome 格式化（`biome.json` 里排除了），因为 biome 会把头部里缩进的 YAML 压平。
+- 头部字段只有这些，多写一个字段、少写必填字段或值不合法都会让 Loop 启动失败：`id`（等于文件名）、`description`、`produces`（这个角色交出的结论格式，Loop 的代码按它解析，取值见上表）、`access`（`readonly` 或 `write`）、`agent`（必填 `harness`，默认 agent id；再按 agent id 写 `<agent>: { model, effort }`，两项都可选、非空字符串，子项多写字段或不是对象都会启动失败；例如 `dev.md` 写 `harness: agy`、`agy: {model: gemini-4-neon, effort: medium}`、`claude: {model: sonnet, effort: high}`），以及可选的 `plugins`（下一条）。这个目录不经 biome 格式化（`biome.json` 里排除了），因为 biome 会把头部里缩进的 YAML 压平。
 - 正文是角色的常驻指令。每次任务的输入（工单、diff、验收条件、CI）和结论格式（`<review>` 块、三种结论的含义、"What I checked"）由代码追加，不写在这里：改角色定义能改一个角色怎么做，不能改 Loop 怎么对待它的结论。一个会话的第一条消息以角色定义的正文开头（开发会话被接替时的新会话也是）；同一会话里后面的回合（修复、继续、冲突）不再重复。
 - 每个步骤声明它要的结论格式和权限；角色定义对不上（例如给评审写成 `access: write`，或给开发写成 `readonly`）时 Loop 拒绝启动。只读仍由权限模式、命令策略和工作区快照在代码里执行，`access` 不能放宽它们。
-- loop.json 的 `devAgent` 等字段按上表的组覆盖角色定义（和有角色定义之前覆盖的角色相同）。生效的 agent 是 loop.json 的 `*Agent`，没写就是 `harness`。`model` 优先级：loop.json 的 `*Model` > 角色定义里该生效 agent 的 `model` > 不设（沿用 daemon 默认）；`effort` 同理。loop.json 切到角色定义里没配置的 agent 时，不带别的 agent 的 `model`、`effort`（它们是那个 agent 的模型），只用 loop.json 写的。默认分层：`dev` 默认 `agy`（`gemini-4-neon`/`high`，切 `claude` 时为 `sonnet`/`high`）；`qa`、`reviewer` 固定 `claude` 的 `opus`/`high`；`triage` 固定 `claude` 的 `sonnet`/`low`；`researcher` 固定 `claude` 的 `sonnet`/`high`；`graph-planner`、`shaper`、`shape-qa`、`research-qa`、`operator` 固定 `claude` 的 `sonnet`/`medium`。
+- loop.json 的 `devAgent` 等字段按上表的组覆盖角色定义（和有角色定义之前覆盖的角色相同）。生效的 agent 是 loop.json 的 `*Agent`，没写就是 `harness`。`model` 优先级：loop.json 的 `*Model` > 角色定义里该生效 agent 的 `model` > 不设（沿用 daemon 默认）；`effort` 同理。loop.json 切到角色定义里没配置的 agent 时，不带别的 agent 的 `model`、`effort`（它们是那个 agent 的模型），只用 loop.json 写的。默认分层：`dev` 默认 `agy`（`gemini-4-neon`/`medium`，切 `claude` 时为 `sonnet`/`high`）；`reviewer` 固定 `claude` 的 `opus`/`high`；`triage` 固定 `claude` 的 `sonnet`/`low`；`researcher` 固定 `claude` 的 `sonnet`/`high`；`qa`、`graph-planner`、`shaper`、`shape-qa`、`research-qa`、`operator` 固定 `claude` 的 `sonnet`/`medium`。
 - `plugins`：这个角色的会话要加载的会话插件名字，插件放在 `packages/clawdot-plugins/session-plugins/`。建会话时 Loop 把名字放进 `_meta["cycle/plugins"]`，daemon 只在这个会话里加载（docs/protocol.md §6「会话插件」），不影响项目和人自己的 skill。规则放在 skill 里按需加载：`dev` 用 `cycle-dev`（skill `dev`，含红绿 TDD、爆炸半径约束、绿灯后精简与卫生自检、仓库红线），`researcher` 和 `research-qa` 用 `cycle-research`（skill `research`），`shaper` 和 `shape-qa` 用 `cycle-shape`（skill `shape`）。正文里要写明让角色去用这个 skill。daemon 没有这个插件，或 agent 不能加载时，会话建不起来，Loop 不会让角色缺了 skill 就开工。
 - `cloud/loop/roles/` 和 `packages/clawdot-plugins/session-plugins/` 在合并下限（path floor）里：改角色指令或它们用的 skill 的 PR 一律由人合并。读取和检查它的 `src/roles.ts` 不在里面。
 - 卫生预检与 `filesHint` 范围对账（`src/hygiene.ts`）：整单验证（`whole-verify.ts`）在跑测试层前先确定性拦截误提交的备份/编辑器/系统残留文件（`*.<ext>-e`、`*.orig`、`*.rej`、`*.bak`、`*.swp`、`*.swo`、`*~`、`.DS_Store`、`Thumbs.db`），直接退回当前 Dev 会话清理；若执行图节点声明了 `filesHint`，QA 与独立 PR 评审的提示会自动附上超出 `filesHint` 范围的改动文件清单，便于重点排查范围蔓延与无关改动。
@@ -79,26 +79,27 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 
 每个 Project 可选写一个 `tuning` 对象，字段都可不写，不写就用默认值；单位写在字段名里。
 
-| 字段                                                     | 默认       | 范围   |
-| -------------------------------------------------------- | ---------- | ------ |
-| `intervalSeconds`（空闲时查 Todo 的间隔）                | 60         | 1–3600 |
-| `maxCriteria`                                            | 12         | 1–20   |
-| `maxFixRounds`                                           | 3          | 1–10   |
-| `maxCiRetries`                                           | 2          | 0–10   |
-| `maxReviewRetries`                                       | 2          | 0–10   |
-| `maxInterruptRetries`                                    | 3          | 0–10   |
-| `maxQaRetries`                                           | 2          | 0–10   |
-| `maxNetworkRetries`                                      | 3          | 0–10   |
-| `networkRetryDelaysSeconds`（数组，1–10 项，每项 1–600） | 10, 30, 60 | —      |
-| `ciPollIntervalSeconds`（等 CI 检查器的间隔）            | 30         | 5–600  |
-| `ciTimeoutMinutes`                                       | 30         | 1–240  |
-| `mergePollIntervalSeconds`                               | 30         | 5–600  |
-| `mergeTimeoutMinutes`                                    | 10         | 1–240  |
-| `turnTimeoutMinutes`                                     | 30         | 1–240  |
-| `commandTimeoutMinutes`                                  | 20         | 1–240  |
-| `trackerTimeoutSeconds`（itsaplan 每个请求的超时）       | 30         | 5–120  |
-| `releaseNodeModules`（布尔，见下）                       | false      | —      |
-| `blockedReminderDays`（Blocked 多少天后提醒，0 为关闭）  | 7          | 0–365  |
+| 字段                                                                                                         | 默认       | 范围   |
+| ------------------------------------------------------------------------------------------------------------ | ---------- | ------ |
+| `intervalSeconds`（空闲时查 Todo 的间隔）                                                                    | 60         | 1–3600 |
+| `maxCriteria`                                                                                                | 12         | 1–20   |
+| `maxFixRounds`（Dev / Research / 规划节点共用；CI 重试单独受 `maxCiRetries` 上限控制）                       | 5          | 1–10   |
+| `warnFixRounds`（Dev / Research 第几轮修复失败时提醒而不中断；0 关闭，`>= maxFixRounds` 不提醒；规划不提醒） | 3          | 0–10   |
+| `maxCiRetries`                                                                                               | 2          | 0–10   |
+| `maxReviewRetries`                                                                                           | 2          | 0–10   |
+| `maxInterruptRetries`                                                                                        | 3          | 0–10   |
+| `maxQaRetries`                                                                                               | 2          | 0–10   |
+| `maxNetworkRetries`                                                                                          | 3          | 0–10   |
+| `networkRetryDelaysSeconds`（数组，1–10 项，每项 1–600）                                                     | 10, 30, 60 | —      |
+| `ciPollIntervalSeconds`（等 CI 检查器的间隔）                                                                | 30         | 5–600  |
+| `ciTimeoutMinutes`                                                                                           | 30         | 1–240  |
+| `mergePollIntervalSeconds`                                                                                   | 30         | 5–600  |
+| `mergeTimeoutMinutes`                                                                                        | 10         | 1–240  |
+| `turnTimeoutMinutes`                                                                                         | 30         | 1–240  |
+| `commandTimeoutMinutes`                                                                                      | 20         | 1–240  |
+| `trackerTimeoutSeconds`（itsaplan 每个请求的超时）                                                           | 30         | 5–120  |
+| `releaseNodeModules`（布尔，见下）                                                                           | false      | —      |
+| `blockedReminderDays`（Blocked 多少天后提醒，0 为关闭）                                                      | 7          | 0–365  |
 
 除 `networkRetryDelaysSeconds`（整数数组）和 `releaseNodeModules`（布尔）外全部是整数。超出范围、类型不对、或写了表里没有的字段（如 `ciChecks`，不开放），整份 `tuning` 都不用，错误里写明字段名。
 

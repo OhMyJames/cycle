@@ -75,6 +75,7 @@ export type SessionSummary = {
     environment?: SessionEnvironmentSummary;
     worktree?: WorktreeSummary;
     origin?: SessionOrigin;
+    artifactDir?: string;
 };
 export type SessionOriginRole = "dev" | "qa" | "review" | "research" | "research_qa" | "triage" | "shape" | "shape_qa" | "graph_planner" | "operator";
 export type SessionOrigin = {
@@ -326,6 +327,7 @@ export type FileListing = {
     entries: FileEntry[];
     truncated: boolean;
 };
+export type FileReadScope = "cwd" | "artifact";
 export type FileContent = {
     path: string;
     size: number;
@@ -873,7 +875,7 @@ export type AppApi = {
         cwd: string;
     }, query: string): Promise<FileSearch>;
     listFiles(locationId: string, sessionId: string, path: string): Promise<FileListing>;
-    readFile(locationId: string, sessionId: string, path: string, offset?: number): Promise<FileContent>;
+    readFile(locationId: string, sessionId: string, path: string, offset?: number, scope?: FileReadScope): Promise<FileContent>;
     workspaceStatus(locationId: string, sessionId: string): Promise<WorkspaceStatus>;
     workspaceFile(locationId: string, sessionId: string, path: string): Promise<WorkspacePatch>;
     listTerminals(locationId: string, sessionId: string): Promise<TerminalInfo[]>;
@@ -1031,12 +1033,13 @@ export type AppApi = {
     loopTicket(projectKey: string, identifier: string): Promise<LoopTicketAnswer>;
     loopRun(projectKey: string, identifier: string): Promise<LoopRunAnswer>;
     loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
+    loopDismissBlockedRun(projectKey: string, identifier: string): Promise<LoopDismissBlockedRunResult>;
     loopOperatorActions(projectKey: string): Promise<LoopOperatorActionsAnswer>;
     loopUndoOperatorAction(projectKey: string, actionId: number, verb: LoopOperatorVerb): Promise<LoopOperatorUndoResult>;
     loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
     loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
     loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;
-    loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface): Promise<LoopActResult>;
+    loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface, options?: LoopActOptions): Promise<LoopActResult>;
     loopGraphAct(projectKey: string, identifier: string, nodeId: string, action: LoopGraphNodeAction, edits?: LoopGraphNodeEdits): Promise<LoopActResult>;
     loopActMany(projectKey: string, action: LoopManyAction, identifiers: string[], confirmed?: boolean, reason?: string): Promise<LoopManyResult>;
 };
@@ -1091,6 +1094,10 @@ export type LoopTicketEligibility = {
     summary: string | null;
 };
 export type LoopSurface = "card" | "drawer";
+export type LoopActSurface = LoopSurface | "console";
+export type LoopActOptions = {
+    surface?: LoopActSurface;
+};
 export type LoopGraphSource = "single" | "plan_doc" | "auto_plan" | "auto_planner" | "edited";
 export type LoopGraphNodeStatus = "pending" | "running" | "passed" | "failed" | "blocked" | "skipped";
 export type LoopGraphNodeAction = "retry_node" | "skip_node" | "edit_node";
@@ -1275,12 +1282,25 @@ export type LoopRunAnswer = {
 } | {
     kind: "unreachable";
 };
+export type LoopCancelRunFromPhase = "active" | "blocked";
 export type LoopCancelRunResult = {
     kind: "ok";
     cancelled: boolean;
+    fromPhase?: LoopCancelRunFromPhase;
+    reason?: "not_blocked";
 } | {
     kind: "failed";
     reason: LoopActFailure;
+};
+export type LoopDismissFailure = LoopActFailure | "busy" | "unsupported";
+export type LoopDismissBlockedRunResult = {
+    kind: "ok";
+    cancelled: boolean;
+    fromPhase?: LoopCancelRunFromPhase;
+    reason?: "not_blocked";
+} | {
+    kind: "failed";
+    reason: LoopDismissFailure;
 };
 export type LoopOperatorVerb = "cancel_turn" | "restart_run" | "note_dev" | "edit_criteria" | "resolve_conflict";
 export type LoopOperatorAction = {
@@ -1362,6 +1382,8 @@ export type LoopTimelineRunEntry = {
     updatedAt: string;
     prUrl: string | null;
     blockedReason: string | null;
+    awaitingReview?: boolean | undefined;
+    reviewReason?: string | null | undefined;
     graph: LoopGraphSummary | null;
     steps: LoopTimelineStep[];
 };

@@ -9,7 +9,8 @@ import {
   plainText,
 } from "../ansi.ts";
 import { skippedLines } from "../diff-gaps.ts";
-import { insideFolder, shownPath } from "../files-view.ts";
+import { targetInFiles } from "../file-reference.ts";
+import { shownPath } from "../files-view.ts";
 import type { Translator } from "../i18n.ts";
 import {
   activityOf,
@@ -31,7 +32,7 @@ import { useI18n } from "./i18n.tsx";
 import { ImageBlockView } from "./image.tsx";
 import { Elapsed } from "./inline-ai-status.tsx";
 import { isSafeLink, Markdown } from "./markdown.tsx";
-import { useScopedFilesRoot, useSessionScope } from "./session-scope.tsx";
+import { useScopedArtifactDir, useScopedFilesRoot, useSessionScope } from "./session-scope.tsx";
 import { useStartScope } from "./start-scope.ts";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
@@ -378,6 +379,7 @@ function CallCard({ tool, openState }: { tool: ToolItem; openState?: OpenState |
   const where = tool.locations?.[0]?.path;
   const sessionScope = useSessionScope();
   const filesRoot = useScopedFilesRoot();
+  const artifactDir = useScopedArtifactDir();
   const inFiles =
     tool.status === "completed" &&
     (activity === "read" || activity === "edit") &&
@@ -385,7 +387,7 @@ function CallCard({ tool, openState }: { tool: ToolItem; openState?: OpenState |
     tool.toolKind !== "move" &&
     typeof where === "string" &&
     filesRoot !== undefined
-      ? insideFolder(where, filesRoot)
+      ? targetInFiles(where, filesRoot, artifactDir)
       : undefined;
   const scope = useStartScope();
   const status = tool.status ?? "pending";
@@ -541,11 +543,12 @@ function CallCard({ tool, openState }: { tool: ToolItem; openState?: OpenState |
             type="button"
             data-slot="tool-files-link"
             onClick={() => {
-              store.showInFiles(inFiles);
+              store.showInFiles(inFiles.path, { scope: inFiles.scope });
               store.track("file_shown_from_conversation", {
                 target: "file",
                 from: "tool",
                 line: false,
+                ...(inFiles.scope === "artifact" ? { scope: "artifact" } : {}),
               });
             }}
           >

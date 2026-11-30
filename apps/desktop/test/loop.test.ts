@@ -19,6 +19,7 @@ import {
   type Called,
   callLoop,
   cancelLoopRun,
+  dismissBlockedLoopRun,
   loopFeed,
   readLoopProjects,
   readLoopRuns,
@@ -496,6 +497,10 @@ describe("state buttons (loop/tickets/act with one key)", () => {
     const socket = sock();
     const server = await fakeLoop(socket, one({ status: "ok" }));
     await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", true, track, undefined, "card");
+    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, "console");
+    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, undefined, {
+      surface: "console",
+    });
     await actOnTicket(
       { socket },
       "CYC",
@@ -506,12 +511,24 @@ describe("state buttons (loop/tickets/act with one key)", () => {
       undefined,
       "CYC-9 secret",
     );
+    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, undefined, {
+      surface: "/Users/me/secret",
+    });
+    // Invalid options.surface must NOT override a valid positional surface.
+    await actOnTicket({ socket }, "CYC", "CYC-9", "to_todo", false, track, undefined, "card", {
+      surface: "x",
+    });
     await server.close();
     expect(events).toEqual([
       ["loop_ticket_acted", { action: "to_todo", surface: "card", result: "ok" }],
+      ["loop_ticket_acted", { action: "to_todo", surface: "console", result: "ok" }],
+      ["loop_ticket_acted", { action: "to_todo", surface: "console", result: "ok" }],
       ["loop_ticket_acted", { action: "to_todo", surface: "drawer", result: "ok" }],
+      ["loop_ticket_acted", { action: "to_todo", surface: "drawer", result: "ok" }],
+      ["loop_ticket_acted", { action: "to_todo", surface: "card", result: "ok" }],
     ]);
     expect(JSON.stringify(events)).not.toContain("CYC-9");
+    expect(JSON.stringify(events)).not.toContain("/Users/me/secret");
     const chatEvents: unknown[] = [];
     await startTicketChat(
       undefined,
@@ -1408,23 +1425,54 @@ describe("run detail, cancel, intent retry and activity feed", () => {
     expect(await answerRun(undefined, "CYC", "CYC-9")).toEqual({ kind: "no_server" });
   });
 
-  test("cancelLoopRun calls loop/run/cancel and reports behaviour-only outcome", async () => {
+  test("cancelLoopRun uses loop/run/cancel while dismissBlockedLoopRun uses loop/run/dismiss and maps -32601/busy safely", async () => {
     const socket = sock();
-    let cancelled = true;
-    const server = await fakeLoop(socket, () => ({ result: { cancelled } }));
+    let reply: { result: unknown } | { error: { code: number; data?: { reason: string } } } = {
+      result: { cancelled: true, fromPhase: "active" },
+    };
+    const server = await fakeLoop(socket, () => reply);
     const events: unknown[] = [];
     const track = (e: string, p: unknown) => events.push([e, p]);
     expect(await cancelLoopRun({ socket, actor: () => "小明" }, "CYC", "CYC-9", track)).toEqual({
       kind: "ok",
       cancelled: true,
+      fromPhase: "active",
     });
-    cancelled = false;
-    expect(await cancelLoopRun({ socket }, "CYC", "CYC-9", track)).toEqual({
+    reply = { result: { dismissed: true } };
+    expect(
+      await dismissBlockedLoopRun({ socket, actor: () => "小明" }, "CYC", "CYC-9", track),
+    ).toEqual({
+      kind: "ok",
+      cancelled: true,
+      fromPhase: "blocked",
+    });
+    // Server says run is no longer blocked: passes reason through, was_blocked: false.
+    reply = { result: { dismissed: false, reason: "not_blocked" } };
+    expect(await dismissBlockedLoopRun({ socket }, "CYC", "CYC-9", track)).toEqual({
       kind: "ok",
       cancelled: false,
+      reason: "not_blocked",
+    });
+    // Older Loop server does not implement loop/run/dismiss (-32601): fails as unsupported without ever calling loop/run/cancel.
+    reply = { error: { code: -32601 } };
+    expect(await dismissBlockedLoopRun({ socket }, "CYC", "CYC-9", track)).toEqual({
+      kind: "failed",
+      reason: "unsupported",
+    });
+    // Busy engine lock returns busy (distinct from conflict).
+    reply = { error: { code: -32602, data: { reason: "busy" } } };
+    expect(await dismissBlockedLoopRun({ socket }, "CYC", "CYC-9", track)).toEqual({
+      kind: "failed",
+      reason: "busy",
+    });
+    // Conflict from server reports conflict and was_blocked: false.
+    reply = { error: { code: -32602, data: { reason: "conflict" } } };
+    expect(await dismissBlockedLoopRun({ socket }, "CYC", "CYC-9", track)).toEqual({
+      kind: "failed",
+      reason: "conflict",
     });
     await server.close();
-    expect(await cancelLoopRun({ socket: sock() }, "CYC", "CYC-9", track)).toEqual({
+    expect(await dismissBlockedLoopRun({ socket: sock() }, "CYC", "CYC-9", track)).toEqual({
       kind: "failed",
       reason: "no_server",
     });
@@ -1432,10 +1480,25 @@ describe("run detail, cancel, intent retry and activity feed", () => {
       method: "loop/run/cancel",
       params: { project: "CYC", key: "CYC-9", actor: "小明", actorKind: "desktop" },
     });
+    expect(server.asked[1]).toEqual({
+      method: "loop/run/dismiss",
+      params: {
+        project: "CYC",
+        key: "CYC-9",
+        actor: "小明",
+        actorKind: "desktop",
+      },
+    });
+    // Every dismiss call went to loop/run/dismiss, never loop/run/cancel.
+    expect(server.asked.slice(1).every((a) => a.method === "loop/run/dismiss")).toBe(true);
     expect(events).toEqual([
-      ["loop_run_cancelled", { result: "ok" }],
-      ["loop_run_cancelled", { result: "not_running" }],
-      ["loop_run_cancelled", { result: "no_server" }],
+      ["loop_run_cancelled", { result: "ok", from: "drawer", was_blocked: false }],
+      ["loop_run_cancelled", { result: "ok", from: "console", was_blocked: true }],
+      ["loop_run_cancelled", { result: "not_running", from: "console", was_blocked: false }],
+      ["loop_run_cancelled", { result: "unsupported", from: "console", was_blocked: false }],
+      ["loop_run_cancelled", { result: "busy", from: "console", was_blocked: false }],
+      ["loop_run_cancelled", { result: "conflict", from: "console", was_blocked: false }],
+      ["loop_run_cancelled", { result: "no_server", from: "console", was_blocked: false }],
     ]);
     expect(JSON.stringify(events)).not.toContain("CYC-9");
   });
@@ -1589,6 +1652,8 @@ describe("timeline (loop/timeline/list, CYC-534)", () => {
             updatedAt: "2026-11-28T00:00:00.000Z",
             prUrl: null,
             blockedReason: null,
+            awaitingReview: true,
+            reviewReason: "needs human merge",
             graph: null,
             steps: [step],
           },
@@ -1603,6 +1668,8 @@ describe("timeline (loop/timeline/list, CYC-534)", () => {
       if (answer.kind !== "ok") throw new Error("expected ok");
       const first = answer.entries[0];
       if (first?.entryKind !== "run") throw new Error("expected a run entry");
+      expect(first.awaitingReview).toBe(true);
+      expect(first.reviewReason).toBe("needs human merge");
       expect(first.steps[0]).toMatchObject({
         nodeRole: "design",
         verdict: "pass",

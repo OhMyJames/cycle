@@ -62,6 +62,8 @@ export const fakeAgent = (
     mcpHttp?: boolean;
     /** Emits a `config_option_update` notification inside `setConfigOption` (like Claude announcing model-dependent options). */
     emitConfigOnSet?: boolean;
+    /** When set, `session/new` returns this native id instead of echoing `cycle/sessionId` (like agy). */
+    agentSessionId?: () => string;
   } = {},
 ) => {
   const log = {
@@ -124,7 +126,8 @@ export const fakeAgent = (
           }
         }
         const proposed = (params._meta as Record<string, unknown> | null)?.["cycle/sessionId"];
-        const id = typeof proposed === "string" ? proposed : randomUUID();
+        const id =
+          options.agentSessionId?.() ?? (typeof proposed === "string" ? proposed : randomUUID());
         sessions.add(id);
         return { sessionId: id, configOptions: (options.configOptions ?? []) as never };
       })

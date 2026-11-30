@@ -11,6 +11,7 @@ import {
   LOOP_OPERATOR_ACTIONS_LIST,
   LOOP_OPERATOR_ACTIONS_UNDO,
   LOOP_RUN_CANCEL,
+  LOOP_RUN_DISMISS,
   LOOP_RUN_GET,
   LOOP_STATS_GET,
   LOOP_STATUS,
@@ -40,6 +41,8 @@ import {
   LoopRunCancelParamsSchema,
   type LoopRunCancelResult,
   type LoopRunDetail,
+  LoopRunDismissParamsSchema,
+  type LoopRunDismissResult,
   LoopRunGetParamsSchema,
   type LoopRunSummary,
   type LoopSessionKind,
@@ -69,6 +72,7 @@ import {
   structuralEligibility,
   UNKNOWN_ELIGIBILITY,
 } from "./eligibility.ts";
+import { parseRoundWarnDedupe, roundWarnCycle } from "./flows/rounds.ts";
 import type { TaskGraph } from "./graph.ts";
 import { criteriaUndoable, undoOperatorAction } from "./operator/execute.ts";
 import { NOTE_EVENTS, pendingNotes } from "./operator/notes.ts";
@@ -112,6 +116,11 @@ export type ProjectApi = {
   workers: number;
   /** Cancels an active turn for `key` (CYC-484). */
   cancelRun?: (key: string) => Promise<boolean>;
+  /** Coordinates a blocked-run mutation with the engine's `#exclusive` lock and `#active` set (CYC-590). */
+  runIfInactive?: <T>(
+    key: string,
+    fn: () => T | Promise<T>,
+  ) => Promise<{ status: "ok"; value: T } | { status: "active" } | { status: "busy" }>;
 };
 
 export type LoopApi = {
@@ -199,6 +208,15 @@ const setupOf = (reply: unknown): Setup => {
 const prefixOf = (projectKey: string): string => projectKey.split(".").pop() ?? projectKey;
 
 const finished = (run: RunRecord): boolean => run.phase === "done";
+type StoredNotice = ReturnType<SqliteStore["notices"]>[number];
+const isActiveReviewNotice = (
+  n: StoredNotice,
+  latestReview: ReadonlyMap<string, number>,
+  run: RunRecord | undefined,
+): boolean =>
+  latestReview.get(n.runKey) === n.id &&
+  (run === undefined ||
+    (finished(run) && run.cleanedAt === null && !(run.updatedAt > n.createdAt)));
 const runState = (run: RunRecord): LoopRunSummary["state"] =>
   run.phase === "done" ? "done" : run.phase === "blocked" ? "blocked" : "active";
 
@@ -488,6 +506,7 @@ export class LoopApiHandler {
       LOOP_INTENTS_RETRY,
       LOOP_GRAPH_ACT,
       LOOP_RUN_CANCEL,
+      LOOP_RUN_DISMISS,
       LOOP_TIMELINE_LIST,
       LOOP_STATS_GET,
       LOOP_OPERATOR_ACTIONS_LIST,
@@ -547,6 +566,8 @@ export class LoopApiHandler {
         return this.#graphAct(params);
       case LOOP_RUN_CANCEL:
         return this.#cancelRun(params);
+      case LOOP_RUN_DISMISS:
+        return this.#dismissRun(params);
       case LOOP_TIMELINE_LIST: {
         const p = LoopTimelineListParamsSchema.safeParse(params);
         if (!p.success) throw invalid("invalid_params");
@@ -1007,21 +1028,46 @@ export class LoopApiHandler {
     // A permission request nobody answered for a day is dropped as well.
     const latestPermission = new Map<string, number>();
     const latestReview = new Map<string, number>();
+    const latestRoundWarn = new Map<string, number>();
+    const roundWarnScopeKey = (
+      runKey: string,
+      parsed: NonNullable<ReturnType<typeof parseRoundWarnDedupe>>,
+    ) => (parsed.scope === "run" ? `${runKey}:run` : `${runKey}:node:${parsed.nodeId}`);
     const stored = db.notices();
     for (const n of stored) {
       if (n.kind === "permission") latestPermission.set(n.runKey, n.id);
       if (n.kind === "review") latestReview.set(n.runKey, n.id);
+      const parsedWarn = parseRoundWarnDedupe(n.dedupe);
+      if (parsedWarn !== undefined)
+        latestRoundWarn.set(roundWarnScopeKey(n.runKey, parsedWarn), n.id);
     }
     for (const n of stored) {
       const run = runs.get(n.runKey);
-      if (n.kind === "review") {
-        if (latestReview.get(n.runKey) !== n.id) continue;
-        if (
-          run !== undefined &&
-          (!finished(run) || run.cleanedAt !== null || run.updatedAt > n.createdAt)
-        ) {
-          continue;
+      const roundWarn = parseRoundWarnDedupe(n.dedupe);
+      if (roundWarn !== undefined) {
+        if (latestRoundWarn.get(roundWarnScopeKey(n.runKey, roundWarn)) !== n.id) continue;
+        // A fix-round warning lasts while its run is active (not done, not blocked), in the same claim/resume cycle,
+        // and its fix-round counter has not been reset to 0.
+        if (run === undefined || run.phase === "done" || run.phase === "blocked") continue;
+        if (db.transaction((tx) => roundWarnCycle(tx, run.key)) !== roundWarn.cycle) continue;
+        if (roundWarn.scope === "run") {
+          if (run.round === 0 || run.round < roundWarn.round) continue;
+        } else {
+          const graph = await project.store.loadGraph(run.key);
+          const node = graph?.nodes.find((g) => g.id === roundWarn.nodeId);
+          if (
+            node === undefined ||
+            node.rounds === 0 ||
+            node.rounds < roundWarn.round ||
+            node.status === "passed" ||
+            node.status === "skipped" ||
+            node.status === "blocked"
+          ) {
+            continue;
+          }
         }
+      } else if (n.kind === "review") {
+        if (!isActiveReviewNotice(n, latestReview, run)) continue;
       } else if (run !== undefined && (finished(run) || run.updatedAt > n.createdAt)) {
         continue;
       }
@@ -1386,18 +1432,96 @@ export class LoopApiHandler {
     return { key, status: "ok" };
   }
 
+  #missingRunActor(params: unknown): boolean {
+    const given = rec(params);
+    return (
+      typeof given.actor !== "string" ||
+      given.actor === "" ||
+      (given.actorKind !== "desktop" &&
+        given.actorKind !== "operator" &&
+        given.actorKind !== "supervisor")
+    );
+  }
+
+  async #endBlockedRun(
+    project: ProjectApi,
+    key: string,
+    actor: string,
+    actorKind: "desktop" | "operator" | "supervisor",
+  ): Promise<boolean> {
+    const db = sqlite(project.store);
+    const finishBlocked = async (): Promise<boolean> => {
+      if (db !== null) {
+        return db.transaction((tx) => {
+          const run = tx.load(key);
+          if (run === undefined || run.phase !== "blocked") {
+            tx.action(key, "run_cancel", { actor, actorKind, cancelled: false });
+            return false;
+          }
+          tx.save({ ...run, phase: "done", blockedReason: null, resumeFrom: null });
+          tx.action(key, "run_cancel", {
+            actor,
+            actorKind,
+            cancelled: true,
+            fromPhase: "blocked",
+          });
+          tx.event(key, "run_cancelled", { actor, actorKind, fromPhase: "blocked" });
+          return true;
+        });
+      }
+      // Non-SQLite fallback (dry-run/test store only): no `actions` table or SQLite transaction.
+      const run = await project.store.load(key);
+      if (run !== undefined && run.phase === "blocked") {
+        await project.store.save({ ...run, phase: "done", blockedReason: null, resumeFrom: null });
+        await project.store.event(key, "run_cancelled", {
+          actor,
+          actorKind,
+          fromPhase: "blocked",
+        });
+        return true;
+      }
+      return false;
+    };
+    let endedBlocked: boolean;
+    if (project.runIfInactive !== undefined) {
+      const guarded = await project.runIfInactive(key, finishBlocked);
+      if (guarded.status === "active") throw invalid("conflict");
+      if (guarded.status === "busy") throw invalid("busy");
+      endedBlocked = guarded.value;
+    } else {
+      endedBlocked = await finishBlocked();
+    }
+    if (endedBlocked) this.#boards.delete(project.projectKey);
+    return endedBlocked;
+  }
+
   async #cancelRun(params: unknown): Promise<LoopRunCancelResult> {
     const p = LoopRunCancelParamsSchema.safeParse(params);
-    if (!p.success) throw invalid("invalid_params");
+    if (!p.success)
+      throw invalid(this.#missingRunActor(params) ? "actor_required" : "invalid_params");
+    const { key, actor, actorKind } = p.data;
+    const expect = p.data.expect ?? "active";
     const project = this.#project(p.data.project);
-    const cancelled = (await project.cancelRun?.(p.data.key)) ?? false;
-    const db = sqlite(project.store);
-    db?.action(p.data.key, "run_cancel", {
-      actor: p.data.actor,
-      actorKind: p.data.actorKind,
-      cancelled,
-    });
-    return { cancelled };
+    if (expect === "active") {
+      const db = sqlite(project.store);
+      const activeCancelled = (await project.cancelRun?.(key)) ?? false;
+      db?.action(key, "run_cancel", { actor, actorKind, cancelled: activeCancelled });
+      return activeCancelled ? { cancelled: true, fromPhase: "active" } : { cancelled: false };
+    }
+    const endedBlocked = await this.#endBlockedRun(project, key, actor, actorKind);
+    return endedBlocked
+      ? { cancelled: true, fromPhase: "blocked" }
+      : { cancelled: false, reason: "not_blocked" };
+  }
+
+  async #dismissRun(params: unknown): Promise<LoopRunDismissResult> {
+    const p = LoopRunDismissParamsSchema.safeParse(params);
+    if (!p.success)
+      throw invalid(this.#missingRunActor(params) ? "actor_required" : "invalid_params");
+    const { key, actor, actorKind } = p.data;
+    const project = this.#project(p.data.project);
+    const dismissed = await this.#endBlockedRun(project, key, actor, actorKind);
+    return dismissed ? { dismissed: true } : { dismissed: false, reason: "not_blocked" };
   }
 
   // ---- timeline (CYC-534) ----
@@ -1413,8 +1537,22 @@ export class LoopApiHandler {
       if (id !== null && id !== undefined && id !== "") known.add(id);
     };
     const db = sqlite(project.store);
+    const activeReviewNotice = new Map<string, StoredNotice>();
     if (db !== null) {
-      for (const notice of db.notices()) addKnown(notice.sessionId);
+      const runsByKey = new Map(runs.map((r) => [r.key, r]));
+      const stored = db.notices();
+      const latestReview = new Map<string, number>();
+      for (const notice of stored) {
+        addKnown(notice.sessionId);
+        if (notice.kind === "review") latestReview.set(notice.runKey, notice.id);
+      }
+      for (const notice of stored) {
+        if (notice.kind !== "review") continue;
+        const run = runsByKey.get(notice.runKey);
+        if (run !== undefined && isActiveReviewNotice(notice, latestReview, run)) {
+          activeReviewNotice.set(notice.runKey, notice);
+        }
+      }
     }
 
     const entries: LoopTimelineEntry[] = [];
@@ -1477,6 +1615,7 @@ export class LoopApiHandler {
           dependsOn: [],
         });
       }
+      const reviewNotice = activeReviewNotice.get(run.key);
       entries.push({
         entryKind: "run",
         id: `run:${run.key}`,
@@ -1490,6 +1629,9 @@ export class LoopApiHandler {
         updatedAt: run.updatedAt,
         prUrl: prUrlOf(run),
         blockedReason: run.blockedReason,
+        awaitingReview: reviewNotice !== undefined,
+        reviewReason:
+          reviewNotice !== undefined && reviewNotice.text.trim() !== "" ? reviewNotice.text : null,
         graph: graph === undefined ? null : graphSummaryOf(graph, SUMMARY_ROLES),
         steps,
       });

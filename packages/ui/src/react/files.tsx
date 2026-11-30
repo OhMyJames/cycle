@@ -16,7 +16,14 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { FileContent, FileEntry, FileListing, FileSearch, WorkspaceFile } from "../api.ts";
+import type {
+  FileContent,
+  FileEntry,
+  FileListing,
+  FileReadScope,
+  FileSearch,
+  WorkspaceFile,
+} from "../api.ts";
 import { type FilesState, foldersOf, type LineTarget } from "../files-view.ts";
 import type { Translator } from "../i18n.ts";
 import { viewKey } from "../store/index.ts";
@@ -179,9 +186,10 @@ function SessionFiles({
       <Tree where={where} view={view} turnsEnded={turnsEnded} hidden={view.file !== undefined} />
       {view.file !== undefined ? (
         <Preview
-          key={view.file}
+          key={`${view.scope ?? "cwd"}:${view.file}`}
           where={where}
           path={view.file}
+          scope={view.scope}
           lines={view.lines}
           turnsEnded={turnsEnded}
         />
@@ -654,11 +662,13 @@ const scrollTo = (box: HTMLElement, lines: Box): void => {
 function Preview({
   where,
   path,
+  scope,
   lines,
   turnsEnded,
 }: {
   where: Where;
   path: string;
+  scope: FileReadScope | undefined;
   lines: LineTarget | undefined;
   turnsEnded: number;
 }) {
@@ -681,7 +691,7 @@ function Preview({
     setMore("idle");
     // A new round reads over what is shown, so the page does not jump; a failure shown is replaced by the reading.
     setContent((old) => (round > 0 && old.state === "ok" ? old : { state: "loading" }));
-    store.readFile(where.locationId, where.sessionId, path).then(
+    store.readFile(where.locationId, where.sessionId, path, undefined, scope).then(
       (value) => {
         if (!current) return;
         setContent({ state: "ok", value });
@@ -699,7 +709,7 @@ function Preview({
       current = false;
       if (reading.current === serial) reading.current += 1;
     };
-  }, [store, where.locationId, where.sessionId, path, round]);
+  }, [store, where.locationId, where.sessionId, path, scope, round]);
 
   // Lines asked for (a reply's `app.tsx:12`), once the file is drawn: scrolled to and marked, then let go, so that showing
   // the file again later does not go there again. Asked for again, the file already shown, they are gone to again.
@@ -761,7 +771,7 @@ function Preview({
     const shown = content.value;
     const serial = reading.current;
     setMore("loading");
-    store.readFile(where.locationId, where.sessionId, path, shown.next ?? 0).then(
+    store.readFile(where.locationId, where.sessionId, path, shown.next ?? 0, scope).then(
       (piece) => {
         if (reading.current !== serial) return;
         // The file changed between the pieces: what was shown no longer fits with the rest, so start again.
@@ -795,10 +805,14 @@ function Preview({
         </PanelAction>
         <Crumbs
           path={path}
-          onFolder={(folder) => {
-            store.filesViews.reveal(where.key, folder);
-            store.track("files_folder_revealed", { from: "crumb" });
-          }}
+          onFolder={
+            scope === "artifact"
+              ? undefined
+              : (folder) => {
+                  store.filesViews.reveal(where.key, folder);
+                  store.track("files_folder_revealed", { from: "crumb" });
+                }
+          }
         />
       </PanelBar>
       {content.state === "loading" ? (
@@ -850,7 +864,13 @@ function Preview({
  * Where a file is, in its bar: each folder it is in goes back to the tree with that folder open, and its name, last, is
  * where the person is. Too long for the bar, it is cut from its start: the name stays.
  */
-function Crumbs({ path, onFolder }: { path: string; onFolder: (folder: string) => void }) {
+function Crumbs({
+  path,
+  onFolder,
+}: {
+  path: string;
+  onFolder?: ((folder: string) => void) | undefined;
+}) {
   const { t } = useI18n();
   const parts = path.split("/");
   return (
@@ -860,9 +880,13 @@ function Crumbs({ path, onFolder }: { path: string; onFolder: (folder: string) =
           const upTo = parts.slice(0, at + 1).join("/");
           return at < parts.length - 1 ? (
             <Fragment key={upTo}>
-              <button type="button" data-slot="files-crumb" onClick={() => onFolder(upTo)}>
-                {part}
-              </button>
+              {onFolder !== undefined ? (
+                <button type="button" data-slot="files-crumb" onClick={() => onFolder(upTo)}>
+                  {part}
+                </button>
+              ) : (
+                <span data-slot="files-crumb">{part}</span>
+              )}
               <span aria-hidden="true">/</span>
             </Fragment>
           ) : (

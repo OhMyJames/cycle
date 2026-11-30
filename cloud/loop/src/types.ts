@@ -190,6 +190,8 @@ export type Config = AgentOverrides & {
   maxCriteria: number;
   /** Fix rounds after the first Dev turn. */
   maxFixRounds: number;
+  /** Fix round at which to warn without stopping the run (CYC-598). 0 disables it; values >= maxFixRounds trigger no separate warning. */
+  warnFixRounds: number;
   /** Required CI check names on the pull request before the work item is considered delivered. */
   ciChecks: string[];
   /** Delete the worktree's `node_modules` while waiting for CI or the merge, and install again before Dev (CYC-450). Default off. */
@@ -324,7 +326,8 @@ export const defaultConfig = (
   baseRef: "origin/main",
   baseBranch: "main",
   maxCriteria: 12,
-  maxFixRounds: 3,
+  maxFixRounds: 5,
+  warnFixRounds: 3,
   ciChecks: ["check", "browser", "integration"],
   releaseNodeModules: false,
   maxCiRetries: 2,

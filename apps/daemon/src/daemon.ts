@@ -1145,6 +1145,8 @@ export class Daemon {
               throw new Error("Invalid replacement agent session ID");
             await this.#index.update(session.id, { agentSessionId: replacement });
             session.entry = { ...session.entry, agentSessionId: replacement };
+            // `cycle/artifactDir` in session/list derives from `agentSessionId`, so announce the change.
+            this.#changed();
           }
         } catch (error) {
           throw new RpcError(

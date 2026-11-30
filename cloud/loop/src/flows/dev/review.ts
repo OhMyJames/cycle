@@ -1,5 +1,6 @@
 import type { CriteriaBook } from "../../criteria.ts";
-import { tail } from "../../engine/flow.ts";
+import type { StoreOps } from "../../db/store.ts";
+import { head, judgeFixRound, tail } from "../../engine/flow.ts";
 import { deadlineFor, recordHeartbeat } from "../../engine/heartbeat.ts";
 import { mayMerge } from "../../guard/merge-gate.ts";
 import { collectGraphHints, unexpectedChangedFiles } from "../../hygiene.ts";
@@ -8,6 +9,7 @@ import { renderReviewComment } from "../../pr.ts";
 import { formatReviewFindings, type ReviewVerdict } from "../../prompts/index.ts";
 import type { Issue } from "../../types.ts";
 import { commentOnce, type ReviewInput, reviewTask } from "../review/index.ts";
+import { recordRoundWarn } from "../rounds.ts";
 import { tellTicket } from "../ticket.ts";
 import { handleConflict } from "./conflict.ts";
 import { type Dev, type DevRun, type Save, where } from "./context.ts";
@@ -25,8 +27,8 @@ export async function review(
   const { config, store } = h.d;
   const worktree = h.need(run.worktree ?? undefined);
   const prUrl = h.need(run.dev.prUrl ?? undefined);
-  const head = await h.d.workspace.head(where(h, worktree));
-  const headSha = head.ok ? head.sha : "";
+  const gitHead = await h.d.workspace.head(where(h, worktree));
+  const headSha = gitHead.ok ? gitHead.sha : "";
 
   // The review itself is the review task's: it confirms CI for this exact HEAD with GitHub, runs the read-only
   // sessions and keeps the conclusion for the commit. This flow acts on the conclusion.
@@ -106,7 +108,7 @@ export async function review(
       : headSha === ""
         ? ({
             kind: "unavailable",
-            reason: `读取 HEAD 提交失败：${tail(head.ok ? "" : head.error)}`,
+            reason: `读取 HEAD 提交失败：${tail(gitHead.ok ? "" : gitHead.error)}`,
           } as const)
         : await reviewTask(h, reviewInput);
   await assertNotClosed(h, run);
@@ -189,7 +191,8 @@ export async function review(
 
   // Reject: blocker or major issues -> send back to Dev with review feedback (or escalate if fix round limit hit).
   if (verdict.decision === "reject") {
-    const limitReached = run.round >= config.maxFixRounds;
+    const decision = judgeFixRound(run.round, config);
+    const limitReached = decision.action === "block";
     const commented = await writeAndPostComment(
       renderReviewComment({
         issueKey: run.key,
@@ -210,10 +213,10 @@ export async function review(
         : "";
       return deliverWith(
         "reject_limit",
-        `已开 PR：${prUrl}\n独立评审拒绝（reject），且已达修复轮数上限（${run.round} 轮），未开启自动合并，升级给人处理：\n${tail(formatted, 1500)}${commentErrorLine}`,
+        `已开 PR：${prUrl}\n独立评审拒绝（reject），且已达修复轮数上限（${run.round} 轮），未开启自动合并，升级给人处理：\n${head(formatted, 1500)}${commentErrorLine}`,
         { decision: "reject_limit", autoMerge: false },
         true,
-        `独立评审拒绝，且已达修复轮数上限（${run.round} 轮）：\n${tail(formatted, 800)}`,
+        `独立评审拒绝，且已达修复轮数上限（${run.round} 轮）：\n${head(formatted, 800)}`,
       );
     }
 
@@ -221,14 +224,33 @@ export async function review(
     await h.d.store.saveCi(run.key, { greenSha: null });
     await store.event(run.key, "review_done", { decision: "reject", autoMerge: false });
     const findings = `PR review rejected ${prUrl} (decision: reject). Fix the blocker/major issues below, run \`bun run check\`, and commit; the loop will verify, run QA, push to the same branch, wait for CI, and re-review.\n\n${formatted}`;
+    const warnFor = (session?: { kind: string; id: string }) =>
+      decision.warn
+        ? (tx: StoreOps) => {
+            recordRoundWarn(tx, {
+              run,
+              issue,
+              nextRound: decision.nextRound,
+              maxFixRounds: config.maxFixRounds,
+              findings: formatted,
+              stage: "review",
+              ...(session !== undefined ? { session } : {}),
+            });
+          }
+        : undefined;
+    const graphWarn = warnFor(undefined);
     const scheduled = await scheduleGraphFix(h, run, {
       title: "修复 PR 独立评审问题",
       findings,
       verify: ["bun run check"],
       save,
+      ...(graphWarn !== undefined ? { also: graphWarn } : {}),
     });
     if (!scheduled) {
-      await save({ phase: "dev", round: run.round + 1, findings });
+      await save(
+        { phase: "dev", round: decision.nextRound, findings },
+        warnFor(run.devSessionId !== null ? { kind: "dev", id: run.devSessionId } : undefined),
+      );
     }
     return undefined;
   }

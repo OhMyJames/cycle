@@ -58,6 +58,7 @@ import {
   answerTimeline,
   callLoop,
   cancelLoopRun,
+  dismissBlockedLoopRun,
   loopFeed,
   readLoopProjects,
   readWorkspaceRepo,
@@ -504,6 +505,10 @@ export const startApp = async (options: AppOptions) => {
       cancelLoopRun(loopOptions(), projectKey, identifier, (event, props) =>
         analytics.track(event, props),
       ),
+    loopDismissBlockedRun: (projectKey: unknown, identifier: unknown) =>
+      dismissBlockedLoopRun(loopOptions(), projectKey, identifier, (event, props) =>
+        analytics.track(event, props),
+      ),
     loopOperatorActions: (projectKey: unknown) => answerOperatorActions(loopOptions(), projectKey),
     loopUndoOperatorAction: (projectKey: unknown, actionId: unknown, verb: unknown) =>
       undoOperatorAction(loopOptions(), projectKey, actionId, verb, (event, props) =>
@@ -520,6 +525,7 @@ export const startApp = async (options: AppOptions) => {
       confirmed: unknown,
       reason: unknown,
       surface?: unknown,
+      options?: unknown,
     ) =>
       actOnTicket(
         loopOptions(),
@@ -530,6 +536,7 @@ export const startApp = async (options: AppOptions) => {
         (event, props) => analytics.track(event, props),
         reason,
         surface,
+        options,
       ),
     loopGraphAct: (
       projectKey: unknown,

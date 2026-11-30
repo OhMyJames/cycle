@@ -454,6 +454,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     },
     workers,
     cancelRun: (key) => pipeline.cancelRun(key),
+    runIfInactive: (key, fn) => pipeline.runIfInactive(key, fn),
   };
   const beat = () =>
     recordHeartbeat(store, WORKER_BEAT_KEY, {

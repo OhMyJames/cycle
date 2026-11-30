@@ -345,6 +345,25 @@ test("tuning: written fields are used, the others stay unset so the defaults app
   expect(parseConfigFiles(JSON.stringify(base))[0]?.tuning).toBeUndefined();
 });
 
+test("defaultConfig sets maxFixRounds to 5 and warnFixRounds to 3", () => {
+  const defaults = config();
+  expect(defaults.maxFixRounds).toBe(5);
+  expect(defaults.warnFixRounds).toBe(3);
+});
+
+test("tuning: warnFixRounds is accepted within 0–10 (including 0 and >= maxFixRounds) and mapped to Config", () => {
+  for (const n of [0, 3, 10]) {
+    const [file] = parseConfigFiles(JSON.stringify({ ...base, tuning: { warnFixRounds: n } }));
+    expect(file?.tuning).toEqual({ warnFixRounds: n });
+    expect(tuningToConfig(file?.tuning ?? {})).toEqual({ warnFixRounds: n });
+  }
+  const [same] = parseConfigFiles(
+    JSON.stringify({ ...base, tuning: { maxFixRounds: 3, warnFixRounds: 5 } }),
+  );
+  expect(same?.tuning).toEqual({ maxFixRounds: 3, warnFixRounds: 5 });
+  expect(tuningToConfig(same?.tuning ?? {})).toEqual({ maxFixRounds: 3, warnFixRounds: 5 });
+});
+
 test("tuning: trackerTimeoutSeconds is accepted within 5–120", () => {
   for (const n of [5, 30, 120])
     expect(
@@ -357,6 +376,10 @@ test("tuning: out of range, wrong type or unknown fields are errors that name th
   const bad: [Record<string, unknown>, string][] = [
     [{ maxFixRounds: 0 }, "tuning.maxFixRounds"],
     [{ maxFixRounds: 11 }, "tuning.maxFixRounds"],
+    [{ warnFixRounds: -1 }, "tuning.warnFixRounds"],
+    [{ warnFixRounds: 11 }, "tuning.warnFixRounds"],
+    [{ warnFixRounds: 2.5 }, "tuning.warnFixRounds"],
+    [{ warnFixRounds: "3" }, "tuning.warnFixRounds"],
     [{ turnTimeoutMinutes: 0 }, "tuning.turnTimeoutMinutes"],
     [{ ciPollIntervalSeconds: "30" }, "tuning.ciPollIntervalSeconds"],
     [{ maxQaRetries: 1.5 }, "tuning.maxQaRetries"],

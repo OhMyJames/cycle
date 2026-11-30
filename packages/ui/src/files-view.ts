@@ -2,11 +2,15 @@
 // the window is open, not across a restart: the tree is read again from the daemon anyway. A file named in the
 // conversation is shown by asking here, then showing the tab. Plain TypeScript, no React and no DOM.
 
+import type { FileReadScope } from "./api.ts";
+
 export type FilesState = {
   /** Folders open in the tree, relative to the session's folder. */
   readonly expanded: ReadonlySet<string>;
   /** The file shown in place of the tree; undefined: the tree is shown. */
   readonly file: string | undefined;
+  /** Which root `file` is read from; absent means the session's `cwd`. */
+  readonly scope?: FileReadScope;
   /**
    * Lines of the file to go to once it is shown, then let go (`landed`): a request, not where the file is. Each has its
    * own `serial`, so naming the same lines again goes to them again.
@@ -94,26 +98,47 @@ export class FilesViews {
   }
 
   /**
-   * Shows a file; the folders it is in are opened, so that going back finds it in the tree. With `lines`, the file is
-   * shown at them (`line`, to `end` when it is past it), the file already shown too.
+   * Shows a file; for a workspace file, the folders it is in are opened, so that going back finds it in the tree.
+   * For a session artifact file (`scope: "artifact"`), the workspace tree's open folders are untouched. With `lines`,
+   * the file is shown at them (`line`, to `end` when it is past it), the file already shown too.
    */
-  show(key: string, file: string, lines?: { line: number; end?: number | undefined }): void {
+  show(
+    key: string,
+    file: string,
+    lines?: { line: number; end?: number | undefined },
+    scope?: FileReadScope,
+  ): void {
     const old = this.get(key);
-    const expanded = new Set([...old.expanded, ...foldersOf(file)]);
+    const fileScope = scope === "artifact" ? ("artifact" as const) : undefined;
+    const expanded =
+      fileScope === "artifact" ? old.expanded : new Set([...old.expanded, ...foldersOf(file)]);
     if (lines === undefined) {
-      this.#put(key, { expanded, file });
+      this.#put(key, {
+        expanded,
+        file,
+        ...(fileScope !== undefined ? { scope: fileScope } : {}),
+      });
       return;
     }
     this.#serial += 1;
     const end = Math.max(lines.line, lines.end ?? lines.line);
-    this.#put(key, { expanded, file, lines: { start: lines.line, end, serial: this.#serial } });
+    this.#put(key, {
+      expanded,
+      file,
+      ...(fileScope !== undefined ? { scope: fileScope } : {}),
+      lines: { start: lines.line, end, serial: this.#serial },
+    });
   }
 
   /** The lines asked for were gone to (or cannot be, in what the file is shown as): not again when it is shown again. */
   landed(key: string, serial: number): void {
     const old = this.get(key);
     if (old.lines?.serial !== serial) return;
-    this.#put(key, { expanded: old.expanded, file: old.file });
+    this.#put(key, {
+      expanded: old.expanded,
+      file: old.file,
+      ...(old.scope !== undefined ? { scope: old.scope } : {}),
+    });
   }
 
   /** Shows a folder in the tree: it and the folders it is in are opened. */

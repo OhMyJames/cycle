@@ -25,6 +25,8 @@ export const TuningSchema = z
     intervalSeconds: whole(1, 3600),
     maxCriteria: whole(1, 20),
     maxFixRounds: whole(1, 10),
+    /** Fix round to warn at without stopping; 0 disables, >= maxFixRounds triggers no separate warning (CYC-598). */
+    warnFixRounds: whole(0, 10),
     maxCiRetries: whole(0, 10),
     maxReviewRetries: whole(0, 10),
     maxInterruptRetries: whole(0, 10),
@@ -51,6 +53,7 @@ export const tuningToConfig = (t: Tuning): Partial<Config> => {
   for (const name of [
     "maxCriteria",
     "maxFixRounds",
+    "warnFixRounds",
     "maxCiRetries",
     "maxReviewRetries",
     "maxInterruptRetries",
