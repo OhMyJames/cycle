@@ -3544,6 +3544,7 @@ div[data-slot="loop-notice-open"]:hover {
   color: var(--cycle-ink);
   font-size: var(--cycle-text-meta);
   line-height: var(--cycle-leading-meta);
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
 }

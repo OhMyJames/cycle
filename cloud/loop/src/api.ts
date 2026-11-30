@@ -207,6 +207,15 @@ const setupOf = (reply: unknown): Setup => {
 const prefixOf = (projectKey: string): string => projectKey.split(".").pop() ?? projectKey;
 
 const finished = (run: RunRecord): boolean => run.phase === "done";
+type StoredNotice = ReturnType<SqliteStore["notices"]>[number];
+const isActiveReviewNotice = (
+  n: StoredNotice,
+  latestReview: ReadonlyMap<string, number>,
+  run: RunRecord | undefined,
+): boolean =>
+  latestReview.get(n.runKey) === n.id &&
+  (run === undefined ||
+    (finished(run) && run.cleanedAt === null && !(run.updatedAt > n.createdAt)));
 const runState = (run: RunRecord): LoopRunSummary["state"] =>
   run.phase === "done" ? "done" : run.phase === "blocked" ? "blocked" : "active";
 
@@ -1026,13 +1035,7 @@ export class LoopApiHandler {
     for (const n of stored) {
       const run = runs.get(n.runKey);
       if (n.kind === "review") {
-        if (latestReview.get(n.runKey) !== n.id) continue;
-        if (
-          run !== undefined &&
-          (!finished(run) || run.cleanedAt !== null || run.updatedAt > n.createdAt)
-        ) {
-          continue;
-        }
+        if (!isActiveReviewNotice(n, latestReview, run)) continue;
       } else if (run !== undefined && (finished(run) || run.updatedAt > n.createdAt)) {
         continue;
       }
@@ -1502,8 +1505,22 @@ export class LoopApiHandler {
       if (id !== null && id !== undefined && id !== "") known.add(id);
     };
     const db = sqlite(project.store);
+    const activeReviewNotice = new Map<string, StoredNotice>();
     if (db !== null) {
-      for (const notice of db.notices()) addKnown(notice.sessionId);
+      const runsByKey = new Map(runs.map((r) => [r.key, r]));
+      const stored = db.notices();
+      const latestReview = new Map<string, number>();
+      for (const notice of stored) {
+        addKnown(notice.sessionId);
+        if (notice.kind === "review") latestReview.set(notice.runKey, notice.id);
+      }
+      for (const notice of stored) {
+        if (notice.kind !== "review") continue;
+        const run = runsByKey.get(notice.runKey);
+        if (run !== undefined && isActiveReviewNotice(notice, latestReview, run)) {
+          activeReviewNotice.set(notice.runKey, notice);
+        }
+      }
     }
 
     const entries: LoopTimelineEntry[] = [];
@@ -1566,6 +1583,7 @@ export class LoopApiHandler {
           dependsOn: [],
         });
       }
+      const reviewNotice = activeReviewNotice.get(run.key);
       entries.push({
         entryKind: "run",
         id: `run:${run.key}`,
@@ -1579,6 +1597,9 @@ export class LoopApiHandler {
         updatedAt: run.updatedAt,
         prUrl: prUrlOf(run),
         blockedReason: run.blockedReason,
+        awaitingReview: reviewNotice !== undefined,
+        reviewReason:
+          reviewNotice !== undefined && reviewNotice.text.trim() !== "" ? reviewNotice.text : null,
         graph: graph === undefined ? null : graphSummaryOf(graph, SUMMARY_ROLES),
         steps,
       });

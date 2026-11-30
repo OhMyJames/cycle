@@ -761,6 +761,8 @@ export const enUS = {
   "loop.timeline.planItem.stopped": "Stopped",
   "loop.timeline.planItem.asked": "Asked",
   "loop.timeline.planItem.abandoned": "Abandoned",
+  "loop.timeline.awaitingReview": "Awaiting review",
+  "loop.timeline.awaitingReviewHint": "Moved to In Review for human review.",
   "loop.col.doing": "Doing",
   "loop.col.todo": "Todo",
   "loop.col.backlog": "Backlog",

@@ -1911,6 +1911,10 @@ export type LoopTimelineRunEntry = {
   updatedAt: string;
   prUrl: string | null;
   blockedReason: string | null;
+  /** True when the run finished by escalating to In Review with an active `review` Notice; absent on older servers/apps. */
+  awaitingReview?: boolean | undefined;
+  /** Why the escalated run awaits human review (from the active `review` Notice); null or absent when none. */
+  reviewReason?: string | null | undefined;
   graph: LoopGraphSummary | null;
   steps: LoopTimelineStep[];
 };

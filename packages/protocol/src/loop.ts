@@ -642,6 +642,10 @@ export const LoopTimelineRunEntrySchema = z.object({
   updatedAt: z.string().min(1),
   prUrl: z.string().nullable(),
   blockedReason: z.string().nullable(),
+  /** True when the run finished by escalating to In Review with an active `review` Notice; absent on older servers. */
+  awaitingReview: z.boolean().optional(),
+  /** Why the escalated run awaits human review (from the active `review` Notice); null or absent when none. */
+  reviewReason: z.string().nullable().optional(),
   graph: LoopGraphSummarySchema.nullable(),
   steps: z.array(LoopTimelineStepSchema),
 });
