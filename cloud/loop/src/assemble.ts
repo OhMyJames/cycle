@@ -30,7 +30,7 @@ import {
 } from "./ports/git.ts";
 import { githubForge } from "./ports/github.ts";
 import { gitlabForge } from "./ports/gitlab.ts";
-import { DaemonSessions } from "./ports/sessions.ts";
+import { DaemonSessions, type SharedDaemonClient } from "./ports/sessions.ts";
 import { docsBaseOf } from "./pr.ts";
 import { type LoopFields, resolveLoopFields, resolveProject } from "./project.ts";
 import { repoDisplayName } from "./projects.ts";
@@ -51,6 +51,8 @@ export type SetUpOptions = {
   sharedDb?: Database;
   /** Shared Loop base directory (`/data/loop`), used for `repos/`, `plans/`, and `tmp/` when `stateDir` is omitted or `sharedDb` is set. */
   loopDir?: string;
+  /** Shared reverse-connected executor client in `cloud/gateway` mode (CYC-595). When set, skips local daemon.sock and blocking startup probe. */
+  sharedClient?: SharedDaemonClient;
 };
 
 export type ProjectUnit = {
@@ -252,7 +254,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     }
   };
   const sessions = new DaemonSessions(
-    process.env.CYCLE_SOCKET ?? join(dataDir, "daemon.sock"),
+    o.sharedClient ?? process.env.CYCLE_SOCKET ?? join(dataDir, "daemon.sock"),
     (sessionId, title) => {
       plog(`waiting for a person in session ${sessionId}: ${title}`);
       void waiting(sessionId, title);
@@ -332,32 +334,34 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
         }
       }
       await sessions.start();
-      if (
-        file.workspaceMode === "daemon" &&
-        sessions.worktreeClient.capabilities.worktreeExec !== true
-      ) {
-        throw new Error(
-          'refusing to start: daemon does not support worktreeExec (required for workspaceMode "daemon")',
-        );
-      }
-      if (file.workspaceMode === "daemon") {
-        // Verify the configured repoRoot exists as a clean git repository on the daemon host and holds the base ref
-        // required for incremental bundle sync.
-        const baseOriginRef = `refs/remotes/origin/${config.baseBranch}`;
-        try {
-          const probe = await sessions.worktreeClient.worktreeGit({
-            op: "has_commit",
-            repoRoot: config.repoRoot,
-            ref: baseOriginRef,
-          });
-          if (probe.refSha === null) {
-            throw new Error(`missing base ref ${baseOriginRef}`);
-          }
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
+      if (o.sharedClient === undefined) {
+        if (
+          file.workspaceMode === "daemon" &&
+          sessions.worktreeClient.capabilities.worktreeExec !== true
+        ) {
           throw new Error(
-            `refusing to start: daemon repository probe failed for ${config.repoRoot}: ${msg}`,
+            'refusing to start: daemon does not support worktreeExec (required for workspaceMode "daemon")',
           );
+        }
+        if (file.workspaceMode === "daemon") {
+          // Verify the configured repoRoot exists as a clean git repository on the daemon host and holds the base ref
+          // required for incremental bundle sync.
+          const baseOriginRef = `refs/remotes/origin/${config.baseBranch}`;
+          try {
+            const probe = await sessions.worktreeClient.worktreeGit({
+              op: "has_commit",
+              repoRoot: config.repoRoot,
+              ref: baseOriginRef,
+            });
+            if (probe.refSha === null) {
+              throw new Error(`missing base ref ${baseOriginRef}`);
+            }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            throw new Error(
+              `refusing to start: daemon repository probe failed for ${config.repoRoot}: ${msg}`,
+            );
+          }
         }
       }
     }

@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import { CycleErrorCode, WORKTREE_BUNDLE_MAX_BYTES } from "@cycle/protocol";
+import { isVirtualRepoRoot } from "../config-file.ts";
 import { Blocked, NetworkWait } from "../engine/flow.ts";
 import { GIT_SAFE, gitCleanEnv, gitDeliverAuthArgs, gitDeliverEnv } from "../env.ts";
 import { withRepoLock } from "../git-lock.ts";
@@ -234,7 +235,11 @@ export const daemonWorkspace = (deps: {
         return { code: 0, output: "", timedOut: false };
       }
 
-      if (has.refSha === null || !(await hasCommitInDelivery(has.refSha, timeoutMs))) {
+      const allowInitialSeed = has.refSha === null && isVirtualRepoRoot(repoRoot);
+      if (
+        !allowInitialSeed &&
+        (has.refSha === null || !(await hasCommitInDelivery(has.refSha, timeoutMs)))
+      ) {
         return {
           code: 1,
           output: `无法增量同步 ${refName}：daemon 仓库当前基准引用 ${prerequisiteRef}（${has.refSha ?? "缺失"}）不在控制面 delivery.git 中，已拒绝全量打包；请重新同步 daemon 仓库基准`,
@@ -243,15 +248,18 @@ export const daemonWorkspace = (deps: {
       }
 
       return await withTempBundle("down", async (tmpFile) => {
-        const bundled = await gitControl(timeoutMs, [
-          "--git-dir",
-          delivery.repo.dir,
-          "bundle",
-          "create",
-          tmpFile,
-          `^${has.refSha}`,
-          refName,
-        ]);
+        const bundleArgs = allowInitialSeed
+          ? ["--git-dir", delivery.repo.dir, "bundle", "create", tmpFile, refName]
+          : [
+              "--git-dir",
+              delivery.repo.dir,
+              "bundle",
+              "create",
+              tmpFile,
+              `^${has.refSha}`,
+              refName,
+            ];
+        const bundled = await gitControl(timeoutMs, bundleArgs);
         if (bundled.code !== 0 || bundled.timedOut) {
           return bundled.timedOut
             ? bundled
