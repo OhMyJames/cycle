@@ -251,10 +251,17 @@ export class ModelProviders {
         const model = config && parts ? piModel(config, parts.modelId) : null;
         return config && model ? { model, apiKey: config.apiKey } : null;
       },
-      onUnauthorized: async (ref) => {
+      onUnauthorized: async (ref, failedApiKey) => {
         const parts = splitModelRef(ref);
         if (parts?.providerId !== TEAM_MODEL_PREFIX || this.team === undefined) return false;
-        return this.team.recoverAuth("inference");
+        return this.team.recoverAuth(
+          "inference",
+          failedApiKey !== null ? { token: failedApiKey } : undefined,
+        );
+      },
+      onAccountDisabled: (ref) => {
+        const parts = splitModelRef(ref);
+        if (parts?.providerId === TEAM_MODEL_PREFIX) this.team?.reportAccountDisabled("inference");
       },
     });
     return { url: this.#gateway.url, token, models };

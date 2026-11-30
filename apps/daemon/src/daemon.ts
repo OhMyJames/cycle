@@ -288,6 +288,7 @@ export class Daemon {
     connectors: ConnectorService,
     modelProviders: ModelProviders,
     gateway: GatewayCredentialStore,
+    clients: Clients,
   ) {
     this.#version = options.version ?? "dev";
     this.#updateState = options.updateState;
@@ -305,7 +306,7 @@ export class Daemon {
     this.#now = options.now ?? Date.now;
     this.#lastClientAt = this.#now();
     this.#log = options.log ?? silentLogger;
-    this.#clients = new Clients(this.#log);
+    this.#clients = clients;
     this.#agents = new Map(options.agents.map((a) => [a.id, a]));
     this.#store =
       options.store ??
@@ -382,9 +383,11 @@ export class Daemon {
   ): Promise<Daemon> {
     // The daemon owns the one AgentSettings: the harnesses are made with it, so a runtime change it saves is what they read.
     const agentSettings = await AgentSettings.load(agentSettingsPath(options.dataDir), options.log);
+    const clients = new Clients(options.log ?? silentLogger);
     const gateway = new GatewayCredentialStore(options.dataDir);
     const team = await TeamProvider.load(gateway, {
       ...(options.log !== undefined ? { log: options.log } : {}),
+      hasClients: () => clients.size > 0,
     });
     const providers = await ModelProviders.load(providersPath(options.dataDir), team);
     const agents =
@@ -407,6 +410,7 @@ export class Daemon {
       options.connectors ?? (await ConnectorService.load(options.dataDir)),
       providers,
       gateway,
+      clients,
     );
     // Quietly, and not waited for: nothing starts later because of it (a failure is tried again as an agent starts).
     void daemon.#plugins.ensureBuiltins();

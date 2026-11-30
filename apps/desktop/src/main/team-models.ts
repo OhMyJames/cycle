@@ -91,14 +91,40 @@ const disconnected = (): TeamStatus => ({
 const unsupported = (error: unknown): boolean =>
   (error as { code?: unknown } | null)?.code === -32601;
 
-const reasonFromGateway = (result: Exclude<GatewayResult, "ok" | "already_synced">): TeamReason => {
+/** Classifies RPC transport failures (timeout / disconnect) as `unreachable` rather than `other`. */
+const rpcErrorReason = (error: unknown): TeamReason => {
+  if (typeof error === "object" && error !== null) {
+    const { name, code } = error as { name?: unknown; code?: unknown };
+    if (name === "Timeout" || name === "TimeoutError" || name === "AbortError")
+      return "unreachable";
+    if (
+      code === "ETIMEDOUT" ||
+      code === "ECONNREFUSED" ||
+      code === "ECONNRESET" ||
+      code === "EPIPE" ||
+      code === "ENOTCONN"
+    ) {
+      return "unreachable";
+    }
+    if (typeof code === "number") return "other";
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /timed?\s*out|timeout|not connected|disconnect|connection.*(closed|lost|reset|drop|ended)|channel.*closed|stream.*closed|eof|broken pipe/i.test(
+    message,
+  )
+    ? "unreachable"
+    : "other";
+};
+
+const reasonFromGateway = (
+  result: Exclude<GatewayResult, "ok" | "already_synced" | "signed_out" | "unsupported">,
+): TeamReason => {
   switch (result) {
     case "offline":
       return "unreachable";
     case "unauthorized":
       return "unauthorized";
     case "failed":
-    case "unsupported":
       return "gateway_error";
   }
 };
@@ -129,14 +155,28 @@ export class TeamModelsManager {
       if (!unsupported(error)) this.#deps.log(`team models: status failed at ${locationId}`);
       return disconnected();
     }
-    if (this.#throttled.has(locationId)) {
-      return { ...status, state: "error", reason: "renewal_throttled" };
+    return this.#applyOverrides(locationId, status);
+  }
+
+  /**
+   * Called after a location connects and its `gateway.json` was already synced for this account: if the daemon hit
+   * `unauthorized` or `account_disabled` while no desktop was attached, trigger the guarded auth handler now.
+   */
+  async onConnected(locationId: string): Promise<void> {
+    const client = this.#deps.clientOf(locationId);
+    if (client === undefined) return;
+    let status: TeamStatus;
+    try {
+      status = await client.teamStatus();
+    } catch {
+      return;
     }
-    const failed = this.#failed.get(locationId);
-    if (failed !== undefined && status.state !== "connected" && status.state !== "connecting") {
-      return { ...status, state: "error", reason: failed };
+    if (
+      status.state === "error" &&
+      (status.reason === "unauthorized" || status.reason === "account_disabled")
+    ) {
+      await this.onAuthNeeded(locationId, { reason: status.reason, source: "refresh" });
     }
-    return status;
   }
 
   /** Re-reads the catalog from `cloud/gateway` (bypassing its 60s cache) with the daemon's saved credential. */
@@ -151,7 +191,7 @@ export class TeamModelsManager {
     } catch (error) {
       if (unsupported(error)) return disconnected();
       this.#deps.log(`team models: refresh failed at ${locationId}`);
-      return this.#failure(locationId, "other", "refresh");
+      return this.#failure(locationId, rpcErrorReason(error), "refresh");
     }
   }
 
@@ -163,7 +203,7 @@ export class TeamModelsManager {
     const synced = await this.#deps.provisioner
       .syncLocation(locationId, "manual", { force: true })
       .catch(() => "failed" as const);
-    if (synced === "unsupported") return disconnected();
+    if (synced === "unsupported" || synced === "signed_out") return disconnected();
     if (synced !== "ok" && synced !== "already_synced") {
       const reason = reasonFromGateway(synced);
       this.#deps.log(`team models: reconnect ${reason} at ${locationId}`);
@@ -177,7 +217,7 @@ export class TeamModelsManager {
     } catch (error) {
       if (unsupported(error)) return disconnected();
       this.#deps.log(`team models: reconnect refresh failed at ${locationId}`);
-      return this.#failure(locationId, "other", "reconnect");
+      return this.#failure(locationId, rpcErrorReason(error), "reconnect");
     }
   }
 
@@ -237,8 +277,9 @@ export class TeamModelsManager {
   resetGuard(locationId?: string): void {
     if (locationId !== undefined) {
       this.#guard.reset(locationId);
-      const hadState = this.#throttled.delete(locationId) || this.#failed.delete(locationId);
-      if (hadState) this.#deps.changed?.(locationId);
+      const wasThrottled = this.#throttled.delete(locationId);
+      const wasFailed = this.#failed.delete(locationId);
+      if (wasThrottled || wasFailed) this.#deps.changed?.(locationId);
       return;
     }
     const affected = new Set([...this.#throttled, ...this.#failed.keys()]);
@@ -258,6 +299,10 @@ export class TeamModelsManager {
     }
     if (this.#throttled.has(locationId)) {
       return { ...status, state: "error", reason: "renewal_throttled" };
+    }
+    const failed = this.#failed.get(locationId);
+    if (failed !== undefined && status.state !== "connecting") {
+      return { ...status, state: "error", reason: failed };
     }
     return status;
   }

@@ -141,8 +141,9 @@ test("onAuthNeeded coalesces concurrent unauthorized heals, throttles repeats, a
     ["team_models_healed", { result: "ok", trigger: "inference", location: "remote" }],
   ]);
 
-  // A second failure within 10 minutes trips RenewalGuard even while daemon still reports connected.
+  // A second failure within 10 minutes trips RenewalGuard when daemon reports error.
   now += 60_000;
+  daemonStatus = { ...emptyStatus, state: "error", reason: "unauthorized" };
   await manager.onAuthNeeded("remote-1", { reason: "unauthorized", source: "inference" });
   expect(syncCalls).toBe(1);
   expect(changed).toEqual(["remote-1"]);
@@ -155,12 +156,76 @@ test("onAuthNeeded coalesces concurrent unauthorized heals, throttles repeats, a
     reason: "renewal_throttled",
   });
 
-  // Even after daemon marks unauthorized, UI still sees renewal_throttled until reconnect or resetGuard.
-  daemonStatus = { ...emptyStatus, state: "error", reason: "unauthorized" };
+  // Once daemon reports connected again, status() clears the stale throttled override.
+  daemonStatus = {
+    ...emptyStatus,
+    state: "connected",
+    sub: "u1",
+    label: "cycle@dev#1",
+    models: [],
+  };
+  expect(await manager.status("remote-1")).toMatchObject({
+    state: "connected",
+    reason: null,
+  });
+  // After clearing, even a subsequent non-connected status does not resurrect renewal_throttled.
+  daemonStatus = { ...emptyStatus, state: "error", reason: "unreachable" };
   expect(await manager.status("remote-1")).toMatchObject({
     state: "error",
-    reason: "renewal_throttled",
+    reason: "unreachable",
   });
+});
+
+test("resetGuard clears both #throttled and #failed unconditionally, and refresh/reconnect map RPC disconnects/timeouts and signed_out", async () => {
+  let now = 10_000;
+  const daemonStatus: TeamStatus = { ...emptyStatus, state: "error", reason: "gateway_error" };
+  let syncResult: GatewayResult = "offline";
+  let refreshError: Error | undefined;
+  const client: TeamClient = {
+    teamStatus: async () => daemonStatus,
+    refreshTeamModels: async () => {
+      if (refreshError) throw refreshError;
+      return daemonStatus;
+    },
+  };
+  const manager = new TeamModelsManager({
+    provisioner: { syncLocation: async () => syncResult },
+    renewAccount: async () => {},
+    clientOf: () => client,
+    kindOf: () => "remote",
+    track: () => {},
+    log: () => {},
+    now: () => now,
+  });
+
+  // 1. Set both #failed and #throttled, then call resetGuard(id): neither may survive.
+  syncResult = "offline";
+  await manager.reconnect("r1"); // sets #failed = "unreachable"
+  syncResult = "ok";
+  await manager.onAuthNeeded("r1", { reason: "unauthorized", source: "refresh" }); // acquires guard
+  syncResult = "offline";
+  await manager.reconnect("r1"); // resets guard and sets #failed = "unreachable"
+  await manager.onAuthNeeded("r1", { reason: "unauthorized", source: "refresh" }); // acquires guard (clears #failed)
+  // Now re-introduce #failed while guard is still hot, then trip #throttled.
+  refreshError = new Error("Request timed out");
+  expect(await manager.refresh("r1")).toMatchObject({ state: "error", reason: "unreachable" });
+  now += 1_000;
+  await manager.onAuthNeeded("r1", { reason: "unauthorized", source: "refresh" }); // trips #throttled while #failed is set
+  expect(await manager.status("r1")).toMatchObject({ state: "error", reason: "renewal_throttled" });
+
+  manager.resetGuard("r1");
+  // Must reflect daemon's actual reason ("gateway_error"), NOT a surviving #failed ("unreachable").
+  expect(await manager.status("r1")).toMatchObject({ state: "error", reason: "gateway_error" });
+
+  // 2. RPC disconnect on reconnect refresh maps to "unreachable" (not "other").
+  syncResult = "ok";
+  refreshError = new Error("Not connected to the daemon");
+  expect(await manager.reconnect("r1")).toMatchObject({ state: "error", reason: "unreachable" });
+
+  // 3. Reconnect while signed out returns disconnected (sign-in hint), not unauthorized.
+  syncResult = "signed_out";
+  refreshError = undefined;
+  expect(await manager.reconnect("r1")).toMatchObject({ state: "disconnected", reason: null });
 });
 
 test("failed auto_heal records failed analytics and holds guard; manual reconnect maps provisioner errors", async () => {
@@ -411,6 +476,7 @@ const startE2E = async () => {
 
   return {
     store,
+    key,
     baseUrl,
     ada,
     user,
@@ -584,4 +650,93 @@ test("E2E: disabled account triggers account_disabled fast fuse without minting;
     sub: grace.id,
     reason: null,
   });
+});
+
+test("E2E: daemon starting with a revoked token heals automatically when desktop connects", async () => {
+  const t = await startE2E();
+  await waitUntil(async () => (await t.team.status("local")).state === "connected");
+  const revokedToken = (JSON.parse(readFileSync(t.gatewayFile, "utf8")) as { token: string }).token;
+  const firstRow = t.activeTokens()[0];
+  expect(firstRow).toBeDefined();
+
+  // Disconnect desktop, revoke the token while desktop is away, and restart a fresh daemon on the same dataDir.
+  await t.manager.disconnect("local");
+  t.store.revokeGatewayToken(firstRow?.id as number);
+
+  const restartedDataDir = join(dir, "local-daemon");
+  const freshDaemon = await Daemon.start({
+    dataDir: restartedDataDir,
+    agents: [fakeAgent().definition],
+  });
+  const freshSocket = join(dir, "local-restarted.sock");
+  const freshUnixServer = await listenUnix({
+    path: freshSocket,
+    onConnection: ({ stream }) => void freshDaemon.accept(stream),
+  });
+  cleanup.push(async () => {
+    freshUnixServer.close();
+    await freshDaemon.close();
+  });
+
+  // Give the headless daemon a moment to hit 401 and fail fast without any connected client.
+  await Bun.sleep(150);
+
+  let provisioner2!: GatewayProvisioner;
+  let team2!: TeamModelsManager;
+  const tracked2: [string, Record<string, unknown>][] = [];
+  const manager2 = new ConnectionManager({
+    settings: { load: async () => [LOCAL_LOCATION], save: async () => {} },
+    channelFor: () => async () => connectUnix(freshSocket),
+    emit: () => {},
+    connected: (location) => {
+      void (async () => {
+        const result = await provisioner2.connected(location);
+        if (result === "already_synced") await team2.onConnected(location.id);
+      })();
+    },
+    gatewayAuthNeeded: (locationId, event) => void team2.onAuthNeeded(locationId, event),
+    track: (name, props) => tracked2.push([name, props as Record<string, unknown>]),
+  });
+  provisioner2 = new GatewayProvisioner({
+    baseUrl: () => t.baseUrl,
+    accessToken: async () => {
+      const iat = Math.floor(Date.now() / 1000);
+      return signJwt(t.key, {
+        iss: t.baseUrl,
+        sub: t.ada.id,
+        aud: ACCESS_TOKEN_AUDIENCE,
+        typ: "access",
+        iat,
+        exp: iat + 3600,
+      });
+    },
+    accountIdentity: () => t.state.identity,
+    isOnline: () => true,
+    locations: () => manager2.connectedLocations(),
+    track: (name, props) => tracked2.push([name, props as Record<string, unknown>]),
+    timeoutMs: 3_000,
+  });
+  team2 = new TeamModelsManager({
+    provisioner: provisioner2,
+    renewAccount: async () => {},
+    ...manager2.teamHost(),
+    track: (name, props) => tracked2.push([name, props as Record<string, unknown>]),
+    log: () => {},
+  });
+  cleanup.push(async () => {
+    await manager2.close();
+  });
+
+  await manager2.init();
+  await manager2.connect("local");
+
+  await waitUntil(async () => (await team2.status("local")).state === "connected");
+  const healedToken = (JSON.parse(readFileSync(t.gatewayFile, "utf8")) as { token: string }).token;
+  expect(healedToken).not.toBe(revokedToken);
+  expect(
+    tracked2.some(
+      ([name, props]) =>
+        name === "team_models_healed" && props.result === "ok" && props.trigger === "refresh",
+    ),
+  ).toBe(true);
 });

@@ -11,8 +11,10 @@ import {
   type Provider,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { CompanyModel } from "./team/portal-models.ts";
-import { TEAM_MODEL_PREFIX, vendorName } from "./team/portal-models.ts";
+import type { CompanyModel, Effort } from "./team/portal-models.ts";
+import { EFFORTS, isEffort, TEAM_MODEL_PREFIX, vendorName } from "./team/portal-models.ts";
+
+export { type Effort, isEffort };
 
 /** A provider as the daemon stores it: what the owner sees, and the key. */
 export interface ProviderConfig extends Omit<ModelProvider, "hasKey"> {
@@ -24,14 +26,6 @@ export const CUSTOM_PI_PROVIDER = "cycle-custom";
 
 /** Services that sign in some other way than a key the owner can paste, or need more than one. */
 const NOT_BY_KEY = new Set(["amazon-bedrock", "github-copilot", "google-vertex", "radius"]);
-
-/** The efforts codex can ask for that pi-ai has a thinking level of the same name for. */
-const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
-export type Effort = (typeof EFFORTS)[number];
-
-export function isEffort(value: unknown): value is Effort {
-  return EFFORTS.includes(value as Effort);
-}
 
 let builtin: Map<string, Provider> | null = null;
 
@@ -158,11 +152,13 @@ export function modelInfos(config: ProviderConfig): ProviderModelInfo[] {
 export function teamModelInfo(model: CompanyModel): ProviderModelInfo {
   const vendor = model.vendor ?? "team";
   const name = model.vendorName ?? vendorName(vendor);
-  const levels = !model.reasoning
-    ? []
-    : model.efforts !== undefined
-      ? model.efforts
-      : getSupportedThinkingLevels(model);
+  const compat = model.compat as { supportsReasoningEffort?: boolean } | undefined;
+  const levels =
+    !model.reasoning || compat?.supportsReasoningEffort === false
+      ? []
+      : model.efforts !== undefined
+        ? model.efforts
+        : getSupportedThinkingLevels(model);
   const efforts = EFFORTS.filter((effort) => levels.includes(effort));
   return {
     id: modelRef(TEAM_MODEL_PREFIX, model.id),

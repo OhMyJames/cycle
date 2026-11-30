@@ -159,8 +159,14 @@ const setup = async () => {
 const syncedEvents = (tracked: [string, unknown][]) =>
   tracked.filter(([name]) => name === "gateway_credential_synced").map(([, props]) => props);
 
-test("labels are stable and unique per environment", () => {
+test("labels are stable and unique per environment and per local install", () => {
   expect(labelOf({ id: "local", kind: "local", name: "x" })).toBe("cycle@local");
+  const localA = labelOf({ id: "local", kind: "local", name: "x" }, "install-mac-a");
+  const localB = labelOf({ id: "local", kind: "local", name: "x" }, "install-mac-b");
+  expect(localA).toMatch(/^cycle@local#[0-9a-f]{8}$/);
+  expect(localB).toMatch(/^cycle@local#[0-9a-f]{8}$/);
+  expect(localA).toBe(labelOf({ id: "local", kind: "local", name: "x" }, "install-mac-a"));
+  expect(localA).not.toBe(localB);
   expect(labelOf({ id: "ssh-box-7f3a9c", kind: "remote", name: "Dev Box!" })).toBe(
     "cycle@dev-box#7f3a9c",
   );
@@ -170,6 +176,63 @@ test("labels are stable and unique per environment", () => {
   expect(labelOf({ id: "id-1-aaaaaa", kind: "remote", name: "same" })).not.toBe(
     labelOf({ id: "id-2-bbbbbb", kind: "remote", name: "same" }),
   );
+});
+
+test("two local installs for the same user do not revoke each other's tokens", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const macA = await daemon("mac-a");
+  const macB = await daemon("mac-b");
+  const locA: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: macA.client,
+  };
+  const locB: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: macB.client,
+  };
+  const makeProvisioner = (localId: string, loc: ConnectedLocation) =>
+    new GatewayProvisioner({
+      baseUrl: () => gw.baseUrl,
+      accessToken: async () => gw.access(ada.id),
+      accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+      isOnline: () => true,
+      locations: () => [loc],
+      localId,
+      timeoutMs: 3_000,
+    });
+  const provA = makeProvisioner("install-mac-a", locA);
+  const provB = makeProvisioner("install-mac-b", locB);
+
+  await provA.connected(locA);
+  await provB.connected(locB);
+  // Forced mint on Mac B must not revoke Mac A's token.
+  await provB.syncLocation("local", "auto_heal", { force: true });
+
+  const tokenA = (JSON.parse(readFileSync(macA.file, "utf8")) as { token: string }).token;
+  const tokenB = (JSON.parse(readFileSync(macB.file, "utf8")) as { token: string }).token;
+  expect(tokenA).not.toBe(tokenB);
+  const me = (token: string) =>
+    fetch(`${gw.baseUrl}/v1/me`, { headers: { authorization: `Bearer ${token}` } });
+  expect((await me(tokenA)).status).toBe(200);
+  expect((await me(tokenB)).status).toBe(200);
+  expect(
+    gw.store
+      .listGatewayTokens({ userId: ada.id, includeRevoked: false })
+      .map((t) => t.label)
+      .sort(),
+  ).toEqual([labelOf(locA, "install-mac-a"), labelOf(locB, "install-mac-b")].sort());
+});
+
+test("syncLocation returns signed_out when nobody is signed in", async () => {
+  const t = await setup();
+  t.state.identity = undefined;
+  expect(await t.provisioner.syncLocation("local", "manual", { force: true })).toBe("signed_out");
+  expect(t.state.unauthorized).toBe(0);
 });
 
 test("a connected location is given its own token; connecting again mints nothing", async () => {

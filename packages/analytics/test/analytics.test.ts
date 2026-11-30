@@ -493,6 +493,16 @@ describe("CYC-586 team models and gateway self-heal events", () => {
     }
     expect(
       EVENTS.team_models_synced.safeParse({
+        result: "ok",
+        reason: "none",
+        trigger: "auto",
+        location: "local",
+        model_count: 1,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      EVENTS.team_models_synced.safeParse({
         result: "error",
         reason: "HTTP 502 bad gateway",
         trigger: "refresh",

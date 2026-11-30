@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
-import { writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isUiEvent } from "@cycle/analytics/events";
@@ -212,6 +214,30 @@ const runOnHost = (location: LocationConfig, command: string): Promise<void> => 
  * For a test on the person's own Mac: the app stays out of the Dock and can never come to the front. Call it before
  * anything is awaited: macOS brings a regular app to the front as soon as it has started.
  */
+/** Stable per-install id for the local daemon's gateway token label so two Macs never share `cycle@local`. */
+const readOrCreateLocalId = async (userData: string): Promise<string> => {
+  const path = join(userData, "install-id");
+  try {
+    const existing = (await readFile(path, "utf8")).trim();
+    if (/^[a-zA-Z0-9]{8,}$/.test(existing)) return existing;
+  } catch {
+    // Missing or unreadable; create one below.
+  }
+  const generated = randomBytes(8).toString("hex");
+  try {
+    await writeFile(path, `${generated}\n`, { flag: "wx", mode: 0o600 });
+    return generated;
+  } catch {
+    try {
+      const raced = (await readFile(path, "utf8")).trim();
+      if (/^[a-zA-Z0-9]{8,}$/.test(raced)) return raced;
+    } catch {
+      // Fall back to a deterministic host+path digest if userData is not writable.
+    }
+    return createHash("sha256").update(`${hostname()}:${userData}`).digest("hex");
+  }
+};
+
 export const stayInBackground = () => {
   if (process.platform === "darwin") app.setActivationPolicy("prohibited");
 };
@@ -300,7 +326,12 @@ export const startApp = async (options: AppOptions) => {
     emit,
     track: (name, props) => analytics.track(name, props),
     promptSuggestions: () => preferences.state().promptSuggestions,
-    connected: (location) => void provisioner?.connected(location),
+    connected: (location) => {
+      void (async () => {
+        const result = await provisioner?.connected(location);
+        if (result === "already_synced") await team?.onConnected(location.id);
+      })();
+    },
     gatewayAuthNeeded: (locationId, event) => void team?.onAuthNeeded(locationId, event),
     // A connector's sign-in page: the manager only hands over a web address (connector-auth.ts checks it).
     openBrowser: (url) => shell.openExternal(url),
@@ -326,6 +357,7 @@ export const startApp = async (options: AppOptions) => {
     },
     revealPath: (path) => shell.showItemInFolder(path),
   });
+  const localId = await readOrCreateLocalId(app.getPath("userData"));
   provisioner = new GatewayProvisioner({
     baseUrl: () => account.client().issuer,
     accessToken: () => account.accessToken(),
@@ -333,6 +365,7 @@ export const startApp = async (options: AppOptions) => {
     isOnline: () => account.status().state === "signed-in",
     onUnauthorized: () => void account.renewNow().catch(() => undefined),
     locations: () => manager.connectedLocations(),
+    localId,
     onChange: () => emit({ type: "account", account: withGateway(account.status()) }),
     track: (name, props) => analytics.track(name, props),
     log: (message) => console.warn(`[gateway] ${message}`),

@@ -370,7 +370,7 @@ export const EVENTS = {
       "renewal_throttled",
       "other",
     ]),
-    trigger: z.enum(["auto", "reconnect", "refresh"]),
+    trigger: z.enum(["reconnect", "refresh"]),
     location,
     model_count: count,
   }),

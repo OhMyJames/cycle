@@ -2,6 +2,14 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { type BuiltinProvider, getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import type { GatewayModel } from "./portal-client.ts";
 
+/** The efforts codex can ask for that pi-ai has a thinking level of the same name for. */
+export const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type Effort = (typeof EFFORTS)[number];
+
+export function isEffort(value: unknown): value is Effort {
+  return EFFORTS.includes(value as Effort);
+}
+
 /** The pi-ai provider id the team models are routed by. */
 export const TEAM_PI_PROVIDER = "cycle-team";
 
@@ -157,6 +165,7 @@ export function parsePortalModels(
       const api: Api =
         cycle?.api ?? (vendor === "openai" ? "openai-responses" : "openai-completions");
       const openAi = api === "openai-responses";
+      const validEfforts = cycle?.efforts?.filter((effort): effort is Effort => isEffort(effort));
       const common = {
         id: entry.id,
         provider: TEAM_PI_PROVIDER,
@@ -164,7 +173,7 @@ export function parsePortalModels(
         api,
         ...(vendor === undefined ? {} : { vendor }),
         ...(cycle?.vendorName === undefined ? {} : { vendorName: cycle.vendorName }),
-        ...(cycle?.efforts === undefined ? {} : { efforts: [...cycle.efforts] }),
+        ...(validEfforts === undefined ? {} : { efforts: validEfforts }),
       };
       const contextWindow = cycle?.contextWindow ?? entry.contextLength;
       const maxTokens = cycle?.maxTokens ?? entry.maxOutputTokens;
@@ -191,10 +200,10 @@ export function parsePortalModels(
         };
       }
       const reasoning = cycle?.reasoning ?? false;
-      const proxyCompat =
-        cycle !== undefined && reasoning && (cycle.efforts?.length ?? 0) > 0
-          ? { ...PROXY_COMPAT, supportsReasoningEffort: true }
-          : PROXY_COMPAT;
+      const supportsReasoningEffort = reasoning && (validEfforts?.length ?? 0) > 0;
+      const proxyCompat = supportsReasoningEffort
+        ? { ...PROXY_COMPAT, supportsReasoningEffort: true }
+        : PROXY_COMPAT;
       return {
         ...common,
         name: nameOf(entry) ?? entry.id,

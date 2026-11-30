@@ -47,7 +47,11 @@ export interface GatewayOptions {
    * Called once when an upstream model call fails with HTTP 401 before any content event is emitted.
    * Return `true` when credentials have been refreshed so the gateway re-resolves the model and retries once.
    */
-  onUnauthorized?: (modelRef: string) => Promise<boolean>;
+  onUnauthorized?: (modelRef: string, failedApiKey: string | null) => Promise<boolean>;
+  /**
+   * Called when an upstream model call fails with HTTP 403 `account_disabled` before any content event is emitted.
+   */
+  onAccountDisabled?: (modelRef: string) => void;
   stream?: ModelStream;
   port?: number;
 }
@@ -112,6 +116,22 @@ function errorStatusOf(message: string): number | null {
   return Number.isInteger(code) ? code : null;
 }
 
+function isAccountDisabledError(status: number | null, message: string): boolean {
+  if (status !== 403) return false;
+  const jsonStart = message.indexOf("{");
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(message.slice(jsonStart)) as Record<string, unknown>;
+      const nested = parsed.error as Record<string, unknown> | undefined;
+      if (parsed.type === "account_disabled" || nested?.type === "account_disabled") return true;
+      return false;
+    } catch {
+      // fall through to token check when message is not valid JSON
+    }
+  }
+  return /\baccount_disabled\b/.test(message);
+}
+
 function missingModelMessage(modelRef: string): string {
   const prefix = `${TEAM_MODEL_PREFIX}/`;
   if (modelRef.startsWith(prefix)) {
@@ -134,13 +154,16 @@ function refuse(status: number, message: string): Response {
  * provider refuses outright (a bad key, an unknown model) is an HTTP error
  * codex reports once, instead of a stream it retries.
  */
-async function firstEvents(
-  events: AsyncGenerator<ResponseEvent>,
-): Promise<{ head: ResponseEvent[]; refused: string | null; unauthorized: boolean }> {
+async function firstEvents(events: AsyncGenerator<ResponseEvent>): Promise<{
+  head: ResponseEvent[];
+  refused: string | null;
+  unauthorized: boolean;
+  accountDisabled: boolean;
+}> {
   const head: ResponseEvent[] = [];
   for (;;) {
     const next = await events.next();
-    if (next.done) return { head, refused: null, unauthorized: false };
+    if (next.done) return { head, refused: null, unauthorized: false, accountDisabled: false };
     head.push(next.value);
     if (next.value.type === "response.failed") {
       const response = next.value.response as { error: { code: string; message: string } };
@@ -153,10 +176,11 @@ async function firstEvents(
         head,
         refused: final && !overflow ? response.error.message : null,
         unauthorized: status === 401 && !overflow,
+        accountDisabled: !overflow && isAccountDisabledError(status, response.error.message),
       };
     }
     if (next.value.type !== "response.created") {
-      return { head, refused: null, unauthorized: false };
+      return { head, refused: null, unauthorized: false, accountDisabled: false };
     }
   }
 }
@@ -233,7 +257,7 @@ export function startGateway(options: GatewayOptions): Gateway {
         void events.return(undefined);
         let recovered = false;
         try {
-          recovered = await options.onUnauthorized(body.model);
+          recovered = await options.onUnauthorized(body.model, target.apiKey);
         } catch {
           recovered = false;
         }
@@ -247,6 +271,14 @@ export function startGateway(options: GatewayOptions): Gateway {
           } catch (error) {
             return refuse(502, error instanceof Error ? error.message : String(error));
           }
+        }
+      }
+
+      if (first.accountDisabled && options.onAccountDisabled && !request.signal.aborted) {
+        try {
+          options.onAccountDisabled(body.model);
+        } catch {
+          // Notification failure must not mask the upstream refusal.
         }
       }
 

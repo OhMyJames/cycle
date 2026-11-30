@@ -44,6 +44,8 @@ type TeamProviderOptions = {
   retryIntervalMs?: number;
   /** Maximum wait for a fresh `gateway.set` after emitting `_cycle/gateway_auth_needed` (default 10s). */
   authWaitTimeoutMs?: number;
+  /** Whether any client is connected to receive `_cycle/gateway_auth_needed` (skips auth wait when false). */
+  hasClients?: () => boolean;
   /** Initial listener for `_cycle/gateway_auth_needed` notifications. */
   onAuthNeeded?: (event: GatewayAuthNeeded) => void;
 };
@@ -59,6 +61,7 @@ export class TeamProvider {
   readonly #fetch: Fetch;
   readonly #retryIntervalMs: number;
   readonly #authWaitTimeoutMs: number;
+  readonly #hasClients: (() => boolean) | undefined;
   readonly #listeners = new Set<() => void>();
   readonly #modelsListeners = new Set<() => void>();
   readonly #authNeededListeners = new Set<(event: GatewayAuthNeeded) => void>();
@@ -99,6 +102,7 @@ export class TeamProvider {
     this.#fetch = options.fetch;
     this.#retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
     this.#authWaitTimeoutMs = options.authWaitTimeoutMs ?? DEFAULT_AUTH_WAIT_TIMEOUT_MS;
+    this.#hasClients = options.hasClients;
     if (options.onAuthNeeded !== undefined) this.#authNeededListeners.add(options.onAuthNeeded);
     this.#state = credential === null ? "disconnected" : "connecting";
     this.#unsubscribeGateway = gateway.onChange((event, next) =>
@@ -213,17 +217,73 @@ export class TeamProvider {
 
   /**
    * Coordinates a single-flight 401 self-heal with connected clients: broadcasts `_cycle/gateway_auth_needed`
-   * and waits up to `authWaitTimeoutMs` for a fresh `gateway.set` write. Resolves `true` once the new credential
-   * is stored in `#credential`, or `false` on timeout, `gateway.clear`, or `close()`.
+   * and waits up to `authWaitTimeoutMs` for a fresh `gateway.set` write. Resolves `true` immediately if the
+   * credential has already been rotated since the failed call began, or once the new credential is stored in
+   * `#credential`; resolves `false` immediately when no client can receive the notification, or on timeout,
+   * `gateway.clear`, or `close()`.
    */
-  recoverAuth(source: GatewayAuthNeededSource): Promise<boolean> {
+  recoverAuth(
+    source: GatewayAuthNeededSource,
+    failed?: { credentialVersion?: number; token?: string },
+  ): Promise<boolean> {
     if (this.#closed || this.#credential === null) return Promise.resolve(false);
+    if (
+      (failed?.credentialVersion !== undefined &&
+        this.#credentialVersion !== failed.credentialVersion) ||
+      (failed?.token !== undefined && this.#credential.token !== failed.token)
+    ) {
+      return Promise.resolve(true);
+    }
     if (this.#healing !== null) return this.#healing;
-    const run = this.#waitForCredentialUpdate(source).finally(() => {
-      if (this.#healing === run) this.#healing = null;
-    });
+    const canNotify =
+      this.#hasClients !== undefined ? this.#hasClients() : this.#authNeededListeners.size > 0;
+    if (!canNotify) {
+      if (source === "inference") {
+        this.#state = "error";
+        this.#reason = "unauthorized";
+        this.#changed();
+      }
+      return Promise.resolve(false);
+    }
+    const startVersion = this.#credentialVersion;
+    const run = this.#waitForCredentialUpdate(source)
+      .then((updated) => {
+        if (
+          !updated &&
+          source === "inference" &&
+          !this.#closed &&
+          this.#credential !== null &&
+          this.#credentialVersion === startVersion
+        ) {
+          this.#state = "error";
+          this.#reason = "unauthorized";
+          this.#changed();
+        }
+        return updated;
+      })
+      .finally(() => {
+        if (this.#healing === run) this.#healing = null;
+      });
     this.#healing = run;
     return run;
+  }
+
+  /**
+   * Immediately clears the team model catalog and notifies connected clients when the cloud gateway reports
+   * `403 account_disabled` (on either catalog refresh or inference). Never retries.
+   */
+  reportAccountDisabled(source: GatewayAuthNeededSource): void {
+    if (this.#closed || this.#credential === null) return;
+    this.#cancelRetry();
+    this.#state = "error";
+    this.#reason = "account_disabled";
+    this.#log.warn("team_models_failed", { reason: "account_disabled" });
+    const hadModels = this.#models.length > 0;
+    this.#models = [];
+    this.#settleAuthWaiters(false);
+    this.#changed();
+    if (hadModels) this.#modelsChanged();
+    this.#emitAuthNeeded({ reason: "account_disabled", source });
   }
 
   async close(): Promise<void> {
@@ -237,6 +297,7 @@ export class TeamProvider {
 
   async #runRefresh(epoch: number, seq: number, force: boolean): Promise<TeamStatus> {
     const cred = this.#credential;
+    const credVersion = this.#credentialVersion;
     if (this.#closed || cred === null || epoch !== this.#epoch || seq !== this.#refreshSeq) {
       return this.status();
     }
@@ -253,7 +314,10 @@ export class TeamProvider {
         this.#refreshAuthWaiters++;
         let healed = false;
         try {
-          healed = await this.recoverAuth("refresh");
+          healed = await this.recoverAuth("refresh", {
+            credentialVersion: credVersion,
+            token: cred.token,
+          });
         } finally {
           this.#refreshAuthWaiters--;
         }
@@ -304,19 +368,19 @@ export class TeamProvider {
     if (this.#closed || epoch !== this.#epoch || seq !== this.#refreshSeq || !this.#credential) {
       return this.status();
     }
+    if (reason === "account_disabled") {
+      this.reportAccountDisabled("refresh");
+      return this.status();
+    }
+
     this.#reason = reason;
     this.#state = "error";
     this.#log.warn("team_models_failed", { reason });
 
-    if (reason === "account_disabled" || reason === "unauthorized") {
+    if (reason === "unauthorized") {
+      // Keep the last catalog on unauthorized timeout so an inference request can still trigger self-heal.
       this.#cancelRetry();
-      const hadModels = this.#models.length > 0;
-      this.#models = [];
       this.#changed();
-      if (hadModels) this.#modelsChanged();
-      if (reason === "account_disabled") {
-        this.#emitAuthNeeded({ reason: "account_disabled", source: "refresh" });
-      }
       return this.status();
     }
 
@@ -389,6 +453,11 @@ export class TeamProvider {
   }
 
   #waitForCredentialUpdate(source: GatewayAuthNeededSource): Promise<boolean> {
+    if (this.#state !== "connecting") {
+      this.#state = "connecting";
+      this.#reason = null;
+      this.#changed();
+    }
     return new Promise<boolean>((resolve) => {
       const waiter: AuthWaiter = {
         resolve: (updated: boolean) => {

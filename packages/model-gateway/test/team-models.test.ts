@@ -581,3 +581,115 @@ test("parsePortalModels falls back per-field when cycle block is partial", () =>
     compat: { cacheControlFormat: "anthropic" },
   });
 });
+
+test("unknown reasoning completions models align supportsReasoningEffort with teamModelInfo efforts", () => {
+  const [noEfforts, unknownOnly, validEfforts] = parsePortalModels(
+    [
+      {
+        id: "acme/reasoner-no-efforts",
+        name: "Reasoner No Efforts",
+        cycle: {
+          vendor: "acme",
+          api: "openai-completions",
+          reasoning: true,
+        },
+      },
+      {
+        id: "acme/reasoner-unknown-efforts",
+        name: "Reasoner Unknown Efforts",
+        cycle: {
+          vendor: "acme",
+          api: "openai-completions",
+          reasoning: true,
+          efforts: ["cosmic"],
+        },
+      },
+      {
+        id: "acme/reasoner-valid-efforts",
+        name: "Reasoner Valid Efforts",
+        cycle: {
+          vendor: "acme",
+          api: "openai-completions",
+          reasoning: true,
+          efforts: ["low", "high", "cosmic"],
+        },
+      },
+    ],
+    "https://gw.example.com",
+  );
+  if (!noEfforts || !unknownOnly || !validEfforts) throw new Error("missing parsed models");
+
+  expect(noEfforts.compat).toMatchObject({ supportsReasoningEffort: false });
+  expect(teamModelInfo(noEfforts).efforts).toEqual([]);
+  expect(teamModelInfo(noEfforts).defaultEffort).toBeNull();
+
+  expect(unknownOnly.compat).toMatchObject({ supportsReasoningEffort: false });
+  expect(teamModelInfo(unknownOnly).efforts).toEqual([]);
+  expect(teamModelInfo(unknownOnly).defaultEffort).toBeNull();
+
+  expect(validEfforts.compat).toMatchObject({ supportsReasoningEffort: true });
+  expect(teamModelInfo(validEfforts).efforts.map((e) => e.id)).toEqual(["low", "high"]);
+  expect(teamModelInfo(validEfforts).defaultEffort).toBe("low");
+});
+
+test("startGateway passes failedApiKey to onUnauthorized and notifies onAccountDisabled on pre-first-chunk 403 account_disabled", async () => {
+  const seenAuthCalls: { ref: string; apiKey: string | null }[] = [];
+  let key = "cyc_gw_old_key";
+  activeGateway = startGateway({
+    token: "gw-tok",
+    resolve: () => ({ model: TEAM_TEST_MODEL, apiKey: key }),
+    onUnauthorized: async (ref, failedApiKey) => {
+      seenAuthCalls.push({ ref, apiKey: failedApiKey });
+      key = "cyc_gw_new_key";
+      return true;
+    },
+    stream: (_model, _context, req) =>
+      req.apiKey === "cyc_gw_old_key" ? play(errorEvents("401: revoked")) : play(okEvents("ok")),
+  });
+  const healedRes = await postResponses(activeGateway, "team/magpie/gpt-6.1-sol");
+  expect(healedRes.status).toBe(200);
+  expect(seenAuthCalls).toEqual([{ ref: "team/magpie/gpt-6.1-sol", apiKey: "cyc_gw_old_key" }]);
+
+  for (const errText of [
+    '403: {"error":{"type":"account_disabled","message":"User account is disabled."}}',
+    'cycle-team API error (403): {"type":"account_disabled","message":"User account is disabled."}',
+  ]) {
+    const disabledCalls: string[] = [];
+    let attempts = 0;
+    activeGateway?.stop();
+    activeGateway = startGateway({
+      token: "gw-tok",
+      resolve: () => ({ model: TEAM_TEST_MODEL, apiKey: "cyc_gw_1" }),
+      onAccountDisabled: (ref) => {
+        disabledCalls.push(ref);
+      },
+      stream: () => {
+        attempts++;
+        return play(errorEvents(errText));
+      },
+    });
+    const res = await postResponses(activeGateway, "team/magpie/gpt-6.1-sol");
+    expect(res.status).toBe(400);
+    expect(attempts).toBe(1);
+    expect(disabledCalls).toEqual(["team/magpie/gpt-6.1-sol"]);
+  }
+
+  // Other 403 or non-403 mentioning account_disabled must NOT trigger onAccountDisabled.
+  for (const errText of [
+    '403: {"error":{"type":"forbidden","message":"Forbidden"}}',
+    '401: {"error":{"type":"account_disabled"}}',
+  ]) {
+    const disabledCalls: string[] = [];
+    activeGateway?.stop();
+    activeGateway = startGateway({
+      token: "gw-tok",
+      resolve: () => ({ model: TEAM_TEST_MODEL, apiKey: "cyc_gw_1" }),
+      onAccountDisabled: (ref) => {
+        disabledCalls.push(ref);
+      },
+      stream: () => play(errorEvents(errText)),
+    });
+    await postResponses(activeGateway, "team/magpie/gpt-6.1-sol");
+    expect(disabledCalls).toEqual([]);
+  }
+});

@@ -6,6 +6,7 @@
 // Nothing here throws at a caller: how a location stands is in its state (`synced`, `offline`, `error`, `unsupported`),
 // and the page is told only the summary of those, never a token, address, name or label.
 
+import { createHash } from "node:crypto";
 import { SignInRequired, Unreachable } from "@cycle/oidc";
 import type { GatewaySyncStatus } from "@cycle/ui/api";
 import type { ConnectedLocation, Tracker } from "./runtime.ts";
@@ -14,6 +15,7 @@ export type GatewayTrigger = "connect" | "sign_in" | "manual" | "auto_heal";
 export type GatewayResult =
   | "ok"
   | "already_synced"
+  | "signed_out"
   | "offline"
   | "unauthorized"
   | "unsupported"
@@ -33,6 +35,8 @@ export type GatewayProvisionerDeps = {
   /** The provider's server said the login is not valid: asks the account to look (`account.renewNow()`). */
   onUnauthorized?: () => void;
   locations: () => ConnectedLocation[];
+  /** Stable per-install identifier so two local installs for the same user do not share one label. */
+  localId?: string;
   fetch?: typeof fetch;
   onChange?: (summary: GatewaySyncStatus | undefined) => void;
   track?: Tracker;
@@ -43,13 +47,21 @@ export type GatewayProvisionerDeps = {
   clearTimeoutMs?: number;
 };
 
-/** The environment's label: stable, unique per location, and what the server replaces an older token by. */
-export const labelOf = (location: {
-  id: string;
-  kind: "local" | "remote";
-  name: string;
-}): string => {
-  if (location.kind === "local") return "cycle@local";
+/** The environment's label: stable, unique per location (and per install for local), and what the server replaces an older token by. */
+export const labelOf = (
+  location: {
+    id: string;
+    kind: "local" | "remote";
+    name: string;
+  },
+  localId?: string,
+): string => {
+  if (location.kind === "local") {
+    const trimmed = localId?.trim();
+    if (!trimmed) return "cycle@local";
+    const suffix = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
+    return `cycle@local#${suffix}`;
+  }
   const name =
     location.name
       .toLowerCase()
@@ -117,8 +129,8 @@ export class GatewayProvisioner {
   }
 
   /** A location came up: brought up to date unless it already holds this account's credential. */
-  async connected(location: ConnectedLocation): Promise<void> {
-    await this.#sync(location, "connect", false);
+  connected(location: ConnectedLocation): Promise<GatewayResult> {
+    return this.#sync(location, "connect", false);
   }
 
   /** Brings one connected location up to date (`force`: mint again even if already synced). */
@@ -217,7 +229,7 @@ export class GatewayProvisioner {
     force: boolean,
   ): Promise<GatewayResult> {
     const identity = this.#deps.accountIdentity();
-    if (identity === undefined) return "unauthorized";
+    if (identity === undefined) return "signed_out";
     this.#states.set(location.id, "syncing");
     this.#changed();
     const result = await this.#provision(location, identity.sub, force).catch((error) => {
@@ -244,13 +256,19 @@ export class GatewayProvisioner {
     location: ConnectedLocation,
     sub: string,
     force: boolean,
-  ): Promise<GatewayResult> {
+  ): Promise<Exclude<GatewayResult, "signed_out">> {
     const baseUrl = trimSlash(this.#deps.baseUrl());
     const ms = this.#deps.timeoutMs ?? 10_000;
+    const label = labelOf(location, this.#deps.localId);
     if (!force) {
       try {
         const status = await within(location.client.gatewayStatus(), ms);
-        if (status.configured && status.baseUrl === baseUrl && status.userId === sub)
+        if (
+          status.configured &&
+          status.baseUrl === baseUrl &&
+          status.userId === sub &&
+          (status.label === undefined || status.label === label)
+        )
           return "already_synced";
       } catch (error) {
         if (isUnsupported(error)) return "unsupported";
@@ -266,7 +284,7 @@ export class GatewayProvisioner {
       if (error instanceof Unreachable || error instanceof Timeout) return "offline";
       return "failed";
     }
-    const minted = await this.#mint(baseUrl, access, labelOf(location), ms);
+    const minted = await this.#mint(baseUrl, access, label, ms);
     if (minted.kind !== "minted") return minted.kind;
     const identity = this.#deps.accountIdentity();
     try {
@@ -278,7 +296,7 @@ export class GatewayProvisioner {
           token: minted.token,
           userId: sub,
           ...(identity.email !== undefined ? { email: identity.email } : {}),
-          label: labelOf(location),
+          label,
         }),
         ms,
       );

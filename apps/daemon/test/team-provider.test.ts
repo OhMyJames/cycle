@@ -329,7 +329,7 @@ test("401 during refresh emits gateway_auth_needed, waits for gateway.set, and r
   }
 });
 
-test("401 during refresh times out without looping, clears models, and sets unauthorized", async () => {
+test("401 during refresh times out without looping, keeps last good catalog, and sets unauthorized", async () => {
   const store = new GatewayCredentialStore(dir);
   const authEvents: GatewayAuthNeeded[] = [];
   const team = await TeamProvider.load(store, {
@@ -342,11 +342,120 @@ test("401 during refresh times out without looping, clears models, and sets unau
 
     validTokens.clear();
     const status = await team.refresh();
-    expect(status).toMatchObject({ state: "error", reason: "unauthorized", models: [] });
+    expect(status).toMatchObject({ state: "error", reason: "unauthorized" });
+    expect(status.models.length).toBe(3);
     expect(authEvents).toEqual([{ reason: "unauthorized", source: "refresh" }]);
-    expect(team.resolve("openai/gpt-5.4")).toBeNull();
+    expect(team.resolve("openai/gpt-5.4")).not.toBeNull();
   } finally {
     await team.close();
+  }
+});
+
+test("recoverAuth skips the auth wait when no client is connected", async () => {
+  const store = new GatewayCredentialStore(dir);
+  const authEvents: GatewayAuthNeeded[] = [];
+  const team = await TeamProvider.load(store, {
+    authWaitTimeoutMs: 10_000,
+    hasClients: () => false,
+    onAuthNeeded: (event) => authEvents.push(event),
+  });
+  try {
+    await store.set(cred("cyc_gw_validtoken1"));
+    await until(() => team.status().state === "connected", "initially connected");
+
+    validTokens.clear();
+    const started = Date.now();
+    const status = await team.refresh();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(status).toMatchObject({ state: "error", reason: "unauthorized" });
+    expect(status.models.length).toBe(3);
+
+    const inferStart = Date.now();
+    const healed = await team.recoverAuth("inference", { token: "cyc_gw_validtoken1" });
+    expect(Date.now() - inferStart).toBeLessThan(1_000);
+    expect(healed).toBe(false);
+    expect(authEvents).toEqual([]);
+  } finally {
+    await team.close();
+  }
+});
+
+test("late 401 from an older token returns true immediately without triggering a second heal", async () => {
+  const store = new GatewayCredentialStore(dir);
+  const authEvents: GatewayAuthNeeded[] = [];
+  const team = await TeamProvider.load(store, {
+    authWaitTimeoutMs: 2000,
+    onAuthNeeded: (event) => authEvents.push(event),
+  });
+  try {
+    await store.set(cred("cyc_gw_validtoken1"));
+    await until(() => team.status().state === "connected", "initially connected");
+
+    // Credential gets rotated to a newer token.
+    validTokens.add("cyc_gw_rotated2");
+    await store.set(cred("cyc_gw_rotated2"));
+    await until(() => team.resolve("openai/gpt-5.4")?.apiKey === "cyc_gw_rotated2", "rotated");
+
+    // Late 401 arriving from a request that used the old token heals immediately without broadcasting.
+    const lateHealed = await team.recoverAuth("inference", { token: "cyc_gw_validtoken1" });
+    expect(lateHealed).toBe(true);
+    expect(authEvents).toEqual([]);
+  } finally {
+    await team.close();
+  }
+});
+
+test("inference 403 account_disabled clears catalog immediately and emits gateway_auth_needed(inference)", async () => {
+  const store = new GatewayCredentialStore(dir);
+  const authEvents: GatewayAuthNeeded[] = [];
+  const team = await TeamProvider.load(store, {
+    authWaitTimeoutMs: 2000,
+    onAuthNeeded: (event) => authEvents.push(event),
+  });
+  const providers = await ModelProviders.load(join(dir, "providers.json"), team);
+  try {
+    await store.set(cred("cyc_gw_validtoken1"));
+    await until(() => team.status().state === "connected", "connected");
+    expect(team.models().length).toBe(3);
+
+    const own = providers.adapterConfig();
+    if (!own) throw new Error("expected adapterConfig");
+
+    let inferenceCalls = 0;
+    gateway.setHandler((request, url) => {
+      if (request.method === "POST" && url.pathname === "/v1/responses") {
+        inferenceCalls++;
+        return Response.json(
+          { error: { type: "account_disabled", message: "User account is disabled." } },
+          { status: 403 },
+        );
+      }
+      return undefined;
+    });
+
+    const response = await fetch(`${own.url}/responses`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${own.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "team/openai/gpt-5.4",
+        input: [{ role: "user", content: "hello" }],
+      }),
+    });
+
+    expect(response.status).toBe(400);
+    expect(inferenceCalls).toBe(1);
+    expect(team.status()).toMatchObject({
+      state: "error",
+      reason: "account_disabled",
+      models: [],
+    });
+    expect(team.models()).toEqual([]);
+    expect(authEvents).toEqual([{ reason: "account_disabled", source: "inference" }]);
+  } finally {
+    await providers.close();
   }
 });
 

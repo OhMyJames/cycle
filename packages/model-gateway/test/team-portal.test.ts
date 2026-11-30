@@ -156,9 +156,8 @@ test("models parses the cloud/gateway normalized cycle metadata block", async ()
 
 test("models keeps raw gateway fields when no cycle block is present", async () => {
   portal = mockPortal();
-  const seeded = portal.seed("a");
   const client = new PortalClient(portal.url);
-  const models = await client.models(seeded.token);
+  const models = await client.models(portal.token);
   expect(models.length).toBe(12);
   expect(models.find((m) => m.id === "deepseek/deepseek-flash")).toEqual({
     id: "deepseek/deepseek-flash",
