@@ -2,8 +2,10 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { agent as acpAgent, methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { type Channel, connectUnix } from "@cycle/client";
 import { Daemon, listenUnix } from "@cycle/daemon";
+import { CYCLE_PROTOCOL_VERSION, META } from "@cycle/protocol";
 import { type AppEvent, applyUpdate, emptyConversation, type LocationConfig } from "@cycle/ui";
 import { AppStore, viewKey } from "../../../packages/ui/src/store/store.ts";
 import { fakeBridge } from "../../../packages/ui/test/fake-bridge.ts";
@@ -115,10 +117,10 @@ const first = <T>(items: T[]): T => {
 };
 
 /** A session is in the list from its first message (docs/protocol.md §6): say something in it, and wait for the list. */
-const said = async (m: ConnectionManager, id: string, words = "hi") => {
-  await m.prompt("local", id, words);
+const said = async (m: ConnectionManager, id: string, words = "hi", locationId = "local") => {
+  await m.prompt(locationId, id, words);
   const started = Date.now();
-  while (!(await m.sessions("local")).some((s) => s.sessionId === id)) {
+  while (!(await m.sessions(locationId)).some((s) => s.sessionId === id)) {
     if (Date.now() - started > 3_000)
       throw new Error("timed out waiting for the session to be listed");
     await Bun.sleep(10);
@@ -2056,15 +2058,13 @@ test("an environment in the file that the daemon would refuse is not sent: main 
   });
 });
 
-test("a session is made in a worktree from the chosen branch, listed under its main checkout, and deleting it asks before dropping unsaved work", async () => {
-  const { manager } = await setup();
-  const { m } = await manager();
-  await m.connect("local");
+/** Creates a temporary git repository with branches `main` and `topic`. */
+const initRepo = async (name: string) => {
   // Git names folders by their real path (/tmp is /private/tmp on macOS).
-  const repo = join(await realpath(dir), "repo");
+  const repo = join(await realpath(dir), name);
   await mkdir(repo);
-  const git = async (cwd: string, ...args: string[]) => {
-    const child = Bun.spawn(["git", "-C", cwd, ...args], {
+  const git = async (...args: string[]) => {
+    const child = Bun.spawn(["git", "-C", repo, ...args], {
       stdout: "ignore",
       stderr: "ignore",
       env: {
@@ -2078,11 +2078,19 @@ test("a session is made in a worktree from the chosen branch, listed under its m
     });
     await child.exited;
   };
-  await git(repo, "init", "-q", "-b", "main");
+  await git("init", "-q", "-b", "main");
   await Bun.write(join(repo, "a.txt"), "a");
-  await git(repo, "add", ".");
-  await git(repo, "commit", "-q", "-m", "first");
-  await git(repo, "branch", "topic");
+  await git("add", ".");
+  await git("commit", "-q", "-m", "first");
+  await git("branch", "topic");
+  return repo;
+};
+
+test("a session is made in a worktree from the chosen branch, listed under its main checkout, and deleting it asks before dropping unsaved work", async () => {
+  const { manager } = await setup();
+  const { m } = await manager();
+  await m.connect("local");
+  const repo = await initRepo("repo");
 
   // No repository: no branches to offer.
   expect(await m.gitBranches("local", dir)).toBeNull();
@@ -2109,6 +2117,79 @@ test("a session is made in a worktree from the chosen branch, listed under its m
   // Not in a repository: the daemon refuses, as a word the page has a sentence for.
   const outside: unknown = await m.createSession("local", { cwd: dir, worktree: {} });
   expect(outside).toEqual({ problem: { reason: "not_a_repository" } });
+});
+
+test("a remote location with a worktrees-capable daemon can create a worktree session", async () => {
+  const { manager } = await setup();
+  const reported: [string, unknown][] = [];
+  const { m } = await manager("remote-wt", undefined, undefined, (name, props) => {
+    if (name === "session_created") reported.push([name, props]);
+  });
+  await m.saveLocation(far);
+  await m.connect("far");
+  const repo = await initRepo("remote-repo");
+
+  const found = await m.gitBranches("far", repo);
+  expect(found?.branches.sort()).toEqual(["main", "topic"]);
+
+  const made = await m.createSession("far", { cwd: repo, worktree: { base: "topic" } });
+  if (typeof made !== "string") throw new Error("the remote worktree session was not made");
+  expect(reported).toEqual([
+    ["session_created", { agent: "other", location: "remote", configured: false, worktree: true }],
+  ]);
+
+  await said(m, made, "hi", "far");
+  const listed = (await m.sessions("far")).find((s) => s.sessionId === made);
+  expect(listed?.worktree).toMatchObject({ root: repo, managed: true });
+  expect(listed?.cwd).toBe(listed?.worktree?.path);
+  expect(await m.deleteSession("far", made)).toBeUndefined();
+});
+
+test("a worktree request to a daemon without the worktrees capability is rejected explicitly", async () => {
+  let newSessionCalls = 0;
+  const old = acpAgent({ name: "old-daemon" });
+  old.onRequest(methods.agent.initialize, async () => ({
+    protocolVersion: 2,
+    info: { name: "cycle", version: "0.2.0" },
+    capabilities: { session: {} },
+    _meta: {
+      [META.protocolVersion]: CYCLE_PROTOCOL_VERSION,
+      [META.capabilities]: {},
+    },
+  }));
+  old.onRequest(methods.agent.session.list, async () => ({ sessions: [] }) as never);
+  old.onRequest(methods.agent.session.new, async () => {
+    newSessionCalls += 1;
+    return { sessionId: "should-not-happen" } as never;
+  });
+
+  const oldSocket = join(dir, `old-${++sockets}.sock`);
+  const server = await listenUnix({
+    path: oldSocket,
+    onConnection: ({ stream }) => {
+      old.connect(stream);
+    },
+  });
+  cleanup.push(() => server.close());
+
+  const m = new ConnectionManager({
+    settings: fileSettings(join(dir, "settings-old-wt.json")),
+    channelFor: () => () => connectUnix(oldSocket),
+    emit: () => {},
+  });
+  await m.init();
+  cleanup.push(() => m.close());
+  await m.saveLocation(far);
+  await m.connect("local");
+  await m.connect("far");
+
+  await expect(m.createSession("far", { cwd: dir, worktree: {} })).rejects.toThrow(
+    "This daemon is too old to make a worktree",
+  );
+  await expect(m.createSession("local", { cwd: dir, worktree: {} })).rejects.toThrow(
+    "This daemon is too old to make a worktree",
+  );
+  expect(newSessionCalls).toBe(0);
 });
 
 test("a session with an artifact dir surfaces it in sessions() and reads artifact files via _cycle/fs/read scope", async () => {
