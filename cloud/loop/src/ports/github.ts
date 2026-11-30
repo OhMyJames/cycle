@@ -119,6 +119,16 @@ export const evaluateCiStatus = (
     return classifyEntry(name, entry);
   });
 
+  // Any other reported check also counts (e.g. `build` only appears on deploy-path PRs): a missing one never waits,
+  // a skipped or neutral one is ignored, a running one waits, a failed one fails.
+  const required = new Set(requiredChecks);
+  for (const [name, entry] of latestByName) {
+    if (required.has(name)) continue;
+    if (["SKIPPED", "NEUTRAL"].includes((entry.conclusion ?? "").toUpperCase())) continue;
+    const item = classifyEntry(name, entry);
+    if (item.status !== "passed") checks.push(item);
+  }
+
   const pending = checks.filter((c) => c.status === "pending");
   const failed = checks.filter((c) => c.status === "failed");
   const state: CiCheckStatus =

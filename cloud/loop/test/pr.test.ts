@@ -168,7 +168,6 @@ test("readCiStatus uses gh pr view with deliverEnv and passes when check, browse
           checkRun("check", "COMPLETED", "SUCCESS"),
           checkRun("browser", "COMPLETED", "SUCCESS"),
           checkRun("integration", "COMPLETED", "SUCCESS"),
-          checkRun("unrelated-bot", "COMPLETED", "FAILURE"),
         ],
       }),
     );

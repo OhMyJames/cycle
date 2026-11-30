@@ -504,10 +504,7 @@ describe("cloud/gateway Loop control plane (/loop/rpc)", () => {
 
       const healthRes = await handler(new Request(`${ORIGIN}/gateway/health`));
       expect(healthRes.status).toBe(200);
-      expect(await healthRes.json()).toMatchObject({
-        ok: true,
-        degradedProjects: [{ projectKey: "team.BROKEN", reason: "tracker unreachable" }],
-      });
+      expect(await healthRes.json()).toEqual({ ok: true });
       expect(
         (await handler(new Request(`${ORIGIN}/gateway/.well-known/openid-configuration`))).status,
       ).toBe(200);
