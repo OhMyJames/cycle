@@ -93,8 +93,8 @@ describe("ensureKeychain (CYC-327)", () => {
     expect(calls.map((c) => c.command)).toEqual([
       ["/usr/bin/security", "default-keychain"],
       ["/usr/bin/security", "list-keychains", "-s", keychainPath],
-      ["/usr/bin/security", "set-keychain-settings", keychainPath],
       ["/usr/bin/security", "unlock-keychain", "-p", "", keychainPath],
+      ["/usr/bin/security", "set-keychain-settings", keychainPath],
     ]);
     expect(calls.some((c) => c.command.includes("create-keychain"))).toBe(false);
     expect(calls.some((c) => c.command[1] === "default-keychain" && c.command.includes("-s"))).toBe(
@@ -106,7 +106,7 @@ describe("ensureKeychain (CYC-327)", () => {
     }
   });
 
-  test("on darwin, updates search list, default, settings, and unlocks without recreating when the file exists but is not default", async () => {
+  test("on darwin, updates search list, default, unlocks, and updates settings without recreating when the file exists but is not default", async () => {
     const root = makeTemp("cycle-agy-keychain-notdefault-");
     const home = join(root, "agy-home");
     const keychainPath = keychainPathFor(home);
@@ -134,12 +134,135 @@ describe("ensureKeychain (CYC-327)", () => {
       ["/usr/bin/security", "default-keychain"],
       ["/usr/bin/security", "list-keychains", "-s", keychainPath],
       ["/usr/bin/security", "default-keychain", "-s", keychainPath],
-      ["/usr/bin/security", "set-keychain-settings", keychainPath],
       ["/usr/bin/security", "unlock-keychain", "-p", "", keychainPath],
+      ["/usr/bin/security", "set-keychain-settings", keychainPath],
     ]);
     expect(calls.some((c) => c.command.includes("create-keychain"))).toBe(false);
     for (const call of calls) {
       expect(call.env.HOME).toBe(home);
+    }
+  });
+
+  test("unlocks a locked existing keychain before calling set-keychain-settings and never leaks output (CYC-591)", async () => {
+    const setupExisting = (prefix: string) => {
+      const home = join(makeTemp(prefix), "agy-home");
+      const keychainPath = keychainPathFor(home);
+      mkdirSync(join(home, "Library", "Keychains"), { recursive: true });
+      writeFileSync(keychainPath, "placeholder-db");
+      return { home, keychainPath };
+    };
+
+    const { home, keychainPath } = setupExisting("cycle-agy-keychain-locked-");
+    let locked = true;
+    const calls: RecordedCall[] = [];
+    const run: KeychainCommandRunner = async (command, { env }) => {
+      calls.push({ command, env });
+      if (command[1] === "default-keychain" && command.length === 2) {
+        return { code: 0, stdout: `    "${keychainPath}"\n`, stderr: "" };
+      }
+      if (command[1] === "unlock-keychain") {
+        expect(command).toEqual(["/usr/bin/security", "unlock-keychain", "-p", "", keychainPath]);
+        locked = false;
+        return { code: 0, stdout: "sensitive-unlock-stdout", stderr: "sensitive-unlock-stderr" };
+      }
+      if (command[1] === "set-keychain-settings") {
+        // Simulate macOS blocking on a password modal and getting canceled when the keychain is locked.
+        return {
+          code: locked ? 128 : 0,
+          stdout: "sensitive-settings-stdout",
+          stderr: "sensitive-settings-stderr",
+        };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+
+    const { log, warnings } = makeLog();
+    await ensureKeychain(home, { platform: "darwin", run, log });
+
+    expect(locked).toBe(false);
+    expect(warnings).toEqual([]);
+    const commands = calls.map((c) => c.command);
+    const unlockIndex = commands.findIndex((c) => c[1] === "unlock-keychain");
+    const settingsIndex = commands.findIndex((c) => c[1] === "set-keychain-settings");
+    expect(unlockIndex).toBeGreaterThan(-1);
+    expect(settingsIndex).toBeGreaterThan(unlockIndex);
+
+    // Even if set-keychain-settings fails after unlock, command stdout/stderr are never logged.
+    const failCase = setupExisting("cycle-agy-keychain-settings-fail-");
+    const failLog = makeLog();
+    await expect(
+      ensureKeychain(failCase.home, {
+        platform: "darwin",
+        log: failLog.log,
+        run: async (command) => {
+          if (command[1] === "default-keychain" && command.length === 2) {
+            return { code: 0, stdout: `    "${failCase.keychainPath}"\n`, stderr: "" };
+          }
+          if (command[1] === "set-keychain-settings") {
+            return {
+              code: 36,
+              stdout: "sensitive-settings-stdout",
+              stderr: "sensitive-settings-stderr",
+            };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ).resolves.toBeUndefined();
+    expect(failLog.warnings).toEqual([
+      { event: "agy_keychain_failed", fields: { step: "set_keychain_settings", code: 36 } },
+    ]);
+    expect(JSON.stringify(failLog.warnings)).not.toContain("sensitive-");
+  });
+
+  test("aborts before set-keychain-settings when unlocking an existing keychain fails or throws (CYC-591)", async () => {
+    const cases: Array<{
+      prefix: string;
+      onUnlock: () => Promise<{ code: number | null; stdout: string; stderr: string }>;
+      expectedFields: Record<string, string | number>;
+    }> = [
+      {
+        prefix: "cycle-agy-keychain-unlock-fail-code-",
+        onUnlock: async () => ({
+          code: 51,
+          stdout: "sensitive-unlock-stdout",
+          stderr: "sensitive-unlock-stderr",
+        }),
+        expectedFields: { step: "unlock_keychain", code: 51 },
+      },
+      {
+        prefix: "cycle-agy-keychain-unlock-fail-throw-",
+        onUnlock: async () => {
+          throw new Error("unlock process failed");
+        },
+        expectedFields: { step: "unlock_keychain", reason: "unlock process failed" },
+      },
+    ];
+
+    for (const { prefix, onUnlock, expectedFields } of cases) {
+      const home = join(makeTemp(prefix), "agy-home");
+      const keychainPath = keychainPathFor(home);
+      mkdirSync(join(home, "Library", "Keychains"), { recursive: true });
+      writeFileSync(keychainPath, "placeholder-db");
+
+      const calls: RecordedCall[] = [];
+      const run: KeychainCommandRunner = async (command, { env }) => {
+        calls.push({ command, env });
+        if (command[1] === "default-keychain" && command.length === 2) {
+          return { code: 0, stdout: `    "${keychainPath}"\n`, stderr: "" };
+        }
+        if (command[1] === "unlock-keychain") {
+          return await onUnlock();
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      };
+
+      const { log, warnings } = makeLog();
+      await expect(ensureKeychain(home, { platform: "darwin", run, log })).resolves.toBeUndefined();
+
+      expect(calls.some((c) => c.command[1] === "set-keychain-settings")).toBe(false);
+      expect(warnings).toEqual([{ event: "agy_keychain_failed", fields: expectedFields }]);
+      expect(JSON.stringify(warnings)).not.toContain("sensitive-unlock-");
     }
   });
 
