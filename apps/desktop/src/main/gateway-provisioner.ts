@@ -10,7 +10,7 @@ import { SignInRequired, Unreachable } from "@cycle/oidc";
 import type { GatewaySyncStatus } from "@cycle/ui/api";
 import type { ConnectedLocation, Tracker } from "./runtime.ts";
 
-export type GatewayTrigger = "connect" | "sign_in" | "manual";
+export type GatewayTrigger = "connect" | "sign_in" | "manual" | "auto_heal";
 export type GatewayResult =
   | "ok"
   | "already_synced"
@@ -86,7 +86,7 @@ export class GatewayProvisioner {
   readonly #states = new Map<string, LocationState>();
   /** What the server holds of this session's minting, to revoke at a sign-out. */
   readonly #minted = new Map<string, { tokenId: number; kind: "local" | "remote" }>();
-  readonly #inFlight = new Map<string, Promise<void>>();
+  readonly #inFlight = new Map<string, Promise<GatewayResult>>();
 
   constructor(deps: GatewayProvisionerDeps) {
     this.#deps = deps;
@@ -117,8 +117,19 @@ export class GatewayProvisioner {
   }
 
   /** A location came up: brought up to date unless it already holds this account's credential. */
-  connected(location: ConnectedLocation): Promise<void> {
-    return this.#sync(location, "connect", false);
+  async connected(location: ConnectedLocation): Promise<void> {
+    await this.#sync(location, "connect", false);
+  }
+
+  /** Brings one connected location up to date (`force`: mint again even if already synced). */
+  syncLocation(
+    locationId: string,
+    trigger: GatewayTrigger,
+    options: { force: boolean },
+  ): Promise<GatewayResult> {
+    const location = this.#deps.locations().find((l) => l.id === locationId);
+    if (location === undefined) return Promise.resolve("failed");
+    return this.#sync(location, trigger, options.force);
   }
 
   /** Every connected location, now. `force`: mint again even where the daemon already holds this account's. */
@@ -182,7 +193,11 @@ export class GatewayProvisioner {
 
   // ---- inside ----
 
-  #sync(location: ConnectedLocation, trigger: GatewayTrigger, force: boolean): Promise<void> {
+  #sync(
+    location: ConnectedLocation,
+    trigger: GatewayTrigger,
+    force: boolean,
+  ): Promise<GatewayResult> {
     const running = this.#inFlight.get(location.id);
     // One at a time per location; a sync that is not forced adds nothing to the one that is under way.
     if (running !== undefined && !force) return running;
@@ -196,9 +211,13 @@ export class GatewayProvisioner {
     return run;
   }
 
-  async #syncOnce(location: ConnectedLocation, trigger: GatewayTrigger, force: boolean) {
+  async #syncOnce(
+    location: ConnectedLocation,
+    trigger: GatewayTrigger,
+    force: boolean,
+  ): Promise<GatewayResult> {
     const identity = this.#deps.accountIdentity();
-    if (identity === undefined) return;
+    if (identity === undefined) return "unauthorized";
     this.#states.set(location.id, "syncing");
     this.#changed();
     const result = await this.#provision(location, identity.sub, force).catch((error) => {
@@ -218,6 +237,7 @@ export class GatewayProvisioner {
     this.#changed();
     this.#deps.track?.("gateway_credential_synced", { location: location.kind, trigger, result });
     if (result === "unauthorized") this.#deps.onUnauthorized?.();
+    return result;
   }
 
   async #provision(

@@ -304,10 +304,10 @@ export const EVENTS = {
   signed_out: o({ revoked: z.boolean() }),
   /** Someone signed in where an account had been before: whether it was someone else. */
   account_switched: o({ switched: z.boolean() }),
-  /** A cloud gateway credential was brought to a daemon (CYC-579). Never the token, URL, email, name or label. */
+  /** A cloud gateway credential was brought to a daemon (CYC-579 / CYC-586). Never the token, URL, email, name or label. */
   gateway_credential_synced: o({
     location,
-    trigger: z.enum(["connect", "sign_in", "manual"]),
+    trigger: z.enum(["connect", "sign_in", "manual", "auto_heal"]),
     result: z.enum(["ok", "already_synced", "offline", "unauthorized", "unsupported", "failed"]),
   }),
   /** A daemon's gateway credential was removed when the login ended, and whether the server revoked its token. */
@@ -373,6 +373,12 @@ export const EVENTS = {
     trigger: z.enum(["auto", "reconnect", "refresh"]),
     location,
     model_count: count,
+  }),
+  /** A daemon reported a gateway auth failure and the desktop ran its self-heal handler (CYC-586). Never a token, URL or error text. */
+  team_models_healed: o({
+    result: z.enum(["ok", "throttled", "account_disabled", "failed"]),
+    trigger: z.enum(["refresh", "inference"]),
+    location,
   }),
   /** A location's team key was removed (CYC-302). `revoke_result`: whether the key was revoked at the gateway. */
   team_models_cleared: o({

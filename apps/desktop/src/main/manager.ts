@@ -98,12 +98,8 @@ export class ConnectionManager extends LocationActions implements ManagerApi {
   /** What the team models (team-models.ts) need to know of the connections. */
   teamHost() {
     return {
-      connected: () => this.#runtime.connectedIds(),
       clientOf: (locationId: string) => this.#runtime.connectedClient(locationId),
-      describe: (locationId: string) => ({
-        name: this.#runtime.nameOf(locationId),
-        kind: this.#runtime.kindOf(locationId),
-      }),
+      kindOf: (locationId: string) => this.#runtime.kindOf(locationId),
     };
   }
 

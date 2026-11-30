@@ -397,3 +397,36 @@ test("a slow daemon does not hold the sign-out back", async () => {
     { location: "remote", reason: "sign_out", daemon_cleared: false, server_revoked: false },
   ]);
 });
+
+test("syncLocation forces a fresh token for one location with auto_heal trigger", async () => {
+  const t = await setup();
+  await t.provisioner.syncAll("connect", { force: false });
+  const localBefore = (JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token;
+  const remoteBefore = (JSON.parse(readFileSync(t.remote.file, "utf8")) as { token: string }).token;
+
+  const already = await t.provisioner.syncLocation("local", "manual", { force: false });
+  expect(already).toBe("already_synced");
+  expect((JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token).toBe(
+    localBefore,
+  );
+
+  const healed = await t.provisioner.syncLocation("local", "auto_heal", { force: true });
+  expect(healed).toBe("ok");
+  const localAfter = (JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token;
+  const remoteAfter = (JSON.parse(readFileSync(t.remote.file, "utf8")) as { token: string }).token;
+  expect(localAfter).not.toBe(localBefore);
+  expect(remoteAfter).toBe(remoteBefore);
+  expect(syncedEvents(t.tracked).at(-1)).toEqual({
+    location: "local",
+    trigger: "auto_heal",
+    result: "ok",
+  });
+
+  const missing = await t.provisioner.syncLocation("no-such-location", "manual", { force: true });
+  expect(missing).toBe("failed");
+
+  t.gw.store.setUserStatus(t.ada.id, "disabled");
+  const disabled = await t.provisioner.syncLocation("local", "auto_heal", { force: true });
+  expect(disabled).toBe("unauthorized");
+  expect(t.state.unauthorized).toBe(1);
+});
