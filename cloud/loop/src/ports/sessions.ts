@@ -95,10 +95,11 @@ type Turn = {
  * A new session takes Cycle's default mode, which for Claude is `auto`: Claude Code's own classifier answers every
  * request and none reaches `decide`, so this file's rules would never be asked (found in the CYC-445 pilot). In
  * `default` mode what Claude Code does not allow by itself comes here, and these roles are refused without waiting.
- * Dev stays in the agent's default on purpose: under this policy it would wait for a person at every command outside
- * the allowlist. Other agents name their modes differently and are left as they are until mapped.
+ * Codex read-only roles use Codex's native `read-only` sandbox policy (CYC-594). Dev stays in the agent's default on
+ * purpose: under this policy it would wait for a person at every command outside the allowlist. Other agents name
+ * their modes differently and are left as they are until mapped.
  */
-const READ_ONLY_MODES: Record<string, string> = { claude: "default" };
+const READ_ONLY_MODES: Record<string, string> = { claude: "default", codex: "read-only" };
 const READ_ONLY_ROLES: readonly SessionRole[] = [
   "qa",
   "review",

@@ -403,11 +403,12 @@ test("create asks the daemon for the session plugins it is given, by name, and n
 });
 
 // CYC-445 pilot: in Claude's `auto` mode no request reached the policy. The read-only roles are put in `default`.
-test("create puts a Claude session of a read-only role in default mode, and leaves dev alone", async () => {
+// CYC-594: Codex read-only roles enter Codex's native `read-only` sandbox mode.
+test("create puts read-only roles in default mode for Claude and read-only mode for Codex, and leaves dev alone", async () => {
   const fake = fakeAgent({}, { configOptions: [] });
   const { sessions } = await setup(fake);
   const modes = () => fake.log.configs.filter((c) => c.configId === "mode").map((c) => c.value);
-  for (const role of [
+  const readOnlyRoles = [
     "qa",
     "review",
     "research",
@@ -415,26 +416,43 @@ test("create puts a Claude session of a read-only role in default mode, and leav
     "triage",
     "shape",
     "shape_qa",
-  ] as const) {
+    "graph_planner",
+    "operator",
+  ] as const;
+  for (const role of readOnlyRoles) {
     fake.log.configs.length = 0;
     await sessions.create({ role, agent: "claude", title: "t", cwd: "/tmp" });
     expect(modes()).toEqual(["default"]);
+    fake.log.configs.length = 0;
+    await sessions.create({ role, agent: "codex", title: "t", cwd: "/tmp" });
+    expect(modes()).toEqual(["read-only"]);
   }
   fake.log.configs.length = 0;
   await sessions.create({ role: "dev", agent: "claude", title: "t", cwd: "/tmp" });
-  await sessions.create({ role: "qa", agent: "codex", title: "t", cwd: "/tmp" });
+  await sessions.create({ role: "dev", agent: "codex", title: "t", cwd: "/tmp" });
+  await sessions.create({ role: "qa", agent: "fake", title: "t", cwd: "/tmp" });
   expect(modes()).toEqual([]);
 });
 
-test("readOnlyMode maps only the read-only roles of a known agent", () => {
-  expect(readOnlyMode("research", "claude")).toBe("default");
-  // The planning node's roles (CYC-322) too.
-  for (const role of ["triage", "shape", "shape_qa"] as const) {
+test("readOnlyMode maps all 9 read-only roles for Claude and Codex, and leaves dev and unknown agents alone", () => {
+  const readOnlyRoles = [
+    "qa",
+    "review",
+    "research",
+    "research_qa",
+    "triage",
+    "shape",
+    "shape_qa",
+    "graph_planner",
+    "operator",
+  ] as const;
+  for (const role of readOnlyRoles) {
     expect(readOnlyMode(role, "claude")).toBe("default");
-    expect(readOnlyMode(role, "codex")).toBeUndefined();
+    expect(readOnlyMode(role, "codex")).toBe("read-only");
+    expect(readOnlyMode(role, "agy")).toBeUndefined();
   }
   expect(readOnlyMode("dev", "claude")).toBeUndefined();
-  expect(readOnlyMode("qa", "codex")).toBeUndefined();
+  expect(readOnlyMode("dev", "codex")).toBeUndefined();
 });
 
 test("create removes the new session and names the mode when it cannot be set", async () => {

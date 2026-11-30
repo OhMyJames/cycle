@@ -207,7 +207,7 @@ export const claudeHarness: Harness = {
         locateBinary: locateClaudeBinary,
       }),
       ...(log !== undefined ? { log } : {}),
-      env: ({ sessionId, sessionEnv }) => {
+      env: ({ sessionId, sessionEnv, loopRole }) => {
         const runtime = claudeEffectiveRuntime(config.claude, agentSettings).values;
         const sessionEnvFile = writeSessionEnvFile(envFiles, sessionId, sessionEnv);
         return {
@@ -218,6 +218,7 @@ export const claudeHarness: Harness = {
             // The secrets are kept from Claude's file tools always, and from its commands when there is one to keep.
             denyRead: protectedFiles(dataDir),
             sandboxDenied: hasSecrets(dataDir),
+            ...(loopRole !== undefined ? { loopRole } : {}),
             warmStart: runtime.warmStart,
             progressSummaries: runtime.progressSummaries,
             ...(claudeExecutable() !== undefined ? { claudeExecutable: claudeExecutable() } : {}),

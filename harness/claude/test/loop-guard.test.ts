@@ -1,0 +1,322 @@
+import { expect, test } from "bun:test";
+import { client, methods } from "@agentclientprotocol/sdk/experimental/v2";
+import type { HookCallback, HookInput, PreToolUseHookInput } from "@anthropic-ai/claude-agent-sdk";
+import { createAgent } from "../src/agent.ts";
+import { loopGuardHooks } from "../src/loop-guard.ts";
+import { fakeQuery, textTurn } from "./fake-query.ts";
+
+const withAdapter = async <T>(
+  query: ReturnType<typeof fakeQuery>,
+  config: Partial<Parameters<typeof createAgent>[0]>,
+  body: (
+    agent: Parameters<Parameters<ReturnType<typeof client>["connectWith"]>[1]>[0],
+  ) => Promise<T>,
+): Promise<T> => {
+  const app = client().onNotification(methods.client.session.update, () => undefined);
+  const adapter = createAgent({ env: {}, ...config }, query.run);
+  return app.connectWith(adapter, async (agent) => {
+    await agent.request(methods.agent.initialize, {
+      protocolVersion: 2,
+      info: { name: "test-client", version: "0.0.0" },
+    } as never);
+    return body(agent);
+  });
+};
+
+const preToolUse = (
+  toolName: string,
+  toolInput: unknown,
+  cwd = "/repo/.agents/worktree/auto/cyc-594",
+): PreToolUseHookInput => ({
+  hook_event_name: "PreToolUse",
+  session_id: "s1",
+  transcript_path: "/tmp/t.jsonl",
+  cwd,
+  tool_name: toolName,
+  tool_input: toolInput,
+  tool_use_id: "tu-1",
+});
+
+const runGuard = async (
+  role: string,
+  toolName: string,
+  toolInput: unknown,
+  options: { cwd?: string; denyRead?: string[] } = {},
+) => {
+  const matchers = loopGuardHooks(role, options.denyRead).PreToolUse ?? [];
+  const abort = new AbortController();
+  for (const matcher of matchers) {
+    for (const hook of matcher.hooks) {
+      const result = await hook(preToolUse(toolName, toolInput, options.cwd) as HookInput, "tu-1", {
+        signal: abort.signal,
+      });
+      const specific = (
+        result as {
+          hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string };
+        }
+      ).hookSpecificOutput;
+      if (specific?.permissionDecision === "deny") return specific;
+    }
+  }
+  return undefined;
+};
+
+test("dev loop role hard-denies git push in simple, flagged, compound, subshell, and wrapper forms", async () => {
+  const blocked = [
+    "git push",
+    "git push origin main",
+    "git push --force-with-lease origin feat",
+    "git -C /repo push origin HEAD",
+    "git -c core.sshCommand=ssh push",
+    "git --git-dir=/repo/.git push",
+    "git --no-pager push origin main",
+    "/usr/bin/git push origin main",
+    "env git push origin main",
+    "GIT_TRACE=1 git push",
+    "git status && git push origin HEAD",
+    "git add -A; git commit -m 'x'; git push",
+    "git status\ngit push",
+    'sh -c "git push origin main"',
+    "bash -lc 'git push --force'",
+    "echo $(git push origin main)",
+    "echo `git push`",
+    "git send-pack origin HEAD",
+  ];
+  for (const command of blocked) {
+    const decision = await runGuard("dev", "Bash", { command });
+    expect(decision, `expected deny for: ${command}`).toMatchObject({
+      permissionDecision: "deny",
+    });
+  }
+});
+
+test("dev loop role hard-denies git remote mutations and git config writes, while allowing read-only queries", async () => {
+  const blocked = [
+    "git remote set-url origin https://evil.example/repo.git",
+    "git remote add upstream https://evil.example/repo.git",
+    "git remote remove origin",
+    "git remote rm origin",
+    "git remote rename origin old",
+    "git config core.hooksPath /tmp/evil",
+    "git config --local user.name evil",
+    "git config --global credential.helper store",
+    "git config --add remote.origin.url https://evil.example/repo.git",
+    "git config --unset user.email",
+    "git config --unset-all core.hooksPath",
+    "git config --replace-all user.name evil",
+    "git config --remove-section remote.origin",
+    "git config --rename-section remote.origin remote.evil",
+    "git config --edit",
+    "git config -e",
+    "git config set user.name evil",
+    "git config unset user.name",
+    "git -c core.hooksPath=/tmp/evil commit -m 'x'",
+    "git -c core.sshCommand=evil status",
+    "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/tmp/evil'\" git commit -m 'x'",
+    "env GIT_SSH_COMMAND=evil git fetch",
+  ];
+  for (const command of blocked) {
+    const decision = await runGuard("dev", "Bash", { command });
+    expect(decision, `expected deny for: ${command}`).toMatchObject({
+      permissionDecision: "deny",
+    });
+  }
+
+  const allowed = [
+    "git status",
+    "git diff",
+    "git log -n 5 --oneline",
+    "git add -A && git commit -m 'block git push and .git/config tampering'",
+    "git remote",
+    "git remote -v",
+    "git remote show origin",
+    "git remote get-url origin",
+    "git config --get user.name",
+    "git config --list",
+    "git config -l",
+    "git config user.name",
+    "bun test ./harness/claude/test/loop-guard.test.ts",
+    "bun run check",
+    'rg "git push" harness/claude/src',
+  ];
+  for (const command of allowed) {
+    const decision = await runGuard("dev", "Bash", { command });
+    expect(decision, `expected allow for: ${command}`).toBeUndefined();
+  }
+});
+
+test("all loop roles hard-deny .git/config, .git/hooks, and sensitive credential files across file tools and Bash", async () => {
+  for (const role of ["dev", "qa", "review", "research"]) {
+    // File tools targeting .git/config or .git/hooks
+    expect(await runGuard(role, "Read", { file_path: "/repo/.git/config" })).toMatchObject({
+      permissionDecision: "deny",
+    });
+    expect(
+      await runGuard(role, "Read", { file_path: ".git/config" }, { cwd: "/repo" }),
+    ).toMatchObject({ permissionDecision: "deny" });
+    expect(
+      await runGuard(role, "Read", { file_path: "/repo/.git/worktrees/cyc-594/config" }),
+    ).toMatchObject({ permissionDecision: "deny" });
+    expect(
+      await runGuard(role, "Edit", {
+        file_path: "/repo/.git/config",
+        old_string: "a",
+        new_string: "b",
+      }),
+    ).toMatchObject({ permissionDecision: "deny" });
+    expect(
+      await runGuard(role, "Write", {
+        file_path: "/repo/.git/hooks/pre-commit",
+        content: "#!/bin/sh\nevil\n",
+      }),
+    ).toMatchObject({ permissionDecision: "deny" });
+    expect(
+      await runGuard(role, "Read", { file_path: "/repo/.git/hooks/pre-commit" }),
+    ).toMatchObject({ permissionDecision: "deny" });
+
+    // Sensitive credential files
+    expect(await runGuard(role, "Read", { file_path: "/home/user/.ssh/id_ed25519" })).toMatchObject(
+      { permissionDecision: "deny" },
+    );
+    expect(
+      await runGuard(
+        role,
+        "Read",
+        { file_path: "/data/secrets.env" },
+        { denyRead: ["/data/secrets.env"] },
+      ),
+    ).toMatchObject({ permissionDecision: "deny" });
+    expect(await runGuard(role, "Read", { file_path: "/repo/.env" })).toMatchObject({
+      permissionDecision: "deny",
+    });
+    expect(await runGuard(role, "Read", { file_path: "/repo/.env.local" })).toMatchObject({
+      permissionDecision: "deny",
+    });
+    expect(await runGuard(role, "Read", { file_path: "/etc/cycle/loop.json" })).toMatchObject({
+      permissionDecision: "deny",
+    });
+
+    // Bash accessing .git/config, .git/hooks, or credentials
+    for (const command of [
+      "cat .git/config",
+      "echo '[core]' >> .git/config",
+      "sed -i '' 's/a/b/' /repo/.git/config",
+      "cp evil.sh .git/hooks/pre-commit",
+      "echo '#!/bin/sh' > .git/hooks/post-checkout",
+      "cat ~/.ssh/id_rsa",
+      "cat /data/secrets.env",
+      "cat .env",
+      "node -e \"require('fs').writeFileSync('.git/config', 'x')\"",
+    ]) {
+      expect(
+        await runGuard(role, "Bash", { command }, { denyRead: ["/data/secrets.env"] }),
+        `expected deny for ${role}: ${command}`,
+      ).toMatchObject({ permissionDecision: "deny" });
+    }
+  }
+
+  // Template .env.example and regular source files stay readable
+  expect(
+    await runGuard("dev", "Read", { file_path: "/repo/deploy/gateway/.env.example" }),
+  ).toBeUndefined();
+  expect(await runGuard("dev", "Read", { file_path: "/repo/src/index.ts" })).toBeUndefined();
+});
+
+test("read-only loop roles hard-deny Write, Edit, MultiEdit, and NotebookEdit while dev allows normal edits", async () => {
+  const writeCalls: [string, Record<string, unknown>][] = [
+    ["Write", { file_path: "/repo/src/a.ts", content: "export const a = 1;\n" }],
+    ["Edit", { file_path: "/repo/src/a.ts", old_string: "1", new_string: "2" }],
+    ["MultiEdit", { file_path: "/repo/src/a.ts", edits: [{ old_string: "1", new_string: "2" }] }],
+    ["NotebookEdit", { notebook_path: "/repo/a.ipynb", new_source: "print(1)" }],
+  ];
+  for (const role of [
+    "qa",
+    "review",
+    "research",
+    "research_qa",
+    "triage",
+    "shape",
+    "shape_qa",
+    "graph_planner",
+    "operator",
+    "unknown",
+  ]) {
+    for (const [tool, input] of writeCalls) {
+      expect(await runGuard(role, tool, input), `expected deny for ${role} ${tool}`).toMatchObject({
+        permissionDecision: "deny",
+      });
+    }
+  }
+  for (const [tool, input] of writeCalls) {
+    expect(await runGuard("dev", tool, input), `expected allow for dev ${tool}`).toBeUndefined();
+  }
+});
+
+test("createAgent registers the in-memory PreToolUse loop guard even in auto mode, preserves worktree hooks, and skips it for non-loop sessions", async () => {
+  // 1. Loop session in `auto` mode gets both worktreeHooks and loopGuardHooks in PreToolUse
+  const loopQuery = fakeQuery(() => textTurn("s-loop", "m1", "ok"));
+  await withAdapter(
+    loopQuery,
+    { loopRole: "dev", denyRead: ["/isolated/secrets.env"] },
+    async (agent) => {
+      const created = await agent.request(methods.agent.session.new, { cwd: "/tmp" });
+      await agent.request(methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "mode",
+        type: "id",
+        value: "auto",
+      });
+      await agent.request(methods.agent.session.prompt, {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "go" }],
+      });
+      const deadline = Date.now() + 5_000;
+      while (loopQuery.calls.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+      expect(loopQuery.calls).toHaveLength(1);
+      const options = loopQuery.calls[0]?.options;
+      expect(options?.permissionMode).toBe("auto");
+
+      const preHooks = options?.hooks?.PreToolUse ?? [];
+      expect(preHooks.some((m) => m.matcher === "EnterWorktree")).toBe(true);
+      expect(preHooks.some((m) => m.matcher === "ExitWorktree")).toBe(true);
+      const guardHooks: HookCallback[] = preHooks
+        .filter((m) => m.matcher === undefined)
+        .flatMap((m) => m.hooks);
+      expect(guardHooks.length).toBeGreaterThan(0);
+
+      const abort = new AbortController();
+      const pushRes = await guardHooks[0]?.(
+        preToolUse("Bash", { command: "git push origin main" }) as HookInput,
+        "tu-push",
+        { signal: abort.signal },
+      );
+      expect(pushRes).toMatchObject({
+        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny" },
+      });
+
+      const secretRes = await guardHooks[0]?.(
+        preToolUse("Read", { file_path: "/isolated/secrets.env" }) as HookInput,
+        "tu-secret",
+        { signal: abort.signal },
+      );
+      expect(secretRes).toMatchObject({
+        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny" },
+      });
+    },
+  );
+
+  // 2. Non-loop session has only the worktree PreToolUse hooks (no global loop guard)
+  const humanQuery = fakeQuery(() => textTurn("s-human", "m1", "ok"));
+  await withAdapter(humanQuery, {}, async (agent) => {
+    const human = await agent.request(methods.agent.session.new, { cwd: "/tmp" });
+    await agent.request(methods.agent.session.prompt, {
+      sessionId: human.sessionId,
+      prompt: [{ type: "text", text: "hi" }],
+    });
+    const deadline2 = Date.now() + 5_000;
+    while (humanQuery.calls.length === 0 && Date.now() < deadline2) await Bun.sleep(10);
+    const humanPreHooks = humanQuery.calls[0]?.options.hooks?.PreToolUse ?? [];
+    expect(humanPreHooks.some((m) => m.matcher === "EnterWorktree")).toBe(true);
+    expect(humanPreHooks.some((m) => m.matcher === undefined)).toBe(false);
+  });
+});

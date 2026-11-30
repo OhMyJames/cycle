@@ -41,6 +41,11 @@ export type AdapterConfig = {
    * (no bubblewrap on Linux) the commands run as before: `failIfUnavailable` is off, so a session is not lost to it.
    */
   sandboxDenied?: boolean;
+  /**
+   * Present when the session belongs to an automated Loop (`origin.kind === "loop"`): the loop role name
+   * (`"dev"`, `"qa"`, `"review"`, etc.). Activates the in-memory `PreToolUse` loop guard (CYC-594).
+   */
+  loopRole?: string;
   /** The SDK's own binary is used when this is absent. */
   claudeExecutable?: string;
   /**

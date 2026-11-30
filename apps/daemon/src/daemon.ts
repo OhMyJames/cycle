@@ -1029,7 +1029,10 @@ export class Daemon {
     // since it is that much of the way there. Only a new session without environment variables: one resumed, or one whose
     // commands need per-session launch variables (e.g. agy's ZDOTDIR/BASH_ENV, CYC-314), launches with its own context.
     const sessionEnv = commandVariables(session.entry);
-    const canTakeStandby = mode === "new" && Object.keys(sessionEnv).length === 0;
+    const loopRole =
+      session.entry.origin?.kind === "loop" ? (session.entry.origin.role ?? "unknown") : undefined;
+    const canTakeStandby =
+      mode === "new" && Object.keys(sessionEnv).length === 0 && loopRole === undefined;
     if (canTakeStandby) await this.#standbyStarting.get(session.entry.agent);
     const ahead = canTakeStandby ? this.#takeStandby(session.entry.agent) : undefined;
     if (ahead !== undefined) this.#log.info("agent_standby_taken", { agent: session.entry.agent });
@@ -1039,7 +1042,7 @@ export class Daemon {
         definition,
         handlers,
         // Its environment's variables, for the commands it runs (docs/protocol.md §6 "环境").
-        { sessionId: session.id, sessionEnv },
+        { sessionId: session.id, sessionEnv, ...(loopRole !== undefined ? { loopRole } : {}) },
       ));
     ahead?.adopt(handlers);
     connected = link;
