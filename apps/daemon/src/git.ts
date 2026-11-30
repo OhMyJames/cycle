@@ -1,8 +1,8 @@
 // Git, as the daemon runs it to look at a session's folder: only for a repository the person trusts, since a repository's
 // own configuration can make git run commands (.agents/notes/2026-11-22-files-and-diff-sources.md), and even then with
 // what can be turned off turned off, an environment it is given rather than the daemon's, and a time limit.
-import { lstat, readdir, realpath } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { dirname, join, sep } from "node:path";
 
 /** What git may run for: a listing waits on it. */
 const TIME_LIMIT_MS = 5_000;
@@ -178,13 +178,36 @@ export const worktreeRootsOf = async (
   const paths: string[] = [];
   for (const block of text.split("\0\0")) {
     let path: string | undefined;
-    let bare = false;
+    let skip = false;
     for (const line of block.split("\0")) {
       if (line.startsWith("worktree ")) path = line.slice(9);
-      else if (line === "bare") bare = true;
+      // A bare repository has no files; a prunable entry is one whose folder git cannot find: neither is a root.
+      else if (line === "bare" || line === "prunable" || line.startsWith("prunable ")) skip = true;
     }
-    if (path !== undefined && !bare) paths.push(path);
+    if (path !== undefined && !skip) paths.push(path);
   }
   const resolved = await Promise.all(paths.map((p) => realpath(p).catch(() => undefined)));
-  return [...new Set(resolved.filter((p): p is string => p !== undefined))];
+  const roots = [...new Set(resolved.filter((p): p is string => p !== undefined))];
+  // The first entry is the main checkout; every other root must point back at an entry git itself keeps for it.
+  const main = roots[0];
+  if (main === undefined) return [];
+  const registry = await realpath(join(main, ".git", "worktrees")).catch(() => undefined);
+  const verified = await Promise.all(
+    roots.slice(1).map(async (root) => ((await linksBack(root, registry)) ? root : undefined)),
+  );
+  return [main, ...verified.filter((p): p is string => p !== undefined)];
+};
+
+/**
+ * A linked worktree has a `.git` file reading `gitdir: <main>/.git/worktrees/<name>`. The registry entry alone is
+ * something an agent can write, so a root counts only if its own `.git` is such a file naming an entry in the registry.
+ */
+const linksBack = async (root: string, registry: string | undefined): Promise<boolean> => {
+  if (registry === undefined) return false;
+  const file = await lstat(join(root, ".git")).catch(() => undefined);
+  if (file === undefined || !file.isFile()) return false;
+  const line = (await readFile(join(root, ".git"), "utf8").catch(() => "")).split("\n")[0] ?? "";
+  if (!line.startsWith("gitdir: ")) return false;
+  const entry = await realpath(line.slice(8).trim()).catch(() => undefined);
+  return entry?.startsWith(registry + sep) === true;
 };

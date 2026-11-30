@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { agySessionArtifactDir } from "../src/agy-agent.ts";
@@ -419,6 +419,60 @@ test("_cycle/fs/read reads files from another worktree of the same trusted repos
       text: "# Main Only\n",
       next: null,
     });
+  } finally {
+    await disposeBase();
+  }
+});
+
+test("_cycle/fs/read ignores forged or prunable worktree entries and prefers the most recently written copy", async () => {
+  const { dir: base, dispose: disposeBase } = await tempDir();
+  try {
+    const baseReal = await realpath(base);
+    const mainRepo = join(baseReal, "cycle");
+    const wtOld = join(baseReal, "wt-old");
+    const wtNew = join(baseReal, "wt-new");
+    const wtGone = join(baseReal, "wt-gone");
+    const victim = join(baseReal, "victim");
+    await mkdir(mainRepo, { recursive: true });
+    await mkdir(join(victim, ".git"), { recursive: true });
+    await writeFile(join(victim, "secret.txt"), "top-secret\n");
+    await writeFile(join(mainRepo, "README.md"), "# Main\n");
+    gitIn(mainRepo, "init", "-q");
+    gitIn(mainRepo, "add", "README.md");
+    gitIn(mainRepo, "commit", "-q", "-m", "init");
+    gitIn(mainRepo, "worktree", "add", "-q", "-b", "old", wtOld);
+    gitIn(mainRepo, "worktree", "add", "-q", "-b", "new", wtNew);
+    gitIn(mainRepo, "worktree", "add", "-q", "-b", "gone", wtGone);
+    await writeFile(join(wtOld, "note.md"), "old\n");
+    await writeFile(join(wtNew, "note.md"), "new\n");
+    await utimes(join(wtOld, "note.md"), new Date(2020, 0, 1), new Date(2020, 0, 1));
+    await writeFile(join(wtGone, "gone.md"), "gone\n");
+
+    // Forged entry: the registry says `victim` is a worktree, but its `.git` is not a file pointing back.
+    const registry = join(mainRepo, ".git", "worktrees");
+    const forged = join(registry, "forged");
+    await mkdir(forged, { recursive: true });
+    await writeFile(join(forged, "gitdir"), `${join(victim, ".git")}\n`);
+    await writeFile(join(forged, "HEAD"), "ref: refs/heads/old\n");
+    await writeFile(join(forged, "commondir"), "../..\n");
+    // Prunable entry: its folder is gone, so git marks it prunable.
+    await rm(wtGone, { recursive: true, force: true });
+    expect((await readdir(registry)).length).toBe(4);
+
+    const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
+    open.push(daemon);
+    const c = await connectClient(daemon);
+    const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: mainRepo });
+    await c.agent.request("_cycle/trust/set" as never, { path: mainRepo, trusted: true } as never);
+    const read = (path: string) =>
+      c.agent.request("_cycle/fs/read" as never, { sessionId, path } as never);
+
+    // Both real worktrees hold note.md: the newer one is read.
+    expect(await read("note.md")).toMatchObject({ kind: "text", text: "new\n" });
+    // A forged registry entry does not make its target readable.
+    await expect(read("secret.txt")).rejects.toMatchObject({ code: -32002 });
+    // A prunable entry is no root either.
+    await expect(read("gone.md")).rejects.toMatchObject({ code: -32002 });
   } finally {
     await disposeBase();
   }

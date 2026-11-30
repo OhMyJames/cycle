@@ -390,6 +390,8 @@ const resolveInWorktrees = async (
   }
   const relFromOwn =
     ownWorktree !== undefined && ownWorktree !== root ? relative(ownWorktree, root) : "";
+  // Several worktrees may hold the path: the most recently written wins, the file an agent has just produced.
+  let best: { real: string; mtimeMs: number } | undefined;
   for (const wt of worktrees) {
     if (wt === root || wt === ownWorktree) continue;
     const candidates =
@@ -398,17 +400,21 @@ const resolveInWorktrees = async (
         : [join(wt, ...segments)];
     for (const candidate of candidates) {
       let real: string;
+      let mtimeMs: number;
       try {
         real = await realpath(candidate);
+        mtimeMs = (await stat(real)).mtimeMs;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === "ENOENT" || code === "ENOTDIR") continue;
         throw refused(path, "unreadable", "It cannot be read");
       }
       if (!boundary.contains(real)) throw refused(path, "outside", OUTSIDE_FOLDER);
-      return { boundary, real };
+      if (best === undefined || mtimeMs > best.mtimeMs) best = { real, mtimeMs };
+      break;
     }
   }
+  if (best !== undefined) return { boundary, real: best.real };
   throw notFound(path);
 };
 
