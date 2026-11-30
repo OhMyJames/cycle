@@ -65,6 +65,10 @@ test("_cycle/worktree/verify validates argv, runKey, timeoutMs, and result", () 
     timeoutMs: 60_000,
   };
   expect(worktreeVerify.params.parse(valid)).toEqual(valid);
+  // 240 minutes matches Loop's TuningSchema.commandTimeoutMinutes max.
+  expect(worktreeVerify.params.parse({ ...valid, timeoutMs: 240 * 60_000 }).timeoutMs).toBe(
+    240 * 60_000,
+  );
   expect(worktreeVerify.result.parse({ code: 0, output: "ok", timedOut: false })).toEqual({
     code: 0,
     output: "ok",
@@ -81,6 +85,7 @@ test("_cycle/worktree/verify validates argv, runKey, timeoutMs, and result", () 
     { ...valid, runKey: "x".repeat(65) },
     { ...valid, timeoutMs: 0 },
     { ...valid, timeoutMs: -10 },
+    { ...valid, timeoutMs: 240 * 60_000 + 1 },
     { ...valid, cwd: "" },
   ]) {
     expect(worktreeVerify.params.safeParse(bad).success).toBe(false);
@@ -178,6 +183,10 @@ test("_cycle/worktree/git validates all query, maintenance, conflict, and bundle
     {
       params: { op: "stage", cwd, files: ["a.ts"] },
       result: { op: "stage", ok: true },
+    },
+    {
+      params: { op: "stage", cwd, files: ["a.ts"], timeoutMs: 240 * 60_000 },
+      result: { op: "stage", ok: false, error: "git add failed" },
     },
     { params: { op: "commit_merge", cwd }, result: { op: "commit_merge", ok: true } },
     {

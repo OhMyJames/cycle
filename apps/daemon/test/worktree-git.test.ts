@@ -512,4 +512,54 @@ test("_cycle/worktree/context stages/cleans read-only files, reads text, checks 
   await expect(
     contextCall(c, { op: "read_text", cwd: repo, path: "shared.txt" }),
   ).rejects.toMatchObject({ code: -32602, data: { reason: "not_a_worktree" } });
+
+  // FIFO at a worktree path is rejected immediately without hanging open().
+  const fifoPath = join(wt.path, "named-pipe.txt");
+  const mkfifo = Bun.spawnSync(["mkfifo", fifoPath]);
+  expect(mkfifo.exitCode).toBe(0);
+  await expect(
+    contextCall(c, { op: "read_text", cwd: wt.path, path: "named-pipe.txt" }),
+  ).rejects.toMatchObject({ code: -32602, data: { reason: "invalid_path" } });
+}, 10_000);
+
+test("_cycle/worktree/git stage returns ok:false on git add failure and remove refuses unrelated branches", async () => {
+  const { repo } = await setupRepo();
+  gitIn(repo, "branch", "feat/unrelated");
+  const wt = await createWorktree(repo, { name: "auto/cyc-101", base: "refs/remotes/origin/main" });
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
+  open.push(daemon);
+  const c = await connectClient(daemon);
+
+  // Staging a nonexistent path returns soft ok:false instead of throwing INTERNAL_ERROR.
+  const staged = await gitCall(c, { op: "stage", cwd: wt.path, files: ["does-not-exist.ts"] });
+  expect(staged).toMatchObject({ op: "stage", ok: false });
+
+  // remove refuses to delete unrelated local branches (main or arbitrary branches).
+  for (const forbidden of ["main", "feat/unrelated"]) {
+    await expect(
+      gitCall(c, {
+        op: "remove",
+        repoRoot: repo,
+        worktree: wt.path,
+        branches: [forbidden],
+        force: true,
+      }),
+    ).rejects.toMatchObject({ code: -32602, data: { reason: "invalid_path" } });
+  }
+  expect(existsSync(wt.path)).toBe(true);
+  expect(gitIn(repo, "branch", "--list", "feat/unrelated").trim()).toBe("feat/unrelated");
+  expect(gitIn(repo, "branch", "--list", "main").trim()).toContain("main");
+
+  // Removing with the worktree's own branch succeeds.
+  expect(
+    await gitCall(c, {
+      op: "remove",
+      repoRoot: repo,
+      worktree: wt.path,
+      branches: ["worktree-auto/cyc-101"],
+      force: true,
+    }),
+  ).toEqual({ op: "remove", status: "removed" });
+  expect(existsSync(wt.path)).toBe(false);
+  expect(gitIn(repo, "branch", "--list", "worktree-auto/cyc-101").trim()).toBe("");
 });

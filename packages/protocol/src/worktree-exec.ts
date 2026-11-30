@@ -11,9 +11,11 @@ export const WORKTREE_BUNDLE_MAX_BASE64 = Math.ceil(WORKTREE_BUNDLE_MAX_BYTES / 
 export const WORKTREE_CONTEXT_MAX_BYTES = 4 * 1024 * 1024;
 /** Maximum byte length readable via `_cycle/worktree/context` `read_text` (512 KiB). */
 export const WORKTREE_READ_TEXT_MAX_BYTES = 512 * 1024;
+/** Maximum timeout allowed for `_cycle/worktree/verify` and `_cycle/worktree/git` (240 minutes, matching Loop tuning). */
+export const WORKTREE_TIMEOUT_MAX_MS = 240 * 60_000;
 
 const WorktreePathSchema = z.string().min(1).max(4096);
-const TimeoutMsSchema = z.number().int().min(1).max(3_600_000);
+const TimeoutMsSchema = z.number().int().min(1).max(WORKTREE_TIMEOUT_MAX_MS);
 
 const safeKey = (label: string) =>
   z
@@ -356,7 +358,7 @@ export const WorktreeGitResultSchema = z.union([
       output: z.string(),
     }),
   ]),
-  z.object({ op: z.literal("stage"), ok: z.literal(true) }),
+  doneResult("stage"),
   doneResult("commit_merge"),
   z.object({ op: z.literal("conflict_probe"), files: z.array(z.string()) }),
   z.object({ op: z.literal("import_bundle"), updated: z.number().int().nonnegative() }),

@@ -712,3 +712,351 @@ test("dev flow in daemon mode runs verify via workspace.verify without local exe
   await pipeline.step();
   expect(removeCalls).toEqual([{ worktree: daemonWt, runKey: "CYC-201" }]);
 });
+
+test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in checkPaths, and maps RPC errors to soft defaults", async () => {
+  const { daemonRepo, sessions, workspace } = await setupRealDaemonEnv();
+  const atRoot = { cwd: daemonRepo, timeoutMs: 240 * 60_000 };
+  expect((await workspace.fetchMain(atRoot)).code).toBe(0);
+  const created = await sessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "[CYC-596] Dev",
+    cwd: daemonRepo,
+    worktree: { base: "origin/main", name: "auto/cyc-596" },
+  });
+  const atMax = { cwd: created.cwd, timeoutMs: 240 * 60_000 };
+  expect((await workspace.head(atMax)).ok).toBe(true);
+  expect(
+    (await workspace.verify?.(atMax, "CYC-596", ["bun", "-e", "console.log('ok')"]))?.code,
+  ).toBe(0);
+  expect(await workspace.checkPaths?.(created.cwd, [".", "src/app.ts", "../escape"])).toEqual({
+    ".": true,
+    "src/app.ts": true,
+    "../escape": false,
+  });
+
+  // Soft defaults on RPC failure (matching local gitWorkspace non-throwing contract).
+  const failingWs = daemonWorkspace({
+    client: {
+      capabilities: { worktreeExec: true },
+      worktreeVerify: async () => {
+        throw new Error("rpc boom");
+      },
+      worktreeGit: async () => {
+        throw new Error("rpc boom");
+      },
+      worktreeContext: async () => {
+        throw new Error("rpc boom");
+      },
+    },
+    exec: runCommand,
+    env: {},
+    repoRoot: daemonRepo,
+    stateDir: join(baseDir, "failing-state"),
+  });
+  const at = { cwd: created.cwd, timeoutMs: 5_000 };
+  expect(await failingWs.diff(at, "origin/main")).toBe("");
+  expect(await failingWs.changedFiles(at, "origin/main")).toEqual([]);
+  expect(await failingWs.log(at, "origin/main")).toBe("");
+  expect(await failingWs.commitSubjects(at, "origin/main")).toBe("");
+  expect(await failingWs.snapshot(at)).toBe("\n");
+  await expect(failingWs.checkpoint(at, "msg")).resolves.toBeUndefined();
+  expect(await failingWs.mergeInProgress(at)).toBe(false);
+  expect(await failingWs.isAncestor(at, "origin/main")).toBe(false);
+  expect(await failingWs.unmergedFiles(at)).toEqual([]);
+  expect(await failingWs.theirCommits(at, "a".repeat(40), "origin/main", ["a.ts"])).toEqual([]);
+  expect(await failingWs.conflictMarkers(at, ["a.ts"])).toEqual({
+    kind: "error",
+    output: "rpc boom",
+  });
+  await expect(failingWs.stage(at, ["a.ts"])).resolves.toBeUndefined();
+  expect(await failingWs.conflictProbe(at, "origin/main")).toEqual([]);
+  expect(await failingWs.nodeModulesDirs(at)).toEqual({ ok: false, reason: "status_failed" });
+}, 30_000);
+
+test("PlanFlow in daemon mode preserves staged bodiesDir on resumed shaping round and accepts bun test ./", async () => {
+  const stateDir = join(baseDir, "plan-resume-state");
+  const clock = new Date("2026-11-30T04:30:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false);
+  const tracker = new FakeTracker([
+    issue({
+      id: 102,
+      number: 102,
+      key: "CYC-102",
+      title: "Needs shaping after restart",
+      description: "Make something clear",
+      columnId: 21,
+      labelIds: [],
+      typeId: 20,
+    }),
+  ]);
+  const daemonWtPath = "/nonexistent/daemon-repo/.agents/worktree/plan-2026-11-30T04-30-00-000Z";
+  const stagedBodiesDir = "/daemon-data/executor-context/plan-2026-11-30T04-30-00-000Z";
+
+  // Seed an open round resumed directly in "shaping" (as after a process restart following triage).
+  await store.savePlan({
+    id: "2026-11-30T04-30-00-000Z",
+    startedAt: clock.toISOString(),
+    updatedAt: clock.toISOString(),
+    phase: "shaping",
+    worktree: daemonWtPath,
+    bodiesDir: stagedBodiesDir,
+    triageSessionId: "s-triage-1",
+    candidates: ["CYC-102"],
+    triage: {
+      categories: { "CYC-102": "能做" },
+      priorities: { "CYC-102": "medium" },
+      order: ["CYC-102"],
+      reasons: { "CYC-102": "ready" },
+      questions: {},
+    },
+    queue: [
+      {
+        key: "CYC-102",
+        issueId: 102,
+        number: 102,
+        hash: "",
+        state: "waiting",
+        round: 0,
+        shapeSessionId: null,
+        qaSessionId: null,
+        stoppedReason: null,
+        originalCommented: false,
+        rewritten: false,
+        before: null,
+        created: [],
+        pendingCreate: null,
+        linked: false,
+        notesCommented: false,
+        labelled: false,
+        findings: null,
+        output: null,
+        linkedCount: 0,
+        questions: null,
+        askCommented: false,
+        askLabelled: false,
+        stopCommented: false,
+      },
+    ],
+    triageRound: 0,
+    triageFindings: null,
+    triageDone: {},
+    stoppedReason: null,
+    endedAt: null,
+  });
+  await store.savePlanIndex({
+    open: "2026-11-30T04-30-00-000Z",
+    lastCheckedAt: null,
+    lastEndedAt: null,
+    snapshot: null,
+    leftovers: [],
+  });
+
+  const sessions = new FakeSessions(
+    {
+      dev: [],
+      qa: [],
+      shape: [
+        done(
+          `<title>Clear shaped title</title>\n<description>Opening sentence explaining what and why.\n\n${readyDescription.replace("bun test cloud/loop/test/a.test.ts", "bun test ./")}</description>\n<notes>Shaped clearly.</notes>`,
+        ),
+      ],
+      shape_qa: [done(PASS)],
+    },
+    daemonWtPath,
+  );
+
+  const ws: Workspace = {
+    fetchMain: async () => ({ code: 0, output: "", timedOut: false }),
+    push: async () => ({ code: 0, output: "", timedOut: false }),
+    fetchPrBranch: async () => ({ code: 0, output: "", timedOut: false }),
+    head: async () => ({ ok: true, sha: "a".repeat(40) }),
+    diff: async () => "",
+    changedFiles: async () => [],
+    log: async () => "",
+    commitSubjects: async () => "",
+    snapshot: async () => "clean",
+    status: async () => ({ ok: true, porcelain: "" }),
+    checkpoint: async () => {},
+    mergeInProgress: async () => false,
+    mergeMain: async () => ({ ok: true }),
+    abortMerge: async () => ({ ok: true }),
+    resetHard: async () => ({ ok: true }),
+    isAncestor: async () => true,
+    unmergedFiles: async () => [],
+    theirCommits: async () => [],
+    conflictMarkers: async () => ({ kind: "clean" }),
+    stage: async () => {},
+    commitMerge: async () => ({ ok: true }),
+    conflictProbe: async () => [],
+    install: async () => ({ ok: true }),
+    nodeModulesDirs: async () => ({ ok: true, dirs: [] }),
+    releaseNodeModules: async () => ({ ok: true }),
+    freeKb: async () => 1000,
+    remove: async () => "removed",
+    configClean: async () => ({ ok: true }),
+    stageContext: async (scope) => `/daemon-data/executor-context/${scope}`,
+    cleanContext: async () => {},
+    readText: async () => "## 标题\n标题规则\n\n## 正文\n正文规则\n\n## 拆分一张工单\n拆分规则\n",
+    checkPaths: async (_cwd, paths) => Object.fromEntries(paths.map((p) => [p, p === "."])),
+  };
+
+  const pipeline = new Pipeline({
+    config: config({
+      repoRoot: "/nonexistent/daemon-repo",
+      stateDir,
+      workspaceMode: "daemon",
+      planning: {
+        labels: { pending: 40, awaitingAnswer: 41, skip: 42, fullProcess: null },
+        backlogColumn: 21,
+        epicTypeId: 17,
+        templates: { feature: "## 验收标准\n", bug: "## 现象\n" },
+        maxPending: 5,
+        intervalMinutes: 30,
+        maxSplit: 4,
+      },
+    }),
+    tracker,
+    sessions,
+    exec: async () => {
+      throw new Error("unexpected local exec");
+    },
+    workspace: ws,
+    store,
+    clock: { now: () => clock },
+    log: () => {},
+    env: {},
+    planInIntake: true,
+  });
+
+  const step = await pipeline.step();
+  expect(step.status).toBe("planned");
+  // Both shape and shape_qa turns must receive the staged bodiesDir in readRoots!
+  expect(sessions.prompts.length).toBeGreaterThanOrEqual(2);
+  for (const turn of sessions.prompts) {
+    expect(turn.readRoots).toContain(stagedBodiesDir);
+  }
+});
+
+test("PlanFlow in daemon mode replaces stale triageSessionId when creating detached worktree instead of dropping the new session", async () => {
+  const stateDir = join(baseDir, "plan-triage-orphan-state");
+  const clock = new Date("2026-11-30T04:45:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false);
+  const tracker = new FakeTracker([
+    issue({
+      id: 103,
+      number: 103,
+      key: "CYC-103",
+      title: "Needs triage",
+      description: "Make something clear",
+      columnId: 21,
+      labelIds: [],
+      typeId: 20,
+    }),
+  ]);
+  const daemonWtPath = "/nonexistent/daemon-repo/.agents/worktree/plan-2026-11-30T04-45-00-000Z";
+  // Round has worktree: null but a stale triageSessionId: creating the detached worktree makes a new session which must be used, not dropped.
+  await store.savePlan({
+    id: "2026-11-30T04-45-00-000Z",
+    startedAt: clock.toISOString(),
+    updatedAt: clock.toISOString(),
+    phase: "triage",
+    worktree: null,
+    triageSessionId: "stale-triage-session",
+    candidates: ["CYC-103"],
+    triage: null,
+    queue: [],
+    triageRound: 0,
+    triageFindings: null,
+    triageDone: {},
+    stoppedReason: null,
+    endedAt: null,
+  });
+  await store.savePlanIndex({
+    open: "2026-11-30T04-45-00-000Z",
+    lastCheckedAt: null,
+    lastEndedAt: null,
+    snapshot: null,
+    leftovers: [],
+  });
+  const sessions = new FakeSessions(
+    {
+      dev: [],
+      qa: [],
+      triage: [
+        done(
+          '<triage>\n{"key":"CYC-103","category":"不适合","priority":"low","reason":"no"}\n</triage>\n<order></order>',
+        ),
+      ],
+    },
+    daemonWtPath,
+  );
+  const ws: Workspace = {
+    fetchMain: async () => ({ code: 0, output: "", timedOut: false }),
+    push: async () => ({ code: 0, output: "", timedOut: false }),
+    fetchPrBranch: async () => ({ code: 0, output: "", timedOut: false }),
+    head: async () => ({ ok: true, sha: "a".repeat(40) }),
+    diff: async () => "",
+    changedFiles: async () => [],
+    log: async () => "",
+    commitSubjects: async () => "",
+    snapshot: async () => "clean",
+    status: async () => ({ ok: true, porcelain: "" }),
+    checkpoint: async () => {},
+    mergeInProgress: async () => false,
+    mergeMain: async () => ({ ok: true }),
+    abortMerge: async () => ({ ok: true }),
+    resetHard: async () => ({ ok: true }),
+    isAncestor: async () => true,
+    unmergedFiles: async () => [],
+    theirCommits: async () => [],
+    conflictMarkers: async () => ({ kind: "clean" }),
+    stage: async () => {},
+    commitMerge: async () => ({ ok: true }),
+    conflictProbe: async () => [],
+    install: async () => ({ ok: true }),
+    nodeModulesDirs: async () => ({ ok: true, dirs: [] }),
+    releaseNodeModules: async () => ({ ok: true }),
+    freeKb: async () => 1000,
+    remove: async () => "removed",
+    configClean: async () => ({ ok: true }),
+    stageContext: async (scope) => `/daemon-data/executor-context/${scope}`,
+    cleanContext: async () => {},
+    readText: async () => "## 标题\n标题规则\n\n## 正文\n正文规则\n\n## 拆分一张工单\n拆分规则\n",
+    checkPaths: async () => ({}),
+  };
+
+  const pipeline = new Pipeline({
+    config: config({
+      repoRoot: "/nonexistent/daemon-repo",
+      stateDir,
+      workspaceMode: "daemon",
+      planning: {
+        labels: { pending: 40, awaitingAnswer: 41, skip: 42, fullProcess: null },
+        backlogColumn: 21,
+        epicTypeId: 17,
+        templates: { feature: "## 验收标准\n", bug: "## 现象\n" },
+        maxPending: 5,
+        intervalMinutes: 30,
+        maxSplit: 4,
+      },
+    }),
+    tracker,
+    sessions,
+    exec: async () => {
+      throw new Error("unexpected local exec");
+    },
+    workspace: ws,
+    store,
+    clock: { now: () => clock },
+    log: () => {},
+    env: {},
+    planInIntake: true,
+  });
+
+  const step = await pipeline.step();
+  expect(step.status).toBe("planned");
+  const saved = await store.loadPlan("2026-11-30T04-45-00-000Z");
+  expect(saved?.triageSessionId).not.toBe("stale-triage-session");
+  expect(saved?.triageSessionId).toBe("triage-1");
+});

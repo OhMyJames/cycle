@@ -27,6 +27,14 @@ const CHECK_PATHS_BATCH = 256;
 const errText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+const soft = async <T>(fn: () => Promise<T>, fallback: T): Promise<T> => {
+  try {
+    return await fn();
+  } catch {
+    return fallback;
+  }
+};
+
 const errReason = (error: unknown): string | undefined => {
   const data = (error as { data?: { reason?: unknown } } | null)?.data;
   return typeof data?.reason === "string" ? data.reason : undefined;
@@ -56,7 +64,7 @@ export const daemonWorkspace = (deps: {
   stateDir: string;
   delivery?: DaemonDeliveryConfig;
   /** Optional observer invoked when `push` detects paths matching `guard/floor.ts` inside `delivery.git`. */
-  onFloorHit?: (hits: string[]) => void;
+  onFloorHit?: (hits: string[], branch: string) => void;
 }): Workspace => {
   const { client, exec, env, repoRoot, stateDir, delivery, onFloorHit } = deps;
   const baseBranch = deps.baseBranch ?? "main";
@@ -394,7 +402,7 @@ export const daemonWorkspace = (deps: {
           .map((line) => line.trim())
           .filter((line) => line !== "");
         const hits = floorHits(files);
-        if (hits.length > 0) onFloorHit?.(hits);
+        if (hits.length > 0) onFloorHit?.(hits, branch);
       }
     }
 
@@ -421,47 +429,54 @@ export const daemonWorkspace = (deps: {
         return { ok: false, error: errText(error) };
       }
     },
-    async diff(at, base) {
-      const r = await client.worktreeGit({
-        op: "diff",
-        cwd: at.cwd,
-        base,
-        timeoutMs: at.timeoutMs,
-      });
-      return r.output;
-    },
-    async changedFiles(at, base, filter) {
-      const r = await client.worktreeGit({
-        op: "changed_files",
-        cwd: at.cwd,
-        base,
-        ...(filter !== undefined ? { filter } : {}),
-        timeoutMs: at.timeoutMs,
-      });
-      return r.files;
-    },
-    async log(at, base) {
-      const r = await client.worktreeGit({
-        op: "log",
-        cwd: at.cwd,
-        base,
-        timeoutMs: at.timeoutMs,
-      });
-      return r.output;
-    },
-    async commitSubjects(at, base) {
-      const r = await client.worktreeGit({
-        op: "commit_subjects",
-        cwd: at.cwd,
-        base,
-        timeoutMs: at.timeoutMs,
-      });
-      return r.output;
-    },
-    async snapshot(at) {
-      const r = await client.worktreeGit({ op: "snapshot", cwd: at.cwd, timeoutMs: at.timeoutMs });
-      return r.snapshot;
-    },
+    diff: (at, base) =>
+      soft(
+        async () =>
+          (await client.worktreeGit({ op: "diff", cwd: at.cwd, base, timeoutMs: at.timeoutMs }))
+            .output,
+        "",
+      ),
+    changedFiles: (at, base, filter) =>
+      soft(
+        async () =>
+          (
+            await client.worktreeGit({
+              op: "changed_files",
+              cwd: at.cwd,
+              base,
+              ...(filter !== undefined ? { filter } : {}),
+              timeoutMs: at.timeoutMs,
+            })
+          ).files,
+        [],
+      ),
+    log: (at, base) =>
+      soft(
+        async () =>
+          (await client.worktreeGit({ op: "log", cwd: at.cwd, base, timeoutMs: at.timeoutMs }))
+            .output,
+        "",
+      ),
+    commitSubjects: (at, base) =>
+      soft(
+        async () =>
+          (
+            await client.worktreeGit({
+              op: "commit_subjects",
+              cwd: at.cwd,
+              base,
+              timeoutMs: at.timeoutMs,
+            })
+          ).output,
+        "",
+      ),
+    snapshot: (at) =>
+      soft(
+        async () =>
+          (await client.worktreeGit({ op: "snapshot", cwd: at.cwd, timeoutMs: at.timeoutMs }))
+            .snapshot,
+        "\n",
+      ),
     async status(at) {
       try {
         const r = await client.worktreeGit({ op: "status", cwd: at.cwd, timeoutMs: at.timeoutMs });
@@ -470,22 +485,22 @@ export const daemonWorkspace = (deps: {
         return { ok: false, error: errText(error) };
       }
     },
-    async checkpoint(at, message) {
-      await client.worktreeGit({
-        op: "checkpoint",
-        cwd: at.cwd,
-        message,
-        timeoutMs: at.timeoutMs,
-      });
-    },
-    async mergeInProgress(at) {
-      const r = await client.worktreeGit({
-        op: "merge_state",
-        cwd: at.cwd,
-        timeoutMs: at.timeoutMs,
-      });
-      return r.inProgress;
-    },
+    checkpoint: (at, message) =>
+      soft(async () => {
+        await client.worktreeGit({
+          op: "checkpoint",
+          cwd: at.cwd,
+          message,
+          timeoutMs: at.timeoutMs,
+        });
+      }, undefined),
+    mergeInProgress: (at) =>
+      soft(
+        async () =>
+          (await client.worktreeGit({ op: "merge_state", cwd: at.cwd, timeoutMs: at.timeoutMs }))
+            .inProgress,
+        false,
+      ),
     async mergeMain(at, base) {
       try {
         const r = await client.worktreeGit({
@@ -524,50 +539,63 @@ export const daemonWorkspace = (deps: {
         return { ok: false, error: errText(error) };
       }
     },
-    async isAncestor(at, ref) {
-      const r = await client.worktreeGit({
-        op: "is_ancestor",
-        cwd: at.cwd,
-        ref,
-        timeoutMs: at.timeoutMs,
-      });
-      return r.isAncestor;
-    },
-    async unmergedFiles(at) {
-      const r = await client.worktreeGit({
-        op: "merge_state",
-        cwd: at.cwd,
-        timeoutMs: at.timeoutMs,
-      });
-      return r.unmergedFiles;
-    },
-    async theirCommits(at, preMergeSha, base, files) {
-      const r = await client.worktreeGit({
-        op: "their_commits",
-        cwd: at.cwd,
-        preMergeSha,
-        base,
-        files,
-        timeoutMs: at.timeoutMs,
-      });
-      return r.subjects;
-    },
+    isAncestor: (at, ref) =>
+      soft(
+        async () =>
+          (
+            await client.worktreeGit({
+              op: "is_ancestor",
+              cwd: at.cwd,
+              ref,
+              timeoutMs: at.timeoutMs,
+            })
+          ).isAncestor,
+        false,
+      ),
+    unmergedFiles: (at) =>
+      soft(
+        async () =>
+          (await client.worktreeGit({ op: "merge_state", cwd: at.cwd, timeoutMs: at.timeoutMs }))
+            .unmergedFiles,
+        [],
+      ),
+    theirCommits: (at, preMergeSha, base, files) =>
+      soft(
+        async () =>
+          (
+            await client.worktreeGit({
+              op: "their_commits",
+              cwd: at.cwd,
+              preMergeSha,
+              base,
+              files,
+              timeoutMs: at.timeoutMs,
+            })
+          ).subjects,
+        [],
+      ),
     async conflictMarkers(at, files) {
       if (files.length === 0) return { kind: "clean" };
-      const r = await client.worktreeGit({
-        op: "conflict_markers",
-        cwd: at.cwd,
-        files,
-        timeoutMs: at.timeoutMs,
-      });
-      if (r.kind === "clean") return { kind: "clean" };
-      if (r.kind === "found") return { kind: "found", files: r.files };
-      return { kind: "error", output: r.output };
+      try {
+        const r = await client.worktreeGit({
+          op: "conflict_markers",
+          cwd: at.cwd,
+          files,
+          timeoutMs: at.timeoutMs,
+        });
+        if (r.kind === "clean") return { kind: "clean" };
+        if (r.kind === "found") return { kind: "found", files: r.files };
+        return { kind: "error", output: r.output };
+      } catch (error) {
+        return { kind: "error", output: errText(error) };
+      }
     },
-    async stage(at, files) {
-      if (files.length === 0) return;
-      await client.worktreeGit({ op: "stage", cwd: at.cwd, files, timeoutMs: at.timeoutMs });
-    },
+    stage: (at, files) =>
+      files.length === 0
+        ? Promise.resolve()
+        : soft(async () => {
+            await client.worktreeGit({ op: "stage", cwd: at.cwd, files, timeoutMs: at.timeoutMs });
+          }, undefined),
     async commitMerge(at) {
       try {
         const r = await client.worktreeGit({
@@ -580,16 +608,18 @@ export const daemonWorkspace = (deps: {
         return { ok: false, error: errText(error) };
       }
     },
-    async conflictProbe(at, base) {
-      await fetchMain(at);
-      const r = await client.worktreeGit({
-        op: "conflict_probe",
-        cwd: at.cwd,
-        base,
-        timeoutMs: at.timeoutMs,
-      });
-      return r.files;
-    },
+    conflictProbe: (at, base) =>
+      soft(async () => {
+        await fetchMain(at);
+        return (
+          await client.worktreeGit({
+            op: "conflict_probe",
+            cwd: at.cwd,
+            base,
+            timeoutMs: at.timeoutMs,
+          })
+        ).files;
+      }, []),
     async install(at, runKey) {
       try {
         const r = await client.worktreeGit({
@@ -603,14 +633,18 @@ export const daemonWorkspace = (deps: {
         return { ok: false, error: errText(error) };
       }
     },
-    async nodeModulesDirs(at) {
-      const r = await client.worktreeGit({
-        op: "node_modules_dirs",
-        cwd: at.cwd,
-        timeoutMs: at.timeoutMs,
-      });
-      return r.ok ? { ok: true, dirs: r.dirs } : { ok: false, reason: r.reason };
-    },
+    nodeModulesDirs: (at) =>
+      soft(
+        async () => {
+          const r = await client.worktreeGit({
+            op: "node_modules_dirs",
+            cwd: at.cwd,
+            timeoutMs: at.timeoutMs,
+          });
+          return r.ok ? { ok: true, dirs: r.dirs } : { ok: false, reason: r.reason };
+        },
+        { ok: false, reason: "status_failed" },
+      ),
     async releaseNodeModules(at, dirs) {
       if (dirs.length === 0) return { ok: true };
       try {
@@ -684,7 +718,9 @@ export const daemonWorkspace = (deps: {
       const out: Record<string, boolean> = {};
       const valid: string[] = [];
       for (const path of paths) {
-        if (!isSafeWorktreeRelative(path)) {
+        if (path === ".") {
+          out[path] = true;
+        } else if (!isSafeWorktreeRelative(path)) {
           out[path] = false;
         } else {
           valid.push(path);

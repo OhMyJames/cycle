@@ -463,6 +463,49 @@ test("a new session with environment variables skips a standby agent so it launc
   expect(fake.log.launches).toBe(2);
 });
 
+test("loop sessions reuse standby for agents that do not use loopRole and skip standby for agents that do", async () => {
+  const agyLike = fakeAgent();
+  const claudeLike = fakeAgent();
+  const daemon = await Daemon.start({
+    dataDir: dir,
+    agents: [
+      { ...agyLike.definition, id: "agy-like", standby: true },
+      { ...claudeLike.definition, id: "claude-like", standby: true, usesLoopRole: true },
+    ],
+  });
+  open.push(daemon);
+  await daemon.prewarmAgent("agy-like");
+  await daemon.prewarmAgent("claude-like");
+  expect(agyLike.log.launches).toBe(1);
+  expect(claudeLike.log.launches).toBe(1);
+
+  const c = await connectClient(daemon);
+  await c.agent.request(methods.agent.session.new, {
+    cwd: "/tmp",
+    _meta: {
+      [META.agent]: "agy-like",
+      "cycle/origin": { kind: "loop", role: "dev", run: "CYC-594" },
+    },
+  });
+  // Agent without usesLoopRole keeps its warm standby process.
+  expect(agyLike.log.launches).toBe(1);
+
+  const claudeSession = await c.agent.request(methods.agent.session.new, {
+    cwd: "/tmp",
+    _meta: {
+      [META.agent]: "claude-like",
+      "cycle/origin": { kind: "loop", role: "dev", run: "CYC-594" },
+    },
+  });
+  // Agent with usesLoopRole skips standby so it launches with loopRole.
+  expect(claudeLike.log.launches).toBe(2);
+  expect(claudeLike.log.launchContexts[1]).toEqual({
+    sessionId: claudeSession.sessionId,
+    sessionEnv: {},
+    loopRole: "dev",
+  });
+});
+
 test("a cancel answers pending requests as cancelled and reaches the agent", async () => {
   const outcomes: unknown[] = [];
   const { daemon, fake } = await start(

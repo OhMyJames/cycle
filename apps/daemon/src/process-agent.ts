@@ -34,6 +34,8 @@ export type ProcessAgentOptions = {
   maxAhead?: number | (() => number | undefined);
   standby?: boolean;
   /** See `AgentDefinition`. */
+  usesLoopRole?: boolean;
+  /** See `AgentDefinition`. */
   plugins?: PluginProvider;
   /** See `AgentDefinition`. */
   setup?: AgentSetupProvider;
@@ -78,6 +80,7 @@ export const processAgent = (options: ProcessAgentOptions): AgentDefinition => (
   ...(options.available !== undefined ? { available: options.available } : {}),
   ...(options.maxAhead !== undefined ? { maxAhead: options.maxAhead } : {}),
   ...(options.standby === true ? { standby: true } : {}),
+  ...(options.usesLoopRole === true ? { usesLoopRole: true } : {}),
   ...(options.plugins !== undefined ? { plugins: options.plugins } : {}),
   ...(options.setup !== undefined ? { setup: options.setup } : {}),
   launch: async (context = { sessionId: "", sessionEnv: {} }) => {

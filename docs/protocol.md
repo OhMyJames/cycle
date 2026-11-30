@@ -1488,8 +1488,8 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 在指定受管 worktree 内执行单条白名单验证命令:
 
-- 参数:`{ cwd, runKey, argv: [string, ...string[]], timeoutMs }`。`runKey` 仅允许 `[A-Za-z0-9._-]{1,64}` 且不含 `..`;`cwd` 经 `realpath` 解析后必须是有效 git worktree(不能是主 checkout 根目录);`argv[0]` 仅放行与 Loop `parseVerify` 一致的白名单可执行名(`bun`)。
-- 隔离执行:`HOME` 设为 `<dataDir>/executor-home/<runKey>`(模式 `0700`),共享缓存指向 `<dataDir>/executor-cache/{bun,ms-playwright,electron}`,环境变量严格清洗(仅保留基础 `PATH`、`LANG`、`TERM`、`CI=1` 及上述缓存路径,绝不含宿主凭据、网关令牌或 agent 登录目录)。进程在独立进程组启动,超时发送 `SIGTERM` → `SIGKILL` 回收整组子进程。
+- 参数:`{ cwd, runKey, argv: [string, ...string[]], timeoutMs }`。`runKey` 仅允许 `[A-Za-z0-9._-]{1,64}` 且不含 `..`;`cwd` 经 `realpath` 解析后必须是有效 git worktree(不能是主 checkout 根目录);`argv[0]` 仅放行与 Loop `parseVerify` 一致的白名单可执行名(`bun`);`timeoutMs` 为整数毫秒,范围 `1..14_400_000`(上限 240 分钟,与 Loop 的 `tuning.commandTimeoutMinutes` 一致,`_cycle/worktree/git` 的可选 `timeoutMs` 适用同一上限)。
+- 隔离执行:`HOME` 设为 `<dataDir>/executor-home/<runKey>`(模式 `0700`),共享缓存指向 `<dataDir>/executor-cache/{bun,ms-playwright,electron}`,环境变量严格清洗(仅保留基础 `PATH`、`LANG`、`LC_ALL`、`TERM`、`TMPDIR`、`TZ`、`CI=1` 及上述缓存路径,绝不含宿主凭据、网关令牌或 agent 登录目录)。进程在独立进程组启动,超时发送 `SIGTERM` → `SIGKILL` 回收整组子进程;正常退出后若有后台孙进程继续占用 stdout/stderr,等待宽限期后保留已读尾部输出并回收整个进程组。
 - 响应:`{ code, output, timedOut }`,`output` 按上限截断并脱敏。
 
 ### `_cycle/worktree/git`
@@ -1511,7 +1511,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
   - `install` `{cwd, runKey?, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`:在隔离 `HOME` 与共享缓存下运行 `bun install`。
   - `release_node_modules` `{cwd, dirs, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
   - `checkpoint` `{cwd, message, timeoutMs?}` → `{op, committed}`
-  - `remove` `{repoRoot, worktree, branches, force?, runKey?, contextScope?, timeoutMs?}` → `{op, status: "removed" | "dirty" | "failed"}`:移除受管 worktree 和本地分支,并一并清理 `<dataDir>/executor-home/<runKey>` 与关联 context 目录。
+  - `remove` `{repoRoot, worktree, branches, force?, runKey?, contextScope?, timeoutMs?}` → `{op, status: "removed" | "dirty" | "failed"}`:移除受管 worktree 和本地分支,并一并清理 `<dataDir>/executor-home/<runKey>` 与关联 context 目录;`branches` 仅允许该 worktree 自身检出的分支或 `worktree-` 前缀的本地分支,其它分支以 `-32602`(`invalid_path`)拒绝。
 - **冲突合并辅助**:
   - `merge_state` `{cwd, timeoutMs?}` → `{op, inProgress, unmergedFiles}`
   - `merge_base` `{cwd, base, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`(`git merge --no-edit <base>`)
@@ -1520,12 +1520,12 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
   - `is_ancestor` `{cwd, ref, timeoutMs?}` → `{op, isAncestor}`
   - `their_commits` `{cwd, preMergeSha, base, files, timeoutMs?}` → `{op, subjects}`
   - `conflict_markers` `{cwd, files, timeoutMs?}` → `{op, kind: "clean"} | {op, kind: "found", files} | {op, kind: "error", output}`
-  - `stage` `{cwd, files, timeoutMs?}` → `{op, ok: true}`
+  - `stage` `{cwd, files, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
   - `commit_merge` `{cwd, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
   - `conflict_probe` `{cwd, base, timeoutMs?}` → `{op, files}`
 - **无凭据 Bundle 同步**:
-  - `import_bundle` `{repoRoot, bundleBase64?, refs: [{src, dst}], timeoutMs?}` → `{op, updated}`:将控制面生成的增量 `git bundle` 写入临时文件、经 `git bundle verify` 后无网络更新本地受管引用(`refs/remotes/origin/*`、`refs/loop-pr/*`、`refs/heads/loop-pr/*`)并删除临时文件;若目标提交已存在本地,可省略 `bundleBase64` 直接零字节更新受管引用。
-  - `export_bundle` `{cwd, baseRef, timeoutMs?}` → `{op, headSha, bundleBase64, changedFiles, commitSubjects}`:先校验仓库 `.git/config` 未被注入危险指令,再将 `<baseRef>..HEAD` 打成增量 bundle 返回;单次 bundle 上限 32 MiB(`WORKTREE_BUNDLE_MAX_BYTES`),超限以 `-32602`(`bundle_too_large`)拒绝。
+  - `import_bundle` `{repoRoot, bundleBase64?, refs: [{src, dst}], timeoutMs?}` → `{op, updated}`:将控制面生成的增量 `git bundle` 写入临时文件、经 `git bundle verify` 后无网络更新本地受管引用(`refs/remotes/origin/*`、`refs/loop-pr/*`、`refs/heads/loop-pr/*`;Loop 的 PR 同步写入 `refs/loop-pr/<name>` 以避免与已检出分支冲突)并删除临时文件;若目标提交已存在本地,可省略 `bundleBase64` 直接零字节更新受管引用。
+  - `export_bundle` `{cwd, baseRef, timeoutMs?}` → `{op, headSha, bundleBase64, changedFiles, commitSubjects}`:先校验仓库 `.git/config` 未被注入危险指令,再将 `<baseRef>..HEAD` 打成增量 bundle 返回;单次 bundle 上限 32 MiB(`WORKTREE_BUNDLE_MAX_BYTES`),超限以 `-32602`(`bundle_too_large`)拒绝。控制面在 `<stateDir>/delivery.git` 解包后暂存 `refs/loop/<branch>`,校验配置完整性与 `floor.ts` 路径底线后再推送 `<headSha>:refs/heads/<branch>`。
 
 ### `_cycle/worktree/context`
 

@@ -206,3 +206,46 @@ test("_cycle/worktree/verify rejects non-allowlisted commands, main checkout, an
     }),
   ).rejects.toMatchObject({ code: -32602, data: { reason: "not_a_worktree" } });
 });
+
+test("_cycle/worktree/verify keeps partial output and reaps grandchild when grandchild holds pipes open after exit", async () => {
+  const { wt } = await setupWorktree();
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
+  open.push(daemon);
+  const c = await connectClient(daemon);
+
+  const pidFile = join(wt.path, "lingering-grandchild.pid");
+  const res = await verifyCall(c, {
+    cwd: wt.path,
+    runKey: "CYC-594-partial",
+    argv: [
+      "bun",
+      "-e",
+      `const child = Bun.spawn(["bun", "-e", "setInterval(() => {}, 1000)"], {
+         stdin: "ignore",
+         stdout: "inherit",
+         stderr: "inherit",
+       });
+       await Bun.write(${JSON.stringify(pidFile)}, String(child.pid));
+       console.log("partial stdout failure detail");
+       console.error("partial stderr failure detail");
+       process.exit(1);`,
+    ],
+    timeoutMs: 10_000,
+  });
+  expect(res.code).toBe(1);
+  expect(res.timedOut).toBe(false);
+  expect(res.output).toContain("partial stdout failure detail");
+  expect(res.output).toContain("partial stderr failure detail");
+
+  await Bun.sleep(150);
+  const pidText = await Bun.file(pidFile).text();
+  const pid = Number(pidText.trim());
+  let alive = false;
+  try {
+    process.kill(pid, 0);
+    alive = true;
+  } catch {
+    alive = false;
+  }
+  expect(alive).toBe(false);
+}, 15_000);

@@ -89,7 +89,12 @@ export const routeSmallItem = (
 const underWorktree = (root: string, path: string): boolean =>
   path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 
-/** Why a `filesHint` entry leaves the worktree, or undefined when it stays inside (symlinks followed when `localFs` is true). */
+/**
+ * Why a `filesHint` entry leaves the worktree, or undefined when it stays inside. In local mode (`localFs: true`),
+ * existing ancestors are also resolved via `realpath`; in daemon mode (`localFs: false`), lexical confinement alone is
+ * sufficient because `filesHint` entries are purely advisory (prompt hints and hygiene diff comparisons) and are never
+ * passed to filesystem I/O.
+ */
 const hintProblem = async (
   worktree: string,
   hint: string,

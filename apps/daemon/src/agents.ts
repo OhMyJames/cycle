@@ -57,6 +57,11 @@ export type AgentDefinition = {
    */
   standby?: boolean;
   /**
+   * Its launch context consumes `LaunchContext.loopRole` (e.g. Claude's in-memory `PreToolUse` Loop guard), so Loop
+   * sessions must not adopt a generic prewarmed standby process. Agents without it keep standby reuse on Loop sessions.
+   */
+  usesLoopRole?: boolean;
+  /**
    * It loads the session plugins it is told of in `_meta["cycle/plugins"]` of `session/new` and `session/resume`, into
    * that session only (docs/protocol.md §6 "会话插件"). A session that asks for them is refused by an agent without it.
    */

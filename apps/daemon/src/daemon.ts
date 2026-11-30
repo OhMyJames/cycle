@@ -1032,7 +1032,9 @@ export class Daemon {
     const loopRole =
       session.entry.origin?.kind === "loop" ? (session.entry.origin.role ?? "unknown") : undefined;
     const canTakeStandby =
-      mode === "new" && Object.keys(sessionEnv).length === 0 && loopRole === undefined;
+      mode === "new" &&
+      Object.keys(sessionEnv).length === 0 &&
+      !(loopRole !== undefined && definition.usesLoopRole === true);
     if (canTakeStandby) await this.#standbyStarting.get(session.entry.agent);
     const ahead = canTakeStandby ? this.#takeStandby(session.entry.agent) : undefined;
     if (ahead !== undefined) this.#log.info("agent_standby_taken", { agent: session.entry.agent });

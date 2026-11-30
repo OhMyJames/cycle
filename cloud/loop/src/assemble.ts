@@ -247,6 +247,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     },
     file.projectKey,
     (role) => config.roles[role].plugins,
+    file.workspaceMode,
   );
   // CYC-478: verify shared repo `.git/config` is clean at startup, initialize `<stateDir>/delivery.git`, and redact
   // any credential-shaped text leaving via GitHub or tracker comments.
@@ -339,6 +340,19 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
           ...(!dryRun ? { stateDir } : {}),
           onRedact: (kinds) => onRedact(kinds, "forge"),
         });
+  const onFloorHit = (hits: string[], branch: string) => {
+    const reason = `推送分支 ${branch} 触及路径底线（将由合并门禁升级人工合并）：${hits.join("、")}`;
+    plog(`security notice: ${reason}`);
+    void store.event(file.projectKey, "push_floor_hit", { count: hits.length });
+    if (store instanceof SqliteStore) {
+      store.notice(
+        file.projectKey,
+        "supervisor",
+        reason,
+        `push-floor-hit:${file.projectKey}:${branch}:${clock.now().toISOString()}`,
+      );
+    }
+  };
   const workspace =
     file.workspaceMode === "daemon"
       ? daemonWorkspace({
@@ -350,6 +364,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
           baseRef: config.baseRef,
           stateDir: config.stateDir,
           ...(deliveryRepo !== undefined ? { delivery: { repo: deliveryRepo, onTamper } } : {}),
+          onFloorHit,
         })
       : gitWorkspace({
           exec: runCommand,

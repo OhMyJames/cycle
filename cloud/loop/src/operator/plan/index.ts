@@ -254,6 +254,7 @@ export class PlanFlow {
           updatedAt: now,
           phase: "triage",
           worktree: null,
+          bodiesDir: null,
           triageSessionId: null,
           candidates: keys,
           triage: null,
@@ -348,9 +349,11 @@ export class PlanFlow {
 
   async #run(id: string): Promise<StepResult> {
     const { store } = this.#d;
+    const loaded = this.#host.need(await store.loadPlan(id));
     const ctx: Ctx = {
-      round: this.#host.need(await store.loadPlan(id)),
+      round: loaded,
       key: planKey(id),
+      ...(loaded.bodiesDir !== null ? { bodiesDir: loaded.bodiesDir } : {}),
       save: async (patch) => {
         ctx.round = await store.savePlan({ ...ctx.round, ...patch });
       },
@@ -368,6 +371,7 @@ export class PlanFlow {
       return { status: "plan_stopped", key: ctx.key, reason: ctx.round.stoppedReason };
     }
     if (ctx.round.phase === "shaping") {
+      await this.#ensureBodiesDir(ctx);
       for (let i = 0; i < ctx.round.queue.length; i++) await this.#shapeItem(ctx, i);
     }
     await this.#end(ctx);
@@ -395,9 +399,30 @@ export class PlanFlow {
   #readRoots(ctx: Ctx): string[] {
     const base = this.#d.config.research?.readRoots ?? [];
     if (this.#d.workspace.stageContext !== undefined) {
-      return ctx.bodiesDir !== undefined ? [...base, ctx.bodiesDir] : [...base];
+      const staged = ctx.bodiesDir ?? ctx.round.bodiesDir ?? undefined;
+      return staged !== undefined ? [...base, staged] : [...base];
     }
     return [...base, this.#d.store.planBodiesDir(ctx.round.id)];
+  }
+
+  /** Re-stages candidate bodies on the daemon when resuming `shaping` without a saved `bodiesDir`. */
+  async #ensureBodiesDir(ctx: Ctx): Promise<void> {
+    if (
+      this.#d.workspace.stageContext === undefined ||
+      ctx.bodiesDir !== undefined ||
+      ctx.round.candidates.length === 0
+    ) {
+      return;
+    }
+    const read = await Promise.all(ctx.round.candidates.map((k) => this.#read(numberOf(k))));
+    const issues = read.filter((i): i is Issue => i !== undefined);
+    const files: Record<string, string> = {};
+    for (const issue of issues) {
+      files[`${issue.key}.md`] = `# ${issue.key} ${issue.title}\n\n${issue.description}\n`;
+    }
+    const bodiesDir = await this.#d.workspace.stageContext(ctx.key, files);
+    ctx.bodiesDir = bodiesDir;
+    await ctx.save({ bodiesDir });
   }
 
   async #git(args: string[], cwd: string) {
@@ -526,7 +551,7 @@ export class PlanFlow {
         });
         await ctx.save({
           worktree: created.cwd,
-          triageSessionId: ctx.round.triageSessionId ?? created.sessionId,
+          triageSessionId: created.sessionId,
         });
       } else {
         await ctx.save({ worktree: await this.#makeWorktree(ctx) });
@@ -549,6 +574,7 @@ export class PlanFlow {
         }
         bodiesDir = await this.#d.workspace.stageContext(ctx.key, files);
         ctx.bodiesDir = bodiesDir;
+        await ctx.save({ bodiesDir });
       } else {
         for (const issue of issues)
           await store.writePlanBody(
@@ -1071,7 +1097,7 @@ export class PlanFlow {
     if (this.#d.workspace.checkPaths !== undefined) {
       const paths = collectShapeTestPaths(output);
       const checked = paths.length > 0 ? await this.#d.workspace.checkPaths(worktree, paths) : {};
-      exists = (path) => checked[path] === true;
+      exists = (path) => path === "." || checked[path] === true;
     } else {
       exists = (path) => existsSync(join(worktree, path));
     }

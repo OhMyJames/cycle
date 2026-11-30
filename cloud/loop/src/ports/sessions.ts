@@ -1,10 +1,11 @@
 // `Sessions` over a running Cycle daemon: the loop is one more client of it, so every session it makes is one a person
 // can open in the desktop app, read, and step into (CYC-318).
 
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { CycleClient, connectUnix, type PermissionAnswer } from "@cycle/client";
 import {
   CycleErrorCode,
-  META,
   type WorktreeContextParams,
   type WorktreeContextResultFor,
   type WorktreeGitParams,
@@ -141,6 +142,7 @@ export class DaemonSessions implements Sessions {
   readonly #onPermissionResolved: ((sessionId: string) => void) | undefined;
   readonly #projectKey: string | undefined;
   readonly #pluginsOf: (role: SessionRole) => readonly string[] | undefined;
+  readonly #workspaceMode: "local" | "daemon";
   readonly #left = new LeftRequests();
   readonly #cancelledBySupervisor = new Set<string>();
 
@@ -152,8 +154,10 @@ export class DaemonSessions implements Sessions {
     projectKey?: string,
     /** The session plugins a role's sessions load: their skills are the role's to use (policy.ts). */
     pluginsOf: (role: SessionRole) => readonly string[] | undefined = () => undefined,
+    workspaceMode: "local" | "daemon" = "local",
   ) {
     this.#pluginsOf = pluginsOf;
+    this.#workspaceMode = workspaceMode;
     this.#onWaiting = onWaiting;
     this.#record = record;
     this.#onPermissionResolved = onPermissionResolved;
@@ -366,17 +370,34 @@ export class DaemonSessions implements Sessions {
       if (created.worktree !== undefined) {
         cwd = created.worktree.path;
         branch = created.worktree.branch ?? null;
+      } else if (this.#workspaceMode === "daemon") {
+        await this.#client.delete(sessionId).catch(() => {});
+        throw new Error(
+          `the daemon did not return a worktree path for ${input.worktree.name} (upgrade daemon)`,
+        );
       } else {
-        // Fallback for an older daemon that omits `_meta["cycle/worktree"]` from `session/new` (no local git touch).
-        const row = (await this.#client.listSessions()).find((r) => r.sessionId === sessionId);
-        const info = row?._meta?.[META.worktree] as { path?: string; branch?: string } | undefined;
-        if (info?.path === undefined) {
-          throw new Error(
-            `the daemon did not return a worktree path for ${input.worktree.name} (upgrade daemon)`,
-          );
+        // Local-mode fallback for an older daemon that omits `_meta["cycle/worktree"]` from `session/new`.
+        // An unprompted session is not in `session/list` yet, so ask local git for the main checkout root.
+        const common = Bun.spawnSync(
+          ["git", "-C", input.cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+          {
+            env: {
+              PATH: process.env.PATH ?? "/usr/bin:/bin",
+              GIT_CONFIG_NOSYSTEM: "1",
+            },
+          },
+        );
+        const gitDir = common.stdout.toString().trim();
+        if (common.exitCode !== 0 || gitDir === "") {
+          await this.#client.delete(sessionId).catch(() => {});
+          throw new Error("could not find the main checkout");
         }
-        cwd = info.path;
-        branch = info.branch ?? null;
+        cwd = join(dirname(gitDir), ".agents", "worktree", input.worktree.name);
+        branch = input.worktree.detach === true ? null : `worktree-${input.worktree.name}`;
+        if (!existsSync(cwd)) {
+          await this.#client.delete(sessionId).catch(() => {});
+          throw new Error(`the daemon did not make the worktree at ${cwd}`);
+        }
       }
     }
     await this.#client.rename(sessionId, input.title).catch(() => {});

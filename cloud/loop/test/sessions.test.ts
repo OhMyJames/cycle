@@ -563,3 +563,131 @@ test("a prompt queued while the daemon drains is run once, by the new daemon, an
   expect(result.stopReason).toBe("end_turn");
   expect(seen).toHaveLength(2);
 }, 20_000);
+
+test("DaemonSessions.create against an older daemon without session/new worktree meta falls back in local mode and fails clearly in daemon mode without listSessions", async () => {
+  const { realpath, writeFile } = await import("node:fs/promises");
+  const { createWorktree } = await import("../../../apps/daemon/src/worktree.ts");
+
+  const repo = await realpath(await mkdtemp(join(dir, "old-daemon-repo-")));
+  const runGit = (...args: string[]) => {
+    const r = Bun.spawnSync(["git", "-C", repo, ...args], {
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@t",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@t",
+      },
+    });
+    expect(r.exitCode).toBe(0);
+  };
+  runGit("init", "-q", "-b", "main");
+  await writeFile(join(repo, "a.txt"), "hi\n");
+  runGit("add", "-A");
+  runGit("commit", "-q", "-m", "init");
+
+  const socket = join(dir, "legacy-daemon.sock");
+  let listCalls = 0;
+  let seq = 0;
+  const server = await listenUnix({
+    path: socket,
+    onConnection: ({ stream }) => {
+      // Simulate an older daemon that creates the worktree on disk but omits `_meta["cycle/worktree"]` from session/new.
+      const reader = stream.readable.getReader();
+      const writer = stream.writable.getWriter();
+      void (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const msg = value as { id?: number; method?: string; params?: Record<string, unknown> };
+            if (msg.id === undefined) continue;
+            if (msg.method === "initialize") {
+              await writer.write({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: 2,
+                  info: { name: "cycle", version: "0.1.0" },
+                  capabilities: { session: {} },
+                  _meta: { "cycle/capabilities": { worktrees: true } },
+                },
+              });
+            } else if (msg.method === "session/new") {
+              const wtReq = (msg.params?._meta as Record<string, unknown> | undefined)?.[
+                "cycle/worktree"
+              ] as { name?: string; base?: string; detach?: boolean } | undefined;
+              if (wtReq?.name !== undefined) {
+                await createWorktree(repo, {
+                  name: wtReq.name,
+                  ...(wtReq.base !== undefined ? { base: wtReq.base } : {}),
+                  ...(wtReq.detach === true ? { detach: true } : {}),
+                });
+              }
+              seq += 1;
+              await writer.write({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { sessionId: `legacy-${seq}` },
+              });
+            } else if (msg.method === "session/list") {
+              listCalls += 1;
+              await writer.write({ jsonrpc: "2.0", id: msg.id, result: { sessions: [] } });
+            } else {
+              await writer.write({ jsonrpc: "2.0", id: msg.id, result: {} });
+            }
+          }
+        } catch {
+          // Connection closed.
+        }
+      })();
+    },
+  });
+  cleanup.push(() => server.close());
+
+  // Local mode: falls back to local git common-dir check and succeeds without calling session/list.
+  const localSessions = new DaemonSessions(
+    socket,
+    () => {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "local",
+  );
+  await localSessions.start();
+  cleanup.push(() => localSessions.close());
+  const localCreated = await localSessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "Local legacy",
+    cwd: repo,
+    worktree: { base: "main", name: "auto/cyc-legacy-local" },
+  });
+  expect(localCreated.cwd).toBe(join(repo, ".agents", "worktree", "auto", "cyc-legacy-local"));
+  expect(localCreated.branch).toBe("worktree-auto/cyc-legacy-local");
+  expect(listCalls).toBe(0);
+
+  // Daemon mode: refuses clearly without touching local git or calling session/list.
+  const daemonSessions = new DaemonSessions(
+    socket,
+    () => {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "daemon",
+  );
+  await daemonSessions.start();
+  cleanup.push(() => daemonSessions.close());
+  await expect(
+    daemonSessions.create({
+      role: "dev",
+      agent: "fake",
+      title: "Daemon legacy",
+      cwd: repo,
+      worktree: { base: "main", name: "auto/cyc-legacy-daemon" },
+    }),
+  ).rejects.toThrow("upgrade daemon");
+  expect(listCalls).toBe(0);
+}, 15_000);

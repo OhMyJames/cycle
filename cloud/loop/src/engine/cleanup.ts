@@ -109,7 +109,11 @@ async function removeWorktree(
   merged = false,
 ): Promise<void> {
   const { config, store, clock, workspace } = deps;
-  const branches = [...new Set([run.localBranch, branchOf(run.issueNumber)])].filter(
+  const fallbackBranch =
+    config.workspaceMode === "daemon"
+      ? `worktree-${branchOf(run.issueNumber)}`
+      : branchOf(run.issueNumber);
+  const branches = [...new Set([run.localBranch, fallbackBranch])].filter(
     (b): b is string => b !== null,
   );
   const removal = await workspace.remove(

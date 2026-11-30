@@ -3,6 +3,7 @@
 // - `_cycle/worktree/git`: credential-free, GIT_SAFE-hardened git queries, maintenance, merge helpers & bundle sync
 // - `_cycle/worktree/context`: scoped read-only context file staging/cleanup and worktree-confined file checks
 import { randomBytes } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
   chmod,
   lstat,
@@ -28,7 +29,7 @@ import {
   type WorktreeVerifyParams,
   type WorktreeVerifyResult,
 } from "@cycle/protocol";
-import { INTERNAL_ERROR, INVALID_PARAMS, RpcError } from "./errors.ts";
+import { INVALID_PARAMS, RpcError } from "./errors.ts";
 import { characterBoundary } from "./fs.ts";
 import { redactText } from "./redact.ts";
 import { within } from "./trust-file.ts";
@@ -209,16 +210,22 @@ type SpawnResult = { code: number; out: string; err: string; timedOut: boolean }
 const readStreamTail = async (
   stream: ReadableStream<Uint8Array>,
   maxChars: number,
-): Promise<string> => {
+  onUpdate: (text: string) => void,
+): Promise<void> => {
   const decoder = new TextDecoder();
   let text = "";
-  for await (const chunk of stream) {
-    text += decoder.decode(chunk, { stream: true });
+  try {
+    for await (const chunk of stream) {
+      text += decoder.decode(chunk, { stream: true });
+      if (text.length > maxChars) text = text.slice(text.length - maxChars);
+      onUpdate(text);
+    }
+    text += decoder.decode();
     if (text.length > maxChars) text = text.slice(text.length - maxChars);
+    onUpdate(text);
+  } catch {
+    // Stream aborted when process group was reaped; keep whatever tail was already read.
   }
-  text += decoder.decode();
-  if (text.length > maxChars) text = text.slice(text.length - maxChars);
-  return text;
 };
 
 const killGroup = (
@@ -260,15 +267,22 @@ const spawnIsolated = async (
   }
   let timedOut = false;
   let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
   const timer = setTimeout(() => {
     timedOut = true;
     killGroup(proc, "SIGTERM");
     forceKillTimer = setTimeout(() => killGroup(proc, "SIGKILL"), KILL_GRACE_MS);
   }, options.timeoutMs);
+  let out = "";
+  let err = "";
   try {
     const reading = Promise.all([
-      readStreamTail(proc.stdout, options.maxChars),
-      readStreamTail(proc.stderr, options.maxChars),
+      readStreamTail(proc.stdout, options.maxChars, (text) => {
+        out = text;
+      }),
+      readStreamTail(proc.stderr, options.maxChars, (text) => {
+        err = text;
+      }),
     ]);
     await proc.exited;
     if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
@@ -276,19 +290,27 @@ const spawnIsolated = async (
       // Ensure any lingering grandchildren in the process group are gone too.
       killGroup(proc, "SIGKILL");
     }
-    const settled = await Promise.race([
+    // A grandchild that outlives the command may hold stdout/stderr open: wait briefly for buffered tail, then reap
+    // the entire process group while preserving everything read so far.
+    await Promise.race([
       reading,
-      Bun.sleep(2_000).then(() => ["", ""] as [string, string]),
+      new Promise<void>((resolveGrace) => {
+        graceTimer = setTimeout(resolveGrace, 2_000);
+      }),
     ]);
+    if (graceTimer !== undefined) clearTimeout(graceTimer);
+    killGroup(proc, "SIGKILL");
+    void reading.catch(() => undefined);
     return {
       code: proc.exitCode ?? 1,
-      out: settled[0],
-      err: settled[1],
+      out,
+      err,
       timedOut,
     };
   } finally {
     clearTimeout(timer);
     if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
+    if (graceTimer !== undefined) clearTimeout(graceTimer);
   }
 };
 
@@ -833,6 +855,26 @@ export const runWorktreeGit = async (
           `Worktree ${params.worktree} is outside the managed .agents/worktree directory`,
         );
       }
+      // Confine branch deletions to this worktree's own branch or `worktree-`-prefixed local branches before mutating.
+      const listed = await runHardenedGit(dataDir, root, ["worktree", "list", "--porcelain"]);
+      let worktreeBranch: string | undefined;
+      if (listed.code === 0) {
+        for (const entry of parseWorktreeList(listed.out)) {
+          const entryReal = await realpath(entry.path).catch(() => resolve(entry.path));
+          if (entryReal === resolvedWt) {
+            worktreeBranch = entry.branch;
+            break;
+          }
+        }
+      }
+      for (const branch of params.branches) {
+        if (!branch.startsWith("worktree-") && branch !== worktreeBranch) {
+          throw execError(
+            "invalid_path",
+            `Refusing to delete branch outside worktree scope: ${branch}`,
+          );
+        }
+      }
       const existsOnDisk = await lstat(resolvedWt).then(
         () => true,
         () => false,
@@ -1164,13 +1206,7 @@ export const runWorktreeGit = async (
         ["--literal-pathspecs", "add", "-A", "--", ...params.files],
         timeoutMs,
       );
-      if (r.code !== 0) {
-        throw new RpcError(
-          INTERNAL_ERROR,
-          `git add failed: ${redactText(`${r.out}${r.err}`).trim()}`,
-        );
-      }
-      return { op: "stage", ok: true };
+      return doneOf("stage", r);
     }
 
     case "commit_merge": {
@@ -1338,7 +1374,13 @@ export const runWorktreeContext = async (
       }
       const { real } = await assertConfinedFile(wt.path, params.path, { requireExisting: true });
       if (real === undefined) throw execError("not_found", `File not found: ${params.path}`);
-      const handle = await open(real, "r");
+      const preInfo = await stat(real).catch(() => undefined);
+      if (preInfo === undefined) throw execError("not_found", `File not found: ${params.path}`);
+      if (!preInfo.isFile()) {
+        throw execError("invalid_path", `Not a regular file: ${params.path}`);
+      }
+      const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+      const handle = await open(real, openFlags);
       try {
         const info = await handle.stat();
         if (!info.isFile()) {
