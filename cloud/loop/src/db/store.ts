@@ -238,6 +238,7 @@ export class StoreOps {
   readonly dir: string;
   readonly db: Database;
   readonly now: () => Date;
+  readonly projectKey: string;
   /** Run leases (CYC-575), built once with the config the store was opened with (the file's `concurrency`). */
   readonly leases: LeaseOps;
   readonly scheduler: NodeScheduler;
@@ -249,18 +250,32 @@ export class StoreOps {
     db: Database,
     now: () => Date,
     concurrency: ConcurrencyConfig = resolveConcurrency(undefined),
+    projectKey = "",
   ) {
     this.dir = dir;
     this.db = db;
     this.now = now;
+    this.projectKey = projectKey;
     this.concurrency = concurrency;
     this.leases = new LeaseOps(db, now, concurrency);
     this.scheduler = new NodeScheduler(db, now, this.leases);
     this.hub = new DaemonHub(this.leases, this.scheduler);
   }
 
+  #scope(value: string): string {
+    return this.projectKey === "" ? value : `${this.projectKey}:${value}`;
+  }
+
+  #unscope(value: string): string {
+    if (this.projectKey === "") return value;
+    const prefix = `${this.projectKey}:`;
+    return value.startsWith(prefix) ? value.slice(prefix.length) : value;
+  }
+
   load(key: string): RunRecord | undefined {
-    const row = this.db.query("SELECT * FROM runs WHERE key = ?").get(key) as RunRow | null;
+    const row = this.db
+      .query("SELECT * FROM runs WHERE key = ? AND project_key = ?")
+      .get(key, this.projectKey) as RunRow | null;
     return row === null ? undefined : toRecord(row);
   }
 
@@ -274,27 +289,38 @@ export class StoreOps {
     for (const name of COLUMN_FIELDS) delete state[name];
     this.db
       .query(
-        `INSERT INTO runs (key, kind, phase, round, issue_id, issue_number, title, worktree, blocked_reason,
+        `INSERT INTO runs (key, project_key, kind, phase, round, issue_id, issue_number, title, worktree, blocked_reason,
            resume_from, pr_url, started_at, updated_at, state)
-         VALUES ($key, $kind, $phase, $round, $issue_id, $issue_number, $title, $worktree, $blocked_reason,
+         VALUES ($key, $project_key, $kind, $phase, $round, $issue_id, $issue_number, $title, $worktree, $blocked_reason,
            $resume_from, $pr_url, $started_at, $updated_at, $state)
-         ON CONFLICT (key) DO UPDATE SET kind = excluded.kind, phase = excluded.phase, round = excluded.round,
-           issue_id = excluded.issue_id, issue_number = excluded.issue_number, title = excluded.title,
-           worktree = excluded.worktree, blocked_reason = excluded.blocked_reason,
+         ON CONFLICT (key) DO UPDATE SET project_key = excluded.project_key, kind = excluded.kind, phase = excluded.phase,
+           round = excluded.round, issue_id = excluded.issue_id, issue_number = excluded.issue_number,
+           title = excluded.title, worktree = excluded.worktree, blocked_reason = excluded.blocked_reason,
            resume_from = excluded.resume_from, pr_url = excluded.pr_url, started_at = excluded.started_at,
            updated_at = excluded.updated_at, state = excluded.state`,
       )
-      .run({ ...runColumns(next), key: next.key, state: JSON.stringify(state) });
+      .run({
+        ...runColumns(next),
+        key: next.key,
+        project_key: this.projectKey,
+        state: JSON.stringify(state),
+      });
     return next;
   }
 
   all(): RunRecord[] {
-    return (this.db.query("SELECT * FROM runs ORDER BY key").all() as RunRow[]).map(toRecord);
+    return (
+      this.db
+        .query("SELECT * FROM runs WHERE project_key = ? ORDER BY key")
+        .all(this.projectKey) as RunRow[]
+    ).map(toRecord);
   }
 
   unfinished(): RunRecord[] {
     return (
-      this.db.query("SELECT * FROM runs WHERE phase != 'done' ORDER BY key").all() as RunRow[]
+      this.db
+        .query("SELECT * FROM runs WHERE project_key = ? AND phase != 'done' ORDER BY key")
+        .all(this.projectKey) as RunRow[]
     ).map(toRecord);
   }
 
@@ -497,8 +523,8 @@ export class StoreOps {
 
   event(run: string, kind: string, data: Json = {}): void {
     this.db
-      .query("INSERT INTO events (ts, run, kind, data) VALUES (?, ?, ?, ?)")
-      .run(this.now().toISOString(), run, kind, JSON.stringify(data));
+      .query("INSERT INTO events (project_key, ts, run, kind, data) VALUES (?, ?, ?, ?, ?)")
+      .run(this.projectKey, this.now().toISOString(), run, kind, JSON.stringify(data));
   }
 
   /** The events of these kinds, optionally of one run, oldest first. */
@@ -506,9 +532,9 @@ export class StoreOps {
     const marks = kinds.map(() => "?").join(",");
     const rows = this.db
       .query(
-        `SELECT ts, run, kind, data FROM events WHERE kind IN (${marks})${run === undefined ? "" : " AND run = ?"} ORDER BY id`,
+        `SELECT ts, run, kind, data FROM events WHERE project_key = ? AND kind IN (${marks})${run === undefined ? "" : " AND run = ?"} ORDER BY id`,
       )
-      .all(...kinds, ...(run === undefined ? [] : [run])) as {
+      .all(this.projectKey, ...kinds, ...(run === undefined ? [] : [run])) as {
       ts: string;
       run: string;
       kind: string;
@@ -518,7 +544,9 @@ export class StoreOps {
   }
 
   events(): LoopEvent[] {
-    const rows = this.db.query("SELECT ts, run, kind, data FROM events ORDER BY id").all() as {
+    const rows = this.db
+      .query("SELECT ts, run, kind, data FROM events WHERE project_key = ? ORDER BY id")
+      .all(this.projectKey) as {
       ts: string;
       run: string;
       kind: string;
@@ -540,8 +568,10 @@ export class StoreOps {
   }[] {
     return (
       this.db
-        .query("SELECT key, kind, phase, started_at, updated_at FROM runs ORDER BY key")
-        .all() as {
+        .query(
+          "SELECT key, kind, phase, started_at, updated_at FROM runs WHERE project_key = ? ORDER BY key",
+        )
+        .all(this.projectKey) as {
         key: string;
         kind: string;
         phase: string;
@@ -566,9 +596,18 @@ export class StoreOps {
     limit: number,
   ): { events: { seq: number; ts: string; run: string; kind: string }[]; maxSeq: number } {
     const events = this.db
-      .query("SELECT id AS seq, ts, run, kind FROM events WHERE id > ? ORDER BY id LIMIT ?")
-      .all(afterSeq, limit) as { seq: number; ts: string; run: string; kind: string }[];
-    const row = this.db.query("SELECT MAX(id) AS max FROM events").get() as { max: number | null };
+      .query(
+        "SELECT id AS seq, ts, run, kind FROM events WHERE project_key = ? AND id > ? ORDER BY id LIMIT ?",
+      )
+      .all(this.projectKey, afterSeq, limit) as {
+      seq: number;
+      ts: string;
+      run: string;
+      kind: string;
+    }[];
+    const row = this.db
+      .query("SELECT MAX(id) AS max FROM events WHERE project_key = ?")
+      .get(this.projectKey) as { max: number | null };
     return { events, maxSeq: row.max ?? 0 };
   }
 
@@ -578,25 +617,32 @@ export class StoreOps {
   }
 
   planBodiesDir(id: string): string {
-    return join(this.dir, "plans", this.#planId(id), "bodies");
+    const safeId = this.#planId(id);
+    return this.projectKey === ""
+      ? join(this.dir, "plans", safeId, "bodies")
+      : join(this.dir, "plans", this.projectKey, safeId, "bodies");
   }
 
-  #planFrom(id: string, row: { state: string }): PlanRound {
+  #planFrom(dbId: string, logicalId: string, row: { state: string }): PlanRound {
     const items = this.db
       .query("SELECT state FROM plan_items WHERE plan_id = ? ORDER BY position")
-      .all(id) as { state: string }[];
+      .all(dbId) as { state: string }[];
     return PlanRoundSchema.parse({
       ...JSON.parse(row.state),
-      id,
+      id: logicalId,
       queue: items.map((i) => JSON.parse(i.state)),
     });
   }
 
   loadPlan(id: string): PlanRound | undefined {
-    const row = this.db.query("SELECT state FROM plans WHERE id = ?").get(this.#planId(id)) as {
+    const logicalId = this.#planId(id);
+    const dbId = this.#scope(logicalId);
+    const row = this.db
+      .query("SELECT state FROM plans WHERE id = ? AND project_key = ?")
+      .get(dbId, this.projectKey) as {
       state: string;
     } | null;
-    return row === null ? undefined : this.#planFrom(id, row);
+    return row === null ? undefined : this.#planFrom(dbId, logicalId, row);
   }
 
   /** Saves the round and makes its `bodies/` directory the first time. */
@@ -612,31 +658,41 @@ export class StoreOps {
   /** Writes the round as it is, `updatedAt` too (an import keeps the time it had). */
   putPlan(next: PlanRound): PlanRound {
     this.#planId(next.id);
+    const dbId = this.#scope(next.id);
     const { queue, ...rest } = next;
     this.db.transaction(() => {
       this.db
         .query(
-          `INSERT INTO plans (id, phase, started_at, updated_at, state) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT (id) DO UPDATE SET phase = excluded.phase, started_at = excluded.started_at,
-             updated_at = excluded.updated_at, state = excluded.state`,
+          `INSERT INTO plans (id, project_key, phase, started_at, updated_at, state) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (id) DO UPDATE SET project_key = excluded.project_key, phase = excluded.phase,
+             started_at = excluded.started_at, updated_at = excluded.updated_at, state = excluded.state`,
         )
-        .run(next.id, next.phase, next.startedAt, next.updatedAt, JSON.stringify(rest));
-      this.db.query("DELETE FROM plan_items WHERE plan_id = ?").run(next.id);
+        .run(
+          dbId,
+          this.projectKey,
+          next.phase,
+          next.startedAt,
+          next.updatedAt,
+          JSON.stringify(rest),
+        );
+      this.db.query("DELETE FROM plan_items WHERE plan_id = ?").run(dbId);
       queue.forEach((item, position) => {
         this.db
           .query("INSERT INTO plan_items (plan_id, position, key, state) VALUES (?, ?, ?, ?)")
-          .run(next.id, position, item.key, JSON.stringify(item));
+          .run(dbId, position, item.key, JSON.stringify(item));
       });
     })();
     return next;
   }
 
   plans(): PlanRound[] {
-    const rows = this.db.query("SELECT id, state FROM plans ORDER BY id").all() as {
+    const rows = this.db
+      .query("SELECT id, state FROM plans WHERE project_key = ? ORDER BY id")
+      .all(this.projectKey) as {
       id: string;
       state: string;
     }[];
-    return rows.map((r) => this.#planFrom(r.id, r));
+    return rows.map((r) => this.#planFrom(r.id, this.#unscope(r.id), r));
   }
 
   unfinishedPlans(): PlanRound[] {
@@ -644,7 +700,9 @@ export class StoreOps {
   }
 
   loadPlanIndex(): PlanIndex {
-    const row = this.db.query("SELECT value FROM meta WHERE key = 'plan_index'").get() as {
+    const row = this.db
+      .query("SELECT value FROM meta WHERE key = ?")
+      .get(this.#scope("plan_index")) as {
       value: string;
     } | null;
     return PlanIndexSchema.parse(row === null ? {} : JSON.parse(row.value));
@@ -653,19 +711,21 @@ export class StoreOps {
   savePlanIndex(index: PlanIndex): void {
     this.db
       .query(
-        `INSERT INTO meta (key, value) VALUES ('plan_index', ?)
+        `INSERT INTO meta (key, value) VALUES (?, ?)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
       )
-      .run(JSON.stringify(PlanIndexSchema.parse(index)));
+      .run(this.#scope("plan_index"), JSON.stringify(PlanIndexSchema.parse(index)));
   }
 
   loadPlanMemory(): PlanMemory {
-    const rows = this.db.query("SELECT key, state FROM plan_memory ORDER BY key").all() as {
+    const rows = this.db
+      .query("SELECT key, state FROM plan_memory WHERE project_key = ? ORDER BY key")
+      .all(this.projectKey) as {
       key: string;
       state: string;
     }[];
     return PlanMemorySchema.parse(
-      Object.fromEntries(rows.map((r) => [r.key, JSON.parse(r.state)])),
+      Object.fromEntries(rows.map((r) => [this.#unscope(r.key), JSON.parse(r.state)])),
     );
   }
 
@@ -673,11 +733,11 @@ export class StoreOps {
   savePlanMemory(memory: PlanMemory): void {
     const checked = PlanMemorySchema.parse(memory);
     this.db.transaction(() => {
-      this.db.query("DELETE FROM plan_memory").run();
+      this.db.query("DELETE FROM plan_memory WHERE project_key = ?").run(this.projectKey);
       for (const [key, entry] of Object.entries(checked)) {
         this.db
-          .query("INSERT INTO plan_memory (key, state) VALUES (?, ?)")
-          .run(key, JSON.stringify(entry));
+          .query("INSERT INTO plan_memory (project_key, key, state) VALUES (?, ?, ?)")
+          .run(this.projectKey, this.#scope(key), JSON.stringify(entry));
       }
     })();
   }
@@ -691,32 +751,44 @@ export class StoreOps {
     return (
       this.db
         .query(
-          `INSERT OR IGNORE INTO intents (run_key, kind, payload, dedupe, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT OR IGNORE INTO intents (project_key, run_key, kind, payload, dedupe, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(runKey, kind, JSON.stringify(payload), dedupe, at, at).changes > 0
+        .run(this.projectKey, runKey, kind, JSON.stringify(payload), this.#scope(dedupe), at, at)
+        .changes > 0
     );
   }
 
   /** The intents that gave up, oldest first. */
   stuckIntents(): Intent[] {
-    return this.#intents("SELECT * FROM intents WHERE status = 'stuck' ORDER BY id");
+    return this.#intents(
+      "SELECT * FROM intents WHERE project_key = ? AND status = 'stuck' ORDER BY id",
+      this.projectKey,
+    );
   }
 
   /** Whether an intent of this id exists, whatever its status. */
   intentExists(id: number): boolean {
-    return this.db.query("SELECT 1 FROM intents WHERE id = ?").get(id) !== null;
+    return (
+      this.db
+        .query("SELECT 1 FROM intents WHERE id = ? AND project_key = ?")
+        .get(id, this.projectKey) !== null
+    );
   }
 
   /** The intents still to do, oldest first. */
   pendingIntents(): Intent[] {
-    return this.#intents("SELECT * FROM intents WHERE status = 'pending' ORDER BY id");
+    return this.#intents(
+      "SELECT * FROM intents WHERE project_key = ? AND status = 'pending' ORDER BY id",
+      this.projectKey,
+    );
   }
 
   /** The newest intent of a kind for a run, whatever its status. */
   lastIntent(runKey: string, kind: string): Intent | undefined {
     return this.#intents(
-      "SELECT * FROM intents WHERE run_key = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+      "SELECT * FROM intents WHERE project_key = ? AND run_key = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+      this.projectKey,
       runKey,
       kind,
     )[0];
@@ -725,16 +797,16 @@ export class StoreOps {
   /** How many intents of a kind a run has had: the sequence number of the next. */
   countIntents(runKey: string, kind: string): number {
     const row = this.db
-      .query("SELECT COUNT(*) AS n FROM intents WHERE run_key = ? AND kind = ?")
-      .get(runKey, kind) as { n: number };
+      .query("SELECT COUNT(*) AS n FROM intents WHERE project_key = ? AND run_key = ? AND kind = ?")
+      .get(this.projectKey, runKey, kind) as { n: number };
     return row.n;
   }
 
   /** How many events of a kind a run has had. */
   countEvents(run: string, kind: string): number {
     const row = this.db
-      .query("SELECT COUNT(*) AS n FROM events WHERE run = ? AND kind = ?")
-      .get(run, kind) as { n: number };
+      .query("SELECT COUNT(*) AS n FROM events WHERE project_key = ? AND run = ? AND kind = ?")
+      .get(this.projectKey, run, kind) as { n: number };
     return row.n;
   }
 
@@ -758,7 +830,7 @@ export class StoreOps {
       runKey: r.run_key,
       kind: r.kind,
       payload: JSON.parse(r.payload),
-      dedupe: r.dedupe,
+      dedupe: this.#unscope(r.dedupe),
       status: r.status,
       attempts: r.attempts,
       lastError: r.last_error,
@@ -773,9 +845,9 @@ export class StoreOps {
   markIntent(id: number, status: IntentStatus, error: string | null = null): void {
     const changed = this.db
       .query(
-        `UPDATE intents SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?`,
+        `UPDATE intents SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ? AND project_key = ?`,
       )
-      .run(status, error, this.now().toISOString(), id).changes;
+      .run(status, error, this.now().toISOString(), id, this.projectKey).changes;
     if (changed === 0) throw new Error(`no intent ${id}`);
   }
 
@@ -783,9 +855,9 @@ export class StoreOps {
   deferIntent(id: number, error: string, nextAt: string): void {
     const changed = this.db
       .query(
-        `UPDATE intents SET waits = waits + 1, next_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND status = 'pending'`,
+        `UPDATE intents SET waits = waits + 1, next_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND project_key = ? AND status = 'pending'`,
       )
-      .run(nextAt, error, this.now().toISOString(), id).changes;
+      .run(nextAt, error, this.now().toISOString(), id, this.projectKey).changes;
     if (changed === 0) throw new Error(`no pending intent ${id}`);
   }
 
@@ -795,9 +867,9 @@ export class StoreOps {
     for (const id of ids) {
       const changed = this.db
         .query(
-          `UPDATE intents SET status = 'pending', attempts = 0, waits = 0, next_at = NULL, updated_at = ? WHERE id = ? AND status = 'stuck'`,
+          `UPDATE intents SET status = 'pending', attempts = 0, waits = 0, next_at = NULL, updated_at = ? WHERE id = ? AND project_key = ? AND status = 'stuck'`,
         )
-        .run(this.now().toISOString(), id).changes;
+        .run(this.now().toISOString(), id, this.projectKey).changes;
       if (changed > 0) out.push(id);
     }
     return out;
@@ -807,10 +879,10 @@ export class StoreOps {
   beat(runKey: string, detail: string | null = null): void {
     this.db
       .query(
-        `INSERT INTO heartbeats (run_key, at, detail) VALUES (?, ?, ?)
-         ON CONFLICT (run_key) DO UPDATE SET at = excluded.at, detail = excluded.detail`,
+        `INSERT INTO heartbeats (project_key, run_key, at, detail) VALUES (?, ?, ?, ?)
+         ON CONFLICT (run_key) DO UPDATE SET project_key = excluded.project_key, at = excluded.at, detail = excluded.detail`,
       )
-      .run(runKey, this.now().toISOString(), detail);
+      .run(this.projectKey, this.#scope(runKey), this.now().toISOString(), detail);
   }
 
   /** The review task for this commit, made if it is not there; one row per repo, PR and commit. */
@@ -1003,9 +1075,9 @@ export class StoreOps {
 
   heartbeats(): Heartbeat[] {
     const rows = this.db
-      .query("SELECT run_key, at, detail FROM heartbeats ORDER BY run_key")
-      .all() as { run_key: string; at: string; detail: string | null }[];
-    return rows.map((r) => ({ runKey: r.run_key, at: r.at, detail: r.detail }));
+      .query("SELECT run_key, at, detail FROM heartbeats WHERE project_key = ? ORDER BY run_key")
+      .all(this.projectKey) as { run_key: string; at: string; detail: string | null }[];
+    return rows.map((r) => ({ runKey: this.#unscope(r.run_key), at: r.at, detail: r.detail }));
   }
 
   /** Something to tell a person, once per `dedupe`: returns whether this call made it. */
@@ -1019,14 +1091,15 @@ export class StoreOps {
     return (
       this.db
         .query(
-          `INSERT OR IGNORE INTO notices (run_key, kind, text, dedupe, created_at, session_kind, session_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT OR IGNORE INTO notices (project_key, run_key, kind, text, dedupe, created_at, session_kind, session_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
+          this.projectKey,
           runKey,
           kind,
           text,
-          dedupe,
+          this.#scope(dedupe),
           this.now().toISOString(),
           session?.kind ?? null,
           session?.id ?? null,
@@ -1037,18 +1110,26 @@ export class StoreOps {
   /** The latest `limit` events of a run, oldest first. */
   recentEvents(run: string, limit: number): { ts: string; kind: string }[] {
     const rows = this.db
-      .query("SELECT ts, kind FROM events WHERE run = ? ORDER BY id DESC LIMIT ?")
-      .all(run, limit) as { ts: string; kind: string }[];
+      .query(
+        "SELECT ts, kind FROM events WHERE project_key = ? AND run = ? ORDER BY id DESC LIMIT ?",
+      )
+      .all(this.projectKey, run, limit) as { ts: string; kind: string }[];
     return rows.reverse();
   }
 
   /** Removes the notice with this `dedupe`; returns whether there was one. */
   deleteNotice(dedupe: string): boolean {
-    return this.db.query("DELETE FROM notices WHERE dedupe = ?").run(dedupe).changes > 0;
+    return (
+      this.db
+        .query("DELETE FROM notices WHERE project_key = ? AND dedupe = ?")
+        .run(this.projectKey, this.#scope(dedupe)).changes > 0
+    );
   }
 
   notices(): Notice[] {
-    const rows = this.db.query("SELECT * FROM notices ORDER BY id").all() as {
+    const rows = this.db
+      .query("SELECT * FROM notices WHERE project_key = ? ORDER BY id")
+      .all(this.projectKey) as {
       id: number;
       run_key: string;
       kind: string;
@@ -1063,7 +1144,7 @@ export class StoreOps {
       runKey: r.run_key,
       kind: r.kind,
       text: r.text,
-      dedupe: r.dedupe,
+      dedupe: this.#unscope(r.dedupe),
       createdAt: r.created_at,
       sessionKind: r.session_kind,
       sessionId: r.session_id,
@@ -1074,16 +1155,21 @@ export class StoreOps {
   action(runKey: string, kind: string, data: unknown = {}): number {
     return Number(
       this.db
-        .query("INSERT INTO actions (ts, run_key, kind, data) VALUES (?, ?, ?, ?)")
-        .run(this.now().toISOString(), runKey, kind, JSON.stringify(data)).lastInsertRowid,
+        .query("INSERT INTO actions (project_key, ts, run_key, kind, data) VALUES (?, ?, ?, ?, ?)")
+        .run(this.projectKey, this.now().toISOString(), runKey, kind, JSON.stringify(data))
+        .lastInsertRowid,
     );
   }
 
   actions(runKey?: string): Action[] {
     const rows = (
       runKey === undefined
-        ? this.db.query("SELECT * FROM actions ORDER BY id").all()
-        : this.db.query("SELECT * FROM actions WHERE run_key = ? ORDER BY id").all(runKey)
+        ? this.db
+            .query("SELECT * FROM actions WHERE project_key = ? ORDER BY id")
+            .all(this.projectKey)
+        : this.db
+            .query("SELECT * FROM actions WHERE project_key = ? AND run_key = ? ORDER BY id")
+            .all(this.projectKey, runKey)
     ) as { id: number; ts: string; run_key: string; kind: string; data: string }[];
     return rows.map((r) => ({
       id: r.id,
@@ -1097,9 +1183,11 @@ export class StoreOps {
 
 export class SqliteStore implements LoopStore {
   readonly #ops: StoreOps;
+  readonly #ownsDb: boolean;
 
-  private constructor(ops: StoreOps) {
+  private constructor(ops: StoreOps, ownsDb = true) {
     this.#ops = ops;
+    this.#ownsDb = ownsDb;
   }
 
   /** The database as a file under the name `file` (the import fills `loop.db.importing`, then renames it). */
@@ -1112,8 +1200,34 @@ export class SqliteStore implements LoopStore {
     return new SqliteStore(new StoreOps(dir, openDb(dir), now, concurrency));
   }
 
+  /**
+   * Project-scoped view over a shared single `loop.db` handle (CYC-595). Project tables are isolated by `projectKey`,
+   * while compute-pool tables (`daemons`, `node_leases`, `node_slots`, `review_tasks`, `pr_reviews`) share `db`.
+   * Calling `close()` on a project view does not close the shared `db`.
+   */
+  static forProject(
+    db: Database,
+    baseDir: string,
+    projectKey: string,
+    now: () => Date,
+    concurrency?: ConcurrencyConfig,
+  ): SqliteStore {
+    const trimmed = projectKey.trim();
+    if (
+      trimmed === "" ||
+      trimmed !== projectKey ||
+      trimmed.includes("/") ||
+      trimmed.includes("\\") ||
+      trimmed.includes("..") ||
+      trimmed.includes("\0")
+    ) {
+      throw new Error(`invalid projectKey for shared store: ${projectKey}`);
+    }
+    return new SqliteStore(new StoreOps(baseDir, db, now, concurrency, trimmed), false);
+  }
+
   close(): void {
-    this.#ops.db.close();
+    if (this.#ownsDb) this.#ops.db.close();
   }
 
   /** The concurrency settings this store was opened with. */

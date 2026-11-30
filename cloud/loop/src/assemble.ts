@@ -1,9 +1,15 @@
 // Everything one Project owns: tracker, store, lock, daemon connection, pipeline. Shared by the CLI and the server.
 
+import type { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { LoopApiHandler, type ProjectApi, sessionOfId } from "./api.ts";
-import { type ConfigFile, readTuning } from "./config-file.ts";
+import {
+  type ConfigFile,
+  deliveryRepoParentDir,
+  parseRepoSlug,
+  readTuning,
+} from "./config-file.ts";
 import { type ImportResult, importLegacyState, needsImport } from "./db/import.ts";
 import { openLoopStore, SqliteStore } from "./db/store.ts";
 import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./engine/heartbeat.ts";
@@ -41,6 +47,10 @@ export type SetUpOptions = {
   workersFlag: number | undefined;
   stopped: () => boolean;
   log: (line: string) => void;
+  /** Shared single-DB handle for multi-project hosting (CYC-595). When set, `SqliteStore.forProject` is used. */
+  sharedDb?: Database;
+  /** Shared Loop base directory (`/data/loop`), used for `repos/`, `plans/`, and `tmp/` when `stateDir` is omitted or `sharedDb` is set. */
+  loopDir?: string;
 };
 
 export type ProjectUnit = {
@@ -58,9 +68,10 @@ export type ProjectUnit = {
 };
 
 export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<ProjectUnit> => {
-  const { dataDir, configPath, once, dryRun, workersFlag } = o;
+  const { dataDir, configPath, once, dryRun, workersFlag, sharedDb } = o;
   const clock = { now: () => new Date() };
-  const { stateDir } = file;
+  const baseDir = o.loopDir ?? file.stateDir ?? dataDir;
+  const stateDir = file.stateDir ?? baseDir;
   const name = file.projectKey;
   const plog = (line: string) => o.log(`[${name}] ${line}`);
   const tracker = new PlanTracker({
@@ -169,22 +180,27 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       return next;
     },
   };
-  // The lock first: with it held no step is working on a run, so the files can be moved into loop.db (CYC-476).
-  const release = dryRun ? async () => {} : await acquireLock(stateDir);
+  // In shared single-DB mode (CYC-595), the host process owns the database and there is no per-project lock or legacy import.
+  const release = dryRun || sharedDb !== undefined ? async () => {} : await acquireLock(stateDir);
   let imported: ImportResult | null = null;
-  try {
-    if (!dryRun && needsImport(stateDir)) {
-      imported = await importLegacyState(stateDir, clock.now);
-      plog(
-        `imported ${imported.runs} runs, ${imported.events} events and ${imported.plans} planning rounds into loop.db; stats are the same; the old files are kept as ${imported.kept.join(", ")}`,
-      );
+  if (sharedDb === undefined) {
+    try {
+      if (!dryRun && needsImport(stateDir)) {
+        imported = await importLegacyState(stateDir, clock.now);
+        plog(
+          `imported ${imported.runs} runs, ${imported.events} events and ${imported.plans} planning rounds into loop.db; stats are the same; the old files are kept as ${imported.kept.join(", ")}`,
+        );
+      }
+    } catch (error) {
+      await release();
+      throw error;
     }
-  } catch (error) {
-    await release();
-    throw error;
   }
   // The loop writes intents, which only loop.db holds: a real run creates it when there is nothing to import.
-  const store = openLoopStore(stateDir, clock.now, dryRun, config.concurrency);
+  const store =
+    sharedDb !== undefined
+      ? SqliteStore.forProject(sharedDb, baseDir, file.projectKey, clock.now, config.concurrency)
+      : openLoopStore(stateDir, clock.now, dryRun, config.concurrency);
   if (imported !== null) {
     await store.event("storage", "storage_imported", {
       runs: imported.runs,
@@ -273,13 +289,24 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
   try {
     if (!dryRun) {
       if (file.workspaceMode === "daemon") {
-        // CYC-594: in daemon mode Loop never touches local repoRoot/.git/config; delivery.git uses repo.url directly.
+        // CYC-594/CYC-595: in daemon mode Loop never touches local repoRoot/.git/config; delivery.git uses repo.url directly,
+        // and in shared-DB / pathless cloud mode is keyed by repository under `<baseDir>/repos/<owner>/<repo>/delivery.git`.
         if (effectiveRepoUrl === undefined) {
           throw new Error(
             `refusing to start: Project ${file.projectKey} requires repo.url when workspaceMode is "daemon"`,
           );
         }
-        deliveryRepo = await initDeliveryRepo(stateDir, effectiveRepoUrl, runCommand, process.env);
+        const slug = parseRepoSlug(effectiveRepoUrl);
+        const deliveryParent =
+          (sharedDb !== undefined || file.stateDir === undefined) && slug !== undefined
+            ? deliveryRepoParentDir(baseDir, slug)
+            : stateDir;
+        deliveryRepo = await initDeliveryRepo(
+          deliveryParent,
+          effectiveRepoUrl,
+          runCommand,
+          process.env,
+        );
       } else {
         const cfgPath = repoGitConfigPath(config.repoRoot);
         if (cfgPath !== undefined) {

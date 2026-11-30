@@ -905,3 +905,68 @@ test("workspaceMode daemon stages PlanFlow candidate bodies via context RPC with
     existsSync(join(stateDir, "plans", "2026-11-30T11-30-00-000Z", "bodies", "CYC-701.md")),
   ).toBe(false);
 });
+
+test("cloud daemon config allows omitting stateDir and repoRoot and derives virtual @repo/<owner>/<repo>", () => {
+  const cloud = {
+    projectKey: "infra.CYC",
+    planKey: "k",
+    workspaceMode: "daemon",
+    repo: { url: "https://github.com/clawdot/cycle-v1.git" },
+  };
+  const parsed = parseConfigFile(JSON.stringify(cloud));
+  expect(parsed.workspaceMode).toBe("daemon");
+  expect(parsed.repoRoot).toBe("@repo/clawdot/cycle-v1");
+  expect(parsed.stateDir).toBeUndefined();
+
+  // Research / design default readRoots to the virtual repoRoot when omitted.
+  const withResearch = parseConfigFile(
+    JSON.stringify({ ...cloud, research: { enabled: true }, design: { enabled: true } }),
+  );
+  expect(withResearch.research?.readRoots).toEqual(["@repo/clawdot/cycle-v1"]);
+  expect(withResearch.design?.readRoots).toEqual(["@repo/clawdot/cycle-v1"]);
+
+  // Multi-project cloud config allows omitting stateDir on all projects, while rejecting duplicate projectKey.
+  const multi = parseConfigFiles(
+    JSON.stringify({
+      projects: [
+        cloud,
+        {
+          projectKey: "infra.OPS",
+          planKey: "k2",
+          workspaceMode: "daemon",
+          repo: { url: "git@github.com:clawdot/ops-repo.git" },
+        },
+      ],
+    }),
+  );
+  expect(multi.map((p) => [p.projectKey, p.repoRoot, p.stateDir])).toEqual([
+    ["infra.CYC", "@repo/clawdot/cycle-v1", undefined],
+    ["infra.OPS", "@repo/clawdot/ops-repo", undefined],
+  ]);
+
+  expect(() => parseConfigFiles(JSON.stringify({ projects: [cloud, { ...cloud }] }))).toThrow(
+    "duplicate projectKey",
+  );
+
+  // Unparseable repo.url is refused when repoRoot is omitted.
+  expect(() =>
+    parseConfigFile(
+      JSON.stringify({
+        projectKey: "CYC",
+        planKey: "k",
+        workspaceMode: "daemon",
+        repo: { url: "not-a-repo" },
+      }),
+    ),
+  ).toThrow(/repo\.url/);
+});
+
+test("deliveryRepoParentDir maps owner/repo under <baseDir>/repos/<owner>/<repo> and refuses traversal", async () => {
+  const { deliveryRepoParentDir } = await import("../src/config-file.ts");
+  expect(deliveryRepoParentDir("/data/loop", "clawdot/cycle-v1")).toBe(
+    "/data/loop/repos/clawdot/cycle-v1",
+  );
+  expect(() => deliveryRepoParentDir("/data/loop", "../escape")).toThrow();
+  expect(() => deliveryRepoParentDir("/data/loop", "a/../b")).toThrow();
+  expect(() => deliveryRepoParentDir("/data/loop", "repository")).toThrow();
+});

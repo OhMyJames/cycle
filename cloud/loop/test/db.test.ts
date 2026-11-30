@@ -552,3 +552,245 @@ test("runSummaries and eventsPage select only the fields a client may see", asyn
   expect(store.eventsPage(3, 10)).toEqual({ events: [], maxSeq: 3 });
   store.close();
 });
+
+test("single loop.db isolates project-scoped tables by project_key while sharing compute-pool tables", async () => {
+  const dir = await tmp();
+  const db = openDb(dir);
+  const storeA = SqliteStore.forProject(db, dir, "PROJ_A", now);
+  const storeB = SqliteStore.forProject(db, dir, "PROJ_B", now);
+
+  const makeRun = (key: string, issueNumber: number, phase: "dev" | "done" = "dev") => ({
+    key,
+    kind: "dev" as const,
+    phase,
+    round: 0,
+    issueId: issueNumber,
+    issueNumber,
+    title: `Title ${key}`,
+    worktree: null,
+    localBranch: null,
+    remoteBranch: `auto/${key.toLowerCase()}`,
+    devSessionId: null,
+    qaSessionId: null,
+    replacedSessions: [],
+    blockedReason: null,
+    resumeFrom: null,
+    findings: null,
+    cleanedAt: null,
+    cleanupNote: null,
+    startedAt: "2026-11-26T00:00:00.000Z",
+    updatedAt: "2026-11-26T00:00:00.000Z",
+    dev: {
+      ciRound: 0,
+      ciFailedSha: null,
+      ciWait: null,
+      nodeModulesReleased: false,
+      fullFlowDocs: [],
+      conflictRound: 0,
+      conflict: null,
+      resolvedFiles: [],
+      reviewSessionId: null,
+      prUrl: null,
+    },
+  });
+
+  // runs
+  await storeA.save(makeRun("A-1", 1, "dev"));
+  await storeA.save(makeRun("A-2", 2, "done"));
+  await storeB.save(makeRun("B-1", 1, "dev"));
+  expect((await storeA.all()).map((r) => r.key)).toEqual(["A-1", "A-2"]);
+  expect((await storeB.all()).map((r) => r.key)).toEqual(["B-1"]);
+  expect((await storeA.unfinished()).map((r) => r.key)).toEqual(["A-1"]);
+  expect((await storeB.unfinished()).map((r) => r.key)).toEqual(["B-1"]);
+  expect(storeA.runSummaries().map((r) => r.key)).toEqual(["A-1", "A-2"]);
+  expect(storeB.runSummaries().map((r) => r.key)).toEqual(["B-1"]);
+  expect(await storeA.load("B-1")).toBeUndefined();
+  expect(await storeB.load("A-1")).toBeUndefined();
+
+  // events
+  await storeA.event("A-1", "phase", { step: 1 });
+  await storeB.event("B-1", "phase", { step: 2 });
+  await storeA.event("A-1", "pr", { step: 3 });
+  expect((await storeA.events()).map((e) => [e.run, e.kind])).toEqual([
+    ["A-1", "phase"],
+    ["A-1", "pr"],
+  ]);
+  expect((await storeB.events()).map((e) => [e.run, e.kind])).toEqual([["B-1", "phase"]]);
+  expect((await storeA.eventsOfKinds(["phase"])).map((e) => e.run)).toEqual(["A-1"]);
+  expect(storeA.eventsPage(0, 10).events.map((e) => e.run)).toEqual(["A-1", "A-1"]);
+  expect(storeB.eventsPage(0, 10).events.map((e) => e.run)).toEqual(["B-1"]);
+  expect(storeA.recentEvents("B-1", 10)).toEqual([]);
+
+  // intents (including same dedupe across projects)
+  expect(storeA.intent("A-1", "comment", { a: 1 }, "shared-dedupe")).toBe(true);
+  expect(storeB.intent("B-1", "comment", { b: 2 }, "shared-dedupe")).toBe(true);
+  const [intentA] = storeA.pendingIntents();
+  const [intentB] = storeB.pendingIntents();
+  expect(intentA).toMatchObject({ runKey: "A-1", dedupe: "shared-dedupe", payload: { a: 1 } });
+  expect(intentB).toMatchObject({ runKey: "B-1", dedupe: "shared-dedupe", payload: { b: 2 } });
+  expect(() => storeA.markIntent(intentB?.id ?? 0, "done")).toThrow("no intent");
+  storeA.markIntent(intentA?.id ?? 0, "stuck", "err");
+  expect(storeA.stuckIntents()).toHaveLength(1);
+  expect(storeB.stuckIntents()).toEqual([]);
+
+  // notices (including same dedupe across projects)
+  expect(storeA.notice("A-1", "blocked", "stuck A", "dup")).toBe(true);
+  expect(storeB.notice("B-1", "blocked", "stuck B", "dup")).toBe(true);
+  expect(storeA.notices().map((n) => [n.runKey, n.dedupe, n.text])).toEqual([
+    ["A-1", "dup", "stuck A"],
+  ]);
+  expect(storeB.notices().map((n) => [n.runKey, n.dedupe, n.text])).toEqual([
+    ["B-1", "dup", "stuck B"],
+  ]);
+  expect(storeA.deleteNotice("dup")).toBe(true);
+  expect(storeA.notices()).toEqual([]);
+  expect(storeB.notices()).toHaveLength(1);
+
+  // actions
+  storeA.action("A-1", "approve", { actor: "alice" });
+  storeB.action("B-1", "approve", { actor: "bob" });
+  expect(storeA.actions().map((a) => a.runKey)).toEqual(["A-1"]);
+  expect(storeB.actions().map((a) => a.runKey)).toEqual(["B-1"]);
+
+  // heartbeats (including __worker__ namespace isolation)
+  storeA.beat("__worker__", "idle-a");
+  storeB.beat("__worker__", "idle-b");
+  expect(storeA.heartbeats()).toEqual([
+    { runKey: "__worker__", at: now().toISOString(), detail: "idle-a" },
+  ]);
+  expect(storeB.heartbeats()).toEqual([
+    { runKey: "__worker__", at: now().toISOString(), detail: "idle-b" },
+  ]);
+
+  // plans, plan_items, plan_index, plan_memory, planBodiesDir (same round id across projects)
+  const roundId = "2026-11-26T00-00-00-000Z";
+  const makePlan = (key: string, issueId: number) => ({
+    id: roundId,
+    phase: "shaping" as const,
+    startedAt: now().toISOString(),
+    updatedAt: now().toISOString(),
+    triageSessionId: null,
+    worktree: null,
+    candidates: [key],
+    triage: null,
+    queue: [
+      {
+        key,
+        issueId,
+        number: issueId,
+        hash: "h1",
+        state: "waiting" as const,
+        round: 0,
+        shapeSessionId: null,
+        qaSessionId: null,
+        stoppedReason: null,
+        originalCommented: false,
+        rewritten: false,
+        created: [],
+        pendingCreate: null,
+        linked: false,
+        notesCommented: false,
+        labelled: false,
+      },
+    ],
+  });
+  await storeA.savePlan(makePlan("A-1", 1));
+  await storeB.savePlan(makePlan("B-1", 2));
+  expect((await storeA.loadPlan(roundId))?.queue.map((i) => i.key)).toEqual(["A-1"]);
+  expect((await storeB.loadPlan(roundId))?.queue.map((i) => i.key)).toEqual(["B-1"]);
+  expect((await storeA.plans()).map((p) => p.id)).toEqual([roundId]);
+  expect((await storeB.plans()).map((p) => p.id)).toEqual([roundId]);
+  expect(storeA.planBodiesDir(roundId)).toBe(join(dir, "plans", "PROJ_A", roundId, "bodies"));
+  expect(storeB.planBodiesDir(roundId)).toBe(join(dir, "plans", "PROJ_B", roundId, "bodies"));
+
+  await storeA.savePlanIndex({
+    open: roundId,
+    lastCheckedAt: "2026-11-26T00:00:00.000Z",
+    lastEndedAt: null,
+    snapshot: null,
+    leftovers: [],
+  });
+  await storeB.savePlanIndex({
+    open: null,
+    lastCheckedAt: "2026-11-26T01:00:00.000Z",
+    lastEndedAt: null,
+    snapshot: null,
+    leftovers: [],
+  });
+  expect((await storeA.loadPlanIndex()).open).toBe(roundId);
+  expect((await storeB.loadPlanIndex()).open).toBeNull();
+
+  await storeA.savePlanMemory({
+    "A-1": { category: "dev", bodyHash: "ha", lastCommentAt: null, stopped: false },
+  });
+  await storeB.savePlanMemory({
+    "B-1": { category: "dev", bodyHash: "hb", lastCommentAt: null, stopped: false },
+  });
+  expect(Object.keys(await storeA.loadPlanMemory())).toEqual(["A-1"]);
+  expect(Object.keys(await storeB.loadPlanMemory())).toEqual(["B-1"]);
+
+  // shared global tables: daemons, node_leases, review_tasks
+  storeA.leases().registerDaemon("mini-1", ["coder", "qa"], ["claude"]);
+  expect(
+    storeB
+      .leases()
+      .daemons()
+      .map((d) => d.id),
+  ).toEqual(["mini-1"]);
+  const leaseA = storeA.leases().acquire({
+    runKey: "A-1",
+    nodeId: "n1",
+    role: "coder",
+    workspaceKey: "ws-shared",
+    owner: "mini-1",
+    capability: "claude",
+  });
+  expect(leaseA.ok).toBe(true);
+  const leaseB = storeB.leases().acquire({
+    runKey: "B-1",
+    nodeId: "n1",
+    role: "coder",
+    workspaceKey: "ws-shared",
+    owner: "mini-1",
+    capability: "claude",
+  });
+  expect(leaseB.ok).toBe(false);
+
+  storeA.reviewTask("org/repo", 42, "deadbeef", "pr");
+  expect(storeB.findReviewTask("org/repo", 42, "deadbeef")?.pr).toBe(42);
+
+  // Closing a project view does not close the shared database handle.
+  storeA.close();
+  expect((await storeB.all()).map((r) => r.key)).toEqual(["B-1"]);
+  db.close();
+});
+
+test("upgrading from before project_key migrations defaults existing rows to empty project_key", async () => {
+  const dir = await tmp();
+  const cut = MIGRATIONS.findIndex((m) => /ALTER TABLE runs ADD COLUMN project_key\b/.test(m));
+  expect(cut).toBeGreaterThan(0);
+  const old = openDb(dir, MIGRATIONS.slice(0, cut));
+  old.run(
+    "INSERT INTO runs (key, kind, phase, round, issue_id, issue_number, title, started_at, updated_at, state) VALUES ('CYC-1','dev','dev',0,1,1,'t','a','b','{}')",
+  );
+  old.run("INSERT INTO events (ts, run, kind, data) VALUES ('a','CYC-1','phase','{}')");
+  old.run("INSERT INTO heartbeats (run_key, at, detail) VALUES ('__worker__','a','idle')");
+  old.close();
+
+  const db = openDb(dir);
+  expect(db.query("SELECT project_key FROM runs WHERE key = 'CYC-1'").get()).toEqual({
+    project_key: "",
+  });
+  expect(db.query("SELECT project_key FROM events WHERE run = 'CYC-1'").get()).toEqual({
+    project_key: "",
+  });
+  expect(db.query("SELECT project_key FROM heartbeats WHERE run_key = '__worker__'").get()).toEqual(
+    { project_key: "" },
+  );
+  db.close();
+
+  const store = SqliteStore.open(dir, now);
+  expect((await store.events()).map((e) => e.kind)).toEqual(["phase"]);
+  expect(store.heartbeats().map((h) => h.runKey)).toEqual(["__worker__"]);
+  store.close();
+});

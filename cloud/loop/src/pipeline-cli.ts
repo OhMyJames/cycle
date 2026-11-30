@@ -39,7 +39,7 @@ if (args[0] === "stats") {
     );
     process.exit(2);
   }
-  console.log(JSON.stringify(await readStats(only.stateDir, clock.now), null, 2));
+  console.log(JSON.stringify(await readStats(only.stateDir ?? dataDir, clock.now), null, 2));
   process.exit(0);
 }
 

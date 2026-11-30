@@ -9,6 +9,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { ConcurrencySchema, resolveConcurrency } from "./lease-config.ts";
 import { parseGitlabUrl } from "./ports/gitlab.ts";
+import { repoDisplayName } from "./projects.ts";
 import type { Config } from "./types.ts";
 
 const text = z.string().trim().min(1);
@@ -150,13 +151,37 @@ export const OperatorSchema = z
 /** Execution mode for worktree and verification operations (CYC-594): `"local"` (default) or `"daemon"`. */
 export const WorkspaceModeSchema = z.enum(["local", "daemon"]);
 
+/** Virtual repository identifier prefix used in cloud `daemon` mode when no local `repoRoot` is configured (CYC-595). */
+export const VIRTUAL_REPO_PREFIX = "@repo/";
+
+const isSafeSlug = (slug: string): boolean => {
+  if (slug === "repository" || !/^[\w.-]+(?:\/[\w.-]+)+$/.test(slug)) return false;
+  return !slug.split("/").some((part) => part === "" || part === "." || part === "..");
+};
+
+/** Extracts a safe `<owner>/<repo>` slug from a repository URL, or `undefined` when it cannot be parsed safely. */
+export const parseRepoSlug = (url: string): string | undefined => {
+  const slug = repoDisplayName(url);
+  return isSafeSlug(slug) ? slug : undefined;
+};
+
+/** Whether `path` is a valid virtual repository identifier (`@repo/<owner>/<repo>`). */
+export const isVirtualRepoRoot = (path: string): boolean =>
+  path.startsWith(VIRTUAL_REPO_PREFIX) && isSafeSlug(path.slice(VIRTUAL_REPO_PREFIX.length));
+
+/** Parent directory for a repo-keyed bare delivery repository: `<baseDir>/repos/<owner>/<repo>`. */
+export const deliveryRepoParentDir = (baseDir: string, slug: string): string => {
+  if (!isSafeSlug(slug)) throw new Error(`invalid repository slug: ${slug}`);
+  return join(baseDir, "repos", ...slug.split("/"));
+};
+
 export const ConfigFileSchema = z.object({
-  /** Absolute path of the repository the Project's work happens in (on the daemon host in `"daemon"` mode). */
-  repoRoot: text,
+  /** Absolute path of the repository, or `@repo/<owner>/<repo>` (may be omitted in `"daemon"` mode, CYC-595). */
+  repoRoot: text.optional(),
   /** itsaplan project key, e.g. `CYC`, or `<team>.KEY` when the bare key is ambiguous. */
   projectKey: text,
-  /** Where runs, events and the lock live. One directory per Project. */
-  stateDir: text,
+  /** Where runs, events and the lock live. May be omitted in cloud `"daemon"` mode with shared `loop.db` (CYC-595). */
+  stateDir: text.optional(),
   /** Where worktree git/verify/context operations execute (`"local"` default; `"daemon"` requires `repo.url`). */
   workspaceMode: WorkspaceModeSchema.default("local"),
   /** itsaplan key. Only the loop holds it. */
@@ -204,8 +229,12 @@ export const ConfigFileSchema = z.object({
   /** Role slots and lease timing for node scheduling (CYC-575). */
   concurrency: ConcurrencySchema.optional(),
 });
-/** As parsed: a research section always has its `readRoots`, absolute and with `~` expanded. */
-export type ConfigFile = Omit<z.infer<typeof ConfigFileSchema>, "research" | "design"> & {
+/** As parsed: `repoRoot` is always resolved (absolute path or `@repo/<owner>/<repo>`); `stateDir` may be omitted in cloud daemon mode. */
+export type ConfigFile = Omit<
+  z.infer<typeof ConfigFileSchema>,
+  "repoRoot" | "research" | "design"
+> & {
+  repoRoot: string;
   research?: z.infer<typeof ResearchSchema> & { readRoots: string[] };
   design?: z.infer<typeof DesignSchema> & { readRoots: string[] };
 };
@@ -223,7 +252,8 @@ const describeIssues = (error: z.ZodError): string =>
     )
     .join("; ");
 
-const REQUIRED = ["repoRoot", "projectKey", "stateDir", "planKey"] as const;
+const LOCAL_REQUIRED = ["repoRoot", "projectKey", "stateDir", "planKey"] as const;
+const DAEMON_REQUIRED = ["projectKey", "planKey"] as const;
 
 export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
   let json: unknown;
@@ -233,7 +263,8 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
     throw new Error(`${source}: not valid JSON`);
   }
   const body = typeof json === "object" && json !== null ? (json as Record<string, unknown>) : {};
-  const missing = REQUIRED.filter((name) => {
+  const required = body.workspaceMode === "daemon" ? DAEMON_REQUIRED : LOCAL_REQUIRED;
+  const missing = required.filter((name) => {
     const v = body[name];
     return typeof v !== "string" || v.trim() === "";
   });
@@ -265,15 +296,34 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
         `${source}: Project ${parsed.data.projectKey}: repo.url is not a GitLab project URL`,
       );
   }
-  for (const name of ["repoRoot", "stateDir"] as const) {
-    if (!isAbsolute(parsed.data[name]))
-      throw new Error(`${source}: ${name} must be an absolute path`);
+  let repoRoot: string;
+  if (parsed.data.repoRoot === undefined) {
+    const slug =
+      parsed.data.repo?.url !== undefined ? parseRepoSlug(parsed.data.repo.url) : undefined;
+    if (slug === undefined) {
+      throw new Error(
+        `${source}: Project ${parsed.data.projectKey}: repo.url must include owner/repo when repoRoot is omitted`,
+      );
+    }
+    repoRoot = `${VIRTUAL_REPO_PREFIX}${slug}`;
+  } else if (parsed.data.workspaceMode === "daemon" && isVirtualRepoRoot(parsed.data.repoRoot)) {
+    repoRoot = parsed.data.repoRoot;
+  } else {
+    if (!isAbsolute(parsed.data.repoRoot))
+      throw new Error(`${source}: repoRoot must be an absolute path`);
+    repoRoot = resolve(parsed.data.repoRoot);
+  }
+  let stateDir: string | undefined;
+  if (parsed.data.stateDir !== undefined) {
+    if (!isAbsolute(parsed.data.stateDir))
+      throw new Error(`${source}: stateDir must be an absolute path`);
+    stateDir = resolve(parsed.data.stateDir);
   }
   resolveConcurrency(parsed.data.concurrency, source);
-  const repoRoot = resolve(parsed.data.repoRoot);
-  const { research, design, ...rest } = parsed.data;
+  const { research, design, stateDir: _rawStateDir, repoRoot: _rawRepoRoot, ...rest } = parsed.data;
   const rootsOf = (name: string, roots: string[] | undefined) =>
     (roots ?? [repoRoot]).map((root) => {
+      if (isVirtualRepoRoot(root)) return root;
       const path = expandHome(root);
       if (!isAbsolute(path))
         throw new Error(`${source}: ${name}.readRoots must be absolute paths (got ${root})`);
@@ -282,7 +332,7 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
   return {
     ...rest,
     repoRoot,
-    stateDir: resolve(parsed.data.stateDir),
+    ...(stateDir !== undefined ? { stateDir } : {}),
     ...(research !== undefined
       ? { research: { ...research, readRoots: rootsOf("research", research.readRoots) } }
       : {}),
@@ -315,7 +365,7 @@ export const parseMaxConcurrent = (raw: string, source = "config"): number | und
 
 /**
  * A file lists Projects as `{ "projects": [ {...}, {...} ] }`; a file that is one Project's fields (CYC-392) still
- * works and means a list of one. Two Projects must not share a stateDir: they would share runs and the lock.
+ * works and means a list of one. Two Projects must not share a projectKey or an explicit stateDir.
  */
 export const parseConfigFiles = (raw: string, source = "config"): ConfigFile[] => {
   let json: unknown;
@@ -332,14 +382,21 @@ export const parseConfigFiles = (raw: string, source = "config"): ConfigFile[] =
   const projects = list.map((item, at) =>
     parseConfigFile(JSON.stringify(item), `${source}: projects[${at}]`),
   );
-  const seen = new Map<string, string>();
+  const seenKeys = new Set<string>();
+  const seenDirs = new Map<string, string>();
   for (const p of projects) {
-    const other = seen.get(p.stateDir);
-    if (other !== undefined)
-      throw new Error(
-        `${source}: projects ${other} and ${p.projectKey} share stateDir ${p.stateDir}; each Project needs its own`,
-      );
-    seen.set(p.stateDir, p.projectKey);
+    if (seenKeys.has(p.projectKey)) {
+      throw new Error(`${source}: duplicate projectKey ${p.projectKey}`);
+    }
+    seenKeys.add(p.projectKey);
+    if (p.stateDir !== undefined) {
+      const other = seenDirs.get(p.stateDir);
+      if (other !== undefined)
+        throw new Error(
+          `${source}: projects ${other} and ${p.projectKey} share stateDir ${p.stateDir}; each Project needs its own`,
+        );
+      seenDirs.set(p.stateDir, p.projectKey);
+    }
   }
   return projects;
 };
