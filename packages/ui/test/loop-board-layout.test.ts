@@ -1,15 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import type { LoopBoardColumn, LoopTicket } from "../src/api.ts";
 import {
+  backlogSections,
+  boardColumnTickets,
+  boardEpics,
   boardLanes,
   columnCards,
   filterLanes,
-  foldedByDefault,
   type Lane,
   LOOSE_LANE,
   laneOpenByDefault,
   orderColumns,
   parentProgress,
+  parentsOf,
+  visibleBoardColumns,
 } from "../src/react/loop-board-layout.ts";
 
 const tk = (identifier: string, extra: Partial<LoopTicket> = {}): LoopTicket => ({
@@ -52,17 +56,39 @@ describe("columns", () => {
   test("orderColumns sorts by state and keeps server order within one", () => {
     expect(orderColumns(cols).map((c) => c.id)).toEqual([1, 2, 6, 3, 5, 8, 4, 7]);
   });
-  test("foldedByDefault folds done, canceled and later unstarted columns", () => {
-    expect([...foldedByDefault(cols)].sort()).toEqual([4, 6, 7]);
-  });
-  test("foldedByDefault folds a review or blocked column only while it is empty", () => {
-    const withRoles: LoopBoardColumn[] = [
-      { ...col(1, "started", [tk("a")]), role: "progress" },
-      { ...col(2, "started"), role: "progress" },
-      { ...col(3, "started"), role: "review" },
-      { ...col(4, "started", [tk("b")]), role: "blocked" },
+  test("visibleBoardColumns keeps the four standard pipeline columns (Todo, Progress, Review, Done) and shows Blocked/Paused/Canceled only when non-empty", () => {
+    const boardCols: LoopBoardColumn[] = [
+      col(1, "backlog", [tk("b1")]),
+      col(2, "unstarted", []), // Todo: kept
+      col(3, "unstarted", []), // empty Paused: hidden
+      { ...col(4, "started", []), role: "progress" }, // In Progress: kept
+      { ...col(5, "started", []), role: "review" }, // In Review: kept
+      { ...col(6, "started", []), role: "blocked" }, // empty Blocked: hidden
+      col(7, "completed", []), // Done: kept
+      col(8, "canceled", []), // empty Canceled: hidden
     ];
-    expect([...foldedByDefault(withRoles)]).toEqual([3]);
+    expect(visibleBoardColumns(boardCols).map((c) => c.id)).toEqual([2, 4, 5, 7]);
+
+    const withBlockedAndCanceled: LoopBoardColumn[] = boardCols.map((c) =>
+      c.id === 6 || c.id === 8 ? { ...c, tickets: [tk(`x${c.id}`)] } : c,
+    );
+    expect(visibleBoardColumns(withBlockedAndCanceled).map((c) => c.id)).toEqual([
+      2, 4, 5, 6, 7, 8,
+    ]);
+  });
+  test("boardColumnTickets drops parent Epic heads, sorts active columns by priority, and keeps Done order", () => {
+    const todo = col(1, "unstarted", [
+      tk("E"),
+      child("t1", "E", { priority: "low" }),
+      tk("t2", { priority: "urgent" }),
+    ]);
+    const done = col(2, "completed", [
+      tk("d1", { priority: "low" }),
+      tk("d2", { priority: "urgent" }),
+    ]);
+    const parents = parentsOf([todo, done]);
+    expect(boardColumnTickets(todo, parents).map((t) => t.identifier)).toEqual(["t2", "t1"]);
+    expect(boardColumnTickets(done, parents).map((t) => t.identifier)).toEqual(["d1", "d2"]);
   });
 });
 
@@ -133,6 +159,51 @@ describe("boardLanes", () => {
   test("a head that has a parent itself stays a head", () => {
     const nested = boardLanes([col(1, "backlog", [tk("A"), child("B", "A"), child("c", "B")])]);
     expect(shape(nested)).toEqual(["A{}", "B{1:c}"]);
+  });
+});
+
+describe("backlogSections & boardEpics", () => {
+  const columns = [
+    col(1, "backlog", [
+      tk("E", { priority: "low" }),
+      child("e2", "E", { priority: "low" }),
+      child("e1", "E", { priority: "high" }),
+      child("ew", "E", { priority: "low", pending: { reason: "plan ready" } }),
+      tk("pw", { priority: "urgent", pending: { reason: "urgent plan" } }),
+      tk("loose2", { priority: "low" }),
+      tk("loose1", { priority: "high" }),
+      tk("F", { priority: "urgent" }),
+      child("f1", "F"),
+    ]),
+    col(2, "unstarted", [child("f2", "F")]),
+    col(3, "completed", [child("e0", "E")]),
+  ];
+
+  test("backlogSections pins awaiting-approval first, groups remaining Backlog children by Epic, and sorts loose tickets", () => {
+    const sections = backlogSections(columns);
+    expect(sections.pending.map((t) => t.identifier)).toEqual(["pw", "ew"]);
+    expect(
+      sections.groups.map((g) => `${g.key}:${g.tickets.map((t) => t.identifier).join(",")}`),
+    ).toEqual(["F:f1", "E:e1,e2"]);
+    expect(sections.groups.find((g) => g.key === "E")?.progress).toEqual({ done: 1, total: 4 });
+    expect(sections.loose.map((t) => t.identifier)).toEqual(["loose1", "loose2"]);
+    expect(sections.total).toBe(7);
+  });
+
+  test("backlogSections keeps all Backlog children of a matching Epic head under a filter", () => {
+    const sections = backlogSections(columns, (t) => t.identifier === "E");
+    expect(sections.pending.map((t) => t.identifier)).toEqual(["ew"]);
+    expect(sections.groups.map((g) => g.tickets.map((t) => t.identifier))).toEqual([["e1", "e2"]]);
+    expect(sections.loose).toEqual([]);
+  });
+
+  test("boardEpics orders Epics by closeness to active work and lists children active-first", () => {
+    const epics = boardEpics(columns);
+    expect(epics.map((e) => e.key)).toEqual(["F", "E"]);
+    expect(epics[0]?.children.map((c) => `${c.column.id}:${c.ticket.identifier}`)).toEqual([
+      "2:f2",
+      "1:f1",
+    ]);
   });
 });
 

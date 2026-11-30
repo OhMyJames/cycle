@@ -908,6 +908,28 @@ const loopBoardColumns: LoopBoardColumn[] = [
   },
 ];
 
+const loopBoardTickets = Object.fromEntries(
+  loopBoardColumns.flatMap((col) =>
+    col.tickets.map((tk) => {
+      const { graph: _graph, ...rest } = tk;
+      return [
+        tk.identifier,
+        {
+          kind: "ok" as const,
+          ticket: {
+            ...rest,
+            actions: tk.actions ?? (tk.pending ? ["approve", "return"] : []),
+            chat: tk.chat ?? (col.stateType === "completed" ? "none" : "new"),
+            body: `围绕「${tk.title}」整理范围与交互细节，保持界面安静清晰、复杂留给系统。\n\n- 明确边界与不做的事\n- 补齐可自动验证的验收标准`,
+            acceptance: ["通过 `bun run check` 门禁检查", "浅色与深色主题下排版与对比度达标"],
+            links: [],
+          },
+        },
+      ];
+    }),
+  ),
+);
+
 export const scenarios: Record<string, Scenario> = {
   empty: { title: "Connected, no sessions", sessions: [] },
   conversation: {
@@ -3600,7 +3622,7 @@ export const scenarios: Record<string, Scenario> = {
   },
   "loop-board": {
     title:
-      "Loop Kanban: Epic lanes across the state columns, Backlog as rows, a folded lane and folded columns",
+      "Loop Kanban Board view: clean independent active columns (Todo, In Progress, In Review, Done) with signal-driven cards",
     sessions: [session("s1", { title: "Plan the next sprint", cwd: "/work" })],
     loop: {
       projects: {
@@ -3620,6 +3642,8 @@ export const scenarios: Record<string, Scenario> = {
           columns: loopBoardColumns,
         },
       },
+      runs: { kind: "ok", running: { CYC: ["CYC-558"] } },
+      tickets: loopBoardTickets,
     },
     after: async (root) => {
       root.querySelector<HTMLButtonElement>('[data-page-open="loop"]')?.click();
@@ -3629,6 +3653,144 @@ export const scenarios: Record<string, Scenario> = {
       );
       root.querySelector<HTMLButtonElement>('[data-slot="loop-project-open"]')?.click();
       await openKanban(root);
+      await frames(4);
+    },
+  },
+  "loop-board-zh": {
+    title: "Loop Kanban（简体中文预览）：执行看板、需求池与 Epic 进度交互体验",
+    language: "zh-CN",
+    sessions: [session("s1", { title: "下周迭代规划与排期", cwd: "/work" })],
+    loop: {
+      projects: {
+        kind: "ok",
+        projects: [
+          {
+            name: "Cycle",
+            projectKey: "CYC",
+            repo: { displayName: "OhMyJames/cycle", forge: "github" },
+          },
+        ],
+      },
+      boards: {
+        CYC: {
+          kind: "ok",
+          stale: false,
+          columns: loopBoardColumns,
+        },
+      },
+      runs: { kind: "ok", running: { CYC: ["CYC-558"] } },
+      notices: {
+        CYC: {
+          kind: "ok",
+          notices: [
+            {
+              id: "n1",
+              kind: "review",
+              identifier: "CYC-412",
+              text: "评审升级给你：改动碰到了 Loop 的写入权限边界",
+              session: null,
+              at: new Date(Date.now() - 18 * 60_000).toISOString(),
+            },
+            {
+              id: "n2",
+              kind: "operator",
+              identifier: null,
+              text: "Todo 只剩 3 张，可以从需求池再挑几张进队",
+              session: null,
+              at: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
+            },
+          ],
+        },
+      },
+      tickets: loopBoardTickets,
+    },
+    after: async (root) => {
+      root.querySelector<HTMLButtonElement>('[data-page-open="loop"]')?.click();
+      await until(
+        () => root.querySelector('[data-slot="loop-project-open"]') !== null,
+        "loop overview",
+      );
+      root.querySelector<HTMLButtonElement>('[data-slot="loop-project-open"]')?.click();
+      await openKanban(root);
+      await frames(4);
+    },
+  },
+  "loop-backlog": {
+    title:
+      "Loop Kanban Backlog view: full-width scannable Backlog with awaiting-approval card on top, Epic groups, and readable titles",
+    sessions: [session("s1", { title: "Plan the next sprint", cwd: "/work" })],
+    loop: {
+      projects: {
+        kind: "ok",
+        projects: [
+          {
+            name: "Cycle",
+            projectKey: "CYC",
+            repo: { displayName: "OhMyJames/cycle", forge: "github" },
+          },
+        ],
+      },
+      boards: {
+        CYC: {
+          kind: "ok",
+          stale: false,
+          columns: loopBoardColumns,
+        },
+      },
+      runs: { kind: "ok", running: { CYC: ["CYC-558"] } },
+      tickets: loopBoardTickets,
+    },
+    after: async (root) => {
+      root.querySelector<HTMLButtonElement>('[data-page-open="loop"]')?.click();
+      await until(
+        () => root.querySelector('[data-slot="loop-project-open"]') !== null,
+        "loop overview",
+      );
+      root.querySelector<HTMLButtonElement>('[data-slot="loop-project-open"]')?.click();
+      await openKanban(root);
+      root.querySelector<HTMLElement>('[data-view="backlog"]')?.click();
+      await until(
+        () => root.querySelector('[data-slot="loop-backlog-view"]') !== null,
+        "backlog view",
+      );
+      await frames(4);
+    },
+  },
+  "loop-epics": {
+    title:
+      "Loop Kanban Epics view: Epic progress cards with completion rings, column counts, and child status breakdown",
+    sessions: [session("s1", { title: "Plan the next sprint", cwd: "/work" })],
+    loop: {
+      projects: {
+        kind: "ok",
+        projects: [
+          {
+            name: "Cycle",
+            projectKey: "CYC",
+            repo: { displayName: "OhMyJames/cycle", forge: "github" },
+          },
+        ],
+      },
+      boards: {
+        CYC: {
+          kind: "ok",
+          stale: false,
+          columns: loopBoardColumns,
+        },
+      },
+      runs: { kind: "ok", running: { CYC: ["CYC-558"] } },
+      tickets: loopBoardTickets,
+    },
+    after: async (root) => {
+      root.querySelector<HTMLButtonElement>('[data-page-open="loop"]')?.click();
+      await until(
+        () => root.querySelector('[data-slot="loop-project-open"]') !== null,
+        "loop overview",
+      );
+      root.querySelector<HTMLButtonElement>('[data-slot="loop-project-open"]')?.click();
+      await openKanban(root);
+      root.querySelector<HTMLElement>('[data-view="epics"]')?.click();
+      await until(() => root.querySelector('[data-slot="loop-epics-view"]') !== null, "epics view");
       await frames(4);
     },
   },
@@ -3805,11 +3967,14 @@ export const scenarios: Record<string, Scenario> = {
       );
       root.querySelector<HTMLButtonElement>('[data-slot="loop-project-open"]')?.click();
       await openKanban(root);
+      root.querySelector<HTMLElement>('[data-view="backlog"]')?.click();
       await until(
-        () => root.querySelector('[data-slot="loop-ticket-title"]') !== null,
+        () => root.querySelector('[data-id="CYC-465"] [data-slot="loop-ticket-title"]') !== null,
         "ticket card",
       );
-      root.querySelector<HTMLButtonElement>('[data-slot="loop-ticket-title"]')?.click();
+      root
+        .querySelector<HTMLButtonElement>('[data-id="CYC-465"] [data-slot="loop-ticket-title"]')
+        ?.click();
       await until(
         () => root.querySelector('[data-slot="loop-detail-markdown"]') !== null,
         "drawer",

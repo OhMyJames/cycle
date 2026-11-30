@@ -20,7 +20,7 @@ import type {
 import { AgentLink } from "./agent-link.tsx";
 import { ConfirmDialog, FormDialog } from "./dialogs.tsx";
 import { useI18n } from "./i18n.tsx";
-import { ChevronDownIcon, ChevronRightIcon } from "./icons.tsx";
+import { ChevronDownIcon, ChevronRightIcon, ProgressRingIcon } from "./icons.tsx";
 import { useNow } from "./now.ts";
 import { useAppStore } from "./store-context.tsx";
 
@@ -97,20 +97,39 @@ function LiveNodeDuration({ startedAt }: { startedAt: string }) {
   return label !== undefined ? <span>{label}</span> : null;
 }
 
-/** The card's line for a run that has a graph: `2/5` and the node Loop is on. */
-export function GraphProgress({ graph }: { graph: LoopGraphSummary }) {
+/** Compact ring + passed/total signal on cards (`compact`), or with inline current node title in wide Console rows. */
+export function GraphProgress({
+  graph,
+  compact = false,
+}: {
+  graph: LoopGraphSummary;
+  compact?: boolean | undefined;
+}) {
   const { t } = useI18n();
   const stuck = graph.failed + graph.blocked > 0;
+  const baseLabel = t("loop.graph.progressLabel", { passed: graph.passed, total: graph.total });
+  const tip =
+    graph.currentNodeTitle !== null
+      ? `${baseLabel} · ${t("loop.graph.current", { title: graph.currentNodeTitle })}`
+      : baseLabel;
   return (
     <span
       data-slot="loop-graph-progress"
       data-stuck={stuck ? "" : undefined}
-      title={t("loop.graph.progressLabel", { passed: graph.passed, total: graph.total })}
+      {...(compact ? { role: "img" as const, "aria-label": tip } : {})}
+      title={compact ? tip : baseLabel}
     >
+      <ProgressRingIcon
+        data-slot="loop-lane-ring"
+        data-done={graph.total > 0 && graph.passed >= graph.total ? "" : undefined}
+        done={graph.passed}
+        total={graph.total}
+        size={12}
+      />
       <span data-slot="loop-graph-count">
         {t("loop.graph.progress", { passed: graph.passed, total: graph.total })}
       </span>
-      {graph.currentNodeTitle !== null ? (
+      {!compact && graph.currentNodeTitle !== null ? (
         <span data-slot="loop-graph-current" title={graph.currentNodeTitle}>
           {t("loop.graph.current", { title: graph.currentNodeTitle })}
         </span>

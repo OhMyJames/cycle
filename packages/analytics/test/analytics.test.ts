@@ -284,6 +284,14 @@ describe("the dictionary", () => {
   });
 
   test("the run workflow, cancel, intent retry and extended notice events take words and numbers only", () => {
+    expect(isUiEvent("loop_board_view_changed")).toBe(true);
+    expect(EVENTS.loop_board_view_changed.safeParse({ view: "board" }).success).toBe(true);
+    expect(EVENTS.loop_board_view_changed.safeParse({ view: "backlog" }).success).toBe(true);
+    expect(EVENTS.loop_board_view_changed.safeParse({ view: "epics" }).success).toBe(true);
+    expect(EVENTS.loop_board_view_changed.safeParse({ view: "secret" }).success).toBe(false);
+    expect(
+      EVENTS.loop_board_view_changed.safeParse({ view: "backlog", query: "CYC-1" }).success,
+    ).toBe(false);
     expect(isUiEvent("loop_run_viewed")).toBe(true);
     expect(isUiEvent("loop_run_cancelled")).toBe(false);
     expect(isUiEvent("loop_intents_retried")).toBe(false);
@@ -355,6 +363,9 @@ describe("the dictionary", () => {
     ).toBe(true);
     expect(
       EVENTS.loop_project_view_opened.safeParse({ view: "timeline", from: "overview" }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_project_view_opened.safeParse({ view: "console", from: "board" }).success,
     ).toBe(true);
     expect(
       EVENTS.loop_project_view_opened.safeParse({
