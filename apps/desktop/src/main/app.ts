@@ -1,8 +1,6 @@
 import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { hostname } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isUiEvent } from "@cycle/analytics/events";
@@ -40,7 +38,7 @@ import { createBrowserHost } from "./browser-host.ts";
 import { createBrowserView } from "./browser-view.ts";
 import { dispatch, type Handlers } from "./dispatch.ts";
 import { fileEnvironments } from "./environments.ts";
-import { GatewayProvisioner } from "./gateway-provisioner.ts";
+import { GatewayProvisioner, readOrCreateLocalId } from "./gateway-provisioner.ts";
 import { extensionOf, imageBytes, imageFileName, isClipboardType } from "./image-out.ts";
 import {
   actOnGraph,
@@ -206,42 +204,18 @@ const runOnHost = (location: LocationConfig, command: string): Promise<void> => 
 };
 
 /**
- * Starts the app: the connections, the window, and the bridge between them. The page is not trusted
- * with anything it could use against the user: agent output reaches it, and agent output is the
- * agent's word. So it gets no node, no navigation, no new windows, no permissions, and no network.
- */
-/**
  * For a test on the person's own Mac: the app stays out of the Dock and can never come to the front. Call it before
  * anything is awaited: macOS brings a regular app to the front as soon as it has started.
  */
-/** Stable per-install id for the local daemon's gateway token label so two Macs never share `cycle@local`. */
-const readOrCreateLocalId = async (userData: string): Promise<string> => {
-  const path = join(userData, "install-id");
-  try {
-    const existing = (await readFile(path, "utf8")).trim();
-    if (/^[a-zA-Z0-9]{8,}$/.test(existing)) return existing;
-  } catch {
-    // Missing or unreadable; create one below.
-  }
-  const generated = randomBytes(8).toString("hex");
-  try {
-    await writeFile(path, `${generated}\n`, { flag: "wx", mode: 0o600 });
-    return generated;
-  } catch {
-    try {
-      const raced = (await readFile(path, "utf8")).trim();
-      if (/^[a-zA-Z0-9]{8,}$/.test(raced)) return raced;
-    } catch {
-      // Fall back to a deterministic host+path digest if userData is not writable.
-    }
-    return createHash("sha256").update(`${hostname()}:${userData}`).digest("hex");
-  }
-};
-
 export const stayInBackground = () => {
   if (process.platform === "darwin") app.setActivationPolicy("prohibited");
 };
 
+/**
+ * Starts the app: the connections, the window, and the bridge between them. The page is not trusted
+ * with anything it could use against the user: agent output reaches it, and agent output is the
+ * agent's word. So it gets no node, no navigation, no new windows, no permissions, and no network.
+ */
 export const startApp = async (options: AppOptions) => {
   const hidden = options.show === false;
   if (hidden) stayInBackground();

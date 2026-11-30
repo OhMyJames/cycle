@@ -826,3 +826,184 @@ test("an owner's provider never takes the id `team`", async () => {
   expect(saved.id).toBe("team-2");
   await providers.close();
 });
+
+test("reportAccountDisabled during pending 401 refresh and inference wait is never overwritten with unauthorized", async () => {
+  const store = new GatewayCredentialStore(dir);
+  const authEvents: GatewayAuthNeeded[] = [];
+  let authWaitStarted!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    authWaitStarted = resolve;
+  });
+  const team = await TeamProvider.load(store, {
+    authWaitTimeoutMs: 5_000,
+    onAuthNeeded: (event) => {
+      authEvents.push(event);
+      if (event.reason === "unauthorized") authWaitStarted();
+    },
+  });
+  try {
+    await store.set(cred("cyc_gw_validtoken1"));
+    await until(() => team.status().state === "connected", "connected");
+
+    // Token is revoked: refresh enters 401 wait, then account is disabled and inference reports 403.
+    validTokens.clear();
+    const pendingRefresh = team.refresh();
+    await waiting;
+    const pendingInferenceHeal = team.recoverAuth("inference", { token: "cyc_gw_validtoken1" });
+
+    team.reportAccountDisabled("inference");
+
+    const refreshStatus = await pendingRefresh;
+    expect(await pendingInferenceHeal).toBe(false);
+    expect(refreshStatus).toMatchObject({
+      state: "error",
+      reason: "account_disabled",
+      models: [],
+    });
+    expect(team.status()).toMatchObject({
+      state: "error",
+      reason: "account_disabled",
+      models: [],
+    });
+    expect(authEvents).toEqual([
+      { reason: "unauthorized", source: "refresh" },
+      { reason: "account_disabled", source: "inference" },
+    ]);
+  } finally {
+    await team.close();
+  }
+});
+
+test("after a 401 auth wait times out on version N, later 401s on version N fail immediately until a new gateway.set", async () => {
+  const store = new GatewayCredentialStore(dir);
+  const authEvents: GatewayAuthNeeded[] = [];
+  const team = await TeamProvider.load(store, {
+    authWaitTimeoutMs: 80,
+    onAuthNeeded: (event) => authEvents.push(event),
+  });
+  try {
+    await store.set(cred("cyc_gw_validtoken1"));
+    await until(() => team.status().state === "connected", "connected");
+
+    // First 401 waits and times out.
+    validTokens.clear();
+    const first = await team.refresh();
+    expect(first).toMatchObject({ state: "error", reason: "unauthorized" });
+    expect(authEvents).toEqual([{ reason: "unauthorized", source: "refresh" }]);
+
+    // Subsequent 401s on the same credential version fail at once without waiting or re-emitting.
+    const started = Date.now();
+    const inferHealed = await team.recoverAuth("inference", { token: "cyc_gw_validtoken1" });
+    const secondRefresh = await team.refresh();
+    expect(Date.now() - started).toBeLessThan(50);
+    expect(inferHealed).toBe(false);
+    expect(secondRefresh).toMatchObject({ state: "error", reason: "unauthorized" });
+    expect(authEvents).toEqual([{ reason: "unauthorized", source: "refresh" }]);
+
+    // After a new gateway.set arrives (version N+1), 401 recovery is active again.
+    await store.set(cred("cyc_gw_revoked2"));
+    await until(() => authEvents.length === 2, "second version emits auth needed");
+    expect(authEvents[1]).toEqual({ reason: "unauthorized", source: "refresh" });
+  } finally {
+    await team.close();
+  }
+});
+
+test("inference 401 retry waits for catalog refresh when healed credential changes userId", async () => {
+  const store = new GatewayCredentialStore(dir);
+  const team = await TeamProvider.load(store, {
+    authWaitTimeoutMs: 2_000,
+    onAuthNeeded: (event) => {
+      if (event.reason === "unauthorized") {
+        validTokens.add("cyc_gw_user2_token");
+        void store.set(cred("cyc_gw_user2_token", { userId: "user-2", label: "cycle@u2" }));
+      }
+    },
+  });
+  const providers = await ModelProviders.load(join(dir, "providers.json"), team);
+  try {
+    await store.set(cred("cyc_gw_validtoken1", { userId: "user-1" }));
+    await until(() => team.status().state === "connected", "user-1 connected");
+
+    const own = providers.adapterConfig();
+    if (!own) throw new Error("expected adapterConfig");
+
+    validTokens.delete("cyc_gw_validtoken1");
+    let inferenceCalls = 0;
+    gateway.setHandler(async (request, url, token) => {
+      if (url.pathname === "/v1/models" && token === "cyc_gw_user2_token") {
+        // Delay catalog fetch slightly so #models is still empty right after gateway.set.
+        await Bun.sleep(40);
+        return undefined;
+      }
+      if (request.method === "POST" && url.pathname === "/v1/responses") {
+        inferenceCalls++;
+        if (token !== "cyc_gw_user2_token") {
+          return Response.json(
+            { error: { message: "Token revoked", type: "token_revoked" } },
+            { status: 401 },
+          );
+        }
+        const sse = [
+          `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "resp_u2" } })}\n\n`,
+          `event: response.output_item.added\ndata: ${JSON.stringify({
+            type: "response.output_item.added",
+            output_index: 0,
+            item: {
+              id: "msg_1",
+              type: "message",
+              role: "assistant",
+              status: "in_progress",
+              content: [],
+            },
+          })}\n\n`,
+          `event: response.content_part.added\ndata: ${JSON.stringify({
+            type: "response.content_part.added",
+            item_id: "msg_1",
+            output_index: 0,
+            content_index: 0,
+            part: { type: "output_text", text: "" },
+          })}\n\n`,
+          `event: response.output_text.delta\ndata: ${JSON.stringify({
+            type: "response.output_text.delta",
+            item_id: "msg_1",
+            output_index: 0,
+            content_index: 0,
+            delta: "switched ok",
+          })}\n\n`,
+          `event: response.completed\ndata: ${JSON.stringify({
+            type: "response.completed",
+            response: {
+              id: "resp_u2",
+              status: "completed",
+              usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+            },
+          })}\n\n`,
+        ].join("");
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return undefined;
+    });
+
+    const response = await fetch(`${own.url}/responses`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${own.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "team/openai/gpt-5.4",
+        input: [{ role: "user", content: "hello" }],
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("switched ok");
+    expect(inferenceCalls).toBe(2);
+  } finally {
+    await providers.close();
+  }
+});

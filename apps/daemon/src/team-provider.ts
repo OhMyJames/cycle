@@ -87,6 +87,8 @@ export class TeamProvider {
   #epoch = 0;
   /** Bumped on every `gateway.set`. */
   #credentialVersion = 0;
+  /** Credential version whose 401 auth wait already timed out; later 401s on it fail fast until next `gateway.set`. */
+  #authWaitTimedOutVersion: number | null = null;
   /** Monotonic counter for network fetches so out-of-order responses never overwrite newer ones. */
   #refreshSeq = 0;
   #closed = false;
@@ -219,10 +221,29 @@ export class TeamProvider {
    * Coordinates a single-flight 401 self-heal with connected clients: broadcasts `_cycle/gateway_auth_needed`
    * and waits up to `authWaitTimeoutMs` for a fresh `gateway.set` write. Resolves `true` immediately if the
    * credential has already been rotated since the failed call began, or once the new credential is stored in
-   * `#credential`; resolves `false` immediately when no client can receive the notification, or on timeout,
-   * `gateway.clear`, or `close()`.
+   * `#credential`; when an inference retry healed onto a new user/gateway that cleared `#models`, waits for
+   * the catalog refresh started by `gateway.set` before returning. Resolves `false` immediately when no client
+   * can receive the notification, when this credential version already timed out waiting, or on timeout,
+   * `account_disabled`, `gateway.clear`, or `close()`.
    */
-  recoverAuth(
+  async recoverAuth(
+    source: GatewayAuthNeededSource,
+    failed?: { credentialVersion?: number; token?: string },
+  ): Promise<boolean> {
+    const healed = await this.#recoverAuthCore(source, failed);
+    if (
+      healed &&
+      source === "inference" &&
+      this.#models.length === 0 &&
+      this.#inflightRefresh !== null
+    ) {
+      await this.#inflightRefresh.promise;
+      return !this.#closed && this.#credential !== null && this.#reason !== "account_disabled";
+    }
+    return healed;
+  }
+
+  #recoverAuthCore(
     source: GatewayAuthNeededSource,
     failed?: { credentialVersion?: number; token?: string },
   ): Promise<boolean> {
@@ -234,11 +255,12 @@ export class TeamProvider {
     ) {
       return Promise.resolve(true);
     }
+    if (this.#reason === "account_disabled") return Promise.resolve(false);
     if (this.#healing !== null) return this.#healing;
     const canNotify =
       this.#hasClients !== undefined ? this.#hasClients() : this.#authNeededListeners.size > 0;
-    if (!canNotify) {
-      if (source === "inference") {
+    if (!canNotify || this.#authWaitTimedOutVersion === this.#credentialVersion) {
+      if (source === "inference" && (this.#state !== "error" || this.#reason !== "unauthorized")) {
         this.#state = "error";
         this.#reason = "unauthorized";
         this.#changed();
@@ -246,6 +268,7 @@ export class TeamProvider {
       return Promise.resolve(false);
     }
     const startVersion = this.#credentialVersion;
+    const startEpoch = this.#epoch;
     const run = this.#waitForCredentialUpdate(source)
       .then((updated) => {
         if (
@@ -253,7 +276,9 @@ export class TeamProvider {
           source === "inference" &&
           !this.#closed &&
           this.#credential !== null &&
-          this.#credentialVersion === startVersion
+          this.#credentialVersion === startVersion &&
+          this.#epoch === startEpoch &&
+          this.#reason !== "account_disabled"
         ) {
           this.#state = "error";
           this.#reason = "unauthorized";
@@ -274,6 +299,8 @@ export class TeamProvider {
    */
   reportAccountDisabled(source: GatewayAuthNeededSource): void {
     if (this.#closed || this.#credential === null) return;
+    this.#epoch++;
+    this.#refreshSeq++;
     this.#cancelRetry();
     this.#state = "error";
     this.#reason = "account_disabled";
@@ -396,6 +423,7 @@ export class TeamProvider {
     if (event === "clear") {
       this.#epoch++;
       this.#refreshSeq++;
+      this.#authWaitTimedOutVersion = null;
       this.#cancelRetry();
       this.#credential = null;
       this.#models = [];
@@ -423,6 +451,7 @@ export class TeamProvider {
       previous === null || previous.userId !== next.userId || previous.baseUrl !== next.baseUrl;
     this.#credential = next;
     this.#credentialVersion++;
+    this.#authWaitTimedOutVersion = null;
     this.#cancelRetry();
 
     let statusChanged = false;
@@ -443,13 +472,14 @@ export class TeamProvider {
       statusChanged = true;
     }
 
-    // Wake any waiters AFTER `#credential` is updated so immediate retries resolve with the new token.
     const refreshWasWaiting = this.#refreshAuthWaiters > 0 && !identityChanged;
-    this.#settleAuthWaiters(true);
-
     if (statusChanged) this.#changed();
     if (modelsCleared) this.#modelsChanged();
     if (!refreshWasWaiting) void this.refresh();
+
+    // Wake any waiters AFTER `#credential` and `#inflightRefresh` are updated so immediate retries
+    // resolve with the new token (and inference waits for catalog reload when identity changed).
+    this.#settleAuthWaiters(true);
   }
 
   #waitForCredentialUpdate(source: GatewayAuthNeededSource): Promise<boolean> {
@@ -458,6 +488,7 @@ export class TeamProvider {
       this.#reason = null;
       this.#changed();
     }
+    const startVersion = this.#credentialVersion;
     return new Promise<boolean>((resolve) => {
       const waiter: AuthWaiter = {
         resolve: (updated: boolean) => {
@@ -466,6 +497,9 @@ export class TeamProvider {
           resolve(updated);
         },
         timer: setTimeout(() => {
+          if (this.#credentialVersion === startVersion) {
+            this.#authWaitTimedOutVersion = startVersion;
+          }
           waiter.resolve(false);
         }, this.#authWaitTimeoutMs),
       };

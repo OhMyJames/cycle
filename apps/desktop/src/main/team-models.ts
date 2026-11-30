@@ -91,31 +91,6 @@ const disconnected = (): TeamStatus => ({
 const unsupported = (error: unknown): boolean =>
   (error as { code?: unknown } | null)?.code === -32601;
 
-/** Classifies RPC transport failures (timeout / disconnect) as `unreachable` rather than `other`. */
-const rpcErrorReason = (error: unknown): TeamReason => {
-  if (typeof error === "object" && error !== null) {
-    const { name, code } = error as { name?: unknown; code?: unknown };
-    if (name === "Timeout" || name === "TimeoutError" || name === "AbortError")
-      return "unreachable";
-    if (
-      code === "ETIMEDOUT" ||
-      code === "ECONNREFUSED" ||
-      code === "ECONNRESET" ||
-      code === "EPIPE" ||
-      code === "ENOTCONN"
-    ) {
-      return "unreachable";
-    }
-    if (typeof code === "number") return "other";
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  return /timed?\s*out|timeout|not connected|disconnect|connection.*(closed|lost|reset|drop|ended)|channel.*closed|stream.*closed|eof|broken pipe/i.test(
-    message,
-  )
-    ? "unreachable"
-    : "other";
-};
-
 const reasonFromGateway = (
   result: Exclude<GatewayResult, "ok" | "already_synced" | "signed_out" | "unsupported">,
 ): TeamReason => {
@@ -191,7 +166,7 @@ export class TeamModelsManager {
     } catch (error) {
       if (unsupported(error)) return disconnected();
       this.#deps.log(`team models: refresh failed at ${locationId}`);
-      return this.#failure(locationId, rpcErrorReason(error), "refresh");
+      return this.#failure(locationId, "other", "refresh");
     }
   }
 
@@ -217,7 +192,7 @@ export class TeamModelsManager {
     } catch (error) {
       if (unsupported(error)) return disconnected();
       this.#deps.log(`team models: reconnect refresh failed at ${locationId}`);
-      return this.#failure(locationId, rpcErrorReason(error), "reconnect");
+      return this.#failure(locationId, "other", "reconnect");
     }
   }
 
@@ -225,6 +200,8 @@ export class TeamModelsManager {
   onAuthNeeded(locationId: string, event: GatewayAuthNeeded): Promise<void> {
     const location = this.#deps.kindOf(locationId);
     if (event.reason === "account_disabled") {
+      this.#throttled.delete(locationId);
+      this.#failed.delete(locationId);
       this.#deps.log(`team models: account_disabled at ${locationId}`);
       this.#deps.track("team_models_healed", {
         result: "account_disabled",
@@ -297,11 +274,22 @@ export class TeamModelsManager {
       this.#failed.delete(locationId);
       return status;
     }
-    if (this.#throttled.has(locationId)) {
+    if (status.state === "disconnected") {
+      this.#throttled.delete(locationId);
+    }
+    if (
+      this.#throttled.has(locationId) &&
+      status.state === "error" &&
+      status.reason === "unauthorized"
+    ) {
       return { ...status, state: "error", reason: "renewal_throttled" };
     }
     const failed = this.#failed.get(locationId);
-    if (failed !== undefined && status.state !== "connecting") {
+    if (
+      failed !== undefined &&
+      status.state !== "connecting" &&
+      status.reason !== "account_disabled"
+    ) {
       return { ...status, state: "error", reason: failed };
     }
     return status;

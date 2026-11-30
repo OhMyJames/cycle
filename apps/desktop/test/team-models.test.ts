@@ -141,7 +141,7 @@ test("onAuthNeeded coalesces concurrent unauthorized heals, throttles repeats, a
     ["team_models_healed", { result: "ok", trigger: "inference", location: "remote" }],
   ]);
 
-  // A second failure within 10 minutes trips RenewalGuard when daemon reports error.
+  // A second failure within 10 minutes trips RenewalGuard when daemon reports error/unauthorized.
   now += 60_000;
   daemonStatus = { ...emptyStatus, state: "error", reason: "unauthorized" };
   await manager.onAuthNeeded("remote-1", { reason: "unauthorized", source: "inference" });
@@ -151,6 +151,22 @@ test("onAuthNeeded coalesces concurrent unauthorized heals, throttles repeats, a
     "team_models_healed",
     { result: "throttled", trigger: "inference", location: "remote" },
   ]);
+  expect(await manager.status("remote-1")).toMatchObject({
+    state: "error",
+    reason: "renewal_throttled",
+  });
+
+  // Throttled override applies ONLY when daemon reason is unauthorized; other states/reasons pass through.
+  daemonStatus = { ...emptyStatus, state: "connecting", reason: null };
+  expect(await manager.status("remote-1")).toMatchObject({ state: "connecting", reason: null });
+  daemonStatus = { ...emptyStatus, state: "error", reason: "unreachable" };
+  expect(await manager.status("remote-1")).toMatchObject({ state: "error", reason: "unreachable" });
+  daemonStatus = { ...emptyStatus, state: "error", reason: "account_disabled" };
+  expect(await manager.status("remote-1")).toMatchObject({
+    state: "error",
+    reason: "account_disabled",
+  });
+  daemonStatus = { ...emptyStatus, state: "error", reason: "unauthorized" };
   expect(await manager.status("remote-1")).toMatchObject({
     state: "error",
     reason: "renewal_throttled",
@@ -168,17 +184,17 @@ test("onAuthNeeded coalesces concurrent unauthorized heals, throttles repeats, a
     state: "connected",
     reason: null,
   });
-  // After clearing, even a subsequent non-connected status does not resurrect renewal_throttled.
-  daemonStatus = { ...emptyStatus, state: "error", reason: "unreachable" };
+  // After clearing, even a subsequent unauthorized status does not resurrect renewal_throttled.
+  daemonStatus = { ...emptyStatus, state: "error", reason: "unauthorized" };
   expect(await manager.status("remote-1")).toMatchObject({
     state: "error",
-    reason: "unreachable",
+    reason: "unauthorized",
   });
 });
 
-test("resetGuard clears both #throttled and #failed unconditionally, and refresh/reconnect map RPC disconnects/timeouts and signed_out", async () => {
+test("resetGuard clears both #throttled and #failed unconditionally, and refresh/reconnect map RPC failures to other and signed_out to disconnected", async () => {
   let now = 10_000;
-  const daemonStatus: TeamStatus = { ...emptyStatus, state: "error", reason: "gateway_error" };
+  let daemonStatus: TeamStatus = { ...emptyStatus, state: "error", reason: "unauthorized" };
   let syncResult: GatewayResult = "offline";
   let refreshError: Error | undefined;
   const client: TeamClient = {
@@ -199,28 +215,24 @@ test("resetGuard clears both #throttled and #failed unconditionally, and refresh
   });
 
   // 1. Set both #failed and #throttled, then call resetGuard(id): neither may survive.
-  syncResult = "offline";
-  await manager.reconnect("r1"); // sets #failed = "unreachable"
   syncResult = "ok";
   await manager.onAuthNeeded("r1", { reason: "unauthorized", source: "refresh" }); // acquires guard
-  syncResult = "offline";
-  await manager.reconnect("r1"); // resets guard and sets #failed = "unreachable"
-  await manager.onAuthNeeded("r1", { reason: "unauthorized", source: "refresh" }); // acquires guard (clears #failed)
-  // Now re-introduce #failed while guard is still hot, then trip #throttled.
+  // Re-introduce #failed while guard is still hot, then trip #throttled.
   refreshError = new Error("Request timed out");
-  expect(await manager.refresh("r1")).toMatchObject({ state: "error", reason: "unreachable" });
+  expect(await manager.refresh("r1")).toMatchObject({ state: "error", reason: "other" });
   now += 1_000;
   await manager.onAuthNeeded("r1", { reason: "unauthorized", source: "refresh" }); // trips #throttled while #failed is set
   expect(await manager.status("r1")).toMatchObject({ state: "error", reason: "renewal_throttled" });
 
+  daemonStatus = { ...emptyStatus, state: "error", reason: "gateway_error" };
   manager.resetGuard("r1");
-  // Must reflect daemon's actual reason ("gateway_error"), NOT a surviving #failed ("unreachable").
+  // Must reflect daemon's actual reason ("gateway_error"), NOT a surviving #failed ("other").
   expect(await manager.status("r1")).toMatchObject({ state: "error", reason: "gateway_error" });
 
-  // 2. RPC disconnect on reconnect refresh maps to "unreachable" (not "other").
+  // 2. RPC disconnect on reconnect refresh maps to "other" (never promising a 30s auto-retry).
   syncResult = "ok";
   refreshError = new Error("Not connected to the daemon");
-  expect(await manager.reconnect("r1")).toMatchObject({ state: "error", reason: "unreachable" });
+  expect(await manager.reconnect("r1")).toMatchObject({ state: "error", reason: "other" });
 
   // 3. Reconnect while signed out returns disconnected (sign-in hint), not unauthorized.
   syncResult = "signed_out";
@@ -396,7 +408,11 @@ const startE2E = async () => {
 
   const ada = user("ada");
   const dataDir = join(dir, "local-daemon");
-  const daemon = await Daemon.start({ dataDir, agents: [fakeAgent().definition] });
+  const daemon = await Daemon.start({
+    dataDir,
+    agents: [fakeAgent().definition],
+    teamAuthWaitTimeoutMs: 150,
+  });
   const socket = join(dir, "local.sock");
   const unixServer = await listenUnix({
     path: socket,
@@ -568,14 +584,18 @@ test("E2E: sign-in provisions cyc_gw_, loads normalized catalog, heals 401 once,
   const tokensBeforeThrottle = t.allTokens().length;
   const teamEventsBeforeThrottle = t.teamEvents.length;
 
-  const throttledRefresh = t.team.refresh("local");
-  await waitUntil(() =>
+  const throttled = await t.team.refresh("local");
+  expect(
     t.tracked.some(
       ([name, props]) => name === "team_models_healed" && props.result === "throttled",
     ),
-  );
+  ).toBe(true);
   expect(t.allTokens().length).toBe(tokensBeforeThrottle);
   expect(t.teamEvents.length).toBeGreaterThan(teamEventsBeforeThrottle);
+  expect(throttled).toMatchObject({
+    state: "error",
+    reason: "renewal_throttled",
+  });
   expect(await t.team.status("local")).toMatchObject({
     state: "error",
     reason: "renewal_throttled",
@@ -583,7 +603,6 @@ test("E2E: sign-in provisions cyc_gw_, loads normalized catalog, heals 401 once,
 
   // 4. Manual reconnect clears RenewalGuard, mints a fresh token, and recovers cleanly.
   const reconnected = await t.team.reconnect("local");
-  await throttledRefresh;
   expect(reconnected.state).toBe("connected");
   expect(reconnected.reason).toBeNull();
   expect(reconnected.models).toHaveLength(2);

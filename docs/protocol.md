@@ -1457,6 +1457,9 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
   - 当 daemon 持 `gateway.json` 访问 `cloud/gateway`（拉取模型目录 `refresh` 或推理首包前 `inference`）收到 `401`（`unauthorized` / `token_revoked`）或 `403 account_disabled` 时发出：
     - `unauthorized`：桌面端主进程在防循环守卫允许的窗口内强制重铸新 `cyc_gw_` 并经 `_cycle/gateway/set` 下发，daemon 收到新凭证后透明重试一次；窗口内重复触发则停止自动重铸并向 UI 报 `renewal_throttled`。
     - `account_disabled`：daemon 立即清空模型目录且不重试；桌面端主进程触发账号状态刷新（感知停用/重登），绝不自动重铸。
+- **环境标签（`label`）命名与迁移**:
+  - 本机环境使用 `cycle@local#<hash>`（`<hash>` 为 `<userData>/install-id` 的前 8 位 SHA-256 十六进制摘要，`install-id` 文件模式 `0600`），避免同一账号在多台本机安装共享旧标签 `cycle@local` 时互相顶掉令牌；远端环境使用 `cycle@<name-slug>#<location-id-suffix>`。
+  - 若本机 daemon 上仍存有旧版本下发的裸标签 `cycle@local`（且同账号、同 `baseUrl`），桌面端首次连接时按新标签重铸并覆盖 `gateway.json`，随后调用 `GET /v1/tokens` 与 `DELETE /v1/tokens/:id` 吊销旧的裸 `cycle@local` 令牌；远端环境只比对 `userId` 与 `baseUrl`，允许多台桌面端共享同一远端 daemon 而不反复重铸。
 - **安全边界**:
   - `gateway.json` 模式 0600,并在 `protectedFiles` 里,agent 读不到;
   - 令牌不进任何 agent 子进程的环境,不写日志,不进错误消息;

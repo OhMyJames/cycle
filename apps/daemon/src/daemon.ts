@@ -183,6 +183,8 @@ export type DaemonOptions = {
   configFile?: ConfigFileSnapshotOptions;
   /** For tests: override the 10-minute TTL on in-app agent auth flows. */
   authFlowTtlMs?: number;
+  /** For tests: override the 10-second wait for a fresh `gateway.set` on team model 401 self-heal. */
+  teamAuthWaitTimeoutMs?: number;
   /** The plugins that ship with Cycle: installed for each agent in the background once started. Default: none. */
   builtinPlugins?: BuiltinBundle;
   /** The session plugins: loaded only into a session that names them (docs/protocol.md §6 "会话插件"). Default: none. */
@@ -387,6 +389,9 @@ export class Daemon {
     const gateway = new GatewayCredentialStore(options.dataDir);
     const team = await TeamProvider.load(gateway, {
       ...(options.log !== undefined ? { log: options.log } : {}),
+      ...(options.teamAuthWaitTimeoutMs !== undefined
+        ? { authWaitTimeoutMs: options.teamAuthWaitTimeoutMs }
+        : {}),
       hasClients: () => clients.size > 0,
     });
     const providers = await ModelProviders.load(providersPath(options.dataDir), team);

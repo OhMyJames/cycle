@@ -653,6 +653,7 @@ test("startGateway passes failedApiKey to onUnauthorized and notifies onAccountD
   for (const errText of [
     '403: {"error":{"type":"account_disabled","message":"User account is disabled."}}',
     'cycle-team API error (403): {"type":"account_disabled","message":"User account is disabled."}',
+    '403: {"detail":{"code":"account_disabled","message":"User account is disabled."}}',
   ]) {
     const disabledCalls: string[] = [];
     let attempts = 0;

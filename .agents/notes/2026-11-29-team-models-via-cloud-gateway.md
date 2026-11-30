@@ -26,7 +26,7 @@ CYC-579 将桌面端登录切至 `cloud/gateway` 后，`account.accessToken()` �
 
 - **收益**：每个环境只持有一把 `cyc_gw_` 令牌，登录下发、登出/换号吊销、停用熔断与运行期 401 自愈全部收口到 `cloud/gateway` + `gateway.json` 一套链路；团队模型目录与 Codex 推理统一走 `cloud/gateway` 直连 Bifrost。
 - **成本与约束**：`gateway.json` 成为团队模型与后续团队 MCP Hub 的共用凭证，任何 `set` / `clear` 变更须即时联动 `TeamProvider`，且 `401` 自愈必须由主进程的 10 分钟 `RenewalGuard` 限制频率，避免被吊销令牌触发无限重铸。
-- **已知限制**：旧 daemon 不认识 `_cycle/gateway/*` 或 `_cycle/team/*` 时仍按 `-32601` 处理；`CYC-302` 的 `_cycle/team/set` 与 `_cycle/team/clear` 已随本次收口从协议、客户端与 daemon 中一并移除。
+- **已知限制**：旧 daemon 不认识 `_cycle/gateway/*` 或 `_cycle/team/*` 时仍按 `-32601` 处理；`CYC-302` 的 `_cycle/team/set` 与 `_cycle/team/clear` 已随本次收口从协议、客户端与 daemon 中一并移除；历史 `team-provider.json` 在 daemon 启动时静默删除，旧 `llm-portal` Virtual Key 因桌面端已切换为 `cloud/gateway` JWT 无法调用旧接口吊销，由服务端下线 `llm-portal` 时统一失效。本机环境令牌标签自本次起改为按安装目录隔离的 `cycle@local#<hash>`（持久化在 `<userData>/install-id`），升级首次连接时自动迁移并吊销旧的裸 `cycle@local` 令牌。
 
 ## Related
 

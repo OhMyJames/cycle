@@ -14,7 +14,11 @@ import { ACCESS_TOKEN_AUDIENCE } from "../../../cloud/gateway/src/oidc-broker.ts
 import { createGatewayHandler } from "../../../cloud/gateway/src/server.ts";
 import { SqliteGatewayStore } from "../../../cloud/gateway/src/store/sqlite.ts";
 import { fakeAgent } from "../../daemon/test/fake-agent.ts";
-import { GatewayProvisioner, labelOf } from "../src/main/gateway-provisioner.ts";
+import {
+  GatewayProvisioner,
+  labelOf,
+  readOrCreateLocalId,
+} from "../src/main/gateway-provisioner.ts";
 import type { ConnectedLocation } from "../src/main/runtime.ts";
 
 let dir: string;
@@ -492,4 +496,134 @@ test("syncLocation forces a fresh token for one location with auto_heal trigger"
   const disabled = await t.provisioner.syncLocation("local", "auto_heal", { force: true });
   expect(disabled).toBe("unauthorized");
   expect(t.state.unauthorized).toBe(1);
+});
+
+test("migrating from legacy bare cycle@local mints per-install label and revokes old cycle@local token", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const local = await daemon("legacy-local");
+  const loc: ConnectedLocation = {
+    id: "local",
+    kind: "local",
+    name: "This computer",
+    client: local.client,
+  };
+
+  // Older version provisioned the bare `cycle@local` label.
+  const oldProvisioner = new GatewayProvisioner({
+    baseUrl: () => gw.baseUrl,
+    accessToken: async () => gw.access(ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    timeoutMs: 3_000,
+  });
+  expect(await oldProvisioner.connected(loc)).toBe("ok");
+  const legacyToken = (JSON.parse(readFileSync(local.file, "utf8")) as { token: string }).token;
+  expect((await local.client.gatewayStatus()).label).toBe("cycle@local");
+
+  // Upgraded app connects with a per-install localId: migrates and revokes legacy `cycle@local`.
+  const upgraded = new GatewayProvisioner({
+    baseUrl: () => gw.baseUrl,
+    accessToken: async () => gw.access(ada.id),
+    accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+    isOnline: () => true,
+    locations: () => [loc],
+    localId: "install-mac-upgraded",
+    timeoutMs: 3_000,
+  });
+  expect(await upgraded.connected(loc)).toBe("ok");
+
+  const nextStatus = await local.client.gatewayStatus();
+  expect(nextStatus.label).toBe(labelOf(loc, "install-mac-upgraded"));
+  const nextToken = (JSON.parse(readFileSync(local.file, "utf8")) as { token: string }).token;
+  expect(nextToken).not.toBe(legacyToken);
+
+  // Old bare `cycle@local` token must be revoked on cloud/gateway; new token works.
+  const me = (token: string) =>
+    fetch(`${gw.baseUrl}/v1/me`, { headers: { authorization: `Bearer ${token}` } });
+  expect((await me(legacyToken)).status).toBe(401);
+  expect((await me(nextToken)).status).toBe(200);
+  expect(
+    gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: false }).map((t) => t.label),
+  ).toEqual([labelOf(loc, "install-mac-upgraded")]);
+
+  // Connecting again after migration mints nothing.
+  const before = gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length;
+  expect(await upgraded.connected(loc)).toBe("already_synced");
+  expect(gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length).toBe(before);
+});
+
+test("two desktops sharing one remote daemon do not re-mint on reconnect", async () => {
+  const gw = gateway();
+  const ada = gw.user("ada");
+  const remote = await daemon("shared-remote");
+  const locDesktopA: ConnectedLocation = {
+    id: "ssh-desktop-a-111111",
+    kind: "remote",
+    name: "Shared Box",
+    client: remote.client,
+  };
+  const locDesktopB: ConnectedLocation = {
+    id: "ssh-desktop-b-222222",
+    kind: "remote",
+    name: "Shared Box",
+    client: remote.client,
+  };
+  const makeProvisioner = (loc: ConnectedLocation) =>
+    new GatewayProvisioner({
+      baseUrl: () => gw.baseUrl,
+      accessToken: async () => gw.access(ada.id),
+      accountIdentity: () => ({ sub: ada.id, email: "ada@example.com" }),
+      isOnline: () => true,
+      locations: () => [loc],
+      localId: `install-${loc.id}`,
+      timeoutMs: 3_000,
+    });
+  const provA = makeProvisioner(locDesktopA);
+  const provB = makeProvisioner(locDesktopB);
+
+  expect(await provA.connected(locDesktopA)).toBe("ok");
+  const tokenAfterA = (JSON.parse(readFileSync(remote.file, "utf8")) as { token: string }).token;
+  const totalAfterA = gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length;
+
+  // Desktop B has a different remote location id/label, yet sees same userId + baseUrl -> already_synced!
+  expect(await provB.connected(locDesktopB)).toBe("already_synced");
+  expect(await provA.connected(locDesktopA)).toBe("already_synced");
+  expect(gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length).toBe(
+    totalAfterA,
+  );
+  expect((JSON.parse(readFileSync(remote.file, "utf8")) as { token: string }).token).toBe(
+    tokenAfterA,
+  );
+});
+
+test("readOrCreateLocalId creates, reads, handles concurrent race, and falls back deterministically when unwritable", async () => {
+  const installDir = join(dir, "install-a");
+  await Bun.write(join(installDir, ".keep"), "");
+  const created = await readOrCreateLocalId(installDir);
+  expect(created).toMatch(/^[a-f0-9]{16}$/);
+  expect(statSync(join(installDir, "install-id")).mode & 0o777).toBe(0o600);
+  // Subsequent read returns the exact same id.
+  expect(await readOrCreateLocalId(installDir)).toBe(created);
+
+  // Concurrent creation race: every caller observes the winning id.
+  const raceDir = join(dir, "install-race");
+  await Bun.write(join(raceDir, ".keep"), "");
+  const raced = await Promise.all([
+    readOrCreateLocalId(raceDir),
+    readOrCreateLocalId(raceDir),
+    readOrCreateLocalId(raceDir),
+    readOrCreateLocalId(raceDir),
+  ]);
+  expect(new Set(raced).size).toBe(1);
+  expect(raced[0]).toMatch(/^[a-f0-9]{16}$/);
+
+  // Unwritable userData path (a regular file instead of a directory) falls back deterministically.
+  const notADir = join(dir, "not-a-dir");
+  await Bun.write(notADir, "file");
+  const fallback1 = await readOrCreateLocalId(notADir);
+  const fallback2 = await readOrCreateLocalId(notADir);
+  expect(fallback1).toMatch(/^[a-f0-9]{64}$/);
+  expect(fallback2).toBe(fallback1);
 });

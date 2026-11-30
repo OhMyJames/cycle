@@ -124,7 +124,6 @@ function isAccountDisabledError(status: number | null, message: string): boolean
       const parsed = JSON.parse(message.slice(jsonStart)) as Record<string, unknown>;
       const nested = parsed.error as Record<string, unknown> | undefined;
       if (parsed.type === "account_disabled" || nested?.type === "account_disabled") return true;
-      return false;
     } catch {
       // fall through to token check when message is not valid JSON
     }
