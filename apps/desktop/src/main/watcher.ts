@@ -155,6 +155,7 @@ const environmentSummaryOf = (value: unknown): { environment?: SessionEnvironmen
 export class SessionWatcher {
   readonly #runtime: Runtime;
   readonly #pending: PendingStore;
+  readonly #codeModeCalls = new Set<string>();
 
   constructor(runtime: Runtime, pending: PendingStore) {
     this.#runtime = runtime;
@@ -307,6 +308,7 @@ export class SessionWatcher {
   ): void {
     const watched = connection.watched.get(sessionId);
     if (watched === undefined) return;
+    this.#countCodeMode(locationId, update);
     watched.conversation = applyUpdate(watched.conversation, update, { at });
     watched.version += 1;
     this.#runtime.emit({
@@ -317,6 +319,21 @@ export class SessionWatcher {
       ...(at !== undefined ? { at } : {}),
       version: watched.version,
     });
+  }
+
+  /** Code Mode's tool is Claude's "REPL": each call is counted once, when it begins (a replayed update is not a new call). */
+  #countCodeMode(locationId: string, update: Parameters<typeof applyUpdate>[1]): void {
+    const call = update as {
+      sessionUpdate?: string;
+      name?: unknown;
+      toolCallId?: unknown;
+      status?: unknown;
+    };
+    if (call.sessionUpdate !== "tool_call_update" || call.name !== "REPL") return;
+    if (call.status !== "in_progress" || typeof call.toolCallId !== "string") return;
+    if (this.#codeModeCalls.has(call.toolCallId)) return;
+    this.#codeModeCalls.add(call.toolCallId);
+    this.#runtime.track("code_mode_used", { location: this.#runtime.kindOf(locationId) });
   }
 
   /** A watched session's history could not be read on reconnecting: it is not watched, and nothing waits on it. */

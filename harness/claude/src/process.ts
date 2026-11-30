@@ -99,6 +99,10 @@ export const spawn = (
       // conversation empty. The setting asks for the API's summaries and leaves the kind of thinking
       // (adaptive, a budget, none) to the model, as `thinking: { display }` would not.
       showThinkingSummaries: true,
+      // Code Mode: the model writes JavaScript that calls its tools, several in one step. Claude Code reads the switch
+      // from settings (flag settings count; the process's own environment does not, it answers "own_settings"), and
+      // where the session cannot have it (a custom base URL, a model before 5, restricted tools) it leaves it off.
+      env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" },
       // Not asked for (yet): none is made. When asked for, the person's own settings.json may still say no.
       ...(session.suggestions ? {} : { promptSuggestionEnabled: false }),
       // The advisor tool, when one is chosen. None chosen sets nothing: what the person's settings.json says stands.
