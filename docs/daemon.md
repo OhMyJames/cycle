@@ -147,6 +147,18 @@ CYCL-104。目标机器是 2 核 4 GB,长期挂着的 daemon 不能让进程越�
 
 埋点 `daemon_upgraded` 带 `when`(`idle`/`now`/`later`),见 [analytics.md](analytics.md)。
 
+## 文档批注(CYC-604)
+
+协议在 [protocol.md §8 "文档批注"](protocol.md);意图和需求在 [intent-artifacts.md](intent-artifacts.md)、[spec-artifacts.md](spec-artifacts.md);为什么这样挂、哪些前提验证过,见决定笔记 [2026-11-30-doc-annotation-three-premises](../.agents/notes/2026-11-30-doc-annotation-three-premises.md)。
+
+- **存**:`src/docs.ts`。批注在文档旁的 `<文档>.review.yaml`(MRSF,`@mrsf/cli`),这个文件之外没有人知道 MRSF:对外只给协议的类型。库只用来解析文本、重新对位、转成 YAML;读写文件一律经过 `fs.ts`,库自己不碰磁盘。按批注文件串行(一个文件一条 promise 链)。
+- **读**:`withFileInside` 加 `readTextInside`,和 `_cycle/fs/read` 同一套"不出会话文件夹"的规则(`realpath`、不跟链接、打开后核对),只读 `.md`,上限 1 MiB,必须是 UTF-8。读不写:重新对位只在内存里,给客户端看。
+- **写**:`fs.ts` 的 `writeSidecarInside`,是 daemon 为客户端在会话文件夹里做的**唯一**一种写入。文档必须是文件夹内的普通文件,目标只能是它旁边的 `.review.yaml`;目标是链接或不是普通文件就拒绝(从不跟随);先写同目录的临时文件(`wx`、不跟随),写完再看一次目录的真实路径还在文件夹内,再 `rename` 覆盖(rename 替换链接本身,不跟随它)。不写 `.md`。
+- **发给 agent**:`facing/doc.ts` 先把人的批注写进文件,再用 `submitPrompt`(从 `session/prompt` 的处理里抽出来,两者共用排队和失败处理)把 daemon 生成的 prompt(`doc-prompt.ts`)交给这个 session:空闲就发,忙就排队。任务 `{path, commentId, intent}` 在 prompt 发给 agent 的那一刻挂到 `session.turnDoc`;排队的存在 `QueueEntry.doc` 里,`#dispatchNext` 取出时挂上。
+- **写回**:`#onUpdate` 里按 `messageId` 累积这个回合 agent 的文字(在写日志之前,不依赖日志订阅回调的先后);`#onTurnEnd` 先取走任务再处理队列(下一条排队的可能是另一条批注),`end_turn` 写 agent 的最后一条消息(`edit` 同时标已解决并重新对位),`cancelled` 和 `error` 不写半截文字,只写一句原因,线程保持待处理。prompt 发不出去、agent 退出这些 daemon 自己合成的回合结束(`#endTurnWithError`)走同一处。停止或把排队的批注撤回时,它不退回输入框,批注里写一句"没有执行"。写完发 `_cycle/doc/changed`。
+- **已知的局限**:daemon 在回合中途重启,任务丢失(它在内存里),批注停在待处理,没有回复。选中的文字在文档里出现不止一处时,重新对位取离原位置最近的那处,很短的重复选择可能挪到另一处。真实 agent 的最后一条消息:Claude 经真实适配器验证过(`test/integration/full.integration.ts`,模拟的 Anthropic 接口);Codex 和 agy 还没有验证。
+- **测试**:`test/doc-store.test.ts`(存储、对位、串行、安全写)、`test/doc-method.test.ts`(协议方法)、`test/doc-turn.test.ts`(假 agent 的问、改、取消、出错、排队、停止)。
+
 ## 没做
 
 - **合成 `user_message`**:协议 §8 写的"agent 不发时 daemon 合成"没有实现。Claude 自己会发,所以现在不需要;接入不发的 agent 时再做。

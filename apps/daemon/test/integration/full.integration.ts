@@ -284,6 +284,82 @@ test("a connector added in Cycle reaches the real Claude through the daemon's ga
   }
 }, 60_000);
 
+test("a comment on a document is answered by the real Claude, and the answer is written back where the comment is", async () => {
+  const mock = startMock(() => textReply("It means the greeting at the top."));
+  const base = join(root, "docs");
+  const dataDir = join(base, "data");
+  const socket = join(base, "d.sock");
+  const cwd = join(base, "work");
+  const doc = "# Notes\n\nHello there, reader.\n";
+  await Bun.write(join(cwd, "notes.md"), doc);
+  await Bun.write(
+    join(dataDir, "config.json"),
+    JSON.stringify({
+      claude: {
+        configDir: join(base, "claude"),
+        env: { ANTHROPIC_BASE_URL: mock.url, ANTHROPIC_API_KEY: "mock-key-not-real" },
+      },
+    }),
+  );
+  const ssh = await fakeSsh(base);
+  let pid: number | undefined;
+  try {
+    const changes: {
+      path: string;
+      comment?: { commentId: string; outcome: string } | undefined;
+    }[] = [];
+    const client = new CycleClient({
+      connect: async () =>
+        sshChannel({
+          host: "me@box",
+          ssh: ssh.path,
+          command: [...DAEMON, "proxy", "--data-dir", dataDir, "--socket", socket],
+        }),
+      events: { docChanged: (changed) => changes.push(changed) },
+    });
+    await client.start();
+    pid = await daemonPid(dataDir);
+    const sessionId = await client.newSession({ cwd, config: { mode: "default" } });
+    await client.watch(sessionId, cwd);
+
+    const before = await client.docRead(sessionId, "notes.md");
+    expect(before.threads).toEqual([]);
+    const { commentId } = await client.docComment({
+      sessionId,
+      path: "notes.md",
+      version: before.version,
+      anchor: { startLine: 3, startColumn: 0, endLine: 3, endColumn: 12, quote: "Hello there," },
+      intent: "ask",
+      text: "What is this greeting?",
+    });
+    await until(() => changes.some((c) => c.comment?.commentId === commentId), "the answer");
+    expect(changes.find((c) => c.comment?.commentId === commentId)?.comment?.outcome).toBe(
+      "answered",
+    );
+
+    // What the real adapter said last in the turn is what was written: the reply, and nothing else of the turn.
+    const after = await client.docRead(sessionId, "notes.md");
+    expect(after.threads).toHaveLength(1);
+    expect(after.threads[0]?.comments.map((c) => [c.authorKind, c.text])).toEqual([
+      ["human", "What is this greeting?"],
+      ["agent", "It means the greeting at the top."],
+    ]);
+    // The document is the person's: asking changed nothing in it.
+    expect(await Bun.file(join(cwd, "notes.md")).text()).toBe(doc);
+    // And the agent was told where, and what, and that it is a question.
+    const told = JSON.stringify(
+      mock.requests.filter((r) => r.path === "/v1/messages").at(-1)?.body,
+    );
+    expect(told).toContain("notes.md");
+    expect(told).toContain("Hello there,");
+    await client.close();
+  } finally {
+    const toStop = pid ?? (await daemonPid(dataDir));
+    if (toStop !== undefined) process.kill(toStop, "SIGTERM");
+    mock.stop();
+  }
+}, 90_000);
+
 test("Codex permissions, empty-thread reassociation and missing answered history through the daemon", async () => {
   const dataDir = join(root, "codex-data"),
     cwd = join(root, "codex-project"),
