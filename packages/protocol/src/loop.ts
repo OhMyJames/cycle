@@ -545,6 +545,8 @@ export const LoopRunCancelResultSchema = z.object({
   cancelled: z.boolean(),
   /** Which branch actually ran (`"active"` turn cancelled, or `"blocked"` run ended). Absent when `cancelled` is false or on older servers. */
   fromPhase: LoopRunCancelExpectSchema.optional(),
+  /** Present (`"not_blocked"`) when `expect: "blocked"` found no blocked run; absent on older servers. */
+  reason: z.enum(["not_blocked"]).optional(),
 });
 export type LoopRunCancelResult = z.infer<typeof LoopRunCancelResultSchema>;
 

@@ -408,6 +408,7 @@ export class AppStore extends StoreBase {
   loadLoopTicket = this.#loop.loadTicket;
   loadLoopRun = this.#loop.loadRun;
   cancelLoopRun = this.#loop.cancelRun;
+  dismissBlockedLoopRun = this.#loop.dismissBlockedRun;
   retryLoopIntents = this.#loop.retryIntents;
   loadLoopOperatorActions = this.#loop.loadOperatorActions;
   undoLoopOperatorAction = this.#loop.undoOperatorAction;

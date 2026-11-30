@@ -15,7 +15,6 @@ import type {
   LoopActOptions,
   LoopActResult,
   LoopBoardAnswer,
-  LoopCancelRunOptions,
   LoopCancelRunResult,
   LoopChatResult,
   LoopGraphNodeAction,
@@ -110,6 +109,9 @@ export const fakeBridge = (
     loopTickets?: Record<string, LoopTicketAnswer>;
     loopRunDetails?: Record<string, LoopRunAnswer>;
     loopCancelRun?: LoopCancelRunResult;
+    loopDismissBlockedRun?:
+      | LoopCancelRunResult
+      | ((identifier: string) => Promise<LoopCancelRunResult>);
     loopRetryIntents?: LoopRetryIntentsResult;
     /** What a state button comes to. Default: it worked. */
     loopAct?: LoopActResult;
@@ -806,11 +808,19 @@ export const fakeBridge = (
     ),
     loopCancelRun: record(
       "loopCancelRun",
-      async (
-        _projectKey: string,
-        _identifier: string,
-        _options?: LoopCancelRunOptions,
-      ): Promise<LoopCancelRunResult> => options.loopCancelRun ?? { kind: "ok", cancelled: true },
+      async (_projectKey: string, _identifier: string): Promise<LoopCancelRunResult> =>
+        options.loopCancelRun ?? { kind: "ok", cancelled: true },
+    ),
+    loopDismissBlockedRun: record(
+      "loopDismissBlockedRun",
+      async (_projectKey: string, identifier: string): Promise<LoopCancelRunResult> =>
+        typeof options.loopDismissBlockedRun === "function"
+          ? options.loopDismissBlockedRun(identifier)
+          : (options.loopDismissBlockedRun ?? {
+              kind: "ok",
+              cancelled: true,
+              fromPhase: "blocked",
+            }),
     ),
     loopRetryIntents: record(
       "loopRetryIntents",

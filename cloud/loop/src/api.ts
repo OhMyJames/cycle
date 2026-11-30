@@ -1431,6 +1431,7 @@ export class LoopApiHandler {
           return true;
         });
       }
+      // Non-SQLite fallback (dry-run/test store only): no `actions` table or SQLite transaction.
       const run = await project.store.load(key);
       if (run !== undefined && run.phase === "blocked") {
         await project.store.save({ ...run, phase: "done", blockedReason: null, resumeFrom: null });
@@ -1455,7 +1456,7 @@ export class LoopApiHandler {
       this.#boards.delete(project.projectKey);
       return { cancelled: true, fromPhase: "blocked" };
     }
-    return { cancelled: false };
+    return { cancelled: false, reason: "not_blocked" };
   }
 
   // ---- timeline (CYC-534) ----

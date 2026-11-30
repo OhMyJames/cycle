@@ -57,6 +57,7 @@ import {
   answerTimeline,
   callLoop,
   cancelLoopRun,
+  dismissBlockedLoopRun,
   loopFeed,
   readLoopProjects,
   readWorkspaceRepo,
@@ -526,13 +527,13 @@ export const startApp = async (options: AppOptions) => {
       ),
     loopRun: (projectKey: unknown, identifier: unknown) =>
       answerRun(loopOptions(), projectKey, identifier),
-    loopCancelRun: (projectKey: unknown, identifier: unknown, options?: unknown) =>
-      cancelLoopRun(
-        loopOptions(),
-        projectKey,
-        identifier,
-        (event, props) => analytics.track(event, props),
-        options,
+    loopCancelRun: (projectKey: unknown, identifier: unknown) =>
+      cancelLoopRun(loopOptions(), projectKey, identifier, (event, props) =>
+        analytics.track(event, props),
+      ),
+    loopDismissBlockedRun: (projectKey: unknown, identifier: unknown) =>
+      dismissBlockedLoopRun(loopOptions(), projectKey, identifier, (event, props) =>
+        analytics.track(event, props),
       ),
     loopOperatorActions: (projectKey: unknown) => answerOperatorActions(loopOptions(), projectKey),
     loopUndoOperatorAction: (projectKey: unknown, actionId: unknown, verb: unknown) =>

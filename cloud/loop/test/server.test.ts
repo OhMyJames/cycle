@@ -1555,13 +1555,13 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
     expect(await cancelStore.load("CYC-306")).toEqual(blockedRun);
   });
 
-  test("expect=blocked on a run with a live turn does not cancel the turn and returns cancelled:false", async () => {
+  test("expect=blocked on a run with a live turn does not cancel the turn and returns cancelled:false with reason:not_blocked", async () => {
     await cancelStore.save(run("CYC-307", { phase: "dev", devSessionId: "s-307" }));
     activeTurns.add("CYC-307");
     const result = LoopRunCancelResultSchema.parse(
       (await cancel({ key: "CYC-307", expect: "blocked" })).result,
     );
-    expect(result).toEqual({ cancelled: false });
+    expect(result).toEqual({ cancelled: false, reason: "not_blocked" });
     expect(activeTurns.has("CYC-307")).toBe(true);
     expect((await cancelStore.load("CYC-307"))?.phase).toBe("dev");
     activeTurns.delete("CYC-307");
@@ -1592,6 +1592,7 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
       LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-303", expect: "blocked" })).result),
     ).toEqual({
       cancelled: false,
+      reason: "not_blocked",
     });
     expect(LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-304" })).result)).toEqual({
       cancelled: false,
@@ -1600,6 +1601,7 @@ describe("loop/run/cancel (CYC-484, CYC-590)", () => {
       LoopRunCancelResultSchema.parse((await cancel({ key: "CYC-999", expect: "blocked" })).result),
     ).toEqual({
       cancelled: false,
+      reason: "not_blocked",
     });
 
     expect(await cancelStore.load("CYC-303")).toEqual(doneRun);

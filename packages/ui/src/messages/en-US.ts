@@ -913,9 +913,12 @@ export const enUS = {
   "loop.blocked.dismiss.body":
     "Marks this blocked run done and removes it from Needs you. The ticket and its board column are not changed.",
   "loop.blocked.dismiss.done": "Dismissed the blocked run for {id}.",
-  "loop.blocked.dismiss.alreadyEnded": "The blocked run for {id} had already ended.",
+  "loop.blocked.dismiss.notBlocked": "The run for {id} is no longer blocked.",
   "loop.blocked.dismiss.unchanged":
     "Nothing was changed for {id}. This Loop server may not support dismissing blocked runs.",
+  "loop.blocked.dismiss.unsupportedServer":
+    "This Loop server does not support dismissing blocked runs.",
+  "loop.blocked.dismiss.unsupportedApp": "Update Cycle to dismiss blocked runs.",
   "loop.notice.stuck": "No progress",
   "loop.notice.intent_stuck": "A write is stuck",
   "loop.notice.supervisor": "Supervisor note",

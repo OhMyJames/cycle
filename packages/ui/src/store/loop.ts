@@ -5,7 +5,6 @@ import type {
   LoopActResult,
   LoopActSurface,
   LoopBoardAnswer,
-  LoopCancelRunOptions,
   LoopCancelRunResult,
   LoopChatResult,
   LoopGraphNodeAction,
@@ -28,6 +27,21 @@ import type {
   LoopTimelineEntry,
 } from "../api.ts";
 import type { StoreKit } from "./core.ts";
+
+/** Matches the rejections an older app's preload fill-in or IPC dispatch gives for a method it lacks. */
+const isUnsupportedAppMethod = (error: unknown): boolean => {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    /cannot do .* yet\. Update Cycle/i.test(message) ||
+    /is not answered here/i.test(message) ||
+    /is not a method of the app/i.test(message) ||
+    /No handler registered/i.test(message)
+  );
+};
+
+export type LoopDismissBlockedRunResult =
+  | LoopCancelRunResult
+  | { kind: "failed"; reason: "unsupported_app" };
 
 export type LoopTimelineState =
   | "loading"
@@ -464,18 +478,26 @@ export class LoopSlice {
       .loopRun(projectKey, identifier)
       .catch(() => ({ kind: "unreachable" }) as const);
 
-  /** Cancels the active turn of a running Loop ticket, or ends a blocked run; refreshes board and notices when accepted. */
-  cancelRun = async (
+  /** Cancels the active turn of a running Loop ticket; refreshes board and notices when accepted. */
+  cancelRun = async (projectKey: string, identifier: string): Promise<LoopCancelRunResult> => {
+    const result = await this.#kit.bridge
+      .loopCancelRun(projectKey, identifier)
+      .catch((): LoopCancelRunResult => ({ kind: "failed", reason: "offline" }));
+    if (result.kind === "ok")
+      await Promise.all([this.loadBoard(projectKey), this.loadNotices(projectKey)]);
+    return result;
+  };
+
+  /** Ends a blocked Loop run via the dedicated bridge method; refreshes board and notices when accepted. */
+  dismissBlockedRun = async (
     projectKey: string,
     identifier: string,
-    options?: LoopCancelRunOptions,
-  ): Promise<LoopCancelRunResult> => {
-    const req =
-      options !== undefined
-        ? this.#kit.bridge.loopCancelRun(projectKey, identifier, options)
-        : this.#kit.bridge.loopCancelRun(projectKey, identifier);
-    const result = await req.catch(
-      (): LoopCancelRunResult => ({ kind: "failed", reason: "offline" }),
+  ): Promise<LoopDismissBlockedRunResult> => {
+    const result = await this.#kit.bridge.loopDismissBlockedRun(projectKey, identifier).catch(
+      (error): LoopDismissBlockedRunResult => ({
+        kind: "failed",
+        reason: isUnsupportedAppMethod(error) ? "unsupported_app" : "offline",
+      }),
     );
     if (result.kind === "ok")
       await Promise.all([this.loadBoard(projectKey), this.loadNotices(projectKey)]);

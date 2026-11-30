@@ -1440,12 +1440,10 @@ export type AppApi = {
   loopTicket(projectKey: string, identifier: string): Promise<LoopTicketAnswer>;
   /** One ticket's run workflow detail (phase, round, heartbeat, sessions, recent events) from `loop/run/get`. */
   loopRun(projectKey: string, identifier: string): Promise<LoopRunAnswer>;
-  /** Cancels the active turn of a running Loop ticket, or ends a blocked run (`loop/run/cancel`). */
-  loopCancelRun(
-    projectKey: string,
-    identifier: string,
-    options?: LoopCancelRunOptions,
-  ): Promise<LoopCancelRunResult>;
+  /** Cancels the active turn of a running Loop ticket (`loop/run/cancel`). */
+  loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
+  /** Ends a blocked Loop run (`loop/run/cancel` with `expect: "blocked"`, CYC-590). */
+  loopDismissBlockedRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
   /** The operator agent's recent actions from `loop/operator/actions/list` (CYC-567); `unsupported` for an older Loop server. */
   loopOperatorActions(projectKey: string): Promise<LoopOperatorActionsAnswer>;
   /** Takes back an operator action the person confirmed (`loop/operator/actions/undo`); `verb` only labels the event. */
@@ -1581,13 +1579,6 @@ export type LoopActSurface = LoopSurface | "console";
 /** Extra options for `loopAct` without widening the positional `surface` argument across contract majors. */
 export type LoopActOptions = {
   surface?: LoopActSurface;
-};
-/** Where a run cancel / dismiss action was confirmed (`loop/run/cancel`, CYC-590). */
-export type LoopCancelRunFrom = "drawer" | "console";
-/** Behaviour-only context for `loopCancelRun` analytics (`from` and whether the run was `blocked`). */
-export type LoopCancelRunOptions = {
-  from?: LoopCancelRunFrom;
-  wasBlocked?: boolean;
 };
 
 /** Where a Task Graph came from (mirrors the protocol; the page may not import it). */
@@ -1785,8 +1776,15 @@ export type LoopRunAnswer =
   | { kind: "no_server" }
   | { kind: "unreachable" };
 
+/** Which branch `loop/run/cancel` actually took (`"active"` turn cancelled, or `"blocked"` run ended). */
+export type LoopCancelRunFromPhase = "active" | "blocked";
 export type LoopCancelRunResult =
-  | { kind: "ok"; cancelled: boolean }
+  | {
+      kind: "ok";
+      cancelled: boolean;
+      fromPhase?: LoopCancelRunFromPhase;
+      reason?: "not_blocked";
+    }
   | { kind: "failed"; reason: LoopActFailure };
 
 export type LoopOperatorVerb =
@@ -2074,6 +2072,7 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   loopTicket: true,
   loopRun: true,
   loopCancelRun: true,
+  loopDismissBlockedRun: true,
   loopRetryIntents: true,
   loopOperatorActions: true,
   loopUndoOperatorAction: true,

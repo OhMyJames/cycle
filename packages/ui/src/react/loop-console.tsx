@@ -2,8 +2,10 @@
 // asks: what needs them (Notices by urgency, then the queue of tickets awaiting approval), what the operator agent
 // suggests, what Loop is doing now, what it takes next (Todo) and what it finished today. On the right, in a wide
 // window, the ticket that was picked (the same drawer the board opens, docked); in a narrow one it slides over. It reads what the
-// Loop server answers (Notices, the board, the runs) and writes only through the same calls the board uses: a ticket's
-// drawer (`useTicketDrawer`), `loop/intents/retry` and the batch approve / return of awaiting tickets (CYC-451, CYC-387).
+// Loop server answers (Notices, the board, the runs) and writes through a ticket's drawer (`useTicketDrawer`),
+// `loop/intents/retry`, blocked-row actions (`to_todo` via `loop/tickets/act` and dismissing a blocked run via
+// `loopDismissBlockedRun` / `loop/run/cancel` with `expect: "blocked"`, CYC-590), operator action undo
+// (`loop/operator/actions/undo`), and the batch approve / return of awaiting tickets (CYC-451, CYC-387).
 import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
 import { Input } from "@ui-sdk/react/input";
@@ -425,33 +427,33 @@ export function LoopConsole({
     const target = dismissing;
     setRowBusy(target.identifier, true);
     try {
-      const result = await store.cancelLoopRun(requestedFor, target.identifier, {
-        from: "console",
-        wasBlocked: true,
-      });
-      if (result.kind === "failed") return t(`loop.fail.${result.reason}`);
+      const result = await store.dismissBlockedLoopRun(requestedFor, target.identifier);
+      if (result.kind === "failed") {
+        return result.reason === "unsupported_app"
+          ? t("loop.blocked.dismiss.unsupportedApp")
+          : t(`loop.fail.${result.reason}`);
+      }
       if (shownFor.current === requestedFor) {
-        if (result.cancelled) {
+        if (result.cancelled && result.fromPhase === "blocked") {
           setNoticeFeedback({
             ok: true,
             message: t("loop.blocked.dismiss.done", { id: target.identifier }),
           });
+        } else if (result.cancelled) {
+          setNoticeFeedback({
+            ok: false,
+            message: t("loop.blocked.dismiss.unsupportedServer"),
+          });
+        } else if (result.reason === "not_blocked") {
+          setNoticeFeedback({
+            ok: true,
+            message: t("loop.blocked.dismiss.notBlocked", { id: target.identifier }),
+          });
         } else {
-          const latest = store.getState().loop.notices[requestedFor];
-          const gone =
-            latest?.kind === "ok" &&
-            !latest.notices.some((n) => n.kind === "blocked" && n.identifier === target.identifier);
-          setNoticeFeedback(
-            gone
-              ? {
-                  ok: true,
-                  message: t("loop.blocked.dismiss.alreadyEnded", { id: target.identifier }),
-                }
-              : {
-                  ok: false,
-                  message: t("loop.blocked.dismiss.unchanged", { id: target.identifier }),
-                },
-          );
+          setNoticeFeedback({
+            ok: false,
+            message: t("loop.blocked.dismiss.unchanged", { id: target.identifier }),
+          });
         }
       }
       return undefined;

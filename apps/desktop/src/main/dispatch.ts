@@ -41,6 +41,7 @@ export const MAIN_METHODS = [
   "loopTicket",
   "loopRun",
   "loopCancelRun",
+  "loopDismissBlockedRun",
   "loopRetryIntents",
   "loopOperatorActions",
   "loopUndoOperatorAction",

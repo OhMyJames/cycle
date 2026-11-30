@@ -65,6 +65,7 @@ export class Engine {
   /** In-flight session id per run key, for supervisor `loop/run/cancel` (CYC-484). */
   readonly #activeSessions = new Map<string, string>();
   #lock: Promise<void> = Promise.resolve();
+  #exclusiveBusy = 0;
   #watching = false;
   readonly #reconcile = new Reconciler(() => this.#d);
 
@@ -157,15 +158,10 @@ export class Engine {
       : false;
   }
 
-  /** Runs `fn` under `#exclusive` when `key` is not in `#active`, preventing races with `#choose`/`#resume` (CYC-590). */
-  runIfInactive<T>(
-    key: string,
-    fn: () => T | Promise<T>,
-  ): Promise<{ status: "ok"; value: T } | { status: "active" }> {
-    if (this.#active.has(key)) return Promise.resolve({ status: "active" });
-    return this.#exclusive(async () =>
-      this.#active.has(key) ? { status: "active" } : { status: "ok", value: await fn() },
-    );
+  /** Runs `fn` when `key` is inactive and `#exclusive` is idle; never queues behind a step (CYC-590). */
+  async runIfInactive<T>(key: string, fn: () => T | Promise<T>) {
+    if (this.#active.has(key) || this.#exclusiveBusy > 0) return { status: "active" as const };
+    return this.#exclusive(async () => ({ status: "ok" as const, value: await fn() }));
   }
 
   /** Takes up one thing: a run to go on with, or else the next work item. Several steps may run at once. */
@@ -248,11 +244,10 @@ export class Engine {
 
   /** Runs `fn` after every earlier call has finished, one at a time. A failure does not stop the later ones. */
   #exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    this.#exclusiveBusy++;
     const result = this.#lock.then(fn);
-    this.#lock = result.then(
-      () => undefined,
-      () => undefined,
-    );
+    const done = () => void this.#exclusiveBusy--;
+    this.#lock = result.then(done, done);
     return result;
   }
 

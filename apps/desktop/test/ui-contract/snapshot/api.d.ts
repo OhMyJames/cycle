@@ -1029,7 +1029,8 @@ export type AppApi = {
     loopStats(projectKey: string): Promise<LoopStatsAnswer>;
     loopTicket(projectKey: string, identifier: string): Promise<LoopTicketAnswer>;
     loopRun(projectKey: string, identifier: string): Promise<LoopRunAnswer>;
-    loopCancelRun(projectKey: string, identifier: string, options?: LoopCancelRunOptions): Promise<LoopCancelRunResult>;
+    loopCancelRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
+    loopDismissBlockedRun(projectKey: string, identifier: string): Promise<LoopCancelRunResult>;
     loopOperatorActions(projectKey: string): Promise<LoopOperatorActionsAnswer>;
     loopUndoOperatorAction(projectKey: string, actionId: number, verb: LoopOperatorVerb): Promise<LoopOperatorUndoResult>;
     loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
@@ -1093,11 +1094,6 @@ export type LoopSurface = "card" | "drawer";
 export type LoopActSurface = LoopSurface | "console";
 export type LoopActOptions = {
     surface?: LoopActSurface;
-};
-export type LoopCancelRunFrom = "drawer" | "console";
-export type LoopCancelRunOptions = {
-    from?: LoopCancelRunFrom;
-    wasBlocked?: boolean;
 };
 export type LoopGraphSource = "single" | "plan_doc" | "auto_plan" | "auto_planner" | "edited";
 export type LoopGraphNodeStatus = "pending" | "running" | "passed" | "failed" | "blocked" | "skipped";
@@ -1283,9 +1279,12 @@ export type LoopRunAnswer = {
 } | {
     kind: "unreachable";
 };
+export type LoopCancelRunFromPhase = "active" | "blocked";
 export type LoopCancelRunResult = {
     kind: "ok";
     cancelled: boolean;
+    fromPhase?: LoopCancelRunFromPhase;
+    reason?: "not_blocked";
 } | {
     kind: "failed";
     reason: LoopActFailure;

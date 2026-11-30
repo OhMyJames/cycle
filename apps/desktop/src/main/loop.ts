@@ -455,19 +455,6 @@ const actSurfaceOf = (surface: unknown, options?: unknown): "card" | "drawer" | 
   return value === "card" || value === "console" ? value : "drawer";
 };
 
-/** Behaviour-only context for `loop/run/cancel`; defaults to an active run cancelled from the drawer. */
-const cancelFromOf = (options: unknown): "drawer" | "console" =>
-  typeof options === "object" &&
-  options !== null &&
-  (options as { from?: unknown }).from === "console"
-    ? "console"
-    : "drawer";
-
-const cancelWasBlockedOf = (options: unknown): boolean =>
-  typeof options === "object" &&
-  options !== null &&
-  (options as { wasBlocked?: unknown }).wasBlocked === true;
-
 const failureOf = (reason: string | undefined): LoopActFailure =>
   reason === "forbidden" || reason === "conflict" || reason === "offline" ? reason : "refused";
 
@@ -621,16 +608,14 @@ export const answerRun = async (
   return { kind: "ok", run: { ...rest, ...(graph !== undefined ? { graph } : {}) } };
 };
 
-/** Cancels the active turn of a running Loop ticket, or ends a blocked run (`loop/run/cancel`). Reports behaviour-only outcome. */
-export const cancelLoopRun = async (
+const runCancel = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
   identifier: unknown,
   track: Track,
-  options?: unknown,
+  mode: "active" | "blocked",
 ): Promise<LoopCancelRunResult> => {
-  const from = cancelFromOf(options);
-  const expectBlocked = cancelWasBlockedOf(options);
+  const from: "drawer" | "console" = mode === "blocked" ? "console" : "drawer";
   const done = (result: LoopCancelRunResult, was_blocked = false): LoopCancelRunResult => {
     track("loop_run_cancelled", {
       result:
@@ -654,17 +639,39 @@ export const cancelLoopRun = async (
     key,
     actor: actorOf(loop),
     actorKind: "desktop",
-    ...(expectBlocked ? { expect: "blocked" } : {}),
+    ...(mode === "blocked" ? { expect: "blocked" } : {}),
   });
   if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
   if (called.kind === "error") return done({ kind: "failed", reason: failureOf(called.reason) });
   const parsed = LoopRunCancelResultSchema.safeParse(called.result);
   if (!parsed.success) return done({ kind: "failed", reason: "refused" });
+  const { cancelled, fromPhase, reason } = parsed.data;
   return done(
-    { kind: "ok", cancelled: parsed.data.cancelled },
-    parsed.data.cancelled && parsed.data.fromPhase === "blocked",
+    {
+      kind: "ok",
+      cancelled,
+      ...(fromPhase !== undefined ? { fromPhase } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    },
+    cancelled && fromPhase === "blocked",
   );
 };
+
+/** Cancels the active turn of a running Loop ticket (`loop/run/cancel`, default `expect: "active"`). */
+export const cancelLoopRun = (
+  loop: LoopOptions | undefined,
+  projectKey: unknown,
+  identifier: unknown,
+  track: Track,
+): Promise<LoopCancelRunResult> => runCancel(loop, projectKey, identifier, track, "active");
+
+/** Ends a blocked Loop run (`loop/run/cancel` with `expect: "blocked"`, CYC-590). Never cancels an active turn. */
+export const dismissBlockedLoopRun = (
+  loop: LoopOptions | undefined,
+  projectKey: unknown,
+  identifier: unknown,
+  track: Track,
+): Promise<LoopCancelRunResult> => runCancel(loop, projectKey, identifier, track, "blocked");
 
 /**
  * The operator agent's recent actions for the Console (`loop/operator/actions/list`, CYC-567). An older Loop server
