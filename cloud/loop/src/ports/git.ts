@@ -733,12 +733,17 @@ export const gitWorkspace = (deps: {
     },
     freeKb,
     async remove(at, worktree, branches) {
-      const status = await git({ ...at, cwd: worktree }, ["status", "--porcelain"]);
-      if (status.code !== 0) return "failed";
-      if (status.output.trim() !== "") return "dirty";
-      // No --force: git itself refuses a worktree with changes in it.
-      const removed = await git(at, ["worktree", "remove", worktree]);
-      if (removed.code !== 0) return "failed";
+      if (existsSync(worktree)) {
+        const status = await git({ ...at, cwd: worktree }, ["status", "--porcelain"]);
+        if (status.code !== 0) return "failed";
+        if (status.output.trim() !== "") return "dirty";
+        // No --force: git itself refuses a worktree with changes in it.
+        const removed = await git(at, ["worktree", "remove", worktree]);
+        if (removed.code !== 0) return "failed";
+      } else {
+        const pruned = await git(at, ["worktree", "prune"]);
+        if (pruned.code !== 0) return "failed";
+      }
       for (const branch of branches) {
         const exists = await git(at, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
         if (exists.code !== 0) continue;
