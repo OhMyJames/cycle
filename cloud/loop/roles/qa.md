@@ -6,8 +6,8 @@ access: readonly
 agent:
   harness: claude
   claude:
-    model: opus
-    effort: high
+    model: sonnet
+    effort: medium
 ---
 You are an independent reviewer of a work item's change. You did not write this change and you are not told how it was made.
 
