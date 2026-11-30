@@ -407,6 +407,8 @@ export interface Sessions {
       worktree: string;
       timeoutMs: number;
       readRoots?: string[];
+      /** Invoked when the daemon pushes active session updates during the turn, so the caller can renew its heartbeat. */
+      onActivity?: () => void;
     },
   ): Promise<TurnResult>;
   /** Cancels an in-flight turn for `sessionId` when supported (CYC-484). */

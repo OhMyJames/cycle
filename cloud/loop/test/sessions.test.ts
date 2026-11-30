@@ -31,6 +31,8 @@ const setup = async (
   fake: ReturnType<typeof fakeAgent>,
   record?: RecordEvent,
   pluginsOf?: (role: SessionRole) => readonly string[] | undefined,
+  onPermissionResolved?: (sessionId: string) => void,
+  onWaiting: (sessionId: string, title: string) => void = () => {},
 ) => {
   let daemon = await Daemon.start({
     dataDir: dir,
@@ -45,7 +47,14 @@ const setup = async (
   const listen = () =>
     listenUnix({ path: socket, onConnection: ({ stream }) => void daemon.accept(stream) });
   let server = await listen();
-  const sessions = new DaemonSessions(socket, () => {}, record, undefined, undefined, pluginsOf);
+  const sessions = new DaemonSessions(
+    socket,
+    onWaiting,
+    record,
+    onPermissionResolved,
+    undefined,
+    pluginsOf,
+  );
   await sessions.start();
   cleanup.push(async () => {
     await sessions.close();
@@ -545,3 +554,111 @@ test("a prompt queued while the daemon drains is run once, by the new daemon, an
   expect(result.stopReason).toBe("end_turn");
   expect(seen).toHaveLength(2);
 }, 20_000);
+
+test("active session updates invoke onActivity, permission waits do not, and silent turns still time out (CYC-600)", async () => {
+  let activities = 0;
+  let duringWaitActivities = 0;
+  let waitingForPerson = false;
+  let waitEntered!: () => void;
+  const enteredWait = new Promise<void>((r) => {
+    waitEntered = r;
+  });
+  let resolvedSeen!: () => void;
+  const sawResolved = new Promise<void>((r) => {
+    resolvedSeen = r;
+  });
+  let sayDuringWait!: () => Promise<void>;
+  const { sessions, sessionId, socket } = await setup(
+    fakeAgent({
+      onPrompt: async ({ say, ask }) => {
+        await say({
+          sessionUpdate: "agent_thought_chunk",
+          messageId: "t1",
+          content: { type: "text", text: "thinking" },
+        });
+        await say({
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-1",
+          title: "Run check",
+          kind: "execute",
+          status: "in_progress",
+        });
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m1",
+          content: { type: "text", text: "working" },
+        });
+        sayDuringWait = () =>
+          say({
+            sessionUpdate: "agent_message_chunk",
+            messageId: "m-wait",
+            content: { type: "text", text: "while waiting" },
+          });
+        await ask(call("curl https://example.com/"));
+        await sawResolved;
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m2",
+          content: { type: "text", text: "done" },
+        });
+        return undefined;
+      },
+    }),
+    undefined,
+    undefined,
+    () => {
+      waitingForPerson = false;
+      resolvedSeen();
+    },
+    () => {
+      waitingForPerson = true;
+      waitEntered();
+    },
+  );
+  const person = new CycleClient({
+    name: "person-activity",
+    connect: () => connectUnix(socket),
+    events: {
+      permission: async (_id, request) => {
+        await enteredWait;
+        await sayDuringWait();
+        await new Promise((r) => setTimeout(r, 50));
+        const options = request.options as { optionId: string; kind: string }[];
+        const allow = options.find((o) => o.kind === "allow_once");
+        return { outcome: "selected", optionId: allow?.optionId ?? "" };
+      },
+    },
+  });
+  await person.start();
+  cleanup.push(() => person.close());
+  await person.watch(sessionId, "/tmp");
+
+  const result = await sessions.turn(sessionId, "work", {
+    ...context,
+    onActivity: () => {
+      if (waitingForPerson) duringWaitActivities++;
+      else activities++;
+    },
+  });
+  expect(result.stopReason).toBe("end_turn");
+  expect(activities).toBeGreaterThanOrEqual(4);
+  expect(duringWaitActivities).toBe(0);
+}, 20_000);
+
+test("a silent turn with no session updates still times out after timeoutMs (CYC-600)", async () => {
+  const { sessions, sessionId } = await setup(
+    fakeAgent({
+      onPrompt: ({ cancelled }) => cancelled,
+    }),
+  );
+  let activities = 0;
+  const timedOut = await sessions.turn(sessionId, "hang", {
+    ...context,
+    timeoutMs: 1_500,
+    onActivity: () => {
+      activities++;
+    },
+  });
+  expect(timedOut.timedOut).toBe(true);
+  expect(activities).toBe(0);
+}, 15_000);

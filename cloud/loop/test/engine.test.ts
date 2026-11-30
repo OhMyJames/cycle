@@ -212,3 +212,160 @@ test("runIfInactive refuses while a blocked run is being chosen or resumed by st
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("active turn throttles heartbeat.at renewal without extending deadline, and preserves person wait (CYC-600)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "engine-hb-"));
+  try {
+    let nowMs = Date.parse("2026-11-30T10:00:00.000Z");
+    const clock = { now: () => new Date(nowMs) };
+    const cfg = config({ stateDir: dir, blockedReminderDays: 0, turnTimeoutMs: 30 * 60_000 });
+    const store = SqliteStore.open(dir, () => clock.now());
+    const tk = issue({ key: "CYC-600", number: 600, columnId: cfg.columns.inProgress });
+    const tracker = new FakeTracker([tk]);
+    const activeRun: RunRecord = {
+      key: "CYC-600",
+      kind: "dev",
+      dev: DevStateSchema.parse({}),
+      issueId: tk.id,
+      issueNumber: tk.number,
+      title: tk.title,
+      phase: "dev",
+      round: 1,
+      worktree: "/tmp/wt",
+      localBranch: "worktree-auto/cyc-600",
+      remoteBranch: "auto/cyc-600",
+      devSessionId: "s-600",
+      qaSessionId: null,
+      replacedSessions: [],
+      blockedReason: null,
+      resumeFrom: null,
+      findings: null,
+      cleanedAt: null,
+      cleanupNote: null,
+      startedAt: "2026-11-30T10:00:00.000Z",
+      updatedAt: "2026-11-30T10:00:00.000Z",
+    };
+    await store.save(activeRun);
+    await store.saveCriteria(
+      "CYC-600",
+      CriteriaBook.fromSpecs([{ text: "ok", verify: [["true"]] }]),
+    );
+    const beatOf = () => store.heartbeats().find((h) => h.runKey === "CYC-600");
+    const detailOf = () => JSON.parse(beatOf()?.detail ?? "{}") as Record<string, unknown>;
+
+    let turnCalls = 0;
+    const sessions = {
+      create: async () => ({ sessionId: "s-600", cwd: "/tmp/wt", branch: null }),
+      turn: async (_sessionId: string, _prompt: string, ctx: { onActivity?: () => void }) => {
+        turnCalls++;
+        const initialBeat = beatOf();
+        const initialDeadline = detailOf().deadline;
+        expect(initialBeat?.at).toBe("2026-11-30T10:00:00.000Z");
+        expect(initialDeadline).toBe("2026-11-30T10:35:00.000Z");
+
+        // Updates within the 60s throttle window do not rewrite heartbeats.at.
+        nowMs += 30_000;
+        ctx.onActivity?.();
+        expect(beatOf()?.at).toBe("2026-11-30T10:00:00.000Z");
+
+        // Updates at and past 60s refresh heartbeats.at across >15m without pushing out deadline.
+        for (let min = 1; min <= 18; min++) {
+          nowMs = Date.parse("2026-11-30T10:00:00.000Z") + min * 60_000;
+          ctx.onActivity?.();
+        }
+        expect(beatOf()?.at).toBe("2026-11-30T10:18:00.000Z");
+        expect(detailOf().deadline).toBe(initialDeadline);
+        expect(detailOf().waitingOn).toBe("session");
+
+        // If the run switches to waiting on a person mid-turn, onActivity must not clobber or refresh it.
+        store.beat(
+          "CYC-600",
+          JSON.stringify({ phase: "dev", waitingOn: "person", deadline: null }),
+        );
+        const personBeatAt = beatOf()?.at;
+        nowMs += 120_000;
+        ctx.onActivity?.();
+        expect(beatOf()?.at).toBe(personBeatAt);
+        expect(detailOf().waitingOn).toBe("person");
+        expect(detailOf().deadline).toBeNull();
+
+        return { stopReason: "end_turn", text: "ok", timedOut: false };
+      },
+    };
+
+    const devFlow = (host: Parameters<ConstructorParameters<typeof Engine>[1]>[0]): Flow => ({
+      kind: "dev",
+      firstPhase: "dev",
+      phases: {
+        dev: {
+          field: "dev",
+          step: async () => {
+            await host.turn("CYC-600", "s-600", "work", {
+              role: "dev",
+              worktree: "/tmp/wt",
+              timeoutMs: cfg.turnTimeoutMs,
+            });
+            return { status: "idle" };
+          },
+        },
+      },
+      qa: { role: "qa", title: (key) => key, subject: "ok", readRoots: () => undefined },
+      enabled: () => true,
+      open: () => {
+        throw new Error("unused");
+      },
+      wouldTake: () => ({ status: "idle" }),
+      stillWanted: async () => ({ issue: tk, byPerson: false }),
+      stillMine: async () => true,
+      recheck: () => undefined,
+      putBack: async (r) => r,
+      block: async () => ({ status: "idle" }),
+      whenDone: async () => "keep",
+    });
+    const idleIntake: Intake = {
+      want: async () => ({ idle: "none" }),
+      reject: async () => {},
+    };
+    const exec = makeExec({
+      fail: new Set(),
+      calls: [],
+      dirty: false,
+      qaWrites: false,
+      headSha: "abc",
+      ciResponses: [],
+      ciLogs: {},
+      prState: "OPEN",
+      prMerge: [],
+      mergeTreeOutput: "",
+      ignoredDirs: "",
+    });
+    const engine = new Engine(
+      {
+        config: cfg,
+        tracker,
+        sessions,
+        exec,
+        store,
+        clock,
+        log: () => {},
+        env: { PATH: "/bin" },
+        sleep: async () => {},
+        stopped: () => false,
+        forge: {} as never,
+        workspace: {} as never,
+      },
+      (host) => ({
+        flows: { dev: devFlow(host), research: devFlow(host), design: devFlow(host) },
+        todo: idleIntake,
+        plan: new PlanFlow(host),
+        pr: new PrFlow(host),
+      }),
+    );
+
+    await engine.step();
+    expect(turnCalls).toBe(1);
+    store.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

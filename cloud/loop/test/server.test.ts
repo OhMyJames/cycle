@@ -481,6 +481,39 @@ describe("loop/notices/list", () => {
     );
     expect(notices.filter((n) => n.key === "CYC-31")).toHaveLength(1);
   });
+
+  test("stale heartbeats skip waitingOn person and idle, while session and legacy plain-text heartbeats still report stuck (CYC-600)", async () => {
+    const startClock = clock;
+    const activeSession = run("CYC-32", { phase: "qa", qaSessionId: "s-32-qa" });
+    const waitingPerson = run("CYC-33", { phase: "dev", devSessionId: "s-33-dev" });
+    const waitingIdle = run("CYC-34", { phase: "dev", devSessionId: "s-34-dev" });
+    const legacyBeat = run("CYC-35", { phase: "ci", devSessionId: "s-35-dev" });
+    for (const r of [activeSession, waitingPerson, waitingIdle, legacyBeat]) await store.save(r);
+
+    store.beat(
+      "CYC-32",
+      JSON.stringify({ phase: "qa", waitingOn: "session", deadline: "2026-11-26T10:35:00.000Z" }),
+    );
+    store.beat("CYC-33", JSON.stringify({ phase: "dev", waitingOn: "person", deadline: null }));
+    store.beat("CYC-34", JSON.stringify({ phase: "dev", waitingOn: "idle", deadline: null }));
+    store.beat("CYC-35", "Waiting for CI checks");
+
+    // Advance 20 minutes past STALE_HEARTBEAT_MS (15m).
+    clock = startClock + 20 * 60_000;
+    const { notices } = LoopNoticesListResultSchema.parse(
+      (await call("loop/notices/list", { project: "CYC" })).result,
+    );
+    const stuckKeys = notices.filter((n) => n.kind === "stuck").map((n) => n.key);
+    expect(stuckKeys).toContain("CYC-32");
+    expect(stuckKeys).toContain("CYC-35");
+    expect(stuckKeys).not.toContain("CYC-33");
+    expect(stuckKeys).not.toContain("CYC-34");
+
+    // Clean up runs so later tests see a clean board/notices state.
+    for (const r of [activeSession, waitingPerson, waitingIdle, legacyBeat]) {
+      await store.save({ ...r, phase: "done" });
+    }
+  });
 });
 
 describe("loop/intents/retry", () => {

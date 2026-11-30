@@ -29,7 +29,7 @@ import {
   type StepResult,
   saveWith,
 } from "./flow.ts";
-import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./heartbeat.ts";
+import { deadlineFor, recordHeartbeat, startTurnHeartbeat, WORKER_BEAT_KEY } from "./heartbeat.ts";
 import { goOwn, openOwn } from "./own.ts";
 import { stopIfMoved, waitingForBlockers } from "./person.ts";
 import { Reconciler, writeIntent } from "./reconcile.ts";
@@ -520,13 +520,14 @@ export class Engine {
     const { config, store } = this.#d;
     for (let resend = 0; ; resend++) {
       this.#activeSessions.set(key, sessionId);
-      recordHeartbeat(store, key, {
+      const payload = {
         phase: context.role,
-        waitingOn: "session",
+        waitingOn: "session" as const,
         deadline: deadlineFor("session", this.#d.clock.now(), config),
-      });
+      };
+      const onActivity = startTurnHeartbeat(store, key, payload, this.#d.clock);
       const result = await this.#d.sessions
-        .turn(sessionId, prompt, { ...context, run: key })
+        .turn(sessionId, prompt, { ...context, run: key, onActivity })
         .finally(() => this.#activeSessions.delete(key));
       if (result.interrupted !== true || result.timedOut) return result;
       if (resend >= config.maxInterruptRetries)
