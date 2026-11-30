@@ -13,12 +13,21 @@ import {
   search,
 } from "@cycle/protocol";
 import { workspaceFile, workspaceStatus } from "../diff.ts";
-import { INVALID_PARAMS, RpcError } from "../errors.ts";
+import { INVALID_PARAMS, RpcError, sessionNotFound } from "../errors.ts";
 import { searchFiles } from "../files.ts";
 import { listFolders } from "../folders.ts";
-import { listFolder, readFile } from "../fs.ts";
+import { listFolder, readArtifactFile, readFile } from "../fs.ts";
 import { ignoredNames } from "../git.ts";
 import { type Core, cycleOn } from "./core.ts";
+
+/** The session's read-only artifact directory, from the index without loading its log (docs/protocol.md §8). */
+const artifactDirOf = (core: Core, sessionId: string): string | undefined => {
+  const entry = core.index.get(sessionId);
+  const loaded = core.sessions.get(sessionId);
+  if (entry === undefined || loaded?.closed === true) throw sessionNotFound(sessionId);
+  const active = loaded?.entry ?? entry;
+  return core.agents.get(active.agent)?.sessionArtifactDir?.(active.agentSessionId);
+};
 
 export const registerFiles = (app: AgentApp, core: Core): void => {
   const cycle = cycleOn(app, core.log);
@@ -51,7 +60,11 @@ export const registerFiles = (app: AgentApp, core: Core): void => {
       ignoredNames(dir, names, trusted),
     ),
   );
-  cycle(fsRead, (params) => readFile(core.cwdOf(params.sessionId), params.path, params.offset));
+  cycle(fsRead, (params) =>
+    params.scope === "artifact"
+      ? readArtifactFile(artifactDirOf(core, params.sessionId), params.path, params.offset)
+      : readFile(core.cwdOf(params.sessionId), params.path, params.offset),
+  );
   cycle(diffStatus, (params) => workspaceStatus(core.cwdOf(params.sessionId), trusted));
   cycle(diffFile, (params) => workspaceFile(core.cwdOf(params.sessionId), params.path, trusted));
 };

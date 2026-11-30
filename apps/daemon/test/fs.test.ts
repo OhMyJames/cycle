@@ -7,6 +7,7 @@ import {
   confine,
   listFolder,
   looksLikeText,
+  readArtifactFile,
   readFile,
   segmentsOf,
 } from "../src/fs.ts";
@@ -169,4 +170,91 @@ test("UTF-8 is cut only between characters, and a character cut off at the end o
   expect(characterBoundary(new TextEncoder().encode("abc"))).toBe(3);
   expect(looksLikeText(euro.subarray(0, 3))).toBe(true);
   expect(looksLikeText(new Uint8Array([0x61, 0]))).toBe(false);
+});
+
+test("artifact reads are confined to the session's own artifact directory", async () => {
+  const brain = join(outside, ".gemini", "antigravity-cli", "brain");
+  const mine = join(brain, "session-a");
+  const other = join(brain, "session-b");
+  await mkdir(other, { recursive: true });
+  await writeFile(join(outside, "secrets.env"), "TOKEN=secret");
+  await writeFile(join(other, "other-plan.md"), "# Other");
+
+  // Missing / invalid artifactDir config -> -32602 no_artifact_dir.
+  await expect(readArtifactFile(undefined, "plan.md")).rejects.toMatchObject(
+    refusal("no_artifact_dir"),
+  );
+  await expect(readArtifactFile("relative/dir", "plan.md")).rejects.toMatchObject(
+    refusal("no_artifact_dir"),
+  );
+  await expect(readArtifactFile(`${mine}\0x`, "plan.md")).rejects.toMatchObject(
+    refusal("no_artifact_dir"),
+  );
+
+  // Artifact directory not yet created on disk -> -32002, while path traversal is still -32602 invalid_path.
+  await expect(readArtifactFile(mine, "plan.md")).rejects.toMatchObject({ code: -32002 });
+  await expect(readArtifactFile(mine, "../session-b/other-plan.md")).rejects.toMatchObject(
+    refusal("invalid_path"),
+  );
+
+  // Create this session's artifact directory with text, nested image, and in-dir symlink.
+  await mkdir(join(mine, "assets"), { recursive: true });
+  await writeFile(join(mine, "plan.md"), "# Migration Plan\nLine 2\n");
+  await writeFile(join(mine, "assets", "chart.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+  await symlink(join(mine, "plan.md"), join(mine, "latest.md"));
+
+  expect(await readArtifactFile(mine, "plan.md")).toMatchObject({
+    kind: "text",
+    path: "plan.md",
+    text: "# Migration Plan\nLine 2\n",
+    offset: 0,
+    next: null,
+  });
+  expect(await readArtifactFile(mine, "assets/chart.png")).toMatchObject({
+    kind: "image",
+    path: "assets/chart.png",
+    mimeType: "image/png",
+    data: "iVBORw==",
+  });
+  expect(await readArtifactFile(mine, "latest.md")).toMatchObject({
+    kind: "text",
+    path: "latest.md",
+    text: "# Migration Plan\nLine 2\n",
+  });
+
+  // Missing file inside artifact dir -> -32002; directory or empty path -> not_a_file.
+  await expect(readArtifactFile(mine, "missing.md")).rejects.toMatchObject({ code: -32002 });
+  await expect(readArtifactFile(mine, "assets")).rejects.toMatchObject(refusal("not_a_file"));
+  await expect(readArtifactFile(mine, "")).rejects.toMatchObject(refusal("not_a_file"));
+
+  // Traversal and absolute paths are refused.
+  for (const bad of [
+    "../session-b/other-plan.md",
+    "../../../secrets.env",
+    "/etc/passwd",
+    "./plan.md",
+    "assets//chart.png",
+    "plan.md\0",
+  ]) {
+    await expect(readArtifactFile(mine, bad)).rejects.toMatchObject(refusal("invalid_path"));
+  }
+
+  // Symlink escapes to another session, parent home, or through a linked directory are refused.
+  await symlink(join(other, "other-plan.md"), join(mine, "escape-session.md"));
+  await symlink(join(outside, "secrets.env"), join(mine, "escape-home.env"));
+  await symlink(other, join(mine, "escape-dir"));
+  await expect(readArtifactFile(mine, "escape-session.md")).rejects.toMatchObject(
+    refusal("outside"),
+  );
+  await expect(readArtifactFile(mine, "escape-home.env")).rejects.toMatchObject(refusal("outside"));
+  await expect(readArtifactFile(mine, "escape-dir/other-plan.md")).rejects.toMatchObject(
+    refusal("outside"),
+  );
+
+  // A symlinked artifact root itself is refused so it cannot point at another session.
+  const linkedRoot = join(brain, "session-symlink");
+  await symlink(other, linkedRoot);
+  await expect(readArtifactFile(linkedRoot, "other-plan.md")).rejects.toMatchObject(
+    refusal("outside"),
+  );
 });

@@ -2,8 +2,8 @@
 // piece at a time, read-only, and never outside the folder. Every request finds the real path again: the agent runs
 // commands here, so a link looked at a moment ago may lead elsewhere now.
 import { constants, type Dirent, type Stats } from "node:fs";
-import { type FileHandle, open, readdir, realpath, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { type FileHandle, lstat, open, readdir, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { FS_LIMITS, type FsEntry, type FsList, type FsRead } from "@cycle/protocol";
 import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
 import { within } from "./trust-file.ts";
@@ -203,6 +203,7 @@ export const withFileInside = async <T>(
   use: (handle: FileHandle, opened: Stats) => Promise<T>,
 ): Promise<T> => {
   const { root, real } = await confine(cwd, path);
+  if (real === root) throw refused(path, "not_a_file", "That is not a file");
   let handle: FileHandle;
   try {
     // Not blocking: a pipe would wait for a writer before it even opened.
@@ -254,3 +255,31 @@ export const readFile = (cwd: string, path: string, offset = 0): Promise<FsRead>
     const next = offset + end < size ? offset + end : null;
     return { ...head, kind: "text", text, offset, next };
   });
+
+/**
+ * A file inside a session's read-only artifact directory (docs/protocol.md §8 "浏览和预览文件"): the same confinement,
+ * no-follow open, and post-open identity checks as `readFile`, while refusing sessions with no artifact directory or a
+ * symlinked artifact root.
+ */
+export const readArtifactFile = async (
+  artifactDir: string | undefined,
+  path: string,
+  offset = 0,
+): Promise<FsRead> => {
+  if (artifactDir === undefined || !isAbsolute(artifactDir) || artifactDir.includes("\0"))
+    throw refused(path, "no_artifact_dir", "This session has no artifact directory");
+  // Check path shape before touching the filesystem so `..` or absolute paths never report `-32002`.
+  segmentsOf(path);
+  let rootInfo: Stats;
+  try {
+    rootInfo = await lstat(artifactDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw notFound(path);
+    throw refused(path, "unreadable", "It cannot be read");
+  }
+  if (rootInfo.isSymbolicLink())
+    throw refused(path, "outside", "That is outside the session's artifact directory");
+  if (!rootInfo.isDirectory()) throw notFound(path);
+  return readFile(artifactDir, path, offset);
+};
