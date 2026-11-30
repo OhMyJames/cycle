@@ -5,11 +5,11 @@ description: Work with Clawdot's Itsaplan project tracker (plan.ops.shrimpdot.ai
 
 # Itsaplan
 
-Itsaplan is the team's issue tracker. Its MCP server is the Cycle connector named `plan` (https://plan.ops.shrimpdot.ai/api/mcp); its tools are the ones whose names look like `get_issue_by_number`, `update_issue`, `add_comment`. The connector's address ends in `?tools=catalog`: the server lists 13 tools, not its default 230, and reaches the rest through `discover` (see below). If the connector was made without it, the full list arrives instead and every tool can be called directly.
+Itsaplan is the team's issue tracker. Its MCP server `plan` (https://plan.ops.shrimpdot.ai/api/mcp) comes with this plugin and is served through Cycle's connector gateway, which keeps the API key (the plugin asks for `PLAN_API_KEY`; there is no OAuth sign-in); its tools are the ones whose names look like `get_issue_by_number`, `update_issue`, `add_comment`. The connector's address ends in `?tools=catalog`: the server lists 13 tools, not its default 230, and reaches the rest through `discover` (see below). If the server was made without it, the full list arrives instead and every tool can be called directly.
 
 The server sends its own instructions when it connects. They are the authority on how the tools behave; if they say something different from this skill, follow them. This skill is what a teammate should know before starting.
 
-If there are no such tools, the connector is off or missing: tell the user to check Settings → Connectors in Cycle. Do not ask for, paste or write an API key anywhere.
+If there are no such tools, the plugin is off or the `plan` connector has no API key yet: tell the user to check Settings → Plugins, and to fill in `PLAN_API_KEY` under Settings → Connectors in Cycle. Do not ask for, paste or write an API key anywhere.
 
 ## Catalog mode: tools that are not listed
 

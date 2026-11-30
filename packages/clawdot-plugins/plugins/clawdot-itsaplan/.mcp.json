@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "plan": {
+      "type": "http",
+      "url": "https://plan.ops.shrimpdot.ai/api/mcp?tools=catalog",
+      "headers": {
+        "Authorization": "Bearer ${PLAN_API_KEY}"
+      }
+    }
+  }
+}
