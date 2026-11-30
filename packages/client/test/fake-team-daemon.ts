@@ -17,6 +17,7 @@ import {
 export const teamDaemon = async (dir: string) => {
   let creds: TeamCredentials | null = null;
   const received: unknown[] = [];
+  const refreshes: unknown[] = [];
   const clients: { notify: (method: string, params: unknown) => Promise<void> }[] = [];
   const status = (): TeamStatus => ({
     state: creds === null ? "disconnected" : "connected",
@@ -67,10 +68,17 @@ export const teamDaemon = async (dir: string) => {
     changed();
     return status();
   });
-  app.onRequest(teamRefresh.name as `_${string}`, teamRefresh.params, async () => {
+  app.onRequest(teamRefresh.name as `_${string}`, teamRefresh.params, async (request) => {
+    refreshes.push(request.params);
     changed();
     return status();
   });
+
+  const notifyAuthNeeded = (params: unknown) => {
+    for (const client of clients) {
+      void client.notify(NOTIFICATIONS.gatewayAuthNeeded, params).catch(() => {});
+    }
+  };
 
   const socket = join(dir, "team.sock");
   const server = await listenUnix({
@@ -82,5 +90,5 @@ export const teamDaemon = async (dir: string) => {
       });
     },
   });
-  return { socket, received, close: () => server.close() };
+  return { socket, received, refreshes, notifyAuthNeeded, close: () => server.close() };
 };

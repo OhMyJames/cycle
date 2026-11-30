@@ -8,12 +8,34 @@ export type TeamState = (typeof TEAM_STATES)[number];
 /** Why they are not connected: a fixed word, never an error's text. */
 export const TEAM_REASONS = [
   "unauthorized",
+  "account_disabled",
   "unreachable",
+  "rate_limited",
+  "budget_exceeded",
+  "not_configured",
   "gateway_error",
   "empty_catalog",
+  "renewal_throttled",
   "other",
 ] as const;
 export type TeamReason = (typeof TEAM_REASONS)[number];
+
+/** Why the daemon asked the client for fresh gateway auth: fixed words only, never error text. */
+export const GATEWAY_AUTH_NEEDED_REASONS = ["unauthorized", "account_disabled"] as const;
+export type GatewayAuthNeededReason = (typeof GATEWAY_AUTH_NEEDED_REASONS)[number];
+
+/** Which daemon call met the auth failure. */
+export const GATEWAY_AUTH_NEEDED_SOURCES = ["refresh", "inference"] as const;
+export type GatewayAuthNeededSource = (typeof GATEWAY_AUTH_NEEDED_SOURCES)[number];
+
+/**
+ * Params of `_cycle/gateway_auth_needed` (docs/protocol.md §10 / §18). Never holds a token, URL, or error message.
+ */
+export const GatewayAuthNeededSchema = z.object({
+  reason: z.enum(GATEWAY_AUTH_NEEDED_REASONS),
+  source: z.enum(GATEWAY_AUTH_NEEDED_SOURCES),
+});
+export type GatewayAuthNeeded = z.infer<typeof GatewayAuthNeededSchema>;
 
 export const TeamModelSummarySchema = z.object({
   /** The gateway's own id, such as `magpie/gpt-6.1-sol`. */
@@ -83,5 +105,9 @@ export const teamClear = cycleMethod(
   TeamStatusSchema,
 );
 
-/** Reads the catalog again with the saved key. */
-export const teamRefresh = cycleMethod("_cycle/team/refresh", z.object({}), TeamStatusSchema);
+/** Reads the catalog again with the saved gateway credential; `force` bypasses the cloud gateway's catalog cache. */
+export const teamRefresh = cycleMethod(
+  "_cycle/team/refresh",
+  z.object({ force: z.boolean().optional() }),
+  TeamStatusSchema,
+);

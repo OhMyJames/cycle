@@ -354,15 +354,20 @@ export const EVENTS = {
     state: z.enum(["connected", "reconnecting", "closed"]),
   }),
 
-  /** The team models of a location were read from the company gateway (CYC-302). Fixed words; never a model id, URL or error text. */
+  /** The team models of a location were read from the company gateway (CYC-302 / CYC-586). Fixed words; never a model id, URL or error text. */
   team_models_synced: o({
     result: z.enum(["ok", "error"]),
     reason: z.enum([
       "none",
       "unauthorized",
+      "account_disabled",
       "unreachable",
+      "rate_limited",
+      "budget_exceeded",
+      "not_configured",
       "gateway_error",
       "empty_catalog",
+      "renewal_throttled",
       "other",
     ]),
     trigger: z.enum(["auto", "reconnect", "refresh"]),

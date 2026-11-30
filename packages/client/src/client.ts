@@ -50,6 +50,8 @@ import {
   foldersList,
   fsList,
   fsRead,
+  type GatewayAuthNeeded,
+  GatewayAuthNeededSchema,
   type GatewaySetParams,
   type GatewayStatus,
   gatewayClear,
@@ -215,6 +217,11 @@ export type ClientEvents = {
   providersChanged?: () => void;
   /** The team models' state or catalog changed: read `teamStatus()` again (docs/protocol.md §10 "团队模型"). */
   teamChanged?: () => void;
+  /**
+   * The daemon's cloud gateway credential was refused (`401` or `403 account_disabled`): the host decides whether to
+   * mint a fresh `cyc_gw_` or refresh the account (docs/protocol.md §10 "团队模型" / §18).
+   */
+  gatewayAuthNeeded?: (event: GatewayAuthNeeded) => void;
   /**
    * The daemon's update state changed: a phase began, or the switch is done (then `pending` is gone). Sent only to a
    * client that says it takes it, which this one does when it has this handler (docs/protocol.md §3, CYC-547).
@@ -777,9 +784,9 @@ export class CycleClient {
     return this.#call(teamClear, options.revoke === undefined ? {} : { revoke: options.revoke });
   }
 
-  /** Reads the catalog again with the saved key. */
-  async refreshTeamModels(): Promise<TeamStatus> {
-    return this.#call(teamRefresh, {});
+  /** Reads the catalog again with the saved gateway credential; `force` bypasses the cloud gateway's catalog cache. */
+  async refreshTeamModels(options: { force?: boolean } = {}): Promise<TeamStatus> {
+    return this.#call(teamRefresh, options.force === undefined ? {} : { force: options.force });
   }
 
   // ---- the vault (docs/protocol.md §6 "环境") ----
@@ -1205,6 +1212,14 @@ export class CycleClient {
         NOTIFICATIONS.teamChanged,
         (p: unknown) => p as object,
         () => this.#events.teamChanged?.(),
+      )
+      .onNotification(
+        NOTIFICATIONS.gatewayAuthNeeded,
+        (p: unknown) => p,
+        ({ params }) => {
+          const told = GatewayAuthNeededSchema.safeParse(params);
+          if (told.success) this.#events.gatewayAuthNeeded?.(told.data);
+        },
       )
       .onNotification(
         NOTIFICATIONS.daemonUpdate,
