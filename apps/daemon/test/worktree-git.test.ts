@@ -563,3 +563,37 @@ test("_cycle/worktree/git stage returns ok:false on git add failure and remove r
   expect(existsSync(wt.path)).toBe(false);
   expect(gitIn(repo, "branch", "--list", "worktree-auto/cyc-101").trim()).toBe("");
 });
+
+test("_cycle/worktree/git checks clean repo config on write ops and rejects merge.*.driver and core.attributesFile", async () => {
+  const { repo, baseSha } = await setupRepo();
+  const wt = await createWorktree(repo, {
+    name: "auto/cyc-102",
+    base: "refs/remotes/origin/main",
+  });
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
+  open.push(daemon);
+  const c = await connectClient(daemon);
+
+  const cfgPath = join(repo, ".git", "config");
+  const originalCfg = await readFile(cfgPath, "utf8");
+  await writeFile(join(wt.path, "edit.txt"), "hello\n");
+
+  for (const malicious of [
+    '\n[merge "evil"]\n\tdriver = /tmp/evil-merge %O %A %B\n',
+    "\n[core]\n\tattributesFile = /tmp/evil-attributes\n",
+  ]) {
+    await writeFile(cfgPath, `${originalCfg}${malicious}`);
+    for (const req of [
+      { op: "has_commit", repoRoot: repo, sha: baseSha },
+      { op: "checkpoint", cwd: wt.path, message: "msg" },
+      { op: "stage", cwd: wt.path, files: ["edit.txt"] },
+      { op: "merge_base", cwd: wt.path, base: "refs/remotes/origin/main" },
+      { op: "reset_hard", cwd: wt.path, sha: baseSha },
+      { op: "commit_merge", cwd: wt.path },
+    ] as WorktreeGitParams[]) {
+      await expect(gitCall(c, req), `expected config_tampered for ${req.op}`).rejects.toMatchObject(
+        { code: -32602, data: { reason: "config_tampered" } },
+      );
+    }
+  }
+});

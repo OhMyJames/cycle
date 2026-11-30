@@ -126,30 +126,28 @@ test("_cycle/worktree/verify redacts credentials in output and terminates timed-
     argv: [
       "bun",
       "-e",
-      `const child = Bun.spawn(["bun", "-e", "setInterval(() => {}, 1000)"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-       await Bun.write(${JSON.stringify(pidFile)}, String(child.pid));
+      `import { writeFileSync } from "node:fs";
+       const child = Bun.spawn(["bun", "-e", "setInterval(() => {}, 1000)"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+       writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
        await new Promise(() => {});`,
     ],
-    timeoutMs: 400,
+    timeoutMs: 1_500,
   });
   expect(timed.timedOut).toBe(true);
   expect(timed.code).not.toBe(0);
   // Give the OS a moment to reap the killed grandchild.
   await Bun.sleep(150);
-  const pidText = await Bun.file(pidFile)
-    .text()
-    .catch(() => "");
-  if (pidText !== "") {
-    const pid = Number(pidText.trim());
-    let alive = false;
-    try {
-      process.kill(pid, 0);
-      alive = true;
-    } catch {
-      alive = false;
-    }
-    expect(alive).toBe(false);
+  const pidText = await Bun.file(pidFile).text();
+  const pid = Number(pidText.trim());
+  expect(Number.isInteger(pid) && pid > 0).toBe(true);
+  let alive = false;
+  try {
+    process.kill(pid, 0);
+    alive = true;
+  } catch {
+    alive = false;
   }
+  expect(alive).toBe(false);
 });
 
 test("_cycle/worktree/verify rejects non-allowlisted commands, main checkout, and unmanaged paths", async () => {
@@ -248,4 +246,33 @@ test("_cycle/worktree/verify keeps partial output and reaps grandchild when gran
     alive = false;
   }
   expect(alive).toBe(false);
+}, 15_000);
+
+test("_cycle/worktree/verify does not report timedOut when command exits cleanly before deadline while grandchild holds stdout open", async () => {
+  const { wt } = await setupWorktree();
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fakeAgent().definition] });
+  open.push(daemon);
+  const c = await connectClient(daemon);
+
+  // Command exits 0 well before the 600 ms deadline, while its grandchild holds stdout open across the 2 s grace wait.
+  // The timeout timer must be cleared on `proc.exited` so the grace wait cannot flip `timedOut` to true.
+  const res = await verifyCall(c, {
+    cwd: wt.path,
+    runKey: "CYC-594-exit-race",
+    argv: [
+      "bun",
+      "-e",
+      `Bun.spawn(["bun", "-e", "setInterval(() => {}, 1000)"], {
+         stdin: "ignore",
+         stdout: "inherit",
+         stderr: "inherit",
+       });
+       console.log("exiting cleanly");
+       process.exit(0);`,
+    ],
+    timeoutMs: 600,
+  });
+  expect(res.code).toBe(0);
+  expect(res.timedOut).toBe(false);
+  expect(res.output).toContain("exiting cleanly");
 }, 15_000);

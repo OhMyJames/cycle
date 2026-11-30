@@ -3,6 +3,7 @@
 // session that reads the exported state and answers with a diagnosis, which is written as an `operator` Notice.
 // Its `<action>` blocks are validated here (`actions.ts`); a rejected one is recorded as an event.
 
+import { WORKTREE_CONTEXT_MAX_BYTES, WORKTREE_CONTEXT_MAX_FILES } from "@cycle/protocol";
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
 import { SqliteStore } from "../db/store.ts";
 import type { StepResult } from "../engine/flow.ts";
@@ -18,7 +19,7 @@ import { computeStats } from "../stats.ts";
 import type { Config, Sessions } from "../types.ts";
 import { type OperatorAction, validateOperatorAction } from "./actions.ts";
 import { executeOperatorAction } from "./execute.ts";
-import { buildExportFiles, exportDirOf, writeExport } from "./export.ts";
+import { buildBoundedExportFiles, exportDirOf, writeExport } from "./export.ts";
 
 /** How often the wake conditions are looked at: every worker asks, the store is read at most this often. */
 const LOOK_EVERY_MS = 15_000;
@@ -286,8 +287,25 @@ export class Operator {
       };
       let exportDir: string;
       if (stageContext !== undefined) {
-        const files = await buildExportFiles(exportInput);
-        exportDir = await stageContext(contextScope, files);
+        const built = await buildBoundedExportFiles({
+          ...exportInput,
+          maxBytes: WORKTREE_CONTEXT_MAX_BYTES,
+          maxFiles: WORKTREE_CONTEXT_MAX_FILES,
+        });
+        if (built.trimmed) {
+          log(
+            `operator export trimmed to fit daemon context limit (${built.beforeBytes} -> ${built.afterBytes} bytes, omitted runs=${built.omittedRuns}, events=${built.omittedEvents}, eventFiles=${built.omittedEventFiles}, notices=${built.omittedNotices})`,
+          );
+          await store.event("operator", "operator_export_trimmed", {
+            beforeBytes: built.beforeBytes,
+            afterBytes: built.afterBytes,
+            omittedRuns: built.omittedRuns,
+            omittedEvents: built.omittedEvents,
+            omittedEventFiles: built.omittedEventFiles,
+            omittedNotices: built.omittedNotices,
+          });
+        }
+        exportDir = await stageContext(contextScope, built.files);
         stagedOnDaemon = true;
       } else {
         exportDir = await writeExport({ ...exportInput, stateDir: config.stateDir });

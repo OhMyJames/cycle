@@ -64,7 +64,7 @@ export const daemonWorkspace = (deps: {
   stateDir: string;
   delivery?: DaemonDeliveryConfig;
   /** Optional observer invoked when `push` detects paths matching `guard/floor.ts` inside `delivery.git`. */
-  onFloorHit?: (hits: string[], branch: string) => void;
+  onFloorHit?: (hits: string[], branch: string, headSha: string) => void;
 }): Workspace => {
   const { client, exec, env, repoRoot, stateDir, delivery, onFloorHit } = deps;
   const baseBranch = deps.baseBranch ?? "main";
@@ -130,10 +130,28 @@ export const daemonWorkspace = (deps: {
     return res.code === 0;
   };
 
+  const isAncestorInDelivery = async (
+    ancestor: string,
+    descendant: string,
+    timeoutMs: number,
+  ): Promise<boolean> => {
+    if (delivery === undefined || !SHA.test(ancestor) || !SHA.test(descendant)) return false;
+    const res = await gitControl(timeoutMs, [
+      "--git-dir",
+      delivery.repo.dir,
+      "merge-base",
+      "--is-ancestor",
+      ancestor,
+      descendant,
+    ]);
+    return res.code === 0;
+  };
+
   /**
    * Synchronizes `refName` (resolved to `targetSha`) from control-plane `delivery.git` to daemon's `repoRoot`.
-   * Zero-byte update when daemon already has `targetSha`; otherwise builds an incremental bundle against daemon's
-   * known `prerequisiteRef` (falling back to a full bundle if no common prerequisite exists).
+   * Zero-byte update when daemon already has `targetSha` (skipping rewind when daemon's ref is already ahead);
+   * otherwise builds an incremental bundle against daemon's known `prerequisiteRef`. Fails clearly instead of falling
+   * back to a full-history bundle when no common prerequisite exists in `delivery.git`.
    */
   const syncRefToDaemon = async (input: {
     refName: string;
@@ -157,6 +175,13 @@ export const daemonWorkspace = (deps: {
         if (prerequisiteRef === refName && has.refSha === targetSha) {
           return { code: 0, output: "", timedOut: false };
         }
+        if (
+          prerequisiteRef === refName &&
+          has.refSha !== null &&
+          (await isAncestorInDelivery(targetSha, has.refSha, timeoutMs))
+        ) {
+          return { code: 0, output: "", timedOut: false };
+        }
         await client.worktreeGit({
           op: "import_bundle",
           repoRoot,
@@ -166,34 +191,33 @@ export const daemonWorkspace = (deps: {
         return { code: 0, output: "", timedOut: false };
       }
 
+      if (has.refSha === null || !(await hasCommitInDelivery(has.refSha, timeoutMs))) {
+        return {
+          code: 1,
+          output: `无法增量同步 ${refName}：daemon 仓库当前基准引用 ${prerequisiteRef}（${has.refSha ?? "缺失"}）不在控制面 delivery.git 中，已拒绝全量打包；请重新同步 daemon 仓库基准`,
+          timedOut: false,
+        };
+      }
+
       return await withTempBundle("down", async (tmpFile) => {
-        let bundled: Out | undefined;
-        if (
-          has.refSha !== null &&
-          has.refSha !== targetSha &&
-          (await hasCommitInDelivery(has.refSha, timeoutMs))
-        ) {
-          bundled = await gitControl(timeoutMs, [
-            "--git-dir",
-            delivery.repo.dir,
-            "bundle",
-            "create",
-            tmpFile,
-            `^${has.refSha}`,
-            refName,
-          ]);
+        const bundled = await gitControl(timeoutMs, [
+          "--git-dir",
+          delivery.repo.dir,
+          "bundle",
+          "create",
+          tmpFile,
+          `^${has.refSha}`,
+          refName,
+        ]);
+        if (bundled.code !== 0 || bundled.timedOut) {
+          return bundled.timedOut
+            ? bundled
+            : {
+                code: 1,
+                output: `增量打包 ${has.refSha}..${refName} 失败（已拒绝全量打包）：${bundled.output.trim()}`,
+                timedOut: false,
+              };
         }
-        if (bundled === undefined || bundled.code !== 0) {
-          bundled = await gitControl(timeoutMs, [
-            "--git-dir",
-            delivery.repo.dir,
-            "bundle",
-            "create",
-            tmpFile,
-            refName,
-          ]);
-        }
-        if (bundled.code !== 0 || bundled.timedOut) return bundled;
         const info = await stat(tmpFile);
         if (info.size > WORKTREE_BUNDLE_MAX_BYTES) {
           return {
@@ -340,8 +364,9 @@ export const daemonWorkspace = (deps: {
           tmpFile,
         ]);
         if (verified.code !== 0 && !verified.timedOut) {
-          // A fresh delivery.git (e.g. after restart) may not have fetched baseBranch yet; refresh once and retry.
-          const refreshed = await fetchDeliveryMain(at.timeoutMs);
+          // A fresh delivery.git (e.g. after restart) may not have fetched baseBranch yet; refresh once under the
+          // same repo lock as `fetchMain`/`fetchPrBranch` so concurrent fetches never collide on ref locks.
+          const refreshed = await withRepoLock(repoRoot, () => fetchDeliveryMain(at.timeoutMs));
           if (refreshed.code === 0 && !refreshed.timedOut) {
             verified = await gitControl(at.timeoutMs, [
               "--git-dir",
@@ -402,7 +427,7 @@ export const daemonWorkspace = (deps: {
           .map((line) => line.trim())
           .filter((line) => line !== "");
         const hits = floorHits(files);
-        if (hits.length > 0) onFloorHit?.(hits, branch);
+        if (hits.length > 0) onFloorHit?.(hits, branch, exported.headSha);
       }
     }
 
@@ -470,13 +495,15 @@ export const daemonWorkspace = (deps: {
           ).output,
         "",
       ),
-    snapshot: (at) =>
-      soft(
-        async () =>
-          (await client.worktreeGit({ op: "snapshot", cwd: at.cwd, timeoutMs: at.timeoutMs }))
-            .snapshot,
-        "\n",
-      ),
+    async snapshot(at) {
+      try {
+        return (await client.worktreeGit({ op: "snapshot", cwd: at.cwd, timeoutMs: at.timeoutMs }))
+          .snapshot;
+      } catch {
+        // Unique sentinel per failed call so before/after tamper comparisons always fail closed.
+        return `snapshot-error:${randomBytes(8).toString("hex")}\n`;
+      }
+    },
     async status(at) {
       try {
         const r = await client.worktreeGit({ op: "status", cwd: at.cwd, timeoutMs: at.timeoutMs });
@@ -712,6 +739,9 @@ export const daemonWorkspace = (deps: {
     },
     async readText(cwd, relPath) {
       const r = await client.worktreeContext({ op: "read_text", cwd, path: relPath });
+      if (r.truncated) {
+        throw new Error(`文件过大已被截断，无法完整读取：${relPath}`);
+      }
       return r.content;
     },
     async checkPaths(cwd, paths) {

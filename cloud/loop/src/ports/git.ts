@@ -263,6 +263,7 @@ const checkDirective = (section: string, entry: string): string | undefined => {
   if (eq === -1) return undefined;
   const key = entry.slice(0, eq).trim().toLowerCase();
   if (key === "sshcommand") return "git config contains forbidden key core.sshCommand";
+  if (key === "attributesfile") return "git config contains forbidden key core.attributesFile";
   if (key === "insteadof" || key === "pushinsteadof") {
     return `git config contains forbidden key url.*.${key}`;
   }
@@ -272,6 +273,9 @@ const checkDirective = (section: string, entry: string): string | undefined => {
   }
   if (section === "include" || section === "includeif" || section === "filter") {
     return `git config contains forbidden directive in [${section}]`;
+  }
+  if (section === "merge" && key === "driver") {
+    return "git config contains forbidden key merge.*.driver";
   }
   if (section === "diff" && (key === "external" || key === "textconv" || key === "command")) {
     return key === "external"

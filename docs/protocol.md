@@ -1524,19 +1524,26 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
   - `commit_merge` `{cwd, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
   - `conflict_probe` `{cwd, base, timeoutMs?}` → `{op, files}`
 - **无凭据 Bundle 同步**:
-  - `import_bundle` `{repoRoot, bundleBase64?, refs: [{src, dst}], timeoutMs?}` → `{op, updated}`:将控制面生成的增量 `git bundle` 写入临时文件、经 `git bundle verify` 后无网络更新本地受管引用(`refs/remotes/origin/*`、`refs/loop-pr/*`、`refs/heads/loop-pr/*`;Loop 的 PR 同步写入 `refs/loop-pr/<name>` 以避免与已检出分支冲突)并删除临时文件;若目标提交已存在本地,可省略 `bundleBase64` 直接零字节更新受管引用。
-  - `export_bundle` `{cwd, baseRef, timeoutMs?}` → `{op, headSha, bundleBase64, changedFiles, commitSubjects}`:先校验仓库 `.git/config` 未被注入危险指令,再将 `<baseRef>..HEAD` 打成增量 bundle 返回;单次 bundle 上限 32 MiB(`WORKTREE_BUNDLE_MAX_BYTES`),超限以 `-32602`(`bundle_too_large`)拒绝。控制面在 `<stateDir>/delivery.git` 解包后暂存 `refs/loop/<branch>`,校验配置完整性与 `floor.ts` 路径底线后再推送 `<headSha>:refs/heads/<branch>`。
+  - `import_bundle` `{repoRoot, bundleBase64?, refs: [{src, dst}], timeoutMs?}` → `{op, updated}`:先校验仓库 `.git/config` 未被注入危险指令,再将控制面生成的增量 `git bundle` 写入临时文件、经 `git bundle verify` 后无网络更新本地受管引用(`refs/remotes/origin/*`、`refs/loop-pr/*`、`refs/heads/loop-pr/*`;Loop 的 PR 同步写入 `refs/loop-pr/<name>` 以避免与已检出分支冲突)并删除临时文件;若目标提交已存在本地,可省略 `bundleBase64` 直接零字节更新受管引用。
+  - `export_bundle` `{cwd, baseRef, timeoutMs?}` → `{op, headSha, bundleBase64, changedFiles, commitSubjects}`:先校验仓库 `.git/config` 未被注入危险指令(含 `merge.*.driver`、`core.attributesFile` 等;写工作区/索引类 `checkpoint`/`stage`/`merge_base`/`abort_merge`/`reset_hard`/`commit_merge`/`remove`/`has_commit` 亦在执行前校验),再将 `<baseRef>..HEAD` 打成增量 bundle 返回;单次 bundle 上限 32 MiB(`WORKTREE_BUNDLE_MAX_BYTES`),超限以 `-32602`(`bundle_too_large`)拒绝。控制面在 `<stateDir>/delivery.git` 解包后暂存 `refs/loop/<branch>`,校验配置完整性并在 `delivery.git` 做 `floor.ts` 路径底线告警检查(记录 `push_floor_hit` 事件及按 `(project, branch, headSha)` 去重的 supervisor 通知;强拦截仍在合并门禁执行)后再推送 `<headSha>:refs/heads/<branch>`。
 
 ### `_cycle/worktree/context`
 
 消除 Loop 控制面与 daemon 共享本地磁盘路径的假设,提供受控只读上下文暂存与工作区内安全文件检查:
 
-- `stage` `{scope, files}` → `{op, dir}`:在 `<dataDir>/executor-context/<scope>/` 写入只读文本文件(严格校验相对路径不含 `..`、`.`、反斜杠或控制字符,总大小不超过 4 MiB),返回供会话 `readRoots` 使用的目录路径。
+- `stage` `{scope, files}` → `{op, dir}`:在 `<dataDir>/executor-context/<scope>/` 写入只读文本文件(严格校验相对路径不含 `..`、`.`、反斜杠或控制字符,单 scope 上限 512 个文件与 4 MiB 总大小),返回供会话 `readRoots` 使用的目录路径。Loop 运营导出在超出预算时按「活跃/阻塞 run 与最新事件优先」裁剪并记录 `operator_export_trimmed` 事件。
 - `clean` `{scope}` → `{op, removed}`:清理 `<dataDir>/executor-context/<scope>/`。
-- `read_text` `{cwd, path, maxBytes?}` → `{op, content, truncated}`:在指定 worktree 内安全读取单个相对路径文本文件(上限 512 KiB),不跟随逃逸工作区的符号链接。
+- `read_text` `{cwd, path, maxBytes?}` → `{op, content, truncated}`:在指定 worktree 内安全读取单个相对路径文本文件(上限 512 KiB),不跟随逃逸工作区的符号链接。Loop 读取规范文件时若 `truncated: true` 直接报错,不静默使用半截内容。
 - `check_paths` `{cwd, paths}` → `{op, exists}`:批量校验相对路径在指定 worktree 内是否存在(不跟随逃逸符号链接)。
 
 ### 错误与安全边界
 
 - 校验拒绝返回 JSON-RPC `-32602`,`data.reason` 取自 `WORKTREE_EXEC_REASONS`:`not_a_repository`、`not_a_worktree`、`invalid_path`、`invalid_run_key`、`invalid_scope`、`command_not_allowed`、`bundle_too_large`、`invalid_bundle`、`config_tampered`、`not_found`、`too_large`。
 - 所有路径参数经 `realpath` 与工作区边界检查,拒绝符号链接逃逸与非受管目录访问;所有 git ref 拒绝前导 `-` 与控制字符。
+
+### 实现说明与偏差(CYC-594)
+
+- **相对原 Design 的等价调整**:原规划的远端 `Exec` 路由落地为 `Workspace` 接口的可选方法 `verify`(及 `stageContext`/`cleanContext`/`readText`/`checkPaths`);PR 同步写入 `refs/loop-pr/<name>`(而非 `refs/heads/loop-pr/<n>`)以避免与已检出分支冲突;推送在 `delivery.git` 暂存 `refs/loop/<branch>` 后推送 `<headSha>:refs/heads/<branch>`;`_cycle/worktree/verify` 的干净环境额外保留 `LC_ALL`、`TMPDIR` 与 `TZ`。
+- **路径底线职责**:推送前在 `delivery.git` 运行 `floor.ts` 检查属于告警/可观测性(写 `push_floor_hit` 事件及按 `(project, branch, headSha)` 去重的 supervisor 通知),强制人工合并仍由合并门禁执行。
+- **Codex `read-only` 沙箱限制**:Codex 的 9 个只读角色均进入原生 `read-only` 沙箱(禁止一切文件系统写入),且 `policy.ts` 对只读角色拒绝 `bun test` 与写操作升级;QA/Review 会话依赖 Loop 经 `_cycle/worktree/verify` 产出的确定性验证结果,不依赖在 Codex 沙箱内写临时文件或缓存。
+- **验收测试覆盖映射**:验收标准 4 的 Claude `PreToolUse` 守卫由 `harness/claude/test/loop-guard.test.ts` 覆盖,Codex `read-only` 模式由 `cloud/loop/test/sessions.test.ts` 覆盖(`harness/claude` 不跨越包边界导入 `cloud/loop`);验收标准 6 的配置校验与 daemon/local 上下文切换由 `cloud/loop/test/config-file.test.ts`、`cloud/loop/test/daemon-workspace.test.ts` 与 `cloud/loop/test/e2e-isolation.test.ts` 共同覆盖。

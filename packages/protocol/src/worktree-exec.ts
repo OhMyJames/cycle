@@ -9,6 +9,8 @@ export const WORKTREE_BUNDLE_MAX_BYTES = 32 * 1024 * 1024;
 export const WORKTREE_BUNDLE_MAX_BASE64 = Math.ceil(WORKTREE_BUNDLE_MAX_BYTES / 3) * 4;
 /** Maximum total UTF-8 byte size of staged read-only context files in one scope (4 MiB). */
 export const WORKTREE_CONTEXT_MAX_BYTES = 4 * 1024 * 1024;
+/** Maximum number of staged read-only context files in one scope. */
+export const WORKTREE_CONTEXT_MAX_FILES = 512;
 /** Maximum byte length readable via `_cycle/worktree/context` `read_text` (512 KiB). */
 export const WORKTREE_READ_TEXT_MAX_BYTES = 512 * 1024;
 /** Maximum timeout allowed for `_cycle/worktree/verify` and `_cycle/worktree/git` (240 minutes, matching Loop tuning). */
@@ -91,7 +93,10 @@ const ContextFilePathSchema = z
 
 const ContextFilesSchema = z
   .record(ContextFilePathSchema, z.string())
-  .refine((files) => Object.keys(files).length <= 512, "Too many staged context files")
+  .refine(
+    (files) => Object.keys(files).length <= WORKTREE_CONTEXT_MAX_FILES,
+    "Too many staged context files",
+  )
   .refine((files) => {
     let total = 0;
     for (const content of Object.values(files)) {

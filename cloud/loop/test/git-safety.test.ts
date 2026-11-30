@@ -85,6 +85,8 @@ test("inspectGitConfig rejects include, includeIf, insteadOf, pushurl, sshComman
     "[diff]\n\texternal = /tmp/evil-diff\n",
     '[diff "driver"]\n\ttextconv = id\n',
     '[diff "driver"]\n\tcommand = /tmp/evil-diff\n',
+    '[merge "evil"]\n\tdriver = /tmp/evil-merge %O %A %B\n',
+    "[core]\n\tattributesFile = /tmp/evil-attributes\n",
     '[branch "autosetupmerge\0x"]\n\trebase = false\n',
     "[unclosed\n\tfoo = bar\n",
   ]) {
@@ -631,3 +633,28 @@ test("workspace.diff produces a real unified diff under GIT_SAFE and ignores rep
   expect(guardedDiff).not.toContain("external diff died");
   expect(guardedDiff).not.toContain("evil-textconv");
 });
+
+test("runCommand clears its timeout timer on proc.exited before waiting for grandchild pipes", async () => {
+  const dir = await tempDir("loop-runner-race-");
+  const res = await runCommand(
+    [
+      "bun",
+      "-e",
+      `Bun.spawn(["bun", "-e", "setInterval(() => {}, 1000)"], {
+         stdin: "ignore",
+         stdout: "inherit",
+         stderr: "inherit",
+       });
+       console.log("runner ok");
+       process.exit(0);`,
+    ],
+    {
+      cwd: dir,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      timeoutMs: 600,
+    },
+  );
+  expect(res.code).toBe(0);
+  expect(res.timedOut).toBe(false);
+  expect(res.output).toContain("runner ok");
+}, 15_000);

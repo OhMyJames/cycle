@@ -414,6 +414,8 @@ export interface Sessions {
   ): Promise<TurnResult>;
   /** Cancels an in-flight turn for `sessionId` when supported (CYC-484). */
   cancel?(sessionId: string): Promise<boolean>;
+  /** Deletes a replaced or obsolete session on the daemon when supported (CYC-594). */
+  delete?(sessionId: string): Promise<void>;
   /**
    * The version the daemon has waiting to switch to once idle (docs/protocol.md §3, CYC-538), or null when none is
    * waiting. The loop then takes no new work item, so the daemon gets to idle. Null for a daemon that cannot say.

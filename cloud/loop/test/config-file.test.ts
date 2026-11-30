@@ -612,3 +612,158 @@ test("workspaceMode defaults to local, accepts daemon with repo.url, and rejects
     /repo\.url/,
   );
 });
+
+test("workspaceMode daemon stages operator export via context hook while local writes to stateDir", async () => {
+  const { existsSync } = await import("node:fs");
+  const { LoopApiHandler } = await import("../src/api.ts");
+  const { openLoopStore } = await import("../src/db/store.ts");
+  const { Operator } = await import("../src/operator/index.ts");
+  const { RunRecordSchema } = await import("../src/store.ts");
+  const { done, FakeSessions } = await import("./helpers.ts");
+
+  const makeApiProject = (stateDir: string, clock: Date) => {
+    const store = openLoopStore(stateDir, () => clock, false);
+    const project = {
+      projectKey: "CYC",
+      tracker: {
+        getProject: async () => ({
+          data: { columns: [{ id: 23, name: "Doing", stateType: "started", position: 0 }] },
+        }),
+        listRows: async () => [],
+        get: async () => {
+          throw new Error("unused");
+        },
+        listComments: async () => [],
+        moveToColumn: async () => {},
+        setLabelIds: async () => {},
+        comment: async () => {},
+      },
+      store,
+      labels: { auto: "auto", pending: "p", skip: "s" },
+      workers: 1,
+    };
+    return { store, project };
+  };
+
+  const clock = new Date("2026-11-30T11:00:00.000Z");
+  // Daemon mode stages export via workspace.stageContext and does not touch local stateDir/operator-export.
+  const daemonState = await mkdtemp(join(tmpdir(), "al-cfg-daemon-op-"));
+  const { store: dStore, project: dProject } = makeApiProject(daemonState, clock);
+  await dStore.save(
+    RunRecordSchema.parse({
+      key: "CYC-1",
+      kind: "dev",
+      issueId: 1,
+      issueNumber: 1,
+      title: "Stuck",
+      phase: "dev",
+      round: 1,
+      worktree: "/nonexistent/wt",
+      localBranch: null,
+      remoteBranch: "auto/cyc-1",
+      devSessionId: null,
+      qaSessionId: null,
+      replacedSessions: [],
+      blockedReason: null,
+      resumeFrom: null,
+      findings: null,
+      startedAt: clock.toISOString(),
+      updatedAt: clock.toISOString(),
+      dev: {},
+    }),
+  );
+  (dStore as import("../src/db/store.ts").SqliteStore).notice(
+    "CYC-1",
+    "stuck",
+    "stuck",
+    "stuck:CYC-1:1",
+  );
+  const staged: string[] = [];
+  const dSessions = new FakeSessions({
+    dev: [],
+    qa: [],
+    operator: [done("<diagnosis>ok</diagnosis>")],
+  });
+  const dOp = new Operator({
+    config: config({
+      repoRoot: "/nonexistent/repo",
+      stateDir: daemonState,
+      workspaceMode: "daemon",
+    }),
+    project: dProject,
+    handler: new LoopApiHandler({
+      version: "t",
+      startedAt: clock,
+      now: () => clock,
+      log: () => {},
+      projects: [dProject],
+    }),
+    sessions: dSessions,
+    workspace: {
+      stageContext: async (scope) => {
+        staged.push(scope);
+        return `/daemon/context/${scope}`;
+      },
+      cleanContext: async () => {},
+    },
+    now: () => clock,
+    log: () => {},
+  });
+  expect(await dOp.tick()).toBe(true);
+  expect(staged).toEqual(["operator-CYC"]);
+  expect(existsSync(join(daemonState, "operator-export"))).toBe(false);
+
+  // Local mode continues writing to local stateDir/operator-export.
+  const localState = await mkdtemp(join(tmpdir(), "al-cfg-local-op-"));
+  const { store: lStore, project: lProject } = makeApiProject(localState, clock);
+  await lStore.save(
+    RunRecordSchema.parse({
+      key: "CYC-2",
+      kind: "dev",
+      issueId: 2,
+      issueNumber: 2,
+      title: "Stuck local",
+      phase: "dev",
+      round: 1,
+      worktree: "/wt",
+      localBranch: null,
+      remoteBranch: "auto/cyc-2",
+      devSessionId: null,
+      qaSessionId: null,
+      replacedSessions: [],
+      blockedReason: null,
+      resumeFrom: null,
+      findings: null,
+      startedAt: clock.toISOString(),
+      updatedAt: clock.toISOString(),
+      dev: {},
+    }),
+  );
+  (lStore as import("../src/db/store.ts").SqliteStore).notice(
+    "CYC-2",
+    "stuck",
+    "stuck",
+    "stuck:CYC-2:1",
+  );
+  const lSessions = new FakeSessions({
+    dev: [],
+    qa: [],
+    operator: [done("<diagnosis>ok</diagnosis>")],
+  });
+  const lOp = new Operator({
+    config: config({ repoRoot: "/repo", stateDir: localState, workspaceMode: "local" }),
+    project: lProject,
+    handler: new LoopApiHandler({
+      version: "t",
+      startedAt: clock,
+      now: () => clock,
+      log: () => {},
+      projects: [lProject],
+    }),
+    sessions: lSessions,
+    now: () => clock,
+    log: () => {},
+  });
+  expect(await lOp.tick()).toBe(true);
+  expect(existsSync(join(localState, "operator-export", "runs.json"))).toBe(true);
+});

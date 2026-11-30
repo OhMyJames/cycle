@@ -313,6 +313,22 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
           'refusing to start: daemon does not support worktreeExec (required for workspaceMode "daemon")',
         );
       }
+      if (file.workspaceMode === "daemon") {
+        // Verify daemon repo `.git/config` is clean at startup when the repository exists on the daemon host.
+        try {
+          await sessions.worktreeClient.worktreeGit({
+            op: "has_commit",
+            repoRoot: config.repoRoot,
+          });
+        } catch (error) {
+          const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason;
+          if (reason === "config_tampered") {
+            throw new Error(
+              `refusing to start: ${config.repoRoot} ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+      }
     }
   } catch (error) {
     await sessions.close().catch(() => {});
@@ -340,7 +356,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
           ...(!dryRun ? { stateDir } : {}),
           onRedact: (kinds) => onRedact(kinds, "forge"),
         });
-  const onFloorHit = (hits: string[], branch: string) => {
+  const onFloorHit = (hits: string[], branch: string, headSha: string) => {
     const reason = `推送分支 ${branch} 触及路径底线（将由合并门禁升级人工合并）：${hits.join("、")}`;
     plog(`security notice: ${reason}`);
     void store.event(file.projectKey, "push_floor_hit", { count: hits.length });
@@ -349,7 +365,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
         file.projectKey,
         "supervisor",
         reason,
-        `push-floor-hit:${file.projectKey}:${branch}:${clock.now().toISOString()}`,
+        `push-floor-hit:${file.projectKey}:${branch}:${headSha}`,
       );
     }
   };

@@ -284,6 +284,7 @@ export class FakeSessions implements Sessions {
   turns: string[] = [];
   prompts: { sessionId: string; role: SessionRole; prompt: string; readRoots?: string[] }[] = [];
   deleted = 0;
+  deletedIds: string[] = [];
   readonly script: {
     dev: (TurnResult | Error)[];
     qa: (TurnResult | Error)[];
@@ -362,6 +363,10 @@ export class FakeSessions implements Sessions {
     if (next === undefined) throw new Error(`no scripted ${ctx.role} turn`);
     if (next instanceof Error) throw next;
     return next;
+  }
+  async delete(sessionId: string) {
+    this.deleted += 1;
+    this.deletedIds.push(sessionId);
   }
 }
 

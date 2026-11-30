@@ -114,7 +114,8 @@ async function removeWorktree(
       ? `worktree-${branchOf(run.issueNumber)}`
       : branchOf(run.issueNumber);
   const branches = [...new Set([run.localBranch, fallbackBranch])].filter(
-    (b): b is string => b !== null,
+    (b): b is string =>
+      b !== null && (config.workspaceMode !== "daemon" || b.startsWith("worktree-")),
   );
   const removal = await workspace.remove(
     { cwd: config.repoRoot, timeoutMs: config.commandTimeoutMs },

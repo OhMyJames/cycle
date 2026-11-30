@@ -285,6 +285,7 @@ const spawnIsolated = async (
       }),
     ]);
     await proc.exited;
+    clearTimeout(timer);
     if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
     if (timedOut) {
       // Ensure any lingering grandchildren in the process group are gone too.
@@ -555,6 +556,7 @@ const checkGitDirective = (section: string, entry: string): string | undefined =
   if (eq === -1) return undefined;
   const key = entry.slice(0, eq).trim().toLowerCase();
   if (key === "sshcommand") return "git config contains forbidden key core.sshCommand";
+  if (key === "attributesfile") return "git config contains forbidden key core.attributesFile";
   if (key === "insteadof" || key === "pushinsteadof") {
     return `git config contains forbidden key url.*.${key}`;
   }
@@ -564,6 +566,9 @@ const checkGitDirective = (section: string, entry: string): string | undefined =
   }
   if (section === "include" || section === "includeif" || section === "filter") {
     return `git config contains forbidden directive in [${section}]`;
+  }
+  if (section === "merge" && key === "driver") {
+    return "git config contains forbidden key merge.*.driver";
   }
   if (section === "diff" && (key === "external" || key === "textconv" || key === "command")) {
     return key === "external"
@@ -608,8 +613,8 @@ const resolveGitDir = async (dir: string): Promise<string | undefined> => {
   return isAbsolute(raw) ? raw : resolve(dir, raw);
 };
 
-const assertCleanRepoConfig = async (wt: ManagedWorktree): Promise<void> => {
-  const mainGitDir = await resolveGitDir(wt.root);
+const assertCleanMainRepoConfig = async (repoRoot: string): Promise<void> => {
+  const mainGitDir = await resolveGitDir(repoRoot);
   if (mainGitDir === undefined) {
     throw execError("config_tampered", "Repository .git directory not found");
   }
@@ -622,6 +627,10 @@ const assertCleanRepoConfig = async (wt: ManagedWorktree): Promise<void> => {
   if (mainProblem !== undefined) {
     throw execError("config_tampered", mainProblem);
   }
+};
+
+const assertCleanRepoConfig = async (wt: ManagedWorktree): Promise<void> => {
+  await assertCleanMainRepoConfig(wt.root);
   // Also inspect worktree-local `config.worktree` if present.
   const wtGitDir = await resolveGitDir(wt.path);
   if (wtGitDir !== undefined) {
@@ -708,6 +717,7 @@ export const runWorktreeGit = async (
   switch (params.op) {
     case "has_commit": {
       const root = await resolveRepoRoot(dataDir, params.repoRoot);
+      await assertCleanMainRepoConfig(root);
       const targetRef = params.ref ?? "refs/remotes/origin/main";
       const refRes = await runHardenedGit(
         dataDir,
@@ -731,6 +741,7 @@ export const runWorktreeGit = async (
 
     case "import_bundle": {
       const root = await resolveRepoRoot(dataDir, params.repoRoot);
+      await assertCleanMainRepoConfig(root);
       for (const mapping of params.refs) assertManagedRef(mapping.dst);
       return withRepoLock(root, async () => {
         if (params.bundleBase64 === undefined) {
@@ -834,6 +845,7 @@ export const runWorktreeGit = async (
 
     case "remove": {
       const root = await resolveRepoRoot(dataDir, params.repoRoot);
+      await assertCleanMainRepoConfig(root);
       if (params.runKey !== undefined) assertSafeKey(params.runKey, "invalid_run_key");
       if (params.contextScope !== undefined) assertSafeKey(params.contextScope, "invalid_scope");
       if (!isAbsolute(params.worktree) || params.worktree.includes("\0")) {
@@ -988,6 +1000,12 @@ export const runWorktreeGit = async (
     case "snapshot": {
       const head = await runHardenedGit(dataDir, wt.path, ["rev-parse", "HEAD"], timeoutMs);
       const status = await runHardenedGit(dataDir, wt.path, ["status", "--porcelain"], timeoutMs);
+      if (head.code !== 0 || status.code !== 0) {
+        return {
+          op: "snapshot",
+          snapshot: `snapshot-error:${randomBytes(8).toString("hex")}\n`,
+        };
+      }
       return { op: "snapshot", snapshot: `${head.out.trim()}\n${status.out}` };
     }
 
@@ -1091,6 +1109,7 @@ export const runWorktreeGit = async (
     }
 
     case "checkpoint": {
+      await assertCleanRepoConfig(wt);
       const dirty = await runHardenedGit(dataDir, wt.path, ["status", "--porcelain"], timeoutMs);
       if (dirty.code !== 0 || dirty.out.trim() === "") {
         return { op: "checkpoint", committed: false };
@@ -1127,6 +1146,7 @@ export const runWorktreeGit = async (
     }
 
     case "merge_base": {
+      await assertCleanRepoConfig(wt);
       const r = await runHardenedGit(
         dataDir,
         wt.path,
@@ -1137,11 +1157,13 @@ export const runWorktreeGit = async (
     }
 
     case "abort_merge": {
+      await assertCleanRepoConfig(wt);
       const r = await runHardenedGit(dataDir, wt.path, ["merge", "--abort"], timeoutMs);
       return doneOf("abort_merge", r);
     }
 
     case "reset_hard": {
+      await assertCleanRepoConfig(wt);
       const r = await runHardenedGit(dataDir, wt.path, ["reset", "--hard", params.sha], timeoutMs);
       return doneOf("reset_hard", r);
     }
@@ -1199,6 +1221,7 @@ export const runWorktreeGit = async (
     }
 
     case "stage": {
+      await assertCleanRepoConfig(wt);
       for (const file of params.files) await assertConfinedFile(wt.path, file);
       const r = await runHardenedGit(
         dataDir,
@@ -1210,6 +1233,7 @@ export const runWorktreeGit = async (
     }
 
     case "commit_merge": {
+      await assertCleanRepoConfig(wt);
       const r = await runHardenedGit(dataDir, wt.path, ["commit", "--no-edit"], timeoutMs);
       return doneOf("commit_merge", r);
     }

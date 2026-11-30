@@ -207,6 +207,12 @@ test("all loop roles hard-deny .git/config, .git/hooks, and sensitive credential
       "cat /data/secrets.env",
       "cat .env",
       "node -e \"require('fs').writeFileSync('.git/config', 'x')\"",
+      "node -p \"require('fs').writeFileSync('../../../.git/config', 'x')\"",
+      "node --print \"require('fs').writeFileSync('../../../.git/config', 'x')\"",
+      "node --print=\"require('fs').writeFileSync('../../../.git/config', 'x')\"",
+      "bun -p \"require('fs').writeFileSync('../../../.git/config', 'x')\"",
+      "perl -E \"open my $f, '>', '../../../.git/config'; print $f 'x'\"",
+      "perl -pe \"system('cat ../../../.git/config')\"",
     ]) {
       expect(
         await runGuard(role, "Bash", { command }, { denyRead: ["/data/secrets.env"] }),

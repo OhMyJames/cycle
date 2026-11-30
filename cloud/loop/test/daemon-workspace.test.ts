@@ -759,7 +759,9 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
   expect(await failingWs.changedFiles(at, "origin/main")).toEqual([]);
   expect(await failingWs.log(at, "origin/main")).toBe("");
   expect(await failingWs.commitSubjects(at, "origin/main")).toBe("");
-  expect(await failingWs.snapshot(at)).toBe("\n");
+  const snap1 = await failingWs.snapshot(at);
+  const snap2 = await failingWs.snapshot(at);
+  expect(snap1).not.toBe(snap2);
   await expect(failingWs.checkpoint(at, "msg")).resolves.toBeUndefined();
   expect(await failingWs.mergeInProgress(at)).toBe(false);
   expect(await failingWs.isAncestor(at, "origin/main")).toBe(false);
@@ -1059,4 +1061,438 @@ test("PlanFlow in daemon mode replaces stale triageSessionId when creating detac
   const saved = await store.loadPlan("2026-11-30T04-45-00-000Z");
   expect(saved?.triageSessionId).not.toBe("stale-triage-session");
   expect(saved?.triageSessionId).toBe("triage-1");
+  expect(sessions.deleted).toBe(1);
 });
+
+test("Operator in daemon mode trims oversized export to fit context limit and reports trimming", async () => {
+  const { WORKTREE_CONTEXT_MAX_BYTES, worktreeContext } = await import("@cycle/protocol");
+  const stateDir = join(baseDir, "op-oversize-state");
+  const clock = new Date("2026-11-30T03:00:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false) as SqliteStore;
+  const sessions = new FakeSessions({
+    dev: [],
+    qa: [],
+    operator: [done("<diagnosis>trimmed export was still readable</diagnosis>")],
+  });
+  const staged: { scope: string; files: Record<string, string> }[] = [];
+  const logs: string[] = [];
+  const fakeDaemonContext: Pick<Workspace, "stageContext" | "cleanContext"> = {
+    stageContext: async (scope, files) => {
+      // Enforce the exact protocol schema (4 MiB / 512 files) just like real daemon does!
+      worktreeContext.params.parse({ op: "stage", scope, files });
+      staged.push({ scope, files });
+      return `/daemon-data/executor-context/${scope}`;
+    },
+    cleanContext: async () => {},
+  };
+  const cfg = config({
+    repoRoot: "/nonexistent/daemon-only/repo",
+    stateDir,
+    workspaceMode: "daemon",
+  });
+  const tracker: ApiTracker = {
+    getProject: async () => ({
+      data: { columns: [{ id: 23, name: "Doing", stateType: "started", position: 0 }] },
+    }),
+    listRows: async () => [],
+    get: async () => {
+      throw new Error("unused");
+    },
+    listComments: async () => [],
+    moveToColumn: async () => {},
+    setLabelIds: async () => {},
+    comment: async () => {},
+  };
+  const project: ProjectApi = {
+    projectKey: "CYC",
+    tracker,
+    store,
+    labels: { auto: "auto", pending: "p", skip: "s" },
+    workers: 1,
+  };
+
+  // Seed active stuck run plus thousands of historical done runs and events so raw export exceeds 4 MiB.
+  await store.save(
+    RunRecordSchema.parse({
+      key: "CYC-1",
+      kind: "dev",
+      issueId: 1,
+      issueNumber: 1,
+      title: "Active stuck run",
+      phase: "dev",
+      round: 1,
+      worktree: "/nonexistent/daemon-only/repo/.agents/worktree/auto/cyc-1",
+      localBranch: null,
+      remoteBranch: "auto/cyc-1",
+      devSessionId: null,
+      qaSessionId: null,
+      replacedSessions: [],
+      blockedReason: null,
+      resumeFrom: null,
+      findings: null,
+      startedAt: "2026-11-30T01:00:00.000Z",
+      updatedAt: "2026-11-30T02:59:00.000Z",
+      dev: {},
+    }),
+  );
+  const longPad = "x".repeat(1600);
+  store.transaction((tx) => {
+    for (let i = 2; i <= 3200; i += 1) {
+      tx.save(
+        RunRecordSchema.parse({
+          key: `CYC-${i}`,
+          kind: "dev",
+          issueId: i,
+          issueNumber: i,
+          title: `Historical done run ${i} ${longPad}`,
+          phase: "done",
+          round: 1,
+          worktree: null,
+          localBranch: null,
+          remoteBranch: `auto/cyc-${i}`,
+          devSessionId: null,
+          qaSessionId: null,
+          replacedSessions: [],
+          blockedReason: null,
+          resumeFrom: null,
+          findings: null,
+          startedAt: "2026-11-01T00:00:00.000Z",
+          updatedAt: "2026-11-01T00:00:00.000Z",
+          dev: {},
+        }),
+      );
+    }
+    for (let i = 0; i < 600; i += 1) {
+      tx.event("CYC-1", "verify_failed", { detail: `failure-${i}-${"y".repeat(600)}` });
+    }
+  });
+  store.notice("CYC-1", "stuck", "连续超时两次", "stuck:CYC-1:dev:1");
+
+  const operator = new Operator({
+    config: cfg,
+    project,
+    handler: new LoopApiHandler({
+      version: "t",
+      startedAt: clock,
+      now: () => clock,
+      log: () => {},
+      projects: [project],
+    }),
+    sessions,
+    workspace: fakeDaemonContext,
+    now: () => clock,
+    log: (line) => logs.push(line),
+  });
+
+  expect(await operator.tick()).toBe(true);
+  expect(staged).toHaveLength(1);
+  const totalBytes = Object.values(staged[0]?.files ?? {}).reduce(
+    (sum, text) => sum + Buffer.byteLength(text, "utf8"),
+    0,
+  );
+  expect(totalBytes).toBeLessThanOrEqual(WORKTREE_CONTEXT_MAX_BYTES);
+  // Active stuck run must be preserved in runs.json even after trimming historical done runs.
+  const runsJson = JSON.parse(staged[0]?.files["runs.json"] ?? "{}") as {
+    runs: { key: string }[];
+    trimmed?: boolean;
+  };
+  expect(runsJson.runs.some((r) => r.key === "CYC-1")).toBe(true);
+  expect(runsJson.trimmed).toBe(true);
+  expect(logs.some((line) => line.includes("trimmed"))).toBe(true);
+  const trimmedEvents = (await store.events()).filter((e) => e.kind === "operator_export_trimmed");
+  expect(trimmedEvents).toHaveLength(1);
+  const failedEvents = (await store.events()).filter((e) => e.kind === "operator_failed");
+  expect(failedEvents).toEqual([]);
+
+  // Untrimmable overflow throws a clear error naming the byte limit.
+  const { buildBoundedExportFiles } = await import("../src/operator/export.ts");
+  await expect(
+    buildBoundedExportFiles({
+      handler: new LoopApiHandler({
+        version: "t",
+        startedAt: clock,
+        now: () => clock,
+        log: () => {},
+        projects: [project],
+      }),
+      project,
+      runKeys: ["CYC-1"],
+      events: [],
+      maxBytes: 10,
+      maxFiles: 512,
+    }),
+  ).rejects.toThrow(/operator export overflow/);
+}, 30_000);
+
+test("DaemonWorkspace.push retry fetchMain serializes with concurrent fetchMain under withRepoLock", async () => {
+  const { upstream, seed, daemonRepo, sessions, stateDir } = await setupRealDaemonEnv();
+  // Create a fresh delivery.git that has NOT fetched origin/main yet so push hits the retry fetchDeliveryMain path.
+  const freshStateDir = join(baseDir, "concurrent-push-state");
+  const freshDelivery = await initDeliveryRepo(freshStateDir, upstream, runCommand, process.env);
+
+  // Advance upstream, sync daemonRepo via seed directly so daemon has a worktree with a commit ahead of main.
+  await writeFile(join(seed, "src", "app.ts"), "export const x = 5;\n");
+  await runGit(seed, ["add", "src/app.ts"]);
+  await runGit(seed, ["commit", "-m", "main v5"]);
+  await runGit(seed, ["push", "origin", "main"]);
+  const mainV5 = await runGit(seed, ["rev-parse", "HEAD"]);
+  // Give daemonRepo mainV5 directly so we can create a worktree on it without populating freshDelivery.
+  await runGit(daemonRepo, ["fetch", upstream, "+refs/heads/main:refs/remotes/origin/main"]);
+  expect(await runGit(daemonRepo, ["rev-parse", "refs/remotes/origin/main"])).toBe(mainV5);
+
+  const created = await sessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "[CYC-599] Dev",
+    cwd: daemonRepo,
+    worktree: { base: "origin/main", name: "auto/cyc-599" },
+  });
+  await writeFile(join(created.cwd, "src", "concurrent.ts"), "export const c = 1;\n");
+
+  let activeFetches = 0;
+  let maxConcurrentFetches = 0;
+  const guardedExec: typeof runCommand = async (argv, opts) => {
+    const isDeliveryFetch = argv[0] === "git" && argv.includes("fetch") && argv.includes("origin");
+    if (isDeliveryFetch) {
+      activeFetches += 1;
+      maxConcurrentFetches = Math.max(maxConcurrentFetches, activeFetches);
+      await Bun.sleep(60);
+    }
+    try {
+      return await runCommand(argv, opts);
+    } finally {
+      if (isDeliveryFetch) activeFetches -= 1;
+    }
+  };
+
+  const ws = daemonWorkspace({
+    client: sessions.worktreeClient,
+    exec: guardedExec,
+    env: process.env,
+    repoRoot: daemonRepo,
+    baseBranch: "main",
+    baseRef: "origin/main",
+    stateDir: freshStateDir,
+    delivery: { repo: freshDelivery },
+  });
+
+  await ws.checkpoint({ cwd: created.cwd, timeoutMs: 15_000 }, "feat: concurrent push");
+  expect(existsSync(stateDir)).toBe(true);
+
+  const [fetched, pushed] = await Promise.all([
+    ws.fetchMain({ cwd: daemonRepo, timeoutMs: 20_000 }),
+    ws.push({ cwd: created.cwd, timeoutMs: 20_000 }, "auto/cyc-599"),
+  ]);
+  expect(fetched.code).toBe(0);
+  expect(pushed.code).toBe(0);
+  expect(maxConcurrentFetches).toBe(1);
+}, 30_000);
+
+test("DaemonWorkspace.syncRefToDaemon skips rewinding an ahead ref and rejects missing prerequisite instead of full-bundle fallback", async () => {
+  const { seed, daemonRepo, workspace } = await setupRealDaemonEnv();
+  const atRoot = { cwd: daemonRepo, timeoutMs: 20_000 };
+
+  // 1. Advance upstream to v2 and sync to daemon.
+  await writeFile(join(seed, "src", "app.ts"), "export const x = 2;\n");
+  await runGit(seed, ["add", "src/app.ts"]);
+  await runGit(seed, ["commit", "-m", "v2"]);
+  await runGit(seed, ["push", "origin", "main"]);
+  const v2 = await runGit(seed, ["rev-parse", "HEAD"]);
+  expect((await workspace.fetchMain(atRoot)).code).toBe(0);
+  expect(await runGit(daemonRepo, ["rev-parse", "refs/remotes/origin/main"])).toBe(v2);
+
+  // Simulate upstream/fetch returning older v1 while daemon's origin/main is already ahead at v2:
+  // force-push v1 back to upstream so fetchDeliveryMain resolves origin/main to v1 (ancestor of v2).
+  const v1 = await runGit(seed, ["rev-parse", "HEAD~1"]);
+  await runGit(seed, ["push", "--force", "origin", `${v1}:refs/heads/main`]);
+  const resAhead = await workspace.fetchMain(atRoot);
+  expect(resAhead.code).toBe(0);
+  // Daemon's origin/main must NOT be rewound back to v1!
+  expect(await runGit(daemonRepo, ["rev-parse", "refs/remotes/origin/main"])).toBe(v2);
+
+  // 2. If daemon's origin/main points to an unrelated commit missing from delivery.git, refuse cleanly without full-bundle fallback.
+  await runGit(seed, ["push", "--force", "origin", `${v2}:refs/heads/main`]);
+  await runGit(daemonRepo, ["checkout", "--orphan", "unrelated-orphan"]);
+  await writeFile(join(daemonRepo, "orphan.txt"), "orphan\n");
+  await runGit(daemonRepo, ["add", "orphan.txt"]);
+  await runGit(daemonRepo, ["commit", "-m", "orphan"]);
+  const orphanSha = await runGit(daemonRepo, ["rev-parse", "HEAD"]);
+  await runGit(daemonRepo, ["update-ref", "refs/remotes/origin/main", orphanSha]);
+
+  // Add a brand-new commit v3 on upstream that daemon doesn't have yet.
+  await writeFile(join(seed, "src", "app.ts"), "export const x = 3;\n");
+  await runGit(seed, ["add", "src/app.ts"]);
+  await runGit(seed, ["commit", "-m", "v3"]);
+  await runGit(seed, ["push", "origin", "main"]);
+
+  const failed = await workspace.fetchMain(atRoot);
+  expect(failed.code).not.toBe(0);
+  expect(failed.output).toContain("delivery.git");
+}, 30_000);
+
+test("DaemonWorkspace.readText throws when daemon reports truncation, and onFloorHit receives headSha", async () => {
+  const { daemonRepo, sessions, workspace, floorHitsSeen } = await setupRealDaemonEnv();
+  const atRoot = { cwd: daemonRepo, timeoutMs: 20_000 };
+  expect((await workspace.fetchMain(atRoot)).code).toBe(0);
+  const created = await sessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "[CYC-600] Dev",
+    cwd: daemonRepo,
+    worktree: { base: "origin/main", name: "auto/cyc-600" },
+  });
+
+  // File over WORKTREE_READ_TEXT_MAX_BYTES (512 KiB) must throw instead of silently returning truncated rules.
+  await writeFile(join(created.cwd, "huge.md"), "a".repeat(512 * 1024 + 1024));
+  await expect(workspace.readText?.(created.cwd, "huge.md")).rejects.toThrow(/截断|truncated/);
+
+  // onFloorHit receives (hits, branch, headSha).
+  const seenFloor: { hits: string[]; branch: string; headSha: string }[] = [];
+  const wsWithSha = daemonWorkspace({
+    client: sessions.worktreeClient,
+    exec: runCommand,
+    env: process.env,
+    repoRoot: daemonRepo,
+    baseBranch: "main",
+    baseRef: "origin/main",
+    stateDir: join(baseDir, "loop-state"),
+    delivery: {
+      repo: await initDeliveryRepo(
+        join(baseDir, "loop-state"),
+        join(baseDir, "upstream.git"),
+        runCommand,
+        process.env,
+      ),
+    },
+    onFloorHit: (hits, branch, headSha) => seenFloor.push({ hits, branch, headSha }),
+  });
+  await mkdir(join(created.cwd, "cloud", "loop", "src", "guard"), { recursive: true });
+  await writeFile(
+    join(created.cwd, "cloud", "loop", "src", "guard", "x.ts"),
+    "export const a=1;\n",
+  );
+  await wsWithSha.checkpoint({ cwd: created.cwd, timeoutMs: 15_000 }, "touch guard");
+  const head = await wsWithSha.head({ cwd: created.cwd, timeoutMs: 15_000 });
+  expect(head.ok).toBe(true);
+  expect((await wsWithSha.push({ cwd: created.cwd, timeoutMs: 20_000 }, "auto/cyc-600")).code).toBe(
+    0,
+  );
+  expect(floorHitsSeen).toEqual([]);
+  expect(seenFloor).toEqual([
+    {
+      hits: ["cloud/loop/src/guard/x.ts"],
+      branch: "auto/cyc-600",
+      headSha: head.ok ? head.sha : "",
+    },
+  ]);
+}, 30_000);
+
+test("runCleanup in daemon mode cleans up a Done run whose localBranch has a legacy non-worktree prefix", async () => {
+  const { daemonRepo, sessions, workspace, stateDir } = await setupRealDaemonEnv();
+  const atRoot = { cwd: daemonRepo, timeoutMs: 20_000 };
+  expect((await workspace.fetchMain(atRoot)).code).toBe(0);
+  const created = await sessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "[CYC-601] Dev",
+    cwd: daemonRepo,
+    worktree: { base: "origin/main", name: "auto/cyc-601" },
+  });
+
+  const clock = new Date("2026-11-30T10:00:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false);
+  const tracker = new FakeTracker([
+    issue({
+      id: 601,
+      number: 601,
+      key: "CYC-601",
+      title: "Legacy branch run",
+      description: readyDescription,
+      columnId: 24, // Done
+      labelIds: [11],
+      typeId: 20,
+    }),
+  ]);
+  await store.save(
+    RunRecordSchema.parse({
+      key: "CYC-601",
+      kind: "dev",
+      issueId: 601,
+      issueNumber: 601,
+      title: "Legacy branch run",
+      phase: "done",
+      round: 1,
+      worktree: created.cwd,
+      // Legacy local-mode branch name without `worktree-` prefix!
+      localBranch: "auto/cyc-601",
+      remoteBranch: "auto/cyc-601",
+      devSessionId: null,
+      qaSessionId: null,
+      replacedSessions: [],
+      blockedReason: null,
+      resumeFrom: null,
+      findings: null,
+      startedAt: "2026-11-30T09:00:00.000Z",
+      updatedAt: "2026-11-30T09:30:00.000Z",
+      dev: { prUrl: "https://github.com/o/r/pull/601" },
+    }),
+  );
+
+  const forge = {
+    prFor: async () => ({ ok: false as const, error: "none" }),
+    createPr: async () => ({ ok: true as const, url: "https://github.com/o/r/pull/601" }),
+    editPr: async () => ({ ok: true as const }),
+    prState: async () => ({ ok: true as const, state: "MERGED" as const }),
+    prMergeStatus: async () => ({ ok: true as const, status: "merged" as const }),
+    ciStatus: async () => ({
+      ok: true as const,
+      status: {
+        state: "passed" as const,
+        headSha: "a".repeat(40),
+        checks: [],
+        failed: [],
+        pending: [],
+      },
+    }),
+    failedLogs: async () => "",
+    rerunFailed: async () => ({ ok: true as const, runIds: [] }),
+    comment: async () => ({ ok: true as const }),
+    autoMerge: async () => ({ ok: true as const }),
+    autoMergeOn: async () => ({ ok: true as const, enabled: true }),
+    changedPaths: async () => ({ ok: true as const, paths: [] }),
+    openPrs: async () => ({ ok: true as const, prs: [] }),
+    authorPermission: async () => ({ ok: true as const, permission: "write" }),
+    mergeAt: async () => ({ ok: true as const }),
+    prHead: async () => ({
+      ok: true as const,
+      sha: "a".repeat(40),
+      state: "MERGED" as const,
+      isDraft: false,
+      baseBranch: "main",
+    }),
+    cancelPipeline: async () => ({ ok: true as const }),
+  };
+
+  const pipeline = new Pipeline({
+    config: config({
+      repoRoot: daemonRepo,
+      stateDir,
+      workspaceMode: "daemon",
+    }),
+    tracker,
+    sessions,
+    exec: runCommand,
+    forge,
+    workspace,
+    store,
+    clock: { now: () => clock },
+    log: () => {},
+    env: {},
+  });
+
+  await pipeline.step();
+  const after = await store.load("CYC-601");
+  expect(after?.cleanedAt).not.toBeNull();
+  expect(after?.cleanupNote).toBeNull();
+  expect(existsSync(created.cwd)).toBe(false);
+}, 30_000);

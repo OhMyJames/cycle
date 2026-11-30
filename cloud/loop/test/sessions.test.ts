@@ -455,6 +455,34 @@ test("readOnlyMode maps all 9 read-only roles for Claude and Codex, and leaves d
   expect(readOnlyMode("dev", "codex")).toBeUndefined();
 });
 
+test("codex qa session enters read-only mode and policy denies escalated bun test writes without waiting for a person", async () => {
+  const { events, record } = recorder();
+  let answer: unknown;
+  const fake = fakeAgent({
+    onPrompt: async ({ ask }) => {
+      answer = await ask(call("bun test ./cloud/loop/test/sessions.test.ts"));
+      return undefined;
+    },
+  });
+  const { sessions } = await setup(fake, record);
+  const created = await sessions.create({
+    role: "qa",
+    agent: "codex",
+    title: "codex qa",
+    cwd: "/tmp",
+  });
+  expect(fake.log.configs.some((c) => c.configId === "mode" && c.value === "read-only")).toBe(true);
+  await sessions.turn(created.sessionId, "review", { ...context, role: "qa" });
+  expect(events).toHaveLength(1);
+  expect(events[0]?.data).toMatchObject({
+    role: "qa",
+    tool: "execute",
+    command: "bun test",
+    decision: "deny",
+  });
+  expect(JSON.stringify(answer)).not.toContain("allow");
+}, 15_000);
+
 test("create removes the new session and names the mode when it cannot be set", async () => {
   const fake = fakeAgent({}, { configOptions: [] });
   const { sessions } = await setup(fake);

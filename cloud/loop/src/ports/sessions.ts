@@ -113,8 +113,11 @@ type Turn = {
  * A new session takes Cycle's default mode, which for Claude is `auto`: Claude Code's own classifier answers every
  * request and none reaches `decide`, so this file's rules would never be asked (found in the CYC-445 pilot). In
  * `default` mode what Claude Code does not allow by itself comes here, and these roles are refused without waiting.
- * Codex read-only roles use Codex's native `read-only` sandbox policy (CYC-594). Dev stays in the agent's default on
- * purpose: under this policy it would wait for a person at every command outside the allowlist. Other agents name
+ * Codex read-only roles use Codex's native `read-only` sandbox policy (CYC-594). Limitation: Codex's `readOnly`
+ * sandbox blocks every filesystem write (including temp dirs and test caches), and `policy.ts` denies `bun test` /
+ * write escalations for read-only roles; QA and review sessions rely on Loop's deterministic `_cycle/worktree/verify`
+ * output rather than executing test suites that write to disk inside Codex's sandbox. Dev stays in the agent's default
+ * on purpose: under this policy it would wait for a person at every command outside the allowlist. Other agents name
  * their modes differently and are left as they are until mapped.
  */
 const READ_ONLY_MODES: Record<string, string> = { claude: "default", codex: "read-only" };
@@ -198,6 +201,11 @@ export class DaemonSessions implements Sessions {
     this.#cancelledBySupervisor.add(sessionId);
     await this.#client.cancel(sessionId).catch(() => {});
     return true;
+  }
+
+  async delete(sessionId: string): Promise<void> {
+    await this.#connected();
+    await this.#client.delete(sessionId);
   }
 
   async updatePending(): Promise<string | null> {

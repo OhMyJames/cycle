@@ -76,7 +76,7 @@ const DANGEROUS_GIT_ENV =
   /^(GIT_CONFIG|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS)=/;
 
 const INLINE_SCRIPT_DENY =
-  /(?:^|[\s"'`(/\\])(?:\.git\/(?:config|hooks)|git\s+push\b|git\s+remote\s+(?:set-url|add|remove|rm|rename)\b|git\s+config\b|\.ssh\/|secrets\.env\b|providers\.json\b|gateway\.json\b|loop\.json\b)/i;
+  /(?:^|[\s"'`(/\\])(?:\.git\/(?:config|hooks|worktrees\/[^"'`\s)]*\/config)|git\s+push\b|git\s+remote\s+(?:set-url|add|remove|rm|rename)\b|git\s+config\b|\.ssh\/|secrets\.env\b|providers\.json\b|gateway\.json\b|loop\.json\b)/i;
 
 const deny = (reason: string): HookJSONOutput => ({
   hookSpecificOutput: {
@@ -410,16 +410,32 @@ const checkGitCommand = (args: readonly string[]): string | undefined => {
 };
 
 const checkInlineScript = (
+  program: string,
   args: readonly string[],
   denyRead: readonly string[],
 ): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string;
     let code: string | undefined;
-    if (arg === "-e" || arg === "--eval" || arg === "-c") {
+    if (
+      arg === "-e" ||
+      arg === "--eval" ||
+      arg === "-c" ||
+      arg === "-p" ||
+      arg === "--print" ||
+      arg === "-E" ||
+      (program === "php" && arg === "-r") ||
+      (program === "perl" && /^-[A-Za-z]*[eE]$/.test(arg)) ||
+      ((program === "node" || program === "bun") && /^-[A-Za-z]*[ep]$/.test(arg)) ||
+      (program === "bun" && i === 0 && arg === "eval")
+    ) {
       code = args[i + 1];
     } else if (arg.startsWith("--eval=")) {
       code = arg.slice("--eval=".length);
+    } else if (arg.startsWith("--print=")) {
+      code = arg.slice("--print=".length);
+    } else if (/^-[epcE].+/.test(arg)) {
+      code = arg.slice(2);
     }
     if (code === undefined) continue;
     if (INLINE_SCRIPT_DENY.test(code)) {
@@ -516,7 +532,7 @@ const checkBashCommand = (
       const reason = checkGitCommand(args);
       if (reason !== undefined) return reason;
     } else if (INTERPRETERS.has(program)) {
-      const reason = checkInlineScript(args, denyRead);
+      const reason = checkInlineScript(program, args, denyRead);
       if (reason !== undefined) return reason;
     }
 

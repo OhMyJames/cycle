@@ -549,6 +549,9 @@ export class PlanFlow {
           cwd: config.repoRoot,
           worktree: { base: config.baseRef, name: ctx.key, detach: true },
         });
+        if (ctx.round.triageSessionId !== null && ctx.round.triageSessionId !== created.sessionId) {
+          await this.#d.sessions.delete?.(ctx.round.triageSessionId).catch(() => {});
+        }
         await ctx.save({
           worktree: created.cwd,
           triageSessionId: created.sessionId,

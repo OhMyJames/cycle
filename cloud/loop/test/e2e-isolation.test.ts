@@ -1047,4 +1047,31 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
       log: () => {},
     }),
   ).rejects.toThrow(/worktreeExec/);
+
+  // 4. Starting in `workspaceMode: "daemon"` refuses immediately when the daemon repo's `.git/config` is tampered.
+  process.env.CYCLE_SOCKET = socket;
+  const { appendFile } = await import("node:fs/promises");
+  await appendFile(
+    join(localCheckout, ".git", "config"),
+    '\n[merge "evil"]\n\tdriver = /tmp/evil-merge %O %A %B\n',
+  );
+  const tamperedDaemonCfg = parseConfigFile(
+    JSON.stringify({
+      ...baseJson,
+      repoRoot: localCheckout,
+      workspaceMode: "daemon",
+      repo: { url: upstream },
+    }),
+  );
+  await expect(
+    setUpProject(tamperedDaemonCfg, {
+      dataDir: daemonData,
+      configPath: join(baseDir, "loop.json"),
+      once: true,
+      dryRun: false,
+      workersFlag: 1,
+      stopped: () => false,
+      log: () => {},
+    }),
+  ).rejects.toThrow(/refusing to start.*merge\.\*\.driver|config/i);
 }, 30_000);
