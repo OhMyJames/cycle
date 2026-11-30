@@ -1564,7 +1564,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
   - `gatewayUrl`:网关基础地址(沿用 §18 `GatewayBaseUrlSchema`:仅允许 `https:` 或回环 `http:`,不含 query/fragment/凭据,去末尾 `/`)。
   - `token` / `tokenFile`:管理员经网关 MCP `mint_executor_token` 签发的 `cyc_gw_` 专用执行令牌(带 `loop:executor` scope)。省略两者时默认读取 `<dataDir>/executor.token`;读取 `tokenFile` 前自动收紧为 `0600`。
   - `repos`:可选的 `<owner>/<repo>` → 本机绝对路径映射表,键名须为合法仓库 slug(不含 `..` 或保留名)。
-- `<dataDir>/executor.token` 以及显式配置的 `executor.tokenFile` 均列入 `protectedFiles`,禁止向任何 Agent 暴露;令牌不进日志、不进错误消息、不进 Agent 环境变量。
+- `<dataDir>/executor.token` 以及显式配置的 `executor.tokenFile` 均列入 `protectedFiles`(当 `config.executor` 启用时,`config.json` 亦加入 Agent 的 `denyRead` 且 Claude 启用 `sandboxDenied`),禁止向任何 Agent 暴露;令牌不进日志、不进错误消息、不进 Agent 环境变量。
 
 ### 传输与重连
 
@@ -1583,9 +1583,9 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 外连通道不挂载桌面端完整接口,仅物理注册 Loop 执行所需的最小方法集;其余方法一律返回 JSON-RPC `-32601`(Method not found):
 
 - **允许注册**:
-  - 连接:`initialize`(仅声明 `replay`、`agents`、`sessionOps: ["delete", "rename"]`、`worktrees`、`worktreeExec`、`sessionPlugins`、`selfUpdate`、`selfUpdateDrain`)。
+  - 连接:`initialize`(仅声明 `replay`、`agents`、`sessionOps: ["delete", "rename"]`、`worktrees`、`worktreeExec`、`selfUpdate`、`selfUpdateDrain`,不声明 `sessionPlugins`)。
   - 会话:`session/new`、`session/list`、`session/resume`、`session/prompt`、`session/cancel`、`_cycle/prompt/ack_return`、`_cycle/prompt/dequeue`、`session/set_config_option`、`session/close`、`session/delete`、`_cycle/session/set_title`。
-    - `session/new` 强制要求 `_meta["cycle/origin"].kind === "loop"`,禁止携带 `_meta["cycle/environment"]`,校验 `cwd` 属于受管仓库/受管 worktree、`additionalDirectories` 仅限 `<dataDir>/executor-context/` 或受管仓库/worktree,并在 `draining` 时以 `DaemonStopped`(`-32018`)拒绝接新单。
+    - `session/new` 强制要求 `_meta["cycle/origin"].kind === "loop"`,禁止携带 `_meta["cycle/environment"]`、非空 `mcpServers`、`_meta["cycle/plugins"]`、自定义 `systemPrompt` 以及白名单(`model`/`effort`/`mode`/`advisor`)之外的配置项覆盖(`session/set_config_option` 适用同一白名单);校验 `cwd` 属于受管仓库/受管 worktree、`additionalDirectories` 仅限 `<dataDir>/executor-context/` 或受管仓库/worktree,并在 `draining` 时以 `DaemonStopped`(`-32018`)拒绝接新单。
     - `session/list` 仅返回 `origin.kind === "loop"` 的会话;其余会话操作对非 `loop` 会话一律返回 `RESOURCE_NOT_FOUND`(`-32002`),不泄露私人会话存在与否。
   - Agent 只读查询:`_cycle/agents/list`、`_cycle/daemon/update/read`。
   - 工作区受控执行:`_cycle/worktree/verify`、`_cycle/worktree/git`、`_cycle/worktree/context`,均校验目标仓库/worktree 属于受管仓库集合。
