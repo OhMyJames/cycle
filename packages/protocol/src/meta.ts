@@ -111,6 +111,11 @@ export const META = {
   stream: "cycle/stream",
   /** In a `session/list` row: the context the session uses and what it has cost (`SessionUsageSchema`). */
   usage: "cycle/usage",
+  /**
+   * In a `session/list` row: the session's own read-only artifact directory on the daemon's machine, when its agent has
+   * one (docs/protocol.md §6, §8). Absent otherwise and from older daemons.
+   */
+  artifactDir: "cycle/artifactDir",
   /** On a permission request sent to a client: the daemon's id for it, as `_cycle/request_resolved` names it. */
   requestId: "cycle/requestId",
   /** In a `session/resume` answer: the `requestId` of every request the daemon still waits on, which it has asked of this client again. */

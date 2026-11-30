@@ -70,12 +70,18 @@ export const FsReadSchema = z.discriminatedUnion("kind", [
 ]);
 export type FsRead = z.infer<typeof FsReadSchema>;
 
+/** Which root `_cycle/fs/read` resolves `path` against (docs/protocol.md §8 "浏览和预览文件"). */
+export const FsReadScopeSchema = z.enum(["cwd", "artifact"]);
+export type FsReadScope = z.infer<typeof FsReadScopeSchema>;
+
 export const fsRead = cycleMethod(
   "_cycle/fs/read",
   z.object({
     sessionId: z.string(),
     path: RelativePath,
     offset: z.number().int().nonnegative().optional(),
+    /** Where `path` is relative to: the session's `cwd` (default) or its read-only artifact directory. */
+    scope: FsReadScopeSchema.optional(),
   }),
   FsReadSchema,
 );

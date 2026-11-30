@@ -61,6 +61,12 @@ import { type Core, cycleOn } from "./core.ts";
 /** How many sessions a list loads at once. */
 const LIST_LOADS = 4;
 
+/** The session's read-only artifact directory `_meta` entry, omitted when its agent defines none (docs/protocol.md §6). */
+const artifactDirMeta = (core: Core, entry: SessionEntry): Record<string, string> => {
+  const dir = core.agents.get(entry.agent)?.sessionArtifactDir?.(entry.agentSessionId);
+  return dir !== undefined ? { [META.artifactDir]: dir } : {};
+};
+
 /**
  * A session's row in the list, or undefined for one the person has not yet written to: a new session is a blank
  * conversation in the client until its first message, and only then is it in the list (docs/protocol.md §6).
@@ -89,6 +95,7 @@ const row = async (core: Core, sessionId: string, entry: SessionEntry, onlyPromp
       ...(entry.config !== undefined ? { [META.config]: entry.config } : {}),
       ...(entry.origin !== undefined ? { [META.origin]: entry.origin } : {}),
       ...environmentRowMeta(entry),
+      ...artifactDirMeta(core, session.entry),
       ...(entry.usage !== undefined ? { [META.usage]: entry.usage } : {}),
       ...(entry.title !== undefined ? { title: entry.title } : {}),
     },
@@ -114,7 +121,7 @@ const prompted = async (core: Core, session: Session): Promise<boolean> => {
  * A session whose history cannot be read, as the list shows it: what the index knows, with no
  * `cycle/lastSeq` (that comes from the log) and no unread mark, and the marker.
  */
-const unreadableRow = (sessionId: string, entry: SessionEntry) => {
+const unreadableRow = (core: Core, sessionId: string, entry: SessionEntry) => {
   return {
     sessionId,
     cwd: entry.cwd,
@@ -127,6 +134,7 @@ const unreadableRow = (sessionId: string, entry: SessionEntry) => {
       ...(entry.config !== undefined ? { [META.config]: entry.config } : {}),
       ...(entry.origin !== undefined ? { [META.origin]: entry.origin } : {}),
       ...environmentRowMeta(entry),
+      ...artifactDirMeta(core, entry),
       ...(entry.usage !== undefined ? { [META.usage]: entry.usage } : {}),
       ...(entry.title !== undefined ? { title: entry.title } : {}),
     },
@@ -405,7 +413,7 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
         // is listed, marked, and says so when it is opened. Anything else is the list's.
         if (!(error instanceof RpcError) || error.code !== CycleErrorCode.LogUnavailable)
           throw error;
-        return unreadableRow(sessionId, entry);
+        return unreadableRow(core, sessionId, entry);
       }
     });
     // A session deleted while others were being read is left out, though its own row was read before it went.

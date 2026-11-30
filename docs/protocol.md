@@ -97,7 +97,7 @@ ACP 方法和类型已对照 `@agentclientprotocol/sdk` 2.7.0 的 v2 稳定版 J
 | `_cycle/folders/list`        | 客户端 → daemon | daemon 处理:列出一个目录下的文件夹(选 `cwd` 用),见 §8                                                         |
 | `_cycle/search`              | 客户端 → daemon | daemon 处理:在本机存的会话对话内容里全文搜索,返回带片段的命中,见 §8 "搜索对话内容"                            |
 | `_cycle/fs/list`             | 客户端 → daemon | daemon 处理:列出 session 的 `cwd` 里一个文件夹,见 §8                                                          |
-| `_cycle/fs/read`             | 客户端 → daemon | daemon 处理:读 session 的 `cwd` 里一个文件,见 §8                                                              |
+| `_cycle/fs/read`             | 客户端 → daemon | daemon 处理:读 session 的 `cwd` 或只读产物目录里一个文件,见 §8                                                |
 | `_cycle/diff/status`         | 客户端 → daemon | daemon 处理:工作区相对 HEAD 改了哪些文件,见 §8                                                                |
 | `_cycle/diff/file`           | 客户端 → daemon | daemon 处理:一个文件相对 HEAD 的补丁,见 §8                                                                    |
 | `_cycle/trust/read`          | 客户端 → daemon | daemon 处理:一个文件夹是否信任,见 §8                                                                          |
@@ -200,6 +200,7 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 - `cycle/background`:整数,仍在后台运行的东西的数:后台子 agent(`subagent_update` 里 `_meta["cycle/subagent"].background` 为 true 且 `state` 还不是终态,见 §9),加上不是子 agent 的后台任务(`_cycle/task_update` 最后一条为 `running` 的,见 §9"后台任务")。定时调用不算。清单里已消失、但收不到具体结束原因的任务 ID 列入 `cycle/backgroundUnknown`（字符串数组）。计数为零或数组为空时分别省略。Claude 按 SDK 的全量后台任务清单核对，不按静默时长或主 turn 的结束推断。它只记在内存里:daemon 重启后 agent 进程不在了,归 0,不写进索引。
 - Claude 的全量清单不再列出一个曾在后台运行的任务时，以 `cycle/subagent.status = "unknown"` 更新；只知道它已不在后台清单，结束原因仍未知。后续进度可重新确认运行，终态可补全结果。用户可通过 `_cycle/session/dismiss_background {sessionId, taskIds}` 将指定的未知记录标记为已结束；只清理仍未知的项。`taskIds` 也接受 `_cycle/task_update` 里最后状态为 `unknown` 的后台任务 id(列在 `cycle/backgroundUnknown`):daemon 为它写一条 `state: "stopped"` 的 `_cycle/task_update`(不新增终态),推送给客户端、回放仍是已结束;仍在运行或已有终态的任务不受影响。`cycle/background` 仍只数子 agent 之外的运行中任务和后台子 agent,不因此改变。已确认在运行的任务阻止空闲回收，已从清单消失的未知记录不单独阻止回收（CYCL-104）。
 - `cycle/usage`:最近一次 `usage_update`,`{used, size, cost?: {amount, currency}}`:已用的上下文 token、窗口大小、累计费用。daemon 存在索引里,列表不用重放日志就能显示;还没有过 `usage_update` 的 session 没有这个字段。
+- `cycle/artifactDir`:字符串,该 session 自己的只读产物目录在 daemon 所在机器上的绝对路径(例如 `agy` 的 `<agyHome>/.gemini/antigravity-cli/brain/<agentSessionId>`)。该 agent 没有会话产物目录时省略(旧 daemon 同样没有)。客户端据此识别回复中指向该目录的文件链接,并通过 `_cycle/fs/read` 的 `scope: "artifact"` 读取其中文件。
 
 列表变化(出现第一条用户消息、删除、归档、`cycle/state` 改变、`cycle/unread` 改变、`cycle/background` 的值改变)通过通知 `_cycle/session_list_changed` 告诉所有客户端,通知里不带内容,客户端收到后重新拉列表。
 
@@ -538,11 +539,11 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 ### 浏览和预览文件(`_cycle/fs/*`,CYCL-91)
 
-右侧面板的 Files 标签浏览、预览 session 的 `cwd` 里的文件。文件在 daemon 那台机器上，所以由 daemon 来读，客户端只看，不写。理由和 Diff 的基线见决定笔记 [2026-11-22-files-and-diff-sources](../.agents/notes/2026-11-22-files-and-diff-sources.md)。
+右侧面板的 Files 标签浏览、预览 session 的 `cwd` 里的文件,并可按需预览该 session 自己只读产物目录(`cycle/artifactDir`,如有)里的文件。文件在 daemon 那台机器上,所以由 daemon 来读,客户端只看,不写。理由和 Diff 的基线见决定笔记 [2026-11-22-files-and-diff-sources](../.agents/notes/2026-11-22-files-and-diff-sources.md)。
 
-**路径**:两个方法的 `path` 都**相对 `cwd`**,用 `/` 分隔,`""` 是 `cwd` 自己。以 `/` 开头、含 `.`、`..` 或空的段(`a//b`)、含 NUL 的，以 `-32602` 拒绝,`data.reason` 为 `invalid_path`。
+**路径**:两个方法的 `path` 都**相对作用域根目录**(`_cycle/fs/list` 和缺省 `_cycle/fs/read` 为 `cwd`;`_cycle/fs/read` 带 `scope: "artifact"` 时为该 session 自己的只读产物目录),用 `/` 分隔,`""` 是根目录自己。以 `/` 开头、含 `.`、`..` 或空的段(`a//b`)、含 NUL 的,以 `-32602` 拒绝,`data.reason` 为 `invalid_path`。
 
-**只在 `cwd` 内**:每次请求，daemon 都重新取 `cwd` 和目标的 `realpath`,目标不在 `cwd` 的真实路径之内就以 `-32602` 拒绝,`data.reason` 为 `outside`。所以符号链接可以列出、可以走进，但走不出 `cwd`;列出时检查过的，打开时再检查一遍(agent 在这里执行命令，链接随时可能被换掉):文件以不跟随最后一级链接的方式打开，打开后再核对它仍在 `cwd` 之内、且就是真实路径所指的那个文件，所有字节都从这一个句柄读。session 不存在、`cwd` 不存在、目标不存在，都是 `-32002`。读不了的是 `-32602`,`data.reason` 为 `unreadable`。
+**只在作用域目录内**:每次请求,daemon 都重新取作用域根目录(`cwd` 或该 session 自己的产物目录)和目标的 `realpath`,目标不在该根目录的真实路径之内就以 `-32602` 拒绝,`data.reason` 为 `outside`。所以符号链接可以列出、可以走进,但走不出根目录;列出时检查过的,打开时再检查一遍(agent 在这里执行命令,链接随时可能被换掉):文件以不跟随最后一级链接的方式打开,打开后再核对它仍在根目录之内、且就是真实路径所指的那个文件,所有字节都从这一个句柄读。`scope: "artifact"` 同样受此限制,只能读当前 session 自己的产物目录,不能越界到其他会话目录或父目录(`<agyHome>`、`<dataDir>`)。session 不存在、根目录(`cwd` 或产物目录)在磁盘上不存在、目标不存在,都是 `-32002`。读不了的是 `-32602`,`data.reason` 为 `unreadable`。
 
 `_cycle/fs/list`,参数 `{sessionId, path}`,响应 `{root, path, entries: [{name, kind, link?, size?, ignored?}], truncated}`:
 
@@ -553,8 +554,9 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 - 排序：文件夹在前，其余在后；同类按名字，不分大小写，同序的以字节序为准。
 - **有上限**:最多看一个文件夹的 20,000 个条目，最多给 5,000 个；多了带 `truncated: true` 返回已有的。
 
-`_cycle/fs/read`,参数 `{sessionId, path, offset?}`,响应 `{path, size, mtimeMs, kind, ...}`,`kind` 决定其余字段:
+`_cycle/fs/read`,参数 `{sessionId, path, offset?, scope?}`,响应 `{path, size, mtimeMs, kind, ...}`,`kind` 决定其余字段:
 
+- `scope`(可选):`"cwd"`(缺省,保持向后兼容)或 `"artifact"`(读该 session 自己的只读产物目录 `cycle/artifactDir` 内的相对路径)。该 session 的 agent 没有产物目录时以 `-32602` 拒绝,`data.reason` 为 `no_artifact_dir`;产物目录尚未创建或目标文件不存在时以 `-32002` 拒绝。旧 daemon 不会在 `session/list` 里下发 `cycle/artifactDir`,客户端只对带有 `cycle/artifactDir` 的 session 发 `scope: "artifact"`,读 `cwd` 时省略 `scope`。
 - `"text"`:`{text, offset, next}`。从字节偏移 `offset`(缺省 0)读最多 1 MiB,在 UTF-8 字符边界处截断;`next` 是下一块的偏移，读到末尾为 `null`。客户端按 `next` 一块块要，不要一次读完大文件。`offset` 超过文件大小、或落在一个字符中间，以 `-32602` 拒绝,`data.reason` 为 `invalid_offset`。开头之后不合法的 UTF-8 字节换成 U+FFFD,不拒绝。
 - `"image"`:PNG、JPEG、GIF、WebP(按扩展名),`{mimeType, data}`,`data` 是 base64。大于 10 MiB 的不给 `data`,带 `tooLarge: true`。SVG 是文本，按 `"text"` 给。
 - `"binary"`:只有 `size`,没有内容。文件的前 8 KiB 里有 NUL,或不是合法的 UTF-8(在末尾截断的字符除外),就是二进制；不管 `offset` 是多少，都按开头判断。
