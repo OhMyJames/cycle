@@ -1382,6 +1382,8 @@ export type LoopTimelineRunEntry = {
     updatedAt: string;
     prUrl: string | null;
     blockedReason: string | null;
+    awaitingReview?: boolean | undefined;
+    reviewReason?: string | null | undefined;
     graph: LoopGraphSummary | null;
     steps: LoopTimelineStep[];
 };

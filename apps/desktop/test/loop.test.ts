@@ -1652,6 +1652,8 @@ describe("timeline (loop/timeline/list, CYC-534)", () => {
             updatedAt: "2026-11-28T00:00:00.000Z",
             prUrl: null,
             blockedReason: null,
+            awaitingReview: true,
+            reviewReason: "needs human merge",
             graph: null,
             steps: [step],
           },
@@ -1666,6 +1668,8 @@ describe("timeline (loop/timeline/list, CYC-534)", () => {
       if (answer.kind !== "ok") throw new Error("expected ok");
       const first = answer.entries[0];
       if (first?.entryKind !== "run") throw new Error("expected a run entry");
+      expect(first.awaitingReview).toBe(true);
+      expect(first.reviewReason).toBe("needs human merge");
       expect(first.steps[0]).toMatchObject({
         nodeRole: "design",
         verdict: "pass",
