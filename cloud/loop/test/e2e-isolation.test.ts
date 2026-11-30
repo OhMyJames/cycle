@@ -1099,4 +1099,33 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
       log: () => {},
     }),
   ).rejects.toThrow(/refusing to start.*merge\.\*\.driver|config/i);
+
+  // 5. Starting in `workspaceMode: "daemon"` refuses when the daemon repository is missing `refs/remotes/origin/<baseBranch>`.
+  const missingRefRepo = join(baseDir, "daemon-missing-ref-repo");
+  await mkdir(missingRefRepo, { recursive: true });
+  await runGit(missingRefRepo, ["init", "-b", "main"]);
+  await runGit(missingRefRepo, ["config", "user.name", "Test"]);
+  await runGit(missingRefRepo, ["config", "user.email", "test@example.com"]);
+  await writeFile(join(missingRefRepo, "README.md"), "no origin ref\n");
+  await runGit(missingRefRepo, ["add", "-A"]);
+  await runGit(missingRefRepo, ["commit", "-m", "init"]);
+  const missingRefCfg = parseConfigFile(
+    JSON.stringify({
+      ...baseJson,
+      repoRoot: missingRefRepo,
+      workspaceMode: "daemon",
+      repo: { url: upstream },
+    }),
+  );
+  await expect(
+    setUpProject(missingRefCfg, {
+      dataDir: daemonData,
+      configPath: join(baseDir, "loop.json"),
+      once: true,
+      dryRun: false,
+      workersFlag: 1,
+      stopped: () => false,
+      log: () => {},
+    }),
+  ).rejects.toThrow(/refusing to start.*refs\/remotes\/origin\/main/i);
 }, 30_000);

@@ -4,9 +4,11 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon, listenUnix } from "@cycle/daemon";
+import { CycleErrorCode } from "@cycle/protocol";
 import { fakeAgent } from "../../../apps/daemon/test/fake-agent.ts";
 import { type ApiTracker, LoopApiHandler, type ProjectApi } from "../src/api.ts";
 import { openLoopStore, type SqliteStore } from "../src/db/store.ts";
+import { NetworkWait } from "../src/engine/flow.ts";
 import { Operator } from "../src/operator/index.ts";
 import { Pipeline } from "../src/pipeline.ts";
 import { daemonWorkspace } from "../src/ports/daemon-workspace.ts";
@@ -729,24 +731,30 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
   expect(
     (await workspace.verify?.(atMax, "CYC-596", ["bun", "-e", "console.log('ok')"]))?.code,
   ).toBe(0);
-  expect(await workspace.checkPaths?.(created.cwd, [".", "src/app.ts", "../escape"])).toEqual({
+  expect(
+    await workspace.checkPaths?.(created.cwd, [".", "./", "./.", ".//", "src/app.ts", "../escape"]),
+  ).toEqual({
     ".": true,
+    "./": true,
+    "./.": true,
+    ".//": true,
     "src/app.ts": true,
     "../escape": false,
   });
 
-  // Soft defaults on RPC failure (matching local gitWorkspace non-throwing contract).
-  const failingWs = daemonWorkspace({
+  // Soft defaults on structured JSON-RPC errors (numeric code, matching local gitWorkspace non-throwing contract).
+  const rpcError = Object.assign(new Error("rpc invalid params"), { code: -32602 });
+  const rpcFailingWs = daemonWorkspace({
     client: {
       capabilities: { worktreeExec: true },
       worktreeVerify: async () => {
-        throw new Error("rpc boom");
+        throw rpcError;
       },
       worktreeGit: async () => {
-        throw new Error("rpc boom");
+        throw rpcError;
       },
       worktreeContext: async () => {
-        throw new Error("rpc boom");
+        throw rpcError;
       },
     },
     exec: runCommand,
@@ -755,25 +763,69 @@ test("DaemonWorkspace supports 240-minute timeoutMs, treats '.' as existing in c
     stateDir: join(baseDir, "failing-state"),
   });
   const at = { cwd: created.cwd, timeoutMs: 5_000 };
-  expect(await failingWs.diff(at, "origin/main")).toBe("");
-  expect(await failingWs.changedFiles(at, "origin/main")).toEqual([]);
-  expect(await failingWs.log(at, "origin/main")).toBe("");
-  expect(await failingWs.commitSubjects(at, "origin/main")).toBe("");
-  const snap1 = await failingWs.snapshot(at);
-  const snap2 = await failingWs.snapshot(at);
+  expect(await rpcFailingWs.diff(at, "origin/main")).toBe("");
+  expect(await rpcFailingWs.changedFiles(at, "origin/main")).toEqual([]);
+  expect(await rpcFailingWs.log(at, "origin/main")).toBe("");
+  expect(await rpcFailingWs.commitSubjects(at, "origin/main")).toBe("");
+  const snap1 = await rpcFailingWs.snapshot(at);
+  const snap2 = await rpcFailingWs.snapshot(at);
   expect(snap1).not.toBe(snap2);
-  await expect(failingWs.checkpoint(at, "msg")).resolves.toBeUndefined();
-  expect(await failingWs.mergeInProgress(at)).toBe(false);
-  expect(await failingWs.isAncestor(at, "origin/main")).toBe(false);
-  expect(await failingWs.unmergedFiles(at)).toEqual([]);
-  expect(await failingWs.theirCommits(at, "a".repeat(40), "origin/main", ["a.ts"])).toEqual([]);
-  expect(await failingWs.conflictMarkers(at, ["a.ts"])).toEqual({
+  await expect(rpcFailingWs.checkpoint(at, "msg")).resolves.toBeUndefined();
+  expect(await rpcFailingWs.mergeInProgress(at)).toBe(false);
+  expect(await rpcFailingWs.isAncestor(at, "origin/main")).toBe(false);
+  expect(await rpcFailingWs.unmergedFiles(at)).toEqual([]);
+  expect(await rpcFailingWs.theirCommits(at, "a".repeat(40), "origin/main", ["a.ts"])).toEqual([]);
+  expect(await rpcFailingWs.conflictMarkers(at, ["a.ts"])).toEqual({
     kind: "error",
-    output: "rpc boom",
+    output: "rpc invalid params",
   });
-  await expect(failingWs.stage(at, ["a.ts"])).resolves.toBeUndefined();
-  expect(await failingWs.conflictProbe(at, "origin/main")).toEqual([]);
-  expect(await failingWs.nodeModulesDirs(at)).toEqual({ ok: false, reason: "status_failed" });
+  await expect(rpcFailingWs.stage(at, ["a.ts"])).resolves.toBeUndefined();
+  expect(await rpcFailingWs.conflictProbe(at, "origin/main")).toEqual([]);
+  expect(await rpcFailingWs.nodeModulesDirs(at)).toEqual({ ok: false, reason: "status_failed" });
+
+  // Transport disconnect (no numeric JSON-RPC code) and DaemonStopped (-32018) throw NetworkWait instead of returning
+  // empty/false fallbacks that would misclassify a mid-call crash as "no changes on branch".
+  for (const disconnectErr of [
+    new Error("socket closed"),
+    Object.assign(new Error("daemon stopped"), { code: CycleErrorCode.DaemonStopped }),
+  ]) {
+    const disconnectedWs = daemonWorkspace({
+      client: {
+        capabilities: { worktreeExec: true },
+        worktreeVerify: async () => {
+          throw disconnectErr;
+        },
+        worktreeGit: async () => {
+          throw disconnectErr;
+        },
+        worktreeContext: async () => {
+          throw disconnectErr;
+        },
+      },
+      exec: runCommand,
+      env: {},
+      repoRoot: daemonRepo,
+      stateDir: join(baseDir, "disconnect-state"),
+    });
+    await expect(disconnectedWs.changedFiles(at, "origin/main")).rejects.toBeInstanceOf(
+      NetworkWait,
+    );
+    await expect(disconnectedWs.diff(at, "origin/main")).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.log(at, "origin/main")).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.commitSubjects(at, "origin/main")).rejects.toBeInstanceOf(
+      NetworkWait,
+    );
+    await expect(disconnectedWs.checkpoint(at, "msg")).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.mergeInProgress(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.isAncestor(at, "origin/main")).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.unmergedFiles(at)).rejects.toBeInstanceOf(NetworkWait);
+    await expect(
+      disconnectedWs.theirCommits(at, "a".repeat(40), "origin/main", ["a.ts"]),
+    ).rejects.toBeInstanceOf(NetworkWait);
+    await expect(disconnectedWs.stage(at, ["a.ts"])).rejects.toBeInstanceOf(NetworkWait);
+    const ver = await disconnectedWs.verify?.(at, "CYC-596", ["bun", "run", "check"]);
+    expect(ver?.disconnected).toBe(true);
+  }
 }, 30_000);
 
 test("PlanFlow in daemon mode preserves staged bodiesDir on resumed shaping round and accepts bun test ./", async () => {
@@ -1653,3 +1705,144 @@ test("DaemonWorkspace.verify reports transport disconnects as retryable network_
   const criteria = await store.loadCriteria("CYC-602");
   expect(criteria.items.every((c) => c.status === "pending")).toBe(true);
 });
+
+test("PlanFlow in daemon mode over real DaemonWorkspace and daemon shapes an item with bun test ./ without invalid_path", async () => {
+  const { daemonRepo, sessions: realSessions, workspace } = await setupRealDaemonEnv();
+  const stateDir = join(baseDir, "plan-real-dot-slash-state");
+  const clock = new Date("2026-11-30T05:00:00.000Z");
+  const store = openLoopStore(stateDir, () => clock, false);
+
+  // Create a real detached worktree on the daemon and add SKILL.md inside it.
+  expect((await workspace.fetchMain({ cwd: daemonRepo, timeoutMs: 15_000 })).code).toBe(0);
+  const wtSession = await realSessions.create({
+    role: "triage",
+    agent: "fake",
+    title: "Plan detached",
+    cwd: daemonRepo,
+    worktree: { base: "origin/main", name: "plan-real-dot-slash", detach: true },
+  });
+  await mkdir(join(wtSession.cwd, ".claude", "skills", "cycle-workflow"), { recursive: true });
+  await writeFile(
+    join(wtSession.cwd, ".claude", "skills", "cycle-workflow", "SKILL.md"),
+    "## 标题\n标题规则\n\n## 正文\n正文规则\n\n## 拆分一张工单\n拆分规则\n",
+  );
+  const bodiesDir = await workspace.stageContext?.("plan-2026-11-30T05-00-00-000Z", {
+    "CYC-109.md": "Make something clear",
+  });
+
+  const tracker = new FakeTracker([
+    issue({
+      id: 109,
+      number: 109,
+      key: "CYC-109",
+      title: "Needs root bun test shaping",
+      description: "Make something clear",
+      columnId: 21,
+      labelIds: [],
+      typeId: 20,
+    }),
+  ]);
+
+  await store.savePlan({
+    id: "2026-11-30T05-00-00-000Z",
+    startedAt: clock.toISOString(),
+    updatedAt: clock.toISOString(),
+    phase: "shaping",
+    worktree: wtSession.cwd,
+    bodiesDir: bodiesDir ?? null,
+    triageSessionId: wtSession.sessionId,
+    candidates: ["CYC-109"],
+    triage: {
+      categories: { "CYC-109": "能做" },
+      priorities: { "CYC-109": "medium" },
+      order: ["CYC-109"],
+      reasons: { "CYC-109": "ready" },
+      questions: {},
+    },
+    queue: [
+      {
+        key: "CYC-109",
+        issueId: 109,
+        number: 109,
+        hash: "",
+        state: "waiting",
+        round: 0,
+        shapeSessionId: null,
+        qaSessionId: null,
+        stoppedReason: null,
+        originalCommented: false,
+        rewritten: false,
+        before: null,
+        created: [],
+        pendingCreate: null,
+        linked: false,
+        notesCommented: false,
+        labelled: false,
+        findings: null,
+        output: null,
+        linkedCount: 0,
+        questions: null,
+        askCommented: false,
+        askLabelled: false,
+        stopCommented: false,
+      },
+    ],
+    triageRound: 0,
+    triageFindings: null,
+    triageDone: {},
+    stoppedReason: null,
+    endedAt: null,
+  });
+  await store.savePlanIndex({
+    open: "2026-11-30T05-00-00-000Z",
+    lastCheckedAt: null,
+    lastEndedAt: null,
+    snapshot: null,
+    leftovers: [],
+  });
+
+  const sessions = new FakeSessions(
+    {
+      dev: [],
+      qa: [],
+      shape: [
+        done(
+          `<title>Clear shaped title</title>\n<description>Opening sentence explaining what and why.\n\n${readyDescription.replace("bun test cloud/loop/test/a.test.ts", "bun test ./")}</description>\n<notes>Shaped clearly.</notes>`,
+        ),
+      ],
+      shape_qa: [done(PASS)],
+    },
+    wtSession.cwd,
+  );
+
+  const pipeline = new Pipeline({
+    config: config({
+      repoRoot: daemonRepo,
+      stateDir,
+      workspaceMode: "daemon",
+      planning: {
+        labels: { pending: 40, awaitingAnswer: 41, skip: 42, fullProcess: null },
+        backlogColumn: 21,
+        epicTypeId: 17,
+        templates: { feature: "## 验收标准\n", bug: "## 现象\n" },
+        maxPending: 5,
+        intervalMinutes: 30,
+        maxSplit: 4,
+      },
+    }),
+    tracker,
+    sessions,
+    exec: async () => {
+      throw new Error("unexpected local exec");
+    },
+    workspace,
+    store,
+    clock: { now: () => clock },
+    log: () => {},
+    env: {},
+    planInIntake: true,
+  });
+
+  const step = await pipeline.step();
+  expect(step).toMatchObject({ status: "planned", shaped: 1, stopped: 0 });
+}, 30_000);

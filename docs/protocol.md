@@ -1488,8 +1488,8 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 在指定受管 worktree 内执行单条白名单验证命令:
 
-- 参数:`{ cwd, runKey, argv: [string, ...string[]], timeoutMs }`。`runKey` 仅允许 `[A-Za-z0-9._-]{1,64}` 且不含 `..`;`cwd` 经 `realpath` 解析后必须是有效 git worktree(不能是主 checkout 根目录);`argv[0]` 仅放行与 Loop `parseVerify` 一致的白名单可执行名(`bun`);`timeoutMs` 为整数毫秒,范围 `1..14_400_000`(上限 240 分钟,与 Loop 的 `tuning.commandTimeoutMinutes` 一致,`_cycle/worktree/git` 的可选 `timeoutMs` 适用同一上限)。
-- 隔离执行:`HOME` 设为 `<dataDir>/executor-home/<runKey>`(模式 `0700`),共享缓存指向 `<dataDir>/executor-cache/{bun,ms-playwright,electron}`,环境变量严格清洗(仅保留基础 `PATH`、`LANG`、`LC_ALL`、`TERM`、`TMPDIR`、`TZ`、`CI=1` 及上述缓存路径,绝不含宿主凭据、网关令牌或 agent 登录目录)。进程在独立进程组启动,超时发送 `SIGTERM` → `SIGKILL` 回收整组子进程;正常退出后若有后台孙进程继续占用 stdout/stderr,等待宽限期后保留已读尾部输出并回收整个进程组。daemon 追踪所有在途的 `_cycle/worktree/verify` 与 `_cycle/worktree/git` 进程组,计入 `activity()` 并阻止自动更新切换(`quietForUpdate` / `drainedForUpdate`);发起连接断开或 daemon 关闭时立即终止其进程组。
+- 参数:`{ cwd, runKey, argv: [string, ...string[]], timeoutMs }`。`runKey` 仅允许 `[A-Za-z0-9._-]{1,64}` 且不含 `..`;`cwd` 经 `realpath` 解析后必须是有效 git worktree(不能是主 checkout 根目录);daemon 侧仅校验可执行名 `argv[0] === "bun"`(保持与具体项目脚本解耦,由 Loop 的 `parseVerify` 负责收紧子命令语法);`timeoutMs` 为整数毫秒,范围 `1..14_400_000`(上限 240 分钟,与 Loop 的 `tuning.commandTimeoutMinutes` 一致,`_cycle/worktree/git` 的可选 `timeoutMs` 适用同一上限)。
+- 隔离执行:`HOME` 设为 `<dataDir>/executor-home/<runKey>`(模式 `0700`;daemon 内部 git / 无 `runKey` 的 install 使用独立的 `<dataDir>/executor-internal/{git-home,install-home}`,与客户端 `runKey` 命名空间完全隔离),共享缓存指向 `<dataDir>/executor-cache/{bun,ms-playwright,electron}`,环境变量严格清洗(仅保留基础 `PATH`、`LANG`、`LC_ALL`、`TERM`、`TMPDIR`、`TZ`、`CI=1` 及上述缓存路径,绝不含宿主凭据、网关令牌或 agent 登录目录)。进程在独立进程组启动,超时发送 `SIGTERM` → `SIGKILL` 回收整组子进程;正常退出后若有后台孙进程继续占用 stdout/stderr,等待宽限期后保留已读尾部输出并回收整个进程组。daemon 追踪所有在途的 `_cycle/worktree/verify` 与 `_cycle/worktree/git` 进程组,计入 `activity()` 并阻止自动更新切换(`quietForUpdate` / `drainedForUpdate`);发起连接断开或 daemon 关闭时立即终止其进程组,若响应仍能送出则返回可重试的 `DaemonStopped`(`-32018`)错误。
 - 响应:`{ code, output, timedOut }`,`output` 按上限截断并脱敏。
 
 ### `_cycle/worktree/git`
@@ -1534,11 +1534,11 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 - `stage` `{scope, files}` → `{op, dir}`:在 `<dataDir>/executor-context/<scope>/` 写入只读文本文件(严格校验相对路径不含 `..`、`.`、反斜杠或控制字符,单 scope 上限 512 个文件与 4 MiB 总大小),返回供会话 `readRoots` 使用的目录路径。Loop 运营导出在超出预算时按「活跃/阻塞 run 与最新事件优先」裁剪并记录 `operator_export_trimmed` 事件。
 - `clean` `{scope}` → `{op, removed}`:清理 `<dataDir>/executor-context/<scope>/`。
 - `read_text` `{cwd, path, maxBytes?}` → `{op, content, truncated}`:在指定 worktree 内安全读取单个相对路径文本文件(上限 512 KiB),不跟随逃逸工作区的符号链接。Loop 读取规范文件时若 `truncated: true` 直接报错,不静默使用半截内容。
-- `check_paths` `{cwd, paths}` → `{op, exists}`:批量校验相对路径在指定 worktree 内是否存在(不跟随逃逸符号链接)。
+- `check_paths` `{cwd, paths}` → `{op, exists}`:批量校验相对路径在指定 worktree 内是否存在(不跟随逃逸符号链接;指向 worktree 根目录的 `.`、`./`、`./.` 等相对路径返回 `true`)。
 
 ### 错误与安全边界
 
-- 校验拒绝返回 JSON-RPC `-32602`,`data.reason` 取自 `WORKTREE_EXEC_REASONS`:`not_a_repository`、`not_a_worktree`、`invalid_path`、`invalid_run_key`、`invalid_scope`、`command_not_allowed`、`bundle_too_large`、`invalid_bundle`、`config_tampered`、`not_found`、`too_large`。
+- 校验拒绝返回 JSON-RPC `-32602`,`data.reason` 取自 `WORKTREE_EXEC_REASONS`:`not_a_repository`、`not_a_worktree`、`invalid_path`、`invalid_run_key`、`invalid_scope`、`command_not_allowed`、`bundle_too_large`、`invalid_bundle`、`config_tampered`、`not_found`、`too_large`;在途命令因连接断开或 daemon 关闭被中止时返回 `CycleErrorCode.DaemonStopped`(`-32018`)。
 - 所有路径参数经 `realpath` 与工作区边界检查,拒绝符号链接逃逸与非受管目录访问;所有 git ref 拒绝前导 `-` 与控制字符。
 
 ### 实现说明与偏差(CYC-594)

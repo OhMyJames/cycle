@@ -5,8 +5,9 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { WORKTREE_BUNDLE_MAX_BYTES } from "@cycle/protocol";
+import { dirname, join, posix } from "node:path";
+import { CycleErrorCode, WORKTREE_BUNDLE_MAX_BYTES } from "@cycle/protocol";
+import { NetworkWait } from "../engine/flow.ts";
 import { GIT_SAFE, gitCleanEnv, gitDeliverAuthArgs, gitDeliverEnv } from "../env.ts";
 import { withRepoLock } from "../git-lock.ts";
 import { floorHits } from "../guard/floor.ts";
@@ -27,7 +28,26 @@ const CHECK_PATHS_BATCH = 256;
 const errText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-const soft = async <T>(fn: () => Promise<T>, fallback: T): Promise<T> => {
+const isDisconnectError = (error: unknown): boolean => {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code !== "number" || code === CycleErrorCode.DaemonStopped;
+};
+
+/**
+ * Maps structured daemon JSON-RPC errors (e.g. invalid ref) to local-compatible fallbacks while propagating
+ * transport disconnects and `DaemonStopped` as `NetworkWait` so mid-call daemon crashes pause cleanly instead of
+ * misreporting empty diffs/changedFiles or silently dropping checkpoints.
+ */
+const soft = async <T>(op: string, fn: () => Promise<T>, fallback: T): Promise<T> => {
+  try {
+    return await fn();
+  } catch (error) {
+    if (isDisconnectError(error)) throw new NetworkWait(`worktreeGit:${op}`);
+    return fallback;
+  }
+};
+
+const bestEffort = async <T>(fn: () => Promise<T>, fallback: T): Promise<T> => {
   try {
     return await fn();
   } catch {
@@ -40,10 +60,9 @@ const errReason = (error: unknown): string | undefined => {
   return typeof data?.reason === "string" ? data.reason : undefined;
 };
 
-const isSafeWorktreeRelative = (path: string): boolean => {
+const isSafeCheckPath = (path: string): boolean => {
   if (
     path === "" ||
-    path === "." ||
     path.length > 1024 ||
     path.startsWith("/") ||
     path.startsWith("\\") ||
@@ -51,6 +70,12 @@ const isSafeWorktreeRelative = (path: string): boolean => {
   )
     return false;
   return !path.split(/[/\\]/).includes("..");
+};
+
+const isWorktreeRootPath = (path: string): boolean => {
+  if (!isSafeCheckPath(path)) return false;
+  const normalized = posix.normalize(path.replaceAll("\\", "/"));
+  return normalized === "." || normalized === "./";
 };
 
 export const daemonWorkspace = (deps: {
@@ -458,6 +483,7 @@ export const daemonWorkspace = (deps: {
     },
     diff: (at, base) =>
       soft(
+        "diff",
         async () =>
           (await client.worktreeGit({ op: "diff", cwd: at.cwd, base, timeoutMs: at.timeoutMs }))
             .output,
@@ -465,6 +491,7 @@ export const daemonWorkspace = (deps: {
       ),
     changedFiles: (at, base, filter) =>
       soft(
+        "changed_files",
         async () =>
           (
             await client.worktreeGit({
@@ -479,6 +506,7 @@ export const daemonWorkspace = (deps: {
       ),
     log: (at, base) =>
       soft(
+        "log",
         async () =>
           (await client.worktreeGit({ op: "log", cwd: at.cwd, base, timeoutMs: at.timeoutMs }))
             .output,
@@ -486,6 +514,7 @@ export const daemonWorkspace = (deps: {
       ),
     commitSubjects: (at, base) =>
       soft(
+        "commit_subjects",
         async () =>
           (
             await client.worktreeGit({
@@ -515,16 +544,21 @@ export const daemonWorkspace = (deps: {
       }
     },
     checkpoint: (at, message) =>
-      soft(async () => {
-        await client.worktreeGit({
-          op: "checkpoint",
-          cwd: at.cwd,
-          message,
-          timeoutMs: at.timeoutMs,
-        });
-      }, undefined),
+      soft(
+        "checkpoint",
+        async () => {
+          await client.worktreeGit({
+            op: "checkpoint",
+            cwd: at.cwd,
+            message,
+            timeoutMs: at.timeoutMs,
+          });
+        },
+        undefined,
+      ),
     mergeInProgress: (at) =>
       soft(
+        "merge_state",
         async () =>
           (await client.worktreeGit({ op: "merge_state", cwd: at.cwd, timeoutMs: at.timeoutMs }))
             .inProgress,
@@ -570,6 +604,7 @@ export const daemonWorkspace = (deps: {
     },
     isAncestor: (at, ref) =>
       soft(
+        "is_ancestor",
         async () =>
           (
             await client.worktreeGit({
@@ -583,6 +618,7 @@ export const daemonWorkspace = (deps: {
       ),
     unmergedFiles: (at) =>
       soft(
+        "merge_state",
         async () =>
           (await client.worktreeGit({ op: "merge_state", cwd: at.cwd, timeoutMs: at.timeoutMs }))
             .unmergedFiles,
@@ -590,6 +626,7 @@ export const daemonWorkspace = (deps: {
       ),
     theirCommits: (at, preMergeSha, base, files) =>
       soft(
+        "their_commits",
         async () =>
           (
             await client.worktreeGit({
@@ -622,9 +659,18 @@ export const daemonWorkspace = (deps: {
     stage: (at, files) =>
       files.length === 0
         ? Promise.resolve()
-        : soft(async () => {
-            await client.worktreeGit({ op: "stage", cwd: at.cwd, files, timeoutMs: at.timeoutMs });
-          }, undefined),
+        : soft(
+            "stage",
+            async () => {
+              await client.worktreeGit({
+                op: "stage",
+                cwd: at.cwd,
+                files,
+                timeoutMs: at.timeoutMs,
+              });
+            },
+            undefined,
+          ),
     async commitMerge(at) {
       try {
         const r = await client.worktreeGit({
@@ -638,7 +684,7 @@ export const daemonWorkspace = (deps: {
       }
     },
     conflictProbe: (at, base) =>
-      soft(async () => {
+      bestEffort(async () => {
         await fetchMain(at);
         return (
           await client.worktreeGit({
@@ -663,7 +709,7 @@ export const daemonWorkspace = (deps: {
       }
     },
     nodeModulesDirs: (at) =>
-      soft(
+      bestEffort(
         async () => {
           const r = await client.worktreeGit({
             op: "node_modules_dirs",
@@ -729,8 +775,8 @@ export const daemonWorkspace = (deps: {
           timeoutMs: at.timeoutMs,
         });
       } catch (error) {
-        // Distinguish transport/connection loss (no numeric JSON-RPC code) from daemon RPC rejection.
-        const disconnected = typeof (error as { code?: unknown } | null)?.code !== "number";
+        // Distinguish transport loss or DaemonStopped interruption from daemon RPC validation rejection.
+        const disconnected = isDisconnectError(error);
         return {
           code: 1,
           output: errText(error),
@@ -755,20 +801,29 @@ export const daemonWorkspace = (deps: {
     },
     async checkPaths(cwd, paths) {
       const out: Record<string, boolean> = {};
-      const valid: string[] = [];
+      const requestByOriginal: Array<{ original: string; wire: string }> = [];
+      const uniqueWire: string[] = [];
+      const seenWire = new Set<string>();
       for (const path of paths) {
-        if (path === ".") {
-          out[path] = true;
-        } else if (!isSafeWorktreeRelative(path)) {
+        if (!isSafeCheckPath(path)) {
           out[path] = false;
-        } else {
-          valid.push(path);
+          continue;
+        }
+        const wire = isWorktreeRootPath(path) ? "." : path;
+        requestByOriginal.push({ original: path, wire });
+        if (!seenWire.has(wire)) {
+          seenWire.add(wire);
+          uniqueWire.push(wire);
         }
       }
-      for (let i = 0; i < valid.length; i += CHECK_PATHS_BATCH) {
-        const batch = valid.slice(i, i + CHECK_PATHS_BATCH);
+      const checked: Record<string, boolean> = {};
+      for (let i = 0; i < uniqueWire.length; i += CHECK_PATHS_BATCH) {
+        const batch = uniqueWire.slice(i, i + CHECK_PATHS_BATCH);
         const r = await client.worktreeContext({ op: "check_paths", cwd, paths: batch });
-        Object.assign(out, r.exists);
+        Object.assign(checked, r.exists);
+      }
+      for (const { original, wire } of requestByOriginal) {
+        out[original] = checked[wire] === true;
       }
       return out;
     },

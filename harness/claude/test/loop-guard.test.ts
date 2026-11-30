@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { client, methods } from "@agentclientprotocol/sdk/experimental/v2";
 import type { HookCallback, HookInput, PreToolUseHookInput } from "@anthropic-ai/claude-agent-sdk";
 import { createAgent } from "../src/agent.ts";
@@ -394,4 +397,53 @@ test("createAgent registers the in-memory PreToolUse loop guard even in auto mod
     expect(humanPreHooks.some((m) => m.matcher === "EnterWorktree")).toBe(true);
     expect(humanPreHooks.some((m) => m.matcher === undefined)).toBe(false);
   });
+});
+
+test("dev loop role tracks cd/pushd/env -C targets and inspects shell script files passed to sh/bash/source", async () => {
+  const blockedCd = [
+    "cd .git && sed -i '' 's/a/b/' config",
+    "(cd .git && cat config)",
+    "pushd .git && cat config",
+    "cd .git/hooks && echo evil > pre-commit",
+    "env -C .git sed -i '' 's/a/b/' config",
+    "cd ../.git && cat config",
+    "cat > x.sh <<'EOF'\ngit push origin main\nEOF\nbash x.sh",
+    "cat > y.sh <<'EOF'\nsed -i '' 's/a/b/' .git/config\nEOF\nsh ./y.sh",
+  ];
+  for (const command of blockedCd) {
+    expect(
+      await runGuard("dev", "Bash", { command }),
+      `expected deny for: ${command}`,
+    ).toMatchObject({ permissionDecision: "deny" });
+  }
+
+  expect(await runGuard("dev", "Bash", { command: "cd src && cat config.ts" })).toBeUndefined();
+  expect(
+    await runGuard("dev", "Bash", { command: "cd .git && cd /repo/wt && cat config.ts" }),
+  ).toBeUndefined();
+
+  const dir = await mkdtemp(join(tmpdir(), "loop-guard-script-"));
+  try {
+    await writeFile(join(dir, "push.sh"), "#!/bin/sh\ngit push origin main\n");
+    await writeFile(join(dir, "tamper.sh"), "#!/bin/bash\ncd .git && cat config\n");
+    await writeFile(join(dir, "clean.sh"), "#!/bin/sh\necho hello\n");
+
+    for (const command of [
+      "bash push.sh",
+      "sh ./push.sh",
+      "bash -e tamper.sh",
+      "source push.sh",
+      ". ./tamper.sh",
+    ]) {
+      expect(
+        await runGuard("dev", "Bash", { command }, { cwd: dir }),
+        `expected deny for script file command: ${command}`,
+      ).toMatchObject({ permissionDecision: "deny" });
+    }
+    expect(
+      await runGuard("dev", "Bash", { command: "bash clean.sh" }, { cwd: dir }),
+    ).toBeUndefined();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

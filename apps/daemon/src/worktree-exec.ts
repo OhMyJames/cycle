@@ -18,6 +18,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  CycleErrorCode,
   WORKTREE_BUNDLE_MAX_BYTES,
   WORKTREE_CONTEXT_MAX_BYTES,
   WORKTREE_READ_TEXT_MAX_BYTES,
@@ -92,10 +93,9 @@ const assertSafeKey = (value: string, reason: "invalid_run_key" | "invalid_scope
   return value;
 };
 
-const assertSafeRelativePath = (relPath: string): string => {
+const assertSafeCheckPath = (relPath: string): string => {
   if (
     relPath === "" ||
-    relPath === "." ||
     relPath.startsWith("/") ||
     relPath.startsWith("\\") ||
     relPath.includes("\0") ||
@@ -104,6 +104,13 @@ const assertSafeRelativePath = (relPath: string): string => {
     throw execError("invalid_path", `Path must be relative and inside the worktree: ${relPath}`);
   }
   return relPath;
+};
+
+const assertSafeRelativePath = (relPath: string): string => {
+  if (relPath === ".") {
+    throw execError("invalid_path", `Path must be relative and inside the worktree: ${relPath}`);
+  }
+  return assertSafeCheckPath(relPath);
 };
 
 const assertManagedRef = (ref: string): string => {
@@ -115,6 +122,9 @@ const assertManagedRef = (ref: string): string => {
 
 const executorHomeDir = (dataDir: string, runKey: string): string =>
   join(dataDir, "executor-home", runKey);
+
+const executorInternalDir = (dataDir: string, name: "git-home" | "install-home"): string =>
+  join(dataDir, "executor-internal", name);
 
 const executorContextDir = (dataDir: string, scope: string): string =>
   join(dataDir, "executor-context", scope);
@@ -143,9 +153,13 @@ const ensureDir0700 = async (dir: string): Promise<string> => {
 
 const ensureExecutorDirs = async (
   dataDir: string,
-  runKey: string,
+  runKey?: string,
 ): Promise<{ home: string; bunCache: string; playwright: string; electron: string }> => {
-  const home = await ensureDir0700(executorHomeDir(dataDir, runKey));
+  const home = await ensureDir0700(
+    runKey !== undefined
+      ? executorHomeDir(dataDir, runKey)
+      : executorInternalDir(dataDir, "install-home"),
+  );
   const cacheRoot = await ensureDir0700(join(dataDir, "executor-cache"));
   const bunCache = await ensureDir0700(join(cacheRoot, "bun"));
   const playwright = await ensureDir0700(join(cacheRoot, "ms-playwright"));
@@ -193,7 +207,7 @@ const buildGitEnv = async (
   dataDir: string,
   source: Record<string, string | undefined> = process.env,
 ): Promise<Record<string, string>> => {
-  const gitHome = await ensureDir0700(join(dataDir, "executor-home", "_git"));
+  const gitHome = await ensureDir0700(executorInternalDir(dataDir, "git-home"));
   const gitConfig = await ensureExecutorGitConfig(dataDir);
   return {
     ...pickBaseEnv(source),
@@ -448,6 +462,13 @@ const spawnIsolated = async (
     if (timedOut || aborted) {
       // Ensure any lingering grandchildren in the process group are gone immediately.
       killGroup(proc, "SIGKILL");
+      if (aborted) {
+        void reading.catch(() => undefined);
+        throw new RpcError(
+          CycleErrorCode.DaemonStopped,
+          "Worktree command was interrupted because the daemon or connection closed",
+        );
+      }
     } else {
       // A grandchild that outlives the command may hold stdout/stderr open: wait briefly for buffered output, then
       // reap the entire process group while preserving everything read so far.
@@ -1222,7 +1243,7 @@ export const runWorktreeGit = async (
 
     case "install": {
       const runKey =
-        params.runKey !== undefined ? assertSafeKey(params.runKey, "invalid_run_key") : "_install";
+        params.runKey !== undefined ? assertSafeKey(params.runKey, "invalid_run_key") : undefined;
       const dirs = await ensureExecutorDirs(dataDir, runKey);
       const res = await spawnIsolated(["bun", "install"], {
         cwd: wt.path,
@@ -1232,7 +1253,7 @@ export const runWorktreeGit = async (
         keep: "tail",
         ...(options.tracker !== undefined ? { tracker: options.tracker } : {}),
         ...(options.connectionId !== undefined ? { connectionId: options.connectionId } : {}),
-        label: `install:${runKey}`,
+        label: `install:${runKey ?? "shared"}`,
       });
       return doneOf("install", res);
     }
@@ -1626,10 +1647,14 @@ export const runWorktreeContext = async (
       const wt = await resolveManagedWorktree(dataDir, params.cwd);
       const exists: Record<string, boolean> = {};
       for (const relPath of params.paths) {
-        assertSafeRelativePath(relPath);
+        assertSafeCheckPath(relPath);
         const candidate = resolve(wt.path, relPath);
-        if (!within(candidate, wt.path) || candidate === wt.path) {
+        if (!within(candidate, wt.path)) {
           throw execError("invalid_path", `Path escapes worktree: ${relPath}`);
+        }
+        if (candidate === wt.path) {
+          exists[relPath] = true;
+          continue;
         }
         const real = await realpath(candidate).catch(() => undefined);
         if (real === undefined || !within(real, wt.path)) {

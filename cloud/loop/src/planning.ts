@@ -523,6 +523,11 @@ const bodyFindings = (description: string, label: string): string[] => {
   return findings;
 };
 
+const normalizeTestPath = (path: string): string => {
+  const normalized = posix.normalize(path);
+  return normalized === "./" ? "." : normalized;
+};
+
 /** Collects every normalized `bun test ./path` file and parent directory referenced in a shaping output (CYC-594). */
 export const collectShapeTestPaths = (output: ShapeOutput): string[] => {
   const descriptions: string[] = [];
@@ -538,7 +543,7 @@ export const collectShapeTestPaths = (output: ShapeOutput): string[] => {
         if (argv?.[1] !== "test") continue;
         for (const path of argv.slice(2)) {
           if (!path.startsWith("./")) continue;
-          const relative = posix.normalize(path);
+          const relative = normalizeTestPath(path);
           paths.add(relative);
           const dir = posix.dirname(relative);
           if (dir !== ".") paths.add(dir);
@@ -565,7 +570,7 @@ const commandFindings = (description: string, label: string, rules: ShapeRules):
             );
             continue;
           }
-          const relative = posix.normalize(path);
+          const relative = normalizeTestPath(path);
           const dir = posix.dirname(relative);
           // The directory counts only when it is not the root: a test may be new, but not anywhere at all.
           if (!rules.exists(relative) && (dir === "." || !rules.exists(dir))) {

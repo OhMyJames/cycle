@@ -498,11 +498,15 @@ test("_cycle/worktree/context stages/cleans read-only files, reads text, checks 
     await contextCall(c, {
       op: "check_paths",
       cwd: wt.path,
-      paths: ["./shared.txt", "missing.txt", "escape.txt"],
+      paths: [".", "./", "./.", ".//", "./shared.txt", "missing.txt", "escape.txt"],
     }),
   ).toEqual({
     op: "check_paths",
     exists: {
+      ".": true,
+      "./": true,
+      "./.": true,
+      ".//": true,
       "./shared.txt": true,
       "missing.txt": false,
       "escape.txt": false,
@@ -668,4 +672,33 @@ test("_cycle/worktree/git preserves head and reports truncated flag without part
     expect(diff.truncated).toBe(true);
     expect(diff.output.startsWith("diff --git a/file-00.txt")).toBe(true);
   }
+});
+
+test("internal git and install homes are isolated outside executor-home so client runKeys cannot collide or delete them", async () => {
+  const { repo } = await setupRepo();
+  const wt = await createWorktree(repo, {
+    name: "auto/cyc-104",
+    base: "refs/remotes/origin/main",
+  });
+  // Trigger internal git home creation.
+  expect(await runWorktreeGit(dir, { op: "head", cwd: wt.path })).toMatchObject({
+    op: "head",
+    ok: true,
+  });
+  const internalGitHome = join(dir, "executor-internal", "git-home");
+  expect(existsSync(internalGitHome)).toBe(true);
+  expect(existsSync(join(dir, "executor-home", "_git"))).toBe(false);
+
+  // Removing a worktree with runKey="_git" must not delete the daemon's internal git home.
+  expect(
+    await runWorktreeGit(dir, {
+      op: "remove",
+      repoRoot: repo,
+      worktree: wt.path,
+      branches: ["worktree-auto/cyc-104"],
+      runKey: "_git",
+      force: true,
+    }),
+  ).toEqual({ op: "remove", status: "removed" });
+  expect(existsSync(internalGitHome)).toBe(true);
 });

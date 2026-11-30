@@ -10,12 +10,15 @@
 // When a tool call is not blocked, the hook returns `{}` (never `permissionDecision: "allow"`) so the session's normal
 // permission mode and `canUseTool` policy still run.
 
+import { readFileSync, statSync } from "node:fs";
 import { posix } from "node:path";
 import type { HookCallback, HookJSONOutput, Options } from "@anthropic-ai/claude-agent-sdk";
 
 const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 const PATH_KEY = /^(file_path|notebook_path|path|paths|file|files|dir|directory|target|cwd)$/i;
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+const SHELL_VALUE_FLAGS = new Set(["-o", "+o"]);
+const MAX_SCRIPT_INSPECT_BYTES = 256 * 1024;
 const INTERPRETERS = new Set(["node", "bun", "python", "python3", "perl", "ruby", "php"]);
 const WRAPPERS = new Set([
   "env",
@@ -161,14 +164,32 @@ const globMatches = (pattern: string, literal: string): boolean => {
 const isDotGitPart = (part: string): boolean =>
   part === ".git" || (part.startsWith(".") && hasGlob(part) && globMatches(part, ".git"));
 
+const resolveDir = (target: string, currentCwd: string | undefined): string => {
+  const p = toPosix(target.trim());
+  if (p.startsWith("/") || p.startsWith("~")) return posix.normalize(p);
+  if (currentCwd === undefined || currentCwd === "") return posix.normalize(p);
+  const c = toPosix(currentCwd);
+  return c.startsWith("/") ? posix.resolve(c, p) : posix.normalize(posix.join(c, p));
+};
+
 const pathCandidates = (raw: string, cwd?: string): string[] => {
   const p = toPosix(raw.trim());
   if (p === "") return [];
   const out = [posix.normalize(p)];
   if (!p.startsWith("/") && !p.startsWith("~") && cwd !== undefined && cwd !== "") {
-    out.push(posix.resolve(toPosix(cwd), p));
+    out.push(resolveDir(p, cwd));
   }
   return out;
+};
+
+const readScriptFile = (diskPath: string): string | undefined => {
+  try {
+    const info = statSync(diskPath);
+    if (!info.isFile() || info.size > MAX_SCRIPT_INSPECT_BYTES) return undefined;
+    return readFileSync(diskPath, "utf8");
+  } catch {
+    return undefined;
+  }
 };
 
 const isGitInternalPath = (raw: string, cwd?: string): boolean => {
@@ -559,9 +580,12 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
 
 const programOf = (token: string): string => posix.basename(toPosix(token));
 
-const unwrapCommand = (words: readonly string[]): { words: string[]; dangerousEnv?: string } => {
+const unwrapCommand = (
+  words: readonly string[],
+): { words: string[]; dangerousEnv?: string; chdir?: string } => {
   let i = 0;
   let dangerousEnv: string | undefined;
+  let chdir: string | undefined;
   while (i < words.length) {
     const token = words[i] as string;
     if (ENV_ASSIGN.test(token)) {
@@ -587,6 +611,15 @@ const unwrapCommand = (words: readonly string[]): { words: string[]; dangerousEn
         continue;
       }
       if (arg.startsWith("-")) {
+        if (prog === "env" && arg.startsWith("--chdir=")) {
+          chdir = arg.slice("--chdir=".length);
+        } else if (
+          ((prog === "env" && (arg === "-C" || arg === "--chdir")) ||
+            (prog === "sudo" && arg === "-D")) &&
+          i + 1 < words.length
+        ) {
+          chdir = words[i + 1];
+        }
         i++;
         if (valueFlags?.has(arg) && i < words.length) i++;
         continue;
@@ -599,7 +632,37 @@ const unwrapCommand = (words: readonly string[]): { words: string[]; dangerousEn
       break;
     }
   }
-  return { words: words.slice(i), ...(dangerousEnv !== undefined ? { dangerousEnv } : {}) };
+  return {
+    words: words.slice(i),
+    ...(dangerousEnv !== undefined ? { dangerousEnv } : {}),
+    ...(chdir !== undefined ? { chdir } : {}),
+  };
+};
+
+const nextCwdOf = (
+  rawWords: readonly string[],
+  currentCwd: string | undefined,
+  initialCwd: string | undefined,
+): string | undefined => {
+  const { words } = unwrapCommand(rawWords);
+  if (words.length === 0) return currentCwd;
+  const prog = programOf(words[0] as string);
+  if (prog !== "cd" && prog !== "pushd") return currentCwd;
+  let target: string | undefined;
+  let afterDoubleDash = false;
+  for (let i = 1; i < words.length; i++) {
+    const arg = words[i] as string;
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg !== "-" && arg.startsWith("-")) continue;
+    target = arg;
+    break;
+  }
+  if (target === undefined) return "~";
+  if (target === "-") return initialCwd;
+  return resolveDir(target, currentCwd);
 };
 
 const checkGitCommand = (args: readonly string[]): string | undefined => {
@@ -779,19 +842,46 @@ const skippedArgIndices = (program: string, words: readonly string[]): Set<numbe
   return skipped;
 };
 
+const inspectShellScriptFile = (
+  scriptFile: string,
+  denyRead: readonly string[],
+  cwd: string | undefined,
+  depth: number,
+  writtenFiles: ReadonlyMap<string, string>,
+): string | undefined => {
+  if (scriptFile === "-" || scriptFile === "/dev/stdin") return undefined;
+  for (const key of pathCandidates(scriptFile, cwd)) {
+    const body = writtenFiles.get(key);
+    if (body !== undefined) {
+      return checkBashCommand(body, denyRead, cwd, depth + 1, writtenFiles);
+    }
+  }
+  const diskPath = scriptFile.startsWith("/")
+    ? scriptFile
+    : cwd?.startsWith("/")
+      ? posix.resolve(toPosix(cwd), toPosix(scriptFile))
+      : undefined;
+  if (diskPath === undefined) return undefined;
+  const content = readScriptFile(diskPath);
+  if (content === undefined) return undefined;
+  return checkBashCommand(content, denyRead, cwd, depth + 1, writtenFiles);
+};
+
 const checkSegmentWords = (
   rawWords: readonly string[],
   heredocs: readonly Heredoc[],
   denyRead: readonly string[],
   cwd: string | undefined,
   depth: number,
+  writtenFiles: ReadonlyMap<string, string>,
 ): string | undefined => {
   if (depth > 5) return "command nesting depth limit exceeded in Loop session";
-  const { words, dangerousEnv } = unwrapCommand(rawWords);
+  const { words, dangerousEnv, chdir } = unwrapCommand(rawWords);
   if (dangerousEnv !== undefined) {
     return `${dangerousEnv} override is blocked in Loop sessions`;
   }
   if (words.length === 0) return undefined;
+  const segCwd = chdir !== undefined ? resolveDir(chdir, cwd) : cwd;
   const program = programOf(words[0] as string);
   const args = words.slice(1);
 
@@ -804,23 +894,47 @@ const checkSegmentWords = (
       }
     }
   } else if (SHELLS.has(program)) {
+    let sawC = false;
+    let scriptFile: string | undefined;
     for (let i = 0; i < args.length; i++) {
       const arg = args[i] as string;
       if (arg === "-c" || /^-[A-Za-z]*c[A-Za-z]*$/.test(arg)) {
+        sawC = true;
         const script = args[i + 1];
         if (script !== undefined) {
-          const reason = checkBashCommand(script, denyRead, cwd, depth + 1);
+          const reason = checkBashCommand(script, denyRead, segCwd, depth + 1, writtenFiles);
           if (reason !== undefined) return reason;
         }
         break;
       }
+      if (arg === "--") {
+        scriptFile = args[i + 1];
+        break;
+      }
+      if (SHELL_VALUE_FLAGS.has(arg)) {
+        i++;
+        continue;
+      }
+      if (arg.startsWith("-") || arg.startsWith("+")) continue;
+      scriptFile = arg;
+      break;
+    }
+    if (!sawC && scriptFile !== undefined) {
+      const reason = inspectShellScriptFile(scriptFile, denyRead, segCwd, depth, writtenFiles);
+      if (reason !== undefined) return reason;
     }
     for (const hd of heredocs) {
-      const reason = checkBashCommand(hd.body, denyRead, cwd, depth + 1);
+      const reason = checkBashCommand(hd.body, denyRead, segCwd, depth + 1, writtenFiles);
+      if (reason !== undefined) return reason;
+    }
+  } else if (program === "source" || program === ".") {
+    const scriptFile = args[0] === "--" ? args[1] : args[0];
+    if (scriptFile !== undefined) {
+      const reason = inspectShellScriptFile(scriptFile, denyRead, segCwd, depth, writtenFiles);
       if (reason !== undefined) return reason;
     }
   } else if (program === "eval" && args.length > 0) {
-    const reason = checkBashCommand(args.join(" "), denyRead, cwd, depth + 1);
+    const reason = checkBashCommand(args.join(" "), denyRead, segCwd, depth + 1, writtenFiles);
     if (reason !== undefined) return reason;
   } else if (program === "git") {
     const reason = checkGitCommand(args);
@@ -842,7 +956,7 @@ const checkSegmentWords = (
         j++;
       }
       if (execWords.length > 0) {
-        const reason = checkSegmentWords(execWords, [], denyRead, cwd, depth + 1);
+        const reason = checkSegmentWords(execWords, [], denyRead, segCwd, depth + 1, writtenFiles);
         if (reason !== undefined) return reason;
       }
       i = j;
@@ -867,10 +981,10 @@ const checkSegmentWords = (
     const parts = token.includes("=") ? [token, token.slice(token.indexOf("=") + 1)] : [token];
     for (const part of parts) {
       if (part === "") continue;
-      if (isGitInternalPath(part, cwd)) {
+      if (isGitInternalPath(part, segCwd)) {
         return "access to .git/config or .git/hooks is blocked in Loop sessions";
       }
-      if (isSensitivePath(part, denyRead, cwd)) {
+      if (isSensitivePath(part, denyRead, segCwd)) {
         return "access to sensitive credential files is blocked in Loop sessions";
       }
     }
@@ -884,26 +998,46 @@ const checkBashCommand = (
   denyRead: readonly string[],
   cwd: string | undefined,
   depth = 0,
+  inheritedWrittenFiles?: ReadonlyMap<string, string>,
 ): string | undefined => {
   if (depth > 5) return "command nesting depth limit exceeded in Loop session";
   const { segments, substitutions } = parseShell(command);
+  const writtenFiles = new Map(inheritedWrittenFiles);
 
   for (const sub of substitutions) {
-    const reason = checkBashCommand(sub, denyRead, cwd, depth + 1);
+    const reason = checkBashCommand(sub, denyRead, cwd, depth + 1, writtenFiles);
     if (reason !== undefined) return reason;
   }
 
+  let effectiveCwd = cwd;
   for (const segment of segments) {
     for (const target of segment.redirections) {
-      if (isGitInternalPath(target, cwd)) {
+      if (isGitInternalPath(target, effectiveCwd)) {
         return "redirecting to or from .git/config or .git/hooks is blocked in Loop sessions";
       }
-      if (isSensitivePath(target, denyRead, cwd)) {
+      if (isSensitivePath(target, denyRead, effectiveCwd)) {
         return "accessing sensitive credential files is blocked in Loop sessions";
       }
     }
-    const reason = checkSegmentWords(segment.words, segment.heredocs, denyRead, cwd, depth);
+    const reason = checkSegmentWords(
+      segment.words,
+      segment.heredocs,
+      denyRead,
+      effectiveCwd,
+      depth,
+      writtenFiles,
+    );
     if (reason !== undefined) return reason;
+
+    if (segment.redirections.length > 0 && segment.heredocs.length > 0) {
+      const body = segment.heredocs.map((hd) => hd.body).join("\n");
+      for (const target of segment.redirections) {
+        for (const key of pathCandidates(target, effectiveCwd)) {
+          writtenFiles.set(key, body);
+        }
+      }
+    }
+    effectiveCwd = nextCwdOf(segment.words, effectiveCwd, cwd);
   }
 
   return undefined;

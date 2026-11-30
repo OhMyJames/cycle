@@ -314,12 +314,18 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
         );
       }
       if (file.workspaceMode === "daemon") {
-        // Verify the configured repoRoot exists as a clean git repository on the daemon host at startup.
+        // Verify the configured repoRoot exists as a clean git repository on the daemon host and holds the base ref
+        // required for incremental bundle sync.
+        const baseOriginRef = `refs/remotes/origin/${config.baseBranch}`;
         try {
-          await sessions.worktreeClient.worktreeGit({
+          const probe = await sessions.worktreeClient.worktreeGit({
             op: "has_commit",
             repoRoot: config.repoRoot,
+            ref: baseOriginRef,
           });
+          if (probe.refSha === null) {
+            throw new Error(`missing base ref ${baseOriginRef}`);
+          }
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           throw new Error(

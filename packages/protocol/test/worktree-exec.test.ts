@@ -307,12 +307,26 @@ test("_cycle/worktree/context validates stage, clean, read_text, and check_paths
     worktreeContext.params.parse({
       op: "check_paths",
       cwd,
-      paths: ["./packages/protocol/test/protocol.test.ts", "packages/client/src/client.ts"],
+      paths: [
+        ".",
+        "./",
+        "./.",
+        ".//",
+        "./packages/protocol/test/protocol.test.ts",
+        "packages/client/src/client.ts",
+      ],
     }),
   ).toEqual({
     op: "check_paths",
     cwd,
-    paths: ["./packages/protocol/test/protocol.test.ts", "packages/client/src/client.ts"],
+    paths: [
+      ".",
+      "./",
+      "./.",
+      ".//",
+      "./packages/protocol/test/protocol.test.ts",
+      "packages/client/src/client.ts",
+    ],
   });
   expect(
     worktreeContext.result.parse({

@@ -2,12 +2,14 @@ import { expect, test } from "bun:test";
 import { realpath, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  CycleErrorCode,
   type WorktreeVerifyParams,
   type WorktreeVerifyResult,
   worktreeVerify,
 } from "@cycle/protocol";
 import { Daemon } from "../src/index.ts";
 import { createWorktree } from "../src/worktree.ts";
+import { runWorktreeVerify, WorktreeExecTracker } from "../src/worktree-exec.ts";
 import { connectClient } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { daemonHarness, gitIn, tempDir } from "./support.ts";
@@ -366,3 +368,49 @@ test("active _cycle/worktree/verify is tracked in activity/update checks and kil
   while (pidAlive(pid2) && Date.now() < killDeadline2) await Bun.sleep(30);
   expect(pidAlive(pid2)).toBe(false);
 }, 20_000);
+
+test("runWorktreeVerify throws retryable DaemonStopped RpcError when aborted by tracker close or disconnect", async () => {
+  const { wt } = await setupWorktree();
+
+  const tracker1 = new WorktreeExecTracker();
+  const started1 = join(wt.path, "abort-conn.started");
+  const p1 = runWorktreeVerify(
+    dir,
+    {
+      cwd: wt.path,
+      runKey: "CYC-594-abort-1",
+      argv: [
+        "bun",
+        "-e",
+        `await Bun.write(${JSON.stringify(started1)}, "1"); await new Promise(() => {});`,
+      ],
+      timeoutMs: 30_000,
+    },
+    { tracker: tracker1, connectionId: "conn-1" },
+  );
+  const d1 = Date.now() + 5_000;
+  while (!(await Bun.file(started1).exists()) && Date.now() < d1) await Bun.sleep(20);
+  tracker1.abortConnection("conn-1");
+  await expect(p1).rejects.toMatchObject({ code: CycleErrorCode.DaemonStopped });
+
+  const tracker2 = new WorktreeExecTracker();
+  const started2 = join(wt.path, "abort-close.started");
+  const p2 = runWorktreeVerify(
+    dir,
+    {
+      cwd: wt.path,
+      runKey: "CYC-594-abort-2",
+      argv: [
+        "bun",
+        "-e",
+        `await Bun.write(${JSON.stringify(started2)}, "1"); await new Promise(() => {});`,
+      ],
+      timeoutMs: 30_000,
+    },
+    { tracker: tracker2, connectionId: "conn-2" },
+  );
+  const d2 = Date.now() + 5_000;
+  while (!(await Bun.file(started2).exists()) && Date.now() < d2) await Bun.sleep(20);
+  await tracker2.closeAll();
+  await expect(p2).rejects.toMatchObject({ code: CycleErrorCode.DaemonStopped });
+}, 15_000);

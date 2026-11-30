@@ -57,15 +57,19 @@ const ManagedRefSchema = z
 
 const DiffFilterSchema = z.string().regex(/^[ACDMRTUXB*acdmtuxb]{1,16}$/);
 
-const WorktreeRelativePathSchema = z
+const WorktreeCheckPathSchema = z
   .string()
   .min(1)
   .max(1024)
   .refine((value) => {
-    if (value === "." || value.startsWith("/") || value.startsWith("\\") || value.includes("\0"))
-      return false;
+    if (value.startsWith("/") || value.startsWith("\\") || value.includes("\0")) return false;
     return !value.split(/[/\\]/).includes("..");
   }, "Path must be relative without '..'");
+
+const WorktreeRelativePathSchema = WorktreeCheckPathSchema.refine(
+  (value) => value !== ".",
+  "Path must be relative without '..'",
+);
 
 const hasControlChar = (value: string): boolean => {
   for (let i = 0; i < value.length; i += 1) {
@@ -421,7 +425,7 @@ export const WorktreeContextParamsSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("check_paths"),
     cwd: WorktreePathSchema,
-    paths: z.array(WorktreeRelativePathSchema).max(256),
+    paths: z.array(WorktreeCheckPathSchema).max(256),
   }),
 ]);
 export type WorktreeContextParams = z.input<typeof WorktreeContextParamsSchema>;
