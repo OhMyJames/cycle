@@ -138,6 +138,8 @@ export const EVENTS = {
   }),
   /** The person opened or folded a Kanban column or Backlog group by hand (not a filter opening one): are the folded defaults right? */
   loop_board_expanded: o({ target: z.enum(["column", "group"]), expanded: z.boolean() }),
+  /** The person switched the Kanban between its active execution board, full-width Backlog list, and Epics progress view. */
+  loop_board_view_changed: o({ view: z.enum(["board", "backlog", "epics"]) }),
   /** A system notification was shown for a Notice (Blocked, escalated review, stuck run or stuck write; never a permission). */
   loop_notice_notified: o({
     kind: z.enum(["blocked", "review", "stuck", "intent_stuck", "supervisor"]),
@@ -229,7 +231,7 @@ export const EVENTS = {
   /** The person opened a Loop Project's Kanban or Timeline view (CYC-533): which view and from where; never which project. */
   loop_project_view_opened: o({
     view: z.enum(["console", "kanban", "timeline"]),
-    from: z.enum(["sidebar", "overview", "timeline", "notification"]),
+    from: z.enum(["sidebar", "overview", "timeline", "notification", "board"]),
   }),
   /** The Console page read a Loop Project's board and Notices (CYC-556): only counts, never which project, ticket or text. */
   loop_console_shown: o({
@@ -692,6 +694,7 @@ export const UI_EVENTS = [
   "file_previewed",
   "loop_notice_opened",
   "loop_board_expanded",
+  "loop_board_view_changed",
   "loop_tickets_acted",
   "loop_session_joined",
   "loop_run_viewed",

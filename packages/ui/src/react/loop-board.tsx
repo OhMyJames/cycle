@@ -1,6 +1,11 @@
 import { Button } from "@ui-sdk/react/button";
 import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu";
 import {
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from "@ui-sdk/react/segmented-control";
+import {
   type CSSProperties,
   createContext,
   type RefObject,
@@ -10,34 +15,51 @@ import {
   useRef,
   useState,
 } from "react";
-import type { LoopAction, LoopBoardAnswer, LoopBoardColumn, LoopTicket } from "../api.ts";
+import type {
+  LoopAction,
+  LoopBoardAnswer,
+  LoopBoardColumn,
+  LoopNotice,
+  LoopTicket,
+} from "../api.ts";
 import { useI18n } from "./i18n.tsx";
 import {
+  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CloseIcon,
   ErrorCircleIcon,
   MessageIcon,
+  ProgressRingIcon,
   RefreshIcon,
+  SubtaskIcon,
+  WarningIcon,
 } from "./icons.tsx";
 import {
-  boardLanes,
-  columnCards,
-  filterLanes,
-  foldedByDefault,
-  type Lane,
+  type BacklogEpicGroup,
+  BOARD_SUB_VIEWS,
+  type BoardSubView,
+  backlogSections,
+  boardColumnTickets,
+  boardEpics,
+  type EpicSummary,
+  LOOSE_LANE,
   laneOpenByDefault,
   orderColumns,
+  parentsOf,
+  visibleBoardColumns,
 } from "./loop-board-layout.ts";
 import { GraphProgress } from "./loop-graph.tsx";
-import { BoardAlerts, type RetryIntents } from "./loop-notices.tsx";
+import { BoardAlerts, noticeUrgency, type RetryIntents } from "./loop-notices.tsx";
 import {
   type Act,
   ColumnAge,
+  formatEligibility,
   PRIORITIES,
   PriorityBadge,
   TicketActions,
   TicketStage,
+  TicketTypeSignal,
   useTicketDrawer,
 } from "./loop-ticket.tsx";
 import { SearchField } from "./search-field.tsx";
@@ -46,25 +68,223 @@ import { useAppState, useAppStore } from "./store-context.tsx";
 
 type PriorityFilter = "all" | (typeof PRIORITIES)[number];
 
-/** A cell of one-line rows (Backlog, Done) opens on this many and shows this many more at a time. */
+/** A list of one-line rows (Backlog groups, Done) opens on this many and shows this many more at a time. */
 const CELL_PAGE = 20;
-
-/** A lane's place among the board's rows, read by the stylesheet. */
-const laneRow = (index: number) => ({ "--loop-lane": index }) as CSSProperties;
 
 type BoardView = {
   projectKey: string;
-  columns: ReadonlyMap<number, boolean>;
-  /** Lanes a person opened or shut by hand; the rest follow `laneOpenByDefault`. */
-  lanes: ReadonlyMap<string, boolean>;
-  /** Lanes a person opened or shut by hand while a filter was on; forgotten when the filter clears. */
-  filterLanes: ReadonlyMap<string, boolean>;
+  subView: BoardSubView;
+  /** Groups or Epics a person opened or shut by hand; the rest follow their defaults. */
+  groups: ReadonlyMap<string, boolean>;
+  /** Groups or Epics opened or shut while a filter was on; forgotten when the filter clears. */
+  filterGroups: ReadonlyMap<string, boolean>;
 };
 
 /** True while a card Chat is starting: every card's Chat button waits, like the drawer's does. */
 const CardChatBusy = createContext(false);
 
+/** Signal-driven card on the execution Board (`Todo`, `In Progress`, `In Review`, `Blocked`, and compact `Done`). */
 function TicketCard({
+  ticket,
+  stateType,
+  notice,
+  act,
+  busyAction,
+  active,
+  onOpen,
+  onChat,
+}: {
+  ticket: LoopTicket;
+  stateType: string;
+  notice?: LoopNotice | undefined;
+  act: Act;
+  busyAction?: string | undefined;
+  active: boolean;
+  onOpen: (identifier: string) => void;
+  onChat: (identifier: string) => void;
+}) {
+  const { t } = useI18n();
+  const chatBusy = useContext(CardChatBusy);
+  const finished = stateType === "completed" || stateType === "canceled";
+  const isPending = !finished && ticket.pending !== undefined;
+  const cardActions: LoopAction[] = finished
+    ? []
+    : (ticket.actions ?? (isPending ? ["approve"] : []));
+  const canChat = !finished && ticket.chat === "new";
+  const hasHoverControls = !finished && !isPending && (cardActions.length > 0 || canChat);
+  const eligibilityReason =
+    !finished && stateType === "unstarted" ? formatEligibility(ticket.eligibility, t) : null;
+  const noticeTone =
+    notice === undefined
+      ? undefined
+      : notice.kind === "blocked" || notice.kind === "intent_stuck"
+        ? "danger"
+        : "attention";
+  const noticeLabel = notice === undefined ? undefined : t(`loop.notice.${notice.kind}`);
+  const noticeTip =
+    noticeLabel === undefined
+      ? undefined
+      : notice?.text
+        ? [noticeLabel, notice.text].join(" · ")
+        : noticeLabel;
+  const showAge = !finished && ticket.statusSince != null && ticket.phase === undefined;
+  const hasFooter =
+    !finished &&
+    (ticket.phase !== undefined ||
+      ticket.graph !== undefined ||
+      ticket.parent != null ||
+      showAge ||
+      isPending);
+
+  return (
+    <li
+      data-slot="loop-ticket"
+      data-id={ticket.identifier}
+      data-finished={finished ? "" : undefined}
+      data-awaiting={isPending ? "" : undefined}
+      data-active={active ? "" : undefined}
+    >
+      <div data-slot="loop-ticket-head">
+        <span data-slot="loop-ticket-lead">
+          {finished ? (
+            <span data-slot="loop-ticket-done" aria-hidden="true">
+              <CheckIcon size={12} />
+            </span>
+          ) : (
+            <TicketTypeSignal type={ticket.type} />
+          )}
+          <span data-slot="loop-ticket-id">{ticket.identifier}</span>
+        </span>
+        <span data-slot="loop-ticket-badges">
+          {finished ? (
+            ticket.statusSince ? (
+              <ColumnAge since={ticket.statusSince} />
+            ) : null
+          ) : (
+            <>
+              {isPending ? (
+                <span
+                  data-slot="loop-pending-dot"
+                  role="img"
+                  aria-label={t("loop.pending")}
+                  title={t("loop.pending")}
+                />
+              ) : null}
+              {noticeTone !== undefined && noticeTip !== undefined ? (
+                <span
+                  data-slot="loop-ticket-signal"
+                  data-tone={noticeTone}
+                  role="img"
+                  aria-label={noticeTip}
+                  title={noticeTip}
+                >
+                  {noticeTone === "danger" ? (
+                    <ErrorCircleIcon size={13} />
+                  ) : (
+                    <WarningIcon size={13} />
+                  )}
+                </span>
+              ) : null}
+              {eligibilityReason !== null ? (
+                <span
+                  data-slot="loop-eligibility"
+                  data-ok="false"
+                  role="img"
+                  aria-label={eligibilityReason}
+                  title={eligibilityReason}
+                >
+                  <WarningIcon size={13} />
+                </span>
+              ) : null}
+              <PriorityBadge priority={ticket.priority} />
+            </>
+          )}
+        </span>
+        {hasHoverControls ? (
+          <span data-slot="loop-ticket-controls">
+            <TicketActions
+              ticket={{ ...ticket, actions: cardActions }}
+              act={act}
+              busyAction={busyAction}
+              surface="card"
+            />
+            {canChat ? (
+              <Button
+                data-variant="ghost"
+                data-kind="loop-card-chat"
+                disabled={chatBusy}
+                data-busy={chatBusy ? "" : undefined}
+                title={t("loop.chat.cardStart")}
+                aria-label={`${t("loop.chat.cardStart")} ${ticket.identifier}`}
+                onClick={() => onChat(ticket.identifier)}
+              >
+                <MessageIcon size={12} />
+                <span>{t("loop.chat.cardStart")}</span>
+              </Button>
+            ) : null}
+          </span>
+        ) : null}
+      </div>
+      <button
+        type="button"
+        data-slot="loop-ticket-title"
+        title={ticket.title}
+        onClick={() => onOpen(ticket.identifier)}
+      >
+        <span data-slot="loop-ticket-text">{ticket.title}</span>
+      </button>
+      {!finished && ticket.pending?.reason ? (
+        <p data-slot="loop-pending-reason">{ticket.pending.reason}</p>
+      ) : null}
+      {hasFooter ? (
+        <div data-slot="loop-ticket-foot">
+          <span data-slot="loop-ticket-foot-meta">
+            {ticket.phase ? <TicketStage phase={ticket.phase} compact /> : null}
+            {ticket.graph ? <GraphProgress graph={ticket.graph} compact /> : null}
+            {ticket.parent ? (
+              <span
+                data-slot="loop-ticket-parent"
+                title={`${ticket.parent.identifier} · ${ticket.parent.title}`}
+              >
+                <SubtaskIcon size={11} />
+                <span data-slot="loop-ticket-parent-title">{ticket.parent.title}</span>
+              </span>
+            ) : null}
+          </span>
+          {showAge && ticket.statusSince ? <ColumnAge since={ticket.statusSince} /> : null}
+          {isPending && (cardActions.length > 0 || canChat) ? (
+            <span data-slot="loop-ticket-controls">
+              <TicketActions
+                ticket={{ ...ticket, actions: cardActions }}
+                act={act}
+                busyAction={busyAction}
+                surface="card"
+                quick
+              />
+              {canChat ? (
+                <Button
+                  data-variant="ghost"
+                  data-kind="loop-card-chat"
+                  disabled={chatBusy}
+                  data-busy={chatBusy ? "" : undefined}
+                  title={t("loop.chat.cardStart")}
+                  aria-label={`${t("loop.chat.cardStart")} ${ticket.identifier}`}
+                  onClick={() => onChat(ticket.identifier)}
+                >
+                  <MessageIcon size={12} />
+                  <span>{t("loop.chat.cardStart")}</span>
+                </Button>
+              ) : null}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+/** Spacious approval card at the top of Backlog: full title on top, planning summary beside always-visible Approve / Return. */
+function PendingBacklogCard({
   ticket,
   act,
   busyAction,
@@ -81,42 +301,35 @@ function TicketCard({
 }) {
   const { t } = useI18n();
   const chatBusy = useContext(CardChatBusy);
-  const isPending = ticket.pending !== undefined;
-  // The server's own list of what can be done; an older server says nothing, so a waiting ticket keeps its Approve.
-  const cardActions: LoopAction[] = ticket.actions ?? (isPending ? ["approve"] : []);
+  const cardActions: LoopAction[] = ticket.actions ?? ["approve"];
   const canChat = ticket.chat === "new";
-  const eligibility = ticket.eligibility;
-  const showAge = ticket.statusSince != null && ticket.phase === undefined;
-  const hasFooter =
-    ticket.phase !== undefined ||
-    showAge ||
-    eligibility?.ok === true ||
-    cardActions.length > 0 ||
-    canChat ||
-    ticket.graph !== undefined;
-  // The title button stretches over the whole card (CSS), so clicking anywhere on the card opens the drawer;
-  // the checkbox and action buttons sit above it, so pressing them does not open it.
   return (
     <li
       data-slot="loop-ticket"
       data-id={ticket.identifier}
-      data-pending={isPending ? "" : undefined}
+      data-awaiting=""
       data-active={active ? "" : undefined}
     >
       <div data-slot="loop-ticket-head">
         <span data-slot="loop-ticket-lead">
+          <TicketTypeSignal type={ticket.type} />
           <span data-slot="loop-ticket-id">{ticket.identifier}</span>
-          {ticket.type ? <span data-slot="loop-ticket-type">{ticket.type}</span> : null}
+          {ticket.parent ? (
+            <span
+              data-slot="loop-ticket-parent"
+              title={`${ticket.parent.identifier} · ${ticket.parent.title}`}
+            >
+              <SubtaskIcon size={11} />
+              <span data-slot="loop-ticket-parent-title">{ticket.parent.title}</span>
+            </span>
+          ) : null}
         </span>
         <span data-slot="loop-ticket-badges">
-          {isPending ? (
-            <span data-slot="loop-pending-badge">
-              <span data-slot="loop-pending-dot" aria-hidden="true" />
-              {t("loop.pending")}
-            </span>
-          ) : (
-            <PriorityBadge priority={ticket.priority} />
-          )}
+          <span data-slot="loop-pending-badge">
+            <span data-slot="loop-pending-dot" aria-hidden="true" />
+            {t("loop.pending")}
+          </span>
+          <PriorityBadge priority={ticket.priority} />
         </span>
       </div>
       <button
@@ -127,194 +340,167 @@ function TicketCard({
       >
         <span data-slot="loop-ticket-text">{ticket.title}</span>
       </button>
-      {ticket.pending?.reason ? (
-        <p data-slot="loop-pending-reason">{ticket.pending.reason}</p>
-      ) : null}
-      {eligibility?.ok === false && eligibility.summary ? (
-        <p data-slot="loop-eligibility" data-ok="false">
-          <span data-slot="loop-eligibility-dot" aria-hidden="true" />
-          {eligibility.summary}
-        </p>
-      ) : null}
-      {hasFooter ? (
-        <div data-slot="loop-ticket-foot">
-          <span data-slot="loop-ticket-foot-meta">
-            {isPending ? <PriorityBadge priority={ticket.priority} /> : null}
-            {ticket.phase ? <TicketStage phase={ticket.phase} /> : null}
-            {showAge && ticket.statusSince ? <ColumnAge since={ticket.statusSince} /> : null}
-            {eligibility?.ok === true ? (
-              <span data-slot="loop-eligibility" data-ok="true" title={t("loop.eligibility.ready")}>
-                <span data-slot="loop-eligibility-dot" aria-hidden="true" />
-                {t("loop.eligibility.ready")}
-              </span>
-            ) : null}
-            {ticket.graph ? <GraphProgress graph={ticket.graph} /> : null}
-          </span>
-          {cardActions.length > 0 || canChat ? (
-            <span data-slot="loop-ticket-controls">
-              <TicketActions
-                ticket={{ ...ticket, actions: cardActions }}
-                act={act}
-                busyAction={busyAction}
-                surface="card"
-                quick={isPending}
-              />
-              {canChat ? (
-                <Button
-                  data-variant="ghost"
-                  data-kind="loop-card-chat"
-                  disabled={chatBusy}
-                  data-busy={chatBusy ? "" : undefined}
-                  aria-label={`${t("loop.chat.cardStart")} ${ticket.identifier}`}
-                  onClick={() => onChat(ticket.identifier)}
-                >
-                  <MessageIcon size={12} />
-                  <span>{t("loop.chat.cardStart")}</span>
-                </Button>
-              ) : null}
-            </span>
+      <div data-slot="loop-pending-bar">
+        {ticket.pending?.reason ? (
+          <p data-slot="loop-pending-reason">{ticket.pending.reason}</p>
+        ) : (
+          <span />
+        )}
+        <span data-slot="loop-ticket-controls">
+          <TicketActions
+            ticket={{ ...ticket, actions: cardActions }}
+            act={act}
+            busyAction={busyAction}
+            surface="card"
+            quick
+          />
+          {canChat ? (
+            <Button
+              data-variant="ghost"
+              data-kind="loop-card-chat"
+              disabled={chatBusy}
+              data-busy={chatBusy ? "" : undefined}
+              title={t("loop.chat.cardStart")}
+              aria-label={`${t("loop.chat.cardStart")} ${ticket.identifier}`}
+              onClick={() => onChat(ticket.identifier)}
+            >
+              <MessageIcon size={12} />
+              <span>{t("loop.chat.cardStart")}</span>
+            </Button>
           ) : null}
-        </div>
+        </span>
+      </div>
+    </li>
+  );
+}
+
+/**
+ * Clean single-line row for Backlog and Epic child lists:
+ * ID and full title start on a straight vertical line; trailing signals use dots and icons instead of text pills,
+ * and compact icon actions swap in on hover or keyboard focus.
+ */
+function CompactTicketRow({
+  ticket,
+  columnBadge,
+  finished = false,
+  act,
+  busyAction,
+  active,
+  onOpen,
+  onChat,
+}: {
+  ticket: LoopTicket;
+  columnBadge?: LoopBoardColumn | undefined;
+  finished?: boolean | undefined;
+  act: Act;
+  busyAction?: string | undefined;
+  active: boolean;
+  onOpen: (identifier: string) => void;
+  onChat: (identifier: string) => void;
+}) {
+  const { t } = useI18n();
+  const chatBusy = useContext(CardChatBusy);
+  const isPending = !finished && ticket.pending !== undefined;
+  const cardActions: LoopAction[] = finished
+    ? []
+    : (ticket.actions ?? (isPending ? ["approve"] : []));
+  const canChat = !finished && ticket.chat === "new";
+  const hasControls = cardActions.length > 0 || canChat;
+  const showReady = !finished && ticket.phase === undefined && ticket.eligibility?.ok === true;
+  const showType = ticket.type != null && ticket.type !== "Feature";
+
+  return (
+    <li
+      data-slot="loop-ticket"
+      data-row=""
+      data-id={ticket.identifier}
+      data-finished={finished ? "" : undefined}
+      data-active={active ? "" : undefined}
+    >
+      {columnBadge ? (
+        <span
+          data-slot="loop-epic-col"
+          data-state-type={columnBadge.stateType}
+          data-role={columnBadge.role ?? undefined}
+        >
+          <span data-slot="loop-column-dot" aria-hidden="true" />
+          <span>{columnBadge.name}</span>
+        </span>
+      ) : null}
+      <span data-slot="loop-ticket-id">{ticket.identifier}</span>
+      <button
+        type="button"
+        data-slot="loop-ticket-title"
+        title={ticket.title}
+        onClick={() => onOpen(ticket.identifier)}
+      >
+        <span data-slot="loop-ticket-text">{ticket.title}</span>
+      </button>
+      <span data-slot="loop-row-meta">
+        {ticket.phase ? <TicketStage phase={ticket.phase} compact /> : null}
+        {isPending ? (
+          <span
+            data-slot="loop-pending-dot"
+            role="img"
+            aria-label={t("loop.pending")}
+            title={t("loop.pending")}
+          />
+        ) : null}
+        {showReady ? (
+          <span
+            data-slot="loop-eligibility"
+            data-ok="true"
+            role="img"
+            aria-label={t("loop.eligibility.ready")}
+            title={t("loop.eligibility.ready")}
+          >
+            <span data-slot="loop-eligibility-dot" aria-hidden="true" />
+          </span>
+        ) : null}
+        {showType ? <TicketTypeSignal type={ticket.type} /> : null}
+        {!finished ? <PriorityBadge priority={ticket.priority} /> : null}
+        {finished && ticket.statusSince ? <ColumnAge since={ticket.statusSince} /> : null}
+      </span>
+      {hasControls ? (
+        <span data-slot="loop-ticket-controls">
+          <TicketActions
+            ticket={{ ...ticket, actions: cardActions }}
+            act={act}
+            busyAction={busyAction}
+            surface="card"
+          />
+          {canChat ? (
+            <Button
+              data-variant="ghost"
+              data-kind="loop-card-chat"
+              disabled={chatBusy}
+              data-busy={chatBusy ? "" : undefined}
+              title={t("loop.chat.cardStart")}
+              aria-label={`${t("loop.chat.cardStart")} ${ticket.identifier}`}
+              onClick={() => onChat(ticket.identifier)}
+            >
+              <MessageIcon size={12} />
+              <span>{t("loop.chat.cardStart")}</span>
+            </Button>
+          ) : null}
+        </span>
       ) : null}
     </li>
   );
 }
 
-/** A ring that fills as a lane's tickets are done. */
-function ProgressRing({ done, total }: { done: number; total: number }) {
-  const length = 2 * Math.PI * 5;
-  const part = total > 0 ? Math.min(1, done / total) : 0;
-  return (
-    <svg
-      data-slot="loop-lane-ring"
-      data-done={total > 0 && done >= total ? "" : undefined}
-      width={14}
-      height={14}
-      viewBox="0 0 14 14"
-      aria-hidden="true"
-    >
-      <circle data-part="track" cx={7} cy={7} r={5} fill="none" strokeWidth={2} />
-      <circle
-        data-part="value"
-        cx={7}
-        cy={7}
-        r={5}
-        fill="none"
-        strokeWidth={2}
-        strokeLinecap="round"
-        strokeDasharray={`${length * part} ${length}`}
-        transform="rotate(-90 7 7)"
-      />
-    </svg>
-  );
-}
-
-/** A lane's head, across every column: the arrow folds it, the title opens the parent's drawer. */
-function LaneHead({
-  lane,
-  index,
-  open,
-  columns,
-  onToggle,
-  onOpen,
-}: {
-  lane: Lane;
-  index: number;
-  open: boolean;
-  /** The board's columns in display order, for what a folded lane says it holds. */
-  columns: readonly LoopBoardColumn[];
-  onToggle: () => void;
-  onOpen: (identifier: string) => void;
-}) {
-  const { t } = useI18n();
-  const { head, progress } = lane;
-  const name = head?.identifier ?? t("loop.lane.other");
-  // Where the parent itself is, once it has left Backlog (where a parent usually waits, so it goes unsaid).
-  const headColumn = columns.find(
-    (c) => c.name === head?.ticket?.column && c.stateType !== "backlog",
-  )?.name;
-  let waiting = head?.ticket?.pending !== undefined ? 1 : 0;
-  for (const tickets of lane.cells.values())
-    waiting += tickets.filter((tk) => tk.pending !== undefined).length;
-  return (
-    <div
-      data-slot="loop-lane"
-      data-key={lane.key}
-      data-open={open ? "" : undefined}
-      style={laneRow(index)}
-    >
-      <button
-        type="button"
-        data-slot="loop-group-toggle"
-        aria-expanded={open}
-        aria-label={t("loop.group.toggle", { id: name })}
-        onClick={onToggle}
-      >
-        {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-      </button>
-      {progress ? <ProgressRing done={progress.done} total={progress.total} /> : null}
-      {head ? (
-        <>
-          <span data-slot="loop-ticket-id">{head.identifier}</span>
-          {head.ticket?.type ? <span data-slot="loop-ticket-type">{head.ticket.type}</span> : null}
-          <button
-            type="button"
-            data-slot="loop-group-title"
-            title={head.title}
-            onClick={() => onOpen(head.identifier)}
-          >
-            {head.title}
-          </button>
-        </>
-      ) : (
-        <span data-slot="loop-lane-name">{t("loop.lane.other")}</span>
-      )}
-      {waiting > 0 ? (
-        <span data-slot="loop-pending-badge">
-          <span data-slot="loop-pending-dot" aria-hidden="true" />
-          {t("loop.pending")} {waiting}
-        </span>
-      ) : null}
-      {head?.ticket ? <PriorityBadge priority={head.ticket.priority} /> : null}
-      {headColumn !== undefined ? <span data-slot="loop-lane-fact">{headColumn}</span> : null}
-      {head?.ticket?.phase ? <TicketStage phase={head.ticket.phase} /> : null}
-      <span data-slot="loop-lane-facts">
-        {open
-          ? null
-          : columns.map((c) => {
-              const count = lane.cells.get(c.id)?.length ?? 0;
-              return count > 0 ? (
-                <span key={c.id} data-slot="loop-lane-fact">
-                  {c.name} {count}
-                </span>
-              ) : null;
-            })}
-        {progress ? (
-          <span data-slot="loop-group-progress">
-            {t("loop.group.progress", { done: progress.done, total: progress.total })}
-          </span>
-        ) : null}
-      </span>
-    </div>
-  );
-}
-
-/** One lane's tickets in one column. Backlog and the finished columns are one-line rows; the rest are cards. */
-function Cell({
-  lane,
-  index,
+/** Paginated list of single-line rows (20 at a time). */
+function PagedRowList({
   tickets,
-  density,
+  finished = false,
   openIdentifier,
   act,
   busyAction,
   onOpen,
   onChat,
 }: {
-  lane: Lane;
-  index: number;
   tickets: readonly LoopTicket[];
-  density: "row" | "card";
+  finished?: boolean | undefined;
   openIdentifier?: string | undefined;
   act: Act;
   busyAction?: string | undefined;
@@ -322,15 +508,16 @@ function Cell({
   onChat: (identifier: string) => void;
 }) {
   const { t } = useI18n();
-  const [limit, setLimit] = useState(density === "row" ? CELL_PAGE : Number.POSITIVE_INFINITY);
+  const [limit, setLimit] = useState(CELL_PAGE);
   const hidden = Math.max(0, tickets.length - limit);
   return (
-    <div data-slot="loop-cell" data-lane={lane.key} data-density={density} style={laneRow(index)}>
+    <div data-slot="loop-row-group" data-density="row">
       <ul data-slot="loop-tickets">
         {tickets.slice(0, limit).map((ticket) => (
-          <TicketCard
+          <CompactTicketRow
             key={ticket.identifier}
             ticket={ticket}
+            finished={finished}
             act={act}
             busyAction={busyAction}
             active={openIdentifier === ticket.identifier}
@@ -352,37 +539,27 @@ function Cell({
   );
 }
 
+/** Independent vertical column on the execution Board (always open, no manual column collapse). */
 function Column({
   column,
-  place,
-  lanes,
-  laneOpen,
-  ticketCount,
+  tickets,
   totalCount,
   filtered,
+  suppressEmpty = false,
   openIdentifier,
-  collapsed,
-  canHide,
-  onFold,
+  noticesByTicket,
   act,
   busyAction,
   onOpen,
   onChat,
 }: {
   column: LoopBoardColumn;
-  /** Its place among the columns, from 1. */
-  place: number;
-  lanes: readonly Lane[];
-  laneOpen: (lane: Lane) => boolean;
-  /** How many cards the column shows, and how many it has with no filter on. */
-  ticketCount: number;
+  tickets: readonly LoopTicket[];
   totalCount: number;
   filtered: boolean;
+  suppressEmpty?: boolean | undefined;
   openIdentifier?: string | undefined;
-  collapsed: boolean;
-  /** An open column that starts folded can be folded again. */
-  canHide: boolean;
-  onFold: (fold: boolean) => void;
+  noticesByTicket: ReadonlyMap<string, LoopNotice>;
   act: Act;
   busyAction?: string | undefined;
   onOpen: (identifier: string) => void;
@@ -390,82 +567,244 @@ function Column({
 }) {
   const { t } = useI18n();
   const { id, name: title, stateType } = column;
-  // The board may hold only the newest of a long column: the count then says there are more.
   const total = column.more ? `${totalCount}+` : `${totalCount}`;
-  const countLabel = filtered && ticketCount !== totalCount ? `${ticketCount}/${total}` : total;
-  const density =
-    stateType === "backlog" || stateType === "completed" || stateType === "canceled"
-      ? "row"
-      : "card";
+  const countLabel =
+    filtered && tickets.length !== totalCount ? `${tickets.length}/${total}` : total;
+  const finished = stateType === "completed" || stateType === "canceled";
+  const [limit, setLimit] = useState(finished ? CELL_PAGE : Number.POSITIVE_INFINITY);
+  const shownTickets = finished ? tickets.slice(0, limit) : tickets;
+  const hidden = finished ? Math.max(0, tickets.length - limit) : 0;
+
   return (
     <section
       data-slot="loop-column"
-      data-collapsed={collapsed ? "" : undefined}
       data-column={id}
       data-state-type={stateType}
       data-role={column.role ?? undefined}
       aria-label={title}
-      style={{ "--loop-column": place } as CSSProperties}
     >
-      {collapsed ? (
+      <header data-slot="loop-column-head">
+        <span data-slot="loop-column-dot" aria-hidden="true" />
+        <h3 data-slot="loop-column-title">{title}</h3>
+        <span data-slot="loop-column-count">{countLabel}</span>
+      </header>
+      {tickets.length > 0 ? (
+        <div data-slot="loop-cell" data-density="card">
+          <ul data-slot="loop-tickets">
+            {shownTickets.map((ticket) => (
+              <TicketCard
+                key={ticket.identifier}
+                ticket={ticket}
+                stateType={stateType}
+                notice={noticesByTicket.get(ticket.identifier)}
+                act={act}
+                busyAction={busyAction}
+                active={openIdentifier === ticket.identifier}
+                onOpen={onOpen}
+                onChat={onChat}
+              />
+            ))}
+          </ul>
+          {hidden > 0 ? (
+            <Button
+              data-variant="ghost"
+              data-kind="loop-more"
+              onClick={() => setLimit((n) => n + CELL_PAGE)}
+            >
+              {t("loop.more", { count: hidden })}
+            </Button>
+          ) : null}
+        </div>
+      ) : !filtered && !suppressEmpty ? (
+        <p data-slot="loop-cell-empty">{t("loop.column.empty")}</p>
+      ) : null}
+    </section>
+  );
+}
+
+/** One Epic group inside the full-width Backlog view. */
+function BacklogEpicSection({
+  group,
+  open,
+  openIdentifier,
+  act,
+  busyAction,
+  onToggle,
+  onOpen,
+  onChat,
+}: {
+  group: BacklogEpicGroup;
+  open: boolean;
+  openIdentifier?: string | undefined;
+  act: Act;
+  busyAction?: string | undefined;
+  onToggle: () => void;
+  onOpen: (identifier: string) => void;
+  onChat: (identifier: string) => void;
+}) {
+  const { t } = useI18n();
+  const { head, progress, tickets } = group;
+  return (
+    <section
+      data-slot="loop-backlog-group"
+      data-key={group.key}
+      aria-label={`${head.identifier} ${head.title}`}
+    >
+      <div data-slot="loop-lane" data-key={group.key} data-open={open ? "" : undefined}>
         <button
           type="button"
-          data-slot="loop-column-fold"
-          aria-expanded={false}
-          aria-label={t("loop.column.show", { name: title })}
-          onClick={() => onFold(false)}
+          data-slot="loop-group-toggle"
+          aria-expanded={open}
+          aria-label={t("loop.group.toggle", { id: head.identifier })}
+          onClick={onToggle}
         >
-          <span data-slot="loop-column-dot" aria-hidden="true" />
-          <span data-slot="loop-column-title">{title}</span>
-          <span data-slot="loop-column-count">{countLabel}</span>
+          {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
         </button>
-      ) : (
-        <header data-slot="loop-column-head">
-          <span data-slot="loop-column-dot" aria-hidden="true" />
-          <h3 data-slot="loop-column-title">{title}</h3>
-          <span data-slot="loop-column-count">{countLabel}</span>
-          {canHide ? (
-            <button
-              type="button"
-              data-slot="loop-column-hide"
-              aria-expanded={true}
-              aria-label={t("loop.column.hide", { name: title })}
-              onClick={() => onFold(true)}
-            >
-              <ChevronRightIcon size={12} />
-            </button>
-          ) : null}
-        </header>
-      )}
-      {lanes.map((lane, index) => {
-        const tickets = lane.cells.get(id);
-        if (tickets === undefined || tickets.length === 0 || !laneOpen(lane)) return null;
-        // A folded column keeps a count in each lane (with one lane, its head already says it).
-        if (collapsed && lanes.length < 2) return null;
-        return collapsed ? (
-          <span
-            key={lane.key}
-            data-slot="loop-cell-count"
-            data-lane={lane.key}
-            style={laneRow(index)}
-          >
-            {tickets.length}
-          </span>
-        ) : (
-          <Cell
-            key={lane.key}
-            lane={lane}
-            index={index}
-            tickets={tickets}
-            density={density}
-            openIdentifier={openIdentifier}
-            act={act}
-            busyAction={busyAction}
-            onOpen={onOpen}
-            onChat={onChat}
+        {progress ? (
+          <ProgressRingIcon
+            data-slot="loop-lane-ring"
+            data-done={progress.total > 0 && progress.done >= progress.total ? "" : undefined}
+            done={progress.done}
+            total={progress.total}
+            size={14}
           />
-        );
-      })}
+        ) : null}
+        <button
+          type="button"
+          data-slot="loop-group-title"
+          aria-label={head.title}
+          title={`${head.identifier} · ${head.title}`}
+          onClick={() => onOpen(head.identifier)}
+        >
+          <span data-slot="loop-ticket-id">{head.identifier}</span>
+          <span>{head.title}</span>
+        </button>
+        <span data-slot="loop-lane-facts">
+          {head.ticket && head.ticket.priority !== "low" ? (
+            <PriorityBadge priority={head.ticket.priority} />
+          ) : null}
+          {progress ? (
+            <span data-slot="loop-group-progress">
+              {t("loop.group.progress", { done: progress.done, total: progress.total })}
+            </span>
+          ) : null}
+          <span data-slot="loop-column-count">{tickets.length}</span>
+        </span>
+      </div>
+      {open ? (
+        <PagedRowList
+          tickets={tickets}
+          openIdentifier={openIdentifier}
+          act={act}
+          busyAction={busyAction}
+          onOpen={onOpen}
+          onChat={onChat}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+/** One Epic card in the Epics progress view: overall completion ring, column breakdown, and all children. */
+function EpicCard({
+  epic,
+  columns,
+  open,
+  openIdentifier,
+  act,
+  busyAction,
+  onToggle,
+  onOpen,
+  onChat,
+}: {
+  epic: EpicSummary;
+  columns: readonly LoopBoardColumn[];
+  open: boolean;
+  openIdentifier?: string | undefined;
+  act: Act;
+  busyAction?: string | undefined;
+  onToggle: () => void;
+  onOpen: (identifier: string) => void;
+  onChat: (identifier: string) => void;
+}) {
+  const { t } = useI18n();
+  const { head, progress, columnCounts, children } = epic;
+  const headColumn = columns.find(
+    (c) => c.name === head.ticket?.column && c.stateType !== "backlog",
+  )?.name;
+
+  return (
+    <section
+      data-slot="loop-epic-card"
+      data-key={epic.key}
+      aria-label={`${head.identifier} ${head.title}`}
+    >
+      <div data-slot="loop-lane" data-key={epic.key} data-open={open ? "" : undefined}>
+        <button
+          type="button"
+          data-slot="loop-group-toggle"
+          aria-expanded={open}
+          aria-label={t("loop.group.toggle", { id: head.identifier })}
+          onClick={onToggle}
+        >
+          {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+        </button>
+        {progress ? (
+          <ProgressRingIcon
+            data-slot="loop-lane-ring"
+            data-done={progress.total > 0 && progress.done >= progress.total ? "" : undefined}
+            done={progress.done}
+            total={progress.total}
+            size={14}
+          />
+        ) : null}
+        <button
+          type="button"
+          data-slot="loop-group-title"
+          aria-label={head.title}
+          title={`${head.identifier} · ${head.title}`}
+          onClick={() => onOpen(head.identifier)}
+        >
+          <span data-slot="loop-ticket-id">{head.identifier}</span>
+          <span>{head.title}</span>
+        </button>
+        {headColumn !== undefined ? <span data-slot="loop-lane-fact">{headColumn}</span> : null}
+        {head.ticket?.phase ? <TicketStage phase={head.ticket.phase} compact /> : null}
+        <span data-slot="loop-lane-facts">
+          {columnCounts
+            .filter(({ column }) => !open || column.stateType !== "completed")
+            .map(({ column, count }) => (
+              <span key={column.id} data-slot="loop-lane-fact">
+                {column.name} {count}
+              </span>
+            ))}
+          {head.ticket ? <PriorityBadge priority={head.ticket.priority} /> : null}
+          {progress ? (
+            <span data-slot="loop-group-progress">
+              {t("loop.group.progress", { done: progress.done, total: progress.total })}
+            </span>
+          ) : null}
+        </span>
+      </div>
+      {open && children.length > 0 ? (
+        <div data-slot="loop-epic-children" data-density="row">
+          <ul data-slot="loop-tickets">
+            {children.map(({ ticket, column }) => (
+              <CompactTicketRow
+                key={ticket.identifier}
+                ticket={ticket}
+                columnBadge={column}
+                finished={column.stateType === "completed" || column.stateType === "canceled"}
+                act={act}
+                busyAction={busyAction}
+                active={openIdentifier === ticket.identifier}
+                onOpen={onOpen}
+                onChat={onChat}
+              />
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -516,6 +855,7 @@ function useColumnMoves(root: RefObject<HTMLElement | null>) {
       for (const node of el.querySelectorAll<HTMLElement>('[data-slot="loop-ticket"][data-id]')) {
         const id = node.dataset.id ?? "";
         const column = node.closest<HTMLElement>('[data-slot="loop-column"]')?.dataset.column ?? "";
+        if (column === "") continue;
         const rect = node.getBoundingClientRect();
         const at = {
           column,
@@ -585,14 +925,14 @@ export function Board({
     setChatProblem(undefined);
     setChatOrphan(undefined);
   };
-  // A notice from one project's board must not follow the person to another.
   const [chatProject, setChatProject] = useState(projectKey);
   if (chatProject !== projectKey) {
     setChatProject(projectKey);
     clearChatProblem();
+    setQuery("");
+    setPriority("all");
   }
   const chat = async (identifier: string) => {
-    // One conversation at a time: a double press or a press on a second card must not start another session.
     if (chatBusyRef.current) return;
     chatBusyRef.current = true;
     setChatBusy(true);
@@ -645,40 +985,52 @@ export function Board({
 
   const columns =
     answer !== undefined && answer !== "loading" && answer.kind === "ok" ? answer.columns : [];
-  // Columns left to right by state; other consumers (pending counts, ticket lookup) deliberately use server order.
-  const displayColumns = useMemo(() => orderColumns(columns), [columns]);
-  const folded = useMemo(() => foldedByDefault(columns), [columns]);
-  const allLanes = useMemo(() => boardLanes(columns), [columns]);
+  const orderedAllColumns = useMemo(() => orderColumns(columns), [columns]);
+  const parents = useMemo(() => parentsOf(columns), [columns]);
+  const displayColumns = useMemo(() => visibleBoardColumns(columns, parents), [columns, parents]);
+  const allEpics = useMemo(() => boardEpics(columns), [columns]);
+  const noticesByTicket = useMemo(() => {
+    const map = new Map<string, LoopNotice>();
+    const sorted = projectNotices
+      .filter((n) => n.kind !== "operator" && n.identifier !== null)
+      .map((n, i) => ({ n, i }))
+      .sort((a, b) => noticeUrgency(a.n) - noticeUrgency(b.n) || a.i - b.i);
+    for (const { n } of sorted) {
+      if (n.identifier !== null && !map.has(n.identifier)) map.set(n.identifier, n);
+    }
+    return map;
+  }, [projectNotices]);
 
-  // What a person opened or folded by hand, for this project only: switching project starts over.
   const fresh = (key: string): BoardView => ({
     projectKey: key,
-    columns: new Map(),
-    lanes: new Map(),
-    filterLanes: new Map(),
+    subView: "board",
+    groups: new Map(),
+    filterGroups: new Map(),
   });
   const [view, setView] = useState<BoardView>(() => fresh(projectKey));
   const mine = view.projectKey === projectKey ? view : fresh(projectKey);
   if (mine !== view) setView(mine);
-  const isCollapsed = (id: number) => mine.columns.get(id) ?? folded.has(id);
-  const setCollapsed = (id: number, collapsed: boolean) => {
-    store.track("loop_board_expanded", { target: "column", expanded: !collapsed });
-    // Back where it starts by itself, a column follows the board again (an empty review column opens when a ticket
-    // enters it) instead of staying as it was last put.
-    const next = new Map(mine.columns);
-    if (collapsed === folded.has(id)) next.delete(id);
-    else next.set(id, collapsed);
-    setView({ ...mine, columns: next });
+
+  const hasEpics = allEpics.length > 0;
+  const activeSubView: BoardSubView =
+    mine.subView === "epics" && !hasEpics ? "board" : mine.subView;
+  const switchSubView = (next: BoardSubView) => {
+    if (next === activeSubView) return;
+    store.track("loop_board_view_changed", { view: next });
+    setView({ ...mine, subView: next });
   };
-  const laneIsOpen = (lane: Lane) =>
-    filtered
-      ? (mine.filterLanes.get(lane.key) ?? true)
-      : (mine.lanes.get(lane.key) ?? laneOpenByDefault(lane));
-  const setLaneOpen = (lane: Lane, open: boolean) => {
-    if (open === laneIsOpen(lane)) return;
+
+  const q = query.trim().toLowerCase();
+  const filtered = q !== "" || priority !== "all";
+  if (!filtered && mine.filterGroups.size > 0) setView({ ...mine, filterGroups: new Map() });
+
+  const groupIsOpen = (key: string, defaultOpen: boolean) =>
+    filtered ? (mine.filterGroups.get(key) ?? true) : (mine.groups.get(key) ?? defaultOpen);
+  const setGroupOpen = (key: string, defaultOpen: boolean, open: boolean) => {
+    if (open === groupIsOpen(key, defaultOpen)) return;
     store.track("loop_board_expanded", { target: "group", expanded: open });
-    const key = filtered ? "filterLanes" : "lanes";
-    setView({ ...mine, [key]: new Map(mine[key]).set(lane.key, open) });
+    const mapKey = filtered ? "filterGroups" : "groups";
+    setView({ ...mine, [mapKey]: new Map(mine[mapKey]).set(key, open) });
   };
 
   if (answer === undefined || answer === "loading") return <BoardSkeleton />;
@@ -705,40 +1057,100 @@ export function Board({
       </div>
     );
 
-  const q = query.trim().toLowerCase();
-  const filtered = q !== "" || priority !== "all";
-  if (!filtered && mine.filterLanes.size > 0) setView({ ...mine, filterLanes: new Map() });
   const matches = (tk: LoopTicket) => {
     if (priority !== "all" && tk.priority !== priority) return false;
     if (q === "") return true;
     return tk.identifier.toLowerCase().includes(q) || tk.title.toLowerCase().includes(q);
   };
-  const lanes = filtered ? filterLanes(allLanes, matches) : allLanes;
-  // A board with no parents on it is plain columns: the one lane has no head.
-  const showHeads = lanes.some((lane) => lane.head !== undefined);
-  const laneOpen = (lane: Lane) => !showHeads || laneIsOpen(lane);
-  const allOpen = lanes.every(laneIsOpen);
-  const setAllOpen = (open: boolean) => {
-    store.track("loop_board_expanded", { target: "group", expanded: open });
-    const key = filtered ? "filterLanes" : "lanes";
-    const next = new Map(mine[key]);
-    for (const lane of lanes) next.set(lane.key, open);
-    setView({ ...mine, [key]: next });
+
+  // Board column tickets (unfiltered and filtered).
+  const unfilteredByColumn = new Map<number, LoopTicket[]>();
+  const filteredByColumn = new Map<number, LoopTicket[]>();
+  let boardActiveCount = 0;
+  let boardTotalCards = 0;
+  let boardFilteredCount = 0;
+  for (const c of displayColumns) {
+    const all = boardColumnTickets(c, parents);
+    const kept = filtered ? all.filter(matches) : all;
+    unfilteredByColumn.set(c.id, all);
+    filteredByColumn.set(c.id, kept);
+    boardTotalCards += all.length;
+    boardFilteredCount += kept.length;
+    if (c.stateType !== "completed" && c.stateType !== "canceled") {
+      boardActiveCount += kept.length;
+    }
+  }
+
+  const backlogAll = backlogSections(columns);
+  const backlog = filtered ? backlogSections(columns, matches) : backlogAll;
+  const epics = filtered ? boardEpics(columns, matches) : allEpics;
+
+  const subViews: readonly BoardSubView[] = hasEpics
+    ? BOARD_SUB_VIEWS
+    : (["board", "backlog"] as const);
+  const subViewCounts: Record<BoardSubView, number> = {
+    board: filtered ? boardFilteredCount : boardActiveCount,
+    backlog: backlog.total,
+    epics: epics.length,
   };
-  const tracks = displayColumns
-    .map((c) =>
-      isCollapsed(c.id)
-        ? "6rem"
-        : c.stateType === "backlog"
-          ? "minmax(20rem, 2fr)"
-          : "minmax(14rem, 1fr)",
-    )
-    .join(" ");
+
+  // Expand / collapse all groups in Backlog or Epics.
+  const collapsibleEntries: { key: string; defaultOpen: boolean }[] =
+    activeSubView === "epics"
+      ? epics.map((e) => ({ key: `epic:${e.key}`, defaultOpen: laneOpenByDefault(e) }))
+      : activeSubView === "backlog" && backlog.groups.length > 0
+        ? [
+            ...backlog.groups.map((g) => ({ key: `backlog:${g.key}`, defaultOpen: true })),
+            ...(backlog.loose.length > 0
+              ? [{ key: `backlog:${LOOSE_LANE}`, defaultOpen: true }]
+              : []),
+          ]
+        : [];
+  const canToggleAll = collapsibleEntries.length > 0;
+  const allGroupsOpen = collapsibleEntries.every((e) => groupIsOpen(e.key, e.defaultOpen));
+  const setAllGroupsOpen = (open: boolean) => {
+    store.track("loop_board_expanded", { target: "group", expanded: open });
+    const mapKey = filtered ? "filterGroups" : "groups";
+    const next = new Map(mine[mapKey]);
+    for (const entry of collapsibleEntries) next.set(entry.key, open);
+    setView({ ...mine, [mapKey]: next });
+  };
+
+  const tracks = displayColumns.map(() => "minmax(14.5rem, 18.5rem)").join(" ");
+  const boardHasBannerEmpty =
+    (filtered && boardFilteredCount === 0) ||
+    (!filtered && boardTotalCards === 0 && backlogAll.total > 0);
 
   return (
-    <div data-slot="loop-board" data-kind="loop-board">
+    <div data-slot="loop-board" data-kind="loop-board" data-view={activeSubView}>
       <div data-slot="loop-toolbar">
         <div data-slot="loop-toolbar-left">
+          <SegmentedControl
+            data-kind="loop-board-view"
+            aria-label={t("loop.board.view")}
+            value={activeSubView}
+            onValueChange={(value) => {
+              const picked = subViews.find((v) => v === value);
+              if (picked !== undefined) switchSubView(picked);
+            }}
+          >
+            <SegmentedControlIndicator />
+            {subViews.map((v) => (
+              <SegmentedControlItem key={v} value={v} data-view={v}>
+                {t(`loop.board.view.${v}`)}
+                <span
+                  data-slot="loop-console-count"
+                  data-tone={
+                    v === "backlog" && backlog.pending.length > 0 ? "attention" : undefined
+                  }
+                  data-zero={subViewCounts[v] === 0 ? "" : undefined}
+                >
+                  {subViewCounts[v]}
+                </span>
+              </SegmentedControlItem>
+            ))}
+          </SegmentedControl>
+
           <SearchField value={query} onChange={setQuery} label={t("loop.search")} />
 
           <Menu>
@@ -789,13 +1201,13 @@ export function Board({
               {t("loop.stale")}
             </span>
           ) : null}
-          {showHeads ? (
+          {canToggleAll ? (
             <Button
               data-variant="ghost"
               data-kind="loop-lanes-toggle"
-              onClick={() => setAllOpen(!allOpen)}
+              onClick={() => setAllGroupsOpen(!allGroupsOpen)}
             >
-              {t(allOpen ? "loop.lanes.collapse" : "loop.lanes.expand")}
+              {t(allGroupsOpen ? "loop.lanes.collapse" : "loop.lanes.expand")}
             </Button>
           ) : null}
           <Button
@@ -842,7 +1254,14 @@ export function Board({
         projectKey={projectKey}
         notices={projectNotices}
         onRetryIntents={retryIntents}
-        onOpenConsole={onOpenConsole}
+        onOpenConsole={
+          onOpenConsole !== undefined
+            ? () => {
+                store.track("loop_project_view_opened", { view: "console", from: "board" });
+                onOpenConsole();
+              }
+            : undefined
+        }
         onOpen={(notice) => {
           store.track("loop_notice_opened", { kind: notice.kind, from: "board" });
           if (notice.session === null || !store.joinLoopSession(notice.session.id)) {
@@ -850,51 +1269,225 @@ export function Board({
           }
         }}
       />
+
       <CardChatBusy.Provider value={chatBusy}>
-        <div
-          ref={columnsRef}
-          data-slot="loop-columns"
-          style={{ "--loop-tracks": tracks, "--loop-rows": lanes.length * 2 + 1 } as CSSProperties}
-        >
-          {showHeads
-            ? lanes.map((lane, index) => (
-                <LaneHead
-                  key={lane.key}
-                  lane={lane}
-                  index={index}
-                  open={laneIsOpen(lane)}
-                  columns={displayColumns}
-                  onToggle={() => setLaneOpen(lane, !laneIsOpen(lane))}
-                  onOpen={openTicket}
-                />
-              ))
-            : null}
-          {displayColumns.map((c, index) => (
-            <Column
-              key={c.id}
-              column={c}
-              place={index + 1}
-              lanes={lanes}
-              laneOpen={laneOpen}
-              ticketCount={columnCards(lanes, c.id)}
-              totalCount={columnCards(allLanes, c.id)}
-              filtered={filtered}
-              openIdentifier={openIdentifier}
-              collapsed={isCollapsed(c.id)}
-              canHide={folded.has(c.id)}
-              onFold={(fold) => setCollapsed(c.id, fold)}
-              act={act}
-              busyAction={busyAction}
-              onOpen={openTicket}
-              onChat={chat}
-            />
-          ))}
-          {lanes.length === 0 ? (
-            <p data-slot="loop-column-empty">
-              {t(filtered ? "loop.filter.empty" : "loop.column.empty")}
-            </p>
-          ) : null}
-        </div>
+        {activeSubView === "board" ? (
+          <div
+            ref={columnsRef}
+            data-slot="loop-columns"
+            style={{ "--loop-tracks": tracks } as CSSProperties}
+          >
+            {displayColumns.map((c) => (
+              <Column
+                key={`${projectKey}:${c.id}`}
+                column={c}
+                tickets={filteredByColumn.get(c.id) ?? []}
+                totalCount={(unfilteredByColumn.get(c.id) ?? []).length}
+                filtered={filtered}
+                suppressEmpty={boardHasBannerEmpty}
+                openIdentifier={openIdentifier}
+                noticesByTicket={noticesByTicket}
+                act={act}
+                busyAction={busyAction}
+                onOpen={openTicket}
+                onChat={chat}
+              />
+            ))}
+            {filtered && boardFilteredCount === 0 ? (
+              <div data-slot="loop-column-empty">
+                <p>{t("loop.filter.empty")}</p>
+                {backlog.total > 0 ? (
+                  <Button
+                    data-variant="outline"
+                    data-kind="loop-switch-backlog"
+                    onClick={() => switchSubView("backlog")}
+                  >
+                    {t("loop.board.matchesInBacklog", { count: backlog.total })}
+                  </Button>
+                ) : null}
+              </div>
+            ) : !filtered && boardTotalCards === 0 && backlogAll.total > 0 ? (
+              <div data-slot="loop-column-empty">
+                <p>{t("loop.column.empty")}</p>
+                <Button
+                  data-variant="outline"
+                  data-kind="loop-switch-backlog"
+                  onClick={() => switchSubView("backlog")}
+                >
+                  {t("loop.board.openBacklog", { count: backlogAll.total })}
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : activeSubView === "backlog" ? (
+          <section data-slot="loop-backlog-view" aria-label={t("loop.board.view.backlog")}>
+            <div data-slot="loop-backlog-inner">
+              {backlog.total === 0 ? (
+                <div data-slot="loop-list-empty">
+                  <p>{t(filtered ? "loop.filter.empty" : "loop.backlog.empty")}</p>
+                  {filtered && boardFilteredCount > 0 ? (
+                    <Button
+                      data-variant="outline"
+                      data-kind="loop-switch-board"
+                      onClick={() => switchSubView("board")}
+                    >
+                      {t("loop.board.matchesOnBoard", { count: boardFilteredCount })}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : (
+                <>
+                  {backlog.pending.length > 0 ? (
+                    <section data-slot="loop-backlog-pending" aria-label={t("loop.pending")}>
+                      <header data-slot="loop-section-head">
+                        <span data-slot="loop-pending-dot" aria-hidden="true" />
+                        <h3>{t("loop.pending")}</h3>
+                        <span data-slot="loop-column-count">{backlog.pending.length}</span>
+                      </header>
+                      <ul data-slot="loop-tickets">
+                        {backlog.pending.map((ticket) => (
+                          <PendingBacklogCard
+                            key={ticket.identifier}
+                            ticket={ticket}
+                            act={act}
+                            busyAction={busyAction}
+                            active={openIdentifier === ticket.identifier}
+                            onOpen={openTicket}
+                            onChat={chat}
+                          />
+                        ))}
+                      </ul>
+                    </section>
+                  ) : null}
+
+                  {backlog.groups.map((group) => {
+                    const key = `backlog:${group.key}`;
+                    const open = groupIsOpen(key, true);
+                    return (
+                      <BacklogEpicSection
+                        key={group.key}
+                        group={group}
+                        open={open}
+                        openIdentifier={openIdentifier}
+                        act={act}
+                        busyAction={busyAction}
+                        onToggle={() => setGroupOpen(key, true, !open)}
+                        onOpen={openTicket}
+                        onChat={chat}
+                      />
+                    );
+                  })}
+
+                  {backlog.loose.length > 0 ? (
+                    backlog.groups.length > 0 ? (
+                      <section
+                        data-slot="loop-backlog-group"
+                        data-key={LOOSE_LANE}
+                        aria-label={t("loop.lane.other")}
+                      >
+                        <div
+                          data-slot="loop-lane"
+                          data-key={LOOSE_LANE}
+                          data-open={groupIsOpen(`backlog:${LOOSE_LANE}`, true) ? "" : undefined}
+                        >
+                          <button
+                            type="button"
+                            data-slot="loop-group-toggle"
+                            aria-expanded={groupIsOpen(`backlog:${LOOSE_LANE}`, true)}
+                            aria-label={t("loop.group.toggle", { id: t("loop.lane.other") })}
+                            onClick={() =>
+                              setGroupOpen(
+                                `backlog:${LOOSE_LANE}`,
+                                true,
+                                !groupIsOpen(`backlog:${LOOSE_LANE}`, true),
+                              )
+                            }
+                          >
+                            {groupIsOpen(`backlog:${LOOSE_LANE}`, true) ? (
+                              <ChevronDownIcon size={12} />
+                            ) : (
+                              <ChevronRightIcon size={12} />
+                            )}
+                          </button>
+                          <span data-slot="loop-lane-name">{t("loop.lane.other")}</span>
+                          <span data-slot="loop-lane-facts">
+                            <span data-slot="loop-column-count">{backlog.loose.length}</span>
+                          </span>
+                        </div>
+                        {groupIsOpen(`backlog:${LOOSE_LANE}`, true) ? (
+                          <PagedRowList
+                            tickets={backlog.loose}
+                            openIdentifier={openIdentifier}
+                            act={act}
+                            busyAction={busyAction}
+                            onOpen={openTicket}
+                            onChat={chat}
+                          />
+                        ) : null}
+                      </section>
+                    ) : (
+                      <PagedRowList
+                        tickets={backlog.loose}
+                        openIdentifier={openIdentifier}
+                        act={act}
+                        busyAction={busyAction}
+                        onOpen={openTicket}
+                        onChat={chat}
+                      />
+                    )
+                  ) : null}
+                </>
+              )}
+            </div>
+          </section>
+        ) : (
+          <section data-slot="loop-epics-view" aria-label={t("loop.board.view.epics")}>
+            <div data-slot="loop-backlog-inner">
+              {epics.length === 0 ? (
+                <div data-slot="loop-list-empty">
+                  <p>{t(filtered ? "loop.filter.empty" : "loop.epics.empty")}</p>
+                  {filtered && boardFilteredCount > 0 ? (
+                    <Button
+                      data-variant="outline"
+                      data-kind="loop-switch-board"
+                      onClick={() => switchSubView("board")}
+                    >
+                      {t("loop.board.matchesOnBoard", { count: boardFilteredCount })}
+                    </Button>
+                  ) : filtered && backlog.total > 0 ? (
+                    <Button
+                      data-variant="outline"
+                      data-kind="loop-switch-backlog"
+                      onClick={() => switchSubView("backlog")}
+                    >
+                      {t("loop.board.matchesInBacklog", { count: backlog.total })}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : (
+                epics.map((epic) => {
+                  const key = `epic:${epic.key}`;
+                  const defaultOpen = laneOpenByDefault(epic);
+                  const open = groupIsOpen(key, defaultOpen);
+                  return (
+                    <EpicCard
+                      key={epic.key}
+                      epic={epic}
+                      columns={orderedAllColumns}
+                      open={open}
+                      openIdentifier={openIdentifier}
+                      act={act}
+                      busyAction={busyAction}
+                      onToggle={() => setGroupOpen(key, defaultOpen, !open)}
+                      onOpen={openTicket}
+                      onChat={chat}
+                    />
+                  );
+                })
+              )}
+            </div>
+          </section>
+        )}
       </CardChatBusy.Provider>
 
       {drawer}

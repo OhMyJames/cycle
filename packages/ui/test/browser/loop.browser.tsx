@@ -73,7 +73,15 @@ const openOverviewProject = async (user: ReturnType<typeof userEvent.setup>, nam
 const mountBoard = (script: FakeOptions) =>
   mountLoop({ workspaceRepos: { "/work": cycle.repo.displayName }, ...script }, "board");
 
-test("the Loop page shows a full-width board as a row of columns, with Done folded at the end", async () => {
+const switchKanbanView = async (
+  user: ReturnType<typeof userEvent.setup>,
+  view: "Board" | "Backlog" | "Epics",
+) => {
+  const group = await screen.findByRole("radiogroup", { name: "View" });
+  await user.click(within(group).getByRole("radio", { name: new RegExp(`^${view}\\b`) }));
+};
+
+test("the Loop page shows a full-width execution board with active columns, hides empty secondary columns, and keeps Done open at the end", async () => {
   const { user, calls } = await mount({
     loopProjects: { kind: "ok", projects: [cycle, docs] },
     loopBoards: { CYC: board },
@@ -84,24 +92,26 @@ test("the Loop page shows a full-width board as a row of columns, with Done fold
       .getAllByRole("listitem")
       .map((li) => li.textContent);
   await screen.findByRole("region", { name: "In Progress" });
-  expect(text("In Progress")).toEqual(["CYC-386HighTicket 386"]);
-  expect(text("In Review")).toEqual(["CYC-387HighTicket 387"]);
+  expect(text("In Progress")).toEqual(["CYC-386Ticket 386"]);
+  expect(text("In Review")).toEqual(["CYC-387Ticket 387"]);
+  expect(
+    within(screen.getByRole("region", { name: "In Progress" })).getByRole("img", { name: "High" }),
+  ).toBeTruthy();
   expect(
     within(screen.getByRole("region", { name: "Todo" })).getAllByRole("listitem"),
   ).toHaveLength(1);
-  // An empty column is its band and a count of none.
-  const backlog = screen.getByRole("region", { name: "Backlog" });
-  expect(within(backlog).queryAllByRole("listitem")).toHaveLength(0);
-  expect(within(backlog).getByText("0")).toBeTruthy();
+  // Backlog lives in its own view and empty Blocked is hidden so active columns get the full width.
+  expect(screen.queryByRole("region", { name: "Backlog" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Blocked" })).toBeNull();
   // Board uses full content width rather than the 48rem centered column.
   const main = document.querySelector<HTMLElement>('[data-slot="page-body"]');
   const boardEl = document.querySelector<HTMLElement>('[data-kind="loop-board"]');
   expect(main && boardEl && boardEl.getBoundingClientRect().width >= main.clientWidth - 2).toBe(
     true,
   );
-  // Done is a narrow strip: its cards are not on the page until it is opened.
-  expect(screen.queryByText("Ticket 300")).toBeNull();
-  expect(screen.getByRole("button", { name: "Show Done" })).toBeTruthy();
+  // Done stays open alongside Todo, In Progress, and In Review without manual column fold controls.
+  expect(screen.getByText("Ticket 300")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Hide Done" })).toBeNull();
   expect(calls.some(([name, key]) => name === "loopBoard" && key === "CYC")).toBe(true);
 });
 
@@ -197,6 +207,7 @@ test("the Backlog opens on 20 tickets and shows more when asked", async () => {
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: { CYC: withTickets({ Backlog: many }) },
   });
+  await switchKanbanView(user, "Backlog");
   const backlog = await screen.findByRole("region", { name: "Backlog" });
   expect(within(backlog).getAllByRole("listitem")).toHaveLength(20);
   await user.click(within(backlog).getByRole("button", { name: "Show 25 more" }));
@@ -215,13 +226,14 @@ test("Approve asks first; only the confirmation writes, and a failure is said, n
     loopTickets: { "CYC-600": detailOf(backlog, { actions: ["approve", "to_todo"], chat: "new" }) },
     loopAct: { kind: "failed", reason: "forbidden" },
   });
-  const column = await screen.findByRole("region", { name: "Backlog" });
-  // A card has no state buttons of its own, and Loop's own ticket in Doing none either.
+  await screen.findByRole("region", { name: "In Progress" });
   expect(
     within(screen.getByRole("region", { name: "In Progress" })).queryByRole("button", {
       name: /Approve|Back to/,
     }),
   ).toBeNull();
+  await switchKanbanView(user, "Backlog");
+  const column = await screen.findByRole("region", { name: "Backlog" });
   expect(within(column).queryByRole("button", { name: /Approve|Back to/ })).toBeNull();
   await user.click(within(column).getByRole("button", { name: "Ticket 600" }));
   await user.click(await screen.findByRole("button", { name: "Approve CYC-600" }));
@@ -291,6 +303,7 @@ const openTicketDrawer = async (
   );
   const { user } = fake;
   await user.click(await screen.findByRole("button", { name: "Kanban" }));
+  if (chat === "new") await switchKanbanView(user, "Backlog");
   await user.click(await screen.findByRole("button", { name: "Ticket 700" }));
   return { user, fake };
 };
@@ -481,7 +494,7 @@ test("opening a ticket drawer updates breadcrumbs to Project / ticket and clicki
   expect(screen.getByRole("region", { name: "In Progress" })).toBeTruthy();
 });
 
-test("the board is a row of columns by state with Done last and folded, and can be opened and folded again: cards are not draggable, there is no move menu, and the tops line up", async () => {
+test("the board is a row of active columns by state with Done last and folded, and can be opened and folded again: cards are not draggable, there is no move menu, and the tops line up", async () => {
   const { calls: fake_calls } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: { CYC: board },
@@ -491,9 +504,8 @@ test("the board is a row of columns by state with Done last and folded, and can 
   const names = [...document.querySelectorAll('[data-slot="loop-column"]')].map((e) =>
     e.getAttribute("aria-label"),
   );
-  // Left to right the way a ticket travels.
-  expect(names).toEqual(["Backlog", "Todo", "In Progress", "In Review", "Blocked", "Done"]);
-  // A board with no parents on it has no lane heads: it is plain columns.
+  // Active flow left to right (Backlog is in its own view; empty Blocked is omitted).
+  expect(names).toEqual(["Todo", "In Progress", "In Review", "Done"]);
   expect(document.querySelector('[data-slot="loop-lane"]')).toBeNull();
   expect(screen.queryByRole("button", { name: "Expand all" })).toBeNull();
   expect(document.querySelectorAll("[draggable='true']")).toHaveLength(0);
@@ -504,26 +516,18 @@ test("the board is a row of columns by state with Done last and folded, and can 
   );
   expect(new Set(tops).size).toBe(1);
   const done = screen.getByRole("region", { name: "Done" });
-  const show = within(done).getByRole("button", { name: "Show Done" });
-  expect(show.getAttribute("aria-expanded")).toBe("false");
-  expect(within(done).getByText("1")).toBeTruthy();
-  expect(done.querySelector('[data-slot="loop-cell-count"]')).toBeNull();
-  expect(within(done).queryAllByRole("listitem")).toHaveLength(0);
-  const user = userEvent.setup();
-  await user.click(show);
   expect(within(done).getAllByRole("listitem")).toHaveLength(1);
-  expect(expandedEvents(fake.calls)).toEqual([
-    ["loop_board_expanded", { target: "column", expanded: true }],
-  ]);
-  await user.click(within(done).getByRole("button", { name: "Hide Done" }));
-  expect(expandedEvents(fake.calls).at(-1)).toEqual([
-    "loop_board_expanded",
-    { target: "column", expanded: false },
-  ]);
-  expect(within(done).queryAllByRole("listitem")).toHaveLength(0);
-  expect(
-    within(done).getByRole("button", { name: "Show Done" }).getAttribute("aria-expanded"),
-  ).toBe("false");
+  // Manual column collapse is absent on Board; opening a drawer keeps scrollLeft locked at 0.
+  expect(within(done).queryByRole("button", { name: /Hide|Show/ })).toBeNull();
+  expect(document.querySelector('[data-slot="loop-column-hide"]')).toBeNull();
+  expect(document.querySelector('[data-slot="loop-column-fold"]')).toBeNull();
+  const boardEl = document.querySelector<HTMLElement>('[data-kind="loop-board"]') as HTMLElement;
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Ticket 386" }));
+  expect(boardEl.scrollLeft).toBe(0);
+  await screen.findByRole("complementary", { name: "CYC-386" });
+  expect(boardEl.scrollLeft).toBe(0);
+  expect(expandedEvents(fake.calls)).toEqual([]);
 });
 
 test("a card opens its drawer, a button on it does not, and cancelling Approve writes nothing", async () => {
@@ -532,6 +536,7 @@ test("a card opens its drawer, a button on it does not, and cancelling Approve w
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: { CYC: withTickets({ Backlog: [backlog] }) },
   });
+  await switchKanbanView(user, "Backlog");
   const column = await screen.findByRole("region", { name: "Backlog" });
   await user.click(within(column).getByRole("button", { name: "Approve CYC-600" }));
   const dialog = await screen.findByRole("alertdialog");
@@ -566,8 +571,8 @@ const checkNarrow = async () => {
   const columns = [...document.querySelectorAll<HTMLElement>('[data-slot="loop-column"]')];
   for (const c of columns) {
     const w = c.getBoundingClientRect().width;
-    if (c.hasAttribute("data-collapsed")) expect(w).toBeLessThan(110);
-    else expect(w).toBeGreaterThanOrEqual(224);
+    expect(c.hasAttribute("data-collapsed")).toBe(false);
+    expect(w).toBeGreaterThanOrEqual(224);
   }
   expect(document.querySelector("[data-folded]")).toBeNull();
   // The board is the one thing that scrolls, both ways; a column's name stays in view as it does.
@@ -594,14 +599,13 @@ test("a column header lays its dot, title and count on one row", async () => {
 });
 
 test("a column's cards sit symmetrically, and a long board scrolls with its column heads in view", async () => {
-  const many = Array.from({ length: 30 }, (_, i) => ticket(700 + i, "Backlog"));
+  const many = Array.from({ length: 18 }, (_, i) => ticket(700 + i, "Todo"));
   await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
-    loopBoards: { CYC: withTickets({ Backlog: many }) },
+    loopBoards: { CYC: withTickets({ Todo: many }) },
   });
-  const backlog = await screen.findByRole("region", { name: "Backlog" });
-  const todo = screen.getByRole("region", { name: "Todo" });
-  // Give the board a fixed height so the 20 loaded Backlog rows overflow it.
+  const todo = await screen.findByRole("region", { name: "Todo" });
+  const inProgress = screen.getByRole("region", { name: "In Progress" });
   const strip = document.querySelector<HTMLElement>('[data-slot="loop-columns"]');
   if (strip === null) throw new Error("no columns");
   strip.style.flex = "none";
@@ -612,14 +616,14 @@ test("a column's cards sit symmetrically, and a long board scrolls with its colu
     const k = (c.querySelector("li") as HTMLElement).getBoundingClientRect();
     return [k.left - b.left, b.right - k.right] as [number, number];
   };
-  const [l, r] = gap(backlog);
-  expect(Math.abs(l - r)).toBeLessThanOrEqual(0.5);
   const [tl, tr] = gap(todo);
   expect(Math.abs(tl - tr)).toBeLessThanOrEqual(0.5);
-  expect(l).toBeCloseTo(tl, 0);
+  const [pl, pr] = gap(inProgress);
+  expect(Math.abs(pl - pr)).toBeLessThanOrEqual(0.5);
+  expect(tl).toBeCloseTo(pl, 0);
   // Scrolled down, the column's name is still at the top of the board.
   strip.scrollTop = 200;
-  const head = backlog.querySelector<HTMLElement>('[data-slot="loop-column-head"]') as HTMLElement;
+  const head = todo.querySelector<HTMLElement>('[data-slot="loop-column-head"]') as HTMLElement;
   await waitFor(() =>
     expect(
       Math.abs(head.getBoundingClientRect().top - strip.getBoundingClientRect().top),
@@ -667,10 +671,12 @@ test("an In Progress card shows Loop's stage and how long, with a nudge past 30 
       }),
     },
   });
-  const quick = await screen.findByText("QA · 3 min");
+  const quick = await screen.findByRole("img", { name: "QA · 3 min" });
   expect(quick.getAttribute("data-slow")).toBeNull();
-  const slow = screen.getByText("Developing · 1 h 12 min");
+  expect(quick.textContent).toBe("3m");
+  const slow = screen.getByRole("img", { name: "Developing · 1 h 12 min" });
   expect(slow.getAttribute("data-slow")).toBe("true");
+  expect(slow.textContent).toBe("1h 12m");
   expect(document.querySelectorAll('[data-slot="loop-ticket-stage"]')).toHaveLength(2);
 });
 
@@ -681,7 +687,7 @@ const waiting = (n: number, priority: string, reason: string): LoopTicket => ({
 });
 
 test("awaiting-approval cards sit at the top of Backlog with a badge and a quick approve, and no batch selection", async () => {
-  const { calls } = await mountBoard({
+  const { user, calls } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
       CYC: withTickets({
@@ -700,8 +706,8 @@ test("awaiting-approval cards sit at the top of Backlog with a badge and a quick
       ],
     },
   });
+  await switchKanbanView(user, "Backlog");
   const backlog = await screen.findByRole("region", { name: "Backlog" });
-  // Pending tickets appear first in Backlog sorted by priority, each with its badge, criteria, reason and quick Approve.
   const items = within(backlog).getAllByRole("listitem");
   expect(items.map((li) => li.textContent)).toEqual([
     expect.stringContaining("CYC-702"),
@@ -710,12 +716,8 @@ test("awaiting-approval cards sit at the top of Backlog with a badge and a quick
   ]);
   expect(items[0]?.textContent).toContain("Awaiting approval");
   expect(items[0]?.textContent).toContain("Reason urgent");
-  // Ordinary tickets do not carry the awaiting-approval badge.
   expect(items[2]?.textContent).not.toContain("Awaiting approval");
-  // Selecting and approving a batch lives on the Console now; the board keeps the badge and the single Approve.
   expect(within(backlog).queryByRole("checkbox")).toBeNull();
-  expect(screen.queryByRole("region", { name: "Awaiting approval" })).toBeNull();
-  expect(screen.queryByRole("button", { name: /Awaiting approval/ })).toBeNull();
   expect(within(items[0] as HTMLElement).getByRole("button", { name: /^Approve/ })).toBeTruthy();
   expect(calls.some(([name]) => name === "loopActMany")).toBe(false);
 });
@@ -726,7 +728,7 @@ const withPriority = (n: number, column: string, priority: string | null): LoopT
 });
 
 test("open columns sort by priority (stable), Backlog keeps pending first, Done keeps server order", async () => {
-  await mountBoard({
+  const { user } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
       CYC: withTickets({
@@ -764,21 +766,22 @@ test("open columns sort by priority (stable), Backlog keeps pending first, Done 
     "CYC-812",
     "CYC-811",
   ]);
-  expect(await idsOf("Backlog")).toEqual(["CYC-804", "CYC-802", "CYC-803", "CYC-801"]);
-  await userEvent.setup().click(screen.getByRole("button", { name: "Show Done" }));
   expect(await idsOf("Done")).toEqual(["CYC-821", "CYC-822", "CYC-823"]);
+  await switchKanbanView(user, "Backlog");
+  expect(await idsOf("Backlog")).toEqual(["CYC-804", "CYC-802", "CYC-803", "CYC-801"]);
 });
 
 test("with nothing waiting for approval there is no awaiting-approval badge or filter chip", async () => {
-  await mountBoard({
+  const { user } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: { CYC: withTickets({ Backlog: [ticket(710, "Backlog")] }) },
   });
+  await switchKanbanView(user, "Backlog");
   await screen.findByRole("region", { name: "Backlog" });
   expect(screen.queryByText("Awaiting approval")).toBeNull();
 });
 
-test("search narrows visible cards and can be cleared", async () => {
+test("search narrows visible cards across Board and Backlog, offers cross-view jump, and can be cleared", async () => {
   const { user } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
@@ -788,26 +791,28 @@ test("search narrows visible cards and can be cleared", async () => {
       }),
     },
   });
-  await screen.findByRole("region", { name: "Backlog" });
+  await screen.findByRole("region", { name: "Todo" });
   await user.type(screen.getByRole("searchbox", { name: "Search tickets" }), "701");
+  // Ticket 701 is in Backlog: Board offers a direct jump button to view the match in Backlog.
+  await user.click(await screen.findByRole("button", { name: "Show in Backlog (1)" }));
   expect(screen.getByText("Ticket 701")).toBeTruthy();
   expect(screen.queryByText("Ticket 702")).toBeNull();
-  expect(screen.queryByText("Ticket 703")).toBeNull();
   await user.click(screen.getByRole("button", { name: "Clear filters" }));
-  expect(screen.getByText("Ticket 703")).toBeTruthy();
+  expect(screen.getByText("Ticket 702")).toBeTruthy();
 
+  await switchKanbanView(user, "Board");
   await user.type(screen.getByRole("searchbox", { name: "Search tickets" }), "703");
   expect(screen.getByText("Ticket 703")).toBeTruthy();
-  expect(screen.queryByText("Ticket 701")).toBeNull();
 });
 
 test("a Backlog of only waiting tickets does not say it is empty", async () => {
-  await mountBoard({
+  const { user } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: { CYC: withTickets({ Backlog: [waiting(730, "high", "Why")] }) },
   });
+  await switchKanbanView(user, "Backlog");
   const column = await screen.findByRole("region", { name: "Backlog" });
-  expect(within(column).queryByText("Nothing here")).toBeNull();
+  expect(within(column).queryByText("No tickets in Backlog")).toBeNull();
 });
 
 test("Notices show research and QA sessions too, and pressing one joins its session", async () => {
@@ -894,6 +899,7 @@ test("cancelling Approve writes nothing; a ticket with no buttons shows none", a
       "CYC-601": detailOf(doing),
     },
   });
+  await switchKanbanView(user, "Backlog");
   await user.click(await screen.findByRole("button", { name: "Ticket 600" }));
   await user.click(await screen.findByRole("button", { name: "Approve CYC-600" }));
   await user.click(
@@ -901,6 +907,7 @@ test("cancelling Approve writes nothing; a ticket with no buttons shows none", a
   );
   expect(calls.some(([name]) => name === "loopAct")).toBe(false);
   await user.click(screen.getByRole("button", { name: /Close ticket/ }));
+  await switchKanbanView(user, "Board");
   await user.click(await screen.findByRole("button", { name: "Ticket 601" }));
   await screen.findByText("text");
   expect(screen.queryByRole("button", { name: /Approve|Back to Backlog|Back to Todo/ })).toBeNull();
@@ -1365,8 +1372,8 @@ const childOf = (n: number, column: string, parent = "CYC-381"): LoopTicket => (
 const laneHead = (key: string) =>
   document.querySelector<HTMLElement>(`[data-slot="loop-lane"][data-key="${key}"]`) as HTMLElement;
 
-test("a parent heads a lane and is not a card; its children sit under the column they are in, once", async () => {
-  await mountBoard({
+test("a parent is not a card in Board columns, its child card names the parent, and Epics view shows overall progress", async () => {
+  const { user, calls } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
       CYC: withTickets({
@@ -1379,25 +1386,40 @@ test("a parent heads a lane and is not a card; its children sit under the column
   expect(screen.queryByText(/Subtasks/)).toBeNull();
   expect(screen.getAllByText("Ticket 390")).toHaveLength(1);
   expect(within(todo).getByText("Ticket 390")).toBeTruthy();
-  // The parent is the lane's head, with its progress, and not a card in Todo.
+  expect(within(todo).getByText("The Epic")).toBeTruthy();
+  // Parent ID stays in the tooltip rather than stacking two CYC- IDs on the card.
+  expect(within(todo).queryByText("CYC-381")).toBeNull();
+  expect(todo.querySelector('[data-slot="loop-ticket-parent"]')?.getAttribute("title")).toBe(
+    "CYC-381 · The Epic",
+  );
+  // The parent container itself is not counted or rendered as a leaf card in Todo.
   expect(within(todo).queryByText("Ticket 381")).toBeNull();
+
+  await switchKanbanView(user, "Epics");
+  expect(tracked(calls)).toContainEqual(["loop_board_view_changed", { view: "epics" }]);
   expect(laneHead("CYC-381").textContent).toContain("Ticket 381");
   expect(laneHead("CYC-381").textContent).toContain("1/2 done");
-  expect(screen.queryByRole("button", { name: /^Parent/ })).toBeNull();
-  // Done is folded: the lane's count of it is in the band.
-  const done = screen.getByRole("region", { name: "Done" });
-  expect(done.querySelector('[data-slot="loop-cell-count"]')?.textContent).toBe("1");
 });
 
-test("lanes: one with work left starts open, a finished one folded; the arrow folds, the title opens the parent, and the rest share a lane", async () => {
+test("Backlog groups Epic children cleanly without unshaped-eligibility noise, and Epics view expands/collapses finished Epics", async () => {
   const { user, calls } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
       CYC: withTickets({
         Backlog: [
           { ...ticket(381, "Backlog"), type: "Epic" },
-          childOf(390, "Backlog"),
-          childOf(392, "Backlog"),
+          {
+            ...childOf(390, "Backlog"),
+            eligibility: {
+              ok: false,
+              codes: ["missing_criteria"],
+              summary: "缺少验收标准或编号问题列表",
+            },
+          },
+          {
+            ...childOf(392, "Backlog"),
+            eligibility: { ok: true, codes: [], summary: null },
+          },
           ticket(400, "Backlog"),
           childOf(410, "Backlog", "CYC-77"),
         ],
@@ -1408,51 +1430,67 @@ test("lanes: one with work left starts open, a finished one folded; the arrow fo
       }),
     },
   });
+  await switchKanbanView(user, "Backlog");
+  expect(tracked(calls)).toContainEqual(["loop_board_view_changed", { view: "backlog" }]);
   const backlog = await screen.findByRole("region", { name: "Backlog" });
   const toggle = screen.getByRole("button", { name: "Show tickets under CYC-381" });
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
   const head = laneHead("CYC-381");
-  expect(head.textContent).toContain("Epic");
   expect(head.textContent).toContain("1/3 done");
   expect(within(backlog).getAllByText("Ticket 390")).toHaveLength(1);
   expect(within(backlog).getAllByText("Ticket 392")).toHaveLength(1);
-  // A parent the board did not send still heads a lane; tickets with no parent share one.
+  // Backlog rows omit noisy unshaped warnings while keeping the positive Ready dot signal.
+  expect(within(backlog).queryByText(/缺少验收标准|Missing acceptance criteria/)).toBeNull();
+  expect(within(backlog).getByRole("img", { name: "Ready for Loop" }).textContent).toBe("");
   expect(laneHead("CYC-77").textContent).toContain("The Epic");
   expect(laneHead("").textContent).toContain("Other tickets");
   expect(within(backlog).getByText("Ticket 400")).toBeTruthy();
-  // Nothing left to do under CYC-90: its lane starts folded.
-  expect(
-    screen.getByRole("button", { name: "Show tickets under CYC-90" }).getAttribute("aria-expanded"),
-  ).toBe("false");
-  // The arrow folds the lane, not the drawer; folded, the head says what the lane holds.
+
+  // Clicking the Epic ID on its header opens its drawer without toggling group collapse.
+  const epicId = laneHead("CYC-381").querySelector<HTMLElement>(
+    '[data-slot="loop-ticket-id"]',
+  ) as HTMLElement;
+  await user.click(epicId);
+  await waitFor(() =>
+    expect(calls.some(([n, , id]) => n === "loopTicket" && id === "CYC-381")).toBe(true),
+  );
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-381" })).toBeNull());
+  expect(document.activeElement?.getAttribute("data-slot")).toBe("loop-group-title");
+
+  // Folding an Epic group in Backlog hides its rows and tracks loop_board_expanded without leaking IDs.
   await user.click(toggle);
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
   expect(expandedEvents(calls)).toEqual([
     ["loop_board_expanded", { target: "group", expanded: false }],
   ]);
   expect(JSON.stringify(tracked(calls))).not.toContain("CYC-381");
-  expect(calls.some(([n]) => n === "loopTicket")).toBe(false);
   expect(within(backlog).queryByText("Ticket 390")).toBeNull();
-  expect(head.textContent).toContain("Backlog 2");
-  expect(head.textContent).toContain("Done 1");
   await user.click(toggle);
   expect(within(backlog).getByText("Ticket 390")).toBeTruthy();
-  // Every lane at once.
+
+  // Switching to Epics view: finished CYC-90 starts folded, Expand all / Collapse all toggles all Epics, title opens drawer.
+  await switchKanbanView(user, "Epics");
+  expect(
+    screen.getByRole("button", { name: "Show tickets under CYC-90" }).getAttribute("aria-expanded"),
+  ).toBe("false");
+  expect(laneHead("CYC-90").textContent).toContain("Done 1");
   await user.click(screen.getByRole("button", { name: "Expand all" }));
   expect(
     screen.getByRole("button", { name: "Show tickets under CYC-90" }).getAttribute("aria-expanded"),
   ).toBe("true");
   await user.click(screen.getByRole("button", { name: "Collapse all" }));
-  expect(within(backlog).queryAllByRole("listitem")).toHaveLength(0);
-  await user.click(screen.getByRole("button", { name: "Expand all" }));
-  // The title opens the Epic's drawer.
+  expect(
+    within(screen.getByRole("region", { name: "Epics" })).queryAllByRole("listitem"),
+  ).toHaveLength(0);
   await user.click(screen.getByRole("button", { name: "Ticket 381" }));
   await waitFor(() =>
     expect(calls.some(([n, , id]) => n === "loopTicket" && id === "CYC-381")).toBe(true),
   );
 });
 
-test("a filter opens the lanes it leaves and clearing it brings the folds back", async () => {
+test("in Epics view a filter opens matching Epics and clearing it brings the folds back", async () => {
   const { user, calls } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
@@ -1465,34 +1503,37 @@ test("a filter opens the lanes it leaves and clearing it brings the folds back",
       }),
     },
   });
-  const done = await screen.findByRole("region", { name: "Done" });
-  await user.click(within(done).getByRole("button", { name: "Show Done" }));
-  // Everything under CYC-381 is done: its lane is folded.
-  expect(within(done).queryByText("Ticket 390")).toBeNull();
+  await switchKanbanView(user, "Epics");
+  const epics = await screen.findByRole("region", { name: "Epics" });
+  expect(within(epics).queryByText("Ticket 390")).toBeNull();
   await user.type(screen.getByRole("searchbox"), "390");
-  expect(within(done).getByText("Ticket 390")).toBeTruthy();
-  expect(within(done).queryByText("Ticket 392")).toBeNull();
+  expect(within(epics).getByText("Ticket 390")).toBeTruthy();
+  expect(within(epics).queryByText("Ticket 392")).toBeNull();
   await user.click(screen.getByRole("button", { name: "Clear filters" }));
-  expect(within(done).queryByText("Ticket 390")).toBeNull();
-  // Opening by filter is not the person opening it.
+  expect(within(epics).queryByText("Ticket 390")).toBeNull();
   expect(expandedEvents(calls).some(([, p]) => (p as { target: string }).target === "group")).toBe(
     false,
   );
 });
 
-test("under a filter the lane arrow still folds, and the column count only counts matches", async () => {
+test("under a filter Backlog group arrows still fold, and Board column counts show matching/total", async () => {
   const { user, calls } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
       CYC: withTickets({
         Backlog: [ticket(381, "Backlog"), childOf(390, "Backlog"), childOf(392, "Backlog")],
+        Todo: [ticket(501, "Todo"), ticket(502, "Todo")],
       }),
     },
   });
+  const todo = await screen.findByRole("region", { name: "Todo" });
+  await user.type(screen.getByRole("searchbox"), "501");
+  expect(todo.textContent).toContain("1/2");
+
+  await user.clear(screen.getByRole("searchbox"));
+  await switchKanbanView(user, "Backlog");
   const backlog = await screen.findByRole("region", { name: "Backlog" });
   await user.type(screen.getByRole("searchbox"), "390");
-  // Only the child matches; the head is the lane's, not a card of the column, so it is in neither number.
-  expect(backlog.textContent).toContain("1/2");
   expect(within(backlog).queryByText("Ticket 392")).toBeNull();
   const toggle = screen.getByRole("button", { name: "Show tickets under CYC-381" });
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
@@ -1502,7 +1543,6 @@ test("under a filter the lane arrow still folds, and the column count only count
   expect(expandedEvents(calls)).toEqual([
     ["loop_board_expanded", { target: "group", expanded: false }],
   ]);
-  // A filter that leaves nothing says so.
   await user.clear(screen.getByRole("searchbox"));
   await user.type(screen.getByRole("searchbox"), "no such ticket");
   expect(screen.getByText("No matching tickets")).toBeTruthy();
@@ -1522,22 +1562,34 @@ test("cards show the ticket type when there is one", async () => {
   });
   const todo = await screen.findByRole("region", { name: "Todo" });
   const types = [...todo.querySelectorAll('[data-slot="loop-ticket-type"]')];
-  expect(types.map((e) => e.textContent)).toEqual(["Feature"]);
+  expect(types.map((e) => e.getAttribute("aria-label"))).toEqual(["Feature"]);
+  expect(types.map((e) => e.textContent)).toEqual([""]);
 });
 
-test("a ticket that changes column travels to its new place", async () => {
+test("a ticket that changes column on the Board travels to its new place", async () => {
   const { store, options } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
-    loopBoards: { CYC: withTickets({ Backlog: [ticket(390, "Backlog")] }) },
+    loopBoards: {
+      CYC: withTickets({
+        Todo: [ticket(390, "Todo")],
+        "In Progress": [ticket(386, "In Progress")],
+      }),
+    },
   });
-  const backlog = await screen.findByRole("region", { name: "Backlog" });
-  expect(within(backlog).getByText("Ticket 390")).toBeTruthy();
-  options.loopBoards = { CYC: withTickets({ Todo: [ticket(388, "Todo"), ticket(390, "Todo")] }) };
+  const todo = await screen.findByRole("region", { name: "Todo" });
+  expect(within(todo).getByText("Ticket 390")).toBeTruthy();
+  options.loopBoards = {
+    CYC: withTickets({
+      Todo: [],
+      "In Progress": [ticket(386, "In Progress"), ticket(390, "In Progress")],
+    }),
+  };
   await act(() => store.loadLoopBoard("CYC"));
-  const todo = screen.getByRole("region", { name: "Todo" });
-  const moved = todo.querySelector<HTMLElement>('[data-slot="loop-ticket"][data-id="CYC-390"]');
+  const inProgress = screen.getByRole("region", { name: "In Progress" });
+  const moved = inProgress.querySelector<HTMLElement>(
+    '[data-slot="loop-ticket"][data-id="CYC-390"]',
+  );
   expect(moved).not.toBeNull();
-  // The one that moved is animated (transform and opacity only); the one that stayed is not.
   const moves = moved?.getAnimations() ?? [];
   expect(moves).toHaveLength(1);
   const effect = moves[0]?.effect;
@@ -1545,7 +1597,9 @@ test("a ticket that changes column travels to its new place", async () => {
   expect(
     Object.keys(frames[0] ?? {}).filter((k) => k === "transform" || k === "opacity"),
   ).toHaveLength(2);
-  const stayed = todo.querySelector<HTMLElement>('[data-slot="loop-ticket"][data-id="CYC-388"]');
+  const stayed = inProgress.querySelector<HTMLElement>(
+    '[data-slot="loop-ticket"][data-id="CYC-386"]',
+  );
   expect(stayed?.getAnimations() ?? []).toHaveLength(0);
 });
 
@@ -1620,7 +1674,10 @@ test("a card shows passed/total and the current node when it has a graph, and no
   const graphCard = cards.find((c) => c.getAttribute("data-id") === "CYC-610");
   const plainCard = cards.find((c) => c.getAttribute("data-id") === "CYC-611");
   expect(within(graphCard as HTMLElement).getByText("1/4")).toBeTruthy();
-  expect(within(graphCard as HTMLElement).getByText("Now: Wire the bridge")).toBeTruthy();
+  expect(
+    within(graphCard as HTMLElement).getByRole("img", { name: /Now: Wire the bridge/ }),
+  ).toBeTruthy();
+  expect(within(graphCard as HTMLElement).queryByText("Now: Wire the bridge")).toBeNull();
   expect(plainCard?.querySelector('[data-slot="loop-graph-progress"]')).toBeNull();
 });
 
@@ -1880,6 +1937,7 @@ test("a pending Backlog ticket can be returned from the drawer with an optional 
     "none",
   );
   await user.click(await screen.findByRole("button", { name: "Kanban" }));
+  await switchKanbanView(user, "Backlog");
   await user.click(await screen.findByRole("button", { name: "Ticket 705" }));
   const drawer = await screen.findByRole("complementary", { name: "CYC-705" });
   await user.click(await within(drawer).findByRole("button", { name: "Return CYC-705" }));
@@ -2869,7 +2927,7 @@ test("column data-role follows the server's role, not the order of the started c
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: {
       CYC: withCards(
-        {},
+        { Blocked: [ticket(389, "Blocked")] },
         { "In Review": "progress", "In Progress": "blocked", Blocked: "review", Todo: null },
       ),
     },
@@ -2899,15 +2957,27 @@ test("a card shows how long it has been in its column, but not next to a phase t
   expect(a.getByText("3h").tagName).toBe("TIME");
   const r = await cardOf(811);
   expect(r.queryByText("3h")).toBeNull();
-  expect(r.getByText(/QA|qa/)).toBeTruthy();
+  expect(r.getByRole("img", { name: "QA · 5 min" }).textContent).toBe("5m");
   const n = await cardOf(812);
   expect(n.queryByText(/^\d+[mhd]$|<1m/)).toBeNull();
 });
 
-test("eligibility shows a ready mark, the reason when not eligible, and nothing when absent", async () => {
+test("eligibility is exception-first on Board cards (localized warning signal only when not ready) and a quiet emerald dot in Backlog", async () => {
   const ready = { ...ticket(820, "Todo"), eligibility: { ok: true, codes: [], summary: null } };
-  const blocked = {
+  const readyBacklog = {
+    ...ticket(824, "Backlog"),
+    eligibility: { ok: true, codes: [], summary: null },
+  };
+  const blocked: LoopTicket = {
     ...ticket(821, "Todo"),
+    eligibility: {
+      ok: false,
+      codes: ["blocked_by_issue"],
+      summary: "被未完成的工单阻塞",
+    },
+  };
+  const custom = {
+    ...ticket(823, "Todo"),
     eligibility: {
       ok: false,
       codes: [],
@@ -2915,18 +2985,31 @@ test("eligibility shows a ready mark, the reason when not eligible, and nothing 
     },
   };
   const old = ticket(822, "Todo");
-  await mountBoard({
+  const { user } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
-    loopBoards: { CYC: withCards({ Todo: [ready, blocked, old] }) },
+    loopBoards: {
+      CYC: withCards({ Backlog: [readyBacklog], Todo: [ready, blocked, custom, old] }),
+    },
   });
   const r = await cardOf(820);
-  expect(r.getByText("Ready for Loop")).toBeTruthy();
+  // Ready Todo cards stay quiet (no Ready badge/text).
+  expect(r.queryByRole("img", { name: "Ready for Loop" })).toBeNull();
   const b = await cardOf(821);
-  expect(b.getByText("Cannot hand to Loop · missing acceptance criteria")).toBeTruthy();
-  expect(b.queryByText("Ready for Loop")).toBeNull();
+  // Localized from `codes` in en-US as an icon signal rather than printing inline Chinese prose.
+  const bSig = b.getByRole("img", { name: "Blocked by an open ticket" });
+  expect(bSig.textContent).toBe("");
+  expect(b.queryByText("被未完成的工单阻塞")).toBeNull();
+  const c = await cardOf(823);
+  expect(
+    c.getByRole("img", { name: "Cannot hand to Loop · missing acceptance criteria" }),
+  ).toBeTruthy();
   const o = await cardOf(822);
-  expect(o.queryByText("Ready for Loop")).toBeNull();
+  expect(o.queryByRole("img", { name: "Ready for Loop" })).toBeNull();
   expect(document.querySelectorAll('[data-slot="loop-eligibility"]').length).toBe(2);
+
+  await switchKanbanView(user, "Backlog");
+  const rb = await cardOf(824);
+  expect(rb.getByRole("img", { name: "Ready for Loop" })).toBeTruthy();
 });
 
 test("a card carries every action the server allows, each confirmed first, none opens the drawer", async () => {
@@ -2938,6 +3021,7 @@ test("a card carries every action the server allows, each confirmed first, none 
     loopProjects: { kind: "ok", projects: [cycle] },
     loopBoards: { CYC: withCards({ Backlog: [mine as LoopTicket] }) },
   } as FakeOptions);
+  await switchKanbanView(user, "Backlog");
   const card = await cardOf(830);
   // In a Backlog row the buttons are there for the keyboard and show under the pointer.
   const controls = document.querySelector<HTMLElement>(
@@ -3025,13 +3109,17 @@ test("an older server's pending card still offers Approve; a card chat button st
     loopBoards: { CYC: withCards({ Backlog: [pending], Todo: [chatty] }) },
     loopChat: { kind: "failed", reason: "needs_model" },
   });
+  await switchKanbanView(user, "Backlog");
   const p = await cardOf(840);
   expect(p.getByRole("button", { name: "Approve CYC-840" })).toBeTruthy();
+  await switchKanbanView(user, "Board");
   const c = await cardOf(841);
+  await user.hover(screen.getByRole("button", { name: "Ticket 841" }));
   await user.click(c.getByRole("button", { name: "Chat CYC-841" }));
   expect(await screen.findByText(/Set one in Settings/)).toBeTruthy();
   expect(screen.queryByRole("complementary", { name: "CYC-841" })).toBeNull();
   options.loopChat = { kind: "started", locationId: "local", sessionId: "chat-9" };
+  await user.hover(screen.getByRole("button", { name: "Ticket 841" }));
   await user.click(c.getByRole("button", { name: "Chat CYC-841" }));
   await waitFor(() =>
     expect(named("loopChat")[1]).toEqual(["loopChat", "CYC", "CYC-841", undefined, "card"]),
@@ -3047,6 +3135,7 @@ test("a double press on a card's Chat starts one conversation only", async () =>
     loopChat: { kind: "started", locationId: "local", sessionId: "chat-10" },
   });
   const c = await cardOf(842);
+  await user.hover(screen.getByRole("button", { name: "Ticket 842" }));
   await user.dblClick(c.getByRole("button", { name: "Chat CYC-842" }));
   await waitFor(() => expect(named("openSession").length).toBeGreaterThan(0));
   expect(named("loopChat")).toHaveLength(1);
@@ -3240,44 +3329,63 @@ test("Timeline: graph nodes show role (design too), verdict with version, artifa
       ).toBe(true);
 });
 
-test("an empty review column is folded and opens by itself when a ticket enters it, even after it was opened and hidden by hand", async () => {
-  const withReview = (tickets: LoopTicket[]) =>
-    withCards({ "In Review": tickets }, { "In Review": "review", Blocked: "blocked" });
-  const { user, store, options } = await mountBoard({
+test("In Review stays open as part of the core pipeline while Blocked stays hidden until a ticket enters it", async () => {
+  const withBlocked = (tickets: LoopTicket[]) =>
+    withCards({ "In Review": [], Blocked: tickets }, { "In Review": "review", Blocked: "blocked" });
+  const { store, options } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
-    loopBoards: { CYC: withReview([]) },
+    loopBoards: { CYC: withBlocked([]) },
   } as FakeOptions);
   const review = await screen.findByRole("region", { name: "In Review" });
-  await user.click(within(review).getByRole("button", { name: "Show In Review" }));
-  await user.click(within(review).getByRole("button", { name: "Hide In Review" }));
-  expect(within(review).getByRole("button", { name: "Show In Review" })).toBeTruthy();
-  options.loopBoards = { CYC: withReview([ticket(950, "In Review")]) };
+  expect(within(review).getByText("Nothing here")).toBeTruthy();
+  expect(screen.queryByRole("region", { name: "Blocked" })).toBeNull();
+  options.loopBoards = { CYC: withBlocked([ticket(950, "Blocked")]) };
   await act(() => store.loadLoopBoard("CYC"));
-  expect(within(review).queryByRole("button", { name: "Show In Review" })).toBeNull();
-  expect(within(review).getByText("Ticket 950")).toBeTruthy();
+  const blockedCol = await screen.findByRole("region", { name: "Blocked" });
+  expect(within(blockedCol).getByText("Ticket 950")).toBeTruthy();
 });
 
-test("scrolled sideways, a lane's head stays at the board's left edge", async () => {
-  await page.viewport(900, 800);
-  try {
-    await mountBoard({
-      loopProjects: { kind: "ok", projects: [cycle] },
-      loopBoards: {
-        CYC: withTickets({ Backlog: [ticket(381, "Backlog"), childOf(390, "Backlog")] }),
+test("board alerts strip excludes routine operator suggestions and styles project notes as plain text", async () => {
+  const user = userEvent.setup();
+  const fake = fakeBridge({
+    connected: true,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopBoards: { CYC: board },
+    loopNotices: {
+      CYC: {
+        kind: "ok",
+        notices: [
+          {
+            id: "CYC:operator:1",
+            kind: "operator",
+            identifier: null,
+            text: "Queue more tickets soon",
+            session: null,
+          },
+          {
+            id: "CYC:supervisor:1",
+            kind: "supervisor",
+            identifier: null,
+            text: "Supervisor restarted",
+            session: null,
+          },
+        ],
       },
-    });
-    await screen.findByRole("region", { name: "Backlog" });
-    const strip = document.querySelector<HTMLElement>('[data-slot="loop-columns"]') as HTMLElement;
-    const head = laneHead("CYC-381");
-    expect(strip.scrollWidth).toBeGreaterThan(strip.clientWidth);
-    expect(head.getBoundingClientRect().width).toBeLessThanOrEqual(strip.clientWidth);
-    strip.scrollLeft = 200;
-    await waitFor(() => {
-      const offset = head.getBoundingClientRect().left - strip.getBoundingClientRect().left;
-      expect(offset).toBeGreaterThanOrEqual(0);
-      expect(offset).toBeLessThan(12);
-    });
-  } finally {
-    await page.viewport(1280, 800);
-  }
+    },
+  });
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Kanban" }));
+  await screen.findByText("1 item needs you");
+  expect(screen.queryByText("Operator note")).toBeNull();
+  const chip = document.querySelector<HTMLElement>('span[data-slot="loop-board-alert-chip"]');
+  expect(chip).not.toBeNull();
+  expect(getComputedStyle(chip as HTMLElement).borderTopWidth).toBe("0px");
+  await user.click(screen.getByRole("button", { name: "Open Console" }));
+  await screen.findByRole("region", { name: "Running now" });
+  expect(fake.named("track")).toContainEqual([
+    "track",
+    "loop_project_view_opened",
+    { view: "console", from: "board" },
+  ]);
 });
