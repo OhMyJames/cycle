@@ -4,6 +4,10 @@ import type { GatewayStore, User } from "./store/types.ts";
 
 export const GATEWAY_TOKEN_PREFIX = "cyc_gw_";
 
+/** Privileged Loop scopes (e.g. `loop:executor`) may only be used on `/loop/executor`. */
+export const isPrivilegedLoopScope = (scope: string): boolean =>
+  scope.trim().toLowerCase().startsWith("loop:");
+
 export type AuthContext = {
   user: User;
   authKind: "session" | "gateway_token";
@@ -12,15 +16,25 @@ export type AuthContext = {
   scopes?: string[];
 };
 
-export type AuthFailureReason = "missing" | "invalid" | "revoked" | "account_disabled";
+export type AuthFailureReason =
+  | "missing"
+  | "invalid"
+  | "revoked"
+  | "account_disabled"
+  | "forbidden_scope";
 
 export type AuthAttempt = { ok: true; ctx: AuthContext } | { ok: false; reason: AuthFailureReason };
 
+export type AuthOptions = {
+  /** Only `/loop/executor` may accept gateway tokens carrying `loop:*` scopes. */
+  allowExecutorToken?: boolean;
+};
+
 export type Authenticator = {
-  /** The caller, or null for any missing/invalid/revoked credential or non-active user. */
+  /** The caller, or null for any missing/invalid/revoked credential, non-active user, or executor-only token. */
   authenticate(request: Request): AuthContext | null;
   /** Same check as `authenticate`, distinguishing why authentication failed. */
-  authenticateDetailed(request: Request): AuthAttempt;
+  authenticateDetailed(request: Request, options?: AuthOptions): AuthAttempt;
 };
 
 export function bearerOf(request: Request): string | null {
@@ -38,7 +52,7 @@ export function createAuthenticator(deps: {
 }): Authenticator {
   const { store, key, baseUrl } = deps;
   const now = deps.now ?? Date.now;
-  const authenticateDetailed = (request: Request): AuthAttempt => {
+  const authenticateDetailed = (request: Request, options?: AuthOptions): AuthAttempt => {
     const token = bearerOf(request);
     if (!token) return { ok: false, reason: "missing" };
     if (token.startsWith(GATEWAY_TOKEN_PREFIX)) {
@@ -50,6 +64,9 @@ export function createAuthenticator(deps: {
       // Disabling a user cascades token revocation; report account_disabled before revoked.
       if (user.status !== "active") return { ok: false, reason: "account_disabled" };
       if (record.revokedAt !== null) return { ok: false, reason: "revoked" };
+      if (record.scopes.some(isPrivilegedLoopScope) && options?.allowExecutorToken !== true) {
+        return { ok: false, reason: "forbidden_scope" };
+      }
       store.touchGatewayToken(record.id);
       return {
         ok: true,

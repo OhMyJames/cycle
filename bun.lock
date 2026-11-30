@@ -63,9 +63,14 @@
       "name": "@cycle/gateway",
       "version": "0.0.0",
       "dependencies": {
+        "@agentclientprotocol/sdk": "catalog:",
+        "@cycle/client": "workspace:*",
+        "@cycle/loop": "workspace:*",
+        "@cycle/protocol": "workspace:*",
         "zod": "catalog:",
       },
       "devDependencies": {
+        "@cycle/daemon": "workspace:*",
         "@cycle/oidc": "workspace:*",
       },
     },

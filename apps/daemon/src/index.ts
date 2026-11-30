@@ -9,6 +9,8 @@ export * from "./daemon.ts";
 export * from "./data-dir.ts";
 export * from "./defaults-file.ts";
 export * from "./errors.ts";
+export * from "./executor-client.ts";
+export * from "./executor-repos.ts";
 export * from "./index-file.ts";
 export * from "./log/blobs.ts";
 export * from "./log/jsonl.ts";

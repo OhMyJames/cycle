@@ -3,7 +3,7 @@
 
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { CycleClient, connectUnix, type PermissionAnswer } from "@cycle/client";
+import { type Channel, CycleClient, connectUnix, type PermissionAnswer } from "@cycle/client";
 import {
   CycleErrorCode,
   type WorktreeContextParams,
@@ -158,8 +158,107 @@ const NON_ACTIVITY_UPDATES: ReadonlySet<unknown> = new Set([
 export const readOnlyMode = (role: SessionRole, agent: string): string | undefined =>
   READ_ONLY_ROLES.includes(role) ? READ_ONLY_MODES[agent] : undefined;
 
+export type SharedClientEvents = {
+  update?: (sessionId: string, update: Record<string, unknown>) => void;
+  ownsSession?: (sessionId: string) => boolean;
+  permission?: (
+    sessionId: string,
+    request: Record<string, unknown>,
+    requestId: string | undefined,
+  ) => Promise<PermissionAnswer>;
+  resolved?: (sessionId: string, requestId: string | number, outcome: unknown) => void;
+  connection?: (state: string) => void;
+};
+
+/**
+ * Multiplexes a single L1 `CycleClient` (for example, one reverse-connected cloud executor WebSocket)
+ * across multiple hosted Projects in `cloud/gateway` (CYC-595).
+ */
+export class SharedDaemonClient {
+  readonly #client: CycleClient;
+  readonly #subscribers = new Set<SharedClientEvents>();
+  #started = false;
+  #closed = false;
+
+  constructor(connect: () => Promise<Channel>, name = "auto-loop") {
+    this.#client = new CycleClient({
+      name,
+      connect,
+      events: {
+        update: (sessionId, update) => {
+          for (const sub of this.#subscribers) {
+            sub.update?.(sessionId, update as Record<string, unknown>);
+          }
+        },
+        permission: async (sessionId, request, requestId) => {
+          for (const sub of this.#subscribers) {
+            if (sub.ownsSession?.(sessionId) && sub.permission) {
+              return sub.permission(sessionId, request, requestId);
+            }
+          }
+          return { outcome: "cancelled" };
+        },
+        resolved: (sessionId, requestId, outcome) => {
+          for (const sub of this.#subscribers) {
+            sub.resolved?.(sessionId, requestId, outcome);
+          }
+        },
+        connection: (state) => {
+          for (const sub of this.#subscribers) {
+            sub.connection?.(state);
+          }
+        },
+      },
+    });
+  }
+
+  get client(): CycleClient {
+    return this.#client;
+  }
+
+  get state(): string {
+    return this.#client.state;
+  }
+
+  get capabilities(): Record<string, unknown> {
+    return this.#client.capabilities;
+  }
+
+  /** Starts connecting in the background without blocking host startup; retries until an executor connects or closed. */
+  startInBackground(): void {
+    if (this.#started || this.#closed) return;
+    this.#started = true;
+    void (async () => {
+      while (!this.#closed) {
+        try {
+          await this.#client.start();
+          return;
+        } catch {
+          if (this.#closed) return;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+    })();
+  }
+
+  subscribe(events: SharedClientEvents): () => void {
+    this.#subscribers.add(events);
+    return () => {
+      this.#subscribers.delete(events);
+    };
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    this.#subscribers.clear();
+    await this.#client.close();
+  }
+}
+
 export class DaemonSessions implements Sessions {
   readonly #client: CycleClient;
+  readonly #shared: SharedDaemonClient | undefined;
+  readonly #unsubscribe: (() => void) | undefined;
   readonly #turns = new Map<string, Turn>();
   readonly #watched = new Set<string>();
   readonly #onWaiting: (sessionId: string, title: string) => void;
@@ -173,7 +272,7 @@ export class DaemonSessions implements Sessions {
   #disconnects = 0;
 
   constructor(
-    socketPath: string,
+    socketPath: string | SharedDaemonClient,
     onWaiting: (sessionId: string, title: string) => void,
     record: RecordEvent = () => {},
     onPermissionResolved?: (sessionId: string) => void,
@@ -188,39 +287,58 @@ export class DaemonSessions implements Sessions {
     this.#record = record;
     this.#onPermissionResolved = onPermissionResolved;
     this.#projectKey = projectKey;
-    this.#client = new CycleClient({
-      name: "auto-loop",
-      connect: () => connectUnix(socketPath),
-      events: {
-        update: (sessionId, update) => this.#update(sessionId, update as Record<string, unknown>),
+    const onResolved = (sessionId: string, requestId: string | number, outcome: unknown) => {
+      const settled = this.#left.settle(String(requestId), outcome);
+      if (settled !== undefined)
+        this.#emit(settled.left.run, "permission_answered", {
+          ...settled.left.data,
+          answer: settled.answer,
+        });
+      const waiter = this.#waiters.get(String(requestId));
+      waiter?.({ outcome: "cancelled" });
+      const turn = this.#turns.get(sessionId);
+      if (turn !== undefined && turn.waiting === 0) {
+        this.#onPermissionResolved?.(sessionId);
+      }
+    };
+    const onConnection = (state: string) => {
+      if (state === "reconnecting" || state === "closed") {
+        this.#disconnects += 1;
+      }
+    };
+    if (socketPath instanceof SharedDaemonClient) {
+      this.#shared = socketPath;
+      this.#client = socketPath.client;
+      this.#unsubscribe = socketPath.subscribe({
+        update: (sessionId, update) => this.#update(sessionId, update),
+        ownsSession: (sessionId) => this.#turns.has(sessionId),
         permission: (sessionId, request, requestId) =>
           this.#permission(sessionId, request, requestId),
-        resolved: (sessionId, requestId, outcome) => {
-          const settled = this.#left.settle(String(requestId), outcome);
-          if (settled !== undefined)
-            this.#emit(settled.left.run, "permission_answered", {
-              ...settled.left.data,
-              answer: settled.answer,
-            });
-          const waiter = this.#waiters.get(String(requestId));
-          waiter?.({ outcome: "cancelled" });
-          const turn = this.#turns.get(sessionId);
-          if (turn !== undefined && turn.waiting === 0) {
-            this.#onPermissionResolved?.(sessionId);
-          }
+        resolved: onResolved,
+        connection: onConnection,
+      });
+    } else {
+      this.#client = new CycleClient({
+        name: "auto-loop",
+        connect: () => connectUnix(socketPath),
+        events: {
+          update: (sessionId, update) => this.#update(sessionId, update as Record<string, unknown>),
+          permission: (sessionId, request, requestId) =>
+            this.#permission(sessionId, request, requestId),
+          resolved: onResolved,
+          connection: onConnection,
         },
-        connection: (state) => {
-          if (state === "reconnecting" || state === "closed") {
-            this.#disconnects += 1;
-          }
-        },
-      },
-    });
+      });
+    }
   }
 
   readonly #waiters = new Map<string, (answer: PermissionAnswer) => void>();
 
   async start(): Promise<void> {
+    if (this.#shared !== undefined) {
+      this.#shared.startInBackground();
+      return;
+    }
     await this.#client.start();
   }
 
@@ -243,6 +361,10 @@ export class DaemonSessions implements Sessions {
   }
 
   async close(): Promise<void> {
+    if (this.#shared !== undefined) {
+      this.#unsubscribe?.();
+      return;
+    }
     await this.#client.close();
   }
 
@@ -386,6 +508,7 @@ export class DaemonSessions implements Sessions {
     worktree?: { base: string; name: string; detach?: boolean };
     plugins?: string[];
   }): Promise<{ sessionId: string; cwd: string; branch: string | null }> {
+    if (this.#shared !== undefined) await this.#connected();
     const created = await this.#client.createSession({
       cwd: input.cwd,
       agent: input.agent,

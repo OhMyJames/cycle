@@ -33,3 +33,7 @@ export const secretsPath = (dataDir: string): string => join(dataDir, "secrets.e
 export const gatewayPath = (dataDir: string): string => join(dataDir, "gateway.json");
 /** The personal key the main process minted for this environment, and who it is for: private to the account (docs/protocol.md §10). */
 export const teamProviderPath = (dataDir: string): string => join(dataDir, "team-provider.json");
+/** Default 0600 file holding the privileged `loop:executor` token for outbound gateway connection (docs/protocol.md §20). */
+export const executorTokenPath = (dataDir: string): string => join(dataDir, "executor.token");
+/** Auto-initialized empty git repositories for unmapped `@repo/<owner>/<repo>` targets (docs/protocol.md §20). */
+export const executorReposDir = (dataDir: string): string => join(dataDir, "executor-repos");

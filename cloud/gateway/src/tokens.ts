@@ -1,8 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import { type Authenticator, GATEWAY_TOKEN_PREFIX } from "./auth.ts";
+import { type Authenticator, GATEWAY_TOKEN_PREFIX, isPrivilegedLoopScope } from "./auth.ts";
 import { sha256Hex } from "./oidc-broker.ts";
 import type { GatewayStore, GatewayTokenRecord } from "./store/types.ts";
+
+export const EXECUTOR_TOKEN_SCOPE = "loop:executor";
+
+export const generateGatewayToken = (): string =>
+  `${GATEWAY_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
 
 const MintBody = z.object({
   label: z.string().min(1).max(100),
@@ -45,8 +50,13 @@ export function createTokensApi(deps: { store: GatewayStore; auth: Authenticator
     async handle(request, path) {
       if (path !== "/v1/me" && path !== "/v1/tokens" && !/^\/v1\/tokens\/[^/]+$/.test(path))
         return null;
-      const ctx = auth.authenticate(request);
-      if (!ctx) return unauthorized();
+      const attempt = auth.authenticateDetailed(request);
+      if (!attempt.ok) {
+        return attempt.reason === "forbidden_scope"
+          ? json(403, { error: "forbidden" })
+          : unauthorized();
+      }
+      const { ctx } = attempt;
       const { user } = ctx;
       const method = request.method;
 
@@ -77,12 +87,14 @@ export function createTokensApi(deps: { store: GatewayStore; auth: Authenticator
           }
           const parsed = MintBody.safeParse(raw);
           if (!parsed.success) return json(400, { error: "invalid_request" });
-          const token = `${GATEWAY_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
+          const scopes = parsed.data.scopes ?? [];
+          if (scopes.some(isPrivilegedLoopScope)) return json(403, { error: "forbidden_scope" });
+          const token = generateGatewayToken();
           const { token: record, revokedCount } = store.mintGatewayTokenReplacingLabel({
             userId: user.id,
             label: parsed.data.label,
             tokenHash: sha256Hex(token),
-            scopes: parsed.data.scopes ?? [],
+            scopes,
           });
           store.addAuditLog({
             actorUserId: user.id,

@@ -1244,8 +1244,8 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 
 - **常驻流水线**:server 进程(`cloud/loop/src/cli.ts`)启动时,只读 `loop.json` 一个文件(每个 Project 条目里除 `name`、`projectKey`、`repo`、`token` 外还有流水线字段 `repoRoot`、`stateDir`、`planKey` 等,字段含义见 `config-file.ts`;流水线 CLI 读同一份),为每个 Project 建好流水线(tracker、store、锁、daemon 连接,经本机 `daemon.sock`)后,才打开 `loop.sock` 并一起开始,按各自 `run.json` 接着做未完成的工单;某个 Project 缺流水线必填字段、或任一 Project 建不起来,进程启动失败并说明原因。流水线不依赖 socket 上有没有客户端。协议方法不变。
 - **启停(CYC-456)**:启动就是 `bun cloud/loop/src/cli.ts`(或交给进程守护如 systemd/launchd 拉起),不设配置开关,也没有协议方法,桌面端不启停。停止靠信号:第一次 `SIGINT`/`SIGTERM` 让各 worker 在当前步完成后退出,不开始新的一步,进程干净退出(码 0)、关 `loop.sock`、释放锁;第二次立即释放各 Project 的锁并以码 130 退出(释放卡住时第三次信号直接退出)。信号处理在各 Project 建好、socket 打开之后才装上,启动期间收到信号会直接终止进程,锁随之留下,下次启动按锁的陈旧判断处理。被杀的 Loop 重启后按各 `run.json` 接着做。进程守护应发 `SIGTERM`,并把停止等待时间设得比一步和空闲间隔(默认 60 秒,空闲的 worker 睡满一个间隔才看到停止)都长,否则会被强杀,下次靠 `run.json` 恢复。
-- **传输**:JSON-RPC 2.0,换行分隔(§2)。本地是 daemon 数据目录里的 unix socket `loop.sock`。经 SSH 连远端的 Loop 服务还没做;客户端连不上时,按"未连接"处理,不报协议错误。
-- **没有握手和鉴权**:同 §1 的 v1 约定,能连上 socket 的是本机同一用户。
+- **传输**:JSON-RPC 2.0。云端控制面(CYC-595)合入 `cloud/gateway`,桌面端通过 `Account.tokenFor(gatewayUrl)` 携带 `Authorization: Bearer <token>` 请求 `POST <gatewayUrl>/loop/rpc`,不再连接本机 `loop.sock`;收到 HTTP `401` 触发一次 `Account.renewNow()` 后重试,未登录、离线、HTTP `503`(`loop_unconfigured`)或网络失败均按"未连接"(`no_server`)处理,不报协议错误。独立 CLI 运行时仍保留换行分隔的本地 `loop.sock`(§2)。
+- **鉴权与真名审计(CYC-595)**:`POST <gatewayUrl>/loop/rpc` 对所有活跃登录成员(`admin` 与 `member`)开放;服务端对所有写方法忽略客户端入参的 `actor`/`actorKind`,强制覆写为已验证的真实用户标识(`<name> (<email>)`,无 `name` 时用 `<email>`)并固定 `actorKind: "desktop"`。本地 `loop.sock` 仍沿用 §1 的无握手约定。
 - **Project 的来源**:服务启动时读一个配置文件(模式必须是 `0600`,组或其他人可读就拒绝启动,附固定原因 `config_mode`)。里面每个 Project 有名字、`projectKey`、仓库地址、forge 类型和访问令牌。令牌只在这个文件里,**任何方法都不返回令牌**,错误对象也不带它。
 
 ### 方法(客户端 → Loop 服务)
@@ -1582,3 +1582,41 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 - **路径底线职责**:推送前在 `delivery.git` 运行 `floor.ts` 检查属于告警/可观测性(写 `push_floor_hit` 事件及按 `(project, branch, headSha)` 去重的 supervisor 通知),强制人工合并仍由合并门禁执行。
 - **Codex `read-only` 沙箱限制**:Codex 的 9 个只读角色均进入原生 `read-only` 沙箱(禁止一切文件系统写入),且 `policy.ts` 对只读角色拒绝 `bun test` 与写操作升级;QA/Review 会话依赖 Loop 经 `_cycle/worktree/verify` 产出的确定性验证结果,不依赖在 Codex 沙箱内写临时文件或缓存。
 - **验收测试覆盖映射**:验收标准 4 的 Claude `PreToolUse` 守卫由 `harness/claude/test/loop-guard.test.ts` 覆盖,Codex `read-only` 模式由 `cloud/loop/test/sessions.test.ts` 覆盖(`harness/claude` 不跨越包边界导入 `cloud/loop`);验收标准 6 的配置校验与 daemon/local 上下文切换由 `cloud/loop/test/config-file.test.ts`、`cloud/loop/test/daemon-workspace.test.ts` 与 `cloud/loop/test/e2e-isolation.test.ts` 共同覆盖。
+
+## 20. 算力机外连与窄门卫(`ExecutorFacing`,CYC-595)
+
+常驻算力机上的 `daemon` 可通过 `<dataDir>/config.json` 的可选 `executor` 配置段主动向 `cloud/gateway` 建立出站 WebSocket 长连接,承接云端 Loop 控制面下发的自动化任务,并与本机私人会话和凭据严格隔离。
+
+### 配置与凭证保护
+
+- `config.json` 新增可选 `executor` 段:
+  - `gatewayUrl`:网关基础地址(沿用 §18 `GatewayBaseUrlSchema`:仅允许 `https:` 或回环 `http:`,不含 query/fragment/凭据,去末尾 `/`)。
+  - `token` / `tokenFile`:管理员经网关 MCP `mint_executor_token` 签发的 `cyc_gw_` 专用执行令牌(带 `loop:executor` scope)。省略两者时默认读取 `<dataDir>/executor.token`;读取 `tokenFile` 前自动收紧为 `0600`。
+  - `repos`:可选的 `<owner>/<repo>` → 本机绝对路径映射表,键名须为合法仓库 slug(不含 `..` 或保留名)。
+- `<dataDir>/executor.token` 以及显式配置的 `executor.tokenFile` 均列入 `protectedFiles`(当 `config.executor` 启用时,`config.json` 亦加入 Agent 的 `denyRead` 且 Claude 启用 `sandboxDenied`),禁止向任何 Agent 暴露;令牌不进日志、不进错误消息、不进 Agent 环境变量。
+
+### 传输与重连
+
+- 端点:将 `gatewayUrl` 的 `https:`/`http:` 转为 `wss:`/`ws:` 后拼 `/loop/executor`,握手携带 `Authorization: Bearer <token>`。
+- 帧格式:WebSocket 文本帧承载与 L1 相同的 NDJSON JSON-RPC 流(`cloud/gateway` 侧 `CycleClient` 为客户端,`daemon` 侧 `ExecutorFacing` 为服务端)。
+- 断线重连:连接断开后按指数退避重连(每次重连重新读取 `tokenFile` 以支持令牌轮换);进入自更新 `draining` 状态时暂停接新单(现有在途 turn 仍可在已建连接上跑完,断开后在 draining 期间不再重连),停止 `daemon` 时主动关闭连接。
+
+### 虚拟仓库标识(`@repo/<owner>/<repo>`)
+
+- 在外连通道的 `session/new`(`cwd`)与 `_cycle/worktree/git`(`has_commit`/`import_bundle`/`remove` 的 `repoRoot`)中,控制面可传逻辑标识 `@repo/<owner>/<repo>`。
+- 解析顺序:优先查 `executor.repos["<owner>/<repo>"]`;未配置时自动在 `<dataDir>/executor-repos/<owner>/<repo>` 创建 `0700` 目录并执行无凭据 `git init -q` 初始化空仓,用于承接 `import_bundle` 与创建受管 worktree。
+- 外连通道同时拒绝任何落在受管仓库列表(`executor.repos` 与 `<dataDir>/executor-repos/`)之外的绝对路径。
+
+### 窄门卫隔离(`ExecutorFacing`)
+
+外连通道不挂载桌面端完整接口,仅物理注册 Loop 执行所需的最小方法集;其余方法一律返回 JSON-RPC `-32601`(Method not found):
+
+- **允许注册**:
+  - 连接:`initialize`(仅声明 `replay`、`agents`、`sessionOps: ["delete", "rename"]`、`worktrees`、`worktreeExec`、`selfUpdate`、`selfUpdateDrain`,不声明 `sessionPlugins`)。
+  - 会话:`session/new`、`session/list`、`session/resume`、`session/prompt`、`session/cancel`、`_cycle/prompt/ack_return`、`_cycle/prompt/dequeue`、`session/set_config_option`、`session/close`、`session/delete`、`_cycle/session/set_title`。
+    - `session/new` 强制要求 `_meta["cycle/origin"].kind === "loop"`,禁止携带 `_meta["cycle/environment"]`、非空 `mcpServers`、`_meta["cycle/plugins"]`、自定义 `systemPrompt` 以及白名单(`model`/`effort`/`mode`/`advisor`)之外的配置项覆盖(`session/set_config_option` 适用同一白名单);校验 `cwd` 属于受管仓库/受管 worktree、`additionalDirectories` 仅限 `<dataDir>/executor-context/` 或受管仓库/worktree,并在 `draining` 时以 `DaemonStopped`(`-32018`)拒绝接新单。
+    - `session/list` 仅返回 `origin.kind === "loop"` 的会话;其余会话操作对非 `loop` 会话一律返回 `RESOURCE_NOT_FOUND`(`-32002`),不泄露私人会话存在与否。
+  - Agent 只读查询:`_cycle/agents/list`、`_cycle/daemon/update/read`。
+  - 工作区受控执行:`_cycle/worktree/verify`、`_cycle/worktree/git`、`_cycle/worktree/context`,均校验目标仓库/worktree 属于受管仓库集合。
+- **物理拒绝(不注册)**:`_cycle/terminal/*`、`_cycle/folders/*`、`_cycle/files/*`、`_cycle/fs/*`、`_cycle/diff/*`、`_cycle/search/*`、`_cycle/connectors/*`、`_cycle/plugins/*`、`_cycle/agent_auth/*`、`_cycle/agent_setup/*`、`_cycle/agent/defaults/*`、`_cycle/agent/prewarm`、`_cycle/plan_usage/read`、`_cycle/gateway/*`、`_cycle/providers/*`、`_cycle/team/*`、`_cycle/vault/*`、`_cycle/trust/*`、`_cycle/storage/*`。
+- **广播隔离**:外连连接不接收面向桌面端的全局广播(如终端变更、会话列表变更、凭证/连接器/插件/提供方变更),仅接收其已附着 `loop` 会话的 `session/update`、`request_resolved` 以及 `_cycle/daemon/update`。

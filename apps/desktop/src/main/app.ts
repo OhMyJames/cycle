@@ -103,10 +103,10 @@ export type AppOptions = {
   /** Where the window's size and place are kept between runs. Without it, the window opens at the default frame. */
   windowFrame?: FrameStore;
   /**
-   * Loop (docs/protocol.md §17): the Loop server's socket on this computer, and the key file an older version kept,
-   * which is removed at start. Without it, the page says Loop is not connected.
+   * Loop (docs/protocol.md §17): the key file an older version kept (removed at start) and the local ticket-chat
+   * folder. Loop RPCs go directly to the signed-in account's cloud gateway (`POST <issuer>/loop/rpc`).
    */
-  loop?: { socket: string; oldKeyFile?: string; chatCwd?: string };
+  loop?: { oldKeyFile?: string; chatCwd?: string };
   /** How the app updates itself. Without it, updating is off. */
   update?: Omit<UpdaterDeps, "emit" | "quit">;
   /**
@@ -247,26 +247,10 @@ export const startApp = async (options: AppOptions) => {
     return translatorFor(resolveLanguage(language, systemLanguage));
   };
 
-  /** What the Loop calls need: the socket, and the person's name for `actor` (Settings), read at each call. */
-  const loopOptions = () =>
-    options.loop
-      ? { socket: options.loop.socket, actor: () => preferences.state().loopActor }
-      : undefined;
-
   const emit = (event: AppEvent) => {
     if (window !== undefined && !window.isDestroyed())
       window.webContents.send(EVENT_CHANNEL, event);
   };
-  // Loop's run state follows its event stream: the feed asks `events/list` after the last `seq` it has and tells the page
-  // when the run state changed. Without a Loop server on this computer there is nothing to follow.
-  const loopRuns = options.loop
-    ? loopFeed({
-        call: (method, params) => callLoop(options.loop?.socket ?? "", method, params, 3000),
-        changed: (runs) => emit({ type: "loop-runs", runs }),
-        activity: (projectKeys) => emit({ type: "loop-activity", projectKeys }),
-        lazy: true,
-      })
-    : undefined;
   // Before anything is connected: until the person is signed in, no location is, and no session is read.
   let opened = false;
   let connectWhenOpen = false;
@@ -288,6 +272,16 @@ export const startApp = async (options: AppOptions) => {
       if (status.open && !opened && connectWhenOpen) void manager.connectAll();
       opened = status.open;
     },
+  });
+  /** What the Loop calls need: the signed-in gateway account, and the person's name for `actor` (Settings). */
+  const loopOptions = () => ({ gateway: account, actor: () => preferences.state().loopActor });
+  // Loop's run state follows its event stream: the feed asks `events/list` after the last `seq` it has and tells the page
+  // when the run state changed. While signed out or offline, `callLoop` returns `no_server` without hitting the network.
+  const loopRuns = loopFeed({
+    call: (method, params) => callLoop(account, method, params, 3000),
+    changed: (runs) => emit({ type: "loop-runs", runs }),
+    activity: (projectKeys) => emit({ type: "loop-activity", projectKeys }),
+    lazy: true,
   });
   let team: TeamModelsManager | undefined;
   // Not waited for here: the window opens at once and says it is starting; the page's first question (`account`) is
@@ -480,11 +474,7 @@ export const startApp = async (options: AppOptions) => {
     teamModelsStatus: (locationId: unknown) => teamModels.status(String(locationId)),
     refreshTeamModels: (locationId: unknown) => teamModels.refresh(String(locationId)),
     reconnectTeamModels: (locationId: unknown) => teamModels.reconnect(String(locationId)),
-    loopProjects: async () => {
-      return options.loop
-        ? await readLoopProjects(options.loop.socket)
-        : ({ kind: "disconnected" } as const);
-    },
+    loopProjects: () => readLoopProjects(account),
     workspaceRepo: (cwd: unknown) => readWorkspaceRepo(cwd),
     loopRuns: () => answerRuns(loopRuns, (event, props) => analytics.track(event, props)),
     loopBoard: (projectKey: unknown) =>
@@ -745,11 +735,10 @@ export const startApp = async (options: AppOptions) => {
       new Notification({ title: translator().t("loop.keyMoved") }).show();
     });
   let stopNotices = () => {};
-  if (options.loop && !hidden) {
-    const loop = options.loop;
+  if (!hidden) {
     const poller = noticePoller({
       projects: async () => {
-        const answer = await readLoopProjects(loop.socket);
+        const answer = await readLoopProjects(account);
         // Not an empty list: a server that did not answer lists no Project gone, and the poller keeps what it knew.
         if (answer.kind !== "ok") throw new Error("the Loop server did not answer");
         return answer.projects;

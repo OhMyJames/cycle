@@ -80,12 +80,19 @@ export const codexHarness: Harness = {
       env: ({ sessionEnv }) => {
         // Read at each start: a provider saved since is there for the next session.
         const own = providers?.adapterConfig();
+        const executorFiles =
+          config.executor === undefined
+            ? []
+            : [
+                join(dataDir, "config.json"),
+                ...(config.executor.tokenFile !== undefined ? [config.executor.tokenFile] : []),
+              ];
         return {
           PATH: inherited.PATH ?? "",
           CYCLE_ADAPTER_CONFIG: JSON.stringify({
             env,
             sessionEnv,
-            denyRead: protectedFiles(dataDir),
+            denyRead: protectedFiles(dataDir, executorFiles),
             codexExecutable: settings.executable,
             ...(own !== undefined ? { providers: own } : {}),
           }),

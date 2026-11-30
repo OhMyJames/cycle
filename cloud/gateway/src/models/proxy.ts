@@ -78,6 +78,8 @@ function authErrorResponse(reason: AuthFailureReason): Response {
       });
     case "account_disabled":
       return errorResponse(403, "account_disabled", "User account is disabled.");
+    case "forbidden_scope":
+      return errorResponse(403, "forbidden", "Token scope is not permitted for this endpoint.");
   }
 }
 

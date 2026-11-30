@@ -141,7 +141,29 @@ const unreadableRow = (core: Core, sessionId: string, entry: SessionEntry) => {
   };
 };
 
-export const registerSessions = (app: AgentApp, core: Core): void => {
+export type SessionGuard = {
+  /** Executor-only mode: skips desktop-only session methods (archive, unarchive, markRead, dismissBackground, stopSubagent, gitBranches). */
+  executorOnly?: boolean;
+  /** Checks whether an existing session may be accessed; throws `sessionNotFound` when forbidden. */
+  checkSession?: (sessionId: string) => void;
+  /** Checks whether a config option key may be changed on this channel. */
+  checkConfigKey?: (configId: string) => void;
+  /** Filters entries returned by `session/list` before pagination. */
+  allowListed?: (entry: SessionEntry) => boolean;
+  /** Validates and resolves `session/new` inputs before any directory or worktree is touched. */
+  checkNew?: (input: {
+    cwd: string;
+    additionalDirectories?: string[] | undefined;
+    origin: SessionEntry["origin"];
+    hasEnvironment: boolean;
+    mcpServers?: unknown[] | undefined;
+    plugins?: unknown;
+    systemPrompt?: unknown;
+    configOverrides: Record<string, string>;
+  }) => Promise<{ cwd: string; additionalDirectories?: string[] | undefined }>;
+};
+
+export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard = {}): void => {
   const cycle = cycleOn(app, core.log);
   app.onRequest(methods.agent.session.new, async ({ params }) => {
     const meta = (params._meta ?? {}) as Record<string, unknown>;
@@ -162,6 +184,25 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
       if (!parsedOrigin.success)
         throw new RpcError(INVALID_PARAMS, "The session origin is not one this daemon can read");
       origin = parsedOrigin.data;
+    }
+    if (guard.checkNew !== undefined) {
+      const checked = await guard.checkNew({
+        cwd: params.cwd,
+        additionalDirectories: params.additionalDirectories,
+        origin,
+        hasEnvironment: meta[META.environment] !== undefined && meta[META.environment] !== null,
+        mcpServers: params.mcpServers,
+        plugins: meta[META.plugins],
+        systemPrompt: params.systemPrompt,
+        configOverrides: overrides,
+      });
+      params = {
+        ...params,
+        cwd: checked.cwd,
+        ...(checked.additionalDirectories !== undefined
+          ? { additionalDirectories: checked.additionalDirectories }
+          : {}),
+      };
     }
     // The session plugins (docs/protocol.md §6 "会话插件"): each one shipped here and an agent that loads them, or no
     // session. For an agent that loads them only once installed, they are made installed now.
@@ -398,22 +439,24 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
   });
 
   // The branches a worktree could start from. Only for a folder on this machine; the folder is read, not trusted.
-  cycle(gitBranches, async ({ cwd }) => {
-    try {
-      return await listBranches(cwd);
-    } catch (error) {
-      if (error instanceof WorktreeError)
-        throw new RpcError(INVALID_PARAMS, error.message, { reason: error.reason });
-      throw error;
-    }
-  });
+  if (guard.executorOnly !== true) {
+    cycle(gitBranches, async ({ cwd }) => {
+      try {
+        return await listBranches(cwd);
+      } catch (error) {
+        if (error instanceof WorktreeError)
+          throw new RpcError(INVALID_PARAMS, error.message, { reason: error.reason });
+        throw error;
+      }
+    });
+  }
 
   app.onRequest(methods.agent.session.list, async ({ params }) => {
     // Only a client that asks leaves out the sessions nothing has been said in: an older one opens a session it has
     // just made by finding it in the list (docs/protocol.md §6).
     const said =
       (params?._meta as Record<string, unknown> | null | undefined)?.[META.onlyPrompted] === true;
-    const page = sessionPage(core.index, params ?? {});
+    const page = sessionPage(core.index, params ?? {}, guard.allowListed);
     // A session not loaded yet is read from disk to be listed: a few at a time, not one after another (CYCL-261), and
     // not all at once (each read holds its whole log in memory).
     const rows = await mapBounded(page.entries, LIST_LOADS, async ([sessionId, entry]) => {
@@ -441,6 +484,8 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
   });
 
   app.onRequest(methods.agent.session.setConfigOption, async ({ params }) => {
+    guard.checkSession?.(params.sessionId);
+    guard.checkConfigKey?.(params.configId);
     const session = await core.session(params.sessionId);
     const link = await core.ensureAgent(session);
     const answer = await link.agent.request(methods.agent.session.setConfigOption, {
@@ -460,6 +505,7 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
   });
 
   app.onRequest(methods.agent.session.close, async ({ params }) => {
+    guard.checkSession?.(params.sessionId);
     const session = core.sessions.get(params.sessionId);
     if (session !== undefined) core.returnQueue(session, "closed");
     session?.link?.kill();
@@ -467,6 +513,7 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
   });
 
   app.onRequest(methods.agent.session.delete, async ({ params }) => {
+    guard.checkSession?.(params.sessionId);
     let session: Session;
     try {
       session = await core.session(params.sessionId);
@@ -540,6 +587,7 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
   const change =
     (apply: (session: Session) => Promise<Partial<SessionEntry>>) =>
     async (params: { sessionId: string }) => {
+      guard.checkSession?.(params.sessionId);
       const session = await core.session(params.sessionId);
       const patch = await apply(session);
       session.entry = { ...session.entry, ...patch };
@@ -547,6 +595,10 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
       core.changed();
       return {};
     };
+  cycle(sessionSetTitle, (params) =>
+    change(async () => ({ title: params.title, titleFromAgent: false }))(params),
+  );
+  if (guard.executorOnly === true) return;
   cycle(sessionDismissBackground, async ({ sessionId, taskIds }) => {
     const session = await core.session(sessionId);
     let dismissed = 0;
@@ -630,9 +682,6 @@ export const registerSessions = (app: AgentApp, core: Core): void => {
     if (session.unread() !== unread) core.changed();
     return {};
   });
-  cycle(sessionSetTitle, (params) =>
-    change(async () => ({ title: params.title, titleFromAgent: false }))(params),
-  );
 };
 
 /** The worktree of a session when Cycle made it: the only kind Cycle removes. */

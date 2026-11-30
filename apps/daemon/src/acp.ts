@@ -22,13 +22,18 @@ import type { ClientConn } from "./session.ts";
  * One client connection as the daemon uses it. A method is named by a string the daemon chose (an ACP method, or one
  * of Cycle's `_cycle/*`): the SDK's untyped overload takes it as it is.
  */
-export const clientConn = (id: string, client: AgentContext): ClientConn => ({
+export const clientConn = (
+  id: string,
+  client: AgentContext,
+  options: { executor?: boolean } = {},
+): ClientConn => ({
   id,
   notify: (method, params) => client.notify<unknown, string>(method, params),
   request: (method, params) => client.request<unknown, unknown, string>(method, params),
   elicitation: false,
   ackReturns: false,
   updateNotify: false,
+  ...(options.executor === true ? { executor: true } : {}),
 });
 
 /**

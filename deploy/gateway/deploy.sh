@@ -8,7 +8,7 @@
 #
 # Guarantees:
 #   - Accepts only immutable digest-pinned images from ghcr.io/ohmyjames/cycle-gateway.
-#   - Creates an online SQLite backup before restarting the container (keeps last 14).
+#   - Creates online SQLite backups for gateway.db and loop/loop.db before restarting (keeps last 14 each).
 #   - Verifies /gateway/health on 127.0.0.1:18170 after starting the new image.
 #   - Automatically rolls back to the previous image if startup or health check fails.
 
@@ -95,31 +95,38 @@ wait_healthy() {
   return 1
 }
 
-backup_sqlite() {
-  local db="${DATA_DIR}/gateway.db"
+backup_one_sqlite() {
+  local db="$1"
+  local prefix="$2"
+  local ts="$3"
   if [[ ! -f "$db" ]]; then
-    log "no existing gateway.db yet; skipping backup"
+    log "no existing ${prefix}.db (${db}) yet; skipping backup"
     return 0
   fi
-  local ts backup_file
-  ts="$(date -u '+%Y%m%dT%H%M%SZ')"
-  backup_file="${BACKUP_DIR}/gateway-${ts}.db"
+  local backup_file="${BACKUP_DIR}/${prefix}-${ts}.db"
   if command -v sqlite3 >/dev/null 2>&1; then
     sqlite3 "$db" ".timeout 5000" ".backup '${backup_file}'"
   else
     cp -p "$db" "$backup_file"
   fi
   chmod 0600 "$backup_file"
-  log "backed up SQLite database to ${backup_file}"
+  log "backed up SQLite database ${db} to ${backup_file}"
 
-  # Prune oldest backups beyond BACKUP_KEEP.
+  # Prune oldest backups for this prefix beyond BACKUP_KEEP.
   local count=0
   while IFS= read -r old; do
     count=$((count + 1))
     if (( count > BACKUP_KEEP )); then
       rm -f "$old"
     fi
-  done < <(ls -1t "${BACKUP_DIR}"/gateway-*.db 2>/dev/null || true)
+  done < <(ls -1t "${BACKUP_DIR}/${prefix}-"*.db 2>/dev/null || true)
+}
+
+backup_sqlite() {
+  local ts
+  ts="$(date -u '+%Y%m%dT%H%M%SZ')"
+  backup_one_sqlite "${DATA_DIR}/gateway.db" "gateway" "$ts"
+  backup_one_sqlite "${DATA_DIR}/loop/loop.db" "loop" "$ts"
 }
 
 log "target image: ${TARGET_IMAGE}"

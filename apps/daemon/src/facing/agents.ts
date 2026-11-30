@@ -13,7 +13,11 @@ import { withProviderModels } from "../providers.ts";
 import { checkedConfig } from "../session-config.ts";
 import { type Core, cycleOn } from "./core.ts";
 
-export const registerAgents = (app: AgentApp, core: Core): void => {
+export const registerAgents = (
+  app: AgentApp,
+  core: Core,
+  options: { readOnly?: boolean } = {},
+): void => {
   const cycle = cycleOn(app, core.log);
   cycle(agentsList, async () => ({
     agents: await Promise.all(
@@ -30,8 +34,9 @@ export const registerAgents = (app: AgentApp, core: Core): void => {
       })),
     ),
   }));
-  cycle(planUsageRead, () => ({ agents: Object.fromEntries(core.planUsage) }));
   cycle(daemonUpdateRead, () => core.updateState());
+  if (options.readOnly === true) return;
+  cycle(planUsageRead, () => ({ agents: Object.fromEntries(core.planUsage) }));
   cycle(agentDefaultsRead, (params) => {
     core.definition(params.agent);
     return { config: core.defaults.get(params.agent) };

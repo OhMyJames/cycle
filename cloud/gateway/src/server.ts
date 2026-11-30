@@ -1,7 +1,20 @@
+import type { WebSocketHandler } from "bun";
 import { createAdminMcp } from "./admin-mcp.ts";
 import { createAuthenticator } from "./auth.ts";
 import type { GatewayConfig } from "./config.ts";
 import type { SigningKey } from "./keys.ts";
+import {
+  createLoopControlPlane,
+  createUnconfiguredLoopControlPlane,
+  type LoopControlPlane,
+  type LoopControlPlaneOptions,
+} from "./loop-control.ts";
+import {
+  createExecutorHub,
+  type ExecutorHub,
+  type ExecutorWsData,
+  type WebSocketUpgradeServer,
+} from "./loop-executor.ts";
 import { createModelsProxy, type RequestTimeoutControl } from "./models/proxy.ts";
 import { type BrokerFetch, createOidcBroker } from "./oidc-broker.ts";
 import type { GatewayStore } from "./store/types.ts";
@@ -50,6 +63,8 @@ export async function stopServerGracefully(
   }
 }
 
+export type GatewayServerControl = RequestTimeoutControl & Partial<WebSocketUpgradeServer>;
+
 /** Returns the fetch handler: strips basePath, routes, sanitises errors. */
 export function createGatewayHandler(deps: {
   config: GatewayConfig;
@@ -57,8 +72,11 @@ export function createGatewayHandler(deps: {
   key: SigningKey;
   fetch?: BrokerFetch;
   now?: () => number;
-}): (request: Request, server?: RequestTimeoutControl) => Promise<Response> {
-  const { config, store, key } = deps;
+  loop?: LoopControlPlane;
+  executorHub?: ExecutorHub;
+}): (request: Request, server?: GatewayServerControl) => Promise<Response> {
+  const { config, store, key, executorHub } = deps;
+  const loop = deps.loop ?? createUnconfiguredLoopControlPlane();
   const auth = createAuthenticator({
     store,
     key,
@@ -73,7 +91,12 @@ export function createGatewayHandler(deps: {
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
     ...(deps.now ? { now: deps.now } : {}),
   });
-  const mcp = createAdminMcp({ store, auth });
+  const mcp = createAdminMcp({
+    store,
+    auth,
+    ...(executorHub ? { listConnectedExecutors: () => executorHub.listConnectedExecutors() } : {}),
+    ...(deps.loop ? { listDegradedProjects: () => loop.degradedProjects() } : {}),
+  });
   const { basePath } = config;
 
   return async (request, server) => {
@@ -85,17 +108,40 @@ export function createGatewayHandler(deps: {
       if (path === "/health") {
         if (request.method !== "GET" && request.method !== "HEAD")
           return withHeaders(new Response(null, { status: 405, headers: { allow: "GET, HEAD" } }));
+        const degraded = loop.degradedProjects();
         return withHeaders(
-          new Response(JSON.stringify({ ok: true }), {
-            headers: { "content-type": "application/json", "cache-control": "no-store" },
-          }),
+          new Response(
+            JSON.stringify(
+              degraded.length > 0 ? { ok: true, degradedProjects: degraded } : { ok: true },
+            ),
+            {
+              headers: { "content-type": "application/json", "cache-control": "no-store" },
+            },
+          ),
         );
+      }
+      if (executorHub !== undefined) {
+        const upgrade = executorHub.handleUpgrade(
+          request,
+          path,
+          server?.upgrade ? (server as WebSocketUpgradeServer) : undefined,
+        );
+        if (upgrade === "upgraded") {
+          return undefined as unknown as Response;
+        }
+        if (upgrade !== null) return withHeaders(upgrade);
+      }
+      const mcpRes = await mcp.handle(request, path);
+      if (mcpRes !== null) {
+        // Re-check live executor sessions immediately after admin MCP mutations (revoke_token, set_user_status, etc.).
+        if (request.method === "POST") executorHub?.revalidate();
+        return withHeaders(mcpRes);
       }
       const res =
         (await broker.handle(request, path)) ??
         (await tokens.handle(request, path)) ??
         (await models.handle(request, path, server)) ??
-        (await mcp.handle(request, path)) ??
+        (await loop.handleRpc(request, path, auth)) ??
         notFound();
       return withHeaders(res);
     } catch {
@@ -108,5 +154,62 @@ export function createGatewayHandler(deps: {
         }),
       );
     }
+  };
+}
+
+export type GatewayApp = {
+  fetch: (request: Request, server?: GatewayServerControl) => Promise<Response>;
+  websocket: WebSocketHandler<ExecutorWsData>;
+  loop: LoopControlPlane;
+  executorHub: ExecutorHub;
+  close(): Promise<void>;
+};
+
+/** Full gateway runtime including the reverse WebSocket executor hub and embedded Loop control plane (CYC-595). */
+export async function createGatewayApp(deps: {
+  config: GatewayConfig;
+  store: GatewayStore;
+  key: SigningKey;
+  fetch?: BrokerFetch;
+  now?: () => number;
+  executorHeartbeatMs?: number;
+  loopOptions?: Omit<LoopControlPlaneOptions, "dataDir" | "sharedClient">;
+}): Promise<GatewayApp> {
+  const auth = createAuthenticator({
+    store: deps.store,
+    key: deps.key,
+    baseUrl: deps.config.baseUrl,
+    ...(deps.now ? { now: deps.now } : {}),
+  });
+  const executorHub = createExecutorHub({
+    store: deps.store,
+    auth,
+    ...(deps.now ? { now: deps.now } : {}),
+    ...(deps.executorHeartbeatMs !== undefined ? { heartbeatMs: deps.executorHeartbeatMs } : {}),
+  });
+  const loop = await createLoopControlPlane({
+    dataDir: deps.config.dataDir,
+    sharedClient: executorHub.sharedClient,
+    ...(deps.loopOptions ?? {}),
+  });
+  const handler = createGatewayHandler({
+    config: deps.config,
+    store: deps.store,
+    key: deps.key,
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+    ...(deps.now ? { now: deps.now } : {}),
+    loop,
+    executorHub,
+  });
+  return {
+    fetch: handler,
+    websocket: executorHub.websocket,
+    loop,
+    executorHub,
+    async close() {
+      loop.stop();
+      await executorHub.close();
+      await loop.close();
+    },
   };
 }

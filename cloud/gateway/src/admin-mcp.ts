@@ -1,6 +1,8 @@
 import { z } from "zod";
 import type { Authenticator } from "./auth.ts";
+import { sha256Hex } from "./oidc-broker.ts";
 import type { GatewayStore, GatewayTokenRecord, GuardError } from "./store/types.ts";
+import { EXECUTOR_TOKEN_SCOPE, generateGatewayToken } from "./tokens.ts";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
@@ -76,6 +78,16 @@ const TOOLS = {
       limit: z.number().int().min(1).max(200).optional(),
     }),
   ),
+  mint_executor_token: defineTool(
+    "mint_executor_token",
+    "Mint a privileged loop:executor gateway token for an executor daemon. Replaces any existing active token of the calling admin with the same label.",
+    z.object({ label: z.string().trim().min(1).max(100) }),
+  ),
+  list_executors: defineTool(
+    "list_executors",
+    "List loop:executor tokens with owner eligibility and connection status (metadata only, never plaintext or hash). Optional: includeRevoked (default false).",
+    z.object({ includeRevoked: z.boolean().optional() }),
+  ),
 } as const;
 
 type ToolName = keyof typeof TOOLS;
@@ -100,7 +112,16 @@ export type AdminMcp = {
   handle(request: Request, path: string): Promise<Response | null>;
 };
 
-export function createAdminMcp(deps: { store: GatewayStore; auth: Authenticator }): AdminMcp {
+export function createAdminMcp(deps: {
+  store: GatewayStore;
+  auth: Authenticator;
+  listConnectedExecutors?: () => readonly {
+    tokenId: number;
+    connectedAt: string;
+    queued?: boolean;
+  }[];
+  listDegradedProjects?: () => readonly { projectKey: string; reason: string; at: string }[];
+}): AdminMcp {
   const { store, auth } = deps;
 
   type Outcome = { result: unknown; isError?: boolean };
@@ -223,6 +244,70 @@ export function createAdminMcp(deps: { store: GatewayStore; auth: Authenticator 
         };
         return { result: { logs: store.listAuditLogs({ ...a, limit: a.limit ?? 50 }) } };
       }
+      case "mint_executor_token": {
+        const a = TOOLS.mint_executor_token.schema.parse(args) as { label: string };
+        const token = generateGatewayToken();
+        const { token: record, revokedCount } = store.mintGatewayTokenReplacingLabel({
+          userId: actor,
+          label: a.label,
+          tokenHash: sha256Hex(token),
+          scopes: [EXECUTOR_TOKEN_SCOPE],
+        });
+        store.addAuditLog({
+          actorUserId: actor,
+          action: "token.executor_minted",
+          targetType: "gateway_token",
+          targetId: String(record.id),
+          meta: { label: record.label, scopes: record.scopes, replaced: revokedCount },
+        });
+        return {
+          result: {
+            id: record.id,
+            label: record.label,
+            token,
+            scopes: record.scopes,
+            createdAt: record.createdAt,
+            replaced: revokedCount,
+          },
+        };
+      }
+      case "list_executors": {
+        const a = TOOLS.list_executors.schema.parse(args) as { includeRevoked?: boolean };
+        const liveByTokenId = new Map(
+          (deps.listConnectedExecutors?.() ?? []).map((entry) => [entry.tokenId, entry]),
+        );
+        const owners = new Map<string, ReturnType<GatewayStore["getUserById"]>>();
+        const ownerOf = (userId: string) => {
+          if (!owners.has(userId)) owners.set(userId, store.getUserById(userId));
+          return owners.get(userId) ?? null;
+        };
+        const executors = store
+          .listGatewayTokens({ includeRevoked: a.includeRevoked ?? false })
+          .filter((t) => t.scopes.includes(EXECUTOR_TOKEN_SCOPE))
+          .map((t) => {
+            const owner = ownerOf(t.userId);
+            const live = liveByTokenId.get(t.id);
+            return {
+              ...tokenMeta(t),
+              ownerEmail: owner?.email ?? null,
+              ownerRole: owner?.role ?? null,
+              ownerStatus: owner?.status ?? null,
+              eligible:
+                t.revokedAt === null && owner?.status === "active" && owner?.role === "admin",
+              connected: live !== undefined,
+              ...(live ? { connectedAt: live.connectedAt } : {}),
+              ...(live?.queued ? { queued: true } : {}),
+            };
+          });
+        return {
+          result: {
+            executors,
+            ...(deps.listDegradedProjects !== undefined
+              ? { degradedProjects: deps.listDegradedProjects() }
+              : {}),
+          },
+        };
+      }
     }
   };
 
@@ -257,13 +342,16 @@ export function createAdminMcp(deps: { store: GatewayStore; auth: Authenticator 
       if (path !== "/mcp") return null;
       if (request.method !== "POST")
         return new Response(null, { status: 405, headers: { allow: "POST", ...noStore } });
-      const ctx = auth.authenticate(request);
-      if (!ctx)
+      const attempt = auth.authenticateDetailed(request);
+      if (!attempt.ok) {
+        if (attempt.reason === "forbidden_scope") return json(403, { error: "forbidden" });
         return json(
           401,
           { error: "unauthorized" },
           { "www-authenticate": 'Bearer realm="cycle-gateway"' },
         );
+      }
+      const { ctx } = attempt;
       if (ctx.user.role !== "admin") return json(403, { error: "forbidden" });
 
       let raw: unknown;

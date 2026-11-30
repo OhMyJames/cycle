@@ -5,12 +5,17 @@
   "type": "module",
   "description": "Cycle cloud control-plane gateway (CYC-578): OIDC broker in front of Authentik, user system, per-environment gateway tokens and the admin MCP.",
   "dependencies": {
+    "@agentclientprotocol/sdk": "catalog:",
+    "@cycle/client": "workspace:*",
+    "@cycle/loop": "workspace:*",
+    "@cycle/protocol": "workspace:*",
     "zod": "catalog:"
   },
   "scripts": {
     "start": "bun src/main.ts"
   },
   "devDependencies": {
+    "@cycle/daemon": "workspace:*",
     "@cycle/oidc": "workspace:*"
   }
 }

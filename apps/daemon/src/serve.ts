@@ -6,6 +6,7 @@ import { captureConfigMtime } from "./agent-setup.ts";
 import { builtinPlugins, sessionPlugins } from "./builtin-plugins.ts";
 import { type Config, ConfigSchema, loadConfig, type Paths, secureConfigFile } from "./config.ts";
 import { Daemon, defaultTerminals } from "./daemon.ts";
+import { ExecutorClient } from "./executor-client.ts";
 import { agentsFor, HARNESSES } from "./harnesses.ts";
 import { errorText, type FileLogger, fileLogger } from "./logger.ts";
 import { RELEASE_KEYS, verifySignature } from "./release-keys.ts";
@@ -112,6 +113,7 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
   // next daemon.
   let refusing = false;
   let server: Awaited<ReturnType<typeof listenUnix>>;
+  let executorClient: ExecutorClient | undefined;
   // Written the moment the socket is bound, by the daemon that bound it and no other: one that loses a start to another
   // never touches it. `cycle stop` gives it a moment (main.ts).
   const pidFile = join(paths.dataDir, "daemon.pid");
@@ -157,6 +159,15 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
     throw error;
   }
   log.info("listening", { socket: paths.socket });
+  if (config.executor !== undefined) {
+    executorClient = new ExecutorClient({
+      daemon,
+      dataDir: paths.dataDir,
+      config: config.executor,
+      log,
+    });
+    executorClient.start();
+  }
   let closing: Promise<void> | undefined;
   // One stop, whoever asks for it (a signal, the idle exit): a second caller waits for the first.
   const close = (beforeRelease?: () => Promise<void>): Promise<void> => {
@@ -172,6 +183,7 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
       });
       // Everything is written while the socket is still held, so no second daemon can start on this data directory
       // (a client reconnecting through `cycle proxy`) until this one has finished with it.
+      await executorClient?.close();
       await daemon.close();
       // A switch of version is made here: whatever starts a daemon on this socket meanwhile waits, and then runs the new.
       if (beforeRelease !== undefined)
@@ -244,7 +256,10 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
       check: checkFolder(executable),
       idle: () => daemon.quietForUpdate(QUIET_MS),
       drained: () => daemon.drainedForUpdate(),
-      setDraining: (draining) => daemon.setDraining(draining),
+      setDraining: (draining) => {
+        daemon.setDraining(draining);
+        executorClient?.setDraining(draining);
+      },
       forced: () => daemon.noteForcedStop(),
       changed: () => daemon.announceUpdate(),
       drainAfterMs: minutes(config.update.drainAfterMinutes),

@@ -1,7 +1,9 @@
 import { chmod, lstat } from "node:fs/promises";
 import { join } from "node:path";
+import { GatewayBaseUrlSchema, GatewayTokenSchema } from "@cycle/protocol";
 import { z } from "zod";
 import { defaultDataDir } from "./data-dir.ts";
+import { isSafeRepoSlug } from "./executor-repos.ts";
 import { PROXY_ENV_NAMES } from "./system-proxy.ts";
 
 /** What an agent process sees of the daemon's environment by default: where to find things, the locale, the proxy. */
@@ -138,8 +140,30 @@ export const ConfigSchema = z.object({
       files: z.number().int().min(0).max(20).default(3),
     })
     .default({ level: "info", maxBytes: 1_000_000, files: 3 }),
+  /**
+   * Optional outbound cloud Loop executor connection (docs/protocol.md §20, CYC-595).
+   * Connects to `<gatewayUrl>/loop/executor` using a privileged `loop:executor` token and serves only `ExecutorFacing`.
+   */
+  executor: z
+    .object({
+      /** Gateway base URL (`https:` or loopback `http:`), without query, fragment, or trailing slash. */
+      gatewayUrl: GatewayBaseUrlSchema,
+      /** Inline `cyc_gw_` executor token. Prefer `tokenFile` so secrets stay out of `config.json`. */
+      token: GatewayTokenSchema.optional(),
+      /** Path to a `0600` file holding the executor token (default `<dataDir>/executor.token`). */
+      tokenFile: z.string().startsWith("/").optional(),
+      /** Optional mapping from `<owner>/<repo>` slug to a local git repository root. */
+      repos: z.record(z.string(), z.string().startsWith("/")).optional(),
+    })
+    .refine(
+      (cfg) =>
+        cfg.repos === undefined || Object.keys(cfg.repos).every((slug) => isSafeRepoSlug(slug)),
+      "executor.repos keys must be safe <owner>/<repo> slugs",
+    )
+    .optional(),
 });
 export type Config = z.infer<typeof ConfigSchema>;
+export type ExecutorConfig = NonNullable<Config["executor"]>;
 
 export type Paths = {
   dataDir: string;

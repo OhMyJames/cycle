@@ -262,6 +262,23 @@ export const MIGRATIONS: readonly string[] = [
     signal_at TEXT NOT NULL,
     PRIMARY KEY (run_key, ref, node_id)
   )`,
+  // CYC-595: single-DB multi-project isolation columns and composite indexes.
+  `ALTER TABLE runs ADD COLUMN project_key TEXT NOT NULL DEFAULT ''`,
+  `CREATE INDEX runs_project_phase ON runs (project_key, phase)`,
+  `ALTER TABLE events ADD COLUMN project_key TEXT NOT NULL DEFAULT ''`,
+  `CREATE INDEX events_project_id ON events (project_key, id)`,
+  `ALTER TABLE intents ADD COLUMN project_key TEXT NOT NULL DEFAULT ''`,
+  `CREATE INDEX intents_project_status ON intents (project_key, status, id)`,
+  `ALTER TABLE notices ADD COLUMN project_key TEXT NOT NULL DEFAULT ''`,
+  `CREATE INDEX notices_project_id ON notices (project_key, id)`,
+  `ALTER TABLE actions ADD COLUMN project_key TEXT NOT NULL DEFAULT ''`,
+  `CREATE INDEX actions_project_id ON actions (project_key, id)`,
+  `ALTER TABLE heartbeats ADD COLUMN project_key TEXT NOT NULL DEFAULT ''`,
+  `CREATE INDEX heartbeats_project ON heartbeats (project_key, run_key)`,
+  `ALTER TABLE plans ADD COLUMN project_key TEXT NOT NULL DEFAULT ''`,
+  `CREATE INDEX plans_project ON plans (project_key, id)`,
+  `ALTER TABLE plan_memory ADD COLUMN project_key TEXT NOT NULL DEFAULT ''`,
+  `CREATE INDEX plan_memory_project ON plan_memory (project_key, key)`,
 ];
 
 /** The statements a migration may be made of. */

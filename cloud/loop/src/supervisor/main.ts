@@ -2,11 +2,13 @@
 // Writes `<dataDir>/loop-supervisor.pid`, keeps Work loop (`cli.ts`) alive, checks heartbeats every 60s, cancels an
 // overdue run once via `loop/run/cancel`, and escalates on a second overdue detection.
 
+import type { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { LOOP_RUN_CANCEL } from "@cycle/protocol/loop";
 import { loadConfigFiles } from "../config-file.ts";
+import { openDb } from "../db/db.ts";
 import { importLegacyState, needsImport } from "../db/import.ts";
 import { SqliteStore } from "../db/store.ts";
 import { resolveConcurrency } from "../lease-config.ts";
@@ -30,7 +32,22 @@ const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`)
 
 const files = await loadConfigFiles(configPath);
 const projects: { projectKey: string; store: SqliteStore }[] = [];
+let sharedDb: Database | undefined;
 for (const file of files) {
+  if (file.stateDir === undefined) {
+    sharedDb ??= openDb(dataDir);
+    projects.push({
+      projectKey: file.projectKey,
+      store: SqliteStore.forProject(
+        sharedDb,
+        dataDir,
+        file.projectKey,
+        () => new Date(),
+        resolveConcurrency(file.concurrency, file.projectKey),
+      ),
+    });
+    continue;
+  }
   if (needsImport(file.stateDir)) {
     const release = await acquireLock(file.stateDir);
     try {

@@ -27,9 +27,12 @@ export class Clients {
     this.#conns.delete(conn);
   }
 
-  /** Tells every connected client. */
+  /** Tells every connected desktop/full client (never leaks private broadcasts to outbound executor channels). */
   broadcast(method: string, params: unknown): void {
-    for (const conn of this.#conns) this.tell(conn, method, params);
+    for (const conn of this.#conns) {
+      if (conn.executor === true) continue;
+      this.tell(conn, method, params);
+    }
   }
 
   /** Tells every connected client that asked for it (`ClientConn.updateNotify`). */

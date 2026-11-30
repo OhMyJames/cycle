@@ -96,6 +96,27 @@ describe("access control", () => {
     expect((await rpc("x", {}, "GET")).status).toBe(405);
     expect(await mcp.handle(new Request(`${BASE}/x`), "/x")).toBeNull();
   });
+
+  test("403 when an admin's loop:executor token is used on /mcp", async () => {
+    const admin = mk("a", ["a@x.io"]);
+    const execToken = "cyc_gw_admin_exec_for_mcp";
+    store.mintGatewayTokenReplacingLabel({
+      userId: admin.id,
+      label: "mac-mini",
+      tokenHash: sha256Hex(execToken),
+      scopes: ["loop:executor"],
+    });
+    const listRes = await rpc(execToken, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(listRes.status).toBe(403);
+    expect(await listRes.text()).not.toContain("list_users");
+    const callRes = await rpc(execToken, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "mint_executor_token", arguments: { label: "escalated" } },
+    });
+    expect(callRes.status).toBe(403);
+  });
 });
 
 describe("protocol", () => {
@@ -123,8 +144,10 @@ describe("protocol", () => {
     expect(list.result.tools.map((t: { name: string }) => t.name).sort()).toEqual(
       [
         "list_audit_logs",
+        "list_executors",
         "list_tokens",
         "list_users",
+        "mint_executor_token",
         "revoke_token",
         "revoke_user_tokens",
         "set_user_role",
@@ -253,5 +276,178 @@ describe("tools", () => {
       })
     ).json()) as RpcBody;
     expect(unknown.error.code).toBe(-32602);
+  });
+
+  test("mint_executor_token mints, replaces by label, audits without leaking secrets, and rejects non-admins", async () => {
+    const admin = mk("a", ["a@x.io"]);
+    const member = mk("m");
+    const adminTok = gwToken(admin.id, "adm");
+    const memberTok = gwToken(member.id, "mem");
+
+    // Non-admin is refused with 403 for both tools.
+    expect(
+      (
+        await rpc(memberTok.token, {
+          jsonrpc: "2.0",
+          id: 100,
+          method: "tools/call",
+          params: { name: "mint_executor_token", arguments: { label: "mac-mini" } },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await rpc(memberTok.token, {
+          jsonrpc: "2.0",
+          id: 101,
+          method: "tools/call",
+          params: { name: "list_executors", arguments: {} },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Invalid labels fail validation.
+    expect((await call(adminTok.token, "mint_executor_token", { label: "   " })).isError).toBe(
+      true,
+    );
+    expect(
+      (await call(adminTok.token, "mint_executor_token", { label: "x".repeat(101) })).isError,
+    ).toBe(true);
+
+    // Mint first executor token.
+    const first = await call(adminTok.token, "mint_executor_token", { label: "mac-mini" });
+    expect(first.isError).toBe(false);
+    const firstToken = first.data.token as string;
+    const firstId = first.data.id as number;
+    expect(firstToken).toMatch(/^cyc_gw_[A-Za-z0-9_-]{43}$/);
+    expect(first.data.label).toBe("mac-mini");
+    expect(first.data.scopes).toEqual(["loop:executor"]);
+    expect(first.data.replaced).toBe(0);
+    const storedFirst = store.getGatewayToken(firstId);
+    expect(storedFirst?.tokenHash).toBe(sha256Hex(firstToken));
+    expect(storedFirst?.scopes).toEqual(["loop:executor"]);
+    expect(storedFirst?.userId).toBe(admin.id);
+
+    // Minting again with the same label replaces the previous executor token.
+    const second = await call(adminTok.token, "mint_executor_token", { label: "mac-mini" });
+    expect(second.isError).toBe(false);
+    const secondToken = second.data.token as string;
+    const secondId = second.data.id as number;
+    expect(secondId).not.toBe(firstId);
+    expect(secondToken).not.toBe(firstToken);
+    expect(second.data.replaced).toBe(1);
+    expect(store.getGatewayToken(firstId)?.revokedAt).not.toBeNull();
+    expect(store.getGatewayToken(secondId)?.revokedAt).toBeNull();
+
+    // Audit logs record both mints without leaking plaintext tokens.
+    const logs = store.listAuditLogs({ action: "token.executor_minted" });
+    expect(logs).toHaveLength(2);
+    expect(logs.every((l) => l.actorUserId === admin.id)).toBe(true);
+    expect(JSON.stringify(logs)).not.toContain(firstToken);
+    expect(JSON.stringify(logs)).not.toContain(secondToken);
+  });
+
+  test("list_executors filters to loop:executor tokens, tracks eligibility and connection status, and never leaks secrets", async () => {
+    const admin1 = mk("a1", ["a1@x.io"]);
+    const admin2 = mk("a2", ["a2@x.io"]);
+    const a1Tok = gwToken(admin1.id, "adm1");
+    const a2Tok = gwToken(admin2.id, "adm2");
+
+    const connected: { tokenId: number; connectedAt: string }[] = [];
+    const wiredMcp = createAdminMcp({
+      store,
+      auth: createAuthenticator({ store, key: generateSigningKey(), baseUrl: BASE }),
+      listConnectedExecutors: () => connected,
+    });
+    const callWired = async (bearer: string, name: string, args: unknown = {}) => {
+      const res = (await wiredMcp.handle(
+        new Request(`${BASE}/mcp`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${bearer}` },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: ++id,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        }),
+        "/mcp",
+      )) as Response;
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        result: { content: { text: string }[]; isError?: boolean };
+      };
+      return {
+        isError: body.result.isError === true,
+        data: JSON.parse(body.result.content[0]?.text ?? "null") as {
+          executors: {
+            id: number;
+            userId: string;
+            ownerEmail: string | null;
+            ownerRole: string | null;
+            ownerStatus: string | null;
+            eligible: boolean;
+            label: string;
+            scopes: string[];
+            revokedAt: string | null;
+            connected: boolean;
+            connectedAt?: string;
+          }[];
+          id?: number;
+          token?: string;
+        },
+      };
+    };
+
+    const minted1 = await callWired(a1Tok.token, "mint_executor_token", { label: "mac-mini" });
+    const minted2 = await callWired(a2Tok.token, "mint_executor_token", { label: "linux-box" });
+    const id1 = minted1.data.id as number;
+    const id2 = minted2.data.id as number;
+    connected.push({ tokenId: id1, connectedAt: "2026-11-30T00:00:00.000Z" });
+
+    // Only executor tokens appear (adm1 & adm2 normal tokens are excluded).
+    const active = await callWired(a1Tok.token, "list_executors", {});
+    expect(active.isError).toBe(false);
+    expect(active.data.executors).toHaveLength(2);
+    expect(JSON.stringify(active.data)).not.toContain("tokenHash");
+    expect(JSON.stringify(active.data)).not.toContain("cyc_gw_");
+
+    const e1 = active.data.executors.find((e) => e.id === id1);
+    const e2 = active.data.executors.find((e) => e.id === id2);
+    expect(e1).toMatchObject({
+      id: id1,
+      userId: admin1.id,
+      ownerEmail: "a1@x.io",
+      ownerRole: "admin",
+      ownerStatus: "active",
+      eligible: true,
+      label: "mac-mini",
+      scopes: ["loop:executor"],
+      connected: true,
+      connectedAt: "2026-11-30T00:00:00.000Z",
+    });
+    expect(e2).toMatchObject({
+      id: id2,
+      userId: admin2.id,
+      ownerEmail: "a2@x.io",
+      ownerRole: "admin",
+      ownerStatus: "active",
+      eligible: true,
+      label: "linux-box",
+      scopes: ["loop:executor"],
+      connected: false,
+    });
+
+    // Demoting admin2 marks their executor token as not eligible.
+    store.setUserRole(admin2.id, "member");
+    const afterDemote = await callWired(a1Tok.token, "list_executors", {});
+    expect(afterDemote.data.executors.find((e) => e.id === id2)?.eligible).toBe(false);
+
+    // Revoking id2 hides it by default, shows it with includeRevoked: true.
+    store.revokeGatewayToken(id2);
+    expect((await callWired(a1Tok.token, "list_executors", {})).data.executors).toHaveLength(1);
+    const withRevoked = await callWired(a1Tok.token, "list_executors", { includeRevoked: true });
+    expect(withRevoked.data.executors).toHaveLength(2);
+    expect(withRevoked.data.executors.find((e) => e.id === id2)?.revokedAt).not.toBeNull();
   });
 });

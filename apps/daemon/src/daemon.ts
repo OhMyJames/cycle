@@ -98,7 +98,9 @@ import {
   RpcError,
   sessionNotFound,
 } from "./errors.ts";
+import { ExecutorRepoResolver } from "./executor-repos.ts";
 import type { Core } from "./facing/core.ts";
+import { executorFacing } from "./facing/executor.ts";
 import { facing } from "./facing/index.ts";
 import { GatewayCredentialStore } from "./gateway.ts";
 import { type SessionEntry, SessionIndex } from "./index-file.ts";
@@ -446,11 +448,39 @@ export class Daemon {
     return this.#register(holder, facing(this.#core, holder).connect(clientApp));
   }
 
+  /** Serves an outbound cloud Loop executor connection over the narrow `ExecutorFacing` gate (docs/protocol.md §20). */
+  acceptExecutor(
+    stream: Stream,
+    repos?: Readonly<Record<string, string>>,
+    options?: { onInitialized?: () => void },
+  ): { closed: Promise<void>; close: () => void } {
+    const holder: { value?: ClientConn } = {};
+    const resolver = new ExecutorRepoResolver({ dataDir: this.#dataDir, repos });
+    return this.#register(
+      holder,
+      executorFacing(this.#core, holder, resolver, options).connect(stream),
+      { executor: true },
+    );
+  }
+
+  /** Serves an in-process executor client app over `ExecutorFacing`. For tests. */
+  acceptExecutorApp(
+    clientApp: ClientApp,
+    repos?: Readonly<Record<string, string>>,
+  ): { closed: Promise<void>; close: () => void } {
+    const holder: { value?: ClientConn } = {};
+    const resolver = new ExecutorRepoResolver({ dataDir: this.#dataDir, repos });
+    return this.#register(holder, executorFacing(this.#core, holder, resolver).connect(clientApp), {
+      executor: true,
+    });
+  }
+
   #register(
     holder: { value?: ClientConn },
     connection: { client: AgentContext; closed: Promise<void>; close: () => void },
+    options: { executor?: boolean } = {},
   ): { closed: Promise<void>; close: () => void } {
-    const conn = clientConn(`c${++this.#counter}`, connection.client);
+    const conn = clientConn(`c${++this.#counter}`, connection.client, options);
     holder.value = conn;
     this.#clients.add(conn);
     this.#lastClientAt = this.#now();

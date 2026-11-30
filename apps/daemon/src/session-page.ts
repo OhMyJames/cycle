@@ -28,12 +28,16 @@ const decode = (cursor: string): SessionPosition => {
 export const sessionPage = (
   index: SessionIndex,
   params: { cwd?: string | null; cursor?: string | null; _meta?: Record<string, unknown> | null },
+  allow?: (entry: SessionEntry) => boolean,
 ): { entries: Entry[]; nextCursor?: string } => {
   const raw = params._meta?.[META.page];
   if (raw === undefined && params.cursor == null) {
     const entries = index.list();
     return {
-      entries: params.cwd == null ? entries : entries.filter(([, e]) => e.cwd === params.cwd),
+      entries: entries.filter(
+        ([, e]) =>
+          (params.cwd == null || e.cwd === params.cwd) && (allow === undefined || allow(e)),
+      ),
     };
   }
   const options = SessionPageSchema.safeParse(raw);
@@ -64,6 +68,7 @@ export const sessionPage = (
     const e = index.get(id);
     if (
       !e ||
+      (allow !== undefined && !allow(e)) ||
       (agent !== undefined && e.agent !== agent) ||
       (params.cwd != null && e.cwd !== params.cwd)
     )

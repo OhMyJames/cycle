@@ -397,11 +397,22 @@ export class SqliteGatewayStore implements GatewayStore {
   }) {
     return this.#tx(() => {
       const now = this.#ts();
-      const revokedCount = this.#db
+      const isExecutorScoped = (scopes: readonly string[]): boolean =>
+        scopes.some((s) => s.trim().toLowerCase().startsWith("loop:"));
+      const targetIsExecutor = isExecutorScoped(input.scopes);
+      const existing = this.#db
         .query(
-          "UPDATE gateway_tokens SET revoked_at = ? WHERE user_id = ? AND label = ? AND revoked_at IS NULL",
+          "SELECT id, scopes_json FROM gateway_tokens WHERE user_id = ? AND label = ? AND revoked_at IS NULL",
         )
-        .run(now, input.userId, input.label).changes;
+        .all(input.userId, input.label) as { id: number; scopes_json: string }[];
+      let revokedCount = 0;
+      for (const row of existing) {
+        const rowScopes = JSON.parse(row.scopes_json) as string[];
+        if (isExecutorScoped(rowScopes) !== targetIsExecutor) continue;
+        revokedCount += this.#db
+          .query("UPDATE gateway_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+          .run(now, row.id).changes;
+      }
       const res = this.#db
         .query(
           "INSERT INTO gateway_tokens (user_id, label, token_hash, scopes_json, created_at) VALUES (?, ?, ?, ?, ?)",
