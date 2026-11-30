@@ -42,9 +42,14 @@ import {
   connectorsUpdate,
   type DaemonUpdateState,
   DaemonUpdateStateSchema,
+  DOC_CHANGED,
+  type DocChanged,
+  DocChangedSchema,
   daemonUpdateRead,
   diffFile,
   diffStatus,
+  docComment,
+  docRead,
   type FolderList,
   type FsReadScope,
   filesSearch,
@@ -247,6 +252,8 @@ export type ClientEvents = {
   agentAuthCompleted?: (completed: AgentAuthCompleted) => void;
   /** An agent told how much of its account's plan limits is used (docs/protocol.md §8 "套餐用量"). */
   planUsage?: (agent: string, usage: PlanUsage) => void;
+  /** A document's comments changed because an agent's turn on one ended (docs/protocol.md §8 "文档批注"). */
+  docChanged?: (changed: DocChanged) => void;
   /**
    * Output of a terminal this client is attached to (docs/protocol.md §8 "终端"). Not ordered against the answer of an
    * `attach` or `create`: whoever shows it drops a piece whose `seq` the answer's screen already holds.
@@ -609,6 +616,24 @@ export class CycleClient {
   async listFiles(sessionId: string, path: string): Promise<ResultOf<typeof fsList>> {
     this.#canShowFiles();
     return this.#call(fsList, { sessionId, path });
+  }
+
+  /** Only a daemon that says it takes comments on documents is asked to: an older one is not. */
+  #canComment(): void {
+    if (this.#capabilities.docs !== true)
+      throw new Error("This daemon is too old to comment on documents");
+  }
+
+  /** A Markdown document of the session's folder with the threads of comments on it (docs/protocol.md §8 "文档批注"). */
+  async docRead(sessionId: string, path: string): Promise<ResultOf<typeof docRead>> {
+    this.#canComment();
+    return this.#call(docRead, { sessionId, path });
+  }
+
+  /** A comment on a stretch of a document, given to the session's agent; the answer comes as `docChanged`. */
+  async docComment(params: ParamsOf<typeof docComment>): Promise<ResultOf<typeof docComment>> {
+    this.#canComment();
+    return this.#call(docComment, params);
   }
 
   /** A file of the session's folder or read-only artifact directory: text a piece at a time from `offset`, an image whole, anything else by its size. */
@@ -1216,6 +1241,14 @@ export class CycleClient {
           if (told.success) {
             this.#events.agentAuthCompleted?.(told.data);
           }
+        },
+      )
+      .onNotification(
+        DOC_CHANGED,
+        (p: unknown) => p,
+        ({ params }) => {
+          const told = DocChangedSchema.safeParse(params);
+          if (told.success) this.#events.docChanged?.(told.data);
         },
       )
       .onNotification(

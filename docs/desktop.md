@@ -436,6 +436,19 @@ SDK 的几个坑(beta.6,写在这里免得再踩):
 - 两个菜单先后打开时,`finalFocus="trigger"` 可能把焦点还给前一个菜单的触发器;要还给自己的触发器,传一个返回它的函数(`setting-chips.tsx`)。
 - 鼠标打开的菜单,焦点在菜单本身、没有高亮项,第一下方向键落在首项;键盘打开的直接落在首项。程序化 `focus()` 改不了它的高亮,所以选择器不再"打开就停在当前值"上,当前值用对勾标出。
 
+## 文档批注(CYC-604)
+
+在会话右侧面板的 Files 里预览一份 `.md`,栏里有"批注这份文档"(需要 daemon 声明 `docs` 能力,agy 的产物目录里的文件没有)。点了进入主区的批注页:`Place` 的 `doc`,盖在会话上,会话原样留在下面(滚动、草稿都在);`Esc` 或"返回会话"回去,焦点回到打开它的按钮。协议和 daemon 一侧见 [daemon.md](daemon.md) 的同名一节。
+
+- **画**:`doc-markdown.tsx` 的 `DocMarkdown`,和会话里的回复同一套样式和安全规则(`markdown.tsx` 的 `markdownProps`:不放原始 HTML、只放行部分链接、不加载图片),区别是整篇用 `mode="static"` 画(流式模式把文档切块,每块的位置从自己的开头数),并在清洗之后加一步 `docPositions`,给每个元素写 `data-sp`(源文字的偏移)。链接的组件会丢这个属性,所以外面包一层带 `data-sp` 的 `span`。
+- **对齐**:`src/doc/` 里的纯函数。`align.ts` 把每个能选中的字符对到源文字里的位置(按带位置的子元素分段,段里按顺序逐字匹配;硬换行后的换行没有源字符,跳过);`selection.ts` 的 `anchorOf` 把选区变成行列和选中的文字(只在同一段内,跨段、代码块里给原因,不出"问/改"),`rangeOf` 反过来,从批注的位置找回文档里的那段文字。20 个对齐用例在 `test/browser/doc-align.browser.tsx`。选中的文字不再有的批注保留,标"文字已不在文档里"。
+- **选中和输入**:选区停 250 ms 才出"问"和"改"(拖选过程中不出);选中的文字用 CSS Custom Highlight API 一直标着,直到发送或取消;点"问"或"改"在选区下面出现输入框,Enter 发送,Shift+Enter 换行,Esc 关输入框(不退出页面),输入法组字中的 Enter 不发送。有批注的文字画虚线下划线(待处理用强调色,已解决更淡),点它批注栏滚到那条。
+- **批注栏**:按文档里的位置排序,文字找不到的排在最后;页面窄于 62rem 时落到纸张下面。每条显示作者、"问"或"改"的标记、相对时间,正文用 `Markdown` 画。agent 在处理时显示它真在做的事(读、改文档、回复,来自会话里工具调用的种类;拿不到就只写"正在处理"),不做定时播放的假进度。
+- **更新**:daemon 一个批注回合结束发 `_cycle/doc/changed`,store 记在 `docChanges`,页面据此重读文档。
+- **埋点**:`doc_opened`、`doc_comment_sent`、`doc_comment_done`,只报"问"或"改"和结果,不报路径、标题和批注的文字。
+- **和 Intent 的差别**:Intent 写了"回答逐词流出、等待时有流光和旋转",DESIGN.md 明确不做打字机效果、逐字动画和闪光,以设计系统为准:回答整段出现,等待用"Working"同款的脉动状态点。新发的批注也在右侧栏里出现,没有做成"在那段文字旁原地变成卡片"。
+- **测试**:`test/browser/doc-view.browser.tsx`(从 Files 进入、选中到发送、输入法、Esc、跨段提示、冲突和重试、回合结束重读和计数)、`doc-markdown.browser.tsx`、`doc-align.browser.tsx`,`test/doc-sort.test.ts`、`test/doc-stage.test.ts`,`apps/desktop/test/manager.test.ts` 里一条经整个桌面端管理器的。
+
 ## 还没做
 
 - **plugin**(CYCL-57 之后):项目级范围(现在只装和启停用户级);运行中的会话即时生效(现在是下次启动 agent 时);来源要先运行自己命令的 plugin;plugin 自己的选项(Claude 的 `plugin configure`);工作位置的 Cycle 不支持 plugin 时页面仍默认打开 Plugins 分区(就地说明太旧)。真实登录只用 Linear 走通过(2026-11-23,经 daemon 和网关,不是在安装版窗口里点的),其他服务器没试。

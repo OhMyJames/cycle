@@ -23,7 +23,9 @@ export type Place =
   | { id: "sessions" }
   | { id: "loop"; view: LoopView }
   | { id: "settings"; section: SettingsSection; harness: HarnessTarget; base: Base }
-  | { id: "connectors"; section: ConnectorsSection; base: Base };
+  | { id: "connectors"; section: ConnectorsSection; base: Base }
+  /** A Markdown document of a session's folder, to comment on (docs/protocol.md §8 "文档批注"): over the sessions. */
+  | { id: "doc"; locationId: string; sessionId: string; path: string };
 
 export type PlaceId = Place["id"];
 export type PageId = "settings" | "connectors";
@@ -125,6 +127,14 @@ export function usePlaces(appRef: RefObject<HTMLElement | null>) {
     store.track("connectors_section_shown", { section });
   };
 
+  const openDoc = (locationId: string, sessionId: string, path: string) =>
+    go({ id: "doc", locationId, sessionId, path });
+  /** Left by the person (Escape, Back): the sessions, and the keyboard to the button that opened it. */
+  const leaveDoc = () => {
+    returnFocus.current = '[data-opens="doc"]';
+    go({ id: "sessions" });
+  };
+
   const openLoop = () => {
     const now = placeRef.current;
     if (now.id === "loop" && now.view.at === "overview") return;
@@ -196,7 +206,14 @@ export function usePlaces(appRef: RefObject<HTMLElement | null>) {
     trackedLoopRequest.current = loopRequest.n;
     store.track("loop_project_view_opened", { view: "console", from: "notification" });
   }, [loopRequest, store]);
-  const pageOpen = isPage(place);
+  const docRequest = useAppState((s) => s.docRequest);
+  const [shownDoc, setShownDoc] = useState(docRequest?.n);
+  if (shownDoc !== docRequest?.n) {
+    setShownDoc(docRequest?.n);
+    if (docRequest !== undefined)
+      openDoc(docRequest.locationId, docRequest.sessionId, docRequest.path);
+  }
+  const pageOpen = isPage(place) || place.id === "doc";
   useEffect(() => {
     const opener = returnFocus.current;
     if (pageOpen || opener === undefined) return;
@@ -232,6 +249,8 @@ export function usePlaces(appRef: RefObject<HTMLElement | null>) {
     showHarnessAgent,
     openConnectors,
     showConnectorsSection,
+    openDoc,
+    leaveDoc,
     openLoop,
     openLoopProject,
     showLoopView,

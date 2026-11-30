@@ -156,6 +156,8 @@ test.skipIf(!ready)(
           "detachTerminal",
           "disconnect",
           "dismissBackground",
+          "docComment",
+          "docRead",
           "locations",
           "environments",
           "saveEnvironment",

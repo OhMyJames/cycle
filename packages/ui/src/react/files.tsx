@@ -29,7 +29,14 @@ import type { Translator } from "../i18n.ts";
 import { viewKey } from "../store/index.ts";
 import { WorkspaceMark } from "./diff.tsx";
 import { useI18n } from "./i18n.tsx";
-import { ChevronLeftIcon, ChevronRightIcon, FileIcon, FolderIcon, RefreshIcon } from "./icons.tsx";
+import {
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  FileIcon,
+  FolderIcon,
+  MessageIcon,
+  RefreshIcon,
+} from "./icons.tsx";
 import { Markdown } from "./markdown.tsx";
 import { PanelAction, PanelBar, PathLabel } from "./panel-parts.tsx";
 import { SearchField } from "./search-field.tsx";
@@ -680,6 +687,10 @@ function Preview({
   const [more, setMore] = useState<"idle" | "loading" | "failed">("idle");
   const [refreshed, setRefreshed] = useState(0);
   const tracked = useRef(false);
+  // A Markdown document of the session's folder can be commented on, where the daemon takes comments.
+  const canComment =
+    useAppState((s) => s.status[where.locationId]?.capabilities?.docs === true) &&
+    scope !== "artifact";
   // Read when shown, and again in each new round (Refresh, a turn that ended) over what is shown, not in its place.
   const round = refreshed + turnsEnded;
   // Which read is current: a piece asked for under an older one (before a Refresh, or after the preview went) is dropped.
@@ -795,9 +806,23 @@ function Preview({
     <>
       <PanelBar
         actions={
-          <PanelAction label={t("files.refresh")} onClick={() => setRefreshed((n) => n + 1)}>
-            <RefreshIcon />
-          </PanelAction>
+          <>
+            {canComment && content.state === "ok" && extensionOf(content.value.path) === "md" ? (
+              <PanelAction
+                label={t("docs.open")}
+                opens="doc"
+                onClick={() => {
+                  store.track("doc_opened", { from: "files" });
+                  store.requestDoc(where.locationId, where.sessionId, content.value.path);
+                }}
+              >
+                <MessageIcon />
+              </PanelAction>
+            ) : null}
+            <PanelAction label={t("files.refresh")} onClick={() => setRefreshed((n) => n + 1)}>
+              <RefreshIcon />
+            </PanelAction>
+          </>
         }
       >
         <PanelAction label={t("files.back")} onClick={() => store.filesViews.back(where.key)}>

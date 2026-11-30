@@ -46,7 +46,7 @@
 - **用量**:`usage_update` 写进索引的 `usage`,`session/list` 的 `_meta["cycle/usage"]` 给出。
 - **排队**(协议 §8,笔记 `2026-11-18-prompt-queue-in-the-daemon`):忙时发来的 prompt 在 daemon 里排队,每条有 daemon 自己的 `queueId`,队列以 `_cycle/queue_update` 快照写进日志(图片字节照样走 blob),索引的 `queued` 标志让重启后知道要回读。turn 以 `end_turn` 结束才发下一条;其他结束方式、`session/cancel`、`session/close` 把剩下的整体退回(`returned`),不自动发。没有客户端附着,或 daemon 重启过,队列留着,下一次附着时在补发和状态快照之后退回;daemon 自己关闭不算退回的理由。`_cycle/prompt/dequeue` 取回一条。测试:`test/queue.test.ts`。
 - **`_cycle/files/search`**(协议 §8,`src/files.ts`):只返回路径,只在 session 的 `cwd` 里;符号链接不跟随也不列出,不进 `.git` 和 `node_modules`,点开头的名字只给带点的查询,条目数和时间有上限(超了带 `truncated`)。测试:`test/files.test.ts`(含指向外面的链接)。
-- **`_cycle/fs/list`、`_cycle/fs/read`**(协议 §8"浏览和预览文件",`src/fs.ts`):Files 标签用，只读，路径相对 session 的 `cwd`;每次请求重新取真实路径，指向外面的链接只列不开。一次一层；文本每块 1 MiB(在字符边界切),图片有上限，二进制只给大小。被 git 忽略的条目只在仓库根目录被信任时标(`src/git.ts`:加固参数、白名单环境、`GIT_CEILING_DIRECTORIES`、5 秒超时)。测试:`test/fs.test.ts`、`test/fs-method.test.ts`。
+- **`_cycle/fs/list`、`_cycle/fs/read`**(协议 §8"浏览和预览文件",`src/fs.ts`):Files 标签用，只读，路径相对 session 的 `cwd`;每次请求重新取真实路径，指向外面的链接只列不开(`_cycle/fs/read` 缺省/`scope: "cwd"` 在已信任的 git 仓库内额外允许读同仓库 `git worktree list` 中其他 worktree 内的文件，其余仍以 `outside` 拒绝)。一次一层；文本每块 1 MiB(在字符边界切),图片有上限，二进制只给大小。被 git 忽略的条目只在仓库根目录被信任时标(`src/git.ts`:加固参数、白名单环境、`GIT_CEILING_DIRECTORIES`、5 秒超时)。测试:`test/fs.test.ts`、`test/fs-method.test.ts`。
 - **`_cycle/diff/status`、`_cycle/diff/file`**(协议 §8"工作区的改动",`src/diff.ts`):Diff 标签的工作区视图。session 的 `cwd` 之内，工作区对比 `HEAD`(没有提交时对比空树),路径相对 `cwd`,不做改名识别；只在仓库根目录被信任时运行 git(同 `src/git.ts` 的加固，加 `--no-ext-diff --no-textconv`、`GIT_LITERAL_PATHSPECS`、10 秒超时)。最多 1,000 个文件；一个补丁最多 1 MiB,超过就停下 git 并在行尾截断。未跟踪的文件经 `src/fs.ts` 同样的路径检查才读。测试:`test/diff.test.ts`、`test/diff-method.test.ts`;测试里的 git 用 `gitIn`(不读本机的配置、hooks 和身份)。
 - **`_cycle/terminal/*`**(协议 §8"终端",`src/terminals.ts`,决定笔记 `2026-11-22-terminals-in-the-daemon-over-l1`):用户在 session 旁边开的 shell。PTY 是 Bun 自带的(`Bun.spawn({ terminal })`),shell 以登录 shell 在 session 的 `cwd` 里启动，环境只取 `terminal.allowEnv`;每个终端一个 `@xterm/headless` 记屏幕，附着和追赶时给序列化的快照。输出约 16 ms 或 64 KiB 合一段；一个连接没写出的输出超过 1 MiB 就停发，全部写完后补一次 `reset`(`reset` 本身不计入这 1 MiB,屏幕再大也不会因它再落后);屏幕没解析完的超过 8 MiB,换一个空屏幕接着记(日志 `terminal_screen_restarted`),而不是跳过一段输出，那样会留下 shell 从没有过的状态。关闭时 PTY 先不关：在它打开期间这个 tty 设备不会给别的终端，所以 `ps -t` 找到的都是这个终端的进程(shell 和各个作业，作业各在自己的进程组里),逐个发 `SIGHUP`;shell 已经退出时，它留下的进程(比如 `(sleep &)`)随 shell 失去了 tty,`ps -t` 找不到，改按 shell 领的 session 找(Linux 用 `ps -s`,macOS 的 `ps` 不给 session,用 `bun:ffi` 调 `getsid`),前后各查一次 shell 的 pid 没被别的进程占用才算数，已退出的 shell 本身不再发信号;2 秒后 shell 还在就 `SIGKILL` 它的进程组，最后关 PTY。shell 退出后 PTY 也不关，直到终端被关闭，最后的输出不会丢。session 归档、删除时它的终端立刻离开列表，进程在后台结束;daemon 停止时和 session 的收尾并行;终端不计入 `activity()`。实测(2026-11-22,macOS arm64,10 个终端各输出 3000 行):daemon 每个终端约 7 MB,shell 每个 2–3 MB。测试:`test/terminals.test.ts`(环境、流量控制、快照)、`test/terminal-method.test.ts`(真实 `/bin/sh`:环境、尺寸、附着、退出码和最后的输出、关闭结束前台和后台作业、shell 退出后留下的进程、上限、归档删除和停止)。
 - **`_cycle/agent_defaults/*`**:读写都有实现,存在 `<数据目录>/agent-defaults.json`,新 session 按它开始,session 自己的配置覆盖它(此前这份文档误写成占位)。
@@ -148,6 +148,18 @@ CYCL-104。目标机器是 2 核 4 GB,长期挂着的 daemon 不能让进程越�
 - "Update now and interrupt":安装后 `cycle stop --force`。
 
 埋点 `daemon_upgraded` 带 `when`(`idle`/`now`/`later`),见 [analytics.md](analytics.md)。
+
+## 文档批注(CYC-604)
+
+协议在 [protocol.md §8 "文档批注"](protocol.md);意图和需求在 [intent-artifacts.md](intent-artifacts.md)、[spec-artifacts.md](spec-artifacts.md);为什么这样挂、哪些前提验证过,见决定笔记 [2026-11-30-doc-annotation-three-premises](../.agents/notes/2026-11-30-doc-annotation-three-premises.md)。
+
+- **存**:`src/docs.ts`。批注在文档旁的 `<文档>.review.yaml`(MRSF,`@mrsf/cli`),这个文件之外没有人知道 MRSF:对外只给协议的类型。库只用来解析文本、重新对位、转成 YAML;读写文件一律经过 `fs.ts`,库自己不碰磁盘。按批注文件串行(一个文件一条 promise 链)。
+- **读**:`withFileInside` 加 `readTextInside`,和 `_cycle/fs/read` 同一套"不出会话文件夹"的规则(`realpath`、不跟链接、打开后核对),只读 `.md`,上限 1 MiB,必须是 UTF-8。读不写:重新对位只在内存里,给客户端看。
+- **写**:`fs.ts` 的 `writeSidecarInside`,是 daemon 为客户端在会话文件夹里做的**唯一**一种写入。文档必须是文件夹内的普通文件,目标只能是它旁边的 `.review.yaml`;目标是链接或不是普通文件就拒绝(从不跟随);先写同目录的临时文件(`wx`、不跟随),写完再看一次目录的真实路径还在文件夹内,再 `rename` 覆盖(rename 替换链接本身,不跟随它)。不写 `.md`。
+- **发给 agent**:`facing/doc.ts` 先把人的批注写进文件,再用 `submitPrompt`(从 `session/prompt` 的处理里抽出来,两者共用排队和失败处理)把 daemon 生成的 prompt(`doc-prompt.ts`)交给这个 session:空闲就发,忙就排队。任务 `{path, commentId, intent}` 在 prompt 发给 agent 的那一刻挂到 `session.turnDoc`;排队的存在 `QueueEntry.doc` 里,`#dispatchNext` 取出时挂上。
+- **写回**:`#onUpdate` 里按 `messageId` 累积这个回合 agent 的文字(在写日志之前,不依赖日志订阅回调的先后);`#onTurnEnd` 先取走任务再处理队列(下一条排队的可能是另一条批注),`end_turn` 写 agent 的最后一条消息(`edit` 同时标已解决并重新对位),`cancelled` 和 `error` 不写半截文字,只写一句原因,线程保持待处理。prompt 发不出去、agent 退出这些 daemon 自己合成的回合结束(`#endTurnWithError`)走同一处。停止或把排队的批注撤回时,它不退回输入框,批注里写一句"没有执行"。写完发 `_cycle/doc/changed`。
+- **已知的局限**:daemon 在回合中途重启,任务丢失(它在内存里),批注停在待处理,没有回复。选中的文字在文档里出现不止一处时,重新对位取离原位置最近的那处,很短的重复选择可能挪到另一处。真实 agent 的最后一条消息:Claude 经真实适配器验证过(`test/integration/full.integration.ts`,模拟的 Anthropic 接口);Codex 和 agy 还没有验证。
+- **测试**:`test/doc-store.test.ts`(存储、对位、串行、安全写)、`test/doc-method.test.ts`(协议方法)、`test/doc-turn.test.ts`(假 agent 的问、改、取消、出错、排队、停止)。
 
 ## 没做
 

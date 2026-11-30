@@ -191,6 +191,7 @@ test("connects, creates a session, and lists it", async () => {
     sessionMentions: true,
     fs: true,
     diff: true,
+    docs: true,
     terminal: true,
     environments: true,
     vault: true,
@@ -463,6 +464,7 @@ test("a connection that drops is picked up again, and a request still open is no
     sessionMentions: true,
     fs: true,
     diff: true,
+    docs: true,
     terminal: true,
     environments: true,
     vault: true,
@@ -2229,4 +2231,35 @@ test("a session with an artifact dir surfaces it in sessions() and reads artifac
     text: "# Workspace\n",
   });
   await expect(m.readFile("local", sessionId, "plan.md")).rejects.toThrow();
+});
+
+test("a comment on a document in the session's folder is read, given to the agent, and its answer comes as an event", async () => {
+  const fake = fakeAgent();
+  const { manager } = await setup(fake);
+  const { m, events } = await manager();
+  await m.connect("local");
+  const workspace = join(dir, "workspace");
+  await mkdir(workspace, { recursive: true });
+  await Bun.write(join(workspace, "doc.md"), "# Doc\n\nSome words here.\n");
+  const sessionId = await m.createSession("local", { cwd: workspace });
+  if (typeof sessionId !== "string") throw new Error("the session was not made");
+  await said(m, sessionId);
+
+  const doc = await m.docRead("local", sessionId, "doc.md");
+  expect(doc).toMatchObject({ path: "doc.md", text: "# Doc\n\nSome words here.\n", threads: [] });
+  const { commentId } = await m.docComment("local", sessionId, {
+    path: "doc.md",
+    version: doc.version,
+    anchor: { startLine: 3, startColumn: 0, endLine: 3, endColumn: 15, quote: "Some words here." },
+    intent: "ask",
+    text: "What words?",
+  });
+  await until(() => of(events, "doc-changed").length === 1, "the comment to be answered");
+  expect(of(events, "doc-changed")[0]).toMatchObject({
+    sessionId,
+    path: "doc.md",
+    comment: { commentId, outcome: "answered" },
+  });
+  const after = await m.docRead("local", sessionId, "doc.md");
+  expect(after.threads[0]?.comments.map((c) => c.authorKind)).toEqual(["human", "agent"]);
 });

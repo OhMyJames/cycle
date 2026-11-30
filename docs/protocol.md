@@ -101,6 +101,9 @@ ACP 方法和类型已对照 `@agentclientprotocol/sdk` 2.7.0 的 v2 稳定版 J
 | `_cycle/fs/read`             | 客户端 → daemon | daemon 处理:读 session 的 `cwd` 或只读产物目录里一个文件,见 §8                                                |
 | `_cycle/diff/status`         | 客户端 → daemon | daemon 处理:工作区相对 HEAD 改了哪些文件,见 §8                                                                |
 | `_cycle/diff/file`           | 客户端 → daemon | daemon 处理:一个文件相对 HEAD 的补丁,见 §8                                                                    |
+| `_cycle/doc/read`            | 客户端 → daemon | daemon 处理:读 session 的 `cwd` 里一份 Markdown 和它的批注,见 §8 "文档批注"                                   |
+| `_cycle/doc/comment`         | 客户端 → daemon | daemon 处理:在文档上加一条批注并交给 session 的 agent,见 §8 "文档批注"                                        |
+| `_cycle/doc/changed`         | daemon → 客户端 | 通知:一份文档的批注因一个回合而变了,见 §8 "文档批注"                                                          |
 | `_cycle/trust/read`          | 客户端 → daemon | daemon 处理:一个文件夹是否信任,见 §8                                                                          |
 | `_cycle/trust/set`           | 客户端 → daemon | daemon 处理:记下对一个文件夹的信任决定,见 §8                                                                  |
 | `_cycle/providers/list`      | 客户端 → daemon | daemon 处理:主人的模型服务商和可选的服务种类,见 §10 "自带模型"                                                |
@@ -549,12 +552,12 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 **路径**:两个方法的 `path` 都**相对作用域根目录**(`_cycle/fs/list` 和缺省 `_cycle/fs/read` 为 `cwd`;`_cycle/fs/read` 带 `scope: "artifact"` 时为该 session 自己的只读产物目录),用 `/` 分隔,`""` 是根目录自己。以 `/` 开头、含 `.`、`..` 或空的段(`a//b`)、含 NUL 的,以 `-32602` 拒绝,`data.reason` 为 `invalid_path`。
 
-**只在作用域目录内**:每次请求,daemon 都重新取作用域根目录(`cwd` 或该 session 自己的产物目录)和目标的 `realpath`,目标不在该根目录的真实路径之内就以 `-32602` 拒绝,`data.reason` 为 `outside`。所以符号链接可以列出、可以走进,但走不出根目录;列出时检查过的,打开时再检查一遍(agent 在这里执行命令,链接随时可能被换掉):文件以不跟随最后一级链接的方式打开,打开后再核对它仍在根目录之内、且就是真实路径所指的那个文件,所有字节都从这一个句柄读。`scope: "artifact"` 同样受此限制,只能读当前 session 自己的产物目录,不能越界到其他会话目录或父目录(`<agyHome>`、`<dataDir>`)。session 不存在、根目录(`cwd` 或产物目录)在磁盘上不存在、目标不存在,都是 `-32002`。读不了的是 `-32602`,`data.reason` 为 `unreadable`。
+**只在作用域目录内**:每次请求,daemon 都重新取作用域根目录(`cwd` 或该 session 自己的产物目录)和目标的 `realpath`,目标不在该根目录的真实路径之内就以 `-32602` 拒绝,`data.reason` 为 `outside`。**唯一的例外是缺省/`scope: "cwd"` 的 `_cycle/fs/read`**:当 `cwd` 位于**已信任**的 git 仓库内时(信任规则同下方 `_cycle/fs/list` 和 `_cycle/diff/*`),允许读取同一仓库其他 worktree(以 `git worktree list` 为准)内的文件(若 `cwd` 中不存在该相对路径,则在同仓库其他 worktree 中按相对路径查找,多处都有时取最近写过的那一份,响应不标明来自哪个 worktree;只认 `git worktree list` 中未标 prunable、且自己的 `.git` 文件指回主仓库 `.git/worktrees/` 登记项的 worktree。登记项在 agent 可写的 `.git` 里,所以这个边界是 agent 可以扩展到另一个这样建出来的 worktree 的,不是沙箱;符号链接解析后的真实路径也必须落在 `cwd` 或同仓库其他 worktree 根目录之内,不能越界到 `cwd` 所在 worktree 中 `cwd` 之外的父目录,也不能越界到仓库之外,否则仍以 `outside` 拒绝)。未信任的仓库保持仅限 `cwd` 内。`_cycle/fs/list`、`scope: "artifact"` 及 `_cycle/diff/*` 不放宽此边界。所以符号链接可以列出、可以走进,但走不出允许的根目录;列出时检查过的,打开时再检查一遍(agent 在这里执行命令,链接随时可能被换掉):文件以不跟随最后一级链接的方式打开,打开后再核对它仍在允许的根目录之内、且就是真实路径所指的那个文件,所有字节都从这一个句柄读。`scope: "artifact"` 同样受此限制,只能读当前 session 自己的产物目录,不能越界到其他会话目录或父目录(`<agyHome>`、`<dataDir>`)。session 不存在、根目录(`cwd` 或产物目录)在磁盘上不存在、目标不存在,都是 `-32002`。读不了的是 `-32602`,`data.reason` 为 `unreadable`。
 
 `_cycle/fs/list`,参数 `{sessionId, path}`,响应 `{root, path, entries: [{name, kind, link?, size?, ignored?}], truncated}`:
 
 - 只列一层(懒加载),不递归。`root` 是 session 的 `cwd`(和 `_cycle/files/search` 的 `root` 一样),`path` 是请求的 `path`。目标不是文件夹以 `-32602` 拒绝,`data.reason` 为 `not_a_folder`。
-- `kind`:`"file"`、`"folder"`,或 `"other"`(指向 `cwd` 外面、或已断开的符号链接，以及设备、管道、socket 这类):`other` 只列出，不能打开。符号链接带 `link: true`,`kind` 是它指向的东西的。`size` 只有文件有，单位字节。
+- `kind`:`"file"`、`"folder"`,或 `"other"`(指向 `cwd` 外面——包括指向同仓库其他 worktree、或已断开的符号链接，以及设备、管道、socket 这类):`other` 只列出，不能在目录树中打开(注:指向同仓库其他 worktree 的符号链接在已信任仓库下可通过 `_cycle/fs/read` 直接读取，但 `_cycle/fs/list` 仍按 `cwd` 边界标为 `other`)。符号链接带 `link: true`,`kind` 是它指向的东西的。`size` 只有文件有，单位字节。
 - `.git` 不列。名字以 `.` 开头的照常列出，显不显示由客户端决定。
 - `ignored: true` 表示按 git 的忽略规则被忽略(客户端画淡，不藏)。只在 `cwd` 位于 git 仓库里、且**仓库的根目录被信任**时给:git 读的是仓库的配置，所以看的是仓库根目录的信任，不是 `cwd` 的(规则见下面"信任文件夹"和决定笔记);其余情况一律不带这个字段，客户端把缺失当作"不知道",不是"没被忽略"。
 - 排序：文件夹在前，其余在后；同类按名字，不分大小写，同序的以字节序为准。
@@ -562,7 +565,7 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 `_cycle/fs/read`,参数 `{sessionId, path, offset?, scope?}`,响应 `{path, size, mtimeMs, kind, ...}`,`kind` 决定其余字段:
 
-- `scope`(可选):`"cwd"`(缺省,保持向后兼容)或 `"artifact"`(读该 session 自己的只读产物目录 `cycle/artifactDir` 内的相对路径)。该 session 的 agent 没有产物目录时以 `-32602` 拒绝,`data.reason` 为 `no_artifact_dir`;产物目录尚未创建或目标文件不存在时以 `-32002` 拒绝。旧 daemon 不会在 `session/list` 里下发 `cycle/artifactDir`,客户端只对带有 `cycle/artifactDir` 的 session 发 `scope: "artifact"`,读 `cwd` 时省略 `scope`。
+- `scope`(可选):`"cwd"`(缺省,保持向后兼容;当 `cwd` 位于已信任的 git 仓库内时,也允许读同一仓库其他 worktree 内的文件)或 `"artifact"`(读该 session 自己的只读产物目录 `cycle/artifactDir` 内的相对路径)。该 session 的 agent 没有产物目录时以 `-32602` 拒绝,`data.reason` 为 `no_artifact_dir`;产物目录尚未创建或目标文件不存在时以 `-32002` 拒绝。旧 daemon 不会在 `session/list` 里下发 `cycle/artifactDir`,客户端只对带有 `cycle/artifactDir` 的 session 发 `scope: "artifact"`,读 `cwd` 时省略 `scope`。
 - `"text"`:`{text, offset, next}`。从字节偏移 `offset`(缺省 0)读最多 1 MiB,在 UTF-8 字符边界处截断;`next` 是下一块的偏移，读到末尾为 `null`。客户端按 `next` 一块块要，不要一次读完大文件。`offset` 超过文件大小、或落在一个字符中间，以 `-32602` 拒绝,`data.reason` 为 `invalid_offset`。开头之后不合法的 UTF-8 字节换成 U+FFFD,不拒绝。
 - `"image"`:PNG、JPEG、GIF、WebP(按扩展名),`{mimeType, data}`,`data` 是 base64。大于 10 MiB 的不给 `data`,带 `tooLarge: true`。SVG 是文本，按 `"text"` 给。
 - `"binary"`:只有 `size`,没有内容。文件的前 8 KiB 里有 NUL,或不是合法的 UTF-8(在末尾截断的字符除外),就是二进制；不管 `offset` 是多少，都按开头判断。
@@ -590,6 +593,32 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 - `path` 的规则和 `_cycle/fs/*` 相同(相对、不含 `.`、`..`、空段、NUL,否则 `-32602` 加 `invalid_path`);未跟踪文件还要通过同样的真实路径检查。空路径也是 `invalid_path`。目标是文件夹、管道或设备，以 `-32602` 拒绝,`data.reason` 为 `not_a_file`。仓库不在或没被信任，以 `-32602` 拒绝,`data.reason` 是 `not_git` 或 `untrusted`。
 
 能力 `diff` 为 `true` 才有这两个方法；旧 daemon 没有：客户端只提供"本会话的编辑"。常量在 `@cycle/protocol` 的 `DIFF_LIMITS`。
+
+### 文档批注(`_cycle/doc/*`,CYC-604)
+
+人在 Files 里打开 session 的 `cwd` 里的一份 Markdown,选中一段文字**问**(`ask`:agent 回答,不改文档)或**改**(`edit`:agent 改文档,并把这条批注标为已解决)。批注存在文档旁的文件里(`<文档名>.review.yaml`,MRSF 格式(`@mrsf/cli`),进 git),文档本身不夹任何标记。意图、取舍见 `docs/intent-artifacts.md`、`docs/spec-artifacts.md`,为什么按会话定位和回合结束写回见决定笔记 [2026-11-30-doc-annotation-three-premises](../.agents/notes/2026-11-30-doc-annotation-three-premises.md)。
+
+**路径和范围**:`path` 相对 session 的 `cwd`,规则、`realpath` 核对和"不跟链接出根"都和 `_cycle/fs/read` 相同(`-32602` 加 `invalid_path`、`outside`)。只接受 `.md`(`not_markdown`),大于 1 MiB 的不接受(`too_large`)。daemon 只写 `.md` 旁边的 `.review.yaml`,不接受任何别的写入。批注文件里读到合并冲突标记(`<<<<<<<`)或不是合法 YAML 时,`-32602` 加 `conflict_markers`,daemon 不覆盖它。
+
+`_cycle/doc/read`,参数 `{sessionId, path}`,响应 `{path, text, version, threads}`:
+
+- `version` 是文档字节的 SHA-256(十六进制)。`threads` 是 `[{id, resolved, anchor: {startLine, startColumn, endLine, endColumn, quote, lost}, comments: [{id, author, authorKind, intent?, text, timestamp}]}]`,不暴露 MRSF 的类型。
+- 文档和批注文件记录的版本不同(被别处改了)时,daemon 先按选中的文字重新对位再返回;找不到原文的线程保留,`anchor.lost` 为 `true`。重新对位按选中的文字找:同一段文字在文档里出现不止一处时,取离原位置最近的那处,所以很短的、重复的选择可能挪到另一处;读不写,只有回合结束写回时才把新位置存进批注文件。
+- 行从 1 起,列从 0 起,结束列不含;`quote` 是人看到的渲染后的文字,不一定等于源文字。
+
+`_cycle/doc/comment`,参数 `{sessionId, path, version, anchor, intent, text}`,响应 `{commentId}`:
+
+- `version` 是客户端看到的版本。和当前不同,或 `anchor` 指的行列不在当前文档里时,以 `-32602` 加 `stale` 拒绝,批注不写入;客户端重读文档再让人重新选。
+- 响应在批注**写进批注文件之后**立刻返回,不等 agent。daemon 随后把这条批注作为一条 prompt 给这个 session:空闲就发,忙就排队(`QueueEntry.doc`,和其他排队的 prompt 一样占 `QUEUE_LIMIT`,满了以 `SessionBusy` 拒绝,这时批注不写入)。prompt 的内容由 daemon 生成(文档路径、选中的文字和位置、"问不改文档 / 改只改这份文档")。它作为人的一条普通消息出现在会话里。
+- **回合结束时写回**:这个 prompt 的回合结束(`state_update` idle 带 `stopReason`),daemon 取该回合 agent 最后一条消息(最后一个 `messageId` 的所有 `agent_message_chunk`)写进批注文件作为 agent 的回复;`edit` 且 `end_turn` 时同时把线程标为已解决并重新对位。`cancelled` 和 `error` 的回合**不**写半截文字,只写一条说明原因的回复,线程保持待处理。写完发 `_cycle/doc/changed`。
+- daemon 在回合中途重启时这个任务丢失(它只在内存里;排队中的存在队列里,照常恢复):批注停在待处理,没有 agent 的回复。
+- 同一份批注文件的读改写按文件串行。
+
+`_cycle/doc/changed`(daemon → 所有客户端),参数 `{sessionId, path, version, comment?}`:文档或它的批注变了;`comment` 是刚结束回合的 `{commentId, outcome}`,`outcome` 为 `answered`、`edited`、`failed`、`cancelled`。`edit` 的回合正常结束但文档字节没变时是 `answered`,线程不标已解决:只有真的改了才算 `edited`。客户端据此重读,不据此推断内容。
+
+**固定错误词**(`-32602` 的 `data.reason`):`outside`、`invalid_path`、`not_markdown`、`too_large`、`stale`、`conflict_markers`、`no_session`(这个 session 已不能收 prompt)。
+
+**不比现在多暴露什么**:读沿用 `_cycle/fs/read` 的根目录规则,写只落在 `.md` 旁的 `.review.yaml`;监听仍只在 loopback、unix socket 或 SSH 通道上。daemon 的日志只记事件和固定词,不记路径、批注文字和 agent 的回答。能力 `docs` 为 `true` 才有这些方法;旧 daemon 没有:客户端不显示"批注"按钮。常量在 `@cycle/protocol` 的 `DOC_LIMITS`。
 
 ### 终端(`_cycle/terminal/*`,CYCL-97)
 
