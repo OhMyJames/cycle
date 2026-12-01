@@ -178,7 +178,7 @@ const checkSource = (src: Database): void => {
 /**
  * A blocked run as it comes over from another machine: its worktree, branch and sessions stay behind, as `removeWorktree`
  * leaves a run whose worktree it removed (with the dev flow's `afterRemoved`), and `resumeFrom: "claimed"`, so a person
- * putting it back has it claimed again: a fresh worktree from the branch on the forge, new sessions.
+ * putting it back has it claimed again: a new worktree and new sessions.
  */
 export const detachBlockedRun = (run: RunRecord): RunRecord =>
   applyPatch(run, {
