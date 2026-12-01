@@ -1611,7 +1611,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 外连通道不挂载桌面端完整接口,仅物理注册 Loop 执行所需的最小方法集;其余方法一律返回 JSON-RPC `-32601`(Method not found):
 
 - **允许注册**:
-  - 连接:`initialize`(仅声明 `replay`、`agents`、`sessionOps: ["delete", "rename"]`、`worktrees`、`worktreeExec`、`selfUpdate`、`selfUpdateDrain`,不声明 `sessionPlugins`)。
+  - 连接:`initialize`(仅声明 `replay`、`agents`、`sessionOps: ["delete", "rename"]`、`worktrees`、`worktreeExec`、`selfUpdate`、`selfUpdateDrain`;这台 daemon 随 Cycle 发了会话插件时再加 `sessionPlugins`,网关的客户端据此才肯在 `session/new` 里带 `_meta["cycle/plugins"]`)。
   - 会话:`session/new`、`session/list`、`session/resume`、`session/prompt`、`session/cancel`、`_cycle/prompt/ack_return`、`_cycle/prompt/dequeue`、`session/set_config_option`、`session/close`、`session/delete`、`_cycle/session/set_title`。
     - `session/new` 强制要求 `_meta["cycle/origin"].kind === "loop"`,禁止携带 `_meta["cycle/environment"]`、非空 `mcpServers`、自定义 `systemPrompt`;`_meta["cycle/plugins"]` 只接受这台 daemon 随 Cycle 发的会话插件的名字(见「会话插件」),不是名字、或不是随 daemon 发的,以 `plugins_not_allowed` / `unknown_plugin` 拒绝,永远不收路径,也不加载人自己装的插件 以及白名单(`model`/`effort`/`mode`/`advisor`)之外的配置项覆盖(`session/set_config_option` 适用同一白名单);校验 `cwd` 属于受管仓库/受管 worktree、`additionalDirectories` 仅限 `<dataDir>/executor-context/` 或受管仓库/worktree,并在 `draining` 时以 `DaemonStopped`(`-32018`)拒绝接新单。
     - `session/list` 仅返回 `origin.kind === "loop"` 的会话;其余会话操作对非 `loop` 会话一律返回 `RESOURCE_NOT_FOUND`(`-32002`),不泄露私人会话存在与否。

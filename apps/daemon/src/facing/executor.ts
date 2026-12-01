@@ -67,6 +67,8 @@ export const executorFacing = (
           sessionOps: ["delete", "rename"],
           worktrees: true,
           worktreeExec: true,
+          // The Loop's gateway asks for a role's session plugins only of a daemon that says it has them.
+          ...(core.plugins.hasSessionPlugins() ? { sessionPlugins: true } : {}),
           selfUpdate: true,
           selfUpdateDrain: true,
         },
