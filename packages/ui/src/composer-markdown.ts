@@ -1,10 +1,3 @@
-// The composer's text is Markdown, and its editor holds a document (docs: .agents/notes/2026-11-18-composer-text-is-markdown.md).
-// These are the two ways across, and the rules that keep what the person typed from changing on the way.
-//
-// Lexical reads and writes Markdown with rules of its own that would change the text: it escapes `_` (`my_file.py` becomes
-// `my\_file.py`), reads `__init__` as bold, drops the backslash of `foo\.bar` and decodes `&#42;`. A prompt goes to an agent
-// as it was typed, so those three characters are swapped for stand-ins while Lexical reads or writes, and swapped back.
-// Underscores therefore never format. `*`, backticks and the rest do, and read back the same.
 import { CodeNode } from "@lexical/code";
 import { ListItemNode, ListNode } from "@lexical/list";
 import {

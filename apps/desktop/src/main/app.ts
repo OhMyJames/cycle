@@ -79,10 +79,6 @@ import { cleanStale, Updater, type UpdaterDeps } from "./updater.ts";
 import { type FrameStore, keepFrame, MIN_SIZE, restoredFrame } from "./window-frame.ts";
 
 export type AppOptions = {
-  /**
-   * Where the person signs in, and where the login is kept (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md). Not optional: the app is
-   * not used without a login.
-   */
   account: { client: OidcClient; store: AccountStore };
   /** Where the built page is: index.html, renderer.js, app.css. */
   rendererDir: string;

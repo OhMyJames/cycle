@@ -2,7 +2,7 @@
 
 状态:草稿,待评审。日期:2026-11-30。
 意图见 [intent-artifacts.md](intent-artifacts.md),上位意图见 [intent-autonomous-loop.md](intent-autonomous-loop.md)。
-本文回答"做成什么样、怎么验收、怎么拆",是需求详细说明。凡标"**待确认**"的,是我读完代码后提出的建议,需要负责人定;标"**已定**"的是负责人已拍板(2026-11-30)。按 AGENTS.md,真正动手前协议先改 `docs/protocol.md`,取舍另写决定笔记。
+本文回答"做成什么样、怎么验收、怎么拆",是需求详细说明。凡标"**待确认**"的,是我读完代码后提出的建议,需要负责人定;标"**已定**"的是负责人已拍板(2026-11-30)。按 AGENTS.md,真正动手前协议先改 `docs/protocol.md`。
 
 原型在分支 `demo/artifact-review` 的 `demo/artifact-review/`。它是体验用的,不进主线;下面说"原型验证过"的,指那里跑通的。
 
@@ -24,7 +24,7 @@
 | worktree          | daemon 管。位置 `<主 checkout>/.agents/worktree/<name>`,分支 `worktree-<name>`;`session/list` 行带 `cycle/worktree.root`、`path`;新建 session 可带 `_meta["cycle/worktree"]`(§6)      | 会话已经知道自己的 worktree,批注回复可以直接送给"cwd 就是这个 worktree"的会话                                            |
 | 发 prompt         | `session/prompt` 可带 `resource_link`;提及文件、提及会话已有成熟做法(§8)。session 忙时进队列,按顺序发                                                                                 | 批注变成一条带引用的 prompt;并发批注天然排队,不需要自己写锁                                                              |
 | 项目              | Loop Project 来自 Loop 服务的配置,每个 Project **只有一个** `repo.displayName`(§17);桌面端用本地 git remote 匹配;匹配到才显示 Console、Kanban、Timeline(`loop-nav.ts`、`sidebar.tsx`) | "文档"页作为第四个项目标签,条件相同。**多仓库汇总要先改 Loop Project 的模型,不能在本功能里单独做**,放第二期              |
-| 右侧面板          | 按会话记住标签;宽度默认 400、最小 280(决定笔记 right-panel-layout)。Files 标签里 Markdown 用 `Markdown` 组件预览                                                                      | 批注需要文档加右侧批注栏,宽度不够放进面板。批注视图占主区,不进面板                                                       |
+| 右侧面板          | 按会话记住标签;宽度默认 400、最小 280。Files 标签里 Markdown 用 `Markdown` 组件预览                                                                                                   | 批注需要文档加右侧批注栏,宽度不够放进面板。批注视图占主区,不进面板                                                       |
 | Markdown 渲染     | `packages/ui/src/react/markdown.tsx`,Streamdown,有链接/HTML/图片的安全规则                                                                                                            | 文档视图复用它。**风险**:Streamdown 渲染出的 DOM 要能做"渲染文字↔源文字"对齐,原型是自己用 marked 分块渲染,不能原样搬过来 |
 | 埋点              | 事件在 `packages/analytics/src/events.ts`,字典在 `docs/analytics.md`,只报行为不报内容;功能和埋点同一次提交                                                                            | 每张工单带自己的事件,见 §9                                                                                               |
 | 设计系统          | `DESIGN.md`、`cycle-design-taste`;界面测试在真实 Chromium(`packages/ui/test/browser`)                                                                                                 | 原型的 CSS 和动效参数只作规格,按令牌重写                                                                                 |
@@ -61,12 +61,12 @@
 
 **R5 排序和"新"。** 未合并到默认分支的文档(在 worktree 里新增或有改动的,以及主 checkout 里未提交的)置顶并带"新"标记;其余按最近修改时间倒序。
 验收:agent 在 worktree 里写一份新文档,几秒内文档页出现它并置顶。
-**待确认**:"新"的精确规则(相对默认分支的 `git diff --name-only`,加工作区未提交)我倾向这样,实现时要看读 git 的开销;读 git 要遵守"只在信任的仓库里跑"(决定笔记 files-and-diff-sources),**不信任的仓库不给"新"标记,只按修改时间排**。
+**待确认**:"新"的精确规则(相对默认分支的 `git diff --name-only`,加工作区未提交)我倾向这样,实现时要看读 git 的开销;读 git 要遵守"只在信任的仓库里跑",**不信任的仓库不给"新"标记,只按修改时间排**。
 
 **R6 上限和空状态。** 最多列 2,000 份,多了说明并提供搜索(按标题和路径)。没有文档时,空状态说明"agent 写的文档会出现在这里",不放按钮。
 验收:2,001 份文档的仓库有"已省略"提示;搜索能找到第 2,001 份。
 
-**R7 刷新。** 文档页打开期间,文档或批注文件变化(包括 agent 在别的会话里改的)在 3 秒内反映到列表和已打开的文档视图。不监听文件系统整棵树(决定笔记 files-and-diff-sources 的先例):daemon 对已打开的文档按修改时间轮询,对列表在回合结束时和手动刷新时重算。
+**R7 刷新。** 文档页打开期间,文档或批注文件变化(包括 agent 在别的会话里改的)在 3 秒内反映到列表和已打开的文档视图。不监听文件系统整棵树:daemon 对已打开的文档按修改时间轮询,对列表在回合结束时和手动刷新时重算。
 验收:agent 回合结束后,列表上的批注数更新,不用手动刷新。
 
 ### 4.3 文档视图
@@ -206,7 +206,7 @@ comments:
 ### 6.2 daemon
 
 - 新模块 `docs.ts`:列、读、批注、重新对齐。批注文件的读写放在一个接口后面(`DocStore`),实现先用 `@mrsf/cli` 当库(原型验证过 `addComment`、`getThreads`、`resolveComment`、`reanchorFile`)。留退路:接口外面不暴露 MRSF 的类型,以后可以换成自己读写 YAML。
-- 读目录、`realpath`、不跟链接的规则抽成与 `fs.ts` 共用的代码(决定笔记 files-and-diff-sources 已经要求"抽成共用代码")。
+- 读目录、`realpath`、不跟链接的规则抽成与 `fs.ts` 共用的代码。
 - worktree 列表用 `git worktree list --porcelain`,只在信任的仓库里跑(同 diff 的加固参数和环境白名单)。
 - 写回批注文件:按文件串行(`Mutex` 或 promise 链,原型里的 `locked()`)。
 
@@ -227,7 +227,7 @@ comments:
 
 | #    | 类型     | 工单                                                                                                                          | 说明                                                                                                                                         |
 | ---- | -------- | ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0    | Research | 验证三个前提:`@mrsf/cli` 能否打进 daemon 单文件;Streamdown DOM 上"渲染↔源"对齐能否成立;回合结束时能否取到最终消息写回批注文件 | 需要动手(打包、跑浏览器、接假 agent),所以在对话里做,不交给只读的 Loop Research。结论写进决定笔记                                             |
+| 0    | Research | 验证三个前提:`@mrsf/cli` 能否打进 daemon 单文件;Streamdown DOM 上"渲染↔源"对齐能否成立;回合结束时能否取到最终消息写回批注文件 | 需要动手(打包、跑浏览器、接假 agent),所以在对话里做,不交给只读的 Loop Research。                                                             |
 | 1    | Feature  | **MVP**:在会话的 Files 里对一份 Markdown 选中文字,问或改,agent 回复或改文档,批注存在旁边的文件里                              | 入口是当前会话的 Files 标签,回复就送给当前会话,不新开会话、不判断 worktree。含"改"和位置重新对齐(R3、R10–R14、R17、R28–R30)。大档,走完整流程 |
 | 2    | Feature  | 打磨:多轮追问、已解决后重开、"问"回合里改了文档的核对、失败重试、"原文已变动"                                                 | R15、R16、R18、R26、R27、R23。让 MVP 经得起日常使用                                                                                          |
 | 3    | Feature  | 项目下的文档页、侧栏入口、会话里的文档卡片(主 checkout)                                                                       | R1、R2、R4–R9、R21。第一次引入"没有会话时系统新开会话"(R24 的后半)                                                                           |

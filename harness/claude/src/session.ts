@@ -22,7 +22,7 @@ export type QueryFn = (params: {
 export type AdapterConfig = {
   /**
    * Everything the Claude process may see. Nothing is inherited from this process: the daemon
-   * decides, from its allowlist, and passes it in (decision 0001).
+   * decides, from its allowlist, and passes it in.
    */
   env: Record<string, string>;
   /**

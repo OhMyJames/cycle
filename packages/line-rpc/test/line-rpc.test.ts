@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { LineJsonRpcProcess, type LineRpcHandlers, RpcError } from "../src/index.ts";
+import { LineJsonRpcProcess, type LineRpcHandlers, LineSplitter, RpcError } from "../src/index.ts";
 
 const peer = join(import.meta.dir, "peer.ts");
 
@@ -175,4 +175,37 @@ test("an incomplete last line is not a parse error even when the exit comes well
   await expect(rpc.request("partial, then linger", {})).rejects.toThrow("peer exited (0)");
   expect(exits).toHaveLength(1);
   expect(exits[0]?.message).toContain("peer exited (0)");
+}, 10_000);
+
+const LS = String.fromCharCode(0x2028);
+const PS = String.fromCharCode(0x2029);
+
+test("U+2028 and U+2029 inside a string do not cut a line", async () => {
+  const { rpc, exits } = start();
+  try {
+    expect(await rpc.request("separators", {})).toBe("a" + LS + "b" + PS + "c");
+    expect(exits).toEqual([]);
+  } finally {
+    rpc.close();
+  }
+}, 10_000);
+
+test("LineSplitter cuts at newlines only, keeps characters split across chunks, drops the unfinished tail", () => {
+  const got: string[] = [];
+  const lines = new LineSplitter((line) => got.push(line));
+  const bytes = Buffer.from('{"a":"你好"}\r\n\n{"b":"' + LS + '"}\n{"cut');
+  // One byte at a time: the worst chunking, which splits every multi-byte character.
+  for (const byte of bytes) lines.push(Buffer.from([byte]));
+  expect(got).toEqual(['{"a":"你好"}', "", '{"b":"' + LS + '"}']);
+  expect(lines.end()).toBe('{"cut');
+  expect(lines.end()).toBeUndefined();
+});
+
+test("a final message without its newline is still answered", async () => {
+  const { rpc } = start();
+  try {
+    expect(await rpc.request("no newline", {})).toBe("last");
+  } finally {
+    rpc.close();
+  }
 }, 10_000);

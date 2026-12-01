@@ -15,7 +15,7 @@ export const defaultDataDir = (env: Record<string, string | undefined> = process
 export const appVersionPath = (dataDir: string): string => join(dataDir, "app-version");
 
 export const sessionsDir = (dataDir: string): string => join(dataDir, "sessions");
-/** One directory of attachment bytes for each session (decision 0013). */
+/** One directory of attachment bytes for each session. */
 export const blobsDir = (dataDir: string): string => join(dataDir, "blobs");
 export const indexPath = (dataDir: string): string => join(dataDir, "index.json");
 export const defaultsPath = (dataDir: string): string => join(dataDir, "agent-defaults.json");

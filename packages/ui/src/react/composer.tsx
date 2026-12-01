@@ -65,10 +65,6 @@ export type ComposerProps = {
   activity: Status;
   /** The agent takes images in a prompt: the person may attach them. Without it or files, the controls are not there. */
   canAttach?: boolean;
-  /**
-   * The agent takes embedded files (`promptCapabilities.embeddedContext`): text files and PDFs may be attached too
-   * (.agents/notes/2026-11-22-attach-any-file.md).
-   */
   canAttachFiles?: boolean;
   /** The agent can take a message into the turn that is running (docs/protocol.md §8). */
   canSteer?: boolean;

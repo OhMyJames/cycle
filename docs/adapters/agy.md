@@ -2,7 +2,7 @@
 
 状态:草稿。验证日期 2026-11-23。
 
-`harness/agy`:把 Google Antigravity CLI(`agy acp --process-per-session`,ACP v1)包装成 Cycle 需要的 ACP v2 agent,通过 stdio 与 daemon 通信。条款、分发与遥测的拍板见 [决定笔记](../../.agents/notes/2026-11-23-agy-terms-distribution-and-telemetry.md)。
+`harness/agy`:把 Google Antigravity CLI(`agy acp --process-per-session`,ACP v1)包装成 Cycle 需要的 ACP v2 agent,通过 stdio 与 daemon 通信。
 
 验证所用版本:`agy` 1.5.15(最低要求 1.5.10),`@agentclientprotocol/sdk` 2.7.0,Bun 1.4.4。单元测试使用内存假 v1 进程(`test/fake-v1.ts`),集成测试使用真实 `cycle adapter agy` 子进程及隔离 `HOME` 下的真实 `agy`,真实模型验证见文末。
 
@@ -19,10 +19,10 @@
 - **查找顺序**:`config.json` 的 `agy.executable` → `~/.local/bin/agy` → `PATH` 里的 `agy`。显式配置了 `agy.executable` 但路径不存在时不回落(daemon 和适配进程都不回落,适配进程收到 `searchPath: false`)。对同一路径按 `(mtimeMs, size)` 缓存 `--version` 检查结果(在临时隔离 `HOME` 中执行),要求 `>= 1.5.10`。
 - **入口**:`apps/daemon/src/main.ts adapter agy`,配置通过环境变量 `CYCLE_ADAPTER_CONFIG`(JSON)传入:`{ env, sessionEnvDir?, agyExecutable, fallbackExecutables?, searchPath?, logFile?, sandbox?, agent?, telemetry?, toolPermission?, skipPermissions? }`。
 - **环境与目录隔离**:`agy` 进程只看到显式白名单环境变量(默认 `agy.allowEnv` 为 `PATH`、`LANG`、`LC_ALL`、`TERM`、`TMPDIR` 及系统代理变量 `PROXY_ENV_NAMES`,另加 `agy.env`),绝不继承宿主 `HOME`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`、`DBUS_SESSION_BUS_ADDRESS` 等。`HOME` 固定为 `<dataDir>/agy`(或 `agy.home`),不读取也不污染宿主 `~/.gemini`(CYC-402 实测 `agy 1.5.17` 的 `models`/`plugin`/`-p "/usage"` 均不支持环境变量或 `--gemini-dir` 重定向目录,因此必须保持隔离 `HOME`)。默认同时设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`(`agy.env` 可覆盖),覆盖全部 `agy` 入口,使 `agy` 直接走文件存储跳过 macOS 钥匙串。会话 Environment 的变量(protocol.md §6,CYC-314)由 daemon 写入私有文件 `<dataDir>/agy-env/<sessionId>/.zshenv`(目录 0700、文件 0600),适配进程只向 `agy acp` 传 `ZDOTDIR` 与 `BASH_ENV`,不把任何变量值放进 `agy` 进程环境。
-- **登录**:通过 `cycle login agy` 在隔离 `HOME` 下运行 `agy acp --login`。在 macOS 上,除了通过 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 直接跳过钥匙串外,daemon 在所有 `agy` 入口(`launch`、`agent-setup` 的 `models`/`login`/`logout`、`AgyPlugins`、`cycle login agy`)启动前还会在隔离 `HOME` 里确保专用空密码钥匙串就绪(`<HOME>/Library/Keychains/login.keychain-db`,关闭 5 分钟自动锁与休眠锁、加入搜索列表、设为默认并解锁,拒绝触碰宿主 `HOME`,并发去重,失败只记警告,决定见 [笔记](../../.agents/notes/2026-11-25-agent-home-and-keychain-isolation.md)),作为旧版 `agy`、plugin 钥匙串及隔离 `HOME` 内子命令的双保险。Cycle 从不读取、解析、存储或转发 OAuth token。未登录时 `session/new` 原样透传 `-32000`,附带 `cycle login agy` 提示;桌面端保留草稿、显示复制命令按钮并上报 `agent_auth_required` / `agent_setup_command_copied`。
+- **登录**:通过 `cycle login agy` 在隔离 `HOME` 下运行 `agy acp --login`。在 macOS 上,除了通过 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 直接跳过钥匙串外,daemon 在所有 `agy` 入口(`launch`、`agent-setup` 的 `models`/`login`/`logout`、`AgyPlugins`、`cycle login agy`)启动前还会在隔离 `HOME` 里确保专用空密码钥匙串就绪(`<HOME>/Library/Keychains/login.keychain-db`,关闭 5 分钟自动锁与休眠锁、加入搜索列表、设为默认并解锁,拒绝触碰宿主 `HOME`,并发去重,失败只记警告),作为旧版 `agy`、plugin 钥匙串及隔离 `HOME` 内子命令的双保险。Cycle 从不读取、解析、存储或转发 OAuth token。未登录时 `session/new` 原样透传 `-32000`,附带 `cycle login agy` 提示;桌面端保留草稿、显示复制命令按钮并上报 `agent_auth_required` / `agent_setup_command_copied`。
 - **遥测**:默认不传 `--disable-telemetry`,仅在 `config.json` 显式设 `agy.telemetry: false`(及测试环境)时追加。
 - **plugin**(protocol.md §15,`harness/agy/src/plugins.ts`):`AgyPlugins` 在隔离 `HOME` 和非项目目录 `<dataDir>/plugins/agy` 下调用 `agy plugin list --json`、`install`、`uninstall`、`enable`、`disable`。`agy` 1.5.15 不提供可装目录的机器可读列表和 marketplace 源管理命令,`snapshot()` 返回空 `sources`/`available`,`update` 与源增删刷新返回 `reason: "unavailable"`。plugin 自带的 MCP 服务器目前标为 `by: "agent"`。
-- **plugin 自带的 stdio MCP 由适配进程代传**(2026-11-24,agy 1.5.16 实测):`agy acp` 的 worker 启动时记 `Not reloading plugin MCP servers: cannot get the signed-in user`,不启动 plugin 自己的 MCP 服务器,但 plugin 的 hooks 与 `rules/` 照常加载。所以适配进程在 `session/new` 与 `session/resume` 前用 `agy plugin list --json`(10 秒超时,失败即不带,与启动 agy 并行读)读已启用 plugin 的 `mcp_config.json`,把带 `command` 的服务器以 `<plugin>_<server>` 为名(与 agy 自己的命名一致,plugin 规则里写的工具名才对得上)、`${PLUGIN_ROOT}` 代入 plugin 目录,追加在会话自己的 `mcpServers` 之后,同名的不覆盖。HTTP 服务器不在此列,那是 Cycle 的 connector。工具名为 `apply_edits`(能写任意文件)或 `run_checks`(能跑任意命令)的 MCP 工具(agy-fast `INK-Q/agy-fast` v0.3.0 带这两个,不论服务器叫什么)不提供"Always allow in this session",每次都问;其余三个只读工具照常提供。daemon 给 agy 的环境固定 `AGY_FAST_AUTO_UPDATE=off`(`agy.env` 可改回)。已知不足:`apply_edits` 是普通 MCP 调用,没有 diff,不进会话的改动列表。决定见 [笔记](../../.agents/notes/2026-11-24-agy-plugin-mcp-handed-over-by-adapter.md)。
+- **plugin 自带的 stdio MCP 由适配进程代传**(2026-11-24,agy 1.5.16 实测):`agy acp` 的 worker 启动时记 `Not reloading plugin MCP servers: cannot get the signed-in user`,不启动 plugin 自己的 MCP 服务器,但 plugin 的 hooks 与 `rules/` 照常加载。所以适配进程在 `session/new` 与 `session/resume` 前用 `agy plugin list --json`(10 秒超时,失败即不带,与启动 agy 并行读)读已启用 plugin 的 `mcp_config.json`,把带 `command` 的服务器以 `<plugin>_<server>` 为名(与 agy 自己的命名一致,plugin 规则里写的工具名才对得上)、`${PLUGIN_ROOT}` 代入 plugin 目录,追加在会话自己的 `mcpServers` 之后,同名的不覆盖。HTTP 服务器不在此列,那是 Cycle 的 connector。工具名为 `apply_edits`(能写任意文件)或 `run_checks`(能跑任意命令)的 MCP 工具(agy-fast `INK-Q/agy-fast` v0.3.0 带这两个,不论服务器叫什么)不提供"Always allow in this session",每次都问;其余三个只读工具照常提供。daemon 给 agy 的环境固定 `AGY_FAST_AUTO_UPDATE=off`(`agy.env` 可改回)。已知不足:`apply_edits` 是普通 MCP 调用,没有 diff,不进会话的改动列表。
 
 ### `config.json` 的 `agy` 一节
 
@@ -33,7 +33,7 @@
 - `sandbox`:为 `true` 时传 `--sandbox`。
 - `agent`:指定 `agy` 的自定义 agent 名称(`--agent <name>`)。
 - `telemetry`:显式设为 `false` 时传 `--disable-telemetry`。
-- `skipPermissions`:为 `true` 时新会话的 Approvals(见下)从 `always-proceed` 开始,与会话的 `mode` 无关。每个会话仍可自己改回去。也可在设置页的运行设置里打开(`agent-settings.json`,`next_idle_restart`)。不再传 `--dangerously-skip-permissions`:那是整个进程的参数,压过会话自己的选择。理由见 [2026-11-24-agy-tool-permission-per-session.md](../../.agents/notes/2026-11-24-agy-tool-permission-per-session.md)。
+- `skipPermissions`:为 `true` 时新会话的 Approvals(见下)从 `always-proceed` 开始,与会话的 `mode` 无关。每个会话仍可自己改回去。也可在设置页的运行设置里打开(`agent-settings.json`,`next_idle_restart`)。不再传 `--dangerously-skip-permissions`:那是整个进程的参数,压过会话自己的选择。
 
 ## 已做
 

@@ -46,7 +46,7 @@ export const isListening = async (path: string): Promise<boolean> => {
 
 /**
  * Listens on a unix socket. Only its owner can connect: the socket is 0600, and the directory 0700 when
- * this made it (decision 0004). A directory that was already there is someone's, and keeps its
+ * this made it. A directory that was already there is someone's, and keeps its
  * permissions: the socket's own are what keep others out. Refuses to start if another process is
  * already listening; a socket file left by one that died is removed, and anything else at the path
  * is left alone and refused.

@@ -1,7 +1,3 @@
-// A mention of another session in a prompt (docs/protocol.md §8 "提及(@)另一个 session"). The daemon keeps every
-// session's history, so it gives the agent a short record of the one mentioned as it hands the prompt over, and puts
-// the mention back in the agent's echo, so that the history holds the link and not the record. Why a record and not a
-// tool: .agents/notes/2026-11-22-session-mentions-expand-in-the-daemon.md.
 import { META, SESSION_MENTION_LIMITS, sessionIdOfUri } from "@cycle/protocol";
 import type { LogRecord } from "./log/types.ts";
 

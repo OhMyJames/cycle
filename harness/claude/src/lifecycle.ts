@@ -42,7 +42,7 @@ const speaksAloneOf = (message: SDKMessage): boolean =>
  * first costs about a second and a half; the next ones, nothing).
  *
  * That is memory held per open session (about 230 MB), so a process that has been idle for `idleMs` is let go, and
- * the next prompt starts one again with `resume`. A process that dies does the same. Decision 0007.
+ * the next prompt starts one again with `resume`. A process that dies does the same.
  *
  * What is ACP stays in `agent.ts`: this is told what a request asks and does it.
  */

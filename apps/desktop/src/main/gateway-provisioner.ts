@@ -1,11 +1,3 @@
-// Brings the cloud gateway's credential to every connected daemon, and takes it back when the login ends
-// (.agents/notes/2026-11-29-desktop-login-via-cloud-gateway.md, docs/protocol.md §18). Main's only: the account's own
-// tokens stay here; a daemon is given one token minted for its own machine (`cyc_gw_...`, label per environment), which
-// the server replaces by label whenever it is minted again.
-//
-// Nothing here throws at a caller: how a location stands is in its state (`synced`, `offline`, `error`, `unsupported`),
-// and the page is told only the summary of those, never a token, address, name or label.
-
 import { createHash, randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";

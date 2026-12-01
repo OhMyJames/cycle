@@ -1,7 +1,7 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 import { type LedgerEntry, TaskLedger } from "./task-ledger.ts";
 
-/** In a `subagent_update`'s `_meta`: what the SDK says of the task beyond what ACP has a field for (decision 0014). */
+/** In a `subagent_update`'s `_meta`: what the SDK says of the task beyond what ACP has a field for. */
 export const SUBAGENT_META = "cycle/subagent";
 
 type Task = {

@@ -12,6 +12,15 @@ import {
 const anthropic = `sk-ant-${"x".repeat(24)}`;
 const github = `ghp_${"a".repeat(36)}`;
 const aws = `AKIA${"B".repeat(16)}`;
+
+test("all valid Google key endings are redacted before punctuation or end of text", () => {
+  for (const last of "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") {
+    const key = `AIza${"x".repeat(34)}${last}`;
+    for (const after of ["", " ", "."]) expect(redactText(key + after)).toBe(REDACTED + after);
+  }
+  const trailingDash = `AIza${"x".repeat(34)}-`;
+  expect(redactText(`${trailingDash}suffix`)).toBe(`${REDACTED}suffix`);
+});
 const jwt = `eyJ${"a".repeat(12)}.eyJ${"b".repeat(12)}.${"c".repeat(12)}`;
 
 test("a key that names a secret loses its value, however deep, and the rest stays", () => {

@@ -14,7 +14,7 @@
 
 ## 启动与配置
 
-- 入口 `cycle adapter codex`。配置经 `CYCLE_ADAPTER_CONFIG`:`{ env, codexExecutable? }`。`env` 是 app-server 能看到的**全部**环境,必须有绝对路径的 `HOME` 和 `CODEX_HOME`;daemon 按 `config.json` 的 `codex` 段填(默认 `allowEnv` 含 `HOME`,透传宿主 `HOME` 以便 macOS 钥匙串与 `git`/`gh`/`ssh` 等开发工具正常工作,未继承 `HOME` 时回落到 `CODEX_HOME`;`CODEX_HOME` 始终指向 `<数据目录>/codex` 或 `codex.configDir`,不读宿主 `~/.codex`,见 [决定笔记](../../.agents/notes/2026-11-25-agent-home-and-keychain-isolation.md))。app-server 与 `debug models --bundled` 的 `cwd` 固定为 `CODEX_HOME`,不在宿主家目录启动。
+- 入口 `cycle adapter codex`。配置经 `CYCLE_ADAPTER_CONFIG`:`{ env, codexExecutable? }`。`env` 是 app-server 能看到的**全部**环境,必须有绝对路径的 `HOME` 和 `CODEX_HOME`;daemon 按 `config.json` 的 `codex` 段填(默认 `allowEnv` 含 `HOME`,透传宿主 `HOME` 以便 macOS 钥匙串与 `git`/`gh`/`ssh` 等开发工具正常工作,未继承 `HOME` 时回落到 `CODEX_HOME`;`CODEX_HOME` 始终指向 `<数据目录>/codex` 或 `codex.configDir`,不读宿主 `~/.codex`)。app-server 与 `debug models --bundled` 的 `cwd` 固定为 `CODEX_HOME`,不在宿主家目录启动。
 - app-server 与 `cycle codex` 一律带 `-c cli_auth_credentials_store="file"` 和 `-c mcp_oauth_credentials_store="file"`(登录与 MCP OAuth 凭证均只存在 `$CODEX_HOME` 文件里,不进系统钥匙串);app-server 另带 `-c check_for_update_on_startup=false`,`initialize` 声明 `experimentalApi: true`(plan 模式要用)。
 - Cycle 要的设置一律经 `thread/start`、`thread/resume` 的参数和 `config` 传,不写 `$CODEX_HOME/config.toml`(那个文件归用户)。
 
@@ -67,7 +67,7 @@ Codex 和 agy 的命令前缀规则由 `@cycle/command-permissions` 提供，授
 | `plan`        | Plan mode                    | Create a plan and wait before making changes.          | `on-request`     | `workspace-write`    | `collaborationMode: plan`          |
 | `full-access` | Full access                  | Run without sandbox restrictions or approval prompts.  | `never`          | `danger-full-access` | `cycle/danger`                     |
 
-在 `workspace-write` 相关档位(`default`、`untrusted`、`auto-review`、`plan`)下,当 `denyRead` 非空或 `<cwd>/.agents` 为真实目录(非符号链接)时,线程通过 `config.default_permissions = "cycle"` 启用继承 `:workspace` 的权限档案(且不在线程级再传 `sandbox`,否则 Codex 会忽略该档案):仅放行 `<realpath(cwd)>/.agents/worktree` 与 `<realpath(cwd)>/.agents/notes` 的写权限(跳过符号链接),保留 `.agents/skills`、`.git`、`.codex`、`.aws` 的只读保护,并把 `denyRead`(`secrets.env`、`providers.json`)设为 `none`。Linux 下 `denyRead` 只传入已存在的文件,避免 bubblewrap 为不存在的 `none` 目标在宿主机建出 0 字节挂载点。详见 [决定笔记](../../.agents/notes/2026-11-24-codex-agents-worktree-and-notes-sandbox.md)。
+在 `workspace-write` 相关档位(`default`、`untrusted`、`auto-review`、`plan`)下,当 `denyRead` 非空或 `<cwd>/.agents` 为真实目录(非符号链接)时,线程通过 `config.default_permissions = "cycle"` 启用继承 `:workspace` 的权限档案(且不在线程级再传 `sandbox`,否则 Codex 会忽略该档案):仅放行 `<realpath(cwd)>/.agents/worktree` 与 `<realpath(cwd)>/.agents/notes` 的写权限(跳过符号链接),保留 `.agents/skills`、`.git`、`.codex`、`.aws` 的只读保护,并把 `denyRead`(`secrets.env`、`providers.json`)设为 `none`。Linux 下 `denyRead` 只传入已存在的文件,避免 bubblewrap 为不存在的 `none` 目标在宿主机建出 0 字节挂载点。
 
 ### 子 agent
 
@@ -85,7 +85,7 @@ Codex 和 agy 的命令前缀规则由 `@cycle/command-permissions` 提供，授
 
 ## 自带模型(CYC-300)
 
-Codex 只会说 Responses API。主人自己的模型服务(Anthropic、Google、OpenRouter 等 pi-ai 认识的,或任何 OpenAI/Anthropic 兼容端点)经 daemon 里的回环网关(`packages/model-gateway`,用 pi-ai)交给 Codex。决定和理由见 [决定笔记](../../.agents/notes/2026-11-24-codex-own-models-through-a-pi-ai-gateway.md)。
+Codex 只会说 Responses API。主人自己的模型服务(Anthropic、Google、OpenRouter 等 pi-ai 认识的,或任何 OpenAI/Anthropic 兼容端点)经 daemon 里的回环网关(`packages/model-gateway`,用 pi-ai)交给 Codex。
 
 - 服务商存在 `<数据目录>/providers.json`(0600,含 key)。协议里没有任何答复带 key,只有 `hasKey`。方法:`_cycle/providers/{list,catalog,save,remove}`,变化时广播 `_cycle/providers_changed`。
 - 模型叫 `<服务商 id>/<模型 id>`。daemon 把它们加进 codex 的 `model` 选项(`_meta["cycle/provider"]` 标出服务商),不进选项缓存。
@@ -198,7 +198,7 @@ Codex 指 OpenAI 的 coding agent 命令行(<https://github.com/openai/codex>,Ru
 ### 进程模型
 
 - 一个适配器进程下面一个 `codex app-server` 进程。app-server 本身是多线程(thread)的,一个进程能带多个会话;Cycle 现在是一个 session 一个适配器进程,先照这个来,不为 Codex 另做共享。
-- 很轻:`initialize` 0.17 秒返回,进程 57 MB;开 3 个空线程后 87 MB,没有子进程。【实测,空闲、没跑过模型】对比 Claude 一个空闲进程约 230 MB。所以 **v1 不做空闲释放**(Claude 的决策 0007 是被内存逼出来的),适配器在,app-server 就在;daemon 自己的空闲回收(`agent_reclaimed`)照常整个收走。跑过长会话之后的内存没测,测了再决定。
+- 很轻:`initialize` 0.17 秒返回,进程 57 MB;开 3 个空线程后 87 MB,没有子进程。【实测,空闲、没跑过模型】对比 Claude 一个空闲进程约 230 MB。所以 **v1 不做空闲释放**,适配器在,app-server 就在;daemon 自己的空闲回收(`agent_reclaimed`)照常整个收走。跑过长会话之后的内存没测,测了再决定。
 - 握手:`initialize`(`clientInfo`,`capabilities.experimentalApi: true`),再发 `initialized` 通知。【实测】
 
 ## 2. 安装和登录

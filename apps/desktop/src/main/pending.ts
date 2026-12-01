@@ -270,7 +270,7 @@ export const formAnswerOf = (answer: unknown, asked?: ReadonlySet<string>): Elic
   if (given.action === "decline") return { action: "decline" };
   if (given.action !== "accept" || typeof given.content !== "object" || given.content === null)
     return { action: "cancel" };
-  const content: Record<string, string | number | boolean | string[]> = {};
+  const content: Record<string, string | number | boolean | string[]> = Object.create(null);
   for (const [field, value] of Object.entries(given.content)) {
     if (asked !== undefined && !asked.has(field)) continue;
     if (typeof value === "string" || typeof value === "boolean") content[field] = value;

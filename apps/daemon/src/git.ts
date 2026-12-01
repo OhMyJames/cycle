@@ -1,6 +1,3 @@
-// Git, as the daemon runs it to look at a session's folder: only for a repository the person trusts, since a repository's
-// own configuration can make git run commands (.agents/notes/2026-11-22-files-and-diff-sources.md), and even then with
-// what can be turned off turned off, an environment it is given rather than the daemon's, and a time limit.
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
 

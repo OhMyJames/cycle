@@ -93,7 +93,7 @@ mac-mini 上用同一 Developer ID 团队 `AGKXLGRXJ7` 对发布提交 0.3.6、0
 
 ## 每次全跑
 
-8 个套件每次都全跑,不按改动挑选,也不记录历史耗时:全跑一遍约 35 秒,挑选省下的比维护挑选规则的代价小。理由和被否掉的做法见 [决定笔记](../.agents/notes/2026-11-21-integration-runs-every-suite.md)。`bun run test:integration web` 只跑名字里有 web 的。
+8 个套件每次都全跑,不按改动挑选,也不记录历史耗时:全跑一遍约 35 秒,挑选省下的比维护挑选规则的代价小。`bun run test:integration web` 只跑名字里有 web 的。
 
 ## 界面现象的验收写法
 
@@ -103,7 +103,7 @@ mac-mini 上用同一 Developer ID 团队 `AGKXLGRXJ7` 对发布提交 0.3.6、0
 2. 组件:`bun run test:browser`,在无界面的 Chromium 里跑,2 核 4 GB 下约 111 秒,本机更快。
 3. 其他测试文件:`bun test ./路径`,如 `bun test ./apps/desktop/test/integration/web.integration.ts`。路径必须以 `./` 开头(不带 `./` 时 bun 把它当成名字过滤,可能一个测试都找不到),不能以 `/` 开头、不能含 `..`、不能带 `--` 选项。Loop 会读汇总行:通过数为 0(全部跳过)或读不出汇总行,判未通过;有通过也有跳过算通过。
 
-不能写 `test:real` 系列:没有 token 时它整个跳过、退回码是 0,不能当验收。理由见[决定笔记](../.agents/notes/2026-11-26-loop-exit-code-zero-is-not-always-a-pass.md)。
+不能写 `test:real` 系列:没有 token 时它整个跳过、退回码是 0,不能当验收。
 
 ## 固定等待
 
@@ -166,4 +166,4 @@ PR 上两个作业并行:`check` 约 35 秒,`integration` 连安装约 55 秒,�
 ## 还没做的
 
 - 门禁里的步骤是串行的。类型检查和 lint 加起来约 1 秒,并行没意义;常规测试和界面测试(12 秒、8 秒)并行能省几秒,但 2 核上两个 bun 进程会互相抢,没量过之前不做。
-- 集成测试里最慢的仍然是 Claude 的首次启动(每个 session 一次,约 1.5 秒);后续回合在同一个进程里(决策 0007)。
+- 集成测试里最慢的仍然是 Claude 的首次启动(每个 session 一次,约 1.5 秒);后续回合在同一个进程里。

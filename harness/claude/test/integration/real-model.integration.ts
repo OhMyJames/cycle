@@ -1113,8 +1113,6 @@ test.skipIf(!enabled)(
             (u) => u.sessionUpdate === "_cycle/goal_update",
           );
           for (const g of goals) console.log("REAL goal:", JSON.stringify(g));
-          // SDK 0.3.327 sends active_goal only to a process with CLAUDE_CODE_REMOTE set, which the adapter does not
-          // set (.agents/notes/2026-11-22-claude-goal-not-supported.md). When this starts printing updates, CYCL-121.
           if (goals.length === 0) {
             console.log("REAL goal: not delivered to a local process (CYCL-121)");
             return;

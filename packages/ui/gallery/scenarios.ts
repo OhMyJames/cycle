@@ -77,7 +77,6 @@ export type Scenario = {
   histories?: Record<string, SessionUpdate[]>;
   /** The first session's right panel is open beside the conversation (CYCL-90): the columns at this window's width. */
   sidePanel?: boolean;
-  /** How the account stands (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md). Without it: signed in. */
   account?: AccountStatus;
   /** A message is sent from the open session and refused in these words: the red line under its title bar. */
   fails?: string;

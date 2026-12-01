@@ -1,5 +1,5 @@
 // The languages the interface has, and which one a choice comes to. No React and no DOM: the Electron main process
-// uses it too, for what it says itself (a notification). en-US is the source (decision 0012): a language that lacks a
+// uses it too, for what it says itself (a notification). en-US is the source: a language that lacks a
 // key falls back to it.
 import type { LanguageChoice } from "./api.ts";
 import { createTranslator, type Messages, SOURCE_LOCALE, type Translator } from "./i18n.ts";

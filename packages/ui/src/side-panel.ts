@@ -1,7 +1,3 @@
-// The right panel of each session (CYCL-90): whether it is open, the tabs it has and the one shown. Kept by location
-// and session, as drafts are, so that each session's panel is set out for that session and a restart finds it again
-// (.agents/notes/2026-11-21-right-panel-layout.md). Its width is the window's, not the session's: SplitLayout keeps it.
-// Plain TypeScript, no React and no DOM, so the rules are tested without a page.
 import { browserStorage, type DraftStorage } from "./draft.ts";
 
 /**

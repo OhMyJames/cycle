@@ -340,6 +340,13 @@ export class PrFlow {
 
     try {
       const head = await read("gh pr view", () => this.#d.forge.prHead(at, ref));
+      if (head.ok && (head.state === "CLOSED" || head.state === "MERGED")) {
+        db(store).clearWaits(key);
+        if (head.state === "MERGED")
+          await store.event(key, "pr_merged", { sha: head.sha, outside: true });
+        this.#settled.add(`${key}@${sha}`);
+        return done(head.state === "MERGED" ? "merged" : "closed");
+      }
       const perm = await read("gh api permission", () =>
         this.#d.forge.authorPermission(at, info.author),
       );

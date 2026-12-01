@@ -1,12 +1,3 @@
-// The person's Cycle account: signing in to the SSO, keeping the login, renewing it, and signing out
-// (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md). Only the main process holds it. The page is told how it stands and who is signed
-// in, never a token; the daemon and the agents are told nothing (a service's own credential, exchanged from this one,
-// is CYCL-162's).
-//
-// The refresh token rotates: each renewal makes the one before worthless, and using one twice ends the whole login. So
-// there is one holder (this object), one renewal at a time (the others wait for it), and every renewal is saved before
-// its tokens are used.
-
 import {
   type Attempt,
   allowedEndpoint,

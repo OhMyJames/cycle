@@ -96,7 +96,7 @@ export class IndexUnreadableError extends Error {
 }
 
 /**
- * Which sessions are Cycle's, and what the daemon knows of each (decision 0006). Kept apart from
+ * Which sessions are Cycle's, and what the daemon knows of each. Kept apart from
  * the logs so that listing does not scan them. Written whole, to a temporary file that is then
  * renamed over the old one, so a crash leaves the old index or the new one and never half of one.
  */

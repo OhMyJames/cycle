@@ -1,13 +1,3 @@
-// Role Profiles: what a role of the loop is, in one file per role (`cloud/loop/roles/<id>.md`). The YAML header says
-// what the role produces, what it may touch and which agent runs it; the body is the role's standing instructions.
-// What one task gives it (the work item, the diff), the shape of its answer and how that answer is read stay in code:
-// a profile can change how a role works, not what the loop does with the result. Why: see
-// .agents/notes/2026-11-28-loop-role-profiles-and-executors.md.
-//
-// Only the fields the loop uses are accepted; an unknown one fails the start, so a field that does nothing cannot
-// look like it does something. The directory is inside the auto-merge floor (guard/floor.ts) and outside biome
-// (biome.json), whose Markdown formatting flattens indented YAML in a header.
-
 import { readFileSync } from "node:fs";
 import { z } from "zod";
 import type { SessionRole } from "./types.ts";

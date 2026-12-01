@@ -47,7 +47,7 @@ export type ToolItem = InTurn & {
    * keeps it only when it matches the protocol's schema; the model still reads it field by field (`toolFacts`).
    */
   result?: unknown;
-  /** The sub-agent this call started (the Agent tool), as its `subagent_update`s have told it (decision 0014). */
+  /** The sub-agent this call started (the Agent tool), as its `subagent_update`s have told it. */
   subagent?: Subagent;
   /**
    * The agent said it was going, or done: it ran, or began to. A call that only ever waited (for a permission) has not;
