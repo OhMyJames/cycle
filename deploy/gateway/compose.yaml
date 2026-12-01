@@ -60,3 +60,12 @@ services:
       resources:
         limits:
           memory: 512m
+
+# Fixed subnet so the host's Caddy can allow exactly this network to reach plan.ops.shrimpdot.ai
+# (plan.caddy only serves 10.214.0.0/16 and loopback; the container otherwise gets a 404).
+# Keep in sync with the @overlay allowlist in infrastructure/hosts/infra-sgp/caddy/deploy/plan.caddy.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 192.168.250.0/28
