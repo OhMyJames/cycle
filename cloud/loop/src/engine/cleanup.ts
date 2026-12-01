@@ -27,9 +27,21 @@ export async function runCleanup(input: {
   for (const run of await store.all()) {
     if (run.cleanedAt !== null) continue;
     if (run.phase !== "done" && run.phase !== "blocked") continue;
+    if (active.has(run.key)) continue;
+    // A run that was imported from another Loop has no workspace here (nothing to remove), only a PR that may since
+    // have been merged: it is settled so that it stops reading as waiting for review.
+    if (run.worktree === null && run.phase === "done") {
+      try {
+        await settleMerged(deps, flows[run.kind], run);
+      } catch (error) {
+        log(
+          `cleanup of ${run.key} failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      continue;
+    }
     // A blocked run without a worktree still has to leave "blocked" once its ticket is Done or Canceled.
     if (run.worktree === null && run.phase !== "blocked") continue;
-    if (active.has(run.key)) continue;
     try {
       await cleanupOne(deps, flows[run.kind], run, run.worktree);
     } catch (error) {
@@ -86,6 +98,24 @@ async function cleanupOne(
   if (done === "keep") return;
   if (done !== "remove") return note(done.note);
   return removeWorktree(deps, flow, run, worktree, note);
+}
+
+/**
+ * A Done run with a pull request and no worktree (one imported into this Loop): once the PR is merged there is nothing
+ * left to remove, so it is marked cleaned. A run without a PR (Canceled and put down) is not touched, and a PR still
+ * open is waited for; one closed unmerged is noted once, as for a run that has a worktree.
+ */
+async function settleMerged(deps: Deps, flow: Flow, run: RunRecord): Promise<void> {
+  if (run.kind !== "dev" || run.dev.prUrl === null) return;
+  const done = await flow.whenDone(run);
+  if (done === "keep") return;
+  if (done !== "remove") {
+    if (run.cleanupNote === done.note) return;
+    await deps.store.event(run.key, done.note);
+    await deps.store.save({ ...run, cleanupNote: done.note });
+    return;
+  }
+  await deps.store.save({ ...run, cleanedAt: deps.clock.now().toISOString(), cleanupNote: null });
 }
 
 /** A blocked run with no worktree left: only its phase needs to follow the ticket. */

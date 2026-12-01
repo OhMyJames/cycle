@@ -1597,6 +1597,45 @@ test("Done with the PR closed unmerged: one event, nothing removed", async () =>
   expect((await s.store.load("CYC-1"))?.cleanedAt).toBeNull();
 });
 
+const importedDone = async (s: ReturnType<typeof setup>) => {
+  await doneRun(s);
+  const run = await s.store.load("CYC-1");
+  if (run === undefined) throw new Error("no run");
+  // As a run imported from another Loop: its workspace stayed on the old machine.
+  await s.store.save(
+    applyPatch(run, {
+      worktree: null,
+      localBranch: null,
+      dev: { prUrl: "https://example.com/pr/1" },
+    }),
+  );
+};
+
+test("a Done run imported without a worktree is marked cleaned once its PR is merged, with nothing removed", async () => {
+  const s = setup([ready({ columnId: 24 })], { dev: [], qa: [] });
+  s.world.prState = "MERGED";
+  await importedDone(s);
+  await s.pipeline.step();
+  expect(removals(s)).toEqual([]);
+  expect((await s.store.load("CYC-1"))?.cleanedAt).not.toBeNull();
+});
+
+test("a Done run imported without a worktree waits while its PR is open, and notes one closed unmerged once", async () => {
+  const open = setup([ready({ columnId: 24 })], { dev: [], qa: [] });
+  open.world.prState = "OPEN";
+  await importedDone(open);
+  await open.pipeline.step();
+  expect((await open.store.load("CYC-1"))?.cleanedAt).toBeNull();
+
+  const closed = setup([ready({ columnId: 24 })], { dev: [], qa: [] });
+  closed.world.prState = "CLOSED";
+  await importedDone(closed);
+  await closed.pipeline.step();
+  await closed.pipeline.step();
+  expect((await kindsOf(closed)).filter((k) => k === "cleanup_skipped_unmerged")).toHaveLength(1);
+  expect((await closed.store.load("CYC-1"))?.cleanedAt).toBeNull();
+});
+
 const blockedRun = async (s: ReturnType<typeof setup>) => {
   await doneRun(s);
   const run = await s.store.load("CYC-1");
