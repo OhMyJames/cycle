@@ -246,6 +246,16 @@ describe("the dictionary", () => {
     ).toBe(true);
     expect(
       EVENTS.loop_ticket_acted.safeParse({
+        action: "to_todo",
+        surface: "drawer",
+        result: "not_found",
+      }).success,
+    ).toBe(true);
+    expect(EVENTS.loop_intents_retried.safeParse({ result: "not_found", retried: 0 }).success).toBe(
+      true,
+    );
+    expect(
+      EVENTS.loop_ticket_acted.safeParse({
         action: "return",
         surface: "card",
         result: "ok",

@@ -1227,7 +1227,7 @@ export type LoopChatResult = {
     locationId?: string;
 };
 export type LoopAction = "approve" | "return" | "to_backlog" | "to_todo";
-export type LoopActFailure = "unconfirmed" | "no_server" | "forbidden" | "conflict" | "not_allowed" | "invalid_verify" | "offline" | "refused";
+export type LoopActFailure = "unconfirmed" | "no_server" | "forbidden" | "conflict" | "not_allowed" | "not_found" | "invalid_verify" | "offline" | "refused";
 export type LoopActResult = {
     kind: "ok";
 } | {

@@ -51,3 +51,12 @@ test("the Chinese catalog has every key of the source, with the same placeholder
   }
   expect(wrong).toEqual([]);
 });
+
+test("loop.fail.not_found exists in both catalogs and differs from loop.fail.not_allowed", () => {
+  const en = enUS as Record<string, Message>;
+  const zh = zhCN as Record<string, Message>;
+  expect(en["loop.fail.not_found"]).toBeDefined();
+  expect(zh["loop.fail.not_found"]).toBeDefined();
+  expect(en["loop.fail.not_found"]).not.toBe(en["loop.fail.not_allowed"]);
+  expect(zh["loop.fail.not_found"]).not.toBe(zh["loop.fail.not_allowed"]);
+});

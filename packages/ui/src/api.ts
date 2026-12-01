@@ -1755,6 +1755,7 @@ export type LoopActFailure =
   | "forbidden"
   | "conflict"
   | "not_allowed"
+  | "not_found"
   | "invalid_verify"
   | "offline"
   | "refused";
