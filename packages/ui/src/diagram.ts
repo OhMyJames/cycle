@@ -1,13 +1,3 @@
-// A ```mermaid fence from an agent, drawn as a picture. The source is untrusted (docs/desktop.md), so:
-// - Mermaid runs with securityLevel "strict" (labels are sanitized, click handlers and links in a diagram are off) and
-//   with no HTML labels; a diagram's own `%%{init}%%` or front matter cannot turn either back on (`secure` below).
-// - What Mermaid draws never becomes part of the page. It is shown as an <img> of a data URL, and an SVG drawn as an image
-//   runs no script and loads nothing, whatever is in it. The page's CSP (no connections, images only from itself and
-//   data:) holds while Mermaid lays the diagram out.
-// - Mermaid itself is loaded the first time a diagram is drawn, not at startup.
-// The colours are the page's tokens, read when the diagram is drawn: a diagram is drawn once per light and dark.
-// Why this and not Streamdown's mermaid plugin: .agents/notes/2026-11-22-mermaid-diagrams-as-images.md.
-
 export type DiagramScheme = "light" | "dark";
 
 export type Drawn =

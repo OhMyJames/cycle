@@ -1,11 +1,6 @@
 import type { Session, WebContents, WebContentsView } from "electron";
 
 /**
- * The built-in browser (CYC-99): one WebContentsView on a session of its own, for previewing a development server on
- * this computer. Why it is built this way: .agents/notes/2026-11-28-built-in-browser-is-an-isolated-localhost-view.md.
- */
-
-/**
  * What is and is not filtered: top-level navigations, redirects, frame navigations, new windows, downloads and
  * permissions. Subresources a localhost page loads (scripts, images, fetches to other sites) are NOT filtered, so the
  * promise is "only localhost can be opened here", not "the page can reach nothing else".

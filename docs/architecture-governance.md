@@ -36,7 +36,7 @@
 
 Loop 的节点和整单验证现在各创建一次 verificationPass。每次验证独享结果缓存、隔离目录和超时配置，节点重试事件带 nodeId。目标 bun test 的退出码、跳过计数和证据说明在 criteria.ts 一处判定。整单测试层和工单验收条件仍由各自调用方选择。
 
-Codex 与 agy 曾以互不导入为由复制审批前缀函数。迁移前比较了实现和测试，去除注释、空白后实现一致，测试样例完全一致。共享包只提供纯函数，两个适配器保留各自的权限请求与会话级测试。见[审批规则所有权决定](../.agents/notes/2026-11-27-shared-command-prefix-policy.md)。
+Codex 与 agy 曾以互不导入为由复制审批前缀函数。迁移前比较了实现和测试，去除注释、空白后实现一致，测试样例完全一致。共享包只提供纯函数，两个适配器保留各自的权限请求与会话级测试。
 
 埋点门禁按 AST 的 typeOnly 信息检查页面导入。事件字典可以出现在类型位置，混合导入、重导出值、动态加载、相对路径直达 analytics 和直接加载 PostHog 都有回归覆盖。
 
@@ -63,7 +63,7 @@ Electron 通知由 BackgroundNotifications 管理窗口检查、保活、释放�
 
 ## 相似实现的处置与待确认事项
 
-- **保留旧存储读取。** Loop 的 db/import 使用 RunStore 导入存量文件，openStore 在数据库尚未建立时仍服务统计与 dry-run。撤掉旧实现需要已有部署完成导入的证据。见[存储决定](../.agents/notes/2026-11-27-loop-state-in-sqlite.md)。
+- **保留旧存储读取。** Loop 的 db/import 使用 RunStore 导入存量文件，openStore 在数据库尚未建立时仍服务统计与 dry-run。撤掉旧实现需要已有部署完成导入的证据。
 - **保留分层状态。** daemon 的 pending 决定请求是否已结算，桌面的 PendingStore 决定向哪个连接和窗口展示，UI store 保存渲染状态。强行共享对象会把断线重连、历史重放和窗口寿命混到一起。
 - **待确认离线 Harness 导航契约。** 桌面的 BUILTIN_HARNESSES 会在尚无连接时显示内置项，在线列表还要接纳新版 daemon 广告的 agent。直接删除静态列表会改变离线体验；让 renderer 导入 daemon 清单会穿透进程边界。现有优先级由桌面实现规定。待确认是否引入构建时元数据或扩展 bridge，让桌面在离线时也能读同一来源。
 - **保留不同的插件命令契约。** agy 和 Codex 插件命令分别处理 stdout、stderr 和退出状态，Claude 插件驱动另有诊断处理。两份短命令执行代码相同，但搬进 line-rpc 会混淆短命令与双向通信的所有权。单独新增进程包的收益有限，后续出现第三个同契约调用方时再评估。

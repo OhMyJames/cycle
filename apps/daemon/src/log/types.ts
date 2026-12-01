@@ -24,7 +24,7 @@ export type ReadRange = {
 };
 
 /**
- * One session's history. The storage behind it can change (decision 0002); the daemon depends on
+ * One session's history. The storage behind it can change; the daemon depends on
  * this and not on files.
  *
  * Single writer: the daemon is the only thing that appends, and appends are made one at a time in

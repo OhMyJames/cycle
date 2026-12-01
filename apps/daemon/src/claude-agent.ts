@@ -76,10 +76,6 @@ export const locateClaudeBinary = ():
     : { source: "missing" };
 };
 
-/**
- * What a new Claude session is set to before the person's own defaults (agents.ts `newSession`): Sonnet at medium effort,
- * with Opus as its advisor. The owner chose these on 2026-11-24 (.agents/notes/2026-11-24-claude-advisor.md).
- */
 export const CLAUDE_NEW_SESSION = { model: "sonnet", effort: "medium", advisor: "opus" } as const;
 
 export const CLAUDE_CONFIG_SCHEMA = {
@@ -188,7 +184,7 @@ export const claudeHarness: Harness = {
       usesLoopRole: true,
       // In the executable, the Claude binary shipped beside it must be there: say so now, not on the first prompt.
       available: () => claudeExecutable() === undefined || existsSync(claudeExecutable() as string),
-      // Each session has a process of its own once it is made (decision 0014): 0 when warmStart is off (never unlimited).
+      // Each session has a process of its own once it is made: 0 when warmStart is off (never unlimited).
       maxAhead: () => {
         const runtime = claudeEffectiveRuntime(config.claude, agentSettings).values;
         return runtime.warmStart ? runtime.maxWarm : 0;

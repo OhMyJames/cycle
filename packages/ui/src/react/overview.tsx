@@ -1,7 +1,3 @@
-// The Overview tab of the right panel (CYCL-88): what the open session is doing besides its turns, read from what the
-// daemon replays, so it is the same after a restart. From where it runs to what it is doing: the location, the goal
-// (only when one is set), the context window, the todo list, the background, what is scheduled. The blocks with nothing to
-// show are a line each at the end, saying why; what the agent does not report is said, not made up (.agents/notes/2026-11-22-overview-sources-and-layout.md).
 import { Button } from "@ui-sdk/react/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible";
 import { type ReactNode, useCallback, useId, useMemo } from "react";
@@ -220,7 +216,6 @@ export function Overview() {
     (row) => row.state !== "completed" && row.state !== "failed" && row.state !== "stopped",
   );
   const ended = background.filter((row) => !running.includes(row));
-  // Unknown is not counted as working (.agents/notes/2026-11-20-background-roster.md).
   const working = running.filter((row) => row.state === "running").length;
   const goal = conversation.goal;
   const away = state !== undefined && state !== "connected";

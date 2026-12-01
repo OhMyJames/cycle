@@ -452,8 +452,6 @@
   color: var(--ui-muted-foreground);
 }
 
-/* The sign-in page (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md): the whole window until someone is signed in. One card in the
-   middle of the window's own colour, as quiet as the rest: a title, a line of what happens, one action. */
 [data-slot="sign-in"] {
   display: grid;
   grid-template-rows: auto 1fr;

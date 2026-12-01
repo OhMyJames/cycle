@@ -12,7 +12,7 @@
 
 ## 原则
 
-- **硬路径底线 + 其余路径按实质风险判断**：改到 `cloud/loop/src/supervisor/`、`cloud/loop/src/guard/`、`REVIEW.md` 或 `.github/` 的 PR，无论 LLM 评审结论为何，代码层都会强制升级给人合并（见 `cloud/loop/src/guard/floor.ts` 与 `.agents/notes/2026-11-27-loop-path-floor.md`）。其余路径由评审按实质内容判断；若改动实质性削弱了安全边界、CI 门禁、权限策略或评审标准，必须判为 `escalate`（若为明显可修复错误则判 `reject`）。
+- **硬路径底线 + 其余路径按实质风险判断**：改到 `cloud/loop/src/supervisor/`、`cloud/loop/src/guard/`、`REVIEW.md` 或 `.github/` 的 PR，无论 LLM 评审结论为何，代码层都会强制升级给人合并（见 `cloud/loop/src/guard/floor.ts`）。其余路径由评审按实质内容判断；若改动实质性削弱了安全边界、CI 门禁、权限策略或评审标准，必须判为 `escalate`（若为明显可修复错误则判 `reject`）。
 - **宁保守，不放水**：有可修复的 blocker/major 缺陷就判 `reject` 并给出明确修复意见；对安全边界、范围或设计取舍有需要人判断的合理怀疑，就判 `escalate` 并写明具体原因；不要靠猜测放行 `merge`。
 - **先核查再下结论**：不得只看 diff 片段下结论，必须结合完整变更文件、相关调用方与测试代码核实。
 - **评审会话只读**：评审会话不得编辑、创建、删除文件，不得提交代码，不得直接操作 GitHub；结论由 Loop 写成 PR 评论并执行后续动作。

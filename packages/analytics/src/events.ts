@@ -1,10 +1,3 @@
-// The dictionary of what the app reports about how it is used. Nothing else is sent: `track` drops an event that is
-// not here, and a property that is not in its schema.
-//
-// The rule that shapes every schema: a property is a number, a boolean, or one of a fixed list of words. Never a
-// string the user or an agent wrote (a prompt, a path, a title, a command, a message, a repository). So there is no
-// `z.string()` in this file, and a new one needs a decision (.agents/notes/2026-11-19-product-analytics-posthog.md).
-
 import { z } from "zod";
 
 const count = z.number().int().min(0);
@@ -294,7 +287,6 @@ export const EVENTS = {
   /** A session was deleted together with a worktree that held work nothing else had: the person said to discard it. */
   worktree_discarded: o({}),
 
-  // ---- the account (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md): never who, only how it went ----
   /**
    * The sign-in page was shown: nobody had signed in here (`new`), after a sign-out, after 30 days without reaching
    * the provider (`expired`), or the provider refused the login at the start (`revoked`).
@@ -414,11 +406,6 @@ export const EVENTS = {
   session_deleted: o({}),
   session_config_changed: o({ setting: z.enum(["mode", "model", "effort", "advisor", "other"]) }),
   agent_defaults_saved: o({ agent }),
-  /**
-   * Hot-reloadable runtime settings saved for an agent (CYCL-232). Never sends setting keys or values, but one:
-   * `skip_permissions`, whether after the save the agent skips every permission prompt (agy's switch), to know how
-   * many run an agent that asks nothing (.agents/notes/2026-11-24-agy-skip-permissions.md).
-   */
   agent_runtime_settings_saved: o({
     agent,
     location: location,

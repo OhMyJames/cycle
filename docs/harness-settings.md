@@ -9,8 +9,6 @@
 > 2. **Claude（`claude` CLI）**：在隔离 `CLAUDE_CONFIG_DIR` + `HOME` 下，`claude auth status --json` 明确返回 `loggedIn: false` 且作用域严格隔离于宿主 `~/.claude`（macOS 钥匙串条目按 `CLAUDE_CONFIG_DIR` 隔离）；非 TTY 管道下 `BROWSER=/usr/bin/true claude auth login --claudeai` 稳定输出 `https://claude.com/cai/oauth/authorize?...` 与 `Paste code here if prompted > ` 提示；`claude auth logout` 干净退出（exit 0）。
 > 3. **Antigravity（`agy` CLI）**：隔离 `HOME` 未登录时 `agy models` 实测约 `1.55s`（exit 1，`Error: Please sign in to view available models...`），设置 15s 超时 + 45s 短 TTL 内存缓存（`forceRefresh` 绕过、登出/登录完成立即失效）；非 TTY 管道下 `BROWSER=/usr/bin/true agy acp --login` 稳定输出 `https://accounts.google.com/o/oauth2/auth?...` 与粘贴提示；`agy acp` 原生 `logout` RPC 返回 `{}`，全程不触碰任何 token 文件。
 
-对应决定笔记：[2026-11-23-harness-settings-account-login-and-runtime-config.md](../.agents/notes/2026-11-23-harness-settings-account-login-and-runtime-config.md)（部分取代 [2026-11-22-claude-config-status-not-values.md](../.agents/notes/2026-11-22-claude-config-status-not-values.md)，后者关于“只返回变量名、变量名不进埋点、mtime 提示、重启沿用 `--wait/--force`、拒绝 API Key 上线路”的规则继续有效）。
-
 > **2026-11-24 更新**:本文的 "Account & Usage" 一节(账号状态、登录登出、套餐用量)已从 Harness 页挪到设置页的 **Model providers → Subscriptions**(见 [desktop.md](desktop.md)),Harness 页只留可用性提示、Session defaults、Agent settings、Runtime。下文按挪动前的写法保留,行为不变。
 
 ## 1. 背景与目标
@@ -41,7 +39,7 @@ Cycle 目前已支持 3 个 agent（`claude`、`codex`、`agy`），后续还会
        - `agy`：`accounts.google.com`
      - **禁止静默自动 `shell.openExternal`**：弹窗中清晰展示即将打开的域名，由用户主动点击按钮打开浏览器。
    - **永远保留复制 `cycle login <agent>` 命令作为兜底**：Claude / agy 的 `"code"` 模式解析 CLI stdout，尤其 `agy` 会后台自动升级。任何解析失败、超时或错误时，UI 直接退回可复制命令路径，确保不阻塞登录。
-   - **`agy` 硬红线不变**：绝不读取、解析、存储或转发 `agy` 的 OAuth token 文件；仅驱动 `agy acp --login` 与 `agy acp` `logout` RPC（见 [2026-11-23-agy-terms-distribution-and-telemetry.md](../.agents/notes/2026-11-23-agy-terms-distribution-and-telemetry.md)）。
+   - **`agy` 硬红线不变**：绝不读取、解析、存储或转发 `agy` 的 OAuth token 文件；仅驱动 `agy acp --login` 与 `agy acp` `logout` RPC。
    - **与 ACP `auth/*` 的关系**：当前 [protocol.md](protocol.md) 写明 L1 不使用 ACP 原生 `auth/*`。Phase 1 实施前会先更新 `docs/protocol.md`，明确引入 `_cycle/agent_auth/*` 作为 Cycle 面向多 agent 账号管理的自有 L1 扩展，不改变 ACP 会话层约定。
 3. **只管 Cycle 托管配置，不碰 agent 原生配置与宿主目录**：
    - 不提供“切换到本机已有 `~/.claude` / `~/.codex` / `~/.gemini` 登录”的 UI 选项；始终默认使用 `<dataDir>/<id>` 隔离目录（用户手改 `config.json` 时只读标注为自定义）。
@@ -134,7 +132,7 @@ flowchart TD
    - 复用 §10 的 `configSchema` 风格（封闭版本化 JSON Schema 子集，见 §5.4），由扩充后的 `ConfigForm` 统一渲染，每项显示生效时机说明并支持“恢复默认/继承”：
      - **Claude**：`warmStart`（boolean）、`maxWarm`（integer 1–10，`_meta["cycle/enabledWhen"]` 依赖 `warmStart === true`）、`progressSummaries`（boolean）。
      - **Codex**：当前 schema 无属性，不渲染该组。
-     - **Antigravity**：`sandbox`（boolean，关掉标 `_meta["cycle/danger"]: true` 警示安全影响）、`telemetry`（boolean，默认 `true`，遵循既有决定笔记不静默关闭；关闭时传 `--disable-telemetry`）。
+     - **Antigravity**：`sandbox`（boolean，关掉标 `_meta["cycle/danger"]: true` 警示安全影响）、`telemetry`（boolean，默认 `true`；关闭时传 `--disable-telemetry`）。
    - 遇到新版 daemon 返回的不认识的字段类型时，降级为只读文本展示，不报错、不丢值。
 
 4. **Runtime（运行信息，原 Host configuration；只读诊断，不经 UI 修改）**

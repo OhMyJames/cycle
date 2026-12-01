@@ -127,7 +127,7 @@ export const registerPrompts = (
     const session = await core.session(params.sessionId);
     // A turn that could not be written down is not started: it would be lost on the next restart.
     if (session.historyError !== undefined) throw logUnavailable(session.id, session.historyError);
-    // Refused whole, before anything is started or written: a block is never dropped (decision 0010).
+    // Refused whole, before anything is started or written: a block is never dropped.
     const problem = checkPrompt(
       params.prompt,
       core.definition(session.entry.agent).promptCapabilities,

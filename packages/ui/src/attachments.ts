@@ -2,12 +2,11 @@
 // What an agent sends is untrusted: an image is shown only if it is one of a few types, is base64, and is of a size the
 // page can hold; anything else is a line of text saying what it was. A file is only ever named, never shown.
 
-/** The types every Claude-class model takes (docs/decisions/0010). SVG is not one: it is code, not a picture. */
 export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
 export type ImageType = (typeof IMAGE_TYPES)[number];
 
 /**
- * What a prompt may carry. This mirrors `PROMPT_LIMITS` of `@cycle/protocol` (decision 0010), which the daemon enforces:
+ * What a prompt may carry. This mirrors `PROMPT_LIMITS` of `@cycle/protocol`, which the daemon enforces:
  * the copy is here only to tell the person at once, before anything is sent. Decoded bytes.
  */
 export const ATTACHMENT_LIMITS = {
@@ -49,11 +48,6 @@ export const viewOfImage = (block: { [key: string]: unknown }): ImageView => {
   return { ok: true, src: `data:${type};base64,${data}`, type, bytes, name };
 };
 
-/**
- * What an attached file is sent as (.agents/notes/2026-11-22-attach-any-file.md): an image (ACP `image`), or, when the
- * agent takes embedded context, a text file (a `resource` with `text`) or a PDF (a `resource` with a base64 `blob`).
- * Anything else is refused before it is sent. These are also the words analytics counts with, never a name.
- */
 export type AttachmentKind = "image" | "text" | "pdf";
 
 /** What the agent of the session takes: images (`promptCapabilities.image`), files (`embeddedContext`). */

@@ -1,6 +1,3 @@
-// The interface's tests run in a real browser (Chromium, headless, through Playwright): real layout, focus, selection and
-// key events, which happy-dom only imitated. `bun run test:browser`, and CI's browser job: not the pre-commit gate (see
-// .agents/notes/2026-11-21-interface-tests-in-a-real-browser.md).
 import { availableParallelism } from "node:os";
 import { playwright } from "@vitest/browser-playwright";
 import { defineConfig } from "vitest/config";
