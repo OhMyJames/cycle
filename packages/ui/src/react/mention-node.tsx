@@ -2,7 +2,7 @@
 // writes as the `@path` text that the draft and the message say, so only the editor knows it is a block (CYC-358).
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/react/tooltip";
-import { DecoratorNode, type LexicalNode, type NodeKey, type SerializedLexicalNode } from "lexical";
+import { DecoratorNode, type NodeKey, type SerializedLexicalNode } from "lexical";
 import { createElement, type HTMLAttributes, type ReactNode } from "react";
 import { mentionText } from "../draft.ts";
 import { sessionChipText } from "../mention.ts";
@@ -151,6 +151,3 @@ export class MentionNode extends DecoratorNode<ReactNode> {
 
 export const $createMentionNode = (path: string, kind: MentionKind, name?: string): MentionNode =>
   new MentionNode(path, kind, name);
-
-export const $isMentionNode = (node: LexicalNode | null | undefined): node is MentionNode =>
-  node instanceof MentionNode;

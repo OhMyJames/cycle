@@ -1,6 +1,7 @@
 // Asks the open conversation to bring one of its items into view (CYCL-88): the Overview's todo list or a background
 // task goes back to where it began. A request, not state: each is answered once, by the conversation of that session.
 // Plain TypeScript: the conversation and the card that holds the item listen.
+import { listenerSet } from "./listeners.ts";
 
 export type RevealRequest = {
   /** `locationId:sessionId`. */
@@ -15,13 +16,13 @@ export type RevealRequest = {
 const channel = () => {
   let current: RevealRequest | undefined;
   let serial = 0;
-  const listeners = new Set<() => void>();
+  const listeners = listenerSet();
   return {
     /** Brings an item of a session into view, and marks it for a moment. */
     request(sessionKey: string, itemId: string): number {
       serial += 1;
       current = { sessionKey, itemId, serial };
-      for (const listener of [...listeners]) listener();
+      listeners.emit();
       return serial;
     },
     /** The request still being answered: the item not yet found. A view that mounts meanwhile reads it here. */
@@ -30,10 +31,7 @@ const channel = () => {
     done(serial: number): void {
       if (current?.serial === serial) current = undefined;
     },
-    subscribe(listener: () => void): () => void {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    subscribe: listeners.subscribe,
   };
 };
 

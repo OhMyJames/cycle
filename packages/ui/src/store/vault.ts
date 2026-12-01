@@ -1,7 +1,7 @@
 // Each location's vault (docs/protocol.md §6 "环境"): the keys of its `secrets.env`. Only names are read; a value is on
 // its way to the daemon when it is set and nothing here keeps one.
 import type { VaultAnswer } from "../api.ts";
-import { answered, messageOf, type StoreKit } from "./core.ts";
+import { answered, readInto, type StoreKit } from "./core.ts";
 
 const sorted = (keys: readonly string[]): string[] => [...keys].sort();
 
@@ -13,20 +13,10 @@ export class VaultSlice {
   }
 
   /** Reads the location's keys into the state; why it could not is kept there too. */
-  load = async (locationId: string): Promise<void> => {
-    try {
-      const keys = sorted(await this.#kit.bridge.listVault(locationId));
-      this.#kit.set((s) => ({ vault: { ...s.vault, [locationId]: { keys } } }));
-    } catch (error) {
-      this.#kit.set((s) => ({
-        vault: {
-          ...s.vault,
-          // What was read before stays on screen under the error: it is still the last that is known.
-          [locationId]: { ...s.vault[locationId], error: messageOf(error) },
-        },
-      }));
-    }
-  };
+  load = (locationId: string): Promise<void> =>
+    readInto(this.#kit, "vault", locationId, async () => ({
+      keys: sorted(await this.#kit.bridge.listVault(locationId)),
+    }));
 
   /** Adds the key or replaces its value. */
   set = async (locationId: string, key: string, value: string): Promise<VaultAnswer> => {

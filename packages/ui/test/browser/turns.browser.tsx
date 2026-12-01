@@ -760,8 +760,8 @@ test("a long code block shown whole at the end of a conversation leaves the view
   await settle();
   await waitFor(() => expect(log.scrollHeight - log.scrollTop - log.clientHeight).toBeLessThan(2));
   const top = log.scrollTop;
-  // The browser kept something it picked in place as the block grew, and the view went 42px down with it (CYC-535). Only
-  // the gallery's `markdown-expand` shows the jump, so this asks too that, as the block opens, nothing is kept in place.
+  // The browser kept something it picked in place as the block grew, and the view went 42px down with it (CYC-535). This
+  // asks too that, as the block opens, nothing is kept in place.
   more.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
   expect(getComputedStyle(log).overflowAnchor).toBe("none");
   await user.click(more);
@@ -2519,7 +2519,7 @@ test("while the daemon drains for its update, the box says so with the time it w
       draining: { version: "0.3.9", forceAt: "2026-11-28T10:30:00Z" },
     }),
   );
-  await waitFor(() => expect(hint()?.textContent).toContain("Cycle is updating"));
+  await waitFor(() => expect(hint()?.textContent).toContain("Cycle restarts to update"));
   expect(hint()?.textContent).toContain("messages sent now go out after the restart");
   expect(hint()?.textContent).toMatch(/by .*\d.* at the latest/);
   // A message the daemon holds for the restart is shown as queued.

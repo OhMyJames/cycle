@@ -13,7 +13,7 @@ import {
 import { type ReactElement, useState } from "react";
 import { afterEach, expect, test } from "vitest";
 import { userEvent } from "vitest/browser";
-import { markdownOf } from "../../src/composer-markdown.ts";
+import { markdownOf } from "../../src/react/composer-markdown.ts";
 import { type InputKey, MarkdownInput } from "../../src/react/markdown-input.tsx";
 
 afterEach(cleanup);

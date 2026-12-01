@@ -864,6 +864,7 @@ export function Composer({
                   data-variant="ghost"
                   data-kind="composer-plus"
                   disabled={!enabled}
+                  focusableWhenDisabled
                   onClick={() => picker.current?.click()}
                 >
                   <PlusIcon size={14} />
@@ -933,6 +934,7 @@ export function Composer({
                 data-kind="round"
                 data-action="send"
                 disabled={!canSend}
+                focusableWhenDisabled
                 onClick={() => void send(steers, "button")}
               >
                 <SendIcon size={14} />
@@ -946,6 +948,7 @@ export function Composer({
                 data-kind="round"
                 data-action="stop"
                 disabled={!connected}
+                focusableWhenDisabled
                 onClick={() => void store.cancel(sessionTarget)}
               >
                 <StopIcon size={10} />

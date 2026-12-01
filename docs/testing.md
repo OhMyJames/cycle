@@ -37,6 +37,14 @@
 | package | 打包后的应用在干净的环境里(没有 bun、node、仓库)找到自带的 daemon 和 Claude,启动 daemon,窗口显示已连接;页面被锁住(CSP、没有 Node、桥接只有约定的方法)                                                    | 90 秒  |
 | web     | 构建出的页面在无界面的 Chromium 里,浏览器自己的鼠标键盘:连接、建会话、打字和粘贴 Markdown、聊天、回答权限(工具真的运行)、重载;后面是真的 daemon、Claude 适配、SDK 和模拟 API                             | 150 秒 |
 
+## 性质测试(packages/ui)
+
+`packages/ui/test/*.property.test.ts` 用 fast-check 对纯逻辑跑随机输入：会话 reducer(任意 `session/update` 序列，含不带 status 的部分更新)、命令标签(sed 的各种写法)、流式 Markdown 修补、ANSI 尾部与全文、右侧面板的存取。每条性质的注释写着它防的是哪次修过的 bug。生成器在 `test/arbitraries.ts`。
+
+- 门禁里每条跑 300 次，种子随机：失败时 fast-check 打印 `seed` 和缩小后的反例，用它复现，再决定是代码错(修代码)还是性质写错(改性质)，不要只换种子重跑。
+- 深跑：`FC_RUNS=20000 bun test test/*.property.test.ts`(在 `packages/ui` 下，约 1 秒)。改了这些模块，提交前跑一次。
+- 性质测试不是证明：它找反例，找不到不等于成立。
+
 ## macOS 签名包更新验收
 
 用已登录图形桌面的 Apple 芯片测试账号串行执行。安装和替换都发生在临时目录。重启走 Launch Services，会使用该账号的 Electron 偏好设置。测试临时给登录会话设置 `CYCLE_HOME`、`CYCLE_UPDATE_URL` 和 `CYCLE_ANALYTICS=off`，退出时恢复原值。

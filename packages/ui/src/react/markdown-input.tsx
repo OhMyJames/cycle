@@ -38,7 +38,7 @@ import {
   NODES,
   setMarkdown,
   TRANSFORMERS_FOR_COMPOSER,
-} from "../composer-markdown.ts";
+} from "./composer-markdown.ts";
 import { $createMentionNode } from "./mention-node.tsx";
 
 export type InputKey = "enter" | "up" | "down" | "right" | "tab" | "escape";

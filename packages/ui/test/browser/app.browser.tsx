@@ -1689,8 +1689,11 @@ test("a daemon that does not queue is not sent a message while the agent works, 
     version: 1,
   });
   await write(box, "next");
-  const send = (await screen.findByRole("button", { name: "Send" })) as HTMLButtonElement;
-  expect(send.disabled).toBe(true);
+  // Unavailable, and still reached by Tab, so its tip can say what it is (a natively disabled button cannot be).
+  const send = await screen.findByRole("button", { name: "Send" });
+  expect(send.getAttribute("aria-disabled")).toBe("true");
+  expect(send.tabIndex).toBe(0);
+  send.click();
   await press(box, "Enter");
   expect(named("prompt")).toHaveLength(0);
   expect(document.querySelector('[data-slot="composer-placeholder"]')).toBeNull();

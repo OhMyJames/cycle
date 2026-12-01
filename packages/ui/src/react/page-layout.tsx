@@ -185,9 +185,9 @@ export function PageGroup({
         <div data-slot="page-group-head">
           {title !== undefined ? (
             <h3 data-slot="page-group-title">{title}</h3>
-          ) : (
+          ) : lead !== undefined ? (
             <p data-slot="page-group-lead">{lead}</p>
-          )}
+          ) : null}
           {action}
         </div>
       ) : null}
@@ -216,7 +216,7 @@ export function ResourceGroup<T>({
   children,
 }: {
   title?: string | undefined;
-  lead: string;
+  lead?: string | undefined;
   /** What was read; undefined until it is. */
   items: readonly T[] | undefined;
   /** Why the last read failed. */

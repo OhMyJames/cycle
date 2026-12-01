@@ -1,6 +1,7 @@
 // Which colours code blocks are drawn in. A preference of this machine, kept in the page's storage: no React and no DOM
 // here, so it can be tested with a fake storage. Each option is a light and a dark theme of Shiki (the dark one is used
 // when the system is dark). Contrast of the text colours on our white and near-black grounds is measured in DESIGN.md.
+import { listenerSet } from "./listeners.ts";
 
 export type CodeThemeId = "github" | "github-high-contrast" | "vscode" | "one" | "catppuccin";
 
@@ -34,7 +35,7 @@ export type Storage = {
 
 /** The choice, and a way to hear of a change. A stored value that is not one of the options is ignored. */
 export const createCodeThemeStore = (storage: Storage | undefined) => {
-  const listeners = new Set<() => void>();
+  const listeners = listenerSet();
   let current: CodeThemeId = DEFAULT_CODE_THEME;
   try {
     const saved = storage?.getItem(CODE_THEME_KEY);
@@ -52,12 +53,9 @@ export const createCodeThemeStore = (storage: Storage | undefined) => {
       } catch {
         // Not saved, but the choice holds for this run.
       }
-      for (const listener of [...listeners]) listener();
+      listeners.emit();
     },
-    subscribe: (listener: () => void): (() => void) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    subscribe: listeners.subscribe,
   };
 };
 

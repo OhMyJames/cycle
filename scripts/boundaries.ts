@@ -7,6 +7,9 @@
 //   renderer  the page: apps/desktop/src/renderer and all of packages/ui/src. Browser code: no Node, no
 //             Electron, no Bun, and nothing that starts or talks to the daemon directly (it goes by the bridge).
 //   preload   apps/desktop/src/preload: sandboxed. electron, and the bridge contract from @cycle/ui/api, nothing else.
+//   ui-core   packages/ui/src/store and the plain helpers at the top of packages/ui/src: what React reads and calls.
+//             They never import the components (packages/ui/src/react), and the helpers never import the AppStore,
+//             so the layers go one way: model ← helpers ← store ← react.
 //   app       apps/desktop/src and packages/ui/src: they talk to the Loop server by the protocol in @cycle/protocol, and
 //             never import cloud/loop (docs/protocol.md §17).
 
@@ -14,12 +17,17 @@ import { builtinModules } from "node:module";
 import { posix } from "node:path";
 import { type Argument, parseSync, Visitor } from "oxc-parser";
 
-export type Zone = "model" | "renderer" | "preload" | "app" | "loop-engine";
+export type Zone = "model" | "ui-core" | "renderer" | "preload" | "app" | "loop-engine";
+
+/** A plain helper at the top of packages/ui/src (not the bridge contract, which is the model's). */
+const isUiHelper = (file: string) =>
+  /^packages\/ui\/src\/[^/]+\.ts$/.test(file) && file !== "packages/ui/src/api.ts";
 
 export const zoneOf = (file: string): Zone[] => {
   const zones: Zone[] = [];
   if (file.startsWith("packages/ui/src/model/") || file === "packages/ui/src/api.ts")
     zones.push("model");
+  if (file.startsWith("packages/ui/src/store/") || isUiHelper(file)) zones.push("ui-core");
   if (file.startsWith("packages/ui/src/") || file.startsWith("apps/desktop/src/renderer/"))
     zones.push("renderer");
   if (file.startsWith("apps/desktop/src/preload/")) zones.push("preload");
@@ -104,6 +112,15 @@ const forbidden: Record<
       return "the model may import only its own files (packages/ui/src/model, api.ts), not code that uses the page or the main process";
     }
     return "the model is pure TypeScript: it may import only its own files and @agentclientprotocol/sdk/experimental/v2";
+  },
+  "ui-core": (name, file) => {
+    if (!isRelative(name)) return undefined;
+    const resolved = posix.normalize(posix.join(posix.dirname(file), name));
+    if (resolved.startsWith("packages/ui/src/react/"))
+      return "the store and the helpers are what React reads: they never import the components";
+    if (isUiHelper(file) && /^packages\/ui\/src\/store\/(?:store|index)\.ts$/.test(resolved))
+      return "a helper may import the state's types and keys (store/state.ts), not the AppStore";
+    return undefined;
   },
   renderer: (name, file, typeOnly) => {
     if (name === "@cycle/analytics/events" && typeOnly) return undefined;

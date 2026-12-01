@@ -3,6 +3,7 @@ import type { EventProps, UiEventName } from "@cycle/analytics/events";
 import type { CycleBridge, TrackProps } from "../api.ts";
 import { DraftStore } from "../draft.ts";
 import { FilesViews } from "../files-view.ts";
+import { listenerSet } from "../listeners.ts";
 import { SidePanelStore } from "../side-panel.ts";
 import { type AppState, initialState } from "./state.ts";
 
@@ -47,13 +48,40 @@ export const answered = <T>(
 ): Promise<T | { problem: "failed"; message: string }> =>
   answer.catch((error: unknown) => ({ problem: "failed" as const, message: messageOf(error) }));
 
+/** The parts of the state kept per location (plugins: per agent on one), each as last read or why it could not be. */
+type ReadPart = "connectors" | "providers" | "vault" | "plugins";
+
+/**
+ * Reads one entry of such a part into the state; why it could not is kept there too. What was read before stays on
+ * screen under the error: it is still the last that is known.
+ */
+export const readInto = async <P extends ReadPart>(
+  kit: StoreKit,
+  part: P,
+  key: string,
+  read: () => Promise<AppState[P][string]>,
+): Promise<void> => {
+  // `read` is typed for the part by the caller; here an entry is only an object.
+  const put = (entry: (old: object | undefined) => object) =>
+    kit.set((s) => {
+      const entries: Record<string, object> = s[part];
+      return { [part]: { ...entries, [key]: entry(entries[key]) } } as Partial<AppState>;
+    });
+  try {
+    const entry = await read();
+    put(() => entry);
+  } catch (error) {
+    put((old) => ({ ...old, error: messageOf(error) }));
+  }
+};
+
 /**
  * The state, who is told of a change, and the kit its parts share. `AppStore` builds on it, so that its parts can be
  * made as its fields, with the kit already there.
  */
 export class StoreBase {
   #state: AppState = initialState();
-  readonly #listeners = new Set<() => void>();
+  readonly #listeners = listenerSet();
   protected readonly bridge: CycleBridge;
   protected readonly kit: StoreKit;
   /** What each session's box holds, written and not sent. */
@@ -87,15 +115,12 @@ export class StoreBase {
 
   getState = (): AppState => this.#state;
 
-  subscribe = (listener: () => void): (() => void) => {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
-  };
+  subscribe = this.#listeners.subscribe;
 
   protected set(change: StateChange): void {
     const next = typeof change === "function" ? change(this.#state) : change;
     this.#state = { ...this.#state, ...next };
-    for (const listener of [...this.#listeners]) listener();
+    this.#listeners.emit();
   }
 
   protected async attempt<T>(action: () => Promise<T>): Promise<T | undefined> {

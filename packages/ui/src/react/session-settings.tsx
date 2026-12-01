@@ -6,7 +6,7 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@ui-sdk/react/dialog";
-import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
 import {
   Select,
   SelectContent,
@@ -59,11 +59,9 @@ export function SessionSettings({
       <DialogContent>
         <DialogTitle>{t("session.settings")}</DialogTitle>
         {/* What it says is of the agent's settings: when they are not here, why. */}
-        {!agentSettings ? null : connected ? (
-          <DialogDescription>{t("session.settingsDescription")}</DialogDescription>
-        ) : (
+        {agentSettings && !connected ? (
           <DialogDescription>{t("session.settingsOffline")}</DialogDescription>
-        )}
+        ) : null}
         {connected && agentSettings ? (
           <ConfigForm
             schema={schema ?? {}}
@@ -126,7 +124,6 @@ function DisplayModeField({ sessionKey }: { sessionKey: string }) {
             ))}
           </SelectContent>
         </Select>
-        <FieldDescription>{t("session.display.description")}</FieldDescription>
       </Field>
     </div>
   );

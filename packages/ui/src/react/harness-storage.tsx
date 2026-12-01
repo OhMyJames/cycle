@@ -82,10 +82,7 @@ export function StorageGroup({
   const records = agent !== undefined ? total(agent, "history") : 0;
 
   return (
-    <PageGroup
-      title={t("storage.title")}
-      lead={t("storage.lead", { agent: agentName, location: location.name })}
-    >
+    <PageGroup title={t("storage.title")}>
       {error !== undefined ? (
         <StateBlock
           size="inline"
@@ -111,7 +108,7 @@ export function StorageGroup({
           align="start"
           tone="away"
           title={t("storage.unmanaged")}
-          body={t("storage.unmanagedBody", { agent: agentName, location: location.name })}
+          body={t("storage.unmanagedBody")}
         />
       ) : (
         <PageRows>
@@ -155,7 +152,6 @@ export function StorageGroup({
           onOpenChange={(open) => !open && setConfirming(undefined)}
           title={t("storage.confirmTitle", { agent: agentName })}
           description={t("storage.confirmDescription", {
-            agent: agentName,
             location: location.name,
             size: bytesText(number, confirming),
           })}

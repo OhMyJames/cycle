@@ -166,7 +166,7 @@ test("a file in a sent message is a chip with its name; what is in it is never d
 });
 
 test("a sent message's pictures and files sit above its words, the pictures as a grid of thumbnails that open large", async () => {
-  const png = (await import("../../gallery/sample-image.ts")).SAMPLE_PNG;
+  const png = (await import("../sample-image.ts")).SAMPLE_PNG;
   const { user } = await open(both, {
     sessionUpdate: "user_message",
     messageId: "m1",
@@ -210,7 +210,7 @@ test("a sent message's pictures and files sit above its words, the pictures as a
 });
 
 test("a message of only a picture has no empty bubble", async () => {
-  const png = (await import("../../gallery/sample-image.ts")).SAMPLE_PNG;
+  const png = (await import("../sample-image.ts")).SAMPLE_PNG;
   await open(both, {
     sessionUpdate: "user_message",
     messageId: "m1",
@@ -222,7 +222,7 @@ test("a message of only a picture has no empty bubble", async () => {
 });
 
 test("an attached picture opens large from its thumbnail; Esc closes it back to the message, kept as it was, and Remove never opens it (CYCL-221)", async () => {
-  const png = (await import("../../gallery/sample-image.ts")).SAMPLE_PNG;
+  const png = (await import("../sample-image.ts")).SAMPLE_PNG;
   const file = (name: string) =>
     new File([Uint8Array.from(atob(png), (c) => c.charCodeAt(0))], name, { type: "image/png" });
   const { user, box, tracked, picker } = await open(both);

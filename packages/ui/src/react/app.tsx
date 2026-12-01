@@ -1,6 +1,7 @@
 import { Button } from "@ui-sdk/react/button";
 import { ToastRegion } from "@ui-sdk/react/toast";
 import {
+  type ComponentProps,
   type RefObject,
   useEffect,
   useLayoutEffect,
@@ -9,13 +10,13 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { AccountStatus, SessionSummary, UnsavedWork } from "../api.ts";
+import type { AccountStatus, PermissionRequest, SessionSummary, UnsavedWork } from "../api.ts";
 import { SOURCE_LOCALE } from "../i18n.ts";
 import { resolveLanguage, translatorFor } from "../languages.ts";
 import { contextOf } from "../model/conversation.ts";
 import { pins } from "../pins.ts";
 import { sessionKey } from "../sessions.ts";
-import { viewKey } from "../store/index.ts";
+import { type AppState, viewKey } from "../store/index.ts";
 import { AccountMenu, SignInPage } from "./account.tsx";
 import { useSessionPanel, useSidebarFold } from "./app-layout.ts";
 import { NoSession, PendingRequest } from "./app-main.tsx";
@@ -179,6 +180,19 @@ export function App() {
   );
 }
 
+const NO_PERMISSIONS: readonly PermissionRequest[] = [];
+
+/**
+ * The open session's conversation: the one part of the window that reads it, so that a streamed chunk draws only this.
+ */
+function OpenConversation(
+  props: Omit<ComponentProps<typeof ConversationView>, "conversation"> & { sessionKey: string },
+) {
+  const conversation = useAppState((s) => s.views[props.sessionKey]?.conversation);
+  if (conversation === undefined) return null;
+  return <ConversationView {...props} conversation={conversation} />;
+}
+
 /**
  * The window once someone is signed in: the sidebar, the open session (or a blank one) with its right panel, the pages
  * that take the window over them, and the dialogs. What each part does is in its own hook or component; here they are
@@ -194,7 +208,6 @@ function AppWindow() {
   const selectedSession = useAppState((s) => s.selectedSession);
   const sessionsByLocation = useAppState((s) => s.sessions);
   const agentsByLocation = useAppState((s) => s.agents);
-  const views = useAppState((s) => s.views);
   const blank = useAppState((s) => s.blank);
   const error = useAppState((s) => s.error);
   const [panel, setPanel] = useState<Panel>("none");
@@ -220,24 +233,47 @@ function AppWindow() {
   );
   const agent = agents.find((a) => a.id === session?.agent);
   const connectedLocations = locations.filter((h) => status[h.id]?.state === "connected");
-  const view =
+  // The open session's view, read piece by piece. A streamed chunk makes a new conversation; the window reads only
+  // what it draws itself (its status, plan, context, requests), which a chunk leaves the same, so it is not drawn
+  // again for one. The conversation is read where it is drawn (`OpenConversation`). A session streaming in the
+  // background changes none of these.
+  const openKey =
     selectedLocation !== undefined && selectedSession !== undefined
-      ? views[viewKey(selectedLocation, selectedSession)]
+      ? viewKey(selectedLocation, selectedSession)
       : undefined;
-  const sessionSchema = useMemo(
-    () =>
-      agent === undefined
-        ? undefined
-        : mergeConfigSchema(agent.configSchema, view?.conversation.configOptions),
-    [agent, view?.conversation.configOptions],
+  const opened = useAppState((s) => openKey !== undefined && s.views[openKey] !== undefined);
+  const view =
+    opened && selectedLocation !== undefined && selectedSession !== undefined
+      ? { locationId: selectedLocation, sessionId: selectedSession }
+      : undefined;
+  const conversationOf = (s: AppState) =>
+    openKey !== undefined ? s.views[openKey]?.conversation : undefined;
+  const loading = useAppState((s) =>
+    openKey !== undefined ? (s.views[openKey]?.loading ?? false) : false,
   );
-  // Rebuilt only when what it shows changes, not on every streamed chunk.
-  const conversation = view?.conversation;
-  const counted = conversation === undefined ? undefined : contextOf(conversation);
-  const usage = counted?.usage;
-  const compactions = counted?.compactions ?? 0;
-  const compacting = counted?.compacting ?? false;
-  const hasConversation = conversation !== undefined;
+  const permissions = useAppState((s) =>
+    openKey !== undefined ? s.views[openKey]?.permissions : undefined,
+  );
+  const conversationStatus = useAppState((s) => conversationOf(s)?.status);
+  const configOptions = useAppState((s) => conversationOf(s)?.configOptions);
+  const usage = useAppState((s) => conversationOf(s)?.usage);
+  const compactions = useAppState((s) => {
+    const c = conversationOf(s);
+    return c === undefined ? 0 : contextOf(c).compactions;
+  });
+  const compacting = useAppState((s) => {
+    const c = conversationOf(s);
+    return c === undefined ? false : contextOf(c).compacting;
+  });
+  const plan = useAppState((s) => {
+    const c = conversationOf(s);
+    return c === undefined ? undefined : currentPlan(c);
+  });
+  const sessionSchema = useMemo(
+    () => (agent === undefined ? undefined : mergeConfigSchema(agent.configSchema, configOptions)),
+    [agent, configOptions],
+  );
+  const hasConversation = opened;
   const context = useMemo(
     () => (hasConversation ? { usage, compactions, compacting } : undefined),
     [hasConversation, usage, compactions, compacting],
@@ -296,7 +332,7 @@ function AppWindow() {
     blankOpen: blank !== undefined,
     blankStarting: blank?.starting !== undefined,
     blankAsking: blank?.asking !== undefined,
-    sessionReady: view !== undefined && !view.loading,
+    sessionReady: view !== undefined && !loading,
     canFocus: place.id === "sessions" && panel === "none",
   });
 
@@ -413,12 +449,13 @@ function AppWindow() {
     });
   };
 
-  const activity = view?.permissions.length
-    ? "requires_action"
-    : (view?.conversation.status ?? "idle");
-  // The plan, above the input box, while some of it is still to do (DESIGN.md section 23).
-  const plan = view !== undefined ? currentPlan(view.conversation) : undefined;
-  const firstRequest = view?.permissions[0];
+  const activity = permissions?.length ? "requires_action" : (conversationStatus ?? "idle");
+  // The plan, above the input box, while some of it is still to do (DESIGN.md section 23): `plan`, read above.
+  const firstRequest = permissions?.[0];
+  // Who asked, for a sub-agent's request: only then is the conversation read here.
+  const askerConversation = useAppState((s) =>
+    firstRequest?.subagentId !== undefined ? conversationOf(s) : undefined,
+  );
   const firstAllow = firstRequest?.options.find((o) => o.kind === "allow_once");
 
   useAppShortcuts({
@@ -737,12 +774,11 @@ function AppWindow() {
             />
           ) : null}
           {blank !== undefined ? null : view !== undefined ? (
-            <ConversationView
+            <OpenConversation
               key={viewKey(view.locationId, view.sessionId)}
               sessionKey={viewKey(view.locationId, view.sessionId)}
               follow={sent}
-              conversation={view.conversation}
-              loading={view.loading}
+              loading={loading}
               awaitingApproval={activity === "requires_action"}
               onOpenSession={(locationId, sessionId) => {
                 if (
@@ -766,12 +802,10 @@ function AppWindow() {
           )}
           <PendingRequest
             sessionKey={
-              view !== undefined && !view.loading
-                ? viewKey(view.locationId, view.sessionId)
-                : undefined
+              view !== undefined && !loading ? viewKey(view.locationId, view.sessionId) : undefined
             }
-            permissions={view?.permissions ?? []}
-            conversation={conversation}
+            permissions={permissions ?? NO_PERMISSIONS}
+            conversation={askerConversation}
             connected={connected}
           />
           {view !== undefined ? (
@@ -789,7 +823,7 @@ function AppWindow() {
               }
               onSetting={(key, value) => store.setSessionConfig(key, value)}
               canSteer={agent?.steer === true}
-              enabled={!view.loading}
+              enabled={!loading}
               connected={connected}
               activity={activity}
               plan={plan}

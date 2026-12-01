@@ -103,7 +103,7 @@ test("editing never shows the key; a new address says the key must be entered ag
   const address = form.getByLabelText("Address");
   await user.clear(address);
   await user.type(address, "https://other.example/v1");
-  expect(await form.findByText(/stays with the address it was saved for/)).toBeTruthy();
+  expect(await form.findByText(/works only with the address it was saved for/)).toBeTruthy();
   await user.click(form.getByRole("button", { name: "Replace key" }));
   const key = form.getByLabelText("API key") as HTMLInputElement;
   expect(key.value).toBe("");

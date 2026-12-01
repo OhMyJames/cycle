@@ -1,6 +1,6 @@
 // Builds src/styles/app.css into src/styles/built.css with Tailwind (Streamdown's markup and
 // Rare UI-compatible tokens need its utility classes), and stages the self-hosted WOFF2 fonts
-// beside the output stylesheet so desktop builds and the gallery load them locally under CSP.
+// beside the output stylesheet so desktop builds load them locally under CSP.
 // Run by the desktop build; `bun run --cwd packages/ui build:css` on its own.
 import { copyFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";

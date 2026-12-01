@@ -7,7 +7,7 @@ import {
   markdownOf,
   NODES,
   setMarkdown,
-} from "../src/composer-markdown.ts";
+} from "../src/react/composer-markdown.ts";
 
 const char = (code: number): string => String.fromCharCode(code);
 

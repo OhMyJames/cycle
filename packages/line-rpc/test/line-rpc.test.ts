@@ -183,7 +183,7 @@ const PS = String.fromCharCode(0x2029);
 test("U+2028 and U+2029 inside a string do not cut a line", async () => {
   const { rpc, exits } = start();
   try {
-    expect(await rpc.request("separators", {})).toBe("a" + LS + "b" + PS + "c");
+    expect(await rpc.request("separators", {})).toBe(`a${LS}b${PS}c`);
     expect(exits).toEqual([]);
   } finally {
     rpc.close();
@@ -193,10 +193,10 @@ test("U+2028 and U+2029 inside a string do not cut a line", async () => {
 test("LineSplitter cuts at newlines only, keeps characters split across chunks, drops the unfinished tail", () => {
   const got: string[] = [];
   const lines = new LineSplitter((line) => got.push(line));
-  const bytes = Buffer.from('{"a":"你好"}\r\n\n{"b":"' + LS + '"}\n{"cut');
+  const bytes = Buffer.from(`{"a":"你好"}\r\n\n{"b":"${LS}"}\n{"cut`);
   // One byte at a time: the worst chunking, which splits every multi-byte character.
   for (const byte of bytes) lines.push(Buffer.from([byte]));
-  expect(got).toEqual(['{"a":"你好"}', "", '{"b":"' + LS + '"}']);
+  expect(got).toEqual(['{"a":"你好"}', "", `{"b":"${LS}"}`]);
   expect(lines.end()).toBe('{"cut');
   expect(lines.end()).toBeUndefined();
 });

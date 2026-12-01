@@ -2,12 +2,13 @@
 // the daemon, and stays on this machine, in the page's storage, by session (its `sessionKey`, location and session).
 // No React and no DOM here, so it can be tested with a fake storage.
 import type { Storage } from "./code-theme.ts";
+import { listenerSet } from "./listeners.ts";
 
 export const PINS_KEY = "cycle-pinned-sessions";
 
 /** The pinned sessions, and a way to hear of a change. */
 export const createPinStore = (storage: Storage | undefined) => {
-  const listeners = new Set<() => void>();
+  const listeners = listenerSet();
   let pinned: ReadonlySet<string> = new Set();
   try {
     const saved: unknown = JSON.parse(storage?.getItem(PINS_KEY) ?? "[]");
@@ -22,7 +23,7 @@ export const createPinStore = (storage: Storage | undefined) => {
     } catch {
       // Not saved, but the pin holds for this run.
     }
-    for (const listener of [...listeners]) listener();
+    listeners.emit();
   };
   return {
     /** The same set until something changes, so it can be read with `useSyncExternalStore`. */
@@ -34,10 +35,7 @@ export const createPinStore = (storage: Storage | undefined) => {
       else next.delete(key);
       save(next);
     },
-    subscribe: (listener: () => void): (() => void) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    subscribe: listeners.subscribe,
   };
 };
 

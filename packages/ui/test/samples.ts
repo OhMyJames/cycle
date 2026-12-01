@@ -1,6 +1,6 @@
 // Fixed samples of conversations that must look the same live and replayed (CYCL-50): calls made together whose results
 // come back out of order, a turn a client was away from, and a history written before 0.3.5. The tests (here, in
-// apps/desktop and apps/daemon) and the gallery draw from the same data.
+// apps/desktop and apps/daemon) draw from the same data.
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 
 const u = (update: object) => update as SessionUpdate;

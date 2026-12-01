@@ -25,12 +25,14 @@ const BEL = String.fromCharCode(0x07);
 const CSI8 = String.fromCharCode(0x9b);
 
 /**
- * CSI (`ESC[` … its final byte), OSC (`ESC]` … BEL or `ESC\`), any other escape (`ESC(B`, `ESC7`), and the one-byte
- * CSI. A CSI's parameters are the first group, its final byte the second.
+ * CSI (`ESC[` … its final byte), OSC (`ESC]` … BEL or `ESC\`), any other escape (`ESC(B`, `ESC7`), the one-byte
+ * CSI, and any other control character but a tab, a newline and a carriage return (a stray BEL draws nothing). A CSI's
+ * parameters are the first group, its final byte the second. No sequence runs past a newline, an unterminated OSC
+ * included: a line is a line whether the whole output is read or only its tail (`ansiTail`).
  */
 const SEQUENCE = () =>
   new RegExp(
-    `${ESC}\\[([0-?]*)[ -/]*([@-~])|${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)?|${ESC}[ -/]*[0-~]?|${CSI8}([0-?]*)[ -/]*([@-~])`,
+    `${ESC}\\[([0-?]*)[ -/]*([@-~])|${ESC}\\][^${BEL}${ESC}\n]*(?:${BEL}|${ESC}\\\\)?|${ESC}[ -/]*[0-~]?|${CSI8}([0-?]*)[ -/]*([@-~])|[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1a\\x1c-\\x1f\\x7f]`,
     "g",
   );
 
