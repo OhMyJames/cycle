@@ -153,6 +153,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       inspectIntervalMinutes: file.operator?.inspectIntervalMinutes ?? 60,
     },
     dryRun,
+    verification: file.verification ?? null,
   };
   const tuning = {
     initial: file.tuning ?? {},
