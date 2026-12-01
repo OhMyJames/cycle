@@ -371,7 +371,8 @@ export class Engine {
   }
 
   async #cleanup(): Promise<void> {
-    await runCleanup({ deps: this.#d, flows: this.#flows, plan: this.#plan, active: this.#active });
+    const parts = { deps: this.#d, flows: this.#flows, plan: this.#plan, active: this.#active };
+    await runCleanup({ ...parts, reconcile: this.#reconcile });
   }
 
   /** `--dry-run`: pick and check, and say what would happen. Writes nothing anywhere. */

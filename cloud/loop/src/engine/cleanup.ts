@@ -4,16 +4,21 @@
 import { rm } from "node:fs/promises";
 import { runHomeDir } from "../env.ts";
 import type { PlanFlow } from "../operator/plan/index.ts";
-import { applyPatch, type RunRecord } from "../store.ts";
+import { applyPatch, devOf, type RunRecord } from "../store.ts";
 import { branchOf, type Deps, type Flow, type RunKind } from "./flow.ts";
+import { type Reconciler, writeIntent } from "./reconcile.ts";
 
 export async function runCleanup(input: {
   deps: Deps;
   flows: Record<RunKind, Flow>;
   plan: PlanFlow;
   active: ReadonlySet<string>;
+  /** Writes a work item's pending intents to the tracker now (D8: the move to Done goes out in the round it is seen). */
+  reconcile?: Pick<Reconciler, "flush">;
 }): Promise<void> {
-  const { deps, flows, plan, active } = input;
+  const { deps, flows, plan, active, reconcile } = input;
+  const flush = (issueId: number) =>
+    reconcile?.flush(issueId, { capMs: deps.mirrorCapMs ?? 10_000 }) ?? Promise.resolve();
   const { config, store, log } = deps;
   if (config.planning !== null) {
     try {
@@ -31,7 +36,7 @@ export async function runCleanup(input: {
     if (run.worktree === null && run.phase !== "blocked") continue;
     if (active.has(run.key)) continue;
     try {
-      await cleanupOne(deps, flows[run.kind], run, run.worktree);
+      await cleanupOne(deps, flows[run.kind], run, run.worktree, flush);
     } catch (error) {
       log(
         `cleanup of ${run.key} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -45,6 +50,7 @@ async function cleanupOne(
   flow: Flow,
   run: RunRecord,
   worktree: string | null,
+  flush: (issueId: number) => Promise<unknown>,
 ): Promise<void> {
   const { config, tracker, store } = deps;
   const note = async (kind: string, data: Record<string, string | number | boolean> = {}) => {
@@ -56,6 +62,10 @@ async function cleanupOne(
   if (worktree !== null && !worktree.replace(/\/+$/, "").endsWith(own)) return;
 
   const issue = await tracker.get(run.issueNumber);
+  if (await movedToDone(deps, run, issue, note)) {
+    await flush(issue.id);
+    return;
+  }
   if (issue.columnId === config.columns.canceled) {
     if (worktree === null) return finishBlocked(deps, run);
     return removeWorktree(deps, flow, run, worktree, note);
@@ -86,6 +96,54 @@ async function cleanupOne(
   if (done === "keep") return;
   if (done !== "remove") return note(done.note);
   return removeWorktree(deps, flow, run, worktree, note);
+}
+
+/**
+ * D8: a work item the review handed to a person (In Review) follows its merge request: merged, it is moved to Done
+ * (the cleanup below then removes the worktree as for any Done run); closed unmerged, it stays where it is. Only when
+ * the Project turns it on, and only while the work item is still in In Review: anywhere else a person has moved it.
+ * Returns whether it moved it.
+ */
+async function movedToDone(
+  deps: Deps,
+  run: RunRecord,
+  issue: { id: number; number: number; columnId: number },
+  note: (kind: string, data?: Record<string, string | number | boolean>) => Promise<void>,
+): Promise<boolean> {
+  const { config, store, forge } = deps;
+  if (!config.moveToDoneOnMerge || run.kind !== "dev" || run.phase !== "done") return false;
+  if (issue.columnId !== config.columns.inReview) return false;
+  const prUrl = devOf(run).prUrl;
+  if (prUrl === null) return false;
+  // A state that cannot be read is looked at again next round: the run is delivered, so it is not pulled back.
+  const read = await forge
+    .prState({ cwd: config.repoRoot, timeoutMs: config.commandTimeoutMs }, prUrl)
+    .catch(() => undefined);
+  if (read === undefined || !read.ok) return false;
+  if (read.state === "CLOSED") {
+    await note("pr_closed_unmerged", { prUrl });
+    return false;
+  }
+  if (read.state !== "MERGED") return false;
+  store.transaction((tx) => {
+    const dedupe = `merged-done:${run.key}:${prUrl}`;
+    const fresh = writeIntent(tx, {
+      run: run.key,
+      issue,
+      kind: "move",
+      dedupe,
+      payload: { to: "done", from: "inReview" },
+    });
+    writeIntent(tx, {
+      run: run.key,
+      issue,
+      kind: "comment",
+      dedupe: `${dedupe}:comment`,
+      payload: { body: `MR 已合并：${prUrl}` },
+    });
+    if (fresh) tx.event(run.key, "merged_to_done", { prUrl });
+  });
+  return true;
 }
 
 /** A blocked run with no worktree left: only its phase needs to follow the ticket. */

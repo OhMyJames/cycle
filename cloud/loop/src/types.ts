@@ -262,6 +262,8 @@ export type Config = AgentOverrides & {
   verification: Verification | null;
   /** D4.2: false leaves a merge request the review passes for a person to merge; true enables auto-merge. */
   autoMerge: boolean;
+  /** D8: a work item in In Review moves to Done once its merge request is merged. Off by default. */
+  moveToDoneOnMerge: boolean;
 };
 
 export type PlanningConfig = {
@@ -352,6 +354,7 @@ export const defaultConfig = (
   repoSlug: null,
   verification: null,
   autoMerge: true,
+  moveToDoneOnMerge: false,
   ...partial,
 });
 

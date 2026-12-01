@@ -156,6 +156,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     dryRun,
     verification: file.verification ?? null,
     autoMerge: file.repo?.autoMerge ?? true,
+    moveToDoneOnMerge: file.delivery?.moveToDoneOnMerge ?? false,
   };
   const tuning = {
     initial: file.tuning ?? {},
