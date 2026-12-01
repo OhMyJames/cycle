@@ -85,7 +85,7 @@ type Job = {
   allow_failure?: boolean;
 };
 
-const jobStatus = (job: Job): CiCheckStatus => {
+const jobStatus = (job: Job, options: { allowManual?: boolean } = {}): CiCheckStatus => {
   switch (job.status) {
     case "success":
       return "passed";
@@ -95,7 +95,9 @@ const jobStatus = (job: Job): CiCheckStatus => {
       // Skipped by rules: not a failure, and nothing to retry.
       return "passed";
     case "manual":
-      return job.allow_failure === true ? "passed" : "pending";
+      // Loop cannot trigger manual jobs (e.g. a deploy gate): only a required manual job without
+      // `allow_failure` holds CI pending.
+      return job.allow_failure === true || options.allowManual === true ? "passed" : "pending";
     case "canceled":
     case "canceling":
       return "failed";
@@ -367,9 +369,9 @@ export const gitlabForge = (deps: {
         if (existing === undefined || j.id >= existing.id) latestByName.set(j.name, j);
       }
       const allJobs = [...latestByName.values()];
-      const toCheck = (j: Job): CiCheckItem => ({
+      const toCheck = (j: Job, options?: { allowManual?: boolean }): CiCheckItem => ({
         name: j.name,
-        status: jobStatus(j),
+        status: jobStatus(j, options),
         rawState: j.status.toUpperCase(),
         detailsUrl: j.web_url ?? null,
       });
@@ -390,10 +392,10 @@ export const gitlabForge = (deps: {
         }
       }
       // Any other job present in the head pipeline also counts: absent path-filtered jobs never wait,
-      // passed/skipped/allow_failure jobs pass, unfinished jobs wait, and failures fail.
+      // passed/skipped/allow_failure/unstarted-manual jobs pass, unfinished jobs wait, and failures fail.
       for (const j of allJobs) {
         if (matchedNames.has(j.name)) continue;
-        checks.push(toCheck(j));
+        checks.push(toCheck(j, { allowManual: true }));
       }
       return finish(checks);
     },

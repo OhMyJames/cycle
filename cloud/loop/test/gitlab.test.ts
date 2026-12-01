@@ -319,6 +319,30 @@ test("ciStatus counts out-of-list jobs on the pipeline (failed, pending, passed,
   expect(r.status.state).toBe("passed");
   expect(r.status.checks.map((c) => c.name)).toEqual([...required, "build"]);
   expect(r.status.checks.at(-1)?.detailsUrl).toBe("https://gl/g/p/-/jobs/61");
+
+  // Unstarted out-of-list manual job without allow_failure (e.g. a deploy gate) does not hold CI pending,
+  // whereas a required manual job without allow_failure still keeps CI pending.
+  list = [
+    ...listed,
+    {
+      id: 70,
+      name: "deploy-prod",
+      status: "manual",
+      allow_failure: false,
+      web_url: "https://gl/g/p/-/jobs/70",
+    },
+    { id: 71, name: "release-gate", status: "manual", web_url: "https://gl/g/p/-/jobs/71" },
+  ];
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+  expect(r.status.pending).toEqual([]);
+  expect(r.status.checks.map((c) => c.name)).toEqual([...required, "deploy-prod", "release-gate"]);
+
+  r = await forge.ciStatus(at, "7", SHA, [...required, "deploy-prod"]);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("pending");
+  expect(r.status.pending.map((c) => c.name)).toEqual(["deploy-prod"]);
 });
 
 test("failedLogs reads the job trace, tails it and hides the token", async () => {

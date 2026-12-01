@@ -73,12 +73,15 @@ export async function ci(
   }
   const waiting = h.need(wait ?? undefined);
 
+  const sinceMs = new Date(waiting.since).getTime();
+
   // A network error is retried on the single read, so the CI timeout budget is not restarted by it.
   const result = await readCiOnce({
     staleFailedUrls: new Set(waiting.staleFailedUrls),
     prRef: prUrl,
     requiredChecks: config.ciChecks,
     expectedHeadSha: headSha,
+    sinceMs,
     forge: h.d.forge,
     cwd: worktree,
     commandTimeoutMs: config.commandTimeoutMs,
@@ -91,7 +94,6 @@ export async function ci(
     throw new Blocked(`读取 CI 状态失败：${tail(result.error)}`);
   }
   if (result.outcome === "pending") {
-    const sinceMs = new Date(waiting.since).getTime();
     const now = clock.now().getTime();
     if (now - sinceMs >= config.ciTimeoutMs) {
       const pendingNames =

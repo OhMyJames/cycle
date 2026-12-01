@@ -491,6 +491,113 @@ test("githubForge.ciStatus waits while check count is still changing in the post
   expect(l2.ok && l2.status.state).toBe("passed");
 });
 
+test("githubForge.ciStatus holds the first read of a head pending inside the settle window when sinceMs is given", async () => {
+  let nowMs = 2_000_000;
+  const sinceMs = nowMs;
+  const listed = [
+    checkRun("check", "COMPLETED", "SUCCESS"),
+    checkRun("browser", "COMPLETED", "SUCCESS"),
+    checkRun("integration", "COMPLETED", "SUCCESS"),
+  ];
+
+  // Case 1: first read already has the new head with 3 green checks, then `build` appears and fails on poll 2.
+  const raceResponses = [
+    { headRefOid: "sha-new", statusCheckRollup: listed },
+    {
+      headRefOid: "sha-new",
+      statusCheckRollup: [...listed, checkRun("build", "COMPLETED", "FAILURE")],
+    },
+    {
+      headRefOid: "sha-new",
+      statusCheckRollup: [...listed, checkRun("build", "COMPLETED", "FAILURE")],
+    },
+  ];
+  const raceForge = githubForge({
+    exec: async () => okExec(JSON.stringify(raceResponses.shift())),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+  const pollRace = () =>
+    raceForge.ciStatus(
+      { cwd: "/wt", timeoutMs: 5000 },
+      "https://github.com/o/r/pull/11",
+      "sha-new",
+      undefined,
+      { sinceMs },
+    );
+
+  // Poll 1 (T+0s): must not report passed on the first observation inside the settle window.
+  const p1 = await pollRace();
+  expect(p1.ok && p1.status.state).toBe("pending");
+
+  // Poll 2 (T+5s): late-starting `build` appeared (count 3 -> 4), still settling -> pending.
+  nowMs += 5_000;
+  const p2 = await pollRace();
+  expect(p2.ok && p2.status.state).toBe("pending");
+
+  // Poll 3 (T+10s): count stabilized at 4 -> failed with `build`.
+  nowMs += 5_000;
+  const p3 = await pollRace();
+  expect(p3.ok && p3.status.state).toBe("failed");
+  if (p3.ok) expect(p3.status.failed.map((c) => c.name)).toEqual(["build"]);
+
+  // Case 2: first read has 3 green checks and no extra workflow triggers -> passes on poll 2 once count stabilizes.
+  nowMs = 3_000_000;
+  const cleanSinceMs = nowMs;
+  const cleanForge = githubForge({
+    exec: async () =>
+      okExec(JSON.stringify({ headRefOid: "sha-clean", statusCheckRollup: listed })),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+  const pollClean = () =>
+    cleanForge.ciStatus(
+      { cwd: "/wt", timeoutMs: 5000 },
+      "https://github.com/o/r/pull/12",
+      "sha-clean",
+      undefined,
+      { sinceMs: cleanSinceMs },
+    );
+  const c1 = await pollClean();
+  expect(c1.ok && c1.status.state).toBe("pending");
+  nowMs += 5_000;
+  const c2 = await pollClean();
+  expect(c2.ok && c2.status.state).toBe("passed");
+
+  // Case 3: after a process restart (fresh forge with empty observedChecks), `sinceMs` still governs the window:
+  // inside the window it stays pending; once past the window it passes immediately.
+  const restartedForge = githubForge({
+    exec: async () =>
+      okExec(JSON.stringify({ headRefOid: "sha-clean", statusCheckRollup: listed })),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+  const rInside = await restartedForge.ciStatus(
+    { cwd: "/wt", timeoutMs: 5000 },
+    "https://github.com/o/r/pull/12",
+    "sha-clean",
+    undefined,
+    { sinceMs: cleanSinceMs },
+  );
+  expect(rInside.ok && rInside.status.state).toBe("pending");
+
+  nowMs = cleanSinceMs + 60_000;
+  const restartedLateForge = githubForge({
+    exec: async () =>
+      okExec(JSON.stringify({ headRefOid: "sha-clean", statusCheckRollup: listed })),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+  const rPast = await restartedLateForge.ciStatus(
+    { cwd: "/wt", timeoutMs: 5000 },
+    "https://github.com/o/r/pull/12",
+    "sha-clean",
+    undefined,
+    { sinceMs: cleanSinceMs },
+  );
+  expect(rPast.ok && rPast.status.state).toBe("passed");
+});
+
 test("parseActionsUrl and readCiFailureLogs fetch job logs via gh run view with deliverEnv and fallback to runId", async () => {
   expect(parseActionsUrl("https://github.com/o/r/actions/runs/12345/job/67890")).toEqual({
     runId: "12345",

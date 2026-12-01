@@ -42,6 +42,7 @@ const setup = (
   watch?: () => Promise<void>,
   ci: CiResponse[] = [],
   over: Parameters<typeof config>[0] = {},
+  forgeOpts: { useClock?: boolean } = {},
 ) => {
   const cfg = config({ stateDir: dir, ...over });
   const tracker = new FakeTracker(issues);
@@ -83,7 +84,11 @@ const setup = (
         sleeps.count++;
       },
       stopped: () => stop.value,
-      forge: githubForge({ exec, env }),
+      forge: githubForge({
+        exec,
+        env,
+        ...(forgeOpts.useClock === true ? { now: () => clock.now().getTime() } : {}),
+      }),
       workspace: gitWorkspace({
         exec,
         env,
@@ -485,4 +490,41 @@ test("a failed read is only logged, and signals nothing", async () => {
   await s.engine.watch();
   expect(isWoken(s)).toBe(false);
   expect(s.logs.some((l) => l.includes("ci watch"))).toBe(true);
+});
+
+test("dev ci passes ciWait.since so a first read with 3 green checks still settles before declaring green", async () => {
+  const buildFailed: CiResponse = {
+    headRefOid: "abc",
+    statusCheckRollup: [
+      { name: "check", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "browser", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "integration", status: "COMPLETED", conclusion: "SUCCESS" },
+      {
+        name: "build",
+        status: "COMPLETED",
+        conclusion: "FAILURE",
+        detailsUrl: "https://github.com/o/r/actions/runs/900/job/901",
+      },
+    ],
+  };
+  const s = setup(
+    [ready()],
+    undefined,
+    [greenCi("abc"), buildFailed, buildFailed],
+    { ciPollIntervalMs: 5_000 },
+    { useClock: true },
+  );
+  // First read already sees the new head with 3 green checks, but inside the settle window it must wait.
+  expect(await s.engine.step()).toEqual({ status: "waiting", key: "CYC-1", on: "ci" });
+  expect(s.store.waits("CYC-1")).toHaveLength(1);
+
+  // 5s later, `build` appears and fails (count 3 -> 4): checker keeps waiting until count stabilizes.
+  s.advance(5_000);
+  await s.engine.watch();
+  expect(isWoken(s)).toBe(false);
+
+  // 5s later, count stabilizes at 4 with `build` failed: checker wakes the run.
+  s.advance(5_000);
+  await s.engine.watch();
+  expect(isWoken(s)).toBe(true);
 });

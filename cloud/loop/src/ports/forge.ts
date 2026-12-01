@@ -96,6 +96,10 @@ export interface Forge {
     pr: string,
     headSha: string | undefined,
     required?: readonly string[],
+    options?: {
+      /** Epoch ms when waiting for this head began (e.g. `ciWait.since`), used for the post-push settle window. */
+      sinceMs?: number;
+    },
   ): Promise<ReadCiStatusResult>;
   failedLogs(at: At, failed: readonly CiCheckItem[], maxLogChars?: number): Promise<string>;
   rerunFailed(

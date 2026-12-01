@@ -174,6 +174,8 @@ export const readCiOnce = async (input: {
   prRef: string;
   requiredChecks?: readonly string[] | undefined;
   expectedHeadSha?: string | undefined;
+  /** Epoch ms when waiting for this head began (e.g. `ciWait.since`), used for the post-push settle window. */
+  sinceMs?: number | undefined;
   forge: Forge;
   cwd: string;
   commandTimeoutMs: number;
@@ -186,7 +188,13 @@ export const readCiOnce = async (input: {
 }): Promise<ReadCiOnceResult> => {
   const at = { cwd: input.cwd, timeoutMs: input.commandTimeoutMs };
   const poll = () =>
-    input.forge.ciStatus(at, input.prRef, input.expectedHeadSha, input.requiredChecks);
+    input.forge.ciStatus(
+      at,
+      input.prRef,
+      input.expectedHeadSha,
+      input.requiredChecks,
+      input.sinceMs !== undefined ? { sinceMs: input.sinceMs } : undefined,
+    );
   const read = await (input.guardRead ? input.guardRead(poll) : poll());
   if (!read.ok) return { outcome: "error", error: read.error };
   if (read.status.state === "passed") return { outcome: "passed", status: read.status };

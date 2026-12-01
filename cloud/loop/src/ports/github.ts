@@ -92,8 +92,11 @@ const isCheckCountSettling = (
 ): boolean => {
   if (settle === undefined) return false;
   const windowMs = settle.windowMs ?? CI_SETTLE_WINDOW_MS;
+  if (windowMs <= 0) return false;
   const nowMs = settle.nowMs ?? Date.now();
-  const inWindow = settle.pushedAtMs === undefined || nowMs - settle.pushedAtMs < windowMs;
+  const inWindow =
+    settle.pushedAtMs === undefined ||
+    (nowMs >= settle.pushedAtMs && nowMs - settle.pushedAtMs < windowMs);
   if (!inWindow) return false;
   if (settle.previousCheckCount !== undefined) {
     return settle.previousCheckCount !== currentCheckCount;
@@ -196,6 +199,11 @@ export const parseActionsUrl = (url: string | null): { runId?: string; jobId?: s
 
 type ObservedChecks = Map<string, { firstSeenAt: number; lastCount: number }>;
 
+/**
+ * In-memory LRU-like cap for per-head check counts used to detect late-starting workflows inside the settle window.
+ * Because this map is process-local and bounded, callers with a persisted wait timestamp (such as `ciWait.since`)
+ * should pass `sinceMs` so restarts or eviction still honor the post-push settle window.
+ */
 const MAX_OBSERVED_HEADS = 500;
 
 const recordObserved = (
@@ -217,6 +225,7 @@ const readCiStatus = async (input: {
   prRef: string;
   requiredChecks?: readonly string[] | undefined;
   expectedHeadSha?: string | undefined;
+  sinceMs?: number | undefined;
   exec: Exec;
   cwd: string;
   env: Record<string, string | undefined>;
@@ -249,6 +258,8 @@ const readCiStatus = async (input: {
   const required = input.requiredChecks ?? DEFAULT_CI_CHECKS;
   const observed = input.observedChecks;
   const nowMs = (input.now ?? Date.now)();
+  const sinceMs =
+    input.sinceMs !== undefined && Number.isFinite(input.sinceMs) ? input.sinceMs : undefined;
   const headSha = parsed.headRefOid ?? null;
   if (
     input.expectedHeadSha !== undefined &&
@@ -257,7 +268,7 @@ const readCiStatus = async (input: {
   ) {
     const expectedKey = `${input.prRef}@${input.expectedHeadSha}`;
     if (!observed.has(expectedKey)) {
-      recordObserved(observed, expectedKey, { firstSeenAt: nowMs, lastCount: 0 });
+      recordObserved(observed, expectedKey, { firstSeenAt: sinceMs ?? nowMs, lastCount: 0 });
     }
     return {
       ok: true,
@@ -266,14 +277,15 @@ const readCiStatus = async (input: {
   }
   const key = headSha !== null ? `${input.prRef}@${headSha}` : null;
   const prev = key !== null ? observed.get(key) : undefined;
+  const pushedAtMs = sinceMs ?? prev?.firstSeenAt;
   const status = evaluateCiStatus(
     parsed,
     required,
     input.expectedHeadSha,
-    prev !== undefined
+    pushedAtMs !== undefined
       ? {
-          previousCheckCount: prev.lastCount,
-          pushedAtMs: prev.firstSeenAt,
+          ...(prev !== undefined ? { previousCheckCount: prev.lastCount } : {}),
+          pushedAtMs,
           nowMs,
           windowMs: input.settleWindowMs ?? CI_SETTLE_WINDOW_MS,
         }
@@ -281,7 +293,7 @@ const readCiStatus = async (input: {
   );
   if (key !== null) {
     recordObserved(observed, key, {
-      firstSeenAt: prev?.firstSeenAt ?? nowMs,
+      firstSeenAt: pushedAtMs ?? nowMs,
       lastCount: countDistinctChecks(parsed),
     });
   }
@@ -758,11 +770,12 @@ export const githubForge = (deps: {
     },
     prState: (at, pr) => readPrState({ prRef: pr, exec: ghExec, ...base(at) }),
     prMergeStatus: (at, pr) => readPrMergeStatus({ prRef: pr, exec: ghExec, ...base(at) }),
-    ciStatus: (at, pr, headSha, required) =>
+    ciStatus: (at, pr, headSha, required, options) =>
       readCiStatus({
         prRef: pr,
         requiredChecks: required,
         expectedHeadSha: headSha,
+        sinceMs: options?.sinceMs,
         exec: ghExec,
         observedChecks,
         ...(now !== undefined ? { now } : {}),
