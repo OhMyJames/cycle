@@ -81,15 +81,26 @@ sudo visudo -cf /etc/sudoers.d/cycle-deploy
 - **回滚**：部署健康检查失败时 `deploy-cycle-gateway` 会自动回滚到 `/opt/cycle-gateway/current-image`；如需手工回滚，直接用上一版 digest 再次执行 `deploy-cycle-gateway` 即可。
 - **紧急暂停云端 Loop**：在 `/opt/cycle-gateway/.env` 加一行 `CYCLE_GATEWAY_LOOP=off` 并重启 `cycle-gateway`，所有 Project 停止调度（`/gateway/loop/rpc` 返回 `503 loop_unconfigured`），网关 OIDC 登录与团队模型代理不受任何影响；项目配置仍在库里，删掉这一行再重启即恢复。只停一个 Project 用管理员 MCP 的 `delete_project`（历史保留，同一个 key 再建回来会接上）。
 - **管理 Project（CYC-610）**：Project 存在 `gateway.db` 里，管理员通过 `/gateway/mcp` 的 `list_projects`、`create_project`、`update_project`、`delete_project`、`add_project_member`、`remove_project_member` 管理，改动立即生效，不用重启。itsaplan 的 key 和 GitLab 令牌只进库，任何工具都不返回。成员只看得到自己参与的 Project，管理员看全部。
+- **改 `.env` 后重建容器**：`docker restart` 不会重新读 `.env`。改完在 `/opt/cycle-gateway` 下执行 `sudo docker compose --env-file image.env up -d`，容器会按新的环境重建。
+- **云端 Loop 用的 GitHub 令牌**：对 GitHub 项目，云端 Loop 推分支、开 PR、看 CI、重跑失败的 CI、开自动合并，用的是网关容器环境里的 `GH_TOKEN`（没有时退回 `GITHUB_TOKEN`），写在 `.env` 里（见 `.env.example`），实现见 `cloud/loop/src/env.ts` 与 `cloud/loop/src/assemble.ts` 的 `githubForge`。GitLab 项目不用它，用 Project 自己的 `repo.token`。令牌用 fine-grained personal access token，只授权对应仓库，权限为：
+  - Contents：读写（推分支、自动合并）
+  - Pull requests：读写（开、改、评论、自动合并 PR）
+  - Actions：读写（读失败日志；CI 失败后自动重跑 `gh run rerun --failed`。只给只读时重跑会被 GitHub 拒绝，Loop 无法自动重跑）
+  - Checks：只读
+  - Commit statuses：只读
+
+  没有令牌或权限不够时，对应的 `gh` 调用会失败。
+- **管理员身份何时生效**：`CYCLE_GATEWAY_ADMIN_EMAILS` 只在完整走一次单点登录（OIDC）时判断（`cloud/gateway/src/store/sqlite.ts` 的 `upsertIdentityUser`）；刷新令牌续期不会重新判断。所以把邮箱加进名单并重建容器后，要退出桌面端再重新登录一次。确认办法：用网关令牌调 `GET /v1/me`，看返回的 `role` 是 `admin`。
 - **更新宿主机脚本/compose**：仅当 `deploy/gateway/compose.yaml` 或 `deploy/gateway/deploy.sh` 变化时，由管理员审核后手工同步到宿主机，CI 不会自行修改宿主机部署脚本或 `.env`。
 
 ## 3. 云端 Loop 停机切换窗口（CYC-595）
 
 将个人笔记本上的本地 Loop 切换至 `cycle-gateway` 内嵌控制面与常驻算力机外连执行，按以下顺序一次性完成：
 
-1. **停掉本机旧 Loop 并发布新网关**：
+1. **停掉本机旧 Loop，确认网关镜像带导入命令**：
    - 在个人笔记本停止本地 Loop 进程，确保不再写入旧库或操作工单。
-   - 同步更新后的 `deploy/gateway/compose.yaml`（内存上限 `512m`）与 `deploy/gateway/deploy.sh`（双库热备）到 `infra-sgp`，合入 PR 触发 `gateway-deploy.yml` 发布新 `cycle-gateway`。
+   - 新网关已经部署在 `infra-sgp` 上。确认宿主机的 `compose.yaml`（内存上限 `512m`）与 `deploy.sh`（双库热备）是 `deploy/gateway/` 里的当前版本，并确认 `/opt/cycle-gateway/image.env` 里的镜像带 `import-loop-db`（含 CYC-616 的提交，对照 `gateway-deploy.yml` 的部署记录）。不要用不带参数的 `import-loop-db` 试跑：不认识这个命令的旧镜像会把它当成启动网关。
+   - 然后按下面「导入旧 Loop 的历史」操作，之后再 `create_project`。
 2. **初始化 `/opt/cycle-gateway/data/loop/` 并重启网关**：
    - Project 不再写 `loop.json`：网关启动后，管理员通过 `/gateway/mcp` 的 `create_project` 关联 itsaplan 项目（如 `infra.CYC`），把旧 `loop.json` 里该项目除 `repoRoot`、`stateDir`、`workspaceMode`、`planKey`、`planUrl`、`repo.url`、`repo.forge`、`repo.token` 之外的字段原样放进 `settings`；再用 `add_project_member` 加成员。需要全局 `maxConcurrent` 时，在 `/opt/cycle-gateway/data/loop/loop.json`（`10001:10001`，`0600`）里只写这一项。若 `loop.json` 里仍有旧格式的 `projects`，网关启动时会一次性导入库中（成员为空）并把它们从文件里删掉。
    - **先停旧 Loop、先导历史，再建 Project**:`create_project` 一执行，Loop 立即开始做这个项目的工单。所以必须先确认笔记本上的旧 Loop 已经停了，并按下面的「导入旧 Loop 的历史」做完，然后才能 `create_project` 建 `infra.CYC`。否则可能两个 Loop 同时做 CYC，或者做到一半的工单在云端找不到记录。导入命令发现这个 Project 已经建了会拒绝。
@@ -123,5 +134,6 @@ sudo visudo -cf /etc/sudoers.d/cycle-deploy
 3. **签发执行器令牌并接入常驻算力机 `daemon`**：
    - 管理员通过 `/gateway/mcp` 调用 `mint_executor_token` 生成专用执行令牌（`loop:executor` scope）。
    - 在常开算力机（如 Mac mini）的 `<dataDir>/executor.token`（`0600`）写入令牌，并在 `<dataDir>/config.json` 配置 `executor.gatewayUrl`（以及可选 `executor.repos`），重启 `daemon` 后通过管理员 MCP `list_executors` 确认算力机在线。
+   - `executor.token` 必须是以 `cyc_gw_` 开头的一行（不含换行）。文件为空或格式不对时，daemon 日志反复出现 `executor_token_unreadable`。写对以后不用重启 daemon：它每次重连都会重新读文件（退避间隔最长 30 秒），日志出现 `executor_connected` 就是连上了。
 4. **发版更新团队桌面端**：
    - 团队成员更新至直连网关 `/loop/rpc` 的新版桌面端，登录即可共享实时看板、Timeline 与真名审批。
