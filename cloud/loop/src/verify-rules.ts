@@ -152,3 +152,11 @@ export const projectAllowedText = (v: Verification): string =>
 /** The gate as verify commands: `bun run check` when the Project has no verification of its own. */
 export const gateCommands = (v?: Verification | null): string[] =>
   v ? v.gate.map((argv) => argv.join(" ")) : ["bun run check"];
+
+/** What a person is told when the executor does not run a Project's program (D21.1). */
+export const notAllowedText = (program: string): string =>
+  `执行机没有放行 \`${program}\`：请在执行机 daemon 的 config.json 的 executor.verifyPrograms 里加上它`;
+
+/** What a person is told when the executor's daemon cannot install with a Project's own command. */
+export const TOO_OLD_TO_INSTALL =
+  "执行机 daemon 版本过旧，不支持按项目装依赖（缺少 worktreeExecPrograms 能力）：请把执行机换成支持它的 daemon";

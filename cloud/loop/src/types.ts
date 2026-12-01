@@ -151,6 +151,8 @@ export type ExecResult = {
   timedOut: boolean;
   /** True when remote daemon verification failed due to transport/connection loss rather than command exit. */
   disconnected?: boolean;
+  /** The executor refused to run the command's program (`command_not_allowed`): a person must allow it (D21.1). */
+  notAllowed?: string;
 };
 
 export type Exec = (

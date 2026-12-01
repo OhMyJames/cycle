@@ -340,3 +340,134 @@ test("Dev runs the Project's gate, install and acceptance shapes without asking;
   expect(devShapes(null)).toEqual([]);
   expect(ask("uv run pytest tests", "dev", devShapes(undefined))).toBe("ask");
 });
+
+// ---- D21.1: the executor's own gate, as the Loop meets it (spec §3.3, §3.6) ----
+
+import { daemonWorkspace } from "../src/ports/daemon-workspace.ts";
+import { gitWorkspace } from "../src/ports/git.ts";
+import type { WorktreeClient } from "../src/ports/sessions.ts";
+import { notAllowedText, TOO_OLD_TO_INSTALL } from "../src/verify-rules.ts";
+
+const refused = Object.assign(new Error("Command is not allowed: uv"), {
+  code: -32602,
+  data: { reason: "command_not_allowed" },
+});
+
+const fakeExecutor = (capabilities: Record<string, unknown>, failWith?: Error) => {
+  const sent: Record<string, unknown>[] = [];
+  const client: WorktreeClient = {
+    capabilities,
+    worktreeVerify: async () => {
+      if (failWith) throw failWith;
+      return { code: 0, output: "1 passed in 0.1s", timedOut: false };
+    },
+    worktreeGit: (async (params: Record<string, unknown>) => {
+      sent.push(params);
+      if (failWith) throw failWith;
+      return { op: "install", ok: true };
+    }) as WorktreeClient["worktreeGit"],
+    worktreeContext: (async () => ({})) as unknown as WorktreeClient["worktreeContext"],
+  };
+  const ws = daemonWorkspace({
+    client,
+    exec: async () => ({ code: 0, output: "", timedOut: false }),
+    env: {},
+    repoRoot: "@repo/g/hub",
+    stateDir: "/tmp/never-written",
+  });
+  return { ws, sent };
+};
+const at = { cwd: "/wt", timeoutMs: 1000 };
+
+test("an executor that reads install argv is given the Project's install command", async () => {
+  const { ws, sent } = fakeExecutor({ worktreeExec: true, worktreeExecPrograms: true });
+  expect(await ws.install(at, "HUB-1", ["uv", "sync", "--frozen"])).toEqual({ ok: true });
+  expect(sent).toEqual([
+    {
+      op: "install",
+      cwd: "/wt",
+      runKey: "HUB-1",
+      argv: ["uv", "sync", "--frozen"],
+      timeoutMs: 1000,
+    },
+  ]);
+});
+
+test("bun install, or no command, sends no argv: what an older executor understands (A5)", async () => {
+  const { ws, sent } = fakeExecutor({ worktreeExec: true });
+  expect(await ws.install(at, "CYC-1", ["bun", "install"])).toEqual({ ok: true });
+  expect(await ws.install(at, "CYC-1")).toEqual({ ok: true });
+  expect(sent.map((p) => "argv" in p)).toEqual([false, false]);
+});
+
+test("an executor too old to read install argv is not asked: the run is told why", async () => {
+  const { ws, sent } = fakeExecutor({ worktreeExec: true });
+  expect(await ws.install(at, "HUB-1", ["uv", "sync"])).toEqual({
+    ok: false,
+    error: TOO_OLD_TO_INSTALL,
+  });
+  expect(sent).toEqual([]);
+});
+
+test("an executor that does not allow uv: install says which config to change", async () => {
+  const { ws } = fakeExecutor({ worktreeExec: true, worktreeExecPrograms: true }, refused);
+  expect(await ws.install(at, "HUB-1", ["uv", "sync"])).toEqual({
+    ok: false,
+    error: notAllowedText("uv"),
+  });
+});
+
+test("a verify command whose program the executor refuses Blocks the run, not a fix round", async () => {
+  const { ws } = fakeExecutor({ worktreeExec: true, worktreeExecPrograms: true }, refused);
+  expect(await ws.verify?.(at, "HUB-1", ["uv", "run", "pytest", "tests"])).toMatchObject({
+    code: 1,
+    notAllowed: "uv",
+  });
+  const { install: _, ...noInstall } = PY;
+  const dir = await mkdtemp(join(tmpdir(), "loop-py-refused-"));
+  try {
+    const world: World = {
+      fail: new Set(),
+      calls: [],
+      dirty: false,
+      qaWrites: false,
+      headSha: "abc",
+      ciResponses: [],
+      ciLogs: {},
+      prState: "OPEN",
+      prMerge: [["MERGED", "UNKNOWN"]],
+      mergeTreeOutput: "",
+      ignoredDirs: "",
+    };
+    const exec = makeExec(world);
+    const local = gitWorkspace({ exec, env: {}, repoRoot: "/repo", remote: "origin" });
+    const now = () => new Date("2026-11-25T00:00:00Z");
+    const tracker = new FakeTracker([issue({ description: pyDescription } as Partial<Issue>)]);
+    const pipeline = new Pipeline({
+      config: config({ stateDir: dir, verification: noInstall }),
+      tracker,
+      sessions: new FakeSessions({ dev: [done()], qa: [] }),
+      exec,
+      workspace: {
+        ...local,
+        verify: async (_at, _key, argv) => ({
+          code: 1,
+          output: "Command is not allowed",
+          timedOut: false,
+          notAllowed: argv[0],
+        }),
+      },
+      store: SqliteStore.open(dir, now),
+      clock: { now },
+      log: () => {},
+      env: { PATH: "/bin" },
+      sleep: async () => {},
+      stopped: () => false,
+    });
+    const result = await pipeline.step();
+    expect(result).toMatchObject({ status: "blocked" });
+    expect(tracker.comments.join("\n")).toContain("executor.verifyPrograms");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

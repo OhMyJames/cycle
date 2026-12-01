@@ -13,6 +13,7 @@ import { GIT_SAFE, gitCleanEnv, gitDeliverAuthArgs, gitDeliverEnv } from "../env
 import { withRepoLock } from "../git-lock.ts";
 import { floorHits } from "../guard/floor.ts";
 import type { Exec } from "../types.ts";
+import { notAllowedText, TOO_OLD_TO_INSTALL } from "../verify-rules.ts";
 import { type DeliveryRepo, inspectGitConfig } from "./git.ts";
 import { DaemonUnavailableError, type WorktreeClient } from "./sessions.ts";
 import type { Done, Out, Workspace } from "./workspace.ts";
@@ -28,6 +29,10 @@ const CHECK_PATHS_BATCH = 256;
 
 const errText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
+
+/** The executor refused the program (docs/protocol.md §19 `command_not_allowed`). */
+const isNotAllowed = (error: unknown): boolean =>
+  (error as { data?: { reason?: unknown } } | null)?.data?.reason === "command_not_allowed";
 
 const isRpcError = (error: unknown): boolean =>
   typeof (error as { code?: unknown } | null)?.code === "number";
@@ -761,17 +766,25 @@ export const daemonWorkspace = (deps: {
           })
         ).files;
       }, []),
-    async install(at, runKey) {
+    async install(at, runKey, argv) {
+      // A Project's own install command (D5): only an executor that says it reads the argv gets it, or the older
+      // one would drop it and run `bun install`.
+      const own =
+        argv !== undefined && !(argv[0] === "bun" && argv[1] === "install" && argv.length === 2);
+      if (own && client.capabilities.worktreeExecPrograms !== true)
+        return { ok: false, error: TOO_OLD_TO_INSTALL };
       try {
         const r = await client.worktreeGit({
           op: "install",
           cwd: at.cwd,
           ...(runKey !== undefined ? { runKey } : {}),
+          ...(own ? { argv: argv as [string, ...string[]] } : {}),
           timeoutMs: at.timeoutMs,
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
       } catch (error) {
         throwIfDisconnected("install", error);
+        if (own && isNotAllowed(error)) return { ok: false, error: notAllowedText(argv[0] ?? "") };
         return { ok: false, error: errText(error) };
       }
     },
@@ -852,6 +865,7 @@ export const daemonWorkspace = (deps: {
           output: errText(error),
           timedOut: false,
           ...(disconnected ? { disconnected: true } : {}),
+          ...(isNotAllowed(error) ? { notAllowed: argv[0] } : {}),
         };
       }
     },

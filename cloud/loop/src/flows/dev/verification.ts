@@ -1,6 +1,7 @@
-import { NetworkWait } from "../../engine/flow.ts";
+import { Blocked, NetworkWait } from "../../engine/flow.ts";
 import { ensureVerifyDirs, verifyEnv } from "../../env.ts";
 import type { Exec, ExecResult } from "../../types.ts";
+import { notAllowedText } from "../../verify-rules.ts";
 import type { DevRun, FlowHost } from "./context.ts";
 
 /** One verification pass has one environment, result cache and retry budget per command. */
@@ -41,6 +42,8 @@ export function verificationPass(h: FlowHost, run: DevRun, cwd: string, nodeId?:
     if (done.disconnected === true) {
       throw new NetworkWait(argv.join(" "));
     }
+    // The executor does not run this program at all: no fix round can change that, a person must allow it (D21.1).
+    if (done.notAllowed !== undefined) throw new Blocked(notAllowedText(done.notAllowed));
     return done;
   };
   const exec: Exec = async (argv, options) => {
