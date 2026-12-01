@@ -1,8 +1,14 @@
 import { join } from "node:path";
 import { loadConfig } from "./config.ts";
+import { IMPORT_COMMAND, runImportLoopDb } from "./import-loop-db.ts";
 import { loadOrCreateSigningKey } from "./keys.ts";
 import { createGatewayApp, stopServerGracefully } from "./server.ts";
 import { SqliteGatewayStore } from "./store/sqlite.ts";
+
+// An offline command instead of the server: nothing below runs.
+if (process.argv[2] === IMPORT_COMMAND) {
+  process.exit(runImportLoopDb(process.argv.slice(3), process.env, console.log, console.error));
+}
 
 const config = loadConfig(process.env);
 const key = loadOrCreateSigningKey(config.dataDir);
