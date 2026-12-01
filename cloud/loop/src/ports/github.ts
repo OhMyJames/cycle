@@ -559,6 +559,35 @@ const findUrl = (text: string): string | undefined =>
     .find((line) => /^https:\/\/\S+$/.test(line.trim()))
     ?.trim();
 
+const PR_URL_SEGMENT = /^[A-Za-z0-9._-]+$/;
+
+const parsePrUrl = (url: string): { owner: string; repo: string; number: string } | null => {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  const match = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/([1-9]\d*)\/?$/);
+  if (match === null) return null;
+  const [, owner, repo, number] = match;
+  if (
+    owner === undefined ||
+    repo === undefined ||
+    number === undefined ||
+    owner === "." ||
+    owner === ".." ||
+    repo === "." ||
+    repo === ".." ||
+    !PR_URL_SEGMENT.test(owner) ||
+    !PR_URL_SEGMENT.test(repo)
+  ) {
+    return null;
+  }
+  return { owner, repo, number };
+};
+
 const OPEN_PR_LIMIT = 1000;
 
 /** The forge over `gh`: isolated cwd/env and `--repo` when configured, with outbound secret redaction (CYC-478). */
@@ -602,15 +631,16 @@ export const githubForge = (deps: {
     onRedact?.(redacted.kinds);
     return redacted.text;
   };
+  const prFor = async (at: At, branch: string): Promise<{ ok: true; url: string } | Failed> => {
+    const done = await run(at, ["gh", "pr", "view", branch, "--json", "url", "--jq", ".url"]);
+    const url = findUrl(done.output);
+    if (done.timedOut || done.code !== 0 || url === undefined) {
+      return rawFailed("gh pr view", done);
+    }
+    return { ok: true, url };
+  };
   return {
-    async prFor(at, branch) {
-      const done = await run(at, ["gh", "pr", "view", branch, "--json", "url", "--jq", ".url"]);
-      const url = findUrl(done.output);
-      if (done.timedOut || done.code !== 0 || url === undefined) {
-        return rawFailed("gh pr view", done);
-      }
-      return { ok: true, url };
-    },
+    prFor,
     async createPr(at, input) {
       const body = sanitizeFile(input.bodyPath);
       const title = sanitizeText(input.title);
@@ -638,20 +668,40 @@ export const githubForge = (deps: {
       }
     },
     async editPr(at, pr, input) {
+      const ref = pr.trim();
+      if (ref === "") return { ok: false, error: "PR 地址或引用为空，无法更新 PR。" };
+      let url = ref;
+      if (!ref.includes("://")) {
+        const found = await prFor(at, ref);
+        if (!found.ok) {
+          const detail = found.error.trim();
+          return {
+            ok: false,
+            error:
+              detail !== ""
+                ? `无法获取 PR 地址（${ref}）：${detail}`
+                : `无法获取 PR 地址（${ref}）。`,
+          };
+        }
+        url = found.url;
+      }
+      const target = parsePrUrl(url);
+      if (target === null) return { ok: false, error: `无法解析 PR 地址：${url}` };
       const body = sanitizeFile(input.bodyPath);
       const title = sanitizeText(input.title);
       try {
         const done = await run(at, [
           "gh",
-          "pr",
-          "edit",
-          pr,
-          "--title",
-          title,
-          "--body-file",
-          body.path,
+          "api",
+          "-X",
+          "PATCH",
+          `repos/${target.owner}/${target.repo}/pulls/${target.number}`,
+          "-f",
+          `title=${title}`,
+          "-F",
+          `body=@${body.path}`,
         ]);
-        return done.timedOut || done.code !== 0 ? rawFailed("gh pr edit", done) : { ok: true };
+        return done.timedOut || done.code !== 0 ? rawFailed("gh api", done) : { ok: true };
       } finally {
         if (body.temp !== null) rmSync(body.temp, { force: true });
       }
