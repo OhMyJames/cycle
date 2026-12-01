@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Criterion } from "../src/criteria.ts";
 import type { CiCheckItem } from "../src/ports/forge.ts";
-import { githubForge, parseActionsUrl } from "../src/ports/github.ts";
+import { evaluateCiStatus, githubForge, parseActionsUrl } from "../src/ports/github.ts";
 import {
   DEFAULT_CI_CHECKS,
   hasClosingKeyword,
@@ -303,6 +303,191 @@ test("readCiStatus detects red checks, pending/missing checks, stale headRefOid,
   expect(failedCmd.ok).toBe(false);
   const badJson = await runWith(okExec("not json"));
   expect(badJson.ok).toBe(false);
+});
+
+test("evaluateCiStatus counts out-of-list checks on the PR head (failed, pending, passed, skipped, neutral, rerun)", () => {
+  const listed = [
+    checkRun("check", "COMPLETED", "SUCCESS"),
+    checkRun("browser", "COMPLETED", "SUCCESS"),
+    checkRun("integration", "COMPLETED", "SUCCESS"),
+  ];
+
+  // (a) Out-of-list `build` fails with its Actions link while the 3 listed checks pass -> failed with `build`.
+  const buildUrl = "https://github.com/o/r/actions/runs/46465910143/job/999";
+  const failedBuild = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        ...listed,
+        checkRun("build", "COMPLETED", "FAILURE", { detailsUrl: buildUrl }),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(failedBuild.state).toBe("failed");
+  expect(failedBuild.failed).toEqual([
+    { name: "build", status: "failed", rawState: "FAILURE", detailsUrl: buildUrl },
+  ]);
+  expect(failedBuild.checks.map((c) => c.name)).toEqual([...DEFAULT_CI_CHECKS, "build"]);
+
+  // Out-of-list `build` passes -> passed and exposed in `checks`.
+  const passedBuild = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [...listed, checkRun("build", "COMPLETED", "SUCCESS")],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(passedBuild.state).toBe("passed");
+  expect(passedBuild.checks.map((c) => c.name)).toEqual([...DEFAULT_CI_CHECKS, "build"]);
+
+  // (b) Out-of-list check IN_PROGRESS or QUEUED while the 3 listed checks pass -> pending with that check.
+  for (const status of ["IN_PROGRESS", "QUEUED"] as const) {
+    const running = evaluateCiStatus(
+      {
+        headRefOid: "sha-1",
+        statusCheckRollup: [...listed, checkRun("build", status, null)],
+      },
+      DEFAULT_CI_CHECKS,
+      "sha-1",
+    );
+    expect(running.state).toBe("pending");
+    expect(running.pending.map((c) => c.name)).toEqual(["build"]);
+    expect(running.checks.map((c) => c.name)).toEqual([...DEFAULT_CI_CHECKS, "build"]);
+  }
+
+  // (c) Out-of-list SKIPPED or NEUTRAL -> passed and included in counted checks; absent out-of-list -> passed.
+  const skippedNeutral = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        ...listed,
+        checkRun("deploy", "COMPLETED", "SKIPPED"),
+        checkRun("lint-extra", "COMPLETED", "NEUTRAL"),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(skippedNeutral.state).toBe("passed");
+  expect(skippedNeutral.failed).toEqual([]);
+  expect(skippedNeutral.pending).toEqual([]);
+  expect(skippedNeutral.checks.map((c) => c.name)).toEqual([
+    ...DEFAULT_CI_CHECKS,
+    "deploy",
+    "lint-extra",
+  ]);
+  expect(skippedNeutral.checks.every((c) => c.status === "passed")).toBe(true);
+
+  const pathFiltered = evaluateCiStatus(
+    { headRefOid: "sha-1", statusCheckRollup: listed },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(pathFiltered.state).toBe("passed");
+  expect(pathFiltered.checks.map((c) => c.name)).toEqual([...DEFAULT_CI_CHECKS]);
+
+  // (d) Missing listed check is still pending; rerun of same name keeps the latest result.
+  const missingListed = evaluateCiStatus(
+    { headRefOid: "sha-1", statusCheckRollup: listed.slice(0, 2) },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(missingListed.state).toBe("pending");
+  expect(missingListed.pending.map((c) => c.name)).toEqual(["integration"]);
+
+  const rerunOutOfList = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        ...listed,
+        checkRun("build", "COMPLETED", "FAILURE", { startedAt: "2026-11-30T00:01:00Z" }),
+        checkRun("build", "COMPLETED", "SUCCESS", { startedAt: "2026-11-30T00:05:00Z" }),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(rerunOutOfList.state).toBe("passed");
+  expect(rerunOutOfList.checks.map((c) => c.name)).toEqual([...DEFAULT_CI_CHECKS, "build"]);
+});
+
+test("githubForge.ciStatus waits while check count is still changing in the post-push settle window", async () => {
+  let nowMs = 1_000_000;
+  const listed = [
+    checkRun("check", "COMPLETED", "SUCCESS"),
+    checkRun("browser", "COMPLETED", "SUCCESS"),
+    checkRun("integration", "COMPLETED", "SUCCESS"),
+  ];
+  const responses = [
+    // Poll 1: PR head not updated yet on GitHub -> STALE_HEAD pending.
+    { headRefOid: "sha-old", statusCheckRollup: listed },
+    // Poll 2 (T+5s): new head landed with 3 green checks, but count jumped 0 -> 3 within settle window -> pending.
+    { headRefOid: "sha-new", statusCheckRollup: listed },
+    // Poll 3 (T+10s): path-triggered `build` workflow finally appeared and failed -> count jumped 3 -> 4 -> pending.
+    {
+      headRefOid: "sha-new",
+      statusCheckRollup: [...listed, checkRun("build", "COMPLETED", "FAILURE")],
+    },
+    // Poll 4 (T+15s): count stabilized at 4 -> failed with `build`.
+    {
+      headRefOid: "sha-new",
+      statusCheckRollup: [...listed, checkRun("build", "COMPLETED", "FAILURE")],
+    },
+  ];
+  const forge = githubForge({
+    exec: async () => okExec(JSON.stringify(responses.shift())),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+
+  const poll = () =>
+    forge.ciStatus({ cwd: "/wt", timeoutMs: 5000 }, "https://github.com/o/r/pull/9", "sha-new");
+
+  const r1 = await poll();
+  expect(r1.ok && r1.status.state).toBe("pending");
+
+  nowMs += 5_000;
+  const r2 = await poll();
+  expect(r2.ok && r2.status.state).toBe("pending");
+
+  nowMs += 5_000;
+  const r3 = await poll();
+  expect(r3.ok && r3.status.state).toBe("pending");
+
+  nowMs += 5_000;
+  const r4 = await poll();
+  expect(r4.ok && r4.status.state).toBe("failed");
+  if (r4.ok) {
+    expect(r4.status.failed.map((c) => c.name)).toEqual(["build"]);
+  }
+
+  // After the settle window expires, a changing count no longer delays the verdict.
+  const lateResponses = [
+    { headRefOid: "sha-2", statusCheckRollup: listed.slice(0, 1) },
+    { headRefOid: "sha-2", statusCheckRollup: listed },
+  ];
+  const lateForge = githubForge({
+    exec: async () => okExec(JSON.stringify(lateResponses.shift())),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+  const l1 = await lateForge.ciStatus(
+    { cwd: "/wt", timeoutMs: 5000 },
+    "https://github.com/o/r/pull/10",
+    "sha-2",
+  );
+  expect(l1.ok && l1.status.state).toBe("pending");
+
+  nowMs += 60_000;
+  const l2 = await lateForge.ciStatus(
+    { cwd: "/wt", timeoutMs: 5000 },
+    "https://github.com/o/r/pull/10",
+    "sha-2",
+  );
+  expect(l2.ok && l2.status.state).toBe("passed");
 });
 
 test("parseActionsUrl and readCiFailureLogs fetch job logs via gh run view with deliverEnv and fallback to runId", async () => {
