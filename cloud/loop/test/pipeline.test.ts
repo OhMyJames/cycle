@@ -7,6 +7,7 @@ import { LOOP_NOTICES_LIST, LoopNoticesListResultSchema } from "@cycle/protocol/
 import { type ApiTracker, LoopApiHandler } from "../src/api.ts";
 import type { Tuning } from "../src/config-file.ts";
 import { CriteriaBook } from "../src/criteria.ts";
+import { detachBlockedRun } from "../src/db/import-project.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { runHomeDir } from "../src/env.ts";
 import { recordRoundWarn } from "../src/flows/rounds.ts";
@@ -245,6 +246,33 @@ test("a blocked run resumes in the same session once the ticket is back in Todo"
   expect(result.status).toBe("delivered");
   expect(world.sessions.created.filter((id) => id.startsWith("dev"))).toEqual(["dev-1"]);
   expect((await world.store.events()).some((e) => e.kind === "resumed")).toBe(true);
+});
+
+test("a blocked run imported from another machine (CYC-616) is claimed again when put back: new worktree, new sessions", async () => {
+  const world = setup([ready()], { dev: dones(6), qa: [] }, {}, ["bun run check"]);
+  await world.pipeline.step();
+  const blocked = await world.store.load("CYC-1");
+  expect(blocked?.phase).toBe("blocked");
+  if (blocked === undefined) throw new Error("expected a run");
+  await world.store.save(detachBlockedRun(blocked));
+  world.world.fail.clear();
+  const placesBefore = world.sessions.places.length;
+  world.sessions.script.qa.push(done(PASS));
+  world.sessions.script.dev.push(done());
+  (world.tracker.issues[0] as Issue).columnId = 22;
+  expect((await world.pipeline.step()).status).toBe("delivered");
+  // The new dev session asked for a worktree to be made, not the old machine's path.
+  const devPlace = world.sessions.places.slice(placesBefore).find((p) => p.role === "dev");
+  expect(devPlace?.worktree).toBeDefined();
+  expect((await world.store.load("CYC-1"))?.worktree).not.toBeNull();
+  expect(world.sessions.created.filter((id) => id.startsWith("dev"))).toEqual(["dev-1", "dev-2"]);
+  const events = (await world.store.events()).map((e) => e.kind);
+  // Put back, it goes through the claim again: a new session, dependencies installed, the graph planned.
+  expect(events.slice(events.indexOf("resumed") + 1, events.indexOf("resumed") + 4)).toEqual([
+    "dev_session",
+    "install_measured",
+    "graph_plan_single",
+  ]);
 });
 
 test("a session that cannot be continued is replaced by one that starts from the files", async () => {

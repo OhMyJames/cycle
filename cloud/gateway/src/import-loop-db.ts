@@ -59,7 +59,7 @@ export const runImportLoopDb = (
     for (const [table, n] of Object.entries(result.counts)) out(`  ${table}: ${n}`);
     if (result.detached.length > 0)
       out(
-        `blocked runs let go of the old machine's worktree and sessions (put back, they start again): ${result.detached.join(", ")}`,
+        `blocked runs let go of the old machine's worktree and sessions (put back, they are claimed again): ${result.detached.join(", ")}`,
       );
     return 0;
   } catch (error) {

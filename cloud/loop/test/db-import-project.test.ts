@@ -137,6 +137,7 @@ const standalone = async (unsettled = false): Promise<string> => {
     tx.markIntent(ids[2] as number, "stuck", "tracker said no");
     tx.notice("CYC-2", "blocked", "needs a person", "blocked:CYC-2");
     tx.action("CYC-2", "approve", { actor: "someone" });
+    tx.action("CYC-3", "intent_retry", { intentId: ids[2] as number, actor: "someone" });
     tx.beat("CYC-2", "blocked");
     tx.wait("CYC-1", "pr:o/r#1", T0);
     tx.signal("ci:o/r#1:abc", "pr:o/r#1", "webhook");
@@ -269,7 +270,7 @@ test("the Project's runs, events and stats read back from the cloud database as 
     graph_nodes: 2,
     intents: 3,
     notices: 1,
-    actions: 1,
+    actions: 2,
     heartbeats: 1,
     plans: 1,
     plan_memory: 1,
@@ -294,7 +295,7 @@ test("the Project's runs, events and stats read back from the cloud database as 
     expect(two).toMatchObject({
       phase: "blocked",
       blockedReason: "needs a person",
-      resumeFrom: null,
+      resumeFrom: "claimed",
       worktree: null,
       localBranch: null,
       devSessionId: null,
@@ -407,6 +408,10 @@ test("another Project already in the cloud database keeps its rows, and the two 
   const doc = SqliteStore.forProject(shared, loopDir, "DOC", now);
   await doc.save(run("DOC-1"));
   await doc.event("DOC-1", "claimed");
+  doc.transaction((tx) => {
+    tx.intent("DOC-1", "comment", { text: "a" }, "doc:1");
+    tx.intent("DOC-1", "comment", { text: "b" }, "doc:2");
+  });
   shared.close();
 
   importProjectDb({ source: await standalone(), projectKey: KEY, loopDir, now });
@@ -417,6 +422,12 @@ test("another Project already in the cloud database keeps its rows, and the two 
     expect((await other.store.all()).map((r) => r.key)).toEqual(["DOC-1"]);
     expect((await other.store.events()).map((e) => e.run)).toEqual(["DOC-1"]);
     expect((await cyc.store.all()).map((r) => r.key)).toEqual(["CYC-1", "CYC-2", "CYC-3"]);
+    // Intent ids are given anew; the retry the old Loop recorded still names the intent it retried.
+    const stuck = cyc.store.stuckIntents()[0];
+    expect(stuck?.dedupe).toBe("comment:CYC-3:1");
+    const retry = cyc.store.actions().find((a) => a.kind === "intent_retry");
+    expect(retry?.data).toEqual({ intentId: stuck?.id, actor: "someone" });
+    expect(stuck?.id).not.toBe(3);
   } finally {
     cyc.close();
     other.close();

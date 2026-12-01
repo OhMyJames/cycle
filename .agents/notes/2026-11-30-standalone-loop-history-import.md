@@ -26,7 +26,13 @@ A run also points at things that exist only on the old machine:
   - It reads the Project back through the store on both sides: runs, events, stats, criteria, progress, graphs, CI state, planning, intents, notices, actions, heartbeats and waits.
   - It rolls everything back if any of these differ.
 - **Settled work only.** Every run must be `done` or `blocked`, and every planning round finished or abandoned. Otherwise the import refuses and names them, and the person lets them finish or block on the old machine first.
-- **Blocked runs come over detached.** Worktree, local branch, sessions, findings, the dev review session, PR link and active node are cleared, and `resumeFrom` is cleared too. This is the state the Loop already gives a blocked run whose worktree was removed, so a run put back starts again from the flow's first phase.
+- **Blocked runs come over detached** (`detachBlockedRun`).
+  - Cleared: worktree, local branch, sessions, findings, and the dev flow's review session, PR link and active node.
+  - `resumeFrom` is set to `claimed`.
+  - These are the fields `removeWorktree` clears, with the same `resumeFrom`, when it removes a run's worktree.
+  - Put back, the run is claimed again: a new session, a new worktree, dependencies installed, the graph planned. `pipeline.test.ts` covers this path.
+  - Leaving `resumeFrom` empty would not work, because a dev run's first phase is `dev`, and that phase needs a worktree.
+- **Ids are given anew.** Autoincrement ids are given anew in the old order. The one stored value that names another row's id, an `intent_retry` action's `intentId`, is pointed at the new intent.
 - **Leases and claims end.** Graph nodes a lease had started go back to `pending`, and `scheduled_by` is cleared. Review tasks a claimer held go back to `pending`.
 - **What is left out.** The compute pool's tables are not imported: `daemons`, `node_leases`, `node_slots`, `node_pending_signals`, `node_signal_acks`. The scheduler rebuilds slots from `graph_nodes`.
 - **Every table is classified.** A test fails if a table added later is neither copied nor left out.
@@ -43,5 +49,6 @@ A run also points at things that exist only on the old machine:
 
 - At cutover the old Loop has to be drained or its work blocked first. The refusal says what is left.
 - A blocked run imported this way loses its PR link in the run record, as it does after a worktree cleanup. The PR itself and the branch stay on the forge.
+- Inbox items are named from notice and intent ids, so a desktop that was open across the cutover sees them under new ids after reloading.
 - The target is migrated to the current schema when it is opened, even if the import is then refused. Its data is unchanged.
 - How `docker compose run` behaves on `infra-sgp` with this compose file (container name, read-only root, mounts) is written in the RUNBOOK but was not run there in this change.

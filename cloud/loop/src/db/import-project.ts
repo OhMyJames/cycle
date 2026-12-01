@@ -97,7 +97,7 @@ const SCRATCH = `${DB_FILE}.import-project`;
 export type ProjectImportResult = {
   /** Rows written, per table. */
   counts: Record<string, number>;
-  /** Blocked runs whose worktree and sessions on the old machine were let go: put back, they start again. */
+  /** Blocked runs whose worktree and sessions on the old machine were let go: put back, they are claimed again. */
   detached: string[];
 };
 
@@ -176,9 +176,27 @@ const checkSource = (src: Database): void => {
 };
 
 /**
- * What only made sense on the old machine. A blocked run lets go of its worktree, branch and sessions, as the Loop does
- * when a blocked run's worktree is removed (`removeWorktree` and the dev flow's `afterRemoved`): put back, it starts
- * again. Graph nodes and review tasks held by a lease or claimer that is gone go back to waiting.
+ * A blocked run as it comes over from another machine: its worktree, branch and sessions stay behind, as `removeWorktree`
+ * leaves a run whose worktree it removed (with the dev flow's `afterRemoved`), and `resumeFrom: "claimed"`, so a person
+ * putting it back has it claimed again: a fresh worktree from the branch on the forge, new sessions.
+ */
+export const detachBlockedRun = (run: RunRecord): RunRecord =>
+  applyPatch(run, {
+    worktree: null,
+    localBranch: null,
+    devSessionId: null,
+    qaSessionId: null,
+    findings: null,
+    resumeFrom: "claimed",
+    cleanupNote: null,
+    ...(run.kind === "dev"
+      ? { dev: { reviewSessionId: null, prUrl: null, activeNodeId: null } }
+      : {}),
+  });
+
+/**
+ * What only made sense on the old machine: blocked runs are detached (`detachBlockedRun`), and graph nodes and review
+ * tasks held by a lease or claimer that is gone go back to waiting. Returns the detached run keys.
  */
 const normalise = (src: Database, now: () => Date): string[] => {
   const ops = new StoreOps("", src, now);
@@ -191,18 +209,7 @@ const normalise = (src: Database, now: () => Date): string[] => {
     const detached: string[] = [];
     for (const run of ops.all()) {
       if (run.phase !== "blocked") continue;
-      const next: RunRecord = applyPatch(run, {
-        worktree: null,
-        localBranch: null,
-        devSessionId: null,
-        qaSessionId: null,
-        findings: null,
-        resumeFrom: null,
-        cleanupNote: null,
-        ...(run.kind === "dev"
-          ? { dev: { reviewSessionId: null, prUrl: null, activeNodeId: null } }
-          : {}),
-      });
+      const next = detachBlockedRun(run);
       if (isDeepStrictEqual(next, run)) continue;
       ops.put(next);
       detached.push(run.key);
@@ -249,24 +256,38 @@ const conflicts = (target: Database, src: Database, key: string): string[] => {
   return found;
 };
 
-const copy = (target: Database, src: Database, key: string): Record<string, number> => {
+/** An `intent_retry` action names the intent it retried by id; ids are given anew, so it is pointed at the new one. */
+const retargetAction = (row: Row, intentIds: Map<number, number>): Row => {
+  if (row.kind !== "intent_retry" || typeof row.data !== "string") return row;
+  const data = JSON.parse(row.data) as { intentId?: unknown };
+  const id = typeof data.intentId === "number" ? intentIds.get(data.intentId) : undefined;
+  return id === undefined ? row : { ...row, data: JSON.stringify({ ...data, intentId: id }) };
+};
+
+const copy = (
+  target: Database,
+  src: Database,
+  key: string,
+): { counts: Record<string, number>; intentIds: Map<number, number> } => {
   const counts: Record<string, number> = {};
+  const intentIds = new Map<number, number>();
   for (const [table, rewrite] of Object.entries(COPIED_TABLES)) {
     let n = 0;
     for (const row of rows(src, `SELECT * FROM ${table} ORDER BY rowid`)) {
-      const next = rewrite(row, key);
+      const next = rewrite(table === "actions" ? retargetAction(row, intentIds) : row, key);
       if (next === undefined) continue;
       const columns = Object.keys(next);
-      target
+      const written = target
         .query(
           `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
         )
         .run(...(columns.map((c) => next[c]) as (string | number | null)[]));
+      if (table === "intents") intentIds.set(row.id as number, Number(written.lastInsertRowid));
       n++;
     }
     counts[table] = n;
   }
-  return counts;
+  return { counts, intentIds };
 };
 
 const strip = <T extends { id: number }>(list: T[]): Omit<T, "id">[] =>
@@ -283,7 +304,12 @@ const orMissing = <T>(read: () => T): T | "missing" => {
 };
 
 /** The Project as the store reads it, before (`src`, unscoped) and after (`target`, scoped): it must be the same. */
-const verify = (before: StoreOps, after: StoreOps, counts: Record<string, number>): void => {
+const verify = (
+  before: StoreOps,
+  after: StoreOps,
+  counts: Record<string, number>,
+  intentIds: Map<number, number>,
+): void => {
   const same = (what: string, a: unknown, b: unknown) => {
     if (!isDeepStrictEqual(a, b)) throw new Error(`${what} differ after the import`);
   };
@@ -308,7 +334,21 @@ const verify = (before: StoreOps, after: StoreOps, counts: Record<string, number
   same("the pending intents", strip(before.pendingIntents()), strip(after.pendingIntents()));
   same("the stuck intents", strip(before.stuckIntents()), strip(after.stuckIntents()));
   same("the notices", strip(before.notices()), strip(after.notices()));
-  same("the actions", strip(before.actions()), strip(after.actions()));
+  same(
+    "the actions",
+    strip(before.actions()).map((a) =>
+      a.kind === "intent_retry"
+        ? {
+            ...a,
+            data: JSON.parse(
+              retargetAction({ kind: a.kind, data: JSON.stringify(a.data) }, intentIds)
+                .data as string,
+            ),
+          }
+        : a,
+    ),
+    strip(after.actions()),
+  );
   same("the heartbeats", before.heartbeats(), after.heartbeats());
   same("the waits", before.waits(), after.waits());
   for (const [table, n] of Object.entries(counts)) {
@@ -366,8 +406,8 @@ export const importProjectDb = (options: {
     const into = target;
     const from = src;
     const counts = scopedStore.transaction((after) => {
-      const counts = copy(into, from, key);
-      verify(before, after, counts);
+      const { counts, intentIds } = copy(into, from, key);
+      verify(before, after, counts, intentIds);
       return counts;
     });
     return { counts, detached };
