@@ -2,7 +2,7 @@ import type { StoreOps } from "../../db/store.ts";
 import { Blocked, judgeFixRound, NetworkWait, type StepResult, tail } from "../../engine/flow.ts";
 import { deadlineFor, recordHeartbeat } from "../../engine/heartbeat.ts";
 import { isNetworkError } from "../../network.ts";
-import { readCiOnce } from "../../pr.ts";
+import { countedCiChecks, readCiOnce } from "../../pr.ts";
 import type { Issue } from "../../types.ts";
 import { recordRoundWarn } from "../rounds.ts";
 import { handleConflict } from "./conflict.ts";
@@ -73,12 +73,15 @@ export async function ci(
   }
   const waiting = h.need(wait ?? undefined);
 
+  const sinceMs = new Date(waiting.since).getTime();
+
   // A network error is retried on the single read, so the CI timeout budget is not restarted by it.
   const result = await readCiOnce({
     staleFailedUrls: new Set(waiting.staleFailedUrls),
     prRef: prUrl,
     requiredChecks: config.ciChecks,
     expectedHeadSha: headSha,
+    sinceMs,
     forge: h.d.forge,
     cwd: worktree,
     commandTimeoutMs: config.commandTimeoutMs,
@@ -91,11 +94,11 @@ export async function ci(
     throw new Blocked(`读取 CI 状态失败：${tail(result.error)}`);
   }
   if (result.outcome === "pending") {
-    const sinceMs = new Date(waiting.since).getTime();
     const now = clock.now().getTime();
     if (now - sinceMs >= config.ciTimeoutMs) {
       const pendingNames =
-        result.status.pending.map((c) => c.name).join("、") || config.ciChecks.join("、");
+        result.status.pending.map((c) => c.name).join("、") ||
+        countedCiChecks(result.status, config.ciChecks).join("、");
       const failedNames = result.status.failed.map((c) => c.name).join("、");
       const detail =
         failedNames !== ""
@@ -182,7 +185,10 @@ export async function ci(
     return undefined;
   }
 
-  x.greenSeen.set(run.key, headSha);
+  x.greenSeen.set(run.key, {
+    sha: headSha,
+    checks: countedCiChecks(result.status, config.ciChecks),
+  });
   await h.d.store.saveCi(run.key, { greenSha: headSha });
   await store.event(run.key, "ci_passed", { ciRound: run.dev.ciRound });
   await save({ phase: "review", dev: { prUrl, ciWait: null } });

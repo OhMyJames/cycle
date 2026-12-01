@@ -165,7 +165,26 @@ test("ciStatus checks jobs by name and prefix-matched shards", async () => {
   let r = await forge.ciStatus(at, pr, SHA, ["check", "unit-host"]);
   if (!r.ok) throw new Error(r.error);
   expect(r.status.state).toBe("pending");
-  expect(r.status.checks.map((c) => c.name)).toEqual(["check", "unit-host 1/2", "unit-host 2/2"]);
+  expect(r.status.checks.map((c) => c.name)).toEqual([
+    "check",
+    "unit-host 1/2",
+    "unit-host 2/2",
+    "unit-hostile",
+  ]);
+  expect(r.status.pending.map((c) => c.name)).toEqual(["unit-host 2/2"]);
+  expect(r.status.failed.map((c) => c.name)).toEqual(["unit-hostile"]);
+  // `unit-hostile` does not satisfy required `unit-host` when its shards are absent.
+  list = jobs([
+    [1, "check", "success"],
+    [4, "unit-hostile", "success"],
+  ]);
+  r = await forge.ciStatus(at, pr, SHA, ["check", "unit-host"]);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("pending");
+  expect(r.status.pending).toEqual([
+    { name: "unit-host", status: "pending", rawState: "MISSING", detailsUrl: null },
+  ]);
+  expect(r.status.checks.map((c) => c.name)).toEqual(["check", "unit-host", "unit-hostile"]);
   list = jobs([
     [1, "check", "success"],
     [2, "unit-host 1/2", "failed"],
@@ -196,6 +215,134 @@ test("ciStatus uses configured default checks and reads pending without a pipeli
   if (!r.ok) throw new Error(r.error);
   expect(r.status.state).toBe("pending");
   expect(r.status.checks.map((c) => c.name)).toEqual(["lint"]);
+});
+
+test("ciStatus counts out-of-list jobs on the pipeline (failed, pending, passed, skipped, allow_failure, rerun)", async () => {
+  const listed = [
+    { id: 1, name: "check", status: "success", web_url: "https://gl/g/p/-/jobs/1" },
+    { id: 2, name: "browser", status: "success", web_url: "https://gl/g/p/-/jobs/2" },
+    { id: 3, name: "integration", status: "success", web_url: "https://gl/g/p/-/jobs/3" },
+  ];
+  let list: Array<{
+    id: number;
+    name: string;
+    status: string;
+    web_url?: string | null;
+    allow_failure?: boolean;
+  }> = [];
+  const { forge } = setup({
+    [`GET ${P}/merge_requests/7`]: () => J(mr()),
+    [`GET ${P}/pipelines/99/jobs`]: () => J(list),
+  });
+  const required = ["check", "browser", "integration"];
+
+  // Out-of-list `build` fails while required checks pass -> failed with `build` and its link.
+  list = [
+    ...listed,
+    { id: 40, name: "build", status: "failed", web_url: "https://gl/g/p/-/jobs/40" },
+  ];
+  let r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("failed");
+  expect(r.status.failed).toEqual([
+    { name: "build", status: "failed", rawState: "FAILED", detailsUrl: "https://gl/g/p/-/jobs/40" },
+  ]);
+  expect(r.status.checks.map((c) => c.name)).toEqual([...required, "build"]);
+
+  // Out-of-list `build` passes -> passed and included in `checks`.
+  list = [
+    ...listed,
+    { id: 41, name: "build", status: "success", web_url: "https://gl/g/p/-/jobs/41" },
+  ];
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+  expect(r.status.checks.map((c) => c.name)).toEqual([...required, "build"]);
+
+  // Out-of-list `build` running / pending / created -> pending with `build`.
+  for (const status of ["running", "pending", "created"]) {
+    list = [...listed, { id: 42, name: "build", status, web_url: "https://gl/g/p/-/jobs/42" }];
+    r = await forge.ciStatus(at, "7", SHA, required);
+    if (!r.ok) throw new Error(r.error);
+    expect(r.status.state).toBe("pending");
+    expect(r.status.pending.map((c) => c.name)).toEqual(["build"]);
+    expect(r.status.checks.map((c) => c.name)).toEqual([...required, "build"]);
+  }
+
+  // Out-of-list skipped, allow_failure failed, or optional manual job -> passed and included in `checks`.
+  list = [
+    ...listed,
+    { id: 50, name: "deploy", status: "skipped", web_url: "https://gl/g/p/-/jobs/50" },
+    {
+      id: 51,
+      name: "lint-extra",
+      status: "failed",
+      allow_failure: true,
+      web_url: "https://gl/g/p/-/jobs/51",
+    },
+    {
+      id: 52,
+      name: "manual-deploy",
+      status: "manual",
+      allow_failure: true,
+      web_url: "https://gl/g/p/-/jobs/52",
+    },
+  ];
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+  expect(r.status.failed).toEqual([]);
+  expect(r.status.pending).toEqual([]);
+  expect(r.status.checks.map((c) => c.name)).toEqual([
+    ...required,
+    "deploy",
+    "lint-extra",
+    "manual-deploy",
+  ]);
+  expect(r.status.checks.every((c) => c.status === "passed")).toBe(true);
+
+  // Path-filtered out-of-list job absent while required checks pass -> passed (not pending).
+  list = [...listed];
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+  expect(r.status.checks.map((c) => c.name)).toEqual(required);
+
+  // Retried out-of-list job with the same name keeps the latest attempt (highest id).
+  list = [
+    ...listed,
+    { id: 60, name: "build", status: "failed", web_url: "https://gl/g/p/-/jobs/60" },
+    { id: 61, name: "build", status: "success", web_url: "https://gl/g/p/-/jobs/61" },
+  ];
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+  expect(r.status.checks.map((c) => c.name)).toEqual([...required, "build"]);
+  expect(r.status.checks.at(-1)?.detailsUrl).toBe("https://gl/g/p/-/jobs/61");
+
+  // Unstarted out-of-list manual job without allow_failure (e.g. a deploy gate) does not hold CI pending,
+  // whereas a required manual job without allow_failure still keeps CI pending.
+  list = [
+    ...listed,
+    {
+      id: 70,
+      name: "deploy-prod",
+      status: "manual",
+      allow_failure: false,
+      web_url: "https://gl/g/p/-/jobs/70",
+    },
+    { id: 71, name: "release-gate", status: "manual", web_url: "https://gl/g/p/-/jobs/71" },
+  ];
+  r = await forge.ciStatus(at, "7", SHA, required);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("passed");
+  expect(r.status.pending).toEqual([]);
+  expect(r.status.checks.map((c) => c.name)).toEqual([...required, "deploy-prod", "release-gate"]);
+
+  r = await forge.ciStatus(at, "7", SHA, [...required, "deploy-prod"]);
+  if (!r.ok) throw new Error(r.error);
+  expect(r.status.state).toBe("pending");
+  expect(r.status.pending.map((c) => c.name)).toEqual(["deploy-prod"]);
 });
 
 test("failedLogs reads the job trace, tails it and hides the token", async () => {
