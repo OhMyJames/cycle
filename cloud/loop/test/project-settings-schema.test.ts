@@ -11,10 +11,7 @@ const PY: Verification = {
   allow: [{ argv: ["uv", "run", "pytest"], rest: "pytest-nodes", evidence: "pytest" }],
 };
 
-export const project = (
-  settings: unknown,
-  forge: "github" | "gitlab" = "gitlab",
-): CloudProject => ({
+const project = (settings: unknown, forge: "github" | "gitlab" = "gitlab"): CloudProject => ({
   projectKey: "infra.HUB",
   planUrl: "https://plan.example/api/mcp",
   planKey: "k",

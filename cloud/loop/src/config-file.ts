@@ -193,6 +193,11 @@ const RepoSchema = z.object({
   ciChecks: z.array(text).min(1).optional(),
   /** The branch work items start from and merge into; left out means `main` (CYC-610). */
   defaultBranch: branch.optional(),
+  /**
+   * D4.2: `false` leaves a merge request the review passes for a person to merge. Left out means `true` (the loop
+   * merges, as before). A new GitLab Project must say which (`create_project`); an older one left out is let be.
+   */
+  autoMerge: z.boolean().optional(),
 });
 
 export const ConfigFileSchema = z.object({
@@ -429,7 +434,9 @@ export const ProjectSettingsSchema = ConfigFileSchema.omit({
   repo: true,
 })
   .extend({
-    repo: RepoSchema.pick({ mergeMethod: true, ciChecks: true }).strict().optional(),
+    repo: RepoSchema.pick({ mergeMethod: true, ciChecks: true, autoMerge: true })
+      .strict()
+      .optional(),
   })
   .strict();
 export type ProjectSettings = z.input<typeof ProjectSettingsSchema>;

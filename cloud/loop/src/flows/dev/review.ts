@@ -61,6 +61,7 @@ export async function review(
       criteria: book.items,
       resolvedFiles: run.dev.resolvedFiles ?? [],
       ...(unexpectedFiles.length > 0 ? { unexpectedFiles } : {}),
+      ...(config.autoMerge ? {} : { held: true }),
     },
     render: (r) =>
       renderReviewComment({
@@ -77,7 +78,7 @@ export async function review(
   const deliverWith = async (
     conclusion: string,
     body: string,
-    done: { decision: string; autoMerge: boolean },
+    done: { decision: string; autoMerge: boolean; held?: boolean },
     move: boolean,
     noticeText?: string,
   ) => {
@@ -318,9 +319,21 @@ export async function review(
         ciGreen,
         sessionId: reviewSessionId,
         verdict,
+        held: !config.autoMerge,
       }),
       "merge",
     );
+    // D4.2: the Project leaves the merge to a person. No merge is asked of the forge, so none can fail.
+    if (!config.autoMerge && ciGreen && commented.ok) {
+      const held = `独立评审通过（merge：${verdict.summary}），按配置不自动合并，等人合并：${prUrl}`;
+      return deliverWith(
+        "merge_held",
+        `已开 PR：${prUrl}\nCI（${config.ciChecks.join(" / ")}）全部通过，${held}`,
+        { decision: "merge", autoMerge: false, held: true },
+        true,
+        held,
+      );
+    }
     if (ciGreen && commented.ok) {
       let merged = await h.net(
         run.key,

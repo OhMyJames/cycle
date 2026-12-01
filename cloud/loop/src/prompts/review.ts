@@ -63,6 +63,8 @@ export type ReviewContext =
       criteria: Criterion[];
       resolvedFiles: readonly string[];
       unexpectedFiles?: readonly string[];
+      /** D4.2: the Project does not auto-merge; a person merges what the review passes. */
+      held?: boolean;
     }
   | { kind: "pr"; title: string; body: string };
 
@@ -86,6 +88,7 @@ export const reviewContextBrief = (
         retryNote,
         context.resolvedFiles,
         context.unexpectedFiles,
+        context.held === true,
       )
     : render({
         instructions,
@@ -114,13 +117,20 @@ export const reviewBrief = (
   retryNote?: string,
   resolvedFiles: readonly string[] = [],
   unexpectedFiles: readonly string[] = [],
+  held = false,
 ): string =>
   render({
     instructions,
     prUrl,
     who: ` (${issue.key}: ${issue.title})`,
     work: `The work item:\n---\n${issue.description}\n---`,
-    decisions: TICKET_DECISIONS,
+    // D4.2: said as it is, so a review does not pass more easily for thinking a merge follows on its own.
+    decisions: held
+      ? TICKET_DECISIONS.replace(
+          "the loop enables GitHub auto-merge (squash).",
+          "the loop leaves the merge to a person.",
+        )
+      : TICKET_DECISIONS,
     ciChecks,
     extra: `${resolvedFiles.length > 0 ? `\nThe base branch was merged into this branch and the loop's Dev resolved conflicts in: ${resolvedFiles.join(", ")}. The merge commit is not a change of the work item: read how each of those files was resolved (both sides kept where they should be, nothing of the base or of the work item lost) and judge the merged result.\n` : ""}${unexpectedFiles.length > 0 ? `\n${formatUnexpectedFilesNotice(unexpectedFiles).trimEnd()}\n` : ""}\nThe criteria, each run by the loop, with its result:\n${criteriaTable(criteria, true)}\n`,
     diff,

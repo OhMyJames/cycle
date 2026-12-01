@@ -45,7 +45,19 @@ const Forge = z.enum(["github", "gitlab"]);
 const Secret = z.string().trim().min(1).max(4096);
 const Settings = z.record(z.string(), z.unknown());
 const SETTINGS_HELP =
-  "settings: every other loop setting as written in a loop.json entry (devAgent, qaAgent, reviewAgent, models and efforts, workers, research, design, planning, prReview, operator, concurrency, tuning, daemonUpdateHoldMinutes, autoLabel, featureType, bugType, repo.mergeMethod, repo.ciChecks, verification); left out means the defaults.";
+  "settings: every other loop setting as written in a loop.json entry (devAgent, qaAgent, reviewAgent, models and efforts, workers, research, design, planning, prReview, operator, concurrency, tuning, daemonUpdateHoldMinutes, autoLabel, featureType, bugType, repo.mergeMethod, repo.ciChecks, repo.autoMerge (required for a new GitLab Project: false leaves the merge to a person), verification); left out means the defaults.";
+
+/**
+ * D4.2 / D23 N3: a new GitLab Project must say whether the Loop merges (`settings.repo.autoMerge`). One made before
+ * this was asked is let be: it merges as before (`update_project` does not ask).
+ */
+const autoMergeUnsaid = (input: ProjectInput): string | null => {
+  if (input.repo.forge !== "gitlab") return null;
+  const repo = (input.settings as { repo?: { autoMerge?: unknown } } | null)?.repo;
+  return typeof repo?.autoMerge === "boolean"
+    ? null
+    : "settings.repo.autoMerge is required for a GitLab Project: false leaves each merge to a person, true lets the Loop merge";
+};
 
 type Tool = {
   name: string;
@@ -451,7 +463,7 @@ export function createAdminMcp(deps: {
           },
           settings: a.settings ?? {},
         };
-        const problem = checkProject(input);
+        const problem = checkProject(input) ?? autoMergeUnsaid(input);
         if (problem !== null) return fail(problem);
         const created = store.createProject(input);
         if (created === "exists") return fail(`project ${a.key} already exists`);

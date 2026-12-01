@@ -220,6 +220,8 @@ export const renderReviewComment = (input: {
   verdict?: ReviewVerdict | undefined;
   rejectLimitReached?: boolean | undefined;
   systemError?: { reason: string; attempts: number } | null | undefined;
+  /** D4.2: the Project does not auto-merge; a merge conclusion waits for a person. */
+  held?: boolean | undefined;
 }): string => {
   const ciLine = input.ciGreen
     ? `CI（${input.ciChecks.join(" / ")}）：✅ 全绿`
@@ -249,7 +251,7 @@ ${sessionLine}
 ${input.verdict.summary}
 ${reasons}
 - ${ciLine}
-- 后续动作：开启 GitHub 自动合并（squash）
+- 后续动作：${input.held === true ? "按配置不自动合并，等人合并" : "开启 GitHub 自动合并（squash）"}
 
 ${sessionLine}
 `;

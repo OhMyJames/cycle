@@ -175,7 +175,13 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     },
     dryRun,
     verification: file.verification ?? null,
+    autoMerge: file.repo?.autoMerge ?? true,
   };
+  // D23 N3: a GitLab Project made before the switch did not say; it keeps merging as it did, and the log says so.
+  if (file.repo?.forge === "gitlab" && file.repo.autoMerge === undefined)
+    plog(
+      "warning: repo.autoMerge is not set for a GitLab Project; the loop enables auto-merge as before",
+    );
   const tuning = {
     initial: file.tuning ?? {},
     reload: async () => {

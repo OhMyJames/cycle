@@ -283,6 +283,8 @@ export type Config = AgentOverrides & {
   repoSlug: string | null;
   /** The Project's own install, gate and acceptance commands (D5); null: the bun rules. */
   verification: Verification | null;
+  /** D4.2: false leaves a merge request the review passes for a person to merge; true enables auto-merge. */
+  autoMerge: boolean;
 };
 
 export type PlanningConfig = {
@@ -373,6 +375,7 @@ export const defaultConfig = (
   operator: { blockedThreshold: 3, inspectIntervalMinutes: 60 },
   repoSlug: null,
   verification: null,
+  autoMerge: true,
   ...partial,
 });
 
