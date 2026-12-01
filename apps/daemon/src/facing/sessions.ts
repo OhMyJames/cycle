@@ -361,7 +361,7 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
       const startModel = { ...definition.newSession, ...saved, ...overrides }.model;
       const made =
         startModel !== undefined ? { ...rest, _meta: { [META.model]: startModel } } : rest;
-      const { link, created: answer } = await core.startAgent(session, made);
+      const { link, created: answer, generation } = await core.startAgent(session, made);
       if (answer === undefined) throw new Error("The agent did not answer session/new");
       session.entry = { ...session.entry, agentSessionId: answer.sessionId };
       // Cycle's defaults for the agent, then what the user set as its defaults, then what they asked of this one.
@@ -403,7 +403,7 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
         session.entry = { ...session.entry, config: recorded };
       }
       // Publish the session only after every requested setting has been accepted.
-      core.sessions.set(id, session);
+      core.publishSession(session, generation);
       session.lastActive = core.now();
       await core.index.put(id, session.entry);
       core.changed();
@@ -562,7 +562,7 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
     }
     session.closed = true;
     session.link?.kill();
-    for (const attachment of session.attachments) attachment.detach();
+    for (const attachment of session.attachments) session.detach(attachment);
     // Gone from the list now; their processes end on their own time, not the answer's.
     void core.terminals.closeSession(session.id);
     try {
