@@ -317,36 +317,48 @@ export class DaemonSessions implements Sessions {
     worktree?: { base: string; name: string };
     plugins?: string[];
   }): Promise<{ sessionId: string; cwd: string; branch: string | null }> {
-    const sessionId = await this.#client.newSession({
-      cwd: input.cwd,
-      agent: input.agent,
-      origin: {
-        kind: "loop",
-        role: input.role,
-        ...(this.#projectKey !== undefined ? { project: this.#projectKey } : {}),
-        ...(input.run !== undefined ? { run: input.run } : {}),
-      },
-      ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
-      ...(input.plugins !== undefined ? { plugins: input.plugins } : {}),
-    });
+    // D10: the model and effort go with `session/new`, so the session starts on them: an agent that serves the owner's
+    // models (`team/<id>`) picks its provider when the conversation begins and cannot change it later.
+    const startConfig = {
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
+    };
+    const sessionId = await this.#client
+      .newSession({
+        cwd: input.cwd,
+        agent: input.agent,
+        ...(Object.keys(startConfig).length > 0 ? { config: startConfig } : {}),
+        origin: {
+          kind: "loop",
+          role: input.role,
+          ...(this.#projectKey !== undefined ? { project: this.#projectKey } : {}),
+          ...(input.run !== undefined ? { run: input.run } : {}),
+        },
+        ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
+        ...(input.plugins !== undefined ? { plugins: input.plugins } : {}),
+      })
+      .catch((error: unknown) => {
+        // The daemon refuses the whole `session/new` when a setting is not one the agent takes: no session is left.
+        if (Object.keys(startConfig).length === 0) throw error;
+        const what = [
+          input.model ? `model ${input.model}` : "",
+          input.effort ? `effort ${input.effort}` : "",
+        ]
+          .filter(Boolean)
+          .join(", ");
+        throw new Error(
+          `could not set ${what} for the ${input.role} session: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
     const mode = readOnlyMode(input.role, input.agent);
     try {
-      if (input.model) await this.#client.setConfig(sessionId, "model", input.model);
-      if (input.effort) await this.#client.setConfig(sessionId, "effort", input.effort);
       if (mode !== undefined) await this.#client.setConfig(sessionId, "mode", mode);
     } catch (error) {
       // The session id is never returned, so nobody could remove it later: do it here. The worktree is kept, a
       // replacement or retry session uses the same one.
       await this.#client.delete(sessionId).catch(() => {});
-      const what = [
-        input.model ? `model ${input.model}` : "",
-        input.effort ? `effort ${input.effort}` : "",
-        mode !== undefined ? `mode ${mode}` : "",
-      ]
-        .filter(Boolean)
-        .join(", ");
       throw new Error(
-        `could not set ${what} for the ${input.role} session: ${error instanceof Error ? error.message : String(error)}`,
+        `could not set mode ${mode} for the ${input.role} session: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
     let cwd = input.cwd;
