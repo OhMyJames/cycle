@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
 import { Pipeline } from "../src/pipeline.ts";
+import type { Forge } from "../src/ports/forge.ts";
 import type { Exec } from "../src/types.ts";
 import {
   CHECKED,
@@ -31,6 +32,8 @@ export const runReviewCase = async (
   dir: string,
   changedPathsOutput: string | "fail",
   fakes: MergeFakes = {},
+  /** A forge built over the case's exec, in place of GitHub's (D13: a GitLab merge request). */
+  forgeOf?: (exec: Exec, env: Record<string, string>) => Forge,
 ) => {
   const w: World = {
     fail: new Set(),
@@ -80,6 +83,7 @@ export const runReviewCase = async (
     log: () => {},
     env: { PATH: "/bin", GH_TOKEN: "gh" },
     sleep: async () => {},
+    ...(forgeOf !== undefined ? { forge: forgeOf(exec, { PATH: "/bin", GH_TOKEN: "gh" }) } : {}),
   });
   const result = await pipeline.step();
   const events = await store.events();
