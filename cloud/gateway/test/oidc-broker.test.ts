@@ -431,3 +431,31 @@ describe("refresh and revoke", () => {
 test("PKCE challenge in the helper matches S256", () => {
   expect(createHash("sha256").update("v").digest("base64url")).toHaveLength(43);
 });
+
+describe("upstream discovery failure", () => {
+  test("a non-JSON error page is logged by its status, and the sign-in answers 502", async () => {
+    const lines: string[] = [];
+    const config = loadConfig({
+      CYCLE_GATEWAY_BASE_URL: base,
+      CYCLE_GATEWAY_UPSTREAM_ISSUER: idp.issuer,
+      CYCLE_GATEWAY_UPSTREAM_CLIENT_ID: idp.clientId,
+      CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET: SECRET,
+    });
+    const broker = createOidcBroker({
+      config,
+      store,
+      key,
+      now: () => clock,
+      log: (m) => lines.push(m),
+      fetch: async () => new Response("<html>Bad Gateway</html>", { status: 502 }),
+    });
+    const endpoints = await discover(fetch, base);
+    const attempt = newAttempt("http://127.0.0.1:1/callback");
+    const url = new URL(authorizeUrl(endpoints, client(), attempt));
+    const response = await broker.handle(new Request(url), url.pathname.slice(PREFIX.length));
+    expect(response?.status).toBe(502);
+    expect(lines).toEqual([
+      "oidc broker upstream discovery failed: upstream discovery failed (http 502)",
+    ]);
+  });
+});
