@@ -1787,74 +1787,109 @@ describe("team-prefixed projectKey (infra.CYC) ticket key normalization (CYC-622
       (await actTeam("to_todo", ["infra.CYC-608"])).result,
     );
     expect(res.results).toEqual([{ key: "infra.CYC-608", status: "ok" }]);
-    expect(teamTracker.issues.get(608)?.columnId).toBe(2);
+    expect(teamTracker.issues.get(608)).toMatchObject({ columnId: 2, labelIds: [11] });
+    expect(teamStore.actions("infra.CYC-608").at(-1)).toMatchObject({
+      kind: "ticket_to_todo",
+      data: { actor: "james", actorKind: "desktop", status: "ok" },
+    });
 
     teamTracker.seed(609, 2, [11], "in todo");
     const back = LoopTicketsActResultSchema.parse(
       (await actTeam("to_backlog", ["INFRA.CYC-609"])).result,
     );
     expect(back.results).toEqual([{ key: "INFRA.CYC-609", status: "ok" }]);
-    expect(teamTracker.issues.get(609)?.columnId).toBe(1);
+    expect(teamTracker.issues.get(609)).toMatchObject({ columnId: 1, labelIds: [] });
 
     teamTracker.seed(610, 1, [12], "backlog pending");
     const approved = LoopTicketsActResultSchema.parse(
       (await actTeam("approve", ["infra.CYC-610"], true)).result,
     );
     expect(approved.results).toEqual([{ key: "infra.CYC-610", status: "ok" }]);
-    expect(teamTracker.issues.get(610)?.columnId).toBe(2);
+    expect(teamTracker.issues.get(610)).toMatchObject({ columnId: 2, labelIds: [11] });
 
     teamTracker.seed(611, 1, [12], "backlog return");
     const returned = LoopTicketsActResultSchema.parse(
       (await actTeam("return", ["infra.CYC-611"])).result,
     );
     expect(returned.results).toEqual([{ key: "infra.CYC-611", status: "ok" }]);
+    expect(teamTracker.issues.get(611)).toMatchObject({ columnId: 1, labelIds: [13] });
 
     teamTracker.seed(612, 5, [11], "short key blocked");
-    const mixed = LoopTicketsActResultSchema.parse(
-      (await actTeam("to_todo", ["CYC-612", "other.CYC-612", "ABC-612"])).result,
+    const shortRes = LoopTicketsActResultSchema.parse(
+      (await actTeam("to_todo", ["CYC-612"])).result,
     );
-    expect(mixed.results).toEqual([
-      { key: "CYC-612", status: "ok" },
-      { key: "other.CYC-612", status: "skipped", reason: "not_found" },
-      { key: "ABC-612", status: "skipped", reason: "not_found" },
+    expect(shortRes.results).toEqual([{ key: "CYC-612", status: "ok" }]);
+    expect(teamTracker.issues.get(612)).toMatchObject({ columnId: 2, labelIds: [11] });
+
+    teamTracker.seed(613, 5, [11], "other team untouched");
+    teamTracker.writes.length = 0;
+    const rejected = LoopTicketsActResultSchema.parse(
+      (await actTeam("to_todo", ["other.CYC-613", "ABC-613"])).result,
+    );
+    expect(rejected.results).toEqual([
+      { key: "other.CYC-613", status: "skipped", reason: "not_found" },
+      { key: "ABC-613", status: "skipped", reason: "not_found" },
     ]);
-    expect(teamTracker.issues.get(612)?.columnId).toBe(2);
+    expect(teamTracker.writes).toEqual([]);
+    expect(teamTracker.issues.get(613)).toMatchObject({ columnId: 5, labelIds: [11] });
+  });
+
+  test("loop/ticket/get accepts team-prefixed and short keys, rejects other teams/projects", async () => {
+    teamTracker.seed(614, 5, [11], "detail ticket");
+    for (const key of ["infra.CYC-614", "INFRA.CYC-614", "CYC-614"]) {
+      const detail = LoopTicketDetailSchema.parse(
+        (await teamServer.ask("loop/ticket/get", { project: "infra.CYC", key })).result,
+      );
+      expect(detail.title).toBe("detail ticket");
+    }
+    for (const key of ["other.CYC-614", "ABC-614"]) {
+      const reply = await teamServer.ask("loop/ticket/get", { project: "infra.CYC", key });
+      expect(reply.error).toMatchObject({ code: -32602, data: { reason: "not_found" } });
+    }
   });
 
   test("loop/intents/retry matches stuck intents by team-prefixed and short key, ignores other teams", async () => {
-    teamStore.intent("CYC-620", "comment", { issueId: 1, issueNumber: 620 }, "team-r-1");
-    const id1 = teamStore.pendingIntents().find((i) => i.dedupe === "team-r-1")?.id ?? 0;
-    teamStore.markIntent(id1, "stuck", "error");
+    const stickTeam = (runKey: string, issueNumber: number, dedupe: string) => {
+      teamStore.intent(runKey, "comment", { issueId: 1, issueNumber }, dedupe);
+      const id = teamStore.pendingIntents().find((i) => i.dedupe === dedupe)?.id ?? 0;
+      teamStore.markIntent(id, "stuck", "error");
+      return id;
+    };
+    const retryTeam = (key: string) =>
+      teamServer.ask("loop/intents/retry", {
+        project: "infra.CYC",
+        key,
+        actor: "james",
+        actorKind: "desktop",
+      });
 
-    expect(
-      (
-        await teamServer.ask("loop/intents/retry", {
-          project: "infra.CYC",
-          key: "other.CYC-620",
-          actor: "james",
-          actorKind: "desktop",
-        })
-      ).result,
-    ).toEqual({ retried: 0 });
-    expect(
-      (
-        await teamServer.ask("loop/intents/retry", {
-          project: "infra.CYC",
-          key: "ABC-620",
-          actor: "james",
-          actorKind: "desktop",
-        })
-      ).result,
-    ).toEqual({ retried: 0 });
-    expect(
-      (
-        await teamServer.ask("loop/intents/retry", {
-          project: "infra.CYC",
-          key: "infra.CYC-620",
-          actor: "james",
-          actorKind: "desktop",
-        })
-      ).result,
-    ).toEqual({ retried: 1 });
+    const id620 = stickTeam("CYC-620", 620, "team-r-1");
+    expect((await retryTeam("other.CYC-620")).result).toEqual({ retried: 0 });
+    expect((await retryTeam("ABC-620")).result).toEqual({ retried: 0 });
+    expect(teamStore.stuckIntents().some((i) => i.id === id620)).toBe(true);
+
+    expect((await retryTeam("infra.CYC-620")).result).toEqual({ retried: 1 });
+    expect(teamStore.stuckIntents().some((i) => i.id === id620)).toBe(false);
+    expect(teamStore.pendingIntents().find((i) => i.id === id620)).toMatchObject({
+      status: "pending",
+      attempts: 0,
+      nextAt: null,
+    });
+
+    const id621 = stickTeam("CYC-621", 621, "team-r-2");
+    expect((await retryTeam("INFRA.CYC-621")).result).toEqual({ retried: 1 });
+    expect(teamStore.pendingIntents().find((i) => i.id === id621)).toMatchObject({
+      status: "pending",
+      attempts: 0,
+      nextAt: null,
+    });
+
+    const id622 = stickTeam("infra.CYC-622", 622, "team-r-3");
+    expect((await retryTeam("CYC-622")).result).toEqual({ retried: 1 });
+    expect(teamStore.pendingIntents().find((i) => i.id === id622)).toMatchObject({
+      status: "pending",
+      attempts: 0,
+      nextAt: null,
+    });
   });
 });
