@@ -9,6 +9,7 @@ import { ConcurrencySchema, resolveConcurrency } from "./lease-config.ts";
 import { parseGitlabUrl } from "./ports/gitlab.ts";
 import { repoDisplayName } from "./projects.ts";
 import type { Config } from "./types.ts";
+import { VerificationSchema } from "./verify-rules.ts";
 
 const text = z.string().trim().min(1);
 const agent = z.string().trim().min(1);
@@ -234,6 +235,8 @@ export const ConfigFileSchema = z.object({
   operator: OperatorSchema.optional(),
   /** Role slots and lease timing for node scheduling (CYC-575). */
   concurrency: ConcurrencySchema.optional(),
+  /** The Project's own install, gate and acceptance commands (D5). Left out: the bun rules. */
+  verification: VerificationSchema.optional(),
 });
 /** As parsed: `repoRoot` is always resolved (absolute path or `@repo/<owner>/<repo>`); `stateDir` may be omitted in cloud daemon mode. */
 export type ConfigFile = Omit<
@@ -279,6 +282,10 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     if (issue?.path[0] === "tuning") throw new Error(`${source}: ${describeIssues(parsed.error)}`);
+    if (issue?.path[0] === "verification")
+      throw new Error(
+        `${source}: Project ${String(body.projectKey)}: invalid ${issue.path.join(".")}: ${issue.message}`,
+      );
     throw new Error(`${source}: invalid ${issue?.path.join(".") ?? "value"}: ${issue?.message}`);
   }
   if (parsed.data.workspaceMode === "daemon" && parsed.data.repo?.url === undefined) {

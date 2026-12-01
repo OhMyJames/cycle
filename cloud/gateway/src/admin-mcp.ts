@@ -45,7 +45,7 @@ const Forge = z.enum(["github", "gitlab"]);
 const Secret = z.string().trim().min(1).max(4096);
 const Settings = z.record(z.string(), z.unknown());
 const SETTINGS_HELP =
-  "settings: every other loop setting as written in a loop.json entry (devAgent, qaAgent, reviewAgent, models and efforts, workers, research, design, planning, prReview, operator, concurrency, tuning, daemonUpdateHoldMinutes, autoLabel, featureType, bugType, repo.mergeMethod, repo.ciChecks); left out means the defaults.";
+  "settings: every other loop setting as written in a loop.json entry (devAgent, qaAgent, reviewAgent, models and efforts, workers, research, design, planning, prReview, operator, concurrency, tuning, daemonUpdateHoldMinutes, autoLabel, featureType, bugType, repo.mergeMethod, repo.ciChecks, verification); left out means the defaults.";
 
 type Tool = {
   name: string;

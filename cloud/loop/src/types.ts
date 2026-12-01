@@ -3,6 +3,7 @@
 
 import { type ConcurrencyConfig, resolveConcurrency } from "./lease-config.ts";
 import { type AgentOverrides, loadRoles, type Roles } from "./roles.ts";
+import type { Verification } from "./verify-rules.ts";
 
 /**
  * A work item's key: `CYC-318`, or with the team prefix a cloud Project's key carries, `infra.CYC-318` (the prefix
@@ -278,6 +279,8 @@ export type Config = AgentOverrides & {
   operator: { blockedThreshold: number; inspectIntervalMinutes: number };
   /** `owner/name` of the repository the pull requests are on; null when it is not known. */
   repoSlug: string | null;
+  /** The Project's own install, gate and acceptance commands (D5); null: the bun rules. */
+  verification: Verification | null;
 };
 
 export type PlanningConfig = {
@@ -367,6 +370,7 @@ export const defaultConfig = (
   prReview: null,
   operator: { blockedThreshold: 3, inspectIntervalMinutes: 60 },
   repoSlug: null,
+  verification: null,
   ...partial,
 });
 

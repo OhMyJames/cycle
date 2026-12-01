@@ -7,6 +7,14 @@
 import { z } from "zod";
 import { summarizeFailure } from "./failure.ts";
 import type { Exec, ExecResult } from "./types.ts";
+import {
+  needsPytestEvidence,
+  parseProjectVerify,
+  pytestOutcome,
+  SAFE_PATH,
+  SAFE_WORD,
+  type Verification,
+} from "./verify-rules.ts";
 
 export const CriterionSchema = z.object({
   id: z.number().int().positive(),
@@ -109,17 +117,18 @@ export const parseCriteria = (description: string): ParsedCriterion[] =>
     return { text, commands };
   });
 
-const SAFE_WORD = /^[\w.:/@=+-]+$/;
-const SAFE_PATH = /^(?!-)(?!\/)[\w./-]+$/;
-
 /**
  * The commands a criterion may name, as argv, or undefined when it is not one of them.
  *
  * Whoever wrote the work item (or a session that drafted it) wrote the command, and this loop runs it with no one
  * watching. So it is not a shell line: it is one of a few forms, with plain words and no shell syntax, and a test path
- * that stays inside the repository.
+ * that stays inside the repository. A Project that configures `verification` (D5) has its own forms instead.
  */
-export const parseVerify = (command: string): string[] | undefined => {
+export const parseVerify = (
+  command: string,
+  verification?: Verification | null,
+): string[] | undefined => {
+  if (verification) return parseProjectVerify(command, verification);
   const words = command.trim().split(/\s+/);
   if (words.length === 0 || words.some((word) => !SAFE_WORD.test(word))) return undefined;
   const [bun, verb, ...rest] = words;
@@ -144,11 +153,12 @@ export const parseVerify = (command: string): string[] | undefined => {
 /** `parseVerify` for a criterion's commands, or why one of them is not allowed. */
 export const verifyArgv = (
   commands: string[],
+  verification?: Verification | null,
 ): { ok: true; argv: string[][] } | { ok: false; rejected: string[] } => {
   const argv: string[][] = [];
   const rejected: string[] = [];
   for (const command of commands) {
-    const parsed = parseVerify(command);
+    const parsed = parseVerify(command, verification);
     if (parsed === undefined) rejected.push(command);
     else argv.push(parsed);
   }
@@ -177,12 +187,20 @@ export const readSummary = (
   return { pass: count("pass"), skip: count("skip") ?? 0, fail: count("fail") ?? 0 };
 };
 
-/** For a targeted bun test, successful execution also requires evidence that a test ran. */
+/**
+ * For a targeted bun test, successful execution also requires evidence that a test ran; for a Project's command, when
+ * a shape with `evidence: "pytest"` covers it (D14).
+ */
 export function verifyOutcome(
   argv: string[],
   result: ExecResult,
+  verification?: Verification | null,
 ): { failed: boolean; note: string } {
   if (result.code !== 0 || result.timedOut) return { failed: true, note: "" };
+  if (verification)
+    return needsPytestEvidence(argv, verification)
+      ? pytestOutcome(result)
+      : { failed: false, note: "" };
   if (argv[0] !== "bun" || argv[1] !== "test") return { failed: false, note: "" };
   const { pass, skip } = readSummary(result.output);
   if (pass === undefined)
@@ -192,8 +210,12 @@ export function verifyOutcome(
 }
 
 /** What the loop actually runs: `bun run test:integration <suite>` gets `--strict`, so a skipped suite is a failure. */
-export const withStrict = (argv: string[]): string[] =>
-  argv.length === 4 && argv[0] === "bun" && argv[1] === "run" && argv[2] === "test:integration"
+export const withStrict = (argv: string[], verification?: Verification | null): string[] =>
+  !verification &&
+  argv.length === 4 &&
+  argv[0] === "bun" &&
+  argv[1] === "run" &&
+  argv[2] === "test:integration"
     ? [...argv, "--strict"]
     : argv;
 
@@ -244,6 +266,8 @@ export class CriteriaBook {
       env: Record<string, string>;
       timeoutMs: number;
       now: () => Date;
+      /** The Project's verification (D5); left out, the bun rules. */
+      verification?: Verification | null;
     },
   ): Promise<Criterion> {
     const item = this.#items.find((candidate) => candidate.id === id);
@@ -251,14 +275,14 @@ export class CriteriaBook {
     const evidence: string[] = [];
     let passed = true;
     for (const stored of item.verify) {
-      const argv = withStrict(stored);
+      const argv = withStrict(stored, run.verification);
       const result = await run.exec(argv, {
         cwd: run.cwd,
         env: run.env,
         timeoutMs: run.timeoutMs,
       });
       const outcome = result.timedOut ? "timed out" : `exit ${result.code}`;
-      const { failed, note } = verifyOutcome(argv, result);
+      const { failed, note } = verifyOutcome(argv, result, run.verification);
       const shown = failed ? summarizeFailure(result.output) : tail(result.output, 1500);
       evidence.push(`$ ${argv.join(" ")}\n${outcome}\n${note}${shown}`);
       if (failed) {
