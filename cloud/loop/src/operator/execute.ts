@@ -10,7 +10,7 @@ import { CriteriaBook, criteriaSection, parseCriteria, withCriteriaSection } fro
 import type { SqliteStore } from "../db/store.ts";
 import { writeIntent } from "../engine/reconcile.ts";
 import { criterionSpecs } from "../parse/blocks.ts";
-import { ALLOWED_COMMANDS } from "../preflight.ts";
+import { allowedCommands } from "../preflight.ts";
 import type { OperatorAction } from "./actions.ts";
 import { NOTE_EVENTS, pendingNotes } from "./notes.ts";
 
@@ -102,7 +102,8 @@ export const executeOperatorAction = async (
       const { specs, reasons } = criterionSpecs(
         parseCriteria(next),
         (n) => `Criterion ${n}`,
-        ALLOWED_COMMANDS,
+        allowedCommands(d.project.verification),
+        d.project.verification,
       );
       if (reasons.length > 0 || specs.length === 0) return fail("bad_criteria");
       const actionId = await writeCriteria(tracker, issue, next, () =>
@@ -247,7 +248,8 @@ export const undoOperatorAction = async (
   const { specs, reasons } = criterionSpecs(
     parseCriteria(restored),
     (n) => `Criterion ${n}`,
-    ALLOWED_COMMANDS,
+    allowedCommands(d.project.verification),
+    d.project.verification,
   );
   // The original once passed the preflight; if it no longer does (the rules moved), it is not forced back.
   if (reasons.length > 0 || specs.length === 0) return fail("bad_criteria");

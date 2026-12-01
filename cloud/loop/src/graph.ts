@@ -7,7 +7,9 @@
 
 import { z } from "zod";
 import { parseVerify } from "./criteria.ts";
-import { ALLOWED_COMMANDS, findSection } from "./preflight.ts";
+import { allowedCommands, findSection } from "./preflight.ts";
+import type { Verification } from "./verify-rules.ts";
+import { gateCommands } from "./verify-rules.ts";
 
 /** Maximum planned nodes allowed in one Level-1 work item's Task Graph. */
 export const MAX_PLANNED_NODES = 8;
@@ -132,7 +134,11 @@ export type PlanGraphParse =
  */
 export const validateGraphSpecs = (
   rawNodes: unknown,
-  options: { maxNodes?: number; allowFixIds?: boolean } = {},
+  options: {
+    maxNodes?: number;
+    allowFixIds?: boolean;
+    verification?: Verification | null | undefined;
+  } = {},
 ): GraphValidation => {
   const maxNodes = options.maxNodes ?? MAX_PLANNED_NODES;
   const allowFixIds = options.allowFixIds ?? false;
@@ -198,9 +204,9 @@ export const validateGraphSpecs = (
       seen.add(spec.id);
     }
     for (const cmd of spec.verify) {
-      if (parseVerify(cmd) === undefined) {
+      if (parseVerify(cmd, options.verification) === undefined) {
         reasons.push(
-          `Task Graph node "${spec.id}" has disallowed verify command \`${cmd}\` (allowed: ${ALLOWED_COMMANDS}).`,
+          `Task Graph node "${spec.id}" has disallowed verify command \`${cmd}\` (allowed: ${allowedCommands(options.verification)}).`,
         );
       }
     }
@@ -275,7 +281,10 @@ const FENCED_JSON = /```json[ \t]*\r?\n([\s\S]*?)```/i;
  * Extracts and validates the fenced `json` Task Graph block under `## 执行图` or `## Task Graph` in a Plan document.
  * Returns `{ found: false }` when the document has no such section (legacy Plans stay backward-compatible).
  */
-export const parsePlanGraph = (planMarkdown: string): PlanGraphParse => {
+export const parsePlanGraph = (
+  planMarkdown: string,
+  verification?: Verification | null | undefined,
+): PlanGraphParse => {
   const normalized = planMarkdown.replace(/\r\n/g, "\n");
   let section: { heading: number; end: number } | undefined;
   for (const name of GRAPH_SECTION_NAMES) {
@@ -315,7 +324,7 @@ export const parsePlanGraph = (planMarkdown: string): PlanGraphParse => {
     typeof parsedJson === "object" && parsedJson !== null && "nodes" in parsedJson
       ? (parsedJson as { nodes: unknown }).nodes
       : parsedJson;
-  const validated = validateGraphSpecs(rawNodes);
+  const validated = validateGraphSpecs(rawNodes, { verification });
   return validated.ok
     ? { found: true, ok: true, specs: validated.specs }
     : { found: true, ok: false, reasons: validated.reasons };
@@ -436,6 +445,8 @@ export const appendFixNode = (
     maxTotalNodes?: number;
     /** Role of the fix node; defaults to `dev`. Read-only roles carry no verify commands. */
     role?: TaskNodeRole;
+    /** The Project's verification (D5): which commands are kept, and the default. */
+    verification?: Verification | null | undefined;
   },
 ): { ok: true; graph: TaskGraph; node: TaskNode } | { ok: false; reason: string } => {
   const cap = input.maxTotalNodes ?? MAX_TOTAL_NODES;
@@ -445,10 +456,14 @@ export const appendFixNode = (
       reason: `Task Graph 已达最大节点数上限（${cap} 个），不再自动追加修补节点。`,
     };
   }
-  const verify = input.verify.filter((cmd) => parseVerify(cmd) !== undefined);
+  const verify = input.verify.filter((cmd) => parseVerify(cmd, input.verification) !== undefined);
   const role = input.role ?? "dev";
   const readOnly = role === "research" || role === "design";
-  const safeVerify = readOnly ? [] : verify.length > 0 ? [...new Set(verify)] : ["bun run check"];
+  const safeVerify = readOnly
+    ? []
+    : verify.length > 0
+      ? [...new Set(verify)]
+      : gateCommands(input.verification);
 
   let nextNum = 1;
   for (const existing of graph.nodes) {
@@ -496,15 +511,20 @@ export const appendFixNode = (
  */
 export const appendQaNode = (
   graph: TaskGraph,
-  input: { commitSha: string; verify: string[]; nowIso: string },
+  input: {
+    commitSha: string;
+    verify: string[];
+    nowIso: string;
+    verification?: Verification | null | undefined;
+  },
 ): { graph: TaskGraph; node: TaskNode } => {
   const lastDev = [...graph.nodes]
     .filter((n) => n.role !== "qa")
     .sort((a, b) => a.position - b.position)
     .at(-1);
   if (lastDev === undefined) throw new Error(`no non-QA node in ${graph.runKey} to follow with QA`);
-  const verify = input.verify.filter((cmd) => parseVerify(cmd) !== undefined);
-  const safeVerify = verify.length > 0 ? [...new Set(verify)] : ["bun run check"];
+  const verify = input.verify.filter((cmd) => parseVerify(cmd, input.verification) !== undefined);
+  const safeVerify = verify.length > 0 ? [...new Set(verify)] : gateCommands(input.verification);
   let nextNum = 1;
   for (const existing of graph.nodes) {
     const m = /^qa-(\d+)$/.exec(existing.id);

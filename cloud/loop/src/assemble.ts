@@ -383,6 +383,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       ...(file.design?.enabled === true ? { designType: file.design.type } : {}),
     },
     workers,
+    verification: config.verification,
     cancelRun: (key) => pipeline.cancelRun(key),
     runIfInactive: (key, fn) => pipeline.runIfInactive(key, fn),
   };

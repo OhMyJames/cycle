@@ -685,12 +685,12 @@ export const gitWorkspace = (deps: {
       if (merged.code !== 1) return [];
       return lines(merged.output.split("\n").slice(1).join("\n"));
     },
-    async install(at, runKey) {
+    async install(at, runKey, argv = ["bun", "install"]) {
       const isolation =
         stateDir !== undefined && runKey !== undefined ? { stateDir, key: runKey } : undefined;
       if (isolation !== undefined) ensureVerifyDirs(isolation);
       return done(
-        await exec(["bun", "install"], {
+        await exec(argv, {
           cwd: at.cwd,
           env: verifyEnv(env, isolation),
           timeoutMs: at.timeoutMs,

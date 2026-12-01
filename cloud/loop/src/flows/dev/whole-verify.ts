@@ -1,4 +1,5 @@
 import type { CriteriaBook } from "../../criteria.ts";
+import { verifyOutcome } from "../../criteria.ts";
 import { summarizeFailure } from "../../failure.ts";
 import { findStrayArtifacts } from "../../hygiene.ts";
 import { testLayers } from "../../layers.ts";
@@ -37,14 +38,20 @@ export async function runWholeVerify(
   const { exec, options } = verificationPass(h, run, worktree);
   const checks: { command: string; passed: boolean }[] = [];
   if (files.length > 0 && failures.length === 0) {
-    for (const argv of testLayers(files)) {
+    for (const argv of testLayers(files, config.verification)) {
       const done = await exec(argv, options);
-      const passed = done.code === 0 && !done.timedOut;
+      // A gate covered by a pytest shape must also show a passed test (D14); bun layers go by the exit code.
+      const { failed, note } = verifyOutcome(argv, done, config.verification);
+      const passed = config.verification ? !failed : done.code === 0 && !done.timedOut;
       checks.push({ command: argv.join(" "), passed });
       if (!passed) {
-        failures.push(
-          `\`${argv.join(" ")}\` ${done.timedOut ? "timed out" : `failed (exit ${done.code})`}:\n${summarizeFailure(done.output).trim()}`,
-        );
+        const why =
+          done.code === 0 && !done.timedOut
+            ? `did not pass: ${note.trim()}`
+            : done.timedOut
+              ? "timed out"
+              : `failed (exit ${done.code})`;
+        failures.push(`\`${argv.join(" ")}\` ${why}:\n${summarizeFailure(done.output).trim()}`);
         break;
       }
     }
@@ -53,7 +60,12 @@ export async function runWholeVerify(
   book.reset();
   if (failures.length === 0) {
     for (const criterion of book.items) {
-      const done = await book.verify(criterion.id, { exec, ...options, now: () => clock.now() });
+      const done = await book.verify(criterion.id, {
+        exec,
+        ...options,
+        now: () => clock.now(),
+        verification: config.verification,
+      });
       if (done.status !== "passed")
         failures.push(
           `Criterion ${done.id} (${done.text}) did not pass:\n${summarizeFailure(done.evidence ?? "").trim()}`,

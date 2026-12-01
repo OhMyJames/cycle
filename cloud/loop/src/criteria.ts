@@ -126,7 +126,7 @@ export const parseCriteria = (description: string): ParsedCriterion[] =>
  */
 export const parseVerify = (
   command: string,
-  verification?: Verification | null,
+  verification?: Verification | null | undefined,
 ): string[] | undefined => {
   if (verification) return parseProjectVerify(command, verification);
   const words = command.trim().split(/\s+/);
@@ -153,7 +153,7 @@ export const parseVerify = (
 /** `parseVerify` for a criterion's commands, or why one of them is not allowed. */
 export const verifyArgv = (
   commands: string[],
-  verification?: Verification | null,
+  verification?: Verification | null | undefined,
 ): { ok: true; argv: string[][] } | { ok: false; rejected: string[] } => {
   const argv: string[][] = [];
   const rejected: string[] = [];
@@ -194,7 +194,7 @@ export const readSummary = (
 export function verifyOutcome(
   argv: string[],
   result: ExecResult,
-  verification?: Verification | null,
+  verification?: Verification | null | undefined,
 ): { failed: boolean; note: string } {
   if (result.code !== 0 || result.timedOut) return { failed: true, note: "" };
   if (verification)
@@ -210,7 +210,10 @@ export function verifyOutcome(
 }
 
 /** What the loop actually runs: `bun run test:integration <suite>` gets `--strict`, so a skipped suite is a failure. */
-export const withStrict = (argv: string[], verification?: Verification | null): string[] =>
+export const withStrict = (
+  argv: string[],
+  verification?: Verification | null | undefined,
+): string[] =>
   !verification &&
   argv.length === 4 &&
   argv[0] === "bun" &&
@@ -267,7 +270,7 @@ export class CriteriaBook {
       timeoutMs: number;
       now: () => Date;
       /** The Project's verification (D5); left out, the bun rules. */
-      verification?: Verification | null;
+      verification?: Verification | null | undefined;
     },
   ): Promise<Criterion> {
     const item = this.#items.find((candidate) => candidate.id === id);

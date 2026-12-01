@@ -8,6 +8,7 @@ import { parseCriteria } from "./criteria.ts";
 import { type TaskNodeSpec, validateGraphSpecs } from "./graph.ts";
 import { findSection } from "./preflight.ts";
 import type { Config, Issue } from "./types.ts";
+import type { Verification } from "./verify-rules.ts";
 
 /** The planner must return this many nodes; one node is what the fast path is for. */
 export const PLANNER_MIN_NODES = 2;
@@ -129,7 +130,11 @@ const FENCED = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
 export type PlannerCheck = { ok: true; specs: TaskNodeSpec[] } | { ok: false; reasons: string[] };
 
 /** Checks one planner reply: a fenced `json` block holding 2–4 valid nodes whose `filesHint`s stay in the worktree. */
-export const checkPlannerReply = async (text: string, worktree: string): Promise<PlannerCheck> => {
+export const checkPlannerReply = async (
+  text: string,
+  worktree: string,
+  verification?: Verification | null | undefined,
+): Promise<PlannerCheck> => {
   const block = Array.from(text.matchAll(FENCED)).at(-1);
   if (block === undefined)
     return {
@@ -158,7 +163,7 @@ export const checkPlannerReply = async (text: string, worktree: string): Promise
         `The graph has ${nodes.length} node(s); it must have ${PLANNER_MIN_NODES} to ${PLANNER_MAX_NODES}.`,
       ],
     };
-  const checked = validateGraphSpecs(nodes, { maxNodes: PLANNER_MAX_NODES });
+  const checked = validateGraphSpecs(nodes, { maxNodes: PLANNER_MAX_NODES, verification });
   if (!checked.ok) return checked;
   const reasons: string[] = [];
   for (const spec of checked.specs) {

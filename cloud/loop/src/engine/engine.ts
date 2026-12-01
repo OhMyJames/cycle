@@ -9,6 +9,7 @@ import type { PrFlow } from "../flows/pr/index.ts";
 import { isNetworkError } from "../network.ts";
 import type { PlanFlow } from "../operator/plan/index.ts";
 import type { At } from "../ports/forge.ts";
+import { projectPrompt } from "../preflight.ts";
 import { applyPatch, type RunRecord } from "../store.ts";
 import type { Config, ExecResult, Issue, LoopPhase, SessionRole, TurnResult } from "../types.ts";
 import { runCleanup } from "./cleanup.ts";
@@ -518,6 +519,7 @@ export class Engine {
     context: { role: SessionRole; worktree: string; timeoutMs: number; readRoots?: string[] },
   ): Promise<TurnResult> {
     const { config, store } = this.#d;
+    const sent = projectPrompt(prompt, config.verification);
     for (let resend = 0; ; resend++) {
       this.#activeSessions.set(key, sessionId);
       const payload = {
@@ -527,7 +529,7 @@ export class Engine {
       };
       const onActivity = startTurnHeartbeat(store, key, payload, this.#d.clock);
       const result = await this.#d.sessions
-        .turn(sessionId, prompt, { ...context, run: key, onActivity })
+        .turn(sessionId, sent, { ...context, run: key, onActivity })
         .finally(() => this.#activeSessions.delete(key));
       if (result.interrupted !== true || result.timedOut) return result;
       if (resend >= config.maxInterruptRetries)

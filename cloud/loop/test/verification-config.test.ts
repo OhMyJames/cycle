@@ -159,3 +159,148 @@ test("a verification section that could run anything is refused, naming the Proj
   expect(bad([shape(["uv", "run", "pytest"])], { extra: 1 })).toThrow(/verification/);
   expect(VerificationSchema.safeParse(PY).success).toBe(true);
 });
+
+// ---- The Project's rules reach the run: preflight, install, gate, criteria, prompts (spec §2.3, §2.6, §2.7) ----
+
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SqliteStore } from "../src/db/store.ts";
+import { Pipeline } from "../src/pipeline.ts";
+import type { Exec, Issue, TurnResult } from "../src/types.ts";
+import {
+  config,
+  done,
+  FakeSessions,
+  FakeTracker,
+  issue,
+  makeExec,
+  PASS,
+  REVIEW_MERGE,
+  type World,
+} from "./helpers.ts";
+
+const pyDescription = `## 背景与证据
+x
+
+## 范围
+x
+
+## 非目标
+x
+
+## 涉及面
+x
+
+## 验收标准
+
+1. 报价有下限。验证：\`uv run pytest tests/test_quote.py::test_floor\`
+2. 门禁通过。验证：\`uv run ruff check .\`
+`;
+
+const runPy = async (
+  verification: Verification,
+  pytestOutput: string,
+  description = pyDescription,
+  dev: (TurnResult | Error)[] = [done()],
+) => {
+  const dir = await mkdtemp(join(tmpdir(), "loop-py-"));
+  const world: World = {
+    fail: new Set(),
+    calls: [],
+    dirty: false,
+    qaWrites: false,
+    headSha: "abc",
+    ciResponses: [],
+    ciLogs: {},
+    prState: "OPEN",
+    prMerge: [["MERGED", "UNKNOWN"]],
+    mergeTreeOutput: "",
+    ignoredDirs: "",
+  };
+  const base = makeExec(world);
+  const exec: Exec = async (argv, o) => {
+    if (argv[0] === "uv" && argv.includes("pytest")) {
+      world.calls.push(argv.join(" "));
+      return { code: 0, output: pytestOutput, timedOut: false };
+    }
+    return base(argv, o);
+  };
+  const tracker = new FakeTracker([issue({ description } as Partial<Issue>)]);
+  const sessions = new FakeSessions({ dev, qa: [done(PASS)], review: [done(REVIEW_MERGE)] });
+  const now = () => new Date("2026-11-25T00:00:00Z");
+  const store = SqliteStore.open(dir, now);
+  const pipeline = new Pipeline({
+    config: config({ stateDir: dir, verification }),
+    tracker,
+    sessions,
+    exec,
+    store,
+    clock: { now },
+    log: () => {},
+    env: { PATH: "/bin" },
+    sleep: async () => {},
+    stopped: () => false,
+  });
+  // A script that runs out throws out of the step: what was sent before it is what the test reads.
+  const result = await pipeline
+    .step()
+    .catch((error: Error) => ({ status: `threw: ${error.message}` }));
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  return { result, world, sessions, tracker, store, cleanup };
+};
+
+test("a Python work item runs on the Project's commands from install to delivery", async () => {
+  const s = await runPy(PY, "...\n3 passed in 0.10s\n");
+  try {
+    expect(s.result.status).toBe("delivered");
+    const ran = s.world.calls;
+    expect(ran).toContain("uv sync --frozen");
+    expect(ran).toContain("uv run ruff check .");
+    expect(ran).toContain("uv run pytest -q");
+    expect(ran).toContain("uv run pytest tests/test_quote.py::test_floor");
+    expect(ran.some((c) => c.startsWith("bun "))).toBe(false);
+    const devPrompt = s.sessions.prompts.find((p) => p.role === "dev")?.prompt ?? "";
+    expect(devPrompt).toContain("`uv run ruff check .`, then `uv run pytest -q`");
+    expect(devPrompt).not.toContain("`bun run check`");
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("a pytest run where nothing passed sends the work back to Dev (D14)", async () => {
+  const s = await runPy(PY, "===== 0 passed, 2 skipped in 0.1s =====\n", pyDescription, [
+    done(),
+    new Error("stop here"),
+  ]);
+  try {
+    expect(s.result.status).not.toBe("delivered");
+    const fix = s.sessions.prompts.filter((p) => p.role === "dev").at(1)?.prompt ?? "";
+    expect(fix).toContain("0 passed, 2 skipped：没有测试通过");
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("a Python Project sends back a criterion written as a bun command, naming its own forms", async () => {
+  const s = await runPy(PY, "", pyDescription.replace("uv run ruff check .", "bun run check"));
+  try {
+    expect(s.result.status).toBe("rejected");
+    const said = s.tracker.comments.join("\n");
+    expect(said).toContain("`bun run check`");
+    expect(said).toContain("uv run pytest <path>[::test]");
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("a Project with verification but no install command installs nothing", async () => {
+  const { install: _, ...noInstall } = PY;
+  const s = await runPy(noInstall, "3 passed in 0.1s");
+  try {
+    expect(s.result.status).toBe("delivered");
+    expect(s.world.calls.some((c) => c.includes("install") || c.startsWith("uv sync"))).toBe(false);
+  } finally {
+    await s.cleanup();
+  }
+});

@@ -83,6 +83,7 @@ import { startedColumnRole } from "./project.ts";
 import { computeStats } from "./stats.ts";
 import { type LoopStore, type PlanRound, prUrlOf, type RunRecord } from "./store.ts";
 import type { Issue, IssueComment } from "./types.ts";
+import type { Verification } from "./verify-rules.ts";
 
 /** What the API uses of itsaplan. `PlanTracker` has all of it; tests give a fake. */
 export interface ApiTracker {
@@ -114,6 +115,8 @@ export type ProjectApi = {
     researchType?: string;
     designType?: string;
   };
+  /** The Project's verification (D5): the forms a graph node's verify may take. Null or absent: the bun rules. */
+  verification?: Verification | null | undefined;
   workers: number;
   /** Cancels an active turn for `key` (CYC-484). */
   cancelRun?: (key: string) => Promise<boolean>;
@@ -709,6 +712,7 @@ export class LoopApiHandler {
       ...(researchIds[0] === undefined ? {} : { research: { typeId: researchIds[0], ...rest } }),
       ...(designIds[0] === undefined ? {} : { design: { typeId: designIds[0], ...rest } }),
       fullFlowLabelId: fullFlowId ?? null,
+      verification: project.verification ?? null,
       closedColumnIds: setup.columns
         .filter((c) => c.stateType === "completed" || c.stateType === "canceled")
         .map((c) => c.id),
@@ -1174,7 +1178,8 @@ export class LoopApiHandler {
     const project = this.#project(p.data.project);
     const db = sqlite(project.store);
     if (db === null) throw invalid("invalid_params");
-    if (p.data.verify?.some((c) => parseVerify(c) === undefined)) throw invalid("invalid_verify");
+    if (p.data.verify?.some((c) => parseVerify(c, project.verification) === undefined))
+      throw invalid("invalid_verify");
     const result = db.transaction((tx) => {
       const run = tx.load(key);
       if (run === undefined) throw invalid("unknown_run");
