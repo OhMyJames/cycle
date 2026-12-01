@@ -5,7 +5,14 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CycleClient, connectUnix, type PermissionAnswer } from "@cycle/client";
 import { CycleErrorCode, META } from "@cycle/protocol";
-import { answeredAs, answerFor, commandPrefix, decide, kindOf } from "../policy.ts";
+import {
+  answeredAs,
+  answerFor,
+  type CommandShape,
+  commandPrefix,
+  decide,
+  kindOf,
+} from "../policy.ts";
 import { SessionLost, type SessionRole, type Sessions, type TurnResult } from "../types.ts";
 
 /** Writes one event of a run's log (kind and flat data, no free text). */
@@ -134,6 +141,7 @@ export class DaemonSessions implements Sessions {
   readonly #onPermissionResolved: ((sessionId: string) => void) | undefined;
   readonly #projectKey: string | undefined;
   readonly #pluginsOf: (role: SessionRole) => readonly string[] | undefined;
+  readonly #devAllow: readonly CommandShape[];
   readonly #left = new LeftRequests();
   readonly #cancelledBySupervisor = new Set<string>();
 
@@ -145,7 +153,10 @@ export class DaemonSessions implements Sessions {
     projectKey?: string,
     /** The session plugins a role's sessions load: their skills are the role's to use (policy.ts). */
     pluginsOf: (role: SessionRole) => readonly string[] | undefined = () => undefined,
+    /** D15: the Project's verification commands Dev may run without asking (`devShapes`). */
+    devAllow: readonly CommandShape[] = [],
   ) {
+    this.#devAllow = devAllow;
     this.#pluginsOf = pluginsOf;
     this.#onWaiting = onWaiting;
     this.#record = record;
@@ -269,6 +280,7 @@ export class DaemonSessions implements Sessions {
       ...(this.#pluginsOf(turn.role) !== undefined
         ? { plugins: this.#pluginsOf(turn.role) as readonly string[] }
         : {}),
+      ...(this.#devAllow.length > 0 ? { devAllow: this.#devAllow } : {}),
     });
     const answer = answerFor(request, verdict);
     const command = commandPrefix(request, turn.role);

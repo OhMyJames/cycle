@@ -12,6 +12,7 @@ import { effectiveWorkers } from "./loop.ts";
 import { Operator } from "./operator/index.ts";
 import { Pipeline } from "./pipeline.ts";
 import { DEFAULT_TIMEOUT_MS, PlanTracker } from "./plan-mcp.ts";
+import { devShapes } from "./policy.ts";
 import {
   type DeliveryConfig,
   gitWorkspace,
@@ -245,6 +246,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     },
     file.projectKey,
     (role) => config.roles[role].plugins,
+    devShapes(config.verification),
   );
   // CYC-478: verify shared repo `.git/config` is clean at startup, initialize `<stateDir>/delivery.git`, and redact
   // any credential-shaped text leaving via GitHub or tracker comments.

@@ -304,3 +304,39 @@ test("a Project with verification but no install command installs nothing", asyn
     await s.cleanup();
   }
 });
+
+// ---- D15: the Project's commands need no approval in Dev ----
+
+import { decide, devShapes } from "../src/policy.ts";
+
+test("Dev runs the Project's gate, install and acceptance shapes without asking; QA does not (D15)", () => {
+  const W = "/repo/.agents/worktree/auto/hub-1";
+  const ask = (command: string, role: "dev" | "qa", devAllow = devShapes(PY)) =>
+    decide(
+      {
+        subject: { type: "tool_call", toolCall: { kind: "execute", rawInput: { command } } },
+        options: [],
+      },
+      { role, worktree: W, devAllow },
+    ).decision;
+  const cases: [string, "allow" | "ask"][] = [
+    ["uv run pytest tests/test_a.py::test_x", "allow"],
+    ["uv run pytest tests", "allow"],
+    ["uv run pytest -q", "allow"],
+    ["uv run ruff check .", "allow"],
+    ["uv run ruff check src/a.py", "allow"],
+    ["uv sync --frozen", "allow"],
+    ["uv sync", "ask"],
+    ["uv run pytest ../x", "ask"],
+    ["uv run pytest /etc", "ask"],
+    ["uv run pytest -k x", "ask"],
+    ["uv run python -c 1", "ask"],
+    ["bun run check", "allow"],
+  ];
+  for (const [command, expected] of cases)
+    expect([command, ask(command, "dev")]).toEqual([command, expected]);
+  expect(ask("uv run pytest tests", "qa")).toBe("deny");
+  // No verification: nothing is added.
+  expect(devShapes(null)).toEqual([]);
+  expect(ask("uv run pytest tests", "dev", devShapes(undefined))).toBe("ask");
+});
