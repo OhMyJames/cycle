@@ -1510,6 +1510,10 @@ test("an agent's form reaches the page, the answer goes back checked, and only w
 });
 
 test("a form's answer that is not one is a dismissal", () => {
+  const content = { ["__proto__"]: ["chosen"] };
+  expect(JSON.stringify(formAnswerOf({ action: "accept", content }, new Set(["__proto__"])))).toBe(
+    JSON.stringify({ action: "accept", content }),
+  );
   expect(formAnswerOf(undefined)).toEqual({ action: "cancel" });
   expect(formAnswerOf({ action: "decline", content: { a: "b" } })).toEqual({ action: "decline" });
   expect(formAnswerOf({ action: "accept", content: { n: Number.NaN, list: ["a", 1] } })).toEqual({

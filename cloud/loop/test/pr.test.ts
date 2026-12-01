@@ -88,6 +88,12 @@ test("PR title contains the issue key and Closes CYC-<num>, capped at 256 chars"
   expect(hasClosingKeyword(longTitle, "CYC-330")).toBe(true);
 
   const emptyTitle = renderPrTitle({ key: "CYC-330", title: "   " });
+  for (const prefix of ["", "x"]) {
+    const clipped = renderPrTitle({ key: "CYC-330", title: prefix + "🎉".repeat(160) });
+    expect(new TextDecoder().decode(new TextEncoder().encode(clipped))).toBe(clipped);
+    expect(clipped.length).toBeLessThanOrEqual(MAX_PR_TITLE_LENGTH);
+    expect(clipped.endsWith("… (Closes CYC-330)")).toBe(true);
+  }
   expect(emptyTitle).toBe("CYC-330 (Closes CYC-330)");
 });
 
