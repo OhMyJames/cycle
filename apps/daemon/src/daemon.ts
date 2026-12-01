@@ -773,7 +773,7 @@ export class Daemon {
   /**
    * A form is asked only while some attached client can answer it. When the last one goes the
    * agent is told so, as it is when none is attached to begin with, instead of waiting for a client
-   * that may never come back (decision 0011).
+   * that may never come back.
    */
   #abandonForms(session: Session): void {
     if (this.#canAskForms(session)) return;
@@ -874,7 +874,7 @@ export class Daemon {
 
   /**
    * Starts `agentId` ahead of any session, when it can be (`AgentDefinition.standby`): the process is up and initialised
-   * by the time a session wants it, and the next session to start takes it over instead of starting one (decision 0014,
+   * by the time a session wants it, and the next session to start takes it over instead of starting one (
    * CYC-294). One per agent; it is let go after `standbyMs` with no one to take it, when the agent's account or settings
    * change, or when the daemon stops. Says nothing if it cannot: the session then starts its own, as before.
    */
@@ -2227,7 +2227,7 @@ export class Daemon {
   }
 
   /**
-   * The agent asks for a form (docs/protocol.md §9, decision 0011). Only a client that said it can
+   * The agent asks for a form (docs/protocol.md §9). Only a client that said it can
    * answer one is asked, and if none is attached the agent is told so at once instead of waiting:
    * a question is not worth holding a turn for, and a client without the screen would never answer.
    */
@@ -2257,7 +2257,7 @@ export class Daemon {
       .catch(() => {
         pending.asked.delete(attachment);
         // A client that cannot answer a form (its handler failed, or it went) is not going to: when
-        // no other client has it, the agent is told so, as with no client at all (decision 0011).
+        // no other client has it, the agent is told so, as with no client at all.
         if (pending.method === ELICITATION && pending.asked.size === 0) {
           this.#settle(session, pending, { action: "cancel", _meta: { [META.noClient]: true } });
         }

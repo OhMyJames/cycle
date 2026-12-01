@@ -32,7 +32,7 @@ export {
 } from "./config-options.ts";
 export type { AdapterConfig, QueryFn, SessionInfo } from "./session.ts";
 
-/** What this agent takes in a prompt beyond text and links (decision 0010). */
+/** What this agent takes in a prompt beyond text and links. */
 export { CLAUDE_PROMPT_CAPABILITIES };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,7 +51,7 @@ const metaOf = (params: { _meta?: unknown }) =>
 
 /**
  * An ACP v2 agent over the Claude Agent SDK. This is the ACP side only: each request is read and answered here, and
- * what it asks of a session, its process and its turns is the `Lifecycle`'s (decision 0007).
+ * what it asks of a session, its process and its turns is the `Lifecycle`'s.
  */
 export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
   const lifecycle = new Lifecycle(config, runQuery);

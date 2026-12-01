@@ -101,7 +101,7 @@ export const META = {
    * found no record (docs/protocol.md §6). The daemon stores it as `agentSessionId`; never allowed once `hadTurn` is set.
    */
   agentSessionId: "cycle/agentSessionId",
-  /** In a `subagent_update`: what the adapter says of the task beyond ACP's fields (decision 0014). */
+  /** In a `subagent_update`: what the adapter says of the task beyond ACP's fields. */
   subagent: "cycle/subagent",
   /** On a permission request sent to a client: the sub-agent that asked, by its `subagent_update` id (docs/protocol.md §9). Absent when the main agent asked. */
   subagentId: "cycle/subagentId",

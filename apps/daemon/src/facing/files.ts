@@ -1,5 +1,3 @@
-// A session's files (docs/protocol.md §8 "文件"、"diff"): searching them, listing and reading them, and what git says
-// has changed. Git runs only for a repository the person trusts (.agents/notes/2026-11-22-files-and-diff-sources.md).
 import { isAbsolute } from "node:path";
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import {

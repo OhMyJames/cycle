@@ -1,9 +1,3 @@
-// The window's columns: the sidebar, the conversation and the right panel (CYCL-66). One SDK `Resizable`
-// group, so both handles drag, take the arrow keys, Home and End, and fold on Enter or a double-click alike. What gives
-// way on a narrow window is decided in .agents/notes/2026-11-21-right-panel-layout.md: the panel down to its minimum,
-// then the sidebar folds (and comes back when there is room), and only then the conversation narrows. The panel never
-// covers the conversation.
-
 import {
   type createResizableController,
   Resizable,

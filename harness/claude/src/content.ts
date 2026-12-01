@@ -25,16 +25,6 @@ const closing = (text: string): string => text.replace(/<\/file/gi, "<\\/file");
 /** What Claude takes in a prompt beyond text and links. */
 export const CLAUDE_PROMPT_CAPABILITIES = { image: {}, embeddedContext: {} } as const;
 
-/**
- * A prompt as the SDK takes it. A prompt of only text and links stays a string. Every block is
- * either carried or the prompt is refused: nothing is dropped (decision 0010). Its blocks are read and checked by
- * the protocol's normalizePrompt; this only knows what each becomes for Claude.
- *
- * A `resource_link` is a mention, not content: the agent may read what it names if the path is on
- * its machine. It is written as a tag with the name and the address in attributes, which a model tells apart from the
- * words around it (.agents/notes/2026-11-18-mentions-are-resource-links.md). A text resource is put in as a tagged block
- * that names its uri.
- */
 export const toSdkContent = (blocks: readonly ContentBlock[]): string | SdkContent[] => {
   const normalized = normalizePrompt(blocks, CLAUDE_PROMPT_CAPABILITIES, { limits: false });
   if (!normalized.ok) {

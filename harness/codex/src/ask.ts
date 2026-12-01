@@ -1,4 +1,4 @@
-// Codex asking the user (decision 0011): its `request_user_input` tool, and an MCP server's form elicitation. Both
+// Codex asking the user: its `request_user_input` tool, and an MCP server's form elicitation. Both
 // become an ACP form; the answer goes back in the shape Codex asked in.
 import type {
   McpServerElicitationRequestParams,
@@ -77,7 +77,7 @@ export function questionAnswers(
 }
 
 /**
- * An MCP server's form, as it is. Any other mode is not asked: a web page to open (decision 0011), and OpenAI's own
+ * An MCP server's form, as it is. Any other mode is not asked: a web page to open, and OpenAI's own
  * form modes, whose schema is not MCP's.
  */
 export function elicitationForm(params: McpServerElicitationRequestParams): Form | undefined {

@@ -45,7 +45,9 @@ const setup = async (
     paths: opts.paths ?? ["src/a.ts"],
     prState: "OPEN" as "OPEN" | "MERGED",
     // What the pull request looks like from the second read on (the merge-time recheck), set by a test.
-    laterHead: undefined as { isDraft?: boolean; baseBranch?: string; fails?: boolean } | undefined,
+    laterHead: undefined as
+      | { state?: "MERGED" | "CLOSED"; isDraft?: boolean; baseBranch?: string; fails?: boolean }
+      | undefined,
     headReads: 0,
     // Comments from this one on fail (1 = the first), set by a test.
     failCommentsFrom: undefined as number | undefined,
@@ -66,7 +68,7 @@ const setup = async (
       return {
         ok: true,
         sha: headOf(Number(ref)),
-        state: state.prState,
+        state: later?.state ?? state.prState,
         isDraft: later?.isDraft ?? false,
         baseBranch: later?.baseBranch ?? "main",
       };
@@ -340,6 +342,17 @@ test("with draft and base branch unchanged the reviewed commit is merged; an unr
   expect(bad.calls.some((c) => c.startsWith("merge"))).toBe(false);
   expect(bad.comments.length).toBe(1);
   expect(bad.store.waits("pr:o/r#7").length).toBe(1);
+});
+
+test("an external merge or close during review settles without another merge attempt", async () => {
+  for (const state of ["MERGED", "CLOSED"] as const) {
+    const t = await setup({ review: MERGE_REVIEW });
+    t.state.laterHead = { state };
+    expect(await t.pipeline.step()).toMatchObject({ outcome: state.toLowerCase() });
+    expect(t.calls.some((call) => call.startsWith("merge"))).toBe(false);
+    expect(t.comments.length).toBe(1);
+    expect(t.store.waits("pr:o/r#7")).toHaveLength(0);
+  }
 });
 
 test("when the explanation comment cannot be posted at the merge-time recheck, nothing is merged or settled and it is said on the retry", async () => {

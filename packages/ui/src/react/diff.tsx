@@ -1,11 +1,3 @@
-// The Diff tab of the right panel (CYCL-95), in two views that each say what they cover
-// (.agents/notes/2026-11-22-files-and-diff-sources.md):
-// - This session: the edits the agent made with its file tools, by turn, from the conversation itself. Changes made by
-//   commands are not in it, and it says so.
-// - Workspace: the session's folder against HEAD, as the daemon's git says it (docs/protocol.md §8 "工作区的改动"),
-//   in a trusted repository only. Whoever made them.
-// Both are the panel's one shape: a bar (which view, how much changed, and the actions on all of it), then a row a file,
-// its folder quiet and its name in ink, opening to its change across the panel's whole width.
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible";
 import {
   SegmentedControl,

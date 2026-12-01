@@ -1,10 +1,48 @@
 import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
 
 /**
  * JSON-RPC over a child process's stdin and stdout, one message a line: how Codex's app-server and agy's ACP
  * speak. The two harnesses share it so a fix to the transport is made once.
  */
+
+/**
+ * Cuts a byte stream into lines at "\n" and nowhere else. node:readline also cuts at U+2028 and U+2029, which
+ * Codex's serde_json writes raw inside strings: one valid JSON line arrived as two broken halves. Only each new
+ * chunk is searched for the newline, and a line is decoded once it is whole, so a character split between two
+ * chunks is intact and a long line costs one pass. What follows the last newline is never a line: it is a
+ * message the peer was still writing when it stopped; `end()` hands it over so a final message that only lacks its
+ * newline is still taken.
+ */
+export class LineSplitter {
+  readonly #onLine: (line: string) => void;
+  #parts: Buffer[] = [];
+
+  constructor(onLine: (line: string) => void) {
+    this.#onLine = onLine;
+  }
+
+  push(chunk: Buffer): void {
+    let begin = 0;
+    for (let nl = chunk.indexOf(10, begin); nl >= 0; nl = chunk.indexOf(10, begin)) {
+      this.#parts.push(chunk.subarray(begin, nl));
+      const bytes =
+        this.#parts.length === 1 ? (this.#parts[0] as Buffer) : Buffer.concat(this.#parts);
+      this.#parts = [];
+      begin = nl + 1;
+      const text = bytes.toString("utf8");
+      this.#onLine(text.endsWith("\r") ? text.slice(0, -1) : text);
+    }
+    if (begin < chunk.length) this.#parts.push(chunk.subarray(begin));
+  }
+
+  /** The bytes after the last newline, once the stream has ended: a final message, or half of one. */
+  end(): string | undefined {
+    if (this.#parts.length === 0) return undefined;
+    const text = Buffer.concat(this.#parts).toString("utf8");
+    this.#parts = [];
+    return text;
+  }
+}
 
 /** An error with a JSON-RPC code: what the other side answered, or what a handler wants answered. */
 export class RpcError extends Error {
@@ -90,7 +128,12 @@ export class LineJsonRpcProcess {
       env: options.env,
       stdio: ["pipe", "pipe", "inherit"],
     });
-    createInterface({ input: this.#process.stdout }).on("line", (line) => this.#receive(line));
+    const lines = new LineSplitter((line) => this.#receive(line));
+    this.#process.stdout.on("data", (chunk: Buffer) => lines.push(chunk));
+    this.#process.stdout.on("end", () => {
+      const tail = lines.end();
+      if (tail !== undefined) this.#receive(tail, true);
+    });
     this.#process.stdin.on("error", (error) => this.close(error));
     this.#process.on("error", (error) => this.close(error));
     this.#process.on("close", (code, signal) =>
@@ -98,7 +141,7 @@ export class LineJsonRpcProcess {
     );
   }
 
-  #receive(line: string): void {
+  #receive(line: string, last = false): void {
     // Closed, nothing it says is taken any more: its handlers have been told it ended.
     if (this.#closed) return;
     // A blank line says nothing; anything else that is not a message means the two sides no longer agree.
@@ -118,15 +161,14 @@ export class LineJsonRpcProcess {
         else call.resolve(msg.result);
       }
     } catch (error) {
-      const reason =
-        error instanceof Error ? error : new Error(`Invalid ${this.#options.name} message`);
-      // readline hands over the bytes after the last newline as one more line at EOF. A process
-      // stopped while writing a large message therefore leaves half a JSON line. That is its exit,
-      // not a protocol disagreement: let the process's own close event provide the real reason.
-      // The stream having ended is what tells the two apart. The exit code is no help: it is often
-      // not set yet when this line arrives (on a busy machine the exit event comes later).
-      if (this.#process.stdout.readableEnded) return;
-      this.close(reason);
+      // The end of the output that is not a message is half of one, left by a process stopped mid-write: its exit,
+      // which its own close event reports. The stream having ended is what tells the two apart; the exit code is
+      // often not set yet on a busy machine.
+      if (last) return;
+      // A complete line that is not a message: the two sides no longer agree.
+      this.close(
+        error instanceof Error ? error : new Error(`Invalid ${this.#options.name} message`),
+      );
     }
   }
 

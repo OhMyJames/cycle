@@ -1,9 +1,3 @@
-// The Files tab of the right panel (CYCL-92): the open session's folder as a tree read one folder at a time, and a file
-// shown in its place. Read-only, and read by the daemon where the files are (docs/protocol.md §8 "浏览和预览文件"), so
-// it is the same for a remote location. The panel's one shape: a bar (where it is, and its actions), then the tree, with
-// what git says changed marked in it and a box that finds a file by name, or the file: its lines numbered, all of them,
-// across the panel's whole width. What the agent wrote is shown through the conversation's Markdown, which is
-// already made safe: no HTML, no image or link loaded from elsewhere (.agents/notes/2026-11-22-files-and-diff-sources.md).
 import { Button } from "@ui-sdk/react/button";
 import {
   Fragment,

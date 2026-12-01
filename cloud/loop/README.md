@@ -30,8 +30,6 @@ Loop 没有单独的进程：它内嵌在 `cloud/gateway` 里（CYC-595），一
 | `review`        | `reviewer.md`      | `review-verdict`   | `readonly` | `review*`                 |
 | `operator`      | `operator.md`      | `diagnosis`        | `readonly` | `qa*`                     |
 
-理由和后续计划见 [决定笔记](../../.agents/notes/2026-11-28-loop-role-profiles-and-executors.md)。
-
 - 头部字段只有这些，多写一个字段、少写必填字段或值不合法都会让 Loop 启动失败：`id`（等于文件名）、`description`、`produces`（这个角色交出的结论格式，Loop 的代码按它解析，取值见上表）、`access`（`readonly` 或 `write`）、`agent`（必填 `harness`，默认 agent id；再按 agent id 写 `<agent>: { model, effort }`，两项都可选、非空字符串，子项多写字段或不是对象都会启动失败；例如 `dev.md` 写 `harness: agy`、`agy: {model: gemini-4-neon, effort: medium}`、`claude: {model: sonnet, effort: high}`），以及可选的 `plugins`（下一条）。这个目录不经 biome 格式化（`biome.json` 里排除了），因为 biome 会把头部里缩进的 YAML 压平。
 - 正文是角色的常驻指令。每次任务的输入（工单、diff、验收条件、CI）和结论格式（`<review>` 块、三种结论的含义、"What I checked"）由代码追加，不写在这里：改角色定义能改一个角色怎么做，不能改 Loop 怎么对待它的结论。一个会话的第一条消息以角色定义的正文开头（开发会话被接替时的新会话也是）；同一会话里后面的回合（修复、继续、冲突）不再重复。
 - 每个步骤声明它要的结论格式和权限；角色定义对不上（例如给评审写成 `access: write`，或给开发写成 `readonly`）时 Loop 拒绝启动。只读仍由权限模式、命令策略和工作区快照在代码里执行，`access` 不能放宽它们。
@@ -247,7 +245,7 @@ Loop 推进一张工单时，把当前阶段和进入时间写进工单的两个
 
 ## 执行图里的 QA 节点和返工（CYC-542）
 
-开发工单有执行图时，QA 和返工由图安排（决定见 `.agents/notes/2026-11-28-loop-runs-one-role-graph-per-requirement.md`，协议见 `docs/protocol.md` §17）：
+开发工单有执行图时，QA 和返工由图安排（协议见 `docs/protocol.md` §17）：
 
 - **节点有四种角色**：`role` 是 `dev`、`qa`、`research` 或 `design`。Plan 里没写 `role` 的节点、旧库里的节点都是 `dev`；QA 节点只由 Loop 追加，id 为 `qa-<n>`（Plan 里不能用 `qa-` 开头的 id，和 `fix-` 一样是保留前缀）。`research`、`design` 是只读角色：不改代码、不打 checkpoint 提交，产出写在节点的 `summary`、`report`，`verify` 可以为空；检查的是产出的规则（缺摘要或报告、问题没逐条回答，在同一节点、同一会话里补）。
 - **完成与结论分开**：`status` 只表示「这次执行是否完成」，`verdict`（`pass` / `fail` / 空）才是 QA 的结论，`report` 是结论原文（未通过时含发现）。QA 给出可用结论就是 `passed`，不论通过还是未通过；QA 系统故障（重试用完仍没有可用结论）才是 `blocked`，工单转 Blocked。Dev 节点的 `verdict` 为空。
@@ -273,7 +271,7 @@ Loop 推进一张工单时，把当前阶段和进入时间写进工单的两个
 
 ## 审阅任务与人开的 PR（CYC-540）
 
-评审从开发流程里拆成一个可单独启动的**审阅任务**（`src/flows/review/`）：输入是仓库、PR 编号、待审提交（head SHA）和审阅上下文，交付绑定这个提交的结论（`merge` / `reject` / `escalate` / 系统故障）、发现和每次尝试的会话 id。决定见 `.agents/notes/2026-11-28-loop-runs-one-role-graph-per-requirement.md` 与 `.agents/notes/2026-11-28-loop-on-a-host-takes-webhooks-and-merges-any-pr.md`。
+评审从开发流程里拆成一个可单独启动的**审阅任务**（`src/flows/review/`）：输入是仓库、PR 编号、待审提交（head SHA）和审阅上下文，交付绑定这个提交的结论（`merge` / `reject` / `escalate` / 系统故障）、发现和每次尝试的会话 id。
 
 - **同一仓库、同一 PR、同一提交只有一个任务、只审一次**（`loop.db` 的 `review_tasks`，唯一键 `(repo, pr, head_sha)`，认领用 `UPDATE … WHERE status='pending'`）。作者推了新提交就是另一个任务，旧结论只属于旧提交。
 - 开审前向 GitHub 确认这个提交的必需 CI 全绿，不全绿不开会话。会话只读（沿用评审的只读快照、重试和检查清单要求）。评审意见按「提交 + 结论」只在 PR 上评论一次。

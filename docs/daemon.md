@@ -37,18 +37,18 @@
 - agent 进程退出:挂起的请求中止,进行中的 turn 以错误结束,下一次 prompt 重新启动并恢复。
 - daemon 重启:索引和日志在磁盘上,历史可读,不启动 agent。
 - 协议主版本不一致时以 ACP 的 `-32022` 拒绝。
-- **附件**(决策 0010):`session/prompt` 在启动 agent 之前按 agent 的 `promptCapabilities` 和上限(`PROMPT_LIMITS`)检查每一块,不合格整个拒绝(`-32602`,`data` 里有 `reason` 和 `index`);`_cycle/agents/list` 给出每个 agent 的 `promptCapabilities`;图片等进入日志的 `user_message`,补发时和文字一起到。
+- **附件**:`session/prompt` 在启动 agent 之前按 agent 的 `promptCapabilities` 和上限(`PROMPT_LIMITS`)检查每一块,不合格整个拒绝(`-32602`,`data` 里有 `reason` 和 `index`);`_cycle/agents/list` 给出每个 agent 的 `promptCapabilities`;图片等进入日志的 `user_message`,补发时和文字一起到。
 - **创建时的配置**：先按 agent 声明的字段和封闭选项校验显式覆盖，自定义模型名可用。agent 拒绝配置时，客户端收到带字段名的 `invalid_config`，列表和磁盘上都不保留这次会话。
 - **session 的启动参数**:`additionalDirectories`、`mcpServers`、`systemPrompt` 在 `session/new` 里校验(目录必须在 daemon 的机器上存在),存进索引,每次启动或恢复 agent 时重新发送。索引文件权限 0600,MCP 的 `env`/`headers` 只在这里,不进日志,也不在 `session/list` 里。
 - **agent 自己的变化回写**:`config_option_update` 写进索引的 `config`(agent 重启后按它恢复,不会改回去);`session_info_update.title` 写进标题,但用户起的名字不被覆盖(索引里标了 `titleFromAgent` 的才是 agent 起的;没有标记的一律当作用户的,包括这个功能之前写下的);第一条 prompt 到达、还没有标题时，先用消息开头作临时标题，同样标为 agent 的(`src/first-title.ts`,协议 §10"临时标题")。
-- **elicitation**(决策 0011):`elicitation/create` 和权限请求同一套机制(写日志、先到先得、`_cycle/request_resolved`、取消和 agent 退出时以 `cancel` 结束),但只发给在 `initialize` 里声明了 `elicitation.form` 的客户端;没有这样的客户端附着时立刻回 `{action:"cancel", _meta:{"cycle/noClient":true}}`,不挂起。
-- **附件字节落盘**(决策 0013):`BlobLogStore` 包住日志存储,`append` 把大的 base64 写到 `<数据目录>/blobs/<sessionId>/` 并在日志里留引用,`read`、`subscribe` 还原;删除 session 时整个目录一起删。daemon 其余部分和客户端不知道有这回事。
+- **elicitation**:`elicitation/create` 和权限请求同一套机制(写日志、先到先得、`_cycle/request_resolved`、取消和 agent 退出时以 `cancel` 结束),但只发给在 `initialize` 里声明了 `elicitation.form` 的客户端;没有这样的客户端附着时立刻回 `{action:"cancel", _meta:{"cycle/noClient":true}}`,不挂起。
+- **附件字节落盘**:`BlobLogStore` 包住日志存储,`append` 把大的 base64 写到 `<数据目录>/blobs/<sessionId>/` 并在日志里留引用,`read`、`subscribe` 还原;删除 session 时整个目录一起删。daemon 其余部分和客户端不知道有这回事。
 - **用量**:`usage_update` 写进索引的 `usage`,`session/list` 的 `_meta["cycle/usage"]` 给出。
 - **排队**(协议 §8,笔记 `2026-11-18-prompt-queue-in-the-daemon`):忙时发来的 prompt 在 daemon 里排队,每条有 daemon 自己的 `queueId`,队列以 `_cycle/queue_update` 快照写进日志(图片字节照样走 blob),索引的 `queued` 标志让重启后知道要回读。turn 以 `end_turn` 结束才发下一条;其他结束方式、`session/cancel`、`session/close` 把剩下的整体退回(`returned`),不自动发。没有客户端附着,或 daemon 重启过,队列留着,下一次附着时在补发和状态快照之后退回;daemon 自己关闭不算退回的理由。`_cycle/prompt/dequeue` 取回一条。测试:`test/queue.test.ts`。
 - **`_cycle/files/search`**(协议 §8,`src/files.ts`):只返回路径,只在 session 的 `cwd` 里;符号链接不跟随也不列出,不进 `.git` 和 `node_modules`,点开头的名字只给带点的查询,条目数和时间有上限(超了带 `truncated`)。测试:`test/files.test.ts`(含指向外面的链接)。
 - **`_cycle/fs/list`、`_cycle/fs/read`**(协议 §8"浏览和预览文件",`src/fs.ts`):Files 标签用，只读，路径相对 session 的 `cwd`;每次请求重新取真实路径，指向外面的链接只列不开(`_cycle/fs/read` 缺省/`scope: "cwd"` 在已信任的 git 仓库内额外允许读同仓库 `git worktree list` 中其他 worktree 内的文件，其余仍以 `outside` 拒绝)。一次一层；文本每块 1 MiB(在字符边界切),图片有上限，二进制只给大小。被 git 忽略的条目只在仓库根目录被信任时标(`src/git.ts`:加固参数、白名单环境、`GIT_CEILING_DIRECTORIES`、5 秒超时)。测试:`test/fs.test.ts`、`test/fs-method.test.ts`。
 - **`_cycle/diff/status`、`_cycle/diff/file`**(协议 §8"工作区的改动",`src/diff.ts`):Diff 标签的工作区视图。session 的 `cwd` 之内，工作区对比 `HEAD`(没有提交时对比空树),路径相对 `cwd`,不做改名识别；只在仓库根目录被信任时运行 git(同 `src/git.ts` 的加固，加 `--no-ext-diff --no-textconv`、`GIT_LITERAL_PATHSPECS`、10 秒超时)。最多 1,000 个文件；一个补丁最多 1 MiB,超过就停下 git 并在行尾截断。未跟踪的文件经 `src/fs.ts` 同样的路径检查才读。测试:`test/diff.test.ts`、`test/diff-method.test.ts`;测试里的 git 用 `gitIn`(不读本机的配置、hooks 和身份)。
-- **`_cycle/terminal/*`**(协议 §8"终端",`src/terminals.ts`,决定笔记 `2026-11-22-terminals-in-the-daemon-over-l1`):用户在 session 旁边开的 shell。PTY 是 Bun 自带的(`Bun.spawn({ terminal })`),shell 以登录 shell 在 session 的 `cwd` 里启动，环境只取 `terminal.allowEnv`;每个终端一个 `@xterm/headless` 记屏幕，附着和追赶时给序列化的快照。输出约 16 ms 或 64 KiB 合一段；一个连接没写出的输出超过 1 MiB 就停发，全部写完后补一次 `reset`(`reset` 本身不计入这 1 MiB,屏幕再大也不会因它再落后);屏幕没解析完的超过 8 MiB,换一个空屏幕接着记(日志 `terminal_screen_restarted`),而不是跳过一段输出，那样会留下 shell 从没有过的状态。关闭时 PTY 先不关：在它打开期间这个 tty 设备不会给别的终端，所以 `ps -t` 找到的都是这个终端的进程(shell 和各个作业，作业各在自己的进程组里),逐个发 `SIGHUP`;shell 已经退出时，它留下的进程(比如 `(sleep &)`)随 shell 失去了 tty,`ps -t` 找不到，改按 shell 领的 session 找(Linux 用 `ps -s`,macOS 的 `ps` 不给 session,用 `bun:ffi` 调 `getsid`),前后各查一次 shell 的 pid 没被别的进程占用才算数，已退出的 shell 本身不再发信号;2 秒后 shell 还在就 `SIGKILL` 它的进程组，最后关 PTY。shell 退出后 PTY 也不关，直到终端被关闭，最后的输出不会丢。session 归档、删除时它的终端立刻离开列表，进程在后台结束;daemon 停止时和 session 的收尾并行;终端不计入 `activity()`。实测(2026-11-22,macOS arm64,10 个终端各输出 3000 行):daemon 每个终端约 7 MB,shell 每个 2–3 MB。测试:`test/terminals.test.ts`(环境、流量控制、快照)、`test/terminal-method.test.ts`(真实 `/bin/sh`:环境、尺寸、附着、退出码和最后的输出、关闭结束前台和后台作业、shell 退出后留下的进程、上限、归档删除和停止)。
+- **`_cycle/terminal/*`**(协议 §8"终端",`src/terminals.ts`):用户在 session 旁边开的 shell。PTY 是 Bun 自带的(`Bun.spawn({ terminal })`),shell 以登录 shell 在 session 的 `cwd` 里启动，环境只取 `terminal.allowEnv`;每个终端一个 `@xterm/headless` 记屏幕，附着和追赶时给序列化的快照。输出约 16 ms 或 64 KiB 合一段；一个连接没写出的输出超过 1 MiB 就停发，全部写完后补一次 `reset`(`reset` 本身不计入这 1 MiB,屏幕再大也不会因它再落后);屏幕没解析完的超过 8 MiB,换一个空屏幕接着记(日志 `terminal_screen_restarted`),而不是跳过一段输出，那样会留下 shell 从没有过的状态。关闭时 PTY 先不关：在它打开期间这个 tty 设备不会给别的终端，所以 `ps -t` 找到的都是这个终端的进程(shell 和各个作业，作业各在自己的进程组里),逐个发 `SIGHUP`;shell 已经退出时，它留下的进程(比如 `(sleep &)`)随 shell 失去了 tty,`ps -t` 找不到，改按 shell 领的 session 找(Linux 用 `ps -s`,macOS 的 `ps` 不给 session,用 `bun:ffi` 调 `getsid`),前后各查一次 shell 的 pid 没被别的进程占用才算数，已退出的 shell 本身不再发信号;2 秒后 shell 还在就 `SIGKILL` 它的进程组，最后关 PTY。shell 退出后 PTY 也不关，直到终端被关闭，最后的输出不会丢。session 归档、删除时它的终端立刻离开列表，进程在后台结束;daemon 停止时和 session 的收尾并行;终端不计入 `activity()`。实测(2026-11-22,macOS arm64,10 个终端各输出 3000 行):daemon 每个终端约 7 MB,shell 每个 2–3 MB。测试:`test/terminals.test.ts`(环境、流量控制、快照)、`test/terminal-method.test.ts`(真实 `/bin/sh`:环境、尺寸、附着、退出码和最后的输出、关闭结束前台和后台作业、shell 退出后留下的进程、上限、归档删除和停止)。
 - **`_cycle/agent_defaults/*`**:读写都有实现,存在 `<数据目录>/agent-defaults.json`,新 session 按它开始,session 自己的配置覆盖它(此前这份文档误写成占位)。
 - **`_cycle/connectors/*`**(protocol.md §14):清单在 `<数据目录>/connectors/catalog.json`,密钥和 token 在同目录的 `credentials.json`(目录 0700,文件 0600),两个文件各在一个接口后面(`ConnectorCatalog`、`CredentialVault`),以后可以换成 cloud。任一文件读不了,daemon 拒绝启动,不覆盖它。OAuth 全在 daemon 里做(`connectors/oauth.ts`)。第一个用到 connector 的 agent 启动时,daemon 在 `127.0.0.1` 的随机端口上开 MCP 网关(`connectors/gateway.ts`),agent 只拿到网关地址和本 session 的 key;stdio 的 connector 由 daemon 启动(`connectors/stdio-bridge.ts`),环境变量只有固定白名单和它自己的值。`ConnectorService`(`connectors/service.ts`)是对外的门面，自己只管用户的增删改；其余分给几块:`state.ts`(清单、密钥库、状态和它的 generation、凭据按 connector 排队改)、`sign-in.ts`(OAuth 登录、登出、刷新)、`plugin-connectors.ts`(plugin 带来的 connector)、`traffic.ts`(交给 agent 的网关地址和每个请求的转发),共用的规则在 `rules.ts`。
 - **`_cycle/plugins/*`**(protocol.md §15,`src/plugins.ts`):plugin 归各 agent。agent 的定义可以带一个 `PluginProvider`;Claude 的是 `@cycle/harness-claude` 的 `ClaudePlugins`,它运行 Claude 自己的命令行(`claude plugin … --json`),环境是 `claudeEnv` 的白名单加 `PATH`(和启动 Claude 进程时相同,不继承 daemon 的环境),配置目录是 Cycle 托管的那个,工作目录是空目录 `<数据目录>/plugins/claude`。daemon 不保存 plugin 的清单:向 agent 问一次,记 60 秒,每次改动后立即重问;同一个 agent 的改动一次只做一个。已装 plugin 声明的 http 服务器由 `ConnectorService.syncPlugins` 建成带 `origin` 的 connector(清单里多存 agent 给它起的名字和 plugin 写的请求头),启动那个 agent 时用那个名字交出网关地址,顶替 plugin 自己的。测试:`test/plugins.test.ts`(内存里的 provider)、`harness/claude/test/plugins.test.ts`(回放命令行的输出)、`harness/claude/test/integration/adapter.integration.ts` 的最后一条(真实的 Claude,隔离的配置目录)。
@@ -85,7 +85,7 @@ agent 是 daemon 的子进程,daemon 停止时进行中的 turn 不会继续。�
 
 ## 自动更新(CYC-538)
 
-daemon 有自己的版本和自己的发布通道,不跟桌面端一起发版;装好的 daemon 在空闲时自己换到新版本,不问人。决定和理由见 [决定笔记](../.agents/notes/2026-11-27-daemon-releases-on-its-own-and-updates-itself-when-idle.md)。
+daemon 有自己的版本和自己的发布通道,不跟桌面端一起发版;装好的 daemon 在空闲时自己换到新版本,不问人。
 
 - **版本**:`<主>.<次>.<提交数>`,主和次取桌面端的版本,提交数是构建所在分支的 `git rev-list --count HEAD`(`scripts/version.ts`)。main 上每个提交都比前一个大,所以通道上的 daemon 和应用发版时带的 daemon 可以直接按数字比。浅克隆数不出提交数,构建出来是 `<主>.<次>.0`,比任何发布的都旧;发布的工作流检查它不是这样。`CYCLE_DAEMON_VERSION` 可以指定(测试用)。
 - **发布通道**:滚动的预发布 `daemon-latest`(tag 不以 `v` 开头,桌面端的更新器不读它)。每个平台一份清单 `daemon-<platform>-<arch>.json` 和它的签名 `.sig`;清单列出 daemon 目录里的每个文件(路径、SHA-256、大小、模式),文件本身按 SHA-256 存成 `daemon-blob-<sha256>.gz`。没变的文件不重新上传,也不重新下载。格式在 `src/channel.ts`。
@@ -93,7 +93,7 @@ daemon 有自己的版本和自己的发布通道,不跟桌面端一起发版;�
 - **发布**:`.github/workflows/daemon-release.yml`,main 上每个提交跑一次。三个平台(linux-x64、linux-arm64、darwin-arm64)各自构建,再算"构建读到的东西"的哈希(打包器的全部输入、构建脚本、Bun 的版本,加上 daemon 旁边每个文件签名前的哈希;不算可执行文件本身的字节,因为里面写着版本),和已发布的比,一样就到此为止。不一样:macOS 签名,然后跑和 release 一样的检查(`cycle status`、`cycle version`、各 agent 的 `--version`、用这个二进制跑 daemon 的集成测试),再组装清单。所有平台都过了才发布,先传文件,再传签名,最后传清单;比已发布的旧的不发(排队的旧提交不覆盖新的)。没有任何清单用到、而且超过一天的文件删掉。没人批准这一步,所以这些检查就是全部的关口。改这个工作流或发布脚本的 PR 会跑一遍除了签名和发布以外的全部步骤。macOS 的 job 在仓库变量 `RELEASE_RUNNER` 为 `self-hosted` 时用负责人的 Mac(PR 不用);仓库变量 `RELEASE_SIGN` 不是 `true` 时不发布 macOS 的 daemon(没签名的钥匙串不认)。
 - **谁会自己更新**:编译好的 release(版本是 `x.y.z`)、内置了公钥、装在安装器放的位置(Linux 的 `<prefix>/share/cycle`,或桌面端放的 `<数据目录>/daemon/bin`)、没有设 `CYCLE_DAEMON_UPDATES=off`。在应用包里、从源码运行的不会。日志里启动时写 `self_update_on` 或 `self_update_off`(带原因)。
 - **检查和下载**:启动后 2 分钟一次,之后每 30 分钟一次(带 `If-None-Match`)。清单要合格、签名由内置公钥签出、平台对、版本比自己新、协议主版本和自己一样(不一样只写日志 `self_update_needs_manual_update`,不自动换)、不是之前换过去起不来的版本(记在 `<数据目录>/daemon-update.json`)。然后在安装目录旁边的 `<安装目录>.staging` 拼出新版本:和已装的文件一样的直接复制(能克隆的卷上不占空间),其余从通道下载,边解压边算哈希,大小和哈希都要对。拼好后检查:新的 `cycle version` 要说出清单的版本;macOS 上这个 daemon 有团队签名时,新目录里每个程序都要签名有效且是同一个团队。都过了才改名成 `<安装目录>.staged`,旁边写 `<安装目录>.staged.json`。任何一步失败都只写日志,下次再试,正在跑的版本不动。
-- **什么时候换**(CYC-547,三个阶段;决定见 [2026-11-28-daemon-switches-between-turns-and-drains-instead-of-waiting-for-idle](../.agents/notes/2026-11-28-daemon-switches-between-turns-and-drains-instead-of-waiting-for-idle.md)):有待换的版本时,每 30 秒看一次,回合结束、后台任务结束时也立刻看一次。
+- **什么时候换**(CYC-547,三个阶段):有待换的版本时,每 30 秒看一次,回合结束、后台任务结束时也立刻看一次。
   - **等空档(waiting)**:没有会话在工作(回合、待回答的请求、后台任务,同 `Daemon.activity()`)、没有会话在加载或启动 agent、终端里没有在跑的命令(动作终端还没结束,或交互终端里 shell 之外还有进程;只开着 shell 不算,重启后面板会重新开一个),且最近 15 秒没有任何会话有动静,就切换。留 15 秒是为了不切在"回合刚结束、下一条马上要发"的缝里。连着的客户端不算:桌面端和 Loop 一直连着,换完会自己重连。
   - **排空(draining)**:进入 waiting 后超过 `update.drainAfterMinutes`(默认 15)还没切换。daemon 不再开新回合:`session/prompt` 一律入队,即使会话空闲,队列快照标 `hold: "update"`;`session/new` 照常,但第一条 prompt 同样入队。在跑的回合跑完,跑完不取队列里的下一条。回合、请求、后台任务都没有且终端没有在跑的命令时立即切换,不再等 15 秒。
   - **兜底(forced)**:进入 draining 后超过 `update.forceAfterMinutes`(默认 15)仍未切换,走 `cycle update --now` 的路径:在跑的回合写 `daemon_stopped` 终态,待回答的请求取消,后台任务停掉(被停掉的会话里记"更新 daemon 时停掉了后台任务"),队列保留。日志 `self_update_forced`,带被打断的会话数和后台任务数。
@@ -121,7 +121,7 @@ CYCL-104。目标机器是 2 核 4 GB,长期挂着的 daemon 不能让进程越�
 | 10 个,客户端离开、回收之后 | 0               | 75 MB  | 75 MB          |
 | 10 个,重开其中 1 个        | 2               | 76 MB  | 425 MB         |
 
-一个 session 是两个进程：适配器(`cycle adapter claude`,约 40–50 MB)和它下面的 Claude(约 300 MB)。适配器在 Claude 空闲 5 分钟后自己结束 Claude(决策 0007),但适配器进程本身一直留着：一台用了几个小时的机器上能看到一串只剩适配器的进程。daemon 里的 session 本身很小(日志不在内存里，只记条数和时间),不回收。
+一个 session 是两个进程：适配器(`cycle adapter claude`,约 40–50 MB)和它下面的 Claude(约 300 MB)。适配器在 Claude 空闲 5 分钟后自己结束 Claude,但适配器进程本身一直留着：一台用了几个小时的机器上能看到一串只剩适配器的进程。daemon 里的 session 本身很小(日志不在内存里，只记条数和时间),不回收。
 
 **空闲回收**(`Daemon.reclaimIdleAgents()`,`serve` 每 30 秒调一次):一个 session 的 agent 进程在下面这些都成立、并持续 `idle.agentMinutes`(默认 10 分钟)后被结束：
 
@@ -151,7 +151,7 @@ CYCL-104。目标机器是 2 核 4 GB,长期挂着的 daemon 不能让进程越�
 
 ## 文档批注(CYC-604)
 
-协议在 [protocol.md §8 "文档批注"](protocol.md);意图和需求在 [intent-artifacts.md](intent-artifacts.md)、[spec-artifacts.md](spec-artifacts.md);为什么这样挂、哪些前提验证过,见决定笔记 [2026-11-30-doc-annotation-three-premises](../.agents/notes/2026-11-30-doc-annotation-three-premises.md)。
+协议在 [protocol.md §8 "文档批注"](protocol.md);意图和需求在 [intent-artifacts.md](intent-artifacts.md)、[spec-artifacts.md](spec-artifacts.md)。
 
 - **存**:`src/docs.ts`。批注在文档旁的 `<文档>.review.yaml`(MRSF,`@mrsf/cli`),这个文件之外没有人知道 MRSF:对外只给协议的类型。库只用来解析文本、重新对位、转成 YAML;读写文件一律经过 `fs.ts`,库自己不碰磁盘。按批注文件串行(一个文件一条 promise 链)。
 - **读**:`withFileInside` 加 `readTextInside`,和 `_cycle/fs/read` 同一套"不出会话文件夹"的规则(`realpath`、不跟链接、打开后核对),只读 `.md`,上限 1 MiB,必须是 UTF-8。读不写:重新对位只在内存里,给客户端看。
@@ -184,7 +184,7 @@ bun apps/daemon/src/main.ts proxy  [--data-dir <dir>] [--socket <path>]   # stdi
 - 同一个 socket 上只能有一个 daemon(`serve` 发现已有进程在监听就以退出码 3 退出);进程异常退出留下的 socket 文件会被清掉。
 - daemon 在数据目录里写 `daemon.pid`:绑定 socket 的那一刻写,只由绑定成功的那个写;两个同时启动时,没抢到 socket 的那个以退出码 3 退出,不碰 pid 文件。`cycle stop` 先看 socket 再读 pid,读不到时等它一会儿(1 秒)。
 - "在运行"指 socket 上有进程在接连接。正在停止的 daemon 仍占着 socket,对新连接直接挂断(Bun 有时报为 `ECONNRESET`),这仍算在运行;只有没有 socket 文件或没人接(`ECONNREFUSED`)才算停了。`cycle stop` 以结束等待的那一次查看为准，不再另看一次。
-- socket 权限 0600,所在目录 0700。这就是 v1 的全部访问控制(决策 0004)。
+- socket 权限 0600,所在目录 0700。这就是 v1 的全部访问控制。
 
 ## 构建成一个可以拷走的目录
 
@@ -240,7 +240,7 @@ agent 的 id 同时是它的适配器子命令、`config.json` 里的段名和�
 4. 自带二进制的：在 `scripts/binaries.ts` 写构建时从哪里取，在 `apps/desktop/src/main/layout.ts` 的 `AGENT_BINS` 加上 `bin/<名字>`,在 `scripts/install.sh` 的文件清单里加上它(根目录的 `scripts/agent-binaries.test.ts` 检查这三处一致)。二进制要从自己旁边启动的其他可执行文件写进 harness 的 `companions`,这三处同样要列上。发版流程里对二进制的运行检查(`.github/workflows/release.yml`、`daemon-linux.yml`)和 `apps/desktop/test/integration/packaged.integration.ts` 是按名字写的，没有测试看着，要手动加。
 5. 埋点：在 `packages/analytics/src/events.ts` 的 `KNOWN_AGENTS` 里加它的 id(`codex`、`agy`、`pi` 已经在里面),否则它算作 `other`。
 
-`test/harnesses.test.ts` 用一个测试用的 harness(`test/fixtures/echo-harness.ts`,适配器是替身 agent)走完这条路：出现在 `_cycle/agents/list`、新建、prompt 由它自己的适配器进程回答、换一个 daemon 后恢复。理由见决定笔记 [2026-11-23-each-agent-is-a-top-level-config-section](../.agents/notes/2026-11-23-each-agent-is-a-top-level-config-section.md)。
+`test/harnesses.test.ts` 用一个测试用的 harness(`test/fixtures/echo-harness.ts`,适配器是替身 agent)走完这条路：出现在 `_cycle/agents/list`、新建、prompt 由它自己的适配器进程回答、换一个 daemon 后恢复。
 
 ## 配置:`<数据目录>/config.json`
 
@@ -268,8 +268,8 @@ agent 的 id 同时是它的适配器子命令、`config.json` 里的段名和�
 
 - **Claude 进程看到的环境只有三样**:`allowEnv` 里点名的、daemon 自己环境中存在的变量;`CLAUDE_CONFIG_DIR`;`env` 里写明的值。daemon 自己的环境变量不会传下去。端到端测试里给 daemon 设了 `ANTHROPIC_API_KEY`,检查 Claude 一侧的请求里没有它。
 - `configDir` 默认是 `<数据目录>/claude`,一个独立目录,里面没有登录。要用已有登录,把它**有意地**指向那个目录(比如 `~/.claude`);要新登录,用 `CLAUDE_CONFIG_DIR=<目录> claude auth login`。
-- `HOME` 对 Claude 和 Codex 默认经 `allowEnv` 透传(未继承时回落到各自的 `configDir`),以便 macOS `login.keychain-db` 与会话内 `git`/`gh`/`ssh` 等工具正常可用,登录与配置仍由 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 严格隔离;`agy` 仍保持隔离 `HOME` 并默认设 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`(见决定笔记 [2026-11-25-agent-home-and-keychain-isolation](../.agents/notes/2026-11-25-agent-home-and-keychain-isolation.md))。
-- `progressSummaries`(默认 `true`):让 Claude 给每个在跑的子 agent 生成一行进度摘要(`subagent_update` 的 `summary`)。子 agent 的对话有变化时约每 30 秒一次，每次是一次沿用子 agent 模型和 prompt cache 的模型调用，计入账号用量。设成 `false` 就不生成，工具行上仍有工具数、用量和最后一个工具。理由见决定笔记 [2026-11-23-subagent-progress-summaries-on-by-default](../.agents/notes/2026-11-23-subagent-progress-summaries-on-by-default.md)。
+- `HOME` 对 Claude 和 Codex 默认经 `allowEnv` 透传(未继承时回落到各自的 `configDir`),以便 macOS `login.keychain-db` 与会话内 `git`/`gh`/`ssh` 等工具正常可用,登录与配置仍由 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 严格隔离;`agy` 仍保持隔离 `HOME` 并默认设 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`。
+- `progressSummaries`(默认 `true`):让 Claude 给每个在跑的子 agent 生成一行进度摘要(`subagent_update` 的 `summary`)。子 agent 的对话有变化时约每 30 秒一次，每次是一次沿用子 agent 模型和 prompt cache 的模型调用，计入账号用量。设成 `false` 就不生成，工具行上仍有工具数、用量和最后一个工具。
 - `terminal`(可省):`{ "allowEnv": ["HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "LC_*", "TMPDIR"], "maxPerSession": 8, "max": 32, "scrollback": 5000 }`。终端的 shell 看到的环境只有 `allowEnv` 点名的(以 `*` 结尾的按前缀),加上 `TERM=xterm-256color`、`COLORTERM=truecolor`、`SHELL`(实际启动的 shell),没给 `CLICOLOR` 时加 `CLICOLOR=1`,macOS 上没有任何 locale 变量时再加 `LANG=en_US.UTF-8`(docs/protocol.md §8"终端");没有 `HOME` 时用当前用户的家目录。和 Claude 的 `allowEnv` 分开：给终端加变量不会让 agent 看到它。
 - `log`(可省):`{ "level": "info", "maxBytes": 1000000, "files": 3 }`,见下面"日志"。
 - `idle`(可省):`{ "agentMinutes": 10, "exitMinutes": 30 }`,空闲多久结束一个 session 的 agent、空闲多久 daemon 自己退出;`0` 关掉。见上面"空闲回收和空闲退出"。

@@ -21,9 +21,6 @@ const translator = createTranslator(SOURCE_LOCALE, enUS);
 const wrap = (ui: React.ReactNode) =>
   render(<I18nProvider translator={translator}>{ui}</I18nProvider>);
 
-// The order is .agents/notes/2026-11-21-right-panel-layout.md's: beside an open panel the conversation keeps MAIN_KEEP
-// while the panel gives way, down to its minimum; then the sidebar folds; only then does the conversation narrow. The
-// panel never covers the conversation.
 describe("fitColumns", () => {
   const want = { sidebar: SIDEBAR.default, panel: PANEL.default };
 

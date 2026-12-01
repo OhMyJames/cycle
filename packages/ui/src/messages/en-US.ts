@@ -1835,7 +1835,6 @@ export const enUS = {
     "Cycle counts which features are used, to improve them. It never sends what you write, your files, or their names. You can turn this off at any time in Settings.",
   "analytics.turnOff": "Turn off",
   "analytics.keepOn": "Keep on",
-  // The Cycle account (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md): the sign-in page, the notes about the login, settings
   "account.title": "Sign in to Cycle",
   "account.body": "Cycle uses your Clawdot account. The sign-in opens in your browser.",
   "account.kept": "Your sessions, settings and connectors on this computer stay as they are.",

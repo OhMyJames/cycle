@@ -78,7 +78,7 @@ export const ConfigSchema = z.object({
       env: z.record(z.string(), z.string()).default({}),
       /**
        * Start a session's Claude process when the session is made, so its slash commands are known
-       * before the first message (decision 0014). Costs about 230 MB per new session until it is idle.
+       * before the first message. Costs about 230 MB per new session until it is idle.
        */
       warmStart: z.boolean().default(true),
       /** How many sessions may hold a process that has had no prompt yet; past it the oldest is let go. */

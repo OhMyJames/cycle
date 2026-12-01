@@ -1,15 +1,3 @@
-/**
- * The end of a reply that is still arriving, made fit to draw. Streamdown completes a mark that has text after it (`**bo`
- * draws bold), but two things still show as raw characters for the moment a batch sits there, and then change:
- * - A table, until its header and delimiter rows are both written: GFM reads it as a paragraph, so every `|` and `---` shows.
- *   The header row is held back until the delimiter row starts; a delimiter row being written is completed.
- * - A mark with nothing after it yet (`**`, `` ` ``, `~~`, `_`): remend completes a mark only once text follows it.
- *   It is held back.
- * Only the end is touched, never inside a code fence that is still open, and never a reply that has finished.
- * The rules are old-cycle's (`packages/ui/src/content/stream-mend.ts`, commit acd38e37); see
- * `.agents/notes/2026-11-22-conversation-markdown-rules.md`.
- */
-
 // Any indent: a fence in a list item is indented past the three spaces a top-level one may have.
 const FENCE = /^\s*(`{3,}|~{3,})/;
 

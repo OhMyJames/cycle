@@ -301,7 +301,7 @@ export class LocationActions {
   ): Promise<void> {
     const blocks =
       typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
-    // The page's blocks are the daemon's to check: a block it does not take is refused whole there (decision 0010).
+    // The page's blocks are the daemon's to check: a block it does not take is refused whole there.
     await this.#runtime
       .connection(locationId)
       .client.prompt(sessionId, blocks as Parameters<CycleClient["prompt"]>[1], {
