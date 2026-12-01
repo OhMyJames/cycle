@@ -26,6 +26,10 @@ services:
       - no-new-privileges:true
     ports:
       - "127.0.0.1:18170:8787"
+    # plan.ops.shrimpdot.ai resolves on the host (tailnet DNS) but not inside the container,
+    # so the Loop's tracker calls fail with ENOTFOUND. Pin it to the host's overlay address.
+    extra_hosts:
+      - "plan.ops.shrimpdot.ai:10.214.179.251"
     env_file:
       - .env
     environment:
