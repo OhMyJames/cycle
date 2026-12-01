@@ -36,6 +36,7 @@ const makeClaudeRuntimeDaemon = async (
     turnGate?: () => Promise<void>;
     corruptSettingsFile?: boolean;
     onNew?: () => Promise<void>;
+    onSetConfig?: () => Promise<void>;
   } = {},
 ) => {
   const bin = join(dir, "claude-stub");
@@ -73,6 +74,7 @@ const makeClaudeRuntimeDaemon = async (
       });
     },
     ...(options.onNew !== undefined ? { onNew: options.onNew } : {}),
+    ...(options.onSetConfig !== undefined ? { onSetConfig: options.onSetConfig } : {}),
   });
 
   const daemon = await Daemon.start({
@@ -440,41 +442,42 @@ test("the real Claude and agy harnesses read the daemon's own AgentSettings: max
   });
 });
 
-test("a session still inside session/new when a next_idle_restart setting changes is recycled once it is published", async () => {
-  let releaseNew: (() => void) | undefined;
-  let holdNext = true;
-  const { daemon, kills, launchCount } = await makeClaudeRuntimeDaemon({
-    onNew: () => {
-      if (!holdNext) return Promise.resolve();
-      holdNext = false;
-      return new Promise<void>((resolve) => {
-        releaseNew = resolve;
-      });
-    },
+for (const phase of ["onNew", "onSetConfig"] as const)
+  test(`a runtime change during ${phase} recycles the session once it is published`, async () => {
+    let releaseNew: (() => void) | undefined;
+    let holdNext = true;
+    const { daemon, kills, launchCount } = await makeClaudeRuntimeDaemon({
+      [phase]: () => {
+        if (!holdNext) return Promise.resolve();
+        holdNext = false;
+        return new Promise<void>((resolve) => {
+          releaseNew = resolve;
+        });
+      },
+    });
+    const c = await connectClient(daemon);
+    const creating = c.agent.request(methods.agent.session.new, {
+      cwd: dir,
+      _meta: { [META.agent]: "claude", [META.config]: { mode: "test" } },
+    });
+    await until(() => releaseNew !== undefined, "session/new reached the agent");
+    await c.agent.request(agentSetupSetRuntime.name, {
+      agent: "claude",
+      patch: { progressSummaries: false },
+      expectedRevision: 0,
+    });
+    // Not yet listed, so the change could not reach it directly.
+    expect(kills).toEqual([]);
+    releaseNew?.();
+    const created = await creating;
+    // Started with the old setting: let go as soon as it is published (it is idle and unprompted).
+    expect(kills).toEqual(["launch-1"]);
+    await c.agent.request(methods.agent.session.prompt, {
+      sessionId: created.sessionId,
+      prompt: [{ type: "text", text: "after the change" }],
+    });
+    expect(launchCount()).toBe(2);
   });
-  const c = await connectClient(daemon);
-  const creating = c.agent.request(methods.agent.session.new, {
-    cwd: dir,
-    _meta: { [META.agent]: "claude" },
-  });
-  await until(() => releaseNew !== undefined, "session/new reached the agent");
-  await c.agent.request(agentSetupSetRuntime.name, {
-    agent: "claude",
-    patch: { progressSummaries: false },
-    expectedRevision: 0,
-  });
-  // Not yet listed, so the change could not reach it directly.
-  expect(kills).toEqual([]);
-  releaseNew?.();
-  const created = await creating;
-  // Started with the old setting: let go as soon as it is published (it is idle and unprompted).
-  expect(kills).toEqual(["launch-1"]);
-  await c.agent.request(methods.agent.session.prompt, {
-    sessionId: created.sessionId,
-    prompt: [{ type: "text", text: "after the change" }],
-  });
-  expect(launchCount()).toBe(2);
-});
 
 test("an unreadable agent-settings.json is reported with a fixed message, and recovers once fixed or removed", async () => {
   const { daemon } = await makeClaudeRuntimeDaemon({ corruptSettingsFile: true });

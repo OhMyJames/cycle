@@ -394,6 +394,38 @@ test("an agent started ahead is taken over by the next session instead of starti
   expect(fake.log.launches).toBe(2);
 });
 
+test("a session launch that finishes after shutdown releases its process before session/new", async () => {
+  const fake = fakeAgent();
+  const finish = Promise.withResolvers<void>();
+  fake.control.holdLaunch = finish.promise;
+  let kills = 0;
+  const daemon = await Daemon.start({
+    dataDir: dir,
+    agents: [
+      {
+        ...fake.definition,
+        launch: async () => ({
+          ...(await fake.definition.launch()),
+          kill: () => {
+            kills++;
+          },
+        }),
+      },
+    ],
+  });
+  const c = await connectClient(daemon);
+  const creating = c.agent.request(methods.agent.session.new, { cwd: "/tmp" });
+  try {
+    await until(() => fake.log.launchRequests === 1, "launch to begin");
+  } finally {
+    await daemon.close();
+    finish.resolve();
+  }
+  await expect(creating).rejects.toThrow("Cycle is stopping");
+  expect(kills).toBe(1);
+  expect(fake.log.news).toHaveLength(0);
+});
+
 test("a session made while its agent is still starting ahead waits for that one instead of starting another", async () => {
   const fake = fakeAgent();
   const daemon = await Daemon.start({
@@ -1317,7 +1349,7 @@ test("the daemon says it takes mark_read, and speaks protocol 0.2", async () => 
  * The real JSONL store, with a hand on it: it counts how often each log is opened, and can be told
  * to refuse the writes of some kinds (all kinds with "*").
  */
-const flaky = () => {
+const flaky = (beforeRead?: () => Promise<void>) => {
   const real = new JsonlLogStore({ dir: join(dir, "sessions") });
   const state = { opens: new Map<string, number>(), failing: new Set<string>() };
   const store: LogStore = {
@@ -1331,7 +1363,10 @@ const flaky = () => {
         lastSeq: () => log.lastSeq(),
         updatedAt: () => log.updatedAt(),
         lastCommands: () => log.lastCommands(),
-        read: (range) => log.read(range),
+        read: async (range) => {
+          await beforeRead?.();
+          return log.read(range);
+        },
         subscribe: (listener) => log.subscribe(listener),
         close: () => log.close(),
         append: async (record) => {
@@ -1360,6 +1395,34 @@ const afterWriteFails = async (script: Parameters<typeof fakeAgent>[0] = {}) => 
   await c.agent.request(methods.agent.session.resume, { sessionId, cwd: "/tmp" });
   return { c, daemon, fake, state, sessionId };
 };
+
+test("replacing an attachment while its history is loading cancels its replay and snapshot", async () => {
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let pause = false;
+  const { store } = flaky(async () => {
+    if (!pause) return;
+    entered.resolve();
+    await finish.promise;
+  });
+  const { daemon } = await startOn(store);
+  const c = await connectClient(daemon);
+  const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: "/tmp" });
+  pause = true;
+  const first = c.agent.request(methods.agent.session.resume, {
+    sessionId,
+    cwd: "/tmp",
+    replayFrom: { type: "start" },
+  });
+  try {
+    await entered.promise;
+    await c.agent.request(methods.agent.session.resume, { sessionId, cwd: "/tmp" });
+  } finally {
+    finish.resolve();
+  }
+  await expect(first).rejects.toMatchObject({ code: -32800 });
+  expect(c.kinds()).toEqual(["state_update"]);
+});
 
 test("a turn whose history cannot be written is stopped, every client is told, and no new turn starts", async () => {
   const { c, fake, state, sessionId } = await afterWriteFails();

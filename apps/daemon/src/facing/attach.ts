@@ -60,25 +60,35 @@ export const registerAttach = (
     }
     const conn = me();
     const attachment = session.attach(conn, core.now());
+    const ensureCurrent = () => {
+      if (!session.attachments.has(attachment)) throw new RpcError(-32800, "Attachment ended");
+    };
+    const send = deliver(core, session, attachment);
     try {
       const { detach } = await attach(
         session.log,
         after,
-        deliver(core, session, attachment),
+        async (record) => {
+          ensureCurrent();
+          return send(record);
+        },
         async (replayedTo) => {
           // ACP v2: the replay is ended by one replay_complete, then the current state.
           if (replaying) {
+            ensureCurrent();
             await conn.notify(SESSION_UPDATE, {
               sessionId: session.id,
               update: { sessionUpdate: "replay_complete" },
               _meta: { [META.seq]: replayedTo },
             });
           }
+          ensureCurrent();
           await conn.notify(SESSION_UPDATE, { sessionId: session.id, update: session.snapshot() });
         },
       );
-      if (session.attachments.has(attachment)) attachment.detach = detach;
-      else detach();
+      attachment.detach = detach;
+      if (!session.attachments.has(attachment)) detach();
+      ensureCurrent();
     } catch (error) {
       session.detach(attachment);
       throw error;

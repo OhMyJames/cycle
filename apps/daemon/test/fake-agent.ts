@@ -11,6 +11,7 @@ import type { AgentDefinition } from "../src/index.ts";
 type Script = {
   /** Called on `session/new` before creating the session (e.g. to reject with `-32000`). */
   onNew?: () => Promise<void>;
+  onSetConfig?: () => Promise<void>;
   /** Called when a prompt arrives: what the agent does with it. */
   onPrompt?: (ctx: Turn) => Promise<unknown>;
   /** How every turn ends. Default `end_turn`. */
@@ -144,6 +145,7 @@ export const fakeAgent = (
           : {};
       })
       .onRequest(methods.agent.session.setConfigOption, async ({ params, client }) => {
+        await script.onSetConfig?.();
         log.configs.push(params as unknown as Record<string, unknown>);
         if (control.rejectConfig.has(params.configId))
           throw new RequestError(-32602, "No such setting");

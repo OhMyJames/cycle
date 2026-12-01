@@ -87,7 +87,8 @@ export type Core = {
   startAgent(
     session: Session,
     create: NewSessionRequest,
-  ): Promise<{ link: AgentLink; created: NewSessionResponse | undefined }>;
+  ): Promise<{ link: AgentLink; created: NewSessionResponse | undefined; generation: number }>;
+  publishSession(session: Session, generation: number): void;
   /** The session's agent, started if it is not running. */
   ensureAgent(session: Session): Promise<AgentLink>;
   /** Lets go of the oldest agents started ahead of a prompt, past their agent's `maxAhead`. */

@@ -377,6 +377,8 @@ Loop 的角色要用的 skill(工单怎么整理、调研报告怎么写)只加�
 4. 之后进入实时推送。
 5. 响应是 ACP 的 `ResumeSessionResponse`。
 
+同一连接再次附着到同一会话时，前一次附着立即失效。若前一次还在补发，daemon 取消该请求，后续记录、快照和待答请求只发给当前附着。
+
 **重连的标准做法**:客户端记住每个 session 收到的最大 `cycle/seq`,断线重连后用 `{"type": "_cycle.seq", "after": 该值}` 附着。daemon 不保存客户端的位置,位置完全由客户端持有。
 
 如果 `after` 大于 session 当前的最新序号,daemon 以 `-32602`(Invalid params)拒绝。
@@ -1218,6 +1220,7 @@ plugin 是某个 agent 自己的扩展包(skill、命令、子 agent、hook、MC
 - **TTL 与断线/退出清理**:每个登录流固定 10 分钟 TTL(`expiresAt` 为毫秒时间戳)。发起连接断开、TTL 到期或 daemon 关闭时,daemon 立即终止对应登录子进程,不留孤儿进程。
 - **完成通知范围**:`_cycle/agent_auth_completed` **仅推送给发起该流程的连接**,用于更新该客户端的登录弹窗态;全局状态刷新统一通过 `_cycle/agent_setup_changed` 广播给所有客户端。
 - **提前起进程**(`agentPrewarm: true`):空白页选中某个 agent 时,客户端发 `_cycle/agent_setup/prewarm`。agent 的定义声明了 `standby`(进程的启动与 `initialize` 和 session 的 cwd、MCP、环境无关,目前是 agy)时,daemon 先起好并初始化一个,每个 agent 最多一个;下一个要起这个 agent 的 session 直接接手它(日志 `agent_standby_taken`),不再起新的。没人接手时 5 分钟后释放(`agent_standby_expired`);该 agent 的账号或运行时设置变了、daemon 停止时同样释放。不能提前起、起失败都回 `{}`,由 session 自己起并报原因。
+- 账号或设置变更会同时作废正在启动的预热请求，等待接手的 session 可以立即自行启动。新的预热请求可以使用当前配置启动，旧请求迟到的结果由 daemon 回收。
 - **登出、登录与会话生命周期**:`_cycle/agent_auth/logout` 成功,或登录流以 `ok: true` 完成时,账号可能已经换了,两者走同一套处理:不中断运行中 turn 或后台任务;立即终止该 agent 未发过 prompt 的预热进程,将其余运行中或启动中的 session 标为 `stale` 并复用空闲重启路径(`#restartIfStale`;正在 `session/new` 里、还没登记的 session 在登记后立即回收);清空 daemon 内存中该 agent 的 `planUsage`、观测档位时间与只读探测缓存,向所有连接发 `_cycle/plan_usage_changed`(`windows: []`),并广播 `_cycle/agent_setup_changed`。标为 `stale`(账号原因)的旧进程在回收前报的套餐用量不再记下。
 - **断线与关闭**:发起连接在 `start` 尚未返回时断开,该 agent 的互斥锁保持到驱动的启动结束、子进程被取消之后才释放;daemon 关闭时等待进行中的启动与登出结束(有上限)。连接已断,daemon 不再发 `_cycle/agent_auth_completed`;`disconnected` 只是客户端(主进程埋点)的说法,不是协议里的 `reason`。
 
