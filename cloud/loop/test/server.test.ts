@@ -1723,3 +1723,138 @@ describe("loop/run/cancel and loop/run/dismiss (CYC-484, CYC-590)", () => {
     }
   });
 });
+
+describe("team-prefixed projectKey (infra.CYC) ticket key normalization (CYC-622)", () => {
+  const teamTracker = new FakeTracker();
+  teamTracker.columns = [
+    { id: 1, name: "Backlog", stateType: "backlog", position: 0 },
+    { id: 2, name: "Todo", stateType: "unstarted", position: 1 },
+    { id: 3, name: "In Progress", stateType: "started", position: 2 },
+    { id: 4, name: "In Review", stateType: "started", position: 3 },
+    { id: 5, name: "Blocked", stateType: "started", position: 4 },
+    { id: 6, name: "Done", stateType: "completed", position: 5 },
+  ];
+  let teamStore: SqliteStore;
+  let teamServer: InProcess;
+
+  beforeAll(async () => {
+    const teamDir = join(dir, "team-prefixed");
+    mkdirSync(teamDir, { recursive: true });
+    teamStore = SqliteStore.open(teamDir, now);
+    teamServer = await serve(
+      ConfigSchema.parse({
+        projects: [
+          {
+            name: "Cycle",
+            projectKey: "infra.CYC",
+            repo: { url: "https://github.com/clawdot/cycle.git", forge: "github" },
+            token: "ghp_SECRET_TEAM",
+          },
+        ],
+      }),
+      () => undefined,
+      {
+        version: "9.9.9",
+        startedAt: new Date("2026-11-26T07:00:00.000Z"),
+        now,
+        log: () => {},
+        projects: [
+          {
+            projectKey: "infra.CYC",
+            tracker: teamTracker,
+            store: teamStore,
+            labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+            workers: 1,
+          },
+        ],
+      },
+    );
+  });
+
+  const actTeam = (verb: string, keys: string[], confirmed = false) =>
+    teamServer.ask("loop/tickets/act", {
+      project: "infra.CYC",
+      verb,
+      keys,
+      confirmed,
+      actor: "james",
+      actorKind: "desktop",
+    });
+
+  test("loop/tickets/act accepts team-prefixed (case-insensitive) and short keys, rejects other teams/projects", async () => {
+    teamTracker.seed(608, 5, [11], "blocked with auto");
+    const res = LoopTicketsActResultSchema.parse(
+      (await actTeam("to_todo", ["infra.CYC-608"])).result,
+    );
+    expect(res.results).toEqual([{ key: "infra.CYC-608", status: "ok" }]);
+    expect(teamTracker.issues.get(608)?.columnId).toBe(2);
+
+    teamTracker.seed(609, 2, [11], "in todo");
+    const back = LoopTicketsActResultSchema.parse(
+      (await actTeam("to_backlog", ["INFRA.CYC-609"])).result,
+    );
+    expect(back.results).toEqual([{ key: "INFRA.CYC-609", status: "ok" }]);
+    expect(teamTracker.issues.get(609)?.columnId).toBe(1);
+
+    teamTracker.seed(610, 1, [12], "backlog pending");
+    const approved = LoopTicketsActResultSchema.parse(
+      (await actTeam("approve", ["infra.CYC-610"], true)).result,
+    );
+    expect(approved.results).toEqual([{ key: "infra.CYC-610", status: "ok" }]);
+    expect(teamTracker.issues.get(610)?.columnId).toBe(2);
+
+    teamTracker.seed(611, 1, [12], "backlog return");
+    const returned = LoopTicketsActResultSchema.parse(
+      (await actTeam("return", ["infra.CYC-611"])).result,
+    );
+    expect(returned.results).toEqual([{ key: "infra.CYC-611", status: "ok" }]);
+
+    teamTracker.seed(612, 5, [11], "short key blocked");
+    const mixed = LoopTicketsActResultSchema.parse(
+      (await actTeam("to_todo", ["CYC-612", "other.CYC-612", "ABC-612"])).result,
+    );
+    expect(mixed.results).toEqual([
+      { key: "CYC-612", status: "ok" },
+      { key: "other.CYC-612", status: "skipped", reason: "not_found" },
+      { key: "ABC-612", status: "skipped", reason: "not_found" },
+    ]);
+    expect(teamTracker.issues.get(612)?.columnId).toBe(2);
+  });
+
+  test("loop/intents/retry matches stuck intents by team-prefixed and short key, ignores other teams", async () => {
+    teamStore.intent("CYC-620", "comment", { issueId: 1, issueNumber: 620 }, "team-r-1");
+    const id1 = teamStore.pendingIntents().find((i) => i.dedupe === "team-r-1")?.id ?? 0;
+    teamStore.markIntent(id1, "stuck", "error");
+
+    expect(
+      (
+        await teamServer.ask("loop/intents/retry", {
+          project: "infra.CYC",
+          key: "other.CYC-620",
+          actor: "james",
+          actorKind: "desktop",
+        })
+      ).result,
+    ).toEqual({ retried: 0 });
+    expect(
+      (
+        await teamServer.ask("loop/intents/retry", {
+          project: "infra.CYC",
+          key: "ABC-620",
+          actor: "james",
+          actorKind: "desktop",
+        })
+      ).result,
+    ).toEqual({ retried: 0 });
+    expect(
+      (
+        await teamServer.ask("loop/intents/retry", {
+          project: "infra.CYC",
+          key: "infra.CYC-620",
+          actor: "james",
+          actorKind: "desktop",
+        })
+      ).result,
+    ).toEqual({ retried: 1 });
+  });
+});
