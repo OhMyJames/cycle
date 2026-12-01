@@ -106,7 +106,7 @@ test("a daemon this app cannot use: the card says what to run, the open session 
   expect(card?.textContent).toMatch(/older than the 1\.0 this app needs/);
   expect(within(card as HTMLElement).getByText("sh install.sh")).toBeTruthy();
   const line = document.querySelector('[data-slot="notice-line"]') as HTMLElement;
-  expect(line.textContent).toMatch(/speak different protocols/);
+  expect(line.textContent).toMatch(/speaks a different protocol/);
   expect(within(line).queryByRole("button")).toBeNull();
 });
 

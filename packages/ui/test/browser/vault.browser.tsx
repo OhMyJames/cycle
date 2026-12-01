@@ -26,7 +26,7 @@ const mount = async (keys: string[] = []) => {
   });
   await openSettings(app.user);
   await app.user.click(await screen.findByRole("tab", { name: "Vault" }));
-  const group = (await screen.findByText(/Secrets kept on/)).closest(
+  const group = (await screen.findByText(/Secrets in secrets.env on/)).closest(
     '[data-slot="page-group"]',
   ) as HTMLElement;
   return { ...app, group: within(group) };

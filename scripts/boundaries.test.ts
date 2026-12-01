@@ -92,6 +92,8 @@ describe("zones", () => {
     ["packages/ui/src/model/blocks.ts", ["model", "renderer", "app"]],
     ["packages/ui/src/api.ts", ["model", "renderer", "app"]],
     ["packages/ui/src/react/app.tsx", ["renderer", "app"]],
+    ["packages/ui/src/store/store.ts", ["ui-core", "renderer", "app"]],
+    ["packages/ui/src/draft.ts", ["ui-core", "renderer", "app"]],
     ["apps/desktop/src/renderer/main.tsx", ["renderer", "app"]],
     ["apps/desktop/src/preload/preload.ts", ["preload", "app"]],
     ["apps/desktop/src/main/app.ts", ["app"]],
@@ -127,6 +129,12 @@ const cases: [string, string, boolean][] = [
   ["packages/ui/src/api.ts", 'import { a } from "./react/index.ts";', true],
   ["packages/ui/src/model/x.ts", 'import a from "a"; import r from "react";', true],
   ["packages/ui/src/model/x.ts", 'import {\n a, // it\'s\n} from "node:fs";', true],
+  // The store and the helpers, below the components
+  ["packages/ui/src/store/x.ts", 'import { a } from "../react/app.tsx";', true],
+  ["packages/ui/src/store/x.ts", 'import { a } from "../draft.ts";', false],
+  ["packages/ui/src/x.ts", 'import { a } from "./react/mention-node.tsx";', true],
+  ["packages/ui/src/x.ts", 'import { a } from "./store/store.ts";', true],
+  ["packages/ui/src/x.ts", 'import { a } from "./store/state.ts";', false],
   // The page
   ["apps/desktop/src/renderer/main.tsx", 'import { readFile } from "node:fs";', true],
   ["apps/desktop/src/renderer/main.tsx", 'import { join } from "path";', true],

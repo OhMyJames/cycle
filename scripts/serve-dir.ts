@@ -1,5 +1,5 @@
 // A directory over http on this machine's loopback only, for a built page whose module scripts do not load from a file:
-// the web tests, the gallery's screenshots, and a person who wants to look (`bun scripts/serve-dir.ts <dir>`).
+// the web tests, and a person who wants to look (`bun scripts/serve-dir.ts <dir>`).
 import { existsSync, statSync } from "node:fs";
 import { join, normalize, resolve, sep } from "node:path";
 

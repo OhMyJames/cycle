@@ -3,6 +3,7 @@
 // conversation is shown by asking here, then showing the tab. Plain TypeScript, no React and no DOM.
 
 import type { FileReadScope } from "./api.ts";
+import { listenerSet } from "./listeners.ts";
 
 export type FilesState = {
   /** Folders open in the tree, relative to the session's folder. */
@@ -74,19 +75,16 @@ export const shownPath = (path: string, cwd: string | undefined): string =>
 export class FilesViews {
   readonly #states = new Map<string, FilesState>();
   #serial = 0;
-  readonly #listeners = new Set<() => void>();
+  readonly #listeners = listenerSet();
 
-  subscribe = (listener: () => void): (() => void) => {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
-  };
+  subscribe = this.#listeners.subscribe;
 
   /** A session's tab (`locationId:sessionId`). The same object until it changes, so that it can be watched. */
   get = (key: string): FilesState => this.#states.get(key) ?? START;
 
   #put(key: string, state: FilesState): void {
     this.#states.set(key, state);
-    for (const listener of [...this.#listeners]) listener();
+    this.#listeners.emit();
   }
 
   /** Opens a folder of the tree, or closes it. */
@@ -159,6 +157,6 @@ export class FilesViews {
   }
 
   forget(key: string): void {
-    if (this.#states.delete(key)) for (const listener of [...this.#listeners]) listener();
+    if (this.#states.delete(key)) this.#listeners.emit();
   }
 }

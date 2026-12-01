@@ -10,6 +10,7 @@ import {
   isImageType,
   resourceName,
 } from "./attachments.ts";
+import { listenerSet } from "./listeners.ts";
 import { SESSION_URI_PREFIX } from "./mention.ts";
 import type { Block, QueuedPrompt } from "./model/index.ts";
 import { textOf } from "./model/index.ts";
@@ -252,16 +253,13 @@ export class DraftStore {
   readonly #generations = new Map<string, number>();
   // Per location: a removed location tells every read in flight for any of its sessions, also those with no count of their own yet.
   readonly #epochs = new Map<string, number>();
-  readonly #listeners = new Set<() => void>();
+  readonly #listeners = listenerSet();
 
   constructor(storage: DraftStorage | undefined = browserStorage()) {
     this.#storage = storage;
   }
 
-  subscribe = (listener: () => void): (() => void) => {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
-  };
+  subscribe = this.#listeners.subscribe;
 
   #load(key: string): void {
     if (this.#loaded.has(key)) return;
@@ -291,7 +289,7 @@ export class DraftStore {
   }
 
   #changed(): void {
-    for (const listener of [...this.#listeners]) listener();
+    this.#listeners.emit();
   }
 
   /** The draft of a session. The same object until it changes, so that it can be watched. */

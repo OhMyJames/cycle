@@ -56,7 +56,7 @@ test("a long conversation is offered a new session, which opens with the old one
 test("a window three quarters full is offered a new session even when it is far below 200K", async () => {
   const { user, tracked, calls } = await open(96_000, CAPS, 128_000);
   await waitFor(() => expect(hint()).not.toBeNull());
-  expect(hint()?.textContent).toContain("filled most of the model");
+  expect(hint()?.textContent).toContain("fills most of the model");
   await user.click(screen.getByRole("button", { name: "Continue in new session" }));
   const box = await screen.findByRole("textbox", { name: "Message" });
   await waitFor(() => expect(boxText(box)).toMatch(/^@\S.* $/));

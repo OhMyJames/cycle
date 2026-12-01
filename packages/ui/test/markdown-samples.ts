@@ -1,5 +1,5 @@
-// Fixed samples of agent Markdown (CYCL-53): what an answer of Claude's holds in practice, for the gallery to draw and the
-// DOM tests to check, so that how a reply reads is compared on the same text each time.
+// Fixed samples of agent Markdown (CYCL-53): what an answer of Claude's holds in practice, for the DOM tests to
+// check, so that how a reply reads is compared on the same text each time.
 
 /** Sixty lines: longer than a block is shown whole. */
 export const LONG_CODE_LINES = 60;

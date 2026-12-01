@@ -303,13 +303,7 @@ function HarnessLocationBody({
       ) : null}
 
       {agentInfo !== undefined ? (
-        <PageGroup
-          title={t("settings.harness.defaults.title")}
-          lead={t("settings.harness.defaults.lead", {
-            agent: agentName,
-            location: location.name,
-          })}
-        >
+        <PageGroup title={t("settings.harness.defaults.title")}>
           <HarnessDefaultsFields
             key={`${location.id}:${agentInfo.id}:${defaultsAttempt}`}
             agent={agentInfo}
@@ -325,10 +319,7 @@ function HarnessLocationBody({
       snapshot !== undefined &&
       (Object.keys(snapshot.runtime.schema.properties).length > 0 ||
         snapshot.runtime.fileError !== undefined) ? (
-        <PageGroup
-          title={t("settings.harness.runtime.title")}
-          lead={t("settings.harness.runtime.lead", { location: location.name })}
-        >
+        <PageGroup title={t("settings.harness.runtime.title")}>
           {snapshot.runtime.fileError !== undefined ? (
             <StateBlock
               size="inline"

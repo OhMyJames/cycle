@@ -2,7 +2,7 @@ import { waitFor } from "@testing-library/react";
 import type { LexicalEditor } from "lexical";
 import { expect } from "vitest";
 import { userEvent } from "vitest/browser";
-import { markdownOf } from "../../src/composer-markdown.ts";
+import { markdownOf } from "../../src/react/composer-markdown.ts";
 
 // The message box is a Lexical editor, and the browser is a real one: the tests type into it and press its keys as a
 // person does (the caret is put at the end first), through the browser's own input, not the editor's commands.

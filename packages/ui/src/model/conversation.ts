@@ -377,16 +377,26 @@ const contextOfMeta = (
   };
 };
 
+/** The compactions of a list of items, counted once: the window asks on every change of its state. */
+const compactionsSeen = new WeakMap<Item[], { done: number; going: boolean }>();
+
 export const contextOf = (c: Conversation): ContextState => {
-  let compactions = 0;
-  let compacting = false;
-  for (const item of c.items) {
-    if (item.kind !== "compaction") continue;
-    if (item.status === "completed") compactions += 1;
-    // Only while something is running: one never told as over (its process went with the daemon) is not "now".
-    else if (item.status === "in_progress" && c.status !== "idle") compacting = true;
+  let counted = compactionsSeen.get(c.items);
+  if (counted === undefined) {
+    counted = { done: 0, going: false };
+    for (const item of c.items) {
+      if (item.kind !== "compaction") continue;
+      if (item.status === "completed") counted.done += 1;
+      else if (item.status === "in_progress") counted.going = true;
+    }
+    compactionsSeen.set(c.items, counted);
   }
-  return { usage: c.usage, compactions, compacting };
+  // Only while something is running: one never told as over (its process went with the daemon) is not "now".
+  return {
+    usage: c.usage,
+    compactions: counted.done,
+    compacting: counted.going && c.status !== "idle",
+  };
 };
 
 const queuedPrompts = (value: unknown): QueuedPrompt[] =>
@@ -507,11 +517,20 @@ const patch = <T>(old: T | undefined, next: unknown): T | undefined => {
   return next as T;
 };
 
-const keyOf = (item: Item): string => `${item.kind}:${item.id}`;
+/**
+ * Where an item is, by its kind and id (unique: `upsert` keeps them so). Looked for from the end: what is being told
+ * is almost always the newest item, so a streamed chunk finds it at once however long the conversation is.
+ */
+const indexOf = (items: readonly Item[], kind: Item["kind"], id: string): number => {
+  for (let at = items.length - 1; at >= 0; at--) {
+    const item = items[at] as Item;
+    if (item.id === id && item.kind === kind) return at;
+  }
+  return -1;
+};
 
 const upsert = (items: Item[], next: Item): Item[] => {
-  const key = keyOf(next);
-  const at = items.findIndex((item) => keyOf(item) === key);
+  const at = indexOf(items, next.kind, next.id);
   if (at === -1) return [...items, next];
   const copy = items.slice();
   copy[at] = next;
@@ -523,9 +542,7 @@ export const latestPlan = (c: Conversation): PlanItem | undefined =>
   c.planId === undefined ? undefined : find(c.items, "plan", c.planId);
 
 const find = <K extends Item["kind"]>(items: Item[], kind: K, id: string) =>
-  items.find((item) => item.kind === kind && item.id === id) as
-    | Extract<Item, { kind: K }>
-    | undefined;
+  items[indexOf(items, kind, id)] as Extract<Item, { kind: K }> | undefined;
 
 const asBlocks = (content: unknown): Block[] =>
   Array.isArray(content) ? (content as Block[]) : [];
@@ -583,7 +600,12 @@ const messageUpdate = (
   };
 };
 
-const toolUpdate = (c: Conversation, update: Fields, at: number | undefined): Conversation => {
+const toolUpdate = (
+  c: Conversation,
+  update: Fields,
+  at: number | undefined,
+  streamed = false,
+): Conversation => {
   const id = String(update.toolCallId);
   const old = find(c.items, "tool", id);
   const next: ToolItem = {
@@ -610,7 +632,12 @@ const toolUpdate = (c: Conversation, update: Fields, at: number | undefined): Co
   if (toolKind !== undefined) next.toolKind = toolKind;
   if (status !== undefined) next.status = status;
   // Once it has been anything but pending, it ran (or began to): kept when the end of the turn marks it cancelled.
-  if (old?.started === true || (typeof update.status === "string" && update.status !== "pending"))
+  // Output streaming in says the same, whatever status was (or was not) told.
+  if (
+    old?.started === true ||
+    streamed ||
+    (typeof update.status === "string" && update.status !== "pending")
+  )
     next.started = true;
   next.content = asBlocks(content);
   if (rawInput !== undefined) next.rawInput = rawInput;
@@ -749,7 +776,7 @@ const ended = (conversation: Conversation | undefined, depth = 0): Conversation 
     ...conversation,
     items: conversation.items.map((item) => {
       if (item.kind !== "tool") return item;
-      const open = item.status !== undefined && !FINAL.has(item.status);
+      const open = !FINAL.has(item.status ?? "pending");
       const sub = item.subagent;
       const running = sub !== undefined && sub.state === "running";
       if (!open && !running) return item;
@@ -839,9 +866,10 @@ const stateUpdate = (c: Conversation, update: Fields): Conversation => {
   // An idle with no stopReason is a snapshot of the state, not the end of a turn: apply it, count nothing.
   if (typeof reason !== "string") return { ...c, status: "idle" };
   // Work that was still going when the turn ended will not finish, however the turn ended: the agent
-  // says so for a call it left (it ends it as cancelled), and a record made before it did is read the same.
+  // says so for a call it left (it ends it as cancelled), and a record made before it did is read the same. A call
+  // that never got a status is pending (`isLive`), so it ends too: adapters send partial updates (4f5eee69).
   const items = c.items.map((item) =>
-    item.kind === "tool" && item.status !== undefined && !FINAL.has(item.status)
+    item.kind === "tool" && !FINAL.has(item.status ?? "pending")
       ? { ...item, status: "cancelled" }
       : item,
   );
@@ -898,7 +926,7 @@ const applyOne = (
     case "tool_call_content_chunk": {
       const old = find(c.items, "tool", String(u.toolCallId));
       const content = appendBlock(old?.content ?? [], (u.content ?? {}) as Block);
-      return toolUpdate(c, { toolCallId: u.toolCallId, content }, when);
+      return toolUpdate(c, { toolCallId: u.toolCallId, content }, when, true);
     }
     case "state_update":
       return stateUpdate(c, u);

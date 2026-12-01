@@ -104,7 +104,7 @@ describe("SplitLayout", () => {
     const panel = screen.getByRole("complementary", { name: "Panel" });
     expect(within(panel).getByText("Overview here")).toBeTruthy();
   });
-  // The handles' keys and drags are the SDK's and tested there. The gallery's `panel-*` scenarios show the columns.
+  // The handles' keys and drags are the SDK's and tested there.
 });
 
 describe("PanelTabs", () => {

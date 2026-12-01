@@ -7,6 +7,7 @@
 // and only opened or closed rows that were always there. No React and no DOM here, so it can be tested with a fake
 // storage.
 import type { Storage } from "./code-theme.ts";
+import { listenerSet } from "./listeners.ts";
 
 export type DisplayMode = "normal" | "detailed";
 
@@ -19,7 +20,7 @@ export const isDisplayMode = (value: unknown): value is DisplayMode =>
 
 /** The choice of each session, and a way to hear of a change. Only sessions not in normal mode are stored. */
 export const createDisplayModeStore = (storage: Storage | undefined) => {
-  const listeners = new Set<() => void>();
+  const listeners = listenerSet();
   let chosen: Record<string, DisplayMode> = {};
   try {
     const saved: unknown = JSON.parse(storage?.getItem(DISPLAY_MODE_KEY) ?? "{}");
@@ -39,12 +40,9 @@ export const createDisplayModeStore = (storage: Storage | undefined) => {
       } catch {
         // Not saved, but the choice holds for this run.
       }
-      for (const listener of [...listeners]) listener();
+      listeners.emit();
     },
-    subscribe: (listener: () => void): (() => void) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    subscribe: listeners.subscribe,
   };
 };
 

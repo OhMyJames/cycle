@@ -79,7 +79,7 @@ test("this session's edits, by turn, the latest first: each file opens to its ch
   expect(tab.getByRole("tab", { name: "Diff", selected: true })).toBeDefined();
   // Without a daemon that compares, there is one view, and no choice of it.
   expect(tab.queryByRole("radio", { name: "Workspace" })).toBeNull();
-  expect(tab.getByText(/Changes made by commands are not included/)).toBeDefined();
+  expect(tab.getByText(/Changes made by commands are not here/)).toBeDefined();
   expect(tab.getAllByRole("heading").map((h) => h.textContent)).toEqual([
     "Update the docs",
     "Fix the login bug",

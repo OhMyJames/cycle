@@ -90,7 +90,6 @@ function VaultGroup({ location }: { location: LocationConfig }) {
           unreadable: t("vault.unreadable"),
           retry: t("vault.retry"),
           empty: t("vault.empty"),
-          emptyBody: t("vault.emptyBody"),
         }}
         add={{ label: t("vault.add"), onAdd: () => setEditing("new") }}
       >
