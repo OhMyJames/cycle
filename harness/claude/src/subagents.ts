@@ -24,8 +24,16 @@ type Task = {
 
 /** Tools the SDK uses inside a sub-agent that are not the agent's own work. */
 const INTERNAL_TOOLS: ReadonlySet<string> = new Set(["SubagentHandback"]);
+/** Minimum gap between pure `task_progress` ticks for the same sub-agent: Code Mode loops can fire hundreds per second. */
+export const SUBAGENT_PROGRESS_INTERVAL_MS = 1_000;
 
-type Known = LedgerEntry & { toolCallId: string | undefined; background: boolean };
+type Known = LedgerEntry & {
+  toolCallId: string | undefined;
+  background: boolean;
+  description?: string | undefined;
+  lastTool?: string | undefined;
+  lastProgressAt?: number | undefined;
+};
 
 type Ended = { stopReason: "end_turn" | "cancelled" } | { stopReason: "error"; error: unknown };
 
@@ -58,6 +66,13 @@ export class Subagents {
   readonly #byCall = new Map<string, string>();
   /** Every task announced to the client. Only those may have a conversation: ACP announces a child before its updates. */
   readonly #announced = new Set<string>();
+  readonly #now: () => number;
+  readonly #progressIntervalMs: number;
+
+  constructor(options: { now?: () => number; progressIntervalMs?: number } = {}) {
+    this.#now = options.now ?? Date.now;
+    this.#progressIntervalMs = options.progressIntervalMs ?? SUBAGENT_PROGRESS_INTERVAL_MS;
+  }
 
   /** The announced sub-agent that the Agent call `toolCallId` started. */
   childOf(toolCallId: string): string | undefined {
@@ -104,6 +119,7 @@ export class Subagents {
         toolCallId: task.tool_use_id ?? previous?.toolCallId,
         run: task.run_id ?? previous?.run,
         background: task.is_backgrounded ?? previous?.background ?? false,
+        description: task.description ?? previous?.description,
         unknown: false,
       });
       this.#announced.add(task.task_id);
@@ -119,8 +135,34 @@ export class Subagents {
     if (known === undefined) return undefined;
     if (message.subtype === "task_progress") {
       const wasUnknown = known.unknown;
+      const backgroundChanged =
+        task.is_backgrounded !== undefined && task.is_backgrounded !== known.background;
+      const descriptionChanged =
+        task.description !== undefined && task.description !== known.description;
+      const nextTool =
+        task.last_tool_name === undefined
+          ? known.lastTool
+          : INTERNAL_TOOLS.has(task.last_tool_name)
+            ? undefined
+            : task.last_tool_name;
+      const toolChanged = nextTool !== known.lastTool;
+      const now = this.#now();
       known.unknown = false;
       known.background = task.is_backgrounded ?? known.background;
+      if (task.description !== undefined) known.description = task.description;
+      known.lastTool = nextTool;
+      if (
+        !wasUnknown &&
+        !backgroundChanged &&
+        !descriptionChanged &&
+        !toolChanged &&
+        task.summary === undefined &&
+        known.lastProgressAt !== undefined &&
+        now - known.lastProgressAt < this.#progressIntervalMs
+      ) {
+        return undefined;
+      }
+      known.lastProgressAt = now;
       return this.#make(
         wasUnknown ? { ...task, is_backgrounded: known.background } : task,
         { state: "running" },
@@ -142,6 +184,7 @@ export class Subagents {
         known.background = patch.is_backgrounded;
         known.unknown = false;
       }
+      if (patch.description !== undefined) known.description = patch.description;
       // A task that moves to the background later says so here, and nowhere else (SDK: `task_updated`).
       if (
         end === undefined &&

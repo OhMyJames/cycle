@@ -33,12 +33,19 @@ export type Change<T, R> = { value?: T; answer: R };
  * `ownFolder`: the folder is this file's alone (the connectors'), and is made 0700 though it was there. One JsonFile
  * for a path in a process: its temporary file is named by the process.
  */
+type PendingChange<T> = {
+  apply: (value: T) => Change<T, unknown>;
+  resolve: (answer: unknown) => void;
+  reject: (error: unknown) => void;
+};
+
 export class JsonFile<T> {
   readonly #path: string;
   readonly #body: (value: T) => unknown;
   readonly #ownFolder: boolean;
   #value: T;
-  #queue: Promise<unknown> = Promise.resolve();
+  #pending: PendingChange<T>[] = [];
+  #draining: Promise<void> | undefined;
 
   /** `body`: what is written for a value (its version and shape on disk). */
   constructor(
@@ -60,30 +67,63 @@ export class JsonFile<T> {
 
   /**
    * Changes the value when the changes before it are done. `apply` is given the value then, and returns the next one
-   * (a new object: the old is what an undo goes back to) and what the caller is answered. Seen at once in `value`;
-   * undone if it cannot be written, and the error thrown. A change that leaves the value writes nothing.
+   * (a new object: the old is what an undo goes back to) and what the caller is answered. Changes queued while a write
+   * is in flight are applied in order and written together; undone if the write fails.
    */
   change<R = undefined>(apply: (value: T) => Change<T, R>): Promise<R> {
-    const run = this.#queue.then(async () => {
-      const before = this.#value;
-      const next = apply(before);
-      if (!("value" in next) || next.value === undefined) return next.answer;
-      this.#value = next.value;
-      try {
-        await this.#write();
-      } catch (error) {
-        this.#value = before;
-        throw error;
-      }
-      return next.answer;
+    return new Promise<R>((resolve, reject) => {
+      this.#pending.push({
+        apply: apply as (value: T) => Change<T, unknown>,
+        resolve: resolve as (answer: unknown) => void,
+        reject,
+      });
+      this.#draining ??= Promise.resolve().then(() => this.#drain());
     });
-    this.#queue = run.catch(() => undefined);
-    return run;
+  }
+
+  async #drain(): Promise<void> {
+    try {
+      while (this.#pending.length > 0) {
+        const batch = this.#pending.splice(0);
+        const before = this.#value;
+        let current = before;
+        let dirty = false;
+        const waitingWrite: { item: PendingChange<T>; answer: unknown }[] = [];
+        for (const item of batch) {
+          let next: Change<T, unknown>;
+          try {
+            next = item.apply(current);
+          } catch (error) {
+            item.reject(error);
+            continue;
+          }
+          if (!("value" in next) || next.value === undefined) {
+            if (dirty) waitingWrite.push({ item, answer: next.answer });
+            else item.resolve(next.answer);
+            continue;
+          }
+          current = next.value;
+          dirty = true;
+          waitingWrite.push({ item, answer: next.answer });
+        }
+        if (!dirty) continue;
+        this.#value = current;
+        try {
+          await this.#write();
+          for (const { item, answer } of waitingWrite) item.resolve(answer);
+        } catch (error) {
+          this.#value = before;
+          for (const { item } of waitingWrite) item.reject(error);
+        }
+      }
+    } finally {
+      this.#draining = undefined;
+    }
   }
 
   /** Resolves when every change made so far is on disk, or has failed. */
   async flush(): Promise<void> {
-    await this.#queue;
+    while (this.#draining !== undefined) await this.#draining;
   }
 
   async #write(): Promise<void> {

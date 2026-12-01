@@ -79,6 +79,8 @@ export type Core = {
   definition(id: string): AgentDefinition;
   /** A loaded session, loading it if it is not yet; `RESOURCE_NOT_FOUND` for none. */
   session(sessionId: string): Promise<Session>;
+  /** Whether a session is currently mid-load from disk. */
+  isLoading(sessionId: string): boolean;
   /** A session's folder, from the index: nothing of the session needs loading to read in it. */
   cwdOf(sessionId: string): string;
   /** Follows what is written to a session's log, for what the list shows of it. */

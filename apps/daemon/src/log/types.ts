@@ -46,6 +46,10 @@ export interface SessionLog {
   read(range?: ReadRange, options?: { stored?: boolean }): Promise<LogRecord[]>;
   /** Called, in seq order, after each record is written. Returns what stops the calls. */
   subscribe(listener: (record: LogRecord) => void): () => void;
+  /** Atomic `(lastSeq, updatedAt, logStamp)` snapshot serialized after pending appends; undefined when not file-backed. */
+  summary?(): Promise<
+    { lastSeq: number; updatedAt: string | undefined; logStamp: string } | undefined
+  >;
   close(): Promise<void>;
 }
 
@@ -59,4 +63,6 @@ export interface LogStore {
   /** Removes a session's history for good. The session must not be open. */
   remove(sessionId: string): Promise<void>;
   exists(sessionId: string): Promise<boolean>;
+  /** Cheap stat token for a stored log file; undefined when missing, unreadable or not file-backed. */
+  stamp?(sessionId: string): Promise<string | undefined>;
 }

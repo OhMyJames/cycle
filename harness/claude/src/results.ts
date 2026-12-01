@@ -84,6 +84,24 @@ const hunksOf = (value: unknown): Hunk[] | undefined => {
 
 /** A patch bigger than this is not sent: the counts and the path still are. A file written whole can be any size. */
 export const MAX_PATCH = 100_000;
+/** Any single tool output text block past this is clipped before leaving the adapter. */
+export const MAX_TOOL_TEXT = 100_000;
+/** Code Mode (`toolu_cc_*` / `isVirtual`) loops can invoke hundreds of inner calls in one turn: keep output previews compact. */
+export const CODE_MODE_MAX_TEXT = 4_096;
+
+export const clipToolText = (text: string, limit: number): string => {
+  if (text.length <= limit) return text;
+  const code = limit > 0 ? text.charCodeAt(limit - 1) : 0;
+  const end = code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
+  return `${text.slice(0, end)}\n… (${text.length - end} more characters)`;
+};
+
+export const clipContent = (items: Content[], limit: number): Content[] =>
+  items.map((item) =>
+    item.type === "content" && item.content.type === "text" && item.content.text.length > limit
+      ? { ...item, content: { type: "text", text: clipToolText(item.content.text, limit) } }
+      : item,
+  );
 
 const header = (path: string, created: boolean): string => {
   const at = path.startsWith("/") ? path : `/${path}`;
@@ -465,17 +483,36 @@ const carried = (part: Json): boolean =>
 /**
  * The result as `rawOutput`, only for what the content does not already hold: a result of text and images is all in
  * the content (a Read's file would be sent and logged twice), so it has none. Any other part keeps the whole result,
- * as it came, with only the carried images' bytes left out.
+ * as it came, with carried images' bytes cleared and oversized strings clipped to `limit`.
  */
-export const rawOutputOf = (content: unknown): unknown => {
+const clipRawValue = (value: unknown, limit: number, depth = 0): unknown => {
+  if (depth > 8) return value;
+  if (typeof value === "string") return clipToolText(value, limit);
+  if (Array.isArray(value)) return value.map((item) => clipRawValue(item, limit, depth + 1));
+  if (!isObject(value)) return value;
+  let changed = false;
+  const out: Json = {};
+  for (const [key, child] of Object.entries(value)) {
+    const next =
+      (key === "data" || key === "blob") && typeof child === "string" && child.length > limit
+        ? ""
+        : clipRawValue(child, limit, depth + 1);
+    if (next !== child) changed = true;
+    out[key] = next;
+  }
+  return changed ? out : value;
+};
+
+export const rawOutputOf = (content: unknown, limit = MAX_TOOL_TEXT): unknown => {
   if (!Array.isArray(content)) return undefined;
   const plain = content.every((part) => isObject(part) && (part.type === "text" || carried(part)));
   if (plain) return undefined;
-  return content.map((part) =>
-    isObject(part) && carried(part) && isObject(part.source)
-      ? { ...part, source: { ...part.source, data: "" } }
-      : part,
-  );
+  return content.map((part) => {
+    if (isObject(part) && carried(part) && isObject(part.source)) {
+      return { ...part, source: { ...part.source, data: "" } };
+    }
+    return clipRawValue(part, limit);
+  });
 };
 
 /**
@@ -488,7 +525,9 @@ export const resultOf = (
   structured: unknown,
   content: unknown,
   failed = false,
+  options: { virtual?: boolean } = {},
 ): Result | undefined => {
+  const virtual = options.virtual === true;
   // A command that failed has no structured result (seen with a real model): its text says the exit code, which is
   // kept as a count; the text stays as it came.
   // Whatever a command's result is read as, Claude Code's note on the folder is not shown (`withoutCwdNote`).
@@ -516,7 +555,8 @@ export const resultOf = (
     case "NotebookEdit":
       return notebook(structured);
     case "Read":
-      return read(structured, contentOf(content));
+      // Code Mode scripts often loop `await Read(...)` across hundreds of files: keep path and line counts, drop file body.
+      return read(structured, virtual ? [] : contentOf(content));
     case "Glob":
       return glob(structured, contentOf(content));
     case "Grep":

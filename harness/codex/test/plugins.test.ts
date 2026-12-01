@@ -89,6 +89,11 @@ test("what ships is added as a marketplace once and each plugin installed once",
   expect(commands.filter((c) => c.includes("marketplace add"))).toHaveLength(1);
   expect(commands.filter((c) => c.endsWith("plugin add basics@clawdot"))).toHaveLength(1);
   expect(commands.every((c) => c.startsWith("-c x=1 plugin"))).toBe(true);
+  // Builtin sync scopes `plugin list` to the bundle's marketplace so remote curated catalogs are never polled.
+  expect(commands.filter((c) => c.includes("plugin list"))).toEqual([
+    "-c x=1 plugin list -m clawdot --json",
+    "-c x=1 plugin list -m clawdot --json",
+  ]);
 });
 
 /** A `codex` whose plugins are on or off as its config.toml says, as the real one lists them. */

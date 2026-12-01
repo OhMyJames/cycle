@@ -602,3 +602,54 @@ test("a plugin of the same name from another source is not the one that ships wi
   await call(c, "_cycle/plugins/uninstall", { agentId: "fake", id: "basics@elsewhere" });
   expect(installed.size).toBe(0);
 });
+
+test("an agent with hasServers=false installs builtins and starts sessions without calling snapshot() or unscoped installed()", async () => {
+  const fake = fakeAgent({}, { mcpHttp: true });
+  let snapshots = 0;
+  let unscopedInstalled = 0;
+  let builtinsEnsured = 0;
+  const provider: PluginProvider = {
+    hasServers: false,
+    snapshot: async () => {
+      snapshots++;
+      throw new Error("remote curated catalog hang");
+    },
+    installed: async () => {
+      unscopedInstalled++;
+      throw new Error("remote curated catalog hang");
+    },
+    ensureBuiltin: async () => {
+      builtinsEnsured++;
+    },
+    install: async () => {},
+    uninstall: async () => {},
+    update: async () => ({ updated: false }),
+    setEnabled: async () => {},
+    addSource: async () => "local",
+    removeSource: async () => {},
+    refreshSource: async () => {},
+  };
+  const daemon = await Daemon.start({
+    dataDir: dir,
+    agents: [{ ...fake.definition, plugins: provider }],
+    connectors: await ConnectorService.load(dir),
+    builtinPlugins: {
+      root: "/shipped",
+      marketplace: "clawdot",
+      plugins: [{ name: "basics", version: "1.0.0", dir: "/shipped/plugins/basics" }],
+    },
+  });
+  open.push(daemon);
+  await until(() => builtinsEnsured === 1, "builtin install on start");
+  const c = await connectClient(daemon);
+  const created = await c.agent.request(methods.agent.session.new, { cwd: dir });
+  await c.agent.request(methods.agent.session.resume, { sessionId: created.sessionId, cwd: dir });
+  await c.agent.request(methods.agent.session.prompt, {
+    sessionId: created.sessionId,
+    prompt: [{ type: "text", text: "hello" }],
+  });
+  await until(() => c.ended() >= 1, "turn ended");
+  expect(fake.log.prompts).toEqual(["hello"]);
+  expect(snapshots).toBe(0);
+  expect(unscopedInstalled).toBe(0);
+});
