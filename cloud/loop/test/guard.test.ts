@@ -23,6 +23,7 @@ test("floorHits matches supervisor, guard, role profiles, their session plugins,
     "packages/clawdot-plugins/session-plugins/",
     "REVIEW.md",
     ".github/",
+    ".gitlab-ci.yml",
     "deploy/",
   ]);
   expect(

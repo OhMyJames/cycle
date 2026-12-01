@@ -10,6 +10,8 @@ export const FLOOR = [
   "packages/clawdot-plugins/session-plugins/",
   "REVIEW.md",
   ".github/",
+  // GitLab's CI configuration (D18 N3): the checks a merge request must pass.
+  ".gitlab-ci.yml",
   "deploy/",
 ] as const;
 

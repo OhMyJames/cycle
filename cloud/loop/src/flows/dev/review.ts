@@ -5,7 +5,7 @@ import { deadlineFor, recordHeartbeat } from "../../engine/heartbeat.ts";
 import { mayMerge } from "../../guard/merge-gate.ts";
 import { collectGraphHints, unexpectedChangedFiles } from "../../hygiene.ts";
 import { isCleanStatusError } from "../../ports/github.ts";
-import { renderReviewComment } from "../../pr.ts";
+import { parsePrRef, renderReviewComment } from "../../pr.ts";
 import { formatReviewFindings, type ReviewVerdict } from "../../prompts/index.ts";
 import type { Issue } from "../../types.ts";
 import { gateCommands } from "../../verify-rules.ts";
@@ -33,9 +33,10 @@ export async function review(
 
   // The review itself is the review task's: it confirms CI for this exact HEAD with GitHub, runs the read-only
   // sessions and keeps the conclusion for the commit. This flow acts on the conclusion.
-  const parsedPr = /github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/.exec(prUrl);
-  const repo = parsedPr?.[1] ?? "";
-  const pr = parsedPr ? Number(parsedPr[2]) : 0;
+  // A GitHub pull request or a GitLab merge request (D13).
+  const parsedPr = parsePrRef(prUrl);
+  const repo = parsedPr?.repo ?? "";
+  const pr = parsedPr?.pr ?? 0;
   const graph = await store.loadGraph(run.key);
   const unexpectedFiles =
     collectGraphHints(graph).length > 0

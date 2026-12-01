@@ -313,3 +313,16 @@ ${findingsSection}
 ${sessionLine}
 `;
 };
+
+/**
+ * The repository and number of a pull request or merge request URL (D13): `github.com/<owner>/<name>/pull/<n>`, or a
+ * GitLab `https://<host>/<group…>/<project>/-/merge_requests/<iid>` (groups may nest; an anchor or query is ignored).
+ * Null when it is neither.
+ */
+export const parsePrRef = (url: string): { repo: string; pr: number } | null => {
+  const github = /github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/.exec(url);
+  if (github !== null) return { repo: github[1] as string, pr: Number(github[2]) };
+  const gitlab = /^https?:\/\/[^/]+\/(.+?)\/-\/merge_requests\/(\d+)(?=[/?#]|$)/.exec(url);
+  if (gitlab !== null) return { repo: gitlab[1] as string, pr: Number(gitlab[2]) };
+  return null;
+};
