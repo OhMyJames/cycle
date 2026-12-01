@@ -1,8 +1,12 @@
 // What the operator agent may propose besides a diagnosis (CYC-487). Five verbs and no others: there is no verb for
 // push, merge, auto-merge, config, moving a column, the `auto` label or deleting a work item, so those cannot be asked
-// for. This file only reads and validates; executing a validated action is not done here.
+// for. D17 adds two conclusions, valid only when woken for an execution graph a person returned three times and only
+// for that run: `propose_graph` (a new graph, which the person still approves) and `ticket_unclear`. Apart from
+// `ticket_unclear` putting that one run in Blocked (through the run's own Blocked path), nothing moves a column.
+// This file only reads and validates; executing a validated action is not done here.
 
 import { parseCriteria } from "../criteria.ts";
+import { type TaskNodeSpec, validateGraphSpecs } from "../graph.ts";
 import { criterionSpecs, type RawOperatorAction } from "../parse/blocks.ts";
 import { allowedCommands } from "../preflight.ts";
 import type { RunRecord } from "../store.ts";
@@ -15,6 +19,12 @@ export const OPERATOR_VERBS = [
   "edit_criteria",
   "resolve_conflict",
 ] as const;
+
+/**
+ * D17.2: the two conclusions of a `graph_returned` wake, and only of it: one of them, not both, for the run it is
+ * about. Apart from the five above, which keep their own counts.
+ */
+export const GRAPH_VERBS = ["propose_graph", "ticket_unclear"] as const;
 export type OperatorVerb = (typeof OPERATOR_VERBS)[number];
 
 /** `run` is the target run key; `text` is the note, the new criteria list, or the conflict hand-over note. */
@@ -25,6 +35,11 @@ export type OperatorAction =
   | { verb: "edit_criteria"; run: string; text: string }
   | { verb: "resolve_conflict"; run: string; text: string };
 
+/** D17.2: the operator's conclusion on a graph a person returned three times. */
+export type GraphAction =
+  | { verb: "propose_graph"; run: string; specs: TaskNodeSpec[]; differences: string }
+  | { verb: "ticket_unclear"; run: string; text: string };
+
 export type RejectCode =
   | "unknown_verb"
   | "missing_run"
@@ -32,10 +47,11 @@ export type RejectCode =
   | "bad_state"
   | "no_dev_session"
   | "missing_text"
-  | "bad_criteria";
+  | "bad_criteria"
+  | "bad_graph";
 
 export type Validated =
-  | { ok: true; action: OperatorAction }
+  | { ok: true; action: OperatorAction | GraphAction }
   | { ok: false; code: RejectCode; reason: string };
 
 /** Phases in which a turn can be running or about to: the ones a cancel, a restart or a note can reach. */
@@ -53,8 +69,9 @@ const LIVE_PHASES: ReadonlySet<RunRecord["phase"]> = new Set([
   "publishing",
 ]);
 
-const isVerb = (verb: string): verb is OperatorVerb =>
-  (OPERATOR_VERBS as readonly string[]).includes(verb);
+const isVerb = (verb: string): verb is OperatorVerb | (typeof GRAPH_VERBS)[number] =>
+  (OPERATOR_VERBS as readonly string[]).includes(verb) ||
+  (GRAPH_VERBS as readonly string[]).includes(verb);
 
 const reject = (code: RejectCode, reason: string): Validated => ({ ok: false, code, reason });
 
@@ -87,7 +104,58 @@ export type ValidateDeps = {
   maxCriteria: number;
   /** The Project's verification (D5); absent: the bun rules. */
   verification?: Verification | null | undefined;
+  /** D17: the run a `graph_returned` wake is about; absent for any other wake. */
+  graphRun?: string | undefined;
 };
+
+/** The most text a `ticket_unclear` may hold. */
+const UNCLEAR_CHARS = 4000;
+
+/** D17.2: what a `graph_returned` wake may conclude for the run it is about, and nothing for any other. */
+const validateGraphVerb = (
+  verb: "propose_graph" | "ticket_unclear",
+  raw: RawOperatorAction,
+  run: RunRecord,
+  deps: ValidateDeps,
+): Validated => {
+  if (deps.graphRun === undefined)
+    return reject("bad_state", `${verb} is only for a graph returned three times.`);
+  if (run.key !== deps.graphRun)
+    return reject(
+      "unknown_run",
+      `${run.key} is not the run this wake is about (${deps.graphRun}).`,
+    );
+  const state = run.kind === "dev" ? (run.dev.graphApproval ?? null) : null;
+  if (run.phase !== "graph_approval" || state?.state !== "awaiting_operator")
+    return reject("bad_state", `${run.key} is not waiting for the operator's graph.`);
+  if (verb === "ticket_unclear") {
+    if (raw.body.trim() === "") return reject("missing_text", "ticket_unclear has no text.");
+    if (raw.body.length > UNCLEAR_CHARS)
+      return reject("missing_text", `ticket_unclear is over ${UNCLEAR_CHARS} characters.`);
+    return { ok: true, action: { verb, run: run.key, text: raw.body.trim() } };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.body);
+  } catch {
+    return reject("bad_graph", "propose_graph's body is not JSON.");
+  }
+  const { nodes, differences } = (parsed ?? {}) as { nodes?: unknown; differences?: unknown };
+  if (typeof differences !== "string" || differences.trim() === "")
+    return reject("bad_graph", "propose_graph must say how it differs (differences).");
+  const checked = validateGraphSpecs(nodes, {
+    maxNodes: MAX_OPERATOR_NODES,
+    verification: deps.verification,
+  });
+  if (!checked.ok) return reject("bad_graph", checked.reasons.join(" "));
+  return {
+    ok: true,
+    action: { verb, run: run.key, specs: checked.specs, differences: differences.trim() },
+  };
+};
+
+/** D18 N5: a graph made again has 1 to 4 nodes. */
+const MAX_OPERATOR_NODES = 4;
 
 export const validateOperatorAction = (raw: RawOperatorAction, deps: ValidateDeps): Validated => {
   const verb = raw.verb;
@@ -98,6 +166,9 @@ export const validateOperatorAction = (raw: RawOperatorAction, deps: ValidateDep
   const run = deps.run(raw.run);
   if (run === undefined) return reject("unknown_run", `There is no run ${raw.run}.`);
   switch (verb) {
+    case "propose_graph":
+    case "ticket_unclear":
+      return validateGraphVerb(verb, raw, run, deps);
     case "cancel_turn":
       if (!LIVE_PHASES.has(run.phase))
         return reject("bad_state", `${run.key} is ${run.phase}: no turn to cancel.`);

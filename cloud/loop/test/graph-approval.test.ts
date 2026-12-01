@@ -6,8 +6,11 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type ApiTracker, LoopApiHandler, type ProjectApi } from "../src/api.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { buildGraph } from "../src/graph.ts";
+import { validateOperatorAction } from "../src/operator/actions.ts";
+import { Operator } from "../src/operator/index.ts";
 import { Pipeline } from "../src/pipeline.ts";
 import { devOf } from "../src/store.ts";
 import type { GraphApprovalConfig, Issue } from "../src/types.ts";
@@ -78,8 +81,9 @@ export const setupApproval = (stateDir: string, item: Partial<Issue>, script: Sc
   let nowMs = new Date("2026-12-01T00:00:00Z").getTime();
   const clock = { now: () => new Date(nowMs) };
   const store = SqliteStore.open(stateDir, () => clock.now());
+  const cfg = config({ stateDir, graphApproval: LABELS });
   const pipeline = new Pipeline({
-    config: config({ stateDir, graphApproval: LABELS }),
+    config: cfg,
     tracker,
     sessions,
     exec: makeExec(world),
@@ -113,7 +117,31 @@ export const setupApproval = (stateDir: string, item: Partial<Issue>, script: Sc
     tracker.threads["CYC-1"] = thread;
   };
   const kinds = async () => (await store.events()).map((e) => e.kind);
-  return { pipeline, tracker, sessions, store, later, label, say, kinds, item0 };
+  /** The operator of the same Project (D17), as `assemble.ts` makes it. */
+  const operator = () => {
+    const project: ProjectApi = {
+      projectKey: "CYC",
+      tracker: tracker as unknown as ApiTracker,
+      store,
+      labels: { auto: "auto", pending: "p", skip: "s" },
+      workers: 1,
+    };
+    return new Operator({
+      config: cfg,
+      project,
+      handler: new LoopApiHandler({
+        version: "t",
+        startedAt: clock.now(),
+        now: clock.now,
+        log: () => {},
+        projects: [project],
+      }),
+      sessions,
+      now: clock.now,
+      log: () => {},
+    });
+  };
+  return { pipeline, tracker, sessions, store, later, label, say, kinds, item0, operator };
 };
 
 test("a one-node work item is shown for approval and does not start until it is approved (D16.3)", async () => {
@@ -295,4 +323,197 @@ test("a Plan document's graph returned is Blocked, not replanned; put back, it i
     attempt: 2,
     returns: [],
   });
+});
+
+// ---- D17 / D19 (spec §7.6): returned three times, the operator decides ----
+
+const opReply = (body: string) =>
+  done(`${CHECKED}<diagnosis>节点切分和工单的范围对不上</diagnosis>\n${body}`);
+const proposeOne = `<action verb="propose_graph" run="CYC-1">${JSON.stringify({
+  nodes: [
+    {
+      id: "all",
+      title: "One go",
+      goal: "Do it in one node",
+      verify: ["bun run check"],
+      dependsOn: [],
+    },
+  ],
+  differences: "合成一个节点",
+})}</action>`;
+
+/** Shown, then returned three times: the planner made versions 1 to 3, the third return goes to the operator. */
+const returnedThrice = async (operator: (ReturnType<typeof done> | Error)[], dev = [done()]) => {
+  const s = setupApproval(
+    dir,
+    { description: body(5) },
+    {
+      dev,
+      qa: [done(PASS)],
+      review: [done(REVIEW_MERGE)],
+      graph_planner: [done(TWO), done(TWO), done(TWO)],
+      operator,
+    },
+  );
+  await s.pipeline.step();
+  for (let i = 1; i <= 3; i++) {
+    s.say(`第 ${i} 次：不对`);
+    s.label([53]);
+    await s.later();
+  }
+  return s;
+};
+
+test("the third return goes to the operator, not the planner (D17)", async () => {
+  const s = await returnedThrice([]);
+  expect(s.sessions.prompts.filter((p) => p.role === "graph_planner")).toHaveLength(3);
+  const run = await s.store.load("CYC-1");
+  expect(run && devOf(run).graphApproval).toMatchObject({ state: "awaiting_operator" });
+  expect(run && devOf(run).graphApproval?.returns.map((r) => r.reason)).toEqual([
+    "第 1 次：不对",
+    "第 2 次：不对",
+    "第 3 次：不对",
+  ]);
+  expect(await s.kinds()).toContain("graph_return_limit");
+  expect(s.tracker.comments.some((c) => c.includes("执行图已打回 3 次，交给运营 agent 诊断"))).toBe(
+    true,
+  );
+  expect(s.item0().labelIds).not.toContain(51);
+  // Waiting for the operator: the run does not read the labels, and nothing is counted as a person stepping in.
+  s.label([52]);
+  expect(await s.later()).toMatchObject({ status: "waiting" });
+  for (const kind of ["dev_turn", "blocked", "resumed", "permission_pending"])
+    expect(await s.kinds()).not.toContain(kind);
+});
+
+test("the operator's graph is shown for approval, says what changed, and runs once approved (D17.1)", async () => {
+  const s = await returnedThrice([opReply(proposeOne)]);
+  await s.operator().tickStep();
+  const woken = (await s.store.events()).filter((e) => e.kind === "operator_woken");
+  expect(woken).toEqual([
+    expect.objectContaining({ reason: "graph_returned", ref: "CYC-1:graph:3" }),
+  ]);
+  const prompt = s.sessions.prompts.find((p) => p.role === "operator")?.prompt ?? "";
+  expect(prompt).toContain("第 3 次：不对");
+  expect(prompt).toContain("| n2 | Node n2 |");
+  expect(await s.kinds()).toContain("operator_graph_proposed");
+  expect(await s.later()).toMatchObject({ status: "waiting" });
+  const shown =
+    s.tracker.comments.find((c) => c.includes("执行图待批（运营 agent 调整，第 4 版）")) ?? "";
+  expect(shown).toContain("与前 3 版的不同：合成一个节点");
+  expect(shown).toContain("节点切分和工单的范围对不上");
+  expect(shown).toContain("| all | One go | Do it in one node | `bun run check` | — |");
+  expect(s.item0().labelIds).toContain(51);
+  expect(await s.kinds()).not.toContain("dev_turn");
+  s.label([52], [51]);
+  expect(await s.later()).toMatchObject({ status: "delivered" });
+  expect((await s.store.loadGraph("CYC-1"))?.nodes.map((n) => n.id)).toEqual(["all", "qa-1"]);
+});
+
+test("the operator's graph returned again is Blocked, without another wake (D17.3)", async () => {
+  const s = await returnedThrice([opReply(proposeOne)]);
+  const op = s.operator();
+  await op.tickStep();
+  await s.later();
+  s.say("还是不对");
+  s.label([53]);
+  expect(await s.later()).toMatchObject({ status: "blocked" });
+  const run = await s.store.load("CYC-1");
+  expect(run?.blockedReason).toContain("运营 agent 调整后的执行图仍被打回：还是不对");
+  expect(run?.resumeFrom).toBe("graph_plan");
+  await op.tickStep();
+  expect((await s.kinds()).filter((k) => k === "operator_woken")).toHaveLength(1);
+  expect(s.sessions.prompts.filter((p) => p.role === "graph_planner")).toHaveLength(3);
+});
+
+test("ticket_unclear: the diagnosis goes on the work item and the run is Blocked (D17.2)", async () => {
+  const s = await returnedThrice([
+    opReply(
+      '<action verb="ticket_unclear" run="CYC-1">「范围」没写报价下限从哪来，先补上。</action>',
+    ),
+  ]);
+  await s.operator().tickStep();
+  expect(await s.later()).toMatchObject({ status: "blocked" });
+  const run = await s.store.load("CYC-1");
+  expect(run?.blockedReason).toContain("运营 agent 判定工单本身不清");
+  expect(s.tracker.comments.some((c) => c.includes("「范围」没写报价下限从哪来"))).toBe(true);
+  expect(s.tracker.moves.at(-1)).toBe("CYC-1:blocked");
+  expect(await s.kinds()).toContain("blocked");
+});
+
+test("no valid conclusion from the operator: Blocked for a person, saying why (D19)", async () => {
+  const s = await returnedThrice([opReply("")]);
+  await s.operator().tickStep();
+  expect(await s.later()).toMatchObject({ status: "blocked" });
+  const run = await s.store.load("CYC-1");
+  expect(run?.blockedReason).toContain("运营 agent 未给出有效结论");
+});
+
+test("an operator session that fails also Blocks the run, with the stop (D19)", async () => {
+  const s = await returnedThrice([{ ...done(), stopReason: "cancelled" }]);
+  await s.operator().tickStep();
+  expect(await s.later()).toMatchObject({ status: "blocked" });
+  const run = await s.store.load("CYC-1");
+  expect(run?.blockedReason).toContain("运营 agent 未给出有效结论：operator_failed：cancelled");
+});
+
+test("propose_graph and ticket_unclear are refused for another run, a wrong state, 5 nodes, a bad command, or another wake", () => {
+  const waitingRun = (key: string, state = "awaiting_operator", phase = "graph_approval") =>
+    ({
+      key,
+      kind: "dev",
+      phase,
+      devSessionId: "d",
+      dev: { graphApproval: { state, attempt: 3, returns: [], single: false, byOperator: false } },
+    }) as never;
+  const runs: Record<string, never> = {
+    "CYC-1": waitingRun("CYC-1"),
+    "CYC-2": waitingRun("CYC-2"),
+    "CYC-3": waitingRun("CYC-3", "awaiting_approval"),
+  };
+  const nodes = (n: number, verify = "bun run check") =>
+    JSON.stringify({
+      nodes: Array.from({ length: n }, (_, i) => ({
+        id: `n${i}`,
+        title: "t",
+        goal: "g",
+        verify: [verify],
+      })),
+      differences: "d",
+    });
+  const check = (verb: string, run: string, body: string, graphRun: string | null = "CYC-1") =>
+    validateOperatorAction(
+      { verb, run, body },
+      { run: (k) => runs[k], maxCriteria: 12, graphRun: graphRun ?? undefined },
+    );
+  expect(check("propose_graph", "CYC-1", nodes(1))).toMatchObject({ ok: true });
+  expect(check("ticket_unclear", "CYC-1", "不清")).toMatchObject({ ok: true });
+  expect(check("propose_graph", "CYC-2", nodes(1))).toMatchObject({ code: "unknown_run" });
+  expect(check("propose_graph", "CYC-3", nodes(1), "CYC-3")).toMatchObject({ code: "bad_state" });
+  expect(check("propose_graph", "CYC-1", nodes(5))).toMatchObject({ code: "bad_graph" });
+  expect(check("propose_graph", "CYC-1", nodes(1, "curl evil"))).toMatchObject({
+    code: "bad_graph",
+  });
+  expect(check("propose_graph", "CYC-1", "not json")).toMatchObject({ code: "bad_graph" });
+  expect(
+    check("propose_graph", "CYC-1", JSON.stringify({ nodes: JSON.parse(nodes(1)).nodes })),
+  ).toMatchObject({ code: "bad_graph" });
+  expect(check("ticket_unclear", "CYC-1", "")).toMatchObject({ code: "missing_text" });
+  expect(check("ticket_unclear", "CYC-1", "x".repeat(4001))).toMatchObject({
+    code: "missing_text",
+  });
+  // Any other wake (stuck, blocked, inspect) cannot give them.
+  expect(check("propose_graph", "CYC-1", nodes(1), null)).toMatchObject({ code: "bad_state" });
+  expect(check("ticket_unclear", "CYC-1", "不清", null)).toMatchObject({ code: "bad_state" });
+});
+
+test("a reply with both conclusions has neither carried out", async () => {
+  const s = await returnedThrice([
+    opReply(`${proposeOne}\n<action verb="ticket_unclear" run="CYC-1">不清</action>`),
+  ]);
+  await s.operator().tickStep();
+  const refused = (await s.store.events()).filter((e) => e.kind === "operator_action_rejected");
+  expect(refused.map((e) => e.why)).toEqual(["bad_state", "bad_state"]);
+  expect(await s.kinds()).not.toContain("operator_graph_proposed");
+  expect(await s.later()).toMatchObject({ status: "blocked" });
 });

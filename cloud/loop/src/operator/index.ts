@@ -12,13 +12,20 @@ import {
   parseOperatorReply,
   parseOperatorUnreadable,
 } from "../parse/blocks.ts";
+import { allowedCommands } from "../preflight.ts";
 import { type OperatorWake, operatorBrief } from "../prompts/operator.ts";
 import { sessionAgent } from "../roles.ts";
 import { computeStats } from "../stats.ts";
 import type { Config, Sessions } from "../types.ts";
-import { type OperatorAction, validateOperatorAction } from "./actions.ts";
+import {
+  GRAPH_VERBS,
+  type GraphAction,
+  type OperatorAction,
+  validateOperatorAction,
+} from "./actions.ts";
 import { executeOperatorAction } from "./execute.ts";
 import { exportDirOf, writeExport } from "./export.ts";
+import { executeGraphAction, operatorGaveNoConclusion } from "./graph.ts";
 
 /** How often the wake conditions are looked at: every worker asks, the store is read at most this often. */
 const LOOK_EVERY_MS = 15_000;
@@ -159,6 +166,27 @@ export class Operator {
         runKeys: [n.runKey],
       };
     }
+    // D17: a graph a person returned three times waits for the operator, before the Blocked pile is looked at.
+    for (const run of unfinished) {
+      if (run.kind !== "dev" || run.phase !== "graph_approval") continue;
+      const state = run.dev.graphApproval;
+      if (state?.state !== "awaiting_operator") continue;
+      const ref = `${run.key}:graph:${state.attempt}`;
+      if (handled.has(`graph_returned:${ref}`)) continue;
+      const issue = await this.#d.project.tracker.get(run.issueNumber);
+      return {
+        wake: {
+          reason: "graph_returned",
+          key: run.key,
+          title: issue.title,
+          description: issue.description,
+          returns: state.returns,
+          allowed: allowedCommands(this.#d.config.verification),
+        },
+        ref,
+        runKeys: [run.key],
+      };
+    }
     const blocked = unfinished
       .filter((r) => r.phase === "blocked")
       .map((r) => r.key)
@@ -195,17 +223,37 @@ export class Operator {
   }
 
   /** The reply's actions that pass `validateOperatorAction`; each one that does not is an `operator_action_rejected` event. */
-  async #validate(store: SqliteStore, text: string, reason: string): Promise<OperatorAction[]> {
-    const accepted: OperatorAction[] = [];
+  async #validate(
+    store: SqliteStore,
+    text: string,
+    reason: string,
+    graphRun?: string,
+    refused: string[] = [],
+  ): Promise<(OperatorAction | GraphAction)[]> {
+    const accepted: (OperatorAction | GraphAction)[] = [];
     const runs = new Map((await store.all()).map((r) => [r.key, r]));
-    for (const raw of parseOperatorActions(text)) {
-      const checked = validateOperatorAction(raw, {
-        run: (key) => runs.get(key),
-        maxCriteria: this.#d.config.maxCriteria,
-        verification: this.#d.config.verification,
-      });
+    const raws = parseOperatorActions(text);
+    // D17.2: one conclusion on the graph; a reply that gives more than one gives none.
+    const isGraph = (verb: string | undefined) =>
+      verb !== undefined && (GRAPH_VERBS as readonly string[]).includes(verb);
+    const twoConclusions = raws.filter((r) => isGraph(r.verb)).length > 1;
+    for (const raw of raws) {
+      const checked =
+        twoConclusions && isGraph(raw.verb)
+          ? ({
+              ok: false,
+              code: "bad_state",
+              reason: "More than one conclusion on the graph: give one.",
+            } as const)
+          : validateOperatorAction(raw, {
+              run: (key) => runs.get(key),
+              maxCriteria: this.#d.config.maxCriteria,
+              verification: this.#d.config.verification,
+              graphRun,
+            });
       if (checked.ok) accepted.push(checked.action);
-      else
+      else {
+        refused.push(checked.code);
         await store.event("operator", "operator_action_rejected", {
           reason,
           verb: raw.verb ?? "",
@@ -213,6 +261,7 @@ export class Operator {
           why: checked.code,
           detail: checked.reason.slice(0, 500),
         });
+      }
     }
     return accepted;
   }
@@ -220,18 +269,22 @@ export class Operator {
   /** Each validated action, one after another; an action that cannot be done is an event and a Notice, never a throw. */
   async #execute(
     store: SqliteStore,
-    actions: OperatorAction[],
+    actions: (OperatorAction | GraphAction)[],
     reason: string,
     sessionId: string,
+    diagnosis = "",
   ): Promise<void> {
     for (const action of actions) {
       let done: Awaited<ReturnType<typeof executeOperatorAction>>;
       try {
-        done = await executeOperatorAction(
-          { store, project: this.#d.project, handler: this.#d.handler },
-          action,
-          reason,
-        );
+        done =
+          action.verb === "propose_graph" || action.verb === "ticket_unclear"
+            ? await executeGraphAction(this.#graphDeps(store), action, diagnosis)
+            : await executeOperatorAction(
+                { store, project: this.#d.project, handler: this.#d.handler },
+                action,
+                reason,
+              );
       } catch (error) {
         this.#d.log(
           `operator action failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -259,7 +312,27 @@ export class Operator {
     }
   }
 
+  #graphDeps(store: SqliteStore) {
+    return { store, project: this.#d.project, config: this.#d.config, now: this.#d.now };
+  }
+
+  /** D17/D19: a graph wake is not over until the run has a conclusion; without one, it is Blocked with why. */
   async #wake(store: SqliteStore, found: Wake): Promise<void> {
+    const outcome = { why: "no_diagnosis" };
+    try {
+      await this.#wakeOnce(store, found, outcome);
+    } finally {
+      if (found.wake.reason === "graph_returned")
+        await operatorGaveNoConclusion(this.#graphDeps(store), found.wake.key, outcome.why).catch(
+          (error) =>
+            this.#d.log(
+              `operator graph fallback failed: ${error instanceof Error ? error.message : String(error)}`,
+            ),
+        );
+    }
+  }
+
+  async #wakeOnce(store: SqliteStore, found: Wake, outcome: { why: string }): Promise<void> {
     const { config, project, sessions, now, log } = this.#d;
     const at = now().toISOString();
     const reason = found.wake.reason;
@@ -302,6 +375,7 @@ export class Operator {
         },
       );
       if (result.stopReason !== "end_turn") {
+        outcome.why = `operator_failed：${result.timedOut ? "timeout" : result.stopReason}`;
         await store.event("operator", "operator_failed", {
           reason,
           stop: result.stopReason,
@@ -312,6 +386,7 @@ export class Operator {
       const reply = parseOperatorReply(result.text);
       const unreadable = parseOperatorUnreadable(result.text);
       if (reply.diagnosis === null && unreadable !== null) {
+        outcome.why = "operator_failed：unreadable";
         // Not a finding: an event, not a Notice, so an unreadable export does not fill the console every hour.
         await store.event("operator", "operator_failed", {
           reason,
@@ -333,11 +408,22 @@ export class Operator {
           { kind: "operator", id: created.sessionId },
         );
       }
-      const accepted = await this.#validate(store, result.text, reason).catch(async (error) => {
-        log(`operator validate failed: ${error instanceof Error ? error.message : String(error)}`);
-        return [];
-      });
-      await this.#execute(store, accepted, reason, created.sessionId);
+      const graphRun = found.wake.reason === "graph_returned" ? found.wake.key : undefined;
+      const refused: string[] = [];
+      const accepted = await this.#validate(store, result.text, reason, graphRun, refused).catch(
+        async (error) => {
+          log(
+            `operator validate failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return [];
+        },
+      );
+      if (graphRun !== undefined)
+        outcome.why =
+          refused.length > 0
+            ? `动作被拒（${refused.join("、")}）`
+            : "没有给出 propose_graph 或 ticket_unclear";
+      await this.#execute(store, accepted, reason, created.sessionId, reply.diagnosis ?? "");
       if (diagnosed) return;
       if (reply.diagnosis === null && reason === "inspect" && EMPTY_DIAGNOSIS.test(result.text)) {
         // Nothing found: no Notice, only the event.
@@ -347,6 +433,7 @@ export class Operator {
       await store.event("operator", "operator_failed", { reason, stop: "no_diagnosis" });
     } catch (error) {
       log(`operator failed: ${error instanceof Error ? error.message : String(error)}`);
+      outcome.why = "operator_failed：error";
       await store.event("operator", "operator_failed", { reason, stop: "error" });
     }
   }
