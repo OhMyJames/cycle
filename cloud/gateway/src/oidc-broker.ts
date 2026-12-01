@@ -111,7 +111,8 @@ export function createOidcBroker(deps: {
           signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
         },
       );
-      const body: unknown = await res.json();
+      // A proxy's HTML 5xx is not JSON: the status is what the log should say, not a SyntaxError.
+      const body: unknown = await res.json().catch(() => undefined);
       if (!res.ok || !isObject(body))
         throw new UpstreamFailure(`upstream discovery failed (http ${res.status})`);
       if (slashed(String(body.issuer ?? "")) !== slashed(config.upstream.issuer))
