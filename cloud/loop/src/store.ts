@@ -23,6 +23,7 @@ import { z } from "zod";
 import { CriteriaBook } from "./criteria.ts";
 import type { StoreOps } from "./db/store.ts";
 import { type TaskGraph, TaskGraphSchema } from "./graph.ts";
+import { isWorkItemKey } from "./types.ts";
 
 export const PHASES = [
   "claimed",
@@ -558,7 +559,7 @@ export class RunStore implements LoopStore {
 
   /** Writes one work item's body where the round's sessions read it: `bodies/<key>.md`. */
   async writePlanBody(id: string, key: string, text: string): Promise<void> {
-    if (!/^[A-Za-z][A-Za-z0-9]*-\d+$/.test(key)) throw new Error(`not a work item key: ${key}`);
+    if (!isWorkItemKey(key)) throw new Error(`not a work item key: ${key}`);
     const dir = this.planBodiesDir(id);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await writeAtomic(join(dir, `${key}.md`), text);

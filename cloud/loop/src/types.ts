@@ -4,6 +4,16 @@
 import { type ConcurrencyConfig, resolveConcurrency } from "./lease-config.ts";
 import { type AgentOverrides, loadRoles, type Roles } from "./roles.ts";
 
+/**
+ * A work item's key: `CYC-318`, or with the team prefix a cloud Project's key carries, `infra.CYC-318` (the prefix
+ * as `PROJECT_KEY_PATTERN` in cloud/gateway allows it). `isWorkItemKey` tests a whole string,
+ * `workItemKeysIn` finds keys in text.
+ */
+const WORK_ITEM_KEY = "(?:[a-z0-9][a-z0-9-]*\\.)?[A-Za-z][A-Za-z0-9]*-\\d+";
+export const isWorkItemKey = (key: string): boolean => new RegExp(`^${WORK_ITEM_KEY}$`).test(key);
+export const workItemKeysIn = (text: string): string[] =>
+  Array.from(text.matchAll(new RegExp(WORK_ITEM_KEY, "g")), (m) => m[0]);
+
 export type Priority = "urgent" | "high" | "medium" | "low";
 
 export type Issue = {

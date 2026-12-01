@@ -271,6 +271,20 @@ test("a complete triage reply is read into categories, priorities, reasons, ques
   expect(findingsOf(triageReply(fenced))).toBe("");
 });
 
+test("a cloud Project's keys keep their team prefix in the order", () => {
+  const cloud = keys.map((k) => `infra.${k}`);
+  const body = Object.values(lines)
+    .map((l) => l.replace('"key": "', '"key": "infra.'))
+    .join("\n");
+  const result = checkTriage(parseTriage(triageReply(body, "infra.CYC-3,\ninfra.CYC-1")), cloud);
+  expect(result.ok && result.triage.order).toEqual(["infra.CYC-3", "infra.CYC-1"]);
+  const team = checkTriage(
+    parseTriage(triageReply(body.replaceAll("infra.", "my-team."), "my-team.CYC-3 my-team.CYC-1")),
+    keys.map((k) => `my-team.${k}`),
+  );
+  expect(team.ok && team.triage.order).toEqual(["my-team.CYC-3", "my-team.CYC-1"]);
+});
+
 test("an empty order is fine when nothing is 能做 or 要拆", () => {
   const body = [lines[2], lines[4]].join("\n");
   const result = checkTriage(parseTriage(triageReply(body, "")), ["CYC-2", "CYC-4"]);

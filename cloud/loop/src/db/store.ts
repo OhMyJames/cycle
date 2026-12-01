@@ -29,6 +29,7 @@ import {
   RunStore,
   writeAtomic,
 } from "../store.ts";
+import { isWorkItemKey } from "../types.ts";
 import { DaemonHub } from "./daemon-hub.ts";
 import { DB_FILE, openDb } from "./db.ts";
 import { LeaseOps } from "./leases.ts";
@@ -1318,7 +1319,7 @@ export class SqliteStore implements LoopStore {
   }
   /** The bodies are files: a session reads them, and it cannot read the database. */
   async writePlanBody(id: string, key: string, text: string): Promise<void> {
-    if (!/^[A-Za-z][A-Za-z0-9]*-\d+$/.test(key)) throw new Error(`not a work item key: ${key}`);
+    if (!isWorkItemKey(key)) throw new Error(`not a work item key: ${key}`);
     const dir = this.planBodiesDir(id);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await writeAtomic(join(dir, `${key}.md`), text);
