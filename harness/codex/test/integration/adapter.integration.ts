@@ -557,7 +557,7 @@ test("a session that begins on one of the owner's models talks to the gateway wi
   }
 }, 30_000);
 
-test("the workspace profile unlocks .agents/worktree and .agents/notes in repo and worktree sessions while keeping .agents/skills, .git, .codex, and denyRead protected", async () => {
+test("the workspace profile unlocks .agents/worktree, .agents/notes and the git metadata in repo and worktree sessions while keeping .agents/skills, git hooks and config, .codex, and denyRead protected", async () => {
   // Under the home directory on purpose: the sandbox leaves tmpdir writable, and this test verifies read-only rules.
   const dir = await mkdtemp(join(homedir(), ".cycle-test-codex-agents-"));
   const home = join(dir, "home");
@@ -574,6 +574,10 @@ test("the workspace profile unlocks .agents/worktree and .agents/notes in repo a
   await mkdir(join(wt, ".agents", "skills"), { recursive: true });
   await writeFile(join(wt, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "wt-1")}\n`);
   await mkdir(join(repo, ".git", "worktrees", "wt-1"), { recursive: true });
+  // What a managed worktree has: its gitdir points back at the repository's, and hooks and config are there to guard.
+  await writeFile(join(repo, ".git", "worktrees", "wt-1", "commondir"), "../..\n");
+  await mkdir(join(repo, ".git", "hooks"), { recursive: true });
+  await writeFile(join(repo, ".git", "config"), "[core]\n");
   await writeFile(secretFile, "VAULT_SECRET='top-secret'\n", { mode: 0o600 });
 
   let nextCommand: string | undefined;
@@ -678,6 +682,8 @@ supports_websockets=false
         `  touch "${join(repo, ".agents", "notes", "n.txt")}" && echo notes=ALLOW || echo notes=DENY;`,
         `  touch "${join(repo, ".agents", "skills", "s.txt")}" 2>/dev/null && echo skills=ALLOW || echo skills=DENY;`,
         `  touch "${join(repo, ".git", "g.txt")}" 2>/dev/null && echo git=ALLOW || echo git=DENY;`,
+        `  touch "${join(repo, ".git", "hooks", "h")}" 2>/dev/null && echo hooks=ALLOW || echo hooks=DENY;`,
+        `  echo x >> "${join(repo, ".git", "config")}" 2>/dev/null && echo config=ALLOW || echo config=DENY;`,
         `  touch "${join(repo, ".codex", "c.txt")}" 2>/dev/null && echo codex=ALLOW || echo codex=DENY;`,
         `  cat "${secretFile}" >/dev/null 2>&1 && echo secret=ALLOW || echo secret=DENY;`,
         `} > "${repoResult}"`,
@@ -687,7 +693,9 @@ supports_websockets=false
       "wt=ALLOW",
       "notes=ALLOW",
       "skills=DENY",
-      "git=DENY",
+      "git=ALLOW",
+      "hooks=DENY",
+      "config=DENY",
       "codex=DENY",
       "secret=DENY",
     ]);
@@ -715,7 +723,7 @@ supports_websockets=false
       "wt_notes=ALLOW",
       "wt_skills=DENY",
       "wt_git=DENY",
-      "repo_git=DENY",
+      "repo_git=ALLOW",
       "repo_codex=DENY",
       "secret=DENY",
     ]);
