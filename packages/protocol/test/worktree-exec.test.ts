@@ -17,6 +17,21 @@ test("capabilities carry worktreeExec, and an old daemon omits it", () => {
   expect(CapabilitiesSchema.shape.worktreeExec.parse(undefined)).toBeUndefined();
 });
 
+test("capabilities carry worktreeExecPrograms, and an old daemon omits it", () => {
+  expect(CapabilitiesSchema.shape.worktreeExecPrograms.parse(true)).toBe(true);
+  expect(CapabilitiesSchema.shape.worktreeExecPrograms.parse(undefined)).toBeUndefined();
+});
+
+test("_cycle/worktree/git install takes an optional argv, checked as a verify argv", () => {
+  const cwd = "/repo/.cycle/worktrees/wt";
+  const parse = (params: unknown) => worktreeGit.params.safeParse(params).success;
+  expect(parse({ op: "install", cwd })).toBe(true);
+  expect(parse({ op: "install", cwd, argv: ["uv", "sync", "--frozen"] })).toBe(true);
+  expect(parse({ op: "install", cwd, argv: [] })).toBe(false);
+  expect(parse({ op: "install", cwd, argv: [""] })).toBe(false);
+  expect(parse({ op: "install", cwd, argv: Array.from({ length: 129 }, () => "x") })).toBe(false);
+});
+
 test("WorktreeRequestSchema accepts optional detach and commit SHA base", () => {
   const sha = "a".repeat(40);
   expect(WorktreeRequestSchema.parse({ base: sha, name: "plan-1", detach: true })).toEqual({

@@ -70,6 +70,8 @@ export const registerConnection = (app: AgentApp, core: Core, me: Me): void => {
           environments: true,
           worktrees: true,
           worktreeExec: true,
+          // `install` takes an argv; on this connection only `bun` is allowed (§19).
+          worktreeExecPrograms: true,
           ...(core.plugins.hasSessionPlugins() ? { sessionPlugins: true } : {}),
           vault: true,
           search: true,

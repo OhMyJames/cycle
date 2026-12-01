@@ -30,7 +30,7 @@ export const executorFacing = (
   core: Core,
   holder: { value?: ClientConn },
   repos: ExecutorRepoResolver,
-  options: { onInitialized?: () => void } = {},
+  options: { onInitialized?: () => void; verifyPrograms?: readonly string[] | undefined } = {},
 ): AgentApp => {
   const me: Me = () => {
     if (holder.value === undefined) throw new Error("connection not ready");
@@ -67,6 +67,8 @@ export const executorFacing = (
           sessionOps: ["delete", "rename"],
           worktrees: true,
           worktreeExec: true,
+          // `install` takes an argv, and verify allows the owner's `executor.verifyPrograms` (§19).
+          worktreeExecPrograms: true,
           // The Loop's gateway asks for a role's session plugins only of a daemon that says it has them.
           ...(core.plugins.hasSessionPlugins() ? { sessionPlugins: true } : {}),
           selfUpdate: true,
@@ -172,6 +174,7 @@ export const executorFacing = (
   registerPrompts(app, core, me, { checkSession: requireLoopSession });
   registerAgents(app, core, { readOnly: true });
   registerWorktreeExec(app, core, me, {
+    programs: options.verifyPrograms,
     resolveRepoRoot: (raw) => repos.resolveRepoRoot(raw),
     checkWorktreeCwd: (raw) => repos.assertManagedWorktreeCwd(raw),
   });

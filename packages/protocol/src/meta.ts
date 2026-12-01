@@ -213,6 +213,8 @@ export const CapabilitiesSchema = z.object({
   selfUpdateDrain: z.boolean().optional(),
   /** `_cycle/worktree/{verify,git,context}` and `session/new` `cycle/worktree.detach` are there (docs/protocol.md §19, CYC-594). */
   worktreeExec: z.boolean().optional(),
+  /** `_cycle/worktree/git` `install` takes an `argv`, and an executor may allow its own programs besides `bun` (docs/protocol.md §19, §20). */
+  worktreeExecPrograms: z.boolean().optional(),
 });
 export type Capabilities = z.infer<typeof CapabilitiesSchema>;
 

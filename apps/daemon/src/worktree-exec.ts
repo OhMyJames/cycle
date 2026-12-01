@@ -38,7 +38,35 @@ import type { Activity } from "./turns.ts";
 
 const SAFE_KEY = /^[A-Za-z0-9._-]{1,64}$/;
 const MANAGED_REF = /^refs\/(?:remotes\/origin|loop-pr|heads\/loop-pr)\/[A-Za-z0-9._/-]+$/;
-const VERIFY_ALLOWLIST = new Set(["bun"]);
+/** What any connection may run for the Loop; an executor adds its owner's `executor.verifyPrograms` (§19, §20). */
+const VERIFY_ALLOWLIST: ReadonlySet<string> = new Set(["bun"]);
+
+/** The programs a call may run: `bun`, and the executor's own when it is the executor channel. */
+const allowedPrograms = (programs: readonly string[] | undefined): ReadonlySet<string> =>
+  programs === undefined || programs.length === 0
+    ? VERIFY_ALLOWLIST
+    : new Set([...VERIFY_ALLOWLIST, ...programs]);
+
+const checkProgram = (argv: readonly string[], programs: readonly string[] | undefined): void => {
+  const [command] = argv;
+  if (
+    command === undefined ||
+    !allowedPrograms(programs).has(command) ||
+    argv.some((arg) => arg.includes("\0"))
+  ) {
+    throw execError("command_not_allowed", `Command is not allowed: ${command ?? ""}`);
+  }
+};
+
+/** uv keeps its downloads in a shared cache, as bun does, so a run does not fetch every dependency again. */
+const withProgramCache = async (
+  dataDir: string,
+  command: string,
+  env: Record<string, string>,
+): Promise<Record<string, string>> =>
+  command === "uv"
+    ? { ...env, UV_CACHE_DIR: await ensureDir0700(join(dataDir, "executor-cache", "uv")) }
+    : env;
 const BASE_ENV_KEYS = ["PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ"] as const;
 
 const DEFAULT_GIT_TIMEOUT_MS = 60_000;
@@ -334,6 +362,8 @@ export class WorktreeExecTracker {
 export type ExecTracking = {
   tracker?: WorktreeExecTracker;
   connectionId?: string;
+  /** Programs this connection may run besides `bun` (an executor's `executor.verifyPrograms`, §19/§20). */
+  programs?: readonly string[] | undefined;
 };
 
 const readStream = async (
@@ -900,11 +930,9 @@ export const runWorktreeVerify = async (
   const runKey = assertSafeKey(params.runKey, "invalid_run_key");
   const wt = await resolveManagedWorktree(dataDir, params.cwd);
   const [command, ...rest] = params.argv;
-  if (!VERIFY_ALLOWLIST.has(command) || params.argv.some((arg) => arg.includes("\0"))) {
-    throw execError("command_not_allowed", `Command is not allowed: ${command}`);
-  }
+  checkProgram(params.argv, tracking.programs);
   const dirs = await ensureExecutorDirs(dataDir, runKey);
-  const env = buildVerifyEnv(dirs);
+  const env = await withProgramCache(dataDir, command, buildVerifyEnv(dirs));
   const res = await spawnIsolated([command, ...rest], {
     cwd: wt.path,
     env,
@@ -1299,10 +1327,13 @@ export const runWorktreeGit = async (
     case "install": {
       const runKey =
         params.runKey !== undefined ? assertSafeKey(params.runKey, "invalid_run_key") : undefined;
+      // A Project's own install command (§19): checked like a verify command; without one, `bun install` as ever.
+      const argv = params.argv ?? ["bun", "install"];
+      if (params.argv !== undefined) checkProgram(params.argv, options.programs);
       const dirs = await ensureExecutorDirs(dataDir, runKey);
-      const res = await spawnIsolated(["bun", "install"], {
+      const res = await spawnIsolated(argv, {
         cwd: wt.path,
-        env: buildVerifyEnv(dirs),
+        env: await withProgramCache(dataDir, argv[0], buildVerifyEnv(dirs)),
         timeoutMs: params.timeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS,
         maxChars: MAX_VERIFY_OUTPUT,
         keep: "tail",

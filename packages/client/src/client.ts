@@ -1082,6 +1082,13 @@ export class CycleClient {
     params: P,
   ): Promise<WorktreeGitResultFor<P["op"]>> {
     this.#canExecWorktree();
+    // A daemon without it would drop the argv and run `bun install`: the wrong install, silently.
+    if (
+      params.op === "install" &&
+      params.argv !== undefined &&
+      this.#capabilities.worktreeExecPrograms !== true
+    )
+      throw new Error("This daemon is too old to install with a Project's own command");
     return (await this.#call(worktreeGit, params)) as WorktreeGitResultFor<P["op"]>;
   }
 
