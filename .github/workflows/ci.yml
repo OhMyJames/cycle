@@ -86,8 +86,7 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
       - run: bun install --frozen-lockfile --ignore-scripts
-      # The libraries Chromium needs, and the browser (it is not cached: downloading it takes less than restoring a cache of it).
-      - run: bunx playwright install --with-deps chromium-headless-shell
+      - run: bunx playwright install chromium-headless-shell
         working-directory: packages/ui
       - run: bun run test:browser
       - uses: actions/upload-artifact@v7
@@ -140,9 +139,8 @@ jobs:
       # bun does not run Electron's postinstall, which is what downloads the binary.
       - if: matrix.group == 'shell'
         run: bun node_modules/.bun/electron@*/node_modules/electron/install.js
-      # The web suite's browser, and the libraries it needs.
       - if: matrix.group == 'shell'
-        run: bunx playwright install --with-deps chromium-headless-shell
+        run: bunx playwright install chromium-headless-shell
         working-directory: apps/desktop
       - run: bun run test:integration --group ${{ matrix.group }} --strict --summary "$GITHUB_STEP_SUMMARY"
 
