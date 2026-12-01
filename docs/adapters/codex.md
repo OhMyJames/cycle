@@ -67,7 +67,14 @@ Codex 和 agy 的命令前缀规则由 `@cycle/command-permissions` 提供，授
 | `plan`        | Plan mode                    | Create a plan and wait before making changes.          | `on-request`     | `workspace-write`    | `collaborationMode: plan`          |
 | `full-access` | Full access                  | Run without sandbox restrictions or approval prompts.  | `never`          | `danger-full-access` | `cycle/danger`                     |
 
-在 `workspace-write` 相关档位(`default`、`untrusted`、`auto-review`、`plan`)下,当 `denyRead` 非空或 `<cwd>/.agents` 为真实目录(非符号链接)时,线程通过 `config.default_permissions = "cycle"` 启用继承 `:workspace` 的权限档案(且不在线程级再传 `sandbox`,否则 Codex 会忽略该档案):仅放行 `<realpath(cwd)>/.agents/worktree` 与 `<realpath(cwd)>/.agents/notes` 的写权限(跳过符号链接),保留 `.agents/skills`、`.git`、`.codex`、`.aws` 的只读保护,并把 `denyRead`(`secrets.env`、`providers.json`)设为 `none`。Linux 下 `denyRead` 只传入已存在的文件,避免 bubblewrap 为不存在的 `none` 目标在宿主机建出 0 字节挂载点。
+在 `workspace-write` 相关档位(`default`、`untrusted`、`auto-review`、`plan`)下,每个线程都通过 `config.default_permissions = "cycle"` 启用继承 `:workspace` 的权限档案(且不在线程级再传 `sandbox`,否则 Codex 会忽略该档案)。档案只由 `harness/codex/src/sandbox.ts` 生成,不再按目录里有什么而时有时无:
+
+- **网络**:`network.enabled = true`。命令能联网(DNS、HTTPS、SSH)和在回环地址上起服务,`git fetch`/`git push`、`gh`、`bun install` 才能工作。回合级的退路(`turnPolicy`)读同一个 `WORKSPACE_NETWORK`,Read only 仍然无网络。
+- **git**:受管 worktree 的 `<cwd>/.git` 是指向 `<repo>/.git/worktrees/<name>` 的文件,对象和引用在 `<repo>/.git`,都在工作区之外,`:workspace` 里一律只读,所以提交、建分支、fetch 都失败。现在 `<repo>/.git` 和 worktree 的 gitdir 可写,但 `hooks`、`config`、`config.worktree` 保持只读:它们能让 git 在沙箱外执行代码或改变信任。代价:要写 `config` 的操作(`git push -u`、`git branch --set-upstream-to`)的设置部分不会生效。
+- **目录**:`<realpath(cwd)>/.agents/worktree` 与 `.agents/notes` 可写(跳过符号链接),`.agents/skills`、`.codex`、`.aws` 仍只读;`$HOME/.bun/install/cache` 在存在时可写,让安装能写缓存。
+- **拒绝读**:`denyRead`(`secrets.env`、`providers.json`)设为 `none`,放在最后,拒绝总是优先。Linux 下只传入已存在的文件,避免 bubblewrap 为不存在的 `none` 目标在宿主机建出 0 字节挂载点。
+
+切到 Read only 或 Full access 的回合会在回合里自己指定沙箱,之后无法再挂回档案(见 `sandboxNamed`);这时回到工作区档位用的是 `workspaceWrite` 沙箱,网络一致,但 git 元数据和 `.agents` 的放行丢失。Linux(bubblewrap)上档案的网络和 git 路径没有实测。没有选的做法:默认 `full-access`(会去掉对 `secrets.env`、`providers.json` 的拒绝读和审批);整个放开 `.git`(`core.hooksPath` 和 hook 能让沙箱外的 git 执行代码)。网络放开后,沙箱里的命令连得上 `~/.cycle/daemon.sock`(只靠 0600 权限),能让 daemon 开出 `full-access` 的会话;`unix_sockets`、`domains`、`mode=limited` 都挡不住,根治要 daemon 认证客户端。`core.hooksPath` 指向工作区内目录时(本仓库的 `.githooks`),hooks 的只读保护不覆盖它。
 
 ### 子 agent
 
