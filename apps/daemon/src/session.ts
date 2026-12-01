@@ -110,10 +110,10 @@ export class Session {
     }
   }
 
-  beginTurn(job: DocJob | undefined, version: (path: string) => Promise<string | undefined>): void {
+  beginTurn(): void {
     this.agentState = "running";
     this.turnEnded = false;
-    this.turnDoc = job && { job, said: new Map(), lastId: undefined, before: version(job.path) };
+    this.turnDoc = undefined;
   }
   #requests = 0;
   /**
@@ -321,7 +321,8 @@ export class Session {
 
   status(): SessionStatus {
     if (this.pending.size > 0) return "requires_action";
-    if (this.link === undefined && this.starting === undefined) return "stopped";
+    if (this.agentState === "idle" && this.link === undefined && this.starting === undefined)
+      return "stopped";
     return this.agentState;
   }
 

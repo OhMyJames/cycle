@@ -272,6 +272,7 @@ export class Daemon {
   /** What the client-facing modules reach of the daemon (src/facing/). */
   readonly #core: Core;
   readonly #turns = new TurnScheduler({
+    closing: () => this.#closing,
     draining: () => this.#draining,
     returnStale: (session) => this.#returnStale(session),
     markPrompted: (session, title) =>
@@ -284,9 +285,9 @@ export class Daemon {
     changed: () => this.#changed(),
     publish: (session) => this.#publishQueue(session),
     steer: (session, prompt) => this.#steer(session, prompt),
-    send: (session, prompt) => this.#send(session, prompt),
+    send: (session, prompt, stopsBefore, claim) => this.#send(session, prompt, stopsBefore, claim),
     failed: (session, error) => this.#promptFailed(session, error),
-    returnFailed: (session) => this.#returnQueue(session, "error"),
+    returnQueue: (session, reason) => this.#returnQueue(session, reason),
     abandonDoc: (session, job) =>
       this.#answerDoc(session, job, "cancelled", "Taken back before the agent started on this."),
   });
@@ -738,6 +739,7 @@ export class Daemon {
     const authCleanup = this.#auth.close();
     for (const session of this.#sessions.values()) {
       // A turn cut short says so in the history before the agent goes (docs/protocol.md §8): it is not left running.
+      if (this.#turns.restoreReserved(session)) await this.#publishQueue(session);
       if (!session.closed && this.#turnInProgress(session)) {
         await this.#interrupt(session, "Cycle was stopped while this turn was running");
       }
@@ -1591,19 +1593,10 @@ export class Daemon {
         code: ended.code,
       });
     else this.#log.info("turn_ended", { session: session.id, stopReason: ended.stopReason });
-    this.#queueAfterTurn(session, ended.stopReason);
+    this.#turns.afterTurn(session, ended.stopReason);
     this.#onSettled?.();
     // A turn that ended with nothing behind it: an agent started with an old trust decision can go now.
     this.#restartIfStale(session);
-  }
-
-  /** What waits goes on after a turn that ended well, and is handed back after one that did not. */
-  #queueAfterTurn(session: Session, stopReason: string): void {
-    if (session.queue.length === 0) return;
-    // Draining starts no new turn: what waits stays, for after the switch.
-    if (stopReason === "end_turn" && this.#draining) return;
-    if (stopReason === "end_turn") this.#turns.dispatchNext(session);
-    else this.#returnQueue(session, stopReason === "cancelled" ? "cancelled" : "error");
   }
 
   // ---- the queue (docs/protocol.md §8) ----
@@ -1627,8 +1620,7 @@ export class Daemon {
     }
   }
 
-  #indexQueue(session: Session): void {
-    const queued = session.queue.length > 0 || session.returns.size > 0;
+  #indexQueue(session: Session, queued: boolean): void {
     if ((session.entry.queued === true) !== queued)
       this.#remember(session, { queued: queued ? true : undefined } as Partial<SessionEntry>);
   }
@@ -1641,7 +1633,8 @@ export class Daemon {
     session: Session,
     back?: { returnId: string; returned: QueueEntry[]; reason: QueueReason },
   ): Promise<boolean> {
-    this.#indexQueue(session);
+    const queued = session.queue.length > 0 || session.returns.size > 0;
+    if (queued) this.#indexQueue(session, true);
     return this.#write(session, {
       kind: "update",
       data: {
@@ -1651,7 +1644,11 @@ export class Daemon {
         ...(back !== undefined ? back : {}),
       },
     }).then((written) => {
-      if (written) this.#changed();
+      if (written) {
+        if (!queued && !session.queue.length && !session.returns.size)
+          this.#indexQueue(session, false);
+        this.#changed();
+      }
       return written;
     });
   }
@@ -1662,9 +1659,20 @@ export class Daemon {
    * stays, and is handed back, for the same reason, when one attaches. `force` is for that.
    */
   #returnQueue(session: Session, reason: QueueReason, force = false): void {
-    if (session.queue.length === 0 || this.#closing) return;
+    if (this.#closing) return;
+    const restored = reason !== "interrupted" && this.#turns.restoreReserved(session);
+    if (restored && reason === "cancelled") {
+      session.agentState = "idle";
+      this.#persistUpdate(session, {
+        sessionUpdate: "state_update",
+        state: "idle",
+        stopReason: "cancelled",
+      } as SessionUpdate);
+    }
+    if (session.queue.length === 0) return;
     if (!force && session.attachments.size === 0) {
       session.heldReason ??= reason;
+      if (restored) void this.#publishQueue(session);
       return;
     }
     // A comment on a document is not handed back to a box to be typed again: it is told it was not done.
@@ -1736,7 +1744,7 @@ export class Daemon {
       throw logUnavailable(session.id, session.historyError ?? HISTORY_NOT_SAVED);
     session.returns.delete(id);
     session.returnOwner = undefined;
-    this.#indexQueue(session);
+    this.#indexQueue(session, !!(session.queue.length || session.returns.size));
     this.#offerReturn(session);
     return true;
   }
@@ -1788,8 +1796,12 @@ export class Daemon {
     }
   }
 
-  async #send(session: Session, given: ContentBlock[]): Promise<PromptResponse> {
-    const stopsBefore = session.startingCancels;
+  async #send(
+    session: Session,
+    given: ContentBlock[],
+    stopsBefore: number,
+    claim: () => boolean,
+  ): Promise<PromptResponse> {
     // Asked for first: the session is starting from now, so a prompt that comes in meanwhile is queued behind this one.
     const starting = this.#ensureAgent(session);
     // Its failure is met below, once the prompt is ready; not reported as unhandled while the prompt is read.
@@ -1804,6 +1816,10 @@ export class Daemon {
       session.preparing--;
     }
     const link = await starting;
+    if (session.closed || this.#closing)
+      throw new RpcError(CycleErrorCode.AgentUnavailable, "Session is closing");
+    if (!claim()) return { messageId: randomUUID() };
+    if (session.historyError !== undefined) throw logUnavailable(session.id, session.historyError);
     if (session.startingCancels !== stopsBefore) {
       // Stopped while the agent was starting or the prompt was being made ready: there is no turn to stop yet, so the prompt is not given.
       // The turn ends as a cancelled one, which clients and the queue see like any other.

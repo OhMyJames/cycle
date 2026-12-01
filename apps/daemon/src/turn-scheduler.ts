@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ContentBlock, PromptResponse } from "@agentclientprotocol/sdk/experimental/v2";
-import { type DocJob, META, type QueueEntry } from "@cycle/protocol";
+import { type DocJob, META, type QueueEntry, type QueueReason } from "@cycle/protocol";
 import { asPrompt } from "./acp.ts";
 import { logUnavailable } from "./errors.ts";
 import { firstTitle } from "./first-title.ts";
@@ -13,6 +13,7 @@ type Prompt = {
 };
 
 type Effects = {
+  closing(): boolean;
   draining(): boolean;
   returnStale(session: Session): void;
   markPrompted(session: Session, title?: string): void;
@@ -20,13 +21,19 @@ type Effects = {
   changed(): void;
   publish(session: Session): Promise<boolean>;
   steer(session: Session, prompt: ContentBlock[]): Promise<PromptResponse | undefined>;
-  send(session: Session, prompt: ContentBlock[]): Promise<PromptResponse>;
+  send(
+    session: Session,
+    prompt: ContentBlock[],
+    stopsBefore: number,
+    ready: () => boolean,
+  ): Promise<PromptResponse>;
   failed(session: Session, error: unknown): void;
-  returnFailed(session: Session): void;
+  returnQueue(session: Session, reason: QueueReason): void;
   abandonDoc(session: Session, job: DocJob): void;
 };
 
 export class TurnScheduler {
+  readonly #reserved = new WeakMap<Session, QueueEntry>();
   readonly docFailures = new WeakSet<object>();
   constructor(private readonly effects: Effects) {}
 
@@ -67,10 +74,27 @@ export class TurnScheduler {
   }
 
   dispatchNext(session: Session): void {
+    if (session.historyError !== undefined || session.closed || this.#reserved.has(session)) return;
     const entry = session.queue.takeNext();
     if (!entry) return;
-    void this.effects.publish(session);
+    this.#reserved.set(session, entry);
     void this.#start(session, asPrompt(entry.prompt), entry.doc, entry).catch(() => undefined);
+  }
+
+  restoreReserved(session: Session): boolean {
+    const entry = this.#reserved.get(session);
+    if (entry) {
+      this.#reserved.delete(session);
+      session.queue.restore([entry, ...session.queue.snapshot()]);
+      return true;
+    }
+    return false;
+  }
+
+  afterTurn(session: Session, reason: string): void {
+    if (reason !== "end_turn")
+      this.effects.returnQueue(session, reason === "cancelled" ? "cancelled" : "error");
+    else if (!this.effects.draining()) this.dispatchNext(session);
   }
 
   async #start(
@@ -79,16 +103,39 @@ export class TurnScheduler {
     doc?: DocJob,
     queued?: QueueEntry,
   ): Promise<PromptResponse> {
-    session.beginTurn(doc, (path) => this.effects.docVersion(session, path));
-    if (!queued) this.effects.changed();
+    const stopsBefore = session.startingCancels;
+    session.beginTurn();
+    const turnDoc: Session["turnDoc"] = doc && {
+      job: doc,
+      said: new Map(),
+      lastId: undefined,
+      before: this.effects.docVersion(session, doc.path),
+    };
+    let released = false;
+    const claim = () => {
+      if (!queued) return true;
+      if (this.#reserved.get(session) !== queued) return false;
+      this.#reserved.delete(session);
+      session.turnDoc = turnDoc;
+      released = true;
+      return true;
+    };
+    if (!queued) {
+      session.turnDoc = turnDoc;
+      this.effects.changed();
+    }
     try {
-      if (session.turnDoc) await session.turnDoc.before;
-      return await this.effects.send(session, prompt);
+      const before = turnDoc?.before;
+      if (queued) await Promise.all([this.#persist(session), before]);
+      else if (before) await before;
+      if (queued && this.#reserved.get(session) !== queued) return { messageId: queued.queueId };
+      return await this.effects.send(session, prompt, stopsBefore, claim);
     } catch (error) {
+      if (queued && !released && (this.effects.closing() || !claim())) throw error;
       this.effects.failed(session, error);
       if (queued) session.queue.retry(queued);
       else if (doc && typeof error === "object" && error !== null) this.docFailures.add(error);
-      this.effects.returnFailed(session);
+      this.effects.returnQueue(session, "error");
       throw error;
     }
   }
