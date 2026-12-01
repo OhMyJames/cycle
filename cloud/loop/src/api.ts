@@ -117,6 +117,8 @@ export type ProjectApi = {
   };
   /** The Project's verification (D5): the forms a graph node's verify may take. Null or absent: the bun rules. */
   verification?: Verification | null | undefined;
+  /** D23 N2: a work item's graph is read from its body; the board checks it as the run would. */
+  graphFromIssueBody?: boolean | undefined;
   workers: number;
   /** Cancels an active turn for `key` (CYC-484). */
   cancelRun?: (key: string) => Promise<boolean>;
@@ -731,6 +733,7 @@ export class LoopApiHandler {
       ...(designIds[0] === undefined ? {} : { design: { typeId: designIds[0], ...rest } }),
       fullFlowLabelId: fullFlowId ?? null,
       verification: project.verification ?? null,
+      graphFromIssueBody: project.graphFromIssueBody ?? false,
       closedColumnIds: setup.columns
         .filter((c) => c.stateType === "completed" || c.stateType === "canceled")
         .map((c) => c.id),

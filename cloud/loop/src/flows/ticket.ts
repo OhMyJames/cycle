@@ -1,6 +1,7 @@
 // What the flows of one work item in the tracker share: dev and research runs both come from the `Todo` column, go
 // on when a person puts them back, and stop in Blocked with a comment.
 
+import { preflightWithBodyGraph } from "../body-graph.ts";
 import type { StoreOps } from "../db/store.ts";
 import {
   type BlockArgs,
@@ -13,7 +14,7 @@ import {
 import { writeIntent } from "../engine/reconcile.ts";
 import { fullFlowPreflight, isFullFlow } from "../full-flow.ts";
 import { isNetworkError } from "../network.ts";
-import { preflight, sendBackComment } from "../preflight.ts";
+import { sendBackComment } from "../preflight.ts";
 import { pickNext } from "../select.ts";
 import { applyPatch, type RunRecord } from "../store.ts";
 import type { Issue, Stage } from "../types.ts";
@@ -54,7 +55,7 @@ export const todoIntake = (host: FlowHost): Intake => ({
         },
       };
     }
-    const pre = preflight(issue, config);
+    const pre = preflightWithBodyGraph(issue, config);
     if (!pre.ok) return { reject: issue, reasons: pre.reasons };
     return { take: issue, accepted: pre };
   },

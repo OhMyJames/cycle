@@ -177,6 +177,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     verification: file.verification ?? null,
     autoMerge: file.repo?.autoMerge ?? true,
     moveToDoneOnMerge: file.delivery?.moveToDoneOnMerge ?? false,
+    graphFromIssueBody: file.graphFromIssueBody ?? false,
   };
   // D23 N3: a GitLab Project made before the switch did not say; it keeps merging as it did, and the log says so.
   if (file.repo?.forge === "gitlab" && file.repo.autoMerge === undefined)
@@ -499,6 +500,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     },
     workers,
     verification: config.verification,
+    graphFromIssueBody: config.graphFromIssueBody,
     cancelRun: (key) => pipeline.cancelRun(key),
     runIfInactive: (key, fn) => pipeline.runIfInactive(key, fn),
   };

@@ -145,6 +145,8 @@ export const LoopGraphSourceSchema = z.enum([
   "auto_plan",
   "auto_planner",
   "edited",
+  /** Written by a person in the work item's own body (「## 执行图」), read when the Project allows it. */
+  "issue_body",
 ]);
 export const LoopGraphNodeStatusSchema = z.enum([
   "pending",

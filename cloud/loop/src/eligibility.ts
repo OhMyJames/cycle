@@ -6,9 +6,10 @@
 // is the one tracker word in it); no description, comment, document or error text is ever put in it.
 
 import type { LoopCardEligibility, LoopEligibilityReasonCode } from "@cycle/protocol/loop";
+import { preflightWithBodyGraph } from "./body-graph.ts";
 import { fullFlowPreflight, isFullFlow } from "./full-flow.ts";
 import type { Tracker } from "./ports/tracker.ts";
-import { designPreflight, type PreflightCode, preflight, researchPreflight } from "./preflight.ts";
+import { designPreflight, type PreflightCode, researchPreflight } from "./preflight.ts";
 import type { Config, Issue } from "./types.ts";
 
 const SUMMARY_CHARS = 140;
@@ -88,7 +89,9 @@ export const structuralEligibility = (
 };
 
 export type DeepConfig = Pick<Config, "maxCriteria" | "featureTypeId" | "bugTypeId"> &
-  Partial<Pick<Config, "research" | "design" | "fullFlowLabelId" | "verification">> & {
+  Partial<
+    Pick<Config, "research" | "design" | "fullFlowLabelId" | "verification" | "graphFromIssueBody">
+  > & {
     /** The Done and Canceled column ids: a blocker anywhere else is unfinished. */
     closedColumnIds: readonly number[];
   };
@@ -153,7 +156,7 @@ export const deepEligibility = async (
       ? researchPreflight(issue, config)
       : config.design != null && issue.typeId === config.design.typeId
         ? designPreflight(issue, config)
-        : preflight(issue, config);
+        : preflightWithBodyGraph(issue, config);
   if (!small.ok) {
     const mapped = (small.codes ?? []).map((c) => PREFLIGHT_CODES[c]);
     codes.push(...(mapped.length > 0 ? mapped : (["unknown"] as const)));

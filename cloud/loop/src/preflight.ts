@@ -13,6 +13,8 @@ export type Preflight =
       docs?: { id: number; title: string; version: number }[];
       /** CYC-508: structured Level-2 Task Graph parsed from the Plan document, when present. */
       graphSpecs?: TaskNodeSpec[];
+      /** Where `graphSpecs` came from: the Plan document (left out), or the work item's own body (D23 N2). */
+      graphSource?: "issue_body";
     }
   | { ok: true; kind: "research" | "design"; questions: string[] }
   | { ok: false; reasons: string[]; codes?: PreflightCode[] };
@@ -28,7 +30,7 @@ export type PreflightCode =
 
 /** `research` is optional so that a caller that only knows Feature and Bug (such as scout) still type-checks. */
 export type PreflightConfig = Pick<Config, "maxCriteria" | "featureTypeId" | "bugTypeId"> &
-  Partial<Pick<Config, "research" | "design" | "verification">>;
+  Partial<Pick<Config, "research" | "design" | "verification" | "graphFromIssueBody">>;
 
 /** The verify commands a criterion may name (`parseVerify`), as a person or a session reads them. */
 export const ALLOWED_COMMANDS =

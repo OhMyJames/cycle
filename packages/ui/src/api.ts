@@ -1661,7 +1661,13 @@ export type LoopActOptions = {
 };
 
 /** Where a Task Graph came from (mirrors the protocol; the page may not import it). */
-export type LoopGraphSource = "single" | "plan_doc" | "auto_plan" | "auto_planner" | "edited";
+export type LoopGraphSource =
+  | "single"
+  | "plan_doc"
+  | "auto_plan"
+  | "auto_planner"
+  | "edited"
+  | "issue_body";
 export type LoopGraphNodeStatus =
   | "pending"
   | "running"

@@ -287,6 +287,8 @@ export type Config = AgentOverrides & {
   autoMerge: boolean;
   /** D8: a work item in In Review moves to Done once its merge request is merged. Off by default. */
   moveToDoneOnMerge: boolean;
+  /** D23 N2: a small work item's graph is read from its body, under 「## 执行图」. Off by default. */
+  graphFromIssueBody: boolean;
 };
 
 export type PlanningConfig = {
@@ -379,6 +381,7 @@ export const defaultConfig = (
   verification: null,
   autoMerge: true,
   moveToDoneOnMerge: false,
+  graphFromIssueBody: false,
   ...partial,
 });
 

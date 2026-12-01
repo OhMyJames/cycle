@@ -248,6 +248,11 @@ export const ConfigFileSchema = z.object({
     })
     .strict()
     .optional(),
+  /**
+   * D23 N2: read a small work item's execution graph from its own body, under 「## 执行图」 (as a Plan document's), and
+   * run it as written instead of planning one. Left out: off.
+   */
+  graphFromIssueBody: z.boolean().optional(),
   /** The Project's own install, gate and acceptance commands (D5). Left out: the bun rules. */
   verification: VerificationSchema.optional(),
 });

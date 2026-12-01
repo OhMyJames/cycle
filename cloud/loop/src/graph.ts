@@ -26,6 +26,8 @@ export const TaskGraphSourceSchema = z.enum([
   "auto_plan",
   "auto_planner",
   "edited",
+  /** Written by a person in the work item's body, under 「## 执行图」 (D23 N2; `graphFromIssueBody`). */
+  "issue_body",
 ]);
 export type TaskGraphSource = z.infer<typeof TaskGraphSourceSchema>;
 

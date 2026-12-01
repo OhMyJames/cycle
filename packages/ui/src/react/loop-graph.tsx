@@ -24,7 +24,7 @@ import { ChevronDownIcon, ChevronRightIcon, ProgressRingIcon } from "./icons.tsx
 import { useNow } from "./now.ts";
 import { useAppStore } from "./store-context.tsx";
 
-/** The words the dictionary has for where a graph came from. */
+/** The words the dictionary has for where a graph came from. A graph written in the work item's body is a person's, as a plan document's is. */
 const sourceWord = (source: LoopGraphSource): "plan_doc" | "auto_planner" | "single" =>
   source === "single"
     ? "single"

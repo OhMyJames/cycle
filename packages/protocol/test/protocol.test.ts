@@ -26,6 +26,7 @@ import {
   LoopGraphActParamsSchema,
   LoopGraphActResultSchema,
   LoopGraphNodeSchema,
+  LoopGraphSourceSchema,
   LoopRunDetailSchema,
   LoopTicketDetailSchema,
   LoopTimelineStepSchema,
@@ -587,4 +588,9 @@ test("fsRead params accept optional scope ('cwd' or 'artifact') and reject unkno
       false,
     );
   }
+});
+
+test("a graph's source may be issue_body: one a person wrote in the work item's body (D23 N2)", () => {
+  expect(LoopGraphSourceSchema.parse("issue_body")).toBe("issue_body");
+  expect(LoopGraphSourceSchema.safeParse("somewhere").success).toBe(false);
 });

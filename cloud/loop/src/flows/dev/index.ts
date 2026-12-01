@@ -2,11 +2,11 @@
 // a dev run: the pull request and its guard, CI, the review, a conflict with the base, `node_modules` released while
 // waiting. What every run shares (the lock, the workers, the retries, the loop from phase to phase) is the engine's.
 
+import { preflightWithBodyGraph } from "../../body-graph.ts";
 import { CriteriaBook } from "../../criteria.ts";
 import { type Flow, type FlowHost, type StepResult, tail } from "../../engine/flow.ts";
-import { buildGraph } from "../../graph.ts";
+import { buildGraph, type TaskNodeSpec } from "../../graph.ts";
 import { readCiOnce } from "../../pr.ts";
-import { preflight } from "../../preflight.ts";
 import { DevStateSchema } from "../../store.ts";
 import type { Issue } from "../../types.ts";
 import { blockTicket, sendBack, ticketStillMine, ticketStillWanted } from "../ticket.ts";
@@ -26,6 +26,39 @@ import { verify } from "./verify.ts";
 /** What says the body is the one the criteria were read from. */
 const bodyHashOf = (issue: Issue): string =>
   new Bun.CryptoHasher("sha256").update(issue.description).digest("hex").slice(0, 16);
+
+/**
+ * D23 N2: when the run's graph came from the work item's body and the body now says another graph, the run's graph is
+ * replaced by it (a later revision). Whether it did. A graph from anywhere else is not touched by the body.
+ */
+const rereadBodyGraph = async (
+  host: FlowHost,
+  run: ReturnType<typeof asDev>,
+  pre: { graphSpecs?: TaskNodeSpec[]; graphSource?: "issue_body" },
+): Promise<boolean> => {
+  if (
+    !host.d.config.graphFromIssueBody ||
+    pre.graphSource !== "issue_body" ||
+    pre.graphSpecs === undefined
+  )
+    return false;
+  const stored = await host.d.store.loadGraph(run.key);
+  if (stored !== undefined && stored.source !== "issue_body") return false;
+  const asWritten = (specs: readonly TaskNodeSpec[]) =>
+    JSON.stringify(
+      specs.map((s) => [s.id, s.title, s.goal, s.dependsOn, s.verify, s.role ?? "dev"]),
+    );
+  const planned = stored?.nodes.filter((n) => n.origin === "planned" && n.role !== "qa") ?? [];
+  if (
+    stored !== undefined &&
+    asWritten(planned as unknown as TaskNodeSpec[]) === asWritten(pre.graphSpecs)
+  )
+    return false;
+  const built = buildGraph(run.key, "issue_body", pre.graphSpecs, host.d.clock.now().toISOString());
+  await host.d.store.saveGraph({ ...built, revision: (stored?.revision ?? 0) + 1 });
+  await host.d.store.event(run.key, "graph_reread", { nodes: built.nodes.length });
+  return true;
+};
 
 export const devFlow = (host: FlowHost): Flow => {
   const x: Dev = { h: host, kept: new Set(), greenSeen: new Map() };
@@ -84,7 +117,12 @@ export const devFlow = (host: FlowHost): Flow => {
       if (accepted.kind !== "dev") throw new Error(`a ${accepted.kind} work item is not a dev run`);
       const graph =
         accepted.graphSpecs !== undefined
-          ? buildGraph(issue.key, "plan_doc", accepted.graphSpecs, host.d.clock.now().toISOString())
+          ? buildGraph(
+              issue.key,
+              accepted.graphSource ?? "plan_doc",
+              accepted.graphSpecs,
+              host.d.clock.now().toISOString(),
+            )
           : undefined;
       // A dev run's `claimed` event stays as it always was: no `runKind`, which `stats` reads as dev.
       return {
@@ -207,7 +245,7 @@ export const devFlow = (host: FlowHost): Flow => {
       if (current.dev.fullFlowDocs.length > 0) return undefined;
       const hash = bodyHashOf(issue);
       if (current.dev.bodyHash === hash) return undefined;
-      const pre = preflight(issue, host.d.config);
+      const pre = preflightWithBodyGraph(issue, host.d.config);
       if (!pre.ok || pre.kind !== "dev") {
         const reasons = pre.ok ? ["工单不再是开发工单"] : pre.reasons;
         await sendBack(host, issue, reasons);
@@ -218,6 +256,17 @@ export const devFlow = (host: FlowHost): Flow => {
         verify,
       }));
       const sameCriteria = JSON.stringify(pre.specs) === JSON.stringify(stored);
+      // D23 N2: a graph written in the body is the person's: changed there, the run goes on from the new one.
+      const regraphed = await rereadBodyGraph(host, current, pre);
+      if (regraphed)
+        return {
+          run: {
+            ...current,
+            resumeFrom: "graph_plan",
+            dev: { ...current.dev, bodyHash: hash, bodyChanged: true, activeNodeId: null },
+          },
+          ...(sameCriteria ? {} : { book: CriteriaBook.fromSpecs(pre.specs) }),
+        };
       // A run begun before the hash was kept cannot say whether the prose changed: it adopts the hash.
       if (current.dev.bodyHash == null && sameCriteria)
         return { run: { ...current, dev: { ...current.dev, bodyHash: hash } } };
