@@ -6,7 +6,13 @@ import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { ConfigSchema } from "../src/config.ts";
 import { HARNESSES } from "../src/harnesses.ts";
 import { Daemon } from "../src/index.ts";
-import { type AgentHome, agentHomesOf, cleanStorage, readStorage } from "../src/storage.ts";
+import {
+  type AgentHome,
+  agentHomesOf,
+  CacheRemovals,
+  cleanStorage,
+  readStorage,
+} from "../src/storage.ts";
 import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { tempDir } from "./support.ts";
@@ -205,4 +211,59 @@ test("a turn that starts while it clears stops it: what is already gone stays go
     existsSync(join(home, p)),
   );
   expect(left.length).toBe(2);
+});
+
+test("a turn starting during measurement keeps the measured directory", async () => {
+  const home = join(dir, "fake");
+  await seed(home);
+  let busy = false;
+  const result = await cleanStorage(
+    homes(home),
+    dir,
+    "a0",
+    () => busy,
+    undefined,
+    async () => {
+      busy = true;
+      return 8192;
+    },
+  );
+  expect(result).toMatchObject({ cleaned: false, problem: "busy" });
+  expect(existsSync(join(home, ".bun/install/cache/pkg.tgz"))).toBe(true);
+});
+
+test("a prompt waits for removal already in flight on its agent", async () => {
+  const home = join(dir, "fake");
+  await seed(home);
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const cacheRemovals = new CacheRemovals(async () => {
+    entered.resolve();
+    await finish.promise;
+  });
+  const fake = fakeAgent();
+  const daemon = await Daemon.start({
+    dataDir: dir,
+    agents: [fake.definition],
+    cacheRemovals,
+    agentHomes: () => [{ agent: "fake", name: "Fake", home }],
+  });
+  try {
+    const c = await connectClient(daemon);
+    const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: dir });
+    const cleaning = c.agent.request("_cycle/storage/clean" as never, { agent: "fake" } as never);
+    await entered.promise;
+    const prompt = c.agent.request(methods.agent.session.prompt, {
+      sessionId,
+      prompt: [{ type: "text", text: "go" }],
+    });
+    await until(() => daemon.activity().some((a) => a.turn), "the daemon to accept the turn");
+    expect(fake.log.prompts).toHaveLength(0);
+    finish.resolve();
+    await Promise.all([prompt, cleaning]);
+    expect(fake.log.prompts).toHaveLength(1);
+  } finally {
+    finish.resolve();
+    await daemon.close();
+  }
 });

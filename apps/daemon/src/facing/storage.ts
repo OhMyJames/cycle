@@ -12,7 +12,9 @@ export const registerStorage = (app: Parameters<typeof cycleOn>[0], core: Core):
       (s) =>
         s.entry.agent === agent &&
         !s.closed &&
-        (s.entry.turnOpen === true ||
+        (s.preparing > 0 ||
+          s.starting !== undefined ||
+          s.entry.turnOpen === true ||
           s.status() === "running" ||
           s.status() === "requires_action" ||
           s.pending.size > 0 ||
@@ -25,6 +27,12 @@ export const registerStorage = (app: Parameters<typeof cycleOn>[0], core: Core):
         problem: "busy" as const,
         message: "A session of this agent is working. Clean up when it has finished.",
       };
-    return cleanStorage(core.agentHomes(), core.dataDir, params.agent, () => busy(params.agent));
+    return cleanStorage(
+      core.agentHomes(),
+      core.dataDir,
+      params.agent,
+      () => busy(params.agent),
+      core.cacheRemovals,
+    );
   });
 };

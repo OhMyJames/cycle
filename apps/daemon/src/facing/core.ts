@@ -37,7 +37,7 @@ import type { PluginService } from "../plugins.ts";
 import type { ModelProviders } from "../providers.ts";
 import type { SearchIndex } from "../search.ts";
 import type { Attachment, ClientConn, Pending, Session } from "../session.ts";
-import type { AgentHome } from "../storage.ts";
+import type { AgentHome, CacheRemovals } from "../storage.ts";
 import type { Terminals } from "../terminals.ts";
 import type { FolderTrust } from "../trust-file.ts";
 import type { WorktreeExecTracker } from "../worktree-exec.ts";
@@ -48,6 +48,7 @@ export type Core = {
   /** Where the daemon keeps its data, and each agent's home as it gives it (docs/protocol.md §16 "本地存储"). */
   readonly dataDir: string;
   readonly agentHomes: () => AgentHome[];
+  readonly cacheRemovals: CacheRemovals;
   readonly log: Logger;
   readonly agents: ReadonlyMap<string, AgentDefinition>;
   readonly store: LogStore;
