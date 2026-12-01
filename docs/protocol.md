@@ -62,7 +62,8 @@ ACP 方法和类型已对照 `@agentclientprotocol/sdk` 2.7.0 的 v2 稳定版 J
   "terminal": true,
   "selfUpdate": true,
   "selfUpdateDrain": true,
-  "worktreeExec": true
+  "worktreeExec": true,
+  "worktreeExecPrograms": true
 }
 ```
 
@@ -1510,7 +1511,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 为把 Loop 对代码目录的直接读写、验证命令执行与代码打包全部收口进 daemon,本节定义三个薄 L1 方法。schema 在 `@cycle/protocol`(`packages/protocol/src/worktree-exec.ts`),客户端方法为 `worktreeVerify()`、`worktreeGit()`、`worktreeContext()`。安全边界与设计取舍见决定笔记 [2026-11-30-loop-daemon-worktree-exec-and-bundle-boundary](../.agents/notes/2026-11-30-loop-daemon-worktree-exec-and-bundle-boundary.md)。
 
-**能力**:daemon 在 `initialize` 的 `_meta["cycle/capabilities"]` 中声明 `"worktreeExec": true` 才接受本节三个方法以及 `session/new` 的 `cycle/worktree.detach`。旧 daemon 未声明该能力时,客户端拒绝调用。
+**能力**:daemon 在 `initialize` 的 `_meta["cycle/capabilities"]` 中声明 `"worktreeExec": true` 才接受本节三个方法以及 `session/new` 的 `cycle/worktree.detach`。旧 daemon 未声明该能力时,客户端拒绝调用。另声明 `"worktreeExecPrograms": true` 的 daemon 接受 `install` 的 `argv`,并按「`bun` 加上执行机配置的 `executor.verifyPrograms`」放行验证与装依赖命令(见下);没声明的旧 daemon 会忽略 `argv`、照旧跑 `bun install`,所以客户端要用 `argv` 时必须先看这项能力。
 
 | 方法                      | 方向            | 参数 / 响应                                                       |
 | ------------------------- | --------------- | ----------------------------------------------------------------- |
@@ -1522,7 +1523,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 在指定受管 worktree 内执行单条白名单验证命令:
 
-- 参数:`{ cwd, runKey, argv: [string, ...string[]], timeoutMs }`。`runKey` 仅允许 `[A-Za-z0-9._-]{1,64}` 且不含 `..`;`cwd` 经 `realpath` 解析后必须是有效 git worktree(不能是主 checkout 根目录);daemon 侧仅校验可执行名 `argv[0] === "bun"`(保持与具体项目脚本解耦,由 Loop 的 `parseVerify` 负责收紧子命令语法);`timeoutMs` 为整数毫秒,范围 `1..14_400_000`(上限 240 分钟,与 Loop 的 `tuning.commandTimeoutMinutes` 一致,`_cycle/worktree/git` 的可选 `timeoutMs` 适用同一上限)。
+- 参数:`{ cwd, runKey, argv: [string, ...string[]], timeoutMs }`。`runKey` 仅允许 `[A-Za-z0-9._-]{1,64}` 且不含 `..`;`cwd` 经 `realpath` 解析后必须是有效 git worktree(不能是主 checkout 根目录);daemon 侧仅校验可执行名:`argv[0]` 必须在放行集合里。放行集合是 `bun`,在外连执行通道(§20)上再加上本机 `config.json` 的 `executor.verifyPrograms`;本机的桌面端连接只放行 `bun`(保持与具体项目脚本解耦,由 Loop 的 `parseVerify` 负责收紧子命令语法;放行哪些程序是执行机主人的决定,控制面改不了);`timeoutMs` 为整数毫秒,范围 `1..14_400_000`(上限 240 分钟,与 Loop 的 `tuning.commandTimeoutMinutes` 一致,`_cycle/worktree/git` 的可选 `timeoutMs` 适用同一上限)。
 - 隔离执行:`HOME` 设为 `<dataDir>/executor-home/<runKey>`(模式 `0700`;daemon 内部 git / 无 `runKey` 的 install 使用独立的 `<dataDir>/executor-internal/{git-home,install-home}`,与客户端 `runKey` 命名空间完全隔离),共享缓存指向 `<dataDir>/executor-cache/{bun,ms-playwright,electron}`,环境变量严格清洗(仅保留基础 `PATH`、`LANG`、`LC_ALL`、`TERM`、`TMPDIR`、`TZ`、`CI=1` 及上述缓存路径,绝不含宿主凭据、网关令牌或 agent 登录目录)。进程在独立进程组启动,超时发送 `SIGTERM` → `SIGKILL` 回收整组子进程;正常退出后若有后台孙进程继续占用 stdout/stderr,等待宽限期后保留已读尾部输出并回收整个进程组。daemon 追踪所有在途的 `_cycle/worktree/verify` 与 `_cycle/worktree/git` 进程组,计入 `activity()` 并阻止自动更新切换(`quietForUpdate` / `drainedForUpdate`);发起连接断开或 daemon 关闭时立即终止其进程组,若响应仍能送出则返回可重试的 `DaemonStopped`(`-32018`)错误。
 - 响应:`{ code, output, timedOut }`,`output` 按上限截断并脱敏。
 
@@ -1542,7 +1543,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
   - `node_modules_dirs` `{cwd, timeoutMs?}` → `{op, ok: true, dirs} | {op, ok: false, reason: "status_failed" | "dirty" | "list_failed"}`
   - `has_commit` `{repoRoot, sha?, ref?, timeoutMs?}` → `{op, exists, refSha: string | null, isAncestor?}`:查询 `sha` 是否已在仓库中,并返回 `ref`(默认 `refs/remotes/origin/main`)的当前 SHA;当 `sha` 与 `refSha` 均存在时同时返回 `isAncestor`(`sha` 是否为 `refSha` 的祖先),供控制面计算最小增量 bundle 并避免回卷已领先的远端引用。
 - **工作区维护**:
-  - `install` `{cwd, runKey?, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`:在隔离 `HOME` 与共享缓存下运行 `bun install`。
+  - `install` `{cwd, runKey?, argv?, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`:在隔离 `HOME` 与共享缓存下运行 `bun install`;带 `argv`(声明了 `worktreeExecPrograms` 的 daemon)时改为运行这条 argv,`argv[0]` 按 `_cycle/worktree/verify` 同一放行集合校验,不在集合里以 `command_not_allowed` 拒绝。`argv[0]` 为 `uv` 时 `UV_CACHE_DIR` 指向共享缓存 `<dataDir>/executor-cache/uv`。
   - `release_node_modules` `{cwd, dirs, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
   - `checkpoint` `{cwd, message, timeoutMs?}` → `{op, committed}`
   - `remove` `{repoRoot, worktree, branches, force?, runKey?, contextScope?, timeoutMs?}` → `{op, status: "removed" | "dirty" | "failed"}`:移除受管 worktree 和本地分支,并一并清理 `<dataDir>/executor-home/<runKey>` 与关联 context 目录;`branches` 仅允许该 worktree 自身检出的分支或其对应的 `worktree-<worktree相对路径>` 分支,其它分支(含其它 worktree 的 `worktree-*` 分支)一律以 `-32602`(`invalid_path`)拒绝。
@@ -1592,6 +1593,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
   - `gatewayUrl`:网关基础地址(沿用 §18 `GatewayBaseUrlSchema`:仅允许 `https:` 或回环 `http:`,不含 query/fragment/凭据,去末尾 `/`)。
   - `token` / `tokenFile`:管理员经网关 MCP `mint_executor_token` 签发的 `cyc_gw_` 专用执行令牌(带 `loop:executor` scope)。省略两者时默认读取 `<dataDir>/executor.token`;读取 `tokenFile` 前自动收紧为 `0600`。
   - `repos`:可选的 `<owner>/<repo>` → 本机绝对路径映射表,键名须为合法仓库 slug(不含 `..` 或保留名)。
+  - `verifyPrograms`:可选的程序名列表(如 `["uv"]`),在 `bun` 之外允许云端 Loop 经 §19 运行的程序。每项是不带 `/` 的裸程序名;`sh`、`bash`、`zsh`、`env`、`sudo`、`xargs`、`python`、`python3` 不接受(它们能转手运行任意命令),配置不合法时 daemon 启动报错。只作用于外连执行通道。
 - `<dataDir>/executor.token` 以及显式配置的 `executor.tokenFile` 均列入 `protectedFiles`(当 `config.executor` 启用时,`config.json` 亦加入 Agent 的 `denyRead` 且 Claude 启用 `sandboxDenied`),禁止向任何 Agent 暴露;令牌不进日志、不进错误消息、不进 Agent 环境变量。
 
 ### 传输与重连

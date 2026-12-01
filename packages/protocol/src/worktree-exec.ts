@@ -118,13 +118,16 @@ const doneResult = <Op extends string>(op: Op) =>
 
 // ---- _cycle/worktree/verify ----
 
+/** A command as argv: a program and at most 127 arguments. */
+const VerifyArgvSchema = z
+  .tuple([z.string().min(1).max(256)])
+  .rest(z.string().max(4096))
+  .refine((argv) => argv.length <= 128, "Too many arguments");
+
 export const WorktreeVerifyParamsSchema = z.object({
   cwd: WorktreePathSchema,
   runKey: RunKeySchema,
-  argv: z
-    .tuple([z.string().min(1).max(256)])
-    .rest(z.string().max(4096))
-    .refine((argv) => argv.length <= 128, "Too many arguments"),
+  argv: VerifyArgvSchema,
   timeoutMs: TimeoutMsSchema,
 });
 export type WorktreeVerifyParams = z.input<typeof WorktreeVerifyParamsSchema>;
@@ -208,6 +211,8 @@ export const WorktreeGitParamsSchema = z.discriminatedUnion("op", [
     op: z.literal("install"),
     cwd: WorktreePathSchema,
     runKey: RunKeySchema.optional(),
+    /** The install command instead of `bun install`, checked like a verify command; only a daemon with `worktreeExecPrograms` reads it. */
+    argv: VerifyArgvSchema.optional(),
     timeoutMs: TimeoutMsSchema.optional(),
   }),
   z.object({

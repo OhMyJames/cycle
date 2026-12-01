@@ -452,7 +452,7 @@ export class Daemon {
   acceptExecutor(
     stream: Stream,
     repos?: Readonly<Record<string, string>>,
-    options?: { onInitialized?: () => void },
+    options?: { onInitialized?: () => void; verifyPrograms?: readonly string[] | undefined },
   ): { closed: Promise<void>; close: () => void } {
     const holder: { value?: ClientConn } = {};
     const resolver = new ExecutorRepoResolver({ dataDir: this.#dataDir, repos });
@@ -467,12 +467,15 @@ export class Daemon {
   acceptExecutorApp(
     clientApp: ClientApp,
     repos?: Readonly<Record<string, string>>,
+    options?: { verifyPrograms?: readonly string[] | undefined },
   ): { closed: Promise<void>; close: () => void } {
     const holder: { value?: ClientConn } = {};
     const resolver = new ExecutorRepoResolver({ dataDir: this.#dataDir, repos });
-    return this.#register(holder, executorFacing(this.#core, holder, resolver).connect(clientApp), {
-      executor: true,
-    });
+    return this.#register(
+      holder,
+      executorFacing(this.#core, holder, resolver, options).connect(clientApp),
+      { executor: true },
+    );
   }
 
   #register(

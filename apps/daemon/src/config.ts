@@ -24,6 +24,18 @@ export const TERMINAL_DEFAULTS = {
  * hands an agent nothing it was not told to (AGENTS.md), because its own environment holds keys that
  * override a user's login and bill an API.
  */
+/** Programs an executor may not allow for the Loop: each of them runs any command it is handed (`executor.verifyPrograms`). */
+const UNSAFE_PROGRAMS: ReadonlySet<string> = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "env",
+  "sudo",
+  "xargs",
+  "python",
+  "python3",
+]);
+
 export const ConfigSchema = z.object({
   agy: z
     .object({
@@ -154,6 +166,18 @@ export const ConfigSchema = z.object({
       tokenFile: z.string().startsWith("/").optional(),
       /** Optional mapping from `<owner>/<repo>` slug to a local git repository root. */
       repos: z.record(z.string(), z.string().startsWith("/")).optional(),
+      /**
+       * Programs the cloud Loop may run here besides `bun`, for verification and install (docs/protocol.md §19, §20):
+       * the machine's owner decides, never the control plane. Bare names only; none that runs whatever it is given.
+       */
+      verifyPrograms: z
+        .array(
+          z
+            .string()
+            .regex(/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/, "a bare program name, without a path")
+            .refine((name) => !UNSAFE_PROGRAMS.has(name), "runs whatever it is given"),
+        )
+        .optional(),
     })
     .refine(
       (cfg) =>

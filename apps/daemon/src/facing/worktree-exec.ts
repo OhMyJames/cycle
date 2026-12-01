@@ -9,6 +9,8 @@ export type WorktreeExecGuard = {
   resolveRepoRoot?: (raw: string) => Promise<string>;
   /** Validates a worktree `cwd` stays inside the executor's managed repositories. */
   checkWorktreeCwd?: (raw: string) => Promise<string>;
+  /** The executor owner's programs besides `bun` (`executor.verifyPrograms`); none on any other connection. */
+  programs?: readonly string[] | undefined;
 };
 
 export const registerWorktreeExec = (
@@ -27,6 +29,7 @@ export const registerWorktreeExec = (
       {
         tracker: core.worktreeExec,
         connectionId: me().id,
+        programs: guard.programs,
       },
     );
   });
@@ -40,6 +43,7 @@ export const registerWorktreeExec = (
     return runWorktreeGit(core.dataDir, resolved, {
       tracker: core.worktreeExec,
       connectionId: me().id,
+      programs: guard.programs,
     });
   });
   cycle(worktreeContext, async (params) => {
