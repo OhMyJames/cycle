@@ -59,15 +59,7 @@ export const registerAttach = (
       } else throw new RpcError(INVALID_PARAMS, "Unknown replayFrom", { replayFrom: raw });
     }
     const conn = me();
-    for (const old of session.attachments) {
-      if (old.conn === conn) {
-        old.detach();
-        session.attachments.delete(old);
-      }
-    }
-    const attachment: Attachment = { conn, ready: false, detach: () => {} };
-    session.attachments.add(attachment);
-    session.lastActive = core.now();
+    const attachment = session.attach(conn, core.now());
     try {
       const { detach } = await attach(
         session.log,
@@ -85,9 +77,10 @@ export const registerAttach = (
           await conn.notify(SESSION_UPDATE, { sessionId: session.id, update: session.snapshot() });
         },
       );
-      attachment.detach = detach;
+      if (session.attachments.has(attachment)) attachment.detach = detach;
+      else detach();
     } catch (error) {
-      session.attachments.delete(attachment);
+      session.detach(attachment);
       throw error;
     }
     // Requests still waiting from before are asked of this client too.

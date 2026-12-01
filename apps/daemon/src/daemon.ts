@@ -139,6 +139,7 @@ import {
 } from "./terminals.ts";
 import { checkToolResult } from "./tool-result.ts";
 import { FolderTrust, realFolder, within } from "./trust-file.ts";
+import { TurnScheduler } from "./turn-scheduler.ts";
 import { type Activity, isUserMessage, opensOrEndsTurn, turnLeftOpen } from "./turns.ts";
 import { WorktreeExecTracker } from "./worktree-exec.ts";
 import { worktreeHost } from "./worktree-host.ts";
@@ -272,6 +273,25 @@ export class Daemon {
   readonly #clients: Clients;
   /** What the client-facing modules reach of the daemon (src/facing/). */
   readonly #core: Core;
+  readonly #turns = new TurnScheduler({
+    draining: () => this.#draining,
+    returnStale: (session) => this.#returnStale(session),
+    markPrompted: (session, title) =>
+      this.#remember(
+        session,
+        { prompted: true, ...(title !== undefined && { title, titleFromAgent: true }) },
+        false,
+      ),
+    docVersion: (session, path) => this.#docs.versionOrUndefined(this.#cwdOf(session.id), path),
+    changed: () => this.#changed(),
+    publish: (session) => this.#publishQueue(session),
+    steer: (session, prompt) => this.#steer(session, prompt),
+    send: (session, prompt) => this.#send(session, prompt),
+    failed: (session, error) => this.#promptFailed(session, error),
+    returnFailed: (session) => this.#returnQueue(session, "error"),
+    abandonDoc: (session, job) =>
+      this.#answerDoc(session, job, "cancelled", "Taken back before the agent started on this."),
+  });
   /** The latest plan usage each agent told, since the daemon started (docs/protocol.md §8 "套餐用量"). */
   readonly #planUsage = new Map<string, PlanUsage>();
   /** The same, limit by limit, with when each was told: what a newer word replaces. */
@@ -625,7 +645,7 @@ export class Daemon {
       const status = session.status();
       if (status !== "idle" && status !== "stopped") continue;
       if (this.#turnInProgress(session)) continue;
-      this.#dispatchNext(session);
+      this.#turns.dispatchNext(session);
     }
   }
 
@@ -638,16 +658,16 @@ export class Daemon {
       if (entry.queued !== true || this.#closing) continue;
       try {
         const session = await this.#session(id);
-        if (session.closed || !session.queue.some((e) => e.hold === "update")) continue;
-        const held = session.queue.filter((e) => e.hold === "update");
-        session.queue = session.queue.filter((e) => e.hold !== "update");
-        this.#returnQueue(session, "interrupted", true);
-        session.queue = [...held, ...session.queue];
-        this.#log.info("held_prompts_resumed", { session: id, count: held.length });
+        if (session.closed) continue;
+        const count = session.queue.resumeUpdate(() =>
+          this.#returnQueue(session, "interrupted", true),
+        );
+        if (!count) continue;
+        this.#log.info("held_prompts_resumed", { session: id, count });
         // A prompt that came in while the session was loading has started a turn: the held ones go after it.
         const status = session.status();
         if ((status !== "idle" && status !== "stopped") || this.#turnInProgress(session)) continue;
-        this.#dispatchNext(session);
+        this.#turns.dispatchNext(session);
       } catch (error) {
         this.#log.warn("held_prompts_resume_failed", { session: id, error: errorText(error) });
       }
@@ -749,14 +769,7 @@ export class Daemon {
     this.#auth.onConnectionClosed(conn.id);
     this.#lastClientAt = this.#now();
     for (const session of this.#sessions.values()) {
-      for (const attachment of [...session.attachments]) {
-        if (attachment.conn === conn) {
-          attachment.detach();
-          session.attachments.delete(attachment);
-          // Nobody watching from now: the idle time starts here, not from the last record.
-          session.lastActive = this.#now();
-        }
-      }
+      session.disconnect(conn, this.#now());
       if (session.returnOwner?.conn === conn && !session.returnOwner.acknowledging) {
         session.returnOwner = undefined;
         this.#offerReturn(session);
@@ -1675,7 +1688,7 @@ export class Daemon {
     if (session.queue.length === 0) return;
     // Draining starts no new turn: what waits stays, for after the switch.
     if (stopReason === "end_turn" && this.#draining) return;
-    if (stopReason === "end_turn") this.#dispatchNext(session);
+    if (stopReason === "end_turn") this.#turns.dispatchNext(session);
     else this.#returnQueue(session, stopReason === "cancelled" ? "cancelled" : "error");
   }
 
@@ -1693,7 +1706,7 @@ export class Daemon {
         const parsed = QueueUpdateSchema.safeParse(record.data);
         if (!parsed.success) continue;
         const { entries, returnId, returned, reason } = parsed.data;
-        session.queue = entries;
+        session.queue.restore(entries);
         if (returnId && returned && reason)
           session.returns.set(returnId, { returned, reason, durable: true });
       }
@@ -1719,8 +1732,8 @@ export class Daemon {
       kind: "update",
       data: {
         sessionUpdate: QUEUE_UPDATE,
-        entries: [...session.queue],
-        ...(session.queue.some((e) => e.hold === "update") ? { hold: "update" } : {}),
+        entries: session.queue.snapshot(),
+        ...(session.queue.holdsUpdate ? { hold: "update" } : {}),
         ...(back !== undefined ? back : {}),
       },
     }).then((written) => {
@@ -1741,8 +1754,9 @@ export class Daemon {
       return;
     }
     // A comment on a document is not handed back to a box to be typed again: it is told it was not done.
-    const returned = session.queue.filter((e) => e.doc === undefined);
-    for (const e of session.queue)
+    const entries = session.queue.takeAll();
+    const returned = entries.filter((e) => e.doc === undefined);
+    for (const e of entries)
       if (e.doc !== undefined)
         this.#answerDoc(
           session,
@@ -1752,7 +1766,6 @@ export class Daemon {
             ? "Stopped before the agent started on this."
             : "This was not given to the agent.",
         );
-    session.queue = [];
     session.heldReason = undefined;
     if (returned.length === 0) {
       void this.#publishQueue(session);
@@ -1780,7 +1793,7 @@ export class Daemon {
         sessionId: session.id,
         update: {
           sessionUpdate: QUEUE_UPDATE,
-          entries: [...session.queue],
+          entries: session.queue.snapshot(),
           returnId,
           returned,
           reason,
@@ -1819,39 +1832,8 @@ export class Daemon {
     const status = session.status();
     if (status !== "idle" && status !== "stopped") return;
     // Held for the update: it is sent after the switch, not handed back.
-    if (session.queue.some((e) => e.hold === "update")) return;
+    if (session.queue.holdsUpdate) return;
     this.#returnQueue(session, session.heldReason ?? "interrupted", true);
-  }
-
-  /** The oldest queued prompt goes to the agent, as the turn before it ended well. */
-  #dispatchNext(session: Session): void {
-    const next = session.queue.shift();
-    if (next === undefined) return;
-    this.#publishQueue(session);
-    session.agentState = "running";
-    // A new turn: its end, or its failure, is to be put on record (the one before left this set).
-    session.turnEnded = false;
-    session.turnDoc =
-      next.doc === undefined
-        ? undefined
-        : {
-            job: next.doc,
-            said: new Map(),
-            lastId: undefined,
-            before: this.#docs.versionOrUndefined(this.#cwdOf(session.id), next.doc.path),
-          };
-    // The document as it is before the agent starts on it: what is compared when the turn ends.
-    const sent =
-      session.turnDoc === undefined
-        ? this.#send(session, asPrompt(next.prompt))
-        : session.turnDoc.before.then(() => this.#send(session, asPrompt(next.prompt)));
-    sent.catch((error: unknown) => {
-      this.#promptFailed(session, error);
-      // It did not go, and what was behind it must not go past it: all of it is handed back, in order. A comment on a
-      // document is not: the failure has been written to it (`promptFailed`), and it is not the person's to type again.
-      if (next.doc === undefined) session.queue.unshift(next);
-      this.#returnQueue(session, "error");
-    });
   }
 
   /** A prompt that could not be given to the agent: a turn that ended in failure is a turn end like any other, on record, so the session shows as unread. */
@@ -1991,7 +1973,6 @@ export class Daemon {
     this.#log.error("history_write_failed", { session: session.id, error: errorText(error) });
     session.historyError = error instanceof Error ? error.message : String(error);
     for (const pending of [...session.pending.values()]) {
-      pending.settled = true;
       session.pending.delete(pending.requestId);
       pending.resolve(pending.cancelled);
       this.#tellResolved(session, pending, pending.cancelled);
@@ -2186,7 +2167,6 @@ export class Daemon {
       cancelled: how.cancelled,
       answer: how.answer,
       params: clientParams,
-      settled: false,
       asked: new Set(),
       resolve,
     };
@@ -2199,7 +2179,6 @@ export class Daemon {
       data: { requestId, method, params: clientParams },
     });
     if (!written) {
-      pending.settled = true;
       session.pending.delete(requestId);
       return how.cancelled;
     }
@@ -2253,7 +2232,7 @@ export class Daemon {
 
   /** Asks one client, once. The first answer from any client settles it. */
   #offer(session: Session, pending: Pending, attachment: Attachment): void {
-    if (pending.settled || pending.asked.has(attachment)) return;
+    if (!session.pending.has(pending.requestId) || pending.asked.has(attachment)) return;
     if (pending.method === ELICITATION && !attachment.conn.elicitation) return;
     pending.asked.add(attachment);
     attachment.conn
@@ -2270,10 +2249,8 @@ export class Daemon {
   }
 
   #settle(session: Session, pending: Pending, outcome: unknown, by?: Attachment): void {
-    if (pending.settled) return;
-    pending.settled = true;
     const before = session.status();
-    session.pending.delete(pending.requestId);
+    if (!session.pending.delete(pending.requestId)) return;
     this.#stateChanged(session, before);
     // The session is no longer waiting on the owner: the list says so (the agent may say nothing).
     this.#changed();
@@ -2412,7 +2389,6 @@ export class Daemon {
     const writes: Promise<boolean>[] = [];
     const before = session.status();
     for (const pending of [...session.pending.values()]) {
-      pending.settled = true;
       session.pending.delete(pending.requestId);
       writes.push(
         this.#write(session, { kind: "aborted", data: { requestId: pending.requestId } }),
@@ -2531,8 +2507,7 @@ export class Daemon {
       definition: (id) => this.#definition(id),
       session: (sessionId) => this.#session(sessionId),
       cwdOf: (sessionId) => this.#cwdOf(sessionId),
-      abandonDoc: (session, job) =>
-        this.#answerDoc(session, job, "cancelled", "Taken back before the agent started on this."),
+      turns: this.#turns,
       watch: (session) => this.#watch(session),
       startAgent: (session, create) => this.#startAgent(session, "new", create),
       ensureAgent: (session) => this.#ensureAgent(session),
@@ -2542,10 +2517,6 @@ export class Daemon {
       write: (session, record) => this.#write(session, record),
       remember: (session, patch, announce) => this.#remember(session, patch, announce),
       changed: () => this.#changed(),
-      send: (session, prompt) => this.#send(session, prompt),
-      steer: (session, prompt) => this.#steer(session, prompt),
-      promptFailed: (session, error) => this.#promptFailed(session, error),
-      publishQueue: (session, back) => this.#publishQueue(session, back),
       returnQueue: (session, reason, force) => this.#returnQueue(session, reason, force),
       draining: () => this.#draining,
       returnStale: (session) => this.#returnStale(session),
