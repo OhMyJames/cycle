@@ -19,6 +19,7 @@ import {
   MAX_QUESTIONS,
   type PlanningConfig,
   type Priority,
+  workItemKeysIn,
 } from "./types.ts";
 
 /** What triage decides about a candidate. 能做 and 要拆 are shaped; 要问 is asked about; 不适合 is left alone. */
@@ -284,8 +285,7 @@ export const parseTriage = (text: string): TriageReply => {
                 return { text: line, value: null };
               }
             }),
-    order:
-      order === null ? null : Array.from(order.matchAll(/[A-Za-z][A-Za-z0-9]*-\d+/g), (m) => m[0]),
+    order: order === null ? null : workItemKeysIn(order),
   };
 };
 

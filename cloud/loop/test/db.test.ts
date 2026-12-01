@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CriteriaBook } from "../src/criteria.ts";
@@ -702,6 +702,14 @@ test("single loop.db isolates project-scoped tables by project_key while sharing
   expect((await storeB.plans()).map((p) => p.id)).toEqual([roundId]);
   expect(storeA.planBodiesDir(roundId)).toBe(join(dir, "plans", "PROJ_A", roundId, "bodies"));
   expect(storeB.planBodiesDir(roundId)).toBe(join(dir, "plans", "PROJ_B", roundId, "bodies"));
+  // A cloud Project's work items carry its team prefix; the body is still one file in the round's dir.
+  await storeA.writePlanBody(roundId, "infra.CYC-521", "body");
+  expect(await readFile(join(storeA.planBodiesDir(roundId), "infra.CYC-521.md"), "utf8")).toBe(
+    "body",
+  );
+  await expect(storeA.writePlanBody(roundId, "../CYC-1", "x")).rejects.toThrow(
+    "not a work item key",
+  );
 
   await storeA.savePlanIndex({
     open: roundId,
