@@ -92,8 +92,33 @@ sudo visudo -cf /etc/sudoers.d/cycle-deploy
    - 同步更新后的 `deploy/gateway/compose.yaml`（内存上限 `512m`）与 `deploy/gateway/deploy.sh`（双库热备）到 `infra-sgp`，合入 PR 触发 `gateway-deploy.yml` 发布新 `cycle-gateway`。
 2. **初始化 `/opt/cycle-gateway/data/loop/` 并重启网关**：
    - Project 不再写 `loop.json`：网关启动后，管理员通过 `/gateway/mcp` 的 `create_project` 关联 itsaplan 项目（如 `infra.CYC`），把旧 `loop.json` 里该项目除 `repoRoot`、`stateDir`、`workspaceMode`、`planKey`、`planUrl`、`repo.url`、`repo.forge`、`repo.token` 之外的字段原样放进 `settings`；再用 `add_project_member` 加成员。需要全局 `maxConcurrent` 时，在 `/opt/cycle-gateway/data/loop/loop.json`（`10001:10001`，`0600`）里只写这一项。若 `loop.json` 里仍有旧格式的 `projects`，网关启动时会一次性导入库中（成员为空）并把它们从文件里删掉。
-   - **先停旧 Loop、先导历史，再建 Project**:`create_project` 一执行，Loop 立即开始做这个项目的工单。所以必须先确认笔记本上的旧 Loop 已经停了，并按 CYC-616 把旧 `loop.db` 的历史导入，然后才能 `create_project` 建 `infra.CYC`。否则可能两个 Loop 同时做 CYC，或者做到一半的工单在云端找不到记录。
-   - 不要直接把旧 `loop.db` 拷进 `/opt/cycle-gateway/data/loop/loop.db`:旧库里的记录没有 `project_key`,拷进来后云端读不到，历史等于丢了。历史导入走 CYC-616。
+   - **先停旧 Loop、先导历史，再建 Project**:`create_project` 一执行，Loop 立即开始做这个项目的工单。所以必须先确认笔记本上的旧 Loop 已经停了，并按下面的「导入旧 Loop 的历史」做完，然后才能 `create_project` 建 `infra.CYC`。否则可能两个 Loop 同时做 CYC，或者做到一半的工单在云端找不到记录。导入命令发现这个 Project 已经建了会拒绝。
+   - 不要直接把旧 `loop.db` 拷进 `/opt/cycle-gateway/data/loop/loop.db`:旧库里的记录没有 `project_key`,拷进来后云端读不到，历史等于丢了。
+   - **导入旧 Loop 的历史（CYC-616）**：网关的 `import-loop-db` 命令把一个独立运行的旧 Loop 的 `loop.db` 作为一个 Project 并进云上的库，写上 `project_key`，然后把这个 Project 在新旧两边读出来逐项比对（执行记录、事件、统计、计划等），不一致就整体回滚。机器、租约、槽位这些运行时的表不导入。
+     1. 旧 Loop 要先把手上的活收尾：执行记录只能是完成（`done`）或阻塞（`blocked`），也不能有没结束的规划轮次。否则命令拒绝，并列出是哪些。可以等它们做完，也可以先阻塞。阻塞的执行记录会放下旧机器上的工作区、分支和会话；人放回 Todo 后，它在云端从头开始。
+     2. 停掉旧 Loop，在笔记本上用 SQLite 自己的备份做一份完整副本，传到 `infra-sgp`。不要直接拷正在用的文件：旁边有没写回的 `-wal` 时，命令会拒绝。
+
+        ```bash
+        sqlite3 <旧 Loop 的 stateDir>/loop.db ".backup /tmp/cyc-loop.db"
+        scp /tmp/cyc-loop.db infra-sgp:/tmp/cyc-loop.db
+        ```
+     3. 在 `infra-sgp` 上把副本交给容器用户，停网关，先备份云上的库，再导入，最后启动网关。Project key 必须和之后 `create_project` 用的完全一样（这里是 `infra.CYC`），不然导进去的历史还是看不到。
+
+        ```bash
+        sudo install -d -o 10001 -g 10001 -m 0700 /opt/cycle-gateway/import
+        sudo install -o 10001 -g 10001 -m 0600 /tmp/cyc-loop.db /opt/cycle-gateway/import/loop.db
+        rm /tmp/cyc-loop.db
+        cd /opt/cycle-gateway
+        sudo docker compose --env-file image.env stop cycle-gateway
+        sudo cp -a data/loop "backups/loop-before-import-$(date -u +%Y%m%dT%H%M%SZ)"
+        sudo docker compose --env-file image.env run --rm --no-deps \
+          -v /opt/cycle-gateway/import:/import:ro \
+          cycle-gateway import-loop-db /import/loop.db infra.CYC
+        sudo docker compose --env-file image.env start cycle-gateway
+        ```
+
+        成功时打印每张表导入的条数，以及哪些阻塞的执行记录放下了旧机器。被拒绝时打印原因，云上的库不变。同一个 Project 导过一次以后再导会被拒绝。
+     4. 导入成功后删掉 `/opt/cycle-gateway/import/`,再 `create_project`。
    - 重启 `cycle-gateway` 并确认 `curl -fsS http://127.0.0.1:18170/gateway/health` 返回 `{"ok":true}`。
 3. **签发执行器令牌并接入常驻算力机 `daemon`**：
    - 管理员通过 `/gateway/mcp` 调用 `mint_executor_token` 生成专用执行令牌（`loop:executor` scope）。

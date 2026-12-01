@@ -21,6 +21,11 @@ export {
   TuningSchema,
 } from "./config-file.ts";
 export { DB_FILE, openDb } from "./db/db.ts";
+export {
+  importProjectDb,
+  ProjectImportRefused,
+  type ProjectImportResult,
+} from "./db/import-project.ts";
 export { SqliteStore } from "./db/store.ts";
 export {
   createGate,
