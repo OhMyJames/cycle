@@ -1,4 +1,9 @@
-type PackagedReadyResult = { ok: true } | { ok: false; reason: string };
+export type PackagedReadyResult = { ok: true } | { ok: false; reason: string };
+
+export type PackagedRunDecision =
+  | { action: "run" }
+  | { action: "skip"; reason: string }
+  | { action: "fail"; reason: string };
 
 type PackagedReadyDeps = {
   platform?: NodeJS.Platform | string;
@@ -44,4 +49,18 @@ export const packagedReady = (deps: PackagedReadyDeps = {}): PackagedReadyResult
   }
 
   return { ok: false, reason: `不支持的平台: ${platform}` };
+};
+
+export const packagedRun = (
+  env: Record<string, string | undefined>,
+  ready: PackagedReadyResult,
+): PackagedRunDecision => {
+  if (ready.ok) {
+    return { action: "run" };
+  }
+  const target = env.CYCLE_PACKAGED_APP;
+  if (target !== undefined && target !== "") {
+    return { action: "fail", reason: `要测打包应用,但${ready.reason}` };
+  }
+  return { action: "skip", reason: ready.reason };
 };
