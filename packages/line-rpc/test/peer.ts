@@ -33,11 +33,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     send({ id: `q${msg.id}`, method: msg.params?.method, params: {} });
   } else if (msg.method === "separators") {
     // Raw U+2028 and U+2029 inside a string, as serde_json writes them: still one line.
-    const text = "a" + String.fromCharCode(0x2028) + "b" + String.fromCharCode(0x2029) + "c";
-    process.stdout.write('{"id":' + msg.id + ',"result":"' + text + '"}\n');
+    const text = `a${String.fromCharCode(0x2028)}b${String.fromCharCode(0x2029)}c`;
+    process.stdout.write(`{"id":${msg.id},"result":"${text}"}\n`);
   } else if (msg.method === "no newline") {
     // A whole answer that only lacks its newline, then the end of the output.
-    process.stdout.write('{"id":' + msg.id + ',"result":"last"}');
+    process.stdout.write(`{"id":${msg.id},"result":"last"}`);
     process.exit(0);
   } else if (msg.method === "exit") process.exit(3);
   else if (msg.method === "partial") {

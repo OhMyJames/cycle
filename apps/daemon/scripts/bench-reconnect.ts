@@ -28,7 +28,7 @@ try {
   );
   await Bun.write(
     join(dir, "sessions", `${sessionId}.jsonl`),
-    Array.from({ length: count }, (_, i) =>
+    `${Array.from({ length: count }, (_, i) =>
       JSON.stringify({
         seq: i + 1,
         ts,
@@ -39,7 +39,7 @@ try {
           content: { type: "text", text: "x".repeat(128) },
         },
       }),
-    ).join("\n") + "\n",
+    ).join("\n")}\n`,
   );
   const daemon = await Daemon.start({ dataDir: dir, agents: [] });
   const server = await listenUnix({ path, onConnection: ({ stream }) => daemon.accept(stream) });
