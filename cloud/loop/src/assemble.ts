@@ -176,6 +176,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     dryRun,
     verification: file.verification ?? null,
     autoMerge: file.repo?.autoMerge ?? true,
+    moveToDoneOnMerge: file.delivery?.moveToDoneOnMerge ?? false,
   };
   // D23 N3: a GitLab Project made before the switch did not say; it keeps merging as it did, and the log says so.
   if (file.repo?.forge === "gitlab" && file.repo.autoMerge === undefined)

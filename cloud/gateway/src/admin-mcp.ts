@@ -45,7 +45,7 @@ const Forge = z.enum(["github", "gitlab"]);
 const Secret = z.string().trim().min(1).max(4096);
 const Settings = z.record(z.string(), z.unknown());
 const SETTINGS_HELP =
-  "settings: every other loop setting as written in a loop.json entry (devAgent, qaAgent, reviewAgent, models and efforts, workers, research, design, planning, prReview, operator, concurrency, tuning, daemonUpdateHoldMinutes, autoLabel, featureType, bugType, repo.mergeMethod, repo.ciChecks, repo.autoMerge (required for a new GitLab Project: false leaves the merge to a person), verification); left out means the defaults.";
+  "settings: every other loop setting as written in a loop.json entry (devAgent, qaAgent, reviewAgent, models and efforts, workers, research, design, planning, prReview, operator, concurrency, tuning, daemonUpdateHoldMinutes, autoLabel, featureType, bugType, repo.mergeMethod, repo.ciChecks, repo.autoMerge (required for a new GitLab Project: false leaves the merge to a person), verification, delivery.moveToDoneOnMerge); left out means the defaults.";
 
 /**
  * D4.2 / D23 N3: a new GitLab Project must say whether the Loop merges (`settings.repo.autoMerge`). One made before

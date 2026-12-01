@@ -240,6 +240,14 @@ export const ConfigFileSchema = z.object({
   operator: OperatorSchema.optional(),
   /** Role slots and lease timing for node scheduling (CYC-575). */
   concurrency: ConcurrencySchema.optional(),
+  /** D8: what the loop does after it hands a work item over. */
+  delivery: z
+    .object({
+      /** Move a work item from In Review to Done once its merge request is merged. Left out means off. */
+      moveToDoneOnMerge: z.boolean().default(false),
+    })
+    .strict()
+    .optional(),
   /** The Project's own install, gate and acceptance commands (D5). Left out: the bun rules. */
   verification: VerificationSchema.optional(),
 });
