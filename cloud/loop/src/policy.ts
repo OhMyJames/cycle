@@ -9,6 +9,7 @@
 
 import { posix } from "node:path";
 import type { PermissionAnswer } from "@cycle/client";
+import { restAllowed, type Verification } from "./verify-rules.ts";
 
 export type Role =
   | "dev"
@@ -153,7 +154,7 @@ const GIT_READ = ["status", "diff", "log", "show", "rev-parse", "ls-files"];
 /** What a research session may run besides `READ_ONLY` and `GIT_READ`. */
 const RESEARCH_READ = ["du", "find", "stat", "file"];
 
-type CommandShape = {
+export type CommandShape = {
   argv: readonly string[];
   rest: "none" | "paths" | ((args: string[], worktree: string | undefined) => boolean);
 };
@@ -249,6 +250,27 @@ const DEV_ALLOW: readonly CommandShape[] = [
   { argv: ["git", "branch", "--show-current"], rest: "none" },
 ];
 
+/**
+ * D15: a Project's own verification commands, as shapes Dev may run without asking: its gate and install as written,
+ * and each acceptance shape with arguments that stay in the worktree. Never for the read-only roles.
+ */
+export const devShapes = (verification: Verification | null | undefined): CommandShape[] => {
+  if (!verification) return [];
+  const exact = (argv: readonly string[]): CommandShape => ({ argv, rest: "none" });
+  return [
+    ...verification.gate.map(exact),
+    ...(verification.install !== undefined ? [exact(verification.install)] : []),
+    ...verification.allow.map(
+      (shape): CommandShape => ({
+        argv: shape.argv,
+        rest: (args, worktree) =>
+          restAllowed(args, shape.rest) &&
+          args.every((arg) => safeWorktreePath(arg.split("::")[0] as string, worktree)),
+      }),
+    ),
+  ];
+};
+
 const matchesShape = (
   words: string[],
   shape: CommandShape,
@@ -276,13 +298,21 @@ const RESEARCH_RULES: ReadonlySet<Role> = new Set([
 ]);
 const isResearch = (role: Role): boolean => RESEARCH_RULES.has(role);
 
-const simpleAllowed = (words: string[], role: Role, worktree?: string): boolean => {
+const simpleAllowed = (
+  words: string[],
+  role: Role,
+  worktree?: string,
+  devAllow: readonly CommandShape[] = [],
+): boolean => {
   const [program, sub] = words;
   if (program === undefined) return false;
   if (READ_ONLY.includes(program)) return true;
   if (isResearch(role) && RESEARCH_READ.includes(program)) return true;
   if (program === "git" && sub !== undefined && GIT_READ.includes(sub)) return true;
-  return role === "dev" && DEV_ALLOW.some((shape) => matchesShape(words, shape, worktree));
+  return (
+    role === "dev" &&
+    [...DEV_ALLOW, ...devAllow].some((shape) => matchesShape(words, shape, worktree))
+  );
 };
 
 /** Options of the read-only programs that run another program or write a file. */
@@ -492,7 +522,14 @@ const pluginSkill = (call: ToolCall, plugins: readonly string[] | undefined): bo
 
 export const decide = (
   request: Record<string, unknown>,
-  context: { role: Role; worktree: string; readRoots?: string[]; plugins?: readonly string[] },
+  context: {
+    role: Role;
+    worktree: string;
+    readRoots?: string[];
+    plugins?: readonly string[];
+    /** D15: the Project's verification commands Dev may run without asking (`devShapes`). */
+    devAllow?: readonly CommandShape[];
+  },
 ): Decision => {
   const { role, worktree } = context;
   const asked = toolCallOf(request);
@@ -546,7 +583,8 @@ export const decide = (
       if (segments === undefined || segments.length === 0 || globs(command))
         return other("a command with shell syntax the policy does not read");
       for (const words of segments) {
-        if (!simpleAllowed(words, role, worktree)) return other("a command outside the allowlist");
+        if (!simpleAllowed(words, role, worktree, context.devAllow))
+          return other("a command outside the allowlist");
         if (words.some((word) => wanders(word, worktree, context.plugins)))
           return other("a command that reaches outside the worktree");
       }
