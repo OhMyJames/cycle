@@ -1673,6 +1673,47 @@ describe("workspace git remote normalisation for Loop matching (CYC-533)", () =>
   });
 });
 
+describe("a cloud Project's key carries its team (infra.CYC)", () => {
+  test("board and timeline are asked under the dotted key instead of being refused", async () => {
+    const server = await fakeLoop((asked) =>
+      asked.method === "loop/board/get"
+        ? { result: board(false) }
+        : {
+            result: {
+              project: "infra.CYC",
+              entries: [],
+              hasMore: false,
+              nextBefore: null,
+              knownSessionIds: [],
+            },
+          },
+    );
+    const board1 = await answerBoard({ gateway: server.gateway }, "infra.CYC", () => {});
+    const timeline = await answerTimeline({ gateway: server.gateway }, "infra.CYC", {}, () => {});
+    await server.close();
+    expect(board1.kind).toBe("ok");
+    expect(timeline.kind).toBe("ok");
+    expect(server.asked.map((a) => [a.method, (a.params as { project: string }).project])).toEqual([
+      ["loop/board/get", "infra.CYC"],
+      ["loop/timeline/list", "infra.CYC"],
+    ]);
+  });
+
+  test("a ticket is asked with its bare or its prefixed number; another Project's, or an odd key, is not sent", async () => {
+    const server = await fakeLoop(ticketServer());
+    const open = (project: string, key: string) =>
+      answerTicket({ gateway: server.gateway }, project, key, () => {});
+    expect((await open("infra.CYC", "CYC-9")).kind).toBe("ok");
+    expect((await open("infra.CYC", "infra.CYC-9")).kind).toBe("ok");
+    expect((await open("infra.CYC", "OTHER-9")).kind).toBe("unreachable");
+    expect((await open("infra.CYC", "other.CYC-9")).kind).toBe("unreachable");
+    expect((await open("infra.CYC.x", "CYC-9")).kind).toBe("unreachable");
+    expect((await open("../CYC", "CYC-9")).kind).toBe("unreachable");
+    await server.close();
+    expect(server.asked).toHaveLength(2);
+  });
+});
+
 describe("timeline (loop/timeline/list, CYC-534)", () => {
   test("answerTimeline keeps a graph step's node role, verdict, version and artifacts", async () => {
     const step = {

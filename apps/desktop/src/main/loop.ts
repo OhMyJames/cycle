@@ -408,7 +408,10 @@ export const loopFeed = (deps: FeedDeps) => {
   };
 };
 
-const PROJECT_KEY = /^[A-Za-z0-9_-]{1,32}$/;
+// An itsaplan project key: `CYC`, or `<team>.KEY` for a cloud Project (`infra.CYC`). The server is the authority on which
+// Projects exist; this only keeps odd strings off the wire, so it must accept whatever `PROJECT_KEY_PATTERN` in
+// cloud/gateway accepts.
+const PROJECT_KEY = /^(?:[A-Za-z0-9_-]{1,32}\.)?[A-Za-z0-9_-]{1,32}$/;
 const validKey = (key: unknown): key is string => typeof key === "string" && PROJECT_KEY.test(key);
 
 /** The Project's board, as the server answers it. Only the kind of the outcome is reported. */
@@ -560,15 +563,18 @@ export const actOnMany = async (
   return { kind: "done", results };
 };
 
-const IDENTIFIER = /^([A-Za-z0-9_-]{1,32})-(\d{1,9})$/;
+const IDENTIFIER = /^((?:[A-Za-z0-9_-]{1,32}\.)?[A-Za-z0-9_-]{1,32})-(\d{1,9})$/;
 
-/** The identifier and the Project it is asked under must agree, so a ticket of another Project is never asked for. */
-const identifierOf = (projectKey: unknown, identifier: unknown): string | undefined =>
-  validKey(projectKey) &&
-  typeof identifier === "string" &&
-  IDENTIFIER.exec(identifier)?.[1] === projectKey
-    ? identifier
-    : undefined;
+/**
+ * The identifier and the Project it is asked under must agree, so a ticket of another Project is never asked for. A
+ * cloud Project's key carries a team prefix (`infra.CYC`) that its tickets do not (`CYC-318`), so either form agrees.
+ */
+const identifierOf = (projectKey: unknown, identifier: unknown): string | undefined => {
+  if (!validKey(projectKey) || typeof identifier !== "string") return undefined;
+  const prefix = IDENTIFIER.exec(identifier)?.[1];
+  if (prefix === undefined) return undefined;
+  return prefix === projectKey || prefix === projectKey.split(".").pop() ? identifier : undefined;
+};
 
 export type Track = <
   N extends
