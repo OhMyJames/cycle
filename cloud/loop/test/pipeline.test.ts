@@ -151,7 +151,7 @@ test("happy path: Dev, checks, QA, push, PR, green CI, independent review merge,
     prUrl: "https://github.com/o/r/pull/9",
     autoMerge: true,
   });
-  expect(tracker.moves).toEqual(["CYC-1:inProgress"]);
+  expect(tracker.moves).toEqual(["CYC-1:inProgress", "CYC-1:done"]);
   expect(sessions.created).toEqual(["dev-1", "qa-2", "review-3"]);
   expect(world.calls.some((c) => c.includes("push origin HEAD:refs/heads/auto/cyc-1"))).toBe(true);
   const prCreate = world.calls.find((c) => c.includes("gh pr create"));
@@ -191,7 +191,7 @@ test("auto-merge enabled and the PR merges after a few polls: delivered as befor
   ];
   const result = await s.pipeline.step();
   expect(result.status).toBe("delivered");
-  expect(s.tracker.moves).toEqual(["CYC-1:inProgress"]);
+  expect(s.tracker.moves).toEqual(["CYC-1:inProgress", "CYC-1:done"]);
   expect(s.tracker.comments.filter((c) => c.includes("已开启 GitHub 自动合并"))).toHaveLength(1);
 });
 
@@ -542,7 +542,7 @@ test("CI all green after polling proceeds to review, auto-merge, and done", asyn
     prUrl: "https://github.com/o/r/pull/9",
     autoMerge: true,
   });
-  expect(tracker.moves).toEqual(["CYC-1:inProgress"]);
+  expect(tracker.moves).toEqual(["CYC-1:inProgress", "CYC-1:done"]);
   expect(world.calls.filter((c) => c.includes("statusCheckRollup"))).toHaveLength(2);
   expect(world.calls.some((c) => c.includes("gh pr merge"))).toBe(true);
   const run = await store.load("CYC-1");
@@ -623,7 +623,7 @@ test("red CI sends failure logs back to Dev, pushes fix to the same branch, then
     1,
   );
 
-  expect(s.tracker.moves).toEqual(["CYC-1:inProgress"]);
+  expect(s.tracker.moves).toEqual(["CYC-1:inProgress", "CYC-1:done"]);
   const run = await s.store.load("CYC-1");
   expect(run?.phase).toBe("done");
   expect(run && devOf(run).ciRound).toBe(1);
@@ -868,7 +868,7 @@ test("review reject sends feedback back to Dev, re-runs CI and review, then auto
   );
   expect(s.world.calls.filter((c) => c.includes("gh pr comment"))).toHaveLength(2);
   expect(s.world.calls.filter((c) => c.includes("gh pr merge"))).toHaveLength(1);
-  expect(s.tracker.moves).toEqual(["CYC-1:inProgress"]);
+  expect(s.tracker.moves).toEqual(["CYC-1:inProgress", "CYC-1:done"]);
   const run = await s.store.load("CYC-1");
   expect(run?.phase).toBe("done");
   expect(run?.round).toBe(1);
@@ -1385,7 +1385,7 @@ test("a merged PR counts as delivered without opening another or reviewing", asy
     autoMerge: false,
   });
   expect(s.world.calls.filter((c) => c.includes("gh pr create"))).toHaveLength(1);
-  expect(s.tracker.moves.at(-1)).toBe("CYC-1:inReview");
+  expect(s.tracker.moves.at(-1)).toBe("CYC-1:done");
   expect(s.tracker.comments.at(-1)).toContain("已在自动化之外合并");
   expect((await s.store.load("CYC-1"))?.phase).toBe("done");
 });
@@ -2232,8 +2232,8 @@ test("a restarted process writes the phase of the run it continues", async () =>
 });
 
 test("a failing phase write changes nothing about the outcome", async () => {
-  const ok = setup([ready()], { dev: [done()], qa: [done(PASS)] });
-  const bad = setup([ready()], { dev: [done()], qa: [done(PASS)] });
+  const ok = setup([ready()], { dev: [done()], qa: [done(PASS)] }, { stateDir: join(dir, "ok") });
+  const bad = setup([ready()], { dev: [done()], qa: [done(PASS)] }, { stateDir: join(dir, "bad") });
   bad.tracker.failPhase = true;
   const a = await ok.pipeline.step();
   const b = await bad.pipeline.step();
