@@ -83,7 +83,7 @@ export const ORIGINAL_HEADING = "加工前的工单";
 /** The project's rules for work items, as the round's worktree has them. */
 export const WORKFLOW_SKILL = ".claude/skills/cycle-workflow/SKILL.md";
 /** A work item of this project written well, shown to shaping as an example of form (CYC-443), when it can be read. */
-const EXAMPLE = { project: "CYC", number: 443 };
+const EXAMPLE = { number: 443 };
 
 export const planKey = (id: string): string => `plan-${id}`;
 const isPlanKey = (key: string): boolean => key.startsWith("plan-");
@@ -560,7 +560,7 @@ export class PlanFlow {
         `读不到工单规范（${WORKFLOW_SKILL}）：${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    if (ctx.round.candidates.some((key) => key.startsWith(`${EXAMPLE.project}-`))) {
+    if (ctx.round.candidates.some((key) => /(^|\.)CYC-\d+$/.test(key))) {
       try {
         const example = await this.#tracker().get(EXAMPLE.number);
         ctx.example = {

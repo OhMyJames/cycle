@@ -606,7 +606,46 @@ test("claudeHarness enables sandboxDenied and protects config.json + tokenFile w
   expect(adapterCfg.denyRead).toContain(executorTokenPath(dir));
 });
 
-test("ExecutorFacing rejects mcpServers, plugins, systemPrompt, disallowed config overrides, and paginates loop sessions without short pages", async () => {
+test("ExecutorFacing takes a session plugin the daemon ships, by name, and tells the agent where it is", async () => {
+  const { repo: managedRepo } = await makeRepo();
+  const fake = fakeAgent();
+  const daemon = await Daemon.start({
+    dataDir: dir,
+    agents: [{ ...fake.definition, sessionPlugins: true }],
+    sessionPlugins: {
+      root: "/shipped/session-plugins",
+      marketplace: "cycle-session",
+      plugins: [
+        {
+          name: "cycle-shape",
+          version: "0.1.0",
+          dir: "/shipped/session-plugins/plugins/cycle-shape",
+        },
+      ],
+    },
+  });
+  open.push(daemon);
+  const exec = await connectExecutor(daemon, { "acme/managed": managedRepo });
+  const made = (await exec.agent.request(methods.agent.session.new, {
+    cwd: "@repo/acme/managed",
+    _meta: {
+      [META.origin]: { kind: "loop", role: "shape" },
+      [META.plugins]: ["cycle-shape"],
+    },
+  })) as { sessionId: string };
+  expect(made.sessionId).toBeTruthy();
+  expect(fake.log.news.at(-1)?._meta).toMatchObject({
+    [META.plugins]: [
+      {
+        name: "cycle-shape",
+        dir: "/shipped/session-plugins/plugins/cycle-shape",
+        marketplace: "cycle-session",
+      },
+    ],
+  });
+});
+
+test("ExecutorFacing rejects mcpServers, unshipped plugins, systemPrompt, disallowed config overrides, and paginates loop sessions without short pages", async () => {
   const { repo: managedRepo } = await makeRepo();
   const { repo: privateRepo } = await makeRepo();
   const fake = fakeAgent();
@@ -617,7 +656,21 @@ test("ExecutorFacing rejects mcpServers, plugins, systemPrompt, disallowed confi
       dangerous: { type: "string", title: "Dangerous", oneOf: [{ const: "yes", title: "Yes" }] },
     },
   };
-  const daemon = await Daemon.start({ dataDir: dir, agents: [fake.definition] });
+  const daemon = await Daemon.start({
+    dataDir: dir,
+    agents: [{ ...fake.definition, sessionPlugins: true }],
+    sessionPlugins: {
+      root: "/shipped/session-plugins",
+      marketplace: "cycle-session",
+      plugins: [
+        {
+          name: "cycle-shape",
+          version: "0.1.0",
+          dir: "/shipped/session-plugins/plugins/cycle-shape",
+        },
+      ],
+    },
+  });
   open.push(daemon);
 
   const exec = await connectExecutor(daemon, { "acme/managed": managedRepo });
@@ -637,13 +690,24 @@ test("ExecutorFacing rejects mcpServers, plugins, systemPrompt, disallowed confi
     "mcp_not_allowed",
   );
 
-  // Reject non-empty session plugins
+  // Reject a session plugin this daemon does not ship, and anything that is not a plugin's name (a path).
   await expectRpcError(
     exec.agent.request(methods.agent.session.new, {
       cwd: "@repo/acme/managed",
       _meta: {
         [META.origin]: { kind: "loop", role: "dev" },
         [META.plugins]: ["some-plugin"],
+      },
+    }),
+    -32602,
+    "unknown_plugin",
+  );
+  await expectRpcError(
+    exec.agent.request(methods.agent.session.new, {
+      cwd: "@repo/acme/managed",
+      _meta: {
+        [META.origin]: { kind: "loop", role: "dev" },
+        [META.plugins]: ["/tmp/evil-plugin"],
       },
     }),
     -32602,
