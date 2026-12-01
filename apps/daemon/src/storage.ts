@@ -138,6 +138,24 @@ export type CleanResult =
       message: string;
     };
 
+/** A turn arriving during recursive removal waits for that directory to finish. Shared by all clients of one daemon. */
+export class CacheRemovals {
+  readonly #active = new Map<string, Promise<void>>();
+  constructor(
+    private readonly removeTree = (path: string) => rm(path, { recursive: true, force: true }),
+  ) {}
+
+  active(agent: string) {
+    return this.#active.get(agent);
+  }
+
+  remove(agent: string, path: string) {
+    const done = this.removeTree(path).finally(() => this.#active.delete(agent));
+    this.#active.set(agent, done);
+    return done;
+  }
+}
+
 /**
  * Removes the cache folders of one agent's home, and nothing else. `busy` is asked again before each folder: a turn
  * that starts while this runs is not given a cache that is being taken away (the folders already gone stay gone).
@@ -147,6 +165,8 @@ export const cleanStorage = async (
   dataDir: string,
   agent: string,
   busy: () => boolean = () => false,
+  removals = new CacheRemovals(),
+  measure = sizeOf,
 ): Promise<CleanResult> => {
   const target = homes.find((h) => h.agent === agent);
   if (target === undefined)
@@ -165,15 +185,15 @@ export const cleanStorage = async (
   for (const leaf of CACHE_LEAVES) {
     const path = await leafPath(found.real, leaf.path);
     if (path === undefined) continue;
-    if (busy())
+    const bytes = await measure(path);
+    if (busy() || removals.active(agent))
       return {
         cleaned: false,
         problem: "busy",
         message: "A session of this agent started working. Clean up when it has finished.",
       };
-    const bytes = await sizeOf(path);
     try {
-      await rm(path, { recursive: true, force: true });
+      await removals.remove(agent, path);
       freedBytes += bytes ?? 0;
       removed += 1;
     } catch {

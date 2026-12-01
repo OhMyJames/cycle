@@ -1238,6 +1238,7 @@ plugin 是某个 agent 自己的扩展包(skill、命令、子 agent、hook、MC
 - **只清缓存**(`_cycle/storage/clean`,`{agent}` → `{cleaned: true, freedBytes}` 或 `{cleaned: false, problem, message}`):只删上面五个缓存目录,每个先 `lstat`,是链接就跳过,路径上有链接而落到 HOME 之外也跳过。**从不**碰 HOME 整个、登录状态(`.gemini`、`auth.json`)、`.local`、`Library/Application Support`、`plugins/`、`claude-env/`、Cycle 的 sessions/blobs/JSON 存储,以及 agent 替用户写的文件(`code/`、`Desktop/`)。
 - **`problem`**:`busy`——该 agent 有会话在回合中、等待回答或有后台任务,清缓存可能把正在跑的 `bun install` 弄坏,等它结束;`unmanaged`——它的 HOME 不在 daemon 的数据目录之内(用户把 `configDir`/`home` 指到了自己的文件夹),什么都不量不删;`unknown_agent`;`failed`——有缓存要删但一个都没删成(权限之类)。清理中途该 agent 起了新回合,会在下一个目录之前停下并回 `busy`,已经删掉的不恢复。一个目录读不了或超过 30 秒没量完,只是不出现在 `items` 里,不影响别的。`read` 对这样的 agent 返回 `managed: false` 和空 `items`。
 - 客户端清理之前要让用户确认,并说明下次用到时会重新下载。
+- 同一 agent 在测量缓存目录时接到回合,删除前重新检查并回 `busy`;如果目录已经开始删除,该回合等删除结束再交给 agent。其他 agent 的回合可以照常开始。
 
 ## 17. Loop 服务
 

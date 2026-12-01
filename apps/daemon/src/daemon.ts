@@ -128,7 +128,7 @@ import {
   type Mentioned,
   mentionsSession,
 } from "./session-mentions.ts";
-import type { AgentHome } from "./storage.ts";
+import { type AgentHome, CacheRemovals } from "./storage.ts";
 import { TeamProvider } from "./team-provider.ts";
 import {
   accountShell,
@@ -155,6 +155,7 @@ export type AgentsFactory = (
 export type DaemonOptions = {
   /** Each agent's home as the daemon gives it, for `_cycle/storage/*`. Default: none, so nothing is measured or cleared. */
   agentHomes?: () => AgentHome[];
+  cacheRemovals?: CacheRemovals;
   /** Where the daemon keeps its data. Always given: nothing here guesses a home. */
   dataDir: string;
   /** The agents it runs (`Daemon.start` also takes an `AgentsFactory`, which is what `agentsFor` returns). */
@@ -237,6 +238,7 @@ export class Daemon {
   readonly #version: string;
   readonly #dataDir: string;
   readonly #agentHomes: () => AgentHome[];
+  readonly #cacheRemovals: CacheRemovals;
   readonly #configFile: ConfigFileSnapshotOptions;
   readonly #agents: Map<string, AgentDefinition>;
   readonly #store: LogStore;
@@ -306,6 +308,7 @@ export class Daemon {
     this.#onSettled = options.onSettled;
     this.#dataDir = options.dataDir;
     this.#agentHomes = options.agentHomes ?? (() => []);
+    this.#cacheRemovals = options.cacheRemovals ?? new CacheRemovals();
     const defaultConfigPath = join(options.dataDir, "config.json");
     this.#configFile = options.configFile ?? {
       path: defaultConfigPath,
@@ -1051,6 +1054,8 @@ export class Daemon {
 
   /** Starts the agent for a session and has it create or resume it. */
   async #startAgent(session: Session, mode: "new" | "resume", create?: NewSessionRequest) {
+    const removal = this.#cacheRemovals.active(session.entry.agent);
+    if (removal) await removal.catch(() => undefined);
     const definition = this.#definition(session.entry.agent);
     // Before the process is made: its environment and options are read from what holds now.
     const generation = this.#agentGeneration(session.entry.agent);
@@ -1872,6 +1877,7 @@ export class Daemon {
    * ended): the caller queues it, or sends it, as the session now is.
    */
   async #steer(session: Session, prompt: ContentBlock[]): Promise<PromptResponse | undefined> {
+    if (this.#cacheRemovals.active(session.entry.agent)) return;
     const link = session.link;
     if (this.#definition(session.entry.agent).steer !== true || link === undefined) return;
     try {
@@ -1895,6 +1901,8 @@ export class Daemon {
     session.preparing++;
     let prompt: ContentBlock[];
     try {
+      const removal = this.#cacheRemovals.active(session.entry.agent);
+      if (removal) await removal.catch(() => undefined);
       prompt = await this.#expand(session, given);
     } finally {
       session.preparing--;
@@ -2498,6 +2506,7 @@ export class Daemon {
       version: this.#version,
       dataDir: this.#dataDir,
       agentHomes: () => this.#agentHomes(),
+      cacheRemovals: this.#cacheRemovals,
       log: this.#log,
       agents: this.#agents,
       store: this.#store,
