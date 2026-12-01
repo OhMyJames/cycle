@@ -54,7 +54,7 @@ export async function guardPr(
   await save({ phase: "done", dev: { reviewCommented: undefined } }, (tx) => {
     tellTicket(tx, run, issue, `merged-outside:${run.key}:${prUrl}`, {
       body: `PR 已在自动化之外合并：${prUrl}。按已交付处理，不再重复开 PR。`,
-      to: "inReview",
+      to: "done",
     });
     tx.event(run.key, "delivered", { prUrl, rounds: run.round, autoMerge: false });
   });

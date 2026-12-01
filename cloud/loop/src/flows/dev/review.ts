@@ -79,15 +79,15 @@ export async function review(
     conclusion: string,
     body: string,
     done: { decision: string; autoMerge: boolean },
-    move: boolean,
+    to: "inReview" | "done",
     noticeText?: string,
   ) => {
     await save({ phase: "done", dev: { prUrl } }, (tx) => {
       tellTicket(tx, run, issue, `review:${run.key}:${headSha}:${conclusion}`, {
         body,
-        ...(move ? { to: "inReview" as const } : {}),
+        to,
       });
-      if (move) {
+      if (to === "inReview") {
         const reviewSeq = tx.countEvents(run.key, "review_done") + 1;
         tx.notice(
           run.key,
@@ -128,7 +128,7 @@ export async function review(
       "merge_blocked",
       `已开 PR：${prUrl}\n未能得到针对这个提交的评审结论，未开启自动合并，需要人工处理：\n${why}`,
       { decision: "system_error", autoMerge: false },
-      true,
+      "inReview",
     );
   }
   // A conclusion kept from an earlier call says nothing about CI now: unless CI was seen green on this commit, or the
@@ -151,7 +151,7 @@ export async function review(
       "merge_blocked",
       `已开 PR：${prUrl}\n评审结论已有，但这个提交的 CI 当前不是全绿（${ciAtHead}），未开启自动合并，需要人工处理。`,
       { decision: "system_error", autoMerge: false },
-      true,
+      "inReview",
     );
   }
   x.greenSeen.set(run.key, { sha: headSha, checks: countedChecks });
@@ -189,7 +189,7 @@ export async function review(
       "system_error",
       `已开 PR：${prUrl}\n独立评审经 ${attempts} 次尝试仍未得到有效结论，已升级给人处理。注意：这是评审系统故障，不是代码问题。\n原因：${reason}${commentErrorLine}`,
       { decision: "system_error", autoMerge: false },
-      true,
+      "inReview",
       `独立评审经 ${attempts} 次尝试仍未得到有效结论（评审系统故障，不是代码问题）：${reason}`,
     );
   }
@@ -220,7 +220,7 @@ export async function review(
         "reject_limit",
         `已开 PR：${prUrl}\n独立评审拒绝（reject），且已达修复轮数上限（${run.round} 轮），未开启自动合并，升级给人处理：\n${head(formatted, 1500)}${commentErrorLine}`,
         { decision: "reject_limit", autoMerge: false },
-        true,
+        "inReview",
         `独立评审拒绝，且已达修复轮数上限（${run.round} 轮）：\n${head(formatted, 800)}`,
       );
     }
@@ -309,7 +309,7 @@ export async function review(
         "floor_hit",
         `已开 PR：${prUrl}\n${floorReason}，未开启自动合并，已升级给人合并。${commentErrorLine}`,
         { decision: "escalate", autoMerge: false },
-        true,
+        "inReview",
         `${floorReason}，未开启自动合并，等待人工合并。`,
       );
     }
@@ -362,14 +362,14 @@ export async function review(
           "merge",
           `已开 PR：${prUrl}\nCI（${countedChecks.join(" / ")}）全部通过，独立评审结论为合并（merge：${verdict.summary}），${direct ? "PR 已可直接合并，GitHub 不允许开启自动合并，已改为钉住评审过的提交直接合并（squash）。" : "已开启 GitHub 自动合并（squash）。"}`,
           { decision: "merge", autoMerge: true },
-          false,
+          "done",
         );
       }
       return deliverWith(
         "merge_failed",
         `已开 PR：${prUrl}\nCI（${countedChecks.join(" / ")}）全部通过且独立评审通过，但${direct ? "直接合并" : "开启 GitHub 自动合并"}失败（这是系统/GitHub 操作故障，不是代码问题），需要人工处理：\n${tail(merged.error)}`,
         { decision: "merge", autoMerge: false },
-        true,
+        "inReview",
         `独立评审通过，但${direct ? "直接合并" : "开启自动合并"}失败：\n${tail(merged.error, 600)}`,
       );
     }
@@ -380,7 +380,7 @@ export async function review(
       "merge_blocked",
       `已开 PR：${prUrl}\n独立评审结论为合并，但未满足自动合并前置条件，未开启自动合并，需要人工处理：\n${reasonLines.join("\n")}`,
       { decision: "system_error", autoMerge: false },
-      true,
+      "inReview",
       `独立评审通过，但未满足自动合并前置条件：\n${reasonLines.join("\n")}`,
     );
   }
@@ -408,7 +408,7 @@ export async function review(
     "escalate",
     `已开 PR：${prUrl}\nCI（${countedChecks.join(" / ")}）已跑完，独立评审结论为升级给人（escalate），未开启自动合并：\n${reasonLines.join("\n")}`,
     { decision: "escalate", autoMerge: false },
-    true,
+    "inReview",
     reasonLines.join("\n"),
   );
 }

@@ -518,7 +518,7 @@ test("a PR merged outside the loop: the move fails, the next step does not comme
   failing = false;
   await s.pipeline.step();
   expect(pending(s.store)).toEqual([]);
-  expect(s.tracker.issues[0]?.columnId).toBe(34);
+  expect(s.tracker.issues[0]?.columnId).toBe(24);
   expect(s.tracker.comments).toHaveLength(1);
 });
 

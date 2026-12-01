@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Criterion } from "../src/criteria.ts";
+import { SqliteStore } from "../src/db/store.ts";
+import { Pipeline } from "../src/pipeline.ts";
 import type { CiCheckItem } from "../src/ports/forge.ts";
 import { evaluateCiStatus, githubForge, parseActionsUrl } from "../src/ports/github.ts";
 import {
@@ -12,8 +17,21 @@ import {
   renderReviewComment,
   validatePr,
 } from "../src/pr.ts";
-import type { Exec, ExecResult } from "../src/types.ts";
-import { issue } from "./helpers.ts";
+import type { Exec, ExecResult, Stage } from "../src/types.ts";
+import {
+  CHECKED,
+  config,
+  done,
+  FakeSessions,
+  FakeTracker,
+  greenCi,
+  issue,
+  makeExec,
+  PASS,
+  REVIEW_MERGE,
+  readyDescription,
+  type World,
+} from "./helpers.ts";
 
 // The readers are `github.ts`'s now; these keep the shape the tests call them with.
 type Call = {
@@ -1029,4 +1047,172 @@ test("renderReviewComment lists every check actually counted from CiStatus inste
     verdict: { decision: "escalate", summary: "needs human", reasons: ["check"], findings: [] },
   });
   expect(fallbackComment).toContain("CI（check / browser / integration）：✅ 全绿");
+});
+
+test("team-prefixed issue keys render unprefixed Closes CYC-N in PR title and body first line within 256 chars", () => {
+  const prefixed = issue({
+    number: 626,
+    key: "infra.CYC-626",
+    title: "Loop 交付的 PR 合并后，工单不会自动进 Done",
+  });
+
+  const title = renderPrTitle(prefixed);
+  expect(title.startsWith("infra.CYC-626 ")).toBe(true);
+  expect(title).toContain("Closes CYC-626");
+  expect(hasClosingKeyword(title, "CYC-626")).toBe(true);
+  expect(title.length).toBeLessThanOrEqual(MAX_PR_TITLE_LENGTH);
+
+  const longTitle = renderPrTitle({ key: "infra.CYC-626", title: "a".repeat(300) });
+  expect(longTitle.length).toBeLessThanOrEqual(MAX_PR_TITLE_LENGTH);
+  expect(longTitle.startsWith("infra.CYC-626 ")).toBe(true);
+  expect(longTitle.endsWith(" (Closes CYC-626)")).toBe(true);
+  expect(hasClosingKeyword(longTitle, "CYC-626")).toBe(true);
+
+  const body = renderPr({
+    issue: prefixed,
+    criteria: sampleCriteria,
+    checks: [{ command: "bun run check", passed: true }],
+    rounds: 0,
+    summary: "- fix(loop): move issue to done on merge",
+    sessions: { dev: "dev-1", qa: "qa-2" },
+  });
+  expect(body.split("\n")[0]).toBe("Closes CYC-626");
+  expect(hasClosingKeyword(body.split("\n")[0] ?? "", "CYC-626")).toBe(true);
+  expect(validatePr("infra.CYC-626", title, body)).toEqual({ ok: true });
+  // Prefixed-only Closes keyword does not satisfy validation for team-prefixed keys.
+  expect(
+    validatePr(
+      "infra.CYC-626",
+      "infra.CYC-626 title (Closes infra.CYC-626)",
+      "Closes infra.CYC-626\n\n## 目的",
+    ).ok,
+  ).toBe(false);
+});
+
+const withTempDir = async <T>(fn: (dir: string) => Promise<T>): Promise<T> => {
+  const dir = await mkdtemp(join(tmpdir(), "loop-pr-merge-"));
+  try {
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+const makeMergePipeline = (
+  dir: string,
+  opts: {
+    issueKey?: string;
+    prState?: World["prState"];
+    onMergeConfirmed?: (tracker: FakeTracker) => void;
+    failMoveToDone?: boolean;
+  } = {},
+) => {
+  const headSha = "0123456789abcdef0123456789abcdef01234567";
+  const world: World = {
+    fail: new Set(),
+    calls: [],
+    dirty: false,
+    qaWrites: false,
+    headSha,
+    ciResponses: [greenCi(headSha)],
+    ciLogs: {},
+    prState: opts.prState ?? "OPEN",
+    prMerge: [["MERGED", "MERGEABLE"]],
+    mergeTreeOutput: "",
+    ignoredDirs: "",
+  };
+  const baseExec = makeExec(world);
+  const tracker = new FakeTracker([
+    issue({
+      key: opts.issueKey ?? "infra.CYC-626",
+      number: 626,
+      description: readyDescription,
+    }),
+  ]);
+  if (opts.failMoveToDone) {
+    const origMove = tracker.move.bind(tracker);
+    tracker.move = async (i, stage: Stage) => {
+      if (stage === "done") throw new Error("tracker move failed");
+      return origMove(i, stage);
+    };
+  }
+  const exec: Exec = async (argv, execOpts) => {
+    const res = await baseExec(argv, execOpts);
+    if (
+      argv[0] === "gh" &&
+      argv[1] === "pr" &&
+      argv[2] === "view" &&
+      argv.includes("state,mergeable")
+    ) {
+      opts.onMergeConfirmed?.(tracker);
+    }
+    return res;
+  };
+  const sessions = new FakeSessions({
+    dev: [done()],
+    qa: [done(PASS)],
+    review: [done(`${CHECKED}${REVIEW_MERGE}`)],
+  });
+  const store = SqliteStore.open(dir, () => new Date("2026-11-27T00:00:00Z"));
+  const logs: string[] = [];
+  const pipeline = new Pipeline({
+    config: config({ stateDir: dir, repoRoot: join(dir, "repo") }),
+    tracker,
+    sessions,
+    exec,
+    store,
+    clock: { now: () => new Date("2026-11-27T00:00:00Z") },
+    log: (msg) => logs.push(msg),
+    env: { PATH: "/bin", GH_TOKEN: "gh" },
+    sleep: async () => {},
+  });
+  return { pipeline, tracker, world, store, logs };
+};
+
+test("confirmed merged run moves work item to completed column, skips if already Done, and logs without failing run on move error", async () => {
+  // 1. Normal auto-merge: moves work item to completed (done) column (id 24).
+  await withTempDir(async (dir) => {
+    const { pipeline, tracker, store } = makeMergePipeline(dir);
+    const result = await pipeline.step();
+    expect(result).toMatchObject({ status: "delivered", key: "infra.CYC-626", autoMerge: true });
+    expect(tracker.moves).toEqual(["infra.CYC-626:inProgress", "infra.CYC-626:done"]);
+    expect(tracker.issues[0]?.columnId).toBe(24);
+    expect(store.notices().filter((n) => n.kind === "review")).toEqual([]);
+  });
+
+  // 2. Idempotent: if already in completed (done) column when move runs, do not call tracker.move again.
+  await withTempDir(async (dir) => {
+    const { pipeline, tracker } = makeMergePipeline(dir, {
+      onMergeConfirmed: (t) => {
+        const first = t.issues[0];
+        if (first !== undefined) first.columnId = 24;
+      },
+    });
+    const result = await pipeline.step();
+    expect(result).toMatchObject({ status: "delivered", key: "infra.CYC-626", autoMerge: true });
+    expect(tracker.moves).toEqual(["infra.CYC-626:inProgress"]);
+    expect(tracker.issues[0]?.columnId).toBe(24);
+  });
+
+  // 3. Move failure is recorded on the intent without failing the delivered run.
+  await withTempDir(async (dir) => {
+    const { pipeline, tracker, store } = makeMergePipeline(dir, { failMoveToDone: true });
+    const result = await pipeline.step();
+    expect(result).toMatchObject({ status: "delivered", key: "infra.CYC-626", autoMerge: true });
+    expect(tracker.moves).toEqual(["infra.CYC-626:inProgress"]);
+    const pending = store.transaction((tx) => tx.pendingIntents());
+    const moveIntent = pending.find((i) => i.kind === "move" && i.runKey === "infra.CYC-626");
+    expect(moveIntent).toBeDefined();
+    expect(moveIntent?.lastError).toBe("error");
+    expect(moveIntent?.attempts).toBeGreaterThanOrEqual(1);
+  });
+
+  // 4. Merged outside Loop (guardPr): moves work item to completed (done) column.
+  await withTempDir(async (dir) => {
+    const { pipeline, tracker } = makeMergePipeline(dir, { prState: ["OPEN", "MERGED"] });
+    const result = await pipeline.step();
+    expect(result).toMatchObject({ status: "delivered", key: "infra.CYC-626", autoMerge: false });
+    expect(tracker.moves).toEqual(["infra.CYC-626:inProgress", "infra.CYC-626:done"]);
+    expect(tracker.issues[0]?.columnId).toBe(24);
+  });
 });
