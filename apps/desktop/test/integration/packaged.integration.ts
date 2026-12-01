@@ -16,11 +16,15 @@ import { ensureHomeKeychain } from "../../../daemon/src/home-keychain.ts";
 import { packageApp } from "../../scripts/package.ts";
 import { AGENT_BINS } from "../../src/main/layout.ts";
 import { evaluate } from "./cdp.ts";
+import { packagedReady } from "./packaged-ready.ts";
 import { signedIn } from "./signed-in.ts";
 
 const linux = process.platform === "linux";
 const mac = process.platform === "darwin";
-const ready = mac || (linux && Bun.which("xvfb-run") !== null);
+const ready = packagedReady();
+if (!ready.ok) {
+  console.log(`Skipping packaged integration test: ${ready.reason}`);
+}
 
 let root: string;
 beforeAll(async () => {
@@ -39,7 +43,7 @@ const locate = () => {
   return { app: given, appDir, executable, version: "" };
 };
 
-test.skipIf(!ready)(
+test.skipIf(!ready.ok)(
   "the packaged app starts the daemon it carries from a folder of its own, and its window connects to it",
   async () => {
     const packaged = locate();

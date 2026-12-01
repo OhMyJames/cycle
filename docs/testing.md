@@ -24,7 +24,7 @@
 
 集成测试会启动真实进程(Claude、daemon、Electron、无界面的 Chromium),所以不在门禁里。8 个套件**串行**,每个有自己的时限:
 
-**桌面测试不抢焦点。** 用户的流程(连接、建会话、打字和粘贴、聊天、权限、重载)在 `web` 套件里跑:构建出的页面在无界面的 Chromium 里,后面是真的 `ConnectionManager` 和 daemon(`apps/desktop/test/web/web-app.ts`),任何系统上都不开窗口。Electron 只剩打包测试,它证明的是只有 Electron 能证明的事:打包后的应用找到自带的 daemon,页面被锁住(CSP、没有 Node、桥接只有约定的方法)。Linux 上它在 xvfb 里跑;macOS 上窗口不显示,应用设成 `prohibited` 激活策略(不进 Dock、不能到前台)。打包后的应用读环境变量 `CYCLE_TEST_HIDDEN_WINDOW=1`,只有 macOS 上的测试会设它(Linux 的 xvfb 里没有谁的焦点可抢,窗口照常显示)。隐藏时应用也不发系统通知,页面不被后台节流。在开发机上跑 `bun run test:integration` 时,前台的应用一直是你自己的(2026-11-21 在 macOS 上按 0.1 秒采样验证过)。
+**桌面测试不抢焦点。** 用户的流程(连接、建会话、打字和粘贴、聊天、权限、重载)在 `web` 套件里跑:构建出的页面在无界面的 Chromium 里,后面是真的 `ConnectionManager` 和 daemon(`apps/desktop/test/web/web-app.ts`),任何系统上都不开窗口。Electron 只剩打包测试,它证明的是只有 Electron 能证明的事:打包后的应用找到自带的 daemon,页面被锁住(CSP、没有 Node、桥接只有约定的方法)。Linux 上它在 xvfb 里跑(缺少 `xvfb-run` 时跳过);macOS 上要求处于 Aqua 图形登录会话(`launchctl managername` 为 `Aqua`,否则跳过并说明原因),窗口不显示,应用设成 `prohibited` 激活策略(不进 Dock、不能到前台)。打包后的应用读环境变量 `CYCLE_TEST_HIDDEN_WINDOW=1`,只有 macOS 上的测试会设它(Linux 的 xvfb 里没有谁的焦点可抢,窗口照常显示)。隐藏时应用也不发系统通知,页面不被后台节流。在开发机上跑 `bun run test:integration` 时,前台的应用一直是你自己的(2026-11-21 在 macOS 上按 0.1 秒采样验证过)。
 
 | 套件    | 证明什么                                                                                                                                                                                                 | 时限   |
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
