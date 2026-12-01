@@ -42,7 +42,7 @@ const TOKEN_SHAPES = [
   /\bgithub_pat_[A-Za-z0-9_]{30,}/g,
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-  /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  /\bAIza[0-9A-Za-z_-]{34}(?:[0-9A-Za-z_]\b|-)/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
 ];
 /** The token has a digit in it and is long: "Bearer tokenization strategy" is prose. */

@@ -31,7 +31,10 @@ export const renderPrTitle = (issue: Pick<Issue, "key" | "title">): string => {
       ? ""
       : cleanTitle.length <= budget
         ? cleanTitle
-        : `${cleanTitle.slice(0, Math.max(0, budget - 1)).trimEnd()}…`;
+        : `${cleanTitle
+            .slice(0, budget - 1)
+            .replace(/[\uD800-\uDBFF]$/, "")
+            .trimEnd()}…`;
   return text === "" ? `${issue.key}${suffix}` : `${prefix}${text}${suffix}`;
 };
 
