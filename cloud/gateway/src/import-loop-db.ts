@@ -40,7 +40,7 @@ export const runImportLoopDb = (
   }
   // Once the Project exists the Loop works on it at start, so its history has to be in place first.
   const gatewayDb = dataDir ? join(dataDir, "gateway.db") : undefined;
-  if (target === undefined && gatewayDb !== undefined && existsSync(gatewayDb)) {
+  if (gatewayDb !== undefined && existsSync(gatewayDb)) {
     const store = new SqliteGatewayStore(gatewayDb);
     try {
       if (store.getProject(key) !== null) {

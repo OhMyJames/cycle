@@ -251,10 +251,10 @@ test("a blocked run resumes in the same session once the ticket is back in Todo"
 test("a blocked run imported from another machine (CYC-616) is claimed again when put back: new worktree, new sessions", async () => {
   const world = setup([ready()], { dev: dones(6), qa: [] }, {}, ["bun run check"]);
   await world.pipeline.step();
-  const blocked = await world.store.load("CYC-1");
-  expect(blocked?.phase).toBe("blocked");
-  if (blocked === undefined) throw new Error("expected a run");
-  await world.store.save(detachBlockedRun(blocked));
+  expect((await world.store.load("CYC-1"))?.phase).toBe("blocked");
+  // The import also drops the run's Task Graph (db-import-project.test.ts): put back, it has none, as here.
+  expect(world.store.transaction((tx) => detachBlockedRun(tx, "CYC-1"))).toBe(true);
+  expect(await world.store.loadGraph("CYC-1")).toBeUndefined();
   world.world.fail.clear();
   const placesBefore = world.sessions.places.length;
   world.sessions.script.qa.push(done(PASS));

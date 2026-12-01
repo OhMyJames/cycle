@@ -20,7 +20,7 @@ import {
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { computeStats } from "../stats.ts";
-import { applyPatch, type RunRecord } from "../store.ts";
+import { applyPatch } from "../store.ts";
 import { DB_FILE, openDb } from "./db.ts";
 import { MIGRATIONS, schemaVersion } from "./schema.ts";
 import { SqliteStore, StoreOps } from "./store.ts";
@@ -45,35 +45,31 @@ type Row = Record<string, unknown>;
 type Rewrite = (row: Row, key: string) => Row | undefined;
 
 const scoped = (key: string, value: unknown): string => `${key}:${String(value)}`;
-const withoutId = ({ id: _id, ...rest }: Row): Row => rest;
 
 /**
  * Every table an import copies, in insert order (`plans` before `plan_items`), and how its rows change. Mirrors
  * `StoreOps`: the columns it scopes with `#scope` get the `<key>:` prefix, and the tables it filters by `project_key`
- * get that column. Autoincrement ids are given anew, in the old order.
+ * get that column. Ids are kept: actions, events and intent dedupes name actions and intents by id (operator undo,
+ * queued notes, retries), so the target must not have them taken (`conflicts`).
  */
 export const COPIED_TABLES: Readonly<Record<string, Rewrite>> = {
   runs: (r, k) => ({ ...r, project_key: k }),
   criteria: (r) => r,
-  progress: (r) => withoutId(r),
-  events: (r, k) => ({ ...withoutId(r), project_key: k }),
-  intents: (r, k) => ({ ...withoutId(r), project_key: k, dedupe: scoped(k, r.dedupe) }),
+  progress: (r) => r,
+  events: (r, k) => ({ ...r, project_key: k }),
+  intents: (r, k) => ({ ...r, project_key: k, dedupe: scoped(k, r.dedupe) }),
   heartbeats: (r, k) => ({ ...r, project_key: k, run_key: scoped(k, r.run_key) }),
-  actions: (r, k) => ({ ...withoutId(r), project_key: k }),
-  notices: (r, k) => ({ ...withoutId(r), project_key: k, dedupe: scoped(k, r.dedupe) }),
+  actions: (r, k) => ({ ...r, project_key: k }),
+  notices: (r, k) => ({ ...r, project_key: k, dedupe: scoped(k, r.dedupe) }),
   plans: (r, k) => ({ ...r, project_key: k, id: scoped(k, r.id) }),
   plan_items: (r, k) => ({ ...r, plan_id: scoped(k, r.plan_id) }),
   plan_memory: (r, k) => ({ ...r, project_key: k, key: scoped(k, r.key) }),
   ci_state: (r) => r,
   run_graphs: (r) => r,
   graph_nodes: (r) => r,
-  review_tasks: (r) => withoutId(r),
+  review_tasks: (r) => r,
   waits: (r, k) => ({ ...r, owner: scoped(k, r.owner), subject: scoped(k, r.subject) }),
-  signals: (r, k) => ({
-    ...withoutId(r),
-    dedupe: scoped(k, r.dedupe),
-    subject: scoped(k, r.subject),
-  }),
+  signals: (r, k) => ({ ...r, dedupe: scoped(k, r.dedupe), subject: scoped(k, r.subject) }),
   pr_reviews: (r) => r,
   // Only the planning index belongs to a Project; `schema_version` is the target's own.
   meta: (r, k) => (r.key === "plan_index" ? { ...r, key: scoped(k, r.key) } : undefined),
@@ -90,6 +86,16 @@ const PROJECT_COLUMN_TABLES = [
   "plan_memory",
 ];
 const RUN_KEYED_TABLES = ["criteria", "progress", "ci_state", "run_graphs", "graph_nodes"];
+/** Tables whose `id` is an autoincrement the import keeps. */
+const ID_TABLES = [
+  "progress",
+  "events",
+  "intents",
+  "actions",
+  "notices",
+  "signals",
+  "review_tasks",
+];
 const SETTLED_RUN_PHASES = ["done", "blocked"];
 const SETTLED_PLAN_PHASES = ["finished", "abandoned"];
 const SCRATCH = `${DB_FILE}.import-project`;
@@ -175,17 +181,27 @@ const checkSource = (src: Database): void => {
     );
 };
 
+/** What a run holds that points at the old machine: its worktree, local branch and sessions. */
+const OLD_MACHINE = {
+  worktree: null,
+  localBranch: null,
+  devSessionId: null,
+  qaSessionId: null,
+} as const;
+
 /**
- * A blocked run as it comes over from another machine: its worktree, branch and sessions stay behind, as `removeWorktree`
- * leaves a run whose worktree it removed (with the dev flow's `afterRemoved`), and `resumeFrom: "claimed"`, so a person
- * putting it back has it claimed again: a new worktree and new sessions.
+ * A blocked run as it comes over from another machine (written through `ops`, which must be the unscoped store of the
+ * old database). It lets go of the worktree, local branch and sessions, and of its Task Graph, whose passed nodes'
+ * commits are on the old machine's branch: the claim plans it again. `resumeFrom` becomes `claimed`, as `removeWorktree`
+ * does for a run that is not blocked (for a blocked one it ends the run instead, which an import must not do): put back,
+ * the run is claimed again with a new worktree and new sessions. Leaving `resumeFrom` empty would put a dev run straight
+ * into `dev`, which needs a worktree. Returns whether anything changed.
  */
-export const detachBlockedRun = (run: RunRecord): RunRecord =>
-  applyPatch(run, {
-    worktree: null,
-    localBranch: null,
-    devSessionId: null,
-    qaSessionId: null,
+export const detachBlockedRun = (ops: StoreOps, key: string): boolean => {
+  const run = ops.load(key);
+  if (run === undefined || run.phase !== "blocked") return false;
+  const next = applyPatch(run, {
+    ...OLD_MACHINE,
     findings: null,
     resumeFrom: "claimed",
     cleanupNote: null,
@@ -193,10 +209,20 @@ export const detachBlockedRun = (run: RunRecord): RunRecord =>
       ? { dev: { reviewSessionId: null, prUrl: null, activeNodeId: null } }
       : {}),
   });
+  const graph =
+    ops.db.query("SELECT 1 FROM run_graphs WHERE run_key = ?").get(key) !== null ||
+    ops.db.query("SELECT 1 FROM graph_nodes WHERE run_key = ?").get(key) !== null;
+  if (isDeepStrictEqual(next, run) && !graph) return false;
+  ops.put(next);
+  ops.db.query("DELETE FROM graph_nodes WHERE run_key = ?").run(key);
+  ops.db.query("DELETE FROM run_graphs WHERE run_key = ?").run(key);
+  return true;
+};
 
 /**
- * What only made sense on the old machine: blocked runs are detached (`detachBlockedRun`), and graph nodes and review
- * tasks held by a lease or claimer that is gone go back to waiting. Returns the detached run keys.
+ * What only made sense on the old machine. Blocked runs are detached (`detachBlockedRun`). Done runs forget the old
+ * worktree and sessions too, so the cloud's cleanup does not try to remove a path and branches that are not there.
+ * Graph nodes and review tasks held by a lease or claimer that is gone go back to waiting. Returns the detached keys.
  */
 const normalise = (src: Database, now: () => Date): string[] => {
   const ops = new StoreOps("", src, now);
@@ -208,11 +234,15 @@ const normalise = (src: Database, now: () => Date): string[] => {
     src.run("UPDATE review_tasks SET status = 'pending' WHERE status = 'running'");
     const detached: string[] = [];
     for (const run of ops.all()) {
-      if (run.phase !== "blocked") continue;
-      const next = detachBlockedRun(run);
-      if (isDeepStrictEqual(next, run)) continue;
-      ops.put(next);
-      detached.push(run.key);
+      if (run.phase === "blocked") {
+        if (detachBlockedRun(ops, run.key)) detached.push(run.key);
+        continue;
+      }
+      const next = applyPatch(run, {
+        ...OLD_MACHINE,
+        ...(run.kind === "dev" ? { dev: { reviewSessionId: null } } : {}),
+      });
+      if (!isDeepStrictEqual(next, run)) ops.put(next);
     }
     return detached;
   })();
@@ -249,6 +279,17 @@ const conflicts = (target: Database, src: Database, key: string): string[] => {
     if (hit !== undefined)
       found.push(`${table} already has ${columns.map((c) => String(hit[c])).join(" ")}`);
   };
+  for (const t of ID_TABLES) {
+    const range = src.query(`SELECT MIN(id) AS lo, MAX(id) AS hi FROM ${t}`).get() as {
+      lo: number | null;
+      hi: number | null;
+    };
+    if (range.lo === null || range.hi === null) continue;
+    const taken = target
+      .query(`SELECT COUNT(*) AS n FROM ${t} WHERE id BETWEEN ? AND ?`)
+      .get(range.lo, range.hi) as { n: number };
+    if (taken.n > 0) found.push(`${t} already uses ids ${range.lo}..${range.hi}`);
+  }
   overlap("runs", ["key"]);
   for (const t of RUN_KEYED_TABLES) overlap(t, ["run_key"]);
   overlap("review_tasks", ["repo", "pr", "head_sha"]);
@@ -256,42 +297,25 @@ const conflicts = (target: Database, src: Database, key: string): string[] => {
   return found;
 };
 
-/** An `intent_retry` action names the intent it retried by id; ids are given anew, so it is pointed at the new one. */
-const retargetAction = (row: Row, intentIds: Map<number, number>): Row => {
-  if (row.kind !== "intent_retry" || typeof row.data !== "string") return row;
-  const data = JSON.parse(row.data) as { intentId?: unknown };
-  const id = typeof data.intentId === "number" ? intentIds.get(data.intentId) : undefined;
-  return id === undefined ? row : { ...row, data: JSON.stringify({ ...data, intentId: id }) };
-};
-
-const copy = (
-  target: Database,
-  src: Database,
-  key: string,
-): { counts: Record<string, number>; intentIds: Map<number, number> } => {
+const copy = (target: Database, src: Database, key: string): Record<string, number> => {
   const counts: Record<string, number> = {};
-  const intentIds = new Map<number, number>();
   for (const [table, rewrite] of Object.entries(COPIED_TABLES)) {
     let n = 0;
     for (const row of rows(src, `SELECT * FROM ${table} ORDER BY rowid`)) {
-      const next = rewrite(table === "actions" ? retargetAction(row, intentIds) : row, key);
+      const next = rewrite(row, key);
       if (next === undefined) continue;
       const columns = Object.keys(next);
-      const written = target
+      target
         .query(
           `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
         )
         .run(...(columns.map((c) => next[c]) as (string | number | null)[]));
-      if (table === "intents") intentIds.set(row.id as number, Number(written.lastInsertRowid));
       n++;
     }
     counts[table] = n;
   }
-  return { counts, intentIds };
+  return counts;
 };
-
-const strip = <T extends { id: number }>(list: T[]): Omit<T, "id">[] =>
-  list.map(({ id: _id, ...rest }) => rest);
 
 /** A read that throws ENOENT for "there is none", as a value both sides can be compared on. */
 const orMissing = <T>(read: () => T): T | "missing" => {
@@ -304,12 +328,7 @@ const orMissing = <T>(read: () => T): T | "missing" => {
 };
 
 /** The Project as the store reads it, before (`src`, unscoped) and after (`target`, scoped): it must be the same. */
-const verify = (
-  before: StoreOps,
-  after: StoreOps,
-  counts: Record<string, number>,
-  intentIds: Map<number, number>,
-): void => {
+const verify = (before: StoreOps, after: StoreOps, counts: Record<string, number>): void => {
   const same = (what: string, a: unknown, b: unknown) => {
     if (!isDeepStrictEqual(a, b)) throw new Error(`${what} differ after the import`);
   };
@@ -331,24 +350,10 @@ const verify = (
   same("the planning rounds", before.plans(), after.plans());
   same("the planning index", before.loadPlanIndex(), after.loadPlanIndex());
   same("the planning memory", before.loadPlanMemory(), after.loadPlanMemory());
-  same("the pending intents", strip(before.pendingIntents()), strip(after.pendingIntents()));
-  same("the stuck intents", strip(before.stuckIntents()), strip(after.stuckIntents()));
-  same("the notices", strip(before.notices()), strip(after.notices()));
-  same(
-    "the actions",
-    strip(before.actions()).map((a) =>
-      a.kind === "intent_retry"
-        ? {
-            ...a,
-            data: JSON.parse(
-              retargetAction({ kind: a.kind, data: JSON.stringify(a.data) }, intentIds)
-                .data as string,
-            ),
-          }
-        : a,
-    ),
-    strip(after.actions()),
-  );
+  same("the pending intents", before.pendingIntents(), after.pendingIntents());
+  same("the stuck intents", before.stuckIntents(), after.stuckIntents());
+  same("the notices", before.notices(), after.notices());
+  same("the actions", before.actions(), after.actions());
   same("the heartbeats", before.heartbeats(), after.heartbeats());
   same("the waits", before.waits(), after.waits());
   for (const [table, n] of Object.entries(counts)) {
@@ -385,6 +390,8 @@ export const importProjectDb = (options: {
     refuse(
       `${wal} is not empty: the copy is not whole. Make it with sqlite3 "<loop.db>" ".backup <copy>" and import the copy`,
     );
+  if (resolve(source).startsWith(join(resolve(loopDir), SCRATCH)))
+    refuse(`${source} has the name the import uses for its scratch copy: move it elsewhere first`);
   const targetFile = join(loopDir, DB_FILE);
   if (existsSync(targetFile) && realpathSync(targetFile) === realpathSync(source))
     refuse("the old database and the target are the same file");
@@ -406,8 +413,8 @@ export const importProjectDb = (options: {
     const into = target;
     const from = src;
     const counts = scopedStore.transaction((after) => {
-      const { counts, intentIds } = copy(into, from, key);
-      verify(before, after, counts, intentIds);
+      const counts = copy(into, from, key);
+      verify(before, after, counts);
       return counts;
     });
     return { counts, detached };

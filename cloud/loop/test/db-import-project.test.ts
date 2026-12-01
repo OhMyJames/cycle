@@ -16,7 +16,7 @@ import { MIGRATIONS } from "../src/db/schema.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { buildGraph } from "../src/graph.ts";
 import { computeStats } from "../src/stats.ts";
-import { type RunRecord, RunRecordSchema } from "../src/store.ts";
+import { applyPatch, type RunRecord, RunRecordSchema } from "../src/store.ts";
 
 const T0 = "2026-11-25T10:00:00.000Z";
 const now = () => new Date("2026-11-30T08:00:00Z");
@@ -82,31 +82,32 @@ const standalone = async (unsettled = false): Promise<string> => {
   await store.appendProgress("CYC-1", 0, "done: a\nnext: b");
   await store.appendProgress("CYC-1", 1, "done: c\nnext: nothing");
   await store.saveCi("CYC-1", { greenSha: "abc123" });
-  await store.saveGraph(
-    buildGraph(
-      "CYC-2",
-      "plan_doc",
-      [
-        {
-          id: "n1",
-          title: "One",
-          goal: "first",
-          dependsOn: [],
-          filesHint: [],
-          verify: ["bun run check"],
-        },
-        {
-          id: "n2",
-          title: "Two",
-          goal: "second",
-          dependsOn: ["n1"],
-          filesHint: [],
-          verify: ["bun run check"],
-        },
-      ],
-      T0,
-    ),
-  );
+  for (const key of ["CYC-1", "CYC-2"])
+    await store.saveGraph(
+      buildGraph(
+        key,
+        "plan_doc",
+        [
+          {
+            id: "n1",
+            title: "One",
+            goal: "first",
+            dependsOn: [],
+            filesHint: [],
+            verify: ["bun run check"],
+          },
+          {
+            id: "n2",
+            title: "Two",
+            goal: "second",
+            dependsOn: ["n1"],
+            filesHint: [],
+            verify: ["bun run check"],
+          },
+        ],
+        T0,
+      ),
+    );
   await store.savePlan({
     id: PLAN_ID,
     startedAt: T0,
@@ -148,7 +149,7 @@ const standalone = async (unsettled = false): Promise<string> => {
   // A node a lease had started, and the compute pool's own rows.
   const db = new Database(join(dir, DB_FILE));
   db.run(
-    "UPDATE graph_nodes SET status = 'running', scheduled_by = 7 WHERE run_key = 'CYC-2' AND node_id = 'n1'",
+    "UPDATE graph_nodes SET status = 'running', scheduled_by = 7 WHERE run_key = 'CYC-1' AND node_id = 'n1'",
   );
   db.run(
     "INSERT INTO daemons (id, roles, capabilities, registered_at, last_beat_at) VALUES ('macbook', '[]', '[]', ?, ?)",
@@ -268,6 +269,7 @@ test("the Project's runs, events and stats read back from the cloud database as 
     ci_state: 1,
     run_graphs: 1,
     graph_nodes: 2,
+    // CYC-2's graph stays behind with its worktree: the claim plans it again.
     intents: 3,
     notices: 1,
     actions: 2,
@@ -289,8 +291,11 @@ test("the Project's runs, events and stats read back from the cloud database as 
     const runs = await store.all();
     expect(runs.map((r) => [r.key, r.phase])).toEqual(old.runs.map((r) => [r.key, r.phase]));
     const [one, two, three] = runs;
-    expect(one).toEqual(old.runs[0] as RunRecord);
-    expect(three).toEqual(old.runs[2] as RunRecord);
+    // Done runs forget the old machine's worktree and sessions, and keep the rest.
+    const forget = { worktree: null, localBranch: null, devSessionId: null, qaSessionId: null };
+    expect(one).toEqual(applyPatch(old.runs[0] as RunRecord, forget));
+    expect(three).toEqual(applyPatch(old.runs[2] as RunRecord, forget));
+    expect(one?.kind === "dev" && one.dev.prUrl).toBe("https://github.com/o/r/pull/1");
     // The blocked run lets go of what was on the old machine; put back, it starts again.
     expect(two).toMatchObject({
       phase: "blocked",
@@ -304,7 +309,9 @@ test("the Project's runs, events and stats read back from the cloud database as 
     expect((await store.loadCriteria("CYC-1")).items).toHaveLength(1);
     expect(await store.readProgress("CYC-1")).toContain("done: c");
     expect((await store.loadCi("CYC-1")).greenSha).toBe("abc123");
-    const graph = await store.loadGraph("CYC-2");
+    expect(await store.loadGraph("CYC-2")).toBeUndefined();
+    // A node a lease of the old machine had started waits again.
+    const graph = await store.loadGraph("CYC-1");
     expect(graph?.nodes.map((n) => [n.id, n.status])).toEqual([
       ["n1", "pending"],
       ["n2", "pending"],
@@ -405,6 +412,10 @@ test("a database from before projects shared one file (no project_key yet) impor
 test("another Project already in the cloud database keeps its rows, and the two do not see each other", async () => {
   const loopDir = join(await tmp(), "loop");
   const shared = openDb(loopDir);
+  // Its ids start past the old database's: the import keeps ids, and refuses ones that are taken.
+  shared.run(
+    "INSERT INTO sqlite_sequence (name, seq) VALUES ('events', 1000), ('intents', 1000), ('actions', 1000)",
+  );
   const doc = SqliteStore.forProject(shared, loopDir, "DOC", now);
   await doc.save(run("DOC-1"));
   await doc.event("DOC-1", "claimed");
@@ -422,12 +433,13 @@ test("another Project already in the cloud database keeps its rows, and the two 
     expect((await other.store.all()).map((r) => r.key)).toEqual(["DOC-1"]);
     expect((await other.store.events()).map((e) => e.run)).toEqual(["DOC-1"]);
     expect((await cyc.store.all()).map((r) => r.key)).toEqual(["CYC-1", "CYC-2", "CYC-3"]);
-    // Intent ids are given anew; the retry the old Loop recorded still names the intent it retried.
+    // Ids are kept, so what names an intent or action by id still names the same one.
     const stuck = cyc.store.stuckIntents()[0];
     expect(stuck?.dedupe).toBe("comment:CYC-3:1");
     const retry = cyc.store.actions().find((a) => a.kind === "intent_retry");
     expect(retry?.data).toEqual({ intentId: stuck?.id, actor: "someone" });
-    expect(stuck?.id).not.toBe(3);
+    expect((await other.store.events())[0]).toBeDefined();
+    expect(other.store.pendingIntents().map((i) => i.id)).toEqual([1001, 1002]);
   } finally {
     cyc.close();
     other.close();
@@ -491,4 +503,18 @@ test("a copy with a write-ahead log beside it, a file that is not a Loop databas
   );
   await mkdir(loopDir, { recursive: true });
   expect((await readdir(loopDir)).filter((n) => n.includes("import"))).toEqual([]);
+});
+
+test("ids the target already uses are refused: they are kept, because actions and events name each other by id", async () => {
+  const loopDir = join(await tmp(), "loop");
+  const shared = openDb(loopDir);
+  const doc = SqliteStore.forProject(shared, loopDir, "DOC", now);
+  await doc.event("DOC-1", "claimed");
+  shared.close();
+  const target = join(loopDir, DB_FILE);
+  const before = dump(target);
+  const source = await standalone();
+  const message = refusal(() => importProjectDb({ source, projectKey: KEY, loopDir, now }));
+  expect(message).toContain("events already uses ids 1..8");
+  expect(dump(target)).toEqual(before);
 });

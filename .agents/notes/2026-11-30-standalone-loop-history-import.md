@@ -28,11 +28,11 @@ A run also points at things that exist only on the old machine:
 - **Settled work only.** Every run must be `done` or `blocked`, and every planning round finished or abandoned. Otherwise the import refuses and names them, and the person lets them finish or block on the old machine first.
 - **Blocked runs come over detached** (`detachBlockedRun`).
   - Cleared: worktree, local branch, sessions, findings, and the dev flow's review session, PR link and active node.
-  - `resumeFrom` is set to `claimed`.
-  - These are the fields `removeWorktree` clears, with the same `resumeFrom`, when it removes a run's worktree.
+  - The run's Task Graph is dropped. Its passed nodes' commits are on the old machine's branch, and a kept graph would be reused as if they were in the new worktree.
+  - `resumeFrom` is set to `claimed`. This borrows `removeWorktree`'s branch for a run that is _not_ blocked, on purpose. For a blocked run `removeWorktree` ends the run (`done`), which an import must not do. Leaving `resumeFrom` empty breaks too: a dev run's first phase is `dev`, which needs a worktree.
   - Put back, the run is claimed again: a new session, a new worktree, dependencies installed, the graph planned. `pipeline.test.ts` covers this path.
-  - Leaving `resumeFrom` empty would not work, because a dev run's first phase is `dev`, and that phase needs a worktree.
-- **Ids are given anew.** Autoincrement ids are given anew in the old order. The one stored value that names another row's id, an `intent_retry` action's `intentId`, is pointed at the new intent.
+- **Done runs forget the old machine.** Their worktree, local branch and sessions are cleared, so the cloud's cleanup does not try to remove a path and branches that are not there. The PR link stays.
+- **Ids are kept.** Actions, events and intent dedupes name actions and intents by id (operator undo, queued notes, retries), so renumbering would break them. The import refuses if the target already uses any id in the old database's range. Remapping every reference was rejected as too easy to get incomplete.
 - **Leases and claims end.** Graph nodes a lease had started go back to `pending`, and `scheduled_by` is cleared. Review tasks a claimer held go back to `pending`.
 - **What is left out.** The compute pool's tables are not imported: `daemons`, `node_leases`, `node_slots`, `node_pending_signals`, `node_signal_acks`. The scheduler rebuilds slots from `graph_nodes`.
 - **Every table is classified.** A test fails if a table added later is neither copied nor left out.
@@ -49,6 +49,8 @@ A run also points at things that exist only on the old machine:
 
 - At cutover the old Loop has to be drained or its work blocked first. The refusal says what is left.
 - A blocked run imported this way loses its PR link in the run record, as it does after a worktree cleanup. The PR itself and the branch stay on the forge.
-- Inbox items are named from notice and intent ids, so a desktop that was open across the cutover sees them under new ids after reloading.
+- Because ids are kept, a second standalone database could not be imported into the same target once the first is in: their ids overlap. That is acceptable because only CYC ran standalone, and the standalone Loop is gone.
+- If the old machine had already pushed the run's branch, the claimed-again run starts from a new worktree. The Loop pushes without `--force`, so the first push may be refused and the run blocks, saying why. Nothing on the forge is overwritten.
+- The import holds the Project's history in memory a few times over, inside the container's 512 MB limit. A dry run on the real database shows whether that is enough.
 - The target is migrated to the current schema when it is opened, even if the import is then refused. Its data is unchanged.
 - How `docker compose run` behaves on `infra-sgp` with this compose file (container name, read-only root, mounts) is written in the RUNBOOK but was not run there in this change.
