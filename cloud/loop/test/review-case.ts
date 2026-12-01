@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
 import { Pipeline } from "../src/pipeline.ts";
 import type { Forge } from "../src/ports/forge.ts";
-import type { Exec } from "../src/types.ts";
+import type { Config, Exec } from "../src/types.ts";
 import {
   CHECKED,
   config,
@@ -34,6 +34,7 @@ export const runReviewCase = async (
   fakes: MergeFakes = {},
   /** A forge built over the case's exec, in place of GitHub's (D13: a GitLab merge request). */
   forgeOf?: (exec: Exec, env: Record<string, string>) => Forge,
+  over: Partial<Config> = {},
 ) => {
   const w: World = {
     fail: new Set(),
@@ -74,7 +75,7 @@ export const runReviewCase = async (
   });
   const store = SqliteStore.open(dir, () => new Date("2026-11-27T00:00:00Z"));
   const pipeline = new Pipeline({
-    config: config({ stateDir: dir, repoRoot: join(dir, "repo") }),
+    config: config({ stateDir: dir, repoRoot: join(dir, "repo"), ...over }),
     tracker,
     sessions,
     exec,
@@ -87,5 +88,5 @@ export const runReviewCase = async (
   });
   const result = await pipeline.step();
   const events = await store.events();
-  return { result, tracker, world: w, events, sessions };
+  return { result, tracker, world: w, events, sessions, store };
 };

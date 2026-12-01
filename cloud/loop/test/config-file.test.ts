@@ -531,7 +531,9 @@ test("repo.forge: github and gitlab are supported; an unknown forge is refused n
   );
   expect(() => parseConfigFiles(`{"projects":[${repo("bitbucket")}]}`)).toThrow("repo.forge");
   expect(parseConfigFile(repo("github")).repo?.forge).toBe("github");
-  expect(parseConfigFile(repo("gitlab", { token: "t" })).repo?.forge).toBe("gitlab");
+  expect(parseConfigFile(repo("gitlab", { token: "t", autoMerge: true })).repo?.forge).toBe(
+    "gitlab",
+  );
   expect(() => parseConfigFile(repo("gitlab"))).toThrow("repo.token");
   expect(() =>
     parseConfigFile(
@@ -545,7 +547,13 @@ test("repo gitlab options: token, mergeMethod and ciChecks are optional and vali
   const repo = (extra: object) =>
     JSON.stringify({
       ...full,
-      repo: { url: "https://gl.example/g/p.git", forge: "gitlab", token: "t", ...extra },
+      repo: {
+        url: "https://gl.example/g/p.git",
+        forge: "gitlab",
+        token: "t",
+        autoMerge: false,
+        ...extra,
+      },
     });
   const plain = parseConfigFile(repo({})).repo;
   expect(plain?.mergeMethod).toBeUndefined();

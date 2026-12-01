@@ -186,6 +186,11 @@ export const ConfigFileSchema = z.object({
       mergeMethod: z.enum(["squash", "ff"]).optional(),
       /** Required CI check names; a name also matches parallel shards such as `unit-host 1/2`. Left out means the defaults. */
       ciChecks: z.array(text).min(1).optional(),
+      /**
+       * D4.2: `false` leaves a merge request the review passes for a person to merge. Required for GitLab; on GitHub,
+       * left out means `true` (the loop enables auto-merge, as before).
+       */
+      autoMerge: z.boolean().optional(),
     })
     .optional(),
   /** Minutes the loop stops taking new work items while the daemon has a downloaded version waiting to switch (CYC-561). 0 means not at all. */
@@ -260,6 +265,10 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
     if (parseGitlabUrl(repo.url) === null)
       throw new Error(
         `${source}: Project ${parsed.data.projectKey}: repo.url is not a GitLab project URL`,
+      );
+    if (repo.autoMerge === undefined)
+      throw new Error(
+        `${source}: Project ${parsed.data.projectKey}: repo.autoMerge is required for forge "gitlab"`,
       );
   }
   for (const name of ["repoRoot", "stateDir"] as const) {
