@@ -467,6 +467,8 @@ session 不是 `idle` 时(`running` 或 `requires_action`),`session/prompt` 不�
 - **id**:`messageId` 是 agent 在收到 prompt 时自己生成的(Claude 适配用 `randomUUID`),排队的 prompt 还没到 agent,所以没有。队列条目用 daemon 生成的 `queueId`。它**不是**之后历史里 `user_message` 的 `messageId`,两者没有对应关系,客户端不得假设相同。
 - **响应**:立即返回,`messageId` 填 `queueId`(ACP 的响应必须有这个字段),`_meta["cycle/queued"]` 为 `true`。内容校验(`checkPrompt`)在入队时就做,不合格同样以 `-32602` 拒绝。
 - **上限**:每个 session 最多排 8 条,满了以 `-32010`(`session_busy`)拒绝。
+- 派发队首时，daemon 先把队首从 `entries` 移到同一快照的可选字段 `dispatching`（完整的 `QueueEntry`），确认写入日志后再发给 agent。收到该次 ACP 请求的成功响应或该回合的终止更新后，后续快照清除 `dispatching`。若准备发送期间被取消，尚未交给 agent 的队首和后续条目按原顺序退回。
+- 重启以最后成功写入的快照为准。仍在 `dispatching` 的消息接收结果未知，即使带 `hold: "update"` 也只以 `interrupted` 退回草稿，等待客户端确认领取。批注原文保留在原线程，恢复时跳过发送和回复。较早版本的快照缺省 `dispatching`。
 - **`stopped` 的 session 不排队**:照 §7 启动 agent 并直接发送。如果它的队列里还留着东西(崩溃留下的),先把旧队列以 `reason: "interrupted"` 退回,再处理这条 prompt。
 - **队列的表达**:`session/update` 的一个 Cycle 变体 `sessionUpdate: "_cycle/queue_update"`,每次队列变化发一条**完整快照**,占一个序号,写进日志。它由 daemon 产生,不是 agent 发的:
 

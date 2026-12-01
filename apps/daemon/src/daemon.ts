@@ -272,6 +272,7 @@ export class Daemon {
   /** What the client-facing modules reach of the daemon (src/facing/). */
   readonly #core: Core;
   readonly #turns = new TurnScheduler({
+    closing: () => this.#closing,
     draining: () => this.#draining,
     returnStale: (session) => this.#returnStale(session),
     markPrompted: (session, title) =>
@@ -284,9 +285,9 @@ export class Daemon {
     changed: () => this.#changed(),
     publish: (session) => this.#publishQueue(session),
     steer: (session, prompt) => this.#steer(session, prompt),
-    send: (session, prompt) => this.#send(session, prompt),
+    send: (session, prompt, stopsBefore, claim) => this.#send(session, prompt, stopsBefore, claim),
     failed: (session, error) => this.#promptFailed(session, error),
-    returnFailed: (session) => this.#returnQueue(session, "error"),
+    returnQueue: (session, reason) => this.#returnQueue(session, reason),
     abandonDoc: (session, job) =>
       this.#answerDoc(session, job, "cancelled", "Taken back before the agent started on this."),
   });
@@ -654,8 +655,8 @@ export class Daemon {
       try {
         const session = await this.#session(id);
         if (session.closed) continue;
-        const count = session.queue.resumeUpdate(() =>
-          this.#returnQueue(session, "interrupted", true),
+        const count = session.queue.resumeUpdate((entries) =>
+          this.#handBack(session, entries, "interrupted"),
         );
         if (!count) continue;
         this.#log.info("held_prompts_resumed", { session: id, count });
@@ -739,6 +740,7 @@ export class Daemon {
     for (const session of this.#sessions.values()) {
       const deleted = session.closed;
       // A turn cut short says so in the history before the agent goes (docs/protocol.md §8): it is not left running.
+      if (!deleted && this.#turns.restoreReserved(session)) await this.#publishQueue(session);
       if (!deleted && this.#turnInProgress(session)) {
         await this.#interrupt(session, "Cycle was stopped while this turn was running");
       }
@@ -1594,24 +1596,16 @@ export class Daemon {
         code: ended.code,
       });
     else this.#log.info("turn_ended", { session: session.id, stopReason: ended.stopReason });
-    this.#queueAfterTurn(session, ended.stopReason);
+    this.#turns.afterTurn(session, ended.stopReason);
     this.#onSettled?.();
     // A turn that ended with nothing behind it: an agent started with an old trust decision can go now.
     this.#restartIfStale(session);
   }
 
-  /** What waits goes on after a turn that ended well, and is handed back after one that did not. */
-  #queueAfterTurn(session: Session, stopReason: string): void {
-    if (session.queue.length === 0) return;
-    // Draining starts no new turn: what waits stays, for after the switch.
-    if (stopReason === "end_turn" && this.#draining) return;
-    if (stopReason === "end_turn") this.#turns.dispatchNext(session);
-    else this.#returnQueue(session, stopReason === "cancelled" ? "cancelled" : "error");
-  }
-
   // ---- the queue (docs/protocol.md §8) ----
 
   async #restoreQueue(session: Session): Promise<void> {
+    let unknown: QueueEntry | undefined;
     for (const record of await session.log.read()) {
       if (record.kind === "meta") {
         const ack = (record.data as { acknowledgedReturn?: string }).acknowledgedReturn;
@@ -1622,18 +1616,32 @@ export class Daemon {
       ) {
         const parsed = QueueUpdateSchema.safeParse(record.data);
         if (!parsed.success) continue;
-        const { entries, returnId, returned, reason } = parsed.data;
+        const { entries, dispatching, returnId, returned, reason } = parsed.data;
+        unknown = dispatching;
         session.queue.restore(entries);
         if (returnId && returned && reason)
           session.returns.set(returnId, { returned, reason, durable: true });
       }
     }
+    if (unknown) {
+      if (unknown.doc) await this.#publishQueue(session);
+      else await this.#saveReturn(session, [unknown], "interrupted");
+    }
   }
 
-  #indexQueue(session: Session): void {
-    const queued = session.queue.length > 0 || session.returns.size > 0;
-    if ((session.entry.queued === true) !== queued)
-      this.#remember(session, { queued: queued ? true : undefined } as Partial<SessionEntry>);
+  #indexQueue(session: Session, queued: boolean): Promise<boolean> {
+    if ((session.entry.queued === true) !== queued) {
+      const patch = { queued: queued ? true : undefined } as Partial<SessionEntry>;
+      session.entry = { ...session.entry, ...patch };
+      session.queueIndexed = this.#index.update(session.id, patch).then(
+        () => true,
+        (error) => {
+          this.#historyFailed(session, error);
+          return false;
+        },
+      );
+    }
+    return session.queueIndexed;
   }
 
   /**
@@ -1644,19 +1652,30 @@ export class Daemon {
     session: Session,
     back?: { returnId: string; returned: QueueEntry[]; reason: QueueReason },
   ): Promise<boolean> {
-    this.#indexQueue(session);
-    return this.#write(session, {
+    const queued = this.#hasQueueWork(session);
+    const indexed = queued ? this.#indexQueue(session, true) : session.queueIndexed;
+    const appended = this.#write(session, {
       kind: "update",
       data: {
         sessionUpdate: QUEUE_UPDATE,
         entries: session.queue.snapshot(),
+        ...(session.queue.dispatching && { dispatching: session.queue.dispatching }),
         ...(session.queue.holdsUpdate ? { hold: "update" } : {}),
         ...(back !== undefined ? back : {}),
       },
-    }).then((written) => {
-      if (written) this.#changed();
+    });
+    return Promise.all([indexed, appended]).then(([discoverable, written]) => {
+      if (!discoverable) return false;
+      if (written) {
+        if (!queued && !this.#hasQueueWork(session)) void this.#indexQueue(session, false);
+        this.#changed();
+      }
       return written;
     });
+  }
+
+  #hasQueueWork(session: Session): boolean {
+    return !!(session.queue.dispatching || session.queue.length || session.returns.size);
   }
 
   /**
@@ -1665,13 +1684,27 @@ export class Daemon {
    * stays, and is handed back, for the same reason, when one attaches. `force` is for that.
    */
   #returnQueue(session: Session, reason: QueueReason, force = false): void {
-    if (session.queue.length === 0 || this.#closing) return;
+    if (this.#closing) return;
+    const restored = reason !== "interrupted" && this.#turns.restoreReserved(session);
+    if (restored && reason === "cancelled") {
+      session.agentState = "idle";
+      this.#persistUpdate(session, {
+        sessionUpdate: "state_update",
+        state: "idle",
+        stopReason: "cancelled",
+      } as SessionUpdate);
+    }
+    if (session.queue.length === 0) return;
     if (!force && session.attachments.size === 0) {
       session.heldReason ??= reason;
+      if (restored) void this.#publishQueue(session);
       return;
     }
     // A comment on a document is not handed back to a box to be typed again: it is told it was not done.
-    const entries = session.queue.takeAll();
+    this.#handBack(session, session.queue.takeAll(), reason);
+  }
+
+  #handBack(session: Session, entries: QueueEntry[], reason: QueueReason): void {
     const returned = entries.filter((e) => e.doc === undefined);
     for (const e of entries)
       if (e.doc !== undefined)
@@ -1688,13 +1721,15 @@ export class Daemon {
       void this.#publishQueue(session);
       return;
     }
+    void this.#saveReturn(session, returned, reason);
+  }
+
+  async #saveReturn(session: Session, returned: QueueEntry[], reason: QueueReason): Promise<void> {
     const returnId = randomUUID();
     const batch = { returned, reason, durable: false };
     session.returns.set(returnId, batch);
-    void this.#publishQueue(session, { returnId, returned, reason }).then((written) => {
-      batch.durable = written;
-      this.#offerReturn(session);
-    });
+    batch.durable = await this.#publishQueue(session, { returnId, returned, reason });
+    this.#offerReturn(session);
   }
 
   #offerReturn(session: Session): void {
@@ -1739,7 +1774,7 @@ export class Daemon {
       throw logUnavailable(session.id, session.historyError ?? HISTORY_NOT_SAVED);
     session.returns.delete(id);
     session.returnOwner = undefined;
-    this.#indexQueue(session);
+    void this.#indexQueue(session, this.#hasQueueWork(session));
     this.#offerReturn(session);
     return true;
   }
@@ -1791,8 +1826,12 @@ export class Daemon {
     }
   }
 
-  async #send(session: Session, given: ContentBlock[]): Promise<PromptResponse> {
-    const stopsBefore = session.startingCancels;
+  async #send(
+    session: Session,
+    given: ContentBlock[],
+    stopsBefore: number,
+    claim: () => boolean,
+  ): Promise<PromptResponse> {
     // Asked for first: the session is starting from now, so a prompt that comes in meanwhile is queued behind this one.
     const starting = this.#ensureAgent(session);
     // Its failure is met below, once the prompt is ready; not reported as unhandled while the prompt is read.
@@ -1807,6 +1846,10 @@ export class Daemon {
       session.preparing--;
     }
     const link = await starting;
+    if (session.closed || this.#closing)
+      throw new RpcError(CycleErrorCode.AgentUnavailable, "Session is closing");
+    if (!claim()) return { messageId: randomUUID() };
+    if (session.historyError !== undefined) throw logUnavailable(session.id, session.historyError);
     if (session.startingCancels !== stopsBefore) {
       // Stopped while the agent was starting or the prompt was being made ready: there is no turn to stop yet, so the prompt is not given.
       // The turn ends as a cancelled one, which clients and the queue see like any other.
@@ -2416,6 +2459,7 @@ export class Daemon {
       this.#endTurnWithError(session, CycleErrorCode.AgentExited, "The agent exited");
     }
     // What waits for an agent that is gone is handed back, after the idle that says why.
+    this.#turns.agentClosed(session);
     this.#returnQueue(session, "error");
     this.#changed();
   }

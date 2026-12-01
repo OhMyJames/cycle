@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { appendFile, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
-import { CycleErrorCode, META } from "@cycle/protocol";
+import { CycleErrorCode, type DocRead, META } from "@cycle/protocol";
 import { Daemon, JsonlLogStore, type LogStore, type SessionLog } from "../src/index.ts";
 import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
@@ -1349,7 +1349,7 @@ test("the daemon says it takes mark_read, and speaks protocol 0.2", async () => 
  * The real JSONL store, with a hand on it: it counts how often each log is opened, and can be told
  * to refuse the writes of some kinds (all kinds with "*").
  */
-const flaky = (beforeRead?: () => Promise<void>) => {
+const flaky = (beforeRead?: () => Promise<void>, onQueueWrite?: () => Promise<void>) => {
   const real = new JsonlLogStore({ dir: join(dir, "sessions") });
   const state = { opens: new Map<string, number>(), failing: new Set<string>() };
   const store: LogStore = {
@@ -1358,6 +1358,7 @@ const flaky = (beforeRead?: () => Promise<void>) => {
     open: async (id) => {
       state.opens.set(id, (state.opens.get(id) ?? 0) + 1);
       const log = await real.open(id);
+      let appended = Promise.resolve();
       const wrapped: SessionLog = {
         sessionId: log.sessionId,
         lastSeq: () => log.lastSeq(),
@@ -1369,10 +1370,21 @@ const flaky = (beforeRead?: () => Promise<void>) => {
         },
         subscribe: (listener) => log.subscribe(listener),
         close: () => log.close(),
-        append: async (record) => {
-          if (state.failing.has("*") || state.failing.has(record.kind))
-            throw new Error("disk full");
-          return log.append(record);
+        append: (record) => {
+          const write = appended.then(async () => {
+            if (
+              (record.data as { sessionUpdate?: string })?.sessionUpdate === "_cycle/queue_update"
+            )
+              await onQueueWrite?.();
+            if (state.failing.has("*") || state.failing.has(record.kind))
+              throw new Error("disk full");
+            return log.append(record);
+          });
+          appended = write.then(
+            () => {},
+            () => {},
+          );
+          return write;
         },
       };
       return wrapped;
@@ -1773,6 +1785,111 @@ test("a prompt whose queue snapshot cannot be written is refused, not confirmed 
   ).rejects.toMatchObject({ code: CycleErrorCode.LogUnavailable });
   release();
 });
+
+for (const outcome of ["send", "cancel", "exit", "disk"] as const) {
+  test(`a queued prompt has one destination across a paused dispatch and ${outcome}`, async () => {
+    const first = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let pause = false;
+    const { store } = flaky(undefined, async () => {
+      if (!pause) return;
+      pause = false;
+      entered.resolve();
+      await finish.promise;
+      if (outcome === "disk") throw new Error("disk full");
+    });
+    const fake = fakeAgent({ onPrompt: () => first.promise });
+    const { daemon } = await startOn(store, fake);
+    const c = await connectClient(daemon);
+    const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: dir });
+    const attach = { sessionId, cwd: dir };
+    await c.agent.request(methods.agent.session.resume, attach);
+    const prompt = (s: string) =>
+      c.agent.request(methods.agent.session.prompt, { sessionId, prompt: text(s) });
+    await prompt("first");
+    const readDoc = () =>
+      c.agent.request(
+        "_cycle/doc/read" as never,
+        { sessionId, path: "a.md" } as never,
+      ) as Promise<DocRead>;
+    if (outcome === "exit") {
+      await writeFile(join(dir, "a.md"), "hello\n");
+      const { version } = await readDoc();
+      await c.agent.request(
+        "_cycle/doc/comment" as never,
+        {
+          sessionId,
+          path: "a.md",
+          version,
+          intent: "ask",
+          text: "why?",
+          anchor: { startLine: 1, startColumn: 0, endLine: 1, endColumn: 5, quote: "hello" },
+        } as never,
+      );
+    }
+    const queued = await prompt("queued");
+    pause = true;
+    first.resolve();
+    try {
+      await entered.promise;
+      expect(fake.log.prompts).toEqual(["first"]);
+      if (outcome === "cancel") {
+        await c.agent.notify(methods.agent.session.cancel, { sessionId });
+        await until(() => fake.log.cancels > 0, "cancel processed");
+      }
+      if (outcome === "exit") {
+        fake.crash();
+        const listed = await c.agent.request(methods.agent.session.list, {});
+        expect(stateOf(listed.sessions.find((row) => row.sessionId === sessionId))).toBe("stopped");
+      }
+    } finally {
+      finish.resolve();
+    }
+    const returned = (client: typeof c) =>
+      client.seen.flatMap(
+        ({ update }) =>
+          (update as { returned?: { queueId: string }[] }).returned?.map((e) => e.queueId) ?? [],
+      );
+    if (outcome === "send") {
+      await until(() => c.ended() >= 2, "second turn finished");
+      expect(fake.log.prompts).toEqual(["first", "queued"]);
+      expect(returned(c)).toEqual([]);
+    } else if (outcome === "disk") {
+      await until(
+        () =>
+          c.seen.some(
+            ({ update }) =>
+              (update as { error?: { code: number } }).error?.code ===
+              CycleErrorCode.LogUnavailable,
+          ),
+        "history failure",
+      );
+      await daemon.close();
+      open.splice(open.indexOf(daemon), 1);
+      const recovered = await start();
+      const next = await connectClient(recovered.daemon);
+      await next.agent.request(methods.agent.session.resume, attach);
+      await until(() => returned(next).length > 0, "recovered draft");
+      expect(returned(next)).toEqual([queued.messageId]);
+      expect(fake.log.prompts).toEqual(["first"]);
+    } else {
+      await until(() => returned(c).length > 0, "returned draft");
+      expect(returned(c)).toEqual([queued.messageId]);
+      expect(fake.log.prompts).toEqual(["first"]);
+      if (outcome === "exit") {
+        let replies: string[] = [];
+        const deadline = Date.now() + 3000;
+        do {
+          replies = (await readDoc()).threads[0]?.comments.map((comment) => comment.text) ?? [];
+          if (replies.includes("This was not given to the agent.")) break;
+          await Bun.sleep(5);
+        } while (Date.now() < deadline);
+        expect(replies).toEqual(["why?", "This was not given to the agent."]);
+      }
+    }
+  });
+}
 
 test("a half line left by a crash is not damage: the session is listed and opens as before", async () => {
   const [id] = (await seedSessions(1)) as [string];

@@ -3,6 +3,7 @@ import { queueFull, RpcError } from "./errors.ts";
 
 export class PromptQueue {
   #entries: QueueEntry[] = [];
+  dispatching: QueueEntry | undefined;
 
   get length(): number {
     return this.#entries.length;
@@ -59,7 +60,7 @@ export class PromptQueue {
   }
 
   retry(entry: QueueEntry): void {
-    if (!entry.doc) this.#entries.unshift(entry);
+    if (!entry.doc) this.#entries.unshift({ queueId: entry.queueId, prompt: entry.prompt });
   }
 
   takeAll(): QueueEntry[] {
@@ -68,12 +69,12 @@ export class PromptQueue {
     return entries;
   }
 
-  resumeUpdate(returnInterrupted: () => void): number {
+  resumeUpdate(returnInterrupted: (entries: QueueEntry[]) => void): number {
     const held = this.#entries.filter((entry) => entry.hold === "update");
     if (held.length) {
-      this.#entries = this.#entries.filter((entry) => entry.hold !== "update");
-      returnInterrupted();
-      this.#entries.unshift(...held);
+      const interrupted = this.#entries.filter((entry) => entry.hold !== "update");
+      this.#entries = held;
+      if (interrupted.length) returnInterrupted(interrupted);
     }
     return held.length;
   }

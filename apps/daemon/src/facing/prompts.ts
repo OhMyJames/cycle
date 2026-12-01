@@ -54,7 +54,7 @@ export const registerPrompts = (
     core.returnQueue(session, "cancelled");
     // The agent is still starting, or a prompt is still being made ready: there is no turn to stop, so what is about to
     // be given to it is held back.
-    if (session.starting !== undefined || session.preparing > 0) session.startingCancels++;
+    session.startingCancels++;
     await session.link?.agent
       .notify(methods.agent.session.cancel, { sessionId: session.entry.agentSessionId })
       .catch(() => undefined);
