@@ -655,8 +655,8 @@ export class Daemon {
       try {
         const session = await this.#session(id);
         if (session.closed) continue;
-        const count = session.queue.resumeUpdate(() =>
-          this.#returnQueue(session, "interrupted", true),
+        const count = session.queue.resumeUpdate((entries) =>
+          this.#handBack(session, entries, "interrupted"),
         );
         if (!count) continue;
         this.#log.info("held_prompts_resumed", { session: id, count });
@@ -1602,6 +1602,7 @@ export class Daemon {
   // ---- the queue (docs/protocol.md §8) ----
 
   async #restoreQueue(session: Session): Promise<void> {
+    let unknown: QueueEntry | undefined;
     for (const record of await session.log.read()) {
       if (record.kind === "meta") {
         const ack = (record.data as { acknowledgedReturn?: string }).acknowledgedReturn;
@@ -1612,17 +1613,32 @@ export class Daemon {
       ) {
         const parsed = QueueUpdateSchema.safeParse(record.data);
         if (!parsed.success) continue;
-        const { entries, returnId, returned, reason } = parsed.data;
+        const { entries, dispatching, returnId, returned, reason } = parsed.data;
+        unknown = dispatching;
         session.queue.restore(entries);
         if (returnId && returned && reason)
           session.returns.set(returnId, { returned, reason, durable: true });
       }
     }
+    if (unknown) {
+      if (unknown.doc) await this.#publishQueue(session);
+      else await this.#saveReturn(session, [unknown], "interrupted");
+    }
   }
 
-  #indexQueue(session: Session, queued: boolean): void {
-    if ((session.entry.queued === true) !== queued)
-      this.#remember(session, { queued: queued ? true : undefined } as Partial<SessionEntry>);
+  #indexQueue(session: Session, queued: boolean): Promise<boolean> {
+    if ((session.entry.queued === true) !== queued) {
+      const patch = { queued: queued ? true : undefined } as Partial<SessionEntry>;
+      session.entry = { ...session.entry, ...patch };
+      session.queueIndexed = this.#index.update(session.id, patch).then(
+        () => true,
+        (error) => {
+          this.#historyFailed(session, error);
+          return false;
+        },
+      );
+    }
+    return session.queueIndexed;
   }
 
   /**
@@ -1633,24 +1649,30 @@ export class Daemon {
     session: Session,
     back?: { returnId: string; returned: QueueEntry[]; reason: QueueReason },
   ): Promise<boolean> {
-    const queued = session.queue.length > 0 || session.returns.size > 0;
-    if (queued) this.#indexQueue(session, true);
-    return this.#write(session, {
+    const queued = this.#hasQueueWork(session);
+    const indexed = queued ? this.#indexQueue(session, true) : session.queueIndexed;
+    const appended = this.#write(session, {
       kind: "update",
       data: {
         sessionUpdate: QUEUE_UPDATE,
         entries: session.queue.snapshot(),
+        ...(session.queue.dispatching && { dispatching: session.queue.dispatching }),
         ...(session.queue.holdsUpdate ? { hold: "update" } : {}),
         ...(back !== undefined ? back : {}),
       },
-    }).then((written) => {
+    });
+    return Promise.all([indexed, appended]).then(([discoverable, written]) => {
+      if (!discoverable) return false;
       if (written) {
-        if (!queued && !session.queue.length && !session.returns.size)
-          this.#indexQueue(session, false);
+        if (!queued && !this.#hasQueueWork(session)) void this.#indexQueue(session, false);
         this.#changed();
       }
       return written;
     });
+  }
+
+  #hasQueueWork(session: Session): boolean {
+    return !!(session.queue.dispatching || session.queue.length || session.returns.size);
   }
 
   /**
@@ -1676,7 +1698,10 @@ export class Daemon {
       return;
     }
     // A comment on a document is not handed back to a box to be typed again: it is told it was not done.
-    const entries = session.queue.takeAll();
+    this.#handBack(session, session.queue.takeAll(), reason);
+  }
+
+  #handBack(session: Session, entries: QueueEntry[], reason: QueueReason): void {
     const returned = entries.filter((e) => e.doc === undefined);
     for (const e of entries)
       if (e.doc !== undefined)
@@ -1693,13 +1718,15 @@ export class Daemon {
       void this.#publishQueue(session);
       return;
     }
+    void this.#saveReturn(session, returned, reason);
+  }
+
+  async #saveReturn(session: Session, returned: QueueEntry[], reason: QueueReason): Promise<void> {
     const returnId = randomUUID();
     const batch = { returned, reason, durable: false };
     session.returns.set(returnId, batch);
-    void this.#publishQueue(session, { returnId, returned, reason }).then((written) => {
-      batch.durable = written;
-      this.#offerReturn(session);
-    });
+    batch.durable = await this.#publishQueue(session, { returnId, returned, reason });
+    this.#offerReturn(session);
   }
 
   #offerReturn(session: Session): void {
@@ -1744,7 +1771,7 @@ export class Daemon {
       throw logUnavailable(session.id, session.historyError ?? HISTORY_NOT_SAVED);
     session.returns.delete(id);
     session.returnOwner = undefined;
-    this.#indexQueue(session, !!(session.queue.length || session.returns.size));
+    void this.#indexQueue(session, this.#hasQueueWork(session));
     this.#offerReturn(session);
     return true;
   }
@@ -2400,6 +2427,7 @@ export class Daemon {
       this.#endTurnWithError(session, CycleErrorCode.AgentExited, "The agent exited");
     }
     // What waits for an agent that is gone is handed back, after the idle that says why.
+    this.#turns.agentClosed(session);
     this.#returnQueue(session, "error");
     this.#changed();
   }

@@ -78,6 +78,7 @@ export class TurnScheduler {
     const entry = session.queue.takeNext();
     if (!entry) return;
     this.#reserved.set(session, entry);
+    session.queue.dispatching = entry;
     void this.#start(session, asPrompt(entry.prompt), entry.doc, entry).catch(() => undefined);
   }
 
@@ -85,6 +86,7 @@ export class TurnScheduler {
     const entry = this.#reserved.get(session);
     if (entry) {
       this.#reserved.delete(session);
+      session.queue.dispatching = undefined;
       session.queue.restore([entry, ...session.queue.snapshot()]);
       return true;
     }
@@ -92,9 +94,24 @@ export class TurnScheduler {
   }
 
   afterTurn(session: Session, reason: string): void {
+    if (!this.#reserved.has(session)) this.#finishDispatch(session);
     if (reason !== "end_turn")
       this.effects.returnQueue(session, reason === "cancelled" ? "cancelled" : "error");
     else if (!this.effects.draining()) this.dispatchNext(session);
+  }
+
+  agentClosed(session: Session): void {
+    if (this.#reserved.has(session)) return;
+    const entry = session.queue.dispatching;
+    if (entry) session.queue.retry(entry);
+    this.#finishDispatch(session);
+  }
+
+  #finishDispatch(session: Session): void {
+    session.turnGeneration++;
+    if (!session.queue.dispatching) return;
+    session.queue.dispatching = undefined;
+    void this.effects.publish(session);
   }
 
   async #start(
@@ -105,6 +122,7 @@ export class TurnScheduler {
   ): Promise<PromptResponse> {
     const stopsBefore = session.startingCancels;
     session.beginTurn();
+    const generation = session.turnGeneration;
     const turnDoc: Session["turnDoc"] = doc && {
       job: doc,
       said: new Map(),
@@ -113,6 +131,7 @@ export class TurnScheduler {
     };
     let released = false;
     const claim = () => {
+      if (generation !== session.turnGeneration) return false;
       if (!queued) return true;
       if (this.#reserved.get(session) !== queued) return false;
       this.#reserved.delete(session);
@@ -129,12 +148,24 @@ export class TurnScheduler {
       if (queued) await Promise.all([this.#persist(session), before]);
       else if (before) await before;
       if (queued && this.#reserved.get(session) !== queued) return { messageId: queued.queueId };
-      return await this.effects.send(session, prompt, stopsBefore, claim);
+      const response = await this.effects.send(session, prompt, stopsBefore, claim);
+      if (queued && released && session.queue.dispatching === queued) {
+        session.queue.dispatching = undefined;
+        await this.#persist(session);
+      }
+      return response;
     } catch (error) {
+      if (!queued && doc && typeof error === "object" && error !== null)
+        this.docFailures.add(error);
+      if (generation !== session.turnGeneration) throw error;
       if (queued && !released && (this.effects.closing() || !claim())) throw error;
+      if (queued && session.queue.dispatching !== queued) throw error;
       this.effects.failed(session, error);
-      if (queued) session.queue.retry(queued);
-      else if (doc && typeof error === "object" && error !== null) this.docFailures.add(error);
+      if (queued) {
+        session.queue.dispatching = undefined;
+        session.queue.retry(queued);
+        void this.effects.publish(session);
+      }
       this.effects.returnQueue(session, "error");
       throw error;
     }

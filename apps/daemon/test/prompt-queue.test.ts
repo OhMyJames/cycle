@@ -18,8 +18,9 @@ test("update recovery preserves FIFO on each side of every possible held/waiting
       const queue = new PromptQueue();
       queue.restore(entries);
       let interrupted: QueueEntry[] = [];
-      const count = queue.resumeUpdate(() => {
-        interrupted = queue.takeAll();
+      const count = queue.resumeUpdate((returned) => {
+        interrupted = returned;
+        expect(queue.snapshot()).toEqual(entries.filter((e) => e.hold));
       });
       const held = entries.filter((e) => e.hold);
       expect(count).toBe(held.length);

@@ -55,6 +55,7 @@ export class Session {
   agentState: "running" | "idle" | "requires_action" = "idle";
   /** The turn in progress has a turn end on record (the agent's, or the daemon's for a failure): a second is not written. */
   turnEnded = true;
+  turnGeneration = 0;
   readonly pending = new Map<string, Pending>();
   /**
    * The comment on a document that the turn in progress is the agent's answer to (docs/protocol.md §8 "文档批注"), and
@@ -77,6 +78,7 @@ export class Session {
   promptSuggestions: boolean | undefined;
   /** Prompts sent while the agent was working, oldest first (docs/protocol.md §8). */
   readonly queue = new PromptQueue();
+  queueIndexed: Promise<boolean> = Promise.resolve(true);
   /** Why the queue is being held for a client to attach, when it was to be handed back and none was there. */
   heldReason: QueueReason | undefined;
   readonly returns = new Map<
@@ -111,6 +113,7 @@ export class Session {
   }
 
   beginTurn(): void {
+    this.turnGeneration++;
     this.agentState = "running";
     this.turnEnded = false;
     this.turnDoc = undefined;

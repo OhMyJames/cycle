@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readdir, readFile } from "node:fs/promises";
+import { appendFile, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { CycleErrorCode, QUEUE_LIMIT, type QueueUpdate } from "@cycle/protocol";
@@ -64,6 +64,92 @@ const working = async (
   await c.agent.request(methods.agent.session.prompt, { sessionId, prompt: text("first") });
   return { fake, daemon, c, sessionId, release: slow.open };
 };
+
+for (const outcome of ["resolve", "reject"] as const) {
+  test(`a late ${outcome} for an ended queued turn leaves its successor running`, async () => {
+    const first = gate();
+    const last = gate();
+    const late = gate();
+    const { c, fake, sessionId } = await working({
+      onPrompt: async ({ prompt }) => {
+        if (prompt === "first") await first.closed;
+        if (prompt === "last") await last.closed;
+      },
+      beforePromptAck: async (prompt) => {
+        if (prompt !== "middle") return;
+        await late.closed;
+        if (outcome === "reject") throw new Error("late response");
+      },
+    });
+    const send = (s: string) =>
+      c.agent.request(methods.agent.session.prompt, { sessionId, prompt: text(s) });
+    try {
+      await send("middle");
+      await send("last");
+      first.open();
+      await until(() => fake.log.prompts.includes("last"), "successor turn");
+      late.open();
+      const queued = await send("tail");
+      expect(queued._meta).toMatchObject({ "cycle/queued": true });
+      last.open();
+      await until(() => c.ended() === 4, "all four turns ended");
+      expect(fake.log.prompts).toEqual(["first", "middle", "last", "tail"]);
+      expect(handbacks(c.seen)).toHaveLength(0);
+    } finally {
+      first.open();
+      late.open();
+      last.open();
+    }
+  });
+}
+
+for (const cut of ["waiting", "dispatching", "confirmed"] as const) {
+  for (const held of [false, true]) {
+    test(`recover a ${held ? "held" : "regular"} prompt cut at ${cut}`, async () => {
+      const { c, sessionId, daemon } = await working();
+      const { messageId: queueId } = await c.agent.request(methods.agent.session.prompt, {
+        sessionId,
+        prompt: text("draft"),
+      });
+      await daemon.close();
+      open.length = 0;
+      const path = join(sessionsDir(dir), `${sessionId}.jsonl`);
+      const last = JSON.parse((await readFile(path, "utf8")).trimEnd().split("\n").at(-1) ?? "{}");
+      const entry = { queueId, prompt: text("draft"), ...(held && { hold: "update" }) };
+      const data = {
+        sessionUpdate: "_cycle/queue_update",
+        entries: cut === "waiting" ? [entry] : [],
+        ...(cut === "dispatching" && { dispatching: entry }),
+      };
+      await appendFile(
+        path,
+        `${JSON.stringify({ seq: last.seq + 1, ts: last.ts, kind: "update", data })}\n`,
+      );
+      const fake = fakeAgent();
+      const recovered = await start(fake);
+      const next = await connectClient(recovered, { ackReturns: true });
+      const watch = { sessionId, cwd: "/tmp" };
+      await next.agent.request(methods.agent.session.resume, watch);
+      const returns = cut === "dispatching" || (cut === "waiting" && !held);
+      if (returns) {
+        await until(() => handbacks(next.seen).length > 0, "durable handback");
+        const batch = handbacks(next.seen)[0]?.update;
+        expect(batch?.returned?.map((e) => e.queueId)).toEqual([queueId]);
+        expect(batch?.reason).toBe("interrupted");
+        await next.agent.request(
+          "_cycle/prompt/ack_return" as never,
+          { sessionId, returnId: batch?.returnId } as never,
+        );
+      } else if (cut === "waiting") await until(() => next.ended() > 0, "held prompt sent");
+      expect(fake.log.prompts).toEqual(cut === "waiting" && held ? ["draft"] : []);
+      await recovered.close();
+      open.length = 0;
+      const again = await connectClient(await start(fake));
+      await again.agent.request(methods.agent.session.resume, watch);
+      expect(handbacks(again.seen)).toHaveLength(0);
+    });
+  }
+}
 
 test("a prompt while the agent works is queued, then sent in order when the turn ends well", async () => {
   const { fake, c, sessionId, release } = await working();
@@ -186,7 +272,10 @@ test("a queued prompt whose turn is cut short by the agent exiting is a turn tha
   await until(() => queueUpdates(c.seen).length === 1, "the snapshot of the queue");
   first.open();
   // The first turn ended well, so the second goes: it is the turn that is running when the agent dies.
-  await until(() => queueUpdates(c.seen).length === 2, "the second prompt to be sent");
+  await until(
+    () => queueUpdates(c.seen).some(({ update }) => update.dispatching),
+    "the dispatch snapshot",
+  );
   await until(() => turns === 2, "the agent to have the second prompt");
   fake.crash();
   const failed = () =>
@@ -260,10 +349,7 @@ test("a queue left by a restart is handed back to the client that attaches, live
   await c.agent.request(methods.agent.session.prompt, { sessionId, prompt: text("second") });
   await until(() => queueUpdates(c.seen).length === 1, "a snapshot");
   // The index says there is a queue before the daemon stops: that is how a restart knows to look.
-  await waitFor(
-    async () => /"queued":\s*true/.test(await readFile(indexPath(dir), "utf8")),
-    "the index",
-  );
+  expect(JSON.parse(await readFile(indexPath(dir), "utf8")).sessions[sessionId].queued).toBe(true);
   await first.close();
   open.length = 0;
 
