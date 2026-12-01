@@ -9,6 +9,7 @@ import {
   readCiOnce as readCiOnceWith,
   renderPr,
   renderPrTitle,
+  renderReviewComment,
   validatePr,
 } from "../src/pr.ts";
 import type { Exec, ExecResult } from "../src/types.ts";
@@ -863,4 +864,56 @@ test("readAutoMerge and disableAutoMerge use gh with deliverEnv; failures and ti
     expect(c.env.GH_TOKEN).toBeDefined();
     expect(c.env.OPENAI_API_KEY).toBeUndefined();
   }
+});
+
+test("renderReviewComment lists every check actually counted from CiStatus instead of only required config checks", () => {
+  const status = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        checkRun("check", "COMPLETED", "SUCCESS"),
+        checkRun("browser", "COMPLETED", "SUCCESS"),
+        checkRun("integration", "COMPLETED", "SUCCESS"),
+        checkRun("build", "COMPLETED", "SUCCESS"),
+        checkRun("deploy", "COMPLETED", "SKIPPED"),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(status.state).toBe("passed");
+
+  const comment = renderReviewComment({
+    issueKey: "CYC-608",
+    ciChecks: DEFAULT_CI_CHECKS,
+    ciStatus: status,
+    ciGreen: true,
+    sessionId: "review-1",
+    verdict: {
+      decision: "merge",
+      summary: "all checks green",
+      reasons: [],
+      findings: [],
+    },
+  });
+  expect(comment).toContain("CI（check / browser / integration / build / deploy）：✅ 全绿");
+
+  const redComment = renderReviewComment({
+    issueKey: "CYC-608",
+    ciStatus: status,
+    ciGreen: false,
+    sessionId: "review-2",
+  });
+  expect(redComment).toContain(
+    "CI（check / browser / integration / build / deploy）：❌ 未确认全绿",
+  );
+
+  const fallbackComment = renderReviewComment({
+    issueKey: "CYC-608",
+    ciChecks: DEFAULT_CI_CHECKS,
+    ciGreen: true,
+    sessionId: "review-3",
+    verdict: { decision: "escalate", summary: "needs human", reasons: ["check"], findings: [] },
+  });
+  expect(fallbackComment).toContain("CI（check / browser / integration）：✅ 全绿");
 });

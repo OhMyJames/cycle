@@ -247,3 +247,25 @@ test("a floor hit merges nothing, even when auto-merge would be refused as clean
   expect(result).toMatchObject({ status: "delivered", autoMerge: false });
   expect(merges(world.calls)).toHaveLength(0);
 });
+
+test("PR review comment and ticket comment list every counted check including out-of-list checks (CYC-608)", async () => {
+  const ciWithExtra = {
+    headRefOid: REVIEWED_SHA,
+    statusCheckRollup: [
+      { __typename: "CheckRun", name: "check", status: "COMPLETED", conclusion: "SUCCESS" },
+      { __typename: "CheckRun", name: "browser", status: "COMPLETED", conclusion: "SUCCESS" },
+      { __typename: "CheckRun", name: "integration", status: "COMPLETED", conclusion: "SUCCESS" },
+      { __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "SUCCESS" },
+      { __typename: "CheckRun", name: "deploy", status: "COMPLETED", conclusion: "SKIPPED" },
+    ],
+  };
+  const { result, tracker } = await runReviewCase(dir, OK_PATHS, { ciResponse: ciWithExtra });
+  expect(result).toMatchObject({ status: "delivered", autoMerge: true });
+  const prComment = await readFile(join(dir, "runs", "CYC-1", "review-comment.md"), "utf8");
+  expect(prComment).toContain("CI（check / browser / integration / build / deploy）：✅ 全绿");
+  expect(
+    tracker.comments.some((c) =>
+      c.includes("CI（check / browser / integration / build / deploy）"),
+    ),
+  ).toBe(true);
+});
