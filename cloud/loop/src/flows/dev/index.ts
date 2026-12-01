@@ -10,6 +10,7 @@ import { preflight } from "../../preflight.ts";
 import { DevStateSchema } from "../../store.ts";
 import type { Issue } from "../../types.ts";
 import { blockTicket, sendBack, ticketStillMine, ticketStillWanted } from "../ticket.ts";
+import { approvalStep } from "./approval.ts";
 import { ci, ciSubject } from "./ci.ts";
 import { claim } from "./claim.ts";
 import { rollbackMerge } from "./conflict.ts";
@@ -39,7 +40,11 @@ export const devFlow = (host: FlowHost): Flow => {
       },
       graph_plan: {
         field: "dev",
-        step: ({ run, issue, save }) => graphPlan(host, asDev(run), issue, save),
+        step: ({ run, issue, book, save }) => graphPlan(host, asDev(run), issue, save, book),
+      },
+      graph_approval: {
+        field: "dev",
+        step: ({ run, issue, book, save }) => approvalStep(host, asDev(run), issue, book, save),
       },
       dev: {
         field: "dev",
@@ -229,7 +234,14 @@ export const devFlow = (host: FlowHost): Flow => {
       return {
         run: {
           ...current,
-          resumeFrom: from === null || from === "claimed" || from === "dev" ? from : "verify",
+          // D20: a run that is to make its graph again (put back from the approval) makes it from the new criteria.
+          resumeFrom:
+            from === null ||
+            from === "claimed" ||
+            from === "dev" ||
+            (from === "graph_plan" && current.dev.graphApproval != null)
+              ? from
+              : "verify",
           dev: noted,
         },
         book: CriteriaBook.fromSpecs(pre.specs),
@@ -243,12 +255,42 @@ export const devFlow = (host: FlowHost): Flow => {
       for (const id of x.kept) if (id.startsWith(`${key}:`)) x.kept.delete(id);
     },
 
-    block: (args) =>
-      blockTicket(host, args, {
-        firstPhase: "dev",
-        session: `Dev 会话「[${args.run.key}] Dev」`,
-        redact: (said) => said,
-      }),
+    block: (args) => {
+      // D20: a run Blocked while its graph waited for approval keeps no unapproved graph and starts again from
+      // `graph_plan` when it is put back, with the count of returns at zero.
+      const current = asDev(args.run);
+      const approval = current.dev.graphApproval ?? null;
+      const atApproval = current.phase === "graph_approval" && approval !== null;
+      if (atApproval) host.d.store.transaction((tx) => tx.deleteGraph(current.key));
+      return blockTicket(
+        host,
+        atApproval
+          ? {
+              ...args,
+              run: {
+                ...current,
+                dev: {
+                  ...current.dev,
+                  activeNodeId: null,
+                  graphApproval: {
+                    ...approval,
+                    state: "awaiting_approval",
+                    returns: [],
+                    single: false,
+                    byOperator: false,
+                  },
+                },
+              },
+              resumeFrom: "graph_plan",
+            }
+          : args,
+        {
+          firstPhase: "dev",
+          session: `Dev 会话「[${args.run.key}] Dev」`,
+          redact: (said) => said,
+        },
+      );
+    },
 
     // Done is not enough: the pull request must be merged. One closed without merging is left for a person.
     async whenDone(run) {

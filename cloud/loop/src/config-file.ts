@@ -140,6 +140,20 @@ export const PrReviewSchema = z
   })
   .strict();
 
+/**
+ * D16: the execution graph waits for a person's approval in the tracker before Dev starts. Left out, or
+ * `enabled: false`, the graph runs as soon as it is made. The labels are names looked up in the tracker; all three
+ * must exist when it is on.
+ */
+export const GraphApprovalSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    pendingLabel: text.default("待批执行图"),
+    approvedLabel: text.default("执行图已批准"),
+    returnedLabel: text.default("执行图打回"),
+  })
+  .strict();
+
 /** The operator agent (CYC-486): `blockedThreshold` Blocked tickets wake it; it also looks at the Project every `inspectIntervalMinutes`. */
 export const OperatorSchema = z
   .object({
@@ -204,6 +218,8 @@ export const ConfigFileSchema = z.object({
   operator: OperatorSchema.optional(),
   /** Role slots and lease timing for node scheduling (CYC-575). */
   concurrency: ConcurrencySchema.optional(),
+  /** D16: the execution graph waits for a person's approval. */
+  graphApproval: GraphApprovalSchema.optional(),
   /** D8: what the loop does after it hands a work item over. */
   delivery: z
     .object({

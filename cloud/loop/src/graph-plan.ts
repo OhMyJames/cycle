@@ -134,6 +134,8 @@ export const checkPlannerReply = async (
   text: string,
   worktree: string,
   verification?: Verification | null | undefined,
+  /** D18 N5: a replan may give a single node. */
+  minNodes = PLANNER_MIN_NODES,
 ): Promise<PlannerCheck> => {
   const block = Array.from(text.matchAll(FENCED)).at(-1);
   if (block === undefined)
@@ -156,11 +158,11 @@ export const checkPlannerReply = async (
     typeof raw === "object" && raw !== null && !Array.isArray(raw) && "nodes" in raw
       ? (raw as { nodes: unknown }).nodes
       : raw;
-  if (Array.isArray(nodes) && nodes.length < PLANNER_MIN_NODES)
+  if (Array.isArray(nodes) && nodes.length < minNodes)
     return {
       ok: false,
       reasons: [
-        `The graph has ${nodes.length} node(s); it must have ${PLANNER_MIN_NODES} to ${PLANNER_MAX_NODES}.`,
+        `The graph has ${nodes.length} node(s); it must have ${minNodes} to ${PLANNER_MAX_NODES}.`,
       ],
     };
   const checked = validateGraphSpecs(nodes, { maxNodes: PLANNER_MAX_NODES, verification });

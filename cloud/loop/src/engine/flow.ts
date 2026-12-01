@@ -180,6 +180,7 @@ export const judgeFixRound = (
 export const PHASE_NAMES: Record<string, string> = {
   claimed: "领单",
   graph_plan: "规划执行图",
+  graph_approval: "等批执行图",
   dev: "开发",
   verify: "验证",
   qa: "独立审查",

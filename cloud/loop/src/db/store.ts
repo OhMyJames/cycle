@@ -412,6 +412,12 @@ export class StoreOps {
     });
   }
 
+  /** Removes the run's Task Graph (D20: a graph never approved is not kept for when the run is put back). */
+  deleteGraph(key: string): void {
+    this.db.query("DELETE FROM graph_nodes WHERE run_key = ?").run(key);
+    this.db.query("DELETE FROM run_graphs WHERE run_key = ?").run(key);
+  }
+
   /** Atomically replaces the run's Task Graph metadata and nodes, stamping `updatedAt`. */
   saveGraph(graph: TaskGraph): TaskGraph {
     const now = this.now().toISOString();

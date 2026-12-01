@@ -264,6 +264,17 @@ export type Config = AgentOverrides & {
   autoMerge: boolean;
   /** D8: a work item in In Review moves to Done once its merge request is merged. Off by default. */
   moveToDoneOnMerge: boolean;
+  /** D16: the labels a person approves or returns an execution graph with; null: the graph runs as soon as it is made. */
+  graphApproval: GraphApprovalConfig | null;
+};
+
+/** A tracker label, by id and by the name a person sees. */
+export type NamedLabel = { id: number; name: string };
+
+export type GraphApprovalConfig = {
+  pending: NamedLabel;
+  approved: NamedLabel;
+  returned: NamedLabel;
 };
 
 export type PlanningConfig = {
@@ -355,6 +366,7 @@ export const defaultConfig = (
   verification: null,
   autoMerge: true,
   moveToDoneOnMerge: false,
+  graphApproval: null,
   ...partial,
 });
 

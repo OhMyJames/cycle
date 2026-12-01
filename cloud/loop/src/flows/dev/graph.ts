@@ -7,7 +7,15 @@
 import type { CriteriaBook } from "../../criteria.ts";
 import { parseVerify, verifyOutcome, withStrict } from "../../criteria.ts";
 import type { StoreOps } from "../../db/store.ts";
-import { Blocked, branchOf, head, judgeFixRound, NetworkWait, tail } from "../../engine/flow.ts";
+import {
+  Blocked,
+  branchOf,
+  head,
+  judgeFixRound,
+  NetworkWait,
+  type StepResult,
+  tail,
+} from "../../engine/flow.ts";
 import { writeIntent } from "../../engine/reconcile.ts";
 import { summarizeFailure } from "../../failure.ts";
 import {
@@ -46,6 +54,7 @@ import { type Issue, SessionLost, type TurnResult } from "../../types.ts";
 import { gateCommands } from "../../verify-rules.ts";
 import { checkResearch, parseResearch } from "../research/output.ts";
 import { clipFailureEntries, recordRoundWarn } from "../rounds.ts";
+import { requestApproval } from "./approval.ts";
 import { type DevRun, type FlowHost, type Save, where } from "./context.ts";
 import { docTexts } from "./docs.ts";
 import { restoreNodeModules } from "./node-modules.ts";
@@ -197,8 +206,21 @@ async function sizeSmallItem(
  * `graph_plan` phase: loads (or initializes from Plan docs) the run's Task Graph and advances to the first ready
  * node, or directly to whole-item `verify` if every node is already complete.
  */
-export async function graphPlan(h: FlowHost, run: DevRun, issue: Issue, save: Save): Promise<void> {
+export async function graphPlan(
+  h: FlowHost,
+  run: DevRun,
+  issue: Issue,
+  save: Save,
+  book?: CriteriaBook,
+): Promise<StepResult | undefined> {
   const { store, clock } = h.d;
+  // D16: with approval on, a graph runs only once a person approved it; the one approved is the one kept.
+  const approval = h.d.config.graphApproval !== null ? (run.dev.graphApproval ?? null) : null;
+  const gated = h.d.config.graphApproval !== null && approval?.state !== "approved";
+  if (approval?.state === "approved" && approval.single) {
+    await save({ phase: "dev", dev: { activeNodeId: null } });
+    return undefined;
+  }
   let graph = await store.loadGraph(run.key);
   if (graph === undefined && run.dev.fullFlowDocs.length > 0) {
     const texts = await docTexts(h, run, issue, ["Plan"]);
@@ -213,9 +235,11 @@ export async function graphPlan(h: FlowHost, run: DevRun, issue: Issue, save: Sa
   if (graph === undefined && run.dev.fullFlowDocs.length === 0) {
     graph = await sizeSmallItem(h, run, issue);
   }
+  // Entering `graph_plan` begins the count of returns again (D20).
+  if (gated) return requestApproval(h, run, issue, book, graph, save, []);
   if (graph === undefined) {
     await save({ phase: "dev", dev: { activeNodeId: null } });
-    return;
+    return undefined;
   }
   if (isGraphComplete(graph)) {
     const doneGraph: TaskGraph = {
@@ -226,7 +250,7 @@ export async function graphPlan(h: FlowHost, run: DevRun, issue: Issue, save: Sa
     await save({ phase: "verify", dev: { activeNodeId: null } }, (tx) => {
       tx.saveGraph(doneGraph);
     });
-    return;
+    return undefined;
   }
   const active =
     graph.currentNodeId !== null
@@ -253,9 +277,11 @@ export async function graphPlan(h: FlowHost, run: DevRun, issue: Issue, save: Sa
     { phase: target.role === "qa" ? "qa" : "dev", dev: { activeNodeId: target.id } },
     (tx) => {
       tx.saveGraph(nextGraph);
-      postGraphReadyComment(tx, run, issue, nextGraph);
+      // The approval comment already showed it (D16, spec §7.4).
+      if (approval === null) postGraphReadyComment(tx, run, issue, nextGraph);
     },
   );
+  return undefined;
 }
 
 /**

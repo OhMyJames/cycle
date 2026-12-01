@@ -25,7 +25,7 @@ import { githubForge } from "./ports/github.ts";
 import { gitlabForge } from "./ports/gitlab.ts";
 import { DaemonSessions } from "./ports/sessions.ts";
 import { docsBaseOf } from "./pr.ts";
-import { type LoopFields, resolveLoopFields, resolveProject } from "./project.ts";
+import { type LoopFields, labelsByName, resolveLoopFields, resolveProject } from "./project.ts";
 import { repoDisplayName } from "./projects.ts";
 import { runCommand } from "./runner.ts";
 import type { SecretKind } from "./secrets.ts";
@@ -70,6 +70,17 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       ? { timeoutMs: file.tuning.trackerTimeoutSeconds * 1000 }
       : {}),
   });
+  const projectReply = await tracker.getProject();
+  // D16: the three labels are required when approval is on; a missing one stops the Project from starting.
+  const approval = file.graphApproval?.enabled === true ? file.graphApproval : null;
+  const [pendingLabel, approvedLabel, returnedLabel] =
+    approval === null
+      ? []
+      : labelsByName(projectReply, file.projectKey, [
+          approval.pendingLabel,
+          approval.approvedLabel,
+          approval.returnedLabel,
+        ]);
   // Research (CYC-447) is resolved only when it is on; the folder is a document, which `get_project` does not list.
   const research = file.research?.enabled === true ? file.research : null;
   const design = file.design?.enabled === true ? file.design : null;
@@ -81,7 +92,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     planning: planned,
     ...setup
   } = resolveProject(
-    await tracker.getProject(),
+    projectReply,
     file,
     research === null
       ? undefined
@@ -157,6 +168,10 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     verification: file.verification ?? null,
     autoMerge: file.repo?.autoMerge ?? true,
     moveToDoneOnMerge: file.delivery?.moveToDoneOnMerge ?? false,
+    graphApproval:
+      pendingLabel !== undefined && approvedLabel !== undefined && returnedLabel !== undefined
+        ? { pending: pendingLabel, approved: approvedLabel, returned: returnedLabel }
+        : null,
   };
   const tuning = {
     initial: file.tuning ?? {},

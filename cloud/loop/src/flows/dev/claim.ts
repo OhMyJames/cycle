@@ -44,7 +44,9 @@ export async function claim(h: FlowHost, run: DevRun, issue: Issue, save: Save):
   await install(h, worktree, run.key);
   if (fresh) await recordInstall(h, run.key, worktree, before);
 
-  if (graph !== undefined && firstNode !== undefined) {
+  // D16: with approval on, no graph starts here; `graph_plan` shows it to a person first.
+  const approval = config.graphApproval !== null;
+  if (graph !== undefined && firstNode !== undefined && !approval) {
     const nowIso = clock.now().toISOString();
     const activeGraph = updateGraphNode(
       graph,
@@ -74,7 +76,7 @@ export async function claim(h: FlowHost, run: DevRun, issue: Issue, save: Save):
   // A small item with no graph yet is sized in `graph_plan`: one node, or 2–4 from the read-only planner (CYC-509).
   const sizing = graph === undefined && run.dev.fullFlowDocs.length === 0;
   await save({
-    phase: sizing ? "graph_plan" : "dev",
+    phase: sizing || approval ? "graph_plan" : "dev",
     dev: { nodeModulesReleased: false },
   });
 }

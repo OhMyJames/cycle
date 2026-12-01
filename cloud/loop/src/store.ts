@@ -27,6 +27,8 @@ import { type TaskGraph, TaskGraphSchema } from "./graph.ts";
 export const PHASES = [
   "claimed",
   "graph_plan",
+  /** D16: the execution graph waits for a person's approval in the tracker. */
+  "graph_approval",
   "dev",
   "verify",
   "qa",
@@ -73,6 +75,23 @@ const ResearchStateSchema = z.object({
   commented: z.boolean(),
 });
 export type ResearchState = z.infer<typeof ResearchStateSchema>;
+
+/**
+ * D16/D17: the approval of a run's execution graph. `attempt` counts the versions shown, never reset, so each comment is
+ * its own; `returns` are the person's returns of non-document graphs since the run last entered `graph_plan` (D20).
+ * `toBlock` is a Blocked the operator decided on (D17.2, D19): the run's own step carries it out.
+ */
+export const GraphApprovalStateSchema = z.object({
+  state: z.enum(["awaiting_approval", "awaiting_operator", "approved", "to_block"]),
+  attempt: z.number().int().min(0),
+  returns: z.array(z.object({ reason: z.string(), table: z.string() })).default([]),
+  /** No graph is kept: the one-node table stands for the work item as a whole (D16.3). */
+  single: z.boolean().default(false),
+  /** The graph shown was made by the operator (D17.3: returned again, it is Blocked). */
+  byOperator: z.boolean().default(false),
+  toBlock: z.string().optional(),
+});
+export type GraphApprovalState = z.infer<typeof GraphApprovalStateSchema>;
 
 /** What a dev run holds that a research run does not: the pull request, CI, the conflict merge and `node_modules`. */
 export const DevStateSchema = z.object({
@@ -126,6 +145,8 @@ export const DevStateSchema = z.object({
   bodyHash: z.string().nullable().optional(),
   /** CYC-467: a person changed the body while the run was blocked; Dev's next turn says so, once. */
   bodyChanged: z.boolean().optional(),
+  /** D16/D17: where the run's execution graph stands with the person who approves it; null when approval is off. */
+  graphApproval: GraphApprovalStateSchema.nullable().optional(),
 });
 export type DevState = z.infer<typeof DevStateSchema>;
 

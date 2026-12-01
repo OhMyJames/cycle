@@ -3,7 +3,7 @@
 // they are taken in board order (`position`): Todo is the first `unstarted`; In Progress, In Review and Blocked are
 // the first, second and third `started`.
 
-import type { Config, DocumentEntry, LoopPhase } from "./types.ts";
+import type { Config, DocumentEntry, LoopPhase, NamedLabel } from "./types.ts";
 
 export type ProjectSetup = Pick<
   Config,
@@ -54,6 +54,25 @@ export const startedColumnRole = (
     .sort((a, b) => a.position - b.position)
     .findIndex((c) => c.id === columnId);
   return nth === 0 ? "progress" : nth === 1 ? "review" : nth === 2 ? "blocked" : null;
+};
+
+/** Labels by name, each one required: a project without one of them cannot be run as configured (D16). */
+export const labelsByName = (
+  reply: unknown,
+  projectKey: string,
+  names: readonly string[],
+): NamedLabel[] => {
+  const body = rec(reply);
+  const data = rec(body.data ?? body);
+  return names.map((name) => {
+    const found = list(data.labels).find(
+      (r) => String(r.name).toLowerCase() === name.toLowerCase(),
+    );
+    const id = Number(found?.id);
+    if (found === undefined || !Number.isInteger(id))
+      throw new Error(`project ${projectKey}: no label named "${name}"`);
+    return { id, name };
+  });
 };
 
 export const resolveProject = (
