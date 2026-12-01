@@ -43,6 +43,7 @@ import { sessionAgent } from "../../roles.ts";
 import { findSecrets } from "../../secrets.ts";
 import type { RunPatch } from "../../store.ts";
 import { type Issue, SessionLost, type TurnResult } from "../../types.ts";
+import { gateCommands } from "../../verify-rules.ts";
 import { checkResearch, parseResearch } from "../research/output.ts";
 import { clipFailureEntries, recordRoundWarn } from "../rounds.ts";
 import { type DevRun, type FlowHost, type Save, where } from "./context.ts";
@@ -159,6 +160,7 @@ async function sizeSmallItem(
       }
       const checked = await checkPlannerReply(result.text, worktree, {
         localFs: config.workspaceMode !== "daemon",
+        verification: config.verification,
       });
       if (checked.ok) {
         specs = checked.specs;
@@ -203,7 +205,10 @@ export async function graphPlan(h: FlowHost, run: DevRun, issue: Issue, save: Sa
   let graph = await store.loadGraph(run.key);
   if (graph === undefined && run.dev.fullFlowDocs.length > 0) {
     const texts = await docTexts(h, run, issue, ["Plan"]);
-    const parsed = texts !== undefined ? parsePlanGraph(texts.plan) : { found: false as const };
+    const parsed =
+      texts !== undefined
+        ? parsePlanGraph(texts.plan, h.d.config.verification)
+        : { found: false as const };
     if (parsed.found && parsed.ok) {
       graph = buildGraph(run.key, "plan_doc", parsed.specs, clock.now().toISOString());
     }
@@ -567,14 +572,14 @@ export async function nodeVerify(
   const { exec, options } = verificationPass(h, run, worktree, node.id);
   const failures: string[] = [];
   for (const rawCommand of node.verify) {
-    const parsed = parseVerify(rawCommand);
+    const parsed = parseVerify(rawCommand, h.d.config.verification);
     if (parsed === undefined) {
       failures.push(`Disallowed node verify command: \`${rawCommand}\``);
       break;
     }
-    const argv = withStrict(parsed);
+    const argv = withStrict(parsed, h.d.config.verification);
     const done = await exec(argv, options);
-    const { failed, note } = verifyOutcome(argv, done);
+    const { failed, note } = verifyOutcome(argv, done, h.d.config.verification);
     if (failed) {
       const outcome = done.timedOut ? "timed out" : `exit ${done.code}`;
       failures.push(
@@ -848,8 +853,9 @@ export async function scheduleGraphFix(
   const appended = appendFixNode(closed, {
     title: input.title,
     goal: input.findings,
-    verify: input.verify ?? ["bun run check"],
+    verify: input.verify ?? gateCommands(h.d.config.verification),
     nowIso,
+    verification: h.d.config.verification,
   });
   if (!appended.ok) throw new Blocked(appended.reason);
 

@@ -148,3 +148,7 @@ export const projectAllowedText = (v: Verification): string =>
   ]
     .filter((text, at, all) => all.indexOf(text) === at)
     .join(", ");
+
+/** The gate as verify commands: `bun run check` when the Project has no verification of its own. */
+export const gateCommands = (v?: Verification | null): string[] =>
+  v ? v.gate.map((argv) => argv.join(" ")) : ["bun run check"];

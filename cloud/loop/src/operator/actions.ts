@@ -4,8 +4,9 @@
 
 import { parseCriteria } from "../criteria.ts";
 import { criterionSpecs, type RawOperatorAction } from "../parse/blocks.ts";
-import { ALLOWED_COMMANDS } from "../preflight.ts";
+import { allowedCommands } from "../preflight.ts";
 import type { RunRecord } from "../store.ts";
+import type { Verification } from "../verify-rules.ts";
 
 export const OPERATOR_VERBS = [
   "cancel_turn",
@@ -62,7 +63,11 @@ const reject = (code: RejectCode, reason: string): Validated => ({ ok: false, co
  * every criterion naming a command the loop may run, and no more than `maxCriteria` of them. The same rules as
  * preflight, from the same code.
  */
-export const criteriaProblems = (body: string, maxCriteria: number): string[] => {
+export const criteriaProblems = (
+  body: string,
+  maxCriteria: number,
+  verification?: Verification | null | undefined,
+): string[] => {
   // A heading would end the section: what follows it would be written into the description as a section of its own.
   if (/^[ \t]*#{1,6}(\s|$)/m.test(body)) return ["The criteria must not contain a heading line."];
   const parsed = parseCriteria(`## 验收标准\n${body}\n`);
@@ -70,13 +75,18 @@ export const criteriaProblems = (body: string, maxCriteria: number): string[] =>
   const problems: string[] = [];
   if (parsed.length > maxCriteria)
     problems.push(`It has ${parsed.length} criteria, at most ${maxCriteria} are allowed.`);
-  problems.push(...criterionSpecs(parsed, (n) => `Criterion ${n}`, ALLOWED_COMMANDS).reasons);
+  problems.push(
+    ...criterionSpecs(parsed, (n) => `Criterion ${n}`, allowedCommands(verification), verification)
+      .reasons,
+  );
   return problems;
 };
 
 export type ValidateDeps = {
   run: (key: string) => RunRecord | undefined;
   maxCriteria: number;
+  /** The Project's verification (D5); absent: the bun rules. */
+  verification?: Verification | null | undefined;
 };
 
 export const validateOperatorAction = (raw: RawOperatorAction, deps: ValidateDeps): Validated => {
@@ -115,7 +125,7 @@ export const validateOperatorAction = (raw: RawOperatorAction, deps: ValidateDep
             "bad_state",
             `${run.key} is ${run.phase}: the criteria can only be edited while it is blocked.`,
           );
-        const problems = criteriaProblems(raw.body, deps.maxCriteria);
+        const problems = criteriaProblems(raw.body, deps.maxCriteria, deps.verification);
         if (problems.length > 0) return reject("bad_criteria", problems.join(" "));
       } else if (run.devSessionId === null)
         return reject("no_dev_session", `${run.key} has no Dev session to give it to.`);

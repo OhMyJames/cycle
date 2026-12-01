@@ -8,6 +8,7 @@ import { isCleanStatusError } from "../../ports/github.ts";
 import { renderReviewComment } from "../../pr.ts";
 import { formatReviewFindings, type ReviewVerdict } from "../../prompts/index.ts";
 import type { Issue } from "../../types.ts";
+import { gateCommands } from "../../verify-rules.ts";
 import { commentOnce, type ReviewInput, reviewTask } from "../review/index.ts";
 import { recordRoundWarn } from "../rounds.ts";
 import { tellTicket } from "../ticket.ts";
@@ -242,7 +243,7 @@ export async function review(
     const scheduled = await scheduleGraphFix(h, run, {
       title: "修复 PR 独立评审问题",
       findings,
-      verify: ["bun run check"],
+      verify: gateCommands(config.verification),
       save,
       ...(graphWarn !== undefined ? { also: graphWarn } : {}),
     });

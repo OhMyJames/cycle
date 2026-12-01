@@ -1,5 +1,6 @@
 import type { CriteriaBook } from "../../criteria.ts";
 import type { Issue } from "../../types.ts";
+import { gateCommands } from "../../verify-rules.ts";
 import type { DevRun, FlowHost, Save } from "./context.ts";
 import { nodeVerify, reopenLastDevNode } from "./graph.ts";
 import { nextRound } from "./qa.ts";
@@ -30,7 +31,7 @@ export async function verify(
       .flatMap((c) => c.verify.map((argv) => argv.join(" ")));
     await nextRound(h, run, issue, failures.join("\n\n"), save, "dev", {
       fixTitle: "修复整单验收失败",
-      fixVerify: failedVerify.length > 0 ? failedVerify : ["bun run check"],
+      fixVerify: failedVerify.length > 0 ? failedVerify : gateCommands(h.d.config.verification),
       stage: "verify",
       failureEntries: failures,
     });

@@ -88,7 +88,7 @@ export const structuralEligibility = (
 };
 
 export type DeepConfig = Pick<Config, "maxCriteria" | "featureTypeId" | "bugTypeId"> &
-  Partial<Pick<Config, "research" | "design" | "fullFlowLabelId">> & {
+  Partial<Pick<Config, "research" | "design" | "fullFlowLabelId" | "verification">> & {
     /** The Done and Canceled column ids: a blocker anywhere else is unfinished. */
     closedColumnIds: readonly number[];
   };

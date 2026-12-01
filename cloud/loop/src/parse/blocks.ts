@@ -3,6 +3,7 @@
 import { z } from "zod";
 import type { CriterionSpec, ParsedCriterion } from "../criteria.ts";
 import { verifyArgv } from "../criteria.ts";
+import type { Verification } from "../verify-rules.ts";
 
 /** The content of the last `<tag>` block, trimmed; null when there is none. Earlier ones are drafts it replaced. */
 export const last = (text: string, tag: string): string | null => {
@@ -25,16 +26,22 @@ export const criterionSpecs = (
   parsed: ParsedCriterion[],
   label: (n: number) => string,
   allowed: string,
+  /** The Project's verification (D5); left out, the bun rules. */
+  verification?: Verification | null | undefined,
 ): { specs: CriterionSpec[]; reasons: string[] } => {
   const specs: CriterionSpec[] = [];
   const reasons: string[] = [];
   parsed.forEach((criterion, index) => {
     const name = label(index + 1);
     if (criterion.commands.length === 0) {
-      reasons.push(`${name} names no command to check it. Add 「验证：\`bun test <path>\`」.`);
+      reasons.push(
+        verification
+          ? `${name} names no command to check it. Add 「验证：\`<command>\`」 naming one of: ${allowed}.`
+          : `${name} names no command to check it. Add 「验证：\`bun test <path>\`」.`,
+      );
       return;
     }
-    const argv = verifyArgv(criterion.commands);
+    const argv = verifyArgv(criterion.commands, verification);
     if (!argv.ok) {
       reasons.push(
         `${name} names a command the loop may not run: ${argv.rejected.map((c) => `\`${c}\``).join(", ")}. Allowed: ${allowed}.`,

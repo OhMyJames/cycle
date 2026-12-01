@@ -4,7 +4,14 @@
  *  - the interface (`packages/ui`, the desktop renderer): `bun run test:browser`;
  *  - the protocol, the daemon, the harnesses, the client, the desktop core: `bun run test:integration`.
  */
-export const testLayers = (changedFiles: string[]): string[][] => {
+import type { Verification } from "./verify-rules.ts";
+
+export const testLayers = (
+  changedFiles: string[],
+  verification?: Verification | null | undefined,
+): string[][] => {
+  // A Project with its own verification (D5) runs its gate, whatever the change touches.
+  if (verification) return verification.gate.map((argv) => [...argv]);
   const touches = (test: (file: string) => boolean) => changedFiles.some(test);
   const layers: string[][] = [["bun", "run", "check"]];
   const rendererOrUi = (file: string) =>

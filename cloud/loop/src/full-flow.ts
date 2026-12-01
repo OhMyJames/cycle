@@ -7,7 +7,7 @@ import { type CriterionSpec, parseCriteria } from "./criteria.ts";
 import { parsePlanGraph, type TaskNodeSpec } from "./graph.ts";
 import { criterionSpecs } from "./parse/blocks.ts";
 import type { Tracker } from "./ports/tracker.ts";
-import { ALLOWED_COMMANDS } from "./preflight.ts";
+import { allowedCommands } from "./preflight.ts";
 import type { Config, Issue, IssueDocument } from "./types.ts";
 
 export const FULL_FLOW_DOCS = ["Intent", "Spec", "Design", "Plan"] as const;
@@ -58,7 +58,7 @@ export type FullFlowPreflight =
 /** 预检 for 大档: the four documents, the criteria in the Spec, and any fenced JSON Task Graph in the Plan. */
 export const fullFlowPreflight = async (
   issue: Issue,
-  config: Pick<Config, "maxCriteria">,
+  config: Pick<Config, "maxCriteria"> & Partial<Pick<Config, "verification">>,
   tracker: Pick<Tracker, "listIssueDocuments" | "getDocumentContent">,
 ): Promise<FullFlowPreflight> => {
   const read = readFullFlowDocs(issue, await tracker.listIssueDocuments(issue));
@@ -79,13 +79,14 @@ export const fullFlowPreflight = async (
   const { specs, reasons: bad } = criterionSpecs(
     parsed,
     (n) => `Spec criterion ${n}`,
-    ALLOWED_COMMANDS,
+    allowedCommands(config.verification),
+    config.verification,
   );
   reasons.push(...bad);
 
   // CYC-508: if the Plan declares a fenced JSON Task Graph under 「执行图」/「Task Graph」, validate it up front.
   const plan = await tracker.getDocumentContent(read.byName.Plan.id);
-  const graph = parsePlanGraph(plan);
+  const graph = parsePlanGraph(plan, config.verification);
   let graphSpecs: TaskNodeSpec[] | undefined;
   if (graph.found) {
     if (!graph.ok) reasons.push(...graph.reasons);

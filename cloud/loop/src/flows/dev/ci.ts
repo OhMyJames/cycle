@@ -4,6 +4,7 @@ import { deadlineFor, recordHeartbeat } from "../../engine/heartbeat.ts";
 import { isNetworkError } from "../../network.ts";
 import { readCiOnce } from "../../pr.ts";
 import type { Issue } from "../../types.ts";
+import { gateCommands } from "../../verify-rules.ts";
 import { recordRoundWarn } from "../rounds.ts";
 import { handleConflict } from "./conflict.ts";
 import type { Dev } from "./context.ts";
@@ -161,7 +162,7 @@ export async function ci(
     const scheduled = await scheduleGraphFix(h, run, {
       title: `修复 CI 失败（${failedList.join("、")}）`,
       findings,
-      verify: ["bun run check"],
+      verify: gateCommands(config.verification),
       save,
       extraPatch: {
         dev: { ciRound: run.dev.ciRound + 1, ciFailedSha: headSha, ciWait: null },

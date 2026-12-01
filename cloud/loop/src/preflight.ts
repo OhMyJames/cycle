@@ -2,6 +2,7 @@ import { type CriterionSpec, listUnder, parseCriteria } from "./criteria.ts";
 import type { TaskNodeSpec } from "./graph.ts";
 import { criterionSpecs } from "./parse/blocks.ts";
 import type { Config, Issue } from "./types.ts";
+import { projectAllowedText, type Verification } from "./verify-rules.ts";
 
 export type Preflight =
   | {
@@ -27,11 +28,15 @@ export type PreflightCode =
 
 /** `research` is optional so that a caller that only knows Feature and Bug (such as scout) still type-checks. */
 export type PreflightConfig = Pick<Config, "maxCriteria" | "featureTypeId" | "bugTypeId"> &
-  Partial<Pick<Config, "research" | "design">>;
+  Partial<Pick<Config, "research" | "design" | "verification">>;
 
 /** The verify commands a criterion may name (`parseVerify`), as a person or a session reads them. */
 export const ALLOWED_COMMANDS =
   "bun run check, bun run test:browser, bun run test:integration [suite], bun test <path>";
+
+/** The verify commands this Project's criteria may name: its own (D5), or the bun ones. */
+export const allowedCommands = (verification?: Verification | null | undefined): string =>
+  verification ? projectAllowedText(verification) : ALLOWED_COMMANDS;
 
 /**
  * How to write a user-interface behaviour as an acceptance command, for whoever writes the work item and for the
@@ -44,6 +49,25 @@ export const UI_CRITERIA_GUIDE = [
   "3. 其他测试文件：`bun test ./路径`，如 `bun test ./apps/desktop/test/integration/web.integration.ts`。路径必须以 `./` 开头（不带 `./` 时 bun 把它当成名字过滤，可能一个测试都找不到），不能以 `/` 开头、不能含 `..`、不能带 `--` 选项。Loop 会读汇总行：通过数为 0（全部跳过）或读不出汇总行，判未通过；有通过也有跳过算通过。",
   "不能写 `test:real` 系列：没有 token 时它整个跳过、退回码是 0，不能当验收。",
 ].join("\n");
+
+/** The gate commands as a session reads them: `bun run check`, or the Project's own, each in backticks. */
+const gateText = (verification: Verification): string =>
+  verification.gate.map((argv) => `\`${argv.join(" ")}\``).join(", then ");
+
+/**
+ * A prompt for a Project with its own verification (D5): the bun command lists, the UI guide and `bun run check` the
+ * prompts are written with are replaced by the Project's. Without `verification` the prompt is returned as it is (A5).
+ */
+export const projectPrompt = (
+  text: string,
+  verification?: Verification | null | undefined,
+): string => {
+  if (!verification) return text;
+  return text
+    .replaceAll(ALLOWED_COMMANDS, projectAllowedText(verification))
+    .replaceAll(UI_CRITERIA_GUIDE, verification.guide ?? "")
+    .replaceAll("`bun run check`", gateText(verification));
+};
 
 /** Required sections per type, as in the project's templates. 「验收标准」 is checked by the criteria rules below. */
 const FEATURE_SECTIONS = ["背景与证据", "范围", "非目标", "涉及面"];
@@ -172,7 +196,12 @@ export const preflight = (issue: Issue, config: PreflightConfig): Preflight => {
       `It has ${parsed.length} criteria, more than one session can finish (at most ${config.maxCriteria}). Please split it.`,
     );
   }
-  const { specs, reasons: bad } = criterionSpecs(parsed, (n) => `Criterion ${n}`, ALLOWED_COMMANDS);
+  const { specs, reasons: bad } = criterionSpecs(
+    parsed,
+    (n) => `Criterion ${n}`,
+    allowedCommands(config.verification),
+    config.verification,
+  );
   if (bad.length > 0) codes.push("invalid_verify");
   reasons.push(...bad);
   return reasons.length > 0 ? { ok: false, reasons, codes } : { ok: true, kind: "dev", specs };

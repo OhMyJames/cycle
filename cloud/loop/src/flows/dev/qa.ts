@@ -19,6 +19,7 @@ import {
 import { sessionAgent } from "../../roles.ts";
 import type { RunRecord } from "../../store.ts";
 import { type Issue, SessionLost, type TurnResult } from "../../types.ts";
+import { gateCommands } from "../../verify-rules.ts";
 import { clipFailureEntries, recordRoundWarn } from "../rounds.ts";
 import { asDev, type DevRun, type FlowHost, type Save, where } from "./context.ts";
 import { docTexts } from "./docs.ts";
@@ -64,6 +65,7 @@ async function enterQaNode(
       commitSha: head.ok ? head.sha : "",
       verify: checks,
       nowIso,
+      verification: h.d.config.verification,
     });
     base = appended.graph;
     id = appended.node.id;
@@ -222,7 +224,7 @@ export async function qa(
       "dev",
       {
         fixTitle: "修复独立 QA 审查问题",
-        fixVerify: ["bun run check"],
+        fixVerify: gateCommands(h.d.config.verification),
         stage: "qa",
         ...(finished !== undefined ? { graph: finished } : {}),
       },

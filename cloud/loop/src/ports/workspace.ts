@@ -71,7 +71,8 @@ export interface Workspace {
   commitMerge(at: At): Promise<Done>;
   /** Best effort: the files a merge of the base into HEAD would conflict on. */
   conflictProbe(at: At, base: string): Promise<string[]>;
-  install(at: At, runKey?: string): Promise<Done>;
+  /** Installs the worktree's dependencies with `argv` (default `bun install`; a Project may name its own, D5). */
+  install(at: At, runKey?: string, argv?: string[]): Promise<Done>;
   /** The git-ignored `node_modules` of a clean worktree. */
   nodeModulesDirs(at: At): Promise<NodeModulesDirs>;
   /** Deletes those directories. */

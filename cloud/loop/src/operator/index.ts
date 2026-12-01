@@ -206,6 +206,7 @@ export class Operator {
       const checked = validateOperatorAction(raw, {
         run: (key) => runs.get(key),
         maxCriteria: this.#d.config.maxCriteria,
+        verification: this.#d.config.verification,
       });
       if (checked.ok) accepted.push(checked.action);
       else

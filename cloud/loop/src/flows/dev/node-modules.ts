@@ -16,8 +16,12 @@ export async function restoreNodeModules(
 }
 
 export async function install(h: FlowHost, worktree: string, runKey?: string): Promise<void> {
-  const installed = await h.d.workspace.install(where(h, worktree), runKey);
-  if (!installed.ok) throw new Blocked(`bun install 失败：${tail(installed.error)}`);
+  const verification = h.d.config.verification;
+  // A Project with its own verification installs with its own command, or not at all when it names none (D5).
+  if (verification && verification.install === undefined) return;
+  const argv = verification?.install ?? ["bun", "install"];
+  const installed = await h.d.workspace.install(where(h, worktree), runKey, argv);
+  if (!installed.ok) throw new Blocked(`${argv.join(" ")} 失败：${tail(installed.error)}`);
 }
 
 /** `node_modules_kept`, once per run, CI round and reason: a wait that is entered again does not repeat it. */
