@@ -422,38 +422,71 @@ export class SelfUpdate {
     const d = this.#d;
     try {
       const base = d.baseUrl ?? channelBaseUrl();
-      const answer = await this.#get(
-        `${base}${daemonManifestName(d.platform, d.arch)}`,
-        this.#etag !== undefined ? { "If-None-Match": this.#etag } : {},
-        SMALL_DEADLINE_MS,
-      );
-      if (answer.status === 304 || answer.status === 404) {
+      type Fetched =
+        | { status: 304 | 404 }
+        | { status: 200; etag: string | undefined; bytes: Uint8Array; signature: string };
+      const fetchPair = async (retrying: boolean): Promise<Fetched> => {
+        const answer = await this.#get(
+          `${base}${daemonManifestName(d.platform, d.arch)}`,
+          retrying
+            ? { "Cache-Control": "no-cache" }
+            : this.#etag !== undefined
+              ? { "If-None-Match": this.#etag }
+              : {},
+          SMALL_DEADLINE_MS,
+        );
+        if (answer.status === 304 || answer.status === 404) {
+          return { status: answer.status as 304 | 404 };
+        }
+        if (!answer.ok) throw new Error(`The daemon manifest answered ${answer.status}.`);
+        const etag = answer.headers.get("etag") ?? undefined;
+        const bytes = new Uint8Array(await answer.arrayBuffer());
+        const sig = await this.#get(
+          `${base}${daemonSignatureName(d.platform, d.arch)}`,
+          retrying ? { "Cache-Control": "no-cache" } : {},
+          SMALL_DEADLINE_MS,
+        );
+        if (!sig.ok) throw new Error(`The daemon manifest's signature answered ${sig.status}.`);
+        const signature = await sig.text();
+        return { status: 200 as const, etag, bytes, signature };
+      };
+      let fetched = await fetchPair(false);
+      if (fetched.status !== 200) {
         this.#error = undefined;
-        if (answer.status === 404) this.#skipped = undefined;
+        if (fetched.status === 404) this.#skipped = undefined;
         return this.state;
       }
-      if (!answer.ok) throw new Error(`The daemon manifest answered ${answer.status}.`);
-      const etag = answer.headers.get("etag") ?? undefined;
-      const bytes = new Uint8Array(await answer.arrayBuffer());
-      const sig = await this.#get(
-        `${base}${daemonSignatureName(d.platform, d.arch)}`,
-        {},
-        SMALL_DEADLINE_MS,
-      );
-      if (!sig.ok) throw new Error(`The daemon manifest's signature answered ${sig.status}.`);
-      const signature = await sig.text();
-      // What follows does not change by asking again: the manifest is not fetched again until it changes.
-      const settled = (skipped?: Skipped, fields: Record<string, string> = {}): SelfUpdateState => {
-        this.#etag = etag;
+      let { etag, bytes, signature } = fetched;
+      // What follows does not change by asking again (except `signature_refused`, which can hit a rollout skew between
+      // `.sig` and `.json`, so it never pins `this.#etag` to a mismatched pair).
+      const settled = (
+        skipped?: Skipped,
+        fields: Record<string, string> = {},
+        keepEtag = true,
+      ): SelfUpdateState => {
+        this.#etag = keepEtag ? etag : undefined;
         this.#error = undefined;
         this.#skipped = skipped;
         if (skipped !== undefined) d.log.warn(`self_update_${skipped}`, fields);
         return this.state;
       };
-      const manifest = parseDaemonManifest(bytes);
+      let manifest = parseDaemonManifest(bytes);
       if (manifest === undefined) return settled("manifest_invalid");
-      if (!d.verify(bytes, signature, manifest.keyId, d.keys))
-        return settled("signature_refused", { keyId: manifest.keyId });
+      if (!d.verify(bytes, signature, manifest.keyId, d.keys)) {
+        // A release replaces `.sig` and `.json` in separate uploads: re-read once bypassing caches before refusing.
+        fetched = await fetchPair(true);
+        if (fetched.status !== 200) {
+          this.#etag = undefined;
+          this.#error = undefined;
+          if (fetched.status === 404) this.#skipped = undefined;
+          return this.state;
+        }
+        ({ etag, bytes, signature } = fetched);
+        manifest = parseDaemonManifest(bytes);
+        if (manifest === undefined) return settled("manifest_invalid");
+        if (!d.verify(bytes, signature, manifest.keyId, d.keys))
+          return settled("signature_refused", { keyId: manifest.keyId }, false);
+      }
       if (manifest.platform !== d.platform || manifest.arch !== d.arch)
         return settled("wrong_platform");
       if (!olderThan(d.version, manifest.version)) return settled();

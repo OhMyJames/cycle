@@ -57,6 +57,8 @@ export interface PluginProvider {
   snapshot(): Promise<ProviderSnapshot>;
   /** What is installed only, without asking any source: quick enough to ask as an agent starts. */
   installed(): Promise<ProviderPlugin[]>;
+  /** False when this agent's plugins never expose HTTP MCP servers for `ConnectorService` to proxy. Default true. */
+  readonly hasServers?: boolean;
   install(id: string): Promise<void>;
   uninstall(id: string): Promise<void>;
   update(id: string): Promise<{ updated: boolean }>;
@@ -212,6 +214,10 @@ export class PluginService {
     if (this.#now() - fresh < SNAPSHOT_MS) return;
     const run = (async () => {
       await built;
+      if (provider.hasServers === false) {
+        this.#syncedAt.set(agentId, this.#now());
+        return;
+      }
       const installed = await provider.installed();
       await this.#sync(agentId, installed);
       this.#syncedAt.set(agentId, this.#now());
@@ -376,7 +382,10 @@ export class PluginService {
         this.#views.delete(agentId);
       }
     });
-    const again = () => this.#view(agentId).catch(() => undefined);
+    const again =
+      provider.hasServers === false
+        ? () => undefined
+        : () => this.#view(agentId).catch(() => undefined);
     const settled = result.then(again, again);
     this.#queues.set(agentId, settled);
     void settled.then(() => {

@@ -1,6 +1,15 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import { contentOf, rawOutputOf, resultOf, TOOL_RESULT_META } from "./results.ts";
+import {
+  CODE_MODE_MAX_TEXT,
+  clipContent,
+  contentOf,
+  MAX_PATCH,
+  MAX_TOOL_TEXT,
+  rawOutputOf,
+  resultOf,
+  TOOL_RESULT_META,
+} from "./results.ts";
 
 /** What a Claude turn ended with, as ACP's idle `state_update` names it. */
 export type StopReason =
@@ -14,6 +23,7 @@ export const toolKind = (name: string): ToolKind => {
     case "Read":
       return "read";
     case "Edit":
+    case "MultiEdit":
     case "Write":
     case "NotebookEdit":
       return "edit";
@@ -136,6 +146,8 @@ export class TurnTranslator {
   readonly #names = new Map<string, string>();
   /** Tool calls that were shown starting and have had no result yet, in the order they started. */
   readonly #open = new Set<string>();
+  /** Synthetic inner calls emitted by Claude Code's Code Mode (`toolu_cc_*` or `isVirtual: true`). */
+  readonly #virtual = new Set<string>();
   /** Advisor calls told as ended: the whole message says it again after the stream did. */
   readonly #advised = new Set<string>();
 
@@ -158,17 +170,23 @@ export class TurnTranslator {
       (message as { parent_tool_use_id?: string | null }).parent_tool_use_id,
     );
     if (fromChild !== this.child) return [];
+    const flags = message as { isVirtual?: unknown; is_virtual?: unknown };
+    const virtualMessage = flags.isVirtual === true || flags.is_virtual === true;
     switch (message.type) {
       case "stream_event":
         if (this.child) return [];
         return this.#stream(message.event as unknown as { type: string; [key: string]: unknown });
       case "assistant":
-        if (!this.child) this.#noteUsage(message);
-        return this.#assistant(message.message as unknown as { id: string; content: Block[] });
+        if (!this.child && !virtualMessage) this.#noteUsage(message);
+        return this.#assistant(
+          message.message as unknown as { id: string; content: Block[] },
+          virtualMessage,
+        );
       case "user":
         return this.#toolResults(
           message.message as unknown as { content: unknown },
           (message as { tool_use_result?: unknown }).tool_use_result,
+          virtualMessage,
         );
       default:
         return [];
@@ -186,13 +204,15 @@ export class TurnTranslator {
       const block = event.content_block as Block;
       if (isAdvisorCall(block) || block.type === "advisor_tool_result") return this.#advisor(block);
       if (block.type === "tool_use") {
+        const id = String(block.id);
         const name = String(block.name);
-        this.#open.add(String(block.id));
-        this.#names.set(String(block.id), name);
+        this.#open.add(id);
+        this.#names.set(id, name);
+        if (isCodeModeCallId(id)) this.#virtual.add(id);
         return [
           {
             sessionUpdate: "tool_call_update",
-            toolCallId: String(block.id),
+            toolCallId: id,
             name,
             kind: toolKind(name),
             ...titleOf(name, this.servers),
@@ -214,33 +234,35 @@ export class TurnTranslator {
     return [];
   }
 
-  #assistant(message: { id: string; content: Block[] }): SessionUpdate[] {
+  #assistant(message: { id: string; content: Block[] }, virtualMessage = false): SessionUpdate[] {
     const updates: SessionUpdate[] = [];
     const streamed = this.#streamed.has(message.id);
     for (const block of message.content) {
       if (isAdvisorCall(block) || block.type === "advisor_tool_result") {
         updates.push(...this.#advisor(block));
       } else if (block.type === "tool_use") {
+        const id = String(block.id);
         const name = String(block.name);
-        this.#open.add(String(block.id));
-        this.#names.set(String(block.id), name);
+        this.#open.add(id);
+        this.#names.set(id, name);
+        if (virtualMessage || isCodeModeCallId(id)) this.#virtual.add(id);
         const input = (block.input ?? {}) as Record<string, unknown>;
         const where = locationOf(name, input);
         updates.push({
           sessionUpdate: "tool_call_update",
-          toolCallId: String(block.id),
+          toolCallId: id,
           name,
           kind: toolKind(name),
           ...titleOf(name, this.servers),
           status: "in_progress",
-          rawInput: block.input,
+          rawInput: trimmedInput(name, block.input),
           ...(where !== undefined ? { locations: [where] } : {}),
         } as SessionUpdate);
         if (name === "TodoWrite" && Array.isArray(input.todos)) {
           this.plan.replace(input.todos as { content?: unknown; status?: unknown }[]);
           updates.push(this.plan.toUpdate());
         } else if (name === "TaskCreate" || name === "TaskUpdate") {
-          this.#calls.set(String(block.id), { name, input });
+          this.#calls.set(id, { name, input });
         }
       } else if (this.child && block.type === "text") {
         // The CLI sends a message block by block, each under the message's id (SDK: `SDKAssistantMessage`): for a
@@ -378,7 +400,10 @@ export class TurnTranslator {
           status: "cancelled",
         }) as SessionUpdate,
     );
-    for (const id of this.#open) this.#names.delete(id);
+    for (const id of this.#open) {
+      this.#names.delete(id);
+      this.#virtual.delete(id);
+    }
     this.#open.clear();
     return updates;
   }
@@ -400,7 +425,11 @@ export class TurnTranslator {
     return [advisorEnded(block)];
   }
 
-  #toolResults(message: { content: unknown }, structured: unknown): SessionUpdate[] {
+  #toolResults(
+    message: { content: unknown },
+    structured: unknown,
+    virtualMessage = false,
+  ): SessionUpdate[] {
     if (!Array.isArray(message.content)) return [];
     const blocks = (message.content as Block[]).filter((block) => block.type === "tool_result");
     // The structured result is the message's, not a block's: with more than one result in it, a tool's reader does not
@@ -413,19 +442,22 @@ export class TurnTranslator {
       this.#open.delete(id);
       const name = this.#names.get(id);
       this.#names.delete(id);
+      const virtual = this.#virtual.delete(id) || virtualMessage || isCodeModeCallId(id);
       const planned = this.#planned(id, failed, structured, asText(block.content), sole);
       if (planned !== undefined) updates.push(planned);
       // Whether a failed call keeps its text is each tool's own reader's to say (`resultOf`).
       const read =
         name !== undefined
-          ? resultOf(name, sole ? structured : undefined, block.content, failed)
+          ? resultOf(name, sole ? structured : undefined, block.content, failed, { virtual })
           : undefined;
-      const raw = rawOutputOf(block.content);
+      const limit = virtual ? CODE_MODE_MAX_TEXT : MAX_TOOL_TEXT;
+      const raw = rawOutputOf(block.content, limit);
+      const content = clipContent(read?.content ?? contentOf(block.content), limit);
       updates.push({
         sessionUpdate: "tool_call_update",
         toolCallId: id,
         status: failed ? "failed" : "completed",
-        content: read?.content ?? contentOf(block.content),
+        content,
         ...(raw !== undefined ? { rawOutput: raw } : {}),
         ...(read?.locations !== undefined ? { locations: read.locations } : {}),
         ...(read?.meta !== undefined ? { _meta: { [TOOL_RESULT_META]: read.meta } } : {}),
@@ -435,13 +467,44 @@ export class TurnTranslator {
   }
 }
 
+const isCodeModeCallId = (id: string): boolean => id.startsWith("toolu_cc_");
+
+const LARGE_EDIT_INPUT_FIELDS = new Set(["content", "old_string", "new_string", "new_source"]);
+
+/** Drops multi-hundred-KB file bodies from edit/write `rawInput`: `locations` and the finished `diff` carry the change. */
+const trimmedInput = (name: string, rawInput: unknown): unknown => {
+  if (
+    (name !== "Write" && name !== "Edit" && name !== "MultiEdit" && name !== "NotebookEdit") ||
+    typeof rawInput !== "object" ||
+    rawInput === null ||
+    Array.isArray(rawInput)
+  ) {
+    return rawInput;
+  }
+  const input = rawInput as Record<string, unknown>;
+  let changed = false;
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (LARGE_EDIT_INPUT_FIELDS.has(key) && typeof value === "string" && value.length > MAX_PATCH) {
+      changed = true;
+      continue;
+    }
+    if (key === "edits" && Array.isArray(value) && JSON.stringify(value).length > MAX_PATCH) {
+      changed = true;
+      continue;
+    }
+    copy[key] = value;
+  }
+  return changed ? copy : rawInput;
+};
+
 /** Where a file tool works, as soon as it is called: its path, and the line a read starts at. */
 const locationOf = (
   name: string,
   input: Record<string, unknown>,
 ): { path: string; line?: number } | undefined => {
   const path =
-    name === "Read" || name === "Edit" || name === "Write"
+    name === "Read" || name === "Edit" || name === "MultiEdit" || name === "Write"
       ? input.file_path
       : name === "NotebookEdit"
         ? input.notebook_path
