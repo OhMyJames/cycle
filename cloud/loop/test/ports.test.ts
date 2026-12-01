@@ -3,11 +3,18 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CriteriaBook } from "../src/criteria.ts";
+import { SqliteStore } from "../src/db/store.ts";
+import { Blocked, type FlowHost } from "../src/engine/flow.ts";
 import { GIT_SAFE, gitDeliverAuthArgs } from "../src/env.ts";
+import type { DevRun } from "../src/flows/dev/context.ts";
+import { deliver } from "../src/flows/dev/deliver.ts";
 import { gitWorkspace } from "../src/ports/git.ts";
 import { githubForge, isCleanStatusError } from "../src/ports/github.ts";
 import { runCommand } from "../src/runner.ts";
+import { DevStateSchema } from "../src/store.ts";
 import type { Exec } from "../src/types.ts";
+import { config, issue } from "./helpers.ts";
 
 const src = (name: string) => readFile(join(import.meta.dir, "../src", name), "utf8");
 
@@ -269,4 +276,282 @@ test("workspace.remove removes an existing clean worktree and its local branches
   expect(existsSync(wt)).toBe(false);
   const branches = await git(["branch", "--list", "worktree-auto/cyc-1", "auto/cyc-1"]);
   expect(branches.output.trim()).toBe("");
+});
+
+test("editPr sends gh api PATCH for a PR URL and never calls gh pr edit", async () => {
+  const r = scripted("{}");
+  const forge = githubForge({
+    exec: r.exec,
+    env: { PATH: "/bin", GH_TOKEN: "t" },
+    repo: "OhMyJames/cycle",
+  });
+  const at = { cwd: "/wt", timeoutMs: 5 };
+
+  expect(
+    await forge.editPr(at, "https://github.com/OhMyJames/cycle/pull/500", {
+      title: "CYC-623 fix",
+      bodyPath: "/tmp/body.md",
+    }),
+  ).toEqual({ ok: true });
+  expect(r.calls).toHaveLength(1);
+  expect(r.calls[0]?.argv).toEqual([
+    "gh",
+    "api",
+    "-X",
+    "PATCH",
+    "repos/OhMyJames/cycle/pulls/500",
+    "-f",
+    "title=CYC-623 fix",
+    "-F",
+    "body=@/tmp/body.md",
+  ]);
+  expect(r.calls[0]?.argv).not.toContain("--repo");
+  expect(
+    r.calls.some((c) => c.argv[0] === "gh" && c.argv[1] === "pr" && c.argv[2] === "edit"),
+  ).toBe(false);
+  expect(await src("ports/github.ts")).not.toMatch(/\["gh",\s*"pr",\s*"edit"/);
+});
+
+test("editPr resolves PR numbers and branch names via prFor and rejects unparseable refs", async () => {
+  const at = { cwd: "/wt", timeoutMs: 5 };
+
+  for (const ref of ["500", "auto/cyc-623"]) {
+    const r = scripted("https://github.com/OhMyJames/cycle/pull/500\n");
+    const forge = githubForge({ exec: r.exec, env: { PATH: "/bin", GH_TOKEN: "t" } });
+    expect(await forge.editPr(at, ref, { title: "T", bodyPath: "/tmp/body.md" })).toEqual({
+      ok: true,
+    });
+    expect(r.calls.map((c) => c.argv)).toEqual([
+      ["gh", "pr", "view", ref, "--json", "url", "--jq", ".url"],
+      [
+        "gh",
+        "api",
+        "-X",
+        "PATCH",
+        "repos/OhMyJames/cycle/pulls/500",
+        "-f",
+        "title=T",
+        "-F",
+        "body=@/tmp/body.md",
+      ],
+    ]);
+  }
+
+  // Empty and malformed refs fail with an explanation and never invoke gh api.
+  for (const bad of [
+    "",
+    "   ",
+    "https://github.com/o/r/issues/500",
+    "http://github.com/o/r/pull/500",
+    "https://github.com/o/r/pull/abc",
+    "https://github.com/o/r/pull/0",
+    "https://github.com/../r/pull/500",
+    "https://github.com/o/r/pull/500/files",
+  ]) {
+    const r = scripted("");
+    const forge = githubForge({ exec: r.exec, env: { PATH: "/bin", GH_TOKEN: "t" } });
+    const res = await forge.editPr(at, bad, { title: "T", bodyPath: "/tmp/body.md" });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.length).toBeGreaterThan(0);
+    expect(r.calls).toHaveLength(0);
+  }
+
+  // When prFor fails, editPr returns the failure reason and skips gh api.
+  const failedLookup = scripted('no pull requests found for branch "auto/cyc-999"\n', 1);
+  const resLookup = await githubForge({
+    exec: failedLookup.exec,
+    env: { PATH: "/bin", GH_TOKEN: "t" },
+  }).editPr(at, "auto/cyc-999", { title: "T", bodyPath: "/tmp/body.md" });
+  expect(resLookup.ok).toBe(false);
+  if (!resLookup.ok) {
+    expect(resLookup.error).toContain("auto/cyc-999");
+    expect(resLookup.error).toContain("no pull requests found");
+  }
+  expect(failedLookup.calls).toHaveLength(1);
+
+  // When prFor returns a non-PR URL, editPr refuses to construct a PATCH path.
+  const oddUrl = scripted("https://github.com/o/r/issues/500\n");
+  const resOdd = await githubForge({
+    exec: oddUrl.exec,
+    env: { PATH: "/bin", GH_TOKEN: "t" },
+  }).editPr(at, "500", { title: "T", bodyPath: "/tmp/body.md" });
+  expect(resOdd.ok).toBe(false);
+  if (!resOdd.ok) expect(resOdd.error).toContain("无法解析 PR 地址");
+  expect(oddUrl.calls).toHaveLength(1);
+});
+
+test("editPr isolates env to PATH/GH_TOKEN/GH_HOST and keeps special/dash title and body safe", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "loop-editpr-"));
+  tempDirs.push(stateDir);
+  const bodyPath = join(stateDir, "pr-body.md");
+  const trickyBody = "--method DELETE\n-f state=closed\n'single' \"double\" $GH_TOKEN `id`\n";
+  await writeFile(bodyPath, trickyBody);
+  const trickyTitle = "--help -X DELETE 'single' \"double\" $GH_TOKEN `id`\nsecond line";
+
+  const r = scripted("{}");
+  const forge = githubForge({
+    exec: r.exec,
+    env: {
+      PATH: "/usr/bin:/bin",
+      GH_TOKEN: "t-secret",
+      GH_HOST: "github.example.com",
+      HOME: "/Users/real",
+      GITHUB_TOKEN: "other-token",
+      SSH_AUTH_SOCK: "/tmp/ssh.sock",
+      AUTO_LOOP_PLAN_KEY: "plan-secret",
+      ANTHROPIC_API_KEY: "anthropic-secret",
+      OTHER: "nope",
+    },
+    repo: "o/r",
+    stateDir,
+  });
+
+  const res = await forge.editPr({ cwd: "/wt", timeoutMs: 5 }, "https://github.com/o/r/pull/500", {
+    title: trickyTitle,
+    bodyPath,
+  });
+  expect(res).toEqual({ ok: true });
+  expect(r.calls).toHaveLength(1);
+
+  const call = r.calls[0];
+  expect(call).toBeDefined();
+  expect(call?.cwd).toBe(join(stateDir, "gh-cwd"));
+  expect(call?.env).toEqual({
+    PATH: "/usr/bin:/bin",
+    GH_TOKEN: "t-secret",
+    GH_HOST: "github.example.com",
+    GH_CONFIG_DIR: join(stateDir, "gh"),
+  });
+
+  // Title is prefixed with `title=` (never leading `-`), and body is passed by file path, not inline in argv.
+  expect(call?.argv).toEqual([
+    "gh",
+    "api",
+    "-X",
+    "PATCH",
+    "repos/o/r/pulls/500",
+    "-f",
+    `title=${trickyTitle}`,
+    "-F",
+    `body=@${bodyPath}`,
+  ]);
+  expect(call?.argv.join(" ")).not.toContain("--method DELETE");
+  expect(await readFile(bodyPath, "utf8")).toBe(trickyBody);
+});
+
+test("editPr returns raw GitHub API error and deliver surfaces it in Blocked", async () => {
+  const rawError =
+    'gh: Resource not accessible by integration (HTTP 403)\n{"message":"Resource not accessible by integration"}';
+  const r = scripted(rawError, 1);
+  const forge = githubForge({ exec: r.exec, env: { PATH: "/bin", GH_TOKEN: "t" } });
+  const at = { cwd: "/wt", timeoutMs: 5 };
+
+  const failed = await forge.editPr(at, "https://github.com/o/r/pull/500", {
+    title: "T",
+    bodyPath: "/tmp/body.md",
+  });
+  expect(failed).toEqual({ ok: false, error: rawError });
+
+  const timedOutExec: Exec = async () => ({ code: 124, output: "", timedOut: true });
+  const timedOut = await githubForge({
+    exec: timedOutExec,
+    env: { PATH: "/bin", GH_TOKEN: "t" },
+  }).editPr(at, "https://github.com/o/r/pull/500", { title: "T", bodyPath: "/tmp/body.md" });
+  expect(timedOut).toEqual({ ok: false, error: "gh api 超时。" });
+
+  // End-to-end check through deliver(): Blocked message includes GitHub's raw API error.
+  const stateDir = await mkdtemp(join(tmpdir(), "loop-deliver-err-"));
+  tempDirs.push(stateDir);
+  const store = SqliteStore.open(stateDir, () => new Date("2026-11-25T00:00:00Z"));
+  try {
+    const deliverExec = scripted(rawError, 1);
+    const deliverForge = githubForge({
+      exec: deliverExec.exec,
+      env: { PATH: "/bin", GH_TOKEN: "t" },
+      stateDir,
+      repo: "o/r",
+    });
+    const cfg = config({ stateDir });
+    const host = {
+      d: {
+        config: cfg,
+        forge: deliverForge,
+        store,
+        workspace: {
+          configClean: async () => ({ ok: true as const }),
+          push: async () => ({ code: 0, output: "", timedOut: false }),
+          commitSubjects: async () => "fix(loop): use gh api PATCH for editPr",
+        },
+      },
+      need: <T>(value: T | undefined): T => {
+        if (value === undefined) throw new Error("missing");
+        return value;
+      },
+      netExec: async <T>(_key: string, _cmd: string, fn: () => Promise<T>) => fn(),
+      net: async <T>(_key: string, _cmd: string, fn: () => Promise<T>) => fn(),
+    } as unknown as FlowHost;
+    const run: DevRun = {
+      kind: "dev",
+      key: "CYC-623",
+      issueId: 623,
+      issueNumber: 623,
+      title: "editPr 改走 REST",
+      phase: "delivering",
+      localBranch: "worktree-auto/cyc-623",
+      remoteBranch: "auto/cyc-623",
+      worktree: "/wt",
+      devSessionId: "dev-1",
+      qaSessionId: "qa-1",
+      replacedSessions: [],
+      blockedReason: null,
+      resumeFrom: null,
+      findings: null,
+      cleanedAt: null,
+      cleanupNote: null,
+      round: 1,
+      startedAt: "2026-11-25T00:00:00.000Z",
+      updatedAt: "2026-11-25T00:00:00.000Z",
+      dev: DevStateSchema.parse({ prUrl: "https://github.com/o/r/pull/500" }),
+    };
+    const book = CriteriaBook.restore([
+      {
+        id: 1,
+        text: "editPr 改走 REST",
+        verify: [["bun", "test", "./cloud/loop/test/ports.test.ts"]],
+        status: "passed",
+        evidence: "ok",
+        checkedAt: "2026-11-25T00:00:00.000Z",
+      },
+    ]);
+
+    let caught: unknown;
+    try {
+      await deliver(
+        host,
+        run,
+        issue({ number: 623, key: "CYC-623", title: "editPr 改走 REST" }),
+        book,
+        async () => {},
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Blocked);
+    expect((caught as Blocked).message).toContain(rawError);
+    expect(deliverExec.calls).toHaveLength(1);
+    expect(deliverExec.calls[0]?.argv.slice(0, 5)).toEqual([
+      "gh",
+      "api",
+      "-X",
+      "PATCH",
+      "repos/o/r/pulls/500",
+    ]);
+    expect(
+      deliverExec.calls.some(
+        (c) => c.argv[0] === "gh" && c.argv[1] === "pr" && c.argv[2] === "edit",
+      ),
+    ).toBe(false);
+  } finally {
+    store.close();
+  }
 });
