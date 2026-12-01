@@ -198,6 +198,8 @@ test("ExecutorFacing narrow gate enforces origin=loop, managed repos, private se
   expect(caps).toBeDefined();
   expect(caps?.worktreeExec).toBe(true);
   expect(caps?.worktrees).toBe(true);
+  // This daemon ships no session plugins, so it does not claim to take them.
+  expect(caps?.sessionPlugins).toBeUndefined();
   expect(caps?.terminal).toBeUndefined();
   expect(caps?.folders).toBeUndefined();
   expect(caps?.connectors).toBeUndefined();
@@ -675,7 +677,8 @@ test("ExecutorFacing rejects mcpServers, unshipped plugins, systemPrompt, disall
 
   const exec = await connectExecutor(daemon, { "acme/managed": managedRepo });
   const caps = (exec.init._meta as Record<string, Record<string, unknown>>)[META.capabilities];
-  expect(caps?.sessionPlugins).toBeUndefined();
+  // It ships a session plugin, so it says so: the gateway's client takes this as leave to send plugin names.
+  expect(caps?.sessionPlugins).toBe(true);
 
   // Reject non-empty mcpServers
   await expectRpcError(
