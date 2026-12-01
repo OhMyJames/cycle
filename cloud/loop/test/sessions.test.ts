@@ -348,8 +348,18 @@ test("the read roots a turn is given are the ones its research policy reads", as
   expect(events[1]?.data).toMatchObject({ role: "shape", tool: "read", decision: "deny" });
 }, 15_000);
 
+/** As the real agents declare them (Codex: open model and effort; harness/codex/src/settings.ts). */
+const MODEL_SCHEMA = {
+  type: "object",
+  properties: {
+    mode: { type: "string" },
+    model: { type: "string" },
+    effort: { type: "string" },
+  },
+};
+
 test("create sets model and effort on the new session, and only the ones given", async () => {
-  const fake = fakeAgent({}, { configOptions: [] });
+  const fake = fakeAgent({}, { configOptions: [], configSchema: MODEL_SCHEMA });
   const { sessions } = await setup(fake);
   const made = (extra: { model?: string; effort?: string }) =>
     sessions.create({ role: "dev", agent: "fake", title: "t", cwd: "/tmp", ...extra });
@@ -503,7 +513,7 @@ test("create removes the new session and names the mode when it cannot be set", 
 });
 
 test("create removes the new session and names the setting when setConfig is refused", async () => {
-  const fake = fakeAgent({}, { configOptions: [] });
+  const fake = fakeAgent({}, { configOptions: [], configSchema: MODEL_SCHEMA });
   const { sessions } = await setup(fake);
   fake.control.rejectConfig.add("effort");
   await expect(
