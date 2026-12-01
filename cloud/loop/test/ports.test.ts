@@ -35,7 +35,8 @@ test("the forge runs the same gh commands, with the delivery environment only", 
   await forge.changedPaths(at, "b");
   expect(r.calls.map((c) => c.argv)).toEqual([
     ["gh", "pr", "view", "b", "--json", "url", "--jq", ".url"],
-    ["gh", "pr", "edit", "b", "--title", "T", "--body-file", "/p"],
+    ["gh", "pr", "view", "b", "--json", "url", "--jq", ".url"],
+    ["gh", "api", "-X", "PATCH", "repos/o/r/pulls/1", "-f", "title=T", "-F", "body=@/p"],
     ["gh", "pr", "diff", "b", "--name-only"],
   ]);
   for (const c of r.calls) {
