@@ -6,7 +6,12 @@ import {
   agent as acpAgent,
   methods,
 } from "@agentclientprotocol/sdk/experimental/v2";
-import { CYCLE_PROTOCOL_VERSION, CycleErrorCode, META } from "@cycle/protocol";
+import {
+  CYCLE_PROTOCOL_VERSION,
+  CycleErrorCode,
+  META,
+  SessionPluginsSchema,
+} from "@cycle/protocol";
 import { INVALID_PARAMS, RpcError, sessionNotFound, UNSUPPORTED_VERSION } from "../errors.ts";
 import type { ExecutorRepoResolver } from "../executor-repos.ts";
 import type { ClientConn } from "../session.ts";
@@ -120,14 +125,19 @@ export const executorFacing = (
           reason: "mcp_not_allowed",
         });
       }
-      if (
-        plugins !== undefined &&
-        plugins !== null &&
-        (!Array.isArray(plugins) || plugins.length > 0)
-      ) {
-        throw new RpcError(INVALID_PARAMS, "Executor channel does not allow session plugins", {
-          reason: "plugins_not_allowed",
-        });
+      // Only the session plugins this daemon ships, asked for by name (the Loop's roles load their skills this way).
+      // Never a path, and never an installed plugin: `sessionPlugins` finds a name only among the shipped ones and
+      // refuses any other (`unknown_plugin`).
+      if (plugins !== undefined && plugins !== null) {
+        const asked = SessionPluginsSchema.safeParse(plugins);
+        if (!asked.success) {
+          throw new RpcError(
+            INVALID_PARAMS,
+            "Executor channel only allows session plugins shipped with the daemon, by name",
+            { reason: "plugins_not_allowed" },
+          );
+        }
+        core.plugins.sessionPlugins(asked.data);
       }
       if (systemPrompt !== undefined && systemPrompt !== null) {
         throw new RpcError(
