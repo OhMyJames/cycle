@@ -215,6 +215,16 @@ class BlobSessionLog implements SessionLog {
     await this.#queue;
     await this.#inner.close();
   }
+
+  summary(): Promise<
+    { lastSeq: number; updatedAt: string | undefined; logStamp: string } | undefined
+  > {
+    const run = this.#queue.then(() =>
+      this.#inner.summary !== undefined ? this.#inner.summary() : Promise.resolve(undefined),
+    );
+    this.#queue = run.catch(() => undefined);
+    return run;
+  }
 }
 
 /**
@@ -258,5 +268,11 @@ export class BlobLogStore implements LogStore {
 
   exists(sessionId: string): Promise<boolean> {
     return this.#inner.exists(sessionId);
+  }
+
+  stamp(sessionId: string): Promise<string | undefined> {
+    return this.#inner.stamp !== undefined
+      ? this.#inner.stamp(sessionId)
+      : Promise.resolve(undefined);
   }
 }

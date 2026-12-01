@@ -67,6 +67,10 @@ export const SessionEntrySchema = z.object({
    * end on record (docs/protocol.md §8). Absent from an entry written before it existed: then the log is read once.
    */
   turnOpen: z.boolean().optional(),
+  /** Cached summary of a settled log on disk (`logStamp` guards against external edits, truncation or missing files). */
+  lastSeq: z.number().int().nonnegative().optional(),
+  updatedAt: z.string().optional(),
+  logStamp: z.string().optional(),
   /** What was asked of the agent with `session/set_config_option`, applied again when it is restarted. */
   config: z.record(z.string(), z.string()).optional(),
   createdAt: z.string(),

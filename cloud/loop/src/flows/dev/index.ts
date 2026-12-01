@@ -133,6 +133,7 @@ export const devFlow = (host: FlowHost): Flow => {
             prRef: prUrl,
             requiredChecks: config.ciChecks,
             expectedHeadSha: ciWait.sha,
+            sinceMs: new Date(ciWait.since).getTime(),
             forge: host.d.forge,
             cwd: run.worktree ?? config.repoRoot,
             commandTimeoutMs: config.commandTimeoutMs,

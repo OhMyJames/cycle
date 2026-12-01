@@ -85,7 +85,7 @@ type Job = {
   allow_failure?: boolean;
 };
 
-const jobStatus = (job: Job): CiCheckStatus => {
+const jobStatus = (job: Job, options: { allowManual?: boolean } = {}): CiCheckStatus => {
   switch (job.status) {
     case "success":
       return "passed";
@@ -94,6 +94,10 @@ const jobStatus = (job: Job): CiCheckStatus => {
     case "skipped":
       // Skipped by rules: not a failure, and nothing to retry.
       return "passed";
+    case "manual":
+      // Loop cannot trigger manual jobs (e.g. a deploy gate): only a required manual job without
+      // `allow_failure` holds CI pending.
+      return job.allow_failure === true || options.allowManual === true ? "passed" : "pending";
     case "canceled":
     case "canceling":
       return "failed";
@@ -359,23 +363,39 @@ export const gitlabForge = (deps: {
       }
       const jobs = await pages<Job>(at, `/pipelines/${pipeline.id}/jobs`);
       if (!jobs.ok) return jobs;
+      const latestByName = new Map<string, Job>();
+      for (const j of jobs.items) {
+        const existing = latestByName.get(j.name);
+        if (existing === undefined || j.id >= existing.id) latestByName.set(j.name, j);
+      }
+      const allJobs = [...latestByName.values()];
+      const toCheck = (j: Job, options?: { allowManual?: boolean }): CiCheckItem => ({
+        name: j.name,
+        status: jobStatus(j, options),
+        rawState: j.status.toUpperCase(),
+        detailsUrl: j.web_url ?? null,
+      });
+      const matchedNames = new Set<string>();
       const checks: CiCheckItem[] = [];
       for (const name of names) {
         // A required name is a job of that name or a parallel shard of it: `unit-host 1/2`.
-        const matched = jobs.items.filter(
+        const matched = allJobs.filter(
           (j) =>
             j.name === name ||
             (j.name.startsWith(`${name} `) && /^\d+\/\d+$/.test(j.name.slice(name.length + 1))),
         );
         if (matched.length === 0)
           checks.push({ name, status: "pending", rawState: "MISSING", detailsUrl: null });
-        for (const j of matched)
-          checks.push({
-            name: j.name,
-            status: jobStatus(j),
-            rawState: j.status.toUpperCase(),
-            detailsUrl: j.web_url ?? null,
-          });
+        for (const j of matched) {
+          matchedNames.add(j.name);
+          checks.push(toCheck(j));
+        }
+      }
+      // Any other job present in the head pipeline also counts: absent path-filtered jobs never wait,
+      // passed/skipped/allow_failure/unstarted-manual jobs pass, unfinished jobs wait, and failures fail.
+      for (const j of allJobs) {
+        if (matchedNames.has(j.name)) continue;
+        checks.push(toCheck(j, { allowManual: true }));
       }
       return finish(checks);
     },

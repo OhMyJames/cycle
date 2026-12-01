@@ -738,14 +738,16 @@ export class Daemon {
     this.#standby.clear();
     const authCleanup = this.#auth.close();
     for (const session of this.#sessions.values()) {
+      const deleted = session.closed;
       // A turn cut short says so in the history before the agent goes (docs/protocol.md §8): it is not left running.
-      if (this.#turns.restoreReserved(session)) await this.#publishQueue(session);
-      if (!session.closed && this.#turnInProgress(session)) {
+      if (!deleted && this.#turns.restoreReserved(session)) await this.#publishQueue(session);
+      if (!deleted && this.#turnInProgress(session)) {
         await this.#interrupt(session, "Cycle was stopped while this turn was running");
       }
       session.closed = true;
       session.link?.kill();
       for (const attachment of session.attachments) session.detach(attachment);
+      if (!deleted) await this.#syncLogSummary(session, true);
       await session.log.close();
     }
     this.#sessions.clear();
@@ -828,6 +830,7 @@ export class Daemon {
       this.#clamp(session);
       this.#watch(session);
       await this.#backfill(session);
+      void this.#syncLogSummary(session);
       this.#sessions.set(sessionId, session);
       this.#log.debug("session_loaded", { session: sessionId, queued: session.queue.length });
       return session;
@@ -1983,6 +1986,7 @@ export class Daemon {
     const turnOpen = opensOrEndsTurn(update);
     if (turnOpen !== undefined && session.entry.turnOpen !== turnOpen)
       this.#remember(session, { turnOpen }, false);
+    if (turnOpen === false) void this.#syncLogSummary(session);
     // The person's first message: from now on the session is in the list.
     if (update.sessionUpdate === "user_message" && session.entry.prompted !== true) {
       this.#remember(session, { prompted: true });
@@ -2407,6 +2411,34 @@ export class Daemon {
     else this.#remember(session, { turnOpen: false }, false);
   }
 
+  /**
+   * Records `lastSeq`, `updatedAt` and `logStamp` on the index when a session's log is settled, so `session/list` after
+   * a restart need not parse untouched `.jsonl` files. `session.log.summary()` runs on the log's own write queue so
+   * `lastSeq`/`updatedAt` and the file's `stat` stamp are never observed across a concurrent `appendFile`.
+   */
+  async #syncLogSummary(session: Session, closing = false): Promise<void> {
+    if (session.historyError !== undefined || (!closing && session.closed)) return;
+    if (session.log.summary === undefined) return;
+    const summary = await session.log.summary();
+    if (
+      summary === undefined ||
+      session.historyError !== undefined ||
+      (!closing && session.closed) ||
+      this.#index.get(session.id) === undefined
+    ) {
+      return;
+    }
+    const { lastSeq, updatedAt, logStamp } = summary;
+    if (
+      session.entry.lastSeq === lastSeq &&
+      session.entry.updatedAt === updatedAt &&
+      session.entry.logStamp === logStamp
+    ) {
+      return;
+    }
+    this.#remember(session, { lastSeq, updatedAt, logStamp }, false);
+  }
+
   #onAgentClosed(session: Session, link: AgentLink | undefined): void {
     if (session.link !== link && link !== undefined) return;
     const wasWorking = session.agentState !== "idle";
@@ -2464,6 +2496,7 @@ export class Daemon {
       now: () => this.#now(),
       definition: (id) => this.#definition(id),
       session: (sessionId) => this.#session(sessionId),
+      isLoading: (sessionId) => this.#loading.has(sessionId),
       cwdOf: (sessionId) => this.#cwdOf(sessionId),
       turns: this.#turns,
       watch: (session) => this.#watch(session),

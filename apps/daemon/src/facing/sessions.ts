@@ -68,10 +68,62 @@ const artifactDirMeta = (core: Core, entry: SessionEntry): Record<string, string
 };
 
 /**
+ * Answers a list row straight from the index when the session is cold, settled (`turnOpen === false`, nothing queued)
+ * and its file on disk still matches `entry.logStamp`. Missing, touched or damaged files miss and go through `core.session`.
+ */
+const cachedRow = async (
+  core: Core,
+  sessionId: string,
+  entry: SessionEntry,
+  onlyPrompted: boolean,
+) => {
+  if (
+    core.sessions.has(sessionId) ||
+    core.isLoading(sessionId) ||
+    entry.turnOpen !== false ||
+    entry.queued === true ||
+    entry.prompted === undefined ||
+    entry.lastSeq === undefined ||
+    entry.logStamp === undefined ||
+    core.store.stamp === undefined
+  ) {
+    return undefined;
+  }
+  const stamp = await core.store.stamp(sessionId);
+  if (stamp !== entry.logStamp || core.sessions.has(sessionId) || core.isLoading(sessionId))
+    return undefined;
+  const fresh = core.index.get(sessionId);
+  if (fresh === undefined) return undefined;
+  if (onlyPrompted && !fresh.prompted) return { row: undefined };
+  return {
+    row: {
+      sessionId,
+      cwd: fresh.cwd,
+      updatedAt: fresh.updatedAt ?? fresh.createdAt,
+      _meta: {
+        [META.archived]: fresh.archived === true,
+        [META.agent]: fresh.agent,
+        [META.state]: "stopped" as const,
+        [META.lastSeq]: fresh.lastSeq ?? entry.lastSeq,
+        [META.unread]: (fresh.attentionSeq ?? 0) > (fresh.readSeq ?? 0),
+        ...(fresh.config !== undefined ? { [META.config]: fresh.config } : {}),
+        ...(fresh.origin !== undefined ? { [META.origin]: fresh.origin } : {}),
+        ...environmentRowMeta(fresh),
+        ...artifactDirMeta(core, fresh),
+        ...(fresh.usage !== undefined ? { [META.usage]: fresh.usage } : {}),
+        ...(fresh.title !== undefined ? { title: fresh.title } : {}),
+      },
+    },
+  };
+};
+
+/**
  * A session's row in the list, or undefined for one the person has not yet written to: a new session is a blank
  * conversation in the client until its first message, and only then is it in the list (docs/protocol.md §6).
  */
 const row = async (core: Core, sessionId: string, entry: SessionEntry, onlyPrompted: boolean) => {
+  const cached = await cachedRow(core, sessionId, entry, onlyPrompted);
+  if (cached !== undefined) return cached.row;
   const session = await core.session(sessionId);
   // One whose history has failed is listed whatever it holds: the list is where it is deleted from.
   if (onlyPrompted && session.historyError === undefined && !(await prompted(core, session)))

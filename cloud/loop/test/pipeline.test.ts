@@ -463,7 +463,7 @@ test("a QA pass that does not say what was checked is retried, then blocked as a
   expect(s.tracker.comments.at(-1)).toContain("QA 系统故障");
 });
 
-test("existing PR fallback runs gh pr edit to update title and body with Closes keyword", async () => {
+test("existing PR fallback updates title and body via gh api PATCH with Closes keyword", async () => {
   const { pipeline, world } = setup([ready()], { dev: [done()], qa: [done(PASS)] }, {}, [
     "gh pr create",
   ]);
@@ -474,9 +474,9 @@ test("existing PR fallback runs gh pr edit to update title and body with Closes 
     prUrl: "https://github.com/o/r/pull/9",
     autoMerge: true,
   });
-  const prEdit = world.calls.find((c) => c.includes("gh pr edit"));
+  const prEdit = world.calls.find((c) => c.includes("gh api -X PATCH repos/o/r/pulls/9"));
   expect(prEdit).toContain("Closes CYC-1");
-  expect(prEdit).toContain("--body-file");
+  expect(prEdit).toContain("-F body=@");
 });
 
 test("dry run idle log reports type and leaf exclusions", async () => {
@@ -615,11 +615,13 @@ test("red CI sends failure logs back to Dev, pushes fix to the same branch, then
   expect(devPrompts[1]?.prompt).toContain("browser");
   expect(devPrompts[1]?.prompt).toContain(browserFailureLog);
 
-  // Pushed twice to the same branch; PR created once and updated via gh pr edit on retry.
+  // Pushed twice to the same branch; PR created once and updated via gh api PATCH on retry.
   const pushes = s.world.calls.filter((c) => c.includes("push origin HEAD:refs/heads/auto/cyc-1"));
   expect(pushes).toHaveLength(2);
   expect(s.world.calls.filter((c) => c.includes("gh pr create"))).toHaveLength(1);
-  expect(s.world.calls.filter((c) => c.includes("gh pr edit"))).toHaveLength(1);
+  expect(s.world.calls.filter((c) => c.includes("gh api -X PATCH repos/o/r/pulls/9"))).toHaveLength(
+    1,
+  );
 
   expect(s.tracker.moves).toEqual(["CYC-1:inProgress"]);
   const run = await s.store.load("CYC-1");
@@ -861,7 +863,9 @@ test("review reject sends feedback back to Dev, re-runs CI and review, then auto
 
   // Two PR comments posted (reject then merge), PR created once and edited once, auto-merge enabled once.
   expect(s.world.calls.filter((c) => c.includes("gh pr create"))).toHaveLength(1);
-  expect(s.world.calls.filter((c) => c.includes("gh pr edit"))).toHaveLength(1);
+  expect(s.world.calls.filter((c) => c.includes("gh api -X PATCH repos/o/r/pulls/9"))).toHaveLength(
+    1,
+  );
   expect(s.world.calls.filter((c) => c.includes("gh pr comment"))).toHaveLength(2);
   expect(s.world.calls.filter((c) => c.includes("gh pr merge"))).toHaveLength(1);
   expect(s.tracker.moves).toEqual(["CYC-1:inProgress"]);

@@ -972,7 +972,7 @@ ACP 以后可能占用这个范围里的码,所以 Cycle 的码在 schema 里集
   3. **不过滤**:用户和模型说的话(`user_message`、`agent_message_chunk` 等):它们分块到达,模式跨不过块;也是用户自己的话。表单(elicitation)的答案不进日志,见 §9。
      这是已知凭证的过滤,不是保证:没有固定形态、也不在带名字的键里的秘密(命令输出里的一串随机字符)认不出来。已经写下的历史不会被改写,回放时也不会补过滤:升级前的会话里原有的内容仍在盘上,也仍会回放给客户端。
 
-session 索引是另一个文件,记录 sessionId、agent id、agent 侧 session id、`cwd`、归档标记、标题、创建时间,`readSeq` 和 `attentionSeq`(§6"已读"),以及 `turnOpen`(日志里有没有还没结束的 turn,§8"daemon 停止时进行中的 turn";turn 开始和结束时各改写一次,旧索引里没有它时加载时读一次日志)。`lastSeq` 和 `updatedAt` 不存在索引里,以日志为准(`updatedAt` 取最后一条非 `meta` 记录的 `ts`),避免每条记录都改写索引。`attentionSeq` 在每条值得看的记录(通常每个 turn 一两条)后改写一次,`readSeq` 每次标记已读改写一次,都不是每条记录一次。daemon 打开 session 时,若 `readSeq` 或 `attentionSeq` 超过日志的 `lastSeq`(崩溃截掉了日志末尾的半行,之后的 seq 会重新分配),把它们压回 `lastSeq`。
+session 索引是另一个文件,记录 sessionId、agent id、agent 侧 session id、`cwd`、归档标记、标题、创建时间,`readSeq` 和 `attentionSeq`(§6"已读"),`turnOpen`(日志里有没有还没结束的 turn,§8"daemon 停止时进行中的 turn";turn 开始和结束时各改写一次,旧索引里没有它时加载时读一次日志),以及已静止会话的 `lastSeq`、`updatedAt` 和日志文件指纹 `logStamp`。流式输出期间不会每条记录改写索引(已加载的会话直接读内存里的日志状态);在回合结束、冷加载补齐和 daemon 正常关闭时写回一次 `lastSeq`、`updatedAt`(最后一条非 `meta` 记录的 `ts`)与 `logStamp`。重启后 `session/list` 遇到尚未加载、`turnOpen` 为 `false`、无排队消息且磁盘 `logStamp` 未变的会话时,直接用索引回答而不解析整份 `.jsonl`;若缺字段或文件缺失、改动过(`logStamp` 不一致),则照常打开日志校验并更新索引。`attentionSeq` 在每条值得看的记录(通常每个 turn 一两条)后改写一次,`readSeq` 每次标记已读改写一次,都不是每条记录一次。daemon 打开 session 时,若 `readSeq` 或 `attentionSeq` 超过日志的 `lastSeq`(崩溃截掉了日志末尾的半行,之后的 seq 会重新分配),把它们压回 `lastSeq`。
 
 从没有这两个字段的旧索引升级时,两个都按 0 算,所以旧 session 不是未读(升级不会让所有旧 session 变成未读);之后第一个值得看的记录才会让它变成未读。索引整体写入:先写临时文件再改名,崩溃后留下的是旧索引或新索引,不会是半个。索引存在但无法读取时 daemon 拒绝启动,不覆盖它。
 

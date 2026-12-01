@@ -143,6 +143,22 @@ class JsonlSessionLog implements SessionLog {
     return () => this.#listeners.delete(listener);
   }
 
+  summary(): Promise<
+    { lastSeq: number; updatedAt: string | undefined; logStamp: string } | undefined
+  > {
+    const run = this.#queue.then(async () => {
+      const st = await stat(this.#path, { bigint: true }).catch(() => undefined);
+      if (st === undefined) return undefined;
+      return {
+        lastSeq: this.#last,
+        updatedAt: this.#updated,
+        logStamp: `${st.size}:${st.mtimeNs}:${st.ino}`,
+      };
+    });
+    this.#queue = run.catch(() => undefined);
+    return run;
+  }
+
   async close(): Promise<void> {
     await this.#queue;
     this.#closed = true;
@@ -171,6 +187,14 @@ export class JsonlLogStore implements LogStore {
     return stat(this.#path(sessionId)).then(
       () => true,
       () => false,
+    );
+  }
+
+  async stamp(sessionId: string): Promise<string | undefined> {
+    if (!SAFE_ID.test(sessionId)) return undefined;
+    return stat(this.#path(sessionId), { bigint: true }).then(
+      (st) => `${st.size}:${st.mtimeNs}:${st.ino}`,
+      () => undefined,
     );
   }
 

@@ -2362,6 +2362,44 @@ test("an older index's sessions are read once each to be listed, a few at a time
   expect(reads).toBe(0);
 });
 
+test("session/list answers settled sessions from index without opening .jsonl files, and falls back if a file changes", async () => {
+  const ids = (await seedSessions(3)) as [string, string, string];
+  const real = new JsonlLogStore({ dir: join(dir, "sessions") });
+  const opened: string[] = [];
+  const store: LogStore = {
+    exists: (id) => real.exists(id),
+    remove: (id) => real.remove(id),
+    stamp: (id) => real.stamp(id),
+    open: async (id, mode) => {
+      opened.push(id);
+      return real.open(id, mode);
+    },
+  };
+  const restarted = await startOn(store);
+  const c = await connectClient(restarted.daemon);
+  const rows = (await c.agent.request(methods.agent.session.list, SAID)).sessions;
+  expect(rows.map((s) => s.sessionId).sort()).toEqual([...ids].sort());
+  expect(opened).toEqual([]);
+  for (const row of rows) {
+    const meta = (row._meta ?? {}) as Record<string, unknown>;
+    expect(meta["cycle/lastSeq"]).toBeGreaterThan(0);
+    expect(typeof row.updatedAt).toBe("string");
+  }
+  await restarted.daemon.close();
+
+  // Touching/damaging one file invalidates its logStamp so `session/list` opens and flags it while keeping the rest cold.
+  await writeFile(join(dir, "sessions", `${ids[0]}.jsonl`), "corrupt\n");
+  const afterDamage = await startOn(store);
+  const d = await connectClient(afterDamage.daemon);
+  const listed = (await d.agent.request(methods.agent.session.list, SAID)).sessions;
+  expect(opened).toEqual([ids[0]]);
+  const badMeta = (listed.find((s) => s.sessionId === ids[0])?._meta ?? {}) as Record<
+    string,
+    unknown
+  >;
+  expect(badMeta["cycle/historyFailed"]).toBe(true);
+});
+
 test("session/new validates and persists _meta['cycle/origin'] and returns it in session/list (CYC-534)", async () => {
   const { daemon } = await start();
   const c = await connectClient(daemon);

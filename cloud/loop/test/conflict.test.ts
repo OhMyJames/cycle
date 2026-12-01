@@ -31,7 +31,11 @@ afterEach(async () => {
 
 const pending: CiResponse = {
   headRefOid: "abc",
-  statusCheckRollup: [{ name: "check", status: "IN_PROGRESS", conclusion: null }],
+  statusCheckRollup: [
+    { name: "check", status: "IN_PROGRESS", conclusion: null },
+    { name: "browser", status: "IN_PROGRESS", conclusion: null },
+    { name: "integration", status: "IN_PROGRESS", conclusion: null },
+  ],
 };
 
 type Git = {
