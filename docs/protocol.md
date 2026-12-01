@@ -6,10 +6,10 @@
 
 依据:
 
-- 决策 [0005](decisions/0005-acp-v2.md):L1 以 ACP v2 为蓝本,字段和语义保持一致,类型由我们固定版本;Cycle 的扩展用 `_cycle/*` 和 `_meta`。
-- 决策 [0002](decisions/0002-session-persistence.md):daemon 自己保存历史,JSONL 是唯一来源。
-- 决策 [0006](decisions/0006-own-sessions.md):只管理 Cycle 自己的 session。
-- 决策 [0004](decisions/0004-auth.md):v1 不在协议里做鉴权。
+- L1 以 ACP v2 为蓝本,字段和语义保持一致,类型由我们固定版本;Cycle 的扩展用 `_cycle/*` 和 `_meta`。
+- daemon 自己保存历史,JSONL 是唯一来源。
+- 只管理 Cycle 自己的 session。
+- v1 不在协议里做鉴权。
 
 ACP 方法和类型已对照 `@agentclientprotocol/sdk` 2.7.0 的 v2 稳定版 JSON schema 核对。凡标注"待验证"的地方,还没有在真实 agent 上跑过。已验证的项标注日期和版本,验证只用了本地模拟的 Anthropic API,没有用真实模型。
 
@@ -188,7 +188,7 @@ daemon 为每个 session 维护一个单调递增的整数序号,从 1 开始,**
 
 ### 列表
 
-`session/list` 只返回 Cycle 自己创建的 session(决策 0006)。请求的 `_meta["cycle/onlyPrompted"]` 为 `true` 时,只返回**已经收到过用户消息**的:新建 session 在客户端是一个空白对话,首条消息发出时才 `session/new` 加 `session/prompt`(`.agents/notes/2026-11-19-session-starts-at-first-message.md`),所以一个 session 从 daemon **接下**它的第一条 prompt 起才出现在这样的列表里(通过了内容检查,不论之后是直接发给 agent、排队,还是 agent 起不来而失败),此时 daemon 发 `_cycle/session_list_changed`。不带这个标记的请求(旧客户端:它们靠在列表里找到刚建的 session 来打开它)照旧列出全部。还没有用户消息的 session 仍然存在:可以 `session/resume`、`session/prompt`、删除。daemon 不会自动删除它们。历史不可用的 session(`cycle/historyFailed`,写不进去或读不了)照旧列出,好让人能删除它。
+`session/list` 只返回 Cycle 自己创建的 session。请求的 `_meta["cycle/onlyPrompted"]` 为 `true` 时,只返回**已经收到过用户消息**的:新建 session 在客户端是一个空白对话,首条消息发出时才 `session/new` 加 `session/prompt`,所以一个 session 从 daemon **接下**它的第一条 prompt 起才出现在这样的列表里(通过了内容检查,不论之后是直接发给 agent、排队,还是 agent 起不来而失败),此时 daemon 发 `_cycle/session_list_changed`。不带这个标记的请求(旧客户端:它们靠在列表里找到刚建的 session 来打开它)照旧列出全部。还没有用户消息的 session 仍然存在:可以 `session/resume`、`session/prompt`、删除。daemon 不会自动删除它们。历史不可用的 session(`cycle/historyFailed`,写不进去或读不了)照旧列出,好让人能删除它。
 
 daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有它,daemon 在列表时读一次该 session 的日志(按存储的样子,不读回图片),有 `user_message` 就算,补上之后不再读。
 
@@ -225,7 +225,7 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 
 ### 已读
 
-未读由 daemon 记,不由客户端本地记:同一个 daemon 可以有几个客户端,换客户端、重装后也要一致(决定笔记 `2026-11-18-sidebar-workspace-environment`)。
+未读由 daemon 记,不由客户端本地记:同一个 daemon 可以有几个客户端,换客户端、重装后也要一致。
 
 - daemon 在索引里为每个 session 记两个序号:`readSeq`(客户端标记过已读的位置)和 `attentionSeq`(最近一条"值得看"的记录的 seq)。"值得看"的记录是:daemon 写下的一条 `request` 记录(权限或表单:不管 agent 有没有另发 `requires_action`,Claude 适配就不发),`state_update` 变成 `requires_action`,以及 `state_update` 变成 `idle` 且带 `stopReason`(turn 结束,任何 `stopReason`,出错也算:agent 中途退出、prompt 因为 agent 起不来或请求失败而被拒绝,daemon 都会写一条 `stopReason: "error"` 的 idle,所以同样算;agent 恢复时发的不带 `stopReason` 的 `idle` 只是状态快照,不算)。`meta` 记录、改标题、用量更新不算,否则它们会造成假的未读。
 - `cycle/unread` = `attentionSeq > readSeq`。规则在 daemon,客户端不重新实现。
@@ -236,7 +236,7 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 
 ### 环境(草稿,2026-11-24)
 
-状态:草稿,daemon 一侧已实现(2026-11-24),桌面端已在用(desktop.md"环境")。"环境"是客户端全局定义、按 workspace 选用的准备配置(脚本、变量、动作),不是 daemon 在哪跑(那是客户端的"工作位置")。理由见决定笔记 [2026-11-24-work-in-and-environments](../.agents/notes/2026-11-24-work-in-and-environments.md),客户端一侧见 desktop.md"工作位置与环境"。
+状态:草稿,daemon 一侧已实现(2026-11-24),桌面端已在用(desktop.md"环境")。"环境"是客户端全局定义、按 workspace 选用的准备配置(脚本、变量、动作),不是 daemon 在哪跑(那是客户端的"工作位置")。
 
 **能力**:daemon 在 `initialize` 里声明 `"environments": true` 才接受下面的字段。没声明时客户端不发,也不让人选。
 
@@ -272,7 +272,7 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 
 **密钥的作用范围**:只给 session 的终端、动作、`session/new` 时的 setup 与 session 结束时的 cleanup 脚本;**三个 agent 的命令都拿不到**,agent 自己用 EnterWorktree/ExitWorktree 触发的 setup/cleanup 也只有字面变量(那时跑的是 agent 改过的仓库代码,拿到密钥就等于给了 agent)(Claude 的 `CLAUDE_ENV_FILE`、Codex 的 `shell_environment_policy.set`、agy 的 `agy-env/.zshenv` 里都没有)。理由:agent 能在命令里 `env`、`echo` 出它看到的变量。setup 失败时回给客户端和 agent 的输出,先把密钥的值替换成 `***`。注意:`secrets.env` 和索引一样是 daemon 同一用户能读的文件,agent 若有读文件的权限仍能读到它;要挡住就给它加 deny-read 规则,`chmod 600` 挡不住同一用户。
 
-**不让 agent 读 `secrets.env`**:daemon 把 `secrets.env` 和 `providers.json`(含符号链接指向的真实路径)交给 agent 的 adapter(`CYCLE_ADAPTER_CONFIG.denyRead`)。Codex:线程用 `extends ":workspace"` 的权限 profile 把这些文件设为 `none`(profile 与 `sandbox` 不能同时给,所以线程不给 `sandbox`;工作区类模式的 turn 也不再给 `sandboxPolicy`);只读和完全访问模式不在内。Claude:Read/Edit 工具永远有 deny 规则;vault 里有密钥时再开 SDK sandbox 的 `filesystem.denyRead`。Antigravity 没有办法。见 `.agents/notes/2026-11-24-keep-agents-from-reading-secrets-env.md`。
+**不让 agent 读 `secrets.env`**:daemon 把 `secrets.env` 和 `providers.json`(含符号链接指向的真实路径)交给 agent 的 adapter(`CYCLE_ADAPTER_CONFIG.denyRead`)。Codex:线程用 `extends ":workspace"` 的权限 profile 把这些文件设为 `none`(profile 与 `sandbox` 不能同时给,所以线程不给 `sandbox`;工作区类模式的 turn 也不再给 `sandboxPolicy`);只读和完全访问模式不在内。Claude:Read/Edit 工具永远有 deny 规则;vault 里有密钥时再开 SDK sandbox 的 `filesystem.denyRead`。Antigravity 没有办法。
 
 **变量的作用范围**:session 的 agent 跑的命令(Claude、Codex、agy)、session 的终端(在 `terminal.allowEnv` 取到的之后、`TERM` 等固定项之前加上)、setup/cleanup 脚本、动作。agent 进程本身拿不到它们。各 agent 怎么做到见下。
 
@@ -296,7 +296,7 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 
 ### Worktree(2026-11-24,CYC-273)
 
-决定见 [2026-11-24-worktree-is-cycles](../.agents/notes/2026-11-24-worktree-is-cycles.md)。三个 agent 在 Cycle 驱动的这一层都只接收 `cwd`,所以 worktree 由 daemon 管,对三个 agent 一视同仁。
+三个 agent 在 Cycle 驱动的这一层都只接收 `cwd`,所以 worktree 由 daemon 管,对三个 agent 一视同仁。
 
 **能力**:`initialize` 里 `"worktrees": true` 才接受下面的字段和 `_cycle/git/branches`。
 
@@ -345,7 +345,7 @@ daemon 在索引里记 `prompted`;在这个规则之前写的索引条目没有�
 
 ### 会话插件(2026-11-28)
 
-Loop 的角色要用的 skill(工单怎么整理、调研报告怎么写)只加载进这个角色的会话，不装成全局插件，不出现在人自己的会话里，也不影响项目自己的 skill 和人自己的 skill:都是**追加**,不过滤。理由和被否掉的做法见[决定笔记](../.agents/notes/2026-11-28-loop-skills-are-session-plugins.md)。
+Loop 的角色要用的 skill(工单怎么整理、调研报告怎么写)只加载进这个角色的会话，不装成全局插件，不出现在人自己的会话里，也不影响项目自己的 skill 和人自己的 skill:都是**追加**,不过滤。
 
 - **能力**:`initialize` 能力里的 `sessionPlugins: true`,只在 daemon 确实带着会话插件时出现。没有它的 daemon,客户端不发这个字段。
 - **`session/new` 的 `_meta["cycle/plugins"]`**:可选，插件**名字**的列表(1 到 8 个，不重复，每个 `^[a-z][a-z0-9-]{0,63}$`,由 `SessionPluginsSchema` 校验)。只能是 daemon 随应用带的会话插件(`packages/clawdot-plugins/session-plugins`,一个单独的 marketplace `cycle-session`);**绝不传路径**。以下情况一律 `-32602`,会话不建:列表不合法;名字不认识(`data.reason: "unknown_plugin"`、`data.name`);这个 agent 不能加载会话插件(`data.reason: "unsupported"`,`AgentDefinition.sessionPlugins`)。需要先安装的 agent(Codex)装不好时同样不建会话;每次启动 agent(包括恢复)前也会再确认一次，装不好就不启动。宁可失败，也不让会话少了它要的 skill 就开工。
@@ -417,7 +417,7 @@ Loop 的角色要用的 skill(工单怎么整理、调研报告怎么写)只加�
 - **turn 不一定由 prompt 开始。** agent 自己开始一轮时(Claude 的后台任务完成后唤醒主 agent),agent 发 `state_update: running`,随后是这一轮的内容,最后以带 `stopReason` 的 `idle` 结束,中间没有 `user_message`。客户端和 daemon 把它当作普通的 turn:状态显示工作中,排队的 prompt 在 `end_turn` 之后发出,结束时照常通知;这时到达的 prompt 被当作"agent 忙"而排队。
 - 用户消息通过 `user_message` 更新进入日志。agent 没有发出时,daemon 用 `session/prompt` 的内容合成一条,保证历史里一定有用户消息。Claude 适配自己会发这一条(用 `session/prompt` 返回的 `messageId`),所以对 Claude 不会触发合成;合成只是对其他 agent 的兜底。daemon 通过 `messageId` 去重。
 
-**内容校验**(决策 0010):daemon 在启动 agent 之前检查 `prompt` 的每一块,不合格就以 `-32602` 拒绝,`data` 为 `{reason, index}`,不会丢掉其中一部分再继续:
+**内容校验**:daemon 在启动 agent 之前检查 `prompt` 的每一块,不合格就以 `-32602` 拒绝,`data` 为 `{reason, index}`,不会丢掉其中一部分再继续:
 
 - 允许的类型:`text`、`resource_link`(每个 agent 都接受),以及该 agent 的 `promptCapabilities` 允许的:`image`(PNG、JPEG、GIF、WebP)、`resource`(`embeddedContext`:文本,或 `application/pdf` 的二进制)。`audio` 一律不收。
 - 上限:每块解码后 5 MiB,整个 prompt 12 MiB,最多 32 块;文本块按 UTF-8 字节数算,`resource_link` 按名字和 uri 的字节数算。常量在 `@cycle/protocol`(`PROMPT_LIMITS`),客户端可以用同一个函数 `checkPrompt` 提前检查。
@@ -482,7 +482,7 @@ session 不是 `idle` 时(`running` 或 `requires_action`),`session/prompt` 不�
 `hold` 可选(CYC-547),只有 `"update"` 一个值:daemon 正在为更新排空,这个队列是因为它扣着不开新回合而排的(§3 `draining`)。没有这个字段(旧 daemon、没有扣着)的快照照常解析。队列里每一条也可带 `hold: "update"`,标出哪几条是等更新而排的(排空之前就在队列里的没有),重启后只有这几条自动发出。
 
 - **`entries` 是状态,`returned` 是事件。** 客户端以最后一条的 `entries` 为当前队列,所以从任意位置补发都能得到它。`returned` 和 `reason` 只在队列被退回的那一条里出现,daemon 只交给最早完成附着且仍在线的一个客户端。客户端**只在它实时到达时**(`replay_complete` 之后)把内容放回输入框;补发过程中遇到的 `returned` 一律忽略,否则重启应用后每次历史里的退回都会再放一遍。
-- **附件字节**照决策 0013 存进 blob(daemon 的提取是递归的,覆盖快照里的 `entries[].prompt[]` 和 `returned[].prompt[]`),同一份内容按 sha256 只存一次,快照反复出现不会反复占用空间。
+- **附件字节**存进 blob(daemon 的提取是递归的,覆盖快照里的 `entries[].prompt[]` 和 `returned[].prompt[]`),同一份内容按 sha256 只存一次,快照反复出现不会反复占用空间。
 - **发出**:turn 以 `idle` 加 `stopReason: "end_turn"` 结束时,daemon 取队头发给 agent,再发一条新的 `_cycle/queue_update`。它的 `user_message` 和直接发的 prompt 一样,来自 agent 收到时的回显(Claude 适配会发),所以也是此时才进历史,历史里的顺序就是真实发生的顺序。
 - **退回,不自动发**:turn 以 `end_turn` 之外的原因结束(`cancelled`、`error`、`max_tokens`、`max_turn_requests`、`refusal`),或者 `session/cancel`、`session/close` 到达时,队列里剩下的**整体退回**:`entries` 清空,原内容放在 `returned`,`reason` 说明原因(`cancelled`、`error`、`closed`、`interrupted`)。客户端把 `returned` 的内容放回输入框,不当作错误显示。宁可退回,也不在用户已经叫停或出错之后替他发出他可能想改的消息。
 - **唯一的例外:等更新而排的消息自动发出(CYC-547)。** daemon 为更新排空时(§3),新 prompt 入队并标 `hold: "update"`。这些消息在切换后由新 daemon 自动发出,不退回:对有这种消息的会话,按 §7 启动 agent、`session/resume`,发第一条,其余照上面"发出"的规则一条接一条,不需要客户端附着。理由:排空是 daemon 自己的决定,用户没有叫停什么,界面事先说了"重启后发出"。切换没成功、回到旧版本时,旧 daemon 同样发出。只有这一种:兜底打断的回合不重放,排空之前就在队列里的消息,重启后照旧以 `interrupted` 退回。
@@ -548,7 +548,7 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 ### 浏览和预览文件(`_cycle/fs/*`,CYCL-91)
 
-右侧面板的 Files 标签浏览、预览 session 的 `cwd` 里的文件,并可按需预览该 session 自己只读产物目录(`cycle/artifactDir`,如有)里的文件。文件在 daemon 那台机器上,所以由 daemon 来读,客户端只看,不写。理由和 Diff 的基线见决定笔记 [2026-11-22-files-and-diff-sources](../.agents/notes/2026-11-22-files-and-diff-sources.md)。
+右侧面板的 Files 标签浏览、预览 session 的 `cwd` 里的文件,并可按需预览该 session 自己只读产物目录(`cycle/artifactDir`,如有)里的文件。文件在 daemon 那台机器上,所以由 daemon 来读,客户端只看,不写。
 
 **路径**:两个方法的 `path` 都**相对作用域根目录**(`_cycle/fs/list` 和缺省 `_cycle/fs/read` 为 `cwd`;`_cycle/fs/read` 带 `scope: "artifact"` 时为该 session 自己的只读产物目录),用 `/` 分隔,`""` 是根目录自己。以 `/` 开头、含 `.`、`..` 或空的段(`a//b`)、含 NUL 的,以 `-32602` 拒绝,`data.reason` 为 `invalid_path`。
 
@@ -559,7 +559,7 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 - 只列一层(懒加载),不递归。`root` 是 session 的 `cwd`(和 `_cycle/files/search` 的 `root` 一样),`path` 是请求的 `path`。目标不是文件夹以 `-32602` 拒绝,`data.reason` 为 `not_a_folder`。
 - `kind`:`"file"`、`"folder"`,或 `"other"`(指向 `cwd` 外面——包括指向同仓库其他 worktree、或已断开的符号链接，以及设备、管道、socket 这类):`other` 只列出，不能在目录树中打开(注:指向同仓库其他 worktree 的符号链接在已信任仓库下可通过 `_cycle/fs/read` 直接读取，但 `_cycle/fs/list` 仍按 `cwd` 边界标为 `other`)。符号链接带 `link: true`,`kind` 是它指向的东西的。`size` 只有文件有，单位字节。
 - `.git` 不列。名字以 `.` 开头的照常列出，显不显示由客户端决定。
-- `ignored: true` 表示按 git 的忽略规则被忽略(客户端画淡，不藏)。只在 `cwd` 位于 git 仓库里、且**仓库的根目录被信任**时给:git 读的是仓库的配置，所以看的是仓库根目录的信任，不是 `cwd` 的(规则见下面"信任文件夹"和决定笔记);其余情况一律不带这个字段，客户端把缺失当作"不知道",不是"没被忽略"。
+- `ignored: true` 表示按 git 的忽略规则被忽略(客户端画淡，不藏)。只在 `cwd` 位于 git 仓库里、且**仓库的根目录被信任**时给:git 读的是仓库的配置，所以看的是仓库根目录的信任，不是 `cwd` 的(规则见下面"信任文件夹");其余情况一律不带这个字段，客户端把缺失当作"不知道",不是"没被忽略"。
 - 排序：文件夹在前，其余在后；同类按名字，不分大小写，同序的以字节序为准。
 - **有上限**:最多看一个文件夹的 20,000 个条目，最多给 5,000 个；多了带 `truncated: true` 返回已有的。
 
@@ -576,7 +576,7 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 ### 工作区的改动(`_cycle/diff/*`,CYCL-94)
 
-右侧面板的 Diff 标签有两个视图(决定笔记 [2026-11-22-files-and-diff-sources](../.agents/notes/2026-11-22-files-and-diff-sources.md))。"本会话的编辑"由客户端从日志里工具调用的 `diff` 内容汇总，不需要新方法；"工作区"由 daemon 在 session 的 `cwd` 上运行 git 算出：工作区(已暂存的、未暂存的、未跟踪的，不含被忽略的)对比 `HEAD`,还没有提交时对比空树。只看 `cwd` 之内，路径相对 `cwd`,用 `/` 分隔。不做改名识别：改名是一删一增。
+右侧面板的 Diff 标签有两个视图。"本会话的编辑"由客户端从日志里工具调用的 `diff` 内容汇总，不需要新方法；"工作区"由 daemon 在 session 的 `cwd` 上运行 git 算出：工作区(已暂存的、未暂存的、未跟踪的，不含被忽略的)对比 `HEAD`,还没有提交时对比空树。只看 `cwd` 之内，路径相对 `cwd`,用 `/` 分隔。不做改名识别：改名是一删一增。
 
 **只在信任的仓库里算**:git 读的是仓库自己的配置，所以要求 `cwd` 所在仓库的**根目录**(最近的 `.git` 所在)被信任(§8"信任文件夹")。运行方式和 `_cycle/fs/list` 标忽略时相同：加固参数、白名单环境、`GIT_CEILING_DIRECTORIES`、`GIT_LITERAL_PATHSPECS=1`、每次最多 10 秒。
 
@@ -596,7 +596,7 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 ### 文档批注(`_cycle/doc/*`,CYC-604)
 
-人在 Files 里打开 session 的 `cwd` 里的一份 Markdown,选中一段文字**问**(`ask`:agent 回答,不改文档)或**改**(`edit`:agent 改文档,并把这条批注标为已解决)。批注存在文档旁的文件里(`<文档名>.review.yaml`,MRSF 格式(`@mrsf/cli`),进 git),文档本身不夹任何标记。意图、取舍见 `docs/intent-artifacts.md`、`docs/spec-artifacts.md`,为什么按会话定位和回合结束写回见决定笔记 [2026-11-30-doc-annotation-three-premises](../.agents/notes/2026-11-30-doc-annotation-three-premises.md)。
+人在 Files 里打开 session 的 `cwd` 里的一份 Markdown,选中一段文字**问**(`ask`:agent 回答,不改文档)或**改**(`edit`:agent 改文档,并把这条批注标为已解决)。批注存在文档旁的文件里(`<文档名>.review.yaml`,MRSF 格式(`@mrsf/cli`),进 git),文档本身不夹任何标记。意图、取舍见 `docs/intent-artifacts.md`、`docs/spec-artifacts.md`。
 
 **路径和范围**:`path` 相对 session 的 `cwd`,规则、`realpath` 核对和"不跟链接出根"都和 `_cycle/fs/read` 相同(`-32602` 加 `invalid_path`、`outside`)。只接受 `.md`(`not_markdown`),大于 1 MiB 的不接受(`too_large`)。daemon 只写 `.md` 旁边的 `.review.yaml`,不接受任何别的写入。批注文件里读到合并冲突标记(`<<<<<<<`)或不是合法 YAML 时,`-32602` 加 `conflict_markers`,daemon 不覆盖它。
 
@@ -622,7 +622,7 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 ### 终端(`_cycle/terminal/*`,CYCL-97)
 
-用户在 session 旁边开的交互式 shell。PTY 在 daemon 里，跑在 session 所在的机器上，经本连接传输，本地和 ssh 一样。理由和取舍见决定笔记 [2026-11-22-terminals-in-the-daemon-over-l1](../.agents/notes/2026-11-22-terminals-in-the-daemon-over-l1.md)。能力 `terminal` 为 `true` 才有这些方法和通知;旧 daemon 没有，客户端不提供终端。
+用户在 session 旁边开的交互式 shell。PTY 在 daemon 里，跑在 session 所在的机器上，经本连接传输，本地和 ssh 一样。能力 `terminal` 为 `true` 才有这些方法和通知;旧 daemon 没有，客户端不提供终端。
 
 - **只给人用**:agent 看不到终端，也收不到它的输入输出。ACP 的 `terminal/*` 客户端能力仍不支持(§3)。
 - **属于一个 session**:工作目录是 session 的 `cwd`。session 被归档或删除时，它的终端被关掉(应答不等它们的进程结束),归档的 session 不能再开终端;daemon 停止(包括空闲退出)时，所有终端被关掉。终端不算 daemon 在工作,不拖住空闲退出(docs/daemon.md"空闲退出")。
@@ -687,7 +687,7 @@ agent 是 daemon 的子进程,daemon 停止(`cycle stop`、升级、崩溃、机
 
 ### 信任文件夹
 
-项目自己的配置里有会**执行命令**的部分:Claude 的 hooks、`.mcp.json` 里 stdio 服务器的命令和 http 服务器的 `headersHelper` 等。agent 只在被信任的文件夹里运行它们。用户级的配置由 Cycle 托管(Claude 的配置目录是 `$CYCLE_HOME/claude`,不是 `~/.claude`),项目级的配置照常加载;"这个文件夹可以运行它自己的命令"这个决定由 Cycle 记下,由 agent 适配交给 agent。理由见决定笔记 [2026-11-19-folder-trust-is-cycles](../.agents/notes/2026-11-19-folder-trust-is-cycles.md)。
+项目自己的配置里有会**执行命令**的部分:Claude 的 hooks、`.mcp.json` 里 stdio 服务器的命令和 http 服务器的 `headersHelper` 等。agent 只在被信任的文件夹里运行它们。用户级的配置由 Cycle 托管(Claude 的配置目录是 `$CYCLE_HOME/claude`,不是 `~/.claude`),项目级的配置照常加载;"这个文件夹可以运行它自己的命令"这个决定由 Cycle 记下,由 agent 适配交给 agent。
 
 - **决定记在 daemon**(它所在的机器上,`$CYCLE_HOME/trust.json`):文件夹的真实路径(`realpath`)到 `true`(信任)或 `false`(不信任)。没有记录就是**没有决定**。
 - **管到子文件夹**:一个文件夹的决定适用于它下面的所有文件夹,**离得最近的决定生效**(信任 `/work`、不信任 `/work/x`,则 `/work/x/y` 不信任)。
@@ -717,7 +717,7 @@ agent 发来的 `session/request_permission` 和 `elicitation/create` 是**需�
 5. agent 进程退出时,未解决的请求在日志中标记为"已中止",并发 `_cycle/request_resolved`。
 6. 子 agent 要的审批(agent 以子 agent 的 `sessionId` 发来,见下面"子 agent")照样是这个 session 的请求,`_meta["cycle/subagentId"]` 是那个子 agent 的 id,客户端据此标出它来自哪个子 agent。没有这个字段的是主 agent 要的。
 
-### elicitation(决策 0011)
+### elicitation
 
 `elicitation/create` 用上面同一套机制,差别只有这些:
 
@@ -732,16 +732,16 @@ agent 发来的 `session/request_permission` 和 `elicitation/create` 是**需�
 
 ### 子 agent
 
-`subagent_update`(决策 0014)原样转给客户端:`sessionId` 是子的 id(不是可以打开的 session),`title`、`description`、`state`,以及 `_meta["cycle/subagent"]`:`toolCallId`、`background`、`parentId`、`summary`、`lastTool`、`usage`。客户端不能对子 agent 发 `session/*` 请求(它不是客户端能打开的 session),但可以单独停下一个(下面"停止一个子 agent")。
+`subagent_update`原样转给客户端:`sessionId` 是子的 id(不是可以打开的 session),`title`、`description`、`state`,以及 `_meta["cycle/subagent"]`:`toolCallId`、`background`、`parentId`、`summary`、`lastTool`、`usage`。客户端不能对子 agent 发 `session/*` 请求(它不是客户端能打开的 session),但可以单独停下一个(下面"停止一个子 agent")。
 
-**停止一个子 agent**(CYCL-143,理由见[决定笔记](../.agents/notes/2026-11-23-stop-one-subagent.md)):
+**停止一个子 agent**(CYCL-143):
 
 - L1:`_cycle/session/stop_subagent {sessionId, childId}` → `{stopping}`。`sessionId` 是父 session,`childId` 是 `subagent_update` 的 `sessionId`。只停这一个子 agent,父 session 的 turn 和别的子 agent 照常。`stopping: false` 表示没有可停的:它没在跑(已结束、状态未知),或 agent 没说它能停,或 agent 进程不在。它的结束照常以 `subagent_update`(`idle`、`stopReason: "cancelled"`)到达,daemon 不另写记录。daemon 的 `cycle/capabilities.sessionOps` 有 `stopSubagent` 时才有这个方法;没有的 daemon,客户端不提供停止。
 - 为什么不是 `session/cancel` 加 `_meta`:旧 daemon 不认识这个 `_meta`,会把整个 turn 取消掉;新方法在旧 daemon 上只是"方法不存在"。
 - L2(ACP v2):agent 在 `subagent_update` 里声明 `capabilities.cancel`(补丁规则同 ACP:省略不变,`null` 撤回)。daemon 只对声明了它、还在跑的子 agent,发 `session/cancel {sessionId: <子的 id>}`;这是子 session 的取消,不是父 session 的。
 - 客户端只在子 agent 声明了 `cancel`、`state` 还是 `running`、daemon 支持时提供停止。
 
-**子 agent 的对话**(CYCL-134,取代 0014 的"只通告",理由见 [决定笔记](../.agents/notes/2026-11-23-subagent-conversations-are-forwarded.md)):
+**子 agent 的对话**(CYCL-134,取代 0014 的"只通告"):
 
 - L2:agent 先用 `subagent_update` 通告子 agent,之后以子的 id 为 `sessionId` 发 `session/update`(ACP v2 的子 session)。daemon 只认通告过的子 id,没通告过的 `sessionId` 当作父 session 自己的。
 - L1:daemon 把它改写成父 session 的一条更新,照常写日志、带父的 `seq`、转发、回放:
@@ -869,9 +869,9 @@ session 里 ACP 的 `configOptions` 用 ACP 自己的字段表达同样的东西
 - **不知道时**:进程还没报模型清单(新 session 第一个进程起来之前)、或当前模型不在清单里时,`effort` 列出全部档位,值照常交给 SDK,由它决定;清单到了之后,当前值不在当前模型的档位里,adapter 把它改回 `default` 并发 `config_option_update`。换模型时同样:旧档位新模型不支持,改回 `default`(一个值,不按模型分别记)。
 - daemon 缓存它见过的模型清单(含各模型的 `cycle/efforts`),叠加到 `_cycle/agents` 返回的 `configSchema` 的 `model.oneOf` 上(同样放在每项的 `_meta["cycle/efforts"]`),新 session 页据此在选模型时决定是否显示 effort、显示哪些档位。缓存只是提示,不做校验:真正可选的档位以 session 里 agent 报的为准。
 
-**自带模型(CYC-300,codex)。** 主人自己的模型服务商(`providers.json`,key 只在 daemon,任何答复只有 `hasKey`)的模型,id 是 `<服务商 id>/<模型 id>`。`_cycle/agents` 返回的 codex `configSchema` 的 `model.oneOf` 里,daemon 现算地追加它们,每项 `_meta["cycle/provider"] = {id, name}`,并带 `cycle/efforts`;这些项不进上面说的缓存。一个 session 要么在 agent 自己的模型上,要么在主人的模型上,由它开始时的模型决定:daemon 在发给 agent 的 `session/new`、`session/resume` 的 `_meta["cycle/model"]` 里带上这个模型。session 里 adapter 报的 `model` 选项只列同一种,另一种的 `setConfigOption` 被拒绝(`-32602`)。每个模型的可选档位由服务商在 pi-ai 清单里的支持集合决定,含 `max` 时不丢掉;上下文窗口是该模型的真实窗口,`usage_update.size` 报 Codex 的有效窗口(真实窗口的 95%)。服务商变化时 daemon 向所有客户端发 `_cycle/providers_changed`(参数 `{}`),客户端重读 `_cycle/providers/list` 和 `_cycle/agents`。决定见 `.agents/notes/2026-11-24-codex-own-models-through-a-pi-ai-gateway.md`。
+**自带模型(CYC-300,codex)。** 主人自己的模型服务商(`providers.json`,key 只在 daemon,任何答复只有 `hasKey`)的模型,id 是 `<服务商 id>/<模型 id>`。`_cycle/agents` 返回的 codex `configSchema` 的 `model.oneOf` 里,daemon 现算地追加它们,每项 `_meta["cycle/provider"] = {id, name}`,并带 `cycle/efforts`;这些项不进上面说的缓存。一个 session 要么在 agent 自己的模型上,要么在主人的模型上,由它开始时的模型决定:daemon 在发给 agent 的 `session/new`、`session/resume` 的 `_meta["cycle/model"]` 里带上这个模型。session 里 adapter 报的 `model` 选项只列同一种,另一种的 `setConfigOption` 被拒绝(`-32602`)。每个模型的可选档位由服务商在 pi-ai 清单里的支持集合决定,含 `max` 时不丢掉;上下文窗口是该模型的真实窗口,`usage_update.size` 报 Codex 的有效窗口(真实窗口的 95%)。服务商变化时 daemon 向所有客户端发 `_cycle/providers_changed`(参数 `{}`),客户端重读 `_cycle/providers/list` 和 `_cycle/agents`。
 
-**团队模型(CYC-302 / CYC-586,codex)。** 团队模型凭证已统一收编至 §18 `_cycle/gateway/*`：公司账号登录后，桌面端主进程经 `_cycle/gateway/set` 为每个环境（本机、每个远端 daemon）下发一枚 `cyc_gw_` 环境令牌，daemon 存在 `<dataDir>/gateway.json`（`0600`，列入 `protectedFiles`）。`TeamProvider` 直接消费 `gateway.json`（不再维护独立的 `team-provider.json`，启动时若发现历史遗留文件静默清理），用 `Authorization: Bearer <cyc_gw_...>` 拉取 `<baseUrl>/v1/models` 并供本地 Codex 网关推理。决策见 `.agents/notes/2026-11-29-team-models-via-cloud-gateway.md`。
+**团队模型(CYC-302 / CYC-586,codex)。** 团队模型凭证已统一收编至 §18 `_cycle/gateway/*`：公司账号登录后，桌面端主进程经 `_cycle/gateway/set` 为每个环境（本机、每个远端 daemon）下发一枚 `cyc_gw_` 环境令牌，daemon 存在 `<dataDir>/gateway.json`（`0600`，列入 `protectedFiles`）。`TeamProvider` 直接消费 `gateway.json`（不再维护独立的 `team-provider.json`，启动时若发现历史遗留文件静默清理），用 `Authorization: Bearer <cyc_gw_...>` 拉取 `<baseUrl>/v1/models` 并供本地 Codex 网关推理。
 
 - `_cycle/team/status`:参数 `{}`，答复当前环境基于 `gateway.json` 的 `TeamStatus`：`state`(`disconnected` / `connecting` / `connected` / `error`)、`sub`（取自 `gateway.json.userId`）、`tokenId`（统一为 `null`，保留字段兼容 UI 契约）、`label`（取自 `gateway.json.label`）、`reason`（固定词或 `null`，永不含报错正文：`unauthorized` / `account_disabled` / `unreachable` / `rate_limited` / `budget_exceeded` / `not_configured` / `gateway_error` / `empty_catalog` / `renewal_throttled` / `other`）、`syncedAt`，以及 `models`（每项 `id`、`ref`、`name`、`vendor`、`vendorName`、`contextWindow`、`efforts`）。
 - `_cycle/team/refresh`:参数 `{force?: boolean}`，用 `gateway.json` 的 `cyc_gw_` 重新拉取 `<baseUrl>/v1/models`（`force: true` 时附带 `?refresh=1` 穿透云端 60s 目录缓存）。答复最新 `TeamStatus`。
@@ -952,7 +952,7 @@ ACP 以后可能占用这个范围里的码,所以 Cycle 的码在 schema 里集
 - `request`:agent 发来的需要回答的请求,`data` 含 `requestId`、`method`、`params`。
 - `response`:对某个 `request` 的回答,`data` 含 `requestId` 和结果,以及回答来自哪个客户端。
 - `aborted`:某个 `request` 被中止。
-- 附件的字节(决策 0013):`update` 里 `image` 块的 `data` 和嵌入资源的 `blob`,base64 不小于 16 KiB 时不写进日志,而写在 `<数据目录>/blobs/<sessionId>/<sha256>`,日志里该字段为 `""`,所在对象的 `_meta["cycle/blob"]` 记 `{field, sha256, bytes}`。daemon 读日志时还原,客户端不会看到引用;文件丢了的那一块是 `data: ""` 加 `_meta["cycle/blobMissing"]: true`,其余照常。旧日志里内联的字节照常读。
+- 附件的字节:`update` 里 `image` 块的 `data` 和嵌入资源的 `blob`,base64 不小于 16 KiB 时不写进日志,而写在 `<数据目录>/blobs/<sessionId>/<sha256>`,日志里该字段为 `""`,所在对象的 `_meta["cycle/blob"]` 记 `{field, sha256, bytes}`。daemon 读日志时还原,客户端不会看到引用;文件丢了的那一块是 `data: ""` 加 `_meta["cycle/blobMissing"]: true`,其余照常。旧日志里内联的字节照常读。
 - `meta`:daemon 自己的事件(session 创建、agent 启动和退出、配置变更)。
 
 要求:
@@ -970,7 +970,7 @@ ACP 以后可能占用这个范围里的码,所以 Cycle 的码在 schema 里集
 
 session 索引是另一个文件,记录 sessionId、agent id、agent 侧 session id、`cwd`、归档标记、标题、创建时间,`readSeq` 和 `attentionSeq`(§6"已读"),以及 `turnOpen`(日志里有没有还没结束的 turn,§8"daemon 停止时进行中的 turn";turn 开始和结束时各改写一次,旧索引里没有它时加载时读一次日志)。`lastSeq` 和 `updatedAt` 不存在索引里,以日志为准(`updatedAt` 取最后一条非 `meta` 记录的 `ts`),避免每条记录都改写索引。`attentionSeq` 在每条值得看的记录(通常每个 turn 一两条)后改写一次,`readSeq` 每次标记已读改写一次,都不是每条记录一次。daemon 打开 session 时,若 `readSeq` 或 `attentionSeq` 超过日志的 `lastSeq`(崩溃截掉了日志末尾的半行,之后的 seq 会重新分配),把它们压回 `lastSeq`。
 
-从没有这两个字段的旧索引升级时,两个都按 0 算,所以旧 session 不是未读(升级不会让所有旧 session 变成未读);之后第一个值得看的记录才会让它变成未读。索引整体写入:先写临时文件再改名,崩溃后留下的是旧索引或新索引,不会是半个。索引存在但无法读取时 daemon 拒绝启动,不覆盖它(决策 0002)。
+从没有这两个字段的旧索引升级时,两个都按 0 算,所以旧 session 不是未读(升级不会让所有旧 session 变成未读);之后第一个值得看的记录才会让它变成未读。索引整体写入:先写临时文件再改名,崩溃后留下的是旧索引或新索引,不会是半个。索引存在但无法读取时 daemon 拒绝启动,不覆盖它。
 
 **写入失败。** 日志有一条写不进去(磁盘满、权限、存储故障)时,daemon 不当作没事:
 
@@ -995,7 +995,7 @@ session 索引是另一个文件,记录 sessionId、agent id、agent 侧 session
 - 日志过滤的规则能否让用户加自己的键名和模式;已有历史是否提供一次性清理。
 - fork 时新 session 的 id 怎么分配(Claude SDK 允许 fork 时指定新 id,待验证)。
 - 日志的压缩和滚动(上云时再定)。
-- 云端 sandbox 下 daemon 与适配进程的连接方向(见决策 0001)。
+- 云端 sandbox 下 daemon 与适配进程的连接方向。
 - ACP v2 稳定后,`session/set_title`、`session/archive` 等 unstable 方法是否替换我们的 `_cycle/session/*`。
 - `attentionSeq` 里"值得看"的记录是否还要包括用户取消的 turn(`stopReason: cancelled`)。现在按"都算",因为取消时用户通常在看,客户端会立刻标记已读。
 - `cycle/background` 要不要在 daemon 重启后重建:agent 进程已不在,v1 不重建。
@@ -1005,7 +1005,7 @@ session 索引是另一个文件,记录 sessionId、agent id、agent 侧 session
 
 ## 14. Connector
 
-connector 是 Cycle 自己管理的 MCP 服务器:在 Cycle 里加一次、授权一次,每个 agent 的每个 session 都能用,不需要在各个 agent 里分别配置。理由和取舍见决定笔记 [2026-11-19-connectors-behind-a-daemon-gateway](../.agents/notes/2026-11-19-connectors-behind-a-daemon-gateway.md)。能力 `connectors` 为 `true` 才有这些方法;旧 daemon 没有时,客户端不显示 connector 的入口。schema 在 `@cycle/protocol` 的 `connectors.ts`。
+connector 是 Cycle 自己管理的 MCP 服务器:在 Cycle 里加一次、授权一次,每个 agent 的每个 session 都能用,不需要在各个 agent 里分别配置。能力 `connectors` 为 `true` 才有这些方法;旧 daemon 没有时,客户端不显示 connector 的入口。schema 在 `@cycle/protocol` 的 `connectors.ts`。
 
 ### 模型
 
@@ -1072,7 +1072,7 @@ connector 是 Cycle 自己管理的 MCP 服务器:在 Cycle 里加一次、授�
 
 ## 15. Plugin
 
-plugin 是某个 agent 自己的扩展包(skill、命令、子 agent、hook、MCP 服务器)。**它归 agent**:格式、来源、安装位置都是那个 agent 的,daemon 让 agent 自己的机制去装,L1 只给出与 agent 无关的字段。理由、实测和取舍见决定笔记 [2026-11-23-plugins-are-the-agents-their-mcp-is-cycles](../.agents/notes/2026-11-23-plugins-are-the-agents-their-mcp-is-cycles.md)。能力 `plugins` 是支持 plugin 的 agent 的 id 列表;没有这个能力或列表为空时,客户端不显示 plugin 的入口。schema 在 `@cycle/protocol` 的 `plugins.ts`。
+plugin 是某个 agent 自己的扩展包(skill、命令、子 agent、hook、MCP 服务器)。**它归 agent**:格式、来源、安装位置都是那个 agent 的,daemon 让 agent 自己的机制去装,L1 只给出与 agent 无关的字段。能力 `plugins` 是支持 plugin 的 agent 的 id 列表;没有这个能力或列表为空时,客户端不显示 plugin 的入口。schema 在 `@cycle/protocol` 的 `plugins.ts`。
 
 ### 模型
 
@@ -1241,7 +1241,7 @@ plugin 是某个 agent 自己的扩展包(skill、命令、子 agent、hook、MC
 
 ## 17. Loop 服务
 
-Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 Project,和 daemon 在同一台机器上。桌面端像连 daemon 一样连它,但它不是 daemon,也不转发 ACP;本节只定义桌面端读它的方法。理由见决定笔记 [2026-11-25-loop-server-is-its-own-process](../.agents/notes/2026-11-25-loop-server-is-its-own-process.md)。schema 在 `@cycle/protocol/loop`(`packages/protocol/src/loop.ts`;不在主入口,daemon 的打包输入因此不含它,只改它不会发布新 daemon,CYC-560),桌面端只依赖这些类型,不依赖 `cloud/loop` 的代码。
+Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 Project,和 daemon 在同一台机器上。桌面端像连 daemon 一样连它,但它不是 daemon,也不转发 ACP;本节只定义桌面端读它的方法。schema 在 `@cycle/protocol/loop`(`packages/protocol/src/loop.ts`;不在主入口,daemon 的打包输入因此不含它,只改它不会发布新 daemon,CYC-560),桌面端只依赖这些类型,不依赖 `cloud/loop` 的代码。
 
 - **在哪里跑**:Loop 内嵌在 `cloud/gateway` 里(CYC-595),一个进程跑所有 Project;独立的 Loop 进程(`cli.ts`、流水线 CLI、守护进程)和本机 `loop.sock` 已随 CYC-610 删除。gateway 停止时(`SIGTERM`)各 worker 在当前步完成后退出;被杀后重启,按 `loop.db` 接着做未完成的工单。
 - **传输**:JSON-RPC 2.0。云端控制面(CYC-595)合入 `cloud/gateway`,桌面端通过 `Account.tokenFor(gatewayUrl)` 携带 `Authorization: Bearer <token>` 请求 `POST <gatewayUrl>/loop/rpc`,不再连接本机 `loop.sock`;收到 HTTP `401` 触发一次 `Account.renewNow()` 后重试,未登录、离线、HTTP `503`(`loop_unconfigured`)或网络失败均按"未连接"(`no_server`)处理,不报协议错误。
@@ -1271,7 +1271,7 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 - `name`:配置里给的显示名。`projectKey`:itsaplan 的 Project 键(如 `CYC`),在这台服务里唯一。
 - `repo.displayName`:`owner/name` 形式,从仓库地址取,不含主机、协议和凭据。`repo.forge`:`github` 或 `gitlab`。
 - 响应里没有令牌、仓库完整地址和本地路径。以后加字段(运行状态、调度)时仍遵守这一条:能让别人拿到凭据或路径的字段不进这个方法。
-- 服务只读本进程的配置,不访问 itsaplan;看板内容由桌面端用使用者自己的账号读(见决定笔记 [2026-11-25-desktop-holds-a-personal-itsaplan-key-for-now](../.agents/notes/2026-11-25-desktop-holds-a-personal-itsaplan-key-for-now.md))。
+- 服务只读本进程的配置,不访问 itsaplan;看板内容由桌面端用使用者自己的账号读。
 
 ### 运行记录(`runs/list`,CYC-390)
 
@@ -1386,7 +1386,7 @@ Loop 页顶部的 Notice 区由桌面主进程从两处派生,不依赖 Loop 服
 
 ### `loop/` 方法:看板、run、Notice、批量批准(CYC-482)
 
-桌面端和运营 agent 之后只调这组方法,itsaplan 只在 Loop 内部对接一处,不再解析评论、不再写死标签名。决定见 [2026-11-26-loop-api-is-the-only-way-in](../.agents/notes/2026-11-26-loop-api-is-the-only-way-in.md)。**本节取代上文"服务不访问 itsaplan""工单状态按钮(桌面端写 itsaplan)""Notice(桌面端派生)"三处**:桌面端改用这组方法由下一张单做,在那之前它们仍是桌面端现在的行为。`projects/list`、`runs/list`、`events/list` 保持原名;新方法在 `loop/` 下,`loop/projects/list` 与 `projects/list` 同。schema 在 `loop.ts`,每个返回都按它校验。
+桌面端和运营 agent 之后只调这组方法,itsaplan 只在 Loop 内部对接一处,不再解析评论、不再写死标签名。**本节取代上文"服务不访问 itsaplan""工单状态按钮(桌面端写 itsaplan)""Notice(桌面端派生)"三处**:桌面端改用这组方法由下一张单做,在那之前它们仍是桌面端现在的行为。`projects/list`、`runs/list`、`events/list` 保持原名;新方法在 `loop/` 下,`loop/projects/list` 与 `projects/list` 同。schema 在 `loop.ts`,每个返回都按它校验。
 
 | 方法                         | 参数                                                                               | 返回                                                       |
 | ---------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------- |
@@ -1418,7 +1418,7 @@ Loop 页顶部的 Notice 区由桌面主进程从两处派生,不依赖 Loop 服
   - `acceptance`:正文里 `## 验收标准`(或 `## Acceptance criteria`)一节的各条;`links`:正文和 development 链接里的 PR/MR 地址,只要 https。
   - `attention` 只取 Loop 自己的记录,不解析评论:Blocked 列且 Loop 有该工单 `blocked` 的 run 时为 `{kind: "blocked", text: <原因>, session: {kind,id}|null}`;In Review 列且 `notices` 表里有 `review` 类 Notice(同上文的寿命规则)时为 `{kind: "review", text, prUrl: string|null}`(若较早的已升级 `done` run 未写入 `review` Notice 但 `reviewCommented` 为非 `merge` 结论,仍返回 `{kind: "review", text: "", prUrl}` 以便展示 PR 链接与待评审进度)。Loop 没有记录的(例如人手动移到 Blocked 的)不给 `attention`。
   - 标签和列按名字、stateType 每次从 `get_project` 解析。工单不存在返回 `-32602`,`data.reason` 为 `not_found`;读不到 itsaplan 返回 `-32603`,`data.reason` 为 `tracker_unreachable`。
-- **二级 Task Graph(CYC-512)**:一级工单(run)内部的执行图,依据 CYC-507 与 [边界笔记](../.agents/notes/2026-11-26-loop-work-item-and-task-graph-boundary.md),数据来自 `run_graphs` / `graph_nodes`。卡片可带 `graph` 摘要 `{source, total, passed, failed, blocked, running, currentNodeId, currentNodeTitle}`;`loop/ticket/get` 与 `loop/run/get` 可带完整 `graph`:`{runKey, source, revision, currentNodeId, nodes, createdAt, updatedAt}`,节点按 `position`(拓扑序)排列,字段 `id、position、origin、role、title、goal、dependsOn、filesHint、verify、status、sessionId、commitSha、rounds、lastError、summary、verdict、report、startedAt、finishedAt`。`role`(CYC-542、CYC-545,可选)为 `dev`、`qa`、`research` 或 `design`,缺省按 `dev`;`research`、`design` 是只读节点(不改代码、不打提交),产出写在 `summary` 和 `report`,它们的 `verify` 可以为空数组;`loop/run/get` 与 `loop/ticket/get` 的请求参数加可选 `roles: string[]`,表示客户端认识的角色:没带 `roles`,或没包含 `research` / `design` 时,返回的图里去掉这些节点,其他节点的 `dependsOn` 里也去掉它们的 id,摘要计数按去掉后的节点算,被去掉的正是当前节点时 `currentNodeId`、`currentNodeTitle` 为 `null`(旧客户端因此照常解析);节点另有三个可选字段(CYC-552,旧服务端缺省):`inputs`(本节点引用的上游产物,`{fromNodeId, kind, label}[]`)、`artifacts`(本节点产出,`{kind, label, ref?}[]`,`kind` 为 `commit`、`report`、`document`、`pr`;`ref` 只放 commit SHA 或 https 链接,不放本地路径、命令输出或凭据)、`verdictRef`(`verdict` 针对的版本,如 QA 验过的 HEAD SHA,可为 `null`);「完成」(`status`)与「通过」(`verdict`)分开记录,每份结论绑定它验过的版本。`loop/timeline/list` 的图节点步骤同样可带可选的 `nodeRole`(`dev`/`qa`/`research`/`design`,真实图角色;`role` 仍是会话来源角色,不变)、`verdict`、`verdictRef`、`artifacts`。`verdict`(可选)为 `pass`、`fail` 或 `null`:Dev 节点为 `null`,QA 节点执行完才有,`status` 仍只表示这次执行是否完成(QA 给出可用结论就是 `passed`,不论通过与否);`report`(可选)是 QA 结论原文,只出现在 `loop/run/get` 与 `loop/ticket/get` 的完整节点里,卡片摘要不带。QA 节点的 `origin` 取 `planned` 或 `fix`(看它跟在哪类 Dev 节点后面),取值不变,旧客户端读到的新字段会被忽略。run 没有执行图时三处都**省略** `graph`。
+- **二级 Task Graph(CYC-512)**:一级工单(run)内部的执行图,依据 CYC-507,数据来自 `run_graphs` / `graph_nodes`。卡片可带 `graph` 摘要 `{source, total, passed, failed, blocked, running, currentNodeId, currentNodeTitle}`;`loop/ticket/get` 与 `loop/run/get` 可带完整 `graph`:`{runKey, source, revision, currentNodeId, nodes, createdAt, updatedAt}`,节点按 `position`(拓扑序)排列,字段 `id、position、origin、role、title、goal、dependsOn、filesHint、verify、status、sessionId、commitSha、rounds、lastError、summary、verdict、report、startedAt、finishedAt`。`role`(CYC-542、CYC-545,可选)为 `dev`、`qa`、`research` 或 `design`,缺省按 `dev`;`research`、`design` 是只读节点(不改代码、不打提交),产出写在 `summary` 和 `report`,它们的 `verify` 可以为空数组;`loop/run/get` 与 `loop/ticket/get` 的请求参数加可选 `roles: string[]`,表示客户端认识的角色:没带 `roles`,或没包含 `research` / `design` 时,返回的图里去掉这些节点,其他节点的 `dependsOn` 里也去掉它们的 id,摘要计数按去掉后的节点算,被去掉的正是当前节点时 `currentNodeId`、`currentNodeTitle` 为 `null`(旧客户端因此照常解析);节点另有三个可选字段(CYC-552,旧服务端缺省):`inputs`(本节点引用的上游产物,`{fromNodeId, kind, label}[]`)、`artifacts`(本节点产出,`{kind, label, ref?}[]`,`kind` 为 `commit`、`report`、`document`、`pr`;`ref` 只放 commit SHA 或 https 链接,不放本地路径、命令输出或凭据)、`verdictRef`(`verdict` 针对的版本,如 QA 验过的 HEAD SHA,可为 `null`);「完成」(`status`)与「通过」(`verdict`)分开记录,每份结论绑定它验过的版本。`loop/timeline/list` 的图节点步骤同样可带可选的 `nodeRole`(`dev`/`qa`/`research`/`design`,真实图角色;`role` 仍是会话来源角色,不变)、`verdict`、`verdictRef`、`artifacts`。`verdict`(可选)为 `pass`、`fail` 或 `null`:Dev 节点为 `null`,QA 节点执行完才有,`status` 仍只表示这次执行是否完成(QA 给出可用结论就是 `passed`,不论通过与否);`report`(可选)是 QA 结论原文,只出现在 `loop/run/get` 与 `loop/ticket/get` 的完整节点里,卡片摘要不带。QA 节点的 `origin` 取 `planned` 或 `fix`(看它跟在哪类 Dev 节点后面),取值不变,旧客户端读到的新字段会被忽略。run 没有执行图时三处都**省略** `graph`。
   - **`loop/graph/act`**:`action` 为 `retry_node`、`skip_node`、`edit_node`,可选 `roles` 同 `loop/run/get`。非 dev 运行(调研、设计)的阻塞节点重试或跳过后,运行回到该节点的阶段(调研节点 `research`,QA 节点 `research_qa`),不是 `graph_plan`。其余值 `-32602`(`invalid_params`)。`key` 是一级工单号,`nodeId` 是节点 id。需要 `actor`、`actorKind`(缺则 `actor_required`)。
     - `retry_node`:只允许 `blocked`、`failed` 节点;节点重置为 `pending`,`rounds = 0`、`lastError = null`、`sessionId = null`。
     - `skip_node`:只允许 `blocked`、`failed` 节点;节点标为 `skipped`。
@@ -1477,7 +1477,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 ## 18. 云端网关凭证(`_cycle/gateway/*`)
 
-桌面端登录后向 `cloud/gateway` 为每个已连接环境(本机和每个 SSH 远端 daemon)各铸造一个 `cyc_gw_` 环境令牌,经本节三个方法**单向下发**给该环境的 daemon。daemon 把它存在 `<dataDir>/gateway.json`,供 daemon 内的模块(团队模型、团队 MCP Hub)访问网关。schema 在 `@cycle/protocol`(`packages/protocol/src/gateway.ts` 与 `team.ts`),客户端方法为 `gatewayStatus()`、`gatewaySet()`、`gatewayClear()`。自 CYC-586 起，团队模型（§10 "团队模型"）直接消费本节维护的 `gateway.json`（`set` / `clear` 变更实时联动 `TeamProvider`），不再维护独立的 `team-provider.json`。理由见决定笔记 [2026-11-29-desktop-login-via-cloud-gateway](../.agents/notes/2026-11-29-desktop-login-via-cloud-gateway.md) 与 [2026-11-29-team-models-via-cloud-gateway](../.agents/notes/2026-11-29-team-models-via-cloud-gateway.md)。
+桌面端登录后向 `cloud/gateway` 为每个已连接环境(本机和每个 SSH 远端 daemon)各铸造一个 `cyc_gw_` 环境令牌,经本节三个方法**单向下发**给该环境的 daemon。daemon 把它存在 `<dataDir>/gateway.json`,供 daemon 内的模块(团队模型、团队 MCP Hub)访问网关。schema 在 `@cycle/protocol`(`packages/protocol/src/gateway.ts` 与 `team.ts`),客户端方法为 `gatewayStatus()`、`gatewaySet()`、`gatewayClear()`。自 CYC-586 起，团队模型（§10 "团队模型"）直接消费本节维护的 `gateway.json`（`set` / `clear` 变更实时联动 `TeamProvider`），不再维护独立的 `team-provider.json`。
 
 | 方法 / 通知                  | 方向            | 参数                                                                               | 响应                                                          |
 | ---------------------------- | --------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
@@ -1509,7 +1509,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 ## 19. 工作区受控执行(`_cycle/worktree/*`,CYC-594)
 
-为把 Loop 对代码目录的直接读写、验证命令执行与代码打包全部收口进 daemon,本节定义三个薄 L1 方法。schema 在 `@cycle/protocol`(`packages/protocol/src/worktree-exec.ts`),客户端方法为 `worktreeVerify()`、`worktreeGit()`、`worktreeContext()`。安全边界与设计取舍见决定笔记 [2026-11-30-loop-daemon-worktree-exec-and-bundle-boundary](../.agents/notes/2026-11-30-loop-daemon-worktree-exec-and-bundle-boundary.md)。
+为把 Loop 对代码目录的直接读写、验证命令执行与代码打包全部收口进 daemon,本节定义三个薄 L1 方法。schema 在 `@cycle/protocol`(`packages/protocol/src/worktree-exec.ts`),客户端方法为 `worktreeVerify()`、`worktreeGit()`、`worktreeContext()`。
 
 **能力**:daemon 在 `initialize` 的 `_meta["cycle/capabilities"]` 中声明 `"worktreeExec": true` 才接受本节三个方法以及 `session/new` 的 `cycle/worktree.detach`。旧 daemon 未声明该能力时,客户端拒绝调用。
 

@@ -144,7 +144,7 @@ for (const directory of sourceRoots) {
       failures.push(`docs/analytics.md lists ${name}, which the dictionary does not have`);
 }
 
-// New interface text goes in the message catalog, not in the markup (decision 0012). The count of what is still in the markup
+// New interface text goes in the message catalog, not in the markup. The count of what is still in the markup
 // may only go down; the script says which file got worse.
 {
   const ratchet = Bun.spawnSync(

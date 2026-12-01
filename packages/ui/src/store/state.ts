@@ -111,10 +111,6 @@ export type SessionView = {
 
 export type AppState = {
   ready: boolean;
-  /**
-   * The person's account (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md). Undefined until main has said. While it is not `open`, the
-   * page is the sign-in page, and nothing of the locations is read.
-   */
   account: AccountStatus | undefined;
   /** The person closed the note that someone else is signed in now. */
   switchNoticeSeen: boolean;

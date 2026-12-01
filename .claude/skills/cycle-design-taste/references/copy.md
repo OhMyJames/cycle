@@ -19,7 +19,7 @@
 
 ## 语言与 i18n
 
-源语言是 en-US,将来会有别的语言(decision 0012)。写文字时:
+源语言是 en-US,将来会有别的语言。写文字时:
 
 - **进目录,不进标记。** 新文字写在 `packages/ui/src/messages/en-US.ts`,组件里 `const { t } = useI18n()`,`t("search.empty")`。门禁的棘轮(`scan-copy.mjs --i18n`)不让新的字面量进来,存量只能减少。
 - **整句。** 不写 `"Delete " + name`,写 `"Delete {name}"` 一条消息;别的语言词序不同。

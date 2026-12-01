@@ -42,7 +42,6 @@ jobs:
         include:
           - { platform: linux, arch: x64, runner: '"ubuntu-24.04"' }
           - { platform: linux, arch: arm64, runner: '"ubuntu-24.04-arm"' }
-          # The owner's Mac when the repository says so (docs/decisions/0008), but never for a pull request.
           - platform: darwin
             arch: arm64
             runner: ${{ github.event_name != 'pull_request' && vars.RELEASE_RUNNER == 'self-hosted' && '["self-hosted","macOS","ARM64"]' || '"macos-latest"' }}

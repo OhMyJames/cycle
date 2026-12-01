@@ -1,6 +1,3 @@
-// What the agent changed in a session with its file tools, turn by turn (CYCL-95): the Diff tab's "This session" view.
-// Read from the calls' own `diff` content, which is all the log keeps of an edit: a change made by a command (sed, a
-// formatter) is not here, and the view says so (.agents/notes/2026-11-22-files-and-diff-sources.md).
 import type { Conversation, ToolItem } from "./conversation.ts";
 import { textOf } from "./conversation.ts";
 import { type DiffLine, type ToolFacts, toolFacts } from "./facts.ts";

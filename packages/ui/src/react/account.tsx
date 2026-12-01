@@ -1,6 +1,3 @@
-// The person's Cycle account in the page (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md): the sign-in page that is all there is until
-// they sign in, the notice in the sidebar when the login cannot be renewed, and the account's group in Settings. The
-// page is told how the login stands and who it is; never a token.
 import { Button } from "@ui-sdk/react/button";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu";
 import { useState } from "react";

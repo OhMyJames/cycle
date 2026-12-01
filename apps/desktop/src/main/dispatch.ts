@@ -65,10 +65,6 @@ export type ManagerApi = Omit<AppApi, MainMethod>;
 const app: ReadonlySet<string> = new Set(API_METHODS);
 const main: ReadonlySet<string> = new Set(MAIN_METHODS);
 
-/**
- * `open` says whether the app may be used now (the person is signed in: .agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md). While it is
- * not, nothing of the manager's is done: only main's own methods (the account, the look, the updates) answer.
- */
 export const dispatch =
   (manager: ManagerApi, own: Handlers, open: () => boolean = () => true) =>
   (method: string, args: unknown[]): unknown => {

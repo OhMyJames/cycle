@@ -905,17 +905,6 @@ export type GatewaySyncStatus = {
   totalLocations: number;
 };
 
-/**
- * The person's Cycle account, as main tells the page (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md). Never a token: who is signed in,
- * and how the login stands.
- *
- * - `signed-out`: nobody, or the login has ended; `open` is false and the page shows the sign-in page.
- * - `signed-in`: the provider took the login the last time it was asked.
- * - `offline`: it could not be asked (no network, or it failed); the app is open within the 30 days' grace, and what
- *   needs the network is unavailable for now.
- * - `reauth`: the provider refused the login while the app was open. What is running goes on; the person is asked to
- *   sign in again.
- */
 export type AccountStatus = {
   state: "signed-out" | "signed-in" | "offline" | "reauth";
   /** Whether the app may be used: false shows the sign-in page, and main refuses what the app does. */

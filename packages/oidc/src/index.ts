@@ -1,11 +1,3 @@
-// An OIDC public client: authorization code with PKCE (RFC 7636), refresh, and revocation (RFC 7009). The Electron main
-// process signs the person in with it (.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md); the exchange for a service's token
-// (RFC 8693, CYCL-162) is meant to sit here too. Endpoints come from the issuer's discovery document, never from a
-// provider's own paths.
-//
-// What it never does: put a token in an error's message. A message here says what failed, in words, so that a log line or
-// a page that shows it carries nothing that could be used.
-
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
 export type Fetch = (input: string | URL, init?: RequestInit) => Promise<Response>;

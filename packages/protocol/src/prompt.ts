@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-/** What a prompt may carry (docs/protocol.md §8, decision 0010). Decoded bytes, not base64. */
+/** What a prompt may carry (docs/protocol.md §8). Decoded bytes, not base64. */
 export const PROMPT_LIMITS = {
   blockBytes: 5 * 1024 * 1024,
   promptBytes: 12 * 1024 * 1024,

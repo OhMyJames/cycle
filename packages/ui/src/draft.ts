@@ -96,7 +96,6 @@ export const browserStorage = (): DraftStorage | undefined => {
 
 type Saved = { text?: string; handled?: string };
 
-/** An attachment as ACP carries it: an image, or an embedded file (decision 0010; .agents/notes/2026-11-22-attach-any-file.md). */
 const blockOf = (a: Attachment): PromptBlock =>
   a.kind === "image"
     ? { type: "image", data: a.data, mimeType: a.type }

@@ -1,6 +1,3 @@
-// The Diff tab's workspace view (docs/protocol.md §8 "工作区的改动"): the session's folder against HEAD, as git says it,
-// only in a repository the person trusts (.agents/notes/2026-11-22-files-and-diff-sources.md). Paths are relative to the
-// session's folder, and only what is inside it is looked at.
 import { realpath, stat } from "node:fs/promises";
 import {
   DIFF_LIMITS,

@@ -71,9 +71,9 @@ import type {
  */
 export const serverName = (name: string) => name.replace(/[^A-Za-z0-9_-]+/g, "_") || "mcp";
 
-/** In a form's answer: no client could show it (decision 0011). */
+/** In a form's answer: no client could show it. */
 const NO_CLIENT = "cycle/noClient";
-/** In a `subagent_update`'s `_meta`: what Codex says of the sub-agent beyond ACP's fields (decision 0014). */
+/** In a `subagent_update`'s `_meta`: what Codex says of the sub-agent beyond ACP's fields. */
 const SUBAGENT_META = "cycle/subagent";
 
 /**

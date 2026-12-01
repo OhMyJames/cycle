@@ -10,7 +10,7 @@
 - 每个节点自带测试和它负责的文档;埋点在节点 7,和功能同一次 PR。
 - **不动**:`_cycle/fs/*` 的行为、`Markdown` 组件的外部行为(节点 5 抽零件后,现有 `markdown.browser.tsx` 必须原样通过)。
 - 不引入除 `@mrsf/cli` 以外的新依赖。门禁(knip、边界)过不去时,按 Design §4.1 的退路:只借字段设计、自己读写 YAML,在节点 2 内处理,不另开单。
-- 节点 3 要碰 `daemon.ts` 的 `#onTurnEnd`、`#dispatchNext` 和 `facing/prompts.ts`,是风险最高的一块,先看 CYC-603 的决定笔记。
+- 节点 3 要碰 `daemon.ts` 的 `#onTurnEnd`、`#dispatchNext` 和 `facing/prompts.ts`,是风险最高的一块。
 
 ## 节点
 
@@ -86,7 +86,7 @@
     {
       "id": "ui-pure",
       "title": "界面纯函数:位置标记、对齐、选区转锚点、排序、阶段映射",
-      "goal": "在 packages/ui/src/doc/ 新增 positions.ts(rehype 插件)、align.ts(alignAll,按带标记子元素分段对齐,没有源字符的字符跳过)、selection.ts(DOM 选区转 anchor,跨块、含代码块、空选区返回不可批注及原因)、sort.ts、stage.ts(工具调用到阶段文字,读不到只给‘正在处理’)。align 和 selection 的测试要包含 CYC-603 决定笔记里的 20 个对齐用例和跨块用例(跨加粗、跨链接、表格、表格里的 \\|、嵌套和有序列表、引用、带反引号的行内代码、硬换行、同段重复三次的文字、链接地址含相同字符)。",
+      "goal": "在 packages/ui/src/doc/ 新增 positions.ts(rehype 插件)、align.ts(alignAll,按带标记子元素分段对齐,没有源字符的字符跳过)、selection.ts(DOM 选区转 anchor,跨块、含代码块、空选区返回不可批注及原因)、sort.ts、stage.ts(工具调用到阶段文字,读不到只给‘正在处理’)。align 和 selection 的测试要包含 对齐和跨块用例(跨加粗、跨链接、表格、表格里的 \\|、嵌套和有序列表、引用、带反引号的行内代码、硬换行、同段重复三次的文字、链接地址含相同字符)。",
       "dependsOn": ["protocol"],
       "filesHint": [
         "packages/ui/src/doc/positions.ts",

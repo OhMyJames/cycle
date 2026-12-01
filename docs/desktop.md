@@ -43,9 +43,9 @@ bun run start                          # 启动桌面端
 
 ## 工作位置、workspace 与侧栏
 
-> 2026-11-24 起,本节以前叫"环境"(environment)的东西改名为 **Work in / 工作位置**(代码里 `location`),"环境"这个词改指可复用的准备配置,见下一节和决定笔记 [2026-11-24-work-in-and-environments](../.agents/notes/2026-11-24-work-in-and-environments.md)。
+> 2026-11-24 起,本节以前叫"环境"(environment)的东西改名为 **Work in / 工作位置**(代码里 `location`),"环境"这个词改指可复用的准备配置，见下一节。
 
-状态:daemon 一侧(协议 0.2:`updatedAt`、`cycle/unread`、`cycle/background`、`mark_read`)已实现;客户端一侧(工作位置、一次一个 workspace 的侧栏、switcher、标记)已实现,哪些还没做见下面"现状"。代码里的名字是 location(`LocationConfig`、`locationId`)。设计依据见决定笔记 [2026-11-18-sidebar-workspace-environment](../.agents/notes/2026-11-18-sidebar-workspace-environment.md)。
+状态:daemon 一侧(协议 0.2:`updatedAt`、`cycle/unread`、`cycle/background`、`mark_read`)已实现;客户端一侧(工作位置、一次一个 workspace 的侧栏、switcher、标记)已实现,哪些还没做见下面"现状"。代码里的名字是 location(`LocationConfig`、`locationId`)。
 
 ### 工作位置(location)
 
@@ -79,7 +79,7 @@ type LocationConfig = {
 - 当前 workspace 里的会话:Needs you、Running(包括有后台子 agent 的)、Today、Yesterday、Earlier(本地日界线)。older 的每个 workspace 先显示 20 条,有标记的和打开的永远显示。一行只有一个标记:needs-you > running > background > unread;断线 host 和已归档的会话没有标记。Loop 自动创建的会话(带 `_meta["cycle/origin"] = { kind: "loop", ... }` 或在当前项目 `loop/timeline/list` 的 `knownSessionIds` 中)默认从侧栏会话列表与工作区计数中抽离(不占未读角标),在项目下的 `Timeline` 页面按时间轴集中查看与接入(CYC-534)。
 - 打开的会话有 `cycle/unread` 时,窗口在前台,就告诉 daemon 已读(`markRead`;main 用它自己最近读到的那一行的 `lastSeq`,不会超出日志;不支持的 daemon 不会被问,失败也不弹错误条)。
 - 断线的 host:会话灰显、tooltip 说明原因,不算在标记里,侧栏里有它的状态、原因和"Retry"。
-- 新建 session 打开一个**空白对话**(`blank.tsx`,store 的 `blank`),不是弹窗,也不请求 daemon:输入框上面一行是"在哪里跑"(CYCL-55):工作位置(只列已连接的,多于一个才有)、文件夹和 agent(多于一个才有)。文件夹是一个按钮，只显示文件夹名，提示里是完整路径;点开(或 ⌘O)是一个菜单：这个工作位置上有过 session 的文件夹(新的在前)、"Browse…"(本机用系统的选择器，远程用 daemon 列文件夹;都不能时没有)和 "Enter a path…"(一个输入框的表单,Enter 确定)。daemon 能说信任时，选好的文件夹还没有决定就在旁边标 "Not trusted yet",发出第一条消息时照旧会问。设置(权限、模型、effort)只在输入框下面的芯片里改，从 agent defaults 读来;空白对话不再有标题栏的 "…" 菜单和设置弹窗，没有选项的设置等 session 建好后再改。打开时焦点在输入框;没有文件夹时在文件夹按钮上。有东西挡着第一条消息时，上面只说一件事、给一个出口：工作位置没连上(原因原话,"Connect again";草稿和附件都留着，输入框上方说一句)、正在连接、没有可用 agent(输入框不能用,"Check again")、agent 的设置读不出来("Read settings again")。**首条消息发出时**才依次 `session/new` 和 `session/prompt`(决定笔记 `2026-11-19-session-starts-at-first-message`):这期间消息先显示在空白对话里、上面的选择锁住;建不成,消息回到输入框并显示原因;建成了而消息发不出去,打开那个 session,消息在它的输入框里。daemon 的列表只列有过用户消息的 session,所以没发过消息的不会出现在侧栏。空白对话里 @ 搜它选的文件夹(daemon 要有 `filesInFolder`);斜杠命令要等 agent 启动后才有。
+- 新建 session 打开一个**空白对话**(`blank.tsx`,store 的 `blank`),不是弹窗,也不请求 daemon:输入框上面一行是"在哪里跑"(CYCL-55):工作位置(只列已连接的,多于一个才有)、文件夹和 agent(多于一个才有)。文件夹是一个按钮，只显示文件夹名，提示里是完整路径;点开(或 ⌘O)是一个菜单：这个工作位置上有过 session 的文件夹(新的在前)、"Browse…"(本机用系统的选择器，远程用 daemon 列文件夹;都不能时没有)和 "Enter a path…"(一个输入框的表单,Enter 确定)。daemon 能说信任时，选好的文件夹还没有决定就在旁边标 "Not trusted yet",发出第一条消息时照旧会问。设置(权限、模型、effort)只在输入框下面的芯片里改，从 agent defaults 读来;空白对话不再有标题栏的 "…" 菜单和设置弹窗，没有选项的设置等 session 建好后再改。打开时焦点在输入框;没有文件夹时在文件夹按钮上。有东西挡着第一条消息时，上面只说一件事、给一个出口：工作位置没连上(原因原话,"Connect again";草稿和附件都留着，输入框上方说一句)、正在连接、没有可用 agent(输入框不能用,"Check again")、agent 的设置读不出来("Read settings again")。**首条消息发出时**才依次 `session/new` 和 `session/prompt`:这期间消息先显示在空白对话里、上面的选择锁住;建不成,消息回到输入框并显示原因;建成了而消息发不出去,打开那个 session,消息在它的输入框里。daemon 的列表只列有过用户消息的 session,所以没发过消息的不会出现在侧栏。空白对话里 @ 搜它选的文件夹(daemon 要有 `filesInFolder`);斜杠命令要等 agent 启动后才有。
 - 新建 session:默认在当前 workspace 的工作位置和目录;可以选工作位置(只列已连接的);"Browse…"只对本机有。新会话的默认值按工作位置分别设置，在设置页各 agent 的 Harness 分区(Session defaults 一组)。
 - **文件夹信任**(protocol.md §8 "信任文件夹"):空白对话发出第一条消息时、新建 session 之前,目录还没有决定(它和它的上级都没有),先弹出 "Trust this folder?":说明信任之后项目自己的设置能在这个工作位置里运行命令(hooks、`.mcp.json` 里的服务器和 helper),下面是目录的真实路径;按钮是 Back(回到空白对话,消息还在输入框里)、Start without trusting、Trust and start。两个 Start 都先记下决定,再新建、发出消息;记不下就说明原因,什么都不建。已经有决定的目录不问。daemon 不支持(没有 `trust` 能力)时不问。侧栏 switcher 旁的 "…" 菜单第一项是当前 workspace 的 "Trust this folder"(先确认,说明同上)或 "Stop trusting this folder"(直接生效);工作位置未连接或 daemon 不支持时没有这一项。
 
@@ -142,7 +142,7 @@ Kanban 的三段视图与分组:
 
 ## 工作位置与环境(草稿,2026-11-24)
 
-状态:草稿,等 owner 过目。"工作位置"一节已实现(2026-11-24 改名);"环境"一节也已实现(2026-11-24,setup/cleanup 只存不跑,见下面的"待定")。决定和理由见笔记 [2026-11-24-work-in-and-environments](../.agents/notes/2026-11-24-work-in-and-environments.md),协议见 protocol.md §6"环境"。
+状态:草稿,等 owner 过目。"工作位置"一节已实现(2026-11-24 改名);"环境"一节也已实现(2026-11-24,setup/cleanup 只存不跑,见下面的"待定")。协议见 protocol.md §6"环境"。
 
 有两个概念,以前都叫"环境":
 
@@ -232,7 +232,7 @@ agent 的输出是不可信的:里面可以有原始 HTML、链接、图片。
 - **导航**:不能跳转,不能开新窗口;http/https 链接交给用户的浏览器。无权限(`setPermissionRequestHandler` 一律拒绝)。
 - **CSP**:`default-src 'none'`,`connect-src 'none'`,没有 frame、没有内联脚本,`img-src` 只有自己和 data:。
 - **Markdown**(`packages/ui/src/react/markdown.tsx`):丢弃原始 HTML;只有 http、https、mailto 是链接,其余是文字(相对路径不加 "[blocked]");点链接先确认，确认框显示完整地址，确认后才由 main 交给系统浏览器(`AgentLink`,网页搜索结果的链接相同);图片从不加载,显示成文字。Streamdown 自己的默认是允许所有图片和链接前缀,所以这几条不交给它(DOM 测试逐项断言)。
-- **Mermaid 图**(`packages/ui/src/diagram.ts`,理由见决定笔记 [`2026-11-22-mermaid-diagrams-as-images`](../.agents/notes/2026-11-22-mermaid-diagrams-as-images.md)):` ```mermaid ` 围栏闭合后由 mermaid.js 画，`securityLevel: "strict"`、不用 HTML 标签，图自己的 `%%{init}%%` 改不了这些和主题。画出的 SVG 不进页面 DOM:序列化成 `data:` URL,用 `<img>` 显示，作为图片它不执行脚本、不加载任何东西、链接不可点;排版时 mermaid 临时插进页面的节点仍受上面的 CSP 约束。不用 Streamdown 的 mermaid 插件(它把 SVG 直接插进页面)。mermaid 在第一张图时才加载。
+- **Mermaid 图**(`packages/ui/src/diagram.ts`):` ```mermaid ` 围栏闭合后由 mermaid.js 画，`securityLevel: "strict"`、不用 HTML 标签，图自己的 `%%{init}%%` 改不了这些和主题。画出的 SVG 不进页面 DOM:序列化成 `data:` URL,用 `<img>` 显示，作为图片它不执行脚本、不加载任何东西、链接不可点;排版时 mermaid 临时插进页面的节点仍受上面的 CSP 约束。不用 Streamdown 的 mermaid 插件(它把 SVG 直接插进页面)。mermaid 在第一张图时才加载。
 - **`--no-sandbox`** 只在冒烟测试里用(测试机上没有 setuid 的 chrome-sandbox),窗口本身仍然是 `sandbox: true`。应用不带这个参数。
 
 ## 样式:Streamdown 带来了 Tailwind
@@ -269,8 +269,8 @@ Streamdown 的标记用 Tailwind 的工具类,而且用的是 shadcn 的颜色�
 - **检查**:启动时一次,之后每 60 秒一次;设置页 General 里的 "Check for updates" 立即检查,有新版本时同一行也有 "Update and restart"(与顶部横幅同一个确认框)。后台检查失败(断网、被限流)不提示,用户自己点的检查会显示原因。
 - **发现**:读 GitHub 的发布列表(带 `If-None-Match`:内容没变时 GitHub 回 304,据 GitHub 文档不计入未登录的每小时 60 次限额),取比当前版本新、不是草稿、带本平台清单文件(`latest-darwin-arm64.json`)的最高版本。不能用 `/releases/latest`,因为它跳过 pre-release,而没签名的发布都是 pre-release。
 - **安装**要用户确认:顶部横幅 "Update and restart" → 确认框(会说明本机上正在工作的会话会被中断)。然后在应用旁边的隐藏目录(同一个卷,最后的替换是 rename)里得到新包:**按差分**(见下)或整包下载,校验大小和 SHA-256,`ditto` 解压;检查得到的包的版本、平台和清单一致;当前应用有 Developer ID 签名时,还要新包签名有效且是同一个团队。
-- **差分**(`src/main/delta.ts`,决定笔记 `2026-11-18-update-by-the-difference`):清单除了整包的 `file`/`sha256`/`size`,还有 `tree`,即包内每个文件(路径、模式、大小、SHA-256)、链接和目录的表,发布时由 `release-assets` 对最终签名的 `.app` 扫出。客户端拿它和已安装的包比较:没变的文件从已安装的包复制(APFS 上是克隆,不占空间),缺的或变了的,用 HTTP Range 从同一个 zip 里取(先读末尾的中央目录,相邻的小文件合并成一次请求,大文件单独流式解压),不另发补丁。信任的是文件表(来自清单,与整包的 SHA-256 同一条信任链;差分时**不**再检查整包的 SHA-256 和大小,因为整包没有下载):拼出的包里每个文件都要等于它的 SHA-256,包的形状(文件、链接、目录、模式)要与它完全一致,然后照常过版本、平台和签名检查。文件表的路径必须在包内(相对、无 `..`、不重复、父目录先列、链接不出包、模式只有 rwx),不合格的表整张不用。服务器不支持 Range(必须是 206 且 `content-range` 与请求一致)、哈希不符、检查不过、或要取的超过整包的 80%,都**回退整包下载**一次(请求被限流或磁盘写满除外:整包会遇到同样的事,直接报错;并行取文件时一个失败,其余请求立刻中止),原因写进日志(`[update] …`),进度条的总量随之换成整包。没有文件表的发布(0.2.1 及以前)和没有这段代码的客户端都是整包。
-- **按块差分**(决定笔记 `2026-11-23-update-by-blocks`):Developer ID 签名带时间戳,每次发版所有 Mach-O 的字节都不同,即使代码没变,所以按文件比较几乎全变。发布时 `release-assets` 另出一个块包 `Cycle-<version>-<platform>-<arch>.blocks`:大于 1 MiB 的文件按 1 MiB 切块,每块单独 raw deflate,清单的 `pack` 列出每块的 SHA-256、偏移和压缩后大小。客户端对变了的大文件逐块比较:已安装文件里有的块直接复制,没有的从块包按 Range 取,解压后要等于块的 SHA-256,拼好的文件仍要等于文件表的 SHA-256。一块都复用不了的文件从 zip 整个取。块包不合格或 release 里没有,只是变了的文件从 zip 取(日志写原因);块不符和其他差分失败一样回退整包。顶部横幅在差分时写 "Downloading the changes for 0.2.2"。
+- **差分**(`src/main/delta.ts`):清单除了整包的 `file`/`sha256`/`size`,还有 `tree`,即包内每个文件(路径、模式、大小、SHA-256)、链接和目录的表,发布时由 `release-assets` 对最终签名的 `.app` 扫出。客户端拿它和已安装的包比较:没变的文件从已安装的包复制(APFS 上是克隆,不占空间),缺的或变了的,用 HTTP Range 从同一个 zip 里取(先读末尾的中央目录,相邻的小文件合并成一次请求,大文件单独流式解压),不另发补丁。信任的是文件表(来自清单,与整包的 SHA-256 同一条信任链;差分时**不**再检查整包的 SHA-256 和大小,因为整包没有下载):拼出的包里每个文件都要等于它的 SHA-256,包的形状(文件、链接、目录、模式)要与它完全一致,然后照常过版本、平台和签名检查。文件表的路径必须在包内(相对、无 `..`、不重复、父目录先列、链接不出包、模式只有 rwx),不合格的表整张不用。服务器不支持 Range(必须是 206 且 `content-range` 与请求一致)、哈希不符、检查不过、或要取的超过整包的 80%,都**回退整包下载**一次(请求被限流或磁盘写满除外:整包会遇到同样的事,直接报错;并行取文件时一个失败,其余请求立刻中止),原因写进日志(`[update] …`),进度条的总量随之换成整包。没有文件表的发布(0.2.1 及以前)和没有这段代码的客户端都是整包。
+- **按块差分**:Developer ID 签名带时间戳,每次发版所有 Mach-O 的字节都不同,即使代码没变,所以按文件比较几乎全变。发布时 `release-assets` 另出一个块包 `Cycle-<version>-<platform>-<arch>.blocks`:大于 1 MiB 的文件按 1 MiB 切块,每块单独 raw deflate,清单的 `pack` 列出每块的 SHA-256、偏移和压缩后大小。客户端对变了的大文件逐块比较:已安装文件里有的块直接复制,没有的从块包按 Range 取,解压后要等于块的 SHA-256,拼好的文件仍要等于文件表的 SHA-256。一块都复用不了的文件从 zip 整个取。块包不合格或 release 里没有,只是变了的文件从 zip 取(日志写原因);块不符和其他差分失败一样回退整包。顶部横幅在差分时写 "Downloading the changes for 0.2.2"。
 - **替换**:由一个脱离的小 shell 脚本等旧进程退出后 `mv` 换包并 `open -n` 打开新的;替换失败会放回旧包并照样打开。不在运行中的进程自己换自己,是因为替换正在运行的 Electron 的包可能让它崩溃。下次启动清理遗留的临时目录。本地 daemon 不在应用包里运行(见下面"本机 daemon"),所以换包时不停它,会话照常工作;只有更早的应用从包里启动的 daemon 还在运行时,才像以前那样先停掉它(有会话在工作就不装,说明是哪些)。
 - **下载只来自**仓库自己的 release 地址(`https://github.com/OhMyJames/cycle/releases/download/`)。从 0.3.16 起,发布(打 tag 时仓库变量 `RELEASE_SIGN=true`)用 Developer ID 签名并公证,已签名的应用只接受同一团队签名的更新,来源由签名证明。0.3.15 及以前的 ad hoc 包发布在旧仓库 `OhMyJames/Cycle-V1`,只看那里的更新,要手动重装一次新版本。打开签名后,之后的每次发版都必须签名(签名用的证书和 API key 在仓库的 Actions secrets 里),否则已签名的应用会拒绝更新。
 - **没有本机 alpha**(CYC-468,2026-11-27):不再有 `bun alpha`、`CYCLE_VERSION`、`<CYCLE_HOME>/alpha/` 的读取和 "Cycle Alpha (local)" 证书校验,更新只读上面的 GitHub release;只改页面的改动走下面的界面热更新。已用 alpha 包的机器(版本号形如 `0.3.32-alpha.N`,签名身份与正式版不同)不会自动换回:退出应用,从 GitHub release 下载 `Cycle-<版本>-darwin-arm64.zip`,解压后替换 `/Applications/Cycle.app`,再打开。钥匙串会因为签名身份变了再问一次,之后的更新不再问。`<CYCLE_HOME>/alpha/` 里已有的文件不动,也不再读取。
@@ -287,7 +287,7 @@ Streamdown 的标记用 Tailwind 的工具类,而且用的是 shadcn 的颜色�
 
 ## 界面热更新(CYC-469)
 
-只改页面(`apps/desktop/src/renderer`、`packages/ui`)时,不发版、不换应用包:安装好的应用后台取一份 CI 签名的页面包,校验通过后,下次启动或点 "Reload" 就用它。页面包发给同一**接口契约主版本**的所有应用,不管页面比应用新多少:接口只新增时旧应用照收,删改了才升主版本、旧应用等整包更新。签名和密钥的决定见 `.agents/notes/2026-11-26-interface-bundles-signed-by-ci-key-not-by-github-account.md`,按主版本发包的决定见 `.agents/notes/2026-11-27-interface-bundles-go-to-every-app-of-the-same-contract-major.md`(CYC-539)。
+只改页面(`apps/desktop/src/renderer`、`packages/ui`)时,不发版、不换应用包:安装好的应用后台取一份 CI 签名的页面包,校验通过后,下次启动或点 "Reload" 就用它。页面包发给同一**接口契约主版本**的所有应用,不管页面比应用新多少:接口只新增时旧应用照收,删改了才升主版本、旧应用等整包更新。
 
 - **接口契约(CYC-539)**:页面能依赖的是 `packages/ui/src/api.ts` 的 `AppApi`、`AppEvent`(连同它引用的 `model/` 类型和协议 SDK 的类型)和 preload。`CONTRACT_MAJOR`(`src/shared/contract.ts`)是它的主版本,`package` 把它记进 `build.json` 的 `contract`,和 `uiVersion`(`git rev-list --count HEAD`,main 上单调递增)一起。实际只会出现"页面不比应用旧"这一种组合(比自带页面旧的包不收),所以同一主版本里允许的改动是:新增方法、新增事件或事件的变体、页面发出的参数末尾新增可选参数或对象里新增字段、应用回答里新增可选字段。页面发出的对象里新增的字段(必填也一样)旧应用不读,页面不能指望旧应用照办。不允许的:新增必填参数、页面发出的联合类型变宽、回答里少了字段或变窄、删事件变体或字段、删方法(新页面虽然不再调,但门禁只和上一次提交比,删了再以别的类型加回来就查不出)——要升 `CONTRACT_MAJOR`。**门禁**:`apps/desktop/test/ui-contract/snapshot/` 是上一次提交时 `api.ts` 及其依赖的声明(`tsc --declaration`,去注释),`test/ui-contract/compat.ts` 在 `bun run typecheck` 里用类型检查对比快照和现在的源码(两边都包在元组里比较,避免联合类型逐项分配),主版本没升而不兼容时编译失败并列出方法名;`test/ui-contract.test.ts` 要求快照就是现在源码生成的那份、快照里的每个 import 都能解析(解析不了的类型会变成错误类型,类型比较全部放过),还用小例子钉住分类规则。改了 `api.ts` 就跑 `bun run --cwd apps/desktop ui-contract` 更新快照:它先跑兼容检查,不兼容又没升主版本就拒绝;协议 SDK 版本或 preload 源码变了(类型比不出来)也拒绝,除非升主版本或带 `--accept "<理由>"`(理由写进提交说明)。**语义变化**(类型没变,但主进程对某个方法或事件的行为变了、页面看得出来)门禁看不见,由改的人升主版本;忘了的兜底仍是 15 秒启动确认和回退。已知的空子:一个字段在某次提交删掉、之后又以别的类型加回来,快照链看不到中间那段壳——不要这样做,换个名字。
 - **发布**:`.github/workflows/ui-release.yml` 在每个 main 提交上构建、打包页面(`bun run ui-package`)、用 `ui-release` 环境里的私钥 `UI_SIGNING_KEY` 签名,发布(`bun run ui-publish`)到滚动 release `ui-latest`(预发布、非 latest;tag 不以 `v` 开头,所以整包更新器的发布列表读取会跳过它)。资产:`ui-c<主版本>.json`(清单 `v: 2`:`contract`、`uiVersion`、`keyId`、归档名、大小、SHA-256、页面每个文件的 SHA-256)、`ui-c<主版本>.json.sig`(对清单原始字节的 Ed25519 签名,base64)、`ui-c<主版本>-<uiVersion>.zip`。先传 zip,再传签名,最后传清单(清单是指针)。同一主版本里已发布的 `uiVersion` 不低于本次时不发布(排队的旧提交不覆盖新的)。按"线"保留:一条线是一个主版本(`c<主版本>`),或 CYC-539 之前的应用用的壳哈希(`ui-<shell>…`,清单 `v: 1`,不再更新)。每条线留最近 3 个 zip;最近 3 次整包发布(清单里的 `contract`,更早的是 `shell`)用的线和一周内发布过的线留着,其余整组删。
@@ -344,11 +344,11 @@ Streamdown 的标记用 Tailwind 的工具类,而且用的是 shadcn 的颜色�
   2. **Agent settings**（`RuntimeConfigForm`）：编辑 Cycle 托管的热生效运行时开关（`boolean` 开关、有界 `integer`、封闭 `oneOf` 选择、`enabledWhen` 联动禁用、`applyScope` 生效时机、`danger` 警示、单字段 `Reset` 传 `null` 恢复继承、`revision_conflict` 重载提示、`fileError` 只读降级、未来未知类型只读展示；无属性且无 `fileError` 如 Codex 时自动隐藏）。
   3. **Runtime**(运行信息,原 Host configuration)：只读展示二进制路径/版本、托管数据目录、`allowEnv` 与 `envNames` 变量名（绝不显示值）、`config.json` 路径及 `stale`/`error` 提示（本地支持在文件管理器中显示，远端支持复制路径）。空白页遇到 agent 不可用且 daemon 支持 `agentSetup` 时，提供直达对应 Harness 设置页的快捷按钮;二进制有问题时 Harness 页顶上仍有提示。
 - **Keyboard shortcuts**:只读的清单,列出全部快捷键和按键(DESIGN.md §5.4 的那一张),按"应用"和"会话中"分两组。不能改键:改键要处理冲突、输入法和原生菜单,没有排进这一轮。
-- **主题和语言(CYCL-79)**,理由见决定笔记 [`2026-11-22-appearance-and-language-preferences`](../.agents/notes/2026-11-22-appearance-and-language-preferences.md):
+- **主题和语言(CYCL-79)**:
   - 由**主进程**保存和应用。页面经桥上的 `preferences()` 读、`setPreferences()` 改;主进程先写 `preferences.json`,写成功才生效,写不成就报错、什么都不变。读不懂的值(手改坏的、更新的版本写的)按"跟随系统"处理,文件里不认识的键原样写回。
   - **主题**用 Electron 的 `nativeTheme.themeSource`:窗口里的 `light-dark()` 和 `prefers-color-scheme`、代码配色的深浅、原生的菜单和对话框一起变,样式不用改。启动时在建窗口之前就应用,所以第一帧就是选定的主题。
   - **语言**:English 和简体中文两份目录(`packages/ui/src/messages/`),每种语言用它自己的名字列出。"Match system" 取系统首选语言:简体中文的 locale(`zh`、`zh-CN`、`zh-Hans-*`)用中文,繁体(`zh-TW`、`zh-HK`、`zh-Hant-*`)和其他语言用 English。选了立即整页切换,不用重启;页面在读到偏好之后才画第一屏,所以不会先闪一下英文。`<html lang>` 跟着变。主进程自己说的话里,系统通知跟随所选语言。
-  - **不翻译的**(decision 0012):agent 的输出、ssh 和 daemon 的原话、命令、路径、版本号、agent 给的设置名和选项名;另外主进程自己产生的报错(更新失败的原因、"Updates are for the installed app."、本机工作位置的名字 "This computer")目前仍是英文。
+  - **不翻译的**:agent 的输出、ssh 和 daemon 的原话、命令、路径、版本号、agent 给的设置名和选项名;另外主进程自己产生的报错(更新失败的原因、"Updates are for the installed app."、本机工作位置的名字 "This computer")目前仍是英文。
   - 埋点:`theme_changed`、`language_changed`(主进程发,只带选了哪一项)。
   - 中文目录的键和占位符与 en-US 一致由类型和测试保证(`test/languages.test.ts`);译文本身没有经过母语审校之外的检查,真实窗口里各处的中文版式只在画廊里看过设置页和一个对话场景。
 - **通知开关(CYC-568)**:General 里的 "My session notifications" 和 "Loop notifications",默认都开,存在 `preferences.json`(缺省回落为开),改了立刻生效、不用重启。前者管人的会话的系统通知,后者管 Loop 会话的 `needs-you` 和 Loop 提醒。埋点:`notifications_toggled`(`category`、`enabled`)。
@@ -386,7 +386,7 @@ Streamdown 的标记用 Tailwind 的工具类,而且用的是 shadcn 的颜色�
 
 ## Cycle 账号(CYCL-149)
 
-决定见 [2026-11-23-sso-login-desktop-must-sign-in](../.agents/notes/2026-11-23-sso-login-desktop-must-sign-in.md)。桌面端必须登录;daemon、CLI、测试和 harness 不登录。
+桌面端必须登录;daemon、CLI、测试和 harness 不登录。
 
 - **登录**(`main/account.ts`,OIDC 在 `packages/oidc`):authentik 的公共客户端 `clawdot-team`,端点从 discovery 读(discovery 的 `issuer` 必须是请求的那个,端点只认 https)。授权码 + PKCE(S256),`state` 常量时间比较,ID token 校验 `iss`、`aud`、`exp`、`nonce`(从 token 端点经 TLS 直接拿到,不验签名,OIDC Core §3.1.3.7)。回调复用 connector 那一个(`connector-auth.ts`):`127.0.0.1` 随机端口、`/callback`、只收一次、最多十分钟、每条路径都关掉;同一时间只有一个登录在等,再点只是等它的结果。
 - **存储**(`main/account-store.ts`):安装版用 Electron 的 `safeStorage` 加密后放在 userData 的 `account.sealed`,密钥在钥匙串里(应用自己的条目,由签名约束)。钥匙串不可用时不落盘,宁可每次启动重新登录。从源码运行放 `account-dev.json`(0600),测试放 `account-test.json`;这两种都不碰钥匙串。从源码运行和安装版是 Electron 眼里的两个应用(名字、userData 都不同),各有一份登录。记的是 issuer、client、`sub`、显示名、email、最后一次 IdP 接受登录的时间和 refresh token;issuer 或 client 对不上就当作没登录。退出或被拒后只留下"是谁",没有 token,用来判断下次是不是换了人。
@@ -401,9 +401,9 @@ Streamdown 的标记用 Tailwind 的工具类,而且用的是 shadcn 的颜色�
 
 ## 终端(CYCL-98)
 
-右侧面板里可以开 session 的终端:shell 跑在 daemon 那边,在 session 的文件夹里,本地和 ssh 一样(protocol.md §8"终端",决定笔记 [2026-11-22-terminals-in-the-daemon-over-l1](../.agents/notes/2026-11-22-terminals-in-the-daemon-over-l1.md))。daemon 没有能力 `terminal` 时,界面上没有终端的入口。
+右侧面板里可以开 session 的终端:shell 跑在 daemon 那边,在 session 的文件夹里,本地和 ssh 一样(protocol.md §8"终端")。daemon 没有能力 `terminal` 时,界面上没有终端的入口。
 
-- **入口**:面板标签条末尾 `+` 菜单里的 **New terminal**(2026-11-28 起会话头部只留开关面板的一个按钮,见 `.agents/notes/2026-11-28-right-panel-tabs-chosen-in-its-strip.md`);已有的终端就是标签条里的标签,点它即可。每个终端一个标签,排在 Overview、Files、Diff 之后,标题是 shell 的名字,shell 设了标题就换成它。
+- **入口**:面板标签条末尾 `+` 菜单里的 **New terminal**(2026-11-28 起会话头部只留开关面板的一个按钮);已有的终端就是标签条里的标签,点它即可。每个终端一个标签,排在 Overview、Files、Diff 之后,标题是 shell 的名字,shell 设了标题就换成它。
 - **标签从哪来**:终端是 daemon 的,不存在页面里。标签条显示的就是 daemon 列出的这个 session 的终端(`_cycle/terminal/list` 加 `changed` 通知);`side-panel.ts` 只记住上次显示的是哪一个。所以重开应用、刷新页面后标签还在,从 daemon 的屏幕重画。
 - **关闭**:点标签上的叉,或者焦点在标签上时按 Delete 或 Backspace。关闭会结束 shell 和里面跑的东西,不再确认(删除会话才要确认)。关掉正在看的标签时,显示它前面那个。daemon 没收到关闭(连接正好断了)时,说出原因,重新读列表,shell 还在的话标签回来。
 - **显示和输入**:页面用 `@xterm/xterm` 画,只有显示着的标签附着(`attach`),切走或收起就 `detach`,不看的终端不占这边的资源。`attach` 的应答和输出走两条路,先后不定:输出先到的先存着,应答到了以后丢掉屏幕里已经有的(`seq` 不大于应答的),落后时 daemon 发 `reset` 也一样(`terminals.ts` 的 `TerminalFeed`)。按键和粘贴原样发出,大段粘贴切成小于 64 KiB 的几段。复制粘贴用的是应用菜单的复制、粘贴,xterm 自己处理,页面不需要剪贴板权限。
@@ -417,7 +417,7 @@ Streamdown 的标记用 Tailwind 的工具类,而且用的是 shadcn 的颜色�
 
 ## 内置浏览器(CYC-99)
 
-右侧面板的 Browser 标签:地址栏加前进、后退,用来预览本机的开发服务器。为什么这样做见决定笔记 [2026-11-28-built-in-browser-is-an-isolated-localhost-view](../.agents/notes/2026-11-28-built-in-browser-is-an-isolated-localhost-view.md)。不涉及协议(不碰 daemon,也没有 L1 变化)。
+右侧面板的 Browser 标签:地址栏加前进、后退,用来预览本机的开发服务器。不涉及协议(不碰 daemon,也没有 L1 变化)。
 
 - **页面不在页面里画**:主进程的 `WebContentsView` 叠在窗口上,覆盖 Browser 标签的主体。标签(`packages/ui/src/react/browser-panel.tsx`)量出主体在窗口里的位置(CSS 像素,面板大小或窗口大小变时重量),用 `browserShow(bounds)` 告诉主进程;标签没显示(换了标签、收起面板、没有可显示的页面、地址被拒)时发 `browserShow(null)`,主进程把视图从窗口上摘掉。视图在第一次显示时才创建,窗口关闭时销毁。窗口页面重载或渲染进程崩溃时,主进程自己(`did-start-navigation` 主框架、`render-process-gone`)把视图摘掉并重置状态。有对话框、菜单等盖在上面时标签也发 `browserShow(null)`;位置每帧比对,变了才发。
 - **IPC**:`browserLoad(url)`、`browserBack()`、`browserForward()`、`browserShow(bounds | null)`、`browserState()`(都在 `MAIN_METHODS`,不经 daemon);主进程用 `browser` 事件把 `{ url, canGoBack, canGoForward }` 推给页面。页面送来的地址和位置在主进程再查一遍:地址只认 localhost、127.0.0.1、[::1] 的 http(s)(顶层跳转、重定向、子框架跳转、新窗口都查;下载一律取消,权限一律拒绝;页面自己加载的子资源**不过滤**),位置不是有限数字就当作隐藏。
@@ -456,11 +456,11 @@ SDK 的几个坑(beta.6,写在这里免得再踩):
   - **什么时候抬高它**:应用开始依赖旧 daemon 没有的东西(字段、方法、行为),而且不能像 `capabilities` 开关那样"没有就关掉那个功能"。发版时问一句:这次有没有这种改动。可以关掉的功能用 capabilities,不动它。门禁测试保证它是合法版本号且不晚于应用自己的版本。
   - **按钮做什么**:确认后,应用用该工作位置同一个 ssh 主机(`BatchMode`,不交互)在远端运行 `daemonUpgradeCommand`(下载本版本的 tarball、校验、`install.sh`、`cycle stop`),`cycle stop` 让连接断开,重连时接上新的 daemon,已打开的会话原样保留。确认框里,如果该机器上有会话在工作,会列出它们,让人选"等它们结束再更新"(远端后台 `cycle stop --wait`)或"立即更新并中断"(`cycle stop --force`);没有在工作的就是普通的 `cycle stop`,它不会中断确认之后才开始工作的会话。见 [daemon.md](daemon.md)"停止和升级"。
   - **失败时**:那一行变成错误并附上同一条命令,让用户在那台机器上手动运行(远端连不上 GitHub、没有 `curl`/`sha256sum`、ssh 需要交互,都会走到这里)。第一版不做"应用下载再传过去"。
-  - 按远端架构选用 Linux x64 或 ARM64 包。理由见 `.agents/notes/2026-11-19-daemon-minimum-version-and-upgrade-button.md`。
+  - 按远端架构选用 Linux x64 或 ARM64 包。
   - **协议不兼容(与上面的最低版本不同)**:最低版本说的是"能不能用",而协议主版本不同时 daemon 在握手就以 `-32022` 拒绝,连接根本建立不起来(docs/protocol.md §3)。客户端把它保留成带 `supported`(daemon 说它支持的)和 `requested`(应用要的)的结构化错误,初次连接和重连都一样;重连时仍按退避继续试,换上兼容的 daemon 后自己连上。工作位置的状态里带 `incompatible`:`with` 说哪一边要改(daemon 的主版本低于应用的是 `daemon`,高于的是 `app`,比不出来是 `unknown`)。界面在那个工作位置下显示一行原因:`daemon` 时给出远端 Linux 上更新 daemon 的命令(本地 daemon 不给,它随应用更新);`app` 时只说要更新应用,**不**提示降级 daemon。普通的 ssh 或网络故障不带 `incompatible`,仍是连接错误和重连。连接成功后这行消失。目前两边的主版本都是 `0`,这条路径要等协议升主版本才会走到。
 - **会话内容的全文搜索**:⌘K 搜的是标题、文件夹、agent 和主机(跨已连接的主机)。对话内容的全文要在历史所在的 daemon 里做。
-- **图片和文件的发送只对声明了能力的 agent 开放**:附加的控件(按钮、粘贴、拖放)只在 `_cycle/agents/list` 里这个 agent 的 `promptCapabilities.image` 或 `embeddedContext` 存在时出现;只有 `image` 时只收图片(按钮叫 "Attach image"),有 `embeddedContext` 时还收文本文件和 PDF(按钮叫 "Attach files",选择框不限类型),其余文件就地拒绝并说原因(决策笔记 [`2026-11-22-attach-any-file`](../.agents/notes/2026-11-22-attach-any-file.md))。带附件支持的 daemon(decision 0010)上的 Claude 声明了;更早的 daemon 不报告,界面上就没有附加入口,不会发出 daemon 不认的内容。主进程这一段有测试(`apps/desktop/test/manager.test.ts`):能力被报告,图片块原样送达 agent,没有声明的 agent 拒绝图片。
-- **Claude 的 `config.json`**(`configDir`、密钥):没有 UI,因为它会把凭证放上线路。要在 daemon 所在机器上手改。CYCL-80 研究的结论是界面只显示状态(从不显示值)、修改仍在那台机器上做,见决定笔记 [`2026-11-22-claude-config-status-not-values`](../.agents/notes/2026-11-22-claude-config-status-not-values.md);还没有实现。
+- **图片和文件的发送只对声明了能力的 agent 开放**:附加的控件(按钮、粘贴、拖放)只在 `_cycle/agents/list` 里这个 agent 的 `promptCapabilities.image` 或 `embeddedContext` 存在时出现;只有 `image` 时只收图片(按钮叫 "Attach image"),有 `embeddedContext` 时还收文本文件和 PDF(按钮叫 "Attach files",选择框不限类型),其余文件就地拒绝并说原因。带附件支持的 daemon上的 Claude 声明了;更早的 daemon 不报告,界面上就没有附加入口,不会发出 daemon 不认的内容。主进程这一段有测试(`apps/desktop/test/manager.test.ts`):能力被报告,图片块原样送达 agent,没有声明的 agent 拒绝图片。
+- **Claude 的 `config.json`**(`configDir`、密钥):没有 UI,因为它会把凭证放上线路。要在 daemon 所在机器上手改。CYCL-80 研究的结论是界面只显示状态(从不显示值)、修改仍在那台机器上做;还没有实现。
 - 多窗口、可访问性审查(ui-sdk 的组件有基础的键盘和 ARIA,我们自己的部分没单独审)。
 - 真实账号的浏览器 OAuth 授权暂缓（CYCL-110）。独立目录和凭证边界的验证见 [Claude 适配](adapters/claude.md#隔离登录验证)。
 

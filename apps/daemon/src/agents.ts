@@ -5,7 +5,7 @@ import type { AgentSetupProvider } from "./agent-setup.ts";
 import type { PluginProvider } from "./plugins.ts";
 
 /**
- * What a launch is for: the one session the process will serve (each session has its own, decision 0014). Its
+ * What a launch is for: the one session the process will serve (each session has its own). Its
  * variables are what its environment sets for the commands the agent runs (docs/protocol.md §6 "环境"); never the
  * agent's own settings, which the definition keeps.
  */
@@ -22,7 +22,7 @@ export type AgentTarget = { target: Stream | AgentApp; kill?: () => void };
 /**
  * An agent the daemon can run. How it is started is the definition's business: the daemon only
  * speaks ACP v2 to what `launch` returns, whether that is a child process, a remote one or a
- * sandbox (decision 0001).
+ * sandbox.
  */
 export type AgentDefinition = {
   id: string;
@@ -47,7 +47,7 @@ export type AgentDefinition = {
   available?: () => boolean | Promise<boolean>;
   /**
    * How many of its sessions may hold a process that has had no prompt yet; past it the oldest such is let go
-   * (decision 0014). Counted among this agent's sessions only. No limit when absent; 0 disables warm pool retention.
+   *. Counted among this agent's sessions only. No limit when absent; 0 disables warm pool retention.
    */
   maxAhead?: number | (() => number | undefined);
   /**

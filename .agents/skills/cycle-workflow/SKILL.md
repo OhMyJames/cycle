@@ -206,7 +206,7 @@ Loop 的预检只认这一节,格式是硬约束:
 2. 组件:`bun run test:browser`,在无界面的 Chromium 里跑,约 78 秒。
 3. 其他测试文件:`bun test ./路径`,如 `bun test ./apps/desktop/test/integration/web.integration.ts`。路径必须以 `./` 开头(不带 `./` 时 bun 把它当成名字过滤,可能一个测试都找不到),不能以 `/` 开头、不能含 `..`、不能带 `--` 选项。Loop 会读汇总行:通过数为 0(全部跳过)或读不出汇总行,判未通过;有通过也有跳过算通过。
 
-不能写 `test:real` 系列:没有 token 时它整个跳过、退回码是 0,不能当验收。为什么退回码 0 不等于通过,见[决定笔记](../../../.agents/notes/2026-11-26-loop-exit-code-zero-is-not-always-a-pass.md)。
+不能写 `test:real` 系列:没有 token 时它整个跳过、退回码是 0,不能当验收。
 
 ### 合并后由人验收(可选)
 

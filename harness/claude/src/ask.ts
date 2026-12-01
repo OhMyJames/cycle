@@ -1,5 +1,5 @@
 /**
- * Claude's `AskUserQuestion` tool as an ACP form, and the answer back (decision 0011). The tool
+ * Claude's `AskUserQuestion` tool as an ACP form, and the answer back. The tool
  * takes 1 to 4 questions, each with 2 to 4 options and a flag for choosing several; its result is
  * `answers`: the question's text to the chosen label, several joined by commas.
  */

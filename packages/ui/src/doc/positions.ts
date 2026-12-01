@@ -1,5 +1,5 @@
 // Where each drawn element of a document came from in its source, so that a selection of drawn text can be taken back to
-// the source text (docs/protocol.md §8 "文档批注", .agents/notes/2026-11-30-doc-annotation-three-premises.md).
+// the source text (docs/protocol.md §8 "文档批注").
 // A rehype step: it goes after the steps that clean the HTML, which would take the attribute off, and the document is
 // drawn whole (`mode="static"`), because a block drawn alone counts its positions from its own start.
 

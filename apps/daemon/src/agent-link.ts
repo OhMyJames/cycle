@@ -78,7 +78,7 @@ export class AgentLink {
 
   /**
    * Hands the link to whoever takes it over: what the agent sends from now goes to `handlers`. A link started ahead of
-   * any session (decision 0014, standby) has handlers that say nothing until then.
+   * any session (standby) has handlers that say nothing until then.
    */
   adopt(handlers: LinkHandlers): void {
     this.#rebind(handlers);

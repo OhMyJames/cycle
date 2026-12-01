@@ -14,7 +14,7 @@ export const registerConnection = (app: AgentApp, core: Core, me: Me): void => {
     const requested = (params._meta as Record<string, unknown> | null | undefined)?.[
       META.protocolVersion
     ];
-    // Whether this client can answer a form: only then is it asked one (decision 0011).
+    // Whether this client can answer a form: only then is it asked one.
     me().ackReturns = params._meta?.[META.ackReturns] === true;
     me().updateNotify = params._meta?.[META.updateNotify] === true;
     me().elicitation = params.capabilities?.elicitation?.form != null;
