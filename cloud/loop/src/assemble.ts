@@ -13,6 +13,7 @@ import {
 import { type ImportResult, importLegacyState, needsImport } from "./db/import.ts";
 import { openLoopStore, SqliteStore } from "./db/store.ts";
 import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./engine/heartbeat.ts";
+import { PermissionNotices, permissionComment, tellWaiting } from "./engine/permission-notice.ts";
 import { deliveryEnvFor } from "./env.ts";
 import { resolveConcurrency } from "./lease-config.ts";
 import { effectiveWorkers } from "./loop.ts";
@@ -257,7 +258,31 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
         { kind: "triage", id: sessionId },
       );
   };
+  // D27: a run's session that waits for a person longer than `permissionNoticeMinutes` gets its work item told once.
+  const notices = new PermissionNotices({
+    delayMs: () =>
+      dryRun || !(store instanceof SqliteStore) ? 0 : pipeline.configNow().permissionNoticeMs,
+    now: () => clock.now(),
+    fire: async (sessionId, title, since) => {
+      if (sessions.waitingIn(sessionId) === 0) return;
+      const run = (await store.unfinished()).find((r) => sessionOfId(r, sessionId) !== undefined);
+      if (run === undefined || run.phase === "blocked" || run.phase === "done") return;
+      const session = sessionOfId(run, sessionId);
+      const minutes = Math.max(1, Math.round((clock.now().getTime() - since.getTime()) / 60_000));
+      await tellWaiting({ store, reconcile: pipeline.reconcile }, run, {
+        body: permissionComment({
+          phase: run.phase,
+          minutes,
+          sessionKind: session?.kind ?? "dev",
+          title,
+        }),
+        dedupe: `permission_wait:${sessionId}:${since.toISOString()}`,
+        minutes,
+      });
+    },
+  });
   const answered = async (sessionId: string): Promise<void> => {
+    notices.answered(sessionId);
     const runs = await store.unfinished();
     const run = runs.find((r) => sessionOfId(r, sessionId) !== undefined);
     if (run !== undefined && run.phase !== "blocked" && run.phase !== "done") {
@@ -273,6 +298,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     (sessionId, title) => {
       plog(`waiting for a person in session ${sessionId}: ${title}`);
       void waiting(sessionId, title);
+      notices.waiting(sessionId, title);
     },
     (run, kind, data) => store.event(run, kind, data),
     (sessionId) => {
@@ -478,6 +504,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
     );
   }
   const close = async () => {
+    notices.close();
     await release();
     if (!dryRun) await sessions.close();
   };

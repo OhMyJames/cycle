@@ -42,6 +42,8 @@ export const TuningSchema = z
     trackerTimeoutSeconds: whole(5, 120),
     releaseNodeModules: z.boolean(),
     blockedReminderDays: whole(0, 365),
+    /** D27: minutes a session waits for a person before the work item gets a comment; 0 is off. */
+    permissionNoticeMinutes: whole(0, 1440),
   })
   .partial()
   .strict();
@@ -74,6 +76,8 @@ export const tuningToConfig = (t: Tuning): Partial<Config> => {
   if (t.turnTimeoutMinutes !== undefined) out.turnTimeoutMs = t.turnTimeoutMinutes * 60_000;
   if (t.commandTimeoutMinutes !== undefined)
     out.commandTimeoutMs = t.commandTimeoutMinutes * 60_000;
+  if (t.permissionNoticeMinutes !== undefined)
+    out.permissionNoticeMs = t.permissionNoticeMinutes * 60_000;
   return out;
 };
 

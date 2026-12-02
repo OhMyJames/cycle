@@ -817,6 +817,7 @@ test("active session updates invoke onActivity, permission waits do not, and sil
   let activities = 0;
   let duringWaitActivities = 0;
   let waitingForPerson = false;
+  let waitingDuring = -1;
   let waitEntered!: () => void;
   const enteredWait = new Promise<void>((r) => {
     waitEntered = r;
@@ -879,6 +880,7 @@ test("active session updates invoke onActivity, permission waits do not, and sil
     events: {
       permission: async (_id, request) => {
         await enteredWait;
+        waitingDuring = sessions.waitingIn(sessionId);
         await sayDuringWait();
         await new Promise((r) => setTimeout(r, 50));
         const options = request.options as { optionId: string; kind: string }[];
@@ -901,6 +903,9 @@ test("active session updates invoke onActivity, permission waits do not, and sil
   expect(result.stopReason).toBe("end_turn");
   expect(activities).toBeGreaterThanOrEqual(4);
   expect(duringWaitActivities).toBe(0);
+  // D27: what the permission notice asks before it tells the work item.
+  expect(waitingDuring).toBe(1);
+  expect(sessions.waitingIn(sessionId)).toBe(0);
 }, 20_000);
 
 test("a silent turn with no session updates still times out after timeoutMs (CYC-600)", async () => {

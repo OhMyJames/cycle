@@ -509,6 +509,11 @@ export class DaemonSessions implements Sessions {
     return wait(true);
   }
 
+  /** Requests of the loop's turn in this session that nobody has answered yet; 0 when no turn of the loop's runs. */
+  waitingIn(sessionId: string): number {
+    return this.#turns.get(sessionId)?.waiting ?? 0;
+  }
+
   async create(input: {
     role: SessionRole;
     agent: string;

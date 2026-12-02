@@ -223,6 +223,8 @@ export type Config = AgentOverrides & {
   maxVerifyRetries: number;
   /** A Blocked run waiting this many days gets one `blocked_stale` event; its worktree is kept. 0 turns it off (CYC-449). */
   blockedReminderDays: number;
+  /** D27: a session waiting this long for a person gets one comment on its work item; it still waits. 0 is off. */
+  permissionNoticeMs: number;
   /** Minutes to hold off new work items while a daemon update waits to switch, per pending version; 0 never holds (CYC-561). */
   daemonUpdateHoldMinutes: number;
   /** Role slots, lease timing and the scheduling mode, from the file's `concurrency` (CYC-575). */
@@ -358,6 +360,7 @@ export const defaultConfig = (
   maxQaRetries: 2,
   maxVerifyRetries: 1,
   blockedReminderDays: 7,
+  permissionNoticeMs: 0,
   daemonUpdateHoldMinutes: 10,
   concurrency: resolveConcurrency(undefined),
   maxNetworkRetries: 3,

@@ -68,7 +68,7 @@ export class Engine {
   #lock: Promise<void> = Promise.resolve();
   #exclusiveBusy = 0;
   #watching = false;
-  readonly #reconcile = new Reconciler(() => this.#d);
+  readonly reconcile = new Reconciler(() => this.#d);
 
   constructor(deps: Deps, wire: (host: FlowHost) => Wiring) {
     this.#deps = deps;
@@ -104,7 +104,7 @@ export class Engine {
       turn: (key, sessionId, prompt, context) => this.#turn(key, sessionId, prompt, context),
       mustHaveEnded,
       snapshot: (worktree) => this.#snapshot(worktree),
-      reconcile: this.#reconcile,
+      reconcile: this.reconcile,
       clear: (run, issue) => this.#clear(run, issue),
       mirror: (key, issue, phase) => this.#mirror(key, issue, phase),
       clearPhase: (key, issue) => this.#clearKey(key, issue),
@@ -123,10 +123,10 @@ export class Engine {
 
   /** The deps with the config of the step this code runs in. */
   get #d(): Deps {
-    return { ...this.#deps, config: this.#stepConfig.getStore() ?? this.#configNow() };
+    return { ...this.#deps, config: this.#stepConfig.getStore() ?? this.configNow() };
   }
 
-  #configNow(): Config {
+  configNow(): Config {
     return { ...this.#deps.config, ...tuningToConfig(this.#tuning) };
   }
 
@@ -169,7 +169,7 @@ export class Engine {
   /** Takes up one thing: a run to go on with, or else the next work item. Several steps may run at once. */
   async step(): Promise<StepResult> {
     await this.#reloadTuning();
-    return this.#stepConfig.run(this.#configNow(), () => this.#step());
+    return this.#stepConfig.run(this.configNow(), () => this.#step());
   }
 
   /** Lets each flow look at the runs waiting on the outside (CYC-550). One at a time; no lock, no session, no move. */
@@ -177,7 +177,7 @@ export class Engine {
     if (this.#watching || this.#deps.config.dryRun) return;
     this.#watching = true;
     try {
-      await this.#stepConfig.run(this.#configNow(), async () => {
+      await this.#stepConfig.run(this.configNow(), async () => {
         for (const flow of Object.values(this.#flows)) {
           try {
             await flow.watch?.();
@@ -194,11 +194,11 @@ export class Engine {
   /** The operator's planning wake (CYC-488): one round when Todo has nothing to claim; null when it does not apply. */
   async planStep(): Promise<StepResult | null> {
     await this.#reloadTuning();
-    return this.#stepConfig.run(this.#configNow(), async () => {
+    return this.#stepConfig.run(this.configNow(), async () => {
       const { config } = this.#d;
       if (config.planning === null || config.dryRun || this.#d.stopped?.() === true) return null;
       // The gates of `#step`/`#choose` before new work: reconcile flush, cleanup, the daemon's update hold.
-      await this.#reconcile.flush(undefined, { capMs: this.#d.mirrorCapMs ?? 10_000 });
+      await this.reconcile.flush(undefined, { capMs: this.#d.mirrorCapMs ?? 10_000 });
       const own = await this.#exclusive(async () => {
         await this.#cleanup();
         if (await this.#holdForDaemon(config)) return null;
@@ -221,7 +221,7 @@ export class Engine {
   async #step(): Promise<StepResult> {
     if (this.#d.config.dryRun) return this.#dryRun();
     // What an earlier step could not write to the tracker, before anything new is taken.
-    await this.#reconcile.flush(undefined, { capMs: this.#d.mirrorCapMs ?? 10_000 });
+    await this.reconcile.flush(undefined, { capMs: this.#d.mirrorCapMs ?? 10_000 });
 
     const chosen = await this.#exclusive(() => this.#choose());
     if ("result" in chosen) {
@@ -362,7 +362,7 @@ export class Engine {
         });
         tx.event(issue.key, "claimed", opening.claimed);
       });
-      await this.#reconcile.flush(issue.id, { capMs: this.#d.mirrorCapMs ?? 10_000 });
+      await this.reconcile.flush(issue.id, { capMs: this.#d.mirrorCapMs ?? 10_000 });
     } catch (error) {
       this.#active.delete(issue.key);
       throw error;
@@ -372,7 +372,7 @@ export class Engine {
 
   async #cleanup(): Promise<void> {
     const parts = { deps: this.#d, flows: this.#flows, plan: this.#plan, active: this.#active };
-    await runCleanup({ ...parts, reconcile: this.#reconcile });
+    await runCleanup({ ...parts, reconcile: this.reconcile });
   }
 
   /** `--dry-run`: pick and check, and say what would happen. Writes nothing anywhere. */
@@ -402,7 +402,7 @@ export class Engine {
     let current = run;
     if (byPerson) {
       const back = await putBackRun(this.#d, this.#flowOf(run), run, issue, book, () =>
-        this.#reconcile.flush(issue.id, { capMs: this.#d.mirrorCapMs ?? 10_000 }),
+        this.reconcile.flush(issue.id, { capMs: this.#d.mirrorCapMs ?? 10_000 }),
       );
       if ("rejected" in back) return { status: "rejected", key: run.key, reasons: back.rejected };
       ({ run: current, book } = back);
@@ -434,7 +434,7 @@ export class Engine {
       });
     });
     // In the background: the field only mirrors the run.
-    void this.#reconcile.flush(issue.id);
+    void this.reconcile.flush(issue.id);
   }
 
   /** Delivery or Blocked: clears the phase, waits a short while for it to land, and forgets the run. */
@@ -446,7 +446,7 @@ export class Engine {
   /** Clears the phase written under `key` and waits a short while for it to land. */
   async #clearKey(key: string, issue: Issue): Promise<void> {
     this.#mirror(key, issue, null);
-    await this.#reconcile.flush(issue.id, { capMs: this.#d.mirrorCapMs ?? 10_000 });
+    await this.reconcile.flush(issue.id, { capMs: this.#d.mirrorCapMs ?? 10_000 });
   }
 
   async #drive(
@@ -458,7 +458,7 @@ export class Engine {
     let run = start;
     const save: Save = async (patch, also) => {
       run = await saveWith(this.#d.store, applyPatch(run, patch), also);
-      if (also) await this.#reconcile.flush(issue.id, { capMs: this.#d.mirrorCapMs ?? 10_000 });
+      if (also) await this.reconcile.flush(issue.id, { capMs: this.#d.mirrorCapMs ?? 10_000 });
     };
     const flow = this.#flowOf(start);
     try {
