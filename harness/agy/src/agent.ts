@@ -24,7 +24,13 @@ import {
 } from "./permissions.ts";
 import { PLAN_USAGE_UPDATE, PlanUsageReader } from "./plan-usage.ts";
 import { AgyPlugins } from "./plugins.ts";
-import { type AdapterConfig, AgyProcess, AgyRpcError, type AgyTransport } from "./server.ts";
+import {
+  type AdapterConfig,
+  AgyProcess,
+  AgyRpcError,
+  type AgyTransport,
+  isOsDenyReadActive,
+} from "./server.ts";
 import { withSessionPlugins } from "./session-plugins.ts";
 import { DEFAULT_AGY_MODE, toV2ConfigOptions } from "./settings.ts";
 import {
@@ -138,8 +144,9 @@ type SessionState = {
     {
       name?: string | undefined;
       input?: unknown;
-      locations?: Array<{ path: string; line?: number | null }> | undefined;
       status?: string | undefined;
+      seenInputs: unknown[];
+      seenLocations: Array<{ path: string; line?: number | null }>;
     }
   >;
   /** "Always allow in this session", kept in memory only: MCP tool names and shell command prefixes. */
@@ -276,11 +283,17 @@ export function createAdapter(config: AdapterConfig) {
   // agy's model call between two steps often takes longer than 1.5 s, which flickered running/idle and let a queued
   // message go while agy still worked (CYC-290). No measured spread yet: the low end of 5-10 s, as a message sent in the window is refused.
   const autonomousIdleMs = config.autonomousIdleMs ?? 5_000;
-  const initialToolPermission: ToolPermission = isToolPermission(config.toolPermission)
+  const requiresPermissionGate = (config.denyRead?.length ?? 0) > 0 && !isOsDenyReadActive(config);
+  const unsafeWithoutOsDeny = new Set<ToolPermission>(["always-proceed", "proceed-in-sandbox"]);
+  const requestedToolPermission: ToolPermission = isToolPermission(config.toolPermission)
     ? config.toolPermission
     : config.skipPermissions === true
       ? "always-proceed"
       : DEFAULT_TOOL_PERMISSION;
+  const initialToolPermission: ToolPermission =
+    requiresPermissionGate && unsafeWithoutOsDeny.has(requestedToolPermission)
+      ? "strict"
+      : requestedToolPermission;
   const settingsPathOf = (): string => {
     const home = config.env.HOME;
     if (!home || !isAbsolute(home)) {
@@ -535,18 +548,25 @@ export function createAdapter(config: AdapterConfig) {
       const status = (update as { status?: string }).status;
       const payload = update as V1ToolCallPayload;
       if (toolId) {
-        const known = session.calls.get(toolId) ?? {};
+        const known = session.calls.get(toolId) ?? { seenInputs: [], seenLocations: [] };
         // agy sends a started call back to pending while it checks it and waits to be allowed: never shown going back.
         // A request waiting for the person is already shown on the call by the permission dialog.
         if (status === "pending" && known.status === "in_progress") {
           (update as { status?: string }).status = "in_progress";
         }
         const shownStatus = (update as { status?: string }).status;
+        const seenInputs = [...known.seenInputs];
+        if (payload.rawInput !== undefined) seenInputs.push(payload.rawInput);
+        if (payload.args !== undefined) seenInputs.push(payload.args);
+        const seenLocations = payload.locations?.length
+          ? [...known.seenLocations, ...payload.locations]
+          : known.seenLocations;
         session.calls.set(toolId, {
           name: payload.name ?? known.name,
-          input: payload.rawInput ?? payload.args ?? known.input,
-          locations: payload.locations ?? known.locations,
+          input: payload.rawInput ?? known.input,
           status: shownStatus ?? known.status,
+          seenInputs,
+          seenLocations,
         });
       }
       if (session.turn && toolId) {
@@ -666,18 +686,38 @@ export function createAdapter(config: AdapterConfig) {
       if (signal.aborted) return { outcome: { outcome: "cancelled" } };
 
       const knownCall = session.calls.get(req.toolCall.toolCallId);
-      if (
+      const checkName = req.toolCall.name ?? knownCall?.name;
+      const inputsToCheck: unknown[] = [];
+      if (req.toolCall.rawInput !== undefined) inputsToCheck.push(req.toolCall.rawInput);
+      if (req.toolCall.args !== undefined) inputsToCheck.push(req.toolCall.args);
+      if (knownCall !== undefined) inputsToCheck.push(...knownCall.seenInputs);
+      const locationsToCheck = [
+        ...(req.toolCall.locations ?? []),
+        ...(knownCall?.seenLocations ?? []),
+      ];
+      const deniedByLocations =
+        locationsToCheck.length > 0 &&
         isDeniedToolCall(
           {
-            name: req.toolCall.name ?? knownCall?.name,
-            input: req.toolCall.rawInput ?? req.toolCall.args ?? knownCall?.input,
-            locations: req.toolCall.locations ?? knownCall?.locations,
+            name: checkName,
+            locations: locationsToCheck,
             cwd: session.launch.cwd,
             home: config.env.HOME,
           },
           config.denyRead,
-        )
-      ) {
+        );
+      const deniedByInputs = inputsToCheck.some((candidateInput) =>
+        isDeniedToolCall(
+          {
+            name: checkName,
+            input: candidateInput,
+            cwd: session.launch.cwd,
+            home: config.env.HOME,
+          },
+          config.denyRead,
+        ),
+      );
+      if (deniedByLocations || deniedByInputs) {
         if (turn.autonomous) scheduleAutonomousIdle(session, turn);
         const reject =
           req.options.find((o) => o.kind === "reject_once") ??
@@ -1170,6 +1210,12 @@ export function createAdapter(config: AdapterConfig) {
         } else if (params.configId === "toolPermission") {
           if (!isToolPermission(params.value)) {
             throw new RequestError(-32602, `Unknown tool permission: ${params.value}`);
+          }
+          if (requiresPermissionGate && unsafeWithoutOsDeny.has(params.value)) {
+            throw new RequestError(
+              -32602,
+              "Protected files require tool approval when OS sandbox deny is unavailable",
+            );
           }
           if (session.turn) {
             // agy's worker is rebuilt to change this, which cannot happen under a running turn.

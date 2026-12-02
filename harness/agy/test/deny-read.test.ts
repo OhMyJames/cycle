@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { client, methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { createAdapter } from "../src/agent.ts";
-import { isDeniedToolCall } from "../src/deny-read.ts";
+import { isDeniedToolCall, seatbeltProfile } from "../src/deny-read.ts";
+import { agySettingsPath } from "../src/permissions.ts";
 import type { AdapterConfig } from "../src/server.ts";
 import { defaultInitResult, defaultSessionResponse, FakeV1Agent } from "./fake-v1.ts";
 
@@ -90,27 +91,60 @@ describe("isDeniedToolCall", () => {
     ).toBe(true);
   });
 
-  test("blocks shell commands reading protected files via direct path, cd, redirection, substitution, $HOME, or inline script", () => {
-    const cases = [
-      { CommandLine: "cat /data/gateway.json" },
-      { CommandLine: 'head -n 1 "/data/executor.token"' },
-      { CommandLine: "cd /data && cat gateway.json" },
-      { CommandLine: "cat < /data/secrets.env" },
-      { CommandLine: "echo $(cat /data/gateway.json)" },
-      { CommandLine: 'cat "$HOME/../gateway.json"' },
-      { CommandLine: "cat ~/../executor.token" },
-      { CommandLine: `python3 -c "print(open('/data/gateway.json').read())"` },
-      { CommandLine: "dd if=/data/executor.token" },
-      { CommandLine: "cat gateway.json", Cwd: "/data" },
+  test("blocks shell commands via globs, parent dir, inline scripts, relative Cwd, tight redirects, vars, and darwin case", () => {
+    const cases: Array<{
+      input: Record<string, unknown>;
+      cwd?: string;
+      platform?: NodeJS.Platform;
+    }> = [
+      { input: { CommandLine: "cat /data/gateway.json" } },
+      { input: { CommandLine: 'head -n 1 "/data/executor.token"' } },
+      { input: { CommandLine: "cd /data && cat gateway.json" } },
+      { input: { CommandLine: "cat < /data/secrets.env" } },
+      { input: { CommandLine: "cat</data/gateway.json" } },
+      { input: { CommandLine: "cd /data && cat<gateway.json" } },
+      { input: { CommandLine: "echo $(cat /data/gateway.json)" } },
+      { input: { CommandLine: 'cat "$HOME/../gateway.json"' } },
+      { input: { CommandLine: "cat ~/../executor.token" } },
+      { input: { CommandLine: "cat /data/gat*" } },
+      { input: { CommandLine: "cat /data/$FILE" } },
+      { input: { CommandLine: "cd /data && cat gat*" } },
+      { input: { CommandLine: "grep -r . /data" } },
+      { input: { CommandLine: `python3 -c "print(open('/data/' + 'gateway.json').read())"` } },
+      { input: { CommandLine: "dd if=/data/executor.token" } },
+      { input: { CommandLine: "cat gateway.json", Cwd: "/data" } },
+      { input: { CommandLine: "cat gateway.json", Cwd: ".." }, cwd: "/data/sub" },
+      { input: { CommandLine: "cat /DATA/GATEWAY.JSON" }, platform: "darwin" },
     ];
-    for (const input of cases) {
+    for (const c of cases) {
       expect(
-        isDeniedToolCall({ name: "run_command", input, cwd: "/work", home: "/data/agy" }, denyRead),
+        isDeniedToolCall(
+          {
+            name: "run_command",
+            input: c.input,
+            cwd: c.cwd ?? "/work",
+            home: "/data/agy",
+            platform: c.platform,
+          },
+          denyRead,
+        ),
       ).toBe(true);
     }
+    expect(
+      isDeniedToolCall(
+        { name: "read_file", input: { Path: "/data/GATEWAY.JSON" }, platform: "darwin" },
+        denyRead,
+      ),
+    ).toBe(true);
+    expect(
+      isDeniedToolCall(
+        { name: "read_file", input: { Path: "/data/GATEWAY.JSON" }, platform: "linux" },
+        denyRead,
+      ),
+    ).toBe(false);
   });
 
-  test("allows ordinary file tools and commands not touching protected paths", () => {
+  test("allows ordinary files, agy HOME files, non-path tool contents, and falls back on deep nesting", () => {
     expect(
       isDeniedToolCall(
         { name: "read_file", input: { Path: "/work/gateway.json" }, cwd: "/work" },
@@ -119,19 +153,64 @@ describe("isDeniedToolCall", () => {
     ).toBe(false);
     expect(
       isDeniedToolCall(
-        { name: "run_command", input: { CommandLine: "cat /work/README.md" }, cwd: "/work" },
+        {
+          name: "run_command",
+          input: { CommandLine: "cat /data/agy/notes.txt" },
+          cwd: "/work",
+          home: "/data/agy",
+        },
         denyRead,
       ),
     ).toBe(false);
     expect(
       isDeniedToolCall(
-        { name: "run_command", input: { CommandLine: "git status" }, cwd: "/work" },
+        {
+          name: "write_file",
+          input: {
+            Path: "/work/README.md",
+            Content: "Tokens live in /data/gateway.json",
+          },
+          cwd: "/work",
+        },
+        denyRead,
+      ),
+    ).toBe(false);
+    expect(
+      isDeniedToolCall(
+        {
+          name: "grep_search",
+          input: { Query: "/data/gateway.json", SearchPath: "/work" },
+          cwd: "/work",
+        },
+        denyRead,
+      ),
+    ).toBe(false);
+    expect(
+      isDeniedToolCall(
+        {
+          name: "run_command",
+          input: { CommandLine: "echo $(echo $(echo $(echo $(echo $(echo $(echo hi))))))" },
+          cwd: "/work",
+        },
         denyRead,
       ),
     ).toBe(false);
     expect(isDeniedToolCall({ name: "read_file", input: { Path: "/data/gateway.json" } }, [])).toBe(
       false,
     );
+  });
+
+  test("seatbeltProfile builds a valid deny-read and deny-write profile", () => {
+    const profile = seatbeltProfile(["/data/gateway.json"]);
+    expect(profile).toContain("(version 1)");
+    expect(profile).toContain("(allow default)");
+    expect(profile).toContain(
+      '(deny file-read* (literal "/data/gateway.json") (subpath "/data/gateway.json"))',
+    );
+    expect(profile).toContain(
+      '(deny file-write* (literal "/data/gateway.json") (subpath "/data/gateway.json"))',
+    );
+    expect(seatbeltProfile([])).toBeUndefined();
   });
 });
 
@@ -141,7 +220,7 @@ describe("adapter denyRead interception", () => {
     { optionId: "deny", name: "Deny", kind: "reject_once" },
   ];
 
-  test("rejects protected tool calls without prompting client, even when always-allow was remembered or path came only in tool_call", async () => {
+  test("rejects protected calls without prompting even across partial updates, empty request fields, or remembered rules", async () => {
     const home = makeTemp("cycle-agy-deny-home-");
     const denyRead = ["/data/gateway.json", "/data/executor.token"];
     let fake: FakeV1Agent | undefined;
@@ -184,7 +263,6 @@ describe("adapter denyRead interception", () => {
 
         const v1 = fake as FakeV1Agent;
 
-        // 1. Direct read_file on protected file -> rejected immediately, client never asked.
         const direct = await v1.askClient("session/request_permission", {
           sessionId: "agy-deny",
           toolCall: {
@@ -199,27 +277,35 @@ describe("adapter denyRead interception", () => {
         expect(direct).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
         expect(prompted).toEqual([]);
 
-        // 2. Path only in earlier tool_call notification (omitted from request_permission) -> still rejected.
         v1.emitUpdate("agy-deny", {
           sessionUpdate: "tool_call",
-          toolCallId: "tc-earlier",
+          toolCallId: "tc-partial",
           name: "read_file",
           status: "pending",
+          rawInput: { Path: "/data/gateway.json" },
           locations: [{ path: "/data/executor.token" }],
         });
-        const fromEarlier = await v1.askClient("session/request_permission", {
+        v1.emitUpdate("agy-deny", {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-partial",
+          status: "in_progress",
+          rawInput: {},
+          locations: [],
+        });
+        const fromPartial = await v1.askClient("session/request_permission", {
           sessionId: "agy-deny",
           toolCall: {
-            toolCallId: "tc-earlier",
+            toolCallId: "tc-partial",
             title: "Read token",
             status: "pending",
+            rawInput: {},
+            locations: [],
           },
           options: OPTIONS,
         });
-        expect(fromEarlier).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+        expect(fromPartial).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
         expect(prompted).toEqual([]);
 
-        // 3. Remember "always allow" for `cat` on an ordinary file -> allowed and prompted once.
         const okCat = await v1.askClient("session/request_permission", {
           sessionId: "agy-deny",
           toolCall: {
@@ -234,7 +320,6 @@ describe("adapter denyRead interception", () => {
         expect(okCat).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
         expect(prompted).toEqual(["cat README.md"]);
 
-        // 4. Subsequent `cat` on a protected file MUST still be rejected despite `cat` being remembered!
         const blockedCat = await v1.askClient("session/request_permission", {
           sessionId: "agy-deny",
           toolCall: {
@@ -248,6 +333,58 @@ describe("adapter denyRead interception", () => {
         });
         expect(blockedCat).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
         expect(prompted).toEqual(["cat README.md"]);
+      });
+    } finally {
+      adapter.close();
+    }
+  });
+
+  test("clamps skipPermissions and refuses always-proceed/proceed-in-sandbox when OS deny is unavailable", async () => {
+    const home = makeTemp("cycle-agy-deny-perm-");
+    const adapter = createAdapter({
+      env: { HOME: home, PATH: "/usr/bin:/bin" },
+      agyExecutable: "/usr/local/bin/agy",
+      denyRead: ["/data/gateway.json"],
+      skipPermissions: true,
+      connect: (handlers) =>
+        new FakeV1Agent(handlers, (method) => {
+          if (method === "initialize") return defaultInitResult("1.5.16");
+          if (method === "session/new") return defaultSessionResponse("agy-gate");
+          return {};
+        }),
+    });
+
+    const app = client().onNotification(methods.client.session.update, () => {});
+    try {
+      await app.connectWith(adapter.app, async (agent) => {
+        await agent.request(methods.agent.initialize, {
+          protocolVersion: 2,
+          capabilities: {},
+          info: { name: "test", version: "1" },
+        });
+        await agent.request(methods.agent.session.new, { cwd: "/work" } as never);
+        const written = JSON.parse(readFileSync(agySettingsPath(home), "utf8")) as {
+          toolPermission?: string;
+        };
+        expect(written.toolPermission).toBe("strict");
+
+        await expect(
+          agent.request(methods.agent.session.setConfigOption, {
+            sessionId: "agy-gate",
+            configId: "toolPermission",
+            type: "id",
+            value: "always-proceed",
+          }),
+        ).rejects.toThrow();
+
+        await expect(
+          agent.request(methods.agent.session.setConfigOption, {
+            sessionId: "agy-gate",
+            configId: "toolPermission",
+            type: "id",
+            value: "proceed-in-sandbox",
+          }),
+        ).rejects.toThrow();
       });
     } finally {
       adapter.close();

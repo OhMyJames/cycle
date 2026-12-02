@@ -18,7 +18,7 @@ import type { Config } from "./config.ts";
 import { type Harness, harnessEnv } from "./harness.ts";
 import { ensureHomeKeychain } from "./home-keychain.ts";
 import { processAgent } from "./process-agent.ts";
-import { hasSecrets, protectedFiles } from "./secrets.ts";
+import { agentProtectedFiles, hasSecrets } from "./secrets.ts";
 import { shippedExecutable } from "./self.ts";
 
 /** The name the Claude Code binary is shipped under, beside the daemon. */
@@ -207,20 +207,13 @@ export const claudeHarness: Harness = {
       env: ({ sessionId, sessionEnv, loopRole }) => {
         const runtime = claudeEffectiveRuntime(config.claude, agentSettings).values;
         const sessionEnvFile = writeSessionEnvFile(envFiles, sessionId, sessionEnv);
-        const executorFiles =
-          config.executor === undefined
-            ? []
-            : [
-                join(dataDir, "config.json"),
-                ...(config.executor.tokenFile !== undefined ? [config.executor.tokenFile] : []),
-              ];
         return {
           PATH: inherited.PATH ?? "",
           CYCLE_ADAPTER_CONFIG: JSON.stringify({
             env: claudeEnv(config.claude, dataDir, inherited),
             ...(sessionEnvFile !== undefined ? { sessionEnvFile } : {}),
             // The secrets and executor credentials are kept from Claude's file tools always, and from its commands when present.
-            denyRead: protectedFiles(dataDir, executorFiles),
+            denyRead: agentProtectedFiles(dataDir, config.executor),
             sandboxDenied: hasSecrets(dataDir) || config.executor !== undefined,
             ...(loopRole !== undefined ? { loopRole } : {}),
             warmStart: runtime.warmStart,

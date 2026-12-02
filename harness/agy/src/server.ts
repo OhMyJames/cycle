@@ -1,5 +1,6 @@
 import { isAbsolute, join } from "node:path";
 import { LineJsonRpcProcess, type LineRpcOptions, RpcError } from "@cycle/line-rpc";
+import { canUseSeatbelt, seatbeltProfile } from "./deny-read.ts";
 import { AGY_ENV_FILE } from "./env-dir.ts";
 import type { V1McpServer } from "./mcp.ts";
 import type { ToolPermission } from "./permissions.ts";
@@ -13,7 +14,6 @@ export type AdapterConfig = {
    * while `agy`'s own process never receives them (CYC-314).
    */
   sessionEnvDir?: string;
-  /** Absolute paths the agent must not read (daemon's `protectedFiles`). Enforced by intercepting tool approvals. */
   denyRead?: string[];
   /** Absolute path to the `agy` executable (if resolved at startup). */
   agyExecutable: string;
@@ -85,14 +85,32 @@ export const agyProcessEnv = (config: AdapterConfig): Record<string, string> =>
       }
     : config.env;
 
+export const isOsDenyReadActive = (config: AdapterConfig): boolean =>
+  config.connect === undefined &&
+  seatbeltProfile(config.denyRead) !== undefined &&
+  canUseSeatbelt();
+
 const options = (config: AdapterConfig): LineRpcOptions => {
   if (!config.env.HOME || !isAbsolute(config.env.HOME) || !isAbsolute(config.agyExecutable)) {
     throw new Error("agy needs an explicit absolute HOME and executable");
   }
+  const agyArgs = buildAgyArgs(config);
+  const profile = seatbeltProfile(config.denyRead);
+  if (profile !== undefined && canUseSeatbelt()) {
+    return {
+      name: "agy acp",
+      executable: "/usr/bin/sandbox-exec",
+      args: ["-p", profile, config.agyExecutable, ...agyArgs],
+      cwd: config.env.HOME,
+      env: agyProcessEnv(config),
+      jsonrpc: true,
+      timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+    };
+  }
   return {
     name: "agy acp",
     executable: config.agyExecutable,
-    args: buildAgyArgs(config),
+    args: agyArgs,
     cwd: config.env.HOME,
     env: agyProcessEnv(config),
     jsonrpc: true,

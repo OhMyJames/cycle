@@ -13,7 +13,7 @@ import type { Config } from "./config.ts";
 import { type Harness, harnessEnv } from "./harness.ts";
 import { ensureHomeKeychain } from "./home-keychain.ts";
 import { processAgent } from "./process-agent.ts";
-import { protectedFiles } from "./secrets.ts";
+import { agentProtectedFiles } from "./secrets.ts";
 import { shippedExecutable } from "./self.ts";
 
 /** What the Codex process is allowed to see, and nothing else: the allowlist, what config.json names, its own home. */
@@ -80,19 +80,12 @@ export const codexHarness: Harness = {
       env: ({ sessionEnv }) => {
         // Read at each start: a provider saved since is there for the next session.
         const own = providers?.adapterConfig();
-        const executorFiles =
-          config.executor === undefined
-            ? []
-            : [
-                join(dataDir, "config.json"),
-                ...(config.executor.tokenFile !== undefined ? [config.executor.tokenFile] : []),
-              ];
         return {
           PATH: inherited.PATH ?? "",
           CYCLE_ADAPTER_CONFIG: JSON.stringify({
             env,
             sessionEnv,
-            denyRead: protectedFiles(dataDir, executorFiles),
+            denyRead: agentProtectedFiles(dataDir, config.executor),
             codexExecutable: settings.executable,
             ...(own !== undefined ? { providers: own } : {}),
           }),

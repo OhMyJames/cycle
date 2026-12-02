@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,6 +17,7 @@ import {
 import { ConfigSchema } from "../../../../apps/daemon/src/config.ts";
 import { Daemon } from "../../../../apps/daemon/src/daemon.ts";
 import { agentsFor } from "../../../../apps/daemon/src/harnesses.ts";
+import { canUseSeatbelt } from "../../src/deny-read.ts";
 import { AgyPlugins } from "../../src/plugins.ts";
 
 const agyPath = findAgyExecutable(ConfigSchema.parse({}).agy, process.env);
@@ -116,6 +117,44 @@ rl.on("line", (line) => {
   if (msg.method === "session/prompt") {
     const sid = msg.params.sessionId;
     const promptText = (msg.params.prompt ?? []).map((b: { text?: string }) => b.text ?? "").join("\\n");
+    if (promptText.startsWith("FS_DIRECT_PROBE:")) {
+      const fs = require("node:fs") as typeof import("node:fs");
+      const spec = JSON.parse(promptText.slice("FS_DIRECT_PROBE:".length)) as {
+        denied: string[];
+        allowed: string[];
+        globCmd: string;
+        grepDir: string;
+      };
+      const tryRead = (path: string) => {
+        try {
+          fs.readFileSync(path, "utf8");
+          return "ok";
+        } catch (err: unknown) {
+          return (err as { code?: string })?.code ?? "ERR";
+        }
+      };
+      const globExit = Bun.spawnSync(["/bin/sh", "-c", spec.globCmd]).exitCode;
+      const grepExit = Bun.spawnSync(["/usr/bin/grep", "-r", "secret-gw", spec.grepDir]).exitCode;
+      const summary = {
+        denied: spec.denied.map(tryRead),
+        allowed: spec.allowed.map(tryRead),
+        globExit,
+        grepExit,
+      };
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "FS_RESULTS=" + JSON.stringify(summary) },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
     if (promptText.startsWith("DENY_READ_PROBE:")) {
       const targets = JSON.parse(promptText.slice("DENY_READ_PROBE:".length)) as Array<{
         name: string;
@@ -555,6 +594,62 @@ describe("harness/agy integration (real adapter child process over stdio)", () =
         ["read allowed", "allow"],
       ]);
       expect(prompted).toEqual(["read allowed"]);
+
+      if (canUseSeatbelt()) {
+        const symGateway = join(workDir, "sym-gateway.json");
+        symlinkSync(gatewayFile, symGateway);
+        const homeFile = join(dataDir, "agy", "home-ok.txt");
+        writeFileSync(homeFile, "home-ok\n");
+        const startLen = updates.length;
+        await clientConn.agent.request(methods.agent.session.prompt, {
+          sessionId: created.sessionId,
+          prompt: [
+            {
+              type: "text",
+              text: `FS_DIRECT_PROBE:${JSON.stringify({
+                denied: [
+                  gatewayFile,
+                  execTokenFile,
+                  customTokenFile,
+                  configFile,
+                  symGateway,
+                  join(dataDir, "GATEWAY.JSON"),
+                ],
+                allowed: [allowedFile, homeFile],
+                globCmd: `cat "${dataDir}"/gat*`,
+                grepDir: dataDir,
+              })}`,
+            },
+          ],
+        } as never);
+        const fsDeadline = Date.now() + 15_000;
+        while (
+          !updates
+            .slice(startLen)
+            .some(
+              (u) => u.sessionUpdate === "state_update" && u.state === "idle" && "stopReason" in u,
+            )
+        ) {
+          if (Date.now() > fsDeadline) throw new Error("Timed out waiting for FS probe turn");
+          await Bun.sleep(20);
+        }
+        const fsText = updates
+          .slice(startLen)
+          .filter((u) => u.sessionUpdate === "agent_message_chunk")
+          .map((u) => (u as { content?: { text?: string } }).content?.text ?? "")
+          .join("");
+        const fsPrefix = "FS_RESULTS=";
+        const fsResults = JSON.parse(fsText.slice(fsText.indexOf(fsPrefix) + fsPrefix.length)) as {
+          denied: string[];
+          allowed: string[];
+          globExit: number;
+          grepExit: number;
+        };
+        expect(fsResults.denied).toEqual(["EPERM", "EPERM", "EPERM", "EPERM", "EPERM", "EPERM"]);
+        expect(fsResults.allowed).toEqual(["ok", "ok"]);
+        expect(fsResults.globExit).not.toBe(0);
+        expect(fsResults.grepExit).not.toBe(0);
+      }
     } finally {
       clientConn.close();
       serverConn.close();

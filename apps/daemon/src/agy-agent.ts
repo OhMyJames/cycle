@@ -21,7 +21,7 @@ import type { AgentDefinition } from "./agents.ts";
 import { type Config, ConfigSchema } from "./config.ts";
 import { type Harness, type HarnessContext, harnessEnv } from "./harness.ts";
 import { processAgent } from "./process-agent.ts";
-import { protectedFiles } from "./secrets.ts";
+import { agentProtectedFiles } from "./secrets.ts";
 
 const isExecutable = (path: string): boolean => {
   try {
@@ -175,19 +175,12 @@ export const createAgyDefinition = (
     env: ({ sessionId, sessionEnv }) => {
       const runtime = agyEffectiveRuntime(settings, agentSettings).values;
       const sessionEnvDir = writeSessionEnvDir(envDirs, sessionId, sessionEnv);
-      const executorFiles =
-        config.executor === undefined
-          ? []
-          : [
-              join(dataDir, "config.json"),
-              ...(config.executor.tokenFile !== undefined ? [config.executor.tokenFile] : []),
-            ];
       return {
         PATH: inherited.PATH ?? "",
         CYCLE_ADAPTER_CONFIG: JSON.stringify({
           env,
           ...(sessionEnvDir !== undefined ? { sessionEnvDir } : {}),
-          denyRead: protectedFiles(dataDir, executorFiles),
+          denyRead: agentProtectedFiles(dataDir, config.executor),
           agyExecutable: executable() ?? "",
           fallbackExecutables,
           ...(settings.executable !== undefined ? { searchPath: false } : {}),
