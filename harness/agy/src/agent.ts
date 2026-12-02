@@ -182,7 +182,7 @@ const startInDefaultMode = async (
   }
 };
 
-const SAFE_TOOL_PERMISSIONS: readonly ToolPermission[] = ["request-review", "strict"];
+const SAFE_TOOL_PERMISSIONS: readonly ToolPermission[] = ["strict"];
 
 const sessionConfigOptions = (
   session: SessionState,
@@ -289,7 +289,6 @@ export function createAdapter(config: AdapterConfig) {
   // message go while agy still worked (CYC-290). No measured spread yet: the low end of 5-10 s, as a message sent in the window is refused.
   const autonomousIdleMs = config.autonomousIdleMs ?? 5_000;
   const requiresPermissionGate = (config.denyRead?.length ?? 0) > 0 && !isOsDenyReadActive(config);
-  const unsafeWithoutOsDeny = new Set<ToolPermission>(["always-proceed", "proceed-in-sandbox"]);
   const requestedToolPermission: ToolPermission = isToolPermission(config.toolPermission)
     ? config.toolPermission
     : config.skipPermissions === true
@@ -297,10 +296,9 @@ export function createAdapter(config: AdapterConfig) {
       : DEFAULT_TOOL_PERMISSION;
   const autoApproveSafeCalls =
     requiresPermissionGate && requestedToolPermission === "always-proceed";
-  const initialToolPermission: ToolPermission =
-    requiresPermissionGate && unsafeWithoutOsDeny.has(requestedToolPermission)
-      ? "strict"
-      : requestedToolPermission;
+  const initialToolPermission: ToolPermission = requiresPermissionGate
+    ? "strict"
+    : requestedToolPermission;
   const configOptionsOf = (session: SessionState): SessionConfigOption[] =>
     sessionConfigOptions(session, requiresPermissionGate);
   const payloadMatchesDeny = (
@@ -1224,10 +1222,10 @@ export function createAdapter(config: AdapterConfig) {
           if (!isToolPermission(params.value)) {
             throw new RequestError(-32602, `Unknown tool permission: ${params.value}`);
           }
-          if (requiresPermissionGate && unsafeWithoutOsDeny.has(params.value)) {
+          if (requiresPermissionGate && params.value !== "strict") {
             throw new RequestError(
               -32602,
-              "Protected files require tool approval when OS sandbox deny is unavailable",
+              "Protected files require strict tool approval when OS sandbox deny is unavailable",
             );
           }
           if (session.turn) {

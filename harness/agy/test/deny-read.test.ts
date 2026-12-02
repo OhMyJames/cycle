@@ -6,7 +6,7 @@ import { client, methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { createAdapter } from "../src/agent.ts";
 import { isDeniedToolCall, seatbeltProfile } from "../src/deny-read.ts";
 import { agySettingsPath } from "../src/permissions.ts";
-import { type AdapterConfig, buildAgyArgs } from "../src/server.ts";
+import { type AdapterConfig, buildAgyArgs, isOsDenyReadActive } from "../src/server.ts";
 import { defaultInitResult, defaultSessionResponse, FakeV1Agent } from "./fake-v1.ts";
 
 const tempDirs: string[] = [];
@@ -211,12 +211,14 @@ describe("isDeniedToolCall", () => {
       '(deny file-write* (literal "/data/gateway.json") (subpath "/data/gateway.json"))',
     );
     expect(seatbeltProfile([])).toBeUndefined();
-    expect(
-      buildAgyArgs(
-        { env: { HOME: "/data/agy" }, agyExecutable: "/bin/agy", sandbox: true },
-        { seatbelted: true },
-      ),
-    ).not.toContain("--sandbox");
+    const sandboxCfg: AdapterConfig = {
+      env: { HOME: "/data/agy" },
+      agyExecutable: "/bin/agy",
+      sandbox: true,
+      denyRead: ["/data/gateway.json"],
+    };
+    expect(buildAgyArgs(sandboxCfg)).toContain("--sandbox");
+    expect(isOsDenyReadActive(sandboxCfg)).toBe(false);
   });
 
   test("blocks directory-scanning file tools on dataDir, ancestors, globs, and alternative shell/unknown tools", () => {
@@ -449,7 +451,7 @@ describe("adapter denyRead interception", () => {
         };
         const toolPermOpt = created.configOptions.find((o) => o.configId === "toolPermission");
         expect(toolPermOpt?.currentValue).toBe("strict");
-        expect(toolPermOpt?.options.map((o) => o.value)).toEqual(["request-review", "strict"]);
+        expect(toolPermOpt?.options.map((o) => o.value)).toEqual(["strict"]);
 
         const written = JSON.parse(readFileSync(agySettingsPath(home), "utf8")) as {
           toolPermission?: string;
@@ -500,6 +502,107 @@ describe("adapter denyRead interception", () => {
             value: "proceed-in-sandbox",
           }),
         ).rejects.toThrow();
+
+        await expect(
+          agent.request(methods.agent.session.setConfigOption, {
+            sessionId: "agy-gate",
+            configId: "toolPermission",
+            type: "id",
+            value: "request-review",
+          }),
+        ).rejects.toThrow();
+      });
+    } finally {
+      adapter.close();
+    }
+  });
+
+  test("clamps default session (no toolPermission, no skipPermissions) to strict when OS deny is unavailable and prompts for safe calls", async () => {
+    const home = makeTemp("cycle-agy-deny-default-");
+    let fake: FakeV1Agent | undefined;
+    const adapter = createAdapter({
+      env: { HOME: home, PATH: "/usr/bin:/bin" },
+      agyExecutable: "/usr/local/bin/agy",
+      denyRead: ["/data/gateway.json"],
+      connect: (handlers) => {
+        fake = new FakeV1Agent(handlers, (method) => {
+          if (method === "initialize") return defaultInitResult("1.5.16");
+          if (method === "session/new") return defaultSessionResponse("agy-default-gate");
+          return {};
+        });
+        return fake;
+      },
+    });
+
+    const prompted: string[] = [];
+    const app = client()
+      .onNotification(methods.client.session.update, () => {})
+      .onRequest(methods.client.session.requestPermission, ({ params }) => {
+        prompted.push(params.title);
+        return { outcome: { outcome: "selected", optionId: "allow" } } as never;
+      });
+    try {
+      await app.connectWith(adapter.app, async (agent) => {
+        await agent.request(methods.agent.initialize, {
+          protocolVersion: 2,
+          capabilities: {},
+          info: { name: "test", version: "1" },
+        });
+        const created = (await agent.request(methods.agent.session.new, {
+          cwd: "/work",
+        } as never)) as {
+          configOptions: Array<{
+            configId: string;
+            currentValue: string;
+            options: Array<{ value: string }>;
+          }>;
+        };
+        const toolPermOpt = created.configOptions.find((o) => o.configId === "toolPermission");
+        expect(toolPermOpt?.currentValue).toBe("strict");
+        expect(toolPermOpt?.options.map((o) => o.value)).toEqual(["strict"]);
+
+        const written = JSON.parse(readFileSync(agySettingsPath(home), "utf8")) as {
+          toolPermission?: string;
+        };
+        expect(written.toolPermission).toBe("strict");
+
+        await expect(
+          agent.request(methods.agent.session.setConfigOption, {
+            sessionId: "agy-default-gate",
+            configId: "toolPermission",
+            type: "id",
+            value: "request-review",
+          }),
+        ).rejects.toThrow();
+
+        const v1 = fake as FakeV1Agent;
+        const safe = await v1.askClient("session/request_permission", {
+          sessionId: "agy-default-gate",
+          toolCall: {
+            toolCallId: "tc-def-safe",
+            name: "read_file",
+            title: "Read README",
+            status: "pending",
+            rawInput: { Path: "/work/README.md" },
+          },
+          options: OPTIONS,
+        });
+        expect(safe).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+        expect(prompted).toEqual(["Read README"]);
+
+        const blocked = await v1.askClient("session/request_permission", {
+          sessionId: "agy-default-gate",
+          toolCall: {
+            toolCallId: "tc-def-blocked",
+            name: "read_file",
+            title: "Read gateway",
+            status: "pending",
+            rawInput: { Path: "/data/gateway.json" },
+          },
+          options: OPTIONS,
+        });
+        expect(blocked).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+        expect(prompted).toEqual(["Read README"]);
       });
     } finally {
       adapter.close();
