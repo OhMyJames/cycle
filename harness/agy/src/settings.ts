@@ -110,6 +110,7 @@ export type ConfigSelectionState = {
   requestedEffort?: string | undefined;
   /** agy does not report its tool permission; the adapter keeps the one it started the session's worker with. */
   toolPermission?: ToolPermission | undefined;
+  allowedToolPermissions?: readonly ToolPermission[] | undefined;
 };
 
 /** Translate agy ACP v1 `configOptions` (where effort is `thought_level`) into Cycle ACP v2 `SessionConfigOption[]`. */
@@ -184,12 +185,17 @@ export const toV2ConfigOptions = (
   }
 
   if (selection?.toolPermission !== undefined) {
+    const allowed = selection.allowedToolPermissions;
+    const choices =
+      allowed === undefined
+        ? TOOL_PERMISSIONS
+        : TOOL_PERMISSIONS.filter((entry) => allowed.includes(entry.value));
     out.push({
       configId: "toolPermission",
       name: "Approvals",
       type: "select",
       currentValue: selection.toolPermission,
-      options: TOOL_PERMISSIONS.map(({ value, name, description, ...rest }) => ({
+      options: choices.map(({ value, name, description, ...rest }) => ({
         value,
         name,
         description,

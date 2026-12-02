@@ -12,6 +12,7 @@ import {
 } from "@agentclientprotocol/sdk/experimental/v2";
 import { commandPrefixes } from "@cycle/command-permissions";
 import { CycleErrorCode, META } from "@cycle/protocol";
+import { isDeniedToolCall } from "./deny-read.ts";
 import { translateMcpServers, type V1McpServer } from "./mcp.ts";
 import {
   agySettingsPath,
@@ -23,7 +24,13 @@ import {
 } from "./permissions.ts";
 import { PLAN_USAGE_UPDATE, PlanUsageReader } from "./plan-usage.ts";
 import { AgyPlugins } from "./plugins.ts";
-import { type AdapterConfig, AgyProcess, AgyRpcError, type AgyTransport } from "./server.ts";
+import {
+  type AdapterConfig,
+  AgyProcess,
+  AgyRpcError,
+  type AgyTransport,
+  isOsDenyReadActive,
+} from "./server.ts";
 import { withSessionPlugins } from "./session-plugins.ts";
 import { DEFAULT_AGY_MODE, toV2ConfigOptions } from "./settings.ts";
 import {
@@ -132,7 +139,15 @@ type SessionState = {
   /** agy's update_steps calls still going: what makes its plan. */
   stepsPlans: StepsPlans;
   /** What a call is, by id, until it ends: a permission request names the call but not always its input. */
-  calls: Map<string, { name?: string | undefined; input?: unknown; status?: string | undefined }>;
+  calls: Map<
+    string,
+    {
+      name?: string | undefined;
+      input?: unknown;
+      status?: string | undefined;
+      denied: boolean;
+    }
+  >;
   /** "Always allow in this session", kept in memory only: MCP tool names and shell command prefixes. */
   allowedTools: Set<string>;
   allowedPrefixes: Set<string>;
@@ -167,12 +182,18 @@ const startInDefaultMode = async (
   }
 };
 
-const sessionConfigOptions = (session: SessionState): SessionConfigOption[] =>
+const SAFE_TOOL_PERMISSIONS: readonly ToolPermission[] = ["strict"];
+
+const sessionConfigOptions = (
+  session: SessionState,
+  restrictedToolPermissions = false,
+): SessionConfigOption[] =>
   toV2ConfigOptions(session.v1ConfigOptions, session.availableModels, {
     defaultModel: session.defaultModel,
     requestedModel: session.requestedModel,
     requestedEffort: session.requestedEffort,
     toolPermission: session.pendingToolPermission ?? session.toolPermission,
+    ...(restrictedToolPermissions ? { allowedToolPermissions: SAFE_TOOL_PERMISSIONS } : {}),
   });
 
 const toRequestError = (error: unknown): RequestError => {
@@ -267,11 +288,54 @@ export function createAdapter(config: AdapterConfig) {
   // agy's model call between two steps often takes longer than 1.5 s, which flickered running/idle and let a queued
   // message go while agy still worked (CYC-290). No measured spread yet: the low end of 5-10 s, as a message sent in the window is refused.
   const autonomousIdleMs = config.autonomousIdleMs ?? 5_000;
-  const initialToolPermission: ToolPermission = isToolPermission(config.toolPermission)
+  const requiresPermissionGate = (config.denyRead?.length ?? 0) > 0 && !isOsDenyReadActive(config);
+  const requestedToolPermission: ToolPermission = isToolPermission(config.toolPermission)
     ? config.toolPermission
     : config.skipPermissions === true
       ? "always-proceed"
       : DEFAULT_TOOL_PERMISSION;
+  const autoApproveSafeCalls =
+    requiresPermissionGate && requestedToolPermission === "always-proceed";
+  const initialToolPermission: ToolPermission = requiresPermissionGate
+    ? "strict"
+    : requestedToolPermission;
+  const configOptionsOf = (session: SessionState): SessionConfigOption[] =>
+    sessionConfigOptions(session, requiresPermissionGate);
+  const payloadMatchesDeny = (
+    session: SessionState,
+    payload: V1ToolCallPayload,
+    fallbackName?: string,
+  ): boolean => {
+    const name = payload.name ?? fallbackName;
+    if (
+      payload.locations?.length &&
+      isDeniedToolCall(
+        { name, locations: payload.locations, cwd: session.launch.cwd, home: config.env.HOME },
+        config.denyRead,
+      )
+    ) {
+      return true;
+    }
+    if (
+      payload.rawInput !== undefined &&
+      isDeniedToolCall(
+        { name, input: payload.rawInput, cwd: session.launch.cwd, home: config.env.HOME },
+        config.denyRead,
+      )
+    ) {
+      return true;
+    }
+    if (
+      payload.args !== undefined &&
+      isDeniedToolCall(
+        { name, input: payload.args, cwd: session.launch.cwd, home: config.env.HOME },
+        config.denyRead,
+      )
+    ) {
+      return true;
+    }
+    return false;
+  };
   const settingsPathOf = (): string => {
     const home = config.env.HOME;
     if (!home || !isAbsolute(home)) {
@@ -482,7 +546,7 @@ export function createAdapter(config: AdapterConfig) {
     }
 
     if (update.sessionUpdate === "config_option_update") {
-      const before = JSON.stringify(sessionConfigOptions(session));
+      const before = JSON.stringify(configOptionsOf(session));
       session.v1ConfigOptions = update.configOptions as V1ConfigOption[];
       const thought = currentOption(session.v1ConfigOptions, "thought_level");
       if (
@@ -493,7 +557,7 @@ export function createAdapter(config: AdapterConfig) {
         session.requestedEffort = "default";
       }
       // A set_config_option of ours ends with its own update; an echo of nothing new is not said again.
-      const configOptions = sessionConfigOptions(session);
+      const configOptions = configOptionsOf(session);
       if (session.configInFlight === 0 && JSON.stringify(configOptions) !== before) {
         emitUpdate(session, {
           sessionUpdate: "config_option_update",
@@ -511,7 +575,7 @@ export function createAdapter(config: AdapterConfig) {
         );
         emitUpdate(session, {
           sessionUpdate: "config_option_update",
-          configOptions: sessionConfigOptions(session),
+          configOptions: configOptionsOf(session),
         } as SessionUpdate);
       }
       return;
@@ -526,7 +590,7 @@ export function createAdapter(config: AdapterConfig) {
       const status = (update as { status?: string }).status;
       const payload = update as V1ToolCallPayload;
       if (toolId) {
-        const known = session.calls.get(toolId) ?? {};
+        const known = session.calls.get(toolId) ?? { denied: false };
         // agy sends a started call back to pending while it checks it and waits to be allowed: never shown going back.
         // A request waiting for the person is already shown on the call by the permission dialog.
         if (status === "pending" && known.status === "in_progress") {
@@ -537,6 +601,7 @@ export function createAdapter(config: AdapterConfig) {
           name: payload.name ?? known.name,
           input: payload.rawInput ?? known.input,
           status: shownStatus ?? known.status,
+          denied: known.denied || payloadMatchesDeny(session, payload, known.name),
         });
       }
       if (session.turn && toolId) {
@@ -655,8 +720,26 @@ export function createAdapter(config: AdapterConfig) {
       const signal = turn.approvals.signal;
       if (signal.aborted) return { outcome: { outcome: "cancelled" } };
 
-      // Said "always allow" for this earlier in the session: answered here, the person is not asked again.
+      const knownCall = session.calls.get(req.toolCall.toolCallId);
+      if (knownCall?.denied || payloadMatchesDeny(session, req.toolCall, knownCall?.name)) {
+        if (turn.autonomous) scheduleAutonomousIdle(session, turn);
+        const reject =
+          req.options.find((o) => o.kind === "reject_once") ??
+          req.options.find((o) => o.kind === "reject_always");
+        return reject
+          ? { outcome: { outcome: "selected", optionId: reject.optionId } }
+          : { outcome: { outcome: "cancelled" } };
+      }
+
       const allowOnce = req.options.find((o) => o.kind === "allow_once");
+      if (autoApproveSafeCalls && allowOnce !== undefined) {
+        if (turn.autonomous) scheduleAutonomousIdle(session, turn);
+        return {
+          outcome: { outcome: "selected", optionId: allowOnce.optionId },
+        };
+      }
+
+      // Said "always allow" for this earlier in the session: answered here, the person is not asked again.
       const rule = permissionRule(session, req);
       if (allowOnce !== undefined && rule !== undefined && ruleAllowed(session, rule)) {
         if (turn.autonomous) scheduleAutonomousIdle(session, turn);
@@ -904,7 +987,7 @@ export function createAdapter(config: AdapterConfig) {
       session.pendingToolPermission = undefined;
       emitUpdate(session, {
         sessionUpdate: "config_option_update",
-        configOptions: sessionConfigOptions(session),
+        configOptions: configOptionsOf(session),
       } as SessionUpdate);
       throw toRequestError(error);
     }
@@ -986,7 +1069,7 @@ export function createAdapter(config: AdapterConfig) {
         launch: launchOf(params, mcpServers, meta),
       };
       sessions.set(state.id, state);
-      const configOptions: SessionConfigOption[] = sessionConfigOptions(state);
+      const configOptions: SessionConfigOption[] = configOptionsOf(state);
       const tier = (created._meta as { antigravity?: { tier?: unknown } } | undefined)?.antigravity
         ?.tier;
       return {
@@ -1086,7 +1169,7 @@ export function createAdapter(config: AdapterConfig) {
         } as SessionUpdate,
       });
 
-      const configOptions: SessionConfigOption[] = sessionConfigOptions(state);
+      const configOptions: SessionConfigOption[] = configOptionsOf(state);
       const tier = (response._meta as { antigravity?: { tier?: unknown } } | undefined)?.antigravity
         ?.tier;
       const responseMeta: Record<string, unknown> = {};
@@ -1112,7 +1195,7 @@ export function createAdapter(config: AdapterConfig) {
       });
 
       session.configInFlight += 1;
-      const before = JSON.stringify(sessionConfigOptions(session));
+      const before = JSON.stringify(configOptionsOf(session));
       try {
         const applyV1 = async (configId: string, value: string) => {
           // Already what agy has: nothing to send.
@@ -1138,6 +1221,12 @@ export function createAdapter(config: AdapterConfig) {
         } else if (params.configId === "toolPermission") {
           if (!isToolPermission(params.value)) {
             throw new RequestError(-32602, `Unknown tool permission: ${params.value}`);
+          }
+          if (requiresPermissionGate && params.value !== "strict") {
+            throw new RequestError(
+              -32602,
+              "Protected files require strict tool approval when OS sandbox deny is unavailable",
+            );
           }
           if (session.turn) {
             // agy's worker is rebuilt to change this, which cannot happen under a running turn.
@@ -1199,7 +1288,7 @@ export function createAdapter(config: AdapterConfig) {
         session.configInFlight -= 1;
       }
 
-      const configOptions = sessionConfigOptions(session);
+      const configOptions = configOptionsOf(session);
       if (JSON.stringify(configOptions) !== before) {
         emitUpdate(session, {
           sessionUpdate: "config_option_update",
