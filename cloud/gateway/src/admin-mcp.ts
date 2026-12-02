@@ -1,659 +1,285 @@
 import { z } from "zod";
-import type { Authenticator } from "./auth.ts";
-import {
-  configFileOf,
-  DEFAULT_PLAN_URL,
-  type LoopControlPlane,
-  PROJECT_KEY_PATTERN,
-} from "./loop-control.ts";
-import { sha256Hex } from "./oidc-broker.ts";
-import type {
-  GatewayStore,
-  GatewayTokenRecord,
-  GuardError,
-  ProjectInput,
-  ProjectRecord,
-} from "./store/types.ts";
+import { type Authenticator, requireAuth } from "./auth.ts";
+import * as H from "./http.ts";
+import * as LC from "./loop-control.ts";
+import type * as T from "./store/types.ts";
 import { EXECUTOR_TOKEN_SCOPE, generateGatewayToken } from "./tokens.ts";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
-
-const noStore = { "cache-control": "no-store" };
-const json = (status: number, body: unknown, extra: Record<string, string> = {}) =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json", ...noStore, ...extra },
-  });
-
-const RpcRequest = z.object({
-  jsonrpc: z.literal("2.0"),
-  id: z.union([z.string(), z.number(), z.null()]).optional(),
-  method: z.string(),
-  params: z.unknown().optional(),
-});
-
-const Status = z.enum(["active", "disabled"]);
-const Role = z.enum(["admin", "member"]);
-const Id = z.number().int().positive();
-/** An itsaplan project key: `CYC`, or `<team>.KEY` when the bare key is ambiguous. */
-const ProjectKey = z
-  .string()
-  .trim()
-  .regex(PROJECT_KEY_PATTERN, "not an itsaplan project key")
-  .max(64);
+export type AdminMcp = { handle(req: Request, path: string): Promise<Response | null> };
+type Out = { result: unknown; isError?: boolean };
+const [o, trim] = [z.object, (n: number) => z.string().trim().min(1).max(n)];
+const [Status, Role] = [z.enum(["active", "disabled"]), z.enum(["admin", "member"])];
 const Forge = z.enum(["github", "gitlab"]);
-const Secret = z.string().trim().min(1).max(4096);
-const Settings = z.record(z.string(), z.unknown());
-const SETTINGS_HELP =
-  "settings: every other loop setting as written in a loop.json entry (devAgent, qaAgent, reviewAgent, models and efforts, workers, research, design, planning, prReview, operator, concurrency, tuning, daemonUpdateHoldMinutes, autoLabel, featureType, bugType, repo.mergeMethod, repo.ciChecks); left out means the defaults.";
-
-type Tool = {
-  name: string;
-  description: string;
-  schema: z.ZodType;
-  inputSchema: Record<string, unknown>;
-};
-
-const defineTool = <S extends z.ZodType>(name: string, description: string, schema: S): Tool => ({
-  name,
-  description,
-  schema,
-  inputSchema: z.toJSONSchema(schema, { io: "input" }) as Record<string, unknown>,
+const Key = z.string().trim().regex(LC.PROJECT_KEY_PATTERN, "not an itsaplan project key").max(64);
+const [Secret, S1, S100, S200] = [trim(4096), z.string().min(1), trim(100), trim(200).optional()];
+const CRepo = o({ forge: Forge, url: trim(500), defaultBranch: S200, token: Secret.optional() });
+const URepo = CRepo.partial().extend({ token: Secret.nullable().optional() }).optional();
+const PBase = o({ key: Key, name: S100, planKey: Secret, planUrl: z.url().optional() });
+const CreateProj = PBase.extend({
+  repo: CRepo,
+  settings: z.record(z.string(), z.unknown()).optional(),
 });
-
-const TOOLS = {
-  list_users: defineTool(
-    "list_users",
-    "List users with role, status, number of active gateway tokens and last seen time. Optional filters: status, q (substring of email or name).",
-    z.object({ status: Status.optional(), q: z.string().max(200).optional() }),
-  ),
-  set_user_status: defineTool(
-    "set_user_status",
-    "Enable (active) or disable a user. Disabling also revokes all of the user's login sessions and gateway tokens. The last active admin cannot be disabled.",
-    z.object({ userId: z.string().min(1), status: Status }),
-  ),
-  set_user_role: defineTool(
-    "set_user_role",
-    "Set a user's role to admin or member. The last active admin cannot be demoted.",
-    z.object({ userId: z.string().min(1), role: Role }),
-  ),
-  list_tokens: defineTool(
-    "list_tokens",
-    "List gateway tokens (metadata only, never plaintext or hash). Optional: userId, includeRevoked (default false).",
-    z.object({ userId: z.string().min(1).optional(), includeRevoked: z.boolean().optional() }),
-  ),
-  revoke_token: defineTool(
-    "revoke_token",
-    "Revoke any gateway token by its numeric id.",
-    z.object({ tokenId: Id }),
-  ),
-  revoke_user_tokens: defineTool(
-    "revoke_user_tokens",
-    "Revoke all active gateway tokens and login sessions of one user.",
-    z.object({ userId: z.string().min(1) }),
-  ),
-  list_audit_logs: defineTool(
-    "list_audit_logs",
-    "Query recent audit logs, newest first. Optional: userId (actor), action, limit (default 50, max 200).",
-    z.object({
-      userId: z.string().min(1).optional(),
-      action: z.string().min(1).optional(),
-      limit: z.number().int().min(1).max(200).optional(),
-    }),
-  ),
-  mint_executor_token: defineTool(
-    "mint_executor_token",
-    "Mint a privileged loop:executor gateway token for an executor daemon. Replaces any existing active token of the calling admin with the same label.",
-    z.object({ label: z.string().trim().min(1).max(100) }),
-  ),
-  list_executors: defineTool(
-    "list_executors",
-    "List loop:executor tokens with owner eligibility and connection status (metadata only, never plaintext or hash). Optional: includeRevoked (default false).",
-    z.object({ includeRevoked: z.boolean().optional() }),
-  ),
-  list_projects: defineTool(
-    "list_projects",
-    "List Projects with their itsaplan link, repository, settings, members and whether the Loop is running them. Never returns the itsaplan key or the repository token, only whether they are set.",
-    z.object({}),
-  ),
-  create_project: defineTool(
-    "create_project",
-    `Link an existing itsaplan project as a Cycle Project; the Loop starts running it at once. key is the itsaplan project key. planKey is an itsaplan API key for that project (kept on the server, never returned). repo.token is required for GitLab. ${SETTINGS_HELP}`,
-    z.object({
-      key: ProjectKey,
-      name: z.string().trim().min(1).max(100),
-      planKey: Secret,
-      planUrl: z.url().optional(),
-      repo: z.object({
-        forge: Forge,
-        url: z.string().trim().min(1).max(500),
-        defaultBranch: z.string().trim().min(1).max(200).optional(),
-        token: Secret.optional(),
-      }),
-      settings: Settings.optional(),
-    }),
-  ),
-  update_project: defineTool(
-    "update_project",
-    `Change a Project. Only the fields given change; settings, when given, replaces the whole settings object (read it with list_projects first). repo.token: null removes it. The Loop picks up a change when the Project's current step ends; a change to settings.tuning only applies from the next step without a restart. ${SETTINGS_HELP}`,
-    z.object({
-      key: ProjectKey,
-      name: z.string().trim().min(1).max(100).optional(),
-      planKey: Secret.optional(),
-      planUrl: z.url().optional(),
-      repo: z
-        .object({
-          forge: Forge.optional(),
-          url: z.string().trim().min(1).max(500).optional(),
-          defaultBranch: z.string().trim().min(1).max(200).optional(),
-          token: Secret.nullable().optional(),
-        })
-        .optional(),
-      settings: Settings.optional(),
-    }),
-  ),
-  delete_project: defineTool(
-    "delete_project",
-    "Remove a Project and its members from Cycle. The Loop stops it when its current step ends. The itsaplan project and the Loop's run history are kept; creating the same key again picks the history up.",
-    z.object({ key: ProjectKey }),
-  ),
-  add_project_member: defineTool(
-    "add_project_member",
-    "Let a user see a Project (its board, runs and timeline). Admins see every Project without being members.",
-    z.object({ key: ProjectKey, userId: z.string().min(1) }),
-  ),
-  remove_project_member: defineTool(
-    "remove_project_member",
-    "Stop a user from seeing a Project. Takes effect on their next request.",
-    z.object({ key: ProjectKey, userId: z.string().min(1) }),
-  ),
+const UpdateProj = CreateProj.partial().extend({ key: Key, repo: URepo });
+const Lim = z.number().int().min(1).max(200).optional();
+const TokFilter = o({ userId: S1.optional(), includeRevoked: z.boolean().optional() });
+const AudFilter = o({ userId: S1.optional(), action: S1.optional(), limit: Lim });
+const DEFS = {
+  list_users: [o({ status: Status.optional(), q: z.string().max(200).optional() }), "List users"],
+  set_user_status: [o({ userId: S1, status: Status }), "Set user status"],
+  set_user_role: [o({ userId: S1, role: Role }), "Set user role"],
+  list_tokens: [TokFilter, "List tokens"],
+  revoke_token: [o({ tokenId: z.number().int().positive() }), "Revoke token by id"],
+  revoke_user_tokens: [o({ userId: S1 }), "Revoke user tokens and sessions"],
+  list_audit_logs: [AudFilter, "List audit logs"],
+  mint_executor_token: [o({ label: S100 }), "Mint loop:executor token"],
+  list_executors: [o({ includeRevoked: z.boolean().optional() }), "List executors"],
+  list_projects: [o({}), "List Cycle Projects"],
+  create_project: [CreateProj, "Create Cycle Project"],
+  update_project: [UpdateProj, "Update Cycle Project"],
+  delete_project: [o({ key: Key }), "Delete Cycle Project"],
+  add_project_member: [o({ key: Key, userId: S1 }), "Add Project member"],
+  remove_project_member: [o({ key: Key, userId: S1 }), "Remove Project member"],
 } as const;
-
-type ToolName = keyof typeof TOOLS;
-
-/** Checks a Project the way the Loop will read it; the message never holds the keys. */
-const checkProject = (input: ProjectInput): string | null => {
-  try {
-    configFileOf(input);
-    return null;
-  } catch (error) {
-    return error instanceof Error ? error.message : "invalid project";
-  }
+type Name = keyof typeof DEFS;
+type Args<K extends Name> = z.infer<(typeof DEFS)[K][0]>;
+const toSchema = (n: Name) => z.toJSONSchema(DEFS[n][0], { io: "input" });
+const TOOLS = (Object.keys(DEFS) as Name[]).map((n) => ({
+  name: n,
+  description: DEFS[n][1],
+  inputSchema: toSchema(n),
+}));
+const tokMeta = ({ tokenHash: _h, ...r }: T.GatewayTokenRecord) => r;
+const LAST_ADM = "refused: this would leave the gateway without an active admin";
+const guardMsg = (g: T.GuardError, id: string) =>
+  g === "not_found" ? `user ${id} not found` : LAST_ADM;
+const buildProj = (a: Args<"update_project">, cur?: T.ProjectRecord): T.ProjectInput => {
+  const [r, cr] = [a.repo, cur?.repo];
+  const token = r?.token === undefined ? (cr?.token ?? null) : r.token;
+  const [forge, br] = [
+    r?.forge ?? cr?.forge ?? "github",
+    r?.defaultBranch ?? cr?.defaultBranch ?? "main",
+  ];
+  const repo = { forge, url: r?.url ?? cr?.url ?? "", defaultBranch: br, token };
+  const [name, planKey] = [a.name ?? cur?.name ?? a.key, a.planKey ?? cur?.planKey ?? ""];
+  const planUrl = a.planUrl ?? cur?.planUrl ?? LC.DEFAULT_PLAN_URL;
+  return { key: a.key, name, planKey, planUrl, repo, settings: a.settings ?? cur?.settings ?? {} };
 };
-
-const tokenMeta = (t: GatewayTokenRecord) => ({
-  id: t.id,
-  userId: t.userId,
-  label: t.label,
-  scopes: t.scopes,
-  createdAt: t.createdAt,
-  lastUsedAt: t.lastUsedAt,
-  revokedAt: t.revokedAt,
-});
-
-const guardMessage = (g: GuardError, userId: string) =>
-  g === "not_found"
-    ? `user ${userId} not found`
-    : "refused: this would leave the gateway without an active admin";
-
-export type AdminMcp = {
-  /** `path` has the base path stripped. Null when it is not /mcp. */
-  handle(request: Request, path: string): Promise<Response | null>;
-};
-
-export function createAdminMcp(deps: {
-  store: GatewayStore;
-  auth: Authenticator;
-  listConnectedExecutors?: () => readonly {
-    tokenId: number;
-    connectedAt: string;
-    queued?: boolean;
-  }[];
-  listDegradedProjects?: () => readonly { projectKey: string; reason: string; at: string }[];
-  loop?: Pick<LoopControlPlane, "projectsChanged" | "runningProjects" | "degradedProjects">;
-}): AdminMcp {
+type LiveExec = { tokenId: number; connectedAt: string; queued?: boolean };
+type LoopK = "projectsChanged" | "runningProjects" | "degradedProjects";
+type Mcp0 = { store: T.GatewayStore; auth: Authenticator; loop?: Pick<LC.LoopControlPlane, LoopK> };
+type Mcp1 = { listConnectedExecutors?: () => readonly LiveExec[]; onMutate?: () => void };
+type McpDeps = Mcp0 & Mcp1 & { listDegradedProjects?: () => readonly LC.DegradedProject[] };
+export function createAdminMcp(deps: McpDeps): AdminMcp {
   const { store, auth } = deps;
-
-  /** What an admin sees of a Project: never the itsaplan key or the repository token. */
-  const projectView = (p: ProjectRecord) => {
-    const running = new Set(deps.loop?.runningProjects() ?? []);
-    const degraded = deps.loop?.degradedProjects().find((d) => d.projectKey === p.key);
-    return {
-      key: p.key,
-      name: p.name,
-      planUrl: p.planUrl,
-      hasPlanKey: p.planKey !== "",
-      repo: {
-        forge: p.repo.forge,
-        url: p.repo.url,
-        defaultBranch: p.repo.defaultBranch,
-        hasToken: p.repo.token !== null,
-      },
-      settings: p.settings,
-      members: store.listProjectMembers(p.key).map((m) => {
-        const user = store.getUserById(m.userId);
-        return { userId: m.userId, email: user?.email ?? null, name: user?.name ?? null };
-      }),
-      running: running.has(p.key),
-      ...(degraded !== undefined ? { problem: degraded.reason, problemAt: degraded.at } : {}),
-      createdAt: p.createdAt,
-      updatedAt: p.updatedAt,
-    };
+  const ok = (result: unknown): Out => ({ result });
+  const fail = (error: string): Out => ({ result: { error }, isError: true });
+  let notifyProj: string | undefined;
+  const audit = (
+    act: string,
+    action: string,
+    t: string,
+    id: string,
+    m?: Record<string, unknown>,
+  ) => {
+    const ex = m ? { meta: m } : {};
+    store.addAuditLog({ actorUserId: act, action, targetType: t, targetId: id, ...ex });
   };
-
-  type Outcome = { result: unknown; isError?: boolean };
-  const fail = (message: string): Outcome => ({ result: { error: message }, isError: true });
-
-  const run = (name: ToolName, args: unknown, actor: string): Outcome => {
-    switch (name) {
-      case "list_users": {
-        const a = TOOLS.list_users.schema.parse(args) as {
-          status?: "active" | "disabled";
-          q?: string;
-        };
-        return {
-          result: {
-            users: store.listUsers(a).map((u) => ({
-              id: u.id,
-              email: u.email,
-              name: u.name,
-              role: u.role,
-              status: u.status,
-              activeTokenCount: u.activeTokenCount,
-              lastSeenAt: u.lastSeenAt,
-              createdAt: u.createdAt,
-            })),
-          },
-        };
-      }
-      case "set_user_status": {
-        const a = TOOLS.set_user_status.schema.parse(args) as {
-          userId: string;
-          status: "active" | "disabled";
-        };
-        const r = store.setUserStatus(a.userId, a.status);
-        if (typeof r === "string") return fail(guardMessage(r, a.userId));
-        store.addAuditLog({
-          actorUserId: actor,
-          action: "user.status_set",
-          targetType: "user",
-          targetId: a.userId,
-          meta: {
-            status: a.status,
-            revokedSessions: r.revokedSessions,
-            revokedTokens: r.revokedTokens,
-          },
-        });
-        return {
-          result: {
-            id: r.user.id,
-            status: r.user.status,
-            revokedSessions: r.revokedSessions,
-            revokedTokens: r.revokedTokens,
-          },
-        };
-      }
-      case "set_user_role": {
-        const a = TOOLS.set_user_role.schema.parse(args) as {
-          userId: string;
-          role: "admin" | "member";
-        };
-        const r = store.setUserRole(a.userId, a.role);
-        if (typeof r === "string") return fail(guardMessage(r, a.userId));
-        store.addAuditLog({
-          actorUserId: actor,
-          action: "user.role_set",
-          targetType: "user",
-          targetId: a.userId,
-          meta: { role: a.role },
-        });
-        return { result: { id: r.id, role: r.role } };
-      }
-      case "list_tokens": {
-        const a = TOOLS.list_tokens.schema.parse(args) as {
-          userId?: string;
-          includeRevoked?: boolean;
-        };
-        return {
-          result: {
-            tokens: store
-              .listGatewayTokens({
-                ...(a.userId ? { userId: a.userId } : {}),
-                includeRevoked: a.includeRevoked ?? false,
-              })
-              .map(tokenMeta),
-          },
-        };
-      }
-      case "revoke_token": {
-        const a = TOOLS.revoke_token.schema.parse(args) as { tokenId: number };
-        const existing = store.getGatewayToken(a.tokenId);
-        if (!store.revokeGatewayToken(a.tokenId))
-          return fail(`token ${a.tokenId} not found or already revoked`);
-        store.addAuditLog({
-          actorUserId: actor,
-          action: "token.revoked",
-          targetType: "gateway_token",
-          targetId: String(a.tokenId),
-          meta: { byAdmin: true, ownerUserId: existing?.userId ?? null },
-        });
-        return { result: { tokenId: a.tokenId, revoked: true } };
-      }
-      case "revoke_user_tokens": {
-        const a = TOOLS.revoke_user_tokens.schema.parse(args) as { userId: string };
-        if (!store.getUserById(a.userId)) return fail(`user ${a.userId} not found`);
-        const revokedTokens = store.revokeUserGatewayTokens(a.userId);
-        const revokedSessions = store.revokeUserSessions(a.userId);
-        store.addAuditLog({
-          actorUserId: actor,
-          action: "user.tokens_revoked",
-          targetType: "user",
-          targetId: a.userId,
-          meta: { revokedTokens, revokedSessions },
-        });
-        return { result: { userId: a.userId, revokedTokens, revokedSessions } };
-      }
-      case "list_audit_logs": {
-        const a = TOOLS.list_audit_logs.schema.parse(args) as {
-          userId?: string;
-          action?: string;
-          limit?: number;
-        };
-        return { result: { logs: store.listAuditLogs({ ...a, limit: a.limit ?? 50 }) } };
-      }
-      case "mint_executor_token": {
-        const a = TOOLS.mint_executor_token.schema.parse(args) as { label: string };
-        const token = generateGatewayToken();
-        const { token: record, revokedCount } = store.mintGatewayTokenReplacingLabel({
-          userId: actor,
-          label: a.label,
-          tokenHash: sha256Hex(token),
-          scopes: [EXECUTOR_TOKEN_SCOPE],
-        });
-        store.addAuditLog({
-          actorUserId: actor,
-          action: "token.executor_minted",
-          targetType: "gateway_token",
-          targetId: String(record.id),
-          meta: { label: record.label, scopes: record.scopes, replaced: revokedCount },
-        });
-        return {
-          result: {
-            id: record.id,
-            label: record.label,
-            token,
-            scopes: record.scopes,
-            createdAt: record.createdAt,
-            replaced: revokedCount,
-          },
-        };
-      }
-      case "list_executors": {
-        const a = TOOLS.list_executors.schema.parse(args) as { includeRevoked?: boolean };
-        const liveByTokenId = new Map(
-          (deps.listConnectedExecutors?.() ?? []).map((entry) => [entry.tokenId, entry]),
-        );
-        const owners = new Map<string, ReturnType<GatewayStore["getUserById"]>>();
-        const ownerOf = (userId: string) => {
-          if (!owners.has(userId)) owners.set(userId, store.getUserById(userId));
-          return owners.get(userId) ?? null;
-        };
-        const executors = store
-          .listGatewayTokens({ includeRevoked: a.includeRevoked ?? false })
-          .filter((t) => t.scopes.includes(EXECUTOR_TOKEN_SCOPE))
-          .map((t) => {
-            const owner = ownerOf(t.userId);
-            const live = liveByTokenId.get(t.id);
-            return {
-              ...tokenMeta(t),
-              ownerEmail: owner?.email ?? null,
-              ownerRole: owner?.role ?? null,
-              ownerStatus: owner?.status ?? null,
-              eligible:
-                t.revokedAt === null && owner?.status === "active" && owner?.role === "admin",
-              connected: live !== undefined,
-              ...(live ? { connectedAt: live.connectedAt } : {}),
-              ...(live?.queued ? { queued: true } : {}),
-            };
-          });
-        return {
-          result: {
-            executors,
-            ...(deps.listDegradedProjects !== undefined
-              ? { degradedProjects: deps.listDegradedProjects() }
-              : {}),
-          },
-        };
-      }
-      case "list_projects": {
-        TOOLS.list_projects.schema.parse(args);
-        return { result: { projects: store.listProjects().map(projectView) } };
-      }
-      case "create_project": {
-        const a = TOOLS.create_project.schema.parse(args) as {
-          key: string;
-          name: string;
-          planKey: string;
-          planUrl?: string;
-          repo: { forge: "github" | "gitlab"; url: string; defaultBranch?: string; token?: string };
-          settings?: Record<string, unknown>;
-        };
-        const input: ProjectInput = {
-          key: a.key,
-          name: a.name,
-          planKey: a.planKey,
-          planUrl: a.planUrl ?? DEFAULT_PLAN_URL,
-          repo: {
-            forge: a.repo.forge,
-            url: a.repo.url,
-            defaultBranch: a.repo.defaultBranch ?? "main",
-            token: a.repo.token ?? null,
-          },
-          settings: a.settings ?? {},
-        };
-        const problem = checkProject(input);
-        if (problem !== null) return fail(problem);
-        const created = store.createProject(input);
-        if (created === "exists") return fail(`project ${a.key} already exists`);
-        store.addAuditLog({
-          actorUserId: actor,
-          action: "project.created",
-          targetType: "project",
-          targetId: a.key,
-          meta: { forge: input.repo.forge },
-        });
-        deps.loop?.projectsChanged(a.key);
-        return { result: projectView(created) };
-      }
-      case "update_project": {
-        const a = TOOLS.update_project.schema.parse(args) as {
-          key: string;
-          name?: string;
-          planKey?: string;
-          planUrl?: string;
-          repo?: {
-            forge?: "github" | "gitlab";
-            url?: string;
-            defaultBranch?: string;
-            token?: string | null;
-          };
-          settings?: Record<string, unknown>;
-        };
-        const current = store.getProject(a.key);
-        if (current === null) return fail(`project ${a.key} not found`);
-        const input: ProjectInput = {
-          key: current.key,
-          name: a.name ?? current.name,
-          planKey: a.planKey ?? current.planKey,
-          planUrl: a.planUrl ?? current.planUrl,
-          repo: {
-            forge: a.repo?.forge ?? current.repo.forge,
-            url: a.repo?.url ?? current.repo.url,
-            defaultBranch: a.repo?.defaultBranch ?? current.repo.defaultBranch,
-            token: a.repo?.token === undefined ? current.repo.token : a.repo.token,
-          },
-          settings: a.settings ?? current.settings,
-        };
-        const problem = checkProject(input);
-        if (problem !== null) return fail(problem);
-        const updated = store.updateProject(input);
-        if (updated === "not_found") return fail(`project ${a.key} not found`);
-        // Names of what changed, never the values: two of them are secrets.
-        const changed = [
-          ...(a.name !== undefined ? ["name"] : []),
-          ...(a.planKey !== undefined ? ["planKey"] : []),
-          ...(a.planUrl !== undefined ? ["planUrl"] : []),
-          ...Object.keys(a.repo ?? {}).map((k) => `repo.${k}`),
-          ...(a.settings !== undefined ? ["settings"] : []),
-        ];
-        store.addAuditLog({
-          actorUserId: actor,
-          action: "project.updated",
-          targetType: "project",
-          targetId: a.key,
-          meta: { changed },
-        });
-        deps.loop?.projectsChanged(a.key);
-        return { result: projectView(updated) };
-      }
-      case "delete_project": {
-        const a = TOOLS.delete_project.schema.parse(args) as { key: string };
-        if (!store.deleteProject(a.key)) return fail(`project ${a.key} not found`);
-        store.addAuditLog({
-          actorUserId: actor,
-          action: "project.deleted",
-          targetType: "project",
-          targetId: a.key,
-        });
-        deps.loop?.projectsChanged(a.key);
-        return { result: { key: a.key, deleted: true } };
-      }
-      case "add_project_member": {
-        const a = TOOLS.add_project_member.schema.parse(args) as { key: string; userId: string };
-        const r = store.addProjectMember(a.key, a.userId);
-        if (r === "project_not_found") return fail(`project ${a.key} not found`);
-        if (r === "user_not_found") return fail(`user ${a.userId} not found`);
-        store.addAuditLog({
-          actorUserId: actor,
-          action: "project.member_added",
-          targetType: "project",
-          targetId: a.key,
-          meta: { userId: a.userId },
-        });
-        return { result: { key: a.key, userId: a.userId, member: true } };
-      }
-      case "remove_project_member": {
-        const a = TOOLS.remove_project_member.schema.parse(args) as {
-          key: string;
-          userId: string;
-        };
-        if (store.getProject(a.key) === null) return fail(`project ${a.key} not found`);
-        if (!store.removeProjectMember(a.key, a.userId))
-          return fail(`user ${a.userId} is not a member of ${a.key}`);
-        store.addAuditLog({
-          actorUserId: actor,
-          action: "project.member_removed",
-          targetType: "project",
-          targetId: a.key,
-          meta: { userId: a.userId },
-        });
-        return { result: { key: a.key, userId: a.userId, member: false } };
-      }
-    }
+  const fmtProj = (
+    p: T.ProjectRecord,
+    m: T.ProjectMemberDetail[],
+    rSet: Set<string>,
+    g?: LC.DegradedProject,
+  ) => {
+    const { forge, url, defaultBranch, token } = p.repo;
+    const repo = { forge, url, defaultBranch, hasToken: token !== null };
+    const h = { key: p.key, name: p.name, planUrl: p.planUrl, hasPlanKey: p.planKey !== "", repo };
+    const d = g ? { problem: g.reason, problemAt: g.at } : {};
+    const ts = { createdAt: p.createdAt, updatedAt: p.updatedAt };
+    return { ...h, settings: p.settings, members: m, running: rSet.has(p.key), ...d, ...ts };
   };
-
-  const callTool = (params: unknown, actor: string) => {
-    const p = z.object({ name: z.string(), arguments: z.unknown().optional() }).safeParse(params);
-    if (!p.success) return { error: { code: -32602, message: "invalid params" } };
-    if (!Object.hasOwn(TOOLS, p.data.name))
-      return { error: { code: -32602, message: `unknown tool: ${p.data.name}` } };
-    let outcome: Outcome;
+  const viewProjs = (list: T.ProjectRecord[], key?: string) => {
+    const [m, rSet] = [
+      store.listProjectMemberDetails(key),
+      new Set(deps.loop?.runningProjects() ?? []),
+    ];
+    const deg = new Map((deps.loop?.degradedProjects() ?? []).map((d) => [d.projectKey, d]));
+    return list.map((p) => fmtProj(p, m.get(p.key) ?? [], rSet, deg.get(p.key)));
+  };
+  const saveProj = (
+    k: string,
+    act: string,
+    inp: T.ProjectInput,
+    isNew: boolean,
+    m: Record<string, unknown>,
+  ) => {
     try {
-      outcome = run(p.data.name as ToolName, p.data.arguments ?? {}, actor);
-    } catch (error) {
-      if (error instanceof z.ZodError) {
-        outcome = fail(
-          `invalid arguments: ${error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ")}`,
-        );
+      LC.configFileOf(inp);
+    } catch (e) {
+      return fail(H.errMsg(e));
+    }
+    const r = isNew ? store.createProject(inp) : store.updateProject(inp);
+    if (typeof r === "string")
+      return fail(`project ${k} ${r === "exists" ? "already exists" : "not found"}`);
+    audit(act, isNew ? "project.created" : "project.updated", "project", k, m);
+    notifyProj = k;
+    return ok(viewProjs([r], k)[0]);
+  };
+  const memOp = (a: { key: string; userId: string }, actor: string, add: boolean) => {
+    const r = add
+      ? store.addProjectMember(a.key, a.userId)
+      : !store.getProject(a.key)
+        ? "project_not_found"
+        : store.removeProjectMember(a.key, a.userId)
+          ? "ok"
+          : "not_member";
+    if (r === "project_not_found") return fail(`project ${a.key} not found`);
+    if (r === "user_not_found") return fail(`user ${a.userId} not found`);
+    if (r === "not_member") return fail(`user ${a.userId} is not a member of ${a.key}`);
+    const action = add ? "project.member_added" : "project.member_removed";
+    audit(actor, action, "project", a.key, { userId: a.userId });
+    return ok({ key: a.key, userId: a.userId, member: add });
+  };
+  const run: { [K in Name]: (a: Args<K>, actor: string) => Out } = {
+    list_users: (a) => {
+      const f = { ...(a.status ? { status: a.status } : {}), ...(a.q ? { q: a.q } : {}) };
+      return ok({ users: store.listUsers(f).map(({ updatedAt: _u, ...u }) => u) });
+    },
+    set_user_status: (a, actor) => {
+      const r = store.setUserStatus(a.userId, a.status);
+      if (typeof r === "string") return fail(guardMsg(r, a.userId));
+      const c = { revokedSessions: r.revokedSessions, revokedTokens: r.revokedTokens };
+      audit(actor, "user.status_set", "user", a.userId, { status: a.status, ...c });
+      return ok({ id: r.user.id, status: r.user.status, ...c });
+    },
+    set_user_role: (a, actor) => {
+      const r = store.setUserRole(a.userId, a.role);
+      if (typeof r === "string") return fail(guardMsg(r, a.userId));
+      audit(actor, "user.role_set", "user", a.userId, { role: a.role });
+      return ok({ id: r.id, role: r.role });
+    },
+    list_tokens: (a) => {
+      const uOpt = a.userId ? { userId: a.userId } : {};
+      const f = { ...uOpt, includeRevoked: a.includeRevoked ?? false };
+      return ok({ tokens: store.listGatewayTokens(f).map(tokMeta) });
+    },
+    revoke_token: (a, actor) => {
+      const prev = store.getGatewayToken(a.tokenId);
+      if (!store.revokeGatewayToken(a.tokenId))
+        return fail(`token ${a.tokenId} not found or already revoked`);
+      const m = { byAdmin: true, ownerUserId: prev?.userId ?? null };
+      audit(actor, "token.revoked", "gateway_token", String(a.tokenId), m);
+      return ok({ tokenId: a.tokenId, revoked: true });
+    },
+    revoke_user_tokens: (a, actor) => {
+      if (!store.getUserById(a.userId)) return fail(`user ${a.userId} not found`);
+      const [rt, rs] = [
+        store.revokeUserGatewayTokens(a.userId),
+        store.revokeUserSessions(a.userId),
+      ];
+      const c = { revokedTokens: rt, revokedSessions: rs };
+      audit(actor, "user.tokens_revoked", "user", a.userId, c);
+      return ok({ userId: a.userId, ...c });
+    },
+    list_audit_logs: (a) => {
+      const uOpt = a.userId ? { userId: a.userId } : {};
+      const f = { ...uOpt, ...(a.action ? { action: a.action } : {}), limit: a.limit ?? 50 };
+      return ok({ logs: store.listAuditLogs(f) });
+    },
+    mint_executor_token: (a, actor) => {
+      const [token, scopes] = [generateGatewayToken(), [EXECUTOR_TOKEN_SCOPE]];
+      const inp = { userId: actor, label: a.label, tokenHash: H.sha256Hex(token), scopes };
+      const m = store.mintGatewayTokenReplacingLabel(inp);
+      const meta = { label: m.token.label, scopes, replaced: m.revokedCount };
+      audit(actor, "token.executor_minted", "gateway_token", String(m.token.id), meta);
+      const { id, label, createdAt } = m.token;
+      return ok({ id, label, token, scopes, createdAt, replaced: m.revokedCount });
+    },
+    list_executors: (a) => {
+      const live = new Map((deps.listConnectedExecutors?.() ?? []).map((e) => [e.tokenId, e]));
+      const rows = store.listExecutorTokens(a.includeRevoked ?? false);
+      const executors = rows.map(({ tokenHash: _h, ...t }) => {
+        const l = live.get(t.id);
+        const cOpt = l ? { connectedAt: l.connectedAt, ...(l.queued ? { queued: true } : {}) } : {};
+        const okOwner = t.ownerStatus === "active" && t.ownerRole === "admin";
+        return {
+          ...t,
+          eligible: t.revokedAt === null && okOwner,
+          connected: l !== undefined,
+          ...cOpt,
+        };
+      });
+      const d = deps.listDegradedProjects ? { degradedProjects: deps.listDegradedProjects() } : {};
+      return ok({ executors, ...d });
+    },
+    list_projects: () => ok({ projects: viewProjs(store.listProjects()) }),
+    create_project: (a, actor) =>
+      saveProj(a.key, actor, buildProj(a), true, { forge: a.repo.forge }),
+    update_project: (a, actor) => {
+      const cur = store.getProject(a.key);
+      if (!cur) return fail(`project ${a.key} not found`);
+      const top = (["name", "planKey", "planUrl", "settings"] as const).filter(
+        (k) => a[k] !== undefined,
+      );
+      const changed = [...top, ...Object.keys(a.repo ?? {}).map((k) => `repo.${k}`)];
+      return saveProj(a.key, actor, buildProj(a, cur), false, { changed });
+    },
+    delete_project: (a, actor) => {
+      if (!store.deleteProject(a.key)) return fail(`project ${a.key} not found`);
+      audit(actor, "project.deleted", "project", a.key);
+      notifyProj = a.key;
+      return ok({ key: a.key, deleted: true });
+    },
+    add_project_member: (a, actor) => memOp(a, actor, true),
+    remove_project_member: (a, actor) => memOp(a, actor, false),
+  };
+  const callTool = (params: unknown, actor: string) => {
+    const p = o({ name: z.string(), arguments: z.unknown().optional() }).safeParse(params);
+    if (!p.success) return { error: { code: -32602, message: "invalid params" } };
+    if (!Object.hasOwn(DEFS, p.data.name))
+      return { error: { code: -32602, message: `unknown tool: ${p.data.name}` } };
+    const [name, isList] = [p.data.name as Name, p.data.name.startsWith("list_")];
+    notifyProj = undefined;
+    let out: Out;
+    try {
+      const parsed = DEFS[name][0].parse(p.data.arguments ?? {});
+      const invoke = () => (run[name] as (a: unknown, actor: string) => Out)(parsed, actor);
+      out = isList ? invoke() : store.transaction(invoke);
+    } catch (e) {
+      if (e instanceof z.ZodError) {
+        const msg = e.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ");
+        out = fail(`invalid arguments: ${msg}`);
       } else {
-        console.error("admin mcp tool failed", p.data.name);
-        outcome = fail("internal error");
+        console.error("admin mcp tool failed", name);
+        out = fail("internal error");
       }
     }
-    return {
-      result: {
-        content: [{ type: "text", text: JSON.stringify(outcome.result, null, 2) }],
-        ...(outcome.isError ? { isError: true } : {}),
-      },
-    };
+    if (!out.isError && notifyProj) deps.loop?.projectsChanged(notifyProj);
+    if (!out.isError && !isList) deps.onMutate?.();
+    const content = [{ type: "text", text: JSON.stringify(out.result, null, 2) }];
+    return { result: { content, ...(out.isError ? { isError: true } : {}) } };
   };
-
+  const serverInfo = { name: "cycle-gateway-admin", version: "0.1.0" };
+  const info = { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo };
+  const STATIC: Record<string, unknown> = {
+    initialize: info,
+    ping: {},
+    "tools/list": { tools: TOOLS },
+  };
   return {
-    async handle(request, path) {
+    async handle(req, path) {
       if (path !== "/mcp") return null;
-      if (request.method !== "POST")
-        return new Response(null, { status: 405, headers: { allow: "POST", ...noStore } });
-      const attempt = auth.authenticateDetailed(request);
-      if (!attempt.ok) {
-        if (attempt.reason === "forbidden_scope") return json(403, { error: "forbidden" });
-        return json(
-          401,
-          { error: "unauthorized" },
-          { "www-authenticate": 'Bearer realm="cycle-gateway"' },
-        );
-      }
-      const { ctx } = attempt;
-      if (ctx.user.role !== "admin") return json(403, { error: "forbidden" });
-
-      let raw: unknown;
-      try {
-        raw = await request.json();
-      } catch {
-        return json(400, {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32700, message: "parse error" },
-        });
-      }
-      const rpc = RpcRequest.safeParse(raw);
-      if (!rpc.success)
-        return json(400, {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32600, message: "invalid request" },
-        });
-      const { id, method, params } = rpc.data;
-      if (id === undefined) return new Response(null, { status: 202, headers: noStore });
-
-      const reply = (body: { result: unknown } | { error: { code: number; message: string } }) =>
-        json(200, { jsonrpc: "2.0", id, ...body });
-
-      switch (method) {
-        case "initialize":
-          return reply({
-            result: {
-              protocolVersion: MCP_PROTOCOL_VERSION,
-              capabilities: { tools: {} },
-              serverInfo: { name: "cycle-gateway-admin", version: "0.1.0" },
-            },
-          });
-        case "ping":
-          return reply({ result: {} });
-        case "tools/list":
-          return reply({
-            result: {
-              tools: Object.values(TOOLS).map((t) => ({
-                name: t.name,
-                description: t.description,
-                inputSchema: t.inputSchema,
-              })),
-            },
-          });
-        case "tools/call":
-          return reply(callTool(params, ctx.user.id));
-        default:
-          return reply({ error: { code: -32601, message: `method not found: ${method}` } });
-      }
+      if (req.method !== "POST") return H.methodNotAllowed("POST");
+      const ctx = requireAuth(req, auth, true);
+      if (ctx instanceof Response) return ctx;
+      const rpc = await H.parseJsonRpcRequest(req, 1024 * 1024);
+      if (rpc instanceof Response) return rpc;
+      if (rpc.id === undefined) return H.empty(202);
+      const reply = (b: { result: unknown } | { error: { code: number; message: string } }) =>
+        H.json(200, { jsonrpc: "2.0", id: rpc.id, ...b });
+      if (Object.hasOwn(STATIC, rpc.method)) return reply({ result: STATIC[rpc.method] });
+      if (rpc.method === "tools/call") return reply(callTool(rpc.params, ctx.user.id));
+      return reply({ error: { code: -32601, message: `method not found: ${rpc.method}` } });
     },
   };
 }

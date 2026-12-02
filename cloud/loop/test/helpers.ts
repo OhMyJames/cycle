@@ -1,4 +1,8 @@
+import type { TaskNode } from "../src/graph.ts";
+import type { Forge } from "../src/ports/forge.ts";
 import type { Tracker } from "../src/ports/tracker.ts";
+import type { Workspace } from "../src/ports/workspace.ts";
+import { type DevState, type RunCommon, type RunRecord, RunRecordSchema } from "../src/store.ts";
 import {
   type Config,
   type DocumentEntry,
@@ -493,3 +497,133 @@ export const makeExec =
     if (argv[0] === "bun" && argv[1] === "test") return result(" 3 pass\n 0 fail\n");
     return result("");
   };
+
+export const runRecord = (
+  over: Partial<RunCommon> & {
+    kind?: RunRecord["kind"];
+    dev?: Partial<DevState>;
+    research?: Extract<RunRecord, { kind: "research" }>["research"];
+  } = {},
+): RunRecord => {
+  const { dev, research, kind = "dev", ...common } = over;
+  const key = common.key ?? "CYC-1";
+  const num = common.issueNumber ?? (Number(key.slice(key.lastIndexOf("-") + 1)) || 1);
+  return RunRecordSchema.parse({
+    key,
+    kind,
+    issueId: num,
+    issueNumber: num,
+    title: "title",
+    phase: "dev",
+    round: 0,
+    worktree: WT,
+    localBranch: `worktree-auto/cyc-${num}`,
+    remoteBranch: `auto/cyc-${num}`,
+    devSessionId: "dev-1",
+    qaSessionId: null,
+    replacedSessions: [],
+    blockedReason: null,
+    resumeFrom: null,
+    findings: null,
+    cleanedAt: null,
+    cleanupNote: null,
+    startedAt: "2026-11-25T00:00:00.000Z",
+    updatedAt: "2026-11-25T00:00:00.000Z",
+    ...common,
+    ...(kind === "dev" ? { dev: dev ?? {} } : { research }),
+  });
+};
+
+export const taskNode = (
+  over: Partial<TaskNode> & Pick<TaskNode, "id" | "position">,
+): TaskNode => ({
+  origin: "planned",
+  role: "dev",
+  title: over.id,
+  goal: over.id,
+  dependsOn: [],
+  filesHint: [],
+  verify: ["bun run check"],
+  status: "pending",
+  sessionId: null,
+  commitSha: null,
+  rounds: 0,
+  lastError: null,
+  summary: null,
+  verdict: null,
+  report: null,
+  inputs: [],
+  artifacts: [],
+  verdictRef: null,
+  startedAt: null,
+  finishedAt: null,
+  ...over,
+});
+
+export const stubWorkspace = (over: Partial<Workspace> = {}): Workspace => ({
+  fetchMain: async () => ({ code: 0, output: "", timedOut: false }),
+  push: async () => ({ code: 0, output: "", timedOut: false }),
+  fetchPrBranch: async () => ({ code: 0, output: "", timedOut: false }),
+  head: async () => ({ ok: true, sha: "a".repeat(40) }),
+  diff: async () => "",
+  changedFiles: async () => [],
+  log: async () => "",
+  commitSubjects: async () => "",
+  snapshot: async () => "clean",
+  status: async () => ({ ok: true, porcelain: "" }),
+  checkpoint: async () => {},
+  mergeInProgress: async () => false,
+  mergeMain: async () => ({ ok: true }),
+  abortMerge: async () => ({ ok: true }),
+  resetHard: async () => ({ ok: true }),
+  isAncestor: async () => true,
+  unmergedFiles: async () => [],
+  theirCommits: async () => [],
+  conflictMarkers: async () => ({ kind: "clean" }),
+  stage: async () => {},
+  commitMerge: async () => ({ ok: true }),
+  conflictProbe: async () => [],
+  install: async () => ({ ok: true }),
+  nodeModulesDirs: async () => ({ ok: true, dirs: [] }),
+  releaseNodeModules: async () => ({ ok: true }),
+  freeKb: async () => 1000,
+  remove: async () => "removed",
+  configClean: async () => ({ ok: true }),
+  ...over,
+});
+
+export const stubForge = (over: Partial<Forge> = {}): Forge => ({
+  prFor: async () => ({ ok: false, error: "none" }),
+  createPr: async () => ({ ok: true, url: "https://github.com/o/r/pull/42" }),
+  editPr: async () => ({ ok: true }),
+  prState: async () => ({ ok: true, state: "MERGED" }),
+  prMergeStatus: async () => ({ ok: true, status: "merged" }),
+  ciStatus: async () => ({
+    ok: true,
+    status: {
+      state: "passed",
+      headSha: "a".repeat(40),
+      checks: [],
+      failed: [],
+      pending: [],
+    },
+  }),
+  failedLogs: async () => "",
+  rerunFailed: async () => ({ ok: true, runIds: [] }),
+  comment: async () => ({ ok: true }),
+  autoMerge: async () => ({ ok: true }),
+  autoMergeOn: async () => ({ ok: true, enabled: true }),
+  changedPaths: async () => ({ ok: true, paths: [] }),
+  openPrs: async () => ({ ok: true, prs: [] }),
+  authorPermission: async () => ({ ok: true, permission: "write" }),
+  mergeAt: async () => ({ ok: true }),
+  prHead: async () => ({
+    ok: true,
+    sha: "a".repeat(40),
+    state: "OPEN",
+    isDraft: false,
+    baseBranch: "main",
+  }),
+  cancelPipeline: async () => ({ ok: true }),
+  ...over,
+});

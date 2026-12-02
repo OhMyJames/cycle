@@ -18,11 +18,10 @@ import {
   LoopTicketsActResultSchema,
 } from "@cycle/protocol/loop";
 import { type ApiTracker, type LoopApi, LoopApiHandler, sessionOfId } from "../src/api.ts";
-import { type Config, ConfigSchema } from "../src/config.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { toIssue } from "../src/plan-mcp.ts";
-import type { StateDirOf } from "../src/runs.ts";
-import { answerLoopMessage } from "../src/server.ts";
+import type { StateDirOf } from "../src/server.ts";
+import { answerLoopMessage, type Config, ConfigSchema } from "../src/server.ts";
 import { computeStats } from "../src/stats.ts";
 import { type RunRecord, RunRecordSchema } from "../src/store.ts";
 import type { Issue, IssueComment } from "../src/types.ts";

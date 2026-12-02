@@ -14,6 +14,7 @@ import {
   LeftRequests,
   type RecordEvent,
   readOnlyMode,
+  SharedDaemonClient,
 } from "../src/ports/sessions.ts";
 import type { SessionRole } from "../src/types.ts";
 
@@ -49,7 +50,7 @@ const setup = async (
     listenUnix({ path: socket, onConnection: ({ stream }) => void daemon.accept(stream) });
   let server = await listen();
   const sessions = new DaemonSessions(
-    socket,
+    () => connectUnix(socket),
     onWaiting,
     record,
     onPermissionResolved,
@@ -385,7 +386,10 @@ test("create asks the daemon for the session plugins it is given, by name, and n
     path: socket,
     onConnection: ({ stream }) => void daemon.accept(stream),
   });
-  const sessions = new DaemonSessions(socket, () => {});
+  const sessions = new DaemonSessions(
+    () => connectUnix(socket),
+    () => {},
+  );
   await sessions.start();
   cleanup.push(async () => {
     await sessions.close();
@@ -602,35 +606,13 @@ test("a prompt queued while the daemon drains is run once, by the new daemon, an
   expect(seen).toHaveLength(2);
 }, 20_000);
 
-test("DaemonSessions.create against an older daemon without session/new worktree meta falls back in local mode and fails clearly in daemon mode without listSessions", async () => {
-  const { realpath, writeFile } = await import("node:fs/promises");
-  const { createWorktree } = await import("../../../apps/daemon/src/worktree.ts");
-
-  const repo = await realpath(await mkdtemp(join(dir, "old-daemon-repo-")));
-  const runGit = (...args: string[]) => {
-    const r = Bun.spawnSync(["git", "-C", repo, ...args], {
-      env: {
-        PATH: process.env.PATH ?? "/usr/bin:/bin",
-        GIT_AUTHOR_NAME: "t",
-        GIT_AUTHOR_EMAIL: "t@t",
-        GIT_COMMITTER_NAME: "t",
-        GIT_COMMITTER_EMAIL: "t@t",
-      },
-    });
-    expect(r.exitCode).toBe(0);
-  };
-  runGit("init", "-q", "-b", "main");
-  await writeFile(join(repo, "a.txt"), "hi\n");
-  runGit("add", "-A");
-  runGit("commit", "-q", "-m", "init");
-
+test("DaemonSessions.create against an older daemon without session/new worktree meta fails clearly without listSessions", async () => {
   const socket = join(dir, "legacy-daemon.sock");
   let listCalls = 0;
   let seq = 0;
   const server = await listenUnix({
     path: socket,
     onConnection: ({ stream }) => {
-      // Simulate an older daemon that creates the worktree on disk but omits `_meta["cycle/worktree"]` from session/new.
       const reader = stream.readable.getReader();
       const writer = stream.writable.getWriter();
       void (async () => {
@@ -652,16 +634,6 @@ test("DaemonSessions.create against an older daemon without session/new worktree
                 },
               });
             } else if (msg.method === "session/new") {
-              const wtReq = (msg.params?._meta as Record<string, unknown> | undefined)?.[
-                "cycle/worktree"
-              ] as { name?: string; base?: string; detach?: boolean } | undefined;
-              if (wtReq?.name !== undefined) {
-                await createWorktree(repo, {
-                  name: wtReq.name,
-                  ...(wtReq.base !== undefined ? { base: wtReq.base } : {}),
-                  ...(wtReq.detach === true ? { detach: true } : {}),
-                });
-              }
               seq += 1;
               await writer.write({
                 jsonrpc: "2.0",
@@ -675,46 +647,15 @@ test("DaemonSessions.create against an older daemon without session/new worktree
               await writer.write({ jsonrpc: "2.0", id: msg.id, result: {} });
             }
           }
-        } catch {
-          // Connection closed.
-        }
+        } catch {}
       })();
     },
   });
   cleanup.push(() => server.close());
 
-  // Local mode: falls back to local git common-dir check and succeeds without calling session/list.
-  const localSessions = new DaemonSessions(
-    socket,
-    () => {},
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    "local",
-  );
-  await localSessions.start();
-  cleanup.push(() => localSessions.close());
-  const localCreated = await localSessions.create({
-    role: "dev",
-    agent: "fake",
-    title: "Local legacy",
-    cwd: repo,
-    worktree: { base: "main", name: "auto/cyc-legacy-local" },
-  });
-  expect(localCreated.cwd).toBe(join(repo, ".agents", "worktree", "auto", "cyc-legacy-local"));
-  expect(localCreated.branch).toBe("worktree-auto/cyc-legacy-local");
-  expect(listCalls).toBe(0);
-
-  // Daemon mode: refuses clearly without touching local git or calling session/list.
   const daemonSessions = new DaemonSessions(
-    socket,
+    () => connectUnix(socket),
     () => {},
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    "daemon",
   );
   await daemonSessions.start();
   cleanup.push(() => daemonSessions.close());
@@ -723,15 +664,14 @@ test("DaemonSessions.create against an older daemon without session/new worktree
       role: "dev",
       agent: "fake",
       title: "Daemon legacy",
-      cwd: repo,
+      cwd: "/repo",
       worktree: { base: "main", name: "auto/cyc-legacy-daemon" },
     }),
   ).rejects.toThrow("upgrade daemon");
   expect(listCalls).toBe(0);
 
-  // Older daemon without `worktreeExec` fails with a normal Error, NOT DaemonUnavailableError.
   try {
-    await daemonSessions.worktreeClient.worktreeGit({ op: "head", cwd: repo, timeoutMs: 5_000 });
+    await daemonSessions.worktreeClient.worktreeGit({ op: "head", cwd: "/repo", timeoutMs: 5_000 });
     throw new Error("expected worktreeGit to reject on legacy daemon");
   } catch (err) {
     expect(err).toBeInstanceOf(Error);
@@ -781,7 +721,10 @@ test("DaemonSessions.worktreeClient throws DaemonUnavailableError on mid-call di
   });
   cleanup.push(() => server.close());
 
-  const sessions = new DaemonSessions(socket, () => {});
+  const sessions = new DaemonSessions(
+    () => connectUnix(socket),
+    () => {},
+  );
   await sessions.start();
   cleanup.push(() => sessions.close());
 
@@ -910,3 +853,77 @@ test("a silent turn with no session updates still times out after timeoutMs (CYC
   expect(timedOut.timedOut).toBe(true);
   expect(activities).toBe(0);
 }, 15_000);
+
+test("DaemonSessions.cancel settles an active turn promptly without a 5s daemon-stop stall", async () => {
+  let started!: () => void;
+  const running = new Promise<void>((r) => {
+    started = r;
+  });
+  const { sessions, sessionId } = await setup(
+    fakeAgent({
+      onPrompt: async ({ cancelled }) => {
+        started();
+        await cancelled;
+        return "cancelled";
+      },
+    }),
+  );
+  const turn = sessions.turn(sessionId, "hang", context);
+  await running;
+  const t0 = Date.now();
+  await sessions.cancel(sessionId);
+  const res = await turn;
+  expect(Date.now() - t0).toBeLessThan(500);
+  expect(res.interrupted).toBe(true);
+}, 10_000);
+
+test("SharedDaemonClient holds unclaimed session permission requests open for a human client instead of cancelling them", async () => {
+  let answerSeen: unknown;
+  const fake = fakeAgent({
+    onPrompt: async ({ ask }) => {
+      answerSeen = await ask(call("curl https://example.com/"));
+      return undefined;
+    },
+  });
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fake.definition] });
+  const socket = join(dir, "shared.sock");
+  const server = await listenUnix({
+    path: socket,
+    onConnection: ({ stream }) => void daemon.accept(stream),
+  });
+  const shared = new SharedDaemonClient(() => connectUnix(socket));
+  await shared.start();
+  const projectA = new DaemonSessions(shared, () => {});
+  await projectA.start();
+
+  const human = new CycleClient({
+    name: "desktop-human",
+    connect: () => connectUnix(socket),
+    events: {
+      permission: async (_id, request) => {
+        await new Promise((r) => setTimeout(r, 40));
+        const options = request.options as { optionId: string; kind: string }[];
+        const allow = options.find((o) => o.kind === "allow_once");
+        return { outcome: "selected", optionId: allow?.optionId ?? "" };
+      },
+    },
+  });
+  await human.start();
+  cleanup.push(async () => {
+    await human.close();
+    await projectA.close();
+    await shared.close();
+    server.close();
+    await daemon.close();
+  });
+
+  const created = await human.createSession({ agent: "fake", cwd: "/tmp" });
+  await human.watch(created.sessionId, "/tmp");
+  await shared.client.watch(created.sessionId, "/tmp");
+  await human.prompt(created.sessionId, [{ type: "text", text: "go" }]);
+  const deadline = Date.now() + 5_000;
+  while (answerSeen === undefined && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  expect(JSON.stringify(answerSeen)).toContain("allow");
+}, 10_000);

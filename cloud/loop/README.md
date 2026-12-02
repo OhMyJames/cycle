@@ -36,21 +36,11 @@ Loop 没有单独的进程：它内嵌在 `cloud/gateway` 里（CYC-595），一
 - `settings` 的 `devAgent` 等字段按上表的组覆盖角色定义（和有角色定义之前覆盖的角色相同）。生效的 agent 是 `settings` 的 `*Agent`，没写就是 `harness`。`model` 优先级：`settings` 的 `*Model` > 角色定义里该生效 agent 的 `model` > 不设（沿用 daemon 默认）；`effort` 同理。`settings` 切到角色定义里没配置的 agent 时，不带别的 agent 的 `model`、`effort`（它们是那个 agent 的模型），只用 `settings` 写的。默认分层：`dev` 默认 `agy`（`gemini-4-neon`/`medium`，切 `claude` 时为 `sonnet`/`high`）；`reviewer` 固定 `claude` 的 `opus`/`high`；`triage` 固定 `claude` 的 `sonnet`/`low`；`researcher` 固定 `claude` 的 `sonnet`/`high`；`qa`、`graph-planner`、`shaper`、`shape-qa`、`research-qa`、`operator` 固定 `claude` 的 `sonnet`/`medium`。
 - `plugins`：这个角色的会话要加载的会话插件名字，插件放在 `packages/clawdot-plugins/session-plugins/`。建会话时 Loop 把名字放进 `_meta["cycle/plugins"]`，daemon 只在这个会话里加载（docs/protocol.md §6「会话插件」），不影响项目和人自己的 skill。规则放在 skill 里按需加载：`dev` 用 `cycle-dev`（skill `dev`，含红绿 TDD、爆炸半径约束、绿灯后精简与卫生自检、仓库红线），`researcher` 和 `research-qa` 用 `cycle-research`（skill `research`），`shaper` 和 `shape-qa` 用 `cycle-shape`（skill `shape`）。正文里要写明让角色去用这个 skill。daemon 没有这个插件，或 agent 不能加载时，会话建不起来，Loop 不会让角色缺了 skill 就开工。
 - `cloud/loop/roles/` 和 `packages/clawdot-plugins/session-plugins/` 在合并下限（path floor）里：改角色指令或它们用的 skill 的 PR 一律由人合并。读取和检查它的 `src/roles.ts` 不在里面。
-- 卫生预检与 `filesHint` 范围对账（`src/hygiene.ts`）：整单验证（`whole-verify.ts`）在跑测试层前先确定性拦截误提交的备份/编辑器/系统残留文件（`*.<ext>-e`、`*.orig`、`*.rej`、`*.bak`、`*.swp`、`*.swo`、`*~`、`.DS_Store`、`Thumbs.db`），直接退回当前 Dev 会话清理；若执行图节点声明了 `filesHint`，QA 与独立 PR 评审的提示会自动附上超出 `filesHint` 范围的改动文件清单，便于重点排查范围蔓延与无关改动。
+- 卫生预检与 `filesHint` 范围对账（`src/graph.ts`、`src/flows/dev/index.ts`）：整单验证在跑测试层前先确定性拦截误提交的备份/编辑器/系统残留文件（`*.<ext>-e`、`*.orig`、`*.rej`、`*.bak`、`*.swp`、`*.swo`、`*~`、`.DS_Store`、`Thumbs.db`），直接退回当前 Dev 会话清理；若执行图节点声明了 `filesHint`，QA 与独立 PR 评审的提示会自动附上超出 `filesHint` 范围的改动文件清单，便于重点排查范围蔓延与无关改动。
 
-## 把旧状态导入 SQLite（CYC-476）
+## 单库存储与导入（`loop.db`）
 
-stateDir 里有 `loop.db` 就读写 SQLite，没有就读写文件（`runs/`、`events.jsonl`、`plans/`）。切换方式：合并后**重启一次 Loop**，不用停机等 run 做完。**切换前先备份整个 stateDir**。
-
-启动时先拿 `<stateDir>/loop.lock`，再选存储；`loop.db` 不存在而 `runs/` 或 `events.jsonl` 存在时导入（`--dry-run` 不导入）：
-
-1. 用文件算一份 `stats`；
-2. 在 `loop.db.importing` 里建表，把 `runs/*/run.json`（按现有 schema 和旧默认值）、`criteria.json`、`progress.md`、`events.jsonl`（丢掉末尾半行）、`plans/` 在一个事务里写入；
-3. 用 SQLite 算 `stats`，逐字段比较，并把 run、进度、验收标准、规划记录读回来和文件比；
-4. 全部一致：`loop.db.importing` 改名为 `loop.db`，`runs`、`events.jsonl`、`plans` 改名为 `*.imported-<日期>`（不删），写一条 `storage_imported` 事件，照常启动；规划轮次的 `bodies/` 会复制回新的 `plans/`；
-5. 不一致或任何一步出错：删掉 `loop.db.importing`，旧文件不动，进程以非零退出码退出，日志写明哪一项不同。修好原因（或把坏文件挪走）后再启动即可。
-
-进行中的 run 也能导入：拿到锁之后、第一个 step 之前没有 step 在处理 run，导入后从 SQLite 读出并续跑。
+Loop 统一使用 SQLite WAL 单库 `<loopDir>/loop.db`（不再使用早期的 `runs/*.json`、`events.jsonl`、`plans/*.json` 或 `loop.lock` 文件目录）。多 Project 共用同一个 `loop.db`（按 `project_key` 列与前缀隔离），若需把早期单机独立 `loop.db` 迁入云端共享库，管理员通过 `import_project_db`（`src/db/import-project.ts`）在一个事务里重写主键偏移、剥离旧机器 worktree/会话绑定并逐表校验后写入。
 
 ## 冲突处理（CYC-411）
 
@@ -134,10 +124,10 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 - verify 防抖（CYC-438）：检查命令（测试层或验收命令）非超时失败时，先原地重跑该命令，默认最多重试 1 次（内置默认值 `maxVerifyRetries = 1`，目前不在 `tuning` 可配字段中，写入 `tuning` 会被配置校验拒绝），每次重跑记 `verify_retried` 事件（`round`、`command`、`attempt`、`passed`）。重跑通过则按通过处理，不记 `round_failed`、不扣修复轮数、不唤醒 Dev；重试用完仍失败才按原流程回 Dev。超时的命令不重跑。
 - 无人值守的权限请求（CYC-471、CYC-472）：Claude 的 Dev 会话运行在 `auto` 模式，不走 Loop 的命令白名单；对 Claude 以外的 agent 以及 QA / Review / Research / Planning 等角色，由 `policy.ts` 按整条命令形状白名单放行（多余参数与未加引号通配均不放行），其余留在会话里等人在桌面端批准（只读角色直接拒绝）。
 - 开启自动合并遇 clean status（CYC-544）：GitHub 对已可直接合并（`mergeStateStatus` 为 `CLEAN`）的 PR 拒绝 `gh pr merge --auto`，错误含 `is in clean status`。评审结论为合并、CI 全绿、未碰路径底线时，Loop 改为 `gh pr merge <pr> --squash --match-head-commit <评审过的 head SHA>`（不带 `--auto`），合并后照旧确认合并并交付为自动合并；head 已变 GitHub 拒绝，不重试，按 `merge_failed` 转人。其他失败原因仍记 `merge_failed`、转 In Review。
-- 路径底线（CYC-481）：改到 `cloud/loop/src/supervisor/`（目录已随 CYC-610 删除，条目保留）、`cloud/loop/src/guard/`、`cloud/loop/roles/`、`packages/clawdot-plugins/session-plugins/`、`REVIEW.md` 或 `.github/` 的 PR，无论评审结论为何都不开启自动合并，强制升级给人合并并记 `floor_hit`。
-- 清理（CYC-379、CYC-449、CYC-473）：每轮选单前检查 Done 和 Blocked 的 run（正在被某个 step 处理的不动）。工单为 Done 且 PR 已合并（调研 run 没有 PR，只看工单在 Done），或工单在 Canceled 时，删除它自己的 worktree、本地分支以及该 run 的临时 HOME（`<stateDir>/home/<key>`）。不强删：有未提交改动则只记一次 `cleanup_skipped_dirty` 事件留给人；不动会话和远端分支，不动人手工开的 worktree。Done 但 PR 被关闭未合并：记一次 `cleanup_skipped_unmerged`，不删。Blocked 超过 `blockedReminderDays`（按最后一次写 run 的时间算）：记一次 `blocked_stale` 事件，只提醒不删；放回 Todo 后重新计时。
-- 验证与安装隔离（CYC-473）：跑验收命令和 `bun install` 时，每个 run 使用独立的临时 HOME（`<stateDir>/home/<key>`），下载缓存（`BUN_INSTALL_CACHE_DIR`、`PLAYWRIGHT_BROWSERS_PATH`、`ELECTRON_CACHE`）指向 `<stateDir>/cache/` 共享目录，环境不带 `GH_TOKEN`、`GITHUB_TOKEN`、`SSH_AUTH_SOCK` 和真实 HOME。剩余风险：同一 OS 用户下，验证或安装执行的代码通过绝对路径仍能读 0600 文件，该风险由容器隔离 Epic（CYC-490）关闭。
-- 状态在 `<stateDir>/runs/<KEY>/`（run.json、criteria.json、progress.md）和 `events.jsonl`，都在 worktree 之外。
+- 路径底线（CYC-481）：改到 `cloud/loop/src/supervisor/`（目录已随 CYC-610 删除，条目保留）、`cloud/loop/src/guard/`、`cloud/loop/roles/`、`cloud/gateway/`、`packages/clawdot-plugins/session-plugins/`、`REVIEW.md`、`.github/` 或 `deploy/` 的 PR，无论评审结论为何都不开启自动合并，强制升级给人合并并记 `floor_hit`。
+- 清理（CYC-379、CYC-449）：每轮选单前检查 Done 和 Blocked 的 run（正在被某个 step 处理的不动）。工单为 Done 且 PR 已合并（调研 run 没有 PR，只看工单在 Done），或工单在 Canceled 时，经 daemon 删除它自己的 worktree 和本地分支。不强删：有未提交改动则只记一次 `cleanup_skipped_dirty` 事件留给人；不动会话和远端分支，不动人手工开的 worktree。Done 但 PR 被关闭未合并：记一次 `cleanup_skipped_unmerged`，不删。Blocked 超过 `blockedReminderDays`（按最后一次写 run 的时间算）：记一次 `blocked_stale` 事件，只提醒不删；放回 Todo 后重新计时。
+- 验证与安装隔离：验证命令与 `bun install` 在远端执行机 daemon 的 worktree 环境里执行（经 `worktree/verify`），不继承宿主机凭据。
+- 状态统一保存在 `<loopDir>/loop.db`（`runs`、`criteria`、`progress`、`events`、`plans` 等表），都在 worktree 之外。
 
 ## 并发（--workers）
 
@@ -291,7 +281,7 @@ Loop 推进一张工单时，把当前阶段和进入时间写进工单的两个
 
 ### 合并门禁与钉住提交
 
-「Loop 能不能在这个提交上合并这个 PR」只由 `src/guard/merge-gate.ts` 的 `mayMerge` 判断（在路径底线以内，改它的 PR 必须由人合并）。全部满足才允许：结论为合并；审过的提交就是当前 head；这个提交的必需 CI 全绿；改动路径读得到且不碰路径底线（`guard/floor.ts`）；人开的 PR 还要作者有写权限且不来自 fork。开发流程和人开 PR 的流程都只通过它决定合并；开发流程里碰到底线仍按 `escalate` 转 In Review。
+「Loop 能不能在这个提交上合并这个 PR」只由 `src/guard/floor.ts` 的 `mayMerge` 判断（在路径底线以内，改它的 PR 必须由人合并）。全部满足才允许：结论为合并；审过的提交就是当前 head；这个提交的必需 CI 全绿；改动路径读得到且不碰路径底线（`guard/floor.ts`）；人开的 PR 还要作者有写权限且不来自 fork。开发流程和人开 PR 的流程都只通过它决定合并；开发流程里碰到底线仍按 `escalate` 转 In Review。
 
 人开的 PR 结论为 `merge` 时：合并前重新读 head、CI、作者权限和改动路径，过门禁后直接 `gh pr merge <pr> --squash --match-head-commit <审过的提交>`，**不开自动合并**（作者有写权限，审完再推新提交，自动合并不会被关）；head 变了 GitHub 拒绝合并。门禁不通过只评论原因。`reject`、`escalate`、系统故障只评论不合并。分支保护要求人审批时合并会失败：记事件、评论，不重试。
 

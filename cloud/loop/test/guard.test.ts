@@ -2,8 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FLOOR, floorHits } from "../src/guard/floor.ts";
-import { type MergeGateInput, mayMerge } from "../src/guard/merge-gate.ts";
+import { FLOOR, floorHits, type MergeGateInput, mayMerge } from "../src/guard/floor.ts";
 import { loadRoles } from "../src/roles.ts";
 import { runReviewCase } from "./review-case.ts";
 
@@ -15,11 +14,12 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-test("floorHits matches supervisor, guard, role profiles, their session plugins, REVIEW.md, .github and deploy paths only", () => {
+test("floorHits matches supervisor, guard, role profiles, gateway, their session plugins, REVIEW.md, .github and deploy paths only", () => {
   expect(FLOOR).toEqual([
     "cloud/loop/src/supervisor/",
     "cloud/loop/src/guard/",
     "cloud/loop/roles/",
+    "cloud/gateway/",
     "packages/clawdot-plugins/session-plugins/",
     "REVIEW.md",
     ".github/",
@@ -31,6 +31,8 @@ test("floorHits matches supervisor, guard, role profiles, their session plugins,
       "cloud/loop/src/flows/dev/review.ts",
       "REVIEW.md",
       "./.github/workflows/ci.yml",
+      '".github/workflows/\\346\\243\\200.yml"',
+      "cloud/gateway/src/server.ts",
       "deploy/gateway/compose.yaml",
       "cloud/loop/src/guard/floor.ts",
       "cloud/loop/src/supervisor/main.ts",
@@ -43,6 +45,8 @@ test("floorHits matches supervisor, guard, role profiles, their session plugins,
   ).toEqual([
     "REVIEW.md",
     ".github/workflows/ci.yml",
+    ".github/workflows/检.yml",
+    "cloud/gateway/src/server.ts",
     "deploy/gateway/compose.yaml",
     "cloud/loop/src/guard/floor.ts",
     "cloud/loop/src/supervisor/main.ts",

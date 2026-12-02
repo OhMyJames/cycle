@@ -1,32 +1,22 @@
-// `Sessions` over a running Cycle daemon: the loop is one more client of it, so every session it makes is one a person
-// can open in the desktop app, read, and step into (CYC-318).
-
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { type Channel, CycleClient, connectUnix, type PermissionAnswer } from "@cycle/client";
-import {
-  CycleErrorCode,
-  type WorktreeContextParams,
-  type WorktreeContextResultFor,
-  type WorktreeGitParams,
-  type WorktreeGitResultFor,
-  type WorktreeVerifyParams,
-  type WorktreeVerifyResult,
-} from "@cycle/protocol";
+import { type Channel, CycleClient, type PermissionAnswer } from "@cycle/client";
+import type * as Proto from "@cycle/protocol";
+import { CycleErrorCode } from "@cycle/protocol";
 import { answeredAs, answerFor, commandPrefix, decide, kindOf } from "../policy.ts";
 import { SessionLost, type SessionRole, type Sessions, type TurnResult } from "../types.ts";
+import { errMsg } from "./forge.ts";
 
-/** Subset of `CycleClient` used by `DaemonWorkspace` to share one L1 connection with `DaemonSessions` (CYC-594). */
+type Rec = Record<string, unknown>;
+const CANCELLED: PermissionAnswer = { outcome: "cancelled" };
 export type WorktreeClient = {
-  readonly capabilities: Record<string, unknown>;
-  worktreeVerify(params: WorktreeVerifyParams): Promise<WorktreeVerifyResult>;
-  worktreeGit<P extends WorktreeGitParams>(params: P): Promise<WorktreeGitResultFor<P["op"]>>;
-  worktreeContext<P extends WorktreeContextParams>(
+  readonly capabilities: Rec;
+  worktreeVerify(params: Proto.WorktreeVerifyParams): Promise<Proto.WorktreeVerifyResult>;
+  worktreeGit<P extends Proto.WorktreeGitParams>(
     params: P,
-  ): Promise<WorktreeContextResultFor<P["op"]>>;
+  ): Promise<Proto.WorktreeGitResultFor<P["op"]>>;
+  worktreeContext<P extends Proto.WorktreeContextParams>(
+    params: P,
+  ): Promise<Proto.WorktreeContextResultFor<P["op"]>>;
 };
-
-/** Raised when the daemon connection is down, closed, or drops mid-call on a worktree RPC (CYC-594). */
 export class DaemonUnavailableError extends Error {
   constructor(
     message = "daemon unavailable: the connection did not come back",
@@ -36,667 +26,500 @@ export class DaemonUnavailableError extends Error {
     this.name = "DaemonUnavailableError";
   }
 }
-
-/** Writes one event of a run's log (kind and flat data, no free text). */
 export type RecordEvent = (
   run: string,
   kind: string,
   data: Record<string, string | number | boolean>,
 ) => void | Promise<void>;
-
-/** A request left for a person, kept until the app answers it. */
-type Left = {
-  sessionId: string;
-  run: string;
-  request: Record<string, unknown>;
-  data: Record<string, string>;
-};
-
-/**
- * Requests left for a person, by the daemon's id, so the answer can be recorded with what was asked.
- *
- * The daemon's word that a request was settled and its word that the turn ended come in no fixed order: the agent goes
- * on as soon as it has the answer, and may finish its turn before the settlement reaches the loop. So a request is not
- * dropped when its turn ends, only when it is settled or when the session's next turn starts. A request cancelled with
- * its turn is settled as a cancel, which is not an answer; one never settled goes when the next turn starts.
- */
+type Left = { sessionId: string; run: string; request: Rec; data: Record<string, string> };
 export class LeftRequests {
   readonly #byId = new Map<string, Left>();
-
-  leave(requestId: string, left: Left): void {
-    this.#byId.set(requestId, left);
-  }
-
-  /** The request was settled: what was asked and how a person answered, or undefined if it was not an answer. */
+  leave = (requestId: string, left: Left) => void this.#byId.set(requestId, left);
   settle(
     requestId: string,
     outcome: unknown,
   ): { left: Left; answer: "allow" | "deny" } | undefined {
     const left = this.#byId.get(requestId);
-    if (left === undefined) return undefined;
+    if (!left) return undefined;
     this.#byId.delete(requestId);
     const answer = answeredAs(left.request, outcome);
     return answer === undefined ? undefined : { left, answer };
   }
-
-  /** A turn of the session starts: what was left in its earlier turns can no longer be answered. */
   turnStarts(sessionId: string): void {
     for (const [id, left] of this.#byId) if (left.sessionId === sessionId) this.#byId.delete(id);
   }
 }
-
-/** The text of a prompt's blocks. */
-function promptText(prompt: unknown): string {
-  if (!Array.isArray(prompt)) return "";
-  return prompt
-    .map((b) =>
-      (b as { type?: string; text?: unknown }).type === "text"
-        ? String((b as { text: unknown }).text)
-        : "",
-    )
-    .join("");
-}
-
-/** A failure of the connection, not an answer from the daemon (those carry a JSON-RPC code). */
-function isTransportError(error: unknown): boolean {
-  return typeof (error as { code?: unknown } | null)?.code !== "number";
-}
-
-type Turn = {
-  run: string;
-  role: SessionRole;
-  worktree: string;
-  readRoots: string[] | undefined;
+const promptText = (prompt: unknown): string =>
+  Array.isArray(prompt)
+    ? prompt
+        .map((b) =>
+          (b as { type?: string; text?: unknown }).type === "text"
+            ? String((b as { text: unknown }).text)
+            : "",
+        )
+        .join("")
+    : "";
+const isTransportError = (e: unknown) => typeof (e as { code?: unknown } | null)?.code !== "number";
+type TurnInput = Parameters<Sessions["turn"]>[2];
+type TurnRuntime = {
   text: string;
-  stop: string | undefined;
+  stop?: string;
   interrupted: boolean;
-  /** The prompt being sent, and whether the daemon was seen holding it for its update. */
+  daemonStopped: boolean;
   sending?: string;
+};
+type TurnHooks = {
   held?: boolean;
-  /** Permission requests nobody has answered yet: the time they wait does not count against the turn. */
   waiting: number;
-  onActivity: (() => void) | undefined;
+  onWaitingChange: () => void;
   finish: () => void;
 };
-
-/**
- * The permission mode a read-only role's session is put in, by agent; undefined leaves the agent's default.
- *
- * A new session takes Cycle's default mode, which for Claude is `auto`: Claude Code's own classifier answers every
- * request and none reaches `decide`, so this file's rules would never be asked (found in the CYC-445 pilot). In
- * `default` mode what Claude Code does not allow by itself comes here, and these roles are refused without waiting.
- * Codex read-only roles use Codex's native `read-only` sandbox policy (CYC-594). Limitation: Codex's `readOnly`
- * sandbox blocks every filesystem write (including temp dirs and test caches), and `policy.ts` denies `bun test` /
- * write escalations for read-only roles; QA and review sessions rely on Loop's deterministic `_cycle/worktree/verify`
- * output rather than executing test suites that write to disk inside Codex's sandbox. Dev stays in the agent's default
- * on purpose: under this policy it would wait for a person at every command outside the allowlist. Other agents name
- * their modes differently and are left as they are until mapped.
- */
+type Turn = TurnInput & TurnRuntime & TurnHooks;
 const READ_ONLY_MODES: Record<string, string> = { claude: "default", codex: "read-only" };
-const READ_ONLY_ROLES: readonly SessionRole[] = [
-  "qa",
-  "review",
-  "research",
-  "research_qa",
-  "triage",
-  "shape",
-  "shape_qa",
-  "graph_planner",
-  "operator",
-];
-
-/** Session updates that reflect prompt echoes, state snapshots or daemon housekeeping rather than agent progress. */
-const NON_ACTIVITY_UPDATES: ReadonlySet<unknown> = new Set([
-  "_cycle/queue_update",
-  "replay_complete",
-  "state_update",
-  "user_message",
-  "user_message_chunk",
-  "notice",
-]);
-
+const READ_ONLY_ROLES = new Set(
+  "qa review research research_qa triage shape shape_qa graph_planner operator".split(" "),
+);
+const NON_ACTIVITY_UPDATES: ReadonlySet<unknown> = new Set(
+  "_cycle/queue_update replay_complete state_update user_message user_message_chunk notice".split(
+    " ",
+  ),
+);
 export const readOnlyMode = (role: SessionRole, agent: string): string | undefined =>
-  READ_ONLY_ROLES.includes(role) ? READ_ONLY_MODES[agent] : undefined;
-
+  READ_ONLY_ROLES.has(role) ? READ_ONLY_MODES[agent] : undefined;
 export type SharedClientEvents = {
-  update?: (sessionId: string, update: Record<string, unknown>) => void;
+  update?: (sessionId: string, update: Rec) => void;
   ownsSession?: (sessionId: string) => boolean;
   permission?: (
     sessionId: string,
-    request: Record<string, unknown>,
+    request: Rec,
     requestId: string | undefined,
   ) => Promise<PermissionAnswer>;
   resolved?: (sessionId: string, requestId: string | number, outcome: unknown) => void;
   connection?: (state: string) => void;
 };
-
-/**
- * Multiplexes a single L1 `CycleClient` (for example, one reverse-connected cloud executor WebSocket)
- * across multiple hosted Projects in `cloud/gateway` (CYC-595).
- */
 export class SharedDaemonClient {
   readonly #client: CycleClient;
   readonly #subscribers = new Set<SharedClientEvents>();
+  readonly #unclaimed = new Map<string, (answer: PermissionAnswer) => void>();
+  readonly #closeListeners = new Set<() => void>();
   #started = false;
   #closed = false;
-
   constructor(connect: () => Promise<Channel>, name = "auto-loop") {
     this.#client = new CycleClient({
       name,
       connect,
       events: {
-        update: (sessionId, update) => {
-          for (const sub of this.#subscribers) {
-            sub.update?.(sessionId, update as Record<string, unknown>);
-          }
+        update: (sid, u) => {
+          for (const sub of this.#subscribers) sub.update?.(sid, u as Rec);
         },
-        permission: async (sessionId, request, requestId) => {
-          for (const sub of this.#subscribers) {
-            if (sub.ownsSession?.(sessionId) && sub.permission) {
-              return sub.permission(sessionId, request, requestId);
-            }
-          }
-          return { outcome: "cancelled" };
+        permission: async (sid, req, reqId) => {
+          for (const sub of this.#subscribers)
+            if (sub.ownsSession?.(sid) && sub.permission) return sub.permission(sid, req, reqId);
+          if (this.#closed || this.#client.state !== "connected") return CANCELLED;
+          const key = reqId ?? `${sid}:${Date.now()}:${Math.random()}`;
+          return new Promise<PermissionAnswer>(
+            (resolve) =>
+              void this.#unclaimed.set(key, (answer) => {
+                this.#unclaimed.delete(key);
+                resolve(answer);
+              }),
+          );
         },
-        resolved: (sessionId, requestId, outcome) => {
-          for (const sub of this.#subscribers) {
-            sub.resolved?.(sessionId, requestId, outcome);
-          }
+        resolved: (sid, reqId, outcome) => {
+          this.#unclaimed.get(String(reqId))?.(CANCELLED);
+          for (const sub of this.#subscribers) sub.resolved?.(sid, reqId, outcome);
         },
         connection: (state) => {
-          for (const sub of this.#subscribers) {
-            sub.connection?.(state);
-          }
+          if (state === "reconnecting" || state === "closed") this.#releaseUnclaimed();
+          for (const sub of this.#subscribers) sub.connection?.(state);
         },
       },
     });
   }
-
+  #releaseUnclaimed(): void {
+    for (const resolve of [...this.#unclaimed.values()]) resolve(CANCELLED);
+    this.#unclaimed.clear();
+  }
   get client(): CycleClient {
     return this.#client;
   }
-
   get state(): string {
     return this.#client.state;
   }
-
-  get capabilities(): Record<string, unknown> {
+  get capabilities(): Rec {
     return this.#client.capabilities;
   }
-
-  /** Starts connecting in the background without blocking host startup; retries until an executor connects or closed. */
+  start(): Promise<void> {
+    this.#started = true;
+    return this.#client.start();
+  }
   startInBackground(): void {
-    if (this.#started || this.#closed) return;
+    if (this.#started || this.#closed || this.#client.state === "connected") return;
     this.#started = true;
     void (async () => {
-      while (!this.#closed) {
+      while (!this.#closed)
         try {
           await this.#client.start();
           return;
         } catch {
           if (this.#closed) return;
-          await new Promise((r) => setTimeout(r, 250));
+          await new Promise<void>((resolve) => {
+            const onClose = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              this.#closeListeners.delete(onClose);
+              resolve();
+            }, 50);
+            timer.unref?.();
+            this.#closeListeners.add(onClose);
+          });
         }
-      }
     })();
   }
-
   subscribe(events: SharedClientEvents): () => void {
     this.#subscribers.add(events);
-    return () => {
-      this.#subscribers.delete(events);
-    };
+    return () => void this.#subscribers.delete(events);
   }
-
   async close(): Promise<void> {
     this.#closed = true;
+    for (const fn of this.#closeListeners) fn();
+    this.#closeListeners.clear();
+    this.#releaseUnclaimed();
     this.#subscribers.clear();
     await this.#client.close();
   }
 }
-
+type PluginsLookup = (role: SessionRole) => readonly string[] | undefined;
+type SessionHooks = {
+  onWaiting: (sessionId: string, title: string) => void;
+  record: RecordEvent;
+  onPermissionResolved: ((sessionId: string) => void) | undefined;
+  projectKey: string | undefined;
+  pluginsOf: PluginsLookup;
+};
 export class DaemonSessions implements Sessions {
+  readonly #shared: SharedDaemonClient;
+  readonly #ownsShared: boolean;
   readonly #client: CycleClient;
-  readonly #shared: SharedDaemonClient | undefined;
-  readonly #unsubscribe: (() => void) | undefined;
+  readonly #unsubscribe: () => void;
+  readonly #hooks: SessionHooks;
   readonly #turns = new Map<string, Turn>();
   readonly #watched = new Set<string>();
-  readonly #onWaiting: (sessionId: string, title: string) => void;
-  readonly #record: RecordEvent;
-  readonly #onPermissionResolved: ((sessionId: string) => void) | undefined;
-  readonly #projectKey: string | undefined;
-  readonly #pluginsOf: (role: SessionRole) => readonly string[] | undefined;
-  readonly #workspaceMode: "local" | "daemon";
+  readonly #stateListeners = new Set<(state: string) => void>();
+  readonly #waiters = new Map<string, (answer: PermissionAnswer) => void>();
   readonly #left = new LeftRequests();
   readonly #cancelledBySupervisor = new Set<string>();
   #disconnects = 0;
-
+  #queue: Promise<void> = Promise.resolve();
   constructor(
-    socketPath: string | SharedDaemonClient,
+    target: SharedDaemonClient | (() => Promise<Channel>),
     onWaiting: (sessionId: string, title: string) => void,
     record: RecordEvent = () => {},
     onPermissionResolved?: (sessionId: string) => void,
     projectKey?: string,
-    /** The session plugins a role's sessions load: their skills are the role's to use (policy.ts). */
-    pluginsOf: (role: SessionRole) => readonly string[] | undefined = () => undefined,
-    workspaceMode: "local" | "daemon" = "local",
+    pluginsOf: PluginsLookup = () => undefined,
+    _workspaceMode?: "daemon",
   ) {
-    this.#pluginsOf = pluginsOf;
-    this.#workspaceMode = workspaceMode;
-    this.#onWaiting = onWaiting;
-    this.#record = record;
-    this.#onPermissionResolved = onPermissionResolved;
-    this.#projectKey = projectKey;
-    const onResolved = (sessionId: string, requestId: string | number, outcome: unknown) => {
-      const settled = this.#left.settle(String(requestId), outcome);
-      if (settled !== undefined)
-        this.#emit(settled.left.run, "permission_answered", {
-          ...settled.left.data,
-          answer: settled.answer,
-        });
-      const waiter = this.#waiters.get(String(requestId));
-      waiter?.({ outcome: "cancelled" });
-      const turn = this.#turns.get(sessionId);
-      if (turn !== undefined && turn.waiting === 0) {
-        this.#onPermissionResolved?.(sessionId);
-      }
-    };
-    const onConnection = (state: string) => {
-      if (state === "reconnecting" || state === "closed") {
-        this.#disconnects += 1;
-      }
-    };
-    if (socketPath instanceof SharedDaemonClient) {
-      this.#shared = socketPath;
-      this.#client = socketPath.client;
-      this.#unsubscribe = socketPath.subscribe({
-        update: (sessionId, update) => this.#update(sessionId, update),
-        ownsSession: (sessionId) => this.#turns.has(sessionId),
-        permission: (sessionId, request, requestId) =>
-          this.#permission(sessionId, request, requestId),
-        resolved: onResolved,
-        connection: onConnection,
-      });
-    } else {
-      this.#client = new CycleClient({
-        name: "auto-loop",
-        connect: () => connectUnix(socketPath),
-        events: {
-          update: (sessionId, update) => this.#update(sessionId, update as Record<string, unknown>),
-          permission: (sessionId, request, requestId) =>
-            this.#permission(sessionId, request, requestId),
-          resolved: onResolved,
-          connection: onConnection,
-        },
-      });
-    }
+    this.#ownsShared = !(target instanceof SharedDaemonClient);
+    this.#shared = target instanceof SharedDaemonClient ? target : new SharedDaemonClient(target);
+    this.#client = this.#shared.client;
+    this.#hooks = { onWaiting, record, onPermissionResolved, projectKey, pluginsOf };
+    this.#unsubscribe = this.#shared.subscribe({
+      update: (sid, u) => this.#update(sid, u),
+      ownsSession: (sid) => this.#ownsShared || this.#turns.has(sid),
+      permission: (sid, req, reqId) => this.#permission(sid, req, reqId),
+      resolved: (sid, reqId, outcome) => {
+        const settled = this.#left.settle(String(reqId), outcome);
+        if (settled)
+          this.#emit(settled.left.run, "permission_answered", {
+            ...settled.left.data,
+            answer: settled.answer,
+          });
+        this.#waiters.get(String(reqId))?.(CANCELLED);
+        const turn = this.#turns.get(sid);
+        if (turn && turn.waiting === 0) this.#hooks.onPermissionResolved?.(sid);
+      },
+      connection: (state) => {
+        if (state === "reconnecting" || state === "closed") this.#disconnects += 1;
+        for (const fn of this.#stateListeners) fn(state);
+      },
+    });
   }
-
-  readonly #waiters = new Map<string, (answer: PermissionAnswer) => void>();
-
   async start(): Promise<void> {
-    if (this.#shared !== undefined) {
-      this.#shared.startInBackground();
-      return;
-    }
-    await this.#client.start();
+    if (this.#ownsShared) await this.#client.start();
+    else this.#shared.startInBackground();
   }
-
   async cancel(sessionId: string): Promise<boolean> {
     if (!this.#turns.has(sessionId)) return false;
     this.#cancelledBySupervisor.add(sessionId);
     await this.#client.cancel(sessionId).catch(() => {});
     return true;
   }
-
   async delete(sessionId: string): Promise<void> {
     await this.#connected();
     await this.#client.delete(sessionId);
   }
-
   async updatePending(): Promise<string | null> {
     if (this.#client.state !== "connected") return null;
-    const state = await this.#client.readDaemonUpdate().catch(() => undefined);
-    return state?.pending?.version ?? null;
+    return (await this.#client.readDaemonUpdate().catch(() => undefined))?.pending?.version ?? null;
   }
-
   async close(): Promise<void> {
-    if (this.#shared !== undefined) {
-      this.#unsubscribe?.();
-      return;
-    }
-    await this.#client.close();
+    this.#unsubscribe();
+    if (this.#ownsShared) await this.#shared.close();
+    for (const fn of this.#stateListeners) fn("closed");
+    this.#stateListeners.clear();
   }
-
-  /** Shared L1 worktree execution client over the same `CycleClient` stream (CYC-594). */
   get worktreeClient(): WorktreeClient {
     const client = this.#client;
     return {
       get capabilities() {
         return client.capabilities;
       },
-      worktreeVerify: (params) => this.#runWorktreeCall(() => client.worktreeVerify(params)),
-      worktreeGit: (params) => this.#runWorktreeCall(() => client.worktreeGit(params)),
-      worktreeContext: (params) => this.#runWorktreeCall(() => client.worktreeContext(params)),
+      worktreeVerify: (p) => this.#runWorktreeCall(() => client.worktreeVerify(p)),
+      worktreeGit: (p) => this.#runWorktreeCall(() => client.worktreeGit(p)),
+      worktreeContext: (p) => this.#runWorktreeCall(() => client.worktreeContext(p)),
     };
   }
-
   async #runWorktreeCall<T>(fn: () => Promise<T>): Promise<T> {
     await this.#connected();
-    const disconnectsBefore = this.#disconnects;
+    const before = this.#disconnects;
     try {
       return await fn();
-    } catch (error) {
-      if (error instanceof DaemonUnavailableError) throw error;
+    } catch (err) {
+      if (err instanceof DaemonUnavailableError) throw err;
       if (
-        isTransportError(error) &&
-        (this.#disconnects !== disconnectsBefore ||
+        isTransportError(err) &&
+        (this.#disconnects !== before ||
           this.#client.state !== "connected" ||
-          (await this.#connectionDropped(disconnectsBefore)))
-      ) {
-        throw new DaemonUnavailableError(error instanceof Error ? error.message : String(error), {
-          cause: error,
-        });
-      }
-      throw error;
+          (await this.#connectionDropped(before)))
+      )
+        throw new DaemonUnavailableError(errMsg(err), { cause: err });
+      throw err;
     }
   }
-
-  /** Events go out one at a time, in the order they happened. */
-  #queue: Promise<void> = Promise.resolve();
-
   #emit(run: string, kind: string, data: Record<string, string>): void {
-    // A failed write must not fail the session's permission handling, but it is not silent.
     this.#queue = this.#queue
-      .then(() => this.#record(run, kind, data))
-      .catch((error) => console.error(`could not record ${kind} for ${run}: ${String(error)}`));
+      .then(() => this.#hooks.record(run, kind, data))
+      .catch((e) => console.error(`could not record ${kind} for ${run}: ${String(e)}`));
   }
-
-  #update(sessionId: string, update: Record<string, unknown>): void {
+  #update(sessionId: string, update: Rec): void {
     const turn = this.#turns.get(sessionId);
-    if (turn === undefined) return;
+    if (!turn) return;
     if (update.sessionUpdate === "agent_message_chunk") {
-      const content = update.content as { type?: string; text?: string } | undefined;
-      if (content?.type === "text" && typeof content.text === "string") turn.text += content.text;
+      const c = update.content as { type?: string; text?: string } | undefined;
+      if (c?.type === "text" && typeof c.text === "string") turn.text += c.text;
     } else if (update.sessionUpdate === "_cycle/queue_update") {
-      // A prompt the daemon holds for its update is sent by the new daemon: seeing it queued, the loop must not resend.
-      const entries = Array.isArray(update.entries)
-        ? (update.entries as Record<string, unknown>[])
-        : [];
+      const entries = Array.isArray(update.entries) ? (update.entries as Rec[]) : [];
       if (
         turn.sending !== undefined &&
         entries.some((e) => e.hold === "update" && promptText(e.prompt) === turn.sending)
       )
         turn.held = true;
-    } else if (update.sessionUpdate === "state_update") {
-      // `state` is a string; only an `idle` that carries a `stopReason` ends a turn (one without it is a snapshot of the
-      // state: docs/protocol.md "turn 的状态由 state_update 表达").
-      if (update.state === "idle" && typeof update.stopReason === "string") {
-        turn.stop = update.stopReason;
-        const error = update.error as { code?: unknown } | undefined;
-        turn.interrupted =
-          error?.code === CycleErrorCode.DaemonStopped ||
-          this.#cancelledBySupervisor.delete(sessionId);
-        turn.finish();
-        return;
-      }
+    } else if (
+      update.sessionUpdate === "state_update" &&
+      update.state === "idle" &&
+      typeof update.stopReason === "string"
+    ) {
+      turn.stop = update.stopReason;
+      turn.daemonStopped =
+        (update.error as { code?: unknown } | undefined)?.code === CycleErrorCode.DaemonStopped;
+      turn.interrupted = turn.daemonStopped || this.#cancelledBySupervisor.delete(sessionId);
+      turn.finish();
+      return;
     }
-    if (turn.waiting === 0 && !NON_ACTIVITY_UPDATES.has(update.sessionUpdate)) {
-      turn.onActivity?.();
-    }
+    if (turn.waiting === 0 && !NON_ACTIVITY_UPDATES.has(update.sessionUpdate)) turn.onActivity?.();
   }
-
-  async #permission(
-    sessionId: string,
-    request: Record<string, unknown>,
-    requestId: string | undefined,
-  ): Promise<PermissionAnswer> {
-    const turn = this.#turns.get(sessionId);
-    const key = requestId ?? `${sessionId}:${Date.now()}`;
+  async #permission(sessionId: string, request: Rec, requestId?: string) {
+    const [turn, key] = [this.#turns.get(sessionId), requestId ?? `${sessionId}:${Date.now()}`];
+    const bump = (counted: boolean, delta: number) => {
+      if (counted && turn) {
+        turn.waiting += delta;
+        turn.onWaitingChange();
+      }
+    };
     const wait = (counted: boolean) =>
       new Promise<PermissionAnswer>((resolve) => {
-        if (counted && turn !== undefined) turn.waiting++;
+        bump(counted, 1);
         this.#waiters.set(key, (a) => {
           this.#waiters.delete(key);
-          if (counted && turn !== undefined) turn.waiting--;
+          bump(counted, -1);
           resolve(a);
         });
       });
-    // No turn of the loop's is running: a person is working in this session (a blocked run they took over). Their
-    // requests are theirs; the loop does not answer them, and gives the request up when someone else does.
-    if (turn === undefined) return wait(false);
+    if (!turn) return wait(false);
+    const plugins = this.#hooks.pluginsOf(turn.role);
     const verdict = decide(request, {
       role: turn.role,
       worktree: turn.worktree,
       ...(turn.readRoots !== undefined ? { readRoots: turn.readRoots } : {}),
-      ...(this.#pluginsOf(turn.role) !== undefined
-        ? { plugins: this.#pluginsOf(turn.role) as readonly string[] }
-        : {}),
+      ...(plugins !== undefined ? { plugins } : {}),
     });
-    const answer = answerFor(request, verdict);
-    const command = commandPrefix(request, turn.role);
+    const [answer, command] = [answerFor(request, verdict), commandPrefix(request, turn.role)];
     const data = {
       role: turn.role,
-      // Not `kind`: that is the name of the event itself.
       tool: kindOf(request),
       ...(command !== undefined ? { command } : {}),
     };
-    // `decide` names an unrecognized kind in its reason: that is the agent's word, so it is not recorded.
     const reason =
       data.tool === "other" && / request$/.test(verdict.reason)
         ? "a request of an unrecognized kind"
         : verdict.reason;
-    // Only what the policy did not allow is recorded: the allowed ones are routine.
     if (verdict.decision !== "allow")
       this.#emit(turn.run, "permission_requested", { ...data, decision: verdict.decision, reason });
     if (answer !== undefined) return answer;
     if (requestId !== undefined)
       this.#left.leave(requestId, { sessionId, run: turn.run, request, data });
-    // Not for the loop to decide: the request stays open until a person answers it in the app.
-    this.#onWaiting(sessionId, typeof request.title === "string" ? request.title : "");
+    this.#hooks.onWaiting(sessionId, typeof request.title === "string" ? request.title : "");
     return wait(true);
   }
-
-  async create(input: {
-    role: SessionRole;
-    agent: string;
-    model?: string;
-    effort?: string;
-    title: string;
-    cwd: string;
-    run?: string;
-    worktree?: { base: string; name: string; detach?: boolean };
-    plugins?: string[];
-  }): Promise<{ sessionId: string; cwd: string; branch: string | null }> {
-    if (this.#shared !== undefined) await this.#connected();
+  async create(input: Parameters<Sessions["create"]>[0]) {
+    await this.#connected();
+    const { projectKey } = this.#hooks;
+    const origin = {
+      kind: "loop" as const,
+      role: input.role,
+      ...(projectKey !== undefined ? { project: projectKey } : {}),
+      ...(input.run !== undefined ? { run: input.run } : {}),
+    };
     const created = await this.#client.createSession({
       cwd: input.cwd,
       agent: input.agent,
-      origin: {
-        kind: "loop",
-        role: input.role,
-        ...(this.#projectKey !== undefined ? { project: this.#projectKey } : {}),
-        ...(input.run !== undefined ? { run: input.run } : {}),
-      },
+      origin,
       ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
       ...(input.plugins !== undefined ? { plugins: input.plugins } : {}),
     });
-    const sessionId = created.sessionId;
-    const mode = readOnlyMode(input.role, input.agent);
+    const [{ sessionId }, mode, configs] = [
+      created,
+      readOnlyMode(input.role, input.agent),
+      [] as [string, string][],
+    ];
+    if (input.model) configs.push(["model", input.model]);
+    if (input.effort) configs.push(["effort", input.effort]);
+    if (mode !== undefined) configs.push(["mode", mode]);
     try {
-      if (input.model) await this.#client.setConfig(sessionId, "model", input.model);
-      if (input.effort) await this.#client.setConfig(sessionId, "effort", input.effort);
-      if (mode !== undefined) await this.#client.setConfig(sessionId, "mode", mode);
-    } catch (error) {
-      // The session id is never returned, so nobody could remove it later: do it here. The worktree is kept, a
-      // replacement or retry session uses the same one.
+      for (const [k, v] of configs) await this.#client.setConfig(sessionId, k, v);
+    } catch (err) {
       await this.#client.delete(sessionId).catch(() => {});
-      const what = [
-        input.model ? `model ${input.model}` : "",
-        input.effort ? `effort ${input.effort}` : "",
-        mode !== undefined ? `mode ${mode}` : "",
-      ]
-        .filter(Boolean)
-        .join(", ");
-      throw new Error(
-        `could not set ${what} for the ${input.role} session: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      const what = configs.map(([k, v]) => `${k} ${v}`).join(", ");
+      throw new Error(`could not set ${what} for the ${input.role} session: ${errMsg(err)}`);
     }
-    let cwd = input.cwd;
-    let branch: string | null = null;
+    let [cwd, branch] = [input.cwd, null as string | null];
     if (input.worktree !== undefined) {
-      if (created.worktree !== undefined) {
-        cwd = created.worktree.path;
-        branch = created.worktree.branch ?? null;
-      } else if (this.#workspaceMode === "daemon") {
+      if (!created.worktree) {
         await this.#client.delete(sessionId).catch(() => {});
         throw new Error(
           `the daemon did not return a worktree path for ${input.worktree.name} (upgrade daemon)`,
         );
-      } else {
-        // Local-mode fallback for an older daemon that omits `_meta["cycle/worktree"]` from `session/new`.
-        // An unprompted session is not in `session/list` yet, so ask local git for the main checkout root.
-        const common = Bun.spawnSync(
-          ["git", "-C", input.cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-          {
-            env: {
-              PATH: process.env.PATH ?? "/usr/bin:/bin",
-              GIT_CONFIG_NOSYSTEM: "1",
-            },
-          },
-        );
-        const gitDir = common.stdout.toString().trim();
-        if (common.exitCode !== 0 || gitDir === "") {
-          await this.#client.delete(sessionId).catch(() => {});
-          throw new Error("could not find the main checkout");
-        }
-        cwd = join(dirname(gitDir), ".agents", "worktree", input.worktree.name);
-        branch = input.worktree.detach === true ? null : `worktree-${input.worktree.name}`;
-        if (!existsSync(cwd)) {
-          await this.#client.delete(sessionId).catch(() => {});
-          throw new Error(`the daemon did not make the worktree at ${cwd}`);
-        }
       }
+      [cwd, branch] = [created.worktree.path, created.worktree.branch ?? null];
     }
     await this.#client.rename(sessionId, input.title).catch(() => {});
     return { sessionId, cwd, branch };
   }
-
+  #waitForState(pred: (state: string) => boolean, limitMs: number): Promise<boolean> {
+    if (pred(this.#client.state)) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      const done = (ok: boolean) => {
+        clearTimeout(timer);
+        this.#stateListeners.delete(listener);
+        resolve(ok);
+      };
+      const listener = (s: string) => {
+        if (pred(s)) done(true);
+      };
+      const timer = setTimeout(() => done(pred(this.#client.state)), limitMs);
+      timer.unref?.();
+      this.#stateListeners.add(listener);
+    });
+  }
   async #connected(limitMs = 120_000): Promise<void> {
-    for (let waited = 0; this.#client.state !== "connected"; waited += 250) {
-      if (this.#client.state === "closed" || waited >= limitMs)
-        throw new DaemonUnavailableError("daemon unavailable: the connection did not come back");
-      await new Promise((r) => setTimeout(r, 250));
-    }
+    const state = () => this.#client.state;
+    if (state() === "connected") return;
+    if (state() !== "closed")
+      await this.#waitForState((s) => s === "connected" || s === "closed", limitMs);
+    if (state() !== "connected") throw new DaemonUnavailableError();
   }
-
-  /** Waits for the connection to drop (briefly: it may already have) and to come back. */
-  async #reconnected(): Promise<void> {
-    for (let waited = 0; this.#client.state === "connected" && waited < 5_000; waited += 50)
-      await new Promise((r) => setTimeout(r, 50));
-    await this.#connected();
-  }
-
-  /**
-   * Sends the prompt. If the connection dropped under it (Cycle is switching to a new version: docs/protocol.md §3),
-   * waits for it to come back and sends again, once; that is not a lost session. A prompt the old daemon had taken
-   * is ended by its stop, not replayed, so the resend does not double it; one it had queued for the update (`hold:
-   * "update"`) is sent by the new daemon, so it is not sent again either. Any other failure is a lost session.
-   */
+  #connectionDropped = (before?: number) =>
+    this.#waitForState(
+      (s) => s !== "connected" || (before !== undefined && this.#disconnects !== before),
+      1_000,
+    );
   async #send(sessionId: string, prompt: string): Promise<void> {
-    const content = [{ type: "text" as const, text: prompt }];
-    const turn = this.#turns.get(sessionId);
-    if (turn !== undefined) {
-      turn.sending = prompt;
-      turn.held = false;
-    }
+    const [content, turn] = [[{ type: "text" as const, text: prompt }], this.#turns.get(sessionId)];
+    if (turn) [turn.sending, turn.held] = [prompt, false];
     try {
       await this.#client.prompt(sessionId, content);
       return;
-    } catch (error) {
-      if (!isTransportError(error) || !(await this.#connectionDropped()))
-        throw new SessionLost(String(error));
+    } catch (err) {
+      if (!isTransportError(err) || !(await this.#connectionDropped()))
+        throw new SessionLost(String(err));
     }
     try {
       await this.#connected();
       if (turn?.held === true) return;
       await this.#client.prompt(sessionId, content);
-    } catch (error) {
-      throw new SessionLost(String(error));
+    } catch (err) {
+      throw new SessionLost(String(err));
     }
   }
-
-  /** Whether the connection is down, or goes down within a moment: the failure may be seen before the close is. */
-  async #connectionDropped(disconnectsBefore?: number): Promise<boolean> {
-    for (let waited = 0; waited <= 1_000; waited += 50) {
-      if (
-        this.#client.state !== "connected" ||
-        (disconnectsBefore !== undefined && this.#disconnects !== disconnectsBefore)
-      ) {
-        return true;
-      }
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    return false;
-  }
-
-  async turn(
-    sessionId: string,
-    prompt: string,
-    context: {
-      run: string;
-      role: SessionRole;
-      worktree: string;
-      timeoutMs: number;
-      readRoots?: string[];
-      onActivity?: () => void;
-    },
-  ): Promise<TurnResult> {
-    // After an update of Cycle the connection is down or coming back: a prompt sent now would be lost.
+  async turn(sessionId: string, prompt: string, context: TurnInput): Promise<TurnResult> {
     await this.#connected();
     if (!this.#watched.has(sessionId)) {
-      try {
-        await this.#client.watch(sessionId, context.worktree);
-      } catch (error) {
-        throw new SessionLost(String(error));
-      }
+      await this.#client.watch(sessionId, context.worktree).catch((e) => {
+        throw new SessionLost(String(e));
+      });
       this.#watched.add(sessionId);
     }
-    let finish: () => void = () => {};
+    let [finished, timedOut, remainingMs, armedAt] = [
+      false,
+      false,
+      Math.max(0, context.timeoutMs),
+      0,
+    ];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const disarm = () => {
+      if (!timer) return;
+      clearTimeout(timer);
+      timer = undefined;
+      remainingMs = Math.max(0, remainingMs - (Date.now() - armedAt));
+    };
+    const arm = () => {
+      if (finished || timedOut || timer) return;
+      armedAt = Date.now();
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (finished || timedOut) return;
+        timedOut = true;
+        void this.#client.cancel(sessionId).catch(() => {});
+      }, remainingMs);
+    };
+    let finish = () => {};
     const ended = new Promise<void>((resolve) => {
-      finish = resolve;
+      finish = () => {
+        finished = true;
+        disarm();
+        resolve();
+      };
     });
     const turn: Turn = {
-      run: context.run,
-      role: context.role,
-      worktree: context.worktree,
-      readRoots: context.readRoots,
+      ...context,
       text: "",
-      stop: undefined,
       interrupted: false,
+      daemonStopped: false,
       waiting: 0,
-      onActivity: context.onActivity,
+      onWaitingChange: () => (turn.waiting > 0 ? disarm() : arm()),
       finish,
     };
     this.#left.turnStarts(sessionId);
     this.#turns.set(sessionId, turn);
-    let timedOut = false;
-    let elapsed = 0;
-    const timer = setInterval(() => {
-      if (turn.waiting > 0) return;
-      elapsed += 1000;
-      if (elapsed >= context.timeoutMs && !timedOut) {
-        timedOut = true;
-        void this.#client.cancel(sessionId).catch(() => {});
-      }
-    }, 1000);
+    arm();
     try {
       await this.#send(sessionId, prompt);
       await ended;
-      // The daemon's stop is on record before the client sees the socket close. Let the connection go and come back
-      // first, or the resend goes over a dying connection and fails as a lost session.
-      clearInterval(timer);
-      if (turn.interrupted) await this.#reconnected();
+      if (turn.daemonStopped) await this.#waitForState((s) => s !== "connected", 5_000);
+      await this.#connected();
       return {
         stopReason: turn.stop ?? "error",
         text: turn.text,
@@ -704,7 +527,7 @@ export class DaemonSessions implements Sessions {
         ...(turn.interrupted ? { interrupted: true } : {}),
       };
     } finally {
-      clearInterval(timer);
+      disarm();
       this.#turns.delete(sessionId);
       this.#cancelledBySupervisor.delete(sessionId);
     }

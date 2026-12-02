@@ -1,225 +1,252 @@
-// What the flows of one work item in the tracker share: dev and research runs both come from the `Todo` column, go
-// on when a person puts them back, and stop in Blocked with a comment.
-
 import type { StoreOps } from "../db/store.ts";
-import {
-  type BlockArgs,
-  type FlowHost,
-  type Intake,
-  NetworkWait,
-  PHASE_NAMES,
-  type Phase,
-} from "../engine/flow.ts";
+import * as F from "../engine/flow.ts";
 import { writeIntent } from "../engine/reconcile.ts";
-import { fullFlowPreflight, isFullFlow } from "../full-flow.ts";
 import { isNetworkError } from "../network.ts";
-import { preflight, sendBackComment } from "../preflight.ts";
-import { pickNext } from "../select.ts";
+import { fullFlowPreflight, isFullFlow, preflight, sendBackComment } from "../preflight.ts";
 import { applyPatch, type RunRecord } from "../store.ts";
-import type { Issue, Stage } from "../types.ts";
+import type { Config, Issue, Priority, Stage } from "../types.ts";
 
-/**
- * The `Todo` column: the next work item `pickNext` chooses, checked by `preflight`, which also says its kind. One
- * intake for dev and research both, so the choice between them is by priority and age, not by kind.
- */
-export const todoIntake = (host: FlowHost): Intake => ({
+const RANK: Record<Priority, number> = { urgent: 0, high: 1, medium: 2, low: 3 };
+const rankOf = (p: Priority | null) => (p === null ? 4 : RANK[p]);
+export const ROUND_WARN_NOTICE_PREFIX = "round_warn:";
+export const sha256 = (s: string, n = 16): string =>
+  new Bun.CryptoHasher("sha256").update(s).digest("hex").slice(0, n);
+
+type IssueRef = Pick<Issue, "id" | "number">;
+type PickCfg = Pick<Config, "columns" | "autoLabelId" | "allowedTypeIds">;
+export const commentIntent = (
+  tx: StoreOps,
+  run: string,
+  issue: IssueRef,
+  dedupe: string,
+  body: string,
+) => writeIntent(tx, { run, issue, kind: "comment", dedupe, payload: { body } });
+export const moveIntent = (
+  tx: StoreOps,
+  run: string,
+  i: IssueRef,
+  d: string,
+  to: Stage,
+  from: Stage | Stage[],
+) => writeIntent(tx, { run, issue: i, kind: "move", dedupe: d, payload: { to, from } });
+const movesOf = (s: Pick<StoreOps, "pendingIntents">, key: string) =>
+  s
+    .pendingIntents()
+    .filter((i) => i.kind === "move" && i.runKey === key)
+    .map((i) => i.payload as { to?: Stage; from?: Stage | Stage[] });
+const moveFromProgress = (tx: StoreOps, run: string, i: IssueRef, dedupe: string, to: Stage) => {
+  const base: Stage[] = to === "done" ? ["inProgress", "inReview"] : ["inProgress"];
+  const from = [...new Set([...base, ...movesOf(tx, run).flatMap((p) => p.from ?? [])])];
+  return moveIntent(tx, run, i, dedupe, to, from);
+};
+async function txAndFlush(h: F.FlowHost, issueId: number, fn: (tx: StoreOps) => void) {
+  h.d.store.transaction(fn);
+  await h.reconcile.flush(issueId, { capMs: h.d.mirrorCapMs ?? 10_000 });
+}
+
+export function pickNext(
+  issues: Issue[],
+  { columns: c, autoLabelId, allowedTypeIds }: PickCfg,
+): Issue | undefined {
+  const ok = (i: Issue) =>
+    i.columnId === c.todo &&
+    i.labelIds.includes(autoLabelId) &&
+    i.typeId !== null &&
+    allowedTypeIds.includes(i.typeId) &&
+    i.subtaskCount === 0 &&
+    i.blockerColumnIds?.every((b) => b === c.done || b === c.canceled);
+  const cmp = (a: Issue, b: Issue) =>
+    rankOf(a.priority) - rankOf(b.priority) ||
+    Date.parse(a.createdAt) - Date.parse(b.createdAt) ||
+    a.number - b.number;
+  return issues.filter(ok).sort(cmp)[0];
+}
+
+function clipEntry(entry: string, max: number): string {
+  const t = entry.trim();
+  if (t.length <= max) return t;
+  const nl = t.indexOf("\n");
+  if (nl > 0 && nl <= max - 40) {
+    const hdr = t.slice(0, nl).trimEnd();
+    const body = t.slice(nl + 1).trim();
+    const budget = max - hdr.length - 2;
+    return `${hdr}\n${body.length <= budget + 1 ? body : F.tail(body, budget)}`;
+  }
+  return F.tail(t, Math.max(1, max - 1));
+}
+export const clipFailureEntries = (entries: readonly string[], max = 1500): string =>
+  !entries.length
+    ? ""
+    : entries.length === 1
+      ? clipEntry(entries[0] ?? "", max)
+      : F.head(entries.map((e) => clipEntry(e, max)).join("\n\n"), max);
+export const roundWarnCycle = (tx: StoreOps, k: string) =>
+  `${tx.countEvents(k, "claimed")}-${tx.countEvents(k, "resumed")}`;
+
+export type ParsedRoundWarn =
+  | { scope: "run"; cycle: string; round: number }
+  | { scope: "node"; cycle: string; nodeId: string; round: number };
+export function parseRoundWarnDedupe(dedupe: string): ParsedRoundWarn | undefined {
+  if (!dedupe.startsWith(ROUND_WARN_NOTICE_PREFIX)) return undefined;
+  const p = dedupe.slice(ROUND_WARN_NOTICE_PREFIX.length).split(":");
+  const cycle = p[1] ?? "";
+  const round = Number(
+    p.length === 3 ? p[2] : p.length === 5 && p[2] === "node" && p[3] ? p[4] : NaN,
+  );
+  if (!/^\d+-\d+$/.test(cycle) || !Number.isInteger(round) || round < 1) return undefined;
+  return p.length === 3
+    ? { scope: "run", cycle, round }
+    : { scope: "node", cycle, nodeId: p[3] as string, round };
+}
+
+export type RoundWarnArgs = {
+  run: Pick<RunRecord, "key">;
+  issue: IssueRef;
+  nextRound: number;
+  maxFixRounds: number;
+  findings: string | readonly string[];
+  node?: { id: string; title: string };
+  stage?: string;
+  redact?: (text: string) => string;
+  session?: { kind: string; id: string };
+};
+export function recordRoundWarn(tx: StoreOps, a: RoundWarnArgs): boolean {
+  const key = a.run.key;
+  const [r, m, redact] = [a.nextRound, a.maxFixRounds, a.redact ?? ((s: string) => s)];
+  const dedupe = `${ROUND_WARN_NOTICE_PREFIX}${key}:${roundWarnCycle(tx, key)}${a.node ? `:node:${a.node.id}` : ""}:${r}`;
+  const sum = (max: number) =>
+    typeof a.findings === "string"
+      ? F.head(redact(a.findings), max)
+      : clipFailureEntries(a.findings.map(redact), max);
+  const lead = a.node
+    ? `提醒：节点 \`${a.node.id}\`（${a.node.title}）已连续失败 ${r} 次（第 ${m} 次失败将停止自动修复并交给人处理），Loop 会继续自动修复，无需立刻介入。`
+    : `提醒：当前任务已进入第 ${r} 轮修复（上限 ${m} 轮，达到上限仍未通过将停止自动修复并交给人处理），Loop 会继续自动修复，无需立刻介入。`;
+  const pfx = a.node
+    ? `节点 ${a.node.id} 已连续失败 ${r}/${m} 次（仍在自动运行）`
+    : `已进入第 ${r}/${m} 轮修复（仍在自动运行）`;
+  const cOk = commentIntent(tx, key, a.issue, dedupe, `${lead}\n\n当前核心问题：\n${sum(1500)}`);
+  const nOk = tx.notice(key, "stuck", `${pfx}：${sum(300)}`, dedupe, a.session);
+  if (!cOk && !nOk) return false;
+  tx.event(key, "round_warned", {
+    round: r,
+    maxFixRounds: m,
+    ...(a.stage !== undefined ? { stage: a.stage } : {}),
+    ...(a.node ? { nodeId: a.node.id } : {}),
+  });
+  return true;
+}
+
+export const todoIntake = (host: F.FlowHost): F.Intake => ({
   async want(held) {
-    const { config, tracker } = host.d;
+    const { config: cfg, tracker } = host.d;
     const todo = await tracker.listTodo();
     const issue = pickNext(
       todo.filter((i) => !held.has(i.key)),
-      config,
+      cfg,
     );
-    if (issue === undefined) {
-      const labeled = todo.filter((i) => i.labelIds.includes(config.autoLabelId));
-      const rightType = labeled.filter(
-        (i) => i.typeId !== null && config.allowedTypeIds.includes(i.typeId),
+    if (!issue) {
+      const labeled = todo.filter((i) => i.labelIds.includes(cfg.autoLabelId));
+      const right = labeled.filter(
+        (i) => i.typeId !== null && cfg.allowedTypeIds.includes(i.typeId),
       );
-      const leaves = rightType.filter((i) => i.subtaskCount === 0);
       return {
-        idle: `dry run: ${todo.length} in Todo, ${labeled.length} with auto, ${rightType.length} allowed type, ${leaves.length} leaf`,
+        idle: `dry run: ${todo.length} in Todo, ${labeled.length} with auto, ${right.length} allowed type, ${right.filter((i) => i.subtaskCount === 0).length} leaf`,
       };
     }
-    if (isFullFlow(issue, config)) {
-      const full = await fullFlowPreflight(issue, config, tracker);
+    if (isFullFlow(issue, cfg)) {
+      const full = await fullFlowPreflight(issue, cfg, tracker);
       if (!full.ok) return { reject: issue, reasons: full.reasons };
+      const { ok, specs, docs, graphSpecs } = full;
       return {
         take: issue,
-        accepted: {
-          ok: true,
-          kind: "dev",
-          specs: full.specs,
-          docs: full.docs,
-          ...(full.graphSpecs !== undefined ? { graphSpecs: full.graphSpecs } : {}),
-        },
+        accepted: { ok, kind: "dev", specs, docs, ...(graphSpecs ? { graphSpecs } : {}) },
       };
     }
-    const pre = preflight(issue, config);
-    if (!pre.ok) return { reject: issue, reasons: pre.reasons };
-    return { take: issue, accepted: pre };
+    const pre = preflight(issue, cfg);
+    return pre.ok ? { take: issue, accepted: pre } : { reject: issue, reasons: pre.reasons };
   },
-
   reject: (issue, reasons) => sendBack(host, issue, reasons),
 });
 
-/** Sends a work item back to Blocked with the reasons the preflight gave: one comment for one reason. */
-export const sendBack = async (host: FlowHost, issue: Issue, reasons: string[]): Promise<void> => {
-  const { store } = host.d;
+export async function sendBack(host: F.FlowHost, issue: Issue, reasons: string[]): Promise<void> {
   const body = sendBackComment(reasons);
-  const why = new Bun.CryptoHasher("sha256").update(body).digest("hex").slice(0, 12);
-  store.transaction((tx) => {
+  await txAndFlush(host, issue.id, (tx) => {
     const seq = tx.countEvents(issue.key, "preflight_rejected") + 1;
-    // One comment for one reason, however many rounds or re-queues see it (on purpose: a person who puts the
-    // work item back unfixed has already read it); the move is written each time, and does nothing
-    // when the work item is already in Blocked.
-    writeIntent(tx, {
-      run: issue.key,
-      issue,
-      kind: "comment",
-      dedupe: `rejected:${issue.key}:${why}`,
-      payload: { body },
-    });
-    // Not while a move to Blocked is still waiting: a tracker that is down must not collect one per round.
-    const waiting = tx.pendingIntents().some((i) => i.kind === "move" && i.runKey === issue.key);
-    if (!waiting)
-      writeIntent(tx, {
-        run: issue.key,
-        issue,
-        kind: "move",
-        dedupe: `move:${issue.key}:rejected:${seq}`,
-        payload: { to: "blocked", from: "todo" },
-      });
+    commentIntent(tx, issue.key, issue, `rejected:${issue.key}:${sha256(body, 12)}`, body);
+    if (!movesOf(tx, issue.key).length)
+      moveIntent(tx, issue.key, issue, `move:${issue.key}:rejected:${seq}`, "blocked", "todo");
     tx.event(issue.key, "preflight_rejected", { reasons: reasons.length });
   });
-  await host.reconcile.flush(issue.id, { capMs: host.d.mirrorCapMs ?? 10_000 });
-};
+}
 
-/** Unfinished goes on; blocked only once a person has put the work item back in `Todo` with the `auto` label. */
-export const ticketStillWanted = async (
-  host: FlowHost,
-  run: RunRecord,
-): Promise<{ issue: Issue; byPerson: boolean } | undefined> => {
-  const { config, tracker } = host.d;
+export async function ticketStillWanted(host: F.FlowHost, run: RunRecord) {
+  const { config: cfg, tracker } = host.d;
   const issue = await tracker.get(run.issueNumber);
-  const putBack =
-    issue.columnId === config.columns.todo && issue.labelIds.includes(config.autoLabelId);
-  if (run.phase === "blocked" && !putBack) return undefined;
-  // Not blocked and not done: the loop that was on it is gone (no step holds it).
-  return { issue, byPerson: run.phase === "blocked" };
-};
+  const putBack = issue.columnId === cfg.columns.todo && issue.labelIds.includes(cfg.autoLabelId);
+  return run.phase === "blocked" && !putBack
+    ? undefined
+    : { issue, byPerson: run.phase === "blocked" };
+}
 
-/** The state type a column stands for, for the event that says where a person moved a work item. */
-const stateTypeOf = (columnId: number, config: FlowHost["d"]["config"]): string => {
-  const { columns } = config;
-  if (columnId === columns.todo) return "unstarted";
-  if (columnId === columns.inProgress || columnId === columns.inReview) return "started";
-  if (columnId === columns.done) return "completed";
-  if (columnId === columns.canceled) return "canceled";
-  if (columnId === columns.blocked) return "blocked";
-  if (columnId === config.research?.backlogColumn || columnId === config.design?.backlogColumn)
-    return "backlog";
-  return "other";
-};
+function stateTypeOf(col: number, { columns: c, research, design }: Config): string {
+  if (col === c.todo) return "unstarted";
+  if (col === c.inProgress || col === c.inReview) return "started";
+  if (col === c.done) return "completed";
+  if (col === c.canceled) return "canceled";
+  if (col === c.blocked) return "blocked";
+  return col === research?.backlogColumn || col === design?.backlogColumn ? "backlog" : "other";
+}
 
-/** Still the loop's: in Todo or In Progress and carrying `auto`. Anything else is a person's move, to be respected. */
-export const ticketStillMine = async (
-  host: FlowHost,
+export async function ticketStillMine(
+  host: F.FlowHost,
   run: RunRecord,
-): Promise<true | { stateType: string }> => {
-  const { config, tracker } = host.d;
-  let issue: Issue;
-  try {
-    issue = await tracker.get(run.issueNumber);
-  } catch (error) {
-    if (error instanceof Error && isNetworkError(error.message)) throw new NetworkWait("tracker");
-    throw error;
-  }
-  const inColumn =
-    issue.columnId === config.columns.todo || issue.columnId === config.columns.inProgress;
-  if (inColumn && issue.labelIds.includes(config.autoLabelId)) return true;
-  return { stateType: stateTypeOf(issue.columnId, config) };
-};
+): Promise<true | { stateType: string }> {
+  const { config: cfg, tracker, store } = host.d;
+  const { columns: c } = cfg;
+  const issue = await tracker.get(run.issueNumber).catch((err) => {
+    if (err instanceof Error && isNetworkError(err.message)) throw new F.NetworkWait("tracker");
+    throw err;
+  });
+  const unblocking =
+    issue.columnId === c.blocked && movesOf(store, run.key).some((p) => p.to === "inProgress");
+  const mine =
+    (issue.columnId === c.todo || issue.columnId === c.inProgress || unblocking) &&
+    issue.labelIds.includes(cfg.autoLabelId);
+  return mine ? true : { stateType: stateTypeOf(issue.columnId, cfg) };
+}
 
-/**
- * Blocked: the reason in a comment on the work item, which says which session to open, and the work item in Blocked.
- * `redact` turns what was said into what may be written there.
- */
-export const blockTicket = async (
-  host: FlowHost,
-  { run, issue, said, resumeFrom, asked }: BlockArgs,
-  how: { firstPhase: Phase; session: string; redact: (said: string) => string },
-) => {
-  const { store } = host.d;
+type BlockHow = { firstPhase: F.Phase; session: string; redact: (said: string) => string };
+export async function blockTicket(
+  host: F.FlowHost,
+  { run, issue, said, resumeFrom, asked }: F.BlockArgs,
+  how: BlockHow,
+) {
   const reason = how.redact(said);
   const from = run.phase === "blocked" || run.phase === "done" ? how.firstPhase : run.phase;
   const body =
     asked?.comment ??
-    `自动化在「${PHASE_NAMES[from]}」卡住了：${reason}\n\n现场已保留：${how.session}可在 Cycle 桌面端打开接管。处理后把工单放回 Todo，自动化会在原会话里继续。`;
-  // The run and what the tracker should show are written together; the reconciler brings the tracker to it, now or on
-  // a later step. `blockSeq` is which Blocked this is for the run: one comment each, the next Blocked comments again.
-  store.transaction((tx) => {
-    const blockSeq = tx.countEvents(run.key, "blocked") + 1;
-    const waitingFrom = tx
-      .pendingIntents()
-      .filter((i) => i.kind === "move" && i.runKey === run.key)
-      .flatMap((i) => [(i.payload as { from?: Stage | Stage[] }).from ?? []].flat());
+    `自动化在「${F.PHASE_NAMES[from]}」卡住了：${reason}\n\n现场已保留：${how.session}可在 Cycle 桌面端打开接管。处理后把工单放回 Todo，自动化会在原会话里继续。`;
+  await txAndFlush(host, issue.id, (tx) => {
+    const seq = tx.countEvents(run.key, "blocked") + 1;
+    const dedupe = `blocked:${run.key}:${seq}`;
     tx.save(
       applyPatch(run, { phase: "blocked", blockedReason: reason, resumeFrom: resumeFrom ?? from }),
     );
-    writeIntent(tx, {
-      run: run.key,
-      issue,
-      kind: "comment",
-      dedupe: `blocked:${run.key}:${blockSeq}`,
-      payload: { body },
-    });
-    writeIntent(tx, {
-      run: run.key,
-      issue,
-      kind: "move",
-      dedupe: `move:${run.key}:${blockSeq}`,
-      // A claim still waiting was replaced by this move, so the work item may well still be where it said.
-      payload: { to: "blocked", from: ["inProgress", ...waitingFrom] },
-    });
+    commentIntent(tx, run.key, issue, dedupe, body);
+    moveFromProgress(tx, run.key, issue, `move:${run.key}:${seq}`, "blocked");
     tx.event(run.key, "blocked", { phase: from, round: run.round });
-    if (asked !== undefined)
-      tx.notice(run.key, "blocked", asked.notice, `blocked:${run.key}:${blockSeq}`, asked.session);
+    if (asked) tx.notice(run.key, "blocked", asked.notice, dedupe, asked.session);
   });
-  await host.reconcile.flush(issue.id, { capMs: host.d.mirrorCapMs ?? 10_000 });
   return { status: "blocked" as const, key: run.key, reason };
-};
+}
 
-/**
- * What a run that goes on to a stop (delivered, researched) says in the tracker: a comment and a move, written inside
- * the transaction of the run's own save. `what` tells this one from the next (a PR, a head and a decision); the
- * comment is one per `what`, however often the step runs. The move may come from where a claim still waiting left it.
- */
-export const tellTicket = (
+export function tellTicket(
   tx: StoreOps,
   run: Pick<RunRecord, "key">,
-  issue: Issue,
+  i: Issue,
   what: string,
   say: { body?: string; to?: Stage },
-): void => {
-  if (say.body !== undefined)
-    writeIntent(tx, {
-      run: run.key,
-      issue,
-      kind: "comment",
-      dedupe: `${what}`,
-      payload: { body: say.body },
-    });
-  if (say.to === undefined) return;
-  const waitingFrom = tx
-    .pendingIntents()
-    .filter((i) => i.kind === "move" && i.runKey === run.key)
-    .flatMap((i) => [(i.payload as { from?: Stage | Stage[] }).from ?? []].flat());
-  const baseFrom: Stage[] = say.to === "done" ? ["inProgress", "inReview"] : ["inProgress"];
-  writeIntent(tx, {
-    run: run.key,
-    issue,
-    kind: "move",
-    dedupe: `move:${what}`,
-    payload: { to: say.to, from: [...new Set([...baseFrom, ...waitingFrom])] },
-  });
-};
+) {
+  if (say.body !== undefined) commentIntent(tx, run.key, i, what, say.body);
+  if (say.to !== undefined) moveFromProgress(tx, run.key, i, `move:${what}`, say.to);
+}

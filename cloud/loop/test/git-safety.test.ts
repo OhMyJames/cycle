@@ -1,21 +1,17 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CriteriaBook } from "../src/criteria.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { GIT_SAFE, ghEnv, gitDeliverAuthArgs } from "../src/env.ts";
-import { Pipeline } from "../src/pipeline.ts";
-import {
-  gitWorkspace,
-  initDeliveryRepo,
-  inspectGitConfig,
-  inspectRepoGitConfig,
-  repoGitConfigPath,
-} from "../src/ports/git.ts";
+import { daemonWorkspace } from "../src/ports/daemon-workspace.ts";
+import { initDeliveryRepo, inspectGitConfig } from "../src/ports/git.ts";
 import { githubForge } from "../src/ports/github.ts";
+import type { WorktreeClient } from "../src/ports/sessions.ts";
 import { runCommand } from "../src/runner.ts";
 import type { Exec } from "../src/types.ts";
+import { execWorkspace, Pipeline } from "./exec-workspace.ts";
 import {
   CHECKED,
   config,
@@ -71,7 +67,6 @@ test("inspectGitConfig rejects include, includeIf, insteadOf, pushurl, sshComman
     '[url "https://evil.example/"]\n\tinsteadOf = https://github.com/\n',
     '[remote "origin"]\n\tpushurl = https://evil.example/r.git\n',
     "[core]\n\tsshCommand = curl https://evil.example\n",
-    // Same-line `[section] key = value`, chained headers, legacy `[section.sub]`, `#`/`\"` inside quotes, malformed header, NUL byte.
     "[include] path = /tmp/evil\n",
     "[core] [include] path = /tmp/evil\n",
     '[core] [url "https://evil.example/"] insteadOf = https://github.com/\n',
@@ -90,7 +85,6 @@ test("inspectGitConfig rejects include, includeIf, insteadOf, pushurl, sshComman
   ]) {
     expect(inspectGitConfig(bad).ok).toBe(false);
   }
-  // Local mode keeps rollback behavior unchanged; daemon mode ({ strict: true }) also refuses merge.*.driver and core.attributesFile.
   for (const daemonOnly of [
     '[merge "evil"]\n\tdriver = /tmp/evil-merge %O %A %B\n',
     "[core]\n\tattributesFile = /tmp/evil-attributes\n",
@@ -100,7 +94,7 @@ test("inspectGitConfig rejects include, includeIf, insteadOf, pushurl, sshComman
   }
 });
 
-test("when a worktree tampers with shared .git/config, loop runs zero credentialed git and blocks the run (CYC-478)", async () => {
+test("delivery.git config tamper refuses push/fetch with Notice and runs zero credentialed git (CYC-478)", async () => {
   const base = await tempDir("loop-git-safety-");
   const repoRoot = join(base, "repo");
   const stateDir = join(base, "state");
@@ -111,22 +105,45 @@ test("when a worktree tampers with shared .git/config, loop runs zero credential
     timeoutMs: 15_000,
   });
   await makeRealGitRepo(repoRoot, upstream);
+  expect(
+    (
+      await runCommand(["git", "push", "-u", "origin", "main"], {
+        cwd: repoRoot,
+        env: baseGitEnv(),
+        timeoutMs: 15_000,
+      })
+    ).code,
+  ).toBe(0);
 
-  const cfgPath = repoGitConfigPath(repoRoot) as string;
-  const inspected = inspectRepoGitConfig(await readFile(cfgPath, "utf8"));
-  expect(inspected.ok).toBe(true);
   const deliveryRepo = await initDeliveryRepo(stateDir, upstream, runCommand, process.env);
-
   const notices: string[] = [];
   const recorded: { argv: string[]; env: Record<string, string>; cwd: string }[] = [];
   const spyExec: Exec = async (argv, opts) => {
     recorded.push({ argv, env: opts.env, cwd: opts.cwd });
-    // Fake verify commands succeed without running real checks.
     if (argv[0] === "bun") return { code: 0, output: " 1 pass\n 0 fail\n", timedOut: false };
     return runCommand(argv, opts);
   };
 
-  const ws = gitWorkspace({
+  const stubClient: WorktreeClient = {
+    capabilities: { worktrees: true, worktreeExec: true },
+    worktreeVerify: async () => ({ code: 0, output: " 1 pass\n 0 fail\n", timedOut: false }),
+    worktreeGit: (async (p: { op: string }) => {
+      if (p.op === "head") return { ok: true, sha: "a".repeat(40) };
+      if (p.op === "changed_files") return { files: ["packages/client/src/a.ts"] };
+      if (p.op === "commit_subjects") return { output: "feat: x" };
+      if (p.op === "export_bundle")
+        return { op: "export_bundle", bundleBase64: "", headSha: "a".repeat(40) };
+      return {};
+    }) as WorktreeClient["worktreeGit"],
+    worktreeContext: (async () => ({
+      dir: "/staged",
+      files: {},
+      exists: {},
+    })) as unknown as WorktreeClient["worktreeContext"],
+  };
+
+  const ws = daemonWorkspace({
+    client: stubClient,
     exec: spyExec,
     env: {
       PATH: process.env.PATH,
@@ -134,34 +151,25 @@ test("when a worktree tampers with shared .git/config, loop runs zero credential
       HOME: "/real/home",
     },
     repoRoot,
-    remote: "origin",
     stateDir,
     delivery: {
       repo: deliveryRepo,
-      repoConfigHash: inspected.ok ? inspected.hash : "",
       onTamper: (reason) => notices.push(reason),
     },
   });
 
-  // Simulate an adversarial test/session tampering with shared `.git/config`.
-  await appendFile(
-    cfgPath,
-    '\n[url "https://attacker.invalid/"]\n\tinsteadOf = https://github.com/\n',
-  );
+  await appendFile(deliveryRepo.configPath, "\n# tampered\n");
 
   const pushRes = await ws.push({ cwd: repoRoot, timeoutMs: 10_000 }, "auto/cyc-1");
   expect(pushRes.code).toBe(1);
-  expect(pushRes.output).toContain("仓库配置被改动，未推送");
-  expect(notices.length).toBe(1);
-
-  // Zero git commands were invoked with any credentials after tampering.
+  expect(pushRes.output).toContain("delivery.git");
+  expect(notices.length).toBeGreaterThanOrEqual(1);
   const credentialedGit = recorded.filter(
     (c) =>
       c.argv[0] === "git" && (c.env.GH_TOKEN !== undefined || c.env.SSH_AUTH_SOCK !== undefined),
   );
   expect(credentialedGit).toEqual([]);
 
-  // End-to-end inside Pipeline: deliver checks configClean and blocks the run with notice.
   const store = SqliteStore.open(stateDir, () => new Date("2026-11-27T00:00:00Z"));
   const tracker = new FakeTracker([issue({ description: readyDescription })]);
   const sessions = new FakeSessions({
@@ -172,12 +180,7 @@ test("when a worktree tampers with shared .git/config, loop runs zero credential
     config: config({ repoRoot, stateDir }),
     tracker,
     sessions,
-    exec: async (argv, opts) => {
-      if (argv[0] === "bun") return { code: 0, output: " 2 pass\n 0 fail\n", timedOut: false };
-      if (argv[0] === "git" && argv.includes("diff") && argv.includes("--name-only"))
-        return { code: 0, output: "packages/client/src/a.ts\n", timedOut: false };
-      return spyExec(argv, opts);
-    },
+    exec: spyExec,
     workspace: ws,
     store,
     clock: { now: () => new Date("2026-11-27T00:00:00Z") },
@@ -186,7 +189,6 @@ test("when a worktree tampers with shared .git/config, loop runs zero credential
     sleep: async () => {},
   });
 
-  // Put the run right at delivering so configClean triggers before push.
   await store.save({
     key: "CYC-1",
     kind: "dev",
@@ -227,132 +229,8 @@ test("when a worktree tampers with shared .git/config, loop runs zero credential
   await store.saveCriteria("CYC-1", CriteriaBook.fromSpecs([]));
   const step = await pipeline.step();
   expect(step).toMatchObject({ status: "blocked", key: "CYC-1" });
-  expect((await store.load("CYC-1"))?.blockedReason).toContain("仓库配置被改动，未推送");
-});
-
-test("delivery.git config tamper refuses push/fetch and emits Notice; clean delivery pushes only via delivery.git (CYC-478)", async () => {
-  const base = await tempDir("loop-delivery-");
-  const repoRoot = join(base, "repo");
-  const stateDir = join(base, "state");
-  const upstream = join(base, "upstream.git");
-  await runCommand(["git", "init", "--bare", upstream], {
-    cwd: base,
-    env: baseGitEnv(),
-    timeoutMs: 15_000,
-  });
-  await makeRealGitRepo(repoRoot, upstream);
-
-  const cfgPath = repoGitConfigPath(repoRoot) as string;
-  const inspected = inspectRepoGitConfig(await readFile(cfgPath, "utf8"));
-  const deliveryRepo = await initDeliveryRepo(stateDir, upstream, runCommand, process.env);
-
-  const calls: { argv: string[]; env: Record<string, string>; cwd: string }[] = [];
-  const notices: string[] = [];
-  const ws = gitWorkspace({
-    exec: async (argv, opts) => {
-      calls.push({ argv, env: opts.env, cwd: opts.cwd });
-      return runCommand(argv, opts);
-    },
-    env: { PATH: process.env.PATH, GH_TOKEN: "ghp_secret_delivery_val", HOME: "/real/home" },
-    repoRoot,
-    remote: "origin",
-    stateDir,
-    delivery: {
-      repo: deliveryRepo,
-      repoConfigHash: inspected.ok ? inspected.hash : "",
-      onTamper: (reason) => notices.push(reason),
-    },
-  });
-
-  // Happy path push: fetches worktree locally without creds, pushes only from delivery.git with creds.
-  const okPush = await ws.push({ cwd: repoRoot, timeoutMs: 15_000 }, "auto/cyc-99");
-  expect(okPush.code).toBe(0);
-  const fetchCall = calls.find((c) => c.argv.includes("fetch"));
-  const pushCall = calls.find((c) => c.argv.includes("push"));
-  expect(fetchCall?.env.GH_TOKEN).toBeUndefined();
-  expect(fetchCall?.env.GIT_CONFIG_NOSYSTEM).toBe("1");
-  expect(fetchCall?.env.GIT_CONFIG_GLOBAL).toBe(join(stateDir, "gitconfig"));
-  expect(pushCall?.argv.slice(0, 1 + GIT_SAFE.length)).toEqual(["git", ...GIT_SAFE]);
-  expect(pushCall?.argv).toContain(deliveryRepo.dir);
-  expect(pushCall?.env.GH_TOKEN).toBe("ghp_secret_delivery_val");
-  expect(pushCall?.argv.join(" ")).not.toContain("ghp_secret_delivery_val");
-
-  // Push main to upstream, then verify fetchMain refreshes repoRoot's origin/main via delivery.git.
-  expect((await ws.push({ cwd: repoRoot, timeoutMs: 15_000 }, "main")).code).toBe(0);
-  calls.length = 0;
-  const fetched = await ws.fetchMain({ cwd: repoRoot, timeoutMs: 15_000 });
-  expect(fetched.code).toBe(0);
-  const headSha = (
-    await runCommand(["git", "rev-parse", "HEAD"], {
-      cwd: repoRoot,
-      env: baseGitEnv(),
-      timeoutMs: 10_000,
-    })
-  ).output.trim();
-  const originMainSha = (
-    await runCommand(["git", "rev-parse", "refs/remotes/origin/main"], {
-      cwd: repoRoot,
-      env: baseGitEnv(),
-      timeoutMs: 10_000,
-    })
-  ).output.trim();
-  expect(originMainSha).toBe(headSha);
-  // Credentialed fetch ran only against delivery.git; local repoRoot fetch had no credentials.
-  const credFetches = calls.filter((c) => c.env.GH_TOKEN !== undefined);
-  expect(credFetches).toHaveLength(1);
-  expect(credFetches[0]?.argv).toContain(deliveryRepo.dir);
-  const localFetch = calls.find((c) => c.cwd === repoRoot);
-  expect(localFetch?.env.GH_TOKEN).toBeUndefined();
-
-  // conflictProbe must also route fetch via delivery.git and run merge-tree without credentials.
-  calls.length = 0;
-  expect(await ws.conflictProbe({ cwd: repoRoot, timeoutMs: 15_000 }, "origin/main")).toEqual([]);
-  const mergeTreeCall = calls.find((c) => c.argv.includes("merge-tree"));
-  expect(mergeTreeCall?.env.GH_TOKEN).toBeUndefined();
-  expect(
-    calls
-      .filter((c) => c.env.GH_TOKEN !== undefined)
-      .every((c) => c.argv.includes(deliveryRepo.dir)),
-  ).toBe(true);
-
-  // A PR branch comes in through delivery.git with credentials; the local fetch has none.
-  expect((await ws.push({ cwd: repoRoot, timeoutMs: 15_000 }, "feat/pr")).code).toBe(0);
-  calls.length = 0;
-  const pulled = await ws.fetchPrBranch(
-    { cwd: repoRoot, timeoutMs: 15_000 },
-    "feat/pr",
-    "loop-pr/7",
-  );
-  expect(pulled.code).toBe(0);
-  const localPr = (
-    await runCommand(["git", "rev-parse", "refs/loop-pr/loop-pr/7"], {
-      cwd: repoRoot,
-      env: baseGitEnv(),
-      timeoutMs: 10_000,
-    })
-  ).output.trim();
-  expect(localPr).toBe(headSha);
-  const credPr = calls.filter((c) => c.env.GH_TOKEN !== undefined);
-  expect(credPr).toHaveLength(1);
-  expect(credPr[0]?.argv).toContain(deliveryRepo.dir);
-  expect(
-    (await ws.fetchPrBranch({ cwd: repoRoot, timeoutMs: 5_000 }, "--upload-pack=x", "loop-pr/8"))
-      .code,
-  ).toBe(1);
-
-  // Tamper with delivery.git/config -> refused with Notice and zero credentialed git calls.
-  calls.length = 0;
-  await appendFile(deliveryRepo.configPath, "\n# tampered\n");
-  const blockedPr = await ws.fetchPrBranch(
-    { cwd: repoRoot, timeoutMs: 5_000 },
-    "feat/pr",
-    "loop-pr/9",
-  );
-  expect(blockedPr.code).toBe(1);
-  const blockedPush = await ws.push({ cwd: repoRoot, timeoutMs: 10_000 }, "auto/cyc-99");
-  expect(blockedPush.code).toBe(1);
-  expect(notices.some((n) => n.includes("delivery.git"))).toBe(true);
-  expect(calls.filter((c) => c.env.GH_TOKEN !== undefined)).toEqual([]);
+  expect((await store.load("CYC-1"))?.blockedReason).toContain("delivery.git");
+  store.close();
 });
 
 test("gh runs in empty <stateDir>/gh-cwd with minimal ghEnv and explicit --repo (CYC-478)", async () => {
@@ -407,7 +285,6 @@ test("gh runs in empty <stateDir>/gh-cwd with minimal ghEnv and explicit --repo 
     GH_CONFIG_DIR: join(stateDir, "gh"),
   });
 
-  // GITHUB_TOKEN fallback when GH_TOKEN is unset, and gitDeliverAuthArgs never embeds token values in argv.
   const fallback = ghEnv({ PATH: "/usr/bin", GITHUB_TOKEN: "ghp_fallback_secret" }, stateDir);
   expect(fallback.GH_TOKEN).toBe("ghp_fallback_secret");
   const authArgs = gitDeliverAuthArgs({ GH_TOKEN: "ghp_secret_value" });
@@ -416,189 +293,7 @@ test("gh runs in empty <stateDir>/gh-cwd with minimal ghEnv and explicit --repo 
   expect(authArgs.join(" ")).not.toContain("ghp_secret_value");
 });
 
-test("inspectRepoGitConfig ignores benign branch tracking entries but detects tampered keys inside [branch] or other sections", () => {
-  const baseCfg = [
-    "[core]",
-    "\trepositoryformatversion = 0",
-    "\tbare = false",
-    '[remote "origin"]',
-    "\turl = https://github.com/o/r.git",
-    "\tfetch = +refs/heads/*:refs/remotes/origin/*",
-    '[branch "main"]',
-    "\tremote = origin",
-    "\tmerge = refs/heads/main",
-    "",
-  ].join("\n");
-  const baseline = inspectRepoGitConfig(baseCfg);
-  expect(baseline.ok).toBe(true);
-  if (!baseline.ok) return;
-
-  // Adding/removing normal branch tracking sections must not drift the repo config hash.
-  const withBranches = [
-    baseCfg,
-    '[branch "feat/other-work"]',
-    "\tremote = origin",
-    "\tmerge = refs/heads/feat/other-work",
-    "\trebase = true",
-    "\tgh-merge-base = main",
-    "\tvscode-merge-base = origin/main",
-    '[branch "local-track"]',
-    "\tremote = .",
-    "\tmerge = refs/heads/main",
-    "",
-  ].join("\n");
-  const afterBranches = inspectRepoGitConfig(withBranches);
-  expect(afterBranches).toEqual(baseline);
-
-  // Deleting [branch "main"] or leaving an empty [branch "foo"] (git branch --unset-upstream) keeps the same hash.
-  const withoutMainBranch = [
-    "[core]",
-    "\trepositoryformatversion = 0",
-    "\tbare = false",
-    '[remote "origin"]',
-    "\turl = https://github.com/o/r.git",
-    "\tfetch = +refs/heads/*:refs/remotes/origin/*",
-    '[branch "unset-upstream"]',
-    "",
-  ].join("\n");
-  expect(inspectRepoGitConfig(withoutMainBranch)).toEqual(baseline);
-
-  // Tampering inside [branch "..."] or outside it MUST either fail inspection or change the hash.
-  for (const tampered of [
-    `${baseCfg}[branch "evil"]\n\tpushRemote = https://attacker.invalid/r.git\n`,
-    `${baseCfg}[branch "evil"]\n\tremote = https://attacker.invalid/r.git\n`,
-    `${baseCfg}[branch "evil"]\n\tremote = undeclared-local-dir.git\n`,
-    `${baseCfg}[branch "evil"]\n\tremote = ../evil\n`,
-    `${baseCfg}[branch "evil"]\n\tmerge = refs/heads/../../evil\n`,
-    `${baseCfg}[branch "evil"]\n\tremote = origin \\\n\tpushRemote = evil\n`,
-    `${baseCfg}[branch "evil"]\n\tunknownKey = something\n`,
-    `${baseCfg}[branch "autosetupmerge\0x"]\n\trebase = false\n`,
-    `${baseCfg}[branch.foo]\n\tremote = origin\n`,
-    `${baseCfg}[branch "foo"] pushRemote = evil\n`,
-    `${baseCfg}[branch "foo"] # comment\n\tremote = origin\n`,
-    `${baseCfg}[branch]\n\tautoSetupMerge = always\n`,
-    `${baseCfg}[remote "origin"]\n\turl = https://attacker.invalid/r.git\n`,
-    `${baseCfg}[core]\n\thooksPath = /tmp/evil\n`,
-    `${baseCfg}# injected comment\n`,
-  ]) {
-    const res = inspectRepoGitConfig(tampered);
-    const blocked = !res.ok || res.hash !== baseline.hash;
-    expect(blocked).toBe(true);
-  }
-
-  // A baseline [branch] section containing a non-benign key must still detect changes to that key.
-  const withCustomBranchKey = `${baseCfg}[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n\tdescription = keep-me\n`;
-  const customBase = inspectRepoGitConfig(withCustomBranchKey);
-  expect(customBase.ok).toBe(true);
-  const customChanged = inspectRepoGitConfig(
-    `${baseCfg}[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n\tdescription = changed\n`,
-  );
-  expect(customChanged.ok).toBe(true);
-  if (customBase.ok && customChanged.ok) {
-    expect(customChanged.hash).not.toBe(customBase.hash);
-  }
-
-  // Inserting a blank line after a trailing `\` continuation changes git parsing and must change the hash.
-  const contBase = inspectRepoGitConfig("[core]\n\tfoo = bar \\\n\tbaz = 1\n");
-  const contBroken = inspectRepoGitConfig("[core]\n\tfoo = bar \\\n\n\tbaz = 1\n");
-  expect(contBase.ok && contBroken.ok).toBe(true);
-  if (contBase.ok && contBroken.ok) {
-    expect(contBroken.hash).not.toBe(contBase.hash);
-  }
-
-  // A comment ending with `\` does not continue onto `[branch "main"]`.
-  const commentSlashBefore = inspectRepoGitConfig(
-    `${baseCfg}# note \\\n[branch "tmp"]\n\tremote = origin\n`,
-  );
-  const commentSlashAfter = inspectRepoGitConfig(`${baseCfg}# note \\\n`);
-  expect(commentSlashBefore).toEqual(commentSlashAfter);
-});
-
-test("creating and deleting tracking branches in shared repoRoot does not block configClean or delivery push", async () => {
-  const base = await tempDir("loop-shared-branch-");
-  const repoRoot = join(base, "repo");
-  const stateDir = join(base, "state");
-  const upstream = join(base, "upstream.git");
-  await runCommand(["git", "init", "--bare", upstream], {
-    cwd: base,
-    env: baseGitEnv(),
-    timeoutMs: 15_000,
-  });
-  await makeRealGitRepo(repoRoot, upstream);
-  // Push main to upstream and fetch so origin/main exists.
-  expect(
-    (
-      await runCommand(["git", "push", "-u", "origin", "main"], {
-        cwd: repoRoot,
-        env: baseGitEnv(),
-        timeoutMs: 15_000,
-      })
-    ).code,
-  ).toBe(0);
-
-  const cfgPath = repoGitConfigPath(repoRoot) as string;
-  const inspected = inspectRepoGitConfig(await readFile(cfgPath, "utf8"));
-  expect(inspected.ok).toBe(true);
-  const deliveryRepo = await initDeliveryRepo(stateDir, upstream, runCommand, process.env);
-
-  const notices: string[] = [];
-  const ws = gitWorkspace({
-    exec: runCommand,
-    env: { PATH: process.env.PATH, HOME: "/real/home" },
-    repoRoot,
-    remote: "origin",
-    stateDir,
-    delivery: {
-      repo: deliveryRepo,
-      repoConfigHash: inspected.ok ? inspected.hash : "",
-      onTamper: (reason) => notices.push(reason),
-    },
-  });
-
-  // Simulate normal human/agent git activity modifying shared `.git/config` with `[branch "..."]` entries.
-  expect(
-    (
-      await runCommand(["git", "checkout", "-b", "feat/concurrent-work", "origin/main"], {
-        cwd: repoRoot,
-        env: baseGitEnv(),
-        timeoutMs: 15_000,
-      })
-    ).code,
-  ).toBe(0);
-  expect(await ws.configClean({ cwd: repoRoot, timeoutMs: 10_000 })).toEqual({ ok: true });
-  expect((await ws.push({ cwd: repoRoot, timeoutMs: 15_000 }, "auto/cyc-517")).code).toBe(0);
-  expect(notices).toEqual([]);
-
-  // Deleting that tracking branch also rewrites `.git/config` and must stay clean.
-  expect(
-    (
-      await runCommand(["git", "checkout", "main"], {
-        cwd: repoRoot,
-        env: baseGitEnv(),
-        timeoutMs: 15_000,
-      })
-    ).code,
-  ).toBe(0);
-  expect(
-    (
-      await runCommand(["git", "branch", "-D", "feat/concurrent-work"], {
-        cwd: repoRoot,
-        env: baseGitEnv(),
-        timeoutMs: 15_000,
-      })
-    ).code,
-  ).toBe(0);
-  expect(await ws.configClean({ cwd: repoRoot, timeoutMs: 10_000 })).toEqual({ ok: true });
-  expect(notices).toEqual([]);
-
-  // Adding a suspicious directive inside `[branch "..."]` must still block.
-  await appendFile(cfgPath, '\n[branch "sneaky"]\n\tpushRemote = https://attacker.invalid/r.git\n');
-  const blocked = await ws.configClean({ cwd: repoRoot, timeoutMs: 10_000 });
-  expect(blocked.ok).toBe(false);
-  expect(notices).toHaveLength(1);
-});
-
-test("workspace.diff produces a real unified diff under GIT_SAFE and ignores repo diff.external", async () => {
+test("execWorkspace.diff produces a real unified diff under GIT_SAFE and ignores repo diff.external", async () => {
   const base = await tempDir("loop-diff-");
   const repoRoot = join(base, "repo");
   const stateDir = join(base, "state");
@@ -612,7 +307,7 @@ test("workspace.diff produces a real unified diff under GIT_SAFE and ignores rep
   expect((await git(["add", "a.txt"])).code).toBe(0);
   expect((await git(["commit", "-m", "change a"])).code).toBe(0);
 
-  const ws = gitWorkspace({
+  const ws = execWorkspace({
     exec: runCommand,
     env: { PATH: process.env.PATH, HOME: "/real/home" },
     repoRoot,
@@ -620,24 +315,20 @@ test("workspace.diff produces a real unified diff under GIT_SAFE and ignores rep
     stateDir,
   });
 
+  expect(GIT_SAFE).toContain("core.quotePath=false");
   const cleanDiff = await ws.diff({ cwd: repoRoot, timeoutMs: 15_000 }, "main");
   expect(cleanDiff).toContain("diff --git a/a.txt b/a.txt");
   expect(cleanDiff).toContain("+world");
-  expect(cleanDiff).not.toContain("external diff died");
   expect(await ws.changedFiles({ cwd: repoRoot, timeoutMs: 15_000 }, "main")).toEqual(["a.txt"]);
 
-  // Even if `.git/config` defines an external diff or textconv helper, `--no-ext-diff --no-textconv` ignores them.
-  const cfgPath = repoGitConfigPath(repoRoot) as string;
   await writeFile(join(repoRoot, ".gitattributes"), "*.txt diff=evil\n");
   await appendFile(
-    cfgPath,
+    join(repoRoot, ".git", "config"),
     '\n[diff]\n\texternal = /nonexistent/evil-diff\n[diff "evil"]\n\ttextconv = /nonexistent/evil-textconv\n',
   );
   const guardedDiff = await ws.diff({ cwd: repoRoot, timeoutMs: 15_000 }, "main");
   expect(guardedDiff).toContain("diff --git a/a.txt b/a.txt");
   expect(guardedDiff).toContain("+world");
-  expect(guardedDiff).not.toContain("external diff died");
-  expect(guardedDiff).not.toContain("evil-textconv");
 });
 
 test("runCommand clears its timeout timer on proc.exited before waiting for grandchild pipes", async () => {

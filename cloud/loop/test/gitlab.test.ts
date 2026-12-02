@@ -462,7 +462,12 @@ test("cancelPipeline cancels the head pipeline, and is a no-op without one", asy
 test("changedPaths, openPrs and authorPermission", async () => {
   const { forge } = setup({
     [`GET ${P}/merge_requests/7`]: () => J(mr()),
-    [`GET ${P}/merge_requests/7/diffs`]: () => J([{ new_path: "a.ts" }, { new_path: "b/c.ts" }]),
+    [`GET ${P}/merge_requests/7/diffs`]: () =>
+      J([
+        { new_path: "a.ts" },
+        { old_path: "deploy/prod.yml", new_path: "docs/prod.yml" },
+        { new_path: "b/c.ts" },
+      ]),
     [`GET ${P}/merge_requests`]: () =>
       J([
         {
@@ -479,7 +484,10 @@ test("changedPaths, openPrs and authorPermission", async () => {
       J(r.query.includes("username=al") ? [{ id: 5, username: "al" }] : []),
     [`GET ${P}/members/all/5`]: () => J({ access_level: 40 }),
   });
-  expect(await forge.changedPaths(at, "7")).toEqual({ ok: true, paths: ["a.ts", "b/c.ts"] });
+  expect(await forge.changedPaths(at, "7")).toEqual({
+    ok: true,
+    paths: ["a.ts", "deploy/prod.yml", "docs/prod.yml", "b/c.ts"],
+  });
   expect(await forge.openPrs(at)).toEqual({
     ok: true,
     prs: [

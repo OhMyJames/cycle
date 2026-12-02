@@ -1,157 +1,157 @@
-// Daemon-backed `Workspace` implementation (CYC-594): executes every worktree git, install, verify, and read-only
-// context operation over L1 `_cycle/worktree/*` RPCs while keeping remote credentials exclusively in control-plane
-// `<stateDir>/delivery.git` and transferring code objects via incremental `git bundle`.
-
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
+import type * as Proto from "@cycle/protocol";
 import { CycleErrorCode, WORKTREE_BUNDLE_MAX_BYTES } from "@cycle/protocol";
 import { isVirtualRepoRoot } from "../config-file.ts";
 import { Blocked, NetworkWait } from "../engine/flow.ts";
-import { GIT_SAFE, gitCleanEnv, gitDeliverAuthArgs, gitDeliverEnv } from "../env.ts";
-import { withRepoLock } from "../git-lock.ts";
+import * as E from "../env.ts";
 import { floorHits } from "../guard/floor.ts";
 import type { Exec } from "../types.ts";
-import { type DeliveryRepo, inspectGitConfig } from "./git.ts";
+import { type At, errMsg, fail, HEX_SHA, OK } from "./forge.ts";
+import { type DeliveryRepo, inspectGitConfig, resolvePrFetch, withRepoLock } from "./git.ts";
 import { DaemonUnavailableError, type WorktreeClient } from "./sessions.ts";
-import type { Done, Out, Workspace } from "./workspace.ts";
+import { badOut, type Done, okOut, trimLines, type Workspace } from "./workspace.ts";
 
-export type DaemonDeliveryConfig = {
-  repo: DeliveryRepo;
-  /** Called whenever a `delivery.git/config` or daemon `.git/config` tamper is detected. */
-  onTamper?: (reason: string) => void;
+export type DaemonDeliveryConfig = { repo: DeliveryRepo; onTamper?: (reason: string) => void };
+const FATAL_REASONS = new Set(
+  "config_tampered not_a_worktree not_a_repository invalid_path".split(" "),
+);
+const REV_QUIET = "rev-parse --verify --quiet".split(" ");
+const DIFF_NAMES = "diff --no-ext-diff --name-only".split(" ");
+const isRpcError = (e: unknown): boolean =>
+  typeof (e as { code?: unknown } | null)?.code === "number";
+const isDisconnectError = (e: unknown): boolean =>
+  e instanceof DaemonUnavailableError ||
+  (e as { code?: unknown } | null)?.code === CycleErrorCode.DaemonStopped;
+const errReason = (e: unknown): string | undefined => {
+  const r = (e as { data?: { reason?: unknown } } | null)?.data?.reason;
+  return typeof r === "string" ? r : undefined;
 };
-
-const SHA = /^[0-9a-f]{40,64}$/i;
-const CHECK_PATHS_BATCH = 256;
-
-const errText = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
-const isRpcError = (error: unknown): boolean =>
-  typeof (error as { code?: unknown } | null)?.code === "number";
-
-const isDisconnectError = (error: unknown): boolean => {
-  if (error instanceof DaemonUnavailableError) return true;
-  const code = (error as { code?: unknown } | null)?.code;
-  return code === CycleErrorCode.DaemonStopped;
+const isSafeCheckPath = (p: string): boolean =>
+  p !== "" &&
+  p.length <= 1024 &&
+  !p.startsWith("/") &&
+  !p.startsWith("\\") &&
+  !p.includes("\0") &&
+  !p.split(/[/\\]/).includes("..");
+const isWorktreeRootPath = (p: string): boolean => {
+  if (!isSafeCheckPath(p)) return false;
+  const n = posix.normalize(p.replaceAll("\\", "/"));
+  return n === "." || n === "./";
 };
-
-const errReason = (error: unknown): string | undefined => {
-  const data = (error as { data?: { reason?: unknown } } | null)?.data;
-  return typeof data?.reason === "string" ? data.reason : undefined;
-};
-
-const FATAL_WORKTREE_REASONS = new Set([
-  "config_tampered",
-  "not_a_worktree",
-  "not_a_repository",
-  "invalid_path",
-]);
-
-const isSafeCheckPath = (path: string): boolean => {
-  if (
-    path === "" ||
-    path.length > 1024 ||
-    path.startsWith("/") ||
-    path.startsWith("\\") ||
-    path.includes("\0")
-  )
-    return false;
-  return !path.split(/[/\\]/).includes("..");
-};
-
-const isWorktreeRootPath = (path: string): boolean => {
-  if (!isSafeCheckPath(path)) return false;
-  const normalized = posix.normalize(path.replaceAll("\\", "/"));
-  return normalized === "." || normalized === "./";
-};
-
-export const daemonWorkspace = (deps: {
-  client: WorktreeClient;
-  exec: Exec;
-  env: Record<string, string | undefined>;
-  /** Repository checkout path on the daemon host (never touched on the Loop control-plane disk). */
-  repoRoot: string;
-  baseBranch?: string;
-  baseRef?: string;
-  stateDir: string;
+type DaemonWsBase = { client: WorktreeClient; exec: Exec; env: Record<string, string | undefined> };
+type DaemonWsRepo = { repoRoot: string; baseBranch?: string; baseRef?: string; stateDir: string };
+type DaemonWsHooks = {
   delivery?: DaemonDeliveryConfig;
-  /** Optional observer invoked when `push` detects paths matching `guard/floor.ts` inside `delivery.git`. */
+  auth?: E.GitDeliverAuth;
   onFloorHit?: (hits: string[], branch: string, headSha: string) => void;
-}): Workspace => {
-  const { client, exec, env, repoRoot, stateDir, delivery, onFloorHit } = deps;
+};
+export type DaemonWsDeps = DaemonWsBase & DaemonWsRepo & DaemonWsHooks;
+export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
+  const { client, exec, env, repoRoot, stateDir, delivery, auth, onFloorHit } = deps;
   const baseBranch = deps.baseBranch ?? "main";
   const baseRef = deps.baseRef ?? `origin/${baseBranch}`;
   const originMainRef = `refs/remotes/origin/${baseBranch}`;
-
-  const deliveryCwd = () => (delivery !== undefined ? dirname(delivery.repo.dir) : stateDir);
-
-  const throwIfDisconnected = (op: string, error: unknown): void => {
-    if (error instanceof NetworkWait) throw error;
-    if (isDisconnectError(error)) throw new NetworkWait(`worktreeGit:${op}`);
+  const mainFetchSpec = `+refs/heads/${baseBranch}:${originMainRef}`;
+  const deliveryCwd = () => (delivery ? dirname(delivery.repo.dir) : stateDir);
+  let tmpDirReady = false;
+  const [wgit, wctx] = [client.worktreeGit.bind(client), client.worktreeContext.bind(client)];
+  const atArgs = ({ cwd, timeoutMs }: At) => ({ cwd, timeoutMs });
+  const throwIfDisconnected = (op: string, err: unknown): void => {
+    if (err instanceof NetworkWait) throw err;
+    if (isDisconnectError(err)) throw new NetworkWait(`worktreeGit:${op}`);
   };
-
-  /**
-   * Maps benign structured daemon JSON-RPC errors to local-compatible fallbacks while propagating positive transport
-   * disconnects as `NetworkWait` and surfacing fatal security/boundary errors (`config_tampered`, `not_a_worktree`,
-   * `not_a_repository`, `invalid_path`) and non-RPC faults (e.g. version skew, fs errors, "daemon too old").
-   */
+  const noteTamper = (err: unknown, suffix = "") => {
+    const r = errReason(err);
+    if (r === "config_tampered") delivery?.onTamper?.(`仓库配置被改动${suffix}（${errMsg(err)}）`);
+    return r;
+  };
   const soft = async <T>(op: string, fn: () => Promise<T>, fallback: T): Promise<T> => {
     try {
       return await fn();
-    } catch (error) {
-      throwIfDisconnected(op, error);
-      if (!isRpcError(error)) throw error;
-      const reason = errReason(error);
-      if (reason === "config_tampered") {
-        delivery?.onTamper?.(`仓库配置被改动（${errText(error)}）`);
-      }
-      if (reason !== undefined && FATAL_WORKTREE_REASONS.has(reason)) {
-        throw error;
-      }
+    } catch (err) {
+      throwIfDisconnected(op, err);
+      if (!isRpcError(err)) throw err;
+      const r = noteTamper(err);
+      if (r !== undefined && FATAL_REASONS.has(r)) throw err;
       return fallback;
     }
   };
-
-  const gitControl = (timeoutMs: number, args: string[]) =>
-    exec(["git", ...GIT_SAFE, ...args], {
-      cwd: deliveryCwd(),
-      env: gitCleanEnv(env, stateDir),
-      timeoutMs,
-    });
-
-  const gitDeliver = (timeoutMs: number, args: string[]) =>
-    exec(["git", ...GIT_SAFE, ...gitDeliverAuthArgs(env), ...args], {
-      cwd: deliveryCwd(),
-      env: gitDeliverEnv(env, stateDir),
-      timeoutMs,
-    });
-
-  const checkDeliveryConfig = (): Done => {
-    if (delivery === undefined) return { ok: true };
-    if (!existsSync(delivery.repo.configPath)) {
-      const reason = "delivery.git 配置缺失，拒绝带凭据执行";
-      delivery.onTamper?.(reason);
-      return { ok: false, error: reason };
+  const gitRes = async <T>(op: string, fn: () => Promise<T>) => {
+    try {
+      return await fn();
+    } catch (err) {
+      throwIfDisconnected(op, err);
+      return fail(errMsg(err));
     }
-    const text = readFileSync(delivery.repo.configPath, "utf8");
-    const inspected = inspectGitConfig(text, { strict: true });
-    if (!inspected.ok || inspected.hash !== delivery.repo.configHash) {
-      const reason = "delivery.git 配置被改动，拒绝带凭据执行";
-      delivery.onTamper?.(reason);
-      return { ok: false, error: reason };
-    }
-    return { ok: true };
   };
-
-  const withTempBundle = async <T>(
-    prefix: string,
-    fn: (tmpFile: string) => Promise<T>,
-  ): Promise<T> => {
+  type DoneOp =
+    | "merge_base"
+    | "abort_merge"
+    | "reset_hard"
+    | "commit_merge"
+    | "install"
+    | "release_node_modules";
+  const gitOp = <P extends Proto.WorktreeGitParams & { op: DoneOp }>(params: P): Promise<Done> =>
+    gitRes(params.op, async () => {
+      const r = (await wgit(params)) as { ok: boolean; error?: string };
+      return r.ok ? OK : fail(r.error ?? "failed");
+    });
+  const gitSoft = <P extends Proto.WorktreeGitParams, R>(
+    params: P,
+    fallback: R,
+    pick: (r: Proto.WorktreeGitResultFor<P["op"]>) => R,
+  ): Promise<R> => soft(params.op, async () => pick(await wgit(params)), fallback);
+  const ctxCall = async <T>(op: string, fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (err) {
+      throwIfDisconnected(op, err);
+      throw err;
+    }
+  };
+  const gitDir = (timeoutMs: number, ...args: string[]) =>
+    exec(["git", ...E.GIT_SAFE, "--git-dir", delivery?.repo.dir ?? "", ...args], {
+      cwd: deliveryCwd(),
+      env: E.gitCleanEnv(env, stateDir),
+      timeoutMs,
+    });
+  const gitDeliver = (timeoutMs: number, ...args: string[]) => {
+    const pre = [
+      ...E.GIT_SAFE,
+      ...E.gitDeliverAuthArgs(env, auth),
+      "--git-dir",
+      delivery?.repo.dir ?? "",
+    ];
+    return exec(["git", ...pre, ...args], {
+      cwd: deliveryCwd(),
+      env: E.gitDeliverEnv(env, stateDir, auth),
+      timeoutMs,
+    });
+  };
+  const failTamper = (reason: string): Done => {
+    delivery?.onTamper?.(reason);
+    return fail(reason);
+  };
+  const checkDeliveryConfig = (): Done => {
+    if (!delivery) return OK;
+    if (!existsSync(delivery.repo.configPath))
+      return failTamper("delivery.git 配置缺失，拒绝带凭据执行");
+    const inspected = inspectGitConfig(readFileSync(delivery.repo.configPath, "utf8"), {
+      strict: true,
+    });
+    return !inspected.ok || inspected.hash !== delivery.repo.configHash
+      ? failTamper("delivery.git 配置被改动，拒绝带凭据执行")
+      : OK;
+  };
+  const withTempBundle = async <T>(prefix: string, fn: (f: string) => Promise<T>): Promise<T> => {
     const tmpDir = join(stateDir, "tmp");
-    await mkdir(tmpDir, { recursive: true, mode: 0o700 });
+    if (!tmpDirReady || !existsSync(tmpDir)) {
+      await mkdir(tmpDir, { recursive: true, mode: 0o700 });
+      tmpDirReady = true;
+    }
     const tmpFile = join(tmpDir, `${prefix}-${randomBytes(8).toString("hex")}.bundle`);
     try {
       return await fn(tmpFile);
@@ -159,763 +159,350 @@ export const daemonWorkspace = (deps: {
       await rm(tmpFile, { force: true }).catch(() => undefined);
     }
   };
-
-  const hasCommitInDelivery = async (sha: string, timeoutMs: number): Promise<boolean> => {
-    if (delivery === undefined || !SHA.test(sha)) return false;
-    const res = await gitControl(timeoutMs, [
-      "--git-dir",
-      delivery.repo.dir,
-      "cat-file",
-      "-e",
-      `${sha}^{commit}`,
-    ]);
-    return res.code === 0;
-  };
-
-  const isAncestorInDelivery = async (
-    ancestor: string,
-    descendant: string,
+  const hasCommitInDelivery = async (sha: string, timeoutMs: number) =>
+    Boolean(delivery && HEX_SHA.test(sha)) &&
+    (await gitDir(timeoutMs, "cat-file", "-e", `${sha}^{commit}`)).code === 0;
+  const isAncestorInDelivery = async (a: string, d: string, timeoutMs: number) =>
+    Boolean(delivery && HEX_SHA.test(a) && HEX_SHA.test(d)) &&
+    (await gitDir(timeoutMs, "merge-base", "--is-ancestor", a, d)).code === 0;
+  const syncRefToDaemon = async (
+    refName: string,
+    targetSha: string,
+    prereqRef: string,
     timeoutMs: number,
-  ): Promise<boolean> => {
-    if (delivery === undefined || !SHA.test(ancestor) || !SHA.test(descendant)) return false;
-    const res = await gitControl(timeoutMs, [
-      "--git-dir",
-      delivery.repo.dir,
-      "merge-base",
-      "--is-ancestor",
-      ancestor,
-      descendant,
-    ]);
-    return res.code === 0;
-  };
-
-  /**
-   * Synchronizes `refName` (resolved to `targetSha`) from control-plane `delivery.git` to daemon's `repoRoot`.
-   * Zero-byte update when daemon already has `targetSha` (skipping rewind when daemon's ref is already ahead);
-   * otherwise builds an incremental bundle against daemon's known `prerequisiteRef`. Fails clearly instead of falling
-   * back to a full-history bundle when no common prerequisite exists in `delivery.git`.
-   */
-  const syncRefToDaemon = async (input: {
-    refName: string;
-    targetSha: string;
-    prerequisiteRef: string;
-    timeoutMs: number;
-  }): Promise<Out> => {
-    if (delivery === undefined) {
-      return { code: 1, output: "delivery.git 未初始化，无法同步代码", timedOut: false };
-    }
-    const { refName, targetSha, prerequisiteRef, timeoutMs } = input;
+  ) => {
+    if (!delivery) return badOut("delivery.git 未初始化，无法同步代码");
     try {
-      const has = await client.worktreeGit({
+      const has = await wgit({
         op: "has_commit",
         repoRoot,
         sha: targetSha,
-        ref: prerequisiteRef,
+        ref: prereqRef,
         timeoutMs,
       });
       if (has.exists) {
-        if (prerequisiteRef === refName && has.refSha === targetSha) {
-          return { code: 0, output: "", timedOut: false };
-        }
-        if (
-          prerequisiteRef === refName &&
+        const anc =
           has.refSha !== null &&
           (has.isAncestor === true ||
             (has.isAncestor === undefined &&
-              (await isAncestorInDelivery(targetSha, has.refSha, timeoutMs))))
-        ) {
-          return { code: 0, output: "", timedOut: false };
-        }
-        await client.worktreeGit({
-          op: "import_bundle",
-          repoRoot,
-          refs: [{ src: targetSha, dst: refName }],
-          timeoutMs,
-        });
-        return { code: 0, output: "", timedOut: false };
+              (await isAncestorInDelivery(targetSha, has.refSha, timeoutMs))));
+        if (!(prereqRef === refName && (has.refSha === targetSha || anc)))
+          await wgit({
+            op: "import_bundle",
+            repoRoot,
+            refs: [{ src: targetSha, dst: refName }],
+            timeoutMs,
+          });
+        return okOut();
       }
-
-      const allowInitialSeed = has.refSha === null && isVirtualRepoRoot(repoRoot);
+      const allowSeed = has.refSha === null && isVirtualRepoRoot(repoRoot);
       if (
-        !allowInitialSeed &&
+        !allowSeed &&
         (has.refSha === null || !(await hasCommitInDelivery(has.refSha, timeoutMs)))
-      ) {
-        return {
-          code: 1,
-          output: `无法增量同步 ${refName}：daemon 仓库当前基准引用 ${prerequisiteRef}（${has.refSha ?? "缺失"}）不在控制面 delivery.git 中，已拒绝全量打包；请重新同步 daemon 仓库基准`,
-          timedOut: false,
-        };
-      }
-
+      )
+        return badOut(
+          `无法增量同步 ${refName}：daemon 仓库当前基准引用 ${prereqRef}（${has.refSha ?? "缺失"}）不在控制面 delivery.git 中，已拒绝全量打包；请重新同步 daemon 仓库基准`,
+        );
       return await withTempBundle("down", async (tmpFile) => {
-        const bundleArgs = allowInitialSeed
-          ? ["--git-dir", delivery.repo.dir, "bundle", "create", tmpFile, refName]
-          : [
-              "--git-dir",
-              delivery.repo.dir,
-              "bundle",
-              "create",
-              tmpFile,
-              `^${has.refSha}`,
-              refName,
-            ];
-        const bundled = await gitControl(timeoutMs, bundleArgs);
-        if (bundled.code !== 0 || bundled.timedOut) {
+        const range = allowSeed ? [refName] : [`^${has.refSha}`, refName];
+        const bundled = await gitDir(timeoutMs, "bundle", "create", tmpFile, ...range);
+        if (bundled.code !== 0 || bundled.timedOut)
           return bundled.timedOut
             ? bundled
-            : {
-                code: 1,
-                output: `增量打包 ${has.refSha}..${refName} 失败（已拒绝全量打包）：${bundled.output.trim()}`,
-                timedOut: false,
-              };
-        }
+            : badOut(
+                `增量打包 ${has.refSha}..${refName} 失败（已拒绝全量打包）：${bundled.output.trim()}`,
+              );
         const info = await stat(tmpFile);
-        if (info.size > WORKTREE_BUNDLE_MAX_BYTES) {
-          return {
-            code: 1,
-            output: `同步包体积 ${info.size} 字节超出上限 ${WORKTREE_BUNDLE_MAX_BYTES} 字节`,
-            timedOut: false,
-          };
-        }
-        const bytes = await readFile(tmpFile);
-        await client.worktreeGit({
+        if (info.size > WORKTREE_BUNDLE_MAX_BYTES)
+          return badOut(`同步包体积 ${info.size} 字节超出上限 ${WORKTREE_BUNDLE_MAX_BYTES} 字节`);
+        const bundleBase64 = (await readFile(tmpFile)).toString("base64");
+        await wgit({
           op: "import_bundle",
           repoRoot,
-          bundleBase64: bytes.toString("base64"),
+          bundleBase64,
           refs: [{ src: refName, dst: refName }],
           timeoutMs,
         });
-        return { code: 0, output: "", timedOut: false };
+        return okOut();
       });
-    } catch (error) {
-      throwIfDisconnected("sync_ref", error);
-      return {
-        code: 1,
-        output: errText(error),
-        timedOut: false,
-      };
+    } catch (err) {
+      throwIfDisconnected("sync_ref", err);
+      return badOut(errMsg(err));
     }
   };
-
-  const fetchDeliveryMain = (timeoutMs: number): Promise<Out> => {
-    if (delivery === undefined) {
-      return Promise.resolve({ code: 1, output: "delivery.git 未初始化", timedOut: false });
-    }
-    return gitDeliver(timeoutMs, [
-      "--git-dir",
-      delivery.repo.dir,
-      "fetch",
-      "origin",
-      `+refs/heads/${baseBranch}:${originMainRef}`,
-    ]);
+  const fetchAndSync = async (
+    spec: string,
+    targetRef: string,
+    prereqRef: string,
+    timeoutMs: number,
+  ) => {
+    const valid = checkDeliveryConfig();
+    if (!valid.ok) return badOut(valid.error);
+    const fetched = await gitDeliver(timeoutMs, "fetch", "origin", spec);
+    if (fetched.code !== 0 || fetched.timedOut) return fetched;
+    const rev = await gitDir(timeoutMs, "rev-parse", "--verify", `${targetRef}^{commit}`);
+    return rev.code !== 0 || rev.timedOut
+      ? rev
+      : syncRefToDaemon(targetRef, rev.output.trim(), prereqRef, timeoutMs);
   };
-
   const fetchMain: Workspace["fetchMain"] = (at) =>
-    withRepoLock(repoRoot, async () => {
-      if (delivery === undefined) {
-        return { code: 1, output: "delivery.git 未初始化，无法拉取主分支", timedOut: false };
-      }
-      const valid = checkDeliveryConfig();
-      if (!valid.ok) return { code: 1, output: valid.error, timedOut: false };
-      const fetched = await fetchDeliveryMain(at.timeoutMs);
-      if (fetched.code !== 0 || fetched.timedOut) return fetched;
-      const rev = await gitControl(at.timeoutMs, [
-        "--git-dir",
-        delivery.repo.dir,
-        "rev-parse",
-        "--verify",
-        `${originMainRef}^{commit}`,
-      ]);
-      if (rev.code !== 0 || rev.timedOut) return rev;
-      return syncRefToDaemon({
-        refName: originMainRef,
-        targetSha: rev.output.trim(),
-        prerequisiteRef: originMainRef,
-        timeoutMs: at.timeoutMs,
-      });
-    });
-
+    withRepoLock(repoRoot, async () =>
+      !delivery
+        ? badOut("delivery.git 未初始化，无法拉取主分支")
+        : fetchAndSync(mainFetchSpec, originMainRef, originMainRef, at.timeoutMs),
+    );
   const fetchPrBranch: Workspace["fetchPrBranch"] = (at, branch, localName, sha) =>
     withRepoLock(repoRoot, async () => {
-      const bad = (output: string): Out => ({ code: 1, output, timedOut: false });
-      const source = sha !== undefined && /^[0-9a-f]{40}$/.test(sha) ? sha : `refs/heads/${branch}`;
-      if (
-        source !== sha &&
-        (!/^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(branch) || branch.includes(".."))
-      ) {
-        return bad(`不支持的分支名（不重试）：${branch}`);
-      }
-      if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(localName) || localName.includes("..")) {
-        return bad(`本地分支名不安全：${localName}`);
-      }
-      if (delivery === undefined) return bad("delivery.git 未初始化，无法拉取 PR 分支");
-      const valid = checkDeliveryConfig();
-      if (!valid.ok) return bad(valid.error);
-      const stageRef = `refs/loop-pr/${localName}`;
-      const fetched = await gitDeliver(at.timeoutMs, [
-        "--git-dir",
-        delivery.repo.dir,
-        "fetch",
-        "origin",
-        `+${source}:${stageRef}`,
-      ]);
-      if (fetched.code !== 0 || fetched.timedOut) return fetched;
-      const rev = await gitControl(at.timeoutMs, [
-        "--git-dir",
-        delivery.repo.dir,
-        "rev-parse",
-        "--verify",
-        `${stageRef}^{commit}`,
-      ]);
-      if (rev.code !== 0 || rev.timedOut) return rev;
-      return syncRefToDaemon({
-        refName: stageRef,
-        targetSha: rev.output.trim(),
-        prerequisiteRef: originMainRef,
-        timeoutMs: at.timeoutMs,
-      });
+      const res = resolvePrFetch(branch, localName, sha);
+      if (!res.ok) return badOut(res.error);
+      if (!delivery) return badOut("delivery.git 未初始化，无法拉取 PR 分支");
+      return fetchAndSync(
+        `+${res.source}:${res.stageRef}`,
+        res.stageRef,
+        originMainRef,
+        at.timeoutMs,
+      );
     });
-
   const push: Workspace["push"] = async (at, branch) => {
-    const bad = (output: string): Out => ({ code: 1, output, timedOut: false });
-    if (delivery === undefined) return bad("delivery.git 未初始化，无法推送");
+    if (!delivery) return badOut("delivery.git 未初始化，无法推送");
     const valid = checkDeliveryConfig();
-    if (!valid.ok) return bad(valid.error);
-
+    if (!valid.ok) return badOut(valid.error);
     let exported: Awaited<ReturnType<WorktreeClient["worktreeGit"]>> & { op: "export_bundle" };
     try {
-      exported = await client.worktreeGit({
-        op: "export_bundle",
-        cwd: at.cwd,
-        baseRef,
-        timeoutMs: at.timeoutMs,
-      });
-    } catch (error) {
-      throwIfDisconnected("export_bundle", error);
-      const msg = errText(error);
-      if (errReason(error) === "config_tampered") {
-        delivery.onTamper?.(`仓库配置被改动，未推送（${msg}）`);
-      }
-      return bad(msg);
+      exported = await wgit({ op: "export_bundle", ...atArgs(at), baseRef });
+    } catch (err) {
+      throwIfDisconnected("export_bundle", err);
+      noteTamper(err, "，未推送");
+      return badOut(errMsg(err));
     }
-
-    if (!SHA.test(exported.headSha)) {
-      return bad(`导出的提交 SHA 非法：${exported.headSha}`);
-    }
-
+    if (!HEX_SHA.test(exported.headSha)) return badOut(`导出的提交 SHA 非法：${exported.headSha}`);
     if (exported.bundleBase64 !== "") {
       const bytes = Buffer.from(exported.bundleBase64, "base64");
-      if (bytes.byteLength === 0) return bad("导出的 git bundle 为空");
-      if (bytes.byteLength > WORKTREE_BUNDLE_MAX_BYTES) {
-        return bad(
+      if (bytes.byteLength === 0) return badOut("导出的 git bundle 为空");
+      if (bytes.byteLength > WORKTREE_BUNDLE_MAX_BYTES)
+        return badOut(
           `导出的 git bundle 体积 ${bytes.byteLength} 字节超出上限 ${WORKTREE_BUNDLE_MAX_BYTES} 字节`,
         );
-      }
       const imported = await withTempBundle("up", async (tmpFile) => {
         await writeFile(tmpFile, bytes, { mode: 0o600 });
-        let verified = await gitControl(at.timeoutMs, [
-          "--git-dir",
-          delivery.repo.dir,
-          "bundle",
-          "verify",
-          tmpFile,
-        ]);
+        let verified = await gitDir(at.timeoutMs, "bundle", "verify", tmpFile);
         if (verified.code !== 0 && !verified.timedOut) {
-          // A fresh delivery.git (e.g. after restart) may not have fetched baseBranch yet; refresh once under the
-          // same repo lock as `fetchMain`/`fetchPrBranch` so concurrent fetches never collide on ref locks.
-          const refreshed = await withRepoLock(repoRoot, () => fetchDeliveryMain(at.timeoutMs));
-          if (refreshed.code === 0 && !refreshed.timedOut) {
-            verified = await gitControl(at.timeoutMs, [
-              "--git-dir",
-              delivery.repo.dir,
-              "bundle",
-              "verify",
-              tmpFile,
-            ]);
-          }
+          const refreshed = await withRepoLock(repoRoot, () =>
+            gitDeliver(at.timeoutMs, "fetch", "origin", mainFetchSpec),
+          );
+          if (refreshed.code === 0 && !refreshed.timedOut)
+            verified = await gitDir(at.timeoutMs, "bundle", "verify", tmpFile);
         }
-        if (verified.code !== 0 || verified.timedOut) return verified;
-        return gitControl(at.timeoutMs, [
-          "--git-dir",
-          delivery.repo.dir,
-          "bundle",
-          "unbundle",
-          tmpFile,
-        ]);
+        return verified.code !== 0 || verified.timedOut
+          ? verified
+          : gitDir(at.timeoutMs, "bundle", "unbundle", tmpFile);
       });
       if (imported.code !== 0 || imported.timedOut) return imported;
     }
-
-    if (!(await hasCommitInDelivery(exported.headSha, at.timeoutMs))) {
-      return bad(`解包后在 delivery.git 中找不到提交 ${exported.headSha}`);
-    }
-
-    const stageRef = `refs/loop/${branch.replace(/[^A-Za-z0-9._/-]/g, "_")}`;
-    const updated = await gitControl(at.timeoutMs, [
-      "--git-dir",
-      delivery.repo.dir,
-      "update-ref",
-      stageRef,
-      exported.headSha,
-    ]);
+    if (!(await hasCommitInDelivery(exported.headSha, at.timeoutMs)))
+      return badOut(`解包后在 delivery.git 中找不到提交 ${exported.headSha}`);
+    const ref = `refs/loop/${branch.replace(/[^A-Za-z0-9._/-]/g, "_")}`;
+    const updated = await gitDir(at.timeoutMs, "update-ref", ref, exported.headSha);
     if (updated.code !== 0 || updated.timedOut) return updated;
-
-    // Authoritative path-floor inspection inside control-plane delivery.git (never trusting daemon's file list alone).
-    const baseExists = await gitControl(at.timeoutMs, [
-      "--git-dir",
-      delivery.repo.dir,
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `${originMainRef}^{commit}`,
-    ]);
-    if (baseExists.code === 0) {
-      const diffNames = await gitControl(at.timeoutMs, [
-        "--git-dir",
-        delivery.repo.dir,
-        "diff",
-        "--no-ext-diff",
-        "--name-only",
+    if ((await gitDir(at.timeoutMs, ...REV_QUIET, `${originMainRef}^{commit}`)).code === 0) {
+      const diff = await gitDir(
+        at.timeoutMs,
+        ...DIFF_NAMES,
         `${originMainRef}...${exported.headSha}`,
-      ]);
-      if (diffNames.code === 0) {
-        const files = diffNames.output
-          .split("\n")
-          .map((line) => line.trim())
-          .filter((line) => line !== "");
-        const hits = floorHits(files);
+      );
+      if (diff.code === 0) {
+        const hits = floorHits(trimLines(diff.output));
         if (hits.length > 0) onFloorHit?.(hits, branch, exported.headSha);
       }
     }
-
     const stillClean = checkDeliveryConfig();
-    if (!stillClean.ok) return bad(stillClean.error);
-    return gitDeliver(at.timeoutMs, [
-      "--git-dir",
-      delivery.repo.dir,
-      "push",
-      "origin",
-      `${exported.headSha}:refs/heads/${branch}`,
-    ]);
+    return !stillClean.ok
+      ? badOut(stillClean.error)
+      : gitDeliver(at.timeoutMs, "push", "origin", `${exported.headSha}:refs/heads/${branch}`);
   };
-
+  type RangeOp = "diff" | "changed_files" | "log" | "commit_subjects";
   const gitRangeQuery = async <T extends { truncated?: boolean | undefined }>(
-    op: "diff" | "changed_files" | "log" | "commit_subjects",
+    op: RangeOp,
     base: string,
     fn: () => Promise<T>,
-  ): Promise<T | null> => {
+  ) => {
     try {
       const r = await fn();
-      if (r.truncated) {
+      if (r.truncated)
         throw new Blocked(`worktreeGit:${op} output truncated（输出超过上限，无法安全继续）`);
-      }
       return r;
-    } catch (error) {
-      if (error instanceof Blocked) throw error;
-      throwIfDisconnected(op, error);
-      if (!isRpcError(error)) throw error;
-      const reason = errReason(error);
-      if (reason === "config_tampered") {
-        delivery?.onTamper?.(`仓库配置被改动（${errText(error)}）`);
-      }
-      if (reason === "not_found") {
-        throw new Blocked(`worktreeGit:${op} 基线引用 ${base} 不可用：${errText(error)}`);
-      }
-      if (reason !== undefined && FATAL_WORKTREE_REASONS.has(reason)) {
-        throw error;
-      }
+    } catch (err) {
+      if (err instanceof Blocked) throw err;
+      throwIfDisconnected(op, err);
+      if (!isRpcError(err)) throw err;
+      const r = noteTamper(err);
+      if (r === "not_found")
+        throw new Blocked(`worktreeGit:${op} 基线引用 ${base} 不可用：${errMsg(err)}`);
+      if (r !== undefined && FATAL_REASONS.has(r)) throw err;
       return null;
     }
   };
-
+  const gitRangeText = async (op: "diff" | "log" | "commit_subjects", at: At, base: string) =>
+    (await gitRangeQuery(op, base, () => wgit({ op, ...atArgs(at), base })))?.output ?? "";
   return {
     fetchMain,
     fetchPrBranch,
     push,
-    async head(at) {
-      try {
-        const r = await client.worktreeGit({ op: "head", cwd: at.cwd, timeoutMs: at.timeoutMs });
-        return r.ok ? { ok: true, sha: r.sha } : { ok: false, error: r.error };
-      } catch (error) {
-        throwIfDisconnected("head", error);
-        return { ok: false, error: errText(error) };
-      }
-    },
-    diff: async (at, base) => {
-      const r = await gitRangeQuery("diff", base, () =>
-        client.worktreeGit({ op: "diff", cwd: at.cwd, base, timeoutMs: at.timeoutMs }),
-      );
-      return r === null ? "" : r.output;
-    },
+    head: (at) =>
+      gitRes("head", async () => {
+        const r = await wgit({ op: "head", ...atArgs(at) });
+        return r.ok ? { ok: true as const, sha: r.sha } : fail(r.error);
+      }),
+    diff: (at, base) => gitRangeText("diff", at, base),
     changedFiles: async (at, base, filter) => {
-      const r = await gitRangeQuery("changed_files", base, () =>
-        client.worktreeGit({
-          op: "changed_files",
-          cwd: at.cwd,
-          base,
-          ...(filter !== undefined ? { filter } : {}),
-          timeoutMs: at.timeoutMs,
-        }),
-      );
-      return r === null ? [] : r.files;
+      const p = {
+        op: "changed_files" as const,
+        ...atArgs(at),
+        base,
+        ...(filter ? { filter } : {}),
+      };
+      return (await gitRangeQuery("changed_files", base, () => wgit(p)))?.files ?? [];
     },
-    log: async (at, base) => {
-      const r = await gitRangeQuery("log", base, () =>
-        client.worktreeGit({ op: "log", cwd: at.cwd, base, timeoutMs: at.timeoutMs }),
-      );
-      return r === null ? "" : r.output;
-    },
-    commitSubjects: async (at, base) => {
-      const r = await gitRangeQuery("commit_subjects", base, () =>
-        client.worktreeGit({
-          op: "commit_subjects",
-          cwd: at.cwd,
-          base,
-          timeoutMs: at.timeoutMs,
-        }),
-      );
-      return r === null ? "" : r.output;
-    },
-    async snapshot(at) {
-      try {
-        return (await client.worktreeGit({ op: "snapshot", cwd: at.cwd, timeoutMs: at.timeoutMs }))
-          .snapshot;
-      } catch (error) {
-        throwIfDisconnected("snapshot", error);
-        if (!isRpcError(error)) throw error;
-        const reason = errReason(error);
-        if (reason === "config_tampered") {
-          delivery?.onTamper?.(`仓库配置被改动（${errText(error)}）`);
-        }
-        if (reason !== undefined && FATAL_WORKTREE_REASONS.has(reason)) {
-          throw error;
-        }
-        // Unique sentinel per failed call so before/after tamper comparisons always fail closed.
-        return `snapshot-error:${randomBytes(8).toString("hex")}\n`;
-      }
-    },
-    async status(at) {
-      try {
-        const r = await client.worktreeGit({ op: "status", cwd: at.cwd, timeoutMs: at.timeoutMs });
-        return r.ok ? { ok: true, porcelain: r.porcelain } : { ok: false, error: r.error };
-      } catch (error) {
-        throwIfDisconnected("status", error);
-        return { ok: false, error: errText(error) };
-      }
-    },
+    log: (at, base) => gitRangeText("log", at, base),
+    commitSubjects: (at, base) => gitRangeText("commit_subjects", at, base),
+    snapshot: (at) =>
+      gitSoft(
+        { op: "snapshot", ...atArgs(at) },
+        `snapshot-error:${randomBytes(8).toString("hex")}\n`,
+        (r) => r.snapshot,
+      ),
+    status: (at) =>
+      gitRes("status", async () => {
+        const r = await wgit({ op: "status", ...atArgs(at) });
+        return r.ok ? { ok: true as const, porcelain: r.porcelain } : fail(r.error);
+      }),
     checkpoint: (at, message) =>
-      soft(
-        "checkpoint",
-        async () => {
-          await client.worktreeGit({
-            op: "checkpoint",
-            cwd: at.cwd,
-            message,
-            timeoutMs: at.timeoutMs,
-          });
-        },
-        undefined,
-      ),
+      gitSoft({ op: "checkpoint", ...atArgs(at), message }, undefined, () => undefined),
     mergeInProgress: (at) =>
-      soft(
-        "merge_state",
-        async () =>
-          (await client.worktreeGit({ op: "merge_state", cwd: at.cwd, timeoutMs: at.timeoutMs }))
-            .inProgress,
-        false,
-      ),
-    async mergeMain(at, base) {
-      try {
-        const r = await client.worktreeGit({
-          op: "merge_base",
-          cwd: at.cwd,
-          base,
-          timeoutMs: at.timeoutMs,
-        });
-        return r.ok ? { ok: true } : { ok: false, error: r.error };
-      } catch (error) {
-        throwIfDisconnected("merge_base", error);
-        return { ok: false, error: errText(error) };
-      }
-    },
-    async abortMerge(at) {
-      try {
-        const r = await client.worktreeGit({
-          op: "abort_merge",
-          cwd: at.cwd,
-          timeoutMs: at.timeoutMs,
-        });
-        return r.ok ? { ok: true } : { ok: false, error: r.error };
-      } catch (error) {
-        throwIfDisconnected("abort_merge", error);
-        return { ok: false, error: errText(error) };
-      }
-    },
-    async resetHard(at, sha) {
-      try {
-        const r = await client.worktreeGit({
-          op: "reset_hard",
-          cwd: at.cwd,
-          sha,
-          timeoutMs: at.timeoutMs,
-        });
-        return r.ok ? { ok: true } : { ok: false, error: r.error };
-      } catch (error) {
-        throwIfDisconnected("reset_hard", error);
-        return { ok: false, error: errText(error) };
-      }
-    },
+      gitSoft({ op: "merge_state", ...atArgs(at) }, false, (r) => r.inProgress),
+    mergeMain: (at, base) => gitOp({ op: "merge_base", ...atArgs(at), base }),
+    abortMerge: (at) => gitOp({ op: "abort_merge", ...atArgs(at) }),
+    resetHard: (at, sha) => gitOp({ op: "reset_hard", ...atArgs(at), sha }),
     isAncestor: (at, ref) =>
-      soft(
-        "is_ancestor",
-        async () =>
-          (
-            await client.worktreeGit({
-              op: "is_ancestor",
-              cwd: at.cwd,
-              ref,
-              timeoutMs: at.timeoutMs,
-            })
-          ).isAncestor,
-        false,
-      ),
+      gitSoft({ op: "is_ancestor", ...atArgs(at), ref }, false, (r) => r.isAncestor),
     unmergedFiles: (at) =>
-      soft(
-        "merge_state",
-        async () =>
-          (await client.worktreeGit({ op: "merge_state", cwd: at.cwd, timeoutMs: at.timeoutMs }))
-            .unmergedFiles,
-        [],
-      ),
+      gitSoft({ op: "merge_state", ...atArgs(at) }, [], (r) => r.unmergedFiles),
     theirCommits: (at, preMergeSha, base, files) =>
-      soft(
-        "their_commits",
-        async () =>
-          (
-            await client.worktreeGit({
-              op: "their_commits",
-              cwd: at.cwd,
-              preMergeSha,
-              base,
-              files,
-              timeoutMs: at.timeoutMs,
-            })
-          ).subjects,
+      gitSoft(
+        { op: "their_commits", ...atArgs(at), preMergeSha, base, files },
         [],
+        (r) => r.subjects,
       ),
-    async conflictMarkers(at, files) {
+    conflictMarkers: async (at, files) => {
       if (files.length === 0) return { kind: "clean" };
       try {
-        const r = await client.worktreeGit({
-          op: "conflict_markers",
-          cwd: at.cwd,
-          files,
-          timeoutMs: at.timeoutMs,
-        });
+        const r = await wgit({ op: "conflict_markers", ...atArgs(at), files });
         if (r.kind === "clean") return { kind: "clean" };
-        if (r.kind === "found") return { kind: "found", files: r.files };
-        return { kind: "error", output: r.output };
-      } catch (error) {
-        throwIfDisconnected("conflict_markers", error);
-        return { kind: "error", output: errText(error) };
+        return r.kind === "found"
+          ? { kind: "found", files: r.files }
+          : { kind: "error", output: r.output };
+      } catch (err) {
+        throwIfDisconnected("conflict_markers", err);
+        return { kind: "error", output: errMsg(err) };
       }
     },
     stage: (at, files) =>
       files.length === 0
         ? Promise.resolve()
-        : soft(
-            "stage",
-            async () => {
-              await client.worktreeGit({
-                op: "stage",
-                cwd: at.cwd,
-                files,
-                timeoutMs: at.timeoutMs,
-              });
-            },
-            undefined,
-          ),
-    async commitMerge(at) {
-      try {
-        const r = await client.worktreeGit({
-          op: "commit_merge",
-          cwd: at.cwd,
-          timeoutMs: at.timeoutMs,
-        });
-        return r.ok ? { ok: true } : { ok: false, error: r.error };
-      } catch (error) {
-        throwIfDisconnected("commit_merge", error);
-        return { ok: false, error: errText(error) };
-      }
-    },
+        : gitSoft({ op: "stage", ...atArgs(at), files }, undefined, () => undefined),
+    commitMerge: (at) => gitOp({ op: "commit_merge", ...atArgs(at) }),
     conflictProbe: (at, base) =>
       soft("conflict_probe", async () => {
-        const fetched = await fetchMain(at);
-        if (fetched.code !== 0 || fetched.timedOut) return [];
-        return (
-          await client.worktreeGit({
-            op: "conflict_probe",
-            cwd: at.cwd,
-            base,
-            timeoutMs: at.timeoutMs,
-          })
-        ).files;
+        const f = await fetchMain(at);
+        return f.code !== 0 || f.timedOut
+          ? []
+          : (await wgit({ op: "conflict_probe", ...atArgs(at), base })).files;
       }, []),
-    async install(at, runKey) {
-      try {
-        const r = await client.worktreeGit({
-          op: "install",
-          cwd: at.cwd,
-          ...(runKey !== undefined ? { runKey } : {}),
-          timeoutMs: at.timeoutMs,
-        });
-        return r.ok ? { ok: true } : { ok: false, error: r.error };
-      } catch (error) {
-        throwIfDisconnected("install", error);
-        return { ok: false, error: errText(error) };
-      }
-    },
+    install: (at, runKey) => gitOp({ op: "install", ...atArgs(at), ...(runKey ? { runKey } : {}) }),
     nodeModulesDirs: (at) =>
-      soft(
-        "node_modules_dirs",
-        async () => {
-          const r = await client.worktreeGit({
-            op: "node_modules_dirs",
-            cwd: at.cwd,
-            timeoutMs: at.timeoutMs,
-          });
-          return r.ok ? { ok: true, dirs: r.dirs } : { ok: false, reason: r.reason };
-        },
-        { ok: false, reason: "status_failed" },
+      gitSoft(
+        { op: "node_modules_dirs", ...atArgs(at) },
+        { ok: false as const, reason: "status_failed" as const },
+        (r) =>
+          r.ok ? { ok: true as const, dirs: r.dirs } : { ok: false as const, reason: r.reason },
       ),
-    async releaseNodeModules(at, dirs) {
-      if (dirs.length === 0) return { ok: true };
+    releaseNodeModules: (at, dirs) =>
+      dirs.length === 0
+        ? Promise.resolve(OK)
+        : gitOp({ op: "release_node_modules", ...atArgs(at), dirs }),
+    freeKb: (at) =>
+      wgit({ op: "free_kb", ...atArgs(at) }).then(
+        (r) => r.freeKb ?? undefined,
+        () => undefined,
+      ),
+    remove: async (at, worktree, branches, options) => {
       try {
-        const r = await client.worktreeGit({
-          op: "release_node_modules",
-          cwd: at.cwd,
-          dirs,
-          timeoutMs: at.timeoutMs,
-        });
-        return r.ok ? { ok: true } : { ok: false, error: r.error };
-      } catch (error) {
-        throwIfDisconnected("release_node_modules", error);
-        return { ok: false, error: errText(error) };
-      }
-    },
-    async freeKb(at) {
-      try {
-        const r = await client.worktreeGit({
-          op: "free_kb",
-          cwd: at.cwd,
-          timeoutMs: at.timeoutMs,
-        });
-        return r.freeKb ?? undefined;
-      } catch {
-        return undefined;
-      }
-    },
-    async remove(at, worktree, branches, options) {
-      try {
-        const r = await client.worktreeGit({
-          op: "remove",
-          repoRoot,
-          worktree,
-          branches,
+        const opts = {
           ...(options?.force === true ? { force: true } : {}),
           ...(options?.runKey !== undefined ? { runKey: options.runKey } : {}),
           ...(options?.contextScope !== undefined ? { contextScope: options.contextScope } : {}),
-          timeoutMs: at.timeoutMs,
-        });
-        return r.status;
-      } catch (error) {
-        throwIfDisconnected("remove", error);
+        };
+        const keep = branches.filter((b) => b.startsWith("worktree-"));
+        return (
+          await wgit({
+            op: "remove",
+            repoRoot,
+            worktree,
+            branches: keep,
+            ...opts,
+            timeoutMs: at.timeoutMs,
+          })
+        ).status;
+      } catch (err) {
+        throwIfDisconnected("remove", err);
         return "failed";
       }
     },
-    async configClean() {
-      return checkDeliveryConfig();
-    },
-    async verify(at, runKey, argv) {
-      try {
-        return await client.worktreeVerify({
-          cwd: at.cwd,
-          runKey,
-          argv,
-          timeoutMs: at.timeoutMs,
-        });
-      } catch (error) {
-        // Distinguish transport loss or DaemonStopped interruption from daemon RPC validation rejection.
-        const disconnected = isDisconnectError(error);
-        return {
-          code: 1,
-          output: errText(error),
-          timedOut: false,
-          ...(disconnected ? { disconnected: true } : {}),
-        };
-      }
-    },
-    async stageContext(scope, files) {
-      try {
-        const r = await client.worktreeContext({ op: "stage", scope, files });
-        return r.dir;
-      } catch (error) {
-        throwIfDisconnected("stage_context", error);
-        throw error;
-      }
-    },
-    async cleanContext(scope) {
-      try {
-        await client.worktreeContext({ op: "clean", scope });
-      } catch (error) {
-        throwIfDisconnected("clean_context", error);
-        throw error;
-      }
-    },
-    async readText(cwd, relPath) {
-      try {
-        const r = await client.worktreeContext({ op: "read_text", cwd, path: relPath });
-        if (r.truncated) {
-          throw new Error(`文件过大已被截断，无法完整读取：${relPath}`);
-        }
+    configClean: async () => checkDeliveryConfig(),
+    verify: (at, runKey, argv) =>
+      client.worktreeVerify({ ...atArgs(at), runKey, argv }).catch((err) => ({
+        code: 1,
+        output: errMsg(err),
+        timedOut: false,
+        ...(isDisconnectError(err) ? { disconnected: true } : {}),
+      })),
+    stageContext: (scope, files) =>
+      ctxCall("stage_context", async () => (await wctx({ op: "stage", scope, files })).dir),
+    cleanContext: (scope) =>
+      ctxCall("clean_context", async () => void (await wctx({ op: "clean", scope }))),
+    readText: (cwd, relPath) =>
+      ctxCall("read_text", async () => {
+        const r = await wctx({ op: "read_text", cwd, path: relPath });
+        if (r.truncated) throw new Error(`文件过大已被截断，无法完整读取：${relPath}`);
         return r.content;
-      } catch (error) {
-        throwIfDisconnected("read_text", error);
-        throw error;
-      }
-    },
-    async checkPaths(cwd, paths) {
-      const out: Record<string, boolean> = {};
-      const requestByOriginal: Array<{ original: string; wire: string }> = [];
-      const uniqueWire: string[] = [];
-      const seenWire = new Set<string>();
-      for (const path of paths) {
-        if (!isSafeCheckPath(path)) {
-          out[path] = false;
-          continue;
+      }),
+    checkPaths: (cwd, paths) =>
+      ctxCall("check_paths", async () => {
+        const out: Record<string, boolean> = {};
+        const [reqs, uniqueWire, seen] = [
+          [] as { original: string; wire: string }[],
+          [] as string[],
+          new Set<string>(),
+        ];
+        for (const path of paths) {
+          if (!isSafeCheckPath(path)) {
+            out[path] = false;
+            continue;
+          }
+          const wire = isWorktreeRootPath(path) ? "." : path;
+          reqs.push({ original: path, wire });
+          if (!seen.has(wire)) {
+            seen.add(wire);
+            uniqueWire.push(wire);
+          }
         }
-        const wire = isWorktreeRootPath(path) ? "." : path;
-        requestByOriginal.push({ original: path, wire });
-        if (!seenWire.has(wire)) {
-          seenWire.add(wire);
-          uniqueWire.push(wire);
+        const checked: Record<string, boolean> = {};
+        for (let i = 0; i < uniqueWire.length; i += 256) {
+          const batch = await wctx({ op: "check_paths", cwd, paths: uniqueWire.slice(i, i + 256) });
+          Object.assign(checked, batch.exists);
         }
-      }
-      const checked: Record<string, boolean> = {};
-      try {
-        for (let i = 0; i < uniqueWire.length; i += CHECK_PATHS_BATCH) {
-          const batch = uniqueWire.slice(i, i + CHECK_PATHS_BATCH);
-          const r = await client.worktreeContext({ op: "check_paths", cwd, paths: batch });
-          Object.assign(checked, r.exists);
-        }
-      } catch (error) {
-        throwIfDisconnected("check_paths", error);
-        throw error;
-      }
-      for (const { original, wire } of requestByOriginal) {
-        out[original] = checked[wire] === true;
-      }
-      return out;
-    },
+        for (const { original, wire } of reqs) out[original] = checked[wire] === true;
+        return out;
+      }),
   };
 };

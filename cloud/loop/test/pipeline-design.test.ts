@@ -5,8 +5,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
-import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
 import type { Issue } from "../src/types.ts";
+import { type DepsInput as Deps, Pipeline } from "./exec-workspace.ts";
 import {
   CHECKED,
   config,

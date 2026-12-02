@@ -1,35 +1,96 @@
-// Hard path floor for Loop auto-merge (CYC-481): a PR touching any of these paths must be merged by a person,
-// regardless of what the LLM PR review session decided. This file itself sits inside the floor.
-
 export const FLOOR = [
   "cloud/loop/src/supervisor/",
   "cloud/loop/src/guard/",
-  // Role Profiles: a reviewer that can rewrite its own instructions could pass its own changes.
   "cloud/loop/roles/",
-  // The skills those roles load: the rules shape QA and research QA judge by.
+  "cloud/gateway/",
   "packages/clawdot-plugins/session-plugins/",
   "REVIEW.md",
   ".github/",
   "deploy/",
 ] as const;
 
-const normalizePath = (path: string): string =>
-  path.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
+const ESCAPES: Readonly<Record<string, number>> = {
+  a: 0x07,
+  b: 0x08,
+  t: 0x09,
+  n: 0x0a,
+  v: 0x0b,
+  f: 0x0c,
+  r: 0x0d,
+};
+const ENC = new TextEncoder();
+const DEC = new TextDecoder();
 
-/** Returns the paths in `changed` that hit the auto-merge floor, in order and deduplicated. */
+export const unquoteGitPath = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) return trimmed;
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i] as string;
+    if (ch !== "\\") {
+      bytes.push(...ENC.encode(ch));
+      continue;
+    }
+    const next = inner[++i];
+    if (next === undefined) break;
+    if (next >= "0" && next <= "7") {
+      let oct = next;
+      for (let k = 0; k < 2 && (inner[i + 1] ?? "") >= "0" && (inner[i + 1] ?? "") <= "7"; k++)
+        oct += inner[++i];
+      bytes.push(Number.parseInt(oct, 8) & 0xff);
+    } else if (ESCAPES[next] !== undefined) bytes.push(ESCAPES[next] as number);
+    else bytes.push(...ENC.encode(next));
+  }
+  return DEC.decode(new Uint8Array(bytes));
+};
+
 export const floorHits = (changed: readonly string[]): string[] => {
-  const hits: string[] = [];
   const seen = new Set<string>();
   for (const raw of changed) {
-    const clean = normalizePath(raw.trim());
-    if (clean === "" || seen.has(clean)) continue;
-    const hit = FLOOR.some((entry) =>
-      entry.endsWith("/") ? clean.startsWith(entry) : clean === entry,
-    );
-    if (hit) {
+    const clean = unquoteGitPath(raw)
+      .replace(/\\/g, "/")
+      .replace(/^(?:\.\/|\/)+/, "");
+    if (
+      clean &&
+      !seen.has(clean) &&
+      FLOOR.some((e) => (e.endsWith("/") ? clean.startsWith(e) : clean === e))
+    )
       seen.add(clean);
-      hits.push(clean);
-    }
   }
-  return hits;
+  return [...seen];
+};
+
+export type GateVerdict = "merge" | "reject" | "escalate" | "system_error";
+export type GateCi = "passed" | "failed" | "pending" | "unreadable";
+export type MergeGateInput = {
+  verdict: GateVerdict;
+  reviewedSha: string;
+  headNow: string;
+  ciAtHead: GateCi;
+  changedPaths: string[] | null;
+  author?: { permission: string; crossRepository: boolean };
+};
+export type MergeGateResult = { ok: true } | { ok: false; reasons: string[]; floorHits: string[] };
+const WRITE_PERMISSIONS = new Set(["write", "maintain", "admin"]);
+
+export const mayMerge = (input: MergeGateInput): MergeGateResult => {
+  const reasons: string[] = [];
+  let hits: string[] = [];
+  if (input.verdict !== "merge") reasons.push(`review verdict is ${input.verdict}, not merge`);
+  if (!input.reviewedSha || input.reviewedSha !== input.headNow)
+    reasons.push(`reviewed commit ${input.reviewedSha} is not the current head ${input.headNow}`);
+  if (input.ciAtHead !== "passed")
+    reasons.push(`required CI at the head is ${input.ciAtHead}, not passed`);
+  if (input.changedPaths === null) reasons.push("changed paths could not be read");
+  else {
+    hits = floorHits(input.changedPaths);
+    if (hits.length) reasons.push(`touches the path floor: ${hits.join(", ")}`);
+  }
+  if (input.author) {
+    if (input.author.crossRepository) reasons.push("PR comes from a fork");
+    if (!WRITE_PERMISSIONS.has(input.author.permission))
+      reasons.push(`author permission is ${input.author.permission || "none"}, needs write`);
+  }
+  return reasons.length === 0 ? { ok: true } : { ok: false, reasons, floorHits: hits };
 };

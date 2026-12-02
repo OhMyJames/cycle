@@ -1,469 +1,187 @@
 import type { BifrostConfig } from "../config.ts";
+import { isRecord, kv, trimStr as str } from "../http.ts";
 import type { BrokerFetch } from "../oidc-broker.ts";
 import { MAX_UPSTREAM_ERROR_BYTES, readBoundedText, readErrorTextSafe } from "./compat.ts";
 
 export type ModelApi = "openai-responses" | "openai-completions";
 export type ModelInputModality = "text" | "image";
-
-export type CycleModelMeta = {
-  vendor: string;
-  vendorName: string;
-  api: ModelApi;
-  contextWindow: number;
-  maxTokens: number;
-  reasoning: boolean;
-  efforts: string[];
-  input: ModelInputModality[];
-};
-
-export type NormalizedModel = {
-  id: string;
-  object: "model";
-  name: string;
-  owned_by?: string;
-  context_length: number;
-  max_output_tokens: number;
-  cycle: CycleModelMeta;
-};
-
-export type ModelListResponse = {
-  object: "list";
-  data: NormalizedModel[];
-};
-
-export type ModelsCatalog = {
-  getModels(opts?: { refresh?: boolean }): Promise<NormalizedModel[]>;
-};
-
+type Meta0 = { vendor: string; vendorName: string; api: ModelApi };
+type Meta1 = { contextWindow: number; maxTokens: number; reasoning: boolean };
+export type CycleModelMeta = Meta0 & Meta1 & { efforts: string[]; input: ModelInputModality[] };
+type Norm0 = { id: string; object: "model"; name: string; owned_by?: string };
+type Norm1 = { context_length: number; max_output_tokens: number; cycle: CycleModelMeta };
+export type NormalizedModel = Norm0 & Norm1;
+export type ModelListResponse = { object: "list"; data: NormalizedModel[] };
+export type ModelsCatalog = { getModels(opts?: { refresh?: boolean }): Promise<NormalizedModel[]> };
+type CatErr0 = { status?: number; bodyText?: string; network?: boolean };
+type CatErr = CatErr0 & { traceId?: string; retryAfter?: string };
 export class CatalogUpstreamError extends Error {
-  readonly status: number | undefined;
-  readonly bodyText: string;
-  readonly network: boolean;
-  readonly traceId: string | undefined;
-  readonly retryAfter: string | undefined;
-
-  constructor(
-    message: string,
-    opts: {
-      status?: number | undefined;
-      bodyText?: string | undefined;
-      network?: boolean | undefined;
-      traceId?: string | undefined;
-      retryAfter?: string | undefined;
-    } = {},
-  ) {
-    super(message);
-    this.name = "CatalogUpstreamError";
-    this.status = opts.status;
-    this.bodyText = opts.bodyText ?? "";
-    this.network = opts.network ?? false;
-    this.traceId = opts.traceId;
-    this.retryAfter = opts.retryAfter;
+  override name = "CatalogUpstreamError";
+  status: number | undefined;
+  bodyText = "";
+  network = false;
+  traceId: string | undefined;
+  retryAfter: string | undefined;
+  constructor(msg: string, o: CatErr = {}) {
+    super(msg);
+    Object.assign(this, o);
   }
 }
-
-const DEFAULT_CONTEXT_WINDOW = 128_000;
-const DEFAULT_MAX_TOKENS = 16_384;
-const MAX_CATALOG_BODY_BYTES = 4 * 1024 * 1024;
-
-const STANDARD_EFFORTS: readonly string[] = ["low", "medium", "high"];
-const OPUS_EFFORTS: readonly string[] = ["low", "medium", "high", "max"];
-const TEXT_ONLY: readonly ModelInputModality[] = ["text"];
-const TEXT_AND_IMAGE: readonly ModelInputModality[] = ["text", "image"];
-
-/** Maps Bifrost `owned_by` values to canonical vendor ids; unknown values stay as-is. */
-const MAKERS: Readonly<Record<string, string>> = {
-  openai: "openai",
-  codex: "openai",
-  zcode: "zai",
-  deepseek: "deepseek",
+const [MAX_CAT_BYTES, STD] = [4 * 1024 * 1024, ["low", "medium", "high"] as const];
+const OPUS = ["low", "medium", "high", "max"] as const;
+const TEXT: readonly ModelInputModality[] = ["text"];
+const MULTI: readonly ModelInputModality[] = ["text", "image"];
+const MAKERS = kv("openai:openai,codex:openai,zcode:zai,deepseek:deepseek");
+const ROUTES = kv("sub2api:openai,magpie-anthropic:anthropic,magpie-claude-code:anthropic");
+const VENDORS = kv("openai:OpenAI,anthropic:Anthropic,deepseek:DeepSeek,zai:Z.AI");
+type Hints0 = { name?: string; reasoning: boolean; efforts: readonly string[] };
+type Hints = Hints0 & { input: readonly ModelInputModality[] };
+const EXACT: Record<string, Hints> = {
+  "deepseek-flash": { name: "DeepSeek Flash", reasoning: false, efforts: [], input: TEXT },
+  "deepseek-v4-pro": { name: "DeepSeek V4 Pro", reasoning: true, efforts: STD, input: TEXT },
 };
-
-/** Maps supplier route prefixes to canonical vendor ids when `owned_by` is absent. */
-const ROUTE_VENDORS: Readonly<Record<string, string>> = {
-  sub2api: "openai",
-  "magpie-anthropic": "anthropic",
-  "magpie-claude-code": "anthropic",
+const posInt = (v: unknown) =>
+  typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
+const bool = (v: unknown) => (typeof v === "boolean" ? v : undefined);
+const cap = (w: string) => (w ? `${w[0]?.toUpperCase() ?? ""}${w.slice(1)}` : w);
+const title = (s: string) => s.split("-").filter(Boolean).map(cap).join(" ");
+const strArr = (v: unknown) => {
+  const xs = Array.isArray(v) ? v.map(str).filter((x): x is string => x !== undefined) : [];
+  return xs.length ? [...new Set(xs)] : undefined;
 };
-
-const VENDOR_NAMES: Readonly<Record<string, string>> = {
-  openai: "OpenAI",
-  anthropic: "Anthropic",
-  deepseek: "DeepSeek",
-  zai: "Z.AI",
-};
-
-type ModelHints = {
-  name?: string;
-  reasoning: boolean;
-  efforts: readonly string[];
-  input: readonly ModelInputModality[];
-};
-
-const KNOWN_EXACT: Readonly<Record<string, ModelHints>> = {
-  "deepseek-flash": {
-    name: "DeepSeek Flash",
-    reasoning: false,
-    efforts: [],
-    input: TEXT_ONLY,
-  },
-  "deepseek-v4-pro": {
-    name: "DeepSeek V4 Pro",
-    reasoning: true,
-    efforts: STANDARD_EFFORTS,
-    input: TEXT_ONLY,
-  },
-};
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const asNonEmptyString = (value: unknown): string | undefined => {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed === "" ? undefined : trimmed;
-};
-
-const asPositiveInt = (value: unknown): number | undefined =>
-  typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
-
-const asBoolean = (value: unknown): boolean | undefined =>
-  typeof value === "boolean" ? value : undefined;
-
-const asStringArray = (value: unknown): string[] | undefined => {
-  if (!Array.isArray(value)) return undefined;
-  const items = value.map(asNonEmptyString).filter((item): item is string => item !== undefined);
-  return items.length > 0 ? [...new Set(items)] : undefined;
-};
-
-const asInputModalities = (entry: Record<string, unknown>): ModelInputModality[] | undefined => {
-  const raw = entry.input_modalities ?? entry.input;
-  if (Array.isArray(raw)) {
-    const out: ModelInputModality[] = [];
-    for (const item of raw) {
-      if ((item === "text" || item === "image") && !out.includes(item)) out.push(item);
-    }
-    if (out.length > 0) return out;
+function inferHints(bareId: string): Hints {
+  const s = bareId.toLowerCase();
+  if (EXACT[s]) return EXACT[s];
+  const gpt = /^gpt-([56](?:\.\d+)?)(?:-(.+))?$/.exec(s);
+  if (gpt) {
+    const chat = gpt[2] !== undefined && /(?:^|-)chat(?:$|-)/.test(gpt[2]);
+    const name = `GPT-${gpt[1]}${gpt[2] ? ` ${title(gpt[2])}` : ""}`;
+    return { name, reasoning: !chat, efforts: chat ? [] : STD, input: MULTI };
   }
-  const vision = asBoolean(entry.supports_vision);
-  if (vision !== undefined) return vision ? ["text", "image"] : ["text"];
-  return undefined;
-};
-
-const capitalize = (word: string): string =>
-  word.length === 0 ? word : `${word[0]?.toUpperCase() ?? ""}${word.slice(1)}`;
-
-function titleRest(rest: string): string {
-  return rest
-    .split("-")
-    .filter((part) => part !== "")
-    .map(capitalize)
-    .join(" ");
+  if (/^(?:o[134](?:$|[-.])|codex(?:$|[-.])|.*-codex(?:$|[-.]))/.test(s))
+    return { reasoning: true, efforts: STD, input: /^o[13]-mini/.test(s) ? TEXT : MULTI };
+  if (/^gpt-4(?:o|\.1)(?:$|[-.])/.test(s)) return { reasoning: false, efforts: [], input: MULTI };
+  const cl = /^claude-(opus|sonnet|haiku)-(\d+)(?:[-.](\d{1,2})(?=$|-))?(?:-(.+))?$/.exec(s);
+  if (cl) {
+    const [, tier = "", maj = "", min, extra] = cl;
+    const old = Number(maj) <= 3 && !(maj === "3" && tier === "sonnet" && min === "7");
+    const suf = extra && !/^\d{8}$/.test(extra) ? ` ${title(extra)}` : "";
+    const name = `Claude ${cap(tier)} ${min ? `${maj}.${min}` : maj}${suf}`;
+    const eff = old ? [] : tier === "opus" ? OPUS : STD;
+    return { name, reasoning: !old, efforts: eff, input: MULTI };
+  }
+  if (s.startsWith("claude-")) {
+    const old3 = /^claude-3(?:[-.]|$)/.test(s) && !/^claude-3[-.]7-sonnet(?:[-.]|$)/.test(s);
+    return { reasoning: !old3, efforts: old3 ? [] : s.includes("opus") ? OPUS : STD, input: MULTI };
+  }
+  if (/^deepseek-(?:r1|reasoner|v4)/.test(s)) return { reasoning: true, efforts: STD, input: TEXT };
+  const glm = /^glm-(5(?:\.\d+)?)(?:-(.+))?$/.exec(s);
+  if (glm) {
+    const name = `GLM-${glm[1]}${glm[2] ? ` ${title(glm[2])}` : ""}`;
+    return { name, reasoning: true, efforts: STD, input: TEXT };
+  }
+  return { reasoning: false, efforts: [], input: TEXT };
 }
-
-/** Infers readable name and capability defaults for mainstream model families from the bare id. */
-function inferModelHints(bareId: string): ModelHints {
-  const lower = bareId.toLowerCase();
-  const exact = KNOWN_EXACT[lower];
-  if (exact) return exact;
-
-  // OpenAI GPT-5 / GPT-6 family (e.g. gpt-6.1-sol, gpt-6-luna, gpt-5.2, gpt-5.2-codex)
-  const gptMatch = /^gpt-([56](?:\.\d+)?)(?:-(.+))?$/.exec(lower);
-  if (gptMatch) {
-    const ver = gptMatch[1];
-    const rest = gptMatch[2];
-    const suffix = rest ? ` ${titleRest(rest)}` : "";
-    const isChatVariant = rest !== undefined && /(?:^|-)chat(?:$|-)/.test(rest);
-    return {
-      name: `GPT-${ver}${suffix}`,
-      reasoning: !isChatVariant,
-      efforts: isChatVariant ? [] : STANDARD_EFFORTS,
-      input: TEXT_AND_IMAGE,
-    };
-  }
-
-  // OpenAI o1 / o3 / o4 / codex reasoning models
-  if (/^(?:o[134](?:$|[-.])|codex(?:$|[-.])|.*-codex(?:$|[-.]))/.test(lower)) {
-    const textOnly = lower.startsWith("o3-mini") || lower.startsWith("o1-mini");
-    return {
-      reasoning: true,
-      efforts: STANDARD_EFFORTS,
-      input: textOnly ? TEXT_ONLY : TEXT_AND_IMAGE,
-    };
-  }
-
-  // OpenAI GPT-4o / GPT-4.1 multimodal non-reasoning models
-  if (/^gpt-4(?:o|\.1)(?:$|[-.])/.test(lower)) {
-    return { reasoning: false, efforts: [], input: TEXT_AND_IMAGE };
-  }
-
-  // Anthropic Claude family (e.g. claude-opus-5-5, claude-sonnet-4-5, claude-sonnet-4-20250514)
-  const claudeMatch = /^claude-(opus|sonnet|haiku)-(\d+)(?:[-.](\d{1,2})(?=$|-))?(?:-(.+))?$/.exec(
-    lower,
-  );
-  if (claudeMatch) {
-    const tier = claudeMatch[1] as string;
-    const major = claudeMatch[2] as string;
-    const minor = claudeMatch[3];
-    const extra = claudeMatch[4];
-    const version = minor ? `${major}.${minor}` : major;
-    // Ignore trailing date stamps like 20250514 in readable names
-    const suffix = extra && !/^\d{8}$/.test(extra) ? ` ${titleRest(extra)}` : "";
-    const isLegacy = Number(major) <= 3 && !(major === "3" && tier === "sonnet" && minor === "7");
-    return {
-      name: `Claude ${capitalize(tier)} ${version}${suffix}`,
-      reasoning: !isLegacy,
-      efforts: isLegacy ? [] : tier === "opus" ? OPUS_EFFORTS : STANDARD_EFFORTS,
-      input: TEXT_AND_IMAGE,
-    };
-  }
-  if (lower.startsWith("claude-")) {
-    const isClaude3 = /^claude-3(?:[-.]|$)/.test(lower);
-    const isClaude37Sonnet = /^claude-3[-.]7-sonnet(?:[-.]|$)/.test(lower);
-    if (isClaude3 && !isClaude37Sonnet) {
-      return { reasoning: false, efforts: [], input: TEXT_AND_IMAGE };
-    }
-    return {
-      reasoning: true,
-      efforts: lower.includes("opus") ? OPUS_EFFORTS : STANDARD_EFFORTS,
-      input: TEXT_AND_IMAGE,
-    };
-  }
-
-  // DeepSeek reasoning families (deepseek-r1*, deepseek-reasoner*, deepseek-v4*)
-  if (/^deepseek-(?:r1|reasoner|v4)/.test(lower)) {
-    return { reasoning: true, efforts: STANDARD_EFFORTS, input: TEXT_ONLY };
-  }
-
-  // Z.AI GLM-5 family (e.g. glm-5.3, glm-5.3-flash)
-  const glmMatch = /^glm-(5(?:\.\d+)?)(?:-(.+))?$/.exec(lower);
-  if (glmMatch) {
-    const ver = glmMatch[1];
-    const suffix = glmMatch[2] ? ` ${titleRest(glmMatch[2])}` : "";
-    return {
-      name: `GLM-${ver}${suffix}`,
-      reasoning: true,
-      efforts: STANDARD_EFFORTS,
-      input: TEXT_ONLY,
-    };
-  }
-
-  return { reasoning: false, efforts: [], input: TEXT_ONLY };
-}
-
-function resolveVendor(id: string, ownedBy: string | undefined): string {
-  if (ownedBy !== undefined) return MAKERS[ownedBy] ?? ownedBy;
-  const route = id.split("/")[0] ?? "";
-  return ROUTE_VENDORS[route] ?? route;
-}
-
-function resolveDisplayName(
-  id: string,
-  bareId: string,
-  entry: Record<string, unknown>,
-  hintName: string | undefined,
-): string {
-  for (const candidate of [asNonEmptyString(entry.name), asNonEmptyString(entry.normalized_name)]) {
-    if (candidate !== undefined && candidate !== bareId) return candidate;
-  }
-  return hintName ?? id;
-}
-
-/**
- * Filters non-chat models (`typesafe/*`, empty ids) and normalizes raw Bifrost `/v1/models`
- * entries into Cycle's OpenAI-compatible + `cycle` metadata shape.
- */
 export function normalizeBifrostModels(entries: readonly unknown[]): NormalizedModel[] {
   const out: NormalizedModel[] = [];
   for (const raw of entries) {
     if (!isRecord(raw)) continue;
-    const id = asNonEmptyString(raw.id);
-    if (id === undefined || id.startsWith("typesafe/")) continue;
-
-    const slash = id.indexOf("/");
-    const bareId = slash >= 0 ? id.slice(slash + 1) : id;
-    const ownedBy = asNonEmptyString(raw.owned_by);
-    const vendor = resolveVendor(id, ownedBy);
-    const vendorName = VENDOR_NAMES[vendor] ?? vendor;
+    const id = str(raw.id);
+    if (!id || id.startsWith("typesafe/")) continue;
+    const [slash, owned, route] = [id.indexOf("/"), str(raw.owned_by), id.split("/")[0] ?? ""];
+    const bare = slash >= 0 ? id.slice(slash + 1) : id;
+    const vendor = owned ? (MAKERS[owned] ?? owned) : (ROUTES[route] ?? route);
+    const contextWindow = posInt(raw.context_length) ?? posInt(raw.max_input_tokens) ?? 128_000;
+    const maxTokens = posInt(raw.max_output_tokens) ?? 16_384;
+    const h = inferHints(bare);
+    const nCand = [str(raw.name), str(raw.normalized_name)].find((c) => c && c !== bare);
+    const e0 = strArr(raw.supported_reasoning_efforts) ?? strArr(raw.reasoning_efforts);
+    const expEff = e0 ?? strArr(raw.efforts);
+    const r0 = bool(raw.reasoning) ?? bool(raw.supports_reasoning);
+    const reasoning = r0 ?? (expEff ? true : h.reasoning);
+    const rawIn = raw.input_modalities ?? raw.input;
+    const isMod = (m: unknown): m is ModelInputModality => m === "text" || m === "image";
+    const mods = Array.isArray(rawIn) ? [...new Set(rawIn)].filter(isMod) : [];
+    const vis = bool(raw.supports_vision);
+    const input = mods.length ? mods : [...(vis === undefined ? h.input : vis ? MULTI : TEXT)];
     const api: ModelApi = vendor === "openai" ? "openai-responses" : "openai-completions";
-
-    const contextWindow =
-      asPositiveInt(raw.context_length) ??
-      asPositiveInt(raw.max_input_tokens) ??
-      DEFAULT_CONTEXT_WINDOW;
-    const maxTokens = asPositiveInt(raw.max_output_tokens) ?? DEFAULT_MAX_TOKENS;
-
-    const hints = inferModelHints(bareId);
-    const name = resolveDisplayName(id, bareId, raw, hints.name);
-
-    const explicitReasoning = asBoolean(raw.reasoning) ?? asBoolean(raw.supports_reasoning);
-    const explicitEfforts =
-      asStringArray(raw.supported_reasoning_efforts) ??
-      asStringArray(raw.reasoning_efforts) ??
-      asStringArray(raw.efforts);
-    const explicitInput = asInputModalities(raw);
-
-    const reasoning = explicitReasoning ?? (explicitEfforts !== undefined ? true : hints.reasoning);
-    const efforts = !reasoning
-      ? []
-      : explicitEfforts !== undefined
-        ? [...explicitEfforts]
-        : [...hints.efforts];
-    const input = explicitInput !== undefined ? [...explicitInput] : [...hints.input];
-
-    out.push({
-      id,
-      object: "model",
-      name,
-      ...(ownedBy === undefined ? {} : { owned_by: ownedBy }),
-      context_length: contextWindow,
-      max_output_tokens: maxTokens,
-      cycle: {
-        vendor,
-        vendorName,
-        api,
-        contextWindow,
-        maxTokens,
-        reasoning,
-        efforts,
-        input,
-      },
-    });
+    const c0 = { vendor, vendorName: VENDORS[vendor] ?? vendor, api, contextWindow, maxTokens };
+    const efforts = reasoning ? [...(expEff ?? h.efforts)] : [];
+    const cycle: CycleModelMeta = { ...c0, reasoning, efforts, input };
+    const m0 = { id, object: "model" as const, name: nCand ?? h.name ?? id };
+    const nums = { context_length: contextWindow, max_output_tokens: maxTokens, cycle };
+    out.push({ ...m0, ...(owned ? { owned_by: owned } : {}), ...nums });
   }
   return out;
 }
-
 export function toModelListResponse(data: readonly NormalizedModel[]): ModelListResponse {
   return { object: "list", data: [...data] };
 }
-
-/**
- * Fetches, normalizes, and caches the Bifrost `/v1/models` catalog with single-flight coalescing
- * and `?refresh=1` bypass support.
- */
-export function createModelsCatalog(deps: {
-  config: BifrostConfig;
-  fetch?: BrokerFetch;
-  now?: () => number;
-}): ModelsCatalog {
-  const { config } = deps;
-  const doFetch: BrokerFetch = deps.fetch ?? ((url, init) => fetch(url, init));
-  const now = deps.now ?? Date.now;
-  const modelsUrl = `${config.url.replace(/\/+$/, "")}/v1/models`;
-
+type CatDeps = { config: BifrostConfig; fetch?: BrokerFetch; now?: () => number };
+export function createModelsCatalog(deps: CatDeps): ModelsCatalog {
+  const { config, fetch: doFetch = (u, i) => fetch(u, i), now = Date.now } = deps;
+  const url = `${config.url.replace(/\/+$/, "")}/v1/models`;
   let cache: { entries: NormalizedModel[]; expiresAt: number; seq: number } | null = null;
-  let inflight: Promise<NormalizedModel[]> | null = null;
-  let refreshInflight: Promise<NormalizedModel[]> | null = null;
+  const flights: [Promise<NormalizedModel[]> | null, Promise<NormalizedModel[]> | null] = [
+    null,
+    null,
+  ];
   let nextSeq = 0;
-
+  const netFail = (): never => {
+    throw new CatalogUpstreamError("failed to reach upstream model catalog", { network: true });
+  };
   const fetchUpstream = async (): Promise<NormalizedModel[]> => {
-    const signal = AbortSignal.timeout(config.modelsTimeoutMs);
-    const headers: Record<string, string> = { accept: "application/json" };
-    if (config.apiKey) headers.authorization = `Bearer ${config.apiKey}`;
-
-    let response: Response;
-    try {
-      response = await doFetch(modelsUrl, {
-        method: "GET",
-        headers,
-        redirect: "error",
-        signal,
-      });
-    } catch {
-      throw new CatalogUpstreamError("failed to reach upstream model catalog", { network: true });
+    const authH = config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {};
+    const headers = { accept: "application/json", ...authH };
+    const sig = AbortSignal.timeout(config.modelsTimeoutMs);
+    const res = await doFetch(url, {
+      method: "GET",
+      headers,
+      redirect: "error",
+      signal: sig,
+    }).catch(netFail);
+    const traceId = res.headers.get("x-bifrost-trace-id") ?? undefined;
+    const retryAfter = res.headers.get("retry-after") ?? undefined;
+    const bad = (msg: string, o: CatErr): never => {
+      throw new CatalogUpstreamError(msg, { ...(traceId ? { traceId } : {}), ...o });
+    };
+    if (!res.ok) {
+      const bodyText = await readErrorTextSafe(res, MAX_UPSTREAM_ERROR_BYTES, [config.apiKey]);
+      const rOpt = retryAfter ? { retryAfter } : {};
+      bad("upstream model catalog returned an error", { status: res.status, bodyText, ...rOpt });
     }
-
-    const traceId = response.headers.get("x-bifrost-trace-id") ?? undefined;
-    const retryAfter = response.headers.get("retry-after") ?? undefined;
-
-    if (!response.ok) {
-      const safeText = await readErrorTextSafe(response, MAX_UPSTREAM_ERROR_BYTES, [config.apiKey]);
-      throw new CatalogUpstreamError("upstream model catalog returned an error", {
-        status: response.status,
-        bodyText: safeText,
-        traceId,
-        retryAfter,
-      });
-    }
-
-    let read: { text: string; truncated: boolean };
-    try {
-      read = await readBoundedText(response, MAX_CATALOG_BODY_BYTES);
-    } catch {
-      throw new CatalogUpstreamError("failed while reading upstream model catalog", {
-        network: true,
-        traceId,
-      });
-    }
-    if (read.truncated) {
-      throw new CatalogUpstreamError("upstream model catalog exceeded size limit", {
-        status: 502,
-        traceId,
-      });
-    }
-
+    const read = await readBoundedText(res, MAX_CAT_BYTES).catch(() =>
+      bad("failed while reading upstream model catalog", { network: true }),
+    );
+    if (read.truncated) bad("upstream model catalog exceeded size limit", { status: 502 });
     let parsed: unknown;
     try {
       parsed = JSON.parse(read.text);
     } catch {
-      throw new CatalogUpstreamError("upstream model catalog returned invalid JSON", {
-        status: 502,
-        traceId,
-      });
+      bad("upstream model catalog returned invalid JSON", { status: 502 });
     }
-
-    const data = isRecord(parsed) ? parsed.data : undefined;
-    if (!Array.isArray(data)) {
-      throw new CatalogUpstreamError("upstream model catalog response is missing data array", {
-        status: 502,
-        traceId,
-      });
-    }
-
-    return normalizeBifrostModels(data);
+    if (!isRecord(parsed) || !Array.isArray(parsed.data))
+      bad("upstream model catalog response is missing data array", { status: 502 });
+    return normalizeBifrostModels((parsed as { data: unknown[] }).data);
   };
-
-  const runSingleFlight = async (slot: "normal" | "refresh"): Promise<NormalizedModel[]> => {
-    const seq = ++nextSeq;
-    const ttlMs = config.modelsTtlMs;
-    // Do not bind a shared single-flight fetch to one caller's abort signal, so a
-    // disconnecting client cannot cancel the fetch for other coalesced callers.
-    const pending = fetchUpstream().then((entries) => {
-      if (ttlMs > 0 && (cache === null || seq > cache.seq)) {
-        cache = { entries, expiresAt: now() + ttlMs, seq };
-      }
+  const singleFlight = async (i: 0 | 1): Promise<NormalizedModel[]> => {
+    const [seq, ttl] = [++nextSeq, config.modelsTtlMs];
+    const p = fetchUpstream().then((entries) => {
+      if (ttl > 0 && (!cache || seq > cache.seq)) cache = { entries, expiresAt: now() + ttl, seq };
       return entries;
     });
-    if (slot === "refresh") {
-      refreshInflight = pending;
-    } else {
-      inflight = pending;
-    }
+    flights[i] = p;
     try {
-      return await pending;
+      return await p;
     } finally {
-      if (slot === "refresh" && refreshInflight === pending) refreshInflight = null;
-      if (slot === "normal" && inflight === pending) inflight = null;
+      if (flights[i] === p) flights[i] = null;
     }
   };
-
   return {
     async getModels(opts = {}) {
-      const refresh = opts.refresh === true;
-      const ttlMs = config.modelsTtlMs;
-
-      if (!refresh && ttlMs > 0 && cache !== null && now() < cache.expiresAt) {
-        return cache.entries;
-      }
-
-      if (refresh) {
-        if (refreshInflight !== null) return refreshInflight;
-        return runSingleFlight("refresh");
-      }
-
-      const active = refreshInflight ?? inflight;
-      if (active !== null) return active;
-      return runSingleFlight("normal");
+      const ref = opts.refresh === true;
+      if (!ref && config.modelsTtlMs > 0 && cache && now() < cache.expiresAt) return cache.entries;
+      return (ref ? flights[1] : (flights[1] ?? flights[0])) ?? singleFlight(ref ? 1 : 0);
     },
   };
 }

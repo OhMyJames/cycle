@@ -1,92 +1,60 @@
-// What the loop answers when an agent asks permission, with no one watching (CYC-318).
-//
-// Three answers. `allow`: the request is plainly inside the work (read the worktree, edit it, run the checks).
-// `deny`: never, for this role. `ask`: anything else is left unanswered, so the session waits in `requires_action`
-// and a person answers it in the desktop app. An unrecognized request is `ask`, never `allow`.
-//
-// The research roles (CYC-447) only read, and never wait for a person: what they may not do is `deny`. The planning
-// node's roles (CYC-322: `triage`, `shape`, `shape_qa`) follow exactly the same rules.
-
 import { posix } from "node:path";
 import type { PermissionAnswer } from "@cycle/client";
+import type { SessionRole } from "./types.ts";
 
-export type Role =
-  | "dev"
-  | "qa"
-  | "review"
-  | "research"
-  | "design"
-  | "research_qa"
-  | "triage"
-  | "shape"
-  | "shape_qa"
-  | "graph_planner"
-  | "operator";
+export type Role = SessionRole | "design";
 export type Decision = { decision: "allow" | "deny" | "ask"; reason: string };
-
 type ToolCall = { name?: unknown; kind?: unknown; rawInput?: unknown; locations?: unknown };
-
 const toolCallOf = (request: Record<string, unknown>): ToolCall | undefined => {
-  const subject = request.subject as { toolCall?: unknown } | undefined;
-  const call = subject?.toolCall ?? request.toolCall;
+  const call =
+    (request.subject as { toolCall?: unknown } | undefined)?.toolCall ?? request.toolCall;
   return typeof call === "object" && call !== null ? (call as ToolCall) : undefined;
 };
-
-const PATH_KEY = /path|file|dir|target|cwd/i;
-
-/** Every path a tool call names, resolved against the worktree. */
+const PATH_KEY = /(?:path|file|dir|target|cwd|source|destination)/i;
+const BOUNDED_PATH_KEY =
+  /(?:^|[_-])(?:from|to|src|dest|root)(?:$|[_-]|[A-Z])|(?:From|To|Src|Dest|Root)(?:$|[_-]|[A-Z])/;
+const isPathKey = (key: string): boolean => PATH_KEY.test(key) || BOUNDED_PATH_KEY.test(key);
+const normalizeRoot = (p: string): string => posix.normalize(p).replace(/(.)\/+$/, "$1");
+const resolveIn = (worktree: string, p: string): string =>
+  p.startsWith("/") ? posix.normalize(p) : posix.join(worktree, p);
+const inside = (root: string, path: string): boolean =>
+  path === root || path.startsWith(`${root}/`);
+const touchesGit = (worktree: string, path: string): boolean =>
+  posix.relative(worktree, path).split("/").includes(".git");
 const pathsOf = (call: ToolCall, worktree: string): string[] => {
   const found: string[] = [];
-  const add = (value: unknown) => {
-    if (typeof value === "string" && value !== "") found.push(value);
+  const add = (v: unknown) => {
+    if (typeof v === "string" && v !== "") found.push(v);
   };
-  if (Array.isArray(call.locations)) {
-    for (const location of call.locations) add((location as { path?: unknown })?.path);
-  }
-  const input = call.rawInput;
-  if (typeof input === "object" && input !== null) {
-    for (const [key, value] of Object.entries(input)) {
-      if (PATH_KEY.test(key)) {
-        if (Array.isArray(value)) value.forEach(add);
-        else add(value);
-      }
+  if (Array.isArray(call.locations))
+    for (const loc of call.locations) add((loc as { path?: unknown })?.path);
+  if (typeof call.rawInput === "object" && call.rawInput !== null)
+    for (const [k, v] of Object.entries(call.rawInput)) {
+      if (!isPathKey(k)) continue;
+      if (Array.isArray(v)) v.forEach(add);
+      else add(v);
     }
-  }
-  return found.map((p) => (p.startsWith("/") ? posix.normalize(p) : posix.join(worktree, p)));
+  return found.map((p) => resolveIn(worktree, p));
 };
-
-const inside = (worktree: string, path: string): boolean =>
-  path === worktree || path.startsWith(`${worktree}/`);
-
-/**
- * Where an agent keeps the files of a session plugin's skills (docs/protocol.md §6 "会话插件"): Codex in its plugin
- * cache (`…/plugins/cache/cycle-session/<plugin>/<version>/skills/…`), agy in the copy its adapter made for the session
- * (`…/cycle-session-skills/<folder>/.agents/skills/…`, only the session's own plugins). Codex and agy read a skill as a
- * file; the role may read the skills of its own plugins, nothing else there.
- */
 const CODEX_PLUGIN_FILE =
   /\/plugins\/cache\/cycle-session\/([a-z][a-z0-9-]*)\/[^/]+\/skills\/[^/]+(\/|$)/;
 const AGY_PLUGIN_FILE = /\/cycle-session-skills\/[^/]+\/\.agents\/skills\/[^/]+(\/|$)/;
-
-const pluginFile = (path: string, plugins: readonly string[] | undefined): boolean => {
-  if (plugins === undefined || plugins.length === 0 || !path.startsWith("/")) return false;
-  if (path.split("/").includes("..") || secretIn(path)) return false;
-  const codex = CODEX_PLUGIN_FILE.exec(path);
-  if (codex !== null) return plugins.includes(codex[1] as string);
-  return AGY_PLUGIN_FILE.test(path);
+const SECRET_NAME =
+  /^(\.env.*|.*\.pem|.*\.key|id_.*|\.netrc|\.npmrc|auto-loop\.json|loop\.json|credentials.*|.*\.secret.*)$/i;
+const secretIn = (path: string): boolean => {
+  const parts = path.split("/");
+  return parts.some(
+    (part, i) =>
+      SECRET_NAME.test(part) ||
+      (/^config(\..*)?$/i.test(part) && parts.slice(0, i).includes(".git")),
+  );
 };
-
-const touchesGit = (worktree: string, path: string): boolean =>
-  posix
-    .relative(worktree, path)
-    .split("/")
-    .some((part) => part === ".git");
-
-/**
- * A command as a list of simple commands, or undefined when it uses shell syntax this policy does not read: command
- * substitution, redirection, variables, background jobs, an unbalanced quote. `&&`, `||`, `;` and `|` only join
- * simple commands.
- */
+const pluginFile = (path: string, plugins: readonly string[] | undefined): boolean => {
+  if (!plugins?.length || !path.startsWith("/") || path.split("/").includes("..") || secretIn(path))
+    return false;
+  const codex = CODEX_PLUGIN_FILE.exec(path);
+  return codex ? plugins.includes(codex[1] as string) : AGY_PLUGIN_FILE.test(path);
+};
 export const splitCommand = (command: string): string[][] | undefined => {
   const segments: string[][] = [];
   let words: string[] = [];
@@ -110,24 +78,26 @@ export const splitCommand = (command: string): string[][] | undefined => {
       else word += c;
       continue;
     }
-    if (c === "\n" || c === "`") return undefined;
-    if (c === "$" || c === "<" || c === ">") {
-      if (quote === undefined || c === "$") return undefined;
-    }
+    if (c === "\n" || c === "\r" || c === "`") return undefined;
+    if ((c === "$" || c === "<" || c === ">") && (quote === undefined || c === "$"))
+      return undefined;
     if (quote === '"') {
       if (c === '"') quote = undefined;
       else if (c === "\\") {
-        i++;
-        word += command[i] ?? "";
+        const next = command[++i];
+        if (!next || next === "\n" || next === "\r") return undefined;
+        word += next;
       } else word += c;
       continue;
     }
+    if (c === "(" || c === ")") return undefined;
     if (c === "'" || c === '"') {
       quote = c;
       inWord = true;
     } else if (c === "\\") {
-      i++;
-      word += command[i] ?? "";
+      const next = command[++i];
+      if (!next || next === "\n" || next === "\r") return undefined;
+      word += next;
       inWord = true;
     } else if (c === " " || c === "\t") endWord();
     else if (c === ";") endSegment();
@@ -147,239 +117,119 @@ export const splitCommand = (command: string): string[][] | undefined => {
   endSegment();
   return segments;
 };
-
-const READ_ONLY = ["ls", "cat", "head", "tail", "wc", "rg", "grep", "pwd", "echo"];
-const GIT_READ = ["status", "diff", "log", "show", "rev-parse", "ls-files"];
-/** What a research session may run besides `READ_ONLY` and `GIT_READ`. */
-const RESEARCH_READ = ["du", "find", "stat", "file"];
-
-type CommandShape = {
-  argv: readonly string[];
-  rest: "none" | "paths" | ((args: string[], worktree: string | undefined) => boolean);
-};
-
-const safeWorktreePath = (arg: string, worktree: string | undefined): boolean => {
-  if (arg === "" || arg.startsWith("-") || arg.startsWith("~") || /[{}]/.test(arg)) return false;
-  if (arg.split("/").includes("..")) return false;
+const READ_ONLY = "ls cat head tail wc rg grep pwd echo".split(" ");
+const GIT_READ = "status diff log show rev-parse ls-files".split(" ");
+const RESEARCH_READ = "du find stat file".split(" ");
+const RESEARCH_ROLES = new Set<string>(
+  "research design research_qa triage shape shape_qa graph_planner operator".split(" "),
+);
+const isResearch = (role: Role): boolean => RESEARCH_ROLES.has(role);
+const safeWorktreePath = (arg: string, worktree?: string): boolean => {
+  if (
+    !arg ||
+    arg.startsWith("-") ||
+    arg.startsWith("~") ||
+    /[{}]/.test(arg) ||
+    arg.split("/").includes("..")
+  )
+    return false;
   if (worktree === undefined) return !arg.startsWith("/") && !arg.split("/").includes(".git");
-  const resolved = arg.startsWith("/") ? posix.normalize(arg) : posix.join(worktree, arg);
+  const resolved = resolveIn(worktree, arg);
   return inside(worktree, resolved) && !touchesGit(worktree, resolved);
 };
-
-const gitAddRest = (args: string[], worktree: string | undefined): boolean => {
-  if (args.length === 0) return false;
-  let afterDash = false;
-  let sawTarget = false;
-  for (const arg of args) {
-    if (!afterDash && arg === "--") {
-      afterDash = true;
-      continue;
-    }
-    if (!afterDash && (arg === "-A" || arg === "--all" || arg === "-u" || arg === "--update")) {
-      sawTarget = true;
-      continue;
-    }
-    if (!safeWorktreePath(arg, worktree)) return false;
-    sawTarget = true;
-  }
-  return sawTarget;
+type CommandShape = {
+  argv: readonly string[];
+  rest: "none" | ((args: string[], worktree?: string) => boolean);
 };
-
-const gitCommitRest = (args: string[], worktree: string | undefined): boolean => {
-  if (args.length === 0) return false;
-  let i = 0;
-  let sawMessage = false;
-  while (i < args.length) {
-    const arg = args[i] as string;
-    if (arg === "-m") {
-      const msg = args[i + 1];
-      if (msg === undefined) return false;
-      sawMessage = true;
-      i += 2;
-      continue;
-    }
-    if (arg === "-F") {
-      const file = args[i + 1];
-      if (file === undefined || !safeWorktreePath(file, worktree)) return false;
-      sawMessage = true;
-      i += 2;
-      continue;
-    }
-    return false;
-  }
-  return sawMessage;
-};
-
-const bunTestRest = (args: string[], worktree: string | undefined): boolean => {
-  let i = 0;
-  while (i < args.length) {
-    const arg = args[i] as string;
-    if (arg === "-t") {
-      const pattern = args[i + 1];
-      if (pattern === undefined || pattern === "") return false;
-      i += 2;
-      continue;
-    }
-    if (!arg.startsWith("./") || !safeWorktreePath(arg, worktree)) return false;
-    i += 1;
-  }
-  return true;
-};
-
-/** Exact shapes dev may run without asking (CYC-472): no arbitrary extra flags or trailing arguments. */
+const BUN_SIMPLE = new Set(["check", "format", "lint", "typecheck", "test:browser"]);
 const DEV_ALLOW: readonly CommandShape[] = [
-  { argv: ["bun", "run", "check"], rest: "none" },
-  { argv: ["bun", "run", "format"], rest: "none" },
-  { argv: ["bun", "run", "lint"], rest: "none" },
-  { argv: ["bun", "run", "typecheck"], rest: "none" },
-  { argv: ["bun", "run", "test:browser"], rest: "none" },
   {
-    argv: ["bun", "run", "test:integration"],
-    rest: (args) =>
-      args.length === 0 ||
-      (args.length === 1 && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(args[0] as string)),
+    argv: ["bun", "run"],
+    rest: (a) =>
+      (a.length === 1 && BUN_SIMPLE.has(a[0] as string)) ||
+      (a[0] === "test:integration" &&
+        (a.length === 1 || (a.length === 2 && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(a[1] as string)))),
   },
-  { argv: ["bun", "test"], rest: bunTestRest },
+  {
+    argv: ["bun", "test"],
+    rest: (args, wt) => {
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i] as string;
+        if (a === "-t") {
+          if (!args[++i]) return false;
+        } else if (!a.startsWith("./") || !safeWorktreePath(a, wt)) return false;
+      }
+      return true;
+    },
+  },
   {
     argv: ["bun", "install"],
-    rest: (args) => args.length === 0 || (args.length === 1 && args[0] === "--frozen-lockfile"),
+    rest: (a) => a.length === 0 || (a.length === 1 && a[0] === "--frozen-lockfile"),
   },
-  { argv: ["git", "add"], rest: gitAddRest },
-  { argv: ["git", "commit"], rest: gitCommitRest },
+  {
+    argv: ["git", "add"],
+    rest: (args, wt) => {
+      let dash = false;
+      let saw = false;
+      for (const a of args)
+        if (!dash && a === "--") dash = true;
+        else if (!dash && (a === "-A" || a === "--all" || a === "-u" || a === "--update"))
+          saw = true;
+        else if (!safeWorktreePath(a, wt)) return false;
+        else saw = true;
+      return saw;
+    },
+  },
+  {
+    argv: ["git", "commit"],
+    rest: (args, wt) => {
+      let saw = false;
+      for (let i = 0; i < args.length; i += 2) {
+        const [flag, val] = [args[i], args[i + 1]];
+        if (
+          (flag === "-m" && val !== undefined) ||
+          (flag === "-F" && val !== undefined && safeWorktreePath(val, wt))
+        )
+          saw = true;
+        else return false;
+      }
+      return saw;
+    },
+  },
   { argv: ["git", "branch", "--show-current"], rest: "none" },
 ];
-
-const matchesShape = (
-  words: string[],
-  shape: CommandShape,
-  worktree: string | undefined,
-): boolean => {
-  if (words.length < shape.argv.length) return false;
-  if (!shape.argv.every((word, index) => words[index] === word)) return false;
-  const rest = words.slice(shape.argv.length);
-  if (shape.rest === "none") return rest.length === 0;
-  if (shape.rest === "paths")
-    return rest.length > 0 && rest.every((arg) => safeWorktreePath(arg, worktree));
-  return shape.rest(rest, worktree);
-};
-
-/** The roles under the research rules: read the worktree and the read roots, nothing else, never ask. */
-const RESEARCH_RULES: ReadonlySet<Role> = new Set([
-  "research",
-  "design",
-  "research_qa",
-  "triage",
-  "shape",
-  "shape_qa",
-  "graph_planner",
-  "operator",
-]);
-const isResearch = (role: Role): boolean => RESEARCH_RULES.has(role);
-
 const simpleAllowed = (words: string[], role: Role, worktree?: string): boolean => {
   const [program, sub] = words;
-  if (program === undefined) return false;
-  if (READ_ONLY.includes(program)) return true;
-  if (isResearch(role) && RESEARCH_READ.includes(program)) return true;
-  if (program === "git" && sub !== undefined && GIT_READ.includes(sub)) return true;
-  return role === "dev" && DEV_ALLOW.some((shape) => matchesShape(words, shape, worktree));
+  if (!program) return false;
+  if (
+    READ_ONLY.includes(program) ||
+    (isResearch(role) && RESEARCH_READ.includes(program)) ||
+    (program === "git" && sub !== undefined && GIT_READ.includes(sub))
+  )
+    return true;
+  return (
+    role === "dev" &&
+    DEV_ALLOW.some(
+      (s) =>
+        words.length >= s.argv.length &&
+        s.argv.every((w, i) => words[i] === w) &&
+        (s.rest === "none"
+          ? words.length === s.argv.length
+          : s.rest(words.slice(s.argv.length), worktree)),
+    )
+  );
 };
-
-/** Options of the read-only programs that run another program or write a file. */
 const DANGEROUS_FLAG =
   /^--?(pre|pre-glob|hostname-bin|output|ext-diff|textconv|exec|open-files-in-pager|O)(=|$)/;
-
-const reaches = (word: string, worktree: string): boolean => {
-  if (word.startsWith("~")) return true;
-  if (word.startsWith("/")) return !inside(worktree, posix.normalize(word));
-  return word.split("/").includes("..");
-};
-
-/**
- * A word that names a place must stay in the worktree; so must the value of `--opt=value`. Brace expansion is refused:
- * it can put a path behind a word that starts with `{`.
- */
-const wanders = (word: string, worktree: string, plugins?: readonly string[]): boolean => {
-  if (/[{}]/.test(word) || DANGEROUS_FLAG.test(word)) return true;
-  return word.split("=").some((part) => reaches(part, worktree) && !pluginFile(part, plugins));
-};
-
-const commandOf = (call: ToolCall): string | undefined => {
-  const input = call.rawInput;
-  if (typeof input !== "object" || input === null) return undefined;
-  const record = input as Record<string, unknown>;
-  for (const key of ["command", "CommandLine", "cmd"]) {
-    const value = record[key];
-    if (typeof value === "string") return value;
-    if (Array.isArray(value) && value.every((part) => typeof part === "string"))
-      return (value as string[]).join(" ");
-  }
-  return undefined;
-};
-
-/**
- * A file a research session may not read, wherever it is: secrets by name, and a `.git` directory's config (a remote's
- * address can hold a token). Matched without case: the file systems it runs on mostly ignore it.
- */
-const SECRET_NAME =
-  /^(\.env.*|.*\.pem|.*\.key|id_.*|\.netrc|\.npmrc|auto-loop\.json|loop\.json|credentials.*|.*\.secret.*)$/i;
-
-const secretIn = (path: string): boolean => {
-  const parts = path.split("/");
-  return parts.some(
-    (part, index) =>
-      SECRET_NAME.test(part) ||
-      (/^config(\..*)?$/i.test(part) && parts.slice(0, index).includes(".git")),
-  );
-};
-
-/** An absolute path inside the worktree or a read root, with no part of it on the secret list. */
-const readable = (
-  path: string,
-  worktree: string,
-  readRoots: string[],
-  plugins?: readonly string[],
-): boolean =>
-  ([worktree, ...readRoots].some((root) => inside(root, path)) && !secretIn(path)) ||
-  pluginFile(path, plugins);
-
-/** `find` primaries that run a program, delete, or write a file. */
-const FIND_WRITES = new Set([
-  "-exec",
-  "-execdir",
-  "-ok",
-  "-okdir",
-  "-delete",
-  "-fprint",
-  "-fprint0",
-  "-fprintf",
-  "-fls",
-]);
-/**
- * A grep that walks a directory reads every file under it, ignored or not: a read root's `.env` would be read under the
- * name of the root. Combined short options with `r` or `R` count (`-rn`).
- */
-const grepRecurses = (words: string[]): boolean =>
-  words.some(
-    (word, index) =>
-      /^-[^-]*[rR]/.test(word) ||
-      /^--(recursive|dereference-recursive|directories=recurse)$/.test(word) ||
-      ((word === "-d" || word === "--directories") && words[index + 1] === "recurse"),
-  );
-/** rg honours ignore files and skips hidden ones unless told otherwise (`-u`, `-.`, `-L` alone or combined). */
-const rgUnignores = (words: string[]): boolean =>
-  words.some(
-    (word) => /^-[^-]*[u.L]/.test(word) || /^--(no-ignore|hidden|follow|unrestricted)/.test(word),
-  );
-/** `file -C` compiles a magic file: it writes. */
+const FIND_WRITES = new Set(
+  "-exec -execdir -ok -okdir -delete -fprint -fprint0 -fprintf -fls".split(" "),
+);
 const FILE_WRITES = /^(-C|--compile|-[A-Za-z]*C[A-Za-z]*)$/;
-
-/** Whether the command has a `*`, `?` or `[` the shell would expand: it can name a file no word spells out. */
 const globs = (command: string): boolean => {
   let quote: "'" | '"' | undefined;
   for (let i = 0; i < command.length; i++) {
     const c = command[i] as string;
-    if (quote !== undefined) {
+    if (quote) {
       if (c === quote) quote = undefined;
       else if (quote === '"' && c === "\\") i++;
     } else if (c === "'" || c === '"') quote = c;
@@ -388,270 +238,193 @@ const globs = (command: string): boolean => {
   }
   return false;
 };
-
-/**
- * A word of a research command that names, or may name, a place it may not read. As in `wanders`, but the place may be
- * any read root, and no part may be on the secret list; the parts of `--opt=value` and `rev:path` count on their own.
- * Every word is taken as a path: a search for `credentials` is refused with the file of that name.
- */
-const strays = (
-  word: string,
-  worktree: string,
-  readRoots: string[],
-  plugins?: readonly string[],
-): boolean => {
+const commandOf = (call: ToolCall): string | undefined => {
+  if (typeof call.rawInput !== "object" || call.rawInput === null) return undefined;
+  const r = call.rawInput as Record<string, unknown>;
+  for (const k of ["command", "CommandLine", "cmd"]) {
+    const v = r[k];
+    if (typeof v === "string") return v;
+    if (Array.isArray(v) && v.every((p) => typeof p === "string")) return (v as string[]).join(" ");
+  }
+  return undefined;
+};
+type PolicyScope = {
+  worktree: string;
+  roots: string[];
+  plugins: readonly string[] | undefined;
+  forbidSecrets: boolean;
+};
+const pathAllowed = (scope: PolicyScope, path: string): boolean =>
+  (scope.roots.some((r) => inside(r, path)) && (!scope.forbidSecrets || !secretIn(path))) ||
+  pluginFile(path, scope.plugins);
+const wordEscapes = (scope: PolicyScope, word: string, splitColon: boolean): boolean => {
   if (/[{}]/.test(word) || DANGEROUS_FLAG.test(word)) return true;
-  return word
-    .split(/[=:]/)
-    .filter((part) => part !== "")
-    .some((part) => {
-      if (part.startsWith("~")) return true;
-      const path = part.startsWith("/") ? posix.normalize(part) : posix.join(worktree, part);
-      return !readable(path, worktree, readRoots, plugins);
-    });
+  const parts = (splitColon ? word.split(/[=:]/) : word.split("=")).filter(Boolean);
+  return parts.some((part) => {
+    if (part.startsWith("~")) return true;
+    if (!splitColon && !part.startsWith("/") && !part.split("/").includes(".."))
+      return (
+        scope.forbidSecrets &&
+        word
+          .split(/[=:]/)
+          .filter(Boolean)
+          .some((p) => !pluginFile(p, scope.plugins) && secretIn(resolveIn(scope.worktree, p)))
+      );
+    return !pathAllowed(scope, resolveIn(scope.worktree, part));
+  });
 };
-
-const researchCommand = (
-  command: string | undefined,
-  worktree: string,
-  readRoots: string[],
-  plugins?: readonly string[],
-): Decision => {
-  const deny = (reason: string): Decision => ({ decision: "deny", reason });
-  if (command === undefined) return deny("a command that could not be read");
-  const segments = splitCommand(command);
-  if (segments === undefined || segments.length === 0 || globs(command))
-    return deny("a command with shell syntax the policy does not read");
-  for (const words of segments) {
-    if (!simpleAllowed(words, "research")) return deny("a command outside the allowlist");
-    const [program] = words;
-    if (program === "find" && words.some((word) => FIND_WRITES.has(word)))
-      return deny("a find that runs a program, deletes or writes");
-    if (program === "file" && words.some((word) => FILE_WRITES.test(word)))
-      return deny("a file that writes");
-    if (program === "grep" && grepRecurses(words))
-      return deny("a recursive grep, which reads ignored files");
-    if (program === "rg" && rgUnignores(words))
-      return deny("an rg that reads ignored or hidden files");
-    if (words.slice(1).some((word) => strays(word, worktree, readRoots, plugins)))
-      return deny("a command that reaches outside the read roots or names a secret");
-  }
-  return { decision: "allow", reason: "an allowlisted command" };
-};
-
-/**
- * The research and planning roles: read the worktree and the read roots, run read-only commands; refuse the rest
- * outright.
- */
-const decideResearch = (
-  request: Record<string, unknown>,
-  worktree: string,
-  readRoots: string[],
-  plugins?: readonly string[],
-): Decision => {
-  const call = toolCallOf(request);
-  if (call === undefined) return { decision: "deny", reason: "no tool call in the request" };
-  const kind = typeof call.kind === "string" ? call.kind : "other";
-  switch (kind) {
-    case "think":
-      return { decision: "allow", reason: "thinking" };
-    case "read":
-    case "search": {
-      const paths = pathsOf(call, worktree);
-      // A request that names no path (a web search, a URI) is not shown to be inside the read roots.
-      if (paths.length > 0 && paths.every((path) => readable(path, worktree, readRoots, plugins)))
-        return { decision: "allow", reason: `${kind} in the read roots` };
-      return { decision: "deny", reason: `${kind} outside the read roots or of a secret` };
-    }
-    case "edit":
-    case "delete":
-    case "move":
-      return { decision: "deny", reason: "Research is read-only" };
-    case "execute":
-      return researchCommand(commandOf(call), worktree, readRoots, plugins);
-    default:
-      return { decision: "deny", reason: `a ${kind} request` };
-  }
-};
-
-/**
- * Claude's `Skill` tool loading a skill of one of the role's own session plugins (`<plugin>:<skill>`, docs/protocol.md §6
- * "会话插件"): its instructions, which the role is told to use. Any other skill is left to the role's rules ("other").
- */
 const pluginSkill = (call: ToolCall, plugins: readonly string[] | undefined): boolean => {
-  if (call.name !== "Skill" || call.kind !== "other" || plugins === undefined) return false;
-  const input = call.rawInput;
-  if (typeof input !== "object" || input === null) return false;
-  // Claude's Skill tool takes the skill and its arguments, nothing else: a tool of that name with more is not it.
-  if (Object.keys(input).some((key) => key !== "skill" && key !== "args")) return false;
-  const given = (input as { skill?: unknown }).skill;
-  const skill = typeof given === "string" ? given : "";
-  const match = /^([a-z][a-z0-9-]*):[a-z0-9][a-z0-9-]*$/.exec(skill);
-  return match !== null && plugins.includes(match[1] as string);
+  if (
+    call.name !== "Skill" ||
+    call.kind !== "other" ||
+    !plugins ||
+    typeof call.rawInput !== "object" ||
+    call.rawInput === null ||
+    Object.keys(call.rawInput).some((k) => k !== "skill" && k !== "args")
+  )
+    return false;
+  const rawSkill = (call.rawInput as { skill?: unknown }).skill;
+  const m =
+    typeof rawSkill === "string" ? /^([a-z][a-z0-9-]*):[a-z0-9][a-z0-9-]*$/.exec(rawSkill) : null;
+  return m !== null && plugins.includes(m[1] as string);
 };
-
-export const decide = (
-  request: Record<string, unknown>,
-  context: { role: Role; worktree: string; readRoots?: string[]; plugins?: readonly string[] },
-): Decision => {
-  const { role, worktree } = context;
-  const asked = toolCallOf(request);
-  if (asked !== undefined && pluginSkill(asked, context.plugins))
-    return { decision: "allow", reason: "a skill of the role's session plugins" };
-  if (isResearch(role)) {
-    const roots = (context.readRoots ?? []).map((root) =>
-      posix.normalize(root).replace(/(.)\/+$/, "$1"),
-    );
-    return decideResearch(request, worktree, roots, context.plugins);
-  }
+type DecideContext = {
+  role: Role;
+  worktree: string;
+  readRoots?: string[];
+  plugins?: readonly string[];
+};
+export const decide = (request: Record<string, unknown>, context: DecideContext): Decision => {
+  const { role, plugins } = context;
+  const worktree = normalizeRoot(context.worktree);
   const call = toolCallOf(request);
-  if (call === undefined) return { decision: "ask", reason: "no tool call in the request" };
+  if (call && pluginSkill(call, plugins))
+    return { decision: "allow", reason: "a skill of the role's session plugins" };
+  const research = isResearch(role);
+  const readOnly = research || role === "qa" || role === "review";
+  const reject = (reason: string): Decision => ({ decision: readOnly ? "deny" : "ask", reason });
+  if (!call) return reject("no tool call in the request");
   const kind = typeof call.kind === "string" ? call.kind : "other";
-  const readOnlyRole = role === "qa" || role === "review";
-  const other = (reason: string): Decision =>
-    readOnlyRole ? { decision: "deny", reason } : { decision: "ask", reason };
-
+  const roots = research ? [worktree, ...(context.readRoots ?? []).map(normalizeRoot)] : [worktree];
+  const scope: PolicyScope = { worktree, roots, plugins, forbidSecrets: readOnly };
   switch (kind) {
     case "think":
       return { decision: "allow", reason: "thinking" };
     case "read":
     case "search": {
       const paths = pathsOf(call, worktree);
-      // A request whose target could not be read is not shown to be inside the worktree.
-      if (
-        paths.length > 0 &&
-        paths.every((path) => inside(worktree, path) || pluginFile(path, context.plugins))
-      )
-        return { decision: "allow", reason: `${kind} in the worktree` };
-      return other(`${kind} outside the worktree`);
+      return paths.length > 0 && paths.every((p) => pathAllowed(scope, p))
+        ? { decision: "allow", reason: `${kind} in the ${research ? "read roots" : "worktree"}` }
+        : reject(
+            research
+              ? `${kind} outside the read roots or of a secret`
+              : `${kind} outside the worktree`,
+          );
     }
     case "edit":
     case "delete":
     case "move": {
-      if (readOnlyRole)
+      if (readOnly)
         return {
           decision: "deny",
-          reason: `${role === "review" ? "Review" : "QA"} is read-only`,
+          reason: `${research ? "Research" : role === "review" ? "Review" : "QA"} is read-only`,
         };
       const paths = pathsOf(call, worktree);
-      if (paths.length === 0) return { decision: "ask", reason: "an edit that names no file" };
-      if (!paths.every((path) => inside(worktree, path) && !touchesGit(worktree, path)))
-        return { decision: "ask", reason: "an edit outside the worktree or in .git" };
-      return { decision: "allow", reason: "edit in the worktree" };
+      return paths.length === 0
+        ? { decision: "ask", reason: "an edit that names no file" }
+        : paths.every((p) => inside(worktree, p) && !touchesGit(worktree, p))
+          ? { decision: "allow", reason: "edit in the worktree" }
+          : { decision: "ask", reason: "an edit outside the worktree or in .git" };
     }
     case "execute": {
       const command = commandOf(call);
-      if (command === undefined) return other("a command that could not be read");
+      if (command === undefined) return reject("a command that could not be read");
       const segments = splitCommand(command);
-      if (segments === undefined || segments.length === 0 || globs(command))
-        return other("a command with shell syntax the policy does not read");
+      if (!segments?.length || globs(command))
+        return reject("a command with shell syntax the policy does not read");
       for (const words of segments) {
-        if (!simpleAllowed(words, role, worktree)) return other("a command outside the allowlist");
-        if (words.some((word) => wanders(word, worktree, context.plugins)))
-          return other("a command that reaches outside the worktree");
+        if (!simpleAllowed(words, research ? "research" : role, worktree))
+          return reject("a command outside the allowlist");
+        if (research) {
+          const [prog] = words;
+          if (prog === "find" && words.some((w) => FIND_WRITES.has(w)))
+            return reject("a find that runs a program, deletes or writes");
+          if (prog === "file" && words.some((w) => FILE_WRITES.test(w)))
+            return reject("a file that writes");
+          if (
+            prog === "grep" &&
+            words.some(
+              (w, i) =>
+                /^-[^-]*[rR]/.test(w) ||
+                /^--(recursive|dereference-recursive|directories=recurse)$/.test(w) ||
+                ((w === "-d" || w === "--directories") && words[i + 1] === "recurse"),
+            )
+          )
+            return reject("a recursive grep, which reads ignored files");
+          if (
+            prog === "rg" &&
+            words.some(
+              (w) => /^-[^-]*[u.L]/.test(w) || /^--(no-ignore|hidden|follow|unrestricted)/.test(w),
+            )
+          )
+            return reject("an rg that reads ignored or hidden files");
+        }
+        if (words.slice(1).some((w) => wordEscapes(scope, w, research)))
+          return reject(
+            research
+              ? "a command that reaches outside the read roots or names a secret"
+              : "a command that reaches outside the worktree",
+          );
       }
       return { decision: "allow", reason: "an allowlisted command" };
     }
     default:
-      return other(`a ${kind} request`);
+      return reject(`a ${kind} request`);
   }
 };
-
-const KINDS = new Set([
-  "read",
-  "edit",
-  "delete",
-  "move",
-  "search",
-  "execute",
-  "think",
-  "fetch",
-  "switch_mode",
-  "other",
-]);
-const PROGRAM = /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,39}$/;
-const SUBCOMMAND = /^[A-Za-z][A-Za-z0-9_.:-]{0,39}$/;
-
-/** The kind of tool a request is for, as one of a fixed set of words ("other" for anything else). */
+const KINDS = new Set(
+  "read edit delete move search execute think fetch switch_mode other".split(" "),
+);
+const SUBCOMMAND_PROGRAMS = new Set(
+  "git bun bunx npm npx pnpm yarn gh cargo docker kubectl go uv pip brew systemctl".split(" "),
+);
 export const kindOf = (request: Record<string, unknown>): string => {
-  const kind = toolCallOf(request)?.kind;
-  return typeof kind === "string" && KINDS.has(kind) ? kind : "other";
+  const k = toolCallOf(request)?.kind;
+  return typeof k === "string" && KINDS.has(k) ? k : "other";
 };
-
-/** Programs whose second word is a subcommand, not an argument: for anything else only the program is recorded. */
-const SUBCOMMAND_PROGRAMS = new Set([
-  "git",
-  "bun",
-  "bunx",
-  "npm",
-  "npx",
-  "pnpm",
-  "yarn",
-  "gh",
-  "cargo",
-  "docker",
-  "kubectl",
-  "go",
-  "uv",
-  "pip",
-  "brew",
-  "systemctl",
-]);
-
-/**
- * The first two words of the command that made a request ask or deny ("git mv", "bunx biome"), or undefined when the
- * request is not a command, uses shell syntax this policy does not read, or has no readable program. Never more: the
- * arguments can hold paths and credentials. The second word is kept only for programs that have subcommands. In a
- * compound command it is the first simple command the policy did not allow.
- */
 export const commandPrefix = (request: Record<string, unknown>, role: Role): string | undefined => {
   const call = toolCallOf(request);
-  if (call === undefined || call.kind !== "execute") return undefined;
-  const command = commandOf(call);
-  if (command === undefined) return undefined;
-  const segments = splitCommand(command);
-  if (segments === undefined || segments.length === 0) return undefined;
-  const chosen = segments.find((words) => !simpleAllowed(words, role)) ?? segments[0];
-  const words = [...(chosen ?? [])];
+  if (call?.kind !== "execute") return undefined;
+  const cmd = commandOf(call);
+  const segments = cmd !== undefined ? splitCommand(cmd) : undefined;
+  if (!segments?.length) return undefined;
+  const words = [...(segments.find((w) => !simpleAllowed(w, role)) ?? segments[0] ?? [])];
   while (words[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
-  const [program, sub] = words;
-  if (program === undefined || !PROGRAM.test(program)) return undefined;
-  return sub !== undefined && SUBCOMMAND_PROGRAMS.has(program) && SUBCOMMAND.test(sub)
-    ? `${program} ${sub}`
-    : program;
+  const [prog, sub] = words;
+  if (!prog || !/^[A-Za-z0-9][A-Za-z0-9_.+-]{0,39}$/.test(prog)) return undefined;
+  return sub && SUBCOMMAND_PROGRAMS.has(prog) && /^[A-Za-z][A-Za-z0-9_.:-]{0,39}$/.test(sub)
+    ? `${prog} ${sub}`
+    : prog;
 };
-
 type Option = { optionId?: unknown; kind?: unknown };
-
-/** Whether a person's selection in the app allowed or refused the request; undefined for a cancel or anything else. */
-export const answeredAs = (
-  request: Record<string, unknown>,
-  outcome: unknown,
-): "allow" | "deny" | undefined => {
-  // The daemon may hand the ACP outcome bare or wrapped in `{outcome}`.
-  let shape = outcome as { outcome?: unknown; optionId?: unknown } | undefined;
-  if (typeof shape?.outcome === "object" && shape.outcome !== null)
-    shape = shape.outcome as typeof shape;
-  if (shape?.outcome !== "selected") return undefined;
-  const options = Array.isArray(request.options) ? (request.options as Option[]) : [];
-  const kind = options.find((o) => o.optionId === shape.optionId)?.kind;
+export const answeredAs = (request: Record<string, unknown>, outcome: unknown) => {
+  let s = outcome as { outcome?: unknown; optionId?: unknown } | undefined;
+  if (typeof s?.outcome === "object" && s.outcome !== null) s = s.outcome as typeof s;
+  if (s?.outcome !== "selected") return undefined;
+  const opts = Array.isArray(request.options) ? (request.options as Option[]) : [];
+  const kind = opts.find((o) => o.optionId === s.optionId)?.kind;
   if (typeof kind !== "string") return undefined;
-  if (kind.startsWith("allow")) return "allow";
-  if (kind.startsWith("reject")) return "deny";
-  return undefined;
+  return kind.startsWith("allow") ? "allow" : kind.startsWith("reject") ? "deny" : undefined;
 };
-
-/** The answer for a decision, or undefined when it cannot be given (`ask`, or no matching option). */
 export const answerFor = (
   request: Record<string, unknown>,
   verdict: Decision,
 ): PermissionAnswer | undefined => {
   if (verdict.decision === "ask") return undefined;
-  const options = Array.isArray(request.options) ? (request.options as Option[]) : [];
-  const wanted = verdict.decision === "allow" ? "allow_once" : "reject_once";
-  const option = options.find((candidate) => candidate.kind === wanted);
-  if (option !== undefined && typeof option.optionId === "string")
-    return { outcome: "selected", optionId: option.optionId };
-  // Nothing to select: refusing is cancelling. An allow that has no option is left to a person.
+  const opts = Array.isArray(request.options) ? (request.options as Option[]) : [];
+  const want = verdict.decision === "allow" ? "allow_once" : "reject_once";
+  const opt = opts.find((c) => c.kind === want);
+  if (opt && typeof opt.optionId === "string")
+    return { outcome: "selected", optionId: opt.optionId };
   return verdict.decision === "deny" ? { outcome: "cancelled" } : undefined;
 };

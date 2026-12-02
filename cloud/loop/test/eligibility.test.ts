@@ -1,13 +1,14 @@
 import { expect, test } from "bun:test";
+import type { Tracker } from "../src/ports/tracker.ts";
 import {
   deepEligibility,
+  designPreflight,
   ELIGIBLE,
   ineligible,
+  preflight,
   structuralEligibility,
   UNKNOWN_ELIGIBILITY,
-} from "../src/eligibility.ts";
-import type { Tracker } from "../src/ports/tracker.ts";
-import { designPreflight, preflight } from "../src/preflight.ts";
+} from "../src/preflight.ts";
 import { FULL_FLOW_LABEL, fourDocs, fullFlowIssue, specText } from "./full-flow-helpers.ts";
 import { fullBug, issue, readyDescription } from "./helpers.ts";
 

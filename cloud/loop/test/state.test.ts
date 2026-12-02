@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDb } from "../src/db/db.ts";
-import { SqliteStore } from "../src/db/store.ts";
+import { openDb, SqliteStore } from "../src/db/store.ts";
 import {
+  attribute,
   formatFindings,
   listsWhatWasChecked,
+  parseOperatorActions,
+  parseOperatorReply,
   parseProgress,
   parseReviewVerdict,
   parseVerdict,
@@ -16,36 +18,29 @@ import {
   researchFixBrief,
   researchQaBrief,
   reviewBrief,
+  tagBlocks,
 } from "../src/prompts/index.ts";
 import { loadRoles } from "../src/roles.ts";
 import { computeStats } from "../src/stats.ts";
 import {
-  acquireLock,
   devOf,
   type LoopEvent,
   type LoopStore,
   type PlanRoundInput,
   planRoundId,
-  RunStore,
 } from "../src/store.ts";
 import { issue } from "./helpers.ts";
 
-/** The shipped Role Profiles: briefs are checked with the instructions they really start with. */
 const ROLE = loadRoles();
-
 const now = () => new Date("2026-11-25T00:00:00Z");
-
-// The store tests run on both ways of keeping the state (CYC-475): the files and `loop.db`.
-const KINDS = ["files", "sqlite"] as const;
-const make = (kind: (typeof KINDS)[number], dir: string): LoopStore =>
-  kind === "sqlite" ? SqliteStore.open(dir, now) : new RunStore(dir, now);
+const make = (dir: string): LoopStore => SqliteStore.open(dir, now);
 
 test("progress: the last block wins", () => {
   expect(parseProgress("a <progress>one</progress> b <progress>two</progress>")).toBe("two");
   expect(parseProgress("none")).toBeUndefined();
 });
 
-test("verdict: a pass with a non-minor finding is not a pass; junk is unreadable", () => {
+test("verdict and review: non-minor finding downgrades pass/merge, and optional json code fences are stripped", () => {
   const finding = (severity: string) =>
     `<verdict>{"pass":true,"findings":[{"severity":"${severity}","where":"a","problem":"p","fix":"f"}]}</verdict>`;
   expect(parseVerdict(finding("major"))?.pass).toBe(false);
@@ -53,263 +48,254 @@ test("verdict: a pass with a non-minor finding is not a pass; junk is unreadable
   expect(parseVerdict("<verdict>{nope</verdict>")).toBeUndefined();
   const major = parseVerdict(finding("major"));
   expect(major === undefined ? "" : formatFindings(major)).toContain("[major] a: p");
+
+  const fencedVerdict = `<verdict>\n\`\`\`json\n{"pass":true,"findings":[]}\n\`\`\`\n</verdict>`;
+  expect(parseVerdict(fencedVerdict)).toEqual({ pass: true, findings: [] });
+  const fencedReview = `<review>\n\`\`\`json\n{"decision":"merge","summary":"ok","reasons":["tested"],"findings":[]}\n\`\`\`\n</review>`;
+  expect(parseReviewVerdict(fencedReview)?.decision).toBe("merge");
 });
 
-for (const kind of KINDS) {
-  test(`${kind} store: events and progress append; unfinished lists runs not done`, async () => {
-    const store = make(kind, await mkdtemp(join(tmpdir(), "al-")));
-    await store.event("CYC-1", "claimed", { n: 1 });
-    expect((await store.events()).map((e) => e.kind)).toEqual(["claimed"]);
-    await store.appendProgress("CYC-1", 0, "did x");
-    expect(await store.readProgress("CYC-1")).toContain("did x");
-    expect(await store.unfinished()).toEqual([]);
-  });
+test("tagBlocks, attribute and operator action parsers handle '>' inside quoted attributes and single quotes", () => {
+  const blocks = tagBlocks(
+    `<followup type='Feature' title="Support a -> b > c">body text</followup>`,
+    "followup",
+  );
+  expect(blocks).toHaveLength(1);
+  expect(attribute(blocks[0]?.attributes ?? "", "type")).toBe("Feature");
+  expect(attribute(blocks[0]?.attributes ?? "", "title")).toBe("Support a -> b > c");
+  expect(blocks[0]?.body).toBe("body text");
 
-  test(`${kind} store: a run.json from before the conflict fields still loads, with conflictRound 0 and conflict null`, async () => {
-    const dir = await mkdtemp(join(tmpdir(), "al-"));
-    const store = make(kind, dir);
-    const saved = await store.save({
-      key: "CYC-1",
-      issueId: 1,
-      issueNumber: 1,
-      title: "t",
-      phase: "ci",
-      round: 0,
-      worktree: "/wt",
-      localBranch: "b",
-      remoteBranch: "auto/cyc-1",
-      devSessionId: "d",
-      qaSessionId: null,
-      replacedSessions: [],
-      blockedReason: null,
-      resumeFrom: null,
-      findings: null,
-      cleanedAt: null,
-      cleanupNote: null,
-      kind: "dev",
-      startedAt: "2026-11-25T00:00:00.000Z",
-      updatedAt: "2026-11-25T00:00:00.000Z",
-      dev: {
-        ciRound: 0,
-        ciFailedSha: null,
-        ciWait: null,
-        nodeModulesReleased: false,
-        fullFlowDocs: [],
-        conflictRound: 0,
-        conflict: null,
-        resolvedFiles: [],
-        reviewSessionId: null,
-        prUrl: null,
-      },
-    });
-    const { conflictRound: _a, conflict: _b, ...oldDev } = devOf(saved);
-    const old = { ...saved, dev: oldDev };
-    if (kind === "files") {
-      await writeFile(join(dir, "runs", "CYC-1", "run.json"), JSON.stringify(old));
-    } else {
-      // The same record as an older loop wrote it: the fields it did not know are not in `state`.
-      const db = openDb(dir);
-      const {
-        key: _k,
-        kind: _kind,
-        phase: _p,
-        round: _r,
-        issueId: _i,
-        issueNumber: _n,
-        title: _t,
-        worktree: _w,
-        blockedReason: _b,
-        resumeFrom: _f,
-        startedAt: _s,
-        updatedAt: _a2,
-        ...state
-      } = old;
-      db.run("UPDATE runs SET state = ? WHERE key = 'CYC-1'", [JSON.stringify(state)]);
-      db.close();
-    }
-    const loaded = await store.load("CYC-1");
-    expect(loaded && devOf(loaded).conflictRound).toBe(0);
-    expect(loaded && devOf(loaded).conflict).toBeNull();
-  });
+  const opText = `<diagnosis>ok</diagnosis>\n<action verb='note_dev' run="CYC-1" hint="a > b">check x -> y</action>`;
+  expect(parseOperatorReply(opText).actionIgnored).toBe(true);
+  expect(parseOperatorActions(opText)).toEqual([
+    { verb: "note_dev", run: "CYC-1", body: "check x -> y" },
+  ]);
+});
 
-  test(`${kind} store: a flat run record from before \`dev\` was nested, in a conflict and in CI, moves its fields into dev`, async () => {
-    const dir = await mkdtemp(join(tmpdir(), "al-"));
-    const store = make(kind, dir);
-    await store.save({
-      key: "CYC-1",
-      issueId: 1,
-      issueNumber: 1,
-      title: "t",
-      phase: "ci",
-      round: 0,
-      worktree: "/wt",
-      localBranch: "b",
-      remoteBranch: "auto/cyc-1",
-      devSessionId: "d",
-      qaSessionId: null,
-      replacedSessions: [],
-      blockedReason: null,
-      resumeFrom: null,
-      findings: null,
-      cleanedAt: null,
-      cleanupNote: null,
-      kind: "dev",
-      startedAt: "2026-11-25T00:00:00.000Z",
-      updatedAt: "2026-11-25T00:00:00.000Z",
-      dev: {
-        ciRound: 0,
-        ciFailedSha: null,
-        ciWait: null,
-        nodeModulesReleased: false,
-        fullFlowDocs: [],
-        conflictRound: 0,
-        conflict: null,
-        resolvedFiles: [],
-        reviewSessionId: null,
-        prUrl: null,
-      },
-    });
-    const flat = {
-      ciRound: 2,
-      ciFailedSha: "deadbeef",
-      nodeModulesReleased: true,
-      conflictRound: 1,
-      conflict: { state: "dev", preMergeSha: "abc123", files: ["a.ts"] },
-      resolvedFiles: ["b.ts"],
-      reviewSessionId: "rev-1",
-      prUrl: "https://github.com/o/r/pull/9",
-      fullFlowDocs: [],
-    };
-    if (kind === "files") {
-      const record = JSON.parse(await readFile(join(dir, "runs", "CYC-1", "run.json"), "utf8"));
-      const { dev: _dev, ...common } = record;
-      await writeFile(
-        join(dir, "runs", "CYC-1", "run.json"),
-        JSON.stringify({ ...common, ...flat }),
-      );
-    } else {
-      const db = openDb(dir);
-      const row = db.query("SELECT state FROM runs WHERE key = 'CYC-1'").get() as { state: string };
-      const { dev: _dev, ...rest } = JSON.parse(row.state);
-      // The pull request address is a column of its own there, as it was before the nesting.
-      const { prUrl, ...inState } = flat;
-      db.run("UPDATE runs SET state = ?, pr_url = ? WHERE key = 'CYC-1'", [
-        JSON.stringify({ ...rest, ...inState }),
-        prUrl,
-      ]);
-      db.close();
-    }
-    const loaded = await store.load("CYC-1");
-    expect(loaded && devOf(loaded)).toEqual(expect.objectContaining(flat));
-  });
+test("sqlite store: events and progress append; unfinished lists runs not done", async () => {
+  const store = make(await mkdtemp(join(tmpdir(), "al-")));
+  await store.event("CYC-1", "claimed", { n: 1 });
+  expect((await store.events()).map((e) => e.kind)).toEqual(["claimed"]);
+  await store.appendProgress("CYC-1", 0, "did x");
+  expect(await store.readProgress("CYC-1")).toContain("did x");
+  expect(await store.unfinished()).toEqual([]);
+  store.close();
+});
 
-  // The planning node's rounds (CYC-322) live in `plans/`, apart from the work item runs.
-  const round = (startedAt: Date, over: Partial<PlanRoundInput> = {}): PlanRoundInput => ({
-    id: planRoundId(startedAt),
-    startedAt: startedAt.toISOString(),
-    updatedAt: startedAt.toISOString(),
-    phase: "shaping",
-    worktree: "/repo/.agents/worktree/plan-x",
-    triageSessionId: "triage-1",
-    candidates: ["CYC-5", "CYC-6"],
-    triage: {
-      categories: { "CYC-5": "shape", "CYC-6": "unfit" },
-      priorities: { "CYC-5": "high" },
-      order: ["CYC-5"],
-    },
-    queue: [
-      {
-        key: "CYC-5",
-        issueId: 505,
-        number: 5,
-        hash: "abc",
-        state: "writing",
-        round: 1,
-        shapeSessionId: "shape-2",
-        qaSessionId: "shape_qa-3",
-        stoppedReason: null,
-        originalCommented: true,
-        rewritten: false,
-        created: [7, 8],
-        pendingCreate: { index: 2, title: "third" },
-        linked: false,
-        notesCommented: false,
-        labelled: false,
-      },
-    ],
-    ...over,
-  });
-
-  test(`${kind} store: a planning round round-trips under plans/<id>/ with its bodies directory, apart from the runs`, async () => {
-    const dir = await mkdtemp(join(tmpdir(), "al-"));
-    const store = make(kind, dir);
-    const startedAt = new Date("2026-11-26T15:30:00.123Z");
-    expect(planRoundId(startedAt)).toBe("2026-11-26T15-30-00-123Z");
-    const saved = await store.savePlan(round(startedAt));
-    expect(saved.updatedAt).toBe(now().toISOString());
-    expect(await store.loadPlan(saved.id)).toEqual(saved);
-    const bodies = store.planBodiesDir(saved.id);
-    expect(bodies).toBe(join(dir, "plans", "2026-11-26T15-30-00-123Z", "bodies"));
-    expect((await stat(bodies)).isDirectory()).toBe(true);
-    expect((await readdir(join(dir, "plans", saved.id))).sort()).toEqual(
-      kind === "files" ? ["bodies", "run.json"] : ["bodies"],
-    );
-    // The dev and research runs do not see it, and events still go to the one log.
-    expect(await store.all()).toEqual([]);
-    expect(await store.unfinished()).toEqual([]);
-    await store.event(`plan-${saved.id}`, "plan_started");
-    expect((await store.events()).map((e) => e.run)).toEqual([`plan-${saved.id}`]);
-    expect(await store.loadPlan("2026-01-01T00-00-00-000Z")).toBeUndefined();
-  });
-
-  test(`${kind} store: unfinished rounds are the ones not finished or abandoned, oldest first; a bad id is refused`, async () => {
-    const dir = await mkdtemp(join(tmpdir(), "al-"));
-    const store = make(kind, dir);
-    expect(await store.unfinishedPlans()).toEqual([]);
-    await store.savePlan(round(new Date("2026-11-26T12:00:00Z"), { phase: "triage" }));
-    await store.savePlan(round(new Date("2026-11-26T10:00:00Z")));
-    await store.savePlan(round(new Date("2026-11-26T09:00:00Z"), { phase: "finished" }));
-    await store.savePlan(round(new Date("2026-11-26T08:00:00Z"), { phase: "abandoned" }));
-    // memory.json beside the rounds is not one.
-    await store.savePlanMemory({});
-    expect((await store.unfinishedPlans()).map((r) => [r.id, r.phase])).toEqual([
-      ["2026-11-26T10-00-00-000Z", "shaping"],
-      ["2026-11-26T12-00-00-000Z", "triage"],
-    ]);
-    expect(() => store.planBodiesDir("../runs")).toThrow("not a planning round id");
-    await expect(store.loadPlan("../../etc")).rejects.toThrow("not a planning round id");
-    await expect(
-      store.savePlan({ ...round(new Date("2026-11-26T12:00:00Z")), id: "../x" }),
-    ).rejects.toThrow("not a planning round id");
-  });
-
-  test(`${kind} store: the planning memory is empty at first and round-trips`, async () => {
-    const dir = await mkdtemp(join(tmpdir(), "al-"));
-    const store = make(kind, dir);
-    expect(await store.loadPlanMemory()).toEqual({});
-    const memory = {
-      "CYC-5": {
-        category: "unfit",
-        bodyHash: "abc",
-        lastCommentAt: "2026-11-25T01:00:00.000Z",
-        stopped: false,
-      },
-      "CYC-6": { category: null, bodyHash: "def", lastCommentAt: null, stopped: true },
-    };
-    await store.savePlanMemory(memory);
-    expect(await store.loadPlanMemory()).toEqual(memory);
-    if (kind === "files") expect(await readdir(join(dir, "plans"))).toEqual(["memory.json"]);
-    expect(await store.unfinishedPlans()).toEqual([]);
-  });
-}
-
-test("lock: a live holder refuses, a dead one is taken over", async () => {
+test("sqlite store: a run from before the conflict fields still loads, with conflictRound 0 and conflict null", async () => {
   const dir = await mkdtemp(join(tmpdir(), "al-"));
-  const release = await acquireLock(dir, () => true, 111);
-  await expect(acquireLock(dir, () => true, 222)).rejects.toThrow("another loop");
-  await release();
-  await writeFile(join(dir, "loop.lock"), "999");
-  await (await acquireLock(dir, () => false, 222))();
+  const store = make(dir);
+  const saved = await store.save({
+    key: "CYC-1",
+    issueId: 1,
+    issueNumber: 1,
+    title: "t",
+    phase: "ci",
+    round: 0,
+    worktree: "/wt",
+    localBranch: "b",
+    remoteBranch: "auto/cyc-1",
+    devSessionId: "d",
+    qaSessionId: null,
+    replacedSessions: [],
+    blockedReason: null,
+    resumeFrom: null,
+    findings: null,
+    cleanedAt: null,
+    cleanupNote: null,
+    kind: "dev",
+    startedAt: "2026-11-25T00:00:00.000Z",
+    updatedAt: "2026-11-25T00:00:00.000Z",
+    dev: {
+      ciRound: 0,
+      ciFailedSha: null,
+      ciWait: null,
+      nodeModulesReleased: false,
+      fullFlowDocs: [],
+      conflictRound: 0,
+      conflict: null,
+      resolvedFiles: [],
+      reviewSessionId: null,
+      prUrl: null,
+    },
+  });
+  const { conflictRound: _a, conflict: _b, ...oldDev } = devOf(saved);
+  const old = { ...saved, dev: oldDev };
+  const db = openDb(dir);
+  const {
+    key: _k,
+    kind: _kind,
+    phase: _p,
+    round: _r,
+    issueId: _i,
+    issueNumber: _n,
+    title: _t,
+    worktree: _w,
+    blockedReason: _br,
+    resumeFrom: _f,
+    startedAt: _s,
+    updatedAt: _a2,
+    ...state
+  } = old;
+  db.run("UPDATE runs SET state = ? WHERE key = 'CYC-1'", [JSON.stringify(state)]);
+  db.close();
+  const loaded = await store.load("CYC-1");
+  expect(loaded && devOf(loaded).conflictRound).toBe(0);
+  expect(loaded && devOf(loaded).conflict).toBeNull();
+  store.close();
+});
+
+test("sqlite store: a flat run record from before `dev` was nested moves its fields into dev", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "al-"));
+  const store = make(dir);
+  await store.save({
+    key: "CYC-1",
+    issueId: 1,
+    issueNumber: 1,
+    title: "t",
+    phase: "ci",
+    round: 0,
+    worktree: "/wt",
+    localBranch: "b",
+    remoteBranch: "auto/cyc-1",
+    devSessionId: "d",
+    qaSessionId: null,
+    replacedSessions: [],
+    blockedReason: null,
+    resumeFrom: null,
+    findings: null,
+    cleanedAt: null,
+    cleanupNote: null,
+    kind: "dev",
+    startedAt: "2026-11-25T00:00:00.000Z",
+    updatedAt: "2026-11-25T00:00:00.000Z",
+    dev: {
+      ciRound: 0,
+      ciFailedSha: null,
+      ciWait: null,
+      nodeModulesReleased: false,
+      fullFlowDocs: [],
+      conflictRound: 0,
+      conflict: null,
+      resolvedFiles: [],
+      reviewSessionId: null,
+      prUrl: null,
+    },
+  });
+  const flat = {
+    ciRound: 2,
+    ciFailedSha: "deadbeef",
+    nodeModulesReleased: true,
+    conflictRound: 1,
+    conflict: { state: "dev", preMergeSha: "abc123", files: ["a.ts"] },
+    resolvedFiles: ["b.ts"],
+    reviewSessionId: "rev-1",
+    prUrl: "https://github.com/o/r/pull/9",
+    fullFlowDocs: [],
+  };
+  const db = openDb(dir);
+  const row = db.query("SELECT state FROM runs WHERE key = 'CYC-1'").get() as { state: string };
+  const { dev: _dev, ...rest } = JSON.parse(row.state);
+  const { prUrl, ...inState } = flat;
+  db.run("UPDATE runs SET state = ?, pr_url = ? WHERE key = 'CYC-1'", [
+    JSON.stringify({ ...rest, ...inState }),
+    prUrl,
+  ]);
+  db.close();
+  const loaded = await store.load("CYC-1");
+  expect(loaded && devOf(loaded)).toEqual(expect.objectContaining(flat));
+  store.close();
+});
+
+const round = (startedAt: Date, over: Partial<PlanRoundInput> = {}): PlanRoundInput => ({
+  id: planRoundId(startedAt),
+  startedAt: startedAt.toISOString(),
+  updatedAt: startedAt.toISOString(),
+  phase: "shaping",
+  worktree: "/repo/.agents/worktree/plan-x",
+  triageSessionId: "triage-1",
+  candidates: ["CYC-5", "CYC-6"],
+  triage: {
+    categories: { "CYC-5": "shape", "CYC-6": "unfit" },
+    priorities: { "CYC-5": "high" },
+    order: ["CYC-5"],
+  },
+  queue: [
+    {
+      key: "CYC-5",
+      issueId: 505,
+      number: 5,
+      hash: "abc",
+      state: "writing",
+      round: 1,
+      shapeSessionId: "shape-2",
+      qaSessionId: "shape_qa-3",
+      stoppedReason: null,
+      originalCommented: true,
+      rewritten: false,
+      created: [7, 8],
+      pendingCreate: { index: 2, title: "third" },
+      linked: false,
+      notesCommented: false,
+      labelled: false,
+    },
+  ],
+  ...over,
+});
+
+test("sqlite store: a planning round round-trips apart from the runs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "al-"));
+  const store = make(dir);
+  const startedAt = new Date("2026-11-26T15:30:00.123Z");
+  expect(planRoundId(startedAt)).toBe("2026-11-26T15-30-00-123Z");
+  const saved = await store.savePlan(round(startedAt));
+  expect(saved.updatedAt).toBe(now().toISOString());
+  expect(await store.loadPlan(saved.id)).toEqual(saved);
+  expect(await store.all()).toEqual([]);
+  expect(await store.unfinished()).toEqual([]);
+  await store.event(`plan-${saved.id}`, "plan_started");
+  expect((await store.events()).map((e) => e.run)).toEqual([`plan-${saved.id}`]);
+  expect(await store.loadPlan("2026-01-01T00-00-00-000Z")).toBeUndefined();
+  store.close();
+});
+
+test("sqlite store: unfinished rounds are the ones not finished or abandoned, oldest first; a bad id is refused", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "al-"));
+  const store = make(dir);
+  expect(await store.unfinishedPlans()).toEqual([]);
+  await store.savePlan(round(new Date("2026-11-26T12:00:00Z"), { phase: "triage" }));
+  await store.savePlan(round(new Date("2026-11-26T10:00:00Z")));
+  await store.savePlan(round(new Date("2026-11-26T09:00:00Z"), { phase: "finished" }));
+  await store.savePlan(round(new Date("2026-11-26T08:00:00Z"), { phase: "abandoned" }));
+  await store.savePlanMemory({});
+  expect((await store.unfinishedPlans()).map((r) => [r.id, r.phase])).toEqual([
+    ["2026-11-26T10-00-00-000Z", "shaping"],
+    ["2026-11-26T12-00-00-000Z", "triage"],
+  ]);
+  expect(() => store.loadPlan("../../etc")).toThrow("not a planning round id");
+  expect(() => store.savePlan({ ...round(new Date("2026-11-26T12:00:00Z")), id: "../x" })).toThrow(
+    "not a planning round id",
+  );
+  store.close();
+});
+
+test("sqlite store: the planning memory is empty at first and round-trips", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "al-"));
+  const store = make(dir);
+  expect(await store.loadPlanMemory()).toEqual({});
+  const memory = {
+    "CYC-5": {
+      category: "unfit",
+      bodyHash: "abc",
+      lastCommentAt: "2026-11-25T01:00:00.000Z",
+      stopped: false,
+    },
+    "CYC-6": { category: null, bodyHash: "def", lastCommentAt: null, stopped: true },
+  };
+  await store.savePlanMemory(memory);
+  expect(await store.loadPlanMemory()).toEqual(memory);
+  expect(await store.unfinishedPlans()).toEqual([]);
+  store.close();
 });
 
 test("stats: rates from the event log", () => {
@@ -398,7 +384,6 @@ test("the research brief is read-only, names its bounds and limits, and the bloc
   expect(brief).toContain("- /repo\n- /data/runs");
   expect(brief).toContain("1. a?\n2. b?");
   expect(brief).toContain("## 要回答的问题\n1. a?");
-  // The rules the report keeps are the research skill's (cycle-research), which the session loads.
   expect(brief).toContain("Use the research skill");
   expect(brief).toContain("「背景与证据」, 「范围」, 「非目标」, 「涉及面」 and 「验收标准」");
   expect(brief).toContain(
@@ -440,12 +425,10 @@ test("the research QA brief carries the report and drafts, the four checks, and 
   expect(brief).toContain("independent reviewer of the research");
   expect(brief).toContain("Your work item: CYC-445");
   expect(brief).toContain("READ-ONLY");
-  // QA must know where it may check the evidence: it is often outside its own worktree.
   expect(brief).toContain("- /repo\n- /data/runs");
   expect(brief).toContain("能删一半。");
   expect(brief).toContain("## 问题 1\n答。");
   expect(brief).toContain("Follow-up 1: Feature — Delete stale worktrees");
-  // The checks are the research skill's rules, which the session loads; the brief says to use it and verify.
   expect(brief).toContain("Use the research skill");
   expect(brief).toContain("at least three pieces of evidence");
   expect(brief).toContain('"What I checked"');
@@ -454,7 +437,6 @@ test("the research QA brief carries the report and drafts, the four checks, and 
 });
 
 test("the PR review brief is read-only, references REVIEW.md, and requires one of three structured conclusions", () => {
-  // The shipped reviewer profile: its read-only wording is checked here with the contract the code adds.
   const instructions = ROLE.review.instructions;
   const brief = reviewBrief(instructions, issue(), "https://github.com/o/r/pull/9", [], "diff", [
     "check",
@@ -463,12 +445,9 @@ test("the PR review brief is read-only, references REVIEW.md, and requires one o
   ]);
   expect(brief.startsWith(instructions)).toBe(true);
   expect(brief).toContain("https://github.com/o/r/pull/9");
-  // Read-only instructions
   expect(brief).toContain("READ-ONLY");
   expect(brief).toContain("Do not edit, create, delete, commit, push, merge, or comment");
-  // References REVIEW.md
   expect(brief).toContain("REVIEW.md");
-  // Requires one of the three structured conclusions: merge, reject, or escalate
   expect(brief).toContain("<review>");
   expect(brief).toContain("</review>");
   expect(brief).toContain('"decision"');
@@ -481,7 +460,6 @@ test("the PR review brief is read-only, references REVIEW.md, and requires one o
   expect(brief).toContain("leaving no conclusion is not allowed");
   expect(brief).toContain("What I checked");
 
-  // Retry note is included when retrying after a failed review attempt.
   const retryBrief = reviewBrief(
     instructions,
     issue(),
@@ -493,7 +471,6 @@ test("the PR review brief is read-only, references REVIEW.md, and requires one o
   );
   expect(retryBrief).toContain("Previous review attempt #1 failed");
 
-  // Paired parsers handle <review> structured verdicts and checklist validation.
   const valid =
     'What I checked:\n- read REVIEW.md\n<review>{"decision":"merge","summary":"ok","reasons":["checked"]}</review>';
   expect(parseReviewVerdict(valid)?.decision).toBe("merge");
@@ -572,7 +549,6 @@ test("stats: first pass rate, rework by stage and duration percentiles", () => {
   const ev: LoopEvent[] = [];
   const add = (run: string, min: number, kind: string, extra: Record<string, boolean> = {}) =>
     ev.push({ ts: at(min), run, kind, ...extra });
-  // A: clean. B: auto rework then merged. C: human help then merged. D: not auto-merged. E: undelivered.
   add("A", 0, "claimed");
   add("A", 10, "delivered", { autoMerge: true });
   add("B", 0, "claimed");
@@ -619,7 +595,6 @@ test("stats: research runs are counted apart and change none of the dev metrics"
     kind: string,
     extra: Record<string, string | number | boolean> = {},
   ) => list.push({ ts: at(min), run, kind, ...extra });
-  // Dev runs, as written before research runs: no runKind.
   const dev: LoopEvent[] = [];
   add(dev, "A", 0, "claimed", { criteria: 2 });
   add(dev, "A", 1, "verify");
@@ -628,7 +603,6 @@ test("stats: research runs are counted apart and change none of the dev metrics"
   add(dev, "B", 1, "verify");
   add(dev, "B", 2, "round_failed");
   add(dev, "B", 3, "blocked");
-  // R: published after a QA rejection and a block. S: still under way.
   const research: LoopEvent[] = [];
   add(research, "R", 0, "claimed", { runKind: "research", questions: 2 });
   add(research, "R", 1, "qa_turn");
@@ -649,6 +623,5 @@ test("stats: research runs are counted apart and change none of the dev metrics"
   expect(mixed.runs).toBe(2);
   expect(mixed.reworkRate).toBe(0.5);
   expect(mixed.interventionRate).toBe(0.5);
-  // The permission table is over every session, research ones included.
   expect(mixed.permissions).toEqual([{ kind: "read", requested: 1, allowed: 0, denied: 0 }]);
 });

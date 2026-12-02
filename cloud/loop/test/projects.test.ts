@@ -1,8 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { LoopProjectsListResultSchema } from "@cycle/protocol/loop";
-import { type Config, ConfigSchema } from "../src/config.ts";
 import { startedColumnRole } from "../src/project.ts";
-import { repoDisplayName } from "../src/projects.ts";
+import { type Config, ConfigSchema, repoDisplayName } from "../src/server.ts";
 import { rpc } from "./rpc.ts";
 
 const TOKENS = ["ghp_SECRETTOKEN_ONE_123", "glpat-SECRETTOKEN_TWO_456"];

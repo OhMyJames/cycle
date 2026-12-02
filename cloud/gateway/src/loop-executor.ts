@@ -1,335 +1,203 @@
-// Reverse WebSocket hub for resident executor daemons (`WSS <basePath>/loop/executor`, CYC-595).
-// Authenticates `loop:executor` tokens owned by active admins, re-validates on a 15s heartbeat
-// (closing immediately with 4001 on revocation/disable/demote), and bridges NDJSON L1 traffic
-// into a `SharedDaemonClient`.
-
 import { ndJsonStream } from "@agentclientprotocol/sdk/experimental/v2";
 import type { Channel } from "@cycle/client";
 import { SharedDaemonClient } from "@cycle/loop";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import type { Authenticator } from "./auth.ts";
+import { decodeUtf8, forbidden, json, safe, unauthorized } from "./http.ts";
 import type { GatewayStore } from "./store/types.ts";
 import { EXECUTOR_TOKEN_SCOPE } from "./tokens.ts";
 
 export const DEFAULT_EXECUTOR_HEARTBEAT_MS = 15_000;
 export const EXECUTOR_REVOKED_CLOSE_CODE = 4001;
-/** Must exceed the 32 MiB git bundle limit after base64 + JSON envelope (~43 MiB). */
 export const EXECUTOR_MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
 export const EXECUTOR_BACKPRESSURE_LIMIT_BYTES = 64 * 1024 * 1024;
 
-export type ExecutorWsData = {
-  tokenId: number;
-  userId: string;
-  connectedAt: string;
+export type ExecutorWsData = { tokenId: number; userId: string; connectedAt: string };
+type Ws = ServerWebSocket<ExecutorWsData>;
+type UpSrv = { upgrade(req: Request, opts: { data: ExecutorWsData }): boolean };
+export type WebSocketUpgradeServer = UpSrv;
+type Drain = { resolve: () => void; reject: (err: Error) => void };
+type WsCore = { ws: Ws; data: ExecutorWsData; drains: Drain[] };
+type WsBridge = WsCore & { enqueue(b: Uint8Array): void; closeReadable(): void };
+
+const safeClose = (ws: Ws, code: number, reason: string) => safe(() => ws.close(code, reason));
+const isEligible = (store: GatewayStore, tokenId: number, userId: string): boolean => {
+  const t = store.getGatewayToken(tokenId);
+  if (!t || t.revokedAt !== null || !t.scopes.includes(EXECUTOR_TOKEN_SCOPE)) return false;
+  const u = store.getUserById(userId);
+  return u?.status === "active" && u.role === "admin";
 };
 
-export type WebSocketUpgradeServer = {
-  upgrade(request: Request, options: { data: ExecutorWsData }): boolean;
-};
+type Hub0 = { store: GatewayStore; auth: Authenticator };
+export type ExecutorHub = ReturnType<typeof createExecutorHub>;
 
-type WsBridge = {
-  ws: ServerWebSocket<ExecutorWsData>;
-  data: ExecutorWsData;
-  enqueue: (bytes: Uint8Array) => void;
-  closeReadable: () => void;
-};
-
-const noStore = { "cache-control": "no-store" };
-const json = (status: number, body: unknown, extra: Record<string, string> = {}) =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json", ...noStore, ...extra },
-  });
-
-export type ExecutorHub = {
-  /** Handles `/loop/executor` upgrade. Returns `null` for other paths, `"upgraded"` on WS upgrade, or an error Response. */
-  handleUpgrade(
-    request: Request,
-    path: string,
-    server?: WebSocketUpgradeServer,
-  ): Response | "upgraded" | null;
-  readonly websocket: WebSocketHandler<ExecutorWsData>;
-  readonly sharedClient: SharedDaemonClient;
-  /** Live connected executors for `admin-mcp` `list_executors`. */
-  listConnectedExecutors(): readonly { tokenId: number; connectedAt: string; queued?: boolean }[];
-  /** Re-validates all connected executors against the store, closing any revoked/disabled/demoted ones immediately. */
-  revalidate(): void;
-  close(): Promise<void>;
-};
-
-const isExecutorEligible = (store: GatewayStore, tokenId: number, userId: string): boolean => {
-  const token = store.getGatewayToken(tokenId);
-  if (token === null || token.revokedAt !== null || !token.scopes.includes(EXECUTOR_TOKEN_SCOPE)) {
-    return false;
-  }
-  const user = store.getUserById(userId);
-  return user !== null && user.status === "active" && user.role === "admin";
-};
-
-export function createExecutorHub(deps: {
-  store: GatewayStore;
-  auth: Authenticator;
-  now?: () => number;
-  heartbeatMs?: number;
-}): ExecutorHub {
-  const { store, auth } = deps;
-  const now = deps.now ?? Date.now;
-  const heartbeatMs = deps.heartbeatMs ?? DEFAULT_EXECUTOR_HEARTBEAT_MS;
-
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const connections = new Map<ServerWebSocket<ExecutorWsData>, WsBridge>();
-  type PendingChannel = {
-    ws: ServerWebSocket<ExecutorWsData>;
-    channel: Channel;
-    closed: boolean;
-  };
-  const pendingChannels: PendingChannel[] = [];
-  let channelWaiter: { resolve: (ch: Channel) => void; reject: (err: Error) => void } | undefined;
-  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+export function createExecutorHub(deps: Hub0 & { now?: () => number; heartbeatMs?: number }) {
+  const { store, auth, now = Date.now, heartbeatMs = DEFAULT_EXECUTOR_HEARTBEAT_MS } = deps;
+  const [enc, conns] = [new TextEncoder(), new Map<Ws, WsBridge>()];
+  const pending: { ws: Ws; channel: Channel; closed: boolean }[] = [];
+  let waiter: { resolve: (ch: Channel) => void; reject: (err: Error) => void } | undefined;
+  let hbTimer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
-
-  const stopHeartbeat = () => {
-    if (heartbeatTimer !== undefined) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = undefined;
-    }
+  const stopHb = () => {
+    clearInterval(hbTimer);
+    hbTimer = undefined;
   };
-
   const revalidate = () => {
-    for (const [ws, bridge] of [...connections]) {
-      if (!isExecutorEligible(store, bridge.data.tokenId, bridge.data.userId)) {
-        try {
-          ws.close(EXECUTOR_REVOKED_CLOSE_CODE, "revoked");
-        } catch {}
+    for (const [ws, b] of [...conns])
+      if (!isEligible(store, b.data.tokenId, b.data.userId))
+        safeClose(ws, EXECUTOR_REVOKED_CLOSE_CODE, "revoked");
+  };
+  const dropPending = (ws: Ws) => {
+    for (let i = pending.length - 1; i >= 0; i--)
+      if (pending[i]?.ws === ws) {
+        (pending[i] as { closed: boolean }).closed = true;
+        pending.splice(i, 1);
       }
-    }
   };
-
-  const ensureHeartbeat = () => {
-    if (heartbeatTimer !== undefined || closed) return;
-    heartbeatTimer = setInterval(revalidate, heartbeatMs);
-    heartbeatTimer.unref?.();
-  };
-
-  const removePendingFor = (ws: ServerWebSocket<ExecutorWsData>) => {
-    for (let i = pendingChannels.length - 1; i >= 0; i--) {
-      const entry = pendingChannels[i];
-      if (entry?.ws === ws) {
-        entry.closed = true;
-        pendingChannels.splice(i, 1);
-      }
-    }
-  };
-
-  const waitForChannel = (): Promise<Channel> => {
+  const sharedClient = new SharedDaemonClient(() => {
     if (closed) return Promise.reject(new Error("executor hub closed"));
-    while (pendingChannels.length > 0) {
-      const next = pendingChannels.shift();
-      if (next !== undefined && !next.closed && connections.has(next.ws)) {
-        return Promise.resolve(next.channel);
-      }
+    while (pending.length > 0) {
+      const next = pending.shift();
+      if (next && !next.closed && conns.has(next.ws)) return Promise.resolve(next.channel);
     }
     return new Promise<Channel>((resolve, reject) => {
-      if (channelWaiter !== undefined) {
-        channelWaiter.reject(new Error("superseded by new channel wait"));
-      }
-      channelWaiter = { resolve, reject };
+      waiter?.reject(new Error("superseded by new channel wait"));
+      waiter = { resolve, reject };
     });
-  };
+  }, "cloud-loop");
 
-  const deliverChannel = (ws: ServerWebSocket<ExecutorWsData>, channel: Channel) => {
-    if (closed) {
-      channel.close();
-      return;
+  const onOpen = (ws: Ws) => {
+    const [c, r] = closed ? [1001, "going away"] : [EXECUTOR_REVOKED_CLOSE_CODE, "revoked"];
+    if (closed || !isEligible(store, ws.data.tokenId, ws.data.userId)) return safeClose(ws, c, r);
+    let rClosed = false;
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const drains: Drain[] = [];
+    const rejectDrains = () => {
+      const err = new Error("executor WebSocket is closed");
+      for (const w of drains.splice(0)) w.reject(err);
+    };
+    const closeReadable = () => {
+      rejectDrains();
+      if (!rClosed) {
+        rClosed = true;
+        safe(() => ctrl.close());
+      }
+    };
+    const start = (rc: ReadableStreamDefaultController<Uint8Array>) => {
+      ctrl = rc;
+    };
+    const cancel = () => {
+      rClosed = true;
+      rejectDrains();
+      safeClose(ws, 1000, "stream cancelled");
+    };
+    const readable = new ReadableStream<Uint8Array>({ start, cancel });
+    const write = async (chunk: Uint8Array) => {
+      if (rClosed || !conns.has(ws)) throw new Error("executor WebSocket is closed");
+      const sent = ws.send(decodeUtf8(chunk));
+      if (sent === 0) throw new Error("executor WebSocket send dropped");
+      if (sent === -1)
+        await new Promise<void>((resolve, reject) => void drains.push({ resolve, reject }));
+    };
+    const closeWs = (why: string) => () => safeClose(ws, 1000, why);
+    const wOpts = { write, close: closeWs("stream closed"), abort: closeWs("stream aborted") };
+    const writable = new WritableStream<Uint8Array>(wOpts);
+    const enqueue = (bytes: Uint8Array) => {
+      if (!rClosed)
+        try {
+          ctrl.enqueue(bytes);
+        } catch {
+          closeReadable();
+        }
+    };
+    conns.set(ws, { ws, data: ws.data, drains, enqueue, closeReadable });
+    if (hbTimer === undefined && !closed) {
+      hbTimer = setInterval(revalidate, heartbeatMs);
+      hbTimer.unref?.();
     }
-    if (channelWaiter !== undefined) {
-      const waiter = channelWaiter;
-      channelWaiter = undefined;
-      waiter.resolve(channel);
-      return;
-    }
-    pendingChannels.push({ ws, channel, closed: false });
+    const close = () => {
+      dropPending(ws);
+      closeReadable();
+      safeClose(ws, 1000, "channel closed");
+    };
+    const channel: Channel = { stream: ndJsonStream(writable, readable), close };
+    if (closed) channel.close();
+    else if (waiter) {
+      const w = waiter;
+      waiter = undefined;
+      w.resolve(channel);
+    } else pending.push({ ws, channel, closed: false });
   };
-
-  const sharedClient = new SharedDaemonClient(waitForChannel, "cloud-loop");
 
   const websocket: WebSocketHandler<ExecutorWsData> = {
     maxPayloadLength: EXECUTOR_MAX_PAYLOAD_BYTES,
     backpressureLimit: EXECUTOR_BACKPRESSURE_LIMIT_BYTES,
-    open(ws) {
-      if (closed || !isExecutorEligible(store, ws.data.tokenId, ws.data.userId)) {
-        try {
-          ws.close(closed ? 1001 : EXECUTOR_REVOKED_CLOSE_CODE, closed ? "going away" : "revoked");
-        } catch {}
-        return;
-      }
-
-      let readableClosed = false;
-      let controller!: ReadableStreamDefaultController<Uint8Array>;
-
-      const closeReadable = () => {
-        if (readableClosed) return;
-        readableClosed = true;
-        try {
-          controller.close();
-        } catch {}
-      };
-
-      const readable = new ReadableStream<Uint8Array>({
-        start(c) {
-          controller = c;
-        },
-        cancel() {
-          readableClosed = true;
-          try {
-            ws.close(1000, "stream cancelled");
-          } catch {}
-        },
-      });
-
-      const writable = new WritableStream<Uint8Array>({
-        write(chunk) {
-          if (readableClosed || !connections.has(ws)) {
-            throw new Error("executor WebSocket is closed");
-          }
-          const sent = ws.send(decoder.decode(chunk));
-          if (sent === 0) {
-            throw new Error(
-              "executor WebSocket send dropped (connection closed or backpressure limit exceeded)",
-            );
-          }
-        },
-        close() {
-          try {
-            ws.close(1000, "stream closed");
-          } catch {}
-        },
-        abort() {
-          try {
-            ws.close(1000, "stream aborted");
-          } catch {}
-        },
-      });
-
-      const bridge: WsBridge = {
-        ws,
-        data: ws.data,
-        enqueue(bytes) {
-          if (readableClosed) return;
-          try {
-            controller.enqueue(bytes);
-          } catch {
-            closeReadable();
-          }
-        },
-        closeReadable,
-      };
-      connections.set(ws, bridge);
-      ensureHeartbeat();
-
-      deliverChannel(ws, {
-        stream: ndJsonStream(writable, readable),
-        close: () => {
-          removePendingFor(ws);
-          closeReadable();
-          try {
-            ws.close(1000, "channel closed");
-          } catch {}
-        },
-      });
+    open: onOpen,
+    drain(ws) {
+      for (const w of conns.get(ws)?.drains.splice(0) ?? []) w.resolve();
     },
-
-    message(ws, message) {
-      const bridge = connections.get(ws);
-      if (bridge === undefined) return;
-      if (typeof message === "string") {
-        bridge.enqueue(encoder.encode(message.endsWith("\n") ? message : `${message}\n`));
-      } else {
-        bridge.enqueue(new Uint8Array(message.buffer, message.byteOffset, message.byteLength));
-      }
+    message(ws, msg) {
+      conns
+        .get(ws)
+        ?.enqueue(
+          typeof msg === "string"
+            ? enc.encode(msg.endsWith("\n") ? msg : `${msg}\n`)
+            : new Uint8Array(msg),
+        );
     },
-
     close(ws) {
-      removePendingFor(ws);
-      const bridge = connections.get(ws);
-      if (bridge !== undefined) {
-        connections.delete(ws);
-        bridge.closeReadable();
-      }
-      if (connections.size === 0) stopHeartbeat();
+      dropPending(ws);
+      const b = conns.get(ws);
+      conns.delete(ws);
+      b?.closeReadable();
+      if (!conns.size) stopHb();
     },
   };
 
   return {
-    handleUpgrade(request, path, server) {
+    handleUpgrade(req: Request, path: string, server?: UpSrv): Response | "upgraded" | null {
       if (path !== "/loop/executor") return null;
-      const attempt = auth.authenticateDetailed(request, { allowExecutorToken: true });
-      if (!attempt.ok) {
-        return json(
-          401,
-          { error: "unauthorized" },
-          { "www-authenticate": 'Bearer realm="cycle-gateway"' },
-        );
-      }
-      const { ctx } = attempt;
+      const a = auth.authenticateDetailed(req, { allowExecutorToken: true });
+      if (!a.ok) return unauthorized();
+      const { ctx } = a;
+      const hasScope = Boolean(ctx.scopes?.includes(EXECUTOR_TOKEN_SCOPE));
       if (
         ctx.authKind !== "gateway_token" ||
+        !hasScope ||
         ctx.tokenId === undefined ||
-        ctx.user.role !== "admin" ||
-        !ctx.scopes?.includes(EXECUTOR_TOKEN_SCOPE)
-      ) {
-        return json(403, { error: "forbidden" });
-      }
-      if (server === undefined) {
-        return json(426, { error: "upgrade_required" });
-      }
-      const upgraded = server.upgrade(request, {
-        data: {
-          tokenId: ctx.tokenId,
-          userId: ctx.user.id,
-          connectedAt: new Date(now()).toISOString(),
-        },
-      });
-      return upgraded ? "upgraded" : json(426, { error: "upgrade_required" });
+        ctx.user.role !== "admin"
+      )
+        return forbidden();
+      if (!server) return json(426, { error: "upgrade_required" });
+      const connectedAt = new Date(now()).toISOString();
+      const data = { tokenId: ctx.tokenId, userId: ctx.user.id, connectedAt };
+      return server.upgrade(req, { data }) ? "upgraded" : json(426, { error: "upgrade_required" });
     },
-
     websocket,
     sharedClient,
-
     listConnectedExecutors() {
-      const queuedWs = new Set(pendingChannels.filter((p) => !p.closed).map((p) => p.ws));
-      return [...connections.values()].map((c) => ({
-        tokenId: c.data.tokenId,
-        connectedAt: c.data.connectedAt,
-        ...(queuedWs.has(c.ws) ? { queued: true } : {}),
-      }));
+      const qSet = new Set(pending.filter((p) => !p.closed).map((p) => p.ws));
+      return [...conns.values()].map((c) => {
+        const q = qSet.has(c.ws) ? { queued: true } : {};
+        return { tokenId: c.data.tokenId, connectedAt: c.data.connectedAt, ...q };
+      });
     },
-
     revalidate,
-
     async close() {
       if (closed) return;
       closed = true;
-      stopHeartbeat();
-      if (channelWaiter !== undefined) {
-        const waiter = channelWaiter;
-        channelWaiter = undefined;
-        waiter.reject(new Error("executor hub closed"));
+      stopHb();
+      const w = waiter;
+      waiter = undefined;
+      w?.reject(new Error("executor hub closed"));
+      for (const p of pending.splice(0)) {
+        p.closed = true;
+        p.channel.close();
       }
-      while (pendingChannels.length > 0) {
-        const entry = pendingChannels.pop();
-        if (entry) {
-          entry.closed = true;
-          entry.channel.close();
-        }
-      }
-      for (const [ws, bridge] of [...connections]) {
-        connections.delete(ws);
-        bridge.closeReadable();
-        try {
-          ws.close(1001, "going away");
-        } catch {}
+      for (const [ws, b] of [...conns]) {
+        conns.delete(ws);
+        b.closeReadable();
+        safeClose(ws, 1001, "going away");
       }
       await sharedClient.close();
     },

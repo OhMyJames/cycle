@@ -1,14 +1,13 @@
 // The research flow in the pipeline (CYC-447): claim, a read-only research session, QA, and the loop's own publication.
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SqliteStore } from "../src/db/store.ts";
-import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
+import { openDb, SqliteStore } from "../src/db/store.ts";
 import { loadRoles } from "../src/roles.ts";
-import { RunStore } from "../src/store.ts";
 import { type Issue, SessionLost } from "../src/types.ts";
+import { type DepsInput as Deps, Pipeline } from "./exec-workspace.ts";
 import {
   CHECKED,
   config,
@@ -620,19 +619,6 @@ test("a research run not in Done is not cleaned", async () => {
 
 // ---- the rest ----
 
-test("dry run says it would take a research work item, with its questions, and writes nothing", async () => {
-  const s = setup({}, { dryRun: true });
-  expect(await s.pipeline.step()).toEqual({
-    status: "would-take",
-    key: "CYC-1",
-    kind: "research",
-    questions: 2,
-  });
-  expect(s.tracker.moves).toEqual([]);
-  expect(s.sessions.created).toEqual([]);
-  expect(await s.store.events()).toEqual([]);
-});
-
 test("with research turned off, a research run under way waits and its work item is not taken again", async () => {
   const s = setup({ research: [done(reply())], research_qa: [] });
   s.sessions.turn = async (id, prompt, ctx) => {
@@ -645,35 +631,27 @@ test("with research turned off, a research run under way waits and its work item
   expect((await s.store.load("CYC-1"))?.phase).toBe("research_qa");
 });
 
-test("a run.json from before research runs reads as a dev run", async () => {
-  const store = new RunStore(dir, () => new Date("2026-11-25T00:00:00Z"));
-  const old = {
-    key: "CYC-9",
-    issueId: 9,
-    issueNumber: 9,
-    title: "t",
-    phase: "ci",
-    round: 0,
-    worktree: "/wt",
-    localBranch: "b",
-    remoteBranch: "auto/cyc-9",
-    devSessionId: "d",
-    qaSessionId: null,
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    prUrl: null,
-    findings: null,
-    startedAt: "2026-11-25T00:00:00.000Z",
-    updatedAt: "2026-11-25T00:00:00.000Z",
-  };
-  await mkdir(join(dir, "runs", "CYC-9"), { recursive: true });
-  await writeFile(join(dir, "runs", "CYC-9", "run.json"), JSON.stringify(old));
+test("a run record from before research runs reads as a dev run", async () => {
+  const store = SqliteStore.open(dir, () => new Date("2026-11-25T00:00:00Z"));
+  const db = openDb(dir);
+  db.run(
+    "INSERT INTO runs (key, kind, phase, round, issue_id, issue_number, title, worktree, started_at, updated_at, state) VALUES ('CYC-9', 'dev', 'ci', 0, 9, 9, 't', '/wt', '2026-11-25T00:00:00.000Z', '2026-11-25T00:00:00.000Z', ?)",
+    [
+      JSON.stringify({
+        localBranch: "b",
+        remoteBranch: "auto/cyc-9",
+        devSessionId: "d",
+        qaSessionId: null,
+        replacedSessions: [],
+      }),
+    ],
+  );
+  db.close();
   const loaded = await store.load("CYC-9");
   expect(loaded?.kind).toBe("dev");
   expect(loaded?.kind === "research" ? loaded.research : null).toBeNull();
-  // A dev run's stats are unchanged by the new field: the claimed event of a dev run carries no runKind.
   expect(await store.unfinished()).toHaveLength(1);
+  store.close();
 });
 
 test("a restart after the report was made, before its id was noted: the report is found by title and used", async () => {

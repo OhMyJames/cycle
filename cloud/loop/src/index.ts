@@ -1,5 +1,3 @@
-// Public entry point for embedding the Loop control plane inside `cloud/gateway` (CYC-595).
-
 export {
   type ApiTracker,
   type LoopApi,
@@ -8,7 +6,6 @@ export {
   type ProjectScope,
 } from "./api.ts";
 export { type ProjectUnit, type SetUpOptions, setUpProject } from "./assemble.ts";
-export type { Config as LoopConfig } from "./config.ts";
 export {
   type CloudProject,
   type ConfigFile,
@@ -20,13 +17,12 @@ export {
   type Tuning,
   TuningSchema,
 } from "./config-file.ts";
-export { DB_FILE, openDb } from "./db/db.ts";
 export {
   importProjectDb,
   ProjectImportRefused,
   type ProjectImportResult,
 } from "./db/import-project.ts";
-export { SqliteStore } from "./db/store.ts";
+export { DB_FILE, openDb, SqliteStore } from "./db/store.ts";
 export {
   createGate,
   gateStep,
@@ -44,4 +40,5 @@ export {
   type WorktreeClient,
 } from "./ports/sessions.ts";
 export { runCommand } from "./runner.ts";
+export type { Config as LoopConfig } from "./server.ts";
 export { answerLoopMessage, type LoopRpcMessage, type LoopRpcResponse } from "./server.ts";

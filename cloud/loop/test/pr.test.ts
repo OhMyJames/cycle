@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Criterion } from "../src/criteria.ts";
 import { SqliteStore } from "../src/db/store.ts";
-import { Pipeline } from "../src/pipeline.ts";
 import type { CiCheckItem } from "../src/ports/forge.ts";
 import { evaluateCiStatus, githubForge, parseActionsUrl } from "../src/ports/github.ts";
 import {
@@ -18,6 +17,7 @@ import {
   validatePr,
 } from "../src/pr.ts";
 import type { Exec, ExecResult, Stage } from "../src/types.ts";
+import { Pipeline } from "./exec-workspace.ts";
 import {
   CHECKED,
   config,
@@ -1215,4 +1215,13 @@ test("confirmed merged run moves work item to completed column, skips if already
     expect(tracker.moves).toEqual(["infra.CYC-626:inProgress", "infra.CYC-626:done"]);
     expect(tracker.issues[0]?.columnId).toBe(24);
   });
+});
+
+test("hasClosingKeyword enforces issue key boundaries and supports short key of dotted projectKey", () => {
+  expect(hasClosingKeyword("Closes CYC-12", "CYC-12")).toBe(true);
+  expect(hasClosingKeyword("Closes CYC-12", "infra.CYC-12")).toBe(true);
+  expect(hasClosingKeyword("Closes infra.CYC-12", "infra.CYC-12")).toBe(true);
+  expect(hasClosingKeyword("Closes CYC-12-extra", "CYC-12")).toBe(false);
+  expect(hasClosingKeyword("Closes other.CYC-12", "CYC-12")).toBe(false);
+  expect(hasClosingKeyword("Closes other.CYC-12", "infra.CYC-12")).toBe(false);
 });

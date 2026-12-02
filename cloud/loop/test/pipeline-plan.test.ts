@@ -4,14 +4,14 @@
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
 import { NOTES_HEADING, ORIGINAL_HEADING } from "../src/operator/plan/index.ts";
-import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
 import { computeStats } from "../src/stats.ts";
 import type { Exec, Issue, PlanningConfig } from "../src/types.ts";
+import { type DepsInput as Deps, execWorkspace, Pipeline } from "./exec-workspace.ts";
 import {
   CHECKED,
   config,
@@ -153,20 +153,24 @@ const setup = (
     ];
   };
   const sessions = new FakeSessions({ dev: [], qa: [], ...script });
-  const w = world();
-  const base = makeExec(w);
-  // `git worktree add` makes the worktree: the test directory a criterion names, and the work item rules.
-  const exec: Exec = async (argv, options) => {
-    const at = argv.indexOf("worktree");
-    if (at !== -1 && argv[at + 1] === "add") {
-      w.calls.push(argv.filter((a) => a !== "-c" && !a.startsWith("core.")).join(" "));
-      const path = argv[argv.length - 2] as string;
+  const baseCreate = sessions.create.bind(sessions);
+  let stagedBodies: Record<string, string> = {};
+  sessions.create = async (input) => {
+    const out = await baseCreate(input);
+    if (input.worktree?.detach === true) {
+      const path = join(repoRoot, ".agents/worktree", input.worktree.name);
       await mkdir(join(path, "cloud/loop/test"), { recursive: true });
       await writeFile(join(path, "cloud/loop/test/a.test.ts"), "");
       await mkdir(join(path, ".claude/skills/cycle-workflow"), { recursive: true });
       await copyFile(join(REPO, SKILL), join(path, SKILL));
-      return { code: 0, output: "", timedOut: false };
+      return { ...out, cwd: path };
     }
+    return out;
+  };
+  const w = world();
+  const base = makeExec(w);
+  const exec: Exec = async (argv, options) => {
+    const at = argv.indexOf("worktree");
     if (at !== -1 && argv[at + 1] === "remove") {
       w.calls.push(argv.filter((a) => a !== "-c" && !a.startsWith("core.")).join(" "));
       if (w.fail.has("worktree remove")) return { code: 1, output: "boom", timedOut: false };
@@ -176,11 +180,24 @@ const setup = (
     return base(argv, options);
   };
   const store = SqliteStore.open(cfg.stateDir, () => clock.now());
+  const ws = execWorkspace({
+    exec,
+    env: { PATH: "/bin", GH_TOKEN: "secret" },
+    repoRoot,
+    remote: cfg.remote,
+    stateDir: cfg.stateDir,
+  });
+  const origStage = ws.stageContext?.bind(ws);
+  ws.stageContext = async (scope, files) => {
+    stagedBodies = { ...files };
+    return origStage ? origStage(scope, files) : `/staged/${scope}`;
+  };
   const deps = (more: Partial<Deps> = {}): Deps => ({
     config: cfg,
     tracker,
     sessions,
     exec,
+    workspace: ws,
     store,
     clock,
     log: () => {},
@@ -189,7 +206,6 @@ const setup = (
     mirrorCapMs: 50,
     ...more,
   });
-  /** A new process on the same state, tracker and repository. */
   const restart = () => new Pipeline(deps());
   return {
     pipeline: new Pipeline(deps()),
@@ -201,6 +217,7 @@ const setup = (
     restart,
     deps,
     cfg,
+    getStagedBodies: () => stagedBodies,
   };
 };
 
@@ -272,19 +289,18 @@ test("a round end to end: priority with a comment, 要问 with 待回答, a rewr
   expect(s.tracker.moves).toEqual([]);
   expect(s.tracker.issues.some((i) => i.labelIds.includes(AUTO))).toBe(false);
   expect(forbidden(s.world.calls)).toEqual([]);
-  // One detached worktree of the base for the round, made after a fetch and removed at the end.
-  const add = s.world.calls.find((c) => c.includes("worktree add"));
-  expect(add).toContain("worktree add --detach");
-  expect(add).toContain(join(dir, "repo/.agents/worktree/plan-2026-11-26T10-00-00-000Z"));
-  expect(add?.endsWith("origin/main")).toBe(true);
+  expect(s.sessions.places[0]?.worktree).toEqual({
+    base: "origin/main",
+    name: "plan-2026-11-26T10-00-00-000Z",
+    detach: true,
+  });
   expect(s.world.calls.some((c) => c.includes(" fetch origin"))).toBe(true);
   expect(s.world.calls.some((c) => c.includes("worktree remove --force"))).toBe(true);
 
-  // Three read-only sessions in the round's worktree, each told the bodies directory.
   expect(s.sessions.inputs.map((i) => i.role)).toEqual(["triage", "shape", "shape_qa"]);
-  const bodies = s.store.planBodiesDir("2026-11-26T10-00-00-000Z");
+  const bodies = join(s.cfg.stateDir, "staged", "plan-2026-11-26T10-00-00-000Z");
   expect(s.sessions.prompts.every((p) => p.readRoots?.includes(bodies))).toBe(true);
-  expect(await readFile(join(bodies, "CYC-2.md"), "utf8")).toContain("原来的正文 2");
+  expect(s.getStagedBodies()["CYC-2.md"]).toContain("原来的正文 2");
   expect(s.sessions.prompts[0]?.prompt).toContain("CYC-1 — Feature, medium: 原来的标题 1");
   expect(s.sessions.prompts[1]?.prompt).toContain("FEATURE TEMPLATE");
   expect(s.sessions.prompts[1]?.prompt).toContain("Triage put it as 能做: 挡着看板的工作");
@@ -345,19 +361,7 @@ test("approved work comes first: with a Todo work item to take, no round starts"
   expect(s.tracker.moves).toEqual(["CYC-9:inProgress"]);
   expect(s.sessions.inputs.map((i) => i.role)).toEqual(["dev"]);
   expect(await s.store.plans()).toEqual([]);
-  // With loop.db there is no plans/ directory to list: no rounds, and no open one, is the same claim.
   expect(await s.store.unfinishedPlans()).toEqual([]);
-
-  // In a dry run likewise; with Todo empty, it says it would plan.
-  const dry = setup(
-    {},
-    [issue({ number: 9, key: "CYC-9", id: 9, description: readyDescription }), backlogItem(1)],
-    { config: { dryRun: true } },
-  );
-  expect(await dry.pipeline.step()).toMatchObject({ status: "would-take", key: "CYC-9" });
-  const idleTodo = setup({}, [backlogItem(1)], { config: { dryRun: true } });
-  expect(await idleTodo.pipeline.step()).toMatchObject({ status: "would-plan" });
-  expect(await idleTodo.store.plans()).toEqual([]);
 });
 
 test("planning off: no Backlog read and no round", async () => {
@@ -857,12 +861,12 @@ const spy = (s: ReturnType<typeof setup>) => {
   wrap("get", "get");
   wrap("listComments", "comments");
   const loadPlan = s.store.loadPlan.bind(s.store);
-  s.store.loadPlan = async (id) => {
+  s.store.loadPlan = (id) => {
     n.loadPlan++;
     return loadPlan(id);
   };
   const plans = s.store.plans.bind(s.store);
-  s.store.plans = async () => {
+  s.store.plans = () => {
     n.plans++;
     return plans();
   };

@@ -8,7 +8,7 @@ import {
   parseResearch,
   type ResearchOutput,
   replaceConclusion,
-} from "../src/flows/research/output.ts";
+} from "../src/preflight.ts";
 import { findSecrets } from "../src/secrets.ts";
 import { config, fullBug, readyDescription } from "./helpers.ts";
 

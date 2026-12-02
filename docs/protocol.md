@@ -1281,7 +1281,7 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 
 ### 运行记录(`runs/list`,CYC-390)
 
-返回配置里每个 Project 的运行记录,数据优先读该 Project 的 `<stateDir>/loop.db`(`runs` 表,每张工单一行);没有 `loop.db` 的状态目录回退读旧的 `<stateDir>/runs/<KEY>/run.json`(每张工单一份)。用来纠正"In Progress 即在跑"的已知误差;工单所处阶段不在这里,改用工单字段(CYC-442、CYC-443)。
+返回配置里每个 Project 的运行记录,数据取自共享 `loop.db` 的 `runs` 表(每张工单一行,按 `project_key` 隔离)。用来纠正"In Progress 即在跑"的已知误差;工单所处阶段不在这里,改用工单字段(CYC-442、CYC-443)。
 
 ```json
 {
@@ -1302,16 +1302,15 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 }
 ```
 
-- 数据位置:`<stateDir>/loop.db` 存在就读它的 `runs` 表(只取键、`kind`、阶段和两个时间,不取标题、worktree、分支、PR 地址;`kind` 为 `design` 映射为 `research`),不存在才读 `<stateDir>/runs/<KEY>/run.json`。服务已打开该 Project 的库时直接用它,否则读完即关。服务配置格式不变,不含 `stateDir`;各 Project 的 `stateDir` 由启动服务的一方提供,配置合并(CYC-455)后改读合并后的配置。不发给客户端。
-- 每个配置里的 Project 都有一项,顺序同 `projects/list`;`runs/` 下还没有记录的 Project 返回 `runs: []`。某个 `run.json` 损坏或读不出来、或键与目录名不符时,该条被跳过,服务在日志里写固定原因和 Project 键,不写路径。某个 Project 的 `stateDir` 未知、不存在或 `runs/` 读不了时,整个调用返回 `-32603`(`Internal error`),不返回空列表,客户端不要把它当成"没在跑"。`runs` 按 `key` 排序;符号链接不跟随。
+- 数据位置:读 `loop.db` 的 `runs` 表(只取键、`kind`、阶段和两个时间,不取标题、worktree、分支、PR 地址;`kind` 为 `design` 映射为 `research`)。服务配置不含 `stateDir`,不发给客户端。
+- 每个配置里的 Project 都有一项,顺序同 `projects/list`;还没有记录的 Project 返回 `runs: []`。数据库读失败时整个调用返回 `-32603`(`Internal error`),不返回空列表,客户端不要把它当成"没在跑"。`runs` 按 `key` 排序。
 - `kind`:`dev` 或 `research`。`state`:`done`(阶段为 done)、`blocked`(阶段为 blocked)、其余为 `active`。含已结束的记录,客户端自己按 `state` 过滤。
-- **`active` 不保证进程还活着**:Loop 异常退出后 `run.json` 还在,仍是 `active`。服务没有给出活着的证据(心跳或锁,待确认)。桌面端的做法见下文"Loop 运行态":服务连不上就是未运行,不靠 `active` 记录。**已知限制**:Loop 异常退出后又被拉起,而某张工单的 `run.json` 仍留着 `active`、却没有进程在做它,桌面端会一直显示"运行中",直到服务加上心跳或锁这类活着的证据;那时再改判据。
 - 字段逐个挑出,不含工单标题、阶段细节、worktree、分支、会话、PR 地址和阻塞原因。响应里没有令牌、仓库完整地址和本地路径。
 - 不提供 `loop/start`、`loop/stop`;事件流见下一节。
 
 ### 运行事件流(`events/list`,CYC-457)
 
-按 `seq` 续传的事件流,数据优先读该 Project 的 `<stateDir>/loop.db`(`events` 表);没有 `loop.db` 的状态目录回退读旧的 `<stateDir>/events.jsonl`(每个 Project 一份)。采用**客户端按 `seq` 轮询的方法**,不是服务推送的通知:连接断开后没有订阅状态要恢复,重连只需带上最后收到的 `seq`。桌面端想要"实时"就短间隔轮询;`hasMore` 为真时立即再取。
+按 `seq` 续传的事件流,数据取自 `loop.db` 的 `events` 表(按 `project_key` 隔离)。采用**客户端按 `seq` 轮询的方法**,不是服务推送的通知:连接断开后没有订阅状态要恢复,重连只需带上最后收到的 `seq`。桌面端想要"实时"就短间隔轮询;`hasMore` 为真时立即再取。
 
 | 方法          | 参数                              | 响应                                     |
 | ------------- | --------------------------------- | ---------------------------------------- |
@@ -1326,13 +1325,9 @@ Loop 服务(`cloud/loop`)是独立于 daemon 的进程:一个进程服务多个 
 }
 ```
 
-- **`loop.db` 下的 `seq`**:`events.id`(只追加、严格递增,可有空洞),不选 `data` 列;`limit` 按行数,`hasMore` 为 `id` 大于本页最后一条的事件还存在;`afterSeq` 大于当前最大 `id` 返回 `-32602`(`seq_ahead`)。以下关于行号的描述针对旧 `events.jsonl`。
-- **`seq`**:事件在 `events.jsonl` 里的行号,从 1 起。文件只追加,所以同一条事件永远是同一个 `seq`,不会有两个;`seq` 严格递增。由服务读文件时按行号赋,引擎不改,旧行同样有 `seq`。没写完(还没有换行)的最后一行等写完再发;不是事件的行(损坏)占一个号但不发,所以 `seq` 可能有空洞,客户端不要假设连续。
-- **续传**:`afterSeq` 默认 0(从头),只返回 `seq > afterSeq` 的事件,按 `seq` 升序;`limit` 默认 500,最大 1000,按看过的行数算(损坏行也占一个),所以一页的事件可能少于 `limit`;`hasMore` 为真时剩下的行可能全是损坏行,多问一次得到空页即可。`lastSeq` 是下次要带的值(返回的最后一条,没有就等于 `afterSeq`;被跳过的损坏行也计入,所以不会反复读到)。
-- **`seq` 太旧**:现在文件不截断、不轮转,任何 `seq` 都还在。以后若要轮转,`seq` 已不在文件里时返回 `-32602`,`data.reason` 为 `seq_gone`,客户端从 0 重取并自行去重。
-- **`seq` 超前**:`afterSeq` 大于文件现有行数(文件被换掉了),返回 `-32602`,`data.reason` 为 `seq_ahead`,客户端从 0 重取。已知限制:换掉后的新文件若已长过 `afterSeq`,检测不到,客户端会从新内容中间续传;现在没有任何东西会换文件,真要轮转时再加文件标识。
-- `projectKey` 不在配置里或参数不合法:`-32602`。`stateDir` 未知或文件读不了:`-32603`(同 `runs/list`),不返回空列表。
-- 每条事件只有 `seq`、`ts`、`run`(工单号或 `plan-<轮次>`)、`kind` 四个字段,其余字段一律不发(行里的附加字段可能含路径或地址)。响应里没有令牌、仓库完整地址和本地路径。
+- **`seq`**:`events.id`(只追加、严格递增,可有空洞),不选 `data` 列;`afterSeq` 默认 0(从头),只返回 `seq > afterSeq` 的事件,按 `seq` 升序;`limit` 默认 500,最大 1000;`hasMore` 为 `id` 大于本页最后一条的事件还存在;`lastSeq` 是下次要带的值(返回的最后一条,没有就等于 `afterSeq`)。`afterSeq` 大于该项目当前最大 `id` 返回 `-32602`(`seq_ahead`),客户端从 0 重取。
+- `projectKey` 不在配置里或参数不合法:`-32602`。数据库读失败:`-32603`(同 `runs/list`),不返回空列表。
+- 每条事件只有 `seq`、`ts`、`run`(工单号或 `plan-<轮次>`)、`kind` 四个字段,其余字段一律不发(附加字段可能含路径或地址)。响应里没有令牌、仓库完整地址和本地路径。
 - 不提供 `loop/start`、`loop/stop`;阶段显示归 CYC-442、CYC-443。
 
 ### Loop 运行态(桌面端,CYC-458)
@@ -1435,10 +1430,11 @@ Loop 页顶部的 Notice 区由桌面主进程从两处派生,不依赖 Loop 服
 - **`to_backlog`、`to_todo`(CYC-493)**:`loop/tickets/act` 的两个新 `verb`,都不要求确认。每张**重读**,按上面的 `actions` 判断仍可用才写,否则该张 `skipped`(`reason: not_allowed`,工单不存在为 `not_found`)。`to_backlog` 移到 `backlog` 类里看板顺序最前的列,同时摘掉 `auto`;`to_todo` 移到 `unstarted` 类里看板顺序最前的列(Paused 也是 unstarted,但不是 Todo),不动标签。先写标签、再移列,移列失败尽量还原标签。有 `reason` 时发评论,末尾是「由 <actor> 在桌面端退回 Backlog/放回 Todo」(`operator` 写「经运营 agent」)。每张写一条 `actions`(`ticket_to_backlog`/`ticket_to_todo`)。直接写,不走对账。`approve` 对非允许类型或有子工单的工单也返回 `not_allowed`;`not_pending` 仅用于 `return`。
 - **对账的重试与 `loop/intents/retry`(CYC-497)**:Loop 写给 tracker 的评论、移列、标签和阶段字段是 intent,由对账按工单依次执行。失败按种类处理:网络错误、超时、5xx **不计入** `attempts`,intent 留在 `pending`,按它自己的 `next_at` 退避重试(30 秒、1、2、4 分钟,上限 10 分钟),所以 tracker 断网多久都不会让它 `stuck`;其他错误照旧计数,超过 10 次标 `stuck`;`tracker.get` 明确返回找不到(工单被删),直接标 `stuck`,原因 `not_found`,不重试。**同一张工单**里,前面有 `stuck` 的评论或移列时,后面的评论和移列不执行、保持 `pending`(先评论再移列);标签照旧,阶段字段是另一条 lane,不受影响。卡住时只有一条 Notice(`intent_stuck`,来自 `intents` 里卡住的那条);重新排队后它随之消失。
   - `loop/intents/retry`:把 `stuck` 的 intent 改回 `pending`、`attempts` 和退避清零、`next_at` 清空,下一次对账就执行。`id` 指一条,`key` 指这张工单(如 `CYC-390`,或带本 Project 团队前缀的 `infra.CYC-390`,团队与前缀部分忽略大小写)的全部卡住的 intent;两者必须给且只给一个,否则 `-32602`(`invalid_params`)。`id` 不存在返回 `-32602`(`not_found`);不是 `stuck` 的什么都不改。需要 `actor` 和 `actorKind`(缺则 `actor_required`,什么都不写)。每条重新排队的 intent 写一条 `actions`(`intent_retry`,带 `intentId`、`actor`、`actorKind`)。返回 `{retried}`。
+- **工单键等价约定**:当 Project 的 `projectKey` 带团队前缀(如 `infra.CYC`,短前缀 `CYC`)时,所有接收工单 `key` / `keys` 的 `loop/*` 方法(`loop/ticket/get`、`loop/tickets/act`、`loop/run/get`、`loop/graph/act`、`loop/run/cancel`、`loop/run/dismiss`、`loop/intents/retry`)同时接受短形式(`CYC-9`)与完整前缀形式(`infra.CYC-9`),并拒绝其他团队或项目的工单键;看板卡片与存储中的运行、图、Notice 按同一工单编号关联。
 - **`actor` 和 `actorKind`**:写方法必须带,`actorKind` 只认 `desktop`、`operator`;缺或不合法返回 `-32602`,`data.reason` 为 `actor_required`,什么都不写。经 `/loop/rpc` 时 gateway 用登录身份覆写 `actor`(见上文"鉴权与真名审计");写入用 Loop 自己的 itsaplan key,所以 itsaplan 的审计里是 Loop,评论和 `actions` 才是谁做的记录。
 - **`loop/run/cancel` 与 `loop/run/dismiss`(CYC-484, CYC-590)**:
   - **`loop/run/cancel`**:按 `expect` 区分两种意图：`expect` 为 `"active"`(缺省值,向后兼容)时只取消活跃回合,`expect` 为 `"blocked"` 时复用下述结束 `blocked` 运行的逻辑。`actorKind` 可为 `desktop`、`operator`、`supervisor`(缺或不合法 `actor`/`actorKind` 返回 `-32602`,`data.reason` 为 `actor_required`,什么都不写)。`expect: "active"` 只尝试取消当前运行中的会话回合,使其按中断逻辑重试,绝不触碰 `blocked` 运行;成功时写一条 `actions`(`run_cancel`,带 `actor`、`actorKind`、`cancelled: true`)并返回 `{cancelled: true, fromPhase: "active"}`,无活跃回合时写 `actions`(`cancelled: false`)并返回 `{cancelled: false}`。
-  - **`loop/run/dismiss`(CYC-590)**:专用于手动结束已处于 `blocked` 的运行记录,绝不取消任何运行中的活跃回合。桌面端 Console 的「结束运行」只调 `loop/run/dismiss` 而不调 `loop/run/cancel`:旧版 Loop server 不认识该方法,直接返回 `-32601`(`Method not found`),绝不会误取消已恢复执行的活跃回合。参数 `{project, key, actor, actorKind}`(校验规则同上)。执行前经引擎 `runIfInactive` 协调:若该工单当前在 `#active` 中,立即返回 `-32602`(`data.reason: "conflict"`);若引擎 `#exclusive` 选取/清理锁正被其他工单短暂占用,最多等待约 1.5 秒,超时仍忙则返回 `-32602`(`data.reason: "busy"`),不改动数据、不挂起至请求超时。确认工单空闲后,在同一事务里确认运行仍处于 `blocked`,将其收敛为 `phase = "done"`、`blockedReason = null`、`resumeFrom = null`(保留 `worktree` 与 `cleanedAt` 原值,不改动 tracker 工单列),写一条 `actions`(`run_cancel`,带 `actor`、`actorKind`、`cancelled: true`、`fromPhase: "blocked"`)与一条 `run_cancelled` 事件(带 `actor`、`actorKind`、`fromPhase: "blocked"`),使对应 `blocked` Notice 立即从 `loop/notices/list` 中移除,并失效看板缓存,返回 `{dismissed: true}`(`loop/run/cancel` 传 `expect: "blocked"` 时返回 `{cancelled: true, fromPhase: "blocked"}`)。若运行不是 `blocked`(如已恢复为 `dev`、已 `done` 或不存在),不改动运行记录、不写事件,写一条 `actions`(`cancelled: false`)并返回 `{dismissed: false, reason: "not_blocked"}`(`loop/run/cancel` 返回 `{cancelled: false, reason: "not_blocked"}`)。注：`actions` 审计行与原子事务仅由 SQLite 存储(`loop.db`)记录与保证；非 SQLite 存储(仅用于 dry-run/测试)会更新运行记录并追加 `run_cancelled` 事件,不写 `actions` 表。
+  - **`loop/run/dismiss`(CYC-590)**:专用于手动结束已处于 `blocked` 的运行记录,绝不取消任何运行中的活跃回合。桌面端 Console 的「结束运行」只调 `loop/run/dismiss` 而不调 `loop/run/cancel`:旧版 Loop server 不认识该方法,直接返回 `-32601`(`Method not found`),绝不会误取消已恢复执行的活跃回合。参数 `{project, key, actor, actorKind}`(校验规则同上)。执行前经引擎 `runIfInactive` 协调:若该工单当前在 `#active` 中,立即返回 `-32602`(`data.reason: "conflict"`);若引擎 `#exclusive` 选取/清理锁正被其他工单短暂占用,最多等待约 1.5 秒,超时仍忙则返回 `-32602`(`data.reason: "busy"`),不改动数据、不挂起至请求超时。确认工单空闲后,在同一事务里确认运行仍处于 `blocked`,将其收敛为 `phase = "done"`、`blockedReason = null`、`resumeFrom = null`(保留 `worktree` 与 `cleanedAt` 原值,不改动 tracker 工单列),写一条 `actions`(`run_cancel`,带 `actor`、`actorKind`、`cancelled: true`、`fromPhase: "blocked"`)与一条 `run_cancelled` 事件(带 `actor`、`actorKind`、`fromPhase: "blocked"`),使对应 `blocked` Notice 立即从 `loop/notices/list` 中移除,并失效看板缓存,返回 `{dismissed: true}`(`loop/run/cancel` 传 `expect: "blocked"` 时返回 `{cancelled: true, fromPhase: "blocked"}`)。若运行不是 `blocked`(如已恢复为 `dev`、已 `done` 或不存在),不改动运行记录、不写事件,写一条 `actions`(`cancelled: false`)并返回 `{dismissed: false, reason: "not_blocked"}`(`loop/run/cancel` 返回 `{cancelled: false, reason: "not_blocked"}`)。
   - **worktree 与后续重领约定**:结束 `blocked` 运行时保留 `worktree` 与 `cleanedAt` 原值,不强删未提交改动或未合并分支提交;工单进入 `Done`/`Canceled` 后由常规清理移除干净的 worktree。若在 worktree 仍存在时把工单重新放回 Todo,新一次 run 调用 `createWorktree` 会复用既有 `worktree-auto/<key>` 目录与分支,而不是从新的基线重建。
 - **`loop/timeline/list`(CYC-534)**:只读方法,从 `loop.db` 聚合该项目的 `runs`(含 `graph_nodes` 与各阶段会话)和 `plans`(Triage / Shape / Shape QA 轮次与条目结果),按 `(updatedAt, id)` 倒序分页返回。`limit` 默认 30(1–100);`before` 为上一页返回的 `nextBefore` 游标(支持 `<updatedAt>|<id>` 或纯 ISO 时间)。每条 `entry` 区分 `entryKind: "run" | "plan"`,携带状态、起止/更新时间、轮次、各步关联的 `sessionId`、结果摘要或停止/阻塞原因;对于 `entryKind: "run"`,除原有 `phase`/`state` 外另带两个向后兼容的可选字段(CYC-599,旧服务端省略):`awaitingReview`(布尔,当该 run 为 `done` 且在 `notices` 表中存在活跃 `review` Notice——沿用上文 `review` Notice 寿命规则:最新一条、未清理且 run 未在 Notice 之后更新——时为 `true`,其余为 `false`)与 `reviewReason`(活跃 `review` Notice 的正文,无或为空时为 `null`),用于区分「升级到 In Review 等待人工处理」与「自动合并/常规完成」,当 `review` Notice 消失后自动回到 `awaitingReview: false`、`reviewReason: null`;同时返回 `knownSessionIds`(该项目已记录的 Loop 会话 id 去重集合),便于桌面端对升级前创建的无 `_meta["cycle/origin"]` 历史 Loop 会话做平滑抽离。绝不返回本地 worktree 路径、仓库地址或凭据。
 - **`loop/operator/actions/list`、`loop/operator/actions/undo`(CYC-567)**:桌面端 Console 的运营 agent 区块读动作记录并撤销(动作的执行和撤销逻辑见 CYC-487)。
@@ -1453,33 +1449,6 @@ Loop 页顶部的 Notice 区由桌面主进程从两处派生,不依赖 Loop 服
 ### 错误
 
 沿用 §11 的数字 `code`;`data.reason` 固定词,不透传路径或令牌。未知方法返回 `-32601`。
-
-## Loop 的 daemon 调度接入(CYC-575)
-
-Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.ts`)。daemon 对 Loop 的约定:
-
-- **注册**:声明 `id`、角色(`coder`/`qa`/`reviewer`/`research`)和 agent 能力(如 `claude`);至少一个角色和一个能力,未知角色拒绝。重复注册刷新声明并算一次心跳。
-- **心跳**:默认 15 秒一次,同时续租它持有的全部租约(默认 90 秒)。返回仍持有的节点;不在其中的运行已被回收,daemon 应停止。未注册的 daemon 得到 `known: false`,需重新注册。超过 45 秒(`heartbeatTimeoutSeconds`)没有心跳,租约回收并记录可重试原因。
-- **分配**:只分配给角色和能力都匹配、心跳健康的 daemon;角色额度、同一工作区写节点串行照旧。
-- **退出**:agent 退出而没有回报结果,节点以原来的 ready 时间回到 ready 重试,仅租约持有者可报,重复无效。
-- **重启**:Loop 启动时回收已过期或已静默的租约;已完成的节点不受影响,重复回收无副作用。
-
-**开关与范围(CYC-575 Phase 1 底座)**:`concurrency` 区段整体来自配置文件,打开存储时一次性传入(`SqliteStore.open(dir, now, config)`),`LeaseOps`、调度器、hub 共用这一份;`Config.concurrency` 也带着它。
-
-- `concurrency.mode`:`"workitem"`(默认)保留原来的按 workitem 长时间占用 worker 的路径,是回滚开关;`"node"` 时 Loop 启动先执行 `recoverOnStart` 回收过期或失联租约,在 Phase 2 执行引擎接入前不启动后台空派发,避免产生无人执行的租约。
-- `concurrency.maxAttempts`(默认 3):租约过期、daemon 失联或 agent 退出后的重试上限,用尽后节点 `failed` 并同步写回 `graph_nodes`。`agentExited` 返回 `requeued`/`failed`/`lease_ended`/`stale`,租约原因按实际结果记录(`retryable` 或 `attempts exhausted`)。
-- 外部事件:`signal(runKey, ref, nodeId?)` 按 `(run_key, ref, node_id)` 存储,不同节点的早到信号互不覆盖。节点级信号(`nodeId` 非空)由该节点 `wait` 消费一次;run 级广播信号(`nodeId = ""`)在 1 小时 TTL 内保留供同 run 后续进入 `wait` 的其他节点各唤醒一次(每个节点记录 ack 防重复唤醒)。节点完成或取消时清除其待消费信号与 ack。`wait` 既无 ref 也无 wakeAt 会被拒绝(抛错)。
-- 重试计数:`attempts` 只在崩溃、租约过期、daemon 失联时加一,等待后重新分配不算。`daemonGone` 会删除 daemon 记录;daemon 重新注册时,不再声明的角色或能力对应的租约被回收重试。
-- 同步与防双跑:`backfillFromGraph` 仅扫描活跃 run 的 `graph_nodes`(跳过 `runs.phase = 'done'` 且槽位已终态的历史记录),并按真实状态转移同步(`complete`/`cancel`/重试耗尽写回 `graph_nodes`,避免 `saveGraph` 刷新时间戳误重置终态槽位)。角色显式映射为 `dev/coder → coder`、`qa → qa`、`reviewer/review → reviewer`、`research/design → research`,未知角色跳过。`pending` 且依赖满足 → `ready`,`passed/skipped` → `succeeded`,`failed/blocked` → `failed`;`running` 节点由旧 worker 持有,不建槽位、拒绝 `acquire`(`graph_taken`),若租约已持有且旧路径接管为 `running`,则在 `heartbeat`/`renew`/`backfillFromGraph`/`complete`/`wait` 时立即围栏释放租约。
-- **回滚**:`mode` 改回 `"workitem"` 后,Loop 启动时 `handBackToLegacy` 结束所有活动租约、丢弃未完成节点的槽位,并把调度器自己启动的 graph 节点(`scheduled_by` 非空且为 `running`)重置为 pending,交回原 worker 路径;旧 worker 正在跑的 `running` 行不动,避免双跑。
-- **归属与围栏(fix-5)**:`graph_nodes.scheduled_by` 记录占有该节点的租约(执行器通过 `LeaseOps.claimGraph` 把 pending 置为 running 时写入;`saveGraph` 重写时保留)。旧路径启动或结束的节点 `scheduled_by` 为空,会围栏租约;租约自己占有的节点不围栏。旧路径已结束的节点上,迟到的 `complete`/`wait` 只结束租约并让槽位跟随 graph 的终态,不覆盖旧结果。`cancel` 把 graph 节点写成 `blocked`(不是 `skipped`,后者会满足依赖、让下游变 ready)。`backfillFromGraph(agents)` 的 ready 槽位能力取自该角色配置的 agent,没有配置则不建槽位;`blocked` 的 run 不回填也不派发,`ready_at` 取 run 的开始时间。早到信号只有晚于本次租约开始才算;`wakeAt` 规范成 ISO 时间,非法值拒绝。启动恢复和 daemon 主动移除不计 attempt。
-- **分期边界**:本期(CYC-575)交付持久化的角色槽位、租约、daemon 注册/心跳/恢复、外部信号与兼容回滚底座;将 `Engine` / `flows` 接入节点槽位调度与 daemon 执行闭环归入后续 Phase 2 工单(CYC-583)。`mode = "node"` 目前只做启动恢复,启动时会打警告;CYC-575 关闭时,验收 1 和 4 只对调度器与 hub 接口成立,真实 Engine 与 CI 路径由 CYC-583 跟踪。
-
-### Scope notes (CYC-575 close-out)
-
-- Restart recovery (`recover(false)`) deliberately does not count an attempt: a planned restart is not an agent failure, so repeated restarts never exhaust `maxAttempts`. This departs from the Spec on purpose; crashes (`agentExited`, lost daemon) still count.
-- A slot enqueued without a capability takes the first capability of the daemon that fits its role. Callers should pass one; backfilled slots always get the configured agent.
-- Narrowed scope: criteria 1 and 4 are proven against the scheduler and hub API. The real Engine/flows and CI paths do not yet run through the scheduler (CYC-583). In node mode the Loop only recovers at startup.
 
 ## 18. 云端网关凭证(`_cycle/gateway/*`)
 
@@ -1587,7 +1556,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 - **相对原 Design 的等价调整**:原规划的远端 `Exec` 路由落地为 `Workspace` 接口的可选方法 `verify`(及 `stageContext`/`cleanContext`/`readText`/`checkPaths`);PR 同步写入 `refs/loop-pr/<name>`(而非 `refs/heads/loop-pr/<n>`)以避免与已检出分支冲突;推送在 `delivery.git` 暂存 `refs/loop/<branch>` 后推送 `<headSha>:refs/heads/<branch>`;`_cycle/worktree/verify` 的干净环境额外保留 `LC_ALL`、`TMPDIR` 与 `TZ`。
 - **路径底线职责**:推送前在 `delivery.git` 运行 `floor.ts` 检查属于告警/可观测性(写 `push_floor_hit` 事件及按 `(project, branch, headSha)` 去重的 supervisor 通知),强制人工合并仍由合并门禁执行。
 - **Codex `read-only` 沙箱限制**:Codex 的 9 个只读角色均进入原生 `read-only` 沙箱(禁止一切文件系统写入),且 `policy.ts` 对只读角色拒绝 `bun test` 与写操作升级;QA/Review 会话依赖 Loop 经 `_cycle/worktree/verify` 产出的确定性验证结果,不依赖在 Codex 沙箱内写临时文件或缓存。
-- **验收测试覆盖映射**:验收标准 4 的 Claude `PreToolUse` 守卫由 `harness/claude/test/loop-guard.test.ts` 覆盖,Codex `read-only` 模式由 `cloud/loop/test/sessions.test.ts` 覆盖(`harness/claude` 不跨越包边界导入 `cloud/loop`);验收标准 6 的配置校验与 daemon/local 上下文切换由 `cloud/loop/test/config-file.test.ts`、`cloud/loop/test/daemon-workspace.test.ts` 与 `cloud/loop/test/e2e-isolation.test.ts` 共同覆盖。
+- **验收测试覆盖映射**:验收标准 4 的 Claude `PreToolUse` 守卫由 `harness/claude/test/loop-guard.test.ts` 覆盖,Codex `read-only` 模式由 `cloud/loop/test/sessions.test.ts` 覆盖(`harness/claude` 不跨越包边界导入 `cloud/loop`);验收标准 6 的配置校验与 daemon 工作区执行由 `cloud/loop/test/config-file.test.ts`、`cloud/loop/test/daemon-workspace.test.ts` 与 `cloud/loop/test/e2e-isolation.test.ts` 共同覆盖。
 
 ## 20. 算力机外连与窄门卫(`ExecutorFacing`,CYC-595)
 

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   authorizeUrl,
   discover,
@@ -28,6 +31,12 @@ let key = generateSigningKey();
 let clock: number;
 let logs: string[];
 const stoppers: (() => void)[] = [];
+const tempDirs: string[] = [];
+const makeDataDir = () => {
+  const dir = mkdtempSync(join(tmpdir(), "gw-oidc-"));
+  tempDirs.push(dir);
+  return dir;
+};
 
 beforeEach(async () => {
   clock = Date.now();
@@ -45,6 +54,7 @@ beforeEach(async () => {
   base = `http://127.0.0.1:${gateway.port}${PREFIX}`;
   const config = loadConfig({
     CYCLE_GATEWAY_BASE_URL: base,
+    CYCLE_GATEWAY_DATA_DIR: makeDataDir(),
     CYCLE_GATEWAY_UPSTREAM_ISSUER: idp.issuer,
     CYCLE_GATEWAY_UPSTREAM_CLIENT_ID: idp.clientId,
     CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET: SECRET,
@@ -71,6 +81,7 @@ afterEach(async () => {
   gateway.stop(true);
   store.close();
   await idp.close();
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 const client = () => ({ issuer: base, clientId: "cycle-desktop" });
@@ -437,6 +448,7 @@ describe("upstream discovery failure", () => {
     const lines: string[] = [];
     const config = loadConfig({
       CYCLE_GATEWAY_BASE_URL: base,
+      CYCLE_GATEWAY_DATA_DIR: makeDataDir(),
       CYCLE_GATEWAY_UPSTREAM_ISSUER: idp.issuer,
       CYCLE_GATEWAY_UPSTREAM_CLIENT_ID: idp.clientId,
       CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET: SECRET,

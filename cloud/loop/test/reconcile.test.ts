@@ -3,9 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CriteriaBook } from "../src/criteria.ts";
-import { openLoopStore, SqliteStore } from "../src/db/store.ts";
+import { SqliteStore } from "../src/db/store.ts";
 import { MAX_ATTEMPTS, marker, Reconciler, writeIntent } from "../src/engine/reconcile.ts";
-import { Pipeline } from "../src/pipeline.ts";
+import { Pipeline } from "./exec-workspace.ts";
 import {
   config,
   done,
@@ -287,7 +287,7 @@ test("the same preflight reason is commented once, however many rounds see it", 
 });
 
 test("a real run on an empty state directory gets loop.db and can claim a ticket", async () => {
-  const store = openLoopStore(dir, () => NOW, false);
+  const store = SqliteStore.open(dir, () => NOW);
   expect(store).toBeInstanceOf(SqliteStore);
   const s = setup(undefined, { dev: [done(), done(), done(), done()], qa: [] });
   const pipeline = new Pipeline({

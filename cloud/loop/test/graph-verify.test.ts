@@ -2,8 +2,8 @@
 import { expect, test } from "bun:test";
 import { CriteriaBook } from "../src/criteria.ts";
 import { head } from "../src/engine/flow.ts";
-import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
 import { type Exec, SessionLost } from "../src/types.ts";
+import { type DepsInput as Deps, Pipeline } from "./exec-workspace.ts";
 import { fourDocs, fullFlowIssue, setupFullFlow } from "./full-flow-helpers.ts";
 import { CHECKED, done, makeExec, PASS, REVIEW_MERGE } from "./helpers.ts";
 

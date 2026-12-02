@@ -86,3 +86,10 @@ test("githubForge redacts PR body and PR comment files holding credentials and r
     expect(body).not.toContain(LEAK_SLACK);
   }
 });
+
+test("redactSecrets catches Google API keys ending with a hyphen", () => {
+  const gkey = `AIza${"A".repeat(34)}-`;
+  const hit = redactSecrets(`key=${gkey}`);
+  expect(hit.kinds).toEqual(["google-key"]);
+  expect(hit.text).not.toContain(gkey);
+});

@@ -1,183 +1,231 @@
-// The acceptance criteria of one work item, as a list the loop keeps and judges (CYC-318).
-//
-// The point of this file: whether a criterion is met is decided by a command's exit code, run by this code, and by
-// nothing else. A session saying "done" changes nothing here. `CriteriaBook.verify` is the only thing that sets a
-// status to `passed`.
-
 import { z } from "zod";
-import { summarizeFailure } from "./failure.ts";
 import type { Exec, ExecResult } from "./types.ts";
 
 export const CriterionSchema = z.object({
   id: z.number().int().positive(),
   text: z.string(),
-  /** Each is an argv the loop may run (see `parseVerify`). */
   verify: z.array(z.array(z.string()).min(1)).min(1),
   status: z.enum(["pending", "passed", "failed"]),
   evidence: z.string().nullable(),
   checkedAt: z.string().nullable(),
 });
 export type Criterion = z.infer<typeof CriterionSchema>;
-
 export type CriterionSpec = { text: string; verify: string[][] };
-
-/** What a criterion in the work item's text says before it is checked: its words and the commands it names. */
 export type ParsedCriterion = { text: string; commands: string[] };
-
-const HEADING = /^(#{1,6})\s*(验收标准|验收|acceptance criteria|acceptance)(?!\w)/i;
+export type ListItem = { text: string; numbered: boolean };
+export type FenceState = { char: string; len: number } | undefined;
+export const stepFence = (
+  line: string,
+  fence: FenceState,
+): { fence: FenceState; fenced: boolean } => {
+  if (!fence) {
+    const open = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open) {
+      const delim = open[1] as string;
+      const ch = delim[0] as string;
+      if (ch !== "`" || !(open[2] ?? "").includes("`"))
+        return { fence: { char: ch, len: delim.length }, fenced: true };
+    }
+    return { fence: undefined, fenced: false };
+  }
+  const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+  if (close) {
+    const delim = close[1] as string;
+    if (delim[0] === fence.char && delim.length >= fence.len)
+      return { fence: undefined, fenced: true };
+  }
+  return { fence, fenced: true };
+};
+export const headingNamePattern = (name: string, flags = ""): RegExp =>
+  new RegExp(
+    `^(#{1,6})\\s*${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=\\s*(?:[:：（(#]|$)|\\s+[—–-])`,
+    flags,
+  );
+const scanFencedSection = (lines: string[], pattern: RegExp, stopAtAny = false, fromIdx = 0) => {
+  let fence: FenceState;
+  for (let i = 0; i < lines.length; i++) {
+    const step = stepFence(lines[i] ?? "", fence);
+    fence = step.fence;
+    if (i < fromIdx || step.fenced) continue;
+    const match = pattern.exec((lines[i] ?? "").trim());
+    if (!match) continue;
+    const maxLevel = stopAtAny ? 6 : (match[1] ?? "").length;
+    let end = i + 1;
+    let inner: FenceState;
+    while (end < lines.length) {
+      const nextStep = stepFence(lines[end] ?? "", inner);
+      inner = nextStep.fence;
+      if (!nextStep.fenced) {
+        const next = /^(#{1,6})\s/.exec((lines[end] ?? "").trim());
+        if (next && (next[1] ?? "").length <= maxLevel) break;
+      }
+      end++;
+    }
+    return { heading: i, end };
+  }
+  return undefined;
+};
+export const findHeadingSection = (markdown: string, name: string) =>
+  scanFencedSection(markdown.split("\n"), headingNamePattern(name));
+export const headingBody = (markdown: string, name: string): string | undefined => {
+  const clean = markdown.replace(/\r\n/g, "\n");
+  const sec = findHeadingSection(clean, name);
+  return sec
+    ? clean
+        .split("\n")
+        .slice(sec.heading + 1, sec.end)
+        .join("\n")
+    : undefined;
+};
+export const hasHeadingSection = (markdown: string, name: string): boolean => {
+  const lines = markdown.split("\n");
+  const pattern = headingNamePattern(name);
+  let from = 0;
+  while (from < lines.length) {
+    const sec = scanFencedSection(lines, pattern, false, from);
+    if (!sec) return false;
+    let inner: FenceState;
+    for (let j = sec.heading + 1; j < sec.end; j++) {
+      const line = lines[j] ?? "";
+      const st = stepFence(line, inner);
+      inner = st.fence;
+      const t = line.trim();
+      if (st.fenced ? t !== "" : t !== "" && !/^#{1,6}\s/.test(t)) return true;
+    }
+    from = sec.heading + 1;
+  }
+  return false;
+};
+export const hasHeadingMatching = (markdown: string, pattern: RegExp): boolean => {
+  let fence: FenceState;
+  for (const line of markdown.split("\n")) {
+    const st = stepFence(line, fence);
+    fence = st.fence;
+    if (!st.fenced && pattern.test(line.trim())) return true;
+  }
+  return false;
+};
+const HEADING =
+  /^(#{1,6})\s*(?:验收标准|验收|acceptance criteria|acceptance)(?=\s*(?:[:：（(#]|$)|\s+[—–-])/i;
 const ITEM = /^([ \t]*)(\d+[.)]|[-*+])\s+(?:\[[ xX]\]\s+)?(.+)$/;
 const MARKER = /(?:验证|verify)\s*[:：]/gi;
-
 const indentOf = (prefix: string): number => {
-  let width = 0;
-  for (const ch of prefix) {
-    width = ch === "\t" ? width + 4 - (width % 4) : width + 1;
-  }
-  return width;
+  let w = 0;
+  for (const ch of prefix) w = ch === "\t" ? w + 4 - (w % 4) : w + 1;
+  return w;
 };
-
-export type ListItem = { text: string; numbered: boolean };
-
-/**
- * The top-level list items under the first heading `heading` matches, up to the next heading. Deeper items and
- * indented lines are folded into the item above them.
- */
 export const listUnder = (description: string, heading: RegExp): ListItem[] => {
   const lines = description.split("\n");
-  const start = lines.findIndex((line) => heading.test(line.trim()));
-  if (start === -1) return [];
+  const sec = scanFencedSection(lines, heading, true);
+  if (!sec) return [];
   const items: ListItem[] = [];
   let baseIndent: number | undefined;
-  for (const line of lines.slice(start + 1)) {
-    if (/^#{1,6}\s/.test(line.trim())) break;
-    const item = ITEM.exec(line);
-    if (item !== null) {
-      const indent = indentOf(item[1] ?? "");
-      if (baseIndent === undefined || indent <= baseIndent) {
-        baseIndent ??= indent;
-        items.push({ text: (item[3] ?? "").trim(), numbered: /^\d/.test(item[2] ?? "") });
-        continue;
+  let fence: FenceState;
+  for (const line of lines.slice(sec.heading + 1, sec.end)) {
+    const st = stepFence(line, fence);
+    fence = st.fence;
+    if (!st.fenced) {
+      const item = ITEM.exec(line);
+      if (item) {
+        const indent = indentOf(item[1] ?? "");
+        if (baseIndent === undefined || indent <= baseIndent) {
+          baseIndent ??= indent;
+          items.push({ text: (item[3] ?? "").trim(), numbered: /^\d/.test(item[2] ?? "") });
+          continue;
+        }
       }
     }
     const last = items.at(-1);
-    if (line.trim() !== "" && /^\s+/.test(line) && last !== undefined) {
-      last.text += ` ${line.trim()}`;
-    }
+    if (line.trim() !== "" && /^\s+/.test(line) && last) last.text += ` ${line.trim()}`;
   }
   return items;
 };
-
-/**
- * The lines under the first acceptance-criteria heading, up to the next heading: where they are in `description`
- * (`from` inclusive, `to` exclusive, in lines) and what they say. Undefined when there is no such heading.
- */
-export const criteriaSection = (
-  description: string,
-): { from: number; to: number; body: string } | undefined => {
+export const criteriaSection = (description: string) => {
   const lines = description.split("\n");
-  const heading = lines.findIndex((line) => HEADING.test(line.trim()));
-  if (heading === -1) return undefined;
-  let to = lines.length;
-  for (let i = heading + 1; i < lines.length; i++)
-    if (/^#{1,6}\s/.test((lines[i] as string).trim())) {
-      to = i;
-      break;
-    }
-  return { from: heading + 1, to, body: lines.slice(heading + 1, to).join("\n") };
+  const sec = scanFencedSection(lines, HEADING, true);
+  return sec
+    ? { from: sec.heading + 1, to: sec.end, body: lines.slice(sec.heading + 1, sec.end).join("\n") }
+    : undefined;
 };
-
-/** `description` with the lines of its criteria section replaced by `body`; undefined when it has no such section. */
 export const withCriteriaSection = (description: string, body: string): string | undefined => {
-  const section = criteriaSection(description);
-  if (section === undefined) return undefined;
+  const sec = criteriaSection(description);
+  if (!sec) return undefined;
   const lines = description.split("\n");
-  const tail = lines.slice(section.to);
-  return [
-    ...lines.slice(0, section.from),
-    ...body.replace(/\n+$/, "").split("\n"),
-    ...(tail.length > 0 ? ["", ...tail] : []),
-  ].join("\n");
+  const tail = lines.slice(sec.to);
+  const next = [...lines.slice(0, sec.from), ...body.replace(/\n+$/, "").split("\n")];
+  return [...next, ...(tail.length > 0 ? ["", ...tail] : [])].join("\n");
 };
-
-/** The criteria in the work item's description: the list items under a heading such as `## 验收标准`. */
+const extractCommandsAfterMarker = (rest: string): string[] => {
+  const commands: string[] = [];
+  let parenDepth = 0;
+  let i = 0;
+  while (i < rest.length) {
+    const ch = rest[i] as string;
+    if (ch === "`") {
+      let len = 1;
+      while (rest[i + len] === "`") len++;
+      const end = rest.indexOf("`".repeat(len), i + len);
+      if (end === -1) break;
+      const code = rest.slice(i + len, end).trim();
+      if (code && (parenDepth === 0 || commands.length === 0)) commands.push(code);
+      i = end + len;
+      continue;
+    }
+    if (ch === "(" || ch === "（") parenDepth++;
+    else if ((ch === ")" || ch === "）") && parenDepth > 0) parenDepth--;
+    i++;
+  }
+  return commands;
+};
 export const parseCriteria = (description: string): ParsedCriterion[] =>
   listUnder(description, HEADING).map(({ text }) => {
-    // The last marker wins: earlier prose may say "验证：" with inline code that is not a command.
-    const marker = Array.from(text.matchAll(MARKER)).at(-1);
-    const rest = marker === undefined ? "" : text.slice(marker.index + marker[0].length);
-    const commands = Array.from(rest.matchAll(/`([^`]+)`/g), (m) => (m[1] as string).trim());
+    const masked = text.replace(/(`+)[\s\S]*?\1/g, (m) => " ".repeat(m.length));
+    const marker = Array.from(masked.matchAll(MARKER)).at(-1);
+    const commands = marker
+      ? extractCommandsAfterMarker(text.slice(marker.index + marker[0].length))
+      : [];
     return { text, commands };
   });
-
 const SAFE_WORD = /^[\w.:/@=+-]+$/;
 const SAFE_PATH = /^(?!-)(?!\/)[\w./-]+$/;
-
-/**
- * The commands a criterion may name, as argv, or undefined when it is not one of them.
- *
- * Whoever wrote the work item (or a session that drafted it) wrote the command, and this loop runs it with no one
- * watching. So it is not a shell line: it is one of a few forms, with plain words and no shell syntax, and a test path
- * that stays inside the repository.
- */
 export const parseVerify = (command: string): string[] | undefined => {
   const words = command.trim().split(/\s+/);
-  if (words.length === 0 || words.some((word) => !SAFE_WORD.test(word))) return undefined;
+  if (words.length === 0 || words.some((w) => !SAFE_WORD.test(w))) return undefined;
   const [bun, verb, ...rest] = words;
   if (bun !== "bun") return undefined;
   if (verb === "run") {
     const [script, ...more] = rest;
     if (script === "check" || script === "test:browser")
       return more.length === 0 ? words : undefined;
-    if (script === "test:integration") {
-      return more.every((word) => /^[\w.-]+$/.test(word)) && more.length <= 1 ? words : undefined;
-    }
+    if (script === "test:integration")
+      return more.length <= 1 && more.every((w) => /^[\w.-]+$/.test(w)) ? words : undefined;
     return undefined;
   }
-  if (verb === "test") {
-    if (rest.length === 0) return undefined;
-    const ok = rest.every((word) => SAFE_PATH.test(word) && !word.split("/").includes(".."));
-    return ok ? words : undefined;
-  }
-  return undefined;
+  return verb === "test" &&
+    rest.length > 0 &&
+    rest.every((w) => SAFE_PATH.test(w) && !w.split("/").includes(".."))
+    ? words
+    : undefined;
 };
-
-/** `parseVerify` for a criterion's commands, or why one of them is not allowed. */
-export const verifyArgv = (
-  commands: string[],
-): { ok: true; argv: string[][] } | { ok: false; rejected: string[] } => {
+export const verifyArgv = (commands: string[]) => {
   const argv: string[][] = [];
   const rejected: string[] = [];
-  for (const command of commands) {
-    const parsed = parseVerify(command);
-    if (parsed === undefined) rejected.push(command);
-    else argv.push(parsed);
+  for (const cmd of commands) {
+    const p = parseVerify(cmd);
+    if (p) argv.push(p);
+    else rejected.push(cmd);
   }
-  return rejected.length > 0 ? { ok: false, rejected } : { ok: true, argv };
+  return rejected.length > 0 ? { ok: false as const, rejected } : { ok: true as const, argv };
 };
-
-const tail = (text: string, max: number): string =>
-  text.length <= max ? text : `…${text.slice(text.length - max)}`;
-
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
-
-/**
- * The counts on bun test's closing lines (" 12 pass", " 1 skip", " 0 fail"), read as `scripts/integration-suites.ts`
- * `parseSummary` reads them: the last such line wins. A pass count that is not there is undefined, so "no summary" can
- * be told from "0 pass".
- */
-export const readSummary = (
-  raw: string,
-): { pass: number | undefined; skip: number; fail: number } => {
+export const readSummary = (raw: string) => {
   const output = raw.replace(ANSI, "");
-  const count = (word: string): number | undefined => {
-    const all = [...output.matchAll(new RegExp(`^\\s*(\\d+) ${word}\\s*$`, "gm"))];
-    const last = all[all.length - 1];
+  const count = (w: string): number | undefined => {
+    const last = [...output.matchAll(new RegExp(`^\\s*(\\d+) ${w}\\s*$`, "gm"))].at(-1);
     return last ? Number(last[1]) : undefined;
   };
   return { pass: count("pass"), skip: count("skip") ?? 0, fail: count("fail") ?? 0 };
 };
-
-/** For a targeted bun test, successful execution also requires evidence that a test ran. */
 export function verifyOutcome(
   argv: string[],
   result: ExecResult,
@@ -190,76 +238,53 @@ export function verifyOutcome(
   if (pass === 0) return { failed: true, note: `${pass} pass, ${skip} skip: no test passed\n` };
   return { failed: false, note: skip > 0 ? `${pass} pass, ${skip} skip\n` : "" };
 }
-
-/** What the loop actually runs: `bun run test:integration <suite>` gets `--strict`, so a skipped suite is a failure. */
 export const withStrict = (argv: string[]): string[] =>
   argv.length === 4 && argv[0] === "bun" && argv[1] === "run" && argv[2] === "test:integration"
     ? [...argv, "--strict"]
     : argv;
-
+type VerifyRunBase = { exec: Exec; cwd: string; env: Record<string, string>; timeoutMs: number };
+export type VerifyRunEnv = VerifyRunBase & { now: () => Date };
 export class CriteriaBook {
   #items: Criterion[];
-
   private constructor(items: Criterion[]) {
     this.#items = items;
   }
-
-  /** A new list: every criterion pending, however it was written. */
   static fromSpecs(specs: CriterionSpec[]): CriteriaBook {
     return new CriteriaBook(
-      specs.map((spec, index) => ({
-        id: index + 1,
-        text: spec.text,
-        verify: spec.verify,
+      specs.map((s, i) => ({
+        id: i + 1,
+        text: s.text,
+        verify: s.verify,
         status: "pending",
         evidence: null,
         checkedAt: null,
       })),
     );
   }
-
-  /** A list read back from the run directory. */
   static restore(json: unknown): CriteriaBook {
     return new CriteriaBook(z.array(CriterionSchema).parse(json));
   }
-
-  /** A copy: changing it does not change the book. */
   get items(): Criterion[] {
     return structuredClone(this.#items);
   }
-
   get allPassed(): boolean {
-    return this.#items.length > 0 && this.#items.every((item) => item.status === "passed");
+    return this.#items.length > 0 && this.#items.every((i) => i.status === "passed");
   }
-
-  /**
-   * Runs the commands of one criterion. It passes when every command exits 0 in time; otherwise it fails, with the end
-   * of the output as its evidence. The only way a status becomes `passed`.
-   */
-  async verify(
-    id: number,
-    run: {
-      exec: Exec;
-      cwd: string;
-      env: Record<string, string>;
-      timeoutMs: number;
-      now: () => Date;
-    },
-  ): Promise<Criterion> {
-    const item = this.#items.find((candidate) => candidate.id === id);
-    if (item === undefined) throw new Error(`no criterion ${id}`);
+  async verify(id: number, run: VerifyRunEnv): Promise<Criterion> {
+    const item = this.#items.find((c) => c.id === id);
+    if (!item) throw new Error(`no criterion ${id}`);
     const evidence: string[] = [];
     let passed = true;
     for (const stored of item.verify) {
       const argv = withStrict(stored);
-      const result = await run.exec(argv, {
-        cwd: run.cwd,
-        env: run.env,
-        timeoutMs: run.timeoutMs,
-      });
-      const outcome = result.timedOut ? "timed out" : `exit ${result.code}`;
-      const { failed, note } = verifyOutcome(argv, result);
-      const shown = failed ? summarizeFailure(result.output) : tail(result.output, 1500);
+      const res = await run.exec(argv, { cwd: run.cwd, env: run.env, timeoutMs: run.timeoutMs });
+      const outcome = res.timedOut ? "timed out" : `exit ${res.code}`;
+      const { failed, note } = verifyOutcome(argv, res);
+      const shown = failed
+        ? summarizeFailure(res.output)
+        : res.output.length <= 1500
+          ? res.output
+          : `…${res.output.slice(res.output.length - 1500)}`;
       evidence.push(`$ ${argv.join(" ")}\n${outcome}\n${note}${shown}`);
       if (failed) {
         passed = false;
@@ -271,8 +296,6 @@ export class CriteriaBook {
     item.checkedAt = run.now().toISOString();
     return structuredClone(item);
   }
-
-  /** Back to pending, before the next round checks everything again. */
   reset(): void {
     for (const item of this.#items) {
       item.status = "pending";
@@ -281,3 +304,76 @@ export class CriteriaBook {
     }
   }
 }
+export const ALLOWED_COMMANDS =
+  "bun run check, bun run test:browser, bun run test:integration [suite], bun test <path>";
+const CORE_PREFIXES =
+  "packages/protocol/ packages/client/ packages/line-rpc/ packages/command-permissions/ apps/daemon/ harness/".split(
+    " ",
+  );
+export const testLayers = (changedFiles: string[]): string[][] => {
+  const layers: string[][] = [["bun", "run", "check"]];
+  if (
+    changedFiles.some(
+      (f) => f.startsWith("packages/ui/") || f.startsWith("apps/desktop/src/renderer/"),
+    )
+  )
+    layers.push(["bun", "run", "test:browser"]);
+  if (
+    changedFiles.some(
+      (f) =>
+        f === "docs/protocol.md" ||
+        CORE_PREFIXES.some((p) => f.startsWith(p)) ||
+        (f.startsWith("apps/desktop/") && !f.startsWith("apps/desktop/src/renderer/")),
+    )
+  )
+    layers.push(["bun", "run", "test:integration"]);
+  return layers;
+};
+const FAIL_MARKER = /error:|AssertionError|Expected:|Received:|\(fail\)|✗|^\s+at |^\s*\^$/;
+const ESC = String.fromCharCode(27);
+const BEL = String.fromCharCode(7);
+const FAIL_ANSI = new RegExp(
+  `${ESC}(?:\\[[0-?]*[ -/]*[@-~]|\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\))`,
+  "g",
+);
+export const summarizeFailure = (raw: string, max = 3000): string => {
+  const output = raw.replace(FAIL_ANSI, "");
+  if (output.length <= max) return output;
+  const tailBudget = Math.min(800, Math.floor(max / 3));
+  const tailStart = output.length - tailBudget;
+  const lines = output.split("\n");
+  const offsets: number[] = [];
+  let at = 0;
+  for (const line of lines) {
+    offsets.push(at);
+    at += line.length + 1;
+  }
+  const keep = new Array<boolean>(lines.length).fill(false);
+  lines.forEach((line, i) => {
+    if (!FAIL_MARKER.test(line)) return;
+    for (let j = Math.max(0, i - 8); j <= Math.min(lines.length - 1, i + 3); j++) keep[j] = true;
+  });
+  const blocks: string[] = [];
+  let current: string[] = [];
+  lines.forEach((line, i) => {
+    if ((offsets[i] ?? 0) >= tailStart) return;
+    if (keep[i]) current.push(line);
+    else if (current.length > 0) {
+      blocks.push(current.join("\n"));
+      current = [];
+    }
+  });
+  if (current.length > 0) blocks.push(current.join("\n"));
+  const headBudget = max - tailBudget - 8;
+  let head = "";
+  for (const block of blocks) {
+    const next = head === "" ? block : `${head}\n…\n${block}`;
+    if (next.length > headBudget) {
+      if (head === "") head = block.slice(0, headBudget);
+      break;
+    }
+    head = next;
+  }
+  if (head === "") return `…${output.slice(output.length - Math.max(0, max - 1))}`;
+  return `${head}\n…\n${output.slice(tailStart).trimStart()}`;
+};

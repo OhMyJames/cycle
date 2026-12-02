@@ -520,3 +520,22 @@ test("only Claude's own Skill tool is taken for a skill load: the kind it has, a
     call({ kind: "other", rawInput: { skill: "cycle-shape:shape", path: "/etc/passwd" } }),
   ).toBe("deny");
 });
+
+test("policy hardens path keys, subshell/newline escapes, trailing slash worktree, and qa/review secret reads", () => {
+  expect(
+    d(request({ kind: "move", rawInput: { from: "/etc/passwd", target: `${W}/a` } }), dev),
+  ).toBe("ask");
+  expect(d(request({ kind: "move", rawInput: { from: `${W}/a`, dest: "/etc/passwd" } }), dev)).toBe(
+    "ask",
+  );
+  for (const bad of ["ls\rrm -rf /", "git \\\n status", "(cd / && ls)", "git (status)"]) {
+    expect(splitCommand(bad)).toBeUndefined();
+  }
+  expect(d(edit(`${W}/src/a.ts`), { role: "dev", worktree: `${W}/` })).toBe("allow");
+  expect(d(edit(`${W}-other/src/a.ts`), { role: "dev", worktree: `${W}/` })).toBe("ask");
+  for (const roleCtx of [qa, review]) {
+    expect(d(read(`${W}/.env`), roleCtx)).toBe("deny");
+    expect(d(read(`${W}/config/.env.production`), roleCtx)).toBe("deny");
+    expect(d(run(`cat ${W}/.env`), roleCtx)).toBe("deny");
+  }
+});

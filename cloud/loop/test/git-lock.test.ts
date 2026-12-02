@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { withRepoLock } from "../src/git-lock.ts";
+import { withRepoLock } from "../src/ports/git.ts";
 
 const job =
   (log: string[], name: string, ms = 15) =>
