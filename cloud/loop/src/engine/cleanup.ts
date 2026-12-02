@@ -3,10 +3,11 @@
 
 import { rm } from "node:fs/promises";
 import { runHomeDir } from "../env.ts";
+import { tellTicket } from "../flows/ticket.ts";
 import type { PlanFlow } from "../operator/plan/index.ts";
 import { applyPatch, devOf, type RunRecord } from "../store.ts";
 import { branchOf, type Deps, type Flow, type RunKind } from "./flow.ts";
-import { type Reconciler, writeIntent } from "./reconcile.ts";
+import type { Reconciler } from "./reconcile.ts";
 
 export async function runCleanup(input: {
   deps: Deps;
@@ -137,7 +138,8 @@ async function settleMerged(deps: Deps, flow: Flow, run: RunRecord): Promise<voi
 }
 
 /**
- * D8: a work item the review handed to a person (In Review) follows its merge request: merged, it is moved to Done
+ * D8: a work item the review handed to a person (In Review) follows its merge request (the Loop's own merges already
+ * move it to Done, #537; this is for the merge a person makes later): merged, it is moved to Done
  * (the cleanup then removes the worktree, or `settleMerged` marks a run without one, as for any Done run); closed unmerged, it stays where it is. Only when
  * the Project turns it on, and only while the work item is still in In Review: anywhere else a person has moved it.
  * Looked at before the run is cleaned up either way, so a run with or without a worktree is covered. Returns the
@@ -164,21 +166,12 @@ async function movedToDone(deps: Deps, run: RunRecord): Promise<{ issueId: numbe
     return undefined;
   }
   if (read.state !== "MERGED") return undefined;
+  // The same write the review makes when the Loop merges itself (#537): a comment and a move to Done from In Review.
   store.transaction((tx) => {
-    const dedupe = `merged-done:${run.key}:${prUrl}`;
-    const fresh = writeIntent(tx, {
-      run: run.key,
-      issue,
-      kind: "move",
-      dedupe,
-      payload: { to: "done", from: "inReview" },
-    });
-    writeIntent(tx, {
-      run: run.key,
-      issue,
-      kind: "comment",
-      dedupe: `${dedupe}:comment`,
-      payload: { body: `MR 已合并：${prUrl}` },
+    const fresh = tx.countEvents(run.key, "merged_to_done") === 0;
+    tellTicket(tx, run, issue, `merged-done:${run.key}:${prUrl}`, {
+      body: `MR 已合并：${prUrl}`,
+      to: "done",
     });
     if (fresh) tx.event(run.key, "merged_to_done", { prUrl });
   });

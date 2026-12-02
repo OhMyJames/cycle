@@ -7,7 +7,7 @@ import { join } from "node:path";
 import type { ReviewTask } from "../../db/store.ts";
 import { branchOf, type FlowHost, NetworkWait, tail } from "../../engine/flow.ts";
 import type { At } from "../../ports/forge.ts";
-import { renderReviewComment } from "../../pr.ts";
+import { countedCiChecks, renderReviewComment } from "../../pr.ts";
 import {
   listsWhatWasChecked,
   parseReviewVerdict,
@@ -39,12 +39,15 @@ export type ReviewInput = {
   comment?: boolean;
   /** True when the caller has seen CI green on this commit itself, so GitHub is not asked again. */
   ciKnownGreen?: boolean;
+  /** The checks actually counted when `ciKnownGreen` is true. */
+  ciChecks?: readonly string[];
 };
 
 export type RenderInput = {
   verdict?: ReviewVerdict;
   systemError?: { reason: string; attempts: number };
   sessionId: string | null;
+  ciChecks: readonly string[];
 };
 
 export type ReviewConclusion = {
@@ -68,6 +71,8 @@ export type ReviewResult =
       conclusion: ReviewConclusion;
       /** True when this call read CI on the commit and found it green (not when the conclusion was kept from before). */
       ciReadGreen: boolean;
+      /** Every CI check counted for this commit (from the CI status read, or caller's `ciChecks`, or config fallback). */
+      ciChecks: string[];
     }
   /** CI is not green on this commit, so no session was opened. */
   | { kind: "ci_not_green"; reason: string; state: string }
@@ -149,7 +154,7 @@ export async function reviewTask(h: FlowHost, input: ReviewInput): Promise<Revie
     ((r: RenderInput) =>
       renderReviewComment({
         issueKey: input.context.kind === "ticket" ? input.context.issue.key : `PR #${pr}`,
-        ciChecks: config.ciChecks,
+        ciChecks: r.ciChecks,
         ciGreen: true,
         sessionId: r.sessionId,
         verdict: r.verdict,
@@ -157,6 +162,10 @@ export async function reviewTask(h: FlowHost, input: ReviewInput): Promise<Revie
       }));
 
   let ciReadGreen = false;
+  let countedChecks: string[] =
+    input.ciChecks !== undefined && input.ciChecks.length > 0
+      ? [...input.ciChecks]
+      : [...config.ciChecks];
   const finish = async (t: ReviewTask, live?: ReviewConclusion): Promise<ReviewResult> => {
     const c = live ?? asConclusion(t);
     const lastSession = t.sessions.at(-1) ?? null;
@@ -171,6 +180,7 @@ export async function reviewTask(h: FlowHost, input: ReviewInput): Promise<Revie
           }
         : {}),
       sessionId: lastSession,
+      ciChecks: countedChecks,
     });
     const posted =
       input.comment === false
@@ -180,6 +190,7 @@ export async function reviewTask(h: FlowHost, input: ReviewInput): Promise<Revie
       kind: "concluded",
       headSha,
       ciReadGreen,
+      ciChecks: countedChecks,
       conclusion: {
         ...c,
         commented: posted.ok,
@@ -210,6 +221,7 @@ export async function reviewTask(h: FlowHost, input: ReviewInput): Promise<Revie
       };
     }
     ciReadGreen = true;
+    countedChecks = countedCiChecks(read.status, config.ciChecks);
   }
 
   // A claim older than a turn plus its commands belongs to a process that died: it is taken over.
@@ -285,7 +297,7 @@ export async function reviewTask(h: FlowHost, input: ReviewInput): Promise<Revie
           input.context,
           input.prRef,
           diff,
-          config.ciChecks,
+          countedChecks,
           retryNote,
         );
         const result = await h.turn(key, created.sessionId, prompt, {

@@ -216,6 +216,23 @@ const setupOf = (reply: unknown): Setup => {
 /** The short key in `CYC-12`: `get_project` takes `<team>.CYC`, an issue's key does not carry the team. */
 const prefixOf = (projectKey: string): string => projectKey.split(".").pop() ?? projectKey;
 
+/**
+ * Normalises a ticket key for `projectKey`: accepts both `<KEY>-N` and `<team>.<KEY>-N` (team and prefix matched
+ * case-insensitively), rejecting other teams or projects.
+ */
+const parseTicketKey = (
+  projectKey: string,
+  key: string,
+): { number: number; shortKey: string } | null => {
+  const match = /^(.+)-(\d+)$/.exec(key);
+  if (match?.[1] === undefined || match[2] === undefined) return null;
+  const given = match[1].toLowerCase();
+  const short = prefixOf(projectKey);
+  if (given !== projectKey.toLowerCase() && given !== short.toLowerCase()) return null;
+  const number = Number(match[2]);
+  return { number, shortKey: `${short}-${number}` };
+};
+
 const finished = (run: RunRecord): boolean => run.phase === "done";
 type StoredNotice = ReturnType<SqliteStore["notices"]>[number];
 const isActiveReviewNotice = (
@@ -839,15 +856,13 @@ export class LoopApiHandler {
     key: string,
     roles?: readonly string[],
   ): Promise<LoopTicketDetail> {
-    const match = /^(.+)-(\d+)$/.exec(key);
-    const prefix = prefixOf(project.projectKey);
-    if (match === null || match[1]?.toLowerCase() !== prefix.toLowerCase())
-      throw invalid("not_found");
+    const parsed = parseTicketKey(project.projectKey, key);
+    if (parsed === null) throw invalid("not_found");
     let setup: Setup;
     let issue: Issue;
     try {
       setup = setupOf(await project.tracker.getProject());
-      issue = await project.tracker.get(Number(match[2]));
+      issue = await project.tracker.get(parsed.number);
     } catch (error) {
       if (/not found|\b404\b/i.test(error instanceof Error ? error.message : ""))
         throw invalid("not_found");
@@ -1170,13 +1185,15 @@ export class LoopApiHandler {
     const retried = db.transaction((tx) => {
       const stuck = tx.stuckIntents();
       if (id !== undefined && !tx.intentExists(id)) throw invalid("not_found");
-      const mine = stuck.filter((i) =>
-        id !== undefined
-          ? i.id === id
-          : i.runKey === key ||
-            `${prefixOf(project.projectKey)}-${rec(i.payload).issueNumber}`.toLowerCase() ===
-              key?.toLowerCase(),
-      );
+      const target = key === undefined ? null : parseTicketKey(project.projectKey, key);
+      const mine = stuck.filter((i) => {
+        if (id !== undefined) return i.id === id;
+        if (i.runKey === key) return true;
+        if (target === null) return false;
+        const runParsed = parseTicketKey(project.projectKey, i.runKey);
+        if (runParsed !== null && runParsed.number === target.number) return true;
+        return String(rec(i.payload).issueNumber) === String(target.number);
+      });
       const done = tx.requeueIntents(mine.map((i) => i.id));
       for (const intent of mine.filter((i) => done.includes(i.id)))
         tx.action(intent.runKey, "intent_retry", { intentId: intent.id, actor, actorKind });
@@ -1289,7 +1306,11 @@ export class LoopApiHandler {
     const results = await run;
     // The writes may have changed what the cards say: check them again on the next read.
     const kept = this.#eligibility.get(project.projectKey);
-    for (const key of keys) kept?.delete(key);
+    for (const key of keys) {
+      kept?.delete(key);
+      const parsed = parseTicketKey(project.projectKey, key);
+      if (parsed !== null) kept?.delete(parsed.shortKey);
+    }
     this.#eligibilityGeneration.set(
       project.projectKey,
       (this.#eligibilityGeneration.get(project.projectKey) ?? 0) + 1,
@@ -1323,14 +1344,13 @@ export class LoopApiHandler {
       setupFailure = failWord(error);
     }
     const results: LoopTicketResult[] = [];
-    const prefix = prefixOf(project.projectKey);
     for (const key of [...new Set(keys)]) {
       let result: LoopTicketResult;
       try {
         result =
           setup === null
             ? { key, status: "failed", reason: setupFailure }
-            : await this.#actOne(project, setup, prefix, verb, key, reason, actor, actorKind);
+            : await this.#actOne(project, setup, verb, key, reason, actor, actorKind);
       } catch (error) {
         result = { key, status: "failed", reason: failWord(error) };
       }
@@ -1343,18 +1363,16 @@ export class LoopApiHandler {
   async #actOne(
     project: ProjectApi,
     setup: Setup,
-    prefix: string,
     verb: LoopVerb,
     key: string,
     reason: string | undefined,
     actor: string,
     actorKind: string,
   ): Promise<LoopTicketResult> {
-    const match = /^(.+)-(\d+)$/.exec(key);
-    if (match === null || match[1]?.toLowerCase() !== prefix.toLowerCase())
-      return { key, status: "skipped", reason: "not_found" };
+    const parsed = parseTicketKey(project.projectKey, key);
+    if (parsed === null) return { key, status: "skipped", reason: "not_found" };
     if (verb === "to_backlog" || verb === "to_todo")
-      return this.#moveOne(project, setup, verb, key, Number(match[2]), reason, actor, actorKind);
+      return this.#moveOne(project, setup, verb, key, parsed.number, reason, actor, actorKind);
     const backlog = setup.columns.find((c) => c.stateType === "backlog");
     const todo = setup.columns.find((c) => c.stateType === "unstarted");
     const label = (name: string) => setup.labelIds.get(name.toLowerCase());
@@ -1371,7 +1389,7 @@ export class LoopApiHandler {
     // Read again just before writing: a person may have moved it since the board was read.
     let issue: Issue;
     try {
-      issue = await project.tracker.get(Number(match[2]));
+      issue = await project.tracker.get(parsed.number);
     } catch (error) {
       if (/not found|\b404\b/i.test(error instanceof Error ? error.message : ""))
         return { key, status: "skipped", reason: "not_found" };

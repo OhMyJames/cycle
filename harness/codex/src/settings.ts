@@ -1,5 +1,6 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/experimental/v2";
 import { META } from "@cycle/protocol";
+import { WORKSPACE_NETWORK } from "./sandbox.ts";
 import type { Model } from "./wire.generated.ts";
 export const modes = [
   {
@@ -66,7 +67,7 @@ export function turnPolicy(mode: Mode, writableRoots: string[] = []) {
       ? {
           type: "workspaceWrite",
           writableRoots,
-          networkAccess: false,
+          networkAccess: WORKSPACE_NETWORK,
           excludeTmpdirEnvVar: false,
           excludeSlashTmp: false,
         }

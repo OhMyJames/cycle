@@ -84,7 +84,7 @@ function ProvidersGroup({ location }: { location: LocationConfig }) {
   return (
     <>
       <ResourceGroup
-        lead={t("providers.lead", { location: location.name })}
+        lead={t("providers.lead")}
         items={list}
         error={read?.error}
         onRetry={() => void store.loadProviders(locationId)}
@@ -93,7 +93,6 @@ function ProvidersGroup({ location }: { location: LocationConfig }) {
           unreadable: t("providers.unreadable"),
           retry: t("providers.retry"),
           empty: t("providers.empty"),
-          emptyBody: t("providers.emptyBody"),
         }}
         add={{ label: t("providers.add"), onAdd: () => setEditing("new") }}
       >
@@ -475,6 +474,7 @@ function ProviderFormDialog(props: {
                       type="button"
                       data-variant="ghost"
                       disabled={rows.length === 1}
+                      focusableWhenDisabled
                       onClick={() => setRows((list) => list.filter((r) => r.key !== row.key))}
                     >
                       <CloseIcon />

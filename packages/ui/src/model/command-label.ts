@@ -216,6 +216,33 @@ const operands = (
 };
 
 /**
+ * sed's words: its scripts, however they are given (`-e S`, `-eS`, `-ne S`, `--expression=S`, `--expression S`), and
+ * the rest. In a bundle of short flags, `e`, `f` and `l` take the rest of it, or the next word.
+ */
+const sedOperands = (args: readonly string[]): { plain: string[]; patterns: string[] } => {
+  const plain: string[] = [];
+  const patterns: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === "--") {
+      plain.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg === "--expression") patterns.push(args[++i] ?? "");
+    else if (arg.startsWith("--expression=")) patterns.push(arg.slice("--expression=".length));
+    else if (arg === "--line-length" || arg === "--file") i++;
+    else if (/^-[A-Za-z]/.test(arg)) {
+      const flags = arg.slice(1);
+      const at = flags.search(/[efl]/);
+      if (at === -1) continue;
+      const value = at + 1 < flags.length ? flags.slice(at + 1) : (args[++i] ?? "");
+      if (flags[at] === "e") patterns.push(value);
+    } else if (arg === "-" || !arg.startsWith("-")) plain.push(arg);
+  }
+  return { plain, patterns };
+};
+
+/**
  * A flag given: a short one alone, with its value joined, or bundled with others (`-o`, `-ofile`, `-uo`), or a long one
  * alone or with its value (`--output`, `--output=file`).
  */
@@ -289,7 +316,7 @@ const foundOf = (words: readonly string[]): Found | undefined => {
         given(args, "f", "--file")
       )
         return undefined;
-      const { plain, patterns } = operands(args);
+      const { plain, patterns } = sedOperands(args);
       const scripts = patterns.length > 0 ? patterns : plain.slice(0, 1);
       if (
         scripts.length === 0 ||

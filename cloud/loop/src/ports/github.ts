@@ -41,7 +41,11 @@ const PrChecksViewSchema = z.object({
 
 type RollupEntry = z.infer<typeof RollupEntrySchema>;
 
-const classifyEntry = (name: string, entry: RollupEntry): CiCheckItem => {
+const classifyEntry = (
+  name: string,
+  entry: RollupEntry,
+  options: { allowSkippedOrNeutral?: boolean } = {},
+): CiCheckItem => {
   const detailsUrl = entry.detailsUrl ?? entry.targetUrl ?? null;
   const isStatusContext =
     entry.__typename === "StatusContext" ||
@@ -58,10 +62,55 @@ const classifyEntry = (name: string, entry: RollupEntry): CiCheckItem => {
   if (status !== "COMPLETED") {
     return { name, status: "pending", rawState: status || "PENDING", detailsUrl };
   }
-  if (conclusion === "SUCCESS") {
-    return { name, status: "passed", rawState: "SUCCESS", detailsUrl };
+  if (
+    conclusion === "SUCCESS" ||
+    (options.allowSkippedOrNeutral === true &&
+      (conclusion === "SKIPPED" || conclusion === "NEUTRAL"))
+  ) {
+    return { name, status: "passed", rawState: conclusion, detailsUrl };
   }
   return { name, status: "failed", rawState: conclusion || "UNKNOWN", detailsUrl };
+};
+
+/** How long after a push (or first observation of a head) a changing check count keeps CI pending. */
+export const CI_SETTLE_WINDOW_MS = 30_000;
+
+export type CiSettleOptions = {
+  /** Number of distinct checks seen on the previous poll for this head commit. */
+  previousCheckCount?: number | undefined;
+  /** Epoch ms when the commit was pushed (or first observed). */
+  pushedAtMs?: number | undefined;
+  /** Current epoch ms (defaults to Date.now()). */
+  nowMs?: number | undefined;
+  /** Window after `pushedAtMs` during which an unstable check count stays pending. */
+  windowMs?: number | undefined;
+};
+
+const isCheckCountSettling = (
+  currentCheckCount: number,
+  settle: CiSettleOptions | undefined,
+): boolean => {
+  if (settle === undefined) return false;
+  const windowMs = settle.windowMs ?? CI_SETTLE_WINDOW_MS;
+  if (windowMs <= 0) return false;
+  const nowMs = settle.nowMs ?? Date.now();
+  const inWindow =
+    settle.pushedAtMs === undefined ||
+    (nowMs >= settle.pushedAtMs && nowMs - settle.pushedAtMs < windowMs);
+  if (!inWindow) return false;
+  if (settle.previousCheckCount !== undefined) {
+    return settle.previousCheckCount !== currentCheckCount;
+  }
+  return settle.pushedAtMs !== undefined;
+};
+
+const countDistinctChecks = (view: z.infer<typeof PrChecksViewSchema>): number => {
+  const names = new Set<string>();
+  for (const entry of view.statusCheckRollup ?? []) {
+    const name = entry.name ?? entry.context;
+    if (name !== undefined && name !== "") names.add(name);
+  }
+  return names.size;
 };
 
 const isNewerEntry = (candidate: RollupEntry, current: RollupEntry): boolean => {
@@ -84,11 +133,12 @@ const isNewerEntry = (candidate: RollupEntry, current: RollupEntry): boolean => 
   return true;
 };
 
-/** Evaluates `gh pr view --json headRefOid,statusCheckRollup` output against the required CI checks. */
+/** Evaluates `gh pr view --json headRefOid,statusCheckRollup` output against required and head-reported CI checks. */
 export const evaluateCiStatus = (
   view: z.infer<typeof PrChecksViewSchema>,
   requiredChecks: readonly string[] = DEFAULT_CI_CHECKS,
   expectedHeadSha?: string,
+  settle?: CiSettleOptions,
 ): CiStatus => {
   const headSha = view.headRefOid ?? null;
   if (expectedHeadSha !== undefined && expectedHeadSha !== "" && headSha !== expectedHeadSha) {
@@ -119,20 +169,19 @@ export const evaluateCiStatus = (
     return classifyEntry(name, entry);
   });
 
-  // Any other reported check also counts (e.g. `build` only appears on deploy-path PRs): a missing one never waits,
-  // a skipped or neutral one is ignored, a running one waits, a failed one fails.
+  // Any other check reported on this head also counts (e.g. path-filtered `build`): an absent one never waits,
+  // SUCCESS / SKIPPED / NEUTRAL pass, an unfinished one waits, and a failure fails.
   const required = new Set(requiredChecks);
   for (const [name, entry] of latestByName) {
     if (required.has(name)) continue;
-    if (["SKIPPED", "NEUTRAL"].includes((entry.conclusion ?? "").toUpperCase())) continue;
-    const item = classifyEntry(name, entry);
-    if (item.status !== "passed") checks.push(item);
+    checks.push(classifyEntry(name, entry, { allowSkippedOrNeutral: true }));
   }
 
   const pending = checks.filter((c) => c.status === "pending");
   const failed = checks.filter((c) => c.status === "failed");
+  const settling = isCheckCountSettling(latestByName.size, settle);
   const state: CiCheckStatus =
-    pending.length > 0 ? "pending" : failed.length > 0 ? "failed" : "passed";
+    pending.length > 0 || settling ? "pending" : failed.length > 0 ? "failed" : "passed";
   return { state, headSha, checks, failed, pending };
 };
 
@@ -148,6 +197,27 @@ export const parseActionsUrl = (url: string | null): { runId?: string; jobId?: s
   };
 };
 
+type ObservedChecks = Map<string, { firstSeenAt: number; lastCount: number }>;
+
+/**
+ * In-memory LRU-like cap for per-head check counts used to detect late-starting workflows inside the settle window.
+ * Because this map is process-local and bounded, callers with a persisted wait timestamp (such as `ciWait.since`)
+ * should pass `sinceMs` so restarts or eviction still honor the post-push settle window.
+ */
+const MAX_OBSERVED_HEADS = 500;
+
+const recordObserved = (
+  observed: ObservedChecks,
+  key: string,
+  entry: { firstSeenAt: number; lastCount: number },
+): void => {
+  if (observed.size >= MAX_OBSERVED_HEADS && !observed.has(key)) {
+    const oldest = observed.keys().next().value;
+    if (oldest !== undefined) observed.delete(oldest);
+  }
+  observed.set(key, entry);
+};
+
 /**
  * Reads CI status for a pull request using `gh pr view` with `deliverEnv` (only allowlisted GitHub/git credentials).
  */
@@ -155,10 +225,14 @@ const readCiStatus = async (input: {
   prRef: string;
   requiredChecks?: readonly string[] | undefined;
   expectedHeadSha?: string | undefined;
+  sinceMs?: number | undefined;
   exec: Exec;
   cwd: string;
   env: Record<string, string | undefined>;
   timeoutMs: number;
+  observedChecks: ObservedChecks;
+  now?: () => number;
+  settleWindowMs?: number;
 }): Promise<ReadCiStatusResult> => {
   const done = await input.exec(
     ["gh", "pr", "view", input.prRef, "--json", "headRefOid,statusCheckRollup"],
@@ -181,14 +255,49 @@ const readCiStatus = async (input: {
       error: `gh pr view 返回无法解析的 JSON：${error instanceof Error ? error.message : String(error)}`,
     };
   }
-  return {
-    ok: true,
-    status: evaluateCiStatus(
-      parsed,
-      input.requiredChecks ?? DEFAULT_CI_CHECKS,
-      input.expectedHeadSha,
-    ),
-  };
+  const required = input.requiredChecks ?? DEFAULT_CI_CHECKS;
+  const observed = input.observedChecks;
+  const nowMs = (input.now ?? Date.now)();
+  const sinceMs =
+    input.sinceMs !== undefined && Number.isFinite(input.sinceMs) ? input.sinceMs : undefined;
+  const headSha = parsed.headRefOid ?? null;
+  if (
+    input.expectedHeadSha !== undefined &&
+    input.expectedHeadSha !== "" &&
+    headSha !== input.expectedHeadSha
+  ) {
+    const expectedKey = `${input.prRef}@${input.expectedHeadSha}`;
+    if (!observed.has(expectedKey)) {
+      recordObserved(observed, expectedKey, { firstSeenAt: sinceMs ?? nowMs, lastCount: 0 });
+    }
+    return {
+      ok: true,
+      status: evaluateCiStatus(parsed, required, input.expectedHeadSha),
+    };
+  }
+  const key = headSha !== null ? `${input.prRef}@${headSha}` : null;
+  const prev = key !== null ? observed.get(key) : undefined;
+  const pushedAtMs = sinceMs ?? prev?.firstSeenAt;
+  const status = evaluateCiStatus(
+    parsed,
+    required,
+    input.expectedHeadSha,
+    pushedAtMs !== undefined
+      ? {
+          ...(prev !== undefined ? { previousCheckCount: prev.lastCount } : {}),
+          pushedAtMs,
+          nowMs,
+          windowMs: input.settleWindowMs ?? CI_SETTLE_WINDOW_MS,
+        }
+      : undefined,
+  );
+  if (key !== null) {
+    recordObserved(observed, key, {
+      firstSeenAt: pushedAtMs ?? nowMs,
+      lastCount: countDistinctChecks(parsed),
+    });
+  }
+  return { ok: true, status };
 };
 
 const PrStateViewSchema = z.object({ state: z.enum(["OPEN", "CLOSED", "MERGED"]) });
@@ -559,6 +668,35 @@ const findUrl = (text: string): string | undefined =>
     .find((line) => /^https:\/\/\S+$/.test(line.trim()))
     ?.trim();
 
+const PR_URL_SEGMENT = /^[A-Za-z0-9._-]+$/;
+
+const parsePrUrl = (url: string): { owner: string; repo: string; number: string } | null => {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  const match = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/([1-9]\d*)\/?$/);
+  if (match === null) return null;
+  const [, owner, repo, number] = match;
+  if (
+    owner === undefined ||
+    repo === undefined ||
+    number === undefined ||
+    owner === "." ||
+    owner === ".." ||
+    repo === "." ||
+    repo === ".." ||
+    !PR_URL_SEGMENT.test(owner) ||
+    !PR_URL_SEGMENT.test(repo)
+  ) {
+    return null;
+  }
+  return { owner, repo, number };
+};
+
 const OPEN_PR_LIMIT = 1000;
 
 /** The forge over `gh`: isolated cwd/env and `--repo` when configured, with outbound secret redaction (CYC-478). */
@@ -568,8 +706,11 @@ export const githubForge = (deps: {
   repo?: string;
   stateDir?: string;
   onRedact?: (kinds: SecretKind[]) => void;
+  now?: () => number;
+  ciSettleWindowMs?: number;
 }): Forge => {
-  const { exec, env, repo, stateDir, onRedact } = deps;
+  const { exec, env, repo, stateDir, onRedact, now, ciSettleWindowMs } = deps;
+  const observedChecks: ObservedChecks = new Map();
   const ghExec: Exec = (argv, options) => {
     // `gh api` takes no `--repo`; its callers put the repository in the path.
     const withRepo =
@@ -602,15 +743,16 @@ export const githubForge = (deps: {
     onRedact?.(redacted.kinds);
     return redacted.text;
   };
+  const prFor = async (at: At, branch: string): Promise<{ ok: true; url: string } | Failed> => {
+    const done = await run(at, ["gh", "pr", "view", branch, "--json", "url", "--jq", ".url"]);
+    const url = findUrl(done.output);
+    if (done.timedOut || done.code !== 0 || url === undefined) {
+      return rawFailed("gh pr view", done);
+    }
+    return { ok: true, url };
+  };
   return {
-    async prFor(at, branch) {
-      const done = await run(at, ["gh", "pr", "view", branch, "--json", "url", "--jq", ".url"]);
-      const url = findUrl(done.output);
-      if (done.timedOut || done.code !== 0 || url === undefined) {
-        return rawFailed("gh pr view", done);
-      }
-      return { ok: true, url };
-    },
+    prFor,
     async createPr(at, input) {
       const body = sanitizeFile(input.bodyPath);
       const title = sanitizeText(input.title);
@@ -638,32 +780,56 @@ export const githubForge = (deps: {
       }
     },
     async editPr(at, pr, input) {
+      const ref = pr.trim();
+      if (ref === "") return { ok: false, error: "PR 地址或引用为空，无法更新 PR。" };
+      let url = ref;
+      if (!ref.includes("://")) {
+        const found = await prFor(at, ref);
+        if (!found.ok) {
+          const detail = found.error.trim();
+          return {
+            ok: false,
+            error:
+              detail !== ""
+                ? `无法获取 PR 地址（${ref}）：${detail}`
+                : `无法获取 PR 地址（${ref}）。`,
+          };
+        }
+        url = found.url;
+      }
+      const target = parsePrUrl(url);
+      if (target === null) return { ok: false, error: `无法解析 PR 地址：${url}` };
       const body = sanitizeFile(input.bodyPath);
       const title = sanitizeText(input.title);
       try {
         const done = await run(at, [
           "gh",
-          "pr",
-          "edit",
-          pr,
-          "--title",
-          title,
-          "--body-file",
-          body.path,
+          "api",
+          "-X",
+          "PATCH",
+          `repos/${target.owner}/${target.repo}/pulls/${target.number}`,
+          "-f",
+          `title=${title}`,
+          "-F",
+          `body=@${body.path}`,
         ]);
-        return done.timedOut || done.code !== 0 ? rawFailed("gh pr edit", done) : { ok: true };
+        return done.timedOut || done.code !== 0 ? rawFailed("gh api", done) : { ok: true };
       } finally {
         if (body.temp !== null) rmSync(body.temp, { force: true });
       }
     },
     prState: (at, pr) => readPrState({ prRef: pr, exec: ghExec, ...base(at) }),
     prMergeStatus: (at, pr) => readPrMergeStatus({ prRef: pr, exec: ghExec, ...base(at) }),
-    ciStatus: (at, pr, headSha, required) =>
+    ciStatus: (at, pr, headSha, required, options) =>
       readCiStatus({
         prRef: pr,
         requiredChecks: required,
         expectedHeadSha: headSha,
+        sinceMs: options?.sinceMs,
         exec: ghExec,
+        observedChecks,
+        ...(now !== undefined ? { now } : {}),
+        ...(ciSettleWindowMs !== undefined ? { settleWindowMs: ciSettleWindowMs } : {}),
         ...base(at),
       }),
     failedLogs: (at, failed, maxLogChars) =>

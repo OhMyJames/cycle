@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { attach, JsonlLogStore, type LogRecord } from "../src/index.ts";
 import { eachTempDir } from "./support.ts";
 
@@ -9,6 +9,32 @@ eachTempDir((made) => {
 
 const open = () => new JsonlLogStore({ dir }).open("s1");
 const seqs = (records: LogRecord[]) => records.map((r) => r.seq);
+
+test("attaching at the tail needs no history scan and keeps records written during the snapshot", async () => {
+  const log = await open();
+  await log.append({ kind: "update", data: 1 });
+  const read = spyOn(log, "read");
+  const seen: number[] = [];
+  try {
+    await attach(
+      log,
+      1,
+      (r) => {
+        seen.push(r.seq);
+      },
+      async (seq) => {
+        expect(seq).toBe(1);
+        await log.append({ kind: "update", data: 2 });
+      },
+    );
+    await log.append({ kind: "update", data: 3 });
+    expect(seen).toEqual([2, 3]);
+    expect(read).not.toHaveBeenCalled();
+  } finally {
+    read.mockRestore();
+    await log.close();
+  }
+});
 
 test("replays everything after a point, then the live records", async () => {
   const log = await open();

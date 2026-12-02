@@ -4,7 +4,7 @@
 //
 // A workspace is a folder on one location: `(locationId, cwd)` (docs/desktop.md). The sidebar shows one at a time.
 import type { AgentInfo, SessionSummary } from "./api.ts";
-import { viewKey } from "./store/store.ts";
+import { viewKey } from "./store/state.ts";
 
 /** How many of a workspace's older sessions show before "Show more". */
 export const PER_WORKSPACE = 20;

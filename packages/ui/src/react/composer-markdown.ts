@@ -8,8 +8,8 @@ import {
 } from "@lexical/markdown";
 import { HeadingNode, QuoteNode } from "@lexical/rich-text";
 import { $nodesOfType, createEditor, type LexicalEditor, TextNode } from "lexical";
-import { mentionText, wordAt } from "./draft.ts";
-import { $createMentionNode, MentionNode } from "./react/mention-node.tsx";
+import { mentionText, wordAt } from "../draft.ts";
+import { $createMentionNode, MentionNode } from "./mention-node.tsx";
 
 /** What the document is made of. No links: a link is typed as text, and sent as text. */
 export const NODES = [HeadingNode, QuoteNode, ListNode, ListItemNode, CodeNode, MentionNode];

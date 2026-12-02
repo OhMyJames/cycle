@@ -75,11 +75,7 @@ export function PluginsSection({ location }: { location: LocationConfig }) {
       {agents.length > 1 ? (
         <PageGroup>
           <PageRows>
-            <PageRow
-              label={t("plugins.agent")}
-              labelId={label}
-              description={t("plugins.agent.description")}
-            >
+            <PageRow label={t("plugins.agent")} labelId={label}>
               <Select
                 items={agents.map((id) => ({ value: id, label: nameOf(id) }))}
                 value={agentId}
@@ -231,7 +227,7 @@ function Installed({ location, agentId, words, onChanged }: SectionProps) {
     <>
       <ResourceGroup
         title={t("plugins.installed.title")}
-        lead={t("plugins.lead", words)}
+        lead={t("plugins.lead")}
         items={list}
         error={read?.error}
         onRetry={() => void store.loadPlugins(locationId, agentId)}
@@ -735,7 +731,6 @@ function Sources({
   return (
     <PageGroup
       title={t("plugins.sources.title")}
-      lead={t("plugins.sources.lead")}
       action={
         <div data-slot="row">
           <Button data-variant="ghost" disabled={refreshing} onClick={() => void refresh()}>

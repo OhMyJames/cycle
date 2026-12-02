@@ -313,11 +313,7 @@ function LanguageGroup() {
   return (
     <PageGroup>
       <PageRows>
-        <PageRow
-          label={t("settings.language")}
-          labelId={label}
-          description={t("settings.language.description")}
-        >
+        <PageRow label={t("settings.language")} labelId={label}>
           <Select
             items={items}
             value={preferences.language}
@@ -525,11 +521,7 @@ function AppearanceSection() {
     <PageGroup>
       <PageRows>
         {preferences !== undefined ? (
-          <PageRow
-            label={t("settings.theme")}
-            labelId={themeLabel}
-            description={t("settings.theme.description")}
-          >
+          <PageRow label={t("settings.theme")} labelId={themeLabel}>
             <SegmentedControl
               aria-labelledby={themeLabel}
               value={preferences.theme}
@@ -547,11 +539,7 @@ function AppearanceSection() {
             </SegmentedControl>
           </PageRow>
         ) : null}
-        <PageRow
-          label={t("codeTheme.label")}
-          labelId={label}
-          description={t("settings.codeTheme.description")}
-        >
+        <PageRow label={t("codeTheme.label")} labelId={label}>
           <Select
             items={CODE_THEMES.map((theme) => ({ value: theme.id, label: theme.label }))}
             value={current}
@@ -590,7 +578,6 @@ function LocationsSection(props: SettingsPageProps) {
   const { t } = useI18n();
   return (
     <PageGroup
-      lead={t("settings.locations.lead")}
       action={
         <Button data-variant="outline" onClick={props.onAddLocation}>
           {t("location.add")}

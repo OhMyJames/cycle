@@ -3,6 +3,7 @@ import { type DocJob, META, type QueueEntry, type QueueReason } from "@cycle/pro
 import type { AgentLink } from "./agent-link.ts";
 import type { SessionEntry } from "./index-file.ts";
 import type { SessionLog } from "./log/types.ts";
+import { PromptQueue } from "./prompt-queue.ts";
 
 /** A client connection, as far as a session needs to know it. */
 export type ClientConn = {
@@ -34,7 +35,6 @@ export type Pending = {
   answer: (response: unknown) => unknown;
   /** What clients are asked, with the daemon's session id. */
   params: Record<string, unknown>;
-  settled: boolean;
   /** Clients that have been asked, so none is asked twice. */
   asked: Set<Attachment>;
   resolve: (outcome: unknown) => void;
@@ -55,6 +55,7 @@ export class Session {
   agentState: "running" | "idle" | "requires_action" = "idle";
   /** The turn in progress has a turn end on record (the agent's, or the daemon's for a failure): a second is not written. */
   turnEnded = true;
+  turnGeneration = 0;
   readonly pending = new Map<string, Pending>();
   /**
    * The comment on a document that the turn in progress is the agent's answer to (docs/protocol.md §8 "文档批注"), and
@@ -76,7 +77,8 @@ export class Session {
    */
   promptSuggestions: boolean | undefined;
   /** Prompts sent while the agent was working, oldest first (docs/protocol.md §8). */
-  queue: QueueEntry[] = [];
+  readonly queue = new PromptQueue();
+  queueIndexed: Promise<boolean> = Promise.resolve(true);
   /** Why the queue is being held for a client to attach, when it was to be handed back and none was there. */
   heldReason: QueueReason | undefined;
   readonly returns = new Map<
@@ -84,7 +86,38 @@ export class Session {
     { returned: QueueEntry[]; reason: QueueReason; durable: boolean }
   >();
   returnOwner: { conn: ClientConn; id: string; acknowledging: boolean } | undefined;
-  readonly attachments = new Set<Attachment>();
+  readonly #attachments = new Set<Attachment>();
+
+  get attachments(): ReadonlySet<Attachment> {
+    return this.#attachments;
+  }
+
+  attach(conn: ClientConn, now: number): Attachment {
+    this.disconnect(conn, now);
+    const attachment: Attachment = { conn, ready: false, detach: () => {} };
+    this.#attachments.add(attachment);
+    this.lastActive = now;
+    return attachment;
+  }
+
+  detach(attachment: Attachment): void {
+    if (this.#attachments.delete(attachment)) attachment.detach();
+  }
+
+  disconnect(conn: ClientConn, now: number): void {
+    for (const attachment of this.#attachments) {
+      if (attachment.conn !== conn) continue;
+      this.detach(attachment);
+      this.lastActive = now;
+    }
+  }
+
+  beginTurn(): void {
+    this.turnGeneration++;
+    this.agentState = "running";
+    this.turnEnded = false;
+    this.turnDoc = undefined;
+  }
   #requests = 0;
   /**
    * True while the agent is being asked to resume the session. ACP v2 has it send its current
@@ -291,8 +324,14 @@ export class Session {
 
   status(): SessionStatus {
     if (this.pending.size > 0) return "requires_action";
-    if (this.link === undefined && this.starting === undefined) return "stopped";
+    if (this.agentState === "idle" && this.link === undefined && this.starting === undefined)
+      return "stopped";
     return this.agentState;
+  }
+
+  busy(): boolean {
+    const status = this.status();
+    return status === "running" || status === "requires_action";
   }
 
   /** The state as ACP's `state_update` names it: a stopped session is idle. */

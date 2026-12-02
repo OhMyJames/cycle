@@ -6,7 +6,7 @@ import type {
   ConnectorInfo,
   ConnectorProblem,
 } from "../api.ts";
-import { answered, messageOf, type StoreKit } from "./core.ts";
+import { answered, readInto, type StoreKit } from "./core.ts";
 
 type Problem = { problem: ConnectorProblem; message?: string };
 
@@ -23,20 +23,10 @@ export class ConnectorsSlice {
   }
 
   /** Reads the location's connectors into the state; why it could not is kept there too. */
-  load = async (locationId: string): Promise<void> => {
-    try {
-      const list = await this.#kit.bridge.listConnectors(locationId);
-      this.#kit.set((s) => ({ connectors: { ...s.connectors, [locationId]: { list } } }));
-    } catch (error) {
-      this.#kit.set((s) => ({
-        connectors: {
-          ...s.connectors,
-          // What was read before stays on screen under the error: it is still the last that is known.
-          [locationId]: { ...s.connectors[locationId], error: messageOf(error) },
-        },
-      }));
-    }
-  };
+  load = (locationId: string): Promise<void> =>
+    readInto(this.#kit, "connectors", locationId, async () => ({
+      list: await this.#kit.bridge.listConnectors(locationId),
+    }));
 
   /** One connector as an answer gave it, in place: the list is right before the change event reads it again. */
   #put(locationId: string, connector: ConnectorInfo): void {

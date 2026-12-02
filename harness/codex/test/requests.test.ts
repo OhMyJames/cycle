@@ -3,9 +3,10 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { client, methods, type SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
-import { createAdapter, cycleWritableSubpaths, effectiveDenyRead } from "../src/agent.ts";
+import { createAdapter } from "../src/agent.ts";
 import { elicitationAnswer, questionAnswers, questionForm } from "../src/ask.ts";
 import { planWindowsOf } from "../src/plan-usage.ts";
+import { cycleWritableSubpaths, effectiveDenyRead } from "../src/sandbox.ts";
 
 /** What the adapter sent the fake app-server: read back from its log, in the shapes these tests look at. */
 type Sent = {
@@ -557,17 +558,21 @@ test("the session's variables go to Codex's commands through the thread's config
     await open();
     const starts = (await messages()).filter((m) => m.method === "thread/start");
     // A key per variable, merged into the person's own policy rather than replacing it.
-    expect(starts[0]?.params.config).toEqual({
+    expect(starts[0]?.params.config).toMatchObject({
       "shell_environment_policy.set.DATABASE_URL": "postgres://db",
       "shell_environment_policy.set.MY_API_KEY": "k",
     });
-    expect(starts[1]?.params).not.toHaveProperty("config");
+    // Without them the thread's config is the permission profile alone.
+    expect(Object.keys(starts[1]?.params.config as object).sort()).toEqual([
+      "default_permissions",
+      "permissions",
+    ]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("the files kept from Codex are denied in the thread's permission profile, which stands in place of a sandbox, in the modes that are workspace-write", async () => {
+test("every thread runs in Cycle's permission profile, which stands in place of a sandbox, with the files kept from Codex denied in it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cycle-codex-deny-"));
   const secret = join(dir, "secrets.env");
   await writeFile(secret, "KEY='v'\n");
@@ -602,6 +607,7 @@ test("the files kept from Codex are denied in the thread's permission profile, w
       permissions: {
         cycle: {
           extends: ":workspace",
+          network: { enabled: true },
           filesystem: { "/extra": "write", [secret]: "none" },
         },
       },
@@ -609,8 +615,18 @@ test("the files kept from Codex are denied in the thread's permission profile, w
     // Codex ignores a profile when the thread also names a sandbox.
     expect(starts[0]?.params).not.toHaveProperty("sandbox");
     expect(starts[0]?.params).toMatchObject({ approvalPolicy: "on-request" });
-    expect(starts[1]?.params.sandbox).toBe("workspace-write");
-    expect(starts[1]?.params).not.toHaveProperty("config");
+    // Nothing to deny and no `.agents`: the same profile still, so the network is the same.
+    expect(starts[1]?.params).not.toHaveProperty("sandbox");
+    expect(starts[1]?.params.config).toEqual({
+      default_permissions: "cycle",
+      permissions: {
+        cycle: {
+          extends: ":workspace",
+          network: { enabled: true },
+          filesystem: { "/extra": "write" },
+        },
+      },
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -680,6 +696,7 @@ test("when <cwd>/.agents exists, the workspace profile unlocks only .agents/work
       permissions: {
         cycle: {
           extends: ":workspace",
+          network: { enabled: true },
           filesystem: {
             [join(realRepo, ".agents", "worktree")]: "write",
             [join(realRepo, ".agents", "notes")]: "write",
@@ -733,10 +750,12 @@ test("a session plugin is turned on for its thread only, one key each; a bad one
     );
     const starts = (await messages()).filter((m) => m.method === "thread/start");
     // A key of its own: a `plugins` table would replace the person's own for the thread.
-    expect(starts[0]?.params.config).toEqual({
+    expect(starts[0]?.params.config).toMatchObject({
       "plugins.cycle-shape@cycle-session.enabled": true,
     });
-    expect(starts[1]?.params).not.toHaveProperty("config");
+    expect(starts[1]?.params.config).not.toHaveProperty(
+      "plugins.cycle-shape@cycle-session.enabled",
+    );
     expect(starts).toHaveLength(2);
   } finally {
     await rm(dir, { recursive: true, force: true });

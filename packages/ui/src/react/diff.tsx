@@ -238,12 +238,7 @@ function SessionView({
       {conversation === undefined ? (
         <StateBlock tone="loading" size="inline" title={t("overview.loading")} />
       ) : turns.length === 0 ? (
-        <StateBlock
-          tone="empty"
-          size="inline"
-          title={t("diff.session.empty")}
-          body={t("diff.session.emptyBody")}
-        />
+        <StateBlock tone="empty" size="inline" title={t("diff.session.empty")} />
       ) : (
         turns.map((turn) => (
           <TurnSection

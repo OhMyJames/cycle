@@ -4,10 +4,8 @@
 
 import type {
   AgentApp,
-  ContentBlock,
   NewSessionRequest,
   NewSessionResponse,
-  PromptResponse,
 } from "@agentclientprotocol/sdk/experimental/v2";
 import type {
   AgentAuthMode,
@@ -15,9 +13,7 @@ import type {
   AgentRuntimePatchValue,
   AgentSetupSnapshot,
   DaemonUpdateState,
-  DocJob,
   PlanUsage,
-  QueueEntry,
   QueueReason,
 } from "@cycle/protocol";
 import type { z } from "zod";
@@ -37,9 +33,10 @@ import type { PluginService } from "../plugins.ts";
 import type { ModelProviders } from "../providers.ts";
 import type { SearchIndex } from "../search.ts";
 import type { Attachment, ClientConn, Pending, Session } from "../session.ts";
-import type { AgentHome } from "../storage.ts";
+import type { AgentHome, CacheRemovals } from "../storage.ts";
 import type { Terminals } from "../terminals.ts";
 import type { FolderTrust } from "../trust-file.ts";
+import type { TurnScheduler } from "../turn-scheduler.ts";
 import type { WorktreeExecTracker } from "../worktree-exec.ts";
 
 export type Core = {
@@ -48,6 +45,7 @@ export type Core = {
   /** Where the daemon keeps its data, and each agent's home as it gives it (docs/protocol.md §16 "本地存储"). */
   readonly dataDir: string;
   readonly agentHomes: () => AgentHome[];
+  readonly cacheRemovals: CacheRemovals;
   readonly log: Logger;
   readonly agents: ReadonlyMap<string, AgentDefinition>;
   readonly store: LogStore;
@@ -81,6 +79,8 @@ export type Core = {
   definition(id: string): AgentDefinition;
   /** A loaded session, loading it if it is not yet; `RESOURCE_NOT_FOUND` for none. */
   session(sessionId: string): Promise<Session>;
+  /** Whether a session is currently mid-load from disk. */
+  isLoading(sessionId: string): boolean;
   /** A session's folder, from the index: nothing of the session needs loading to read in it. */
   cwdOf(sessionId: string): string;
   /** Follows what is written to a session's log, for what the list shows of it. */
@@ -89,7 +89,8 @@ export type Core = {
   startAgent(
     session: Session,
     create: NewSessionRequest,
-  ): Promise<{ link: AgentLink; created: NewSessionResponse | undefined }>;
+  ): Promise<{ link: AgentLink; created: NewSessionResponse | undefined; generation: number }>;
+  publishSession(session: Session, generation: number): void;
   /** The session's agent, started if it is not running. */
   ensureAgent(session: Session): Promise<AgentLink>;
   /** Lets go of the oldest agents started ahead of a prompt, past their agent's `maxAhead`. */
@@ -106,19 +107,7 @@ export type Core = {
   changed(): void;
 
   // ---- turns and the queue ----
-  /** Gives a prompt to the agent as a new turn. */
-  send(session: Session, prompt: ContentBlock[]): Promise<PromptResponse>;
-  /** Gives a prompt to the running turn; undefined when the agent cannot take it. */
-  steer(session: Session, prompt: ContentBlock[]): Promise<PromptResponse | undefined>;
-  /** A prompt that could not be given to the agent: the turn ends in failure, on record. */
-  promptFailed(session: Session, error: unknown): void;
-  /** Writes the queue as it is now; whether it is on record. */
-  publishQueue(
-    session: Session,
-    back?: { returnId: string; returned: QueueEntry[]; reason: QueueReason },
-  ): Promise<boolean>;
-  /** A comment on a document whose prompt will not run: the document is told so (docs/protocol.md §8 "文档批注"). */
-  abandonDoc(session: Session, job: DocJob): void;
+  readonly turns: Pick<TurnScheduler, "submit" | "dequeue" | "docFailures">;
   /** Hands everything waiting back to the clients. */
   returnQueue(session: Session, reason: QueueReason, force?: boolean): void;
   /** Whether the daemon is draining for an update: no new turn starts. */

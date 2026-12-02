@@ -186,11 +186,7 @@ function LocationChoice({
   return (
     <PageGroup>
       <PageRows>
-        <PageRow
-          label={t("connectors.location")}
-          labelId={label}
-          description={t("connectors.location.description")}
-        >
+        <PageRow label={t("connectors.location")} labelId={label}>
           <Select
             items={locations.map((e) => ({ value: e.id, label: e.name }))}
             value={value}
@@ -287,7 +283,6 @@ function McpSection({ location }: ConnectorsSectionProps) {
           unreadable: t("connectors.unreadable"),
           retry: t("connectors.retry"),
           empty: t("connectors.empty"),
-          emptyBody: t("connectors.emptyBody"),
         }}
         add={{ label: t("connectors.add"), onAdd: () => setEditing("new") }}
         status={

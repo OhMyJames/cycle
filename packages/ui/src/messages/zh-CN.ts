@@ -19,7 +19,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "notice.connecting": "正在连接 {location}…",
   "notice.draftKept": "草稿会保留。",
   "session.awayIncompatible":
-    "{location} 未连接：那里的 Cycle 与本应用的协议不同。它的提示里写了要更新哪一边。",
+    "{location} 未连接：那里的 Cycle 协议不同。它的提示里写了要更新哪一边。",
   "session.awayBecause": "{location} 未连接：{reason}",
   "session.awayBanner": "{location} 未连接。这是它断开时会话的样子。",
   "defaults.reading": "正在读取默认设置…",
@@ -48,12 +48,11 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "browser.back": "后退",
   "browser.forward": "前进",
   "browser.empty": "预览本机上的页面",
-  "browser.empty.body": "输入开发服务器的地址,例如 localhost:3000。",
+  "browser.empty.body": "输入地址，例如 localhost:3000。",
   "browser.failed": "页面没有加载出来",
-  "browser.failed.body": "确认开发服务器已经在运行,然后再打开一次地址。",
+  "browser.failed.body": "确认开发服务器在运行。",
   "browser.refused": "这里只能打开 localhost",
-  "browser.refused.body":
-    "请使用 localhost、127.0.0.1 或 [::1]。其他网站不会被打开,你在别处的登录状态也不会带进来。",
+  "browser.refused.body": "请使用 localhost、127.0.0.1 或 [::1]。你在别处的登录不会带进来。",
   "panel.tab.browser": "浏览器",
   "diff.view": "比较什么",
   "diff.view.session": "本会话",
@@ -61,9 +60,8 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "diff.expandAll": "展开全部文件",
   "diff.collapseAll": "折叠全部文件",
   "diff.wrap": "长行换行",
-  "diff.session.scope": "agent 用文件工具做的编辑，最近的一轮在前。命令造成的改动不在其中。",
+  "diff.session.scope": "只有 agent 用文件工具做的编辑，命令造成的改动不在这里。",
   "diff.session.empty": "这个会话还没有编辑",
-  "diff.session.emptyBody": "agent 编辑或写入的文件会按轮次列在这里。",
   "diff.turn.untitled": "没有文字的一轮",
   "diff.noPath": "agent 没有给出文件名",
   "diff.status.created": "新建",
@@ -81,8 +79,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "diff.workspace.notGit": "这个文件夹不在 git 仓库里",
   "diff.workspace.notGitBody": "工作区视图和最近一次提交比较。本会话的编辑在“本会话”里。",
   "diff.workspace.untrusted": "这个仓库没有被信任",
-  "diff.workspace.untrustedBody":
-    "git 会读取仓库自己的设置，所以 Cycle 只在你信任的文件夹里运行它。在工作区菜单里信任 {folder}，就能在这里比较。",
+  "diff.workspace.untrustedBody": "在工作区菜单里信任 {folder}，就能在这里比较。",
   "diff.workspace.against": "对比提交 {commit}",
   "diff.workspace.noCommit": "还没有提交：所有文件都是新的",
   "diff.workspace.checkAgain": "重新检查",
@@ -222,7 +219,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "empty.startSession": "新建会话",
   "app.starting": "正在启动…",
   "location.connecting": "正在连接这个工作位置…",
-  "location.incompatible": "那里的 Cycle 与本应用的协议不同。它的提示里写了要更新哪一边。",
+  "location.incompatible": "那里的 Cycle 协议不同。它的提示里写了要更新哪一边。",
   "location.notConnected": "未连接到这个工作位置。",
   "location.connectAgain": "重新连接",
 
@@ -293,10 +290,8 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "composer.drop": "把图片拖到这里以附加",
   "composer.continue.context": "这段对话已经很长，每次回复都要把全部内容再发一遍。",
   "composer.continue.idle": "这个会话已经闲置了一阵，下一条回复要把整段对话按全价再发一遍。",
-  "composer.continue.high_ratio":
-    "这段对话已占满模型窗口的大部分，建议在回复变慢或被迫压缩之前，在新会话中继续。",
-  "composer.continue.repeated_compaction":
-    "这段对话已经压缩过多次，在新会话中继续比再压缩一次更好。",
+  "composer.continue.high_ratio": "这段对话已占满模型窗口的大部分，请在新会话中继续。",
+  "composer.continue.repeated_compaction": "这段对话已经压缩过多次，请在新会话中继续。",
   "composer.continue.action": "在新会话中继续",
   "composer.dropFiles": "把文件拖到这里以附加",
   "composer.problem.type": "{name} 不是 PNG、JPEG、GIF 或 WebP 图片。",
@@ -374,9 +369,9 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
 
   // 排队的消息
   "composer.queued.label": "排队的消息",
-  "composer.updating": "Cycle 正在更新，正在运行的任务结束后重启；现在发的消息会在重启后发出。",
+  "composer.updating": "Cycle 会在运行中的任务结束后重启更新，现在发的消息在重启后发出。",
   "composer.updating.until":
-    "Cycle 正在更新，正在运行的任务结束后重启，最迟 {time}；现在发的消息会在重启后发出。",
+    "Cycle 会在运行中的任务结束后重启更新，最迟 {time}；现在发的消息在重启后发出。",
   "composer.queued.tag": "排队中",
   "composer.queued.edit": "编辑排队的消息：{preview}",
   "composer.queued.editShort": "编辑",
@@ -580,7 +575,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "step.elapsedMinutesSeconds": "{minutes} 分 {seconds} 秒",
   "session.settings": "会话设置",
   "session.display": "展示模式",
-  "session.display.description": "只影响这个会话在这里怎么显示，不发给 agent。",
   "session.display.normal": "普通",
   "session.display.normal.description": "显示 agent 说的和做的，不显示思考过程。",
   "session.display.detailed": "详细",
@@ -628,7 +622,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   // 文件夹信任
   "trust.title": "信任这个文件夹？",
   "trust.description":
-    "{location} 会运行这个文件夹自己的设置里写的东西：hooks，以及 .mcp.json 里的服务器和 helper。只有信任里面的内容时才信任它。它里面的文件夹跟随这个选择。",
+    "{location} 会运行这个文件夹里设置的 hooks 和 .mcp.json 服务器。只有信任其内容时才信任它；里面的文件夹跟随这个选择。",
   "trust.startTrusted": "信任并开始",
   "trust.startUntrusted": "不信任，直接开始",
   "trust.back": "返回",
@@ -688,12 +682,10 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.timeline.kind.research": "调研",
   "loop.timeline.searchPlaceholder": "按工单号或步骤筛选…",
   "loop.timeline.empty.title": "暂无 Loop 动态",
-  "loop.timeline.empty.body": "Loop 的工单推进、规划轮次与各步会话将按时间轴展示在这里。",
   "loop.timeline.noMatch.title": "没有匹配的记录",
   "loop.timeline.noMatch.body": "可以放宽状态、类型或搜索条件再看。",
   "loop.timeline.clearFilters": "清除筛选",
   "loop.timeline.error.title": "无法读取时间轴",
-  "loop.timeline.error.body": "Loop 服务没有返回这个项目的进展记录。",
   "loop.timeline.loadMore": "显示更多",
   "loop.timeline.openSession": "打开会话",
   "loop.timeline.sessionPanel": "会话",
@@ -742,7 +734,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.backlog.empty": "需求池里没有工单",
   "loop.epics.empty": "当前看板没有 Epic",
   "loop.offline.title": "Loop 服务没有运行",
-  "loop.offline.body": "在这台电脑上启动它，就能看到它的项目。下面是它上次有的项目。",
+  "loop.offline.body": "在这台电脑上启动它。下面是它上次的项目。",
   "loop.offline.note": "离线",
   "loop.run.running": "运行中",
   "loop.run.idle": "未运行",
@@ -815,6 +807,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.fail.forbidden": "没有改动：itsaplan 不接受 Loop 做这件事。",
   "loop.fail.conflict": "没有改动：工单在这期间被改过。请重新读取看板。",
   "loop.fail.not_allowed": "没有改动：工单已不在原来的位置。请重新读取看板。",
+  "loop.fail.not_found": "没有改动：没有找到这张工单。请重新读取看板。",
   "loop.fail.invalid_verify": "没有改动：有验证命令不在 Loop 的允许清单里。",
   "loop.fail.offline": "没有改动：连不上 itsaplan。检查网络后再试。",
   "loop.fail.refused": "没有改动：itsaplan 拒绝了这次修改。",
@@ -921,8 +914,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.run.sessionMissing": "已连接的工作位置里找不到这个会话。",
   "loop.run.cancel": "取消本轮",
   "loop.run.cancelTitle": "取消 {id} 的当前回合？",
-  "loop.run.cancelBody":
-    "这会中断正在执行的 agent 回合，方便 Loop 重试或交回处理。工单本身不会被删除。",
+  "loop.run.cancelBody": "正在执行的 agent 回合会被中断，方便 Loop 重试或交回。工单保留。",
   "loop.run.cancelConfirm": "取消本轮",
   "loop.run.cancelled": "已请求取消当前回合。",
   "loop.run.notRunning": "当前没有正在运行的回合。",
@@ -980,12 +972,12 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.graph.skipLabel": "跳过节点 {title}",
   "loop.graph.editLabel": "编辑节点 {title}",
   "loop.graph.editTitle": "编辑节点",
-  "loop.graph.editBody": "可调整该节点的标题、目标或验证命令；验证命令必须符合 Loop 允许清单。",
+  "loop.graph.editBody": "验证命令必须符合 Loop 的允许清单。",
   "loop.graph.nodeTitle": "标题",
   "loop.graph.verifyHint": "每行一条验证命令。",
   "loop.graph.save": "保存节点",
   "loop.graph.skipTitle": "跳过这个节点？",
-  "loop.graph.skipBody": "Loop 会将这个节点标为已跳过，不再执行它并继续下一个就绪节点。",
+  "loop.graph.skipBody": "Loop 会跳过这个节点，继续下一个就绪节点。",
   "loop.graph.skipConfirm": "跳过节点",
   "loop.join": "接入开发会话",
   "loop.join.missing": "已连接的工作位置里找不到这个开发会话。",
@@ -999,10 +991,8 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "connectors.title": "连接器",
   "connectors.sections": "连接器分区",
   "connectors.section.mcp": "MCP 服务",
-  "connectors.lead":
-    "{location} 上每个 agent 都能用的 MCP 服务器。密钥和登录由 Cycle 保管，agent 看不到。改动在会话的 agent 下次启动时生效。",
+  "connectors.lead": "{location} 上每个 agent 都能用的 MCP 服务器。agent 看不到它们的密钥和登录。",
   "connectors.location": "工作位置",
-  "connectors.location.description": "每个工作位置各自保管自己的。",
   "connectors.none": "没有已连接的工作位置能保管连接器或插件。",
   "connectors.noneBody": "连接一个，或更新它上面的 Cycle。",
   "connectors.unsupported": "{location} 上的 Cycle 版本太旧，不支持这项功能。",
@@ -1012,7 +1002,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "connectors.unreadable": "无法读取连接器。",
   "connectors.retry": "重试",
   "connectors.empty": "还没有连接器。",
-  "connectors.emptyBody": "添加一个 MCP 服务器，每个会话都能用它。",
   "connectors.add": "添加连接器",
   "connectors.use": "在会话里使用 {name}",
   "connectors.actions": "{name} 的操作",
@@ -1053,8 +1042,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "connectors.form.clientIdHint": "只在服务器不能自行注册应用时填写。",
   "connectors.form.headers": "请求头",
   "connectors.form.env": "环境变量",
-  "connectors.form.secretsHint":
-    "由 {location} 上的 Cycle 保管。值不会再次显示；你可以替换或移除它。",
+  "connectors.form.secretsHint": "由 {location} 上的 Cycle 保管，不再显示。",
   "connectors.form.secretSet": "{name} 已设置",
   "connectors.form.secretRemoving": "保存时会移除 {name}",
   "connectors.form.secretRemove": "移除 {name}",
@@ -1087,11 +1075,9 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "connectors.values.set": "{name} 已设置。输入新值可替换。",
   "connectors.values.save": "保存值",
   "connectors.problem.managed": "这个连接器属于一个插件。请在插件那里停用或卸载。",
-  "plugins.lead":
-    "插件为 {location} 上的 {agent} 添加技能、命令、hook 和 MCP 服务。改动对之后启动的会话生效。",
   "plugins.agent": "Agent",
-  "plugins.agent.description": "每个 agent 有自己的插件。",
   "plugins.installed.title": "已安装",
+  "plugins.lead": "改动对之后启动的会话生效。",
   "plugins.loading": "正在读取插件…",
   "plugins.unreadable": "无法读取插件。",
   "plugins.retry": "重试",
@@ -1135,10 +1121,9 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "plugins.installedMark": "已安装",
   "plugins.installTitle": "安装 {name}？",
   "plugins.installDescription":
-    "它来自 {source}。插件可以在 {location} 上运行代码，能访问 {agent} 在那里能访问的一切：hook、命令和 MCP 服务。只安装你信任的插件。",
+    "它来自 {source}。它能在 {location} 上运行代码，能访问 {agent} 能访问的一切。只安装你信任的插件。",
   "plugins.installConfirm": "安装插件",
   "plugins.sources.title": "来源",
-  "plugins.sources.lead": "上面的列表来自这些地方。",
   "plugins.sources.add": "添加来源",
   "plugins.sources.refresh": "刷新列表",
   "plugins.sources.refreshing": "正在刷新…",
@@ -1199,14 +1184,13 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
 
   // 模型服务商(CYC-300)
   "vault.lead":
-    "{location} 上的密钥，存在它的 secrets.env 里。环境可以引用其中一项，只有该环境的终端和动作拿到值，agent 拿不到。Claude 和 Codex 读不了这个文件，但 Codex 的只读和完全访问模式除外，Antigravity 也拦不住。值可以替换，但不会显示。",
+    "{location} 上 secrets.env 里的密钥，给环境的终端和动作，不给 agent。Antigravity，以及只读或完全访问模式下的 Codex，仍能读到这个文件。",
   "vault.add": "新建项目",
   "vault.search": "搜索保险库",
   "vault.loading": "正在读取保险库…",
   "vault.unreadable": "读不出保险库。",
   "vault.retry": "重试",
   "vault.empty": "保险库是空的。",
-  "vault.emptyBody": "添加一个密钥，再在环境里引用它，该环境的终端和动作就能拿到它的值。",
   "vault.noMatch": "没有匹配的项目。",
   "vault.usedBy": "被 {names} 使用",
   "vault.unused": "没有环境在用",
@@ -1222,7 +1206,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "vault.form.editTitle": "编辑 {name}",
   "vault.form.name": "名称",
   "vault.form.namePlaceholder": "GITHUB_TOKEN",
-  "vault.form.nameHint": "字母、数字和 _，不能以数字开头。环境用这个名称引用它。",
+  "vault.form.nameHint": "字母、数字和 _，不能以数字开头。",
   "vault.form.exists": "保险库里已有 {name}，保存会替换它的值。",
   "vault.form.value": "值",
   "vault.form.valueHint": "发送给 {location}，只存在它的 secrets.env 里，之后不再显示。",
@@ -1231,17 +1215,15 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "vault.form.save": "保存项目",
   "vault.removeTitle": "删除 {name}？",
   "vault.removeDescription":
-    "它的值会从 {location} 的 secrets.env 里删除。环境引用它的 session 在它重新设置之前无法开始。",
+    "它的值会从 {location} 删除。需要它的 session 在重新设置之前无法开始。",
   "vault.removeConfirm": "删除项目",
   "vault.problem.invalid": "{location} 不接受这一项：{reason}",
   "vault.problem.failed": "这次修改没有送到 {location}：{reason}",
-  "providers.lead":
-    "你自己账号下的模型,给 Codex 会话使用。密钥保存在 {location} 上,之后不会再显示。",
+  "providers.lead": "你自己账号下的模型，给 Codex 会话使用。",
   "providers.loading": "正在读取服务商…",
   "providers.unreadable": "读不出服务商。",
   "providers.retry": "重试",
   "providers.empty": "还没有服务商。",
-  "providers.emptyBody": "添加后,它的模型会出现在 Codex 会话的模型菜单里。",
   "providers.add": "添加服务商",
   "providers.actions": "{name} 的操作",
   "providers.edit": "编辑",
@@ -1255,15 +1237,13 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
 
   // 存储(CYC-277):agent 在自己的 HOME 里留了什么,在设置的 Harness 页末尾。
   "storage.title": "存储",
-  "storage.lead": "{agent} 在 {location} 上占用的空间。",
   "storage.loading": "正在统计…",
   "storage.unreadable": "无法读取占用情况。",
   "storage.retry": "重试",
   "storage.empty": "还没有存储内容。",
   "storage.emptyBody": "{agent} 运行过之后,这里会显示它的缓存和会话记录。",
   "storage.unmanaged": "它的主目录是你自己的文件夹。",
-  "storage.unmanagedBody":
-    "{location} 上的 {agent} 用的是 Cycle 数据目录之外的文件夹,不统计也不清理其中的内容。",
+  "storage.unmanagedBody": "它用的是 Cycle 数据目录之外的文件夹，不统计也不清理。",
   "storage.cache": "缓存",
   "storage.cache.body": "包的下载文件,需要时会重新下载。",
   "storage.cleared": "已清理 {size}。",
@@ -1271,8 +1251,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "storage.history": "会话记录",
   "storage.history.body": "用于恢复会话,这里不清理。",
   "storage.confirmTitle": "清理 {agent} 的缓存?",
-  "storage.confirmDescription":
-    "将删除 {location} 上 {size} 的下载文件。登录状态和会话记录保留,{agent} 下次用到时会重新下载。",
+  "storage.confirmDescription": "将删除 {location} 上 {size} 的下载文件。登录状态和会话记录保留。",
   "storage.problem.busy": "{agent} 有会话正在工作,等它结束后再清理缓存。",
   "storage.problem.unmanaged":
     "{location} 上的 {agent} 用的是 Cycle 数据目录之外的文件夹,没有清理。",
@@ -1297,8 +1276,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "providers.form.keyRemove": "移除密钥",
   "providers.form.keyRemoving": "保存时会移除密钥",
   "providers.form.keyKeep": "保留已保存的密钥",
-  "providers.form.keyAddress":
-    "密钥只对保存时的地址有效。换了地址要重新输入密钥,否则请求不带密钥。",
+  "providers.form.keyAddress": "密钥只对保存时的地址有效。换了地址请重新输入密钥。",
   "providers.form.models": "模型",
   "providers.form.modelsLoading": "正在读取模型…",
   "providers.form.modelsUnreadable": "读不出这个服务的模型。",
@@ -1318,7 +1296,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
 
   "config.nextTurn": "改动从下一轮开始生效，正在进行的这一轮仍按开始时的设置。",
   "config.providerLimits":
-    "同一会话不能在 Codex 自有模型与服务商模型之间、或不同服务商之间切换模型。服务商模型没有联网搜索和图片生成，apply_patch 只有部分模型可用。",
+    "同一会话不能在 Codex 自有模型与服务商模型之间切换。服务商模型没有联网搜索和图片生成。",
   "config.recommended": "推荐",
   "config.caution": "注意",
   "config.notSet": "未设置",
@@ -1343,8 +1321,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "location.add": "添加工作位置",
   "location.addTitle": "添加工作位置",
   "location.addSubmit": "添加",
-  "location.sshNote":
-    "Cycle 用系统的 ssh 连接，所以你的密钥和 ~/.ssh/config 都有效。不会提示输入密码。",
+  "location.sshNote": "Cycle 使用系统的 ssh，沿用你的密钥和 ~/.ssh/config，不能输入密码。",
   "location.address": "地址",
   "location.addressHint": "user@host，或一个别名",
   "location.name": "名称",
@@ -1357,7 +1334,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "location.state.closed": "未连接",
   "session.settingsOffline": "工作位置连上后才能改 agent 的设置。",
   "thought.label": "思考过程",
-  "session.settingsDescription": "改动从 agent 的下一步开始生效。",
   "session.pin": "置顶",
   "session.unpin": "取消置顶",
   "session.moreActions": "更多操作",
@@ -1482,9 +1458,8 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "settings.harness.account.copied": "已复制",
   "settings.harness.account.usagePassiveHint": "套餐用量将在完成一次对话后显示。",
   "settings.harness.defaults.title": "会话默认设置",
-  "settings.harness.defaults.lead": "{location} 上新建 {agent} 会话时默认使用以下设置。",
   "settings.harness.host.title": "运行信息",
-  "settings.harness.host.lead": "来自 daemon 的 config.json 只读诊断，绝不展示环境变量值。",
+  "settings.harness.host.lead": "读自 daemon 的 config.json，不显示环境变量的值。",
   "settings.harness.host.binary": "可执行程序",
   "settings.harness.host.binary.builtin": "内置",
   "settings.harness.host.binary.configured": "由 config.json 指定",
@@ -1505,7 +1480,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
     "重启 daemon（`cycle stop --wait`）后宿主配置才会生效。",
   "settings.harness.host.configFile.errorTitle": "config.json 存在错误",
   "settings.harness.runtime.title": "Agent 设置",
-  "settings.harness.runtime.lead": "保存在 {location} 上，修改后无需重启 daemon。",
   "settings.harness.runtime.reset": "重置",
   "settings.harness.runtime.resetField": "将 {field} 重置为默认",
   "settings.harness.runtime.scope.immediate": "立即生效",
@@ -1514,18 +1488,17 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "settings.harness.runtime.scope.daemon_restart": "重启 daemon 后生效",
   "settings.harness.runtime.unsupportedField": "当前版本的 Cycle 中为只读，更新应用后可编辑。",
   "settings.harness.runtime.fileErrorTitle": "无法读取 agent-settings.json",
-  "settings.harness.runtime.fileErrorBody":
-    "运行时设置已切换为只读以避免覆盖原文件。请在宿主机修复或删除该文件后再编辑。",
+  "settings.harness.runtime.fileErrorBody": "在宿主机上修复或删除这个文件后才能编辑。",
   "settings.harness.runtime.conflictTitle": "设置已在别处被修改",
   "settings.harness.runtime.conflictBody": "请先重新加载最新值，再重新保存。",
   "settings.harness.runtime.reload": "重新加载",
   "settings.harness.runtime.saveFailed": "无法保存设置",
   "settings.harness.runtime.field.claude.warmStart.title": "预热启动",
   "settings.harness.runtime.field.claude.warmStart.description":
-    "创建新会话时预先启动 Claude 进程，以便发送第一条消息前即可显示斜杠命令。",
+    "新建会话时就启动 Claude，第一条消息前就能看到斜杠命令。",
   "settings.harness.runtime.field.claude.maxWarm.title": "最大预热进程数",
   "settings.harness.runtime.field.claude.maxWarm.description":
-    "同时保持预热的未提问会话上限，超出时回收最早的进程。",
+    "保持预热的未提问会话上限，超出时回收最早的。",
   "settings.harness.runtime.field.claude.progressSummaries.title": "子 agent 进度摘要",
   "settings.harness.runtime.field.claude.progressSummaries.description":
     "让 Claude 为运行中的子 agent 生成简短进度说明。",
@@ -1534,10 +1507,10 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
     "为 agy acp 启用 --sandbox，限制文件系统与 Shell 访问。",
   "settings.harness.runtime.field.agy.telemetry.title": "遥测",
   "settings.harness.runtime.field.agy.telemetry.description":
-    "向 Google Antigravity 发送使用遥测；关闭时 Cycle 会传入 --disable-telemetry。",
+    "向 Google Antigravity 发送使用遥测。",
   "settings.harness.runtime.field.agy.skipPermissions.title": "跳过所有权限确认",
   "settings.harness.runtime.field.agy.skipPermissions.description":
-    "不管会话是什么模式，agy 编辑文件、运行命令、调用工具都不再询问。它能动到 daemon 所在用户能访问的一切。新会话的 Approvals 默认就是 Allow all，每个会话仍可自己改。",
+    "agy 编辑文件、运行命令都不再询问，能动到 daemon 所在用户能访问的一切。新会话默认是 Allow all。",
   "settings.harness.account.signIn": "登录",
   "settings.harness.account.signOut": "退出登录",
   "settings.harness.auth.title": "登录 {agent}",
@@ -1559,7 +1532,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "settings.harness.auth.fallbackLabel": "或在 {location} 的终端中运行：",
   "settings.harness.auth.signOutTitle": "退出 {agent} 登录？",
   "settings.harness.auth.signOutDescription":
-    "将在 {location} 上退出 {agent} 登录。正在运行的回合不受影响；空闲会话会在下次发消息时重启，历史记录保留。",
+    "将在 {location} 上退出 {agent}。正在运行的回合继续，历史记录保留。",
   "settings.harness.auth.error.binary_unavailable": "该宿主上的 agent 程序不可用。",
   "settings.harness.auth.error.auth_in_progress": "该 agent 已有正在进行的登录或退出操作。",
   "settings.harness.auth.error.parse_failed": "无法从 agent CLI 解析登录链接，请改用下方终端命令。",
@@ -1575,10 +1548,8 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "settings.harness.auth.error.disconnected": "连接已中断，请重新开始登录，或运行下方终端命令。",
   "settings.harness.auth.error.failed": "登录未能完成，请重试或使用下方终端命令。",
   "settings.language": "语言",
-  "settings.language.description": "界面的语言。agent 写的内容保持它自己的语言。",
   "settings.language.system": "跟随系统（{language}）",
   "settings.theme": "主题",
-  "settings.theme.description": "浅色、深色，或与系统一致。",
   "settings.theme.system": "跟随系统",
   "settings.theme.light": "浅色",
   "settings.theme.dark": "深色",
@@ -1602,30 +1573,23 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "settings.shortcuts.suggestion": "输入框为空时，采用建议的消息(也可以按 →)",
   "settings.updates": "更新",
   "settings.loopActor": "你在 itsaplan 的名字",
-  "settings.loopActor.description":
-    "在 Loop 页批准或退回工单时，记在评论和记录里的名字。可以留空。",
+  "settings.loopActor.description": "批准或退回 Loop 工单时记下的名字。",
   "settings.suggestions": "建议下一条消息",
-  "settings.suggestions.description":
-    "每轮结束后，agent 在空的输入框里建议你接下来可能发的消息。按 → 或 Tab 采用。不是每个 agent 都支持。",
+  "settings.suggestions.description": "每轮结束后 agent 会建议下一条消息，按 Tab 采用。",
   "settings.notifications.session": "我的会话通知",
-  "settings.notifications.session.description":
-    "窗口不在前台时，你的会话需要你、已结束或已停止，就弹出系统通知。",
+  "settings.notifications.session.description": "会话需要你、结束或停止时通知你。",
   "settings.notifications.loop": "Loop 通知",
-  "settings.notifications.loop.description":
-    "Loop 会话在等权限或回答时，以及 Loop 里需要人介入的提醒，弹出系统通知。",
+  "settings.notifications.loop.description": "Loop 需要人处理时通知你。",
   "settings.privacy": "隐私",
   "settings.analytics": "使用统计",
-  "settings.analytics.description":
-    "Cycle 统计哪些功能被使用，用来改进它们。它从不发送你写的内容、你的文件或文件名。",
-  "settings.codeTheme.description": "对话里的代码用这套配色，浅色和深色各一套。",
+  "settings.analytics.description": "统计哪些功能被使用，从不发送你写的内容或你的文件。",
   "settings.codeTheme.preview": "预览",
-  "settings.locations.lead": "会话运行的地方：这台电脑，以及通过 ssh 连接的其他机器。",
   "settings.locations.actions": "{name} 的操作",
   "settings.locations.edit": "编辑",
   "settings.locations.remove": "移除",
   "settings.defaults.location": "工作位置",
   "settings.defaults.none": "没有已连接的工作位置。",
-  "settings.defaults.noneBody": "会话默认设置保存在各个工作位置上。连接一个才能查看和修改。",
+  "settings.defaults.noneBody": "连接一个工作位置，才能查看和修改它的会话默认设置。",
   "settings.defaults.showLocations": "显示工作位置",
   "settings.defaults.saved": "已保存",
   "app.checkForUpdates": "检查更新",
@@ -1644,10 +1608,10 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "daemon.failed": "无法更新 {location} 上的 Cycle：{error}。请改在那台机器上运行这条命令：",
   "daemon.byHand": "在 {location} 上运行",
   "daemon.confirmTitle": "把 {location} 上的 Cycle 更新到 {to}？",
-  "daemon.confirmBody": "那台机器上的 Cycle 会停止，再以新版本启动。那里现在没有会话在工作。",
+  "daemon.confirmBody": "那里的 Cycle 会以新版本重启。那里现在没有会话在工作。",
   "daemon.confirm": "更新",
   "daemon.confirmBusy":
-    "那里有会话在工作：{sessions}。现在更新会中断它们：每个回合以被中断结束，排队的消息会保留。也可以等它们结束后，那里的 Cycle 再以新版本重启。",
+    "那里有会话在工作：{sessions}。现在更新会中断它们的回合，排队的消息会保留。也可以等它们结束再更新。",
   "daemon.confirmLater": "等它们结束再更新",
   "daemon.confirmNow": "立即更新并中断",
   "daemon.untitled": "未命名会话",
@@ -1656,7 +1620,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
 
   // 首次说明：统计什么，可以关闭
   "analytics.notice":
-    "Cycle 统计哪些功能被使用，用来改进它们。它从不发送你写的内容、你的文件或文件名。你随时可以在“设置”里关闭。",
+    "Cycle 统计哪些功能被使用，从不发送你写的内容或你的文件。你可以在“设置”里关闭。",
   "analytics.turnOff": "关闭",
   "analytics.keepOn": "保持开启",
   // Cycle 账号
@@ -1679,7 +1643,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "account.signOut": "退出登录",
   "account.signOutTitle": "退出 Cycle 登录？",
   "account.signOutDescription":
-    "退出后 Cycle 会显示登录页，直到你重新登录。这台电脑上的会话、设置和 connector 都会保留。",
+    "Cycle 会显示登录页，直到你重新登录。这台电脑上的会话、设置和 connector 都保留。",
   "account.state.offline": "离线",
   "account.gateway.synced": "云端凭证已同步",
   "account.gateway.syncing": "正在同步云端凭证…",
@@ -1691,11 +1655,8 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   // 环境：可复用的准备配置
   "settings.section.environments": "环境",
   "settings.section.vault": "保险库",
-  "settings.environments.lead":
-    "session 开始时可以带上的变量和动作。在某个文件夹里新建 session 时选用。",
   "settings.environments.empty": "还没有环境。",
-  "settings.environments.emptyHint":
-    "环境给 session 带上变量（比如数据库地址）和动作（比如启动开发服务器）。",
+  "settings.environments.emptyHint": "环境给 session 带上变量和动作，比如数据库地址或开发服务器。",
   "settings.environments.variables": "{count} 个变量",
   "settings.environments.actions": "{count} 个动作",
   "settings.environments.manage": "管理 {name}",
@@ -1709,11 +1670,9 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "environment.name": "名称",
   "environment.namePlaceholder": "Node 和 Postgres",
   "environment.setup": "准备脚本",
-  "environment.setup.note":
-    "Cycle 新建 worktree 后在其中运行。Cycle 现在还不会新建 worktree，所以只保存、不运行。",
+  "environment.setup.note": "Cycle 新建 worktree 后运行。目前只保存、不运行。",
   "environment.cleanup": "清理脚本",
-  "environment.cleanup.note":
-    "Cycle 删除 worktree 前运行。Cycle 现在还不会新建 worktree，所以只保存、不运行。",
+  "environment.cleanup.note": "Cycle 删除 worktree 前运行。目前只保存、不运行。",
   "environment.systems": "脚本适用于",
   "environment.system.default": "所有系统",
   "environment.system.macos": "macOS",
@@ -1722,7 +1681,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "environment.system.hint": "有单独脚本的系统改为运行自己的那份。",
   "environment.variables": "变量",
   "environment.variables.note":
-    "一行一个 NAME=value，和 .env 文件一样；# 开头的行是注释。session 的 agent、终端和动作都能读到。只写一个 NAME 的行是密钥：值不放在这里，由 session 所在机器上的 secrets.env 提供，只给终端和动作，agent 拿不到。",
+    "一行一个 NAME=value，和 .env 一样，agent 能读到。只写 NAME 的行是密钥，值来自 secrets.env，只给终端和动作，agent 拿不到。",
   "environment.variables.placeholder": "DATABASE_URL=postgres://localhost/dev",
   "environment.variables.noEquals": "第 {line} 行：请写成 NAME=value。",
   "environment.variables.unclosedQuote": "第 {line} 行：引号没有闭合。",
@@ -1731,8 +1690,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "environment.variables.reserved": "第 {line} 行：{name} 由 Cycle 为 agent 设置，环境不能改它。",
   "environment.variables.duplicate": "第 {line} 行：{name} 已在第 {first} 行设置过。",
   "environment.actions": "动作",
-  "environment.actions.note":
-    "显示在 session 标题栏的按钮。点一下就在 session 文件夹的新终端里运行它的命令。",
+  "environment.actions.note": "session 标题栏上的按钮，各自在新终端里运行命令。",
   "environment.actions.add": "添加动作",
   "environment.action.name": "动作名称",
   "environment.action.namePlaceholder": "开发服务器",
@@ -1774,7 +1732,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "blank.environment.refused.invalid_variable":
     "session 没有开始：环境里的变量 {name} 不是 shell 能接受的名字。请在设置的环境分区里改正。",
   "blank.environment.refused.missing_secret":
-    "session 没有开始：环境需要密钥 {name}，而那个工作位置的 secrets.env 里没有它的值。请在 secrets.env 里加上 NAME=value，或在设置的环境分区里删掉这一行。",
+    "session 没有开始：那个工作位置的 secrets.env 里没有 {name} 的值。在那里加上，或在设置的环境里删掉这一行。",
   "blank.environment.refused.too_large":
     "session 没有开始：环境超过了那个工作位置上的 Cycle 能接受的大小。请在设置的环境分区里缩短它。",
   "blank.environment.refused.invalid_environment":
@@ -1790,14 +1748,13 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "blank.branch.turnsOn": "选择其他分支会新建 worktree。",
   "blank.worktree": "Worktree",
   "blank.environment.refused.not_a_repository":
-    "session 没有开始：这个文件夹不在 git 仓库里，无法新建 worktree。请关掉 worktree，或换一个文件夹。",
+    "session 没有开始：这个文件夹不在 git 仓库里。请关掉 worktree，或换一个文件夹。",
   "blank.environment.refused.invalid_name":
     "session 没有开始：Cycle 没能给 worktree 起名。请再试一次。",
   "blank.environment.refused.invalid_base": "session 没有开始：那个分支已经不在了。请另选一个。",
   "session.worktree.setupFailed":
     "这个 worktree 的 setup 脚本失败了。session 能用，但环境可能没准备好。它的输出：",
-  "session.deleteUnsaved":
-    "它的 worktree 里有别处没有的内容：下面的文件和提交。删除会话会把 worktree 和这些内容一起永久移除。",
+  "session.deleteUnsaved": "它的 worktree 里有别处没有的文件和提交。删除会话会把它们永久移除。",
   "session.deleteUnsavedRefused": "worktree 里有没保存到别处的内容。再删除一次会丢弃它们。",
   "session.deleteDiscard": "丢弃并删除",
   "settings.worktree": "Worktree",

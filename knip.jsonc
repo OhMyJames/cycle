@@ -36,17 +36,8 @@
       "ignoreDependencies": ["node-api-headers", "@agentclientprotocol/sdk"]
     },
     "packages/ui": {
-      "entry": [
-        "gallery/{build,shoot,main}.{ts,tsx}",
-        "scripts/*.ts",
-        "test/browser/**/*.browser.tsx"
-      ],
-      "project": [
-        "src/**/*.{ts,tsx}",
-        "gallery/**/*.{ts,tsx}",
-        "scripts/**/*.ts",
-        "test/**/*.{ts,tsx}"
-      ],
+      "entry": ["scripts/*.ts", "test/browser/**/*.browser.tsx"],
+      "project": ["src/**/*.{ts,tsx}", "scripts/**/*.ts", "test/**/*.{ts,tsx}"],
       // Read by scripts/build-css.ts by path (the fonts, the cli) and by app.css's `@import "tailwindcss"`.
       "ignoreDependencies": [
         "@fontsource/.+",

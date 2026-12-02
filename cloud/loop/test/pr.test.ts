@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Criterion } from "../src/criteria.ts";
+import { SqliteStore } from "../src/db/store.ts";
+import { Pipeline } from "../src/pipeline.ts";
 import type { CiCheckItem } from "../src/ports/forge.ts";
-import { githubForge, parseActionsUrl } from "../src/ports/github.ts";
+import { evaluateCiStatus, githubForge, parseActionsUrl } from "../src/ports/github.ts";
 import {
   DEFAULT_CI_CHECKS,
   hasClosingKeyword,
@@ -9,10 +14,24 @@ import {
   readCiOnce as readCiOnceWith,
   renderPr,
   renderPrTitle,
+  renderReviewComment,
   validatePr,
 } from "../src/pr.ts";
-import type { Exec, ExecResult } from "../src/types.ts";
-import { issue } from "./helpers.ts";
+import type { Exec, ExecResult, Stage } from "../src/types.ts";
+import {
+  CHECKED,
+  config,
+  done,
+  FakeSessions,
+  FakeTracker,
+  greenCi,
+  issue,
+  makeExec,
+  PASS,
+  REVIEW_MERGE,
+  readyDescription,
+  type World,
+} from "./helpers.ts";
 
 // The readers are `github.ts`'s now; these keep the shape the tests call them with.
 type Call = {
@@ -309,6 +328,298 @@ test("readCiStatus detects red checks, pending/missing checks, stale headRefOid,
   expect(failedCmd.ok).toBe(false);
   const badJson = await runWith(okExec("not json"));
   expect(badJson.ok).toBe(false);
+});
+
+test("evaluateCiStatus counts out-of-list checks on the PR head (failed, pending, passed, skipped, neutral, rerun)", () => {
+  const listed = [
+    checkRun("check", "COMPLETED", "SUCCESS"),
+    checkRun("browser", "COMPLETED", "SUCCESS"),
+    checkRun("integration", "COMPLETED", "SUCCESS"),
+  ];
+
+  // (a) Out-of-list `build` fails with its Actions link while the 3 listed checks pass -> failed with `build`.
+  const buildUrl = "https://github.com/o/r/actions/runs/46465910143/job/999";
+  const failedBuild = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        ...listed,
+        checkRun("build", "COMPLETED", "FAILURE", { detailsUrl: buildUrl }),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(failedBuild.state).toBe("failed");
+  expect(failedBuild.failed).toEqual([
+    { name: "build", status: "failed", rawState: "FAILURE", detailsUrl: buildUrl },
+  ]);
+  expect(failedBuild.checks.map((c) => c.name)).toEqual([...DEFAULT_CI_CHECKS, "build"]);
+
+  // Out-of-list `build` passes -> passed and exposed in `checks`.
+  const passedBuild = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [...listed, checkRun("build", "COMPLETED", "SUCCESS")],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(passedBuild.state).toBe("passed");
+  expect(passedBuild.checks.map((c) => c.name)).toEqual([...DEFAULT_CI_CHECKS, "build"]);
+
+  // (b) Out-of-list check IN_PROGRESS or QUEUED while the 3 listed checks pass -> pending with that check.
+  for (const status of ["IN_PROGRESS", "QUEUED"] as const) {
+    const running = evaluateCiStatus(
+      {
+        headRefOid: "sha-1",
+        statusCheckRollup: [...listed, checkRun("build", status, null)],
+      },
+      DEFAULT_CI_CHECKS,
+      "sha-1",
+    );
+    expect(running.state).toBe("pending");
+    expect(running.pending.map((c) => c.name)).toEqual(["build"]);
+    expect(running.checks.map((c) => c.name)).toEqual([...DEFAULT_CI_CHECKS, "build"]);
+  }
+
+  // (c) Out-of-list SKIPPED or NEUTRAL -> passed and included in counted checks; absent out-of-list -> passed.
+  const skippedNeutral = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        ...listed,
+        checkRun("deploy", "COMPLETED", "SKIPPED"),
+        checkRun("lint-extra", "COMPLETED", "NEUTRAL"),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(skippedNeutral.state).toBe("passed");
+  expect(skippedNeutral.failed).toEqual([]);
+  expect(skippedNeutral.pending).toEqual([]);
+  expect(skippedNeutral.checks.map((c) => c.name)).toEqual([
+    ...DEFAULT_CI_CHECKS,
+    "deploy",
+    "lint-extra",
+  ]);
+  expect(skippedNeutral.checks.every((c) => c.status === "passed")).toBe(true);
+
+  const pathFiltered = evaluateCiStatus(
+    { headRefOid: "sha-1", statusCheckRollup: listed },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(pathFiltered.state).toBe("passed");
+  expect(pathFiltered.checks.map((c) => c.name)).toEqual([...DEFAULT_CI_CHECKS]);
+
+  // (d) Missing listed check is still pending; rerun of same name keeps the latest result.
+  const missingListed = evaluateCiStatus(
+    { headRefOid: "sha-1", statusCheckRollup: listed.slice(0, 2) },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(missingListed.state).toBe("pending");
+  expect(missingListed.pending.map((c) => c.name)).toEqual(["integration"]);
+
+  const rerunOutOfList = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        ...listed,
+        checkRun("build", "COMPLETED", "FAILURE", { startedAt: "2026-11-30T00:01:00Z" }),
+        checkRun("build", "COMPLETED", "SUCCESS", { startedAt: "2026-11-30T00:05:00Z" }),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(rerunOutOfList.state).toBe("passed");
+  expect(rerunOutOfList.checks.map((c) => c.name)).toEqual([...DEFAULT_CI_CHECKS, "build"]);
+});
+
+test("githubForge.ciStatus waits while check count is still changing in the post-push settle window", async () => {
+  let nowMs = 1_000_000;
+  const listed = [
+    checkRun("check", "COMPLETED", "SUCCESS"),
+    checkRun("browser", "COMPLETED", "SUCCESS"),
+    checkRun("integration", "COMPLETED", "SUCCESS"),
+  ];
+  const responses = [
+    // Poll 1: PR head not updated yet on GitHub -> STALE_HEAD pending.
+    { headRefOid: "sha-old", statusCheckRollup: listed },
+    // Poll 2 (T+5s): new head landed with 3 green checks, but count jumped 0 -> 3 within settle window -> pending.
+    { headRefOid: "sha-new", statusCheckRollup: listed },
+    // Poll 3 (T+10s): path-triggered `build` workflow finally appeared and failed -> count jumped 3 -> 4 -> pending.
+    {
+      headRefOid: "sha-new",
+      statusCheckRollup: [...listed, checkRun("build", "COMPLETED", "FAILURE")],
+    },
+    // Poll 4 (T+15s): count stabilized at 4 -> failed with `build`.
+    {
+      headRefOid: "sha-new",
+      statusCheckRollup: [...listed, checkRun("build", "COMPLETED", "FAILURE")],
+    },
+  ];
+  const forge = githubForge({
+    exec: async () => okExec(JSON.stringify(responses.shift())),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+
+  const poll = () =>
+    forge.ciStatus({ cwd: "/wt", timeoutMs: 5000 }, "https://github.com/o/r/pull/9", "sha-new");
+
+  const r1 = await poll();
+  expect(r1.ok && r1.status.state).toBe("pending");
+
+  nowMs += 5_000;
+  const r2 = await poll();
+  expect(r2.ok && r2.status.state).toBe("pending");
+
+  nowMs += 5_000;
+  const r3 = await poll();
+  expect(r3.ok && r3.status.state).toBe("pending");
+
+  nowMs += 5_000;
+  const r4 = await poll();
+  expect(r4.ok && r4.status.state).toBe("failed");
+  if (r4.ok) {
+    expect(r4.status.failed.map((c) => c.name)).toEqual(["build"]);
+  }
+
+  // After the settle window expires, a changing count no longer delays the verdict.
+  const lateResponses = [
+    { headRefOid: "sha-2", statusCheckRollup: listed.slice(0, 1) },
+    { headRefOid: "sha-2", statusCheckRollup: listed },
+  ];
+  const lateForge = githubForge({
+    exec: async () => okExec(JSON.stringify(lateResponses.shift())),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+  const l1 = await lateForge.ciStatus(
+    { cwd: "/wt", timeoutMs: 5000 },
+    "https://github.com/o/r/pull/10",
+    "sha-2",
+  );
+  expect(l1.ok && l1.status.state).toBe("pending");
+
+  nowMs += 60_000;
+  const l2 = await lateForge.ciStatus(
+    { cwd: "/wt", timeoutMs: 5000 },
+    "https://github.com/o/r/pull/10",
+    "sha-2",
+  );
+  expect(l2.ok && l2.status.state).toBe("passed");
+});
+
+test("githubForge.ciStatus holds the first read of a head pending inside the settle window when sinceMs is given", async () => {
+  let nowMs = 2_000_000;
+  const sinceMs = nowMs;
+  const listed = [
+    checkRun("check", "COMPLETED", "SUCCESS"),
+    checkRun("browser", "COMPLETED", "SUCCESS"),
+    checkRun("integration", "COMPLETED", "SUCCESS"),
+  ];
+
+  // Case 1: first read already has the new head with 3 green checks, then `build` appears and fails on poll 2.
+  const raceResponses = [
+    { headRefOid: "sha-new", statusCheckRollup: listed },
+    {
+      headRefOid: "sha-new",
+      statusCheckRollup: [...listed, checkRun("build", "COMPLETED", "FAILURE")],
+    },
+    {
+      headRefOid: "sha-new",
+      statusCheckRollup: [...listed, checkRun("build", "COMPLETED", "FAILURE")],
+    },
+  ];
+  const raceForge = githubForge({
+    exec: async () => okExec(JSON.stringify(raceResponses.shift())),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+  const pollRace = () =>
+    raceForge.ciStatus(
+      { cwd: "/wt", timeoutMs: 5000 },
+      "https://github.com/o/r/pull/11",
+      "sha-new",
+      undefined,
+      { sinceMs },
+    );
+
+  // Poll 1 (T+0s): must not report passed on the first observation inside the settle window.
+  const p1 = await pollRace();
+  expect(p1.ok && p1.status.state).toBe("pending");
+
+  // Poll 2 (T+5s): late-starting `build` appeared (count 3 -> 4), still settling -> pending.
+  nowMs += 5_000;
+  const p2 = await pollRace();
+  expect(p2.ok && p2.status.state).toBe("pending");
+
+  // Poll 3 (T+10s): count stabilized at 4 -> failed with `build`.
+  nowMs += 5_000;
+  const p3 = await pollRace();
+  expect(p3.ok && p3.status.state).toBe("failed");
+  if (p3.ok) expect(p3.status.failed.map((c) => c.name)).toEqual(["build"]);
+
+  // Case 2: first read has 3 green checks and no extra workflow triggers -> passes on poll 2 once count stabilizes.
+  nowMs = 3_000_000;
+  const cleanSinceMs = nowMs;
+  const cleanForge = githubForge({
+    exec: async () =>
+      okExec(JSON.stringify({ headRefOid: "sha-clean", statusCheckRollup: listed })),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+  const pollClean = () =>
+    cleanForge.ciStatus(
+      { cwd: "/wt", timeoutMs: 5000 },
+      "https://github.com/o/r/pull/12",
+      "sha-clean",
+      undefined,
+      { sinceMs: cleanSinceMs },
+    );
+  const c1 = await pollClean();
+  expect(c1.ok && c1.status.state).toBe("pending");
+  nowMs += 5_000;
+  const c2 = await pollClean();
+  expect(c2.ok && c2.status.state).toBe("passed");
+
+  // Case 3: after a process restart (fresh forge with empty observedChecks), `sinceMs` still governs the window:
+  // inside the window it stays pending; once past the window it passes immediately.
+  const restartedForge = githubForge({
+    exec: async () =>
+      okExec(JSON.stringify({ headRefOid: "sha-clean", statusCheckRollup: listed })),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+  const rInside = await restartedForge.ciStatus(
+    { cwd: "/wt", timeoutMs: 5000 },
+    "https://github.com/o/r/pull/12",
+    "sha-clean",
+    undefined,
+    { sinceMs: cleanSinceMs },
+  );
+  expect(rInside.ok && rInside.status.state).toBe("pending");
+
+  nowMs = cleanSinceMs + 60_000;
+  const restartedLateForge = githubForge({
+    exec: async () =>
+      okExec(JSON.stringify({ headRefOid: "sha-clean", statusCheckRollup: listed })),
+    env: fullEnv,
+    now: () => nowMs,
+  });
+  const rPast = await restartedLateForge.ciStatus(
+    { cwd: "/wt", timeoutMs: 5000 },
+    "https://github.com/o/r/pull/12",
+    "sha-clean",
+    undefined,
+    { sinceMs: cleanSinceMs },
+  );
+  expect(rPast.ok && rPast.status.state).toBe("passed");
 });
 
 test("parseActionsUrl and readCiFailureLogs fetch job logs via gh run view with deliverEnv and fallback to runId", async () => {
@@ -684,4 +995,224 @@ test("readAutoMerge and disableAutoMerge use gh with deliverEnv; failures and ti
     expect(c.env.GH_TOKEN).toBeDefined();
     expect(c.env.OPENAI_API_KEY).toBeUndefined();
   }
+});
+
+test("renderReviewComment lists every check actually counted from CiStatus instead of only required config checks", () => {
+  const status = evaluateCiStatus(
+    {
+      headRefOid: "sha-1",
+      statusCheckRollup: [
+        checkRun("check", "COMPLETED", "SUCCESS"),
+        checkRun("browser", "COMPLETED", "SUCCESS"),
+        checkRun("integration", "COMPLETED", "SUCCESS"),
+        checkRun("build", "COMPLETED", "SUCCESS"),
+        checkRun("deploy", "COMPLETED", "SKIPPED"),
+      ],
+    },
+    DEFAULT_CI_CHECKS,
+    "sha-1",
+  );
+  expect(status.state).toBe("passed");
+
+  const comment = renderReviewComment({
+    issueKey: "CYC-608",
+    ciChecks: DEFAULT_CI_CHECKS,
+    ciStatus: status,
+    ciGreen: true,
+    sessionId: "review-1",
+    verdict: {
+      decision: "merge",
+      summary: "all checks green",
+      reasons: [],
+      findings: [],
+    },
+  });
+  expect(comment).toContain("CI（check / browser / integration / build / deploy）：✅ 全绿");
+
+  const redComment = renderReviewComment({
+    issueKey: "CYC-608",
+    ciStatus: status,
+    ciGreen: false,
+    sessionId: "review-2",
+  });
+  expect(redComment).toContain(
+    "CI（check / browser / integration / build / deploy）：❌ 未确认全绿",
+  );
+
+  const fallbackComment = renderReviewComment({
+    issueKey: "CYC-608",
+    ciChecks: DEFAULT_CI_CHECKS,
+    ciGreen: true,
+    sessionId: "review-3",
+    verdict: { decision: "escalate", summary: "needs human", reasons: ["check"], findings: [] },
+  });
+  expect(fallbackComment).toContain("CI（check / browser / integration）：✅ 全绿");
+});
+
+test("team-prefixed issue keys render unprefixed Closes CYC-N in PR title and body first line within 256 chars", () => {
+  const prefixed = issue({
+    number: 626,
+    key: "infra.CYC-626",
+    title: "Loop 交付的 PR 合并后，工单不会自动进 Done",
+  });
+
+  const title = renderPrTitle(prefixed);
+  expect(title.startsWith("infra.CYC-626 ")).toBe(true);
+  expect(title).toContain("Closes CYC-626");
+  expect(hasClosingKeyword(title, "CYC-626")).toBe(true);
+  expect(title.length).toBeLessThanOrEqual(MAX_PR_TITLE_LENGTH);
+
+  const longTitle = renderPrTitle({ key: "infra.CYC-626", title: "a".repeat(300) });
+  expect(longTitle.length).toBeLessThanOrEqual(MAX_PR_TITLE_LENGTH);
+  expect(longTitle.startsWith("infra.CYC-626 ")).toBe(true);
+  expect(longTitle.endsWith(" (Closes CYC-626)")).toBe(true);
+  expect(hasClosingKeyword(longTitle, "CYC-626")).toBe(true);
+
+  const body = renderPr({
+    issue: prefixed,
+    criteria: sampleCriteria,
+    checks: [{ command: "bun run check", passed: true }],
+    rounds: 0,
+    summary: "- fix(loop): move issue to done on merge",
+    sessions: { dev: "dev-1", qa: "qa-2" },
+  });
+  expect(body.split("\n")[0]).toBe("Closes CYC-626");
+  expect(hasClosingKeyword(body.split("\n")[0] ?? "", "CYC-626")).toBe(true);
+  expect(validatePr("infra.CYC-626", title, body)).toEqual({ ok: true });
+  // Prefixed-only Closes keyword does not satisfy validation for team-prefixed keys.
+  expect(
+    validatePr(
+      "infra.CYC-626",
+      "infra.CYC-626 title (Closes infra.CYC-626)",
+      "Closes infra.CYC-626\n\n## 目的",
+    ).ok,
+  ).toBe(false);
+});
+
+const withTempDir = async <T>(fn: (dir: string) => Promise<T>): Promise<T> => {
+  const dir = await mkdtemp(join(tmpdir(), "loop-pr-merge-"));
+  try {
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+const makeMergePipeline = (
+  dir: string,
+  opts: {
+    issueKey?: string;
+    prState?: World["prState"];
+    onMergeConfirmed?: (tracker: FakeTracker) => void;
+    failMoveToDone?: boolean;
+  } = {},
+) => {
+  const headSha = "0123456789abcdef0123456789abcdef01234567";
+  const world: World = {
+    fail: new Set(),
+    calls: [],
+    dirty: false,
+    qaWrites: false,
+    headSha,
+    ciResponses: [greenCi(headSha)],
+    ciLogs: {},
+    prState: opts.prState ?? "OPEN",
+    prMerge: [["MERGED", "MERGEABLE"]],
+    mergeTreeOutput: "",
+    ignoredDirs: "",
+  };
+  const baseExec = makeExec(world);
+  const tracker = new FakeTracker([
+    issue({
+      key: opts.issueKey ?? "infra.CYC-626",
+      number: 626,
+      description: readyDescription,
+    }),
+  ]);
+  if (opts.failMoveToDone) {
+    const origMove = tracker.move.bind(tracker);
+    tracker.move = async (i, stage: Stage) => {
+      if (stage === "done") throw new Error("tracker move failed");
+      return origMove(i, stage);
+    };
+  }
+  const exec: Exec = async (argv, execOpts) => {
+    const res = await baseExec(argv, execOpts);
+    if (
+      argv[0] === "gh" &&
+      argv[1] === "pr" &&
+      argv[2] === "view" &&
+      argv.includes("state,mergeable")
+    ) {
+      opts.onMergeConfirmed?.(tracker);
+    }
+    return res;
+  };
+  const sessions = new FakeSessions({
+    dev: [done()],
+    qa: [done(PASS)],
+    review: [done(`${CHECKED}${REVIEW_MERGE}`)],
+  });
+  const store = SqliteStore.open(dir, () => new Date("2026-11-27T00:00:00Z"));
+  const logs: string[] = [];
+  const pipeline = new Pipeline({
+    config: config({ stateDir: dir, repoRoot: join(dir, "repo") }),
+    tracker,
+    sessions,
+    exec,
+    store,
+    clock: { now: () => new Date("2026-11-27T00:00:00Z") },
+    log: (msg) => logs.push(msg),
+    env: { PATH: "/bin", GH_TOKEN: "gh" },
+    sleep: async () => {},
+  });
+  return { pipeline, tracker, world, store, logs };
+};
+
+test("confirmed merged run moves work item to completed column, skips if already Done, and logs without failing run on move error", async () => {
+  // 1. Normal auto-merge: moves work item to completed (done) column (id 24).
+  await withTempDir(async (dir) => {
+    const { pipeline, tracker, store } = makeMergePipeline(dir);
+    const result = await pipeline.step();
+    expect(result).toMatchObject({ status: "delivered", key: "infra.CYC-626", autoMerge: true });
+    expect(tracker.moves).toEqual(["infra.CYC-626:inProgress", "infra.CYC-626:done"]);
+    expect(tracker.issues[0]?.columnId).toBe(24);
+    expect(store.notices().filter((n) => n.kind === "review")).toEqual([]);
+  });
+
+  // 2. Idempotent: if already in completed (done) column when move runs, do not call tracker.move again.
+  await withTempDir(async (dir) => {
+    const { pipeline, tracker } = makeMergePipeline(dir, {
+      onMergeConfirmed: (t) => {
+        const first = t.issues[0];
+        if (first !== undefined) first.columnId = 24;
+      },
+    });
+    const result = await pipeline.step();
+    expect(result).toMatchObject({ status: "delivered", key: "infra.CYC-626", autoMerge: true });
+    expect(tracker.moves).toEqual(["infra.CYC-626:inProgress"]);
+    expect(tracker.issues[0]?.columnId).toBe(24);
+  });
+
+  // 3. Move failure is recorded on the intent without failing the delivered run.
+  await withTempDir(async (dir) => {
+    const { pipeline, tracker, store } = makeMergePipeline(dir, { failMoveToDone: true });
+    const result = await pipeline.step();
+    expect(result).toMatchObject({ status: "delivered", key: "infra.CYC-626", autoMerge: true });
+    expect(tracker.moves).toEqual(["infra.CYC-626:inProgress"]);
+    const pending = store.transaction((tx) => tx.pendingIntents());
+    const moveIntent = pending.find((i) => i.kind === "move" && i.runKey === "infra.CYC-626");
+    expect(moveIntent).toBeDefined();
+    expect(moveIntent?.lastError).toBe("error");
+    expect(moveIntent?.attempts).toBeGreaterThanOrEqual(1);
+  });
+
+  // 4. Merged outside Loop (guardPr): moves work item to completed (done) column.
+  await withTempDir(async (dir) => {
+    const { pipeline, tracker } = makeMergePipeline(dir, { prState: ["OPEN", "MERGED"] });
+    const result = await pipeline.step();
+    expect(result).toMatchObject({ status: "delivered", key: "infra.CYC-626", autoMerge: false });
+    expect(tracker.moves).toEqual(["infra.CYC-626:inProgress", "infra.CYC-626:done"]);
+    expect(tracker.issues[0]?.columnId).toBe(24);
+  });
 });

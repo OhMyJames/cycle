@@ -1,4 +1,5 @@
 import { browserStorage, type DraftStorage } from "./draft.ts";
+import { listenerSet } from "./listeners.ts";
 
 /**
  * The kinds of tab the panel keeps. Overview, Files, Diff and Browser are views of the session, one of each at most, and
@@ -41,6 +42,12 @@ export const isTab = (value: unknown): value is PanelTabKind =>
 const isTerminalTab = (value: unknown): value is `terminal:${string}` =>
   typeof value === "string" && /^terminal:.{1,200}$/.test(value);
 
+/** The tab shown: the one asked for if the panel has it (or it is a terminal's), else the panel's first, else Overview. */
+const shownOf = (tabs: readonly PanelTabKind[], active: unknown): PanelTabId =>
+  (isTab(active) && tabs.includes(active)) || isTerminalTab(active)
+    ? active
+    : (tabs[0] ?? "overview");
+
 /** What storage held, as a state: anything not understood (an old tab kind, a hand-edited value) is left out. */
 const parse = (value: unknown): SidePanelState | undefined => {
   if (typeof value !== "object" || value === null) return undefined;
@@ -48,27 +55,20 @@ const parse = (value: unknown): SidePanelState | undefined => {
   if (!Array.isArray(v.tabs)) return undefined;
   // None is a state too: every view closed, the session's terminals the only tabs.
   const tabs = [...new Set(v.tabs.filter(isTab))];
-  const active =
-    (isTab(v.active) && tabs.includes(v.active)) || isTerminalTab(v.active)
-      ? v.active
-      : (tabs[0] ?? "overview");
-  return { open: v.open === true, tabs, active };
+  return { open: v.open === true, tabs, active: shownOf(tabs, v.active) };
 };
 
 export class SidePanelStore {
   readonly #storage: DraftStorage | undefined;
   /** Oldest first: a Map keeps the order things were put in, and a change puts its session last. */
   #states: Map<string, SidePanelState> | undefined;
-  readonly #listeners = new Set<() => void>();
+  readonly #listeners = listenerSet();
 
   constructor(storage: DraftStorage | undefined = browserStorage()) {
     this.#storage = storage;
   }
 
-  subscribe = (listener: () => void): (() => void) => {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
-  };
+  subscribe = this.#listeners.subscribe;
 
   #all(): Map<string, SidePanelState> {
     if (this.#states !== undefined) return this.#states;
@@ -101,7 +101,7 @@ export class SidePanelStore {
   }
 
   #changed(): void {
-    for (const listener of [...this.#listeners]) listener();
+    this.#listeners.emit();
   }
 
   /** The panel of a session (`locationId:sessionId`). The same object until it changes, so that it can be watched. */
@@ -147,7 +147,8 @@ export class SidePanelStore {
     const old = this.get(key);
     if (!old.tabs.includes(tab)) return;
     const tabs = old.tabs.filter((x) => x !== tab);
-    const active = old.active === tab ? (next ?? tabs[0] ?? old.active) : old.active;
+    // The same rule a restart reads it back by: the tab shown is one the panel still has.
+    const active = shownOf(tabs, old.active === tab ? next : old.active);
     this.#put(key, { open: old.open, tabs, active });
   }
 

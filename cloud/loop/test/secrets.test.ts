@@ -48,6 +48,10 @@ test("githubForge redacts PR body and PR comment files holding credentials and r
       if (idx !== -1 && argv[idx + 1] !== undefined) {
         writtenBodies.push(await readFile(argv[idx + 1] as string, "utf8"));
       }
+      const bodyField = argv.find((a) => a.startsWith("body=@"));
+      if (bodyField !== undefined) {
+        writtenBodies.push(await readFile(bodyField.slice("body=@".length), "utf8"));
+      }
       return { code: 0, output: "https://github.com/o/r/pull/1\n", timedOut: false };
     },
     env: { PATH: "/bin", GH_TOKEN: "t" },

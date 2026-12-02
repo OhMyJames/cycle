@@ -215,11 +215,12 @@ export const tellTicket = (
     .pendingIntents()
     .filter((i) => i.kind === "move" && i.runKey === run.key)
     .flatMap((i) => [(i.payload as { from?: Stage | Stage[] }).from ?? []].flat());
+  const baseFrom: Stage[] = say.to === "done" ? ["inProgress", "inReview"] : ["inProgress"];
   writeIntent(tx, {
     run: run.key,
     issue,
     kind: "move",
     dedupe: `move:${what}`,
-    payload: { to: say.to, from: ["inProgress", ...waitingFrom] },
+    payload: { to: say.to, from: [...new Set([...baseFrom, ...waitingFrom])] },
   });
 };

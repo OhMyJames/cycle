@@ -23,6 +23,8 @@ export type MergeFakes = {
   autoError?: string;
   /** What the direct `gh pr merge --match-head-commit` fails with (exit 1). */
   directError?: string;
+  /** Override the `gh pr view` CI status payload (defaults to `greenCi(REVIEWED_SHA)`). */
+  ciResponse?: World["ciResponses"][number];
 };
 
 /** The reviewed head: `mergeAt` takes only a full commit id. */
@@ -42,7 +44,7 @@ export const runReviewCase = async (
     dirty: false,
     qaWrites: false,
     headSha: REVIEWED_SHA,
-    ciResponses: [greenCi(REVIEWED_SHA)],
+    ciResponses: [fakes.ciResponse ?? greenCi(REVIEWED_SHA)],
     ciLogs: {},
     prState: "OPEN",
     prMerge: [["MERGED", "MERGEABLE"]],

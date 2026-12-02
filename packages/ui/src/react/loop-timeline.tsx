@@ -239,7 +239,6 @@ export function LoopTimeline({
         <StateBlock
           tone="error"
           title={t("loop.timeline.error.title")}
-          body={t("loop.timeline.error.body")}
           action={{
             label: t("loop.reload"),
             onAction: () => void store.loadLoopTimeline(projectKey),
@@ -321,7 +320,6 @@ export function LoopTimeline({
           <StateBlock
             tone="empty"
             title={t("loop.timeline.empty.title")}
-            body={t("loop.timeline.empty.body")}
             action={{ label: t("loop.openKanban"), onAction: onOpenKanban }}
           />
         </div>

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { client, methods, ndJsonStream } from "@agentclientprotocol/sdk/experimental/v2";
@@ -21,11 +21,19 @@ import {
   agyEnv,
   agyHarness,
   agySessionArtifactDir,
+  createAgyDefinition,
   findAgyExecutable,
   isAgyVersionSupported,
 } from "../src/agy-agent.ts";
 import { ConfigSchema } from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
+import {
+  executorTokenPath,
+  gatewayPath,
+  providersPath,
+  secretsPath,
+  teamProviderPath,
+} from "../src/data-dir.ts";
 import { agentsFor } from "../src/harnesses.ts";
 
 const tempDirs: string[] = [];
@@ -847,5 +855,79 @@ describe("agy daemon harness", () => {
       serverConn.close();
       await daemon.close();
     }
+  });
+
+  test("createAgyDefinition passes protectedFiles in CYCLE_ADAPTER_CONFIG.denyRead (including executor files when configured)", async () => {
+    const captureConfig = async (
+      dataDir: string,
+      config: ReturnType<typeof ConfigSchema.parse>,
+    ): Promise<{ denyRead?: string[] }> => {
+      const outFile = join(dataDir, "adapter-cfg.json");
+      const def = createAgyDefinition(
+        {
+          config,
+          dataDir,
+          inherited: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          self: [
+            process.execPath,
+            "-e",
+            `require("node:fs").writeFileSync(${JSON.stringify(outFile)}, process.env.CYCLE_ADAPTER_CONFIG ?? "")`,
+            "--",
+          ],
+        },
+        { ensureKeychain: async () => undefined },
+      );
+      const launched = await def.launch({ sessionId: "s-1", sessionEnv: {} });
+      const reader = (
+        launched.target as { readable: ReadableStream<unknown> }
+      ).readable.getReader();
+      const deadline = Date.now() + 5_000;
+      try {
+        while (true) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw new Error("Timed out waiting for adapter config capture");
+          const next = await Promise.race([
+            reader.read(),
+            new Promise<never>((_, reject) =>
+              setTimeout(
+                () => reject(new Error("Timed out waiting for adapter config capture")),
+                remaining,
+              ),
+            ),
+          ]);
+          if (next.done) break;
+        }
+      } finally {
+        launched.kill?.();
+      }
+      return JSON.parse(readFileSync(outFile, "utf8")) as { denyRead?: string[] };
+    };
+
+    const plainDir = makeTemp("cycle-agy-deny-plain-");
+    const plainCfg = await captureConfig(plainDir, ConfigSchema.parse({}));
+    expect(plainCfg.denyRead).toContain(gatewayPath(plainDir));
+    expect(plainCfg.denyRead).toContain(secretsPath(plainDir));
+    expect(plainCfg.denyRead).toContain(providersPath(plainDir));
+    expect(plainCfg.denyRead).toContain(teamProviderPath(plainDir));
+    expect(plainCfg.denyRead).toContain(executorTokenPath(plainDir));
+    expect(plainCfg.denyRead).not.toContain(join(plainDir, "config.json"));
+
+    const execDir = makeTemp("cycle-agy-deny-exec-");
+    const customToken = join(execDir, "custom-exec.token");
+    writeFileSync(customToken, "cyc_gw_exec_secret_abc\n", { mode: 0o600 });
+    const execCfg = await captureConfig(
+      execDir,
+      ConfigSchema.parse({
+        executor: {
+          gatewayUrl: "https://gw.example.com/gateway",
+          token: "cyc_gw_inline_secret_xyz",
+          tokenFile: customToken,
+        },
+      }),
+    );
+    expect(execCfg.denyRead).toContain(gatewayPath(execDir));
+    expect(execCfg.denyRead).toContain(executorTokenPath(execDir));
+    expect(execCfg.denyRead).toContain(customToken);
+    expect(execCfg.denyRead).toContain(join(execDir, "config.json"));
   });
 });

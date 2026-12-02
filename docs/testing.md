@@ -24,7 +24,7 @@
 
 集成测试会启动真实进程(Claude、daemon、Electron、无界面的 Chromium),所以不在门禁里。8 个套件**串行**,每个有自己的时限:
 
-**桌面测试不抢焦点。** 用户的流程(连接、建会话、打字和粘贴、聊天、权限、重载)在 `web` 套件里跑:构建出的页面在无界面的 Chromium 里,后面是真的 `ConnectionManager` 和 daemon(`apps/desktop/test/web/web-app.ts`),任何系统上都不开窗口。Electron 只剩打包测试,它证明的是只有 Electron 能证明的事:打包后的应用找到自带的 daemon,页面被锁住(CSP、没有 Node、桥接只有约定的方法)。Linux 上它在 xvfb 里跑;macOS 上窗口不显示,应用设成 `prohibited` 激活策略(不进 Dock、不能到前台)。打包后的应用读环境变量 `CYCLE_TEST_HIDDEN_WINDOW=1`,只有 macOS 上的测试会设它(Linux 的 xvfb 里没有谁的焦点可抢,窗口照常显示)。隐藏时应用也不发系统通知,页面不被后台节流。在开发机上跑 `bun run test:integration` 时,前台的应用一直是你自己的(2026-11-21 在 macOS 上按 0.1 秒采样验证过)。
+**桌面测试不抢焦点。** 用户的流程(连接、建会话、打字和粘贴、聊天、权限、重载)在 `web` 套件里跑:构建出的页面在无界面的 Chromium 里,后面是真的 `ConnectionManager` 和 daemon(`apps/desktop/test/web/web-app.ts`),任何系统上都不开窗口。Electron 只剩打包测试,它证明的是只有 Electron 能证明的事:打包后的应用找到自带的 daemon,页面被锁住(CSP、没有 Node、桥接只有约定的方法)。Linux 上它在 xvfb 里跑(缺少 `xvfb-run` 时跳过);macOS 上要求处于 Aqua 图形登录会话(`launchctl managername` 为 `Aqua`,否则跳过并说明原因),窗口不显示,应用设成 `prohibited` 激活策略(不进 Dock、不能到前台)。打包后的应用读环境变量 `CYCLE_TEST_HIDDEN_WINDOW=1`,只有 macOS 上的测试会设它(Linux 的 xvfb 里没有谁的焦点可抢,窗口照常显示)。隐藏时应用也不发系统通知,页面不被后台节流。在开发机上跑 `bun run test:integration` 时,前台的应用一直是你自己的(2026-11-21 在 macOS 上按 0.1 秒采样验证过)。
 
 | 套件    | 证明什么                                                                                                                                                                                                 | 时限   |
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
@@ -36,6 +36,14 @@
 | backend | `proxy` 自动启动 daemon、daemon 脱离、断线后新客户端拿到历史并继续、daemon 的环境变量不会到 Claude                                                                                                       | 120 秒 |
 | package | 打包后的应用在干净的环境里(没有 bun、node、仓库)找到自带的 daemon 和 Claude,启动 daemon,窗口显示已连接;页面被锁住(CSP、没有 Node、桥接只有约定的方法)                                                    | 90 秒  |
 | web     | 构建出的页面在无界面的 Chromium 里,浏览器自己的鼠标键盘:连接、建会话、打字和粘贴 Markdown、聊天、回答权限(工具真的运行)、重载;后面是真的 daemon、Claude 适配、SDK 和模拟 API                             | 150 秒 |
+
+## 性质测试(packages/ui)
+
+`packages/ui/test/*.property.test.ts` 用 fast-check 对纯逻辑跑随机输入：会话 reducer(任意 `session/update` 序列，含不带 status 的部分更新)、命令标签(sed 的各种写法)、流式 Markdown 修补、ANSI 尾部与全文、右侧面板的存取。每条性质的注释写着它防的是哪次修过的 bug。生成器在 `test/arbitraries.ts`。
+
+- 门禁里每条跑 300 次，种子随机：失败时 fast-check 打印 `seed` 和缩小后的反例，用它复现，再决定是代码错(修代码)还是性质写错(改性质)，不要只换种子重跑。
+- 深跑：`FC_RUNS=20000 bun test test/*.property.test.ts`(在 `packages/ui` 下，约 1 秒)。改了这些模块，提交前跑一次。
+- 性质测试不是证明：它找反例，找不到不等于成立。
 
 ## macOS 签名包更新验收
 

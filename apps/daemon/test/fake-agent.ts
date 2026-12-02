@@ -9,8 +9,10 @@ import {
 import type { AgentDefinition } from "../src/index.ts";
 
 type Script = {
+  beforePromptAck?: (text: string) => Promise<void>;
   /** Called on `session/new` before creating the session (e.g. to reject with `-32000`). */
   onNew?: () => Promise<void>;
+  onSetConfig?: () => Promise<void>;
   /** Called when a prompt arrives: what the agent does with it. */
   onPrompt?: (ctx: Turn) => Promise<unknown>;
   /** How every turn ends. Default `end_turn`. */
@@ -144,6 +146,7 @@ export const fakeAgent = (
           : {};
       })
       .onRequest(methods.agent.session.setConfigOption, async ({ params, client }) => {
+        await script.onSetConfig?.();
         log.configs.push(params as unknown as Record<string, unknown>);
         if (control.rejectConfig.has(params.configId))
           throw new RequestError(-32602, "No such setting");
@@ -170,7 +173,7 @@ export const fakeAgent = (
         log.cancels++;
         for (const resolve of cancelResolvers.splice(0)) resolve();
       })
-      .onRequest(methods.agent.session.prompt, ({ params, client }) => {
+      .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
         const sessionId = params.sessionId;
         const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
         if (
@@ -257,6 +260,7 @@ export const fakeAgent = (
               stopReason: script.stopReason ?? "end_turn",
             });
         })().catch(() => {});
+        await script.beforePromptAck?.(text);
         return { messageId };
       });
     return app;

@@ -16,6 +16,7 @@ import type {
   SendVia,
 } from "../api.ts";
 import { MENTION_META, mentionText } from "../draft.ts";
+import { listenerSet } from "../listeners.ts";
 import { sessionLabel, sessionUri } from "../mention.ts";
 import { revealInDiff } from "../reveal.ts";
 import { BlankSlice } from "./blank.ts";
@@ -49,25 +50,22 @@ const UPDATE_CHECK_MS = 4_000;
  */
 export class DiffModes {
   readonly #modes = new Map<string, "session" | "workspace">();
-  readonly #listeners = new Set<() => void>();
+  readonly #listeners = listenerSet();
   #wrap = false;
   /** Whether a change's long lines wrap. Not by default: code keeps its lines, and the change scrolls sideways. */
   wraps = (): boolean => this.#wrap;
   setWrap = (wrap: boolean): void => {
     if (this.#wrap === wrap) return;
     this.#wrap = wrap;
-    for (const listener of [...this.#listeners]) listener();
+    this.#listeners.emit();
   };
   get = (key: string): "session" | "workspace" | undefined => this.#modes.get(key);
   set = (key: string, mode: "session" | "workspace"): void => {
     if (this.#modes.get(key) === mode) return;
     this.#modes.set(key, mode);
-    for (const listener of [...this.#listeners]) listener();
+    this.#listeners.emit();
   };
-  subscribe = (listener: () => void): (() => void) => {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
-  };
+  subscribe = this.#listeners.subscribe;
 }
 
 export class AppStore extends StoreBase {

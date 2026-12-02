@@ -154,6 +154,20 @@ export const protectedFiles = (dataDir: string, extra: readonly string[] = []): 
   return [...paths];
 };
 
+export const agentProtectedFiles = (
+  dataDir: string,
+  executor?: { tokenFile?: string | undefined },
+): string[] => {
+  const executorFiles =
+    executor === undefined
+      ? []
+      : [
+          join(dataDir, "config.json"),
+          ...(executor.tokenFile !== undefined ? [executor.tokenFile] : []),
+        ];
+  return protectedFiles(dataDir, executorFiles);
+};
+
 /** Whether the file holds a secret now, read at the start of a session. */
 export const hasSecrets = (dataDir: string): boolean => {
   try {

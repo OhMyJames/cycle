@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { blobName, daemonManifestName, daemonSignatureName } from "../src/channel.ts";
@@ -489,4 +489,90 @@ test("a turn that ends is looked at at once", async () => {
   });
   update.nudge();
   await until(() => applied.length === 1, "the look");
+});
+
+test("a transient signature skew retries once with no-cache, and a persistent mismatch never pins ETag on 304", async () => {
+  const installDir = await installed(OLD);
+  const oldChannel = channel(manifestFor(OLD), OLD);
+  const newChannel = channel(manifestFor(NEW), NEW);
+  const oldSig = await (await fetch(`${oldChannel.baseUrl}daemon-linux-x64.json.sig`)).text();
+  const newSig = await (await fetch(`${newChannel.baseUrl}daemon-linux-x64.json.sig`)).text();
+  const oldManifestBytes = new Uint8Array(
+    await (await fetch(`${oldChannel.baseUrl}daemon-linux-x64.json`)).arrayBuffer(),
+  );
+  const newManifestBytes = new Uint8Array(
+    await (await fetch(`${newChannel.baseUrl}daemon-linux-x64.json`)).arrayBuffer(),
+  );
+
+  // Case 1: seed `#etag` with OLD first, then serve NEW `.json` + stale `.sig` once; retry uses `no-cache` and no `If-None-Match`.
+  let serveNew = false;
+  let sigReads = 0;
+  const manifestHeaders: { ifNoneMatch: string | null; cacheControl: string | null }[] = [];
+  const skewServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: async (request) => {
+      const name = new URL(request.url).pathname.slice(1);
+      if (name === "daemon-linux-x64.json") {
+        manifestHeaders.push({
+          ifNoneMatch: request.headers.get("if-none-match"),
+          cacheControl: request.headers.get("cache-control"),
+        });
+        if (!serveNew) return new Response(oldManifestBytes, { headers: { etag: '"v100"' } });
+        if (request.headers.get("if-none-match") === '"v200"') {
+          return new Response(null, { status: 304 });
+        }
+        return new Response(newManifestBytes, { headers: { etag: '"v200"' } });
+      }
+      if (name === "daemon-linux-x64.json.sig") {
+        if (!serveNew) return new Response(oldSig);
+        sigReads++;
+        return new Response(sigReads === 1 ? oldSig : newSig);
+      }
+      return fetch(`${newChannel.baseUrl}${name}`);
+    },
+  });
+  try {
+    const first = updater(installDir, `http://127.0.0.1:${skewServer.port}/`);
+    await first.update.check();
+    serveNew = true;
+    expect(await first.update.check()).toEqual({ updates: "on", pending: { version: "0.3.200" } });
+    expect(first.logged).not.toContain("self_update_signature_refused");
+    expect(manifestHeaders.slice(1)).toEqual([
+      { ifNoneMatch: '"v100"', cacheControl: null },
+      { ifNoneMatch: null, cacheControl: "no-cache" },
+    ]);
+  } finally {
+    await skewServer.stop(true);
+  }
+
+  // Case 2: `.sig` stays stale across the whole check, then catches up while `.json` keeps the same ETag.
+  await rm(stagedDir(installDir), { recursive: true, force: true });
+  await rm(`${stagedDir(installDir)}.json`, { force: true });
+  let allowGoodSig = false;
+  const pinnedServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: async (request) => {
+      const name = new URL(request.url).pathname.slice(1);
+      if (name === "daemon-linux-x64.json") {
+        if (request.headers.get("if-none-match") === '"v200"') {
+          return new Response(null, { status: 304 });
+        }
+        return new Response(newManifestBytes, { headers: { etag: '"v200"' } });
+      }
+      if (name === "daemon-linux-x64.json.sig") {
+        return new Response(allowGoodSig ? newSig : oldSig);
+      }
+      return fetch(`${newChannel.baseUrl}${name}`);
+    },
+  });
+  try {
+    const second = updater(installDir, `http://127.0.0.1:${pinnedServer.port}/`);
+    expect(await second.update.check()).toEqual({ updates: "on", skipped: "signature_refused" });
+    allowGoodSig = true;
+    expect(await second.update.check()).toEqual({ updates: "on", pending: { version: "0.3.200" } });
+  } finally {
+    await pinnedServer.stop(true);
+  }
 });

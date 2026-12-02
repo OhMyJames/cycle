@@ -59,35 +59,38 @@ export const registerAttach = (
       } else throw new RpcError(INVALID_PARAMS, "Unknown replayFrom", { replayFrom: raw });
     }
     const conn = me();
-    for (const old of session.attachments) {
-      if (old.conn === conn) {
-        old.detach();
-        session.attachments.delete(old);
-      }
-    }
-    const attachment: Attachment = { conn, ready: false, detach: () => {} };
-    session.attachments.add(attachment);
-    session.lastActive = core.now();
+    const attachment = session.attach(conn, core.now());
+    const ensureCurrent = () => {
+      if (!session.attachments.has(attachment)) throw new RpcError(-32800, "Attachment ended");
+    };
+    const send = deliver(core, session, attachment);
     try {
       const { detach } = await attach(
         session.log,
         after,
-        deliver(core, session, attachment),
+        async (record) => {
+          ensureCurrent();
+          return send(record);
+        },
         async (replayedTo) => {
           // ACP v2: the replay is ended by one replay_complete, then the current state.
           if (replaying) {
+            ensureCurrent();
             await conn.notify(SESSION_UPDATE, {
               sessionId: session.id,
               update: { sessionUpdate: "replay_complete" },
               _meta: { [META.seq]: replayedTo },
             });
           }
+          ensureCurrent();
           await conn.notify(SESSION_UPDATE, { sessionId: session.id, update: session.snapshot() });
         },
       );
       attachment.detach = detach;
+      if (!session.attachments.has(attachment)) detach();
+      ensureCurrent();
     } catch (error) {
-      session.attachments.delete(attachment);
+      session.detach(attachment);
       throw error;
     }
     // Requests still waiting from before are asked of this client too.

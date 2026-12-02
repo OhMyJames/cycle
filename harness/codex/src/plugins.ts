@@ -192,7 +192,14 @@ export const withPluginEnabled = (toml: string, id: string, enabled: boolean): s
   return lines.join("\n");
 };
 
+const marketplaceOfId = (id: string): string | undefined => {
+  const at = id.lastIndexOf("@");
+  return at > 0 && at < id.length - 1 ? id.slice(at + 1) : undefined;
+};
+
 export class CodexPlugins {
+  /** Codex plugins are loaded directly by Codex and carry no HTTP MCP servers for the daemon gateway to proxy. */
+  readonly hasServers = false;
   readonly #executable: () => string | undefined;
   readonly #args: readonly string[];
   readonly #env: Record<string, string>;
@@ -243,11 +250,19 @@ export class CodexPlugins {
     }
   }
 
-  async #listing(): Promise<{ installed: CodexPlugin[]; available: CodexPlugin[] }> {
-    const listing = await this.#json(["list", "--json"]);
+  async #listing(marketplace?: string): Promise<{
+    installed: CodexPlugin[];
+    available: CodexPlugin[];
+  }> {
+    const args =
+      marketplace !== undefined ? ["list", "-m", arg(marketplace), "--json"] : ["list", "--json"];
+    const listing = await this.#json(args);
     // An answer that is not a listing is a failure, never "nothing is installed".
     if (!isObject(listing) || !Array.isArray(listing.installed)) {
-      throw new CodexPluginError("failed", "codex plugin list --json did not return a listing");
+      throw new CodexPluginError(
+        "failed",
+        `codex plugin ${args.join(" ")} did not return a listing`,
+      );
     }
     const installed: CodexPlugin[] = [];
     for (const raw of listing.installed) {
@@ -281,8 +296,8 @@ export class CodexPlugins {
     return { sources, installed, available };
   }
 
-  async installed(): Promise<CodexPlugin[]> {
-    return (await this.#listing()).installed;
+  async installed(marketplace?: string): Promise<CodexPlugin[]> {
+    return (await this.#listing(marketplace)).installed;
   }
 
   async install(id: string): Promise<void> {
@@ -294,10 +309,11 @@ export class CodexPlugins {
   }
 
   async update(id: string): Promise<{ updated: boolean }> {
-    const before = (await this.installed()).find((plugin) => plugin.id === id);
+    const marketplace = marketplaceOfId(id);
+    const before = (await this.installed(marketplace)).find((plugin) => plugin.id === id);
     // `add` of what is installed installs what its marketplace has now.
     await this.#exec(["add", arg(id)], WRITE_TIMEOUT_MS);
-    const after = (await this.installed()).find((plugin) => plugin.id === id);
+    const after = (await this.installed(marketplace)).find((plugin) => plugin.id === id);
     return { updated: before?.version !== after?.version };
   }
 
@@ -340,11 +356,15 @@ export class CodexPlugins {
     const have = sources.find((source) => source.id === bundle.marketplace);
     const same = have !== undefined && samePath(have.location, bundle.root);
     const turnedOff = new Set(
-      same ? [] : (await this.installed()).filter((p) => p.enabled === false).map((p) => p.id),
+      same || have === undefined
+        ? []
+        : (await this.installed(bundle.marketplace))
+            .filter((p) => p.enabled === false)
+            .map((p) => p.id),
     );
     if (have !== undefined && !same) await this.removeSource(have.id);
     if (!same) await this.#exec(["marketplace", "add", bundle.root], WRITE_TIMEOUT_MS);
-    const installed = await this.installed();
+    const installed = await this.installed(bundle.marketplace);
     for (const plugin of bundle.plugins) {
       const id = `${plugin.name}@${bundle.marketplace}`;
       const found = installed.find((p) => p.id === id);
@@ -368,7 +388,7 @@ export class CodexPlugins {
     const same = have !== undefined && samePath(have.location, bundle.root);
     if (have !== undefined && !same) await this.removeSource(have.id);
     if (!same) await this.#exec(["marketplace", "add", bundle.root], WRITE_TIMEOUT_MS);
-    const installed = await this.installed();
+    const installed = await this.installed(bundle.marketplace);
     for (const plugin of bundle.plugins) {
       const id = `${plugin.name}@${bundle.marketplace}`;
       const found = installed.find((p) => p.id === id);
@@ -376,7 +396,7 @@ export class CodexPlugins {
       if (found === undefined || found.version !== plugin.version || found.enabled !== false)
         await this.setEnabled(id, false);
     }
-    const now = await this.installed();
+    const now = await this.installed(bundle.marketplace);
     for (const plugin of bundle.plugins) {
       const id = `${plugin.name}@${bundle.marketplace}`;
       const found = now.find((p) => p.id === id);

@@ -201,7 +201,6 @@ export function EnvironmentsSection() {
     });
   return (
     <PageGroup
-      lead={t("settings.environments.lead")}
       action={
         <Button data-variant="outline" onClick={add}>
           {t("environment.add")}
@@ -375,14 +374,11 @@ export function EnvironmentEditor({
   isNew,
   onSave,
   onDone,
-  initialProblem,
 }: {
   environment: Environment;
   isNew: boolean;
   onSave: (environment: Environment) => Promise<EnvironmentProblem | undefined>;
   onDone: () => void;
-  /** Shown from the start: for the gallery. */
-  initialProblem?: EnvironmentProblem | undefined;
 }) {
   const i18n = useI18n();
   const { t } = i18n;
@@ -403,8 +399,8 @@ export function EnvironmentEditor({
     });
   });
   // Line problems are said once a save was tried, and then follow what is typed.
-  const [checked, setChecked] = useState(initialProblem !== undefined);
-  const [problem, setProblem] = useState<EnvironmentProblem | undefined>(initialProblem);
+  const [checked, setChecked] = useState(false);
+  const [problem, setProblem] = useState<EnvironmentProblem | undefined>(undefined);
   const variablesRef = useRef<HTMLTextAreaElement>(null);
   const variablesNote = useId();
   const parsed = parseVariables(variablesText);

@@ -1,13 +1,7 @@
 // Each location's model providers (docs/protocol.md §10 "自带模型"): the page shows what went wrong itself, next to what
 // it was about. A key is only ever on its way to the daemon: nothing here keeps one.
-import type {
-  ProviderAnswer,
-  ProviderDraft,
-  ProviderModel,
-  ProviderProblem,
-  ProvidersRead,
-} from "../api.ts";
-import { answered, messageOf, type StoreKit } from "./core.ts";
+import type { ProviderAnswer, ProviderDraft, ProviderModel, ProviderProblem } from "../api.ts";
+import { answered, readInto, type StoreKit } from "./core.ts";
 
 type Problem = { problem: ProviderProblem; message?: string };
 
@@ -28,20 +22,10 @@ export class ProvidersSlice {
   }
 
   /** Reads the location's providers into the state; why it could not is kept there too. */
-  load = async (locationId: string): Promise<void> => {
-    try {
-      const read: ProvidersRead = await this.#kit.bridge.listProviders(locationId);
-      this.#kit.set((s) => ({ providers: { ...s.providers, [locationId]: { read } } }));
-    } catch (error) {
-      this.#kit.set((s) => ({
-        providers: {
-          ...s.providers,
-          // What was read before stays on screen under the error: it is still the last that is known.
-          [locationId]: { ...s.providers[locationId], error: messageOf(error) },
-        },
-      }));
-    }
-  };
+  load = (locationId: string): Promise<void> =>
+    readInto(this.#kit, "providers", locationId, async () => ({
+      read: await this.#kit.bridge.listProviders(locationId),
+    }));
 
   /** The models a known service serves, or why that is not known. */
   catalog = async (

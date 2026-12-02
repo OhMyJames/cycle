@@ -1,6 +1,14 @@
 import { expect, test } from "bun:test";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import { contentOf, MAX_PATCH, rawOutputOf, resultOf } from "../src/results.ts";
+import {
+  CODE_MODE_MAX_TEXT,
+  clipToolText,
+  contentOf,
+  MAX_PATCH,
+  MAX_TOOL_TEXT,
+  rawOutputOf,
+  resultOf,
+} from "../src/results.ts";
 import { Subagents } from "../src/subagents.ts";
 import { TurnTranslator, titleOf } from "../src/translate.ts";
 
@@ -651,4 +659,136 @@ test("an MCP tool has a title for people; a built-in one does not need one", () 
     name: "mcp__linear__create_issue",
     title: "linear · create_issue",
   });
+});
+
+test("Code Mode inner calls drop Read file bodies and clip long outputs; huge Write/Edit rawInputs drop file bodies", () => {
+  const ccRead = run(
+    call("toolu_cc_1", "Read", { file_path: "/repo/a.ts" }),
+    result("toolu_cc_1", `1\t${"a".repeat(20_000)}`, {
+      type: "text",
+      file: { filePath: "/repo/a.ts", content: "a", numLines: 1, startLine: 1, totalLines: 10 },
+    }),
+  );
+  expect(ccRead[1]).toMatchObject({
+    content: [],
+    locations: [{ path: "/repo/a.ts", line: 1 }],
+    _meta: { "cycle/toolResult": { read: { startLine: 1, numLines: 1, totalLines: 10 } } },
+  });
+
+  // `isVirtual: true` without `toolu_cc_` prefix behaves the same; failed virtual Read keeps its error text.
+  const virtualFailed = run(
+    {
+      ...call("v1", "Read", { file_path: "/repo/missing.ts" }),
+      isVirtual: true,
+    } as unknown as SDKMessage,
+    {
+      ...result("v1", "File does not exist", undefined, true),
+      isVirtual: true,
+    } as unknown as SDKMessage,
+  );
+  expect(virtualFailed[1]?.content).toEqual([
+    { type: "content", content: { type: "text", text: "File does not exist" } },
+  ]);
+
+  const longBash = "x".repeat(CODE_MODE_MAX_TEXT + 500);
+  const [, ccBash] = run(
+    call("toolu_cc_2", "Bash", { command: "cat big" }),
+    result("toolu_cc_2", longBash, { stdout: longBash, stderr: "" }),
+  );
+  const ccText =
+    ((ccBash?.content ?? []) as { content: { text: string } }[])[0]?.content.text ?? "";
+  expect(ccText.length).toBeLessThan(CODE_MODE_MAX_TEXT + 64);
+  expect(ccText).toContain("500 more characters");
+
+  const hugeOut = "y".repeat(MAX_TOOL_TEXT + 250);
+  const [, normalBash] = run(
+    call("b_norm", "Bash", { command: "cat huge" }),
+    result("b_norm", hugeOut, { stdout: hugeOut, stderr: "" }),
+  );
+  const normalText =
+    ((normalBash?.content ?? []) as { content: { text: string } }[])[0]?.content.text ?? "";
+  expect(normalText.length).toBeLessThan(MAX_TOOL_TEXT + 64);
+  expect(normalText).toContain("250 more characters");
+
+  const bigBody = "z".repeat(MAX_PATCH + 10);
+  const [bigWrite] = run(call("w_big", "Write", { file_path: "/repo/huge.md", content: bigBody }));
+  expect(bigWrite?.rawInput).toEqual({ file_path: "/repo/huge.md" });
+  expect(bigWrite?.locations).toEqual([{ path: "/repo/huge.md" }]);
+
+  const [bigMulti] = run(
+    call("m_big", "MultiEdit", {
+      file_path: "/repo/multi.ts",
+      edits: [{ old_string: bigBody, new_string: "ok" }],
+    }),
+  );
+  expect(bigMulti?.kind).toBe("edit");
+  expect(bigMulti?.rawInput).toEqual({ file_path: "/repo/multi.ts" });
+  expect(bigMulti?.locations).toEqual([{ path: "/repo/multi.ts" }]);
+
+  // Surrogate pair at truncation boundary is never split into a lone surrogate.
+  const emojiAtCut = `${"a".repeat(9)}😀tail`;
+  const clipped = clipToolText(emojiAtCut, 10);
+  expect(clipped.startsWith(`${"a".repeat(9)}\n…`)).toBe(true);
+  expect(Buffer.from(clipped, "utf8").toString("utf8")).toBe(clipped);
+
+  // `is_virtual: true` (SDK snake_case) does not clobber main-thread context usage and clips `rawOutput` payloads.
+  const mixedDoc = [
+    { type: "document", source: { type: "base64", data: "P".repeat(CODE_MODE_MAX_TEXT + 100) } },
+    { type: "text", text: "T".repeat(CODE_MODE_MAX_TEXT + 100) },
+  ];
+  const [, vDoc] = run(
+    {
+      ...call("v_doc", "Read", { file_path: "/repo/a.pdf" }),
+      is_virtual: true,
+    } as unknown as SDKMessage,
+    { ...result("v_doc", mixedDoc), is_virtual: true } as unknown as SDKMessage,
+  );
+  const rawArr = vDoc?.rawOutput as { source?: { data?: string }; text?: string }[];
+  expect(rawArr[0]?.source?.data).toBe("");
+  expect((rawArr[1]?.text ?? "").length).toBeLessThan(CODE_MODE_MAX_TEXT + 64);
+});
+
+test("Subagents throttles rapid identical task_progress ticks while passing tool/state/summary changes through", () => {
+  let clock = 1_000;
+  const subagents = new Subagents({ now: () => clock, progressIntervalMs: 1_000 });
+  subagents.update({
+    subtype: "task_started",
+    task_id: "sub1",
+    description: "Scan repo",
+    task_type: "local_agent",
+  });
+  expect(
+    subagents.update({ subtype: "task_progress", task_id: "sub1", last_tool_name: "Read" }),
+  ).toBeDefined();
+  clock += 50;
+  expect(
+    subagents.update({ subtype: "task_progress", task_id: "sub1", last_tool_name: "Read" }),
+  ).toBeUndefined();
+  // Omitted `last_tool_name` heartbeat does not reset `lastTool` or defeat throttling.
+  clock += 50;
+  expect(subagents.update({ subtype: "task_progress", task_id: "sub1" })).toBeUndefined();
+  clock += 50;
+  expect(
+    subagents.update({ subtype: "task_progress", task_id: "sub1", last_tool_name: "Read" }),
+  ).toBeUndefined();
+  // Tool change emits immediately even within the interval.
+  clock += 50;
+  expect(
+    subagents.update({ subtype: "task_progress", task_id: "sub1", last_tool_name: "Bash" }),
+  ).toBeDefined();
+  // Explicit summary emits immediately even with same tool.
+  clock += 50;
+  expect(
+    subagents.update({
+      subtype: "task_progress",
+      task_id: "sub1",
+      last_tool_name: "Bash",
+      summary: "Halfway done",
+    }),
+  ).toBeDefined();
+  // After interval elapses, same tool emits again.
+  clock += 1_000;
+  expect(
+    subagents.update({ subtype: "task_progress", task_id: "sub1", last_tool_name: "Bash" }),
+  ).toBeDefined();
 });

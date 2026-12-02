@@ -13,17 +13,20 @@ const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/
 
 export const MAX_PR_TITLE_LENGTH = 256;
 
+/** Strips a leading team prefix (`infra.CYC-626` -> `CYC-626`) for tracker closing keywords. */
+export const shortIssueKey = (key: string): string => key.replace(/^[a-z0-9][a-z0-9-]*\./, "");
+
 /** Whether `text` contains the exact closing keyword `Closes <key>` (not a prefix of a larger number). */
 export const hasClosingKeyword = (text: string, key: string): boolean =>
   new RegExp(`(?:^|\\W)Closes ${escapeRegExp(key)}(?=$|\\W)`).test(text);
 
 /**
- * The pull request's title. Always carries `Closes <key>` within GitHub's 256-character cap so the tracker's GitHub
- * integration moves the work item to Done when the pull request is merged.
+ * The pull request's title. Always carries unprefixed `Closes <shortKey>` within GitHub's 256-character cap so the
+ * tracker's GitHub integration moves the work item to Done when the pull request is merged.
  */
 export const renderPrTitle = (issue: Pick<Issue, "key" | "title">): string => {
   const prefix = `${issue.key} `;
-  const suffix = ` (Closes ${issue.key})`;
+  const suffix = ` (Closes ${shortIssueKey(issue.key)})`;
   const cleanTitle = issue.title.replace(/\s+/g, " ").trim();
   const budget = MAX_PR_TITLE_LENGTH - prefix.length - suffix.length;
   const text =
@@ -39,20 +42,22 @@ export const renderPrTitle = (issue: Pick<Issue, "key" | "title">): string => {
 };
 
 /**
- * Checks that the title (within 256 chars) and the first line of the body carry `Closes <key>` before opening a PR.
+ * Checks that the title (within 256 chars) and the first line of the body carry unprefixed `Closes <shortKey>` before
+ * opening a PR.
  */
 export const validatePr = (
   key: string,
   title: string,
   body: string,
 ): { ok: true } | { ok: false; reason: string } => {
+  const closingKey = shortIssueKey(key);
   if (title.length > MAX_PR_TITLE_LENGTH)
     return { ok: false, reason: `PR 标题超过 ${MAX_PR_TITLE_LENGTH} 字符上限。` };
-  if (!hasClosingKeyword(title, key))
-    return { ok: false, reason: `PR 标题缺少关闭关键词「Closes ${key}」。` };
+  if (!hasClosingKeyword(title, closingKey))
+    return { ok: false, reason: `PR 标题缺少关闭关键词「Closes ${closingKey}」。` };
   const firstBodyLine = body.split(/\r?\n/, 1)[0]?.trim() ?? "";
-  if (!hasClosingKeyword(firstBodyLine, key))
-    return { ok: false, reason: `PR 正文首行缺少关闭关键词「Closes ${key}」。` };
+  if (!hasClosingKeyword(firstBodyLine, closingKey))
+    return { ok: false, reason: `PR 正文首行缺少关闭关键词「Closes ${closingKey}」。` };
   return { ok: true };
 };
 
@@ -129,7 +134,7 @@ export const renderPr = (input: {
 ${formatGraphTable(input.graph, { includeCommits: true })}
 
 `;
-  return `Closes ${input.issue.key}
+  return `Closes ${shortIssueKey(input.issue.key)}
 
 ## 目的
 
@@ -177,6 +182,8 @@ export const readCiOnce = async (input: {
   prRef: string;
   requiredChecks?: readonly string[] | undefined;
   expectedHeadSha?: string | undefined;
+  /** Epoch ms when waiting for this head began (e.g. `ciWait.since`), used for the post-push settle window. */
+  sinceMs?: number | undefined;
   forge: Forge;
   cwd: string;
   commandTimeoutMs: number;
@@ -189,7 +196,13 @@ export const readCiOnce = async (input: {
 }): Promise<ReadCiOnceResult> => {
   const at = { cwd: input.cwd, timeoutMs: input.commandTimeoutMs };
   const poll = () =>
-    input.forge.ciStatus(at, input.prRef, input.expectedHeadSha, input.requiredChecks);
+    input.forge.ciStatus(
+      at,
+      input.prRef,
+      input.expectedHeadSha,
+      input.requiredChecks,
+      input.sinceMs !== undefined ? { sinceMs: input.sinceMs } : undefined,
+    );
   const read = await (input.guardRead ? input.guardRead(poll) : poll());
   if (!read.ok) return { outcome: "error", error: read.error };
   if (read.status.state === "passed") return { outcome: "passed", status: read.status };
@@ -212,12 +225,24 @@ export const readCiOnce = async (input: {
   return { outcome: "pending", status: read.status };
 };
 
+/** Names of every check counted in a `CiStatus`, falling back to `fallback` when no status was read. */
+export const countedCiChecks = (
+  status: Pick<CiStatus, "checks"> | undefined,
+  fallback: readonly string[] = [],
+): string[] =>
+  status !== undefined && status.checks.length > 0
+    ? status.checks.map((c) => c.name)
+    : [...fallback];
+
 /**
  * Formats the independent PR review conclusion posted as a GitHub PR comment (CYC-332).
  */
 export const renderReviewComment = (input: {
   issueKey: string;
-  ciChecks: readonly string[];
+  /** Fallback check names when `ciStatus` is not given (or has no checks). */
+  ciChecks?: readonly string[] | undefined;
+  /** Actual CI status read for the commit; every counted check in `ciStatus.checks` is listed. */
+  ciStatus?: Pick<CiStatus, "checks"> | undefined;
   ciGreen: boolean;
   sessionId: string | null;
   verdict?: ReviewVerdict | undefined;
@@ -226,9 +251,10 @@ export const renderReviewComment = (input: {
   /** D4.2: the Project does not auto-merge; a merge conclusion waits for a person. */
   held?: boolean | undefined;
 }): string => {
+  const checks = countedCiChecks(input.ciStatus, input.ciChecks);
   const ciLine = input.ciGreen
-    ? `CI（${input.ciChecks.join(" / ")}）：✅ 全绿`
-    : `CI（${input.ciChecks.join(" / ")}）：❌ 未确认全绿`;
+    ? `CI（${checks.join(" / ")}）：✅ 全绿`
+    : `CI（${checks.join(" / ")}）：❌ 未确认全绿`;
   const sessionLine = `评审会话：\`${input.sessionId ?? "-"}\` · 依据：\`REVIEW.md\` · 工单：${input.issueKey}`;
 
   if (input.systemError != null) {

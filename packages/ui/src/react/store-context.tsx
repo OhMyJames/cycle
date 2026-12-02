@@ -13,7 +13,7 @@ export const useAppStore = (): AppStore => {
   return store;
 };
 
-/** The store, where there is one: a part also drawn on its own (in a test or the gallery) works without it. */
+/** The store, where there is one: a part also drawn on its own (in a test) works without it. */
 export const useOptionalAppStore = (): AppStore | undefined => useContext(StoreContext);
 
 /** Reads part of the state, and draws again when that part changes. */

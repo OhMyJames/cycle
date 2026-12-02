@@ -22,7 +22,7 @@ export const enUS = {
   // Ends every line about a location that is not connected, on a page with a box: the box does not say it
   "notice.draftKept": "Your draft is kept.",
   "session.awayIncompatible":
-    "{location} is not connected: Cycle there and this app speak different protocols. Its notice says what to update.",
+    "{location} is not connected: Cycle there speaks a different protocol. Its notice says what to update.",
   "session.awayBecause": "{location} is not connected: {reason}",
   "session.awayBanner":
     "{location} is not connected. This is what the session had when it went away.",
@@ -54,13 +54,12 @@ export const enUS = {
   "browser.back": "Back",
   "browser.forward": "Forward",
   "browser.empty": "Preview a page on this computer",
-  "browser.empty.body": "Type the address of a development server, like localhost:3000.",
+  "browser.empty.body": "Type an address like localhost:3000.",
   "browser.failed": "This page did not load",
-  "browser.failed.body":
-    "Check that the development server is running, then open the address again.",
+  "browser.failed.body": "Check that the development server is running.",
   "browser.refused": "Only localhost can be opened here",
   "browser.refused.body":
-    "Use localhost, 127.0.0.1 or [::1]. Pages elsewhere are not opened, and nothing you are signed in to elsewhere is shared.",
+    "Use localhost, 127.0.0.1 or [::1]. Your sign-ins elsewhere are not shared.",
   "panel.tab.browser": "Browser",
   "diff.view": "What to compare",
   "diff.view.session": "This session",
@@ -69,9 +68,8 @@ export const enUS = {
   "diff.collapseAll": "Collapse all files",
   "diff.wrap": "Wrap long lines",
   "diff.session.scope":
-    "Edits the agent made with its file tools, latest turn first. Changes made by commands are not included.",
+    "Only edits from the agent's file tools. Changes made by commands are not here.",
   "diff.session.empty": "No edits in this session yet",
-  "diff.session.emptyBody": "Files the agent edits or writes show here, turn by turn.",
   "diff.turn.untitled": "A turn with no words",
   "diff.noPath": "A file the agent did not name",
   "diff.status.created": "new",
@@ -90,8 +88,7 @@ export const enUS = {
   "diff.workspace.notGitBody":
     "The workspace view compares with the last commit. This session's edits are under This session.",
   "diff.workspace.untrusted": "This repository is not trusted",
-  "diff.workspace.untrustedBody":
-    "Git reads the repository's own settings, so Cycle runs it only where you trust the folder. Trust {folder} from the workspace menu to compare it here.",
+  "diff.workspace.untrustedBody": "Trust {folder} from the workspace menu to compare it here.",
   "diff.workspace.against": "Against commit {commit}",
   "diff.workspace.noCommit": "No commits yet: everything is new",
   "diff.workspace.checkAgain": "Check again",
@@ -248,7 +245,7 @@ export const enUS = {
   "app.starting": "Starting…",
   "location.connecting": "Connecting to this location…",
   "location.incompatible":
-    "Cycle there and this app speak different protocols. Its notice says what to update.",
+    "Cycle there speaks a different protocol. Its notice says what to update.",
   "location.notConnected": "Not connected to this location.",
   "location.connectAgain": "Connect again",
 
@@ -325,9 +322,9 @@ export const enUS = {
   "composer.continue.idle":
     "This session has been idle, so the next reply sends the whole conversation again at full cost.",
   "composer.continue.high_ratio":
-    "This conversation has filled most of the model's window. Continue in a new session before replies slow down or it has to compact.",
+    "This conversation fills most of the model's window. Continue in a new session.",
   "composer.continue.repeated_compaction":
-    "This conversation has been compacted several times. A new session carries on better than compacting it again.",
+    "This conversation has been compacted several times. Continue in a new session.",
   "composer.continue.action": "Continue in new session",
   "composer.dropFiles": "Drop files to attach them",
   // The agent takes images only
@@ -416,9 +413,9 @@ export const enUS = {
   // Messages sent while the agent works, waiting their turn
   "composer.queued.label": "Queued messages",
   "composer.updating":
-    "Cycle is updating. It restarts when the running tasks end; messages sent now go out after the restart.",
+    "Cycle restarts to update when the running tasks end; messages sent now go out after the restart.",
   "composer.updating.until":
-    "Cycle is updating. It restarts when the running tasks end, by {time} at the latest; messages sent now go out after the restart.",
+    "Cycle restarts to update when the running tasks end, by {time} at the latest; messages sent now go out after the restart.",
   "composer.queued.tag": "Queued",
   "composer.queued.edit": "Edit queued message: {preview}",
   "composer.queued.editShort": "Edit",
@@ -652,7 +649,6 @@ export const enUS = {
   "step.elapsedMinutesSeconds": "{minutes}m {seconds}s",
   "session.settings": "Session settings",
   "session.display": "Display mode",
-  "session.display.description": "Only how this session is shown here. The agent is not told.",
   "session.display.normal": "Normal",
   "session.display.normal.description": "What the agent says and does, without its thinking.",
   "session.display.detailed": "Detailed",
@@ -702,7 +698,7 @@ export const enUS = {
   // Folder trust: whether a folder may run the commands its own settings name (docs/protocol.md §8)
   "trust.title": "Trust this folder?",
   "trust.description":
-    "{location} would run what this folder's own settings name: hooks, and the servers and helpers in .mcp.json. Trust it only if you trust what is in it. Folders inside it follow this choice.",
+    "{location} would run the hooks and .mcp.json servers this folder names. Trust it only if you trust its contents; folders inside follow this choice.",
   "trust.startTrusted": "Trust and start",
   "trust.startUntrusted": "Start without trusting",
   "trust.back": "Back",
@@ -764,13 +760,10 @@ export const enUS = {
   "loop.timeline.kind.research": "Research",
   "loop.timeline.searchPlaceholder": "Filter by ticket or step…",
   "loop.timeline.empty.title": "No Loop activity yet",
-  "loop.timeline.empty.body":
-    "Loop runs, planning rounds, and their sessions will appear here in chronological order.",
   "loop.timeline.noMatch.title": "Nothing matches these filters",
   "loop.timeline.noMatch.body": "Try widening the status, type, or search filter.",
   "loop.timeline.clearFilters": "Clear filters",
   "loop.timeline.error.title": "Could not load the timeline",
-  "loop.timeline.error.body": "The Loop server did not answer with this project's progress.",
   "loop.timeline.loadMore": "Show more",
   "loop.timeline.openSession": "Open session",
   "loop.timeline.sessionPanel": "Session",
@@ -819,8 +812,7 @@ export const enUS = {
   "loop.backlog.empty": "No tickets in Backlog",
   "loop.epics.empty": "No Epics on this board",
   "loop.offline.title": "The Loop server is not running",
-  "loop.offline.body":
-    "Start it on this computer to see its Projects. The Projects below are the ones it had last time.",
+  "loop.offline.body": "Start it on this computer. The Projects below are from last time.",
   "loop.offline.note": "Offline",
   "loop.run.running": "Running",
   "loop.run.idle": "Not running",
@@ -900,6 +892,7 @@ export const enUS = {
   "loop.pending.note": "Planning summary",
   "loop.fail.not_allowed":
     "Nothing was changed: the ticket is no longer where it was. Read the board again.",
+  "loop.fail.not_found": "Nothing was changed: this ticket was not found. Read the board again.",
   "loop.fail.invalid_verify":
     "Nothing was changed: one of the verify commands is not on Loop's allowlist.",
   "loop.fail.offline":
@@ -1021,7 +1014,7 @@ export const enUS = {
   "loop.run.cancel": "Cancel turn",
   "loop.run.cancelTitle": "Cancel current turn of {id}?",
   "loop.run.cancelBody":
-    "The running agent turn will be interrupted so Loop can retry or hand it back. The ticket itself is not removed.",
+    "The agent's turn is interrupted so Loop can retry or hand it back. The ticket stays.",
   "loop.run.cancelConfirm": "Cancel turn",
   "loop.run.cancelled": "Cancelled the current turn.",
   "loop.run.notRunning": "No active turn was running.",
@@ -1079,14 +1072,12 @@ export const enUS = {
   "loop.graph.skipLabel": "Skip node {title}",
   "loop.graph.editLabel": "Edit node {title}",
   "loop.graph.editTitle": "Edit node",
-  "loop.graph.editBody":
-    "Adjust what this node should do or how Loop verifies it. Verify commands must match Loop's allowlist.",
+  "loop.graph.editBody": "Verify commands must match Loop's allowlist.",
   "loop.graph.nodeTitle": "Title",
   "loop.graph.verifyHint": "One command per line.",
   "loop.graph.save": "Save node",
   "loop.graph.skipTitle": "Skip node?",
-  "loop.graph.skipBody":
-    "Loop will mark this node skipped and continue with the next ready node without running it.",
+  "loop.graph.skipBody": "Loop skips this node and goes on with the next ready one.",
   "loop.graph.skipConfirm": "Skip node",
   "loop.join": "Join the Dev session",
   "loop.join.missing": "The Dev session is not in the list of any connected location.",
@@ -1101,9 +1092,8 @@ export const enUS = {
   "connectors.sections": "Connectors sections",
   "connectors.section.mcp": "MCP servers",
   "connectors.lead":
-    "MCP servers every agent on {location} can use. Cycle keeps their keys and sign-ins; agents never see them. A change reaches a session the next time its agent starts.",
+    "MCP servers every agent on {location} can use. Agents never see their keys or sign-ins.",
   "connectors.location": "Work in",
-  "connectors.location.description": "Each location keeps its own.",
   "connectors.none": "No connected location can keep connectors or plugins.",
   "connectors.noneBody": "Connect one, or update Cycle on it.",
   "connectors.unsupported": "Cycle on {location} is too old for this.",
@@ -1113,7 +1103,6 @@ export const enUS = {
   "connectors.unreadable": "The connectors could not be read.",
   "connectors.retry": "Try again",
   "connectors.empty": "No connectors yet.",
-  "connectors.emptyBody": "Add an MCP server and every session can use it.",
   "connectors.add": "Add connector",
   "connectors.use": "Use {name} in sessions",
   "connectors.actions": "Actions for {name}",
@@ -1155,8 +1144,7 @@ export const enUS = {
   "connectors.form.clientIdHint": "Only for a server that does not register apps itself.",
   "connectors.form.headers": "Headers",
   "connectors.form.env": "Environment variables",
-  "connectors.form.secretsHint":
-    "Kept by Cycle on {location}. A value is never shown again; you can replace or remove it.",
+  "connectors.form.secretsHint": "Kept by Cycle on {location} and never shown again.",
   "connectors.form.secretSet": "{name} is set",
   "connectors.form.secretRemoving": "{name} is removed when you save",
   "connectors.form.secretRemove": "Remove {name}",
@@ -1193,11 +1181,9 @@ export const enUS = {
   "connectors.values.save": "Save values",
   "connectors.problem.managed":
     "This connector belongs to a plugin. Turn it off or remove it there.",
-  "plugins.lead":
-    "Plugins add skills, commands, hooks and MCP servers to {agent} on {location}. A change applies to sessions started after it.",
   "plugins.agent": "Agent",
-  "plugins.agent.description": "Each agent has its own plugins.",
   "plugins.installed.title": "Installed",
+  "plugins.lead": "A change applies to sessions started after it.",
   "plugins.loading": "Reading plugins…",
   "plugins.unreadable": "The plugins could not be read.",
   "plugins.retry": "Try again",
@@ -1241,10 +1227,9 @@ export const enUS = {
   "plugins.installedMark": "Installed",
   "plugins.installTitle": "Install {name}?",
   "plugins.installDescription":
-    "It comes from {source}. A plugin can run code on {location}, with everything {agent} can reach there: hooks, commands and MCP servers. Install only what you trust.",
+    "It comes from {source}. It can run code on {location} with everything {agent} can reach. Install only what you trust.",
   "plugins.installConfirm": "Install plugin",
   "plugins.sources.title": "Sources",
-  "plugins.sources.lead": "Where the list above comes from.",
   "plugins.sources.add": "Add source",
   "plugins.sources.refresh": "Refresh lists",
   "plugins.sources.refreshing": "Refreshing…",
@@ -1328,15 +1313,13 @@ export const enUS = {
   // Model providers (CYC-300): the owner's own models for Codex, on the API keys page of Settings.
   // The vault: the keys of a location's secrets.env (Settings → Vault, docs/protocol.md §6 "环境")
   "vault.lead":
-    "Secrets kept on {location}, in its secrets.env. An environment names one, and only its terminals and actions get the value, never the agent. Claude and Codex are blocked from reading the file, except Codex in Read only or Full access; Antigravity is not. A value can be replaced and is never shown.",
+    "Secrets in secrets.env on {location}, for environments' terminals and actions, never the agent. Antigravity, and Codex in Read only or Full access, can still read the file.",
   "vault.add": "New item",
   "vault.search": "Search vault",
   "vault.loading": "Reading the vault…",
   "vault.unreadable": "The vault could not be read.",
   "vault.retry": "Try again",
   "vault.empty": "The vault is empty.",
-  "vault.emptyBody":
-    "Add a secret, then name it in an environment to give it to that environment's terminals and actions.",
   "vault.noMatch": "No item matches that.",
   "vault.usedBy": "Used by {names}",
   "vault.unused": "Not used by any environment",
@@ -1352,8 +1335,7 @@ export const enUS = {
   "vault.form.editTitle": "Edit {name}",
   "vault.form.name": "Name",
   "vault.form.namePlaceholder": "GITHUB_TOKEN",
-  "vault.form.nameHint":
-    "Letters, digits and _, not starting with a digit. An environment refers to it by this name.",
+  "vault.form.nameHint": "Letters, digits and _, not starting with a digit.",
   "vault.form.exists": "{name} is already in the vault. Saving replaces its value.",
   "vault.form.value": "Value",
   "vault.form.valueHint":
@@ -1363,17 +1345,15 @@ export const enUS = {
   "vault.form.save": "Save item",
   "vault.removeTitle": "Remove {name}?",
   "vault.removeDescription":
-    "Its value is deleted from secrets.env on {location}. A session whose environment names it will not start until it is set again.",
+    "Its value is deleted from {location}. Sessions that need it will not start until it is set again.",
   "vault.removeConfirm": "Remove item",
   "vault.problem.invalid": "{location} did not accept this: {reason}",
   "vault.problem.failed": "The change did not reach {location}: {reason}",
-  "providers.lead":
-    "Models from your own accounts, for Codex sessions. Keys are kept on {location} and never shown again.",
+  "providers.lead": "Models from your own accounts, for Codex sessions.",
   "providers.loading": "Reading providers…",
   "providers.unreadable": "The providers could not be read.",
   "providers.retry": "Try again",
   "providers.empty": "No providers yet.",
-  "providers.emptyBody": "Add one and its models appear in the model menu of Codex sessions.",
   "providers.add": "Add provider",
   "providers.actions": "Actions for {name}",
   "providers.edit": "Edit",
@@ -1387,7 +1367,6 @@ export const enUS = {
   "providers.removeConfirm": "Remove provider",
   // Storage (CYC-277): what an agent keeps in its home, at the end of its Harness page in Settings.
   "storage.title": "Storage",
-  "storage.lead": "What {agent} keeps on {location}.",
   "storage.loading": "Measuring…",
   "storage.unreadable": "The sizes could not be read.",
   "storage.retry": "Try again",
@@ -1395,7 +1374,7 @@ export const enUS = {
   "storage.emptyBody": "Caches and session records of {agent} appear here once it has run.",
   "storage.unmanaged": "Its home is a folder of your own.",
   "storage.unmanagedBody":
-    "{agent} on {location} uses a folder outside Cycle's data folder, so nothing in it is measured or cleared.",
+    "It uses a folder outside Cycle's data folder, so nothing is measured or cleared.",
   "storage.cache": "Caches",
   "storage.cache.body": "Package downloads. They are fetched again when needed.",
   "storage.cleared": "Cleared {size}.",
@@ -1404,7 +1383,7 @@ export const enUS = {
   "storage.history.body": "Kept so sessions can resume. They are not cleared here.",
   "storage.confirmTitle": "Clear the caches of {agent}?",
   "storage.confirmDescription":
-    "{size} of downloads on {location} are deleted. Logins and session records stay, and the downloads come back the next time {agent} needs them.",
+    "{size} of downloads on {location} are deleted. Logins and session records stay.",
   "storage.problem.busy": "A session of {agent} is working. Clear caches when it has finished.",
   "storage.problem.unmanaged":
     "{agent} on {location} uses a folder outside Cycle's data folder, so nothing was cleared.",
@@ -1432,7 +1411,7 @@ export const enUS = {
   "providers.form.keyRemoving": "The key is removed when you save",
   "providers.form.keyKeep": "Keep saved key",
   "providers.form.keyAddress":
-    "A key stays with the address it was saved for. Enter the key again for the new address, or requests go without one.",
+    "A key works only with the address it was saved for. Enter it again for the new address.",
   "providers.form.models": "Models",
   "providers.form.modelsLoading": "Reading models…",
   "providers.form.modelsUnreadable": "The models of this service could not be read.",
@@ -1454,7 +1433,7 @@ export const enUS = {
   "config.nextTurn":
     "Changes take effect from the next turn. A turn already running keeps the setting it started with.",
   "config.providerLimits":
-    "A session cannot switch between Codex's own models and a provider's, or between providers. Provider models have no web search or image generation, and apply_patch only for some.",
+    "A session cannot switch between Codex's own models and a provider's. Provider models have no web search or image generation.",
   "config.recommended": "Recommended",
   "config.caution": "Caution",
   // A session's setting the daemon has no record of yet: not today's default, which it may not have
@@ -1489,7 +1468,7 @@ export const enUS = {
   "location.addTitle": "Add a location",
   "location.addSubmit": "Add",
   "location.sshNote":
-    "Cycle connects with your system's ssh, so your keys and ~/.ssh/config apply. There is no password prompt.",
+    "Cycle uses your system's ssh, with your keys and ~/.ssh/config. It cannot ask for a password.",
   "location.address": "Address",
   "location.addressHint": "user@host, or an alias",
   "location.name": "Name",
@@ -1502,7 +1481,6 @@ export const enUS = {
   "location.state.closed": "Not connected",
   "session.settingsOffline": "The agent's settings can be changed once its location is connected.",
   "thought.label": "Thinking",
-  "session.settingsDescription": "A change applies to the next thing the agent does.",
   "session.pin": "Pin",
   "session.unpin": "Unpin",
   "session.moreActions": "More actions",
@@ -1638,11 +1616,9 @@ export const enUS = {
   "settings.harness.account.usagePassiveHint":
     "Plan usage appears here after your first conversation.",
   "settings.harness.defaults.title": "Session defaults",
-  "settings.harness.defaults.lead":
-    "New sessions of {agent} start with these settings on {location}.",
   "settings.harness.host.title": "Runtime",
   "settings.harness.host.lead":
-    "Read-only diagnostics from the daemon's config.json. Environment variable values are never shown.",
+    "Read from the daemon's config.json. Values of environment variables are not shown.",
   "settings.harness.host.binary": "Binary",
   "settings.harness.host.binary.builtin": "Built-in",
   "settings.harness.host.binary.configured": "Configured in config.json",
@@ -1663,8 +1639,6 @@ export const enUS = {
     "Restart the daemon (`cycle stop --wait`) to apply host configuration changes.",
   "settings.harness.host.configFile.errorTitle": "config.json has an error",
   "settings.harness.runtime.title": "Agent settings",
-  "settings.harness.runtime.lead":
-    "Saved on {location}. Changes apply without restarting the daemon.",
   "settings.harness.runtime.reset": "Reset",
   "settings.harness.runtime.resetField": "Reset {field} to default",
   "settings.harness.runtime.scope.immediate": "Takes effect immediately",
@@ -1675,17 +1649,17 @@ export const enUS = {
     "Read-only in this version of Cycle. Update the app to edit this setting.",
   "settings.harness.runtime.fileErrorTitle": "agent-settings.json could not be read",
   "settings.harness.runtime.fileErrorBody":
-    "Runtime settings are shown read-only so your file is not overwritten. Fix or remove the file on the host to edit again.",
+    "Fix or remove the file on the host to edit these settings.",
   "settings.harness.runtime.conflictTitle": "Settings changed elsewhere",
   "settings.harness.runtime.conflictBody": "Reload to see the latest values before saving again.",
   "settings.harness.runtime.reload": "Reload",
   "settings.harness.runtime.saveFailed": "Could not save setting",
   "settings.harness.runtime.field.claude.warmStart.title": "Warm start",
   "settings.harness.runtime.field.claude.warmStart.description":
-    "Start a Claude process when a new session is created so slash commands appear before the first message.",
+    "Starts Claude with each new session, so slash commands show before the first message.",
   "settings.harness.runtime.field.claude.maxWarm.title": "Max warm processes",
   "settings.harness.runtime.field.claude.maxWarm.description":
-    "Maximum number of unprompted sessions kept warm before the oldest is reclaimed.",
+    "Unprompted sessions kept warm before the oldest is reclaimed.",
   "settings.harness.runtime.field.claude.progressSummaries.title": "Sub-agent progress summaries",
   "settings.harness.runtime.field.claude.progressSummaries.description":
     "Ask Claude for short model-written progress lines for running sub-agents.",
@@ -1694,10 +1668,10 @@ export const enUS = {
     "Run agy acp with --sandbox enabled to restrict filesystem and shell access.",
   "settings.harness.runtime.field.agy.telemetry.title": "Telemetry",
   "settings.harness.runtime.field.agy.telemetry.description":
-    "Send usage telemetry to Google Antigravity. When disabled, Cycle passes --disable-telemetry.",
+    "Sends usage telemetry to Google Antigravity.",
   "settings.harness.runtime.field.agy.skipPermissions.title": "Skip all permission prompts",
   "settings.harness.runtime.field.agy.skipPermissions.description":
-    "agy edits files, runs commands and calls tools without asking, whatever the session's mode. It can reach everything the daemon's user can. New sessions start with Approvals set to Allow all; each session can change it.",
+    "agy edits files and runs commands without asking, with everything the daemon's user can reach. New sessions start on Allow all.",
   "settings.harness.account.signIn": "Sign in",
   "settings.harness.account.signOut": "Sign out",
   "settings.harness.auth.title": "Sign in to {agent}",
@@ -1721,7 +1695,7 @@ export const enUS = {
   "settings.harness.auth.fallbackLabel": "Or sign in from a terminal on {location}:",
   "settings.harness.auth.signOutTitle": "Sign out of {agent}?",
   "settings.harness.auth.signOutDescription":
-    "Signs out {agent} on {location}. Running turns keep going; idle sessions restart on the next message, and saved history stays.",
+    "Signs out {agent} on {location}. Running turns keep going, and history stays.",
   "settings.harness.auth.error.binary_unavailable": "The agent binary is unavailable on this host.",
   "settings.harness.auth.error.auth_in_progress":
     "Another sign-in or sign-out is already in progress for this agent.",
@@ -1744,11 +1718,8 @@ export const enUS = {
   "settings.harness.auth.error.failed":
     "Sign-in could not be completed. Try again or use the terminal command below.",
   "settings.language": "Language",
-  "settings.language.description":
-    "The language of the interface. What agents write stays in their own words.",
   "settings.language.system": "Match system ({language})",
   "settings.theme": "Theme",
-  "settings.theme.description": "Light, dark, or the same as the system.",
   "settings.theme.system": "Match system",
   "settings.theme.light": "Light",
   "settings.theme.dark": "Dark",
@@ -1772,32 +1743,26 @@ export const enUS = {
   "settings.shortcuts.suggestion": "Use the suggested message, in an empty message box (or →)",
   "settings.updates": "Updates",
   "settings.loopActor": "Your name in itsaplan",
-  "settings.loopActor.description":
-    "The name recorded in the comment and the log when you approve or return tickets on the Loop page. Can be left empty.",
+  "settings.loopActor.description": "Recorded when you approve or return Loop tickets.",
   "settings.suggestions": "Suggest the next message",
   "settings.suggestions.description":
-    "When a turn ends, the agent suggests what you might send next in the empty message box. Press → or Tab to use it. Not every agent can.",
+    "After a turn, the agent suggests a next message. Press Tab to use it.",
   "settings.notifications.session": "My session notifications",
   "settings.notifications.session.description":
-    "A system notification when one of your sessions needs you, finishes or stops, while the window is not in front.",
+    "Notifies you when a session needs you, finishes or stops.",
   "settings.notifications.loop": "Loop notifications",
-  "settings.notifications.loop.description":
-    "A system notification when a Loop session waits for a permission or an answer, and for Loop notices that need a person.",
+  "settings.notifications.loop.description": "Notifies you when Loop needs a person.",
   "settings.privacy": "Privacy",
   "settings.analytics": "Usage statistics",
   "settings.analytics.description":
-    "Cycle counts which features are used, to improve them. It never sends what you write, your files, or their names.",
-  "settings.codeTheme.description": "Used for code in the conversation, in light and in dark.",
+    "Counts which features are used. It never sends what you write or your files.",
   "settings.codeTheme.preview": "Preview",
-  "settings.locations.lead":
-    "Where sessions run: this computer, and other machines reached over ssh.",
   "settings.locations.actions": "Actions for {name}",
   "settings.locations.edit": "Edit",
   "settings.locations.remove": "Remove",
   "settings.defaults.location": "Work in",
   "settings.defaults.none": "No location is connected.",
-  "settings.defaults.noneBody":
-    "Session defaults are kept on each location. Connect one to see and change them.",
+  "settings.defaults.noneBody": "Connect a location to see and change its session defaults.",
   "settings.defaults.showLocations": "Show locations",
   "settings.defaults.saved": "Saved",
   "app.checkForUpdates": "Check for updates",
@@ -1817,12 +1782,11 @@ export const enUS = {
     "Could not update Cycle on {location}: {error}. Run the command on that machine instead:",
   "daemon.byHand": "Run this on {location}",
   "daemon.confirmTitle": "Update Cycle on {location} to {to}?",
-  "daemon.confirmBody":
-    "Cycle on that machine is stopped and starts again as the new version. No session there is working now.",
+  "daemon.confirmBody": "Cycle there restarts as the new version. No session there is working now.",
   "daemon.confirm": "Update",
   // Sessions on that machine are working: wait for them, or interrupt them
   "daemon.confirmBusy":
-    "Sessions there are working: {sessions}. Updating now interrupts them: each turn ends as interrupted, and queued messages are kept. Or Cycle there can restart as the new version when they finish.",
+    "Sessions there are working: {sessions}. Updating now interrupts their turns; queued messages are kept. Or update when they finish.",
   "daemon.confirmLater": "Update when they finish",
   "daemon.confirmNow": "Update now and interrupt",
   "daemon.untitled": "Untitled session",
@@ -1832,7 +1796,7 @@ export const enUS = {
 
   // Said once, the first time: what is counted, and that it can be turned off (docs/analytics.md)
   "analytics.notice":
-    "Cycle counts which features are used, to improve them. It never sends what you write, your files, or their names. You can turn this off at any time in Settings.",
+    "Cycle counts which features are used. It never sends what you write or your files. You can turn this off in Settings.",
   "analytics.turnOff": "Turn off",
   "analytics.keepOn": "Keep on",
   "account.title": "Sign in to Cycle",
@@ -1858,7 +1822,7 @@ export const enUS = {
   "account.signOut": "Sign out",
   "account.signOutTitle": "Sign out of Cycle?",
   "account.signOutDescription":
-    "Cycle shows the sign-in page until you sign in again. Your sessions, settings and connectors on this computer stay.",
+    "Cycle shows the sign-in page until you sign in again. Your sessions, settings and connectors here stay.",
   "account.state.offline": "Offline",
   "account.gateway.synced": "Cloud credential synced",
   "account.gateway.syncing": "Syncing cloud credential…",
@@ -1870,11 +1834,9 @@ export const enUS = {
   // Environments: reusable setups of scripts, variables and actions (Settings → Environments, docs/desktop.md "环境")
   "settings.section.environments": "Environments",
   "settings.section.vault": "Vault",
-  "settings.environments.lead":
-    "Variables and actions a session can start with. Choose one for a folder when you start a session in it.",
   "settings.environments.empty": "No environments yet.",
   "settings.environments.emptyHint":
-    "An environment gives a session variables, like a database address, and actions, like starting a dev server.",
+    "An environment gives a session variables and actions, like a database address or a dev server.",
   "settings.environments.variables": { one: "{count} variable", other: "{count} variables" },
   "settings.environments.actions": { one: "{count} action", other: "{count} actions" },
   "settings.environments.manage": "Manage {name}",
@@ -1888,11 +1850,9 @@ export const enUS = {
   "environment.name": "Name",
   "environment.namePlaceholder": "Node and Postgres",
   "environment.setup": "Setup script",
-  "environment.setup.note":
-    "Runs in a worktree after Cycle creates it. Cycle does not create worktrees yet, so this is saved and not run.",
+  "environment.setup.note": "Runs after Cycle creates a worktree. For now it is saved, not run.",
   "environment.cleanup": "Cleanup script",
-  "environment.cleanup.note":
-    "Runs before Cycle removes a worktree. Cycle does not create worktrees yet, so this is saved and not run.",
+  "environment.cleanup.note": "Runs before Cycle removes a worktree. For now it is saved, not run.",
   "environment.systems": "Script for",
   "environment.system.default": "All systems",
   "environment.system.macos": "macOS",
@@ -1901,7 +1861,7 @@ export const enUS = {
   "environment.system.hint": "A system with a script of its own runs that one instead.",
   "environment.variables": "Variables",
   "environment.variables.note":
-    "One NAME=value per line, as in a .env file. Lines starting with # are comments. The session's agent, terminals and actions see them. A line with only a NAME is a secret: its value is read from secrets.env on the machine the session runs on, and only terminals and actions get it, never the agent.",
+    "One NAME=value per line, as in .env; the agent sees them. A line with only a NAME is a secret from secrets.env, given to terminals and actions, never to the agent.",
   "environment.variables.placeholder": "DATABASE_URL=postgres://localhost/dev",
   "environment.variables.noEquals": "Line {line}: write it as NAME=value.",
   "environment.variables.unclosedQuote": "Line {line}: the quote is not closed.",
@@ -1912,7 +1872,7 @@ export const enUS = {
   "environment.variables.duplicate": "Line {line}: {name} is already set on line {first}.",
   "environment.actions": "Actions",
   "environment.actions.note":
-    "Buttons in the session's title bar. Each runs its command in a new terminal in the session's folder.",
+    "Buttons in the session's title bar. Each runs its command in a new terminal.",
   "environment.actions.add": "Add action",
   "environment.action.name": "Action name",
   "environment.action.namePlaceholder": "Dev server",
@@ -1957,7 +1917,7 @@ export const enUS = {
   "blank.environment.refused.invalid_variable":
     "The session was not started: the environment's variable {name} is not one a shell can take. Fix it in Settings, Environments.",
   "blank.environment.refused.missing_secret":
-    "The session was not started: the environment needs the secret {name}, and secrets.env on that location has no value for it. Add NAME=value to it, or remove the line in Settings, Environments.",
+    "The session was not started: secrets.env on that location has no value for {name}. Add it there, or remove the line in Settings, Environments.",
   "blank.environment.refused.too_large":
     "The session was not started: the environment is larger than Cycle on that location takes. Shorten it in Settings, Environments.",
   "blank.environment.refused.invalid_environment":
@@ -1974,7 +1934,7 @@ export const enUS = {
   "blank.branch.turnsOn": "Picking another branch starts a worktree.",
   "blank.worktree": "Worktree",
   "blank.environment.refused.not_a_repository":
-    "The session was not started: the folder is not in a git repository, so there is no worktree to make. Turn the worktree off, or choose another folder.",
+    "The session was not started: the folder is not in a git repository. Turn the worktree off, or choose another folder.",
   "blank.environment.refused.invalid_name":
     "The session was not started: Cycle could not name the worktree. Try again.",
   "blank.environment.refused.invalid_base":
@@ -1982,7 +1942,7 @@ export const enUS = {
   "session.worktree.setupFailed":
     "This worktree's setup script failed. The session works, but it may not be ready. What it said:",
   "session.deleteUnsaved":
-    "Its worktree holds work that is nowhere else: the files and commits below. Deleting the session removes the worktree and this work for good.",
+    "Its worktree holds files and commits that are nowhere else. Deleting the session removes them for good.",
   "session.deleteUnsavedRefused":
     "The worktree holds work that is not saved anywhere else. Delete again to discard it.",
   "session.deleteDiscard": "Discard and delete",

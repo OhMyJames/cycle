@@ -2,7 +2,7 @@
 // what it was about.
 import type { PluginFailure, PluginInfo } from "../api.ts";
 import type { ConnectorsSlice } from "./connectors.ts";
-import { answered, messageOf, type StoreKit } from "./core.ts";
+import { answered, readInto, type StoreKit } from "./core.ts";
 import { pluginsKey } from "./state.ts";
 
 export class PluginsSlice {
@@ -21,17 +21,11 @@ export class PluginsSlice {
   }
 
   /** Reads an agent's installed plugins and their sources into the state; why it could not is kept there too. */
-  load = async (locationId: string, agentId: string): Promise<void> => {
-    const key = pluginsKey(locationId, agentId);
-    try {
+  load = (locationId: string, agentId: string): Promise<void> =>
+    readInto(this.#kit, "plugins", pluginsKey(locationId, agentId), async () => {
       const { sources, plugins } = await this.#kit.bridge.listPlugins(locationId, agentId);
-      this.#kit.set((s) => ({ plugins: { ...s.plugins, [key]: { sources, list: plugins } } }));
-    } catch (error) {
-      this.#kit.set((s) => ({
-        plugins: { ...s.plugins, [key]: { ...s.plugins[key], error: messageOf(error) } },
-      }));
-    }
-  };
+      return { sources, list: plugins };
+    });
 
   /** What can be installed, a page at a time. Not kept: whoever asks shows it. */
   available = (

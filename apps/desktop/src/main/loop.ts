@@ -508,7 +508,9 @@ const actSurfaceOf = (surface: unknown, options?: unknown): "card" | "drawer" | 
 };
 
 const failureOf = (reason: string | undefined): LoopActFailure =>
-  reason === "forbidden" || reason === "conflict" || reason === "offline" ? reason : "refused";
+  reason === "forbidden" || reason === "conflict" || reason === "offline" || reason === "not_found"
+    ? reason
+    : "refused";
 
 /** The person's name for `actor`; the server needs one, so with none given it says where the click came from. */
 const actorOf = (loop: LoopOptions): string =>
@@ -909,7 +911,12 @@ export const actOnTicket = async (
   if (one.status === "ok") return done({ kind: "ok" });
   return done({
     kind: "failed",
-    reason: one.status === "failed" ? failureOf(one.reason) : "not_allowed",
+    reason:
+      one.status === "failed"
+        ? failureOf(one.reason)
+        : one.reason === "not_found"
+          ? "not_found"
+          : "not_allowed",
   });
 };
 

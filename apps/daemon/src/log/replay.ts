@@ -29,13 +29,13 @@ export const attach = async (
     });
   }
   let live = false;
-  const held: LogRecord[] = [];
+  let held: LogRecord[] = [];
   let sent = after;
   let failure: unknown;
 
   const unsubscribe = log.subscribe((record) => {
     if (!live) held.push(record);
-    else
+    else if (record.seq > sent)
       void Promise.resolve(send(record)).catch((error) => {
         failure = error;
       });
@@ -43,37 +43,27 @@ export const attach = async (
 
   try {
     const upTo = log.lastSeq();
-    for (const record of await log.read({ after, upTo })) {
+    const history = after < upTo ? await log.read({ after, upTo }) : [];
+    for (const record of history) {
       await send(record);
       sent = record.seq;
     }
-    const drain = async () => {
-      while (held.length > 0) {
-        const record = held.shift() as LogRecord;
-        if (record.seq > sent) {
+    let snapshot = beforeLive;
+    while (held.length || snapshot) {
+      if (held.length) {
+        const batch = held;
+        held = [];
+        for (const record of batch) {
+          if (record.seq <= sent) continue;
           await send(record);
           sent = record.seq;
         }
-      }
-    };
-    // What it is told is the seq sent so far, so what was held up to then goes out first.
-    if (beforeLive) {
-      await drain();
-      await beforeLive(sent);
-    }
-    // The last of what was held goes out, and the client is live in the same step that finds nothing
-    // left: with an await between the two, a record appended there would be held and never sent.
-    for (;;) {
-      const record = held.shift();
-      if (record === undefined) {
-        live = true;
-        break;
-      }
-      if (record.seq > sent) {
-        await send(record);
-        sent = record.seq;
+      } else if (snapshot) {
+        await snapshot(sent);
+        snapshot = undefined;
       }
     }
+    live = true;
   } catch (error) {
     unsubscribe();
     throw error;

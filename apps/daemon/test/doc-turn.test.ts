@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { readFile, realpath, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import type { DocAnchor, DocRead, QueueUpdate } from "@cycle/protocol";
@@ -214,6 +214,48 @@ test("a comment made while the agent is working waits its turn, then is answered
   await waitFor(answered(commentId), "the reply to the queued comment");
   expect((await thread(commentId))?.comments[1]?.text).toBe("answer of turn 2");
   expect(fake.log.prompts).toHaveLength(2);
+});
+
+test("restarting at the dispatch of an edit leaves its original thread for the user", async () => {
+  const firstTurn = gate();
+  const editing = gate();
+  const backup = await tempDir();
+  const { fake, c, sessionId, comment, thread } = await start({
+    onPrompt: ({ prompt }) => (prompt === "first" ? firstTurn.closed : editing.closed),
+    beforePromptAck: async (prompt) => {
+      if (prompt !== "first") await editing.closed;
+    },
+  });
+  try {
+    await c.agent.request(methods.agent.session.prompt, {
+      sessionId,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    const { commentId } = await comment(first, "edit", "Change this");
+    firstTurn.open();
+    await waitFor(() => fake.log.prompts.length === 2, "the agent to receive the edit");
+    const name = `${sessionId}.jsonl`;
+    await mkdir(join(backup.dir, "sessions"));
+    await copyFile(join(dir, "sessions", name), join(backup.dir, "sessions", name));
+    await copyFile(join(dir, "index.json"), join(backup.dir, "index.json"));
+    const restarted = fakeAgent();
+    const daemon = await Daemon.start({ dataDir: backup.dir, agents: [restarted.definition] });
+    try {
+      const client = await connectClient(daemon);
+      await client.agent.request(methods.agent.session.resume, { sessionId, cwd: work });
+      expect(restarted.log.prompts).toEqual([]);
+      expect((await thread(commentId))?.comments.map((c) => c.text)).toEqual(["Change this"]);
+      expect(client.seen.flatMap(({ update }) => (update as QueueUpdate).returned ?? [])).toEqual(
+        [],
+      );
+    } finally {
+      await daemon.close();
+    }
+  } finally {
+    firstTurn.open();
+    editing.open();
+    await backup.dispose();
+  }
 });
 
 test("a stop does not hand a queued comment back as something to type: the thread is told it was stopped", async () => {

@@ -27,7 +27,6 @@ export type Place =
   /** A Markdown document of a session's folder, to comment on (docs/protocol.md §8 "文档批注"): over the sessions. */
   | { id: "doc"; locationId: string; sessionId: string; path: string };
 
-export type PlaceId = Place["id"];
 export type PageId = "settings" | "connectors";
 
 /** What leaving a page by hand gives the keyboard back to: the button that opened it. */

@@ -24,8 +24,11 @@ const mendTable = (text: string): string => {
   const lines = text.split("\n");
   const last = lines.at(-1) ?? "";
   const before = lines.at(-2);
-  // A first row of a table, alone: it may be a header, and it is drawn once its delimiter row starts.
+  // A first row of a table, alone: it may be a header, and it is drawn once its delimiter row starts. Finished (a newline
+  // after it) and nothing yet on the next line, it still waits: drawn now, it would go again when the delimiter's `|` came.
   if (isRow(last) && (before === undefined || !isRow(before))) return lines.slice(0, -1).join("\n");
+  if (last === "" && before !== undefined && isRow(before) && !isRow(lines.at(-3) ?? ""))
+    return lines.slice(0, -2).join("\n");
   // Under a header, the row being written may be its delimiter row.
   if (
     before !== undefined &&

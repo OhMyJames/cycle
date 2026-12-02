@@ -30,6 +30,7 @@ export type QueueReason = z.infer<typeof QueueReasonSchema>;
 export const QueueUpdateSchema = z.object({
   sessionUpdate: z.literal(QUEUE_UPDATE),
   entries: z.array(QueueEntrySchema),
+  dispatching: QueueEntrySchema.optional(),
   returnId: z.string().optional(),
   returned: z.array(QueueEntrySchema).optional(),
   reason: QueueReasonSchema.optional(),
