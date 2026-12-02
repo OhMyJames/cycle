@@ -71,15 +71,19 @@ const projectEnv = (env: Readonly<Record<string, string>> | undefined): Record<s
   return { ...env };
 };
 
-/** uv keeps its downloads in a shared cache, as bun does, so a run does not fetch every dependency again. */
+/**
+ * uv keeps its downloads in a shared cache, as bun does, so a run does not fetch every dependency again. Every program
+ * a Project runs besides `bun` gets it, since a Project's script or test may call uv itself; `bun`'s environment stays
+ * as it always was.
+ */
 const withProgramCache = async (
   dataDir: string,
   command: string,
   env: Record<string, string>,
 ): Promise<Record<string, string>> =>
-  command === "uv"
-    ? { ...env, UV_CACHE_DIR: await ensureDir0700(join(dataDir, "executor-cache", "uv")) }
-    : env;
+  VERIFY_ALLOWLIST.has(command)
+    ? env
+    : { ...env, UV_CACHE_DIR: await ensureDir0700(join(dataDir, "executor-cache", "uv")) };
 const BASE_ENV_KEYS = ["PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ"] as const;
 
 const DEFAULT_GIT_TIMEOUT_MS = 60_000;

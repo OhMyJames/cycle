@@ -241,3 +241,26 @@ test("env outside the list is refused by the daemon itself, not only by the sche
     ),
   ).rejects.toMatchObject({ data: { reason: "env_not_allowed" } });
 });
+
+test("every program the owner allows gets the shared uv cache, for the uv it calls inside (Hub E2); bun does not", async () => {
+  const { dir: bin, dispose } = await tempDir();
+  open.push({ close: dispose });
+  await writeFile(join(bin, "hubgate"), '#!/bin/sh\necho "cache=$UV_CACHE_DIR"\n');
+  await chmod(join(bin, "hubgate"), 0o755);
+  process.env.PATH = `${bin}:${savedPath ?? ""}`;
+  const { wt, request } = await setup(["hubgate"]);
+  const ran = await request(worktreeVerify.name, {
+    cwd: wt.path,
+    runKey: "HUB-7",
+    argv: ["hubgate"],
+    timeoutMs: 15_000,
+  });
+  expect(String(ran.output).trim()).toBe(`cache=${join(dir, "executor-cache", "uv")}`);
+  const bun = await request(worktreeVerify.name, {
+    cwd: wt.path,
+    runKey: "HUB-7",
+    argv: ["bun", "-e", "console.log(process.env.UV_CACHE_DIR ?? 'none')"],
+    timeoutMs: 15_000,
+  });
+  expect(String(bun.output).trim()).toBe("none");
+});

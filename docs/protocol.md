@@ -1546,7 +1546,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
   - `node_modules_dirs` `{cwd, timeoutMs?}` → `{op, ok: true, dirs} | {op, ok: false, reason: "status_failed" | "dirty" | "list_failed"}`
   - `has_commit` `{repoRoot, sha?, ref?, timeoutMs?}` → `{op, exists, refSha: string | null, isAncestor?}`:查询 `sha` 是否已在仓库中,并返回 `ref`(默认 `refs/remotes/origin/main`)的当前 SHA;当 `sha` 与 `refSha` 均存在时同时返回 `isAncestor`(`sha` 是否为 `refSha` 的祖先),供控制面计算最小增量 bundle 并避免回卷已领先的远端引用。
 - **工作区维护**:
-  - `install` `{cwd, runKey?, argv?, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`:在隔离 `HOME` 与共享缓存下运行 `bun install`;带 `argv`(声明了 `worktreeExecPrograms` 的 daemon)时改为运行这条 argv,`argv[0]` 按 `_cycle/worktree/verify` 同一放行集合校验,不在集合里以 `command_not_allowed` 拒绝。`argv[0]` 为 `uv` 时 `UV_CACHE_DIR` 指向共享缓存 `<dataDir>/executor-cache/uv`。
+  - `install` `{cwd, runKey?, argv?, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`:在隔离 `HOME` 与共享缓存下运行 `bun install`;带 `argv`(声明了 `worktreeExecPrograms` 的 daemon)时改为运行这条 argv,`argv[0]` 按 `_cycle/worktree/verify` 同一放行集合校验,不在集合里以 `command_not_allowed` 拒绝。`bun` 以外的程序(verify 与 install 都一样)把 `UV_CACHE_DIR` 指向共享缓存 `<dataDir>/executor-cache/uv`,因为项目的脚本或测试可能在里面调 uv;`bun` 的环境不变。
   - `release_node_modules` `{cwd, dirs, timeoutMs?}` → `{op, ok: true} | {op, ok: false, error}`
   - `checkpoint` `{cwd, message, timeoutMs?}` → `{op, committed}`
   - `remove` `{repoRoot, worktree, branches, force?, runKey?, contextScope?, timeoutMs?}` → `{op, status: "removed" | "dirty" | "failed"}`:移除受管 worktree 和本地分支,并一并清理 `<dataDir>/executor-home/<runKey>` 与关联 context 目录;`branches` 仅允许该 worktree 自身检出的分支或其对应的 `worktree-<worktree相对路径>` 分支,其它分支(含其它 worktree 的 `worktree-*` 分支)一律以 `-32602`(`invalid_path`)拒绝。
