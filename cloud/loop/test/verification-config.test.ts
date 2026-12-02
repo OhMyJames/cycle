@@ -346,7 +346,7 @@ test("Dev runs the Project's gate, install and acceptance shapes without asking;
 import { daemonWorkspace } from "../src/ports/daemon-workspace.ts";
 import { gitWorkspace } from "../src/ports/git.ts";
 import type { WorktreeClient } from "../src/ports/sessions.ts";
-import { notAllowedText, TOO_OLD_TO_INSTALL } from "../src/verify-rules.ts";
+import { notAllowedText, TOO_OLD_FOR_ENV, TOO_OLD_TO_INSTALL } from "../src/verify-rules.ts";
 
 const refused = Object.assign(new Error("Command is not allowed: uv"), {
   code: -32602,
@@ -470,4 +470,94 @@ test("a verify command whose program the executor refuses Blocks the run, not a 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// ---- D25: a Project's env, for uv's index and PYTHONDONTWRITEBYTECODE ----
+
+test("verification.env takes uv's, pip's and PYTHONDONTWRITEBYTECODE only", () => {
+  const withEnv = (env: unknown) => VerificationSchema.safeParse({ ...PY, env }).success;
+  expect(
+    withEnv({ PYTHONDONTWRITEBYTECODE: "1", UV_INDEX_URL: "https://m/simple", PIP_NO_INPUT: "1" }),
+  ).toBe(true);
+  for (const bad of [
+    { HOME: "/x" },
+    { PATH: "/x" },
+    { LD_PRELOAD: "x" },
+    { uv_x: "1" },
+    { UV_X: "a\u0000" },
+  ])
+    expect([bad, withEnv(bad)]).toEqual([bad, false]);
+  expect(() =>
+    parseConfigFile(
+      JSON.stringify({
+        repoRoot: "/r",
+        projectKey: "HUB",
+        stateDir: "/s",
+        planKey: "k",
+        verification: { ...PY, env: { HOME: "/x" } },
+      }),
+    ),
+  ).toThrow(/verification\.env/);
+});
+
+const recordingExecutor = (capabilities: Record<string, unknown>) => {
+  const verifies: Record<string, unknown>[] = [];
+  const gits: Record<string, unknown>[] = [];
+  const client: WorktreeClient = {
+    capabilities,
+    worktreeVerify: async (params) => {
+      verifies.push(params as unknown as Record<string, unknown>);
+      return { code: 0, output: "", timedOut: false };
+    },
+    worktreeGit: (async (params: Record<string, unknown>) => {
+      gits.push(params);
+      return { op: "install", ok: true };
+    }) as WorktreeClient["worktreeGit"],
+    worktreeContext: (async () => ({})) as unknown as WorktreeClient["worktreeContext"],
+  };
+  const ws = daemonWorkspace({
+    client,
+    exec: async () => ({ code: 0, output: "", timedOut: false }),
+    env: {},
+    repoRoot: "@repo/ai/clawdot-hub",
+    stateDir: "/tmp/never-written",
+  });
+  return { ws, verifies, gits };
+};
+
+test("the Project's env goes with verify and install to an executor that reads it", async () => {
+  const env = { PYTHONDONTWRITEBYTECODE: "1", UV_INDEX_URL: "https://m/simple" };
+  const { ws, verifies, gits } = recordingExecutor({
+    worktreeExec: true,
+    worktreeExecPrograms: true,
+  });
+  await ws.verify?.(at, "HUB-1", ["uv", "run", "pytest"], env);
+  await ws.install(at, "HUB-1", ["scripts/new-worktree.sh", "--here"], env);
+  expect(verifies.map((p) => p.env)).toEqual([env]);
+  expect(gits.map((p) => p.env)).toEqual([env]);
+});
+
+test("no env, nothing sent: the requests are as before, to any executor (A5)", async () => {
+  const { ws, verifies, gits } = recordingExecutor({ worktreeExec: true });
+  await ws.verify?.(at, "CYC-1", ["bun", "test", "./a.test.ts"]);
+  await ws.verify?.(at, "CYC-1", ["bun", "run", "check"], {});
+  await ws.install(at, "CYC-1", ["bun", "install"]);
+  expect(verifies).toEqual([
+    { cwd: "/wt", runKey: "CYC-1", argv: ["bun", "test", "./a.test.ts"], timeoutMs: 1000 },
+    { cwd: "/wt", runKey: "CYC-1", argv: ["bun", "run", "check"], timeoutMs: 1000 },
+  ]);
+  expect(gits).toEqual([{ op: "install", cwd: "/wt", runKey: "CYC-1", timeoutMs: 1000 }]);
+});
+
+test("an executor too old for env is not asked to run without it", async () => {
+  const env = { PYTHONDONTWRITEBYTECODE: "1" };
+  const { ws, verifies, gits } = recordingExecutor({ worktreeExec: true });
+  await expect(ws.verify?.(at, "HUB-1", ["uv"], env) ?? Promise.resolve()).rejects.toThrow(
+    TOO_OLD_FOR_ENV,
+  );
+  expect(await ws.install(at, "HUB-1", ["bun", "install"], env)).toEqual({
+    ok: false,
+    error: TOO_OLD_TO_INSTALL,
+  });
+  expect([verifies, gits]).toEqual([[], []]);
 });

@@ -50,6 +50,7 @@ export const WORKTREE_EXEC_REASONS = [
   "invalid_run_key",
   "invalid_scope",
   "command_not_allowed",
+  "env_not_allowed",
   "bundle_too_large",
   "invalid_bundle",
   "config_tampered",

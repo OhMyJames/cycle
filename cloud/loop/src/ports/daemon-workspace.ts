@@ -13,7 +13,7 @@ import { GIT_SAFE, gitCleanEnv, gitDeliverAuthArgs, gitDeliverEnv } from "../env
 import { withRepoLock } from "../git-lock.ts";
 import { floorHits } from "../guard/floor.ts";
 import type { Exec } from "../types.ts";
-import { notAllowedText, TOO_OLD_TO_INSTALL } from "../verify-rules.ts";
+import { notAllowedText, TOO_OLD_FOR_ENV, TOO_OLD_TO_INSTALL } from "../verify-rules.ts";
 import { type DeliveryRepo, inspectGitConfig } from "./git.ts";
 import { DaemonUnavailableError, type WorktreeClient } from "./sessions.ts";
 import type { Done, Out, Workspace } from "./workspace.ts";
@@ -766,12 +766,13 @@ export const daemonWorkspace = (deps: {
           })
         ).files;
       }, []),
-    async install(at, runKey, argv) {
-      // A Project's own install command (D5): only an executor that says it reads the argv gets it, or the older
-      // one would drop it and run `bun install`.
+    async install(at, runKey, argv, env) {
+      // A Project's own install command (D5) and env (D25): only an executor that says it reads them gets them, or
+      // the older one would drop them and run `bun install`.
       const own =
         argv !== undefined && !(argv[0] === "bun" && argv[1] === "install" && argv.length === 2);
-      if (own && client.capabilities.worktreeExecPrograms !== true)
+      const withEnv = env !== undefined && Object.keys(env).length > 0;
+      if ((own || withEnv) && client.capabilities.worktreeExecPrograms !== true)
         return { ok: false, error: TOO_OLD_TO_INSTALL };
       try {
         const r = await client.worktreeGit({
@@ -779,6 +780,7 @@ export const daemonWorkspace = (deps: {
           cwd: at.cwd,
           ...(runKey !== undefined ? { runKey } : {}),
           ...(own ? { argv: argv as [string, ...string[]] } : {}),
+          ...(withEnv ? { env: { ...env } } : {}),
           timeoutMs: at.timeoutMs,
         });
         return r.ok ? { ok: true } : { ok: false, error: r.error };
@@ -849,13 +851,18 @@ export const daemonWorkspace = (deps: {
     async configClean() {
       return checkDeliveryConfig();
     },
-    async verify(at, runKey, argv) {
+    async verify(at, runKey, argv, env) {
+      const withEnv = env !== undefined && Object.keys(env).length > 0;
+      // An older executor would run the command without the Project's env: a different result, silently.
+      if (withEnv && client.capabilities.worktreeExecPrograms !== true)
+        throw new Blocked(TOO_OLD_FOR_ENV);
       try {
         return await client.worktreeVerify({
           cwd: at.cwd,
           runKey,
           argv,
           timeoutMs: at.timeoutMs,
+          ...(withEnv ? { env: { ...env } } : {}),
         });
       } catch (error) {
         // Distinguish transport loss or DaemonStopped interruption from daemon RPC validation rejection.

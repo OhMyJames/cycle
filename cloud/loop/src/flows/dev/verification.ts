@@ -19,6 +19,7 @@ export function verificationPass(h: FlowHost, run: DevRun, cwd: string, nodeId?:
         { cwd: options.cwd, timeoutMs: options.timeoutMs },
         run.key,
         argv as [string, ...string[]],
+        config.verification?.env,
       );
     }
     return h.d.exec(argv, options);
@@ -75,6 +76,7 @@ export function verificationPass(h: FlowHost, run: DevRun, cwd: string, nodeId?:
   }
   const isolation = { stateDir: config.stateDir, key: run.key };
   ensureVerifyDirs(isolation);
-  const env = verifyEnv(h.d.env, isolation);
+  // A Project's own variables (D25) under the isolated environment, as the daemon lays them.
+  const env = { ...config.verification?.env, ...verifyEnv(h.d.env, isolation) };
   return { exec, options: { cwd, env, timeoutMs: config.commandTimeoutMs } };
 }

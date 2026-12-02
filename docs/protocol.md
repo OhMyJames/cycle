@@ -1512,7 +1512,9 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
 
 为把 Loop 对代码目录的直接读写、验证命令执行与代码打包全部收口进 daemon,本节定义三个薄 L1 方法。schema 在 `@cycle/protocol`(`packages/protocol/src/worktree-exec.ts`),客户端方法为 `worktreeVerify()`、`worktreeGit()`、`worktreeContext()`。
 
-**能力**:daemon 在 `initialize` 的 `_meta["cycle/capabilities"]` 中声明 `"worktreeExec": true` 才接受本节三个方法以及 `session/new` 的 `cycle/worktree.detach`。旧 daemon 未声明该能力时,客户端拒绝调用。另声明 `"worktreeExecPrograms": true` 的 daemon 接受 `install` 的 `argv`,并按「`bun` 加上执行机配置的 `executor.verifyPrograms`」放行验证与装依赖命令(见下);没声明的旧 daemon 会忽略 `argv`、照旧跑 `bun install`,所以客户端要用 `argv` 时必须先看这项能力。
+**能力**:daemon 在 `initialize` 的 `_meta["cycle/capabilities"]` 中声明 `"worktreeExec": true` 才接受本节三个方法以及 `session/new` 的 `cycle/worktree.detach`。旧 daemon 未声明该能力时,客户端拒绝调用。另声明 `"worktreeExecPrograms": true` 的 daemon 接受 `install` 的 `argv`、`verify` 与 `install` 的 `env`,并按「`bun` 加上执行机配置的 `executor.verifyPrograms`」放行验证与装依赖命令(见下);没声明的旧 daemon 会忽略 `argv` 和 `env`、照旧跑 `bun install`,所以客户端要用它们时必须先看这项能力。
+
+**项目环境变量 `env`**:`verify` 与 `install` 可带 `env: Record<string, string>`(至多 32 个,值不含 NUL、不超过 4096 字符),键只能是 `UV_` 开头、`PIP_` 开头,或 `PYTHONDONTWRITEBYTECODE`(`WORKTREE_ENV_KEY`)。daemon 按同一份规则再校验一遍,不合规以 `env_not_allowed` 拒绝;合规的叠加在隔离环境下面,daemon 自己设的变量(`HOME`、缓存目录等)覆盖同名的项目变量。
 
 | 方法                      | 方向            | 参数 / 响应                                                       |
 | ------------------------- | --------------- | ----------------------------------------------------------------- |

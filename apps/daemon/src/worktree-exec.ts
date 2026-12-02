@@ -21,6 +21,7 @@ import {
   CycleErrorCode,
   WORKTREE_BUNDLE_MAX_BYTES,
   WORKTREE_CONTEXT_MAX_BYTES,
+  WORKTREE_ENV_KEY,
   WORKTREE_READ_TEXT_MAX_BYTES,
   type WorktreeContextParams,
   type WorktreeContextResult,
@@ -56,6 +57,18 @@ const checkProgram = (argv: readonly string[], programs: readonly string[] | und
   ) {
     throw execError("command_not_allowed", `Command is not allowed: ${command ?? ""}`);
   }
+};
+
+/**
+ * A Project's own variables (docs/protocol.md §19), checked here again whatever the schema said: only uv's, pip's and
+ * PYTHONDONTWRITEBYTECODE, so nothing a client sends can change HOME, PATH or what a program loads.
+ */
+const projectEnv = (env: Readonly<Record<string, string>> | undefined): Record<string, string> => {
+  if (env === undefined) return {};
+  for (const [key, value] of Object.entries(env))
+    if (!WORKTREE_ENV_KEY.test(key) || typeof value !== "string" || value.includes("\0"))
+      throw execError("env_not_allowed", `Environment variable is not allowed: ${key}`);
+  return { ...env };
 };
 
 /** uv keeps its downloads in a shared cache, as bun does, so a run does not fetch every dependency again. */
@@ -931,8 +944,10 @@ export const runWorktreeVerify = async (
   const wt = await resolveManagedWorktree(dataDir, params.cwd);
   const [command, ...rest] = params.argv;
   checkProgram(params.argv, tracking.programs);
+  const extra = projectEnv(params.env);
   const dirs = await ensureExecutorDirs(dataDir, runKey);
-  const env = await withProgramCache(dataDir, command, buildVerifyEnv(dirs));
+  // The daemon's own variables are laid over the Project's: its isolation and its caches are not the Project's to move.
+  const env = await withProgramCache(dataDir, command, { ...extra, ...buildVerifyEnv(dirs) });
   const res = await spawnIsolated([command, ...rest], {
     cwd: wt.path,
     env,
@@ -1330,10 +1345,11 @@ export const runWorktreeGit = async (
       // A Project's own install command (§19): checked like a verify command; without one, `bun install` as ever.
       const argv = params.argv ?? ["bun", "install"];
       if (params.argv !== undefined) checkProgram(params.argv, options.programs);
+      const extra = projectEnv(params.env);
       const dirs = await ensureExecutorDirs(dataDir, runKey);
       const res = await spawnIsolated(argv, {
         cwd: wt.path,
-        env: await withProgramCache(dataDir, argv[0], buildVerifyEnv(dirs)),
+        env: await withProgramCache(dataDir, argv[0], { ...extra, ...buildVerifyEnv(dirs) }),
         timeoutMs: params.timeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS,
         maxChars: MAX_VERIFY_OUTPUT,
         keep: "tail",

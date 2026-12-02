@@ -118,6 +118,23 @@ const doneResult = <Op extends string>(op: Op) =>
 
 // ---- _cycle/worktree/verify ----
 
+/**
+ * The environment variables a Loop Project may add to its commands (docs/protocol.md §19): uv's, pip's, and
+ * PYTHONDONTWRITEBYTECODE. Nothing that could change where a program is found or what it loads.
+ */
+export const WORKTREE_ENV_KEY = /^(?:UV_[A-Z0-9_]+|PIP_[A-Z0-9_]+|PYTHONDONTWRITEBYTECODE)$/;
+
+/** A Project's environment for its verify and install commands; at most 32 variables. */
+const ExecEnvSchema = z
+  .record(
+    z.string().regex(WORKTREE_ENV_KEY, "Only UV_*, PIP_* and PYTHONDONTWRITEBYTECODE"),
+    z
+      .string()
+      .max(4096)
+      .refine((value) => !value.includes("\0"), "No NUL"),
+  )
+  .refine((env) => Object.keys(env).length <= 32, "Too many variables");
+
 /** A command as argv: a program and at most 127 arguments. */
 const VerifyArgvSchema = z
   .tuple([z.string().min(1).max(256)])
@@ -129,6 +146,8 @@ export const WorktreeVerifyParamsSchema = z.object({
   runKey: RunKeySchema,
   argv: VerifyArgvSchema,
   timeoutMs: TimeoutMsSchema,
+  /** Added to the command's environment; only a daemon with `worktreeExecPrograms` reads it. */
+  env: ExecEnvSchema.optional(),
 });
 export type WorktreeVerifyParams = z.input<typeof WorktreeVerifyParamsSchema>;
 
@@ -213,6 +232,8 @@ export const WorktreeGitParamsSchema = z.discriminatedUnion("op", [
     runKey: RunKeySchema.optional(),
     /** The install command instead of `bun install`, checked like a verify command; only a daemon with `worktreeExecPrograms` reads it. */
     argv: VerifyArgvSchema.optional(),
+    /** Added to the install's environment, as for `_cycle/worktree/verify`. */
+    env: ExecEnvSchema.optional(),
     timeoutMs: TimeoutMsSchema.optional(),
   }),
   z.object({

@@ -1074,6 +1074,9 @@ export class CycleClient {
   /** Runs one allowlisted verification command inside a managed worktree with an isolated HOME and clean env. */
   async worktreeVerify(params: WorktreeVerifyParams): Promise<WorktreeVerifyResult> {
     this.#canExecWorktree();
+    // An older daemon would run the command without the Project's env.
+    if (params.env !== undefined && this.#capabilities.worktreeExecPrograms !== true)
+      throw new Error("This daemon is too old to run a command with a Project's env");
     return this.#call(worktreeVerify, params);
   }
 
@@ -1082,10 +1085,10 @@ export class CycleClient {
     params: P,
   ): Promise<WorktreeGitResultFor<P["op"]>> {
     this.#canExecWorktree();
-    // A daemon without it would drop the argv and run `bun install`: the wrong install, silently.
+    // A daemon without it would drop the argv and env and run `bun install`: the wrong install, silently.
     if (
       params.op === "install" &&
-      params.argv !== undefined &&
+      (params.argv !== undefined || params.env !== undefined) &&
       this.#capabilities.worktreeExecPrograms !== true
     )
       throw new Error("This daemon is too old to install with a Project's own command");

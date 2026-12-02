@@ -72,7 +72,13 @@ export interface Workspace {
   /** Best effort: the files a merge of the base into HEAD would conflict on. */
   conflictProbe(at: At, base: string): Promise<string[]>;
   /** Installs the worktree's dependencies with `argv` (default `bun install`; a Project may name its own, D5). */
-  install(at: At, runKey?: string, argv?: string[]): Promise<Done>;
+  install(
+    at: At,
+    runKey?: string,
+    argv?: string[],
+    /** A Project's own variables (D25), laid under the isolated environment. */
+    env?: Readonly<Record<string, string>>,
+  ): Promise<Done>;
   /** The git-ignored `node_modules` of a clean worktree. */
   nodeModulesDirs(at: At): Promise<NodeModulesDirs>;
   /** Deletes those directories. */
@@ -84,7 +90,13 @@ export interface Workspace {
   /** Whether the git environment is clean. Fixed to ok for now. */
   configClean(at: At): Promise<Done>;
   /** Runs one allowlisted verification command inside the worktree on the daemon (CYC-594). */
-  verify?(at: At, runKey: string, argv: [string, ...string[]]): Promise<Out>;
+  verify?(
+    at: At,
+    runKey: string,
+    argv: [string, ...string[]],
+    /** A Project's own variables (D25). */
+    env?: Readonly<Record<string, string>>,
+  ): Promise<Out>;
   /** Stages read-only context files under a daemon-managed scope and returns the directory path (CYC-594). */
   stageContext?(scope: string, files: Record<string, string>): Promise<string>;
   /** Removes a previously staged daemon-managed read-only context scope (CYC-594). */

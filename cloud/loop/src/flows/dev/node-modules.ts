@@ -20,7 +20,12 @@ export async function install(h: FlowHost, worktree: string, runKey?: string): P
   // A Project with its own verification installs with its own command, or not at all when it names none (D5).
   if (verification && verification.install === undefined) return;
   const argv = verification?.install ?? ["bun", "install"];
-  const installed = await h.d.workspace.install(where(h, worktree), runKey, argv);
+  const installed = await h.d.workspace.install(
+    where(h, worktree),
+    runKey,
+    argv,
+    verification?.env,
+  );
   if (!installed.ok) throw new Blocked(`${argv.join(" ")} 失败：${tail(installed.error)}`);
 }
 

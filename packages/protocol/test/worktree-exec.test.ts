@@ -374,3 +374,33 @@ test("_cycle/worktree/context validates stage, clean, read_text, and check_paths
     expect(worktreeContext.params.safeParse(bad).success).toBe(false);
   }
 });
+
+test("verify and install take a Project's env, uv's, pip's and PYTHONDONTWRITEBYTECODE only", () => {
+  const cwd = "/repo/.cycle/worktrees/wt";
+  const verify = (env: unknown) =>
+    worktreeVerify.params.safeParse({ cwd, runKey: "HUB-1", argv: ["uv"], timeoutMs: 1000, env })
+      .success;
+  const install = (env: unknown) =>
+    worktreeGit.params.safeParse({ op: "install", cwd, env }).success;
+  const ok = {
+    PYTHONDONTWRITEBYTECODE: "1",
+    UV_INDEX_URL: "https://m.example/simple",
+    PIP_NO_INPUT: "1",
+  };
+  expect(verify(ok)).toBe(true);
+  expect(install(ok)).toBe(true);
+  expect(verify(undefined)).toBe(true);
+  for (const bad of [
+    { HOME: "/x" },
+    { PATH: "/x" },
+    { LD_PRELOAD: "/x.so" },
+    { uv_index_url: "x" },
+    { UV_: "x" },
+    { PYTHONPATH: "/x" },
+    { UV_INDEX_URL: "a\u0000b" },
+  ]) {
+    expect([bad, verify(bad)]).toEqual([bad, false]);
+    expect([bad, install(bad)]).toEqual([bad, false]);
+  }
+  expect(WORKTREE_EXEC_REASONS).toContain("env_not_allowed");
+});

@@ -5,6 +5,7 @@
 // The allowlist is the only way a command reaches a run with no one watching: every command is argv (never a shell
 // line), every word is plain, and a path stays inside the repository.
 
+import { WORKTREE_ENV_KEY } from "@cycle/protocol";
 import { z } from "zod";
 import type { ExecResult } from "./types.ts";
 
@@ -54,6 +55,20 @@ export const VerificationSchema = z
     allow: z.array(ShapeSchema).min(1),
     /** For whoever writes the work item; replaces the bun-only UI guide. */
     guide: z.string().max(2000).optional(),
+    /**
+     * Added to the install, gate and verify commands' environment (D25): uv's, pip's and PYTHONDONTWRITEBYTECODE only,
+     * the list the daemon also checks (`WORKTREE_ENV_KEY`, docs/protocol.md §19).
+     */
+    env: z
+      .record(
+        z.string().regex(WORKTREE_ENV_KEY, "only UV_*, PIP_* and PYTHONDONTWRITEBYTECODE"),
+        z
+          .string()
+          .max(4096)
+          .refine((value) => !value.includes("\0"), "no NUL"),
+      )
+      .refine((env) => Object.keys(env).length <= 32, "at most 32 variables")
+      .optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -160,3 +175,7 @@ export const notAllowedText = (program: string): string =>
 /** What a person is told when the executor's daemon cannot install with a Project's own command. */
 export const TOO_OLD_TO_INSTALL =
   "执行机 daemon 版本过旧，不支持按项目装依赖（缺少 worktreeExecPrograms 能力）：请把执行机换成支持它的 daemon";
+
+/** What a person is told when the executor's daemon cannot run a command with a Project's env (D25). */
+export const TOO_OLD_FOR_ENV =
+  "执行机 daemon 版本过旧，不支持项目的环境变量（缺少 worktreeExecPrograms 能力）：请把执行机换成支持它的 daemon";

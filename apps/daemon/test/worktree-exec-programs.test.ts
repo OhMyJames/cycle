@@ -188,3 +188,56 @@ test("executor.verifyPrograms takes bare program names, and none that runs whate
   ])
     expect([bad, parse(bad)]).toEqual([bad, false]);
 });
+
+/** A stand-in program that prints the environment variables the Loop may set, one per line. */
+const fakeEnvPrinter = async (): Promise<void> => {
+  const { dir: bin, dispose } = await tempDir();
+  open.push({ close: dispose });
+  const path = join(bin, "uv");
+  await writeFile(path, '#!/bin/sh\nenv | grep -E "^(UV_|PIP_|PYTHONDONTWRITEBYTECODE)" | sort\n');
+  await chmod(path, 0o755);
+  process.env.PATH = `${bin}:${savedPath ?? ""}`;
+};
+
+test("a Project's env reaches verify and install; the daemon's uv cache stays the daemon's", async () => {
+  await fakeEnvPrinter();
+  const { wt, request } = await setup(["uv"]);
+  const env = {
+    PYTHONDONTWRITEBYTECODE: "1",
+    UV_INDEX_URL: "https://mirror.example/simple/",
+    UV_CACHE_DIR: "/somewhere/else",
+  };
+  const ran = await request(worktreeVerify.name, {
+    cwd: wt.path,
+    runKey: "HUB-5",
+    argv: ["uv"],
+    timeoutMs: 15_000,
+    env,
+  });
+  expect(String(ran.output).trim().split("\n")).toEqual([
+    "PYTHONDONTWRITEBYTECODE=1",
+    `UV_CACHE_DIR=${join(dir, "executor-cache", "uv")}`,
+    "UV_INDEX_URL=https://mirror.example/simple/",
+  ]);
+  expect(
+    await request(worktreeGit.name, { op: "install", cwd: wt.path, argv: ["uv"], env }),
+  ).toEqual({ op: "install", ok: true });
+});
+
+test("env outside the list is refused by the daemon itself, not only by the schema", async () => {
+  const { wt } = await setup(["uv"]);
+  const { runWorktreeVerify } = await import("../src/worktree-exec.ts");
+  await expect(
+    runWorktreeVerify(
+      dir,
+      {
+        cwd: wt.path,
+        runKey: "HUB-6",
+        argv: ["uv"],
+        timeoutMs: 5_000,
+        env: { HOME: "/x" },
+      } as never,
+      { programs: ["uv"] },
+    ),
+  ).rejects.toMatchObject({ data: { reason: "env_not_allowed" } });
+});
