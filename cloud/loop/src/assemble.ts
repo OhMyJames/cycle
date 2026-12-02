@@ -13,6 +13,7 @@ import {
 import { type ImportResult, importLegacyState, needsImport } from "./db/import.ts";
 import { openLoopStore, SqliteStore } from "./db/store.ts";
 import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./engine/heartbeat.ts";
+import { deliveryEnvFor } from "./env.ts";
 import { resolveConcurrency } from "./lease-config.ts";
 import { effectiveWorkers } from "./loop.ts";
 import { Operator } from "./operator/index.ts";
@@ -419,12 +420,14 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
       );
     }
   };
+  // A GitLab Project fetches and pushes with its own repo.token; any other Project, as before, with GH_TOKEN.
+  const deliveryEnv = deliveryEnvFor(process.env, file.repo);
   const workspace =
     file.workspaceMode === "daemon"
       ? daemonWorkspace({
           client: sessions.worktreeClient,
           exec: runCommand,
-          env: process.env,
+          env: deliveryEnv,
           repoRoot: config.repoRoot,
           baseBranch: config.baseBranch,
           baseRef: config.baseRef,
@@ -434,7 +437,7 @@ export const setUpProject = async (file: ConfigFile, o: SetUpOptions): Promise<P
         })
       : gitWorkspace({
           exec: runCommand,
-          env: process.env,
+          env: deliveryEnv,
           repoRoot: config.repoRoot,
           remote: config.remote,
           stateDir: config.stateDir,

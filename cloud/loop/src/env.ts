@@ -8,7 +8,15 @@ import { join } from "node:path";
 const BASE_NO_HOME = ["PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ"] as const;
 const BASE = ["HOME", ...BASE_NO_HOME] as const;
 /** What `git fetch`, `git push` and `gh` commands (PR / CI) need to authenticate, and only those commands get it. */
-const DELIVER = ["SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"] as const;
+const DELIVER = [
+  "SSH_AUTH_SOCK",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "GH_HOST",
+  // A GitLab Project's own repo.token and its host, for the control plane's fetch and push (`deliveryEnvFor`).
+  "LOOP_REPO_TOKEN",
+  "LOOP_REPO_HOST",
+] as const;
 /** What `gh` commands get when isolated under `stateDir` (CYC-478): no HOME, no SSH_AUTH_SOCK, no GITHUB_TOKEN. */
 const GH_ALLOWED = ["PATH", "GH_TOKEN", "GH_HOST"] as const;
 
@@ -123,18 +131,47 @@ export const gitDeliverEnv = (
  * `repo.git`). Reads `GH_TOKEN`/`GITHUB_TOKEN` from env without placing tokens in argv or reading untrusted gitconfig.
  */
 export const gitDeliverAuthArgs = (source: Record<string, string | undefined>): string[] => {
-  const hasToken =
-    (source.GH_TOKEN !== undefined && source.GH_TOKEN !== "") ||
-    (source.GITHUB_TOKEN !== undefined && source.GITHUB_TOKEN !== "");
-  if (!hasToken) return [];
-  const rawHost = source.GH_HOST?.trim() ?? "";
-  const host = /^[A-Za-z0-9.-]+$/.test(rawHost) ? rawHost : "github.com";
-  return [
+  const helper = (host: string, variable: string) => [
     "-c",
     `credential.https://${host}.helper=`,
     "-c",
-    `credential.https://${host}.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" "\${GH_TOKEN:-$GITHUB_TOKEN}"; fi; }; f`,
+    `credential.https://${host}.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" "\${${variable}}"; fi; }; f`,
   ];
+  // A GitLab Project's own token answers for its host (`deliveryEnvFor`); the helper names the variable, not the value.
+  const repoHost = source.LOOP_REPO_HOST?.trim() ?? "";
+  const repo =
+    source.LOOP_REPO_TOKEN !== undefined &&
+    source.LOOP_REPO_TOKEN !== "" &&
+    /^[A-Za-z0-9.-]+(?::\d+)?$/.test(repoHost)
+      ? repoHost
+      : undefined;
+  const hasToken =
+    (source.GH_TOKEN !== undefined && source.GH_TOKEN !== "") ||
+    (source.GITHUB_TOKEN !== undefined && source.GITHUB_TOKEN !== "");
+  const rawHost = source.GH_HOST?.trim() ?? "";
+  const host = /^[A-Za-z0-9.-]+$/.test(rawHost) ? rawHost : "github.com";
+  return [
+    ...(repo !== undefined ? helper(repo, "LOOP_REPO_TOKEN") : []),
+    ...(hasToken && host !== repo ? helper(host, "GH_TOKEN:-$GITHUB_TOKEN") : []),
+  ];
+};
+
+/**
+ * The environment the control plane's git delivery runs with, for one Project: a GitLab Project with its own
+ * `repo.token` adds it (and its host) for `gitDeliverAuthArgs`; any other Project gets `source` itself, unchanged.
+ */
+export const deliveryEnvFor = (
+  source: Record<string, string | undefined>,
+  repo: { forge?: string | undefined; url: string; token?: string | undefined } | undefined,
+): Record<string, string | undefined> => {
+  if (repo?.forge !== "gitlab" || repo.token === undefined || repo.token === "") return source;
+  let host: string;
+  try {
+    host = new URL(repo.url).host;
+  } catch {
+    return source;
+  }
+  return { ...source, LOOP_REPO_TOKEN: repo.token, LOOP_REPO_HOST: host };
 };
 
 /** Creates `<stateDir>/gh-cwd` and `<stateDir>/gh` for isolated `gh` invocations (CYC-478). */
