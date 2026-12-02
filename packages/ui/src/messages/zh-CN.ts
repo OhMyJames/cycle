@@ -807,6 +807,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.fail.forbidden": "没有改动：itsaplan 不接受 Loop 做这件事。",
   "loop.fail.conflict": "没有改动：工单在这期间被改过。请重新读取看板。",
   "loop.fail.not_allowed": "没有改动：工单已不在原来的位置。请重新读取看板。",
+  "loop.fail.not_found": "没有改动：没有找到这张工单。请重新读取看板。",
   "loop.fail.invalid_verify": "没有改动：有验证命令不在 Loop 的允许清单里。",
   "loop.fail.offline": "没有改动：连不上 itsaplan。检查网络后再试。",
   "loop.fail.refused": "没有改动：itsaplan 拒绝了这次修改。",

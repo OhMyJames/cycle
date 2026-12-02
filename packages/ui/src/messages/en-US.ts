@@ -892,6 +892,7 @@ export const enUS = {
   "loop.pending.note": "Planning summary",
   "loop.fail.not_allowed":
     "Nothing was changed: the ticket is no longer where it was. Read the board again.",
+  "loop.fail.not_found": "Nothing was changed: this ticket was not found. Read the board again.",
   "loop.fail.invalid_verify":
     "Nothing was changed: one of the verify commands is not on Loop's allowlist.",
   "loop.fail.offline":

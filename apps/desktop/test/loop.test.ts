@@ -655,6 +655,7 @@ describe("state buttons (loop/tickets/act with one key)", () => {
   test("a skipped ticket is not_allowed; failures and a missing server are said in fixed words", async () => {
     const cases: [Record<string, unknown>, LoopActFailure][] = [
       [{ status: "skipped", reason: "not_in_backlog" }, "not_allowed"],
+      [{ status: "skipped", reason: "not_found" }, "not_found"],
       [{ status: "failed", reason: "forbidden" }, "forbidden"],
       [{ status: "failed", reason: "conflict" }, "conflict"],
       [{ status: "failed", reason: "offline" }, "offline"],
@@ -1574,6 +1575,14 @@ describe("run detail, cancel, intent retry and activity feed", () => {
       kind: "failed",
       reason: "no_server",
     });
+    const missing = await fakeLoop(() => ({
+      error: { code: -32602, message: "not_found", data: { reason: "not_found" } },
+    }));
+    expect(await retryLoopIntents({ gateway: missing.gateway }, "CYC", "CYC-9", track)).toEqual({
+      kind: "failed",
+      reason: "not_found",
+    });
+    await missing.close();
     expect(server.asked[0]).toEqual({
       method: "loop/intents/retry",
       params: { project: "CYC", key: "CYC-9", actor: "小明", actorKind: "desktop" },
@@ -1581,6 +1590,7 @@ describe("run detail, cancel, intent retry and activity feed", () => {
     expect(events).toEqual([
       ["loop_intents_retried", { result: "ok", retried: 2 }],
       ["loop_intents_retried", { result: "no_server", retried: 0 }],
+      ["loop_intents_retried", { result: "not_found", retried: 0 }],
     ]);
     expect(JSON.stringify(events)).not.toContain("CYC-9");
   });
