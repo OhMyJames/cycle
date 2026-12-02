@@ -12,6 +12,7 @@ import {
 } from "@agentclientprotocol/sdk/experimental/v2";
 import { commandPrefixes } from "@cycle/command-permissions";
 import { CycleErrorCode, META } from "@cycle/protocol";
+import { isDeniedToolCall } from "./deny-read.ts";
 import { translateMcpServers, type V1McpServer } from "./mcp.ts";
 import {
   agySettingsPath,
@@ -132,7 +133,15 @@ type SessionState = {
   /** agy's update_steps calls still going: what makes its plan. */
   stepsPlans: StepsPlans;
   /** What a call is, by id, until it ends: a permission request names the call but not always its input. */
-  calls: Map<string, { name?: string | undefined; input?: unknown; status?: string | undefined }>;
+  calls: Map<
+    string,
+    {
+      name?: string | undefined;
+      input?: unknown;
+      locations?: Array<{ path: string; line?: number | null }> | undefined;
+      status?: string | undefined;
+    }
+  >;
   /** "Always allow in this session", kept in memory only: MCP tool names and shell command prefixes. */
   allowedTools: Set<string>;
   allowedPrefixes: Set<string>;
@@ -535,7 +544,8 @@ export function createAdapter(config: AdapterConfig) {
         const shownStatus = (update as { status?: string }).status;
         session.calls.set(toolId, {
           name: payload.name ?? known.name,
-          input: payload.rawInput ?? known.input,
+          input: payload.rawInput ?? payload.args ?? known.input,
+          locations: payload.locations ?? known.locations,
           status: shownStatus ?? known.status,
         });
       }
@@ -654,6 +664,28 @@ export function createAdapter(config: AdapterConfig) {
       const turn = ensureAutonomousTurn(session);
       const signal = turn.approvals.signal;
       if (signal.aborted) return { outcome: { outcome: "cancelled" } };
+
+      const knownCall = session.calls.get(req.toolCall.toolCallId);
+      if (
+        isDeniedToolCall(
+          {
+            name: req.toolCall.name ?? knownCall?.name,
+            input: req.toolCall.rawInput ?? req.toolCall.args ?? knownCall?.input,
+            locations: req.toolCall.locations ?? knownCall?.locations,
+            cwd: session.launch.cwd,
+            home: config.env.HOME,
+          },
+          config.denyRead,
+        )
+      ) {
+        if (turn.autonomous) scheduleAutonomousIdle(session, turn);
+        const reject =
+          req.options.find((o) => o.kind === "reject_once") ??
+          req.options.find((o) => o.kind === "reject_always");
+        return reject
+          ? { outcome: { outcome: "selected", optionId: reject.optionId } }
+          : { outcome: { outcome: "cancelled" } };
+      }
 
       // Said "always allow" for this earlier in the session: answered here, the person is not asked again.
       const allowOnce = req.options.find((o) => o.kind === "allow_once");

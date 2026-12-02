@@ -13,6 +13,8 @@ export type AdapterConfig = {
    * while `agy`'s own process never receives them (CYC-314).
    */
   sessionEnvDir?: string;
+  /** Absolute paths the agent must not read (daemon's `protectedFiles`). Enforced by intercepting tool approvals. */
+  denyRead?: string[];
   /** Absolute path to the `agy` executable (if resolved at startup). */
   agyExecutable: string;
   /** Fallback absolute paths checked if `agy` is installed after the daemon starts (never inherited). */

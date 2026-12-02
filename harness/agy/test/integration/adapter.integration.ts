@@ -115,6 +115,59 @@ rl.on("line", (line) => {
   }
   if (msg.method === "session/prompt") {
     const sid = msg.params.sessionId;
+    const promptText = (msg.params.prompt ?? []).map((b: { text?: string }) => b.text ?? "").join("\\n");
+    if (promptText.startsWith("DENY_READ_PROBE:")) {
+      const targets = JSON.parse(promptText.slice("DENY_READ_PROBE:".length)) as Array<{
+        name: string;
+        title: string;
+        rawInput: Record<string, unknown>;
+      }>;
+      const results: Array<{ title: string; outcome: unknown }> = [];
+      const next = (idx: number) => {
+        if (idx >= targets.length) {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "PROBE_RESULTS=" + JSON.stringify(results) },
+              },
+            },
+          });
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          return;
+        }
+        const target = targets[idx]!;
+        const permId = nextReqId++;
+        pending.set(permId, (outcome) => {
+          results.push({ title: target.title, outcome });
+          next(idx + 1);
+        });
+        send({
+          jsonrpc: "2.0",
+          id: permId,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: {
+              toolCallId: "tc-probe-" + idx,
+              name: target.name,
+              title: target.title,
+              status: "pending",
+              rawInput: target.rawInput,
+            },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+      };
+      next(0);
+      return;
+    }
     const permId = nextReqId++;
     send({
       jsonrpc: "2.0",
@@ -384,6 +437,124 @@ describe("harness/agy integration (real adapter child process over stdio)", () =
       if (Bun.which("zsh") !== null || Bun.which("bash") !== null) {
         expect(text).toContain('"shellProbe":"tok-from-env||"');
       }
+    } finally {
+      clientConn.close();
+      serverConn.close();
+      await daemon.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("adapter child process rejects reads of protectedFiles (gateway.json, executor.token, custom tokenFile, config.json) without prompting client", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cycle-agy-deny-integ-"));
+    const dataDir = join(root, "data");
+    const workDir = join(root, "work");
+    const binDir = join(root, "bin");
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    const fakeBin = writeFakeAgyBinary(binDir);
+    const gatewayFile = join(dataDir, "gateway.json");
+    const execTokenFile = join(dataDir, "executor.token");
+    const customTokenFile = join(dataDir, "custom-exec.token");
+    const configFile = join(dataDir, "config.json");
+    const allowedFile = join(workDir, "allowed.txt");
+    writeFileSync(gatewayFile, '{"token":"secret-gw"}\n', { mode: 0o600 });
+    writeFileSync(execTokenFile, "secret-exec\n", { mode: 0o600 });
+    writeFileSync(customTokenFile, "secret-custom\n", { mode: 0o600 });
+    writeFileSync(configFile, '{"executor":{}}\n', { mode: 0o600 });
+    writeFileSync(allowedFile, "ok\n");
+
+    const config = ConfigSchema.parse({
+      agy: { executable: fakeBin, telemetry: false },
+      executor: {
+        gatewayUrl: "https://gw.example.com/gateway",
+        tokenFile: customTokenFile,
+      },
+    });
+    const daemon = await Daemon.start({
+      dataDir,
+      agents: agentsFor(
+        config,
+        dataDir,
+        { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR },
+        undefined,
+        [agyHarness],
+        [process.execPath, daemonMain],
+      ),
+    });
+    const c2s = new TransformStream<Uint8Array, Uint8Array>();
+    const s2c = new TransformStream<Uint8Array, Uint8Array>();
+    const serverConn = daemon.accept(ndJsonStream(s2c.writable, c2s.readable));
+    const updates: SessionUpdate[] = [];
+    const prompted: string[] = [];
+    const clientConn = client()
+      .onNotification(methods.client.session.update, ({ params }) => {
+        updates.push(params.update);
+      })
+      .onRequest(methods.client.session.requestPermission, ({ params }) => {
+        prompted.push(params.title);
+        return { outcome: { outcome: "selected", optionId: "allow" } } as never;
+      })
+      .connect(ndJsonStream(c2s.writable, s2c.readable));
+
+    try {
+      await clientConn.agent.request(methods.agent.initialize, {
+        protocolVersion: 2,
+        capabilities: {},
+        info: { name: "agy-deny-integ", version: "1" },
+      });
+      const created = (await clientConn.agent.request(methods.agent.session.new, {
+        cwd: workDir,
+        _meta: { [META.agent]: "agy" },
+      } as never)) as { sessionId: string };
+      await clientConn.agent.request(methods.agent.session.resume, {
+        sessionId: created.sessionId,
+        cwd: workDir,
+      } as never);
+      const targets = [
+        { name: "read_file", title: "read gateway", rawInput: { Path: gatewayFile } },
+        {
+          name: "run_command",
+          title: "cat executor token",
+          rawInput: { CommandLine: `cat "${execTokenFile}"` },
+        },
+        { name: "read_file", title: "read custom token", rawInput: { Path: customTokenFile } },
+        { name: "read_file", title: "read config", rawInput: { Path: configFile } },
+        { name: "read_file", title: "read allowed", rawInput: { Path: allowedFile } },
+      ];
+      await clientConn.agent.request(methods.agent.session.prompt, {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: `DENY_READ_PROBE:${JSON.stringify(targets)}` }],
+      } as never);
+
+      const deadline = Date.now() + 15_000;
+      while (
+        !updates.some(
+          (u) => u.sessionUpdate === "state_update" && u.state === "idle" && "stopReason" in u,
+        )
+      ) {
+        if (Date.now() > deadline) throw new Error("Timed out waiting for turn to finish");
+        await Bun.sleep(20);
+      }
+
+      const text = updates
+        .filter((u) => u.sessionUpdate === "agent_message_chunk")
+        .map((u) => (u as { content?: { text?: string } }).content?.text ?? "")
+        .join("");
+      const prefix = "PROBE_RESULTS=";
+      const results = JSON.parse(text.slice(text.indexOf(prefix) + prefix.length)) as Array<{
+        title: string;
+        outcome: { outcome?: { outcome?: string; optionId?: string } };
+      }>;
+      expect(results.map((r) => [r.title, r.outcome.outcome?.optionId])).toEqual([
+        ["read gateway", "deny"],
+        ["cat executor token", "deny"],
+        ["read custom token", "deny"],
+        ["read config", "deny"],
+        ["read allowed", "allow"],
+      ]);
+      expect(prompted).toEqual(["read allowed"]);
     } finally {
       clientConn.close();
       serverConn.close();
