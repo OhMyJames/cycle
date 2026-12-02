@@ -64,10 +64,10 @@ export type AgyTransport = {
 /** An error answer from agy, or one a request handler gives it (with the code it is answered with). */
 export { RpcError as AgyRpcError };
 
-export const buildAgyArgs = (config: AdapterConfig): string[] => {
+export const buildAgyArgs = (config: AdapterConfig, opts?: { seatbelted?: boolean }): string[] => {
   const args = ["acp", "--process-per-session"];
   if (config.logFile) args.push("--log-file", config.logFile);
-  if (config.sandbox) args.push("--sandbox");
+  if (config.sandbox && !opts?.seatbelted) args.push("--sandbox");
   if (config.agent) args.push("--agent", config.agent);
   if (config.telemetry === false) args.push("--disable-telemetry");
   return args;
@@ -94,13 +94,12 @@ const options = (config: AdapterConfig): LineRpcOptions => {
   if (!config.env.HOME || !isAbsolute(config.env.HOME) || !isAbsolute(config.agyExecutable)) {
     throw new Error("agy needs an explicit absolute HOME and executable");
   }
-  const agyArgs = buildAgyArgs(config);
   const profile = seatbeltProfile(config.denyRead);
   if (profile !== undefined && canUseSeatbelt()) {
     return {
       name: "agy acp",
       executable: "/usr/bin/sandbox-exec",
-      args: ["-p", profile, config.agyExecutable, ...agyArgs],
+      args: ["-p", profile, config.agyExecutable, ...buildAgyArgs(config, { seatbelted: true })],
       cwd: config.env.HOME,
       env: agyProcessEnv(config),
       jsonrpc: true,
@@ -110,7 +109,7 @@ const options = (config: AdapterConfig): LineRpcOptions => {
   return {
     name: "agy acp",
     executable: config.agyExecutable,
-    args: agyArgs,
+    args: buildAgyArgs(config),
     cwd: config.env.HOME,
     env: agyProcessEnv(config),
     jsonrpc: true,

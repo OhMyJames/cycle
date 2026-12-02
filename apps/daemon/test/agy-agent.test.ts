@@ -881,7 +881,25 @@ describe("agy daemon harness", () => {
       const reader = (
         launched.target as { readable: ReadableStream<unknown> }
       ).readable.getReader();
-      while (!(await reader.read()).done) {}
+      const deadline = Date.now() + 5_000;
+      try {
+        while (true) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw new Error("Timed out waiting for adapter config capture");
+          const next = await Promise.race([
+            reader.read(),
+            new Promise<never>((_, reject) =>
+              setTimeout(
+                () => reject(new Error("Timed out waiting for adapter config capture")),
+                remaining,
+              ),
+            ),
+          ]);
+          if (next.done) break;
+        }
+      } finally {
+        launched.kill?.();
+      }
       return JSON.parse(readFileSync(outFile, "utf8")) as { denyRead?: string[] };
     };
 

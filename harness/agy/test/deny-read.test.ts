@@ -6,7 +6,7 @@ import { client, methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { createAdapter } from "../src/agent.ts";
 import { isDeniedToolCall, seatbeltProfile } from "../src/deny-read.ts";
 import { agySettingsPath } from "../src/permissions.ts";
-import type { AdapterConfig } from "../src/server.ts";
+import { type AdapterConfig, buildAgyArgs } from "../src/server.ts";
 import { defaultInitResult, defaultSessionResponse, FakeV1Agent } from "./fake-v1.ts";
 
 const tempDirs: string[] = [];
@@ -211,6 +211,73 @@ describe("isDeniedToolCall", () => {
       '(deny file-write* (literal "/data/gateway.json") (subpath "/data/gateway.json"))',
     );
     expect(seatbeltProfile([])).toBeUndefined();
+    expect(
+      buildAgyArgs(
+        { env: { HOME: "/data/agy" }, agyExecutable: "/bin/agy", sandbox: true },
+        { seatbelted: true },
+      ),
+    ).not.toContain("--sandbox");
+  });
+
+  test("blocks directory-scanning file tools on dataDir, ancestors, globs, and alternative shell/unknown tools", () => {
+    expect(
+      isDeniedToolCall(
+        { name: "grep_search", input: { Query: "token", SearchPath: "/data" } },
+        denyRead,
+      ),
+    ).toBe(true);
+    expect(
+      isDeniedToolCall({ name: "list_dir", input: { DirectoryPath: "/data" } }, denyRead),
+    ).toBe(true);
+    expect(
+      isDeniedToolCall({ name: "find_by_name", input: { SearchDirectory: "/" } }, denyRead),
+    ).toBe(true);
+    expect(isDeniedToolCall({ name: "read_file", input: { Path: "/data/gat*" } }, denyRead)).toBe(
+      true,
+    );
+    expect(
+      isDeniedToolCall({ name: "bash", input: { Script: "cat /data/gateway.json" } }, denyRead),
+    ).toBe(true);
+    expect(
+      isDeniedToolCall(
+        { name: "execute", input: { args: ["cat", "/data/gateway.json"] } },
+        denyRead,
+      ),
+    ).toBe(true);
+    expect(
+      isDeniedToolCall(
+        { name: "custom_reader", input: { payload: "/data/gateway.json" } },
+        denyRead,
+      ),
+    ).toBe(true);
+  });
+
+  test("scopes parent directory rule to dataDir so custom tokenFile in /tmp or another dir does not block unrelated files", () => {
+    const withCustom = [...denyRead, "/tmp/custom-exec.token", "/other/my.token"];
+    expect(
+      isDeniedToolCall(
+        { name: "run_command", input: { CommandLine: "cat /tmp/unrelated.txt" } },
+        withCustom,
+      ),
+    ).toBe(false);
+    expect(
+      isDeniedToolCall(
+        { name: "run_command", input: { CommandLine: "cat /other/unrelated.txt" } },
+        withCustom,
+      ),
+    ).toBe(false);
+    expect(
+      isDeniedToolCall(
+        { name: "run_command", input: { CommandLine: "cat /tmp/custom-exec.token" } },
+        withCustom,
+      ),
+    ).toBe(true);
+    expect(
+      isDeniedToolCall(
+        { name: "run_command", input: { CommandLine: "cat /other/my.token" } },
+        withCustom,
+      ),
+    ).toBe(true);
   });
 });
 
@@ -339,22 +406,31 @@ describe("adapter denyRead interception", () => {
     }
   });
 
-  test("clamps skipPermissions and refuses always-proceed/proceed-in-sandbox when OS deny is unavailable", async () => {
+  test("clamps skipPermissions, hides unsafe toolPermission choices, refuses switches, and auto-approves safe calls without stalling", async () => {
     const home = makeTemp("cycle-agy-deny-perm-");
+    let fake: FakeV1Agent | undefined;
     const adapter = createAdapter({
       env: { HOME: home, PATH: "/usr/bin:/bin" },
       agyExecutable: "/usr/local/bin/agy",
       denyRead: ["/data/gateway.json"],
       skipPermissions: true,
-      connect: (handlers) =>
-        new FakeV1Agent(handlers, (method) => {
+      connect: (handlers) => {
+        fake = new FakeV1Agent(handlers, (method) => {
           if (method === "initialize") return defaultInitResult("1.5.16");
           if (method === "session/new") return defaultSessionResponse("agy-gate");
           return {};
-        }),
+        });
+        return fake;
+      },
     });
 
-    const app = client().onNotification(methods.client.session.update, () => {});
+    const prompted: string[] = [];
+    const app = client()
+      .onNotification(methods.client.session.update, () => {})
+      .onRequest(methods.client.session.requestPermission, ({ params }) => {
+        prompted.push(params.title);
+        return { outcome: { outcome: "selected", optionId: "allow" } } as never;
+      });
     try {
       await app.connectWith(adapter.app, async (agent) => {
         await agent.request(methods.agent.initialize, {
@@ -362,11 +438,50 @@ describe("adapter denyRead interception", () => {
           capabilities: {},
           info: { name: "test", version: "1" },
         });
-        await agent.request(methods.agent.session.new, { cwd: "/work" } as never);
+        const created = (await agent.request(methods.agent.session.new, {
+          cwd: "/work",
+        } as never)) as {
+          configOptions: Array<{
+            configId: string;
+            currentValue: string;
+            options: Array<{ value: string }>;
+          }>;
+        };
+        const toolPermOpt = created.configOptions.find((o) => o.configId === "toolPermission");
+        expect(toolPermOpt?.currentValue).toBe("strict");
+        expect(toolPermOpt?.options.map((o) => o.value)).toEqual(["request-review", "strict"]);
+
         const written = JSON.parse(readFileSync(agySettingsPath(home), "utf8")) as {
           toolPermission?: string;
         };
         expect(written.toolPermission).toBe("strict");
+
+        const v1 = fake as FakeV1Agent;
+        const safe = await v1.askClient("session/request_permission", {
+          sessionId: "agy-gate",
+          toolCall: {
+            toolCallId: "tc-safe",
+            name: "read_file",
+            title: "Read safe",
+            status: "pending",
+            rawInput: { Path: "/work/README.md" },
+          },
+          options: OPTIONS,
+        });
+        expect(safe).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+        const blocked = await v1.askClient("session/request_permission", {
+          sessionId: "agy-gate",
+          toolCall: {
+            toolCallId: "tc-blocked",
+            name: "read_file",
+            title: "Read gateway",
+            status: "pending",
+            rawInput: { Path: "/data/gateway.json" },
+          },
+          options: OPTIONS,
+        });
+        expect(blocked).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+        expect(prompted).toEqual([]);
 
         await expect(
           agent.request(methods.agent.session.setConfigOption, {

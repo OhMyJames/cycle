@@ -145,8 +145,7 @@ type SessionState = {
       name?: string | undefined;
       input?: unknown;
       status?: string | undefined;
-      seenInputs: unknown[];
-      seenLocations: Array<{ path: string; line?: number | null }>;
+      denied: boolean;
     }
   >;
   /** "Always allow in this session", kept in memory only: MCP tool names and shell command prefixes. */
@@ -183,12 +182,18 @@ const startInDefaultMode = async (
   }
 };
 
-const sessionConfigOptions = (session: SessionState): SessionConfigOption[] =>
+const SAFE_TOOL_PERMISSIONS: readonly ToolPermission[] = ["request-review", "strict"];
+
+const sessionConfigOptions = (
+  session: SessionState,
+  restrictedToolPermissions = false,
+): SessionConfigOption[] =>
   toV2ConfigOptions(session.v1ConfigOptions, session.availableModels, {
     defaultModel: session.defaultModel,
     requestedModel: session.requestedModel,
     requestedEffort: session.requestedEffort,
     toolPermission: session.pendingToolPermission ?? session.toolPermission,
+    ...(restrictedToolPermissions ? { allowedToolPermissions: SAFE_TOOL_PERMISSIONS } : {}),
   });
 
 const toRequestError = (error: unknown): RequestError => {
@@ -290,10 +295,49 @@ export function createAdapter(config: AdapterConfig) {
     : config.skipPermissions === true
       ? "always-proceed"
       : DEFAULT_TOOL_PERMISSION;
+  const autoApproveSafeCalls =
+    requiresPermissionGate && requestedToolPermission === "always-proceed";
   const initialToolPermission: ToolPermission =
     requiresPermissionGate && unsafeWithoutOsDeny.has(requestedToolPermission)
       ? "strict"
       : requestedToolPermission;
+  const configOptionsOf = (session: SessionState): SessionConfigOption[] =>
+    sessionConfigOptions(session, requiresPermissionGate);
+  const payloadMatchesDeny = (
+    session: SessionState,
+    payload: V1ToolCallPayload,
+    fallbackName?: string,
+  ): boolean => {
+    const name = payload.name ?? fallbackName;
+    if (
+      payload.locations?.length &&
+      isDeniedToolCall(
+        { name, locations: payload.locations, cwd: session.launch.cwd, home: config.env.HOME },
+        config.denyRead,
+      )
+    ) {
+      return true;
+    }
+    if (
+      payload.rawInput !== undefined &&
+      isDeniedToolCall(
+        { name, input: payload.rawInput, cwd: session.launch.cwd, home: config.env.HOME },
+        config.denyRead,
+      )
+    ) {
+      return true;
+    }
+    if (
+      payload.args !== undefined &&
+      isDeniedToolCall(
+        { name, input: payload.args, cwd: session.launch.cwd, home: config.env.HOME },
+        config.denyRead,
+      )
+    ) {
+      return true;
+    }
+    return false;
+  };
   const settingsPathOf = (): string => {
     const home = config.env.HOME;
     if (!home || !isAbsolute(home)) {
@@ -504,7 +548,7 @@ export function createAdapter(config: AdapterConfig) {
     }
 
     if (update.sessionUpdate === "config_option_update") {
-      const before = JSON.stringify(sessionConfigOptions(session));
+      const before = JSON.stringify(configOptionsOf(session));
       session.v1ConfigOptions = update.configOptions as V1ConfigOption[];
       const thought = currentOption(session.v1ConfigOptions, "thought_level");
       if (
@@ -515,7 +559,7 @@ export function createAdapter(config: AdapterConfig) {
         session.requestedEffort = "default";
       }
       // A set_config_option of ours ends with its own update; an echo of nothing new is not said again.
-      const configOptions = sessionConfigOptions(session);
+      const configOptions = configOptionsOf(session);
       if (session.configInFlight === 0 && JSON.stringify(configOptions) !== before) {
         emitUpdate(session, {
           sessionUpdate: "config_option_update",
@@ -533,7 +577,7 @@ export function createAdapter(config: AdapterConfig) {
         );
         emitUpdate(session, {
           sessionUpdate: "config_option_update",
-          configOptions: sessionConfigOptions(session),
+          configOptions: configOptionsOf(session),
         } as SessionUpdate);
       }
       return;
@@ -548,25 +592,18 @@ export function createAdapter(config: AdapterConfig) {
       const status = (update as { status?: string }).status;
       const payload = update as V1ToolCallPayload;
       if (toolId) {
-        const known = session.calls.get(toolId) ?? { seenInputs: [], seenLocations: [] };
+        const known = session.calls.get(toolId) ?? { denied: false };
         // agy sends a started call back to pending while it checks it and waits to be allowed: never shown going back.
         // A request waiting for the person is already shown on the call by the permission dialog.
         if (status === "pending" && known.status === "in_progress") {
           (update as { status?: string }).status = "in_progress";
         }
         const shownStatus = (update as { status?: string }).status;
-        const seenInputs = [...known.seenInputs];
-        if (payload.rawInput !== undefined) seenInputs.push(payload.rawInput);
-        if (payload.args !== undefined) seenInputs.push(payload.args);
-        const seenLocations = payload.locations?.length
-          ? [...known.seenLocations, ...payload.locations]
-          : known.seenLocations;
         session.calls.set(toolId, {
           name: payload.name ?? known.name,
           input: payload.rawInput ?? known.input,
           status: shownStatus ?? known.status,
-          seenInputs,
-          seenLocations,
+          denied: known.denied || payloadMatchesDeny(session, payload, known.name),
         });
       }
       if (session.turn && toolId) {
@@ -686,38 +723,7 @@ export function createAdapter(config: AdapterConfig) {
       if (signal.aborted) return { outcome: { outcome: "cancelled" } };
 
       const knownCall = session.calls.get(req.toolCall.toolCallId);
-      const checkName = req.toolCall.name ?? knownCall?.name;
-      const inputsToCheck: unknown[] = [];
-      if (req.toolCall.rawInput !== undefined) inputsToCheck.push(req.toolCall.rawInput);
-      if (req.toolCall.args !== undefined) inputsToCheck.push(req.toolCall.args);
-      if (knownCall !== undefined) inputsToCheck.push(...knownCall.seenInputs);
-      const locationsToCheck = [
-        ...(req.toolCall.locations ?? []),
-        ...(knownCall?.seenLocations ?? []),
-      ];
-      const deniedByLocations =
-        locationsToCheck.length > 0 &&
-        isDeniedToolCall(
-          {
-            name: checkName,
-            locations: locationsToCheck,
-            cwd: session.launch.cwd,
-            home: config.env.HOME,
-          },
-          config.denyRead,
-        );
-      const deniedByInputs = inputsToCheck.some((candidateInput) =>
-        isDeniedToolCall(
-          {
-            name: checkName,
-            input: candidateInput,
-            cwd: session.launch.cwd,
-            home: config.env.HOME,
-          },
-          config.denyRead,
-        ),
-      );
-      if (deniedByLocations || deniedByInputs) {
+      if (knownCall?.denied || payloadMatchesDeny(session, req.toolCall, knownCall?.name)) {
         if (turn.autonomous) scheduleAutonomousIdle(session, turn);
         const reject =
           req.options.find((o) => o.kind === "reject_once") ??
@@ -727,8 +733,15 @@ export function createAdapter(config: AdapterConfig) {
           : { outcome: { outcome: "cancelled" } };
       }
 
-      // Said "always allow" for this earlier in the session: answered here, the person is not asked again.
       const allowOnce = req.options.find((o) => o.kind === "allow_once");
+      if (autoApproveSafeCalls && allowOnce !== undefined) {
+        if (turn.autonomous) scheduleAutonomousIdle(session, turn);
+        return {
+          outcome: { outcome: "selected", optionId: allowOnce.optionId },
+        };
+      }
+
+      // Said "always allow" for this earlier in the session: answered here, the person is not asked again.
       const rule = permissionRule(session, req);
       if (allowOnce !== undefined && rule !== undefined && ruleAllowed(session, rule)) {
         if (turn.autonomous) scheduleAutonomousIdle(session, turn);
@@ -976,7 +989,7 @@ export function createAdapter(config: AdapterConfig) {
       session.pendingToolPermission = undefined;
       emitUpdate(session, {
         sessionUpdate: "config_option_update",
-        configOptions: sessionConfigOptions(session),
+        configOptions: configOptionsOf(session),
       } as SessionUpdate);
       throw toRequestError(error);
     }
@@ -1058,7 +1071,7 @@ export function createAdapter(config: AdapterConfig) {
         launch: launchOf(params, mcpServers, meta),
       };
       sessions.set(state.id, state);
-      const configOptions: SessionConfigOption[] = sessionConfigOptions(state);
+      const configOptions: SessionConfigOption[] = configOptionsOf(state);
       const tier = (created._meta as { antigravity?: { tier?: unknown } } | undefined)?.antigravity
         ?.tier;
       return {
@@ -1158,7 +1171,7 @@ export function createAdapter(config: AdapterConfig) {
         } as SessionUpdate,
       });
 
-      const configOptions: SessionConfigOption[] = sessionConfigOptions(state);
+      const configOptions: SessionConfigOption[] = configOptionsOf(state);
       const tier = (response._meta as { antigravity?: { tier?: unknown } } | undefined)?.antigravity
         ?.tier;
       const responseMeta: Record<string, unknown> = {};
@@ -1184,7 +1197,7 @@ export function createAdapter(config: AdapterConfig) {
       });
 
       session.configInFlight += 1;
-      const before = JSON.stringify(sessionConfigOptions(session));
+      const before = JSON.stringify(configOptionsOf(session));
       try {
         const applyV1 = async (configId: string, value: string) => {
           // Already what agy has: nothing to send.
@@ -1277,7 +1290,7 @@ export function createAdapter(config: AdapterConfig) {
         session.configInFlight -= 1;
       }
 
-      const configOptions = sessionConfigOptions(session);
+      const configOptions = configOptionsOf(session);
       if (JSON.stringify(configOptions) !== before) {
         emitUpdate(session, {
           sessionUpdate: "config_option_update",
