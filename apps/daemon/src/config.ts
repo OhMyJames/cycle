@@ -24,6 +24,16 @@ export const TERMINAL_DEFAULTS = {
  * hands an agent nothing it was not told to (AGENTS.md), because its own environment holds keys that
  * override a user's login and bill an API.
  */
+/**
+ * An entry of `executor.verifyPrograms`: a program on PATH by its bare name (`uv`), or a file the repository keeps,
+ * by its path inside the worktree (`.venv/bin/pytest`, `scripts/new-worktree.sh`). Never absolute, never `.` or `..`.
+ */
+const programInWorktree = (name: string): boolean =>
+  name
+    .split("/")
+    .every((part) => /^[A-Za-z0-9._+-]+$/.test(part) && part !== "." && part !== "..") &&
+  /^[A-Za-z0-9._+-]/.test(name);
+
 /** Programs an executor may not allow for the Loop: each of them runs any command it is handed (`executor.verifyPrograms`). */
 const UNSAFE_PROGRAMS: ReadonlySet<string> = new Set([
   "sh",
@@ -174,8 +184,15 @@ export const ConfigSchema = z.object({
         .array(
           z
             .string()
-            .regex(/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/, "a bare program name, without a path")
-            .refine((name) => !UNSAFE_PROGRAMS.has(name), "runs whatever it is given"),
+            .max(256)
+            .refine(
+              programInWorktree,
+              "a bare program name, or a path inside the worktree without . or .. parts",
+            )
+            .refine(
+              (name) => !UNSAFE_PROGRAMS.has(name.split("/").at(-1) ?? ""),
+              "runs whatever it is given",
+            ),
         )
         .optional(),
     })

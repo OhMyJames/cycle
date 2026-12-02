@@ -1596,7 +1596,7 @@ Loop 按 agent 运行槽位调度执行图节点(`cloud/loop/src/db/daemon-hub.t
   - `gatewayUrl`:网关基础地址(沿用 §18 `GatewayBaseUrlSchema`:仅允许 `https:` 或回环 `http:`,不含 query/fragment/凭据,去末尾 `/`)。
   - `token` / `tokenFile`:管理员经网关 MCP `mint_executor_token` 签发的 `cyc_gw_` 专用执行令牌(带 `loop:executor` scope)。省略两者时默认读取 `<dataDir>/executor.token`;读取 `tokenFile` 前自动收紧为 `0600`。
   - `repos`:可选的 `<owner>/<repo>` → 本机绝对路径映射表,键名须为合法仓库 slug(不含 `..` 或保留名)。
-  - `verifyPrograms`:可选的程序名列表(如 `["uv"]`),在 `bun` 之外允许云端 Loop 经 §19 运行的程序。每项是不带 `/` 的裸程序名;`sh`、`bash`、`zsh`、`env`、`sudo`、`xargs`、`python`、`python3` 不接受(它们能转手运行任意命令),配置不合法时 daemon 启动报错。只作用于外连执行通道。
+  - `verifyPrograms`:可选的程序列表(如 `["uv", ".venv/bin/pytest", "scripts/new-worktree.sh"]`),在 `bun` 之外允许云端 Loop 经 §19 运行的程序。每项是 PATH 上的裸程序名,或仓库自带文件在 worktree 里的相对路径(不以 `/` 开头,没有 `.`、`..` 段);路径按这次命令的 worktree 解析,解析后(跟随链接)必须仍在 worktree 内,否则以 `command_not_allowed` 拒绝;`sh`、`bash`、`zsh`、`env`、`sudo`、`xargs`、`python`、`python3` 不接受(它们能转手运行任意命令),配置不合法时 daemon 启动报错。只作用于外连执行通道。
 - `<dataDir>/executor.token` 以及显式配置的 `executor.tokenFile` 均列入 `protectedFiles`(当 `config.executor` 启用时,`config.json` 亦加入 Agent 的 `denyRead` 且 Claude 启用 `sandboxDenied`),禁止向任何 Agent 暴露;令牌不进日志、不进错误消息、不进 Agent 环境变量。
 
 ### 传输与重连

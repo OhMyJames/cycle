@@ -3,7 +3,7 @@
 // owner decides which programs, in its own config; nothing a client sends can widen it.
 
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdir, realpath, writeFile } from "node:fs/promises";
+import { chmod, mkdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   client as acpClient,
@@ -263,4 +263,71 @@ test("every program the owner allows gets the shared uv cache, for the uv it cal
     timeoutMs: 15_000,
   });
   expect(String(bun.output).trim()).toBe("none");
+});
+
+/** A script in the worktree, as a repository keeps its own (Hub: scripts/new-worktree.sh, .claude/verify-fast.sh). */
+const repoScript = async (wtPath: string, rel: string, body: string) => {
+  await mkdir(join(wtPath, rel, ".."), { recursive: true });
+  await writeFile(join(wtPath, rel), `#!/bin/sh\n${body}\n`);
+  await chmod(join(wtPath, rel), 0o755);
+};
+
+test("an owner may allow a program by its path in the worktree, for verify and install", async () => {
+  const { wt, request } = await setup([".claude/verify-fast.sh", "scripts/new-worktree.sh"]);
+  await repoScript(wt.path, ".claude/verify-fast.sh", 'echo "gate $*"');
+  await repoScript(wt.path, "scripts/new-worktree.sh", "echo installed > installed.txt");
+  const ran = await request(worktreeVerify.name, {
+    cwd: wt.path,
+    runKey: "HUB-8",
+    argv: [".claude/verify-fast.sh", "-q"],
+    timeoutMs: 15_000,
+  });
+  expect([ran.code, String(ran.output).trim()]).toEqual([0, "gate -q"]);
+  expect(
+    await request(worktreeGit.name, {
+      op: "install",
+      cwd: wt.path,
+      argv: ["scripts/new-worktree.sh", "--here"],
+    }),
+  ).toEqual({ op: "install", ok: true });
+  expect(await Bun.file(join(wt.path, "installed.txt")).text()).toBe("installed\n");
+});
+
+test("a path not listed, or one that leads out of the worktree, is refused", async () => {
+  const { dir: outside, dispose } = await tempDir();
+  open.push({ close: dispose });
+  await writeFile(join(outside, "evil.sh"), "#!/bin/sh\necho evil\n");
+  await chmod(join(outside, "evil.sh"), 0o755);
+  const { wt, request } = await setup(["scripts/ok.sh", "scripts/link.sh"]);
+  await repoScript(wt.path, "scripts/other.sh", "echo other");
+  await symlink(join(outside, "evil.sh"), join(wt.path, "scripts", "link.sh"));
+  for (const argv of [
+    ["scripts/other.sh"],
+    ["scripts/link.sh"],
+    ["./scripts/ok.sh"],
+    ["scripts/ok.sh"],
+  ])
+    await expect(
+      request(worktreeVerify.name, { cwd: wt.path, runKey: "HUB-9", argv, timeoutMs: 5_000 }),
+    ).rejects.toMatchObject({ code: -32602, data: { reason: "command_not_allowed" } });
+});
+
+test("executor.verifyPrograms takes paths inside the worktree, never ones that leave it", () => {
+  const parse = (verifyPrograms: unknown) =>
+    ConfigSchema.safeParse({ executor: { gatewayUrl: "https://g.example", verifyPrograms } })
+      .success;
+  expect(
+    parse([".venv/bin/pytest", ".claude/verify-fast.sh", "scripts/new-worktree.sh", "uv"]),
+  ).toBe(true);
+  for (const bad of [
+    ["/usr/bin/uv"],
+    ["../x.sh"],
+    ["a/../b.sh"],
+    ["./x.sh"],
+    ["~/x"],
+    ["tools/bash"],
+    ["a//b"],
+    ["a/"],
+  ])
+    expect([bad, parse(bad)]).toEqual([bad, false]);
 });

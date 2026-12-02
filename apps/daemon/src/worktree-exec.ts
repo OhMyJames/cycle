@@ -48,15 +48,30 @@ const allowedPrograms = (programs: readonly string[] | undefined): ReadonlySet<s
     ? VERIFY_ALLOWLIST
     : new Set([...VERIFY_ALLOWLIST, ...programs]);
 
-const checkProgram = (argv: readonly string[], programs: readonly string[] | undefined): void => {
+/**
+ * The program to run, when the owner allows it: a name on PATH as it is, or a path inside the worktree as that file,
+ * which must really be in the worktree (a link that leads out of it is refused, however it is listed).
+ */
+const checkProgram = async (
+  argv: readonly string[],
+  programs: readonly string[] | undefined,
+  worktree: string,
+): Promise<string> => {
   const [command] = argv;
+  const refuse = () => execError("command_not_allowed", `Command is not allowed: ${command ?? ""}`);
   if (
     command === undefined ||
     !allowedPrograms(programs).has(command) ||
     argv.some((arg) => arg.includes("\0"))
-  ) {
-    throw execError("command_not_allowed", `Command is not allowed: ${command ?? ""}`);
-  }
+  )
+    throw refuse();
+  if (!command.includes("/")) return command;
+  const path = join(worktree, command);
+  const [real, root] = await Promise.all([realpath(path), realpath(worktree)]).catch(() => {
+    throw refuse();
+  });
+  if (real !== root && !real.startsWith(`${root}/`)) throw refuse();
+  return path;
 };
 
 /**
@@ -947,12 +962,12 @@ export const runWorktreeVerify = async (
   const runKey = assertSafeKey(params.runKey, "invalid_run_key");
   const wt = await resolveManagedWorktree(dataDir, params.cwd);
   const [command, ...rest] = params.argv;
-  checkProgram(params.argv, tracking.programs);
+  const program = await checkProgram(params.argv, tracking.programs, wt.path);
   const extra = projectEnv(params.env);
   const dirs = await ensureExecutorDirs(dataDir, runKey);
   // The daemon's own variables are laid over the Project's: its isolation and its caches are not the Project's to move.
   const env = await withProgramCache(dataDir, command, { ...extra, ...buildVerifyEnv(dirs) });
-  const res = await spawnIsolated([command, ...rest], {
+  const res = await spawnIsolated([program, ...rest], {
     cwd: wt.path,
     env,
     timeoutMs: params.timeoutMs,
@@ -1348,10 +1363,13 @@ export const runWorktreeGit = async (
         params.runKey !== undefined ? assertSafeKey(params.runKey, "invalid_run_key") : undefined;
       // A Project's own install command (§19): checked like a verify command; without one, `bun install` as ever.
       const argv = params.argv ?? ["bun", "install"];
-      if (params.argv !== undefined) checkProgram(params.argv, options.programs);
+      const program =
+        params.argv !== undefined
+          ? await checkProgram(params.argv, options.programs, wt.path)
+          : "bun";
       const extra = projectEnv(params.env);
       const dirs = await ensureExecutorDirs(dataDir, runKey);
-      const res = await spawnIsolated(argv, {
+      const res = await spawnIsolated([program, ...argv.slice(1)], {
         cwd: wt.path,
         env: await withProgramCache(dataDir, argv[0], { ...extra, ...buildVerifyEnv(dirs) }),
         timeoutMs: params.timeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS,
