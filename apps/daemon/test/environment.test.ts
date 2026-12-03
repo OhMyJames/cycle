@@ -174,9 +174,9 @@ test("each harness hands its adapter the session's variables its own way: Claude
   const { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } = await import(
     "node:fs"
   );
-  const { claudeHarness } = await import("../src/claude-agent.ts");
-  const { codexHarness } = await import("../src/codex-agent.ts");
-  const { agyHarness } = await import("../src/agy-agent.ts");
+  const { claudeHarness } = await import("@cycle/harness-claude");
+  const { codexHarness } = await import("@cycle/harness-codex");
+  const { agyHarness } = await import("@cycle/harness-agy");
   const { ConfigSchema } = await import("../src/config.ts");
   const configs = join(dir, "adapter-configs.txt");
   const self = join(dir, "self.sh");
@@ -235,7 +235,7 @@ test("each harness hands its adapter the session's variables its own way: Claude
 
 test("Daemon passes loopRole into LaunchContext on new and resume, and claudeHarness forwards it in CYCLE_ADAPTER_CONFIG", async () => {
   const { chmodSync, existsSync, readFileSync, writeFileSync } = await import("node:fs");
-  const { claudeHarness } = await import("../src/claude-agent.ts");
+  const { claudeHarness } = await import("@cycle/harness-claude");
   const { ConfigSchema } = await import("../src/config.ts");
 
   const { daemon, fake } = await start();

@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
+import type { AgentAuthFlowHandle, AgentAuthFlowOutcome, AgentSetupProvider } from "@cycle/harness";
 import {
   type AgentAuthMode,
   agentAuthCancel,
@@ -13,11 +14,6 @@ import {
   CycleErrorCode,
   planUsageRead,
 } from "@cycle/protocol";
-import type {
-  AgentAuthFlowHandle,
-  AgentAuthFlowOutcome,
-  AgentSetupProvider,
-} from "../src/agent-setup.ts";
 import { Daemon } from "../src/daemon.ts";
 import type { Logger } from "../src/logger.ts";
 import { connectClient, until } from "./client.ts";

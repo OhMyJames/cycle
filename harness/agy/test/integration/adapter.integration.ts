@@ -9,15 +9,11 @@ import {
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/experimental/v2";
 import { META } from "@cycle/protocol";
-import {
-  agyHarness,
-  findAgyExecutable,
-  isAgyVersionSupported,
-} from "../../../../apps/daemon/src/agy-agent.ts";
 import { ConfigSchema } from "../../../../apps/daemon/src/config.ts";
 import { Daemon } from "../../../../apps/daemon/src/daemon.ts";
 import { agentsFor } from "../../../../apps/daemon/src/harnesses.ts";
 import { canUseSeatbelt } from "../../src/deny-read.ts";
+import { agyHarness, findAgyExecutable, isAgyVersionSupported } from "../../src/harness.ts";
 import { AgyPlugins } from "../../src/plugins.ts";
 
 const agyPath = findAgyExecutable(ConfigSchema.parse({}).agy, process.env);

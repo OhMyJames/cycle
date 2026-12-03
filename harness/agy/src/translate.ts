@@ -3,6 +3,7 @@ import {
   type SessionUpdate,
   type ToolCallStatus,
 } from "@agentclientprotocol/sdk/experimental/v2";
+import { gitPatchFromTexts } from "@cycle/harness/adapter";
 import { describePromptProblem, META, normalizePrompt } from "@cycle/protocol";
 import type { V1SessionUpdate, V1ToolCallContent, V1ToolCallPayload } from "./v1.ts";
 import { AGY_PROMPT_CAPABILITIES } from "./v1.ts";
@@ -21,7 +22,6 @@ const VALID_KINDS = new Set([
 ]);
 
 const VALID_STATUSES = new Set<ToolCallStatus>(["pending", "in_progress", "completed", "failed"]);
-const MAX_PATCH_BYTES = 100_000;
 
 const normalizeKind = (kind?: string) => (kind && VALID_KINDS.has(kind) ? kind : "other");
 
@@ -104,116 +104,8 @@ export const validatePromptBlocks = (blocks: readonly unknown[]): void => {
   }
 };
 
-const linesOf = (text: string): string[] => {
-  if (text === "") return [];
-  const normalized = text.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
-  if (lines.at(-1) === "") lines.pop();
-  return lines;
-};
-
-type TranslatedDiff = {
-  block: {
-    type: "diff";
-    changes: Array<{ operation: "add" | "modify"; path: string }>;
-    patch: { format: "git_patch"; text: string } | null;
-  };
-  additions: number;
-  deletions: number;
-  created: boolean;
-};
-
-const translateV1Diff = (
-  path: string,
-  oldText: string | null | undefined,
-  newText: string,
-): TranslatedDiff => {
-  const created = oldText === null || oldText === undefined;
-  const at = path.startsWith("/") ? path : `/${path}`;
-  const header = [
-    `diff --git a${at} b${at}`,
-    created ? "--- /dev/null" : `--- a${at}`,
-    `+++ b${at}`,
-  ].join("\n");
-
-  const newLines = linesOf(newText);
-  if (created) {
-    const additions = newLines.length;
-    const body =
-      additions > 0
-        ? `${header}\n@@ -0,0 +1,${additions} @@\n${newLines.map((l) => `+${l}`).join("\n")}\n`
-        : `${header}\n`;
-    return {
-      block: {
-        type: "diff",
-        changes: [{ operation: "add", path }],
-        patch: body.length <= MAX_PATCH_BYTES ? { format: "git_patch", text: body } : null,
-      },
-      additions,
-      deletions: 0,
-      created: true,
-    };
-  }
-
-  const oldLines = linesOf(oldText);
-  let prefix = 0;
-  const minLen = Math.min(oldLines.length, newLines.length);
-  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
-    prefix += 1;
-  }
-  let suffix = 0;
-  while (
-    suffix < oldLines.length - prefix &&
-    suffix < newLines.length - prefix &&
-    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
-  ) {
-    suffix += 1;
-  }
-
-  const oldMid = oldLines.slice(prefix, oldLines.length - suffix);
-  const newMid = newLines.slice(prefix, newLines.length - suffix);
-  const deletions = oldMid.length;
-  const additions = newMid.length;
-
-  if (deletions === 0 && additions === 0) {
-    return {
-      block: {
-        type: "diff",
-        changes: [{ operation: "modify", path }],
-        patch: null,
-      },
-      additions: 0,
-      deletions: 0,
-      created: false,
-    };
-  }
-
-  const ctxBefore = Math.min(3, prefix);
-  const ctxAfter = Math.min(3, suffix);
-  const oldStart = prefix - ctxBefore + 1;
-  const newStart = prefix - ctxBefore + 1;
-  const oldCount = ctxBefore + deletions + ctxAfter;
-  const newCount = ctxBefore + additions + ctxAfter;
-  const hunkLines = [
-    ...oldLines.slice(prefix - ctxBefore, prefix).map((l) => ` ${l}`),
-    ...oldMid.map((l) => `-${l}`),
-    ...newMid.map((l) => `+${l}`),
-    ...oldLines
-      .slice(oldLines.length - suffix, oldLines.length - suffix + ctxAfter)
-      .map((l) => ` ${l}`),
-  ];
-  const body = `${header}\n@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${hunkLines.join("\n")}\n`;
-  return {
-    block: {
-      type: "diff",
-      changes: [{ operation: "modify", path }],
-      patch: body.length <= MAX_PATCH_BYTES ? { format: "git_patch", text: body } : null,
-    },
-    additions,
-    deletions,
-    created: false,
-  };
-};
+const translateV1Diff = (path: string, oldText: string | null | undefined, newText: string) =>
+  gitPatchFromTexts(path, oldText, newText);
 
 const translateToolContent = (
   content: readonly V1ToolCallContent[] | undefined,

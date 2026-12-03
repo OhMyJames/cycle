@@ -11,7 +11,7 @@ Code is the only truth. No comments, no fluff.
 - 改协议行为时，先更新 [docs/protocol.md](docs/protocol.md)，再改实现。
 - L1 是客户端到 daemon 的稳定协议，L2 是 daemon 到 agent 的 ACP 接口，L3 是 agent 适配层。L1 保持 ACP v2 的消息字段和语义，由 daemon 映射 L2 更新。
 - ACP 类型只从 `@agentclientprotocol/sdk/experimental/v2` 导入，版本锁在根 `package.json` 的 `workspaces.catalog`。Cycle 扩展用 `_cycle/*` 和 `_meta`，在 `@cycle/protocol` 用 zod 定义。
-- Claude 使用自包含、传输可替换的自有适配器，禁止引入 `claude-agent-acp`。协议与传输分离，远程连接走 SSH 隧道。
+- 使用自包含、传输可替换的自有适配器（宿主契约与公共底座在 `@cycle/harness`，各家实现在 `harness/*`），禁止引入 `claude-agent-acp` 或 `codex-acp`。协议与传输分离，远程连接走 SSH 隧道。
 - daemon 管理 git worktree 和 Cycle 创建的 session。会话历史通过存储接口写入 JSONL，由 daemon 提供重放。
 - daemon 核心之外，从 [HARNESSES](apps/daemon/src/harnesses.ts) 读取 agent 名单，禁止写死单个 agent。接入步骤见 [加一个 agent](docs/daemon.md#加一个-agent)。
 

@@ -2,18 +2,14 @@
 // runs on, so a location reached over SSH keeps its own. Read each time they are used, so an edit applies without a
 // restart; never written to the index, the log or a reply. A file others could read is closed to them first (the same
 // care as `config.json`). Nothing here logs a name or a value.
-import { readFileSync, realpathSync } from "node:fs";
 import { chmod, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { dirname } from "node:path";
+import { agentProtectedFiles, hasSecrets, protectedFiles } from "@cycle/harness";
 import { parseSecretsFile, VARIABLE_NAME } from "@cycle/protocol";
 import { secureConfigFile } from "./config.ts";
-import {
-  executorTokenPath,
-  gatewayPath,
-  providersPath,
-  secretsPath,
-  teamProviderPath,
-} from "./data-dir.ts";
+import { secretsPath } from "./data-dir.ts";
+
+export { agentProtectedFiles, hasSecrets, protectedFiles };
 
 /** What the file holds: nothing when there is none or it cannot be read. */
 export const readSecrets = async (dataDir: string): Promise<Record<string, string>> => {
@@ -121,58 +117,4 @@ export const setSecret = async (dataDir: string, key: string, value: string): Pr
 /** Removes the key's lines; a key that is not there leaves the file as it was. */
 export const removeSecret = async (dataDir: string, key: string): Promise<void> => {
   await edit(dataDir, (lines) => lines.filter((line) => keyOfLine(line) !== key));
-};
-
-/**
- * The files an agent must not read: the secrets, the owner's provider keys, the gateway credential, the team key, and
- * the executor token file (plus any configured custom `tokenFile`), each by the path given and by where a symlink
- * leads (`setSecret` writes through one). Absolute paths, for the agents' own deny rules. Specific files, not
- * `dataDir`: Claude's home is a folder in it.
- */
-export const protectedFiles = (dataDir: string, extra: readonly string[] = []): string[] => {
-  const paths = new Set<string>();
-  for (const path of [
-    secretsPath(dataDir),
-    providersPath(dataDir),
-    gatewayPath(dataDir),
-    teamProviderPath(dataDir),
-    executorTokenPath(dataDir),
-    ...extra,
-  ]) {
-    paths.add(path);
-    try {
-      paths.add(realpathSync(path));
-    } catch {
-      // Not there yet, and made later at the real place: sandboxes match that one, so its folder is resolved.
-      try {
-        paths.add(join(realpathSync(dirname(path)), basename(path)));
-      } catch {
-        // No folder either: the path itself is the rule.
-      }
-    }
-  }
-  return [...paths];
-};
-
-export const agentProtectedFiles = (
-  dataDir: string,
-  executor?: { tokenFile?: string | undefined },
-): string[] => {
-  const executorFiles =
-    executor === undefined
-      ? []
-      : [
-          join(dataDir, "config.json"),
-          ...(executor.tokenFile !== undefined ? [executor.tokenFile] : []),
-        ];
-  return protectedFiles(dataDir, executorFiles);
-};
-
-/** Whether the file holds a secret now, read at the start of a session. */
-export const hasSecrets = (dataDir: string): boolean => {
-  try {
-    return Object.keys(parseSecretsFile(readFileSync(secretsPath(dataDir), "utf8"))).length > 0;
-  } catch {
-    return false;
-  }
 };

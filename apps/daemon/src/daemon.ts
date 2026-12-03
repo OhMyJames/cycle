@@ -16,6 +16,7 @@ import {
   type SessionUpdate,
   type Stream,
 } from "@agentclientprotocol/sdk/experimental/v2";
+import { type AgentDefinition, loginCommandFor } from "@cycle/harness";
 import {
   AGENT_AUTH_COMPLETED,
   AGENT_SETUP_CHANGED,
@@ -67,17 +68,15 @@ import {
   AgentSettingsCorruptError,
   AgentSettingsValidationError,
 } from "./agent-settings.ts";
+import { AgentStandby } from "./agent-standby.ts";
+import { Clients } from "./clients.ts";
+import { commandsKey, isCommandsData } from "./commands-update.ts";
 import {
   type ConfigFileSnapshotOptions,
   captureConfigMtime,
-  loginCommandFor,
   readConfigFileStatus,
-} from "./agent-setup.ts";
-import { AgentStandby } from "./agent-standby.ts";
-import type { AgentDefinition } from "./agents.ts";
-import { Clients } from "./clients.ts";
-import { commandsKey, isCommandsData } from "./commands-update.ts";
-import { TERMINAL_DEFAULTS } from "./config.ts";
+  TERMINAL_DEFAULTS,
+} from "./config.ts";
 import { ConnectorService } from "./connectors/service.ts";
 import {
   agentSettingsPath,
@@ -364,14 +363,17 @@ export class Daemon {
     this.#optionsCache = optionsCache;
     this.#trust = trust;
     this.#connectors = connectors;
-    // Codex and agy have no worktree tools of their own: Cycle gives them the ones Claude has.
+    // Agents without native worktree hooks receive Cycle's worktree MCP tools over the connector gateway.
     const worktrees = worktreeHost({
       session: (id) => this.#sessions.get(id),
       remember: (session, patch) => this.#remember(session, patch),
       warn: (event) => this.#log.warn(event, {}),
     });
     this.#worktrees = worktrees;
-    connectors.useWorktrees(worktrees, ["codex", "agy"]);
+    connectors.useWorktrees(
+      worktrees,
+      options.agents.filter((a) => a.worktreeTools === true).map((a) => a.id),
+    );
     this.#modelProviders = modelProviders;
     this.#gateway = gateway;
     modelProviders.onChange(() => this.#clients.broadcast(NOTIFICATIONS.providersChanged, {}));
@@ -746,6 +748,7 @@ export class Daemon {
       }
       session.closed = true;
       session.link?.kill();
+      await Promise.all([...session.attachments].map((attachment) => attachment.flush?.()));
       for (const attachment of session.attachments) session.detach(attachment);
       if (!deleted) await this.#syncLogSummary(session, true);
       await session.log.close();

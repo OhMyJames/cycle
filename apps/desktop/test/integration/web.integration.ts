@@ -12,7 +12,7 @@ import {
   textReply,
   toolReply,
 } from "../../../../harness/claude/test/integration/mock-anthropic.ts";
-import { ensureHomeKeychain } from "../../../daemon/src/home-keychain.ts";
+import { ensureHomeKeychain } from "../../../../packages/harness/src/home-keychain.ts";
 import { built, startWebApp, until } from "../web/web-app.ts";
 
 const daemonMain = join(new URL("../..", import.meta.url).pathname, "../daemon/src/main.ts");

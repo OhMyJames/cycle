@@ -11,8 +11,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { methods, type SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
+import { CLAUDE_CONFIG_SCHEMA } from "@cycle/harness-claude";
 import { applyUpdate, emptyConversation } from "../../../../packages/ui/src/model/index.ts";
-import { CLAUDE_CONFIG_SCHEMA } from "../../src/claude-agent.ts";
 import { Daemon, processAgent } from "../../src/index.ts";
 import { connectClient, until } from "../client.ts";
 

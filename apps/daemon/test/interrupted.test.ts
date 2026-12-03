@@ -68,6 +68,7 @@ test("a turn running when the daemon stops ends on record as interrupted, and th
 
   await stop(first);
   // The client still attached is told, live, before the daemon goes.
+  await until(() => interruptions(c.seen).length === 1, "the live interruption");
   const live = interruptions(c.seen);
   expect(live).toHaveLength(1);
   expect(live[0]?.update).toMatchObject({ state: "idle", stopReason: "error" });
@@ -132,6 +133,7 @@ test("a request waiting on the owner when the daemon stops is aborted, and the a
   expect(answer).toEqual({ outcome: { outcome: "cancelled" } });
   const kinds = (await logLines(sessionId)).map((l) => l.kind);
   expect(kinds.lastIndexOf("aborted")).toBeGreaterThan(kinds.lastIndexOf("request"));
+  await until(() => interruptions(c.seen).length === 1, "the live interruption");
   expect(interruptions(c.seen)).toHaveLength(1);
 });
 

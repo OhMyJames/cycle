@@ -1,39 +1,11 @@
 import type { SessionUpdate, ToolCallContent } from "@agentclientprotocol/sdk/experimental/v2";
+import { MAX_PATCH, outputHead, outputTail } from "@cycle/harness/adapter";
 import { META } from "@cycle/protocol";
 import type { FileUpdateChange, ThreadItem } from "./wire.generated.ts";
 
-/**
- * The most of a call's output, its title, or its files' diff kept in one update, as the other harnesses keep a patch
- * to (Claude's MAX_PATCH): a build log or a generated file goes on to the daemon's log, the store and the window,
- * every time it is told. What is cut is said in a line of its own, beyond this.
- */
-export const MAX_OUTPUT = 100_000;
+export { MAX_PATCH as MAX_OUTPUT, outputHead, outputTail };
 
-/** Characters as a person counts them: an emoji is one. */
-const count = (text: string): number => {
-  let n = 0;
-  for (const _ of text) n++;
-  return n;
-};
-
-/** A long output, told by its end: where a command says what went wrong. */
-export const outputTail = (text: string): string => {
-  if (text.length <= MAX_OUTPUT) return text;
-  let cut = text.length - MAX_OUTPUT;
-  // Not in the middle of a character told in two halves (an emoji).
-  const code = text.charCodeAt(cut);
-  if (code >= 0xdc00 && code <= 0xdfff) cut++;
-  return `… ${count(text.slice(0, cut))} earlier characters not shown\n${text.slice(cut)}`;
-};
-
-/** A long result or title, told by its start: where it says what it is. */
-export const outputHead = (text: string): string => {
-  if (text.length <= MAX_OUTPUT) return text;
-  let end = MAX_OUTPUT;
-  const code = text.charCodeAt(end - 1);
-  if (code >= 0xd800 && code <= 0xdbff) end--;
-  return `${text.slice(0, end)}\n… ${count(text.slice(end))} more characters not shown`;
-};
+const MAX_OUTPUT = MAX_PATCH;
 
 /**
  * An MCP result's content blocks: text blocks as text (joined by a line), images as images, and any other block

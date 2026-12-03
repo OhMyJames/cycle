@@ -1,11 +1,33 @@
 import type { AgentApp, Stream } from "@agentclientprotocol/sdk/experimental/v2";
-import type { ProviderModelInfo } from "@cycle/model-gateway";
 import type { PromptCapabilities } from "@cycle/protocol";
-import type { AgentSetupProvider } from "./agent-setup.ts";
 import type { PluginProvider } from "./plugins.ts";
+import type { AgentSetupProvider } from "./setup.ts";
+
+/** Structural descriptor of an owner/team model offered through Cycle's model gateway. */
+export type HarnessProviderModel = {
+  id: string;
+  name: string;
+  description: string;
+  efforts: { id: string; description: string }[];
+  defaultEffort: string | null;
+  images: boolean;
+  contextWindow: number;
+  provider: { id: string; name: string };
+};
+
+export type HarnessAdapterProviders = {
+  url: string;
+  token: string;
+  models: HarnessProviderModel[];
+};
+
+export interface HarnessModelProviders {
+  models(): HarnessProviderModel[];
+  adapterConfig(): HarnessAdapterProviders | undefined;
+}
 
 /**
- * What a launch is for: the one session the process will serve (each session has its own). Its
+ * What a launch is for: the one session the process will serve (each session has its own, decision 0014). Its
  * variables are what its environment sets for the commands the agent runs (docs/protocol.md §6 "环境"); never the
  * agent's own settings, which the definition keeps.
  */
@@ -22,7 +44,7 @@ export type AgentTarget = { target: Stream | AgentApp; kill?: () => void };
 /**
  * An agent the daemon can run. How it is started is the definition's business: the daemon only
  * speaks ACP v2 to what `launch` returns, whether that is a child process, a remote one or a
- * sandbox.
+ * sandbox (decision 0001).
  */
 export type AgentDefinition = {
   id: string;
@@ -43,11 +65,11 @@ export type AgentDefinition = {
    * The owner's own models this agent can run, beside its own: added to the `model` choices a client is shown, and kept
    * out of the cache of what the agent itself offers (they change with the owner's settings, not the agent's).
    */
-  providerModels?: () => ProviderModelInfo[];
+  providerModels?: () => HarnessProviderModel[];
   available?: () => boolean | Promise<boolean>;
   /**
    * How many of its sessions may hold a process that has had no prompt yet; past it the oldest such is let go
-   *. Counted among this agent's sessions only. No limit when absent; 0 disables warm pool retention.
+   * (decision 0014). Counted among this agent's sessions only. No limit when absent; 0 disables warm pool retention.
    */
   maxAhead?: number | (() => number | undefined);
   /**
@@ -66,6 +88,10 @@ export type AgentDefinition = {
    * that session only (docs/protocol.md §6 "会话插件"). A session that asks for them is refused by an agent without it.
    */
   sessionPlugins?: boolean;
+  /**
+   * Receive Cycle's built-in worktree MCP tools over the connector gateway (Claude uses native hooks instead).
+   */
+  worktreeTools?: boolean;
   /** Its plugins, when it has them (docs/protocol.md §15). */
   plugins?: PluginProvider;
   /** Read-only status, diagnostics, auth, and runtime settings provider (docs/protocol.md §16). */

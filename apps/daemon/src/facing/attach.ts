@@ -65,7 +65,7 @@ export const registerAttach = (
     };
     const send = deliver(core, session, attachment);
     try {
-      const { detach } = await attach(
+      const { detach, flush } = await attach(
         session.log,
         after,
         async (record) => {
@@ -87,6 +87,7 @@ export const registerAttach = (
         },
       );
       attachment.detach = detach;
+      attachment.flush = flush;
       if (!session.attachments.has(attachment)) detach();
       ensureCurrent();
     } catch (error) {

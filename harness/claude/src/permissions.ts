@@ -1,23 +1,9 @@
 import { type AgentContext, methods } from "@agentclientprotocol/sdk/experimental/v2";
 import type { CanUseTool, ElicitationRequest, Options } from "@anthropic-ai/claude-agent-sdk";
+import { askForm as sendAskForm } from "@cycle/harness/adapter";
 import { answersOf, formOf, type Question, questionsOf } from "./ask.ts";
 import type { SessionState } from "./session.ts";
 import { toolKind } from "./translate.ts";
-
-type FormResponse = {
-  action: string;
-  content?: Record<string, unknown> | undefined;
-  _meta?: Record<string, unknown>;
-};
-
-/** What asking for a form came to: an answer, the turn being cancelled, or no one to ask. */
-type FormAnswer =
-  | "aborted"
-  | "unavailable"
-  | { action: string; content?: Record<string, unknown> | undefined };
-
-/** `_meta` key on the daemon's answer when no attached client could be asked (docs/protocol.md §9). */
-const NO_CLIENT = "cycle/noClient";
 
 /**
  * Who is asked, for which session: the client of the process. `canElicit` is asked at each question, not when the
@@ -25,45 +11,13 @@ const NO_CLIENT = "cycle/noClient";
  */
 export type Asker = { client: AgentContext; session: SessionState; canElicit: () => boolean };
 
-/**
- * Asks the user a form, through the daemon. Ends when someone answers, or when the turn is
- * cancelled or the process gives up on it (`signal`). `undefined`: it was cancelled.
- */
-const askForm = async (
+const askForm = (
   { client, session, canElicit }: Asker,
   form: { message: string; requestedSchema: unknown },
   signal: AbortSignal,
-): Promise<FormAnswer> => {
-  // A client that did not say it can show a form is not sent one (ACP: the capability is the opt-in).
-  if (!canElicit()) return "unavailable";
+) => {
   const all = session.turn ? AbortSignal.any([signal, session.turn.permissions.signal]) : signal;
-  let forget = () => {};
-  const aborted = new Promise<"aborted">((resolve) => {
-    if (all.aborted) resolve("aborted");
-    const onAbort = () => resolve("aborted");
-    all.addEventListener("abort", onAbort, { once: true });
-    // The signal can be one that lives as long as the process: a listener is not left on it.
-    forget = () => all.removeEventListener("abort", onAbort);
-  });
-  const answer = client
-    .request(
-      methods.client.elicitation.create,
-      { sessionId: session.id, mode: "form", ...form } as never,
-      { cancellationSignal: all, stopWaitingOnCancel: true },
-    )
-    .then(
-      (r) => r as unknown as FormResponse,
-      () => "failed" as const,
-    );
-  const response = await Promise.race([answer, aborted]).finally(forget);
-  if (response === "aborted") return "aborted";
-  // A request that failed (a host that does not know the method, a broken connection) is not the
-  // user saying no: it is nobody to ask. Only an abort ends the turn.
-  if (response === "failed") return all.aborted ? "aborted" : "unavailable";
-  // Not an answer at all (a client that sent null): nobody to ask.
-  if (typeof response !== "object" || response === null) return "unavailable";
-  if (response._meta?.[NO_CLIENT] === true) return "unavailable";
-  return { action: response.action, content: response.content };
+  return sendAskForm(client, session.id, canElicit, form, all);
 };
 
 /** An MCP server asks the user for input. Without a client that can answer it is declined. */

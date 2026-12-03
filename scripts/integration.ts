@@ -160,7 +160,7 @@ for (const suite of chosen) {
   const started = Date.now();
   console.log(`\n== ${suite.name} (limit ${suite.seconds}s)`);
   const { code, timedOut, output } = await run(
-    ["bun", "test", `./${suite.file}`],
+    ["bun", "test", "--preload", `${root}scripts/test-env.ts`, `./${suite.file}`],
     suite.cwd,
     suite.seconds,
   );

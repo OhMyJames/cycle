@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureHomeKeychain } from "../src/home-keychain.ts";
+import { ensureHomeKeychain } from "@cycle/harness";
 
 let home: string;
 let calls: string[][];

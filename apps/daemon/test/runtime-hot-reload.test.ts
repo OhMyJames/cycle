@@ -2,17 +2,19 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
+import { type AgentDefinition, processAgent } from "@cycle/harness";
+import { agyHarness } from "@cycle/harness-agy";
+import {
+  claudeEffectiveRuntime,
+  claudeHarness,
+  createClaudeSetupProvider,
+} from "@cycle/harness-claude";
 import { agentSetupRead, agentSetupSetRuntime, CycleErrorCode, META } from "@cycle/protocol";
 import { AGENT_SETTINGS_UNREADABLE, type AgentSettings } from "../src/agent-settings.ts";
-import { claudeEffectiveRuntime, createClaudeSetupProvider } from "../src/agent-setup.ts";
-import type { AgentDefinition } from "../src/agents.ts";
-import { agyHarness } from "../src/agy-agent.ts";
-import { claudeHarness } from "../src/claude-agent.ts";
 import { ConfigSchema } from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
 import { agentSettingsPath } from "../src/data-dir.ts";
 import { agentsFor } from "../src/harnesses.ts";
-import { processAgent } from "../src/process-agent.ts";
 import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { tempDir } from "./support.ts";

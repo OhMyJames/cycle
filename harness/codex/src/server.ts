@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import { LineJsonRpcProcess, type LineRpcOptions, RpcError } from "@cycle/line-rpc";
+import { LineJsonRpcProcess, type LineRpcOptions, RpcError } from "@cycle/harness/line-rpc";
 import { CODEX_VERSION, codexAppServerArgs } from "./protocol.ts";
 import type { AdapterProviders } from "./providers.ts";
 

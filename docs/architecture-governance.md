@@ -4,22 +4,21 @@
 
 ## 模块、依赖与状态所有权
 
-| 模块                         | 负责的状态或契约                                                                         | 直接生产依赖（仓库内）                                         |
-| ---------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| apps/desktop                 | Electron 主进程持有连接、待回答请求和窗口设置，页面经 preload bridge 发起操作            | analytics、client、oidc、protocol、ui                          |
-| apps/daemon                  | 会话生命周期、JSONL 历史、环境、工作树、终端和 connector 凭证；CLI 用 client 连接 daemon | client、三个 harness、model-gateway、protocol、clawdot-plugins |
-| cloud/loop                   | 工单执行状态、运行记录、交付流程；通过 L1 驱动任务                                       | client、protocol                                               |
-| harness/claude               | Claude SDK 会话和 ACP 适配状态                                                           | protocol                                                       |
-| harness/codex、harness/agy   | 各自的子进程状态与 ACP 更新映射                                                          | command-permissions、line-rpc、protocol                        |
-| packages/client              | L1 请求、连接、订阅和重放游标                                                            | protocol                                                       |
-| packages/protocol            | Cycle 的 wire schema、方法、错误码与元数据                                               | 无                                                             |
-| packages/ui                  | 纯会话投影、页面 store、组件和样式；令牌见 DESIGN.md                                     | analytics                                                      |
-| packages/analytics           | 事件字典、字段校验、发送开关与 PostHog 客户端                                            | 无                                                             |
-| packages/command-permissions | 命令前缀规则。授权集合由各适配器的会话持有                                               | 无                                                             |
-| packages/line-rpc            | 行协议子进程通信与请求关联                                                               | 无                                                             |
-| packages/oidc                | 桌面登录协议                                                                             | 无                                                             |
-| packages/model-gateway       | provider 请求适配与网关                                                                  | protocol                                                       |
-| packages/clawdot-plugins     | 随 daemon 分发的插件资源                                                                 | 无                                                             |
+| 模块                       | 负责的状态或契约                                                                         | 直接生产依赖（仓库内）                                                    |
+| -------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| apps/desktop               | Electron 主进程持有连接、待回答请求和窗口设置，页面经 preload bridge 发起操作            | analytics、client、oidc、protocol、ui                                     |
+| apps/daemon                | 会话生命周期、JSONL 历史、环境、工作树、终端和 connector 凭证；CLI 用 client 连接 daemon | client、harness、三个 harness/*、model-gateway、protocol、clawdot-plugins |
+| cloud/loop                 | 工单执行状态、运行记录、交付流程；通过 L1 驱动任务                                       | client、protocol                                                          |
+| harness/claude             | Claude SDK 会话、ACP 适配状态与宿主侧环境/登录探测                                       | harness、protocol                                                         |
+| harness/codex、harness/agy | 各自的子进程状态、ACP 更新映射与宿主侧环境/登录探测                                      | harness、protocol                                                         |
+| packages/client            | L1 请求、连接、订阅和重放游标                                                            | protocol                                                                  |
+| packages/protocol          | Cycle 的 wire schema、方法、错误码与元数据                                               | 无                                                                        |
+| packages/ui                | 纯会话投影、页面 store、组件和样式；令牌见 DESIGN.md                                     | analytics                                                                 |
+| packages/analytics         | 事件字典、字段校验、发送开关与 PostHog 客户端                                            | 无                                                                        |
+| packages/harness           | 宿主 Harness 契约与隔离工具、适配器公共底座、命令前缀纯函数与行级 JSON-RPC 通道          | protocol                                                                  |
+| packages/oidc              | 桌面登录协议                                                                             | 无                                                                        |
+| packages/model-gateway     | provider 请求适配与网关                                                                  | protocol                                                                  |
+| packages/clawdot-plugins   | 随 daemon 分发的插件资源                                                                 | 无                                                                        |
 
 以上生产依赖图无环。开发依赖中 client 和 daemon 成环：client 的集成测试启动 daemon，daemon CLI 的 stop 等命令需要 client。增量测试应同时覆盖两者。进程通信方向、会话数据流与传输约束见 [架构](architecture.md)，主进程内部的写入者见 [桌面端](desktop.md)。
 

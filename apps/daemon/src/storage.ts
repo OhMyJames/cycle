@@ -3,16 +3,16 @@
 // history or anything an agent wrote for the owner (docs/protocol.md §16 "本地存储").
 import { lstat, realpath, rm } from "node:fs/promises";
 import { join, sep } from "node:path";
+import type { Harness } from "@cycle/harness";
 import type { StorageAgent, StorageItem } from "@cycle/protocol";
 import type { Config } from "./config.ts";
-import type { Harness } from "./harness.ts";
 
 /** An agent's Cycle-managed data directory (its `storageDir`, or `HOME` fallback), by agent. */
 export type AgentHome = { agent: string; name: string; home: string };
 
 /** Each managed directory made for an agent: what the harness declares as its storageDir (or its `HOME` fallback), `config.json` overrides included. */
 export const agentHomesOf = (
-  harnesses: readonly Harness[],
+  harnesses: readonly Harness<Config>[],
   config: Config,
   dataDir: string,
   inherited: Record<string, string | undefined>,

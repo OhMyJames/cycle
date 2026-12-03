@@ -2,10 +2,10 @@ import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { CycleClient, connectUnix } from "@cycle/client";
+import type { Harness } from "@cycle/harness";
 import { CYCLE_PROTOCOL_VERSION } from "@cycle/protocol";
 import { parseCli } from "./args.ts";
-import { defaultDataDir, loadConfig, pathsFor } from "./config.ts";
-import type { Harness } from "./harness.ts";
+import { type Config, defaultDataDir, loadConfig, pathsFor } from "./config.ts";
 import { tailLines } from "./logger.ts";
 import { logTail, proxy } from "./proxy.ts";
 import { RELEASE_KEYS, verifySignature } from "./release-keys.ts";
@@ -28,7 +28,7 @@ const SKIPPED_SAYS: Record<Skipped, string> = {
     "the newest version speaks another major version of the protocol: install it with install.sh (docs/daemon.md).",
 };
 
-const usage = (harnesses: readonly Harness[]): string => {
+const usage = (harnesses: readonly Harness<Config>[]): string => {
   const withCli = harnesses.filter((h) => h.cli !== undefined);
   const ids = withCli.map((h) => h.id).join(" | ");
   const first = withCli[0];
@@ -68,7 +68,10 @@ Options:
 };
 
 /** The `cycle` command line, for the agents this build has (harnesses.ts). Exits the process when it is done. */
-export const runCli = async (argv: string[], harnesses: readonly Harness[]): Promise<void> => {
+export const runCli = async (
+  argv: string[],
+  harnesses: readonly Harness<Config>[],
+): Promise<void> => {
   const USAGE = usage(harnesses);
   const withCli = harnesses.filter((h) => h.cli !== undefined);
   const { values, positionals, forwarded } = parseCli(argv, ["login", ...withCli.map((h) => h.id)]);

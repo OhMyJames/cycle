@@ -1,15 +1,17 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { chmod, lstat } from "node:fs/promises";
 import { join } from "node:path";
-import { GatewayBaseUrlSchema, GatewayTokenSchema } from "@cycle/protocol";
+import { AgyConfigSchema } from "@cycle/harness-agy";
+import { ClaudeConfigSchema } from "@cycle/harness-claude";
+import { CodexConfigSchema } from "@cycle/harness-codex";
+import {
+  type AgentConfigFileStatus,
+  GatewayBaseUrlSchema,
+  GatewayTokenSchema,
+} from "@cycle/protocol";
 import { z } from "zod";
 import { defaultDataDir } from "./data-dir.ts";
 import { isSafeRepoSlug } from "./executor-repos.ts";
-import { PROXY_ENV_NAMES } from "./system-proxy.ts";
-
-/** What an agent process sees of the daemon's environment by default: where to find things, the locale, the proxy. */
-const AGENT_ENV = ["PATH", "LANG", "LC_ALL", "TERM", ...PROXY_ENV_NAMES];
-/** Claude and Codex isolate via CLAUDE_CONFIG_DIR / CODEX_HOME, so host HOME can pass through for macOS Keychain and dev tools (CYC-401). */
-const HOST_HOME_AGENT_ENV = ["HOME", ...AGENT_ENV];
 
 /** Terminals' settings when `config.json` names none. The environment is who and where, never a key. */
 export const TERMINAL_DEFAULTS = {
@@ -25,62 +27,9 @@ export const TERMINAL_DEFAULTS = {
  * override a user's login and bill an API.
  */
 export const ConfigSchema = z.object({
-  agy: z
-    .object({
-      /** Explicit absolute path to the `agy` binary; overrides `~/.local/bin/agy` and `PATH`. */
-      executable: z.string().startsWith("/").optional(),
-      /** Isolated HOME directory for `agy` (default `<dataDir>/agy`). */
-      home: z.string().startsWith("/").optional(),
-      /** Names of the daemon's own variables `agy` may see. */
-      allowEnv: z.array(z.string()).default([...AGENT_ENV, "TMPDIR"]),
-      /** Explicit variables passed to `agy` (e.g. `GEMINI_API_KEY`, proxy vars). Never inherited. */
-      env: z.record(z.string(), z.string()).default({}),
-      /** Pass `--sandbox` to `agy acp`. */
-      sandbox: z.boolean().optional(),
-      /** Custom main agent name passed via `--agent`. */
-      agent: z.string().min(1).optional(),
-      /** When explicitly `false`, pass `--disable-telemetry` to `agy acp`. */
-      telemetry: z.boolean().optional(),
-      /** Start every session with agy's `toolPermission` at `always-proceed`: nothing asks before it runs. */
-      skipPermissions: z.boolean().optional(),
-    })
-    .prefault({}),
-  codex: z
-    .object({
-      configDir: z.string().startsWith("/").optional(),
-      executable: z.string().startsWith("/").optional(),
-      allowEnv: z.array(z.string()).default(HOST_HOME_AGENT_ENV),
-      env: z.record(z.string(), z.string()).default({}),
-    })
-    .prefault({}),
-  claude: z
-    .object({
-      /**
-       * Claude's own config directory: its login and its transcripts. Default `<dataDir>/claude`, a
-       * directory of its own. To use an existing login, point this at it (`~/.claude`) on purpose.
-       */
-      configDir: z.string().optional(),
-      /** Names of the daemon's own variables the Claude process may see. */
-      allowEnv: z.array(z.string()).default(HOST_HOME_AGENT_ENV),
-      /** Variables set to a value, e.g. a key or a base URL. Written here, never inherited. */
-      env: z.record(z.string(), z.string()).default({}),
-      /**
-       * Start a session's Claude process when the session is made, so its slash commands are known
-       * before the first message. Costs about 230 MB per new session until it is idle.
-       */
-      warmStart: z.boolean().default(true),
-      /** How many sessions may hold a process that has had no prompt yet; past it the oldest is let go. */
-      maxWarm: z.number().int().min(1).default(3),
-      /** Ask Claude for a model-written progress line for each sub-agent: a model call each. */
-      progressSummaries: z.boolean().default(true),
-    })
-    .default({
-      allowEnv: HOST_HOME_AGENT_ENV,
-      env: {},
-      warmStart: true,
-      maxWarm: 3,
-      progressSummaries: true,
-    }),
+  agy: AgyConfigSchema,
+  codex: CodexConfigSchema,
+  claude: ClaudeConfigSchema,
   /**
    * Terminals the person opens beside a session (docs/protocol.md §8 "终端"). Their environment is not the daemon's:
    * only the variables named here are passed (a name ending in `*` is a prefix), then `TERM`, `COLORTERM`, `SHELL`,
@@ -212,6 +161,83 @@ export const secureConfigFile = async (path: string): Promise<number | undefined
   if (info.isSymbolicLink() || (mode & 0o077) === 0) return undefined;
   await chmod(path, mode & 0o700);
   return mode;
+};
+
+export type ConfigFileSnapshotOptions = {
+  path: string;
+  /** `mtimeMs` captured when the daemon loaded `config.json` at startup; undefined when the file did not exist then. */
+  loadedMtimeMs?: number | undefined;
+  /** Startup load error, if any. */
+  startupError?: string | undefined;
+};
+
+/** Capture `config.json`'s mtime at daemon startup for later `stale` comparison. */
+export const captureConfigMtime = (path: string): number | undefined => {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Sanitize `config.json` read/parse errors so secret values under `env` (e.g. near a syntax error)
+ * can never be echoed over L1. Reports only error category or schema field paths, never raw snippets.
+ */
+const sanitizeConfigError = (err: unknown): string => {
+  if (err instanceof SyntaxError) return "Invalid JSON syntax in config.json";
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    Array.isArray((err as { issues?: unknown }).issues)
+  ) {
+    const issues = (err as { issues: { path?: unknown }[] }).issues;
+    const paths = issues
+      .map((issue) => (Array.isArray(issue.path) ? issue.path.map(String).join(".") : ""))
+      .filter((p) => p !== "");
+    if (paths.length > 0) {
+      return `Invalid config.json fields: ${[...new Set(paths)].slice(0, 5).join(", ")}`;
+    }
+    return "Invalid config.json schema";
+  }
+  return "Could not read config.json";
+};
+
+/**
+ * Inspect `config.json` strictly read-only: whether it exists, whether its mtime changed since startup (`stale`),
+ * and whether its current contents fail JSON/schema validation. Never returns any env values or raw file snippets.
+ */
+export const readConfigFileStatus = (options: ConfigFileSnapshotOptions): AgentConfigFileStatus => {
+  const exists = existsSync(options.path);
+  let currentMtimeMs: number | undefined;
+  if (exists) {
+    try {
+      currentMtimeMs = statSync(options.path).mtimeMs;
+    } catch {
+      currentMtimeMs = undefined;
+    }
+  }
+  const stale =
+    options.loadedMtimeMs === undefined
+      ? exists
+      : !exists || (currentMtimeMs !== undefined && currentMtimeMs !== options.loadedMtimeMs);
+
+  let error = options.startupError !== undefined ? "Invalid config.json at startup" : undefined;
+  if (exists) {
+    try {
+      ConfigSchema.parse(JSON.parse(readFileSync(options.path, "utf8")));
+      error = undefined;
+    } catch (err) {
+      error = sanitizeConfigError(err);
+    }
+  }
+
+  return {
+    path: options.path,
+    exists,
+    stale,
+    ...(error !== undefined ? { error } : {}),
+  };
 };
 
 export { defaultDataDir };

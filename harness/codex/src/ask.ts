@@ -1,5 +1,6 @@
 // Codex asking the user: its `request_user_input` tool, and an MCP server's form elicitation. Both
 // become an ACP form; the answer goes back in the shape Codex asked in.
+import type { FormAnswer } from "@cycle/harness/adapter";
 import type {
   McpServerElicitationRequestParams,
   McpServerElicitationRequestResponse,
@@ -7,15 +8,8 @@ import type {
   ToolRequestUserInputResponse,
 } from "./wire.generated.ts";
 
+export type { FormAnswer };
 export type Form = { message: string; requestedSchema: Record<string, unknown> };
-/** What came back: an answer, or nobody could be asked, or the turn ended first. */
-export type FormAnswer =
-  | {
-      action: "accept" | "decline" | "cancel";
-      content?: Record<string, unknown> | null | undefined;
-    }
-  | "unavailable"
-  | "aborted";
 
 const keyOf = (index: number) => `q${index}`;
 const otherKeyOf = (index: number) => `q${index}_other`;

@@ -20,7 +20,7 @@ export const attach = async (
    * What it sends comes after the replay and before any live record.
    */
   beforeLive?: (replayedTo: number) => void | Promise<void>,
-): Promise<{ replayedTo: number; detach: () => void }> => {
+): Promise<{ replayedTo: number; detach: () => void; flush: () => Promise<void> }> => {
   if (!Number.isInteger(after) || after < 0 || after > log.lastSeq()) {
     throw new RpcError(INVALID_PARAMS, "Nothing at that point in the session's history", {
       sessionId: log.sessionId,
@@ -32,13 +32,16 @@ export const attach = async (
   let held: LogRecord[] = [];
   let sent = after;
   let failure: unknown;
+  let inflight: Promise<void> = Promise.resolve();
 
   const unsubscribe = log.subscribe((record) => {
     if (!live) held.push(record);
-    else if (record.seq > sent)
-      void Promise.resolve(send(record)).catch((error) => {
+    else if (record.seq > sent) {
+      const sentNow = Promise.resolve(send(record)).catch((error) => {
         failure = error;
       });
+      inflight = inflight.then(() => sentNow);
+    }
   });
 
   try {
@@ -72,5 +75,5 @@ export const attach = async (
     unsubscribe();
     throw failure;
   }
-  return { replayedTo: sent, detach: unsubscribe };
+  return { replayedTo: sent, detach: unsubscribe, flush: () => inflight };
 };

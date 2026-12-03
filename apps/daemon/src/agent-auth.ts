@@ -7,17 +7,17 @@
 // - zero persistence or logging of one-time authorization codes.
 import { randomUUID } from "node:crypto";
 import {
+  AgentAuthDriverError,
+  type AgentAuthFlowHandle,
+  type AgentSetupProvider,
+} from "@cycle/harness";
+import {
   type AgentAuthCompleted,
   type AgentAuthFailureReason,
   type AgentAuthMode,
   type AgentAuthStartResult,
   CycleErrorCode,
 } from "@cycle/protocol";
-import {
-  AgentAuthDriverError,
-  type AgentAuthFlowHandle,
-  type AgentSetupProvider,
-} from "./agent-setup.ts";
 import { INVALID_PARAMS, RpcError } from "./errors.ts";
 import { type Logger, silentLogger } from "./logger.ts";
 

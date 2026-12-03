@@ -2,9 +2,8 @@
 // It is what a new harness has to give (src/harness.ts) and nothing more. Run as a program, it is a `cycle` that has
 // only this agent, which is what the daemon starts for `adapter echo`.
 import { type AgentApp, ndJsonStream } from "@agentclientprotocol/sdk/experimental/v2";
+import { type Harness, processAgent } from "@cycle/harness";
 import { runCli } from "../../src/cli.ts";
-import type { Harness } from "../../src/harness.ts";
-import { processAgent } from "../../src/process-agent.ts";
 import { fakeAgent } from "../fake-agent.ts";
 
 type EchoConfig = { greeting: string };

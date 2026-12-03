@@ -1,4 +1,6 @@
 export { nativeBinary } from "./binary.ts";
+export * from "./harness.ts";
+export * from "./host-setup.ts";
 export { planWindowsOf } from "./plan-usage.ts";
 export {
   type CodexBuiltinBundle,

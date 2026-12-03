@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AgentContext, SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 import type { ModelInfo, SDKMessage, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
+import { retryNotice as formatRetryNotice } from "@cycle/harness/adapter";
 import { configOptions, PERMISSION_MODES, type PermissionMode } from "./config-options.ts";
 import { notify, type SessionState } from "./session.ts";
 import { goalUpdateOf } from "./tasks.ts";
@@ -18,8 +19,6 @@ export type AsideHost = {
 // what to say next, the goal, the background tasks and sub-agents, the commands, a retry, the mode it changed itself,
 // a compaction. These can come between turns.
 
-/** On a `notice`: Claude is trying its request again by itself (`META.retry`, docs/protocol.md §8). */
-const RETRY = "cycle/retry";
 /** What the person may say next, after a turn (`PROMPT_SUGGESTION_UPDATE` of `@cycle/protocol`, CYCL-225). */
 const PROMPT_SUGGESTION_UPDATE = "_cycle/prompt_suggestion";
 
@@ -76,30 +75,13 @@ const commandsUpdate = (commands: readonly SlashCommand[]): SessionUpdate => {
 };
 
 /** The SDK's `api_retry`, as the notice that says the request is being tried again (docs/protocol.md §8). */
-const retryNotice = (m: Record<string, unknown>): SessionUpdate => {
-  const n = (value: unknown) =>
-    typeof value === "number" && Number.isFinite(value) ? value : undefined;
-  const attempt = n(m.attempt);
-  const maxRetries = n(m.max_retries);
-  const delayMs = n(m.retry_delay_ms);
-  const status = n(m.error_status);
-  return {
-    sessionUpdate: "notice",
-    severity: "info",
-    title:
-      attempt !== undefined && maxRetries !== undefined
-        ? `Retrying the request (attempt ${attempt} of ${maxRetries})`
-        : "Retrying the request",
-    _meta: {
-      [RETRY]: {
-        ...(attempt !== undefined ? { attempt } : {}),
-        ...(maxRetries !== undefined ? { maxRetries } : {}),
-        ...(delayMs !== undefined ? { delayMs } : {}),
-        ...(status !== undefined ? { status } : {}),
-      },
-    },
-  } as SessionUpdate;
-};
+const retryNotice = (m: Record<string, unknown>): SessionUpdate =>
+  formatRetryNotice({
+    attempt: m.attempt,
+    maxRetries: m.max_retries,
+    delayMs: m.retry_delay_ms,
+    status: m.error_status,
+  });
 
 /**
  * What a process says that is not part of a turn: the mode it changed itself (a plan approved),

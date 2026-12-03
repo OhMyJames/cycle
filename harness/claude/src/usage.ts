@@ -1,6 +1,7 @@
 import type { AgentContext, SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
+import { PlanUsageNotifier } from "@cycle/harness/adapter";
 import { CONTEXT_META, type ContextBreakdown } from "./context.ts";
-import { PLAN_USAGE_UPDATE, planWindowsOf } from "./plan-usage.ts";
+import { planWindowsOf } from "./plan-usage.ts";
 import { notify, type SessionState } from "./session.ts";
 
 /**
@@ -25,23 +26,10 @@ export const withContext = (
  * adapter: it is the account's, and the daemon keeps it for the agent, not the session.
  */
 export class PlanUsage {
-  #key: string | undefined;
+  readonly #notifier = new PlanUsageNotifier();
 
   async tell(client: AgentContext, session: SessionState, info: unknown): Promise<void> {
-    // Only what this event says: the daemon puts it with the other limits, each kept as the newest it heard of it
-    // from any process. Kept here, an old limit would come back as new.
-    const windows = planWindowsOf(info);
-    if (windows.length === 0) return;
-    const key = JSON.stringify(windows);
-    if (key === this.#key) return;
-    this.#key = key;
-    await notify(client, session.id, {
-      sessionUpdate: PLAN_USAGE_UPDATE,
-      windows,
-      at: Date.now(),
-    } as unknown as SessionUpdate).catch(() => {
-      if (this.#key === key) this.#key = undefined;
-    });
+    await this.#notifier.emit(planWindowsOf(info), (update) => notify(client, session.id, update));
   }
 }
 

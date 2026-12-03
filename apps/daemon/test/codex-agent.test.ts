@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { codexEnv, codexHarness } from "../src/codex-agent.ts";
+import { codexEnv, codexHarness } from "@cycle/harness-codex";
 import { ConfigSchema } from "../src/config.ts";
 
 test("Codex passes host HOME, isolates CODEX_HOME, and never inherits host keys or ~/.codex", () => {

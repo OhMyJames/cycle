@@ -1,5 +1,6 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { mcpToolTitle } from "@cycle/harness/adapter";
 import {
   CODE_MODE_MAX_TEXT,
   clipContent,
@@ -53,18 +54,8 @@ export const toolKind = (name: string): ToolKind => {
  * Claude's naming is known here, so no client has to parse it.
  */
 export const titleOf = (name: string, servers: readonly string[] = []): { title?: string } => {
-  if (!name.startsWith("mcp__")) return {};
-  // A server's name may itself hold "__": the servers this session was given are matched first, longest first, as
-  // Claude writes them (anything but letters, digits, "_" and "-" becomes "_").
-  const known = servers
-    .map((server) => ({ server, as: server.replace(/[^a-zA-Z0-9_-]/g, "_") }))
-    .sort((a, b) => b.as.length - a.as.length)
-    .find(({ as }) => name.startsWith(`mcp__${as}__`) && name.length > `mcp__${as}__`.length);
-  if (known !== undefined) {
-    return { title: `${known.server} · ${name.slice(`mcp__${known.as}__`.length)}` };
-  }
-  const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
-  return mcp !== null ? { title: `${mcp[1]} · ${mcp[2]}` } : {};
+  const title = mcpToolTitle(name, servers);
+  return title !== undefined ? { title } : {};
 };
 
 type Block = { type?: string; [key: string]: unknown };

@@ -1,3 +1,4 @@
+import { isVersionSupported as checkVersionSupported, parseVersion } from "@cycle/harness";
 import type { PromptCapabilities } from "@cycle/protocol";
 
 /**
@@ -11,24 +12,10 @@ export const AGY_PROMPT_CAPABILITIES = {
   embeddedContext: {},
 } as const satisfies PromptCapabilities;
 
-/** Parse a leading `major.minor.patch` triple from an agy version string (e.g. `"1.5.15"` or `"1.5.15-rc.1"`). */
-export const parseVersion = (raw: string): [number, number, number] | undefined => {
-  const match = /^\s*v?(\d+)\.(\d+)\.(\d+)/.exec(raw);
-  if (!match) return undefined;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
-};
+export { parseVersion };
 
-export const isVersionSupported = (raw: string, min: string = AGY_MIN_VERSION): boolean => {
-  const actual = parseVersion(raw);
-  const required = parseVersion(min);
-  if (!actual || !required) return false;
-  for (let i = 0; i < 3; i += 1) {
-    if ((actual[i] as number) !== (required[i] as number)) {
-      return (actual[i] as number) > (required[i] as number);
-    }
-  }
-  return true;
-};
+export const isVersionSupported = (raw: string, min: string = AGY_MIN_VERSION): boolean =>
+  checkVersionSupported(raw, min);
 
 // Minimal ACP v1 wire types used between harness/agy and agy acp.
 // Kept local so this package stays strictly on the experimental/v2 ACP SDK entry point.

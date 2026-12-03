@@ -307,9 +307,7 @@ export class CriteriaBook {
 export const ALLOWED_COMMANDS =
   "bun run check, bun run test:browser, bun run test:integration [suite], bun test <path>";
 const CORE_PREFIXES =
-  "packages/protocol/ packages/client/ packages/line-rpc/ packages/command-permissions/ apps/daemon/ harness/".split(
-    " ",
-  );
+  "packages/protocol/ packages/client/ packages/harness/ apps/daemon/ harness/".split(" ");
 export const testLayers = (changedFiles: string[]): string[][] => {
   const layers: string[][] = [["bun", "run", "check"]];
   if (

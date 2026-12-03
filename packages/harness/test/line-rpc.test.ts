@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { LineJsonRpcProcess, type LineRpcHandlers, LineSplitter, RpcError } from "../src/index.ts";
+import {
+  LineJsonRpcProcess,
+  type LineRpcHandlers,
+  LineSplitter,
+  RpcError,
+} from "../src/line-rpc.ts";
 
 const peer = join(import.meta.dir, "peer.ts");
 

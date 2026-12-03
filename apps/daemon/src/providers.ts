@@ -300,7 +300,7 @@ export class ModelProviders {
  * removed). Such a default is let go, so it does not keep every new session from being made. A model of the agent's own
  * has no `/` in its id; the owner's are `<provider id>/<model id>`.
  */
-export const isGoneOwnModel = (value: string | undefined, offered: readonly ProviderModelInfo[]) =>
+export const isGoneOwnModel = (value: string | undefined, offered: readonly { id: string }[]) =>
   (value?.includes("/") ?? false) && !offered.some((info) => info.id === value);
 
 /**
@@ -309,7 +309,13 @@ export const isGoneOwnModel = (value: string | undefined, offered: readonly Prov
  */
 export const withProviderModels = (
   schema: Record<string, unknown>,
-  models: readonly ProviderModelInfo[],
+  models: readonly {
+    id: string;
+    name: string;
+    description: string;
+    efforts: readonly { id: string }[];
+    provider: { id: string; name: string };
+  }[],
 ): Record<string, unknown> => {
   const properties = schema.properties as Record<string, Record<string, unknown>> | undefined;
   const model = properties?.model;

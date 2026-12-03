@@ -2,9 +2,15 @@ import { writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { CYCLE_PROTOCOL_VERSION, type DaemonUpdateState } from "@cycle/protocol";
-import { captureConfigMtime } from "./agent-setup.ts";
 import { builtinPlugins, sessionPlugins } from "./builtin-plugins.ts";
-import { type Config, ConfigSchema, loadConfig, type Paths, secureConfigFile } from "./config.ts";
+import {
+  type Config,
+  ConfigSchema,
+  captureConfigMtime,
+  loadConfig,
+  type Paths,
+  secureConfigFile,
+} from "./config.ts";
 import { Daemon, defaultTerminals } from "./daemon.ts";
 import { ExecutorClient } from "./executor-client.ts";
 import { agentsFor, HARNESSES } from "./harnesses.ts";

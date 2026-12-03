@@ -3,11 +3,18 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { client, methods, ndJsonStream } from "@agentclientprotocol/sdk/experimental/v2";
+import type { AgentDefinition } from "@cycle/harness";
 import {
   AGY_CONFIG_SCHEMA,
   AGY_PROMPT_CAPABILITIES,
   AgyRpcError,
+  agyEnv,
+  agyHarness,
+  agySessionArtifactDir,
   createAdapter,
+  createAgyDefinition,
+  findAgyExecutable,
+  isAgyVersionSupported,
 } from "@cycle/harness-agy";
 import { agentsList, CycleErrorCode, META } from "@cycle/protocol";
 import {
@@ -16,15 +23,6 @@ import {
   type FakeRequestHandler,
   FakeV1Agent,
 } from "../../../harness/agy/test/fake-v1.ts";
-import type { AgentDefinition } from "../src/agents.ts";
-import {
-  agyEnv,
-  agyHarness,
-  agySessionArtifactDir,
-  createAgyDefinition,
-  findAgyExecutable,
-  isAgyVersionSupported,
-} from "../src/agy-agent.ts";
 import { ConfigSchema } from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
 import {

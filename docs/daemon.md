@@ -6,22 +6,20 @@
 
 ## 结构
 
-| 文件                             | 作用                                                                                                                                                                                                |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/log/`                       | 事件日志:接口、JSONL 实现、补发(`attach`)                                                                                                                                                           |
-| `src/index-file.ts`              | session 索引,整体原子写入                                                                                                                                                                           |
-| `src/agents.ts`、`agent-link.ts` | agent 的定义,以及到 agent 的 ACP 连接(daemon 是 client)                                                                                                                                             |
-| `src/process-agent.ts`           | 把一个子进程作为 agent 启动,显式环境,不继承                                                                                                                                                         |
-| `src/session.ts`                 | 一个已加载的 session 的状态                                                                                                                                                                         |
-| `src/daemon.ts`                  | `Daemon` 门面和核心:session 的加载、agent 的启停、日志写入、排队、权限请求,组装面向客户端的应用                                                                                                     |
-| `src/facing/`                    | 面向客户端的 ACP 应用,按协议域一个注册模块(连接、session、附着、prompt 与排队、agent、文件与 diff、终端、信任、插件、连接器、受控 worktree 执行),都只通过 `core.ts` 的 `Core` 接触 daemon(CYCL-262) |
-| `src/worktree-exec.ts`           | 受控 worktree 执行原语(`_cycle/worktree/{verify,git,context}`):隔离临时 `HOME` 验证、加固 Git 与增量 `git bundle` 同步、受控只读上下文(CYC-594)                                                     |
-| `src/acp.ts`                     | 和 ACP 的类型边界:客户端回答的收窄、`_cycle/*` 方法的结果按 schema 校验(CYCL-259)                                                                                                                   |
-| `src/clients.ts`                 | 连着的客户端;所有"告诉客户端"的通知都走这里,发不出去会记日志(CYCL-260)                                                                                                                              |
-| `src/agent-setup.ts`             | 各 agent 的只读状态探测(`AgentSetupProvider`)、运行时 schema 与三家登录/登出驱动                                                                                                                    |
-| `src/agent-settings.ts`          | `<数据目录>/agent-settings.json` 原子持久化、per-agent 乐观锁与损坏不覆写保护                                                                                                                       |
-| `src/agent-auth.ts`              | 订阅登录/登出流程管理器(互斥锁、连接绑定、单次消费、10 分钟 TTL、断线/退出清理)                                                                                                                     |
-| `src/logger.ts`                  | daemon 自己的运行日志:按事件记、过滤凭证、0600、按大小轮转(见"日志")                                                                                                                                |
+| 文件                                    | 作用                                                                                                                                                                                                |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/log/`                              | 事件日志:接口、JSONL 实现、补发(`attach`)                                                                                                                                                           |
+| `src/index-file.ts`                     | session 索引,整体原子写入                                                                                                                                                                           |
+| `src/harnesses.ts`、`src/agent-link.ts` | 已注册的 agent 清单(`HARNESSES`,契约与进程宿主原语在 `@cycle/harness`)以及到 agent 的 ACP 连接(daemon 是 client)                                                                                    |
+| `src/session.ts`                        | 一个已加载的 session 的状态                                                                                                                                                                         |
+| `src/daemon.ts`                         | `Daemon` 门面和核心:session 的加载、agent 的启停、日志写入、排队、权限请求,组装面向客户端的应用                                                                                                     |
+| `src/facing/`                           | 面向客户端的 ACP 应用,按协议域一个注册模块(连接、session、附着、prompt 与排队、agent、文件与 diff、终端、信任、插件、连接器、受控 worktree 执行),都只通过 `core.ts` 的 `Core` 接触 daemon(CYCL-262) |
+| `src/worktree-exec.ts`                  | 受控 worktree 执行原语(`_cycle/worktree/{verify,git,context}`):隔离临时 `HOME` 验证、加固 Git 与增量 `git bundle` 同步、受控只读上下文(CYC-594)                                                     |
+| `src/acp.ts`                            | 和 ACP 的类型边界:客户端回答的收窄、`_cycle/*` 方法的结果按 schema 校验(CYCL-259)                                                                                                                   |
+| `src/clients.ts`                        | 连着的客户端;所有"告诉客户端"的通知都走这里,发不出去会记日志(CYCL-260)                                                                                                                              |
+| `src/agent-settings.ts`                 | `<数据目录>/agent-settings.json` 原子持久化、per-agent 乐观锁与损坏不覆写保护(各 agent 的只读探测与登录驱动由对应 `harness/<id>` 实现)                                                              |
+| `src/agent-auth.ts`                     | 订阅登录/登出流程管理器(互斥锁、连接绑定、单次消费、10 分钟 TTL、断线/退出清理)                                                                                                                     |
+| `src/logger.ts`                         | daemon 自己的运行日志:按事件记、过滤凭证、0600、按大小轮转(见"日志")                                                                                                                                |
 
 客户端看到的一切都经过 session 的日志:补发和实时是同一条路径。
 
@@ -232,10 +230,10 @@ cycle claude auth status   # cycle <agent id> <参数>:用同样的环境跑那�
 
 ## 加一个 agent
 
-agent 的 id 同时是它的适配器子命令、`config.json` 里的段名和命令名。daemon 的核心(会话、插件、默认设置)只认 `AgentDefinition`,不认具体的 agent;核心之外要按名字认 agent 的地方都从一张清单读(`src/harnesses.ts` 的 `HARNESSES`,每项是 `src/harness.ts` 的 `Harness`)。加一个 agent 要做的：
+agent 的 id 同时是它的适配器子命令、`config.json` 里的段名和命令名。daemon 的核心(会话、插件、默认设置)只认 `@cycle/harness` 的 `AgentDefinition`,不认具体的 agent;核心之外要按名字认 agent 的地方都从一张清单读(`src/harnesses.ts` 的 `HARNESSES`,每项是 `@cycle/harness` 的 `Harness`)。加一个 agent 要做的：
 
-1. 在 `harness/<id>` 写适配器，导出在 stdin/stdout 上运行它的函数。
-2. 在 `apps/daemon/src` 写它的 `Harness`(`runAdapter`、`definition`,有自己命令行的加 `cli`,自带二进制的加 `binary`),加进 `HARNESSES`。清单的顺序是客户端看到的顺序，第一个是没有指名时用的。
+1. 在 `harness/<id>` 写适配器(子路径 `./run` 导出在 stdin/stdout 上运行它的函数)与宿主 `Harness`(`runAdapter`、`definition`,有自己命令行的加 `cli`,自带二进制的加 `binary`,支持设置页探测与订阅登录的加 `setupProvider`)。
+2. 在 `apps/daemon/src/harnesses.ts` 导入该 `Harness` 并加进 `HARNESSES`。清单的顺序是客户端看到的顺序，第一个是没有指名时用的。
 3. 在 `src/config.ts` 的 `ConfigSchema` 加一段，键是它的 id。agent 看到的环境只能来自这一段(`allowEnv` 点名的和 `env` 写明的),登录目录默认放在 `<数据目录>/<id>`。
 4. 自带二进制的：在 `scripts/binaries.ts` 写构建时从哪里取，在 `apps/desktop/src/main/layout.ts` 的 `AGENT_BINS` 加上 `bin/<名字>`,在 `scripts/install.sh` 的文件清单里加上它(根目录的 `scripts/agent-binaries.test.ts` 检查这三处一致)。二进制要从自己旁边启动的其他可执行文件写进 harness 的 `companions`,这三处同样要列上。发版流程里对二进制的运行检查(`.github/workflows/release.yml`、`daemon-linux.yml`)和 `apps/desktop/test/integration/packaged.integration.ts` 是按名字写的，没有测试看着，要手动加。
 5. 埋点：在 `packages/analytics/src/events.ts` 的 `KNOWN_AGENTS` 里加它的 id(`codex`、`agy`、`pi` 已经在里面),否则它算作 `other`。

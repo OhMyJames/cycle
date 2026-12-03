@@ -98,6 +98,8 @@ describe("zones", () => {
     ["apps/desktop/src/preload/preload.ts", ["preload", "app"]],
     ["apps/desktop/src/main/app.ts", ["app"]],
     ["apps/daemon/src/daemon.ts", []],
+    ["packages/harness/src/index.ts", ["harness-pkg"]],
+    ["harness/claude/src/agent.ts", ["harness-impl"]],
     ["packages/ui/test/store.test.ts", []],
   ])("%s", (file, zones) => expect(zoneOf(file)).toEqual(zones as never));
 });
@@ -215,6 +217,20 @@ const cases: [string, string, boolean][] = [
   ["cloud/loop/src/engine/engine.ts", 'import type { At } from "../ports/forge.ts";', false],
   ["apps/desktop/src/main/loop.ts", 'const f = "itsaplan-key";', true],
   ["apps/desktop/src/main/main.ts", 'const oldKeyFile = join(userData, "itsaplan-key");', false],
+  // @cycle/harness and harness/* boundaries
+  ["apps/desktop/src/renderer/main.tsx", 'import { x } from "@cycle/harness";', true],
+  ["packages/harness/src/index.ts", 'import { x } from "@cycle/daemon";', true],
+  ["packages/harness/src/index.ts", 'import { x } from "@cycle/harness-claude";', true],
+  [
+    "packages/harness/src/index.ts",
+    'import { x } from "../../../apps/daemon/src/daemon.ts";',
+    true,
+  ],
+  ["packages/harness/src/index.ts", 'import { x } from "@cycle/protocol";', false],
+  ["harness/claude/src/agent.ts", 'import { x } from "@cycle/daemon";', true],
+  ["harness/claude/src/agent.ts", 'import { x } from "@cycle/harness-codex";', true],
+  ["harness/claude/src/agent.ts", 'import { x } from "../../codex/src/agent.ts";', true],
+  ["harness/claude/src/agent.ts", 'import { x } from "@cycle/harness";', false],
   // Elsewhere is not these rules' business
   ["apps/desktop/src/main/app.ts", 'import { readFile } from "node:fs";', false],
   ["apps/daemon/src/daemon.ts", 'import { x } from "node:fs";', false],

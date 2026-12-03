@@ -4,7 +4,7 @@
 
 `harness/codex`:对 daemon 说 ACP v2,对下驱动随 Cycle 分发、固定版本的 `codex app-server`(stdio 上的 JSON-RPC)。一个适配器进程下面一个 app-server 进程,一个 session 一个 thread。登录隔离在 `CODEX_HOME=<数据目录>/codex`。为什么这样接,见文末的附录"初始调研"。
 
-验证所用版本:**Codex CLI/app-server 0.171.0**,`@agentclientprotocol/sdk` 2.7.0,Bun 1.4.4。真实模型是账号的默认模型 `gpt-6.2-sol`(ChatGPT Pro 账号),effort `low`。
+验证所用版本:**Codex CLI/app-server 0.171.0**,`@agentclientprotocol/sdk` 2.12.0,Bun 1.4.4。真实模型是账号的默认模型 `gpt-6.2-sol`(ChatGPT Pro 账号),effort `low`。
 
 ## 二进制和升级
 
@@ -54,7 +54,7 @@
 | 沙箱起不来               | 命令输出里有 bwrap 建不了命名空间的报错时,会话里发一条 `warning` 级的 `notice`(每个 session 一次),说明原因和两条出路                                                                                                                                                                                                                                                                                                                                                                |
 | app-server 意外退出      | 结束当前回合,适配器跟着退出;daemon 下一条 prompt 起新进程并恢复                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
-Codex 和 agy 的命令前缀规则由 `@cycle/command-permissions` 提供，授权记忆由各自的会话持有。
+Codex 和 agy 的命令前缀规则由 `@cycle/harness/command-permissions` 提供，授权记忆由各自的会话持有。
 
 ### 权限模式
 

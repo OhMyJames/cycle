@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureHomeKeychain } from "../src/home-keychain.ts";
+import { ensureHomeKeychain } from "@cycle/harness";
 
 // An installed app and a run from source are two daemons on one machine. They are told apart by their
 // data directory alone (CYCLE_HOME), so the test is that two of them do not see each other: their own

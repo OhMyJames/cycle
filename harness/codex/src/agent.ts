@@ -9,6 +9,7 @@ import {
   type ResumeSessionRequest,
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/experimental/v2";
+import { assertNoReplayFrom, askForm as sendAskForm } from "@cycle/harness/adapter";
 import {
   describePromptProblem,
   META,
@@ -71,8 +72,6 @@ import type {
  */
 export const serverName = (name: string) => name.replace(/[^A-Za-z0-9_-]+/g, "_") || "mcp";
 
-/** In a form's answer: no client could show it. */
-const NO_CLIENT = "cycle/noClient";
 /** In a `subagent_update`'s `_meta`: what Codex says of the sub-agent beyond ACP's fields. */
 const SUBAGENT_META = "cycle/subagent";
 
@@ -260,29 +259,8 @@ export function createAdapter(config: AdapterConfig) {
    * Asks the user a form, through the daemon. Ends when someone answers, or when `signal` ends it (the turn is
    * cancelled, the session closes). A client that did not say it can show a form is not sent one.
    */
-  async function askForm(form: Form, signal: AbortSignal | undefined): Promise<FormAnswer> {
-    if (!clientCanElicit || !owner || !session || !signal) return "unavailable";
-    if (signal.aborted) return "aborted";
-    const response = await owner
-      .request(
-        methods.client.elicitation.create,
-        { sessionId: session, mode: "form", ...form } as never,
-        { cancellationSignal: signal, stopWaitingOnCancel: true },
-      )
-      .then(
-        (r) =>
-          r as unknown as {
-            action: "accept" | "decline" | "cancel";
-            content?: Record<string, unknown> | null;
-            _meta?: Record<string, unknown>;
-          } | null,
-        () => "failed" as const,
-      );
-    if (signal.aborted) return "aborted";
-    if (response === "failed" || typeof response !== "object" || response === null)
-      return "unavailable";
-    if (response._meta?.[NO_CLIENT] === true) return "unavailable";
-    return { action: response.action, content: response.content };
+  function askForm(form: Form, signal: AbortSignal | undefined): Promise<FormAnswer> {
+    return sendAskForm(owner, session, clientCanElicit, form, signal);
   }
   /** Codex's requests of the client: approvals, its questions, an MCP server's forms. */
   async function serverRequest(method: string, raw: unknown) {
@@ -635,7 +613,7 @@ export function createAdapter(config: AdapterConfig) {
     resume?: ResumeSessionRequest,
   ) {
     if (server) throw new RequestError(-32600, "This adapter already has a session");
-    if (resume?.replayFrom) throw new RequestError(-32602, "Cycle owns the conversation replay");
+    assertNoReplayFrom(resume?.replayFrom);
     clearCatalog();
     mode = "default";
     sandboxNamed = false;

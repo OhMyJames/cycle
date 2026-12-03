@@ -6,6 +6,7 @@ import {
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/experimental/v2";
 import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
+import { assertNoReplayFrom } from "@cycle/harness/adapter";
 import {
   ADVISOR_OPTIONS,
   type AdvisorModel,
@@ -95,12 +96,7 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
       return { sessionId: id, configOptions: configOptions(session, lifecycle.models) };
     })
     .onRequest(methods.agent.session.resume, async ({ params, client }) => {
-      if (params.replayFrom !== undefined && params.replayFrom !== null) {
-        // The daemon keeps the history. Replaying it here would put every record in the log twice.
-        throw new RequestError(-32602, "This agent does not replay history", {
-          replayFrom: params.replayFrom,
-        });
-      }
+      assertNoReplayFrom(params.replayFrom);
       const hadTurn = metaOf(params)?.[HAD_TURN] === true;
       // Looked at before the session is taken or made: nothing is awaited between the two.
       const started =

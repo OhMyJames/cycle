@@ -2,9 +2,13 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONTEXT_META, EFFORTS_META, PLAN_USAGE_UPDATE } from "@cycle/harness-claude";
+import {
+  CLAUDE_CONFIG_SCHEMA,
+  CONTEXT_META,
+  EFFORTS_META,
+  PLAN_USAGE_UPDATE,
+} from "@cycle/harness-claude";
 import { META, PLAN_USAGE_UPDATE as PLAN_USAGE } from "@cycle/protocol";
-import { CLAUDE_CONFIG_SCHEMA } from "../src/claude-agent.ts";
 import { AgentOptionsCache, choicesFromConfigOptions } from "../src/options-cache.ts";
 
 const dirs: string[] = [];

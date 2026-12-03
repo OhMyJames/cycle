@@ -1,7 +1,7 @@
 // A session's settings (an agent's `configOptions`): what is checked before they are given to an agent, and how
 // they are read back from it. Used where a session is made (src/facing/sessions.ts) and where it is resumed (daemon).
+import type { AgentDefinition } from "@cycle/harness";
 import { CycleErrorCode, META } from "@cycle/protocol";
-import type { AgentDefinition } from "./agents.ts";
 import { RpcError } from "./errors.ts";
 
 /** The value each of an agent's `configOptions` has now, as a configuration. */

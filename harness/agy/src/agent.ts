@@ -10,7 +10,8 @@ import {
   type SessionConfigOption,
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/experimental/v2";
-import { commandPrefixes } from "@cycle/command-permissions";
+import { assertNoReplayFrom } from "@cycle/harness/adapter";
+import { commandPrefixes } from "@cycle/harness/command-permissions";
 import { CycleErrorCode, META } from "@cycle/protocol";
 import { isDeniedToolCall } from "./deny-read.ts";
 import { translateMcpServers, type V1McpServer } from "./mcp.ts";
@@ -1081,6 +1082,7 @@ export function createAdapter(config: AdapterConfig) {
       } as never;
     })
     .onRequest(methods.agent.session.resume, async ({ params: asked, client }) => {
+      assertNoReplayFrom(asked.replayFrom);
       let params: typeof asked;
       try {
         params = withSessionPlugins(asked, config.env.HOME ?? tmpdir());

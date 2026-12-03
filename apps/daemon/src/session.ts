@@ -22,7 +22,12 @@ export type ClientConn = {
 };
 
 /** A client watching one session: what it is sent comes through the session's log. */
-export type Attachment = { conn: ClientConn; ready: boolean; detach: () => void };
+export type Attachment = {
+  conn: ClientConn;
+  ready: boolean;
+  detach: () => void;
+  flush?: () => Promise<void>;
+};
 
 /** An agent's request that is waiting for a client's answer. See docs/protocol.md §9. */
 export type Pending = {

@@ -17,6 +17,12 @@ export const PROXY_ENV_NAMES = [
   "no_proxy",
 ];
 
+/** What an agent process sees of the daemon's environment by default: where to find things, the locale, the proxy. */
+export const AGENT_ENV = ["PATH", "LANG", "LC_ALL", "TERM", ...PROXY_ENV_NAMES];
+
+/** Claude and Codex isolate via CLAUDE_CONFIG_DIR / CODEX_HOME, so host HOME can pass through for macOS Keychain and dev tools (CYC-401). */
+export const HOST_HOME_AGENT_ENV = ["HOME", ...AGENT_ENV];
+
 type Env = Record<string, string | undefined>;
 
 const entry = (text: string, key: string): string | undefined =>

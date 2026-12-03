@@ -8,7 +8,7 @@
 import { accessSync, constants, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { ensureHomeKeychain } from "../apps/daemon/src/home-keychain.ts";
+import { ensureHomeKeychain } from "../packages/harness/src/home-keychain.ts";
 
 const AGENT_PROGRAMS = ["agy"];
 
@@ -28,6 +28,35 @@ export const withoutAgents = (path: string): string =>
     .split(delimiter)
     .filter((dir) => dir !== "" && !holdsAgent(dir))
     .join(delimiter);
+
+// Bun 1.4.5's `expect(p).rejects` waits in `kqueue` using `timer_heap`'s next deadline when an active `setTimeout`
+// (such as an idle-release or auth-TTL timer) exists; neither `MessageChannel` nor `setImmediate` lowers that deadline,
+// stalling ACP SDK 2.12.0's per-message `nextTask()`. Backing `MessageChannel` with a 0ms timer wakes `kqueue` immediately.
+{
+  const realSetTimeout = globalThis.setTimeout;
+  class TimerPort {
+    onmessage: ((ev: { data: unknown }) => void) | null = null;
+    peer!: TimerPort;
+    #closed = false;
+    postMessage(data: unknown): void {
+      if (this.#closed) return;
+      realSetTimeout(() => {
+        if (!this.#closed && !this.peer.#closed) this.peer.onmessage?.({ data });
+      }, 0);
+    }
+    close(): void {
+      this.#closed = true;
+    }
+  }
+  globalThis.MessageChannel = class MessageChannel {
+    port1 = new TimerPort();
+    port2 = new TimerPort();
+    constructor() {
+      this.port1.peer = this.port2;
+      this.port2.peer = this.port1;
+    }
+  } as unknown as typeof MessageChannel;
+}
 
 if (process.env.CYCLE_TEST_REAL_AGENTS !== "1") {
   const home = mkdtempSync(join(tmpdir(), "cycle-test-home-"));

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdir, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
-import { agySessionArtifactDir } from "../src/agy-agent.ts";
+import { agySessionArtifactDir } from "@cycle/harness-agy";
 import { Daemon } from "../src/index.ts";
 import { connectClient } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";

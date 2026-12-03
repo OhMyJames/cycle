@@ -1,5 +1,5 @@
+import type { AgentDefinition } from "@cycle/harness";
 import { AgentLink, type LinkHandlers } from "./agent-link.ts";
-import type { AgentDefinition } from "./agents.ts";
 import { errorText, type Logger } from "./logger.ts";
 
 type Slot = {

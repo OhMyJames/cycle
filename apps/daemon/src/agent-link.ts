@@ -11,8 +11,8 @@ import {
   type SessionUpdate,
   type Stream,
 } from "@agentclientprotocol/sdk/experimental/v2";
+import type { AgentDefinition, LaunchContext } from "@cycle/harness";
 import { z } from "zod";
-import type { AgentDefinition, LaunchContext } from "./agents.ts";
 import type { NativeWorktreeCall } from "./worktree-host.ts";
 
 /** The request Claude's worktree hooks send (harness/claude/src/worktree-hooks.ts). */

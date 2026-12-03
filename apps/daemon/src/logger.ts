@@ -12,28 +12,10 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname } from "node:path";
+import { type Fields, LEVELS, type Level, type Logger, silentLogger } from "@cycle/harness";
 import { redactText } from "./redact.ts";
 
-export const LEVELS = ["error", "warn", "info", "debug"] as const;
-export type Level = (typeof LEVELS)[number];
-
-/** What an event carries: ids, counts, codes, reasons. A string is filtered and cut short before it is written. */
-export type Fields = Record<string, string | number | boolean | undefined | null>;
-
-export type Logger = {
-  error(event: string, fields?: Fields): void;
-  warn(event: string, fields?: Fields): void;
-  info(event: string, fields?: Fields): void;
-  debug(event: string, fields?: Fields): void;
-};
-
-/** Says nothing: for tests, and for a daemon run with no log. */
-export const silentLogger: Logger = {
-  error: () => {},
-  warn: () => {},
-  info: () => {},
-  debug: () => {},
-};
+export { type Fields, LEVELS, type Level, type Logger, silentLogger };
 
 /** The longest a value is written: a reason is enough to find a cause, and a long value is more likely content. */
 const MAX_VALUE = 500;

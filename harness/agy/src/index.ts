@@ -6,6 +6,8 @@ export {
   shellWord,
   writeSessionEnvDir,
 } from "./env-dir.ts";
+export * from "./harness.ts";
+export * from "./host-setup.ts";
 export {
   type EnsureKeychainOptions,
   ensureKeychain,

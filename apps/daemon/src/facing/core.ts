@@ -7,6 +7,7 @@ import type {
   NewSessionRequest,
   NewSessionResponse,
 } from "@agentclientprotocol/sdk/experimental/v2";
+import type { AgentDefinition } from "@cycle/harness";
 import type {
   AgentAuthMode,
   AgentAuthStartResult,
@@ -19,7 +20,6 @@ import type {
 import type { z } from "zod";
 import { type CycleHandler, onCycle } from "../acp.ts";
 import type { AgentLink } from "../agent-link.ts";
-import type { AgentDefinition } from "../agents.ts";
 import type { Clients } from "../clients.ts";
 import type { ConnectorService } from "../connectors/service.ts";
 import type { AgentDefaults } from "../defaults-file.ts";

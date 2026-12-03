@@ -1,0 +1,17 @@
+{
+  "name": "@cycle/harness",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./adapter": "./src/adapter.ts",
+    "./command-permissions": "./src/command-permissions.ts",
+    "./line-rpc": "./src/line-rpc.ts"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "catalog:",
+    "@cycle/protocol": "workspace:*",
+    "zod": "catalog:"
+  }
+}

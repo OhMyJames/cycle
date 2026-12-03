@@ -1,25 +1,61 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  agentProtectedFiles,
+  ensureHomeKeychain,
+  executorOf,
+  type Harness,
+  HOST_HOME_AGENT_ENV,
+  harnessEnv,
+  hasSecrets as hasHostSecrets,
+  processAgent,
+  shippedExecutable,
+} from "@cycle/harness";
+import { META } from "@cycle/protocol";
+import { z } from "zod";
+import { CLAUDE_PROMPT_CAPABILITIES } from "./agent.ts";
+import {
   CLAUDE_ADVISORS,
   CLAUDE_EFFORT_LEVELS,
   CLAUDE_MODELS,
   CLAUDE_PERMISSION_MODES,
-  CLAUDE_PROMPT_CAPABILITIES,
-  ClaudePlugins,
-  clearSessionEnvFiles,
   DEFAULT_PERMISSION_MODE,
-  writeSessionEnvFile,
-} from "@cycle/harness-claude";
-import { runAdapter } from "@cycle/harness-claude/run";
-import { META } from "@cycle/protocol";
-import { claudeEffectiveRuntime, createClaudeSetupProvider } from "./agent-setup.ts";
-import type { Config } from "./config.ts";
-import { type Harness, harnessEnv } from "./harness.ts";
-import { ensureHomeKeychain } from "./home-keychain.ts";
-import { processAgent } from "./process-agent.ts";
-import { agentProtectedFiles, hasSecrets } from "./secrets.ts";
-import { shippedExecutable } from "./self.ts";
+} from "./config-options.ts";
+import { clearSessionEnvFiles, writeSessionEnvFile } from "./env-file.ts";
+import { claudeEffectiveRuntime, createClaudeSetupProvider } from "./host-setup.ts";
+import { ClaudePlugins } from "./plugins.ts";
+import { runAdapter } from "./run.ts";
+
+export const ClaudeConfigSchema = z
+  .object({
+    /**
+     * Claude's own config directory: its login and its transcripts. Default `<dataDir>/claude`, a
+     * directory of its own. To use an existing login, point this at it (`~/.claude`) on purpose.
+     */
+    configDir: z.string().optional(),
+    /** Names of the daemon's own variables the Claude process may see. */
+    allowEnv: z.array(z.string()).default(HOST_HOME_AGENT_ENV),
+    /** Variables set to a value, e.g. a key or a base URL. Written here, never inherited. */
+    env: z.record(z.string(), z.string()).default({}),
+    /**
+     * Start a session's Claude process when the session is made, so its slash commands are known
+     * before the first message (decision 0014). Costs about 230 MB per new session until it is idle.
+     */
+    warmStart: z.boolean().default(true),
+    /** How many sessions may hold a process that has had no prompt yet; past it the oldest is let go. */
+    maxWarm: z.number().int().min(1).default(3),
+    /** Ask Claude for a model-written progress line for each sub-agent: a model call each. */
+    progressSummaries: z.boolean().default(true),
+  })
+  .default({
+    allowEnv: HOST_HOME_AGENT_ENV,
+    env: {},
+    warmStart: true,
+    maxWarm: 3,
+    progressSummaries: true,
+  });
+
+export type ClaudeConfig = z.infer<typeof ClaudeConfigSchema>;
 
 /** The name the Claude Code binary is shipped under, beside the daemon. */
 const BINARY = "claude";
@@ -32,8 +68,9 @@ const claudeExecutable = () => shippedExecutable(BINARY);
  */
 export const sdkBundledClaude = (): string | undefined => {
   try {
-    const harness = dirname(Bun.resolveSync("@cycle/harness-claude", import.meta.dir));
-    const sdk = dirname(Bun.resolveSync("@anthropic-ai/claude-agent-sdk/package.json", harness));
+    const sdk = dirname(
+      Bun.resolveSync("@anthropic-ai/claude-agent-sdk/package.json", import.meta.dir),
+    );
     const { platform, arch } = process;
     const report = process.report?.getReport?.() as
       | { header?: { glibcVersionRuntime?: string } }
@@ -76,6 +113,10 @@ export const locateClaudeBinary = ():
     : { source: "missing" };
 };
 
+/**
+ * What a new Claude session is set to before the person's own defaults (agents.ts `newSession`): Sonnet at medium effort,
+ * with Opus as its advisor. The owner chose these on 2026-11-24 (.agents/notes/2026-11-24-claude-advisor.md).
+ */
 export const CLAUDE_NEW_SESSION = { model: "sonnet", effort: "medium", advisor: "opus" } as const;
 
 export const CLAUDE_CONFIG_SCHEMA = {
@@ -133,7 +174,7 @@ export const CLAUDE_CONFIG_SCHEMA = {
 
 /** What the Claude process is allowed to see, and nothing else. */
 export const claudeEnv = (
-  config: Config["claude"],
+  config: ClaudeConfig,
   dataDir: string,
   inherited: Record<string, string | undefined>,
 ): Record<string, string> => {
@@ -151,7 +192,7 @@ const keychainIfMadeUp = (env: Record<string, string>): void => {
   if (env.HOME === env.CLAUDE_CONFIG_DIR) ensureHomeKeychain(env.HOME);
 };
 
-export const claudeHarness: Harness = {
+export const claudeHarness: Harness<{ claude: ClaudeConfig }> = {
   id: "claude",
   name: "Claude",
   runAdapter,
@@ -166,7 +207,16 @@ export const claudeHarness: Harness = {
     directories: ["CLAUDE_CONFIG_DIR"],
     prepare: async (_context, env) => keychainIfMadeUp(env),
   },
-  definition: ({ config, dataDir, inherited, self, log, agentSettings }) => {
+  definition: ({
+    config,
+    dataDir,
+    inherited,
+    self,
+    log,
+    agentSettings,
+    protectedFiles,
+    hasSecrets,
+  }) => {
     // Before anything here starts Claude: sessions, plugins and the setup page all run it with this HOME.
     keychainIfMadeUp(claudeEnv(config.claude, dataDir, inherited));
     // The session's variables, for Claude's commands only (harness/claude env-file.ts). What a former daemon wrote has
@@ -184,7 +234,7 @@ export const claudeHarness: Harness = {
       usesLoopRole: true,
       // In the executable, the Claude binary shipped beside it must be there: say so now, not on the first prompt.
       available: () => claudeExecutable() === undefined || existsSync(claudeExecutable() as string),
-      // Each session has a process of its own once it is made: 0 when warmStart is off (never unlimited).
+      // Each session has a process of its own once it is made (decision 0014): 0 when warmStart is off (never unlimited).
       maxAhead: () => {
         const runtime = claudeEffectiveRuntime(config.claude, agentSettings).values;
         return runtime.warmStart ? runtime.maxWarm : 0;
@@ -213,8 +263,12 @@ export const claudeHarness: Harness = {
             env: claudeEnv(config.claude, dataDir, inherited),
             ...(sessionEnvFile !== undefined ? { sessionEnvFile } : {}),
             // The secrets and executor credentials are kept from Claude's file tools always, and from its commands when present.
-            denyRead: agentProtectedFiles(dataDir, config.executor),
-            sandboxDenied: hasSecrets(dataDir) || config.executor !== undefined,
+            denyRead: (
+              protectedFiles ?? (() => agentProtectedFiles(dataDir, executorOf(config)))
+            )(),
+            sandboxDenied: (
+              hasSecrets ?? (() => hasHostSecrets(dataDir) || executorOf(config) !== undefined)
+            )(),
             ...(loopRole !== undefined ? { loopRole } : {}),
             warmStart: runtime.warmStart,
             progressSummaries: runtime.progressSummaries,

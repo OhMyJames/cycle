@@ -1,14 +1,11 @@
-// The daemon's own agy sign-in driver (apps/daemon/src/agent-setup.ts) against a fake `agy acp --login` that prints what
-// the real one prints in a non-TTY pipe, and the red line that Cycle never touches agy's token files.
+// Antigravity sign-in driver (@cycle/harness + harness/agy/src/host-setup.ts) against a fake `agy acp --login` that prints
+// what the real one prints in a non-TTY pipe, and the red line that Cycle never touches agy's token files.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  AGY_AUTH_URL_RE,
-  extractAuthUrl,
-  startCliCodeAuth,
-} from "../../../apps/daemon/src/agent-setup.ts";
+import { extractAuthUrl, startCliCodeAuth } from "@cycle/harness";
+import { AGY_AUTH_URL_RE } from "../src/host-setup.ts";
 
 let dir: string;
 
@@ -83,11 +80,13 @@ test("hard red line: harness/agy and the daemon never name agy's OAuth token fil
       else if (entry.name.endsWith(".ts")) srcFiles.push(full);
     }
   };
-  // Every source file that could reach them: the adapter, and all of the daemon (setup, auth, the agy agent, ...).
+  // Every source file that could reach them: the adapter, @cycle/harness, and all of the daemon.
   collect(join(repoRoot, "harness/agy/src"));
+  collect(join(repoRoot, "packages/harness/src"));
   collect(join(repoRoot, "apps/daemon/src"));
-  expect(srcFiles).toContain(join(repoRoot, "apps/daemon/src/agent-setup.ts"));
-  expect(srcFiles).toContain(join(repoRoot, "apps/daemon/src/agy-agent.ts"));
+  expect(srcFiles).toContain(join(repoRoot, "harness/agy/src/host-setup.ts"));
+  expect(srcFiles).toContain(join(repoRoot, "harness/agy/src/harness.ts"));
+  expect(srcFiles).toContain(join(repoRoot, "packages/harness/src/setup.ts"));
 
   const forbiddenTokenFilePatterns = [
     /oauth_creds\.json/i,

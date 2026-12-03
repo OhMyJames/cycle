@@ -1,15 +1,12 @@
-// The daemon's own Claude sign-in driver (apps/daemon/src/agent-setup.ts) against a fake `claude auth login --claudeai`
+// Claude sign-in driver (@cycle/harness + harness/claude/src/host-setup.ts) against a fake `claude auth login --claudeai`
 // that prints what the real one prints in a non-TTY pipe: the URL the driver must find, the paste prompt, and the
 // one-time code read from stdin.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  CLAUDE_AUTH_URL_RE,
-  extractAuthUrl,
-  startCliCodeAuth,
-} from "../../../apps/daemon/src/agent-setup.ts";
+import { extractAuthUrl, startCliCodeAuth } from "@cycle/harness";
+import { CLAUDE_AUTH_URL_RE } from "../src/host-setup.ts";
 
 let dir: string;
 

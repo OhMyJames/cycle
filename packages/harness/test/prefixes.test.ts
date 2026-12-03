@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { commandPrefixes } from "../src/index.ts";
+import { commandPrefixes } from "../src/command-permissions.ts";
 
 describe("commandPrefixes", () => {
   test("one prefix per segment of a chain", () => {

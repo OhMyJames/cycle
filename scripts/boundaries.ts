@@ -17,7 +17,15 @@ import { builtinModules } from "node:module";
 import { posix } from "node:path";
 import { type Argument, parseSync, Visitor } from "oxc-parser";
 
-export type Zone = "model" | "ui-core" | "renderer" | "preload" | "app" | "loop-engine";
+export type Zone =
+  | "model"
+  | "ui-core"
+  | "renderer"
+  | "preload"
+  | "app"
+  | "loop-engine"
+  | "harness-pkg"
+  | "harness-impl";
 
 /** A plain helper at the top of packages/ui/src (not the bridge contract, which is the model's). */
 const isUiHelper = (file: string) =>
@@ -34,6 +42,8 @@ export const zoneOf = (file: string): Zone[] => {
   if (file.startsWith("apps/desktop/src/") || file.startsWith("packages/ui/src/"))
     zones.push("app");
   if (file.startsWith("cloud/loop/src/engine/")) zones.push("loop-engine");
+  if (file.startsWith("packages/harness/src/")) zones.push("harness-pkg");
+  if (/^harness\/[^/]+\/src\//.test(file)) zones.push("harness-impl");
   return zones;
 };
 
@@ -89,7 +99,7 @@ const isBuiltin = (name: string) => BUILTINS.some((m) => name === m || name.star
 // Packages that run in the daemon or the main process: the page has no business with them.
 // The analytics package may be reached for its dictionary (`@cycle/analytics/events`, for types), not for PostHog.
 const backendPackage =
-  /^(?:@cycle\/|packages\/)(?:client|protocol|oidc|model-gateway|line-rpc|command-permissions)(?:\/|$)/;
+  /^(?:@cycle\/|packages\/)(?:client|protocol|oidc|model-gateway|harness)(?:\/|$)/;
 const backendApp =
   /^(?:@cycle\/(?:daemon|desktop)|apps\/daemon|apps\/desktop\/src\/(?:main|preload))(?:\/|$)/;
 const harness = /^(?:@cycle\/harness-|harness\/)/;
@@ -161,6 +171,29 @@ const forbidden: Record<
     ) {
       return "the Loop engine must stay flow- and forge-agnostic (no flows/dev, ports/github, or ports/git)";
     }
+    return undefined;
+  },
+  "harness-pkg": (name, file) => {
+    const resolved = isRelative(name)
+      ? posix.normalize(posix.join(posix.dirname(file), name))
+      : name;
+    if (backendApp.test(resolved) || harness.test(resolved))
+      return "@cycle/harness must stay independent of apps/daemon, apps/desktop, and individual harness/* packages";
+    return undefined;
+  },
+  "harness-impl": (name, file) => {
+    const resolved = isRelative(name)
+      ? posix.normalize(posix.join(posix.dirname(file), name))
+      : name;
+    if (backendApp.test(resolved))
+      return "a harness package must not import apps/daemon or apps/desktop";
+    const own = /^harness\/([^/]+)\//.exec(file)?.[1];
+    const otherPkg = /^@cycle\/harness-([^/]+)/.exec(name)?.[1];
+    if (otherPkg !== undefined && otherPkg !== own)
+      return `harness/${own} must not import another harness (@cycle/harness-${otherPkg}); share via @cycle/harness`;
+    const otherDir = /^harness\/([^/]+)(?:\/|$)/.exec(resolved)?.[1];
+    if (otherDir !== undefined && otherDir !== own)
+      return `harness/${own} must not import another harness (harness/${otherDir}); share via @cycle/harness`;
     return undefined;
   },
 };

@@ -4,7 +4,7 @@
 
 `harness/claude`:把 Claude Agent SDK 包装成 ACP v2 agent,通过 stdio 与 daemon 通信。
 
-当前版本:`@anthropic-ai/claude-agent-sdk` 0.3.333(CLI 2.1.333;2026-11-30 从 0.3.331 升级,哪些复查过见"升级到 0.3.333";下面各节的验证多数是在 0.3.327 上做的,各自写明),`@agentclientprotocol/sdk` 2.7.0,Bun 1.4.4。验证先用本地模拟的 Anthropic API,之后又用真实模型验证过(见文末)。
+当前版本:`@anthropic-ai/claude-agent-sdk` 0.3.333(CLI 2.1.333;2026-11-30 从 0.3.331 升级,哪些复查过见"升级到 0.3.333";下面各节的验证多数是在 0.3.327 上做的,各自写明),`@agentclientprotocol/sdk` 2.12.0,Bun 1.4.4。验证先用本地模拟的 Anthropic API,之后又用真实模型验证过(见文末)。
 
 ## 进程模型
 

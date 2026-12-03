@@ -1,24 +1,37 @@
 import { accessSync, constants } from "node:fs";
 import { join } from "node:path";
 import {
-  CODEX_FIXED_ARGS,
-  CODEX_PROMPT_CAPABILITIES,
-  CodexPlugins,
-  configSchema,
-  nativeBinary,
-} from "@cycle/harness-codex";
-import { runAdapter } from "@cycle/harness-codex/run";
-import { createCodexSetupProvider } from "./agent-setup.ts";
-import type { Config } from "./config.ts";
-import { type Harness, harnessEnv } from "./harness.ts";
-import { ensureHomeKeychain } from "./home-keychain.ts";
-import { processAgent } from "./process-agent.ts";
-import { agentProtectedFiles } from "./secrets.ts";
-import { shippedExecutable } from "./self.ts";
+  agentProtectedFiles,
+  ensureHomeKeychain,
+  executorOf,
+  type Harness,
+  HOST_HOME_AGENT_ENV,
+  harnessEnv,
+  processAgent,
+  shippedExecutable,
+} from "@cycle/harness";
+import { z } from "zod";
+import { nativeBinary } from "./binary.ts";
+import { createCodexSetupProvider } from "./host-setup.ts";
+import { CodexPlugins } from "./plugins.ts";
+import { CODEX_FIXED_ARGS, CODEX_PROMPT_CAPABILITIES } from "./protocol.ts";
+import { runAdapter } from "./run.ts";
+import { configSchema } from "./settings.ts";
+
+export const CodexConfigSchema = z
+  .object({
+    configDir: z.string().startsWith("/").optional(),
+    executable: z.string().startsWith("/").optional(),
+    allowEnv: z.array(z.string()).default(HOST_HOME_AGENT_ENV),
+    env: z.record(z.string(), z.string()).default({}),
+  })
+  .prefault({});
+
+export type CodexConfig = z.infer<typeof CodexConfigSchema>;
 
 /** What the Codex process is allowed to see, and nothing else: the allowlist, what config.json names, its own home. */
 export const codexEnv = (
-  config: Config["codex"],
+  config: CodexConfig,
   dataDir: string,
   inherited: Record<string, string | undefined>,
 ): Record<string, string> => {
@@ -45,7 +58,7 @@ const sourceBinary = () => {
   }
 };
 
-export const codexHarness: Harness = {
+export const codexHarness: Harness<{ codex: CodexConfig }> = {
   id: "codex",
   name: "Codex",
   binary: "codex",
@@ -63,7 +76,7 @@ export const codexHarness: Harness = {
     directories: ["CODEX_HOME"],
     prepare: async (_context, env) => keychainIfMadeUp(env),
   },
-  definition: ({ config, dataDir, inherited, self, log, providers }) => {
+  definition: ({ config, dataDir, inherited, self, log, providers, protectedFiles }) => {
     const settings = config.codex;
     const env = codexEnv(settings, dataDir, inherited);
     keychainIfMadeUp(env);
@@ -75,6 +88,7 @@ export const codexHarness: Harness = {
       promptCapabilities: CODEX_PROMPT_CAPABILITIES,
       steer: true,
       sessionPlugins: true,
+      worktreeTools: true,
       ...(providers !== undefined ? { providerModels: () => providers.models() } : {}),
       command: [...self, "adapter", "codex"],
       env: ({ sessionEnv }) => {
@@ -85,7 +99,9 @@ export const codexHarness: Harness = {
           CYCLE_ADAPTER_CONFIG: JSON.stringify({
             env,
             sessionEnv,
-            denyRead: agentProtectedFiles(dataDir, config.executor),
+            denyRead: (
+              protectedFiles ?? (() => agentProtectedFiles(dataDir, executorOf(config)))
+            )(),
             codexExecutable: settings.executable,
             ...(own !== undefined ? { providers: own } : {}),
           }),

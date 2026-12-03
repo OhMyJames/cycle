@@ -1,10 +1,9 @@
 import { ndJsonStream } from "@agentclientprotocol/sdk/experimental/v2";
-import type { ProviderModelInfo } from "@cycle/model-gateway";
 import type { PromptCapabilities } from "@cycle/protocol";
-import type { AgentSetupProvider } from "./agent-setup.ts";
-import type { AgentDefinition, LaunchContext } from "./agents.ts";
+import type { AgentDefinition, HarnessProviderModel, LaunchContext } from "./agents.ts";
 import type { Logger } from "./logger.ts";
 import type { PluginProvider } from "./plugins.ts";
+import type { AgentSetupProvider } from "./setup.ts";
 
 export type ProcessAgentOptions = {
   id: string;
@@ -18,6 +17,8 @@ export type ProcessAgentOptions = {
   steer?: boolean;
   /** It loads session plugins (`AgentDefinition.sessionPlugins`). */
   sessionPlugins?: boolean;
+  /** See `AgentDefinition.worktreeTools`. */
+  worktreeTools?: boolean;
   command: string[];
   /**
    * The child's whole environment, or a function evaluated on every `launch()` so hot-reloaded runtime settings
@@ -29,7 +30,7 @@ export type ProcessAgentOptions = {
   /** Whether it can run at all, checked when clients ask which agents there are. */
   available?: () => boolean | Promise<boolean>;
   /** See `AgentDefinition`. */
-  providerModels?: () => ProviderModelInfo[];
+  providerModels?: () => HarnessProviderModel[];
   /** See `AgentDefinition`. */
   maxAhead?: number | (() => number | undefined);
   standby?: boolean;
@@ -78,6 +79,7 @@ export const processAgent = (options: ProcessAgentOptions): AgentDefinition => (
     : {}),
   ...(options.steer === true ? { steer: true } : {}),
   ...(options.sessionPlugins === true ? { sessionPlugins: true } : {}),
+  ...(options.worktreeTools === true ? { worktreeTools: true } : {}),
   ...(options.providerModels !== undefined ? { providerModels: options.providerModels } : {}),
   ...(options.available !== undefined ? { available: options.available } : {}),
   ...(options.maxAhead !== undefined ? { maxAhead: options.maxAhead } : {}),

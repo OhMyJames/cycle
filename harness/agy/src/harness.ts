@@ -1,36 +1,48 @@
-import { accessSync, constants } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import {
-  AGY_CONFIG_SCHEMA,
-  AGY_MIN_VERSION,
-  AGY_PROMPT_CAPABILITIES,
-  AgyPlugins,
-  clearSessionEnvDirs,
-  ensureKeychain,
-  isVersionSupported,
-  writeSessionEnvDir,
-} from "@cycle/harness-agy";
-import { runAdapter } from "@cycle/harness-agy/run";
-import {
-  agyEffectiveRuntime,
+  AGENT_ENV,
+  type AgentDefinition,
+  agentProtectedFiles,
   cachedBinaryVersion,
-  createAgySetupProvider,
+  executorOf,
+  type Harness,
+  type HarnessContext,
+  harnessEnv,
+  isExecutable,
   probeBinaryVersion,
-} from "./agent-setup.ts";
-import type { AgentDefinition } from "./agents.ts";
-import { type Config, ConfigSchema } from "./config.ts";
-import { type Harness, type HarnessContext, harnessEnv } from "./harness.ts";
-import { processAgent } from "./process-agent.ts";
-import { agentProtectedFiles } from "./secrets.ts";
+  processAgent,
+} from "@cycle/harness";
+import { z } from "zod";
+import { clearSessionEnvDirs, writeSessionEnvDir } from "./env-dir.ts";
+import { agyEffectiveRuntime, createAgySetupProvider } from "./host-setup.ts";
+import { ensureKeychain } from "./keychain.ts";
+import { AgyPlugins } from "./plugins.ts";
+import { runAdapter } from "./run.ts";
+import { AGY_CONFIG_SCHEMA } from "./settings.ts";
+import { AGY_MIN_VERSION, AGY_PROMPT_CAPABILITIES, isVersionSupported } from "./v1.ts";
 
-const isExecutable = (path: string): boolean => {
-  try {
-    accessSync(path, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-};
+export const AgyConfigSchema = z
+  .object({
+    /** Explicit absolute path to the `agy` binary; overrides `~/.local/bin/agy` and `PATH`. */
+    executable: z.string().startsWith("/").optional(),
+    /** Isolated HOME directory for `agy` (default `<dataDir>/agy`). */
+    home: z.string().startsWith("/").optional(),
+    /** Names of the daemon's own variables `agy` may see. */
+    allowEnv: z.array(z.string()).default([...AGENT_ENV, "TMPDIR"]),
+    /** Explicit variables passed to `agy` (e.g. `GEMINI_API_KEY`, proxy vars). Never inherited. */
+    env: z.record(z.string(), z.string()).default({}),
+    /** Pass `--sandbox` to `agy acp`. */
+    sandbox: z.boolean().optional(),
+    /** Custom main agent name passed via `--agent`. */
+    agent: z.string().min(1).optional(),
+    /** When explicitly `false`, pass `--disable-telemetry` to `agy acp`. */
+    telemetry: z.boolean().optional(),
+    /** Start every session with agy's `toolPermission` at `always-proceed`: nothing asks before it runs. */
+    skipPermissions: z.boolean().optional(),
+  })
+  .prefault({});
+
+export type AgyConfig = z.infer<typeof AgyConfigSchema>;
 
 /**
  * Locate the user-installed `agy` binary (never bundled with Cycle, see decision note
@@ -40,7 +52,7 @@ const isExecutable = (path: string): boolean => {
  * 3. `PATH`
  */
 export const findAgyExecutable = (
-  config: Config["agy"],
+  config: AgyConfig,
   inherited: Record<string, string | undefined>,
 ): string | undefined => {
   if (config.executable !== undefined) {
@@ -98,7 +110,7 @@ const knownUnusable = (
  * and an isolated `HOME` under `<dataDir>/agy` (never the host's `~/.gemini` or host secrets).
  */
 export const agyEnv = (
-  config: Config["agy"],
+  config: AgyConfig,
   dataDir: string,
   inherited: Record<string, string | undefined>,
 ): Record<string, string> => {
@@ -138,7 +150,15 @@ export type AgyDefinitionOptions = {
 };
 
 export const createAgyDefinition = (
-  { config, dataDir, inherited, self, log, agentSettings }: HarnessContext,
+  {
+    config,
+    dataDir,
+    inherited,
+    self,
+    log,
+    agentSettings,
+    protectedFiles,
+  }: HarnessContext<{ agy: AgyConfig }>,
   options: AgyDefinitionOptions = {},
 ): AgentDefinition => {
   const settings = config.agy;
@@ -167,6 +187,7 @@ export const createAgyDefinition = (
     promptCapabilities: AGY_PROMPT_CAPABILITIES,
     steer: true,
     sessionPlugins: true,
+    worktreeTools: true,
     // Its adapter and agy start and initialise whatever the session is: they can be up before there is one (CYC-294).
     // Sessions with environment variables skip standby in Daemon.#startAgent so they launch with their own sessionEnvDir.
     standby: true,
@@ -180,7 +201,7 @@ export const createAgyDefinition = (
         CYCLE_ADAPTER_CONFIG: JSON.stringify({
           env,
           ...(sessionEnvDir !== undefined ? { sessionEnvDir } : {}),
-          denyRead: agentProtectedFiles(dataDir, config.executor),
+          denyRead: (protectedFiles ?? (() => agentProtectedFiles(dataDir, executorOf(config))))(),
           agyExecutable: executable() ?? "",
           fallbackExecutables,
           ...(settings.executable !== undefined ? { searchPath: false } : {}),
@@ -233,7 +254,7 @@ export const createAgyDefinition = (
   };
 };
 
-export const agyHarness: Harness = {
+export const agyHarness: Harness<{ agy: AgyConfig }> = {
   id: "agy",
   name: "Antigravity",
   runAdapter,
@@ -241,7 +262,7 @@ export const agyHarness: Harness = {
   cli: {
     executable: (context) =>
       findAgyExecutable(
-        context?.config.agy ?? ConfigSchema.parse({}).agy,
+        context?.config.agy ?? AgyConfigSchema.parse({}),
         context?.inherited ?? process.env,
       ),
     env: ({ config, dataDir, inherited }) => agyEnv(config.agy, dataDir, inherited),

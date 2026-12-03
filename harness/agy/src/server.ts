@@ -1,5 +1,5 @@
 import { isAbsolute, join } from "node:path";
-import { LineJsonRpcProcess, type LineRpcOptions, RpcError } from "@cycle/line-rpc";
+import { LineJsonRpcProcess, type LineRpcOptions, RpcError } from "@cycle/harness/line-rpc";
 import { canUseSeatbelt, seatbeltProfile } from "./deny-read.ts";
 import { AGY_ENV_FILE } from "./env-dir.ts";
 import type { V1McpServer } from "./mcp.ts";

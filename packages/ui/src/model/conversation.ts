@@ -947,6 +947,23 @@ const applyOne = (
         }),
       };
     }
+    case "plan_removed": {
+      const planId = typeof u.planId === "string" ? u.planId : undefined;
+      if (planId === undefined) return { ...c, ignored: c.ignored + 1 };
+      if (!find(c.items, "plan", planId)) return c;
+      const items = c.items.filter((i) => !(i.kind === "plan" && i.id === planId));
+      let nextPlanId = c.planId;
+      if (nextPlanId === planId) {
+        nextPlanId = undefined;
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (items[i]?.kind === "plan") {
+            nextPlanId = items[i]?.id;
+            break;
+          }
+        }
+      }
+      return { ...c, planId: nextPlanId, items };
+    }
     case "notice": {
       const id = `notice-${c.items.length}`;
       const meta = u._meta as Record<string, unknown> | null | undefined;
@@ -1074,8 +1091,9 @@ const applyOne = (
         status === "failed" ||
         status === "cancelled";
       const old = find(c.items, "compaction", id);
-      // An update with a status this version does not know keeps the one before.
-      const next = known ? status : (old?.status ?? "in_progress");
+      // Omission (or an unknown status) keeps the one before; null resets to in_progress (ACP v2.12).
+      const next =
+        status === null ? "in_progress" : known ? status : (old?.status ?? "in_progress");
       const compacted = next === "completed" && old?.status !== "completed";
       return {
         ...c,

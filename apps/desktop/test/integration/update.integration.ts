@@ -14,7 +14,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CycleClient, connectUnix } from "@cycle/client";
-import { ensureHomeKeychain } from "../../../daemon/src/home-keychain.ts";
+import { ensureHomeKeychain } from "../../../../packages/harness/src/home-keychain.ts";
 import { scanBundle } from "../../src/main/delta.ts";
 import {
   archiveName,
