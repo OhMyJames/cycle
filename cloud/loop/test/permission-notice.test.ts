@@ -4,12 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TuningSchema, tuningToConfig } from "../src/config-file.ts";
 import { SqliteStore } from "../src/db/store.ts";
-import {
-  PermissionNotices,
-  permissionComment,
-  tellWaiting,
-} from "../src/engine/permission-notice.ts";
 import { Reconciler } from "../src/engine/reconcile.ts";
+import { PermissionNotices, permissionComment, tellWaiting } from "../src/permission-notice.ts";
 import { DevStateSchema, type RunRecord } from "../src/store.ts";
 import { config, FakeTracker, issue } from "./helpers.ts";
 

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import * as C from "../../criteria.ts";
 import type { StoreOps } from "../../db/store.ts";
 import * as F from "../../engine/flow.ts";
+import * as RC from "../../engine/reconcile.ts";
 import { deadlineFor, recordHeartbeat } from "../../engine/waiting.ts";
 import { verifyEnv } from "../../env.ts";
 import type { TaskGraph, TaskNode, TaskNodeSpec } from "../../graph.ts";
@@ -1632,6 +1633,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
         session: `Dev 会话「[${a.run.key}] Dev」`,
         redact: (s) => s,
       }),
+    followMerge: (run) => followMerge(host.d, run),
     async whenDone(run) {
       const prUrl = asDev(run).dev.prUrl;
       if (!prUrl) return "keep";
@@ -1645,6 +1647,44 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     },
   };
 };
+
+async function followMerge(deps: F.Deps, run: S.RunRecord): Promise<number | undefined> {
+  const { config, store, forge, tracker } = deps;
+  if (!config.moveToDoneOnMerge || run.kind !== "dev" || run.phase !== "done") return undefined;
+  const prUrl = run.dev.prUrl;
+  if (prUrl === null) return undefined;
+  const issue = await tracker.get(run.issueNumber);
+  if (issue.columnId !== config.columns.inReview) return undefined;
+  const read = await forge
+    .prState({ cwd: config.repoRoot, timeoutMs: config.commandTimeoutMs }, prUrl)
+    .catch(() => undefined);
+  if (!read?.ok) return undefined;
+  if (read.state === "CLOSED") {
+    if (!store.latestEvent(run.key, "pr_closed_unmerged"))
+      store.event(run.key, "pr_closed_unmerged", { prUrl });
+    return undefined;
+  }
+  if (read.state !== "MERGED") return undefined;
+  const dedupe = `merged-done:${run.key}:${prUrl}`;
+  store.transaction((tx) => {
+    const fresh = RC.writeIntent(tx, {
+      run: run.key,
+      issue,
+      kind: "move",
+      dedupe,
+      payload: { to: "done", from: "inReview" },
+    });
+    RC.writeIntent(tx, {
+      run: run.key,
+      issue,
+      kind: "comment",
+      dedupe: `${dedupe}:comment`,
+      payload: { body: `MR 已合并：${prUrl}` },
+    });
+    if (fresh) tx.event(run.key, "merged_to_done", { prUrl });
+  });
+  return issue.id;
+}
 
 const CI_RECHECK_MS = 10 * 60_000;
 const ciSubject = (repoSlug: string | null, prUrl: string, sha: string) =>

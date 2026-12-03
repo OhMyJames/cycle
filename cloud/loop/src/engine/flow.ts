@@ -197,6 +197,7 @@ export type Flow = {
   watch?(): Promise<void>;
   block(args: BlockArgs): Promise<StepResult>;
   whenDone(run: RunRecord): Promise<"remove" | "keep" | { note: string }>;
+  followMerge?(run: RunRecord): Promise<number | undefined>;
 };
 export type OwnRun = {
   key: string;

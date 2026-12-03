@@ -1,6 +1,6 @@
-import type { LoopStore, RunRecord } from "../store.ts";
-import { PHASE_NAMES } from "./flow.ts";
-import { type Reconciler, writeIntent } from "./reconcile.ts";
+import { PHASE_NAMES } from "./engine/flow.ts";
+import { type Reconciler, writeIntent } from "./engine/reconcile.ts";
+import type { LoopStore, RunRecord } from "./store.ts";
 
 type Timer = (fn: () => void, ms: number) => unknown;
 export type PermissionNoticeDeps = {
