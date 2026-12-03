@@ -3,20 +3,29 @@ import type { AgentTarget } from "@cycle/harness";
 import { connectInProcessAdapter, readAdapterConfig, serveAcpStdio } from "@cycle/harness/adapter";
 import { type AdapterConfig, createAdapter } from "./agent.ts";
 
-export const withSessionInfo = (config: AdapterConfig): AdapterConfig => {
+let configDirTurn: Promise<unknown> = Promise.resolve();
+
+export const withSessionInfo = (
+  config: AdapterConfig,
+  read: typeof getSessionInfo = getSessionInfo,
+): AdapterConfig => {
   const configDir = config.env.CLAUDE_CONFIG_DIR;
   if (configDir === undefined || config.sessionInfo !== undefined) return config;
   return {
     ...config,
     sessionInfo: (sessionId, cwd) => {
-      const prev = process.env.CLAUDE_CONFIG_DIR;
-      process.env.CLAUDE_CONFIG_DIR = configDir;
-      try {
-        return getSessionInfo(sessionId, { dir: cwd });
-      } finally {
-        if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-        else process.env.CLAUDE_CONFIG_DIR = prev;
-      }
+      const turn = configDirTurn.then(async () => {
+        const prev = process.env.CLAUDE_CONFIG_DIR;
+        process.env.CLAUDE_CONFIG_DIR = configDir;
+        try {
+          return await read(sessionId, { dir: cwd });
+        } finally {
+          if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+          else process.env.CLAUDE_CONFIG_DIR = prev;
+        }
+      });
+      configDirTurn = turn.catch(() => undefined);
+      return turn;
     },
   };
 };
