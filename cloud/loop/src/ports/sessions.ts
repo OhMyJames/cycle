@@ -384,6 +384,9 @@ export class DaemonSessions implements Sessions {
     this.#hooks.onWaiting(sessionId, typeof request.title === "string" ? request.title : "");
     return wait(true);
   }
+  waitingIn(sessionId: string): number {
+    return this.#turns.get(sessionId)?.waiting ?? 0;
+  }
   async create(input: Parameters<Sessions["create"]>[0]) {
     await this.#connected();
     const { projectKey } = this.#hooks;

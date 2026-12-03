@@ -85,6 +85,9 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 | `trackerTimeoutSeconds`（itsaplan 每个请求的超时）                                                           | 30         | 5–120  |
 | `releaseNodeModules`（布尔，见下）                                                                           | false      | —      |
 | `blockedReminderDays`（Blocked 多少天后提醒，0 为关闭）                                                      | 7          | 0–365  |
+| `permissionNoticeMinutes`（会话等人批准多少分钟后在工单留言，0 为关闭，见下）                                | 0          | 0–1440 |
+
+**`permissionNoticeMinutes`**：大于 0 时，run 的会话等人批准满这么多分钟仍没人回，Loop 在工单留一条评论（阶段、会话种类、请求标题前 3 行、去桌面端允许或拒绝），记 `permission_noticed` 事件；Loop 继续等，不替人回答。一段连续等批只留一次，会话的请求全部答完后下次重新计时。计时在进程内，Loop 重启后正在等的那次不再提醒。
 
 除 `networkRetryDelaysSeconds`（整数数组）和 `releaseNodeModules`（布尔）外全部是整数。超出范围、类型不对、或写了表里没有的字段（如 `ciChecks`，不开放），整份 `tuning` 都不用，错误里写明字段名。
 

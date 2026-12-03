@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { LoopApiHandler, type ProjectApi, sessionOfId } from "./api.ts";
 import * as Cfg from "./config-file.ts";
 import { SqliteStore } from "./db/store.ts";
+import { PermissionNotices, permissionComment, tellWaiting } from "./engine/permission-notice.ts";
 import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./engine/waiting.ts";
 import { effectiveWorkers } from "./loop.ts";
 import { Operator } from "./operator/index.ts";
@@ -186,7 +187,28 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     const round = store.unfinishedPlans().find((r) => r.triageSessionId === sid);
     if (round) permissionNotice(`plan-${round.id}`, sid, title, { kind: "triage", id: sid });
   };
+  const notices = new PermissionNotices({
+    delayMs: () => pipeline.configNow().permissionNoticeMs,
+    now: clock.now,
+    fire: async (sid, title, since) => {
+      if (sessions.waitingIn(sid) === 0) return;
+      const run = (await store.unfinished()).find((r) => sessionOfId(r, sid) !== undefined);
+      if (!run || run.phase === "blocked" || run.phase === "done") return;
+      const minutes = Math.max(1, Math.round((clock.now().getTime() - since.getTime()) / 60_000));
+      const sessionKind = sessionOfId(run, sid)?.kind ?? "dev";
+      await tellWaiting(
+        { store, reconcile: { flush: (id, opts) => pipeline.flushIssue(id ?? run.issueId, opts) } },
+        run,
+        {
+          body: permissionComment({ phase: run.phase, minutes, sessionKind, title }),
+          dedupe: `permission_wait:${sid}:${since.toISOString()}`,
+          minutes,
+        },
+      );
+    },
+  });
   const answered = async (sid: string): Promise<void> => {
+    notices.answered(sid);
     const run = (await store.unfinished()).find((r) => sessionOfId(r, sid) !== undefined);
     if (run && run.phase !== "blocked" && run.phase !== "done")
       recordHeartbeat(store, run.key, {
@@ -202,6 +224,7 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
   const onWait = (sid: string, title: string) => {
     plog(`waiting for a person in session ${sid}: ${title}`);
     void waiting(sid, title);
+    notices.waiting(sid, title);
   };
   const sessions = new DaemonSessions(
     o.sharedClient,
@@ -379,6 +402,7 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     },
   };
   const close = async () => {
+    notices.close();
     await sessions.close();
     store.close();
   };

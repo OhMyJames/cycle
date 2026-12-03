@@ -205,6 +205,7 @@ const SCALAR_DEFAULTS = {
   maxQaRetries: 2,
   maxVerifyRetries: 1,
   blockedReminderDays: 7,
+  permissionNoticeMs: 0,
   daemonUpdateHoldMinutes: 10,
   maxNetworkRetries: 3,
   ciPollIntervalMs: 30_000,
