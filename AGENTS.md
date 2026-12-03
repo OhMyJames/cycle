@@ -11,6 +11,7 @@ Code is the only truth. No comments, no fluff.
 - L1 是客户端到 daemon 的稳定协议（保持 ACP v2 语义，Cycle 扩展在 `@cycle/protocol` 用 zod 定义），L2 是 daemon 到 agent 的 ACP v2 接口，L3 是自有适配层（`@cycle/harness` 与 `harness/*`）。禁止引入 `claude-agent-acp` 或 `codex-acp`。
 - 协议与传输分离，远程连接只走 SSH 隧道。
 - daemon 独占 git worktree 与会话历史存储及重放，不依赖底层 agent 重放。
+- daemon 状态存于 `<dataDir>/cycle.db`（SQLite WAL）。旧版 JSON/JSONL 首次打开时导入，原地保留到新 daemon 开始监听后才删除，自更新回退的旧 daemon 仍能读到历史。
 - daemon 核心之外统一从 `HARNESSES` 读取 agent 列表，禁止硬编码单个 agent。
 
 ## 界面
@@ -32,7 +33,7 @@ Code is the only truth. No comments, no fluff.
 
 ## 安全红线
 
-- agent 只接收显式白名单环境变量，禁止把账号或 SSO token 传给 agent。
+- agent 只接收显式白名单环境变量，禁止把账号或 SSO token 传给 agent。适配器运行在 daemon 进程内，起子进程必须显式传 `env`，禁止依赖继承的 `process.env`。
 - 测试使用隔离临时目录，禁止指向真实账号配置或 Cycle 数据目录。
 - daemon 只绑定 loopback 或 Unix socket。
 - 永久删除 session 前，客户端必须先经用户确认。

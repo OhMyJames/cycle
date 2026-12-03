@@ -34,7 +34,7 @@ Once tests are green and before finishing your turn:
 
 Never hand off a change that hits any of these red flags:
 
-- **Protocol first**: protocol behavior changes without updating `docs/protocol.md`, broken L1/L2/L3 layer boundaries, or ACP imports from anywhere other than `@agentclientprotocol/sdk/experimental/v2`.
+- **Protocol**: L1 protocol changes not expressed in `@cycle/protocol` zod schemas with tests or breaking released clients/daemons, broken L1/L2/L3 layer boundaries, or ACP imports from anywhere other than `@agentclientprotocol/sdk/experimental/v2`.
 - **Loop engine boundary**: putting flow logic into `cloud/loop/src/engine/` or growing it unnecessarily (keep flow logic in `cloud/loop/src/flows/`).
 - **Missing or leaky analytics**: user-visible feature changes without behavior-only analytics (`packages/analytics/src/events.ts`, `docs/analytics.md`, and tests), or free-text `z.string()` / prompt / path / error content in event payloads.
 - **Security red lines**: letting agents inherit ambient environment variables, pointing tests at real `~/.claude` / `~/.agents` / `~/.gemini` / real Cycle data directories or hardcoded absolute host paths (always use temporary directories in tests), or leaking tokens/credentials into agent environments or logs.

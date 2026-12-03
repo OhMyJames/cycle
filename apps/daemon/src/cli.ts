@@ -22,7 +22,7 @@ const SKIPPED_SAYS: Record<su.Skipped, string> = {
   wrong_platform: "the channel's manifest is for another platform.",
   failed_before: "the newest version did not start here before, so it is not taken again.",
   needs_manual_update:
-    "the newest version speaks another major version of the protocol: install it with install.sh (docs/daemon.md).",
+    "the newest version speaks another major version of the protocol: install it with install.sh.",
 };
 
 const usage = (harnesses: readonly Harness<Config>[]): string => {

@@ -1,5 +1,5 @@
 # Publishes the daemon to its release channel `daemon-latest` for each commit on main that changes it, so that installed
-# daemons update themselves when idle, without a new app (docs/daemon.md "自动更新", CYC-538).
+# daemons update themselves when idle, without a new app (apps/daemon/src/self-update.ts, CYC-538).
 #
 #  push to main      builds each platform; where what the build read is the same as what is published, stops there.
 #                    Otherwise checks the binaries the way the release does, signs (macOS, Developer ID), and publishes.

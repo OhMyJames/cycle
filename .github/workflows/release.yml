@@ -81,7 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # The app records the number of commits it was built at (the version of its page, docs/desktop.md "界面热更新"):
+          # The app records the number of commits it was built at (the version of its page, apps/desktop/src/shared/contract.ts):
           # from a shallow clone that would be 1.
           fetch-depth: 0
       - uses: oven-sh/setup-bun@v2

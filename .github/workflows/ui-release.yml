@@ -1,5 +1,5 @@
 # Publishes the page of the app (what `apps/desktop/dist/renderer` holds) to the `ui-latest` release for each commit on main,
-# signed, so that an installed app can take it without a new version (docs/desktop.md, "Interface updates").
+# signed, so that an installed app can take it without a new version (apps/desktop/src/shared/contract.ts).
 #
 # The signing key is a secret of the environment `ui-release`, which only main may use (a rule of the environment), and
 # only the step that signs sees it. A bundle is for the apps of the contract major it was built with

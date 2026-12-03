@@ -1,4 +1,4 @@
-// The daemon's version (docs/daemon.md "版本", CYC-538): the major and minor of the desktop app, and the number of
+// The daemon's version (CYC-538): the major and minor of the desktop app, and the number of
 // commits on the branch it is built from. It rises with every commit on main, apart from the app's version, so a daemon
 // published from the channel and the one an app release carries compare by number. `bun scripts/version.ts` prints it.
 import { readFileSync } from "node:fs";

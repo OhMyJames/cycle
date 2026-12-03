@@ -11,7 +11,7 @@
 //             They never import the components (packages/ui/src/react), and the helpers never import the AppStore,
 //             so the layers go one way: model ← helpers ← store ← react.
 //   app       apps/desktop/src and packages/ui/src: they talk to the Loop server by the protocol in @cycle/protocol, and
-//             never import cloud/loop (docs/protocol.md §17).
+//             never import cloud/loop.
 
 import { builtinModules } from "node:module";
 import { posix } from "node:path";

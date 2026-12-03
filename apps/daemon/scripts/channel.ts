@@ -1,4 +1,4 @@
-// Publishing the daemon to its release channel (src/channel.ts has the format; docs/daemon.md "自动更新", CYC-538). Run by
+// Publishing the daemon to its release channel (src/channel.ts has the format; src/self-update.ts, CYC-538). Run by
 // the daemon-release workflow on each commit on main, in three steps:
 //
 //   plan      after the build: what each file of the built folder is before it is signed, and a hash of everything
@@ -246,7 +246,7 @@ export const publish = async (o: {
         "--title",
         "Daemon",
         "--notes",
-        "Rolling: the newest daemon for each platform, which installed daemons update themselves to when idle (docs/daemon.md). Not an app.",
+        "Rolling: the newest daemon for each platform, which installed daemons update themselves to when idle. Not an app.",
       ]),
     );
   const listed = async () =>

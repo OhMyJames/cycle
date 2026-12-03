@@ -2,7 +2,7 @@
 // the way the app's signing does (`@electron/osx-sign` in apps/desktop/scripts/sign.ts): Developer ID, hardened runtime,
 // a secure timestamp, and the same entitlements. Each program keeps the identifier it has in the app: the one its
 // vendor gave it (Claude, Codex), else its file name. The keychain knows a program by identifier and team, so a daemon
-// signed like this reads the logins the app's daemon stored without asking again (docs/daemon.md "自动更新", CYC-538).
+// signed like this reads the logins the app's daemon stored without asking again (src/self-update.ts, CYC-538).
 //
 // The identity is looked for in the keychain the workflow made (CYCLE_KEYCHAIN), as the app's signing does.
 import { open, readdir, writeFile } from "node:fs/promises";
