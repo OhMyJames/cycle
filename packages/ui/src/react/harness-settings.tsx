@@ -1,8 +1,3 @@
-// Settings → Harness page (CYCL-229, docs/harness-settings.md):
-// Shows one agent's account status & plan usage at the top, followed by Session defaults
-// (`_cycle/agent_defaults/*`) and read-only host diagnostics from `config.json`.
-// Degrades smoothly to Session defaults only when connected to an older daemon without `agentSetup`.
-
 import { Button } from "@ui-sdk/react/button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { agentWord } from "../agent-word.ts";
@@ -20,38 +15,57 @@ import { StorageGroup } from "./harness-storage.tsx";
 import { useI18n } from "./i18n.tsx";
 import { LocationScope } from "./location-scope.tsx";
 import { PageGroup, PageRow, PageRows } from "./page-layout.tsx";
+import { AgentSetupGate, useCopiedFlag } from "./page-primitives.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
-export type HarnessEntry = {
-  id: string;
-  name: string;
-};
+export type HarnessEntry = { id: string; name: string };
+type Translate = ReturnType<typeof useI18n>["t"];
 
-/** Built-in harnesses kept in a fixed order in Settings nav regardless of location availability. */
 export const BUILTIN_HARNESSES: readonly HarnessEntry[] = [
   { id: "claude", name: "Claude" },
   { id: "codex", name: "Codex" },
   { id: "agy", name: "Antigravity" },
 ];
 
-/**
- * Stable ordered harness list for Settings navigation: known built-in harnesses first in fixed order,
- * followed by any additional agents advertised by connected newer daemons (e.g. `pi`).
- */
 export const harnessListOf = (agentsByEnv: Record<string, AgentInfo[]>): HarnessEntry[] => {
-  const known = new Set<string>(BUILTIN_HARNESSES.map((h) => h.id));
+  const seen = new Set<string>(BUILTIN_HARNESSES.map((h) => h.id));
   const extras: HarnessEntry[] = [];
-  const seenExtras = new Set<string>();
   for (const list of Object.values(agentsByEnv)) {
     for (const agent of list) {
-      if (known.has(agent.id) || seenExtras.has(agent.id)) continue;
-      seenExtras.add(agent.id);
+      if (seen.has(agent.id)) continue;
+      seen.add(agent.id);
       extras.push({ id: agent.id, name: agent.name });
     }
   }
   return [...BUILTIN_HARNESSES, ...extras];
 };
+
+const RUNTIME_FIELDS: Record<string, readonly string[]> = {
+  claude: ["warmStart", "maxWarm", "progressSummaries"],
+  agy: ["sandbox", "telemetry", "skipPermissions"],
+};
+
+const describeRuntimeField = (
+  agentId: string,
+  key: string,
+  t: Translate,
+): RuntimeFieldText | undefined =>
+  RUNTIME_FIELDS[agentId]?.includes(key)
+    ? {
+        title: t(`settings.harness.runtime.field.${agentId}.${key}.title`),
+        description: t(`settings.harness.runtime.field.${agentId}.${key}.description`),
+      }
+    : undefined;
+
+const binaryDescription = ({ binary }: AgentSetupSnapshot, t: Translate): string =>
+  [
+    t(`settings.harness.host.binary.${binary.source}`),
+    ...(binary.version !== undefined ? [`v${binary.version}`] : []),
+    ...(binary.minVersion !== undefined
+      ? [t("settings.harness.host.binary.minVersion", { version: binary.minVersion })]
+      : []),
+  ].join(" · ");
 
 export type HarnessSectionProps = {
   agentId: string;
@@ -135,7 +149,6 @@ function HarnessLocationBody({
   agentInfo: AgentInfo | undefined;
   location: LocationConfig;
   supportsSetup: boolean;
-  /** The daemon can say what the agent keeps and clear its caches. */
   supportsStorage: boolean;
   onShown: (location: LocationConfig) => void;
 }) {
@@ -143,13 +156,12 @@ function HarnessLocationBody({
   const store = useAppStore();
   const revision = useAppState((s) => s.defaultsRevision[location.id] ?? 0);
   useEffect(() => onShown(location), [location, onShown]);
-  // Whether the agent is listed, not the listing itself: a new agents list (a reconnect) is not a reason to read again.
   const hasAgent = agentInfo !== undefined;
-  const [runtimeBusyKey, setRuntimeBusyKey] = useState<string | undefined>(undefined);
+  const [runtimeBusyKey, setRuntimeBusyKey] = useState<string | undefined>();
   const [runtimeProblem, setRuntimeProblem] = useState<
-    { kind: "conflict" } | { kind: "error"; reason?: string | undefined } | undefined
-  >(undefined);
-  const [copiedPath, setCopiedPath] = useState(false);
+    { kind: "conflict" } | { kind: "error"; reason?: string | undefined }
+  >();
+  const [copiedPath, flashCopied] = useCopiedFlag();
   const [defaultsAttempt, setDefaultsAttempt] = useState(0);
   const {
     snapshot,
@@ -163,15 +175,11 @@ function HarnessLocationBody({
   } = useAgentSetup(location.id, agentId, supportsSetup && hasAgent, () =>
     setRuntimeProblem(undefined),
   );
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  useEffect(() => () => clearTimeout(copyTimer.current), []);
 
   const patchRuntime = useCallback(
     async (patch: Record<string, AgentRuntimePatchValue>) => {
       if (snapshot === undefined || runtimeBusyKey !== undefined) return;
-      const key = Object.keys(patch)[0] ?? "*";
-      setRuntimeBusyKey(key);
+      setRuntimeBusyKey(Object.keys(patch)[0] ?? "*");
       setRuntimeProblem(undefined);
       try {
         const answer = await store.setAgentRuntimeSettings(
@@ -180,45 +188,38 @@ function HarnessLocationBody({
           patch,
           snapshot.runtime.revision,
         );
-        if (!mountedRef.current) return;
-        if (answer === undefined) return;
+        if (!mountedRef.current || answer === undefined) return;
         if (answer.saved) {
           supersede();
-          setSnapshot((prev) =>
-            prev === undefined
-              ? prev
-              : {
-                  ...prev,
-                  runtime: {
-                    ...prev.runtime,
-                    values: answer.values,
-                    overrides: answer.overrides,
-                    revision: answer.revision,
-                    fileError: undefined,
-                  },
+          setSnapshot(
+            (prev) =>
+              prev && {
+                ...prev,
+                runtime: {
+                  ...prev.runtime,
+                  values: answer.values,
+                  overrides: answer.overrides,
+                  revision: answer.revision,
+                  fileError: undefined,
                 },
+              },
           );
-          return;
-        }
-        if (answer.problem === "revision_conflict") {
+        } else if (answer.problem === "revision_conflict") {
           setRuntimeProblem({ kind: "conflict" });
-          return;
-        }
-        if (answer.problem === "file_corrupt") {
-          setSnapshot((prev) =>
-            prev === undefined
-              ? prev
-              : {
-                  ...prev,
-                  runtime: {
-                    ...prev.runtime,
-                    fileError: answer.message ?? prev.runtime.fileError ?? "",
-                  },
+        } else if (answer.problem === "file_corrupt") {
+          setSnapshot(
+            (prev) =>
+              prev && {
+                ...prev,
+                runtime: {
+                  ...prev.runtime,
+                  fileError: answer.message ?? prev.runtime.fileError ?? "",
                 },
+              },
           );
-          return;
+        } else {
+          setRuntimeProblem({ kind: "error", reason: answer.message });
         }
-        setRuntimeProblem({ kind: "error", reason: answer.message });
       } finally {
         if (mountedRef.current) setRuntimeBusyKey(undefined);
       }
@@ -227,10 +228,9 @@ function HarnessLocationBody({
   );
 
   const describeRuntime = useCallback(
-    (key: string): RuntimeFieldText | undefined => describeRuntimeField(agentId, key, t),
+    (key: string) => describeRuntimeField(agentId, key, t),
     [agentId, t],
   );
-
   const readDefaults = useCallback(
     (id: string) => store.readAgentDefaults(location.id, id),
     [store, location.id],
@@ -239,68 +239,37 @@ function HarnessLocationBody({
     (id: string, config: Record<string, string>) => store.setAgentDefaults(location.id, id, config),
     [store, location.id],
   );
-
-  const flashCopied = () => {
-    clearTimeout(copyTimer.current);
-    setCopiedPath(true);
-    copyTimer.current = setTimeout(() => setCopiedPath(false), 1500);
-  };
+  const noneLabel = t("settings.harness.host.none");
 
   return (
     <>
-      {!supportsSetup ? (
-        <StateBlock
-          size="inline"
-          align="start"
-          tone="away"
-          title={t("settings.harness.oldDaemon", { location: location.name })}
-          body={t("settings.harness.oldDaemonBody", { location: location.name })}
+      {snapshot === undefined ? (
+        <AgentSetupGate
+          supportsSetup={supportsSetup}
+          hasAgent={hasAgent}
+          agentName={agentName}
+          locationName={location.name}
+          loading={loading}
+          loadError={loadError}
+          onRetry={() => void fetchSetup({ forceRefresh: true, refreshUsage: true })}
         />
-      ) : agentInfo === undefined ? (
-        <StateBlock
-          size="inline"
-          align="start"
-          tone="away"
-          title={t("settings.harness.unavailable.notListed", {
-            agent: agentName,
-            location: location.name,
-          })}
-        />
-      ) : loading && snapshot === undefined ? (
-        <StateBlock
-          size="inline"
-          align="start"
-          tone="loading"
-          title={t("settings.harness.loading", { agent: agentName })}
-        />
-      ) : loadError !== undefined && snapshot === undefined ? (
-        <StateBlock
-          size="inline"
-          align="start"
-          tone="error"
-          title={t("settings.harness.loadFailed", { agent: agentName })}
-          reason={loadError}
-          action={{
-            label: t("blank.retry"),
-            onAction: () => void fetchSetup({ forceRefresh: true, refreshUsage: true }),
-          }}
-        />
-      ) : snapshot !== undefined ? (
+      ) : (
         <UnavailableBinary
           binary={snapshot.binary}
           agentId={agentId}
           agentName={agentName}
           locationName={location.name}
           action={{
-            label: refreshing
-              ? t("settings.harness.account.refreshing")
-              : t("settings.harness.account.refresh"),
-            onAction: () => {
-              if (!refreshing) void fetchSetup({ forceRefresh: true, refreshUsage: true });
-            },
+            label: t(
+              refreshing
+                ? "settings.harness.account.refreshing"
+                : "settings.harness.account.refresh",
+            ),
+            onAction: () =>
+              !refreshing && void fetchSetup({ forceRefresh: true, refreshUsage: true }),
           }}
         />
-      ) : null}
+      )}
 
       {agentInfo !== undefined ? (
         <PageGroup title={t("settings.harness.defaults.title")}>
@@ -383,7 +352,6 @@ function HarnessLocationBody({
               body={t("settings.harness.host.configFile.staleBody")}
             />
           ) : null}
-
           <PageRows>
             <PageRow
               label={t("settings.harness.host.binary")}
@@ -405,19 +373,11 @@ function HarnessLocationBody({
             />
             <PageRow
               label={t("settings.harness.host.allowEnv")}
-              description={
-                snapshot.environment.allowEnv.length > 0
-                  ? snapshot.environment.allowEnv.join(", ")
-                  : t("settings.harness.host.none")
-              }
+              description={snapshot.environment.allowEnv.join(", ") || noneLabel}
             />
             <PageRow
               label={t("settings.harness.host.envNames")}
-              description={
-                snapshot.environment.envNames.length > 0
-                  ? snapshot.environment.envNames.join(", ")
-                  : t("settings.harness.host.none")
-              }
+              description={snapshot.environment.envNames.join(", ") || noneLabel}
             />
             <PageRow
               label={t("settings.harness.host.configFile")}
@@ -439,15 +399,17 @@ function HarnessLocationBody({
               ) : (
                 <Button
                   data-variant="outline"
-                  onClick={() => {
+                  onClick={() =>
                     void store
                       .copyText(snapshot.environment.configFile.path)
-                      .then((ok) => ok && flashCopied());
-                  }}
+                      .then((ok) => ok && flashCopied())
+                  }
                 >
-                  {copiedPath
-                    ? t("settings.harness.account.copied")
-                    : t("settings.harness.host.configFile.copyPath")}
+                  {t(
+                    copiedPath
+                      ? "settings.harness.account.copied"
+                      : "settings.harness.host.configFile.copyPath",
+                  )}
                 </Button>
               )}
             </PageRow>
@@ -466,70 +428,6 @@ function HarnessLocationBody({
   );
 }
 
-type Translate = ReturnType<typeof useI18n>["t"];
-
-const binaryDescription = (snapshot: AgentSetupSnapshot, t: Translate): string => {
-  const { binary } = snapshot;
-  const parts: string[] = [t(`settings.harness.host.binary.${binary.source}`)];
-  if (binary.version !== undefined) parts.push(`v${binary.version}`);
-  if (binary.minVersion !== undefined) {
-    parts.push(t("settings.harness.host.binary.minVersion", { version: binary.minVersion }));
-  }
-  return parts.join(" · ");
-};
-
-const describeRuntimeField = (
-  agentId: string,
-  key: string,
-  t: Translate,
-): RuntimeFieldText | undefined => {
-  if (agentId === "claude") {
-    if (key === "warmStart") {
-      return {
-        title: t("settings.harness.runtime.field.claude.warmStart.title"),
-        description: t("settings.harness.runtime.field.claude.warmStart.description"),
-      };
-    }
-    if (key === "maxWarm") {
-      return {
-        title: t("settings.harness.runtime.field.claude.maxWarm.title"),
-        description: t("settings.harness.runtime.field.claude.maxWarm.description"),
-      };
-    }
-    if (key === "progressSummaries") {
-      return {
-        title: t("settings.harness.runtime.field.claude.progressSummaries.title"),
-        description: t("settings.harness.runtime.field.claude.progressSummaries.description"),
-      };
-    }
-  }
-  if (agentId === "agy") {
-    if (key === "sandbox") {
-      return {
-        title: t("settings.harness.runtime.field.agy.sandbox.title"),
-        description: t("settings.harness.runtime.field.agy.sandbox.description"),
-      };
-    }
-    if (key === "telemetry") {
-      return {
-        title: t("settings.harness.runtime.field.agy.telemetry.title"),
-        description: t("settings.harness.runtime.field.agy.telemetry.description"),
-      };
-    }
-    if (key === "skipPermissions") {
-      return {
-        title: t("settings.harness.runtime.field.agy.skipPermissions.title"),
-        description: t("settings.harness.runtime.field.agy.skipPermissions.description"),
-      };
-    }
-  }
-  return undefined;
-};
-
-/**
- * One agent's Session defaults. Saved only once it holds what was read: saving over a read that failed would replace
- * what is saved with the near-empty form. Exported for its tests.
- */
 export function HarnessDefaultsFields({
   agent,
   read,
@@ -561,31 +459,25 @@ export function HarnessDefaultsFields({
         if (defaults !== undefined) setConfig(defaults);
         else if (first) setUnread(true);
       },
-      () => {
-        if (current && first) setUnread(true);
-      },
+      () => current && first && setUnread(true),
     );
     return () => {
       current = false;
     };
   }, [read, agentId, revision]);
 
-  const save = async () => {
-    if (config === undefined || busy) return;
-    setBusy(true);
-    try {
-      setSaved((await onSave(agentId, config)) !== false);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <form
       data-slot="stack"
-      onSubmit={(event) => {
+      onSubmit={async (event) => {
         event.preventDefault();
-        void save();
+        if (config === undefined || busy) return;
+        setBusy(true);
+        try {
+          setSaved((await onSave(agentId, config)) !== false);
+        } finally {
+          setBusy(false);
+        }
       }}
     >
       {config !== undefined ? (

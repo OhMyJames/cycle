@@ -10,9 +10,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgySetupProvider } from "../../../apps/daemon/src/agent-setup.ts";
-import { createAgyDefinition } from "../../../apps/daemon/src/agy-agent.ts";
-import { ConfigSchema } from "../../../apps/daemon/src/config.ts";
+import { AgyConfigSchema, createAgyDefinition } from "../src/harness.ts";
+import { createAgySetupProvider } from "../src/host-setup.ts";
 import {
   ensureKeychain,
   type KeychainCommandRunner,
@@ -452,7 +451,7 @@ describe("agy-agent launch integrates ensureKeychain (CYC-327)", () => {
 
     const def = createAgyDefinition(
       {
-        config: ConfigSchema.parse({}),
+        config: { agy: AgyConfigSchema.parse({}) },
         dataDir,
         inherited: { PATH: "/usr/bin:/bin", HOME: hostHome },
         self: [
@@ -498,7 +497,7 @@ describe("agy-agent launch integrates ensureKeychain (CYC-327)", () => {
 
     const def = createAgyDefinition(
       {
-        config: ConfigSchema.parse({ agy: { home: customHome } }),
+        config: { agy: AgyConfigSchema.parse({ home: customHome }) },
         dataDir,
         inherited: { PATH: "/usr/bin:/bin", HOME: hostHome },
         self: [process.execPath, "-e", ""],
@@ -549,7 +548,7 @@ describe("agy-agent launch integrates ensureKeychain (CYC-327)", () => {
     writeFileSync(fakeBin, "#!/bin/sh\necho 1.5.17\n");
     chmodSync(fakeBin, 0o755);
     const setup = createAgySetupProvider({
-      config: ConfigSchema.parse({}).agy,
+      config: AgyConfigSchema.parse({}),
       dataDir: root,
       inherited: { PATH: "/usr/bin:/bin", HOME: "/Users/real-host" },
       env: () => ({ PATH: "/usr/bin:/bin", HOME: agyHome, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }),
@@ -604,7 +603,7 @@ describe("agy-agent launch integrates ensureKeychain (CYC-327)", () => {
     const wiredCalls: Array<{ home: string; hostHome: string | undefined }> = [];
     const def = createAgyDefinition(
       {
-        config: ConfigSchema.parse({ agy: { executable: defBin } }),
+        config: { agy: AgyConfigSchema.parse({ executable: defBin }) },
         dataDir: defData,
         inherited: { PATH: "/usr/bin:/bin", HOME: "/Users/real-host" },
         self: [process.execPath, "-e", ""],

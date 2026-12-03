@@ -19,63 +19,42 @@ import { LOCATION_STATE, StatusDot } from "./status.tsx";
 import { Tip } from "./tip.tsx";
 import { WorkspaceSwitcher } from "./workspace-switcher.tsx";
 
-/** The sidebar's top global actions: new session, search, Connectors, and Loop Overview (CYC-533). */
 export type SidebarActionsProps = {
   locations: LocationConfig[];
   status: Record<string, LocationStatus>;
   onNewSession: () => void;
   onSearch: () => void;
-  /** Opens the Connectors page: what the daemons keep for every agent. */
   onConnectors?: () => void;
-  /** Opens the Loop Overview: cross-project Notices and all Loop Projects. */
   onLoop?: () => void;
-  /** True while the main area shows the Loop Overview. */
   loopOverviewActive?: boolean;
-  /** How many Loop Notices currently need the person, for the badge on the Loop action. */
   loopNoticeCount?: number;
 };
 
-/** What the sidebar shows under its global actions: the workspace switcher, its Loop views, and the sessions. */
 export type SessionsNavProps = {
   locations: LocationConfig[];
   status: Record<string, LocationStatus>;
-  /** Every workspace, and the one shown (sessions.ts). */
   workspaces: readonly Workspace[];
   current: Workspace | undefined;
-  /** What the other workspaces have, for the switcher's badge. */
   elsewhere: Elsewhere;
   onChooseWorkspace: (workspaceKey: string) => void;
-  /** The Loop Project matched to `current` by git repo, if any (CYC-533). */
   loopProject?: LoopProjectInfo | undefined;
-  /** True when the Loop server was seen before and is currently unreachable. */
   loopAway?: boolean | undefined;
-  /** Which project-level Loop view is open for `loopProject`, if any. */
   activeProjectTab?: LoopProjectTab | undefined;
   onOpenProjectTab?: ((tab: LoopProjectTab) => void) | undefined;
-  /** What is shown, grouped and ordered (sessions.ts): the sessions of the current workspace. */
   list: SessionList;
-  /** The open session, by its `sessionKey`. */
   selected: string | undefined;
-  /** The locations that are not connected, whose sessions are shown greyed. */
   away: ReadonlyMap<string, Away>;
   showArchived: boolean;
-  /** The pinned sessions, by `sessionKey` (pins.ts). */
   pinned: ReadonlySet<string>;
   onSelectSession: (session: SessionSummary) => void;
-  /** What a row's own controls ask: pin, archive, delete. */
   onSessionAction: (session: SessionSummary, action: RowAction) => void;
   onConnectLocation: (locationId: string) => void;
   onToggleArchived: () => void;
   onShowAll: () => void;
-  /**
-   * Whether the shown workspace's folder is trusted (docs/protocol.md §8 "信任文件夹"): absent when its daemon cannot say,
-   * or has not yet. With it, a menu beside the switcher offers to change it.
-   */
   trust?: boolean | null | undefined;
   onTrust?: (trusted: boolean) => void;
 };
 
-/** How the shortcut modifier is written here: ⌘ on a Mac, Ctrl+ elsewhere. */
 export const MOD = /Mac/.test(globalThis.navigator?.userAgent ?? "") ? "⌘" : "Ctrl+";
 
 export function SidebarActions(props: SidebarActionsProps) {
@@ -152,7 +131,7 @@ export function SessionsNav(props: SessionsNavProps) {
   const loopAway = props.loopAway === true;
   return (
     <>
-      {/* Below the actions, above the list it chooses: the switcher names what the list shows. */}
+      {}
       <div data-slot="location-bar">
         <WorkspaceSwitcher
           workspaces={props.workspaces}
@@ -162,7 +141,7 @@ export function SessionsNav(props: SessionsNavProps) {
           status={props.status}
           onChoose={props.onChooseWorkspace}
         />
-        {/* What can be done with the folder that is shown. The locations themselves are in Settings. */}
+        {}
         {props.trust !== undefined && props.onTrust !== undefined ? (
           <Menu
             onAction={(value) => {
@@ -251,7 +230,7 @@ export function SessionsNav(props: SessionsNavProps) {
           </span>
         );
       })}
-      {/* Only the list scrolls: what is above it and the footer stay where the hand expects them. */}
+      {}
       <div data-slot="sidebar-scroll">
         {props.list.order.length > 0 ? (
           <SessionListView

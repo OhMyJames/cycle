@@ -1,212 +1,176 @@
-import {
-  CycleErrorCode,
-  PLUGINS_PAGE_DEFAULT,
-  type Plugin,
-  type PluginFailureReason,
-  PluginFailureReasonSchema,
-  type PluginSource,
-  type SessionPluginLoad,
-} from "@cycle/protocol";
+import type {
+  BuiltinBundle,
+  PluginProvider,
+  ProviderPlugin,
+  ProviderServer,
+  ProviderSnapshot,
+  ProviderSource,
+} from "@cycle/harness";
+import * as P from "@cycle/protocol";
+import { HOST_EXTENSIONS_MARKETPLACE, type HostExtensionBundle } from "./builtin-plugins.ts";
 import type { ConnectorService, PluginServerSpec } from "./connectors/service.ts";
+import type { CycleDb } from "./db.ts";
 import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
 
-/**
- * Plugins (docs/protocol.md §15, note 2026-11-23-plugins-are-the-agents-their-mcp-is-cycles). They are each agent's
- * own: an agent that has them gives a `PluginProvider`, which is that agent's machinery in words any agent's plugins
- * can be said in. The daemon keeps no list of its own: it asks, remembers the answer for a while, and makes the
- * connectors that stand for the http servers plugins bring.
- */
-
-export type ProviderSource = Omit<PluginSource, "agentId">;
-
-export type ProviderServer = {
-  /** As the plugin names it. */
-  name: string;
-  /** As the agent's sessions name it: what a server given to a session is called to stand in for it. */
-  agentName: string;
-  /** Present when it is a plain http server, which Cycle's gateway can serve in the agent's place. */
-  http?: { url: string; headers: Record<string, string> };
+export type {
+  BuiltinBundle,
+  PluginProvider,
+  ProviderPlugin,
+  ProviderServer,
+  ProviderSnapshot,
+  ProviderSource,
 };
 
-export type ProviderPlugin = Omit<Plugin, "agentId" | "servers" | "builtin" | "icon"> & {
-  servers?: ProviderServer[];
-};
-
-/**
- * What ships with Cycle (packages/clawdot-plugins): a marketplace `root` of plugins, each in its own `dir` and in
- * Claude's layout, which Claude and Codex read as they are and agy converts as it installs.
- */
-export type BuiltinBundle = {
-  root: string;
-  marketplace: string;
-  plugins: { name: string; version: string; dir: string; icon?: string }[];
-};
-
-export type ProviderSnapshot = {
-  sources: ProviderSource[];
-  installed: ProviderPlugin[];
-  /** What can be installed, the installed ones among them. */
-  available: ProviderPlugin[];
-};
-
-/**
- * An agent's plugin machinery. A method that fails throws an error with a `reason` (one of protocol.md §15's words)
- * and, for a person, a `detail`.
- */
-export interface PluginProvider {
-  snapshot(): Promise<ProviderSnapshot>;
-  /** What is installed only, without asking any source: quick enough to ask as an agent starts. */
-  installed(): Promise<ProviderPlugin[]>;
-  /** False when this agent's plugins never expose HTTP MCP servers for `ConnectorService` to proxy. Default true. */
-  readonly hasServers?: boolean;
-  install(id: string): Promise<void>;
-  uninstall(id: string): Promise<void>;
-  update(id: string): Promise<{ updated: boolean }>;
-  setEnabled(id: string, enabled: boolean): Promise<void>;
-  /** Returns the id of the source added. */
-  addSource(location: string): Promise<string>;
-  removeSource(id: string): Promise<void>;
-  refreshSource(id?: string): Promise<void>;
-  /**
-   * Makes what ships with Cycle installed, and newer when Cycle is: nothing the person turned off is turned on, and
-   * what is there already is not asked again. Absent: the agent has none.
-   */
-  ensureBuiltin?(bundle: BuiltinBundle): Promise<void>;
-  /**
-   * For an agent that loads a plugin only once it is installed (Codex): makes the session plugins installed and newer
-   * when Cycle is, and turned off, so the person's own sessions never load them; a session that asks for one turns it on
-   * for itself. Throws when it could not. Absent: the agent loads a session plugin from its folder.
-   */
-  ensureSession?(bundle: BuiltinBundle): Promise<void>;
-}
-
-/** How long an agent's answer is believed before it is asked again. Every change made here asks again at once. */
 const SNAPSHOT_MS = 60_000;
+const SNAPSHOT_NS = "plugin_snapshots";
 
-type View = { sources: PluginSource[]; installed: Plugin[]; available: Plugin[] };
+type View = { sources: P.PluginSource[]; installed: P.Plugin[]; available: P.Plugin[] };
+type CachedSnapshot = { at: number; snapshot: ProviderSnapshot };
 
 const failure = (error: unknown): RpcError => {
   if (error instanceof RpcError) return error;
   const given = (error as { reason?: unknown; detail?: unknown } | null) ?? {};
-  const parsed = PluginFailureReasonSchema.safeParse(given.reason);
-  const reason: PluginFailureReason = parsed.success ? parsed.data : "failed";
-  const detail = typeof given.detail === "string" && given.detail !== "" ? given.detail : undefined;
-  return new RpcError(CycleErrorCode.PluginFailed, "The agent's plugins could not do that", {
+  const parsed = P.PluginFailureReasonSchema.safeParse(given.reason);
+  const reason: P.PluginFailureReason = parsed.success ? parsed.data : "failed";
+  const detail = typeof given.detail === "string" && given.detail ? { detail: given.detail } : {};
+  return new RpcError(P.CycleErrorCode.PluginFailed, "The agent's plugins could not do that", {
     reason,
-    ...(detail !== undefined ? { detail } : {}),
+    ...detail,
   });
 };
 
 export class PluginService {
+  readonly #db: CycleDb | undefined;
   readonly #providers: ReadonlyMap<string, PluginProvider>;
   readonly #connectors: ConnectorService;
   readonly #onChanged: (agentId: string) => void;
   readonly #now: () => number;
   readonly #builtin: BuiltinBundle | undefined;
+  readonly #extensions: HostExtensionBundle | undefined;
   readonly #warn: ((agentId: string, error: unknown) => void) | undefined;
-  /** Each agent's last making-it-so that worked or is under way. */
   readonly #builtins = new Map<string, Promise<void>>();
   readonly #session: BuiltinBundle | undefined;
+  readonly #snapshots = new Map<string, CachedSnapshot>();
   readonly #views = new Map<string, { at: number; view: Promise<View> }>();
-  /** When each agent's connectors were last made what is installed, apart from a view being read. */
+  readonly #refreshing = new Set<string>();
   readonly #syncedAt = new Map<string, number>();
-  /** The last change queued for each agent: its machinery writes its own files, one writer at a time. */
   readonly #queues = new Map<string, Promise<unknown>>();
+  #sharedConnectorIds = new Map<string, Map<string, string>>();
 
-  constructor(options: {
+  constructor(opts: {
+    db?: CycleDb;
     providers: ReadonlyMap<string, PluginProvider>;
     connectors: ConnectorService;
     onChanged: (agentId: string) => void;
     now?: () => number;
-    /** What ships with Cycle, installed for every agent that can without being asked. */
     builtin?: BuiltinBundle;
-    /** The session plugins: loaded only into a session that names them, never shown or changed as the person's. */
     session?: BuiltinBundle;
-    /** Told when making it so failed: it is tried again before the agent next starts. */
+    extensions?: HostExtensionBundle;
     warn?: (agentId: string, error: unknown) => void;
   }) {
-    this.#builtin = options.builtin;
-    this.#session = options.session;
-    this.#warn = options.warn;
-    this.#providers = options.providers;
-    this.#connectors = options.connectors;
-    this.#onChanged = options.onChanged;
-    this.#now = options.now ?? Date.now;
+    this.#db = opts.db;
+    this.#builtin = opts.builtin;
+    this.#session = opts.session;
+    this.#extensions = opts.extensions;
+    this.#warn = opts.warn;
+    this.#providers = opts.providers;
+    this.#connectors = opts.connectors;
+    this.#onChanged = opts.onChanged;
+    this.#now = opts.now ?? Date.now;
+    for (const r of this.#db?.hostList(SNAPSHOT_NS) ?? []) {
+      if (!this.#providers.has(r.key)) continue;
+      try {
+        const p = JSON.parse(r.valueJson) as CachedSnapshot;
+        const s = p?.snapshot;
+        if (
+          typeof p?.at === "number" &&
+          Array.isArray(s?.sources) &&
+          Array.isArray(s?.installed) &&
+          Array.isArray(s?.available)
+        )
+          this.#snapshots.set(r.key, p);
+      } catch {}
+    }
   }
 
-  /** The agents that have plugins. */
-  agents(): string[] {
-    return [...this.#providers.keys()];
+  agents = (): string[] => [...this.#providers.keys()];
+  hasSessionPlugins = (): boolean =>
+    (this.#session?.plugins.length ?? 0) > 0 || (this.#extensions?.plugins.length ?? 0) > 0;
+
+  async syncExtensions(): Promise<void> {
+    if (!this.#extensions?.servers.length) return;
+    this.#sharedConnectorIds = await this.#connectors.syncPlugins(
+      "cycle",
+      this.#extensions.servers,
+    );
   }
 
   #provider(agentId: string): PluginProvider {
-    const provider = this.#providers.get(agentId);
-    if (provider === undefined) {
-      throw new RpcError(RESOURCE_NOT_FOUND, "This agent has no plugins", { agentId });
-    }
-    return provider;
+    const p = this.#providers.get(agentId);
+    if (!p) throw new RpcError(RESOURCE_NOT_FOUND, "This agent has no plugins", { agentId });
+    return p;
   }
 
-  /** The http servers of what is installed become connectors, switched as their plugin is. */
-  #sync(agentId: string, installed: readonly ProviderPlugin[]) {
+  #saveSnapshot(agentId: string, snapshot: ProviderSnapshot, at = this.#now()): void {
+    const entry: CachedSnapshot = { at, snapshot };
+    this.#snapshots.set(agentId, entry);
+    this.#db?.hostSet(SNAPSHOT_NS, agentId, JSON.stringify(entry));
+  }
+
+  #invalidate(agentId: string): void {
+    this.#views.delete(agentId);
+    this.#snapshots.delete(agentId);
+    this.#db?.hostDelete(SNAPSHOT_NS, agentId);
+  }
+
+  async #sync(agentId: string, installed: readonly ProviderPlugin[]) {
     const specs: PluginServerSpec[] = [];
-    for (const plugin of installed) {
-      for (const server of plugin.servers ?? []) {
-        if (server.http === undefined) continue;
+    for (const pl of installed) {
+      if (this.#extensions && pl.sourceId === HOST_EXTENSIONS_MARKETPLACE) continue;
+      for (const sv of pl.servers ?? []) {
+        if (!sv.http) continue;
         specs.push({
-          pluginId: plugin.id,
-          pluginName: plugin.name,
-          enabled: plugin.enabled === true,
-          server: server.name,
-          agentName: server.agentName,
-          url: server.http.url,
-          headers: server.http.headers,
+          pluginId: pl.id,
+          pluginName: pl.name,
+          enabled: pl.enabled === true,
+          server: sv.name,
+          agentName: sv.agentName,
+          url: sv.http.url,
+          headers: sv.http.headers,
         });
       }
     }
-    return this.#connectors.syncPlugins(agentId, specs);
+    const made = await this.#connectors.syncPlugins(agentId, specs);
+    for (const [id, map] of this.#sharedConnectorIds) if (!made.has(id)) made.set(id, map);
+    return made;
   }
 
-  /**
-   * What ships with Cycle is installed for each agent that has plugins: quietly, as one change among the agent's
-   * others. Once done it is not done again until the daemon restarts; a failure (the agent not installed yet, no
-   * network) is not kept, so the next call tries again. It is never an error for the caller.
-   */
   ensureBuiltin(agentId: string): Promise<void> {
-    const bundle = this.#builtin;
-    const provider = this.#providers.get(agentId);
-    if (bundle === undefined || provider?.ensureBuiltin === undefined) return Promise.resolve();
-    const held = this.#builtins.get(agentId);
-    if (held !== undefined) return held;
-    const run = this.#change(agentId, (p) => p.ensureBuiltin?.(bundle) ?? Promise.resolve()).catch(
-      (error) => {
-        this.#builtins.delete(agentId);
-        this.#warn?.(agentId, error);
-      },
+    const bundles = [this.#builtin, this.#extensions].filter(
+      (b): b is BuiltinBundle => b !== undefined,
     );
+    const provider = this.#providers.get(agentId);
+    if (!bundles.length || !provider?.ensureBuiltin) return Promise.resolve();
+    const held = this.#builtins.get(agentId);
+    if (held) return held;
+    const run = this.#change(agentId, async (p) => {
+      for (const b of bundles) await p.ensureBuiltin?.(b);
+    }).catch((e) => {
+      this.#builtins.delete(agentId);
+      this.#warn?.(agentId, e);
+    });
     this.#builtins.set(agentId, run);
     return run;
   }
 
-  /** Every agent's, in the background. */
-  ensureBuiltins(): Promise<void> {
-    return Promise.all(this.agents().map((agentId) => this.ensureBuiltin(agentId))).then(
-      () => undefined,
-    );
-  }
+  ensureBuiltins = (): Promise<void> =>
+    Promise.all(this.agents().map((id) => this.ensureBuiltin(id))).then(() => undefined);
 
-  /**
-   * Before an agent starts: its plugins' connectors are made what is installed now, since a plugin can change without
-   * anyone having looked (the agent updating one itself, a change made outside Cycle). Not asked again when the answer
-   * is fresh; never in the way of the agent starting (it gives up after `withinMs`, and a failure is not one of the
-   * session's).
-   */
   async beforeAgentStarts(agentId: string, withinMs = 3_000): Promise<void> {
     const provider = this.#providers.get(agentId);
-    if (provider === undefined) return;
-    // Not waited for beyond `withinMs` like the rest: an agent is never kept from starting by it.
+    if (!provider) return;
     const built = this.ensureBuiltin(agentId);
-    const held = this.#views.get(agentId);
+    const held = this.#views.get(agentId) ?? this.#snapshots.get(agentId);
     const fresh = Math.max(
       held?.at ?? Number.NEGATIVE_INFINITY,
       this.#syncedAt.get(agentId) ?? Number.NEGATIVE_INFINITY,
@@ -214,62 +178,52 @@ export class PluginService {
     if (this.#now() - fresh < SNAPSHOT_MS) return;
     const run = (async () => {
       await built;
-      if (provider.hasServers === false) {
-        this.#syncedAt.set(agentId, this.#now());
-        return;
-      }
-      const installed = await provider.installed();
-      await this.#sync(agentId, installed);
+      if (provider.hasServers !== false) await this.#sync(agentId, await provider.installed());
       this.#syncedAt.set(agentId, this.#now());
     })().catch(() => undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
       run,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, withinMs);
+      new Promise<void>((r) => {
+        timer = setTimeout(r, withinMs);
       }),
     ]);
     clearTimeout(timer);
   }
 
-  /**
-   * The session plugins a session asked for, as an agent is told of them (docs/protocol.md §6 "会话插件"). Throws, naming
-   * it, when one is not shipped here: a session never starts without what it asked for.
-   */
-  sessionPlugins(names: readonly string[]): SessionPluginLoad[] {
-    const bundle = this.#session;
+  sessionPlugins(names: readonly string[]): P.SessionPluginLoad[] {
     return names.map((name) => {
-      const plugin = bundle?.plugins.find((p) => p.name === name);
-      if (bundle === undefined || plugin === undefined)
-        throw new RpcError(INVALID_PARAMS, `This daemon has no session plugin named ${name}`, {
-          reason: "unknown_plugin",
-          name,
-        });
-      return { name, dir: plugin.dir, marketplace: bundle.marketplace };
+      for (const b of [this.#session, this.#extensions]) {
+        const pl = b?.plugins.find((p) => p.name === name);
+        if (b && pl) return { name, dir: pl.dir, marketplace: b.marketplace };
+      }
+      throw new RpcError(INVALID_PARAMS, `This daemon has no session plugin named ${name}`, {
+        reason: "unknown_plugin",
+        name,
+      });
     });
   }
 
-  /** Whether this daemon ships any session plugins (the `sessionPlugins` capability). */
-  hasSessionPlugins(): boolean {
-    return (this.#session?.plugins.length ?? 0) > 0;
+  sessionLoadsFor(names?: readonly string[]): P.SessionPluginLoad[] {
+    const explicit = names ? this.sessionPlugins(names) : [];
+    if (!this.#extensions) return explicit;
+    const seen = new Set(explicit.map((p) => p.name));
+    const mp = this.#extensions.marketplace;
+    const shared = this.#extensions.plugins
+      .filter((p) => !seen.has(p.name))
+      .map((p) => ({ name: p.name, dir: p.dir, marketplace: mp }));
+    return [...explicit, ...shared];
   }
 
-  /**
-   * Before each start of a session that loads session plugins, for an agent that needs them installed: they are made
-   * installed, of this Cycle's version and off, each time (something outside Cycle may have changed them since); a
-   * failure is the session's (it throws). One change at a time with the agent's others; the person is not told, as
-   * nothing they see changes.
-   */
-  prepareSession(agentId: string): Promise<void> {
-    const bundle = this.#session;
-    const provider = this.#providers.get(agentId);
+  async prepareSession(agentId: string): Promise<void> {
+    if (this.#extensions) await this.ensureBuiltin(agentId);
+    const [bundle, provider] = [this.#session, this.#providers.get(agentId)];
     const ensure = provider?.ensureSession?.bind(provider);
-    if (bundle === undefined || ensure === undefined) return Promise.resolve();
-    const previous = this.#queues.get(agentId) ?? Promise.resolve();
-    const run = previous
+    if (!bundle || !ensure) return;
+    const run = (this.#queues.get(agentId) ?? Promise.resolve())
       .then(() => ensure(bundle))
-      .catch((error: unknown) => {
-        throw failure(error);
+      .catch((e: unknown) => {
+        throw failure(e);
       });
     const settled = run.then(
       () => undefined,
@@ -282,151 +236,184 @@ export class PluginService {
     return run;
   }
 
-  /** A source or plugin of the session plugins: not the person's to see or change. */
-  #hidden(id: string): boolean {
-    const marketplace = this.#session?.marketplace;
-    return marketplace !== undefined && (id === marketplace || id.endsWith(`@${marketplace}`));
-  }
+  #hidden = (id: string): boolean => {
+    const m = this.#session?.marketplace;
+    return m !== undefined && (id === m || id.endsWith(`@${m}`));
+  };
 
   #refuseHidden(id: string | undefined): void {
     if (id !== undefined && this.#hidden(id))
       throw new RpcError(RESOURCE_NOT_FOUND, "No such plugin", { id });
   }
 
-  /**
-   * The shipped plugin this is, if it is one: by its id (`name@marketplace` in an agent with marketplaces, the name in
-   * one without), so a plugin of the same name from another source is not taken for it.
-   */
-  #shipped(plugin: { id: string; name: string }): BuiltinBundle["plugins"][number] | undefined {
-    const bundle = this.#builtin;
-    return bundle?.plugins.find(
-      (p) => plugin.id === p.name || plugin.id === `${p.name}@${bundle.marketplace}`,
-    );
+  #shipped(pl: { id: string; name: string }): BuiltinBundle["plugins"][number] | undefined {
+    for (const b of [this.#builtin, this.#extensions]) {
+      const hit = b?.plugins.find(
+        (p) => pl.id === p.name || pl.id === `${p.name}@${b.marketplace}`,
+      );
+      if (hit) return hit;
+    }
+    return undefined;
   }
 
-  async #load(agentId: string): Promise<View> {
-    let snapshot: ProviderSnapshot;
-    try {
-      snapshot = await this.#provider(agentId).snapshot();
-    } catch (error) {
-      throw failure(error);
-    }
-    // The session plugins are the loop's, loaded by the sessions that ask: the person neither sees nor changes them.
-    const shown = (plugin: ProviderPlugin) =>
-      !this.#hidden(plugin.id) && !this.#hidden(plugin.sourceId);
-    snapshot = {
-      sources: snapshot.sources.filter((source) => !this.#hidden(source.id)),
-      installed: snapshot.installed.filter(shown),
-      available: snapshot.available.filter(shown),
+  async #toView(agentId: string, raw: ProviderSnapshot): Promise<View> {
+    const shown = (p: ProviderPlugin) => !this.#hidden(p.id) && !this.#hidden(p.sourceId);
+    const snap: ProviderSnapshot = {
+      sources: raw.sources.filter((s) => !this.#hidden(s.id)),
+      installed: raw.installed.filter(shown),
+      available: raw.available.filter(shown),
     };
-    const made = await this.#sync(agentId, snapshot.installed);
-    const view = (plugin: ProviderPlugin): Plugin => {
-      const { servers, ...rest } = plugin;
-      const shipped = this.#shipped(plugin);
-      const builtin =
-        shipped !== undefined
-          ? {
-              builtin: true as const,
-              ...(shipped.icon !== undefined ? { icon: shipped.icon } : {}),
-            }
-          : {};
-      if (servers === undefined) return { ...rest, ...builtin, agentId };
-      return {
-        ...rest,
-        ...builtin,
-        agentId,
-        servers: servers.map((server) => {
-          const connectorId = made.get(plugin.id)?.get(server.name);
-          return connectorId !== undefined
-            ? { name: server.name, by: "cycle" as const, connectorId }
-            : { name: server.name, by: "agent" as const };
-        }),
-      };
+    const made = await this.#sync(agentId, snap.installed);
+    this.#syncedAt.set(agentId, this.#now());
+    const view = (pl: ProviderPlugin): P.Plugin => {
+      const { servers, ...rest } = pl;
+      const sh = this.#shipped(pl);
+      const builtin = sh ? { builtin: true as const, ...(sh.icon ? { icon: sh.icon } : {}) } : {};
+      if (!servers) return { ...rest, ...builtin, agentId };
+      const mapped = servers.map((sv) => {
+        const cid = made.get(pl.id)?.get(sv.name);
+        return cid
+          ? { name: sv.name, by: "cycle" as const, connectorId: cid }
+          : { name: sv.name, by: "agent" as const };
+      });
+      return { ...rest, ...builtin, agentId, servers: mapped };
     };
-    const order = new Map(snapshot.sources.map((source, at) => [source.id, at]));
-    const available = snapshot.available.map(view).sort((a, b) => {
-      const bySource = (order.get(a.sourceId) ?? 0) - (order.get(b.sourceId) ?? 0);
-      return bySource !== 0 ? bySource : a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
-    });
+    const order = new Map(snap.sources.map((s, at) => [s.id, at]));
     return {
-      sources: snapshot.sources.map((source) => ({ ...source, agentId })),
-      installed: snapshot.installed.map(view).sort((a, b) => a.name.localeCompare(b.name)),
-      available,
+      sources: snap.sources.map((s) => ({ ...s, agentId })),
+      installed: snap.installed.map(view).sort((a, b) => a.name.localeCompare(b.name)),
+      available: snap.available.map(view).sort((a, b) => {
+        const d = (order.get(a.sourceId) ?? 0) - (order.get(b.sourceId) ?? 0);
+        return d !== 0 ? d : a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+      }),
     };
+  }
+
+  async #fetchView(agentId: string): Promise<View> {
+    let raw: ProviderSnapshot;
+    try {
+      raw = await this.#provider(agentId).snapshot();
+    } catch (e) {
+      throw failure(e);
+    }
+    this.#saveSnapshot(agentId, raw);
+    return this.#toView(agentId, raw);
+  }
+
+  #refreshBg(agentId: string): void {
+    const p = this.#providers.get(agentId);
+    if (this.#refreshing.has(agentId) || this.#queues.has(agentId) || !p || p.hasServers === false)
+      return;
+    this.#refreshing.add(agentId);
+    const prevJson = JSON.stringify(this.#snapshots.get(agentId)?.snapshot);
+    void p
+      .snapshot()
+      .then(async (next) => {
+        if (this.#queues.has(agentId)) return;
+        const at = this.#now();
+        this.#saveSnapshot(agentId, next, at);
+        const view = this.#toView(agentId, next);
+        this.#views.set(agentId, { at, view });
+        await view;
+        if (JSON.stringify(next) !== prevJson) this.#onChanged(agentId);
+      })
+      .catch(() => undefined)
+      .finally(() => this.#refreshing.delete(agentId));
   }
 
   #view(agentId: string): Promise<View> {
+    this.#provider(agentId);
     const held = this.#views.get(agentId);
-    if (held !== undefined && this.#now() - held.at < SNAPSHOT_MS) return held.view;
-    const view = this.#load(agentId);
+    if (held && this.#now() - held.at < SNAPSHOT_MS) return held.view;
+    const persisted = this.#snapshots.get(agentId);
+    if (persisted) {
+      const view = this.#toView(agentId, persisted.snapshot);
+      this.#views.set(agentId, { at: persisted.at, view });
+      if (this.#now() - persisted.at >= SNAPSHOT_MS) this.#refreshBg(agentId);
+      return view;
+    }
+    const view = this.#fetchView(agentId);
     const entry = { at: this.#now(), view };
     this.#views.set(agentId, entry);
-    // An answer that failed is not kept.
     view.catch(() => {
       if (this.#views.get(agentId) === entry) this.#views.delete(agentId);
     });
     return view;
   }
 
-  /** One change at a time for an agent; then what it has is asked again and everyone is told. */
-  #change<T>(agentId: string, run: (provider: PluginProvider) => Promise<T>): Promise<T> {
+  #change<T>(
+    agentId: string,
+    run: (p: PluginProvider) => Promise<T>,
+    patchSnap?: (s: ProviderSnapshot) => ProviderSnapshot | undefined,
+  ): Promise<T> {
     const provider = this.#provider(agentId);
-    const previous = this.#queues.get(agentId) ?? Promise.resolve();
-    const result = previous.then(async () => {
+    const prev = this.#queues.get(agentId) ?? Promise.resolve();
+    let patched = false;
+    const res = prev.then(async () => {
       try {
-        return await run(provider);
-      } catch (error) {
-        throw failure(error);
-      } finally {
-        // Asked again whether it worked or not: a change that failed halfway is seen as it is.
-        this.#views.delete(agentId);
+        const out = await run(provider);
+        const nextSnap = patchSnap
+          ? patchSnap(this.#snapshots.get(agentId)?.snapshot as ProviderSnapshot)
+          : undefined;
+        if (this.#snapshots.has(agentId) && nextSnap) {
+          patched = true;
+          const at = this.#now();
+          this.#saveSnapshot(agentId, nextSnap, at);
+          const view = this.#toView(agentId, nextSnap);
+          this.#views.set(agentId, { at, view });
+          await view;
+        } else {
+          this.#invalidate(agentId);
+        }
+        return out;
+      } catch (e) {
+        this.#invalidate(agentId);
+        throw failure(e);
       }
     });
-    const again =
-      provider.hasServers === false
-        ? () => undefined
-        : () => this.#view(agentId).catch(() => undefined);
-    const settled = result.then(again, again);
+    const again = () =>
+      patched || provider.hasServers === false
+        ? undefined
+        : this.#view(agentId).catch(() => undefined);
+    const settled = res.then(again, again);
     this.#queues.set(agentId, settled);
     void settled.then(() => {
       if (this.#queues.get(agentId) === settled) this.#queues.delete(agentId);
+      this.#onChanged(agentId);
     });
-    // Told once what it has was asked again, whether the change worked or not: one that failed halfway (a timeout
-    // after the agent had already written it) is seen as it is, and its connectors are there.
-    void settled.then(() => this.#onChanged(agentId));
-    return result;
+    return res;
   }
 
-  async #installed(agentId: string, id: string): Promise<Plugin> {
-    const plugin = (await this.#view(agentId)).installed.find((p) => p.id === id);
-    if (plugin === undefined) throw new RpcError(RESOURCE_NOT_FOUND, "No such plugin", { id });
-    return plugin;
+  async #installed(agentId: string, id: string): Promise<P.Plugin> {
+    const pl = (await this.#view(agentId)).installed.find((p) => p.id === id);
+    if (!pl) throw new RpcError(RESOURCE_NOT_FOUND, "No such plugin", { id });
+    return pl;
   }
 
-  async list(agentId: string): Promise<{ sources: PluginSource[]; plugins: Plugin[] }> {
-    const view = await this.#view(agentId);
-    return { sources: view.sources, plugins: view.installed };
-  }
+  list = async (agentId: string): Promise<{ sources: P.PluginSource[]; plugins: P.Plugin[] }> => {
+    const v = await this.#view(agentId);
+    return { sources: v.sources, plugins: v.installed };
+  };
 
-  async available(params: {
+  async available(p: {
     agentId: string;
     sourceId?: string | undefined;
     query?: string | undefined;
     cursor?: string | undefined;
     limit?: number | undefined;
-  }): Promise<{ plugins: Plugin[]; nextCursor?: string; total: number }> {
-    const view = await this.#view(params.agentId);
-    const query = params.query?.trim().toLowerCase() ?? "";
+  }) {
+    const view = await this.#view(p.agentId);
+    const q = p.query?.trim().toLowerCase() ?? "";
     const found = view.available.filter(
-      (plugin) =>
-        (params.sourceId === undefined || plugin.sourceId === params.sourceId) &&
-        (query === "" ||
-          plugin.name.toLowerCase().includes(query) ||
-          (plugin.description?.toLowerCase().includes(query) ?? false)),
+      (x) =>
+        (p.sourceId === undefined || x.sourceId === p.sourceId) &&
+        (!q ||
+          x.name.toLowerCase().includes(q) ||
+          (x.description?.toLowerCase().includes(q) ?? false)),
     );
-    const parsed = Number.parseInt(params.cursor ?? "0", 10);
+    const parsed = Number.parseInt(p.cursor ?? "0", 10);
     const from = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
-    const to = from + (params.limit ?? PLUGINS_PAGE_DEFAULT);
+    const to = from + (p.limit ?? P.PLUGINS_PAGE_DEFAULT);
     return {
       plugins: found.slice(from, to),
       ...(to < found.length ? { nextCursor: String(to) } : {}),
@@ -434,57 +421,76 @@ export class PluginService {
     };
   }
 
-  async install(agentId: string, id: string): Promise<Plugin> {
+  async install(agentId: string, id: string): Promise<P.Plugin> {
     this.#refuseHidden(id);
-    await this.#change(agentId, (provider) => provider.install(id));
+    await this.#change(agentId, (p) => p.install(id));
     return this.#installed(agentId, id);
   }
 
   async uninstall(agentId: string, id: string): Promise<void> {
     this.#refuseHidden(id);
-    // Refused only for what is known to ship with Cycle: anything else goes to the agent, as it always did.
-    const known = (await this.#view(agentId).catch(() => undefined))?.installed.find(
-      (plugin) => plugin.id === id,
-    );
-    if (known?.builtin === true) {
-      throw new RpcError(CycleErrorCode.PluginFailed, "The agent's plugins could not do that", {
+    if (
+      (await this.#view(agentId).catch(() => undefined))?.installed.find((p) => p.id === id)
+        ?.builtin
+    ) {
+      const detail = "A plugin that comes with Cycle can be turned off, not uninstalled";
+      throw new RpcError(P.CycleErrorCode.PluginFailed, "The agent's plugins could not do that", {
         reason: "failed",
-        detail: "A plugin that comes with Cycle can be turned off, not uninstalled",
+        detail,
       });
     }
-    await this.#change(agentId, (provider) => provider.uninstall(id));
-    // Its connectors go with it: asked again now, not when someone next looks.
-    await this.#view(agentId).catch(() => undefined);
+    await this.#change(
+      agentId,
+      (p) => p.uninstall(id),
+      (s) => ({
+        sources: s.sources,
+        installed: s.installed.filter((p) => p.id !== id),
+        available: s.available.map((p) =>
+          p.id === id ? { ...p, installed: false, enabled: undefined } : p,
+        ),
+      }),
+    );
   }
 
-  async update(agentId: string, id: string): Promise<{ plugin: Plugin; updated: boolean }> {
+  async update(agentId: string, id: string): Promise<{ plugin: P.Plugin; updated: boolean }> {
     this.#refuseHidden(id);
-    const { updated } = await this.#change(agentId, (provider) => provider.update(id));
+    const { updated } = await this.#change(agentId, (p) => p.update(id));
     return { plugin: await this.#installed(agentId, id), updated };
   }
 
-  async setEnabled(agentId: string, id: string, enabled: boolean): Promise<Plugin> {
+  async setEnabled(agentId: string, id: string, enabled: boolean): Promise<P.Plugin> {
     this.#refuseHidden(id);
-    await this.#change(agentId, (provider) => provider.setEnabled(id, enabled));
+    await this.#change(
+      agentId,
+      (p) => p.setEnabled(id, enabled),
+      (s) => {
+        if (!s.installed.some((p) => p.id === id)) return undefined;
+        const flip = (p: ProviderPlugin): ProviderPlugin => (p.id === id ? { ...p, enabled } : p);
+        return {
+          sources: s.sources,
+          installed: s.installed.map(flip),
+          available: s.available.map(flip),
+        };
+      },
+    );
     return this.#installed(agentId, id);
   }
 
-  async addSource(agentId: string, location: string): Promise<PluginSource> {
-    const id = await this.#change(agentId, (provider) => provider.addSource(location));
-    const source = (await this.#view(agentId)).sources.find((s) => s.id === id);
-    if (source === undefined) throw new RpcError(RESOURCE_NOT_FOUND, "No such source", { id });
-    return source;
+  async addSource(agentId: string, location: string): Promise<P.PluginSource> {
+    const id = await this.#change(agentId, (p) => p.addSource(location));
+    const src = (await this.#view(agentId)).sources.find((s) => s.id === id);
+    if (!src) throw new RpcError(RESOURCE_NOT_FOUND, "No such source", { id });
+    return src;
   }
 
   async removeSource(agentId: string, id: string): Promise<void> {
     this.#refuseHidden(id);
-    await this.#change(agentId, (provider) => provider.removeSource(id));
-    // It may have been the one the built-in plugins come from: they are made so again as the agent next starts.
+    await this.#change(agentId, (p) => p.removeSource(id));
     this.#builtins.delete(agentId);
   }
 
   async refreshSource(agentId: string, id?: string): Promise<void> {
     this.#refuseHidden(id);
-    await this.#change(agentId, (provider) => provider.refreshSource(id));
+    await this.#change(agentId, (p) => p.refreshSource(id));
   }
 }

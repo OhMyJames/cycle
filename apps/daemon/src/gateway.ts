@@ -1,10 +1,5 @@
-// The cloud gateway credential (docs/protocol.md §18): `<dataDir>/gateway.json`, mode 0600, one per machine. The token
-// is written and read back only inside the daemon; `readStatus` strips it, and nothing here logs a value or the file.
-import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import { type GatewaySetParams, GatewaySetParamsSchema, type GatewayStatus } from "@cycle/protocol";
-import { secureConfigFile } from "./config.ts";
-import { gatewayPath } from "./data-dir.ts";
+import { type CycleDb, resolveDb } from "./db.ts";
 
 export type StoredGatewayCredential = {
   version: 1;
@@ -24,13 +19,16 @@ type GatewayCredentialListener = (
 ) => void;
 
 export class GatewayCredentialStore {
-  /** Changes run one after another. */
-  private queue: Promise<unknown> = Promise.resolve();
+  readonly dataDir: string | undefined;
+  readonly #db: CycleDb;
   private readonly listeners = new Set<GatewayCredentialListener>();
 
-  constructor(readonly dataDir: string) {}
+  constructor(dbOrDataDir: CycleDb | string) {
+    const resolved = resolveDb(dbOrDataDir);
+    this.#db = resolved.db;
+    this.dataDir = resolved.db.dataDir;
+  }
 
-  /** Notified synchronously after `set()` writes `gateway.json` or `clear()` removes it. */
   onChange(listener: GatewayCredentialListener): () => void {
     this.listeners.add(listener);
     return () => {
@@ -38,14 +36,11 @@ export class GatewayCredentialStore {
     };
   }
 
-  /** The whole credential, for the daemon's own later use; never given to a client. Undefined when none or unreadable. */
   async readCredential(): Promise<StoredGatewayCredential | undefined> {
-    const path = gatewayPath(this.dataDir);
+    const row = this.#db.kvGet("gateway", "credential");
+    if (row === undefined) return undefined;
     try {
-      await secureConfigFile(path);
-      const raw: unknown = JSON.parse(await Bun.file(path).text());
-      if (typeof raw !== "object" || raw === null) return undefined;
-      const record = raw as Record<string, unknown>;
+      const record = JSON.parse(row.valueJson) as Record<string, unknown>;
       const set = GatewaySetParamsSchema.safeParse(record);
       if (!set.success || record.version !== 1 || typeof record.updatedAt !== "string")
         return undefined;
@@ -73,44 +68,18 @@ export class GatewayCredentialStore {
     };
   }
 
-  /** Writes the credential whole to a temporary file (0600) and renames it into place. Input is the parsed params. */
-  set(input: GatewaySetParams): Promise<void> {
-    return this.enqueue(async () => {
-      const path = gatewayPath(this.dataDir);
-      const stored: StoredGatewayCredential = {
-        version: 1,
-        ...input,
-        updatedAt: new Date().toISOString(),
-      };
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      const temporary = `${path}.${process.pid}.tmp`;
-      try {
-        await writeFile(temporary, `${JSON.stringify(stored)}\n`, { mode: 0o600 });
-        await chmod(temporary, 0o600);
-        await rename(temporary, path);
-      } catch (error) {
-        await rm(temporary, { force: true });
-        throw error;
-      }
-      this.notify("set", stored);
-    });
+  async set(input: GatewaySetParams): Promise<void> {
+    const stored: StoredGatewayCredential = {
+      version: 1,
+      ...input,
+      updatedAt: new Date().toISOString(),
+    };
+    this.#db.kvSet("gateway", "credential", JSON.stringify(stored));
+    for (const listener of [...this.listeners]) listener("set", stored);
   }
 
-  /** Removes the file; none is already removed. */
-  clear(): Promise<void> {
-    return this.enqueue(async () => {
-      await rm(gatewayPath(this.dataDir), { force: true });
-      this.notify("clear");
-    });
-  }
-
-  private notify(event: GatewayCredentialChange, credential?: StoredGatewayCredential): void {
-    for (const listener of [...this.listeners]) listener(event, credential);
-  }
-
-  private enqueue(job: () => Promise<void>): Promise<void> {
-    const run = this.queue.then(job);
-    this.queue = run.catch(() => undefined);
-    return run;
+  async clear(): Promise<void> {
+    this.#db.kvDelete("gateway", "credential");
+    for (const listener of [...this.listeners]) listener("clear");
   }
 }

@@ -20,7 +20,7 @@ Cycle 是一个人每天开几个小时的工具:盯着 agent 干活、批准它
 ## 开始之前
 
 1. 读根目录 `DESIGN.md`:确认第 1–2 层的令牌与材质、第 3 层已有的组件与变体、第 4 层对应任务的设计范式、第 5 层的语义决策树与 Do/Don't;
-   再读 `packages/ui/AGENTS.md`、`docs/desktop.md` 的界面部分,以及 ui-sdk skill(`packages/ui/.claude/skills/ui-sdk`)。
+   再读 `packages/ui/AGENTS.md` 以及 ui-sdk skill(`packages/ui/.claude/skills/ui-sdk`)。
 2. 读 `packages/ui/src/styles/`(`app.css` 按顺序导入各领域的分片):现有的 `data-slot` / `data-kind`、材质与令牌就是这个系统,新东西接在它后面,不另起一套。
 3. 动手前用三行写清:**谁在什么时候用这块**(例如"agent 在等批准,用户从别的窗口切回来");**它有哪些状态**(`references/states.md`);**套用 `DESIGN.md` 第 4 层的哪个范式、为什么这样动**(没有理由就不动)。
 
@@ -37,7 +37,7 @@ Cycle 是一个人每天开几个小时的工具:盯着 agent 干活、批准它
 7. **图标一套。** 用 iconmcp 线性图标(16 单位网格,集中放在 `packages/ui/src/react/icons.tsx`),`currentColor`,不画仿品;仅图标的按钮用 `Tip` 命名,它同时是提示和读屏名字(`references/icons.md`)。
 8. **键盘、IME 与表单规范。** 每个动作都能不用鼠标完成;焦点环统一 `1.5px solid var(--cycle-focus-ring)`(输入控件贴边叠 `--cycle-focus-halo`,禁用 ui-sdk 默认 `--ui-ring`)。处理 Enter 必须调用 `@ui-sdk/core` 的 `isComposing(event)` 防止中文输入法误发。表单弹窗必须用 `<form>` 支持回车提交并自动聚焦首项;破坏性确认主按钮必须用 `destructive` 变体且默认焦点落 `Cancel`。
 9. **对齐、截断与权重决策(见 `DESIGN.md` 第 5 层)。** 主工作区同一视图至多一个 `solid` 主动作;不可逆删除用 `destructive`。长标题/名称末尾淡出(`--cycle-fade-end`),长路径优先保留尾部信息,代码块/表格独立横向滚动。设置控件保留轻量交互线索,危险模式(如免确认)明确警示。
-10. **不信任内容,也不假装有内容。** agent 输出不可信(`docs/desktop.md`),渲染必须走安全清洗路径(禁用原始 HTML 与外链图片加载);不放假头像、假数据、占位统计或营销话术。
+10. **不信任内容,也不假装有内容。** agent 输出不可信,渲染必须走安全清洗路径(禁用原始 HTML 与外链图片加载);不放假头像、假数据、占位统计或营销话术。
 
 ## 怎么做
 

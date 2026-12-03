@@ -271,11 +271,13 @@ test("a connector added in Cycle reaches the real Claude through the daemon's ga
     // The server only ever saw the key the daemon put in; the key is in no history on disk.
     expect(mcp.seen.length).toBeGreaterThan(0);
     expect(mcp.seen.every((auth) => auth === `Bearer ${key}`)).toBe(true);
-    const glob = new Bun.Glob("**/*.jsonl");
-    for await (const file of glob.scan({ cwd: dataDir, absolute: true })) {
-      expect(await Bun.file(file).text()).not.toContain(key);
+    const { CycleDb } = await import("../../src/index.ts");
+    const db = CycleDb.open(dataDir);
+    for (const row of db.sessionRows()) {
+      expect(row.entryJson).not.toContain(key);
+      expect(JSON.stringify(db.readRecords(row.id, 0, 10_000))).not.toContain(key);
     }
-    expect(await Bun.file(join(dataDir, "index.json")).text()).not.toContain(key);
+    db.close();
   } finally {
     const toStop = pid ?? (await daemonPid(dataDir));
     if (toStop !== undefined) process.kill(toStop, "SIGTERM");
@@ -393,14 +395,10 @@ supports_websockets=false
   const start = () =>
     Daemon.start({
       dataDir,
-      agents: agentsFor(
-        ConfigSchema.parse({}),
-        dataDir,
-        { PATH: process.env.PATH, OPENAI_API_KEY: "host-secret" },
-        undefined,
-        undefined,
-        DAEMON,
-      ),
+      agents: agentsFor(ConfigSchema.parse({}), dataDir, {
+        PATH: process.env.PATH,
+        OPENAI_API_KEY: "host-secret",
+      }),
     });
   let daemon = await start();
   try {
@@ -413,8 +411,17 @@ supports_websockets=false
       cwd,
       _meta: { [META.agent]: "codex", [META.config]: { mode: "untrusted" } },
     });
-    const entry = async () =>
-      (await Bun.file(join(dataDir, "index.json")).json()).sessions[sessionId];
+    const entry = async () => {
+      const { CycleDb, SessionIndex } = await import("../../src/index.ts");
+      const db = CycleDb.open(dataDir);
+      try {
+        const found = new SessionIndex(db).get(sessionId);
+        if (!found) throw new Error("session missing");
+        return found;
+      } finally {
+        db.close();
+      }
+    };
     const original = (await entry()).agentSessionId;
     await daemon.close();
     // Force the missing-rollout case, including on versions that persist an empty thread.

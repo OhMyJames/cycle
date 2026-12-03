@@ -1,10 +1,10 @@
 // The proxy an agent process is handed (CYC-296): what scutil says, and what wins over it.
 import { expect, test } from "bun:test";
-import { agyEnv } from "../src/agy-agent.ts";
-import { claudeEnv } from "../src/claude-agent.ts";
-import { codexEnv } from "../src/codex-agent.ts";
+import { parseScutilProxy, systemProxyFill } from "@cycle/harness";
+import { agyEnv } from "@cycle/harness-agy";
+import { claudeEnv } from "@cycle/harness-claude";
+import { codexEnv } from "@cycle/harness-codex";
 import { ConfigSchema } from "../src/config.ts";
-import { parseScutilProxy, systemProxyFill } from "../src/system-proxy.ts";
 
 const SCUTIL = `<dictionary> {
   ExceptionsList : <array> {

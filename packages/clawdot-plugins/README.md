@@ -1,7 +1,7 @@
 # clawdot-plugins
 
 Clawdot team plugins that ship inside Cycle. The daemon installs them quietly for Claude, Codex and agy; the user can
-turn them off but not uninstall them (docs/protocol.md §15, note 2026-11-24-builtin-plugins-are-installed-by-cycle).
+turn them off but not uninstall them (apps/daemon/src/builtin-plugins.ts).
 
 ## Add a plugin
 
@@ -16,8 +16,7 @@ turn them off but not uninstall them (docs/protocol.md §15, note 2026-11-24-bui
 ## Session plugins
 
 `session-plugins/` is a second marketplace (`cycle-session`), same layout. Nothing installs these for the person's
-sessions: a session loads one only when its `session/new` names it (`_meta["cycle/plugins"]`, docs/protocol.md §6
-"会话插件"). The loop's roles name theirs in their Role Profile (`plugins:` in `cloud/loop/roles/<id>.md`). Skills only:
+sessions: a session loads one only when its `session/new` names it (`_meta["cycle/plugins"]`). The loop's roles name theirs in their Role Profile (`plugins:` in `cloud/loop/roles/<id>.md`). Skills only:
 no MCP servers, hooks, agents or commands. A skill's name must not repeat across session plugins (agy names skills
 without their plugin). Change `version` when the content changes: Codex keeps an installed copy.
 

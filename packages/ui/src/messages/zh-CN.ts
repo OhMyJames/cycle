@@ -1,11 +1,7 @@
-// 简体中文。The same keys as en-US.ts, which is the source: a key added there is added here (the type says when one is
-// missing), and until it is, the source language's text is shown. Chinese has one plural form, so a counted message is
-// a plain text with `{count}`. Names that are data stay as they are: "agent", "Cycle", "MCP", "OAuth", "ssh", keys.
 import type { Message } from "../i18n.ts";
 import type { MessageKey } from "./en-US.ts";
 
 export const zhCN: Readonly<Record<MessageKey, Message>> = {
-  // 会话搜索
   "search.label": "搜索会话",
   "search.placeholder": "按标题、文件夹、agent 或工作位置搜索会话",
   "search.empty": "没有匹配的会话。",
@@ -223,7 +219,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "location.notConnected": "未连接到这个工作位置。",
   "location.connectAgain": "重新连接",
 
-  // 空白对话：第一条消息之前的新会话
   "blank.title": "新会话",
   "blank.hero": "今天想让 Cycle 做点什么？",
   "blank.where": "会话在哪里运行",
@@ -260,7 +255,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "blank.retry": "重新读取设置",
   "blank.starting": "正在开始会话…",
 
-  // 对话里的图片
   "image.open": "打开图片：{name}",
   "image.alt.agent": "agent 发来的图片",
   "image.alt.user": "你发送的图片",
@@ -282,7 +276,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "image.unsupported": "无法显示的图片（{type}）",
   "image.tooLarge": "图片太大，无法显示（{size}）",
 
-  // 写消息、附加图片和文件
   "composer.attach": "附加图片",
   "composer.attachFiles": "附加文件",
   "composer.remove": "移除 {name}",
@@ -302,7 +295,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "composer.problem.tooMany": "最多附加 {count} 个文件。",
   "composer.problem.unreadable": "无法读取 {name}。",
 
-  // 输入框
   "composer.message": "消息",
   "composer.placeholder.idle": "给 agent 发消息",
   "composer.placeholder.working": "排队一条消息，agent 做完后发出",
@@ -318,7 +310,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "composer.effort.modelDefault": "模型默认",
   "composer.effort.chip": "默认 effort",
 
-  // 上下文用量
   "composer.context.title": "上下文窗口",
   "composer.context.ring": "上下文已用 {percent}。显示详情",
   "composer.context.ringBefore": "上次压缩之前，上下文已用 {percent}。显示详情",
@@ -367,7 +358,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "composer.mentions.emptyWithSessions": "没有匹配的文件、文件夹或会话。",
   "composer.mentions.none": "这里没有文件或文件夹。",
 
-  // 排队的消息
   "composer.queued.label": "排队的消息",
   "composer.updating": "Cycle 会在运行中的任务结束后重启更新，现在发的消息在重启后发出。",
   "composer.updating.until":
@@ -378,7 +368,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "composer.queued.images": "{count} 张图片",
   "composer.queued.files": "{count} 个文件",
 
-  // 对话
   "conversation.label": "对话",
   "conversation.loading": "正在加载对话…",
   "conversation.empty": "这里还没有内容。在下面说点什么。",
@@ -582,7 +571,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "session.actions": "会话操作",
   "workspace.actions": "工作区操作",
 
-  // 会话列表
   "sessions.label": "会话",
   "sessions.listLabel": "会话列表",
   "sessions.group.pinned": "已置顶",
@@ -603,7 +591,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "mark.background": "有后台任务在运行",
   "mark.unread": "未读",
 
-  // 在另一个工作位置的机器上选文件夹
   "folders.title": "选择文件夹",
   "folders.path": "文件夹",
   "folders.list": "文件夹",
@@ -619,7 +606,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "folders.retry": "重试",
   "newSession.browse": "浏览…",
 
-  // 文件夹信任
   "trust.title": "信任这个文件夹？",
   "trust.description":
     "{location} 会运行这个文件夹里设置的 hooks 和 .mcp.json 服务器。只有信任其内容时才信任它；里面的文件夹跟随这个选择。",
@@ -631,7 +617,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "trust.untrust": "不再信任这个文件夹",
   "trust.failed": "回答没能保存，所以什么都没有开始：{reason}",
 
-  // Loop: the Projects of the Loop server and their boards (docs/protocol.md §17)
   "loop.open": "Loop",
   "loop.title": "Loop",
   "loop.projects": "项目",
@@ -986,7 +971,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.alert.stuck": "有运行中的工单长时间没有进展。",
   "loop.alert.supervisor": "监督者有提醒给你。",
   "loop.alert.intent_stuck": "Loop 写回 itsaplan 卡住了，需要重试。",
-  // 连接器：daemon 替所有 agent 保管的 MCP 服务器
   "connectors.open": "连接器",
   "connectors.title": "连接器",
   "connectors.sections": "连接器分区",
@@ -1153,7 +1137,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "plugins.problem.failed": "没能完成。",
   "common.cancel": "取消",
 
-  // 工作区切换
   "workspace.switch": "切换工作区",
   "workspace.none": "还没有工作区",
   "workspace.on": "在 {location} 上",
@@ -1165,7 +1148,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "workspace.elsewhere.prefix": "其他工作区：{what}",
   "sessions.showAll": "再显示 {count} 个会话",
 
-  // 通知
   "attention.needs-you": "等待你的回答",
   "attention.finished": "等待你的下一条消息",
   "attention.stopped": "agent 意外停止了",
@@ -1182,7 +1164,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "attention.role.graph_planner": "规划",
   "attention.role.operator": "运营",
 
-  // 模型服务商(CYC-300)
   "vault.lead":
     "{location} 上 secrets.env 里的密钥，给环境的终端和动作，不给 agent。Antigravity，以及只读或完全访问模式下的 Codex，仍能读到这个文件。",
   "vault.add": "新建项目",
@@ -1235,7 +1216,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "providers.removeDescription": "它的密钥会从 {location} 删除,它的模型也会从模型菜单中消失。",
   "providers.removeConfirm": "移除服务商",
 
-  // 存储(CYC-277):agent 在自己的 HOME 里留了什么,在设置的 Harness 页末尾。
   "storage.title": "存储",
   "storage.loading": "正在统计…",
   "storage.unreadable": "无法读取占用情况。",
@@ -1378,7 +1358,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
 
   "codeTheme.label": "代码配色",
 
-  // 设置页
   "settings.open": "设置",
   "settings.title": "设置",
   "settings.back": "返回会话",
@@ -1594,7 +1573,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "settings.defaults.saved": "已保存",
   "app.checkForUpdates": "检查更新",
 
-  // 远程工作位置上的 Cycle 版本太旧
   "daemon.tooOld": "{location} 上的 Cycle 是 {version}，对这个应用来说太旧了。",
   "daemon.protocolOlder":
     "{location} 上的 Cycle 使用协议 {supported}，比这个应用需要的 {requested} 旧。请在那台机器上更新 Cycle：",
@@ -1618,12 +1596,10 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "daemon.waiting": "Cycle {to} 已安装到 {location}。它上面的会话结束后会以新版本重启。",
   "daemon.updateNow": "立即更新",
 
-  // 首次说明：统计什么，可以关闭
   "analytics.notice":
     "Cycle 统计哪些功能被使用，从不发送你写的内容或你的文件。你可以在“设置”里关闭。",
   "analytics.turnOff": "关闭",
   "analytics.keepOn": "保持开启",
-  // Cycle 账号
   "account.title": "登录 Cycle",
   "account.body": "Cycle 使用你的 Clawdot 账号，会在浏览器里打开登录页。",
   "account.kept": "这台电脑上的会话、设置和 connector 都会原样保留。",
@@ -1652,7 +1628,6 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "account.gateway.error": "云端凭证同步失败",
   "account.gateway.retry": "重试同步",
   "account.state.reauth": "登录服务已让你退出",
-  // 环境：可复用的准备配置
   "settings.section.environments": "环境",
   "settings.section.vault": "保险库",
   "settings.environments.empty": "还没有环境。",

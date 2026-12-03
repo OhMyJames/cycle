@@ -1,4 +1,4 @@
-import type { Conversation, ToolItem } from "./conversation.ts";
+import { type Conversation, type ToolItem } from "./conversation.ts";
 import { type DiffLine } from "./facts.ts";
 export type SessionEdit = {
     toolId: string;
@@ -17,4 +17,4 @@ export type TurnEdits = {
     deletions: number;
 };
 export declare const editPathOf: (tool: ToolItem) => string | undefined;
-export declare const sessionEdits: (conversation: Conversation) => TurnEdits[];
+export declare const sessionEdits: (c: Conversation) => TurnEdits[];

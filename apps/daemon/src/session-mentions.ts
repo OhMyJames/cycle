@@ -3,10 +3,8 @@ import type { LogRecord } from "./log/types.ts";
 
 type Block = Record<string, unknown> & { type?: unknown; _meta?: unknown };
 
-/** One thing said in a session, as the record gives it. */
 export type Said = { from: "user" | "agent"; text: string };
 
-/** What the daemon knows of a mentioned session, or why it has nothing to give. */
 export type Mentioned =
   | { found: true; title?: string | undefined; records: readonly LogRecord[] }
   | { found: false; why: "missing" | "unreadable" | "self" };
@@ -16,7 +14,6 @@ const metaOf = (block: Block): Record<string, unknown> | undefined =>
     ? (block._meta as Record<string, unknown>)
     : undefined;
 
-/** The session a block of a prompt mentions, if it is a mention of a session. */
 export const mentionedSession = (block: unknown): string | undefined => {
   const b = block as Block | null;
   return b !== null && typeof b === "object" && b.type === "resource_link"
@@ -24,11 +21,9 @@ export const mentionedSession = (block: unknown): string | undefined => {
     : undefined;
 };
 
-/** Whether a prompt mentions any session: most do not, and are given to the agent untouched. */
 export const mentionsSession = (prompt: readonly unknown[]): boolean =>
   prompt.some((block) => mentionedSession(block) !== undefined);
 
-/** A person's message as words: a mention is its name after an @, an image is said to be there. */
 const wordsOf = (content: unknown): string => {
   const blocks = Array.isArray(content) ? content : [content];
   const parts: string[] = [];
@@ -38,7 +33,6 @@ const wordsOf = (content: unknown): string => {
     if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
     else if (b.type === "image") parts.push("[image]");
     else if (b.type === "resource_link") {
-      // Said in the words already when it was picked in Cycle's box.
       const said = metaOf(b)?.["cycle/mention"];
       if (typeof said !== "string") parts.push(`@${String(b.name ?? b.uri ?? "")}`);
     } else if (b.type === "resource") {
@@ -49,10 +43,6 @@ const wordsOf = (content: unknown): string => {
   return parts.join(" ").trim();
 };
 
-/**
- * What was said in a session, oldest first: the person's messages, and the agent's replies with each reply's chunks
- * put together. No thoughts, tool calls, their output, plans or permissions.
- */
 export const conversationOf = (records: readonly LogRecord[]): Said[] => {
   const said: Said[] = [];
   let reply: { messageId: unknown; at: number } | undefined;
@@ -79,7 +69,6 @@ export const conversationOf = (records: readonly LogRecord[]): Said[] => {
   return said.map((s) => ({ from: s.from, text: s.text.trim() })).filter((s) => s.text !== "");
 };
 
-/** A message cannot end the tag it is in. */
 const closing = (text: string): string => text.replace(/<\/message/gi, "<\\/message");
 
 const cut = (text: string, limit: number): string =>
@@ -87,11 +76,6 @@ const cut = (text: string, limit: number): string =>
     ? text
     : `${text.slice(0, limit)}\n[… ${text.length - limit} more characters left out]`;
 
-/**
- * The record of a session as the agent reads it: a line on what it is, then the messages, newest kept. Each message
- * is cut to `messageChars`; past `chars` in all, the oldest messages are left out whole, and the first line says how
- * many.
- */
 export const transcriptOf = (
   sessionId: string,
   title: string | undefined,
@@ -125,7 +109,6 @@ const WHY: Record<"missing" | "unreadable" | "self", string> = {
   self: "it is this session, whose conversation you already have",
 };
 
-/** What the agent is told in place of a session it cannot be given. */
 export const missingNote = (
   sessionId: string,
   name: string | undefined,
@@ -133,12 +116,6 @@ export const missingNote = (
 ): string =>
   `[The user mentioned the Cycle session ${name !== undefined && name !== "" ? `"${name}" ` : ""}(${sessionId}), but its conversation is not included: ${WHY[why]}.]`;
 
-/**
- * The prompt as the agent is given it: each mention of a session replaced, in place, by that session's record (an
- * embedded resource where the agent takes them, text where it does not), or by a note on why there is none. Every
- * block put in carries the mention it stands for, to be put back by `collapseSessionMentions`. A prompt that mentions
- * no session is returned as it is.
- */
 export const expandSessionMentions = async (
   prompt: readonly unknown[],
   read: (sessionId: string) => Promise<Mentioned>,
@@ -176,7 +153,6 @@ export const expandSessionMentions = async (
   return out;
 };
 
-/** The agent's echo of a prompt as it is kept: every block the daemon put in for a mention is the mention again. */
 export const collapseSessionMentions = (content: unknown): unknown => {
   if (!Array.isArray(content)) return content;
   let changed = false;

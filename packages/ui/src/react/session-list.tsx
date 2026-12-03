@@ -15,7 +15,6 @@ import { useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 import { useHasDraft } from "./use-has-draft.ts";
 
-/** The last part of a path, for a session that has no title yet. */
 const place = (cwd: string): string => cwd.split("/").filter(Boolean).at(-1) ?? cwd;
 
 export const sessionTitle = (session: SessionSummary): string => {
@@ -23,23 +22,13 @@ export const sessionTitle = (session: SessionSummary): string => {
   return place(session.cwd);
 };
 
-/** A location that is not connected, as a row of its sessions says it: who, and in what words. */
 export type Away = { name: string; word: string };
 
-/** What a row's own controls do that the list does not do itself: renaming is done in the row. */
 export type RowAction = "pin" | "unpin" | "archive" | "restore" | "delete";
 
-/**
- * A press on a row's controls, or in the menu they open (which React bubbles through its portal), is not a press on
- * the row: the list would open the session, and take the keys the menu needs.
- */
 const keep = (event: SyntheticEvent) => event.stopPropagation();
 const KEEP = { onPointerDown: keep, onMouseDown: keep, onKeyDown: keep, onDoubleClick: keep };
 
-/**
- * What a row offers under the pointer, over its time: pin, then the session's menu. Neither takes a Tab stop, so the
- * arrow keys still walk the rows; from the keyboard the same is in the session header's menu.
- */
 function RowActions({
   session,
   pinned,
@@ -97,7 +86,6 @@ function RowActions({
             sideOffset={6}
             {...KEEP}
             onClick={keep}
-            // Into the title's field when Rename was chosen, else back to the row, where the keys left off.
             finalFocus={() =>
               row.current?.querySelector<HTMLElement>('[data-kind="rename-field"]') ?? row.current
             }
@@ -131,7 +119,6 @@ function Row({
   session: SessionSummary;
   away: Away | undefined;
   pinned: boolean;
-  /** The session open beside the list: its draft is in front of the person, so its row does not mark it. */
   open: boolean;
   onAction: (session: SessionSummary, action: RowAction) => void;
 }) {
@@ -141,16 +128,12 @@ function Row({
   const { shown, problem, finish } = useRename(title, (next) =>
     store.renameSession(session.sessionId, next, "sidebar", session.locationId),
   );
-  // Renamed in place by a double click or F2; not while its location is away, where it could not be.
   const [editing, setEditing] = useState(false);
   const rowRef = useRef<HTMLDivElement>(null);
   const tip =
     away !== undefined ? t("session.away", { location: away.name, state: away.word }) : undefined;
-  // One thing a row says. A session of a location that is away is the last list read: it says nothing.
   const mark = away !== undefined ? undefined : markOf(session);
   const style = mark !== undefined ? MARK_STYLE[mark] : undefined;
-  // Unsent text, kept per session. Like the mark, an away row says nothing of it; nor does the open session's row,
-  // whose draft is in the composer in front of the person.
   const hasDraft = useHasDraft(sessionKey(session)) && away === undefined && !open;
   return (
     <ListboxItem
@@ -172,7 +155,7 @@ function Row({
       }}
     >
       <span data-slot="session-lead">
-        {/* An away row's own title says why it is away: the logo does not cover it with the agent's name. */}
+        {}
         <SessionAgent session={session} quiet={away !== undefined} />
       </span>
       {mark !== undefined ? <span data-slot="visually-hidden">{t(MARK_WORD[mark])}. </span> : null}
@@ -189,13 +172,13 @@ function Row({
       ) : (
         <>
           <span data-slot="session-title">{shown}</span>
-          {/* Beside the time or the mark, replacing neither; the row's name carries its words. */}
+          {}
           {hasDraft ? (
             <span data-slot="session-draft">
               <DraftIcon size={12} />
             </span>
           ) : null}
-          {/* A mark says more than the time does: it takes the time's place at the row's end. */}
+          {}
           {style !== undefined ? (
             <span data-slot="session-dot">
               <StatusDot tone={style.tone} shape={style.shape} />
@@ -238,7 +221,6 @@ function Heading({ group }: { group: SessionGroup }) {
   }
 }
 
-/** What waits on the person, what is running, then the days: one list, so the arrow keys walk all of it. */
 export function SessionListView({
   list,
   selected,
@@ -249,11 +231,8 @@ export function SessionListView({
   onAction,
 }: {
   list: SessionList;
-  /** The open session, by its `sessionKey`. */
   selected: string | undefined;
-  /** The locations that are not connected, by id. */
   away: ReadonlyMap<string, Away>;
-  /** The pinned sessions, by `sessionKey`. */
   pinned: ReadonlySet<string>;
   onSelect: (session: SessionSummary) => void;
   onShowAll: () => void;

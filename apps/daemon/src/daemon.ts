@@ -1,143 +1,39 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import {
-  type AgentContext,
-  type ClientApp,
-  type ContentBlock,
-  type CreateElicitationRequest,
-  type CreateElicitationResponse,
-  type McpServer,
-  methods,
-  type NewSessionRequest,
-  type PromptResponse,
-  type RequestPermissionRequest,
-  type RequestPermissionResponse,
-  type ResumeSessionResponse,
-  type SessionUpdate,
-  type Stream,
-} from "@agentclientprotocol/sdk/experimental/v2";
-import {
-  AGENT_AUTH_COMPLETED,
-  AGENT_SETUP_CHANGED,
-  type AgentAuthMode,
-  type AgentRuntimePatchValue,
-  type AgentSetupSnapshot,
-  CHILD_UPDATE,
-  CHILD_UPDATE_KINDS,
-  type ChildUpdate,
-  CONNECTORS_CHANGED,
-  CycleErrorCode,
-  type DaemonUpdateState,
-  DOC_CHANGED,
-  type DocJob,
-  type DocOutcome,
-  META,
-  NOTIFICATIONS,
-  PLAN_USAGE_CHANGED,
-  PLAN_USAGE_UPDATE,
-  PLUGINS_CHANGED,
-  type PlanUsage,
-  PlanUsageSchema,
-  type PlanWindow,
-  PROMPT_SUGGESTION_UPDATE,
-  PromptSuggestionUpdateSchema,
-  QUEUE_UPDATE,
-  type QueueEntry,
-  type QueueReason,
-  QueueUpdateSchema,
-  type RuntimeProperty,
-  SessionUsageSchema,
-  TASK_UPDATE,
-  TERMINAL_NOTIFICATIONS,
-} from "@cycle/protocol";
-import {
-  asPrompt,
-  clientConn,
-  elicitationAnswer,
-  madeWith,
-  PERMISSION_CANCELLED,
-  permissionOutcome,
-} from "./acp.ts";
+import * as ACP from "@agentclientprotocol/sdk/experimental/v2";
+import { type AgentDefinition, loginCommandFor } from "@cycle/harness";
+import * as P from "@cycle/protocol";
+import * as acp from "./acp.ts";
 import { AgentAuthManager } from "./agent-auth.ts";
 import { AgentLink, type LinkHandlers } from "./agent-link.ts";
-import {
-  AGENT_SETTINGS_UNREADABLE,
-  AgentSettings,
-  AgentSettingsConflictError,
-  AgentSettingsCorruptError,
-  AgentSettingsValidationError,
-} from "./agent-settings.ts";
-import {
-  type ConfigFileSnapshotOptions,
-  captureConfigMtime,
-  loginCommandFor,
-  readConfigFileStatus,
-} from "./agent-setup.ts";
+import * as settings from "./agent-settings.ts";
 import { AgentStandby } from "./agent-standby.ts";
-import type { AgentDefinition } from "./agents.ts";
+import { type HostExtensionBundle, hostExtensions } from "./builtin-plugins.ts";
 import { Clients } from "./clients.ts";
-import { commandsKey, isCommandsData } from "./commands-update.ts";
-import { TERMINAL_DEFAULTS } from "./config.ts";
+import * as cfg from "./config.ts";
 import { ConnectorService } from "./connectors/service.ts";
-import {
-  agentSettingsPath,
-  blobsDir,
-  defaultsPath,
-  indexPath,
-  optionsCachePath,
-  providersPath,
-  sessionsDir,
-  trustPath,
-} from "./data-dir.ts";
-import { AgentDefaults } from "./defaults-file.ts";
+import { blobsDir } from "./data-dir.ts";
+import { AgentDefaults, CycleDb, commandsKey, isCommandsData, SqliteLogStore } from "./db.ts";
 import { Docs } from "./docs.ts";
 import { commandVariables } from "./environment.ts";
-import {
-  INTERNAL_ERROR,
-  INVALID_PARAMS,
-  logUnavailable,
-  RpcError,
-  sessionNotFound,
-} from "./errors.ts";
+import * as err from "./errors.ts";
 import { ExecutorRepoResolver } from "./executor-repos.ts";
-import type { Core } from "./facing/core.ts";
 import { executorFacing } from "./facing/executor.ts";
 import { facing } from "./facing/index.ts";
 import { GatewayCredentialStore } from "./gateway.ts";
 import { type SessionEntry, SessionIndex } from "./index-file.ts";
 import { BlobLogStore } from "./log/blobs.ts";
-import { JsonlLogStore } from "./log/jsonl.ts";
-import type { LogRecord, LogStore, NewRecord } from "./log/types.ts";
+import type { LogStore, NewRecord } from "./log/types.ts";
 import { errorText, type Logger, silentLogger } from "./logger.ts";
 import { AgentOptionsCache, choicesFromConfigOptions } from "./options-cache.ts";
 import { type BuiltinBundle, type PluginProvider, PluginService } from "./plugins.ts";
 import { ModelProviders } from "./providers.ts";
 import { redactParams, redactRecord } from "./redact.ts";
-import { SearchIndex } from "./search.ts";
-import {
-  type Attachment,
-  type ClientConn,
-  HISTORY_NOT_SAVED,
-  type Pending,
-  Session,
-  type SessionStatus,
-} from "./session.ts";
-import { currentValues, orderedConfigEntries } from "./session-config.ts";
-import {
-  collapseSessionMentions,
-  expandSessionMentions,
-  type Mentioned,
-  mentionsSession,
-} from "./session-mentions.ts";
+import * as sess from "./session.ts";
+import * as men from "./session-mentions.ts";
 import { type AgentHome, CacheRemovals } from "./storage.ts";
 import { TeamProvider } from "./team-provider.ts";
-import {
-  accountShell,
-  Terminals,
-  type TerminalsOptions,
-  terminalEnv,
-  terminalShell,
-} from "./terminals.ts";
+import * as term from "./terminals.ts";
 import { checkToolResult } from "./tool-result.ts";
 import { FolderTrust, realFolder, within } from "./trust-file.ts";
 import { TurnScheduler } from "./turn-scheduler.ts";
@@ -145,109 +41,89 @@ import { type Activity, isUserMessage, opensOrEndsTurn, turnLeftOpen } from "./t
 import { WorktreeExecTracker } from "./worktree-exec.ts";
 import { worktreeHost } from "./worktree-host.ts";
 
-/**
- * Makes the agents with the daemon's own live runtime settings (`<dataDir>/agent-settings.json`): the one instance
- * `_cycle/agent_setup/set_runtime` writes, so what harnesses read at each start (env, `maxAhead`) is what was saved.
- */
 export type AgentsFactory = (
-  agentSettings: AgentSettings,
+  agentSettings: settings.AgentSettings,
   providers: ModelProviders,
 ) => AgentDefinition[];
 
 export type DaemonOptions = {
-  /** Each agent's home as the daemon gives it, for `_cycle/storage/*`. Default: none, so nothing is measured or cleared. */
   agentHomes?: () => AgentHome[];
   cacheRemovals?: CacheRemovals;
-  /** Where the daemon keeps its data. Always given: nothing here guesses a home. */
   dataDir: string;
-  /** The agents it runs (`Daemon.start` also takes an `AgentsFactory`, which is what `agentsFor` returns). */
   agents: AgentDefinition[];
-  /** For tests: replaces the JSONL store. */
   store?: LogStore;
-  /** What this build is, told to every client that connects. Default `dev`: not a release. */
   version?: string;
-  /**
-   * How long a session's agent may sit with nothing to do and nobody attached before it is let go (`reclaimIdleAgents`):
-   * the process ends, the session stays, and its next prompt starts and resumes one. Never, when not given.
-   */
   agentIdleMs?: number;
-  /**
-   * The same for a session a client is still attached to (the desktop never detaches from one it has shown, so
-   * without this its agent would live as long as the app does, CYC-297). Never, when not given.
-   */
   attachedAgentIdleMs?: number;
-  /** How long an agent started ahead (`prewarmAgent`) waits for a session to take it before it is let go. Default 5 minutes. */
   standbyMs?: number;
-  /** For tests: the clock idle times are measured by. */
   now?: () => number;
-  /** For tests: replaces the connectors kept in `$CYCLE_HOME/connectors/` (docs/protocol.md §14). */
   connectors?: ConnectorService;
-  /** Where what it does and what goes wrong is told (docs/daemon.md "日志"): events and ids, never content. */
   log?: Logger;
-  /**
-   * The terminals' shell, environment and limits (docs/protocol.md §8 "终端"). Default: the daemon's `SHELL`
-   * (else the account's) and the default allowlist over its environment, with the default limits.
-   */
-  terminals?: Omit<TerminalsOptions, "onChanged" | "log">;
-  /** Host `config.json` path & startup mtime for read-only diagnostics (docs/protocol.md §16). */
-  configFile?: ConfigFileSnapshotOptions;
-  /** For tests: override the 10-minute TTL on in-app agent auth flows. */
+  terminals?: Omit<term.TerminalsOptions, "onChanged" | "log">;
+  configFile?: cfg.ConfigFileSnapshotOptions;
   authFlowTtlMs?: number;
-  /** For tests: override the 10-second wait for a fresh `gateway.set` on team model 401 self-heal. */
   teamAuthWaitTimeoutMs?: number;
-  /** The plugins that ship with Cycle: installed for each agent in the background once started. Default: none. */
   builtinPlugins?: BuiltinBundle;
-  /** The session plugins: loaded only into a session that names them (docs/protocol.md §6 "会话插件"). Default: none. */
   sessionPlugins?: BuiltinBundle;
-  /** The daemon's own update state (`_cycle/daemon/update/read`). Default: it does not update itself. */
-  updateState?: () => DaemonUpdateState;
-  /** A turn or a background task has ended: a version waiting to be switched to may be able to go now (self-update.ts). */
+  extensions?: HostExtensionBundle;
+  updateState?: () => P.DaemonUpdateState;
   onSettled?: () => void;
 };
 
-/** The terminals' settings when the daemon is given none: what `config.json` defaults to. */
 export const defaultTerminals = (
-  environment: Record<string, string | undefined>,
-  settings: typeof TERMINAL_DEFAULTS = TERMINAL_DEFAULTS,
-): Omit<TerminalsOptions, "onChanged" | "log"> => ({
-  env: terminalEnv(settings.allowEnv, environment),
-  shell: terminalShell(environment.SHELL, accountShell),
-  maxPerSession: settings.maxPerSession,
-  max: settings.max,
-  scrollback: settings.scrollback,
+  env: Record<string, string | undefined>,
+  s: typeof cfg.TERMINAL_DEFAULTS = cfg.TERMINAL_DEFAULTS,
+): Omit<term.TerminalsOptions, "onChanged" | "log"> => ({
+  env: term.terminalEnv(s.allowEnv, env),
+  shell: term.terminalShell(env.SHELL, term.accountShell),
+  maxPerSession: s.maxPerSession,
+  max: s.max,
+  scrollback: s.scrollback,
 });
 
-/** How long an agent started ahead of any session waits to be taken over (`Daemon.prewarmAgent`). */
+const M = P.META;
+const CORE = Symbol();
 const STANDBY_MS = 5 * 60_000;
+const SESSION_UPDATE = ACP.methods.client.session.update;
+const REQUEST_PERMISSION = ACP.methods.client.session.requestPermission;
+const ELICITATION = ACP.methods.client.elicitation.create;
 
-const SESSION_UPDATE = methods.client.session.update;
-const REQUEST_PERMISSION = methods.client.session.requestPermission;
-const ELICITATION = methods.client.elicitation.create;
-
-const withoutContent = (outcome: unknown): unknown => {
-  if (typeof outcome !== "object" || outcome === null) return outcome;
-  const { content: _content, ...rest } = outcome as Record<string, unknown>;
+const withoutContent = (o: unknown): unknown => {
+  if (typeof o !== "object" || o === null) return o;
+  const { content: _c, ...rest } = o as Record<string, unknown>;
   return rest;
 };
 
-/**
- * The daemon: Cycle's side of docs/protocol.md. It owns the sessions and their history, runs the
- * agents, and serves any number of clients. A client sees a session through the session's log, so
- * replay and live updates are one path. What a client can ask of it is registered by the modules in
- * src/facing/, one per part of the protocol; the daemon gives them its `Core` and assembles them.
- */
+const turnEnd = (
+  u: ACP.SessionUpdate,
+): { stopReason: string; code: number | undefined } | undefined => {
+  const x = u as {
+    sessionUpdate?: unknown;
+    state?: unknown;
+    stopReason?: unknown;
+    error?: { code?: unknown } | null;
+  };
+  if (x.sessionUpdate !== "state_update" || x.state !== "idle" || typeof x.stopReason !== "string")
+    return undefined;
+  return {
+    stopReason: x.stopReason,
+    code: typeof x.error?.code === "number" ? x.error.code : undefined,
+  };
+};
+
 export class Daemon {
   readonly #version: string;
   readonly #dataDir: string;
+  readonly #db: CycleDb;
+  readonly #customStore: boolean;
   readonly #agentHomes: () => AgentHome[];
   readonly #cacheRemovals: CacheRemovals;
-  readonly #configFile: ConfigFileSnapshotOptions;
+  readonly #configFile: cfg.ConfigFileSnapshotOptions;
   readonly #agents: Map<string, AgentDefinition>;
   readonly #store: LogStore;
-  readonly #search: SearchIndex;
   readonly #index: SessionIndex;
   readonly #defaults: AgentDefaults;
-  readonly #agentSettings: AgentSettings;
+  readonly #agentSettings: settings.AgentSettings;
   readonly #auth: AgentAuthManager;
   readonly #optionsCache: AgentOptionsCache;
   readonly #trust: FolderTrust;
@@ -256,62 +132,41 @@ export class Daemon {
   readonly #gateway: GatewayCredentialStore;
   readonly #connectors: ConnectorService;
   readonly #plugins: PluginService;
-  readonly #terminals: Terminals;
+  readonly #terminals: term.Terminals;
   readonly #worktreeExec: WorktreeExecTracker;
   readonly #agentIdleMs: number | undefined;
   readonly #attachedAgentIdleMs: number | undefined;
   readonly #standby: AgentStandby;
   readonly #now: () => number;
-  /** When the daemon started, or a client last connected or left: where an idle daemon starts counting. */
   #lastClientAt: number;
   readonly #log: Logger;
-  readonly #sessions = new Map<string, Session>();
-  /** Sessions being loaded, so a second request for one waits for the first load. */
-  readonly #loading = new Map<string, Promise<Session>>();
+  readonly #sessions = new Map<string, sess.Session>();
+  readonly #loading = new Map<string, Promise<sess.Session>>();
   readonly #clients: Clients;
-  /** What the client-facing modules reach of the daemon (src/facing/). */
-  readonly #core: Core;
-  readonly #turns = new TurnScheduler({
-    closing: () => this.#closing,
-    draining: () => this.#draining,
-    returnStale: (session) => this.#returnStale(session),
-    markPrompted: (session, title) =>
-      this.#remember(
-        session,
-        { prompted: true, ...(title !== undefined && { title, titleFromAgent: true }) },
-        false,
-      ),
-    docVersion: (session, path) => this.#docs.versionOrUndefined(this.#cwdOf(session.id), path),
-    changed: () => this.#changed(),
-    publish: (session) => this.#publishQueue(session),
-    steer: (session, prompt) => this.#steer(session, prompt),
-    send: (session, prompt, stopsBefore, claim) => this.#send(session, prompt, stopsBefore, claim),
-    failed: (session, error) => this.#promptFailed(session, error),
-    returnQueue: (session, reason) => this.#returnQueue(session, reason),
-    abandonDoc: (session, job) =>
-      this.#answerDoc(session, job, "cancelled", "Taken back before the agent started on this."),
-  });
-  /** The latest plan usage each agent told, since the daemon started (docs/protocol.md §8 "套餐用量"). */
-  readonly #planUsage = new Map<string, PlanUsage>();
-  /** The same, limit by limit, with when each was told: what a newer word replaces. */
-  readonly #planLimits = new Map<string, Map<string, { window: PlanWindow; at: number }>>();
-  /** Passively-observed subscription tier (e.g. agy `_meta.antigravity.tier`), cleared on sign-out. */
+  readonly #turns: TurnScheduler;
+  readonly #planUsage = new Map<string, P.PlanUsage>();
+  readonly #planLimits = new Map<string, Map<string, { window: P.PlanWindow; at: number }>>();
   readonly #observedTier = new Map<string, { plan: string; observedAt: number }>();
-  // A session starting across a change needs each affected reason once, even after repeated changes.
   #generation = 0;
   readonly #lastChange = new Map<string, Map<string, number>>();
   #counter = 0;
   #closing = false;
-  readonly #updateState: (() => DaemonUpdateState) | undefined;
+  readonly #updateState: (() => P.DaemonUpdateState) | undefined;
   readonly #worktrees: ReturnType<typeof worktreeHost>;
   readonly #onSettled: (() => void) | undefined;
   #draining = false;
+  readonly #core: ReturnType<Daemon[typeof CORE]>;
+
+  [CORE]() {
+    return this.#makeCore();
+  }
 
   private constructor(
-    options: DaemonOptions,
+    opts: DaemonOptions,
+    db: CycleDb,
     index: SessionIndex,
     defaults: AgentDefaults,
-    agentSettings: AgentSettings,
+    agentSettings: settings.AgentSettings,
     optionsCache: AgentOptionsCache,
     trust: FolderTrust,
     connectors: ConnectorService,
@@ -319,95 +174,108 @@ export class Daemon {
     gateway: GatewayCredentialStore,
     clients: Clients,
   ) {
-    this.#version = options.version ?? "dev";
-    this.#updateState = options.updateState;
-    this.#onSettled = options.onSettled;
-    this.#dataDir = options.dataDir;
-    this.#agentHomes = options.agentHomes ?? (() => []);
-    this.#cacheRemovals = options.cacheRemovals ?? new CacheRemovals();
-    const defaultConfigPath = join(options.dataDir, "config.json");
-    this.#configFile = options.configFile ?? {
-      path: defaultConfigPath,
-      loadedMtimeMs: captureConfigMtime(defaultConfigPath),
+    this.#version = opts.version ?? "dev";
+    this.#updateState = opts.updateState;
+    this.#onSettled = opts.onSettled;
+    this.#dataDir = opts.dataDir;
+    this.#db = db;
+    this.#customStore = opts.store !== undefined;
+    this.#agentHomes = opts.agentHomes ?? (() => []);
+    this.#cacheRemovals = opts.cacheRemovals ?? new CacheRemovals();
+    const cfgPath = join(opts.dataDir, "config.json");
+    this.#configFile = opts.configFile ?? {
+      path: cfgPath,
+      loadedMtimeMs: cfg.captureConfigMtime(cfgPath),
     };
-    this.#agentIdleMs = options.agentIdleMs;
-    this.#attachedAgentIdleMs = options.attachedAgentIdleMs;
-    this.#now = options.now ?? Date.now;
+    this.#agentIdleMs = opts.agentIdleMs;
+    this.#attachedAgentIdleMs = opts.attachedAgentIdleMs;
+    this.#now = opts.now ?? Date.now;
     this.#lastClientAt = this.#now();
-    this.#log = options.log ?? silentLogger;
-    this.#standby = new AgentStandby(options.standbyMs ?? STANDBY_MS, this.#log);
+    this.#log = opts.log ?? silentLogger;
+    this.#standby = new AgentStandby(opts.standbyMs ?? STANDBY_MS, this.#log);
     this.#clients = clients;
-    this.#agents = new Map(options.agents.map((a) => [a.id, a]));
+    this.#agents = new Map(opts.agents.map((a) => [a.id, a]));
     this.#store =
-      options.store ??
-      new BlobLogStore(
-        new JsonlLogStore({ dir: sessionsDir(options.dataDir) }),
-        blobsDir(options.dataDir),
-      );
-    this.#search = new SearchIndex(sessionsDir(options.dataDir), (sessionId, error) =>
-      this.#log.warn("search_index_failed", { sessionId, error: String(error) }),
-    );
+      opts.store ?? new BlobLogStore(new SqliteLogStore({ db }), blobsDir(opts.dataDir));
     this.#index = index;
     this.#defaults = defaults;
     this.#agentSettings = agentSettings;
     this.#auth = new AgentAuthManager({
-      ttlMs: options.authFlowTtlMs,
+      ttlMs: opts.authFlowTtlMs,
       now: this.#now,
       log: this.#log,
-      onCompleted: (connectionId, payload) => {
-        // Sent ONLY to the initiating connection (docs/protocol.md §16).
-        this.#clients.tellOne(connectionId, AGENT_AUTH_COMPLETED, payload);
-      },
-      onChanged: (agent) => this.#notifyAgentSetupChanged(agent),
-      onSignedIn: (agent) => this.#accountChanged(agent),
+      onCompleted: (cid, p) => this.#clients.tellOne(cid, P.AGENT_AUTH_COMPLETED, p),
+      onChanged: (a) => this.#notifyAgentSetupChanged(a),
+      onSignedIn: (a) => this.#accountChanged(a),
     });
     this.#optionsCache = optionsCache;
     this.#trust = trust;
     this.#connectors = connectors;
-    // Codex and agy have no worktree tools of their own: Cycle gives them the ones Claude has.
-    const worktrees = worktreeHost({
+    this.#worktrees = worktreeHost({
       session: (id) => this.#sessions.get(id),
-      remember: (session, patch) => this.#remember(session, patch),
-      warn: (event) => this.#log.warn(event, {}),
+      remember: (s, patch) => this.#remember(s, patch),
+      warn: (ev) => this.#log.warn(ev, {}),
     });
-    this.#worktrees = worktrees;
-    connectors.useWorktrees(worktrees, ["codex", "agy"]);
+    connectors.useWorktrees(
+      this.#worktrees,
+      opts.agents.filter((a) => a.worktreeTools === true).map((a) => a.id),
+    );
     this.#modelProviders = modelProviders;
     this.#gateway = gateway;
-    modelProviders.onChange(() => this.#clients.broadcast(NOTIFICATIONS.providersChanged, {}));
-    modelProviders.team?.onChange(() => this.#clients.broadcast(NOTIFICATIONS.teamChanged, {}));
-    modelProviders.team?.onAuthNeeded((event) =>
-      this.#clients.broadcast(NOTIFICATIONS.gatewayAuthNeeded, event),
+    modelProviders.onChange(() => this.#clients.broadcast(P.NOTIFICATIONS.providersChanged, {}));
+    modelProviders.team?.onChange(() => this.#clients.broadcast(P.NOTIFICATIONS.teamChanged, {}));
+    modelProviders.team?.onAuthNeeded((ev) =>
+      this.#clients.broadcast(P.NOTIFICATIONS.gatewayAuthNeeded, ev),
     );
-    this.#terminals = new Terminals({
-      ...(options.terminals ?? defaultTerminals(process.env)),
+    this.#terminals = new term.Terminals({
+      ...(opts.terminals ?? defaultTerminals(process.env)),
       log: this.#log,
       onChanged: (sessionId, terminals) =>
-        this.#clients.broadcast(TERMINAL_NOTIFICATIONS.changed, { sessionId, terminals }),
+        this.#clients.broadcast(P.TERMINAL_NOTIFICATIONS.changed, { sessionId, terminals }),
     });
     this.#worktreeExec = new WorktreeExecTracker({
       now: this.#now,
-      ...(this.#onSettled !== undefined ? { onSettled: this.#onSettled } : {}),
+      ...(this.#onSettled ? { onSettled: this.#onSettled } : {}),
     });
     const providers = new Map<string, PluginProvider>();
-    for (const agent of options.agents) {
-      if (agent.plugins !== undefined) providers.set(agent.id, agent.plugins);
-    }
+    for (const a of opts.agents) if (a.plugins) providers.set(a.id, a.plugins);
+    const extensions = opts.extensions ?? hostExtensions(opts.dataDir);
     this.#plugins = new PluginService({
+      db: this.#db,
       providers,
       connectors,
       now: this.#now,
-      onChanged: (agentId) => this.#clients.broadcast(PLUGINS_CHANGED, { agentId }),
-      ...(options.builtinPlugins !== undefined ? { builtin: options.builtinPlugins } : {}),
-      ...(options.sessionPlugins !== undefined ? { session: options.sessionPlugins } : {}),
-      warn: (agentId, error) =>
-        this.#log.warn("builtin_plugins_failed", { agent: agentId, error: errorText(error) }),
+      onChanged: (agentId) => this.#clients.broadcast(P.PLUGINS_CHANGED, { agentId }),
+      ...(opts.builtinPlugins ? { builtin: opts.builtinPlugins } : {}),
+      ...(opts.sessionPlugins ? { session: opts.sessionPlugins } : {}),
+      ...(extensions ? { extensions } : {}),
+      warn: (agentId, e) =>
+        this.#log.warn("builtin_plugins_failed", { agent: agentId, error: errorText(e) }),
     });
-    connectors.onChanged(() => this.#clients.broadcast(CONNECTORS_CHANGED, {}));
+    connectors.onChanged(() => this.#clients.broadcast(P.CONNECTORS_CHANGED, {}));
+    this.#turns = new TurnScheduler({
+      closing: () => this.#closing,
+      draining: () => this.#draining,
+      returnStale: (s) => this.#returnStale(s),
+      markPrompted: (s, title) =>
+        this.#remember(
+          s,
+          { prompted: true, ...(title !== undefined ? { title, titleFromAgent: true } : {}) },
+          false,
+        ),
+      docVersion: (s, path) => this.#docs.versionOrUndefined(this.#cwdOf(s.id), path),
+      changed: () => this.#changed(),
+      publish: (s) => this.#publishQueue(s),
+      steer: (s, prompt) => this.#steer(s, prompt),
+      send: (s, prompt, sb, claim) => this.#send(s, prompt, sb, claim),
+      failed: (s, e) => this.#promptFailed(s, e),
+      returnQueue: (s, r) => this.#returnQueue(s, r),
+      abandonDoc: (s, job) =>
+        this.#answerDoc(s, job, "cancelled", "Taken back before the agent started on this."),
+    });
     this.#core = this.#makeCore();
   }
 
-  /** Reads the index, and refuses to start if it is there and cannot be read. */
   static async start(
     options: Omit<DaemonOptions, "agents"> & { agents: AgentsFactory },
   ): Promise<Daemon>;
@@ -415,291 +283,231 @@ export class Daemon {
   static async start(
     options: Omit<DaemonOptions, "agents"> & { agents: AgentDefinition[] | AgentsFactory },
   ): Promise<Daemon> {
-    // The daemon owns the one AgentSettings: the harnesses are made with it, so a runtime change it saves is what they read.
-    const agentSettings = await AgentSettings.load(agentSettingsPath(options.dataDir), options.log);
-    const clients = new Clients(options.log ?? silentLogger);
-    const gateway = new GatewayCredentialStore(options.dataDir);
-    const team = await TeamProvider.load(gateway, {
-      ...(options.log !== undefined ? { log: options.log } : {}),
-      ...(options.teamAuthWaitTimeoutMs !== undefined
-        ? { authWaitTimeoutMs: options.teamAuthWaitTimeoutMs }
-        : {}),
-      hasClients: () => clients.size > 0,
-    });
-    const providers = await ModelProviders.load(providersPath(options.dataDir), team);
-    const agents =
-      typeof options.agents === "function"
-        ? options.agents(agentSettings, providers)
-        : options.agents;
-    // What the file holds is checked against each agent's schema: a value out of range is dropped, not used.
-    const schemas: Record<string, Record<string, RuntimeProperty>> = {};
-    for (const agent of agents) {
-      if (agent.setup?.runtimeSchema !== undefined) schemas[agent.id] = agent.setup.runtimeSchema;
+    const db = CycleDb.open(options.dataDir);
+    try {
+      const agentSettings = new settings.AgentSettings(db, options.log);
+      const clients = new Clients(options.log ?? silentLogger);
+      const gateway = new GatewayCredentialStore(db);
+      const waitMs = options.teamAuthWaitTimeoutMs;
+      const team = await TeamProvider.load(gateway, {
+        ...(options.log ? { log: options.log } : {}),
+        ...(waitMs !== undefined ? { authWaitTimeoutMs: waitMs } : {}),
+        hasClients: () => clients.size > 0,
+      });
+      const providers = new ModelProviders(db, team);
+      const agents =
+        typeof options.agents === "function"
+          ? options.agents(agentSettings, providers)
+          : options.agents;
+      const schemas: Record<string, Record<string, P.RuntimeProperty>> = {};
+      for (const a of agents) if (a.setup?.runtimeSchema) schemas[a.id] = a.setup.runtimeSchema;
+      agentSettings.useSchemas(schemas);
+      const conn = options.connectors ?? (await ConnectorService.load(db));
+      const d = new Daemon(
+        { ...options, agents },
+        db,
+        new SessionIndex(db),
+        new AgentDefaults(db),
+        agentSettings,
+        new AgentOptionsCache(db),
+        new FolderTrust(db),
+        conn,
+        providers,
+        gateway,
+        clients,
+      );
+      await d.#plugins.syncExtensions();
+      void d.#plugins.ensureBuiltins();
+      void d.#resumeHeld();
+      return d;
+    } catch (e) {
+      db.close();
+      throw e;
     }
-    agentSettings.useSchemas(schemas);
-    const daemon = new Daemon(
-      { ...options, agents },
-      await SessionIndex.load(indexPath(options.dataDir)),
-      await AgentDefaults.load(defaultsPath(options.dataDir)),
-      agentSettings,
-      await AgentOptionsCache.load(optionsCachePath(options.dataDir)),
-      await FolderTrust.load(trustPath(options.dataDir)),
-      options.connectors ?? (await ConnectorService.load(options.dataDir)),
-      providers,
-      gateway,
-      clients,
-    );
-    // Quietly, and not waited for: nothing starts later because of it (a failure is tried again as an agent starts).
-    void daemon.#plugins.ensureBuiltins();
-    void daemon.#resumeHeld();
-    return daemon;
   }
 
-  /** Serves one client on a stream. */
-  accept(stream: Stream): { closed: Promise<void>; close: () => void } {
-    const holder: { value?: ClientConn } = {};
-    return this.#register(holder, facing(this.#core, holder).connect(stream));
-  }
-
-  /** Serves a client app in this process, with no transport. For tests. */
-  acceptApp(clientApp: ClientApp): { closed: Promise<void>; close: () => void } {
-    const holder: { value?: ClientConn } = {};
-    return this.#register(holder, facing(this.#core, holder).connect(clientApp));
-  }
-
-  /** Serves an outbound cloud Loop executor connection over the narrow `ExecutorFacing` gate (docs/protocol.md §20). */
-  acceptExecutor(
-    stream: Stream,
+  accept = (stream: ACP.Stream) => {
+    const h: { value?: sess.ClientConn } = {};
+    return this.#register(h, facing(this.#core, h).connect(stream));
+  };
+  acceptApp = (app: ACP.ClientApp) => {
+    const h: { value?: sess.ClientConn } = {};
+    return this.#register(h, facing(this.#core, h).connect(app));
+  };
+  acceptExecutor = (
+    stream: ACP.Stream,
     repos?: Readonly<Record<string, string>>,
-    options?: { onInitialized?: () => void },
-  ): { closed: Promise<void>; close: () => void } {
-    const holder: { value?: ClientConn } = {};
-    const resolver = new ExecutorRepoResolver({ dataDir: this.#dataDir, repos });
+    opts?: { onInitialized?: () => void },
+  ) => {
+    const h: { value?: sess.ClientConn } = {};
     return this.#register(
-      holder,
-      executorFacing(this.#core, holder, resolver, options).connect(stream),
+      h,
+      executorFacing(
+        this.#core,
+        h,
+        new ExecutorRepoResolver({ dataDir: this.#dataDir, repos }),
+        opts,
+      ).connect(stream),
       { executor: true },
     );
-  }
-
-  /** Serves an in-process executor client app over `ExecutorFacing`. For tests. */
-  acceptExecutorApp(
-    clientApp: ClientApp,
-    repos?: Readonly<Record<string, string>>,
-  ): { closed: Promise<void>; close: () => void } {
-    const holder: { value?: ClientConn } = {};
-    const resolver = new ExecutorRepoResolver({ dataDir: this.#dataDir, repos });
-    return this.#register(holder, executorFacing(this.#core, holder, resolver).connect(clientApp), {
-      executor: true,
-    });
-  }
+  };
+  acceptExecutorApp = (app: ACP.ClientApp, repos?: Readonly<Record<string, string>>) => {
+    const h: { value?: sess.ClientConn } = {};
+    return this.#register(
+      h,
+      executorFacing(
+        this.#core,
+        h,
+        new ExecutorRepoResolver({ dataDir: this.#dataDir, repos }),
+      ).connect(app),
+      { executor: true },
+    );
+  };
 
   #register(
-    holder: { value?: ClientConn },
-    connection: { client: AgentContext; closed: Promise<void>; close: () => void },
-    options: { executor?: boolean } = {},
-  ): { closed: Promise<void>; close: () => void } {
-    const conn = clientConn(`c${++this.#counter}`, connection.client, options);
-    holder.value = conn;
-    this.#clients.add(conn);
+    holder: { value?: sess.ClientConn },
+    conn: { client: ACP.AgentContext; closed: Promise<void>; close: () => void },
+    opts: { executor?: boolean } = {},
+  ) {
+    const c = acp.clientConn(`c${++this.#counter}`, conn.client, opts);
+    holder.value = c;
+    this.#clients.add(c);
     this.#lastClientAt = this.#now();
-    void connection.closed.then(() => this.#dropped(conn));
-    return { closed: connection.closed, close: () => connection.close() };
+    void conn.closed.then(() => this.#dropped(c));
+    return { closed: conn.closed, close: () => conn.close() };
   }
 
-  /**
-   * What a stop would cut short, session by session: a turn in progress (with any request waiting on the owner) or
-   * background sub-agents still working. Empty when the daemon can stop without losing anything; an idle exit
-   * (CYCL-104) waits for that. Only loaded sessions can be doing anything.
-   */
   activity(): Activity[] {
-    const active: Activity[] = [];
-    for (const session of this.#sessions.values()) {
-      if (session.closed) continue;
-      const turn = this.#turnInProgress(session);
-      const background = session.backgroundCount();
-      if (!turn && background === 0) continue;
-      active.push({
-        sessionId: session.id,
-        ...(session.entry.title !== undefined ? { title: session.entry.title } : {}),
-        turn,
-        pending: session.pending.size,
-        background,
-        queued: session.queue.length,
-      });
+    const out: Activity[] = [];
+    for (const s of this.#sessions.values()) {
+      if (s.closed) continue;
+      const [turn, bg] = [this.#turnInProgress(s), s.backgroundCount()];
+      if (turn || bg > 0)
+        out.push({
+          sessionId: s.id,
+          ...(s.entry.title !== undefined ? { title: s.entry.title } : {}),
+          turn,
+          pending: s.pending.size,
+          background: bg,
+          queued: s.queue.length,
+        });
     }
-    active.push(...this.#worktreeExec.activities());
-    return active;
+    out.push(...this.#worktreeExec.activities());
+    return out;
   }
 
-  /**
-   * Whether a session's agent can be let go without anything noticing: nobody is attached, and nothing is running,
-   * waiting or in the background. What it held is on disk; the next prompt starts and resumes the agent. A queue already
-   * held for a client to take back (docs/daemon.md "排队") needs no agent: it does not hold one, and keeps its reason.
-   */
-  #reclaimable(session: Session, attachedOk = false): boolean {
-    return (
-      !session.closed &&
-      session.link !== undefined &&
-      session.starting === undefined &&
-      (attachedOk || session.attachments.size === 0) &&
-      // A request waiting for an answer counts as a turn in progress.
-      !this.#turnInProgress(session) &&
-      (session.queue.length === 0 || session.heldReason !== undefined) &&
-      // A task the agent's list no longer has, its end unknown, does not hold it on its own (docs/protocol.md §8).
-      session.backgroundCount() === 0
-    );
-  }
-
-  /**
-   * Lets go of each agent that has had nothing to do, with nobody attached, for `agentIdleMs` (docs/daemon.md
-   * "空闲回收"). Its process ends; the session stays loaded (it is small: the history is on disk) and its next prompt
-   * starts the agent again. Returns the sessions whose agent was let go.
-   */
   reclaimIdleAgents(): string[] {
-    const unattachedLimit = this.#agentIdleMs;
-    const attachedLimit = this.#attachedAgentIdleMs;
-    if ((unattachedLimit === undefined && attachedLimit === undefined) || this.#closing) return [];
-    const now = this.#now();
-    const reclaimed: string[] = [];
-    for (const session of this.#sessions.values()) {
-      const attached = session.attachments.size > 0;
-      const limit = attached ? attachedLimit : unattachedLimit;
-      if (limit === undefined || !this.#reclaimable(session, attached)) continue;
-      if (now - session.lastActive < limit) continue;
+    if (
+      (this.#agentIdleMs === undefined && this.#attachedAgentIdleMs === undefined) ||
+      this.#closing
+    )
+      return [];
+    const [now, reclaimed] = [this.#now(), [] as string[]];
+    for (const s of this.#sessions.values()) {
+      const limit = s.attachments.size > 0 ? this.#attachedAgentIdleMs : this.#agentIdleMs;
+      if (
+        limit === undefined ||
+        s.closed ||
+        !s.link ||
+        s.starting ||
+        this.#turnInProgress(s) ||
+        (s.queue.length > 0 && !s.heldReason) ||
+        s.backgroundCount() > 0 ||
+        now - s.lastActive < limit
+      )
+        continue;
       this.#log.info("agent_reclaimed", {
-        session: session.id,
-        idleSeconds: Math.round((now - session.lastActive) / 1000),
+        session: s.id,
+        idleSeconds: Math.round((now - s.lastActive) / 1000),
       });
-      const link = session.link;
+      const link = s.link;
       link?.kill();
-      // Gone from now, not when its connection is seen to close: a prompt that comes in between starts a new agent
-      // instead of being handed to the one going away. The close, when it comes, finds it already done.
-      this.#onAgentClosed(session, link);
-      reclaimed.push(session.id);
+      this.#onAgentClosed(s, link);
+      reclaimed.push(s.id);
     }
     return reclaimed;
   }
 
-  /**
-   * Since when the daemon has had no client and nothing to do (docs/daemon.md "空闲退出"), or undefined while it has:
-   * a client connected, a session loading or starting its agent, or something `activity()` lists. A daemon idle long
-   * enough can stop without losing anything.
-   */
   idleSince(): number | undefined {
-    if (this.#closing || this.#clients.size > 0 || this.#loading.size > 0) return undefined;
-    if (this.activity().length > 0) return undefined;
-    let since = this.#lastClientAt;
-    // A queue with no turn behind it is on disk and waits for a client either way (docs/daemon.md "排队"), and a
-    // background task the agent no longer lists is not known to be working: neither holds the daemon.
-    for (const session of this.#sessions.values()) {
-      if (session.closed) continue;
-      if (session.starting !== undefined) return undefined;
-      since = Math.max(since, session.lastActive);
+    if (
+      this.#closing ||
+      this.#clients.size > 0 ||
+      this.#loading.size > 0 ||
+      this.activity().length > 0
+    )
+      return undefined;
+    let since = Math.max(this.#lastClientAt, this.#worktreeExec.lastActive);
+    for (const s of this.#sessions.values()) {
+      if (s.closed) continue;
+      if (s.starting) return undefined;
+      since = Math.max(since, s.lastActive);
     }
-    if (this.#worktreeExec.lastActive > 0) since = Math.max(since, this.#worktreeExec.lastActive);
     return since;
   }
 
-  /**
-   * Whether the daemon can switch to a new version now without cutting anything short (docs/daemon.md "自动更新"): no
-   * session working, loading or starting its agent, nothing done in any session for `quietMs`, and no terminal running a
-   * command. Unlike `idleSince`, clients may be connected: the app and Loop stay connected, and reconnect after.
-   */
   async quietForUpdate(quietMs: number): Promise<boolean> {
-    if (this.#closing || this.#loading.size > 0) return false;
-    if (this.activity().length > 0) return false;
+    if (this.#closing || this.#loading.size > 0 || this.activity().length > 0) return false;
     const now = this.#now();
     if (this.#worktreeExec.lastActive > 0 && now - this.#worktreeExec.lastActive < quietMs)
       return false;
-    for (const session of this.#sessions.values()) {
-      if (session.closed) continue;
-      if (session.starting !== undefined) return false;
-      if (now - session.lastActive < quietMs) return false;
-    }
+    for (const s of this.#sessions.values())
+      if (!s.closed && (s.starting || now - s.lastActive < quietMs)) return false;
     return !(await this.#terminals.busy());
   }
 
-  /** Whether the daemon is draining for an update: it starts no new turn (docs/daemon.md "自动更新"). */
   get draining(): boolean {
     return this.#draining;
   }
+  drainedForUpdate = async (): Promise<boolean> =>
+    !this.#closing && this.activity().length === 0 && !(await this.#terminals.busy());
+  #turnInProgress = (s: sess.Session): boolean =>
+    s.entry.turnOpen === true || s.busy() || s.pending.size > 0;
+  #changed = (): void => this.#clients.broadcast(P.NOTIFICATIONS.sessionListChanged, {});
 
   setDraining(draining: boolean): void {
     this.#draining = draining;
-    // The switch did not happen (or was called off): what was held for it goes now, here.
-    if (!draining) this.#sendHeld();
+    if (draining) return;
+    for (const s of this.#sessions.values())
+      if (
+        !s.closed &&
+        s.queue.length > 0 &&
+        (s.status() === "idle" || s.status() === "stopped") &&
+        !this.#turnInProgress(s)
+      )
+        this.#turns.dispatchNext(s);
   }
 
-  /**
-   * Draining is over without a restart: in a session with no turn, what waits goes on, one after the other. That
-   * includes prompts queued before draining, whose turn ended while no next prompt was taken.
-   */
-  #sendHeld(): void {
-    for (const session of this.#sessions.values()) {
-      if (session.closed || session.queue.length === 0) continue;
-      const status = session.status();
-      if (status !== "idle" && status !== "stopped") continue;
-      if (this.#turnInProgress(session)) continue;
-      this.#turns.dispatchNext(session);
-    }
-  }
-
-  /**
-   * A new daemon, after a switch, sends what the old one held for it: each session with prompts queued for the update
-   * has its agent started and resumed (`#send`), no client needed. What was queued before draining is handed back.
-   */
   async #resumeHeld(): Promise<void> {
     for (const [id, entry] of this.#index.list()) {
-      if (entry.queued !== true || this.#closing) continue;
+      if (!entry.queued || this.#closing) continue;
       try {
-        const session = await this.#session(id);
-        if (session.closed) continue;
-        const count = session.queue.resumeUpdate((entries) =>
-          this.#handBack(session, entries, "interrupted"),
-        );
+        const s = await this.#session(id);
+        if (s.closed) continue;
+        const count = s.queue.resumeUpdate((entries) => this.#handBack(s, entries, "interrupted"));
         if (!count) continue;
         this.#log.info("held_prompts_resumed", { session: id, count });
-        // A prompt that came in while the session was loading has started a turn: the held ones go after it.
-        const status = session.status();
-        if ((status !== "idle" && status !== "stopped") || this.#turnInProgress(session)) continue;
-        this.#turns.dispatchNext(session);
-      } catch (error) {
-        this.#log.warn("held_prompts_resume_failed", { session: id, error: errorText(error) });
+        if ((s.status() === "idle" || s.status() === "stopped") && !this.#turnInProgress(s))
+          this.#turns.dispatchNext(s);
+      } catch (e) {
+        this.#log.warn("held_prompts_resume_failed", { session: id, error: errorText(e) });
       }
     }
   }
 
-  /**
-   * Whether a draining daemon has nothing left to wait for: no turn, no request waiting, no background task (what is
-   * queued does not count) and no terminal running a command. No quiet time is asked: no new turn can start.
-   */
-  async drainedForUpdate(): Promise<boolean> {
-    if (this.#closing) return false;
-    if (this.activity().length > 0) return false;
-    return !(await this.#terminals.busy());
-  }
-
-  /** Tells the clients that take it (`_cycle/daemon/update`) the daemon's update state as it now is. */
   announceUpdate(): void {
     const state = this.#updateState?.();
-    if (state !== undefined) this.#clients.broadcastUpdate(NOTIFICATIONS.daemonUpdate, state);
+    if (state) this.#clients.broadcastUpdate(P.NOTIFICATIONS.daemonUpdate, state);
   }
 
-  /**
-   * Before a forced switch: what the stop will cut short, as counts, and in each session whose background tasks it
-   * stops, a note saying so (the same words as `cycle stop --force`).
-   */
   async noteForcedStop(): Promise<{ sessions: number; background: number }> {
-    let sessions = 0;
-    let background = 0;
-    for (const session of this.#sessions.values()) {
-      if (session.closed) continue;
-      const tasks = session.backgroundCount();
-      if (this.#turnInProgress(session) || tasks > 0) sessions += 1;
-      if (tasks === 0) continue;
+    let [sessions, background] = [0, 0];
+    for (const s of this.#sessions.values()) {
+      if (s.closed) continue;
+      const tasks = s.backgroundCount();
+      if (this.#turnInProgress(s) || tasks > 0) sessions++;
+      if (!tasks) continue;
       background += tasks;
-      await this.#write(session, {
+      await this.#write(s, {
         kind: "update",
         data: {
           sessionUpdate: "notice",
@@ -708,486 +516,357 @@ export class Daemon {
         },
       });
     }
-    background += this.#worktreeExec.size;
-    return { sessions, background };
+    return { sessions, background: background + this.#worktreeExec.size };
   }
 
-  /** A turn has started and not ended: on record, or as the daemon has it (a prompt still on its way to the agent). */
-  #turnInProgress(session: Session): boolean {
-    const status = session.status();
-    return (
-      session.entry.turnOpen === true ||
-      status === "running" ||
-      status === "requires_action" ||
-      session.pending.size > 0
-    );
-  }
-
-  /** For tests: how many history records the search index has read so far (a record is read once). */
-  get searchProcessed(): number {
-    return this.#search.processed;
+  removeMigratedLegacy(): void {
+    this.#db.removeMigratedLegacy();
   }
 
   async close(): Promise<void> {
-    // Stopping the agents is not a reason to hand anything back: what waits stays for the next start.
     this.#closing = true;
-    // Terminals do not outlive the daemon (docs/protocol.md §8 "终端"). Their shells are hung up now and given their
-    // grace while the sessions stop, not before.
-    const terminals = this.#terminals.closeAll();
-    const worktreeExec = this.#worktreeExec.closeAll();
+    const [terminals, worktreeExec, authCleanup] = [
+      this.#terminals.closeAll(),
+      this.#worktreeExec.closeAll(),
+      this.#auth.close(),
+    ];
     this.#standby.clear();
-    const authCleanup = this.#auth.close();
-    for (const session of this.#sessions.values()) {
-      const deleted = session.closed;
-      // A turn cut short says so in the history before the agent goes (docs/protocol.md §8): it is not left running.
-      if (!deleted && this.#turns.restoreReserved(session)) await this.#publishQueue(session);
-      if (!deleted && this.#turnInProgress(session)) {
-        await this.#interrupt(session, "Cycle was stopped while this turn was running");
-      }
-      session.closed = true;
-      session.link?.kill();
-      for (const attachment of session.attachments) session.detach(attachment);
-      if (!deleted) await this.#syncLogSummary(session, true);
-      await session.log.close();
+    for (const s of this.#sessions.values()) {
+      const deleted = s.closed;
+      if (!deleted && this.#turns.restoreReserved(s)) await this.#publishQueue(s);
+      if (!deleted && this.#turnInProgress(s))
+        await this.#interrupt(s, "Cycle was stopped while this turn was running");
+      s.closed = true;
+      s.link?.kill();
+      await Promise.all([...s.attachments].map((a) => a.flush?.()));
+      for (const a of s.attachments) s.detach(a);
+      if (!deleted) await this.#syncLogSummary(s, true);
+      await s.log.close();
     }
     this.#sessions.clear();
     this.#connectors.close();
-    await this.#modelProviders.close();
-    // What the sessions noted as they went (an unread mark, a usage) is written by now, not dropped.
-    await this.#index.flush();
-    await this.#optionsCache.flush();
-    await terminals;
-    await worktreeExec;
-    await authCleanup;
+    await Promise.all([
+      this.#modelProviders.close(),
+      this.#index.flush(),
+      this.#optionsCache.flush(),
+      terminals,
+      worktreeExec,
+      authCleanup,
+    ]);
+    this.#db.close();
   }
 
-  #dropped(conn: ClientConn): void {
+  #dropped(conn: sess.ClientConn): void {
     this.#clients.delete(conn);
     this.#terminals.detachAll(conn.id);
     this.#worktreeExec.abortConnection(conn.id);
     this.#auth.onConnectionClosed(conn.id);
     this.#lastClientAt = this.#now();
-    for (const session of this.#sessions.values()) {
-      session.disconnect(conn, this.#now());
-      if (session.returnOwner?.conn === conn && !session.returnOwner.acknowledging) {
-        session.returnOwner = undefined;
-        this.#offerReturn(session);
+    for (const s of this.#sessions.values()) {
+      s.disconnect(conn, this.#now());
+      if (s.returnOwner?.conn === conn && !s.returnOwner.acknowledging) {
+        s.returnOwner = undefined;
+        this.#offerReturn(s);
       }
-      this.#abandonForms(session);
+      if (![...s.attachments].some((a) => a.conn.elicitation))
+        for (const p of [...s.pending.values()])
+          if (p.method === ELICITATION)
+            this.#settle(s, p, { action: "cancel", _meta: { [M.noClient]: true } });
     }
-  }
-
-  /** Whether some attached client has said it can answer a form. */
-  #canAskForms(session: Session): boolean {
-    return [...session.attachments].some((attachment) => attachment.conn.elicitation);
-  }
-
-  /**
-   * A form is asked only while some attached client can answer it. When the last one goes the
-   * agent is told so, as it is when none is attached to begin with, instead of waiting for a client
-   * that may never come back.
-   */
-  #abandonForms(session: Session): void {
-    if (this.#canAskForms(session)) return;
-    for (const pending of [...session.pending.values()]) {
-      if (pending.method === ELICITATION) {
-        this.#settle(session, pending, { action: "cancel", _meta: { [META.noClient]: true } });
-      }
-    }
-  }
-
-  #changed(): void {
-    this.#clients.broadcast(NOTIFICATIONS.sessionListChanged, {});
   }
 
   #definition(id: string): AgentDefinition {
-    const definition = this.#agents.get(id);
-    if (definition === undefined) {
-      throw new RpcError(CycleErrorCode.AgentUnavailable, "No such agent", { agent: id });
-    }
-    return definition;
+    const def = this.#agents.get(id);
+    if (!def)
+      throw new err.RpcError(P.CycleErrorCode.AgentUnavailable, "No such agent", { agent: id });
+    return def;
   }
 
-  /**
-   * A loaded session, loading it from the index and its log if it is not yet. Everyone who asks
-   * while it loads gets the one load: a log has a single writer, and two loads would be two.
-   */
-  #session(sessionId: string): Promise<Session> {
-    const loaded = this.#sessions.get(sessionId);
-    // A session being deleted is already gone to everyone who asks.
-    if (loaded?.closed) return Promise.reject(sessionNotFound(sessionId));
-    if (loaded !== undefined) return Promise.resolve(loaded);
-    const loading = this.#loading.get(sessionId);
-    if (loading !== undefined) return loading;
-    const entry = this.#index.get(sessionId);
-    if (entry === undefined) return Promise.reject(sessionNotFound(sessionId));
+  #session(id: string): Promise<sess.Session> {
+    const loaded = this.#sessions.get(id);
+    if (loaded?.closed) return Promise.reject(err.sessionNotFound(id));
+    if (loaded) return Promise.resolve(loaded);
+    const loading = this.#loading.get(id);
+    if (loading) return loading;
+    const entry = this.#index.get(id);
+    if (!entry) return Promise.reject(err.sessionNotFound(id));
     const load = (async () => {
-      const log = await this.#store.open(sessionId, "existing");
-      const session = new Session(sessionId, entry, log);
-      session.lastActive = this.#now();
-      // The queue is the last snapshot in the log; the index says whether there is anything to look for.
-      if (entry.queued === true) await this.#restoreQueue(session);
-      this.#clamp(session);
-      this.#watch(session);
-      await this.#backfill(session);
-      void this.#syncLogSummary(session);
-      this.#sessions.set(sessionId, session);
-      this.#log.debug("session_loaded", { session: sessionId, queued: session.queue.length });
-      return session;
-    })().finally(() => {
-      this.#loading.delete(sessionId);
-    });
-    this.#loading.set(sessionId, load);
+      const s = new sess.Session(id, entry, await this.#store.open(id, "existing"));
+      s.lastActive = this.#now();
+      if (entry.queued) await this.#restoreQueue(s);
+      const last = s.log.lastSeq();
+      const clamp: Partial<SessionEntry> = {};
+      if ((s.entry.readSeq ?? 0) > last) clamp.readSeq = last;
+      if ((s.entry.attentionSeq ?? 0) > last) clamp.attentionSeq = last;
+      if (Object.keys(clamp).length > 0) this.#remember(s, clamp, false);
+      this.#watch(s);
+      await this.#backfill(s);
+      void this.#syncLogSummary(s);
+      this.#sessions.set(id, s);
+      this.#log.debug("session_loaded", { session: id, queued: s.queue.length });
+      return s;
+    })().finally(() => this.#loading.delete(id));
+    this.#loading.set(id, load);
     return load;
   }
 
-  // ---- agents ----
-
-  /**
-   * What the agent is told of the session's folder: `cycle/trusted` when someone has decided
-   * (docs/protocol.md §8 "信任文件夹"), nothing when nobody has or the folder is gone.
-   */
   async #trustMeta(cwd: string): Promise<Record<string, boolean>> {
     const real = await realFolder(cwd).catch(() => undefined);
     const trusted = real === undefined ? null : this.#trust.of(real).trusted;
-    return trusted === null ? {} : { [META.trusted]: trusted };
+    return trusted === null ? {} : { [M.trusted]: trusted };
   }
 
-  /** A session's folder, from the index: nothing of the session (its log) needs loading to read in it. */
-  #cwdOf(sessionId: string): string {
-    const entry = this.#index.get(sessionId);
-    // A session being deleted is already gone to everyone who asks.
-    if (entry === undefined || this.#sessions.get(sessionId)?.closed === true)
-      throw sessionNotFound(sessionId);
+  #cwdOf(id: string): string {
+    const entry = this.#index.get(id);
+    if (!entry || this.#sessions.get(id)?.closed) throw err.sessionNotFound(id);
     return entry.cwd;
   }
 
-  /**
-   * A decision changed: every agent in that folder was started with the old one, and would write it
-   * back each time it starts a process. Each is stopped as soon as it has nothing to do (now, for an
-   * idle one), so the next prompt starts it again with the new decision.
-   */
   async #applyTrust(folder: string): Promise<void> {
-    const running = [...this.#sessions.values()].filter(
-      (s) => s.link !== undefined || s.starting !== undefined,
-    );
+    const running = [...this.#sessions.values()].filter((s) => s.link || s.starting);
     const reals = new Map<string, string | undefined>();
     await Promise.all(
-      [...new Set(running.map((s) => s.entry.cwd))].map(async (cwd) => {
-        reals.set(cwd, await realFolder(cwd).catch(() => undefined));
-      }),
+      [...new Set(running.map((s) => s.entry.cwd))].map(async (cwd) =>
+        reals.set(cwd, await realFolder(cwd).catch(() => undefined)),
+      ),
     );
-    for (const session of running) {
-      const real = reals.get(session.entry.cwd);
-      if (real === undefined || !within(real, folder)) continue;
-      session.markStale("trust");
-      this.#restartIfStale(session);
+    for (const s of running) {
+      const real = reals.get(s.entry.cwd);
+      if (real !== undefined && within(real, folder)) {
+        s.markStale("trust");
+        this.#restartIfStale(s);
+      }
     }
   }
 
-  /**
-   * Starts `agentId` ahead of any session, when it can be (`AgentDefinition.standby`): the process is up and initialised
-   * by the time a session wants it, and the next session to start takes it over instead of starting one (
-   * CYC-294). One per agent; it is let go after `standbyMs` with no one to take it, when the agent's account or settings
-   * change, or when the daemon stops. Says nothing if it cannot: the session then starts its own, as before.
-   */
-  async prewarmAgent(agentId: string): Promise<void> {
-    const definition = this.#definition(agentId);
-    if (!this.#closing) await this.#standby.prewarm(definition);
-  }
+  prewarmAgent = async (agentId: string): Promise<void> => {
+    const def = this.#definition(agentId);
+    if (!this.#closing) await this.#standby.prewarm(def);
+  };
 
-  /**
-   * Reconcile unprompted warm processes for `agentId` against its current `maxAhead` limit:
-   * - `limit === 0` (e.g. `warmStart: false`) terminates all unprompted idle warm processes immediately;
-   * - `limit > 0` terminates the oldest excess warm processes FIFO (keeping `keep` when given).
-   * Sessions remain in the index with state `stopped` and history intact.
-   */
-  #reconcileWarmPool(agentId: string, keep?: Session, overrideLimit?: number): void {
+  #reconcileWarmPool(agentId: string, keep?: sess.Session, overrideLimit?: number): void {
     const rawLimit = this.#agents.get(agentId)?.maxAhead;
     const limit = overrideLimit ?? (typeof rawLimit === "function" ? rawLimit() : rawLimit);
     if (limit === undefined) return;
     const ahead = [...this.#sessions.values()].filter(
       (s) =>
         s.entry.agent === agentId &&
-        s.link !== undefined &&
-        s.starting === undefined &&
-        s.entry.prompted !== true &&
+        s.link &&
+        !s.starting &&
+        !s.entry.prompted &&
         s.status() === "idle" &&
-        s.queue.length === 0,
+        !s.queue.length,
     );
-    const excess = Math.max(0, ahead.length - limit);
-    for (const old of ahead.slice(0, excess)) {
-      if (limit > 0 && old === keep) continue;
-      old.link?.kill();
-    }
+    for (const old of ahead.slice(0, Math.max(0, ahead.length - limit)))
+      if (limit === 0 || old !== keep) old.link?.kill();
   }
 
-  /**
-   * An agent started for a session that has had no prompt holds a process for nothing yet. Past its agent's
-   * `maxAhead` of them, counted among that agent's sessions, the oldest is let go (the session `keep` is the newest, and stays): its next prompt starts one again.
-   */
-  #letGoOfOldestAhead(keep: Session): void {
-    this.#reconcileWarmPool(keep.entry.agent, keep);
-  }
-
-  /** Marks all running/starting sessions of `agentId` stale so idle ones recycle immediately and busy ones after their turn. */
   #markAgentStale(agentId: string, reason: "auth" | "runtime_config"): void {
     const latest = this.#lastChange.get(agentId) ?? new Map<string, number>();
     latest.set(reason, ++this.#generation);
     this.#lastChange.set(agentId, latest);
     this.#standby.invalidate(agentId);
-    for (const session of this.#sessions.values()) {
-      if (session.entry.agent !== agentId) continue;
-      if (session.link === undefined && session.starting === undefined) continue;
-      session.markStale(reason);
-      this.#restartIfStale(session);
-    }
+    for (const s of this.#sessions.values())
+      if (s.entry.agent === agentId && (s.link || s.starting)) {
+        s.markStale(reason);
+        this.#restartIfStale(s);
+      }
   }
 
-  /** Marks `session` stale with every reason its agent was made stale for since `generation` (when its start began). */
-  #staleSince(session: Session, generation: number): void {
-    for (const [reason, last] of this.#lastChange.get(session.entry.agent) ?? [])
-      if (last > generation) session.markStale(reason);
+  #staleSince(s: sess.Session, gen: number): void {
+    for (const [reason, last] of this.#lastChange.get(s.entry.agent) ?? [])
+      if (last > gen) s.markStale(reason);
   }
 
-  /**
-   * The account an agent is signed in with changed (sign-out, or a sign-in that completed): what was started with the
-   * old one goes. Unprompted warm processes end now; the rest are marked stale and recycle once idle (a turn or a
-   * background task is never interrupted). What the daemon knows of the old account (plan usage, observed tier) is
-   * forgotten, and every client is told the usage is now empty.
-   */
   #accountChanged(agentId: string): void {
     this.#reconcileWarmPool(agentId, undefined, 0);
     this.#markAgentStale(agentId, "auth");
     this.#planLimits.delete(agentId);
     this.#observedTier.delete(agentId);
-    if (this.#planUsage.delete(agentId)) {
-      const usage: PlanUsage = { windows: [], at: this.#now() };
-      this.#clients.broadcast(PLAN_USAGE_CHANGED, { agent: agentId, usage });
-    }
+    if (this.#planUsage.delete(agentId))
+      this.#clients.broadcast(P.PLAN_USAGE_CHANGED, {
+        agent: agentId,
+        usage: { windows: [], at: this.#now() },
+      });
   }
 
-  /** Stops an agent started with a trust/runtime/auth state that has changed since, once it has nothing to do. */
-  #restartIfStale(session: Session): void {
-    if (!session.isStale()) return;
-    if (session.link === undefined && session.starting === undefined) {
-      // No agent: the next one is started with the state as it is then.
-      session.clearStale();
+  #restartIfStale(s: sess.Session): void {
+    if (!s.isStale()) return;
+    if (!s.link && !s.starting) {
+      s.clearStale();
       return;
     }
-    if (session.link === undefined || session.starting !== undefined) return;
-    if (session.status() !== "idle" || session.queue.length > 0) return;
-    // A sub-agent is waited for; a task is not: a watcher may never end, and a trust or auth change must not wait on it.
-    if (session.backgroundSubagents() > 0) return;
-    session.clearStale();
-    session.link.kill();
+    if (
+      !s.link ||
+      s.starting ||
+      s.status() !== "idle" ||
+      s.queue.length > 0 ||
+      s.backgroundSubagents() > 0
+    )
+      return;
+    s.clearStale();
+    s.link.kill();
   }
 
-  /** Starts the agent for a session and has it create or resume it. */
-  async #startAgent(session: Session, mode: "new" | "resume", create?: NewSessionRequest) {
-    const removal = this.#cacheRemovals.active(session.entry.agent);
+  async #startAgent(s: sess.Session, mode: "new" | "resume", create?: ACP.NewSessionRequest) {
+    const removal = this.#cacheRemovals.active(s.entry.agent);
     if (removal) await removal.catch(() => undefined);
-    const definition = this.#definition(session.entry.agent);
-    // Before the process is made: its environment and options are read from what holds now.
-    const generation = this.#generation;
-    const trust = await this.#trustMeta(session.entry.cwd);
-    // The connection can end before connect() has returned the link (an agent that fails to start,
-    // or exits at once): the end is noted, and acted on once there is a link to act on.
+    const [def, generation, trust] = [
+      this.#definition(s.entry.agent),
+      this.#generation,
+      await this.#trustMeta(s.entry.cwd),
+    ];
     let connected: AgentLink | undefined;
     let endedEarly = false;
     const handlers: LinkHandlers = {
-      update: (update, sessionId) => {
-        // A sub-agent it announced speaks under its own id (ACP v2): that is the sub-agent's conversation. Any other id
-        // is taken as the session's own, as before the agent named one.
-        if (session.isChild(sessionId)) this.#onChildUpdate(session, sessionId, update);
-        else this.#onUpdate(session, update);
-      },
-      permission: (params, signal) => this.#onPermission(session, params, signal),
-      elicitation: (params, signal) => this.#onElicitation(session, params, signal),
-      worktree: (call) => this.#worktrees.native(session.id, call),
+      update: (u, sid) => (s.isChild(sid) ? this.#onChildUpdate(s, sid, u) : this.#onUpdate(s, u)),
+      permission: (p, sig) => this.#onPermission(s, p, sig),
+      elicitation: (p, sig) => this.#onElicitation(s, p, sig),
+      worktree: (call) => this.#worktrees.native(s.id, call),
       closed: () => {
-        if (connected === undefined) endedEarly = true;
-        else this.#onAgentClosed(session, connected);
+        if (!connected) endedEarly = true;
+        else this.#onAgentClosed(s, connected);
       },
     };
-    // An agent already started for it (`prewarmAgent`) is taken over, not started again; one still starting is waited for,
-    // since it is that much of the way there. Only a new session without environment variables: one resumed, or one whose
-    // commands need per-session launch variables (e.g. agy's ZDOTDIR/BASH_ENV, CYC-314), launches with its own context.
-    const sessionEnv = commandVariables(session.entry);
+    const sessionEnv = commandVariables(s.entry);
     const loopRole =
-      session.entry.origin?.kind === "loop" ? (session.entry.origin.role ?? "unknown") : undefined;
-    const canTakeStandby =
+      s.entry.origin?.kind === "loop" ? (s.entry.origin.role ?? "unknown") : undefined;
+    const canStandby =
       mode === "new" &&
       Object.keys(sessionEnv).length === 0 &&
-      !(loopRole !== undefined && definition.usesLoopRole === true);
-    const ahead = canTakeStandby
-      ? await this.#standby.take(session.entry.agent, handlers)
-      : undefined;
+      !(loopRole !== undefined && def.usesLoopRole === true);
+    const ahead = canStandby ? await this.#standby.take(s.entry.agent, handlers) : undefined;
     if (!ahead && this.#closing)
-      throw new RpcError(CycleErrorCode.AgentUnavailable, "Cycle is stopping");
+      throw new err.RpcError(P.CycleErrorCode.AgentUnavailable, "Cycle is stopping");
     const link =
       ahead ??
-      (await AgentLink.connect(
-        definition,
-        handlers,
-        // Its environment's variables, for the commands it runs (docs/protocol.md §6 "环境").
-        { sessionId: session.id, sessionEnv, ...(loopRole !== undefined ? { loopRole } : {}) },
-      ));
+      (await AgentLink.connect(def, handlers, {
+        sessionId: s.id,
+        sessionEnv,
+        ...(loopRole !== undefined ? { loopRole } : {}),
+      }));
     connected = link;
-    session.link = link;
-    if (endedEarly) this.#onAgentClosed(session, link);
+    s.link = link;
+    if (endedEarly) this.#onAgentClosed(s, link);
     try {
-      if (this.#closing) throw new RpcError(CycleErrorCode.AgentUnavailable, "Cycle is stopping");
-      // Cycle's connectors, each through the gateway (docs/protocol.md §14). A session's own servers keep their names.
-      const own: McpServer[] =
-        (mode === "new" ? create?.mcpServers : undefined) ??
-        madeWith(session.entry).mcpServers ??
-        [];
-      // What its plugins bring is made current first: a plugin can have changed without anyone having looked.
-      if (link.mcpHttp) await this.#plugins.beforeAgentStarts(session.entry.agent);
-      const connectors = link.mcpHttp
-        ? await this.#connectors.serversFor(
-            session.id,
-            session.entry.cwd,
-            new Set(
-              own.flatMap((server) => (typeof server.name === "string" ? [server.name] : [])),
-            ),
-            session.entry.agent,
-          )
-        : [];
-      const mcpServers = [...own, ...connectors];
-      // Found among the shipped ones each time the agent starts: a plugin gone since is the start's failure, never a
-      // session that runs without what it asked for.
-      const plugins =
-        session.entry.plugins !== undefined
-          ? { [META.plugins]: this.#plugins.sessionPlugins(session.entry.plugins) }
-          : {};
-      // An agent that loads them only once installed has them installed, of this Cycle's version, before every start:
-      // a resume after an update or a reset of its home too. A new session's were made ready as it was asked for.
-      if (session.entry.plugins !== undefined && mode !== "new")
-        await this.#plugins.prepareSession(session.entry.agent).catch((error: unknown) => {
-          throw new RpcError(
-            CycleErrorCode.AgentUnavailable,
+      if (this.#closing)
+        throw new err.RpcError(P.CycleErrorCode.AgentUnavailable, "Cycle is stopping");
+      const own: ACP.McpServer[] =
+        (mode === "new" ? create?.mcpServers : undefined) ?? acp.madeWith(s.entry).mcpServers ?? [];
+      if (link.mcpHttp) await this.#plugins.beforeAgentStarts(s.entry.agent);
+      const taken = new Set(own.flatMap((sv) => (typeof sv.name === "string" ? [sv.name] : [])));
+      const mcpServers = [
+        ...own,
+        ...(link.mcpHttp
+          ? await this.#connectors.serversFor(s.id, s.entry.cwd, taken, s.entry.agent)
+          : []),
+      ];
+      const loads =
+        def.sessionPlugins === true
+          ? this.#plugins.sessionLoadsFor(s.entry.plugins)
+          : s.entry.plugins
+            ? this.#plugins.sessionPlugins(s.entry.plugins)
+            : [];
+      const plugins = loads.length > 0 ? { [M.plugins]: loads } : {};
+      if (loads.length > 0 && (mode !== "new" || !s.entry.plugins)) {
+        await this.#plugins.prepareSession(s.entry.agent).catch((e: unknown) => {
+          throw new err.RpcError(
+            P.CycleErrorCode.AgentUnavailable,
             "The session plugins could not be made ready",
-            { detail: error instanceof Error ? error.message : String(error) },
+            { detail: e instanceof Error ? e.message : String(e) },
           );
         });
+      }
       if (mode === "new") {
-        const created = await link.agent.request(methods.agent.session.new, {
-          ...(create ?? { cwd: session.entry.cwd }),
+        const created = await link.agent.request(ACP.methods.agent.session.new, {
+          ...(create ?? { cwd: s.entry.cwd }),
           ...(mcpServers.length > 0 ? { mcpServers } : {}),
-          _meta: {
-            ...(create?._meta ?? {}),
-            ...trust,
-            ...plugins,
-            [META.sessionId]: session.id,
-          },
+          _meta: { ...(create?._meta ?? {}), ...trust, ...plugins, [M.sessionId]: s.id },
         });
-        this.#noteObservedTier(session.entry.agent, created);
+        this.#noteObservedTier(s.entry.agent, created);
         return { link, created, generation };
       }
-      session.resuming = true;
-      let resumed: ResumeSessionResponse | undefined;
+      s.resuming = true;
+      let resumed: ACP.ResumeSessionResponse | undefined;
       try {
         try {
-          // What the session was made with goes again: the agent does not keep it across a restart.
-          const { additionalDirectories } = session.entry;
-          const { systemPrompt } = madeWith(session.entry);
-          resumed = await link.agent.request(methods.agent.session.resume, {
-            sessionId: session.entry.agentSessionId,
-            cwd: session.entry.cwd,
-            ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
+          const { additionalDirectories } = s.entry;
+          const { systemPrompt } = acp.madeWith(s.entry);
+          const _meta = {
+            ...trust,
+            ...plugins,
+            ...(s.entry.config?.model ? { [M.model]: s.entry.config.model } : {}),
+            ...(s.entry.hadTurn ? { [M.hadTurn]: true } : {}),
+          };
+          resumed = await link.agent.request(ACP.methods.agent.session.resume, {
+            sessionId: s.entry.agentSessionId,
+            cwd: s.entry.cwd,
+            _meta,
+            ...(additionalDirectories ? { additionalDirectories } : {}),
             ...(mcpServers.length > 0 ? { mcpServers } : {}),
             ...(systemPrompt !== undefined ? { systemPrompt } : {}),
-            _meta: {
-              ...trust,
-              ...plugins,
-              // Where the session began: an agent that serves the owner's own models resumes it on the same provider.
-              ...(session.entry.config?.model !== undefined
-                ? { [META.model]: session.entry.config.model }
-                : {}),
-              // So that an agent that finds no record of a session that had turns says so.
-              ...(session.entry.hadTurn === true ? { [META.hadTurn]: true } : {}),
-            },
           });
-          this.#noteObservedTier(session.entry.agent, resumed);
-          const replacement = resumed._meta?.[META.agentSessionId];
-          if (replacement !== undefined && replacement !== session.entry.agentSessionId) {
-            if (session.entry.hadTurn || typeof replacement !== "string" || !replacement.trim())
+          this.#noteObservedTier(s.entry.agent, resumed);
+          const repl = resumed._meta?.[M.agentSessionId];
+          if (repl !== undefined && repl !== s.entry.agentSessionId) {
+            if (s.entry.hadTurn || typeof repl !== "string" || !repl.trim())
               throw new Error("Invalid replacement agent session ID");
-            await this.#index.update(session.id, { agentSessionId: replacement });
-            session.entry = { ...session.entry, agentSessionId: replacement };
-            // `cycle/artifactDir` in session/list derives from `agentSessionId`, so announce the change.
+            await this.#index.update(s.id, { agentSessionId: repl });
+            s.entry = { ...s.entry, agentSessionId: repl };
             this.#changed();
           }
-        } catch (error) {
-          throw new RpcError(
-            CycleErrorCode.ResumeFailed,
+        } catch (e) {
+          throw new err.RpcError(
+            P.CycleErrorCode.ResumeFailed,
             "The agent could not resume the session",
-            {
-              sessionId: session.id,
-              detail: error instanceof Error ? error.message : String(error),
-            },
+            { sessionId: s.id, detail: e instanceof Error ? e.message : String(e) },
           );
         }
-        // A setting not on record (a session older than the record of what it started with) is
-        // whatever the agent resumed it in: on record from now, so a client can show it.
-        const resumedWith = currentValues(resumed?.configOptions);
+        const resumedWith = sess.currentValues(resumed?.configOptions);
         const missing = Object.fromEntries(
-          Object.entries(resumedWith).filter(([key]) => !(key in (session.entry.config ?? {}))),
+          Object.entries(resumedWith).filter(([k]) => !(k in (s.entry.config ?? {}))),
         );
-        if (Object.keys(missing).length > 0) {
-          this.#remember(session, { config: { ...missing, ...(session.entry.config ?? {}) } });
-        }
-        // What was saved is put back, setting by setting. Keep `session.resuming` true until
-        // restoration completes so intermediate `config_option_update` notifications cannot clobber
-        // saved settings that have not been re-applied yet.
+        if (Object.keys(missing).length > 0)
+          this.#remember(s, { config: { ...missing, ...(s.entry.config ?? {}) } });
         const refused: { configId: string; wanted: string }[] = [];
-        for (const [configId, value] of orderedConfigEntries(session.entry.config ?? {})) {
+        for (const [configId, value] of sess.orderedConfigEntries(s.entry.config ?? {})) {
           await link.agent
-            .request(methods.agent.session.setConfigOption, {
-              sessionId: session.entry.agentSessionId,
+            .request(ACP.methods.agent.session.setConfigOption, {
+              sessionId: s.entry.agentSessionId,
               configId,
               type: "id",
               value,
             })
-            .catch((error: unknown) => {
-              // Only the agent's own answer is a refusal. A link that broke is not: the record is kept.
-              if (typeof (error as { code?: unknown } | null)?.code === "number")
+            .catch((e: unknown) => {
+              if (typeof (e as { code?: unknown } | null)?.code === "number")
                 refused.push({ configId, wanted: value });
             });
         }
-        if (refused.length > 0) await this.#configNotRestored(session, refused, resumedWith);
+        if (refused.length > 0) await this.#configNotRestored(s, refused, resumedWith);
       } finally {
-        session.resuming = false;
+        s.resuming = false;
       }
       const resumedModels = choicesFromConfigOptions(resumed?.configOptions, "model");
-      if (resumedModels !== undefined) {
+      if (resumedModels)
         void this.#optionsCache
-          .update(session.entry.agent, "model", resumedModels)
+          .update(s.entry.agent, "model", resumedModels)
           .catch(() => undefined);
-      }
-      this.#staleSince(session, generation);
+      this.#staleSince(s, generation);
       return { link, created: undefined, generation };
-    } catch (error) {
-      session.link = undefined;
-      this.#connectors.release(session.id);
+    } catch (e) {
+      s.link = undefined;
+      this.#connectors.release(s.id);
       link.kill();
-      throw error;
+      throw e;
     }
   }
 
-  /**
-   * Settings the agent refused on resume: the record follows what is in force, and the conversation
-   * says so. Written before the caller can send anything more.
-   */
   async #configNotRestored(
-    session: Session,
+    s: sess.Session,
     refused: { configId: string; wanted: string }[],
     actual: Record<string, string>,
   ): Promise<void> {
-    const config = { ...(session.entry.config ?? {}) };
-    // An agent that listed none of its settings has not said what is in force: the record stays as it is.
+    const config = { ...(s.entry.config ?? {}) };
     const known = Object.keys(actual).length > 0;
     const titles: string[] = [];
     for (const { configId, wanted } of refused) {
@@ -1200,819 +879,639 @@ export class Daemon {
         titles.push(
           `The agent no longer has the setting "${configId}" (it was "${wanted}"). It is not applied.`,
         );
-      } else {
+      } else
         titles.push(
           `The agent did not accept "${wanted}" for "${configId}", and has not said what it is now.`,
         );
-      }
     }
-    // The record first, and waited for, so a client that sees the notice finds the list already right.
-    session.entry = { ...session.entry, config };
-    await this.#index.update(session.id, { config });
+    s.entry = { ...s.entry, config };
+    await this.#index.update(s.id, { config });
     this.#changed();
-    for (const title of titles) {
-      await this.#write(session, {
+    for (const title of titles)
+      await this.#write(s, {
         kind: "update",
         data: { sessionUpdate: "notice", severity: "warning", title },
       });
-    }
   }
 
-  /** The agent for a session, started if it is not running. */
-  async #ensureAgent(session: Session): Promise<AgentLink> {
-    // Whatever asks for the agent is about to use it (a prompt, a setting): not idle, so not let go under it.
-    session.lastActive = this.#now();
-    if (session.starting !== undefined) return session.starting;
-    if (session.link !== undefined) return session.link;
-    session.starting ??= this.#startAgent(session, "resume")
+  async #ensureAgent(s: sess.Session): Promise<AgentLink> {
+    s.lastActive = this.#now();
+    if (s.starting) return s.starting;
+    if (s.link) return s.link;
+    s.starting ??= this.#startAgent(s, "resume")
       .then(({ link }) => {
-        // A start is something happening: its idle time is counted from when it is up.
-        session.lastActive = this.#now();
+        s.lastActive = this.#now();
         return link;
       })
       .finally(() => {
-        session.starting = undefined;
+        s.starting = undefined;
       });
-    return session.starting;
+    return s.starting;
   }
 
   #notePlanUsage(agent: string, update: unknown): void {
-    const parsed = PlanUsageSchema.safeParse(update);
+    const parsed = P.PlanUsageSchema.safeParse(update);
     if (!parsed.success) return;
-    const told = parsed.data;
-    // Limit by limit: an event may name only some, and each session's process tells what it last heard, so each
-    // limit keeps the newest word of it from any of them (an older one does not replace it).
     const limits =
-      this.#planLimits.get(agent) ?? new Map<string, { window: PlanWindow; at: number }>();
+      this.#planLimits.get(agent) ?? new Map<string, { window: P.PlanWindow; at: number }>();
     let changed = false;
-    for (const window of told.windows) {
-      const known = limits.get(window.kind);
-      if (known !== undefined && known.at > told.at) continue;
-      limits.set(window.kind, { window, at: told.at });
+    for (const w of parsed.data.windows) {
+      const known = limits.get(w.kind);
+      if (known && known.at > parsed.data.at) continue;
+      limits.set(w.kind, { window: w, at: parsed.data.at });
       changed = true;
     }
     if (!changed) return;
     this.#planLimits.set(agent, limits);
     const kept = [...limits.values()];
-    const usage: PlanUsage = {
+    const usage: P.PlanUsage = {
       windows: kept.map((l) => l.window),
       at: Math.max(...kept.map((l) => l.at)),
     };
     this.#planUsage.set(agent, usage);
-    this.#clients.broadcast(PLAN_USAGE_CHANGED, { agent, usage });
+    this.#clients.broadcast(P.PLAN_USAGE_CHANGED, { agent, usage });
   }
 
   #noteObservedTier(agent: string, response: unknown): void {
     const tier = (response as { _meta?: { antigravity?: { tier?: unknown } } } | undefined)?._meta
       ?.antigravity?.tier;
-    if (typeof tier === "string" && tier.trim() !== "") {
+    if (typeof tier === "string" && tier.trim() !== "")
       this.#observedTier.set(agent, { plan: tier.trim(), observedAt: this.#now() });
-    }
   }
 
-  async #readAgentSetup(params: {
+  #requireKnownAgent(agent: string): AgentDefinition {
+    const def = this.#agents.get(agent);
+    if (!def)
+      throw new err.RpcError(err.INVALID_PARAMS, `Unknown agent: ${agent}`, {
+        reason: "unknown_agent",
+        agent,
+      });
+    return def;
+  }
+
+  async #readAgentSetup(p: {
     agent: string;
     refreshUsage?: boolean | undefined;
     forceRefresh?: boolean | undefined;
-  }): Promise<AgentSetupSnapshot> {
-    const definition = this.#agents.get(params.agent);
-    if (!definition) {
-      throw new RpcError(INVALID_PARAMS, `Unknown agent: ${params.agent}`, {
-        reason: "unknown_agent",
-        agent: params.agent,
-      });
-    }
-    const configFile = readConfigFileStatus(this.#configFile);
-    const setup = definition.setup;
+  }): Promise<P.AgentSetupSnapshot> {
+    const def = this.#requireKnownAgent(p.agent);
+    const configFile = cfg.readConfigFileStatus(this.#configFile);
+    const setup = def.setup;
     if (!setup) {
-      const available = (await definition.available?.()) ?? true;
-      const usage = this.#planUsage.get(definition.id);
+      const [available, planUsage] = [
+        (await def.available?.()) ?? true,
+        this.#planUsage.get(def.id),
+      ];
+      const binary = available
+        ? ({ source: "builtin" } as const)
+        : ({ source: "missing", problem: "missing" } as const);
+      const auth = {
+        state: available ? ("auth_unknown" as const) : ("binary_unavailable" as const),
+        ...(available ? { unknownReason: "probe_failed" as const } : {}),
+        method: available ? ("unknown" as const) : ("none" as const),
+        signInModes: [],
+        canSignOut: false,
+        loginCommand: loginCommandFor(def.id, this.#dataDir),
+      };
+      const runtime = {
+        schemaVersion: 1 as const,
+        schema: { type: "object" as const, properties: {} },
+        values: {},
+        overrides: [],
+        revision: 0,
+      };
+      const environment = {
+        configFile,
+        dataDir: join(this.#dataDir, def.id),
+        customDataDir: false,
+        allowEnv: [],
+        envNames: [],
+      };
       return {
-        agent: definition.id,
-        name: definition.name,
+        agent: def.id,
+        name: def.name,
         available,
-        binary: available ? { source: "builtin" } : { source: "missing", problem: "missing" },
-        auth: {
-          state: available ? "auth_unknown" : "binary_unavailable",
-          ...(available ? { unknownReason: "probe_failed" as const } : {}),
-          method: available ? "unknown" : "none",
-          signInModes: [],
-          canSignOut: false,
-          loginCommand: loginCommandFor(definition.id, this.#dataDir),
-        },
-        ...(usage !== undefined ? { planUsage: usage } : {}),
+        binary,
+        auth,
+        ...(planUsage ? { planUsage } : {}),
         canRefreshUsage: false,
-        runtime: {
-          schemaVersion: 1,
-          schema: { type: "object", properties: {} },
-          values: {},
-          overrides: [],
-          revision: 0,
-        },
-        environment: {
-          configFile,
-          dataDir: join(this.#dataDir, definition.id),
-          customDataDir: false,
-          allowEnv: [],
-          envNames: [],
-        },
+        runtime,
+        environment,
       };
     }
-
     const [binary, authProbe] = await Promise.all([
-      setup.probeBinary(params.forceRefresh === true ? { forceRefresh: true } : {}),
+      setup.probeBinary(p.forceRefresh === true ? { forceRefresh: true } : {}),
       setup.readAuth({
-        ...(params.refreshUsage !== undefined ? { refreshUsage: params.refreshUsage } : {}),
-        ...(params.forceRefresh !== undefined ? { forceRefresh: params.forceRefresh } : {}),
+        ...(p.refreshUsage !== undefined ? { refreshUsage: p.refreshUsage } : {}),
+        ...(p.forceRefresh !== undefined ? { forceRefresh: p.forceRefresh } : {}),
       }),
     ]);
-
-    if (authProbe.planUsage !== undefined) {
-      this.#notePlanUsage(definition.id, {
-        sessionUpdate: PLAN_USAGE_UPDATE,
-        ...authProbe.planUsage,
-      });
-    }
-
-    const observed = this.#observedTier.get(definition.id);
-    let account = authProbe.account;
-    if (authProbe.state === "signed_in" && observed !== undefined && account?.plan === undefined) {
-      account = {
-        ...account,
-        plan: observed.plan,
-        tierObservedAt: observed.observedAt,
-      };
-    }
-
-    const planUsage = this.#planUsage.get(definition.id);
-    const available = binary.problem === undefined && ((await definition.available?.()) ?? true);
-    const liveAuthState = this.#auth.stateFor(definition.id);
-    const authState = liveAuthState ?? authProbe.state;
-
+    if (authProbe.planUsage)
+      this.#notePlanUsage(def.id, { sessionUpdate: P.PLAN_USAGE_UPDATE, ...authProbe.planUsage });
+    const obs = this.#observedTier.get(def.id);
+    const account =
+      authProbe.state === "signed_in" && obs && !authProbe.account?.plan
+        ? { ...authProbe.account, plan: obs.plan, tierObservedAt: obs.observedAt }
+        : authProbe.account;
+    const [planUsage, available, authState] = [
+      this.#planUsage.get(def.id),
+      binary.problem === undefined && ((await def.available?.()) ?? true),
+      this.#auth.stateFor(def.id) ?? authProbe.state,
+    ];
+    const auth = {
+      state: authState,
+      ...(authState === "auth_unknown" && authProbe.unknownReason
+        ? { unknownReason: authProbe.unknownReason }
+        : {}),
+      method: authProbe.method,
+      ...(authProbe.viaEnv !== undefined ? { viaEnv: authProbe.viaEnv } : {}),
+      ...(account ? { account } : {}),
+      signInModes: [...setup.signInModes()],
+      canSignOut: setup.canSignOut(),
+      loginCommand: setup.loginCommand,
+    };
     return {
-      agent: definition.id,
-      name: definition.name,
+      agent: def.id,
+      name: def.name,
       available,
       binary,
-      auth: {
-        state: authState,
-        ...(authState === "auth_unknown" && authProbe.unknownReason !== undefined
-          ? { unknownReason: authProbe.unknownReason }
-          : {}),
-        method: authProbe.method,
-        ...(authProbe.viaEnv !== undefined ? { viaEnv: authProbe.viaEnv } : {}),
-        ...(account !== undefined ? { account } : {}),
-        signInModes: [...setup.signInModes()],
-        canSignOut: setup.canSignOut(),
-        loginCommand: setup.loginCommand,
-      },
-      ...(planUsage !== undefined ? { planUsage } : {}),
+      auth,
+      ...(planUsage ? { planUsage } : {}),
       canRefreshUsage: setup.canRefreshUsage,
       runtime: setup.runtimeSnapshot(this.#agentSettings),
-      environment: {
-        configFile,
-        ...setup.diagnostics(),
-      },
+      environment: { configFile, ...setup.diagnostics() },
     };
   }
 
-  #notifyAgentSetupChanged(agent: string, revision?: number): void {
+  #notifyAgentSetupChanged = (agent: string, revision?: number): void =>
     this.#clients.broadcast(
-      AGENT_SETUP_CHANGED,
+      P.AGENT_SETUP_CHANGED,
       revision !== undefined ? { agent, revision } : { agent },
     );
-  }
 
-  async #setAgentRuntime(params: {
+  async #setAgentRuntime(p: {
     agent: string;
-    patch: Record<string, AgentRuntimePatchValue>;
+    patch: Record<string, P.AgentRuntimePatchValue>;
     expectedRevision: number;
   }) {
-    const definition = this.#agents.get(params.agent);
-    if (!definition) {
-      throw new RpcError(INVALID_PARAMS, `Unknown agent: ${params.agent}`, {
-        reason: "unknown_agent",
-        agent: params.agent,
-      });
-    }
-    const setup = definition.setup;
+    const setup = this.#requireKnownAgent(p.agent).setup;
     const schema = setup?.runtimeSchema ?? {};
     const before = setup?.runtimeSnapshot(this.#agentSettings).values ?? {};
-
     try {
-      await this.#agentSettings.patch(params.agent, params.patch, params.expectedRevision, schema);
-    } catch (error) {
-      if (error instanceof AgentSettingsConflictError) {
-        throw new RpcError(INVALID_PARAMS, error.message, {
+      await this.#agentSettings.patch(p.agent, p.patch, p.expectedRevision, schema);
+    } catch (e) {
+      if (e instanceof settings.AgentSettingsConflictError)
+        throw new err.RpcError(err.INVALID_PARAMS, e.message, {
           reason: "revision_conflict",
-          currentRevision: error.currentRevision,
+          currentRevision: e.currentRevision,
         });
-      }
-      if (error instanceof AgentSettingsCorruptError) {
-        // The path and the parse error are in daemon.log (agent_settings_unreadable), never sent to a client.
-        throw new RpcError(CycleErrorCode.InvalidConfig, AGENT_SETTINGS_UNREADABLE, {
+      if (e instanceof settings.AgentSettingsCorruptError)
+        throw new err.RpcError(P.CycleErrorCode.InvalidConfig, settings.AGENT_SETTINGS_UNREADABLE, {
           reason: "file_corrupt",
         });
-      }
-      if (error instanceof AgentSettingsValidationError) {
-        throw new RpcError(CycleErrorCode.InvalidConfig, error.message, {
-          reason: error.reason,
-          ...(error.field !== undefined ? { field: error.field } : {}),
+      if (e instanceof settings.AgentSettingsValidationError)
+        throw new err.RpcError(P.CycleErrorCode.InvalidConfig, e.message, {
+          reason: e.reason,
+          ...(e.field !== undefined ? { field: e.field } : {}),
         });
-      }
-      throw error;
+      throw e;
     }
-
     const after = setup?.runtimeSnapshot(this.#agentSettings) ?? {
       values: {} as Record<string, string | number | boolean>,
       overrides: [] as string[],
-      revision: this.#agentSettings.revisionOf(params.agent),
+      revision: this.#agentSettings.revisionOf(p.agent),
     };
-
-    let reconcileWarm = false;
-    let markStale = false;
-    for (const [key, prop] of Object.entries(schema)) {
-      if (before[key] === after.values[key]) continue;
-      const scope = prop._meta?.[META.applyScope];
-      if (scope === "immediate") reconcileWarm = true;
-      else if (scope === "next_idle_restart") markStale = true;
+    let [reconcileWarm, markStale] = [false, false];
+    for (const [k, prop] of Object.entries(schema)) {
+      if (before[k] === after.values[k]) continue;
+      if (prop._meta?.[M.applyScope] === "immediate") reconcileWarm = true;
+      else if (prop._meta?.[M.applyScope] === "next_idle_restart") markStale = true;
     }
-    if (reconcileWarm) this.#reconcileWarmPool(params.agent);
-    if (markStale) this.#markAgentStale(params.agent, "runtime_config");
-
-    this.#notifyAgentSetupChanged(params.agent, after.revision);
-    return {
-      values: after.values,
-      overrides: after.overrides,
-      revision: after.revision,
-    };
+    if (reconcileWarm) this.#reconcileWarmPool(p.agent);
+    if (markStale) this.#markAgentStale(p.agent, "runtime_config");
+    this.#notifyAgentSetupChanged(p.agent, after.revision);
+    return { values: after.values, overrides: after.overrides, revision: after.revision };
   }
 
   #setupProviderFor(agent: string) {
-    const definition = this.#agents.get(agent);
-    if (!definition) {
-      throw new RpcError(INVALID_PARAMS, `Unknown agent: ${agent}`, {
-        reason: "unknown_agent",
-        agent,
-      });
-    }
-    if (definition.setup === undefined) {
-      throw new RpcError(INVALID_PARAMS, `Setup not supported for agent: ${agent}`, {
+    const def = this.#requireKnownAgent(agent);
+    if (!def.setup)
+      throw new err.RpcError(err.INVALID_PARAMS, `Setup not supported for agent: ${agent}`, {
         reason: "unsupported_mode",
         agent,
       });
-    }
-    return definition.setup;
+    return def.setup;
   }
 
-  async #startAgentAuth(
-    connectionId: string,
-    params: { agent: string; mode?: AgentAuthMode | undefined },
-  ) {
-    const setup = this.#setupProviderFor(params.agent);
-    return this.#auth.start(connectionId, params.agent, params.mode, setup);
-  }
-
-  async #submitAgentAuth(connectionId: string, params: { flowId: string; code: string }) {
-    return this.#auth.submit(connectionId, params.flowId, params.code);
-  }
-
-  async #cancelAgentAuth(connectionId: string, params: { flowId: string }) {
-    await this.#auth.cancel(connectionId, params.flowId);
-    return {};
-  }
-
-  async #logoutAgent(params: { agent: string }) {
-    const setup = this.#setupProviderFor(params.agent);
-    await this.#auth.logout(params.agent, setup, () => {
-      // Sign-out lifecycle (docs/protocol.md §16), shared with a completed sign-in.
-      this.#accountChanged(params.agent);
-    });
-    return {};
-  }
-
-  /**
-   * What a sub-agent said or called (docs/protocol.md §9, CYCL-134): kept and told as one record of its parent session,
-   * `_cycle/child_update`, so it has the parent's seq and is replayed with it. Only its conversation: what it would say
-   * of a state, a plan or a usage is not the session's, and its state is `subagent_update`'s. It changes nothing of the
-   * session (its state, its list row, what is worth reading).
-   */
-  #onChildUpdate(session: Session, childId: string, update: SessionUpdate): void {
-    if (session.resuming || session.historyError !== undefined || this.#closing) return;
+  #onChildUpdate(s: sess.Session, childId: string, update: ACP.SessionUpdate): void {
+    if (s.resuming || s.historyError !== undefined || this.#closing) return;
     const kind = (update as { sessionUpdate?: unknown }).sessionUpdate;
-    if (typeof kind !== "string" || !CHILD_UPDATE_KINDS.has(kind)) return;
-    void this.#write(session, {
-      kind: "update",
-      data: { sessionUpdate: CHILD_UPDATE, childId, update } satisfies ChildUpdate,
-    });
+    if (typeof kind === "string" && P.CHILD_UPDATE_KINDS.has(kind))
+      void this.#write(s, {
+        kind: "update",
+        data: { sessionUpdate: P.CHILD_UPDATE, childId, update } satisfies P.ChildUpdate,
+      });
   }
 
-  /**
-   * An update the agent sent of the session itself. What is not the session's (the account's plan usage, a child
-   * update an agent should not make) goes elsewhere or nowhere; what is, is kept (`#persistUpdate`), and a turn's end is
-   * acted on (`#onTurnEnd`).
-   */
-  #onUpdate(session: Session, update: SessionUpdate): void {
+  #onUpdate(s: sess.Session, update: ACP.SessionUpdate): void {
     const kind = (update as { sessionUpdate?: unknown }).sessionUpdate;
-    // The account's, not the session's: kept for the agent and told to every client, never written to a history.
-    if (kind === PLAN_USAGE_UPDATE) {
-      // A process started before the account changed speaks for the old one until it is recycled: not kept.
-      if (!session.isStaleFor("auth")) this.#notePlanUsage(session.entry.agent, update);
+    if (kind === P.PLAN_USAGE_UPDATE) {
+      if (!s.isStaleFor("auth")) this.#notePlanUsage(s.entry.agent, update);
       return;
     }
-    // The daemon's to make from a sub-agent's own updates: an agent does not say it for one.
-    if (kind === CHILD_UPDATE) return;
-    // Known as a sub-agent even when its announce is not kept (a resume replays, say): what it says later under its own
-    // id is then dropped as a sub-agent's, never written as the session's own.
-    const announced = update as { sessionId?: unknown };
-    if (kind === "subagent_update" && typeof announced.sessionId === "string")
-      session.noteChild(announced.sessionId);
-    // Once the daemon is stopping, the turn's end is on record: what the agent says after it is not.
-    if (session.resuming || session.historyError !== undefined || this.#closing) return;
-    // What to say next belongs to the turn that ended: not kept once another has been taken, nor when none was wanted.
+    if (kind === P.CHILD_UPDATE) return;
+    const sid = (update as { sessionId?: unknown }).sessionId;
+    if (kind === "subagent_update" && typeof sid === "string") s.noteChild(sid);
+    if (s.resuming || s.historyError !== undefined || this.#closing) return;
     if (
-      kind === PROMPT_SUGGESTION_UPDATE &&
-      (session.promptSuggestions !== true ||
-        session.status() !== "idle" ||
-        !PromptSuggestionUpdateSchema.safeParse(update).success)
+      kind === P.PROMPT_SUGGESTION_UPDATE &&
+      (!s.promptSuggestions ||
+        s.status() !== "idle" ||
+        !P.PromptSuggestionUpdateSchema.safeParse(update).success)
     )
       return;
-    const state = update as { state?: unknown };
-    if (
-      kind === "state_update" &&
-      (state.state === "running" || state.state === "idle" || state.state === "requires_action")
-    )
-      session.agentState = state.state;
-    // What the agent says in a turn that answers a comment on a document, kept as it comes (before it is written, so the
-    // turn's end finds all of it). Only the session's own: a sub-agent's words are not the answer.
-    if (session.turnDoc !== undefined && kind === "agent_message_chunk")
-      this.#noteSaid(session.turnDoc, update);
-    // An agent that gives its messages no id: what it said before a tool call is narration, not the answer.
-    if (session.turnDoc !== undefined && kind === "tool_call") session.turnDoc.said.delete("");
-    if (!this.#persistUpdate(session, update)) return;
+    const st = (update as { state?: unknown }).state;
+    if (kind === "state_update" && (st === "running" || st === "idle" || st === "requires_action"))
+      s.agentState = st;
+    if (s.turnDoc && kind === "agent_message_chunk") {
+      const u = update as { messageId?: unknown; content?: { type?: unknown; text?: unknown } };
+      if (u.content?.type === "text" && typeof u.content.text === "string") {
+        const id = typeof u.messageId === "string" ? u.messageId : "";
+        s.turnDoc.said.set(id, (s.turnDoc.said.get(id) ?? "") + u.content.text);
+        s.turnDoc.lastId = id;
+      }
+    }
+    if (s.turnDoc && kind === "tool_call") s.turnDoc.said.delete("");
+    if (!this.#persistUpdate(s, update)) return;
     const ended = turnEnd(update);
-    if (ended !== undefined) this.#onTurnEnd(session, ended);
+    if (!ended) return;
+    this.#finishDoc(s, ended.stopReason);
+    if (ended.stopReason === "error")
+      this.#log.warn("turn_ended", {
+        session: s.id,
+        stopReason: ended.stopReason,
+        code: ended.code,
+      });
+    else this.#log.info("turn_ended", { session: s.id, stopReason: ended.stopReason });
+    this.#turns.afterTurn(s, ended.stopReason);
+    this.#onSettled?.();
+    this.#restartIfStale(s);
   }
 
-  /**
-   * Keeps an update in the session's history, with what it tells the daemon (`#learn`), and announces the list when it
-   * changes it. False for one that is not to be kept. Called in the order the updates arrive, so seq follows the
-   * agent's order.
-   */
-  #persistUpdate(session: Session, update: SessionUpdate): boolean {
-    if (!this.#learn(session, update)) return false;
+  #persistUpdate(s: sess.Session, update: ACP.SessionUpdate): boolean {
+    if (!this.#learn(s, update)) return false;
     const kind = (update as { sessionUpdate: string }).sessionUpdate;
-    // What the agent was given for a mention of another session is kept as the mention, not as that session's record.
     const echo = update as { content?: unknown };
-    const content = kind === "user_message" ? collapseSessionMentions(echo.content) : echo.content;
+    const content =
+      kind === "user_message" ? men.collapseSessionMentions(echo.content) : echo.content;
     const kept = content === echo.content ? update : { ...update, content };
-    // The list shows what a session is doing, not what it said: only a change of state is announced
-    // (docs/protocol.md §6). Anything else that changes the list says so where it changes it.
-    // Update before yielding to storage so a concurrent dismissal checks the latest agent signal.
-    const backgroundChanged =
+    const bgChanged =
       (kind === "subagent_update" &&
-        session.noteSubagent(update as unknown as Record<string, unknown>)) ||
-      (kind === TASK_UPDATE && session.noteTask(update as unknown as Record<string, unknown>));
-    const announce = kind === "state_update" || backgroundChanged;
-    void this.#write(session, { kind: "update", data: kept }).then((written) => {
-      if (written && announce) this.#changed();
-      if (written && backgroundChanged) {
-        this.#restartIfStale(session);
-        if (session.backgroundCount() === 0) this.#onSettled?.();
+        s.noteSubagent(update as unknown as Record<string, unknown>)) ||
+      (kind === P.TASK_UPDATE && s.noteTask(update as unknown as Record<string, unknown>));
+    void this.#write(s, { kind: "update", data: kept }).then((written) => {
+      if (written && (kind === "state_update" || bgChanged)) this.#changed();
+      if (written && bgChanged) {
+        this.#restartIfStale(s);
+        if (s.backgroundCount() === 0) this.#onSettled?.();
       }
     });
     return true;
   }
 
-  /** A turn ended (an idle that says why, not a snapshot): it is logged, what is queued goes on, and a stale agent can go. */
-  #onTurnEnd(session: Session, ended: TurnEnd): void {
-    // Before what waits is sent: the next turn may be another comment's, and takes the place of this one.
-    this.#finishDoc(session, ended.stopReason);
-    // How it ended, and the code of a failure: what the agent said about it is in the history, not here.
-    if (ended.stopReason === "error")
-      this.#log.warn("turn_ended", {
-        session: session.id,
-        stopReason: ended.stopReason,
-        code: ended.code,
-      });
-    else this.#log.info("turn_ended", { session: session.id, stopReason: ended.stopReason });
-    this.#turns.afterTurn(session, ended.stopReason);
-    this.#onSettled?.();
-    // A turn that ended with nothing behind it: an agent started with an old trust decision can go now.
-    this.#restartIfStale(session);
-  }
-
-  // ---- the queue (docs/protocol.md §8) ----
-
-  async #restoreQueue(session: Session): Promise<void> {
-    let unknown: QueueEntry | undefined;
-    for (const record of await session.log.read()) {
-      if (record.kind === "meta") {
-        const ack = (record.data as { acknowledgedReturn?: string }).acknowledgedReturn;
-        if (ack) session.returns.delete(ack);
+  async #restoreQueue(s: sess.Session): Promise<void> {
+    let unknown: P.QueueEntry | undefined;
+    for (const rec of await s.log.read()) {
+      if (rec.kind === "meta") {
+        const ack = (rec.data as { acknowledgedReturn?: string }).acknowledgedReturn;
+        if (ack) s.returns.delete(ack);
       } else if (
-        record.kind === "update" &&
-        (record.data as { sessionUpdate?: string } | null)?.sessionUpdate === QUEUE_UPDATE
+        rec.kind === "update" &&
+        (rec.data as { sessionUpdate?: string } | null)?.sessionUpdate === P.QUEUE_UPDATE
       ) {
-        const parsed = QueueUpdateSchema.safeParse(record.data);
+        const parsed = P.QueueUpdateSchema.safeParse(rec.data);
         if (!parsed.success) continue;
         const { entries, dispatching, returnId, returned, reason } = parsed.data;
         unknown = dispatching;
-        session.queue.restore(entries);
+        s.queue.restore(entries);
         if (returnId && returned && reason)
-          session.returns.set(returnId, { returned, reason, durable: true });
+          s.returns.set(returnId, { returned, reason, durable: true });
       }
     }
-    if (unknown) {
-      if (unknown.doc) await this.#publishQueue(session);
-      else await this.#saveReturn(session, [unknown], "interrupted");
-    }
+    if (unknown)
+      await (unknown.doc ? this.#publishQueue(s) : this.#saveReturn(s, [unknown], "interrupted"));
   }
 
-  #indexQueue(session: Session, queued: boolean): Promise<boolean> {
-    if ((session.entry.queued === true) !== queued) {
+  #indexQueue(s: sess.Session, queued: boolean): Promise<boolean> {
+    if ((s.entry.queued === true) !== queued) {
       const patch = { queued: queued ? true : undefined } as Partial<SessionEntry>;
-      session.entry = { ...session.entry, ...patch };
-      session.queueIndexed = this.#index.update(session.id, patch).then(
+      s.entry = { ...s.entry, ...patch };
+      s.queueIndexed = this.#index.update(s.id, patch).then(
         () => true,
-        (error) => {
-          this.#historyFailed(session, error);
+        (e) => {
+          this.#historyFailed(s, e);
           return false;
         },
       );
     }
-    return session.queueIndexed;
+    return s.queueIndexed;
   }
 
-  /**
-   * Writes the queue as it is now, with what was handed back by this change, if anything. Whether
-   * it is on record: a change a person asked for is confirmed to them only once it is.
-   */
+  #hasQueueWork = (s: sess.Session): boolean =>
+    Boolean(s.queue.dispatching || s.queue.length || s.returns.size);
+
   #publishQueue(
-    session: Session,
-    back?: { returnId: string; returned: QueueEntry[]; reason: QueueReason },
+    s: sess.Session,
+    back?: { returnId: string; returned: P.QueueEntry[]; reason: P.QueueReason },
   ): Promise<boolean> {
-    const queued = this.#hasQueueWork(session);
-    const indexed = queued ? this.#indexQueue(session, true) : session.queueIndexed;
-    const appended = this.#write(session, {
-      kind: "update",
-      data: {
-        sessionUpdate: QUEUE_UPDATE,
-        entries: session.queue.snapshot(),
-        ...(session.queue.dispatching && { dispatching: session.queue.dispatching }),
-        ...(session.queue.holdsUpdate ? { hold: "update" } : {}),
-        ...(back !== undefined ? back : {}),
+    const queued = this.#hasQueueWork(s);
+    const indexed = queued ? this.#indexQueue(s, true) : s.queueIndexed;
+    const data = {
+      sessionUpdate: P.QUEUE_UPDATE,
+      entries: s.queue.snapshot(),
+      ...(s.queue.dispatching ? { dispatching: s.queue.dispatching } : {}),
+      ...(s.queue.holdsUpdate ? { hold: "update" } : {}),
+      ...(back ?? {}),
+    };
+    return Promise.all([indexed, this.#write(s, { kind: "update", data })]).then(
+      ([ok, written]) => {
+        if (!ok) return false;
+        if (written) {
+          if (!queued && !this.#hasQueueWork(s)) void this.#indexQueue(s, false);
+          this.#changed();
+        }
+        return written;
       },
-    });
-    return Promise.all([indexed, appended]).then(([discoverable, written]) => {
-      if (!discoverable) return false;
-      if (written) {
-        if (!queued && !this.#hasQueueWork(session)) void this.#indexQueue(session, false);
-        this.#changed();
-      }
-      return written;
-    });
+    );
   }
 
-  #hasQueueWork(session: Session): boolean {
-    return !!(session.queue.dispatching || session.queue.length || session.returns.size);
-  }
-
-  /**
-   * Hands everything waiting back, to be put in the input box. Nothing is sent. A client acts on
-   * what is handed back only when it is there to be told, so with no client attached the queue
-   * stays, and is handed back, for the same reason, when one attaches. `force` is for that.
-   */
-  #returnQueue(session: Session, reason: QueueReason, force = false): void {
+  #returnQueue(s: sess.Session, reason: P.QueueReason, force = false): void {
     if (this.#closing) return;
-    const restored = reason !== "interrupted" && this.#turns.restoreReserved(session);
+    const restored = reason !== "interrupted" && this.#turns.restoreReserved(s);
     if (restored && reason === "cancelled") {
-      session.agentState = "idle";
-      this.#persistUpdate(session, {
+      s.agentState = "idle";
+      this.#persistUpdate(s, {
         sessionUpdate: "state_update",
         state: "idle",
         stopReason: "cancelled",
-      } as SessionUpdate);
+      } as ACP.SessionUpdate);
     }
-    if (session.queue.length === 0) return;
-    if (!force && session.attachments.size === 0) {
-      session.heldReason ??= reason;
-      if (restored) void this.#publishQueue(session);
+    if (!s.queue.length) return;
+    if (!force && !s.attachments.size) {
+      s.heldReason ??= reason;
+      if (restored) void this.#publishQueue(s);
       return;
     }
-    // A comment on a document is not handed back to a box to be typed again: it is told it was not done.
-    this.#handBack(session, session.queue.takeAll(), reason);
+    this.#handBack(s, s.queue.takeAll(), reason);
   }
 
-  #handBack(session: Session, entries: QueueEntry[], reason: QueueReason): void {
-    const returned = entries.filter((e) => e.doc === undefined);
+  #handBack(s: sess.Session, entries: P.QueueEntry[], reason: P.QueueReason): void {
+    const returned = entries.filter((e) => !e.doc);
     for (const e of entries)
-      if (e.doc !== undefined)
+      if (e.doc)
         this.#answerDoc(
-          session,
+          s,
           e.doc,
           reason === "cancelled" ? "cancelled" : "failed",
           reason === "cancelled"
             ? "Stopped before the agent started on this."
             : "This was not given to the agent.",
         );
-    session.heldReason = undefined;
-    if (returned.length === 0) {
-      void this.#publishQueue(session);
-      return;
-    }
-    void this.#saveReturn(session, returned, reason);
+    s.heldReason = undefined;
+    void (returned.length === 0 ? this.#publishQueue(s) : this.#saveReturn(s, returned, reason));
   }
 
-  async #saveReturn(session: Session, returned: QueueEntry[], reason: QueueReason): Promise<void> {
+  async #saveReturn(
+    s: sess.Session,
+    returned: P.QueueEntry[],
+    reason: P.QueueReason,
+  ): Promise<void> {
     const returnId = randomUUID();
     const batch = { returned, reason, durable: false };
-    session.returns.set(returnId, batch);
-    batch.durable = await this.#publishQueue(session, { returnId, returned, reason });
-    this.#offerReturn(session);
+    s.returns.set(returnId, batch);
+    batch.durable = await this.#publishQueue(s, { returnId, returned, reason });
+    this.#offerReturn(s);
   }
 
-  #offerReturn(session: Session): void {
-    if (session.closed || session.historyError || session.returnOwner) return;
-    const first = session.returns.entries().next().value;
-    const recipient = [...session.attachments].find((a) => a.ready);
+  #offerReturn(s: sess.Session): void {
+    if (s.closed || s.historyError || s.returnOwner) return;
+    const first = s.returns.entries().next().value;
+    const recipient = [...s.attachments].find((a) => a.ready);
     if (!first?.[1].durable || !recipient) return;
     const [returnId, { returned, reason }] = first;
     const { conn } = recipient;
-    session.returnOwner = { conn, id: returnId, acknowledging: false };
+    s.returnOwner = { conn, id: returnId, acknowledging: false };
+    const update = {
+      sessionUpdate: P.QUEUE_UPDATE,
+      entries: s.queue.snapshot(),
+      returnId,
+      returned,
+      reason,
+    };
     void conn
-      .notify(SESSION_UPDATE, {
-        sessionId: session.id,
-        update: {
-          sessionUpdate: QUEUE_UPDATE,
-          entries: session.queue.snapshot(),
-          returnId,
-          returned,
-          reason,
-        },
-      })
+      .notify(SESSION_UPDATE, { sessionId: s.id, update })
       .then(
-        () => {
-          if (!conn.ackReturns) return this.#ackReturn(session, conn, returnId);
-        },
+        () => (!conn.ackReturns ? this.#ackReturn(s, conn, returnId) : undefined),
         () => {
           recipient.ready = false;
-          if (session.returnOwner?.conn === conn && session.returnOwner.id === returnId) {
-            session.returnOwner = undefined;
-            this.#offerReturn(session);
+          if (s.returnOwner?.conn === conn && s.returnOwner.id === returnId) {
+            s.returnOwner = undefined;
+            this.#offerReturn(s);
           }
         },
       )
       .catch(() => {});
   }
 
-  async #ackReturn(session: Session, conn: ClientConn, id: string): Promise<boolean> {
-    const owner = session.returnOwner;
+  async #ackReturn(s: sess.Session, conn: sess.ClientConn, id: string): Promise<boolean> {
+    const owner = s.returnOwner;
     if (!owner || owner.id !== id || owner.conn !== conn || owner.acknowledging) return false;
     owner.acknowledging = true;
-    if (!(await this.#write(session, { kind: "meta", data: { acknowledgedReturn: id } })))
-      throw logUnavailable(session.id, session.historyError ?? HISTORY_NOT_SAVED);
-    session.returns.delete(id);
-    session.returnOwner = undefined;
-    void this.#indexQueue(session, this.#hasQueueWork(session));
-    this.#offerReturn(session);
+    if (!(await this.#write(s, { kind: "meta", data: { acknowledgedReturn: id } })))
+      throw err.logUnavailable(s.id, s.historyError ?? sess.HISTORY_NOT_SAVED);
+    s.returns.delete(id);
+    s.returnOwner = undefined;
+    void this.#indexQueue(s, this.#hasQueueWork(s));
+    this.#offerReturn(s);
     return true;
   }
 
-  /** A queue left behind with no turn to send it: the reason it was held, or a restart's. */
-  #returnStale(session: Session): void {
-    const status = session.status();
-    if (status !== "idle" && status !== "stopped") return;
-    // Held for the update: it is sent after the switch, not handed back.
-    if (session.queue.holdsUpdate) return;
-    this.#returnQueue(session, session.heldReason ?? "interrupted", true);
+  #returnStale(s: sess.Session): void {
+    if ((s.status() === "idle" || s.status() === "stopped") && !s.queue.holdsUpdate)
+      this.#returnQueue(s, s.heldReason ?? "interrupted", true);
   }
 
-  /** A prompt that could not be given to the agent: a turn that ended in failure is a turn end like any other, on record, so the session shows as unread. */
-  #promptFailed(session: Session, error: unknown): void {
+  #promptFailed(s: sess.Session, e: unknown): void {
+    const code = (e as { code?: unknown } | null)?.code;
     this.#log.warn("prompt_failed", {
-      session: session.id,
-      code: (error as { code?: unknown } | null)?.code as number | undefined,
-      error: errorText(error),
+      session: s.id,
+      code: code as number | undefined,
+      error: errorText(e),
     });
-    session.agentState = "idle";
+    s.agentState = "idle";
     this.#changed();
-    const code = (error as { code?: unknown } | null)?.code;
     this.#endTurnWithError(
-      session,
-      typeof code === "number" ? code : INTERNAL_ERROR,
-      error instanceof Error ? error.message : String(error),
+      s,
+      typeof code === "number" ? code : err.INTERNAL_ERROR,
+      e instanceof Error ? e.message : String(e),
     );
   }
 
-  /**
-   * Hands a prompt to the turn that is running (docs/protocol.md §8). Undefined when the agent
-   * cannot take it (it does not steer, it is not there, or it refused, as when the turn has just
-   * ended): the caller queues it, or sends it, as the session now is.
-   */
-  async #steer(session: Session, prompt: ContentBlock[]): Promise<PromptResponse | undefined> {
-    if (this.#cacheRemovals.active(session.entry.agent)) return;
-    const link = session.link;
-    if (this.#definition(session.entry.agent).steer !== true || link === undefined) return;
+  async #steer(
+    s: sess.Session,
+    prompt: ACP.ContentBlock[],
+  ): Promise<ACP.PromptResponse | undefined> {
+    if (
+      this.#cacheRemovals.active(s.entry.agent) ||
+      this.#definition(s.entry.agent).steer !== true ||
+      !s.link
+    )
+      return;
     try {
-      const answer = await link.agent.request(methods.agent.session.prompt, {
-        sessionId: session.entry.agentSessionId,
-        prompt: await this.#expand(session, prompt),
-        _meta: { [META.steer]: true },
+      const ans = await s.link.agent.request(ACP.methods.agent.session.prompt, {
+        sessionId: s.entry.agentSessionId,
+        prompt: await this.#expand(s, prompt),
+        _meta: { [M.steer]: true },
       });
-      return { ...answer, _meta: { ...(answer._meta ?? {}), [META.steered]: true } };
+      return { ...ans, _meta: { ...(ans._meta ?? {}), [M.steered]: true } };
     } catch {
       return undefined;
     }
   }
 
   async #send(
-    session: Session,
-    given: ContentBlock[],
+    s: sess.Session,
+    given: ACP.ContentBlock[],
     stopsBefore: number,
     claim: () => boolean,
-  ): Promise<PromptResponse> {
-    // Asked for first: the session is starting from now, so a prompt that comes in meanwhile is queued behind this one.
-    const starting = this.#ensureAgent(session);
-    // Its failure is met below, once the prompt is ready; not reported as unhandled while the prompt is read.
+  ): Promise<ACP.PromptResponse> {
+    const starting = this.#ensureAgent(s);
     starting.catch(() => undefined);
-    session.preparing++;
-    let prompt: ContentBlock[];
+    s.preparing++;
+    let prompt: ACP.ContentBlock[];
     try {
-      const removal = this.#cacheRemovals.active(session.entry.agent);
+      const removal = this.#cacheRemovals.active(s.entry.agent);
       if (removal) await removal.catch(() => undefined);
-      prompt = await this.#expand(session, given);
+      prompt = await this.#expand(s, given);
     } finally {
-      session.preparing--;
+      s.preparing--;
     }
     const link = await starting;
-    if (session.closed || this.#closing)
-      throw new RpcError(CycleErrorCode.AgentUnavailable, "Session is closing");
+    if (s.closed || this.#closing)
+      throw new err.RpcError(P.CycleErrorCode.AgentUnavailable, "Session is closing");
     if (!claim()) return { messageId: randomUUID() };
-    if (session.historyError !== undefined) throw logUnavailable(session.id, session.historyError);
-    if (session.startingCancels !== stopsBefore) {
-      // Stopped while the agent was starting or the prompt was being made ready: there is no turn to stop yet, so the prompt is not given.
-      // The turn ends as a cancelled one, which clients and the queue see like any other.
-      this.#onUpdate(session, {
+    if (s.historyError !== undefined) throw err.logUnavailable(s.id, s.historyError);
+    if (s.startingCancels !== stopsBefore) {
+      this.#onUpdate(s, {
         sessionUpdate: "state_update",
         state: "idle",
         stopReason: "cancelled",
-      } as SessionUpdate);
+      } as ACP.SessionUpdate);
       return { messageId: randomUUID() };
     }
-    return link.agent.request(methods.agent.session.prompt, {
-      sessionId: session.entry.agentSessionId,
+    const metaPart =
+      s.promptSuggestions !== undefined
+        ? { _meta: { [M.promptSuggestions]: s.promptSuggestions } }
+        : {};
+    return link.agent.request(ACP.methods.agent.session.prompt, {
+      sessionId: s.entry.agentSessionId,
       prompt,
-      ...(session.promptSuggestions !== undefined
-        ? { _meta: { [META.promptSuggestions]: session.promptSuggestions } }
-        : {}),
+      ...metaPart,
     });
   }
 
-  /**
-   * The prompt as the agent is given it: a mention of another session of this daemon becomes that session's record, as
-   * it is now (docs/protocol.md §8 "提及(@)另一个 session"). One that mentions none is given as it is.
-   */
-  async #expand(session: Session, prompt: ContentBlock[]): Promise<ContentBlock[]> {
-    if (!mentionsSession(prompt)) return prompt;
-    const embedded = this.#definition(session.entry.agent).promptCapabilities?.embeddedContext;
-    const read = async (sessionId: string): Promise<Mentioned> => {
-      if (sessionId === session.id) return { found: false, why: "self" };
-      // Only what this daemon keeps: the id is looked up in its own index, never taken as a path.
-      if (this.#index.get(sessionId) === undefined) return { found: false, why: "missing" };
-      const other = await this.#session(sessionId).catch(() => undefined);
-      if (other === undefined) return { found: false, why: "missing" };
+  async #expand(s: sess.Session, prompt: ACP.ContentBlock[]): Promise<ACP.ContentBlock[]> {
+    if (!men.mentionsSession(prompt)) return prompt;
+    const embedded = this.#definition(s.entry.agent).promptCapabilities?.embeddedContext != null;
+    const read = async (sid: string): Promise<men.Mentioned> => {
+      if (sid === s.id) return { found: false, why: "self" };
+      if (!this.#index.get(sid)) return { found: false, why: "missing" };
+      const other = await this.#session(sid).catch(() => undefined);
+      if (!other) return { found: false, why: "missing" };
       if (other.historyError !== undefined) return { found: false, why: "unreadable" };
-      // As stored: images are not read back from their blobs, the record only says one was there.
-      const records = await other.log.read(undefined, { stored: true });
-      return { found: true, title: other.entry.title, records };
+      return {
+        found: true,
+        title: other.entry.title,
+        records: await other.log.read(undefined, { stored: true }),
+      };
     };
-    // What is put in for a mention is a text or resource block (`expandSessionMentions`).
-    const expanded = asPrompt(await expandSessionMentions(prompt, read, embedded != null));
+    const expanded = acp.asPrompt(await men.expandSessionMentions(prompt, read, embedded));
     this.#log.info("session_mentions_expanded", {
-      session: session.id,
+      session: s.id,
       count: prompt.filter((b, i) => b !== expanded[i]).length,
     });
     return expanded;
   }
 
-  /**
-   * Appends to a session's log. A write that fails is not lost quietly: the session is marked,
-   * clients are told by a path that does not go through the log, and false is returned.
-   */
-  async #write(session: Session, record: NewRecord): Promise<boolean> {
-    // Once it has failed nothing more is written: what comes after a gap would not be the history.
-    if (session.historyError !== undefined || session.closed) return false;
+  async #write(s: sess.Session, rec: NewRecord): Promise<boolean> {
+    if (s.historyError !== undefined || s.closed) return false;
     try {
-      // What is kept, and so what clients see, is what has been through this (docs/protocol.md §12).
-      const data = checkToolResult(record.kind, redactRecord(record.kind, record.data));
-      // The list of commands is long (15 KB on average) and agents repeat it unchanged: the same
-      // one as the last on record is not written, and clients, who have that one, are sent nothing.
-      // Nothing is awaited here, so what is written keeps the order the updates came in.
-      if (record.kind === "update" && isCommandsData(data)) {
+      const data = checkToolResult(rec.kind, redactRecord(rec.kind, rec.data));
+      if (rec.kind === "update" && isCommandsData(data)) {
         const key = commandsKey(data);
-        if ((session.lastCommands ?? session.log.lastCommands()) === key) return true;
-        session.lastCommands = key;
+        if ((s.lastCommands ?? s.log.lastCommands()) === key) return true;
+        s.lastCommands = key;
       }
-      await session.log.append({ ...record, data });
+      await s.log.append({ ...rec, data });
       return true;
-    } catch (error) {
-      // A log that was closed on purpose (the session is deleted, the daemon stops) is not a failure.
-      if (!session.closed) this.#historyFailed(session, error);
+    } catch (e) {
+      if (!s.closed) this.#historyFailed(s, e);
       return false;
     }
   }
 
-  /**
-   * The history cannot be written. What happens next would not be on record, so the turn is
-   * stopped (the agent is cancelled, what it waits on is answered as cancelled), every client
-   * attached is told, and no new turn starts until the daemon is started again.
-   */
-  #historyFailed(session: Session, error: unknown): void {
-    if (session.historyError !== undefined) return;
-    this.#log.error("history_write_failed", { session: session.id, error: errorText(error) });
-    session.historyError = error instanceof Error ? error.message : String(error);
-    for (const pending of [...session.pending.values()]) {
-      session.pending.delete(pending.requestId);
-      pending.resolve(pending.cancelled);
-      this.#tellResolved(session, pending, pending.cancelled);
+  #historyFailed(s: sess.Session, e: unknown): void {
+    if (s.historyError !== undefined) return;
+    this.#log.error("history_write_failed", { session: s.id, error: errorText(e) });
+    s.historyError = e instanceof Error ? e.message : String(e);
+    for (const p of [...s.pending.values()]) {
+      s.pending.delete(p.requestId);
+      p.resolve(p.cancelled);
+      this.#tellResolved(s, p, p.cancelled);
     }
-    session.agentState = "idle";
-    void session.link?.agent
-      .notify(methods.agent.session.cancel, { sessionId: session.entry.agentSessionId })
+    s.agentState = "idle";
+    void s.link?.agent
+      .notify(ACP.methods.agent.session.cancel, { sessionId: s.entry.agentSessionId })
       .catch(() => undefined);
-    // Not logged: the log is what failed. Like a snapshot it carries no seq.
     const update = {
       sessionUpdate: "state_update",
       state: "idle",
       stopReason: "error",
-      error: { code: CycleErrorCode.LogUnavailable, message: HISTORY_NOT_SAVED },
+      error: { code: P.CycleErrorCode.LogUnavailable, message: sess.HISTORY_NOT_SAVED },
     };
-    for (const attachment of session.attachments)
-      this.#clients.tell(attachment.conn, SESSION_UPDATE, { sessionId: session.id, update });
+    for (const a of s.attachments)
+      this.#clients.tell(a.conn, SESSION_UPDATE, { sessionId: s.id, update });
     this.#changed();
   }
 
-  /**
-   * A crash can cost a log its last, half-written line, and with it the seqs after it, which are
-   * then given out again. A mark made in the index for one of those would hide the new records of
-   * the same number: it never stands past the log's end.
-   */
-  #clamp(session: Session): void {
-    const last = session.log.lastSeq();
-    const patch: Partial<SessionEntry> = {};
-    if ((session.entry.readSeq ?? 0) > last) patch.readSeq = last;
-    if ((session.entry.attentionSeq ?? 0) > last) patch.attentionSeq = last;
-    if (Object.keys(patch).length > 0) this.#remember(session, patch, false);
-  }
-
-  /** Follows what is written to a session's log, for what the list shows of it. */
-  #watch(session: Session): void {
-    session.log.subscribe((record) => this.#observe(session, record));
-  }
-
-  #observe(session: Session, record: LogRecord): void {
-    // The daemon's own notes (an agent let go, say) are not something happening in the session.
-    if (record.kind !== "meta") session.lastActive = this.#now();
-    // A request put to the owner (a permission, a form) is worth seeing whatever the agent says of
-    // its own state: the Claude adapter says nothing, and the daemon knows it is waiting.
-    if (record.kind === "request") {
-      this.#remember(session, { attentionSeq: record.seq });
-      return;
-    }
-    if (record.kind !== "update") return;
-    const update = record.data as Record<string, unknown>;
-    // Whether a turn is open on record, for a restart to find one that was cut short (docs/protocol.md §8).
-    const turnOpen = opensOrEndsTurn(update);
-    if (turnOpen !== undefined && session.entry.turnOpen !== turnOpen)
-      this.#remember(session, { turnOpen }, false);
-    if (turnOpen === false) void this.#syncLogSummary(session);
-    // The person's first message: from now on the session is in the list.
-    if (update.sessionUpdate === "user_message" && session.entry.prompted !== true) {
-      this.#remember(session, { prompted: true });
-      return;
-    }
-    if (update.sessionUpdate === "state_update") {
-      // Worth seeing: the agent waits on the owner, or a turn has ended (an idle that says why: the
-      // one the agent sends on resume is a snapshot, not an end). See docs/protocol.md §6.
-      if (
-        update.state === "requires_action" ||
-        (update.state === "idle" && update.stopReason !== undefined)
-      ) {
-        // `#onUpdate` announces a change of state once the record is written: not twice.
-        this.#remember(session, { attentionSeq: record.seq }, false);
-        // A turn that has already been followed by the next (a queued prompt goes as the idle is written) is not the ended one.
-        if (update.state === "idle") session.turnEnded = session.agentState === "idle";
+  #watch(s: sess.Session): void {
+    s.log.subscribe((rec) => {
+      if (rec.kind !== "meta") s.lastActive = this.#now();
+      if (rec.kind === "request") {
+        this.#remember(s, { attentionSeq: rec.seq });
+        return;
       }
-    }
+      if (rec.kind !== "update") return;
+      const u = rec.data as Record<string, unknown>;
+      const turnOpen = opensOrEndsTurn(u);
+      if (turnOpen !== undefined && s.entry.turnOpen !== turnOpen)
+        this.#remember(s, { turnOpen }, false);
+      if (turnOpen === false) void this.#syncLogSummary(s);
+      if (u.sessionUpdate === "user_message" && !s.entry.prompted) {
+        this.#remember(s, { prompted: true });
+        return;
+      }
+      if (
+        u.sessionUpdate === "state_update" &&
+        (u.state === "requires_action" || (u.state === "idle" && u.stopReason !== undefined))
+      ) {
+        this.#remember(s, { attentionSeq: rec.seq }, false);
+        if (u.state === "idle") s.turnEnded = s.agentState === "idle";
+      }
+    });
   }
 
-  /**
-   * What an update tells the daemon about the session, beyond what it tells the client. Returns
-   * false for an update that must not reach the log: an agent title the user has overruled, or one
-   * the log already has.
-   */
-  #learn(session: Session, update: SessionUpdate): boolean {
+  #learn(s: sess.Session, update: ACP.SessionUpdate): boolean {
     const u = update as {
       sessionUpdate: string;
       state?: string;
@@ -2024,56 +1523,37 @@ export class Daemon {
       u.sessionUpdate === "state_update" &&
       u.state === "idle" &&
       u.stopReason === "end_turn" &&
-      session.entry.hadTurn !== true
+      !s.entry.hadTurn
     ) {
-      // A turn that was answered: the agent has a record of the session now. (A turn that failed, or was
-      // cut off, may never have reached it; those prove nothing.)
-      this.#remember(session, { hadTurn: true }, false);
+      this.#remember(s, { hadTurn: true }, false);
     } else if (u.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) {
-      // The agent changed a setting itself (a plan approved, say) or announced its live model catalog:
-      // keep changed values on record and cache the discovered model list for cold starts and blank sessions.
-      const existing = session.entry.config ?? {};
-      const next = currentValues(u.configOptions);
-      const changed = Object.entries(next).some(([key, value]) => existing[key] !== value);
-      if (changed) {
-        this.#remember(session, { config: { ...existing, ...next } });
-      }
+      const [existing, next] = [s.entry.config ?? {}, sess.currentValues(u.configOptions)];
+      if (Object.entries(next).some(([k, v]) => existing[k] !== v))
+        this.#remember(s, { config: { ...existing, ...next } });
       const models = choicesFromConfigOptions(u.configOptions, "model");
-      if (models !== undefined) {
-        void this.#optionsCache.update(session.entry.agent, "model", models).catch(() => undefined);
-      }
+      if (models)
+        void this.#optionsCache.update(s.entry.agent, "model", models).catch(() => undefined);
     } else if (u.sessionUpdate === "usage_update") {
-      const usage = SessionUsageSchema.safeParse(update);
+      const usage = P.SessionUsageSchema.safeParse(update);
       if (usage.success) {
         const { cost, ...rest } = usage.data;
-        this.#remember(session, { usage: { ...rest, ...(cost ? { cost } : {}) } });
+        this.#remember(s, { usage: { ...rest, ...(cost ? { cost } : {}) } });
       }
     } else if (u.sessionUpdate === "session_info_update") {
-      // The user's own name for a session wins over the agent's: a title that is not marked as the
-      // agent's is the user's, which includes every title written before agents named sessions.
-      const { title, titleFromAgent } = session.entry;
-      // An agent that starts again says its title again: once is enough (if that is all it says).
-      const said = Object.keys(update).filter((key) => key !== "sessionUpdate" && key !== "title");
-      if (u.title === title && titleFromAgent === true && said.length === 0) return false;
-      if (
-        typeof u.title === "string" &&
-        u.title !== "" &&
-        (title === undefined || titleFromAgent === true)
-      ) {
-        this.#remember(session, { title: u.title, titleFromAgent: true });
-      } else if (typeof u.title === "string") {
-        // The user named it: clients are not told a different name, here or in a replay.
-        return false;
-      }
+      const { title, titleFromAgent } = s.entry;
+      const said = Object.keys(update).filter((k) => k !== "sessionUpdate" && k !== "title");
+      if (u.title === title && titleFromAgent && !said.length) return false;
+      if (typeof u.title === "string" && u.title !== "" && (title === undefined || titleFromAgent))
+        this.#remember(s, { title: u.title, titleFromAgent: true });
+      else if (typeof u.title === "string") return false;
     }
     return true;
   }
 
-  #remember(session: Session, patch: Partial<SessionEntry>, announce = true): void {
-    session.entry = { ...session.entry, ...patch };
-    // A session that is still being made is not in the index yet; it is put there with this entry.
-    if (this.#index.get(session.id) === undefined) return;
-    void this.#index.update(session.id, patch).then(
+  #remember(s: sess.Session, patch: Partial<SessionEntry>, announce = true): void {
+    s.entry = { ...s.entry, ...patch };
+    if (!this.#index.get(s.id)) return;
+    void this.#index.update(s.id, patch).then(
       () => {
         if (announce) this.#changed();
       },
@@ -2081,48 +1561,32 @@ export class Daemon {
     );
   }
 
-  /**
-   * A request asked or settled changed what the session is doing (it waits on the owner, or no longer does): the
-   * clients attached are told, as a state snapshot like the one an attach ends with (docs/protocol.md §9). The agent
-   * may say nothing of it, and a client that stayed must not see other than one that came back.
-   */
-  #stateChanged(session: Session, before: SessionStatus): void {
-    if (session.status() === before || session.closed) return;
-    const update = session.snapshot();
-    for (const attachment of session.attachments) {
-      if (attachment.ready)
-        this.#clients.tell(attachment.conn, SESSION_UPDATE, { sessionId: session.id, update });
-    }
+  #stateChanged(s: sess.Session, before: sess.SessionStatus): void {
+    if (s.status() === before || s.closed) return;
+    const update = s.snapshot();
+    for (const a of s.attachments)
+      if (a.ready) this.#clients.tell(a.conn, SESSION_UPDATE, { sessionId: s.id, update });
   }
 
-  /**
-   * Puts a request to the clients, waits for the answer, and writes the request to the log. What the agent is told is
-   * `how.cancelled`, or what `how.answer` makes of a client's answer, or something the daemon settles it with itself
-   * (`#settle`, `#abandonForms`): each of the same kind, so the outcome is `T`.
-   */
   async #ask<T>(
-    session: Session,
+    s: sess.Session,
     method: string,
     params: { _meta?: Record<string, unknown> | null },
     how: { cancelled: T; answer: (response: unknown) => T },
     signal?: AbortSignal,
   ): Promise<T> {
-    // A stopping daemon puts nothing more to anyone: the agent is told no, as at a cancel.
     if (this.#closing || signal?.aborted) return how.cancelled;
-    const requestId = session.nextRequestId();
-    // The id is in _meta so a client can match `_cycle/request_resolved` to the dialog it is showing.
-    const meta = (params._meta ?? {}) as Record<string, unknown>;
-    // What a client is shown has been through the same filter as what is kept: it is not the log that sends this.
+    const requestId = s.nextRequestId();
     const clientParams = {
       ...redactParams(params),
-      sessionId: session.id,
-      _meta: { ...meta, [META.requestId]: requestId },
+      sessionId: s.id,
+      _meta: { ...(params._meta ?? {}), [M.requestId]: requestId },
     };
-    let resolve: (outcome: unknown) => void = () => {};
+    let resolve: (o: unknown) => void = () => {};
     const outcome = new Promise<T>((r) => {
-      resolve = r as (outcome: unknown) => void;
+      resolve = r as (o: unknown) => void;
     });
-    const pending: Pending = {
+    const pending: sess.Pending = {
       requestId,
       method,
       cancelled: how.cancelled,
@@ -2131,142 +1595,119 @@ export class Daemon {
       asked: new Set(),
       resolve,
     };
-    const before = session.status();
-    session.pending.set(requestId, pending);
-    // Delivery is by the log: attached clients get it as the record is written. A request that
-    // could not be written was shown to no one: the agent is told it was cancelled.
-    const written = await this.#write(session, {
-      kind: "request",
-      data: { requestId, method, params: clientParams },
-    });
-    if (!written) {
-      session.pending.delete(requestId);
+    const before = s.status();
+    s.pending.set(requestId, pending);
+    if (
+      !(await this.#write(s, {
+        kind: "request",
+        data: { requestId, method, params: clientParams },
+      }))
+    ) {
+      s.pending.delete(requestId);
       return how.cancelled;
     }
-    this.#stateChanged(session, before);
-    // The agent took it back (its turn ended without it, a form it no longer needs): nobody is left asked.
-    const withdraw = () => this.#settle(session, pending, pending.cancelled);
+    this.#stateChanged(s, before);
+    const withdraw = () => this.#settle(s, pending, pending.cancelled);
     if (signal?.aborted) withdraw();
     else signal?.addEventListener("abort", withdraw, { once: true });
-    // A request written while nobody is attached waits here until a client attaches.
     return outcome.finally(() => signal?.removeEventListener("abort", withdraw));
   }
 
   async #onPermission(
-    session: Session,
-    params: RequestPermissionRequest,
+    s: sess.Session,
+    params: ACP.RequestPermissionRequest,
     signal?: AbortSignal,
-  ): Promise<RequestPermissionResponse> {
-    // Which sub-agent asks, when one does: the agent asks in that sub-agent's session (ACP v2), clients are asked in
-    // the parent's and told whose it is (docs/protocol.md §9). Only the daemon says so: an agent's own word is dropped.
-    const { [META.subagentId]: _said, ...meta } = params._meta ?? {};
-    const asker = session.isChild(params.sessionId) ? params.sessionId : undefined;
-    const outcome = await this.#ask(
-      session,
-      REQUEST_PERMISSION,
-      { ...params, _meta: asker !== undefined ? { ...meta, [META.subagentId]: asker } : meta },
-      { cancelled: PERMISSION_CANCELLED, answer: permissionOutcome(params.options) },
-      signal,
-    );
-    return { outcome };
+  ): Promise<ACP.RequestPermissionResponse> {
+    const { [M.subagentId]: _said, ...meta } = params._meta ?? {};
+    const _meta = s.isChild(params.sessionId)
+      ? { ...meta, [M.subagentId]: params.sessionId }
+      : meta;
+    return {
+      outcome: await this.#ask(
+        s,
+        REQUEST_PERMISSION,
+        { ...params, _meta },
+        { cancelled: acp.PERMISSION_CANCELLED, answer: acp.permissionOutcome(params.options) },
+        signal,
+      ),
+    };
   }
 
-  /**
-   * The agent asks for a form (docs/protocol.md §9). Only a client that said it can
-   * answer one is asked, and if none is attached the agent is told so at once instead of waiting:
-   * a question is not worth holding a turn for, and a client without the screen would never answer.
-   */
   async #onElicitation(
-    session: Session,
-    params: CreateElicitationRequest,
+    s: sess.Session,
+    params: ACP.CreateElicitationRequest,
     signal?: AbortSignal,
-  ): Promise<CreateElicitationResponse> {
-    if (!this.#canAskForms(session)) return { action: "cancel", _meta: { [META.noClient]: true } };
+  ): Promise<ACP.CreateElicitationResponse> {
+    if (![...s.attachments].some((a) => a.conn.elicitation))
+      return { action: "cancel", _meta: { [M.noClient]: true } };
     return this.#ask(
-      session,
+      s,
       ELICITATION,
       params,
-      { cancelled: { action: "cancel" }, answer: elicitationAnswer },
+      { cancelled: { action: "cancel" }, answer: acp.elicitationAnswer },
       signal,
     );
   }
 
-  /** Asks one client, once. The first answer from any client settles it. */
-  #offer(session: Session, pending: Pending, attachment: Attachment): void {
-    if (!session.pending.has(pending.requestId) || pending.asked.has(attachment)) return;
-    if (pending.method === ELICITATION && !attachment.conn.elicitation) return;
-    pending.asked.add(attachment);
-    attachment.conn
-      .request(pending.method, pending.params)
-      .then((answer) => this.#settle(session, pending, pending.answer(answer), attachment))
+  #offer(s: sess.Session, p: sess.Pending, a: sess.Attachment): void {
+    if (
+      !s.pending.has(p.requestId) ||
+      p.asked.has(a) ||
+      (p.method === ELICITATION && !a.conn.elicitation)
+    )
+      return;
+    p.asked.add(a);
+    a.conn
+      .request(p.method, p.params)
+      .then((ans) => this.#settle(s, p, p.answer(ans), a))
       .catch(() => {
-        pending.asked.delete(attachment);
-        // A client that cannot answer a form (its handler failed, or it went) is not going to: when
-        // no other client has it, the agent is told so, as with no client at all.
-        if (pending.method === ELICITATION && pending.asked.size === 0) {
-          this.#settle(session, pending, { action: "cancel", _meta: { [META.noClient]: true } });
-        }
+        p.asked.delete(a);
+        if (p.method === ELICITATION && !p.asked.size)
+          this.#settle(s, p, { action: "cancel", _meta: { [M.noClient]: true } });
       });
   }
 
-  #settle(session: Session, pending: Pending, outcome: unknown, by?: Attachment): void {
-    const before = session.status();
-    if (!session.pending.delete(pending.requestId)) return;
-    this.#stateChanged(session, before);
-    // The session is no longer waiting on the owner: the list says so (the agent may say nothing).
+  #settle(s: sess.Session, p: sess.Pending, outcome: unknown, by?: sess.Attachment): void {
+    const before = s.status();
+    if (!s.pending.delete(p.requestId)) return;
+    this.#stateChanged(s, before);
     this.#changed();
-    // What a person typed into a form can be a password or a token: the agent gets all of it, the
-    // log and the other clients get that it was answered, and how.
-    const shown = pending.method === ELICITATION ? withoutContent(outcome) : outcome;
-    // The agent gets the answer once the answer is on record: a permission it was given that the
-    // history does not show is worse than none. If the record cannot be written, it is told no.
-    void this.#write(session, {
+    const shown = p.method === ELICITATION ? withoutContent(outcome) : outcome;
+    void this.#write(s, {
       kind: "response",
-      data: { requestId: pending.requestId, outcome: shown, by: by?.conn.id ?? "daemon" },
+      data: { requestId: p.requestId, outcome: shown, by: by?.conn.id ?? "daemon" },
     }).then((written) => {
-      const given = written ? outcome : pending.cancelled;
-      const told = written ? shown : pending.cancelled;
-      pending.resolve(given);
-      this.#tellResolved(session, pending, told, by);
+      p.resolve(written ? outcome : p.cancelled);
+      this.#tellResolved(s, p, written ? shown : p.cancelled, by);
     });
   }
 
-  /** Keeps what the agent says of the comment's turn, by message: the last message is the answer. */
-  #noteSaid(turn: NonNullable<Session["turnDoc"]>, update: SessionUpdate): void {
-    const u = update as { messageId?: unknown; content?: { type?: unknown; text?: unknown } };
-    if (u.content?.type !== "text" || typeof u.content.text !== "string") return;
-    const id = typeof u.messageId === "string" ? u.messageId : "";
-    turn.said.set(id, (turn.said.get(id) ?? "") + u.content.text);
-    turn.lastId = id;
-  }
-
-  /**
-   * A turn that was the agent's answer to a comment on a document has ended: what it said is written where the comment
-   * is (docs/protocol.md §8 "文档批注"). A turn that did not end well leaves no half an answer there, only why.
-   */
-  #finishDoc(session: Session, stopReason: string): void {
-    const turn = session.turnDoc;
-    if (turn === undefined) return;
-    session.turnDoc = undefined;
+  #finishDoc(s: sess.Session, stopReason: string): void {
+    const turn = s.turnDoc;
+    if (!turn) return;
+    s.turnDoc = undefined;
     if (stopReason === "end_turn") {
       const said = (turn.lastId === undefined ? "" : (turn.said.get(turn.lastId) ?? "")).trim();
-      const text = said === "" ? "The agent finished without writing a reply." : said;
-      // A thread is resolved by a change that was made, not by an agent that says it will or cannot.
-      const outcome: Promise<DocOutcome> =
+      const outcome: Promise<P.DocOutcome> =
         turn.job.intent === "edit"
           ? Promise.all([
               turn.before,
-              this.#docs.versionOrUndefined(this.#cwdOf(session.id), turn.job.path),
-            ]).then(([before, now]) =>
-              before !== undefined && now !== undefined && before !== now ? "edited" : "answered",
+              this.#docs.versionOrUndefined(this.#cwdOf(s.id), turn.job.path),
+            ]).then(([b, n]) =>
+              b !== undefined && n !== undefined && b !== n ? "edited" : "answered",
             )
           : Promise.resolve("answered");
-      this.#answerDoc(session, turn.job, outcome, text);
+      this.#answerDoc(
+        s,
+        turn.job,
+        outcome,
+        said === "" ? "The agent finished without writing a reply." : said,
+      );
     } else if (stopReason === "cancelled") {
-      this.#answerDoc(session, turn.job, "cancelled", "Stopped before the agent finished.");
+      this.#answerDoc(s, turn.job, "cancelled", "Stopped before the agent finished.");
     } else {
       this.#answerDoc(
-        session,
+        s,
         turn.job,
         "failed",
         "The agent could not finish this: it stopped with an error.",
@@ -2274,53 +1715,46 @@ export class Daemon {
     }
   }
 
-  /** Writes the agent's side of a comment, then tells the clients. A thread is resolved only by a change that was made. */
   #answerDoc(
-    session: Session,
-    job: DocJob,
-    outcomeOf: DocOutcome | Promise<DocOutcome>,
+    s: sess.Session,
+    job: P.DocJob,
+    outcomeOf: P.DocOutcome | Promise<P.DocOutcome>,
     text: string,
   ): void {
-    let outcome: DocOutcome = "failed";
+    let outcome: P.DocOutcome = "failed";
     void Promise.resolve(outcomeOf)
       .then((o) => {
         outcome = o;
-        return this.#docs.reply(this.#cwdOf(session.id), job.path, job.commentId, {
+        return this.#docs.reply(this.#cwdOf(s.id), job.path, job.commentId, {
           text,
-          author: { name: session.entry.agent, kind: "agent" },
+          author: { name: s.entry.agent, kind: "agent" },
           resolve: o === "edited",
         });
       })
       .then(({ version }) => {
-        this.#log.info("doc_turn_done", { session: session.id, outcome });
-        this.#clients.broadcast(DOC_CHANGED, {
-          sessionId: session.id,
+        this.#log.info("doc_turn_done", { session: s.id, outcome });
+        this.#clients.broadcast(P.DOC_CHANGED, {
+          sessionId: s.id,
           path: job.path,
           version,
           comment: { commentId: job.commentId, outcome },
         });
       })
-      .catch((error: unknown) => {
-        // The paths and the words are the person's: only why it could not be written.
-        const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason;
+      .catch((e: unknown) => {
+        const reason = (e as { data?: { reason?: unknown } } | null)?.data?.reason;
         this.#log.warn("doc_turn_unwritten", {
-          session: session.id,
+          session: s.id,
           outcome,
           reason: typeof reason === "string" ? reason : "error",
         });
       });
   }
 
-  /**
-   * A turn that ended in failure the agent did not report (it exited, or the prompt could not be sent) is put on record
-   * as the end of the turn, once: that record is what makes the session unread. The list is announced again after it
-   * is written, because a client that re-lists on the first announcement reads the row before the mark.
-   */
-  #endTurnWithError(session: Session, code: number, message: string): void {
-    if (session.turnEnded) return;
-    session.turnEnded = true;
-    this.#finishDoc(session, "error");
-    void this.#write(session, {
+  #endTurnWithError(s: sess.Session, code: number, message: string): void {
+    if (s.turnEnded) return;
+    s.turnEnded = true;
+    this.#finishDoc(s, "error");
+    void this.#write(s, {
       kind: "update",
       data: {
         sessionUpdate: "state_update",
@@ -2328,155 +1762,114 @@ export class Daemon {
         stopReason: "error",
         error: { code, message },
       },
-    }).then((written) => {
-      if (written) this.#changed();
+    }).then((w) => {
+      if (w) this.#changed();
     });
   }
 
-  /** The clients that were asked a request (but `by`, who answered it) are told it is settled, and how. */
-  #tellResolved(session: Session, pending: Pending, outcome: unknown, by?: Attachment): void {
-    for (const asked of pending.asked) {
-      if (asked === by) continue;
-      this.#clients.tell(asked.conn, NOTIFICATIONS.requestResolved, {
-        sessionId: session.id,
-        requestId: pending.requestId,
-        outcome,
-      });
-    }
+  #tellResolved(s: sess.Session, p: sess.Pending, outcome: unknown, by?: sess.Attachment): void {
+    for (const asked of p.asked)
+      if (asked !== by)
+        this.#clients.tell(asked.conn, P.NOTIFICATIONS.requestResolved, {
+          sessionId: s.id,
+          requestId: p.requestId,
+          outcome,
+        });
   }
 
-  /** Every request still waiting on the owner ends unanswered: aborted on record, cancelled to the agent and the clients asked. */
-  #abortPending(session: Session): Promise<unknown> {
-    const writes: Promise<boolean>[] = [];
-    const before = session.status();
-    for (const pending of [...session.pending.values()]) {
-      session.pending.delete(pending.requestId);
-      writes.push(
-        this.#write(session, { kind: "aborted", data: { requestId: pending.requestId } }),
-      );
-      pending.resolve(pending.cancelled);
-      this.#tellResolved(session, pending, pending.cancelled);
+  #abortPending(s: sess.Session): Promise<unknown> {
+    const [writes, before] = [[] as Promise<boolean>[], s.status()];
+    for (const p of [...s.pending.values()]) {
+      s.pending.delete(p.requestId);
+      writes.push(this.#write(s, { kind: "aborted", data: { requestId: p.requestId } }));
+      p.resolve(p.cancelled);
+      this.#tellResolved(s, p, p.cancelled);
     }
-    this.#stateChanged(session, before);
+    this.#stateChanged(s, before);
     return Promise.all(writes);
   }
 
-  /**
-   * The daemon stops, or stopped, in the middle of a turn: the turn ends on record as interrupted (docs/protocol.md §8),
-   * so the history does not stay at "working". What was queued is not handed back here: it stays, for the next client.
-   */
-  async #interrupt(session: Session, message: string): Promise<void> {
+  async #interrupt(s: sess.Session, message: string): Promise<void> {
     this.#log.warn("turn_interrupted", {
-      session: session.id,
-      pending: session.pending.size,
-      queued: session.queue.length,
+      session: s.id,
+      pending: s.pending.size,
+      queued: s.queue.length,
     });
-    await this.#abortPending(session);
-    session.turnEnded = true;
-    session.agentState = "idle";
-    await this.#write(session, {
+    await this.#abortPending(s);
+    s.turnEnded = true;
+    s.agentState = "idle";
+    await this.#write(s, {
       kind: "update",
       data: {
         sessionUpdate: "state_update",
         state: "idle",
         stopReason: "error",
-        error: { code: CycleErrorCode.DaemonStopped, message },
+        error: { code: P.CycleErrorCode.DaemonStopped, message },
       },
     });
   }
 
-  /**
-   * What a session's log says that the index may not, read once as the session loads (CYCL-261), and kept in the index
-   * so that the next load does not read for it:
-   * - a turn that never ended: the daemon before this one stopped in the middle of it without saying so (it crashed,
-   *   was killed, or was older than this rule). Its end is put on record now. The index says whether to look.
-   * - whether the person has said anything, for an entry from before the index kept it (`#prompted`).
-   */
-  async #backfill(session: Session): Promise<void> {
-    const { turnOpen, prompted } = session.entry;
+  async #backfill(s: sess.Session): Promise<void> {
+    const { turnOpen, prompted } = s.entry;
     if (turnOpen === false && prompted !== undefined) return;
-    let records: LogRecord[];
-    try {
-      // As stored: an image is not read back from its blob to find any of this out.
-      records = await session.log.read(undefined, { stored: true });
-    } catch {
-      // A log that cannot be read is reported where it is read; there is nothing to end here.
-      return;
-    }
-    if (prompted === undefined)
-      this.#remember(session, { prompted: records.some(isUserMessage) }, false);
+    const records = await s.log.read(undefined, { stored: true }).catch(() => undefined);
+    if (!records) return;
+    if (prompted === undefined) this.#remember(s, { prompted: records.some(isUserMessage) }, false);
     if (turnOpen === false) return;
     if (turnLeftOpen(records))
-      await this.#interrupt(session, "Cycle stopped while this turn was running");
-    else this.#remember(session, { turnOpen: false }, false);
+      await this.#interrupt(s, "Cycle stopped while this turn was running");
+    else this.#remember(s, { turnOpen: false }, false);
   }
 
-  /**
-   * Records `lastSeq`, `updatedAt` and `logStamp` on the index when a session's log is settled, so `session/list` after
-   * a restart need not parse untouched `.jsonl` files. `session.log.summary()` runs on the log's own write queue so
-   * `lastSeq`/`updatedAt` and the file's `stat` stamp are never observed across a concurrent `appendFile`.
-   */
-  async #syncLogSummary(session: Session, closing = false): Promise<void> {
-    if (session.historyError !== undefined || (!closing && session.closed)) return;
-    if (session.log.summary === undefined) return;
-    const summary = await session.log.summary();
+  async #syncLogSummary(s: sess.Session, closing = false): Promise<void> {
+    if (s.historyError !== undefined || (!closing && s.closed) || !s.log.summary) return;
+    const summary = await s.log.summary();
     if (
-      summary === undefined ||
-      session.historyError !== undefined ||
-      (!closing && session.closed) ||
-      this.#index.get(session.id) === undefined
-    ) {
+      !summary ||
+      s.historyError !== undefined ||
+      (!closing && s.closed) ||
+      !this.#index.get(s.id)
+    )
       return;
-    }
     const { lastSeq, updatedAt, logStamp } = summary;
     if (
-      session.entry.lastSeq === lastSeq &&
-      session.entry.updatedAt === updatedAt &&
-      session.entry.logStamp === logStamp
-    ) {
-      return;
-    }
-    this.#remember(session, { lastSeq, updatedAt, logStamp }, false);
+      s.entry.lastSeq !== lastSeq ||
+      s.entry.updatedAt !== updatedAt ||
+      s.entry.logStamp !== logStamp
+    )
+      this.#remember(s, { lastSeq, updatedAt, logStamp }, false);
   }
 
-  #onAgentClosed(session: Session, link: AgentLink | undefined): void {
-    if (session.link !== link && link !== undefined) return;
-    const wasWorking = session.agentState !== "idle";
-    // Its exit code is in the agent's own lines; here, what it left behind.
-    const closed = { session: session.id, working: wasWorking, pending: session.pending.size };
-    if (wasWorking) this.#log.warn("agent_closed", closed);
-    else this.#log.info("agent_closed", closed);
-    session.link = undefined;
-    // Its key to the gateway goes with it, and the connector processes it had.
-    this.#connectors.release(session.id);
-    this.#abortPending(session);
-    void this.#write(session, { kind: "meta", data: { event: "agent_exited" } });
-    // The sub-agents went with the process. The list is announced as changed at the end.
-    session.endSubagents();
+  #onAgentClosed(s: sess.Session, link: AgentLink | undefined): void {
+    if (s.link !== link && link !== undefined) return;
+    const wasWorking = s.agentState !== "idle";
+    const info = { session: s.id, working: wasWorking, pending: s.pending.size };
+    if (wasWorking) this.#log.warn("agent_closed", info);
+    else this.#log.info("agent_closed", info);
+    s.link = undefined;
+    this.#connectors.release(s.id);
+    this.#abortPending(s);
+    void this.#write(s, { kind: "meta", data: { event: "agent_exited" } });
+    s.endSubagents();
     if (wasWorking) {
-      // Whoever is watching is told the turn is over, rather than left waiting for an idle.
-      session.agentState = "idle";
-      this.#endTurnWithError(session, CycleErrorCode.AgentExited, "The agent exited");
+      s.agentState = "idle";
+      this.#endTurnWithError(s, P.CycleErrorCode.AgentExited, "The agent exited");
     }
-    // What waits for an agent that is gone is handed back, after the idle that says why.
-    this.#turns.agentClosed(session);
-    this.#returnQueue(session, "error");
+    this.#turns.agentClosed(s);
+    this.#returnQueue(s, "error");
     this.#changed();
   }
 
-  // ---- what a client sees ----
-
-  /** What the registration modules reach of the daemon (src/facing/core.ts). Made once. */
-  #makeCore(): Core {
-    return {
+  #makeCore() {
+    const base = {
       version: this.#version,
       dataDir: this.#dataDir,
       agentHomes: () => this.#agentHomes(),
       cacheRemovals: this.#cacheRemovals,
       log: this.#log,
-      agents: this.#agents,
+      agents: this.#agents as ReadonlyMap<string, AgentDefinition>,
       store: this.#store,
-      search: this.#search,
+      customStore: this.#customStore,
       index: this.#index,
       sessions: this.#sessions,
       defaults: this.#defaults,
@@ -2490,62 +1883,69 @@ export class Daemon {
       terminals: this.#terminals,
       worktreeExec: this.#worktreeExec,
       clients: this.#clients,
-      planUsage: this.#planUsage,
+      planUsage: this.#planUsage as ReadonlyMap<string, P.PlanUsage>,
+      turns: this.#turns,
+    };
+    const ops = {
       updateState: () =>
         this.#updateState?.() ?? { version: this.#version, updates: "off" as const },
       now: () => this.#now(),
-      definition: (id) => this.#definition(id),
-      session: (sessionId) => this.#session(sessionId),
-      isLoading: (sessionId) => this.#loading.has(sessionId),
-      cwdOf: (sessionId) => this.#cwdOf(sessionId),
-      turns: this.#turns,
-      watch: (session) => this.#watch(session),
-      startAgent: (session, create) => this.#startAgent(session, "new", create),
-      publishSession: (session, generation) => {
-        if (this.#closing) throw new RpcError(CycleErrorCode.AgentUnavailable, "Cycle is stopping");
-        this.#staleSince(session, generation);
-        this.#sessions.set(session.id, session);
+      definition: (id: string) => this.#definition(id),
+      session: (id: string) => this.#session(id),
+      isLoading: (id: string) => this.#loading.has(id),
+      cwdOf: (id: string) => this.#cwdOf(id),
+      watch: (s: sess.Session) => this.#watch(s),
+      startAgent: (s: sess.Session, c: ACP.NewSessionRequest) => this.#startAgent(s, "new", c),
+      publishSession: (s: sess.Session, gen: number) => {
+        if (this.#closing)
+          throw new err.RpcError(P.CycleErrorCode.AgentUnavailable, "Cycle is stopping");
+        this.#staleSince(s, gen);
+        this.#sessions.set(s.id, s);
       },
-      ensureAgent: (session) => this.#ensureAgent(session),
-      letGoOfOldestAhead: (keep) => this.#letGoOfOldestAhead(keep),
-      restartIfStale: (session) => this.#restartIfStale(session),
-      applyTrust: (folder) => this.#applyTrust(folder),
-      write: (session, record) => this.#write(session, record),
-      remember: (session, patch, announce) => this.#remember(session, patch, announce),
+      ensureAgent: (s: sess.Session) => this.#ensureAgent(s),
+      letGoOfOldestAhead: (keep: sess.Session) => this.#reconcileWarmPool(keep.entry.agent, keep),
+      restartIfStale: (s: sess.Session) => this.#restartIfStale(s),
+      applyTrust: (f: string) => this.#applyTrust(f),
+      write: (s: sess.Session, r: NewRecord) => this.#write(s, r),
+      remember: (s: sess.Session, p: Partial<SessionEntry>, a?: boolean) => this.#remember(s, p, a),
       changed: () => this.#changed(),
-      returnQueue: (session, reason, force) => this.#returnQueue(session, reason, force),
+      returnQueue: (s: sess.Session, r: P.QueueReason, f?: boolean) => this.#returnQueue(s, r, f),
       draining: () => this.#draining,
-      returnStale: (session) => this.#returnStale(session),
-      offerReturn: (session) => this.#offerReturn(session),
-      ackReturn: (session, conn, id) => this.#ackReturn(session, conn, id),
-      offer: (session, pending, attachment) => this.#offer(session, pending, attachment),
-      settle: (session, pending, outcome, by) => this.#settle(session, pending, outcome, by),
-      readAgentSetup: (params) => this.#readAgentSetup(params),
-      setAgentRuntime: (params) => this.#setAgentRuntime(params),
-      startAgentAuth: (connectionId, params) => this.#startAgentAuth(connectionId, params),
-      submitAgentAuth: (connectionId, params) => this.#submitAgentAuth(connectionId, params),
-      cancelAgentAuth: (connectionId, params) => this.#cancelAgentAuth(connectionId, params),
-      logoutAgent: (params) => this.#logoutAgent(params),
-      prewarmAgent: (agent) => this.prewarmAgent(agent),
+      returnStale: (s: sess.Session) => this.#returnStale(s),
+      offerReturn: (s: sess.Session) => this.#offerReturn(s),
+      ackReturn: (s: sess.Session, conn: sess.ClientConn, id: string) =>
+        this.#ackReturn(s, conn, id),
+      offer: (s: sess.Session, p: sess.Pending, a: sess.Attachment) => this.#offer(s, p, a),
+      settle: (s: sess.Session, p: sess.Pending, o: unknown, by?: sess.Attachment) =>
+        this.#settle(s, p, o, by),
+      readAgentSetup: (p: {
+        agent: string;
+        refreshUsage?: boolean | undefined;
+        forceRefresh?: boolean | undefined;
+      }) => this.#readAgentSetup(p),
+      setAgentRuntime: (p: {
+        agent: string;
+        patch: Record<string, P.AgentRuntimePatchValue>;
+        expectedRevision: number;
+      }) => this.#setAgentRuntime(p),
+      prewarmAgent: (a: string) => this.prewarmAgent(a),
+      startAgentAuth: (c: string, p: { agent: string; mode?: P.AgentAuthMode | undefined }) =>
+        this.#auth.start(c, p.agent, p.mode, this.#setupProviderFor(p.agent)),
+      submitAgentAuth: (c: string, p: { flowId: string; code: string }) =>
+        this.#auth.submit(c, p.flowId, p.code),
+      cancelAgentAuth: async (c: string, p: { flowId: string }) => {
+        await this.#auth.cancel(c, p.flowId);
+        return {};
+      },
+      logoutAgent: async (p: { agent: string }) => {
+        await this.#auth.logout(p.agent, this.#setupProviderFor(p.agent), () =>
+          this.#accountChanged(p.agent),
+        );
+        return {};
+      },
     };
+    return { ...base, ...ops };
   }
 }
 
-/** How a turn ended, from an update that ends one. */
-type TurnEnd = { stopReason: string; code: number | undefined };
-
-/** The end of a turn: an idle that says why. The idle an agent sends on resume is a snapshot, and says no reason. */
-const turnEnd = (update: SessionUpdate): TurnEnd | undefined => {
-  const u = update as {
-    sessionUpdate?: unknown;
-    state?: unknown;
-    stopReason?: unknown;
-    error?: { code?: unknown } | null;
-  };
-  if (u.sessionUpdate !== "state_update" || u.state !== "idle" || typeof u.stopReason !== "string")
-    return undefined;
-  return {
-    stopReason: u.stopReason,
-    code: typeof u.error?.code === "number" ? u.error.code : undefined,
-  };
-};
+export type Core = ReturnType<Daemon[typeof CORE]>;

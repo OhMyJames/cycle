@@ -1,395 +1,210 @@
-// Controlled worktree execution primitives (docs/protocol.md §19, CYC-594): verify commands, credential-free git
-// operations and incremental bundle sync, and scoped read-only context staging.
 import { z } from "zod";
-import { cycleMethod } from "./method.ts";
+import { cycleMethod as cm } from "./method.ts";
+import { fields, zEnum } from "./shape.ts";
 
-/** Maximum decoded size of a single incremental git bundle transferred over L1 (32 MiB). */
 export const WORKTREE_BUNDLE_MAX_BYTES = 32 * 1024 * 1024;
-/** Maximum base64 character length corresponding to `WORKTREE_BUNDLE_MAX_BYTES`. */
 export const WORKTREE_BUNDLE_MAX_BASE64 = Math.ceil(WORKTREE_BUNDLE_MAX_BYTES / 3) * 4;
-/** Maximum total UTF-8 byte size of staged read-only context files in one scope (4 MiB). */
 export const WORKTREE_CONTEXT_MAX_BYTES = 4 * 1024 * 1024;
-/** Maximum number of staged read-only context files in one scope. */
 export const WORKTREE_CONTEXT_MAX_FILES = 512;
-/** Maximum byte length readable via `_cycle/worktree/context` `read_text` (512 KiB). */
 export const WORKTREE_READ_TEXT_MAX_BYTES = 512 * 1024;
-/** Maximum timeout allowed for `_cycle/worktree/verify` and `_cycle/worktree/git` (240 minutes, matching Loop tuning). */
 export const WORKTREE_TIMEOUT_MAX_MS = 240 * 60_000;
 
-const WorktreePathSchema = z.string().min(1).max(4096);
-const TimeoutMsSchema = z.number().int().min(1).max(WORKTREE_TIMEOUT_MAX_MS);
-
-const safeKey = (label: string) =>
-  z
-    .string()
-    .regex(/^[A-Za-z0-9._-]{1,64}$/, `Invalid ${label}`)
-    .refine(
-      (value) => value !== "." && value !== ".." && !value.includes(".."),
-      `Invalid ${label}`,
-    );
-
-const RunKeySchema = safeKey("runKey");
-const ScopeSchema = safeKey("scope");
-
-const GitRefSchema = z
-  .string()
-  .min(1)
+const [obj, arr, lit] = [z.object, z.array, z.literal];
+const [S, B, Int] = [z.string(), z.boolean(), z.number().int()];
+const PathS = S.min(1).max(4096);
+const TimeoutS = Int.min(1).max(WORKTREE_TIMEOUT_MAX_MS);
+const OptT = TimeoutS.optional();
+const safeKey = (l: string) =>
+  S.regex(/^[A-Za-z0-9._-]{1,64}$/, `Invalid ${l}`).refine(
+    (v) => v !== "." && v !== ".." && !v.includes(".."),
+    `Invalid ${l}`,
+  );
+const [RunKeyS, ScopeS] = [safeKey("runKey"), safeKey("scope")];
+const GitRefS = S.min(1)
   .max(256)
-  .refine(
-    (value) =>
-      !value.startsWith("-") &&
-      !value.includes("\0") &&
-      !value.includes("\n") &&
-      !value.includes("\r"),
-    "Invalid git ref",
-  );
-
-const ManagedRefSchema = z
-  .string()
-  .regex(
-    /^refs\/(?:remotes\/origin|loop-pr|heads\/loop-pr)\/[A-Za-z0-9._/-]+$/,
-    "Invalid managed ref",
-  )
-  .refine(
-    (value) => !value.includes("..") && !value.endsWith("/") && !value.endsWith(".lock"),
-    "Invalid managed ref",
-  );
-
-const DiffFilterSchema = z.string().regex(/^[ACDMRTUXB*acdmtuxb]{1,16}$/);
-
-const WorktreeCheckPathSchema = z
-  .string()
-  .min(1)
-  .max(1024)
-  .refine((value) => {
-    if (value.startsWith("/") || value.startsWith("\\") || value.includes("\0")) return false;
-    return !value.split(/[/\\]/).includes("..");
-  }, "Path must be relative without '..'");
-
-const WorktreeRelativePathSchema = WorktreeCheckPathSchema.refine(
-  (value) => value !== ".",
-  "Path must be relative without '..'",
+  .refine((v) => !v.startsWith("-") && !/[\0\n\r]/.test(v), "Invalid git ref");
+const ManagedRefS = S.regex(
+  /^refs\/(?:remotes\/origin|loop-pr|heads\/loop-pr)\/[A-Za-z0-9._/-]+$/,
+  "Invalid managed ref",
+).refine(
+  (v) => !v.includes("..") && !v.endsWith("/") && !v.endsWith(".lock"),
+  "Invalid managed ref",
 );
+const DiffFilterS = S.regex(/^[ACDMRTUXB*acdmtuxb]{1,16}$/);
+const CheckPathS = S.min(1)
+  .max(1024)
+  .refine(
+    (v) =>
+      !v.startsWith("/") &&
+      !v.startsWith("\\") &&
+      !v.includes("\0") &&
+      !v.split(/[/\\]/).includes(".."),
+    "Path must be relative without '..'",
+  );
+const RelPathS = CheckPathS.refine((v) => v !== ".", "Path must be relative without '..'");
 
-const hasControlChar = (value: string): boolean => {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
+const hasCtrl = (v: string): boolean => {
+  for (let i = 0; i < v.length; i += 1) {
+    const c = v.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
   }
   return false;
 };
-
-const ContextFilePathSchema = z
-  .string()
-  .min(1)
+const CtxPathS = S.min(1)
   .max(256)
-  .refine((value) => {
-    if (
-      value.startsWith("/") ||
-      value.endsWith("/") ||
-      value.includes("\\") ||
-      hasControlChar(value)
-    )
-      return false;
-    const parts = value.split("/");
-    return parts.every((part) => part !== "" && part !== "." && part !== "..");
-  }, "Context file key must be a clean relative path");
-
-const ContextFilesSchema = z
-  .record(ContextFilePathSchema, z.string())
   .refine(
-    (files) => Object.keys(files).length <= WORKTREE_CONTEXT_MAX_FILES,
+    (v) =>
+      !v.startsWith("/") &&
+      !v.endsWith("/") &&
+      !v.includes("\\") &&
+      !hasCtrl(v) &&
+      v.split("/").every((p) => p !== "" && p !== "." && p !== ".."),
+    "Context file key must be a clean relative path",
+  );
+const CtxFilesS = z
+  .record(CtxPathS, S)
+  .refine(
+    (f) => Object.keys(f).length <= WORKTREE_CONTEXT_MAX_FILES,
     "Too many staged context files",
   )
-  .refine((files) => {
+  .refine((f) => {
     let total = 0;
-    for (const content of Object.values(files)) {
-      total += Buffer.byteLength(content, "utf8");
+    for (const c of Object.values(f)) {
+      total += Buffer.byteLength(c, "utf8");
       if (total > WORKTREE_CONTEXT_MAX_BYTES) return false;
     }
     return true;
   }, "Staged context files exceed size limit");
 
-const doneResult = <Op extends string>(op: Op) =>
+const opObj = <Op extends string, R extends z.ZodRawShape>(op: Op, s: R) =>
+  obj({ op: lit(op), ...s } as { op: z.ZodLiteral<Op> } & R);
+type CwdBase<Op extends string> = {
+  op: z.ZodLiteral<Op>;
+  cwd: typeof PathS;
+  timeoutMs: typeof OptT;
+};
+function cwdOp<Op extends string>(op: Op): z.ZodObject<CwdBase<Op>>;
+function cwdOp<Op extends string, R extends z.ZodRawShape>(
+  op: Op,
+  s: R,
+): z.ZodObject<CwdBase<Op> & R>;
+function cwdOp(op: string, s?: z.ZodRawShape) {
+  return obj({ op: lit(op), cwd: PathS, timeoutMs: OptT, ...s });
+}
+const okErr = <Op extends string, R extends z.ZodRawShape>(op: Op, okShape: R) =>
   z.discriminatedUnion("ok", [
-    z.object({ op: z.literal(op), ok: z.literal(true) }),
-    z.object({ op: z.literal(op), ok: z.literal(false), error: z.string() }),
+    opObj(op, { ok: lit(true), ...okShape }),
+    opObj(op, { ok: lit(false), error: S }),
   ]);
+const doneRes = <Op extends string>(op: Op) => okErr(op, {});
+const outRes = <Op extends string>(op: Op) => opObj(op, { output: S, truncated: B.optional() });
 
-// ---- _cycle/worktree/verify ----
-
-export const WorktreeVerifyParamsSchema = z.object({
-  cwd: WorktreePathSchema,
-  runKey: RunKeySchema,
+export const WorktreeVerifyParamsSchema = obj({
+  cwd: PathS,
+  runKey: RunKeyS,
   argv: z
-    .tuple([z.string().min(1).max(256)])
-    .rest(z.string().max(4096))
-    .refine((argv) => argv.length <= 128, "Too many arguments"),
-  timeoutMs: TimeoutMsSchema,
+    .tuple([S.min(1).max(256)])
+    .rest(S.max(4096))
+    .refine((a) => a.length <= 128, "Too many arguments"),
+  timeoutMs: TimeoutS,
 });
 export type WorktreeVerifyParams = z.input<typeof WorktreeVerifyParamsSchema>;
-
-export const WorktreeVerifyResultSchema = z.object({
-  code: z.number().int(),
-  output: z.string(),
-  timedOut: z.boolean(),
-});
+export const WorktreeVerifyResultSchema = obj({ code: Int, output: S, timedOut: B });
 export type WorktreeVerifyResult = z.infer<typeof WorktreeVerifyResultSchema>;
-
-export const worktreeVerify = cycleMethod(
+export const worktreeVerify = cm(
   "_cycle/worktree/verify",
   WorktreeVerifyParamsSchema,
   WorktreeVerifyResultSchema,
 );
 
-// ---- _cycle/worktree/git ----
-
 export const WorktreeGitParamsSchema = z.discriminatedUnion("op", [
-  // Read-only queries
-  z.object({
-    op: z.literal("head"),
-    cwd: WorktreePathSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
+  cwdOp("head"),
+  cwdOp("diff", { base: GitRefS }),
+  cwdOp("changed_files", { base: GitRefS, filter: DiffFilterS.optional() }),
+  cwdOp("log", { base: GitRefS }),
+  cwdOp("commit_subjects", { base: GitRefS }),
+  cwdOp("snapshot"),
+  cwdOp("status"),
+  cwdOp("free_kb"),
+  cwdOp("node_modules_dirs"),
+  opObj("has_commit", {
+    repoRoot: PathS,
+    ...fields("sha ref", GitRefS.optional()),
+    timeoutMs: OptT,
   }),
-  z.object({
-    op: z.literal("diff"),
-    cwd: WorktreePathSchema,
-    base: GitRefSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
+  cwdOp("install", { runKey: RunKeyS.optional() }),
+  cwdOp("release_node_modules", { dirs: arr(RelPathS).max(512) }),
+  cwdOp("checkpoint", { message: S.min(1).max(1000) }),
+  opObj("remove", {
+    ...fields("repoRoot worktree", PathS),
+    branches: arr(GitRefS).max(32),
+    force: B.optional(),
+    runKey: RunKeyS.optional(),
+    contextScope: ScopeS.optional(),
+    timeoutMs: OptT,
   }),
-  z.object({
-    op: z.literal("changed_files"),
-    cwd: WorktreePathSchema,
-    base: GitRefSchema,
-    filter: DiffFilterSchema.optional(),
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("log"),
-    cwd: WorktreePathSchema,
-    base: GitRefSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("commit_subjects"),
-    cwd: WorktreePathSchema,
-    base: GitRefSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("snapshot"),
-    cwd: WorktreePathSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("status"),
-    cwd: WorktreePathSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("free_kb"),
-    cwd: WorktreePathSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("node_modules_dirs"),
-    cwd: WorktreePathSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("has_commit"),
-    repoRoot: WorktreePathSchema,
-    sha: GitRefSchema.optional(),
-    ref: GitRefSchema.optional(),
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  // Workspace maintenance
-  z.object({
-    op: z.literal("install"),
-    cwd: WorktreePathSchema,
-    runKey: RunKeySchema.optional(),
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("release_node_modules"),
-    cwd: WorktreePathSchema,
-    dirs: z.array(WorktreeRelativePathSchema).max(512),
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("checkpoint"),
-    cwd: WorktreePathSchema,
-    message: z.string().min(1).max(1000),
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("remove"),
-    repoRoot: WorktreePathSchema,
-    worktree: WorktreePathSchema,
-    branches: z.array(GitRefSchema).max(32),
-    force: z.boolean().optional(),
-    runKey: RunKeySchema.optional(),
-    contextScope: ScopeSchema.optional(),
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  // Merge conflict helpers
-  z.object({
-    op: z.literal("merge_state"),
-    cwd: WorktreePathSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("merge_base"),
-    cwd: WorktreePathSchema,
-    base: GitRefSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("abort_merge"),
-    cwd: WorktreePathSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("reset_hard"),
-    cwd: WorktreePathSchema,
-    sha: GitRefSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("is_ancestor"),
-    cwd: WorktreePathSchema,
-    ref: GitRefSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("their_commits"),
-    cwd: WorktreePathSchema,
-    preMergeSha: GitRefSchema,
-    base: GitRefSchema,
-    files: z.array(WorktreeRelativePathSchema).max(512),
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("conflict_markers"),
-    cwd: WorktreePathSchema,
-    files: z.array(WorktreeRelativePathSchema).max(512),
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("stage"),
-    cwd: WorktreePathSchema,
-    files: z.array(WorktreeRelativePathSchema).min(1).max(512),
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("commit_merge"),
-    cwd: WorktreePathSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  z.object({
-    op: z.literal("conflict_probe"),
-    cwd: WorktreePathSchema,
-    base: GitRefSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
-  // Credential-free bundle sync
-  z.object({
-    op: z.literal("import_bundle"),
-    repoRoot: WorktreePathSchema,
-    bundleBase64: z.string().min(1).max(WORKTREE_BUNDLE_MAX_BASE64).optional(),
-    refs: z
-      .array(z.object({ src: GitRefSchema, dst: ManagedRefSchema }))
+  cwdOp("merge_state"),
+  cwdOp("merge_base", { base: GitRefS }),
+  cwdOp("abort_merge"),
+  cwdOp("reset_hard", { sha: GitRefS }),
+  cwdOp("is_ancestor", { ref: GitRefS }),
+  cwdOp("their_commits", { ...fields("preMergeSha base", GitRefS), files: arr(RelPathS).max(512) }),
+  cwdOp("conflict_markers", { files: arr(RelPathS).max(512) }),
+  cwdOp("stage", { files: arr(RelPathS).min(1).max(512) }),
+  cwdOp("commit_merge"),
+  cwdOp("conflict_probe", { base: GitRefS }),
+  opObj("import_bundle", {
+    repoRoot: PathS,
+    bundleBase64: S.min(1).max(WORKTREE_BUNDLE_MAX_BASE64).optional(),
+    refs: arr(obj({ src: GitRefS, dst: ManagedRefS }))
       .min(1)
       .max(32),
-    timeoutMs: TimeoutMsSchema.optional(),
+    timeoutMs: OptT,
   }),
-  z.object({
-    op: z.literal("export_bundle"),
-    cwd: WorktreePathSchema,
-    baseRef: GitRefSchema,
-    timeoutMs: TimeoutMsSchema.optional(),
-  }),
+  cwdOp("export_bundle", { baseRef: GitRefS }),
 ]);
 export type WorktreeGitParams = z.input<typeof WorktreeGitParamsSchema>;
 
 export const WorktreeGitResultSchema = z.union([
+  okErr("head", { sha: S }),
+  outRes("diff"),
+  opObj("changed_files", { files: arr(S), truncated: B.optional() }),
+  outRes("log"),
+  outRes("commit_subjects"),
+  opObj("snapshot", { snapshot: S }),
+  okErr("status", { porcelain: S }),
+  opObj("free_kb", { freeKb: Int.nonnegative().nullable() }),
   z.discriminatedUnion("ok", [
-    z.object({ op: z.literal("head"), ok: z.literal(true), sha: z.string() }),
-    z.object({ op: z.literal("head"), ok: z.literal(false), error: z.string() }),
-  ]),
-  z.object({ op: z.literal("diff"), output: z.string(), truncated: z.boolean().optional() }),
-  z.object({
-    op: z.literal("changed_files"),
-    files: z.array(z.string()),
-    truncated: z.boolean().optional(),
-  }),
-  z.object({ op: z.literal("log"), output: z.string(), truncated: z.boolean().optional() }),
-  z.object({
-    op: z.literal("commit_subjects"),
-    output: z.string(),
-    truncated: z.boolean().optional(),
-  }),
-  z.object({ op: z.literal("snapshot"), snapshot: z.string() }),
-  z.discriminatedUnion("ok", [
-    z.object({ op: z.literal("status"), ok: z.literal(true), porcelain: z.string() }),
-    z.object({ op: z.literal("status"), ok: z.literal(false), error: z.string() }),
-  ]),
-  z.object({ op: z.literal("free_kb"), freeKb: z.number().int().nonnegative().nullable() }),
-  z.discriminatedUnion("ok", [
-    z.object({
-      op: z.literal("node_modules_dirs"),
-      ok: z.literal(true),
-      dirs: z.array(z.string()),
-    }),
-    z.object({
-      op: z.literal("node_modules_dirs"),
-      ok: z.literal(false),
-      reason: z.enum(["status_failed", "dirty", "list_failed"]),
+    opObj("node_modules_dirs", { ok: lit(true), dirs: arr(S) }),
+    opObj("node_modules_dirs", {
+      ok: lit(false),
+      reason: zEnum("status_failed dirty list_failed"),
     }),
   ]),
-  z.object({
-    op: z.literal("has_commit"),
-    exists: z.boolean(),
-    refSha: z.string().nullable(),
-    isAncestor: z.boolean().optional(),
-  }),
-  doneResult("install"),
-  doneResult("release_node_modules"),
-  z.object({ op: z.literal("checkpoint"), committed: z.boolean() }),
-  z.object({ op: z.literal("remove"), status: z.enum(["removed", "dirty", "failed"]) }),
-  z.object({
-    op: z.literal("merge_state"),
-    inProgress: z.boolean(),
-    unmergedFiles: z.array(z.string()),
-  }),
-  doneResult("merge_base"),
-  doneResult("abort_merge"),
-  doneResult("reset_hard"),
-  z.object({ op: z.literal("is_ancestor"), isAncestor: z.boolean() }),
-  z.object({ op: z.literal("their_commits"), subjects: z.array(z.string()) }),
+  opObj("has_commit", { exists: B, refSha: S.nullable(), isAncestor: B.optional() }),
+  doneRes("install"),
+  doneRes("release_node_modules"),
+  opObj("checkpoint", { committed: B }),
+  opObj("remove", { status: zEnum("removed dirty failed") }),
+  opObj("merge_state", { inProgress: B, unmergedFiles: arr(S) }),
+  doneRes("merge_base"),
+  doneRes("abort_merge"),
+  doneRes("reset_hard"),
+  opObj("is_ancestor", { isAncestor: B }),
+  opObj("their_commits", { subjects: arr(S) }),
   z.discriminatedUnion("kind", [
-    z.object({ op: z.literal("conflict_markers"), kind: z.literal("clean") }),
-    z.object({
-      op: z.literal("conflict_markers"),
-      kind: z.literal("found"),
-      files: z.array(z.string()),
-    }),
-    z.object({
-      op: z.literal("conflict_markers"),
-      kind: z.literal("error"),
-      output: z.string(),
-    }),
+    opObj("conflict_markers", { kind: lit("clean") }),
+    opObj("conflict_markers", { kind: lit("found"), files: arr(S) }),
+    opObj("conflict_markers", { kind: lit("error"), output: S }),
   ]),
-  doneResult("stage"),
-  doneResult("commit_merge"),
-  z.object({ op: z.literal("conflict_probe"), files: z.array(z.string()) }),
-  z.object({ op: z.literal("import_bundle"), updated: z.number().int().nonnegative() }),
-  z.object({
-    op: z.literal("export_bundle"),
-    headSha: z.string().min(1),
-    bundleBase64: z.string(),
-    changedFiles: z.array(z.string()),
-    commitSubjects: z.string(),
+  doneRes("stage"),
+  doneRes("commit_merge"),
+  opObj("conflict_probe", { files: arr(S) }),
+  opObj("import_bundle", { updated: Int.nonnegative() }),
+  opObj("export_bundle", {
+    headSha: S.min(1),
+    ...fields("bundleBase64 commitSubjects", S),
+    changedFiles: arr(S),
   }),
 ]);
 export type WorktreeGitResult = z.infer<typeof WorktreeGitResultSchema>;
@@ -397,52 +212,35 @@ export type WorktreeGitResultFor<Op extends WorktreeGitParams["op"]> = Extract<
   WorktreeGitResult,
   { op: Op }
 >;
-
-export const worktreeGit = cycleMethod(
+export const worktreeGit = cm(
   "_cycle/worktree/git",
   WorktreeGitParamsSchema,
   WorktreeGitResultSchema,
 );
 
-// ---- _cycle/worktree/context ----
-
 export const WorktreeContextParamsSchema = z.discriminatedUnion("op", [
-  z.object({
-    op: z.literal("stage"),
-    scope: ScopeSchema,
-    files: ContextFilesSchema,
+  opObj("stage", { scope: ScopeS, files: CtxFilesS }),
+  opObj("clean", { scope: ScopeS }),
+  opObj("read_text", {
+    cwd: PathS,
+    path: RelPathS,
+    maxBytes: Int.min(1).max(WORKTREE_READ_TEXT_MAX_BYTES).optional(),
   }),
-  z.object({
-    op: z.literal("clean"),
-    scope: ScopeSchema,
-  }),
-  z.object({
-    op: z.literal("read_text"),
-    cwd: WorktreePathSchema,
-    path: WorktreeRelativePathSchema,
-    maxBytes: z.number().int().min(1).max(WORKTREE_READ_TEXT_MAX_BYTES).optional(),
-  }),
-  z.object({
-    op: z.literal("check_paths"),
-    cwd: WorktreePathSchema,
-    paths: z.array(WorktreeCheckPathSchema).max(256),
-  }),
+  opObj("check_paths", { cwd: PathS, paths: arr(CheckPathS).max(256) }),
 ]);
 export type WorktreeContextParams = z.input<typeof WorktreeContextParamsSchema>;
-
 export const WorktreeContextResultSchema = z.discriminatedUnion("op", [
-  z.object({ op: z.literal("stage"), dir: z.string().min(1) }),
-  z.object({ op: z.literal("clean"), removed: z.boolean() }),
-  z.object({ op: z.literal("read_text"), content: z.string(), truncated: z.boolean() }),
-  z.object({ op: z.literal("check_paths"), exists: z.record(z.string(), z.boolean()) }),
+  opObj("stage", { dir: S.min(1) }),
+  opObj("clean", { removed: B }),
+  opObj("read_text", { content: S, truncated: B }),
+  opObj("check_paths", { exists: z.record(S, B) }),
 ]);
 export type WorktreeContextResult = z.infer<typeof WorktreeContextResultSchema>;
 export type WorktreeContextResultFor<Op extends WorktreeContextParams["op"]> = Extract<
   WorktreeContextResult,
   { op: Op }
 >;
-
-export const worktreeContext = cycleMethod(
+export const worktreeContext = cm(
   "_cycle/worktree/context",
   WorktreeContextParamsSchema,
   WorktreeContextResultSchema,

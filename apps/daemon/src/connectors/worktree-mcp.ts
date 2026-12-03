@@ -1,77 +1,61 @@
-// The MCP server Cycle gives Codex and agy so they can enter and leave a worktree in the middle of a session
-// (docs/protocol.md §6 "Worktree"). Claude has its own EnterWorktree and ExitWorktree; these take the same input and
-// give the same output, and refuse in the same cases, so that a prompt written for one reads the same for all.
-// Stateless streamable HTTP: one JSON-RPC message in, one JSON message out.
-
 export const WORKTREE_CONNECTOR_ID = "cycle-worktree";
 export const WORKTREE_SERVER_NAME = "cycle-worktree";
 
 export type EnterInput = { name?: string; path?: string };
 export type ExitInput = { action: "keep" | "remove"; discard_changes?: boolean };
-
-export type WorktreeHost = {
-  enter(
-    sessionId: string,
-    input: EnterInput,
-  ): Promise<{ worktreePath: string; worktreeBranch?: string; message: string }>;
-  exit(
-    sessionId: string,
-    input: ExitInput,
-  ): Promise<{
-    action: "keep" | "remove";
-    originalCwd: string;
-    worktreePath: string;
-    worktreeBranch?: string;
-    discardedFiles?: number;
-    discardedCommits?: number;
-    message: string;
-  }>;
+type EnterOut = { worktreePath: string; worktreeBranch?: string; message: string };
+type ExitOut = {
+  action: "keep" | "remove";
+  originalCwd: string;
+  worktreePath: string;
+  worktreeBranch?: string;
+  discardedFiles?: number;
+  discardedCommits?: number;
+  message: string;
 };
 
-/** A tool's refusal: its message goes back to the agent as the tool's error, not as a failure of the protocol. */
+export type WorktreeHost = {
+  enter(sessionId: string, input: EnterInput): Promise<EnterOut>;
+  exit(sessionId: string, input: ExitInput): Promise<ExitOut>;
+};
+
 export class ToolRefusal extends Error {}
 
 const INSTRUCTIONS =
   "EnterWorktree and ExitWorktree here are Cycle's own, the same as the tools of the same name in Claude Code: " +
   "EnterWorktree creates (or enters) an isolated git worktree and moves this session's working directory into it; " +
   "ExitWorktree leaves it, keeping or removing it. They take effect from the next turn.";
+const ENTER_DESC =
+  "Create an isolated git worktree on a new branch (worktree-<name>, from the remote default branch) under .agents/worktree/<name>, or enter an existing worktree of this repository by path, and switch this session's working directory into it. Pass name or path, not both. Use only when the user asks to work in a worktree.";
+const EXIT_DESC =
+  'Leave the worktree this session is in and return to the main checkout. action "keep" leaves the worktree and branch on disk; "remove" deletes both, and is refused when there are uncommitted files or unmerged commits unless discard_changes is true.';
+const NAME_DESC =
+  'Up to 64 characters of letters, digits, ".", "_" and "-", in parts separated by "/". A random name when omitted.';
+const PATH_DESC =
+  "Path of an existing worktree of this repository (see `git worktree list`) to enter instead of creating one.";
+const DISCARD_DESC =
+  'Required true with "remove" when the worktree holds uncommitted files or unmerged commits.';
 
+const ENTER_PROPS = {
+  name: { type: "string", description: NAME_DESC },
+  path: { type: "string", description: PATH_DESC },
+};
+const EXIT_PROPS = {
+  action: { type: "string", enum: ["keep", "remove"] },
+  discard_changes: { type: "boolean", description: DISCARD_DESC },
+};
 const TOOLS = [
   {
     name: "EnterWorktree",
-    description:
-      "Create an isolated git worktree on a new branch (worktree-<name>, from the remote default branch) under .agents/worktree/<name>, or enter an existing worktree of this repository by path, and switch this session's working directory into it. Pass name or path, not both. Use only when the user asks to work in a worktree.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        name: {
-          type: "string",
-          description:
-            'Up to 64 characters of letters, digits, ".", "_" and "-", in parts separated by "/". A random name when omitted.',
-        },
-        path: {
-          type: "string",
-          description:
-            "Path of an existing worktree of this repository (see `git worktree list`) to enter instead of creating one.",
-        },
-      },
-      additionalProperties: false,
-    },
+    description: ENTER_DESC,
+    inputSchema: { type: "object", properties: ENTER_PROPS, additionalProperties: false },
   },
   {
     name: "ExitWorktree",
-    description:
-      'Leave the worktree this session is in and return to the main checkout. action "keep" leaves the worktree and branch on disk; "remove" deletes both, and is refused when there are uncommitted files or unmerged commits unless discard_changes is true.',
+    description: EXIT_DESC,
     inputSchema: {
       type: "object",
-      properties: {
-        action: { type: "string", enum: ["keep", "remove"] },
-        discard_changes: {
-          type: "boolean",
-          description:
-            'Required true with "remove" when the worktree holds uncommitted files or unmerged commits.',
-        },
-      },
+      properties: EXIT_PROPS,
       required: ["action"],
       additionalProperties: false,
     },
@@ -87,55 +71,50 @@ type Rpc = {
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-
 const result = (id: Rpc["id"], value: unknown) =>
   json({ jsonrpc: "2.0", id: id ?? null, result: value });
 const failure = (id: Rpc["id"], code: number, message: string) =>
   json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
-
-const text = (value: unknown, isError = false) => ({
-  content: [
-    { type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) },
-  ],
+const text = (v: unknown, isError = false) => ({
+  content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v, null, 2) }],
   ...(isError ? { isError: true } : {}),
 });
 
-/** Answers one MCP request of one session. */
 export const handleWorktreeMcp = async (
   host: WorktreeHost,
-  sessionId: string,
-  request: Request,
+  sid: string,
+  req: Request,
 ): Promise<Response> => {
-  if (request.method === "DELETE") return new Response(null, { status: 204 });
-  if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
-  let message: Rpc;
+  if (req.method === "DELETE") return new Response(null, { status: 204 });
+  if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+  let msg: Rpc;
   try {
-    message = (await request.json()) as Rpc;
+    msg = (await req.json()) as Rpc;
   } catch {
     return failure(null, -32700, "Parse error");
   }
-  // A batch (an array) is not taken: it would be answered with nothing and the caller left waiting.
-  if (typeof message !== "object" || message === null || Array.isArray(message))
+  if (typeof msg !== "object" || msg === null || Array.isArray(msg))
     return failure(null, -32600, "Invalid request");
-  // Notifications have no answer.
-  if (message.id === undefined) return new Response(null, { status: 202 });
-  switch (message.method) {
+  if (msg.id === undefined) return new Response(null, { status: 202 });
+  switch (msg.method) {
     case "initialize": {
-      const asked = message.params?.protocolVersion;
-      return result(message.id, {
-        protocolVersion: typeof asked === "string" ? asked : "2025-06-18",
+      const protocolVersion =
+        typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : "2025-06-18";
+      const serverInfo = { name: WORKTREE_SERVER_NAME, version: "1" };
+      return result(msg.id, {
+        protocolVersion,
         capabilities: { tools: {} },
-        serverInfo: { name: WORKTREE_SERVER_NAME, version: "1" },
+        serverInfo,
         instructions: INSTRUCTIONS,
       });
     }
     case "ping":
-      return result(message.id, {});
+      return result(msg.id, {});
     case "tools/list":
-      return result(message.id, { tools: TOOLS });
+      return result(msg.id, { tools: TOOLS });
     case "tools/call": {
-      const name = message.params?.name;
-      const args = (message.params?.arguments ?? {}) as Record<string, unknown>;
+      const name = msg.params?.name;
+      const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       try {
         if (name === "EnterWorktree") {
           const input: EnterInput = {};
@@ -149,7 +128,7 @@ export const handleWorktreeMcp = async (
           }
           if (input.name !== undefined && input.path !== undefined)
             throw new ToolRefusal("Pass name or path, not both");
-          return result(message.id, text(await host.enter(sessionId, input)));
+          return result(msg.id, text(await host.enter(sid, input)));
         }
         if (name === "ExitWorktree") {
           if (args.action !== "keep" && args.action !== "remove")
@@ -160,17 +139,14 @@ export const handleWorktreeMcp = async (
               throw new ToolRefusal("discard_changes must be a boolean");
             input.discard_changes = args.discard_changes;
           }
-          return result(message.id, text(await host.exit(sessionId, input)));
+          return result(msg.id, text(await host.exit(sid, input)));
         }
-        return failure(message.id, -32602, `Unknown tool ${String(name)}`);
-      } catch (error) {
-        return result(
-          message.id,
-          text(error instanceof Error ? error.message : String(error), true),
-        );
+        return failure(msg.id, -32602, `Unknown tool ${String(name)}`);
+      } catch (err) {
+        return result(msg.id, text(err instanceof Error ? err.message : String(err), true));
       }
     }
     default:
-      return failure(message.id, -32601, "Method not found");
+      return failure(msg.id, -32601, "Method not found");
   }
 };

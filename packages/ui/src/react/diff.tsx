@@ -35,24 +35,18 @@ import { Counts, DiffView } from "./tool.tsx";
 
 export type DiffMode = "session" | "workspace";
 
-type Load<T> =
+export type Load<T> =
   | { state: "loading" }
   | { state: "ok"; value: T }
   | { state: "error"; reason: string };
 
-const reasonOf = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+export const reasonOf = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
 
-/**
- * How many files "Expand all" opens: each draws its change, and in the workspace asks the daemon for it. Past this the
- * first ones open and the rest are a press each, rather than the panel standing still while hundreds are drawn.
- */
 const EXPAND_ALL = 100;
 
-/** How many files' changes are asked of the daemon at once: each is a git process there, on a machine with two cores. */
 const READ_AT_ONCE = 4;
 
-/** Runs what it is given a few at a time, in the order asked: the rest wait their turn. */
 type Queue = <T>(run: () => Promise<T>) => Promise<T>;
 
 const queueOf = (atOnce: number): Queue => {
@@ -74,7 +68,6 @@ const queueOf = (atOnce: number): Queue => {
     });
 };
 
-/** Which files of a list are open, and the bar's action that opens or closes them all. */
 function useOpenFiles(ids: readonly string[], view: DiffMode) {
   const store = useAppStore();
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
@@ -87,7 +80,6 @@ function useOpenFiles(ids: readonly string[], view: DiffMode) {
       return now;
     });
   }, []);
-  // Files that are in the list now: one that went (a change undone, a new round) is not counted as open.
   const some = ids.some((id) => open.has(id));
   const toggleAll = () => {
     setOpen(some ? new Set() : new Set(ids.slice(0, EXPAND_ALL)));
@@ -96,7 +88,6 @@ function useOpenFiles(ids: readonly string[], view: DiffMode) {
   return { open, set, some, toggleAll };
 }
 
-/** The actions on every file of a view: open or close them all, and whether long lines wrap. */
 function ListActions({
   files,
   some,
@@ -138,9 +129,6 @@ export function Diff() {
     locationId !== undefined && sessionId !== undefined
       ? viewKey(locationId, sessionId)
       : undefined;
-  const conversation = useAppState((s) =>
-    key !== undefined ? s.views[key]?.conversation : undefined,
-  );
   const session = useAppState((s) =>
     locationId !== undefined
       ? s.sessions[locationId]?.find((x) => x.sessionId === sessionId)
@@ -149,7 +137,6 @@ export function Diff() {
   const canWorkspace = useAppState((s) =>
     locationId !== undefined ? s.status[locationId]?.capabilities?.diff === true : false,
   );
-  // Kept by session in the store: the tab is unmounted while another is shown, and each session has its own.
   const mode =
     useSyncExternalStore(store.diffModes.subscribe, () =>
       key !== undefined ? store.diffModes.get(key) : undefined,
@@ -163,9 +150,7 @@ export function Diff() {
         <StateBlock tone="empty" size="inline" title={t("overview.noSession")} />
       </div>
     );
-  // Working, as opposed to stopped for a question: what it changed so far is on disk when it asks.
   const running = session?.state === "running";
-  // Which view, first in each view's bar. A daemon that cannot compare has one view, which its bar names in words.
   const views = canWorkspace ? (
     <SegmentedControl
       value={shown}
@@ -187,14 +172,8 @@ export function Diff() {
   return (
     <div data-slot="diff" data-wrap={wrap || undefined}>
       {shown === "session" ? (
-        <SessionView
-          sessionKey={key}
-          conversation={conversation}
-          cwd={session?.cwd}
-          views={views}
-        />
+        <SessionView sessionKey={key} cwd={session?.cwd} views={views} />
       ) : (
-        // One per session: another session's workspace and turns are its own.
         <WorkspaceView
           key={key}
           locationId={locationId}
@@ -207,22 +186,23 @@ export function Diff() {
   );
 }
 
+const NO_TURNS: TurnEdits[] = [];
+
 function SessionView({
   sessionKey,
-  conversation,
   cwd,
   views,
 }: {
   sessionKey: string;
-  conversation: Parameters<typeof sessionEdits>[0] | undefined;
   cwd: string | undefined;
   views: ReactNode;
 }) {
   const { t } = useI18n();
-  const turns = useMemo(
-    () => (conversation !== undefined ? sessionEdits(conversation) : []),
-    [conversation],
-  );
+  const hasConversation = useAppState((s) => s.views[sessionKey]?.conversation !== undefined);
+  const turns = useAppState((s) => {
+    const c = s.views[sessionKey]?.conversation;
+    return c !== undefined ? sessionEdits(c) : NO_TURNS;
+  });
   const ids = useMemo(() => turns.flatMap((turn) => turn.edits.map((e) => e.toolId)), [turns]);
   const files = useOpenFiles(ids, "session");
   const additions = turns.reduce((n, turn) => n + turn.additions, 0);
@@ -235,7 +215,7 @@ function SessionView({
         {views}
         {ids.length > 0 ? <Counts additions={additions} deletions={deletions} /> : null}
       </PanelBar>
-      {conversation === undefined ? (
+      {!hasConversation ? (
         <StateBlock tone="loading" size="inline" title={t("overview.loading")} />
       ) : turns.length === 0 ? (
         <StateBlock tone="empty" size="inline" title={t("diff.session.empty")} />
@@ -251,8 +231,8 @@ function SessionView({
           />
         ))
       )}
-      {/* What this view covers, under what it shows: said every time, since a change made by a command is not here. */}
-      {conversation !== undefined ? <p data-slot="diff-scope">{t("diff.session.scope")}</p> : null}
+      {}
+      {hasConversation ? <p data-slot="diff-scope">{t("diff.session.scope")}</p> : null}
     </>
   );
 }
@@ -294,7 +274,6 @@ function TurnSection({
   );
 }
 
-/** What became of a file, as a letter after its name (git's), with the word for a screen reader and on hover. */
 function Status({ letter, word, tone }: { letter: string; word: string; tone: "new" | "gone" }) {
   return (
     <span data-slot="diff-status" data-tone={tone} title={word}>
@@ -304,7 +283,6 @@ function Status({ letter, word, tone }: { letter: string; word: string; tone: "n
   );
 }
 
-/** A file of either view: its row, and under it, open, what `children` show of its change. */
 function FileRow({
   path,
   mark,
@@ -314,7 +292,6 @@ function FileRow({
   ref,
 }: {
   path: string;
-  /** After the path: what became of the file, and how much changed. */
   mark: ReactNode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -349,7 +326,6 @@ function EditRow({
   const { t } = useI18n();
   const store = useAppStore();
   const row = useRef<HTMLDivElement>(null);
-  // Asked for from the conversation (the header of the call's diff): opened, and brought into view.
   useEffect(() => {
     const check = () => {
       const asked = revealInDiff.get();
@@ -368,7 +344,6 @@ function EditRow({
     return revealInDiff.subscribe(check);
   }, [sessionKey, edit.toolId, onOpen]);
   const path = edit.path !== undefined ? shownPath(edit.path, cwd) : t("diff.noPath");
-  // Inside the session's folder, and its daemon shows files: the file can be opened there.
   const filesRoot = useAppState(filesRootOf);
   const inFiles =
     edit.path !== undefined && filesRoot !== undefined && !edit.staged
@@ -386,7 +361,6 @@ function EditRow({
       mark={
         <>
           {edit.staged ? (
-            // Held for review: shown as it would be, but the file on disk is as it was. In words: it is not git's.
             <span data-slot="diff-status">{t("tool.facts.staged")}</span>
           ) : edit.created ? (
             <Status letter="A" word={t("diff.status.created")} tone="new" />
@@ -436,7 +410,6 @@ function WorkspaceView({
   const store = useAppStore();
   const [status, setStatus] = useState<Load<WorkspaceStatus>>({ state: "loading" });
   const [round, setRound] = useState(0);
-  // Read again when a turn of this session ends: what it changed is in the folder now.
   const wasRunning = useRef(running);
   useEffect(() => {
     if (wasRunning.current && !running) setRound((n) => n + 1);
@@ -444,7 +417,6 @@ function WorkspaceView({
   }, [running]);
   useEffect(() => {
     let current = true;
-    // A new round reads over what is shown, so the list does not jump; a failure is replaced by the reading.
     setStatus((old) => (round > 0 && old.state === "ok" ? old : { state: "loading" }));
     store.workspaceStatus(locationId, sessionId).then(
       (value) => {
@@ -459,13 +431,11 @@ function WorkspaceView({
     };
   }, [store, locationId, sessionId, round]);
   const value = status.state === "ok" && status.value.state === "ok" ? status.value : undefined;
-  // A repository inside has no change of its own to open.
   const ids = useMemo(
     () => (value?.files ?? []).filter((f) => f.folder !== true).map((f) => f.path),
     [value],
   );
   const files = useOpenFiles(ids, "workspace");
-  // Every open file reads its change; "Expand all" opens many at once, so they take turns.
   const [queue] = useState(() => queueOf(READ_AT_ONCE));
   const again = () => setRound((n) => n + 1);
   const bar = (
@@ -490,17 +460,12 @@ function WorkspaceView({
       ) : null}
     </PanelBar>
   );
-  if (status.state === "loading")
-    return (
-      <>
-        {bar}
+  return (
+    <>
+      {bar}
+      {status.state === "loading" ? (
         <StateBlock tone="loading" size="inline" title={t("diff.workspace.loading")} />
-      </>
-    );
-  if (status.state === "error")
-    return (
-      <>
-        {bar}
+      ) : status.state === "error" ? (
         <StateBlock
           tone="error"
           size="inline"
@@ -508,12 +473,7 @@ function WorkspaceView({
           reason={status.reason}
           action={{ label: t("files.retry"), onAction: again }}
         />
-      </>
-    );
-  if (status.value.state === "not_git")
-    return (
-      <>
-        {bar}
+      ) : status.value.state === "not_git" ? (
         <StateBlock
           tone="empty"
           size="inline"
@@ -521,55 +481,47 @@ function WorkspaceView({
           body={t("diff.workspace.notGitBody")}
           action={{ label: t("diff.workspace.checkAgain"), onAction: again }}
         />
-      </>
-    );
-  if (status.value.state === "untrusted")
-    return (
-      <>
-        {bar}
+      ) : status.value.state === "untrusted" ? (
         <StateBlock
           tone="empty"
           size="inline"
           title={t("diff.workspace.untrusted")}
           body={t("diff.workspace.untrustedBody", { folder: status.value.repository })}
-          // Trusted since in the workspace menu: asked again, it compares.
           action={{ label: t("diff.workspace.checkAgain"), onAction: again }}
         />
-      </>
-    );
-  const { head, files: changed, truncated } = status.value;
-  return (
-    <>
-      {bar}
-      {changed.length === 0 ? (
-        <StateBlock tone="empty" size="inline" title={t("diff.workspace.clean")} />
       ) : (
-        <ul data-slot="diff-files">
-          {changed.map((file) => (
-            <li key={file.path}>
-              <WorkspaceRow
-                file={file}
-                locationId={locationId}
-                sessionId={sessionId}
-                round={round}
-                queue={queue}
-                open={files.open.has(file.path)}
-                onOpen={files.set}
-              />
-            </li>
-          ))}
-          {truncated ? (
-            <li data-slot="files-quiet">
-              {t("diff.workspace.truncated", { count: changed.length })}
-            </li>
-          ) : null}
-        </ul>
+        <>
+          {status.value.files.length === 0 ? (
+            <StateBlock tone="empty" size="inline" title={t("diff.workspace.clean")} />
+          ) : (
+            <ul data-slot="diff-files">
+              {status.value.files.map((file) => (
+                <li key={file.path}>
+                  <WorkspaceRow
+                    file={file}
+                    locationId={locationId}
+                    sessionId={sessionId}
+                    round={round}
+                    queue={queue}
+                    open={files.open.has(file.path)}
+                    onOpen={files.set}
+                  />
+                </li>
+              ))}
+              {status.value.truncated ? (
+                <li data-slot="files-quiet">
+                  {t("diff.workspace.truncated", { count: status.value.files.length })}
+                </li>
+              ) : null}
+            </ul>
+          )}
+          <p data-slot="diff-scope">
+            {status.value.head !== null
+              ? t("diff.workspace.against", { commit: status.value.head.slice(0, 7) })
+              : t("diff.workspace.noCommit")}
+          </p>
+        </>
       )}
-      <p data-slot="diff-scope">
-        {head !== null
-          ? t("diff.workspace.against", { commit: head.slice(0, 7) })
-          : t("diff.workspace.noCommit")}
-      </p>
     </>
   );
 }
@@ -581,10 +533,8 @@ const STATUS_KEY = {
   untracked: "diff.status.untracked",
 } as const;
 
-/** Git's letter for what became of a file. */
 const STATUS_LETTER = { added: "A", modified: "M", deleted: "D", untracked: "U" } as const;
 
-/** What became of a workspace file, after its name. Modified is what most are: it is said to a screen reader only. */
 export function WorkspaceMark({ status }: { status: WorkspaceFile["status"] }) {
   const { t } = useI18n();
   const word = t(STATUS_KEY[status]);
@@ -618,7 +568,6 @@ function WorkspaceRow({
   const { t } = useI18n();
   const store = useAppStore();
   const [patch, setPatch] = useState<Load<WorkspacePatch> | undefined>(undefined);
-  // Which read is current: an answer to an older one (before a new round, a Retry, or after the row went) is dropped.
   const reading = useRef(0);
   useEffect(
     () => () => {
@@ -629,9 +578,7 @@ function WorkspaceRow({
   const load = useCallback(() => {
     reading.current += 1;
     const serial = reading.current;
-    // A new round reads over the change shown, so the list does not jump; a failure shown is replaced by the reading.
     setPatch((old) => (old?.state === "ok" ? old : { state: "loading" }));
-    // Its turn come, a read nobody waits for any more (the row gone, or asked again since) is not made.
     void queue(async () => {
       if (reading.current !== serial) return;
       try {
@@ -642,7 +589,6 @@ function WorkspaceRow({
       }
     });
   }, [store, locationId, sessionId, file.path, queue]);
-  // Read when first opened, and again in a new round while open; a closed one is read when it opens.
   const readIn = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (!open || readIn.current === round) return;
@@ -651,7 +597,6 @@ function WorkspaceRow({
   }, [open, round, load]);
   const lines = useMemo(() => (patch?.state === "ok" ? diffLines(patch.value.patch) : []), [patch]);
   if (file.folder === true)
-    // A repository inside, not tracked: no patch of its own. Its files are in the Files tab.
     return (
       <button
         type="button"

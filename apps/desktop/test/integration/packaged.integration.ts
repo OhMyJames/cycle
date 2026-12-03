@@ -12,7 +12,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureHomeKeychain } from "../../../daemon/src/home-keychain.ts";
+import { ensureHomeKeychain } from "../../../../packages/harness/src/home-keychain.ts";
 import { packageApp } from "../../scripts/package.ts";
 import { AGENT_BINS } from "../../src/main/layout.ts";
 import { evaluate } from "./cdp.ts";

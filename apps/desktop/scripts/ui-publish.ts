@@ -109,7 +109,7 @@ export const publish = async (options: {
       "--title",
       "Interface bundles",
       "--notes",
-      "Rolling: the pages the installed app can take without a new version (docs/desktop.md, Interface updates). Not an app.",
+      "Rolling: the pages the installed app can take without a new version. Not an app.",
     ]),
   );
 

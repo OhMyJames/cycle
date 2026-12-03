@@ -7,6 +7,7 @@ import {
   type Conversation,
   contextOf,
   type DynamicConfigOption,
+  type Item,
   latestPlan,
   type ScheduledJob,
   type TaskKind,
@@ -22,13 +23,11 @@ import { PlanList } from "./plan.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
-/** One line of the background: a sub-agent or a task, in the words the panel shows. */
 export type BackgroundRow = {
   id: string;
   kind: TaskKind | "agent";
   title: string | undefined;
   state: "running" | "completed" | "failed" | "stopped" | "unknown";
-  /** The call it began with, to go back to. */
   toolCallId: string | undefined;
 };
 
@@ -41,11 +40,41 @@ const SUBAGENT_STATE: Record<string, BackgroundRow["state"]> = {
   dismissed: "stopped",
 };
 
-/**
- * What runs in the background, from the replayed history: the sub-agents sent to the background (on the calls that
- * started them) and the tasks that are not sub-agents. Running first, then unknown, then ended; each in the order it began.
- */
+const isBackgroundAgent = (item: Item): boolean =>
+  item.kind === "tool" && item.subagent?.background === true;
+
+const sameBackgroundItems = (a: readonly Item[], b: readonly Item[]): boolean => {
+  if (b.length < a.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ai = a[i] as Item;
+    const bi = b[i] as Item;
+    if (ai !== bi && (isBackgroundAgent(ai) || isBackgroundAgent(bi))) return false;
+  }
+  for (let i = a.length; i < b.length; i++) {
+    if (isBackgroundAgent(b[i] as Item)) return false;
+  }
+  return true;
+};
+
+const NO_BACKGROUND: BackgroundRow[] = [];
+const backgroundByFirst = new WeakMap<
+  Item,
+  { items: readonly Item[]; tasks: readonly BackgroundTask[]; result: BackgroundRow[] }
+>();
+
 export const backgroundOf = (conversation: Conversation): BackgroundRow[] => {
+  const first = conversation.items[0];
+  if (first === undefined && conversation.tasks.length === 0) return NO_BACKGROUND;
+  if (first !== undefined) {
+    const cached = backgroundByFirst.get(first);
+    if (cached !== undefined && cached.tasks === conversation.tasks) {
+      if (cached.items === conversation.items) return cached.result;
+      if (sameBackgroundItems(cached.items, conversation.items)) {
+        cached.items = conversation.items;
+        return cached.result;
+      }
+    }
+  }
   const agents = conversation.items.flatMap((item): BackgroundRow[] => {
     if (item.kind !== "tool" || item.subagent?.background !== true) return [];
     const tool = item as ToolItem;
@@ -71,13 +100,15 @@ export const backgroundOf = (conversation: Conversation): BackgroundRow[] => {
   );
   const rank = (row: BackgroundRow) =>
     row.state === "running" ? 0 : row.state === "unknown" ? 1 : 2;
-  return [...agents, ...tasks]
+  const result = [...agents, ...tasks]
     .map((row, at) => ({ row, at }))
     .sort((a, b) => rank(a.row) - rank(b.row) || a.at - b.at)
     .map(({ row }) => row);
+  if (first !== undefined)
+    backgroundByFirst.set(first, { items: conversation.items, tasks: conversation.tasks, result });
+  return result;
 };
 
-/** What each kind of background row is called, for a row with no title of its own. */
 export const BACKGROUND_KIND: Record<BackgroundRow["kind"], MessageKey> = {
   agent: "overview.kind.agent",
   shell: "overview.kind.shell",
@@ -95,17 +126,12 @@ const STATE: Record<BackgroundRow["state"], MessageKey> = {
   unknown: "overview.state.unknown",
 };
 
-/** The settings the location block names, in this order. */
 const SETTINGS = [
   ["model", "overview.model"],
   ["mode", "overview.mode"],
   ["effort", "overview.effort"],
 ] as const;
 
-/**
- * What a setting is set to, named as the input box names it: the agent's live choice if it told one, else the session's
- * own setting, labelled from the agent's schema. "default" is said as such, not guessed at.
- */
 const settingOf = (
   live: readonly DynamicConfigOption[],
   schema: Record<string, unknown> | undefined,
@@ -145,10 +171,11 @@ function Section({
   );
 }
 
-/** A line saying why a block is empty. */
 const Quiet = ({ children }: { children: ReactNode }) => (
   <p data-slot="overview-quiet">{children}</p>
 );
+
+const NO_CONFIG_OPTIONS: readonly DynamicConfigOption[] = [];
 
 export function Overview() {
   const { t, number, date } = useI18n();
@@ -159,7 +186,40 @@ export function Overview() {
     locationId !== undefined && sessionId !== undefined
       ? viewKey(locationId, sessionId)
       : undefined;
-  const view = useAppState((s) => (key !== undefined ? s.views[key] : undefined));
+  const hasConversation = useAppState(
+    (s) => key !== undefined && s.views[key]?.conversation !== undefined,
+  );
+  const loading = useAppState((s) => (key !== undefined ? s.views[key]?.loading === true : false));
+  const configOptions = useAppState(
+    (s) =>
+      (key !== undefined ? s.views[key]?.conversation.configOptions : undefined) ??
+      NO_CONFIG_OPTIONS,
+  );
+  const goal = useAppState((s) =>
+    key !== undefined ? s.views[key]?.conversation.goal : undefined,
+  );
+  const schedules = useAppState((s) =>
+    key !== undefined ? s.views[key]?.conversation.schedules : undefined,
+  );
+  const usage = useAppState((s) =>
+    key !== undefined ? s.views[key]?.conversation.usage : undefined,
+  );
+  const compactions = useAppState((s) => {
+    const c = key !== undefined ? s.views[key]?.conversation : undefined;
+    return c === undefined ? 0 : contextOf(c).compactions;
+  });
+  const compacting = useAppState((s) => {
+    const c = key !== undefined ? s.views[key]?.conversation : undefined;
+    return c === undefined ? false : contextOf(c).compacting;
+  });
+  const plan = useAppState((s) => {
+    const c = key !== undefined ? s.views[key]?.conversation : undefined;
+    return c === undefined ? undefined : latestPlan(c);
+  });
+  const background = useAppState((s) => {
+    const c = key !== undefined ? s.views[key]?.conversation : undefined;
+    return c !== undefined ? backgroundOf(c) : NO_BACKGROUND;
+  });
   const session = useAppState((s) =>
     locationId !== undefined
       ? s.sessions[locationId]?.find((x) => x.sessionId === sessionId)
@@ -180,10 +240,9 @@ export function Overview() {
       : undefined,
   );
   const contextTitle = useId();
-  const conversation = view?.conversation;
-  const background = useMemo(
-    () => (conversation !== undefined ? backgroundOf(conversation) : []),
-    [conversation],
+  const context = useMemo(
+    () => ({ usage, compactions, compacting }),
+    [usage, compactions, compacting],
   );
   const percentOf = useCallback(
     (v: number) =>
@@ -193,13 +252,13 @@ export function Overview() {
     [t, number],
   );
 
-  if (key === undefined || conversation === undefined)
+  if (key === undefined || !hasConversation)
     return (
       <div data-slot="overview">
         <StateBlock tone="empty" size="inline" title={t("overview.noSession")} />
       </div>
     );
-  if (view?.loading === true)
+  if (loading)
     return (
       <div data-slot="overview">
         <StateBlock tone="loading" size="inline" title={t("overview.loading")} />
@@ -210,24 +269,19 @@ export function Overview() {
     store.track("overview_item_revealed", { section });
     reveal.request(key, itemId);
   };
-  const plan = latestPlan(conversation);
   const done = plan?.entries.filter((e) => e.status === "completed").length ?? 0;
   const running = background.filter(
     (row) => row.state !== "completed" && row.state !== "failed" && row.state !== "stopped",
   );
   const ended = background.filter((row) => !running.includes(row));
   const working = running.filter((row) => row.state === "running").length;
-  const goal = conversation.goal;
   const away = state !== undefined && state !== "connected";
-  // A time: on its own today, with the day on any other.
   const timeOf = (at: number) =>
     new Date(at).toDateString() === new Date().toDateString()
       ? date(at, { hour: "numeric", minute: "2-digit" })
       : date(at, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-  // When the goal was set; not said when not known.
   const setAt = goal != null && goal.setAt > 0 ? goal.setAt : undefined;
   const when = setAt === undefined ? undefined : timeOf(setAt);
-  const schedules = conversation.schedules;
   const goalLine =
     goal == null
       ? undefined
@@ -239,7 +293,6 @@ export function Overview() {
           ? t("overview.goal.set", { when })
           : undefined;
 
-  // The blocks that have nothing to show, each with why.
   const nothing: [title: string, why: string][] = [];
   if (plan === undefined) nothing.push([t("overview.todo"), t("overview.todo.empty")]);
   if (background.length === 0)
@@ -262,7 +315,6 @@ export function Overview() {
       </>
     );
     const toolCallId = item.toolCallId;
-    // A task that is not a sub-agent, gone from the agent's list: the user can say it has ended.
     const dismissable =
       item.state === "unknown" &&
       item.kind !== "agent" &&
@@ -295,7 +347,6 @@ export function Overview() {
   };
 
   const scheduledRow = (job: ScheduledJob) => {
-    // Said as it was said: the agent's words for the schedule when it gave them, else the expression itself.
     const facts = [
       t(job.kind === "wakeup" ? "overview.scheduled.wakeup" : "overview.scheduled.cron"),
       job.kind === "cron" ? (job.humanSchedule ?? job.schedule) : undefined,
@@ -354,7 +405,7 @@ export function Overview() {
           </dd>
           <dt>{t("overview.agent")}</dt>
           <dd>{agent?.name ?? session?.agent ?? t("overview.unknown")}</dd>
-          {/* Which environment it was made with, and the names of its variables: never their values. */}
+          {}
           {session?.environment !== undefined ? (
             <>
               <dt>{t("overview.environment")}</dt>
@@ -371,12 +422,7 @@ export function Overview() {
             </>
           ) : null}
           {SETTINGS.map(([id, label]) => {
-            const setting = settingOf(
-              conversation.configOptions,
-              agent?.configSchema,
-              session?.config,
-              id,
-            );
+            const setting = settingOf(configOptions, agent?.configSchema, session?.config, id);
             if (setting === undefined) return null;
             return [
               <dt key={`${id}:t`}>{t(label)}</dt>,
@@ -398,10 +444,10 @@ export function Overview() {
         </Section>
       ) : null}
 
-      {/* The context details carry their own title, as in the popover of the composer. */}
+      {}
       <section data-slot="overview-section" aria-labelledby={contextTitle}>
         <ContextDetails
-          context={contextOf(conversation)}
+          context={context}
           plan={planUsage}
           percentOf={percentOf}
           titleId={contextTitle}
@@ -472,8 +518,7 @@ export function Overview() {
         </Section>
       ) : null}
 
-      {/* The blocks with nothing in them, together at the end: a line each that says why, where a block each was
-          most of a panel saying "nothing". Said, not left out: what the agent does not report is not made up. */}
+      {}
       {nothing.length > 0 ? (
         <section
           data-slot="overview-section"

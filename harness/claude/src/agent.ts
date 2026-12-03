@@ -6,6 +6,7 @@ import {
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/experimental/v2";
 import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
+import { assertNoReplayFrom } from "@cycle/harness/adapter";
 import {
   ADVISOR_OPTIONS,
   type AdvisorModel,
@@ -32,32 +33,23 @@ export {
 } from "./config-options.ts";
 export type { AdapterConfig, QueryFn, SessionInfo } from "./session.ts";
 
-/** What this agent takes in a prompt beyond text and links. */
 export { CLAUDE_PROMPT_CAPABILITIES };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** The key the daemon uses to propose the agent's own session id (docs/protocol.md §6). */
 const PROPOSED_ID = "cycle/sessionId";
-/** In `session/resume`: a turn of the session was answered, so Claude must have a record of it (`META.hadTurn`). */
 const HAD_TURN = "cycle/hadTurn";
-/** On `session/prompt`: put it into the turn that is running (`META.steer`, docs/protocol.md §8). */
 const STEER = "cycle/steer";
-/** On `session/prompt`: whether a suggestion of what to say next is wanted (`META.promptSuggestions`, §8). */
 const PROMPT_SUGGESTIONS = "cycle/promptSuggestions";
 
 const metaOf = (params: { _meta?: unknown }) =>
   params._meta as Record<string, unknown> | null | undefined;
 
-/**
- * An ACP v2 agent over the Claude Agent SDK. This is the ACP side only: each request is read and answered here, and
- * what it asks of a session, its process and its turns is the `Lifecycle`'s.
- */
-export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
+export const createAdapter = (config: AdapterConfig, runQuery: QueryFn) => {
   const lifecycle = new Lifecycle(config, runQuery);
   const { sessions } = lifecycle;
 
-  return acpAgent({ name: "cycle-claude-adapter" })
+  const app = acpAgent({ name: "cycle-claude-adapter" })
     .onRequest(methods.agent.initialize, ({ params }) => {
       lifecycle.canElicit = params.capabilities?.elicitation?.form != null;
       return {
@@ -75,7 +67,6 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
     })
     .onRequest(methods.agent.session.new, ({ params, client }) => {
       const proposed = metaOf(params)?.[PROPOSED_ID];
-      // Take the daemon's id when it is a UUID, which is all the SDK accepts; otherwise make one.
       const id = typeof proposed === "string" && UUID.test(proposed) ? proposed : randomUUID();
       const session = newSession({
         id,
@@ -88,21 +79,13 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
       if (config.warmStart === true) {
         try {
           lifecycle.warmStart(client, session, config.maxWarm ?? 3);
-        } catch {
-          // A process that cannot start now is started, or fails, at the first prompt.
-        }
+        } catch {}
       }
       return { sessionId: id, configOptions: configOptions(session, lifecycle.models) };
     })
     .onRequest(methods.agent.session.resume, async ({ params, client }) => {
-      if (params.replayFrom !== undefined && params.replayFrom !== null) {
-        // The daemon keeps the history. Replaying it here would put every record in the log twice.
-        throw new RequestError(-32602, "This agent does not replay history", {
-          replayFrom: params.replayFrom,
-        });
-      }
+      assertNoReplayFrom(params.replayFrom);
       const hadTurn = metaOf(params)?.[HAD_TURN] === true;
-      // Looked at before the session is taken or made: nothing is awaited between the two.
       const started =
         sessions.has(params.sessionId) ||
         (await lifecycle.recordOf(params.sessionId, params.cwd, hadTurn));
@@ -111,17 +94,12 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
         newSession({
           id: params.sessionId,
           cwd: params.cwd,
-          // Whether Claude has this session on disk (see `recordOf`): it is resumed if so, and made if not.
           started,
-          // Not the default for new sessions: a session with no mode on record was made before
-          // that default was auto, and ran asking first. Resuming it must not loosen that.
           mode: "default",
           setup: NO_SETUP,
         });
-      // What the daemon sends again on a resume is what the next process is started with.
       session.setup = setupOf(params);
       sessions.set(session.id, session);
-      // ACP v2: a successful resume sends the current state before it answers.
       await notify(client, session.id, {
         sessionUpdate: "state_update",
         state: session.turn ? "running" : "idle",
@@ -132,10 +110,7 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
       const session = lifecycle.require(params.sessionId);
       const running = session.turn;
       if (metaOf(params)?.[STEER] === true) {
-        // Only into a turn that is going on, in a process that has it: anything else is the
-        // daemon's to queue or send (docs/protocol.md §8).
         const live = session.live;
-        // Not before the turn's own prompt is in the process, or Claude would read this one first.
         if (
           running === undefined ||
           running.done ||
@@ -161,15 +136,11 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
       if (running !== undefined) {
         throw new RequestError(-32600, "A turn is already running", { sessionId: session.id });
       }
-      // Refused whole, before there is a turn: a block that cannot be carried is not dropped.
       const content = toSdkContent(params.prompt);
       lifecycle.wantSuggestions(session, metaOf(params)?.[PROMPT_SUGGESTIONS] === true);
       const messageId = randomUUID();
-      // The turn exists from here, before anything is awaited: a cancel or a second prompt that
-      // arrives while the first notifications are going out must find it.
       const turn = newTurn(session);
       session.turn = turn;
-      // The turn goes on after this answers: ACP v2 ends a turn with an idle state_update.
       void (async () => {
         try {
           await notify(client, session.id, {
@@ -182,16 +153,11 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
             state: "running",
           } as SessionUpdate);
           await lifecycle.runTurn(client, session, turn, content, messageId);
-        } catch {
-          // The connection is gone: there is no one to tell.
-        }
+        } catch {}
       })();
       return { messageId };
     })
     .onNotification(methods.agent.session.cancel, async ({ params, client }) => {
-      // A sub-agent's session (ACP v2 child, CYCL-143): only that sub-agent stops; the turn and the session go on. Its
-      // end is told as any other, by the SDK's `task_notification` (stopped → cancelled). A session's own id is always
-      // its turn's cancel, even if a task were named the same: that one is not looked for among the sub-agents.
       for (const parent of sessions.has(params.sessionId) ? [] : sessions.values()) {
         if (!parent.subagents.running(params.sessionId)) continue;
         await parent.live?.query.stopTask(params.sessionId).catch(() => undefined);
@@ -209,8 +175,6 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
           throw new RequestError(-32602, "Unknown permission mode", { value });
         }
         session.mode = value as PermissionMode;
-        // What the process says about its mode before it has this one is old news: not a change.
-        // A count, not a flag: with two changes in flight the first to finish is not the last.
         session.modeChanging++;
         lifecycle
           .apply(session, (query) => query.setPermissionMode(session.mode))
@@ -218,9 +182,7 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
             session.modeChanging--;
           });
       } else if (params.configId === "model" && typeof value === "string") {
-        // "default" is no choice: Claude Code picks.
         session.model = value === "default" ? undefined : value;
-        // Another model may have another window: none is known until it reports one.
         session.contextSize = undefined;
         modelChanged = true;
         const model = session.model;
@@ -255,4 +217,16 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
       if (session) lifecycle.close(session);
       return {};
     });
+
+  return {
+    app,
+    close: () => {
+      for (const session of [...sessions.values()]) {
+        lifecycle.close(session);
+      }
+    },
+  };
 };
+
+export const createAgent = (config: AdapterConfig, runQuery: QueryFn) =>
+  createAdapter(config, runQuery).app;

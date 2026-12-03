@@ -1,20 +1,3 @@
-// In-memory SDK PreToolUse guard for automated Loop sessions (`origin.kind === "loop"`, CYC-594).
-//
-// In Claude Code's `auto` permission mode, the SDK's classifier handles tool requests without calling `canUseTool`, so
-// outer client policies cannot intercept worktree `git push` or `.git/config` tampering. Registering this guard as an
-// in-memory `PreToolUse` hook provides best-effort defense-in-depth inside the adapter process (out of reach of
-// workspace edits):
-// - Every Loop role: parses Bash commands and file tool paths to deny `git push`, `git remote` mutations, `git config`
-//   writes, dangerous `git -c` overrides, `.git/config` / `.git/hooks/*` access, and sensitive credential file access.
-// - Non-`dev` (read-only) Loop roles: additionally denies Write / Edit / MultiEdit / NotebookEdit.
-//
-// Because text-based shell inspection cannot exhaustively block every shell construct, this guard is defense-in-depth
-// rather than a hard isolation boundary; the credential boundary is enforced by keeping remote push credentials and
-// `delivery.git` exclusively on the control plane.
-//
-// When a tool call is not blocked, the hook returns `{}` (never `permissionDecision: "allow"`) so the session's normal
-// permission mode and `canUseTool` policy still run.
-
 import { readFileSync, statSync } from "node:fs";
 import { posix } from "node:path";
 import type { HookCallback, HookJSONOutput, Options } from "@anthropic-ai/claude-agent-sdk";
@@ -358,7 +341,6 @@ const consumeHeredocs = (
   return pos;
 };
 
-/** Scans a `$(...)` starting at index `open` (pointing at `$`), skipping quotes and heredoc bodies inside it. */
 const scanDollarParen = (source: string, open: number): { inner: string; end: number } => {
   let depth = 1;
   let j = open + 2;
@@ -414,7 +396,6 @@ const scanDollarParen = (source: string, open: number): { inner: string; end: nu
   return { inner: source.slice(open + 2, depth === 0 ? j - 1 : j), end: j };
 };
 
-/** Extracts `$(...)` and `` `...` `` command substitutions from an unquoted heredoc body. */
 const extractUnquotedSubstitutions = (body: string): string[] => {
   const subs: string[] = [];
   for (let i = 0; i < body.length; i++) {
@@ -442,10 +423,6 @@ const extractUnquotedSubstitutions = (body: string): string[] => {
   return subs;
 };
 
-/**
- * Splits a shell command into segments while preserving redirection targets, consuming `<<WORD` / `<<-WORD` heredoc
- * bodies as data attached to their owning segment, and extracting `$(...)` / `` `...` `` command substitutions.
- */
 const parseShell = (command: string): { segments: Segment[]; substitutions: string[] } => {
   const segments: Segment[] = [];
   const substitutions: string[] = [];
@@ -495,7 +472,6 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
       else word += c;
       continue;
     }
-    // Extract $(...) command substitutions in unquoted and double-quoted contexts.
     if (c === "$" && command[i + 1] === "(") {
       const { inner, end } = scanDollarParen(command, i);
       substitutions.push(inner);
@@ -504,7 +480,6 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
       i = end - 1;
       continue;
     }
-    // Extract `...` command substitutions in unquoted and double-quoted contexts.
     if (c === "`") {
       let j = i + 1;
       while (j < command.length && command[j] !== "`") {
@@ -568,7 +543,6 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
         endSegment(false);
       }
     } else if (c === ">" || c === "<") {
-      // Handle leading fd digits like `2>` or `1>>`
       if (inWord && /^\d+$/.test(word)) {
         word = "";
         inWord = false;
@@ -578,7 +552,6 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
       if (c === "<") {
         const hd = parseHeredocOperator(command, i);
         if (hd !== undefined) {
-          // Ensure this segment owns the heredoc even if no more words follow on the line.
           pendingHeredocs.push({
             delimiter: hd.delimiter,
             stripTabs: hd.stripTabs,
@@ -591,7 +564,6 @@ const parseShell = (command: string): { segments: Segment[]; substitutions: stri
       }
       const next = command[i + 1];
       if (c === "<" && next === "<" && command[i + 2] === "<") {
-        // Here-string (`<<< word`): attach word as heredoc data so stdin-consuming shells/interpreters inspect it.
         i += 2;
         nextIsHereString = true;
         continue;
@@ -633,7 +605,6 @@ const unwrapCommand = (
     i++;
     const valueFlags = WRAPPER_VALUE_FLAGS[prog];
     let positionalRemaining = WRAPPER_POSITIONAL_ARGS[prog] ?? 0;
-    // Skip flags (with optional flag arguments), env assignments, and wrapper-specific positional args (e.g. timeout duration).
     while (i < words.length) {
       const arg = words[i] as string;
       if (arg === "--") {
@@ -865,7 +836,6 @@ const checkInlineScript = (
 const skippedArgIndices = (program: string, words: readonly string[]): Set<number> => {
   const skipped = new Set<number>();
   if (program === "git") {
-    // Skip `git commit -m <msg>` / `--message <msg>` so commit messages mentioning `.git/config` are allowed.
     const commitIdx = words.indexOf("commit");
     if (commitIdx > 0) {
       for (let i = commitIdx + 1; i < words.length; i++) {
@@ -877,7 +847,6 @@ const skippedArgIndices = (program: string, words: readonly string[]): Set<numbe
       }
     }
   } else if (SEARCH_PROGRAMS.has(program)) {
-    // Skip the search pattern argument of rg/grep, still inspecting file/dir path arguments.
     let sawPattern = false;
     for (let i = 1; i < words.length; i++) {
       const arg = words[i] as string;
@@ -1041,7 +1010,6 @@ const checkSegmentWords = (
   }
 
   const skipped = skippedArgIndices(program, words);
-  // Defense in depth: catch any later `git` invocation nested inside an unrecognized wrapper command.
   if (program !== "git" && !SEARCH_PROGRAMS.has(program)) {
     for (let i = 1; i < words.length; i++) {
       if (skipped.has(i)) continue;
@@ -1146,10 +1114,6 @@ const extractCommand = (toolInput: unknown): string | undefined => {
   return undefined;
 };
 
-/**
- * Evaluates a `PreToolUse` event for a Loop session. Returns a denial reason when the call violates Loop security
- * boundaries, or `undefined` to defer to the session's normal permission mode and `canUseTool`.
- */
 const checkLoopToolUse = (
   role: string,
   toolName: string,
@@ -1184,7 +1148,6 @@ const checkLoopToolUse = (
   return undefined;
 };
 
-/** In-memory SDK `PreToolUse` hooks for Loop sessions. Registered whenever `AdapterConfig.loopRole` is set. */
 export const loopGuardHooks = (
   role: string,
   denyRead: readonly string[] = [],

@@ -1,6 +1,3 @@
-// One ticket's Loop run workflow (`loop/run/get`, docs/protocol.md §17, CYC-409): pipeline progress, round & elapsed
-// time, heartbeat liveness, session jump buttons (Dev/QA/Review/Research), confirmed cancel (`loop/run/cancel`), and
-// collapsible recent events. Behaviour-only analytics (`loop_run_viewed`): never text, titles or session ids.
 import { Button } from "@ui-sdk/react/button";
 import { useEffect, useRef, useState } from "react";
 import type { LoopRunDetail } from "../api.ts";
@@ -16,12 +13,11 @@ import {
   WarningIcon,
 } from "./icons.tsx";
 import { useNow } from "./now.ts";
+import { formatLoopMinutes } from "./page-primitives.tsx";
 import { useAppStore } from "./store-context.tsx";
 
-/** A heartbeat older than this while a run is active warns the person (matches Loop server `STALE_HEARTBEAT_MS`). */
 const HEARTBEAT_STALE_MS = 15 * 60_000;
-
-const KNOWN_WAITING_ON: ReadonlySet<string> = new Set([
+const KNOWN_WAITING_ON = new Set([
   "session",
   "ci",
   "merge",
@@ -30,24 +26,17 @@ const KNOWN_WAITING_ON: ReadonlySet<string> = new Set([
   "command",
   "idle",
 ]);
+const KNOWN_SESSION_KINDS = new Set([
+  "dev",
+  "qa",
+  "review",
+  "research",
+  "research_qa",
+  "triage",
+  "shape",
+  "shape_qa",
+]);
 
-/** Parses structured heartbeat JSON (`{ phase, waitingOn, ... }`); returns null for legacy plain-text details. */
-const parseHeartbeatDetail = (
-  detail: string | null | undefined,
-): { phase: string; waitingOn: string } | null => {
-  if (typeof detail !== "string") return null;
-  const trimmed = detail.trim();
-  if (!trimmed.startsWith("{")) return null;
-  try {
-    const raw = JSON.parse(trimmed) as Record<string, unknown>;
-    if (typeof raw.phase !== "string" || typeof raw.waitingOn !== "string") return null;
-    return { phase: raw.phase, waitingOn: raw.waitingOn };
-  } catch {
-    return null;
-  }
-};
-
-/** All Loop run phases mapped to their `loop.stage.*` i18n suffix; unknown phases fall back to their raw name. */
 export const PHASE_WORD: Record<string, string> = {
   claimed: "claimed",
   graph_plan: "graphPlan",
@@ -64,16 +53,18 @@ export const PHASE_WORD: Record<string, string> = {
   done: "done",
 };
 
-const KNOWN_SESSION_KINDS = new Set([
-  "dev",
-  "qa",
-  "review",
-  "research",
-  "research_qa",
-  "triage",
-  "shape",
-  "shape_qa",
-]);
+const parseHeartbeatDetail = (detail: string | null | undefined) => {
+  const trimmed = typeof detail === "string" ? detail.trim() : "";
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const raw = JSON.parse(trimmed) as Record<string, unknown>;
+    return typeof raw.phase === "string" && typeof raw.waitingOn === "string"
+      ? { phase: raw.phase, waitingOn: raw.waitingOn }
+      : null;
+  } catch {
+    return null;
+  }
+};
 
 type StepDef = { id: string; phases: readonly string[]; labelKey: string };
 const DEV_STEPS: readonly StepDef[] = [
@@ -94,7 +85,6 @@ const RESEARCH_STEPS: readonly StepDef[] = [
 
 type StepState = "done" | "active" | "attention" | "blocked" | "pending";
 
-/** Infers the step index a run reached from its recorded sessions and PR, falling back to the first step. */
 const inferredStepIndex = (run: LoopRunDetail, steps: readonly StepDef[]): number => {
   const kinds = new Set(run.sessions.map((s) => s.kind));
   const target =
@@ -109,66 +99,33 @@ const inferredStepIndex = (run: LoopRunDetail, steps: readonly StepDef[]): numbe
           : kinds.has("qa")
             ? "qa"
             : "dev";
-  const idx = steps.findIndex((s) => s.id === target);
-  return Math.max(idx, 0);
+  return Math.max(
+    steps.findIndex((s) => s.id === target),
+    0,
+  );
 };
 
-/** Maps each step to done / active / attention / blocked / pending based on the run's current phase and state. */
-const stepStatesOf = (
-  run: LoopRunDetail,
-  awaitingReview = false,
-): { id: string; labelKey: string; state: StepState }[] => {
+const stepStatesOf = (run: LoopRunDetail, awaitingReview = false) => {
   const steps = run.kind === "research" ? RESEARCH_STEPS : DEV_STEPS;
+  const mapWith = (stateOf: (i: number) => StepState) =>
+    steps.map((s, i) => ({ id: s.id, labelKey: s.labelKey, state: stateOf(i) }));
   if (run.state === "done" || run.phase === "done") {
-    if (awaitingReview && run.kind === "dev") {
-      const reviewIdx = steps.findIndex((s) => s.id === "review");
-      if (reviewIdx !== -1) {
-        return steps.map((s, i) => ({
-          id: s.id,
-          labelKey: s.labelKey,
-          state: i < reviewIdx ? "done" : i === reviewIdx ? "attention" : "pending",
-        }));
-      }
-    }
-    return steps.map((s) => ({ id: s.id, labelKey: s.labelKey, state: "done" }));
+    const reviewIdx =
+      awaitingReview && run.kind === "dev" ? steps.findIndex((s) => s.id === "review") : -1;
+    return reviewIdx !== -1
+      ? mapWith((i) => (i < reviewIdx ? "done" : i === reviewIdx ? "attention" : "pending"))
+      : mapWith(() => "done");
   }
   if (run.state === "blocked" || run.phase === "blocked") {
-    const blockedAt = inferredStepIndex(run, steps);
-    return steps.map((s, i) => ({
-      id: s.id,
-      labelKey: s.labelKey,
-      state: i < blockedAt ? "done" : i === blockedAt ? "blocked" : "pending",
-    }));
+    const at = inferredStepIndex(run, steps);
+    return mapWith((i) => (i < at ? "done" : i === at ? "blocked" : "pending"));
   }
   const matched = steps.findIndex((s) => s.phases.includes(run.phase));
   if (matched === -1) {
-    // Unknown/future phase: mark steps clearly completed before the inferred progress, without falsely marking step 0 active.
     const reached = inferredStepIndex(run, steps);
-    return steps.map((s, i) => ({
-      id: s.id,
-      labelKey: s.labelKey,
-      state: i < reached ? "done" : "pending",
-    }));
+    return mapWith((i) => (i < reached ? "done" : "pending"));
   }
-  return steps.map((s, i) => ({
-    id: s.id,
-    labelKey: s.labelKey,
-    state: i < matched ? "done" : i === matched ? "active" : "pending",
-  }));
-};
-
-/** Minute-level formatting matching `useNow()` (30 s cadence) so numbers never appear frozen. */
-const formatDuration = (
-  ms: number,
-  t: (key: string, params?: Record<string, string | number>) => string,
-): string => {
-  const safe = Math.max(0, ms);
-  const totalMinutes = Math.floor(safe / 60_000);
-  if (totalMinutes < 1) return t("loop.run.underMinute");
-  const hours = Math.floor(totalMinutes / 60);
-  return hours > 0
-    ? t("loop.stage.hoursMinutes", { hours, minutes: totalMinutes % 60 })
-    : t("loop.stage.minutes", { minutes: totalMinutes });
+  return mapWith((i) => (i < matched ? "done" : i === matched ? "active" : "pending"));
 };
 
 const formatEventTime = (ts: string): string => {
@@ -190,9 +147,7 @@ export function RunWorkflow({
   projectKey: string;
   identifier: string;
   run: LoopRunDetail;
-  /** True when the run finished by escalating to a person in In Review instead of auto-merging. */
   awaitingReview?: boolean;
-  /** The run has an Execution Graph, which shows the steps; the fixed linear list is left out. */
   hasGraph?: boolean;
   onChanged: () => void;
 }) {
@@ -204,7 +159,6 @@ export function RunWorkflow({
   const [cancelNotice, setCancelNotice] = useState<string | undefined>();
   const [eventsOpen, setEventsOpen] = useState(false);
 
-  // Clear transient status when switching tickets or when the run advances to a new phase/round.
   const prevRunKey = useRef(`${identifier}:${run.round}:${run.phase}`);
   const currentRunKey = `${identifier}:${run.round}:${run.phase}`;
   useEffect(() => {
@@ -235,24 +189,24 @@ export function RunWorkflow({
   const endMs = run.state === "done" ? Date.parse(run.updatedAt) : now;
   const elapsedLabel =
     !Number.isNaN(startedMs) && !Number.isNaN(endMs)
-      ? t("loop.run.elapsed", { length: formatDuration(endMs - startedMs, t) })
+      ? t("loop.run.elapsed", { length: formatLoopMinutes(endMs - startedMs, t) })
       : undefined;
 
   const beatAt = run.heartbeat !== null ? Date.parse(run.heartbeat.at) : Number.NaN;
   const beatAgeMs = !Number.isNaN(beatAt) ? Math.max(0, now - beatAt) : undefined;
   const parsedBeat = parseHeartbeatDetail(run.heartbeat?.detail);
-  const beatWaitingIndefinitely =
-    parsedBeat !== null && (parsedBeat.waitingOn === "person" || parsedBeat.waitingOn === "idle");
   const beatStale =
-    !beatWaitingIndefinitely && beatAgeMs !== undefined && beatAgeMs >= HEARTBEAT_STALE_MS;
+    !(parsedBeat?.waitingOn === "person" || parsedBeat?.waitingOn === "idle") &&
+    beatAgeMs !== undefined &&
+    beatAgeMs >= HEARTBEAT_STALE_MS;
   const beatLabel =
     beatAgeMs === undefined
       ? undefined
       : beatStale
-        ? t("loop.run.heartbeatStale", { length: formatDuration(beatAgeMs, t) })
+        ? t("loop.run.heartbeatStale", { length: formatLoopMinutes(beatAgeMs, t) })
         : beatAgeMs < 60_000
           ? t("loop.run.heartbeatJustNow")
-          : t("loop.run.heartbeat", { ago: formatDuration(beatAgeMs, t) });
+          : t("loop.run.heartbeat", { ago: formatLoopMinutes(beatAgeMs, t) });
   const rawDetail = run.heartbeat?.detail?.trim() ?? "";
   const beatDetail =
     parsedBeat !== null
@@ -263,29 +217,13 @@ export function RunWorkflow({
         ? run.heartbeat?.detail || undefined
         : undefined;
 
-  const sessionLabel = (kind: string): string =>
-    KNOWN_SESSION_KINDS.has(kind)
-      ? t(`loop.run.session.${kind}`)
-      : t("loop.run.session.other", { kind });
-
-  const cancelTurn = async (): Promise<string | undefined> => {
-    setCancelNotice(undefined);
-    const result = await store.cancelLoopRun(projectKey, identifier);
-    if (result.kind === "failed") return t(`loop.fail.${result.reason}`);
-    setCancelNotice(result.cancelled ? t("loop.run.cancelled") : t("loop.run.notRunning"));
-    onChanged();
-    return undefined;
-  };
-
-  const recentEvents = (() => {
-    const seen = new Map<string, number>();
-    return [...run.events].reverse().map((ev) => {
-      const base = `${ev.ts}:${ev.kind}`;
-      const n = seen.get(base) ?? 0;
-      seen.set(base, n + 1);
-      return { key: `${base}#${n}`, ev };
-    });
-  })();
+  const seen = new Map<string, number>();
+  const recentEvents = [...run.events].reverse().map((ev) => {
+    const base = `${ev.ts}:${ev.kind}`;
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    return { key: `${base}#${n}`, ev };
+  });
 
   return (
     <section
@@ -314,7 +252,6 @@ export function RunWorkflow({
           </Button>
         ) : null}
       </header>
-
       {hasGraph ? null : (
         <ol data-slot="loop-run-steps" aria-label={t("loop.run.steps")}>
           {steps.map((step) => (
@@ -342,7 +279,6 @@ export function RunWorkflow({
           ))}
         </ol>
       )}
-
       {run.state === "active" && beatLabel !== undefined ? (
         <div data-slot="loop-run-heartbeat" data-stale={beatStale ? "true" : undefined}>
           <span data-slot="loop-run-heartbeat-dot" aria-hidden="true" />
@@ -354,7 +290,6 @@ export function RunWorkflow({
           ) : null}
         </div>
       ) : null}
-
       {run.sessions.length > 0 ? (
         <section data-slot="loop-run-sessions" aria-label={t("loop.run.sessions")}>
           {run.sessions.map((s) => (
@@ -362,30 +297,28 @@ export function RunWorkflow({
               key={`${s.kind}:${s.id}`}
               data-variant="outline"
               data-kind="loop-run-session"
-              onClick={() => {
-                const ok = store.joinLoopSession(s.id);
-                setMissingSession(!ok);
-              }}
+              onClick={() => setMissingSession(!store.joinLoopSession(s.id))}
             >
               <MessageIcon size={12} />
-              <span>{sessionLabel(s.kind)}</span>
+              <span>
+                {KNOWN_SESSION_KINDS.has(s.kind)
+                  ? t(`loop.run.session.${s.kind}`)
+                  : t("loop.run.session.other", { kind: s.kind })}
+              </span>
             </Button>
           ))}
         </section>
       ) : null}
-
       {missingSession ? (
         <p data-slot="loop-problem" role="alert">
           {t("loop.run.sessionMissing")}
         </p>
       ) : null}
-
       {cancelNotice !== undefined ? (
         <p data-slot="loop-run-status" role="status">
           {cancelNotice}
         </p>
       ) : null}
-
       {recentEvents.length > 0 ? (
         <div data-slot="loop-run-events">
           <button
@@ -409,7 +342,6 @@ export function RunWorkflow({
           ) : null}
         </div>
       ) : null}
-
       {confirmCancel ? (
         <ConfirmDialog
           open
@@ -418,7 +350,14 @@ export function RunWorkflow({
           description={t("loop.run.cancelBody")}
           confirmLabel={t("loop.run.cancelConfirm")}
           destructive
-          onConfirm={cancelTurn}
+          onConfirm={async () => {
+            setCancelNotice(undefined);
+            const result = await store.cancelLoopRun(projectKey, identifier);
+            if (result.kind === "failed") return t(`loop.fail.${result.reason}`);
+            setCancelNotice(result.cancelled ? t("loop.run.cancelled") : t("loop.run.notRunning"));
+            onChanged();
+            return undefined;
+          }}
         />
       ) : null}
     </section>

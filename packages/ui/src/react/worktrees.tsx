@@ -1,6 +1,3 @@
-// Worktrees (docs/desktop.md "Worktree"): the choice on the blank conversation, the one under a session's title, and the
-// notice when its setup failed. Paths and branch names are the person's own words and are shown as text, nothing more.
-
 import { isComposing } from "@ui-sdk/core";
 import {
   Menu,
@@ -19,18 +16,11 @@ import { CheckIcon, SearchIcon } from "./icons.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 
-/** Branches that match what was typed (a part of the name, in any case), in the order they came. */
 export const matchingBranches = (branches: readonly string[], query: string): string[] => {
   const needle = query.trim().toLowerCase();
   return needle === "" ? [...branches] : branches.filter((b) => b.toLowerCase().includes(needle));
 };
 
-/**
- * The two chips of a new session in a repository: the branch it starts from, and whether it is made in a worktree. The
- * branch is always shown (the one checked out until another is picked); picking another one turns the worktree on, since
- * Cycle never switches the person's own checkout. Only where a worktree can be made (this computer, a daemon that takes
- * it, a folder in a repository): nowhere else is anything shown.
- */
 export function WorktreePicker({
   blank,
   agentId,
@@ -42,7 +32,6 @@ export function WorktreePicker({
 }) {
   const store = useAppStore();
   const { t } = useI18n();
-  // A string, so the selector gives the same value until something shown changes (the offer is a new object each time).
   const offered = useAppState((s) => JSON.stringify(blankWorktreeOf(s, blank, agentId) ?? null));
   const offer = useMemo(() => JSON.parse(offered) as BlankWorktree | null, [offered]) ?? undefined;
   if (offer === undefined) return null;
@@ -56,7 +45,6 @@ export function WorktreePicker({
         worktreeOn={offer.on}
         disabled={disabled}
         onPick={(branch) => {
-          // The branch already checked out, with no worktree: nothing to start from, so nothing changes.
           if (!offer.on && branch === current) return;
           store.chooseBlankWorktree({ on: true, base: branch });
         }}
@@ -79,7 +67,6 @@ export function WorktreePicker({
   );
 }
 
-/** The branch chip and its menu: a search over the repository's local branches, the one checked out marked. */
 function BranchMenu({
   branches,
   value,
@@ -98,7 +85,6 @@ function BranchMenu({
   const trigger = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
-  // The remote's default may be only a remote name (`origin/main`): it can be started from, so it is listed first.
   const all = [
     ...(branches.defaultBranch !== undefined && !branches.branches.includes(branches.defaultBranch)
       ? [branches.defaultBranch]
@@ -111,7 +97,6 @@ function BranchMenu({
       modal={false}
       onOpenChange={(open) => {
         if (!open) setQuery("");
-        // A menu of many branches is searched first. The menu puts the focus on itself as it opens, so this comes after.
         else setTimeout(() => search.current?.focus(), 30);
       }}
     >
@@ -144,7 +129,6 @@ function BranchMenu({
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Escape") return;
-              // The menu's type-ahead must not take the letters typed here.
               event.stopPropagation();
               const items = (selector: string) =>
                 event.currentTarget
@@ -188,7 +172,6 @@ function BranchMenu({
   );
 }
 
-/** What the setup script said when it failed: the session works, and the person is told, in text. */
 export function WorktreeSetupNotice({ worktree }: { worktree: WorktreeSummary | undefined }) {
   const { t } = useI18n();
   if (worktree?.setupFailed === undefined) return null;

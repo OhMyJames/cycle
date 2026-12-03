@@ -1,287 +1,206 @@
-// The team models of this environment (docs/protocol.md §10 / §18): reads the shared `gateway.json` credential
-// (`cyc_gw_` token) from `GatewayCredentialStore`, fetches `/v1/models`, auto-retries on unreachable, and coordinates
-// single-shot 401 self-healing with connected clients via `_cycle/gateway_auth_needed`. The token never leaves the daemon.
 import { rm } from "node:fs/promises";
-import {
-  type CompanyModel,
-  type Fetcher,
-  type GatewayModel,
-  PortalClient,
-  type ProviderModelInfo,
-  parsePortalModels,
-  portalReasonOf,
-  teamModelInfo,
-} from "@cycle/model-gateway";
-import type {
-  GatewayAuthNeeded,
-  GatewayAuthNeededSource,
-  TeamReason,
-  TeamState,
-  TeamStatus,
-} from "@cycle/protocol";
+import * as MG from "@cycle/model-gateway";
+import type * as P from "@cycle/protocol";
 import { teamProviderPath } from "./data-dir.ts";
-import type {
-  GatewayCredentialChange,
-  GatewayCredentialStore,
-  StoredGatewayCredential,
-} from "./gateway.ts";
+import type * as gw from "./gateway.ts";
 import { type Logger, silentLogger } from "./logger.ts";
 
-const DEFAULT_RETRY_INTERVAL_MS = 30_000;
-const DEFAULT_AUTH_WAIT_TIMEOUT_MS = 10_000;
+const DEFAULT_RETRY_MS = 30_000;
+const DEFAULT_AUTH_WAIT_MS = 10_000;
 
-type Fetch = Fetcher | undefined;
-const portalAt = (url: string, fetch: Fetch): PortalClient =>
-  new PortalClient(url, fetch === undefined ? {} : { fetch });
-
-const modelsSignature = (models: readonly CompanyModel[]): string =>
-  JSON.stringify(models.map(teamModelInfo));
+type Fetch = MG.Fetcher | undefined;
+const modelsSig = (models: readonly MG.CompanyModel[]): string =>
+  JSON.stringify(models.map(MG.teamModelInfo));
 
 type TeamProviderOptions = {
   log?: Logger;
   fetch?: Fetch;
-  /** Auto-retry interval when the gateway is unreachable (default 30s). */
   retryIntervalMs?: number;
-  /** Maximum wait for a fresh `gateway.set` after emitting `_cycle/gateway_auth_needed` (default 10s). */
   authWaitTimeoutMs?: number;
-  /** Whether any client is connected to receive `_cycle/gateway_auth_needed` (skips auth wait when false). */
   hasClients?: () => boolean;
-  /** Initial listener for `_cycle/gateway_auth_needed` notifications. */
-  onAuthNeeded?: (event: GatewayAuthNeeded) => void;
+  onAuthNeeded?: (event: P.GatewayAuthNeeded) => void;
 };
 
-type AuthWaiter = {
-  resolve: (updated: boolean) => void;
-  timer: ReturnType<typeof setTimeout>;
+type AuthWaiter = { resolve: (updated: boolean) => void; timer: ReturnType<typeof setTimeout> };
+type Inflight = {
+  promise: Promise<P.TeamStatus>;
+  epoch: number;
+  credentialVersion: number;
+  force: boolean;
 };
 
 export class TeamProvider {
-  readonly #gateway: GatewayCredentialStore;
+  readonly #gateway: gw.GatewayCredentialStore;
   readonly #log: Logger;
   readonly #fetch: Fetch;
-  readonly #retryIntervalMs: number;
-  readonly #authWaitTimeoutMs: number;
+  readonly #retryMs: number;
+  readonly #authWaitMs: number;
   readonly #hasClients: (() => boolean) | undefined;
   readonly #listeners = new Set<() => void>();
   readonly #modelsListeners = new Set<() => void>();
-  readonly #authNeededListeners = new Set<(event: GatewayAuthNeeded) => void>();
+  readonly #authListeners = new Set<(event: P.GatewayAuthNeeded) => void>();
   readonly #authWaiters = new Set<AuthWaiter>();
-  readonly #unsubscribeGateway: () => void;
+  readonly #unsubGateway: () => void;
+  readonly #refreshAuthWaiters = new Map<number, number>();
 
-  #credential: StoredGatewayCredential | null;
-  #state: TeamState;
-  #reason: TeamReason | null = null;
+  #credential: gw.StoredGatewayCredential | null;
+  #state: P.TeamState;
+  #reason: P.TeamReason | null = null;
   #syncedAt: string | null = null;
-  #models: CompanyModel[] = [];
+  #models: MG.CompanyModel[] = [];
   #retryTimer: ReturnType<typeof setTimeout> | null = null;
   #healing: Promise<boolean> | null = null;
-  #inflightRefresh: {
-    promise: Promise<TeamStatus>;
-    epoch: number;
-    credentialVersion: number;
-    force: boolean;
-  } | null = null;
-  /** `refresh()` calls currently blocked in `recoverAuth("refresh")`, keyed by `seq -> epoch`. */
-  readonly #refreshAuthWaiters = new Map<number, number>();
-  /** Bumped on clear, close, or identity/gateway change so stale fetches are discarded. */
+  #inflight: Inflight | null = null;
   #epoch = 0;
-  /** Bumped on every `gateway.set`. */
-  #credentialVersion = 0;
-  /** Credential version whose 401 auth wait already timed out; later 401s on it fail fast until next `gateway.set`. */
-  #authWaitTimedOutVersion: number | null = null;
-  /** Monotonic counter for network fetches so out-of-order responses never overwrite newer ones. */
+  #credVersion = 0;
+  #timedOutVersion: number | null = null;
   #refreshSeq = 0;
   #closed = false;
 
   private constructor(
-    gateway: GatewayCredentialStore,
-    credential: StoredGatewayCredential | null,
-    options: TeamProviderOptions,
+    gateway: gw.GatewayCredentialStore,
+    cred: gw.StoredGatewayCredential | null,
+    opts: TeamProviderOptions,
   ) {
     this.#gateway = gateway;
-    this.#credential = credential;
-    this.#log = options.log ?? silentLogger;
-    this.#fetch = options.fetch;
-    this.#retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
-    this.#authWaitTimeoutMs = options.authWaitTimeoutMs ?? DEFAULT_AUTH_WAIT_TIMEOUT_MS;
-    this.#hasClients = options.hasClients;
-    if (options.onAuthNeeded !== undefined) this.#authNeededListeners.add(options.onAuthNeeded);
-    this.#state = credential === null ? "disconnected" : "connecting";
-    this.#unsubscribeGateway = gateway.onChange((event, next) =>
-      this.#onGatewayChanged(event, next),
-    );
+    this.#credential = cred;
+    this.#log = opts.log ?? silentLogger;
+    this.#fetch = opts.fetch;
+    this.#retryMs = opts.retryIntervalMs ?? DEFAULT_RETRY_MS;
+    this.#authWaitMs = opts.authWaitTimeoutMs ?? DEFAULT_AUTH_WAIT_MS;
+    this.#hasClients = opts.hasClients;
+    if (opts.onAuthNeeded) this.#authListeners.add(opts.onAuthNeeded);
+    this.#state = cred === null ? "disconnected" : "connecting";
+    this.#unsubGateway = gateway.onChange((ev, next) => this.#onGatewayChanged(ev, next));
   }
 
-  /**
-   * Loads initial state from `gateway.json` and removes any legacy `team-provider.json` left by older versions.
-   * Starts a background catalog refresh when a credential is present so daemon startup is never blocked.
-   */
   static async load(
-    gateway: GatewayCredentialStore,
-    options: TeamProviderOptions = {},
+    gateway: gw.GatewayCredentialStore,
+    opts: TeamProviderOptions = {},
   ): Promise<TeamProvider> {
-    await rm(teamProviderPath(gateway.dataDir), { force: true }).catch(() => undefined);
-    const credential = (await gateway.readCredential()) ?? null;
-    const team = new TeamProvider(gateway, credential, options);
-    if (credential !== null) void team.refresh();
+    if (gateway.dataDir !== undefined)
+      await rm(teamProviderPath(gateway.dataDir), { force: true }).catch(() => undefined);
+    const cred = (await gateway.readCredential()) ?? null;
+    const team = new TeamProvider(gateway, cred, opts);
+    if (cred !== null) void team.refresh();
     return team;
   }
 
-  /** Called when the team state or catalog changed (`_cycle/team_changed`). */
-  onChange(listener: () => void): () => void {
-    this.#listeners.add(listener);
-    return () => {
-      this.#listeners.delete(listener);
-    };
-  }
+  onChange = (fn: () => void): (() => void) => {
+    this.#listeners.add(fn);
+    return () => void this.#listeners.delete(fn);
+  };
+  onModelsChange = (fn: () => void): (() => void) => {
+    this.#modelsListeners.add(fn);
+    return () => void this.#modelsListeners.delete(fn);
+  };
+  onAuthNeeded = (fn: (ev: P.GatewayAuthNeeded) => void): (() => void) => {
+    this.#authListeners.add(fn);
+    return () => void this.#authListeners.delete(fn);
+  };
 
-  /** Called when the offered model list changed or the credential was cleared (`_cycle/providers_changed`). */
-  onModelsChange(listener: () => void): () => void {
-    this.#modelsListeners.add(listener);
-    return () => {
-      this.#modelsListeners.delete(listener);
-    };
-  }
-
-  /** Called when the cloud gateway refused the credential (`_cycle/gateway_auth_needed`). */
-  onAuthNeeded(listener: (event: GatewayAuthNeeded) => void): () => void {
-    this.#authNeededListeners.add(listener);
-    return () => {
-      this.#authNeededListeners.delete(listener);
-    };
-  }
-
-  status(): TeamStatus {
-    const cred = this.#credential;
+  status(): P.TeamStatus {
+    const c = this.#credential;
+    const models = this.#models.map((m) => {
+      const i = MG.teamModelInfo(m);
+      return {
+        id: m.id,
+        ref: i.id,
+        name: i.name,
+        vendor: m.vendor ?? "team",
+        vendorName: i.provider.name,
+        contextWindow: i.contextWindow,
+        efforts: i.efforts.map((e) => e.id),
+      };
+    });
     return {
       state: this.#state,
-      sub: cred?.userId ?? null,
+      sub: c?.userId ?? null,
       tokenId: null,
-      label: cred?.label ?? null,
+      label: c?.label ?? null,
       reason: this.#reason,
       syncedAt: this.#syncedAt,
-      models: this.#models.map((model) => {
-        const info = teamModelInfo(model);
-        return {
-          id: model.id,
-          ref: info.id,
-          name: info.name,
-          vendor: model.vendor ?? "team",
-          vendorName: info.provider.name,
-          contextWindow: info.contextWindow,
-          efforts: info.efforts.map((effort) => effort.id),
-        };
-      }),
+      models,
     };
   }
 
-  /** The models a session can choose; none unless connected (or retaining last good catalog on transient error). */
-  models(): ProviderModelInfo[] {
-    return this.#models.map(teamModelInfo);
+  models = (): MG.ProviderModelInfo[] => this.#models.map(MG.teamModelInfo);
+
+  resolve(modelId: string): { model: MG.CompanyModel; apiKey: string } | null {
+    const [c, m] = [this.#credential, this.#models.find((e) => e.id === modelId)];
+    return c && m ? { model: m, apiKey: c.token } : null;
   }
 
-  /** The model and the `cyc_gw_` token to ask for it with, for the loopback Codex gateway. */
-  resolve(modelId: string): { model: CompanyModel; apiKey: string } | null {
-    const cred = this.#credential;
-    const model = this.#models.find((entry) => entry.id === modelId);
-    return cred && model ? { model, apiKey: cred.token } : null;
-  }
-
-  /** Reads the catalog again with the saved gateway credential (`force` bypasses the cloud gateway's 60s cache). */
-  refresh(options: { force?: boolean } = {}): Promise<TeamStatus> {
-    if (this.#closed || this.#credential === null) return Promise.resolve(this.status());
+  refresh(options: { force?: boolean } = {}): Promise<P.TeamStatus> {
+    if (this.#closed || !this.#credential) return Promise.resolve(this.status());
     const force = options.force === true;
-    const inflight = this.#inflightRefresh;
+    const inf = this.#inflight;
     if (
-      inflight !== null &&
-      inflight.epoch === this.#epoch &&
-      inflight.credentialVersion === this.#credentialVersion &&
-      (!force || inflight.force)
-    ) {
-      return inflight.promise;
-    }
-
-    const epoch = this.#epoch;
-    const credentialVersion = this.#credentialVersion;
-    const seq = ++this.#refreshSeq;
-    const entry = {
+      inf &&
+      inf.epoch === this.#epoch &&
+      inf.credentialVersion === this.#credVersion &&
+      (!force || inf.force)
+    )
+      return inf.promise;
+    const [epoch, credentialVersion, seq] = [this.#epoch, this.#credVersion, ++this.#refreshSeq];
+    const entry: Inflight = {
       epoch,
       credentialVersion,
       force,
       promise: this.#runRefresh(epoch, seq, force),
     };
-    this.#inflightRefresh = entry;
+    this.#inflight = entry;
     void entry.promise.finally(() => {
-      if (this.#inflightRefresh === entry) this.#inflightRefresh = null;
+      if (this.#inflight === entry) this.#inflight = null;
     });
     return entry.promise;
   }
 
-  /**
-   * Coordinates a single-flight 401 self-heal with connected clients: broadcasts `_cycle/gateway_auth_needed`
-   * and waits up to `authWaitTimeoutMs` for a fresh `gateway.set` write. Resolves `true` immediately if the
-   * credential has already been rotated since the failed call began, or once the new credential is stored in
-   * `#credential`; when an inference retry healed onto a new user/gateway that cleared `#models`, waits for
-   * the catalog refresh started by `gateway.set` before returning. Resolves `false` immediately when no client
-   * can receive the notification, when this credential version already timed out waiting, or on timeout,
-   * `account_disabled`, `gateway.clear`, or `close()`.
-   */
   async recoverAuth(
-    source: GatewayAuthNeededSource,
+    source: P.GatewayAuthNeededSource,
     failed?: { credentialVersion?: number; token?: string },
   ): Promise<boolean> {
     const healed = await this.#recoverAuthCore(source, failed);
-    if (
-      healed &&
-      source === "inference" &&
-      this.#models.length === 0 &&
-      this.#inflightRefresh !== null
-    ) {
-      await this.#inflightRefresh.promise;
+    if (healed && source === "inference" && !this.#models.length && this.#inflight) {
+      await this.#inflight.promise;
       return !this.#closed && this.#credential !== null && this.#reason !== "account_disabled";
     }
     return healed;
   }
 
   #recoverAuthCore(
-    source: GatewayAuthNeededSource,
+    source: P.GatewayAuthNeededSource,
     failed?: { credentialVersion?: number; token?: string },
   ): Promise<boolean> {
-    if (this.#closed || this.#credential === null) return Promise.resolve(false);
+    if (this.#closed || !this.#credential) return Promise.resolve(false);
     if (
-      (failed?.credentialVersion !== undefined &&
-        this.#credentialVersion !== failed.credentialVersion) ||
+      (failed?.credentialVersion !== undefined && this.#credVersion !== failed.credentialVersion) ||
       (failed?.token !== undefined && this.#credential.token !== failed.token)
-    ) {
+    )
       return Promise.resolve(true);
-    }
     if (this.#reason === "account_disabled") return Promise.resolve(false);
-    if (this.#healing !== null) return this.#healing;
-    const canNotify =
-      this.#hasClients !== undefined ? this.#hasClients() : this.#authNeededListeners.size > 0;
-    if (!canNotify || this.#authWaitTimedOutVersion === this.#credentialVersion) {
+    if (this.#healing) return this.#healing;
+    const canNotify = this.#hasClients ? this.#hasClients() : this.#authListeners.size > 0;
+    if (!canNotify || this.#timedOutVersion === this.#credVersion) {
       if (source === "inference" && (this.#state !== "error" || this.#reason !== "unauthorized")) {
-        this.#state = "error";
-        this.#reason = "unauthorized";
+        [this.#state, this.#reason] = ["error", "unauthorized"];
         this.#changed();
       }
       return Promise.resolve(false);
     }
-    const startVersion = this.#credentialVersion;
-    const startEpoch = this.#epoch;
-    const run = this.#waitForCredentialUpdate(source)
+    const [startVer, startEpoch] = [this.#credVersion, this.#epoch];
+    const run = this.#waitForCredUpdate(source)
       .then((updated) => {
         if (
           !updated &&
           source === "inference" &&
           !this.#closed &&
-          this.#credential !== null &&
-          this.#credentialVersion === startVersion &&
+          this.#credential &&
+          this.#credVersion === startVer &&
           this.#epoch === startEpoch &&
           this.#reason !== "account_disabled"
         ) {
-          this.#state = "error";
-          this.#reason = "unauthorized";
+          [this.#state, this.#reason] = ["error", "unauthorized"];
           this.#changed();
         }
         return updated;
@@ -293,23 +212,21 @@ export class TeamProvider {
     return run;
   }
 
-  /**
-   * Immediately clears the team model catalog and notifies connected clients when the cloud gateway reports
-   * `403 account_disabled` (on either catalog refresh or inference). Never retries.
-   * Ignores a stale inference refusal whose `failed.token` no longer matches the current credential.
-   */
-  reportAccountDisabled(source: GatewayAuthNeededSource, failed?: { token?: string }): void {
-    if (this.#closed || this.#credential === null) return;
-    if (failed?.token !== undefined && this.#credential.token !== failed.token) return;
+  reportAccountDisabled(source: P.GatewayAuthNeededSource, failed?: { token?: string }): void {
+    if (
+      this.#closed ||
+      !this.#credential ||
+      (failed?.token !== undefined && this.#credential.token !== failed.token)
+    )
+      return;
     this.#epoch++;
     this.#refreshSeq++;
     this.#cancelRetry();
-    this.#state = "error";
-    this.#reason = "account_disabled";
+    [this.#state, this.#reason] = ["error", "account_disabled"];
     this.#log.warn("team_models_failed", { reason: "account_disabled" });
     const hadModels = this.#models.length > 0;
     this.#models = [];
-    this.#settleAuthWaiters(false);
+    this.#settleWaiters(false);
     this.#changed();
     if (hadModels) this.#modelsChanged();
     this.#emitAuthNeeded({ reason: "account_disabled", source });
@@ -319,52 +236,52 @@ export class TeamProvider {
     this.#closed = true;
     this.#epoch++;
     this.#refreshSeq++;
-    this.#unsubscribeGateway();
+    this.#unsubGateway();
     this.#cancelRetry();
-    this.#settleAuthWaiters(false);
+    this.#settleWaiters(false);
   }
 
-  async #runRefresh(epoch: number, seq: number, force: boolean): Promise<TeamStatus> {
-    const cred = this.#credential;
-    const credVersion = this.#credentialVersion;
-    if (this.#closed || cred === null || epoch !== this.#epoch || seq !== this.#refreshSeq) {
-      return this.status();
-    }
+  #stale = (epoch: number, seq: number): boolean =>
+    this.#closed || epoch !== this.#epoch || seq !== this.#refreshSeq || !this.#credential;
+
+  #fetchModels = (cred: gw.StoredGatewayCredential, force: boolean): Promise<MG.GatewayModel[]> =>
+    new MG.PortalClient(cred.baseUrl, this.#fetch ? { fetch: this.#fetch } : {}).models(
+      cred.token,
+      force ? { force: true } : {},
+    );
+
+  async #runRefresh(epoch: number, seq: number, force: boolean): Promise<P.TeamStatus> {
+    const [cred, credVer] = [this.#credential, this.#credVersion];
+    if (!cred || this.#stale(epoch, seq)) return this.status();
     this.#cancelRetry();
     try {
-      const entries = await this.#fetchModels(cred, force);
-      return this.#applySuccess(epoch, seq, cred.baseUrl, entries);
-    } catch (error) {
-      if (this.#closed || epoch !== this.#epoch || seq !== this.#refreshSeq || !this.#credential) {
-        return this.status();
-      }
-      const reason = portalReasonOf(error);
+      return this.#applySuccess(epoch, seq, cred.baseUrl, await this.#fetchModels(cred, force));
+    } catch (e) {
+      if (this.#stale(epoch, seq)) return this.status();
+      const reason = MG.portalReasonOf(e);
       if (reason === "unauthorized") {
         this.#refreshAuthWaiters.set(seq, epoch);
         let healed = false;
         try {
           healed = await this.recoverAuth("refresh", {
-            credentialVersion: credVersion,
+            credentialVersion: credVer,
             token: cred.token,
           });
         } finally {
           this.#refreshAuthWaiters.delete(seq);
         }
-        if (
-          this.#closed ||
-          epoch !== this.#epoch ||
-          seq !== this.#refreshSeq ||
-          !this.#credential
-        ) {
-          return this.status();
-        }
-        if (healed) {
-          const nextCred = this.#credential;
+        if (this.#stale(epoch, seq)) return this.status();
+        if (healed && this.#credential) {
+          const next = this.#credential;
           try {
-            const entries = await this.#fetchModels(nextCred, force);
-            return this.#applySuccess(epoch, seq, nextCred.baseUrl, entries);
-          } catch (retryError) {
-            return this.#applyFailure(epoch, seq, portalReasonOf(retryError));
+            return this.#applySuccess(
+              epoch,
+              seq,
+              next.baseUrl,
+              await this.#fetchModels(next, force),
+            );
+          } catch (re) {
+            return this.#applyFailure(epoch, seq, MG.portalReasonOf(re));
           }
         }
       }
@@ -372,139 +289,111 @@ export class TeamProvider {
     }
   }
 
-  #fetchModels(cred: StoredGatewayCredential, force: boolean): Promise<GatewayModel[]> {
-    const portal = portalAt(cred.baseUrl, this.#fetch);
-    return portal.models(cred.token, force ? { force: true } : {});
-  }
-
-  #applySuccess(epoch: number, seq: number, baseUrl: string, entries: GatewayModel[]): TeamStatus {
-    if (this.#closed || epoch !== this.#epoch || seq !== this.#refreshSeq || !this.#credential) {
-      return this.status();
-    }
-    const previousSignature = modelsSignature(this.#models);
-    const models = parsePortalModels(entries, baseUrl);
+  #applySuccess(
+    epoch: number,
+    seq: number,
+    baseUrl: string,
+    entries: MG.GatewayModel[],
+  ): P.TeamStatus {
+    if (this.#stale(epoch, seq)) return this.status();
+    const prevSig = modelsSig(this.#models);
+    const models = MG.parsePortalModels(entries, baseUrl);
     this.#models = models;
-    this.#state = models.length === 0 ? "error" : "connected";
-    this.#reason = models.length === 0 ? "empty_catalog" : null;
-    this.#syncedAt = new Date().toISOString();
+    [this.#state, this.#reason, this.#syncedAt] = [
+      models.length === 0 ? "error" : "connected",
+      models.length === 0 ? "empty_catalog" : null,
+      new Date().toISOString(),
+    ];
     this.#cancelRetry();
     this.#changed();
-    if (modelsSignature(models) !== previousSignature) this.#modelsChanged();
+    if (modelsSig(models) !== prevSig) this.#modelsChanged();
     return this.status();
   }
 
-  #applyFailure(epoch: number, seq: number, reason: TeamReason): TeamStatus {
-    if (this.#closed || epoch !== this.#epoch || seq !== this.#refreshSeq || !this.#credential) {
-      return this.status();
-    }
+  #applyFailure(epoch: number, seq: number, reason: P.TeamReason): P.TeamStatus {
+    if (this.#stale(epoch, seq)) return this.status();
     if (reason === "account_disabled") {
       this.reportAccountDisabled("refresh");
       return this.status();
     }
-
-    this.#reason = reason;
-    this.#state = "error";
+    [this.#reason, this.#state] = [reason, "error"];
     this.#log.warn("team_models_failed", { reason });
-
-    if (reason === "unauthorized") {
-      // Keep the last catalog on unauthorized timeout so an inference request can still trigger self-heal.
-      this.#cancelRetry();
-      this.#changed();
-      return this.status();
-    }
-
-    if (reason === "unreachable") {
-      this.#scheduleRetry();
-    }
+    if (reason === "unauthorized") this.#cancelRetry();
+    else if (reason === "unreachable") this.#scheduleRetry();
     this.#changed();
     return this.status();
   }
 
-  #onGatewayChanged(event: GatewayCredentialChange, next?: StoredGatewayCredential): void {
+  #onGatewayChanged(event: gw.GatewayCredentialChange, next?: gw.StoredGatewayCredential): void {
     if (this.#closed) return;
     if (event === "clear") {
       this.#epoch++;
       this.#refreshSeq++;
-      this.#authWaitTimedOutVersion = null;
+      this.#timedOutVersion = null;
       this.#cancelRetry();
-      this.#credential = null;
-      this.#models = [];
-      this.#reason = null;
-      this.#syncedAt = null;
-      this.#state = "disconnected";
-      this.#settleAuthWaiters(false);
+      [this.#credential, this.#models, this.#reason, this.#syncedAt, this.#state] = [
+        null,
+        [],
+        null,
+        null,
+        "disconnected",
+      ];
+      this.#settleWaiters(false);
       this.#changed();
       this.#modelsChanged();
       return;
     }
-
-    if (next !== undefined) {
+    if (next) {
       this.#applyCredentialSet(next);
       return;
     }
     void this.#gateway.readCredential().then((loaded) => {
-      if (!this.#closed && loaded !== undefined) this.#applyCredentialSet(loaded);
+      if (!this.#closed && loaded) this.#applyCredentialSet(loaded);
     });
   }
 
-  #applyCredentialSet(next: StoredGatewayCredential): void {
-    const previous = this.#credential;
-    const identityChanged =
-      previous === null || previous.userId !== next.userId || previous.baseUrl !== next.baseUrl;
+  #applyCredentialSet(next: gw.StoredGatewayCredential): void {
+    const prev = this.#credential;
+    const idChanged = !prev || prev.userId !== next.userId || prev.baseUrl !== next.baseUrl;
     this.#credential = next;
-    this.#credentialVersion++;
-    this.#authWaitTimedOutVersion = null;
+    this.#credVersion++;
+    this.#timedOutVersion = null;
     this.#cancelRetry();
-
-    let statusChanged = false;
-    let modelsCleared = false;
-    if (identityChanged) {
+    let [statusChanged, modelsCleared] = [false, false];
+    if (idChanged) {
       this.#epoch++;
       if (this.#models.length > 0) {
         this.#models = [];
         modelsCleared = true;
       }
-      this.#syncedAt = null;
-      this.#reason = null;
-      this.#state = "connecting";
-      statusChanged = true;
+      [this.#syncedAt, this.#reason, this.#state, statusChanged] = [null, null, "connecting", true];
     } else if (this.#state !== "connected") {
-      this.#reason = null;
-      this.#state = "connecting";
-      statusChanged = true;
+      [this.#reason, this.#state, statusChanged] = [null, "connecting", true];
     }
-
-    const refreshWasWaiting =
-      !identityChanged && this.#refreshAuthWaiters.get(this.#refreshSeq) === this.#epoch;
+    const wasWaiting = !idChanged && this.#refreshAuthWaiters.get(this.#refreshSeq) === this.#epoch;
     if (statusChanged) this.#changed();
     if (modelsCleared) this.#modelsChanged();
-    if (!refreshWasWaiting) void this.refresh();
-
-    // Wake any waiters AFTER `#credential` and `#inflightRefresh` are updated so immediate retries
-    // resolve with the new token (and inference waits for catalog reload when identity changed).
-    this.#settleAuthWaiters(true);
+    if (!wasWaiting) void this.refresh();
+    this.#settleWaiters(true);
   }
 
-  #waitForCredentialUpdate(source: GatewayAuthNeededSource): Promise<boolean> {
+  #waitForCredUpdate(source: P.GatewayAuthNeededSource): Promise<boolean> {
     if (this.#state !== "connecting" && !(source === "inference" && this.#state === "connected")) {
-      this.#state = "connecting";
-      this.#reason = null;
+      [this.#state, this.#reason] = ["connecting", null];
       this.#changed();
     }
-    const startVersion = this.#credentialVersion;
+    const startVer = this.#credVersion;
     return new Promise<boolean>((resolve) => {
       const waiter: AuthWaiter = {
-        resolve: (updated: boolean) => {
+        resolve: (updated) => {
           if (!this.#authWaiters.delete(waiter)) return;
           clearTimeout(waiter.timer);
           resolve(updated);
         },
         timer: setTimeout(() => {
-          if (this.#credentialVersion === startVersion) {
-            this.#authWaitTimedOutVersion = startVersion;
-          }
+          if (this.#credVersion === startVer) this.#timedOutVersion = startVer;
           waiter.resolve(false);
-        }, this.#authWaitTimeoutMs),
+        }, this.#authWaitMs),
       };
       waiter.timer.unref?.();
       this.#authWaiters.add(waiter);
@@ -512,35 +401,31 @@ export class TeamProvider {
     });
   }
 
-  #settleAuthWaiters(updated: boolean): void {
-    for (const waiter of [...this.#authWaiters]) waiter.resolve(updated);
+  #settleWaiters(u: boolean): void {
+    for (const w of [...this.#authWaiters]) w.resolve(u);
+  }
+  #changed(): void {
+    for (const fn of [...this.#listeners]) fn();
+  }
+  #modelsChanged(): void {
+    for (const fn of [...this.#modelsListeners]) fn();
+  }
+  #emitAuthNeeded(ev: P.GatewayAuthNeeded): void {
+    for (const fn of [...this.#authListeners]) fn(ev);
   }
 
   #scheduleRetry(): void {
-    if (this.#closed || this.#credential === null || this.#retryTimer !== null) return;
+    if (this.#closed || !this.#credential || this.#retryTimer) return;
     this.#retryTimer = setTimeout(() => {
       this.#retryTimer = null;
-      if (this.#closed || this.#credential === null) return;
-      void this.refresh();
-    }, this.#retryIntervalMs);
+      if (!this.#closed && this.#credential) void this.refresh();
+    }, this.#retryMs);
     this.#retryTimer.unref?.();
   }
 
   #cancelRetry(): void {
-    if (this.#retryTimer === null) return;
+    if (!this.#retryTimer) return;
     clearTimeout(this.#retryTimer);
     this.#retryTimer = null;
-  }
-
-  #changed(): void {
-    for (const listener of [...this.#listeners]) listener();
-  }
-
-  #modelsChanged(): void {
-    for (const listener of [...this.#modelsListeners]) listener();
-  }
-
-  #emitAuthNeeded(event: GatewayAuthNeeded): void {
-    for (const listener of [...this.#authNeededListeners]) listener(event);
   }
 }

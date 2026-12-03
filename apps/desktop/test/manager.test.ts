@@ -33,9 +33,9 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-const until = async (condition: () => boolean, what: string, ms = 3_000) => {
+const until = async (condition: () => boolean | Promise<boolean>, what: string, ms = 3_000) => {
   const started = Date.now();
-  while (!condition()) {
+  while (!(await condition())) {
     if (Date.now() - started > ms) throw new Error(`timed out waiting for ${what}`);
     await Bun.sleep(5);
   }
@@ -169,6 +169,7 @@ test("connects, creates a session, and lists it", async () => {
   // Nothing said in it yet: not in the list.
   expect(await m.sessions("local")).toEqual([]);
   await said(m, id);
+  await until(async () => (await m.sessions("local"))[0]?.state === "idle", "turn to finish");
   const sessions = await m.sessions("local");
   // Its agent is running, so it is idle and not stopped.
   expect(sessions).toMatchObject([

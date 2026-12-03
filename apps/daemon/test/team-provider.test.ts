@@ -167,7 +167,8 @@ test("uses gateway.json (0600, protectedFiles), never creates team-provider.json
     expect(status.models.length).toBe(3);
     expect(JSON.stringify(status)).not.toContain("cyc_gw_validtoken1");
     expect(JSON.stringify(team.models())).not.toContain("cyc_gw_validtoken1");
-    expect((await stat(gatewayPath(dir))).mode & 0o777).toBe(0o600);
+    expect((await stat(join(dir, "cycle.db"))).mode & 0o777).toBe(0o600);
+    expect(protectedFiles(dir)).toContain(join(dir, "cycle.db"));
     expect(protectedFiles(dir)).toContain(gatewayPath(dir));
     expect(await Bun.file(teamProviderPath(dir)).exists()).toBe(false);
   } finally {

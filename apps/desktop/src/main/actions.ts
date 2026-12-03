@@ -1,183 +1,104 @@
-// What the page asks of one location: its sessions, files, terminals, agents, connectors and plugins. Most go
-// straight to its daemon and report what was done (docs/analytics.md); an action whose failure is an answer the page
-// shows, rather than a throw, goes through `runAction`.
 import { agentOf, renameWhereOf, settingOf, sizeOf, viaOf } from "@cycle/analytics/events";
 import type { CycleClient } from "@cycle/client";
 import { CycleErrorCode } from "@cycle/protocol";
-import type {
-  AgentInfo,
-  ConnectorAnswer,
-  ConnectorChange,
-  ConnectorDraft,
-  ConnectorInfo,
-  ConnectorProblem,
-  DocAnchor,
-  DocIntent,
-  DocRead,
-  Environment,
-  EnvironmentRefusal,
-  FileContent,
-  FileListing,
-  FileReadScope,
-  FileSearch,
-  FolderListing,
-  FolderTrust,
-  GitBranches,
-  NewSession,
-  PlanUsage,
-  PluginFailure,
-  PluginInfo,
-  PluginProblem,
-  PluginSourceInfo,
-  PromptBlock,
-  ProviderAnswer,
-  ProviderDraft,
-  ProviderModel,
-  ProviderProblem,
-  ProvidersRead,
-  StorageAgent,
-  StorageCleanAnswer,
-  TerminalAttached,
-  TerminalInfo,
-  TerminalProblem,
-  UnsavedWork,
-  VaultAnswer,
-  VaultProblem,
-  WorkspacePatch,
-  WorkspaceStatus,
-} from "@cycle/ui";
+import type * as UI from "@cycle/ui";
 import { ENVIRONMENT_REFUSALS } from "@cycle/ui/api";
 import { authorizeInBrowser } from "./connector-auth.ts";
 import type { Environments } from "./environments.ts";
 import { messageOf, type Runtime } from "./runtime.ts";
 import type { SessionWatcher } from "./watcher.ts";
 
-const PROBLEMS: readonly ConnectorProblem[] = [
-  "invalid_name",
-  "reserved_header",
-  "invalid_cwd",
-  "name_taken",
-  "insecure_url",
-  "state_mismatch",
-  "no_registration",
-  "managed",
-  "auth_rejected",
-  "unreachable",
-];
+const PROBLEMS = new Set(
+  "invalid_name reserved_header invalid_cwd name_taken insecure_url state_mismatch no_registration managed auth_rejected unreachable".split(
+    " ",
+  ),
+);
+const TERMINAL_REASONS = new Set(
+  "archived cwd_missing spawn_failed daemon_stopping unknown_action".split(" "),
+);
+const PLUGIN_REASONS = new Set("not_found needs_command unavailable timeout".split(" "));
 
-const TERMINAL_REASONS: readonly TerminalProblem[] = [
-  "archived",
-  "cwd_missing",
-  "spawn_failed",
-  "daemon_stopping",
-  "unknown_action",
-];
+type ErrShape = {
+  code?: unknown;
+  data?: { reason?: unknown; name?: unknown; files?: unknown; commits?: unknown; detail?: unknown };
+};
+const errOf = (e: unknown): ErrShape => (e ?? {}) as ErrShape;
 
-/**
- * The daemon's refusal of a session's environment (`-32602` with one of its reasons, docs/protocol.md §6 "环境"), as the
- * page is answered it: the reason, and the variable's name when it is about one. Undefined: not one of those.
- */
-export const environmentRefusalOf = (error: unknown): EnvironmentRefusal | undefined => {
-  const { code, data } = (error ?? {}) as {
-    code?: unknown;
-    data?: { reason?: unknown; name?: unknown };
-  };
+export const environmentRefusalOf = (error: unknown): UI.EnvironmentRefusal | undefined => {
+  const { code, data } = errOf(error);
   if (code !== -32602) return undefined;
-  // `missing` and `needs_fix` are main's own answers, never the daemon's.
   const reason = ENVIRONMENT_REFUSALS.find(
     (r) => r === data?.reason && r !== "missing" && r !== "needs_fix",
   );
-  if (reason === undefined) return undefined;
-  return { reason, ...(typeof data?.name === "string" ? { name: data.name } : {}) };
+  return reason
+    ? { reason, ...(typeof data?.name === "string" ? { name: data.name } : {}) }
+    : undefined;
 };
 
-/** What the daemon says a worktree would lose (`unsaved_changes`, docs/protocol.md §6 "Worktree"); undefined: not that refusal. */
-export const unsavedWorkOf = (error: unknown): UnsavedWork | undefined => {
-  const { code, data } = (error ?? {}) as {
-    code?: unknown;
-    data?: { reason?: unknown; files?: unknown; commits?: unknown };
-  };
+export const unsavedWorkOf = (error: unknown): UI.UnsavedWork | undefined => {
+  const { code, data } = errOf(error);
   if (code !== -32602 || data?.reason !== "unsaved_changes") return undefined;
-  const strings = (value: unknown): string[] =>
-    Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
-  return { files: strings(data.files), commits: strings(data.commits) };
+  const strs = (v: unknown) =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  return { files: strs(data.files), commits: strs(data.commits) };
 };
 
-/** Why the daemon would not open a terminal, as a word the page has a sentence for (docs/protocol.md §8 "终端"). */
 export const terminalProblemOf = (
   error: unknown,
-): { problem: TerminalProblem; message?: string } => {
-  const { code, data } = (error ?? {}) as { code?: unknown; data?: { reason?: unknown } };
-  const reason = data?.reason;
-  if (typeof reason === "string" && (TERMINAL_REASONS as readonly string[]).includes(reason))
-    return { problem: reason as TerminalProblem };
+): { problem: UI.TerminalProblem; message?: string } => {
+  const { code, data } = errOf(error);
+  if (typeof data?.reason === "string" && TERMINAL_REASONS.has(data.reason))
+    return { problem: data.reason as UI.TerminalProblem };
   if (code === CycleErrorCode.TerminalLimit) return { problem: "limit" };
-  if (code === -32002) return { problem: "not_found" };
-  return { problem: "failed", message: messageOf(error) };
+  return code === -32002
+    ? { problem: "not_found" }
+    : { problem: "failed", message: messageOf(error) };
 };
 
-/** What the daemon's error says, as a word the page has a sentence for (docs/protocol.md §14). */
 export const connectorProblemOf = (
   error: unknown,
-): { problem: ConnectorProblem; message?: string } => {
-  const { code, data } = (error ?? {}) as { code?: unknown; data?: { reason?: unknown } };
-  const reason = data?.reason;
-  if (typeof reason === "string" && (PROBLEMS as readonly string[]).includes(reason))
-    return { problem: reason as ConnectorProblem };
+): { problem: UI.ConnectorProblem; message?: string } => {
+  const { code, data } = errOf(error);
+  if (typeof data?.reason === "string" && PROBLEMS.has(data.reason))
+    return { problem: data.reason as UI.ConnectorProblem };
   if (code === -32002) return { problem: "not_found" };
   if (code === CycleErrorCode.ConnectorFailed) return { problem: "unreachable" };
   if (code === -32602) return { problem: "invalid" };
-  if (messageOf(error).includes("too old to keep connectors")) return { problem: "unsupported" };
-  return { problem: "failed", message: messageOf(error) };
+  const msg = messageOf(error);
+  return msg.includes("too old to keep connectors")
+    ? { problem: "unsupported" }
+    : { problem: "failed", message: msg };
 };
 
-/** What the daemon's error says about a provider, as a word the page has a sentence for (docs/protocol.md §10). */
 export const providerProblemOf = (
   error: unknown,
-): { problem: ProviderProblem; message?: string } => {
-  const { code } = (error ?? {}) as { code?: unknown };
-  if (code === -32002) return { problem: "not_found" };
-  if (code === -32602) return { problem: "invalid", message: messageOf(error) };
-  return { problem: "failed", message: messageOf(error) };
+): { problem: UI.ProviderProblem; message?: string } => {
+  const { code } = errOf(error);
+  return code === -32002
+    ? { problem: "not_found" }
+    : { problem: code === -32602 ? "invalid" : "failed", message: messageOf(error) };
 };
 
-/** Why the vault did not take it. `message` is the daemon's word for the person; it never holds a value. */
-const vaultProblemOf = (error: unknown): { problem: VaultProblem; message?: string } => {
-  const { code } = (error ?? {}) as { code?: unknown };
-  return { problem: code === -32602 ? "invalid" : "failed", message: messageOf(error) };
-};
+const vaultProblemOf = (error: unknown): { problem: UI.VaultProblem; message?: string } => ({
+  problem: errOf(error).code === -32602 ? "invalid" : "failed",
+  message: messageOf(error),
+});
 
-const PLUGIN_REASONS: readonly PluginProblem[] = [
-  "not_found",
-  "needs_command",
-  "unavailable",
-  "timeout",
-];
-
-/**
- * Why an agent's plugin machinery did not do it, as a word the page has a sentence for (docs/protocol.md §15).
- * `message` is what that machinery said: for the person, never for analytics.
- */
-export const pluginProblemOf = (error: unknown): PluginFailure => {
-  const { code, data } = (error ?? {}) as {
-    code?: unknown;
-    data?: { reason?: unknown; detail?: unknown };
-  };
-  const reason = data?.reason;
+export const pluginProblemOf = (error: unknown): UI.PluginFailure => {
+  const { code, data } = errOf(error);
   const detail = typeof data?.detail === "string" && data.detail !== "" ? data.detail : undefined;
-  const said = detail !== undefined ? { message: detail } : {};
-  if (typeof reason === "string" && (PLUGIN_REASONS as readonly string[]).includes(reason))
-    return { problem: reason as PluginProblem, ...said };
+  if (typeof data?.reason === "string" && PLUGIN_REASONS.has(data.reason))
+    return {
+      problem: data.reason as UI.PluginProblem,
+      ...(detail !== undefined ? { message: detail } : {}),
+    };
   if (code === -32002) return { problem: "not_found" };
-  if (messageOf(error).includes("too old to keep plugins")) return { problem: "unsupported" };
-  return { problem: "failed", message: detail ?? messageOf(error) };
+  const msg = messageOf(error);
+  return msg.includes("too old to keep plugins")
+    ? { problem: "unsupported" }
+    : { problem: "failed", message: detail ?? msg };
 };
 
-/**
- * Runs one of the page's actions whose failure is an answer rather than a throw (a connector that will not sign in, a
- * plugin that will not install): what went wrong comes back as `problemOf` words it. `report` is told what came back,
- * whichever it was, once.
- */
 const runAction = async <T extends object, F extends object>(
   act: () => Promise<T>,
   problemOf: (error: unknown) => F,
@@ -186,741 +107,462 @@ const runAction = async <T extends object, F extends object>(
   let answer: T | F;
   try {
     answer = await act();
-  } catch (error) {
-    answer = problemOf(error);
+  } catch (e) {
+    answer = problemOf(e);
   }
   try {
     report?.(answer);
-  } catch {
-    // A report that fails is a count missed, not an action undone: the answer is what the daemon did.
-  }
+  } catch {}
   return answer;
 };
 
-/** The `result` of a plugin event: `ok`, or the word for what went wrong. */
-const pluginResultOf = (answer: object): PluginProblem | "ok" =>
-  "problem" in answer ? (answer as PluginFailure).problem : "ok";
-
-/**
- * What a refusal of the document methods says in the page: the daemon's fixed word for why, in front of its own words
- * (`[conflict_markers] The comments file has merge conflicts`). An error crosses to the page as its message only.
- */
+const plugRes = (a: object): UI.PluginProblem | "ok" =>
+  "problem" in a ? (a as UI.PluginFailure).problem : "ok";
 const withDocReason = async <T>(run: () => Promise<T>): Promise<T> => {
   try {
     return await run();
-  } catch (error) {
-    const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason;
-    if (typeof reason === "string" && error instanceof Error)
-      throw new Error(`[${reason}] ${error.message}`, { cause: error });
-    throw error;
+  } catch (e) {
+    const r = errOf(e).data?.reason;
+    if (typeof r === "string" && e instanceof Error)
+      throw new Error(`[${r}] ${e.message}`, { cause: e });
+    throw e;
   }
 };
 
 export class LocationActions {
-  readonly #runtime: Runtime;
+  readonly #rt: Runtime;
   readonly #watcher: SessionWatcher;
-  /** The environments the person defined: a session is sent the one chosen for it, whole. */
   protected readonly environmentStore: Environments;
-  /** The sign-in waiting for the browser: one at a time, a new one stops it. */
   #signIn: AbortController | undefined;
 
   constructor(runtime: Runtime, watcher: SessionWatcher, environments: Environments) {
-    this.#runtime = runtime;
+    this.#rt = runtime;
     this.#watcher = watcher;
     this.environmentStore = environments;
   }
+  #c = (id: string): CycleClient => this.#rt.connection(id).client;
 
-  // ---- sessions ----
-
-  /** Without an environment nothing can be refused: the answer is the session's id. */
   createSession(
     locationId: string,
-    params: NewSession & { environmentId?: undefined },
+    params: UI.NewSession & { environmentId?: undefined },
   ): Promise<string>;
   createSession(
     locationId: string,
-    params: NewSession,
-  ): Promise<string | { problem: EnvironmentRefusal }>;
+    params: UI.NewSession,
+  ): Promise<string | { problem: UI.EnvironmentRefusal }>;
   async createSession(
-    locationId: string,
-    params: NewSession,
-  ): Promise<string | { problem: EnvironmentRefusal }> {
-    const connection = this.#runtime.connection(locationId);
-    // The environment as it is now: a change made to it later is not this session's (docs/desktop.md "环境").
-    let environment: Environment | undefined;
-    if (params.environmentId !== undefined) {
-      const snapshot = await this.environmentStore.snapshot(params.environmentId);
-      if ("problem" in snapshot) return snapshot;
-      environment = snapshot;
+    loc: string,
+    p: UI.NewSession,
+  ): Promise<string | { problem: UI.EnvironmentRefusal }> {
+    const conn = this.#rt.connection(loc);
+    let environment: UI.Environment | undefined;
+    if (p.environmentId !== undefined) {
+      const snap = await this.environmentStore.snapshot(p.environmentId);
+      if ("problem" in snap) return snap;
+      environment = snap;
     }
-    const { environmentId: _chosen, ...rest } = params;
-    // A worktree is made by the location's daemon (docs/protocol.md §6 "Worktree") only when it declares the capability.
-    if (params.worktree !== undefined && connection.client.capabilities.worktrees !== true)
+    const { environmentId: _chosen, ...rest } = p;
+    if (p.worktree !== undefined && conn.client.capabilities.worktrees !== true)
       throw new Error("This daemon is too old to make a worktree");
-    let sessionId: string;
+    let sid: string;
     try {
-      sessionId = await connection.client.newSession({
-        ...rest,
-        ...(environment !== undefined ? { environment } : {}),
-      });
-    } catch (error) {
-      if ((error as { code?: unknown })?.code === -32000) {
-        this.#runtime.track("agent_auth_required", {
-          agent: agentOf(params.agent ?? ""),
-          location: this.#runtime.kindOf(locationId),
+      sid = await conn.client.newSession({ ...rest, ...(environment ? { environment } : {}) });
+    } catch (e) {
+      if (errOf(e).code === -32000) {
+        this.#rt.track("agent_auth_required", {
+          agent: agentOf(p.agent ?? ""),
+          location: this.#rt.kindOf(loc),
         });
-        const detail = error instanceof Error ? error.message : "Authentication required";
-        const authError = new Error(
-          detail.includes("-32000") ? detail : `Authentication required (-32000): ${detail}`,
+        const d = e instanceof Error ? e.message : "Authentication required";
+        throw Object.assign(
+          new Error(d.includes("-32000") ? d : `Authentication required (-32000): ${d}`),
+          { code: -32000 },
         );
-        (authError as { code?: number }).code = -32000;
-        throw authError;
       }
-      const refused = environmentRefusalOf(error);
-      if (refused !== undefined) return { problem: refused };
-      throw error;
+      const refused = environmentRefusalOf(e);
+      if (refused) return { problem: refused };
+      throw e;
     }
-    // Not in the list until its first message (docs/protocol.md §6): the daemon announces it then, and it is read again.
-    connection.made.set(sessionId, params.cwd);
-    // Its agent is not in the list yet either, and the reports about it (opened, a prompt) need the word for it.
-    connection.madeAgent.set(sessionId, params.agent ?? "");
-    this.#runtime.track("session_created", {
-      agent: agentOf(params.agent ?? ""),
-      location: this.#runtime.kindOf(locationId),
-      configured: Object.keys(params.config ?? {}).length > 0,
-      worktree: params.worktree !== undefined,
+    conn.made.set(sid, p.cwd);
+    conn.madeAgent.set(sid, p.agent ?? "");
+    this.#rt.track("session_created", {
+      agent: agentOf(p.agent ?? ""),
+      location: this.#rt.kindOf(loc),
+      configured: Object.keys(p.config ?? {}).length > 0,
+      worktree: p.worktree !== undefined,
     });
-    return sessionId;
+    return sid;
   }
 
   async prompt(
-    locationId: string,
-    sessionId: string,
-    content: string | PromptBlock[],
-    options: { steer?: boolean; via?: unknown } = {},
+    loc: string,
+    sid: string,
+    content: string | UI.PromptBlock[],
+    o: { steer?: boolean; via?: unknown } = {},
   ): Promise<void> {
     const blocks =
       typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
-    // The page's blocks are the daemon's to check: a block it does not take is refused whole there.
-    await this.#runtime
-      .connection(locationId)
-      .client.prompt(sessionId, blocks as Parameters<CycleClient["prompt"]>[1], {
-        ...(options.steer === true ? { steer: true } : {}),
-        ...(this.#runtime.options.promptSuggestions !== undefined
-          ? { promptSuggestions: this.#runtime.options.promptSuggestions() }
-          : {}),
-      });
-    // How much, never what: the length in three words and the number of images, files and mentions.
-    this.#runtime.track("prompt_sent", {
-      agent: this.#runtime.agentOf(locationId, sessionId),
-      location: this.#runtime.kindOf(locationId),
+    const ps = this.#rt.options.promptSuggestions;
+    await this.#c(loc).prompt(sid, blocks as Parameters<CycleClient["prompt"]>[1], {
+      ...(o.steer === true ? { steer: true } : {}),
+      ...(ps ? { promptSuggestions: ps() } : {}),
+    });
+    const cnt = (t: string) => blocks.filter((b) => b.type === t).length;
+    this.#rt.track("prompt_sent", {
+      agent: this.#rt.agentOf(loc, sid),
+      location: this.#rt.kindOf(loc),
       size: sizeOf(blocks.reduce((n, b) => n + (b.type === "text" ? b.text.length : 0), 0)),
-      images: blocks.filter((b) => b.type === "image").length,
-      files: blocks.filter((b) => b.type === "resource").length,
-      mentions: blocks.filter((b) => b.type === "resource_link").length,
-      steered: options.steer === true,
-      // The page says which key or button; only the dictionary's words are counted, anything else is "other".
-      via: viaOf(options.via),
+      images: cnt("image"),
+      files: cnt("resource"),
+      mentions: cnt("resource_link"),
+      steered: o.steer === true,
+      via: viaOf(o.via),
     });
   }
 
-  async cancel(locationId: string, sessionId: string): Promise<void> {
-    await this.#runtime.connection(locationId).client.cancel(sessionId);
-    this.#runtime.track("prompt_cancelled", {
-      agent: this.#runtime.agentOf(locationId, sessionId),
-    });
+  async cancel(id: string, sid: string): Promise<void> {
+    await this.#c(id).cancel(sid);
+    this.#rt.track("prompt_cancelled", { agent: this.#rt.agentOf(id, sid) });
   }
 
-  async listFolders(locationId: string, path?: string, hidden?: boolean): Promise<FolderListing> {
-    return this.#runtime.connection(locationId).client.listFolders(path, hidden);
-  }
+  listFolders = (id: string, path?: string, hidden?: boolean) =>
+    this.#c(id).listFolders(path, hidden);
+  planUsage = (id: string) => this.#c(id).readPlanUsage();
+  readTrust = (id: string, path: string) => this.#c(id).readTrust(path);
+  setTrust = (id: string, path: string, trusted: boolean) => this.#c(id).setTrust(path, trusted);
+  searchFiles = (id: string, w: { sessionId: string } | { cwd: string }, q: string) =>
+    this.#c(id).searchFiles("sessionId" in w ? w.sessionId : { cwd: w.cwd }, q);
+  listFiles = (id: string, sid: string, path: string) => this.#c(id).listFiles(sid, path);
+  readFile = (id: string, sid: string, path: string, offset?: number, sc?: UI.FileReadScope) =>
+    this.#c(id).readFile(sid, path, offset, sc === "artifact" ? "artifact" : undefined);
+  docRead = (id: string, sid: string, path: string) =>
+    withDocReason(() => this.#c(id).docRead(sid, path));
+  docComment = (
+    id: string,
+    sid: string,
+    c: { path: string; version: string; anchor: UI.DocAnchor; intent: UI.DocIntent; text: string },
+  ) => withDocReason(() => this.#c(id).docComment({ sessionId: sid, ...c }));
+  listTerminals = (id: string, sid: string) => this.#c(id).listTerminals(sid);
 
-  async planUsage(locationId: string): Promise<Record<string, PlanUsage>> {
-    return this.#runtime.connection(locationId).client.readPlanUsage();
-  }
-
-  async readTrust(locationId: string, path: string): Promise<FolderTrust> {
-    return this.#runtime.connection(locationId).client.readTrust(path);
-  }
-
-  async setTrust(locationId: string, path: string, trusted: boolean): Promise<FolderTrust> {
-    return this.#runtime.connection(locationId).client.setTrust(path, trusted);
-  }
-
-  async searchFiles(
-    locationId: string,
-    where: { sessionId: string } | { cwd: string },
-    query: string,
-  ): Promise<FileSearch> {
-    return this.#runtime
-      .connection(locationId)
-      .client.searchFiles("sessionId" in where ? where.sessionId : { cwd: where.cwd }, query);
-  }
-
-  async listFiles(locationId: string, sessionId: string, path: string): Promise<FileListing> {
-    return this.#runtime.connection(locationId).client.listFiles(sessionId, path);
-  }
-
-  async readFile(
-    locationId: string,
-    sessionId: string,
-    path: string,
-    offset?: number,
-    scope?: FileReadScope,
-  ): Promise<FileContent> {
-    return this.#runtime
-      .connection(locationId)
-      .client.readFile(sessionId, path, offset, scope === "artifact" ? "artifact" : undefined);
-  }
-
-  async docRead(locationId: string, sessionId: string, path: string): Promise<DocRead> {
-    return withDocReason(() =>
-      this.#runtime.connection(locationId).client.docRead(sessionId, path),
-    );
-  }
-
-  async docComment(
-    locationId: string,
-    sessionId: string,
-    comment: { path: string; version: string; anchor: DocAnchor; intent: DocIntent; text: string },
-  ): Promise<{ commentId: string }> {
-    return withDocReason(() =>
-      this.#runtime.connection(locationId).client.docComment({ sessionId, ...comment }),
-    );
-  }
-
-  async listTerminals(locationId: string, sessionId: string): Promise<TerminalInfo[]> {
-    return this.#runtime.connection(locationId).client.listTerminals(sessionId);
-  }
-
-  async createTerminal(
-    locationId: string,
-    sessionId: string,
-    cols: number,
-    rows: number,
-    actionId?: unknown,
-  ): Promise<TerminalAttached | { problem: TerminalProblem; message?: string }> {
-    const action = typeof actionId === "string" ? actionId : undefined;
+  createTerminal(id: string, sid: string, cols: number, rows: number, actionId?: unknown) {
+    const act = typeof actionId === "string" ? actionId : undefined;
     return runAction(
-      () =>
-        this.#runtime.connection(locationId).client.createTerminal(sessionId, cols, rows, action),
+      () => this.#c(id).createTerminal(sid, cols, rows, act),
       terminalProblemOf,
-      (answer) => {
-        // Which action, never: only that one ran.
-        if (action !== undefined && !("problem" in answer))
-          this.#runtime.track("environment_action_run", {});
+      (a) => {
+        if (act !== undefined && !("problem" in a)) this.#rt.track("environment_action_run", {});
       },
     );
   }
+  attachTerminal = (id: string, tid: string) => this.#c(id).attachTerminal(tid);
+  detachTerminal = (id: string, tid: string) => this.#c(id).detachTerminal(tid);
+  terminalInput = (id: string, tid: string, data: string) => this.#c(id).terminalInput(tid, data);
+  resizeTerminal = (id: string, tid: string, cols: number, rows: number) =>
+    this.#c(id).resizeTerminal(tid, cols, rows);
+  closeTerminal = (id: string, tid: string) => this.#c(id).closeTerminal(tid);
+  workspaceStatus = (id: string, sid: string) => this.#c(id).workspaceStatus(sid);
+  workspaceFile = (id: string, sid: string, path: string) => this.#c(id).workspaceFile(sid, path);
 
-  async attachTerminal(locationId: string, terminalId: string): Promise<TerminalAttached> {
-    return this.#runtime.connection(locationId).client.attachTerminal(terminalId);
+  async ackReturn(id: string, sid: string, returnId: string): Promise<void> {
+    if (await this.#c(id).ackReturn(sid, returnId)) this.#rt.track("queue_return_restored", {});
   }
+  dequeue = async (id: string, sid: string, qid: string) =>
+    (await this.#c(id).dequeue(sid, qid)) as UI.PromptBlock[];
 
-  async detachTerminal(locationId: string, terminalId: string): Promise<void> {
-    await this.#runtime.connection(locationId).client.detachTerminal(terminalId);
+  async setSessionConfig(id: string, sid: string, configId: string, value: string) {
+    await this.#c(id).setConfig(sid, configId, value);
+    this.#rt.track("session_config_changed", { setting: settingOf(configId) });
   }
-
-  async terminalInput(locationId: string, terminalId: string, data: string): Promise<void> {
-    await this.#runtime.connection(locationId).client.terminalInput(terminalId, data);
+  async renameSession(id: string, sid: string, title: string, where?: unknown) {
+    await this.#c(id).rename(sid, title);
+    this.#rt.track("session_renamed", { where: renameWhereOf(where) });
   }
-
-  async resizeTerminal(
-    locationId: string,
-    terminalId: string,
-    cols: number,
-    rows: number,
-  ): Promise<void> {
-    await this.#runtime.connection(locationId).client.resizeTerminal(terminalId, cols, rows);
+  async dismissBackground(id: string, sid: string, taskIds: string[]): Promise<void> {
+    const count = await this.#c(id).dismissBackground(sid, taskIds);
+    if (count > 0) this.#rt.track("background_dismissed", { count });
   }
-
-  async closeTerminal(locationId: string, terminalId: string): Promise<void> {
-    await this.#runtime.connection(locationId).client.closeTerminal(terminalId);
-  }
-
-  async workspaceStatus(locationId: string, sessionId: string): Promise<WorkspaceStatus> {
-    return this.#runtime.connection(locationId).client.workspaceStatus(sessionId);
-  }
-
-  async workspaceFile(
-    locationId: string,
-    sessionId: string,
-    path: string,
-  ): Promise<WorkspacePatch> {
-    return this.#runtime.connection(locationId).client.workspaceFile(sessionId, path);
-  }
-
-  async ackReturn(locationId: string, sessionId: string, returnId: string): Promise<void> {
-    if (await this.#runtime.connection(locationId).client.ackReturn(sessionId, returnId))
-      this.#runtime.track("queue_return_restored", {});
-  }
-
-  async dequeue(locationId: string, sessionId: string, queueId: string): Promise<PromptBlock[]> {
-    return (await this.#runtime
-      .connection(locationId)
-      .client.dequeue(sessionId, queueId)) as PromptBlock[];
-  }
-
-  async setSessionConfig(locationId: string, sessionId: string, configId: string, value: string) {
-    await this.#runtime.connection(locationId).client.setConfig(sessionId, configId, value);
-    this.#runtime.track("session_config_changed", { setting: settingOf(configId) });
-  }
-
-  /** `where`: what the page says it was edited in; checked here, since the page's word is not trusted. */
-  async renameSession(
-    locationId: string,
-    sessionId: string,
-    title: string,
-    where?: unknown,
-  ): Promise<void> {
-    await this.#runtime.connection(locationId).client.rename(sessionId, title);
-    this.#runtime.track("session_renamed", { where: renameWhereOf(where) });
-  }
-
-  async dismissBackground(locationId: string, sessionId: string, taskIds: string[]): Promise<void> {
-    const count = await this.#runtime
-      .connection(locationId)
-      .client.dismissBackground(sessionId, taskIds);
-    if (count > 0) this.#runtime.track("background_dismissed", { count });
-  }
-
-  /** Stops one sub-agent of a session (CYCL-143); whether it was running in the background is all that is told. */
   async stopSubagent(
-    locationId: string,
-    sessionId: string,
+    id: string,
+    sid: string,
     childId: string,
     background: boolean,
   ): Promise<boolean> {
-    const stopping = await this.#runtime
-      .connection(locationId)
-      .client.stopSubagent(sessionId, childId);
-    // From the page: only a boolean is told, whatever came.
-    if (stopping) this.#runtime.track("subagent_stopped", { background: background === true });
+    const stopping = await this.#c(id).stopSubagent(sid, childId);
+    if (stopping) this.#rt.track("subagent_stopped", { background: background === true });
     return stopping;
   }
-
-  async archiveSession(locationId: string, sessionId: string, archived: boolean): Promise<void> {
-    await this.#runtime.connection(locationId).client.archive(sessionId, archived);
-    this.#runtime.track("session_archived", { archived });
+  async archiveSession(id: string, sid: string, archived: boolean): Promise<void> {
+    await this.#c(id).archive(sid, archived);
+    this.#rt.track("session_archived", { archived });
   }
-
-  /**
-   * The person has seen the session up to what the daemon has now. Never a seq past the log: the row's own
-   * `lastSeq`. A daemon that cannot is not asked.
-   */
-  async markRead(locationId: string, sessionId: string): Promise<void> {
-    const connection = this.#runtime.connection(locationId);
-    // The list as the daemon has it now: a row read before the news came in would say a seq below it.
-    const row = (await this.#watcher.refresh(locationId, connection)).find(
-      (s) => s.sessionId === sessionId,
-    );
-    if (row === undefined) return;
-    await connection.client.markRead(sessionId, row.lastSeq);
+  async markRead(id: string, sid: string): Promise<void> {
+    const conn = this.#rt.connection(id);
+    const row = (await this.#watcher.refresh(id, conn)).find((s) => s.sessionId === sid);
+    if (row) await conn.client.markRead(sid, row.lastSeq);
   }
 
   async deleteSession(
-    locationId: string,
-    sessionId: string,
+    id: string,
+    sid: string,
     discardWorktree?: boolean,
-  ): Promise<{ unsaved: UnsavedWork } | undefined> {
-    const connection = this.#runtime.connection(locationId);
+  ): Promise<{ unsaved: UI.UnsavedWork } | undefined> {
+    const conn = this.#rt.connection(id);
     try {
-      await connection.client.delete(sessionId, {
-        ...(discardWorktree === true ? { discardWorktree: true } : {}),
-      });
-    } catch (error) {
-      // The worktree holds work nothing else has: what would be lost goes to the page, to ask the person.
-      const unsaved = unsavedWorkOf(error);
-      if (unsaved !== undefined) return { unsaved };
-      throw error;
+      await conn.client.delete(sid, discardWorktree === true ? { discardWorktree: true } : {});
+    } catch (e) {
+      const unsaved = unsavedWorkOf(e);
+      if (unsaved) return { unsaved };
+      throw e;
     }
-    this.#watcher.deleted(connection, sessionId);
-    this.#runtime.track("session_deleted", {});
-    if (discardWorktree === true) this.#runtime.track("worktree_discarded", {});
+    this.#watcher.deleted(conn, sid);
+    this.#rt.track("session_deleted", {});
+    if (discardWorktree === true) this.#rt.track("worktree_discarded", {});
     return undefined;
   }
 
-  /** The branches a worktree could start from; null where there is no repository to make one of. */
-  async gitBranches(locationId: string, cwd: string): Promise<GitBranches | null> {
+  async gitBranches(id: string, cwd: string): Promise<UI.GitBranches | null> {
     try {
-      return await this.#runtime.connection(locationId).client.gitBranches(cwd);
-    } catch (error) {
-      if ((error as { data?: { reason?: unknown } })?.data?.reason === "not_a_repository")
-        return null;
-      throw error;
+      return await this.#c(id).gitBranches(cwd);
+    } catch (e) {
+      if (errOf(e).data?.reason === "not_a_repository") return null;
+      throw e;
     }
   }
 
-  // ---- agents ----
-
-  async agents(locationId: string): Promise<AgentInfo[]> {
-    return (await this.#runtime.connection(locationId).client.agents()).agents;
+  agents = async (id: string): Promise<UI.AgentInfo[]> => (await this.#c(id).agents()).agents;
+  agentDefaults = (id: string, agent: string) => this.#c(id).agentDefaults(agent);
+  async setAgentDefaults(id: string, agent: string, config: Record<string, string>) {
+    await this.#c(id).setAgentDefaults(agent, config);
+    this.#rt.track("agent_defaults_saved", { agent: agentOf(agent) });
   }
 
-  async agentDefaults(locationId: string, agent: string): Promise<Record<string, string>> {
-    return this.#runtime.connection(locationId).client.agentDefaults(agent);
-  }
-
-  async setAgentDefaults(
-    locationId: string,
-    agent: string,
-    config: Record<string, string>,
-  ): Promise<void> {
-    await this.#runtime.connection(locationId).client.setAgentDefaults(agent, config);
-    this.#runtime.track("agent_defaults_saved", { agent: agentOf(agent) });
-  }
-
-  // ---- connectors (docs/protocol.md §14) ----
-
-  async listConnectors(locationId: string): Promise<ConnectorInfo[]> {
-    return this.#runtime.connection(locationId).client.listConnectors();
-  }
-
-  async addConnector(locationId: string, draft: ConnectorDraft): Promise<ConnectorAnswer> {
-    return runAction(
-      async () => ({
-        connector: await this.#runtime.connection(locationId).client.addConnector(draft),
-      }),
+  listConnectors = (id: string) => this.#c(id).listConnectors();
+  addConnector = (id: string, draft: UI.ConnectorDraft): Promise<UI.ConnectorAnswer> =>
+    runAction(
+      async () => ({ connector: await this.#c(id).addConnector(draft) }),
       connectorProblemOf,
-      (answer) => {
-        if (!("connector" in answer)) return;
-        const { connector } = answer;
-        this.#runtime.track("connector_added", {
-          transport: connector.transport.type,
-          auth: connector.auth.type,
-          secrets: connector.secrets.headers.length + connector.secrets.env.length,
-        });
+      (a) => {
+        if ("connector" in a) {
+          const c = a.connector;
+          this.#rt.track("connector_added", {
+            transport: c.transport.type,
+            auth: c.auth.type,
+            secrets: c.secrets.headers.length + c.secrets.env.length,
+          });
+        }
       },
     );
-  }
 
-  async updateConnector(
-    locationId: string,
+  updateConnector = (
+    loc: string,
     id: string,
-    change: ConnectorChange,
-  ): Promise<ConnectorAnswer> {
-    const onlyEnabled = Object.keys(change).every((key) => key === "enabled");
+    change: UI.ConnectorChange,
+  ): Promise<UI.ConnectorAnswer> => {
+    const onlyEnabled = Object.keys(change).every((k) => k === "enabled");
     return runAction(
-      async () => ({
-        connector: await this.#runtime
-          .connection(locationId)
-          .client.updateConnector({ id, ...change }),
-      }),
+      async () => ({ connector: await this.#c(loc).updateConnector({ id, ...change }) }),
       connectorProblemOf,
-      (answer) => {
-        if (!("connector" in answer)) return;
-        this.#runtime.track("connector_changed", {
-          change:
+      (a) => {
+        if ("connector" in a) {
+          const kind =
             onlyEnabled && change.enabled !== undefined
               ? change.enabled
                 ? "enabled"
                 : "disabled"
-              : "edited",
-        });
+              : "edited";
+          this.#rt.track("connector_changed", { change: kind });
+        }
       },
     );
-  }
+  };
 
-  async removeConnector(
-    locationId: string,
-    id: string,
-  ): Promise<{ removed: true } | { problem: ConnectorProblem; message?: string }> {
-    let transport: ConnectorInfo["transport"]["type"] | undefined;
+  removeConnector = (loc: string, id: string) => {
+    let transport: UI.ConnectorInfo["transport"]["type"] | undefined;
     return runAction(
       async () => {
-        const client = this.#runtime.connection(locationId).client;
-        transport = (await client.listConnectors()).find((c) => c.id === id)?.transport.type;
-        await client.removeConnector(id);
+        const c = this.#c(loc);
+        transport = (await c.listConnectors()).find((x) => x.id === id)?.transport.type;
+        await c.removeConnector(id);
         return { removed: true as const };
       },
       connectorProblemOf,
-      (answer) => {
-        if ("removed" in answer && transport !== undefined)
-          this.#runtime.track("connector_removed", { transport });
+      (a) => {
+        if ("removed" in a && transport) this.#rt.track("connector_removed", { transport });
       },
     );
-  }
+  };
 
-  // ---- the owner's model providers (docs/protocol.md §10 "自带模型") ----
-
-  async readStorage(locationId: string): Promise<StorageAgent[]> {
-    return this.#runtime.connection(locationId).client.readStorage();
-  }
-
-  async cleanStorage(locationId: string, agent: string): Promise<StorageCleanAnswer> {
-    const answer = await this.#runtime.connection(locationId).client.cleanStorage(agent);
-    this.#runtime.track("storage_cleaned", {
+  readStorage = (id: string) => this.#c(id).readStorage();
+  async cleanStorage(id: string, agent: string): Promise<UI.StorageCleanAnswer> {
+    const ans = await this.#c(id).cleanStorage(agent);
+    this.#rt.track("storage_cleaned", {
       agent: agentOf(agent),
-      result: answer.cleaned ? "ok" : answer.problem,
+      result: ans.cleaned ? "ok" : ans.problem,
     });
-    return answer;
+    return ans;
   }
 
-  async listProviders(locationId: string): Promise<ProvidersRead> {
-    return this.#runtime.connection(locationId).client.listProviders();
-  }
-
-  async providerCatalog(locationId: string, kind: string): Promise<ProviderModel[]> {
-    return this.#runtime.connection(locationId).client.providerCatalog(kind);
-  }
-
-  async saveProvider(locationId: string, draft: ProviderDraft): Promise<ProviderAnswer> {
-    return runAction(
-      async () => ({
-        provider: await this.#runtime.connection(locationId).client.saveProvider(draft),
-      }),
-      providerProblemOf,
-    );
-  }
-
-  async removeProvider(
-    locationId: string,
-    id: string,
-  ): Promise<{ removed: true } | { problem: ProviderProblem; message?: string }> {
-    return runAction(async () => {
-      await this.#runtime.connection(locationId).client.removeProvider(id);
+  listProviders = (id: string) => this.#c(id).listProviders();
+  providerCatalog = (id: string, kind: string) => this.#c(id).providerCatalog(kind);
+  saveProvider = (id: string, draft: UI.ProviderDraft): Promise<UI.ProviderAnswer> =>
+    runAction(async () => ({ provider: await this.#c(id).saveProvider(draft) }), providerProblemOf);
+  removeProvider = (loc: string, id: string) =>
+    runAction(async () => {
+      await this.#c(loc).removeProvider(id);
       return { removed: true as const };
     }, providerProblemOf);
-  }
 
-  // ---- the vault (docs/protocol.md §6 "环境"): the value goes to the daemon and is not logged, kept or tracked here ----
-
-  async listVault(locationId: string): Promise<string[]> {
-    return this.#runtime.connection(locationId).client.listVault();
-  }
-
-  async setVaultItem(locationId: string, key: string, value: string): Promise<VaultAnswer> {
-    return runAction(
+  listVault = (id: string) => this.#c(id).listVault();
+  setVaultItem = (id: string, key: string, value: string): Promise<UI.VaultAnswer> =>
+    runAction(
       async () => {
-        await this.#runtime.connection(locationId).client.setVaultItem(key, value);
+        await this.#c(id).setVaultItem(key, value);
         return { done: true as const };
       },
       vaultProblemOf,
-      (answer) => {
-        if ("done" in answer) this.#runtime.track("vault_item_saved", {});
+      (a) => {
+        if ("done" in a) this.#rt.track("vault_item_saved", {});
       },
     );
-  }
-
-  async removeVaultItem(locationId: string, key: string): Promise<VaultAnswer> {
-    return runAction(
+  removeVaultItem = (id: string, key: string): Promise<UI.VaultAnswer> =>
+    runAction(
       async () => {
-        await this.#runtime.connection(locationId).client.removeVaultItem(key);
+        await this.#c(id).removeVaultItem(key);
         return { done: true as const };
       },
       vaultProblemOf,
-      (answer) => {
-        if ("done" in answer) this.#runtime.track("vault_item_removed", {});
+      (a) => {
+        if ("done" in a) this.#rt.track("vault_item_removed", {});
       },
     );
-  }
 
-  /**
-   * Signs in to a connector: a loopback callback here, the page in the browser, the code to the daemon (which keeps the
-   * PKCE verifier). The code never reaches the page. A sign-in already waiting is stopped first.
-   */
   async authorizeConnector(
-    locationId: string,
+    loc: string,
     id: string,
-  ): Promise<ConnectorAnswer | { cancelled: true }> {
+  ): Promise<UI.ConnectorAnswer | { cancelled: true }> {
     this.#signIn?.abort();
     const signIn = new AbortController();
     this.#signIn = signIn;
     try {
-      return await runAction<ConnectorAnswer | { cancelled: true }, ConnectorAnswer>(
+      return await runAction<UI.ConnectorAnswer | { cancelled: true }, UI.ConnectorAnswer>(
         async () => {
-          const client = this.#runtime.connection(locationId).client;
-          const open = this.#runtime.options.openBrowser;
-          if (open === undefined) throw new Error("This app cannot open a browser");
-          const outcome = await authorizeInBrowser({
-            start: (redirectUri) => client.startConnectorAuth(id, redirectUri),
-            finish: (params) => client.finishConnectorAuth(params),
+          const [c, open, tm] = [
+            this.#c(loc),
+            this.#rt.options.openBrowser,
+            this.#rt.options.authTimeoutMs,
+          ];
+          if (!open) throw new Error("This app cannot open a browser");
+          const out = await authorizeInBrowser({
+            start: (u) => c.startConnectorAuth(id, u),
+            finish: (p) => c.finishConnectorAuth(p),
             open,
             signal: signIn.signal,
-            ...(this.#runtime.options.authTimeoutMs !== undefined
-              ? { timeoutMs: this.#runtime.options.authTimeoutMs }
-              : {}),
+            ...(tm !== undefined ? { timeoutMs: tm } : {}),
           });
-          if (outcome.kind === "cancelled") return { cancelled: true };
-          if (outcome.kind === "refused") return { problem: "auth_rejected" };
-          return { connector: outcome.value };
+          return out.kind === "cancelled"
+            ? { cancelled: true }
+            : out.kind === "refused"
+              ? { problem: "auth_rejected" }
+              : { connector: out.value };
         },
         connectorProblemOf,
-        (answer) =>
-          this.#runtime.track("connector_authorized", {
-            result: "cancelled" in answer ? "cancelled" : "problem" in answer ? "failed" : "ok",
+        (a) =>
+          this.#rt.track("connector_authorized", {
+            result: "cancelled" in a ? "cancelled" : "problem" in a ? "failed" : "ok",
           }),
       );
     } finally {
       if (this.#signIn === signIn) this.#signIn = undefined;
     }
   }
-
-  async cancelConnectorAuth(): Promise<void> {
-    this.#signIn?.abort();
-  }
-
-  async signOutConnector(locationId: string, id: string): Promise<ConnectorAnswer> {
-    return runAction(
-      async () => ({
-        connector: await this.#runtime.connection(locationId).client.clearConnectorAuth(id),
-      }),
+  cancelConnectorAuth = async (): Promise<void> => this.#signIn?.abort();
+  signOutConnector = (loc: string, id: string): Promise<UI.ConnectorAnswer> =>
+    runAction(
+      async () => ({ connector: await this.#c(loc).clearConnectorAuth(id) }),
       connectorProblemOf,
-      (answer) => {
-        if ("connector" in answer) this.#runtime.track("connector_signed_out", {});
+      (a) => {
+        if ("connector" in a) this.#rt.track("connector_signed_out", {});
       },
     );
-  }
 
-  // ---- plugins (docs/protocol.md §15) ----
-
-  listPlugins(
-    locationId: string,
-    agentId: string,
-  ): Promise<{ sources: PluginSourceInfo[]; plugins: PluginInfo[] }> {
-    return this.#runtime.connection(locationId).client.listPlugins(agentId);
-  }
-
-  availablePlugins(
-    locationId: string,
-    query: { agentId: string; sourceId?: string; query?: string; cursor?: string; limit?: number },
-  ): Promise<{ plugins: PluginInfo[]; nextCursor?: string | undefined; total: number }> {
-    return this.#runtime.connection(locationId).client.availablePlugins(query);
-  }
-
-  /** The page asked the person first: a plugin can run code on that machine. */
-  async installPlugin(
-    locationId: string,
-    agentId: string,
+  #plug = <T extends object>(
+    loc: string,
+    act: (c: CycleClient) => Promise<T>,
+    report: (a: T | UI.PluginFailure) => void,
+  ) => runAction(() => act(this.#c(loc)), pluginProblemOf, report);
+  listPlugins = (id: string, agentId: string) => this.#c(id).listPlugins(agentId);
+  availablePlugins = (
     id: string,
-  ): Promise<{ plugin: PluginInfo } | PluginFailure> {
-    return runAction(
-      async () => ({
-        plugin: await this.#runtime.connection(locationId).client.installPlugin(agentId, id),
-      }),
-      pluginProblemOf,
-      (answer) =>
-        this.#runtime.track("plugin_installed", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(answer),
-          servers: "plugin" in answer ? (answer.plugin.servers?.length ?? 0) : 0,
+    q: { agentId: string; sourceId?: string; query?: string; cursor?: string; limit?: number },
+  ) => this.#c(id).availablePlugins(q);
+
+  installPlugin = (loc: string, a: string, id: string) =>
+    this.#plug(
+      loc,
+      async (c) => ({ plugin: await c.installPlugin(a, id) }),
+      (r) =>
+        this.#rt.track("plugin_installed", {
+          agent: agentOf(a),
+          result: plugRes(r),
+          servers: "plugin" in r ? (r.plugin.servers?.length ?? 0) : 0,
         }),
     );
-  }
-
-  async uninstallPlugin(
-    locationId: string,
-    agentId: string,
-    id: string,
-  ): Promise<{ removed: true } | PluginFailure> {
-    return runAction(
-      async () => {
-        await this.#runtime.connection(locationId).client.uninstallPlugin(agentId, id);
+  uninstallPlugin = (loc: string, a: string, id: string) =>
+    this.#plug(
+      loc,
+      async (c) => {
+        await c.uninstallPlugin(a, id);
         return { removed: true as const };
       },
-      pluginProblemOf,
-      (answer) =>
-        this.#runtime.track("plugin_removed", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(answer),
+      (r) => this.#rt.track("plugin_removed", { agent: agentOf(a), result: plugRes(r) }),
+    );
+  updatePlugin = (loc: string, a: string, id: string) =>
+    this.#plug(
+      loc,
+      (c) => c.updatePlugin(a, id),
+      (r) =>
+        this.#rt.track("plugin_updated", {
+          agent: agentOf(a),
+          result: plugRes(r),
+          updated: "updated" in r && r.updated,
         }),
     );
-  }
-
-  async updatePlugin(
-    locationId: string,
-    agentId: string,
-    id: string,
-  ): Promise<{ plugin: PluginInfo; updated: boolean } | PluginFailure> {
-    return runAction(
-      () => this.#runtime.connection(locationId).client.updatePlugin(agentId, id),
-      pluginProblemOf,
-      (answer) =>
-        this.#runtime.track("plugin_updated", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(answer),
-          updated: "updated" in answer && answer.updated,
-        }),
-    );
-  }
-
-  async setPluginEnabled(
-    locationId: string,
-    agentId: string,
-    id: string,
-    enabled: boolean,
-  ): Promise<{ plugin: PluginInfo } | PluginFailure> {
+  setPluginEnabled = (loc: string, a: string, id: string, enabled: boolean) => {
     const on = enabled === true;
-    return runAction(
-      async () => ({
-        plugin: await this.#runtime.connection(locationId).client.setPluginEnabled(agentId, id, on),
-      }),
-      pluginProblemOf,
-      (answer) =>
-        this.#runtime.track("plugin_toggled", {
-          agent: agentOf(agentId),
-          enabled: on,
-          result: pluginResultOf(answer),
+    return this.#plug(
+      loc,
+      async (c) => ({ plugin: await c.setPluginEnabled(a, id, on) }),
+      (r) =>
+        this.#rt.track("plugin_toggled", { agent: agentOf(a), enabled: on, result: plugRes(r) }),
+    );
+  };
+  addPluginSource = (loc: string, a: string, location: string) =>
+    this.#plug(
+      loc,
+      async (c) => ({ source: await c.addPluginSource(a, location) }),
+      (r) =>
+        this.#rt.track("plugin_source_added", {
+          agent: agentOf(a),
+          result: plugRes(r),
+          kind: "source" in r ? r.source.kind : "other",
         }),
     );
-  }
-
-  /** The page asked the person first: what a source lists can be installed and run. */
-  async addPluginSource(
-    locationId: string,
-    agentId: string,
-    location: string,
-  ): Promise<{ source: PluginSourceInfo } | PluginFailure> {
-    return runAction(
-      async () => ({
-        source: await this.#runtime
-          .connection(locationId)
-          .client.addPluginSource(agentId, location),
-      }),
-      pluginProblemOf,
-      (answer) =>
-        this.#runtime.track("plugin_source_added", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(answer),
-          kind: "source" in answer ? answer.source.kind : "other",
-        }),
-    );
-  }
-
-  async removePluginSource(
-    locationId: string,
-    agentId: string,
-    id: string,
-  ): Promise<{ removed: true } | PluginFailure> {
-    return runAction(
-      async () => {
-        await this.#runtime.connection(locationId).client.removePluginSource(agentId, id);
+  removePluginSource = (loc: string, a: string, id: string) =>
+    this.#plug(
+      loc,
+      async (c) => {
+        await c.removePluginSource(a, id);
         return { removed: true as const };
       },
-      pluginProblemOf,
-      (answer) =>
-        this.#runtime.track("plugin_source_removed", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(answer),
-        }),
+      (r) => this.#rt.track("plugin_source_removed", { agent: agentOf(a), result: plugRes(r) }),
     );
-  }
-
-  async refreshPluginSources(
-    locationId: string,
-    agentId: string,
-  ): Promise<{ refreshed: true } | PluginFailure> {
-    return runAction(
-      async () => {
-        await this.#runtime.connection(locationId).client.refreshPluginSources(agentId);
+  refreshPluginSources = (loc: string, a: string) =>
+    this.#plug(
+      loc,
+      async (c) => {
+        await c.refreshPluginSources(a);
         return { refreshed: true as const };
       },
-      pluginProblemOf,
-      (answer) =>
-        this.#runtime.track("plugin_sources_refreshed", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(answer),
-        }),
+      (r) => this.#rt.track("plugin_sources_refreshed", { agent: agentOf(a), result: plugRes(r) }),
     );
-  }
 }

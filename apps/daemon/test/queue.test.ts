@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { appendFile, readdir, readFile } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { CycleErrorCode, QUEUE_LIMIT, type QueueUpdate } from "@cycle/protocol";
-import { blobsDir, indexPath, sessionsDir } from "../src/data-dir.ts";
+import { blobsDir } from "../src/data-dir.ts";
 import { Daemon } from "../src/index.ts";
 import { connectClient, type Seen, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
@@ -113,18 +113,25 @@ for (const cut of ["waiting", "dispatching", "confirmed"] as const) {
       });
       await daemon.close();
       open.length = 0;
-      const path = join(sessionsDir(dir), `${sessionId}.jsonl`);
-      const last = JSON.parse((await readFile(path, "utf8")).trimEnd().split("\n").at(-1) ?? "{}");
+      const db = (await import("../src/db.ts")).CycleDb.open(dir);
+      const last = db.readRecords(sessionId, 0, 10_000).at(-1) ?? {
+        seq: 0,
+        ts: new Date().toISOString(),
+      };
       const entry = { queueId, prompt: text("draft"), ...(held && { hold: "update" }) };
       const data = {
         sessionUpdate: "_cycle/queue_update",
         entries: cut === "waiting" ? [entry] : [],
         ...(cut === "dispatching" && { dispatching: entry }),
       };
-      await appendFile(
-        path,
-        `${JSON.stringify({ seq: last.seq + 1, ts: last.ts, kind: "update", data })}\n`,
+      db.appendRecords(
+        sessionId,
+        [{ seq: last.seq + 1, ts: last.ts, kind: "update", data }],
+        last.seq + 1,
+        last.ts,
+        undefined,
       );
+      db.close();
       const fake = fakeAgent();
       const recovered = await start(fake);
       const next = await connectClient(recovered, { ackReturns: true });
@@ -333,7 +340,9 @@ test("an image in a queued prompt is stored once, beside the log, and not in it"
   await until(() => queueUpdates(c.seen).length === 2, "two snapshots");
   await daemon.close();
   open.length = 0;
-  const log = await readFile(join(sessionsDir(dir), `${sessionId}.jsonl`), "utf8");
+  const db = (await import("../src/db.ts")).CycleDb.open(dir);
+  const log = JSON.stringify(db.readRecords(sessionId, 0, 10_000));
+  db.close();
   expect(log).not.toContain(data);
   expect(log).toContain("cycle/blob");
   expect(await readdir(join(blobsDir(dir), sessionId))).toHaveLength(1);
@@ -348,8 +357,12 @@ test("a queue left by a restart is handed back to the client that attaches, live
   await c.agent.request(methods.agent.session.prompt, { sessionId, prompt: text("first") });
   await c.agent.request(methods.agent.session.prompt, { sessionId, prompt: text("second") });
   await until(() => queueUpdates(c.seen).length === 1, "a snapshot");
-  // The index says there is a queue before the daemon stops: that is how a restart knows to look.
-  expect(JSON.parse(await readFile(indexPath(dir), "utf8")).sessions[sessionId].queued).toBe(true);
+  {
+    const { CycleDb, SessionIndex } = await import("../src/index.ts");
+    const db = CycleDb.open(dir);
+    expect(new SessionIndex(db).get(sessionId)?.queued).toBe(true);
+    db.close();
+  }
   await first.close();
   open.length = 0;
 
@@ -492,10 +505,15 @@ test("a queue left by a restart, with a prompt sent before anyone attaches, is h
   await c.agent.request(methods.agent.session.prompt, { sessionId, prompt: text("first") });
   await c.agent.request(methods.agent.session.prompt, { sessionId, prompt: text("second") });
   await until(() => queueUpdates(c.seen).length === 1, "a snapshot");
-  await waitFor(
-    async () => /"queued":\s*true/.test(await readFile(indexPath(dir), "utf8")),
-    "the index",
-  );
+  await waitFor(async () => {
+    const { CycleDb, SessionIndex } = await import("../src/index.ts");
+    const db = CycleDb.open(dir);
+    try {
+      return new SessionIndex(db).get(sessionId)?.queued === true;
+    } finally {
+      db.close();
+    }
+  }, "the index");
   await first.close();
   open.length = 0;
 

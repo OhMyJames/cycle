@@ -1,7 +1,6 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 import { type LedgerEntry, TaskLedger } from "./task-ledger.ts";
 
-/** In a `subagent_update`'s `_meta`: what the SDK says of the task beyond what ACP has a field for. */
 export const SUBAGENT_META = "cycle/subagent";
 
 type Task = {
@@ -22,9 +21,7 @@ type Task = {
   skip_transcript?: boolean;
 };
 
-/** Tools the SDK uses inside a sub-agent that are not the agent's own work. */
 const INTERNAL_TOOLS: ReadonlySet<string> = new Set(["SubagentHandback"]);
-/** Minimum gap between pure `task_progress` ticks for the same sub-agent: Code Mode loops can fire hundreds per second. */
 export const SUBAGENT_PROGRESS_INTERVAL_MS = 1_000;
 
 type Known = LedgerEntry & {
@@ -37,7 +34,6 @@ type Known = LedgerEntry & {
 
 type Ended = { stopReason: "end_turn" | "cancelled" } | { stopReason: "error"; error: unknown };
 
-/** How a task's end is told as a state: ACP's idle, with the reason it stopped. */
 const endOf = (status: string | undefined, why: string | undefined): Ended | undefined => {
   if (status === "completed") return { stopReason: "end_turn" };
   if (status === "stopped" || status === "killed") return { stopReason: "cancelled" };
@@ -47,24 +43,10 @@ const endOf = (status: string | undefined, why: string | undefined): Ended | und
   return undefined;
 };
 
-/**
- * The SDK's `task_*` messages as ACP `subagent_update`s: a sub-agent the model started (the Agent
- * tool) is announced, reports progress, and ends. Announcement only: the sub-agent's own transcript
- * is not routed, so the child's id is the task's and no client can open it as a session.
- *
- * A task that is not an agent (a background shell, a watcher, a task that is only housekeeping) is
- * not a sub-agent and is left out. Progress is only for a task that was announced.
- */
 export class Subagents {
-  /** The tool call each announced task came from: later messages do not always say. Only a background one is listed. */
   readonly #known = new TaskLedger<Known>((task) => task.background);
 
-  /**
-   * The task each Agent call began, kept after the task ends: a sub-agent's last messages can come after its end is
-   * told, and its messages name the call (`parent_tool_use_id`), not the task (CYCL-134).
-   */
   readonly #byCall = new Map<string, string>();
-  /** Every task announced to the client. Only those may have a conversation: ACP announces a child before its updates. */
   readonly #announced = new Set<string>();
   readonly #now: () => number;
   readonly #progressIntervalMs: number;
@@ -74,17 +56,14 @@ export class Subagents {
     this.#progressIntervalMs = options.progressIntervalMs ?? SUBAGENT_PROGRESS_INTERVAL_MS;
   }
 
-  /** The announced sub-agent that the Agent call `toolCallId` started. */
   childOf(toolCallId: string): string | undefined {
     return this.#byCall.get(toolCallId);
   }
 
-  /** Whether `id` is a sub-agent the client was told of. */
   announced(id: string): boolean {
     return this.#announced.has(id);
   }
 
-  /** Whether `id` is a sub-agent that was announced and has not ended: one that can be stopped (CYCL-143). */
   running(id: string): boolean {
     return this.#known.has(id);
   }
@@ -93,7 +72,6 @@ export class Subagents {
     return this.#known.some((task) => task.background);
   }
 
-  /** The SDK sends a replacement list, even between prompts. Absence gives no stop reason. */
   reconcile(tasks: readonly Task[]): SessionUpdate[] {
     return this.#known.reconcile(
       tasks,
@@ -125,7 +103,6 @@ export class Subagents {
       this.#announced.add(task.task_id);
       const call = task.tool_use_id ?? previous?.toolCallId;
       if (call !== undefined) this.#byCall.set(call, task.task_id);
-      // It can be stopped alone (ACP v2 `capabilities.cancel`, CYCL-143): the SDK's `stopTask`.
       return {
         ...this.#make(task, { state: "running" }, task.description),
         capabilities: { cancel: {} },
@@ -185,7 +162,6 @@ export class Subagents {
         known.unknown = false;
       }
       if (patch.description !== undefined) known.description = patch.description;
-      // A task that moves to the background later says so here, and nowhere else (SDK: `task_updated`).
       if (
         end === undefined &&
         patch.description === undefined &&
@@ -206,7 +182,6 @@ export class Subagents {
     return undefined;
   }
 
-  /** The process is gone: the sub-agents that were running are over. */
   endAll(): SessionUpdate[] {
     return this.#known
       .endAll()
@@ -221,7 +196,6 @@ export class Subagents {
     if (task.is_backgrounded !== undefined) meta.background = task.is_backgrounded;
     if (task.parent_task_id !== undefined) meta.parentId = task.parent_task_id;
     if (task.summary !== undefined && task.status === undefined) meta.summary = task.summary;
-    // The SDK's own hand-back at a sub-agent's end is not a tool it used (seen with a real model).
     if (task.last_tool_name !== undefined && !INTERNAL_TOOLS.has(task.last_tool_name))
       meta.lastTool = task.last_tool_name;
     if (task.usage !== undefined) {

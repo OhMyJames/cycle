@@ -12,8 +12,8 @@ import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { methods, type SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
+import { codexHarness } from "@cycle/harness-codex";
 import { applyUpdate, emptyConversation } from "../../../../packages/ui/src/model/index.ts";
-import { codexHarness } from "../../src/codex-agent.ts";
 import { ConfigSchema } from "../../src/config.ts";
 import { Daemon } from "../../src/index.ts";
 import { connectClient, until } from "../client.ts";
@@ -28,13 +28,11 @@ beforeAll(async () => {
 });
 afterAll(() => rm(root, { recursive: true, force: true }));
 
-/** Codex as the daemon defines it, with this checkout's `cycle` as the adapter's command. */
 const codex = (dataDir: string) =>
   codexHarness.definition({
     config: ConfigSchema.parse({}),
     dataDir,
     inherited: { PATH: "/usr/bin:/bin" },
-    self: [process.execPath, main],
   });
 const say = (text: string) => [{ type: "text" as const, text }];
 const ended = (seen: { update: SessionUpdate }[]) =>

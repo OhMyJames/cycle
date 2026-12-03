@@ -2,7 +2,7 @@
 // (integration.ts) uses it, and the tests call it directly.
 //
 // Every suite runs every time. The original six together took about 35 s on CI, so choosing among them by what a change
-// touched would save less than it costs to keep the rules that choose right (see docs/testing.md).
+// touched would save less than it costs to keep the rules that choose right.
 
 export type Group = "agents" | "shell";
 export const groups: Group[] = ["agents", "shell"];

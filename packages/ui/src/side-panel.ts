@@ -1,17 +1,9 @@
 import { browserStorage, type DraftStorage } from "./draft.ts";
 import { listenerSet } from "./listeners.ts";
 
-/**
- * The kinds of tab the panel keeps. Overview, Files, Diff and Browser are views of the session, one of each at most, and
- * the id of each is its kind. Browser is not in the strip of a panel that never had one (CLOSED): it is added when shown. A fixed word: the analytics name it.
- */
 export const PANEL_TABS = ["overview", "files", "diff", "browser"] as const;
 export type PanelTabKind = (typeof PANEL_TABS)[number];
 
-/**
- * A tab of the panel: one of the kinds above, or a terminal (CYCL-98), `terminal:` and its id. Terminal tabs are not
- * kept here: they are the session's terminals, as the daemon lists them. Only which one was shown is.
- */
 export type PanelTabId = PanelTabKind | `terminal:${string}`;
 
 export type SidePanelState = {
@@ -20,47 +12,37 @@ export type SidePanelState = {
   readonly active: PanelTabId;
 };
 
-/**
- * A session whose panel was never opened: closed, with its views in the strip for when it is, the Overview first. A tab
- * is one press away, since the session's header has only the panel's own button.
- */
 export const CLOSED: SidePanelState = {
   open: false,
   tabs: ["overview", "files", "diff"],
   active: "overview",
 };
 
-/** How many sessions' panels are remembered: the ones used last. */
 export const REMEMBERED = 200;
 
 const KEY = "cycle:side-panel";
 
-/** One of the kinds the panel keeps (not a terminal). */
 export const isTab = (value: unknown): value is PanelTabKind =>
   typeof value === "string" && (PANEL_TABS as readonly string[]).includes(value);
 
 const isTerminalTab = (value: unknown): value is `terminal:${string}` =>
   typeof value === "string" && /^terminal:.{1,200}$/.test(value);
 
-/** The tab shown: the one asked for if the panel has it (or it is a terminal's), else the panel's first, else Overview. */
 const shownOf = (tabs: readonly PanelTabKind[], active: unknown): PanelTabId =>
   (isTab(active) && tabs.includes(active)) || isTerminalTab(active)
     ? active
     : (tabs[0] ?? "overview");
 
-/** What storage held, as a state: anything not understood (an old tab kind, a hand-edited value) is left out. */
 const parse = (value: unknown): SidePanelState | undefined => {
   if (typeof value !== "object" || value === null) return undefined;
   const v = value as { open?: unknown; tabs?: unknown; active?: unknown };
   if (!Array.isArray(v.tabs)) return undefined;
-  // None is a state too: every view closed, the session's terminals the only tabs.
   const tabs = [...new Set(v.tabs.filter(isTab))];
   return { open: v.open === true, tabs, active: shownOf(tabs, v.active) };
 };
 
 export class SidePanelStore {
   readonly #storage: DraftStorage | undefined;
-  /** Oldest first: a Map keeps the order things were put in, and a change puts its session last. */
   #states: Map<string, SidePanelState> | undefined;
   readonly #listeners = listenerSet();
 
@@ -83,9 +65,7 @@ export class SidePanelStore {
           if (state !== undefined) states.set(entry[0], state);
         }
       }
-    } catch {
-      // Unreadable: every panel starts closed, and the next change writes over it.
-    }
+    } catch {}
     this.#states = states;
     return states;
   }
@@ -95,16 +75,13 @@ export class SidePanelStore {
       const states = this.#all();
       if (states.size === 0) this.#storage?.removeItem(KEY);
       else this.#storage?.setItem(KEY, JSON.stringify([...states]));
-    } catch {
-      // Full, or not allowed: the panels are remembered until the window closes.
-    }
+    } catch {}
   }
 
   #changed(): void {
     this.#listeners.emit();
   }
 
-  /** The panel of a session (`locationId:sessionId`). The same object until it changes, so that it can be watched. */
   get(key: string): SidePanelState {
     return this.#all().get(key) ?? CLOSED;
   }
@@ -121,17 +98,12 @@ export class SidePanelStore {
     this.#changed();
   }
 
-  /** Opens or closes a session's panel; opening it shows what it showed last. */
   setOpen(key: string, open: boolean): void {
     const old = this.get(key);
     if (old.open === open) return;
     this.#put(key, { ...old, open });
   }
 
-  /**
-   * Shows a tab of a session's panel, adding it if the panel does not have it, and opens the panel. A terminal's tab is
-   * the terminal's: only that it is the one shown is kept.
-   */
   show(key: string, tab: PanelTabId): void {
     const old = this.get(key);
     if (old.open && old.active === tab) return;
@@ -139,30 +111,20 @@ export class SidePanelStore {
     this.#put(key, { open: true, tabs, active: tab });
   }
 
-  /**
-   * Closes a view's tab. `next` is the tab shown in its place when it was the one shown: the strip's, which has the
-   * session's terminals too, so the caller says it. A tab that is put back (`show`) goes to the strip's end.
-   */
   close(key: string, tab: PanelTabKind, next?: PanelTabId): void {
     const old = this.get(key);
     if (!old.tabs.includes(tab)) return;
     const tabs = old.tabs.filter((x) => x !== tab);
-    // The same rule a restart reads it back by: the tab shown is one the panel still has.
     const active = shownOf(tabs, old.active === tab ? next : old.active);
     this.#put(key, { open: old.open, tabs, active });
   }
 
-  /**
-   * A panel left with no view (each closed while a terminal was its tab) whose terminals have gone too starts again
-   * from its views: the strip draws them, and before one of them is shown or closed they are the panel's again.
-   */
   restore(key: string): void {
     const old = this.get(key);
     if (old.tabs.length > 0) return;
     this.#put(key, { ...old, tabs: CLOSED.tabs });
   }
 
-  /** A session that is gone (deleted): its panel is forgotten too. */
   forget(key: string): void {
     const states = this.#all();
     if (!states.delete(key)) return;
@@ -170,7 +132,6 @@ export class SidePanelStore {
     this.#changed();
   }
 
-  /** Every panel of a location that was removed. Its id has no colon, so the prefix names its sessions only. */
   forgetLocation(locationId: string): void {
     const states = this.#all();
     const prefix = `${locationId}:`;

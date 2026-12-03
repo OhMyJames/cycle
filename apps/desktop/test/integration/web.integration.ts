@@ -2,6 +2,7 @@
 // and behind it the real ConnectionManager, the real daemon (started by `proxy`), the Claude adapter, the real Agent
 // SDK and a mock API (test/web/web-app.ts). No window is opened, on any system, so it takes nobody's focus.
 // Run with `bun run build` and then this file in apps/desktop, or `bun run test:integration web` at the root.
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -12,7 +13,7 @@ import {
   textReply,
   toolReply,
 } from "../../../../harness/claude/test/integration/mock-anthropic.ts";
-import { ensureHomeKeychain } from "../../../daemon/src/home-keychain.ts";
+import { ensureHomeKeychain } from "../../../../packages/harness/src/home-keychain.ts";
 import { built, startWebApp, until } from "../web/web-app.ts";
 
 const daemonMain = join(new URL("../..", import.meta.url).pathname, "../daemon/src/main.ts");
@@ -218,8 +219,14 @@ test.skipIf(!built)(
       expect(await page.evaluate(() => document.documentElement.lang)).toBe("zh-CN");
 
       // The folder was trusted in the dialog: on record in the daemon, and where Claude looks for it.
-      const trusted = JSON.parse(await readFile(join(data, "trust.json"), "utf8"));
-      expect(Object.values(trusted.folders)).toEqual([true]);
+      const db = new Database(join(data, "cycle.db"), { readonly: true });
+      const rows = db
+        .query<{ value_json: string }, []>(
+          "SELECT value_json FROM kv_state WHERE namespace = 'folder_trust'",
+        )
+        .all();
+      db.close();
+      expect(rows.map((r) => JSON.parse(r.value_json))).toEqual([true]);
       const claudeJson = JSON.parse(await readFile(join(root, "claude", ".claude.json"), "utf8"));
       expect(claudeJson.projects[cwd]?.hasTrustDialogAccepted).toBe(true);
     } finally {

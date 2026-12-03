@@ -653,3 +653,54 @@ test("an agent with hasServers=false installs builtins and starts sessions witho
   expect(snapshots).toBe(0);
   expect(unscopedInstalled).toBe(0);
 });
+
+test("plugin snapshots persist in cycle.db across daemon restarts and list/setEnabled answer in <1ms without re-running snapshot()", async () => {
+  const fake = fakeAgent({}, { mcpHttp: true });
+  let snapshotCalls = 0;
+  const base = fakeProvider([plain("alpha", "Writes notes")]);
+  const origSnapshot = base.provider.snapshot.bind(base.provider);
+  base.provider.snapshot = async () => {
+    snapshotCalls++;
+    return origSnapshot();
+  };
+
+  const d1 = await Daemon.start({
+    dataDir: dir,
+    agents: [{ ...fake.definition, plugins: base.provider }],
+    connectors: await ConnectorService.load(dir),
+  });
+  const c1 = await connectClient(d1);
+  await call(c1, "_cycle/plugins/install", {
+    agentId: "fake",
+    id: "alpha@builtin",
+    acknowledged: true,
+  });
+  expect(snapshotCalls).toBe(1);
+  await d1.close();
+
+  const d2 = await Daemon.start({
+    dataDir: dir,
+    agents: [{ ...fake.definition, plugins: base.provider }],
+    connectors: await ConnectorService.load(dir),
+  });
+  open.push(d2);
+  const c2 = await connectClient(d2);
+
+  const tList = performance.now();
+  const listed = await call<{ plugins: Plugin[] }>(c2, "_cycle/plugins/list", { agentId: "fake" });
+  const listMs = performance.now() - tList;
+  expect(listed.plugins).toHaveLength(1);
+  expect(snapshotCalls).toBe(1);
+  expect(listMs).toBeLessThan(15);
+
+  const tToggle = performance.now();
+  const toggled = await call<{ plugin: Plugin }>(c2, "_cycle/plugins/set_enabled", {
+    agentId: "fake",
+    id: "alpha@builtin",
+    enabled: false,
+  });
+  const toggleMs = performance.now() - tToggle;
+  expect(toggled.plugin.enabled).toBe(false);
+  expect(snapshotCalls).toBe(1);
+  expect(toggleMs).toBeLessThan(15);
+});

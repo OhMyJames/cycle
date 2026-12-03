@@ -1,28 +1,20 @@
-// Ported whole from Cycle v2 (packages/ui/src/loader/paint.ts), by the owner's decision for CYCL-215; see index.ts.
 import { CORE_INDEX, type Frame } from "./engine.ts";
 import { at } from "./sample.ts";
 import { CENTER, DOTS, OPK, SCENE_NAMES, SCENES, type SceneName, SLOTS } from "./scenes.ts";
 
 const NS = "http://www.w3.org/2000/svg";
 
-/** What a picture of the loader is drawn on: the circles and guide lines inside one <svg>. */
 export interface Canvas {
   root: SVGGElement;
   layer: SVGGElement;
-  /** The dots, then the core (CORE_INDEX). */
   circles: SVGCircleElement[];
   guides: Record<SceneName, SVGGElement>;
-  /** The order the circles are in now, so that the nodes are only moved when it changes. */
   order: string;
 }
 
 const make = <K extends keyof SVGElementTagNameMap>(tag: K): SVGElementTagNameMap[K] =>
   document.createElementNS(NS, tag);
 
-/**
- * Builds the loader in `svg` (which has the 100 × 100 viewBox and its color from the page; the dots and the guide lines
- * take that color) and nothing else: it has no timer and no state of its own.
- */
 export function mount(svg: SVGSVGElement): Canvas {
   const root = make("g");
   const guideLayer = make("g");
@@ -55,7 +47,6 @@ export function mount(svg: SVGSVGElement): Canvas {
   for (let n = 0; n < SLOTS * DOTS; n++) {
     const circle = make("circle");
     circle.setAttribute("fill", "currentColor");
-    // As the brand's loader has it: the dot's own opacity steps are in its fill, and the frame brings the rest.
     circle.setAttribute("fill-opacity", String(at(OPK, n % DOTS)));
     circle.dataset.dot = String(n % DOTS);
     circles.push(circle);
@@ -70,12 +61,10 @@ export function mount(svg: SVGSVGElement): Canvas {
   return { root, layer, circles, guides, order: "" };
 }
 
-/** Takes the loader out of `svg` again. */
 export function unmount(svg: SVGSVGElement): void {
   svg.replaceChildren();
 }
 
-/** Draws a frame: writes what changed in it into the circles, and moves them when the drawing order changed. */
 export function paint(canvas: Canvas, frame: Frame): void {
   frame.dots.forEach((dot, n) => {
     const circle = at(canvas.circles, n);

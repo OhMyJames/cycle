@@ -4,11 +4,6 @@ import { useI18n } from "./i18n.tsx";
 import { CloseIcon } from "./icons.tsx";
 import { Tip } from "./tip.tsx";
 
-/**
- * Something about the whole app, not the page: an update, a daemon this app cannot use or that wants updating, the
- * account, what is counted. A small card at the foot of the sidebar, over its footer: the icon in its tone, what is the
- * matter in a few lines, then what can be done. What is about the open session is said under its title (notice-line.tsx).
- */
 export function AppNotice({
   tone,
   icon,
@@ -23,16 +18,11 @@ export function AppNotice({
   tone: "info" | "warning" | "error";
   icon?: ReactNode;
   text: string;
-  /** Under way (downloading, installing): the icon turns. */
   busy?: boolean;
-  /** A command to run by hand, shown whole and selected with one click. */
   command?: string | undefined;
-  /** What the command is for, as its title. */
   commandLabel?: string | undefined;
-  /** Buttons, the one that does it last. */
   actions?: ReactNode;
   onDismiss?: (() => void) | undefined;
-  /** The close button's name: "Dismiss" unless putting it off has a better word ("Later"). */
   dismissLabel?: string | undefined;
 }) {
   const { t } = useI18n();

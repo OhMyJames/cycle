@@ -1,21 +1,6 @@
 # 产品埋点(用户行为统计)
 
-状态:已实现。验证日期 2026-11-19。
-
 目的:知道 Cycle 的功能有没有人用、怎么用、哪里出问题,用来改产品。**只记录"做了什么",不记录"内容是什么"。**
-
-## 它怎么工作
-
-```
-页面(渲染进程) ──track(事件, 属性)──▶ 主进程 app.ts ─┐
-                                                      ├─▶ Analytics.track ──校验字典──▶ PostHog(posthog-node)
-ConnectionManager(会话、工作位置、权限的动作) ────────┘
-```
-
-- 事件在**主进程**发出,不在页面里、不在 daemon 里。页面只能报它自己才看得到的事件(`UI_EVENTS`),其余的页面伪造不了。daemon 不出网。
-- `packages/analytics` 不依赖 Electron、文件和环境变量:`events.ts`(字典)、`client.ts`(校验、开关)、`posthog.ts`(唯一导入 `posthog-node` 的文件)。页面只能导入 `@cycle/analytics/events` 的类型,不能导入 PostHog(`scripts/boundaries.ts` 检查)。
-- `apps/desktop/src/main/analytics.ts` 把它接到应用:匿名 id、开关的持久化、密钥从哪来。
-- `track` 永远不抛错、不等待;网络断了不影响应用。退出时最多等 2 秒把没发的发出去。
 
 ## 隐私规则(红线)
 
@@ -40,8 +25,6 @@ ConnectionManager(会话、工作位置、权限的动作) ───────
 ## 事件字典
 
 每一行对应 `packages/analytics/src/events.ts` 里的一个事件(门禁检查两边一致)。公共属性:`app_version`、`platform`、`arch`,以及每次启动一个随机的 `$session_id`。
-
-**2026-11-24 改名**(以前叫"环境"的东西改叫工作位置,见 [desktop.md](desktop.md)"工作位置、workspace 与侧栏"):从这个日期的版本起,事件 `environment_saved` → `location_saved`、`environment_removed` → `location_removed`、`environment_connection` → `location_connection`;`app_launched` 的属性 `remote_environments` → `remote_locations`;`session_created`、`agent_auth_required`、`session_opened`、`prompt_sent`、`agent_runtime_settings_saved`、`agent_auth_started`、`agent_auth_completed`、`agent_signed_out`、`harness_settings_shown` 的属性 `environment` → `location`(值不变,`local`/`remote`);`settings_section_shown` 的 `section` 值 `environments` → `locations`;`panel_opened` 的 `panel` 值 `add_environment`/`edit_environment`/`remove_environment` → `add_location`/`edit_location`/`remove_location`。看板要同时认新旧两个名字。以后 `environment_*` 这类名字指可复用的准备配置(desktop.md"工作位置与环境"),和旧数据不是一回事。`environment_saved`、`environment_removed` 不再用来指环境:旧版本的应用还在发它们,指的是保存、删除工作位置,所以这两个名字以后只表示旧版本发来的工作位置事件;保存、删除环境是新的 `environment_config_saved`、`environment_config_removed`,另有 `environment_chosen`、`environment_action_run`;`settings_section_shown` 的 `environments` 指新的环境分区。
 
 | 事件                                 | 何时                                                                                                                                               | 属性                                                                                                                                                                                                                                                                          | 发出处                                                                                               |
 | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |

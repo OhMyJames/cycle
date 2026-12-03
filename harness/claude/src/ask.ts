@@ -1,8 +1,3 @@
-/**
- * Claude's `AskUserQuestion` tool as an ACP form, and the answer back. The tool
- * takes 1 to 4 questions, each with 2 to 4 options and a flag for choosing several; its result is
- * `answers`: the question's text to the chosen label, several joined by commas.
- */
 export type Question = {
   question: string;
   header?: string;
@@ -12,7 +7,6 @@ export type Question = {
 
 const keyOf = (index: number) => `q${index}`;
 const otherKeyOf = (index: number) => `q${index}_other`;
-/** What a person may write for "Other". A limit, so that a form cannot carry a document. */
 const OTHER_MAX = 2000;
 
 export const questionsOf = (input: Record<string, unknown>): Question[] | undefined => {
@@ -23,7 +17,6 @@ export const questionsOf = (input: Record<string, unknown>): Question[] | undefi
     if (typeof q?.question !== "string" || !Array.isArray(q.options) || q.options.length === 0) {
       return undefined;
     }
-    // The answers are keyed by the question's text: two the same would be one answer.
     if (texts.has(q.question)) return undefined;
     texts.add(q.question);
     for (const option of q.options) {
@@ -55,8 +48,6 @@ export const formOf = (questions: readonly Question[]) => {
             description: q.question,
             oneOf: options,
           };
-    // The tool always lets a person answer in their own words. A flat form cannot say "one of
-    // these or free text" in one field, so the free text is its own optional field.
     properties[otherKeyOf(index)] = {
       type: "string",
       title: "Other",
@@ -74,10 +65,6 @@ export const formOf = (questions: readonly Question[]) => {
   };
 };
 
-/**
- * The tool's `answers` from what the form came back with. A question left unanswered is left out.
- * A written answer replaces a single choice, and is one more label of a multiple choice.
- */
 export const answersOf = (
   questions: readonly Question[],
   content: Record<string, unknown> | null | undefined,

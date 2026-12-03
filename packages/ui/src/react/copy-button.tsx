@@ -4,23 +4,15 @@ import { CheckIcon, CopyIcon } from "./icons.tsx";
 import { useOptionalAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 
-/** How long the check and "Copied" stay after a press. */
 const COPIED_MS = 1500;
 
-/**
- * An icon that copies some text, through main (the page has no clipboard of its own). After a press it is a check for a
- * moment and its name says "Copied", or why it did not: said to a screen reader as well, without a toast. Without a store
- * (a preview drawn outside the app) there is nowhere to copy to, and it is not drawn.
- */
 export function CopyButton({
   label,
   text,
   onCopied,
   slot,
 }: {
-  /** What a press does, like "Copy the reply": the button's name. */
   label: string;
-  /** Read at the press, so a long text is not gathered on every render. */
   text: () => string;
   onCopied?: () => void;
   slot: string;

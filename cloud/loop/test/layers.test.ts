@@ -15,11 +15,10 @@ test("the interface adds the browser tests", () => {
 
 test("the protocol, daemon, harness and desktop core add the integration tests", () => {
   for (const file of [
-    "docs/protocol.md",
     "packages/protocol/src/a.ts",
     "apps/daemon/src/a.ts",
     "harness/agy/src/a.ts",
-    "packages/command-permissions/src/index.ts",
+    "packages/harness/src/command-permissions.ts",
     "apps/desktop/src/main/a.ts",
   ]) {
     expect(names([file])).toEqual(["check", "test:integration"]);

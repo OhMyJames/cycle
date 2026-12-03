@@ -1,7 +1,3 @@
-/**
- * `items` mapped by `each`, at most `limit` at a time, the results in the items' order. The first failure is the
- * whole call's: nothing more is started after it, and what is already running is not stopped, its result dropped.
- */
 export const mapBounded = async <T, R>(
   items: readonly T[],
   limit: number,

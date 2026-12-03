@@ -7,10 +7,6 @@ import { MarkdownFrame, markdownProps, SafeLink } from "./markdown.tsx";
 
 type Hast = { position?: { start: { offset?: number }; end: { offset?: number } } };
 
-/**
- * A link, with the place it has in the source. Streamdown's own pieces keep what the document marks them with, but
- * `SafeLink` draws only the words and the address, so the mark is put on what it is drawn in.
- */
 function DocLink({ node, ...props }: ComponentProps<typeof SafeLink> & { node?: Hast }) {
   const from = node?.position?.start.offset;
   const to = node?.position?.end.offset;
@@ -23,12 +19,6 @@ function DocLink({ node, ...props }: ComponentProps<typeof SafeLink> & { node?: 
   );
 }
 
-/**
- * A Markdown document drawn whole, for commenting on (docs/protocol.md §8 "文档批注"): the same safety rules and the same
- * look as a reply (`markdownProps`), and every element that has a place in the source says where (`docPositions`, after
- * the steps that clean the HTML). Drawn whole and not in blocks because a block counts its places from its own start.
- * `root` is the element a selection is taken back to the source from.
- */
 export function DocMarkdown({ source, root }: { source: string; root?: Ref<HTMLDivElement> }) {
   const theme = useSyncExternalStore(codeTheme.subscribe, codeTheme.get, codeTheme.get);
   const props = useMemo(() => {

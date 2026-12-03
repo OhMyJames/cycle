@@ -3,16 +3,13 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { LogRecord, LogStore, NewRecord, ReadRange, SessionLog } from "./types.ts";
 
-/** The bytes of attachments live beside the log, not in it. */
 export const BLOB_META = "cycle/blob";
 export const BLOB_MISSING_META = "cycle/blobMissing";
-/** base64 shorter than this stays in the log: a file for a few KB is not worth it. */
 export const BLOB_MIN_CHARS = 16 * 1024;
 
 const HASH = /^[0-9a-f]{64}$/;
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_DEPTH = 12;
-/** Blobs written by this process stay in memory (up to this much) so a live broadcast need not read them back. */
 const RECENT_CHARS = 24 * 1024 * 1024;
 
 type Recent = { held: Map<string, string>; chars: number };
@@ -21,14 +18,12 @@ type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** The field of `value` that holds attachment bytes, if it is an image block or an embedded resource. */
 const fieldOf = (value: Json): "data" | "blob" | undefined => {
   if (value.type === "image" && typeof value.data === "string") return "data";
   if (typeof value.uri === "string" && typeof value.blob === "string") return "blob";
   return undefined;
 };
 
-/** A copy of `value` with `change` applied to every object that has attachment bytes or a reference. */
 const rewrite = async (
   value: unknown,
   change: (object: Json) => Promise<Json | undefined>,
@@ -57,7 +52,6 @@ const rewrite = async (
   return result;
 };
 
-/** Whether `test` holds for some object inside `value`: a look, with nothing awaited and nothing copied. */
 const any = (value: unknown, test: (object: Json) => boolean, depth = 0): boolean => {
   if (depth > MAX_DEPTH) return false;
   if (Array.isArray(value)) return value.some((item) => any(item, test, depth + 1));
@@ -108,14 +102,12 @@ class BlobSessionLog implements SessionLog {
     const sha256 = createHash("sha256").update(text).digest("hex");
     await mkdir(this.#dir, { recursive: true, mode: 0o700 });
     const path = join(this.#dir, sha256);
-    // The same bytes again (one picture attached twice) are already there.
     if (
       !(await stat(path).then(
         () => true,
         () => false,
       ))
     ) {
-      // A name of its own: two of the same bytes at once must not share a temporary file.
       const temporary = `${path}.${randomUUID()}.tmp`;
       await writeFile(temporary, text, { mode: 0o600 });
       await rename(temporary, path);
@@ -125,15 +117,12 @@ class BlobSessionLog implements SessionLog {
   }
 
   append(record: NewRecord): Promise<LogRecord> {
-    // One at a time, in the order called: storing a blob is asynchronous, and seq must follow the
-    // callers' order (and a close must wait for what was already asked).
     const run = this.#queue.then(() => this.#append(record));
     this.#queue = run.catch(() => undefined);
     return run;
   }
 
   async #append(record: NewRecord): Promise<LogRecord> {
-    // Most records (a streamed word) have nothing in them to move: no walk, no awaits.
     if (
       !any(record.data, (object) => {
         const field = fieldOf(object);
@@ -142,7 +131,6 @@ class BlobSessionLog implements SessionLog {
     ) {
       return this.#inner.append(record);
     }
-    // Written before the line that points to it.
     const data = await rewrite(record.data, async (object) => {
       const field = fieldOf(object);
       if (field === undefined) return undefined;
@@ -165,7 +153,6 @@ class BlobSessionLog implements SessionLog {
     );
   }
 
-  /** The record with each reference replaced by its bytes. A record with no reference is returned as it is. */
   async #restore(record: LogRecord): Promise<LogRecord> {
     if (!any(record.data, (object) => isObject(object._meta) && BLOB_META in object._meta)) {
       return record;
@@ -196,7 +183,6 @@ class BlobSessionLog implements SessionLog {
   }
 
   subscribe(listener: (record: LogRecord) => void): () => void {
-    // Restoring is asynchronous; a chain keeps the calls in seq order.
     let chain: Promise<unknown> = Promise.resolve();
     let live = true;
     const stop = this.#inner.subscribe((record) => {
@@ -227,16 +213,11 @@ class BlobSessionLog implements SessionLog {
   }
 }
 
-/**
- * Keeps attachment bytes out of a session's log. Wraps any store: the log it opens
- * writes references and reads bytes.
- */
 export class BlobLogStore implements LogStore {
   readonly #inner: LogStore;
   readonly #dir: string;
   readonly #recent: Recent = { held: new Map(), chars: 0 };
 
-  /** `dir`: the directory that holds one directory of blobs for each session. */
   constructor(inner: LogStore, dir: string) {
     this.#inner = inner;
     this.#dir = dir;

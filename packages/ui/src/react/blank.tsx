@@ -1,7 +1,3 @@
-// A new session before its first message (docs/protocol.md §6): where it runs and with which agent are chosen here, the
-// first message is written in the box below, and sending it is what makes the session. Until then nothing of it is in
-// the daemon, and so nothing of it is in the sidebar.
-
 import { Button } from "@ui-sdk/react/button";
 import {
   Dialog,
@@ -45,26 +41,18 @@ import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 import { WorktreePicker } from "./worktrees.tsx";
 
-/** A folder offered on the blank page: one the location already has sessions in, newest first. */
 export type RecentFolder = { cwd: string; name: string };
 
-/** Matches a newly promoted session's empty context state so the composer's utility bar keeps the same height during promotion. */
 const STARTING_CONTEXT: ContextState = { usage: undefined, compactions: 0, compacting: false };
 
-/** Bottom edge of the blank stage's composer box, used to compute the FLIP offset on entering `data-starting`. */
 const composerBottomOf = (stage: HTMLElement | null): number | undefined =>
   stage?.querySelector<HTMLElement>('[data-slot="composer-box"]')?.getBoundingClientRect().bottom;
 
-/** The last part of a path, which is what tells folders apart; the whole path is in the control's name and title. */
 const baseName = (path: string): string => {
   const trimmed = path.replace(/\/+$/, "");
   return trimmed === "" ? path : trimmed.slice(trimmed.lastIndexOf("/") + 1) || trimmed;
 };
 
-/**
- * What a new session starts with where nothing is set: the schema's `default` (docs/protocol.md §10). A session that
- * exists shows "Not set" for such a setting, since its agent's default may since have changed; one not yet made does not.
- */
 type Settings = Record<string, string>;
 const defaultsOf = (schema: Record<string, unknown>): Settings =>
   Object.fromEntries(
@@ -83,15 +71,11 @@ export function BlankConversationView({
   onOpenHarnessSettings,
 }: {
   blank: BlankConversation;
-  /** The locations a session can be started on: those that are connected. */
   locations: LocationConfig[];
-  /** The folders the blank conversation's location has sessions in, newest first. */
   recent: readonly RecentFolder[];
-  /** The blank conversation's location is connected. */
   connected: boolean;
   follow: number;
   onSent: () => void;
-  /** Navigates directly to Settings → Harness for this location & agent when `agentSetup` is supported. */
   onOpenHarnessSettings?: (
     locationId: string,
     agentId: string,
@@ -101,11 +85,9 @@ export function BlankConversationView({
   const { t, list } = useI18n();
   const store = useAppStore();
   const status = useAppState((s) => s.status[blank.locationId]);
-  // Read here so that the page draws again when they come: which agent starts depends on them.
   const agents = useAppState((s) => s.agents[blank.locationId]);
   const allAgents = useMemo(() => agents ?? [], [agents]);
   const agent = store.blankAgent(blank);
-  // An agent as the picker names it: one that cannot run says so beside its name.
   const agentChoice = (a: { name: string; available: boolean }) =>
     a.available ? a.name : t("blank.agent.unavailable", { name: a.name });
   const agentChipName = t("composer.setting", {
@@ -115,13 +97,10 @@ export function BlankConversationView({
   const [copiedCommand, setCopiedCommand] = useState(false);
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(copiedTimer.current), []);
-  // The location of the blank conversation, connected or not: its name is said when it is away.
   const location =
     useAppState((s) => s.locations.find((h) => h.id === blank.locationId)) ??
     locations.find((h) => h.id === blank.locationId);
   const locationName = location?.name ?? blank.locationId;
-  // Where it can be moved to: the connected locations, and its own even while that is away, so that a page whose
-  // location dropped can go to another that is up.
   const choices =
     location === undefined || locations.some((h) => h.id === location.id)
       ? locations
@@ -181,7 +160,6 @@ export function BlankConversationView({
     connected && agents !== undefined && agent === undefined && status?.state === "connected";
   const agentUnavailable =
     connected && agent !== undefined && !agent.available && status?.state === "connected";
-  // The first message, shown as it will be in the session while the session is being made.
   const shown = useMemo(
     () =>
       blank.starting === undefined
@@ -196,8 +174,6 @@ export function BlankConversationView({
   const local = location?.kind === "local";
   const canBrowse = connected && (local || status?.capabilities?.folders === true);
   const cwd = blank.cwd.trim();
-  // Where the focus goes when the menu or dialog the folder was chosen in closes: with where it runs settled, what is
-  // left is the message, so the box; given up, back to the folder's button.
   const chosen = useRef(false);
   const afterChoosing = () => {
     const box = chosen.current ? composerInput() : null;
@@ -213,14 +189,11 @@ export function BlankConversationView({
     if (!local) return setBrowsing(true);
     const path = await store.chooseDirectory();
     if (path === undefined) return;
-    // The system's chooser is a window of its own: nothing of the page closes after it to hand the focus on.
     choose(path, "browse");
     chosen.current = false;
     composerInput()?.focus();
   };
 
-  // Where the page starts: the box when the folder is known, else the folder, which is what is missing. Only as the page
-  // is opened (what it was opened with), not each time the folder changes.
   const opened = useRef(blank);
   useEffect(() => {
     if (opened.current.starting !== undefined) return;
@@ -228,8 +201,6 @@ export function BlankConversationView({
     else composerInput()?.focus();
   }, []);
 
-  // Why it cannot be sent yet, said above the box (once: the box itself keeps its usual words). Empty while what it starts
-  // with is still being read, or when the page says why above (no agent or unavailable), which says nothing of its own there.
   const blocked = starting
     ? t("blank.starting")
     : noAgent || agentUnavailable
@@ -244,20 +215,13 @@ export function BlankConversationView({
   const folderLabel =
     cwd === "" ? t("blank.folder.choose") : t("blank.folder.named", { path: cwd });
   const hero = t("blank.hero");
-  // The location is named in the chip when it can be changed or is not this computer; the tip then names it too.
   const showLocation = choices.length > 1 || !local;
   const chipLabel = showLocation ? `${folderLabel} · ${locationName}` : folderLabel;
 
-  // Before the first message the box sits in the middle with where it runs in one line just above it (old-cycle's new
-  // session): what is chosen and what is written are one thing. Once it is sent, the message shows as the conversation and
-  // the box goes to the foot, where it is in a session.
   const where = (
     <fieldset data-slot="blank-where" disabled={starting} aria-label={t("blank.where")}>
-      {/* The agent first: it decides what the rest offers (the box's settings, what can be attached). It reads as the
-          folder's and the box's chips do, with the logo the sidebar shows before a session of it. A menu of radio
-          choices, as those chips' are. Only when there is a choice to make. */}
+      {}
       {allAgents.length > 1 ? (
-        // Shut while the session is being made: the menu is not in the fieldset, so its disabling does not reach it.
         <Menu
           modal={false}
           open={agentMenu && !starting}
@@ -329,7 +293,7 @@ export function BlankConversationView({
             choose(value.slice("recent:".length), "recent");
         }}
       >
-        {/* The tip names it, with the whole path: the button shows only the folder's last part. */}
+        {}
         <Tip label={chipLabel} shortcut="mod+o">
           <MenuTrigger
             ref={folderTrigger}
@@ -390,7 +354,7 @@ export function BlankConversationView({
                 >
                   <span data-slot="blank-recent-name">{folder.name}</span>
                   <span data-slot="blank-recent-path">
-                    {/* Left to right inside, so that the slashes stay where they are when the start is cut. */}
+                    {}
                     <span dir="ltr">{folder.cwd}</span>
                   </span>
                   {folder.cwd === cwd ? <CheckIcon size={13} aria-hidden="true" /> : null}
@@ -403,7 +367,7 @@ export function BlankConversationView({
           <MenuItem value="type">{t("blank.folder.type")}</MenuItem>
         </MenuContent>
       </Menu>
-      {/* Not a stop of its own: the folder's button is described by it, so it is heard with the folder. */}
+      {}
       {blank.trust === "undecided" ? (
         <span data-slot="blank-trust" id={trustId} title={t("blank.untrusted.hint")}>
           {t("blank.untrusted")}
@@ -456,160 +420,115 @@ export function BlankConversationView({
       }}
     />
   );
-  // What stands between the page and its first message, said once, with the one thing to do about it. Nothing when all
-  // is ready: the page is the folder and the box.
+  const canSetup = status?.capabilities?.agentSetup === true && onOpenHarnessSettings !== undefined;
+  const block = (props: Parameters<typeof StateBlock>[0]) => (
+    <StateBlock align="start" size="inline" {...props} />
+  );
   const state = (() => {
-    if (status?.state === "reconnecting") return null; // The banner above says so, and it comes back by itself.
+    if (status?.state === "reconnecting") return null;
     if (status?.state === "connecting")
-      return (
-        <StateBlock
-          tone="loading"
-          align="start"
-          size="inline"
-          title={t("blank.connecting", { location: locationName })}
-          body={starting ? undefined : t("blank.draftKept")}
-        />
-      );
-    // That the draft stays is said here; the box does not say it again.
+      return block({
+        tone: "loading",
+        title: t("blank.connecting", { location: locationName }),
+        body: starting ? undefined : t("blank.draftKept"),
+      });
     if (!connected)
-      return (
-        <StateBlock
-          tone="away"
-          align="start"
-          size="inline"
-          title={t("blank.notConnected", { location: locationName })}
-          // Only while the box takes words: not while the session is being started.
-          body={starting ? undefined : t("blank.draftKept")}
-          reason={status?.error}
-          action={{
-            label: t("location.connectAgain"),
-            onAction: () => {
-              store.track("blank_connect_pressed", {});
-              void store.connectLocation(blank.locationId);
-            },
-          }}
-        />
-      );
+      return block({
+        tone: "away",
+        title: t("blank.notConnected", { location: locationName }),
+        body: starting ? undefined : t("blank.draftKept"),
+        reason: status?.error,
+        action: {
+          label: t("location.connectAgain"),
+          onAction: () => {
+            store.track("blank_connect_pressed", {});
+            void store.connectLocation(blank.locationId);
+          },
+        },
+      });
     if (noAgent) {
-      // The agents the location has, none of which can run: named, so it is known what to install or sign in to.
       const listed = (agents ?? []).map((a) => a.name);
       const firstAgent = (agents ?? [])[0];
-      const canOpenSettings =
-        firstAgent !== undefined &&
-        status?.capabilities?.agentSetup === true &&
-        onOpenHarnessSettings !== undefined;
-      const noAgentHint = t(
+      const hintKey =
         listed.length === 0
           ? "blank.noAgentHint"
           : listed.length === 1
             ? "blank.noAgentHint.one"
-            : "blank.noAgentHint.several",
-        { location: locationName, agents: list(listed) },
-      );
-      return (
-        <StateBlock
-          tone="away"
-          align="start"
-          size="inline"
-          title={t("blank.noAgent", { location: locationName })}
-          body={noAgentHint}
-          action={{
-            label: t("blank.retryAgents"),
-            onAction: () => void store.reloadAgents(blank.locationId),
-          }}
-          secondaryAction={
-            canOpenSettings
-              ? {
-                  label: t("settings.harness.open", { agent: firstAgent.name }),
-                  onAction: () => onOpenHarnessSettings(blank.locationId, firstAgent.id),
-                }
-              : undefined
-          }
-        />
-      );
+            : "blank.noAgentHint.several";
+      return block({
+        tone: "away",
+        title: t("blank.noAgent", { location: locationName }),
+        body: t(hintKey, { location: locationName, agents: list(listed) }),
+        action: {
+          label: t("blank.retryAgents"),
+          onAction: () => void store.reloadAgents(blank.locationId),
+        },
+        secondaryAction:
+          canSetup && firstAgent
+            ? {
+                label: t("settings.harness.open", { agent: firstAgent.name }),
+                onAction: () => onOpenHarnessSettings(blank.locationId, firstAgent.id),
+              }
+            : undefined,
+      });
     }
-    if (agentUnavailable && agent !== undefined) {
-      const canOpenSettings =
-        status?.capabilities?.agentSetup === true && onOpenHarnessSettings !== undefined;
-      return (
-        <StateBlock
-          tone="away"
-          align="start"
-          size="inline"
-          title={t("blank.agentUnavailable", { agent: agent.name, location: locationName })}
-          body={
-            agent.id === "agy"
-              ? t("blank.agentUnavailable.agy", { location: locationName })
-              : t("blank.agentUnavailable.body", {
-                  agent: agent.name,
-                  location: locationName,
-                })
-          }
-          reason={installCommandOf(agent.id)}
-          action={{
-            label: t("blank.retryAgents"),
-            onAction: () => void store.reloadAgents(blank.locationId),
-          }}
-          secondaryAction={
-            canOpenSettings
-              ? {
-                  label: t("settings.harness.open", { agent: agent.name }),
-                  onAction: () => onOpenHarnessSettings(blank.locationId, agent.id),
-                }
-              : undefined
-          }
-        />
-      );
-    }
+    if (agentUnavailable && agent !== undefined)
+      return block({
+        tone: "away",
+        title: t("blank.agentUnavailable", { agent: agent.name, location: locationName }),
+        body:
+          agent.id === "agy"
+            ? t("blank.agentUnavailable.agy", { location: locationName })
+            : t("blank.agentUnavailable.body", { agent: agent.name, location: locationName }),
+        reason: installCommandOf(agent.id),
+        action: {
+          label: t("blank.retryAgents"),
+          onAction: () => void store.reloadAgents(blank.locationId),
+        },
+        secondaryAction: canSetup
+          ? {
+              label: t("settings.harness.open", { agent: agent.name }),
+              onAction: () => onOpenHarnessSettings(blank.locationId, agent.id),
+            }
+          : undefined,
+      });
     if (blank.authRequired !== undefined) {
       const { agentId, agentName } = blank.authRequired;
       const command = `cycle login ${agentId}`;
-      const canOpenSettings =
-        status?.capabilities?.agentSetup === true && onOpenHarnessSettings !== undefined;
-      return (
-        <StateBlock
-          tone="away"
-          align="start"
-          size="inline"
-          title={t("blank.authRequired", { agent: agentName, location: locationName })}
-          body={t("blank.authRequired.body", { location: locationName })}
-          reason={command}
-          action={{
-            label: copiedCommand ? t("blank.copied") : t("blank.copyCommand"),
-            onAction: () => {
-              void store.copyText(command).then((done) => {
-                if (!done) return;
-                store.track("agent_setup_command_copied", {
-                  agent: agentWord(agentId),
-                  kind: "login",
-                });
-                setCopiedCommand(true);
-                clearTimeout(copiedTimer.current);
-                copiedTimer.current = setTimeout(() => setCopiedCommand(false), 1500);
+      return block({
+        tone: "away",
+        title: t("blank.authRequired", { agent: agentName, location: locationName }),
+        body: t("blank.authRequired.body", { location: locationName }),
+        reason: command,
+        action: {
+          label: copiedCommand ? t("blank.copied") : t("blank.copyCommand"),
+          onAction: () => {
+            void store.copyText(command).then((done) => {
+              if (!done) return;
+              store.track("agent_setup_command_copied", {
+                agent: agentWord(agentId),
+                kind: "login",
               });
-            },
-          }}
-          secondaryAction={
-            canOpenSettings
-              ? {
-                  label: t("settings.subscriptions.open"),
-                  onAction: () => onOpenHarnessSettings(blank.locationId, agentId, "subscriptions"),
-                }
-              : undefined
-          }
-        />
-      );
+              setCopiedCommand(true);
+              clearTimeout(copiedTimer.current);
+              copiedTimer.current = setTimeout(() => setCopiedCommand(false), 1500);
+            });
+          },
+        },
+        secondaryAction: canSetup
+          ? {
+              label: t("settings.subscriptions.open"),
+              onAction: () => onOpenHarnessSettings(blank.locationId, agentId, "subscriptions"),
+            }
+          : undefined,
+      });
     }
     if (blank.unreadable === true)
-      return (
-        <StateBlock
-          tone="error"
-          align="start"
-          size="inline"
-          title={t("blank.unreadable")}
-          action={{ label: t("blank.retry"), onAction: store.retryBlank }}
-        />
-      );
+      return block({
+        tone: "error",
+        title: t("blank.unreadable"),
+        action: { label: t("blank.retry"), onAction: store.retryBlank },
+      });
     return null;
   })();
   return (
@@ -619,8 +538,7 @@ export function BlankConversationView({
           <h1>{t("blank.title")}</h1>
         </div>
       </ShellTitle>
-      {/* One tree before and after the first message is sent, so the box and the choices keep their focus and state when a
-          start fails and they come back: only the stage's layout changes (data-starting). */}
+      {}
       <div ref={stageRef} data-slot="blank-stage" data-starting={shown !== undefined || undefined}>
         {shown !== undefined ? (
           <ConversationView
@@ -637,7 +555,7 @@ export function BlankConversationView({
         {where}
         {box}
       </div>
-      {/* A folder nobody has decided on: asked when the first message goes, before anything of the folder's own runs. */}
+      {}
       <Dialog
         open={blank.asking !== undefined}
         onOpenChange={(open) => {
@@ -715,7 +633,6 @@ export function BlankConversationView({
   );
 }
 
-/** A folder by its path, typed: a form, so Enter uses it, with the path field focused. */
 function PathForm({
   start,
   onChoose,

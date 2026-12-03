@@ -17,17 +17,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { client, methods, type SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 import { META } from "@cycle/protocol";
-import { findAgyExecutable, isAgyVersionSupported } from "../../../../apps/daemon/src/agy-agent.ts";
-import { ConfigSchema } from "../../../../apps/daemon/src/config.ts";
 import {
   applyUpdate,
   emptyConversation,
   sessionEdits,
 } from "../../../../packages/ui/src/model/index.ts";
 import { createAdapter } from "../../src/agent.ts";
+import { AgyConfigSchema, findAgyExecutable, isAgyVersionSupported } from "../../src/harness.ts";
 
 const sourceHome = process.env.CYCLE_AGY_REAL_HOME;
-const agyPath = findAgyExecutable(ConfigSchema.parse({}).agy, process.env);
+const agyPath = findAgyExecutable(AgyConfigSchema.parse({}), process.env);
 const enabled =
   sourceHome !== undefined &&
   sourceHome !== "" &&

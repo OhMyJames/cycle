@@ -9,16 +9,11 @@ import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { toolDescription } from "./tool.tsx";
 
-/** What the sub-agent that asks was sent to do, as its own card titles it; undefined when that is not known. */
 const askerOf = (conversation: Conversation, subagentId: string): string | undefined => {
   const call = subagentCallOf(conversation, subagentId);
   return call !== undefined ? toolDescription(call) : undefined;
 };
 
-/**
- * What the main column shows with no session open: a way to start one, or why the location cannot, and what to do
- * about it.
- */
 export function NoSession({
   locationId,
   state,
@@ -30,7 +25,6 @@ export function NoSession({
   state: ConnectionState | undefined;
   error: string | undefined;
   incompatible: boolean;
-  /** Undefined when no location can have a session started. */
   onNewSession: (() => void) | undefined;
 }) {
   const store = useAppStore();
@@ -48,7 +42,6 @@ export function NoSession({
           }
         />
       ) : incompatible ? (
-        // Connecting again would not change it: why, and where it says what to update.
         <StateBlock
           tone="away"
           title={t("location.notConnected")}
@@ -75,14 +68,12 @@ export function NoSession({
   );
 }
 
-/** One request at a time, in the order they came: the one to answer, and how many wait behind it. */
 export function PendingRequest({
   permissions,
   conversation,
   connected,
   sessionKey,
 }: {
-  /** The open session's key once its messages are loaded. */
   sessionKey?: string | undefined;
   permissions: readonly PermissionRequest[];
   conversation: Conversation | undefined;
@@ -96,7 +87,6 @@ export function PendingRequest({
     sessionKey !== undefined &&
     viewKey(locate.locationId, locate.sessionId) === sessionKey;
   const root = useRef<HTMLDivElement>(null);
-  // A notification asked for the waiting request: once the session has loaded, bring its card into view and mark it a moment.
   useEffect(() => {
     if (!located) return;
     store.clearLocatePermission();

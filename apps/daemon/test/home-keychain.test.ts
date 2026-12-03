@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureHomeKeychain } from "../src/home-keychain.ts";
+import { ensureHomeKeychain, TEST_KEYCHAIN_FILE_ENV } from "@cycle/harness";
 
 let home: string;
 let calls: string[][];
@@ -49,4 +49,25 @@ test("a security command that fails is reported, not thrown", () => {
   expect(
     ensureHomeKeychain(home, { platform: "darwin", run: () => 1, realHome: "/Users/someone" }),
   ).toBe("failed");
+});
+
+test("links to CYCLE_TEST_KEYCHAIN_FILE without spawning security when default runner is used", () => {
+  const tplDir = mkdtempSync(join(tmpdir(), "cv1-kc-tpl-"));
+  const tplFile = join(tplDir, "login.keychain-db");
+  writeFileSync(tplFile, "kc-template");
+  const prev = process.env[TEST_KEYCHAIN_FILE_ENV];
+  process.env[TEST_KEYCHAIN_FILE_ENV] = tplFile;
+  try {
+    expect(ensureHomeKeychain(home, { platform: "darwin", realHome: "/Users/someone" })).toBe(
+      "created",
+    );
+    expect(lstatSync(keychain()).isSymbolicLink()).toBe(true);
+    expect(ensureHomeKeychain(home, { platform: "darwin", realHome: "/Users/someone" })).toBe(
+      "unlocked",
+    );
+  } finally {
+    if (prev === undefined) delete process.env[TEST_KEYCHAIN_FILE_ENV];
+    else process.env[TEST_KEYCHAIN_FILE_ENV] = prev;
+    rmSync(tplDir, { recursive: true, force: true });
+  }
 });

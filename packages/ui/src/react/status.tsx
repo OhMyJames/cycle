@@ -1,4 +1,3 @@
-// How a state is drawn: a colour, a shape and a word, so it is never told by colour alone (DESIGN.md section 3).
 import type { AgentAuthState, ConnectionState } from "../api.ts";
 import type { Mark } from "../sessions.ts";
 import { CloseIcon } from "./icons.tsx";
@@ -21,7 +20,6 @@ export const LOCATION_STATE: Record<
   closed: { word: "location.state.closed", tone: "danger", shape: "cross" },
 };
 
-/** How a row's one mark is drawn (sessions.ts `markOf`): the words are `mark.*` in the messages. */
 export const MARK_STYLE: Record<Mark, { tone: Tone; shape: Shape }> = {
   "needs-you": { tone: "attention", shape: "square" },
   running: { tone: "accent", shape: "pulse" },
@@ -29,7 +27,6 @@ export const MARK_STYLE: Record<Mark, { tone: Tone; shape: Shape }> = {
   unread: { tone: "accent", shape: "solid" },
 };
 
-/** What a mark says in words, as the keys of the messages: for a row and for the badge of the switcher. */
 export const MARK_WORD = {
   "needs-you": "mark.needsYou",
   running: "mark.running",

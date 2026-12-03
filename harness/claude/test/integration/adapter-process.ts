@@ -7,7 +7,7 @@ import {
   ndJsonStream,
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/experimental/v2";
-import { ensureHomeKeychain } from "../../../../apps/daemon/src/home-keychain.ts";
+import { ensureHomeKeychain } from "@cycle/harness";
 
 const entry = new URL("../../src/main.ts", import.meta.url).pathname;
 

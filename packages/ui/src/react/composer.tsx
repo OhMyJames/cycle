@@ -52,52 +52,30 @@ import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 
 export type ComposerProps = {
-  /** The location it is on, for what its daemon can do. */
   locationId: string;
-  /** The session's id, for the hint to carry on in a new one. Absent on the blank page. */
   sessionId?: string | undefined;
-  /** The session this box is for, as `viewKey` names it. A box is made anew for each session. */
   sessionKey: string;
-  /** False when there is no session, or it is still being read. */
   enabled: boolean;
-  /** The editor can keep taking a draft while remote actions are disabled. */
   connected: boolean;
   activity: Status;
-  /** The agent takes images in a prompt: the person may attach them. Without it or files, the controls are not there. */
   canAttach?: boolean;
   canAttachFiles?: boolean;
-  /** The agent can take a message into the turn that is running (docs/protocol.md §8). */
   canSteer?: boolean;
-  /** A message was sent from the box (not yet known to have arrived): the conversation follows it. */
   onSent?: () => void;
-  /** The session's settings and the agent's schema for them; offered in the utility bar under the input. */
   settings?: SettingsOf | undefined;
-  /** Asks for a setting; a promise it returns settles when the asking is over. */
   onSetting?: (key: string, value: string) => unknown;
-  /**
-   * Why nothing can be sent yet, though the box takes what is written (a blank conversation with no folder): said in
-   * the extension tray above the box, and Send waits.
-   */
   blocked?: string | undefined;
-  /** What the empty box says, in place of what it says for a session's state. */
   placeholder?: string | undefined;
-  /** A blank conversation: @ looks in its folder, which needs a daemon that says `filesInFolder`. */
   blank?: boolean;
-  /** The session's active plan while entries remain unfinished, rendered as a single row in the extension tray. */
   plan?: PlanItem | undefined;
-  /** How full the session's context is, and its compactions: the ring on the right of the utility bar. */
   context?: ContextState | undefined;
-  /** The account's plan limits as the session's agent last told them, shown under the context. */
   planUsage?: PlanUsage | undefined;
 };
 
-/** What a box with no conversation behind it has of a list: one array, so that reading it twice is the same value. */
 const NONE: never[] = [];
 
-/** How long after the last key the files are asked for. */
 const MENTION_DELAY = 120;
 
-/** A file as ACP carries an image: base64. Read in pieces, so that a large one does not overflow the call. */
 const toBase64 = async (file: File): Promise<string> => {
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = "";
@@ -106,21 +84,17 @@ const toBase64 = async (file: File): Promise<string> => {
   return btoa(binary);
 };
 
-/** What a queued message is called in the list: its words on one line, or what else it holds. */
 const previewOf = (prompt: QueuedPrompt): { text: string; images: number; files: number } => ({
   text: textOf(prompt.prompt).replace(/\s+/g, " ").trim(),
   images: prompt.prompt.filter((b) => b.type === "image").length,
   files: prompt.prompt.filter((b) => b.type === "resource").length,
 });
 
-/** How a file came to the box, as analytics counts it. */
 type AttachVia = "button" | "paste" | "drop";
 
-/** Why a file was not attached, in the words analytics counts (never its name). */
 const refusalOf = (p: AttachmentProblem): "type" | "too_large" | "too_many" =>
   p.reason === "type" ? "type" : p.reason === "too-many" ? "too_many" : "too_large";
 
-/** The message box on the page, for a shortcut or a page that hands it the focus. One composer is on a page at a time. */
 export const composerInput = (): HTMLElement | null =>
   document.querySelector<HTMLElement>('[data-slot="composer"] [data-slot="composer-input"]');
 
@@ -147,30 +121,22 @@ export function Composer({
   const { t, number, date } = useI18n();
   const store = useAppStore();
   const draft = useSyncExternalStore(store.drafts.subscribe, () => store.drafts.get(sessionKey));
-  // Only what the box shows is watched: the conversation is made anew by every streamed update, and the box must not be drawn again for each.
   const working = activity !== "idle";
   const queue = useAppState((s) => s.views[sessionKey]?.conversation.queue ?? NONE);
   const commands = useAppState((s) => s.views[sessionKey]?.conversation.commands ?? NONE);
-  // What the agent guessed comes next (CYCL-225), unless the person turned that off in Settings.
   const suggestion = useAppState((s) =>
     s.preferences?.promptSuggestions === false
       ? undefined
       : s.views[sessionKey]?.conversation.suggestion,
   );
-  // A permission waiting for an answer: ⌘Enter is its "Allow once" (app.tsx), the same test as there.
   const permissionWaits = useAppState((s) => (s.views[sessionKey]?.permissions.length ?? 0) > 0);
-  // The daemon is about to switch to its new version and starts no new turn: what is sent now goes after the restart.
   const draining = useAppState((s) => s.daemonDraining[locationId]);
   const { text, attachments, kept } = draft;
-  // A daemon that has not said it queues is asked nothing it would refuse: a message waits for the turn to end.
   const capabilities = useAppState((s) => s.status[locationId]?.capabilities);
   const canQueue = capabilities?.queue === true;
-  // While it works, Enter puts the message into the running turn where the agent and the daemon can; ⌘Enter queues it.
   const steers = working && canQueue && canSteer && capabilities?.steer === true;
   const canFind =
     connected && (blank ? capabilities?.filesInFolder === true : capabilities?.files === true);
-  // Other sessions of the same daemon, which it gives the agent as a record of what was said (docs/protocol.md §8). An
-  // older daemon does not say it can: then there is no such group.
   const canMentionSessions = connected && capabilities?.sessionMentions === true;
   const sessions = useAppState((s) => s.sessions[locationId] ?? NONE);
   const recalled = useRef<Recall>(NOT_RECALLING);
@@ -185,13 +151,10 @@ export function Composer({
     () => (!blank && sessionId !== undefined ? { locationId, sessionId } : undefined),
     [blank, locationId, sessionId],
   );
-  // Something put a message back to be sent again (a failed turn's "Edit message"): the box takes the focus, to read it.
   const focusAsked = useAppState((s) => s.composerFocus);
   useEffect(() => {
     if (focusAsked > 0 && root.current?.closest("[inert]") === null) input.current?.focus();
   }, [focusAsked]);
-  // What is being named after a slash or an @, and which of the matches is under the arrows. Escape closes the menu until
-  // what was typed changes.
   const menuId = useId();
   const [typed, setTyped] = useState<{ slash?: string | undefined; mention?: string | undefined }>(
     {},
@@ -204,8 +167,6 @@ export function Composer({
   const [found, setFound] = useState<
     { query: string; result: FileSearch | undefined } | undefined
   >();
-  // Files are asked for a moment after the last key, and only what answers the query as it stands now is shown. A search
-  // that failed still answers (with no files), so the sessions waiting on it are shown.
   useEffect(() => {
     const query = typed.mention;
     if (query === undefined || !canFind) {
@@ -236,8 +197,6 @@ export function Composer({
     typed.mention !== undefined && found?.query === typed.mention
       ? (found.result?.entries ?? [])
       : [];
-  // Sessions are known here at once, files a moment later: they are shown together, so the rows do not move under the
-  // pointer when the files come.
   const filesAnswered = !canFind || found?.query === typed.mention;
   const others =
     typed.mention !== undefined && canMentionSessions && filesAnswered
@@ -251,7 +210,6 @@ export function Composer({
           sessionTitle,
         )
       : [];
-  // Headed only when sessions are among them: a box that can name only files looks as it did.
   const grouped = others.length > 0;
   const mentionRows: PickerRow[] = [
     ...hits.map((hit) => {
@@ -282,11 +240,8 @@ export function Composer({
   const rows = kind === "command" ? commandRows : kind === "mention" ? mentionRows : [];
   const query = kind === "command" ? commandQuery : mentionQueryText;
   const menuOpen = kind !== undefined;
-  // A new query starts at the first match.
   const chosen = pointed.query === query ? pointed.index : 0;
   const active = Math.min(chosen, Math.max(rows.length - 1, 0));
-  // Something was named that is not there: it is said, once, instead of showing nothing.
-  // A bare @ says so only when the search went through the folder: one cut short by its time limit proves nothing.
   const nothingFound =
     kind === undefined &&
     typed.mention !== undefined &&
@@ -306,7 +261,6 @@ export function Composer({
     if (kind === "command") {
       const command = commands.find((c) => c.name === commandRows[index]?.key);
       if (command === undefined) return;
-      // What was typed of it, the slash and the query, is replaced by the whole name and a space.
       input.current?.replaceBeforeCaret((typed.slash?.length ?? 0) + 1, commandText(command));
       store.track("slash_command_used", {});
     } else if (kind === "mention") {
@@ -330,22 +284,18 @@ export function Composer({
           name: title,
         };
       } else return;
-      // The @ and what was typed after it become the path and a space; the link for the agent is kept beside the text.
       input.current?.replaceBeforeCaret((typed.mention?.length ?? 0) + 1, "", mention);
       store.drafts.addMention(sessionKey, mention);
       store.track("mention_picked", { kind: mention.kind });
     }
     input.current?.focus();
   };
-  // While the agent works, a message is queued: it goes when the turn ends well (docs/protocol.md §8).
   const canSend =
     enabled &&
     connected &&
     blocked === undefined &&
     (!working || canQueue) &&
     (text.trim() !== "" || attachments.length > 0 || kept.length > 0);
-  // In place of what the empty box says when the agent is done: → or Tab makes it the message. Typing hides it; emptying
-  // the box again shows it, until the next turn begins.
   const offered =
     text === "" && !working && enabled && connected && blocked === undefined
       ? suggestion
@@ -367,9 +317,6 @@ export function Composer({
             )
           : (offered ?? t("composer.placeholder.idle")));
 
-  // Single-line by default; once text wraps past one line, contains a newline or carries attachments, the box promotes
-  // cleanly into its 3-row layout (2 lines of content + action row) without flickering
-  // back and forth as the widened field reflows.
   const hasAttachments = attachments.length > 0 || kept.length > 0;
   const showQueue = working && canQueue;
   const showSend = !working || steers || !canQueue;
@@ -408,20 +355,15 @@ export function Composer({
     return () => observer.disconnect();
   }, [wrapped, hasNewline, hasAttachments]);
 
-  // Several buttons (Queue, Send now, Stop) fit beside one line: they do not make the box taller (CYCL-75).
   const expanded = hasAttachments || hasNewline || wrapped;
 
   const megabytes = (bytes: number) =>
     number(bytes / 1048576, { style: "unit", unit: "megabyte", maximumFractionDigits: 0 });
-  /** A file's size on its chip: kilobytes below a megabyte (at least 1), else megabytes to one decimal. */
   const sizeOf = (bytes: number) =>
     bytes < 1048576
       ? number(Math.max(1, Math.round(bytes / 1024)), { style: "unit", unit: "kilobyte" })
       : number(bytes / 1048576, { style: "unit", unit: "megabyte", maximumFractionDigits: 1 });
-  // An attached image opens large, as one of a sent message does (CYCL-221); the others attached beside it are a step away.
-  // The one last opened is kept once it closes, so that it is still what fades out.
   const [preview, setPreview] = useState<{ id: string; open: boolean } | undefined>();
-  // Made again only when what is attached changes, not with each key: the data URLs can be megabytes.
   const alt = t("image.alt.attached");
   const previewable = useMemo(
     () =>
@@ -447,7 +389,6 @@ export function Composer({
   const say = (p: AttachmentProblem): string => {
     switch (p.reason) {
       case "type":
-        // Said by what this agent takes: the person learns what would work.
         return t(
           !canAttachFiles
             ? "composer.problem.type"
@@ -470,16 +411,9 @@ export function Composer({
     }
   };
 
-  /**
-   * Adds what can be added, one by one, by what the agent takes and the limits of a prompt; says why for the first that
-   * cannot. An image or a PDF goes as base64; any other file is read, and goes as text if it is text, else is refused.
-   */
   const attach = async (files: File[], via: AttachVia) => {
     if (!attachable || files.length === 0) return;
-    // A file still being read when the message goes out, or the session goes, is not for what is written next.
     const generation = store.drafts.generation(sessionKey);
-    // The list as it is now, for the code that waits (reading a file) between looking and adding: two images pasted in
-    // a row must both stay, and a list captured when the first began would lose the first.
     const now = () => store.drafts.get(sessionKey).attachments;
     let first: string | undefined;
     const refuse = (p: AttachmentProblem) => {
@@ -501,7 +435,6 @@ export function Composer({
         if (kind === "text") {
           const text = textOfBytes(new Uint8Array(await file.arrayBuffer()));
           if (store.drafts.generation(sessionKey) !== generation) return;
-          // Not text after all (a binary file of no type the box knows): it cannot go.
           if (text === undefined) {
             refuse({ reason: "type", name: file.name });
             continue;
@@ -516,12 +449,10 @@ export function Composer({
             continue;
           }
           data = await toBase64(file);
-          // The message was sent while this was being read: the file is no longer for a message that is still being written.
           if (store.drafts.generation(sessionKey) !== generation) return;
           type = kind === "pdf" ? "application/pdf" : file.type;
           bytes = base64Bytes(data) ?? file.size;
         }
-        // Another add may have finished while this one was reading: the limits are held to the list as it is now.
         const refusedNow = canAdd(now(), next, accepts);
         if (refusedNow !== undefined) {
           refuse(refusedNow);
@@ -539,7 +470,6 @@ export function Composer({
     setProblem(first);
   };
 
-  /** `steer`: into the running turn; otherwise, while the agent works, into the queue. */
   const send = async (steer: boolean, via: SendVia) => {
     if (!canSend) return;
     recalled.current = NOT_RECALLING;
@@ -558,12 +488,7 @@ export function Composer({
     }
   };
 
-  /**
-   * The keys the box asks about first. Enter sends: while the agent works, into its turn where it can take it, else to
-   * the queue. ⌘Enter queues. Shift+Enter (or Alt+Enter) is a new line, always. The arrows walk through what was sent.
-   */
   const onKey = (key: InputKey, event: KeyboardEvent): boolean => {
-    // The suggestion in the empty box is taken as the message, the caret at its end, to send or change.
     if (
       (key === "right" || key === "tab") &&
       offered !== undefined &&
@@ -578,16 +503,12 @@ export function Composer({
       store.track("prompt_suggestion_accepted", { key: key === "tab" ? "tab" : "arrow" });
       return true;
     }
-    // An open menu has the keys first: the arrows choose, Enter and Tab take, Escape closes.
     if (menuOpen) {
       if (key === "up" || key === "down") {
         setPointed({ query, index: (active + (key === "up" ? rows.length - 1 : 1)) % rows.length });
         return true;
       }
-      // `/compact` typed in full and Enter: the name is already there, and sending is what was meant. A file is still taken
-      // (its link is made when it is picked), and Tab always takes.
       const complete = kind === "command" && rows[active]?.name === query;
-      // Only a plain Enter takes: with Shift, Alt, Cmd or Ctrl it is not a menu pick.
       const plain =
         key === "enter" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey;
       if (key === "tab" || (plain && !complete)) {
@@ -598,29 +519,22 @@ export function Composer({
         setDismissed(query);
         return true;
       }
-      // ⌘Enter with a menu open sends nothing: half a command or a file name is not the message.
       if (key === "enter" && (event.metaKey || event.ctrlKey)) return true;
     }
     if (key === "enter") {
-      // ⌘Enter (Ctrl+Enter off a Mac) queues while the agent works and sends when it does not. While a permission
-      // waits, it is the card's "Allow once" (app.tsx), so it is left to go on to the window.
       if (QUEUE_MOD(event) && !event.shiftKey && !event.altKey) {
         if (permissionWaits) return false;
         void send(false, "shortcut");
         return true;
       }
-      // Shift+Enter (and Alt+Enter) is always a new line.
       if (event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return false;
-      // Enter sends: into the running turn where it can steer, to the queue where it cannot.
       void send(steers, "enter");
       return true;
     }
     if (key !== "up" && key !== "down") return false;
     if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return false;
-    // They are the caret's unless it has nowhere to go: the first block going up, the last going down.
     const caret = input.current?.caret();
     if (caret === undefined || (key === "up" ? !caret.first : !caret.last)) return false;
-    // Read when the key is pressed, not watched.
     const items = store.getState().views[sessionKey]?.conversation.items ?? [];
     const found = recall(sentTexts(items), recalled.current, text, key);
     if (found === undefined) return false;
@@ -629,7 +543,6 @@ export function Composer({
     return true;
   };
 
-  // Dropping files: listeners on the element itself (a drag is not something a keyboard does, so it is not a handler of the markup).
   const attachRef = useRef(attach);
   attachRef.current = attach;
   useEffect(() => {
@@ -650,7 +563,6 @@ export function Composer({
       setDropping(false);
       if (!hasFiles(event)) return;
       event.preventDefault();
-      // Every file is looked at: one the agent cannot take is refused with the reason, not passed over in silence.
       void attachRef.current(Array.from(event.dataTransfer?.files ?? []), "drop");
     };
     el.addEventListener("dragover", over);
@@ -676,7 +588,6 @@ export function Composer({
     settings !== undefined &&
     onSetting !== undefined &&
     propertiesOf(settings.schema).some(([, property]) => {
-      // Kept to the settings pages: no chip (setting-chips.tsx).
       if (property._meta?.["cycle/composer"] === false) return false;
       const choices = optionsOf(property);
       return choices !== undefined && choices.length > 0;
@@ -694,7 +605,7 @@ export function Composer({
 
   return (
     <div data-slot="composer" data-dropping={dropping || undefined} ref={root}>
-      {/* Part 1: Extension tray — one compact row per extension type, docked cleanly above the input box. */}
+      {}
       {hasExtensions ? (
         <div data-slot="composer-extensions">
           {plan !== undefined ? (
@@ -761,14 +672,14 @@ export function Composer({
         </div>
       ) : null}
 
-      {/* Part 2: Input box — single-line pill by default; promotes to 3-row layout on wrap, attachments, or multi-action. */}
+      {}
       <div
         data-slot="composer-box"
         data-multiline={expanded || undefined}
         data-has-attachments={hasAttachments || undefined}
         data-no-lead={!attachable || undefined}
       >
-        {/* Over the whole box, not the field: beside the buttons of one line the field can be narrow. */}
+        {}
         {menuOpen ? (
           <PickerMenu
             id={menuId}
@@ -780,7 +691,7 @@ export function Composer({
           />
         ) : nothingFound ? (
           <div data-slot="picker" role="status">
-            {/* A bare @ in a folder with nothing in it says so, rather than opening nothing. */}
+            {}
             {t(
               typed.mention === ""
                 ? "composer.mentions.none"
@@ -808,7 +719,6 @@ export function Composer({
             {attachments.map((a) => (
               <li key={a.id} data-slot="attachment" data-kind={a.kind} title={a.name}>
                 {a.kind === "image" ? (
-                  // Its own button, beside Remove and not around it: removing never opens it.
                   <button
                     type="button"
                     data-slot="attachment-open"
@@ -818,7 +728,6 @@ export function Composer({
                     <img src={`data:${a.type};base64,${a.data}`} alt="" />
                   </button>
                 ) : (
-                  // A file is named and sized, never shown: its content is not drawn here.
                   <>
                     <AttachIcon size={12} />
                     <span data-slot="attachment-name">{a.name}</span>
@@ -852,7 +761,6 @@ export function Composer({
           open={preview?.open === true && previewIndex >= 0}
           onOpenChange={(open) => setPreview((was) => (was === undefined ? was : { ...was, open }))}
           from="user"
-          // Back to the message, to go on writing it (the editor keeps its caret); to the thumbnail when it takes nothing now.
           finalFocus={composerInput}
         />
 
@@ -875,7 +783,6 @@ export function Composer({
                 type="file"
                 hidden
                 multiple
-                // Any file when the agent takes files: what it cannot take is refused with the reason once chosen.
                 {...(canAttachFiles ? {} : { accept: IMAGE_TYPES.join(",") })}
                 onChange={(event) => {
                   void attach(Array.from(event.currentTarget.files ?? []), "button");
@@ -958,7 +865,7 @@ export function Composer({
         </div>
       </div>
 
-      {/* Part 3: Utility bar — borderless controls beneath the input box: permission on left, model + effort & context ring on right. */}
+      {}
       {hasTools ? (
         <div data-slot="composer-tools">
           <div data-slot="composer-tools-start">
@@ -990,15 +897,9 @@ export function Composer({
   );
 }
 
-/** The key that queues: ⌘Enter on a Mac, Ctrl+Enter elsewhere. One name, in the placeholder and on the button. */
 const QUEUE_KEY = `${MOD}Enter`;
 const QUEUE_MOD = (event: KeyboardEvent) => (MOD === "⌘" ? event.metaKey : event.ctrlKey);
 
-/**
- * How full the context is: a spring-driven progress ring with a synchronized rolling percentage. It is a button: the
- * details (`context-details.tsx`) open in the utility bar's popover, and say only what the agent reported
- * (docs/protocol.md §8, CYCL-74).
- */
 function ContextMeter({
   context,
   planUsage,
@@ -1013,7 +914,6 @@ function ContextMeter({
   const measured = usage !== undefined && usage.size > 0;
   const share = measured ? Math.max(0, Math.min(1, usage.used / usage.size)) : 0;
   const before = usage?.beforeCompaction === true;
-  // Something in it that rounds to 0% is not empty: it says "<1%".
   const percentOf = useCallback(
     (v: number) =>
       v > 0 && v < 0.005
@@ -1047,7 +947,6 @@ function ContextMeter({
   const initialShareRef = useRef(share);
   const initialPercentRef = useRef(percent);
   const raw = useMotionValue(share);
-  // Fluid UI spring physics (ω ≈ 8, ζ ≈ 0.72 → k = 64, c = 11.5): weighted settle with gentle organic overshoot.
   const spring = useSpring(raw, { stiffness: 64, damping: 11.5, mass: 1 });
   const instant = reduced || MotionGlobalConfig.skipAnimations;
 
@@ -1066,7 +965,6 @@ function ContextMeter({
   useEffect(() => {
     if (instant) return;
     return spring.on("change", (v) => {
-      // Clamp to [0, 1] so underdamped spring overshoot settles smoothly without opening a gap at 12 o'clock.
       const clamped = Math.max(0, Math.min(1, v));
       if (arcRef.current !== null)
         arcRef.current.style.strokeDashoffset = `${around * (1 - clamped)}`;
@@ -1108,13 +1006,13 @@ function ContextMeter({
               transform="rotate(-90 7 7)"
             />
           </svg>
-          {/* Always there, so the rolling number has somewhere to land; hidden while nothing is measured. */}
+          {}
           <span ref={textRef} data-slot="context-percent" aria-hidden="true">
             {initialPercentRef.current}
           </span>
         </PopoverTrigger>
       </Tip>
-      {/* Nothing in it takes the focus, so the details themselves do: a screen reader reads them as they open. */}
+      {}
       <PopoverContent
         side="top"
         align="end"

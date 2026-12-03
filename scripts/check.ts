@@ -1,9 +1,6 @@
-// `bun run check`: the gate. It must pass before any commit; the pre-commit hook runs it.
-// Boundaries first (cheap), then types, lint and tests. Stops at the first failure.
-
+import { availableParallelism } from "node:os";
 import { Glob } from "bun";
 import { violations } from "./boundaries.ts";
-
 import { workspaceManifests } from "./workspaces.ts";
 
 const root = new URL("..", import.meta.url).pathname;
@@ -161,14 +158,14 @@ if (failures.length > 0) {
 }
 console.log("boundaries ok");
 
+const jobs =
+  process.env.CI !== undefined ? 2 : Math.max(2, Math.min(8, availableParallelism() >> 1));
 const steps: [string, string[]][] = [
   ["css", ["bun", "run", "--cwd", "packages/ui", "build:css"]],
   ["typecheck", ["bun", "run", "typecheck"]],
   ["lint", ["bun", "run", "lint"]],
-  // Files nothing reaches and dependencies nothing uses (knip.jsonc says what is checked). About 2 seconds.
   ["unused", ["bun", "run", "unused"]],
-  // The interface's tests run in a real browser and are not here: `bun run test:browser`, and CI's browser job.
-  ["test", ["bun", "test", "--parallel=2"]],
+  ["test", ["bun", "test", `--parallel=${jobs}`]],
 ];
 const timings: string[] = [];
 for (const [name, cmd] of steps) {

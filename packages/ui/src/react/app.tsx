@@ -16,7 +16,7 @@ import { resolveLanguage, translatorFor } from "../languages.ts";
 import { contextOf } from "../model/conversation.ts";
 import { pins } from "../pins.ts";
 import { sessionKey } from "../sessions.ts";
-import { type AppState, viewKey } from "../store/index.ts";
+import { viewKey } from "../store/index.ts";
 import { AccountMenu, SignInPage } from "./account.tsx";
 import { useSessionPanel, useSidebarFold } from "./app-layout.ts";
 import { NoSession, PendingRequest } from "./app-main.tsx";
@@ -52,17 +52,11 @@ import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 import { WorktreeSetupNotice } from "./worktrees.tsx";
 
-/** What the sign-in page shows when main has not said how the account stands (it could not be asked). */
 const SIGNED_OUT: AccountStatus = { state: "signed-out", open: false, signingIn: false };
 
-/** Whether `node` sits inside a composer (its input, send button, or toolbar). */
 const isInsideComposer = (node: Element | null): boolean =>
   node !== null && node.closest('[data-slot="composer"]') !== null;
 
-/**
- * Hands composer focus across the blank -> formal session transition when the first message was sent from the
- * composer (or focus returned there while starting), without stealing focus if the user moved it elsewhere.
- */
 function useBlankFocusHandoff({
   appRef,
   blankOpen,
@@ -103,7 +97,6 @@ function useBlankFocusHandoff({
     const wasStarting = prevStarting.current;
     prevStarting.current = blankStarting;
     if (blankStarting && !wasStarting) {
-      // Runs before MarkdownInput's useEffect sets contenteditable="false", so a focused input is still activeElement.
       if (isInsideComposer(document.activeElement)) keepFocus.current = true;
       return;
     }
@@ -133,7 +126,6 @@ function useBlankFocusHandoff({
   };
 }
 
-/** The dialogs the window opens over what it shows, one at a time. */
 type Panel =
   | "none"
   | "add-location"
@@ -144,7 +136,6 @@ type Panel =
   | "search"
   | "trust";
 
-/** The word each panel has in the dictionary of events (@cycle/analytics). */
 const PANEL_EVENT = {
   search: "search",
   "add-location": "add_location",
@@ -155,10 +146,6 @@ const PANEL_EVENT = {
   trust: "trust",
 } as const;
 
-/**
- * The app, in the language the person chose (or the system's, when it is one the interface has). The page's `lang`
- * follows, so that what reads it (a screen reader, the fonts of Chinese) knows which it is.
- */
 export function App() {
   const preferences = useAppState((s) => s.preferences);
   const language = resolveLanguage(
@@ -170,8 +157,6 @@ export function App() {
   }, [language]);
   const ready = useAppState((s) => s.ready);
   const account = useAppState((s) => s.account);
-  // Nobody is signed in: the sign-in page is the whole window. The app's window is not mounted behind it, so none of
-  // its shortcuts or effects runs, and nothing of the locations has been read.
   const signedOut = ready && (account === undefined || !account.open);
   return (
     <I18nProvider translator={translatorFor(language)}>
@@ -182,9 +167,6 @@ export function App() {
 
 const NO_PERMISSIONS: readonly PermissionRequest[] = [];
 
-/**
- * The open session's conversation: the one part of the window that reads it, so that a streamed chunk draws only this.
- */
 function OpenConversation(
   props: Omit<ComponentProps<typeof ConversationView>, "conversation"> & { sessionKey: string },
 ) {
@@ -193,11 +175,6 @@ function OpenConversation(
   return <ConversationView {...props} conversation={conversation} />;
 }
 
-/**
- * The window once someone is signed in: the sidebar, the open session (or a blank one) with its right panel, the pages
- * that take the window over them, and the dialogs. What each part does is in its own hook or component; here they are
- * put together.
- */
 function AppWindow() {
   const store = useAppStore();
   const { t } = useI18n();
@@ -211,18 +188,14 @@ function AppWindow() {
   const blank = useAppState((s) => s.blank);
   const error = useAppState((s) => s.error);
   const [panel, setPanel] = useState<Panel>("none");
-  // The session Delete asks about: the open one from its header, or any from its row in the sidebar.
   const [deleting, setDeleting] = useState<SessionSummary | undefined>(undefined);
-  // What the session's worktree would lose, once the daemon has refused to delete it unasked.
   const [unsaved, setUnsaved] = useState<UnsavedWork | undefined>(undefined);
   const pinned = useSyncExternalStore(pins.subscribe, pins.all, pins.all);
-  // The open session whose title is being edited in the header, by its key.
   const [renaming, setRenaming] = useState<string | undefined>();
   const [sent, setSent] = useState(0);
   const [targetLocation, setTargetLocation] = useState<string | undefined>(undefined);
   const appRef = useRef<HTMLDivElement>(null);
 
-  // The sessions of every location, in one list; what is open is on the location `selectedLocation` names.
   const sessions = useMemo(
     () => locations.flatMap((h) => sessionsByLocation[h.id] ?? []),
     [locations, sessionsByLocation],
@@ -233,52 +206,38 @@ function AppWindow() {
   );
   const agent = agents.find((a) => a.id === session?.agent);
   const connectedLocations = locations.filter((h) => status[h.id]?.state === "connected");
-  // The open session's view, read piece by piece. A streamed chunk makes a new conversation; the window reads only
-  // what it draws itself (its status, plan, context, requests), which a chunk leaves the same, so it is not drawn
-  // again for one. The conversation is read where it is drawn (`OpenConversation`). A session streaming in the
-  // background changes none of these.
   const openKey =
     selectedLocation !== undefined && selectedSession !== undefined
       ? viewKey(selectedLocation, selectedSession)
       : undefined;
-  const opened = useAppState((s) => openKey !== undefined && s.views[openKey] !== undefined);
+  const openView = useAppState((s) => (openKey !== undefined ? s.views[openKey] : undefined));
+  const opened = openView !== undefined;
   const view =
     opened && selectedLocation !== undefined && selectedSession !== undefined
       ? { locationId: selectedLocation, sessionId: selectedSession }
       : undefined;
-  const conversationOf = (s: AppState) =>
-    openKey !== undefined ? s.views[openKey]?.conversation : undefined;
-  const loading = useAppState((s) =>
-    openKey !== undefined ? (s.views[openKey]?.loading ?? false) : false,
+  const openConv = openView?.conversation;
+  const loading = openView?.loading ?? false;
+  const permissions = openView?.permissions;
+  const conversationStatus = openConv?.status;
+  const configOptions = openConv?.configOptions;
+  const usage = openConv?.usage;
+  const { compactions, compacting } = useMemo(
+    () => (openConv === undefined ? { compactions: 0, compacting: false } : contextOf(openConv)),
+    [openConv],
   );
-  const permissions = useAppState((s) =>
-    openKey !== undefined ? s.views[openKey]?.permissions : undefined,
+  const plan = useMemo(
+    () => (openConv === undefined ? undefined : currentPlan(openConv)),
+    [openConv],
   );
-  const conversationStatus = useAppState((s) => conversationOf(s)?.status);
-  const configOptions = useAppState((s) => conversationOf(s)?.configOptions);
-  const usage = useAppState((s) => conversationOf(s)?.usage);
-  const compactions = useAppState((s) => {
-    const c = conversationOf(s);
-    return c === undefined ? 0 : contextOf(c).compactions;
-  });
-  const compacting = useAppState((s) => {
-    const c = conversationOf(s);
-    return c === undefined ? false : contextOf(c).compacting;
-  });
-  const plan = useAppState((s) => {
-    const c = conversationOf(s);
-    return c === undefined ? undefined : currentPlan(c);
-  });
   const sessionSchema = useMemo(
     () => (agent === undefined ? undefined : mergeConfigSchema(agent.configSchema, configOptions)),
     [agent, configOptions],
   );
-  const hasConversation = opened;
   const context = useMemo(
-    () => (hasConversation ? { usage, compactions, compacting } : undefined),
-    [hasConversation, usage, compactions, compacting],
+    () => (opened ? { usage, compactions, compacting } : undefined),
+    [opened, usage, compactions, compacting],
   );
-  // The account's limits, as the session's agent last told them on this location.
   const planUsage = useAppState((s) =>
     selectedLocation !== undefined && session !== undefined
       ? s.planUsage[selectedLocation]?.[session.agent]
@@ -336,7 +295,6 @@ function AppWindow() {
     canFocus: place.id === "sessions" && panel === "none",
   });
 
-  // Discover Loop Projects once signed in so a matched local workspace shows Kanban and Timeline in the sidebar (CYC-533).
   useEffect(() => {
     if (!ready) return;
     void store.loadLoopProjects();
@@ -363,7 +321,6 @@ function AppWindow() {
     return matchLoopProject(loopProjects, workspaceRepos[workspace.cwd]);
   };
   const currentLoopProject = matchedProjectOf(nav.current);
-  // Preload known Loop session IDs for the matched project so legacy pre-CYC-534 Loop sessions stay out of the sidebar.
   useEffect(() => {
     if (!ready || loopConnected !== true || currentLoopProject === undefined) return;
     if (Object.hasOwn(knownLoopSessions, currentLoopProject.projectKey)) return;
@@ -403,17 +360,14 @@ function AppWindow() {
   }, [loopRequest, loopProjects, loopConnected, nav, locations, workspaceRepos]);
 
   const close = () => setPanel("none");
-  // Opens a panel, and counts that it was opened (which one, and whether by a key).
   const open = (next: Exclude<Panel, "none">, via: "click" | "shortcut" = "click") => {
     setPanel(next);
     store.track("panel_opened", { panel: PANEL_EVENT[next], via });
   };
-  // Pins or unpins a session, from a row of the sidebar or the conversation's header, and counts it.
   const pin = (chosen: SessionSummary, on: boolean, where: "sidebar" | "header") => {
     pins.set(sessionKey(chosen), on);
     store.track("session_pinned", { pinned: on, where });
   };
-  // The one way to the delete confirmation: it always says which session it deletes.
   const askDelete = (chosen: SessionSummary) => {
     setDeleting(chosen);
     setUnsaved(undefined);
@@ -428,13 +382,8 @@ function AppWindow() {
     const found = locations.find((h) => h.id === targetLocation);
     return found !== undefined && found.kind !== "local" ? found : undefined;
   }, [locations, targetLocation]);
-  /**
-   * Opens a blank conversation: a new session that is made by its first message. It starts in the workspace that is
-   * shown, else on the location that is open, else on the first that is connected.
-   */
   const newSession = (via: "click" | "shortcut" = "click") => {
     places.closePage();
-    // One is open already: it stays as it is, with what was chosen and written on it.
     if (blank !== undefined) return store.openBlank({ locationId: blank.locationId });
     const { startOn } = nav;
     const locationId =
@@ -450,12 +399,8 @@ function AppWindow() {
   };
 
   const activity = permissions?.length ? "requires_action" : (conversationStatus ?? "idle");
-  // The plan, above the input box, while some of it is still to do (DESIGN.md section 23): `plan`, read above.
   const firstRequest = permissions?.[0];
-  // Who asked, for a sub-agent's request: only then is the conversation read here.
-  const askerConversation = useAppState((s) =>
-    firstRequest?.subagentId !== undefined ? conversationOf(s) : undefined,
-  );
+  const askerConversation = firstRequest?.subagentId !== undefined ? openConv : undefined;
   const firstAllow = firstRequest?.options.find((o) => o.kind === "allow_once");
 
   useAppShortcuts({
@@ -530,7 +475,6 @@ function AppWindow() {
             ? "docs.title"
             : "sessions.label",
   );
-  // The way back from a page says where it goes.
   const backLabel = t(places.base === "loop" ? "settings.backToLoop" : "settings.back");
   const activeProjectTab: LoopProjectTab | undefined =
     place.id === "loop" && currentLoopProject !== undefined
@@ -541,7 +485,6 @@ function AppWindow() {
           : undefined
       : undefined;
 
-  // The sidebar shared by the sessions and the Loop: top global actions, then the current workspace with its Loop views and session list.
   const mainSidebar = (
     <>
       <SidebarActions
@@ -566,7 +509,6 @@ function AppWindow() {
             const ws = nav.workspaces.find((w) => w.key === key);
             const matched = matchedProjectOf(ws);
             if (matched !== undefined) {
-              // On a project page it stays on that page; anywhere else it lands on Console.
               const nextTab: LoopProjectTab =
                 place.view.at === "project" ? place.view.tab : (place.view.over ?? "console");
               places.openLoopProject(matched.projectKey, nextTab, "sidebar");
@@ -704,11 +646,10 @@ function AppWindow() {
         sidebarActions={place.id === "sessions" || place.id === "loop" ? mainSidebar : null}
         sidebarNotices={<AppNotices />}
         topNotices={<AppNotices at="top" />}
-        // The sessions say what failed in their own notices, with what is the matter with the open one.
         banner={place.id === "sessions" ? null : errorBanner}
         footer={<AccountMenu onSettings={() => places.openSettings()} />}
       >
-        {/* Always here, under whatever else is shown: what was open and half-written is there on the way back. */}
+        {}
         <Place id="sessions" active={place.id === "sessions"}>
           <ShellNotices>
             <SessionNotices
@@ -716,7 +657,7 @@ function AppWindow() {
               shows={blank !== undefined ? "blank" : view !== undefined ? "session" : "nothing"}
             />
             {blank === undefined ? <WorktreeSetupNotice worktree={session?.worktree} /> : null}
-            {/* What is only worth knowing comes after what is the matter, in the plain tone. */}
+            {}
             {blank === undefined &&
             timelineReturn !== undefined &&
             session?.sessionId === timelineReturn.sessionId ? (
@@ -833,7 +774,7 @@ function AppWindow() {
             />
           ) : null}
         </Place>
-        {/* Kept under a page opened from it, as the sessions are. */}
+        {}
         {loopView !== undefined ? (
           <Place id="loop" active={place.id === "loop"}>
             <LoopMain
@@ -923,10 +864,8 @@ function AppWindow() {
         knownLoopSessionIds={knownLoopSessionIds}
         onPick={async (locationId, sessionId) => {
           blankFocus.cancel();
-          // An archived session is not in the list unless archived ones are shown: show them, or the pick would select a hidden row.
           if (sessionsByLocation[locationId]?.find((s) => s.sessionId === sessionId)?.archived)
             nav.setShowArchived(true);
-          // What was found is shown with its workspace, also when it is the session that is open.
           nav.followOpen();
           places.closePage();
           await store.selectSession(locationId, sessionId);
@@ -994,7 +933,6 @@ function AppWindow() {
               unsaved !== undefined,
             );
             if (typeof done === "object") {
-              // Kept open: the same button now says what it will do.
               setUnsaved(done);
               return t("session.deleteUnsavedRefused");
             }

@@ -1,5 +1,5 @@
+import type { AgentDefinition } from "@cycle/harness";
 import { AgentLink, type LinkHandlers } from "./agent-link.ts";
-import type { AgentDefinition } from "./agents.ts";
 import { errorText, type Logger } from "./logger.ts";
 
 type Slot = {
@@ -8,7 +8,6 @@ type Slot = {
   timer?: ReturnType<typeof setTimeout>;
 };
 
-/** Owns links from prewarm until a session takes them. A slot identifies one launch across awaits. */
 export class AgentStandby {
   readonly #slots = new Map<string, Slot>();
   constructor(

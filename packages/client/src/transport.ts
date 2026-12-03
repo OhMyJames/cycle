@@ -1,115 +1,149 @@
-// The half of the transport a client uses. It must run in Electron's main process, which is Node
-// and not Bun, so it uses node:net and node:child_process and nothing of Bun's own API (scripts/check.ts checks).
 import { spawn } from "node:child_process";
+import { closeSync, mkdirSync, openSync, readFileSync, statSync, truncateSync } from "node:fs";
 import { connect } from "node:net";
+import { join } from "node:path";
 import { Duplex, Readable, Writable } from "node:stream";
 import { ndJsonStream, type Stream } from "@agentclientprotocol/sdk/experimental/v2";
 
-/** One end of a connection: ACP messages in and out, and a way to hang up. */
-export type Channel = {
-  stream: Stream;
-  close: () => void;
-  /** What the far side said besides the protocol (a program's standard error): why it failed, if it did. */
-  diagnostics?: () => string;
+type Env = Record<string, string>;
+export type Channel = { stream: Stream; close: () => void; diagnostics?: () => string };
+export type CommandOptions = { command: string[]; env?: Env; cwd?: string };
+export type LocalDaemonOptions = {
+  dataDir: string;
+  daemon: string[];
+  env?: Env;
+  socket?: string;
+  wait?: { total: number; step: number };
+};
+export type SshOptions = {
+  host: string;
+  command: string[];
+  ssh?: string;
+  args?: string[];
+  env?: Env;
 };
 
-/** Connects to a daemon's unix socket. */
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const webStream = (w: Writable, r: Readable) =>
+  ndJsonStream(
+    Writable.toWeb(w) as WritableStream<Uint8Array>,
+    Readable.toWeb(r) as unknown as ReadableStream<Uint8Array>,
+  );
+const fmtTail = (dir: string, k: string, f: string, n: number) => {
+  const p = join(dir, f);
+  try {
+    const t = readFileSync(p, "utf8").trim().slice(-n);
+    return t ? `Its ${k} (${p}):\n${t}` : "";
+  } catch {
+    return "";
+  }
+};
+const daemonLogTail = (d: string) =>
+  [fmtTail(d, "log", "daemon.log", 1500), fmtTail(d, "output", "daemon.out", 1000)]
+    .filter(Boolean)
+    .join("\n");
+
 export const connectUnix = (path: string): Promise<Channel> =>
   new Promise((resolve, reject) => {
-    const socket = connect(path);
-    socket.once("error", reject);
-    socket.once("connect", () => {
-      socket.off("error", reject);
-      // A socket that errors later just ends: the stream closes and the client reconnects.
-      socket.on("error", () => socket.destroy());
-      const { readable, writable } = Duplex.toWeb(socket);
-      resolve({
-        stream: ndJsonStream(
-          writable as WritableStream<Uint8Array>,
-          readable as unknown as ReadableStream<Uint8Array>,
-        ),
-        close: () => socket.destroy(),
-      });
+    const sock = connect(path);
+    const fail = (err: Error) => {
+      sock.destroy();
+      reject(err);
+    };
+    const onTimeout = () => fail(new Error(`Timed out connecting to ${path}`));
+    sock.once("error", fail).setTimeout(2_000, onTimeout);
+    sock.once("connect", () => {
+      sock
+        .setTimeout(0)
+        .off("error", fail)
+        .on("error", () => sock.destroy());
+      const { readable, writable } = Duplex.toWeb(sock);
+      const stream = ndJsonStream(
+        writable as WritableStream<Uint8Array>,
+        readable as unknown as ReadableStream<Uint8Array>,
+      );
+      resolve({ stream, close: () => sock.destroy() });
     });
   });
 
-export type CommandOptions = {
-  command: string[];
-  /** The child's whole environment. Default: this process's. */
-  env?: Record<string, string>;
-  cwd?: string;
+const tryUnix = (s: string) => connectUnix(s).catch(() => undefined);
+
+export const localDaemonChannel = async (o: LocalDaemonOptions): Promise<Channel> => {
+  const socket = o.socket ?? join(o.dataDir, "daemon.sock");
+  const live = await tryUnix(socket);
+  if (live) return live;
+  const [program, ...prefix] = o.daemon;
+  if (!program) throw new Error("No daemon command to run");
+  mkdirSync(o.dataDir, { recursive: true, mode: 0o700 });
+  const output = join(o.dataDir, "daemon.out");
+  try {
+    if (statSync(output).size > 1_000_000) truncateSync(output, 0);
+  } catch {}
+  const fd = openSync(output, "a", 0o600);
+  let exited = false;
+  try {
+    const args = [...prefix, "serve", "--data-dir", o.dataDir, "--socket", socket];
+    const opts = {
+      detached: true,
+      stdio: ["ignore", fd, fd] as ["ignore", number, number],
+      ...(o.env ? { env: o.env } : {}),
+    };
+    const done = () => {
+      exited = true;
+    };
+    spawn(program, args, opts).once("error", done).once("exit", done).unref();
+  } finally {
+    closeSync(fd);
+  }
+  const { total, step } = o.wait ?? { total: 30_000, step: 50 };
+  const deadline = Date.now() + total;
+  for (;;) {
+    const ch = await tryUnix(socket);
+    if (ch) return ch;
+    if (exited || Date.now() > deadline) {
+      await sleep(50);
+      const retry = await tryUnix(socket);
+      if (retry) return retry;
+      const said = daemonLogTail(o.dataDir);
+      throw new Error(
+        `The daemon did not start: nothing is listening on ${socket}${said ? `\n${said}` : ""}`,
+      );
+    }
+    await sleep(step);
+  }
 };
 
-/** Runs a command and speaks ACP over its stdin and stdout. */
-export const commandChannel = (options: CommandOptions): Channel => {
-  const [program, ...args] = options.command;
-  if (program === undefined) throw new Error("No command to run");
-  const child = spawn(program, args, {
-    stdio: ["pipe", "pipe", "pipe"],
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-  });
-  // A command that cannot start (no such program) ends the stream rather than crashing the process.
+export const commandChannel = (o: CommandOptions): Channel => {
+  const [program, ...args] = o.command;
+  if (!program) throw new Error("No command to run");
+  const opts = {
+    stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
+    ...(o.env ? { env: o.env } : {}),
+    ...(o.cwd ? { cwd: o.cwd } : {}),
+  };
+  const child = spawn(program, args, opts);
   child.on("error", () => child.stdin.destroy());
   child.stdin.on("error", () => undefined);
-  // What it says on standard error is the reason it failed (ssh: "Permission denied", the shell: "No such
-  // file"). The last of it is kept for whoever has to tell the user, and it still reaches this process's own.
   let said = "";
-  child.stderr.on("data", (chunk: Buffer) => {
-    said = `${said}${chunk.toString()}`.slice(-2000);
-    process.stderr.write(chunk);
+  child.stderr.on("data", (c: Buffer) => {
+    said = `${said}${c.toString()}`.slice(-2000);
+    process.stderr.write(c);
   });
   return {
     diagnostics: () => said.trim(),
-    stream: ndJsonStream(
-      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
-      Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>,
-    ),
-    close: () => {
-      child.kill();
-    },
+    stream: webStream(child.stdin, child.stdout),
+    close: () => child.kill(),
   };
 };
 
-export type SshOptions = {
-  /** What `ssh` takes: `host`, `user@host`, or an alias from ~/.ssh/config. */
-  host: string;
-  /** What to run on the far side. It must speak ACP on stdin and stdout: `cycle proxy`. */
-  command: string[];
-  /** The ssh program. Replaceable for tests. */
-  ssh?: string;
-  /** Extra arguments, before the host. */
-  args?: string[];
-  env?: Record<string, string>;
-};
-
-/**
- * Reaches a daemon over ssh. It uses the system's `ssh`, so keys, known_hosts and ~/.ssh/config all
- * apply and nothing of ssh is reimplemented. BatchMode is on: there is no one to type a password,
- * and a prompt would hang the connection.
- */
-export const sshChannel = (options: SshOptions): Channel => {
-  return commandChannel({
-    command: sshCommand(options),
-    ...(options.env !== undefined ? { env: options.env } : {}),
-  });
-};
-
-/**
- * The program and arguments that run `options.command` on the host. The one place that decides how ssh is called, so
- * anything else that runs something there (the app updating a daemon) is called the same way.
- */
-export const sshCommand = (options: SshOptions): string[] => [
-  options.ssh ?? "ssh",
-  "-T",
-  "-o",
-  "BatchMode=yes",
-  "-o",
-  "ServerAliveInterval=15",
-  ...(options.args ?? []),
-  // Whatever the host is, it is the host: ssh reads a word that starts with "-" as an option unless this ends them
-  // (-oProxyCommand=... would run a command here).
+const SSH_BASE = ["-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15"];
+export const sshCommand = (o: SshOptions): string[] => [
+  o.ssh ?? "ssh",
+  ...SSH_BASE,
+  ...(o.args ?? []),
   "--",
-  options.host,
-  ...options.command,
+  o.host,
+  ...o.command,
 ];
+export const sshChannel = (o: SshOptions): Channel =>
+  commandChannel({ command: sshCommand(o), ...(o.env ? { env: o.env } : {}) });

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { copyFile, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { copyFile, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import type { DocAnchor, DocRead, QueueUpdate } from "@cycle/protocol";
@@ -234,10 +234,11 @@ test("restarting at the dispatch of an edit leaves its original thread for the u
     const { commentId } = await comment(first, "edit", "Change this");
     firstTurn.open();
     await waitFor(() => fake.log.prompts.length === 2, "the agent to receive the edit");
-    const name = `${sessionId}.jsonl`;
-    await mkdir(join(backup.dir, "sessions"));
-    await copyFile(join(dir, "sessions", name), join(backup.dir, "sessions", name));
-    await copyFile(join(dir, "index.json"), join(backup.dir, "index.json"));
+    for (const suffix of ["", "-wal", "-shm"]) {
+      await copyFile(join(dir, `cycle.db${suffix}`), join(backup.dir, `cycle.db${suffix}`)).catch(
+        () => undefined,
+      );
+    }
     const restarted = fakeAgent();
     const daemon = await Daemon.start({ dataDir: backup.dir, agents: [restarted.definition] });
     try {

@@ -1,6 +1,3 @@
-// Environments (docs/desktop.md "环境"): the Settings section that lists and edits them, the choice of one on the blank
-// conversation, and a session's actions in its title bar. A variable's value is shown only in the editor: never in a
-// list, a menu, a notice or a report.
 import { Button } from "@ui-sdk/react/button";
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
@@ -73,7 +70,6 @@ import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 
-/** How each of the action icons is drawn (the ids are `ACTION_ICONS`: one missing here is a type error). */
 const ACTION_ICON_DRAWN: Record<ActionIcon, (props: IconProps) => React.JSX.Element> = {
   terminal: TerminalIcon,
   play: PlayIcon,
@@ -85,17 +81,12 @@ const ACTION_ICON_DRAWN: Record<ActionIcon, (props: IconProps) => React.JSX.Elem
   clean: TrashIcon,
 };
 
-/** An action's icon: its own when this version knows it, else the terminal. */
 export function ActionIconOf({ icon, size = 14 }: { icon: string | undefined; size?: number }) {
   const id = actionIconOf(icon);
   const Drawn = ACTION_ICON_DRAWN[id];
   return <Drawn size={size} data-icon={id} />;
 }
 
-/**
- * The choice of an action's icon. An id this version does not know shows as the terminal and is kept as it is, unless
- * another is chosen.
- */
 function ActionIconField({
   icon,
   onChange,
@@ -137,7 +128,6 @@ function ActionIconField({
   );
 }
 
-/** What the editor says is wrong with an environment, in the page's words. */
 export const environmentProblemText = (problem: EnvironmentProblem, i18n: Translator): string => {
   const { t, number } = i18n;
   switch (problem.problem) {
@@ -179,7 +169,6 @@ const lineProblemText = (problem: VariableLineProblem, t: Translator["t"]): stri
   }
 };
 
-/** Settings → Environments: one row each, what can be done with it, and the way to add one. */
 export function EnvironmentsSection() {
   const store = useAppStore();
   const i18n = useI18n();
@@ -281,10 +270,6 @@ export function EnvironmentsSection() {
   );
 }
 
-/**
- * A row's facts: how many variables and actions; or, for one the file holds that does not pass the daemon's rules (written
- * by hand or by another version), what to fix: it is not sent until it is.
- */
 function EnvironmentFacts({ environment }: { environment: Environment }) {
   const i18n = useI18n();
   const { t } = i18n;
@@ -305,7 +290,6 @@ function EnvironmentFacts({ environment }: { environment: Environment }) {
   );
 }
 
-/** A script for each system: the one shown is chosen above it; a system with a script of its own is marked. */
 function ScriptsField({
   label,
   note,
@@ -368,7 +352,6 @@ function ScriptsField({
   );
 }
 
-/** Adds or edits one environment. Saved only once it passes the daemon's rules; what is wrong is said in place. */
 export function EnvironmentEditor({
   environment,
   isNew,
@@ -388,7 +371,6 @@ export function EnvironmentEditor({
   const [variablesText, setVariablesText] = useState(() =>
     formatVariables(environment.variables, environment.secrets),
   );
-  // An action without an id, or with another's, is given its own: saving fixes what the daemon would refuse.
   const [actions, setActions] = useState<EnvironmentAction[]>(() => {
     const taken = new Set<string>();
     return environment.actions.map((action) => {
@@ -398,7 +380,6 @@ export function EnvironmentEditor({
       return id === action.id ? action : { ...action, id };
     });
   });
-  // Line problems are said once a save was tried, and then follow what is typed.
   const [checked, setChecked] = useState(false);
   const [problem, setProblem] = useState<EnvironmentProblem | undefined>(undefined);
   const variablesRef = useRef<HTMLTextAreaElement>(null);
@@ -559,12 +540,6 @@ export function EnvironmentEditor({
   );
 }
 
-/**
- * The blank conversation's choice of environment, after its folder: the workspace's default, else what was chosen here
- * (none to start with). With a folder, choosing one makes it the workspace's default; without one, it waits for the
- * folder (`blankEnvironmentOf`). Only when there is an environment to choose; on a location whose daemon cannot take
- * one, it is there and cannot be used, and says why.
- */
 export function EnvironmentPicker({
   blank,
   locationName,
@@ -584,7 +559,6 @@ export function EnvironmentPicker({
   const trigger = useRef<HTMLButtonElement>(null);
   if (environments === undefined || environments.length === 0) return null;
   if (!supported) {
-    // There, so that it is known environments exist, and not usable: a press does nothing, the tip says why.
     const why = t("blank.environment.oldDaemon", { location: locationName });
     return (
       <Tip label={why}>
@@ -650,13 +624,8 @@ export function EnvironmentPicker({
   );
 }
 
-/** How many of a session's actions are buttons of their own; the rest are in a menu after them. */
 const SHOWN_ACTIONS = 2;
 
-/**
- * The actions of a session's environment, in its title bar: each runs in a new terminal of the session, which is shown.
- * Only when it has some, and its daemon can open terminals.
- */
 export function EnvironmentActions({
   locationId,
   environment,
@@ -678,8 +647,6 @@ export function EnvironmentActions({
   if (actions.length === 0) return null;
   const shown = actions.length > SHOWN_ACTIONS + 1 ? actions.slice(0, SHOWN_ACTIONS) : actions;
   const rest = actions.slice(shown.length);
-  // A menu of some of the actions: after the buttons in a wide window, or of all of them in a narrow one, where
-  // the buttons are not shown (main.css), so that the title keeps its room.
   const menu = (which: "rest" | "all", list: typeof actions, label: string) => (
     <Menu
       open={open === which && usable}

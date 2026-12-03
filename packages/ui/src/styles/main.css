@@ -1,8 +1,3 @@
-/* The main column: its header, the notices, the search palette, the account menu. */
-
-/* Main */
-/* The shell (shell.tsx): a place and what it says in the sidebar and the title bar are laid out as if they were the
-   frame's own children; a place that is not shown is not drawn. */
 [data-slot="place"],
 [data-slot="place-part"],
 [data-slot="sidebar-place"],
@@ -23,10 +18,6 @@
   min-height: 0;
 }
 
-/* macOS: the title bar is hidden and the traffic lights sit in the sidebar's corner, so the top of the
-   window is what you drag (the page sets data-platform from the user agent). */
-/* The sidebar's top row, level with the conversation's header: the button that folds it at its right end. On a Mac
-   it is also the strip the window is dragged by, beside the traffic lights. */
 [data-slot="titlebar"] {
   display: none;
 }
@@ -37,9 +28,6 @@ html[data-platform="darwin"] [data-slot="titlebar"] {
   -webkit-app-region: drag;
 }
 
-/* The session sidebar's top row (every platform): as tall as the session header (2.625rem), from the sidebar's top
-   edge (its padding is --cycle-gap, the gap below it 0.5rem), so the fold button sits level with the header's. The
-   same in every place (shell.tsx). */
 html [data-slot="sidebar"] > [data-slot="titlebar"] {
   display: flex;
   align-items: center;
@@ -52,11 +40,6 @@ html[data-platform="darwin"] [data-slot="titlebar"] button {
   -webkit-app-region: no-drag;
 }
 
-/* Folding the sidebar, or opening and closing the right panel, slides the column rather than cutting it off, so it is
-   seen where it went (and where its button or shortcut brings it back from). The one width that moves (motion.md),
-   and only for the buttons and shortcuts (`data-animate`, set for the slide by `slideColumns`, split-layout.tsx): a
-   drag or a window being resized moves it at once. The conversation's column slides with it, in step, so together
-   they always fill the window and the columns beside them keep their width. */
 [data-slot="split"][data-animate]
   > [data-slot="resizable"]:not([data-dragging])
   > [data-slot="resizable-panel"] {
@@ -67,19 +50,14 @@ html[data-platform="darwin"] [data-slot="titlebar"] button {
   overflow: hidden;
 }
 
-/* The sidebar's content keeps its least width (SIDEBAR.min, set on the split by split-layout.tsx) and is clipped, so
-   its rows do not reflow as it narrows. */
 [data-slot="resizable-panel"]#sidebar > [data-slot="sidebar"] {
   min-width: var(--cycle-sidebar-min, 200px);
 }
 
-/* While it slides, the panel's content keeps the width it has open (set on the split by split-layout.tsx) and is
-   clipped on the conversation's side, held to the window's edge as the sidebar's is to the other: nothing in it is
-   squeezed, and a terminal in it is not fitted again on every frame. */
 [data-slot="resizable-panel"]#panel {
   display: flex;
   justify-content: flex-end;
-  /* Not `hidden`: a file scrolled to inside it must not scroll the column sideways. */
+
   overflow: clip;
 }
 
@@ -89,8 +67,6 @@ html[data-platform="darwin"] [data-slot="titlebar"] button {
   min-width: var(--cycle-panel-width, 0);
 }
 
-/* Closed or hidden by a mode, the panel takes no room, even before its column is fitted on starting (the saved layout
-   may have it open), and its handle is not drawn at the window's edge. */
 [data-slot="resizable-panel"]#panel:empty,
 [data-slot="resizable-panel"]#panel:has(> [data-slot="side-panel"][hidden]):not(
   :has(> [data-slot="loop-session-panel"])
@@ -99,11 +75,9 @@ html[data-platform="darwin"] [data-slot="titlebar"] button {
 }
 
 [data-slot="split"] [data-slot="resizable-handle"][data-closed] {
-  /* Not taken out: its room coming back as the panel opens would move the columns a pixel under the slide. */
   visibility: hidden;
 }
 
-/* The room kept for the traffic lights comes and goes with the slide, not before it. */
 html[data-platform="darwin"] [data-slot="split"][data-animate] [data-slot="main-header"] {
   transition: padding-left var(--cycle-motion-disclosure) var(--cycle-ease);
 }
@@ -113,7 +87,6 @@ html[data-platform="darwin"]
   -webkit-app-region: drag;
 }
 
-/* What can be clicked or selected is not a place to drag from: the error's reason has to be selectable. */
 html[data-platform="darwin"]
   :is([data-slot="main-header"], [data-slot="empty"], [data-slot="blank-stage"])
   :is(
@@ -132,13 +105,10 @@ html[data-platform="darwin"]
   -webkit-app-region: no-drag;
 }
 
-/* A drag region takes the clicks of whatever is drawn over it. Dialogs, menus and lists of choices open over the empty state and the
-   session header, so their backdrop and their surface are not part of one: what is on them is clicked, and a click on the backdrop closes. */
 html[data-platform="darwin"] :is([data-slot$="-backdrop"], [data-slot$="-content"]) {
   -webkit-app-region: no-drag;
 }
 
-/* With the sidebar folded the traffic lights sit in the main area's top-left corner: the title bar clears them. */
 html[data-platform="darwin"]
   [data-slot="app"]:has([data-slot="resizable-panel"]#sidebar[data-collapsed])
   [data-slot="main-header"] {
@@ -195,9 +165,6 @@ html[data-platform="darwin"]
   color: var(--ui-destructive);
 }
 
-/* What is the matter with the page, under its title bar (notice-line.tsx): a line tinted with its tone, the icon
-   in the tone, the words in ink on one line, then what can be done. Lined up with the title bar: the icon where the title starts,
-   the close button under its buttons. */
 [data-slot="notice-stack"] {
   flex: none;
   display: flex;
@@ -221,7 +188,6 @@ html[data-platform="darwin"]
   -webkit-app-region: no-drag;
 }
 
-/* One line between two notices, also when the first of them is the last of a stack. */
 :is([data-slot="notice-line"], [data-slot="notice-stack"]) + [data-slot="notice-line"] {
   border-block-start: 0;
 }
@@ -231,7 +197,6 @@ html[data-platform="darwin"]
   --notice-ground: var(--cycle-destructive-soft);
 }
 
-/* Only worth knowing (advice, where the page was opened from): no hue, the ground of a sunken block. */
 [data-slot="notice-line"][data-tone="info"] {
   --notice-tone: var(--cycle-ink-secondary);
   --notice-ground: var(--cycle-surface-message);
@@ -248,8 +213,6 @@ html[data-platform="darwin"]
   animation: cycle-spin 1.2s linear infinite;
 }
 
-/* One line: what does not fit fades out at its end, and the whole of it is its title. Selectable: an error's own words
-   are copied into a report. */
 [data-slot="notice-text"] {
   flex: 1;
   min-width: 0;
@@ -279,9 +242,6 @@ html[data-platform="darwin"]
   color: var(--cycle-ink);
 }
 
-/* What concerns the whole app (app-notice.tsx): cards at the sidebar's foot, over its footer, a card's material with
-   the icon in its tone; the words wrap to four lines at most, whole in the title, then what can be done, at the end. */
-/* In a short window the cards give way and scroll before the list goes under its minimum or the footer is pushed off. */
 [data-slot="app-notices"] {
   flex: 0 1 auto;
   min-height: 0;
@@ -296,7 +256,6 @@ html[data-platform="darwin"]
   flex: none;
 }
 
-/* The list gives some of its floor to a notice: a few rows still show. */
 nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   min-height: 6rem;
 }
@@ -335,7 +294,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   gap: 0.5rem;
 }
 
-/* The icon on the first line's middle. */
 [data-slot="app-notice-head"] > svg {
   flex: none;
   width: 1rem;
@@ -382,8 +340,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   font-size: var(--cycle-text-meta);
 }
 
-/* With the sidebar put away: flat rows under the title bar, like the session's own lines but on the page's ground;
-   the icon where the title starts, the words, what can be done, the close button last, under the title bar's buttons. */
 [data-slot="app-notices"][data-at="top"] {
   flex: none;
   overflow: visible;
@@ -446,7 +402,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   user-select: all;
 }
 
-/* The search palette. ui-sdk's Command is a small bordered box: here it fills the dialog, and the title is for screen readers. */
 [data-palette="search"] {
   width: min(36rem, calc(100vw - 2rem));
   padding: 0;
@@ -507,7 +462,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   color: var(--ui-muted-foreground);
 }
 
-/* Who is signed in, the whole row wide: it opens the app's menu (Settings, the version and its update, signing out). */
 [data-slot="menu-trigger"][data-kind="account-menu"] {
   display: flex;
   align-items: center;
@@ -530,7 +484,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   color: var(--cycle-attention);
 }
 
-/* The first letter of who it is: a quiet circle, as a row's own marks are. */
 [data-slot="avatar"] {
   flex: none;
   display: grid;
@@ -546,7 +499,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   line-height: 1;
 }
 
-/* Wide enough for an address under the name; a longer one fades at the end. */
 [data-slot="menu-content"][data-kind="account-menu"] {
   width: 15rem;
 }
@@ -582,7 +534,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   font-size: var(--cycle-text-meta);
 }
 
-/* The check, and the version at the row's end, right-aligned and quiet. */
 [data-slot="menu-item"][data-kind="update-check"] [data-slot="update-line"] {
   flex: 1;
   min-width: 0;
@@ -596,9 +547,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   font-variant-numeric: tabular-nums;
 }
 
-/* The title bar of every place (shell.tsx): one row of 42px, level with the traffic lights. The place's title at its
-   start (after the button that unfolds the sidebar, while it is folded), its actions at the end. No rule under it: what
-   is under it scrolls up to it (old-cycle's title row). What the window is dragged by on a Mac. */
 [data-slot="main-header"] {
   display: flex;
   align-items: center;
@@ -621,7 +569,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   align-items: center;
 }
 
-/* The panel's button while the panel is open: the selected surface, as a chosen tab has. */
 [data-kind="panel-toggle"][data-active] {
   background: var(--cycle-surface-selected);
 }
@@ -644,7 +591,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   white-space: nowrap;
 }
 
-/* The title gives way last: where it runs shrinks first, then the title. Paths truncate from the start so the repo/folder name at the end stays readable. */
 [data-slot="main-title"] h1 {
   flex: 0 1 auto;
   min-width: 0;
@@ -671,7 +617,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   color: var(--ui-muted-foreground);
 }
 
-/* The title is the button that renames it: it reads as the title, and fades at its end (the fade group above). */
 [data-kind="session-title"] {
   display: block;
   max-width: 100%;
@@ -691,7 +636,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   outline-offset: -1.5px;
 }
 
-/* Renaming in the header: the field is where the title was, as wide as a long title needs and no wider than the row. */
 [data-slot="session-heading"]:has([data-kind="rename-field"]) {
   align-items: center;
 }
@@ -715,14 +659,12 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   color: var(--ui-destructive);
 }
 
-/* The actions at the end: close together, so they read as one group (CYCL-213). */
 [data-slot="main-tools"] [data-slot="row"] {
   flex: none;
   flex-wrap: nowrap;
   gap: 0.25rem;
 }
 
-/* A session's environment actions (docs/desktop.md "环境"), before its menu: each its name, cut when long. */
 [data-slot="environment-actions-bar"] {
   display: flex;
   margin: 0;
@@ -742,13 +684,11 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   font-size: var(--cycle-text-meta);
 }
 
-/* The rest of the actions: a terminal and an arrow, so it is not taken for the session's own menu beside it. */
 [data-slot="menu-trigger"][data-kind="environment-action"] {
   gap: 0.125rem;
   padding-inline: 0.375rem;
 }
 
-/* The menu of all the actions is for a narrow window only; there, it is all there is of them, and the title keeps its room. */
 [data-kind="environment-action"][data-menu="all"] {
   display: none;
 }
@@ -777,8 +717,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   padding: 2rem;
 }
 
-/* A state where content would be (CYCL-67, `state-block.tsx`): nothing yet, loading, failed or away. A page's is
-   centred under a title; an inline one sits in its list or panel with the icon beside the title. */
 [data-slot="state"] {
   display: flex;
   flex-direction: column;
@@ -854,7 +792,6 @@ nav:has([data-slot="app-notice"]) [data-slot="sidebar-scroll"] {
   font-weight: var(--cycle-weight);
 }
 
-/* A path a decision is about (folder trust) is read like a reason: whole, wrapped, selectable. */
 :is([data-slot="reason"], [data-slot="decision-path"]) {
   max-width: 100%;
   padding: 0.375rem 0.625rem;

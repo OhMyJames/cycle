@@ -1,30 +1,19 @@
-/* The sidebar: the sessions, their groups and rows, the switcher. */
-
-/* Sidebar */
 [data-slot="sidebar"] {
-  /* Keep ui-sdk's offscreen form fields inside the sidebar. */
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
   height: 100%;
-  /* 8px in at the sides, and the rows 8 more: a 16px icon is centred 24 in, under the traffic lights' close button
-     (app.ts puts it there). Two lines run down the sidebar: the lead edge, 16 in, where icons, marks, the switcher and
-     the group names start; and the text line, 40 in (a 16px lead column and 8 of gap), where every label and title
-     starts. */
+
   --sidebar-inset: 0.5rem;
   padding: var(--cycle-gap) var(--sidebar-inset) 0.5rem;
   background: var(--cycle-surface-sidebar);
-  /* Normally only the list scrolls. When what is fixed (several locations away, a short window) leaves the list less
-     than its floor, the whole sidebar scrolls, so nothing is cut off and the footer can still be reached. */
+
   overflow-x: hidden;
   overflow-y: auto;
   min-width: 0;
 }
 
-/* Text for a screen reader only. */
-/* Also a session row's time, while pin and its menu take its place: out of sight but still part of the row's name, so
-   the name stays the same under the pointer (for a screen reader, and for a test's locator). */
 [data-slot="visually-hidden"],
 [data-palette="lightbox"] > [data-slot="dialog-title"],
 [data-slot="sidebar"]
@@ -46,8 +35,6 @@
   flex: none;
 }
 
-/* The sidebar's two actions: rows, not boxes, aligned with the session rows under them. The shortcut is on the right,
-   so it can be learnt without hovering. */
 [data-slot="sidebar-actions"] {
   display: flex;
   flex-direction: column;
@@ -80,7 +67,6 @@
   margin-left: auto;
 }
 
-/* The shortcut as plain muted text at the row's end, not a key cap. */
 [data-kind="sidebar-action"] kbd {
   margin-left: auto;
   padding: 0;
@@ -92,10 +78,7 @@
   color: var(--ui-muted-foreground);
 }
 
-/* The list and what belongs to it scroll; the bar above and the footer below stay put. The rows' focus ring is drawn
-   inside them, so nothing here clips it. */
 [data-slot="sidebar-scroll"] {
-  /* The rows' screen-reader text is positioned: held here, it scrolls with the list instead of stretching the sidebar. */
   position: relative;
   flex: 1 0 auto;
   height: 0;
@@ -107,7 +90,7 @@
   padding: 0.25rem var(--sidebar-inset) var(--cycle-gap);
   overflow-x: hidden;
   overflow-y: auto;
-  /* It fades into its end padding rather than being cut flat at the footer. */
+
   mask-image: linear-gradient(to bottom, black calc(100% - var(--cycle-gap)), transparent);
 }
 
@@ -126,7 +109,6 @@
   font-size: var(--cycle-text-meta);
 }
 
-/* Show more, show archived: words in the list on its text line, not buttons beside it; quiet until hovered. */
 :is([data-slot="show-all"], [data-slot="list-toggle"]) {
   align-self: flex-start;
   padding: 0.25rem 0.5rem 0.25rem 2rem;
@@ -151,13 +133,12 @@
   flex: none;
   margin-inline: calc(var(--sidebar-inset) * -1);
   padding: 0.5rem var(--sidebar-inset) 0;
-  /* Its rule is inset as the rows are, so nothing in the sidebar runs edge to edge. */
+
   background:
     linear-gradient(var(--cycle-border-subtle), var(--cycle-border-subtle)) no-repeat center top /
     calc(100% - 2 * var(--sidebar-inset)) 1px;
 }
 
-/* The switcher heads the list under it; a rule over it ends what is the whole app's. */
 [data-slot="location-bar"] {
   display: flex;
   align-items: center;
@@ -172,8 +153,6 @@
   min-width: 0;
 }
 
-/* A location that is away: what and how on the first line with Retry beside it, the reason under it, whole
-   lines wide (an ssh message is long and does not fit in a third of a sidebar). */
 [data-slot="location-state"] {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -216,7 +195,6 @@
   color: var(--cycle-attention);
 }
 
-/* Rows of 28px, as old-cycle's: the list is read at a glance, and many fit. */
 [data-slot="sidebar"] [role="option"] {
   flex: none;
   display: flex;
@@ -234,7 +212,6 @@
     color var(--cycle-motion-state) var(--cycle-ease);
 }
 
-/* Keyboard focus on an unselected list row gets a >= 3:1 focus ring inside; the selected row already has its filled pill and stays borderless. */
 [data-slot="sidebar"] [role="option"]:focus-visible {
   outline: 1.5px solid var(--cycle-focus-ring);
   outline-offset: -1.5px;
@@ -249,7 +226,6 @@
   color: var(--cycle-ink);
 }
 
-/* Selected: a raised chip, the material of what sits above the sidebar, not a darker hole in it. */
 [data-slot="sidebar"] [role="option"][aria-selected="true"] {
   color: var(--cycle-ink);
   background: var(--cycle-surface-raised);
@@ -258,7 +234,6 @@
     0 1px 2px light-dark(rgb(0 0 0 / 5%), rgb(0 0 0 / 40%));
 }
 
-/* A group of the list: its heading, then its rows. */
 [data-slot="listbox-group"] {
   display: flex;
   flex-direction: column;
@@ -268,9 +243,6 @@
   margin-top: 0.5rem;
 }
 
-/* A row's two small cells are one line of the title (1lh), so what is in them sits on the middle of the title's line.
-   The lead holds the agent's logo; every row keeps its 16px, logo or not, so titles start on one line with the
-   actions' labels. A mark (needs you, running, unread) stands where the time would, at the row's end. */
 [data-slot="session-lead"],
 [data-slot="session-draft"],
 [data-slot="session-dot"] {
@@ -289,8 +261,6 @@
   min-width: 1rem;
 }
 
-/* An unsent draft: a small quiet pencil before the time or the mark. It is a line icon in the muted colour, so it
-   reads in light and dark and does not compete with the mark's dot. It never shrinks, the title gives way. */
 [data-slot="session-draft"] {
   margin-left: auto;
   color: var(--ui-muted-foreground);
@@ -315,8 +285,6 @@
   color: var(--cycle-ink);
 }
 
-/* Which agent a session is of, where the location has more than one (sessions.ts `agentLabel`): its logo, before
-   the title in a row and in the header. A mark without its own colour (OpenAI's) takes the quiet text colour. */
 [data-slot="agent-logo"] {
   flex: none;
   display: inline-grid;
@@ -331,7 +299,6 @@
   height: 100%;
 }
 
-/* An agent without a mark: its initial, in a small rounded square. */
 [data-slot="agent-logo"] > [data-kind="initial"] {
   display: grid;
   place-items: center;
@@ -344,12 +311,10 @@
   line-height: 1;
 }
 
-/* In the header the logo sits on the title's line, beside its baseline-aligned words. */
 [data-slot="session-heading"] > [data-slot="agent-logo"] {
   align-self: center;
 }
 
-/* When the session last changed, at the row's end: quiet, and it never gives way to the title (the title fades). */
 [data-slot="session-time"] {
   flex: none;
   margin-left: auto;
@@ -360,8 +325,6 @@
   color: var(--ui-muted-foreground);
 }
 
-/* Under the pointer, or while its menu is open, a row offers pin and its menu where its time was. They sit over the
-   row's end, and the row makes room for them, so the title fades before them rather than running under. */
 [data-slot="sidebar"] [role="option"] {
   position: relative;
 }
@@ -381,12 +344,10 @@
   padding-inline-end: 3.5rem;
 }
 
-/* An away location's row has only the pin: room for one. */
 [data-slot="sidebar"] [role="option"][data-away]:hover {
   padding-inline-end: 2rem;
 }
 
-/* At the row's end beside small words, the mark is a size smaller than the dots elsewhere. */
 [data-slot="session-dot"] > [data-slot="dot"] {
   width: 6px;
   height: 6px;
@@ -396,12 +357,10 @@
   border-radius: 1.5px;
 }
 
-/* A thinner ring at that size, so it stays a ring and is not read as the solid dot of unread. */
 [data-slot="session-dot"] > [data-slot="dot"][data-shape="ring"] {
   box-shadow: inset 0 0 0 1px currentColor;
 }
 
-/* The mark gives way to them as the time does; the row's name still says it (its hidden word). */
 [data-slot="sidebar"]
   [role="option"]:is(:hover, :has([aria-expanded="true"]))
   :is([data-slot="session-dot"], [data-slot="session-draft"]) {
@@ -429,7 +388,6 @@
   background: var(--cycle-surface-selected);
 }
 
-/* A row being renamed: the field takes the title's place, on the title's line. A failed rename says why under it. */
 [data-slot="sidebar"] [role="option"] [data-kind="rename-field"] {
   flex: 1;
   min-width: 0;
@@ -451,8 +409,6 @@
   white-space: normal;
 }
 
-/* The switcher: the workspace shown, an icon if it is on another host, and a square number for what is elsewhere. */
-/* It names what the sidebar shows, so it reads as the sidebar's title: left-aligned, the chevron after the name. */
 [data-kind="workspace-switcher"] {
   display: flex;
   align-items: center;
@@ -495,8 +451,6 @@
   color: var(--ui-muted-foreground);
 }
 
-/* A number in a tinted square: the most urgent class of what is not on screen. The colour agrees with the dot of that
-   class; the tint keeps it lighter than the name beside it. */
 [data-slot="badge"] {
   flex: none;
   min-width: 1.4em;
@@ -525,7 +479,6 @@
   opacity: 0.6;
 }
 
-/* Project-level views (Kanban, Timeline) under the workspace switcher, separated from the session list (CYC-533). */
 [data-slot="project-nav"] {
   display: flex;
   flex-direction: column;

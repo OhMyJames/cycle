@@ -11,13 +11,11 @@ import { DiffView } from "./tool.tsx";
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** The tool call a request carries: in `subject.toolCall` (ACP v2), or the subject itself in the older shape. */
 const callOf = (subject: unknown): Record<string, unknown> => {
   const outer = isObject(subject) ? subject : {};
   return isObject(outer.toolCall) ? outer.toolCall : outer;
 };
 
-/** The most characters of an input shown; what is past them is counted. */
 const MAX_INPUT = 4_000;
 
 const inputText = (input: unknown): { text: string; hidden: number } => {
@@ -32,7 +30,6 @@ const inputText = (input: unknown): { text: string; hidden: number } => {
     : { text, hidden: 0 };
 };
 
-/** What a call was given, as text, and how much of it is not shown when it is long. */
 function InputView({ input }: { input: unknown }) {
   const { t } = useI18n();
   const { text, hidden } = inputText(input);
@@ -46,10 +43,6 @@ function InputView({ input }: { input: unknown }) {
   );
 }
 
-/**
- * What answering allows, shown whole before the answer: the change an edit makes, line by line; the command a shell call
- * runs, as it will run (what it is for is the agent's sentence, and is only beside it); else what the call was given.
- */
 function ProposalView({ proposal, name }: { proposal: Proposal | undefined; name: string }) {
   const { t } = useI18n();
   if (proposal === undefined)
@@ -101,19 +94,12 @@ function ProposalView({ proposal, name }: { proposal: Proposal | undefined; name
   );
 }
 
-/**
- * Where the keyboard goes when a request's card leaves with the focus in it (answered, or closed by the agent): to the
- * card of the next request, a permission or a form, itself and not a button in it, so a second Enter allows nothing the
- * person has not read; when none is left, to the message box. The keyboard never falls to the page.
- */
 export function useFocusHandoff(card: RefObject<HTMLElement | null>) {
   useLayoutEffect(() => {
     const element = card.current;
-    // Runs while the card is still on the page, so the focus can be seen inside it.
     return () => {
       if (element === null || !element.contains(element.ownerDocument.activeElement)) return;
       const page = element.ownerDocument;
-      // After the commit that took the card away, when the next one, if any, is drawn.
       queueMicrotask(() => {
         const next = page.querySelector<HTMLElement>(
           '[data-slot="permissions"] [data-slot="permission"]',
@@ -129,12 +115,7 @@ export type PermissionCardProps = {
   request: PermissionRequest;
   disabled: boolean;
   onAnswer: (key: string, optionId: string | "cancelled") => void | Promise<void>;
-  /** How many more requests wait behind this one. They are shown one at a time, in the order they came. */
   waiting?: number;
-  /**
-   * A sub-agent asks, not the main agent (docs/protocol.md §9): what it was sent to do, or `""` when that is not known.
-   * Absent when the main agent asks.
-   */
   asker?: string | undefined;
 };
 
@@ -161,7 +142,7 @@ export function PermissionCard({
           <span data-slot="permission-waiting">{t("permission.waiting", { count: waiting })}</span>
         ) : null}
       </div>
-      {/* Whose the ask is: the agent's words for the sub-agent are shown as text, never trusted. */}
+      {}
       {asker !== undefined ? (
         <p data-slot="permission-asker">
           {asker !== ""
@@ -178,7 +159,6 @@ export function PermissionCard({
           return (
             <Button
               key={option.optionId}
-              // One main answer: allowing once. The rest are quieter, so that the strong one is not a default to click through.
               data-variant={allowOnce ? "solid" : "outline"}
               aria-label={label}
               title={tip}

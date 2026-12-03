@@ -18,9 +18,9 @@ export type Review = {
     prose?: string;
 };
 export declare const reviewOf: (tool: ToolItem) => Review | undefined;
-export declare const isPendingReview: (tool: ToolItem) => boolean;
-export declare const isRunningReview: (tool: ToolItem) => boolean;
-export declare const reviewTally: (review: Review) => {
+export declare const isPendingReview: (t: ToolItem) => boolean;
+export declare const isRunningReview: (t: ToolItem) => boolean;
+export declare const reviewTally: (r: Review) => {
     total: number;
     confirmed: number;
     plausible: number;

@@ -1,12 +1,11 @@
 // A session's environment (docs/protocol.md §6 "环境"): checked, kept in the index only, given to every launch of the
 // session's agent, summed up in the list without values, and its actions run in the session's terminals.
 import { expect, test } from "bun:test";
-import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { checkEnvironment } from "@cycle/protocol";
 import { scriptFor } from "../src/environment.ts";
-import { Daemon, indexPath, sessionsDir } from "../src/index.ts";
+import { Daemon } from "../src/index.ts";
 import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { daemonHarness } from "./support.ts";
@@ -87,10 +86,11 @@ test("the list sums the environment up without a value; the values are in the in
     actions: [{ id: "dev", name: "Dev server" }],
   });
   expect(JSON.stringify(listed)).not.toContain("s3cret-pass");
-  for (const file of await readdir(sessionsDir(dir))) {
-    expect(await readFile(join(sessionsDir(dir), file), "utf8")).not.toContain("s3cret-pass");
-  }
-  expect(await readFile(indexPath(dir), "utf8")).toContain("s3cret-pass");
+  const { CycleDb, SessionIndex } = await import("../src/index.ts");
+  const db = CycleDb.open(dir);
+  expect(JSON.stringify(db.readRecords(sessionId, 0, 10_000))).not.toContain("s3cret-pass");
+  expect(JSON.stringify(new SessionIndex(db).get(sessionId))).toContain("s3cret-pass");
+  db.close();
 });
 
 test.each([
@@ -174,9 +174,9 @@ test("each harness hands its adapter the session's variables its own way: Claude
   const { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } = await import(
     "node:fs"
   );
-  const { claudeHarness } = await import("../src/claude-agent.ts");
-  const { codexHarness } = await import("../src/codex-agent.ts");
-  const { agyHarness } = await import("../src/agy-agent.ts");
+  const { claudeHarness } = await import("@cycle/harness-claude");
+  const { codexHarness } = await import("@cycle/harness-codex");
+  const { agyHarness } = await import("@cycle/harness-agy");
   const { ConfigSchema } = await import("../src/config.ts");
   const configs = join(dir, "adapter-configs.txt");
   const self = join(dir, "self.sh");
@@ -235,7 +235,7 @@ test("each harness hands its adapter the session's variables its own way: Claude
 
 test("Daemon passes loopRole into LaunchContext on new and resume, and claudeHarness forwards it in CYCLE_ADAPTER_CONFIG", async () => {
   const { chmodSync, existsSync, readFileSync, writeFileSync } = await import("node:fs");
-  const { claudeHarness } = await import("../src/claude-agent.ts");
+  const { claudeHarness } = await import("@cycle/harness-claude");
   const { ConfigSchema } = await import("../src/config.ts");
 
   const { daemon, fake } = await start();
@@ -366,10 +366,13 @@ test("a secret reaches a terminal and a script, and never the commands an agent 
       },
     },
   });
-  const kept = await readFile(indexPath(dir), "utf8");
-  expect(kept).not.toContain("tok-abc123");
-  const entry = JSON.parse(kept).sessions[sessionId];
-  expect(entry.environment.secrets).toHaveLength(2);
+  const { CycleDb, SessionIndex } = await import("../src/index.ts");
+  const db = CycleDb.open(dir);
+  const entry = new SessionIndex(db).get(sessionId);
+  db.close();
+  if (!entry) throw new Error("missing entry");
+  expect(JSON.stringify(entry)).not.toContain("tok-abc123");
+  expect((entry.environment as { secrets: unknown[] }).secrets).toHaveLength(2);
   expect(commandVariables(entry)).not.toHaveProperty("API_TOKEN");
   const shell = await shellVariables(entry, dir);
   expect(shell.variables).toMatchObject({

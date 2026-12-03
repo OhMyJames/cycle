@@ -1,190 +1,183 @@
-import { SessionOriginSchema, SessionUsageSchema, WorktreeSummarySchema } from "@cycle/protocol";
-import { z } from "zod";
-import { JsonFile, readJsonFile } from "./json-file.ts";
+import { META, SessionPageSchema } from "@cycle/protocol";
+import {
+  type CycleDb,
+  IndexUnreadableError,
+  resolveDb,
+  type SessionEntry,
+  SessionEntrySchema,
+} from "./db.ts";
+import { INVALID_PARAMS, RpcError } from "./errors.ts";
 
-/** One session as the daemon records it. The history itself is in the session's log. */
-export const SessionEntrySchema = z.object({
-  agent: z.string(),
-  /** The id the agent knows the session by. The same as the session's id when the agent adopted it. */
-  agentSessionId: z.string(),
-  cwd: z.string(),
-  title: z.string().optional(),
-  /**
-   * True when `title` came from the agent, and so may be replaced by a newer one from it. A title
-   * without this is the user's (it is all there was before agents named sessions), and stays.
-   */
-  titleFromAgent: z.boolean().optional(),
-  /**
-   * What the session was created with beyond its directory, sent to the agent every time it starts.
-   * Servers can carry secrets (env, headers): they are here, in the 0600 index, and nowhere else.
-   */
-  additionalDirectories: z.array(z.string()).optional(),
-  mcpServers: z.array(z.unknown()).optional(),
-  systemPrompt: z.unknown().optional(),
-  /**
-   * The environment the session was made with (docs/protocol.md §6 "环境"): its variables can be secrets, so it is here,
-   * in the 0600 index, and not in the log. Checked when it was taken; read back as it was written.
-   */
-  environment: z.unknown().optional(),
-  /**
-   * The session plugins it loads, by name (docs/protocol.md §6 "会话插件"): found among the shipped ones each time its
-   * agent starts, so an update of Cycle brings their newer text.
-   */
-  plugins: z.array(z.string()).optional(),
-  /** Who started the session (docs/protocol.md §6, CYC-534). Absent for human sessions. */
-  origin: SessionOriginSchema.optional(),
-  /**
-   * The worktree the session is in (docs/protocol.md §6 "Worktree"); `cwd` is its path. `managed`: Cycle made it, so
-   * its setup ran and its cleanup runs before it goes. Cycle only ever removes a managed one.
-   */
-  worktree: WorktreeSummarySchema.optional(),
-  /** The agent's latest `usage_update`: shown in the session list. */
-  usage: SessionUsageSchema.optional(),
-  archived: z.boolean().optional(),
-  /** True while prompts wait for the agent or a return receipt. Loading reads these from the log. */
-  queued: z.boolean().optional(),
-  /**
-   * How far the clients have seen the session (`_cycle/session/mark_read`), and the seq of the last
-   * record worth seeing: a turn that ended or a request for approval. The session is unread when the
-   * second is past the first. Both are absent from an index written before they existed, and count
-   * as 0: such a session is not unread.
-   */
-  readSeq: z.number().int().nonnegative().optional(),
-  attentionSeq: z.number().int().nonnegative().optional(),
-  /**
-   * True once a turn of the session has been answered (it ended with `end_turn`): from then on the agent has a
-   * record of its own, which a restarted agent must find. Sent to it as `cycle/hadTurn`.
-   */
-  hadTurn: z.boolean().optional(),
-  /**
-   * True once the person's first message is in the log: only then is the session in the list (docs/protocol.md §6).
-   * False from creation until then. Absent from an entry written before the list asked: read from the log once.
-   */
-  prompted: z.boolean().optional(),
-  /**
-   * True from the record that opens a turn (the person's message, a `running` or `requires_action`) until an idle: a
-   * turn is open in the log. Loading a session finds by it a turn the daemon stopped in the middle of, which gets its
-   * end on record (docs/protocol.md §8). Absent from an entry written before it existed: then the log is read once.
-   */
-  turnOpen: z.boolean().optional(),
-  /** Cached summary of a settled log on disk (`logStamp` guards against external edits, truncation or missing files). */
-  lastSeq: z.number().int().nonnegative().optional(),
-  updatedAt: z.string().optional(),
-  logStamp: z.string().optional(),
-  /** What was asked of the agent with `session/set_config_option`, applied again when it is restarted. */
-  config: z.record(z.string(), z.string()).optional(),
-  createdAt: z.string(),
-});
-export type SessionEntry = z.infer<typeof SessionEntrySchema>;
+export { IndexUnreadableError, type SessionEntry, SessionEntrySchema };
 
 export type SessionPosition = readonly [createdAt: string, sessionId: string];
+
 export const comparePosition = (
   [time, id]: SessionPosition,
   [otherTime, otherId]: SessionPosition,
 ): number =>
   time > otherTime ? -1 : time < otherTime ? 1 : id < otherId ? -1 : id > otherId ? 1 : 0;
 
-const IndexSchema = z.object({
-  version: z.literal(1),
-  sessions: z.record(z.string(), SessionEntrySchema),
-});
+const sameField = (a: unknown, b: unknown): boolean =>
+  Object.is(a, b) ||
+  (typeof a === "object" &&
+    a !== null &&
+    typeof b === "object" &&
+    b !== null &&
+    JSON.stringify(a) === JSON.stringify(b));
 
-/** The index is there but cannot be read. It is not replaced: it cannot be rebuilt. */
-export class IndexUnreadableError extends Error {
-  constructor(path: string, detail: string) {
-    super(
-      `The session index at ${path} cannot be read (${detail}). Fix or move it; it is not replaced.`,
-    );
-    this.name = "IndexUnreadableError";
-  }
-}
-
-/**
- * Which sessions are Cycle's, and what the daemon knows of each. Kept apart from
- * the logs so that listing does not scan them. Written whole, to a temporary file that is then
- * renamed over the old one, so a crash leaves the old index or the new one and never half of one.
- */
 export class SessionIndex {
-  readonly #file: JsonFile<ReadonlyMap<string, SessionEntry>>;
-  /** The order of creation, and the sessions it was made of: made again once they are not the ones kept. */
+  readonly #db: CycleDb;
+  #sessions = new Map<string, SessionEntry>();
   #createdOrder: { of: ReadonlyMap<string, SessionEntry>; order: [string, string][] } | undefined;
 
-  private constructor(path: string, sessions: Map<string, SessionEntry>) {
-    this.#file = new JsonFile<ReadonlyMap<string, SessionEntry>>(path, sessions, (value) => ({
-      version: 1,
-      sessions: Object.fromEntries(value),
-    }));
+  constructor(db: CycleDb) {
+    this.#db = db;
+    for (const row of db.sessionRows()) {
+      this.#sessions.set(row.id, SessionEntrySchema.parse(JSON.parse(row.entryJson)));
+    }
   }
 
-  static async load(path: string): Promise<SessionIndex> {
-    const parsed = await readJsonFile(
-      path,
-      IndexSchema,
-      (detail) => new IndexUnreadableError(path, detail),
-    );
-    return new SessionIndex(path, new Map(Object.entries(parsed?.sessions ?? {})));
+  static async load(dbOrPath: CycleDb | string): Promise<SessionIndex> {
+    return new SessionIndex(resolveDb(dbOrPath).db);
   }
 
+  get db(): CycleDb {
+    return this.#db;
+  }
   get(sessionId: string): SessionEntry | undefined {
-    return this.#file.value.get(sessionId);
+    return this.#sessions.get(sessionId);
   }
-
   list(): [string, SessionEntry][] {
-    return [...this.#file.value.entries()];
+    return [...this.#sessions.entries()];
   }
 
-  /** Stable keys for paging. Metadata edits keep the order, and a cursor survives deletion of its row. */
   createdOrder(): ReadonlyArray<readonly [string, string]> {
-    const sessions = this.#file.value;
+    const sessions = this.#sessions;
     if (this.#createdOrder?.of !== sessions) {
-      const order = [...sessions.entries()]
-        .map(([id, e]): [string, string] => [e.createdAt, id])
-        .sort(comparePosition);
-      this.#createdOrder = { of: sessions, order };
+      this.#createdOrder = {
+        of: sessions,
+        order: [...sessions.entries()]
+          .map(([id, e]): [string, string] => [e.createdAt, id])
+          .sort(comparePosition),
+      };
     }
     return this.#createdOrder.order;
   }
 
-  put(sessionId: string, entry: SessionEntry): Promise<void> {
-    return this.#change((sessions) => {
-      sessions.set(sessionId, SessionEntrySchema.parse(entry));
-    });
+  async put(sessionId: string, entry: SessionEntry): Promise<void> {
+    const parsed = SessionEntrySchema.parse(entry);
+    this.#db.putSession(sessionId, parsed.createdAt, JSON.stringify(parsed));
+    const next = new Map(this.#sessions);
+    next.set(sessionId, parsed);
+    this.#sessions = next;
   }
 
-  /**
-   * Changes an entry. A function is given the entry as it is when its turn in the queue comes, so a
-   * change that depends on what is there (a mark that only moves forward) cannot be undone by one
-   * made while it waited.
-   */
-  update(
+  async update(
     sessionId: string,
     change: Partial<SessionEntry> | ((entry: SessionEntry) => Partial<SessionEntry>),
   ): Promise<void> {
-    return this.#change((sessions) => {
-      const entry = sessions.get(sessionId);
-      if (entry === undefined) throw new Error(`No session ${sessionId} in the index`);
-      const patch = typeof change === "function" ? change(entry) : change;
-      sessions.set(sessionId, SessionEntrySchema.parse({ ...entry, ...patch }));
-    });
+    const entry = this.#sessions.get(sessionId);
+    if (entry === undefined) throw new Error(`No session ${sessionId} in the index`);
+    const patch = typeof change === "function" ? change(entry) : change;
+    if ((Object.keys(patch) as (keyof SessionEntry)[]).every((k) => sameField(entry[k], patch[k])))
+      return;
+    const nextEntry = SessionEntrySchema.parse({ ...entry, ...patch });
+    this.#db.putSession(sessionId, nextEntry.createdAt, JSON.stringify(nextEntry));
+    const next = new Map(this.#sessions);
+    next.set(sessionId, nextEntry);
+    if (this.#createdOrder?.of === this.#sessions && nextEntry.createdAt === entry.createdAt) {
+      this.#createdOrder = { of: next, order: this.#createdOrder.order };
+    }
+    this.#sessions = next;
   }
 
-  /** Resolves when every change made so far is on disk. */
-  flush(): Promise<void> {
-    return this.#file.flush();
-  }
+  async flush(): Promise<void> {}
 
-  delete(sessionId: string): Promise<void> {
-    return this.#change((sessions) => {
-      sessions.delete(sessionId);
-    });
-  }
-
-  /** `apply` changes a copy of the sessions. */
-  #change(apply: (sessions: Map<string, SessionEntry>) => void): Promise<void> {
-    return this.#file.change((current) => {
-      const sessions = new Map(current);
-      apply(sessions);
-      return { value: sessions, answer: undefined };
-    });
+  async delete(sessionId: string): Promise<void> {
+    if (!this.#sessions.has(sessionId)) return;
+    this.#db.deleteSession(sessionId);
+    const next = new Map(this.#sessions);
+    next.delete(sessionId);
+    if (this.#createdOrder?.of === this.#sessions) {
+      this.#createdOrder = {
+        of: next,
+        order: this.#createdOrder.order.filter(([, id]) => id !== sessionId),
+      };
+    }
+    this.#sessions = next;
   }
 }
+
+const decodeCursor = (cursor: string): SessionPosition => {
+  try {
+    const bytes = Buffer.from(cursor, "base64url");
+    const key = JSON.parse(bytes.toString("utf8"));
+    if (
+      bytes.toString("base64url") === cursor &&
+      Array.isArray(key) &&
+      key.length === 2 &&
+      typeof key[0] === "string" &&
+      typeof key[1] === "string"
+    )
+      return [key[0], key[1]];
+  } catch {}
+  throw new RpcError(INVALID_PARAMS, "Invalid session list cursor");
+};
+
+export const sessionPage = (
+  index: SessionIndex,
+  params: { cwd?: string | null; cursor?: string | null; _meta?: Record<string, unknown> | null },
+  allow?: (entry: SessionEntry) => boolean,
+): { entries: [string, SessionEntry][]; nextCursor?: string } => {
+  const raw = params._meta?.[META.page];
+  if (raw === undefined && params.cursor == null) {
+    return {
+      entries: index
+        .list()
+        .filter(
+          ([, e]) =>
+            (params.cwd == null || e.cwd === params.cwd) && (allow === undefined || allow(e)),
+        ),
+    };
+  }
+  const options = SessionPageSchema.safeParse(raw);
+  if (!options.success) throw new RpcError(INVALID_PARAMS, "Invalid session list page options");
+  const { limit, agent, createdFrom, createdBefore } = options.data;
+  const from = createdFrom && new Date(createdFrom).toISOString();
+  const before = createdBefore && new Date(createdBefore).toISOString();
+  const after = params.cursor == null ? undefined : decodeCursor(params.cursor);
+  const order = index.createdOrder();
+  let start = 0;
+  if (after !== undefined) {
+    for (let end = order.length; start < end; ) {
+      const mid = (start + end) >> 1;
+      const key = order[mid];
+      if (key && comparePosition(key, after) <= 0) start = mid + 1;
+      else end = mid;
+    }
+  }
+  const entries: [string, SessionEntry][] = [];
+  let last: SessionPosition | undefined;
+  for (let i = start; i < order.length; i++) {
+    const key = order[i];
+    if (!key) continue;
+    const [createdAt, id] = key;
+    if (from && createdAt < from) break;
+    if (before && createdAt >= before) continue;
+    const e = index.get(id);
+    if (
+      !e ||
+      (allow !== undefined && !allow(e)) ||
+      (agent !== undefined && e.agent !== agent) ||
+      (params.cwd != null && e.cwd !== params.cwd)
+    )
+      continue;
+    if (entries.length === limit && last) {
+      return { entries, nextCursor: Buffer.from(JSON.stringify(last)).toString("base64url") };
+    }
+    entries.push([id, e]);
+    last = key;
+  }
+  return { entries };
+};

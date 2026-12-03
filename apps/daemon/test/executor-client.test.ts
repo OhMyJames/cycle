@@ -7,6 +7,7 @@ import {
   methods,
   ndJsonStream,
 } from "@agentclientprotocol/sdk/experimental/v2";
+import { claudeHarness } from "@cycle/harness-claude";
 import {
   CycleErrorCode,
   META,
@@ -15,7 +16,6 @@ import {
   worktreeGit,
   worktreeVerify,
 } from "@cycle/protocol";
-import { claudeHarness } from "../src/claude-agent.ts";
 import { ConfigSchema } from "../src/config.ts";
 import { executorReposDir, executorTokenPath } from "../src/data-dir.ts";
 import { ExecutorClient, readExecutorToken, webSocketStream } from "../src/executor-client.ts";

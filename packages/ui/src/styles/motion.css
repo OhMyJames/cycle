@@ -1,6 +1,3 @@
-/* Less motion for those who ask for it (prefers-reduced-motion). The one place `!important` is used: a
-   reduction has to win over every animation, whatever its selector. Only this file may use it (biome.json). */
-
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -9,7 +6,6 @@
     transition: none !important;
   }
 
-  /* The end fade is not motion: it is drawn by an animation on scroll, and stays. */
   :is(
     [data-slot="location-name"],
     [data-slot="session-title"],
@@ -44,7 +40,6 @@
     [data-slot="blank-agent-name"],
     [data-slot="blank-recent-name"],
     [data-slot="notice-text"],
-    /* A step's label fades in elsewhere: here only its end fade is left. */
     [data-slot="step-label"],
     [data-kind="session-title"]
   ) {
@@ -52,7 +47,6 @@
     animation-timeline: scroll(self inline) !important;
   }
 
-  /* A long thought's edge fades the same way, down its height. */
   [data-slot="thought-scroll"][data-scrolls] {
     animation: cycle-thought-edges linear both !important;
     animation-timeline: scroll(self block) !important;

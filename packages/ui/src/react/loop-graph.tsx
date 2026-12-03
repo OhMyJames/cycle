@@ -1,12 +1,5 @@
-// The second level of a work item (CYC-513, docs/protocol.md §17): its Task Graph. The board card shows it in short
-// (`passed/total` and the node Loop is on); the drawer lists the nodes in topological order, auto-expanding running or
-// stuck nodes, showing rounds/duration/commit/dependencies/files, a verified session jump, confirmed skip, and in-place
-// edit (`edit_node`). Events carry only words and numbers, never node text.
 import { Button } from "@ui-sdk/react/button";
-import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
-import { Input } from "@ui-sdk/react/input";
-import { Textarea } from "@ui-sdk/react/textarea";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type {
   LoopActFailure,
   LoopGraph,
@@ -22,9 +15,14 @@ import { ConfirmDialog, FormDialog } from "./dialogs.tsx";
 import { useI18n } from "./i18n.tsx";
 import { ChevronDownIcon, ChevronRightIcon, ProgressRingIcon } from "./icons.tsx";
 import { useNow } from "./now.ts";
+import { AreaField, formatLoopMinutes, keyedStrings, TextField } from "./page-primitives.tsx";
 import { useAppStore } from "./store-context.tsx";
 
-/** The words the dictionary has for where a graph came from. */
+const NODE_TITLE_MAX = 200;
+const NODE_GOAL_MAX = 4000;
+const NODE_VERIFY_MAX = 20;
+const NODE_VERIFY_LINE_MAX = 500;
+
 const sourceWord = (source: LoopGraphSource): "plan_doc" | "auto_planner" | "single" =>
   source === "single"
     ? "single"
@@ -32,28 +30,29 @@ const sourceWord = (source: LoopGraphSource): "plan_doc" | "auto_planner" | "sin
       ? "auto_planner"
       : "plan_doc";
 
-/** `plan`: written in the plan document (or edited by hand); `auto`: made by the planner; `fix`: added to repair. */
 const originWord = (node: LoopGraphNode, source: LoopGraphSource): "plan" | "auto" | "fix" =>
   node.origin === "fix" ? "fix" : sourceWord(source) === "auto_planner" ? "auto" : "plan";
 
-/** Items with keys that stay unique when two read the same. */
-const keyed = (items: string[]) => {
-  const seen = new Map<string, number>();
-  return items.map((item) => {
-    const n = seen.get(item) ?? 0;
-    seen.set(item, n + 1);
-    return { key: `${item}#${n}`, item };
-  });
+const spanText = (
+  startIso: string,
+  endMs: number,
+  t: (key: string, params?: Record<string, string | number>) => string,
+) => {
+  const startMs = Date.parse(startIso);
+  return Number.isNaN(startMs) || Number.isNaN(endMs)
+    ? undefined
+    : formatLoopMinutes(endMs - startMs, t);
 };
 
-/** The version a verdict checked, short; an older server's QA node carries it as its `commitSha`. */
-const verifiedRefOf = (node: LoopGraphNode): string | null =>
-  node.verdictRef ?? (node.role === "qa" ? node.commitSha : null);
+function LiveNodeDuration({ startedAt }: { startedAt: string }) {
+  const { t } = useI18n();
+  const label = spanText(startedAt, useNow(), t);
+  return label !== undefined ? <span>{label}</span> : null;
+}
 
-/** One artifact: a link when its ref is https, mono text for a commit, else just the label. */
 function ArtifactItem({ artifact }: { artifact: LoopGraphArtifact }) {
   const { t } = useI18n();
-  const ref = artifact.ref;
+  const { ref } = artifact;
   return (
     <span data-slot="loop-graph-artifact" data-kind={artifact.kind}>
       <span>{t(`loop.graph.artifact.${artifact.kind}`)}</span>{" "}
@@ -70,34 +69,23 @@ function ArtifactItem({ artifact }: { artifact: LoopGraphArtifact }) {
   );
 }
 
-const NODE_TITLE_MAX = 200;
-const NODE_GOAL_MAX = 4000;
-const NODE_VERIFY_MAX = 20;
-const NODE_VERIFY_LINE_MAX = 500;
-
-const formatSpan = (
-  startMs: number,
-  endMs: number,
-  t: (key: string, params?: Record<string, string | number>) => string,
-): string | undefined => {
-  if (Number.isNaN(startMs) || Number.isNaN(endMs)) return undefined;
-  const minutes = Math.floor(Math.max(0, endMs - startMs) / 60_000);
-  if (minutes < 1) return t("loop.run.underMinute");
-  const hours = Math.floor(minutes / 60);
-  return hours > 0
-    ? t("loop.stage.hoursMinutes", { hours, minutes: minutes % 60 })
-    : t("loop.stage.minutes", { minutes });
-};
-
-/** Only running nodes subscribe to the 30s clock; finished or paused nodes never tick. */
-function LiveNodeDuration({ startedAt }: { startedAt: string }) {
-  const { t } = useI18n();
-  const now = useNow();
-  const label = formatSpan(Date.parse(startedAt), now, t);
-  return label !== undefined ? <span>{label}</span> : null;
+function GraphField({
+  name,
+  label,
+  children,
+}: {
+  name: string;
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <div data-slot="loop-graph-field" data-field={name}>
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+    </div>
+  );
 }
 
-/** Compact ring + passed/total signal on cards (`compact`), or with inline current node title in wide Console rows. */
 export function GraphProgress({
   graph,
   compact = false,
@@ -106,7 +94,6 @@ export function GraphProgress({
   compact?: boolean | undefined;
 }) {
   const { t } = useI18n();
-  const stuck = graph.failed + graph.blocked > 0;
   const baseLabel = t("loop.graph.progressLabel", { passed: graph.passed, total: graph.total });
   const tip =
     graph.currentNodeTitle !== null
@@ -115,7 +102,7 @@ export function GraphProgress({
   return (
     <span
       data-slot="loop-graph-progress"
-      data-stuck={stuck ? "" : undefined}
+      data-stuck={graph.failed + graph.blocked > 0 ? "" : undefined}
       {...(compact ? { role: "img" as const, "aria-label": tip } : {})}
       title={compact ? tip : baseLabel}
     >
@@ -168,15 +155,17 @@ function GraphNode({
     if (node.status === "running" || node.status === "blocked" || node.status === "failed")
       setOpen(true);
   }, [node.status]);
+
   const liveDuration =
     node.status === "running" && node.startedAt !== null && node.finishedAt === null;
   const staticDuration =
     !liveDuration && node.startedAt !== null && node.finishedAt !== null
-      ? formatSpan(Date.parse(node.startedAt), Date.parse(node.finishedAt), t)
+      ? spanText(node.startedAt, Date.parse(node.finishedAt), t)
       : undefined;
   const isQa = node.role === "qa";
   const role = node.role ?? "dev";
-  const verifiedRef = node.verdict != null ? verifiedRefOf(node) : null;
+  const verifiedRef =
+    node.verdict != null ? (node.verdictRef ?? (isQa ? node.commitSha : null)) : null;
   const artifacts = node.artifacts ?? [];
   const inputs = node.inputs ?? [];
   const readOnlyRole = node.role === "research" || node.role === "design" ? node.role : undefined;
@@ -190,12 +179,6 @@ function GraphNode({
     liveDuration ||
     staticDuration !== undefined ||
     shortSha !== undefined;
-  const detail = [
-    ["goal", node.goal],
-    ["summary", node.summary],
-    ["report", node.report ?? null],
-    ["lastError", node.lastError],
-  ] as const;
 
   return (
     <li data-slot="loop-graph-node" data-status={node.status} data-id={node.id}>
@@ -235,7 +218,7 @@ function GraphNode({
       {hasMeta ? (
         <div data-slot="loop-graph-meta">
           {isQa ? <span data-slot="loop-graph-tag">{t("loop.graph.qaSession")}</span> : null}
-          {readOnlyRole !== undefined ? (
+          {readOnlyRole ? (
             <span data-slot="loop-graph-tag">{t(`loop.graph.${readOnlyRole}Session`)}</span>
           ) : null}
           {node.origin === "fix" && !isQa ? (
@@ -264,76 +247,62 @@ function GraphNode({
 
       {open ? (
         <dl data-slot="loop-graph-detail">
-          {detail.map(([name, text]) =>
-            text !== null && text !== "" ? (
-              <div key={name} data-slot="loop-graph-field" data-field={name}>
-                <dt>{t(`loop.graph.${name}`)}</dt>
-                <dd>{text}</dd>
-              </div>
+          {(
+            [
+              ["goal", node.goal],
+              ["summary", node.summary],
+              ["report", node.report ?? null],
+              ["lastError", node.lastError],
+            ] as const
+          ).map(([name, text]) =>
+            text ? (
+              <GraphField key={name} name={name} label={t(`loop.graph.${name}`)}>
+                {text}
+              </GraphField>
             ) : null,
           )}
           {inputs.length > 0 ? (
-            <div data-slot="loop-graph-field" data-field="inputs">
-              <dt>{t("loop.graph.inputs")}</dt>
-              <dd>
-                <ul data-slot="loop-graph-mono-list">
-                  {inputs.map((input) => (
-                    <li key={`${input.fromNodeId}:${input.kind}:${input.label}`}>
-                      {t("loop.graph.inputFrom", {
-                        title: titleById.get(input.fromNodeId) ?? input.fromNodeId,
-                        kind: t(`loop.graph.artifact.${input.kind}`),
-                        label: input.label,
-                      })}
-                    </li>
-                  ))}
-                </ul>
-              </dd>
-            </div>
+            <GraphField name="inputs" label={t("loop.graph.inputs")}>
+              <ul data-slot="loop-graph-mono-list">
+                {inputs.map((input) => (
+                  <li key={`${input.fromNodeId}:${input.kind}:${input.label}`}>
+                    {t("loop.graph.inputFrom", {
+                      title: titleById.get(input.fromNodeId) ?? input.fromNodeId,
+                      kind: t(`loop.graph.artifact.${input.kind}`),
+                      label: input.label,
+                    })}
+                  </li>
+                ))}
+              </ul>
+            </GraphField>
           ) : null}
           {artifacts.length > 0 ? (
-            <div data-slot="loop-graph-field" data-field="artifacts">
-              <dt>{t("loop.graph.artifacts")}</dt>
-              <dd>
-                <ul data-slot="loop-graph-mono-list">
-                  {artifacts.map((a) => (
-                    <li key={`${a.kind}:${a.label}:${a.ref ?? ""}`}>
-                      <ArtifactItem artifact={a} />
-                    </li>
-                  ))}
-                </ul>
-              </dd>
-            </div>
+            <GraphField name="artifacts" label={t("loop.graph.artifacts")}>
+              <ul data-slot="loop-graph-mono-list">
+                {artifacts.map((a) => (
+                  <li key={`${a.kind}:${a.label}:${a.ref ?? ""}`}>
+                    <ArtifactItem artifact={a} />
+                  </li>
+                ))}
+              </ul>
+            </GraphField>
           ) : null}
           {node.dependsOn.length > 0 ? (
-            <div data-slot="loop-graph-field" data-field="dependsOn">
-              <dt>{t("loop.graph.dependsOn")}</dt>
-              <dd>{node.dependsOn.map((id) => titleById.get(id) ?? id).join(", ")}</dd>
-            </div>
+            <GraphField name="dependsOn" label={t("loop.graph.dependsOn")}>
+              {node.dependsOn.map((id) => titleById.get(id) ?? id).join(", ")}
+            </GraphField>
           ) : null}
-          {node.filesHint.length > 0 ? (
-            <div data-slot="loop-graph-field" data-field="filesHint">
-              <dt>{t("loop.graph.filesHint")}</dt>
-              <dd>
+          {(["filesHint", "verify"] as const).map((field) =>
+            node[field].length > 0 ? (
+              <GraphField key={field} name={field} label={t(`loop.graph.${field}`)}>
                 <ul data-slot="loop-graph-mono-list">
-                  {keyed(node.filesHint).map(({ key, item }) => (
+                  {keyedStrings(node[field]).map(({ key, item }) => (
                     <li key={key}>{item}</li>
                   ))}
                 </ul>
-              </dd>
-            </div>
-          ) : null}
-          {node.verify.length > 0 ? (
-            <div data-slot="loop-graph-field" data-field="verify">
-              <dt>{t("loop.graph.verify")}</dt>
-              <dd>
-                <ul data-slot="loop-graph-mono-list">
-                  {keyed(node.verify).map(({ key, item }) => (
-                    <li key={key}>{item}</li>
-                  ))}
-                </ul>
-              </dd>
-            </div>
-          ) : null}
+              </GraphField>
+            ) : null,
+          )}
         </dl>
       ) : null}
 
@@ -349,39 +318,26 @@ function GraphNode({
               {t("loop.graph.openSession")}
             </Button>
           ) : null}
-          {stuck ? (
-            <>
+          {(
+            [
+              stuck ? (["retry_node", "retry", () => onRetry(node)] as const) : null,
+              stuck ? (["skip_node", "skip", () => onSkip(node)] as const) : null,
+              editable ? (["edit_node", "edit", () => onEdit(node)] as const) : null,
+            ] as const
+          ).map((entry) =>
+            entry ? (
               <Button
+                key={entry[0]}
                 data-variant="outline"
-                data-kind="loop-graph-retry_node"
+                data-kind={`loop-graph-${entry[0]}`}
                 disabled={busy}
-                aria-label={t("loop.graph.retryLabel", { title: node.title })}
-                onClick={() => onRetry(node)}
+                aria-label={t(`loop.graph.${entry[1]}Label`, { title: node.title })}
+                onClick={() => entry[2]()}
               >
-                {t("loop.graph.retry")}
+                {t(`loop.graph.${entry[1]}`)}
               </Button>
-              <Button
-                data-variant="outline"
-                data-kind="loop-graph-skip_node"
-                disabled={busy}
-                aria-label={t("loop.graph.skipLabel", { title: node.title })}
-                onClick={() => onSkip(node)}
-              >
-                {t("loop.graph.skip")}
-              </Button>
-            </>
-          ) : null}
-          {editable ? (
-            <Button
-              data-variant="outline"
-              data-kind="loop-graph-edit_node"
-              disabled={busy}
-              aria-label={t("loop.graph.editLabel", { title: node.title })}
-              onClick={() => onEdit(node)}
-            >
-              {t("loop.graph.edit")}
-            </Button>
-          ) : null}
+            ) : null,
+          )}
         </div>
       ) : null}
 
@@ -394,7 +350,14 @@ function GraphNode({
   );
 }
 
-/** The drawer's Execution Graph: the nodes in topological order, with what a person may do to each. */
+type EditState = {
+  node: LoopGraphNode;
+  title: string;
+  goal: string;
+  verify: string;
+  problem?: string | undefined;
+};
+
 export function ExecutionGraph({
   projectKey,
   identifier,
@@ -405,9 +368,7 @@ export function ExecutionGraph({
   projectKey: string;
   identifier: string;
   graph: LoopGraph;
-  /** A retry, skip or edit went through: the ticket is read again. */
   onChanged: () => void;
-  /** The page is leaving the Loop for a session. */
   onJoin: () => void;
 }) {
   const { t } = useI18n();
@@ -416,15 +377,10 @@ export function ExecutionGraph({
   const [failure, setFailure] = useState<LoopActFailure | undefined>();
   const [missingSessionNodeId, setMissingSessionNodeId] = useState<string | undefined>();
   const [skipping, setSkipping] = useState<LoopGraphNode | undefined>();
-  const [editing, setEditing] = useState<LoopGraphNode | undefined>();
-  const [editTitle, setEditTitle] = useState("");
-  const [editGoal, setEditGoal] = useState("");
-  const [editVerify, setEditVerify] = useState("");
-  const [editProblem, setEditProblem] = useState<string | undefined>();
+  const [edit, setEdit] = useState<EditState | undefined>();
   const viewed = useRef<string | undefined>(undefined);
 
   useEffect(() => {
-    // Once per ticket opened, not at each read of it.
     if (viewed.current === identifier) return;
     viewed.current = identifier;
     store.track("loop_graph_viewed", {
@@ -438,8 +394,7 @@ export function ExecutionGraph({
     setFailure(undefined);
     setMissingSessionNodeId(undefined);
     setSkipping(undefined);
-    setEditing(undefined);
-    setEditProblem(undefined);
+    setEdit(undefined);
   }, [identifier]);
 
   const act = async (
@@ -460,68 +415,32 @@ export function ExecutionGraph({
     return result.reason;
   };
 
-  const openEdit = (node: LoopGraphNode) => {
-    setEditTitle(node.title);
-    setEditGoal(node.goal);
-    setEditVerify(node.verify.join("\n"));
-    setEditProblem(undefined);
-    setEditing(node);
-  };
-
-  const trimmedTitle = editTitle.trim();
-  const trimmedGoal = editGoal.trim();
-  const parsedVerify = editVerify
+  const trimmedTitle = edit?.title.trim() ?? "";
+  const trimmedGoal = edit?.goal.trim() ?? "";
+  const parsedVerify = (edit?.verify ?? "")
     .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "");
-  const titleValid = trimmedTitle !== "" && trimmedTitle.length <= NODE_TITLE_MAX;
-  const goalValid = trimmedGoal !== "" && trimmedGoal.length <= NODE_GOAL_MAX;
-  const verifyMayBeEmpty = editing?.role === "research" || editing?.role === "design";
-  const verifyValid =
-    (parsedVerify.length > 0 || verifyMayBeEmpty) &&
-    parsedVerify.length <= NODE_VERIFY_MAX &&
-    parsedVerify.every((line) => line.length <= NODE_VERIFY_LINE_MAX);
+    .map((l) => l.trim())
+    .filter((l) => l !== "");
+  const verifyOptional = edit?.node.role === "research" || edit?.node.role === "design";
   const changedEdits: LoopGraphNodeEdits = {};
-  if (editing !== undefined) {
-    if (trimmedTitle !== editing.title) changedEdits.title = trimmedTitle;
-    if (trimmedGoal !== editing.goal) changedEdits.goal = trimmedGoal;
-    const verifyChanged =
-      parsedVerify.length !== editing.verify.length ||
-      parsedVerify.some((line, index) => line !== editing.verify[index]);
-    if (verifyChanged) changedEdits.verify = parsedVerify;
+  if (edit !== undefined) {
+    if (trimmedTitle !== edit.node.title) changedEdits.title = trimmedTitle;
+    if (trimmedGoal !== edit.node.goal) changedEdits.goal = trimmedGoal;
+    if (
+      parsedVerify.length !== edit.node.verify.length ||
+      parsedVerify.some((l, i) => l !== edit.node.verify[i])
+    )
+      changedEdits.verify = parsedVerify;
   }
-  const hasEdits =
-    changedEdits.title !== undefined ||
-    changedEdits.goal !== undefined ||
-    changedEdits.verify !== undefined;
-  const editReady = titleValid && goalValid && verifyValid && hasEdits;
-
-  const submitEdit = async (): Promise<boolean> => {
-    if (editing === undefined || !editReady) return false;
-    setEditProblem(undefined);
-    const reason = await act(editing, "edit_node", changedEdits);
-    if (reason !== undefined) {
-      setEditProblem(t(`loop.fail.${reason}`));
-      return false;
-    }
-    return true;
-  };
-
-  const open = (node: LoopGraphNode) => {
-    if (node.sessionId === null) return;
-    store.track("loop_graph_node_opened", {
-      status: node.status,
-      origin: originWord(node, graph.source),
-      role: node.role ?? "dev",
-    });
-    const ok = store.joinLoopSession(node.sessionId);
-    if (ok) {
-      setMissingSessionNodeId(undefined);
-      onJoin();
-    } else {
-      setMissingSessionNodeId(node.id);
-    }
-  };
+  const editReady =
+    trimmedTitle !== "" &&
+    trimmedTitle.length <= NODE_TITLE_MAX &&
+    trimmedGoal !== "" &&
+    trimmedGoal.length <= NODE_GOAL_MAX &&
+    (parsedVerify.length > 0 || verifyOptional) &&
+    parsedVerify.length <= NODE_VERIFY_MAX &&
+    parsedVerify.every((l) => l.length <= NODE_VERIFY_LINE_MAX) &&
+    Object.keys(changedEdits).length > 0;
 
   const ordered = [...graph.nodes].sort((a, b) => a.position - b.position);
   const titleById = new Map(ordered.map((n) => [n.id, n.title]));
@@ -544,9 +463,22 @@ export function ExecutionGraph({
             busy={busy}
             sessionMissing={missingSessionNodeId === node.id}
             onRetry={(n) => void act(n, "retry_node")}
-            onSkip={(n) => setSkipping(n)}
-            onEdit={openEdit}
-            onOpen={open}
+            onSkip={setSkipping}
+            onEdit={(n) =>
+              setEdit({ node: n, title: n.title, goal: n.goal, verify: n.verify.join("\n") })
+            }
+            onOpen={(n) => {
+              if (n.sessionId === null) return;
+              store.track("loop_graph_node_opened", {
+                status: n.status,
+                origin: originWord(n, graph.source),
+                role: n.role ?? "dev",
+              });
+              if (store.joinLoopSession(n.sessionId)) {
+                setMissingSessionNodeId(undefined);
+                onJoin();
+              } else setMissingSessionNodeId(n.id);
+            }}
           />
         ))}
       </ol>
@@ -555,13 +487,10 @@ export function ExecutionGraph({
           {t(`loop.fail.${failure}`)}
         </p>
       ) : null}
-
       {skipping !== undefined ? (
         <ConfirmDialog
           open
-          onOpenChange={(next) => {
-            if (!next) setSkipping(undefined);
-          }}
+          onOpenChange={(next) => !next && setSkipping(undefined)}
           title={t("loop.graph.skipTitle")}
           description={t("loop.graph.skipBody")}
           detail={skipping.title}
@@ -573,8 +502,7 @@ export function ExecutionGraph({
           }}
         />
       ) : null}
-
-      {editing !== undefined ? (
+      {edit !== undefined ? (
         <FormDialog
           open
           kind="loop-graph-edit"
@@ -582,41 +510,56 @@ export function ExecutionGraph({
           description={t("loop.graph.editBody")}
           ready={editReady}
           submitLabel={t("loop.graph.save")}
-          problem={editProblem}
-          onSubmit={submitEdit}
-          onClose={() => setEditing(undefined)}
+          problem={edit.problem}
+          onSubmit={async () => {
+            if (!editReady) return false;
+            setEdit((s) => (s ? { ...s, problem: undefined } : s));
+            const reason = await act(edit.node, "edit_node", changedEdits);
+            if (reason !== undefined) {
+              setEdit((s) => (s ? { ...s, problem: t(`loop.fail.${reason}`) } : s));
+              return false;
+            }
+            return true;
+          }}
+          onClose={() => setEdit(undefined)}
         >
-          <Field name="title">
-            <FieldLabel>{t("loop.graph.nodeTitle")}</FieldLabel>
-            <Input
-              autoFocus
-              maxLength={NODE_TITLE_MAX}
-              value={editTitle}
-              onChange={(event) => setEditTitle(event.currentTarget.value)}
-            />
-          </Field>
-          <Field name="goal">
-            <FieldLabel>{t("loop.graph.goal")}</FieldLabel>
-            <Textarea
-              rows={3}
-              maxLength={NODE_GOAL_MAX}
-              value={editGoal}
-              onChange={(event) => setEditGoal(event.currentTarget.value)}
-            />
-          </Field>
-          <Field name="verify">
-            <FieldLabel>{t("loop.graph.verify")}</FieldLabel>
-            <Textarea
-              data-kind="loop-graph-verify"
-              rows={3}
-              spellCheck={false}
-              autoComplete="off"
-              autoCapitalize="off"
-              value={editVerify}
-              onChange={(event) => setEditVerify(event.currentTarget.value)}
-            />
-            <FieldDescription>{t("loop.graph.verifyHint")}</FieldDescription>
-          </Field>
+          <TextField
+            name="title"
+            label={t("loop.graph.nodeTitle")}
+            autoFocus
+            maxLength={NODE_TITLE_MAX}
+            value={edit.title}
+            onChange={(e) => {
+              const title = e.currentTarget.value;
+              setEdit((s) => (s ? { ...s, title } : s));
+            }}
+          />
+          <AreaField
+            name="goal"
+            label={t("loop.graph.goal")}
+            rows={3}
+            maxLength={NODE_GOAL_MAX}
+            value={edit.goal}
+            onChange={(e) => {
+              const goal = e.currentTarget.value;
+              setEdit((s) => (s ? { ...s, goal } : s));
+            }}
+          />
+          <AreaField
+            name="verify"
+            label={t("loop.graph.verify")}
+            kind="loop-graph-verify"
+            hint={t("loop.graph.verifyHint")}
+            rows={3}
+            spellCheck={false}
+            autoComplete="off"
+            autoCapitalize="off"
+            value={edit.verify}
+            onChange={(e) => {
+              const verify = e.currentTarget.value;
+              setEdit((s) => (s ? { ...s, verify } : s));
+            }}
+          />
         </FormDialog>
       ) : null}
     </section>

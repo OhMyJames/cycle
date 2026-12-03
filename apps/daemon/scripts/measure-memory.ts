@@ -1,5 +1,4 @@
-// How much memory a daemon holds with N sessions loaded, and what idle reclaim gives back (CYCL-104, docs/daemon.md
-// "空闲回收"). It runs a daemon of its own in a temporary data directory, against a real Claude: each session gets
+// How much memory a daemon holds with N sessions loaded, and what idle reclaim gives back (CYCL-104). It runs a daemon of its own in a temporary data directory, against a real Claude: each session gets
 // one short turn (a little of an account's quota), so it is not part of any test run.
 //
 //   bun apps/daemon/scripts/measure-memory.ts [--source <data dir>] [--counts 1,5,10] [--model haiku]

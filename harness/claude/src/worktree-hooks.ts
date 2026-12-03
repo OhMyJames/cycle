@@ -1,15 +1,9 @@
-// Claude's own EnterWorktree and ExitWorktree, told to the daemon (docs/protocol.md §6 "Worktree", "中途进出"). The tools
-// make and remove the worktree inside the process, so only a hook that the process waits for can run the environment's
-// cleanup before the removal and its setup before the agent goes on. The daemon owns the environment and the scripts:
-// the hooks only say which tool is about to run (`before`) and what it answered (`after`), and wait for the daemon.
 import type { AgentContext } from "@agentclientprotocol/sdk/experimental/v2";
 import type { HookCallback, Options } from "@anthropic-ai/claude-agent-sdk";
 import type { SessionState } from "./session.ts";
 
-/** `@cycle/protocol`'s `WORKTREE_HOOK`; the adapter stays self-contained. */
 export const WORKTREE_HOOK = "_cycle/worktree/hook";
 
-/** Setup may run 10 minutes in the daemon (SETUP_TIMEOUT_MS), cleanup 60 seconds: the hook waits a little longer. */
 const AFTER_ENTER_SECONDS = 11 * 60;
 const BEFORE_EXIT_SECONDS = 2 * 60;
 
@@ -31,7 +25,6 @@ const tell =
         },
         { cancellationSignal: signal },
       )
-      // A daemon that does not know the request: the tool goes ahead as it would without the hook.
       .catch(() => undefined);
     const note = (answer as { note?: unknown } | undefined)?.note;
     if (typeof note !== "string" || note === "") return {};
@@ -40,7 +33,6 @@ const tell =
       : {};
   };
 
-/** Decides nothing: the tool goes ahead whatever the daemon says (a failed script never stops a worktree's making or removal). */
 export const worktreeHooks = (
   client: AgentContext,
   session: SessionState,

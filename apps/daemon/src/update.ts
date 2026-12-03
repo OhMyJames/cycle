@@ -1,13 +1,9 @@
-// `cycle update`: installs the newest daemon on the release channel now, and moves a running daemon onto it.
-// docs/daemon.md "cycle update". The daemon does the same by itself when it is idle (self-update.ts); this is for a
-// person who wants it at once, or for a daemon too old to update itself.
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { appVersionPath } from "./data-dir.ts";
 import { type Staged, swapIn } from "./self-update.ts";
 import { VERSION_FORMAT } from "./version.ts";
 
-/** The release the desktop app last said it is, or undefined when none has connected (or it said something odd). */
 export const recordedVersion = async (dataDir: string): Promise<string | undefined> => {
   const text = await readFile(appVersionPath(dataDir), "utf8").catch(() => "");
   const version = text.trim();
@@ -15,17 +11,11 @@ export const recordedVersion = async (dataDir: string): Promise<string | undefin
 };
 
 export type Install =
-  /** In the desktop app's bundle: an app before CYC-538 ran it from there. Only the app replaces it. */
   | { kind: "bundled" }
-  /** Where the desktop app puts it, `<CYCLE_HOME>/daemon/bin/cycle` (docs/desktop.md "本机 daemon"). */
   | { kind: "managed" }
-  /** The installer only supports Linux (macOS builds are inside the app). */
   | { kind: "unsupported"; platform: string }
-  /** Run from source: there is no installed program to replace. */
   | { kind: "source" }
-  /** Compiled, but not where `install.sh` puts it. */
   | { kind: "unknown" }
-  /** Where `install.sh` puts it: `<prefix>/share/cycle/cycle`. */
   | { kind: "installed"; prefix: string };
 
 export const installOf = (
@@ -53,31 +43,21 @@ export const installOf = (
 };
 
 export type UpdateDeps = {
-  /** This build's version. */
   version: string;
-  /** `--version`: no longer taken, the channel has only its newest. */
   requested: string | undefined;
   now: boolean;
   install: Install;
-  /** The folder this program runs from. */
   installDir: string;
-  /** Puts the newest version on the channel in `<installDir>.staged` when it is newer (self-update.ts). */
   stage: () => Promise<{ staged?: Staged; error?: string }>;
   isRunning: () => Promise<boolean>;
-  /** Stops the running daemon (waiting for work unless `force`); the exit code `stopDaemon` gives. */
   stop: (force: boolean) => Promise<number>;
-  /** Starts the installed program as a daemon and resolves once it is listening; false when it did not. */
   start: (installed: string) => Promise<boolean>;
-  /** Whether a version is still in `<installDir>.staged`: a running daemon may have switched to it by itself meanwhile. */
   stillStaged: () => Promise<boolean>;
-  /** Whether the running daemon switches to a staged version by itself (its `_cycle/daemon/update/read` says "on"). */
   selfUpdating: () => Promise<boolean>;
   say: (line: string) => void;
-  /** For the tests: the switch of folders. */
   swap?: (installDir: string) => Promise<void>;
 };
 
-/** Exit codes: 0 done (or nothing to do), 1 failed, 2 nothing was asked for that can be done. */
 export const runUpdate = async (deps: UpdateDeps): Promise<number> => {
   const { say } = deps;
   if (deps.requested !== undefined) {
@@ -143,7 +123,6 @@ export const runUpdate = async (deps: UpdateDeps): Promise<number> => {
     );
     return 1;
   }
-  // While this waited, the daemon may have switched to the same version by itself: then there is nothing to switch.
   if (await deps.stillStaged()) {
     try {
       await swap(deps.installDir);

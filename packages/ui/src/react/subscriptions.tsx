@@ -1,7 +1,3 @@
-// Settings → Model providers → Subscriptions: the accounts the agents themselves are signed in with (Claude, Codex,
-// Antigravity), one location at a time. What an agent's session may use depends on it, so signing in and out, and what
-// the plan has left, are here and not on the agent's Harness page.
-
 import { Button } from "@ui-sdk/react/button";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { agentWord } from "../agent-word.ts";
@@ -19,13 +15,13 @@ import { ConfirmDialog } from "./dialogs.tsx";
 import { useI18n } from "./i18n.tsx";
 import { LocationScope } from "./location-scope.tsx";
 import { PageGroup, PageRow, PageRows } from "./page-layout.tsx";
+import { AgentSetupGate, CommandCopyRow, useCopiedFlag } from "./page-primitives.tsx";
 import { PlanUsageBars, planRowsOf } from "./plan-usage-bars.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { AGENT_AUTH_DOT, StatusDot } from "./status.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
 export type SubscriptionsSectionProps = {
-  /** The agents, in the order the Harness pages list them: every one of them can be signed in. */
   harnesses: readonly { id: string; name: string }[];
   knownSetup: RefObject<Record<string, boolean>>;
   locations: LocationConfig[];
@@ -62,7 +58,6 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   );
 }
 
-/** One agent's account on one location: read when shown, kept up by the daemon's events. */
 function SubscriptionGroup({
   agentId,
   agentName,
@@ -80,8 +75,6 @@ function SubscriptionGroup({
   const store = useAppStore();
   const livePlanUsage = useAppState((s) => s.planUsage[location.id]?.[agentId]);
   const hasAgent = agentInfo !== undefined;
-  const readable = supportsSetup && hasAgent;
-
   const {
     snapshot,
     loading,
@@ -89,31 +82,27 @@ function SubscriptionGroup({
     loadError,
     read: fetchSetup,
     mounted: mountedRef,
-  } = useAgentSetup(location.id, agentId, readable);
-  const [copiedLogin, setCopiedLogin] = useState(false);
-  const [signInDialog, setSignInDialog] = useState<SignInModalState | undefined>(undefined);
+  } = useAgentSetup(location.id, agentId, supportsSetup && hasAgent);
+  const [copiedLogin, flashCopied] = useCopiedFlag();
+  const [signInDialog, setSignInDialog] = useState<SignInModalState | undefined>();
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const signInSessionRef = useRef(0);
   const activeFlowIdRef = useRef<string | undefined>(undefined);
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  useEffect(() => {
-    return () => {
-      signInSessionRef.current += 1;
-      const pendingFlow = activeFlowIdRef.current;
-      activeFlowIdRef.current = undefined;
-      if (pendingFlow !== undefined) void store.cancelAgentAuth(location.id, pendingFlow);
-      clearTimeout(copyTimer.current);
-    };
+  const cancelActiveFlow = useCallback(() => {
+    signInSessionRef.current += 1;
+    const pendingFlow = activeFlowIdRef.current;
+    activeFlowIdRef.current = undefined;
+    if (pendingFlow !== undefined) void store.cancelAgentAuth(location.id, pendingFlow);
   }, [store, location.id]);
+
+  useEffect(() => () => cancelActiveFlow(), [cancelActiveFlow]);
 
   const copyLoginCommand = (command: string) => {
     void store.copyText(command).then((ok) => {
       if (!ok) return;
       store.track("agent_setup_command_copied", { agent: agentWord(agentId), kind: "login" });
-      clearTimeout(copyTimer.current);
-      setCopiedLogin(true);
-      copyTimer.current = setTimeout(() => setCopiedLogin(false), 1500);
+      flashCopied();
     });
   };
 
@@ -123,14 +112,10 @@ function SubscriptionGroup({
     setSignInDialog({ kind: "starting" });
     const answer = await store.startAgentAuth(location.id, agentId);
     if (!mountedRef.current || signInSessionRef.current !== session) {
-      // Left or cancelled while starting: cancel it on the daemon so the agent is not locked for 10 minutes.
       if (answer.started) void store.cancelAgentAuth(location.id, answer.flowId);
       return;
     }
-    if (!answer.started) {
-      setSignInDialog({ kind: "error", reason: answer.reason });
-      return;
-    }
+    if (!answer.started) return setSignInDialog({ kind: "error", reason: answer.reason });
     activeFlowIdRef.current = answer.flowId;
     setSignInDialog({
       kind: "active",
@@ -154,34 +139,26 @@ function SubscriptionGroup({
     if (flowCompletion.ok) {
       setSignInDialog(undefined);
       void fetchSetup({ forceRefresh: true, refreshUsage: agentId === "codex" });
-      return;
-    }
-    if (flowCompletion.reason === "cancelled") {
+    } else if (flowCompletion.reason === "cancelled") {
       setSignInDialog(undefined);
-      return;
+    } else {
+      setSignInDialog({
+        kind: "error",
+        reason: (flowCompletion.reason as AgentAuthProblemReason | undefined) ?? "failed",
+      });
     }
-    setSignInDialog({
-      kind: "error",
-      reason: (flowCompletion.reason as AgentAuthProblemReason | undefined) ?? "failed",
-    });
   }, [flowCompletion, activeFlowId, fetchSetup, agentId]);
 
+  const binaryReady = snapshot !== undefined && snapshot.binary.problem === undefined;
   const canInAppSignIn =
-    snapshot !== undefined &&
-    snapshot.binary.problem === undefined &&
+    binaryReady &&
     (snapshot.auth.state === "signed_out" || snapshot.auth.state === "auth_unknown") &&
     (location.kind === "local"
       ? snapshot.auth.signInModes.length > 0
       : snapshot.auth.signInModes.some((m) => !m.requiresLocalLoopback));
-  const canSignOut =
-    snapshot !== undefined &&
-    snapshot.binary.problem === undefined &&
-    snapshot.auth.state === "signed_in" &&
-    snapshot.auth.canSignOut;
-
+  const canSignOut = binaryReady && snapshot.auth.state === "signed_in" && snapshot.auth.canSignOut;
   const effectivePlanUsage = snapshot?.planUsage ?? livePlanUsage;
   const now = Date.now();
-  const hasUsageBars = planRowsOf(effectivePlanUsage, now).length > 0;
   const retry = () => void fetchSetup({ forceRefresh: true, refreshUsage: true });
 
   return (
@@ -190,49 +167,25 @@ function SubscriptionGroup({
       action={
         snapshot !== undefined ? (
           <Button data-variant="outline" disabled={refreshing} onClick={retry}>
-            {refreshing
-              ? t("settings.harness.account.refreshing")
-              : t("settings.harness.account.refresh")}
+            {t(
+              refreshing
+                ? "settings.harness.account.refreshing"
+                : "settings.harness.account.refresh",
+            )}
           </Button>
         ) : undefined
       }
     >
-      {!supportsSetup ? (
-        <StateBlock
-          size="inline"
-          align="start"
-          tone="away"
-          title={t("settings.harness.oldDaemon", { location: location.name })}
-          body={t("settings.harness.oldDaemonBody", { location: location.name })}
+      {snapshot === undefined ? (
+        <AgentSetupGate
+          supportsSetup={supportsSetup}
+          hasAgent={hasAgent}
+          agentName={agentName}
+          locationName={location.name}
+          loading={loading}
+          loadError={loadError}
+          onRetry={retry}
         />
-      ) : !hasAgent ? (
-        <StateBlock
-          size="inline"
-          align="start"
-          tone="away"
-          title={t("settings.harness.unavailable.notListed", {
-            agent: agentName,
-            location: location.name,
-          })}
-        />
-      ) : snapshot === undefined ? (
-        loadError !== undefined ? (
-          <StateBlock
-            size="inline"
-            align="start"
-            tone="error"
-            title={t("settings.harness.loadFailed", { agent: agentName })}
-            reason={loadError}
-            action={{ label: t("blank.retry"), onAction: retry }}
-          />
-        ) : loading ? (
-          <StateBlock
-            size="inline"
-            align="start"
-            tone="loading"
-            title={t("settings.harness.loading", { agent: agentName })}
-          />
-        ) : null
       ) : (
         <>
           <UnavailableBinary
@@ -255,26 +208,16 @@ function SubscriptionGroup({
           <PageRows>
             <PageRow
               label={accountPrimaryLabel(snapshot, t)}
-              before={
-                <StatusDot
-                  tone={AGENT_AUTH_DOT[snapshot.auth.state].tone}
-                  shape={AGENT_AUTH_DOT[snapshot.auth.state].shape}
-                />
-              }
+              before={<StatusDot {...AGENT_AUTH_DOT[snapshot.auth.state]} />}
               description={accountSubtitle(snapshot, t, date)}
               below={
                 snapshot.auth.state === "signed_out" || snapshot.auth.state === "auth_unknown" ? (
-                  <div data-slot="harness-command-row">
-                    <code data-slot="reason">{snapshot.auth.loginCommand}</code>
-                    <Button
-                      data-variant="outline"
-                      onClick={() => copyLoginCommand(snapshot.auth.loginCommand)}
-                    >
-                      {copiedLogin
-                        ? t("settings.harness.account.copied")
-                        : t("settings.harness.account.copyLogin")}
-                    </Button>
-                  </div>
+                  <CommandCopyRow
+                    code={snapshot.auth.loginCommand}
+                    copied={copiedLogin}
+                    copyLabel={t("settings.harness.account.copyLogin")}
+                    onCopy={() => copyLoginCommand(snapshot.auth.loginCommand)}
+                  />
                 ) : undefined
               }
             >
@@ -311,10 +254,7 @@ function SubscriptionGroup({
             onSubmitCode={(flowId, code) => store.submitAgentAuth(location.id, flowId, code)}
             onRetry={() => void beginSignIn()}
             onClose={() => {
-              signInSessionRef.current += 1;
-              const pendingFlow = activeFlowIdRef.current;
-              activeFlowIdRef.current = undefined;
-              if (pendingFlow !== undefined) void store.cancelAgentAuth(location.id, pendingFlow);
+              cancelActiveFlow();
               setSignInDialog(undefined);
             }}
           />
@@ -337,7 +277,7 @@ function SubscriptionGroup({
             }}
           />
 
-          {hasUsageBars ? (
+          {planRowsOf(effectivePlanUsage, now).length > 0 ? (
             <div data-slot="harness-usage">
               <PlanUsageBars plan={effectivePlanUsage} showHeading={false} now={now} />
             </div>

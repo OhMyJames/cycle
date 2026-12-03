@@ -64,9 +64,9 @@
       // The OIDC broker end-to-end tests (later nodes of CYC-578) drive it with the real client and mock-idp.
       "ignoreDependencies": ["@cycle/oidc"]
     },
-    "packages/line-rpc": {
-      // The tests run peer.ts as a child process.
-      "entry": ["test/peer.ts"],
+    "packages/harness": {
+      // The line-rpc tests run peer.ts as a child process.
+      "entry": ["test/peer.ts", "test/**/*.integration.ts"],
       "project": ["src/**/*.ts", "test/**/*.ts"]
     },
     "packages/*": {

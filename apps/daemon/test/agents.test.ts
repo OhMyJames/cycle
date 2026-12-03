@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { CLAUDE_EFFORT_LEVELS, CLAUDE_PERMISSION_MODES } from "@cycle/harness-claude";
-import { META } from "@cycle/protocol";
 import {
   CLAUDE_CONFIG_SCHEMA,
+  CLAUDE_EFFORT_LEVELS,
+  CLAUDE_PERMISSION_MODES,
   claudeEnv,
   claudeHarness,
   locateClaudeBinary,
-} from "../src/claude-agent.ts";
+} from "@cycle/harness-claude";
+import { META } from "@cycle/protocol";
 
 import { ConfigSchema } from "../src/config.ts";
 

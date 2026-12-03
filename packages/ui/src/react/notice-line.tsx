@@ -6,12 +6,6 @@ import { CloseIcon, ErrorCircleIcon, RefreshIcon, WarningIcon } from "./icons.ts
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 
-/**
- * One line under a title bar about what that page shows: an icon, what is the matter, and what can be done about it.
- * Amber for what is in the way but passes or can be fixed from here, red for what failed, and no colour ("info") for
- * what is only worth knowing: advice, or where the page was opened from. What concerns the whole app (an update, a
- * daemon too old) is not said here.
- */
 export function NoticeLine({
   kind,
   tone,
@@ -21,12 +15,10 @@ export function NoticeLine({
   action,
   onDismiss,
 }: {
-  /** Which notice it is, for what looks for it. */
   kind?: string | undefined;
   tone: "info" | "warning" | "error";
   icon: ReactNode;
   text: string;
-  /** Something is under way (connecting): the icon turns, and nothing is to be pressed. */
   busy?: boolean;
   action?: { label: string; onAction: () => void } | undefined;
   onDismiss?: (() => void) | undefined;
@@ -41,7 +33,7 @@ export function NoticeLine({
       role={tone === "error" ? "alert" : "status"}
     >
       {icon}
-      {/* One line, fading out where it does not fit: its own words in full on hover. */}
+      {}
       <span data-slot="notice-text" title={text}>
         {text}
       </span>
@@ -61,29 +53,18 @@ export function NoticeLine({
   );
 }
 
-/** What the store says failed, in words: its own, or the app's. */
 export const errorText = (
   error: NonNullable<AppState["error"]>,
   t: ReturnType<typeof useI18n>["t"],
 ): string => (typeof error === "string" ? error : t(error.key, error.params));
 
-/**
- * What is the matter with the page under this title bar: what was just done failed (`error`, when this page is where
- * it is said), or the location the open session runs on is reconnecting or not connected. Nothing when all is well.
- */
 export function SessionNotices({
   locationId,
   shows,
   errors = true,
 }: {
-  /** The location of what the page shows. */
   locationId: string | undefined;
-  /**
-   * What the page shows. A session's conversation is what it had when its location went away, so that is said; with
-   * nothing open, the page itself says how the location's connection stands, and the line does not say it again.
-   */
   shows: "session" | "blank" | "nothing";
-  /** Whether what failed is said here; not while a page over the app says it itself. */
   errors?: boolean;
 }) {
   const { t } = useI18n();
@@ -93,14 +74,10 @@ export function SessionNotices({
   const name = useAppState(
     (s) => s.locations.find((e) => e.id === locationId)?.name ?? locationId ?? "",
   );
-  // A location with no status yet is not connected, as the sidebar has it.
   const state = status?.state ?? "closed";
   const reason = status?.error;
-  // A daemon that speaks another protocol says so itself, and connecting again would not change it.
   const incompatible = status?.incompatible !== undefined;
   const lines: ReactNode[] = [];
-  // The box under the page says nothing of it: that the draft is kept is said once, here, whatever the reason.
-  // A reason in the system's own words may end without a stop: one goes before the next sentence.
   const kept = (said: string): string =>
     `${/[.。…!?！？]$/.test(said) ? said : `${said}.`} ${t("notice.draftKept")}`;
   if (errors && error !== undefined)

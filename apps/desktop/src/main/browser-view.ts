@@ -1,45 +1,31 @@
 import type { Session, WebContents, WebContentsView } from "electron";
 
-/**
- * What is and is not filtered: top-level navigations, redirects, frame navigations, new windows, downloads and
- * permissions. Subresources a localhost page loads (scripts, images, fetches to other sites) are NOT filtered, so the
- * promise is "only localhost can be opened here", not "the page can reach nothing else".
- */
-
-/**
- * The partition name has no `persist:` prefix, so Electron keeps it in memory only: cookies, storage and cache are
- * never written to disk and are gone when the app quits. It is also never the default session the main window uses.
- */
 export const BROWSER_PARTITION = "cycle-built-in-browser";
-
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-/** Whether the built-in browser may open this address: http(s) to localhost, 127.0.0.1 or [::1], and nothing else. */
 export const isAllowedUrl = (raw: string): boolean => {
-  let url: URL;
   try {
-    url = new URL(raw);
+    const u = new URL(raw);
+    return (
+      (u.protocol === "http:" || u.protocol === "https:") &&
+      !u.username &&
+      !u.password &&
+      LOCAL_HOSTS.has(u.hostname.toLowerCase())
+    );
   } catch {
     return false;
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-  if (url.username !== "" || url.password !== "") return false;
-  return LOCAL_HOSTS.has(url.hostname.toLowerCase());
 };
 
 export type BrowserState = {
   url: string;
   canGoBack: boolean;
   canGoForward: boolean;
-  /** The page in the main frame failed to load (a development server that is not running); absent otherwise. */
   failed?: true;
-  /** A main-frame navigation (a link, a redirect) to an address that may not be opened was stopped; absent otherwise. */
   blocked?: true;
 };
-
-/** The part of Electron this module uses, so a test can hand in a fake. */
 export type BrowserElectron = {
-  WebContentsView: new (options: {
+  WebContentsView: new (o: {
     webPreferences: {
       session: Session;
       sandbox: boolean;
@@ -49,122 +35,90 @@ export type BrowserElectron = {
   }) => WebContentsView;
   session: { fromPartition(partition: string): Session };
 };
-
 export type BrowserView = {
-  /** The view to attach to the window. */
   view: WebContentsView;
-  /** Loads the address; resolves false, loading nothing, when the address is not allowed. */
   load(url: string): Promise<boolean>;
   back(): void;
   forward(): void;
   state(): BrowserState;
-  /** Called after every change of `state()`. */
   onState(listener: (state: BrowserState) => void): void;
   destroy(): void;
 };
 
 export const createBrowserView = (electron: BrowserElectron): BrowserView => {
-  const browserSession = electron.session.fromPartition(BROWSER_PARTITION);
-  // Anything the page asks of the computer (camera, notifications, ...) is refused.
-  browserSession.setPermissionRequestHandler((_contents, _permission, done) => done(false));
-  browserSession.setPermissionCheckHandler(() => false);
-  // Nothing is saved to the computer from here. Removed again in destroy(), so a view made anew does not stack them.
-  const refuseDownload = (event: { preventDefault(): void }) => event.preventDefault();
-  browserSession.on("will-download", refuseDownload);
+  const s = electron.session.fromPartition(BROWSER_PARTITION);
+  s.setPermissionRequestHandler((_c, _p, done) => done(false));
+  s.setPermissionCheckHandler(() => false);
+  const refuseDownload = (ev: { preventDefault(): void }) => ev.preventDefault();
+  s.on("will-download", refuseDownload);
   const view = new electron.WebContentsView({
-    webPreferences: {
-      session: browserSession,
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
+    webPreferences: { session: s, sandbox: true, contextIsolation: true, nodeIntegration: false },
   });
-  const contents: WebContents = view.webContents;
-  const listeners: Array<(state: BrowserState) => void> = [];
-
-  let failed = false;
-  let blocked = false;
-  let gone = false;
-  const state = (): BrowserState => {
-    if (gone || contents.isDestroyed()) return { url: "", canGoBack: false, canGoForward: false };
-    return {
-      url: contents.getURL(),
-      canGoBack: contents.navigationHistory.canGoBack(),
-      canGoForward: contents.navigationHistory.canGoForward(),
-      ...(failed ? { failed: true as const } : {}),
-      ...(blocked ? { blocked: true as const } : {}),
-    };
-  };
+  const c: WebContents = view.webContents;
+  const listeners: Array<(st: BrowserState) => void> = [];
+  let [failed, blocked, gone] = [false, false, false];
+  const dead = () => gone || c.isDestroyed();
+  const state = (): BrowserState =>
+    dead()
+      ? { url: "", canGoBack: false, canGoForward: false }
+      : {
+          url: c.getURL(),
+          canGoBack: c.navigationHistory.canGoBack(),
+          canGoForward: c.navigationHistory.canGoForward(),
+          ...(failed ? { failed: true as const } : {}),
+          ...(blocked ? { blocked: true as const } : {}),
+        };
   const emit = () => {
-    if (gone || contents.isDestroyed()) return;
-    for (const listener of listeners) listener(state());
+    if (!dead()) for (const fn of listeners) fn(state());
   };
-
-  const refuse = (event: { preventDefault(): void; isMainFrame?: boolean }, url: string) => {
-    if (isAllowedUrl(url)) return;
-    event.preventDefault();
-    // A refused main-frame link or redirect would otherwise vanish without a word (it fails with -3, which is ignored).
-    if (event.isMainFrame === true) {
+  const refuse = (ev: { preventDefault(): void; isMainFrame?: boolean; url: string }) => {
+    if (isAllowedUrl(ev.url)) return;
+    ev.preventDefault();
+    if (ev.isMainFrame === true) {
       blocked = true;
       emit();
     }
   };
-  contents.on("will-navigate", (event) => refuse(event, event.url));
-  contents.on("will-redirect", (event) => refuse(event, event.url));
-  // Frames inside the page too (an iframe to another site).
-  contents.on("will-frame-navigate", (event) => refuse(event, event.url));
-  // No second window: an allowed address opens in this view, anything else is dropped.
-  contents.setWindowOpenHandler(({ url }) => {
-    if (isAllowedUrl(url)) void contents.loadURL(url).catch(() => {});
+  c.on("will-navigate", refuse);
+  c.on("will-redirect", refuse);
+  c.on("will-frame-navigate", refuse);
+  c.setWindowOpenHandler(({ url }) => {
+    if (isAllowedUrl(url)) void c.loadURL(url).catch(() => {});
     return { action: "deny" };
   });
-  contents.on("did-start-navigation", (details) => {
-    if (details.isMainFrame && !details.isSameDocument) {
-      failed = false;
-      blocked = false;
+  c.on("did-start-navigation", (d) => {
+    if (d.isMainFrame && !d.isSameDocument) [failed, blocked] = [false, false];
+  });
+  c.on("did-fail-load", (_e, code, _d, _u, main) => {
+    if (main && code !== -3) {
+      failed = true;
+      emit();
     }
   });
-  contents.on("did-fail-load", (_event, errorCode, _description, _url, isMainFrame) => {
-    // -3 is a load cut short by another navigation, not a failure.
-    if (!isMainFrame || errorCode === -3) return;
-    failed = true;
-    emit();
-  });
-  contents.on("did-navigate", emit);
-  contents.on("did-navigate-in-page", emit);
-  contents.on("did-stop-loading", emit);
+  c.on("did-navigate", emit);
+  c.on("did-navigate-in-page", emit);
+  c.on("did-stop-loading", emit);
 
   return {
     view,
     async load(url) {
-      if (!isAllowedUrl(url) || gone || contents.isDestroyed()) return false;
-      try {
-        await contents.loadURL(url);
-      } catch {
-        // A page that fails to load (server not running) is not a refusal; the state shows where we are.
-      }
+      if (!isAllowedUrl(url) || dead()) return false;
+      await c.loadURL(url).catch(() => {});
       emit();
       return true;
     },
-    back() {
-      if (gone || contents.isDestroyed()) return;
-      if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
-    },
-    forward() {
-      if (gone || contents.isDestroyed()) return;
-      if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
-    },
+    back: () => void (!dead() && c.navigationHistory.canGoBack() && c.navigationHistory.goBack()),
+    forward: () =>
+      void (!dead() && c.navigationHistory.canGoForward() && c.navigationHistory.goForward()),
     state,
-    onState: (listener) => {
-      listeners.push(listener);
-    },
+    onState: (fn) => void listeners.push(fn),
     destroy() {
       gone = true;
       listeners.length = 0;
-      browserSession.off("will-download", refuseDownload);
-      if (!contents.isDestroyed()) {
-        contents.removeAllListeners();
-        contents.close();
+      s.off("will-download", refuseDownload);
+      if (!c.isDestroyed()) {
+        c.removeAllListeners();
+        c.close();
       }
     },
   };

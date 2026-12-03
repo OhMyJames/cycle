@@ -13,7 +13,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CycleClient, commandChannel } from "@cycle/client";
-import { ensureHomeKeychain } from "../../src/home-keychain.ts";
+import { ensureHomeKeychain } from "@cycle/harness";
 
 const token = process.env.CYCLE_REAL_MODEL_TOKEN;
 const model = process.env.CYCLE_REAL_MODEL ?? "haiku";

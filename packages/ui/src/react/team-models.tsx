@@ -1,6 +1,3 @@
-// The company's models (docs/protocol.md §10 "团队模型"), on the Team page of Settings → Model providers: whether a
-// location's daemon holds the account's cloud gateway credential, and the models it brings, by the maker that really
-// serves them. The credential itself never reaches the page: only the state, and the models' names.
 import { Button } from "@ui-sdk/react/button";
 import { type RefObject, useEffect } from "react";
 import type { LocationConfig, LocationStatus, TeamModel, TeamReason, TeamStatus } from "../api.ts";
@@ -30,13 +27,11 @@ const REASON_KEYS: Record<TeamReason, string> = {
   other: "team.reason.other",
 };
 
-/** `272000` as `272K`, `1000000` as `1M`. */
 export const contextText = (tokens: number): string =>
   tokens >= 1_000_000
     ? `${Math.round((tokens / 1_000_000) * 10) / 10}M`
     : `${Math.round(tokens / 1000)}K`;
 
-/** The models by maker, in the order the makers first come. */
 export const byVendor = (models: readonly TeamModel[]): { name: string; models: TeamModel[] }[] => {
   const groups = new Map<string, { name: string; models: TeamModel[] }>();
   for (const model of models) {

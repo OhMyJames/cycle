@@ -1,6 +1,3 @@
-// What an agent keeps in its home on one location (docs/protocol.md §16 "本地存储"), at the end of its Harness page: the
-// package caches, which can be cleared, and the session records, which are only shown. The daemon decides what is a
-// cache; this page never names a folder.
 import { Button } from "@ui-sdk/react/button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { LocationConfig, StorageAgent, StorageCleanAnswer } from "../api.ts";
@@ -12,7 +9,6 @@ import { useAppStore } from "./store-context.tsx";
 
 type NumberFormat = ReturnType<typeof useI18n>["number"];
 
-/** A size as people read it, in the person's language: "820 byte", "1.5 kB", "120 MB", "1.9 GB". */
 export const bytesText = (number: NumberFormat, bytes: number): string => {
   const unit = (value: number, name: string, digits: number) =>
     number(value, {
@@ -21,7 +17,6 @@ export const bytesText = (number: NumberFormat, bytes: number): string => {
       unitDisplay: "short",
       maximumFractionDigits: digits,
     });
-  // The unit is chosen after rounding: 999,600 bytes is 1 MB, not "1,000 kB".
   if (bytes < 1000) return unit(bytes, "byte", 0);
   if (bytes < 999_500) return unit(bytes / 1000, "kilobyte", bytes < 10_000 ? 1 : 0);
   if (bytes < 999_500_000) return unit(bytes / 1_000_000, "megabyte", bytes < 10_000_000 ? 1 : 0);
@@ -46,9 +41,7 @@ export function StorageGroup({
   const [agent, setAgent] = useState<StorageAgent | undefined>(undefined);
   const [error, setError] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
-  /** The size the person was shown when they asked, so the question does not change as the answer comes in. */
   const [confirming, setConfirming] = useState<number | undefined>(undefined);
-  /** What the last clearing freed, until the next one: the answer to the click, in place. */
   const [freed, setFreed] = useState<number | undefined>(undefined);
   const mounted = useRef(true);
   useEffect(() => {

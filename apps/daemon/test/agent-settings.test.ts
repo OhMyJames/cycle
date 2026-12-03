@@ -90,8 +90,7 @@ test("merges precedence agent-settings.json > config.json > schema default, supp
     revision: 1,
   });
 
-  // File exists with mode 0600.
-  const st = await stat(path);
+  const st = await stat(join(dir, "cycle.db"));
   expect(st.mode & 0o777).toBe(0o600);
 
   // Explicit null unsets override and restores inheritance from config.json.
@@ -184,14 +183,16 @@ test("an unreadable file is re-checked on read and write: fixed or removed, it i
   expect(settings.fileError()).toBeUndefined();
   expect(settings.overridesOf("claude")).toEqual({ maxWarm: 4 });
 
-  const removed = await AgentSettings.load(path);
-  await writeFile(path, "{ broken again", "utf8");
-  const broken = await AgentSettings.load(path);
+  const dir2 = join(dir, "sub");
+  await mkdir(dir2, { recursive: true });
+  const path2 = join(dir2, "agent-settings.json");
+  const removed = await AgentSettings.load(path2);
+  await writeFile(path2, "{ broken again", "utf8");
+  const broken = await AgentSettings.load(path2);
   await expect(
     broken.patch("claude", { warmStart: false }, 0, CLAUDE_SCHEMA),
   ).rejects.toBeInstanceOf(AgentSettingsCorruptError);
-  await rm(path);
-  // Gone: the write re-checks, finds nothing to protect, and goes through.
+  await rm(path2);
   expect(await broken.patch("claude", { warmStart: false }, 0, CLAUDE_SCHEMA)).toEqual({
     overrides: { warmStart: false },
     revision: 1,

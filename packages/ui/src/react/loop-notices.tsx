@@ -1,25 +1,17 @@
-// What needs a person, most urgent first, as the Loop server lists it. A Notice that names a session opens that
-// session; the others take the person to the ticket. `intent_stuck` offers an inline Retry write action, and
-// `blocked` offers a light action menu to view the ticket, put it back in Todo, or dismiss the blocked run.
 import { Button } from "@ui-sdk/react/button";
-import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu";
 import { useEffect, useRef, useState } from "react";
 import type { LoopNotice } from "../api.ts";
 import { useI18n } from "./i18n.tsx";
 import {
-  CheckIcon,
   ChevronRightIcon,
-  CloseIcon,
   ErrorCircleIcon,
-  MoreIcon,
   RefreshIcon,
   ShieldAlertIcon,
   WarningIcon,
 } from "./icons.tsx";
 import { ColumnAge } from "./loop-ticket.tsx";
-import { Tip } from "./tip.tsx";
+import { LoopNoticeBanner, MoreMenu } from "./page-primitives.tsx";
 
-/** Most urgent first across all Loop Notice kinds. */
 const URGENCY: Record<string, number> = {
   permission: 0,
   blocked: 1,
@@ -29,11 +21,9 @@ const URGENCY: Record<string, number> = {
   review: 5,
   operator: 6,
 };
-/** A Notice about the Project itself has no ticket; it can be opened only through a session it names. */
+const BOARD_ALERT_LIMIT = 3;
 const isOpenable = (n: LoopNotice): boolean => n.identifier !== null || n.session !== null;
-
 export const noticeUrgency = (n: LoopNotice): number => URGENCY[n.kind] ?? 7;
-
 const isDestructiveNotice = (kind: LoopNotice["kind"]): boolean =>
   kind === "blocked" || kind === "intent_stuck";
 
@@ -58,45 +48,49 @@ export function RetryFeedback({
   feedback: { ok: boolean; message: string };
   onDismiss: () => void;
 }) {
-  const { t } = useI18n();
   return (
-    <div
-      data-slot="loop-board-notice"
-      data-tone={feedback.ok ? "info" : "error"}
-      role={feedback.ok ? "status" : "alert"}
-    >
-      {feedback.ok ? <CheckIcon size={14} /> : <ErrorCircleIcon size={14} />}
-      <span>{feedback.message}</span>
-      <Tip label={t("notice.dismiss")}>
-        <Button data-variant="ghost" data-kind="loop-notice-dismiss" onClick={onDismiss}>
-          <CloseIcon size={12} />
-        </Button>
-      </Tip>
-    </div>
+    <LoopNoticeBanner tone={feedback.ok ? "info" : "error"} onDismiss={onDismiss}>
+      {feedback.message}
+    </LoopNoticeBanner>
   );
 }
 
-/** The words of a row's one main action: join the session it names (permission, blocked), or look at the ticket. */
+function IntentRetryButton({
+  identifier,
+  retrying,
+  onRetry,
+}: {
+  identifier: string;
+  retrying: string | undefined;
+  onRetry: (identifier: string) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <Button
+      data-variant="outline"
+      data-kind="loop-intent-retry"
+      data-busy={retrying === identifier ? "" : undefined}
+      disabled={retrying !== undefined}
+      aria-label={t("loop.notices.retryWriteLabel", { id: identifier })}
+      onClick={() => onRetry(identifier)}
+    >
+      <RefreshIcon size={12} />
+      <span>{t("loop.notices.retryWrite")}</span>
+    </Button>
+  );
+}
+
 export const joinsSession = (n: LoopNotice): boolean =>
   n.session !== null && (n.kind === "permission" || n.kind === "blocked" || n.identifier === null);
 
 export type BlockedNoticeActions = {
-  /** Opens the ticket drawer directly, even when the notice also names a session. */
   onViewTicket: (identifier: string) => void;
-  /** Starts confirmed requeueing of the ticket back in Todo (`to_todo`). */
   onPutBackInTodo: (identifier: string) => void;
-  /** True only when the board ticket's server-computed actions include `to_todo`. */
   canPutBackInTodo: (identifier: string) => boolean;
-  /** Starts confirmed dismissal of the blocked run (`loop/run/dismiss`). */
   onDismissRun: (notice: LoopNotice & { identifier: string }) => void;
-  /** Ticket identifiers whose blocked action is currently running. */
   busyIdentifiers?: ReadonlySet<string> | undefined;
 };
 
-/**
- * The rows of Notices, in the order given (the caller sorts), each one button with one main action named on its right.
- * `intent_stuck` also has an inline Retry write; `blocked` offers a light action menu. The group's title is the caller's.
- */
 export function Notices({
   projectKey,
   notices,
@@ -107,7 +101,6 @@ export function Notices({
 }: {
   projectKey: string;
   notices: LoopNotice[];
-  /** Ticket currently shown beside the Console list, if any. */
   activeIdentifier?: string | undefined;
   onOpen: (notice: LoopNotice) => void;
   onRetryIntents?: RetryIntents | undefined;
@@ -131,9 +124,11 @@ export function Notices({
   return (
     <ul data-slot="loop-notice-list" data-kind="loop-notices">
       {notices.map((notice) => {
-        const identifier = notice.identifier;
+        const { identifier } = notice;
         const openable = isOpenable(notice);
         const Body = openable ? "button" : "div";
+        const isBusy =
+          identifier !== null && blockedActions?.busyIdentifiers?.has(identifier) === true;
         return (
           <li
             key={notice.id}
@@ -174,61 +169,41 @@ export function Notices({
             identifier !== null &&
             onRetryIntents !== undefined ? (
               <div data-slot="loop-notice-action">
-                <Button
-                  data-variant="outline"
-                  data-kind="loop-intent-retry"
-                  data-busy={retrying === identifier ? "" : undefined}
-                  disabled={retrying !== undefined}
-                  aria-label={t("loop.notices.retryWriteLabel", { id: identifier })}
-                  onClick={() => void retry(identifier)}
-                >
-                  <RefreshIcon size={12} />
-                  <span>{t("loop.notices.retryWrite")}</span>
-                </Button>
+                <IntentRetryButton
+                  identifier={identifier}
+                  retrying={retrying}
+                  onRetry={(id) => void retry(id)}
+                />
               </div>
             ) : null}
-            {notice.kind === "blocked" && identifier !== null && blockedActions !== undefined
-              ? (() => {
-                  const isBusy = blockedActions.busyIdentifiers?.has(identifier) === true;
-                  return (
-                    <div data-slot="loop-notice-action" data-kind="loop-blocked-action">
-                      <Menu
-                        open={openBlocked === identifier && !isBusy}
-                        onOpenChange={(next) =>
-                          setOpenBlocked(next && !isBusy ? identifier : undefined)
-                        }
-                        onAction={(value) => {
-                          if (isBusy) return;
-                          if (value === "view") blockedActions.onViewTicket(identifier);
-                          else if (value === "to_todo") blockedActions.onPutBackInTodo(identifier);
-                          else if (value === "dismiss")
-                            blockedActions.onDismissRun({ ...notice, identifier });
-                        }}
-                      >
-                        <Tip label={t("loop.blocked.actions", { id: identifier })}>
-                          <MenuTrigger
-                            data-variant="ghost"
-                            data-kind="loop-blocked-actions"
-                            aria-disabled={isBusy || undefined}
-                          >
-                            <MoreIcon size={14} />
-                          </MenuTrigger>
-                        </Tip>
-                        <MenuContent align="end">
-                          <MenuItem value="view">{t("loop.blocked.viewTicket")}</MenuItem>
-                          {blockedActions.canPutBackInTodo(identifier) ? (
-                            <MenuItem value="to_todo">{t("loop.act.to_todo")}</MenuItem>
-                          ) : null}
-                          <MenuSeparator />
-                          <MenuItem value="dismiss" data-destructive>
-                            {t("loop.blocked.dismiss")}
-                          </MenuItem>
-                        </MenuContent>
-                      </Menu>
-                    </div>
-                  );
-                })()
-              : null}
+            {notice.kind === "blocked" && identifier !== null && blockedActions !== undefined ? (
+              <div data-slot="loop-notice-action" data-kind="loop-blocked-action">
+                <MoreMenu
+                  label={t("loop.blocked.actions", { id: identifier })}
+                  kind="loop-blocked-actions"
+                  iconSize={14}
+                  ariaDisabled={isBusy}
+                  open={openBlocked === identifier && !isBusy}
+                  onOpenChange={(next) => setOpenBlocked(next && !isBusy ? identifier : undefined)}
+                  onAction={(value) => {
+                    if (isBusy) return;
+                    if (value === "view") blockedActions.onViewTicket(identifier);
+                    else if (value === "to_todo") blockedActions.onPutBackInTodo(identifier);
+                    else if (value === "dismiss")
+                      blockedActions.onDismissRun({ ...notice, identifier });
+                  }}
+                  items={[
+                    { value: "view", label: t("loop.blocked.viewTicket") },
+                    blockedActions.canPutBackInTodo(identifier) && {
+                      value: "to_todo",
+                      label: t("loop.act.to_todo"),
+                    },
+                    "separator",
+                    { value: "dismiss", label: t("loop.blocked.dismiss"), destructive: true },
+                  ]}
+                />
+              </div>
+            ) : null}
           </li>
         );
       })}
@@ -236,12 +211,6 @@ export function Notices({
   );
 }
 
-const BOARD_ALERT_LIMIT = 3;
-
-/**
- * Single-line alert strip at the top of Kanban when this Project has urgent `Needs you` Notices (excluding routine
- * `operator` suggestions, which live in Console). Non-ticket project notes render as plain text rather than fake buttons.
- */
 export function BoardAlerts({
   projectKey,
   notices,
@@ -257,9 +226,7 @@ export function BoardAlerts({
 }) {
   const { t } = useI18n();
   const [retrying, setRetrying] = useState<string | undefined>();
-  const [feedback, setFeedback] = useState<
-    { projectKey: string; ok: boolean; message: string } | undefined
-  >();
+  const [feedback, setFeedback] = useState<{ projectKey: string; ok: boolean; message: string }>();
   const projectRef = useRef(projectKey);
   projectRef.current = projectKey;
 
@@ -276,8 +243,9 @@ export function BoardAlerts({
   const shown = sorted.slice(0, BOARD_ALERT_LIMIT);
   const rest = sorted.length - shown.length;
   const urgentTone = sorted.some((n) => isDestructiveNotice(n.kind)) ? "error" : "warning";
-  let consoleLabel = t("loop.notices.openConsole");
-  if (rest > 0) consoleLabel = t("loop.notices.more", { count: rest });
+  const moreLabel = t("loop.notices.more", { count: rest });
+  const openLabel = t("loop.notices.openConsole");
+  const consoleLabel = rest > 0 ? moreLabel : openLabel;
 
   const retry = async (identifier: string) => {
     if (!onRetryIntents) return;
@@ -302,17 +270,14 @@ export function BoardAlerts({
           </span>
           <div data-slot="loop-board-alerts-items">
             {shown.map((notice) => {
-              const identifier = notice.identifier;
+              const { identifier } = notice;
               const openable = isOpenable(notice);
               const Chip = openable ? "button" : "span";
               return (
                 <span key={notice.id} data-slot="loop-board-alert-group">
                   <Chip
                     {...(openable
-                      ? {
-                          type: "button" as const,
-                          onClick: () => onOpen(notice),
-                        }
+                      ? { type: "button" as const, onClick: () => onOpen(notice) }
                       : {})}
                     data-slot="loop-board-alert-chip"
                     data-notice={notice.kind}
@@ -326,19 +291,11 @@ export function BoardAlerts({
                   {notice.kind === "intent_stuck" &&
                   identifier !== null &&
                   onRetryIntents !== undefined ? (
-                    <Button
-                      data-variant="outline"
-                      data-kind="loop-intent-retry"
-                      data-busy={retrying === identifier ? "" : undefined}
-                      disabled={retrying !== undefined}
-                      aria-label={t("loop.notices.retryWriteLabel", {
-                        id: identifier,
-                      })}
-                      onClick={() => void retry(identifier)}
-                    >
-                      <RefreshIcon size={12} />
-                      <span>{t("loop.notices.retryWrite")}</span>
-                    </Button>
+                    <IntentRetryButton
+                      identifier={identifier}
+                      retrying={retrying}
+                      onRetry={(id) => void retry(id)}
+                    />
                   ) : null}
                 </span>
               );

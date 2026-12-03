@@ -33,7 +33,7 @@
 
 ### 3. 仓库架构约束与红线（`AGENTS.md`）
 
-- **协议先行**：协议行为变更已同步更新 `docs/protocol.md`；L1/L2/L3 分层边界清晰；ACP 类型仅从 `@agentclientprotocol/sdk/experimental/v2` 导入。
+- **协议**：L1 协议变更落在 `@cycle/protocol` 的 zod schema 并有测试覆盖，兼容已发布的客户端与 daemon；L1/L2/L3 分层边界清晰；ACP 类型仅从 `@agentclientprotocol/sdk/experimental/v2` 导入。
 - **埋点要求**：新增或修改用户可感知功能时，已同步补齐埋点（`packages/analytics/src/events.ts`、`docs/analytics.md` 与测试），且仅上报行为，不上报 prompt、输出、路径、标题、命令、报错信息等任何自由文本内容。
 - **安全红线**：
   - 不让 agent 继承环境变量，只走显式白名单。

@@ -1,20 +1,7 @@
-// One Project's Console (CYC-556): the default page of a Loop project. On the left one list, in the order a person
-// asks: what needs them (Notices by urgency, then the queue of tickets awaiting approval), what the operator agent
-// suggests, what Loop is doing now, what it takes next (Todo) and what it finished today. On the right, in a wide
-// window, the ticket that was picked (the same drawer the board opens, docked); in a narrow one it slides over. It reads what the
-// Loop server answers (Notices, the board, the runs) and writes through a ticket's drawer (`useTicketDrawer`),
-// `loop/intents/retry`, blocked-row actions (`to_todo` via `loop/tickets/act` and dismissing a blocked run via
-// `loopDismissBlockedRun` / `loop/run/dismiss`, CYC-590), operator action undo
-// (`loop/operator/actions/undo`), and the batch approve / return of awaiting tickets (CYC-451, CYC-387).
 import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
 import { Input } from "@ui-sdk/react/input";
-import {
-  SegmentedControl,
-  SegmentedControlIndicator,
-  SegmentedControlItem,
-} from "@ui-sdk/react/segmented-control";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type {
   LoopBoardAnswer,
   LoopManyResult,
@@ -25,7 +12,7 @@ import type {
 } from "../api.ts";
 import { ConfirmDialog } from "./dialogs.tsx";
 import { useI18n } from "./i18n.tsx";
-import { CheckIcon, ChevronRightIcon, CloseIcon, ErrorCircleIcon } from "./icons.tsx";
+import { ChevronRightIcon, CloseIcon } from "./icons.tsx";
 import { priorityRank } from "./loop-board-layout.ts";
 import { GraphProgress } from "./loop-graph.tsx";
 import {
@@ -43,28 +30,26 @@ import {
   useTicketDrawer,
 } from "./loop-ticket.tsx";
 import { PageGroup } from "./page-layout.tsx";
+import {
+  ESCAPE_SHORTCUT,
+  formatLoopMinutes,
+  LoopNoticeBanner,
+  Segments,
+} from "./page-primitives.tsx";
 import { usePlaceActive } from "./shell.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 
-const ESCAPE_KEY = "Esc";
+const FILTERS = ["all", "needs", "running", "next", "done"] as const;
+type Filter = (typeof FILTERS)[number];
 
-const percent = (rate: number) => `${Math.round(rate * 100)}%`;
+const startOfToday = () => new Date().setHours(0, 0, 0, 0);
 
-/** The Project's headline rates (CYC-391). Drawn only when there are runs to count. */
 function StatsStrip({ stats }: { stats: LoopStats }) {
   const { t } = useI18n();
-  const minutes =
-    stats.durationMs.median === null ? null : Math.floor(stats.durationMs.median / 60_000);
   const length =
-    minutes === null
-      ? null
-      : minutes < 1
-        ? t("loop.run.underMinute")
-        : minutes >= 60
-          ? t("loop.stage.hoursMinutes", { hours: Math.floor(minutes / 60), minutes: minutes % 60 })
-          : t("loop.stage.minutes", { minutes });
+    stats.durationMs.median === null ? null : formatLoopMinutes(stats.durationMs.median, t);
   const figures = [
     ["autonomous", stats.autonomousCompletionRate],
     ["intervention", stats.interventionRate],
@@ -76,7 +61,7 @@ function StatsStrip({ stats }: { stats: LoopStats }) {
         {figures.map(([name, rate]) => (
           <div key={name} data-slot="loop-console-stat" data-stat={name}>
             <dt>{t(`loop.stats.${name}`)}</dt>
-            <dd>{percent(rate)}</dd>
+            <dd>{`${Math.round(rate * 100)}%`}</dd>
           </div>
         ))}
       </dl>
@@ -88,13 +73,6 @@ function StatsStrip({ stats }: { stats: LoopStats }) {
   );
 }
 
-const FILTERS = ["all", "needs", "running", "next", "done"] as const;
-type Filter = (typeof FILTERS)[number];
-
-/** The start of today, here: what entered Done after it was finished today. */
-const startOfToday = () => new Date().setHours(0, 0, 0, 0);
-
-/** A row that opens a ticket: its number and title, then what the list it is in says of it. */
 function TicketRow({
   kind,
   ticket,
@@ -106,10 +84,9 @@ function TicketRow({
   kind: "running" | "next" | "done";
   ticket: LoopTicket | undefined;
   identifier: string;
-  /** Its ticket is the one shown beside the list. */
   active: boolean;
   onOpen: (identifier: string) => void;
-  children?: React.ReactNode;
+  children?: ReactNode;
 }) {
   return (
     <li
@@ -122,7 +99,7 @@ function TicketRow({
         <span data-slot="loop-notice-body">
           <span data-slot="loop-notice-head">
             <span data-slot="loop-ticket-id">{identifier}</span>
-            {ticket !== undefined ? (
+            {ticket ? (
               <span data-slot="loop-ticket-text" title={ticket.title}>
                 {ticket.title}
               </span>
@@ -136,57 +113,29 @@ function TicketRow({
   );
 }
 
-/** The operator agent's action record: what it did, newest first, with Undo for what can be taken back. */
-function OperatorActions({
-  actions,
-  activeIdentifier,
-  onOpen,
-  onUndo,
+function ConsoleListGroup({
+  slot,
+  title,
+  empty,
+  isEmpty,
+  children,
 }: {
-  actions: LoopOperatorAction[];
-  activeIdentifier: string | undefined;
-  onOpen: (identifier: string) => void;
-  onUndo: (action: LoopOperatorAction) => void;
+  slot: string;
+  title: string;
+  empty: string;
+  isEmpty: boolean;
+  children: ReactNode;
 }) {
-  const { t } = useI18n();
   return (
-    <ul data-slot="loop-notice-list" data-kind="loop-operator-actions">
-      {actions.map((a) => (
-        <li
-          key={a.id}
-          data-slot="loop-notice"
-          data-notice="operator-action"
-          data-id={a.identifier}
-          data-action={a.id}
-          data-undone={a.undoneAt !== null ? "" : undefined}
-          data-active={activeIdentifier === a.identifier ? "" : undefined}
-        >
-          <button type="button" data-slot="loop-notice-open" onClick={() => onOpen(a.identifier)}>
-            <span data-slot="loop-notice-body">
-              <span data-slot="loop-notice-head">
-                <span data-slot="loop-ticket-id">{a.identifier}</span>
-                <span data-slot="loop-operator-verb">{t(`loop.operator.verb.${a.verb}`)}</span>
-              </span>
-              <span data-slot="loop-notice-detail">{a.summary}</span>
-            </span>
-            <ColumnAge since={a.at} />
-            <ChevronRightIcon size={14} />
-          </button>
-          {a.undoneAt !== null ? (
-            <span data-slot="loop-operator-undone">{t("loop.operator.undone")}</span>
-          ) : a.reversible ? (
-            <Button
-              data-variant="outline"
-              data-kind="loop-operator-undo"
-              aria-label={`${t("loop.operator.undo")} ${a.identifier}`}
-              onClick={() => onUndo(a)}
-            >
-              {t("loop.operator.undo")}
-            </Button>
-          ) : null}
-        </li>
-      ))}
-    </ul>
+    <section data-slot={slot} aria-label={title}>
+      <PageGroup title={title}>
+        {isEmpty ? (
+          <p data-slot="loop-console-idle">{empty}</p>
+        ) : (
+          <ul data-slot="loop-notice-list">{children}</ul>
+        )}
+      </PageGroup>
+    </section>
   );
 }
 
@@ -200,7 +149,6 @@ export function LoopConsole({
 }: {
   projectKey: string;
   answer: LoopBoardAnswer | "loading" | undefined;
-  /** The ticket whose drawer is open over the Console, if any. */
   openIdentifier: string | undefined;
   onOpen: (identifier: string) => void;
   onBack: () => void;
@@ -218,24 +166,20 @@ export function LoopConsole({
   const noticesAnswer = useAppState((s) => s.loop.notices[projectKey]);
   const runs = useAppState((s) => s.loop.runs);
   const stats = useAppState((s) => s.loop.stats[projectKey]);
+  const recorded = useAppState((s) => s.loop.operatorActions[projectKey]) ?? [];
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [why, setWhy] = useState("");
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [noticeFeedback, setNoticeFeedback] = useState<
-    { ok: boolean; message: string } | undefined
-  >();
+  const [noticeFeedback, setNoticeFeedback] = useState<{ ok: boolean; message: string }>();
   const [blockedBusy, setBlockedBusy] = useState<ReadonlySet<string>>(() => new Set());
-  const [requeuing, setRequeuing] = useState<
-    { identifier: string; title: string | undefined } | undefined
-  >();
-  const [dismissing, setDismissing] = useState<(LoopNotice & { identifier: string }) | undefined>();
+  const [requeuing, setRequeuing] = useState<{ identifier: string; title: string | undefined }>();
+  const [dismissing, setDismissing] = useState<LoopNotice & { identifier: string }>();
   const [problem, setProblem] = useState<string | undefined>();
   const [outcome, setOutcome] = useState<LoopManyResult | undefined>();
   const [filter, setFilter] = useState<Filter>("all");
   const [undoing, setUndoing] = useState<LoopOperatorAction | undefined>();
-  const [undoFeedback, setUndoFeedback] = useState<{ ok: boolean; message: string } | undefined>();
-  const operatorActions = useAppState((s) => s.loop.operatorActions[projectKey]);
+  const [undoFeedback, setUndoFeedback] = useState<{ ok: boolean; message: string }>();
 
   const boardOk = typeof answer === "object" && answer.kind === "ok";
   const columns = boardOk ? answer.columns : [];
@@ -251,22 +195,20 @@ export function LoopConsole({
   );
   const operator = useMemo(() => notices.filter((n) => n.kind === "operator"), [notices]);
 
-  const recorded = operatorActions ?? [];
-
   const tickets = useMemo(() => {
     const map = new Map<string, LoopTicket>();
     for (const c of columns) for (const tk of c.tickets) map.set(tk.identifier, tk);
     return map;
   }, [columns]);
 
-  const pending = useMemo(() => {
-    const list: LoopTicket[] = [];
-    for (const c of columns) {
-      if (c.stateType !== "backlog") continue;
-      for (const tk of c.tickets) if (tk.pending !== undefined) list.push(tk);
-    }
-    return list.sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority));
-  }, [columns]);
+  const pending = useMemo(
+    () =>
+      columns
+        .filter((c) => c.stateType === "backlog")
+        .flatMap((c) => c.tickets.filter((tk) => tk.pending !== undefined))
+        .sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority)),
+    [columns],
+  );
   const chosen = useMemo(() => pending.filter((x) => picked.has(x.identifier)), [pending, picked]);
 
   const running = useMemo(() => {
@@ -281,14 +223,13 @@ export function LoopConsole({
       });
   }, [runs, projectKey, tickets]);
 
-  // What Loop takes next: the first queue column, the most urgent first (the order the board shows it in).
-  const next = useMemo(() => {
-    const todo = columns.find((c) => c.stateType === "unstarted");
-    return [...(todo?.tickets ?? [])].sort(
-      (a, b) => priorityRank(a.priority) - priorityRank(b.priority),
-    );
-  }, [columns]);
-  // What reached a finished column today, newest first as the server lists it.
+  const next = useMemo(
+    () =>
+      [...(columns.find((c) => c.stateType === "unstarted")?.tickets ?? [])].sort(
+        (a, b) => priorityRank(a.priority) - priorityRank(b.priority),
+      ),
+    [columns],
+  );
   const done = useMemo(() => {
     const since = startOfToday();
     return columns
@@ -297,8 +238,6 @@ export function LoopConsole({
       .filter((tk) => tk.statusSince != null && Date.parse(tk.statusSince) >= since);
   }, [columns]);
 
-  // One count of what the person meets here per visit: when the board and the Notices are both read, not on the
-  // 30-second reads after.
   const tracked = useRef(false);
   useEffect(() => {
     if (tracked.current || !boardOk || noticesAnswer?.kind !== "ok") return;
@@ -324,7 +263,6 @@ export function LoopConsole({
     void store.loadLoopOperatorActions(projectKey);
   }, [store, projectKey]);
 
-  // Escape clears the selection, when no drawer is open over the Console and no page from the Loop is over it.
   const active = usePlaceActive();
   useEffect(() => {
     if (!active || picked.size === 0 || openIdentifier !== undefined) return;
@@ -338,7 +276,6 @@ export function LoopConsole({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [active, picked.size, openIdentifier]);
 
-  // A selection belongs to its Project.
   const shownFor = useRef(projectKey);
   useEffect(() => {
     if (shownFor.current === projectKey) return;
@@ -361,20 +298,19 @@ export function LoopConsole({
   };
 
   const retryIntents: RetryIntents = async (key, identifier) => {
-    const answer = await retryOnce(key, identifier);
-    if (shownFor.current === key) setNoticeFeedback(answer);
-    return answer;
-  };
-  const retryOnce: RetryIntents = async (key, identifier) => {
     const result = await store.retryLoopIntents(key, identifier);
-    if (result.kind === "failed") return { ok: false, message: t(`loop.fail.${result.reason}`) };
-    return {
-      ok: true,
-      message:
-        result.retried > 0
-          ? t("loop.notices.retried", { count: result.retried })
-          : t("loop.notices.retryNone"),
-    };
+    const feedback =
+      result.kind === "failed"
+        ? { ok: false, message: t(`loop.fail.${result.reason}`) }
+        : {
+            ok: true,
+            message:
+              result.retried > 0
+                ? t("loop.notices.retried", { count: result.retried })
+                : t("loop.notices.retryNone"),
+          };
+    if (shownFor.current === key) setNoticeFeedback(feedback);
+    return feedback;
   };
 
   const openNotice = (notice: LoopNotice) => {
@@ -384,100 +320,26 @@ export function LoopConsole({
     if (notice.identifier !== null) openTicket(notice.identifier);
   };
 
-  const viewBlockedTicket = (identifier: string) => {
-    store.track("loop_notice_opened", { kind: "blocked", from: "console" });
-    openTicket(identifier);
-  };
-
-  const canPutBackInTodo = (identifier: string) =>
-    tickets.get(identifier)?.actions?.includes("to_todo") === true;
-
   const setRowBusy = (identifier: string, isBusy: boolean) =>
     setBlockedBusy((prev) => {
-      const next = new Set(prev);
-      if (isBusy) next.add(identifier);
-      else next.delete(identifier);
-      return next;
+      const s = new Set(prev);
+      if (isBusy) s.add(identifier);
+      else s.delete(identifier);
+      return s;
     });
 
-  const confirmPutBackInTodo = async (): Promise<string | undefined> => {
-    if (requeuing === undefined) return undefined;
-    const requestedFor = projectKey;
-    const identifier = requeuing.identifier;
+  const withBlockedBusy = async (
+    identifier: string,
+    fn: (forKey: string) => Promise<string | undefined>,
+  ) => {
+    const forKey = projectKey;
     setRowBusy(identifier, true);
     try {
-      const result = await store.actOnLoopTicket(
-        requestedFor,
-        identifier,
-        "to_todo",
-        true,
-        undefined,
-        "console",
-      );
-      if (result.kind === "failed") return t(`loop.fail.${result.reason}`);
-      if (shownFor.current === requestedFor) {
-        setNoticeFeedback({
-          ok: true,
-          message: t("loop.blocked.toTodo.done", { id: identifier }),
-        });
-      }
-      return undefined;
+      return await fn(forKey);
     } finally {
-      if (shownFor.current === requestedFor) setRowBusy(identifier, false);
+      if (shownFor.current === forKey) setRowBusy(identifier, false);
     }
   };
-
-  const confirmDismiss = async (): Promise<string | undefined> => {
-    if (dismissing === undefined) return undefined;
-    const requestedFor = projectKey;
-    const target = dismissing;
-    setRowBusy(target.identifier, true);
-    try {
-      const result = await store.dismissBlockedLoopRun(requestedFor, target.identifier);
-      if (result.kind === "failed") {
-        if (result.reason === "unsupported_app") return t("loop.blocked.dismiss.unsupportedApp");
-        if (result.reason === "unsupported") return t("loop.blocked.dismiss.unsupportedServer");
-        if (result.reason === "busy") return t("loop.blocked.dismiss.busy");
-        return t(`loop.fail.${result.reason}`);
-      }
-      if (shownFor.current === requestedFor) {
-        if (result.cancelled && result.fromPhase === "blocked") {
-          setNoticeFeedback({
-            ok: true,
-            message: t("loop.blocked.dismiss.done", { id: target.identifier }),
-          });
-        } else if (result.cancelled) {
-          setNoticeFeedback({
-            ok: false,
-            message: t("loop.blocked.dismiss.unexpectedActive"),
-          });
-        } else if (result.reason === "not_blocked") {
-          setNoticeFeedback({
-            ok: true,
-            message: t("loop.blocked.dismiss.notBlocked", { id: target.identifier }),
-          });
-        } else {
-          setNoticeFeedback({
-            ok: false,
-            message: t("loop.blocked.dismiss.unchanged", { id: target.identifier }),
-          });
-        }
-      }
-      return undefined;
-    } finally {
-      if (shownFor.current === requestedFor) setRowBusy(target.identifier, false);
-    }
-  };
-
-  const togglePick = (identifier: string) =>
-    setPicked((prev) => {
-      const next = new Set(prev);
-      if (!next.delete(identifier)) next.add(identifier);
-      return next;
-    });
-  const allChosen = pending.length > 0 && chosen.length === pending.length;
-  const selectAll = () =>
-    setPicked(allChosen ? new Set() : new Set(pending.map((x) => x.identifier)));
 
   const runBatch = async (action: "approve_many" | "return_many"): Promise<string | undefined> => {
     setBusy(true);
@@ -501,53 +363,40 @@ export function LoopConsole({
     if (action === "return_many") setWhy("");
     return undefined;
   };
-  const count = (kind: "ok" | "skipped" | "failed") =>
+
+  const countOutcome = (kind: "ok" | "skipped" | "failed") =>
     outcome?.kind === "done" ? outcome.results.filter((r) => r.outcome === kind).length : 0;
 
-  const confirmUndo = async (): Promise<string | undefined> => {
-    if (undoing === undefined) return undefined;
-    const result = await store.undoLoopOperatorAction(projectKey, undoing);
-    if (result.kind === "failed") {
-      const words =
-        result.reason === "refused"
-          ? t("loop.operator.undo.refused")
-          : t(`loop.fail.${result.reason}`);
-      setUndoFeedback({ ok: false, message: words });
-      return words;
-    }
-    setUndoFeedback({
-      ok: true,
-      message: t("loop.operator.undo.done", { id: undoing.identifier }),
-    });
-    return undefined;
-  };
-
-  const refresh = async () => {
-    await Promise.all([
-      store.loadLoopBoard(projectKey),
-      store.loadLoopNotices(projectKey),
-      store.loadLoopStats(projectKey),
-    ]);
-  };
-
-  if (answer === undefined || answer === "loading")
+  if (answer === undefined || answer === "loading") {
     return (
       <div data-slot="loop-console" data-kind="loop-console" data-state="waiting">
         <StateBlock tone="loading" title={t("loop.loading")} />
       </div>
     );
-  if (answer.kind !== "ok")
+  }
+  if (answer.kind !== "ok") {
+    const offline = answer.kind === "no_server";
     return (
       <div data-slot="loop-console" data-kind="loop-console" data-state="waiting">
         <StateBlock
-          tone={answer.kind === "no_server" ? "away" : "error"}
-          title={t(answer.kind === "no_server" ? "loop.offline.title" : "loop.unreachable.title")}
-          body={t(answer.kind === "no_server" ? "loop.offline.body" : "loop.unreachable.body")}
-          action={{ label: t("loop.reload"), onAction: () => void refresh() }}
+          tone={offline ? "away" : "error"}
+          title={t(offline ? "loop.offline.title" : "loop.unreachable.title")}
+          body={t(offline ? "loop.offline.body" : "loop.unreachable.body")}
+          action={{
+            label: t("loop.reload"),
+            onAction: () =>
+              void Promise.all([
+                store.loadLoopBoard(projectKey),
+                store.loadLoopNotices(projectKey),
+                store.loadLoopStats(projectKey),
+              ]),
+          }}
         />
       </div>
     );
+  }
 
+  const allChosen = pending.length > 0 && chosen.length === pending.length;
   const hasNeeds =
     needsYou.length > 0 ||
     pending.length > 0 ||
@@ -560,34 +409,38 @@ export function LoopConsole({
     next: next.length,
     done: done.length,
   };
+
   return (
     <div data-slot="loop-console" data-kind="loop-console">
       <div data-slot="loop-console-list">
         {stats ? <StatsStrip stats={stats} /> : null}
         <div data-slot="loop-console-bar">
-          <SegmentedControl
-            data-kind="loop-console-filter"
-            aria-label={t("loop.console.filter")}
+          <Segments
+            kind="loop-console-filter"
+            ariaLabel={t("loop.console.filter")}
             value={filter}
-            onValueChange={(value) => {
-              const picked = FILTERS.find((f) => f === value);
-              if (picked === undefined || picked === filter) return;
-              store.track("loop_console_filtered", { filter: picked });
-              setFilter(picked);
+            onChange={(pickedFilter) => {
+              store.track("loop_console_filtered", { filter: pickedFilter });
+              setFilter(pickedFilter);
             }}
-          >
-            <SegmentedControlIndicator />
-            {FILTERS.map((f) => (
-              <SegmentedControlItem key={f} value={f} data-filter={f}>
-                {t(`loop.console.filter.${f}`)}
-                {f !== "all" ? (
-                  <span data-slot="loop-console-count" data-zero={counts[f] === 0 ? "" : undefined}>
-                    {counts[f]}
-                  </span>
-                ) : null}
-              </SegmentedControlItem>
-            ))}
-          </SegmentedControl>
+            itemProps={(f) => ({ "data-filter": f })}
+            items={FILTERS.map((f) => ({
+              value: f,
+              content: (
+                <>
+                  {t(`loop.console.filter.${f}`)}
+                  {f !== "all" ? (
+                    <span
+                      data-slot="loop-console-count"
+                      data-zero={counts[f] === 0 ? "" : undefined}
+                    >
+                      {counts[f]}
+                    </span>
+                  ) : null}
+                </>
+              ),
+            }))}
+          />
         </div>
         {openIdentifier === undefined ? alert : null}
         {shows("needs") && hasNeeds ? (
@@ -601,12 +454,16 @@ export function LoopConsole({
                   onOpen={openNotice}
                   onRetryIntents={retryIntents}
                   blockedActions={{
-                    onViewTicket: viewBlockedTicket,
+                    onViewTicket: (id) => {
+                      store.track("loop_notice_opened", { kind: "blocked", from: "console" });
+                      openTicket(id);
+                    },
                     onPutBackInTodo: (id) => {
                       setNoticeFeedback(undefined);
                       setRequeuing({ identifier: id, title: tickets.get(id)?.title });
                     },
-                    canPutBackInTodo,
+                    canPutBackInTodo: (id) =>
+                      tickets.get(id)?.actions?.includes("to_todo") === true,
                     onDismissRun: (notice) => {
                       setNoticeFeedback(undefined);
                       setDismissing(notice);
@@ -615,53 +472,39 @@ export function LoopConsole({
                   }}
                 />
               ) : null}
-              {noticeFeedback !== undefined ? (
+              {noticeFeedback ? (
                 <RetryFeedback
                   feedback={noticeFeedback}
                   onDismiss={() => setNoticeFeedback(undefined)}
                 />
               ) : null}
               {problem !== undefined ? (
-                <div data-slot="loop-board-notice" data-tone="error" role="alert">
-                  <ErrorCircleIcon size={14} />
-                  <span>{problem}</span>
-                  <Tip label={t("notice.dismiss")}>
-                    <Button
-                      data-variant="ghost"
-                      data-kind="loop-notice-dismiss"
-                      onClick={() => setProblem(undefined)}
-                    >
-                      <CloseIcon size={12} />
-                    </Button>
-                  </Tip>
-                </div>
+                <LoopNoticeBanner tone="error" onDismiss={() => setProblem(undefined)}>
+                  {problem}
+                </LoopNoticeBanner>
               ) : null}
               {outcome?.kind === "done" ? (
-                <div data-slot="loop-board-notice" data-tone="info" role="status">
-                  <CheckIcon size={14} />
-                  <span>
-                    {t("loop.pending.done", {
-                      ok: count("ok"),
-                      skipped: count("skipped"),
-                      failed: count("failed"),
-                    })}
-                  </span>
-                  <Tip label={t("notice.dismiss")}>
-                    <Button
-                      data-variant="ghost"
-                      data-kind="loop-notice-dismiss"
-                      onClick={() => setOutcome(undefined)}
-                    >
-                      <CloseIcon size={12} />
-                    </Button>
-                  </Tip>
-                </div>
+                <LoopNoticeBanner tone="info" onDismiss={() => setOutcome(undefined)}>
+                  {t("loop.pending.done", {
+                    ok: countOutcome("ok"),
+                    skipped: countOutcome("skipped"),
+                    failed: countOutcome("failed"),
+                  })}
+                </LoopNoticeBanner>
               ) : null}
               {pending.length > 0 ? (
                 <section data-slot="loop-pending-queue" aria-label={t("loop.pending")}>
                   <div data-slot="loop-pending-head">
                     <label data-slot="loop-column-select-all">
-                      <input type="checkbox" checked={allChosen} onChange={selectAll} />
+                      <input
+                        type="checkbox"
+                        checked={allChosen}
+                        onChange={() =>
+                          setPicked(
+                            allChosen ? new Set() : new Set(pending.map((x) => x.identifier)),
+                          )
+                        }
+                      />
                       {t("loop.pending.all")}
                     </label>
                     <span data-slot="loop-pending-title">
@@ -677,7 +520,7 @@ export function LoopConsole({
                           value={why}
                           aria-label={t("loop.pending.why")}
                           placeholder={t("loop.pending.why")}
-                          onChange={(event) => setWhy(event.currentTarget.value)}
+                          onChange={(e) => setWhy(e.currentTarget.value)}
                         />
                         <Button
                           data-variant="outline"
@@ -695,14 +538,12 @@ export function LoopConsole({
                         >
                           {t("loop.pending.approve")}
                         </Button>
-                        <Tip label={t("loop.pending.clear")} shortcut={ESCAPE_KEY}>
+                        <Tip label={t("loop.pending.clear")} shortcut={ESCAPE_SHORTCUT}>
                           <Button
                             data-variant="ghost"
                             data-kind="loop-batch-clear"
                             aria-disabled={busy || undefined}
-                            onClick={() => {
-                              if (!busy) setPicked(new Set());
-                            }}
+                            onClick={() => !busy && setPicked(new Set())}
                           >
                             <CloseIcon size={14} />
                           </Button>
@@ -724,7 +565,13 @@ export function LoopConsole({
                           data-slot="loop-pending-pick"
                           aria-label={`${t("loop.pending.pick")} ${tk.identifier}`}
                           checked={picked.has(tk.identifier)}
-                          onChange={() => togglePick(tk.identifier)}
+                          onChange={() =>
+                            setPicked((prev) => {
+                              const s = new Set(prev);
+                              if (!s.delete(tk.identifier)) s.add(tk.identifier);
+                              return s;
+                            })
+                          }
                         />
                         <button
                           type="button"
@@ -756,130 +603,144 @@ export function LoopConsole({
           <p data-slot="loop-console-idle">{t("loop.console.needs.empty")}</p>
         ) : null}
 
-        {/* Suggestions are not things that wait for a person: they are in the whole list, not under Needs you. */}
         {filter === "all" && (operator.length > 0 || recorded.length > 0) ? (
           <section data-slot="loop-console-operator" aria-label={t("loop.console.operator")}>
             <PageGroup title={t("loop.console.operator")}>
               {operator.length > 0 ? (
                 <Notices projectKey={projectKey} notices={operator} onOpen={openNotice} />
               ) : null}
-              {undoFeedback !== undefined ? (
-                <div
-                  data-slot="loop-board-notice"
-                  data-tone={undoFeedback.ok ? "info" : "error"}
-                  role={undoFeedback.ok ? "status" : "alert"}
-                >
-                  {undoFeedback.ok ? <CheckIcon size={14} /> : <ErrorCircleIcon size={14} />}
-                  <span>{undoFeedback.message}</span>
-                  <Tip label={t("notice.dismiss")}>
-                    <Button
-                      data-variant="ghost"
-                      data-kind="loop-notice-dismiss"
-                      onClick={() => setUndoFeedback(undefined)}
-                    >
-                      <CloseIcon size={12} />
-                    </Button>
-                  </Tip>
-                </div>
+              {undoFeedback ? (
+                <RetryFeedback
+                  feedback={undoFeedback}
+                  onDismiss={() => setUndoFeedback(undefined)}
+                />
               ) : null}
               {recorded.length > 0 ? (
-                <OperatorActions
-                  actions={recorded}
-                  activeIdentifier={openIdentifier}
-                  onOpen={openTicket}
-                  onUndo={(a) => {
-                    setUndoFeedback(undefined);
-                    setUndoing(a);
-                  }}
-                />
+                <ul data-slot="loop-notice-list" data-kind="loop-operator-actions">
+                  {recorded.map((a) => (
+                    <li
+                      key={a.id}
+                      data-slot="loop-notice"
+                      data-notice="operator-action"
+                      data-id={a.identifier}
+                      data-action={a.id}
+                      data-undone={a.undoneAt !== null ? "" : undefined}
+                      data-active={openIdentifier === a.identifier ? "" : undefined}
+                    >
+                      <button
+                        type="button"
+                        data-slot="loop-notice-open"
+                        onClick={() => openTicket(a.identifier)}
+                      >
+                        <span data-slot="loop-notice-body">
+                          <span data-slot="loop-notice-head">
+                            <span data-slot="loop-ticket-id">{a.identifier}</span>
+                            <span data-slot="loop-operator-verb">
+                              {t(`loop.operator.verb.${a.verb}`)}
+                            </span>
+                          </span>
+                          <span data-slot="loop-notice-detail">{a.summary}</span>
+                        </span>
+                        <ColumnAge since={a.at} />
+                        <ChevronRightIcon size={14} />
+                      </button>
+                      {a.undoneAt !== null ? (
+                        <span data-slot="loop-operator-undone">{t("loop.operator.undone")}</span>
+                      ) : a.reversible ? (
+                        <Button
+                          data-variant="outline"
+                          data-kind="loop-operator-undo"
+                          aria-label={`${t("loop.operator.undo")} ${a.identifier}`}
+                          onClick={() => {
+                            setUndoFeedback(undefined);
+                            setUndoing(a);
+                          }}
+                        >
+                          {t("loop.operator.undo")}
+                        </Button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
               ) : null}
             </PageGroup>
           </section>
         ) : null}
 
         {shows("running") ? (
-          <section data-slot="loop-console-running" aria-label={t("loop.console.running")}>
-            <PageGroup title={t("loop.console.running")}>
-              {running.length === 0 ? (
-                <p data-slot="loop-console-idle">{t("loop.console.idle")}</p>
-              ) : (
-                <ul data-slot="loop-notice-list">
-                  {running.map(({ id, ticket }) => (
-                    <TicketRow
-                      key={id}
-                      kind="running"
-                      identifier={id}
-                      ticket={ticket}
-                      active={openIdentifier === id}
-                      onOpen={openTicket}
-                    >
-                      {ticket?.phase ? <TicketStage phase={ticket.phase} /> : null}
-                      {ticket?.graph ? <GraphProgress graph={ticket.graph} /> : null}
-                    </TicketRow>
-                  ))}
-                </ul>
-              )}
-            </PageGroup>
-          </section>
+          <ConsoleListGroup
+            slot="loop-console-running"
+            title={t("loop.console.running")}
+            empty={t("loop.console.idle")}
+            isEmpty={running.length === 0}
+          >
+            {running.map(({ id, ticket }) => (
+              <TicketRow
+                key={id}
+                kind="running"
+                identifier={id}
+                ticket={ticket}
+                active={openIdentifier === id}
+                onOpen={openTicket}
+              >
+                {ticket?.phase ? <TicketStage phase={ticket.phase} /> : null}
+                {ticket?.graph ? <GraphProgress graph={ticket.graph} /> : null}
+              </TicketRow>
+            ))}
+          </ConsoleListGroup>
         ) : null}
 
         {shows("next") && (next.length > 0 || filter === "next") ? (
-          <section data-slot="loop-console-next" aria-label={t("loop.console.next")}>
-            <PageGroup title={t("loop.console.next")}>
-              {next.length === 0 ? (
-                <p data-slot="loop-console-idle">{t("loop.console.next.empty")}</p>
-              ) : (
-                <ul data-slot="loop-notice-list">
-                  {next.map((tk) => {
-                    const reason = formatEligibility(tk.eligibility, t);
-                    return (
-                      <TicketRow
-                        key={tk.identifier}
-                        kind="next"
-                        identifier={tk.identifier}
-                        ticket={tk}
-                        active={openIdentifier === tk.identifier}
-                        onOpen={openTicket}
-                      >
-                        {reason !== null ? (
-                          <span data-slot="loop-eligibility" data-ok="false">
-                            <span data-slot="loop-eligibility-dot" aria-hidden="true" />
-                            {reason}
-                          </span>
-                        ) : null}
-                        <PriorityBadge priority={tk.priority} />
-                      </TicketRow>
-                    );
-                  })}
-                </ul>
-              )}
-            </PageGroup>
-          </section>
+          <ConsoleListGroup
+            slot="loop-console-next"
+            title={t("loop.console.next")}
+            empty={t("loop.console.next.empty")}
+            isEmpty={next.length === 0}
+          >
+            {next.map((tk) => {
+              const reason = formatEligibility(tk.eligibility, t);
+              return (
+                <TicketRow
+                  key={tk.identifier}
+                  kind="next"
+                  identifier={tk.identifier}
+                  ticket={tk}
+                  active={openIdentifier === tk.identifier}
+                  onOpen={openTicket}
+                >
+                  {reason !== null ? (
+                    <span data-slot="loop-eligibility" data-ok="false">
+                      <span data-slot="loop-eligibility-dot" aria-hidden="true" />
+                      {reason}
+                    </span>
+                  ) : null}
+                  <PriorityBadge priority={tk.priority} />
+                </TicketRow>
+              );
+            })}
+          </ConsoleListGroup>
         ) : null}
 
         {shows("done") && (done.length > 0 || filter === "done") ? (
-          <section data-slot="loop-console-done" aria-label={t("loop.console.done")}>
-            <PageGroup title={t("loop.console.done")}>
-              {done.length === 0 ? (
-                <p data-slot="loop-console-idle">{t("loop.console.done.empty")}</p>
-              ) : (
-                <ul data-slot="loop-notice-list">
-                  {done.map((tk) => (
-                    <TicketRow
-                      key={tk.identifier}
-                      kind="done"
-                      identifier={tk.identifier}
-                      ticket={tk}
-                      active={openIdentifier === tk.identifier}
-                      onOpen={openTicket}
-                    >
-                      {tk.statusSince ? <ColumnAge since={tk.statusSince} /> : null}
-                    </TicketRow>
-                  ))}
-                </ul>
-              )}
-            </PageGroup>
-          </section>
+          <ConsoleListGroup
+            slot="loop-console-done"
+            title={t("loop.console.done")}
+            empty={t("loop.console.done.empty")}
+            isEmpty={done.length === 0}
+          >
+            {done.map((tk) => (
+              <TicketRow
+                key={tk.identifier}
+                kind="done"
+                identifier={tk.identifier}
+                ticket={tk}
+                active={openIdentifier === tk.identifier}
+                onOpen={openTicket}
+              >
+                {tk.statusSince ? <ColumnAge since={tk.statusSince} /> : null}
+              </TicketRow>
+            ))}
+          </ConsoleListGroup>
         ) : null}
       </div>
 
@@ -898,47 +759,97 @@ export function LoopConsole({
           onConfirm={() => runBatch("approve_many")}
         />
       ) : null}
-      {undoing !== undefined ? (
+      {undoing ? (
         <ConfirmDialog
           open
-          onOpenChange={(open) => {
-            if (!open) setUndoing(undefined);
-          }}
+          onOpenChange={(open) => !open && setUndoing(undefined)}
           title={t("loop.operator.undo.title", { id: undoing.identifier })}
           description={t("loop.operator.undo.body")}
-          detail={`${t(`loop.operator.verb.${undoing.verb}`)}: ${undoing.summary}`}
+          detail={[`${t(`loop.operator.verb.${undoing.verb}`)}:`, undoing.summary].join(" ")}
           confirmLabel={t("loop.operator.undo")}
           destructive
-          onConfirm={confirmUndo}
+          onConfirm={async () => {
+            const result = await store.undoLoopOperatorAction(projectKey, undoing);
+            if (result.kind === "failed") {
+              const words =
+                result.reason === "refused"
+                  ? t("loop.operator.undo.refused")
+                  : t(`loop.fail.${result.reason}`);
+              setUndoFeedback({ ok: false, message: words });
+              return words;
+            }
+            setUndoFeedback({
+              ok: true,
+              message: t("loop.operator.undo.done", { id: undoing.identifier }),
+            });
+            return undefined;
+          }}
         />
       ) : null}
-      {requeuing !== undefined ? (
+      {requeuing ? (
         <ConfirmDialog
           open
-          onOpenChange={(open) => {
-            if (!open) setRequeuing(undefined);
-          }}
+          onOpenChange={(open) => !open && setRequeuing(undefined)}
           title={t("loop.to_todo.title", { id: requeuing.identifier })}
           description={t("loop.to_todo.body")}
-          {...(requeuing.title !== undefined && requeuing.title !== ""
-            ? { detail: requeuing.title }
-            : {})}
+          {...(requeuing.title ? { detail: requeuing.title } : {})}
           confirmLabel={t("loop.act.to_todo")}
-          onConfirm={confirmPutBackInTodo}
+          onConfirm={() =>
+            withBlockedBusy(requeuing.identifier, async (forKey) => {
+              const res = await store.actOnLoopTicket(
+                forKey,
+                requeuing.identifier,
+                "to_todo",
+                true,
+                undefined,
+                "console",
+              );
+              if (res.kind === "failed") return t(`loop.fail.${res.reason}`);
+              if (shownFor.current === forKey)
+                setNoticeFeedback({
+                  ok: true,
+                  message: t("loop.blocked.toTodo.done", { id: requeuing.identifier }),
+                });
+              return undefined;
+            })
+          }
         />
       ) : null}
-      {dismissing !== undefined ? (
+      {dismissing ? (
         <ConfirmDialog
           open
-          onOpenChange={(open) => {
-            if (!open) setDismissing(undefined);
-          }}
+          onOpenChange={(open) => !open && setDismissing(undefined)}
           title={t("loop.blocked.dismiss.title", { id: dismissing.identifier })}
           description={t("loop.blocked.dismiss.body")}
           {...(dismissing.text !== "" ? { detail: dismissing.text } : {})}
           confirmLabel={t("loop.blocked.dismiss")}
           destructive
-          onConfirm={confirmDismiss}
+          onConfirm={() =>
+            withBlockedBusy(dismissing.identifier, async (forKey) => {
+              const res = await store.dismissBlockedLoopRun(forKey, dismissing.identifier);
+              if (res.kind === "failed") {
+                if (res.reason === "unsupported_app")
+                  return t("loop.blocked.dismiss.unsupportedApp");
+                if (res.reason === "unsupported")
+                  return t("loop.blocked.dismiss.unsupportedServer");
+                if (res.reason === "busy") return t("loop.blocked.dismiss.busy");
+                return t(`loop.fail.${res.reason}`);
+              }
+              if (shownFor.current === forKey) {
+                const id = dismissing.identifier;
+                setNoticeFeedback(
+                  res.cancelled && res.fromPhase === "blocked"
+                    ? { ok: true, message: t("loop.blocked.dismiss.done", { id }) }
+                    : res.cancelled
+                      ? { ok: false, message: t("loop.blocked.dismiss.unexpectedActive") }
+                      : res.reason === "not_blocked"
+                        ? { ok: true, message: t("loop.blocked.dismiss.notBlocked", { id }) }
+                        : { ok: false, message: t("loop.blocked.dismiss.unchanged", { id }) },
+                );
+              }
+              return undefined;
+            })
+          }
         />
       ) : null}
     </div>

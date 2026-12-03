@@ -1,6 +1,3 @@
-// The interface's icons: one line set from iconmcp (16-unit grid, 1.5 stroke, round), drawn in the text's colour.
-// Add one here, never inline an svg in a component. DESIGN.md section 7 lists what is needed.
-// Each is decoration: a control that has only an icon is named by a `Tip` (tip.tsx).
 import type { ReactNode, SVGProps } from "react";
 
 export type IconProps = { size?: number } & Omit<
@@ -8,543 +5,188 @@ export type IconProps = { size?: number } & Omit<
   "children" | "width" | "height" | "viewBox" | "aria-hidden" | "focusable"
 >;
 
-function Svg({ size, children, ...rest }: IconProps & { children: ReactNode }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-      {...rest}
-    >
-      {children}
-    </svg>
+const SVG_ATTRS = {
+  viewBox: "0 0 16 16",
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 1.5,
+  strokeLinecap: "round",
+  strokeLinejoin: "round",
+  "aria-hidden": "true",
+  focusable: "false",
+} as const;
+
+const Svg = ({ size, children, ...rest }: IconProps & { children: ReactNode }) => (
+  <svg width={size} height={size} {...SVG_ATTRS} aria-hidden="true" {...rest}>
+    {children}
+  </svg>
+);
+
+const dot = (cx: number, cy: number, r = 0.99, key?: number) => (
+  <circle key={key} cx={cx} cy={cy} r={r} fill="currentColor" stroke="none" />
+);
+const rect = (x: number, y: number, w: number, h: number, rx: number, key?: number) => (
+  <rect key={key} x={x} y={y} width={w} height={h} rx={rx} />
+);
+const circ = (cx: number, cy: number, r: number, key?: number) => (
+  <circle key={key} cx={cx} cy={cy} r={r} />
+);
+const icon =
+  (d?: string, extra?: ReactNode, transform?: string) =>
+  ({ size = 16, ...rest }: IconProps) => (
+    <Svg size={size} {...rest}>
+      <g transform={transform}>
+        {d ? <path d={d} /> : null}
+        {extra}
+      </g>
+    </Svg>
   );
-}
 
-/** iconmcp: square */
-export const StopIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      {/* Filled and small: a solid stop mark reads at the button's size, an outline at full size looked like a box. */}
-      <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" stroke="none" />
-    </g>
-  </Svg>
+export const StopIcon = icon(
+  undefined,
+  <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" stroke="none" />,
 );
-
-/** iconmcp: chevron-down */
-export const ChevronDownIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g transform="rotate(90 8 8)">
-      <path d="M5.875 3.75 L10.125 8 L5.875 12.25" />
-    </g>
-  </Svg>
+export const ChevronDownIcon = icon("M5.875 3.75L10.125 8L5.875 12.25", null, "rotate(90 8 8)");
+export const LaptopIcon = icon("M1.75 12.25H14.25", rect(3.25, 3.25, 9.5, 6.5, 1.2));
+export const ServerIcon = icon(undefined, [
+  rect(2.25, 2.25, 11.5, 4.5, 1.2, 0),
+  rect(2.25, 9.25, 11.5, 4.5, 1.2, 1),
+  dot(5, 4.5, 0.99, 2),
+  dot(5, 11.5, 0.99, 3),
+]);
+export const SendIcon = icon("M2.75 8H13.25M8.5 3.25L13.25 8L8.5 12.75", null, "rotate(-90 8 8)");
+export const PlusIcon = icon("M8 2.75V13.25M2.75 8H13.25");
+export const MinusIcon = icon("M2.75 8H13.25");
+export const MoreIcon = icon(
+  undefined,
+  [3.25, 8, 12.75].map((x, i) => dot(x, 8, 0.99, i)),
 );
-
-/** iconmcp: laptop */
-export const LaptopIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <rect x="3.25" y="3.25" width="9.5" height="6.5" rx="1.2" />
-      <path d="M1.75 12.25 H14.25" />
-    </g>
-  </Svg>
+export const PinIcon = icon(
+  "M5.726 2.25H10.274C10.661 2.25 10.873 2.702 10.625 3L10 3.75V6.96C10 7.148 10.066 7.329 10.185 7.473L11.407 8.938C11.841 9.459 11.47 10.25 10.792 10.25H5.208C4.53 10.25 4.159 9.459 4.593 8.938L5.815 7.473C5.934 7.329 6 7.148 6 6.96V3.75L5.375 3C5.127 2.702 5.339 2.25 5.726 2.25ZM8 10.25V14.25",
 );
-
-/** iconmcp: server */
-export const ServerIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <rect x="2.25" y="2.25" width="11.5" height="4.5" rx="1.2" />
-      <rect x="2.25" y="9.25" width="11.5" height="4.5" rx="1.2" />
-      <circle cx="5" cy="4.5" r="0.99" fill="currentColor" stroke="none" />
-      <circle cx="5" cy="11.5" r="0.99" fill="currentColor" stroke="none" />
-    </g>
-  </Svg>
+export const UnpinIcon = icon(
+  "M7.025 10.25H5.208C4.53 10.25 4.159 9.459 4.593 8.938L4.963 8.494M5.661 2.254C5.682 2.252 5.704 2.25 5.726 2.25H10.274C10.661 2.25 10.873 2.702 10.625 3L10 3.75V6.96C10 7.148 10.066 7.329 10.185 7.473L10.897 8.327M8 11.225V14.25M2.75 2.75L13.25 13.25",
 );
-
-/** iconmcp: arrow-up */
-export const SendIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g transform="rotate(-90 8 8)">
-      <line x1="2.75" y1="8" x2="13.25" y2="8" />
-      <path d="M8.5 3.25 L13.25 8 L8.5 12.75" />
-    </g>
-  </Svg>
+export const SettingsIcon = icon(
+  "M2.25 4.75H7.75M11.75 4.75H13.75M2.25 11.25H4.25M8.25 11.25H13.75",
+  [circ(9.75, 4.75, 2, 0), circ(6.25, 11.25, 2, 1)],
 );
-
-/** iconmcp: plus */
-export const PlusIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <line x1="8" y1="2.75" x2="8" y2="13.25" />
-      <line x1="2.75" y1="8" x2="13.25" y2="8" />
-    </g>
-  </Svg>
+export const ChevronRightIcon = icon("M5.875 3.75L10.125 8L5.875 12.25");
+export const ChevronLeftIcon = icon("M10.125 3.75L5.875 8L10.125 12.25");
+export const CheckIcon = icon("M2.75 8.5L6.25 12L13.25 4.5");
+export const ArrowDownIcon = icon(
+  "M2.75 8H13.25M8.5 3.25L13.25 8L8.5 12.75",
+  null,
+  "rotate(90 8 8)",
 );
-
-/** iconmcp: minus */
-export const MinusIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <line x1="2.75" y1="8" x2="13.25" y2="8" />
-    </g>
-  </Svg>
+export const CopyIcon = icon(
+  "M3.5 10.75H2.875C2.53 10.75 2.25 10.47 2.25 10.125V4.25C2.25 3.145 3.145 2.25 4.25 2.25H10.125C10.47 2.25 10.75 2.53 10.75 2.875V3.5",
+  rect(5.25, 5.25, 8.5, 8.5, 2),
 );
-
-/** iconmcp: more-horizontal */
-export const MoreIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <circle cx="3.25" cy="8" r="0.99" fill="currentColor" stroke="none" />
-      <circle cx="8" cy="8" r="0.99" fill="currentColor" stroke="none" />
-      <circle cx="12.75" cy="8" r="0.99" fill="currentColor" stroke="none" />
-    </g>
-  </Svg>
+export const CloseIcon = icon("M3.75 3.75L12.25 12.25M12.25 3.75L3.75 12.25");
+export const MessageIcon = icon(
+  "M4.25 3H11.75C12.855 3 13.75 3.895 13.75 5V9.25C13.75 10.355 12.855 11.25 11.75 11.25H7.25L4.25 13.75V11.25H3.25C2.698 11.25 2.25 10.802 2.25 10.25V5C2.25 3.895 3.145 3 4.25 3Z",
 );
-
-/** iconmcp: pushpin */
-export const PinIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M5.726 2.25 L10.274 2.25 C10.661 2.25 10.873 2.702 10.625 3 L10 3.75 L10 6.96 C10 7.148 10.066 7.329 10.185 7.473 L11.407 8.938 C11.841 9.459 11.47 10.25 10.792 10.25 L5.208 10.25 C4.53 10.25 4.159 9.459 4.593 8.938 L5.815 7.473 C5.934 7.329 6 7.148 6 6.96 L6 3.75 L5.375 3 C5.127 2.702 5.339 2.25 5.726 2.25 Z" />
-      <line x1="8" y1="10.25" x2="8" y2="14.25" />
-    </g>
-  </Svg>
+export const SearchIcon = icon("M10.375 10.375L13.75 13.75", circ(7, 7, 4.75));
+export const WarningIcon = icon(
+  "M9.311 4.36L13.012 11.022C13.567 12.021 12.844 13.25 11.701 13.25H4.299C3.156 13.25 2.433 12.021 2.988 11.022L6.689 4.36C7.26 3.332 8.74 3.332 9.311 4.36ZM8 6.25V8.75",
+  dot(8, 10.9),
 );
-
-/** iconmcp: pushpin-off */
-export const UnpinIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M7.025 10.25 L5.208 10.25 C4.53 10.25 4.159 9.459 4.593 8.938 L4.963 8.494 M5.661 2.254 C5.682 2.252 5.704 2.25 5.726 2.25 L10.274 2.25 C10.661 2.25 10.873 2.702 10.625 3 L10 3.75 L10 6.96 C10 7.148 10.066 7.329 10.185 7.473 L10.897 8.327" />
-      <path d="M8 11.225 L8 14.25" />
-      <line x1="2.75" y1="2.75" x2="13.25" y2="13.25" />
-    </g>
-  </Svg>
+export const ErrorCircleIcon = icon("M8 5.25V8.75", [circ(8, 8, 6, 0), dot(8, 11.15, 0.99, 1)]);
+export const SidebarIcon = icon("M6 2.75V13.25", rect(2.25, 2.75, 11.5, 10.5, 2));
+export const OverviewIcon = icon("M2.25 7H13.75M7.5 7V13.25", rect(2.25, 2.75, 11.5, 10.5, 2));
+export const PanelIcon = icon("M10 2.75V13.25", rect(2.25, 2.75, 11.5, 10.5, 2));
+export const DownloadIcon = icon(
+  "M8 2.25V9.25M4.75 6L8 9.25L11.25 6M2.5 10.5V12C2.5 12.828 3.172 13.5 4 13.5H12C12.828 13.5 13.5 12.828 13.5 12V10.5",
 );
-
-/** iconmcp: sliders */
-export const SettingsIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <line x1="2.25" y1="4.75" x2="7.75" y2="4.75" />
-      <circle cx="9.75" cy="4.75" r="2" />
-      <line x1="11.75" y1="4.75" x2="13.75" y2="4.75" />
-      <line x1="2.25" y1="11.25" x2="4.25" y2="11.25" />
-      <circle cx="6.25" cy="11.25" r="2" />
-      <line x1="8.25" y1="11.25" x2="13.75" y2="11.25" />
-    </g>
-  </Svg>
+export const AttachIcon = icon(
+  "M5.5 4.75V11.25A2.5 2.5 0 0 0 10.5 11.25V3.5A1.25 1.25 0 0 0 8 3.5V9.75",
+  null,
+  "rotate(45 8 8)",
 );
-
-/** iconmcp: chevron-right */
-export const ChevronRightIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M5.875 3.75 L10.125 8 L5.875 12.25" />
-    </g>
-  </Svg>
+export const PlugIcon = icon("M4 5.5H12V8A4 4 0 0 1 4 8ZM6 2V5.5M10 2V5.5M8 12V14.25");
+export const ShieldIcon = icon(
+  "M8 2.25L13 4.25V7.75C13 10.75 10.85 12.95 8 13.75C5.15 12.95 3 10.75 3 7.75V4.25Z",
 );
-
-/** iconmcp: chevron-right, mirrored: the way back out of a page. */
-export const ChevronLeftIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M10.125 3.75 L5.875 8 L10.125 12.25" />
-    </g>
-  </Svg>
+export const ShieldAlertIcon = icon(
+  "M8 2.25L13 4.25V7.75C13 10.75 10.85 12.95 8 13.75C5.15 12.95 3 10.75 3 7.75V4.25ZM8 5.75V8.5",
+  dot(8, 10.75, 0.9),
 );
-
-/** iconmcp: check */
-export const CheckIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M2.75 8.5 L6.25 12 L13.25 4.5" />
-    </g>
-  </Svg>
+export const FolderIcon = icon(
+  "M2.25 4.75C2.25 3.922 2.922 3.25 3.75 3.25H6.25L7.75 4.75H12.25C13.078 4.75 13.75 5.422 13.75 6.25V11.25C13.75 12.078 13.078 12.75 12.25 12.75H3.75C2.922 12.75 2.25 12.078 2.25 11.25Z",
 );
-
-/** iconmcp: arrow-down */
-export const ArrowDownIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g transform="rotate(90 8 8)">
-      <line x1="2.75" y1="8" x2="13.25" y2="8" />
-      <path d="M8.5 3.25 L13.25 8 L8.5 12.75" />
-    </g>
-  </Svg>
+export const FileIcon = icon(
+  "M9.25 2.25H5C4.172 2.25 3.5 2.922 3.5 3.75V12.25C3.5 13.078 4.172 13.75 5 13.75H11C11.828 13.75 12.5 13.078 12.5 12.25V5.5ZM9.25 2.25V5.5H12.5",
 );
-
-/** iconmcp: copy */
-export const CopyIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <rect x="5.25" y="5.25" width="8.5" height="8.5" rx="2" />
-      <path d="M3.5 10.75 L2.875 10.75 C2.53 10.75 2.25 10.47 2.25 10.125 L2.25 4.25 C2.25 3.145 3.145 2.25 4.25 2.25 L10.125 2.25 C10.47 2.25 10.75 2.53 10.75 2.875 L10.75 3.5" />
-    </g>
-  </Svg>
+export const RefreshIcon = icon(
+  "M13.25 8A5.25 5.25 0 0 1 3.9 11.25M2.75 8A5.25 5.25 0 0 1 12.1 4.75M12.5 2.25V4.75H10M3.5 13.75V11.25H6",
 );
-
-/** iconmcp: close */
-export const CloseIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <line x1="3.75" y1="3.75" x2="12.25" y2="12.25" />
-      <line x1="12.25" y1="3.75" x2="3.75" y2="12.25" />
-    </g>
-  </Svg>
+export const DiffIcon = icon(
+  "M4.5 5.75V9.5C4.5 10.605 5.395 11.5 6.5 11.5H8.5M7 10L8.5 11.5L7 13M11.5 10.25V6.5C11.5 5.395 10.605 4.5 9.5 4.5H7.5M9 6L7.5 4.5L9 3",
+  [circ(4.5, 4, 1.75, 0), circ(11.5, 12, 1.75, 1)],
 );
-
-/** iconmcp: message */
-export const MessageIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M4.25 3 L11.75 3 C12.855 3 13.75 3.895 13.75 5 L13.75 9.25 C13.75 10.355 12.855 11.25 11.75 11.25 L7.25 11.25 L4.25 13.75 L4.25 11.25 L3.25 11.25 C2.698 11.25 2.25 10.802 2.25 10.25 L2.25 5 C2.25 3.895 3.145 3 4.25 3 Z" />
-    </g>
-  </Svg>
+export const GlobeIcon = icon(
+  "M2.5 8H13.5M8 2.5C6.5 4.2 5.75 6 5.75 8C5.75 10 6.5 11.8 8 13.5M8 2.5C9.5 4.2 10.25 6 10.25 8C10.25 10 9.5 11.8 8 13.5",
+  circ(8, 8, 5.5),
 );
-
-/** iconmcp: search */
-export const SearchIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <circle cx="7" cy="7" r="4.75" />
-      <line x1="10.375" y1="10.375" x2="13.75" y2="13.75" />
-    </g>
-  </Svg>
+export const TerminalIcon = icon(
+  "M4.75 6.25L6.75 8L4.75 9.75M8.25 10H11.25",
+  rect(1.75, 2.75, 12.5, 10.5, 2),
 );
-
-/** iconmcp: alert */
-export const WarningIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M9.311 4.36 L13.012 11.022 C13.567 12.021 12.844 13.25 11.701 13.25 L4.299 13.25 C3.156 13.25 2.433 12.021 2.988 11.022 L6.689 4.36 C7.26 3.332 8.74 3.332 9.311 4.36 Z" />
-      <line x1="8" y1="6.25" x2="8" y2="8.75" />
-      <circle cx="8" cy="10.9" r="0.99" fill="currentColor" stroke="none" />
-    </g>
-  </Svg>
+export const PlayIcon = icon(
+  "M6.537 3.728L11.924 7.156C12.542 7.549 12.542 8.451 11.924 8.844L6.537 12.272C5.871 12.696 5 12.217 5 11.428V4.572C5 3.783 5.871 3.304 6.537 3.728Z",
 );
-
-/** iconmcp: alert-circle */
-export const ErrorCircleIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <circle cx="8" cy="8" r="6" />
-      <line x1="8" y1="5.25" x2="8" y2="8.75" />
-      <circle cx="8" cy="11.15" r="0.99" fill="currentColor" stroke="none" />
-    </g>
-  </Svg>
+export const FlaskIcon = icon(
+  "M6.25 2V6.264C6.25 6.419 6.214 6.572 6.144 6.711L3.474 12.053C3.141 12.718 3.625 13.5 4.368 13.5H11.632C12.375 13.5 12.859 12.718 12.526 12.053L9.856 6.711C9.786 6.572 9.75 6.419 9.75 6.264V2M5 2H11M4.375 10.25H11.625",
 );
-
-/** iconmcp: brain */
-/** iconmcp: sidebar-left */
-export const SidebarIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="2" />
-      <line x1="6" y1="2.75" x2="6" y2="13.25" />
-    </g>
-  </Svg>
+export const HammerIcon = icon(
+  "M7.937 2.757L13.243 8.063C13.633 8.453 13.633 9.087 13.243 9.477L12.357 10.363C11.967 10.753 11.333 10.753 10.943 10.363L5.637 5.057C5.247 4.667 5.247 4.033 5.637 3.643L6.523 2.757C6.913 2.367 7.547 2.367 7.937 2.757ZM8.29 7.71L2.1 13.9",
 );
-
-/** iconmcp: layout-dashboard */
-export const OverviewIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="2" />
-      <line x1="2.25" y1="7" x2="13.75" y2="7" />
-      <line x1="7.5" y1="7" x2="7.5" y2="13.25" />
-    </g>
-  </Svg>
+export const DatabaseIcon = icon(
+  "M2.5 4C2.5 2.9 5 2 8 2C11 2 13.5 2.9 13.5 4V12C13.5 13.1 11 14 8 14C5 14 2.5 13.1 2.5 12ZM2.5 4C2.5 5.1 5 6 8 6C11 6 13.5 5.1 13.5 4M2.5 8C2.5 9.1 5 10 8 10C11 10 13.5 9.1 13.5 8",
 );
-
-/** iconmcp: sidebar-right */
-export const PanelIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="2" />
-      <line x1="10" y1="2.75" x2="10" y2="13.25" />
-    </g>
-  </Svg>
+export const TrashIcon = icon(
+  "M3.5 4.25L4.105 11.907C4.187 12.948 5.055 13.75 6.098 13.75H9.902C10.945 13.75 11.813 12.948 11.895 11.907L12.5 4.25M2.25 4.25H13.75M6 4.25V3.25C6 2.698 6.448 2.25 7 2.25H9C9.552 2.25 10 2.698 10 3.25V4.25M6.75 7V11M9.25 7V11",
 );
-
-/** iconmcp: download */
-export const DownloadIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <line x1="8" y1="2.25" x2="8" y2="9.25" />
-      <path d="M4.75 6 L8 9.25 L11.25 6" />
-      <path d="M2.5 10.5 L2.5 12 C2.5 12.828 3.172 13.5 4 13.5 L12 13.5 C12.828 13.5 13.5 12.828 13.5 12 L13.5 10.5" />
-    </g>
-  </Svg>
+export const KanbanIcon = icon(
+  "M6.25 2.75V13.25M9.75 2.75V13.25",
+  rect(2.25, 2.75, 11.5, 10.5, 1.5),
 );
-
-/** iconmcp: paperclip */
-export const AttachIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g transform="rotate(45 8 8)">
-      <path d="M5.5 4.75 V11.25 A2.5 2.5 0 0 0 10.5 11.25 V3.5 A1.25 1.25 0 0 0 8 3.5 V9.75" />
-    </g>
-  </Svg>
+export const ConsoleIcon = icon("M5 6L7 7.5L5 9M8.5 10H11", rect(2.25, 2.75, 11.5, 10.5, 1.5));
+export const TimelineIcon = icon("M4 5.75V10.25M7.5 4.25H13.25M7.5 8H11.75M7.5 11.75H13.25", [
+  circ(4, 4.25, 1.25, 0),
+  circ(4, 11.75, 1.25, 1),
+]);
+export const ExpandIcon = icon(
+  "M9.5 2.75H13.25V6.5M13.25 2.75L9.25 6.75M6.5 13.25H2.75V9.5M2.75 13.25L6.75 9.25",
 );
-
-/** iconmcp: plug */
-export const PlugIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M4 5.5 H12 V8 A4 4 0 0 1 4 8 Z" />
-      <line x1="6" y1="2" x2="6" y2="5.5" />
-      <line x1="10" y1="2" x2="10" y2="5.5" />
-      <line x1="8" y1="12" x2="8" y2="14.25" />
-    </g>
-  </Svg>
+export const DraftIcon = icon("M10.5 2.5l3 3-7.5 7.5H3v-3z");
+export const UnfoldIcon = icon("M5 5.5L8 2.75L11 5.5M5 10.5L8 13.25L11 10.5");
+export const FoldIcon = icon("M5 2.75L8 5.5L11 2.75M5 13.25L8 10.5L11 13.25");
+export const WrapIcon = icon(
+  "M2.75 4H13.25M2.75 8H11.25C12.355 8 13.25 8.895 13.25 10C13.25 11.105 12.355 12 11.25 12H8.75M10.25 10.5L8.75 12L10.25 13.5M2.75 12H5.75",
 );
-
-/** iconmcp: shield */
-export const ShieldIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M8 2.25 L13 4.25 V7.75 C13 10.75 10.85 12.95 8 13.75 C5.15 12.95 3 10.75 3 7.75 V4.25 Z" />
-    </g>
-  </Svg>
+export const BugIcon = icon(
+  "M6.25 5.25V4.5C6.25 3.534 7.034 2.75 8 2.75C8.966 2.75 9.75 3.534 9.75 4.5V5.25M2.5 8.5H5M11 8.5H13.5M3.25 5.5L5.15 6.75M12.75 5.5L10.85 6.75M3.25 11.75L5.15 10.5M12.75 11.75L10.85 10.5",
+  rect(5, 5.25, 6, 7.5, 3),
 );
-
-/** iconmcp: shield-alert */
-export const ShieldAlertIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M8 2.25 L13 4.25 V7.75 C13 10.75 10.85 12.95 8 13.75 C5.15 12.95 3 10.75 3 7.75 V4.25 Z" />
-      <line x1="8" y1="5.75" x2="8" y2="8.5" />
-      <circle cx="8" cy="10.75" r="0.9" fill="currentColor" stroke="none" />
-    </g>
-  </Svg>
+export const SubtaskIcon = icon(
+  "M4 3.25V8.5C4 9.605 4.895 10.5 6 10.5H12.25M9.5 7.75L12.25 10.5L9.5 13.25",
 );
-
-/** iconmcp: folder */
-export const FolderIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M2.25 4.75 C2.25 3.922 2.922 3.25 3.75 3.25 H6.25 L7.75 4.75 H12.25 C13.078 4.75 13.75 5.422 13.75 6.25 V11.25 C13.75 12.078 13.078 12.75 12.25 12.75 H3.75 C2.922 12.75 2.25 12.078 2.25 11.25 Z" />
-    </g>
-  </Svg>
+export const UndoCardIcon = icon(
+  "M6.5 4.25L3.5 7.25L6.5 10.25M3.75 7.25H9.75C11.407 7.25 12.75 8.593 12.75 10.25V12.25",
 );
+export const AdvanceCardIcon = icon("M3 8H12.75M8.75 4L12.75 8L8.75 12");
 
-/** iconmcp: file */
-export const FileIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M9.25 2.25 H5 C4.172 2.25 3.5 2.922 3.5 3.75 V12.25 C3.5 13.078 4.172 13.75 5 13.75 H11 C11.828 13.75 12.5 13.078 12.5 12.25 V5.5 Z" />
-      <path d="M9.25 2.25 V5.5 H12.5" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: refresh-cw */
-export const RefreshIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M13.25 8 A5.25 5.25 0 0 1 3.9 11.25" />
-      <path d="M2.75 8 A5.25 5.25 0 0 1 12.1 4.75" />
-      <path d="M12.5 2.25 V4.75 H10" />
-      <path d="M3.5 13.75 V11.25 H6" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: git-compare */
-export const DiffIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <circle cx="4.5" cy="4" r="1.75" />
-      <circle cx="11.5" cy="12" r="1.75" />
-      <path d="M4.5 5.75 V9.5 C4.5 10.605 5.395 11.5 6.5 11.5 H8.5" />
-      <path d="M7 10 L8.5 11.5 L7 13" />
-      <path d="M11.5 10.25 V6.5 C11.5 5.395 10.605 4.5 9.5 4.5 H7.5" />
-      <path d="M9 6 L7.5 4.5 L9 3" />
-    </g>
-  </Svg>
-);
-
-/** A globe: the browser tab */
-export const GlobeIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <circle cx="8" cy="8" r="5.5" />
-      <path d="M2.5 8 H13.5" />
-      <path d="M8 2.5 C6.5 4.2 5.75 6 5.75 8 C5.75 10 6.5 11.8 8 13.5" />
-      <path d="M8 2.5 C9.5 4.2 10.25 6 10.25 8 C10.25 10 9.5 11.8 8 13.5" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp's grid: terminal (a window with a prompt) */
-export const TerminalIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" />
-      <path d="M4.75 6.25 L6.75 8 L4.75 9.75" />
-      <line x1="8.25" y1="10" x2="11.25" y2="10" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: play */
-export const PlayIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M6.537 3.728 L11.924 7.156 C12.542 7.549 12.542 8.451 11.924 8.844 L6.537 12.272 C5.871 12.696 5 12.217 5 11.428 L5 4.572 C5 3.783 5.871 3.304 6.537 3.728 Z" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: flask */
-export const FlaskIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M6.25 2 L6.25 6.264 C6.25 6.419 6.214 6.572 6.144 6.711 L3.474 12.053 C3.141 12.718 3.625 13.5 4.368 13.5 L11.632 13.5 C12.375 13.5 12.859 12.718 12.526 12.053 L9.856 6.711 C9.786 6.572 9.75 6.419 9.75 6.264 L9.75 2" />
-      <line x1="5" y1="2" x2="11" y2="2" />
-      <line x1="4.375" y1="10.25" x2="11.625" y2="10.25" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: hammer */
-export const HammerIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M7.937 2.757 L13.243 8.063 C13.633 8.453 13.633 9.087 13.243 9.477 L12.357 10.363 C11.967 10.753 11.333 10.753 10.943 10.363 L5.637 5.057 C5.247 4.667 5.247 4.033 5.637 3.643 L6.523 2.757 C6.913 2.367 7.547 2.367 7.937 2.757 Z" />
-      <line x1="8.29" y1="7.71" x2="2.1" y2="13.9" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: database */
-export const DatabaseIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M2.5 4 C2.5 2.9 5 2 8 2 C11 2 13.5 2.9 13.5 4 V12 C13.5 13.1 11 14 8 14 C5 14 2.5 13.1 2.5 12 Z" />
-      <path d="M2.5 4 C2.5 5.1 5 6 8 6 C11 6 13.5 5.1 13.5 4" />
-      <path d="M2.5 8 C2.5 9.1 5 10 8 10 C11 10 13.5 9.1 13.5 8" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: trash */
-export const TrashIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M3.5 4.25 L4.105 11.907 C4.187 12.948 5.055 13.75 6.098 13.75 L9.902 13.75 C10.945 13.75 11.813 12.948 11.895 11.907 L12.5 4.25" />
-      <line x1="2.25" y1="4.25" x2="13.75" y2="4.25" />
-      <path d="M6 4.25 L6 3.25 C6 2.698 6.448 2.25 7 2.25 L9 2.25 C9.552 2.25 10 2.698 10 3.25 L10 4.25" />
-      <line x1="6.75" y1="7" x2="6.75" y2="11" />
-      <line x1="9.25" y1="7" x2="9.25" y2="11" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: columns-3 */
-export const KanbanIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.5" />
-      <line x1="6.25" y1="2.75" x2="6.25" y2="13.25" />
-      <line x1="9.75" y1="2.75" x2="9.75" y2="13.25" />
-    </g>
-  </Svg>
-);
-
-/** A page with a short list: what needs you and what Loop is doing. */
-export const ConsoleIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.5" />
-      <line x1="5" y1="6" x2="7" y2="7.5" />
-      <line x1="7" y1="7.5" x2="5" y2="9" />
-      <line x1="8.5" y1="10" x2="11" y2="10" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: list-timeline */
-export const TimelineIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <circle cx="4" cy="4.25" r="1.25" />
-      <circle cx="4" cy="11.75" r="1.25" />
-      <line x1="4" y1="5.75" x2="4" y2="10.25" />
-      <line x1="7.5" y1="4.25" x2="13.25" y2="4.25" />
-      <line x1="7.5" y1="8" x2="11.75" y2="8" />
-      <line x1="7.5" y1="11.75" x2="13.25" y2="11.75" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: maximize-2 */
-export const ExpandIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M9.5 2.75 H13.25 V6.5" />
-      <line x1="13.25" y1="2.75" x2="9.25" y2="6.75" />
-      <path d="M6.5 13.25 H2.75 V9.5" />
-      <line x1="2.75" y1="13.25" x2="6.75" y2="9.25" />
-    </g>
-  </Svg>
-);
-
-/** Pencil: something written and not yet sent. */
-export const DraftIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <path d="M10.5 2.5l3 3-7.5 7.5H3v-3z" />
-  </Svg>
-);
-
-/** iconmcp's grid: unfold (two chevrons apart: show every file's lines) */
-export const UnfoldIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M5 5.5 L8 2.75 L11 5.5" />
-      <path d="M5 10.5 L8 13.25 L11 10.5" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp's grid: fold (two chevrons meeting: close every file) */
-export const FoldIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M5 2.75 L8 5.5 L11 2.75" />
-      <path d="M5 13.25 L8 10.5 L11 13.25" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp's grid: wrap-text (a line that turns back under itself) */
-export const WrapIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M2.75 4 H13.25" />
-      <path d="M2.75 8 H11.25 C12.355 8 13.25 8.895 13.25 10 C13.25 11.105 12.355 12 11.25 12 H8.75" />
-      <path d="M10.25 10.5 L8.75 12 L10.25 13.5" />
-      <path d="M2.75 12 H5.75" />
-    </g>
-  </Svg>
-);
-
-/** Priority signal: urgent alert box or 3-bar ascending meter (1, 2, or 3 active bars). */
 export const PriorityIcon = ({
   level,
   size = 14,
   ...rest
 }: IconProps & { level: "urgent" | "high" | "medium" | "low" }) => {
-  if (level === "urgent") {
-    return (
-      <Svg size={size} {...rest}>
+  const bars = level === "high" ? 3 : level === "medium" ? 2 : 1;
+  return (
+    <Svg size={size} {...rest}>
+      {level === "urgent" ? (
         <g>
           <rect
             x="2.25"
@@ -555,79 +197,32 @@ export const PriorityIcon = ({
             fill="currentColor"
             fillOpacity={0.16}
           />
-          <line x1="8" y1="5.25" x2="8" y2="8.5" />
-          <circle cx="8" cy="11" r="0.95" fill="currentColor" stroke="none" />
+          <path d="M8 5.25V8.5" />
+          {dot(8, 11, 0.95)}
         </g>
-      </Svg>
-    );
-  }
-  const bars = level === "high" ? 3 : level === "medium" ? 2 : 1;
-  return (
-    <Svg size={size} {...rest}>
-      <g fill="currentColor" stroke="none">
-        <rect x="2.25" y="9" width="2.5" height="4.5" rx="0.9" />
-        <rect x="6.75" y="6" width="2.5" height="7.5" rx="0.9" opacity={bars >= 2 ? 1 : 0.24} />
-        <rect x="11.25" y="3" width="2.5" height="10.5" rx="0.9" opacity={bars >= 3 ? 1 : 0.24} />
-      </g>
+      ) : (
+        <g fill="currentColor" stroke="none">
+          {[
+            [2.25, 9, 4.5, 1],
+            [6.75, 6, 7.5, bars >= 2 ? 1 : 0.24],
+            [11.25, 3, 10.5, bars >= 3 ? 1 : 0.24],
+          ].map(([x, y, h, opacity]) => (
+            <rect key={x} x={x} y={y} width="2.5" height={h} rx="0.9" opacity={opacity} />
+          ))}
+        </g>
+      )}
     </Svg>
   );
 };
 
-/** iconmcp: bug (ticket type signal) */
-export const BugIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <rect x="5" y="5.25" width="6" height="7.5" rx="3" />
-      <path d="M6.25 5.25 V4.5 C6.25 3.534 7.034 2.75 8 2.75 C8.966 2.75 9.75 3.534 9.75 4.5 V5.25" />
-      <line x1="2.5" y1="8.5" x2="5" y2="8.5" />
-      <line x1="11" y1="8.5" x2="13.5" y2="8.5" />
-      <path d="M3.25 5.5 L5.15 6.75" />
-      <path d="M12.75 5.5 L10.85 6.75" />
-      <path d="M3.25 11.75 L5.15 10.5" />
-      <path d="M12.75 11.75 L10.85 10.5" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: corner-down-right (subtask / parent Epic attribution) */
-export const SubtaskIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M4 3.25 V8.5 C4 9.605 4.895 10.5 6 10.5 H12.25" />
-      <path d="M9.5 7.75 L12.25 10.5 L9.5 13.25" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: corner-up-left (return to Backlog / return ticket) */
-export const UndoCardIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <path d="M6.5 4.25 L3.5 7.25 L6.5 10.25" />
-      <path d="M3.75 7.25 H9.75 C11.407 7.25 12.75 8.593 12.75 10.25 V12.25" />
-    </g>
-  </Svg>
-);
-
-/** iconmcp: arrow-right (move forward to Todo) */
-export const AdvanceCardIcon = ({ size = 16, ...rest }: IconProps) => (
-  <Svg size={size} {...rest}>
-    <g>
-      <line x1="3" y1="8" x2="12.75" y2="8" />
-      <path d="M8.75 4 L12.75 8 L8.75 12" />
-    </g>
-  </Svg>
-);
-
-/** Circular completion ring for Epics and Task Graph progress (`done/total`). */
 export const ProgressRingIcon = ({
   done,
   total,
   size = 14,
   ...rest
 }: IconProps & { done: number; total: number }) => {
-  const length = 2 * Math.PI * 5;
-  const part = total > 0 ? Math.min(1, done / total) : 0;
+  const len = 2 * Math.PI * 5;
+  const dash = `${len * (total > 0 ? Math.min(1, done / total) : 0)} ${len}`;
   return (
     <svg
       width={size}
@@ -646,7 +241,7 @@ export const ProgressRingIcon = ({
         fill="none"
         strokeWidth={2}
         strokeLinecap="round"
-        strokeDasharray={`${length * part} ${length}`}
+        strokeDasharray={dash}
         transform="rotate(-90 7 7)"
       />
     </svg>

@@ -1,6 +1,3 @@
-// A run's Task Graph as the graph it is: nodes in columns by how many nodes they wait for, an arrow from each node to
-// the nodes that wait for it. The list this replaces showed the nodes in order but not who waits for whom. The layout is
-// plain arithmetic on fixed-size cards (no measuring), so it is the same on every render and in tests.
 import { useId } from "react";
 import type { LoopTimelineStep } from "../api.ts";
 import { useI18n } from "./i18n.tsx";
@@ -10,23 +7,21 @@ export const NODE_W = 232;
 export const NODE_H = 148;
 const GAP_X = 48;
 const GAP_Y = 12;
+const ROLES = new Set(["dev", "qa", "research", "design"]);
 
 export type DagNode = { step: LoopTimelineStep; x: number; y: number; column: number; row: number };
 export type DagEdge = { from: string; to: string };
 export type Dag = { nodes: DagNode[]; edges: DagEdge[]; width: number; height: number };
 
-/** Columns by the longest chain of nodes before a node; rows ordered by where the node's dependencies sit. */
 export const layoutDag = (steps: LoopTimelineStep[]): Dag => {
   const byId = new Map(steps.map((s) => [s.id, s]));
   const depsOf = (s: LoopTimelineStep) =>
     [...new Set(s.dependsOn ?? [])].filter((d) => d !== s.id && byId.has(d));
-
   const depth = new Map<string, number>();
   const visiting = new Set<string>();
   const depthOf = (s: LoopTimelineStep): number => {
     const known = depth.get(s.id);
     if (known !== undefined) return known;
-    // A cycle cannot come from Loop (it checks); if one did, the edge that closes it counts for nothing.
     if (visiting.has(s.id)) return 0;
     visiting.add(s.id);
     let d = 0;
@@ -38,13 +33,12 @@ export const layoutDag = (steps: LoopTimelineStep[]): Dag => {
     depth.set(s.id, d);
     return d;
   };
-
   const columns: LoopTimelineStep[][] = [];
   for (const s of steps) {
     const c = depthOf(s);
-    const column = columns[c] ?? [];
-    column.push(s);
-    columns[c] = column;
+    const col = columns[c] ?? [];
+    col.push(s);
+    columns[c] = col;
   }
   const rowOf = new Map<string, number>();
   const rows = columns.map((col = []) => col);
@@ -60,14 +54,15 @@ export const layoutDag = (steps: LoopTimelineStep[]): Dag => {
       rowOf.set(s.id, r);
     });
   });
-
-  const nodes: DagNode[] = [];
-  rows.forEach((col, c) => {
-    col.forEach((step, r) => {
-      nodes.push({ step, column: c, row: r, x: c * (NODE_W + GAP_X), y: r * (NODE_H + GAP_Y) });
-    });
-  });
-  // An edge must run to a later column; the one that would close a cycle does not.
+  const nodes = rows.flatMap((col, c) =>
+    col.map((step, r) => ({
+      step,
+      column: c,
+      row: r,
+      x: c * (NODE_W + GAP_X),
+      y: r * (NODE_H + GAP_Y),
+    })),
+  );
   const columnOf = new Map(nodes.map((n) => [n.step.id, n.column]));
   const edges = steps.flatMap((s) =>
     depsOf(s)
@@ -83,7 +78,6 @@ export const layoutDag = (steps: LoopTimelineStep[]): Dag => {
   };
 };
 
-/** Worth drawing as a graph: at least one node waits for another. A line of nodes reads fine as a list. */
 export const hasDependencies = (steps: LoopTimelineStep[]): boolean => {
   const ids = new Set(steps.map((s) => s.id));
   return steps.some((s) => (s.dependsOn ?? []).some((d) => d !== s.id && ids.has(d)));
@@ -106,8 +100,6 @@ export function TimelineDag({
   const markerId = useId();
   const dag = layoutDag(steps);
   const at = new Map(dag.nodes.map((n) => [n.step.id, n]));
-  const waitsFor = (id: string) =>
-    dag.edges.filter((e) => e.to === id).map((e) => at.get(e.from)?.step.label ?? "");
 
   return (
     <div data-slot="loop-dag-scroll">
@@ -135,11 +127,13 @@ export function TimelineDag({
           {dag.edges.map((edge) => {
             const from = at.get(edge.from);
             const to = at.get(edge.to);
-            if (from === undefined || to === undefined) return null;
-            const x1 = from.x + NODE_W;
-            const y1 = from.y + NODE_H / 2;
-            const x2 = to.x;
-            const y2 = to.y + NODE_H / 2;
+            if (!from || !to) return null;
+            const [x1, y1, x2, y2] = [
+              from.x + NODE_W,
+              from.y + NODE_H / 2,
+              to.x,
+              to.y + NODE_H / 2,
+            ];
             const bend = (x2 - x1) / 2;
             return (
               <path
@@ -158,9 +152,12 @@ export function TimelineDag({
             const dur = duration(step);
             const note = step.error ?? step.summary;
             const role = step.nodeRole ?? step.role;
-            const roleWord = ["dev", "qa", "research", "design"].includes(role) ? role : undefined;
+            const roleWord = ROLES.has(role) ? role : undefined;
             const verdictRef = step.verdict != null ? (step.verdictRef ?? null) : null;
             const artifacts = step.artifacts ?? [];
+            const waits = dag.edges
+              .filter((e) => e.to === step.id)
+              .map((e) => at.get(e.from)?.step.label ?? "");
             return (
               <li
                 key={step.id}
@@ -174,7 +171,7 @@ export function TimelineDag({
                     data-state={stepTone}
                     aria-hidden="true"
                   />
-                  {roleWord !== undefined ? (
+                  {roleWord ? (
                     <span data-slot="loop-graph-role" data-role={roleWord}>
                       {t(`loop.graph.role.${roleWord}`)}
                     </span>
@@ -188,9 +185,9 @@ export function TimelineDag({
                   </span>
                   {dur !== null ? <span data-slot="loop-timeline-dur">{dur}</span> : null}
                 </span>
-                {waitsFor(step.id).length > 0 ? (
+                {waits.length > 0 ? (
                   <span data-slot="visually-hidden">
-                    {t("loop.timeline.waitsFor", { steps: waitsFor(step.id).join(", ") })}
+                    {t("loop.timeline.waitsFor", { steps: waits.join(", ") })}
                   </span>
                 ) : null}
                 {step.verdict != null || artifacts.length > 0 ? (

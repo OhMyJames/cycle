@@ -1,102 +1,140 @@
-// What a session is doing besides its turns, told by the agent and kept in the history (docs/protocol.md §9): the tasks
-// it runs in the background that are not sub-agents, and the goal the user set it (CYCL-87). Each is a `session/update`
-// the daemon writes and replays like any other, so a client rebuilds them from the history.
 import { z } from "zod";
+import { cycleMethod } from "./method.ts";
+import { fields, words, zEnum } from "./shape.ts";
 
-/** The `sessionUpdate` of a background task's news. */
+export const CycleErrorCode = {
+  SessionBusy: -32010,
+  AgentUnavailable: -32011,
+  AgentExited: -32012,
+  ResumeFailed: -32013,
+  InvalidConfig: -32014,
+  LogUnavailable: -32015,
+  NotQueued: -32016,
+  ConnectorFailed: -32017,
+  DaemonStopped: -32018,
+  TerminalLimit: -32019,
+  PluginFailed: -32020,
+  AgentAuthFailed: -32021,
+} as const;
+export type CycleErrorCode = (typeof CycleErrorCode)[keyof typeof CycleErrorCode];
+export const ACP_ERROR_CODES = [
+  -32700, -32600, -32601, -32602, -32603, -32800, -32000, -32002, -32022,
+] as const;
+
+export const SESSION_URI_PREFIX = "cycle://session/";
+export const sessionUri = (sessionId: string): string =>
+  `${SESSION_URI_PREFIX}${encodeURIComponent(sessionId)}`;
+export const sessionIdOfUri = (uri: unknown): string | undefined => {
+  if (typeof uri !== "string" || !uri.startsWith(SESSION_URI_PREFIX)) return undefined;
+  try {
+    return decodeURIComponent(uri.slice(SESSION_URI_PREFIX.length)) || undefined;
+  } catch {
+    return undefined;
+  }
+};
+export const SESSION_MENTION_LIMITS = { messageChars: 4_000, chars: 40_000 } as const;
+
+const S = z.string();
+const N0 = z.number().int().nonnegative();
+
+export const PROMPT_SUGGESTION_UPDATE = "_cycle/prompt_suggestion";
+export const PromptSuggestionUpdateSchema = z.object({
+  sessionUpdate: z.literal(PROMPT_SUGGESTION_UPDATE),
+  suggestion: S.trim().min(1),
+});
+export type PromptSuggestionUpdate = z.infer<typeof PromptSuggestionUpdateSchema>;
+
+export const PLAN_USAGE_UPDATE = "_cycle/plan_usage";
+export const PlanWindowSchema = z.object({
+  kind: S.min(1).max(64),
+  utilization: z.number().min(0).max(100),
+  resetsAt: N0,
+  status: zEnum("allowed allowed_warning rejected").optional(),
+});
+export type PlanWindow = z.infer<typeof PlanWindowSchema>;
+export const PlanUsageSchema = z.object({ windows: z.array(PlanWindowSchema).max(16), at: N0 });
+export type PlanUsage = z.infer<typeof PlanUsageSchema>;
+export const planUsageRead = cycleMethod(
+  "_cycle/plan_usage/read",
+  z.object({}),
+  z.object({ agents: z.record(S, PlanUsageSchema) }),
+);
+export const PLAN_USAGE_CHANGED = "_cycle/plan_usage_changed";
+export const PlanUsageChangedSchema = z.object({ agent: S, usage: PlanUsageSchema });
+
+export const WorktreeRequestSchema = z.object({
+  base: S.min(1).max(256).optional(),
+  name: S.min(1).max(64).optional(),
+  detach: z.boolean().optional(),
+});
+export type WorktreeRequest = z.infer<typeof WorktreeRequestSchema>;
+export const WorktreeResultSchema = z.object({ path: S.min(1), branch: S.min(1).optional() });
+export type WorktreeResult = z.infer<typeof WorktreeResultSchema>;
+export const WorktreeSummarySchema = z.object({
+  ...fields("root path", S),
+  ...fields("branch setupFailed", S.optional()),
+  managed: z.boolean(),
+});
+export type WorktreeSummary = z.infer<typeof WorktreeSummarySchema>;
+export const WORKTREE_REASONS = words(
+  "not_a_repository invalid_name invalid_base not_a_worktree unsaved_changes",
+);
+export type WorktreeReason = (typeof WORKTREE_REASONS)[number];
+export const WORKTREE_EXEC_REASONS = words(
+  "not_a_repository not_a_worktree invalid_path invalid_run_key invalid_scope command_not_allowed bundle_too_large invalid_bundle config_tampered not_found too_large",
+);
+export type WorktreeExecReason = (typeof WORKTREE_EXEC_REASONS)[number];
+
 export const TASK_UPDATE = "_cycle/task_update";
-
-/** What kind of task: a command, a watcher, a workflow, an MCP server's task, or one not known by name. */
-export const TaskKindSchema = z.enum(["shell", "monitor", "workflow", "mcp", "other"]);
+export const TaskKindSchema = zEnum("shell monitor workflow mcp other");
 export type TaskKind = z.infer<typeof TaskKindSchema>;
-
-/** Where a task is: running, ended (how), or gone from the agent's list without an end (`unknown`, never a success). */
-export const TaskStateSchema = z.enum(["running", "completed", "failed", "stopped", "unknown"]);
+export const TaskStateSchema = zEnum("running completed failed stopped unknown");
 export type TaskState = z.infer<typeof TaskStateSchema>;
-
-/** A task's news. Fields left out keep what the last one said; `kind` is on the first. */
 export const TaskUpdateSchema = z.object({
   sessionUpdate: z.literal(TASK_UPDATE),
-  taskId: z.string(),
+  taskId: S,
   kind: TaskKindSchema.optional(),
-  title: z.string().optional(),
-  toolCallId: z.string().optional(),
-  parentId: z.string().optional(),
+  ...fields("title toolCallId parentId", S.optional()),
   state: TaskStateSchema,
 });
 export type TaskUpdate = z.infer<typeof TaskUpdateSchema>;
 
-/** The `sessionUpdate` of the session's goal. */
 export const GOAL_UPDATE = "_cycle/goal_update";
-
 export const GoalSchema = z.object({
-  /** The goal as the user wrote it. */
-  condition: z.string(),
-  /** How many times it was checked and found not met. */
-  iterations: z.number().int().nonnegative(),
-  /** When it was set, in milliseconds since the epoch. */
+  condition: S,
+  iterations: N0,
   setAt: z.number(),
-  /** Why it was found not met the last time. */
-  lastReason: z.string().optional(),
+  lastReason: S.optional(),
 });
 export type Goal = z.infer<typeof GoalSchema>;
-
-/** The whole goal after each change; `null` when it was cleared or met. The last one is the goal. */
 export const GoalUpdateSchema = z.object({
   sessionUpdate: z.literal(GOAL_UPDATE),
   goal: GoalSchema.nullable(),
 });
 export type GoalUpdate = z.infer<typeof GoalUpdateSchema>;
 
-/** The `sessionUpdate` of a sub-agent's conversation, carried in its parent session (docs/protocol.md §9, CYCL-134). */
 export const CHILD_UPDATE = "_cycle/child_update";
-
-/** What a sub-agent's conversation may hold: what it said, thought and called. Its state is only `subagent_update`'s. */
-export const CHILD_UPDATE_KINDS: ReadonlySet<string> = new Set([
-  "agent_message",
-  "agent_message_chunk",
-  "agent_thought",
-  "agent_thought_chunk",
-  "tool_call_update",
-  "tool_call_content_chunk",
-]);
-
-/** One update of a sub-agent's conversation. `childId` is its `subagent_update`'s `sessionId`. */
+export const CHILD_UPDATE_KINDS: ReadonlySet<string> = new Set(
+  words(
+    "agent_message agent_message_chunk agent_thought agent_thought_chunk tool_call_update tool_call_content_chunk",
+  ),
+);
 export const ChildUpdateSchema = z.object({
   sessionUpdate: z.literal(CHILD_UPDATE),
-  childId: z.string(),
-  update: z.looseObject({ sessionUpdate: z.string() }),
+  childId: S,
+  update: z.looseObject({ sessionUpdate: S }),
 });
 export type ChildUpdate = z.infer<typeof ChildUpdateSchema>;
 
-/** The `sessionUpdate` of what is set to wake the session later (docs/protocol.md §9, CYCL-146). */
 export const SCHEDULE_UPDATE = "_cycle/schedule_update";
-
-/** One thing set to wake the session: a cron (CronCreate, /loop) or a wakeup (ScheduleWakeup). */
 export const ScheduledJobSchema = z.object({
-  id: z.string(),
-  kind: z.enum(["cron", "wakeup"]),
-  /** Its five-field cron expression, in the local time of the machine the agent runs on. */
-  schedule: z.string(),
-  /** The schedule in words, when the agent said it. */
-  humanSchedule: z.string().optional(),
-  /** Fires on every match until deleted or expired; false: once, then it is gone. */
-  recurring: z.boolean(),
-  /** Saved in the project, outliving the session; what is known of it is what was last heard. */
-  durable: z.boolean(),
-  /** What it will say when it fires, cut short. */
-  prompt: z.string(),
-  /** When it is expected to fire next, in milliseconds: worked out, so a guess, not a promise. */
+  ...fields("id schedule prompt", S),
+  kind: zEnum("cron wakeup"),
+  ...fields("humanSchedule toolCallId", S.optional()),
+  ...fields("recurring durable", z.boolean()),
   nextFireAt: z.number().optional(),
-  /** The call that set it, to go back to. */
-  toolCallId: z.string().optional(),
 });
 export type ScheduledJob = z.infer<typeof ScheduledJobSchema>;
-
-/**
- * The whole list after each change; the last one is the list. `dormant`: the agent's process is gone, and what is not
- * durable fires only if the session is used again before it is due.
- */
 export const ScheduleUpdateSchema = z.object({
   sessionUpdate: z.literal(SCHEDULE_UPDATE),
   jobs: z.array(ScheduledJobSchema),

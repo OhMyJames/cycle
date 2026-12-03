@@ -1,7 +1,3 @@
-/* The composer: its tray, the input box, the utility bar, attachments, the @ menu. */
-
-/* Composer: three clean bands — recessed extension tray above, adaptive input card in the middle,
-   borderless utility bar beneath (permission left, model + effort & context ring right). */
 [data-slot="composer"] {
   display: flex;
   flex-direction: column;
@@ -9,15 +5,13 @@
   padding: 0.375rem var(--cycle-column-pad) 0.625rem;
 }
 
-/* Part 1: Extension tray — docked cleanly above the input box, strictly one compact row per extension type.
-   Inset matches the flat top span of the box beneath it (its 16px radius). */
 [data-slot="composer-extensions"] {
   display: flex;
   flex-direction: column;
   max-height: 12rem;
   overflow-y: auto;
   margin: 0 1rem;
-  /* The input box's own border colour, so the tray and the box read as one piece. */
+
   border: 1px solid var(--cycle-border-default);
   border-bottom: 0;
   border-radius: var(--cycle-radius-card) var(--cycle-radius-card) 0 0;
@@ -53,8 +47,6 @@
   color: var(--ui-destructive);
 }
 
-/* Part 2: Input box — sleek single-line bar by default ([+] input [Queue][Send][Stop]); promotes to a 3-row layout
-   (attachments above, 2-line content region, bottom action row) when text wraps or attachments are added. Restrained hairline border at rest, crisp focus lift, and high-contrast fallback. */
 [data-slot="composer-box"] {
   position: relative;
   display: grid;
@@ -64,7 +56,7 @@
   column-gap: 0.375rem;
   padding: 0.375rem;
   border: 1px solid var(--cycle-border-default);
-  /* One radius for one line and many: a rounded rectangle at one line's height (not a capsule) and taller. No jump. */
+
   border-radius: var(--cycle-radius-composer);
   background: var(--cycle-surface-raised);
   box-shadow: var(--cycle-edge-composer), var(--cycle-shadow-composer);
@@ -79,7 +71,6 @@
   }
 }
 
-/* Without a +, the text starts where it does on many lines: 12px of box and 4px of field from the edge. */
 [data-slot="composer-box"][data-no-lead]:not([data-multiline]) {
   grid-template-columns: minmax(0, 1fr) auto;
   grid-template-areas: "field actions";
@@ -87,8 +78,6 @@
   column-gap: 0.5rem;
 }
 
-/* On many lines the buttons keep the inset they have on one line (6px from the edge), so promoting the box moves none
-   of them; the text takes its own 10px inside that, and its first line stays about where one line's text sat. */
 [data-slot="composer-box"][data-multiline] {
   grid-template-areas:
     "field field field"
@@ -105,15 +94,12 @@
     "lead . actions";
 }
 
-/* Quiet focus: the one border gets deeper and the box lifts a little; no ring, no halo, no inner rim, so it is never two
-   lines. The box is where the caret lives most of the day: its focus is a nudge, not an alarm (owner's word, CYCL-75). */
 [data-slot="composer-box"]:has([data-slot="composer-input"]:focus-visible) {
   border-color: color-mix(in srgb, var(--cycle-input-border) 60%, var(--cycle-border-default));
   box-shadow: var(--cycle-edge-composer), var(--cycle-focus-composer);
 }
 
 @media (prefers-contrast: more) {
-  /* Focus never makes the edge fainter than at rest. */
   [data-slot="composer-box"]:has([data-slot="composer-input"]:focus-visible) {
     border-color: var(--cycle-input-border);
   }
@@ -142,8 +128,6 @@
   gap: 0.375rem;
 }
 
-/* The box's buttons are drawn 28px and take a press 32px across: a clear 2px ring round each one is part of it
-   (CYCL-214). The ring is never drawn and stays inside the box's 6px padding. */
 [data-slot="composer-box"]
   :is([data-kind="composer-plus"], [data-kind="round"], [data-kind="queue"]) {
   position: relative;
@@ -153,12 +137,11 @@
   :is([data-kind="composer-plus"], [data-kind="round"], [data-kind="queue"])::after {
   content: "";
   position: absolute;
-  /* Measured from inside the button's 1px border: 2px beyond its outer edge. */
+
   inset: calc(-0.125rem - 1px);
   border-radius: inherit;
 }
 
-/* The +: a 28px circle on the same quiet fill as Queue, so it reads as a button before it is hovered (CYCL-214). */
 [data-slot="button"][data-variant="ghost"][data-kind="composer-plus"] {
   width: 1.75rem;
   height: 1.75rem;
@@ -173,14 +156,11 @@
   color: var(--cycle-ink);
 }
 
-/* Disabled like an empty Send: the fill stays, the glyph goes quiet, nothing dims to a muddy half. */
 [data-slot="button"][data-variant="ghost"][data-kind="composer-plus"][data-disabled] {
   opacity: 1;
   color: var(--cycle-ink-disabled);
 }
 
-/* Send and Stop: 28px circles. Empty/disabled Send stays neutral and quiet instead of dimming accent orange
-   into muddy brown; once ready to send it lights up in Cycle safety orange. */
 [data-kind="round"] {
   width: 1.75rem;
   height: 1.75rem;
@@ -196,7 +176,6 @@
   box-shadow: none;
 }
 
-/* Queue while the agent works: words, on a quiet pill fill, because it is not the next step the way Send is. */
 [data-kind="queue"] {
   height: 1.75rem;
   padding-inline: 0.75rem;
@@ -211,7 +190,6 @@
   background: var(--cycle-surface-selected);
 }
 
-/* A fill one step off the box is not an edge to count on: asked for more contrast, the filled buttons get one. */
 @media (prefers-contrast: more) {
   [data-slot="composer-box"]
     :is(
@@ -227,16 +205,13 @@
   }
 }
 
-/* Part 3: Utility bar — borderless, compact row beneath the input box. Permission left, model + effort & context ring right.
-   The chips' icon and words start and end on the box's outer edge, the line the conversation and a new session's heading
-   keep too (CYCL-220); their pills, drawn only when hovered or open, hang out by their own padding. */
 [data-slot="composer-tools"] {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
   min-height: 1.5rem;
-  /* A chip's clear 1px border and its padding. */
+
   margin: 0.25rem calc(-0.375rem - 1px) 0;
   padding: 0;
   min-width: 0;
@@ -250,8 +225,6 @@
   min-width: 0;
 }
 
-/* How full the context is: a spring progress ring and its percentage on the right. A button: the details open in a
-   popover (CYCL-74). Swells softly on 100% completion. */
 [data-kind="context-meter"] {
   flex: none;
   display: inline-flex;
@@ -281,7 +254,6 @@
   color: var(--cycle-ink);
 }
 
-/* Nothing measured yet: the empty track alone. Measured before the last compaction: shown, but not as now's. */
 [data-kind="context-meter"][data-empty] [data-slot="context-percent"] {
   display: none;
 }
@@ -318,8 +290,6 @@
   }
 }
 
-/* A setting at hand: refined borderless chip in the utility bar; permission carries a shield icon (attention orange when
-   high-risk), the model in full ink and its effort beside it, muted like the rest. Each opens its own menu. */
 [data-slot="menu-trigger"][data-variant="ghost"][data-kind="setting-chip"] {
   min-width: 0;
   max-width: 15rem;
@@ -333,8 +303,6 @@
   color: var(--cycle-ink-muted);
 }
 
-/* The bar's chips and ring are drawn 24px tall and take a press 32px tall: 4px above (the gap under the box) and below.
-   Not sideways, where the next chip is 4px off. */
 :is(
   [data-slot="menu-trigger"][data-variant="ghost"][data-kind="setting-chip"],
   [data-kind="context-meter"]
@@ -351,7 +319,6 @@
   inset: -0.25rem 0;
 }
 
-/* The chip has a 1px (clear) border, and its ring is measured from inside it. */
 [data-slot="menu-trigger"][data-variant="ghost"][data-kind="setting-chip"]::after {
   inset: calc(-0.25rem - 1px) -1px;
 }
@@ -389,9 +356,6 @@
   overflow: hidden;
 }
 
-/* In a narrow conversation (720x480 leaves it 400px) the bar stays on one line. The model's name, the longest word,
-   gives way first (a far higher shrink); a long permission title gives way after it; the effort's level is short. Text that gives way fades at its
-   end (layout.css), never an ellipsis; the chip's title has the full name. The ring keeps its size. */
 [data-kind="context-meter"] {
   flex: none;
 }
@@ -400,8 +364,6 @@
   flex: 0 1 auto;
 }
 
-/* The right group gives way first (the model chip in it takes what it must), down to the least that keeps the model at
-   4rem beside the effort and the ring; past that the permission chip gives way. */
 [data-slot="composer-tools-end"] {
   flex: 0 100 auto;
   min-width: 10.5rem;
@@ -422,7 +384,6 @@
   min-width: 4rem;
 }
 
-/* A picker's menu: as wide as its longest name, and scrolled inside when the window is short. */
 [data-slot="menu-content"][data-kind="setting"] {
   min-width: 13.5rem;
   max-width: min(19.5rem, calc(100vw - 1.5rem));
@@ -438,13 +399,10 @@
   width: 17.5rem;
 }
 
-/* The details take the focus only so a screen reader reads them; the ring of the trigger says where it came from. */
 [data-slot="popover-content"][data-kind="context"]:focus-visible {
   outline: none;
 }
 
-/* The context window, read like Claude Code's /context: the total and its share, a bar of the parts, one row a part.
-   Dense on purpose: everything at the meta size, figures in tabular numbers, words only for a state with no number. */
 [data-slot="context-details"] {
   display: grid;
   gap: 0.375rem;
@@ -489,7 +447,6 @@
   min-width: 0;
 }
 
-/* One hue: the accent, lighter for each smaller part; what is kept for compaction in ink, what is free left empty. */
 :is([data-slot="context-segment"], [data-slot="context-swatch"])[data-tone="1"] {
   background: var(--cycle-accent);
 }
@@ -594,8 +551,6 @@
   color: var(--cycle-ink);
 }
 
-/* The account's plan limits, under the context: a row a limit (name, share used and when it starts over), a thin bar
-   under it, quiet until it gets close (attention) or is at the limit (danger). */
 [data-slot="plan-usage"] {
   display: grid;
   gap: 0.375rem;
@@ -646,8 +601,6 @@
   background: currentColor;
 }
 
-/* One menu row everywhere (CYCL-65): a plain fill under the pointer or the keys, no slide, and a radio or checkbox
-   tick on the right, in the accent. A choice may carry a name, a tag and a line of what it does (`OptionLabel`). */
 :is([data-slot="menu-item"], [data-slot="menu-radio-item"], [data-slot="menu-checkbox-item"]) {
   gap: 0.5rem;
   min-height: 1.75rem;
@@ -667,7 +620,6 @@
   background: var(--cycle-surface-hover);
 }
 
-/* Removing or deleting reads as such: red, as the destructive button is (DESIGN.md §4.5). */
 [data-slot="menu-item"][data-destructive] {
   color: var(--ui-destructive);
 }
@@ -699,7 +651,6 @@
   color: var(--cycle-ink-muted);
 }
 
-/* Under a setting menu's heading: when a change to it takes effect, read before choosing. */
 [data-slot="menu-content"] [data-slot="setting-note"] {
   margin: 0;
   padding: 0 0.5rem 0.25rem;
@@ -747,7 +698,6 @@
   }
 }
 
-/* Queued messages inside the composer extension tray: one clean row per message. */
 [data-slot="queued"] {
   display: flex;
   flex-direction: column;
@@ -787,14 +737,13 @@
   white-space: nowrap;
 }
 
-/* Attachments inside the input box, directly above the message field. */
 [data-slot="attachments"] {
   grid-area: attachments;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
-  /* Inside the box's 6px: the line ends 12px from its edge, the files start with the text, 16px in. */
+
   margin: 0 0.375rem;
   padding: 0 0.25rem 0.625rem;
   border-bottom: 1px solid var(--cycle-border-subtle);
@@ -829,7 +778,6 @@
   object-fit: cover;
 }
 
-/* An attached image is its own button, opening it large (CYCL-221); Remove sits over its corner, apart from it. */
 [data-slot="attachment-open"] {
   display: block;
   width: 100%;
@@ -847,7 +795,6 @@
   white-space: nowrap;
 }
 
-/* A file's size beside its name: quieter, and never squeezed out by a long name. */
 [data-slot="attachment-size"] {
   flex: none;
   color: var(--ui-muted-foreground);
@@ -859,7 +806,6 @@
   color: var(--ui-muted-foreground);
 }
 
-/* A file in a sent message: a chip with its name, on a line of its own; its content is never drawn. */
 [data-slot="file-chip"] {
   display: flex;
   align-items: center;
@@ -909,7 +855,6 @@
   opacity: 1;
 }
 
-/* The input: a document that reads as Markdown while it is written. Its own elements are styled by what they are. */
 [data-slot="composer-field"] {
   grid-area: field;
   position: relative;
@@ -921,7 +866,7 @@
   min-height: calc(var(--cycle-leading-body) * 1em);
   max-height: 14rem;
   overflow-y: auto;
-  /* 2px above and below: the one line stays inside the 28px the buttons beside it take, so they set the row (CYCL-214). */
+
   padding: 0.125rem 0.25rem;
   border: 0;
   background: transparent;
@@ -938,8 +883,6 @@
   padding: 0 0.625rem;
 }
 
-/* Beside the + on one line, the column gap is the whole space to the text: the + sits as far from the text as from the
-   box's edge (CYCL-140), 6px each side of its circle, so the field adds none. */
 [data-slot="composer-box"]:not([data-multiline], [data-no-lead]) [data-slot="composer-input"] {
   padding-left: 0;
 }
@@ -971,8 +914,6 @@
   font-weight: 600;
 }
 
-/* Lists show their numbers and bullets as a reply's do (CYCL-142): the reset takes them away, and without them a list is
-   only an indent. An item that holds nothing but a nested list is Lexical's wrapper for it, and has no marker of its own. */
 [data-slot="composer-input"] ul,
 [data-slot="composer-input"] ol {
   list-style-position: outside;
@@ -1021,7 +962,6 @@
   white-space: pre;
 }
 
-/* What fits what is typed after a slash or an @: above the input, aligned in craft with SettingPicker. */
 [data-slot="picker"] {
   position: absolute;
   right: 0;
@@ -1060,7 +1000,6 @@
   background: var(--cycle-surface-hover);
 }
 
-/* The @ menu's groups (files and folders, sessions): a quiet heading over each, when there is more than one kind. */
 [data-slot="picker-group"] {
   min-width: 0;
   margin: 0;
@@ -1079,7 +1018,6 @@
   font-weight: 500;
 }
 
-/* A session is named by its title, which is words, not a path. */
 [data-slot="picker"] [role="option"][data-kind="session"] [data-slot="picker-name"] {
   font-family: inherit;
 }
@@ -1095,7 +1033,6 @@
 }
 
 [data-slot="picker-hint"] {
-  /* Keeps up to 40% of the row and is cut after that; the name takes the rest. */
   flex: none;
   max-width: 40%;
   overflow: hidden;
@@ -1137,8 +1074,6 @@
   gap: var(--cycle-gap);
 }
 
-/* A choice that says what it does: its name, then a line under it. The line wraps instead of
-   widening the list (the list is in a popup, outside the form). */
 [data-slot="option"] {
   display: flex;
   flex-direction: column;
@@ -1158,7 +1093,6 @@
   overflow-wrap: anywhere;
 }
 
-/* Says, not shouts: the same quiet text as the description, set apart by its capsule border. */
 [data-slot="option-tag"] {
   padding: 0 0.4375rem;
   border: 1px solid var(--ui-border);

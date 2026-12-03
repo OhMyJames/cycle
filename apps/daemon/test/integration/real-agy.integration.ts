@@ -9,8 +9,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { methods, type SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
+import { agyHarness, findAgyExecutable, isAgyVersionSupported } from "@cycle/harness-agy";
 import { applyUpdate, emptyConversation } from "../../../../packages/ui/src/model/index.ts";
-import { agyHarness, findAgyExecutable, isAgyVersionSupported } from "../../src/agy-agent.ts";
 import { ConfigSchema } from "../../src/config.ts";
 import { Daemon } from "../../src/index.ts";
 import { connectClient, until } from "../client.ts";
@@ -23,7 +23,6 @@ const enabled =
   existsSync(join(sourceHome, ".gemini", "antigravity-cli", "antigravity-oauth-token")) &&
   agyPath !== undefined &&
   (await isAgyVersionSupported(agyPath, process.env));
-const main = new URL("../../src/main.ts", import.meta.url).pathname;
 
 let root: string;
 beforeAll(async () => {
@@ -36,7 +35,6 @@ const agyDef = (dataDir: string) =>
     config: ConfigSchema.parse({ agy: { executable: agyPath, telemetry: false } }),
     dataDir,
     inherited: { PATH: process.env.PATH ?? "/usr/bin:/bin", TMPDIR: tmpdir() },
-    self: [process.execPath, main],
   });
 
 const say = (text: string) => [{ type: "text" as const, text }];

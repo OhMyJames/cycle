@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { appendFile, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
@@ -12,6 +12,7 @@ import {
   commandChannel,
   connectUnix,
   type ElicitationAnswer,
+  localDaemonChannel,
   type PermissionAnswer,
   ProtocolMismatchError,
 } from "../src/index.ts";
@@ -425,7 +426,10 @@ test("a watched session whose history cannot be read does not keep the host from
   drop();
   await until(() => states.includes("reconnecting"), "the loss to be noticed");
   await restart();
-  await appendFile(join(dir, "sessions", `${damaged}.jsonl`), "this is not a record\n");
+  const { CycleDb } = await import("@cycle/daemon");
+  const db = CycleDb.open(dir);
+  db.markHistoryFailed(damaged);
+  db.close();
   network(true);
   await until(() => a.state === "connected", "the reconnect");
 
@@ -666,4 +670,33 @@ test("the update state is read, and its notification reaches a client that has a
   announce();
   await until(() => told.length === 1, "the notification");
   expect(told[0]).toEqual(state);
+});
+
+test("localDaemonChannel connects directly to an active daemon.sock without spawning a proxy", async () => {
+  await setup();
+  const socket = join(dir, "d.sock");
+  const client = new CycleClient({
+    connect: () =>
+      localDaemonChannel({
+        dataDir: dir,
+        socket,
+        daemon: ["/nonexistent/cycle-must-not-be-spawned"],
+      }),
+  });
+  cleanup.push(() => client.close());
+  await client.start();
+  expect(client.state).toBe("connected");
+  const sessionId = await client.newSession({ cwd: "/tmp" });
+  expect(typeof sessionId).toBe("string");
+});
+
+test("localDaemonChannel auto-starts a detached daemon when socket is absent and surfaces daemon.out on failure", async () => {
+  const failDir = join(dir, "fail-daemon");
+  await expect(
+    localDaemonChannel({
+      dataDir: failDir,
+      daemon: ["/bin/sh", "-c", "echo 'fatal boot error' >&2; exit 1", "--"],
+      wait: { total: 500, step: 20 },
+    }),
+  ).rejects.toThrow(/fatal boot error/);
 });

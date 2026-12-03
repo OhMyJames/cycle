@@ -14,11 +14,6 @@ import { tabKind } from "../terminals.ts";
 import { slideColumns } from "./split-layout.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
-/**
- * The window's columns, and the sidebar's: folded or open, by its button, its shortcut, a drag or the layout that was
- * saved. The sidebar slides only when it is folded or opened on purpose (`slideColumns`, as the panel does): a drag, or
- * a window being resized, moves it at once.
- */
 export function useSidebarFold(appRef: RefObject<HTMLElement | null>, ready: boolean) {
   const store = useAppStore();
   const [layout] = useState(createResizableController);
@@ -37,8 +32,6 @@ export function useSidebarFold(appRef: RefObject<HTMLElement | null>, ready: boo
           endSlide.current = undefined;
         });
       setSidebarCollapsed(!wasCollapsed);
-      // The button moves (into the sidebar's corner, or the conversation's header): focus follows it, so a keyboard
-      // user is not left on the page.
       if (document.activeElement?.closest('[data-kind="sidebar-toggle"]') != null)
         requestAnimationFrame(() =>
           appRef.current
@@ -50,7 +43,6 @@ export function useSidebarFold(appRef: RefObject<HTMLElement | null>, ready: boo
     [layout, sidebarCollapsed, store, appRef],
   );
 
-  // Keep toggle button label synced with drag, double-click, keyboard and saved layout.
   useEffect(() => {
     if (!ready) return;
     const root = appRef.current;
@@ -72,10 +64,6 @@ export function useSidebarFold(appRef: RefObject<HTMLElement | null>, ready: boo
   return { layout, sidebarCollapsed, toggleSidebar };
 }
 
-/**
- * The open session's right panel (CYCL-90), and what its header's button and its own strip do with it: a blank conversation or no
- * session has none. Its terminals (CYCL-98) are read once its daemon can open them.
- */
 export function useSessionPanel(
   session: SessionSummary | undefined,
   blank: BlankConversation | undefined,
@@ -97,13 +85,11 @@ export function useSessionPanel(
       tab: tabKind(sidePanel.active),
     });
   };
-  // A tab picked in the panel's own strip, or in its menu of tabs to open.
   const showTab = (tab: PanelTabId) => {
     if (panelKey === undefined) return;
     sidePanels.show(panelKey, tab);
     store.track("side_panel_tab_shown", { tab: tabKind(tab) });
   };
-  // A view's tab closed in the strip. The strip's last tab closes the panel instead, and is there when it opens again.
   const closeTab = (tab: PanelTabKind, next: PanelTabId | undefined) => {
     if (panelKey === undefined) return;
     if (next === undefined) {
@@ -114,7 +100,6 @@ export function useSessionPanel(
     sidePanels.close(panelKey, tab, next);
     store.track("side_panel_tab_closed", { tab });
   };
-  // The session's terminals are read once its daemon can open them: each is a tab of the panel.
   const canOpenTerminals = useAppState((s) =>
     session !== undefined ? s.status[session.locationId]?.capabilities?.terminal === true : false,
   );

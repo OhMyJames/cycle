@@ -1,6 +1,3 @@
-// The Plugins section of the Connectors page (CYCL-84, docs/protocol.md §15): what is installed for one agent on one
-// location, what can be installed, and where that list comes from. A plugin is the agent's own; nothing here knows
-// how any agent keeps them. Installing one is agreeing to run someone else's code there, so it is always asked.
 import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
@@ -35,9 +32,7 @@ import { StatusDot } from "./status.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 
-/** How many of what can be installed are asked for at a time. */
 const PAGE = 30;
-/** How long typing rests before the list is asked for again. */
 const SEARCH_REST_MS = 200;
 const ALL = "*";
 
@@ -45,7 +40,6 @@ const CONTENT_KINDS = ["skills", "commands", "agents", "hooks", "mcpServers"] as
 
 type Words = { location: string; agent: string };
 
-/** A failure as a sentence, and what the agent's own machinery said, kept apart: the second is its words, not ours. */
 function Failure({ failure, words }: { failure: PluginFailure; words: Words }) {
   const { t } = useI18n();
   return (
@@ -98,7 +92,7 @@ export function PluginsSection({ location }: { location: LocationConfig }) {
           </PageRows>
         </PageGroup>
       ) : null}
-      {/* Keyed by the agent: another one's plugins start from nothing. */}
+      {}
       <AgentPlugins
         key={agentId}
         location={location}
@@ -125,13 +119,11 @@ function AgentPlugins({
     (s) => s.status[locationId]?.capabilities?.connectors === true,
   );
   const words: Words = { location: location.name, agent: agentName };
-  /** Counts what changed what is installed or listed, so the list of what can be installed is read again. */
   const [revision, setRevision] = useState(0);
   const changed = useCallback(() => setRevision((n) => n + 1), []);
 
   useEffect(() => {
     void store.loadPlugins(locationId, agentId);
-    // The servers plugins bring are connectors: their state says whether one still wants a sign-in.
     if (keepsConnectors) void store.loadConnectors(locationId);
   }, [store, locationId, agentId, keepsConnectors]);
 
@@ -167,7 +159,6 @@ type SectionProps = {
   onChanged: () => void;
 };
 
-/** What a plugin's servers still want from the person before they work. */
 const wantsOf = (
   plugin: PluginInfo,
   connectors: ConnectorInfo[] | undefined,
@@ -191,13 +182,10 @@ function Installed({ location, agentId, words, onChanged }: SectionProps) {
   const connectors = useAppState((s) => s.connectors[locationId]?.list);
   const list = read?.list;
   const { busy, problems: failures, run } = useKeyedAsyncAction<PluginFailure>();
-  /** What the last action came to, said once for a screen reader and the eye alike. */
   const [said, setSaid] = useState<string | undefined>(undefined);
   const [removing, setRemoving] = useState<PluginInfo | undefined>(undefined);
   const [values, setValues] = useState<ConnectorInfo | undefined>(undefined);
-  /** The server whose sign-in the browser has, by its connector: it is waited for, and the wait can be given up. */
   const [waiting, setWaiting] = useState<string | undefined>(undefined);
-  /** Why a server's sign-in did not happen, by its connector. */
   const [refusals, setRefusals] = useState<
     Record<string, { problem: ConnectorProblem; message?: string | undefined }>
   >({});
@@ -329,7 +317,6 @@ function Installed({ location, agentId, words, onChanged }: SectionProps) {
                                 </span>
                                 <Button
                                   data-variant="outline"
-                                  // One sign-in has the browser at a time.
                                   disabled={busy[plugin.id] === true || waiting !== undefined}
                                   onClick={() =>
                                     want.kind === "values"
@@ -435,7 +422,6 @@ function Installed({ location, agentId, words, onChanged }: SectionProps) {
   );
 }
 
-/** A failure in one line, for where there is room for no more (a dialog's own error line). */
 const failureText = (
   t: (key: string, params?: Record<string, string>) => string,
   failure: PluginFailure,
@@ -475,10 +461,8 @@ function Available({
   const [installing, setInstalling] = useState<string | undefined>(undefined);
   const [failures, setFailures] = useState<Record<string, PluginFailure>>({});
   const sourceLabel = useId();
-  /** Only the latest question's answer is shown: an older one that arrives late is dropped. */
   const asked = useRef(0);
 
-  // Typing rests before the list is asked for again.
   useEffect(() => {
     const timer = setTimeout(() => setQuery(typed.trim()), SEARCH_REST_MS);
     return () => clearTimeout(timer);
@@ -506,9 +490,7 @@ function Available({
     [store, locationId, agentId, query, sourceId],
   );
 
-  // From the top again when what is asked changes, or when something was installed, removed or refreshed.
   useEffect(() => {
-    // `revision` counts up from 0: it is here so that a change asks again.
     if (revision >= 0) void load(undefined, []);
   }, [load, revision]);
 
@@ -546,7 +528,6 @@ function Available({
           value={typed}
           onChange={(e) => setTyped(e.currentTarget.value)}
           onKeyDown={(e) => {
-            // Enter asks at once, unless it is an input method's own.
             if (e.key === "Enter" && !isComposing(e)) setQuery(typed.trim());
           }}
         />
@@ -685,7 +666,6 @@ function Available({
             source: sourceName(confirming.sourceId),
           })}
           confirmLabel={t("plugins.installConfirm")}
-          // The dialog closes at once: fetching it can take a while, and the row says how it went.
           onConfirm={() => {
             void install(confirming);
             return undefined;
@@ -809,7 +789,6 @@ function Sources({
   );
 }
 
-/** Where plugins come from, typed by the person: what it lists can then be installed, so the form says what that means. */
 function SourceFormDialog({
   location,
   agentId,

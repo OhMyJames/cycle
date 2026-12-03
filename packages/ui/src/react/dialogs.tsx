@@ -37,13 +37,10 @@ export function ConfirmDialog({
 }: OpenProps & {
   title: string;
   description: string;
-  /** A path or name the decision is about, shown whole under the description. */
   detail?: string;
   confirmLabel: string;
   destructive?: boolean;
-  /** Returning a non-empty error string keeps the dialog open and shows it inline. */
   onConfirm: () => unknown;
-  /** A second way to go ahead, beside the first (as the first, it may keep the dialog open with an error). */
   alternative?: { label: string; destructive?: boolean; onConfirm: () => unknown } | undefined;
 }) {
   const { t } = useI18n();
@@ -112,11 +109,6 @@ export function ConfirmDialog({
   );
 }
 
-/**
- * A dialog that is a form (packages/ui/AGENTS.md): Enter submits it, Cancel is on the left of the action, and while it is
- * saving neither can be pressed again and it cannot be closed. What the page says is its own: the fields, when it can be
- * submitted, and what went wrong (`problem`, beside what it is about). What was thrown is said here too.
- */
 export function FormDialog({
   open = true,
   kind,
@@ -129,20 +121,14 @@ export function FormDialog({
   problem,
   children,
 }: {
-  /** Mounted only while it shows, by default: its fields then start from what they are given each time. */
   open?: boolean;
-  /** What the dialog is (`data-kind`), for its styles. */
   kind?: string;
   title: ReactNode;
   description?: ReactNode;
-  /** Whether what is filled can be sent; the action is off until then. */
   ready?: boolean;
   submitLabel: string;
-  /** Sends what is filled. `true`: it went through, and the dialog closes. Otherwise it stays, saying `problem`. */
   onSubmit: () => Promise<boolean>;
-  /** Closed: saved (`true`), or left (Cancel, Escape, outside). */
   onClose: (saved: boolean) => void;
-  /** What went wrong, under the fields: a sentence, or what the page draws for it. */
   problem?: ReactNode;
   children: ReactNode;
 }) {
@@ -206,7 +192,6 @@ export type RemoteLocation = LocationConfig & { kind: "remote" };
 export type LocationDialogProps = OpenProps & {
   editing?: RemoteLocation | undefined;
   existingIds?: ReadonlySet<string> | undefined;
-  /** Returning a non-empty error string keeps the dialog open and shows it inline. */
   onSave: (location: LocationConfig) => unknown;
 };
 
@@ -223,7 +208,6 @@ const uniqueLocationId = (rawHost: string, existing?: ReadonlySet<string>): stri
   return `${base}-${n}`;
 };
 
-/** A remote location: a daemon on another machine, reached over ssh with the keys and config the user already has. */
 export function LocationDialog({
   open,
   onOpenChange,
@@ -236,7 +220,6 @@ export function LocationDialog({
   const [host, setHost] = useState("");
   const [command, setCommand] = useState("cycle proxy");
   const [problem, setProblem] = useState<string | undefined>();
-  // Reset when closed or switching between add and edit so stale inputs do not carry across.
   useEffect(() => {
     if (!open) {
       setName("");

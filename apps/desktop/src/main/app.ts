@@ -4,32 +4,11 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isUiEvent } from "@cycle/analytics/events";
-import { commandChannel, sshChannel, sshCommand } from "@cycle/client";
+import * as CL from "@cycle/client";
 import type { OidcClient } from "@cycle/oidc";
-import { resolveLanguage, type Translator, translatorFor, type UpdateState } from "@cycle/ui";
-import {
-  type AccountStatus,
-  API_METHODS,
-  type AppEvent,
-  channel,
-  EVENT_CHANNEL,
-  type LocationConfig,
-} from "@cycle/ui/api";
-import {
-  app,
-  BrowserWindow,
-  ClipboardItem,
-  clipboard,
-  dialog,
-  ipcMain,
-  Notification,
-  nativeImage,
-  nativeTheme,
-  screen,
-  session,
-  shell,
-  WebContentsView,
-} from "electron";
+import * as U from "@cycle/ui";
+import * as UA from "@cycle/ui/api";
+import * as E from "electron";
 import { shellQuote } from "../shared/release.ts";
 import { Account, type AccountStore } from "./account.ts";
 import { type AnalyticsControl, offAnalytics } from "./analytics.ts";
@@ -43,30 +22,8 @@ import {
   type GatewayProvisioner,
   readOrCreateLocalId,
 } from "./gateway-provisioner.ts";
-import { extensionOf, imageBytes, imageFileName, isClipboardType } from "./image-out.ts";
-import {
-  actOnGraph,
-  actOnMany,
-  actOnTicket,
-  answerBoard,
-  answerNotices,
-  answerOperatorActions,
-  answerRun,
-  answerRuns,
-  answerStats,
-  answerTicket,
-  answerTimeline,
-  callLoop,
-  cancelLoopRun,
-  dismissBlockedLoopRun,
-  loopFeed,
-  readLoopProjects,
-  readWorkspaceRepo,
-  retireKeyFile,
-  retryLoopIntents,
-  startTicketChat,
-  undoOperatorAction,
-} from "./loop.ts";
+import * as Img from "./image-out.ts";
+import * as Loop from "./loop.ts";
 import { dismissAlert, noticePoller, showAlert } from "./loop-alerts.ts";
 import { ConnectionManager } from "./manager.ts";
 import { memoryPreferencesStore, type PreferencesStore, startPreferences } from "./preferences.ts";
@@ -80,75 +37,38 @@ import { type FrameStore, keepFrame, MIN_SIZE, restoredFrame } from "./window-fr
 
 export type AppOptions = {
   account: { client: OidcClient; store: AccountStore };
-  /** Where the built page is: index.html, renderer.js, app.css. */
   rendererDir: string;
   preloadPath: string;
-  /** How to run `cycle proxy` for this computer. */
-  localCommand: string[];
-  /** The whole environment of that command. Nothing is inherited from the app. */
+  localDaemon?: { dataDir: string; daemon: string[] };
+  localCommand?: string[];
   localEnv: Record<string, string>;
-  /**
-   * Show the window. A test turns it off, and then, on macOS, the app also stays out of the Dock and can never take the
-   * focus from what the person is doing (the page still runs, and is driven, as it would be shown).
-   */
   show?: boolean;
-  /** What the app reports about how it is used (docs/analytics.md). Without it, nothing is. */
   analytics?: AnalyticsControl;
-  /** Where the look and the language the person chose are kept. Without it, they last for this run. */
   preferences?: PreferencesStore;
-  /** Where the window's size and place are kept between runs. Without it, the window opens at the default frame. */
   windowFrame?: FrameStore;
-  /**
-   * Loop (docs/protocol.md §17): the key file an older version kept (removed at start) and the local ticket-chat
-   * folder. Loop RPCs go directly to the signed-in account's cloud gateway (`POST <issuer>/loop/rpc`).
-   */
   loop?: { oldKeyFile?: string; chatCwd?: string };
-  /** How the app updates itself. Without it, updating is off. */
   update?: Omit<UpdaterDeps, "emit" | "quit">;
-  /**
-   * Interface updates: the page may be one taken from outside the app (docs/desktop.md, "Interface updates"). Without it,
-   * the window shows the page the app came with and nothing else.
-   */
   interface?: {
     store: UiStore;
-    /** The version of the page the app came with. */
     bundledVersion: number;
     updater: Omit<UiUpdaterDeps, "emit" | "store" | "holdOff" | "bundledVersion">;
-    /** How long a page from outside the app has to say it has drawn itself (a test shortens it). */
     bootMs?: number;
   };
 };
 
-/** What asking for an update came to, in the words of the dictionary; the states that are not an answer say nothing. */
-const updateResult = (
-  kind: UpdateState["kind"],
-): "available" | "up_to_date" | "error" | "disabled" | undefined => {
-  switch (kind) {
-    case "available":
-      return "available";
-    case "up-to-date":
-      return "up_to_date";
-    case "error":
-      return "error";
-    case "disabled":
-      return "disabled";
-    case "idle":
-    case "checking":
-    case "downloading":
-    case "installing":
-      return undefined;
-  }
+const UPDATE_RESULTS: Partial<
+  Record<U.UpdateState["kind"], "available" | "up_to_date" | "error" | "disabled">
+> = {
+  available: "available",
+  "up-to-date": "up_to_date",
+  error: "error",
+  disabled: "disabled",
 };
-
-/** How often the Loop tickets are read for a new Blocked or escalated one. */
-const NOTICE_POLL_MS = 60_000;
-/** How often Loop's event stream is asked for events after the last `seq` (docs/protocol.md §17: the client polls). */
-const LOOP_EVENTS_POLL_MS = 2_000;
-
-/**
- * What a link the page asks to open may be: a web page, or an address to write to (the mail app). The page checks the same
- * list (`isSafeLink` in @cycle/ui) and asks the person first; this is the check that does not trust the page.
- */
+const STREAM_BATCH = new Set(
+  "agent_message_chunk agent_thought_chunk tool_call_content_chunk _cycle/child_update usage_update".split(
+    " ",
+  ),
+);
 const OPENABLE = new Set(["https:", "http:", "mailto:"]);
 const isOpenable = (url: string): boolean => {
   try {
@@ -158,159 +78,186 @@ const isOpenable = (url: string): boolean => {
   }
 };
 
-/** How each kind of location is reached. The one place that knows. */
 const channelFor =
-  (options: AppOptions, localHandoff: () => Promise<void> | undefined) =>
-  (location: LocationConfig) =>
+  (o: AppOptions, localHandoff: () => Promise<void> | undefined) =>
+  (loc: UA.LocationConfig) =>
   async () => {
-    if (location.kind === "local") {
-      const paused = localHandoff();
-      if (paused) await paused;
-      return commandChannel({ command: options.localCommand, env: options.localEnv });
-    }
-    const { transport } = location;
-    return sshChannel({ host: transport.host, command: transport.command ?? ["cycle", "proxy"] });
+    if (loc.kind !== "local")
+      return CL.sshChannel({
+        host: loc.transport.host,
+        command: loc.transport.command ?? ["cycle", "proxy"],
+      });
+    await localHandoff();
+    if (o.localDaemon) return CL.localDaemonChannel({ ...o.localDaemon, env: o.localEnv });
+    if (!o.localCommand) throw new Error("No local daemon configured");
+    return CL.commandChannel({ command: o.localCommand, env: o.localEnv });
   };
 
-/** What went wrong in what ssh said: its last line, which is the cause (earlier lines are warnings and progress). */
-const lastLine = (stderr: string): string =>
-  stderr
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "" && !line.startsWith("Warning: Permanently added"))
-    .at(-1)
-    ?.slice(0, 300) ?? "";
-
-/** Runs `command` on the machine of a remote location, over ssh called as the connection calls it. */
-const runOnHost = (location: LocationConfig, command: string): Promise<void> => {
-  if (location.kind === "local") return Promise.reject(new Error("This is not a remote location."));
-  const [program, ...args] = sshCommand({
-    host: location.transport.host,
+const runOnHost = (loc: UA.LocationConfig, command: string): Promise<void> => {
+  if (loc.kind === "local") return Promise.reject(new Error("This is not a remote location."));
+  const [prog, ...args] = CL.sshCommand({
+    host: loc.transport.host,
     args: ["-o", "ConnectTimeout=15"],
     command: ["sh", "-c", shellQuote(command)],
   });
-  return new Promise((done, fail) => {
+  return new Promise((done, fail) =>
     execFile(
-      program ?? "ssh",
+      prog ?? "ssh",
       args,
       { timeout: 180_000, encoding: "utf8", maxBuffer: 1 << 20 },
-      (error, _stdout, stderr) => {
-        if (error === null) return done();
-        // Said in words, never as the command line ssh was given.
-        if (error.killed === true) return fail(new Error("It took too long."));
-        fail(new Error(lastLine(stderr) || "ssh did not succeed."));
+      (err, _out, stderr) => {
+        if (!err) return done();
+        const tail = stderr
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l !== "" && !l.startsWith("Warning: Permanently added"))
+          .at(-1)
+          ?.slice(0, 300);
+        fail(new Error(err.killed === true ? "It took too long." : tail || "ssh did not succeed."));
       },
-    );
-  });
+    ),
+  );
 };
 
-/**
- * For a test on the person's own Mac: the app stays out of the Dock and can never come to the front. Call it before
- * anything is awaited: macOS brings a regular app to the front as soon as it has started.
- */
 export const stayInBackground = () => {
-  if (process.platform === "darwin") app.setActivationPolicy("prohibited");
+  if (process.platform === "darwin") E.app.setActivationPolicy("prohibited");
 };
 
-/**
- * Starts the app: the connections, the window, and the bridge between them. The page is not trusted
- * with anything it could use against the user: agent output reaches it, and agent output is the
- * agent's word. So it gets no node, no navigation, no new windows, no permissions, and no network.
- */
 export const startApp = async (options: AppOptions) => {
   const hidden = options.show === false;
   if (hidden) stayInBackground();
-  await app.whenReady();
+  await E.app.whenReady();
   if (process.platform === "darwin") createRequire(options.preloadPath)("./ime-paste.node");
   const bundledUrl = pathToFileURL(join(options.rendererDir, "index.html")).href;
-  let window: BrowserWindow | undefined;
+  let window: E.BrowserWindow | undefined;
+  let port: E.MessagePortMain | undefined;
 
   const usage = options.analytics ?? offAnalytics;
   const { analytics } = usage;
+  const track = <N extends Parameters<typeof analytics.track>[0]>(
+    name: N,
+    props: Parameters<typeof analytics.track<N>>[1],
+  ) => analytics.track(name, props);
 
-  // Before the window is made: the first thing drawn is already in the theme the person chose.
   const preferences = await startPreferences({
     store: options.preferences ?? memoryPreferencesStore(),
-    systemLanguage: () => app.getPreferredSystemLanguages()[0] ?? app.getLocale(),
-    applyTheme: (theme) => {
-      nativeTheme.themeSource = theme;
+    systemLanguage: () => E.app.getPreferredSystemLanguages()[0] ?? E.app.getLocale(),
+    applyTheme: (t) => {
+      E.nativeTheme.themeSource = t;
     },
-    track: (name, props) => analytics.track(name, props),
+    track,
   });
-  // What main says itself (a notification) is in the language chosen now, not the one at the start.
-  const translator = (): Translator => {
+  const translator = (): U.Translator => {
     const { language, systemLanguage } = preferences.state();
-    return translatorFor(resolveLanguage(language, systemLanguage));
+    return U.translatorFor(U.resolveLanguage(language, systemLanguage));
   };
 
-  const emit = (event: AppEvent) => {
-    if (window !== undefined && !window.isDestroyed())
-      window.webContents.send(EVENT_CHANNEL, event);
+  type QueuedUpdate = Extract<UA.AppEvent, { type: "update" }>;
+  const pendingUpdates = new Map<string, QueuedUpdate[]>();
+  let flushPending = false;
+  const sendRaw = (ev: UA.AppEvent) => {
+    if (port) port.postMessage(ev);
+    else if (window && !window.isDestroyed()) window.webContents.send(UA.EVENT_CHANNEL, ev);
   };
-  // Before anything is connected: until the person is signed in, no location is, and no session is read.
-  let opened = false;
-  let connectWhenOpen = false;
-  // The cloud credential's provisioner (gateway-provisioner.ts) is made once the manager is.
+  const flushUpdates = () => {
+    flushPending = false;
+    if (!pendingUpdates.size) return;
+    for (const list of pendingUpdates.values()) {
+      const [first, last] = [list[0], list.at(-1)];
+      if (!first || !last) continue;
+      if (list.length === 1) sendRaw(first);
+      else {
+        const updates = list.map((i) => ({
+          update: i.update,
+          ...(i.at !== undefined ? { at: i.at } : {}),
+        }));
+        sendRaw({
+          type: "updates",
+          locationId: first.locationId,
+          sessionId: first.sessionId,
+          updates,
+          fromVersion: first.version,
+          version: last.version,
+        });
+      }
+    }
+    pendingUpdates.clear();
+  };
+  const emit = (ev: UA.AppEvent) => {
+    if (
+      ev.type === "update" &&
+      STREAM_BATCH.has((ev.update as { sessionUpdate?: string }).sessionUpdate ?? "")
+    ) {
+      const key = `${ev.locationId}:${ev.sessionId}`;
+      const list = pendingUpdates.get(key) ?? [];
+      pendingUpdates.set(key, list);
+      list.push(ev);
+      if (!flushPending) {
+        flushPending = true;
+        setImmediate(flushUpdates);
+      }
+      return;
+    }
+    flushUpdates();
+    sendRaw(ev);
+  };
+
+  let [opened, connectWhenOpen] = [false, false];
   let provisioner: GatewayProvisioner | undefined;
-  const withGateway = (status: AccountStatus): AccountStatus => {
-    const gateway = status.open ? provisioner?.summary() : undefined;
-    return gateway === undefined ? status : { ...status, gateway };
+  const withGateway = (st: UA.AccountStatus): UA.AccountStatus => {
+    const gw = st.open ? provisioner?.summary() : undefined;
+    return gw === undefined ? st : { ...st, gateway: gw };
   };
   const account = new Account({
     client: options.account.client,
     store: options.account.store,
-    // Only a web page (connector-auth.ts checks it before it is handed over).
-    open: (url) => shell.openExternal(url),
+    open: (url) => E.shell.openExternal(url),
     track: (name, props) => analytics.track(name, props as never),
-    log: (message) => console.warn(`[account] ${message}`),
-    onChange: (status) => {
-      emit({ type: "account", account: withGateway(status) });
-      if (status.open && !opened && connectWhenOpen) void manager.connectAll();
-      opened = status.open;
+    log: (m) => console.warn(`[account] ${m}`),
+    onChange: (st) => {
+      emit({ type: "account", account: withGateway(st) });
+      if (st.open && !opened && connectWhenOpen) void manager.connectAll();
+      opened = st.open;
     },
   });
-  /** What the Loop calls need: the signed-in gateway account, and the person's name for `actor` (Settings). */
-  const loopOptions = () => ({ gateway: account, actor: () => preferences.state().loopActor });
-  // Loop's run state follows its event stream: the feed asks `events/list` after the last `seq` it has and tells the page
-  // when the run state changed. While signed out or offline, `callLoop` returns `no_server` without hitting the network.
-  const loopRuns = loopFeed({
-    call: (method, params) => callLoop(account, method, params, 3000),
+  const lp = () => ({ gateway: account, actor: () => preferences.state().loopActor });
+  const loopRuns = Loop.loopFeed({
+    call: (m, p) => Loop.callLoop(account, m, p, 3000),
     changed: (runs) => emit({ type: "loop-runs", runs }),
     activity: (projectKeys) => emit({ type: "loop-activity", projectKeys }),
     lazy: true,
   });
   let team: TeamModelsManager | undefined;
-  // Not waited for here: the window opens at once and says it is starting; the page's first question (`account`) is
-  // answered once the login is confirmed with the provider (at most STARTUP_CHECK_MS).
-  const accountReady = account.start().then((status) => {
-    opened = status.open;
+  const accountReady = account.start().then((st) => {
+    opened = st.open;
   });
   let handoff: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  const userData = E.app.getPath("userData");
+  const notifHost = {
+    window: () => window,
+    create: (n: { title: string; subtitle?: string; body: string }) => new E.Notification(n),
+    activate: () => E.app.focus({ steal: true }),
+  };
   const manager = new ConnectionManager({
-    ...(options.update !== undefined ? { appVersion: options.update.current.version } : {}),
-    settings: fileSettings(join(app.getPath("userData"), "settings.json")),
-    environments: fileEnvironments(join(app.getPath("userData"), "environments.json")),
+    ...(options.update ? { appVersion: options.update.current.version } : {}),
+    settings: fileSettings(join(userData, "settings.json")),
+    environments: fileEnvironments(join(userData, "environments.json")),
     channelFor: channelFor(options, () => handoff?.promise),
     runOnHost,
     emit,
-    track: (name, props) => analytics.track(name, props),
+    track,
     promptSuggestions: () => preferences.state().promptSuggestions,
-    connected: (location) => {
+    connected: (loc) => {
       void (async () => {
-        const result = await provisioner?.connected(location);
-        if (result === "already_synced") await team?.onConnected(location.id);
+        if ((await provisioner?.connected(loc)) === "already_synced")
+          await team?.onConnected(loc.id);
       })();
     },
-    gatewayAuthNeeded: (locationId, event) => void team?.onAuthNeeded(locationId, event),
-    // A connector's sign-in page: the manager only hands over a web address (connector-auth.ts checks it).
-    openBrowser: (url) => shell.openExternal(url),
+    gatewayAuthNeeded: (id, ev) => void team?.onAuthNeeded(id, ev),
+    openBrowser: (url) => E.shell.openExternal(url),
     attention: notifyAttention({
-      window: () => window,
-      // A hidden window is a test's: a notification would land in the person's own Notification Center, and pressing it
-      // would bring the app to the front.
-      supported: () => !hidden && Notification.isSupported(),
-      create: (notification) => new Notification(notification),
-      activate: () => app.focus({ steal: true }),
+      ...notifHost,
+      supported: () => !hidden && E.Notification.isSupported(),
       translator,
       emit,
       enabled: () => ({
@@ -319,28 +266,28 @@ export const startApp = async (options: AppOptions) => {
       }),
     }),
     chooseDirectory: async () => {
-      const result = await dialog.showOpenDialog({
+      const res = await E.dialog.showOpenDialog({
         properties: ["openDirectory", "createDirectory"],
       });
-      return result.canceled ? undefined : result.filePaths[0];
+      return res.canceled ? undefined : res.filePaths[0];
     },
-    revealPath: (path) => shell.showItemInFolder(path),
+    revealPath: (p) => E.shell.showItemInFolder(p),
   });
-  const localId = await readOrCreateLocalId(app.getPath("userData"));
+  const localId = await readOrCreateLocalId(userData);
   provisioner = createGatewayProvisionerForAccount(account, {
     locations: () => manager.connectedLocations(),
     localId,
     onChange: () => emit({ type: "account", account: withGateway(account.status()) }),
-    track: (name, props) => analytics.track(name, props),
-    log: (message) => console.warn(`[gateway] ${message}`),
+    track,
+    log: (m) => console.warn(`[gateway] ${m}`),
   });
   const teamModels = new TeamModelsManager({
     provisioner,
     renewAccount: () => account.renewNow(),
     ...manager.teamHost(),
-    track: (name, props) => analytics.track(name, props),
+    track,
     changed: (locationId) => emit({ type: "team", locationId }),
-    log: (message) => console.warn(`[team] ${message}`),
+    log: (m) => console.warn(`[team] ${m}`),
   });
   team = teamModels;
   account.onSignOut(({ reason }) => {
@@ -352,109 +299,103 @@ export const startApp = async (options: AppOptions) => {
     void provisioner?.syncAll("sign_in", { force: true });
   });
   await manager.init();
-  analytics.track("app_launched", {
+  track("app_launched", {
     remote_locations: (await manager.locations()).locations.filter((e) => e.kind === "remote")
       .length,
     first_run: usage.first,
   });
 
+  const noUpdate = {
+    current: { version: "0.0.0", platform: process.platform, arch: process.arch },
+    appPath: "",
+    repo: "",
+    fetch,
+    extract: async () => {},
+    disabled: "Updates are for the installed app.",
+  };
   const updater = new Updater({
-    ...(options.update ?? {
-      current: { version: "0.0.0", platform: process.platform, arch: process.arch },
-      appPath: "",
-      repo: "",
-      fetch,
-      extract: async () => {},
-      disabled: "Updates are for the installed app.",
-    }),
+    ...(options.update ?? noUpdate),
     handOff: async (swap) => {
-      // Stopping the daemon drops its socket. A reconnect would start another copy from the old bundle.
       handoff = Promise.withResolvers<void>();
       try {
         await options.update?.handOff(swap);
-      } catch (error) {
+      } catch (e) {
         handoff.resolve();
         handoff = undefined;
-        throw error;
+        throw e;
       }
     },
     emit: (state) => emit({ type: "app-update", state }),
-    quit: () => app.quit(),
+    quit: () => E.app.quit(),
   });
-  // The page the window shows: the one the app came with, or a newer one taken from outside it that has proved to work.
   const bundledVersion = options.interface?.bundledVersion ?? 0;
-  const interfaceUpdater =
-    options.interface !== undefined
-      ? new UiUpdater({
-          ...options.interface.updater,
-          store: options.interface.store,
-          bundledVersion,
-          // Only while the app is being replaced (the person chose to): the new app carries its own page. An update that
-          // is only available may wait for days, and the page of this app's contract keeps coming meanwhile.
-          holdOff: () => ["downloading", "installing"].includes(updater.state.kind),
-          emit: () => pages.refresh(),
-        })
-      : undefined;
+  const uiLog = (m: string) => console.warn(`[interface] ${m}`);
+  const interfaceUpdater = options.interface
+    ? new UiUpdater({
+        ...options.interface.updater,
+        store: options.interface.store,
+        bundledVersion,
+        holdOff: () => ["downloading", "installing"].includes(updater.state.kind),
+        emit: () => pages.refresh(),
+      })
+    : undefined;
   const pages = createPageSwitch({
-    ...(options.interface !== undefined ? { store: options.interface.store } : {}),
+    ...(options.interface ? { store: options.interface.store } : {}),
     bundledUrl,
     bundledVersion,
     ...(options.interface?.bootMs !== undefined ? { bootMs: options.interface.bootMs } : {}),
     load: (url) => contents.loadURL(url),
     installed: () => interfaceUpdater?.state.installed,
     emit: (state) => emit({ type: "interface-update", state }),
-    log: (message) => console.warn(`[interface] ${message}`),
+    log: uiLog,
   });
-  /** The most the page may put on the clipboard at once: a long output, not a file. */
-  const MAX_COPY = 5_000_000;
-  // The built-in browser (CYC-99): made when the page first shows it, laid over the panel's body in the window.
+  const aliveWin = () => (window && !window.isDestroyed() ? window : undefined);
   const browser = createBrowserHost({
-    create: () => createBrowserView({ WebContentsView, session }),
-    attach: (view) => {
-      if (window !== undefined && !window.isDestroyed()) window.contentView.addChildView(view);
-    },
-    detach: (view) => {
-      if (window !== undefined && !window.isDestroyed()) window.contentView.removeChildView(view);
-    },
+    create: () => createBrowserView({ WebContentsView: E.WebContentsView, session: E.session }),
+    attach: (v) => aliveWin()?.contentView.addChildView(v),
+    detach: (v) => aliveWin()?.contentView.removeChildView(v),
     emit: (state) => emit({ type: "browser", state }),
-    zoom: () =>
-      window !== undefined && !window.isDestroyed() ? window.webContents.getZoomFactor() : 1,
-    track: (action) => analytics.track("browser_used", { action }),
+    zoom: () => aliveWin()?.webContents.getZoomFactor() ?? 1,
+    track: (action) => track("browser_used", { action }),
+  });
+
+  const chatDeps = () => ({
+    locationId: "local",
+    cwd: options.loop?.chatCwd ?? "",
+    agents: () => manager.agents("local"),
+    agentDefaults: (a: string) => manager.agentDefaults("local", a),
+    createSession: (p: { cwd: string; agent: string; config: Record<string, string> }) =>
+      manager.createSession("local", p),
+    prompt: (sid: string, text: string) => manager.prompt("local", sid, text),
   });
   const methods: Handlers = {
-    browserLoad: (url: unknown) => browser.load(url),
+    browserLoad: (url) => browser.load(url),
     browserBack: () => browser.back(),
     browserForward: () => browser.forward(),
-    browserShow: (bounds: unknown) => browser.show(bounds),
+    browserShow: (bounds) => browser.show(bounds),
     browserState: () => browser.state(),
     updateState: () => updater.state,
     checkForUpdate: async () => {
-      const state = await checkEverything(updater, interfaceUpdater, (message) =>
-        console.warn(`[interface] ${message}`),
-      );
-      const result = updateResult(state.kind);
-      if (result !== undefined) analytics.track("update_checked", { result });
-      return state;
+      const st = await checkEverything(updater, interfaceUpdater, uiLog);
+      const r = UPDATE_RESULTS[st.kind];
+      if (r !== undefined) track("update_checked", { result: r });
+      return st;
     },
     installUpdate: () => {
-      analytics.track("update_install_started", {});
+      track("update_install_started", {});
       return updater.install();
     },
     interfaceState: () => pages.state(),
-    interfaceBooted: () => {
-      pages.booted();
-    },
+    interfaceBooted: () => pages.booted(),
     applyInterfaceUpdate: () => {
-      analytics.track("interface_update_applied", {});
+      track("interface_update_applied", {});
       return pages.apply();
     },
-    // From the page, so only what the page may say, and checked: anything else is dropped.
-    track: (event: unknown, props: unknown) => {
-      if (typeof event === "string" && isUiEvent(event))
-        analytics.trackUnchecked(event, props ?? {});
+    track: (ev, props) => {
+      if (typeof ev === "string" && isUiEvent(ev)) analytics.trackUnchecked(ev, props ?? {});
     },
     preferences: () => preferences.state(),
-    setPreferences: (change: unknown) => preferences.set(change),
+    setPreferences: (change) => preferences.set(change),
     account: async () => {
       await accountReady;
       return withGateway(account.status());
@@ -467,185 +408,104 @@ export const startApp = async (options: AppOptions) => {
       await provisioner?.syncAll("manual", { force: true });
     },
     analytics: () => usage.status(),
-    teamModelsStatus: (locationId: unknown) => teamModels.status(String(locationId)),
-    refreshTeamModels: (locationId: unknown) => teamModels.refresh(String(locationId)),
-    reconnectTeamModels: (locationId: unknown) => teamModels.reconnect(String(locationId)),
-    loopProjects: () => readLoopProjects(account),
-    workspaceRepo: (cwd: unknown) => readWorkspaceRepo(cwd),
-    loopRuns: () => answerRuns(loopRuns, (event, props) => analytics.track(event, props)),
-    loopBoard: (projectKey: unknown) =>
-      answerBoard(loopOptions(), projectKey, (event, props) => analytics.track(event, props)),
-    loopTimeline: (projectKey: unknown, opts: unknown) =>
-      answerTimeline(loopOptions(), projectKey, opts, (event, props) =>
-        analytics.track(event, props),
-      ),
-    loopStats: (projectKey: unknown) =>
-      answerStats(loopOptions(), projectKey, (event, props) => analytics.track(event, props)),
-    loopTicket: (projectKey: unknown, identifier: unknown) =>
-      answerTicket(loopOptions(), projectKey, identifier, (event, props) =>
-        analytics.track(event, props),
-      ),
-    loopRun: (projectKey: unknown, identifier: unknown) =>
-      answerRun(loopOptions(), projectKey, identifier),
-    loopCancelRun: (projectKey: unknown, identifier: unknown) =>
-      cancelLoopRun(loopOptions(), projectKey, identifier, (event, props) =>
-        analytics.track(event, props),
-      ),
-    loopDismissBlockedRun: (projectKey: unknown, identifier: unknown) =>
-      dismissBlockedLoopRun(loopOptions(), projectKey, identifier, (event, props) =>
-        analytics.track(event, props),
-      ),
-    loopOperatorActions: (projectKey: unknown) => answerOperatorActions(loopOptions(), projectKey),
-    loopUndoOperatorAction: (projectKey: unknown, actionId: unknown, verb: unknown) =>
-      undoOperatorAction(loopOptions(), projectKey, actionId, verb, (event, props) =>
-        analytics.track(event, props),
-      ),
-    loopRetryIntents: (projectKey: unknown, identifier: unknown) =>
-      retryLoopIntents(loopOptions(), projectKey, identifier, (event, props) =>
-        analytics.track(event, props),
-      ),
-    loopAct: (
-      projectKey: unknown,
-      identifier: unknown,
-      action: unknown,
-      confirmed: unknown,
-      reason: unknown,
-      surface?: unknown,
-      options?: unknown,
-    ) =>
-      actOnTicket(
-        loopOptions(),
-        projectKey,
-        identifier,
-        action,
-        confirmed,
-        (event, props) => analytics.track(event, props),
-        reason,
-        surface,
-        options,
-      ),
-    loopGraphAct: (
-      projectKey: unknown,
-      identifier: unknown,
-      nodeId: unknown,
-      action: unknown,
-      edits: unknown,
-    ) =>
-      actOnGraph(
-        loopOptions(),
-        projectKey,
-        identifier,
-        nodeId,
-        action,
-        (event, props) => analytics.track(event, props),
-        edits,
-      ),
-    loopChat: (projectKey: unknown, identifier: unknown, agent: unknown, surface?: unknown) =>
-      startTicketChat(
-        loopOptions(),
-        {
-          locationId: "local",
-          cwd: options.loop?.chatCwd ?? "",
-          agents: () => manager.agents("local"),
-          agentDefaults: (id) => manager.agentDefaults("local", id),
-          createSession: (params) => manager.createSession("local", params),
-          prompt: (sessionId, text) => manager.prompt("local", sessionId, text),
-        },
-        projectKey,
-        identifier,
-        (event, props) => analytics.track(event, props),
-        agent,
-        surface,
-      ),
-    loopActMany: (
-      projectKey: unknown,
-      action: unknown,
-      identifiers: unknown,
-      confirmed: unknown,
-      reason: unknown,
-    ) => actOnMany(loopOptions(), projectKey, action, identifiers, confirmed, reason),
-    loopNotices: (projectKey: unknown) =>
-      answerNotices(loopOptions(), projectKey, (event, props) => analytics.track(event, props)),
-    setAnalytics: (enabled: unknown) => usage.set(enabled === true),
-    // Through main, not the page's navigator.clipboard: the page is given no permissions. Text only, of a sane size.
-    copyText: (text: unknown) => {
-      if (typeof text !== "string" || text.length > MAX_COPY) return false;
-      clipboard.writeText(text);
+    setAnalytics: (enabled) => usage.set(enabled === true),
+    teamModelsStatus: (id) => teamModels.status(String(id)),
+    refreshTeamModels: (id) => teamModels.refresh(String(id)),
+    reconnectTeamModels: (id) => teamModels.reconnect(String(id)),
+    loopProjects: () => Loop.readLoopProjects(account),
+    workspaceRepo: (cwd) => Loop.readWorkspaceRepo(cwd),
+    loopRuns: () => Loop.answerRuns(loopRuns, track),
+    loopBoard: (k) => Loop.answerBoard(lp(), k, track),
+    loopTimeline: (k, opts) => Loop.answerTimeline(lp(), k, opts, track),
+    loopStats: (k) => Loop.answerStats(lp(), k, track),
+    loopTicket: (k, id) => Loop.answerTicket(lp(), k, id, track),
+    loopRun: (k, id) => Loop.answerRun(lp(), k, id),
+    loopCancelRun: (k, id) => Loop.cancelLoopRun(lp(), k, id, track),
+    loopDismissBlockedRun: (k, id) => Loop.dismissBlockedLoopRun(lp(), k, id, track),
+    loopOperatorActions: (k) => Loop.answerOperatorActions(lp(), k),
+    loopUndoOperatorAction: (k, id, verb) => Loop.undoOperatorAction(lp(), k, id, verb, track),
+    loopRetryIntents: (k, id) => Loop.retryLoopIntents(lp(), k, id, track),
+    loopAct: (k, id, act, ok, why, surf, opts) =>
+      Loop.actOnTicket(lp(), k, id, act, ok, track, why, surf, opts),
+    loopGraphAct: (k, id, nid, act, edits) => Loop.actOnGraph(lp(), k, id, nid, act, track, edits),
+    loopChat: (k, id, agent, surf) =>
+      Loop.startTicketChat(lp(), chatDeps(), k, id, track, agent, surf),
+    loopActMany: (k, act, ids, ok, why) => Loop.actOnMany(lp(), k, act, ids, ok, why),
+    loopNotices: (k) => Loop.answerNotices(lp(), k, track),
+    copyText: (text) => {
+      if (typeof text !== "string" || text.length > 5_000_000) return false;
+      E.clipboard.writeText(text);
       return true;
     },
-    // A picture the page shows (CYCL-212), checked to be one before it goes anywhere (image-out.ts).
-    // The clipboard takes a PNG: a JPEG is made one here, from what was checked to be a JPEG.
-    copyImage: async (type: unknown, data: unknown) => {
-      const image = imageBytes(type, data);
-      if (image === undefined || !isClipboardType(image.type)) return false;
-      let png = image.bytes;
-      if (image.type === "image/jpeg") {
-        const picture = nativeImage.createFromBuffer(Buffer.from(image.bytes));
-        if (picture.isEmpty()) return false;
-        png = new Uint8Array(picture.toPNG());
+    copyImage: async (type, data) => {
+      const img = Img.imageBytes(type, data);
+      if (!img || !Img.isClipboardType(img.type)) return false;
+      let png = img.bytes;
+      if (img.type === "image/jpeg") {
+        const pic = E.nativeImage.createFromBuffer(Buffer.from(img.bytes));
+        if (pic.isEmpty()) return false;
+        png = new Uint8Array(pic.toPNG());
       }
-      try {
-        await clipboard.write([
-          new ClipboardItem({ "image/png": new Blob([png], { type: "image/png" }) }),
-        ]);
-        return true;
-      } catch {
-        return false;
-      }
+      const item = new E.ClipboardItem({ "image/png": new Blob([png], { type: "image/png" }) });
+      return E.clipboard.write([item]).then(
+        () => true,
+        () => false,
+      );
     },
-    // Written only to the file the person picked in the system's dialog: the page names no path.
-    saveImage: async (name: unknown, type: unknown, data: unknown) => {
-      const image = imageBytes(type, data);
-      if (image === undefined) return "failed";
-      const ext = extensionOf(image.type);
-      const options = {
-        defaultPath: join(app.getPath("downloads"), imageFileName(name, image.type)),
+    saveImage: async (name, type, data) => {
+      const img = Img.imageBytes(type, data);
+      if (!img) return "failed";
+      const ext = Img.extensionOf(img.type);
+      const saveOpts = {
+        defaultPath: join(E.app.getPath("downloads"), Img.imageFileName(name, img.type)),
         filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
       };
-      const chosen =
-        window !== undefined && !window.isDestroyed()
-          ? await dialog.showSaveDialog(window, options)
-          : await dialog.showSaveDialog(options);
-      if (chosen.canceled || chosen.filePath === undefined || chosen.filePath === "")
-        return "cancelled";
-      try {
-        await writeFile(chosen.filePath, image.bytes);
-        return "saved";
-      } catch {
-        return "failed";
-      }
+      const w = aliveWin();
+      const chosen = w
+        ? await E.dialog.showSaveDialog(w, saveOpts)
+        : await E.dialog.showSaveDialog(saveOpts);
+      if (chosen.canceled || !chosen.filePath) return "cancelled";
+      return writeFile(chosen.filePath, img.bytes).then(
+        () => "saved" as const,
+        () => "failed" as const,
+      );
     },
   };
 
-  // Only our own page may ask main for anything.
+  E.ipcMain.removeAllListeners(UA.PORT_CHANNEL);
+  E.ipcMain.on(UA.PORT_CHANNEL, (ev) => {
+    const incoming = ev.senderFrame?.url === pages.url() ? ev.ports[0] : undefined;
+    if (!incoming) return;
+    port?.close();
+    port = incoming;
+    incoming.on("close", () => {
+      if (port === incoming) port = undefined;
+    });
+    incoming.start();
+  });
+
   const call = dispatch(manager, methods, () => account.status().open);
-  for (const method of API_METHODS) {
-    ipcMain.handle(channel(method), (event, ...args: unknown[]) => {
-      if (event.senderFrame?.url !== pages.url())
-        throw new Error("Refused: not from the app's page");
+  for (const method of UA.API_METHODS) {
+    E.ipcMain.removeHandler(UA.channel(method));
+    E.ipcMain.handle(UA.channel(method), (ev, ...args: unknown[]) => {
+      if (ev.senderFrame?.url !== pages.url()) throw new Error("Refused: not from the app's page");
       return call(method, args);
     });
   }
 
-  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) =>
-    callback(false),
-  );
-  session.defaultSession.setPermissionCheckHandler(() => false);
+  E.session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  E.session.defaultSession.setPermissionCheckHandler(() => false);
 
-  // As the person left it, on a screen that is connected now (window-frame.ts).
   const frame = restoredFrame(
     options.windowFrame?.load(),
-    screen.getAllDisplays().map((display) => display.workArea),
-    screen.getPrimaryDisplay().workArea,
+    E.screen.getAllDisplays().map((d) => d.workArea),
+    E.screen.getPrimaryDisplay().workArea,
   );
-  window = new BrowserWindow({
+  window = new E.BrowserWindow({
     ...frame.bounds,
-    // Below this the sidebar and the conversation cannot both be used (DESIGN.md section 9).
     minWidth: MIN_SIZE.width,
     minHeight: MIN_SIZE.height,
     ...(frame.fullScreen ? { fullscreen: true } : {}),
-    // On a Mac the title bar is hidden; the traffic lights sit in the sidebar's corner. The close button is 14 wide,
-    // so at x 17 its centre is 24 from the edge: the centre of the sidebar's icon column (sidebar.css), which it lines up with.
     ...(process.platform === "darwin"
       ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 17, y: 14 } }
       : {}),
@@ -657,18 +517,27 @@ export const startApp = async (options: AppOptions) => {
       sandbox: true,
       webSecurity: true,
       allowRunningInsecureContent: false,
-      // A window that is never shown counts as hidden, and a hidden page's timers and animation frames are held back.
       backgroundThrottling: !hidden,
     },
   });
-  window.on("closed", () => browser.destroy());
-  // A reload or a crash of the page never runs its cleanup, so main takes the browser off the window itself.
-  window.webContents.on("did-start-navigation", (details) => {
-    if (details.isMainFrame && !details.isSameDocument) browser.reset();
+  const resetPort = () => {
+    port?.close();
+    port = undefined;
+  };
+  const resetBrowser = () => {
+    resetPort();
+    browser.reset();
+  };
+  window.on("closed", () => {
+    resetPort();
+    browser.destroy();
   });
-  window.webContents.on("render-process-gone", () => browser.reset());
+  window.webContents.on("did-start-navigation", (d) => {
+    if (d.isMainFrame && !d.isSameDocument) resetBrowser();
+  });
+  window.webContents.on("render-process-gone", resetBrowser);
   if (frame.maximized && !frame.fullScreen) window.maximize();
-  if (options.windowFrame !== undefined) {
+  if (options.windowFrame) {
     const shown = window;
     const keeper = keepFrame({
       store: options.windowFrame,
@@ -690,99 +559,87 @@ export const startApp = async (options: AppOptions) => {
     shown.on("close", keeper.closing);
   }
   const contents = window.webContents;
-  // A link in the conversation opens in the user's browser (or mail app, for mailto), and never here.
   contents.setWindowOpenHandler(({ url }) => {
-    if (isOpenable(url)) void shell.openExternal(url);
+    if (isOpenable(url)) void E.shell.openExternal(url);
     return { action: "deny" };
   });
-  contents.on("will-navigate", (event, url) => {
+  contents.on("will-navigate", (ev, url) => {
     if (url === pages.url()) return;
-    event.preventDefault();
-    if (isOpenable(url)) void shell.openExternal(url);
+    ev.preventDefault();
+    if (isOpenable(url)) void E.shell.openExternal(url);
   });
-  contents.on("will-attach-webview", (event) => event.preventDefault());
-  // A page from outside the app that falls over before it said it was drawn is not shown again.
-  contents.on("render-process-gone", (_event, details) => {
-    pages.broke(details.reason)?.catch((error) => console.warn(`[interface] ${String(error)}`));
+  contents.on("will-attach-webview", (ev) => ev.preventDefault());
+  contents.on("render-process-gone", (_ev, d) => {
+    pages.broke(d.reason)?.catch((e) => uiLog(String(e)));
   });
   await pages.start();
-  // Every location is connected from here, not when the person picks one: what is wrong with one is in its status.
-  // Signed out, that waits for the sign-in.
   void accountReady.then(() => {
     connectWhenOpen = true;
     if (account.status().open) void manager.connectAll();
   });
-  if (interfaceUpdater !== undefined && options.interface !== undefined) {
+  if (interfaceUpdater && options.interface) {
     interfaceUpdater.noteInstalled((await options.interface.store.readState()).current);
     pages.refresh();
     interfaceUpdater.start();
   }
-  if (options.update !== undefined && options.update.disabled === undefined) {
+  if (options.update && options.update.disabled === undefined) {
     await cleanStale(options.update.appPath);
     updater.start();
   }
 
-  // Blocked tickets and escalated reviews are told with a system notification, also while the Loop page is not open.
-  // Not in a test's hidden window: it would read the tracker for nothing.
-  // The itsaplan key file an older version kept: Loop holds the key now. Removed, and the person is told once.
   if (options.loop?.oldKeyFile !== undefined && !hidden)
-    void retireKeyFile(options.loop.oldKeyFile, () => {
-      if (!Notification.isSupported()) return;
-      new Notification({ title: translator().t("loop.keyMoved") }).show();
+    void Loop.retireKeyFile(options.loop.oldKeyFile, () => {
+      if (E.Notification.isSupported())
+        new E.Notification({ title: translator().t("loop.keyMoved") }).show();
     });
   let stopNotices = () => {};
   if (!hidden) {
     const poller = noticePoller({
       projects: async () => {
-        const answer = await readLoopProjects(account);
-        // Not an empty list: a server that did not answer lists no Project gone, and the poller keeps what it knew.
-        if (answer.kind !== "ok") throw new Error("the Loop server did not answer");
-        return answer.projects;
+        const ans = await Loop.readLoopProjects(account);
+        if (ans.kind !== "ok") throw new Error("the Loop server did not answer");
+        return ans.projects;
       },
-      read: (projectKey) => answerNotices(loopOptions(), projectKey, () => {}),
+      read: (k) => Loop.answerNotices(lp(), k, () => {}),
       dismiss: dismissAlert,
       alert: showAlert({
+        ...notifHost,
         enabled: () => preferences.state().loopNotifications,
-        window: () => window,
-        supported: () => Notification.isSupported(),
-        create: (notification) => new Notification(notification),
-        activate: () => app.focus({ steal: true }),
-        say: (kind) => translator().t(`loop.alert.${kind}`),
+        supported: () => E.Notification.isSupported(),
+        say: (k) => translator().t(`loop.alert.${k}`),
         open: (projectKey, identifier) =>
           emit({
             type: "open-loop-ticket",
             projectKey,
             ...(identifier === null ? {} : { identifier }),
           }),
-        track: (kind) => analytics.track("loop_notice_notified", { kind }),
+        track: (kind) => track("loop_notice_notified", { kind }),
       }),
     });
-    const timer = setInterval(() => void poller.tick(), NOTICE_POLL_MS);
-    timer.unref();
+    const t1 = setInterval(() => void poller.tick(), 60_000);
+    const t2 = setInterval(() => void loopRuns.tick().catch(() => {}), 2_000);
+    t1.unref();
+    t2.unref();
     void poller.tick();
-    // Not in a hidden window (a test's): nothing there is pushed by the feed; the page's own read (`loopRuns`) still answers.
-    const feedTimer = setInterval(() => void loopRuns?.tick().catch(() => {}), LOOP_EVENTS_POLL_MS);
-    feedTimer.unref();
     stopNotices = () => {
-      clearInterval(timer);
-      clearInterval(feedTimer);
+      clearInterval(t1);
+      clearInterval(t2);
     };
   }
 
-  app.on("window-all-closed", () => app.quit());
-  // What is waiting to be reported goes out before the app ends, for as long as the sink allows (two seconds).
+  E.app.on("window-all-closed", () => E.app.quit());
   let flushed = false;
-  app.on("before-quit", (event) => {
+  E.app.on("before-quit", (ev) => {
+    flushUpdates();
     updater.stop();
     interfaceUpdater?.stop();
     stopNotices();
     account.close();
     void manager.close();
-    // Also when it was just turned off: its last word may still be waiting.
     if (flushed || !usage.status().available) return;
     flushed = true;
-    event.preventDefault();
-    void analytics.shutdown().finally(() => app.quit());
+    ev.preventDefault();
+    void analytics.shutdown().finally(() => E.app.quit());
   });
   return { window, manager, contents, updater, account };
 };

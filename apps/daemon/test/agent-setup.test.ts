@@ -3,29 +3,26 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { AgentApp, methods } from "@agentclientprotocol/sdk/experimental/v2";
-import { codexAppServerArgs } from "@cycle/harness-codex";
-import { AgentSetupSnapshotSchema, agentSetupRead, META } from "@cycle/protocol";
 import {
-  AGY_AUTH_URL_RE,
   type AgentSetupRunCommand,
-  CLAUDE_AUTH_URL_RE,
-  captureConfigMtime,
-  createAgySetupProvider,
-  createClaudeSetupProvider,
-  createCodexSetupProvider,
   extractAuthUrl,
   loginCommandFor,
   probeBinaryVersion,
-  readConfigFileStatus,
-  runAgyAcpLogout,
-  runCodexAppServerLogout,
-  runCodexAppServerProbe,
   runIsolatedCommand,
   startCliCodeAuth,
-  startCodexAppServerAuth,
   VERSION_FAILURE_TTL_MS,
-} from "../src/agent-setup.ts";
-import { ConfigSchema } from "../src/config.ts";
+} from "@cycle/harness";
+import { AGY_AUTH_URL_RE, createAgySetupProvider, runAgyAcpLogout } from "@cycle/harness-agy";
+import { CLAUDE_AUTH_URL_RE, createClaudeSetupProvider } from "@cycle/harness-claude";
+import {
+  codexAppServerArgs,
+  createCodexSetupProvider,
+  runCodexAppServerLogout,
+  runCodexAppServerProbe,
+  startCodexAppServerAuth,
+} from "@cycle/harness-codex";
+import { AgentSetupSnapshotSchema, agentSetupRead, META } from "@cycle/protocol";
+import { ConfigSchema, captureConfigMtime, readConfigFileStatus } from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
 import { connectClient } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";

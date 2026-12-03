@@ -1,10 +1,8 @@
-/* The page for commenting on a document (doc-view.tsx): a sheet and the comments beside it. */
-
 [data-slot="doc-page"] {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  /* The rail goes under the sheet when the page is narrow: asked of the page, not of the window, which has a sidebar. */
+
   container-type: inline-size;
   padding: 1rem var(--cycle-column-pad, 1.5rem) 2rem;
 }
@@ -29,7 +27,6 @@
   letter-spacing: var(--cycle-tracking-display);
 }
 
-/* The sheet: a card the document is read on. */
 [data-slot="doc-paper"] {
   position: relative;
   min-width: 0;
@@ -50,7 +47,6 @@
   border-bottom: 1px solid var(--cycle-border-subtle);
 }
 
-/* Where the document is: its folder quiet, its name in ink, cut from the front when it is long. */
 [data-slot="doc-paper-head"] [data-slot="path-label"] {
   min-width: 0;
   font-size: var(--cycle-text-meta);
@@ -72,8 +68,6 @@
   cursor: text;
 }
 
-/* What is marked in the text. The selection being commented on keeps a ground until it is sent; text with a comment is
-   underlined, the open ones in the accent and the resolved ones quietly; the one being read has a ground too. */
 ::highlight(doc-draft) {
   background-color: color-mix(in srgb, var(--cycle-accent) 22%, transparent);
 }
@@ -98,7 +92,6 @@
   text-decoration-thickness: 2px;
 }
 
-/* Over the sheet, under the selection: the two buttons, then the box for the comment. */
 [data-slot="doc-toolbar"],
 [data-slot="doc-box"] {
   position: absolute;
@@ -163,7 +156,6 @@
   }
 }
 
-/* The comments, in the order of the text they are about. */
 [data-slot="doc-rail"] {
   display: flex;
   flex-direction: column;

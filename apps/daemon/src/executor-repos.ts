@@ -1,23 +1,18 @@
-// Virtual repository resolution (`@repo/<owner>/<repo>`) and managed-repository confinement for the
-// outbound executor channel (docs/protocol.md §20, CYC-595).
 import { chmod, mkdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { executorReposDir } from "./data-dir.ts";
 import { INVALID_PARAMS, RpcError } from "./errors.ts";
 import { within } from "./trust-file.ts";
 
-/** Virtual repository prefix passed by the cloud Loop control plane. */
 export const VIRTUAL_REPO_PREFIX = "@repo/";
 
 const SLUG_PATTERN = /^[\w.-]+(?:\/[\w.-]+)+$/;
 
-/** Whether `slug` is a safe `<owner>/<repo>` identifier (no traversal, no reserved name). */
 export const isSafeRepoSlug = (slug: string): boolean => {
   if (slug === "repository" || !SLUG_PATTERN.test(slug)) return false;
   return !slug.split("/").some((part) => part === "" || part === "." || part === "..");
 };
 
-/** Extracts `<owner>/<repo>` from `@repo/<owner>/<repo>`, or `undefined` when not valid. */
 export const parseVirtualRepo = (raw: string): string | undefined => {
   if (!raw.startsWith(VIRTUAL_REPO_PREFIX)) return undefined;
   const slug = raw.slice(VIRTUAL_REPO_PREFIX.length);
@@ -84,10 +79,6 @@ export type ExecutorRepoResolverOptions = {
   repos?: Readonly<Record<string, string>> | undefined;
 };
 
-/**
- * Resolves `@repo/<owner>/<repo>` virtual repository identifiers and enforces that every path accessed
- * through the outbound executor channel stays inside configured `executor.repos` or `<dataDir>/executor-repos/`.
- */
 export class ExecutorRepoResolver {
   readonly #dataDir: string;
   readonly #repos: Readonly<Record<string, string>>;
@@ -97,7 +88,6 @@ export class ExecutorRepoResolver {
     this.#repos = options.repos ?? {};
   }
 
-  /** Real paths of all explicitly configured repositories that currently exist on disk. */
   async #mappedRoots(): Promise<string[]> {
     const roots: string[] = [];
     for (const raw of Object.values(this.#repos)) {
@@ -107,12 +97,10 @@ export class ExecutorRepoResolver {
     return roots;
   }
 
-  /** Real path of `<dataDir>/executor-repos`, or `undefined` if not created yet. */
   async #managedAutoBase(): Promise<string | undefined> {
     return realpath(executorReposDir(this.#dataDir)).catch(() => undefined);
   }
 
-  /** Whether `realPath` is a configured repository root or a directory strictly inside `executor-repos/`. */
   async #isManagedRepoRoot(realPath: string): Promise<boolean> {
     const mapped = await this.#mappedRoots();
     if (mapped.includes(realPath)) return true;
@@ -120,7 +108,6 @@ export class ExecutorRepoResolver {
     return autoBase !== undefined && within(realPath, autoBase) && realPath !== autoBase;
   }
 
-  /** Whether `realPath` is inside any managed repository (root or worktree under it). */
   async #isWithinManagedRepo(realPath: string): Promise<boolean> {
     const mapped = await this.#mappedRoots();
     for (const root of mapped) {
@@ -130,11 +117,6 @@ export class ExecutorRepoResolver {
     return autoBase !== undefined && within(realPath, autoBase) && realPath !== autoBase;
   }
 
-  /**
-   * Resolves a repository root for `session/new` or `_cycle/worktree/git` (`has_commit`, `import_bundle`, `remove`).
-   * Unmapped `@repo/<owner>/<repo>` identifiers are auto-initialized as empty git repositories under
-   * `<dataDir>/executor-repos/<owner>/<repo>`.
-   */
   async resolveRepoRoot(raw: string): Promise<string> {
     if (raw.startsWith(VIRTUAL_REPO_PREFIX)) {
       const slug = parseVirtualRepo(raw);
@@ -171,7 +153,6 @@ export class ExecutorRepoResolver {
     return real;
   }
 
-  /** Resolves `session/new`'s `cwd`: either `@repo/<owner>/<repo>` or a path inside a managed repository. */
   async resolveSessionCwd(raw: string): Promise<string> {
     if (raw.startsWith(VIRTUAL_REPO_PREFIX)) return this.resolveRepoRoot(raw);
     if (!isAbsolute(raw) || raw.includes("\0")) {
@@ -184,7 +165,6 @@ export class ExecutorRepoResolver {
     return real;
   }
 
-  /** Validates an `additionalDirectories` entry on `session/new`: managed repo/worktree or staged `executor-context`. */
   async assertAllowedAdditionalDir(raw: string): Promise<string> {
     if (!isAbsolute(raw) || raw.includes("\0")) {
       throw invalidPath(`Additional directory must be an absolute path: ${raw}`);
@@ -203,7 +183,6 @@ export class ExecutorRepoResolver {
     throw invalidPath(`Additional directory is outside managed executor boundaries: ${raw}`);
   }
 
-  /** Validates a worktree `cwd` for `_cycle/worktree/verify`, `_cycle/worktree/git`, and `_cycle/worktree/context`. */
   async assertManagedWorktreeCwd(raw: string): Promise<string> {
     if (!isAbsolute(raw) || raw.includes("\0")) {
       throw invalidPath(`Worktree path must be an absolute path: ${raw}`);

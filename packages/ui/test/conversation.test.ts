@@ -305,6 +305,27 @@ test("the plan told last is the session's, though another came after it in the c
   ]);
   expect(c.items.map((item) => item.id)).toEqual(["tasks", "proposal"]);
   expect(latestPlan(c)).toMatchObject({ id: "tasks", entries: [{ status: "in_progress" }] });
+
+  // ACP v2.12 plan_removed: unknown planId is ignored, removing active plan falls back to remaining plan or undefined.
+  const untouched = applyUpdate(
+    c,
+    u({ sessionUpdate: "plan_removed", planId: "missing" }) as never,
+  );
+  expect(untouched).toBe(c);
+
+  const afterRemove = applyUpdate(
+    c,
+    u({ sessionUpdate: "plan_removed", planId: "tasks" }) as never,
+  );
+  expect(afterRemove.items.map((item) => item.id)).toEqual(["proposal"]);
+  expect(latestPlan(afterRemove)).toMatchObject({ id: "proposal" });
+
+  const allGone = applyUpdate(
+    afterRemove,
+    u({ sessionUpdate: "plan_removed", planId: "proposal" }) as never,
+  );
+  expect(allGone.items).toEqual([]);
+  expect(latestPlan(allGone)).toBeUndefined();
 });
 
 test("replay_complete ends the replay, and usage is kept", () => {
@@ -481,6 +502,19 @@ test("a usage measured before a compaction says so until a newer one comes", () 
     { sessionUpdate: "usage_update", used: 40, size: 200 },
   );
   expect(after.usage).toEqual({ used: 40, size: 200 });
+  // ACP v2.12 patch semantics: omitted status keeps previous status; null resets to in_progress.
+  const patched = at({ sessionUpdate: "state_update", state: "running" }, compaction("completed"), {
+    sessionUpdate: "compaction_update",
+    compactionId: "k1",
+  });
+  expect(contextOf(patched).compactions).toBe(1);
+  const resetToRunning = applyUpdate(patched, {
+    sessionUpdate: "compaction_update",
+    compactionId: "k1",
+    status: null,
+  } as never);
+  expect(contextOf(resetToRunning).compacting).toBe(true);
+  expect(contextOf(resetToRunning).compactions).toBe(0);
   // A compaction that failed or was cut short left the context as it was.
   const failed = at(
     { sessionUpdate: "usage_update", used: 150, size: 200 },

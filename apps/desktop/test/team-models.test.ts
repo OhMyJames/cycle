@@ -2,12 +2,12 @@
 // self-healing, manual reconnect/refresh, and end-to-end loop against the real cloud/gateway handler (with mock
 // Bifrost) and a real daemon over a unix socket.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { connectUnix } from "@cycle/client";
-import { Daemon, listenUnix } from "@cycle/daemon";
+import { CycleDb, Daemon, listenUnix } from "@cycle/daemon";
 import { SignInRequired } from "@cycle/oidc";
 import type { TeamStatus } from "@cycle/protocol";
 import { loadConfig } from "../../../cloud/gateway/src/config.ts";
@@ -26,6 +26,17 @@ import {
   type TeamClient,
   TeamModelsManager,
 } from "../src/main/team-models.ts";
+
+const readGatewayToken = (dbFile: string): string => {
+  const db = CycleDb.open(dirname(dbFile));
+  try {
+    const row = db.kvGet("gateway", "credential");
+    if (!row) throw new Error("missing gateway credential");
+    return (JSON.parse(row.valueJson) as { token: string }).token;
+  } finally {
+    db.close();
+  }
+};
 
 const emptyStatus: TeamStatus = {
   state: "disconnected",
@@ -490,7 +501,7 @@ const startE2E = async () => {
   await manager.init();
   await manager.connect("local");
 
-  const gatewayFile = join(dataDir, "gateway.json");
+  const gatewayFile = join(dataDir, "cycle.db");
   const activeTokens = (userId = ada.id) =>
     store.listGatewayTokens({ userId, includeRevoked: false });
   const allTokens = (userId = ada.id) => store.listGatewayTokens({ userId, includeRevoked: true });
@@ -533,7 +544,7 @@ test("E2E: sign-in provisions cyc_gw_, loads normalized catalog, heals 401 once,
     "openai/gpt-5.2",
   ]);
   expect(existsSync(t.gatewayFile)).toBe(true);
-  const firstToken = (JSON.parse(readFileSync(t.gatewayFile, "utf8")) as { token: string }).token;
+  const firstToken = readGatewayToken(t.gatewayFile);
   expect(firstToken.startsWith("cyc_gw_")).toBe(true);
 
   // Manual refresh bypasses cloud catalog cache (?refresh=1) and tracks team_models_synced.
@@ -560,7 +571,7 @@ test("E2E: sign-in provisions cyc_gw_, loads normalized catalog, heals 401 once,
   const healedStatus = await t.team.refresh("local");
   expect(healedStatus.state).toBe("connected");
   expect(healedStatus.reason).toBeNull();
-  const secondToken = (JSON.parse(readFileSync(t.gatewayFile, "utf8")) as { token: string }).token;
+  const secondToken = readGatewayToken(t.gatewayFile);
   expect(secondToken).not.toBe(firstToken);
   expect(
     t.tracked.some(
@@ -615,7 +626,7 @@ test("E2E: sign-in provisions cyc_gw_, loads normalized catalog, heals 401 once,
     state: "connected",
     reason: null,
   });
-  const thirdToken = (JSON.parse(readFileSync(t.gatewayFile, "utf8")) as { token: string }).token;
+  const thirdToken = readGatewayToken(t.gatewayFile);
   expect(thirdToken).not.toBe(secondToken);
 
   // Verify no sensitive data leaked into analytics events or logs.
@@ -679,7 +690,7 @@ test("E2E: disabled account triggers account_disabled fast fuse without minting;
 test("E2E: daemon starting with a revoked token heals automatically when desktop connects", async () => {
   const t = await startE2E();
   await waitUntil(async () => (await t.team.status("local")).state === "connected");
-  const revokedToken = (JSON.parse(readFileSync(t.gatewayFile, "utf8")) as { token: string }).token;
+  const revokedToken = readGatewayToken(t.gatewayFile);
   const firstRow = t.activeTokens()[0];
   expect(firstRow).toBeDefined();
 
@@ -757,7 +768,7 @@ test("E2E: daemon starting with a revoked token heals automatically when desktop
   await manager2.connect("local");
 
   await waitUntil(async () => (await team2.status("local")).state === "connected");
-  const healedToken = (JSON.parse(readFileSync(t.gatewayFile, "utf8")) as { token: string }).token;
+  const healedToken = readGatewayToken(t.gatewayFile);
   expect(healedToken).not.toBe(revokedToken);
   expect(
     tracked2.some(

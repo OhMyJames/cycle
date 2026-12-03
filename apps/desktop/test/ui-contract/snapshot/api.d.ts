@@ -761,6 +761,16 @@ export type AppEvent = {
     at?: number;
     version: number;
 } | {
+    type: "updates";
+    locationId: string;
+    sessionId: string;
+    updates: {
+        update: SessionUpdate;
+        at?: number;
+    }[];
+    fromVersion: number;
+    version: number;
+} | {
     type: "permission";
     request: PermissionRequest;
     version: number;
@@ -1515,3 +1525,4 @@ export type ApiMethod = keyof AppApi;
 export declare const API_METHODS: readonly ApiMethod[];
 export declare const channel: (method: string) => string;
 export declare const EVENT_CHANNEL = "cycle:event";
+export declare const PORT_CHANNEL = "cycle:port";

@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { CycleErrorCode, type QueueUpdate } from "@cycle/protocol";
 import { indexPath, sessionsDir } from "../src/data-dir.ts";
-import { Daemon } from "../src/index.ts";
+import { CycleDb, Daemon } from "../src/index.ts";
 import { connectClient, type Seen, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { daemonHarness } from "./support.ts";
@@ -36,18 +36,26 @@ type Ended = { state?: string; stopReason?: string; error?: { code?: number; mes
 const interruptions = (seen: Seen[]) =>
   seen.filter((s) => (s.update as Ended).error?.code === CycleErrorCode.DaemonStopped);
 
-const logLines = async (sessionId: string) =>
-  (await readFile(join(sessionsDir(dir), `${sessionId}.jsonl`), "utf8"))
-    .trim()
-    .split("\n")
-    .map(
-      (line) => JSON.parse(line) as { seq: number; kind: string; data: Record<string, unknown> },
-    );
+const logLines = async (sessionId: string) => {
+  const db = CycleDb.open(dir);
+  try {
+    return db.readRecords(sessionId, 0, 10_000) as {
+      seq: number;
+      kind: string;
+      data: Record<string, unknown>;
+    }[];
+  } finally {
+    db.close();
+  }
+};
 
-/** Waits, for at most two seconds, for the index on disk to say something. */
 const indexSays = async (pattern: RegExp) => {
   const started = Date.now();
-  while (!pattern.test(await readFile(indexPath(dir), "utf8").catch(() => ""))) {
+  for (;;) {
+    const db = CycleDb.open(dir);
+    const dump = JSON.stringify(db.sessionRows().map((r) => JSON.parse(r.entryJson)));
+    db.close();
+    if (pattern.test(dump)) return;
     if (Date.now() - started > 2_000)
       throw new Error(`timed out waiting for the index: ${pattern}`);
     await Bun.sleep(5);
@@ -68,6 +76,7 @@ test("a turn running when the daemon stops ends on record as interrupted, and th
 
   await stop(first);
   // The client still attached is told, live, before the daemon goes.
+  await until(() => interruptions(c.seen).length === 1, "the live interruption");
   const live = interruptions(c.seen);
   expect(live).toHaveLength(1);
   expect(live[0]?.update).toMatchObject({ state: "idle", stopReason: "error" });
@@ -132,6 +141,7 @@ test("a request waiting on the owner when the daemon stops is aborted, and the a
   expect(answer).toEqual({ outcome: { outcome: "cancelled" } });
   const kinds = (await logLines(sessionId)).map((l) => l.kind);
   expect(kinds.lastIndexOf("aborted")).toBeGreaterThan(kinds.lastIndexOf("request"));
+  await until(() => interruptions(c.seen).length === 1, "the live interruption");
   expect(interruptions(c.seen)).toHaveLength(1);
 });
 

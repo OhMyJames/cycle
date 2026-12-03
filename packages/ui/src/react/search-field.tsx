@@ -1,5 +1,3 @@
-// The one search box of the pages: a magnifier inside the field, a clear button once there is text, and Escape that
-// clears it (not while an IME is composing). Callers own the text and what it filters.
 import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
 import { useI18n } from "./i18n.tsx";
@@ -13,7 +11,6 @@ export function SearchField({
 }: {
   value: string;
   onChange: (value: string) => void;
-  /** Placeholder and accessible name. */
   label: string;
 }) {
   const { t } = useI18n();

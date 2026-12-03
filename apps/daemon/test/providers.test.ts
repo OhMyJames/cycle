@@ -3,6 +3,7 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { META, type ProviderModel } from "@cycle/protocol";
+import { CycleDb, dbPath } from "../src/index.ts";
 import {
   isGoneOwnModel,
   ModelProviders,
@@ -40,8 +41,8 @@ test("a key goes in once: it is on disk (0600), and in no answer", async () => {
   const saved = await providers.save(custom);
   expect(saved).toMatchObject({ id: "acme", hasKey: true, baseUrl: "http://127.0.0.1:9/v1" });
   expect(JSON.stringify([saved, providers.list()])).not.toContain("sk-secret");
-  expect(await Bun.file(path).text()).toContain("sk-secret");
-  expect((await stat(path)).mode & 0o777).toBe(0o600);
+  expect(CycleDb.open(dir).kvGet("providers", "list")?.valueJson).toContain("sk-secret");
+  expect((await stat(dbPath(dir))).mode & 0o777).toBe(0o600);
   expect((await ModelProviders.load(path)).list()[0]?.id).toBe("acme");
   await providers.close();
 });
