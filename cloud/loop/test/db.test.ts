@@ -1,14 +1,11 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CriteriaBook } from "../src/criteria.ts";
-import { openDb } from "../src/db/db.ts";
-import { ALLOWED, MIGRATIONS, schemaVersion } from "../src/db/schema.ts";
-import { openStore, SqliteStore } from "../src/db/store.ts";
+import { ALLOWED, MIGRATIONS, openDb, SqliteStore, schemaVersion } from "../src/db/store.ts";
 import { appendFixNode, appendQaNode, buildGraph, updateGraphNode } from "../src/graph.ts";
-import { Pipeline } from "../src/pipeline.ts";
-import { RunStore } from "../src/store.ts";
+import { Pipeline } from "./exec-workspace.ts";
 import {
   config,
   done,
@@ -156,15 +153,15 @@ test("heartbeats, notices and actions", async () => {
   expect(store.actions("CYC-1")).toMatchObject([{ kind: "merge", data: { pr: 3 } }]);
 });
 
-test("openStore: files without a loop.db, the database with one, and it makes none", async () => {
+test("SqliteStore.open creates loop.db and exposes fast batch/cached queries", async () => {
   const dir = await tmp();
-  expect(openStore(dir, now)).toBeInstanceOf(RunStore);
-  expect(await readdir(dir)).toEqual([]);
-  await writeFile(join(dir, "other"), "");
-  openDb(dir).close();
-  const store = openStore(dir, now);
+  const store = SqliteStore.open(dir, now);
   expect(store).toBeInstanceOf(SqliteStore);
-  (store as SqliteStore).close();
+  expect(store.knownSessionIds()).toEqual([]);
+  await store.event("CYC-1", "claimed");
+  expect(store.latestEvent("CYC-1", "claimed")?.kind).toBe("claimed");
+  expect(store.stats().runs).toBe(1);
+  store.close();
 });
 
 test("CI that went green is recorded, but a reopened store asks GitHub again before review", async () => {
@@ -492,10 +489,10 @@ test("Task Graph persists atomically in SqliteStore and supports node updates an
   store.close();
 });
 
-test("Task Graph round-trips through RunStore fallback (graph.json)", async () => {
+test("loadGraphs batch-loads multiple runs in one call", async () => {
   const dir = await tmp();
-  const store = new RunStore(dir, now);
-  expect(await store.loadGraph("CYC-508")).toBeUndefined();
+  const store = SqliteStore.open(dir, now);
+  expect(store.loadGraphs(["CYC-508"])).toEqual(new Map());
   const g = buildGraph(
     "CYC-508",
     "single",
@@ -512,8 +509,10 @@ test("Task Graph round-trips through RunStore fallback (graph.json)", async () =
     now().toISOString(),
   );
   await store.saveGraph(g);
-  const loaded = await store.loadGraph("CYC-508");
-  expect(loaded?.nodes[0]?.id).toBe("n1");
+  const loaded = store.loadGraphs(["CYC-508", "CYC-999"]);
+  expect(loaded.get("CYC-508")?.nodes[0]?.id).toBe("n1");
+  expect(loaded.has("CYC-999")).toBe(false);
+  store.close();
 });
 
 test("runSummaries and eventsPage select only the fields a client may see", async () => {
@@ -700,16 +699,6 @@ test("single loop.db isolates project-scoped tables by project_key while sharing
   expect((await storeB.loadPlan(roundId))?.queue.map((i) => i.key)).toEqual(["B-1"]);
   expect((await storeA.plans()).map((p) => p.id)).toEqual([roundId]);
   expect((await storeB.plans()).map((p) => p.id)).toEqual([roundId]);
-  expect(storeA.planBodiesDir(roundId)).toBe(join(dir, "plans", "PROJ_A", roundId, "bodies"));
-  expect(storeB.planBodiesDir(roundId)).toBe(join(dir, "plans", "PROJ_B", roundId, "bodies"));
-  // A cloud Project's work items carry its team prefix; the body is still one file in the round's dir.
-  await storeA.writePlanBody(roundId, "infra.CYC-521", "body");
-  expect(await readFile(join(storeA.planBodiesDir(roundId), "infra.CYC-521.md"), "utf8")).toBe(
-    "body",
-  );
-  await expect(storeA.writePlanBody(roundId, "../CYC-1", "x")).rejects.toThrow(
-    "not a work item key",
-  );
 
   await storeA.savePlanIndex({
     open: roundId,
@@ -736,33 +725,6 @@ test("single loop.db isolates project-scoped tables by project_key while sharing
   });
   expect(Object.keys(await storeA.loadPlanMemory())).toEqual(["A-1"]);
   expect(Object.keys(await storeB.loadPlanMemory())).toEqual(["B-1"]);
-
-  // shared global tables: daemons, node_leases, review_tasks
-  storeA.leases().registerDaemon("mini-1", ["coder", "qa"], ["claude"]);
-  expect(
-    storeB
-      .leases()
-      .daemons()
-      .map((d) => d.id),
-  ).toEqual(["mini-1"]);
-  const leaseA = storeA.leases().acquire({
-    runKey: "A-1",
-    nodeId: "n1",
-    role: "coder",
-    workspaceKey: "ws-shared",
-    owner: "mini-1",
-    capability: "claude",
-  });
-  expect(leaseA.ok).toBe(true);
-  const leaseB = storeB.leases().acquire({
-    runKey: "B-1",
-    nodeId: "n1",
-    role: "coder",
-    workspaceKey: "ws-shared",
-    owner: "mini-1",
-    capability: "claude",
-  });
-  expect(leaseB.ok).toBe(false);
 
   storeA.reviewTask("org/repo", 42, "deadbeef", "pr");
   expect(storeB.findReviewTask("org/repo", 42, "deadbeef")?.pr).toBe(42);

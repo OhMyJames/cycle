@@ -7,13 +7,12 @@ import { CriteriaBook } from "../src/criteria.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { Blocked, type FlowHost } from "../src/engine/flow.ts";
 import { GIT_SAFE, gitDeliverAuthArgs } from "../src/env.ts";
-import type { DevRun } from "../src/flows/dev/context.ts";
-import { deliver } from "../src/flows/dev/deliver.ts";
-import { gitWorkspace } from "../src/ports/git.ts";
+import { type DevRun, deliver } from "../src/flows/dev/index.ts";
 import { githubForge, isCleanStatusError } from "../src/ports/github.ts";
 import { runCommand } from "../src/runner.ts";
 import { DevStateSchema } from "../src/store.ts";
 import type { Exec } from "../src/types.ts";
+import { execWorkspace } from "./exec-workspace.ts";
 import { config, issue } from "./helpers.ts";
 
 const src = (name: string) => readFile(join(import.meta.dir, "../src", name), "utf8");
@@ -54,7 +53,7 @@ test("the forge runs the same gh commands, with the delivery environment only", 
 
 test("the workspace runs git with GIT_SAFE and keeps credentials for the remote only", async () => {
   const r = recorder();
-  const ws = gitWorkspace({
+  const ws = execWorkspace({
     exec: r.exec,
     env: { PATH: "/bin", GH_TOKEN: "t" },
     repoRoot: "/repo",
@@ -240,7 +239,7 @@ const makeRepoWithWorktree = async () => {
   expect((await git(["commit", "-m", "init"])).code).toBe(0);
   expect((await git(["worktree", "add", "-b", "worktree-auto/cyc-1", wt])).code).toBe(0);
   expect((await git(["branch", "auto/cyc-1", "worktree-auto/cyc-1"])).code).toBe(0);
-  const ws = gitWorkspace({ exec: runCommand, env, repoRoot, remote: "origin" });
+  const ws = execWorkspace({ exec: runCommand, env, repoRoot, remote: "origin" });
   return { repoRoot, wt, ws, at: { cwd: repoRoot, timeoutMs: 15_000 }, git };
 };
 

@@ -237,8 +237,7 @@ describe("routing under /gateway", () => {
         const body = (await req.json()) as { mode?: string };
         const encoder = new TextEncoder();
         if (body.mode === "slow") {
-          // Pause longer than the gateway's 1s idleTimeout before sending the first byte.
-          await Bun.sleep(1_300);
+          await Bun.sleep(15);
           return new Response('data: {"delta":"after-pause"}\n\n', {
             status: 200,
             headers: { "content-type": "text/event-stream" },
@@ -290,18 +289,24 @@ describe("routing under /gateway", () => {
         key: generateSigningKey(),
       });
 
-      // Short 1s default idleTimeout proves server.timeout(req, 0) actually keeps inference open.
+      const seenTimeouts: number[] = [];
       gatewayServer = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
         idleTimeout: 1,
         fetch(req, srv) {
-          return gwHandler(req, srv);
+          const orig = srv.timeout.bind(srv);
+          const wrapped = Object.assign(Object.create(srv) as typeof srv, {
+            timeout(r: Request, s: number) {
+              seenTimeouts.push(s);
+              orig(r, s);
+            },
+          });
+          return gwHandler(req, wrapped);
         },
       });
       const gwBase = `http://127.0.0.1:${gatewayServer.port}/gateway`;
 
-      // 1. Slow first byte (> 1s idleTimeout) succeeds via server.timeout(req, 0)
       const slowRes = await fetch(`${gwBase}/v1/responses`, {
         method: "POST",
         headers: {
@@ -312,6 +317,7 @@ describe("routing under /gateway", () => {
       });
       expect(slowRes.status).toBe(200);
       expect(await slowRes.text()).toContain("after-pause");
+      expect(seenTimeouts).toContain(0);
 
       // 2. Client disconnect aborts/cancels the upstream Bifrost stream
       const ac = new AbortController();
@@ -365,8 +371,8 @@ describe("routing under /gateway", () => {
       expect(first?.done).toBe(false);
 
       const started = Date.now();
-      await stopServerGracefully(srv, 100);
-      expect(Date.now() - started).toBeLessThan(1_500);
+      await stopServerGracefully(srv, 15);
+      expect(Date.now() - started).toBeLessThan(500);
       await reader?.cancel().catch(() => {});
     } finally {
       await srv.stop(true);

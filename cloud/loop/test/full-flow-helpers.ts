@@ -4,8 +4,8 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
-import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
 import type { Issue, IssueDocument } from "../src/types.ts";
+import { type DepsInput as Deps, Pipeline } from "./exec-workspace.ts";
 import { config, FakeSessions, FakeTracker, issue, makeExec, type World } from "./helpers.ts";
 
 export const FULL_FLOW_LABEL = 12;

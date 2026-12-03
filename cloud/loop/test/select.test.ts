@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
+import { pickNext } from "../src/flows/ticket.ts";
 import { toIssue } from "../src/plan-mcp.ts";
-import { pickNext } from "../src/select.ts";
 import { config, issue } from "./helpers.ts";
 
 const cfg = config();

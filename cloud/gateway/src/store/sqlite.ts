@@ -1,648 +1,296 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import type {
-  AuditFilter,
-  AuditLog,
-  AuthSession,
-  DisableUserCascadeResult,
-  Forge,
-  GatewayStore,
-  GatewayTokenRecord,
-  GuardError,
-  ProjectInput,
-  ProjectMember,
-  ProjectRecord,
-  Role,
-  RotateRefreshResult,
-  TokenListFilter,
-  UpsertIdentityInput,
-  User,
-  UserListFilter,
-  UserStatus,
-  UserSummary,
-} from "./types.ts";
+import type * as T from "./types.ts";
 
-const MIGRATIONS: string[] = [
-  `
-CREATE TABLE users (
-  id TEXT PRIMARY KEY,
-  email TEXT NOT NULL,
-  name TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
-  status TEXT NOT NULL CHECK (status IN ('active', 'disabled')),
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  last_seen_at TEXT NOT NULL
-);
-CREATE INDEX idx_users_email ON users(lower(email));
-
-CREATE TABLE user_identities (
-  provider TEXT NOT NULL,
-  subject TEXT NOT NULL,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL,
-  PRIMARY KEY (provider, subject)
-);
-CREATE INDEX idx_user_identities_user_id ON user_identities(user_id);
-
-CREATE TABLE auth_sessions (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  family_id TEXT NOT NULL,
-  refresh_token_hash TEXT NOT NULL UNIQUE,
-  expires_at TEXT NOT NULL,
-  rotated_at TEXT,
-  revoked_at TEXT,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX idx_auth_sessions_family ON auth_sessions(family_id);
-CREATE INDEX idx_auth_sessions_user ON auth_sessions(user_id);
-
-CREATE TABLE gateway_tokens (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  label TEXT NOT NULL,
-  token_hash TEXT NOT NULL UNIQUE,
-  scopes_json TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  last_used_at TEXT,
-  revoked_at TEXT
-);
-CREATE INDEX idx_gateway_tokens_user_label ON gateway_tokens(user_id, label);
-
-CREATE TABLE audit_logs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  actor_user_id TEXT,
-  action TEXT NOT NULL,
-  target_type TEXT NOT NULL,
-  target_id TEXT NOT NULL,
-  meta_json TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX idx_audit_logs_created ON audit_logs(created_at DESC);
-`,
-  // CYC-610: Projects and their members live in cloud.
-  `
-CREATE TABLE projects (
-  key TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  plan_url TEXT NOT NULL,
-  plan_key TEXT NOT NULL,
-  repo_forge TEXT NOT NULL CHECK (repo_forge IN ('github', 'gitlab')),
-  repo_url TEXT NOT NULL,
-  repo_default_branch TEXT NOT NULL,
-  repo_token TEXT,
-  settings_json TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE project_members (
-  project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL,
-  PRIMARY KEY (project_key, user_id)
-);
-CREATE INDEX idx_project_members_user ON project_members(user_id);
-`,
+const MIGRATIONS = [
+  "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('admin', 'member')), status TEXT NOT NULL CHECK (status IN ('active', 'disabled')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_seen_at TEXT NOT NULL); CREATE INDEX idx_users_email ON users(lower(email)); CREATE TABLE user_identities (provider TEXT NOT NULL, subject TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, PRIMARY KEY (provider, subject)); CREATE INDEX idx_user_identities_user_id ON user_identities(user_id); CREATE TABLE auth_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, family_id TEXT NOT NULL, refresh_token_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, rotated_at TEXT, revoked_at TEXT, created_at TEXT NOT NULL); CREATE INDEX idx_auth_sessions_family ON auth_sessions(family_id); CREATE INDEX idx_auth_sessions_user ON auth_sessions(user_id); CREATE TABLE gateway_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, scopes_json TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT); CREATE INDEX idx_gateway_tokens_user_label ON gateway_tokens(user_id, label); CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, actor_user_id TEXT, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, meta_json TEXT NOT NULL, created_at TEXT NOT NULL); CREATE INDEX idx_audit_logs_created ON audit_logs(created_at DESC);",
+  "CREATE TABLE projects (key TEXT PRIMARY KEY, name TEXT NOT NULL, plan_url TEXT NOT NULL, plan_key TEXT NOT NULL, repo_forge TEXT NOT NULL CHECK (repo_forge IN ('github', 'gitlab')), repo_url TEXT NOT NULL, repo_default_branch TEXT NOT NULL, repo_token TEXT, settings_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE project_members (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, PRIMARY KEY (project_key, user_id)); CREATE INDEX idx_project_members_user ON project_members(user_id);",
+  "CREATE INDEX IF NOT EXISTS idx_gateway_tokens_active_user ON gateway_tokens(user_id) WHERE revoked_at IS NULL; CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_id ON audit_logs(actor_user_id, id DESC); CREATE INDEX IF NOT EXISTS idx_audit_logs_action_id ON audit_logs(action, id DESC);",
 ];
-
-type Row = Record<string, string | number | null>;
-
-const toUser = (r: Row): User => ({
-  id: r.id as string,
-  email: r.email as string,
-  name: r.name as string,
-  role: r.role as Role,
-  status: r.status as UserStatus,
-  createdAt: r.created_at as string,
-  updatedAt: r.updated_at as string,
-  lastSeenAt: r.last_seen_at as string,
+const pfx = (p: string, s: string) => p + s.replaceAll(",", `,${p}`);
+const UC = `id,email,name,role,status,created_at createdAt,updated_at updatedAt,last_seen_at lastSeenAt`;
+const UP = pfx("u.", UC);
+const SC = `id,user_id userId,family_id familyId,refresh_token_hash refreshTokenHash,expires_at expiresAt,rotated_at rotatedAt,revoked_at revokedAt,created_at createdAt`;
+const GC = `id,user_id userId,label,token_hash tokenHash,scopes_json,created_at createdAt,last_used_at lastUsedAt,revoked_at revokedAt`;
+const AC = `id,actor_user_id actorUserId,action,target_type targetType,target_id targetId,meta_json,created_at createdAt`;
+const PC = `key,name,plan_url planUrl,plan_key planKey,repo_forge forge,repo_url url,repo_default_branch defaultBranch,repo_token token,settings_json,created_at createdAt,updated_at updatedAt`;
+const AUTH_SQL = `SELECT t.id tid,t.user_id userId,t.label,t.token_hash tokenHash,t.scopes_json,t.created_at tca,t.last_used_at lastUsedAt,t.revoked_at revokedAt,${UP} FROM gateway_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?`;
+const EXEC_SQL = `SELECT ${pfx("t.", GC)},u.email ownerEmail,u.role ownerRole,u.status ownerStatus FROM gateway_tokens t LEFT JOIN users u ON u.id=t.user_id WHERE instr(t.scopes_json,'"loop:executor"')>0 AND (?=1 OR t.revoked_at IS NULL) ORDER BY t.id`;
+const UPD_PROJ = `UPDATE projects SET name=?,plan_url=?,plan_key=?,repo_forge=?,repo_url=?,repo_default_branch=?,repo_token=?,settings_json=?,updated_at=? WHERE key=? RETURNING ${PC}`;
+const MEM_BASE = `SELECT pm.project_key k,pm.user_id userId,u.email,u.name FROM project_members pm LEFT JOIN users u ON u.id=pm.user_id`;
+const Q_LIKE = "(lower(u.email) LIKE ? ESCAPE '\\' OR lower(u.name) LIKE ? ESCAPE '\\')";
+const REV_S = "UPDATE auth_sessions SET revoked_at=? WHERE ";
+const REV_T = "UPDATE gateway_tokens SET revoked_at=? WHERE ";
+type Arg = string | number | null;
+type TokRow = Omit<T.GatewayTokenRecord, "scopes"> & { scopes_json: string };
+type ProjRow = Omit<T.ProjectRecord, "repo" | "settings"> & T.RepoSpec & { settings_json: string };
+type Own0 = { ownerEmail: string | null; ownerRole: T.Role | null };
+type Owner = Own0 & { ownerStatus: T.UserStatus | null };
+type Id0 = { provider: string; subject: string; email: string; name: string };
+type IdIn = Id0 & { adminEmails: readonly string[] };
+type SessIn = { userId: string; refreshTokenHash: string; expiresAt: string; familyId?: string };
+type RotIn = { refreshTokenHash: string; newRefreshTokenHash: string; newExpiresAt: string };
+type MintIn = { userId: string; label: string; tokenHash: string; scopes: string[] };
+const isExec = (s: readonly string[]) => s.some((x) => x.trim().toLowerCase().startsWith("loop:"));
+const toTok = ({ scopes_json, ...r }: TokRow): T.GatewayTokenRecord => ({
+  ...r,
+  scopes: JSON.parse(scopes_json) as string[],
 });
-
-const toSession = (r: Row): AuthSession => ({
-  id: r.id as string,
-  userId: r.user_id as string,
-  familyId: r.family_id as string,
-  refreshTokenHash: r.refresh_token_hash as string,
-  expiresAt: r.expires_at as string,
-  rotatedAt: r.rotated_at as string | null,
-  revokedAt: r.revoked_at as string | null,
-  createdAt: r.created_at as string,
-});
-
-const toToken = (r: Row): GatewayTokenRecord => ({
-  id: r.id as number,
-  userId: r.user_id as string,
-  label: r.label as string,
-  tokenHash: r.token_hash as string,
-  scopes: JSON.parse(r.scopes_json as string) as string[],
-  createdAt: r.created_at as string,
-  lastUsedAt: r.last_used_at as string | null,
-  revokedAt: r.revoked_at as string | null,
-});
-
-const toAudit = (r: Row): AuditLog => ({
-  id: r.id as number,
-  actorUserId: r.actor_user_id as string | null,
-  action: r.action as string,
-  targetType: r.target_type as string,
-  targetId: r.target_id as string,
-  meta: JSON.parse(r.meta_json as string) as Record<string, unknown>,
-  createdAt: r.created_at as string,
-});
-
-const toProject = (r: Row): ProjectRecord => ({
-  key: r.key as string,
-  name: r.name as string,
-  planUrl: r.plan_url as string,
-  planKey: r.plan_key as string,
-  repo: {
-    forge: r.repo_forge as Forge,
-    url: r.repo_url as string,
-    defaultBranch: r.repo_default_branch as string,
-    token: r.repo_token as string | null,
-  },
-  settings: JSON.parse(r.settings_json as string) as Record<string, unknown>,
-  createdAt: r.created_at as string,
-  updatedAt: r.updated_at as string,
-});
-
-export class SqliteGatewayStore implements GatewayStore {
+const toProj = (r: ProjRow): T.ProjectRecord => {
+  const { forge, url, defaultBranch, token, settings_json, ...p } = r;
+  return { ...p, repo: { forge, url, defaultBranch, token }, settings: JSON.parse(settings_json) };
+};
+const addW = (w: string[], a: Arg[], ok: unknown, s: string, ...v: Arg[]) => {
+  if (ok) {
+    w.push(s);
+    a.push(...v);
+  }
+};
+const where = (w: string[]) => (w.length ? `WHERE ${w.join(" AND ")}` : "");
+export class SqliteGatewayStore {
   readonly #db: Database;
   readonly #now: () => Date;
-
-  /** `path` may be ":memory:". */
+  readonly #stmts = new Map<string, ReturnType<Database["prepare"]>>();
+  readonly #tx: ReturnType<Database["transaction"]>;
   constructor(path: string, opts: { now?: () => Date } = {}) {
     this.#now = opts.now ?? (() => new Date());
     this.#db = new Database(path, { create: true, strict: true });
-    this.#db.run("PRAGMA journal_mode = WAL");
-    this.#db.run("PRAGMA foreign_keys = ON");
-    this.#db.run("PRAGMA busy_timeout = 5000");
-    this.#migrate();
-  }
-
-  #migrate(): void {
-    const current = (this.#db.query("PRAGMA user_version").get() as { user_version: number })
+    this.#db.run("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+    const uv = (this.#db.query("PRAGMA user_version").get() as { user_version: number })
       .user_version;
-    for (let v = current; v < MIGRATIONS.length; v++) {
-      this.#db
-        .transaction(() => {
-          this.#db.run(MIGRATIONS[v] as string);
-          this.#db.run(`PRAGMA user_version = ${v + 1}`);
-        })
-        .immediate();
+    for (let v = uv; v < MIGRATIONS.length; v++) {
+      const m = `${MIGRATIONS[v]}; PRAGMA user_version=${v + 1}`;
+      this.#db.transaction(() => this.#db.run(m)).immediate();
     }
+    this.#tx = this.#db.transaction((fn: () => unknown) => fn());
   }
-
-  #ts(): string {
-    return this.#now().toISOString();
+  #q(sql: string) {
+    const s = this.#stmts.get(sql) ?? this.#db.prepare(sql);
+    if (!this.#stmts.has(sql)) this.#stmts.set(sql, s);
+    return s;
   }
-
-  close(): void {
-    this.#db.close();
+  #ts = () => this.#now().toISOString();
+  #chg = (sql: string, ...a: Arg[]) => this.#q(sql).run(...a).changes;
+  #get = <R>(sql: string, ...a: Arg[]) => (this.#q(sql).get(...a) as R | null) ?? null;
+  #must = <R>(sql: string, ...a: Arg[]) => this.#q(sql).get(...a) as R;
+  #uRet = (sql: string, ...a: Arg[]) => this.#must<T.User>(`${sql} RETURNING ${UC}`, ...a);
+  #all = <R>(sql: string, ...a: Arg[]) => this.#q(sql).all(...a) as R[];
+  #map = <I, O>(sql: string, fn: (r: I) => O, ...a: Arg[]) => {
+    const r = this.#get<I>(sql, ...a);
+    return r ? fn(r) : null;
+  };
+  close() {
+    this.#stmts.clear();
+    this.#db.close(false);
   }
-
-  #tx<T>(fn: () => T): T {
-    return this.#db.transaction(fn).immediate();
-  }
-
-  #user(id: string): User | null {
-    const r = this.#db.query("SELECT * FROM users WHERE id = ?").get(id) as Row | null;
-    return r ? toUser(r) : null;
-  }
-
-  getUserById(id: string): User | null {
-    return this.#user(id);
-  }
-
-  listUsers(filter: UserListFilter = {}): UserSummary[] {
-    const where: string[] = [];
-    const args: string[] = [];
-    if (filter.status) {
-      where.push("u.status = ?");
-      args.push(filter.status);
+  transaction = <R>(fn: () => R): R =>
+    this.#db.inTransaction ? fn() : (this.#tx.immediate(fn) as R);
+  getUserById = (id: string) => this.#get<T.User>(`SELECT ${UC} FROM users WHERE id=?`, id);
+  listUsers(f: { status?: T.UserStatus; q?: string } = {}) {
+    const [w, a]: [string[], Arg[]] = [[], []];
+    addW(w, a, f.status, "u.status=?", f.status ?? null);
+    if (f.q) {
+      const q = `%${f.q.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      addW(w, a, 1, Q_LIKE, q, q);
     }
-    if (filter.q) {
-      where.push("(lower(u.email) LIKE ? ESCAPE '\\' OR lower(u.name) LIKE ? ESCAPE '\\')");
-      const like = `%${filter.q.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-      args.push(like, like);
-    }
-    const sql = `SELECT u.*, (SELECT count(*) FROM gateway_tokens t WHERE t.user_id = u.id AND t.revoked_at IS NULL) AS active_tokens
-      FROM users u ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY u.created_at, u.id`;
-    return (this.#db.query(sql).all(...args) as Row[]).map((r) => ({
-      ...toUser(r),
-      activeTokenCount: r.active_tokens as number,
-    }));
+    const cnt = `(SELECT count(*) FROM gateway_tokens t WHERE t.user_id=u.id AND t.revoked_at IS NULL)`;
+    const sql = `SELECT ${UP},${cnt} activeTokenCount FROM users u ${where(w)} ORDER BY u.created_at,u.id`;
+    return this.#all<T.User & { activeTokenCount: number }>(sql, ...a);
   }
-
-  upsertIdentityUser(input: UpsertIdentityInput): User {
-    return this.#tx(() => {
-      const now = this.#ts();
-      const isAdmin = input.adminEmails.includes(input.email.trim().toLowerCase());
-      const found = this.#db
-        .query("SELECT user_id FROM user_identities WHERE provider = ? AND subject = ?")
-        .get(input.provider, input.subject) as { user_id: string } | null;
-      let id: string;
-      if (found) {
-        id = found.user_id;
-        this.#db
-          .query(
-            "UPDATE users SET email = ?, name = ?, last_seen_at = ?, updated_at = ? WHERE id = ?",
-          )
-          .run(input.email, input.name, now, now, id);
-        if (isAdmin)
-          this.#db
-            .query("UPDATE users SET role = 'admin' WHERE id = ? AND role != 'admin'")
-            .run(id);
-      } else {
-        id = randomUUID();
-        this.#db
-          .query(
-            "INSERT INTO users (id, email, name, role, status, created_at, updated_at, last_seen_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)",
-          )
-          .run(id, input.email, input.name, isAdmin ? "admin" : "member", now, now, now);
-        this.#db
-          .query(
-            "INSERT INTO user_identities (provider, subject, user_id, created_at) VALUES (?, ?, ?, ?)",
-          )
-          .run(input.provider, input.subject, id, now);
+  upsertIdentityUser(i: IdIn): T.User {
+    return this.transaction(() => {
+      const [now, adm] = [this.#ts(), i.adminEmails.includes(i.email.trim().toLowerCase())];
+      const fSql = `SELECT ${UP} FROM user_identities x JOIN users u ON u.id=x.user_id WHERE x.provider=? AND x.subject=?`;
+      const prev = this.#get<T.User>(fSql, i.provider, i.subject);
+      if (prev) {
+        const uSql = `UPDATE users SET email=?,name=?,role=?,last_seen_at=?,updated_at=? WHERE id=?`;
+        return this.#uRet(uSql, i.email, i.name, adm ? "admin" : prev.role, now, now, prev.id);
       }
-      return this.#user(id) as User;
+      const [id, role] = [randomUUID(), (adm ? "admin" : "member") as T.Role];
+      const v: Arg[] = [id, i.email, i.name, role, now, now, now];
+      const u = this.#uRet("INSERT INTO users VALUES (?,?,?,?,'active',?,?,?)", ...v);
+      this.#chg("INSERT INTO user_identities VALUES (?,?,?,?)", i.provider, i.subject, id, now);
+      return u;
     });
   }
-
-  #activeAdminCount(): number {
-    return (
-      this.#db
-        .query("SELECT count(*) AS n FROM users WHERE role = 'admin' AND status = 'active'")
-        .get() as { n: number }
-    ).n;
+  #guardUser(uid: string, checkLastAdmin: boolean): T.User | T.GuardError {
+    const u = this.getUserById(uid);
+    if (!u) return "not_found";
+    if (!checkLastAdmin || u.role !== "admin" || u.status !== "active") return u;
+    const sql = "SELECT count(*) n FROM users WHERE role='admin' AND status='active'";
+    return (this.#get<{ n: number }>(sql)?.n ?? 0) <= 1 ? "last_admin" : u;
   }
-
-  #revokeUserSessions(userId: string, now: string): number {
-    return this.#db
-      .query("UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
-      .run(now, userId).changes;
-  }
-
-  #revokeUserTokens(userId: string, now: string): number {
-    return this.#db
-      .query("UPDATE gateway_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
-      .run(now, userId).changes;
-  }
-
-  setUserStatus(userId: string, status: UserStatus): DisableUserCascadeResult | GuardError {
-    return this.#tx(() => {
-      const user = this.#user(userId);
-      if (!user) return "not_found";
-      const now = this.#ts();
-      if (status === "disabled") {
-        if (user.role === "admin" && user.status === "active" && this.#activeAdminCount() <= 1)
-          return "last_admin";
-        this.#db
-          .query("UPDATE users SET status = 'disabled', updated_at = ? WHERE id = ?")
-          .run(now, userId);
-        return {
-          user: this.#user(userId) as User,
-          revokedSessions: this.#revokeUserSessions(userId, now),
-          revokedTokens: this.#revokeUserTokens(userId, now),
-        };
-      }
-      this.#db
-        .query("UPDATE users SET status = 'active', updated_at = ? WHERE id = ?")
-        .run(now, userId);
-      return { user: this.#user(userId) as User, revokedSessions: 0, revokedTokens: 0 };
+  setUserStatus(uid: string, status: T.UserStatus) {
+    return this.transaction(() => {
+      const g = this.#guardUser(uid, status === "disabled");
+      if (typeof g === "string") return g;
+      const [now, uSql] = [this.#ts(), "UPDATE users SET status=?,updated_at=? WHERE id=?"];
+      const user = this.#uRet(uSql, status, now, uid);
+      const revokedSessions = status === "disabled" ? this.revokeUserSessions(uid, now) : 0;
+      const revokedTokens = status === "disabled" ? this.revokeUserGatewayTokens(uid, now) : 0;
+      return { user, revokedSessions, revokedTokens };
     });
   }
-
-  setUserRole(userId: string, role: Role): User | GuardError {
-    return this.#tx(() => {
-      const user = this.#user(userId);
-      if (!user) return "not_found";
-      if (
-        role === "member" &&
-        user.role === "admin" &&
-        user.status === "active" &&
-        this.#activeAdminCount() <= 1
-      ) {
-        return "last_admin";
-      }
-      this.#db
-        .query("UPDATE users SET role = ?, updated_at = ? WHERE id = ?")
-        .run(role, this.#ts(), userId);
-      return this.#user(userId) as User;
+  setUserRole(uid: string, role: T.Role): T.User | T.GuardError {
+    return this.transaction(() => {
+      const g = this.#guardUser(uid, role === "member");
+      return typeof g === "string"
+        ? g
+        : this.#uRet("UPDATE users SET role=?,updated_at=? WHERE id=?", role, this.#ts(), uid);
     });
   }
-
-  #insertSession(input: {
-    userId: string;
-    refreshTokenHash: string;
-    expiresAt: string;
-    familyId?: string;
-  }): AuthSession {
-    const id = randomUUID();
-    this.#db
-      .query(
-        "INSERT INTO auth_sessions (id, user_id, family_id, refresh_token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      )
-      .run(
-        id,
-        input.userId,
-        input.familyId ?? randomUUID(),
-        input.refreshTokenHash,
-        input.expiresAt,
-        this.#ts(),
-      );
-    return toSession(this.#db.query("SELECT * FROM auth_sessions WHERE id = ?").get(id) as Row);
+  #putSess(uid: string, h: string, exp: string, now: string, fam: string = randomUUID()) {
+    const sql = `INSERT INTO auth_sessions VALUES (?,?,?,?,?,NULL,NULL,?) RETURNING ${SC}`;
+    return this.#must<T.AuthSession>(sql, randomUUID(), uid, fam, h, exp, now);
   }
-
-  createSession(input: {
-    userId: string;
-    refreshTokenHash: string;
-    expiresAt: string;
-    familyId?: string;
-  }): AuthSession {
-    return this.#tx(() => this.#insertSession(input));
+  createSession(i: SessIn) {
+    const { userId, refreshTokenHash: h, expiresAt, familyId } = i;
+    return this.transaction(() => this.#putSess(userId, h, expiresAt, this.#ts(), familyId));
   }
-
-  getSessionByHash(hash: string): AuthSession | null {
-    const r = this.#db
-      .query("SELECT * FROM auth_sessions WHERE refresh_token_hash = ?")
-      .get(hash) as Row | null;
-    return r ? toSession(r) : null;
-  }
-
-  #revokeFamily(familyId: string, now: string): number {
-    return this.#db
-      .query("UPDATE auth_sessions SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL")
-      .run(now, familyId).changes;
-  }
-
-  rotateRefreshSession(input: {
-    refreshTokenHash: string;
-    newRefreshTokenHash: string;
-    newExpiresAt: string;
-  }): RotateRefreshResult {
-    return this.#tx((): RotateRefreshResult => {
-      const old = this.getSessionByHash(input.refreshTokenHash);
-      const now = this.#ts();
+  getSessionByHash = (h: string) =>
+    this.#get<T.AuthSession>(`SELECT ${SC} FROM auth_sessions WHERE refresh_token_hash=?`, h);
+  rotateRefreshSession(i: RotIn): T.RotateRefreshResult {
+    return this.transaction((): T.RotateRefreshResult => {
+      const [old, now] = [this.getSessionByHash(i.refreshTokenHash), this.#ts()];
       if (!old || old.revokedAt !== null || old.expiresAt <= now)
         return { ok: false, reason: "invalid" };
       if (old.rotatedAt !== null) {
-        this.#revokeFamily(old.familyId, now);
-        this.addAuditLog({
-          actorUserId: old.userId,
-          action: "session.replay_revoked",
-          targetType: "auth_session_family",
-          targetId: old.familyId,
-        });
+        this.#chg(`${REV_S}family_id=? AND revoked_at IS NULL`, now, old.familyId);
+        const a = { actorUserId: old.userId, action: "session.replay_revoked" };
+        this.addAuditLog({ ...a, targetType: "auth_session_family", targetId: old.familyId });
         return { ok: false, reason: "replay" };
       }
-      const user = this.#user(old.userId);
-      if (user?.status !== "active") {
-        this.#revokeFamily(old.familyId, now);
+      const u = this.getUserById(old.userId);
+      if (u?.status !== "active") {
+        this.#chg(`${REV_S}family_id=? AND revoked_at IS NULL`, now, old.familyId);
         return { ok: false, reason: "user_inactive" };
       }
-      this.#db.query("UPDATE auth_sessions SET rotated_at = ? WHERE id = ?").run(now, old.id);
-      const session = this.#insertSession({
-        userId: old.userId,
-        familyId: old.familyId,
-        refreshTokenHash: input.newRefreshTokenHash,
-        expiresAt: input.newExpiresAt,
-      });
-      this.#db.query("UPDATE users SET last_seen_at = ? WHERE id = ?").run(now, user.id);
+      this.#chg("UPDATE auth_sessions SET rotated_at=? WHERE id=?", now, old.id);
+      const { userId, familyId } = old;
+      const session = this.#putSess(userId, i.newRefreshTokenHash, i.newExpiresAt, now, familyId);
+      const user = this.#uRet("UPDATE users SET last_seen_at=? WHERE id=?", now, u.id);
       return { ok: true, user, session };
     });
   }
-
-  revokeSessionByHash(hash: string): AuthSession | null {
-    return this.#tx(() => {
-      const s = this.getSessionByHash(hash);
-      if (!s) return null;
-      if (s.revokedAt === null) {
-        this.#db
-          .query("UPDATE auth_sessions SET revoked_at = ? WHERE id = ?")
-          .run(this.#ts(), s.id);
-      }
+  revokeSessionByHash(h: string) {
+    return this.transaction(() => {
+      const s = this.getSessionByHash(h);
+      if (s && s.revokedAt === null) this.#chg(`${REV_S}id=?`, this.#ts(), s.id);
       return s;
     });
   }
-
-  revokeUserSessions(userId: string): number {
-    return this.#tx(() => this.#revokeUserSessions(userId, this.#ts()));
-  }
-
-  mintGatewayTokenReplacingLabel(input: {
-    userId: string;
-    label: string;
-    tokenHash: string;
-    scopes: string[];
-  }) {
-    return this.#tx(() => {
-      const now = this.#ts();
-      const isExecutorScoped = (scopes: readonly string[]): boolean =>
-        scopes.some((s) => s.trim().toLowerCase().startsWith("loop:"));
-      const targetIsExecutor = isExecutorScoped(input.scopes);
-      const existing = this.#db
-        .query(
-          "SELECT id, scopes_json FROM gateway_tokens WHERE user_id = ? AND label = ? AND revoked_at IS NULL",
-        )
-        .all(input.userId, input.label) as { id: number; scopes_json: string }[];
+  revokeUserSessions = (uid: string, now = this.#ts()) =>
+    this.#chg(`${REV_S}user_id=? AND revoked_at IS NULL`, now, uid);
+  mintGatewayTokenReplacingLabel(i: MintIn) {
+    return this.transaction(() => {
+      const [now, label, exec] = [this.#ts(), i.label.trim(), isExec(i.scopes)];
+      const fSql = `SELECT id,scopes_json FROM gateway_tokens WHERE user_id=? AND label=? AND revoked_at IS NULL`;
       let revokedCount = 0;
-      for (const row of existing) {
-        const rowScopes = JSON.parse(row.scopes_json) as string[];
-        if (isExecutorScoped(rowScopes) !== targetIsExecutor) continue;
-        revokedCount += this.#db
-          .query("UPDATE gateway_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
-          .run(now, row.id).changes;
-      }
-      const res = this.#db
-        .query(
-          "INSERT INTO gateway_tokens (user_id, label, token_hash, scopes_json, created_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .run(input.userId, input.label, input.tokenHash, JSON.stringify(input.scopes), now);
-      return {
-        token: this.getGatewayToken(Number(res.lastInsertRowid)) as GatewayTokenRecord,
-        revokedCount,
-      };
+      for (const r of this.#all<{ id: number; scopes_json: string }>(fSql, i.userId, label))
+        if (isExec(JSON.parse(r.scopes_json) as string[]) === exec)
+          revokedCount += this.#chg(`${REV_T}id=? AND revoked_at IS NULL`, now, r.id);
+      const ins = `INSERT INTO gateway_tokens VALUES (NULL,?,?,?,?,?,NULL,NULL) RETURNING ${GC}`;
+      const v: Arg[] = [i.userId, label, i.tokenHash, JSON.stringify(i.scopes), now];
+      return { token: toTok(this.#must<TokRow>(ins, ...v)), revokedCount };
     });
   }
-
-  getGatewayTokenByHash(hash: string): GatewayTokenRecord | null {
-    const r = this.#db
-      .query("SELECT * FROM gateway_tokens WHERE token_hash = ?")
-      .get(hash) as Row | null;
-    return r ? toToken(r) : null;
+  getGatewayTokenByHash = (h: string) =>
+    this.#map(`SELECT ${GC} FROM gateway_tokens WHERE token_hash=?`, toTok, h);
+  getGatewayToken = (id: number) =>
+    this.#map(`SELECT ${GC} FROM gateway_tokens WHERE id=?`, toTok, id);
+  touchGatewayToken = (id: number) =>
+    void this.#chg("UPDATE gateway_tokens SET last_used_at=? WHERE id=?", this.#ts(), id);
+  getGatewayTokenAuthByHash(hash: string) {
+    const r = this.#get<T.User & TokRow & { tid: number; tca: string }>(AUTH_SQL, hash);
+    if (!r) return null;
+    const { tid, userId, label, tokenHash, scopes_json, tca, lastUsedAt, revokedAt, ...user } = r;
+    const t0 = { id: tid, userId, label, tokenHash, scopes_json, createdAt: tca };
+    return { token: toTok({ ...t0, lastUsedAt, revokedAt }), user };
   }
-
-  getGatewayToken(id: number): GatewayTokenRecord | null {
-    const r = this.#db.query("SELECT * FROM gateway_tokens WHERE id = ?").get(id) as Row | null;
-    return r ? toToken(r) : null;
+  listGatewayTokens(f: { userId?: string; includeRevoked?: boolean } = {}) {
+    const [w, a]: [string[], Arg[]] = [[], []];
+    addW(w, a, f.userId, "user_id=?", f.userId ?? null);
+    if (!f.includeRevoked) w.push("revoked_at IS NULL");
+    const sql = `SELECT ${GC} FROM gateway_tokens ${where(w)} ORDER BY id`;
+    return this.#all<TokRow>(sql, ...a).map(toTok);
   }
-
-  touchGatewayToken(id: number): void {
-    this.#db.query("UPDATE gateway_tokens SET last_used_at = ? WHERE id = ?").run(this.#ts(), id);
+  listExecutorTokens(inc = false) {
+    const mapRow = (r: TokRow & Owner) => {
+      const { ownerEmail, ownerRole, ownerStatus, ...t } = r;
+      return { ...toTok(t), ownerEmail, ownerRole, ownerStatus };
+    };
+    return this.#all<TokRow & Owner>(EXEC_SQL, inc ? 1 : 0)
+      .map(mapRow)
+      .filter((t) => t.scopes.includes("loop:executor"));
   }
-
-  listGatewayTokens(filter: TokenListFilter = {}): GatewayTokenRecord[] {
-    const where: string[] = [];
-    const args: string[] = [];
-    if (filter.userId) {
-      where.push("user_id = ?");
-      args.push(filter.userId);
+  revokeGatewayToken = (id: number, uid?: string) =>
+    (uid === undefined
+      ? this.#chg(`${REV_T}id=? AND revoked_at IS NULL`, this.#ts(), id)
+      : this.#chg(`${REV_T}id=? AND user_id=? AND revoked_at IS NULL`, this.#ts(), id, uid)) > 0;
+  revokeUserGatewayTokens = (uid: string, now = this.#ts()) =>
+    this.#chg(`${REV_T}user_id=? AND revoked_at IS NULL`, now, uid);
+  addAuditLog(i: T.AuditInput) {
+    const meta = JSON.stringify(i.meta ?? {});
+    const v: Arg[] = [i.actorUserId, i.action, i.targetType, i.targetId, meta, this.#ts()];
+    this.#chg("INSERT INTO audit_logs VALUES (NULL,?,?,?,?,?,?)", ...v);
+  }
+  listProjects = () => this.#all<ProjRow>(`SELECT ${PC} FROM projects ORDER BY key`).map(toProj);
+  getProject = (k: string) => this.#map(`SELECT ${PC} FROM projects WHERE key=?`, toProj, k);
+  #projCols(i: T.ProjectInput): Arg[] {
+    const { forge, url, defaultBranch: br, token } = i.repo;
+    return [i.name, i.planUrl, i.planKey, forge, url, br, token, JSON.stringify(i.settings)];
+  }
+  createProject(i: T.ProjectInput) {
+    const sql = `INSERT OR IGNORE INTO projects VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING ${PC}`;
+    const now = this.#ts();
+    return this.#map(sql, toProj, i.key, ...this.#projCols(i), now, now) ?? ("exists" as const);
+  }
+  updateProject = (i: T.ProjectInput) =>
+    this.#map(UPD_PROJ, toProj, ...this.#projCols(i), this.#ts(), i.key) ?? ("not_found" as const);
+  deleteProject = (k: string) => this.#chg("DELETE FROM projects WHERE key=?", k) > 0;
+  listProjectMembers(k: string) {
+    const sql = `SELECT user_id userId,created_at addedAt FROM project_members WHERE project_key=? ORDER BY created_at,user_id`;
+    return this.#all<{ userId: string; addedAt: string }>(sql, k);
+  }
+  listProjectMemberDetails(key?: string) {
+    const sql = `${MEM_BASE}${key === undefined ? "" : " WHERE pm.project_key=?"} ORDER BY pm.created_at,pm.user_id`;
+    const args = key === undefined ? [] : [key];
+    const out = new Map<string, T.ProjectMemberDetail[]>();
+    for (const { k, userId, email, name } of this.#all<T.ProjectMemberDetail & { k: string }>(
+      sql,
+      ...args,
+    )) {
+      const list = out.get(k) ?? [];
+      if (!list.length) out.set(k, list);
+      list.push({ userId, email, name });
     }
-    if (!filter.includeRevoked) where.push("revoked_at IS NULL");
-    const sql = `SELECT * FROM gateway_tokens ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id`;
-    return (this.#db.query(sql).all(...args) as Row[]).map(toToken);
+    return out;
   }
-
-  revokeGatewayToken(id: number, userId?: string): boolean {
-    return this.#tx(() => {
-      const t = this.getGatewayToken(id);
-      if (!t || t.revokedAt !== null || (userId !== undefined && t.userId !== userId)) return false;
-      this.#db.query("UPDATE gateway_tokens SET revoked_at = ? WHERE id = ?").run(this.#ts(), id);
-      return true;
+  addProjectMember(k: string, uid: string) {
+    return this.transaction(() => {
+      if (!this.getProject(k)) return "project_not_found" as const;
+      if (!this.getUserById(uid)) return "user_not_found" as const;
+      this.#chg("INSERT OR IGNORE INTO project_members VALUES (?,?,?)", k, uid, this.#ts());
+      return "ok" as const;
     });
   }
-
-  revokeUserGatewayTokens(userId: string): number {
-    return this.#tx(() => this.#revokeUserTokens(userId, this.#ts()));
+  removeProjectMember = (k: string, uid: string) =>
+    this.#chg("DELETE FROM project_members WHERE project_key=? AND user_id=?", k, uid) > 0;
+  listProjectKeysOfMember(uid: string) {
+    const sql = "SELECT project_key k FROM project_members WHERE user_id=? ORDER BY project_key";
+    return this.#all<{ k: string }>(sql, uid).map((r) => r.k);
   }
-
-  addAuditLog(input: {
-    actorUserId: string | null;
-    action: string;
-    targetType: string;
-    targetId: string;
-    meta?: Record<string, unknown>;
-  }): void {
-    this.#db
-      .query(
-        "INSERT INTO audit_logs (actor_user_id, action, target_type, target_id, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      )
-      .run(
-        input.actorUserId,
-        input.action,
-        input.targetType,
-        input.targetId,
-        JSON.stringify(input.meta ?? {}),
-        this.#ts(),
-      );
-  }
-
-  listProjects(): ProjectRecord[] {
-    return (this.#db.query("SELECT * FROM projects ORDER BY key").all() as Row[]).map(toProject);
-  }
-
-  getProject(key: string): ProjectRecord | null {
-    const row = this.#db.query("SELECT * FROM projects WHERE key = ?").get(key) as Row | null;
-    return row ? toProject(row) : null;
-  }
-
-  createProject(input: ProjectInput): ProjectRecord | "exists" {
-    return this.#tx(() => {
-      if (this.getProject(input.key) !== null) return "exists";
-      const now = this.#ts();
-      this.#db
-        .query(
-          `INSERT INTO projects (key, name, plan_url, plan_key, repo_forge, repo_url, repo_default_branch, repo_token,
-             settings_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          input.key,
-          input.name,
-          input.planUrl,
-          input.planKey,
-          input.repo.forge,
-          input.repo.url,
-          input.repo.defaultBranch,
-          input.repo.token,
-          JSON.stringify(input.settings),
-          now,
-          now,
-        );
-      return this.getProject(input.key) as ProjectRecord;
-    });
-  }
-
-  updateProject(input: ProjectInput): ProjectRecord | "not_found" {
-    const changed = this.#db
-      .query(
-        `UPDATE projects SET name = ?, plan_url = ?, plan_key = ?, repo_forge = ?, repo_url = ?, repo_default_branch = ?,
-           repo_token = ?, settings_json = ?, updated_at = ? WHERE key = ?`,
-      )
-      .run(
-        input.name,
-        input.planUrl,
-        input.planKey,
-        input.repo.forge,
-        input.repo.url,
-        input.repo.defaultBranch,
-        input.repo.token,
-        JSON.stringify(input.settings),
-        this.#ts(),
-        input.key,
-      ).changes;
-    return changed === 0 ? "not_found" : (this.getProject(input.key) as ProjectRecord);
-  }
-
-  deleteProject(key: string): boolean {
-    return this.#db.query("DELETE FROM projects WHERE key = ?").run(key).changes > 0;
-  }
-
-  listProjectMembers(key: string): ProjectMember[] {
-    return (
-      this.#db
-        .query(
-          "SELECT user_id, created_at FROM project_members WHERE project_key = ? ORDER BY created_at, user_id",
-        )
-        .all(key) as Row[]
-    ).map((r) => ({ userId: r.user_id as string, addedAt: r.created_at as string }));
-  }
-
-  addProjectMember(key: string, userId: string): "ok" | "project_not_found" | "user_not_found" {
-    return this.#tx(() => {
-      if (this.getProject(key) === null) return "project_not_found";
-      if (this.#user(userId) === null) return "user_not_found";
-      this.#db
-        .query(
-          "INSERT OR IGNORE INTO project_members (project_key, user_id, created_at) VALUES (?, ?, ?)",
-        )
-        .run(key, userId, this.#ts());
-      return "ok";
-    });
-  }
-
-  removeProjectMember(key: string, userId: string): boolean {
-    return (
-      this.#db
-        .query("DELETE FROM project_members WHERE project_key = ? AND user_id = ?")
-        .run(key, userId).changes > 0
-    );
-  }
-
-  listProjectKeysOfMember(userId: string): string[] {
-    return (
-      this.#db
-        .query("SELECT project_key FROM project_members WHERE user_id = ? ORDER BY project_key")
-        .all(userId) as Row[]
-    ).map((r) => r.project_key as string);
-  }
-
-  listAuditLogs(filter: AuditFilter = {}): AuditLog[] {
-    const where: string[] = [];
-    const args: string[] = [];
-    if (filter.userId) {
-      where.push("(actor_user_id = ? OR (target_type = 'user' AND target_id = ?))");
-      args.push(filter.userId, filter.userId);
-    }
-    if (filter.action) {
-      where.push("action = ?");
-      args.push(filter.action);
-    }
-    const limit = Math.min(Math.max(Math.trunc(filter.limit ?? 50), 1), 200);
-    const sql = `SELECT * FROM audit_logs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id DESC LIMIT ${limit}`;
-    return (this.#db.query(sql).all(...args) as Row[]).map(toAudit);
+  listAuditLogs(f: { userId?: string; action?: string; limit?: number } = {}): T.AuditLog[] {
+    const [w, a]: [string[], Arg[]] = [[], []];
+    const uid = f.userId ?? null;
+    addW(w, a, f.userId, "(actor_user_id=? OR (target_type='user' AND target_id=?))", uid, uid);
+    addW(w, a, f.action, "action=?", f.action ?? null);
+    a.push(Math.min(Math.max(Math.trunc(f.limit ?? 50), 1), 200));
+    const sql = `SELECT ${AC} FROM audit_logs ${where(w)} ORDER BY id DESC LIMIT ?`;
+    type ARow = Omit<T.AuditLog, "meta"> & { meta_json: string };
+    return this.#all<ARow>(sql, ...a).map(({ meta_json, ...r }) => ({
+      ...r,
+      meta: JSON.parse(meta_json),
+    }));
   }
 }

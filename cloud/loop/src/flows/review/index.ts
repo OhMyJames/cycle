@@ -1,47 +1,12 @@
-// The review task (CYC-540): one read-only review of one commit of one pull request, whoever asked for it. It
-// delivers a conclusion bound to that commit and decides nothing else: the dev flow and the flow for pull requests a
-// person opened both call it and act on the conclusion themselves.
-
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ReviewTask } from "../../db/store.ts";
-import { branchOf, type FlowHost, NetworkWait, tail } from "../../engine/flow.ts";
+import * as F from "../../engine/flow.ts";
 import type { At } from "../../ports/forge.ts";
 import { countedCiChecks, renderReviewComment } from "../../pr.ts";
-import {
-  listsWhatWasChecked,
-  parseReviewVerdict,
-  type ReviewContext,
-  type ReviewVerdict,
-  reviewContextBrief,
-} from "../../prompts/index.ts";
+import type { ReviewContext, ReviewVerdict } from "../../prompts/index.ts";
+import * as P from "../../prompts/index.ts";
 import { sessionAgent } from "../../roles.ts";
-
-export type ReviewInput = {
-  repo: string;
-  pr: number;
-  /** The commit to review: the conclusion belongs to it and to no other. */
-  headSha: string;
-  /** The pull request for `gh`: its URL or number. */
-  prRef: string;
-  /** The key the task's events, network waits and comment files go under. */
-  key: string;
-  /** `dev:<run key>` or `pr`. */
-  origin: string;
-  /** The worktree that holds `headSha`; absent for a pull request of a person, whose branch is fetched first. */
-  worktree?: string;
-  /** For a pull request of a person: its head branch on the repository. */
-  branch?: string;
-  context: ReviewContext;
-  /** The comment for a conclusion, when the caller has more to say than the default. */
-  render?: (what: RenderInput) => string;
-  /** False when the caller writes the comment itself (with `commentOnce`), for example to put a note of its own in it. */
-  comment?: boolean;
-  /** True when the caller has seen CI green on this commit itself, so GitHub is not asked again. */
-  ciKnownGreen?: boolean;
-  /** The checks actually counted when `ciKnownGreen` is true. */
-  ciChecks?: readonly string[];
-};
 
 export type RenderInput = {
   verdict?: ReviewVerdict;
@@ -49,314 +14,268 @@ export type RenderInput = {
   sessionId: string | null;
   ciChecks: readonly string[];
 };
-
+export type ReviewInput = {
+  repo: string;
+  pr: number;
+  headSha: string;
+  prRef: string;
+  key: string;
+  origin: string;
+  worktree?: string;
+  branch?: string;
+  context: ReviewContext;
+  render?: (what: RenderInput) => string;
+  comment?: boolean;
+  ciKnownGreen?: boolean;
+  ciChecks?: readonly string[];
+};
 export type ReviewConclusion = {
   decision: "merge" | "reject" | "escalate" | "system_error";
   verdict: ReviewVerdict | null;
-  /** The reason, when `decision` is `system_error`. */
   reason: string | null;
-  /** The session id of every attempt, the last last. */
   sessions: string[];
-  /** How many attempts this call made (a failed attempt may have opened no session). */
   attempts: number;
-  /** False when the comment could not be written to the pull request. */
   commented: boolean;
   commentError: string | null;
 };
-
 export type ReviewResult =
   | {
       kind: "concluded";
       headSha: string;
       conclusion: ReviewConclusion;
-      /** True when this call read CI on the commit and found it green (not when the conclusion was kept from before). */
       ciReadGreen: boolean;
-      /** Every CI check counted for this commit (from the CI status read, or caller's `ciChecks`, or config fallback). */
       ciChecks: string[];
     }
-  /** CI is not green on this commit, so no session was opened. */
   | { kind: "ci_not_green"; reason: string; state: string }
-  /** CI or the branch could not be read now; nothing is concluded, and asking again is fine. */
   | { kind: "unavailable"; reason: string }
-  /** Another caller holds the task. */
   | { kind: "busy" };
 
-const at = (h: FlowHost, cwd: string): At => ({ cwd, timeoutMs: h.d.config.commandTimeoutMs });
+type Target = Pick<ReviewInput, "repo" | "pr" | "headSha" | "prRef" | "key">;
+const at = (h: F.FlowHost, cwd: string): At => ({ cwd, timeoutMs: h.d.config.commandTimeoutMs });
+function net<R extends { ok: boolean }>(
+  h: F.FlowHost,
+  key: string,
+  cmd: string,
+  fn: () => Promise<R>,
+) {
+  return h.net(key, cmd, fn, (r) =>
+    r.ok ? undefined : String((r as { error?: unknown }).error ?? ""),
+  );
+}
 
-const asConclusion = (task: ReviewTask): ReviewConclusion => {
-  const decision = (task.decision ?? "system_error") as ReviewConclusion["decision"];
-  const stored = (task.verdict ?? null) as (ReviewVerdict & { systemError?: string }) | null;
-  return {
-    decision,
-    verdict: decision === "system_error" ? null : stored,
-    reason: decision === "system_error" ? (stored?.systemError ?? null) : null,
-    sessions: task.sessions,
-    attempts: task.sessions.length,
-    commented: true,
-    commentError: null,
-  };
-};
-
-/**
- * Posts `body` on the pull request once for "<commit>:<what>": the task's own comment, or one more the caller makes
- * about the same commit (the dev flow's path-floor note). A second ask for the same entry does nothing.
- */
 export async function commentOnce(
-  h: FlowHost,
-  input: Pick<ReviewInput, "repo" | "pr" | "headSha" | "prRef" | "key">,
+  h: F.FlowHost,
+  t: Target,
   cwd: string,
   what: string,
   body: string,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const { store, config } = h.d;
-  const entry = `${input.headSha}:${what}`;
-  const task = store.transaction((tx) => tx.findReviewTask(input.repo, input.pr, input.headSha));
-  if (task === undefined || task.commented.includes(entry)) return { ok: true };
-  const give = (error: string) => ({ ok: false as const, error });
+) {
+  const { store, config, forge } = h.d;
+  const entry = `${t.headSha}:${what}`;
+  const task = store.transaction((tx) => tx.findReviewTask(t.repo, t.pr, t.headSha));
+  if (!task || task.commented.includes(entry)) return { ok: true as const };
   try {
-    const dir = join(config.stateDir, "runs", input.key.replace(/[^A-Za-z0-9._-]/g, "_"));
+    const dir = join(config.stateDir, "runs", t.key.replace(/[^A-Za-z0-9._-]/g, "_"));
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const path = join(dir, "review-comment.md");
     await writeFile(path, body, { mode: 0o600 });
-    const posted = await h.net(
-      input.key,
-      "gh pr comment",
-      () => h.d.forge.comment(at(h, cwd), input.prRef, path),
-      (r) => (r.ok ? undefined : r.error),
+    const posted = await net(h, t.key, "gh pr comment", () =>
+      forge.comment(at(h, cwd), t.prRef, path),
     );
-    if (!posted.ok) return give(posted.error);
-    // Marked once it is on the pull request: a failed post is tried again at the next entry.
+    if (!posted.ok) return { ok: false as const, error: posted.error };
     store.transaction((tx) => tx.markReviewCommented(task.id, entry));
-    return { ok: true };
-  } catch (error) {
-    // A network wait belongs to the engine: it parks the run and comes back.
-    if (error instanceof NetworkWait) throw error;
-    return give(error instanceof Error ? error.message : String(error));
+    return { ok: true as const };
+  } catch (err) {
+    if (err instanceof F.NetworkWait) throw err;
+    return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
-export async function reviewTask(h: FlowHost, input: ReviewInput): Promise<ReviewResult> {
-  const { config, store } = h.d;
+export async function reviewTask(h: F.FlowHost, input: ReviewInput): Promise<ReviewResult> {
+  const { config, store, workspace, forge, sessions } = h.d;
   const { repo, pr, headSha, key } = input;
   let task = store.transaction((tx) => tx.reviewTask(repo, pr, headSha, input.origin));
-  // A ticket sent back by a person after an escalation is reviewed again on the same commit, with a fresh conclusion.
-  if (task.status === "done" && task.decision === "escalate" && input.origin.startsWith("dev:")) {
+  const lastRev = store.eventsOfKinds(["review_decided", "review_done"], key).at(-1)?.kind;
+  if (
+    task.status === "done" &&
+    task.decision === "escalate" &&
+    input.origin.startsWith("dev:") &&
+    lastRev === "review_done"
+  ) {
     const id = task.id;
-    store.transaction((tx) => tx.reopenReviewTask(id));
-    task = store.transaction((tx) => tx.reviewTask(repo, pr, headSha, input.origin));
+    task = store.transaction((tx) => {
+      tx.reopenReviewTask(id);
+      return tx.reviewTask(repo, pr, headSha, input.origin);
+    });
   }
-
-  // The cwd of the commands on GitHub: the worktree when there is one, the main checkout otherwise.
-  const cwd = input.worktree ?? config.repoRoot;
-
+  const [cwd, issueKey] = [
+    input.worktree ?? config.repoRoot,
+    input.context.kind === "ticket" ? input.context.issue.key : `PR #${pr}`,
+  ];
   const render =
     input.render ??
     ((r: RenderInput) =>
-      renderReviewComment({
-        issueKey: input.context.kind === "ticket" ? input.context.issue.key : `PR #${pr}`,
-        ciChecks: r.ciChecks,
-        ciGreen: true,
-        sessionId: r.sessionId,
-        verdict: r.verdict,
-        systemError: r.systemError ?? null,
-      }));
-
-  let ciReadGreen = false;
-  let countedChecks: string[] =
-    input.ciChecks !== undefined && input.ciChecks.length > 0
-      ? [...input.ciChecks]
-      : [...config.ciChecks];
-  const finish = async (t: ReviewTask, live?: ReviewConclusion): Promise<ReviewResult> => {
-    const c = live ?? asConclusion(t);
-    const lastSession = t.sessions.at(-1) ?? null;
-    const body = render({
-      ...(c.verdict !== null ? { verdict: c.verdict } : {}),
-      ...(c.decision === "system_error"
-        ? {
-            systemError: {
-              reason: c.reason ?? "评审会话未给出有效结论。",
-              attempts: c.attempts,
-            },
-          }
-        : {}),
-      sessionId: lastSession,
-      ciChecks: countedChecks,
-    });
-    const posted =
+      renderReviewComment({ issueKey, ciGreen: true, ...r, systemError: r.systemError ?? null }));
+  let [ciReadGreen, countedChecks] = [
+    false,
+    input.ciChecks?.length ? [...input.ciChecks] : [...config.ciChecks],
+  ];
+  async function finish(
+    t: ReviewTask,
+    sys?: { reason: string; attempts: number },
+  ): Promise<ReviewResult> {
+    const decision = (
+      sys ? "system_error" : (t.decision ?? "system_error")
+    ) as ReviewConclusion["decision"];
+    const stored = (t.verdict ?? null) as (ReviewVerdict & { systemError?: string }) | null;
+    const isErr = decision === "system_error";
+    const [verdict, attempts] = [isErr ? null : stored, sys?.attempts ?? t.sessions.length];
+    const reason = sys?.reason ?? (isErr ? (stored?.systemError ?? null) : null);
+    const rIn: RenderInput = { sessionId: t.sessions.at(-1) ?? null, ciChecks: countedChecks };
+    if (verdict) rIn.verdict = verdict;
+    if (isErr) rIn.systemError = { reason: reason ?? "评审会话未给出有效结论。", attempts };
+    const p =
       input.comment === false
-        ? ({ ok: true } as const)
-        : await commentOnce(h, input, cwd, c.decision, body);
-    return {
-      kind: "concluded",
-      headSha,
-      ciReadGreen,
-      ciChecks: countedChecks,
-      conclusion: {
-        ...c,
-        commented: posted.ok,
-        commentError: posted.ok ? null : posted.error,
-      },
+        ? { ok: true as const }
+        : await commentOnce(h, input, cwd, decision, render(rIn));
+    const conclusion: ReviewConclusion = {
+      decision,
+      verdict,
+      reason,
+      sessions: t.sessions,
+      attempts,
+      commented: p.ok,
+      commentError: p.ok ? null : p.error,
     };
-  };
-
-  // Reviewed already: the same conclusion, whoever asks again.
+    return { kind: "concluded", headSha, ciReadGreen, ciChecks: countedChecks, conclusion };
+  }
+  const unavail = (msg: string, raw: string): ReviewResult => ({
+    kind: "unavailable",
+    reason: `${msg}：${F.tail(raw)}`,
+  });
   if (task.status === "done") return finish(task);
-
-  // CI first: a commit whose required checks are not all green is not reviewed.
   if (input.ciKnownGreen !== true) {
-    const read = await h.net(
-      key,
-      "gh pr view",
-      () => h.d.forge.ciStatus(at(h, cwd), input.prRef, headSha, config.ciChecks),
-      (r) => (r.ok ? undefined : r.error),
+    const read = await net(h, key, "gh pr view", () =>
+      forge.ciStatus(at(h, cwd), input.prRef, headSha, config.ciChecks),
     );
-    if (!read.ok) {
-      return { kind: "unavailable", reason: `读取 CI 状态失败：${tail(read.error)}` };
-    }
-    if (read.status.state !== "passed") {
+    if (!read.ok) return unavail("读取 CI 状态失败", read.error);
+    if (read.status.state !== "passed")
       return {
         kind: "ci_not_green",
         reason: `CI 状态未全绿（当前为 ${read.status.state}）。`,
         state: read.status.state,
       };
-    }
-    ciReadGreen = true;
-    countedChecks = countedCiChecks(read.status, config.ciChecks);
+    [ciReadGreen, countedChecks] = [true, countedCiChecks(read.status, config.ciChecks)];
   }
-
-  // A claim older than a turn plus its commands belongs to a process that died: it is taken over.
-  const lease = config.turnTimeoutMs + 4 * config.commandTimeoutMs;
-  if (!store.transaction((tx) => tx.claimReviewTask(task.id, lease))) return { kind: "busy" };
+  if (
+    !store.transaction((tx) =>
+      tx.claimReviewTask(task.id, config.turnTimeoutMs + 4 * config.commandTimeoutMs),
+    )
+  )
+    return { kind: "busy" };
   let concluded = false;
   try {
     if (input.worktree === undefined) {
-      // A pull request of a person: its branch comes to a local one, with credentials only in the delivery repository.
       if (input.branch === undefined)
         throw new Error("a pull request review needs its head branch");
-      const fetched = await h.d.workspace.fetchPrBranch(
-        at(h, config.repoRoot),
-        input.branch,
-        `loop-pr/${pr}`,
-        headSha,
-      );
-      if (fetched.code !== 0 || fetched.timedOut) {
-        return { kind: "unavailable", reason: `拉取 PR 分支失败：${tail(fetched.output)}` };
-      }
-      // The diff is against the base: a stale base would show the person's PR wrongly.
-      const main = await h.d.workspace.fetchMain(at(h, config.repoRoot));
-      if (main.code !== 0 || main.timedOut) {
-        return { kind: "unavailable", reason: `刷新基线分支失败：${tail(main.output)}` };
-      }
+      const rootAt = at(h, config.repoRoot);
+      const fetched = await workspace.fetchPrBranch(rootAt, input.branch, `loop-pr/${pr}`, headSha);
+      if (fetched.code !== 0 || fetched.timedOut)
+        return unavail("拉取 PR 分支失败", fetched.output);
+      const main = await workspace.fetchMain(rootAt);
+      if (main.code !== 0 || main.timedOut) return unavail("刷新基线分支失败", main.output);
     }
-
     const maxAttempts = Math.max(1, config.maxReviewRetries + 1);
-    const sessions: string[] = [];
-    let verdict: ReviewVerdict | undefined;
-    let lastFailure: string | null = null;
-    let tried = 0;
-    let diff: string | undefined;
-
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      let worktreeModified = false;
-      tried = attempt + 1;
+    const wtName =
+      input.context.kind === "ticket"
+        ? F.branchOf(input.context.issue.number)
+        : `loop-pr/${pr}-${headSha.slice(0, 12)}`;
+    const worktree = {
+      base: input.worktree === undefined ? headSha : config.baseRef,
+      name: wtName,
+    };
+    const [agent, { instructions }] = [sessionAgent(config, "review"), config.roles.review];
+    let [tried, lastFailure, diff] = [0, null as string | null, undefined as string | undefined];
+    const runAttempt = async (
+      attempt: number,
+    ): Promise<ReviewVerdict | { fail: string; abort?: boolean }> => {
       try {
-        const created = await h.d.sessions.create({
+        const created = await sessions.create({
           role: "review",
           run: key,
-          ...sessionAgent(config, "review"),
+          ...agent,
           title: `[${key}] Review`,
           cwd: config.repoRoot,
-          worktree: {
-            // A pull request of a person: the worktree starts at the reviewed commit itself, not at the base.
-            base: input.worktree === undefined ? headSha : config.baseRef,
-            name:
-              input.context.kind === "ticket"
-                ? branchOf(input.context.issue.number)
-                : `loop-pr/${pr}-${headSha.slice(0, 12)}`,
-          },
+          worktree,
         });
-        sessions.push(created.sessionId);
         store.transaction((tx) => tx.addReviewSession(task.id, created.sessionId));
-        // A pull request of a person gets its worktree from the session each attempt; the dev flow's is its own.
-        const worktree = input.worktree ?? created.cwd;
-        // What is read must be the commit the conclusion will be bound to.
-        const at0 = await h.d.workspace.head(at(h, worktree));
-        if (!at0.ok || at0.sha !== headSha)
+        const [wt, atWt] = [input.worktree ?? created.cwd, at(h, input.worktree ?? created.cwd)];
+        const head = await workspace.head(atWt);
+        if (!head.ok || head.sha !== headSha)
           throw new Error(
-            `评审工作区不在待审提交 ${headSha.slice(0, 12)} 上（${at0.ok ? at0.sha.slice(0, 12) : tail(at0.error)}）。`,
+            `评审工作区不在待审提交 ${headSha.slice(0, 12)} 上（${head.ok ? head.sha.slice(0, 12) : F.tail(head.error)}）。`,
           );
-        diff ??= await h.d.workspace.diff(at(h, worktree), config.baseRef);
-
-        const before = await h.snapshot(worktree);
+        diff ??= await workspace.diff(atWt, config.baseRef);
+        const before = await h.snapshot(wt);
         const retryNote =
           attempt > 0 && lastFailure !== null
             ? `Previous review attempt #${attempt} failed (${lastFailure}). Make sure to include a "What I checked" list and end with a valid <review> JSON block choosing "merge", "reject", or "escalate".`
             : undefined;
-        const prompt = reviewContextBrief(
-          config.roles.review.instructions,
+        const prompt = P.reviewContextBrief(
+          instructions,
           input.context,
           input.prRef,
           diff,
           countedChecks,
           retryNote,
         );
-        const result = await h.turn(key, created.sessionId, prompt, {
+        const res = await h.turn(key, created.sessionId, prompt, {
           role: "review",
-          worktree,
+          worktree: wt,
           timeoutMs: config.turnTimeoutMs,
         });
-        await store.event(key, "review_turn", { attempt, stop: result.stopReason });
-
-        const after = await h.snapshot(worktree);
-        if (before !== after) {
-          lastFailure = "评审会话修改了工作区，自动化不信任这次评审结果。";
-          worktreeModified = true;
-        } else if (result.timedOut) {
-          lastFailure = "评审会话单回合超时被取消。";
-        } else if (result.stopReason !== "end_turn") {
-          lastFailure = `评审会话异常结束（${result.stopReason}）。`;
-        } else {
-          const parsed = parseReviewVerdict(result.text);
-          if (parsed === undefined) {
-            lastFailure = "评审会话未给出可解析的结构化结论。";
-          } else if (parsed.decision === "merge" && !listsWhatWasChecked(result.text)) {
-            lastFailure = "评审结论为合并（merge）但未列出检查内容，不接受无依据的通过。";
-          } else {
-            verdict = parsed;
-            lastFailure = null;
-            break;
-          }
-        }
-      } catch (error) {
-        if (error instanceof NetworkWait) throw error;
-        lastFailure = `评审会话执行失败：${error instanceof Error ? error.message : String(error)}`;
+        store.event(key, "review_turn", { attempt, stop: res.stopReason });
+        if (before !== (await h.snapshot(wt)))
+          return { fail: "评审会话修改了工作区，自动化不信任这次评审结果。", abort: true };
+        if (res.timedOut) return { fail: "评审会话单回合超时被取消。" };
+        if (res.stopReason !== "end_turn")
+          return { fail: `评审会话异常结束（${res.stopReason}）。` };
+        const parsed = P.parseReviewVerdict(res.text);
+        if (!parsed) return { fail: "评审会话未给出可解析的结构化结论。" };
+        if (parsed.decision === "merge" && !P.listsWhatWasChecked(res.text))
+          return { fail: "评审结论为合并（merge）但未列出检查内容，不接受无依据的通过。" };
+        return parsed;
+      } catch (err) {
+        if (err instanceof F.NetworkWait) throw err;
+        return { fail: `评审会话执行失败：${err instanceof Error ? err.message : String(err)}` };
       }
-      if (worktreeModified) break;
-      if (attempt + 1 < maxAttempts)
-        await store.event(key, "review_retry", { attempt: attempt + 1 });
+    };
+    let verdict: ReviewVerdict | undefined;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      tried = attempt + 1;
+      const out = await runAttempt(attempt);
+      if (!("fail" in out)) {
+        verdict = out;
+        break;
+      }
+      lastFailure = out.fail;
+      if (out.abort) break;
+      if (attempt + 1 < maxAttempts) store.event(key, "review_retry", { attempt: attempt + 1 });
     }
-
-    if (verdict === undefined) {
-      // A failure of the review system is not a conclusion about the commit: the task goes back to pending, so
-      // asking again reviews again. The sessions of the attempts stay on the task.
-      const reason = lastFailure ?? "评审会话未给出有效结论。";
-      await store.event(key, "review_decided", { decision: "system_error" });
-      const current = store.transaction((tx) => tx.findReviewTask(repo, pr, headSha)) as ReviewTask;
-      return await finish(current, {
-        decision: "system_error",
-        verdict: null,
-        reason,
-        sessions: current.sessions,
+    if (!verdict) {
+      store.event(key, "review_decided", { decision: "system_error" });
+      const cur = store.transaction((tx) => tx.findReviewTask(repo, pr, headSha)) as ReviewTask;
+      return await finish(cur, {
+        reason: lastFailure ?? "评审会话未给出有效结论。",
         attempts: tried,
-        commented: true,
-        commentError: null,
       });
     }
-    const decision = verdict.decision;
-    store.transaction((tx) => tx.finishReviewTask(task.id, decision, verdict));
+    const done = store.transaction((tx) => {
+      tx.finishReviewTask(task.id, verdict.decision, verdict);
+      return tx.findReviewTask(repo, pr, headSha) as ReviewTask;
+    });
     concluded = true;
-    const done = store.transaction((tx) => tx.findReviewTask(repo, pr, headSha)) as ReviewTask;
-    await store.event(key, "review_decided", { decision });
+    store.event(key, "review_decided", { decision: verdict.decision });
     return await finish(done);
   } finally {
     if (!concluded) store.transaction((tx) => tx.releaseReviewTask(task.id));

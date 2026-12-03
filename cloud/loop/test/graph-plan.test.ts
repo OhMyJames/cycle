@@ -2,12 +2,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import {
-  checkPlannerReply,
-  packageOf,
-  routeSmallItem,
-  touchedPackages,
-} from "../src/graph-plan.ts";
+import { checkPlannerReply, packageOf, routeSmallItem, touchedPackages } from "../src/graph.ts";
 import type { Issue } from "../src/types.ts";
 import { setupFullFlow } from "./full-flow-helpers.ts";
 import { CHECKED, config, done, issue, PASS, REVIEW_MERGE, WT } from "./helpers.ts";

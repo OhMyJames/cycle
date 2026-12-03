@@ -4,16 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
 import { Engine } from "../src/engine/engine.ts";
-import { designFlow } from "../src/flows/design/index.ts";
 import { devFlow } from "../src/flows/dev/index.ts";
 import { PrFlow } from "../src/flows/pr/index.ts";
-import { ResearchFlow } from "../src/flows/research/index.ts";
+import { designFlow, ResearchFlow } from "../src/flows/research/index.ts";
 import { todoIntake } from "../src/flows/ticket.ts";
 import { PlanFlow } from "../src/operator/plan/index.ts";
-import { gitWorkspace } from "../src/ports/git.ts";
 import { githubForge } from "../src/ports/github.ts";
 import { applyPatch, devOf } from "../src/store.ts";
 import type { Issue } from "../src/types.ts";
+import { execWorkspace } from "./exec-workspace.ts";
 import {
   type CiResponse,
   config,
@@ -89,7 +88,7 @@ const setup = (
         env,
         ...(forgeOpts.useClock === true ? { now: () => clock.now().getTime() } : {}),
       }),
-      workspace: gitWorkspace({
+      workspace: execWorkspace({
         exec,
         env,
         repoRoot: cfg.repoRoot,
@@ -474,14 +473,6 @@ test("the checker is throttled to ciPollIntervalMs", async () => {
   s.advance(600);
   await s.engine.watch();
   expect(isWoken(s)).toBe(true);
-});
-
-test("the checker does nothing in dry-run", async () => {
-  const s = await waitingWith([greenCi("abc")], {});
-  const dry = setup([ready()], undefined, [greenCi("abc")], { dryRun: true });
-  await dry.engine.watch();
-  expect(dry.world.calls.filter((c) => c.includes("gh pr view"))).toHaveLength(0);
-  expect(isWoken(s)).toBe(false);
 });
 
 test("a failed read is only logged, and signals nothing", async () => {

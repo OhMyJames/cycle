@@ -1,10 +1,16 @@
 // CYC-453: a 大档 run's Dev prompt carries the Design and Plan, its QA prompt the Spec, Design and Plan.
 
 import { expect, test } from "bun:test";
-import { readFullFlowTexts } from "../src/full-flow.ts";
 import type { TaskNode } from "../src/graph.ts";
-import { nodeFixBrief, WHOLE_VERIFY_MARKER } from "../src/prompts/dev.ts";
-import { devBrief, fixBrief, handoffBrief, qaBrief } from "../src/prompts/index.ts";
+import { readFullFlowTexts } from "../src/preflight.ts";
+import {
+  devBrief,
+  fixBrief,
+  handoffBrief,
+  nodeFixBrief,
+  qaBrief,
+  WHOLE_VERIFY_MARKER,
+} from "../src/prompts/index.ts";
 import { loadRoles } from "../src/roles.ts";
 import { fourDocs, fullFlowIssue, setupFullFlow } from "./full-flow-helpers.ts";
 import { done, issue, PASS, REVIEW_MERGE } from "./helpers.ts";

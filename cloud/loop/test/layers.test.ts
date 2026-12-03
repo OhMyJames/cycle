@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { testLayers } from "../src/layers.ts";
+import { testLayers } from "../src/criteria.ts";
 
 const names = (files: string[]) => testLayers(files).map((argv) => argv.slice(2).join(" "));
 

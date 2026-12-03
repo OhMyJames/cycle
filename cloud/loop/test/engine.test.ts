@@ -93,7 +93,6 @@ test("runIfInactive refuses while a blocked run is being chosen or resumed by st
       open: () => {
         throw new Error("unused");
       },
-      wouldTake: () => ({ status: "idle" }),
       stillWanted: async () => {
         enterChoose();
         await holdChoose;
@@ -314,7 +313,6 @@ test("active turn throttles heartbeat.at renewal without extending deadline, and
       open: () => {
         throw new Error("unused");
       },
-      wouldTake: () => ({ status: "idle" }),
       stillWanted: async () => ({ issue: tk, byPerson: false }),
       stillMine: async () => true,
       recheck: () => undefined,

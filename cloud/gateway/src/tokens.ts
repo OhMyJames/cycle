@@ -1,132 +1,68 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import { type Authenticator, GATEWAY_TOKEN_PREFIX, isPrivilegedLoopScope } from "./auth.ts";
-import { sha256Hex } from "./oidc-broker.ts";
+import * as A from "./auth.ts";
+import { empty, forbidden, json, readBoundedJson, sha256Hex } from "./http.ts";
 import type { GatewayStore, GatewayTokenRecord } from "./store/types.ts";
 
 export const EXECUTOR_TOKEN_SCOPE = "loop:executor";
-
-export const generateGatewayToken = (): string =>
-  `${GATEWAY_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
-
-const MintBody = z.object({
-  label: z.string().min(1).max(100),
-  scopes: z.array(z.string().min(1).max(100)).max(50).optional(),
-});
-
-const json = (status: number, body: unknown) =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json", "cache-control": "no-store" },
-  });
-const unauthorized = () =>
-  new Response(JSON.stringify({ error: "unauthorized" }), {
-    status: 401,
-    headers: {
-      "content-type": "application/json",
-      "www-authenticate": 'Bearer realm="cycle-gateway"',
-      "cache-control": "no-store",
-    },
-  });
-
-/** Public metadata only: never the plaintext or the hash. */
-const meta = (t: GatewayTokenRecord) => ({
-  id: t.id,
-  label: t.label,
-  scopes: t.scopes,
-  createdAt: t.createdAt,
-  lastUsedAt: t.lastUsedAt,
-  revokedAt: t.revokedAt,
-});
-
-export type TokensApi = {
-  /** `path` has the base path stripped. Null when it is not a /v1 route. */
-  handle(request: Request, path: string): Promise<Response | null>;
-};
-
-export function createTokensApi(deps: { store: GatewayStore; auth: Authenticator }): TokensApi {
+export const generateGatewayToken = () =>
+  `${A.GATEWAY_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
+export type TokensApi = { handle(req: Request, path: string): Promise<Response | null> };
+const Scopes = z.array(z.string().min(1).max(100)).max(50).optional();
+const MintBody = z.object({ label: z.string().trim().min(1).max(100), scopes: Scopes });
+const meta = ({ tokenHash: _h, userId: _u, ...rest }: GatewayTokenRecord) => rest;
+const badMethod = (allow: string) => json(405, { error: "method_not_allowed" }, { allow });
+export function createTokensApi(deps: { store: GatewayStore; auth: A.Authenticator }): TokensApi {
   const { store, auth } = deps;
+  const audit = (act: string, action: string, id: number, m?: Record<string, unknown>) => {
+    const a0 = { actorUserId: act, action, targetType: "gateway_token", targetId: String(id) };
+    store.addAuditLog(m ? { ...a0, meta: m } : a0);
+  };
   return {
-    async handle(request, path) {
+    async handle(req, path) {
       if (path !== "/v1/me" && path !== "/v1/tokens" && !/^\/v1\/tokens\/[^/]+$/.test(path))
         return null;
-      const attempt = auth.authenticateDetailed(request);
-      if (!attempt.ok) {
-        return attempt.reason === "forbidden_scope"
-          ? json(403, { error: "forbidden" })
-          : unauthorized();
-      }
-      const { ctx } = attempt;
-      const { user } = ctx;
-      const method = request.method;
-
+      const ctx = A.requireAuth(req, auth);
+      if (ctx instanceof Response) return ctx;
+      const { user, authKind } = ctx;
       if (path === "/v1/me") {
-        if (method !== "GET") return json(405, { error: "method_not_allowed" });
-        return json(200, {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          role: user.role,
-          status: user.status,
-          authKind: ctx.authKind,
-        });
+        if (req.method !== "GET") return badMethod("GET");
+        const { id, email, name, role, status } = user;
+        return json(200, { id, email, name, role, status, authKind });
       }
-
       if (path === "/v1/tokens") {
-        if (method === "GET") {
-          return json(200, {
-            tokens: store.listGatewayTokens({ userId: user.id, includeRevoked: true }).map(meta),
-          });
+        if (req.method === "GET") {
+          const rows = store.listGatewayTokens({ userId: user.id, includeRevoked: true });
+          return json(200, { tokens: rows.map(meta) });
         }
-        if (method === "POST") {
-          let raw: unknown;
-          try {
-            raw = await request.json();
-          } catch {
-            return json(400, { error: "invalid_request" });
-          }
-          const parsed = MintBody.safeParse(raw);
-          if (!parsed.success) return json(400, { error: "invalid_request" });
-          const scopes = parsed.data.scopes ?? [];
-          if (scopes.some(isPrivilegedLoopScope)) return json(403, { error: "forbidden_scope" });
-          const token = generateGatewayToken();
-          const { token: record, revokedCount } = store.mintGatewayTokenReplacingLabel({
-            userId: user.id,
-            label: parsed.data.label,
-            tokenHash: sha256Hex(token),
-            scopes,
-          });
-          store.addAuditLog({
-            actorUserId: user.id,
-            action: "token.minted",
-            targetType: "gateway_token",
-            targetId: String(record.id),
-            meta: { label: record.label, scopes: record.scopes, replaced: revokedCount },
-          });
-          return json(201, {
-            id: record.id,
-            label: record.label,
-            token,
-            scopes: record.scopes,
-            createdAt: record.createdAt,
-          });
-        }
-        return json(405, { error: "method_not_allowed" });
+        if (req.method !== "POST") return badMethod("GET, POST");
+        const b = await readBoundedJson(req, 64 * 1024);
+        if (b === "too_large") return json(413, { error: "payload_too_large" });
+        const p = b === "invalid" ? null : MintBody.safeParse(b.value);
+        if (!p?.success) return json(400, { error: "invalid_request" });
+        const scopes = p.data.scopes ?? [];
+        if (scopes.some(A.isPrivilegedLoopScope)) return forbidden("forbidden_scope");
+        const token = generateGatewayToken();
+        const rec = store.transaction(() => {
+          const inp = { userId: user.id, label: p.data.label, tokenHash: sha256Hex(token), scopes };
+          const m = store.mintGatewayTokenReplacingLabel(inp);
+          const aMeta = { label: m.token.label, scopes: m.token.scopes, replaced: m.revokedCount };
+          audit(user.id, "token.minted", m.token.id, aMeta);
+          return m.token;
+        });
+        const { id, label, createdAt } = rec;
+        return json(201, { id, label, token, scopes: rec.scopes, createdAt });
       }
-
-      if (method !== "DELETE") return json(405, { error: "method_not_allowed" });
+      if (req.method !== "DELETE") return badMethod("DELETE");
       const idText = path.slice("/v1/tokens/".length);
       if (!/^\d{1,15}$/.test(idText)) return json(404, { error: "not_found" });
       const id = Number(idText);
-      // Ownership is enforced in the store call; another user's token looks the same as a missing one.
-      if (!store.revokeGatewayToken(id, user.id)) return json(404, { error: "not_found" });
-      store.addAuditLog({
-        actorUserId: user.id,
-        action: "token.revoked",
-        targetType: "gateway_token",
-        targetId: String(id),
+      const ok = store.transaction(() => {
+        if (!store.revokeGatewayToken(id, user.id)) return false;
+        audit(user.id, "token.revoked", id);
+        return true;
       });
-      return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+      return ok ? empty(204) : json(404, { error: "not_found" });
     },
   };
 }

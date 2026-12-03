@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { summarizeFailure } from "../src/failure.ts";
+import { summarizeFailure } from "../src/criteria.ts";
 
 const ESC = String.fromCharCode(27);
 

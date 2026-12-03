@@ -3,8 +3,8 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
-import { type DepsInput, Pipeline } from "../src/pipeline.ts";
 import type { CiStatus, OpenPr } from "../src/ports/forge.ts";
+import { type DepsInput, Pipeline } from "./exec-workspace.ts";
 import { config, FakeSessions, FakeTracker, REVIEW_MERGE } from "./helpers.ts";
 
 const REJECT = `What I checked:\n- a.ts\n<review>{"decision":"reject","summary":"bug","reasons":["x"],"findings":[]}</review>`;

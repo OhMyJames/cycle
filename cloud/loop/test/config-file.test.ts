@@ -2,38 +2,30 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  parseConfigFile,
-  parseConfigFiles,
-  parseMaxConcurrent,
-  projectConfigFile,
-  tuningToConfig,
-} from "../src/config-file.ts";
+import { parseConfigFile, projectConfigFile, tuningToConfig } from "../src/config-file.ts";
 import { resolveProject } from "../src/project.ts";
-import { acquireLock } from "../src/store.ts";
 import { config } from "./helpers.ts";
 
-const full = { repoRoot: "/r", projectKey: "CYC", stateDir: "/s", planKey: "k" };
+const full = {
+  repoRoot: "/r",
+  projectKey: "CYC",
+  stateDir: "/s",
+  planKey: "k",
+  repo: { url: "https://github.com/o/r.git" },
+};
 
 test("a missing required field is named", () => {
-  for (const name of ["repoRoot", "projectKey", "stateDir", "planKey"] as const) {
+  for (const name of ["projectKey", "planKey"] as const) {
     const { [name]: _, ...rest } = full;
     expect(() => parseConfigFile(JSON.stringify(rest))).toThrow(`missing required ${name}`);
   }
+  const { repo: _, ...noRepo } = full;
+  expect(() => parseConfigFile(JSON.stringify(noRepo))).toThrow("repo.url is required");
 });
 
 test("relative paths are refused", () => {
   expect(() => parseConfigFile(JSON.stringify({ ...full, repoRoot: "rel" }))).toThrow("absolute");
-});
-
-test("the lock follows the configured stateDir", async () => {
-  const a = await mkdtemp(join(tmpdir(), "al-a-"));
-  const b = await mkdtemp(join(tmpdir(), "al-b-"));
-  const releaseA = await acquireLock(a, () => true, 1);
-  const releaseB = await acquireLock(b, () => true, 2);
-  await expect(acquireLock(a, () => true, 3)).rejects.toThrow("another loop");
-  await releaseA();
-  await releaseB();
+  expect(() => parseConfigFile(JSON.stringify({ ...full, stateDir: "rel" }))).toThrow("absolute");
 });
 
 const project = (cols: [number, string, string, number][], labels = [{ id: 7, name: "auto" }]) => ({
@@ -305,30 +297,27 @@ test("research config: readRoots expand ~ and must be absolute; bad fields are n
   );
 });
 
-test("workers must be a positive integer, and the error names the Project's position", () => {
-  const base = { repoRoot: "/r", projectKey: "A", stateDir: "/s", planKey: "k" };
-  expect(parseConfigFiles(JSON.stringify({ ...base, workers: 2 }))[0]?.workers).toBe(2);
-  expect(parseConfigFiles(JSON.stringify(base))[0]?.workers).toBeUndefined();
+test("workers must be a positive integer", () => {
+  expect(parseConfigFile(JSON.stringify({ ...full, workers: 2 })).workers).toBe(2);
+  expect(parseConfigFile(JSON.stringify(full)).workers).toBeUndefined();
   for (const bad of [0, -1, 1.5, "2"])
-    expect(() =>
-      parseConfigFiles(
-        JSON.stringify({ projects: [base, { ...base, stateDir: "/t", workers: bad }] }),
-      ),
-    ).toThrow("projects[1]: invalid workers");
+    expect(() => parseConfigFile(JSON.stringify({ ...full, workers: bad }), "projects[1]")).toThrow(
+      "projects[1]: invalid workers",
+    );
 });
 
-const base = { repoRoot: "/r", projectKey: "A", stateDir: "/s", planKey: "k" };
+const base = full;
 
 test("tuning: written fields are used, the others stay unset so the defaults apply", () => {
-  const [file] = parseConfigFiles(
+  const file = parseConfigFile(
     JSON.stringify({
       ...base,
       tuning: { maxFixRounds: 5, ciTimeoutMinutes: 45, intervalSeconds: 10 },
     }),
   );
-  expect(file?.tuning).toEqual({ maxFixRounds: 5, ciTimeoutMinutes: 45, intervalSeconds: 10 });
-  expect(tuningToConfig(file?.tuning ?? {})).toEqual({ maxFixRounds: 5, ciTimeoutMs: 45 * 60_000 });
-  expect(parseConfigFiles(JSON.stringify(base))[0]?.tuning).toBeUndefined();
+  expect(file.tuning).toEqual({ maxFixRounds: 5, ciTimeoutMinutes: 45, intervalSeconds: 10 });
+  expect(tuningToConfig(file.tuning ?? {})).toEqual({ maxFixRounds: 5, ciTimeoutMs: 45 * 60_000 });
+  expect(parseConfigFile(JSON.stringify(base)).tuning).toBeUndefined();
 });
 
 test("defaultConfig sets maxFixRounds to 5 and warnFixRounds to 3", () => {
@@ -339,22 +328,21 @@ test("defaultConfig sets maxFixRounds to 5 and warnFixRounds to 3", () => {
 
 test("tuning: warnFixRounds is accepted within 0–10 (including 0 and >= maxFixRounds) and mapped to Config", () => {
   for (const n of [0, 3, 10]) {
-    const [file] = parseConfigFiles(JSON.stringify({ ...base, tuning: { warnFixRounds: n } }));
-    expect(file?.tuning).toEqual({ warnFixRounds: n });
-    expect(tuningToConfig(file?.tuning ?? {})).toEqual({ warnFixRounds: n });
+    const file = parseConfigFile(JSON.stringify({ ...base, tuning: { warnFixRounds: n } }));
+    expect(file.tuning).toEqual({ warnFixRounds: n });
+    expect(tuningToConfig(file.tuning ?? {})).toEqual({ warnFixRounds: n });
   }
-  const [same] = parseConfigFiles(
+  const same = parseConfigFile(
     JSON.stringify({ ...base, tuning: { maxFixRounds: 3, warnFixRounds: 5 } }),
   );
-  expect(same?.tuning).toEqual({ maxFixRounds: 3, warnFixRounds: 5 });
-  expect(tuningToConfig(same?.tuning ?? {})).toEqual({ maxFixRounds: 3, warnFixRounds: 5 });
+  expect(same.tuning).toEqual({ maxFixRounds: 3, warnFixRounds: 5 });
+  expect(tuningToConfig(same.tuning ?? {})).toEqual({ maxFixRounds: 3, warnFixRounds: 5 });
 });
 
 test("tuning: trackerTimeoutSeconds is accepted within 5–120", () => {
   for (const n of [5, 30, 120])
     expect(
-      parseConfigFiles(JSON.stringify({ ...base, tuning: { trackerTimeoutSeconds: n } }))[0]
-        ?.tuning,
+      parseConfigFile(JSON.stringify({ ...base, tuning: { trackerTimeoutSeconds: n } })).tuning,
     ).toEqual({ trackerTimeoutSeconds: n });
 });
 
@@ -375,12 +363,12 @@ test("tuning: out of range, wrong type or unknown fields are errors that name th
     [{ ciChecks: ["x"] }, "tuning"],
   ];
   for (const [tuning, name] of bad)
-    expect(() => parseConfigFiles(JSON.stringify({ ...base, tuning }))).toThrow(name);
-  expect(() => parseConfigFiles(JSON.stringify({ ...base, tuning: 3 }))).toThrow("tuning");
+    expect(() => parseConfigFile(JSON.stringify({ ...base, tuning }))).toThrow(name);
+  expect(() => parseConfigFile(JSON.stringify({ ...base, tuning: 3 }))).toThrow("tuning");
 });
 
 test("the network retry values are tunable and become milliseconds", () => {
-  const t = parseConfigFiles(
+  const t = parseConfigFile(
     JSON.stringify({
       ...base,
       tuning: { maxNetworkRetries: 2, networkRetryDelaysSeconds: [5, 20] },
@@ -392,7 +380,7 @@ test("the network retry values are tunable and become milliseconds", () => {
     networkRetryDelaysMs: [5000, 20000],
   });
   expect(() =>
-    parseConfigFiles(JSON.stringify({ ...base, tuning: { networkRetryDelaysSeconds: [] } })),
+    parseConfigFile(JSON.stringify({ ...base, tuning: { networkRetryDelaysSeconds: [] } })),
   ).toThrow("networkRetryDelaysSeconds");
 });
 
@@ -479,15 +467,15 @@ test("design on: the Design type is taken and its folder resolved; off, it is no
 });
 
 test("daemonUpdateHoldMinutes: defaults to 10, accepts 0–60, rejects the rest naming the field", () => {
-  expect(parseConfigFiles(JSON.stringify(base))[0]?.daemonUpdateHoldMinutes).toBe(10);
+  expect(parseConfigFile(JSON.stringify(base)).daemonUpdateHoldMinutes).toBe(10);
   for (const n of [0, 60])
     expect(
-      parseConfigFiles(JSON.stringify({ ...base, daemonUpdateHoldMinutes: n }))[0]
-        ?.daemonUpdateHoldMinutes,
+      parseConfigFile(JSON.stringify({ ...base, daemonUpdateHoldMinutes: n }))
+        .daemonUpdateHoldMinutes,
     ).toBe(n);
   for (const bad of [-1, 61, 1.5, "10"])
     expect(() =>
-      parseConfigFiles(JSON.stringify({ ...base, daemonUpdateHoldMinutes: bad })),
+      parseConfigFile(JSON.stringify({ ...base, daemonUpdateHoldMinutes: bad })),
     ).toThrow("daemonUpdateHoldMinutes");
 });
 
@@ -497,7 +485,6 @@ test("repo.forge: github and gitlab are supported; an unknown forge is refused n
   expect(() => parseConfigFile(repo("bitbucket"))).toThrow(
     `Project ${full.projectKey}: unsupported repo.forge "bitbucket"; supported: "github", "gitlab"`,
   );
-  expect(() => parseConfigFiles(`{"projects":[${repo("bitbucket")}]}`)).toThrow("repo.forge");
   expect(parseConfigFile(repo("github")).repo?.forge).toBe("github");
   expect(parseConfigFile(repo("gitlab", { token: "t" })).repo?.forge).toBe("gitlab");
   expect(() => parseConfigFile(repo("gitlab"))).toThrow("repo.token");
@@ -556,29 +543,8 @@ test("operator: defaults, configured values, and a value out of range is refused
   ).toThrow("operator.blockedThreshold");
 });
 
-test("maxConcurrent: left out is undefined, a positive integer is read", () => {
-  expect(parseMaxConcurrent(JSON.stringify(full))).toBeUndefined();
-  expect(parseMaxConcurrent(JSON.stringify({ ...full, maxConcurrent: 3 }))).toBe(3);
-  expect(parseMaxConcurrent(JSON.stringify({ projects: [full], maxConcurrent: 2 }))).toBe(2);
-  expect(parseConfigFiles(JSON.stringify({ projects: [full], maxConcurrent: 2 }))).toHaveLength(1);
-});
-
-test("maxConcurrent: 0, negative, fractional and non-numbers are refused by name", () => {
-  for (const bad of [0, -1, 1.5, "2", null, true, []]) {
-    const raw = JSON.stringify({ projects: [full], maxConcurrent: bad });
-    expect(() => parseMaxConcurrent(raw)).toThrow("maxConcurrent");
-    expect(() => parseConfigFiles(raw)).toThrow("maxConcurrent");
-  }
-  expect(() => parseConfigFiles(JSON.stringify({ ...full, maxConcurrent: 0 }))).toThrow(
-    "maxConcurrent",
-  );
-});
-
-test("workspaceMode defaults to local, accepts daemon with repo.url, and rejects bad values or missing repo.url", () => {
-  expect(parseConfigFile(JSON.stringify(full)).workspaceMode).toBe("local");
-  expect(parseConfigFile(JSON.stringify({ ...full, workspaceMode: "local" })).workspaceMode).toBe(
-    "local",
-  );
+test("workspaceMode defaults to daemon, accepts daemon, and rejects local or bad values", () => {
+  expect(parseConfigFile(JSON.stringify(full)).workspaceMode).toBe("daemon");
   const daemonCfg = parseConfigFile(
     JSON.stringify({
       ...full,
@@ -587,26 +553,27 @@ test("workspaceMode defaults to local, accepts daemon with repo.url, and rejects
     }),
   );
   expect(daemonCfg.workspaceMode).toBe("daemon");
-  for (const bad of ["remote", "", 123, true]) {
+  for (const bad of ["local", "remote", "", 123, true]) {
     expect(() => parseConfigFile(JSON.stringify({ ...full, workspaceMode: bad }))).toThrow(
       "workspaceMode",
     );
   }
-  expect(() => parseConfigFile(JSON.stringify({ ...full, workspaceMode: "daemon" }))).toThrow(
+  const { repo: _, ...noRepo } = full;
+  expect(() => parseConfigFile(JSON.stringify({ ...noRepo, workspaceMode: "daemon" }))).toThrow(
     /repo\.url/,
   );
 });
 
-test("workspaceMode daemon stages operator export via context hook while local writes to stateDir", async () => {
+test("workspaceMode daemon stages operator export via context hook without writing to local stateDir", async () => {
   const { existsSync } = await import("node:fs");
   const { LoopApiHandler } = await import("../src/api.ts");
-  const { openLoopStore } = await import("../src/db/store.ts");
+  const { SqliteStore } = await import("../src/db/store.ts");
   const { Operator } = await import("../src/operator/index.ts");
   const { RunRecordSchema } = await import("../src/store.ts");
   const { done, FakeSessions } = await import("./helpers.ts");
 
   const makeApiProject = (stateDir: string, clock: Date) => {
-    const store = openLoopStore(stateDir, () => clock, false);
+    const store = SqliteStore.open(stateDir, () => clock);
     const project = {
       projectKey: "CYC",
       tracker: {
@@ -630,7 +597,6 @@ test("workspaceMode daemon stages operator export via context hook while local w
   };
 
   const clock = new Date("2026-11-30T11:00:00.000Z");
-  // Daemon mode stages export via workspace.stageContext and does not touch local stateDir/operator-export.
   const daemonState = await mkdtemp(join(tmpdir(), "al-cfg-daemon-op-"));
   const { store: dStore, project: dProject } = makeApiProject(daemonState, clock);
   await dStore.save(
@@ -656,12 +622,7 @@ test("workspaceMode daemon stages operator export via context hook while local w
       dev: {},
     }),
   );
-  (dStore as import("../src/db/store.ts").SqliteStore).notice(
-    "CYC-1",
-    "stuck",
-    "stuck",
-    "stuck:CYC-1:1",
-  );
+  dStore.notice("CYC-1", "stuck", "stuck", "stuck:CYC-1:1");
   const staged: string[] = [];
   const dSessions = new FakeSessions({
     dev: [],
@@ -696,73 +657,20 @@ test("workspaceMode daemon stages operator export via context hook while local w
   expect(await dOp.tick()).toBe(true);
   expect(staged).toEqual(["operator-CYC"]);
   expect(existsSync(join(daemonState, "operator-export"))).toBe(false);
-
-  // Local mode continues writing to local stateDir/operator-export.
-  const localState = await mkdtemp(join(tmpdir(), "al-cfg-local-op-"));
-  const { store: lStore, project: lProject } = makeApiProject(localState, clock);
-  await lStore.save(
-    RunRecordSchema.parse({
-      key: "CYC-2",
-      kind: "dev",
-      issueId: 2,
-      issueNumber: 2,
-      title: "Stuck local",
-      phase: "dev",
-      round: 1,
-      worktree: "/wt",
-      localBranch: null,
-      remoteBranch: "auto/cyc-2",
-      devSessionId: null,
-      qaSessionId: null,
-      replacedSessions: [],
-      blockedReason: null,
-      resumeFrom: null,
-      findings: null,
-      startedAt: clock.toISOString(),
-      updatedAt: clock.toISOString(),
-      dev: {},
-    }),
-  );
-  (lStore as import("../src/db/store.ts").SqliteStore).notice(
-    "CYC-2",
-    "stuck",
-    "stuck",
-    "stuck:CYC-2:1",
-  );
-  const lSessions = new FakeSessions({
-    dev: [],
-    qa: [],
-    operator: [done("<diagnosis>ok</diagnosis>")],
-  });
-  const lOp = new Operator({
-    config: config({ repoRoot: "/repo", stateDir: localState, workspaceMode: "local" }),
-    project: lProject,
-    handler: new LoopApiHandler({
-      version: "t",
-      startedAt: clock,
-      now: () => clock,
-      log: () => {},
-      projects: [lProject],
-    }),
-    sessions: lSessions,
-    now: () => clock,
-    log: () => {},
-  });
-  expect(await lOp.tick()).toBe(true);
-  expect(existsSync(join(localState, "operator-export", "runs.json"))).toBe(true);
+  dStore.close();
 });
 
 test("workspaceMode daemon stages PlanFlow candidate bodies via context RPC without writing local stateDir/plans", async () => {
   const { existsSync } = await import("node:fs");
-  const { openLoopStore } = await import("../src/db/store.ts");
-  const { Pipeline } = await import("../src/pipeline.ts");
+  const { SqliteStore } = await import("../src/db/store.ts");
+  const { Pipeline } = await import("./exec-workspace.ts");
   const { done, FakeSessions, FakeTracker, issue, PASS, readyDescription } = await import(
     "./helpers.ts"
   );
 
   const stateDir = await mkdtemp(join(tmpdir(), "al-cfg-daemon-plan-"));
   const clock = new Date("2026-11-30T11:30:00.000Z");
-  const store = openLoopStore(stateDir, () => clock, false);
+  const store = SqliteStore.open(stateDir, () => clock);
   const tracker = new FakeTracker([
     issue({
       id: 701,
@@ -879,37 +787,12 @@ test("cloud daemon config allows omitting stateDir and repoRoot and derives virt
   expect(parsed.repoRoot).toBe("@repo/clawdot/cycle-v1");
   expect(parsed.stateDir).toBeUndefined();
 
-  // Research / design default readRoots to the virtual repoRoot when omitted.
   const withResearch = parseConfigFile(
     JSON.stringify({ ...cloud, research: { enabled: true }, design: { enabled: true } }),
   );
   expect(withResearch.research?.readRoots).toEqual(["@repo/clawdot/cycle-v1"]);
   expect(withResearch.design?.readRoots).toEqual(["@repo/clawdot/cycle-v1"]);
 
-  // Multi-project cloud config allows omitting stateDir on all projects, while rejecting duplicate projectKey.
-  const multi = parseConfigFiles(
-    JSON.stringify({
-      projects: [
-        cloud,
-        {
-          projectKey: "infra.OPS",
-          planKey: "k2",
-          workspaceMode: "daemon",
-          repo: { url: "git@github.com:clawdot/ops-repo.git" },
-        },
-      ],
-    }),
-  );
-  expect(multi.map((p) => [p.projectKey, p.repoRoot, p.stateDir])).toEqual([
-    ["infra.CYC", "@repo/clawdot/cycle-v1", undefined],
-    ["infra.OPS", "@repo/clawdot/ops-repo", undefined],
-  ]);
-
-  expect(() => parseConfigFiles(JSON.stringify({ projects: [cloud, { ...cloud }] }))).toThrow(
-    "duplicate projectKey",
-  );
-
-  // Unparseable repo.url is refused when repoRoot is omitted.
   expect(() =>
     parseConfigFile(
       JSON.stringify({

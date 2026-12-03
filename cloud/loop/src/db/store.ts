@@ -1,54 +1,64 @@
-// `LoopStore` kept in `<stateDir>/loop.db` (CYC-475). The same methods as the file `RunStore`, plus what the tables
-// make possible: `transaction`, and the intents, heartbeats, notices and actions the later work items use. Nothing in
-// the pipeline calls those yet, and nothing here moves a running loop's data: `openStore` picks this only where a
-// `loop.db` already exists.
-
-import type { Database } from "bun:sqlite";
-import { existsSync, mkdirSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { Database } from "bun:sqlite";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { CriteriaBook } from "../criteria.ts";
 import { type TaskGraph, TaskGraphSchema } from "../graph.ts";
-import { type ConcurrencyConfig, resolveConcurrency } from "../lease-config.ts";
-import {
-  type CiState,
-  type LoopEvent,
-  type LoopStore,
-  NO_CI,
-  PLAN_ROUND_ID,
-  type PlanIndex,
-  PlanIndexSchema,
-  type PlanMemory,
-  PlanMemorySchema,
-  type PlanRound,
-  type PlanRoundInput,
-  PlanRoundSchema,
-  prUrlOf,
-  type RunRecord,
-  RunRecordSchema,
-  RunStore,
-  writeAtomic,
-} from "../store.ts";
-import { isWorkItemKey } from "../types.ts";
-import { DaemonHub } from "./daemon-hub.ts";
-import { DB_FILE, openDb } from "./db.ts";
-import { LeaseOps } from "./leases.ts";
-import { NodeScheduler } from "./scheduler.ts";
+import { computeStats, type Stats } from "../stats.ts";
+import * as S from "../store.ts";
+import { resolveProjectIssueKey } from "../types.ts";
 
-/** Parses a JSON array column, treating anything unparseable or non-array as empty. */
-const parseJsonArray = (raw: string | null | undefined): unknown[] => {
+type Stmt = ReturnType<Database["query"]>;
+type RawRow = Record<string, unknown>;
+type SqlArg = string | number | null;
+type Json = Record<string, string | number | boolean>;
+type EventRow = { ts: string; run: string; kind: string; data: string };
+
+const getDbMap = <V>(cache: WeakMap<Database, Map<string, V>>, db: Database): Map<string, V> => {
+  let map = cache.get(db);
+  if (!map) {
+    map = new Map();
+    cache.set(db, map);
+  }
+  return map;
+};
+const STMT_CACHE = new WeakMap<Database, Map<string, Stmt>>();
+const SESSION_CACHE = new WeakMap<Database, Map<string, Set<string>>>();
+const STATS_CACHE = new WeakMap<Database, Map<string, { maxId: number; value: Stats }>>();
+
+const stmt = (db: Database, sql: string, cacheable = true): Stmt => {
+  if (!cacheable) return db.query(sql);
+  const map = getDbMap(STMT_CACHE, db);
+  let s = map.get(sql);
+  if (!s) {
+    s = db.query(sql);
+    map.set(sql, s);
+  }
+  return s;
+};
+const jp = (v: unknown) => JSON.parse(v as string);
+const jArr = (raw: unknown): unknown[] => {
+  if (typeof raw !== "string" || !raw || raw === "[]") return [];
   try {
-    const v: unknown = JSON.parse(raw ?? "[]");
+    const v: unknown = JSON.parse(raw);
     return Array.isArray(v) ? v : [];
   } catch {
     return [];
   }
 };
+const camel = <T = RawRow>(r: RawRow): T =>
+  Object.fromEntries(
+    Object.entries(r).map(([k, v]) => [
+      k.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()),
+      v,
+    ]),
+  ) as T;
+const inSql = (xs: readonly unknown[]) => xs.map(() => "?").join(",");
+const addIds = (set: Set<string> | undefined, ...ids: unknown[]) => {
+  if (set) for (const id of ids) if (typeof id === "string" && id !== "") set.add(id);
+};
 
-type Json = Record<string, string | number | boolean>;
-
-export type IntentStatus = "pending" | "done" | "stuck";
-export interface Intent {
+type IntentStatus = "pending" | "done" | "stuck";
+export type Intent = {
   id: number;
   runKey: string;
   kind: string;
@@ -57,439 +67,335 @@ export interface Intent {
   status: IntentStatus;
   attempts: number;
   lastError: string | null;
-  /** A pending intent is not tried before this time (an ISO time), or null. */
   nextAt: string | null;
-  /** How many times it waited for the network; sets the next wait. */
   waits: number;
   createdAt: string;
   updatedAt: string;
-}
-export interface Heartbeat {
-  runKey: string;
-  at: string;
-  detail: string | null;
-}
-export interface Notice {
+};
+export type Notice = {
   id: number;
   runKey: string;
   kind: string;
   text: string;
   dedupe: string;
   createdAt: string;
-  /** The session the notice is about (CYC-482), when it is about one. */
   sessionKind: string | null;
   sessionId: string | null;
-}
-export interface Action {
-  id: number;
-  ts: string;
-  runKey: string;
-  kind: string;
-  data: unknown;
-}
-
-export type ReviewTaskStatus = "pending" | "running" | "done";
-export interface ReviewTask {
+};
+export type ReviewTask = {
   id: number;
   repo: string;
   pr: number;
   headSha: string;
   origin: string;
-  status: ReviewTaskStatus;
+  status: "pending" | "running" | "done";
   decision: string | null;
   verdict: unknown;
-  /** The session id of every attempt. */
   sessions: string[];
-  /** "<sha>:<decision>" of each comment already made. */
   commented: string[];
   createdAt: string;
   updatedAt: string;
-}
-export interface Wait {
+};
+export type Wait = {
   owner: string;
   subject: string;
   recheckAt: string;
   wokenAt: string | null;
   createdAt: string;
-}
-export interface PrReview {
-  repo: string;
-  pr: number;
-  reviews: number;
-  capped: boolean;
-  lastSha: string | null;
-}
+};
 
-interface ReviewTaskRow {
-  id: number;
-  repo: string;
-  pr: number;
-  head_sha: string;
-  origin: string;
-  status: ReviewTaskStatus;
-  decision: string | null;
-  verdict: string | null;
-  sessions: string;
-  commented: string;
-  created_at: string;
-  updated_at: string;
-}
-const toTask = (r: ReviewTaskRow): ReviewTask => ({
-  id: r.id,
-  repo: r.repo,
-  pr: r.pr,
-  headSha: r.head_sha,
-  origin: r.origin,
-  status: r.status,
-  decision: r.decision,
-  verdict: r.verdict === null ? null : JSON.parse(r.verdict),
-  sessions: JSON.parse(r.sessions),
-  commented: JSON.parse(r.commented),
-  createdAt: r.created_at,
-  updatedAt: r.updated_at,
-});
-interface WaitRow {
-  owner: string;
-  subject: string;
-  recheck_at: string;
-  woken_at: string | null;
-  created_at: string;
-}
-const toWait = (r: WaitRow): Wait => ({
-  owner: r.owner,
-  subject: r.subject,
-  recheckAt: r.recheck_at,
-  wokenAt: r.woken_at,
-  createdAt: r.created_at,
-});
+const COLUMN_FIELDS =
+  "key kind phase round issueId issueNumber title worktree blockedReason resumeFrom prUrl startedAt updatedAt".split(
+    " ",
+  );
 
-/** The record's fields that have a column of their own; `state` holds the rest. */
-const COLUMN_FIELDS = [
-  "key",
-  "kind",
-  "phase",
-  "round",
-  "issueId",
-  "issueNumber",
-  "title",
-  "worktree",
-  "blockedReason",
-  "resumeFrom",
-  "prUrl",
-  "startedAt",
-  "updatedAt",
-];
+const toRecord = (r: RawRow, validate = true): S.RunRecord => {
+  const { state, projectKey: _p, ...cols } = camel(r);
+  const raw = jp(state) as RawRow;
+  if (validate || (r.kind === "dev" && !raw.dev))
+    return S.RunRecordSchema.parse({ ...raw, ...cols });
+  return {
+    ...raw,
+    ...cols,
+    worktree: (cols.worktree as string | null) ?? null,
+    blockedReason: (cols.blockedReason as string | null) ?? null,
+    resumeFrom: (cols.resumeFrom as S.RunRecord["resumeFrom"]) ?? null,
+    cleanedAt: (raw.cleanedAt as string | null | undefined) ?? null,
+    findings: (raw.findings as string | null | undefined) ?? "",
+    replacedSessions: Array.isArray(raw.replacedSessions) ? (raw.replacedSessions as string[]) : [],
+  } as S.RunRecord;
+};
 
-/** The record's columns the queries look at; everything else is the `state` JSON. */
-const runColumns = (r: RunRecord) => ({
-  kind: r.kind,
-  phase: r.phase,
-  round: r.round,
-  issue_id: r.issueId,
-  issue_number: r.issueNumber,
-  title: r.title,
-  worktree: r.worktree,
-  blocked_reason: r.blockedReason,
-  resume_from: r.resumeFrom,
-  pr_url: prUrlOf(r),
-  started_at: r.startedAt,
-  updated_at: r.updatedAt,
-});
+const GRAPH_NODE_COLS =
+  "run_key, node_id, position, origin, title, goal, depends_on, files_hint, verify, status, session_id, commit_sha, rounds, last_error, summary, started_at, finished_at, role, verdict, report, inputs, artifacts, verdict_ref";
+const toGraphNode = (r: RawRow): TaskGraph["nodes"][number] => {
+  const {
+    runKey: _r,
+    nodeId,
+    dependsOn,
+    filesHint,
+    verify,
+    inputs,
+    artifacts,
+    role,
+    ...rest
+  } = camel<Record<string, unknown>>(r);
+  return {
+    ...rest,
+    id: nodeId as string,
+    role: ((role as string | null) ?? "dev") as TaskGraph["nodes"][number]["role"],
+    dependsOn: jp(dependsOn) as string[],
+    filesHint: jp(filesHint) as string[],
+    verify: jp(verify) as string[],
+    inputs: jArr(inputs) as TaskGraph["nodes"][number]["inputs"],
+    artifacts: jArr(artifacts) as TaskGraph["nodes"][number]["artifacts"],
+  } as TaskGraph["nodes"][number];
+};
+const toGraph = (m: RawRow, rows: RawRow[], validate = true): TaskGraph => {
+  const c = camel<Record<string, unknown>>(m);
+  const g = {
+    runKey: c.runKey as string,
+    source: c.source as TaskGraph["source"],
+    revision: c.revision as number,
+    currentNodeId: (c.currentNodeId as string | null) ?? null,
+    createdAt: c.createdAt as string,
+    updatedAt: c.updatedAt as string,
+    nodes: rows.map(toGraphNode),
+  };
+  return validate ? TaskGraphSchema.parse(g) : g;
+};
+const toEvent = (r: EventRow): S.LoopEvent =>
+  r.data === "{}"
+    ? { ts: r.ts, run: r.run, kind: r.kind }
+    : { ts: r.ts, run: r.run, kind: r.kind, ...jp(r.data) };
 
-interface RunRow {
-  key: string;
-  kind: string;
-  phase: string;
-  round: number;
-  issue_id: number;
-  issue_number: number;
-  title: string;
-  worktree: string | null;
-  blocked_reason: string | null;
-  resume_from: string | null;
-  pr_url: string | null;
-  started_at: string;
-  updated_at: string;
-  state: string;
-}
+const RUN_COLS =
+  "key, project_key, kind, phase, round, issue_id, issue_number, title, worktree, blocked_reason, resume_from, pr_url, started_at, updated_at, state";
+const UPSERT_RUN_SQL = `INSERT INTO runs (${RUN_COLS}) VALUES (${Array(15).fill("?").join(",")}) ON CONFLICT (key) DO UPDATE SET ${RUN_COLS.split(
+  ", ",
+)
+  .slice(1)
+  .map((c) => `${c} = excluded.${c}`)
+  .join(", ")}`;
 
-const toRecord = (row: RunRow): RunRecord =>
-  RunRecordSchema.parse({
-    ...JSON.parse(row.state),
-    key: row.key,
-    kind: row.kind,
-    phase: row.phase,
-    round: row.round,
-    issueId: row.issue_id,
-    issueNumber: row.issue_number,
-    title: row.title,
-    worktree: row.worktree,
-    blockedReason: row.blocked_reason,
-    resumeFrom: row.resume_from,
-    prUrl: row.pr_url,
-    startedAt: row.started_at,
-    updatedAt: row.updated_at,
-  });
-
-const missing = (what: string): Error =>
-  Object.assign(new Error(`ENOENT: ${what}`), { code: "ENOENT" });
-
-/** The synchronous half: what a `transaction` callback gets. Every call is one statement or a few on one connection. */
-export class StoreOps {
+export type StoreOps = SqliteStore;
+export class SqliteStore {
   readonly dir: string;
   readonly db: Database;
   readonly now: () => Date;
   readonly projectKey: string;
-  /** Run leases (CYC-575), built once with the config the store was opened with (the file's `concurrency`). */
-  readonly leases: LeaseOps;
-  readonly scheduler: NodeScheduler;
-  readonly hub: DaemonHub;
-  readonly concurrency: ConcurrencyConfig;
+  readonly #ownsDb: boolean;
 
-  constructor(
-    dir: string,
-    db: Database,
-    now: () => Date,
-    concurrency: ConcurrencyConfig = resolveConcurrency(undefined),
-    projectKey = "",
-  ) {
+  constructor(dir: string, db: Database, now: () => Date, projectKey = "", ownsDb = false) {
     this.dir = dir;
     this.db = db;
     this.now = now;
     this.projectKey = projectKey;
-    this.concurrency = concurrency;
-    this.leases = new LeaseOps(db, now, concurrency);
-    this.scheduler = new NodeScheduler(db, now, this.leases);
-    this.hub = new DaemonHub(this.leases, this.scheduler);
+    this.#ownsDb = ownsDb;
   }
-
-  #scope(value: string): string {
-    return this.projectKey === "" ? value : `${this.projectKey}:${value}`;
+  static open = (dir: string, now: () => Date) => new SqliteStore(dir, openDb(dir), now, "", true);
+  static forProject(
+    db: Database,
+    dir: string,
+    projectKey: string,
+    now: () => Date,
+    _c?: unknown,
+  ): SqliteStore {
+    const t = projectKey.trim();
+    if (!t || t !== projectKey || /[/\\\0]|\.\./.test(t))
+      throw new Error(`invalid projectKey for shared store: ${projectKey}`);
+    return new SqliteStore(dir, db, now, t, false);
   }
-
-  #unscope(value: string): string {
-    if (this.projectKey === "") return value;
-    const prefix = `${this.projectKey}:`;
-    return value.startsWith(prefix) ? value.slice(prefix.length) : value;
+  close(): void {
+    if (this.#ownsDb) this.db.close();
   }
+  #q = (sql: string, cacheable = true): Stmt => stmt(this.db, sql, cacheable);
+  #all = <T = RawRow>(sql: string, ...args: SqlArg[]): T[] => this.#q(sql).all(...args) as T[];
+  #get = <T = RawRow>(sql: string, ...args: SqlArg[]): T | null =>
+    this.#q(sql).get(...args) as T | null;
+  #run = (sql: string, ...args: SqlArg[]): number => this.#q(sql).run(...args).changes;
+  #iso = (): string => this.now().toISOString();
+  #scope = (v: string): string => (this.projectKey === "" ? v : `${this.projectKey}:${v}`);
+  #unscope = (v: string): string =>
+    this.projectKey !== "" && v.startsWith(`${this.projectKey}:`)
+      ? v.slice(this.projectKey.length + 1)
+      : v;
+  #cachedSessions = () => SESSION_CACHE.get(this.db)?.get(this.projectKey);
+  #runs = (where = ""): S.RunRecord[] =>
+    this.#all(`SELECT * FROM runs WHERE project_key = ?${where} ORDER BY key`, this.projectKey).map(
+      (r) => toRecord(r),
+    );
+  #events = (where: string, args: SqlArg[], cacheable = true): S.LoopEvent[] =>
+    (
+      this.#q(
+        `SELECT ts, run, kind, data FROM events WHERE project_key = ?${where} ORDER BY id`,
+        cacheable,
+      ).all(this.projectKey, ...args) as EventRow[]
+    ).map(toEvent);
 
-  #scopePrefixLike(): string {
-    const escaped = this.projectKey.replace(/[\\%_]/g, (c) => `\\${c}`);
-    return `${escaped}:%`;
+  invalidateCaches(): void {
+    SESSION_CACHE.get(this.db)?.delete(this.projectKey);
+    STATS_CACHE.get(this.db)?.delete(this.projectKey);
   }
-
-  load(key: string): RunRecord | undefined {
-    const row = this.db
-      .query("SELECT * FROM runs WHERE key = ? AND project_key = ?")
-      .get(key, this.projectKey) as RunRow | null;
-    return row === null ? undefined : toRecord(row);
+  transaction<T>(fn: (tx: StoreOps) => T): T {
+    return this.db.transaction(() => {
+      try {
+        const res = fn(this);
+        if (res instanceof Promise) throw new Error("a transaction callback cannot be async");
+        return res;
+      } catch (err) {
+        this.invalidateCaches();
+        throw err;
+      }
+    })();
   }
-
-  save(record: RunRecord): RunRecord {
-    return this.put({ ...record, updatedAt: this.now().toISOString() });
+  load(key: string): S.RunRecord | undefined {
+    const r = this.#get(
+      "SELECT * FROM runs WHERE key = ? AND project_key = ?",
+      key,
+      this.projectKey,
+    );
+    return r ? toRecord(r) : undefined;
   }
-
-  /** Writes the record as it is, `updatedAt` too: `save` stamps it, an import must not. */
-  put(next: RunRecord): RunRecord {
-    const state: Record<string, unknown> = { ...next };
-    for (const name of COLUMN_FIELDS) delete state[name];
-    this.db
-      .query(
-        `INSERT INTO runs (key, project_key, kind, phase, round, issue_id, issue_number, title, worktree, blocked_reason,
-           resume_from, pr_url, started_at, updated_at, state)
-         VALUES ($key, $project_key, $kind, $phase, $round, $issue_id, $issue_number, $title, $worktree, $blocked_reason,
-           $resume_from, $pr_url, $started_at, $updated_at, $state)
-         ON CONFLICT (key) DO UPDATE SET project_key = excluded.project_key, kind = excluded.kind, phase = excluded.phase,
-           round = excluded.round, issue_id = excluded.issue_id, issue_number = excluded.issue_number,
-           title = excluded.title, worktree = excluded.worktree, blocked_reason = excluded.blocked_reason,
-           resume_from = excluded.resume_from, pr_url = excluded.pr_url, started_at = excluded.started_at,
-           updated_at = excluded.updated_at, state = excluded.state`,
-      )
-      .run({
-        ...runColumns(next),
-        key: next.key,
-        project_key: this.projectKey,
-        state: JSON.stringify(state),
-      });
-    return next;
+  findRun(projectKey: string, rawKey: string): S.RunRecord | undefined {
+    const p = resolveProjectIssueKey(projectKey || this.projectKey, rawKey);
+    return !p
+      ? projectKey
+        ? undefined
+        : this.load(rawKey)
+      : (this.load(rawKey) ?? this.load(p.fullKey) ?? this.load(p.shortKey));
   }
-
-  all(): RunRecord[] {
-    return (
-      this.db
-        .query("SELECT * FROM runs WHERE project_key = ? ORDER BY key")
-        .all(this.projectKey) as RunRow[]
-    ).map(toRecord);
+  save = (record: S.RunRecord): S.RunRecord => this.put({ ...record, updatedAt: this.#iso() });
+  put(n: S.RunRecord): S.RunRecord {
+    const st: RawRow = { ...n };
+    for (const k of COLUMN_FIELDS) delete st[k];
+    const head: SqlArg[] = [
+      n.key,
+      this.projectKey,
+      n.kind,
+      n.phase,
+      n.round,
+      n.issueId,
+      n.issueNumber,
+      n.title,
+    ];
+    const tail: SqlArg[] = [
+      n.worktree,
+      n.blockedReason,
+      n.resumeFrom,
+      S.prUrlOf(n),
+      n.startedAt,
+      n.updatedAt,
+      JSON.stringify(st),
+    ];
+    this.#run(UPSERT_RUN_SQL, ...head, ...tail);
+    addIds(
+      this.#cachedSessions(),
+      n.devSessionId,
+      n.qaSessionId,
+      ...(n.replacedSessions ?? []),
+      n.kind === "dev" ? n.dev?.reviewSessionId : null,
+    );
+    return n;
   }
+  all = (): S.RunRecord[] => this.#runs();
+  unfinished = async (): Promise<S.RunRecord[]> => this.#runs(" AND phase != 'done'");
+  uncleanedTerminal = (): S.RunRecord[] =>
+    this.#runs(" AND phase IN ('done', 'blocked') AND json_extract(state, '$.cleanedAt') IS NULL");
 
-  unfinished(): RunRecord[] {
-    return (
-      this.db
-        .query("SELECT * FROM runs WHERE project_key = ? AND phase != 'done' ORDER BY key")
-        .all(this.projectKey) as RunRow[]
-    ).map(toRecord);
+  loadCi(key: string): S.CiState {
+    const r = this.#get("SELECT green_sha, checks FROM ci_state WHERE run_key = ?", key);
+    return r ? { greenSha: r.green_sha as string | null, checks: jp(r.checks) } : S.NO_CI;
   }
-
-  loadCi(key: string): CiState {
-    const row = this.db
-      .query("SELECT green_sha, checks FROM ci_state WHERE run_key = ?")
-      .get(key) as { green_sha: string | null; checks: string } | null;
-    return row === null ? NO_CI : { greenSha: row.green_sha, checks: JSON.parse(row.checks) };
+  saveCi(key: string, patch: Partial<S.CiState>): void {
+    const n = { ...this.loadCi(key), ...patch };
+    const sql =
+      "INSERT INTO ci_state (run_key, green_sha, checks, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (run_key) DO UPDATE SET green_sha = excluded.green_sha, checks = excluded.checks, updated_at = excluded.updated_at";
+    this.#run(sql, key, n.greenSha, JSON.stringify(n.checks), this.#iso());
   }
-
-  saveCi(key: string, patch: Partial<CiState>): void {
-    const next = { ...this.loadCi(key), ...patch };
-    this.db
-      .query(
-        `INSERT INTO ci_state (run_key, green_sha, checks, updated_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT (run_key) DO UPDATE SET green_sha = excluded.green_sha, checks = excluded.checks,
-           updated_at = excluded.updated_at`,
-      )
-      .run(key, next.greenSha, JSON.stringify(next.checks), this.now().toISOString());
-  }
-
-  saveCriteria(key: string, book: CriteriaBook): void {
-    this.db
-      .query(
-        `INSERT INTO criteria (run_key, items, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT (run_key) DO UPDATE SET items = excluded.items, updated_at = excluded.updated_at`,
-      )
-      .run(key, JSON.stringify(book.items), this.now().toISOString());
-  }
-
+  saveCriteria = (key: string, book: CriteriaBook): void =>
+    void this.#run(
+      "INSERT INTO criteria (run_key, items, updated_at) VALUES (?, ?, ?) ON CONFLICT (run_key) DO UPDATE SET items = excluded.items, updated_at = excluded.updated_at",
+      key,
+      JSON.stringify(book.items),
+      this.#iso(),
+    );
   loadCriteria(key: string): CriteriaBook {
-    const row = this.db.query("SELECT items FROM criteria WHERE run_key = ?").get(key) as {
-      items: string;
-    } | null;
-    if (row === null) throw missing(`no criteria for ${key}`);
-    return CriteriaBook.restore(JSON.parse(row.items));
+    const r = this.#get("SELECT items FROM criteria WHERE run_key = ?", key);
+    if (!r) throw Object.assign(new Error(`ENOENT: no criteria for ${key}`), { code: "ENOENT" });
+    return CriteriaBook.restore(jp(r.items));
   }
 
   loadGraph(key: string): TaskGraph | undefined {
-    const meta = this.db
-      .query(
-        "SELECT run_key, source, revision, current_node_id, created_at, updated_at FROM run_graphs WHERE run_key = ?",
-      )
-      .get(key) as {
-      run_key: string;
-      source: string;
-      revision: number;
-      current_node_id: string | null;
-      created_at: string;
-      updated_at: string;
-    } | null;
-    if (meta === null) return undefined;
-    const rows = this.db
-      .query(
-        `SELECT node_id, position, origin, title, goal, depends_on, files_hint, verify, status,
-                session_id, commit_sha, rounds, last_error, summary, started_at, finished_at,
-                role, verdict, report, inputs, artifacts, verdict_ref
-         FROM graph_nodes WHERE run_key = ? ORDER BY position`,
-      )
-      .all(key) as {
-      node_id: string;
-      position: number;
-      origin: string;
-      title: string;
-      goal: string;
-      depends_on: string;
-      files_hint: string;
-      verify: string;
-      status: string;
-      session_id: string | null;
-      commit_sha: string | null;
-      rounds: number;
-      last_error: string | null;
-      summary: string | null;
-      started_at: string | null;
-      finished_at: string | null;
-      role: string;
-      verdict: string | null;
-      report: string | null;
-      inputs: string;
-      artifacts: string;
-      verdict_ref: string | null;
-    }[];
-    return TaskGraphSchema.parse({
-      runKey: meta.run_key,
-      source: meta.source,
-      revision: meta.revision,
-      currentNodeId: meta.current_node_id,
-      createdAt: meta.created_at,
-      updatedAt: meta.updated_at,
-      nodes: rows.map((r) => ({
-        id: r.node_id,
-        position: r.position,
-        origin: r.origin,
-        title: r.title,
-        goal: r.goal,
-        dependsOn: JSON.parse(r.depends_on),
-        filesHint: JSON.parse(r.files_hint),
-        verify: JSON.parse(r.verify),
-        status: r.status,
-        sessionId: r.session_id,
-        commitSha: r.commit_sha,
-        rounds: r.rounds,
-        lastError: r.last_error,
-        summary: r.summary,
-        startedAt: r.started_at,
-        finishedAt: r.finished_at,
-        role: r.role,
-        verdict: r.verdict,
-        report: r.report,
-        inputs: parseJsonArray(r.inputs),
-        artifacts: parseJsonArray(r.artifacts),
-        verdictRef: r.verdict_ref,
-      })),
-    });
+    const m = this.#get("SELECT * FROM run_graphs WHERE run_key = ?", key);
+    return m
+      ? toGraph(
+          m,
+          this.#all(
+            `SELECT ${GRAPH_NODE_COLS} FROM graph_nodes WHERE run_key = ? ORDER BY position`,
+            key,
+          ),
+        )
+      : undefined;
   }
-
-  /** Atomically replaces the run's Task Graph metadata and nodes, stamping `updatedAt`. */
+  loadGraphs(runKeys: readonly string[], validate = false): Map<string, TaskGraph> {
+    const out = new Map<string, TaskGraph>();
+    if (!runKeys.length) return out;
+    const metas = this.#q(
+      `SELECT * FROM run_graphs WHERE run_key IN (${inSql(runKeys)})`,
+      runKeys.length <= 16,
+    ).all(...runKeys) as RawRow[];
+    if (!metas.length) return out;
+    const keys = metas.map((m) => m.run_key as string);
+    const rows = this.#q(
+      `SELECT ${GRAPH_NODE_COLS} FROM graph_nodes WHERE run_key IN (${inSql(keys)}) ORDER BY run_key, position`,
+      keys.length <= 16,
+    ).all(...keys) as RawRow[];
+    const grouped = new Map<string, RawRow[]>();
+    for (const r of rows) {
+      const k = r.run_key as string;
+      const list = grouped.get(k) ?? [];
+      if (!list.length) grouped.set(k, list);
+      list.push(r);
+    }
+    for (const m of metas)
+      out.set(m.run_key as string, toGraph(m, grouped.get(m.run_key as string) ?? [], validate));
+    return out;
+  }
   saveGraph(graph: TaskGraph): TaskGraph {
-    const now = this.now().toISOString();
+    const now = this.#iso();
+    const j = JSON.stringify;
     const next = TaskGraphSchema.parse({ ...graph, updatedAt: now });
     this.db.transaction(() => {
-      this.db
-        .query(
-          `INSERT INTO run_graphs (run_key, source, revision, current_node_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT (run_key) DO UPDATE SET source = excluded.source, revision = excluded.revision,
-             current_node_id = excluded.current_node_id, updated_at = excluded.updated_at`,
-        )
-        .run(
-          next.runKey,
-          next.source,
-          next.revision,
-          next.currentNodeId,
-          next.createdAt,
-          next.updatedAt,
-        );
-      // The scheduler's ownership marks survive a re-save of the graph.
-      const owned = this.db
-        .query(
-          "SELECT node_id, scheduled_by FROM graph_nodes WHERE run_key = ? AND scheduled_by IS NOT NULL",
-        )
-        .all(next.runKey) as { node_id: string; scheduled_by: number }[];
-      this.db.query("DELETE FROM graph_nodes WHERE run_key = ?").run(next.runKey);
-      const insert = this.db.query(
-        `INSERT INTO graph_nodes (
-           run_key, node_id, position, origin, title, goal, depends_on, files_hint, verify, status,
-           session_id, commit_sha, rounds, last_error, summary, started_at, finished_at, updated_at,
-           role, verdict, report, inputs, artifacts, verdict_ref
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      const metaSql =
+        "INSERT INTO run_graphs (run_key, source, revision, current_node_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (run_key) DO UPDATE SET source = excluded.source, revision = excluded.revision, current_node_id = excluded.current_node_id, updated_at = excluded.updated_at";
+      this.#run(
+        metaSql,
+        next.runKey,
+        next.source,
+        next.revision,
+        next.currentNodeId,
+        next.createdAt,
+        next.updatedAt,
+      );
+      this.#run("DELETE FROM graph_nodes WHERE run_key = ?", next.runKey);
+      const ins = this.#q(
+        `INSERT INTO graph_nodes (${GRAPH_NODE_COLS}, updated_at) VALUES (${Array(24).fill("?").join(",")})`,
       );
       for (const n of next.nodes) {
-        insert.run(
+        const a: SqlArg[] = [
           next.runKey,
           n.id,
           n.position,
           n.origin,
           n.title,
           n.goal,
-          JSON.stringify(n.dependsOn),
-          JSON.stringify(n.filesHint),
-          JSON.stringify(n.verify),
+          j(n.dependsOn),
+          j(n.filesHint),
+          j(n.verify),
           n.status,
+        ];
+        const b: SqlArg[] = [
           n.sessionId,
           n.commitSha,
           n.rounds,
@@ -497,620 +403,594 @@ export class StoreOps {
           n.summary,
           n.startedAt,
           n.finishedAt,
-          now,
           n.role,
           n.verdict,
           n.report,
-          JSON.stringify(n.inputs),
-          JSON.stringify(n.artifacts),
-          n.verdictRef,
-        );
+        ];
+        ins.run(...a, ...b, j(n.inputs), j(n.artifacts), n.verdictRef, now);
       }
-      for (const o of owned)
-        this.db
-          .query("UPDATE graph_nodes SET scheduled_by = ? WHERE run_key = ? AND node_id = ?")
-          .run(o.scheduled_by, next.runKey, o.node_id);
     })();
+    addIds(this.#cachedSessions(), ...next.nodes.map((n) => n.sessionId));
     return next;
   }
 
-  appendProgress(key: string, round: number, text: string): void {
-    this.db
-      .query("INSERT INTO progress (run_key, round, ts, text) VALUES (?, ?, ?, ?)")
-      .run(key, round, this.now().toISOString(), text.trim());
+  appendProgress = (key: string, round: number, text: string) =>
+    void this.#run(
+      "INSERT INTO progress (run_key, round, ts, text) VALUES (?, ?, ?, ?)",
+      key,
+      round,
+      this.#iso(),
+      text.trim(),
+    );
+  readProgress = (key: string): string =>
+    this.#all<{ round: number; ts: string; text: string }>(
+      "SELECT round, ts, text FROM progress WHERE run_key = ? ORDER BY id",
+      key,
+    )
+      .map((r) => `## Turn ${r.round} (${r.ts})\n\n${r.text}\n\n`)
+      .join("");
+
+  event = (run: string, kind: string, data: Json = {}) => {
+    STATS_CACHE.get(this.db)?.delete(this.projectKey);
+    const json = Object.keys(data).length ? JSON.stringify(data) : "{}";
+    this.#run(
+      "INSERT INTO events (project_key, ts, run, kind, data) VALUES (?, ?, ?, ?, ?)",
+      this.projectKey,
+      this.#iso(),
+      run,
+      kind,
+      json,
+    );
+  };
+  latestEvent(runKey: string, kind: string): S.LoopEvent | undefined {
+    const r = this.#get<EventRow>(
+      "SELECT ts, run, kind, data FROM events WHERE project_key = ? AND run = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+      this.projectKey,
+      runKey,
+      kind,
+    );
+    return r ? toEvent(r) : undefined;
+  }
+  eventsOfKinds = (kinds: string[], run?: string): S.LoopEvent[] =>
+    !kinds.length
+      ? []
+      : this.#events(
+          ` AND kind IN (${inSql(kinds)})${run === undefined ? "" : " AND run = ?"}`,
+          [...kinds, ...(run === undefined ? [] : [run])],
+          kinds.length <= 16,
+        );
+  eventsForRuns = (runs: readonly string[]) =>
+    !runs.length ? [] : this.#events(` AND run IN (${inSql(runs)})`, [...runs], runs.length <= 16);
+  eventsSince = (iso: string) => this.#events(" AND ts >= ?", [iso]);
+  eventsSync = () => this.#events("", []);
+  events = async () => this.eventsSync();
+
+  stats(): Stats {
+    const maxId =
+      this.#get<{ id: number }>(
+        "SELECT id FROM events WHERE project_key = ? ORDER BY id DESC LIMIT 1",
+        this.projectKey,
+      )?.id ?? 0;
+    const dbMap = getDbMap(STATS_CACHE, this.db);
+    const hit = dbMap.get(this.projectKey);
+    if (hit && hit.maxId === maxId) return hit.value;
+    const value = computeStats(this.eventsSync());
+    dbMap.set(this.projectKey, { maxId, value });
+    return value;
   }
 
-  readProgress(key: string): string {
-    const rows = this.db
-      .query("SELECT round, ts, text FROM progress WHERE run_key = ? ORDER BY id")
-      .all(key) as { round: number; ts: string; text: string }[];
-    return rows.map((r) => `## Turn ${r.round} (${r.ts})\n\n${r.text}\n\n`).join("");
+  knownSessionIds(): string[] {
+    const dbMap = getDbMap(SESSION_CACHE, this.db);
+    let set = dbMap.get(this.projectKey);
+    if (!set) {
+      set = new Set<string>();
+      const pk = this.projectKey;
+      for (const r of this.#all("SELECT state FROM runs WHERE project_key = ?", pk)) {
+        const s = jp(r.state) as RawRow;
+        addIds(
+          set,
+          s.devSessionId,
+          s.qaSessionId,
+          s.reviewSessionId,
+          (s.dev as RawRow | undefined)?.reviewSessionId,
+          ...(Array.isArray(s.replacedSessions) ? s.replacedSessions : []),
+        );
+      }
+      const nSql =
+        pk === ""
+          ? "SELECT session_id FROM graph_nodes WHERE session_id IS NOT NULL AND session_id != ''"
+          : "SELECT gn.session_id FROM graph_nodes gn INNER JOIN runs r ON r.key = gn.run_key WHERE r.project_key = ? AND gn.session_id IS NOT NULL AND gn.session_id != ''";
+      addIds(
+        set,
+        ...this.#all<{ session_id: string }>(nSql, ...(pk === "" ? [] : [pk])).map(
+          (n) => n.session_id,
+        ),
+      );
+      for (const p of this.#all("SELECT state FROM plans WHERE project_key = ?", pk))
+        addIds(set, (jp(p.state) as RawRow).triageSessionId);
+      for (const i of this.#all(
+        "SELECT pi.state FROM plan_items pi INNER JOIN plans p ON p.id = pi.plan_id WHERE p.project_key = ?",
+        pk,
+      )) {
+        const s = jp(i.state) as RawRow;
+        addIds(set, s.shapeSessionId, s.qaSessionId);
+      }
+      const noticeSql =
+        "SELECT session_id FROM notices WHERE project_key = ? AND session_id IS NOT NULL AND session_id != ''";
+      addIds(set, ...this.#all<{ session_id: string }>(noticeSql, pk).map((n) => n.session_id));
+      dbMap.set(pk, set);
+    }
+    return [...set];
   }
 
-  event(run: string, kind: string, data: Json = {}): void {
-    this.db
-      .query("INSERT INTO events (project_key, ts, run, kind, data) VALUES (?, ?, ?, ?, ?)")
-      .run(this.projectKey, this.now().toISOString(), run, kind, JSON.stringify(data));
-  }
-
-  /** The events of these kinds, optionally of one run, oldest first. */
-  eventsOfKinds(kinds: string[], run?: string): LoopEvent[] {
-    const marks = kinds.map(() => "?").join(",");
-    const rows = this.db
-      .query(
-        `SELECT ts, run, kind, data FROM events WHERE project_key = ? AND kind IN (${marks})${run === undefined ? "" : " AND run = ?"} ORDER BY id`,
-      )
-      .all(this.projectKey, ...kinds, ...(run === undefined ? [] : [run])) as {
-      ts: string;
-      run: string;
-      kind: string;
-      data: string;
+  #hydratePlans(pRows: { id: string; state: string }[]): S.PlanRound[] {
+    if (!pRows.length) return [];
+    const ids = pRows.map((r) => r.id);
+    const iRows = this.#q(
+      `SELECT plan_id, state FROM plan_items WHERE plan_id IN (${inSql(ids)}) ORDER BY plan_id, position`,
+      ids.length <= 16,
+    ).all(...ids) as {
+      plan_id: string;
+      state: string;
     }[];
-    return rows.map((r) => ({ ts: r.ts, run: r.run, kind: r.kind, ...JSON.parse(r.data) }));
+    const byPlan = new Map<string, unknown[]>();
+    for (const i of iRows) {
+      const list = byPlan.get(i.plan_id) ?? [];
+      if (!list.length) byPlan.set(i.plan_id, list);
+      list.push(jp(i.state));
+    }
+    return pRows.map((r) =>
+      S.PlanRoundSchema.parse({
+        ...jp(r.state),
+        id: this.#unscope(r.id),
+        queue: byPlan.get(r.id) ?? [],
+      }),
+    );
   }
 
-  events(): LoopEvent[] {
-    const rows = this.db
-      .query("SELECT ts, run, kind, data FROM events WHERE project_key = ? ORDER BY id")
-      .all(this.projectKey) as {
-      ts: string;
-      run: string;
-      kind: string;
-      data: string;
-    }[];
-    return rows.map((r) => ({ ts: r.ts, run: r.run, kind: r.kind, ...JSON.parse(r.data) }));
-  }
-
-  /**
-   * What `runs/list` shows of each run, by key: the key, kind, phase and the two times, and no title, worktree,
-   * branch or PR address (those columns are not selected).
-   */
-  runSummaries(): {
-    key: string;
-    kind: string;
-    phase: string;
-    startedAt: string;
-    updatedAt: string;
-  }[] {
-    return (
-      this.db
-        .query(
-          "SELECT key, kind, phase, started_at, updated_at FROM runs WHERE project_key = ? ORDER BY key",
+  timelinePage(limit: number, before?: { ts: string; id: string }) {
+    const pk = this.projectKey;
+    const cap = limit + 1;
+    const pageRows = (table: string, idCol: string, sortExpr: string, exprArgs: SqlArg[]) => {
+      const [where, tail] = !before
+        ? ["", [cap]]
+        : before.id === ""
+          ? [" AND updated_at < ?", [before.ts, cap]]
+          : [
+              ` AND (updated_at < ? OR (updated_at = ? AND ${sortExpr} < ?))`,
+              [before.ts, before.ts, ...exprArgs, before.id, cap],
+            ];
+      const sql = `SELECT ${idCol} AS raw_id, updated_at AS ts, ${sortExpr} AS sort_key FROM ${table} WHERE project_key = ?${where} ORDER BY updated_at DESC, ${idCol} DESC LIMIT ?`;
+      return this.#all<{ raw_id: string; ts: string; sort_key: string }>(
+        sql,
+        ...exprArgs,
+        pk,
+        ...tail,
+      );
+    };
+    const pExpr = "('plan:' || CASE WHEN ? = '' THEN id ELSE substr(id, length(?) + 2) END)";
+    const merged = [
+      ...pageRows("runs", "key", "('run:' || key)", []).map((r) => ({
+        kind: "run" as const,
+        ...r,
+      })),
+      ...pageRows("plans", "id", pExpr, [pk, pk]).map((p) => ({ kind: "plan" as const, ...p })),
+    ].sort((a, b) => (b.ts !== a.ts ? (b.ts > a.ts ? 1 : -1) : b.sort_key > a.sort_key ? 1 : -1));
+    const slice = merged.slice(0, limit);
+    const rKeys = slice.filter((r) => r.kind === "run").map((r) => r.raw_id);
+    const pIds = slice.filter((r) => r.kind === "plan").map((r) => r.raw_id);
+    const runs = rKeys.length
+      ? (
+          this.#q(
+            `SELECT * FROM runs WHERE project_key = ? AND key IN (${inSql(rKeys)})`,
+            rKeys.length <= 16,
+          ).all(pk, ...rKeys) as RawRow[]
+        ).map((r) => toRecord(r, false))
+      : [];
+    const plans = pIds.length
+      ? this.#hydratePlans(
+          this.#q(
+            `SELECT id, state FROM plans WHERE project_key = ? AND id IN (${inSql(pIds)})`,
+            pIds.length <= 16,
+          ).all(pk, ...pIds) as { id: string; state: string }[],
         )
-        .all(this.projectKey) as {
-        key: string;
-        kind: string;
-        phase: string;
-        started_at: string;
-        updated_at: string;
-      }[]
-    ).map((r) => ({
-      key: r.key,
-      kind: r.kind,
-      phase: r.phase,
-      startedAt: r.started_at,
-      updatedAt: r.updated_at,
-    }));
+      : [];
+    return { runs, plans, hasMore: merged.length > limit };
   }
 
-  /**
-   * A page of events with `id > afterSeq`, oldest first (`id` is the `seq`), and the newest `id` there is
-   * (0 when none). Only `id`, `ts`, `run` and `kind` are selected: `data` may hold paths or addresses.
-   */
-  eventsPage(
-    afterSeq: number,
-    limit: number,
-  ): { events: { seq: number; ts: string; run: string; kind: string }[]; maxSeq: number } {
-    const events = this.db
-      .query(
-        "SELECT id AS seq, ts, run, kind FROM events WHERE project_key = ? AND id > ? ORDER BY id LIMIT ?",
-      )
-      .all(this.projectKey, afterSeq, limit) as {
-      seq: number;
-      ts: string;
-      run: string;
-      kind: string;
-    }[];
-    const row = this.db
-      .query("SELECT MAX(id) AS max FROM events WHERE project_key = ?")
-      .get(this.projectKey) as { max: number | null };
-    return { events, maxSeq: row.max ?? 0 };
-  }
+  runSummaries = () =>
+    this.#all<{ key: string; kind: string; phase: string; startedAt: string; updatedAt: string }>(
+      "SELECT key, kind, phase, started_at AS startedAt, updated_at AS updatedAt FROM runs WHERE project_key = ? ORDER BY key",
+      this.projectKey,
+    );
+  runListRows = () =>
+    this.#all<
+      Pick<S.RunRecord, "key" | "title" | "kind" | "phase" | "round" | "startedAt" | "updatedAt">
+    >(
+      "SELECT key, title, kind, phase, round, started_at AS startedAt, updated_at AS updatedAt FROM runs WHERE project_key = ? ORDER BY key",
+      this.projectKey,
+    );
+  eventsPage = (afterSeq: number, limit: number) => ({
+    events: this.#all<{ seq: number; ts: string; run: string; kind: string }>(
+      "SELECT id AS seq, ts, run, kind FROM events WHERE project_key = ? AND id > ? ORDER BY id LIMIT ?",
+      this.projectKey,
+      afterSeq,
+      limit,
+    ),
+    maxSeq:
+      this.#get<{ max: number | null }>(
+        "SELECT MAX(id) AS max FROM events WHERE project_key = ?",
+        this.projectKey,
+      )?.max ?? 0,
+  });
 
   #planId(id: string): string {
-    if (!PLAN_ROUND_ID.test(id)) throw new Error(`not a planning round id: ${id}`);
+    if (!S.PLAN_ROUND_ID.test(id)) throw new Error(`not a planning round id: ${id}`);
     return id;
   }
-
-  planBodiesDir(id: string): string {
-    const safeId = this.#planId(id);
-    return this.projectKey === ""
-      ? join(this.dir, "plans", safeId, "bodies")
-      : join(this.dir, "plans", this.projectKey, safeId, "bodies");
-  }
-
-  #planFrom(dbId: string, logicalId: string, row: { state: string }): PlanRound {
-    const items = this.db
-      .query("SELECT state FROM plan_items WHERE plan_id = ? ORDER BY position")
-      .all(dbId) as { state: string }[];
-    return PlanRoundSchema.parse({
-      ...JSON.parse(row.state),
-      id: logicalId,
-      queue: items.map((i) => JSON.parse(i.state)),
-    });
-  }
-
-  loadPlan(id: string): PlanRound | undefined {
-    const logicalId = this.#planId(id);
-    const dbId = this.#scope(logicalId);
-    const row = this.db
-      .query("SELECT state FROM plans WHERE id = ? AND project_key = ?")
-      .get(dbId, this.projectKey) as {
-      state: string;
-    } | null;
-    return row === null ? undefined : this.#planFrom(dbId, logicalId, row);
-  }
-
-  /** Saves the round and makes its `bodies/` directory the first time. */
-  savePlan(round: PlanRoundInput): PlanRound {
-    this.#planId(round.id);
-    const next = this.putPlan(
-      PlanRoundSchema.parse({ ...round, updatedAt: this.now().toISOString() }),
+  loadPlan(id: string): S.PlanRound | undefined {
+    const r = this.#get<{ id: string; state: string }>(
+      "SELECT id, state FROM plans WHERE id = ? AND project_key = ?",
+      this.#scope(this.#planId(id)),
+      this.projectKey,
     );
-    mkdirSync(this.planBodiesDir(next.id), { recursive: true, mode: 0o700 });
-    return next;
+    return r ? this.#hydratePlans([r])[0] : undefined;
   }
-
-  /** Writes the round as it is, `updatedAt` too (an import keeps the time it had). */
-  putPlan(next: PlanRound): PlanRound {
-    this.#planId(next.id);
-    const dbId = this.#scope(next.id);
+  savePlan = (round: S.PlanRoundInput): S.PlanRound =>
+    this.putPlan(
+      S.PlanRoundSchema.parse({ ...round, id: this.#planId(round.id), updatedAt: this.#iso() }),
+    );
+  putPlan(next: S.PlanRound): S.PlanRound {
+    const dbId = this.#scope(this.#planId(next.id));
     const { queue, ...rest } = next;
     this.db.transaction(() => {
-      this.db
-        .query(
-          `INSERT INTO plans (id, project_key, phase, started_at, updated_at, state) VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT (id) DO UPDATE SET project_key = excluded.project_key, phase = excluded.phase,
-             started_at = excluded.started_at, updated_at = excluded.updated_at, state = excluded.state`,
-        )
-        .run(
-          dbId,
-          this.projectKey,
-          next.phase,
-          next.startedAt,
-          next.updatedAt,
-          JSON.stringify(rest),
-        );
-      this.db.query("DELETE FROM plan_items WHERE plan_id = ?").run(dbId);
-      queue.forEach((item, position) => {
-        this.db
-          .query("INSERT INTO plan_items (plan_id, position, key, state) VALUES (?, ?, ?, ?)")
-          .run(dbId, position, item.key, JSON.stringify(item));
-      });
+      const sql =
+        "INSERT INTO plans (id, project_key, phase, started_at, updated_at, state) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET project_key = excluded.project_key, phase = excluded.phase, started_at = excluded.started_at, updated_at = excluded.updated_at, state = excluded.state";
+      this.#run(
+        sql,
+        dbId,
+        this.projectKey,
+        next.phase,
+        next.startedAt,
+        next.updatedAt,
+        JSON.stringify(rest),
+      );
+      this.#run("DELETE FROM plan_items WHERE plan_id = ?", dbId);
+      const ins = this.#q(
+        "INSERT INTO plan_items (plan_id, position, key, state) VALUES (?, ?, ?, ?)",
+      );
+      for (const [pos, item] of queue.entries()) ins.run(dbId, pos, item.key, JSON.stringify(item));
     })();
+    addIds(
+      this.#cachedSessions(),
+      next.triageSessionId,
+      ...queue.flatMap((i) => [i.shapeSessionId, i.qaSessionId]),
+    );
     return next;
   }
-
-  plans(): PlanRound[] {
-    const rows = this.db
-      .query("SELECT id, state FROM plans WHERE project_key = ? ORDER BY id")
-      .all(this.projectKey) as {
-      id: string;
-      state: string;
-    }[];
-    return rows.map((r) => this.#planFrom(r.id, this.#unscope(r.id), r));
-  }
-
-  unfinishedPlans(): PlanRound[] {
-    return this.plans().filter((r) => r.phase !== "finished" && r.phase !== "abandoned");
-  }
-
-  loadPlanIndex(): PlanIndex {
-    const row = this.db
-      .query("SELECT value FROM meta WHERE key = ?")
-      .get(this.#scope("plan_index")) as {
-      value: string;
-    } | null;
-    return PlanIndexSchema.parse(row === null ? {} : JSON.parse(row.value));
-  }
-
-  savePlanIndex(index: PlanIndex): void {
-    this.db
-      .query(
-        `INSERT INTO meta (key, value) VALUES (?, ?)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-      )
-      .run(this.#scope("plan_index"), JSON.stringify(PlanIndexSchema.parse(index)));
-  }
-
-  loadPlanMemory(): PlanMemory {
-    const rows = this.db
-      .query("SELECT key, state FROM plan_memory WHERE project_key = ? ORDER BY key")
-      .all(this.projectKey) as {
-      key: string;
-      state: string;
-    }[];
-    return PlanMemorySchema.parse(
-      Object.fromEntries(rows.map((r) => [this.#unscope(r.key), JSON.parse(r.state)])),
+  plans = () =>
+    this.#hydratePlans(
+      this.#all("SELECT id, state FROM plans WHERE project_key = ? ORDER BY id", this.projectKey),
     );
-  }
-
-  /** Replaces the whole memory, as the file does. */
-  savePlanMemory(memory: PlanMemory): void {
-    const checked = PlanMemorySchema.parse(memory);
+  unfinishedPlans = () =>
+    this.#hydratePlans(
+      this.#all(
+        "SELECT id, state FROM plans WHERE project_key = ? AND phase NOT IN ('finished', 'abandoned') ORDER BY id",
+        this.projectKey,
+      ),
+    );
+  loadPlanIndex = (): S.PlanIndex =>
+    S.PlanIndexSchema.parse(
+      jp(
+        this.#get<{ value: string }>(
+          "SELECT value FROM meta WHERE key = ?",
+          this.#scope("plan_index"),
+        )?.value ?? "{}",
+      ),
+    );
+  savePlanIndex = (index: S.PlanIndex) =>
+    void this.#run(
+      "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      this.#scope("plan_index"),
+      JSON.stringify(S.PlanIndexSchema.parse(index)),
+    );
+  loadPlanMemory = (): S.PlanMemory =>
+    S.PlanMemorySchema.parse(
+      Object.fromEntries(
+        this.#all<{ key: string; state: string }>(
+          "SELECT key, state FROM plan_memory WHERE project_key = ? ORDER BY key",
+          this.projectKey,
+        ).map((r) => [this.#unscope(r.key), jp(r.state)]),
+      ),
+    );
+  savePlanMemory(memory: S.PlanMemory): void {
+    const checked = S.PlanMemorySchema.parse(memory);
     this.db.transaction(() => {
-      this.db.query("DELETE FROM plan_memory WHERE project_key = ?").run(this.projectKey);
-      for (const [key, entry] of Object.entries(checked)) {
-        this.db
-          .query("INSERT INTO plan_memory (project_key, key, state) VALUES (?, ?, ?)")
-          .run(this.projectKey, this.#scope(key), JSON.stringify(entry));
-      }
+      this.#run("DELETE FROM plan_memory WHERE project_key = ?", this.projectKey);
+      const ins = this.#q("INSERT INTO plan_memory (project_key, key, state) VALUES (?, ?, ?)");
+      for (const [k, v] of Object.entries(checked))
+        ins.run(this.projectKey, this.#scope(k), JSON.stringify(v));
     })();
   }
 
-  /**
-   * Something to do to the tracker, written with the change that calls for it. A `dedupe` already there is left as it
-   * is: returns whether this call made the intent.
-   */
   intent(runKey: string, kind: string, payload: unknown, dedupe: string): boolean {
-    const at = this.now().toISOString();
+    const at = this.#iso();
+    const sql =
+      "INSERT OR IGNORE INTO intents (project_key, run_key, kind, payload, dedupe, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)";
     return (
-      this.db
-        .query(
-          `INSERT OR IGNORE INTO intents (project_key, run_key, kind, payload, dedupe, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(this.projectKey, runKey, kind, JSON.stringify(payload), this.#scope(dedupe), at, at)
-        .changes > 0
+      this.#run(
+        sql,
+        this.projectKey,
+        runKey,
+        kind,
+        JSON.stringify(payload),
+        this.#scope(dedupe),
+        at,
+        at,
+      ) > 0
     );
   }
-
-  /** The intents that gave up, oldest first. */
-  stuckIntents(): Intent[] {
-    return this.#intents(
+  #intents = (sql: string, ...args: SqlArg[]): Intent[] =>
+    this.#all(sql, ...args).map((r) => {
+      const { projectKey: _p, ...c } = camel(r);
+      return { ...c, payload: jp(r.payload), dedupe: this.#unscope(r.dedupe as string) } as Intent;
+    });
+  stuckIntents = () =>
+    this.#intents(
       "SELECT * FROM intents WHERE project_key = ? AND status = 'stuck' ORDER BY id",
       this.projectKey,
     );
-  }
-
-  /** Whether an intent of this id exists, whatever its status. */
-  intentExists(id: number): boolean {
-    return (
-      this.db
-        .query("SELECT 1 FROM intents WHERE id = ? AND project_key = ?")
-        .get(id, this.projectKey) !== null
-    );
-  }
-
-  /** The intents still to do, oldest first. */
-  pendingIntents(): Intent[] {
-    return this.#intents(
+  pendingIntents = () =>
+    this.#intents(
       "SELECT * FROM intents WHERE project_key = ? AND status = 'pending' ORDER BY id",
       this.projectKey,
     );
-  }
-
-  /** The newest intent of a kind for a run, whatever its status. */
-  lastIntent(runKey: string, kind: string): Intent | undefined {
-    return this.#intents(
+  intentExists = (id: number) =>
+    this.#get("SELECT 1 FROM intents WHERE id = ? AND project_key = ?", id, this.projectKey) !==
+    null;
+  pendingMoveKeys = (): string[] =>
+    this.#all<{ run_key: string }>(
+      "SELECT DISTINCT run_key FROM intents WHERE project_key = ? AND status = 'pending' AND kind = 'move'",
+      this.projectKey,
+    ).map((r) => r.run_key);
+  lastIntent = (runKey: string, kind: string): Intent | undefined =>
+    this.#intents(
       "SELECT * FROM intents WHERE project_key = ? AND run_key = ? AND kind = ? ORDER BY id DESC LIMIT 1",
       this.projectKey,
       runKey,
       kind,
     )[0];
-  }
-
-  /** How many intents of a kind a run has had: the sequence number of the next. */
-  countIntents(runKey: string, kind: string): number {
-    const row = this.db
-      .query("SELECT COUNT(*) AS n FROM intents WHERE project_key = ? AND run_key = ? AND kind = ?")
-      .get(this.projectKey, runKey, kind) as { n: number };
-    return row.n;
-  }
-
-  /** How many events of a kind a run has had. */
-  countEvents(run: string, kind: string): number {
-    const row = this.db
-      .query("SELECT COUNT(*) AS n FROM events WHERE project_key = ? AND run = ? AND kind = ?")
-      .get(this.projectKey, run, kind) as { n: number };
-    return row.n;
-  }
-
-  #intents(sql: string, ...args: string[]): Intent[] {
-    const rows = this.db.query(sql).all(...args) as {
-      id: number;
-      run_key: string;
-      kind: string;
-      payload: string;
-      dedupe: string;
-      status: IntentStatus;
-      attempts: number;
-      last_error: string | null;
-      next_at: string | null;
-      waits: number;
-      created_at: string;
-      updated_at: string;
-    }[];
-    return rows.map((r) => ({
-      id: r.id,
-      runKey: r.run_key,
-      kind: r.kind,
-      payload: JSON.parse(r.payload),
-      dedupe: this.#unscope(r.dedupe),
-      status: r.status,
-      attempts: r.attempts,
-      lastError: r.last_error,
-      nextAt: r.next_at,
-      waits: r.waits,
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    }));
-  }
-
-  /** One attempt at an intent ended: `done`, `stuck`, or `pending` to try again. Counts the attempt. */
+  countIntents = (runKey: string, kind: string): number =>
+    this.#get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM intents WHERE project_key = ? AND run_key = ? AND kind = ?",
+      this.projectKey,
+      runKey,
+      kind,
+    )?.n ?? 0;
+  countEvents = (run: string, kind: string): number =>
+    this.#get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM events WHERE project_key = ? AND run = ? AND kind = ?",
+      this.projectKey,
+      run,
+      kind,
+    )?.n ?? 0;
   markIntent(id: number, status: IntentStatus, error: string | null = null): void {
-    const changed = this.db
-      .query(
-        `UPDATE intents SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ? AND project_key = ?`,
-      )
-      .run(status, error, this.now().toISOString(), id, this.projectKey).changes;
-    if (changed === 0) throw new Error(`no intent ${id}`);
+    const sql =
+      "UPDATE intents SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ? AND project_key = ?";
+    if (!this.#run(sql, status, error, this.#iso(), id, this.projectKey))
+      throw new Error(`no intent ${id}`);
   }
-
-  /** An attempt failed for a reason that is not the intent's fault (the network): stays pending, not counted, tried again at `nextAt`. */
   deferIntent(id: number, error: string, nextAt: string): void {
-    const changed = this.db
-      .query(
-        `UPDATE intents SET waits = waits + 1, next_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND project_key = ? AND status = 'pending'`,
-      )
-      .run(nextAt, error, this.now().toISOString(), id, this.projectKey).changes;
-    if (changed === 0) throw new Error(`no pending intent ${id}`);
+    const sql =
+      "UPDATE intents SET waits = waits + 1, next_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND project_key = ? AND status = 'pending'";
+    if (!this.#run(sql, nextAt, error, this.#iso(), id, this.projectKey))
+      throw new Error(`no pending intent ${id}`);
   }
-
-  /** A stuck intent goes back to pending with nothing counted. Returns the intents it changed. */
   requeueIntents(ids: number[]): number[] {
-    const out: number[] = [];
-    for (const id of ids) {
-      const changed = this.db
-        .query(
-          `UPDATE intents SET status = 'pending', attempts = 0, waits = 0, next_at = NULL, updated_at = ? WHERE id = ? AND project_key = ? AND status = 'stuck'`,
-        )
-        .run(this.now().toISOString(), id, this.projectKey).changes;
-      if (changed > 0) out.push(id);
-    }
-    return out;
+    const upd = this.#q(
+      "UPDATE intents SET status = 'pending', attempts = 0, waits = 0, next_at = NULL, updated_at = ? WHERE id = ? AND project_key = ? AND status = 'stuck'",
+    );
+    const ts = this.#iso();
+    return ids.filter((id) => upd.run(ts, id, this.projectKey).changes > 0);
   }
 
-  /** The loop is alive on this run. */
-  beat(runKey: string, detail: string | null = null): void {
-    this.db
-      .query(
-        `INSERT INTO heartbeats (project_key, run_key, at, detail) VALUES (?, ?, ?, ?)
-         ON CONFLICT (run_key) DO UPDATE SET project_key = excluded.project_key, at = excluded.at, detail = excluded.detail`,
-      )
-      .run(this.projectKey, this.#scope(runKey), this.now().toISOString(), detail);
-  }
+  beat = (runKey: string, detail: string | null = null) =>
+    void this.#run(
+      "INSERT INTO heartbeats (project_key, run_key, at, detail) VALUES (?, ?, ?, ?) ON CONFLICT (run_key) DO UPDATE SET project_key = excluded.project_key, at = excluded.at, detail = excluded.detail",
+      this.projectKey,
+      this.#scope(runKey),
+      this.#iso(),
+      detail,
+    );
+  heartbeats = () =>
+    this.#all<{ run_key: string; at: string; detail: string | null }>(
+      "SELECT run_key, at, detail FROM heartbeats WHERE project_key = ? ORDER BY run_key",
+      this.projectKey,
+    ).map((r) => ({
+      runKey: this.#unscope(r.run_key),
+      at: r.at,
+      detail: r.detail,
+    }));
 
-  /** The review task for this commit, made if it is not there; one row per repo, PR and commit. */
   reviewTask(repo: string, pr: number, headSha: string, origin: string): ReviewTask {
-    const at = this.now().toISOString();
-    this.db
-      .query(
-        `INSERT INTO review_tasks (repo, pr, head_sha, origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (repo, pr, head_sha) DO NOTHING`,
-      )
-      .run(repo, pr, headSha, origin, at, at);
+    const at = this.#iso();
+    this.#run(
+      "INSERT INTO review_tasks (repo, pr, head_sha, origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (repo, pr, head_sha) DO NOTHING",
+      repo,
+      pr,
+      headSha,
+      origin,
+      at,
+      at,
+    );
     return this.findReviewTask(repo, pr, headSha) as ReviewTask;
   }
-
   findReviewTask(repo: string, pr: number, headSha: string): ReviewTask | undefined {
-    const row = this.db
-      .query("SELECT * FROM review_tasks WHERE repo = ? AND pr = ? AND head_sha = ?")
-      .get(repo, pr, headSha) as ReviewTaskRow | null;
-    return row === null ? undefined : toTask(row);
+    const r = this.#get(
+      "SELECT * FROM review_tasks WHERE repo = ? AND pr = ? AND head_sha = ?",
+      repo,
+      pr,
+      headSha,
+    );
+    return r
+      ? {
+          ...camel<ReviewTask>(r),
+          verdict: r.verdict === null ? null : jp(r.verdict),
+          sessions: jp(r.sessions),
+          commented: jp(r.commented),
+        }
+      : undefined;
   }
-
-  /**
-   * Takes a pending task: true for exactly one caller. A running task nobody touched for `leaseMs` is taken too: its
-   * claimer died without releasing it.
-   */
   claimReviewTask(id: number, leaseMs = 0): boolean {
     const now = this.now();
-    const stale = new Date(now.getTime() - leaseMs).toISOString();
+    const sql =
+      "UPDATE review_tasks SET status = 'running', updated_at = ? WHERE id = ? AND (status = 'pending' OR (status = 'running' AND ? > 0 AND updated_at < ?))";
     return (
-      this.db
-        .query(
-          `UPDATE review_tasks SET status = 'running', updated_at = ?
-           WHERE id = ? AND (status = 'pending' OR (status = 'running' AND ? > 0 AND updated_at < ?))`,
-        )
-        .run(now.toISOString(), id, leaseMs, stale).changes > 0
+      this.#run(
+        sql,
+        now.toISOString(),
+        id,
+        leaseMs,
+        new Date(now.getTime() - leaseMs).toISOString(),
+      ) > 0
     );
   }
-
-  /** Puts a running task back (the claimer died or gave up without a result). */
-  releaseReviewTask(id: number): void {
-    this.db
-      .query(
-        "UPDATE review_tasks SET status = 'pending', updated_at = ? WHERE id = ? AND status = 'running'",
-      )
-      .run(this.now().toISOString(), id);
+  releaseReviewTask = (id: number) =>
+    void this.#run(
+      "UPDATE review_tasks SET status = 'pending', updated_at = ? WHERE id = ? AND status = 'running'",
+      this.#iso(),
+      id,
+    );
+  #editReviewList(
+    id: number,
+    col: "sessions" | "commented",
+    withTs: boolean,
+    fn: (xs: string[]) => string[] | null,
+  ): boolean {
+    const r = this.#get(`SELECT ${col} FROM review_tasks WHERE id = ?`, id);
+    if (!r) return false;
+    const next = fn(jp(r[col]) as string[]);
+    if (!next) return false;
+    this.#run(
+      `UPDATE review_tasks SET ${col} = ?${withTs ? ", updated_at = ?" : ""} WHERE id = ?`,
+      JSON.stringify(next),
+      ...(withTs ? [this.#iso(), id] : [id]),
+    );
+    return true;
   }
-
-  /** Puts a finished task back to pending so it is reviewed again (a person sent an escalated ticket back). */
   reopenReviewTask(id: number, forget: readonly string[] = []): void {
-    this.db
-      .query(
-        "UPDATE review_tasks SET status = 'pending', updated_at = ? WHERE id = ? AND status = 'done'",
-      )
-      .run(this.now().toISOString(), id);
-    if (forget.length === 0) return;
-    // Comment marks the caller wants said again the next time (the task was reviewed anew).
-    const row = this.db.query("SELECT commented FROM review_tasks WHERE id = ?").get(id) as {
-      commented: string;
-    } | null;
-    if (row === null) return;
-    const kept = (JSON.parse(row.commented) as string[]).filter(
-      (e) => !forget.some((f) => e.endsWith(`:${f}`)),
+    this.#run(
+      "UPDATE review_tasks SET status = 'pending', updated_at = ? WHERE id = ? AND status = 'done'",
+      this.#iso(),
+      id,
     );
-    this.db
-      .query("UPDATE review_tasks SET commented = ? WHERE id = ?")
-      .run(JSON.stringify(kept), id);
+    if (forget.length)
+      this.#editReviewList(id, "commented", false, (xs) =>
+        xs.filter((e) => !forget.some((f) => e.endsWith(`:${f}`))),
+      );
   }
+  addReviewSession = (id: number, sessionId: string) =>
+    void this.#editReviewList(id, "sessions", true, (xs) => [...xs, sessionId]);
+  finishReviewTask = (id: number, decision: string, verdict: unknown) =>
+    void this.#run(
+      "UPDATE review_tasks SET status = 'done', decision = ?, verdict = ?, updated_at = ? WHERE id = ?",
+      decision,
+      JSON.stringify(verdict ?? null),
+      this.#iso(),
+      id,
+    );
+  markReviewCommented = (id: number, entry: string) =>
+    this.#editReviewList(id, "commented", true, (xs) =>
+      xs.includes(entry) ? null : [...xs, entry],
+    );
 
-  /** Appends the session id of one attempt. */
-  addReviewSession(id: number, sessionId: string): void {
-    const row = this.db.query("SELECT sessions FROM review_tasks WHERE id = ?").get(id) as {
-      sessions: string;
-    } | null;
-    if (row === null) return;
-    const sessions = [...(JSON.parse(row.sessions) as string[]), sessionId];
-    this.db
-      .query("UPDATE review_tasks SET sessions = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(sessions), this.now().toISOString(), id);
-  }
-
-  finishReviewTask(id: number, decision: string, verdict: unknown): void {
-    this.db
-      .query(
-        "UPDATE review_tasks SET status = 'done', decision = ?, verdict = ?, updated_at = ? WHERE id = ?",
-      )
-      .run(decision, JSON.stringify(verdict ?? null), this.now().toISOString(), id);
-  }
-
-  /** Notes that "<sha>:<decision>" was commented on the PR: true the first time only. */
-  markReviewCommented(id: number, entry: string): boolean {
-    const row = this.db.query("SELECT commented FROM review_tasks WHERE id = ?").get(id) as {
-      commented: string;
-    } | null;
-    if (row === null) return false;
-    const commented = JSON.parse(row.commented) as string[];
-    if (commented.includes(entry)) return false;
-    this.db
-      .query("UPDATE review_tasks SET commented = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify([...commented, entry]), this.now().toISOString(), id);
-    return true;
-  }
-
-  /** Work `owner` waits on `subject`; looks again at `recheckAt`. Registering again moves the time and clears the wake. */
-  wait(owner: string, subject: string, recheckAt: string): void {
-    this.db
-      .query(
-        `INSERT INTO waits (owner, subject, recheck_at, created_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT (owner, subject) DO UPDATE SET recheck_at = excluded.recheck_at, woken_at = NULL`,
-      )
-      .run(this.#scope(owner), this.#scope(subject), recheckAt, this.now().toISOString());
-  }
-
-  clearWaits(owner: string): void {
-    this.db.query("DELETE FROM waits WHERE owner = ?").run(this.#scope(owner));
-  }
-
-  waits(owner?: string): Wait[] {
-    const rows = (
-      owner !== undefined
-        ? this.db
-            .query("SELECT * FROM waits WHERE owner = ? ORDER BY subject")
-            .all(this.#scope(owner))
-        : this.projectKey === ""
-          ? this.db.query("SELECT * FROM waits ORDER BY owner, subject").all()
-          : this.db
-              .query("SELECT * FROM waits WHERE owner LIKE ? ESCAPE '\\' ORDER BY owner, subject")
-              .all(this.#scopePrefixLike())
-    ) as WaitRow[];
-    return rows.map((r) => ({
-      ...toWait(r),
-      owner: this.#unscope(r.owner),
-      subject: this.#unscope(r.subject),
-    }));
-  }
-
-  /** Waits that were woken or whose time has come. */
-  dueWaits(): Wait[] {
-    const nowIso = this.now().toISOString();
-    const rows = (
+  wait = (owner: string, subject: string, recheckAt: string) =>
+    void this.#run(
+      "INSERT INTO waits (owner, subject, recheck_at, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (owner, subject) DO UPDATE SET recheck_at = excluded.recheck_at, woken_at = NULL",
+      this.#scope(owner),
+      this.#scope(subject),
+      recheckAt,
+      this.#iso(),
+    );
+  clearWaits = (owner: string) =>
+    void this.#run("DELETE FROM waits WHERE owner = ?", this.#scope(owner));
+  #toWait = (r: RawRow): Wait => ({
+    ...camel<Wait>(r),
+    owner: this.#unscope(r.owner as string),
+    subject: this.#unscope(r.subject as string),
+  });
+  #waitsQuery = (extraWhere = "", extraArgs: SqlArg[] = []): Wait[] => {
+    const [base, args] =
       this.projectKey === ""
-        ? this.db
-            .query(
-              "SELECT * FROM waits WHERE woken_at IS NOT NULL OR recheck_at <= ? ORDER BY owner, subject",
-            )
-            .all(nowIso)
-        : this.db
-            .query(
-              "SELECT * FROM waits WHERE owner LIKE ? ESCAPE '\\' AND (woken_at IS NOT NULL OR recheck_at <= ?) ORDER BY owner, subject",
-            )
-            .all(this.#scopePrefixLike(), nowIso)
-    ) as WaitRow[];
-    return rows.map((r) => ({
-      ...toWait(r),
-      owner: this.#unscope(r.owner),
-      subject: this.#unscope(r.subject),
-    }));
-  }
-
-  /**
-   * A signal on `subject`, once per `dedupe`: the first time wakes the work waiting on the subject (same
-   * transaction), and returns true; a repeat changes nothing and returns false.
-   */
+        ? [`SELECT * FROM waits${extraWhere ? ` WHERE ${extraWhere}` : ""}`, extraArgs]
+        : [
+            `SELECT * FROM waits WHERE owner >= ? AND owner < ?${extraWhere ? ` AND (${extraWhere})` : ""}`,
+            [`${this.projectKey}:`, `${this.projectKey};`, ...extraArgs],
+          ];
+    return this.#all(`${base} ORDER BY owner, subject`, ...args).map(this.#toWait);
+  };
+  waits = (owner?: string): Wait[] =>
+    owner === undefined
+      ? this.#waitsQuery()
+      : this.#all("SELECT * FROM waits WHERE owner = ? ORDER BY subject", this.#scope(owner)).map(
+          this.#toWait,
+        );
+  dueWaits = (): Wait[] =>
+    this.#waitsQuery("woken_at IS NOT NULL OR recheck_at <= ?", [this.#iso()]);
   signal(dedupe: string, subject: string, source: string): boolean {
-    const at = this.now().toISOString();
-    const scopedSubject = this.#scope(subject);
-    const inserted =
-      this.db
-        .query(
-          "INSERT INTO signals (dedupe, subject, source, at) VALUES (?, ?, ?, ?) ON CONFLICT (dedupe) DO NOTHING",
-        )
-        .run(this.#scope(dedupe), scopedSubject, source, at).changes > 0;
-    if (!inserted) return false;
-    this.db
-      .query("UPDATE waits SET woken_at = ? WHERE subject = ? AND woken_at IS NULL")
-      .run(at, scopedSubject);
+    const [at, scoped] = [this.#iso(), this.#scope(subject)];
+    if (
+      !this.#run(
+        "INSERT INTO signals (dedupe, subject, source, at) VALUES (?, ?, ?, ?) ON CONFLICT (dedupe) DO NOTHING",
+        this.#scope(dedupe),
+        scoped,
+        source,
+        at,
+      )
+    )
+      return false;
+    this.#run("UPDATE waits SET woken_at = ? WHERE subject = ? AND woken_at IS NULL", at, scoped);
     return true;
   }
 
-  prReview(repo: string, pr: number): PrReview {
-    const row = this.db
-      .query("SELECT reviews, capped, last_sha FROM pr_reviews WHERE repo = ? AND pr = ?")
-      .get(repo, pr) as { reviews: number; capped: number; last_sha: string | null } | null;
+  prReview(repo: string, pr: number) {
+    const r = this.#get<{ reviews: number; capped: number; last_sha: string | null }>(
+      "SELECT reviews, capped, last_sha FROM pr_reviews WHERE repo = ? AND pr = ?",
+      repo,
+      pr,
+    );
     return {
       repo,
       pr,
-      reviews: row?.reviews ?? 0,
-      capped: (row?.capped ?? 0) !== 0,
-      lastSha: row?.last_sha ?? null,
+      reviews: r?.reviews ?? 0,
+      capped: (r?.capped ?? 0) !== 0,
+      lastSha: r?.last_sha ?? null,
     };
   }
-
-  /** Counts one more review of `sha`. */
-  countPrReview(repo: string, pr: number, sha: string): PrReview {
-    this.db
-      .query(
-        `INSERT INTO pr_reviews (repo, pr, reviews, last_sha) VALUES (?, ?, 1, ?)
-         ON CONFLICT (repo, pr) DO UPDATE SET reviews = reviews + 1, last_sha = excluded.last_sha`,
-      )
-      .run(repo, pr, sha);
+  countPrReview(repo: string, pr: number, sha: string) {
+    this.#run(
+      "INSERT INTO pr_reviews (repo, pr, reviews, last_sha) VALUES (?, ?, 1, ?) ON CONFLICT (repo, pr) DO UPDATE SET reviews = reviews + 1, last_sha = excluded.last_sha",
+      repo,
+      pr,
+      sha,
+    );
     return this.prReview(repo, pr);
   }
-
-  /** Notes the cap was said on the PR: true the first time only. */
   markPrCapped(repo: string, pr: number): boolean {
-    this.db
-      .query("INSERT INTO pr_reviews (repo, pr) VALUES (?, ?) ON CONFLICT (repo, pr) DO NOTHING")
-      .run(repo, pr);
+    this.#run(
+      "INSERT INTO pr_reviews (repo, pr) VALUES (?, ?) ON CONFLICT (repo, pr) DO NOTHING",
+      repo,
+      pr,
+    );
     return (
-      this.db
-        .query("UPDATE pr_reviews SET capped = 1 WHERE repo = ? AND pr = ? AND capped = 0")
-        .run(repo, pr).changes > 0
+      this.#run(
+        "UPDATE pr_reviews SET capped = 1 WHERE repo = ? AND pr = ? AND capped = 0",
+        repo,
+        pr,
+      ) > 0
     );
   }
 
-  heartbeats(): Heartbeat[] {
-    const rows = this.db
-      .query("SELECT run_key, at, detail FROM heartbeats WHERE project_key = ? ORDER BY run_key")
-      .all(this.projectKey) as { run_key: string; at: string; detail: string | null }[];
-    return rows.map((r) => ({ runKey: this.#unscope(r.run_key), at: r.at, detail: r.detail }));
-  }
-
-  /** Something to tell a person, once per `dedupe`: returns whether this call made it. */
   notice(
     runKey: string,
     kind: string,
@@ -1118,375 +998,193 @@ export class StoreOps {
     dedupe: string,
     session?: { kind: string; id: string },
   ): boolean {
-    return (
-      this.db
-        .query(
-          `INSERT OR IGNORE INTO notices (project_key, run_key, kind, text, dedupe, created_at, session_kind, session_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          this.projectKey,
-          runKey,
-          kind,
-          text,
-          this.#scope(dedupe),
-          this.now().toISOString(),
-          session?.kind ?? null,
-          session?.id ?? null,
-        ).changes > 0
+    const sql =
+      "INSERT OR IGNORE INTO notices (project_key, run_key, kind, text, dedupe, created_at, session_kind, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+    const ok =
+      this.#run(
+        sql,
+        this.projectKey,
+        runKey,
+        kind,
+        text,
+        this.#scope(dedupe),
+        this.#iso(),
+        session?.kind ?? null,
+        session?.id ?? null,
+      ) > 0;
+    if (ok && session?.id) addIds(this.#cachedSessions(), session.id);
+    return ok;
+  }
+  recentEvents = (run: string, limit: number) =>
+    this.#all<{ ts: string; kind: string }>(
+      "SELECT ts, kind FROM events WHERE project_key = ? AND run = ? ORDER BY id DESC LIMIT ?",
+      this.projectKey,
+      run,
+      limit,
+    ).reverse();
+  deleteNotice = (dedupe: string) =>
+    this.#run(
+      "DELETE FROM notices WHERE project_key = ? AND dedupe = ?",
+      this.projectKey,
+      this.#scope(dedupe),
+    ) > 0;
+  #noticesFrom = (rows: RawRow[]): Notice[] =>
+    rows.map((r) => {
+      const { projectKey: _p, ...c } = camel(r);
+      return { ...c, dedupe: this.#unscope(r.dedupe as string) } as Notice;
+    });
+  notices = () =>
+    this.#noticesFrom(
+      this.#all("SELECT * FROM notices WHERE project_key = ? ORDER BY id", this.projectKey),
     );
-  }
-
-  /** The latest `limit` events of a run, oldest first. */
-  recentEvents(run: string, limit: number): { ts: string; kind: string }[] {
-    const rows = this.db
-      .query(
-        "SELECT ts, kind FROM events WHERE project_key = ? AND run = ? ORDER BY id DESC LIMIT ?",
-      )
-      .all(this.projectKey, run, limit) as { ts: string; kind: string }[];
-    return rows.reverse();
-  }
-
-  /** Removes the notice with this `dedupe`; returns whether there was one. */
-  deleteNotice(dedupe: string): boolean {
-    return (
-      this.db
-        .query("DELETE FROM notices WHERE project_key = ? AND dedupe = ?")
-        .run(this.projectKey, this.#scope(dedupe)).changes > 0
+  noticesFor = (runKeys: readonly string[], kind?: string): Notice[] =>
+    !runKeys.length
+      ? []
+      : this.#noticesFrom(
+          this.#q(
+            `SELECT * FROM notices WHERE project_key = ? AND run_key IN (${inSql(runKeys)})${kind ? " AND kind = ?" : ""} ORDER BY id`,
+            runKeys.length <= 16,
+          ).all(this.projectKey, ...runKeys, ...(kind ? [kind] : [])) as RawRow[],
+        );
+  action = (runKey: string, kind: string, data: unknown = {}): number =>
+    Number(
+      this.#q(
+        "INSERT INTO actions (project_key, ts, run_key, kind, data) VALUES (?, ?, ?, ?, ?)",
+      ).run(this.projectKey, this.#iso(), runKey, kind, JSON.stringify(data)).lastInsertRowid,
     );
-  }
-
-  notices(): Notice[] {
-    const rows = this.db
-      .query("SELECT * FROM notices WHERE project_key = ? ORDER BY id")
-      .all(this.projectKey) as {
-      id: number;
-      run_key: string;
-      kind: string;
-      text: string;
-      dedupe: string;
-      created_at: string;
-      session_kind: string | null;
-      session_id: string | null;
-    }[];
-    return rows.map((r) => ({
-      id: r.id,
-      runKey: r.run_key,
-      kind: r.kind,
-      text: r.text,
-      dedupe: this.#unscope(r.dedupe),
-      createdAt: r.created_at,
-      sessionKind: r.session_kind,
-      sessionId: r.session_id,
+  actions = (runKey?: string) =>
+    this.#all(
+      `SELECT * FROM actions WHERE project_key = ?${runKey === undefined ? "" : " AND run_key = ?"} ORDER BY id`,
+      this.projectKey,
+      ...(runKey === undefined ? [] : [runKey]),
+    ).map((r) => ({
+      id: r.id as number,
+      ts: r.ts as string,
+      runKey: r.run_key as string,
+      kind: r.kind as string,
+      data: jp(r.data),
     }));
-  }
-
-  /** What the loop did to the outside, appended and never changed. */
-  action(runKey: string, kind: string, data: unknown = {}): number {
-    return Number(
-      this.db
-        .query("INSERT INTO actions (project_key, ts, run_key, kind, data) VALUES (?, ?, ?, ?, ?)")
-        .run(this.projectKey, this.now().toISOString(), runKey, kind, JSON.stringify(data))
-        .lastInsertRowid,
-    );
-  }
-
-  actions(runKey?: string): Action[] {
-    const rows = (
-      runKey === undefined
-        ? this.db
-            .query("SELECT * FROM actions WHERE project_key = ? ORDER BY id")
-            .all(this.projectKey)
-        : this.db
-            .query("SELECT * FROM actions WHERE project_key = ? AND run_key = ? ORDER BY id")
-            .all(this.projectKey, runKey)
-    ) as { id: number; ts: string; run_key: string; kind: string; data: string }[];
-    return rows.map((r) => ({
-      id: r.id,
-      ts: r.ts,
-      runKey: r.run_key,
-      kind: r.kind,
-      data: JSON.parse(r.data),
-    }));
-  }
 }
 
-export class SqliteStore implements LoopStore {
-  readonly #ops: StoreOps;
-  readonly #ownsDb: boolean;
+const addPk = (t: string, idx: string, cols: string) => [
+  `ALTER TABLE ${t} ADD COLUMN project_key TEXT NOT NULL DEFAULT ''`,
+  `CREATE INDEX ${idx} ON ${t} (${cols})`,
+];
+export const MIGRATIONS: readonly string[] = [
+  "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  "CREATE TABLE runs (key TEXT PRIMARY KEY, kind TEXT NOT NULL, phase TEXT NOT NULL, round INTEGER NOT NULL, issue_id INTEGER NOT NULL, issue_number INTEGER NOT NULL, title TEXT NOT NULL, worktree TEXT, blocked_reason TEXT, resume_from TEXT, pr_url TEXT, started_at TEXT NOT NULL, updated_at TEXT NOT NULL, state TEXT NOT NULL)",
+  "CREATE INDEX runs_phase ON runs (phase)",
+  "CREATE TABLE criteria (run_key TEXT PRIMARY KEY, items TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TABLE progress (id INTEGER PRIMARY KEY AUTOINCREMENT, run_key TEXT NOT NULL, round INTEGER NOT NULL, ts TEXT NOT NULL, text TEXT NOT NULL)",
+  "CREATE INDEX progress_run ON progress (run_key, id)",
+  "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, run TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)",
+  "CREATE INDEX events_run ON events (run, id)",
+  "CREATE TABLE intents (id INTEGER PRIMARY KEY AUTOINCREMENT, run_key TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, dedupe TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'stuck')), attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE INDEX intents_status ON intents (status, id)",
+  "CREATE TABLE heartbeats (run_key TEXT PRIMARY KEY, at TEXT NOT NULL, detail TEXT)",
+  "CREATE TABLE actions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, run_key TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)",
+  "CREATE INDEX actions_run ON actions (run_key, id)",
+  "CREATE TABLE notices (id INTEGER PRIMARY KEY AUTOINCREMENT, run_key TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, dedupe TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)",
+  "CREATE TABLE plans (id TEXT PRIMARY KEY, phase TEXT NOT NULL, started_at TEXT NOT NULL, updated_at TEXT NOT NULL, state TEXT NOT NULL)",
+  "CREATE TABLE plan_items (plan_id TEXT NOT NULL REFERENCES plans (id), position INTEGER NOT NULL, key TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (plan_id, position))",
+  "CREATE TABLE plan_memory (key TEXT PRIMARY KEY, state TEXT NOT NULL)",
+  "CREATE TABLE ci_state (run_key TEXT PRIMARY KEY, green_sha TEXT, checks TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "ALTER TABLE notices ADD COLUMN session_kind TEXT",
+  "ALTER TABLE notices ADD COLUMN session_id TEXT",
+  "ALTER TABLE intents ADD COLUMN next_at TEXT",
+  "ALTER TABLE intents ADD COLUMN waits INTEGER NOT NULL DEFAULT 0",
+  "CREATE TABLE run_graphs (run_key TEXT PRIMARY KEY, source TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, current_node_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TABLE graph_nodes (run_key TEXT NOT NULL, node_id TEXT NOT NULL, position INTEGER NOT NULL, origin TEXT NOT NULL, title TEXT NOT NULL, goal TEXT NOT NULL, depends_on TEXT NOT NULL, files_hint TEXT NOT NULL, verify TEXT NOT NULL, status TEXT NOT NULL, session_id TEXT, commit_sha TEXT, rounds INTEGER NOT NULL DEFAULT 0, last_error TEXT, summary TEXT, started_at TEXT, finished_at TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (run_key, node_id))",
+  "CREATE INDEX graph_nodes_run_pos ON graph_nodes (run_key, position)",
+  "CREATE TABLE review_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL, origin TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'done')), decision TEXT, verdict TEXT, sessions TEXT NOT NULL DEFAULT '[]', commented TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (repo, pr, head_sha))",
+  "CREATE TABLE waits (owner TEXT NOT NULL, subject TEXT NOT NULL, recheck_at TEXT NOT NULL, woken_at TEXT, created_at TEXT NOT NULL, PRIMARY KEY (owner, subject))",
+  "CREATE INDEX waits_subject ON waits (subject)",
+  "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, dedupe TEXT NOT NULL UNIQUE, subject TEXT NOT NULL, source TEXT NOT NULL, at TEXT NOT NULL)",
+  "CREATE TABLE pr_reviews (repo TEXT NOT NULL, pr INTEGER NOT NULL, reviews INTEGER NOT NULL DEFAULT 0, capped INTEGER NOT NULL DEFAULT 0, last_sha TEXT, PRIMARY KEY (repo, pr))",
+  ...[
+    "role TEXT NOT NULL DEFAULT 'dev'",
+    "verdict TEXT",
+    "report TEXT",
+    "inputs TEXT NOT NULL DEFAULT '[]'",
+    "artifacts TEXT NOT NULL DEFAULT '[]'",
+    "verdict_ref TEXT",
+  ].map((c) => `ALTER TABLE graph_nodes ADD COLUMN ${c}`),
+  "CREATE TABLE daemons (id TEXT PRIMARY KEY, roles TEXT NOT NULL, capabilities TEXT NOT NULL, registered_at TEXT NOT NULL, last_beat_at TEXT NOT NULL)",
+  "CREATE TABLE node_leases (id INTEGER PRIMARY KEY AUTOINCREMENT, run_key TEXT NOT NULL, node_id TEXT NOT NULL, role TEXT NOT NULL, workspace_key TEXT NOT NULL, owner TEXT NOT NULL, capability TEXT NOT NULL, started_at TEXT NOT NULL, renewed_at TEXT NOT NULL, expires_at TEXT NOT NULL, released_at TEXT, outcome TEXT, reason TEXT)",
+  "CREATE UNIQUE INDEX node_leases_active_node ON node_leases (run_key, node_id) WHERE released_at IS NULL",
+  "CREATE UNIQUE INDEX node_leases_active_workspace ON node_leases (workspace_key) WHERE released_at IS NULL AND role = 'coder'",
+  "CREATE INDEX node_leases_owner ON node_leases (owner)",
+  "CREATE TABLE node_slots (run_key TEXT NOT NULL, node_id TEXT NOT NULL, role TEXT NOT NULL, workspace_key TEXT NOT NULL, capability TEXT, state TEXT NOT NULL, ready_at TEXT NOT NULL, wait_ref TEXT, wake_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (run_key, node_id))",
+  "CREATE INDEX node_slots_state ON node_slots (state, ready_at, node_id)",
+  "ALTER TABLE graph_nodes ADD COLUMN scheduled_by INTEGER",
+  "ALTER TABLE node_slots ADD COLUMN last_graph_status TEXT",
+  "CREATE TABLE node_pending_signals (run_key TEXT NOT NULL, ref TEXT NOT NULL, node_id TEXT NOT NULL DEFAULT '', at TEXT NOT NULL, PRIMARY KEY (run_key, ref, node_id))",
+  "CREATE TABLE node_signal_acks (run_key TEXT NOT NULL, ref TEXT NOT NULL, node_id TEXT NOT NULL, signal_at TEXT NOT NULL, PRIMARY KEY (run_key, ref, node_id))",
+  ...addPk("runs", "runs_project_phase", "project_key, phase"),
+  ...addPk("events", "events_project_id", "project_key, id"),
+  ...addPk("intents", "intents_project_status", "project_key, status, id"),
+  ...addPk("notices", "notices_project_id", "project_key, id"),
+  ...addPk("actions", "actions_project_id", "project_key, id"),
+  ...addPk("heartbeats", "heartbeats_project", "project_key, run_key"),
+  ...addPk("plans", "plans_project", "project_key, id"),
+  ...addPk("plan_memory", "plan_memory_project", "project_key, key"),
+  ...[
+    ["idx_events_project_kind_id", "events (project_key, kind, id)"],
+    ["idx_events_project_run_kind_id", "events (project_key, run, kind, id)"],
+    ["idx_intents_project_run_kind_id", "intents (project_key, run_key, kind, id)"],
+    ["idx_runs_project_updated", "runs (project_key, updated_at, key)"],
+    ["idx_plans_project_started", "plans (project_key, started_at, id)"],
+    ["idx_plans_project_updated", "plans (project_key, updated_at, id)"],
+  ].map(([n, def]) => `CREATE INDEX IF NOT EXISTS ${n} ON ${def}`),
+];
 
-  private constructor(ops: StoreOps, ownsDb = true) {
-    this.#ops = ops;
-    this.#ownsDb = ownsDb;
+export const ALLOWED =
+  /^\s*(CREATE\s+(UNIQUE\s+)?(TABLE|INDEX)\b|ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\b)/i;
+export const schemaVersion = (db: Database): number => {
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get())
+    return 0;
+  const r = db.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+    value: string;
+  } | null;
+  return r === null ? 0 : Number.parseInt(r.value, 10);
+};
+export const migrate = (db: Database, path: string, migrations = MIGRATIONS): void => {
+  for (const sql of migrations)
+    if (!ALLOWED.test(sql)) throw new Error(`a migration may only add: ${sql.slice(0, 40)}`);
+  const from = schemaVersion(db);
+  if (from >= migrations.length) return;
+  if (from > 0) {
+    const backup = `${path}.bak-${from}`;
+    if (existsSync(backup)) rmSync(backup);
+    db.run("VACUUM INTO ?", [backup]);
+    chmodSync(backup, 0o600);
   }
-
-  /** The database as a file under the name `file` (the import fills `loop.db.importing`, then renames it). */
-  static openFile(dir: string, file: string, now: () => Date): SqliteStore {
-    return new SqliteStore(new StoreOps(dir, openDb(dir, undefined, file), now));
-  }
-
-  /** `concurrency` is the file's resolved section; left out, the defaults. Fixed for the life of the store. */
-  static open(dir: string, now: () => Date, concurrency?: ConcurrencyConfig): SqliteStore {
-    return new SqliteStore(new StoreOps(dir, openDb(dir), now, concurrency));
-  }
-
-  /**
-   * Project-scoped view over a shared single `loop.db` handle (CYC-595). Project tables are isolated by `projectKey`,
-   * while compute-pool tables (`daemons`, `node_leases`, `node_slots`, `review_tasks`, `pr_reviews`) share `db`.
-   * Calling `close()` on a project view does not close the shared `db`.
-   */
-  static forProject(
-    db: Database,
-    baseDir: string,
-    projectKey: string,
-    now: () => Date,
-    concurrency?: ConcurrencyConfig,
-  ): SqliteStore {
-    const trimmed = projectKey.trim();
-    if (
-      trimmed === "" ||
-      trimmed !== projectKey ||
-      trimmed.includes("/") ||
-      trimmed.includes("\\") ||
-      trimmed.includes("..") ||
-      trimmed.includes("\0")
-    ) {
-      throw new Error(`invalid projectKey for shared store: ${projectKey}`);
-    }
-    return new SqliteStore(new StoreOps(baseDir, db, now, concurrency, trimmed), false);
-  }
-
-  close(): void {
-    if (this.#ownsDb) this.#ops.db.close();
-  }
-
-  /** The concurrency settings this store was opened with. */
-  get concurrency(): ConcurrencyConfig {
-    return this.#ops.concurrency;
-  }
-
-  /** Run leases and daemon registry (CYC-575). */
-  leases(): LeaseOps {
-    return this.#ops.leases;
-  }
-
-  /** Node scheduling on top of the run leases (CYC-575). */
-  scheduler(): NodeScheduler {
-    return this.#ops.scheduler;
-  }
-
-  /** Daemon registration, heartbeats, agent exit and the recovery pass (CYC-575). */
-  hub(): DaemonHub {
-    return this.#ops.hub;
-  }
-
-  /**
-   * Runs `fn` as one transaction: all of what it writes takes effect, or, if it throws, none of it. `fn` is
-   * synchronous (a transaction held open across an await would block every other writer) and gets the store's
-   * synchronous methods.
-   */
-  transaction<T>(fn: (tx: StoreOps) => T): T {
-    return this.#ops.db.transaction(() => {
-      const result = fn(this.#ops);
-      if (result instanceof Promise) throw new Error("a transaction callback cannot be async");
-      return result;
+  const setVersion =
+    "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value";
+  for (let i = from; i < migrations.length; i++)
+    db.transaction(() => {
+      db.run(migrations[i] as string);
+      db.run(setVersion, [String(i + 1)]);
     })();
-  }
-
-  async load(key: string) {
-    return this.#ops.load(key);
-  }
-  async save(record: RunRecord) {
-    return this.#ops.save(record);
-  }
-  async all() {
-    return this.#ops.all();
-  }
-  async unfinished() {
-    return this.#ops.unfinished();
-  }
-  planBodiesDir(id: string): string {
-    return this.#ops.planBodiesDir(id);
-  }
-  async loadPlan(id: string) {
-    return this.#ops.loadPlan(id);
-  }
-  async savePlan(round: PlanRoundInput) {
-    return this.#ops.savePlan(round);
-  }
-  async unfinishedPlans() {
-    return this.#ops.unfinishedPlans();
-  }
-  /** The bodies are files: a session reads them, and it cannot read the database. */
-  async writePlanBody(id: string, key: string, text: string): Promise<void> {
-    if (!isWorkItemKey(key)) throw new Error(`not a work item key: ${key}`);
-    const dir = this.planBodiesDir(id);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    await writeAtomic(join(dir, `${key}.md`), text);
-  }
-  async plans() {
-    return this.#ops.plans();
-  }
-  async loadPlanIndex() {
-    return this.#ops.loadPlanIndex();
-  }
-  async savePlanIndex(index: PlanIndex) {
-    this.#ops.savePlanIndex(index);
-  }
-  async loadPlanMemory() {
-    return this.#ops.loadPlanMemory();
-  }
-  async savePlanMemory(memory: PlanMemory) {
-    this.#ops.savePlanMemory(memory);
-  }
-  async loadCi(key: string) {
-    return this.#ops.loadCi(key);
-  }
-  async saveCi(key: string, patch: Partial<CiState>) {
-    this.#ops.saveCi(key, patch);
-  }
-  async saveCriteria(key: string, book: CriteriaBook) {
-    this.#ops.saveCriteria(key, book);
-  }
-  async loadCriteria(key: string) {
-    return this.#ops.loadCriteria(key);
-  }
-  async loadGraph(key: string) {
-    return this.#ops.loadGraph(key);
-  }
-  async saveGraph(graph: TaskGraph) {
-    return this.#ops.saveGraph(graph);
-  }
-  async appendProgress(key: string, round: number, text: string) {
-    this.#ops.appendProgress(key, round, text);
-  }
-  async readProgress(key: string) {
-    return this.#ops.readProgress(key);
-  }
-  async event(run: string, kind: string, data: Json = {}) {
-    this.#ops.event(run, kind, data);
-  }
-  async events() {
-    return this.#ops.events();
-  }
-  async eventsOfKinds(kinds: string[], run?: string) {
-    return this.#ops.eventsOfKinds(kinds, run);
-  }
-
-  intent(runKey: string, kind: string, payload: unknown, dedupe: string) {
-    return this.#ops.intent(runKey, kind, payload, dedupe);
-  }
-  pendingIntents() {
-    return this.#ops.pendingIntents();
-  }
-  stuckIntents() {
-    return this.#ops.stuckIntents();
-  }
-  markIntent(id: number, status: IntentStatus, error: string | null = null) {
-    this.#ops.markIntent(id, status, error);
-  }
-  deferIntent(id: number, error: string, nextAt: string) {
-    this.#ops.deferIntent(id, error, nextAt);
-  }
-  requeueIntents(ids: number[]) {
-    return this.#ops.requeueIntents(ids);
-  }
-  beat(runKey: string, detail: string | null = null) {
-    this.#ops.beat(runKey, detail);
-  }
-  reviewTask(repo: string, pr: number, headSha: string, origin: string) {
-    return this.#ops.reviewTask(repo, pr, headSha, origin);
-  }
-  findReviewTask(repo: string, pr: number, headSha: string) {
-    return this.#ops.findReviewTask(repo, pr, headSha);
-  }
-  claimReviewTask(id: number, leaseMs?: number) {
-    return this.#ops.claimReviewTask(id, leaseMs);
-  }
-  releaseReviewTask(id: number) {
-    this.#ops.releaseReviewTask(id);
-  }
-  reopenReviewTask(id: number, forget: readonly string[] = []) {
-    this.#ops.reopenReviewTask(id, forget);
-  }
-  addReviewSession(id: number, sessionId: string) {
-    this.#ops.addReviewSession(id, sessionId);
-  }
-  finishReviewTask(id: number, decision: string, verdict: unknown) {
-    this.#ops.finishReviewTask(id, decision, verdict);
-  }
-  markReviewCommented(id: number, entry: string) {
-    return this.#ops.markReviewCommented(id, entry);
-  }
-  wait(owner: string, subject: string, recheckAt: string) {
-    this.#ops.wait(owner, subject, recheckAt);
-  }
-  clearWaits(owner: string) {
-    this.#ops.clearWaits(owner);
-  }
-  waits(owner?: string) {
-    return this.#ops.waits(owner);
-  }
-  dueWaits() {
-    return this.#ops.dueWaits();
-  }
-  signal(dedupe: string, subject: string, source: string) {
-    return this.#ops.signal(dedupe, subject, source);
-  }
-  prReview(repo: string, pr: number) {
-    return this.#ops.prReview(repo, pr);
-  }
-  countPrReview(repo: string, pr: number, sha: string) {
-    return this.#ops.countPrReview(repo, pr, sha);
-  }
-  markPrCapped(repo: string, pr: number) {
-    return this.#ops.markPrCapped(repo, pr);
-  }
-  heartbeats() {
-    return this.#ops.heartbeats();
-  }
-  notice(
-    runKey: string,
-    kind: string,
-    text: string,
-    dedupe: string,
-    session?: { kind: string; id: string },
-  ) {
-    return this.#ops.notice(runKey, kind, text, dedupe, session);
-  }
-  runSummaries() {
-    return this.#ops.runSummaries();
-  }
-  eventsPage(afterSeq: number, limit: number) {
-    return this.#ops.eventsPage(afterSeq, limit);
-  }
-  recentEvents(run: string, limit: number) {
-    return this.#ops.recentEvents(run, limit);
-  }
-  deleteNotice(dedupe: string) {
-    return this.#ops.deleteNotice(dedupe);
-  }
-  notices() {
-    return this.#ops.notices();
-  }
-  action(runKey: string, kind: string, data: unknown = {}) {
-    return this.#ops.action(runKey, kind, data);
-  }
-  actions(runKey?: string) {
-    return this.#ops.actions(runKey);
-  }
-}
-
-/** `<stateDir>/loop.db` there: the database. Not there: the files. Nothing here makes a `loop.db`. */
-export const openStore = (stateDir: string, now: () => Date): LoopStore =>
-  existsSync(join(stateDir, DB_FILE))
-    ? SqliteStore.open(stateDir, now)
-    : new RunStore(stateDir, now);
-
-/** The store a running loop writes to: always `loop.db` (intents need it), made when it is not there yet. A dry run writes nothing, so it reads whichever there is. */
-export const openLoopStore = (
+};
+export const DB_FILE = "loop.db";
+export const openDb = (
   stateDir: string,
-  now: () => Date,
-  dryRun: boolean,
-  concurrency?: ConcurrencyConfig,
-): LoopStore => (dryRun ? openStore(stateDir, now) : SqliteStore.open(stateDir, now, concurrency));
+  migrations: readonly string[] = MIGRATIONS,
+  file: string = DB_FILE,
+): Database => {
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const path = join(stateDir, file);
+  closeSync(openSync(path, "a", 0o600));
+  chmodSync(path, 0o600);
+  const db = new Database(path, { create: true, strict: true });
+  try {
+    for (const p of ["journal_mode = WAL", "busy_timeout = 5000", "foreign_keys = ON"])
+      db.run(`PRAGMA ${p}`);
+    migrate(db, path, migrations);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return db;
+};

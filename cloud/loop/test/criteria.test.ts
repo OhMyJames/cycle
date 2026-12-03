@@ -297,4 +297,10 @@ test("parseCriteria takes the last marker, so earlier prose with inline code is 
     "bun run check",
   ]);
   expect(parseCriteria("## 验收标准\n1. 只有 `passed`")[0]?.commands).toEqual([]);
+  expect(
+    parseCriteria(
+      "## 说明\n```md\n## 验收标准\n1. fake。验证：`curl x`\n```\n## 验收标准（必填）\n1. 输出 `verify: ok` 正常。验证：`bun run check`",
+    )[0]?.commands,
+  ).toEqual(["bun run check"]);
+  expect(parseCriteria("## 验收前准备\n1. prep。验证：`bun run check`")).toEqual([]);
 });

@@ -5,15 +5,13 @@ import { mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CriteriaBook } from "../src/criteria.ts";
-import { DB_FILE, openDb } from "../src/db/db.ts";
 import {
   COPIED_TABLES,
   importProjectDb,
   ProjectImportRefused,
   SKIPPED_TABLES,
 } from "../src/db/import-project.ts";
-import { MIGRATIONS } from "../src/db/schema.ts";
-import { SqliteStore } from "../src/db/store.ts";
+import { DB_FILE, MIGRATIONS, openDb, SqliteStore } from "../src/db/store.ts";
 import { buildGraph } from "../src/graph.ts";
 import { computeStats } from "../src/stats.ts";
 import { applyPatch, type RunRecord, RunRecordSchema } from "../src/store.ts";
@@ -505,16 +503,75 @@ test("a copy with a write-ahead log beside it, a file that is not a Loop databas
   expect((await readdir(loopDir)).filter((n) => n.includes("import"))).toEqual([]);
 });
 
-test("ids the target already uses are refused: they are kept, because actions and events name each other by id", async () => {
+test("two standalone Projects with overlapping ids import sequentially into the same cloud database and remap cross-references", async () => {
   const loopDir = join(await tmp(), "loop");
-  const shared = openDb(loopDir);
-  const doc = SqliteStore.forProject(shared, loopDir, "DOC", now);
-  await doc.event("DOC-1", "claimed");
-  shared.close();
-  const target = join(loopDir, DB_FILE);
-  const before = dump(target);
-  const source = await standalone();
-  const message = refusal(() => importProjectDb({ source, projectKey: KEY, loopDir, now }));
-  expect(message).toContain("events already uses ids 1..8");
-  expect(dump(target)).toEqual(before);
+  const cycSource = await standalone();
+  const cycOld = await readOld(cycSource);
+
+  const opsDir = await tmp();
+  const opsStore = SqliteStore.open(opsDir, () => new Date(T0));
+  await opsStore.save(run("OPS-1", { prUrl: "https://github.com/o/ops/pull/1" }));
+  await opsStore.save(
+    run("OPS-2", {
+      phase: "blocked",
+      resumeFrom: "dev",
+      blockedReason: "ops wait",
+      prUrl: "https://github.com/o/ops/pull/2",
+    }),
+  );
+  await opsStore.event("OPS-1", "claimed", {});
+  await opsStore.event("OPS-1", "delivered", {
+    autoMerge: true,
+    prUrl: "https://github.com/o/ops/pull/1",
+  });
+  await opsStore.event("OPS-2", "claimed", {});
+  await opsStore.event("OPS-2", "operator_note_queued", { id: 1, round: 0 });
+  opsStore.transaction((tx) => {
+    tx.intent("OPS-2", "comment", { text: "stuck ops" }, "comment:OPS-2:1");
+    const intentId = tx.pendingIntents()[0]?.id as number;
+    tx.markIntent(intentId, "stuck", "ops err");
+    const first = tx.action("OPS-2", "note", { text: "check" });
+    tx.notice("OPS-2", "operator_action", "noted", `operator:action:${first}`);
+    tx.action("OPS-2", "intent_retry", { intentId, actor: "ops" });
+    tx.action("OPS-2", "undo", { of: first, actor: "ops" });
+  });
+  await opsStore.event("OPS-2", "operator_undo", { of: 1, actionId: 3 });
+  const opsEventsBefore = await opsStore.events();
+  opsStore.close();
+
+  importProjectDb({ source: cycSource, projectKey: KEY, loopDir, now });
+  importProjectDb({ source: join(opsDir, DB_FILE), projectKey: "infra.OPS", loopDir, now });
+
+  const cyc = readProject(loopDir, KEY);
+  const ops = readProject(loopDir, "infra.OPS");
+  try {
+    expect((await cyc.store.all()).map((r) => r.key)).toEqual(["CYC-1", "CYC-2", "CYC-3"]);
+    expect(computeStats(await cyc.store.events())).toEqual(computeStats(cycOld.events));
+
+    expect((await ops.store.all()).map((r) => r.key)).toEqual(["OPS-1", "OPS-2"]);
+    expect(computeStats(await ops.store.events())).toEqual(computeStats(opsEventsBefore));
+
+    const opsStuck = ops.store.stuckIntents()[0];
+    expect(opsStuck?.dedupe).toBe("comment:OPS-2:1");
+    expect(opsStuck?.id).toBeGreaterThan(3);
+
+    const opsActions = ops.store.actions();
+    const noteAct = opsActions.find((a) => a.kind === "note");
+    const retryAct = opsActions.find((a) => a.kind === "intent_retry");
+    const undoAct = opsActions.find((a) => a.kind === "undo");
+    expect(noteAct?.id).toBeGreaterThan(2);
+    expect(retryAct?.data).toEqual({ intentId: opsStuck?.id, actor: "ops" });
+    expect(undoAct?.data).toEqual({ of: noteAct?.id, actor: "ops" });
+
+    expect(ops.store.notices().map((n) => n.dedupe)).toEqual([`operator:action:${noteAct?.id}`]);
+
+    const opsEv = await ops.store.events();
+    const noteQueued = opsEv.find((e) => e.kind === "operator_note_queued");
+    const opUndo = opsEv.find((e) => e.kind === "operator_undo");
+    expect(noteQueued?.id).toBe(noteAct?.id);
+    expect(opUndo).toMatchObject({ of: noteAct?.id, actionId: undoAct?.id });
+  } finally {
+    cyc.close();
+    ops.close();
+  }
 });

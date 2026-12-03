@@ -25,43 +25,48 @@ const future = () => new Date(clock + 30 * 86400_000).toISOString();
 
 describe("migrations", () => {
   test("idempotent on a reopened file; WAL and foreign keys on", async () => {
+    const fs = await import("node:fs");
     const dir = `${(await import("node:os")).tmpdir()}/gw-store-${crypto.randomUUID()}`;
-    (await import("node:fs")).mkdirSync(dir);
-    const path = `${dir}/gateway.db`;
-    const a = new SqliteGatewayStore(path);
-    const u = a.upsertIdentityUser({
-      provider: "authentik",
-      subject: "s",
-      email: "a@x.io",
-      name: "A",
-      adminEmails: [],
-    });
-    a.close();
-    const b = new SqliteGatewayStore(path);
-    expect(b.getUserById(u.id)?.email).toBe("a@x.io");
-    b.close();
-    const { Database } = await import("bun:sqlite");
-    const raw = new Database(path);
-    expect((raw.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode).toBe(
-      "wal",
-    );
-    const tables = (
-      raw
-        .query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-        .all() as { name: string }[]
-    )
-      .map((t) => t.name)
-      .sort();
-    expect(tables).toEqual([
-      "audit_logs",
-      "auth_sessions",
-      "gateway_tokens",
-      "project_members",
-      "projects",
-      "user_identities",
-      "users",
-    ]);
-    raw.close();
+    fs.mkdirSync(dir);
+    try {
+      const path = `${dir}/gateway.db`;
+      const a = new SqliteGatewayStore(path);
+      const u = a.upsertIdentityUser({
+        provider: "authentik",
+        subject: "s",
+        email: "a@x.io",
+        name: "A",
+        adminEmails: [],
+      });
+      a.close();
+      const b = new SqliteGatewayStore(path);
+      expect(b.getUserById(u.id)?.email).toBe("a@x.io");
+      b.close();
+      const { Database } = await import("bun:sqlite");
+      const raw = new Database(path);
+      expect(
+        (raw.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode,
+      ).toBe("wal");
+      const tables = (
+        raw
+          .query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+          .all() as { name: string }[]
+      )
+        .map((t) => t.name)
+        .sort();
+      expect(tables).toEqual([
+        "audit_logs",
+        "auth_sessions",
+        "gateway_tokens",
+        "project_members",
+        "projects",
+        "user_identities",
+        "users",
+      ]);
+      raw.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

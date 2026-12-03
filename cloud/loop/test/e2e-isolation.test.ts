@@ -3,21 +3,22 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { connectUnix } from "@cycle/client";
 import { Daemon, listenUnix } from "@cycle/daemon";
 import { fakeAgent, type Turn } from "../../../apps/daemon/test/fake-agent.ts";
 import { type ApiTracker, LoopApiHandler, type ProjectApi } from "../src/api.ts";
 import { setUpProject } from "../src/assemble.ts";
 import { parseConfigFile } from "../src/config-file.ts";
-import { openLoopStore, type SqliteStore } from "../src/db/store.ts";
+import { SqliteStore } from "../src/db/store.ts";
 import { Operator } from "../src/operator/index.ts";
-import { Pipeline } from "../src/pipeline.ts";
 import { daemonWorkspace } from "../src/ports/daemon-workspace.ts";
 import type { CiStatus, Forge, OpenPr } from "../src/ports/forge.ts";
 import { initDeliveryRepo } from "../src/ports/git.ts";
-import { DaemonSessions } from "../src/ports/sessions.ts";
+import { DaemonSessions, SharedDaemonClient } from "../src/ports/sessions.ts";
 import { runCommand } from "../src/runner.ts";
 import { RunRecordSchema } from "../src/store.ts";
 import type { Exec } from "../src/types.ts";
+import { Pipeline } from "./exec-workspace.ts";
 import { config, FakeTracker, issue, PASS, REVIEW_MERGE } from "./helpers.ts";
 
 let baseDir: string;
@@ -180,7 +181,10 @@ const setupIsolatedEnv = async (onPrompt: AgentHandler) => {
     path: socket,
     onConnection: ({ stream }) => void daemon.accept(stream),
   });
-  const sessions = new DaemonSessions(socket, () => {});
+  const sessions = new DaemonSessions(
+    () => connectUnix(socket),
+    () => {},
+  );
   await sessions.start();
   cleanups.push(async () => {
     await sessions.close();
@@ -328,7 +332,7 @@ test("E2E isolated dev flow over real daemon: bundle sync, verify, QA, deliver p
   });
 
   const clock = new Date("2026-11-30T06:00:00.000Z");
-  const store = openLoopStore(env.stateDir, () => clock, false);
+  const store = SqliteStore.open(env.stateDir, () => clock);
   const tracker = new FakeTracker([
     issue({
       id: 301,
@@ -443,7 +447,7 @@ test("E2E isolated conflict resolution and unresolved rollback over real daemon"
   });
 
   let now = new Date("2026-11-30T07:00:00.000Z");
-  const store = openLoopStore(env.stateDir, () => now, false);
+  const store = SqliteStore.open(env.stateDir, () => now);
   const tracker = new FakeTracker([
     issue({
       id: 302,
@@ -631,7 +635,9 @@ test("E2E isolated human PR review over real daemon: fetchPrBranch bundle, revie
     }),
     changedPaths: async () => ({ ok: true, paths: ["src/human.ts"] }),
     comment: async (_at, _pr, bodyPath) => {
-      comments.push(await readFile(bodyPath, "utf8"));
+      comments.push(
+        typeof bodyPath === "string" ? await readFile(bodyPath, "utf8") : bodyPath.body,
+      );
       return { ok: true };
     },
     mergeAt: async (_at, pr, sha) => {
@@ -641,7 +647,7 @@ test("E2E isolated human PR review over real daemon: fetchPrBranch bundle, revie
   });
 
   const clock = new Date("2026-11-30T08:00:00.000Z");
-  const store = openLoopStore(env.stateDir, () => clock, false);
+  const store = SqliteStore.open(env.stateDir, () => clock);
   const pipeline = new Pipeline({
     config: config({
       repoRoot: env.daemonRepo,
@@ -703,7 +709,7 @@ test("E2E isolated PlanFlow and Operator over real daemon: detached worktree, st
 
   // Part A: PlanFlow over real daemon.
   const clock = new Date("2026-11-30T09:00:00.000Z");
-  const store = openLoopStore(env.stateDir, () => clock, false) as SqliteStore;
+  const store = SqliteStore.open(env.stateDir, () => clock);
   const tracker = new FakeTracker([
     issue({
       id: 401,
@@ -912,8 +918,14 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
     bugType: "Bug",
   };
 
-  // 1. Start in `workspaceMode: "daemon"` with a separate daemon-side repo whose origin URL is broken
-  // (proving Loop initializes delivery.git from repo.url and probes the repo via daemon RPC, never local disk).
+  const makeShared = async (sock: string) => {
+    const sc = new SharedDaemonClient(() => connectUnix(sock));
+    await sc.start();
+    cleanups.push(() => sc.close());
+    return sc;
+  };
+  const sharedMain = await makeShared(socket);
+
   const daemonSideRepo = join(baseDir, "daemon-only-repo");
   await runGit(baseDir, ["clone", upstream, daemonSideRepo]);
   await runGit(daemonSideRepo, ["remote", "set-url", "origin", "file:///broken-origin.git"]);
@@ -927,15 +939,12 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
   );
   const unitDaemon = await setUpProject(daemonConfig, {
     dataDir: daemonData,
+    sharedClient: sharedMain,
     readTuning: async () => ({}),
-    once: true,
-    dryRun: false,
-    workersFlag: 1,
     stopped: () => false,
     log: () => {},
   });
   try {
-    // delivery.git was initialized directly from repo.url without touching repoRoot!
     const deliveryUrl = await runGit(join(stateDir, "delivery.git"), [
       "config",
       "--get",
@@ -944,14 +953,13 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
     expect(deliveryUrl).toBe(upstream);
     expect(existsSync(join(stateDir, "loop.db"))).toBe(true);
 
-    // Seed a run record in loop.db to verify state survives rollback.
     await unitDaemon.api?.store.save(
       RunRecordSchema.parse({
         key: "CYC-500",
         kind: "dev",
         issueId: 500,
         issueNumber: 500,
-        title: "Persisted across rollback",
+        title: "Persisted across restart",
         phase: "blocked",
         round: 1,
         worktree: null,
@@ -972,38 +980,20 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
     await unitDaemon.close();
   }
 
-  // 2. Roll back the SAME stateDir to `workspaceMode: "local"` (omitting `workspaceMode` defaults to `"local"`).
-  const localConfig = parseConfigFile(
-    JSON.stringify({
-      ...baseJson,
-      repoRoot: localCheckout,
-    }),
-  );
-  expect(localConfig.workspaceMode).toBe("local");
-  const unitLocal = await setUpProject(localConfig, {
+  const unitRestart = await setUpProject(daemonConfig, {
     dataDir: daemonData,
+    sharedClient: sharedMain,
     readTuning: async () => ({}),
-    once: true,
-    dryRun: false,
-    workersFlag: 1,
     stopped: () => false,
     log: () => {},
   });
   try {
-    // Existing loop.db state and delivery.git survive rollback intact.
-    const preserved = await unitLocal.api?.store.load("CYC-500");
-    expect(preserved?.title).toBe("Persisted across rollback");
-    const deliveryUrl = await runGit(join(stateDir, "delivery.git"), [
-      "config",
-      "--get",
-      "remote.origin.url",
-    ]);
-    expect(deliveryUrl).toBe(upstream);
+    const preserved = await unitRestart.api?.store.load("CYC-500");
+    expect(preserved?.title).toBe("Persisted across restart");
   } finally {
-    await unitLocal.close();
+    await unitRestart.close();
   }
 
-  // 3. Starting in `workspaceMode: "daemon"` against a legacy daemon lacking `worktreeExec` refuses clearly.
   const legacySocket = join(baseDir, "legacy.sock");
   const legacyServer = await listenUnix({
     path: legacySocket,
@@ -1032,29 +1022,22 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
               } as never);
             }
           }
-        } catch {
-          // Connection closed.
-        }
+        } catch {}
       })();
     },
   });
   cleanups.push(() => legacyServer.close());
-  process.env.CYCLE_SOCKET = legacySocket;
+  const legacyShared = await makeShared(legacySocket);
   await expect(
     setUpProject(daemonConfig, {
       dataDir: daemonData,
+      sharedClient: legacyShared,
       readTuning: async () => ({}),
-      once: true,
-      dryRun: false,
-      workersFlag: 1,
       stopped: () => false,
       log: () => {},
     }),
   ).rejects.toThrow(/worktreeExec/);
 
-  // 4. Starting in `workspaceMode: "daemon"` refuses immediately when the daemon repo does not exist (not_a_repository)
-  // or when its `.git/config` is tampered.
-  process.env.CYCLE_SOCKET = socket;
   const missingRepoDaemonCfg = parseConfigFile(
     JSON.stringify({
       ...baseJson,
@@ -1066,10 +1049,8 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
   await expect(
     setUpProject(missingRepoDaemonCfg, {
       dataDir: daemonData,
+      sharedClient: sharedMain,
       readTuning: async () => ({}),
-      once: true,
-      dryRun: false,
-      workersFlag: 1,
       stopped: () => false,
       log: () => {},
     }),
@@ -1091,16 +1072,13 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
   await expect(
     setUpProject(tamperedDaemonCfg, {
       dataDir: daemonData,
+      sharedClient: sharedMain,
       readTuning: async () => ({}),
-      once: true,
-      dryRun: false,
-      workersFlag: 1,
       stopped: () => false,
       log: () => {},
     }),
   ).rejects.toThrow(/refusing to start.*merge\.\*\.driver|config/i);
 
-  // 5. Starting in `workspaceMode: "daemon"` refuses when the daemon repository is missing `refs/remotes/origin/<baseBranch>`.
   const missingRefRepo = join(baseDir, "daemon-missing-ref-repo");
   await mkdir(missingRefRepo, { recursive: true });
   await runGit(missingRefRepo, ["init", "-b", "main"]);
@@ -1120,10 +1098,8 @@ test("setUpProject starts in daemon mode without local repoRoot and rolls back c
   await expect(
     setUpProject(missingRefCfg, {
       dataDir: daemonData,
+      sharedClient: sharedMain,
       readTuning: async () => ({}),
-      once: true,
-      dryRun: false,
-      workersFlag: 1,
       stopped: () => false,
       log: () => {},
     }),

@@ -1,89 +1,352 @@
-// The operator agent's loop (CYC-486): outside Intake, inside the Work loop's process, in one worker's place. It is
-// woken, never resident: a supervisor `stuck` Notice, or `blockedThreshold` Blocked tickets, start one read-only
-// session that reads the exported state and answers with a diagnosis, which is written as an `operator` Notice.
-// Its `<action>` blocks are validated here (`actions.ts`); a rejected one is recorded as an event.
-
 import { WORKTREE_CONTEXT_MAX_BYTES, WORKTREE_CONTEXT_MAX_FILES } from "@cycle/protocol";
+import * as LP from "@cycle/protocol/loop";
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
+import { CriteriaBook, criteriaSection, parseCriteria, withCriteriaSection } from "../criteria.ts";
 import { SqliteStore } from "../db/store.ts";
 import type { StepResult } from "../engine/flow.ts";
-import { ROUND_WARN_NOTICE_PREFIX } from "../flows/rounds.ts";
-import {
-  parseOperatorActions,
-  parseOperatorReply,
-  parseOperatorUnreadable,
-} from "../parse/blocks.ts";
+import { commentIntent, ROUND_WARN_NOTICE_PREFIX, sha256 } from "../flows/ticket.ts";
+import * as B from "../parse/blocks.ts";
 import type { Workspace } from "../ports/workspace.ts";
-import { type OperatorWake, operatorBrief } from "../prompts/operator.ts";
+import { ALLOWED_COMMANDS } from "../preflight.ts";
+import { type OperatorWake, operatorBrief } from "../prompts/index.ts";
 import { sessionAgent } from "../roles.ts";
 import { computeStats } from "../stats.ts";
-import type { Config, Sessions } from "../types.ts";
-import { type OperatorAction, validateOperatorAction } from "./actions.ts";
-import { executeOperatorAction } from "./execute.ts";
-import { buildBoundedExportFiles, exportDirOf, writeExport } from "./export.ts";
+import type { RunRecord } from "../store.ts";
+import {
+  type Config,
+  OPERATOR_VERBS,
+  type OperatorVerb,
+  resolveProjectIssueKey,
+  type Sessions,
+} from "../types.ts";
 
-/** How often the wake conditions are looked at: every worker asks, the store is read at most this often. */
+export { OPERATOR_VERBS, type OperatorVerb };
+
+export const NOTE_EVENTS =
+  "operator_note_queued operator_note_delivered operator_note_revoked".split(" ");
+export function pendingNotes(
+  events: { run: string; kind: string }[],
+  run: string,
+): { id: number; text: string }[] {
+  const queued = new Map<number, string>();
+  for (const e of events) {
+    if (e.run !== run) continue;
+    const { id, text } = e as unknown as { id?: unknown; text?: unknown };
+    if (typeof id !== "number") continue;
+    if (e.kind === "operator_note_queued" && typeof text === "string") queued.set(id, text);
+    else if (e.kind === "operator_note_delivered" || e.kind === "operator_note_revoked")
+      queued.delete(id);
+  }
+  return [...queued].map(([id, text]) => ({ id, text }));
+}
+export const notesPrompt = (notes: { text: string }[]): string =>
+  notes.map((n) => `${n.text}\n\n`).join("");
+type NoteStore = { event: (run: string, kind: string, data?: Record<string, number>) => unknown };
+export async function markDelivered(
+  s: NoteStore,
+  run: string,
+  notes: { id: number }[],
+): Promise<void> {
+  for (const n of notes) await s.event(run, "operator_note_delivered", { id: n.id });
+}
+
+export type OperatorAction =
+  | { verb: "cancel_turn"; run: string }
+  | { verb: "restart_run"; run: string }
+  | { verb: "note_dev"; run: string; text: string }
+  | { verb: "edit_criteria"; run: string; text: string }
+  | { verb: "resolve_conflict"; run: string; text: string };
+export type RejectCode =
+  | "unknown_verb"
+  | "missing_run"
+  | "unknown_run"
+  | "bad_state"
+  | "no_dev_session"
+  | "missing_text"
+  | "bad_criteria";
+export type Validated =
+  | { ok: true; action: OperatorAction }
+  | { ok: false; code: RejectCode; reason: string };
+const isVerb = (v: string): v is OperatorVerb => (OPERATOR_VERBS as readonly string[]).includes(v);
+const reject = (code: RejectCode, reason: string): Validated => ({ ok: false, code, reason });
+
+export function criteriaProblems(body: string, maxCriteria: number): string[] {
+  if (/^[ \t]*#{1,6}(\s|$)/m.test(body)) return ["The criteria must not contain a heading line."];
+  const parsed = parseCriteria(`## 验收标准\n${body}\n`);
+  if (!parsed.length) return ["There is no list of acceptance criteria."];
+  const over =
+    parsed.length > maxCriteria
+      ? [`It has ${parsed.length} criteria, at most ${maxCriteria} are allowed.`]
+      : [];
+  return [...over, ...B.criterionSpecs(parsed, (n) => `Criterion ${n}`, ALLOWED_COMMANDS).reasons];
+}
+
+export type ValidateDeps = { run: (key: string) => RunRecord | undefined; maxCriteria: number };
+export function validateOperatorAction(raw: B.RawOperatorAction, deps: ValidateDeps): Validated {
+  const { verb } = raw;
+  if (!verb || !isVerb(verb))
+    return reject("unknown_verb", `\`${verb ?? ""}\` is not a verb the operator may use.`);
+  if (!raw.run) return reject("missing_run", `${verb} names no run (run="CYC-1").`);
+  const run = deps.run(raw.run);
+  if (!run) return reject("unknown_run", `There is no run ${raw.run}.`);
+  if (verb === "cancel_turn" || verb === "restart_run")
+    return run.phase !== "blocked" && run.phase !== "done"
+      ? { ok: true, action: { verb, run: run.key } }
+      : reject(
+          "bad_state",
+          `${run.key} is ${run.phase}: ${verb === "cancel_turn" ? "no turn to cancel" : "it cannot be restarted"}.`,
+        );
+  if (run.phase === "done")
+    return reject("bad_state", `${run.key} is done: ${verb} has nothing to act on.`);
+  if (!raw.body) return reject("missing_text", `${verb} has no text.`);
+  if (verb === "edit_criteria") {
+    if (run.kind !== "dev")
+      return reject("bad_state", `${run.key} is a ${run.kind} run: it has no criteria to edit.`);
+    if (run.phase !== "blocked")
+      return reject(
+        "bad_state",
+        `${run.key} is ${run.phase}: the criteria can only be edited while it is blocked.`,
+      );
+    const problems = criteriaProblems(raw.body, deps.maxCriteria);
+    if (problems.length) return reject("bad_criteria", problems.join(" "));
+  } else if (run.devSessionId === null)
+    return reject("no_dev_session", `${run.key} has no Dev session to give it to.`);
+  return { ok: true, action: { verb, run: run.key, text: raw.body } };
+}
+
+export const OPERATOR_ACTOR = "operator";
+export type ExecDeps = { store: SqliteStore; project: ProjectApi; handler: LoopApiHandler };
+export type Executed =
+  | { ok: true; actionId: number; undoable: boolean; detail: string }
+  | { ok: false; why: string };
+const fail = (why: string): Executed => ({ ok: false, why });
+const who = { actor: OPERATOR_ACTOR, actorKind: "operator" } as const;
+const NOTE_PREFIX = {
+  note_dev: "A note from the operator agent, to take into account in this turn:\n",
+  resolve_conflict:
+    "The operator agent hands the merge conflict of this branch back to you. Resolve it as the loop's conflict brief says, with this note from it:\n",
+} as const;
+const RESTART_NOTE =
+  "The operator agent cancelled your last turn to restart it. The worktree is as that turn left it, part of the work may be undone: check `git status` and the diff, then do the turn again from there.\n";
+
+const checkCriteriaText = (text: string) =>
+  B.criterionSpecs(parseCriteria(text), (n) => `Criterion ${n}`, ALLOWED_COMMANDS);
+type TrackerIssue = Awaited<ReturnType<ProjectApi["tracker"]["get"]>>;
+type RawObj = Record<string, unknown>;
+type CritEdit = {
+  kind: string;
+  data: RawObj;
+  comment: string;
+  evt: RawObj;
+  undoable: boolean;
+  detail: string;
+};
+
+async function saveCriteriaChange(
+  d: ExecDeps,
+  key: string,
+  issue: TrackerIssue,
+  nextBody: string,
+  o: CritEdit,
+): Promise<Executed> {
+  const tr = d.project.tracker;
+  if (!tr.setDescription) return fail("tracker_cannot_edit");
+  const nextDesc = withCriteriaSection(issue.description, nextBody);
+  if (!nextDesc) return fail("no_criteria_section");
+  const { specs, reasons } = checkCriteriaText(nextDesc);
+  if (reasons.length || !specs.length) return fail("bad_criteria");
+  await tr.setDescription(issue, nextDesc);
+  let actionId: number;
+  try {
+    actionId = d.store.transaction((tx) => {
+      const run = tx.load(key);
+      if (run?.kind !== "dev" || run.phase !== "blocked")
+        throw new Error("run is no longer blocked");
+      const f = run.resumeFrom;
+      const resumeFrom =
+        f === null || f === "claimed" || f === "dev" || f === "verify" ? f : "verify";
+      tx.save({
+        ...run,
+        resumeFrom,
+        dev: { ...run.dev, bodyHash: sha256(nextDesc, 16), bodyChanged: true },
+      });
+      tx.saveCriteria(key, CriteriaBook.fromSpecs(specs));
+      const id = tx.action(key, o.kind, o.data);
+      commentIntent(tx, key, issue, `operator:${o.kind}:${id}`, o.comment);
+      return id;
+    });
+  } catch (e) {
+    await tr.setDescription(issue, issue.description).catch(() => {});
+    throw e;
+  }
+  d.store.event(key, o.kind, { actionId, ...o.evt });
+  return { ok: true, actionId, undoable: o.undoable, detail: o.detail };
+}
+
+export async function executeOperatorAction(
+  d: ExecDeps,
+  a: OperatorAction,
+  reason: string,
+): Promise<Executed> {
+  const { store } = d;
+  const run = store.findRun(d.project.projectKey, a.run);
+  if (!run) return fail("unknown_run");
+  const record = (extra: RawObj, noteText: string | undefined, undoable: boolean): Executed => {
+    const kind = `operator_${a.verb}`;
+    const actionId = store.action(run.key, kind, { ...who, reason, ...extra });
+    if (noteText !== undefined)
+      store.event(run.key, "operator_note_queued", { id: actionId, text: noteText });
+    store.event(run.key, kind, { actionId, reason });
+    return { ok: true, actionId, undoable, detail: `${a.verb} ${run.key}` };
+  };
+  if (a.verb === "cancel_turn" || a.verb === "restart_run") {
+    const res = (await d.handler.call(LP.LOOP_RUN_CANCEL, {
+      project: d.project.projectKey,
+      key: run.key,
+      ...who,
+    })) as { cancelled: boolean };
+    if (!res.cancelled) return fail("no_active_turn");
+    return record(
+      {},
+      a.verb === "restart_run" && run.kind === "dev" && run.phase === "dev"
+        ? RESTART_NOTE
+        : undefined,
+      false,
+    );
+  }
+  if (run.kind !== "dev") return fail("not_a_dev_run");
+  if (a.verb === "note_dev" || a.verb === "resolve_conflict") {
+    if (a.verb === "resolve_conflict" && run.dev.conflict?.state !== "dev")
+      return fail("no_conflict");
+    return record(
+      { text: a.text, undo: { note: true } },
+      NOTE_PREFIX[a.verb] + a.text,
+      a.verb === "note_dev",
+    );
+  }
+  if (run.phase !== "blocked") return fail("not_blocked");
+  if (run.dev.fullFlowDocs.length) return fail("full_flow_docs");
+  if (!d.project.tracker.setDescription) return fail("tracker_cannot_edit");
+  const issue = await d.project.tracker.get(run.issueNumber);
+  const section = criteriaSection(issue.description);
+  if (!section) return fail("no_criteria_section");
+  const data = { ...who, reason, undo: { original: section.body, edited: a.text } };
+  const comment = `运营 agent 改了验收标准。原文：\n\n${section.body.trim()}`;
+  return saveCriteriaChange(d, run.key, issue, a.text, {
+    kind: "operator_edit_criteria",
+    data,
+    comment,
+    evt: { reason },
+    undoable: true,
+    detail: `edit_criteria ${run.key}`,
+  });
+}
+
+function isUndo(data: unknown): data is { undo: { original: string; edited: string } } {
+  const u = (data as { undo?: { original?: unknown; edited?: unknown } } | null)?.undo;
+  return typeof u?.original === "string" && typeof u.edited === "string";
+}
+export async function criteriaUndoGuard(d: ExecDeps, runKey: string, edited: string) {
+  const run = d.store.findRun(d.project.projectKey, runKey);
+  const tr = d.project.tracker;
+  if (run?.kind !== "dev") return { ok: false as const, why: "unknown_run" };
+  if (!tr.setDescription) return { ok: false as const, why: "tracker_cannot_edit" };
+  if (run.phase !== "blocked") return { ok: false as const, why: "not_blocked" };
+  const issue = await tr.get(run.issueNumber);
+  const now = criteriaSection(issue.description);
+  return !now || now.body.trim() !== edited.trim()
+    ? { ok: false as const, why: "changed_since" }
+    : { ok: true as const, issue };
+}
+export async function criteriaUndoable(
+  d: ExecDeps,
+  row: { runKey: string; data: unknown },
+): Promise<boolean> {
+  return (
+    isUndo(row.data) &&
+    criteriaUndoGuard(d, row.runKey, row.data.undo.edited).then(
+      (r) => r.ok,
+      () => false,
+    )
+  );
+}
+
+type UndoActor = { actor: string; actorKind: "desktop" | "operator" };
+export async function undoOperatorAction(
+  d: ExecDeps,
+  actionId: number,
+  by: UndoActor = who,
+): Promise<Executed> {
+  const { store } = d;
+  const rows = store.actions();
+  const row = rows.find((a) => a.id === actionId && a.kind.startsWith("operator_"));
+  if (!row) return fail("unknown_action");
+  if (rows.some((a) => a.kind === "operator_undo" && (a.data as { of?: number }).of === actionId))
+    return fail("already_undone");
+  if (row.kind === "operator_note_dev") {
+    if (
+      !pendingNotes(store.eventsOfKinds(NOTE_EVENTS, row.runKey), row.runKey).some(
+        (n) => n.id === actionId,
+      )
+    )
+      return fail("already_delivered");
+    const id = store.action(row.runKey, "operator_undo", { ...by, of: actionId });
+    store.event(row.runKey, "operator_note_revoked", { id: actionId });
+    store.event(row.runKey, "operator_undo", { actionId: id, of: actionId });
+    return { ok: true, actionId: id, undoable: false, detail: `undo note_dev ${row.runKey}` };
+  }
+  if (row.kind !== "operator_edit_criteria" || !isUndo(row.data)) return fail("not_undoable");
+  const { original, edited } = row.data.undo;
+  const guard = await criteriaUndoGuard(d, row.runKey, edited);
+  if (!guard.ok) return fail(guard.why);
+  const actualKey = store.findRun(d.project.projectKey, row.runKey)?.key ?? row.runKey;
+  const comment = `运营 agent 的验收标准修改已撤销，恢复为原文：\n\n${original.trim()}`;
+  return saveCriteriaChange(d, actualKey, guard.issue, original, {
+    kind: "operator_undo",
+    data: { ...by, of: actionId },
+    comment,
+    evt: { of: actionId },
+    undoable: false,
+    detail: `undo edit_criteria ${actualKey}`,
+  });
+}
+
 const LOOK_EVERY_MS = 15_000;
-/** Kept in the Notice: a diagnosis is a paragraph. */
 const NOTICE_CHARS = 4000;
+const MINUTE_MS = 60_000;
+const EMPTY_DIAGNOSIS = /<diagnosis>\s*<\/diagnosis>/;
+const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export type OperatorDeps = {
   config: Config;
   project: ProjectApi;
   handler: LoopApiHandler;
   sessions: Sessions;
-  /** Optional daemon context staging hook; when present, exports go to daemon instead of local `stateDir` (CYC-594). */
   workspace?: Pick<Workspace, "stageContext" | "cleanContext">;
   now: () => Date;
   log: (line: string) => void;
-  /** Where the events are written: `operator_woken` is what `stats.operatorWakes` counts. */
   stopped?: () => boolean;
-  /** The planning node (CYC-488): run when nothing else woke it and Todo has nothing to claim; null when it does not apply. */
   planning?: { step: () => Promise<StepResult | null> };
 };
-
 type Wake = { wake: OperatorWake; ref: string; runKeys: string[] };
-
-const MINUTE_MS = 60_000;
-/** An inspection that found nothing says so with an empty block; anything else without a diagnosis is a failure. */
-const EMPTY_DIAGNOSIS = /<diagnosis>\s*<\/diagnosis>/;
 
 export class Operator {
   readonly #d: OperatorDeps;
   #running = false;
   #lastLook = 0;
-  /** `reason:ref` of every wake that happened, read from the events at the first look. */
   #handled: Set<string> | null = null;
-  /** The Blocked keys of the last Blocked wake: a wake needs one that is not among them. */
   #lastBlocked = new Set<string>();
-  /** When the operator was last woken, for any reason, from the events; null when it never was. */
   #lastWakeMs: number | null = null;
-  /** When this loop started: the schedule's origin until a wake is on record. */
   readonly #startMs: number;
-
   constructor(deps: OperatorDeps) {
     this.#d = deps;
     this.#startMs = deps.now().getTime();
   }
-
-  get #store(): SqliteStore | null {
-    return this.#d.project.store instanceof SqliteStore ? this.#d.project.store : null;
-  }
-
-  /** A worker offers its turn: true when the operator used it (one session, one at a time), false to go on to work. */
-  async tick(): Promise<boolean> {
-    return (await this.tickStep()) !== null;
-  }
-
-  /**
-   * Like `tick`, with what the turn was: `{ status: "operator" }` for a diagnosis, the planning step's own result
-   * for planning (so `network_wait` is not lost), null when the operator did not use the turn.
-   * The look throttle is for diagnosis only; planning is asked on every turn (a round that is open resumes at once).
-   */
+  tick = async () => (await this.tickStep()) !== null;
   async tickStep(): Promise<StepResult | { status: "operator" } | null> {
-    const store = this.#store;
-    if (store === null || this.#d.config.dryRun || this.#running) return null;
-    if (this.#d.stopped?.() === true) return null;
+    const store = this.#d.project.store;
+    if (!(store instanceof SqliteStore) || this.#running || this.#d.stopped?.() === true)
+      return null;
     this.#running = true;
     try {
       const nowMs = this.#d.now().getTime();
@@ -91,60 +354,44 @@ export class Operator {
         this.#lastLook = nowMs;
         try {
           const found = await this.#due(store);
-          if (found !== null) {
+          if (found) {
             await this.#wake(store, found);
             return { status: "operator" };
           }
-        } catch (error) {
-          // A failed look must not stop the worker's pipeline step.
-          this.#d.log(
-            `operator tick failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
+        } catch (err) {
+          this.#d.log(`operator tick failed: ${errText(err)}`);
         }
       }
-      return await this.#plan();
+      return this.#d.planning
+        ? await this.#d.planning.step().catch((err) => {
+            this.#d.log(`operator planning failed: ${errText(err)}`);
+            return null;
+          })
+        : null;
     } finally {
       this.#running = false;
     }
   }
-
-  /**
-   * Planning shares this slot with diagnosis (`#running`): one session at a time. It is not a diagnosis wake, so it
-   * writes no `operator_woken` and does not move the inspection schedule; the planning node keeps its own record.
-   */
-  async #plan(): Promise<StepResult | null> {
-    const planning = this.#d.planning;
-    if (planning === undefined) return null;
-    try {
-      return await planning.step();
-    } catch (error) {
-      this.#d.log(
-        `operator planning failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return null;
-    }
-  }
-
-  async #handledSet(store: SqliteStore): Promise<Set<string>> {
-    if (this.#handled !== null) return this.#handled;
+  #handledSet(store: SqliteStore): Set<string> {
+    if (this.#handled) return this.#handled;
     const handled = new Set<string>();
-    for (const e of await store.events()) {
-      if (e.kind === "operator_blocked_cleared") this.#lastBlocked = new Set();
-      if (e.kind !== "operator_woken") continue;
+    for (const e of store.eventsOfKinds(["operator_blocked_cleared", "operator_woken"])) {
+      if (e.kind === "operator_blocked_cleared") {
+        this.#lastBlocked = new Set();
+        continue;
+      }
       const at = Date.parse(e.ts);
       if (Number.isFinite(at)) this.#lastWakeMs = Math.max(this.#lastWakeMs ?? at, at);
-      const { reason, ref, keys } = e as unknown as Record<string, unknown>;
+      const { reason, ref, keys } = e as unknown as RawObj;
       if (typeof reason === "string" && typeof ref === "string") handled.add(`${reason}:${ref}`);
       if (reason === "blocked" && typeof keys === "string")
-        this.#lastBlocked = new Set(keys.split(",").filter((k) => k !== ""));
+        this.#lastBlocked = new Set(keys.split(",").filter(Boolean));
     }
     this.#handled = handled;
     return handled;
   }
-
-  /** The first reason to wake that has not woken the operator yet, or null. */
   async #due(store: SqliteStore): Promise<Wake | null> {
-    const handled = await this.#handledSet(store);
+    const handled = this.#handledSet(store);
     const unfinished = await store.unfinished();
     const byKey = new Map(unfinished.map((r) => [r.key, r]));
     for (const n of store.notices()) {
@@ -155,61 +402,53 @@ export class Operator {
       )
         continue;
       const run = byKey.get(n.runKey);
-      // A run that is finished, Blocked (a person has it) or gone is no longer stuck.
-      if (run === undefined || run.phase === "blocked" || run.phase === "done") continue;
-      return {
-        wake: { reason: "stuck", key: n.runKey, detail: n.text },
-        ref: n.dedupe,
-        runKeys: [n.runKey],
-      };
+      if (run && run.phase !== "blocked" && run.phase !== "done")
+        return {
+          wake: { reason: "stuck", key: n.runKey, detail: n.text },
+          ref: n.dedupe,
+          runKeys: [n.runKey],
+        };
     }
     const blocked = unfinished
       .filter((r) => r.phase === "blocked")
       .map((r) => r.key)
       .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
     if (blocked.length < this.#d.config.operator.blockedThreshold) {
-      // Below the line again: the next pile-up is a new cause.
       if (this.#lastBlocked.size > 0) {
         this.#lastBlocked = new Set();
-        await store.event("operator", "operator_blocked_cleared", {});
+        store.event("operator", "operator_blocked_cleared", {});
       }
-      return await this.#inspection(store);
+      return this.#inspection(store);
     }
-    // The same pile does not wake it twice; a Blocked ticket that was not in the last one does.
-    if (blocked.every((k) => this.#lastBlocked.has(k))) return await this.#inspection(store);
-    return {
-      wake: { reason: "blocked", keys: blocked },
-      ref: blocked.join(","),
-      runKeys: blocked,
-    };
+    return blocked.every((k) => this.#lastBlocked.has(k))
+      ? this.#inspection(store)
+      : { wake: { reason: "blocked", keys: blocked }, ref: blocked.join(","), runKeys: blocked };
   }
-
-  /** A scheduled inspection, when a whole interval has passed since the operator was last woken, for any reason. */
-  async #inspection(store: SqliteStore): Promise<Wake | null> {
+  #inspection(store: SqliteStore): Wake | null {
     const nowMs = this.#d.now().getTime();
     const minutes = this.#d.config.operator.inspectIntervalMinutes;
     if (nowMs - (this.#lastWakeMs ?? this.#startMs) < minutes * MINUTE_MS) return null;
-    const since = nowMs - minutes * MINUTE_MS;
-    const recent = (await store.events()).filter((e) => Date.parse(e.ts) >= since);
+    const stats = computeStats(
+      store.eventsSince(new Date(nowMs - minutes * MINUTE_MS).toISOString()),
+    );
     return {
-      wake: { reason: "inspect", sinceMinutes: minutes, stats: computeStats(recent) },
+      wake: { reason: "inspect", sinceMinutes: minutes, stats },
       ref: new Date(nowMs).toISOString(),
       runKeys: [],
     };
   }
-
-  /** The reply's actions that pass `validateOperatorAction`; each one that does not is an `operator_action_rejected` event. */
-  async #validate(store: SqliteStore, text: string, reason: string): Promise<OperatorAction[]> {
+  #validate(store: SqliteStore, text: string, reason: string): OperatorAction[] {
     const accepted: OperatorAction[] = [];
-    const runs = new Map((await store.all()).map((r) => [r.key, r]));
-    for (const raw of parseOperatorActions(text)) {
-      const checked = validateOperatorAction(raw, {
-        run: (key) => runs.get(key),
-        maxCriteria: this.#d.config.maxCriteria,
-      });
+    const pk = this.#d.project.projectKey;
+    const deps = {
+      run: (key: string) => store.findRun(pk, key),
+      maxCriteria: this.#d.config.maxCriteria,
+    };
+    for (const raw of B.parseOperatorActions(text)) {
+      const checked = validateOperatorAction(raw, deps);
       if (checked.ok) accepted.push(checked.action);
       else
-        await store.event("operator", "operator_action_rejected", {
+        store.event("operator", "operator_action_rejected", {
           reason,
           verb: raw.verb ?? "",
           run: raw.run ?? "",
@@ -219,175 +458,311 @@ export class Operator {
     }
     return accepted;
   }
-
-  /** Each validated action, one after another; an action that cannot be done is an event and a Notice, never a throw. */
   async #execute(
     store: SqliteStore,
     actions: OperatorAction[],
     reason: string,
     sessionId: string,
   ): Promise<void> {
-    for (const action of actions) {
-      let done: Awaited<ReturnType<typeof executeOperatorAction>>;
-      try {
-        done = await executeOperatorAction(
-          { store, project: this.#d.project, handler: this.#d.handler },
-          action,
-          reason,
-        );
-      } catch (error) {
-        this.#d.log(
-          `operator action failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        done = { ok: false, why: "error" };
-      }
+    for (const a of actions) {
+      const done = await executeOperatorAction(
+        { store, project: this.#d.project, handler: this.#d.handler },
+        a,
+        reason,
+      ).catch((err) => {
+        this.#d.log(`operator action failed: ${errText(err)}`);
+        return { ok: false as const, why: "error" };
+      });
       const text = done.ok
-        ? action.verb === "restart_run" || action.verb === "cancel_turn"
-          ? `运营 agent 取消了 ${action.run} 当前一轮；这个 run 会停下等人恢复。`
-          : `运营 agent 执行了 ${action.verb}（${action.run}）。`
-        : `运营 agent 想 ${action.verb} ${action.run}，没能执行：${done.why}。需要人来看。`;
+        ? a.verb === "restart_run" || a.verb === "cancel_turn"
+          ? `运营 agent 取消了 ${a.run} 当前一轮；这个 run 会停下等人恢复。`
+          : `运营 agent 执行了 ${a.verb}（${a.run}）。`
+        : `运营 agent 想 ${a.verb} ${a.run}，没能执行：${done.why}。需要人来看。`;
       if (!done.ok)
-        await store.event("operator", "operator_action_failed", {
-          verb: action.verb,
-          run: action.run,
+        store.event("operator", "operator_action_failed", {
+          reason,
+          verb: a.verb,
+          run: a.run,
           why: done.why,
         });
-      store.notice(
-        action.run,
-        "operator",
-        text,
-        `operator:action:${done.ok ? done.actionId : `failed:${this.#d.now().getTime()}:${action.verb}:${action.run}`}`,
-        { kind: "operator", id: sessionId },
-      );
+      const dedupe = `operator:action:${done.ok ? done.actionId : `failed:${this.#d.now().getTime()}:${a.verb}:${a.run}`}`;
+      store.notice(a.run, "operator", text, dedupe, { kind: "operator", id: sessionId });
     }
   }
-
   async #wake(store: SqliteStore, found: Wake): Promise<void> {
     const { config, project, sessions, now, log } = this.#d;
+    const pk = project.projectKey;
     const at = now().toISOString();
-    const reason = found.wake.reason;
-    // Recorded before the session: a crash or a failed session must not wake it again for the same cause.
-    (await this.#handledSet(store)).add(`${reason}:${found.ref}`);
+    const { reason } = found.wake;
+    const opEvt = (kind: string, data: Parameters<typeof store.event>[2] = {}) =>
+      store.event("operator", kind, data);
+    this.#handledSet(store).add(`${reason}:${found.ref}`);
     this.#lastWakeMs = now().getTime();
     if (found.wake.reason === "blocked") this.#lastBlocked = new Set(found.wake.keys);
-    await store.event("operator", "operator_woken", {
-      reason,
-      ref: found.ref,
-      ...(found.wake.reason === "blocked" ? { keys: found.wake.keys.join(",") } : {}),
-      count: found.runKeys.length,
-    });
+    const keys = found.wake.reason === "blocked" ? { keys: found.wake.keys.join(",") } : {};
+    opEvt("operator_woken", { reason, ref: found.ref, ...keys, count: found.runKeys.length });
     log(`operator woken: ${reason} ${found.ref}`);
-    const stageContext = this.#d.workspace?.stageContext;
-    const cleanContext = this.#d.workspace?.cleanContext;
-    const contextScope = `operator-${project.projectKey.replace(/[^A-Za-z0-9._-]/g, "_")}`.slice(
-      0,
-      64,
-    );
-    let stagedOnDaemon = false;
+    const stageContext = this.#d.workspace?.stageContext ?? (async (s: string) => `/staged/${s}`);
+    const scope = `operator-${pk.replace(/[^A-Za-z0-9._-]/g, "_")}`.slice(0, 64);
+    let staged = false;
     try {
-      const exportInput = {
+      const eventKeys = [
+        ...new Set(
+          found.runKeys.flatMap((k) => {
+            const p = resolveProjectIssueKey(pk, k);
+            return p ? [k, p.fullKey, p.shortKey] : [k];
+          }),
+        ),
+      ];
+      const events = store.eventsForRuns(eventKeys);
+      const built = await buildBoundedExportFiles({
         handler: this.#d.handler,
         project,
         runKeys: found.runKeys,
-        events: await store.events(),
-      };
-      let exportDir: string;
-      if (stageContext !== undefined) {
-        const built = await buildBoundedExportFiles({
-          ...exportInput,
-          maxBytes: WORKTREE_CONTEXT_MAX_BYTES,
-          maxFiles: WORKTREE_CONTEXT_MAX_FILES,
-        });
-        if (built.trimmed) {
-          log(
-            `operator export trimmed to fit daemon context limit (${built.beforeBytes} -> ${built.afterBytes} bytes, omitted runs=${built.omittedRuns}, events=${built.omittedEvents}, eventFiles=${built.omittedEventFiles}, notices=${built.omittedNotices})`,
-          );
-          await store.event("operator", "operator_export_trimmed", {
-            beforeBytes: built.beforeBytes,
-            afterBytes: built.afterBytes,
-            omittedRuns: built.omittedRuns,
-            omittedEvents: built.omittedEvents,
-            omittedEventFiles: built.omittedEventFiles,
-            omittedNotices: built.omittedNotices,
-          });
-        }
-        exportDir = await stageContext(contextScope, built.files);
-        stagedOnDaemon = true;
-      } else {
-        exportDir = await writeExport({ ...exportInput, stateDir: config.stateDir });
+        events,
+        maxBytes: WORKTREE_CONTEXT_MAX_BYTES,
+        maxFiles: WORKTREE_CONTEXT_MAX_FILES,
+      });
+      if (built.trimmed) {
+        log(
+          `operator export trimmed to fit daemon context limit (${built.beforeBytes} -> ${built.afterBytes} bytes, omitted runs=${built.omittedRuns}, events=${built.omittedEvents}, eventFiles=${built.omittedEventFiles}, notices=${built.omittedNotices})`,
+        );
+        const { files: _, trimmed: __, ...counts } = built;
+        opEvt("operator_export_trimmed", counts);
       }
+      const exportDir = await stageContext(scope, built.files);
+      staged = true;
       const readRoots = [exportDir, ...(config.research?.readRoots ?? [])];
       const created = await sessions.create({
         role: "operator",
         ...sessionAgent(config, "operator"),
-        title: `[${project.projectKey}] Operator: ${reason}`,
+        title: `[${pk}] Operator: ${reason}`,
         cwd: config.repoRoot,
-        run: project.projectKey,
+        run: pk,
       });
-      const result = await sessions.turn(
-        created.sessionId,
-        operatorBrief(config.roles.operator.instructions, found.wake, { exportDir, readRoots }),
-        {
-          run: project.projectKey,
-          role: "operator",
-          worktree: created.cwd,
-          timeoutMs: config.turnTimeoutMs,
-          readRoots,
-        },
-      );
-      if (result.stopReason !== "end_turn") {
-        await store.event("operator", "operator_failed", {
-          reason,
-          stop: result.stopReason,
-          timedOut: result.timedOut,
-        });
-        return;
-      }
-      const reply = parseOperatorReply(result.text);
-      const unreadable = parseOperatorUnreadable(result.text);
-      if (reply.diagnosis === null && unreadable !== null) {
-        // Not a finding: an event, not a Notice, so an unreadable export does not fill the console every hour.
-        await store.event("operator", "operator_failed", {
+      const prompt = operatorBrief(config.roles.operator.instructions, found.wake, {
+        exportDir,
+        readRoots,
+      });
+      const res = await sessions.turn(created.sessionId, prompt, {
+        run: pk,
+        role: "operator",
+        worktree: created.cwd,
+        timeoutMs: config.turnTimeoutMs,
+        readRoots,
+      });
+      if (res.stopReason !== "end_turn")
+        return opEvt("operator_failed", { reason, stop: res.stopReason, timedOut: res.timedOut });
+      const reply = B.parseOperatorReply(res.text);
+      const unreadable = B.parseOperatorUnreadable(res.text);
+      if (reply.diagnosis === null && unreadable !== null)
+        return opEvt("operator_failed", {
           reason,
           stop: "unreadable",
           detail: unreadable.slice(0, 500),
         });
-        return;
-      }
-      // The diagnosis is written before any action is looked at: an action that throws must not take it with it.
-      const diagnosed = reply.diagnosis !== null;
       if (reply.diagnosis !== null) {
-        if (reason === "inspect")
-          await store.event("operator", "operator_inspected", { found: true });
+        if (reason === "inspect") opEvt("operator_inspected", { found: true });
         store.notice(
-          project.projectKey,
+          pk,
           "operator",
           reply.diagnosis.slice(0, NOTICE_CHARS),
           `operator:${reason}:${found.ref}:${at}`,
           { kind: "operator", id: created.sessionId },
         );
       }
-      const accepted = await this.#validate(store, result.text, reason).catch(async (error) => {
-        log(`operator validate failed: ${error instanceof Error ? error.message : String(error)}`);
-        return [];
-      });
+      let accepted: OperatorAction[] = [];
+      try {
+        accepted = this.#validate(store, res.text, reason);
+      } catch (err) {
+        log(`operator validate failed: ${errText(err)}`);
+      }
       await this.#execute(store, accepted, reason, created.sessionId);
-      if (diagnosed) return;
-      if (reply.diagnosis === null && reason === "inspect" && EMPTY_DIAGNOSIS.test(result.text)) {
-        // Nothing found: no Notice, only the event.
-        await store.event("operator", "operator_inspected", { found: false });
-        return;
-      }
-      await store.event("operator", "operator_failed", { reason, stop: "no_diagnosis" });
-    } catch (error) {
-      log(`operator failed: ${error instanceof Error ? error.message : String(error)}`);
-      await store.event("operator", "operator_failed", { reason, stop: "error" });
+      if (reply.diagnosis !== null) return;
+      if (reason === "inspect" && EMPTY_DIAGNOSIS.test(res.text))
+        opEvt("operator_inspected", { found: false });
+      else opEvt("operator_failed", { reason, stop: "no_diagnosis" });
+    } catch (err) {
+      log(`operator failed: ${errText(err)}`);
+      opEvt("operator_failed", { reason, stop: "error" });
     } finally {
-      if (stagedOnDaemon && cleanContext !== undefined) {
-        await cleanContext(contextScope).catch(() => {});
-      }
+      if (staged) await this.#d.workspace?.cleanContext?.(scope).catch(() => {});
     }
   }
 }
 
-export { exportDirOf };
+const isSafeKey = (k: string) => /^[A-Za-z0-9._-]+$/.test(k) && k !== "." && !k.includes("..");
+const prettyJson = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
+const compactJson = (v: unknown) => `${JSON.stringify(v)}\n`;
+const totalByteSize = (files: Record<string, string>) =>
+  Object.values(files).reduce((t, c) => t + Buffer.byteLength(c, "utf8"), 0);
+type ExportInput = {
+  handler: LoopApiHandler;
+  project: ProjectApi;
+  runKeys: string[];
+  events: { run: string }[];
+  maxBytes: number;
+  maxFiles: number;
+};
+type ExportParts = {
+  board: unknown;
+  runs: unknown;
+  notices: unknown;
+  eventsByKey: [string, { run: string }[]][];
+};
+const renderFiles = (p: ExportParts, ser: (v: unknown) => string): Record<string, string> =>
+  Object.fromEntries([
+    ["board.json", ser(p.board)],
+    ["runs.json", ser(p.runs)],
+    ["notices.json", ser(p.notices)],
+    ...p.eventsByKey.map(([k, l]) => [`events/${k}.json`, ser(l)]),
+  ]);
+
+export type BoundedExportResult = {
+  files: Record<string, string>;
+  trimmed: boolean;
+  beforeBytes: number;
+  afterBytes: number;
+  omittedEventFiles: number;
+  omittedEvents: number;
+  omittedRuns: number;
+  omittedNotices: number;
+};
+function halveCounts(start: number): number[] {
+  const steps: number[] = [];
+  for (let n = Math.floor(start / 2); n > 0; n = Math.floor(n / 2)) steps.push(n);
+  return steps;
+}
+
+export async function buildBoundedExportFiles(o: ExportInput): Promise<BoundedExportResult> {
+  const part = (m: string) =>
+    o.handler.call(m, { project: o.project.projectKey }).catch((e) => ({
+      error: e instanceof Error ? ((e as { reason?: string }).reason ?? e.message) : "failed",
+    }));
+  const [board, runs, notices] = await Promise.all([
+    part(LP.LOOP_BOARD_GET),
+    part(LP.LOOP_API_RUNS_LIST),
+    part(LP.LOOP_NOTICES_LIST),
+  ]);
+  const allEventsByKey: [string, { run: string }[]][] = [...new Set(o.runKeys)]
+    .filter(isSafeKey)
+    .map((k) => [k, o.events.filter((e) => e.run === k)]);
+  const raw: ExportParts = { board, runs, notices, eventsByKey: allEventsByKey };
+  const full = renderFiles(raw, prettyJson);
+  const beforeBytes = totalByteSize(full);
+  const zeros = { omittedEventFiles: 0, omittedEvents: 0, omittedRuns: 0, omittedNotices: 0 };
+  if (Object.keys(full).length <= o.maxFiles && beforeBytes <= o.maxBytes)
+    return { files: full, trimmed: false, beforeBytes, afterBytes: beforeBytes, ...zeros };
+  const maxEventFiles = Math.max(0, o.maxFiles - 3);
+  const omittedEventFiles = Math.max(0, allEventsByKey.length - maxEventFiles);
+  let state: ExportParts = { ...raw, eventsByKey: allEventsByKey.slice(0, maxEventFiles) };
+  let files = renderFiles(state, compactJson);
+  let afterBytes = totalByteSize(files);
+  const tryFit = <V>(
+    steps: V[],
+    build: (step: V) => { next: ExportParts; omitted: number },
+  ): number => {
+    let omitted = 0;
+    steps.forEach((step, idx) => {
+      if (afterBytes <= o.maxBytes) return;
+      const built = build(step);
+      const cand = renderFiles(built.next, compactJson);
+      const bytes = totalByteSize(cand);
+      if (bytes <= o.maxBytes || idx === steps.length - 1)
+        [state, files, afterBytes, omitted] = [built.next, cand, bytes, built.omitted];
+    });
+    return omitted;
+  };
+  const sliceProp = <T>(
+    prop: "runs" | "notices",
+    capLabel: string,
+    items: T[],
+    steps: number[],
+    total = items.length,
+  ) =>
+    tryFit(steps, (keep) => {
+      const kept = items.slice(0, keep);
+      const next = {
+        ...(state[prop] as RawObj),
+        [prop]: kept,
+        trimmed: true,
+        [`total${capLabel}`]: total,
+        [`kept${capLabel}`]: kept.length,
+      };
+      return { next: { ...state, [prop]: next }, omitted: total - kept.length };
+    });
+  const omittedEvents =
+    afterBytes > o.maxBytes && state.eventsByKey.length > 0
+      ? tryFit(halveCounts(Math.max(...state.eventsByKey.map(([, l]) => l.length))), (cap) => {
+          let dropped = 0;
+          const eventsByKey: [string, { run: string }[]][] = state.eventsByKey.map(([k, l]) => {
+            if (l.length <= cap) return [k, l];
+            dropped += l.length - cap;
+            return [k, l.slice(l.length - cap)];
+          });
+          return { next: { ...state, eventsByKey }, omitted: dropped };
+        })
+      : 0;
+  const runsList = (
+    state.runs as { runs?: { key?: string; state?: string; updatedAt?: string }[] } | null
+  )?.runs;
+  let omittedRuns = 0;
+  if (afterBytes > o.maxBytes && Array.isArray(runsList)) {
+    const targets = new Set(o.runKeys);
+    const byRecent = (a: { updatedAt?: string }, b: { updatedAt?: string }) =>
+      (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+    const prio = runsList
+      .filter((r) => r.state !== "done" || (r.key !== undefined && targets.has(r.key)))
+      .sort(byRecent);
+    const hist = runsList
+      .filter((r) => r.state === "done" && (r.key === undefined || !targets.has(r.key)))
+      .sort(byRecent);
+    const steps = [
+      ...halveCounts(hist.length).map((k) => prio.length + k),
+      ...halveCounts(prio.length),
+    ];
+    omittedRuns = sliceProp("runs", "Runs", [...prio, ...hist], steps, runsList.length);
+  }
+  const noticeList = (state.notices as { notices?: unknown[] } | null)?.notices;
+  const omittedNotices =
+    afterBytes > o.maxBytes && Array.isArray(noticeList)
+      ? sliceProp("notices", "Notices", noticeList, halveCounts(noticeList.length))
+      : 0;
+  const cols = (state.board as { columns?: { stateType?: string; cards?: unknown[] }[] } | null)
+    ?.columns;
+  if (afterBytes > o.maxBytes && Array.isArray(cols)) {
+    const maxCards = Math.max(0, ...cols.map((c) => (Array.isArray(c.cards) ? c.cards.length : 0)));
+    tryFit([maxCards, ...halveCounts(maxCards)], (cap) => ({
+      next: {
+        ...state,
+        board: {
+          ...(state.board as RawObj),
+          trimmed: true,
+          columns: cols.map((c) => ({
+            ...c,
+            cards:
+              c.stateType === "completed" || c.stateType === "canceled"
+                ? []
+                : (Array.isArray(c.cards) ? c.cards : []).slice(0, cap),
+          })),
+        },
+      },
+      omitted: 0,
+    }));
+  }
+  const fileCount = Object.keys(files).length;
+  if (afterBytes > o.maxBytes || fileCount > o.maxFiles)
+    throw new Error(
+      `operator export overflow: ${afterBytes} bytes (${fileCount} files) exceeds daemon context limit (${o.maxBytes} bytes, ${o.maxFiles} files)`,
+    );
+  return {
+    files,
+    trimmed: true,
+    beforeBytes,
+    afterBytes,
+    omittedEventFiles,
+    omittedEvents,
+    omittedRuns,
+    omittedNotices,
+  };
+}

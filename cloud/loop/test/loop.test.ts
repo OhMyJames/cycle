@@ -1,21 +1,14 @@
 import { expect, test } from "bun:test";
-import { parseConfigFiles } from "../src/config-file.ts";
 import {
+  createGate,
   effectiveWorkers,
+  gateStep,
   idleIntervalMs,
   type LoopSpec,
-  parseWorkers,
   runLoop,
   runLoops,
   workerSpecs,
 } from "../src/loop.ts";
-
-const p = (key: string, stateDir: string) => ({
-  repoRoot: "/r",
-  projectKey: key,
-  stateDir,
-  planKey: "k",
-});
 
 test("a Project stuck in a step does not hold up the other", { timeout: 5000 }, async () => {
   let stop = false;
@@ -37,7 +30,6 @@ test("a Project stuck in a step does not hold up the other", { timeout: 5000 }, 
       stopped: () => stop,
     },
   ];
-  // A never returns, so only B can finish; race against it by not awaiting A.
   const done = runLoops(specs.slice(1));
   void runLoops(specs.slice(0, 1));
   await done;
@@ -69,35 +61,9 @@ test("with once, every loop runs and the first error is raised", async () => {
   expect(ran).toBe(1);
 });
 
-test("a list of Projects is parsed; a single-Project file is a list of one", () => {
-  const two = parseConfigFiles(JSON.stringify({ projects: [p("A", "/sa"), p("B", "/sb")] }));
-  expect(two.map((x) => x.projectKey)).toEqual(["A", "B"]);
-  expect(parseConfigFiles(JSON.stringify(p("A", "/sa")))).toHaveLength(1);
-  expect(() => parseConfigFiles(JSON.stringify({ projects: [] }))).toThrow("non-empty");
-});
-
-test("two Projects with the same stateDir fail at start", () => {
-  const raw = JSON.stringify({ projects: [p("A", "/same"), p("B", "/same/")] });
-  expect(() => parseConfigFiles(raw)).toThrow("share stateDir");
-});
-
-test("a bad Project is named by its position", () => {
-  const { planKey: _, ...bad } = p("B", "/sb");
-  expect(() => parseConfigFiles(JSON.stringify({ projects: [p("A", "/sa"), bad] }))).toThrow(
-    "projects[1]: missing required planKey",
-  );
-});
-
-test("parseWorkers: absent is 1, only positive integers pass", () => {
-  expect(parseWorkers(undefined)).toBe(1);
-  expect(parseWorkers("3")).toBe(3);
-  for (const bad of ["0", "-1", "1.5", "abc", ""]) expect(() => parseWorkers(bad)).toThrow();
-});
-
-test("effective workers: once and dry-run give 1, then flag over file over 1", () => {
-  const o = { once: false, dryRun: false, flag: undefined, file: undefined };
+test("effective workers: once gives 1, then flag over file over 1", () => {
+  const o = { once: false, flag: undefined, file: undefined };
   expect(effectiveWorkers({ ...o, once: true, flag: 3, file: 3 })).toBe(1);
-  expect(effectiveWorkers({ ...o, dryRun: true, flag: 3 })).toBe(1);
   expect(effectiveWorkers({ ...o, flag: 2, file: 5 })).toBe(2);
   expect(effectiveWorkers({ ...o, file: 5 })).toBe(5);
   expect(effectiveWorkers(o)).toBe(1);
@@ -190,7 +156,6 @@ test("a changed interval shows at the next idle wait", async () => {
 });
 
 test("gate: global and per-Project limits, FIFO, hand-over", { timeout: 5000 }, async () => {
-  const { createGate, gateStep } = await import("../src/loop.ts");
   const gate = createGate(2);
   const logs: string[] = [];
   let running = 0;
@@ -234,7 +199,6 @@ test("gate: global and per-Project limits, FIFO, hand-over", { timeout: 5000 }, 
 });
 
 test("gate: workers per Project still bound by the specs", { timeout: 5000 }, async () => {
-  const { createGate, gateStep } = await import("../src/loop.ts");
   const gate = createGate(3);
   let stop = false;
   let running = 0;
@@ -261,7 +225,6 @@ test("gate: workers per Project still bound by the specs", { timeout: 5000 }, as
 });
 
 test("gate: close wakes waiters without hanging", { timeout: 5000 }, async () => {
-  const { createGate, gateStep } = await import("../src/loop.ts");
   const gate = createGate(1);
   const hold = new Promise<void>((r) => setTimeout(r, 50));
   let ran = 0;
@@ -287,7 +250,6 @@ test("gate: close wakes waiters without hanging", { timeout: 5000 }, async () =>
 });
 
 test("gate: slow wait logs a warning with counts only", { timeout: 5000 }, async () => {
-  const { createGate, gateStep } = await import("../src/loop.ts");
   const gate = createGate(1);
   const logs: string[] = [];
   const first = gateStep(

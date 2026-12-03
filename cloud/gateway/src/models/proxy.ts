@@ -1,487 +1,167 @@
 import { type Authenticator, type AuthFailureReason, bearerOf } from "../auth.ts";
 import type { BifrostConfig } from "../config.ts";
+import * as H from "../http.ts";
 import type { BrokerFetch } from "../oidc-broker.ts";
-import {
-  CatalogUpstreamError,
-  createModelsCatalog,
-  type ModelsCatalog,
-  toModelListResponse,
-} from "./catalog.ts";
-import {
-  BIFROST_NO_MCP_HEADERS,
-  type InferenceEndpoint,
-  MAX_UPSTREAM_ERROR_BYTES,
-  readErrorTextSafe,
-  sanitizeInferenceBody,
-  scrub,
-} from "./compat.ts";
+import { CatalogUpstreamError, createModelsCatalog, toModelListResponse } from "./catalog.ts";
+import * as C from "./compat.ts";
 
-const MAX_INFERENCE_BODY_BYTES = 20 * 1024 * 1024;
-const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 10 * 60 * 1000;
+const MAX_INFERENCE_BYTES = 20 * 1024 * 1024;
 const DEFAULT_ACCEPT = "text/event-stream, application/json";
-const WWW_AUTHENTICATE = 'Bearer realm="cycle-gateway"';
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const asNonEmptyString = (value: unknown): string | undefined => {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed === "" ? undefined : trimmed;
+const SSE0 = H.kv("content-type:text/event-stream,x-accel-buffering:no");
+const SSE_H = { ...SSE0, "cache-control": "no-cache, no-store" };
+type Hdrs = Record<string, string>;
+const errJson = (s: number, type: string, message: string, h?: Hdrs, code?: string) =>
+  H.json(s, { error: { type, message, ...(code ? { code } : {}) } }, h);
+const AUTH_ERR: Record<AuthFailureReason, [number, string, string, boolean]> = {
+  missing: [401, "unauthorized", "Missing or malformed Authorization header.", true],
+  invalid: [401, "unauthorized", "Invalid or expired credential.", true],
+  revoked: [401, "token_revoked", "Gateway token has been revoked.", true],
+  account_disabled: [403, "account_disabled", "User account is disabled.", false],
+  forbidden_scope: [403, "forbidden", "Token scope is not permitted for this endpoint.", false],
 };
-
-const jsonResponse = (
-  status: number,
-  body: unknown,
-  extraHeaders: Record<string, string> = {},
-): Response =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type": "application/json",
-      "cache-control": "no-store",
-      ...extraHeaders,
-    },
-  });
-
-const errorResponse = (
-  status: number,
-  type: string,
-  message: string,
-  opts: { headers?: Record<string, string>; code?: string } = {},
-): Response =>
-  jsonResponse(
-    status,
-    {
-      error: {
-        type,
-        message,
-        ...(opts.code ? { code: opts.code } : {}),
-      },
-    },
-    opts.headers,
-  );
-
-function authErrorResponse(reason: AuthFailureReason): Response {
-  switch (reason) {
-    case "missing":
-      return errorResponse(401, "unauthorized", "Missing or malformed Authorization header.", {
-        headers: { "www-authenticate": WWW_AUTHENTICATE },
-      });
-    case "invalid":
-      return errorResponse(401, "unauthorized", "Invalid or expired credential.", {
-        headers: { "www-authenticate": WWW_AUTHENTICATE },
-      });
-    case "revoked":
-      return errorResponse(401, "token_revoked", "Gateway token has been revoked.", {
-        headers: { "www-authenticate": WWW_AUTHENTICATE },
-      });
-    case "account_disabled":
-      return errorResponse(403, "account_disabled", "User account is disabled.");
-    case "forbidden_scope":
-      return errorResponse(403, "forbidden", "Token scope is not permitted for this endpoint.");
-  }
-}
-
-type ParsedUpstreamError = {
-  message?: string;
-  type?: string;
-  code?: string;
+const authError = (r: AuthFailureReason) => {
+  const [s, t, m, w] = AUTH_ERR[r];
+  return errJson(s, t, m, w ? { "www-authenticate": H.WWW_AUTHENTICATE } : undefined);
 };
-
-function parseUpstreamError(
-  safeText: string,
-  secrets: readonly (string | undefined | null)[],
-): ParsedUpstreamError {
-  const trimmed = safeText.trim();
-  if (trimmed === "") return {};
+type Secrets = readonly (string | undefined | null)[];
+function parseErr(safe: string, secrets: Secrets) {
+  const t = safe.trim();
+  if (!t) return {};
   try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (isRecord(parsed)) {
-      const inner = isRecord(parsed.error) ? parsed.error : parsed;
-      // Scrub again after JSON.parse so \uXXXX-escaped secrets (e.g. Go escaping <, >, &) cannot survive decoding.
-      const rawMessage =
-        asNonEmptyString(inner.message) ??
-        asNonEmptyString(parsed.message) ??
-        (typeof parsed.error === "string" ? asNonEmptyString(parsed.error) : undefined);
-      const rawType = asNonEmptyString(inner.type) ?? asNonEmptyString(parsed.type);
-      const rawCode = asNonEmptyString(inner.code) ?? asNonEmptyString(parsed.code);
-      const message = rawMessage ? scrub(rawMessage, secrets).slice(0, 1000) : undefined;
-      const type = rawType ? scrub(rawType, secrets) : undefined;
-      const code = rawCode ? scrub(rawCode, secrets) : undefined;
-      return {
-        ...(message ? { message } : {}),
-        ...(type ? { type } : {}),
-        ...(code ? { code } : {}),
-      };
+    const p: unknown = JSON.parse(t);
+    if (H.isRecord(p)) {
+      const i = H.isRecord(p.error) ? p.error : p;
+      const eStr = typeof p.error === "string" ? H.trimStr(p.error) : undefined;
+      const msg = H.trimStr(i.message) ?? H.trimStr(p.message) ?? eStr;
+      const typ = H.trimStr(i.type) ?? H.trimStr(p.type);
+      const code = H.trimStr(i.code) ?? H.trimStr(p.code);
+      const mOpt = msg ? { message: C.scrub(msg, secrets).slice(0, 1000) } : {};
+      const tOpt = typ ? { type: C.scrub(typ, secrets) } : {};
+      return { ...mOpt, ...tOpt, ...(code ? { code: C.scrub(code, secrets) } : {}) };
     }
-  } catch {
-    // Upstream returned plain text or HTML; relay a bounded scrubbed snippet.
-  }
-  return { message: scrub(trimmed, secrets).slice(0, 500) };
+  } catch {}
+  return { message: C.scrub(t, secrets).slice(0, 500) };
 }
-
-type UpstreamEndpointKind = "catalog" | "inference";
-
-function mapUpstreamError(input: {
-  endpoint: UpstreamEndpointKind;
-  status?: number | undefined;
-  rawBodyText: string;
-  network?: boolean | undefined;
-  traceId?: string | undefined;
-  retryAfter?: string | undefined;
-  secrets: readonly (string | undefined | null)[];
-}): Response {
-  const baseHeaders: Record<string, string> = {};
-  if (input.traceId) baseHeaders["x-bifrost-trace-id"] = input.traceId;
-
-  if (input.network || input.status === undefined) {
-    return errorResponse(
-      502,
-      "upstream_unreachable",
-      "Unable to reach the upstream model gateway.",
-      {
-        headers: baseHeaders,
-      },
-    );
-  }
-
-  const safeText = scrub(input.rawBodyText, input.secrets);
-  const parsed = parseUpstreamError(safeText, input.secrets);
-  const status = input.status;
-  const typeLower = (parsed.type ?? "").toLowerCase();
-  const codeLower = (parsed.code ?? "").toLowerCase();
-
-  // Upstream 401/403 reflect the gateway's own Bifrost credential, never the caller's token or account status.
-  // Checked before budget/other heuristics so a credential rejection never masquerades as 402/429.
-  if (status === 401 || status === 403) {
+type UpErr0 = { status?: number; rawBodyText?: string; network?: boolean };
+type UpErr = UpErr0 & { traceId?: string; retryAfter?: string };
+function mapErr(ep: "catalog" | "inference", secrets: Secrets, o: UpErr): Response {
+  const h: Hdrs = o.traceId ? { "x-bifrost-trace-id": o.traceId } : {};
+  if (o.network || o.status === undefined)
+    return errJson(502, "upstream_unreachable", "Unable to reach the upstream model gateway.", h);
+  const [p, s] = [parseErr(C.scrub(o.rawBodyText ?? "", secrets), secrets), o.status];
+  const tag = `${p.type ?? ""} ${p.code ?? ""}`.toLowerCase();
+  if (s === 401 || s === 403) {
     console.error("bifrost upstream auth failed");
-    return errorResponse(
-      502,
-      "upstream_auth_error",
-      "The upstream model gateway rejected the gateway credential.",
-      { headers: baseHeaders },
-    );
+    const m = "The upstream model gateway rejected the gateway credential.";
+    return errJson(502, "upstream_auth_error", m, h);
   }
-
-  const isBudgetError =
-    typeLower.includes("budget_exceeded") ||
-    codeLower.includes("budget_exceeded") ||
-    typeLower.includes("insufficient_balance") ||
-    codeLower.includes("insufficient_balance");
-  if (status === 402 || isBudgetError) {
-    const outStatus = status === 429 ? 429 : 402;
-    const headers = { ...baseHeaders };
-    if (outStatus === 429 && input.retryAfter) headers["retry-after"] = input.retryAfter;
-    return errorResponse(
-      outStatus,
-      "budget_exceeded",
-      parsed.message ?? "Upstream model budget exceeded.",
-      { headers },
-    );
+  if (s === 402 || tag.includes("budget_exceeded") || tag.includes("insufficient_balance")) {
+    const st = s === 429 ? 429 : 402;
+    if (st === 429 && o.retryAfter) h["retry-after"] = o.retryAfter;
+    return errJson(st, "budget_exceeded", p.message ?? "Upstream model budget exceeded.", h);
   }
-
-  if (status === 429) {
-    const headers = { ...baseHeaders };
-    if (input.retryAfter) headers["retry-after"] = input.retryAfter;
-    return errorResponse(
-      429,
-      "rate_limited",
-      parsed.message ?? "Upstream model gateway rate limit exceeded.",
-      { headers },
-    );
+  if (s === 429) {
+    if (o.retryAfter) h["retry-after"] = o.retryAfter;
+    const m = p.message ?? "Upstream model gateway rate limit exceeded.";
+    return errJson(429, "rate_limited", m, h);
   }
-
-  if (input.endpoint === "inference") {
-    const isModelNotFound =
-      typeLower.includes("model_not_found") || codeLower.includes("model_not_found");
-    if (status === 404 || isModelNotFound) {
-      return errorResponse(
-        404,
-        "model_not_found",
-        parsed.message ?? "Requested model was not found.",
-        { headers: baseHeaders },
-      );
-    }
-  }
-
-  if (status === 400 || status === 422) {
-    return errorResponse(
-      status,
-      "invalid_request",
-      parsed.message ?? "Upstream rejected the request.",
-      {
-        headers: baseHeaders,
-        ...(parsed.code ? { code: parsed.code } : {}),
-      },
-    );
-  }
-
-  return errorResponse(
-    502,
-    "gateway_error",
-    parsed.message ?? "Upstream model gateway returned an error.",
-    { headers: baseHeaders },
-  );
+  if (ep === "inference" && (s === 404 || tag.includes("model_not_found")))
+    return errJson(404, "model_not_found", p.message ?? "Requested model was not found.", h);
+  if (s === 400 || s === 422)
+    return errJson(s, "invalid_request", p.message ?? "Upstream rejected the request.", h, p.code);
+  return errJson(502, "gateway_error", p.message ?? "Upstream model gateway returned an error.", h);
 }
-
-type BodyReadResult = { ok: true; text: string } | { ok: false; response: Response };
-
-async function readBodyWithLimit(request: Request, maxBytes: number): Promise<BodyReadResult> {
-  const lengthHeader = request.headers.get("content-length");
-  if (lengthHeader !== null) {
-    const declared = Number(lengthHeader.trim());
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      return {
-        ok: false,
-        response: errorResponse(413, "payload_too_large", "Request body exceeds the 20 MB limit."),
-      };
-    }
-  }
-
-  if (request.body === null) {
-    return { ok: true, text: "" };
-  }
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          return {
-            ok: false,
-            response: errorResponse(
-              413,
-              "payload_too_large",
-              "Request body exceeds the 20 MB limit.",
-            ),
-          };
-        }
-        chunks.push(value);
-      }
-    }
-  } catch {
-    return {
-      ok: false,
-      response: errorResponse(400, "invalid_request", "Failed to read request body."),
-    };
-  }
-
-  return { ok: true, text: Buffer.concat(chunks).toString("utf8") };
-}
-
-export type RequestTimeoutControl = {
-  timeout(request: Request, seconds: number): void;
-};
-
-export type ModelsProxy = {
-  /** `path` has `basePath` already stripped. Returns null for non-model routes. */
-  handle(request: Request, path: string, server?: RequestTimeoutControl): Promise<Response | null>;
-};
-
-export function createModelsProxy(deps: {
-  auth: Authenticator;
-  bifrost?: BifrostConfig;
-  fetch?: BrokerFetch;
-  now?: () => number;
-  upstreamHeadersTimeoutMs?: number;
-}): ModelsProxy {
-  const { auth, bifrost } = deps;
-  const doFetch: BrokerFetch = deps.fetch ?? ((url, init) => fetch(url, init));
-  const upstreamHeadersTimeoutMs =
-    deps.upstreamHeadersTimeoutMs ?? DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS;
-  const catalog: ModelsCatalog | null = bifrost
-    ? createModelsCatalog({
-        config: bifrost,
-        fetch: doFetch,
-        ...(deps.now ? { now: deps.now } : {}),
-      })
+export type RequestTimeoutControl = { timeout(req: Request, seconds: number): void };
+type Ctrl = RequestTimeoutControl;
+export type ModelsProxy = { handle(r: Request, p: string, s?: Ctrl): Promise<Response | null> };
+type Proxy0 = { auth: Authenticator; bifrost?: BifrostConfig; fetch?: BrokerFetch };
+type ProxyDeps = Proxy0 & { now?: () => number; upstreamHeadersTimeoutMs?: number };
+export function createModelsProxy(deps: ProxyDeps): ModelsProxy {
+  const { auth, bifrost, fetch: doFetch = (u, i) => fetch(u, i) } = deps;
+  const hdrTo = deps.upstreamHeadersTimeoutMs ?? 600_000;
+  const nOpt = deps.now ? { now: deps.now } : {};
+  const catalog = bifrost
+    ? createModelsCatalog({ config: bifrost, fetch: doFetch, ...nOpt })
     : null;
-
-  const handleModelsList = async (
-    request: Request,
-    clientToken: string | null,
-    server?: RequestTimeoutControl,
-  ): Promise<Response> => {
-    if (request.method !== "GET") {
-      return errorResponse(405, "method_not_allowed", "Method not allowed; use GET.", {
-        headers: { allow: "GET" },
-      });
-    }
-    if (!bifrost || !catalog) {
-      return errorResponse(
-        503,
-        "models_not_configured",
-        "Team model proxy is not configured on this gateway.",
-      );
-    }
-
-    // Align server idle timeout with configured catalog upstream timeout (plus margin).
-    server?.timeout(request, Math.ceil(bifrost.modelsTimeoutMs / 1000) + 5);
-
-    const refreshParam = new URL(request.url).searchParams.get("refresh");
-    const refresh = refreshParam === "1" || refreshParam === "true";
-
-    try {
-      const models = await catalog.getModels({ refresh });
-      return jsonResponse(200, toModelListResponse(models));
-    } catch (err) {
-      if (err instanceof CatalogUpstreamError) {
-        return mapUpstreamError({
-          endpoint: "catalog",
-          status: err.status,
-          rawBodyText: err.bodyText,
-          network: err.network,
-          traceId: err.traceId,
-          retryAfter: err.retryAfter,
-          secrets: [bifrost.apiKey, clientToken],
-        });
-      }
-      throw err;
-    }
-  };
-
-  const handleInference = async (
-    request: Request,
-    path: "/v1/responses" | "/v1/chat/completions",
-    userId: string,
-    clientToken: string | null,
-    server?: RequestTimeoutControl,
-  ): Promise<Response> => {
-    if (request.method !== "POST") {
-      return errorResponse(405, "method_not_allowed", "Method not allowed; use POST.", {
-        headers: { allow: "POST" },
-      });
-    }
-    if (!bifrost) {
-      return errorResponse(
-        503,
-        "models_not_configured",
-        "Team model proxy is not configured on this gateway.",
-      );
-    }
-
-    const bodyRead = await readBodyWithLimit(request, MAX_INFERENCE_BODY_BYTES);
-    if (!bodyRead.ok) return bodyRead.response;
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(bodyRead.text);
-    } catch {
-      return errorResponse(400, "invalid_request", "Request body must be valid JSON.");
-    }
-    if (!isRecord(parsed)) {
-      return errorResponse(400, "invalid_request", "Request body must be a JSON object.");
-    }
-
-    // Disable Bun's per-request idle timeout so long non-streaming waits and silent reasoning pauses are never cut.
-    server?.timeout(request, 0);
-
-    const endpoint: InferenceEndpoint = path === "/v1/responses" ? "responses" : "chat_completions";
-    const sanitized = sanitizeInferenceBody(parsed, endpoint);
-
-    const accept = request.headers.get("accept")?.trim() || DEFAULT_ACCEPT;
-    const upstreamHeaders = new Headers({
-      "content-type": "application/json",
-      accept,
-      ...BIFROST_NO_MCP_HEADERS,
-      "x-cycle-user-id": userId,
-    });
-    if (bifrost.apiKey) {
-      upstreamHeaders.set("authorization", `Bearer ${bifrost.apiKey}`);
-    }
-
-    const upstreamUrl = `${bifrost.url.replace(/\/+$/, "")}${path}`;
-    // Bound only the wait for upstream response headers so a hung socket cannot leak forever,
-    // while clearing the timer as soon as headers arrive so long SSE streams are never cut.
-    const headersController = new AbortController();
-    const headersTimer = setTimeout(() => headersController.abort(), upstreamHeadersTimeoutMs);
-    const upstreamSignal = AbortSignal.any([request.signal, headersController.signal]);
-    const forwardBody = sanitized === parsed ? bodyRead.text : JSON.stringify(sanitized);
-    let upstream: Response;
-    try {
-      upstream = await doFetch(upstreamUrl, {
-        method: "POST",
-        headers: upstreamHeaders,
-        body: forwardBody,
-        redirect: "error",
-        signal: upstreamSignal,
-      });
-    } catch {
-      return mapUpstreamError({
-        endpoint: "inference",
-        rawBodyText: "",
-        network: true,
-        secrets: [bifrost.apiKey, clientToken],
-      });
-    } finally {
-      clearTimeout(headersTimer);
-    }
-
-    const traceId = upstream.headers.get("x-bifrost-trace-id") ?? undefined;
-    if (!upstream.ok) {
-      // Bound error-body read time so a stalled non-2xx upstream cannot hold the connection open forever.
-      const errorBodyTimer = setTimeout(() => headersController.abort(), bifrost.modelsTimeoutMs);
-      let rawText: string;
-      try {
-        rawText = await readErrorTextSafe(upstream, MAX_UPSTREAM_ERROR_BYTES, [
-          bifrost.apiKey,
-          clientToken,
-        ]);
-      } finally {
-        clearTimeout(errorBodyTimer);
-      }
-      return mapUpstreamError({
-        endpoint: "inference",
-        status: upstream.status,
-        rawBodyText: rawText,
-        traceId,
-        retryAfter: upstream.headers.get("retry-after") ?? undefined,
-        secrets: [bifrost.apiKey, clientToken],
-      });
-    }
-
-    const contentType = upstream.headers.get("content-type") ?? "";
-    const isSse = contentType.toLowerCase().includes("text/event-stream");
-    const responseHeaders = new Headers();
-    if (isSse) {
-      responseHeaders.set("content-type", "text/event-stream");
-      responseHeaders.set("cache-control", "no-cache, no-store");
-      responseHeaders.set("x-accel-buffering", "no");
-    } else {
-      responseHeaders.set("content-type", contentType || "application/json");
-      responseHeaders.set("cache-control", "no-store");
-    }
-    if (traceId) {
-      responseHeaders.set("x-bifrost-trace-id", traceId);
-    }
-
-    return new Response(upstream.body, {
-      status: upstream.status,
-      headers: responseHeaders,
-    });
-  };
-
+  const noCfg = () =>
+    errJson(503, "models_not_configured", "Team model proxy is not configured on this gateway.");
+  const badM = (m: string) =>
+    errJson(405, "method_not_allowed", `Method not allowed; use ${m}.`, { allow: m });
   return {
-    async handle(request, path, server) {
-      if (path !== "/v1/models" && path !== "/v1/responses" && path !== "/v1/chat/completions") {
+    async handle(req, path, server) {
+      if (path !== "/v1/models" && path !== "/v1/responses" && path !== "/v1/chat/completions")
         return null;
-      }
-
-      const attempt = auth.authenticateDetailed(request);
-      if (!attempt.ok) return authErrorResponse(attempt.reason);
-      const clientToken = bearerOf(request);
-
+      const a = auth.authenticateDetailed(req);
+      if (!a.ok) return authError(a.reason);
+      const secrets = [bifrost?.apiKey, bearerOf(req)];
       if (path === "/v1/models") {
-        return handleModelsList(request, clientToken, server);
+        if (req.method !== "GET") return badM("GET");
+        if (!bifrost || !catalog) return noCfg();
+        server?.timeout(req, Math.ceil(bifrost.modelsTimeoutMs / 1000) + 5);
+        const ref = new URL(req.url).searchParams.get("refresh");
+        try {
+          const list = await catalog.getModels({ refresh: ref === "1" || ref === "true" });
+          return H.json(200, toModelListResponse(list));
+        } catch (e) {
+          if (!(e instanceof CatalogUpstreamError)) throw e;
+          const sOpt = e.status !== undefined ? { status: e.status } : {};
+          const tOpt = e.traceId ? { traceId: e.traceId } : {};
+          const ex = { ...sOpt, ...tOpt, ...(e.retryAfter ? { retryAfter: e.retryAfter } : {}) };
+          return mapErr("catalog", secrets, { rawBodyText: e.bodyText, network: e.network, ...ex });
+        }
       }
-      return handleInference(request, path, attempt.ctx.user.id, clientToken, server);
+      if (req.method !== "POST") return badM("POST");
+      if (!bifrost) return noCfg();
+      const bytes = await H.readBoundedBytes(req, MAX_INFERENCE_BYTES);
+      if (bytes === "too_large")
+        return errJson(413, "payload_too_large", "Request body exceeds the 20 MB limit.");
+      if (bytes === "read_error")
+        return errJson(400, "invalid_request", "Failed to read request body.");
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(H.decodeUtf8(bytes));
+      } catch {
+        return errJson(400, "invalid_request", "Request body must be valid JSON.");
+      }
+      if (!H.isRecord(parsed))
+        return errJson(400, "invalid_request", "Request body must be a JSON object.");
+      server?.timeout(req, 0);
+      const kind = path === "/v1/responses" ? "responses" : "chat_completions";
+      const san = C.sanitizeInferenceBody(parsed, kind);
+      const hc = new AbortController();
+      const hTimer = setTimeout(() => hc.abort(), hdrTo);
+      const accept = req.headers.get("accept")?.trim() || DEFAULT_ACCEPT;
+      const authH = bifrost.apiKey ? { authorization: `Bearer ${bifrost.apiKey}` } : {};
+      const h0 = { "content-type": "application/json", accept, ...C.BIFROST_NO_MCP_HEADERS };
+      const headers = new Headers({ ...h0, "x-cycle-user-id": a.ctx.user.id, ...authH });
+      let up: Response;
+      try {
+        const body = san === parsed ? (bytes as BodyInit) : JSON.stringify(san);
+        const init = { method: "POST", headers, body, redirect: "error" as const };
+        const url = `${bifrost.url.replace(/\/+$/, "")}${path}`;
+        up = await doFetch(url, { ...init, signal: AbortSignal.any([req.signal, hc.signal]) });
+      } catch {
+        return mapErr("inference", secrets, { network: true });
+      } finally {
+        clearTimeout(hTimer);
+      }
+      const traceId = up.headers.get("x-bifrost-trace-id") ?? undefined;
+      if (!up.ok) {
+        const errTimer = setTimeout(() => hc.abort(), bifrost.modelsTimeoutMs);
+        try {
+          const rawBodyText = await C.readErrorTextSafe(up, C.MAX_UPSTREAM_ERROR_BYTES, secrets);
+          const retryAfter = up.headers.get("retry-after") ?? undefined;
+          const ex = { ...(traceId ? { traceId } : {}), ...(retryAfter ? { retryAfter } : {}) };
+          return mapErr("inference", secrets, { status: up.status, rawBodyText, ...ex });
+        } finally {
+          clearTimeout(errTimer);
+        }
+      }
+      const ct = up.headers.get("content-type") ?? "";
+      const jsonH = { "content-type": ct || "application/json", "cache-control": "no-store" };
+      const outH = new Headers(ct.toLowerCase().includes("text/event-stream") ? SSE_H : jsonH);
+      if (traceId) outH.set("x-bifrost-trace-id", traceId);
+      return new Response(up.body, { status: up.status, headers: outH });
     },
   };
 }

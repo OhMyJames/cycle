@@ -354,3 +354,12 @@ test("collectUpstreamInputs gathers finished upstream artifacts, falling back to
     { fromNodeId: "b", kind: "report", label: "报告" },
   ]);
 });
+
+test("validateGraphSpecs and parsePlanGraph reject traversal or absolute paths in filesHint", () => {
+  for (const bad of ["../escape", "a/../b", "/etc/passwd", "\\windows\\x"]) {
+    const res = validateGraphSpecs([
+      { id: "n1", title: "T", goal: "g", filesHint: [bad], verify: ["bun run check"] },
+    ]);
+    expect(res.ok).toBe(false);
+  }
+});

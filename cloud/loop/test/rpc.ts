@@ -2,8 +2,7 @@
 // it would over HTTP. The standalone Loop and its unix socket are gone (CYC-610).
 
 import { type LoopApi, LoopApiHandler } from "../src/api.ts";
-import type { Config } from "../src/config.ts";
-import type { StateDirOf } from "../src/runs.ts";
+import type { Config, StateDirOf } from "../src/server.ts";
 import { answerLoopMessage } from "../src/server.ts";
 
 export type Reply = {

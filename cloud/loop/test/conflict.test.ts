@@ -3,10 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
-import { Pipeline } from "../src/pipeline.ts";
 import { loadRoles } from "../src/roles.ts";
 import { applyPatch, devOf, type RunPatch, type RunRecord } from "../src/store.ts";
 import { type Exec, SessionLost } from "../src/types.ts";
+import { Pipeline } from "./exec-workspace.ts";
 import {
   type CiResponse,
   config,

@@ -1,9 +1,9 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ApiTracker, LoopApiHandler, type ProjectApi } from "../src/api.ts";
-import { openLoopStore, type SqliteStore } from "../src/db/store.ts";
+import { SqliteStore } from "../src/db/store.ts";
 import type { StepResult } from "../src/engine/flow.ts";
 import { Operator } from "../src/operator/index.ts";
 import { type RunRecord, RunRecordSchema } from "../src/store.ts";
@@ -67,11 +67,15 @@ let operator: Operator;
 let restart: () => Operator;
 const logs: string[] = [];
 
+let stagedFiles: Record<string, string> = {};
+let stagedScope = "";
 let planning: { step: () => Promise<StepResult | null> } | undefined;
 const setup = (script: Parameters<typeof reply>[0][] = [], over: Partial<Config> = {}) => {
   planning = undefined;
+  stagedFiles = {};
+  stagedScope = "";
   stateDir = join(root, `s${++n}`);
-  store = openLoopStore(stateDir, () => clock, false) as SqliteStore;
+  store = SqliteStore.open(stateDir, () => clock);
   sessions = new FakeSessions({ dev: [], qa: [], operator: script.map((t) => reply(t)) });
   const config: Config = {
     ...defaultConfig({
@@ -104,6 +108,14 @@ const setup = (script: Parameters<typeof reply>[0][] = [], over: Partial<Config>
         projects: [project],
       }),
       sessions,
+      workspace: {
+        stageContext: async (scope, files) => {
+          stagedScope = scope;
+          stagedFiles = { ...files };
+          return `/staged/${scope}`;
+        },
+        cleanContext: async () => {},
+      },
       now: () => clock,
       log: (l) => logs.push(l),
       ...(planning === undefined ? {} : { planning }),
@@ -229,27 +241,30 @@ describe("session and export", () => {
     expect(sessions.places[0]?.worktree).toBeUndefined();
     const prompt = sessions.prompts[0];
     expect(prompt?.role).toBe("operator");
-    const dir = join(stateDir, "operator-export");
+    const dir = "/staged/operator-CYC";
+    expect(stagedScope).toBe("operator-CYC");
     expect(prompt?.readRoots).toContain(dir);
-    expect(readdirSync(dir).sort()).toEqual(["board.json", "events", "notices.json", "runs.json"]);
-    expect(readdirSync(join(dir, "events"))).toEqual(["CYC-1.json"]);
-    const runs = JSON.parse(readFileSync(join(dir, "runs.json"), "utf8")) as {
+    expect(Object.keys(stagedFiles).sort()).toEqual([
+      "board.json",
+      "events/CYC-1.json",
+      "notices.json",
+      "runs.json",
+    ]);
+    const runs = JSON.parse(stagedFiles["runs.json"] ?? "{}") as {
       runs: { key: string }[];
     };
     expect(runs.runs.map((r) => r.key).sort()).toEqual(["CYC-1", "CYC-2"]);
-    const evs = JSON.parse(readFileSync(join(dir, "events", "CYC-1.json"), "utf8")) as {
+    const evs = JSON.parse(stagedFiles["events/CYC-1.json"] ?? "[]") as {
       kind: string;
     }[];
     expect(evs.map((e) => e.kind)).toContain("claimed");
-    const notices = JSON.parse(readFileSync(join(dir, "notices.json"), "utf8")) as {
+    const notices = JSON.parse(stagedFiles["notices.json"] ?? "{}") as {
       notices: { kind: string }[];
     };
     expect(notices.notices.some((x) => x.kind === "stuck")).toBe(true);
-    // Nothing of the state directory beyond the export is a read root; no credential is in the export.
     expect(prompt?.readRoots?.every((r) => r === dir)).toBe(true);
     for (const f of ["board.json", "runs.json", "notices.json"])
-      expect(readFileSync(join(dir, f), "utf8")).not.toMatch(/planKey|GITHUB_TOKEN|ghp_/);
-    expect(existsSync(join(dir, "loop.db"))).toBe(false);
+      expect(stagedFiles[f] ?? "").not.toMatch(/planKey|GITHUB_TOKEN|ghp_/);
   });
 });
 

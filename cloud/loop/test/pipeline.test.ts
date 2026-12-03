@@ -9,9 +9,7 @@ import type { Tuning } from "../src/config-file.ts";
 import { CriteriaBook } from "../src/criteria.ts";
 import { detachBlockedRun } from "../src/db/import-project.ts";
 import { SqliteStore } from "../src/db/store.ts";
-import { runHomeDir } from "../src/env.ts";
-import { recordRoundWarn } from "../src/flows/rounds.ts";
-import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
+import { recordRoundWarn } from "../src/flows/ticket.ts";
 import { loadRoles } from "../src/roles.ts";
 import { runCommand } from "../src/runner.ts";
 import { applyPatch, devOf } from "../src/store.ts";
@@ -22,6 +20,7 @@ import {
   SessionLost,
   type TurnResult,
 } from "../src/types.ts";
+import { type DepsInput as Deps, Pipeline } from "./exec-workspace.ts";
 import { fourDocs, fullFlowIssue, setupFullFlow } from "./full-flow-helpers.ts";
 import {
   CHECKED,
@@ -36,7 +35,9 @@ import {
   PASS,
   REVIEW_MERGE,
   readyDescription,
+  runRecord,
   type Script,
+  taskNode,
   type World,
   WT,
 } from "./helpers.ts";
@@ -436,21 +437,6 @@ test("verification commands do not get the delivery credentials", async () => {
   }
 });
 
-test("dry run picks and checks and writes nothing", async () => {
-  const { pipeline, tracker, sessions, store, world } = setup(
-    [ready()],
-    { dev: [], qa: [] },
-    { dryRun: true },
-  );
-  expect(await pipeline.step()).toEqual({ status: "would-take", key: "CYC-1", criteria: 2 });
-  expect(tracker.moves).toEqual([]);
-  expect(tracker.comments).toEqual([]);
-  expect(sessions.created).toEqual([]);
-  expect(world.calls).toEqual([]);
-  expect(await store.unfinished()).toEqual([]);
-  expect(await store.events()).toEqual([]);
-});
-
 test("a QA pass that does not say what was checked is retried, then blocked as a QA system fault", async () => {
   const bare = done(`<verdict>{"pass":true,"findings":[]}</verdict>`);
   const s = setup(
@@ -477,40 +463,6 @@ test("existing PR fallback updates title and body via gh api PATCH with Closes k
   const prEdit = world.calls.find((c) => c.includes("gh api -X PATCH repos/o/r/pulls/9"));
   expect(prEdit).toContain("Closes CYC-1");
   expect(prEdit).toContain("-F body=@");
-});
-
-test("dry run idle log reports type and leaf exclusions", async () => {
-  const logs: string[] = [];
-  const cfg = config({ stateDir: dir, dryRun: true });
-  const tracker = new FakeTracker([
-    ready({ number: 1, typeId: 17 }), // Epic + auto
-    ready({ number: 2, typeId: 20, subtaskCount: 2 }), // Feature parent + auto
-  ]);
-  const pipeline = new Pipeline({
-    config: cfg,
-    tracker,
-    sessions: new FakeSessions({ dev: [], qa: [] }),
-    exec: makeExec({
-      fail: new Set(),
-      calls: [],
-      dirty: false,
-      qaWrites: false,
-      headSha: "abc",
-      ciResponses: [],
-      ciLogs: {},
-      prState: "OPEN",
-      prMerge: [["MERGED", "UNKNOWN"]],
-      mergeTreeOutput: "",
-      ignoredDirs: "",
-    }),
-    store: SqliteStore.open(dir, () => new Date("2026-11-25T00:00:00Z")),
-    clock: { now: () => new Date("2026-11-25T00:00:00Z") },
-    log: (line) => logs.push(line),
-    env: { PATH: "/bin" },
-    sleep: async () => {},
-  });
-  expect(await pipeline.step()).toEqual({ status: "idle" });
-  expect(logs[0]).toBe("dry run: 2 in Todo, 2 with auto, 1 allowed type, 0 leaf");
 });
 
 test("CI all green after polling proceeds to review, auto-merge, and done", async () => {
@@ -1223,44 +1175,15 @@ test("review crash recovery re-checks CI and refuses auto-merge if CI is not gre
   // Persist a run stopped in the `review` phase (simulating crash recovery).
   await s.store.saveCriteria(
     "CYC-1",
-    (await import("../src/criteria.ts")).CriteriaBook.fromSpecs([
-      { text: "门禁通过", verify: [["bun", "run", "check"]] },
-    ]),
+    CriteriaBook.fromSpecs([{ text: "门禁通过", verify: [["bun", "run", "check"]] }]),
   );
-  await s.store.save({
-    key: "CYC-1",
-    issueId: 1,
-    issueNumber: 1,
-    title: "title",
-    phase: "review",
-    round: 0,
-    worktree: WT,
-    localBranch: "worktree-auto/cyc-1",
-    remoteBranch: "auto/cyc-1",
-    devSessionId: "dev-1",
-    qaSessionId: "qa-2",
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    findings: null,
-    cleanedAt: null,
-    cleanupNote: null,
-    kind: "dev",
-    startedAt: "2026-11-25T00:00:00.000Z",
-    updatedAt: "2026-11-25T00:00:00.000Z",
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: false,
-      fullFlowDocs: [],
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: null,
-      prUrl: "https://github.com/o/r/pull/9",
-    },
-  });
+  await s.store.save(
+    runRecord({
+      phase: "review",
+      qaSessionId: "qa-2",
+      dev: { prUrl: "https://github.com/o/r/pull/9" },
+    }),
+  );
 
   // A run that is in review has been claimed: its work item is in progress.
   for (const i of s.tracker.issues) i.columnId = 23;
@@ -1279,29 +1202,12 @@ test("review crash recovery re-checks CI and refuses auto-merge if CI is not gre
 // Record store events in the same timeline as exec calls so ordering can be asserted.
 const timeline = (s: ReturnType<typeof setup>) => {
   const original = s.store.event.bind(s.store);
-  s.store.event = async (key, kind, data) => {
+  s.store.event = (key, kind, data) => {
     if (kind === "review_decided" || kind === "review_done") {
       s.world.calls.push(`event:${kind}:${JSON.stringify(data)}`);
     }
     return original(key, kind, data);
   };
-  // The ending of a review writes its events in the transaction of the run's save.
-  const transaction = s.store.transaction.bind(s.store);
-  s.store.transaction = (fn) =>
-    transaction((tx) =>
-      fn(
-        new Proxy(tx, {
-          get: (target, name) =>
-            name === "event"
-              ? (key: string, kind: string, data: Record<string, unknown> = {}) => {
-                  if (kind === "review_done")
-                    s.world.calls.push(`event:${kind}:${JSON.stringify(data)}`);
-                  return target.event(key, kind, data as never);
-                }
-              : Reflect.get(target, name, target).bind?.(target),
-        }),
-      ),
-    );
   return () => s.world.calls.filter((c) => c.startsWith("event:") || c.includes("gh pr merge"));
 };
 
@@ -1431,50 +1337,22 @@ const wtOf = () => join(dir, "wt", "auto", "cyc-1");
 const doneRun = async (s: ReturnType<typeof setup>) => {
   const worktree = wtOf();
   await mkdir(worktree, { recursive: true });
-  await s.store.save({
-    key: "CYC-1",
-    issueId: 1,
-    issueNumber: 1,
-    title: "title",
-    phase: "done",
-    round: 0,
-    worktree,
-    localBranch: "worktree-auto/cyc-1",
-    remoteBranch: "auto/cyc-1",
-    devSessionId: "dev-1",
-    qaSessionId: "qa-2",
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    findings: null,
-    cleanedAt: null,
-    cleanupNote: null,
-    kind: "dev",
-    startedAt: "2026-11-25T00:00:00.000Z",
-    updatedAt: "2026-11-25T00:00:00.000Z",
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: false,
-      fullFlowDocs: [],
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: "review-3",
-      prUrl: "https://github.com/o/r/pull/9",
-    },
-  });
+  await s.store.save(
+    runRecord({
+      phase: "done",
+      worktree,
+      qaSessionId: "qa-2",
+      dev: { reviewSessionId: "review-3", prUrl: "https://github.com/o/r/pull/9" },
+    }),
+  );
 };
 
 const removals = (s: ReturnType<typeof setup>) =>
   s.world.calls.filter((c) => c.includes("worktree remove") || c.includes("branch -D"));
 
-test("a Done work item with a merged PR loses its worktree, local branches, and temporary HOME", async () => {
+test("a Done work item with a merged PR loses its worktree and local branches", async () => {
   const s = setup([ready({ columnId: 24 })], { dev: [], qa: [] });
   s.world.prState = "MERGED";
-  const tempHome = runHomeDir(dir, "CYC-1");
-  await mkdir(tempHome, { recursive: true });
   await doneRun(s);
   expect((await s.pipeline.step()).status).toBe("idle");
   expect(removals(s)).toEqual([
@@ -1482,10 +1360,8 @@ test("a Done work item with a merged PR loses its worktree, local branches, and 
     "git branch -D worktree-auto/cyc-1",
     "git branch -D auto/cyc-1",
   ]);
-  expect(existsSync(tempHome)).toBe(false);
   expect((await s.store.load("CYC-1"))?.cleanedAt).not.toBeNull();
   expect((await s.store.events()).map((e) => e.kind)).toContain("cleaned");
-  // Not again on the next round.
   await s.pipeline.step();
   expect(removals(s)).toHaveLength(3);
 });
@@ -1674,8 +1550,6 @@ test("a run Blocked within the limit, or with the reminder off, gets none", asyn
 test("a Blocked run whose Done work item has a merged PR is finished and cleaned (CYC-580)", async () => {
   const s = setup([ready({ columnId: 24 })], { dev: [], qa: [] });
   s.world.prState = "MERGED";
-  const tempHome = runHomeDir(dir, "CYC-1");
-  await mkdir(tempHome, { recursive: true });
   await blockedRun(s);
   await s.pipeline.step();
   const run = await s.store.load("CYC-1");
@@ -1684,7 +1558,6 @@ test("a Blocked run whose Done work item has a merged PR is finished and cleaned
   expect(run?.resumeFrom).toBeNull();
   expect(run?.cleanedAt).not.toBeNull();
   expect(removals(s)).toHaveLength(3);
-  expect(existsSync(tempHome)).toBe(false);
 });
 
 test("a Blocked run whose Done work item has a still-open PR stays Blocked", async () => {
@@ -1784,70 +1657,26 @@ const setupMissingWorktreeCleanup = async (
     env: { PATH: gitEnv.PATH, GH_TOKEN: "secret", GIT_CONFIG_NOSYSTEM: "1" },
     sleep: async () => {},
   });
-  const baseRun = {
-    key: "CYC-1",
-    issueId: 1,
-    issueNumber: 1,
-    title: "title",
-    phase,
-    round: 0,
-    worktree: wt,
-    localBranch: "worktree-auto/cyc-1",
-    remoteBranch: "auto/cyc-1",
-    devSessionId: "dev-1",
-    qaSessionId: "qa-2",
-    replacedSessions: [],
-    blockedReason: phase === "blocked" ? "stale conflict" : null,
-    resumeFrom: phase === "blocked" ? ("dev" as const) : null,
-    findings: null,
-    cleanedAt: null,
-    cleanupNote: null,
-    kind: "dev" as const,
-    startedAt: "2026-11-25T00:00:00.000Z",
-    updatedAt: "2026-11-25T00:00:00.000Z",
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: false,
-      fullFlowDocs: [],
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: "review-3",
-      prUrl: "https://github.com/o/r/pull/9",
-    },
-  };
-  await store.save(baseRun);
-  const api = new LoopApiHandler({
-    version: "test",
-    startedAt: now,
-    now: () => now,
-    log: () => {},
-    projects: [
-      {
-        projectKey: "CYC",
-        tracker: tracker as unknown as ApiTracker,
-        store,
-        labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
-        workers: 1,
-      },
-    ],
-  });
-  const notices = async () =>
-    LoopNoticesListResultSchema.parse(await api.call(LOOP_NOTICES_LIST, { project: "CYC" }))
-      .notices;
+  await store.save(
+    runRecord({
+      phase,
+      worktree: wt,
+      qaSessionId: "qa-2",
+      blockedReason: phase === "blocked" ? "stale conflict" : null,
+      resumeFrom: phase === "blocked" ? "dev" : null,
+      dev: { reviewSessionId: "review-3", prUrl: "https://github.com/o/r/pull/9" },
+    }),
+  );
+  const notices = makeNoticesReader(tracker, store, () => now);
   return { pipeline, store, stateDir, wt, git, notices };
 };
 
 test("a Blocked run whose worktree directory was deleted on disk converges to done and leaves loop/notices/list when Done and PR merged (CYC-589)", async () => {
-  const { pipeline, store, stateDir, git, notices } = await setupMissingWorktreeCleanup(
+  const { pipeline, store, git, notices } = await setupMissingWorktreeCleanup(
     24,
     "MERGED",
     "blocked",
   );
-  const tempHome = runHomeDir(stateDir, "CYC-1");
-  await mkdir(tempHome, { recursive: true });
   expect((await notices()).some((n) => n.key === "CYC-1" && n.kind === "blocked")).toBe(true);
 
   await pipeline.step();
@@ -1857,7 +1686,6 @@ test("a Blocked run whose worktree directory was deleted on disk converges to do
   expect(after?.blockedReason).toBeNull();
   expect(after?.resumeFrom).toBeNull();
   expect(after?.cleanedAt).not.toBeNull();
-  expect(existsSync(tempHome)).toBe(false);
   expect((await store.events()).map((e) => e.kind)).toContain("cleaned");
   expect((await git(["worktree", "list", "--porcelain"])).output).not.toContain("auto/cyc-1");
   expect((await git(["branch", "--list", "worktree-auto/cyc-1", "auto/cyc-1"])).output.trim()).toBe(
@@ -1945,40 +1773,17 @@ test("two steps at once: only one goes on with an unfinished run", async () => {
     "CYC-1",
     CriteriaBook.fromSpecs([{ text: "works", verify: [["bun", "test"]] }]),
   );
-  await s.store.save({
-    key: "CYC-1",
-    issueId: 1,
-    issueNumber: 1,
-    title: "t",
-    phase: "claimed",
-    round: 0,
-    worktree: null,
-    localBranch: null,
-    remoteBranch: "auto/cyc-1",
-    devSessionId: null,
-    qaSessionId: null,
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    findings: null,
-    cleanedAt: null,
-    cleanupNote: null,
-    kind: "dev",
-    startedAt: "2026-11-24T00:00:00Z",
-    updatedAt: "2026-11-24T00:00:00Z",
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: false,
-      fullFlowDocs: [],
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: null,
-      prUrl: null,
-    },
-  });
+  await s.store.save(
+    runRecord({
+      title: "t",
+      phase: "claimed",
+      worktree: null,
+      localBranch: null,
+      devSessionId: null,
+      startedAt: "2026-11-24T00:00:00Z",
+      updatedAt: "2026-11-24T00:00:00Z",
+    }),
+  );
   (s.tracker.issues[0] as Issue).columnId = 23;
   const g = gate();
   s.tracker.gates = { get: g.promise };
@@ -2675,44 +2480,9 @@ test("a run that enters verify with node_modules released installs first", async
   );
   await s.store.saveCriteria(
     "CYC-1",
-    (await import("../src/criteria.ts")).CriteriaBook.fromSpecs([
-      { text: "门禁通过", verify: [["bun", "run", "check"]] },
-    ]),
+    CriteriaBook.fromSpecs([{ text: "门禁通过", verify: [["bun", "run", "check"]] }]),
   );
-  await s.store.save({
-    key: "CYC-1",
-    issueId: 1,
-    issueNumber: 1,
-    title: "title",
-    phase: "verify",
-    round: 0,
-    worktree: WT,
-    localBranch: "worktree-auto/cyc-1",
-    remoteBranch: "auto/cyc-1",
-    devSessionId: "dev-1",
-    qaSessionId: null,
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    findings: null,
-    cleanedAt: null,
-    cleanupNote: null,
-    kind: "dev",
-    startedAt: "2026-11-25T00:00:00.000Z",
-    updatedAt: "2026-11-25T00:00:00.000Z",
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: true,
-      fullFlowDocs: [],
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: null,
-      prUrl: null,
-    },
-  });
+  await s.store.save(runRecord({ phase: "verify", dev: { nodeModulesReleased: true } }));
   await s.pipeline.step();
   const install = s.world.calls.indexOf("bun install");
   const check = s.world.calls.findIndex((c) => c.startsWith("bun run check"));
@@ -3327,91 +3097,44 @@ test("Task Graph: crash recovery resumes directly on the active node without re-
     createdAt: nowIso,
     updatedAt: nowIso,
     nodes: [
-      {
+      taskNode({
         id: "n1",
         position: 0,
-        origin: "planned",
         title: "新增表结构",
         goal: "Schema",
-        dependsOn: [],
-        filesHint: [],
         verify: ["bun test ./cloud/loop/test/db.test.ts"],
         status: "passed",
         sessionId: "old-n1",
         commitSha: "1111aaaa",
-        rounds: 0,
-        lastError: null,
         summary: "n1 done before crash",
         startedAt: nowIso,
         finishedAt: nowIso,
-        role: "dev",
-        verdict: null,
-        report: null,
-        inputs: [],
-        artifacts: [],
-        verdictRef: null,
-      },
-      {
+      }),
+      taskNode({
         id: "n2",
         position: 1,
-        origin: "planned",
         title: "接入引擎",
         goal: "Wire engine",
         dependsOn: ["n1"],
-        filesHint: [],
         verify: ["bun test ./cloud/loop/test/pipeline.test.ts"],
         status: "running",
-        sessionId: null,
-        commitSha: null,
-        rounds: 0,
-        lastError: null,
-        summary: null,
         startedAt: nowIso,
-        finishedAt: null,
-        role: "dev",
-        verdict: null,
-        report: null,
-        inputs: [],
-        artifacts: [],
-        verdictRef: null,
-      },
+      }),
     ],
   });
-  await s.store.save({
-    key: "CYC-1",
-    kind: "dev",
-    issueId: 1,
-    issueNumber: 1,
-    title: "Test",
-    phase: "dev",
-    round: 0,
-    worktree: WT,
-    localBranch: "worktree-auto/cyc-1",
-    remoteBranch: "auto/cyc-1",
-    devSessionId: "old-n1",
-    qaSessionId: null,
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    findings: null,
-    cleanedAt: null,
-    cleanupNote: null,
-    startedAt: nowIso,
-    updatedAt: nowIso,
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: false,
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: null,
-      prUrl: null,
-      fullFlowDocs: fourDocs().map((d) => ({ id: d.id, title: d.title, version: d.version })),
-      activeNodeId: "n2",
-    },
-  });
+  await s.store.save(
+    runRecord({
+      title: "Test",
+      phase: "dev",
+      devSessionId: "old-n1",
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      dev: {
+        fullFlowDocs: fourDocs().map((d) => ({ id: d.id, title: d.title, version: d.version })),
+        activeNodeId: "n2",
+      },
+    }),
+  );
 
   const result = await s.pipeline.step();
   expect(result.status).toBe("delivered");
@@ -3425,12 +3148,7 @@ test("Task Graph: crash recovery resumes directly on the active node without re-
   ]);
 });
 
-test("Task Graph: a run left in qa by an older version gets a QA node and goes on", async () => {
-  const s = await setupFullFlow([fullFlowIssue({ columnId: 23 })], fourDocs(), {
-    dev: [],
-    qa: [done(PASS)],
-    review: [done(REVIEW_MERGE)],
-  });
+const seedLegacyTwoDevDoneInQa = async (s: Awaited<ReturnType<typeof setupFullFlow>>) => {
   s.tracker.docContent[103] = twoNodePlan;
   const nowIso = "2026-11-25T00:00:00Z";
   await s.store.saveCriteria(
@@ -3445,91 +3163,55 @@ test("Task Graph: a run left in qa by an older version gets a QA node and goes o
     createdAt: nowIso,
     updatedAt: nowIso,
     nodes: [
-      {
+      taskNode({
         id: "n1",
         position: 0,
-        origin: "planned",
         title: "新增表结构",
         goal: "Schema",
-        dependsOn: [],
-        filesHint: [],
         verify: ["bun test ./cloud/loop/test/db.test.ts"],
         status: "passed",
         sessionId: "old-n1",
         commitSha: "1111aaaa",
-        rounds: 0,
-        lastError: null,
         summary: "n1 done before crash",
         startedAt: nowIso,
         finishedAt: nowIso,
-        role: "dev",
-        verdict: null,
-        report: null,
-        inputs: [],
-        artifacts: [],
-        verdictRef: null,
-      },
-      {
+      }),
+      taskNode({
         id: "n2",
         position: 1,
-        origin: "planned",
         title: "接入引擎",
         goal: "Wire engine",
         dependsOn: ["n1"],
-        filesHint: [],
         verify: ["bun test ./cloud/loop/test/pipeline.test.ts"],
         status: "passed",
-        sessionId: null,
         commitSha: "abc",
-        rounds: 0,
-        lastError: null,
-        summary: null,
         startedAt: nowIso,
         finishedAt: nowIso,
-        role: "dev",
-        verdict: null,
-        report: null,
-        inputs: [],
-        artifacts: [],
-        verdictRef: null,
-      },
+      }),
     ],
   });
-  await s.store.save({
-    key: "CYC-1",
-    kind: "dev",
-    issueId: 1,
-    issueNumber: 1,
-    title: "Test",
-    phase: "qa",
-    round: 0,
-    worktree: WT,
-    localBranch: "worktree-auto/cyc-1",
-    remoteBranch: "auto/cyc-1",
-    devSessionId: "old-n1",
-    qaSessionId: null,
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    findings: null,
-    cleanedAt: null,
-    cleanupNote: null,
-    startedAt: nowIso,
-    updatedAt: nowIso,
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: false,
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: null,
-      prUrl: null,
-      fullFlowDocs: fourDocs().map((d) => ({ id: d.id, title: d.title, version: d.version })),
-      activeNodeId: null,
-    },
+  await s.store.save(
+    runRecord({
+      title: "Test",
+      phase: "qa",
+      devSessionId: "old-n1",
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      dev: {
+        fullFlowDocs: fourDocs().map((d) => ({ id: d.id, title: d.title, version: d.version })),
+        activeNodeId: null,
+      },
+    }),
+  );
+};
+
+test("Task Graph: a run left in qa by an older version gets a QA node and goes on", async () => {
+  const s = await setupFullFlow([fullFlowIssue({ columnId: 23 })], fourDocs(), {
+    dev: [],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
   });
+  await seedLegacyTwoDevDoneInQa(s);
 
   const result = await s.pipeline.step();
   expect(result.status).toBe("delivered");
@@ -3548,105 +3230,7 @@ test("Task Graph: QA system fault blocks the QA node and the run", async () => {
     qa: [done("a"), done("b"), done("c"), done("d"), done("e")],
     review: [done(REVIEW_MERGE)],
   });
-  s.tracker.docContent[103] = twoNodePlan;
-  const nowIso = "2026-11-25T00:00:00Z";
-  await s.store.saveCriteria(
-    "CYC-1",
-    CriteriaBook.fromSpecs([{ text: "check", verify: [["bun", "run", "check"]] }]),
-  );
-  await s.store.saveGraph({
-    runKey: "CYC-1",
-    source: "plan_doc",
-    revision: 1,
-    currentNodeId: null,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-    nodes: [
-      {
-        id: "n1",
-        position: 0,
-        origin: "planned",
-        title: "新增表结构",
-        goal: "Schema",
-        dependsOn: [],
-        filesHint: [],
-        verify: ["bun test ./cloud/loop/test/db.test.ts"],
-        status: "passed",
-        sessionId: "old-n1",
-        commitSha: "1111aaaa",
-        rounds: 0,
-        lastError: null,
-        summary: "n1 done before crash",
-        startedAt: nowIso,
-        finishedAt: nowIso,
-        role: "dev",
-        verdict: null,
-        report: null,
-        inputs: [],
-        artifacts: [],
-        verdictRef: null,
-      },
-      {
-        id: "n2",
-        position: 1,
-        origin: "planned",
-        title: "接入引擎",
-        goal: "Wire engine",
-        dependsOn: ["n1"],
-        filesHint: [],
-        verify: ["bun test ./cloud/loop/test/pipeline.test.ts"],
-        status: "passed",
-        sessionId: null,
-        commitSha: "abc",
-        rounds: 0,
-        lastError: null,
-        summary: null,
-        startedAt: nowIso,
-        finishedAt: nowIso,
-        role: "dev",
-        verdict: null,
-        report: null,
-        inputs: [],
-        artifacts: [],
-        verdictRef: null,
-      },
-    ],
-  });
-  await s.store.save({
-    key: "CYC-1",
-    kind: "dev",
-    issueId: 1,
-    issueNumber: 1,
-    title: "Test",
-    phase: "qa",
-    round: 0,
-    worktree: WT,
-    localBranch: "worktree-auto/cyc-1",
-    remoteBranch: "auto/cyc-1",
-    devSessionId: "old-n1",
-    qaSessionId: null,
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    findings: null,
-    cleanedAt: null,
-    cleanupNote: null,
-    startedAt: nowIso,
-    updatedAt: nowIso,
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: false,
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: null,
-      prUrl: null,
-      fullFlowDocs: fourDocs().map((d) => ({ id: d.id, title: d.title, version: d.version })),
-      activeNodeId: null,
-    },
-  });
+  await seedLegacyTwoDevDoneInQa(s);
 
   const result = await s.pipeline.step();
   expect(result.status).toBe("blocked");
@@ -3668,30 +3252,17 @@ const seedQaNodeRun = async (
     "CYC-1",
     CriteriaBook.fromSpecs([{ text: "check", verify: [["bun", "run", "check"]] }]),
   );
-  const dev = (id: string, position: number, dependsOn: string[]) => ({
-    id,
-    position,
-    origin: "planned" as const,
-    title: id,
-    goal: id,
-    dependsOn,
-    filesHint: [],
-    verify: ["bun run check"],
-    status: "passed" as const,
-    sessionId: `old-${id}`,
-    commitSha: "abc",
-    rounds: 0,
-    lastError: null,
-    summary: null,
-    startedAt: nowIso,
-    finishedAt: nowIso,
-    role: "dev" as const,
-    verdict: null,
-    report: null,
-    inputs: [],
-    artifacts: [],
-    verdictRef: null,
-  });
+  const dev = (id: string, position: number, dependsOn: string[]) =>
+    taskNode({
+      id,
+      position,
+      dependsOn,
+      status: "passed",
+      sessionId: `old-${id}`,
+      commitSha: "abc",
+      startedAt: nowIso,
+      finishedAt: nowIso,
+    });
   await s.store.saveGraph({
     runKey: "CYC-1",
     source: "plan_doc",
@@ -3713,41 +3284,19 @@ const seedQaNodeRun = async (
       },
     ],
   });
-  await s.store.save({
-    key: "CYC-1",
-    kind: "dev",
-    issueId: 1,
-    issueNumber: 1,
-    title: "Test",
-    phase: input.phase,
-    round: 0,
-    worktree: WT,
-    localBranch: "worktree-auto/cyc-1",
-    remoteBranch: "auto/cyc-1",
-    devSessionId: "old-n1",
-    qaSessionId: null,
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    findings: null,
-    cleanedAt: null,
-    cleanupNote: null,
-    startedAt: nowIso,
-    updatedAt: nowIso,
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: false,
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: null,
-      prUrl: null,
-      fullFlowDocs: fourDocs().map((d) => ({ id: d.id, title: d.title, version: d.version })),
-      activeNodeId: input.phase === "verify" ? "qa-1" : null,
-    },
-  });
+  await s.store.save(
+    runRecord({
+      title: "Test",
+      phase: input.phase,
+      devSessionId: "old-n1",
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      dev: {
+        fullFlowDocs: fourDocs().map((d) => ({ id: d.id, title: d.title, version: d.version })),
+        activeNodeId: input.phase === "verify" ? "qa-1" : null,
+      },
+    }),
+  );
 };
 
 test("Task Graph: a QA node retried from the graph runs as QA, never as a Dev node", async () => {
@@ -4033,40 +3582,15 @@ test("CYC-598: resetting run.round to 0 hides an active round-warning Notice imm
   const s = setup([ready()], { dev: [], qa: [] });
   const now = new Date("2026-11-25T00:00:00Z");
   const notices = makeNoticesReader(s.tracker, s.store, () => now);
-  const run = await s.store.save({
-    key: "CYC-1",
-    kind: "dev",
-    issueId: 1,
-    issueNumber: 1,
-    title: "Test",
-    phase: "dev",
-    round: 3,
-    worktree: WT,
-    localBranch: "worktree-auto/cyc-1",
-    remoteBranch: "auto/cyc-1",
-    devSessionId: "dev-1",
-    qaSessionId: null,
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    findings: "x",
-    cleanedAt: null,
-    cleanupNote: null,
-    startedAt: now.toISOString(),
-    updatedAt: now.toISOString(),
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: false,
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: null,
-      prUrl: null,
-      fullFlowDocs: [],
-    },
-  });
+  const run = await s.store.save(
+    runRecord({
+      title: "Test",
+      round: 3,
+      findings: "x",
+      startedAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    }),
+  );
   s.store.notice("CYC-1", "stuck", "已进入第 3/5 轮修复", "round_warn:CYC-1:0-0:3", {
     kind: "dev",
     id: "dev-1",
@@ -4237,40 +3761,15 @@ test("CYC-598: passing a node with a node-level warning does not hide a still-va
   const now = new Date("2026-11-25T00:00:00Z");
   const nowIso = now.toISOString();
   const notices = makeNoticesReader(s.tracker, s.store, () => now);
-  await s.store.save({
-    key: "CYC-1",
-    kind: "dev",
-    issueId: 1,
-    issueNumber: 1,
-    title: "Test",
-    phase: "dev",
-    round: 3,
-    worktree: WT,
-    localBranch: "worktree-auto/cyc-1",
-    remoteBranch: "auto/cyc-1",
-    devSessionId: "dev-1",
-    qaSessionId: null,
-    replacedSessions: [],
-    blockedReason: null,
-    resumeFrom: null,
-    findings: "x",
-    cleanedAt: null,
-    cleanupNote: null,
-    startedAt: nowIso,
-    updatedAt: nowIso,
-    dev: {
-      ciRound: 0,
-      ciFailedSha: null,
-      ciWait: null,
-      nodeModulesReleased: false,
-      conflictRound: 0,
-      conflict: null,
-      resolvedFiles: [],
-      reviewSessionId: null,
-      prUrl: null,
-      fullFlowDocs: [],
-    },
-  });
+  await s.store.save(
+    runRecord({
+      title: "Test",
+      round: 3,
+      findings: "x",
+      startedAt: nowIso,
+      updatedAt: nowIso,
+    }),
+  );
   await s.store.saveGraph({
     runKey: "CYC-1",
     source: "plan_doc",
@@ -4279,30 +3778,19 @@ test("CYC-598: passing a node with a node-level warning does not hide a still-va
     createdAt: nowIso,
     updatedAt: nowIso,
     nodes: [
-      {
+      taskNode({
         id: "fix-1",
         position: 0,
         origin: "fix",
-        role: "dev",
-        title: "fix-1",
         goal: "fix",
-        dependsOn: [],
-        filesHint: [],
-        verify: ["bun run check"],
         status: "passed",
         sessionId: "dev-2",
         commitSha: "abc",
         rounds: 3,
-        lastError: null,
         summary: "done",
-        verdict: null,
-        report: null,
-        inputs: [],
-        artifacts: [],
-        verdictRef: null,
         startedAt: nowIso,
         finishedAt: nowIso,
-      },
+      }),
     ],
   });
   // Run-level warning written first, then a node-level warning whose node later passed.

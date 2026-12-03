@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { rmSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,10 +8,21 @@ import { runImportLoopDb } from "../src/import-loop-db.ts";
 import { SqliteGatewayStore } from "../src/store/sqlite.ts";
 
 const T0 = new Date("2026-11-25T10:00:00Z");
+const tempDirs: string[] = [];
+
+const makeDir = async (prefix: string): Promise<string> => {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+};
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 /** A standalone Loop's database with one delivered run. */
 const oldLoopDb = async (): Promise<string> => {
-  const dir = await mkdtemp(join(tmpdir(), "gw-import-old-"));
+  const dir = await makeDir("gw-import-old-");
   const store = SqliteStore.open(dir, () => T0);
   await store.event("CYC-1", "claimed");
   await store.event("CYC-1", "delivered", { autoMerge: true });
@@ -31,7 +43,7 @@ const run = (args: string[], env: Record<string, string | undefined>) => {
 };
 
 test("imports into <data dir>/loop and prints what each table got", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "gw-import-data-"));
+  const dataDir = await makeDir("gw-import-data-");
   const source = await oldLoopDb();
   const r = run([source, "infra.CYC"], { CYCLE_GATEWAY_DATA_DIR: dataDir });
   expect(r).toMatchObject({ code: 0, err: "" });
@@ -46,7 +58,7 @@ test("imports into <data dir>/loop and prints what each table got", async () => 
 });
 
 test("an existing Project is refused before anything is read: the Loop may already be working on it", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "gw-import-data-"));
+  const dataDir = await makeDir("gw-import-data-");
   const store = new SqliteGatewayStore(join(dataDir, "gateway.db"));
   store.createProject({
     key: "infra.CYC",

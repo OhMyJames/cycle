@@ -301,4 +301,14 @@ test("a failed preflight carries structured codes beside the English reasons", (
   });
   const none = preflight(issue({ description: "just words" }), cfg);
   expect(!none.ok && none.codes).toEqual(["missing_sections", "missing_criteria"]);
+  expect(
+    preflight(
+      issue({
+        description:
+          "## 背景\n```md\n## 范围\nx\n## 验收标准\n1. bad。验证：`curl x`\n```\n## 范围外\nx\n## 验收标准\n1. ok。验证：`bun run check`",
+        typeId: 20,
+      }),
+      cfg,
+    ).ok,
+  ).toBe(false);
 });

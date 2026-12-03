@@ -3,14 +3,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ApiTracker, LoopApiHandler, type ProjectApi } from "../src/api.ts";
-import { openLoopStore, type SqliteStore } from "../src/db/store.ts";
+import { SqliteStore } from "../src/db/store.ts";
 import {
+  executeOperatorAction,
   OPERATOR_VERBS,
   type OperatorAction,
+  pendingNotes,
+  undoOperatorAction,
   validateOperatorAction,
-} from "../src/operator/actions.ts";
-import { executeOperatorAction, undoOperatorAction } from "../src/operator/execute.ts";
-import { pendingNotes } from "../src/operator/notes.ts";
+} from "../src/operator/index.ts";
 import { parseOperatorActions } from "../src/parse/blocks.ts";
 import { DevStateSchema, type RunRecord, RunRecordSchema } from "../src/store.ts";
 import type { Issue } from "../src/types.ts";
@@ -202,7 +203,7 @@ class Tracker implements ApiTracker {
 
 let n = 0;
 const setup = (cancelled = true) => {
-  const store = openLoopStore(join(root, `s${++n}`), () => new Date(), false) as SqliteStore;
+  const store = SqliteStore.open(join(root, `s${++n}`), () => new Date());
   const tracker = new Tracker();
   const project: ProjectApi = {
     projectKey: "CYC",

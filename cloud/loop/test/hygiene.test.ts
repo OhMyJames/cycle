@@ -1,15 +1,15 @@
 import { expect, test } from "bun:test";
-import { buildGraph } from "../src/graph.ts";
 import {
+  buildGraph,
   collectGraphHints,
   findStrayArtifacts,
   formatUnexpectedFilesNotice,
   unexpectedChangedFiles,
-} from "../src/hygiene.ts";
-import { type DepsInput as Deps, Pipeline } from "../src/pipeline.ts";
+} from "../src/graph.ts";
 import { qaBrief, reviewBrief, reviewContextBrief } from "../src/prompts/index.ts";
 import { loadRoles } from "../src/roles.ts";
 import type { Exec } from "../src/types.ts";
+import { type DepsInput as Deps, Pipeline } from "./exec-workspace.ts";
 import { fourDocs, fullFlowIssue, setupFullFlow } from "./full-flow-helpers.ts";
 import { done, issue, makeExec, PASS, REVIEW_MERGE } from "./helpers.ts";
 
@@ -328,4 +328,28 @@ test("whole-item verify allows a cleanup branch that deletes a stray artifact fr
   } as Deps);
 
   expect((await pipeline.step()).status).toBe("delivered");
+});
+
+test("unexpectedChangedFiles decodes git C-quoted UTF-8 paths before matching filesHint", () => {
+  const graph = buildGraph(
+    "CYC-1",
+    "plan_doc",
+    [
+      {
+        id: "n1",
+        title: "core",
+        goal: "g",
+        dependsOn: [],
+        filesHint: ["cloud/loop/src/"],
+        verify: ["bun run check"],
+      },
+    ],
+    "2026-11-29T00:00:00.000Z",
+  );
+  expect(
+    unexpectedChangedFiles(
+      ['"cloud/loop/src/\\346\\243\\200.ts"', '"packages/ui/\\346\\243\\200.tsx"'],
+      graph,
+    ).unexpected,
+  ).toEqual(["packages/ui/检.tsx"]);
 });

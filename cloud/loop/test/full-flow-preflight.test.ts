@@ -89,3 +89,10 @@ test("a work item without the label needs no documents and is judged as before",
   expect((await bad.pipeline.step()).status).toBe("rejected");
   expect(bad.tracker.comments[0]).not.toContain("[Blocked:需规格]");
 });
+
+test("dotted projectKey work item infra.CYC-1 accepts documents titled with short key [CYC-1]", async () => {
+  const dotted = fullFlowIssue({ key: "infra.CYC-1" });
+  const s = await setupFullFlow([dotted], fourDocs(), happy);
+  s.tracker.issueDocs["infra.CYC-1"] = fourDocs();
+  expect((await s.pipeline.step()).status).toBe("delivered");
+});

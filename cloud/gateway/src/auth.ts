@@ -1,97 +1,62 @@
+import { forbidden, sha256Hex, unauthorized } from "./http.ts";
 import { type SigningKey, verifyJwt } from "./keys.ts";
-import { ACCESS_TOKEN_AUDIENCE, sha256Hex } from "./oidc-broker.ts";
+import { ACCESS_TOKEN_AUDIENCE } from "./oidc-broker.ts";
 import type { GatewayStore, User } from "./store/types.ts";
 
 export const GATEWAY_TOKEN_PREFIX = "cyc_gw_";
-
-/** Privileged Loop scopes (e.g. `loop:executor`) may only be used on `/loop/executor`. */
-export const isPrivilegedLoopScope = (scope: string): boolean =>
-  scope.trim().toLowerCase().startsWith("loop:");
-
-export type AuthContext = {
-  user: User;
-  authKind: "session" | "gateway_token";
-  /** Set when authKind is "gateway_token". */
-  tokenId?: number;
-  scopes?: string[];
-};
-
-export type AuthFailureReason =
-  | "missing"
-  | "invalid"
-  | "revoked"
-  | "account_disabled"
-  | "forbidden_scope";
-
+export const isPrivilegedLoopScope = (s: string) => s.trim().toLowerCase().startsWith("loop:");
+type Kind = "session" | "gateway_token";
+export type AuthContext = { user: User; authKind: Kind; tokenId?: number; scopes?: string[] };
+type Fail0 = "missing" | "invalid" | "revoked";
+export type AuthFailureReason = Fail0 | "account_disabled" | "forbidden_scope";
 export type AuthAttempt = { ok: true; ctx: AuthContext } | { ok: false; reason: AuthFailureReason };
-
-export type AuthOptions = {
-  /** Only `/loop/executor` may accept gateway tokens carrying `loop:*` scopes. */
-  allowExecutorToken?: boolean;
-};
-
+export type AuthOptions = { allowExecutorToken?: boolean };
 export type Authenticator = {
-  /** The caller, or null for any missing/invalid/revoked credential, non-active user, or executor-only token. */
-  authenticate(request: Request): AuthContext | null;
-  /** Same check as `authenticate`, distinguishing why authentication failed. */
-  authenticateDetailed(request: Request, options?: AuthOptions): AuthAttempt;
+  authenticate(req: Request): AuthContext | null;
+  authenticateDetailed(req: Request, opts?: AuthOptions): AuthAttempt;
 };
-
-export function bearerOf(request: Request): string | null {
-  const header = request.headers.get("authorization");
-  const match = header ? /^Bearer +(\S+)$/i.exec(header) : null;
-  return match?.[1] ?? null;
-}
-
-/** Every call re-reads the user, so disabling or changing the role takes effect immediately. */
-export function createAuthenticator(deps: {
-  store: GatewayStore;
-  key: SigningKey;
-  baseUrl: string;
-  now?: () => number;
-}): Authenticator {
-  const { store, key, baseUrl } = deps;
-  const now = deps.now ?? Date.now;
-  const authenticateDetailed = (request: Request, options?: AuthOptions): AuthAttempt => {
-    const token = bearerOf(request);
-    if (!token) return { ok: false, reason: "missing" };
+export const bearerOf = (req: Request): string | null =>
+  /^Bearer +(\S+)$/i.exec(req.headers.get("authorization") ?? "")?.[1] ?? null;
+export const requireAuth = (req: Request, auth: Authenticator, admin = false) => {
+  const a = auth.authenticateDetailed(req);
+  if (!a.ok) return a.reason === "forbidden_scope" ? forbidden() : unauthorized();
+  return admin && a.ctx.user.role !== "admin" ? forbidden() : a.ctx;
+};
+type AuthDeps = { store: GatewayStore; key: SigningKey; baseUrl: string; now?: () => number };
+export function createAuthenticator(deps: AuthDeps): Authenticator {
+  const { store, key, baseUrl, now = Date.now } = deps;
+  const fail = (reason: AuthFailureReason): AuthAttempt => ({ ok: false, reason });
+  const authenticateDetailed = (req: Request, opts?: AuthOptions): AuthAttempt => {
+    const token = bearerOf(req);
+    if (!token) return fail("missing");
     if (token.startsWith(GATEWAY_TOKEN_PREFIX)) {
-      // Lookup is by SHA-256 of the token through a unique index; the plaintext is never stored.
-      const record = store.getGatewayTokenByHash(sha256Hex(token));
-      if (!record) return { ok: false, reason: "invalid" };
-      const user = store.getUserById(record.userId);
-      if (!user) return { ok: false, reason: "invalid" };
-      // Disabling a user cascades token revocation; report account_disabled before revoked.
-      if (user.status !== "active") return { ok: false, reason: "account_disabled" };
-      if (record.revokedAt !== null) return { ok: false, reason: "revoked" };
-      if (record.scopes.some(isPrivilegedLoopScope) && options?.allowExecutorToken !== true) {
-        return { ok: false, reason: "forbidden_scope" };
-      }
-      store.touchGatewayToken(record.id);
-      return {
-        ok: true,
-        ctx: { user, authKind: "gateway_token", tokenId: record.id, scopes: record.scopes },
-      };
+      const hit = store.getGatewayTokenAuthByHash(sha256Hex(token));
+      if (!hit) return fail("invalid");
+      const { token: rec, user } = hit;
+      if (user.status !== "active") return fail("account_disabled");
+      if (rec.revokedAt !== null) return fail("revoked");
+      if (rec.scopes.some(isPrivilegedLoopScope) && !opts?.allowExecutorToken)
+        return fail("forbidden_scope");
+      const last = rec.lastUsedAt === null ? Number.NaN : Date.parse(rec.lastUsedAt);
+      if (!Number.isFinite(last) || now() - last >= 60_000) store.touchGatewayToken(rec.id);
+      const authKind = "gateway_token" as const;
+      return { ok: true, ctx: { user, authKind, tokenId: rec.id, scopes: rec.scopes } };
     }
-    const claims = verifyJwt(key, token, {
+    const nowSeconds = Math.floor(now() / 1000);
+    const c = verifyJwt(key, token, {
       issuer: baseUrl,
       audience: ACCESS_TOKEN_AUDIENCE,
-      nowSeconds: Math.floor(now() / 1000),
+      nowSeconds,
     });
-    if (claims?.typ !== "access" || typeof claims.sub !== "string") {
-      return { ok: false, reason: "invalid" };
-    }
-    const user = store.getUserById(claims.sub);
-    if (!user) return { ok: false, reason: "invalid" };
-    if (user.status !== "active") return { ok: false, reason: "account_disabled" };
-    return { ok: true, ctx: { user, authKind: "session" } };
+    const user = c?.typ === "access" && typeof c.sub === "string" ? store.getUserById(c.sub) : null;
+    if (!user) return fail("invalid");
+    return user.status === "active"
+      ? { ok: true, ctx: { user, authKind: "session" } }
+      : fail("account_disabled");
   };
-
-  return {
-    authenticate(request) {
-      const attempt = authenticateDetailed(request);
-      return attempt.ok ? attempt.ctx : null;
-    },
-    authenticateDetailed,
+  const authenticate = (r: Request) => {
+    const a = authenticateDetailed(r);
+    return a.ok ? a.ctx : null;
   };
+  return { authenticate, authenticateDetailed };
 }

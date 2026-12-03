@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
-import { Pipeline } from "../src/pipeline.ts";
 import type { Exec } from "../src/types.ts";
+import { Pipeline } from "./exec-workspace.ts";
 import {
   CHECKED,
   config,
