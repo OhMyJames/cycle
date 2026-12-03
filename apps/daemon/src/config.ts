@@ -75,6 +75,15 @@ export const ConfigSchema = z.object({
             ),
         )
         .optional(),
+      env: z
+        .record(
+          z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "a variable name"),
+          z
+            .string()
+            .max(4096)
+            .refine((v) => !v.includes("\0"), "no NUL"),
+        )
+        .optional(),
     })
     .refine(
       (cfg) =>

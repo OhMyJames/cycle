@@ -337,7 +337,11 @@ export class Daemon {
   acceptExecutor = (
     stream: ACP.Stream,
     repos?: Readonly<Record<string, string>>,
-    opts?: { onInitialized?: () => void; verifyPrograms?: readonly string[] | undefined },
+    opts?: {
+      onInitialized?: () => void;
+      verifyPrograms?: readonly string[] | undefined;
+      env?: Readonly<Record<string, string>> | undefined;
+    },
   ) => {
     const h: { value?: sess.ClientConn } = {};
     return this.#register(
@@ -354,7 +358,10 @@ export class Daemon {
   acceptExecutorApp = (
     app: ACP.ClientApp,
     repos?: Readonly<Record<string, string>>,
-    opts?: { verifyPrograms?: readonly string[] | undefined },
+    opts?: {
+      verifyPrograms?: readonly string[] | undefined;
+      env?: Readonly<Record<string, string>> | undefined;
+    },
   ) => {
     const h: { value?: sess.ClientConn } = {};
     return this.#register(

@@ -421,10 +421,9 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
           ? []
           : (await wgit({ op: "conflict_probe", ...atArgs(at), base })).files;
       }, []),
-    install: async (at, runKey, argv, env) => {
+    install: async (at, runKey, argv) => {
       const own = argv !== undefined && argv.join(" ") !== "bun install";
-      const withEnv = env !== undefined && Object.keys(env).length > 0;
-      if ((own || withEnv) && client.capabilities.worktreeExecPrograms !== true)
+      if (own && client.capabilities.worktreeExecPrograms !== true)
         return fail(V.TOO_OLD_TO_INSTALL);
       try {
         const r = await wgit({
@@ -432,7 +431,6 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
           ...atArgs(at),
           ...(runKey ? { runKey } : {}),
           ...(own ? { argv: argv as [string, ...string[]] } : {}),
-          ...(withEnv ? { env: { ...env } } : {}),
         });
         return r.ok ? OK : fail(r.error);
       } catch (err) {
@@ -480,20 +478,14 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
       }
     },
     configClean: async () => checkDeliveryConfig(),
-    verify: async (at, runKey, argv, env) => {
-      const withEnv = env !== undefined && Object.keys(env).length > 0;
-      if (withEnv && client.capabilities.worktreeExecPrograms !== true)
-        throw new Blocked(V.TOO_OLD_FOR_ENV);
-      return client
-        .worktreeVerify({ ...atArgs(at), runKey, argv, ...(withEnv ? { env: { ...env } } : {}) })
-        .catch((err) => ({
-          code: 1,
-          output: errMsg(err),
-          timedOut: false,
-          ...(isDisconnectError(err) ? { disconnected: true } : {}),
-          ...(isNotAllowed(err) ? { notAllowed: argv[0] } : {}),
-        }));
-    },
+    verify: (at, runKey, argv) =>
+      client.worktreeVerify({ ...atArgs(at), runKey, argv }).catch((err) => ({
+        code: 1,
+        output: errMsg(err),
+        timedOut: false,
+        ...(isDisconnectError(err) ? { disconnected: true } : {}),
+        ...(isNotAllowed(err) ? { notAllowed: argv[0] } : {}),
+      })),
     stageContext: (scope, files) =>
       ctxCall("stage_context", async () => (await wctx({ op: "stage", scope, files })).dir),
     cleanContext: (scope) =>

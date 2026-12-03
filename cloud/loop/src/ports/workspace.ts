@@ -7,7 +7,6 @@ export type Out = {
   disconnected?: boolean;
   notAllowed?: string;
 };
-export type ProjectEnv = Readonly<Record<string, string>>;
 export type Done = { ok: true } | Failed;
 export type ConflictMarkers =
   | { kind: "clean" }
@@ -41,13 +40,13 @@ export interface Workspace {
   stage(at: At, files: string[]): Promise<void>;
   commitMerge(at: At): Promise<Done>;
   conflictProbe(at: At, base: string): Promise<string[]>;
-  install(at: At, runKey?: string, argv?: readonly string[], env?: ProjectEnv): Promise<Done>;
+  install(at: At, runKey?: string, argv?: readonly string[]): Promise<Done>;
   nodeModulesDirs(at: At): Promise<NodeModulesDirs>;
   releaseNodeModules(at: At, dirs: string[]): Promise<Done>;
   freeKb(at: At): Promise<number | undefined>;
   remove(at: At, worktree: string, branches: string[], options?: RemoveOptions): Promise<Removal>;
   configClean(at: At): Promise<Done>;
-  verify?(at: At, runKey: string, argv: [string, ...string[]], env?: ProjectEnv): Promise<Out>;
+  verify?(at: At, runKey: string, argv: [string, ...string[]]): Promise<Out>;
   stageContext?(scope: string, files: Record<string, string>): Promise<string>;
   cleanContext?(scope: string): Promise<void>;
   readText?(cwd: string, relPath: string): Promise<string>;

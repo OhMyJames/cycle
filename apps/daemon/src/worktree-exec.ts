@@ -266,6 +266,7 @@ export type ExecTracking = {
   tracker?: WorktreeExecTracker;
   connectionId?: string;
   programs?: readonly string[] | undefined;
+  programEnv?: Readonly<Record<string, string>> | undefined;
 };
 
 const checkProgram = async (
@@ -286,23 +287,16 @@ const checkProgram = async (
   return real;
 };
 
-const projectEnv = (env: Readonly<Record<string, string>> | undefined): Record<string, string> => {
-  for (const [k, v] of Object.entries(env ?? {}))
-    if (!P.WORKTREE_ENV_KEY.test(k) || typeof v !== "string" || v.includes("\0"))
-      throw execError("env_not_allowed", `Environment variable is not allowed: ${k}`);
-  return { ...env };
-};
-
 const programEnv = async (
   dataDir: string,
   cmd: string,
-  extra: Record<string, string>,
+  owner: Readonly<Record<string, string>> | undefined,
   base: Record<string, string>,
 ): Promise<Record<string, string>> =>
   VERIFY_ALLOWLIST.has(cmd)
-    ? { ...extra, ...base }
+    ? base
     : {
-        ...extra,
+        ...owner,
         ...base,
         UV_CACHE_DIR: await ensureDir0700(join(dataDir, "executor-cache", "uv")),
       };
@@ -769,11 +763,10 @@ export const runWorktreeVerify = async (
   ];
   const [cmd, ...rest] = params.argv;
   const program = await checkProgram(params.argv, tracking.programs, wt.path);
-  const extra = projectEnv(params.env);
   const env = await programEnv(
     dataDir,
     cmd,
-    extra,
+    tracking.programEnv,
     buildVerifyEnv(await ensureExecutorDirs(dataDir, runKey)),
   );
   const res = await spawnIsolated([program, ...rest], {
@@ -1106,11 +1099,10 @@ export const runWorktreeGit = async (
       const argv = params.argv ?? ["bun", "install"];
       const program =
         params.argv !== undefined ? await checkProgram(params.argv, opts.programs, wt.path) : "bun";
-      const extra = projectEnv(params.env);
       const env = await programEnv(
         dataDir,
         argv[0],
-        extra,
+        opts.programEnv,
         buildVerifyEnv(await ensureExecutorDirs(dataDir, runKey)),
       );
       const res = await spawnIsolated([program, ...argv.slice(1)], {

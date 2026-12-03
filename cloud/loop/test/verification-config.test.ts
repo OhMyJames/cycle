@@ -13,7 +13,6 @@ import {
   notAllowedText,
   projectAllowedText,
   readPytestSummary,
-  TOO_OLD_FOR_ENV,
   TOO_OLD_TO_INSTALL,
   type Verification,
   VerificationSchema,
@@ -464,31 +463,10 @@ test("a verify command whose program the executor refuses Blocks the run, not a 
   }
 });
 
-test("verification.env takes uv's, pip's and PYTHONDONTWRITEBYTECODE only", () => {
-  const withEnv = (env: unknown) => VerificationSchema.safeParse({ ...PY, env }).success;
-  expect(
-    withEnv({ PYTHONDONTWRITEBYTECODE: "1", UV_INDEX_URL: "https://m/simple", PIP_NO_INPUT: "1" }),
-  ).toBe(true);
-  for (const bad of [
-    { HOME: "/x" },
-    { PATH: "/x" },
-    { LD_PRELOAD: "x" },
-    { uv_x: "1" },
-    { UV_X: "a\u0000" },
-  ])
-    expect([bad, withEnv(bad)]).toEqual([bad, false]);
-  expect(() =>
-    parseConfigFile(
-      JSON.stringify({
-        repoRoot: "/r",
-        projectKey: "HUB",
-        stateDir: "/s",
-        planKey: "k",
-        repo: { url: "https://github.com/o/hub" },
-        verification: { ...PY, env: { HOME: "/x" } },
-      }),
-    ),
-  ).toThrow(/verification\.env/);
+test("a Project cannot set environment variables: the executor's owner does", () => {
+  expect(VerificationSchema.safeParse({ ...PY, env: { UV_INDEX_URL: "https://m" } }).success).toBe(
+    false,
+  );
 });
 
 const recordingExecutor = (capabilities: Record<string, unknown>) => {
@@ -516,39 +494,14 @@ const recordingExecutor = (capabilities: Record<string, unknown>) => {
   return { ws, verifies, gits };
 };
 
-test("the Project's env goes with verify and install to an executor that reads it", async () => {
-  const env = { PYTHONDONTWRITEBYTECODE: "1", UV_INDEX_URL: "https://m/simple" };
-  const { ws, verifies, gits } = recordingExecutor({
-    worktreeExec: true,
-    worktreeExecPrograms: true,
-  });
-  await ws.verify?.(at, "HUB-1", ["uv", "run", "pytest"], env);
-  await ws.install(at, "HUB-1", ["scripts/new-worktree.sh", "--here"], env);
-  expect(verifies.map((p) => p.env)).toEqual([env]);
-  expect(gits.map((p) => p.env)).toEqual([env]);
-});
-
-test("no env, nothing sent: the requests are as before, to any executor", async () => {
+test("verify and install requests carry no environment, to any executor", async () => {
   const { ws, verifies, gits } = recordingExecutor({ worktreeExec: true });
   await ws.verify?.(at, "CYC-1", ["bun", "test", "./a.test.ts"]);
-  await ws.verify?.(at, "CYC-1", ["bun", "run", "check"], {});
+  await ws.verify?.(at, "CYC-1", ["bun", "run", "check"]);
   await ws.install(at, "CYC-1", ["bun", "install"]);
   expect(verifies).toEqual([
     { cwd: "/wt", runKey: "CYC-1", argv: ["bun", "test", "./a.test.ts"], timeoutMs: 1000 },
     { cwd: "/wt", runKey: "CYC-1", argv: ["bun", "run", "check"], timeoutMs: 1000 },
   ]);
   expect(gits).toEqual([{ op: "install", cwd: "/wt", runKey: "CYC-1", timeoutMs: 1000 }]);
-});
-
-test("an executor too old for env is not asked to run without it", async () => {
-  const env = { PYTHONDONTWRITEBYTECODE: "1" };
-  const { ws, verifies, gits } = recordingExecutor({ worktreeExec: true });
-  await expect(ws.verify?.(at, "HUB-1", ["uv"], env) ?? Promise.resolve()).rejects.toThrow(
-    TOO_OLD_FOR_ENV,
-  );
-  expect(await ws.install(at, "HUB-1", ["bun", "install"], env)).toEqual({
-    ok: false,
-    error: TOO_OLD_TO_INSTALL,
-  });
-  expect([verifies, gits]).toEqual([[], []]);
 });

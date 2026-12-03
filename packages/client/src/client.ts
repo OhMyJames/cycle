@@ -19,7 +19,7 @@ const CAP_CONN: Cap = ["connectors", "keep connectors"];
 const CAP_VAULT: Cap = ["vault", "keep a vault"];
 const CAP_TERM: Cap = ["terminal", "open terminals"];
 const CAP_WT_EXEC: Cap = ["worktreeExec", "run worktree operations"];
-const CAP_WT_PROGRAMS: Cap = ["worktreeExecPrograms", "run a Project's own command or env"];
+const CAP_WT_PROGRAMS: Cap = ["worktreeExecPrograms", "install with a Project's own command"];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const idObj = (p: unknown) => p as object;
 
@@ -384,13 +384,9 @@ export class CycleClient {
     this.#v(archived ? P.sessionArchive : P.sessionUnarchive, { sessionId: s });
 
   gitBranches = (cwd: string) => this.#r(P.gitBranches, { cwd }, ["worktrees", "make a worktree"]);
-  worktreeVerify = (p: P.WorktreeVerifyParams) => {
-    if (p.env !== undefined) this.#need(CAP_WT_PROGRAMS);
-    return this.#r(P.worktreeVerify, p, CAP_WT_EXEC);
-  };
+  worktreeVerify = (p: P.WorktreeVerifyParams) => this.#r(P.worktreeVerify, p, CAP_WT_EXEC);
   worktreeGit = async <T extends P.WorktreeGitParams>(p: T) => {
-    if (p.op === "install" && (p.argv !== undefined || p.env !== undefined))
-      this.#need(CAP_WT_PROGRAMS);
+    if (p.op === "install" && p.argv !== undefined) this.#need(CAP_WT_PROGRAMS);
     return (await this.#r(P.worktreeGit, p, CAP_WT_EXEC)) as P.WorktreeGitResultFor<T["op"]>;
   };
   worktreeContext = async <T extends P.WorktreeContextParams>(p: T) =>

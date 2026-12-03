@@ -194,7 +194,7 @@ const install = async (h: F.FlowHost, wt: string, runKey?: string) => {
   const v = h.d.config.verification;
   if (v && !v.install) return;
   const argv = v?.install ?? ["bun", "install"];
-  const done = await h.d.workspace.install(where(h, wt), runKey, argv, v?.env);
+  const done = await h.d.workspace.install(where(h, wt), runKey, argv);
   mustOk(done, `${argv.join(" ")} 失败`);
 };
 
@@ -782,7 +782,6 @@ function verificationPass(c: Ctx, cwd: string, nodeId?: string) {
             { cwd: o.cwd, timeoutMs: o.timeoutMs },
             c.run.key,
             argv as [string, ...string[]],
-            config.verification?.env,
           );
   const runReconnect: T.Exec = async (argv, o) => {
     let done = await runOnce(argv, o);
@@ -830,7 +829,7 @@ function verificationPass(c: Ctx, cwd: string, nodeId?: string) {
     exec,
     options: {
       cwd,
-      env: workspace.verify ? {} : { ...config.verification?.env, ...verifyEnv(c.d.env) },
+      env: workspace.verify ? {} : verifyEnv(c.d.env),
       timeoutMs: config.commandTimeoutMs,
     },
   };

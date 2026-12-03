@@ -81,7 +81,7 @@ export const WORKTREE_REASONS = words(
 );
 export type WorktreeReason = (typeof WORKTREE_REASONS)[number];
 export const WORKTREE_EXEC_REASONS = words(
-  "not_a_repository not_a_worktree invalid_path invalid_run_key invalid_scope command_not_allowed env_not_allowed bundle_too_large invalid_bundle config_tampered not_found too_large",
+  "not_a_repository not_a_worktree invalid_path invalid_run_key invalid_scope command_not_allowed bundle_too_large invalid_bundle config_tampered not_found too_large",
 );
 export type WorktreeExecReason = (typeof WORKTREE_EXEC_REASONS)[number];
 

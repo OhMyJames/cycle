@@ -222,6 +222,7 @@ export const registerAgents = (
 
 type ExecGuard = {
   programs?: readonly string[] | undefined;
+  programEnv?: Readonly<Record<string, string>> | undefined;
   resolveRepoRoot?: (raw: string) => Promise<string>;
   checkWorktreeCwd?: (raw: string) => Promise<string>;
 };
@@ -237,6 +238,7 @@ export const registerWorktreeExec = (
     tracker: core.worktreeExec,
     connectionId: me().id,
     programs: guard.programs,
+    programEnv: guard.programEnv,
   });
   cycle(P.worktreeVerify, async (p) =>
     runWorktreeVerify(

@@ -33,7 +33,7 @@ const fakeUv = async (): Promise<void> => {
   process.env.PATH = `${bin}:${savedPath ?? ""}`;
 };
 
-const setup = async (verifyPrograms?: string[]) => {
+const setup = async (verifyPrograms?: string[], env?: Record<string, string>) => {
   const { dir: raw, dispose } = await tempDir();
   open.push({ close: dispose });
   const repo = await realpath(raw);
@@ -52,7 +52,7 @@ const setup = async (verifyPrograms?: string[]) => {
     daemon.acceptExecutorApp(
       app,
       { "acme/py": repo },
-      verifyPrograms === undefined ? undefined : { verifyPrograms },
+      verifyPrograms === undefined ? undefined : { verifyPrograms, ...(env ? { env } : {}) },
     ),
   );
   if (agent === undefined) throw new Error("executor client did not connect");
@@ -193,47 +193,47 @@ const fakeEnvPrinter = async (): Promise<void> => {
   process.env.PATH = `${bin}:${savedPath ?? ""}`;
 };
 
-test("a Project's env reaches verify and install; the daemon's uv cache stays the daemon's", async () => {
+test("the owner's env reaches programs besides bun, under the daemon's own variables", async () => {
   await fakeEnvPrinter();
-  const { wt, request } = await setup(["uv"]);
   const env = {
     PYTHONDONTWRITEBYTECODE: "1",
     UV_INDEX_URL: "https://mirror.example/simple/",
     UV_CACHE_DIR: "/somewhere/else",
   };
+  const { daemon, wt, request } = await setup(["uv"], env);
   const ran = await request(worktreeVerify.name, {
     cwd: wt.path,
     runKey: "HUB-5",
     argv: ["uv"],
     timeoutMs: 15_000,
-    env,
   });
   expect(String(ran.output).trim().split("\n")).toEqual([
     "PYTHONDONTWRITEBYTECODE=1",
     `UV_CACHE_DIR=${join(dir, "executor-cache", "uv")}`,
     "UV_INDEX_URL=https://mirror.example/simple/",
   ]);
-  expect(
-    await request(worktreeGit.name, { op: "install", cwd: wt.path, argv: ["uv"], env }),
-  ).toEqual({ op: "install", ok: true });
+  const bun = await request(worktreeVerify.name, {
+    cwd: wt.path,
+    runKey: "HUB-5",
+    argv: ["bun", "-e", "console.log(process.env.UV_INDEX_URL ?? 'none')"],
+    timeoutMs: 15_000,
+  });
+  expect(String(bun.output).trim()).toBe("none");
+  const c = await connectClient(daemon);
+  await expect(
+    c.agent.request(
+      worktreeVerify.name as never,
+      { cwd: wt.path, runKey: "HUB-5", argv: ["uv"], timeoutMs: 5_000 } as never,
+    ),
+  ).rejects.toMatchObject({ data: { reason: "command_not_allowed" } });
 });
 
-test("env outside the list is refused by the daemon itself, not only by the schema", async () => {
-  const { wt } = await setup(["uv"]);
-  const { runWorktreeVerify } = await import("../src/worktree-exec.ts");
-  await expect(
-    runWorktreeVerify(
-      dir,
-      {
-        cwd: wt.path,
-        runKey: "HUB-6",
-        argv: ["uv"],
-        timeoutMs: 5_000,
-        env: { HOME: "/x" },
-      } as never,
-      { programs: ["uv"] },
-    ),
-  ).rejects.toMatchObject({ data: { reason: "env_not_allowed" } });
+test("executor.env takes variable names without NUL in values", () => {
+  const parse = (env: unknown) =>
+    ConfigSchema.safeParse({ executor: { gatewayUrl: "https://g.example", env } }).success;
+  expect(parse({ UV_INDEX_URL: "https://m/simple", PYTHONDONTWRITEBYTECODE: "1" })).toBe(true);
+  for (const bad of [{ "A-B": "1" }, { "1A": "x" }, { A: "x\u0000" }])
+    expect([bad, parse(bad)]).toEqual([bad, false]);
 });
 
 test("every program the owner allows gets the shared uv cache, for the uv it calls inside; bun does not", async () => {

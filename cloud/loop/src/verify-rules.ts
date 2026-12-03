@@ -1,4 +1,3 @@
-import { WORKTREE_ENV_KEY } from "@cycle/protocol";
 import { z } from "zod";
 import type { ExecResult } from "./types.ts";
 
@@ -32,15 +31,6 @@ export type Shape = z.infer<typeof ShapeSchema>;
 const RUNS_ANYTHING = new Set(["sh", "bash", "zsh", "env", "sudo", "xargs"]);
 const PYTHON = new Set(["python", "python3"]);
 const LAUNCHERS = [["uv", "run"], ["poetry", "run"], ["pipx", "run"], ["npx"]];
-const EnvSchema = z
-  .record(
-    z.string().regex(WORKTREE_ENV_KEY, "only UV_*, PIP_* and PYTHONDONTWRITEBYTECODE"),
-    z
-      .string()
-      .max(4096)
-      .refine((v) => !v.includes("\0"), "no NUL"),
-  )
-  .refine((e) => Object.keys(e).length <= 32, "at most 32 variables");
 
 export const VerificationSchema = z
   .object({
@@ -48,7 +38,6 @@ export const VerificationSchema = z
     gate: z.array(argv).min(1),
     allow: z.array(ShapeSchema).min(1),
     guide: z.string().max(2000).optional(),
-    env: EnvSchema.optional(),
   })
   .strict()
   .superRefine((v, ctx) => {
@@ -133,5 +122,3 @@ export const notAllowedText = (program: string): string =>
   `执行机没有放行 \`${program}\`：请在执行机 daemon 的 config.json 的 executor.verifyPrograms 里加上它`;
 export const TOO_OLD_TO_INSTALL =
   "执行机 daemon 版本过旧，不支持按项目装依赖（缺少 worktreeExecPrograms 能力）：请把执行机换成支持它的 daemon";
-export const TOO_OLD_FOR_ENV =
-  "执行机 daemon 版本过旧，不支持项目的环境变量（缺少 worktreeExecPrograms 能力）：请把执行机换成支持它的 daemon";
