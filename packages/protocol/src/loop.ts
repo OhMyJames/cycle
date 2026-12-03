@@ -80,7 +80,9 @@ export type LoopProjectParams = z.infer<typeof LoopProjectParamsSchema>;
 export const LoopActorKindSchema = zEnum("desktop operator");
 export type LoopActorKind = z.infer<typeof LoopActorKindSchema>;
 
-export const LoopGraphSourceSchema = zEnum("single plan_doc auto_plan auto_planner edited");
+export const LoopGraphSourceSchema = zEnum(
+  "single plan_doc auto_plan auto_planner edited issue_body",
+);
 export const LoopGraphNodeStatusSchema = zEnum("pending running passed failed blocked skipped");
 export type LoopGraphNodeStatus = z.infer<typeof LoopGraphNodeStatusSchema>;
 export const LoopGraphSummarySchema = obj({

@@ -231,6 +231,7 @@ export type Config = AgentOverrides &
     verification: Verification | null;
     autoMerge: boolean;
     moveToDoneOnMerge: boolean;
+    graphFromIssueBody: boolean;
   };
 export const DEFAULT_CHECK_MINUTES = 5;
 export const DEFAULT_MAX_ASK = 3;
@@ -260,6 +261,7 @@ export const defaultConfig = (partial: ConfigSeed): Config => ({
   verification: null,
   autoMerge: true,
   moveToDoneOnMerge: false,
+  graphFromIssueBody: false,
   ...partial,
 });
 

@@ -28,13 +28,14 @@ type DevPreflight = {
   specs: C.CriterionSpec[];
   docs?: DocVersion[];
   graphSpecs?: TaskNodeSpec[];
+  graphSource?: "issue_body";
 };
 export type Preflight =
   | DevPreflight
   | { ok: true; kind: "research" | "design"; questions: string[] }
   | { ok: false; reasons: string[]; codes?: PreflightCode[] };
 export type PreflightConfig = Pick<Config, "maxCriteria" | "featureTypeId" | "bugTypeId"> &
-  Partial<Pick<Config, "research" | "design" | "verification">>;
+  Partial<Pick<Config, "research" | "design" | "verification" | "graphFromIssueBody">>;
 export const UI_CRITERIA_GUIDE =
   "界面现象用现有的验证命令写，三种写法：\n1. 整页流程（打包后的应用、浏览器里的端到端）：`bun run test:integration web`，约 8 秒。Loop 运行时会补 `--strict`，所以没 build、没 Chromium 而整个跳过的会判失败；不要自己写 `--strict`。\n2. 组件：`bun run test:browser`，在无界面的 Chromium 里跑，约 78 秒。\n3. 其他测试文件：`bun test ./路径`，如 `bun test ./apps/desktop/test/integration/web.integration.ts`。路径必须以 `./` 开头（不带 `./` 时 bun 把它当成名字过滤，可能一个测试都找不到），不能以 `/` 开头、不能含 `..`、不能带 `--` 选项。Loop 会读汇总行：通过数为 0（全部跳过）或读不出汇总行，判未通过；有通过也有跳过算通过。\n不要写 `test:real` 系列：没有 token 时它整个跳过、退回码是 0，不能当验收。";
 export const projectPrompt = (text: string, v?: Verification | null): string =>
@@ -165,6 +166,27 @@ export const preflight = (issue: Issue, config: PreflightConfig): Preflight => {
     reasons.push(...bad);
   }
   return reasons.length > 0 ? { ok: false, reasons, codes } : { ok: true, kind: "dev", specs };
+};
+export const preflightWithBodyGraph = (issue: Issue, config: PreflightConfig): Preflight => {
+  const pre = preflight(issue, config);
+  if (!config.graphFromIssueBody || (pre.ok && pre.kind !== "dev")) return pre;
+  if (config.research != null && issue.typeId === config.research.typeId) return pre;
+  if (config.design != null && issue.typeId === config.design.typeId) return pre;
+  const graph = parsePlanGraph(issue.description, config.verification);
+  if (!graph.found) return pre;
+  if (!graph.ok) {
+    const reasons = graph.reasons.map((r) => `执行图：${r}`);
+    return pre.ok
+      ? { ok: false, reasons, codes: ["invalid_verify"] }
+      : {
+          ok: false,
+          reasons: [...pre.reasons, ...reasons],
+          codes: [...new Set([...(pre.codes ?? []), "invalid_verify" as const])],
+        };
+  }
+  return pre.ok && pre.kind === "dev"
+    ? { ...pre, graphSpecs: graph.specs, graphSource: "issue_body" }
+    : pre;
 };
 export const sendBackComment = (reasons: string[]): string =>
   `自动化暂时不能领取这张工单：\n${reasons.map((reason) => `- ${reason}`).join("\n")}\n\n补充后把它放回 Todo，自动化会重新检查。`;
@@ -344,7 +366,9 @@ export const structuralEligibility = (
   return undefined;
 };
 export type DeepConfig = Pick<Config, "maxCriteria" | "featureTypeId" | "bugTypeId"> &
-  Partial<Pick<Config, "research" | "design" | "fullFlowLabelId" | "verification">> & {
+  Partial<
+    Pick<Config, "research" | "design" | "fullFlowLabelId" | "verification" | "graphFromIssueBody">
+  > & {
     closedColumnIds: readonly number[];
   };
 export const isFullFlowCard = (
@@ -378,7 +402,7 @@ export const deepEligibility = async (
     }
     return codes.length > 0 ? ineligible(codes) : ELIGIBLE;
   }
-  const small = preflight(issue, config);
+  const small = preflightWithBodyGraph(issue, config);
   if (!small.ok) codes.push(...(small.codes?.length ? small.codes : (["unknown"] as const)));
   return codes.length > 0 ? ineligible(codes) : ELIGIBLE;
 };

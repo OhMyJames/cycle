@@ -44,6 +44,7 @@ export type ProjectApi = {
   labels: { auto: string; pending: string; skip: string; fullProcess?: string };
   eligibility?: EligibilityCfg;
   verification?: Verification | null;
+  graphFromIssueBody?: boolean;
   cancelRun?: (key: string) => Promise<boolean>;
   runIfInactive?: <V>(key: string, fn: () => V | Promise<V>) => Promise<InactiveRes<V>>;
 };
@@ -693,6 +694,7 @@ export class LoopApiHandler {
       bugTypeId,
       fullFlowLabelId: labelIdOf(setup, p.labels.fullProcess ?? "完整流程") ?? null,
       verification: p.verification ?? null,
+      graphFromIssueBody: p.graphFromIssueBody ?? false,
       closedColumnIds: setup.columns
         .filter((c) => c.stateType === "completed" || c.stateType === "canceled")
         .map((c) => c.id),

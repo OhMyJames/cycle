@@ -56,6 +56,26 @@ const netForge = <R extends { ok: boolean }>(
 ) =>
   h.net(key, cmd, fn, (r) => (r.ok ? undefined : String((r as { error?: unknown }).error ?? "")));
 const bodyHashOf = (i: T.Issue) => TK.sha256(i.description, 16);
+const rereadBodyGraph = (
+  host: F.FlowHost,
+  run: DevRun,
+  pre: { graphSpecs?: TaskNodeSpec[]; graphSource?: "issue_body" },
+): boolean => {
+  if (!host.d.config.graphFromIssueBody || pre.graphSource !== "issue_body" || !pre.graphSpecs)
+    return false;
+  const stored = host.d.store.loadGraph(run.key);
+  if (stored && stored.source !== "issue_body") return false;
+  const asWritten = (specs: readonly TaskNodeSpec[]) =>
+    JSON.stringify(
+      specs.map((s) => [s.id, s.title, s.goal, s.dependsOn, s.verify, s.role ?? "dev"]),
+    );
+  const planned = stored?.nodes.filter((n) => n.origin === "planned" && n.role !== "qa") ?? [];
+  if (stored && asWritten(planned as TaskNodeSpec[]) === asWritten(pre.graphSpecs)) return false;
+  const built = G.buildGraph(run.key, "issue_body", pre.graphSpecs, nowOf(host));
+  host.d.store.saveGraph({ ...built, revision: (stored?.revision ?? 0) + 1 });
+  host.d.store.event(run.key, "graph_reread", { nodes: built.nodes.length });
+  return true;
+};
 type NodePatch = Parameters<typeof G.updateGraphNode>[2];
 export const patchNode = (
   h: F.FlowHost,
@@ -1475,7 +1495,12 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     open(accepted, issue) {
       if (accepted.kind !== "dev") throw new Error(`a ${accepted.kind} work item is not a dev run`);
       const graph = accepted.graphSpecs
-        ? G.buildGraph(issue.key, "plan_doc", accepted.graphSpecs, nowOf(host))
+        ? G.buildGraph(
+            issue.key,
+            accepted.graphSource ?? "plan_doc",
+            accepted.graphSpecs,
+            nowOf(host),
+          )
         : undefined;
       const dev = S.DevStateSchema.parse({
         fullFlowDocs: accepted.docs ?? [],
@@ -1569,7 +1594,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
       if (cur.dev.fullFlowDocs.length) return undefined;
       const hash = bodyHashOf(issue);
       if (cur.dev.bodyHash === hash) return undefined;
-      const pre = FF.preflight(issue, host.d.config);
+      const pre = FF.preflightWithBodyGraph(issue, host.d.config);
       if (!pre.ok || pre.kind !== "dev") {
         const reasons = pre.ok ? ["工单不再是开发工单"] : pre.reasons;
         await TK.sendBack(host, issue, reasons);
@@ -1579,6 +1604,15 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
         .loadCriteria(run.key)
         .items.map(({ text, verify: v }) => ({ text, verify: v }));
       const same = JSON.stringify(pre.specs) === JSON.stringify(prevSpecs);
+      if (rereadBodyGraph(host, cur, pre))
+        return {
+          run: {
+            ...cur,
+            resumeFrom: "graph_plan",
+            dev: { ...cur.dev, bodyHash: hash, bodyChanged: true, activeNodeId: null },
+          },
+          ...(same ? {} : { book: C.CriteriaBook.fromSpecs(pre.specs) }),
+        };
       if (cur.dev.bodyHash == null && same)
         return { run: { ...cur, dev: { ...cur.dev, bodyHash: hash } } };
       const noted = { ...cur.dev, bodyHash: hash, bodyChanged: true };

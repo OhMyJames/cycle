@@ -172,6 +172,7 @@ export const ConfigFileSchema = z.object({
     .object({ moveToDoneOnMerge: z.boolean().default(false) })
     .strict()
     .optional(),
+  graphFromIssueBody: z.boolean().optional(),
 });
 export type ConfigFile = Omit<
   z.infer<typeof ConfigFileSchema>,

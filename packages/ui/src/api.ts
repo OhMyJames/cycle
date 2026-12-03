@@ -1187,7 +1187,13 @@ export type LoopActOptions = {
   surface?: LoopActSurface;
 };
 
-export type LoopGraphSource = "single" | "plan_doc" | "auto_plan" | "auto_planner" | "edited";
+export type LoopGraphSource =
+  | "single"
+  | "plan_doc"
+  | "auto_plan"
+  | "auto_planner"
+  | "edited"
+  | "issue_body";
 export type LoopGraphNodeStatus =
   | "pending"
   | "running"

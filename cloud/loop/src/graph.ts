@@ -22,6 +22,7 @@ export const TaskGraphSourceSchema = z.enum([
   "auto_plan",
   "auto_planner",
   "edited",
+  "issue_body",
 ]);
 export type TaskGraphSource = z.infer<typeof TaskGraphSourceSchema>;
 export const TaskNodeOriginSchema = z.enum(["planned", "fix"]);

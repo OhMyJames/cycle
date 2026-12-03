@@ -2,7 +2,12 @@ import type { StoreOps } from "../db/store.ts";
 import * as F from "../engine/flow.ts";
 import { writeIntent } from "../engine/reconcile.ts";
 import { isNetworkError } from "../network.ts";
-import { fullFlowPreflight, isFullFlow, preflight, sendBackComment } from "../preflight.ts";
+import {
+  fullFlowPreflight,
+  isFullFlow,
+  preflightWithBodyGraph,
+  sendBackComment,
+} from "../preflight.ts";
 import { applyPatch, type RunRecord } from "../store.ts";
 import type { Config, Issue, Priority, Stage } from "../types.ts";
 
@@ -162,7 +167,7 @@ export const todoIntake = (host: F.FlowHost): F.Intake => ({
         accepted: { ok, kind: "dev", specs, docs, ...(graphSpecs ? { graphSpecs } : {}) },
       };
     }
-    const pre = preflight(issue, cfg);
+    const pre = preflightWithBodyGraph(issue, cfg);
     return pre.ok ? { take: issue, accepted: pre } : { reject: issue, reasons: pre.reasons };
   },
   reject: (issue, reasons) => sendBack(host, issue, reasons),

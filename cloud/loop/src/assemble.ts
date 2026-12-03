@@ -145,6 +145,7 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     verification: file.verification ?? null,
     autoMerge: file.repo?.autoMerge ?? true,
     moveToDoneOnMerge: file.delivery?.moveToDoneOnMerge ?? false,
+    graphFromIssueBody: file.graphFromIssueBody ?? false,
   };
   if (file.repo?.forge === "gitlab" && file.repo.autoMerge === undefined)
     plog("warning: repo.autoMerge is not set for a GitLab Project; the loop merges as before");
@@ -347,6 +348,7 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     labels,
     eligibility,
     verification: config.verification,
+    graphFromIssueBody: config.graphFromIssueBody,
     workers,
     cancelRun: (key) => pipeline.cancelRun(key),
     runIfInactive: (key, fn) => pipeline.runIfInactive(key, fn),
