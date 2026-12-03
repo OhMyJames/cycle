@@ -1,8 +1,3 @@
-// What the page shows of Loop (docs/protocol.md §17): the cloud gateway answers everything over HTTPS
-// (`POST <gatewayUrl>/loop/rpc`, authenticated via `Account.tokenFor(gatewayUrl)`). This file is that RPC client
-// and nothing more: it holds no itsaplan key, makes no itsaplan request, parses no comment and knows no label name.
-// The Loop server's code is not imported: only the protocol's types are.
-
 import { execFile } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
 import { isAbsolute } from "node:path";
@@ -68,39 +63,35 @@ import type {
 } from "@cycle/ui/api";
 
 export type LoopGateway = {
-  /** Signed-in status of the account; when present, calls are skipped unless signed in and online. */
   status?: () => { open: boolean; state: string };
-  /** The OIDC client whose `issuer` is the cloud gateway base URL. */
   client: () => { issuer: string };
-  /** Obtains an access token scoped to `expectedIssuer` (`Account.tokenFor`). */
   tokenFor: (expectedIssuer: string) => Promise<string>;
-  /** Forces a token renewal on HTTP 401 (`Account.renewNow`). */
   renewNow: () => Promise<unknown>;
-  /** Injectable fetch for tests; defaults to global `fetch`. */
   fetch?: typeof fetch;
 };
 
 export type LoopOptions = {
-  /** The signed-in Cycle account / gateway client used to call `POST <issuer>/loop/rpc`. */
   gateway: LoopGateway;
-  /** The person's name in itsaplan (Settings), read at each write; empty when they gave none. */
   actor?: () => string;
 };
+
+export type Called =
+  | { kind: "ok"; result: unknown }
+  | { kind: "error"; code: number; reason: string | undefined }
+  | { kind: "no_server" };
 
 const CALL_TIMEOUT_MS = 20_000;
 const MANY_MAX = 50;
 const REASON_MAX = 2000;
-/** What `actor` is when the person gave no name: the server needs one, and this says where the click came from. */
+const NODE_ID_MAX = 200;
 const DEFAULT_ACTOR = "desktop";
+const FEED_PAGES = 20;
+const RUNS_REREAD_TICKS = 15;
+const MISSES_TO_AWAY = 3;
+const GRAPH_ROLES = ["dev", "qa", "research", "design"];
+const PROJECT_KEY = /^(?:[A-Za-z0-9_-]{1,32}\.)?[A-Za-z0-9_-]{1,32}$/;
+const IDENTIFIER = /^((?:[A-Za-z0-9_-]{1,32}\.)?[A-Za-z0-9_-]{1,32})-(\d{1,9})$/;
 
-export type Called =
-  | { kind: "ok"; result: unknown }
-  /** The server answered with an error (`code`, `data.reason`). */
-  | { kind: "error"; code: number; reason: string | undefined }
-  /** Nothing answered: not signed in, offline, 503 unconfigured, timeout, or non-JSON response. */
-  | { kind: "no_server" };
-
-/** Sends one JSON-RPC request to `POST <issuer>/loop/rpc`. Never throws. */
 export const callLoop = async (
   gateway: LoopGateway,
   method: string,
@@ -108,19 +99,16 @@ export const callLoop = async (
   timeoutMs = CALL_TIMEOUT_MS,
 ): Promise<Called> => {
   const status = gateway.status?.();
-  if (status !== undefined && (!status.open || status.state !== "signed-in")) {
+  if (status !== undefined && (!status.open || status.state !== "signed-in"))
     return { kind: "no_server" };
-  }
   const issuer = gateway.client().issuer.replace(/\/+$/, "");
   if (issuer === "") return { kind: "no_server" };
-
   let token: string;
   try {
     token = await gateway.tokenFor(issuer);
   } catch {
     return { kind: "no_server" };
   }
-
   const doFetch = gateway.fetch ?? fetch;
   const url = `${issuer}/loop/rpc`;
   const body = JSON.stringify({
@@ -129,17 +117,13 @@ export const callLoop = async (
     method,
     ...(params === undefined ? {} : { params }),
   });
-
   const post = async (bearer: string): Promise<Response | undefined> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       return await doFetch(url, {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${bearer}`,
-        },
+        headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
         body,
         signal: controller.signal,
       });
@@ -149,21 +133,16 @@ export const callLoop = async (
       clearTimeout(timer);
     }
   };
-
   let response = await post(token);
-  if (response === undefined) return { kind: "no_server" };
-  if (response.status === 401) {
+  if (response?.status === 401) {
     try {
       await gateway.renewNow();
-      token = await gateway.tokenFor(issuer);
+      response = await post(await gateway.tokenFor(issuer));
     } catch {
       return { kind: "no_server" };
     }
-    response = await post(token);
-    if (response === undefined) return { kind: "no_server" };
   }
-  if (response.status !== 200) return { kind: "no_server" };
-
+  if (response?.status !== 200) return { kind: "no_server" };
   try {
     const reply = (await response.json()) as {
       result?: unknown;
@@ -185,20 +164,17 @@ export const callLoop = async (
 
 export const readLoopProjects = async (gateway: LoopGateway): Promise<LoopProjectsAnswer> => {
   const called = await callLoop(gateway, LOOP_API_PROJECTS_LIST, undefined, 3000);
-  if (called.kind !== "ok") return { kind: "disconnected" };
-  const parsed = LoopProjectsListResultSchema.safeParse(called.result);
-  return parsed.success ? { kind: "ok", projects: parsed.data.projects } : { kind: "disconnected" };
+  const parsed =
+    called.kind === "ok" ? LoopProjectsListResultSchema.safeParse(called.result) : undefined;
+  return parsed?.success
+    ? { kind: "ok", projects: parsed.data.projects }
+    : { kind: "disconnected" };
 };
 
-/**
- * Where Loop is running, by Project: the tickets that have an `active` run record. This is the whole rule (docs/protocol.md
- * §17): a server that did not answer, or an answer that is not the protocol's, says nothing is running, because a
- * Loop that died leaves its `run.json` behind as `active` but takes `loop.sock` with it. Never from a board column.
- */
 export const runningOf = (answer: Called): LoopRunsAnswer => {
-  if (answer.kind !== "ok") return { kind: "disconnected" };
-  const parsed = LoopRunsListResultSchema.safeParse(answer.result);
-  if (!parsed.success) return { kind: "disconnected" };
+  const parsed =
+    answer.kind === "ok" ? LoopRunsListResultSchema.safeParse(answer.result) : undefined;
+  if (!parsed?.success) return { kind: "disconnected" };
   return {
     kind: "ok",
     running: Object.fromEntries(
@@ -210,67 +186,40 @@ export const runningOf = (answer: Called): LoopRunsAnswer => {
   };
 };
 
-const sameRuns = (a: LoopRunsAnswer | undefined, b: LoopRunsAnswer): boolean =>
-  a !== undefined && JSON.stringify(a) === JSON.stringify(b);
-
 export type FeedDeps = {
   call: (method: string, params?: unknown) => Promise<Called>;
-  /** Told when the run state differs from the one told last. */
   changed: (runs: LoopRunsAnswer) => void;
-  /** Told when one or more Projects produced new Loop events (even when the set of active keys did not change). */
   activity?: (projectKeys: string[]) => void;
-  /** Follow only once the page has asked for the run state. */
   lazy?: boolean;
 };
 
 export const readLoopRuns = async (gateway: LoopGateway): Promise<LoopRunsAnswer> =>
   runningOf(await callLoop(gateway, LOOP_RUNS_LIST, undefined, 3000));
 
-/** The most pages one poll of one Project takes in a row: a server that always says `hasMore` cannot keep it here. */
-const FEED_PAGES = 20;
-/** The run state is read again at least this often (ticks), for Projects that appear. */
-const RUNS_REREAD_TICKS = 15;
-/** Reads of the run state in a row that get no answer before the server counts as away. */
-const MISSES_TO_AWAY = 3;
-
-/**
- * Keeps up with Loop's event stream (docs/protocol.md §17): per Project it asks `events/list` after the last `seq` it
- * has, applies an event once (a `seq` it has is dropped), and reads the run state again when something new came. A call
- * that fails leaves the last `seq` as it was, so the next one carries it: that is the whole of reconnecting.
- */
 export const loopFeed = (deps: FeedDeps) => {
   const last = new Map<string, number>();
-  /** Projects whose log was read to its end once: what was in it then is history, not news. */
   const seeded = new Set<string>();
+  const backoff = new Map<string, { failures: number; nextAt: number }>();
+  const high = new Map<string, number>();
   let told: LoopRunsAnswer | undefined;
   let busy = false;
   let ticks = 0;
   let wanted = !deps.lazy;
-  /** Events (or a first read) just made the runs be read: once more on the next tick, in case the record was written after. */
   let recheck = false;
-  /** Per Project: ticks in a row its events could not be read, and the tick before which they are not asked (a back-off). */
-  const backoff = new Map<string, { failures: number; nextAt: number }>();
-  /** The highest `seq` seen per Project: an event at or below it is never news again, even when the log is read again from 0. */
-  const high = new Map<string, number>();
-  /** Reads of runs/list in a row that got no answer: one miss does not flip the page. */
   let misses = 0;
-  /** Each read of runs/list is numbered when it starts; an answer older than one already applied is dropped. */
   let issued = 0;
   let applied = 0;
   let seededNow = false;
 
-  /** Reads the runs and applies them, unless a read that began later has already been applied. Answers what stands. */
   const readRuns = async (): Promise<LoopRunsAnswer> => {
     const stamp = ++issued;
     let runs = runningOf(await deps.call(LOOP_RUNS_LIST));
     if (stamp < applied) return told ?? runs;
     applied = stamp;
-    // A miss or two keeps what was last known; the third in a row says the server is away.
     misses = runs.kind === "ok" ? 0 : misses + 1;
     if (runs.kind !== "ok" && told?.kind === "ok" && misses < MISSES_TO_AWAY) runs = told;
-    const same = sameRuns(told, runs);
+    const same = told !== undefined && JSON.stringify(told) === JSON.stringify(runs);
     told = runs;
-    // A page that cannot be told is not a reason to stop following.
     if (!same)
       try {
         deps.changed(runs);
@@ -278,11 +227,6 @@ export const loopFeed = (deps: FeedDeps) => {
     return runs;
   };
 
-  /**
-   * One Project's events since the last `seq`: `fresh` when there were new ones, `away` when the server did not answer
-   * (the run state may have changed, look at it), `broken` when it answered with an error or nonsense (looking at the
-   * runs would say nothing new: not a reason to read them).
-   */
   const pull = async (projectKey: string): Promise<"fresh" | "quiet" | "away" | "broken"> => {
     let fresh = false;
     let reset = false;
@@ -295,12 +239,10 @@ export const loopFeed = (deps: FeedDeps) => {
       });
       if (answer.kind === "no_server") return "away";
       if (answer.kind === "error") {
-        // The `seq` is not in the file (or is past its end): start again from 0; what was applied stays applied.
         if (!reset && (answer.reason === "seq_gone" || answer.reason === "seq_ahead")) {
           reset = true;
           fresh = true;
           last.set(projectKey, 0);
-          // A log that starts again has its own numbers: the old high-water mark does not apply to it.
           high.set(projectKey, 0);
           continue;
         }
@@ -326,7 +268,6 @@ export const loopFeed = (deps: FeedDeps) => {
     return fresh ? "fresh" : "quiet";
   };
 
-  /** Pulls one Project unless it is backing off; a broken feed makes only that Project wait longer. */
   const pullOne = async (projectKey: string) => {
     const wait = backoff.get(projectKey);
     if (wait !== undefined && ticks < wait.nextAt) return "quiet" as const;
@@ -338,81 +279,89 @@ export const loopFeed = (deps: FeedDeps) => {
     return got;
   };
 
-  const tick = async (): Promise<void> => {
-    if (busy || !wanted) return;
-    ticks++;
-    busy = true;
-    try {
-      const wasOk = told?.kind === "ok";
-      // Read now: nothing is known yet, the last answer asked for another look, or it is time (a Project may be new).
-      let read = !wasOk || recheck || ticks % RUNS_REREAD_TICKS === 0;
-      let fresh = false;
-      let wentAway = false;
-      const activeProjects = new Set<string>();
-      seededNow = false;
-      if (told?.kind === "ok")
-        for (const projectKey of Object.keys(told.running)) {
-          const got = await pullOne(projectKey);
-          if (got === "fresh") {
-            fresh = true;
-            activeProjects.add(projectKey);
-          } else if (got === "away") {
-            // The server is not there: the others are not asked one by one, the runs say so.
-            wentAway = true;
-            read = true;
-            break;
-          }
-        }
-      if (fresh) read = true;
-      if (read) {
-        let runs = await readRuns();
-        if (runs.kind === "ok" && !wasOk) {
-          // A first read, or the first after the server was away: every log is read to its end from the last `seq` held.
-          let more = false;
-          for (const projectKey of Object.keys(runs.running)) {
-            const got = await pullOne(projectKey);
-            if (got === "fresh") {
-              more = true;
-              activeProjects.add(projectKey);
-            } else if (got === "away") {
-              wentAway = true;
-              break;
-            }
-          }
-          if (more) runs = await readRuns();
-        }
-        recheck = fresh || !wasOk;
-      }
-      if (activeProjects.size > 0 && !wentAway && misses === 0 && told?.kind === "ok")
-        try {
-          deps.activity?.([...activeProjects]);
-        } catch {}
-      // A Project seen for the first time had its log taken as history: its runs are looked at once more.
-      if (seededNow) recheck = true;
-    } finally {
-      busy = false;
+  const drainProjects = async (
+    keys: string[],
+    activeProjects: Set<string>,
+  ): Promise<{ fresh: boolean; away: boolean }> => {
+    let fresh = false;
+    for (const key of keys) {
+      const got = await pullOne(key);
+      if (got === "fresh") {
+        fresh = true;
+        activeProjects.add(key);
+      } else if (got === "away") return { fresh, away: true };
     }
+    return { fresh, away: false };
   };
 
   return {
-    tick,
-    /** The page asked: read now, remember it as told, and answer. */
+    async tick(): Promise<void> {
+      if (busy || !wanted) return;
+      ticks++;
+      busy = true;
+      try {
+        const wasOk = told?.kind === "ok";
+        let read = !wasOk || recheck || ticks % RUNS_REREAD_TICKS === 0;
+        const activeProjects = new Set<string>();
+        seededNow = false;
+        let fresh = false;
+        let wentAway = false;
+        if (told?.kind === "ok") {
+          const drained = await drainProjects(Object.keys(told.running), activeProjects);
+          fresh = drained.fresh;
+          wentAway = drained.away;
+          if (wentAway) read = true;
+        }
+        if (fresh) read = true;
+        if (read) {
+          let runs = await readRuns();
+          if (runs.kind === "ok" && !wasOk) {
+            const drained = await drainProjects(Object.keys(runs.running), activeProjects);
+            if (drained.away) wentAway = true;
+            if (drained.fresh) runs = await readRuns();
+          }
+          recheck = fresh || !wasOk;
+        }
+        if (activeProjects.size > 0 && !wentAway && misses === 0 && told?.kind === "ok")
+          try {
+            deps.activity?.([...activeProjects]);
+          } catch {}
+        if (seededNow) recheck = true;
+      } finally {
+        busy = false;
+      }
+    },
     async read(): Promise<LoopRunsAnswer> {
       wanted = true;
-      // Told too (when it differs from what was told last), so a page that dropped its read for a newer push still gets it.
-      const runs = await readRuns();
-      return runs;
+      return readRuns();
     },
-    /** The last `seq` applied for a Project (for tests and for looking). */
     lastSeq: (projectKey: string) => last.get(projectKey) ?? 0,
   };
 };
 
-// An itsaplan project key: `CYC`, or `<team>.KEY` for a cloud Project (`infra.CYC`). The server is the authority on which
-// Projects exist; this only keeps odd strings off the wire, so it must accept whatever `PROJECT_KEY_PATTERN` in
-// cloud/gateway accepts.
-const PROJECT_KEY = /^(?:[A-Za-z0-9_-]{1,32}\.)?[A-Za-z0-9_-]{1,32}$/;
 const validKey = (key: unknown): key is string => typeof key === "string" && PROJECT_KEY.test(key);
+const identifierOf = (projectKey: unknown, identifier: unknown): string | undefined => {
+  if (!validKey(projectKey) || typeof identifier !== "string") return undefined;
+  const prefix = IDENTIFIER.exec(identifier)?.[1];
+  return prefix !== undefined && (prefix === projectKey || prefix === projectKey.split(".").pop())
+    ? identifier
+    : undefined;
+};
+const surfaceOf = (surface: unknown): "card" | "drawer" => (surface === "card" ? "card" : "drawer");
+const actSurfaceOf = (surface: unknown, options?: unknown): "card" | "drawer" | "console" => {
+  const opt =
+    typeof options === "object" && options !== null
+      ? (options as { surface?: unknown }).surface
+      : undefined;
+  if (opt === "card" || opt === "console") return opt;
+  return surface === "card" || surface === "console" ? surface : "drawer";
+};
+const failureOf = (reason: string | undefined): LoopActFailure =>
+  reason === "forbidden" || reason === "conflict" || reason === "offline" || reason === "not_found"
+    ? reason
+    : "refused";
+const actorOf = (loop: LoopOptions): string =>
+  (loop.actor?.().trim() || DEFAULT_ACTOR).slice(0, 100);
 
 type SafeSchema<T> = {
   safeParse: (input: unknown) => { success: true; data: T } | { success: false };
@@ -424,22 +373,17 @@ const readProjectRpc = async <T>(
   method: string,
   schema: SafeSchema<T>,
   extra?: Record<string, unknown>,
-): Promise<
-  | { kind: "ok"; data: T }
-  | { kind: "no_server" }
-  | { kind: "unreachable" }
-  | { kind: "error"; code: number; reason: string | undefined }
-> => {
-  if (!loop) return { kind: "no_server" };
-  if (!validKey(projectKey)) return { kind: "unreachable" };
+) => {
+  if (!loop) return { kind: "no_server" as const };
+  if (!validKey(projectKey)) return { kind: "unreachable" as const };
   const called = await callLoop(loop.gateway, method, { project: projectKey, ...extra });
-  if (called.kind === "no_server") return { kind: "no_server" };
-  if (called.kind === "error") return called;
+  if (called.kind !== "ok") return called;
   const parsed = schema.safeParse(called.result);
-  return parsed.success ? { kind: "ok", data: parsed.data } : { kind: "unreachable" };
+  return parsed.success
+    ? { kind: "ok" as const, data: parsed.data }
+    : { kind: "unreachable" as const };
 };
 
-/** The Project's board, as the server answers it. Only the kind of the outcome is reported. */
 export const answerBoard = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -485,7 +429,6 @@ export const answerBoard = async (
   return answer;
 };
 
-/** The Project's Notices, as the server answers them. Only the counts per kind are reported, never content. */
 export const answerNotices = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -518,32 +461,6 @@ export const answerNotices = async (
   return { kind: "ok", notices };
 };
 
-/** Where a chat button was pressed; anything but `card` is the drawer, so an older page still works. */
-const surfaceOf = (surface: unknown): "card" | "drawer" => (surface === "card" ? "card" : "drawer");
-
-/** Where a ticket state button was pressed; uses `options.surface` only when valid, else falls back to positional. */
-const actSurfaceOf = (surface: unknown, options?: unknown): "card" | "drawer" | "console" => {
-  const fromOptions =
-    typeof options === "object" && options !== null
-      ? (options as { surface?: unknown }).surface
-      : undefined;
-  if (fromOptions === "card" || fromOptions === "console") return fromOptions;
-  return surface === "card" || surface === "console" ? surface : "drawer";
-};
-
-const failureOf = (reason: string | undefined): LoopActFailure =>
-  reason === "forbidden" || reason === "conflict" || reason === "offline" || reason === "not_found"
-    ? reason
-    : "refused";
-
-/** The person's name for `actor`; the server needs one, so with none given it says where the click came from. */
-const actorOf = (loop: LoopOptions): string =>
-  (loop.actor?.().trim() || DEFAULT_ACTOR).slice(0, 100);
-
-/**
- * A batch over the tickets waiting for approval, done by the server: it reads each ticket again and writes only what is
- * still waiting. Nothing goes without `confirmed`. Not tracked here: the page reports one event for the whole batch.
- */
 export const actOnMany = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -565,11 +482,10 @@ export const actOnMany = async (
   if (confirmed !== true) return { kind: "failed", reason: "unconfirmed" };
   if (!loop) return { kind: "failed", reason: "no_server" };
   const why = typeof reason === "string" ? reason.trim().slice(0, REASON_MAX) : "";
-  const keys = [...new Set(identifiers as string[])];
   const called = await callLoop(loop.gateway, LOOP_TICKETS_ACT, {
     project: projectKey,
     verb: action === "approve_many" ? "approve" : "return",
-    keys,
+    keys: [...new Set(identifiers as string[])],
     ...(action === "return_many" && why !== "" ? { reason: why } : {}),
     confirmed: true,
     actor: actorOf(loop),
@@ -587,19 +503,6 @@ export const actOnMany = async (
         : { identifier: r.key, outcome: "failed", reason: failureOf(r.reason) },
   );
   return { kind: "done", results };
-};
-
-const IDENTIFIER = /^((?:[A-Za-z0-9_-]{1,32}\.)?[A-Za-z0-9_-]{1,32})-(\d{1,9})$/;
-
-/**
- * The identifier and the Project it is asked under must agree, so a ticket of another Project is never asked for. A
- * cloud Project's key carries a team prefix (`infra.CYC`) that its tickets do not (`CYC-318`), so either form agrees.
- */
-const identifierOf = (projectKey: unknown, identifier: unknown): string | undefined => {
-  if (!validKey(projectKey) || typeof identifier !== "string") return undefined;
-  const prefix = IDENTIFIER.exec(identifier)?.[1];
-  if (prefix === undefined) return undefined;
-  return prefix === projectKey || prefix === projectKey.split(".").pop() ? identifier : undefined;
 };
 
 export type Track = <
@@ -629,26 +532,37 @@ const readTicket = async (
   if (called.kind === "no_server") return { kind: "no_server" };
   const parsed = called.kind === "ok" ? LoopTicketDetailSchema.safeParse(called.result) : undefined;
   if (!parsed?.success) return { kind: "unreachable" };
-  const d = parsed.data;
+  const {
+    attention,
+    graph,
+    identifier,
+    title,
+    priority,
+    column,
+    actions,
+    chat,
+    body,
+    acceptance,
+    links,
+  } = parsed.data;
   return {
     kind: "ok",
     ticket: {
-      identifier: d.identifier,
-      title: d.title,
-      priority: d.priority,
-      column: d.column,
-      actions: d.actions,
-      chat: d.chat,
-      body: d.body,
-      acceptance: d.acceptance,
-      links: d.links,
-      ...(d.attention ? { attention: d.attention } : {}),
-      ...(d.graph !== undefined ? { graph: d.graph } : {}),
+      identifier,
+      title,
+      priority,
+      column,
+      actions,
+      chat,
+      body,
+      acceptance,
+      links,
+      ...(attention ? { attention } : {}),
+      ...(graph !== undefined ? { graph } : {}),
     },
   };
 };
 
-/** One ticket for its page, as the Loop server answers it: the text, the criteria, the links, the buttons, the chat. */
 export const answerTicket = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -663,10 +577,6 @@ export const answerTicket = async (
   return answer;
 };
 
-/** Node roles this client can show; a server leaves out the ones not listed. */
-const GRAPH_ROLES = ["dev", "qa", "research", "design"];
-
-/** One ticket's run detail (`loop/run/get`): phase, round, heartbeat, sessions and recent events. */
 export const answerRun = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -694,7 +604,6 @@ const trackRunCancel = (
   from: "drawer" | "console",
   result: LoopCancelRunResult | LoopDismissBlockedRunResult,
 ): void => {
-  const was_blocked = result.kind === "ok" && result.cancelled && result.fromPhase === "blocked";
   track("loop_run_cancelled", {
     result:
       result.kind === "ok"
@@ -705,7 +614,7 @@ const trackRunCancel = (
           ? "refused"
           : result.reason,
     from,
-    was_blocked,
+    was_blocked: result.kind === "ok" && result.cancelled && result.fromPhase === "blocked",
   });
 };
 
@@ -716,16 +625,10 @@ const callTicketRpc = async <T>(
   method: string,
   schema: SafeSchema<T>,
   extra?: Record<string, unknown>,
-): Promise<
-  | { kind: "bad_key" }
-  | { kind: "no_server" }
-  | { kind: "error"; code: number; reason: string | undefined }
-  | { kind: "bad_schema" }
-  | { kind: "ok"; data: T }
-> => {
+) => {
   const key = identifierOf(projectKey, identifier);
-  if (key === undefined) return { kind: "bad_key" };
-  if (!loop) return { kind: "no_server" };
+  if (key === undefined) return { kind: "bad_key" as const };
+  if (!loop) return { kind: "no_server" as const };
   const called = await callLoop(loop.gateway, method, {
     project: projectKey,
     key,
@@ -733,22 +636,22 @@ const callTicketRpc = async <T>(
     actorKind: "desktop",
     ...extra,
   });
-  if (called.kind === "no_server") return { kind: "no_server" };
-  if (called.kind === "error") return called;
+  if (called.kind !== "ok") return called;
   const parsed = schema.safeParse(called.result);
-  return parsed.success ? { kind: "ok", data: parsed.data } : { kind: "bad_schema" };
+  return parsed.success
+    ? { kind: "ok" as const, data: parsed.data }
+    : { kind: "bad_schema" as const };
 };
 
-/** Cancels the active turn of a running Loop ticket (`loop/run/cancel`, default `expect: "active"`). */
 export const cancelLoopRun = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
   identifier: unknown,
   track: Track,
 ): Promise<LoopCancelRunResult> => {
-  const done = (result: LoopCancelRunResult): LoopCancelRunResult => {
-    trackRunCancel(track, "drawer", result);
-    return result;
+  const done = (r: LoopCancelRunResult): LoopCancelRunResult => {
+    trackRunCancel(track, "drawer", r);
+    return r;
   };
   const res = await callTicketRpc(
     loop,
@@ -776,9 +679,9 @@ export const dismissBlockedLoopRun = async (
   identifier: unknown,
   track: Track,
 ): Promise<LoopDismissBlockedRunResult> => {
-  const done = (result: LoopDismissBlockedRunResult): LoopDismissBlockedRunResult => {
-    trackRunCancel(track, "console", result);
-    return result;
+  const done = (r: LoopDismissBlockedRunResult): LoopDismissBlockedRunResult => {
+    trackRunCancel(track, "console", r);
+    return r;
   };
   const res = await callTicketRpc(
     loop,
@@ -790,9 +693,9 @@ export const dismissBlockedLoopRun = async (
   if (res.kind === "bad_key") return { kind: "failed", reason: "refused" };
   if (res.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
   if (res.kind === "error") {
-    if (res.code === -32601) return done({ kind: "failed", reason: "unsupported" });
-    if (res.reason === "busy") return done({ kind: "failed", reason: "busy" });
-    return done({ kind: "failed", reason: failureOf(res.reason) });
+    const reason =
+      res.code === -32601 ? "unsupported" : res.reason === "busy" ? "busy" : failureOf(res.reason);
+    return done({ kind: "failed", reason });
   }
   if (res.kind === "bad_schema") return done({ kind: "failed", reason: "refused" });
   const { dismissed, reason } = res.data;
@@ -828,12 +731,12 @@ export const undoOperatorAction = async (
   track: Track,
 ): Promise<LoopOperatorUndoResult> => {
   const word = LoopOperatorVerbSchema.safeParse(verb);
-  const done = (result: LoopOperatorUndoResult): LoopOperatorUndoResult => {
+  const done = (r: LoopOperatorUndoResult): LoopOperatorUndoResult => {
     track("loop_operator_action_undone", {
       verb: word.success ? word.data : "unknown",
-      result: result.kind === "ok" ? "ok" : "failed",
+      result: r.kind === "ok" ? "ok" : "failed",
     });
-    return result;
+    return r;
   };
   if (
     !validKey(projectKey) ||
@@ -847,7 +750,7 @@ export const undoOperatorAction = async (
     project: projectKey,
     actionId,
     confirmed: true,
-    actor: actorOf(loop).slice(0, 100),
+    actor: actorOf(loop),
   });
   if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
   if (called.kind === "error") return done({ kind: "failed", reason: failureOf(called.reason) });
@@ -862,17 +765,17 @@ export const retryLoopIntents = async (
   identifier: unknown,
   track: Track,
 ): Promise<LoopRetryIntentsResult> => {
-  const done = (result: LoopRetryIntentsResult): LoopRetryIntentsResult => {
+  const done = (r: LoopRetryIntentsResult): LoopRetryIntentsResult => {
     track("loop_intents_retried", {
       result:
-        result.kind === "ok"
+        r.kind === "ok"
           ? "ok"
-          : result.reason === "unconfirmed" || result.reason === "invalid_verify"
+          : r.reason === "unconfirmed" || r.reason === "invalid_verify"
             ? "refused"
-            : result.reason,
-      retried: result.kind === "ok" ? result.retried : 0,
+            : r.reason,
+      retried: r.kind === "ok" ? r.retried : 0,
     });
-    return result;
+    return r;
   };
   const res = await callTicketRpc(
     loop,
@@ -889,10 +792,6 @@ export const retryLoopIntents = async (
     : done({ kind: "failed", reason: "refused" });
 };
 
-/**
- * A state button, done by the Loop server, which reads the ticket again and writes only when the button still is
- * allowed (else `not_allowed`). Approving without `confirmed` is refused here, and nothing is sent.
- */
 export const actOnTicket = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -911,18 +810,13 @@ export const actOnTicket = async (
     action !== "to_todo"
   )
     return { kind: "failed", reason: "refused" };
-  const done = (result: LoopActResult): LoopActResult => {
+  const done = (r: LoopActResult): LoopActResult => {
     track("loop_ticket_acted", {
       action: action as LoopAction,
       surface: actSurfaceOf(surface, options),
-      result:
-        result.kind === "ok"
-          ? "ok"
-          : result.reason === "invalid_verify"
-            ? "refused"
-            : result.reason,
+      result: r.kind === "ok" ? "ok" : r.reason === "invalid_verify" ? "refused" : r.reason,
     });
-    return result;
+    return r;
   };
   const key = identifierOf(projectKey, identifier);
   if (key === undefined) return { kind: "failed", reason: "refused" };
@@ -941,8 +835,7 @@ export const actOnTicket = async (
   });
   if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
   if (called.kind === "error") return done({ kind: "failed", reason: failureOf(called.reason) });
-  const parsed = LoopTicketsActResultSchema.safeParse(called.result);
-  const one = parsed.success ? parsed.data.results[0] : undefined;
+  const one = LoopTicketsActResultSchema.safeParse(called.result).data?.results[0];
   if (one === undefined) return done({ kind: "failed", reason: "refused" });
   if (one.status === "ok") return done({ kind: "ok" });
   return done({
@@ -956,45 +849,38 @@ export const actOnTicket = async (
   });
 };
 
-const NODE_ID_MAX = 200;
+const trimBounded = (v: unknown, max: number): string | undefined => {
+  if (typeof v !== "string") return undefined;
+  const t = v.trim();
+  return t !== "" && t.length <= max ? t : undefined;
+};
 
 const parseGraphEdits = (raw: unknown): LoopGraphNodeEdits | undefined => {
   if (typeof raw !== "object" || raw === null) return undefined;
   const obj = raw as Record<string, unknown>;
   const out: LoopGraphNodeEdits = {};
   if (obj.title !== undefined) {
-    if (typeof obj.title !== "string") return undefined;
-    const trimmed = obj.title.trim();
-    if (trimmed === "" || trimmed.length > 200) return undefined;
-    out.title = trimmed;
+    const t = trimBounded(obj.title, 200);
+    if (t === undefined) return undefined;
+    out.title = t;
   }
   if (obj.goal !== undefined) {
-    if (typeof obj.goal !== "string") return undefined;
-    const trimmed = obj.goal.trim();
-    if (trimmed === "" || trimmed.length > 4000) return undefined;
-    out.goal = trimmed;
+    const g = trimBounded(obj.goal, 4000);
+    if (g === undefined) return undefined;
+    out.goal = g;
   }
   if (obj.verify !== undefined) {
     if (!Array.isArray(obj.verify) || obj.verify.length === 0 || obj.verify.length > 20)
       return undefined;
-    const cmds: string[] = [];
-    for (const item of obj.verify) {
-      if (typeof item !== "string") return undefined;
-      const trimmed = item.trim();
-      if (trimmed === "" || trimmed.length > 500) return undefined;
-      cmds.push(trimmed);
-    }
-    out.verify = cmds;
+    const cmds = obj.verify.map((i) => trimBounded(i, 500));
+    if (cmds.some((c) => c === undefined)) return undefined;
+    out.verify = cmds as string[];
   }
   return out.title !== undefined || out.goal !== undefined || out.verify !== undefined
     ? out
     : undefined;
 };
 
-/**
- * Retries, skips or edits one graph node of a work item's run (`loop/graph/act`, CYC-512). The Loop server checks the
- * node's status (`node_not_allowed`) and verify allowlist (`invalid_verify`). Reports action and outcome only.
- */
 export const actOnGraph = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -1009,13 +895,12 @@ export const actOnGraph = async (
   const parsedEdits = action === "edit_node" ? parseGraphEdits(edits) : undefined;
   if (action === "edit_node" && parsedEdits === undefined)
     return { kind: "failed", reason: "refused" };
-  const done = (result: LoopActResult): LoopActResult => {
+  const done = (r: LoopActResult): LoopActResult => {
     track("loop_graph_acted", {
       action: action as LoopGraphNodeAction,
-      result:
-        result.kind === "ok" ? "ok" : (result.reason as Exclude<LoopActFailure, "unconfirmed">),
+      result: r.kind === "ok" ? "ok" : (r.reason as Exclude<LoopActFailure, "unconfirmed">),
     });
-    return result;
+    return r;
   };
   const key = identifierOf(projectKey, identifier);
   if (
@@ -1052,13 +937,10 @@ export const actOnGraph = async (
     : done({ kind: "failed", reason: "refused" });
 };
 
-/** What the chat needs of the app: the local daemon's calls, so this file does not know the manager. */
 export const CHAT_AGENT = "codex";
 export type ChatDeps = {
   locationId: string;
-  /** Where the session runs. */
   cwd: string;
-  /** Local daemon's agents; when provided, chooses an available configured agent instead of hardcoding Codex. */
   agents?: () => Promise<{ id: string; available: boolean }[]>;
   agentDefaults: (agent: string) => Promise<Record<string, string>>;
   createSession: (params: {
@@ -1069,26 +951,16 @@ export type ChatDeps = {
   prompt: (sessionId: string, text: string) => Promise<void>;
 };
 
-/** The first message: the ticket's number, so the agent reads it through itsaplan (the connector) and works on it. */
 const firstMessage = (identifier: string): string =>
   `Let's work on ticket ${identifier} together. Read it in itsaplan first. Help me refine the requirement: fix the text, add acceptance criteria, and ask what is unclear. Do not move it to another column; I will approve it myself.`;
 
-const cleanDefaults = (raw: Record<string, string>): Record<string, string> => {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    const val = k === "model" ? v.trim() : v;
-    if (val !== "") out[k] = val;
-  }
-  return out;
-};
+const cleanDefaults = (raw: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(
+    Object.entries(raw)
+      .map(([k, v]) => [k, k === "model" ? v.trim() : v] as const)
+      .filter(([, v]) => v !== ""),
+  );
 
-/**
- * The person asked to talk about a ticket with an agent. The Loop server says whether it may (`chat: "new"`: Backlog
- * and Todo); otherwise `not_allowed` and nothing is made. When `deps.agents` is provided, uses the explicitly chosen
- * agent or automatically picks the first available local agent with a configured default model (falling back to the
- * first available agent with its default config). Without `deps.agents`, falls back to `CHAT_AGENT` and requires its
- * default model (`needs_model`).
- */
 export const startTicketChat = async (
   loop: LoopOptions | undefined,
   deps: ChatDeps,
@@ -1119,28 +991,20 @@ export const startTicketChat = async (
   if (read.ticket.chat !== "new") return done("not_allowed");
   let config: Record<string, string> = {};
   if (deps.agents !== undefined) {
-    let available: { id: string; available: boolean }[];
-    try {
-      available = (await deps.agents()).filter((a) => a.available);
-    } catch {
-      return done("failed");
-    }
+    const available = await deps
+      .agents()
+      .then((list) => list.filter((a) => a.available))
+      .catch(() => []);
     if (available.length === 0) return done("failed");
     if (chosen !== "") {
       if (!available.some((a) => a.id === chosen)) return done("failed");
       agent = chosen;
-      config = cleanDefaults(
-        await deps.agentDefaults(agent).catch((): Record<string, string> => ({})),
-      );
+      config = cleanDefaults(await deps.agentDefaults(agent).catch(() => ({})));
     } else {
       let pickedAuto: { id: string; config: Record<string, string> } | undefined;
       let firstConfig: Record<string, string> | undefined;
-      for (let i = 0; i < available.length; i++) {
-        const item = available[i];
-        if (!item) continue;
-        const defaults = cleanDefaults(
-          await deps.agentDefaults(item.id).catch((): Record<string, string> => ({})),
-        );
+      for (const [i, item] of available.entries()) {
+        const defaults = cleanDefaults(await deps.agentDefaults(item.id).catch(() => ({})));
         if (i === 0) firstConfig = defaults;
         if (defaults.model) {
           pickedAuto = { id: item.id, config: defaults };
@@ -1152,16 +1016,13 @@ export const startTicketChat = async (
     }
   } else {
     agent = chosen || CHAT_AGENT;
-    let defaults: Record<string, string>;
     try {
-      defaults = cleanDefaults(await deps.agentDefaults(agent));
+      config = cleanDefaults(await deps.agentDefaults(agent));
     } catch {
       return done("failed");
     }
-    if (!defaults.model) return done("needs_model");
-    config = defaults;
+    if (!config.model) return done("needs_model");
   }
-  // Never the home folder: without a folder of its own, nothing is made.
   if (deps.cwd === "") return done("no_folder");
   try {
     await mkdir(deps.cwd, { recursive: true });
@@ -1178,7 +1039,6 @@ export const startTicketChat = async (
   try {
     await deps.prompt(made, firstMessage(key));
   } catch {
-    // The session exists: its id goes with the failure, so the person can open it and say the first thing themselves.
     return done("failed", {
       kind: "failed",
       reason: "failed",
@@ -1189,21 +1049,15 @@ export const startTicketChat = async (
   return done("started", { kind: "started", locationId: deps.locationId, sessionId: made });
 };
 
-/**
- * The itsaplan key file an older version kept (CYC-483): Loop holds the key now. It is removed at start, and `tell` is
- * called only when there was one to remove, so the person is told once.
- */
-export const retireKeyFile = async (path: string, tell: () => void): Promise<boolean> => {
-  try {
-    await rm(path);
-  } catch {
-    return false;
-  }
-  tell();
-  return true;
-};
+export const retireKeyFile = async (path: string, tell: () => void): Promise<boolean> =>
+  rm(path).then(
+    () => {
+      tell();
+      return true;
+    },
+    () => false,
+  );
 
-/** The page asked for the run state: read it, and report only whether Loop answered. */
 export const answerRuns = async (
   feed: { read: () => Promise<LoopRunsAnswer> } | undefined,
   track: (event: "loop_runs_read", props: { result: LoopRunsAnswer["kind"] }) => void,
@@ -1271,59 +1125,38 @@ export const answerStats = async (
   return answer;
 };
 
-/**
- * `owner/name` from a git remote URL (https, ssh or scp form), matching `cloud/loop/src/projects.ts`.
- * Strips scheme, credentials, host and `.git`; returns null when the URL does not look like `owner/name`.
- */
 export const repoDisplayName = (url: string): string | null => {
   const trimmed = url.trim();
   if (trimmed === "" || /^file:\/\//i.test(trimmed)) return null;
-  let rest: string;
-  if (/^[a-z+]+:\/\//i.test(trimmed)) {
-    rest = trimmed.replace(/^[a-z+]+:\/\/(?:[^/@]*@)?[^/]+\//i, "");
-  } else if (/^[^@/\s]+@[^:\s]+:/.test(trimmed)) {
-    rest = trimmed.replace(/^[^@/\s]+@[^:\s]+:/, "");
-  } else {
-    return null;
-  }
+  const rest = /^[a-z+]+:\/\//i.test(trimmed)
+    ? trimmed.replace(/^[a-z+]+:\/\/(?:[^/@]*@)?[^/]+\//i, "")
+    : /^[^@/\s]+@[^:\s]+:/.test(trimmed)
+      ? trimmed.replace(/^[^@/\s]+@[^:\s]+:/, "")
+      : null;
+  if (rest === null) return null;
   const path = rest.replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
   return /^[\w.-]+(?:\/[\w.-]+)+$/.test(path) ? path : null;
 };
 
-const cleanGitEnv = (): NodeJS.ProcessEnv => {
+const runGit = (cwd: string, args: string[]): Promise<string | null> => {
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_COMMON_DIR;
   delete env.GIT_INDEX_FILE;
-  return env;
-};
-
-const runGit = (cwd: string, args: string[]): Promise<string | null> =>
-  new Promise((resolve) => {
-    execFile(
-      "git",
-      ["-C", cwd, ...args],
-      { timeout: 3_000, encoding: "utf8", env: cleanGitEnv() },
-      (error, stdout) => {
-        if (error !== null) return resolve(null);
-        const out = stdout.trim();
-        resolve(out === "" ? null : out);
-      },
+  return new Promise((resolve) => {
+    execFile("git", ["-C", cwd, ...args], { timeout: 3_000, encoding: "utf8", env }, (err, out) =>
+      resolve(err !== null || out.trim() === "" ? null : out.trim()),
     );
   });
+};
 
-/**
- * Reads a local workspace folder's git remote and returns its normalised `owner/name`, or null when it is not a git
- * repository or has no remote (CYC-533). Never returns a path, host or credential.
- */
 export const readWorkspaceRepo = async (cwd: unknown): Promise<string | null> => {
   if (typeof cwd !== "string" || cwd === "" || !isAbsolute(cwd)) return null;
   const origin = await runGit(cwd, ["remote", "get-url", "--", "origin"]);
   if (origin !== null) return repoDisplayName(origin);
-  const remotes = await runGit(cwd, ["remote"]);
-  const first = remotes?.split(/\r?\n/)[0]?.trim();
-  if (first === undefined || first === "") return null;
+  const first = (await runGit(cwd, ["remote"]))?.split(/\r?\n/)[0]?.trim();
+  if (!first) return null;
   const url = await runGit(cwd, ["remote", "get-url", "--", first]);
   return url === null ? null : repoDisplayName(url);
 };

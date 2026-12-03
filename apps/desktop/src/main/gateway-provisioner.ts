@@ -21,40 +21,29 @@ export type GatewayClearReason = "sign_out" | "account_switch";
 type LocationState = "synced" | "syncing" | "offline" | "error" | "unsupported";
 
 export type GatewayProvisionerDeps = {
-  /** The gateway's address (the account's issuer). */
   baseUrl: () => string;
-  /** Obtains an access token scoped to `expectedIssuer` (bound to `account.tokenFor` in main). */
   tokenFor: (expectedIssuer: string) => Promise<string>;
-  /** Who is signed in; undefined when nobody is. */
   accountIdentity: () => { sub: string; email?: string } | undefined;
-  /** Whether the account is reaching the provider (not in its offline grace). */
   isOnline: () => boolean;
-  /** The provider's server said the login is not valid: asks the account to look (`account.renewNow()`). */
   onUnauthorized?: () => void;
   locations: () => ConnectedLocation[];
-  /** Stable per-install identifier so two local installs for the same user do not share one label. */
   localId?: string;
   fetch?: typeof fetch;
   onChange?: (summary: GatewaySyncStatus | undefined) => void;
   track?: Tracker;
   log?: (message: string) => void;
-  /** Per request to the gateway and to a daemon. Default ten seconds. */
   timeoutMs?: number;
-  /** For each location's clearing at a sign-out, so a slow ssh cannot hold it back. Default three seconds. */
   clearTimeoutMs?: number;
 };
 
 const LEGACY_LOCAL_LABEL = "cycle@local";
 
-/** Stable per-install id for the local daemon's gateway token label so two Macs never share `cycle@local`. */
 export const readOrCreateLocalId = async (userData: string): Promise<string> => {
   const path = join(userData, "install-id");
   try {
     const existing = (await readFile(path, "utf8")).trim();
     if (/^[a-zA-Z0-9]{8,}$/.test(existing)) return existing;
-  } catch {
-    // Missing or unreadable; create one below.
-  }
+  } catch {}
   const generated = randomBytes(8).toString("hex");
   try {
     await writeFile(path, `${generated}\n`, { flag: "wx", mode: 0o600 });
@@ -63,14 +52,11 @@ export const readOrCreateLocalId = async (userData: string): Promise<string> => 
     try {
       const raced = (await readFile(path, "utf8")).trim();
       if (/^[a-zA-Z0-9]{8,}$/.test(raced)) return raced;
-    } catch {
-      // Fall back to a deterministic host+path digest if userData is not writable.
-    }
+    } catch {}
     return createHash("sha256").update(`${hostname()}:${userData}`).digest("hex");
   }
 };
 
-/** The environment's label: stable, unique per location (and per install for local), and what the server replaces an older token by. */
 export const labelOf = (
   location: {
     id: string;
@@ -110,7 +96,6 @@ const within = <T>(promise: Promise<T>, ms: number): Promise<T> => {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 };
 
-/** What minting said, as a word: the token is only ever in `minted`. */
 type Minted =
   | { kind: "minted"; id: number; token: string }
   | { kind: "unauthorized" | "offline" | "failed" };
@@ -119,10 +104,8 @@ export class GatewayProvisioner {
   readonly #deps: GatewayProvisionerDeps;
   readonly #fetch: typeof fetch;
   readonly #states = new Map<string, LocationState>();
-  /** What the server holds of this session's minting, to revoke at a sign-out. */
   readonly #minted = new Map<string, { tokenId: number; kind: "local" | "remote" }>();
   readonly #inFlight = new Map<string, Promise<GatewayResult>>();
-  /** `${baseUrl}\0${sub}` keys whose migrated bare `cycle@local` token still needs server-side revocation. */
   readonly #pendingLegacyCleanup = new Set<string>();
 
   constructor(deps: GatewayProvisionerDeps) {
@@ -130,7 +113,6 @@ export class GatewayProvisioner {
     this.#fetch = deps.fetch ?? fetch;
   }
 
-  /** How the credential stands in the connected locations; undefined when there is nothing to say. */
   summary(): GatewaySyncStatus | undefined {
     if (this.#deps.accountIdentity() === undefined) return undefined;
     const states = this.#deps
@@ -153,12 +135,10 @@ export class GatewayProvisioner {
     return out("partial");
   }
 
-  /** A location came up: brought up to date unless it already holds this account's credential. */
   connected(location: ConnectedLocation): Promise<GatewayResult> {
     return this.#sync(location, "connect", false);
   }
 
-  /** Brings one connected location up to date (`force`: mint again even if already synced). */
   syncLocation(
     locationId: string,
     trigger: GatewayTrigger,
@@ -169,14 +149,12 @@ export class GatewayProvisioner {
     return this.#sync(location, trigger, options.force);
   }
 
-  /** Every connected location, now. `force`: mint again even where the daemon already holds this account's. */
   async syncAll(trigger: GatewayTrigger, options: { force: boolean }): Promise<void> {
     await Promise.all(
       this.#deps.locations().map((location) => this.#sync(location, trigger, options.force)),
     );
   }
 
-  /** The person retries: where it is not synced, one more time. */
   async retry(): Promise<void> {
     const locations = this.#deps.locations();
     const todo = locations.filter((location) => this.#states.get(location.id) !== "synced");
@@ -187,10 +165,6 @@ export class GatewayProvisioner {
     );
   }
 
-  /**
-   * The login ends: every connected daemon forgets the credential, and what this session minted is revoked at the
-   * server. Each location has its own short time; a failure is only a word in the report.
-   */
   async clearAll(reason: GatewayClearReason): Promise<void> {
     const baseUrl = trimSlash(this.#deps.baseUrl());
     const locations = this.#deps.locations();
@@ -229,15 +203,12 @@ export class GatewayProvisioner {
     this.#changed();
   }
 
-  // ---- inside ----
-
   #sync(
     location: ConnectedLocation,
     trigger: GatewayTrigger,
     force: boolean,
   ): Promise<GatewayResult> {
     const running = this.#inFlight.get(location.id);
-    // One at a time per location; a sync that is not forced adds nothing to the one that is under way.
     if (running !== undefined && !force) return running;
     const run = (running ?? Promise.resolve())
       .catch(() => undefined)
@@ -295,8 +266,6 @@ export class GatewayProvisioner {
       try {
         const status = await within(location.client.gatewayStatus(), ms);
         if (status.configured && status.baseUrl === baseUrl && status.userId === sub) {
-          // Only migrate local daemons still holding the legacy bare `cycle@local` label; remote daemons may be
-          // shared across desktops with different location ids and must not be re-minted on reconnect.
           const isLegacyLocal = checkLegacyLocal && status.label === LEGACY_LOCAL_LABEL;
           if (isLegacyLocal) this.#pendingLegacyCleanup.add(legacyKey);
           if (!force && !isLegacyLocal) {
@@ -339,7 +308,6 @@ export class GatewayProvisioner {
     if (minted.kind !== "minted") return minted.kind;
     const identity = this.#deps.accountIdentity();
     try {
-      // The login may have ended while the token was being minted: it is not given to a daemon then.
       if (identity?.sub !== sub) throw new Error("the login changed");
       await within(
         location.client.gatewaySet({
@@ -379,7 +347,6 @@ export class GatewayProvisioner {
       return { kind: "minted", id: body.id, token: body.token };
     } catch (error) {
       this.#log(`minting a token failed (${kindOf(error)})`);
-      // Not reachable: the same as the account being offline. Anything else is a failure.
       return {
         kind: error instanceof TypeError || error instanceof DOMException ? "offline" : "failed",
       };
@@ -398,7 +365,6 @@ export class GatewayProvisioner {
       return;
     }
     if (!configured) return;
-    // Re-check before clearing in case the person signed in while `gatewayStatus()` was in flight.
     if (this.#deps.accountIdentity() !== undefined) return;
     const daemonCleared = await this.#clearDaemon(location);
     this.#states.delete(location.id);
@@ -480,24 +446,17 @@ export class GatewayProvisioner {
   }
 }
 
-/** The slice of `Account` that `GatewayProvisioner` binds to in the main process. */
 export type GatewayAccount = Pick<
   Account,
   "client" | "tokenFor" | "identity" | "status" | "renewNow"
 >;
 
-/**
- * Wires `GatewayProvisioner` to `account` in the main process: `baseUrl` follows `account.client().issuer` and
- * every token request goes through `account.tokenFor(expectedIssuer)` so a mismatched target URL fails before any
- * HTTP request is sent.
- */
 export const createGatewayProvisionerForAccount = (
   account: GatewayAccount,
   deps: Omit<
     GatewayProvisionerDeps,
     "baseUrl" | "tokenFor" | "accountIdentity" | "isOnline" | "onUnauthorized"
   > & {
-    /** Override target URL (tests only); still verified against `account.tokenFor(expectedIssuer)`. */
     baseUrl?: () => string;
   },
 ): GatewayProvisioner =>

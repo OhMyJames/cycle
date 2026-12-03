@@ -1,11 +1,9 @@
-// The sessions of each connection: the list (and what in it is worth telling the person), and the sessions being
-// watched, whose conversation main keeps whole so a renderer that reloads is given it.
+import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 import type { SessionRow } from "@cycle/client";
 import {
   type Attention,
-  applyUpdate,
+  applyUpdates,
   attentionOf,
-  type Conversation,
   emptyConversation,
   type SessionEnvironmentSummary,
   type SessionOrigin,
@@ -16,7 +14,6 @@ import {
 import type { Pending, PendingStore } from "./pending.ts";
 import type { Connection, Runtime } from "./runtime.ts";
 
-/** What the main process is told when a session that was changing is in a state that wants the person. */
 export type AttentionNotice = {
   locationId: string;
   locationName: string;
@@ -24,33 +21,223 @@ export type AttentionNotice = {
   kind: Attention;
 };
 
-/** The notices one reading of a location's list produced, told together so that many at once can be one. */
 export type AttentionRound = { locationId: string; notices: AttentionNotice[] };
 
-/** Where the main process is told of sessions that want the person, and of those that no longer do. */
 export type AttentionSink = {
   notify: (round: AttentionRound) => void;
-  /** These sessions left `requires_action` or were opened: what was said of them is taken back. */
   dismiss: (locationId: string, sessionIds: string[]) => void;
 };
 
-/** What main holds for a session being watched, so a renderer that reloads can be given it whole. */
+export type WatchedEntry = { update: SessionUpdate; at?: number };
+
 export type Watched = {
-  conversation: Conversation;
+  entries: WatchedEntry[];
+  replaying: boolean;
   pending: Map<string, Pending>;
-  /** Events sent about this session. The renderer compares it with the snapshot it was given. */
   version: number;
-  /** The Code Mode calls of this session already counted (analytics): a call is counted once, as it begins. */
   codeModeCalls: Set<string>;
 };
 
-/** A session watched from now, before its history has come. */
 export const emptyWatched = (): Watched => ({
-  conversation: { ...emptyConversation(), replaying: true },
+  entries: [],
+  replaying: true,
   pending: new Map(),
   version: 0,
   codeModeCalls: new Set(),
 });
+
+type ChunkDescriptor = {
+  key: string;
+  text: string;
+  build: (text: string) => SessionUpdate;
+};
+
+const MESSAGE_CHUNKS = new Set([
+  "agent_message_chunk",
+  "agent_thought_chunk",
+  "user_message_chunk",
+]);
+
+const chunkOf = (update: unknown): ChunkDescriptor | undefined => {
+  if (typeof update !== "object" || update === null) return undefined;
+  const u = update as Record<string, unknown>;
+  const kind = u.sessionUpdate;
+  if (typeof kind !== "string") return undefined;
+  if (MESSAGE_CHUNKS.has(kind) && typeof u.messageId === "string" && Object.keys(u).length === 3) {
+    const c = u.content as Record<string, unknown> | null | undefined;
+    if (
+      typeof c === "object" &&
+      c !== null &&
+      !Array.isArray(c) &&
+      c.type === "text" &&
+      typeof c.text === "string" &&
+      Object.keys(c).length === 2
+    ) {
+      const messageId = u.messageId;
+      return {
+        key: `${kind}:${messageId}`,
+        text: c.text,
+        build: (text) =>
+          ({ sessionUpdate: kind, messageId, content: { type: "text", text } }) as SessionUpdate,
+      };
+    }
+    return undefined;
+  }
+  if (
+    kind === "tool_call_content_chunk" &&
+    typeof u.toolCallId === "string" &&
+    Object.keys(u).length === 3
+  ) {
+    const outer = u.content as Record<string, unknown> | null | undefined;
+    const inner =
+      typeof outer === "object" && outer !== null && !Array.isArray(outer)
+        ? (outer.content as Record<string, unknown> | null | undefined)
+        : undefined;
+    if (
+      outer?.type === "content" &&
+      Object.keys(outer).length === 2 &&
+      typeof inner === "object" &&
+      inner !== null &&
+      !Array.isArray(inner) &&
+      inner.type === "text" &&
+      typeof inner.text === "string" &&
+      Object.keys(inner).length === 2
+    ) {
+      const toolCallId = u.toolCallId;
+      return {
+        key: `tool:${toolCallId}`,
+        text: inner.text,
+        build: (text) =>
+          ({
+            sessionUpdate: "tool_call_content_chunk",
+            toolCallId,
+            content: { type: "content", content: { type: "text", text } },
+          }) as SessionUpdate,
+      };
+    }
+    return undefined;
+  }
+  if (
+    kind === "_cycle/child_update" &&
+    typeof u.childId === "string" &&
+    Object.keys(u).length === 3
+  ) {
+    const nested = chunkOf(u.update);
+    if (nested === undefined) return undefined;
+    const childId = u.childId;
+    return {
+      key: `child:${childId}:${nested.key}`,
+      text: nested.text,
+      build: (text) =>
+        ({
+          sessionUpdate: "_cycle/child_update",
+          childId,
+          update: nested.build(text),
+        }) as unknown as SessionUpdate,
+    };
+  }
+  return undefined;
+};
+
+const validAt = (at: number | undefined): number | undefined =>
+  at !== undefined && Number.isFinite(at) && at > 0 ? at : undefined;
+
+const appendWatchedEntry = (
+  entries: WatchedEntry[],
+  update: SessionUpdate,
+  at: number | undefined,
+): void => {
+  const cur = chunkOf(update);
+  const last = entries.at(-1);
+  if (cur !== undefined && last !== undefined) {
+    const prev = chunkOf(last.update);
+    if (prev?.key === cur.key) {
+      const tCur = validAt(at);
+      const tLast = validAt(last.at);
+      if (tCur === tLast) {
+        entries[entries.length - 1] = {
+          update: cur.build(prev.text + cur.text),
+          ...(tCur !== undefined ? { at: tCur } : {}),
+        };
+        return;
+      }
+      if (entries.length >= 2 && chunkOf(entries[entries.length - 2]?.update)?.key === cur.key) {
+        const mergedAt = tCur ?? tLast;
+        entries[entries.length - 1] = {
+          update: cur.build(prev.text + cur.text),
+          ...(mergedAt !== undefined ? { at: mergedAt } : {}),
+        };
+        return;
+      }
+    }
+  }
+  entries.push({ update, ...(at !== undefined ? { at } : {}) });
+};
+
+const ORIGIN_ROLES = new Set([
+  "dev",
+  "qa",
+  "review",
+  "research",
+  "research_qa",
+  "triage",
+  "shape",
+  "shape_qa",
+  "graph_planner",
+  "operator",
+]);
+
+const sessionOriginOf = (value: unknown): { origin?: SessionOrigin } => {
+  if (typeof value !== "object" || value === null) return {};
+  const { kind, project, run, role } = value as Record<string, unknown>;
+  if (kind !== "loop") return {};
+  return {
+    origin: {
+      kind: "loop",
+      ...(typeof project === "string" && project.length > 0 ? { project } : {}),
+      ...(typeof run === "string" && run.length > 0 ? { run } : {}),
+      ...(typeof role === "string" && ORIGIN_ROLES.has(role)
+        ? { role: role as NonNullable<SessionOrigin["role"]> }
+        : {}),
+    },
+  };
+};
+
+const worktreeSummaryOf = (value: unknown): { worktree?: WorktreeSummary } => {
+  if (typeof value !== "object" || value === null) return {};
+  const { root, path, branch, managed, setupFailed } = value as Record<string, unknown>;
+  if (typeof root !== "string" || typeof path !== "string") return {};
+  return {
+    worktree: {
+      root,
+      path,
+      managed: managed === true,
+      ...(typeof branch === "string" ? { branch } : {}),
+      ...(typeof setupFailed === "string" ? { setupFailed } : {}),
+    },
+  };
+};
+
+const environmentSummaryOf = (value: unknown): { environment?: SessionEnvironmentSummary } => {
+  if (typeof value !== "object" || value === null) return {};
+  const { id, name, variableNames, secretNames, actions } = value as Record<string, unknown>;
+  if (typeof id !== "string" || typeof name !== "string") return {};
+  const names = Array.isArray(variableNames)
+    ? variableNames.filter((v): v is string => typeof v === "string")
+    : [];
+  const secrets = Array.isArray(secretNames)
+    ? secretNames.filter((v): v is string => typeof v === "string")
+    : [];
+  const shown = Array.isArray(actions)
+    ? actions.flatMap((a): SessionEnvironmentSummary["actions"] => {
+        if (typeof a !== "object" || a === null) return [];
+        const { id: actionId, name: actionName, icon } = a as Record<string, unknown>;
+        if (typeof actionId !== "string" || typeof actionName !== "string") return [];
+        return [{ id: actionId, name: actionName, ...(typeof icon === "string" ? { icon } : {}) }];
+      })
+    : [];
+  return { environment: { id, name, variableNames: names, secretNames: secrets, actions: shown } };
+};
 
 export const sessionSummary = (locationId: string, row: SessionRow): SessionSummary => {
   const meta = (row._meta ?? {}) as Record<string, unknown>;
@@ -87,74 +274,6 @@ export const sessionSummary = (locationId: string, row: SessionRow): SessionSumm
   };
 };
 
-const ORIGIN_ROLES = new Set([
-  "dev",
-  "qa",
-  "review",
-  "research",
-  "research_qa",
-  "triage",
-  "shape",
-  "shape_qa",
-  "graph_planner",
-  "operator",
-]);
-
-/** Who started the session (`_meta["cycle/origin"]`, CYC-534). Anything else is treated as absent. */
-const sessionOriginOf = (value: unknown): { origin?: SessionOrigin } => {
-  if (typeof value !== "object" || value === null) return {};
-  const { kind, project, run, role } = value as Record<string, unknown>;
-  if (kind !== "loop") return {};
-  return {
-    origin: {
-      kind: "loop",
-      ...(typeof project === "string" && project.length > 0 ? { project } : {}),
-      ...(typeof run === "string" && run.length > 0 ? { run } : {}),
-      ...(typeof role === "string" && ORIGIN_ROLES.has(role)
-        ? { role: role as NonNullable<SessionOrigin["role"]> }
-        : {}),
-    },
-  };
-};
-
-/** What a row says of its session's worktree (docs/protocol.md §6 "Worktree"). Anything else is not one. */
-const worktreeSummaryOf = (value: unknown): { worktree?: WorktreeSummary } => {
-  if (typeof value !== "object" || value === null) return {};
-  const { root, path, branch, managed, setupFailed } = value as Record<string, unknown>;
-  if (typeof root !== "string" || typeof path !== "string") return {};
-  return {
-    worktree: {
-      root,
-      path,
-      managed: managed === true,
-      ...(typeof branch === "string" ? { branch } : {}),
-      ...(typeof setupFailed === "string" ? { setupFailed } : {}),
-    },
-  };
-};
-
-/** What a row says of its session's environment (docs/protocol.md §6 "环境"): names only. Anything else is not one. */
-const environmentSummaryOf = (value: unknown): { environment?: SessionEnvironmentSummary } => {
-  if (typeof value !== "object" || value === null) return {};
-  const { id, name, variableNames, secretNames, actions } = value as Record<string, unknown>;
-  if (typeof id !== "string" || typeof name !== "string") return {};
-  const names = Array.isArray(variableNames)
-    ? variableNames.filter((v): v is string => typeof v === "string")
-    : [];
-  const secrets = Array.isArray(secretNames)
-    ? secretNames.filter((v): v is string => typeof v === "string")
-    : [];
-  const shown = Array.isArray(actions)
-    ? actions.flatMap((a): SessionEnvironmentSummary["actions"] => {
-        if (typeof a !== "object" || a === null) return [];
-        const { id: actionId, name: actionName, icon } = a as Record<string, unknown>;
-        if (typeof actionId !== "string" || typeof actionName !== "string") return [];
-        return [{ id: actionId, name: actionName, ...(typeof icon === "string" ? { icon } : {}) }];
-      })
-    : [];
-  return { environment: { id, name, variableNames: names, secretNames: secrets, actions: shown } };
-};
-
 export class SessionWatcher {
   readonly #runtime: Runtime;
   readonly #pending: PendingStore;
@@ -164,11 +283,6 @@ export class SessionWatcher {
     this.#pending = pending;
   }
 
-  /**
-   * Reads the session list and tells the renderer. `afterOutage`: the connection was away, so a session that went from
-   * working to stopped may only have been released while nobody watched, and what finished is old news: only a session
-   * that is asking (and is still asking) is told.
-   */
   async refresh(
     locationId: string,
     connection: Connection,
@@ -181,8 +295,6 @@ export class SessionWatcher {
     for await (const page of connection.client.sessionPages()) {
       pages++;
       for (const row of page.sessions) sessions.push(sessionSummary(locationId, row));
-      // Only preview the first connection. Replacing a known list with a partial one would
-      // briefly hide search results and could misclassify attention on a later page.
       if (
         pages === 1 &&
         page.hasMore &&
@@ -194,10 +306,8 @@ export class SessionWatcher {
         runtime.emit({ type: "sessions", locationId, sessions: [...sessions] });
       }
     }
-    // An answer to an older question, arriving after the answer to a newer one, would put the list back.
     if (asked < connection.applied) return connection.sessions;
     connection.applied = asked;
-    // The location may have been removed while the question was out: its list must not come back.
     if (!runtime.isCurrent(locationId, connection)) return sessions;
     const before = new Map(connection.sessions.map((s) => [s.sessionId, s]));
     const first = !connection.listed;
@@ -210,7 +320,6 @@ export class SessionWatcher {
     return sessions;
   }
 
-  /** What changed since the list before is what the person may want to be told. A hook that fails must not break the list. */
   #tell(
     locationId: string,
     before: ReadonlyMap<string, SessionSummary>,
@@ -222,9 +331,6 @@ export class SessionWatcher {
     const locationName = this.#runtime.nameOf(locationId);
     const notices: AttentionNotice[] = [];
     for (const session of sessions) {
-      // A session enters the list with its first message (docs/protocol.md §6), already at work: after the first list,
-      // one that appears is taken to have been idle, so that one already waiting on the person is told; or, if a turn of
-      // it has ended unseen, to have been running, so that one that has finished by the time it is read is told too.
       const was =
         before.get(session.sessionId) ??
         (first
@@ -240,7 +346,6 @@ export class SessionWatcher {
     }
     if (attention === undefined) return;
     try {
-      // What was said of a session that no longer asks (answered, gone, put away) is taken back.
       const now = new Map(sessions.map((s) => [s.sessionId, s]));
       const cleared = [...before.entries()]
         .filter(([id, was]) => {
@@ -251,12 +356,9 @@ export class SessionWatcher {
         .map(([id]) => id);
       if (cleared.length > 0) attention.dismiss(locationId, cleared);
       if (notices.length > 0) attention.notify({ locationId, notices });
-    } catch {
-      // A notification that cannot be shown is a notification missed, not a list that cannot be read.
-    }
+    } catch {}
   }
 
-  /** Watches a session (once, however many ask at the same time) and gives what main holds of it. */
   async open(locationId: string, sessionId: string): Promise<SessionSnapshot> {
     const connection = this.#runtime.connection(locationId);
     let opening = connection.opening.get(sessionId);
@@ -267,12 +369,9 @@ export class SessionWatcher {
       connection.opening.set(sessionId, opening);
     }
     await opening;
-    // Opened: the person is looking at it, so what was said of it has done its work.
     try {
       this.#runtime.options.attention?.dismiss(locationId, [sessionId]);
-    } catch {
-      // Not worth failing the open.
-    }
+    } catch {}
     const watched = connection.watched.get(sessionId);
     if (watched === undefined) throw new Error("The session is gone");
     this.#runtime.track("session_opened", {
@@ -280,7 +379,7 @@ export class SessionWatcher {
       location: this.#runtime.kindOf(locationId),
     });
     return {
-      conversation: watched.conversation,
+      conversation: applyUpdates({ ...emptyConversation(), replaying: true }, watched.entries),
       permissions: [...watched.pending.values()].map((p) => p.request),
       version: watched.version,
     };
@@ -305,13 +404,16 @@ export class SessionWatcher {
     locationId: string,
     connection: Connection,
     sessionId: string,
-    update: Parameters<typeof applyUpdate>[1],
+    update: SessionUpdate,
     at: number | undefined,
   ): void {
     const watched = connection.watched.get(sessionId);
     if (watched === undefined) return;
     this.#countCodeMode(locationId, watched, update);
-    watched.conversation = applyUpdate(watched.conversation, update, { at });
+    if ((update as { sessionUpdate?: string }).sessionUpdate === "replay_complete") {
+      watched.replaying = false;
+    }
+    appendWatchedEntry(watched.entries, update, at);
     watched.version += 1;
     this.#runtime.emit({
       type: "update",
@@ -323,13 +425,8 @@ export class SessionWatcher {
     });
   }
 
-  /** Code Mode's tool is Claude's "REPL": each call is counted once, when it begins; history read on opening is not use. */
-  #countCodeMode(
-    locationId: string,
-    watched: Watched,
-    update: Parameters<typeof applyUpdate>[1],
-  ): void {
-    if (watched.conversation.replaying) return;
+  #countCodeMode(locationId: string, watched: Watched, update: SessionUpdate): void {
+    if (watched.replaying) return;
     const call = update as {
       sessionUpdate?: string;
       name?: unknown;
@@ -343,23 +440,19 @@ export class SessionWatcher {
     this.#runtime.track("code_mode_used", { location: this.#runtime.kindOf(locationId) });
   }
 
-  /** A watched session's history could not be read on reconnecting: it is not watched, and nothing waits on it. */
   unreadable(connection: Connection, sessionId: string): void {
     if (!connection.watched.has(sessionId)) return;
     this.#pending.release(connection, { sessionId, cancel: true });
     connection.watched.delete(sessionId);
   }
 
-  /** A watched session was deleted elsewhere while the connection was away: nothing is waiting on it any more. */
   gone(locationId: string, connection: Connection, sessionId: string): void {
     if (!connection.watched.has(sessionId)) return;
     this.#pending.release(connection, { sessionId, cancel: true });
     connection.watched.delete(sessionId);
-    // The renderer drops the view (and with it the permission dialogs), the draft and the selection.
     this.#runtime.emit({ type: "session-gone", locationId, sessionId });
   }
 
-  /** The session was deleted from here: it is not watched any more. */
   deleted(connection: Connection, sessionId: string): void {
     this.#pending.release(connection, { sessionId, cancel: false });
     connection.watched.delete(sessionId);

@@ -1,7 +1,3 @@
-// The environments the person defined (docs/desktop.md "环境"): reusable setups of scripts, variables and actions, and
-// the one each workspace starts with. Kept in `environments.json` of the app's data, apart from `settings.json` (whose
-// old `environments` key was the list of locations), with mode 0600: variables can be secrets. Nothing here knows
-// Electron; nothing here logs or reports a name, a value or a command.
 import type { EventName, EventProps } from "@cycle/analytics/events";
 import {
   type Environment,
@@ -17,7 +13,6 @@ import {
 } from "@cycle/ui";
 import { isRecord, jsonFile, KeptEntries } from "./json-file.ts";
 
-/** What the file holds, as this app reads it, and what it does not understand, to be written back as it was. */
 export type EnvironmentsFile = EnvironmentsState;
 
 export type EnvironmentStore = {
@@ -43,7 +38,6 @@ const isSecret = (value: unknown): boolean =>
   typeof value.name === "string" &&
   (value.from === undefined || typeof value.from === "string");
 
-/** One entry of the file as an environment, or undefined when it is not one this app understands. */
 export const environmentOf = (entry: unknown): Environment | undefined => {
   if (!isRecord(entry) || typeof entry.id !== "string" || entry.id === "") return undefined;
   if (typeof entry.name !== "string") return undefined;
@@ -53,7 +47,6 @@ export const environmentOf = (entry: unknown): Environment | undefined => {
     if (!isRecord(v) || typeof v.name !== "string" || typeof v.value !== "string") return undefined;
     variables.push({ name: v.name, value: v.value });
   }
-  // A file from before secrets has none.
   if (
     entry.secrets !== undefined &&
     !(Array.isArray(entry.secrets) && entry.secrets.every(isSecret))
@@ -92,17 +85,10 @@ export const environmentOf = (entry: unknown): Environment | undefined => {
   };
 };
 
-/**
- * The file, written whole and renamed into place, mode 0600. What this version does not understand is not shown and not
- * lost: an entry it cannot read, the fields it does not know of in one it can, a default that is not an id, and any
- * other key of the file are written back as they were. A file that is not JSON is kept beside, and the app starts
- * without environments.
- */
 export const fileEnvironments = (path: string): EnvironmentStore => {
   const file = jsonFile(path, { mode: 0o600 });
   const entries = new KeptEntries({ parse: environmentOf, idOf: (e: Environment) => e.id });
   let rest: Record<string, unknown> = {};
-  /** The defaults as they were in the file, with what is not an id among them. */
   let rawDefaults: Record<string, unknown> = {};
   return {
     async load() {
@@ -124,7 +110,6 @@ export const fileEnvironments = (path: string): EnvironmentStore => {
     async save(state) {
       const defaults: Record<string, unknown> = {};
       for (const [locationId, folders] of Object.entries(rawDefaults)) {
-        // What was there and is not a map of ids: kept as it was, unless the person set one for that location now.
         if (!isRecord(folders)) {
           if (state.defaults[locationId] === undefined) defaults[locationId] = folders;
           continue;
@@ -139,7 +124,6 @@ export const fileEnvironments = (path: string): EnvironmentStore => {
         const merged = { ...before, ...folders };
         if (Object.keys(merged).length > 0) defaults[locationId] = merged;
       }
-      // Remembered once the file has it: a write that fails leaves what the file still holds to compare with.
       const written = entries.write(state.environments);
       await file.write({ ...rest, environments: written.entries, defaults });
       written.commit();
@@ -148,7 +132,6 @@ export const fileEnvironments = (path: string): EnvironmentStore => {
   };
 };
 
-/** For tests, and for an app run without a data directory: kept for as long as it runs. */
 export const memoryEnvironments = (initial?: EnvironmentsFile): EnvironmentStore => {
   let state: EnvironmentsFile = structuredClone(initial ?? { environments: [], defaults: {} });
   return {
@@ -161,10 +144,6 @@ export const memoryEnvironments = (initial?: EnvironmentsFile): EnvironmentStore
 
 type Track = <N extends EventName>(name: N, props: EventProps<N>) => void;
 
-/**
- * The environments as the page asks for them: read once, changed one at a time, each change written before it is
- * answered. A default that names an environment that is not there is not one: it is left out of what the page sees.
- */
 export class Environments {
   readonly #store: EnvironmentStore;
   readonly #track: Track;
@@ -184,7 +163,6 @@ export class Environments {
     return this.#state;
   }
 
-  /** Changes run one after another, each from what the one before left. */
   #change<T>(change: (state: EnvironmentsFile) => Promise<T>): Promise<T> {
     const run = this.#queue.then(
       async () => change(await this.#read()),
@@ -198,11 +176,6 @@ export class Environments {
     return shown(await this.#read());
   }
 
-  /**
-   * The environment as a session is sent it; or why it cannot be: there is none of that id (`missing`), or it does not
-   * pass the daemon's rules (`needs_fix`, with its name: the file was written by hand or by another version; Settings
-   * says what to fix). `invalid_environment` is the daemon's own word, for one it could not read.
-   */
   async snapshot(environmentId: string): Promise<Environment | { problem: EnvironmentRefusal }> {
     const found = (await this.#read()).environments.find((e) => e.id === environmentId);
     if (found === undefined) return { problem: { reason: "missing" } };
@@ -292,10 +265,6 @@ export class Environments {
   }
 }
 
-/**
- * The defaults under their workspace's key (`/repo/` is `/repo`): what an older version kept under another form of the
- * same folder is that folder's, unless the folder's own form has one.
- */
 const keyedByWorkspace = (state: EnvironmentsFile): EnvironmentsFile => {
   const defaults: EnvironmentsState["defaults"] = {};
   for (const [locationId, folders] of Object.entries(state.defaults)) {
@@ -314,7 +283,6 @@ const withoutEmpty = (defaults: EnvironmentsState["defaults"]): EnvironmentsStat
     Object.entries(defaults).filter(([, folders]) => Object.keys(folders).length > 0),
   );
 
-/** What the page is given: the defaults that name an environment that is there. */
 const shown = (state: EnvironmentsFile): EnvironmentsState => {
   const ids = new Set(state.environments.map((e) => e.id));
   const defaults: EnvironmentsState["defaults"] = {};

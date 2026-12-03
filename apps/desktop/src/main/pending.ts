@@ -1,5 +1,3 @@
-// What the agents ask the person and are waiting on: permission requests and forms. Each is held on its session
-// (`Watched.pending`, so a renderer that reloads is given it) and indexed by its key, so an answer finds it at once.
 import { randomUUID } from "node:crypto";
 import type { ElicitationAnswer, PermissionAnswer } from "@cycle/client";
 import type { PermissionRequest } from "@cycle/ui";
@@ -8,16 +6,12 @@ import { emptyWatched, type Watched } from "./watcher.ts";
 
 export type Pending = {
   request: PermissionRequest;
-  /** The daemon's id for it, when it said (an older daemon does not). */
   requestId: string | undefined;
   answer: (answer: PermissionAnswer) => void;
-  /** A form's own answer; `answer` then only dismisses it. */
   answerForm?: (answer: ElicitationAnswer) => void;
-  /** Asked before the connection was lost and not asked again since: the daemon may have had it answered elsewhere. */
   stale: boolean;
 };
 
-/** Where a request waiting for an answer is held. */
 type PendingAt = {
   locationId: string;
   sessionId: string;
@@ -25,26 +19,22 @@ type PendingAt = {
   watched: Watched;
 };
 
-/** The sub-agent that asks, when one does: the daemon says so in `_meta["cycle/subagentId"]` (docs/protocol.md §9). */
 const subagentOf = (request: Record<string, unknown>): { subagentId?: string } => {
   const meta = request._meta as Record<string, unknown> | null | undefined;
   const id = meta?.["cycle/subagentId"];
   return typeof id === "string" && id !== "" ? { subagentId: id } : {};
 };
 
-/** What the store needs of the runtime: to tell the page, to report, and which connection is a location's now. */
 export type PendingRuntime = Pick<Runtime, "emit" | "track" | "isCurrent">;
 
 export class PendingStore {
   readonly #runtime: PendingRuntime;
-  /** Every request waiting for an answer, by its key: what the sessions' `pending` hold, across connections. */
   readonly #byKey = new Map<string, PendingAt>();
 
   constructor(runtime: PendingRuntime) {
     this.#runtime = runtime;
   }
 
-  /** The agent asks for permission. Held until the person answers, or something closes it without an answer. */
   ask(
     locationId: string,
     connection: Connection,
@@ -60,13 +50,10 @@ export class PendingStore {
     return new Promise<PermissionAnswer>((resolve) => {
       let watched = connection.watched.get(sessionId);
       if (watched === undefined) {
-        // Asked about a session not open here: nobody can answer it yet. Let the daemon ask again
-        // when it is, rather than answering for the user.
         watched = emptyWatched();
         connection.watched.set(sessionId, watched);
       }
       const old = watched.pending.get(key);
-      // The daemon asks again after a reconnect: the request is the same, the answer goes to the new ask.
       old?.answer({ outcome: "cancelled" });
       const built: PermissionRequest = {
         key,
@@ -85,7 +72,6 @@ export class PendingStore {
         ...(form !== undefined ? { answerForm: form.resolve } : {}),
         stale: false,
       });
-      // A connection replaced since cannot be answered on: its late ask must not hide the current one's.
       if (this.#runtime.isCurrent(locationId, connection))
         this.#byKey.set(key, { locationId, sessionId, connection, watched });
       if (old === undefined) {
@@ -95,10 +81,6 @@ export class PendingStore {
     });
   }
 
-  /**
-   * The agent asks for answers (`elicitation/create`). Held like a permission request, so the card, a reload and the
-   * daemon asking again after a reconnect work the same; anything that closes a request without an answer dismisses it.
-   */
   askForm(
     locationId: string,
     connection: Connection,
@@ -122,12 +104,9 @@ export class PendingStore {
     const found = this.#find(key);
     if (found?.pending.answerForm === undefined) return;
     const { locationId, sessionId, watched, pending } = found;
-    // Only the fields the form asked for go on.
     const checked = formAnswerOf(answer, fieldsAsked(pending.request.form?.schema));
     pending.answerForm?.(checked);
-    // The request that holds the form is settled too: it was answered, nothing waits on it.
     pending.answer({ outcome: "cancelled" });
-    // What was done with it, never what was written in it.
     this.#runtime.track("form_answered", {
       outcome:
         checked.action === "accept"
@@ -143,7 +122,6 @@ export class PendingStore {
     const found = this.#find(key);
     if (found === undefined) return;
     const { locationId, sessionId, watched, pending } = found;
-    // A form is answered with `answerForm`; here it can only be dismissed.
     if (pending.answerForm !== undefined) {
       if (optionId === "cancelled") await this.answerForm(key, { action: "cancel" });
       return;
@@ -151,7 +129,6 @@ export class PendingStore {
     pending.answer(
       optionId === "cancelled" ? { outcome: "cancelled" } : { outcome: "selected", optionId },
     );
-    // Which kind of answer (ACP names them allow_once, allow_always, reject_once, reject_always), never what was asked.
     const kind =
       optionId === "cancelled"
         ? "cancelled"
@@ -163,7 +140,6 @@ export class PendingStore {
         : kind === "cancelled"
           ? "cancelled"
           : undefined;
-    // An answer that is none of these (an option of a kind this does not know) is not counted as another.
     if (outcome !== undefined)
       this.#runtime.track("permission_answered", {
         outcome,
@@ -173,7 +149,6 @@ export class PendingStore {
     this.#close(locationId, sessionId, watched, key);
   }
 
-  /** Answered somewhere else. Free this client's request, and close the dialog. */
   resolved(locationId: string, connection: Connection, sessionId: string, requestId: string) {
     const watched = connection.watched.get(sessionId);
     const key = `${locationId}:${sessionId}:${requestId}`;
@@ -183,11 +158,6 @@ export class PendingStore {
     this.#close(locationId, sessionId, watched, key);
   }
 
-  /**
-   * A session was attached again and the daemon said which requests it still waits on (asking each again). One this
-   * client had from before the loss and is not among them was answered by another client while it was away: its card
-   * is closed. One asked since the loss is not touched, nor is any when the daemon does not say.
-   */
   dropStale(
     locationId: string,
     connection: Connection,
@@ -204,16 +174,11 @@ export class PendingStore {
     }
   }
 
-  /** The connection was lost: everything it was asked may be answered elsewhere before it is back. */
   markStale(connection: Connection): void {
     for (const watched of connection.watched.values())
       for (const pending of watched.pending.values()) pending.stale = true;
   }
 
-  /**
-   * What a connection, or one session of it, held is no longer held: forgotten, and with `cancel` answered cancelled
-   * first, so nothing waits on it. The caller drops the session or the connection itself.
-   */
   release(connection: Connection, { sessionId, cancel }: { sessionId?: string; cancel: boolean }) {
     const sessions =
       sessionId === undefined
@@ -222,16 +187,11 @@ export class PendingStore {
     for (const watched of sessions) {
       for (const [key, pending] of watched?.pending ?? []) {
         if (cancel) pending.answer({ outcome: "cancelled" });
-        // The same key may be asked again on the connection that replaced this one: that entry is not this one's.
         if (this.#byKey.get(key)?.connection === connection) this.#byKey.delete(key);
       }
     }
   }
 
-  /**
-   * The request waiting under `key`, if it still is: the index is checked against what holds the request, so a
-   * connection that was replaced or a session no longer watched never answers.
-   */
   #find(key: string): (PendingAt & { pending: Pending }) | undefined {
     const at = this.#byKey.get(key);
     if (at === undefined) return undefined;
@@ -261,10 +221,6 @@ export class PendingStore {
   }
 }
 
-/**
- * A form's answer as the page sent it, checked: the page is not trusted with what goes to the agent. Only `accept`
- * carries content, and only text, numbers, yes/no and lists of text; anything else is a dismissal.
- */
 export const formAnswerOf = (answer: unknown, asked?: ReadonlySet<string>): ElicitationAnswer => {
   const given = (answer ?? {}) as { action?: unknown; content?: unknown };
   if (given.action === "decline") return { action: "decline" };
@@ -281,7 +237,6 @@ export const formAnswerOf = (answer: unknown, asked?: ReadonlySet<string>): Elic
   return { action: "accept", content };
 };
 
-/** The fields a form's schema asks for: its `properties`. */
 const fieldsAsked = (schema: unknown): ReadonlySet<string> => {
   const properties = (schema as { properties?: unknown } | null | undefined)?.properties;
   return new Set(

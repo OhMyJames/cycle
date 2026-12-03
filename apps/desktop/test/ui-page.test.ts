@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import type { InterfaceState } from "@cycle/ui";
 import { createPageSwitch } from "../src/main/ui-page.ts";
 import { createUiStore } from "../src/main/ui-store.ts";
+import { CONTRACT_MAJOR } from "../src/shared/contract.ts";
 import { makeBundle, verifyTest } from "./ui-fixture.ts";
 
 const BUNDLED = "file:///app/renderer/index.html";
@@ -21,7 +22,7 @@ const setup = (options: { failLoad?: (url: string) => boolean; bundledVersion?: 
     root: join(dir, "ui"),
     verify: verifyTest,
     bundledVersion: options.bundledVersion ?? 0,
-    contract: 2,
+    contract: CONTRACT_MAJOR,
   });
   const loads: string[] = [];
   const emitted: InterfaceState[] = [];

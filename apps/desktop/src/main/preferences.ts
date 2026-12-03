@@ -1,7 +1,3 @@
-// How the app looks and reads, as the person chose: light or dark, the language, and whether the agent suggests what to
-// say next. Kept in a file of the app's own data, apart from the locations (settings.json): a file that cannot be
-// read costs a choice of colours, not the list of machines. Nothing here knows Electron: what applies a theme is handed in.
-
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { agentOf, type EventName, type EventProps } from "@cycle/analytics/events";
@@ -29,7 +25,6 @@ const isTheme = (value: unknown): value is ThemeChoice =>
 const isLanguage = (value: unknown): value is LanguageChoice =>
   (LANGUAGE_CHOICES as readonly unknown[]).includes(value);
 
-/** What is understood of what was read or asked: a value that is not one of the choices is not taken. */
 export const preferencesOf = (value: unknown): Partial<Preferences> => {
   if (typeof value !== "object" || value === null) return {};
   const {
@@ -65,17 +60,9 @@ export type PreferencesStore = {
   save(preferences: Preferences): Promise<void>;
 };
 
-/**
- * Preferences in a JSON file, written whole and renamed into place. A file that is missing or cannot be read gives the
- * defaults (follow the system), and so does a value this version does not know (a language a newer one added): the app
- * opens either way. What the file holds besides is written back as it was.
- */
 export const filePreferencesStore = (path: string): PreferencesStore => {
   let rest: Record<string, unknown> = {};
-  // A choice the file held that this version does not know (a language a newer one added): written back for as long
-  // as the person leaves that choice on following the system here.
   let unknown: Partial<Record<keyof Preferences, unknown>> = {};
-  // One save at a time: two at once would write the same temporary file.
   let saving: Promise<void> = Promise.resolve();
   const write = async (preferences: Preferences): Promise<void> => {
     await mkdir(dirname(path), { recursive: true });
@@ -122,16 +109,12 @@ export const filePreferencesStore = (path: string): PreferencesStore => {
 
 export type PreferencesControl = {
   state(): PreferencesState;
-  /** Takes what is understood of `change`, keeps it, applies it. What is not one of the choices changes nothing. */
   set(change: unknown): Promise<PreferencesState>;
 };
 
-/** The preferences of one run of the app: read once, applied at once (before a window is made), then as they change. */
 export const startPreferences = async (options: {
   store: PreferencesStore;
-  /** The system's locale, read when asked: `system` follows it. */
   systemLanguage: () => string;
-  /** Makes the whole window light, dark, or as the system is. */
   applyTheme: (theme: ThemeChoice) => void;
   track?: <N extends EventName>(name: N, props: EventProps<N>) => void;
 }): Promise<PreferencesControl> => {
@@ -159,7 +142,6 @@ export const startPreferences = async (options: {
     )
       return state();
     const was = current.worktreeAgents;
-    // Kept first: if it cannot be, nothing changes and the person is told, instead of a look that is gone at the next start.
     await options.store.save(next);
     current = next;
     if (theme) {
@@ -180,7 +162,6 @@ export const startPreferences = async (options: {
         enabled: next.loopNotifications,
       });
     if (worktrees) {
-      // One event for each agent whose default changed: which agent, and on or off, never anything else.
       for (const agent of new Set([...was, ...next.worktreeAgents])) {
         if (was.includes(agent) !== next.worktreeAgents.includes(agent))
           options.track?.("worktree_default_toggled", {
@@ -194,7 +175,6 @@ export const startPreferences = async (options: {
   return {
     state,
     set(change) {
-      // One at a time: a change made while another is being kept starts from what that one came to, not from before it.
       const done = changing.then(
         () => apply(change),
         () => apply(change),
@@ -205,7 +185,6 @@ export const startPreferences = async (options: {
   };
 };
 
-/** Preferences that are kept nowhere: a test, or a run that was given none. */
 export const memoryPreferencesStore = (): PreferencesStore => {
   let kept = { ...DEFAULT_PREFERENCES };
   return {

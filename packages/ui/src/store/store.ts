@@ -131,6 +131,7 @@ export class AppStore extends StoreBase {
     clearTimeout(this.#updateCheckTimer);
     // A check still out is not waited for: whatever it brings is dropped.
     this.#updateEpoch += 1;
+    this.#sessions.stop();
     this.#stop?.();
   }
 
@@ -275,6 +276,21 @@ export class AppStore extends StoreBase {
         return;
       case "update":
         if (this.#sessions.onEvent(event)) this.#locations.sessionUpdated(event);
+        return;
+      case "updates":
+        if (this.#sessions.onEvent(event)) {
+          for (const r of event.updates) {
+            if ((r.update as { sessionUpdate?: string }).sessionUpdate === "config_option_update") {
+              this.#locations.sessionUpdated({
+                type: "update",
+                locationId: event.locationId,
+                sessionId: event.sessionId,
+                update: r.update,
+                version: event.version,
+              });
+            }
+          }
+        }
         return;
       case "permission":
       case "permission-closed":

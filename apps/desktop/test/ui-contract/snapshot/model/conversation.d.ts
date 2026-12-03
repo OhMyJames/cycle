@@ -208,6 +208,10 @@ export declare const applyUpdate: (c: Conversation, update: SessionUpdate, recor
     at?: number | undefined;
 }) => Conversation;
 export declare const reduce: (updates: SessionUpdate[], from?: Conversation) => Conversation;
+export declare const applyUpdates: (from: Conversation, records: readonly {
+    update: SessionUpdate;
+    at?: number | undefined;
+}[]) => Conversation;
 export declare const canPrompt: (c: Conversation) => boolean;
 export declare const textOf: (blocks: Block[]) => string;
 export {};

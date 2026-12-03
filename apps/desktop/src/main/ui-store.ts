@@ -1,6 +1,3 @@
-// The interface bundles on this computer: `<root>/<uiVersion>/` for each one taken, and `<root>/state.json` for which is
-// in use. A bundle is a folder of the page's files and the manifest and signature it came with; it is checked again each
-// time it is chosen, so what runs is what was signed, whatever happened to the disk since (shared/ui-bundle.ts).
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseManifest, type UiManifest } from "../shared/ui-bundle.ts";
@@ -10,30 +7,22 @@ export const MANIFEST_FILE = "manifest.json";
 export const SIGNATURE_FILE = "manifest.sig";
 
 export type UiState = {
-  /** In use next: the folder `<root>/<current>`. */
   current?: number;
-  /** The one before it, to fall back to. */
   previous?: number;
-  /** The highest version seen, so an older signed bundle cannot be put back. */
   floor: number;
-  /** Bundles that did not start or did not check out; never chosen again. */
   bad: number[];
 };
 
 export type Page = { kind: "bundled" } | { kind: "ui"; uiVersion: number; dir: string };
 
-/** `transient`: the disk failed, not the bundle: asking again may work. */
 export type InstallResult =
   | { ok: true; uiVersion: number }
   | { ok: false; reason: string; transient?: true };
 
 export type UiStoreDeps = {
   root: string;
-  /** Whether this signature of these bytes is by a key the app trusts. */
   verify: (bytes: Uint8Array, signature: string, keyId: string) => boolean;
-  /** The version of the page the app was built with: nothing at or below it is taken. */
   bundledVersion: number;
-  /** This app's contract major: a bundle made for another major is not used (shared/contract.ts). */
   contract: number;
   now?: () => number;
   log?: (message: string) => void;
@@ -48,7 +37,6 @@ export const createUiStore = (deps: UiStoreDeps) => {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? (() => {});
   const statePath = join(root, "state.json");
-  // The bundle the window is showing: its folder is not removed under it, whatever is installed meanwhile.
   let inUse: () => number | undefined = () => undefined;
 
   const readState = async (): Promise<UiState> => {
@@ -76,7 +64,6 @@ export const createUiStore = (deps: UiStoreDeps) => {
     await rename(tmp, statePath);
   };
 
-  /** Every file under `dir` by relative path; a link or anything else that is not a plain file or folder is an error. */
   const listFiles = async (dir: string, prefix = ""): Promise<string[]> => {
     const out: string[] = [];
     for (const name of await readdir(join(dir, prefix))) {
@@ -89,7 +76,6 @@ export const createUiStore = (deps: UiStoreDeps) => {
     return out;
   };
 
-  /** The manifest of the bundle in `dir` when its signature holds and its files are exactly the ones it lists. */
   const verifyDir = async (dir: string): Promise<{ manifest: UiManifest } | { reason: string }> => {
     try {
       const bytes = await readFile(join(dir, MANIFEST_FILE));
@@ -130,7 +116,6 @@ export const createUiStore = (deps: UiStoreDeps) => {
     });
   };
 
-  /** Where the page is loaded from: the newest bundle that checks out, else the page the app was built with. */
   const selectPage = async (): Promise<Page> => {
     for (let attempt = 0; attempt < 3; attempt++) {
       const state = await readState();
@@ -159,7 +144,6 @@ export const createUiStore = (deps: UiStoreDeps) => {
     return { kind: "bundled" };
   };
 
-  /** Takes the bundle unpacked in `staging`, if the manifest and signature given are for exactly it. */
   const install = async (
     staging: string,
     manifestBytes: Uint8Array,
@@ -200,7 +184,6 @@ export const createUiStore = (deps: UiStoreDeps) => {
     }
   };
 
-  /** Removes the bundles that are neither in use nor the fallback, and staging folders that were left behind. */
   const cleanup = async (): Promise<void> => {
     const state = await readState();
     const keep = new Set(
@@ -217,7 +200,6 @@ export const createUiStore = (deps: UiStoreDeps) => {
     }
   };
 
-  /** A new empty folder to unpack a bundle into. */
   const newStaging = async (uiVersion: number): Promise<string> => {
     const dir = join(root, `${STAGING_PREFIX}${uiVersion}-${process.pid}-${now()}`);
     await mkdir(dir, { recursive: true });
@@ -225,7 +207,6 @@ export const createUiStore = (deps: UiStoreDeps) => {
   };
 
   return {
-    /** Says which bundle the window shows, asked again at each cleanup. */
     showing: (fn: () => number | undefined): void => {
       inUse = fn;
     },

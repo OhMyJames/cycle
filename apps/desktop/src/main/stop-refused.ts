@@ -1,7 +1,3 @@
-// `cycle stop` does not stop a daemon whose sessions are working (exit 4) and lists them. The update swaps the app under
-// that daemon, so it cannot go on; what the person is told is which sessions are in the way, not the command's own failure.
-
-/** The message for a `cycle stop` that refused, or undefined when it failed for another reason. */
 export const stopRefusal = (error: unknown): string | undefined => {
   const failed = error as { code?: unknown; stdout?: unknown };
   if (failed?.code !== 4) return undefined;

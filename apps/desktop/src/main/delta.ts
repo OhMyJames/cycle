@@ -1,17 +1,3 @@
-// Updating by the difference: the new bundle is assembled from the files the installed one already
-// has and, from the release's archive, only the files that changed, which are fetched with HTTP Range
-// requests (GitHub serves them) without downloading the rest of the archive.
-//
-// What is trusted is the release's file table (`ReleaseManifest.tree`), not the archive's bytes: every
-// file that goes into the new bundle, copied or fetched, is hashed and must equal the table's SHA-256,
-// and the bundle's shape (the files, links, folders and modes) must equal the table exactly. Anything
-// that does not hold throws, and the updater then downloads the whole archive instead.
-//
-// A big file that changed is fetched by its blocks where the release has a block pack (`BlockPack`): the blocks the
-// installed file already has are copied from it, and only the others are fetched from the pack. A signed binary
-// changes only at its end on a new release (its signature, which carries the time it was made), so this is what keeps
-// an update of Electron and the agents' binaries small. Every block is checked against its SHA-256, and the file as a
-// whole against the table's, as any other file.
 import { createHash } from "node:crypto";
 import { constants, createReadStream, createWriteStream } from "node:fs";
 import {
@@ -41,14 +27,10 @@ import {
 } from "../shared/zip.ts";
 import { MAC_BUNDLE } from "./layout.ts";
 
-/** Not an error: the difference is not worth fetching, so the whole archive should be. */
 export class DeltaDeclined extends Error {}
 
-/** More than this share of the archive to fetch, and fetching all of it in one piece is the better way. */
 const WORTH_IT = 0.8;
-/** The room a local header's extra field may take beyond the central directory's name length. */
 const HEADER_ROOM = 1024;
-/** Files this small, close to each other in the archive, are fetched in one request. */
 const SMALL = 1 << 20;
 const GAP = 64 << 10;
 const GROUP_MAX = 16 << 20;
@@ -60,10 +42,6 @@ const hashOf = async (path: string): Promise<string> => {
   return hash.digest("hex");
 };
 
-/**
- * At most `limit` of these at a time. The first failure stops the rest: `stop` is called at once (to
- * abort what is in flight), and it is thrown when the running ones have ended.
- */
 const pool = async <T>(
   items: readonly T[],
   limit: number,
@@ -91,10 +69,6 @@ const pool = async <T>(
   if (failed) throw failure;
 };
 
-/**
- * The table of the bundle at `root`, as the release script writes it: links are read, not followed,
- * and the files are hashed. Entries come in an order where a folder precedes what is in it.
- */
 export const scanBundle = async (root: string): Promise<TreeEntry[]> => {
   const found: TreeEntry[] = [];
   const visit = async (relative: string): Promise<void> => {
@@ -122,10 +96,6 @@ export const scanBundle = async (root: string): Promise<TreeEntry[]> => {
   return found;
 };
 
-/**
- * Writes the block pack of a bundle to `out`: every file of the table larger than one block, cut into blocks of
- * `blockSize`, each deflated on its own. What it returns is the pack as the manifest lists it (but for its name).
- */
 export const packBundle = async (
   root: string,
   tree: readonly TreeEntry[],
@@ -167,7 +137,6 @@ export const packBundle = async (
   return { size: offset, blockSize, files };
 };
 
-/** The SHA-256 of each block of a file on disk, to the first block that has it; nothing for a file that cannot be read. */
 const blocksOf = async (path: string, blockSize: number): Promise<Map<string, number>> => {
   const found = new Map<string, number>();
   const stat = await lstat(path).catch(() => undefined);
@@ -184,18 +153,15 @@ const blocksOf = async (path: string, blockSize: number): Promise<Map<string, nu
       if (bytesRead < blockSize) break;
     }
   } catch {
-    // What could be read is what can be taken.
   } finally {
     await file.close().catch(() => {});
   }
   return found;
 };
 
-/** Reads a stream of chunks as a sequence of bytes: to skip, to read a few, to hand on a stretch. */
 class ByteReader {
   readonly #chunks: AsyncIterator<Uint8Array>;
   #chunk: Uint8Array = new Uint8Array(0);
-  /** How many bytes have been taken from the front so far. */
   position = 0;
   readonly #onRead: (bytes: number) => void;
 
@@ -257,19 +223,13 @@ class ByteReader {
 }
 
 export type DeltaOptions = {
-  /** The installed bundle, `Cycle.app`. */
   installed: string;
-  /** Where the new bundle is made: it is `<into>/Cycle.app`. */
   into: string;
-  /** The release's archive, and its size (the manifest's). */
   archiveUrl: string;
   archiveSize: number;
   tree: readonly TreeEntry[];
-  /** The release's block pack, where it has one, and where it is. */
   pack?: (BlockPack & { url: string }) | undefined;
-  /** A GET that follows redirects and throws for a network that limits requests. */
   get: (url: string, headers: Record<string, string>, signal: AbortSignal) => Promise<Response>;
-  /** Called once what has to be fetched is known; `total` is a count of bytes to be read from the network. */
   onPlan: (total: number) => void;
   onProgress: (received: number, total: number) => void;
   log?: ((message: string) => void) | undefined;
@@ -280,15 +240,12 @@ export type DeltaResult = {
   fetched: number;
   reused: number;
   changed: number;
-  /** Of the changed files, those made by their blocks, and how many of their blocks were copied from the installed one. */
   byBlocks: number;
   blocksReused: number;
 };
 
-/** A changed file made by its blocks: which to copy from the installed file, and which to fetch from the pack. */
 type BlockPlan = {
   entry: TreeEntry & { kind: "file" };
-  /** For each block of the new file, the index of the same block in the installed file, or undefined to fetch it. */
   from: (number | undefined)[];
   blocks: readonly Block[];
 };
@@ -298,10 +255,8 @@ type BlockGroup = { start: number; end: number; items: Fetch[] };
 type Wanted = { entry: TreeEntry & { kind: "file" }; zip: ZipEntry };
 type Group = { start: number; end: number; items: Wanted[] };
 
-/** What a bundle's entry is called in the archive: the bundle's own folder is its first part. */
 const entryName = (path: string): string => `${MAC_BUNDLE}/${path}`;
 
-/** An asset of the release that is read by ranges: the archive, or the block pack. */
 type Source = { url: string; size: number };
 
 const rangeOf = async (
@@ -349,7 +304,6 @@ const bodyOf = async (
   return bytes;
 };
 
-/** The archive's directory, read from the end of the archive with one or two requests. */
 const readDirectory = async (
   options: DeltaOptions,
   signal: AbortSignal,
@@ -377,12 +331,10 @@ const readDirectory = async (
   return parseDirectory(directory, end.entries);
 };
 
-/** Wanted files, in the order they sit in the archive, as the requests that fetch them. */
 const grouped = (wanted: Wanted[], archiveSize: number): Group[] => {
   const sorted = [...wanted].sort((a, b) => a.zip.offset - b.zip.offset);
   const groups: Group[] = [];
   for (const item of sorted) {
-    // Everything of the entry is within its header, the room for an extra field, and its data.
     const end = Math.min(
       archiveSize - 1,
       item.zip.offset + LOCAL_HEADER + item.zip.nameLength + HEADER_ROOM + item.zip.csize - 1,
@@ -402,17 +354,14 @@ const grouped = (wanted: Wanted[], archiveSize: number): Group[] => {
   return groups;
 };
 
-/** Makes the new bundle. Throws `DeltaDeclined` when fetching the difference is not worth it. */
 export const assembleDelta = async (options: DeltaOptions): Promise<DeltaResult> => {
   const { installed, tree } = options;
   const app = join(options.into, MAC_BUNDLE);
-  // Aborted when one of the parallel parts fails, so that a big file in flight is not read to its end.
   const abort = new AbortController();
   const { signal } = abort;
   await rm(app, { recursive: true, force: true });
   await mkdir(app, { recursive: true });
 
-  // The folders and links, and every file the installed bundle already has (hashed where it is used).
   const files = tree.filter(
     (entry): entry is TreeEntry & { kind: "file" } => entry.kind === "file",
   );
@@ -425,10 +374,8 @@ export const assembleDelta = async (options: DeltaOptions): Promise<DeltaResult>
   await pool(files, PARALLEL, async (entry) => {
     const from = join(installed, entry.path);
     const to = join(app, entry.path);
-    // lstat: a link in the installed bundle is not a file to take, whatever it points at.
     const stat = await lstat(from).catch(() => undefined);
     if (stat?.isFile() === true && stat.size === entry.size) {
-      // A file that cannot be read, or that changed while it was, is one to fetch, not a reason to give up.
       const taken = await copyFile(from, to, constants.COPYFILE_FICLONE)
         .then(() => hashOf(to))
         .then((hash) => hash === entry.sha256)
@@ -443,7 +390,6 @@ export const assembleDelta = async (options: DeltaOptions): Promise<DeltaResult>
     missing.push(entry);
   });
 
-  // The changed files the pack has, by their blocks where the installed file has some of them; the rest whole.
   const { pack } = options;
   const plans: BlockPlan[] = [];
   const whole: (TreeEntry & { kind: "file" })[] = [];
@@ -460,7 +406,6 @@ export const assembleDelta = async (options: DeltaOptions): Promise<DeltaResult>
       else plans.push({ entry, from, blocks });
     });
 
-  // Where the rest is in the archive.
   const directory =
     whole.length > 0 ? await readDirectory(options, signal) : new Map<string, ZipEntry>();
   const wanted: Wanted[] = whole.map((entry) => {
@@ -481,7 +426,6 @@ export const assembleDelta = async (options: DeltaOptions): Promise<DeltaResult>
     throw new DeltaDeclined(`fetching the difference (${total} bytes) is not worth it`);
   options.onPlan(total);
 
-  // The blocks the installed files have, in place before the others arrive.
   let blocksReused = 0;
   await pool(plans, PARALLEL, async (plan) => {
     blocksReused += await copyBlocks(plan, installed, app, pack as BlockPack);
@@ -527,7 +471,6 @@ export const assembleDelta = async (options: DeltaOptions): Promise<DeltaResult>
   );
   options.onProgress(total, total);
 
-  // A file made by its blocks is whole only when all of it is what the table says.
   await pool(plans, PARALLEL, async ({ entry }) => {
     const to = join(app, entry.path);
     const stat = await lstat(to);
@@ -547,7 +490,6 @@ export const assembleDelta = async (options: DeltaOptions): Promise<DeltaResult>
   };
 };
 
-/** The blocks to fetch, in the order they sit in the pack, as the requests that fetch them. */
 const groupedBlocks = (plans: readonly BlockPlan[]): BlockGroup[] => {
   const fetches: Fetch[] = plans.flatMap((plan) =>
     plan.blocks.flatMap((block, index) =>
@@ -567,7 +509,6 @@ const groupedBlocks = (plans: readonly BlockPlan[]): BlockGroup[] => {
   return groups;
 };
 
-/** Makes the new file at its size and copies into it the blocks the installed file has; returns how many. */
 const copyBlocks = async (
   plan: BlockPlan,
   installed: string,
@@ -586,7 +527,6 @@ const copyBlocks = async (
       source ??= await open(join(installed, entry.path), "r");
       const length = Math.min(pack.blockSize, entry.size - index * pack.blockSize);
       const { bytesRead } = await source.read(buffer, 0, length, at * pack.blockSize);
-      // A block that is not all there any more is checked with the file, and the file then fails as a whole.
       await out.write(buffer, 0, bytesRead, index * pack.blockSize);
       copied += 1;
     }
@@ -597,7 +537,6 @@ const copyBlocks = async (
   return copied;
 };
 
-/** Unpacks the fetched blocks of a request and writes each into its place, checking each against its SHA-256. */
 const writeBlocks = async (
   group: BlockGroup,
   body: Uint8Array,
@@ -626,7 +565,6 @@ const writeBlocks = async (
   }
 };
 
-/** Streams one file's data out of the archive into place, checking its size and SHA-256 on the way. */
 const writeEntry = async (
   to: string,
   entry: TreeEntry & { kind: "file" },
@@ -638,7 +576,6 @@ const writeEntry = async (
   const check = async function* (source: AsyncIterable<Uint8Array>) {
     for await (const chunk of source) {
       written += chunk.length;
-      // Not more than the table says, so that a damaged archive cannot fill the disk.
       if (written > entry.size)
         throw new Error(`${entry.path} is larger than the file table says.`);
       hash.update(chunk);
@@ -654,7 +591,6 @@ const writeEntry = async (
   await chmod(to, entry.mode);
 };
 
-/** The new bundle holds exactly what the table lists: nothing missing, nothing else, links and modes as said. */
 const checkShape = async (root: string, tree: readonly TreeEntry[]): Promise<void> => {
   const expected = new Map(tree.map((entry) => [entry.path, entry]));
   const seen = new Set<string>();

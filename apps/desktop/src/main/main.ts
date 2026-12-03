@@ -1,4 +1,3 @@
-// The app's entry. Everything is in app.ts; this says where things are.
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
@@ -33,18 +32,11 @@ import { fileFrameStore } from "./window-frame.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const env = process.env;
-// Only a test sets it: the packaged app is run on the developer's own Mac, and must not take the focus there. Said at
-// once, before anything is awaited: macOS brings a regular app to the front as soon as it has started.
 const hidden = env.CYCLE_TEST_HIDDEN_WINDOW === "1";
 if (hidden) stayInBackground();
 const packaged = existsSync(join(here, "..", BUILD_FILE));
-// Only a test sets it: where the app keeps its own data (settings, the login of a test's stand-in provider), also when the
-// app is opened again by the updater, which `--user-data-dir` does not survive. Before anything reads the folder.
 if (env.CYCLE_USER_DATA !== undefined && env.CYCLE_USER_DATA !== "")
   app.setPath("userData", env.CYCLE_USER_DATA);
-// Only a test sets these (a stand-in sign-in provider, its own data folder), and a test runs the app with a HOME of its
-// own that has no keychain: Chromium's key for cookies and safeStorage would then ask macOS for one, which shows the
-// person a "Keychain Not Found" window. A test's app uses Chromium's stand-in keychain instead. Before "ready".
 if (
   (env.CYCLE_SSO_ISSUER !== undefined && env.CYCLE_SSO_ISSUER !== "") ||
   (env.CYCLE_USER_DATA !== undefined && env.CYCLE_USER_DATA !== "")
@@ -61,14 +53,10 @@ const run = (program: string, args: string[], timeoutMs: number, env?: Record<st
     );
   });
 
-// Not awaited at the top level: Electron loads an ES module main before it starts the event loop that
-// emits "ready", so awaiting the app's own start here would wait for itself, forever.
 const main = async () => {
-  // Started from Finder, the app has launchd's bare PATH. The user's own is what Claude's tools need.
   const path =
     packaged && process.platform === "darwin" ? await loginShellPath(env.SHELL, run) : undefined;
   const dataHome = localHome({ packaged, env, home: homedir() });
-  // The daemon's data directory, where the packaged app runs its daemon from too (`<it>/daemon/bin`, CYC-538).
   const dataRoot = dataHome ?? join(homedir(), ".cycle");
   let daemon = daemonCommand({
     here,
@@ -82,22 +70,15 @@ const main = async () => {
     PATH: path ?? env.PATH ?? "",
     ...(env.HOME !== undefined ? { HOME: env.HOME } : {}),
     ...(env.LANG !== undefined ? { LANG: env.LANG } : {}),
-    // Who the person is and which shell is theirs, for the terminals beside a session (CYCL-223): without SHELL they
-    // ran /bin/sh, with none of the person's prompt and rc files. Not secrets, and not on any agent's allowlist.
     ...Object.fromEntries(
       (["SHELL", "USER", "LOGNAME"] as const).flatMap((name) =>
         env[name] !== undefined ? [[name, env[name]]] : [],
       ),
     ),
-    // Where the daemon keeps its data: what the person chose, else (a run from source) a directory of its own,
-    // else the daemon's default, which is the installed app's.
     ...(dataHome !== undefined ? { CYCLE_HOME: dataHome } : {}),
-    // Only a test sets it: a daemon that does not update itself from the channel (docs/daemon.md "自动更新").
     ...(env.CYCLE_DAEMON_UPDATES === "off" ? { CYCLE_DAEMON_UPDATES: "off" } : {}),
   };
   const info = buildInfo();
-  // Reported to only with a project (the build has one, or the environment names one), and never against what the person
-  // said: the environment's opt-out is checked here, before anything is made.
   const project = optedOutByEnvironment(env) ? undefined : projectOf(info, env);
   const analytics = await startAnalytics({
     store: fileAnalyticsStore(join(app.getPath("userData"), "analytics.json")),
@@ -112,8 +93,6 @@ const main = async () => {
     },
     onDrop: (name, reason) => console.warn(`[analytics] ${name} not sent: ${reason}`),
   });
-  // The daemon this app carries goes where the daemon runs from, when the one there is missing or older. When it cannot
-  // be put there, the app runs the one it carries, as before CYC-538.
   if (packaged && info?.daemonVersion !== undefined) {
     const seeded = await seedAndReport(
       {
@@ -134,8 +113,6 @@ const main = async () => {
   } else if (packaged) {
     daemon = [join(bundledDaemonDir(here), "cycle")];
   }
-  // The person's own login is sealed with the keychain in the installed app. A run from source, and a test (which names
-  // its stand-in provider), keep theirs in a file of their own and never reach the keychain.
   const sso = ssoClientFor(env);
   const userData = app.getPath("userData");
   const { store: accountStore } = accountStoreFor({
@@ -152,7 +129,6 @@ const main = async () => {
     account: { client: sso.client, store: accountStore },
     analytics,
     preferences: filePreferencesStore(join(app.getPath("userData"), "preferences.json")),
-    // A test's hidden window neither opens where the person's did nor moves it.
     ...(hidden
       ? {}
       : { windowFrame: fileFrameStore(join(app.getPath("userData"), "window-frame.json")) }),
@@ -160,8 +136,6 @@ const main = async () => {
     preloadPath: join(here, "preload.cjs"),
     localDaemon: { dataDir: dataRoot, daemon },
     localEnv,
-    // Loop runs in the cloud gateway (POST <issuer>/loop/rpc, docs/protocol.md §17). The desktop holds no itsaplan key
-    // (the file an older version read is removed via `oldKeyFile`); ticket chat sessions still run on the local daemon.
     loop: {
       oldKeyFile: join(userData, "itsaplan-key"),
       chatCwd: join(dataHome ?? join(homedir(), ".cycle"), "ticket-chat"),
@@ -172,12 +146,6 @@ const main = async () => {
   });
 };
 
-/**
- * Interface updates (docs/desktop.md). The app takes bundles signed by the keys built into it, from the repository's
- * release, for its contract major (shared/contract.ts). A run from source takes none, since its page is the one being
- * worked on, unless a test names a loopback address and a key of its own (an installed app cannot be pointed anywhere
- * else, nor given a key).
- */
 const interfaceOptions = (userData: string, info: ReturnType<typeof buildInfo>) => {
   const contract = info?.contract ?? CONTRACT_MAJOR;
   const testKeys = (() => {
@@ -232,7 +200,6 @@ const interfaceOptions = (userData: string, info: ReturnType<typeof buildInfo>) 
   };
 };
 
-/** What the build recorded about itself (`package`), or nothing in a run from source. */
 const buildInfo = ():
   | {
       version: string;
@@ -245,7 +212,6 @@ const buildInfo = ():
   | undefined =>
   packaged ? JSON.parse(readFileSync(join(here, "..", BUILD_FILE), "utf8")) : undefined;
 
-/** Whether something listens on a unix socket. */
 const listening = (socket: string): Promise<boolean> =>
   new Promise((resolve) => {
     const probe = connect(socket);
@@ -258,7 +224,6 @@ const listening = (socket: string): Promise<boolean> =>
     probe.setTimeout(2_000, () => done(false));
   });
 
-/** Whether the daemon whose pid is in `pidFile` runs a program inside `appPath`. */
 const runsFromInside = async (pidFile: string, appPath: string): Promise<boolean> => {
   const pid = Number((await readFile(pidFile, "utf8").catch(() => "")).trim());
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -266,14 +231,9 @@ const runsFromInside = async (pidFile: string, appPath: string): Promise<boolean
   return program.trim().startsWith(`${appPath}/`);
 };
 
-/**
- * Copies the app's daemon folder: a clone on APFS (no space taken until a file changes), and without the quarantine
- * mark a download from a browser leaves on the app, which would make Gatekeeper look at each program as downloaded.
- */
 const copyDaemonFolder = async (from: string, to: string): Promise<void> => {
   if (process.platform === "darwin") {
     await run("/bin/cp", ["-c", "-R", from, to], 120_000).catch(async () => {
-      // A volume that cannot clone: a plain copy, over nothing a half-made clone left.
       await rm(to, { recursive: true, force: true });
       await run("/bin/cp", ["-R", from, to], 300_000);
     });
@@ -292,7 +252,6 @@ const localRelease = (url: string | undefined) => {
   return { apiBase: base, assetPrefix: `${base}/dl/` };
 };
 
-/** What the updater needs from this machine. Only an installed macOS app can replace itself. */
 const updateDeps = (daemon: string[], localEnv: Record<string, string>, dataRoot: string) => {
   const info = packaged
     ? (JSON.parse(readFileSync(join(here, "..", BUILD_FILE), "utf8")) as {
@@ -301,7 +260,6 @@ const updateDeps = (daemon: string[], localEnv: Record<string, string>, dataRoot
         arch: string;
       })
     : { version: "0.0.0", platform: process.platform, arch: process.arch };
-  // dist -> app -> Resources -> Contents -> Cycle.app
   const appPath = resolve(here, "../../../..");
   const codesign = (args: string[]) =>
     new Promise<string>((done, fail) =>
@@ -314,8 +272,6 @@ const updateDeps = (daemon: string[], localEnv: Record<string, string>, dataRoot
     appPath,
     repo: RELEASE_REPO,
     fetch,
-    // For the test that updates a real bundle against a release served on this machine. Only a
-    // loopback address is taken, so it can never point the app at somewhere else.
     ...localRelease(env.CYCLE_UPDATE_URL),
     disabled:
       packaged && process.platform === "darwin"
@@ -325,8 +281,6 @@ const updateDeps = (daemon: string[], localEnv: Record<string, string>, dataRoot
       run("/usr/bin/ditto", ["-x", "-k", zip, into], 300_000).then(() => {}),
     verifyBundle: verifySameTeam(codesign),
     log: (message: string) => console.warn(`[update] ${message}`),
-    // The daemon runs from its own folder (CYC-538) and goes on working through the swap. Only one an older app started
-    // from inside this app would outlive the swap with its agents' binaries gone: that one is stopped first, as before.
     handOff: async (swap: { appPath: string; newApp: string; oldApp: string; staging: string }) => {
       if (await runsFromInside(join(dataRoot, "daemon.pid"), swap.appPath)) {
         try {

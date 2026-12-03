@@ -954,6 +954,14 @@ export type AppEvent =
       /** The session's version after this update. */
       version: number;
     }
+  | {
+      type: "updates";
+      locationId: string;
+      sessionId: string;
+      updates: { update: SessionUpdate; at?: number }[];
+      fromVersion: number;
+      version: number;
+    }
   | { type: "permission"; request: PermissionRequest; version: number }
   | {
       type: "permission-closed";
@@ -2174,3 +2182,4 @@ export const API_METHODS = Object.keys(METHODS) as readonly ApiMethod[];
 
 export const channel = (method: string): string => `cycle:${method}`;
 export const EVENT_CHANNEL = "cycle:event";
+export const PORT_CHANNEL = "cycle:port";

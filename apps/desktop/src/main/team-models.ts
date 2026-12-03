@@ -1,20 +1,9 @@
-// Team models orchestration in the desktop main process (CYC-586, docs/protocol.md §10 / §18).
-// Credentials live in each daemon's `gateway.json` and are provisioned by `GatewayProvisioner` (`cyc_gw_` minted at
-// `cloud/gateway`). This module owns:
-// - Reading team model status, manual refresh (`?refresh=1`), and manual reconnect (force re-mint + refresh);
-// - Handling `_cycle/gateway_auth_needed` from daemons: single-shot 401 auto-heal protected by a 10-minute
-//   `RenewalGuard`, and immediate `account.renewNow()` melt-down on `403 account_disabled` without minting.
 import type { GatewayAuthNeeded, TeamReason, TeamStatus } from "@cycle/protocol";
 import type { GatewayResult, GatewayTrigger } from "./gateway-provisioner.ts";
 import type { Tracker } from "./runtime.ts";
 
-/** Minimum interval between automatic 401 credential renewals for the same environment. */
 export const RENEWAL_GUARD_WINDOW_MS = 10 * 60_000;
 
-/**
- * Per-location anti-loop guard: allows at most one automatic 401 credential renewal per location within `windowMs`
- * (default 10 minutes), preventing infinite mint-and-revoke loops if a newly minted token is immediately revoked.
- */
 export class RenewalGuard {
   readonly #now: () => number;
   readonly #windowMs: number;
@@ -25,7 +14,6 @@ export class RenewalGuard {
     this.#windowMs = windowMs;
   }
 
-  /** Returns true and records the timestamp if renewal is allowed; false if already renewed inside the window. */
   tryAcquire(locationId: string): boolean {
     const current = this.#now();
     const previous = this.#last.get(locationId);
@@ -34,24 +22,20 @@ export class RenewalGuard {
     return true;
   }
 
-  /** Clears the guard for one location (manual reconnect). */
   reset(locationId: string): void {
     this.#last.delete(locationId);
   }
 
-  /** Clears the guard for every location (sign-out, account switch, or manual gateway sync). */
   resetAll(): void {
     this.#last.clear();
   }
 }
 
-/** The part of a connected location's `CycleClient` used for team models. */
 export type TeamClient = {
   teamStatus(): Promise<TeamStatus>;
   refreshTeamModels(options?: { force?: boolean }): Promise<TeamStatus>;
 };
 
-/** The part of `GatewayProvisioner` used to force-mint a fresh `cyc_gw_` credential for one location. */
 export type TeamProvisioner = {
   syncLocation(
     locationId: string,
@@ -62,18 +46,13 @@ export type TeamProvisioner = {
 
 export type TeamDeps = {
   provisioner: TeamProvisioner;
-  /** Re-checks the signed-in account when the gateway reports `account_disabled` (`account.renewNow()`). */
   renewAccount: () => Promise<unknown>;
   clientOf(locationId: string): TeamClient | undefined;
   kindOf(locationId: string): "local" | "remote";
   track: Tracker;
-  /** An environment's team state changed in main (e.g. `renewal_throttled`): the page reads it again. */
   changed?: (locationId: string) => void;
-  /** A line for the log: fixed words only, never a token. */
   log: (message: string) => void;
-  /** Clock for `RenewalGuard`; defaults to `Date.now`. */
   now?: () => number;
-  /** Cooldown window for `RenewalGuard`; defaults to 10 minutes. */
   renewalWindowMs?: number;
 };
 
@@ -87,7 +66,6 @@ const disconnected = (): TeamStatus => ({
   models: [],
 });
 
-/** An older daemon does not know the methods: quietly treated as not connected. */
 const unsupported = (error: unknown): boolean =>
   (error as { code?: unknown } | null)?.code === -32601;
 
@@ -107,9 +85,7 @@ const reasonFromGateway = (
 export class TeamModelsManager {
   readonly #deps: TeamDeps;
   readonly #guard: RenewalGuard;
-  /** Environments whose automatic 401 self-heal was paused by `RenewalGuard` until manual reconnect. */
   readonly #throttled = new Set<string>();
-  /** In-flight 401 auto-heal per location so overlapping notifications coalesce into one mint. */
   readonly #healing = new Map<string, Promise<void>>();
 
   constructor(deps: TeamDeps) {
@@ -117,7 +93,6 @@ export class TeamModelsManager {
     this.#guard = new RenewalGuard(deps.now, deps.renewalWindowMs);
   }
 
-  /** The state of an environment for the page: never contains any token. */
   async status(locationId: string): Promise<TeamStatus> {
     const client = this.#deps.clientOf(locationId);
     if (client === undefined) return disconnected();
@@ -131,10 +106,6 @@ export class TeamModelsManager {
     return this.#applyOverrides(locationId, status);
   }
 
-  /**
-   * Called after a location connects and its `gateway.json` was already synced for this account: if the daemon hit
-   * `unauthorized` or `account_disabled` while no desktop was attached, trigger the guarded auth handler now.
-   */
   async onConnected(locationId: string): Promise<void> {
     const client = this.#deps.clientOf(locationId);
     if (client === undefined) return;
@@ -152,7 +123,6 @@ export class TeamModelsManager {
     }
   }
 
-  /** Re-reads the catalog from `cloud/gateway` (bypassing its 60s cache) with the daemon's saved credential. */
   async refresh(locationId: string): Promise<TeamStatus> {
     const client = this.#deps.clientOf(locationId);
     if (client === undefined) return disconnected();
@@ -168,7 +138,6 @@ export class TeamModelsManager {
     }
   }
 
-  /** Clears the anti-loop guard, forces a fresh `cyc_gw_` token for the location, and refreshes its catalog. */
   async reconnect(locationId: string): Promise<TeamStatus> {
     this.resetGuard(locationId);
     const client = this.#deps.clientOf(locationId);
@@ -194,7 +163,6 @@ export class TeamModelsManager {
     }
   }
 
-  /** Handles `_cycle/gateway_auth_needed` from a daemon: auto-heals 401 under `RenewalGuard`, or renews account on 403. */
   onAuthNeeded(locationId: string, event: GatewayAuthNeeded): Promise<void> {
     const location = this.#deps.kindOf(locationId);
     if (event.reason === "account_disabled") {
@@ -249,7 +217,6 @@ export class TeamModelsManager {
     return run;
   }
 
-  /** Clears `RenewalGuard` and throttled state (on manual reconnect, sign-out, account switch, or manual gateway sync). */
   resetGuard(locationId?: string): void {
     if (locationId !== undefined) {
       this.#guard.reset(locationId);
@@ -261,8 +228,6 @@ export class TeamModelsManager {
     this.#throttled.clear();
     for (const id of affected) this.#deps.changed?.(id);
   }
-
-  // ---- inside ----
 
   #applyOverrides(locationId: string, status: TeamStatus): TeamStatus {
     if (status.state === "connected" || status.state === "disconnected") {

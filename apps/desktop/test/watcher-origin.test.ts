@@ -97,3 +97,48 @@ test("a session leaving requires_action has its notification taken back", async 
   await w.read([listed("running")]);
   expect(w.dismissed).toEqual([["s1"]]);
 });
+
+test("SessionWatcher keeps no resident Conversation and coalesces streamed chunks in place", async () => {
+  const watched = new Map();
+  const connection = {
+    asked: 0,
+    applied: 0,
+    listed: true,
+    sessions: [{ sessionId: "s1", cwd: "/tmp" }],
+    watched,
+    opening: new Map(),
+    made: new Map(),
+    client: { watch: async () => {} },
+  };
+  const runtime = {
+    options: {},
+    connection: () => connection,
+    emit: () => {},
+    track: () => {},
+    agentOf: () => "claude",
+    kindOf: () => "local",
+  };
+  const watcher = new SessionWatcher(runtime as never, { release: () => {} } as never);
+  await watcher.open("local", "s1");
+  const entry = watched.get("s1");
+  expect("conversation" in entry).toBe(false);
+  const t0 = 1_700_000_000_000;
+  for (let i = 0; i < 2000; i++) {
+    watcher.update(
+      "local",
+      connection as never,
+      "s1",
+      {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "m1",
+        content: { type: "text", text: "x" },
+      } as never,
+      t0 + i,
+    );
+  }
+  expect(entry.entries.length).toBe(2);
+  const snap = await watcher.open("local", "s1");
+  const item = snap.conversation.items[0];
+  expect(item).toMatchObject({ kind: "agent", id: "m1", at: t0, lastAt: t0 + 1999 });
+  expect(item?.kind === "agent" ? item.blocks[0]?.text : "").toHaveLength(2000);
+});

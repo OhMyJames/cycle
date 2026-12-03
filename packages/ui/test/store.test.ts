@@ -1516,3 +1516,76 @@ test("loop store forwards console surface and uses dedicated loopDismissBlockedR
     reason: "no_server",
   });
 });
+
+test("batched updates and rAF coalescing apply 10 concurrent subagent streams in one store update", async () => {
+  const { store, emit } = await opened();
+  let notifications = 0;
+  const unsub = store.subscribe(() => {
+    notifications += 1;
+  });
+  let v = store.getState().views["local:s1"]?.version ?? 0;
+  const setupUpdates = [];
+  for (let s = 0; s < 10; s++) {
+    setupUpdates.push(
+      {
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: `call-${s}`,
+          name: "Agent",
+          kind: "other",
+          status: "in_progress",
+        } as SessionUpdate,
+      },
+      {
+        update: {
+          sessionUpdate: "subagent_update",
+          sessionId: `sub-${s}`,
+          state: { state: "running" },
+          _meta: { "cycle/subagent": { toolCallId: `call-${s}` } },
+        } as unknown as SessionUpdate,
+      },
+    );
+  }
+  emit({
+    type: "updates",
+    locationId: "local",
+    sessionId: "s1",
+    updates: setupUpdates,
+    fromVersion: v + 1,
+    version: v + setupUpdates.length,
+  });
+  v += setupUpdates.length;
+  notifications = 0;
+
+  const streamBatch = [];
+  for (let round = 0; round < 5; round++) {
+    for (let s = 0; s < 10; s++) {
+      streamBatch.push({
+        update: {
+          sessionUpdate: "_cycle/child_update",
+          childId: `sub-${s}`,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: `msg-${s}`,
+            content: { type: "text", text: "token " },
+          },
+        } as unknown as SessionUpdate,
+      });
+    }
+  }
+  const t0 = performance.now();
+  emit({
+    type: "updates",
+    locationId: "local",
+    sessionId: "s1",
+    updates: streamBatch,
+    fromVersion: v + 1,
+    version: v + streamBatch.length,
+  });
+  const elapsedMs = performance.now() - t0;
+  expect(notifications).toBe(1);
+  expect(elapsedMs).toBeLessThan(10);
+  const items = store.getState().views["local:s1"]?.conversation.items ?? [];
+  expect(items).toHaveLength(10);
+  unsub();
+});

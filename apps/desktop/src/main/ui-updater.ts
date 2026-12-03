@@ -1,6 +1,3 @@
-// Takes the newest interface bundle for this app's contract major from the repository's `ui-latest` release: the manifest and its
-// signature first, then the archive, and only what checks out at every step is installed (ui-store.ts). Everything that
-// goes wrong is quiet: the bundle in use stays, and the next check tries again.
 import { rm, writeFile } from "node:fs/promises";
 import {
   parseManifest,
@@ -16,30 +13,21 @@ const SMALL_DEADLINE_MS = 30_000;
 const ARCHIVE_DEADLINE_MS = 300_000;
 
 export type UiUpdateState = {
-  /** Why bundles are not taken at all (no key in the app, a run from source), when that is so. */
   disabled?: string;
-  /** The newest bundle on this computer: in use after the next start or reload. */
   installed?: number;
-  /** What the last check could not do, in words. Cleared by the next one that can. */
   error?: string;
 };
 
 export type UiUpdaterDeps = {
   store: UiStore;
-  /** This app's contract major (build.json), and so which bundles it may take. */
   contract: number;
-  /** Whether any public key is built into the app. */
   hasKeys: boolean;
   verify: (bytes: Uint8Array, signature: string, keyId: string) => boolean;
   repo: string;
-  /** Replaces `https://github.com/<repo>/releases/download/ui-latest/`; for the tests, a loopback address. */
   baseUrl?: string;
   fetch: typeof fetch;
-  /** Unpacks a zip made by `ditto -c -k` into a folder. */
   extract: (zip: string, into: string) => Promise<void>;
-  /** The version of the page the app was built with. */
   bundledVersion: number;
-  /** True while the app is being replaced: the new app carries its own page, so a bundle is not taken meanwhile. */
   holdOff?: () => boolean;
   emit: (state: UiUpdateState) => void;
   log?: (message: string) => void;
@@ -83,7 +71,6 @@ export class UiUpdater {
     this.#timer = undefined;
   }
 
-  /** Records that this version is on disk, whoever put it there (the state of the store, read at start). */
   noteInstalled(uiVersion: number | undefined): void {
     if (this.#state.disabled !== undefined) return;
     this.#set({ ...(uiVersion !== undefined ? { installed: uiVersion } : {}) });
@@ -128,7 +115,6 @@ export class UiUpdater {
         throw new Error(`The interface signature answered ${sigResponse.status}.`);
       const signature = await sigResponse.text();
 
-      // What follows does not change by asking again, so the manifest is not fetched again until it changes.
       const settled = (message: string): UiUpdateState => {
         this.#etag = etag;
         this.#log(message);
@@ -185,11 +171,6 @@ export class UiUpdater {
   }
 }
 
-/**
- * A check the person asked for: the whole app and the page are asked together, so a newer page does not wait for the
- * next poll. The app's answer is returned as soon as it is known; the page's check may download an archive, so it is
- * not waited for: what it finds reaches the page through the updater's own emit.
- */
 export const checkEverything = async <S>(
   app: { check: (manual: boolean) => Promise<S> },
   page: { check: () => Promise<unknown> } | undefined,

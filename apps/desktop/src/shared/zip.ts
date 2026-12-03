@@ -1,20 +1,9 @@
-// The parts of the zip format the updater reads from a release's archive without downloading all of
-// it: the end record and the central directory (which say where each file is and how big it is), and
-// a local header (which says where the file's data starts). Pure: bytes in, numbers out.
-//
-// Only what `ditto -c -k` writes is accepted: no zip64, no encryption, and the two methods a bundle
-// uses (stored and deflated). Anything else throws, and the updater then downloads the whole archive.
-
 export type ZipEntry = {
   name: string;
-  /** 0 stored, 8 deflated. */
   method: number;
-  /** Of the data in the archive, and of the file. */
   csize: number;
   size: number;
-  /** Where the entry's local header starts. */
   offset: number;
-  /** The length of the name in the central directory. */
   nameLength: number;
 };
 
@@ -25,14 +14,12 @@ const CENTRAL_SIGNATURE = 0x02014b50;
 const LOCAL_SIGNATURE = 0x04034b50;
 const SENTINEL = 0xffffffff;
 
-/** The end record is 22 bytes and may be followed by a comment of up to 65535 bytes. */
 export const END_SEARCH = 22 + 0xffff;
 export const LOCAL_HEADER = 30;
 
 const view = (bytes: Uint8Array): DataView =>
   new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-/** Finds the end record in the last bytes of an archive. */
 export const parseEnd = (tail: Uint8Array): ZipEnd => {
   const data = view(tail);
   for (let at = tail.length - 22; at >= 0; at -= 1) {
@@ -48,7 +35,6 @@ export const parseEnd = (tail: Uint8Array): ZipEnd => {
   throw new Error("The archive has no end record.");
 };
 
-/** The entries of a central directory, by name. */
 export const parseDirectory = (bytes: Uint8Array, entries: number): Map<string, ZipEntry> => {
   const data = view(bytes);
   const found = new Map<string, ZipEntry>();
@@ -76,7 +62,6 @@ export const parseDirectory = (bytes: Uint8Array, entries: number): Map<string, 
   return found;
 };
 
-/** What a local header (its first 30 bytes) says of the bytes that follow it before the data. */
 export const parseLocal = (header: Uint8Array): { nameLength: number; extraLength: number } => {
   if (header.length < LOCAL_HEADER) throw new Error("The archive ended inside a file's header.");
   const data = view(header);

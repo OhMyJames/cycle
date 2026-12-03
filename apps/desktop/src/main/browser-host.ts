@@ -2,20 +2,12 @@ import type { BrowserBounds, BrowserState } from "@cycle/ui/api";
 import type { WebContentsView } from "electron";
 import type { BrowserView } from "./browser-view.ts";
 
-/**
- * What the page may ask of the built-in browser (CYC-99), and what main does about it: the view is made when it is first
- * shown, laid over the panel's body where the page says it is, and taken off again when the page says it is not shown.
- * The page only ever says where and what to open; the checks of what may open are in browser-view.ts.
- */
 export type BrowserHostDeps = {
-  /** Makes the view: not before it is first shown, so a person who never opens the browser has none. */
   create: () => BrowserView;
   attach: (view: WebContentsView) => void;
   detach: (view: WebContentsView) => void;
   emit: (state: BrowserState) => void;
-  /** The zoom factor of the window's page (1 = 100%). The page measures in CSS pixels; a view is placed in window units. */
   zoom?: () => number;
-  /** Fixed words only (docs/analytics.md `browser_used`): never an address. */
   track: (action: "navigate" | "refused" | "back" | "forward") => void;
 };
 
@@ -63,7 +55,6 @@ export const createBrowserHost = (deps: BrowserHostDeps) => {
       browser.forward();
       deps.track("forward");
     },
-    /** Bounds: shown there (the view is made now if need be). Null, or anything else that is not bounds: hidden. */
     show(bounds: unknown): void {
       const box = bounds === null ? undefined : wholeBounds(bounds);
       if (box === undefined) {
@@ -87,7 +78,6 @@ export const createBrowserHost = (deps: BrowserHostDeps) => {
         height: Math.round(box.height * k),
       });
     },
-    /** The window's page went away or reloaded without saying so: the view is no longer shown there. */
     reset(): void {
       if (browser !== undefined && attached) deps.detach(browser.view);
       attached = false;

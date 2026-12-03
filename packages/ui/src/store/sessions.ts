@@ -20,6 +20,7 @@ import type {
 import { againBlocks, promptBlocks, returnedId } from "../draft.ts";
 import {
   applyUpdate,
+  applyUpdates,
   type Conversation,
   emptyConversation,
   type Resend,
@@ -28,9 +29,22 @@ import {
 import { messageOf, type StoreKit } from "./core.ts";
 import { type SessionView, viewKey } from "./state.ts";
 
-/** An event of one session's view: each comes with the version of main's state it brings that view to. */
-type SessionEvent = AppEvent & { type: "update" | "permission" | "permission-closed" };
+type SessionEvent = Extract<
+  AppEvent,
+  { type: "update" | "updates" | "permission" | "permission-closed" }
+>;
 type UpdatePayload = Extract<SessionEvent, { type: "update" }>["update"];
+
+const STREAMING_KINDS = new Set([
+  "agent_message_chunk",
+  "agent_thought_chunk",
+  "tool_call_content_chunk",
+  "_cycle/child_update",
+  "usage_update",
+]);
+
+const isStreamingUpdate = (update: UpdatePayload): boolean =>
+  STREAMING_KINDS.has((update as { sessionUpdate?: string }).sessionUpdate ?? "");
 
 /** Message id used for the optimistic first message carried over from a blank conversation until the daemon echoes it. */
 const STARTING_MESSAGE_ID = "starting";
@@ -74,9 +88,14 @@ const applyToView = (view: SessionView, event: SessionEvent): SessionView => {
       version: event.version,
     };
   }
+  if (event.type === "updates") {
+    return {
+      ...view,
+      conversation: applyUpdates(view.conversation, event.updates),
+      version: event.version,
+    };
+  }
   if (event.type === "permission") {
-    // A request asked again (after a reconnect) keeps its place: they are answered one at a time, in the order they came,
-    // and the one on screen must not change under the person's click.
     const at = view.permissions.findIndex((p) => p.key === event.request.key);
     const permissions =
       at === -1
@@ -104,26 +123,22 @@ export type PromoteOptions = {
 
 export class SessionsSlice {
   readonly #kit: StoreKit;
-  /** Events about a session that is still being opened, held until its snapshot is in. */
   readonly #held = new Map<string, SessionEvent[]>();
-  /** Views currently holding a synthetic first message carried over from a blank conversation until echoed by the daemon. */
   readonly #seeded = new Set<string>();
   readonly #acks = new WeakSet<Returned>();
-  /** View keys, least recently used first: a view is used when it is set or its session is selected. */
   #recent: string[] = [];
-  /** The latest read started for each session: an older one that comes back later is dropped. */
   readonly #latestLoad = new Map<string, number>();
   #loads = 0;
-  /**
-   * Sessions whose box holds a message put back to send again, with what the box then held: whether it went as it was
-   * is counted when it is sent. Forgotten when the box is emptied without sending it.
-   */
   readonly #resending = new Map<string, { turn: number; sent: string }>();
+  readonly #frameBuffer = new Map<
+    string,
+    { update: UpdatePayload; at?: number; version: number }[]
+  >();
+  #rafId: number | undefined;
 
   constructor(kit: StoreKit) {
     this.#kit = kit;
     const { drafts } = kit;
-    // A message put back to send again and then cleared away was not sent again: what is sent next is something else.
     drafts.subscribe(() => {
       for (const key of this.#resending.keys()) {
         if (promptBlocks(drafts.get(key)) === undefined) this.#resending.delete(key);
@@ -131,7 +146,72 @@ export class SessionsSlice {
     });
   }
 
-  /** The session in view, if one is. */
+  stop(): void {
+    if (this.#rafId !== undefined && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.#rafId);
+    }
+    this.#rafId = undefined;
+    this.#frameBuffer.clear();
+  }
+
+  flushFrames = (): void => {
+    if (this.#rafId !== undefined && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.#rafId);
+    }
+    this.#rafId = undefined;
+    if (this.#frameBuffer.size === 0) return;
+    const keys = [...this.#frameBuffer.keys()];
+    this.#kit.batch(() => {
+      for (const key of keys) this.#flushKey(key);
+    });
+  };
+
+  #scheduleFrame(): void {
+    if (this.#rafId !== undefined || typeof requestAnimationFrame !== "function") return;
+    this.#rafId = requestAnimationFrame(() => {
+      this.#rafId = undefined;
+      if (this.#frameBuffer.size === 0) return;
+      const keys = [...this.#frameBuffer.keys()];
+      this.#kit.batch(() => {
+        for (const key of keys) this.#flushKey(key);
+      });
+    });
+  }
+
+  #lastVersion(key: string, view: SessionView): number {
+    return this.#frameBuffer.get(key)?.at(-1)?.version ?? view.version;
+  }
+
+  #flushKey(key: string): SessionView | undefined {
+    const queued = this.#frameBuffer.get(key);
+    const view = this.#kit.state().views[key];
+    const last = queued?.at(-1);
+    if (queued === undefined || last === undefined || view === undefined) {
+      this.#frameBuffer.delete(key);
+      return view;
+    }
+    this.#frameBuffer.delete(key);
+    const next: SessionView = {
+      ...view,
+      conversation: applyUpdates(view.conversation, queued),
+      version: last.version,
+    };
+    this.#setView(key, next);
+    return next;
+  }
+
+  #enqueueFrame(
+    key: string,
+    entries: readonly { update: UpdatePayload; at?: number; version: number }[],
+  ): void {
+    let list = this.#frameBuffer.get(key);
+    if (list === undefined) {
+      list = [];
+      this.#frameBuffer.set(key, list);
+    }
+    for (const entry of entries) list.push(entry);
+  }
+
   #open(): SessionTarget | undefined {
     const { selectedLocation: locationId, selectedSession: sessionId } = this.#kit.state();
     if (locationId === undefined || sessionId === undefined) return undefined;
@@ -142,7 +222,6 @@ export class SessionsSlice {
     return explicit ?? this.#open();
   }
 
-  /** An event of a session's view, as main told it. True when it was applied to a view that is up to date. */
   onEvent(event: SessionEvent): boolean {
     const key =
       event.type === "permission"
@@ -153,18 +232,79 @@ export class SessionsSlice {
       held.push(event);
       return false;
     }
-    const view = this.#kit.state().views[key];
+    let view = this.#kit.state().views[key];
     if (view === undefined) return false;
     if (view.loading) {
       this.#held.set(key, [event]);
       return false;
     }
-    if (event.version <= view.version) return false;
-    if (event.version > view.version + 1) {
-      // One was missed. Ask main for the session again rather than show something wrong.
-      void this.#kit.attempt(() => this.#load(view.locationId, view.sessionId));
+    const currentVersion = this.#lastVersion(key, view);
+    if (event.version <= currentVersion) return false;
+    const expectedFrom = event.type === "updates" ? event.fromVersion : event.version;
+    if (expectedFrom > currentVersion + 1) {
+      const { locationId, sessionId } = view;
+      this.#frameBuffer.delete(key);
+      void this.#kit.attempt(() => this.#load(locationId, sessionId));
       return false;
     }
+    const canCoalesce = typeof requestAnimationFrame === "function" && !this.#seeded.has(key);
+    if (event.type === "update" && canCoalesce && isStreamingUpdate(event.update)) {
+      if (this.#rafId !== undefined) {
+        this.#enqueueFrame(key, [
+          {
+            update: event.update,
+            ...(event.at !== undefined ? { at: event.at } : {}),
+            version: event.version,
+          },
+        ]);
+        return true;
+      }
+      this.#setView(key, applyToView(view, event));
+      this.#scheduleFrame();
+      return true;
+    }
+    if (event.type === "updates") {
+      const skip = Math.max(0, currentVersion + 1 - event.fromVersion);
+      const slice = skip > 0 ? event.updates.slice(skip) : event.updates;
+      if (slice.length === 0) return false;
+      if (canCoalesce && slice.every((r) => isStreamingUpdate(r.update))) {
+        if (this.#rafId !== undefined) {
+          const base = event.fromVersion + skip;
+          this.#enqueueFrame(
+            key,
+            slice.map((r, i) => ({
+              update: r.update,
+              ...(r.at !== undefined ? { at: r.at } : {}),
+              version: base + i,
+            })),
+          );
+          return true;
+        }
+        this.#setView(key, {
+          ...view,
+          conversation: applyUpdates(view.conversation, slice),
+          version: event.version,
+        });
+        this.#scheduleFrame();
+        return true;
+      }
+      view = this.#flushKey(key) ?? view;
+      let next = view;
+      const base = event.fromVersion + skip;
+      for (const [i, r] of slice.entries()) {
+        next = this.#applyEvent(key, next, {
+          type: "update",
+          locationId: event.locationId,
+          sessionId: event.sessionId,
+          update: r.update,
+          ...(r.at !== undefined ? { at: r.at } : {}),
+          version: base + i,
+        });
+      }
+      this.#setView(key, next);
+      return true;
+    }
+    view = this.#flushKey(key) ?? view;
     this.#setView(key, this.#applyEvent(key, view, event));
     return true;
   }
@@ -201,9 +341,21 @@ export class SessionsSlice {
       loading: false,
     };
     for (const event of this.#held.get(key) ?? []) {
-      if (event.version === view.version + 1) view = applyToView(view, event);
+      if (event.type === "updates") {
+        if (event.fromVersion <= view.version + 1 && event.version > view.version) {
+          const skip = Math.max(0, view.version + 1 - event.fromVersion);
+          view = {
+            ...view,
+            conversation: applyUpdates(view.conversation, event.updates.slice(skip)),
+            version: event.version,
+          };
+        }
+      } else if (event.version === view.version + 1) {
+        view = applyToView(view, event);
+      }
     }
     this.#held.delete(key);
+    this.#frameBuffer.delete(key);
     this.#seeded.delete(key);
     return view;
   }
@@ -256,6 +408,7 @@ export class SessionsSlice {
     if (dropped.size === 0) return;
     for (const key of dropped) {
       this.#held.delete(key);
+      this.#frameBuffer.delete(key);
       this.#latestLoad.delete(key);
       this.#seeded.delete(key);
     }
@@ -315,6 +468,7 @@ export class SessionsSlice {
         });
       return true;
     };
+    this.#frameBuffer.delete(key);
     this.#held.set(key, []);
     this.#setView(key, {
       locationId,
@@ -397,6 +551,7 @@ export class SessionsSlice {
 
     const id = ++this.#loads;
     this.#latestLoad.set(key, id);
+    this.#frameBuffer.delete(key);
     this.#held.set(key, []);
     /** Claims completion if this preload is still the latest and the blank conversation is still active. */
     const settled = (): boolean => {
@@ -764,6 +919,7 @@ export class SessionsSlice {
     this.#kit.sidePanels.forget(key);
     this.#kit.filesViews.forget(key);
     this.#held.delete(key);
+    this.#frameBuffer.delete(key);
     this.#latestLoad.delete(key);
     this.#seeded.delete(key);
     this.#kit.set((s) => {

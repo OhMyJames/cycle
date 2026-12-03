@@ -1330,6 +1330,23 @@ export const reduce = (
   return current;
 };
 
+export const applyUpdates = (
+  from: Conversation,
+  records: readonly { update: SessionUpdate; at?: number | undefined }[],
+): Conversation => {
+  if (records.length === 0) return from;
+  const draft: Draft = { owned: new WeakSet() };
+  let current = from;
+  for (const r of records)
+    current = applyUpdateWithDraft(
+      current,
+      r.update,
+      r.at !== undefined ? { at: r.at } : undefined,
+      draft,
+    );
+  return current;
+};
+
 /** What the composer may do: a turn is over and nothing waits for the user. */
 export const canPrompt = (c: Conversation): boolean => c.status === "idle";
 

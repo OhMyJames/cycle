@@ -1,14 +1,3 @@
-// The app updating itself: finds a newer release on GitHub, downloads it, checks it, and swaps it in.
-//
-// Every outside thing is passed in (the network, the unpacking, the clock, the process), so the gate
-// tests all of it against a fake release in milliseconds; main.ts passes the real ones.
-//
-// What it trusts, and why: the release list and the files come over HTTPS from the repository's
-// own GitHub releases and from nowhere else; the archive must match the size and SHA-256 its manifest
-// gives; and when the running app carries a Developer ID signature, the new one must carry the same
-// team's. An app that is only ad hoc signed has no team to compare, so there the checks stop at the
-// hash. The swap is made by a small script after this process has exited, because replacing the bundle
-// of a running Electron app under its feet can break it.
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { access, constants, mkdir, readdir, readFile, rm } from "node:fs/promises";
@@ -30,40 +19,27 @@ export const CHECK_EVERY_MS = 60_000;
 const DEADLINE_MS = 30_000;
 
 export type UpdaterDeps = {
-  /** What is running: its version and where it was built for. */
   current: {
     version: string;
     platform: string;
     arch: string;
   };
-  /** The installed bundle, `/Applications/Cycle.app`. */
   appPath: string;
-  /** `owner/name`. */
   repo: string;
-  /** Default `https://api.github.com`. */
   apiBase?: string;
-  /** The only place an archive or manifest may be downloaded from. */
   assetPrefix?: string;
   fetch: typeof fetch;
-  /** Unpacks a zip made by `ditto -c -k` into a folder. */
   extract: (zip: string, into: string) => Promise<void>;
-  /** Throws unless the new bundle may replace this one (the same signing team, when there is one). */
   verifyBundle?: (newApp: string, currentApp: string) => Promise<void>;
-  /** Stops the local daemon and starts the script that swaps the bundles once this process has exited. */
   handOff: (swap: Swap) => Promise<void>;
-  /** Closes the app. */
   quit: () => void;
   emit: (state: UpdateState) => void;
   now?: () => number;
   setInterval?: (fn: () => void, ms: number) => unknown;
   clearInterval?: (handle: unknown) => void;
-  /** Why updating is off (not an installed app); there is then nothing to check. */
   disabled?: string | undefined;
-  /** How long GitHub may take to answer a request, in ms; for what is small (the list, a manifest), to send all of it. Default 30 s. */
   deadlineMs?: number;
-  /** Updating by the difference when the release allows it. On unless this is false. */
   delta?: boolean;
-  /** Where the updater says what it did that the user does not need to see (a difference that fell back). */
   log?: (message: string) => void;
 };
 
@@ -72,21 +48,17 @@ export type Swap = { appPath: string; newApp: string; oldApp: string; staging: s
 type Pending = {
   version: string;
   manifest: ReleaseManifest;
-  /** Where the archive is. */
   archiveUrl?: string | undefined;
-  /** The block pack's address, where the release has one its manifest lists. */
   packUrl?: string | undefined;
 };
 type Candidate = { tag: string; version: string; assets: Map<string, string> };
 
 class Limited extends Error {}
 
-/** Where the update is unpacked, beside the app so that the swap is a rename on the same volume. */
 const stagingOf = (appPath: string, version: string): string =>
   join(dirname(appPath), `.${APP_NAME}-update-${version}`);
 const oldOf = (appPath: string): string => join(dirname(appPath), `.${APP_NAME}-old`);
 
-/** The script that puts the new bundle in place once the old app has quit, and opens it. */
 export const SWAP_SCRIPT = `
 pid=$1; app=$2; new=$3; old=$4; staging=$5; opener=$6
 n=0
@@ -134,7 +106,6 @@ export class Updater {
 
   #at = (): number => (this.#d.now ?? Date.now)();
 
-  /** Checks now, and then on a timer. */
   start(everyMs = CHECK_EVERY_MS): void {
     if (this.#d.disabled !== undefined) return;
     void this.check(false);
@@ -146,10 +117,6 @@ export class Updater {
     this.#timer = undefined;
   }
 
-  /**
-   * Asks GitHub. A check the user asked for shows that it is working and what went wrong; one on the
-   * timer is quiet about a network that is down or a limit that was reached, since it comes every minute.
-   */
   async check(manual: boolean): Promise<UpdateState> {
     if (this.#d.disabled !== undefined || this.#busy) return this.#state;
     if (!manual && this.#installFailed) return this.#state;
@@ -184,12 +151,6 @@ export class Updater {
     return this.#state;
   }
 
-  /**
-   * One request, with a deadline: GitHub not answering ends the check or the install with an error, and does not
-   * hold `#busy` for ever. For what is small (`small`: the list, a manifest) the deadline is for all of the answer,
-   * which is read here. For an archive, or a range of one, it is for the answer to begin and then for each wait
-   * for more of the body: how long it takes in all is the line's, how long it goes quiet is not.
-   */
   async #get(
     url: string,
     headers: Record<string, string> = {},
@@ -225,7 +186,6 @@ export class Updater {
         return new Response(body, { status: response.status, headers: response.headers });
       }
       if (response.body === null) return response;
-      // The body is handed on, and goes on being watched: each wait for the next piece has its deadline.
       const reader = response.body.getReader();
       const watched = new ReadableStream<Uint8Array>({
         async pull(controller) {
@@ -255,7 +215,6 @@ export class Updater {
     }
   }
 
-  /** The newest release that is newer than this app and has what this platform needs. */
   async #findRelease(): Promise<Pending | undefined> {
     const api = this.#d.apiBase ?? "https://api.github.com";
     const response = await this.#get(
@@ -286,7 +245,6 @@ export class Updater {
       const tag = release.tag_name;
       if (release.draft === true || typeof tag !== "string" || !tag.startsWith("v")) continue;
       const version = tag.slice(1);
-      // Only releases update the app from GitHub; a tag with `-` (a pre-release) is not one.
       if (version.includes("-")) continue;
       if (!parseVersion(version) || !isNewer(version, this.#d.current.version)) continue;
       if (best !== undefined && !isNewer(version, best.version)) continue;
@@ -321,7 +279,6 @@ export class Updater {
       throw new Error("The release's manifest is not for this release and platform.");
     const archiveUrl = candidate.assets.get(manifest.file);
     if (archiveUrl === undefined) throw new Error(`The release has no ${manifest.file}.`);
-    // A pack the release does not carry, or carries from elsewhere, costs the saving, not the update.
     let packUrl: string | undefined;
     if (manifest.pack !== undefined) {
       const url = candidate.assets.get(manifest.pack.file);
@@ -342,7 +299,6 @@ export class Updater {
     };
   }
 
-  /** Downloads, checks, unpacks, and hands the swap over; the app closes when this is done. */
   async install(): Promise<void> {
     const pending = this.#pending;
     if (this.#d.disabled !== undefined) throw new Error(this.#d.disabled);
@@ -375,11 +331,6 @@ export class Updater {
     }
   }
 
-  /**
-   * The new bundle, checked, in the staging folder. By the difference when the release has a file table
-   * (the installed files are reused, only the changed ones are fetched); if that cannot be done, or what
-   * it makes does not pass the checks, once more from the whole archive.
-   */
   async #obtain(pending: Pending, staging: string): Promise<string> {
     const { manifest } = pending;
     const log = this.#d.log ?? (() => {});
@@ -411,8 +362,6 @@ export class Updater {
           await this.#byDifference(pending, pending.archiveUrl, manifest.tree, staging),
         );
       } catch (error) {
-        // What would stop the whole download as well is not a reason to start it: a limit on requests
-        // from this network, or a disk with no room.
         if (error instanceof Limited || (error as NodeJS.ErrnoException)?.code === "ENOSPC")
           throw error;
         const reason = error instanceof Error ? error.message : String(error);
@@ -441,7 +390,6 @@ export class Updater {
     const current = this.#d.current.version;
     const { version } = pending;
     const progress = this.#progress(pending, "difference");
-    // Comparing the installed files takes some seconds before there is anything to count.
     this.#set({ current, kind: "installing", version });
     const done = await assembleDelta({
       installed: this.#d.appPath,
@@ -465,7 +413,6 @@ export class Updater {
     return done.app;
   }
 
-  /** Reports the download's progress, at most four times a second. */
   #progress(pending: Pending, how: "difference" | "whole") {
     const current = this.#d.current.version;
     let announced = 0;
@@ -542,13 +489,11 @@ export class Updater {
 const _errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-/** The team a `codesign -dv` listing names, or undefined for an ad hoc signature or none. */
 export const teamOf = (listing: string): string | undefined => {
   const match = /^TeamIdentifier=(\S+)$/m.exec(listing);
   return match && match[1] !== "not" ? match[1] : undefined;
 };
 
-/** The check `verifyBundle` makes, with the way to run `codesign` passed in. */
 export const verifySameTeam =
   (codesign: (args: string[]) => Promise<string>) =>
   async (newApp: string, currentApp: string): Promise<void> => {
@@ -563,7 +508,6 @@ export const verifySameTeam =
       );
   };
 
-/** Leftovers of an update that was interrupted, removed at the start of the next run. */
 export const cleanStale = async (appPath: string): Promise<void> => {
   const parent = dirname(appPath);
   const prefix = `.${APP_NAME}-`;

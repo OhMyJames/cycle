@@ -1,4 +1,3 @@
-/** What of a window this needs. */
 export type NotifyWindow = {
   isFocused(): boolean;
   isDestroyed(): boolean;
@@ -8,10 +7,8 @@ export type NotifyWindow = {
   focus(): void;
 };
 
-/** What of Electron's Notification this needs. */
 type NotificationLike = {
   show(): void;
-  /** Takes the notification back from the notification center. */
   close?(): void;
   on(event: "click" | "close" | "failed", listener: () => void): unknown;
 };
@@ -20,17 +17,11 @@ type NotificationContent = { title: string; subtitle?: string; body: string };
 
 export type NotificationHost = {
   window: () => NotifyWindow | undefined;
-  /** Whether the system can show notifications at all. */
   supported: () => boolean;
   create: (options: NotificationContent) => NotificationLike;
-  /** Brings the whole app forward (on a Mac, a window shown is not enough while another app is in front). */
   activate: () => void;
 };
 
-/**
- * Electron needs a strong reference until the notification is clicked, closed or fails. They are held by key: a new
- * notification for a key closes and replaces the old one, and `dismiss` takes one back.
- */
 export class BackgroundNotifications {
   readonly #held = new Map<string, NotificationLike>();
 
@@ -38,19 +29,15 @@ export class BackgroundNotifications {
     return this.#held.size;
   }
 
-  /** Closes the notification of `key`, if one is shown, and lets go of it. */
   dismiss(key: string): void {
     const old = this.#held.get(key);
     if (old === undefined) return;
     this.#held.delete(key);
     try {
       old.close?.();
-    } catch {
-      // Already gone from the notification center.
-    }
+    } catch {}
   }
 
-  /** False lets the caller retry when the window is no longer in front. Undefined means unsupported. */
   show(host: NotificationHost, key: string, content: () => NotificationContent, open: () => void) {
     const window = host.window();
     if (window === undefined || window.isDestroyed() || window.isFocused()) return false;
@@ -58,7 +45,6 @@ export class BackgroundNotifications {
     this.dismiss(key);
     const notification = host.create(content());
     this.#held.set(key, notification);
-    // A replaced notification's late "close" must not let go of the one that replaced it.
     const release = () => {
       if (this.#held.get(key) === notification) this.#held.delete(key);
     };

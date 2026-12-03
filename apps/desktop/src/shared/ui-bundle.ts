@@ -1,44 +1,26 @@
-// What an interface bundle is: the page of the app, built apart from the shell (main, preload), published on its own and
-// loaded from outside the app (docs/desktop.md, "Interface updates"). Shared by the script that makes a bundle and the
-// app that takes one, so the format has one definition. Pure: hashing and signatures are in main/ui-crypto.ts.
-
-/** The repository release that holds the bundles. Its tag does not start with `v`, so the app's own updater skips it. */
 export const UI_RELEASE_TAG = "ui-latest";
 
-/**
- * `ui-c<major>.json`: what the newest bundle for the apps of one contract major is (shared/contract.ts).
- * `ui-c<major>.json.sig` is the signature of its bytes. (Apps before CYC-539 read `ui-<shell hash>.json`, a manifest of
- * `v: 1`, which no longer changes.)
- */
 export const uiManifestName = (contract: number): string => `ui-c${contract}.json`;
 export const uiSignatureName = (contract: number): string => `${uiManifestName(contract)}.sig`;
 export const uiArchiveName = (contract: number, uiVersion: number): string =>
   `ui-c${contract}-${uiVersion}.zip`;
 
-/** Beyond these a manifest is not one this app made. */
 const MAX_FILES = 5000;
 const MAX_BYTES = 200 * 1024 * 1024;
 
 export type UiManifest = {
   readonly v: 2;
-  /** The contract major this bundle works with: every app of that major takes it (shared/contract.ts). */
   readonly contract: number;
-  /** Rises with every commit on main, so a bundle is newer than another by comparing numbers. */
   readonly uiVersion: number;
-  /** Which of the app's public keys signed it. */
   readonly keyId: string;
-  /** The archive's name in the same release. */
   readonly file: string;
-  /** Of the archive, in bytes and in lowercase hex. */
   readonly size: number;
   readonly sha256: string;
-  /** Every file of the page, by its path inside the archive, with its hash. Nothing else may be there. */
   readonly files: Readonly<Record<string, string>>;
 };
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
-/** A relative path of plain names: no `..`, no empty part, not absolute, no backslash or NUL. */
 export const isPlainRelativePath = (path: string): boolean =>
   path !== "" &&
   !path.startsWith("/") &&
@@ -48,7 +30,6 @@ export const isPlainRelativePath = (path: string): boolean =>
 
 const isPlainName = (name: string): boolean => isPlainRelativePath(name) && !name.includes("/");
 
-/** The manifest in these bytes, or undefined when it is not exactly one this app can take. */
 export const parseManifest = (bytes: Uint8Array | string): UiManifest | undefined => {
   let value: unknown;
   try {
@@ -77,7 +58,6 @@ export const parseManifest = (bytes: Uint8Array | string): UiManifest | undefine
     if (typeof hash !== "string" || !HEX64.test(hash)) return undefined;
     files[path] = hash;
   }
-  // The page itself must be in it.
   if (files["index.html"] === undefined) return undefined;
   return {
     v: 2,
