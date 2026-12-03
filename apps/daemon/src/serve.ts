@@ -117,6 +117,11 @@ export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
     throw e;
   }
   log.info("listening", { socket: paths.socket });
+  try {
+    daemon.removeMigratedLegacy();
+  } catch (e) {
+    log.warn("legacy_cleanup_failed", { error: errorText(e) });
+  }
   if (config.executor) {
     executorClient = new ExecutorClient({
       daemon,

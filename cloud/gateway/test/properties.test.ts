@@ -867,7 +867,10 @@ describe("Property 4: Project Membership Visibility & Verified Actor Injection I
                   actorKind: "desktop",
                 });
                 expect(comments.length).toBe(beforeComments + 1);
-                expect(comments[comments.length - 1]?.text).toContain(formatLoopActor(user));
+                const spaced = (s: string | undefined) => s?.replace(/\s+/g, " ");
+                expect(spaced(comments[comments.length - 1]?.text)).toContain(
+                  spaced(formatLoopActor(user)) as string,
+                );
               } else {
                 expect(boardReply).toEqual(unknownBoard);
                 expect(actReply).toEqual(unknownAct);

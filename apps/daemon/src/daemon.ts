@@ -519,6 +519,10 @@ export class Daemon {
     return { sessions, background: background + this.#worktreeExec.size };
   }
 
+  removeMigratedLegacy(): void {
+    this.#db.removeMigratedLegacy();
+  }
+
   async close(): Promise<void> {
     this.#closing = true;
     const [terminals, worktreeExec, authCleanup] = [

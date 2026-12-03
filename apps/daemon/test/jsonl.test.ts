@@ -284,8 +284,74 @@ test("migrates legacy index.json, sessions/*.jsonl, defaults, options, trust, pr
   expect(
     new AgentOptionsCache(db).apply("claude", { properties: { model: { type: "string" } } }),
   ).toMatchObject({ properties: { model: { oneOf: [{ const: "opus", title: "Opus" }] } } });
+  expect(await Bun.file(join(dir, "index.json")).exists()).toBe(true);
+  expect(await Bun.file(join(dir, "sessions", "ok.jsonl")).exists()).toBe(true);
+  db.close();
+
+  const again = CycleDb.open(dir);
+  expect(again.readRecords("ok", 0, 10)).toHaveLength(5);
+  again.removeMigratedLegacy();
+  for (const f of [
+    "index.json",
+    "sessions/ok.jsonl",
+    "agent-defaults.json",
+    "trust.json",
+    "providers.json",
+  ])
+    expect(await Bun.file(join(dir, f)).exists()).toBe(false);
+  expect(await Bun.file(join(dir, "connectors")).exists()).toBe(false);
+  again.close();
+});
+
+const legacySession = (createdAt: string) => ({
+  agent: "claude",
+  agentSessionId: "a",
+  cwd: "/work",
+  createdAt,
+  turnOpen: false,
+});
+const legacyRec = (seq: number, data: unknown) =>
+  JSON.stringify({ seq, ts: "2026-11-18T00:00:01.000Z", kind: "update", data });
+const writeLegacyIndex = (sessions: Record<string, unknown>) =>
+  writeFile(join(dir, "index.json"), JSON.stringify({ version: 1, sessions }));
+
+test("a daemon rolled back after migration still finds its files, and what it adds comes back once", async () => {
+  await mkdir(join(dir, "sessions"), { recursive: true });
+  await writeLegacyIndex({ s1: legacySession("2026-11-18T00:00:00.000Z") });
+  await writeFile(
+    join(dir, "sessions", "s1.jsonl"),
+    `${legacyRec(1, { sessionUpdate: "user_message" })}\n`,
+  );
+  CycleDb.open(dir).close();
+  expect(await Bun.file(join(dir, "index.json")).exists()).toBe(true);
+
+  await writeLegacyIndex({
+    s1: legacySession("2026-11-18T00:00:00.000Z"),
+    s2: legacySession("2026-11-19T00:00:00.000Z"),
+  });
+  await writeFile(
+    join(dir, "sessions", "s2.jsonl"),
+    `${legacyRec(1, { sessionUpdate: "user_message" })}\n`,
+  );
+  const db = CycleDb.open(dir);
+  expect(new SessionIndex(db).get("s2")?.prompted).toBe(true);
+  expect(db.readRecords("s1", 0, 10)).toHaveLength(1);
+  db.close();
+  const reopened = CycleDb.open(dir);
+  expect(reopened.readRecords("s2", 0, 10)).toHaveLength(1);
+  reopened.close();
+});
+
+test("a legacy log that cannot be read is kept on disk and the session says its history failed", async () => {
+  await mkdir(join(dir, "sessions"), { recursive: true });
+  await writeLegacyIndex({ bad: legacySession("2026-11-18T00:00:00.000Z") });
+  const broken = `${legacyRec(1, { sessionUpdate: "user_message" })}\nnot json\n${legacyRec(3, {})}\n`;
+  await writeFile(join(dir, "sessions", "bad.jsonl"), broken);
+  const db = CycleDb.open(dir);
+  expect(db.logMeta("bad")?.historyFailed).toBe(true);
+  db.removeMigratedLegacy();
+  expect(await readFile(join(dir, "sessions", "bad.jsonl"), "utf8")).toBe(broken);
   expect(await Bun.file(join(dir, "index.json")).exists()).toBe(false);
-  expect(await Bun.file(join(dir, "sessions", "ok.jsonl")).exists()).toBe(false);
   db.close();
 });
 

@@ -238,23 +238,35 @@ const secureSqliteFiles = (file: string): void => {
     if (fs.existsSync(c)) fs.chmodSync(c, 0o600);
 };
 
-const validateAndReadLegacy = (dataDir: string) => {
-  const files = {
-    idxFile: dd.indexPath(dataDir),
-    defFile: dd.defaultsPath(dataDir),
-    optFile: dd.optionsCachePath(dataDir),
-    trFile: dd.trustPath(dataDir),
-    provFile: dd.providersPath(dataDir),
-    catFile: join(dataDir, "connectors", "catalog.json"),
-    credFile: join(dataDir, "connectors", "credentials.json"),
-    gwFile: dd.gatewayPath(dataDir),
-  };
-  if (!Object.values(files).some(fs.existsSync)) return undefined;
+const LEGACY_NS = "migration";
+const LEGACY_KEY = "legacy_files";
+
+const legacyFiles = (dataDir: string) => ({
+  idxFile: dd.indexPath(dataDir),
+  defFile: dd.defaultsPath(dataDir),
+  optFile: dd.optionsCachePath(dataDir),
+  trFile: dd.trustPath(dataDir),
+  provFile: dd.providersPath(dataDir),
+  catFile: join(dataDir, "connectors", "catalog.json"),
+  credFile: join(dataDir, "connectors", "credentials.json"),
+  gwFile: dd.gatewayPath(dataDir),
+});
+
+const legacyStamp = (dataDir: string): string => {
+  const st = fs.statSync(dd.indexPath(dataDir), { throwIfNoEntry: false });
+  return JSON.stringify(st ? `${st.size}:${st.mtimeMs}` : null);
+};
+
+const validateAndReadLegacy = (dataDir: string, sessionsOnly = false) => {
+  const files = legacyFiles(dataDir);
+  if (!(sessionsOnly ? [files.idxFile] : Object.values(files)).some(fs.existsSync))
+    return undefined;
   const index = readStrictLegacy(
     files.idxFile,
     LegacyIndexSchema,
     (d) => new IndexUnreadableError(files.idxFile, d),
   );
+  if (sessionsOnly) return { index };
   const defaults = readStrictLegacy(
     files.defFile,
     LegacyDefaultsSchema,
@@ -383,7 +395,6 @@ export class CycleDb {
       CycleDb.#initSchema(sqlite);
       return new CycleDb(sqlite, undefined);
     }
-    const legacy = validateAndReadLegacy(dataDirOrMemory);
     fs.mkdirSync(dataDirOrMemory, { recursive: true, mode: 0o700 });
     const file = dd.dbPath(dataDirOrMemory);
     const sqlite = new Database(file, { create: true });
@@ -394,7 +405,7 @@ export class CycleDb {
       secureSqliteFiles(file);
       CycleDb.#initSchema(sqlite);
       const db = new CycleDb(sqlite, dataDirOrMemory);
-      if (legacy) db.#applyLegacyMigration(dataDirOrMemory, legacy);
+      db.#importLegacy(dataDirOrMemory);
       secureSqliteFiles(file);
       return db;
     } catch (e) {
@@ -416,82 +427,102 @@ export class CycleDb {
     );
   }
 
+  #importLegacy(dataDir: string): void {
+    const mark = this.hostGet(LEGACY_NS, LEGACY_KEY)?.valueJson;
+    const stamp = legacyStamp(dataDir);
+    if (mark === stamp) return;
+    const topUp = mark !== undefined;
+    const legacy = validateAndReadLegacy(dataDir, topUp);
+    this.transaction(() => {
+      if (legacy) this.#applyLegacyMigration(dataDir, legacy, topUp);
+      this.hostSet(LEGACY_NS, LEGACY_KEY, stamp);
+    });
+  }
+
   #applyLegacyMigration(
     dataDir: string,
     legacy: NonNullable<ReturnType<typeof validateAndReadLegacy>>,
+    topUp: boolean,
   ): void {
-    const [migratedLogs, sessDir] = [[] as string[], dd.sessionsDir(dataDir)];
-    this.transaction(() => {
-      if (legacy.index) {
-        for (const [id, rawEntry] of Object.entries(legacy.index.sessions)) {
-          const logFile = SAFE_ID.test(id) ? join(sessDir, `${id}.jsonl`) : undefined;
-          let rawRecords: LogRecord[] | undefined;
-          if (logFile && fs.existsSync(logFile)) {
-            try {
-              rawRecords = parseLegacyLog(id, fs.readFileSync(logFile, "utf8"));
-            } catch {}
-          }
-          if (!rawRecords || !logFile) {
-            const { logStamp: _s, lastSeq: _l, ...clean } = rawEntry;
-            this.putSession(id, clean.createdAt, JSON.stringify(clean));
-            this.markHistoryFailed(id);
-            continue;
-          }
-          const updatedAt =
-            rawRecords.findLast((r) => r.kind !== "meta")?.ts ?? rawEntry.updatedAt ?? undefined;
-          const compacted = compactChunks(rawRecords);
-          const [lastSeq, cmd] = [
-            compacted.at(-1)?.seq ?? 0,
-            compacted.findLast((r) => r.kind === "update" && isCommandsData(r.data)),
-          ];
-          const { logStamp: _stamp, ...rest } = rawEntry;
-          const migrated: SessionEntry = {
-            ...rest,
-            ...(rest.prompted === undefined ? { prompted: rawRecords.some(isUserMessage) } : {}),
-            lastSeq,
-            ...(updatedAt !== undefined ? { updatedAt } : {}),
-          };
-          this.putSession(id, migrated.createdAt, JSON.stringify(migrated));
-          this.ensureLog(id);
-          this.#q(
-            "UPDATE session_logs SET last_seq = ?, updated_at = ?, last_commands = ? WHERE session_id = ?",
-          ).run(lastSeq, updatedAt ?? null, cmd ? commandsKey(cmd.data) : null, id);
-          this.#q("UPDATE session_logs SET compacted_seq = ? WHERE session_id = ?").run(
-            settledSeqOf(compacted, 0),
-            id,
-          );
-          const ins = this.#q(SQL_REC_INS);
-          for (const rec of compacted)
-            ins.run(id, rec.seq, rec.ts, rec.kind, rec.merged ?? null, JSON.stringify(rec.data));
-          migratedLogs.push(logFile);
-        }
+    const sessDir = dd.sessionsDir(dataDir);
+    const known = this.#q("SELECT 1 FROM sessions WHERE id = ?");
+    for (const [id, rawEntry] of Object.entries(legacy.index?.sessions ?? {})) {
+      if (known.get(id) !== null) continue;
+      const logFile = SAFE_ID.test(id) ? join(sessDir, `${id}.jsonl`) : undefined;
+      let rawRecords: LogRecord[] | undefined;
+      if (logFile && fs.existsSync(logFile)) {
+        try {
+          rawRecords = parseLegacyLog(id, fs.readFileSync(logFile, "utf8"));
+        } catch {}
       }
-      for (const [agent, cfg] of Object.entries(legacy.defaults?.agents ?? {}))
-        if (Object.keys(cfg).length > 0) this.hostSet("agent_defaults", agent, JSON.stringify(cfg));
-      for (const [agent, map] of Object.entries(legacy.optionsCache?.agents ?? {}))
-        this.hostSet("agent_options", agent, JSON.stringify(map));
-      for (const [folder, trusted] of Object.entries(legacy.trust?.folders ?? {}))
-        this.workspaceSet(folder, "trusted", JSON.stringify(trusted));
-      if (legacy.providers)
-        this.hostSet("providers", "list", JSON.stringify(legacy.providers.providers));
-      for (const [id, item] of Object.entries(legacy.catalog?.items ?? {}))
-        this.hostSet("connector_catalog", id, JSON.stringify(item));
-      for (const [id, item] of Object.entries(legacy.credentials?.items ?? {}))
-        this.hostSet("connector_vault", id, JSON.stringify(item));
-      if (legacy.gateway) this.hostSet("gateway", "credential", JSON.stringify(legacy.gateway));
-    });
-    const f = legacy.files;
-    const rmFiles = [
-      ...(legacy.index ? [f.idxFile, ...migratedLogs] : []),
-      ...(legacy.defaults ? [f.defFile] : []),
-      ...(fs.existsSync(f.optFile) ? [f.optFile] : []),
-      ...(legacy.trust ? [f.trFile] : []),
-      ...(legacy.providers ? [f.provFile] : []),
-      ...(legacy.catalog ? [f.catFile] : []),
-      ...(legacy.credentials ? [f.credFile] : []),
-      ...(legacy.gateway ? [f.gwFile] : []),
-    ];
-    for (const file of rmFiles) {
+      if (!rawRecords || !logFile) {
+        const { logStamp: _s, lastSeq: _l, ...clean } = rawEntry;
+        this.putSession(id, clean.createdAt, JSON.stringify(clean));
+        this.markHistoryFailed(id);
+        continue;
+      }
+      const updatedAt =
+        rawRecords.findLast((r) => r.kind !== "meta")?.ts ?? rawEntry.updatedAt ?? undefined;
+      const compacted = compactChunks(rawRecords);
+      const [lastSeq, cmd] = [
+        compacted.at(-1)?.seq ?? 0,
+        compacted.findLast((r) => r.kind === "update" && isCommandsData(r.data)),
+      ];
+      const { logStamp: _stamp, ...rest } = rawEntry;
+      const migrated: SessionEntry = {
+        ...rest,
+        ...(rest.prompted === undefined ? { prompted: rawRecords.some(isUserMessage) } : {}),
+        lastSeq,
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+      };
+      this.putSession(id, migrated.createdAt, JSON.stringify(migrated));
+      this.ensureLog(id);
+      this.#q(
+        "UPDATE session_logs SET last_seq = ?, updated_at = ?, last_commands = ? WHERE session_id = ?",
+      ).run(lastSeq, updatedAt ?? null, cmd ? commandsKey(cmd.data) : null, id);
+      this.#q("UPDATE session_logs SET compacted_seq = ? WHERE session_id = ?").run(
+        settledSeqOf(compacted, 0),
+        id,
+      );
+      const ins = this.#q(SQL_REC_INS);
+      for (const rec of compacted)
+        ins.run(id, rec.seq, rec.ts, rec.kind, rec.merged ?? null, JSON.stringify(rec.data));
+    }
+    if (topUp) return;
+    for (const [agent, cfg] of Object.entries(legacy.defaults?.agents ?? {}))
+      if (Object.keys(cfg).length > 0) this.hostSet("agent_defaults", agent, JSON.stringify(cfg));
+    for (const [agent, map] of Object.entries(legacy.optionsCache?.agents ?? {}))
+      this.hostSet("agent_options", agent, JSON.stringify(map));
+    for (const [folder, trusted] of Object.entries(legacy.trust?.folders ?? {}))
+      this.workspaceSet(folder, "trusted", JSON.stringify(trusted));
+    if (legacy.providers)
+      this.hostSet("providers", "list", JSON.stringify(legacy.providers.providers));
+    for (const [id, item] of Object.entries(legacy.catalog?.items ?? {}))
+      this.hostSet("connector_catalog", id, JSON.stringify(item));
+    for (const [id, item] of Object.entries(legacy.credentials?.items ?? {}))
+      this.hostSet("connector_vault", id, JSON.stringify(item));
+    if (legacy.gateway) this.hostSet("gateway", "credential", JSON.stringify(legacy.gateway));
+  }
+
+  removeMigratedLegacy(): void {
+    const dataDir = this.dataDir;
+    if (dataDir === undefined) return;
+    if (this.hostGet(LEGACY_NS, LEGACY_KEY)?.valueJson !== legacyStamp(dataDir)) return;
+    const sessDir = dd.sessionsDir(dataDir);
+    const failed = new Set(
+      (
+        this.#q("SELECT session_id FROM session_logs WHERE history_failed = 1").all() as {
+          session_id: string;
+        }[]
+      ).map((r) => r.session_id),
+    );
+    const logs = fs.existsSync(sessDir)
+      ? fs
+          .readdirSync(sessDir)
+          .filter((n) => n.endsWith(".jsonl") && !failed.has(n.slice(0, -6)))
+          .map((n) => join(sessDir, n))
+      : [];
+    for (const file of [...Object.values(legacyFiles(dataDir)), ...logs]) {
       try {
         fs.unlinkSync(file);
       } catch {}
@@ -501,6 +532,7 @@ export class CycleDb {
         if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
       } catch {}
     }
+    this.hostSet(LEGACY_NS, LEGACY_KEY, legacyStamp(dataDir));
   }
 
   get isClosed(): boolean {
