@@ -209,6 +209,26 @@ describe("graph in reads", () => {
   });
 });
 
+test("a graph read from the work item's body goes out as plan_doc, which every desktop parses", async () => {
+  await store.save(run("CYC-4"));
+  await store.saveGraph({
+    ...graphOf([node("n1", 0, { status: "running" })], "n1"),
+    runKey: "CYC-4",
+    source: "issue_body",
+  });
+  const board = LoopBoardSchema.parse(await api.call(LOOP_BOARD_GET, { project: "CYC" }));
+  expect(board.columns[0]?.cards.find((c) => c.key === "CYC-4")?.graph?.source).toBe("plan_doc");
+  const ticket = LoopTicketDetailSchema.parse(
+    await api.call(LOOP_TICKET_GET, { project: "CYC", key: "CYC-4" }),
+  );
+  expect(ticket.graph?.source).toBe("plan_doc");
+  const detail = LoopRunDetailSchema.parse(
+    await api.call(LOOP_RUN_GET, { project: "CYC", key: "CYC-4" }),
+  );
+  expect(detail.graph?.source).toBe("plan_doc");
+  expect(store.loadGraph("CYC-4")?.source).toBe("issue_body");
+});
+
 describe("role, verdict and report", () => {
   test("QA node carries them in ticket and run detail; old nodes without them still parse", async () => {
     await store.save(run("CYC-4"));

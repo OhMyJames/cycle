@@ -226,6 +226,7 @@ const graphOf = (g: TaskGraph, roles?: readonly string[]): P.LoopGraph => {
     .sort((a, b) => a.position - b.position);
   return {
     ...g,
+    source: g.source === "issue_body" ? "plan_doc" : g.source,
     currentNodeId: g.currentNodeId !== null && drop.has(g.currentNodeId) ? null : g.currentNodeId,
     nodes,
   };
