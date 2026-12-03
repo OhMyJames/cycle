@@ -281,7 +281,6 @@ export async function runCleanup(input: {
   flows: Record<RunKind, Flow>;
   plan: PlanFlow;
   active: ReadonlySet<string>;
-  flush?: (issueId: number) => Promise<unknown>;
 }): Promise<void> {
   const { deps, flows, plan, active } = input;
   const { config, store, log } = deps;
@@ -293,17 +292,6 @@ export async function runCleanup(input: {
       );
   for (const run of store.uncleanedTerminal()) {
     if (active.has(run.key)) continue;
-    const moved = await (flows[run.kind].followMerge?.(run) ?? Promise.resolve(undefined)).catch(
-      (e) => {
-        log(`cleanup of ${run.key} failed: ${e instanceof Error ? e.message : String(e)}`);
-        return null;
-      },
-    );
-    if (moved === null) continue;
-    if (moved !== undefined) {
-      await input.flush?.(moved);
-      continue;
-    }
     const task =
       run.worktree === null && run.phase === "done"
         ? settleMerged(deps, flows[run.kind], run)

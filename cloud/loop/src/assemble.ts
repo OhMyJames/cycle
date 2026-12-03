@@ -150,10 +150,13 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
   };
   if (file.repo?.forge === "gitlab" && file.repo.autoMerge === undefined)
     plog("warning: repo.autoMerge is not set for a GitLab Project; the loop merges as before");
+  const noticeMs = (t: Cfg.Tuning) => (t.permissionNoticeMinutes ?? 0) * 60_000;
+  let permissionNoticeMs = noticeMs(file.tuning ?? {});
   const tuning = {
     initial: file.tuning ?? {},
     reload: async () => {
       const next = await o.readTuning();
+      permissionNoticeMs = noticeMs(next);
       const s = next.trackerTimeoutSeconds;
       tracker.setTimeoutMs(s !== undefined ? s * 1000 : DEFAULT_TIMEOUT_MS);
       return next;
@@ -188,7 +191,7 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     if (round) permissionNotice(`plan-${round.id}`, sid, title, { kind: "triage", id: sid });
   };
   const notices = new PermissionNotices({
-    delayMs: () => pipeline.configNow().permissionNoticeMs,
+    delayMs: () => permissionNoticeMs,
     now: clock.now,
     fire: async (sid, title, since) => {
       if (sessions.waitingIn(sid) === 0) return;
@@ -196,15 +199,11 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
       if (!run || run.phase === "blocked" || run.phase === "done") return;
       const minutes = Math.max(1, Math.round((clock.now().getTime() - since.getTime()) / 60_000));
       const sessionKind = sessionOfId(run, sid)?.kind ?? "dev";
-      await tellWaiting(
-        { store, reconcile: { flush: (id, opts) => pipeline.flushIssue(id ?? run.issueId, opts) } },
-        run,
-        {
-          body: permissionComment({ phase: run.phase, minutes, sessionKind, title }),
-          dedupe: `permission_wait:${sid}:${since.toISOString()}`,
-          minutes,
-        },
-      );
+      await tellWaiting({ store }, run, {
+        body: permissionComment({ phase: run.phase, minutes, sessionKind, title }),
+        dedupe: `permission_wait:${sid}:${since.toISOString()}`,
+        minutes,
+      });
     },
   });
   const answered = async (sid: string): Promise<void> => {

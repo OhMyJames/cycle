@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TuningSchema, tuningToConfig } from "../src/config-file.ts";
+import { TuningSchema } from "../src/config-file.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { Reconciler } from "../src/engine/reconcile.ts";
 import { PermissionNotices, permissionComment, tellWaiting } from "../src/permission-notice.ts";
@@ -48,7 +48,6 @@ const notices = (delayMs: number) => {
 };
 
 test("off (0, the default): a wait sets no timer and tells nothing", () => {
-  expect(config().permissionNoticeMs).toBe(0);
   const { n, timers, fired } = notices(0);
   n.waiting("s-1", "Allow command?");
   expect(timers.size()).toBe(0);
@@ -100,9 +99,8 @@ test("the comment names the phase, the session and the request's first lines, cu
   expect(long).not.toContain("z".repeat(300));
 });
 
-test("tuning: permissionNoticeMinutes is 0–1440 minutes and becomes permissionNoticeMs", () => {
-  expect(tuningToConfig({ permissionNoticeMinutes: 15 })).toEqual({ permissionNoticeMs: 900_000 });
-  expect(tuningToConfig({})).toEqual({});
+test("tuning: permissionNoticeMinutes is 0–1440 minutes", () => {
+  expect(TuningSchema.safeParse({ permissionNoticeMinutes: 15 }).success).toBe(true);
   expect(TuningSchema.safeParse({ permissionNoticeMinutes: 1441 }).success).toBe(false);
   expect(TuningSchema.safeParse({ permissionNoticeMinutes: -1 }).success).toBe(false);
 });

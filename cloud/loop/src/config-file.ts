@@ -65,8 +65,6 @@ export const tuningToConfig = (t: Tuning): Partial<Config> => {
   const out: Record<string, unknown> = {};
   for (const k of DIRECT_TUNING) if (t[k] !== undefined) out[k] = t[k];
   if (t.releaseNodeModules !== undefined) out.releaseNodeModules = t.releaseNodeModules;
-  if (t.permissionNoticeMinutes !== undefined)
-    out.permissionNoticeMs = t.permissionNoticeMinutes * 60_000;
   if (t.networkRetryDelaysSeconds !== undefined)
     out.networkRetryDelaysMs = t.networkRetryDelaysSeconds.map((n) => n * 1000);
   for (const [src, dst, mul] of SCALED_TUNING)

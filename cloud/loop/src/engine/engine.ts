@@ -4,7 +4,6 @@ import { CriteriaBook } from "../criteria.ts";
 import type { PrFlow } from "../flows/pr/index.ts";
 import { isNetworkError } from "../network.ts";
 import type { PlanFlow } from "../operator/plan/index.ts";
-import { projectPrompt } from "../preflight.ts";
 import { applyPatch, type RunRecord } from "../store.ts";
 import * as T from "../types.ts";
 import * as F from "./flow.ts";
@@ -53,13 +52,7 @@ export class Engine {
   #flush = (issueId?: number) =>
     this.#reconcile.flush(issueId, { capMs: this.#d.mirrorCapMs ?? 10_000 });
   #cleanup = () =>
-    W.runCleanup({
-      deps: this.#d,
-      flows: this.#flows,
-      plan: this.#plan,
-      active: this.#active,
-      flush: (id) => this.#flush(id),
-    });
+    W.runCleanup({ deps: this.#d, flows: this.#flows, plan: this.#plan, active: this.#active });
   #flowOf = (run: RunRecord): F.Flow => this.#flows[run.kind];
   #fieldOf = (run: RunRecord): T.LoopPhase | null =>
     run.phase === "blocked" || run.phase === "done"
@@ -69,8 +62,6 @@ export class Engine {
     return { ...this.#deps, config: this.#stepConfig.getStore() ?? this.#configNow() };
   }
   #configNow = (): T.Config => ({ ...this.#deps.config, ...tuningToConfig(this.#tuning) });
-  configNow = (): T.Config => this.#configNow();
-  flushIssue = (issueId: number, opts?: { capMs?: number }) => this.#reconcile.flush(issueId, opts);
   get intervalSeconds(): number | undefined {
     return this.#tuning.intervalSeconds;
   }
@@ -449,11 +440,7 @@ export class Engine {
         this.#d.clock,
       );
       const result = await this.#d.sessions
-        .turn(sessionId, projectPrompt(prompt, config.verification), {
-          ...context,
-          run: key,
-          onActivity,
-        })
+        .turn(sessionId, prompt, { ...context, run: key, onActivity })
         .finally(() => this.#activeSessions.delete(key));
       if (result.interrupted !== true || result.timedOut || this.#d.stopped?.() === true)
         return result;

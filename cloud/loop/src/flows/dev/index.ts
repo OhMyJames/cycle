@@ -1461,6 +1461,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     makeCtx(host, asDev(p.run), p.issue, p.book, p.save);
   const emptyBook = C.CriteriaBook.fromSpecs([]);
   let lastWatch = 0;
+  let lastMergeWatch = 0;
   return {
     kind: "dev",
     phases: {
@@ -1521,6 +1522,16 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     async watch() {
       const { config, store, clock, log, forge } = host.d;
       const now = clock.now().getTime();
+      if (
+        config.moveToDoneOnMerge &&
+        (lastMergeWatch === 0 || now - lastMergeWatch >= config.mergePollIntervalMs)
+      ) {
+        lastMergeWatch = now;
+        for (const run of store.uncleanedTerminal())
+          await followMerge(host.d, run).catch((err) =>
+            log(`merge watch: ${run.key}: ${err instanceof Error ? err.message : String(err)}`),
+          );
+      }
       if (lastWatch !== 0 && now - lastWatch < config.ciPollIntervalMs) return;
       lastWatch = now;
       const rows = store.transaction((tx) => ({ waits: tx.waits(), due: tx.dueWaits() }));
@@ -1632,38 +1643,39 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
         session: `Dev 会话「[${a.run.key}] Dev」`,
         redact: (s) => s,
       }),
-    followMerge: (run) => followMerge(host.d, run),
     async whenDone(run) {
+      const { config, forge, tracker } = host.d;
       const prUrl = asDev(run).dev.prUrl;
       if (!prUrl) return "keep";
-      const read = await host.d.forge.prState(where(host, host.d.config.repoRoot), prUrl);
+      const read = await forge.prState(where(host, config.repoRoot), prUrl);
       if (!read.ok) return "keep";
-      return read.state === "CLOSED"
-        ? { note: "cleanup_skipped_unmerged" }
-        : read.state === "MERGED"
-          ? "remove"
-          : "keep";
+      if (read.state === "CLOSED") return { note: "cleanup_skipped_unmerged" };
+      if (read.state !== "MERGED") return "keep";
+      const waitsForDone =
+        config.moveToDoneOnMerge &&
+        (await tracker.get(run.issueNumber)).columnId === config.columns.inReview;
+      return waitsForDone ? "keep" : "remove";
     },
   };
 };
 
-async function followMerge(deps: F.Deps, run: S.RunRecord): Promise<number | undefined> {
+async function followMerge(deps: F.Deps, run: S.RunRecord): Promise<void> {
   const { config, store, forge, tracker } = deps;
-  if (!config.moveToDoneOnMerge || run.kind !== "dev" || run.phase !== "done") return undefined;
+  if (run.kind !== "dev" || run.phase !== "done") return;
   const prUrl = run.dev.prUrl;
-  if (prUrl === null) return undefined;
+  if (prUrl === null) return;
   const issue = await tracker.get(run.issueNumber);
-  if (issue.columnId !== config.columns.inReview) return undefined;
+  if (issue.columnId !== config.columns.inReview) return;
   const read = await forge
     .prState({ cwd: config.repoRoot, timeoutMs: config.commandTimeoutMs }, prUrl)
     .catch(() => undefined);
-  if (!read?.ok) return undefined;
+  if (!read?.ok) return;
   if (read.state === "CLOSED") {
     if (!store.latestEvent(run.key, "pr_closed_unmerged"))
       store.event(run.key, "pr_closed_unmerged", { prUrl });
-    return undefined;
+    return;
   }
-  if (read.state !== "MERGED") return undefined;
+  if (read.state !== "MERGED") return;
   const dedupe = `merged-done:${run.key}:${prUrl}`;
   store.transaction((tx) => {
     const fresh = RC.writeIntent(tx, {
@@ -1682,7 +1694,6 @@ async function followMerge(deps: F.Deps, run: S.RunRecord): Promise<number | und
     });
     if (fresh) tx.event(run.key, "merged_to_done", { prUrl });
   });
-  return issue.id;
 }
 
 const CI_RECHECK_MS = 10 * 60_000;

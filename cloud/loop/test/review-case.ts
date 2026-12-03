@@ -75,8 +75,9 @@ export const runReviewCase = async (
     review: [done(`${CHECKED}${REVIEW_MERGE}`)],
   });
   const store = SqliteStore.open(dir, () => new Date("2026-11-27T00:00:00Z"));
+  const cfg = config({ stateDir: dir, repoRoot: join(dir, "repo"), ...over });
   const pipeline = new Pipeline({
-    config: config({ stateDir: dir, repoRoot: join(dir, "repo"), ...over }),
+    config: cfg,
     tracker,
     sessions,
     exec,
@@ -89,5 +90,5 @@ export const runReviewCase = async (
   });
   const result = await pipeline.step();
   const events = await store.events();
-  return { result, tracker, world: w, events, sessions, store, pipeline };
+  return { result, tracker, world: w, events, sessions, store, pipeline, config: cfg };
 };

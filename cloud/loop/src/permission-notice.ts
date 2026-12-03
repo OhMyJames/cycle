@@ -66,7 +66,7 @@ export const permissionComment = (a: {
 };
 
 export const tellWaiting = async (
-  d: { store: LoopStore; reconcile: Pick<Reconciler, "flush"> },
+  d: { store: LoopStore; reconcile?: Pick<Reconciler, "flush"> },
   run: RunRecord,
   note: { body: string; dedupe: string; minutes: number },
 ): Promise<boolean> => {
@@ -78,6 +78,6 @@ export const tellWaiting = async (
     tx.event(run.key, "permission_noticed", { minutes: note.minutes });
     return true;
   });
-  if (written) await d.reconcile.flush(issue.id, { capMs: 10_000 });
+  if (written) await d.reconcile?.flush(issue.id, { capMs: 10_000 });
   return written;
 };
