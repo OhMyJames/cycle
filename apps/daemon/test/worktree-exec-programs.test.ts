@@ -324,3 +324,19 @@ test("executor.verifyPrograms takes paths inside the worktree, never ones that l
   ])
     expect([bad, parse(bad)]).toEqual([bad, false]);
 });
+
+test("a listed path runs as the file it resolves to inside the worktree", async () => {
+  const { wt, request } = await setup(["scripts/link.sh"]);
+  await repoScript(wt.path, "scripts/real.sh", 'echo "$0"');
+  await symlink(join(wt.path, "scripts", "real.sh"), join(wt.path, "scripts", "link.sh"));
+  const ran = await request(worktreeVerify.name, {
+    cwd: wt.path,
+    runKey: "HUB-10",
+    argv: ["scripts/link.sh"],
+    timeoutMs: 15_000,
+  });
+  expect([ran.code, String(ran.output).trim()]).toEqual([
+    0,
+    join(await realpath(wt.path), "scripts", "real.sh"),
+  ]);
+});

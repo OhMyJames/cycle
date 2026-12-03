@@ -42,6 +42,9 @@ test("merged: moved to Done in the round the merge is seen, with a comment and m
 test("closed without merging: not moved, one pr_closed_unmerged however many rounds", async () => {
   const s = await handedOver("CLOSED");
   await s.pipeline.step();
+  const run = await s.store.load("CYC-1");
+  if (run === undefined) throw new Error("no run");
+  await s.store.save({ ...run, cleanupNote: "cleanup_skipped_dirty" });
   await s.pipeline.step();
   expect(s.tracker.moves.at(-1)).toBe("CYC-1:inReview");
   expect((await kinds(s)).filter((k) => k === "pr_closed_unmerged")).toHaveLength(1);

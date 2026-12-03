@@ -327,7 +327,8 @@ async function movedToDone(deps: Deps, run: RunRecord): Promise<number | undefin
     .catch(() => undefined);
   if (!read?.ok) return undefined;
   if (read.state === "CLOSED") {
-    saveNote(deps, run, "pr_closed_unmerged", { prUrl });
+    if (!store.latestEvent(run.key, "pr_closed_unmerged"))
+      store.event(run.key, "pr_closed_unmerged", { prUrl });
     return undefined;
   }
   if (read.state !== "MERGED") return undefined;

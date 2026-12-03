@@ -282,8 +282,8 @@ const checkProgram = async (
   const [real, root] = await Promise.all([fsp.realpath(path), fsp.realpath(worktree)]).catch(() => {
     throw refuse();
   });
-  if (real !== root && !real.startsWith(`${root}/`)) throw refuse();
-  return path;
+  if (!real.startsWith(`${root}/`)) throw refuse();
+  return real;
 };
 
 const projectEnv = (env: Readonly<Record<string, string>> | undefined): Record<string, string> => {
