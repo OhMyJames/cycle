@@ -7,6 +7,7 @@ import { effectiveWorkers } from "./loop.ts";
 import { Operator } from "./operator/index.ts";
 import { Pipeline } from "./pipeline.ts";
 import { DEFAULT_TIMEOUT_MS, PlanTracker } from "./plan-mcp.ts";
+import { devShapes } from "./policy.ts";
 import { daemonWorkspace } from "./ports/daemon-workspace.ts";
 import { errMsg } from "./ports/forge.ts";
 import { type DeliveryRepo, initDeliveryRepo } from "./ports/git.ts";
@@ -141,6 +142,7 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
       blockedThreshold: file.operator?.blockedThreshold ?? 3,
       inspectIntervalMinutes: file.operator?.inspectIntervalMinutes ?? 60,
     },
+    verification: file.verification ?? null,
   };
   const tuning = {
     initial: file.tuning ?? {},
@@ -203,6 +205,8 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     (sid) => void answered(sid),
     name,
     (r) => config.roles[r].plugins,
+    "daemon",
+    devShapes(config.verification),
   );
   const onRedact = (kinds: SecretKind[], runKey = "outbound") =>
     store.event(runKey, "secrets_redacted", { kinds: kinds.join(",") });
@@ -338,6 +342,7 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     store,
     labels,
     eligibility,
+    verification: config.verification,
     workers,
     cancelRun: (key) => pipeline.cancelRun(key),
     runIfInactive: (key, fn) => pipeline.runIfInactive(key, fn),

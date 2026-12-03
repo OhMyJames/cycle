@@ -1,10 +1,13 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute, join, posix, sep } from "node:path";
 import { z } from "zod";
-import { ALLOWED_COMMANDS, headingBody, parseCriteria, parseVerify } from "./criteria.ts";
+import { allowedCommands, headingBody, parseCriteria, parseVerify } from "./criteria.ts";
 import { unquoteGitPath } from "./guard/floor.ts";
 import { errMsg } from "./ports/forge.ts";
 import type { Config, Issue } from "./types.ts";
+import { gateCommands, type Verification } from "./verify-rules.ts";
+
+type Ver = Verification | null | undefined;
 
 export const MAX_PLANNED_NODES = 8;
 export const MAX_TOTAL_NODES = 12;
@@ -112,7 +115,7 @@ export const lexicalHintProblem = (h: string): string | undefined => {
 
 export const validateGraphSpecs = (
   rawNodes: unknown,
-  opts: { maxNodes?: number; allowFixIds?: boolean } = {},
+  opts: { maxNodes?: number; allowFixIds?: boolean; verification?: Ver } = {},
 ): GraphValidation => {
   const [maxNodes, allowFixIds] = [opts.maxNodes ?? MAX_PLANNED_NODES, opts.allowFixIds ?? false];
   if (!Array.isArray(rawNodes))
@@ -158,9 +161,9 @@ export const validateGraphSpecs = (
     if (seen.has(s.id)) reasons.push(`Duplicate Task Graph node id "${s.id}".`);
     else seen.add(s.id);
     for (const cmd of s.verify)
-      if (!parseVerify(cmd))
+      if (!parseVerify(cmd, opts.verification))
         reasons.push(
-          `Task Graph node "${s.id}" has disallowed verify command \`${cmd}\` (allowed: ${ALLOWED_COMMANDS}).`,
+          `Task Graph node "${s.id}" has disallowed verify command \`${cmd}\` (allowed: ${allowedCommands(opts.verification)}).`,
         );
     for (const h of s.filesHint) {
       const p = lexicalHintProblem(h);
@@ -219,7 +222,7 @@ const parseGraphNodes = (code: string, pfx: string) => {
     return invalid(`${pfx}: ${errMsg(e)}.`);
   }
 };
-export const parsePlanGraph = (planMarkdown: string): PlanGraphParse => {
+export const parsePlanGraph = (planMarkdown: string, verification?: Ver): PlanGraphParse => {
   const body = headingBody(planMarkdown, "执行图") ?? headingBody(planMarkdown, "Task Graph");
   if (body === undefined) return { found: false };
   const match = /```json[ \t]*\r?\n([\s\S]*?)```/i.exec(body);
@@ -234,7 +237,10 @@ export const parsePlanGraph = (planMarkdown: string): PlanGraphParse => {
     match[1] ?? "",
     "The Task Graph JSON block in Plan is not valid JSON",
   );
-  return { found: true, ...(parsed.ok ? validateGraphSpecs(parsed.nodes) : parsed) };
+  return {
+    found: true,
+    ...(parsed.ok ? validateGraphSpecs(parsed.nodes, { verification }) : parsed),
+  };
 };
 
 const isDoneStatus = (s: TaskNodeStatus): boolean => s === "passed" || s === "skipped";
@@ -325,10 +331,10 @@ const nextSeq = (graph: TaskGraph, prefix: string): number => {
     return hit ? Math.max(m, Number.parseInt(hit[1] as string, 10) + 1) : m;
   }, 1);
 };
-const safeVerifyOf = (verify: string[], readOnly = false): string[] => {
+const safeVerifyOf = (verify: string[], v: Ver, readOnly = false): string[] => {
   if (readOnly) return [];
-  const valid = [...new Set(verify.filter((c) => parseVerify(c) !== undefined))];
-  return valid.length > 0 ? valid : ["bun run check"];
+  const valid = [...new Set(verify.filter((c) => parseVerify(c, v) !== undefined))];
+  return valid.length > 0 ? valid : gateCommands(v);
 };
 const appendNode = (g: TaskGraph, node: TaskNode, updatedAt: string): TaskGraph =>
   TaskGraphSchema.parse({ ...g, revision: g.revision + 1, nodes: [...g.nodes, node], updatedAt });
@@ -339,6 +345,7 @@ type FixNodeInput = {
   nowIso: string;
   maxTotalNodes?: number;
   role?: TaskNodeRole;
+  verification?: Ver;
 };
 export const appendFixNode = (graph: TaskGraph, input: FixNodeInput) => {
   const cap = input.maxTotalNodes ?? MAX_TOTAL_NODES;
@@ -357,14 +364,18 @@ export const appendFixNode = (graph: TaskGraph, input: FixNodeInput) => {
     goal: input.goal.trim() || "Fix the reported verification/review findings.",
     dependsOn: graph.nodes.filter((n) => isDoneStatus(n.status)).map((n) => n.id),
     filesHint: [],
-    verify: safeVerifyOf(input.verify, role === "research" || role === "design"),
+    verify: safeVerifyOf(
+      input.verify,
+      input.verification,
+      role === "research" || role === "design",
+    ),
     ...blankRuntime(),
   };
   return { ok: true as const, graph: appendNode(graph, node, input.nowIso), node };
 };
 export const appendQaNode = (
   graph: TaskGraph,
-  input: { commitSha: string; verify: string[]; nowIso: string },
+  input: { commitSha: string; verify: string[]; nowIso: string; verification?: Ver },
 ) => {
   const lastDev = [...graph.nodes]
     .filter((n) => n.role !== "qa")
@@ -381,7 +392,7 @@ export const appendQaNode = (
     goal: `独立验收提交 ${input.commitSha.slice(0, 12)}`,
     dependsOn: [lastDev.id],
     filesHint: [],
-    verify: safeVerifyOf(input.verify),
+    verify: safeVerifyOf(input.verify, input.verification),
     ...blankRuntime(),
   };
   return { graph: appendNode(graph, node, input.nowIso), node };
@@ -541,7 +552,7 @@ export type PlannerCheck = GraphValidation;
 export const checkPlannerReply = async (
   text: string,
   worktree: string,
-  opts?: { localFs?: boolean },
+  opts?: { localFs?: boolean; verification?: Ver },
 ): Promise<PlannerCheck> => {
   const block = Array.from(text.matchAll(/```json[ \t]*\r?\n([\s\S]*?)```/gi)).at(-1);
   if (!block) return invalid("The reply has no fenced ```json ... ``` block with the Task Graph.");
@@ -551,7 +562,10 @@ export const checkPlannerReply = async (
     return invalid(
       `The graph has ${parsed.nodes.length} node(s); it must have ${PLANNER_MIN_NODES} to ${PLANNER_MAX_NODES}.`,
     );
-  const checked = validateGraphSpecs(parsed.nodes, { maxNodes: PLANNER_MAX_NODES });
+  const checked = validateGraphSpecs(parsed.nodes, {
+    maxNodes: PLANNER_MAX_NODES,
+    verification: opts?.verification,
+  });
   if (!checked.ok) return checked;
   const reasons: string[] = [];
   for (const s of checked.specs)

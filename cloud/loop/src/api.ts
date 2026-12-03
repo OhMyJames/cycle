@@ -17,6 +17,7 @@ import * as El from "./preflight.ts";
 import { startedColumnRole } from "./project.ts";
 import * as S from "./store.ts";
 import * as T from "./types.ts";
+import type { Verification } from "./verify-rules.ts";
 
 export type ApiTracker = Pick<Tracker, "get" | "listComments" | "comment"> & {
   getProject(): Promise<unknown>;
@@ -42,6 +43,7 @@ export type ProjectApi = {
   workers: number;
   labels: { auto: string; pending: string; skip: string; fullProcess?: string };
   eligibility?: EligibilityCfg;
+  verification?: Verification | null;
   cancelRun?: (key: string) => Promise<boolean>;
   runIfInactive?: <V>(key: string, fn: () => V | Promise<V>) => Promise<InactiveRes<V>>;
 };
@@ -690,6 +692,7 @@ export class LoopApiHandler {
       featureTypeId,
       bugTypeId,
       fullFlowLabelId: labelIdOf(setup, p.labels.fullProcess ?? "完整流程") ?? null,
+      verification: p.verification ?? null,
       closedColumnIds: setup.columns
         .filter((c) => c.stateType === "completed" || c.stateType === "canceled")
         .map((c) => c.id),
@@ -1083,7 +1086,8 @@ export class LoopApiHandler {
     const { nodeId, action, actor, actorKind } = d;
     const p = this.#project(d.project, scope);
     must(T.resolveProjectIssueKey(p.projectKey, d.key), "unknown_run");
-    if (d.verify?.some((c) => parseVerify(c) === undefined)) throw invalid("invalid_verify");
+    if (d.verify?.some((c) => parseVerify(c, p.verification) === undefined))
+      throw invalid("invalid_verify");
     const preRun = must(p.store.findRun(p.projectKey, d.key), "unknown_run");
     const res = await this.#withInactive(p, preRun.key, () =>
       p.store.transaction((tx) => {

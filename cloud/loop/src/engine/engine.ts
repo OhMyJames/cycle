@@ -4,6 +4,7 @@ import { CriteriaBook } from "../criteria.ts";
 import type { PrFlow } from "../flows/pr/index.ts";
 import { isNetworkError } from "../network.ts";
 import type { PlanFlow } from "../operator/plan/index.ts";
+import { projectPrompt } from "../preflight.ts";
 import { applyPatch, type RunRecord } from "../store.ts";
 import * as T from "../types.ts";
 import * as F from "./flow.ts";
@@ -440,7 +441,11 @@ export class Engine {
         this.#d.clock,
       );
       const result = await this.#d.sessions
-        .turn(sessionId, prompt, { ...context, run: key, onActivity })
+        .turn(sessionId, projectPrompt(prompt, config.verification), {
+          ...context,
+          run: key,
+          onActivity,
+        })
         .finally(() => this.#activeSessions.delete(key));
       if (result.interrupted !== true || result.timedOut || this.#d.stopped?.() === true)
         return result;

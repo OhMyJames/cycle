@@ -4,6 +4,7 @@ import { z } from "zod";
 import { parseGitlabUrl } from "./ports/gitlab.ts";
 import { repoDisplayName } from "./server.ts";
 import type { Config } from "./types.ts";
+import { VerificationSchema } from "./verify-rules.ts";
 
 const text = z.string().trim().min(1);
 const whole = (min: number, max: number) => z.number().int().min(min).max(max);
@@ -165,6 +166,7 @@ export const ConfigFileSchema = z.object({
   prReview: PrReviewSchema.optional(),
   operator: OperatorSchema.optional(),
   concurrency: z.unknown().optional(),
+  verification: VerificationSchema.optional(),
 });
 export type ConfigFile = Omit<
   z.infer<typeof ConfigFileSchema>,
@@ -193,6 +195,10 @@ export const parseConfigFile = (raw: string, source = "config"): ConfigFile => {
   const parsed = ConfigFileSchema.safeParse(body);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
+    if (issue?.path[0] === "verification")
+      throw new Error(
+        `${source}: Project ${String(body.projectKey)}: invalid ${issue.path.join(".")}: ${issue.message}`,
+      );
     if (issue?.path[0] === "tuning")
       throw new Error(
         `${source}: ${parsed.error.issues.map((i) => `invalid ${["tuning", ...i.path.filter((p) => p !== "tuning")].join(".")}: ${i.message}`).join("; ")}`,

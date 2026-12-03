@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import type { PermissionAnswer } from "@cycle/client";
 import type { SessionRole } from "./types.ts";
+import { restAllowed, type Verification } from "./verify-rules.ts";
 
 export type Role = SessionRole | "design";
 export type Decision = { decision: "allow" | "deny" | "ask"; reason: string };
@@ -137,7 +138,7 @@ const safeWorktreePath = (arg: string, worktree?: string): boolean => {
   const resolved = resolveIn(worktree, arg);
   return inside(worktree, resolved) && !touchesGit(worktree, resolved);
 };
-type CommandShape = {
+export type CommandShape = {
   argv: readonly string[];
   rest: "none" | ((args: string[], worktree?: string) => boolean);
 };
@@ -198,7 +199,28 @@ const DEV_ALLOW: readonly CommandShape[] = [
   },
   { argv: ["git", "branch", "--show-current"], rest: "none" },
 ];
-const simpleAllowed = (words: string[], role: Role, worktree?: string): boolean => {
+export const devShapes = (v: Verification | null | undefined): CommandShape[] =>
+  v
+    ? [
+        ...[...v.gate, ...(v.install ? [v.install] : [])].map(
+          (argv): CommandShape => ({ argv, rest: "none" }),
+        ),
+        ...v.allow.map(
+          (s): CommandShape => ({
+            argv: s.argv,
+            rest: (args, wt) =>
+              restAllowed(args, s.rest) &&
+              args.every((a) => safeWorktreePath(a.split("::")[0] as string, wt)),
+          }),
+        ),
+      ]
+    : [];
+const simpleAllowed = (
+  words: string[],
+  role: Role,
+  worktree?: string,
+  devAllow: readonly CommandShape[] = [],
+): boolean => {
   const [program, sub] = words;
   if (!program) return false;
   if (
@@ -209,7 +231,7 @@ const simpleAllowed = (words: string[], role: Role, worktree?: string): boolean 
     return true;
   return (
     role === "dev" &&
-    DEV_ALLOW.some(
+    [...DEV_ALLOW, ...devAllow].some(
       (s) =>
         words.length >= s.argv.length &&
         s.argv.every((w, i) => words[i] === w) &&
@@ -293,6 +315,7 @@ type DecideContext = {
   worktree: string;
   readRoots?: string[];
   plugins?: readonly string[];
+  devAllow?: readonly CommandShape[];
 };
 export const decide = (request: Record<string, unknown>, context: DecideContext): Decision => {
   const { role, plugins } = context;
@@ -343,7 +366,7 @@ export const decide = (request: Record<string, unknown>, context: DecideContext)
       if (!segments?.length || globs(command))
         return reject("a command with shell syntax the policy does not read");
       for (const words of segments) {
-        if (!simpleAllowed(words, research ? "research" : role, worktree))
+        if (!simpleAllowed(words, research ? "research" : role, worktree, context.devAllow))
           return reject("a command outside the allowlist");
         if (research) {
           const [prog] = words;

@@ -1,13 +1,18 @@
 import { WORKTREE_CONTEXT_MAX_BYTES, WORKTREE_CONTEXT_MAX_FILES } from "@cycle/protocol";
 import * as LP from "@cycle/protocol/loop";
 import type { LoopApiHandler, ProjectApi } from "../api.ts";
-import { CriteriaBook, criteriaSection, parseCriteria, withCriteriaSection } from "../criteria.ts";
+import {
+  allowedCommands,
+  CriteriaBook,
+  criteriaSection,
+  parseCriteria,
+  withCriteriaSection,
+} from "../criteria.ts";
 import { SqliteStore } from "../db/store.ts";
 import type { StepResult } from "../engine/flow.ts";
 import { commentIntent, ROUND_WARN_NOTICE_PREFIX, sha256 } from "../flows/ticket.ts";
 import * as B from "../parse/blocks.ts";
 import type { Workspace } from "../ports/workspace.ts";
-import { ALLOWED_COMMANDS } from "../preflight.ts";
 import { type OperatorWake, operatorBrief } from "../prompts/index.ts";
 import { sessionAgent } from "../roles.ts";
 import { computeStats } from "../stats.ts";
@@ -19,6 +24,7 @@ import {
   resolveProjectIssueKey,
   type Sessions,
 } from "../types.ts";
+import type { Verification } from "../verify-rules.ts";
 
 export { OPERATOR_VERBS, type OperatorVerb };
 
@@ -70,7 +76,11 @@ export type Validated =
 const isVerb = (v: string): v is OperatorVerb => (OPERATOR_VERBS as readonly string[]).includes(v);
 const reject = (code: RejectCode, reason: string): Validated => ({ ok: false, code, reason });
 
-export function criteriaProblems(body: string, maxCriteria: number): string[] {
+export function criteriaProblems(
+  body: string,
+  maxCriteria: number,
+  v?: Verification | null,
+): string[] {
   if (/^[ \t]*#{1,6}(\s|$)/m.test(body)) return ["The criteria must not contain a heading line."];
   const parsed = parseCriteria(`## 验收标准\n${body}\n`);
   if (!parsed.length) return ["There is no list of acceptance criteria."];
@@ -78,10 +88,17 @@ export function criteriaProblems(body: string, maxCriteria: number): string[] {
     parsed.length > maxCriteria
       ? [`It has ${parsed.length} criteria, at most ${maxCriteria} are allowed.`]
       : [];
-  return [...over, ...B.criterionSpecs(parsed, (n) => `Criterion ${n}`, ALLOWED_COMMANDS).reasons];
+  return [
+    ...over,
+    ...B.criterionSpecs(parsed, (n) => `Criterion ${n}`, allowedCommands(v), v).reasons,
+  ];
 }
 
-export type ValidateDeps = { run: (key: string) => RunRecord | undefined; maxCriteria: number };
+export type ValidateDeps = {
+  run: (key: string) => RunRecord | undefined;
+  maxCriteria: number;
+  verification?: Verification | null;
+};
 export function validateOperatorAction(raw: B.RawOperatorAction, deps: ValidateDeps): Validated {
   const { verb } = raw;
   if (!verb || !isVerb(verb))
@@ -107,7 +124,7 @@ export function validateOperatorAction(raw: B.RawOperatorAction, deps: ValidateD
         "bad_state",
         `${run.key} is ${run.phase}: the criteria can only be edited while it is blocked.`,
       );
-    const problems = criteriaProblems(raw.body, deps.maxCriteria);
+    const problems = criteriaProblems(raw.body, deps.maxCriteria, deps.verification);
     if (problems.length) return reject("bad_criteria", problems.join(" "));
   } else if (run.devSessionId === null)
     return reject("no_dev_session", `${run.key} has no Dev session to give it to.`);
@@ -129,8 +146,8 @@ const NOTE_PREFIX = {
 const RESTART_NOTE =
   "The operator agent cancelled your last turn to restart it. The worktree is as that turn left it, part of the work may be undone: check `git status` and the diff, then do the turn again from there.\n";
 
-const checkCriteriaText = (text: string) =>
-  B.criterionSpecs(parseCriteria(text), (n) => `Criterion ${n}`, ALLOWED_COMMANDS);
+const checkCriteriaText = (text: string, v?: Verification | null) =>
+  B.criterionSpecs(parseCriteria(text), (n) => `Criterion ${n}`, allowedCommands(v), v);
 type TrackerIssue = Awaited<ReturnType<ProjectApi["tracker"]["get"]>>;
 type RawObj = Record<string, unknown>;
 type CritEdit = {
@@ -153,7 +170,7 @@ async function saveCriteriaChange(
   if (!tr.setDescription) return fail("tracker_cannot_edit");
   const nextDesc = withCriteriaSection(issue.description, nextBody);
   if (!nextDesc) return fail("no_criteria_section");
-  const { specs, reasons } = checkCriteriaText(nextDesc);
+  const { specs, reasons } = checkCriteriaText(nextDesc, d.project.verification);
   if (reasons.length || !specs.length) return fail("bad_criteria");
   await tr.setDescription(issue, nextDesc);
   let actionId: number;
@@ -443,6 +460,7 @@ export class Operator {
     const deps = {
       run: (key: string) => store.findRun(pk, key),
       maxCriteria: this.#d.config.maxCriteria,
+      verification: this.#d.config.verification,
     };
     for (const raw of B.parseOperatorActions(text)) {
       const checked = validateOperatorAction(raw, deps);

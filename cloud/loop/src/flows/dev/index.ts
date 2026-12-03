@@ -20,6 +20,7 @@ import { sessionAgent } from "../../roles.ts";
 import { findSecrets } from "../../secrets.ts";
 import * as S from "../../store.ts";
 import * as T from "../../types.ts";
+import * as V from "../../verify-rules.ts";
 import { commentOnce, type ReviewInput, reviewTask } from "../review/index.ts";
 import * as TK from "../ticket.ts";
 
@@ -168,8 +169,13 @@ async function checkDocs(c: Ctx, rebase: boolean) {
   }
 }
 
-const install = async (h: F.FlowHost, wt: string, runKey?: string) =>
-  void mustOk(await h.d.workspace.install(where(h, wt), runKey), "bun install 失败");
+const install = async (h: F.FlowHost, wt: string, runKey?: string) => {
+  const v = h.d.config.verification;
+  if (v && !v.install) return;
+  const argv = v?.install ?? ["bun", "install"];
+  const done = await h.d.workspace.install(where(h, wt), runKey, argv, v?.env);
+  mustOk(done, `${argv.join(" ")} 失败`);
+};
 
 async function restoreNodeModules(c: Ctx, wt = c.wt()) {
   if (!c.run.dev.nodeModulesReleased) return;
@@ -408,7 +414,10 @@ async function sizeSmallItem(c: Ctx): Promise<TaskGraph | undefined> {
         failure = `planner turn ended abnormally (${res.timedOut ? "timeout" : res.stopReason})`;
         break;
       }
-      const checked = await G.checkPlannerReply(res.text, wt, { localFs: false });
+      const checked = await G.checkPlannerReply(res.text, wt, {
+        localFs: false,
+        verification: c.d.config.verification,
+      });
       if (checked.ok) {
         specs = checked.specs;
         break;
@@ -442,7 +451,9 @@ async function graphPlan(c: Ctx) {
   let graph = c.d.store.loadGraph(c.run.key);
   if (!graph && c.run.dev.fullFlowDocs.length) {
     const texts = await docTexts(c, ["Plan"]);
-    const parsed = texts ? G.parsePlanGraph(texts.plan) : { found: false as const };
+    const parsed = texts
+      ? G.parsePlanGraph(texts.plan, c.d.config.verification)
+      : { found: false as const };
     if (parsed.found && parsed.ok)
       graph = G.buildGraph(c.run.key, "plan_doc", parsed.specs, c.now());
   }
@@ -750,6 +761,7 @@ function verificationPass(c: Ctx, cwd: string, nodeId?: string) {
             { cwd: o.cwd, timeoutMs: o.timeoutMs },
             c.run.key,
             argv as [string, ...string[]],
+            config.verification?.env,
           );
   const runReconnect: T.Exec = async (argv, o) => {
     let done = await runOnce(argv, o);
@@ -768,6 +780,7 @@ function verificationPass(c: Ctx, cwd: string, nodeId?: string) {
       done = await runOnce(argv, o);
     }
     if (done.disconnected === true) throw new F.NetworkWait(argv.join(" "));
+    if (done.notAllowed !== undefined) throw new F.Blocked(V.notAllowedText(done.notAllowed));
     return done;
   };
   const exec: T.Exec = async (argv, o) => {
@@ -796,7 +809,7 @@ function verificationPass(c: Ctx, cwd: string, nodeId?: string) {
     exec,
     options: {
       cwd,
-      env: workspace.verify ? {} : verifyEnv(c.d.env),
+      env: workspace.verify ? {} : { ...config.verification?.env, ...verifyEnv(c.d.env) },
       timeoutMs: config.commandTimeoutMs,
     },
   };
@@ -820,21 +833,31 @@ async function runWholeVerify(c: Ctx): Promise<{ ok: true } | { ok: false; failu
   const { exec, options } = verificationPass(c, wt);
   const checks: { command: string; passed: boolean }[] = [];
   if (files.length && !failures.length)
-    for (const argv of C.testLayers(files)) {
+    for (const argv of C.testLayers(files, config.verification)) {
       const done = await exec(argv, options);
-      const passed = done.code === 0 && !done.timedOut;
+      const { failed, note } = C.verifyOutcome(argv, done, config.verification);
+      const passed = config.verification ? !failed : done.code === 0 && !done.timedOut;
       checks.push({ command: argv.join(" "), passed });
       if (!passed) {
-        failures.push(
-          `\`${argv.join(" ")}\` ${done.timedOut ? "timed out" : `failed (exit ${done.code})`}:\n${C.summarizeFailure(done.output).trim()}`,
-        );
+        const why =
+          done.code === 0 && !done.timedOut
+            ? `did not pass: ${note.trim()}`
+            : done.timedOut
+              ? "timed out"
+              : `failed (exit ${done.code})`;
+        failures.push(`\`${argv.join(" ")}\` ${why}:\n${C.summarizeFailure(done.output).trim()}`);
         break;
       }
     }
   c.book.reset();
   if (!failures.length)
     for (const item of c.book.items) {
-      const done = await c.book.verify(item.id, { exec, ...options, now: () => clock.now() });
+      const done = await c.book.verify(item.id, {
+        exec,
+        ...options,
+        now: () => clock.now(),
+        verification: config.verification,
+      });
       if (done.status !== "passed")
         failures.push(
           `Criterion ${done.id} (${done.text}) did not pass:\n${C.summarizeFailure(done.evidence ?? "").trim()}`,
@@ -991,7 +1014,7 @@ async function verify(c: Ctx) {
     const failedCmds = c.book.items
       .filter((i) => i.status === "failed")
       .flatMap((i) => i.verify.map((a) => a.join(" ")));
-    const fixVerify = failedCmds.length ? failedCmds : ["bun run check"];
+    const fixVerify = failedCmds.length ? failedCmds : V.gateCommands(c.d.config.verification);
     return nextRound(c.h, c.run, c.issue, whole.failures.join("\n\n"), c.save, "dev", {
       fixTitle: "修复整单验收失败",
       fixVerify,
@@ -1011,14 +1034,14 @@ async function nodeVerify(c: Ctx) {
   const { exec, options } = verificationPass(c, wt, node.id);
   const failures: string[] = [];
   for (const raw of node.verify) {
-    const parsed = C.parseVerify(raw);
+    const parsed = C.parseVerify(raw, c.d.config.verification);
     if (!parsed) {
       failures.push(`Disallowed node verify command: \`${raw}\``);
       break;
     }
-    const argv = C.withStrict(parsed);
+    const argv = C.withStrict(parsed, c.d.config.verification);
     const done = await exec(argv, options);
-    const { failed, note } = C.verifyOutcome(argv, done);
+    const { failed, note } = C.verifyOutcome(argv, done, c.d.config.verification);
     if (failed) {
       failures.push(
         `\`${argv.join(" ")}\` ${done.timedOut ? "timed out" : `exit ${done.code}`}:\n${note}${C.summarizeFailure(done.output).trim()}`,
@@ -1269,7 +1292,12 @@ async function qa(c: Ctx) {
     const addQa: AddQaFn = async (g, nowIso) => {
       const gitHead = await workspace.head(at);
       const verify = store.loadCi(run.key).checks.map((ck) => ck.command);
-      return G.appendQaNode(g, { commitSha: gitHead.ok ? gitHead.sha : "", verify, nowIso });
+      return G.appendQaNode(g, {
+        commitSha: gitHead.ok ? gitHead.sha : "",
+        verify,
+        nowIso,
+        verification: config.verification,
+      });
     };
     const qaOpts = { alwaysNewSession: true, withActiveNode: true };
     const started = await startQaGraphNode(
@@ -1316,7 +1344,11 @@ async function qa(c: Ctx) {
       unexpected,
     );
   };
-  const failOpts = { fixTitle: "修复独立 QA 审查问题", fixVerify: ["bun run check"], stage: "qa" };
+  const failOpts = {
+    fixTitle: "修复独立 QA 审查问题",
+    fixVerify: V.gateCommands(config.verification),
+    stage: "qa",
+  };
   await runGraphQa(c.h, DEV_QA, run, c.issue, wt, nodeCtx, buildPrompt, c.save, {
     to: "dev",
     passPatch: { phase: "delivering", dev: { activeNodeId: null } },
@@ -1369,8 +1401,9 @@ export async function nextRound(
       const appended = G.appendFixNode(closeQaNodes(graph, now), {
         title,
         goal: findings,
-        verify: opts?.fixVerify ?? ["bun run check"],
+        verify: opts?.fixVerify ?? V.gateCommands(h.d.config.verification),
         nowIso: now,
+        verification: h.d.config.verification,
       });
       if (!appended.ok) throw new F.Blocked(appended.reason);
       const activeG = patchNode(h, appended.graph, appended.node.id, {
@@ -1758,7 +1791,7 @@ async function ci(x: Dev, c: Ctx): Promise<F.StepResult | undefined> {
     };
     await nextRound(c.h, run, issue, prompt, save, "dev", {
       fixTitle: `修复 CI 失败（${failedList.join("、")}）`,
-      fixVerify: ["bun run check"],
+      fixVerify: V.gateCommands(config.verification),
       stage: "ci",
       failureEntries: [`CI 检查失败（${failedList.join("、")}）：\n${res.logs}`],
       extraPatch,
@@ -1943,7 +1976,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     const prompt = `PR review rejected ${prUrl} (decision: reject). Fix the blocker/major issues below, run \`bun run check\`, and commit; the loop will verify, run QA, push to the same branch, wait for CI, and re-review.\n\n${formatted}`;
     await nextRound(c.h, run, issue, prompt, save, "dev", {
       fixTitle: "修复 PR 独立评审问题",
-      fixVerify: ["bun run check"],
+      fixVerify: V.gateCommands(config.verification),
       stage: "review",
       failureEntries: [formatted],
     });

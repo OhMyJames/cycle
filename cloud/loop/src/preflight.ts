@@ -1,6 +1,6 @@
 import type { LoopCardEligibility, LoopEligibilityReasonCode } from "@cycle/protocol/loop";
 import * as C from "./criteria.ts";
-import { ALLOWED_COMMANDS } from "./criteria.ts";
+import { ALLOWED_COMMANDS, allowedCommands } from "./criteria.ts";
 import { parsePlanGraph, type TaskNodeSpec } from "./graph.ts";
 import { attribute, criterionSpecs, last, tagBlocks } from "./parse/blocks.ts";
 import type { Tracker } from "./ports/tracker.ts";
@@ -11,6 +11,7 @@ import {
   parseProjectIssueKey,
   shortProjectKey,
 } from "./types.ts";
+import { projectAllowedText, type Verification } from "./verify-rules.ts";
 
 export { ALLOWED_COMMANDS };
 export type DocVersion = { id: number; title: string; version: number };
@@ -33,9 +34,16 @@ export type Preflight =
   | { ok: true; kind: "research" | "design"; questions: string[] }
   | { ok: false; reasons: string[]; codes?: PreflightCode[] };
 export type PreflightConfig = Pick<Config, "maxCriteria" | "featureTypeId" | "bugTypeId"> &
-  Partial<Pick<Config, "research" | "design">>;
+  Partial<Pick<Config, "research" | "design" | "verification">>;
 export const UI_CRITERIA_GUIDE =
   "界面现象用现有的验证命令写，三种写法：\n1. 整页流程（打包后的应用、浏览器里的端到端）：`bun run test:integration web`，约 8 秒。Loop 运行时会补 `--strict`，所以没 build、没 Chromium 而整个跳过的会判失败；不要自己写 `--strict`。\n2. 组件：`bun run test:browser`，在无界面的 Chromium 里跑，约 78 秒。\n3. 其他测试文件：`bun test ./路径`，如 `bun test ./apps/desktop/test/integration/web.integration.ts`。路径必须以 `./` 开头（不带 `./` 时 bun 把它当成名字过滤，可能一个测试都找不到），不能以 `/` 开头、不能含 `..`、不能带 `--` 选项。Loop 会读汇总行：通过数为 0（全部跳过）或读不出汇总行，判未通过；有通过也有跳过算通过。\n不要写 `test:real` 系列：没有 token 时它整个跳过、退回码是 0，不能当验收。";
+export const projectPrompt = (text: string, v?: Verification | null): string =>
+  v
+    ? text
+        .replaceAll(ALLOWED_COMMANDS, projectAllowedText(v))
+        .replaceAll(UI_CRITERIA_GUIDE, v.guide ?? "")
+        .replaceAll("`bun run check`", v.gate.map((g) => `\`${g.join(" ")}\``).join(", then "))
+    : text;
 const FEATURE_SECTIONS = ["背景与证据", "范围", "非目标", "涉及面"];
 const BUG_SECTIONS = ["现象", "复现步骤", "预期与实际", "环境与版本", "严重度"];
 const RESEARCH_SECTIONS = ["方法与范围", "产出形式"];
@@ -146,7 +154,12 @@ export const preflight = (issue: Issue, config: PreflightConfig): Preflight => {
       `It has ${parsed.length} criteria, more than one session can finish (at most ${config.maxCriteria}). Please split it.`,
     );
   }
-  const { specs, reasons: bad } = criterionSpecs(parsed, (n) => `Criterion ${n}`, ALLOWED_COMMANDS);
+  const { specs, reasons: bad } = criterionSpecs(
+    parsed,
+    (n) => `Criterion ${n}`,
+    allowedCommands(config.verification),
+    config.verification,
+  );
   if (bad.length > 0) {
     codes.push("invalid_verify");
     reasons.push(...bad);
@@ -209,7 +222,7 @@ const marked = (reasons: string[]): string[] =>
 type DocTracker = Pick<Tracker, "listIssueDocuments" | "getDocumentContent">;
 export const fullFlowPreflight = async (
   issue: Issue,
-  config: Pick<Config, "maxCriteria">,
+  config: Pick<Config, "maxCriteria"> & Partial<Pick<Config, "verification">>,
   tracker: DocTracker,
   projectKey?: string,
 ): Promise<FullFlowPreflight> => {
@@ -229,10 +242,14 @@ export const fullFlowPreflight = async (
   const { specs, reasons: bad } = criterionSpecs(
     parsed,
     (n) => `Spec criterion ${n}`,
-    ALLOWED_COMMANDS,
+    allowedCommands(config.verification),
+    config.verification,
   );
   reasons.push(...bad);
-  const graph = parsePlanGraph(await tracker.getDocumentContent(read.byName.Plan.id));
+  const graph = parsePlanGraph(
+    await tracker.getDocumentContent(read.byName.Plan.id),
+    config.verification,
+  );
   let graphSpecs: TaskNodeSpec[] | undefined;
   if (graph.found) {
     if (!graph.ok) reasons.push(...graph.reasons);
@@ -327,7 +344,7 @@ export const structuralEligibility = (
   return undefined;
 };
 export type DeepConfig = Pick<Config, "maxCriteria" | "featureTypeId" | "bugTypeId"> &
-  Partial<Pick<Config, "research" | "design" | "fullFlowLabelId">> & {
+  Partial<Pick<Config, "research" | "design" | "fullFlowLabelId" | "verification">> & {
     closedColumnIds: readonly number[];
   };
 export const isFullFlowCard = (

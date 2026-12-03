@@ -112,7 +112,7 @@ export const execWorkspace = ({ exec, env, repoRoot, remote, stateDir }: ExecWsD
       const m = await git(at, [...MERGE_TREE_ARGS, "HEAD", base]);
       return m.code === 1 ? trimLines(m.output.split("\n").slice(1).join("\n")) : [];
     },
-    install: async (at) => done(await runVerify(at, ["bun", "install"])),
+    install: async (at, _runKey, argv = ["bun", "install"]) => done(await runVerify(at, [...argv])),
     nodeModulesDirs: async (at) => {
       const status = await git(at, ["status", "--porcelain"]);
       if (status.code !== 0) return { ok: false, reason: "status_failed" };

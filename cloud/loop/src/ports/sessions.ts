@@ -1,7 +1,14 @@
 import { type Channel, CycleClient, type PermissionAnswer } from "@cycle/client";
 import type * as Proto from "@cycle/protocol";
 import { CycleErrorCode } from "@cycle/protocol";
-import { answeredAs, answerFor, commandPrefix, decide, kindOf } from "../policy.ts";
+import {
+  answeredAs,
+  answerFor,
+  type CommandShape,
+  commandPrefix,
+  decide,
+  kindOf,
+} from "../policy.ts";
 import { SessionLost, type SessionRole, type Sessions, type TurnResult } from "../types.ts";
 import { errMsg } from "./forge.ts";
 
@@ -198,6 +205,7 @@ type SessionHooks = {
   onPermissionResolved: ((sessionId: string) => void) | undefined;
   projectKey: string | undefined;
   pluginsOf: PluginsLookup;
+  devAllow: readonly CommandShape[];
 };
 export class DaemonSessions implements Sessions {
   readonly #shared: SharedDaemonClient;
@@ -221,11 +229,12 @@ export class DaemonSessions implements Sessions {
     projectKey?: string,
     pluginsOf: PluginsLookup = () => undefined,
     _workspaceMode?: "daemon",
+    devAllow: readonly CommandShape[] = [],
   ) {
     this.#ownsShared = !(target instanceof SharedDaemonClient);
     this.#shared = target instanceof SharedDaemonClient ? target : new SharedDaemonClient(target);
     this.#client = this.#shared.client;
-    this.#hooks = { onWaiting, record, onPermissionResolved, projectKey, pluginsOf };
+    this.#hooks = { onWaiting, record, onPermissionResolved, projectKey, pluginsOf, devAllow };
     this.#unsubscribe = this.#shared.subscribe({
       update: (sid, u) => this.#update(sid, u),
       ownsSession: (sid) => this.#ownsShared || this.#turns.has(sid),
@@ -355,6 +364,7 @@ export class DaemonSessions implements Sessions {
       worktree: turn.worktree,
       ...(turn.readRoots !== undefined ? { readRoots: turn.readRoots } : {}),
       ...(plugins !== undefined ? { plugins } : {}),
+      ...(this.#hooks.devAllow.length > 0 ? { devAllow: this.#hooks.devAllow } : {}),
     });
     const [answer, command] = [answerFor(request, verdict), commandPrefix(request, turn.role)];
     const data = {
