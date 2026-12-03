@@ -15,7 +15,7 @@
     "zod": "catalog:"
   },
   "scripts": {
-    "test:integration": "bun test ./test/integration/adapter.integration.ts",
+    "test:integration": "bun test --preload ../../scripts/test-env.ts ./test/integration/adapter.integration.ts",
     "test:real": "bun test ./test/integration/real-model.integration.ts"
   }
 }
