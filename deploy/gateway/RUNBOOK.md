@@ -133,7 +133,7 @@ sudo visudo -cf /etc/sudoers.d/cycle-deploy
    - 重启 `cycle-gateway` 并确认 `curl -fsS http://127.0.0.1:18170/gateway/health` 返回 `{"ok":true}`。
 3. **签发执行器令牌并接入常驻算力机 `daemon`**：
    - 管理员通过 `/gateway/mcp` 调用 `mint_executor_token` 生成专用执行令牌（`loop:executor` scope）。
-   - 在常开算力机（如 Mac mini）的 `<dataDir>/executor.token`（`0600`）写入令牌，并在 `<dataDir>/config.json` 配置 `executor.gatewayUrl`（以及可选 `executor.repos`；要跑非 bun 项目时加 `executor.verifyPrograms`，列出 Loop 可以在这台机器上跑的程序：裸程序名如 `uv`，或 worktree 内的相对路径如 `.venv/bin/pytest`，不收 `sh`、`bash`、`env`、`python` 等能跑任意命令的），重启 `daemon` 后通过管理员 MCP `list_executors` 确认算力机在线。
+   - 在常开算力机（如 Mac mini）的 `<dataDir>/executor.token`（`0600`）写入令牌，并在 `<dataDir>/config.json` 配置 `executor.gatewayUrl`（以及可选 `executor.repos`；要跑非 bun 项目时加 `executor.verifyPrograms`，列出 Loop 可以在这台机器上跑的程序：裸程序名如 `uv`，或 worktree 内的相对路径如 `.venv/bin/pytest`，不收 `sh`、`bash`、`env`、`python` 等能跑任意命令的；放行仓库里的脚本等于信任这个仓库的内容，agent 能改它；这些程序需要的环境变量如 `UV_INDEX_URL` 写在 `executor.env`，只给 bun 以外的程序，盖不掉 daemon 自己的 HOME、PATH 和缓存目录），重启 `daemon` 后通过管理员 MCP `list_executors` 确认算力机在线。
    - `executor.token` 必须是以 `cyc_gw_` 开头的一行（不含换行）。文件为空或格式不对时，daemon 日志反复出现 `executor_token_unreadable`。写对以后不用重启 daemon：它每次重连都会重新读文件（退避间隔最长 30 秒），日志出现 `executor_connected` 就是连上了。
 4. **发版更新团队桌面端**：
    - 团队成员更新至直连网关 `/loop/rpc` 的新版桌面端，登录即可共享实时看板、Timeline 与真名审批。
