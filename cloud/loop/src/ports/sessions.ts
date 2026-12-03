@@ -393,20 +393,31 @@ export class DaemonSessions implements Sessions {
       ...(projectKey !== undefined ? { project: projectKey } : {}),
       ...(input.run !== undefined ? { run: input.run } : {}),
     };
-    const created = await this.#client.createSession({
-      cwd: input.cwd,
-      agent: input.agent,
-      origin,
-      ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
-      ...(input.plugins !== undefined ? { plugins: input.plugins } : {}),
-    });
+    const start: Record<string, string> = {
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
+    };
+    const created = await this.#client
+      .createSession({
+        cwd: input.cwd,
+        agent: input.agent,
+        origin,
+        ...(Object.keys(start).length > 0 ? { config: start } : {}),
+        ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
+        ...(input.plugins !== undefined ? { plugins: input.plugins } : {}),
+      })
+      .catch((err: unknown) => {
+        if (Object.keys(start).length === 0) throw err;
+        const what = Object.entries(start)
+          .map(([k, v]) => `${k} ${v}`)
+          .join(", ");
+        throw new Error(`could not set ${what} for the ${input.role} session: ${errMsg(err)}`);
+      });
     const [{ sessionId }, mode, configs] = [
       created,
       readOnlyMode(input.role, input.agent),
       [] as [string, string][],
     ];
-    if (input.model) configs.push(["model", input.model]);
-    if (input.effort) configs.push(["effort", input.effort]);
     if (mode !== undefined) configs.push(["mode", mode]);
     try {
       for (const [k, v] of configs) await this.#client.setConfig(sessionId, k, v);
