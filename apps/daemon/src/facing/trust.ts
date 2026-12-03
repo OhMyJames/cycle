@@ -1,5 +1,3 @@
-// Trusting a folder (docs/protocol.md §8 "信任文件夹"): a changed decision restarts the agents working in it, once
-// each has nothing to do.
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import { trustRead, trustSet } from "@cycle/protocol";
 import { realFolder } from "../trust-file.ts";

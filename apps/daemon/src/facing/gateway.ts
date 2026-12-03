@@ -1,4 +1,3 @@
-// The cloud gateway credential (docs/protocol.md §18): set, clear, and a status that never holds the token.
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import { gatewayClear, gatewaySet, gatewayStatus } from "@cycle/protocol";
 import { type Core, cycleOn } from "./core.ts";

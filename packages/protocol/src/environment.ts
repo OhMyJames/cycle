@@ -1,9 +1,5 @@
-// A session's environment (docs/protocol.md §6 "环境"): a setup the client defines once and chooses per workspace,
-// sent whole with `session/new` and kept by the daemon as the session's own copy. Not where the session runs: that is
-// the client's location (decision note 2026-11-24-work-in-and-environments).
 import { z } from "zod";
 
-/** A command for each system, with a default for the others. A system with none of its own and no default runs none. */
 export const ScriptsSchema = z.object({
   default: z.string().optional(),
   macos: z.string().optional(),
@@ -12,17 +8,14 @@ export const ScriptsSchema = z.object({
 });
 export type Scripts = z.infer<typeof ScriptsSchema>;
 
-/** A name a shell can export: what `env` would print on the left of `=`. */
 export const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export const EnvironmentVariableSchema = z.object({ name: z.string(), value: z.string() });
 export type EnvironmentVariable = z.infer<typeof EnvironmentVariableSchema>;
 
-/** A variable whose value is `secrets.env`'s `from` (else its own name): `WORK_GH as GH_TOKEN` is `{name: "GH_TOKEN", from: "WORK_GH"}`. */
 export const EnvironmentSecretSchema = z.object({ name: z.string(), from: z.string().optional() });
 export type EnvironmentSecret = z.infer<typeof EnvironmentSecretSchema>;
 
-/** The key a secret is looked up under in `secrets.env`. */
 export const secretKey = (secret: EnvironmentSecret): string => secret.from ?? secret.name;
 
 export const EnvironmentActionSchema = z.object({
@@ -33,16 +26,10 @@ export const EnvironmentActionSchema = z.object({
 });
 export type EnvironmentAction = z.infer<typeof EnvironmentActionSchema>;
 
-/** What `session/new` carries in `_meta["cycle/environment"]`, and what the daemon keeps of it. */
 export const SessionEnvironmentSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   variables: z.array(EnvironmentVariableSchema).default([]),
-  /**
-   * Names whose values the daemon reads from its own machine's `secrets.env` when they are used. Never a value here: not
-   * in the client's file, not on the wire, not in the index. Given to terminals, actions and setup/cleanup scripts, never
-   * to the commands an agent runs.
-   */
   secrets: z.array(EnvironmentSecretSchema).default([]),
   actions: z.array(EnvironmentActionSchema).default([]),
   setup: ScriptsSchema.optional(),
@@ -50,7 +37,6 @@ export const SessionEnvironmentSchema = z.object({
 });
 export type SessionEnvironment = z.infer<typeof SessionEnvironmentSchema>;
 
-/** What a `session/list` row says of it: never a variable's value. */
 export const SessionEnvironmentSummarySchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -60,14 +46,8 @@ export const SessionEnvironmentSummarySchema = z.object({
 });
 export type SessionEnvironmentSummary = z.infer<typeof SessionEnvironmentSummarySchema>;
 
-/** How much an environment may hold altogether, as its JSON is long. */
 export const ENVIRONMENT_MAX_BYTES = 64 * 1024;
 
-/**
- * Names an environment may not set. They are the daemon's (`config.json`, docs/protocol.md §10): where an agent keeps
- * its login and settings, which account it bills, and what a shell needs to start. An environment that set one could
- * quietly change whose login an agent uses.
- */
 export const RESERVED_VARIABLES: readonly string[] = [
   "PATH",
   "HOME",
@@ -77,7 +57,6 @@ export const RESERVED_VARIABLES: readonly string[] = [
   "TMPDIR",
   "TERM",
   "CLAUDE_CONFIG_DIR",
-  // How Claude and agy are given the session's variables for their commands (harness/claude, harness/agy).
   "CLAUDE_ENV_FILE",
   "ZDOTDIR",
   "BASH_ENV",
@@ -96,14 +75,12 @@ export const RESERVED_VARIABLES: readonly string[] = [
 export const isReservedVariable = (name: string): boolean =>
   RESERVED_VARIABLES.includes(name) || name.startsWith("CYCLE_");
 
-/** Why an environment cannot be taken, as `data.reason` of the `-32602` that refuses it. */
 export type EnvironmentProblem =
   | { reason: "invalid_environment"; detail: string }
   | { reason: "reserved_variable"; name: string }
   | { reason: "invalid_variable"; name: string }
   | { reason: "too_large"; limit: number };
 
-/** The environment as sent, checked; or what is wrong with it. */
 export const checkEnvironment = (
   value: unknown,
 ): { ok: true; environment: SessionEnvironment } | { ok: false; problem: EnvironmentProblem } => {
@@ -114,12 +91,10 @@ export const checkEnvironment = (
   if (new TextEncoder().encode(JSON.stringify(environment)).length > ENVIRONMENT_MAX_BYTES)
     return { ok: false, problem: { reason: "too_large", limit: ENVIRONMENT_MAX_BYTES } };
   const seen = new Set<string>();
-  // Variables and secrets share one set of names: a name is one or the other, once.
   const named = [
     ...environment.variables.map(({ name, value }) => ({ name, text: value })),
     ...environment.secrets.map(({ name }) => ({ name, text: "" })),
   ];
-  // A key is looked up by name, so it has to be one a `secrets.env` line can have.
   for (const { name, from } of environment.secrets)
     if (from !== undefined && !VARIABLE_NAME.test(from))
       return { ok: false, problem: { reason: "invalid_variable", name } };
@@ -142,7 +117,6 @@ export const checkEnvironment = (
   return { ok: true, environment };
 };
 
-/** The variables as an environment block, in their order (a later one of the same name cannot be: they are unique). */
 export const environmentVariables = (
   environment: SessionEnvironment | undefined,
 ): Record<string, string> =>
@@ -162,13 +136,7 @@ export const summarizeEnvironment = (
   })),
 });
 
-/**
- * Reads a `secrets.env`: `NAME=value` a line, `#` starts a comment line, `export ` before a name is allowed, a value may
- * be in single or double quotes. A line that is not one of these is skipped, never reported with its text (it may be a
- * value).
- */
 export const parseSecretsFile = (text: string): Record<string, string> => {
-  // No prototype: a key named `constructor` is a key like any other, and absent when the file has no line for it.
   const found: Record<string, string> = Object.create(null);
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim().replace(/^export\s+/, "");

@@ -1,7 +1,6 @@
 import { z } from "zod";
 import { cycleMethod } from "./method.ts";
 
-/** The protocols an endpoint of the owner's own may speak. */
 export const PROVIDER_APIS = [
   "openai-completions",
   "openai-responses",
@@ -9,38 +8,29 @@ export const PROVIDER_APIS = [
 ] as const;
 export type ProviderApi = (typeof PROVIDER_APIS)[number];
 
-/** The kind of a provider that is an endpoint the owner describes, not a known service. */
 export const CUSTOM_PROVIDER_KIND = "custom";
 
 export interface ProviderModel {
   id: string;
   name: string;
-  /** Whether it can think before it answers. */
   reasoning: boolean;
   images: boolean;
-  /** Tokens it can read, and the most it may write in one answer. */
   contextWindow: number;
   maxTokens: number;
 }
 
-/** A known service a provider can be for. */
 export interface ProviderKind {
   id: string;
   name: string;
 }
 
-/** A model provider of the owner's. Its key stays in the daemon. */
 export interface ModelProvider {
   id: string;
   name: string;
-  /** A `ProviderKind` id, or `CUSTOM_PROVIDER_KIND`. */
   kind: string;
-  /** What a custom endpoint speaks. Null for a known service. */
   api: ProviderApi | null;
-  /** A custom endpoint's address, or another address for a known service. */
   baseUrl: string | null;
   hasKey: boolean;
-  /** The models the owner chose to use. */
   models: ProviderModel[];
 }
 
@@ -75,7 +65,6 @@ export const ModelProviderDraftSchema = z.object({
   models: z.array(ProviderModelSchema).max(200),
 });
 
-/** The owner's model providers, and the known services one can be made for. A key is never in an answer. */
 export const providersList = cycleMethod(
   "_cycle/providers/list",
   z.object({}),
@@ -85,7 +74,6 @@ export const providersList = cycleMethod(
   }),
 );
 
-/** The models a known service is known to serve. */
 export const providersCatalog = cycleMethod(
   "_cycle/providers/catalog",
   z.object({ kind: z.string().min(1).max(100) }),
@@ -104,5 +92,4 @@ export const providersRemove = cycleMethod(
   z.object({}),
 );
 
-/** What the owner sends to add a provider, or to change the one with this id. */
 export type ModelProviderDraft = z.input<typeof ModelProviderDraftSchema>;

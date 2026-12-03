@@ -14,14 +14,6 @@ import {
 } from "@earendil-works/pi-ai";
 import { type Effort, isEffort } from "./catalog.ts";
 
-/**
- * The OpenAI Responses API as codex speaks it, to and from pi-ai's own model
- * of a conversation. Pure: no network, no clock but the one passed in.
- *
- * Only what codex sends is read. An item or a tool of a kind not known here
- * is left out, so a newer codex degrades instead of failing.
- */
-
 type Json = Record<string, unknown>;
 
 export interface ResponsesRequest {
@@ -33,30 +25,20 @@ export interface ResponsesRequest {
   prompt_cache_key?: string;
 }
 
-/** How a tool codex named reaches the model, and how its call goes back. */
 interface ToolNames {
-  /** A flattened name, to the namespace and name codex knows the tool by. */
   namespaced: Map<string, { namespace: string; name: string }>;
-  /** Tools that take free text instead of JSON arguments. */
   freeform: Set<string>;
-  /** The name codex's tool search goes by, when codex offers it. */
   search: string | null;
 }
 
-/** The model an answer came from. Thinking is only ever sent back to the model that did it. */
 export interface Origin {
   api: string;
   provider: string;
   model: string;
 }
 
-/**
- * What a model signed on a tool call, by the call's id. The Responses API has no field to
- * carry it, and some models (Gemini) refuse a call sent back without it.
- */
 export type CallSignatures = Map<string, { signature: string; origin: Origin }>;
 
-/** shortcut: signatures are forgotten when the daemon stops; upgrade when codex returns a call's own id. */
 const MAX_SIGNATURES = 4000;
 
 export interface Translated {
@@ -66,7 +48,6 @@ export interface Translated {
   names: ToolNames;
 }
 
-/** Marks reasoning this gateway wrote, so reasoning another provider encrypted is left alone. */
 const REASONING_MARK = "cycle:";
 
 const NO_USAGE: Usage = {
@@ -86,7 +67,6 @@ function isJson(value: unknown): value is Json {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** What codex's tool search is called for a model that sees it as a function. */
 const TOOL_SEARCH = "tool_search";
 
 function flatName(namespace: string, name: string): string {
@@ -102,7 +82,6 @@ function parseArguments(raw: unknown): JsonObject {
   }
 }
 
-/** `data:image/png;base64,...` as pi-ai carries an image. Any other address is not readable here. */
 function toImage(url: unknown): ImageContent | null {
   const match = /^data:([^;,]+);base64,(.+)$/s.exec(text(url));
   return match?.[1] && match[2] ? { type: "image", mimeType: match[1], data: match[2] } : null;
@@ -130,10 +109,6 @@ function partsText(content: unknown): string {
     .join("");
 }
 
-/**
- * The tools codex offers, as pi-ai takes them: a namespace's tools are flattened, and tool search,
- * which the Responses API runs as a kind of its own, becomes a function like any other.
- */
 class ToolList {
   readonly tools: Tool[] = [];
   private readonly seen = new Set<string>();
@@ -163,7 +138,6 @@ class ToolList {
   }
 
   private push(tool: Tool): void {
-    // A tool found by a search may be offered again; a model refuses a name given twice.
     if (this.seen.has(tool.name)) return;
     this.seen.add(tool.name);
     this.tools.push(tool);
@@ -200,7 +174,6 @@ class ToolList {
   }
 }
 
-/** What the model reads of a search: the names found. The tools themselves join the list. */
 function foundText(raw: unknown): string {
   const list = new ToolList({ namespaced: new Map(), freeform: new Set(), search: null });
   list.addAll(raw);
@@ -232,7 +205,6 @@ function toThinking(item: Json): { block: ThinkingContent; origin: Origin } | nu
   }
 }
 
-/** What codex asks of the model, as pi-ai takes it. */
 export function toContext(
   request: ResponsesRequest,
   now: number,
@@ -241,11 +213,9 @@ export function toContext(
 ): Translated {
   const names: ToolNames = { namespaced: new Map(), freeform: new Set(), search: null };
   const list = new ToolList(names);
-  // Deferred tools stay out of the prompt until `tool_search_output` surfaces them.
   list.addAll(request.tools, { skipDeferred: true });
   const system: string[] = request.instructions ? [request.instructions] : [];
   const messages: Message[] = [];
-  /** The assistant's turn being gathered: codex sends its text, thinking and calls as separate items. */
   let assistant: AssistantMessage | null = null;
   const toolNames = new Map<string, string>();
 
@@ -304,7 +274,6 @@ export function toContext(
           const content = toParts(item.content);
           if (content.length) messages.push({ role: "user", content, timestamp: now });
         } else {
-          // Instructions before the conversation are its system prompt; later ones stay in place.
           const said = partsText(item.content);
           if (!said) break;
           if (messages.length === 0) system.push(said);
@@ -316,9 +285,6 @@ export function toContext(
         break;
       }
       case "reasoning": {
-        // pi-ai sends thinking back only within an answer of the model now asked, so an answer
-        // is marked as that model's when its thinking says so. Any other stays a stranger's,
-        // and pi-ai makes its call ids fit and leaves its thinking out.
         const thinking = toThinking(item);
         if (!thinking || !sameOrigin(thinking.origin, target)) break;
         say(thinking.block);
@@ -352,7 +318,6 @@ export function toContext(
         break;
       }
       case "tool_search_output":
-        // The tools found stay in the conversation, and so on offer for the rest of it.
         list.addAll(item.tools);
         result(text(item.call_id), foundText(item.tools));
         break;
@@ -378,7 +343,6 @@ export type ResponseEvent = Json & { type: string };
 
 function usageOf(message: AssistantMessage): Json {
   const { usage } = message;
-  // OpenAI counts what was read from the cache as input; pi-ai counts it apart.
   const input = usage.input + usage.cacheRead + usage.cacheWrite;
   return {
     input_tokens: input,
@@ -394,7 +358,6 @@ function reasoningItem(id: string, block: ThinkingContent, origin: Origin): Json
     type: "reasoning",
     id,
     summary: block.thinking ? [{ type: "summary_text", text: block.thinking }] : [],
-    // The whole block goes back to its model next turn, signature included.
     encrypted_content:
       REASONING_MARK + Buffer.from(JSON.stringify({ block, origin }), "utf8").toString("base64"),
   };
@@ -432,7 +395,6 @@ function callItem(id: string, call: ToolCall, names: ToolNames): Json {
   };
 }
 
-/** `overflow` says the conversation no longer fits the model: codex makes room and asks again. */
 export function failure(responseId: string, message: string, overflow = false): ResponseEvent {
   return {
     type: "response.failed",
@@ -444,7 +406,6 @@ export function failure(responseId: string, message: string, overflow = false): 
   };
 }
 
-/** What the model answers, as the events codex reads. */
 export async function* toResponseEvents(
   events: AsyncIterable<AssistantMessageEvent>,
   responseId: string,
@@ -453,7 +414,6 @@ export async function* toResponseEvents(
   signatures: CallSignatures = new Map(),
 ): AsyncGenerator<ResponseEvent> {
   yield { type: "response.created", response: { id: responseId } };
-  // One output item per block of the answer, in the order the blocks began.
   const ids = new Map<number, string>();
   const idOf = (index: number, prefix: string): string => {
     let id = ids.get(index);
@@ -560,7 +520,6 @@ export async function* toResponseEvents(
         };
         return;
       case "error":
-        // A stopped request has nobody left to tell.
         if (event.reason === "aborted") return;
         yield failure(
           responseId,

@@ -1,5 +1,3 @@
-// Terminals (docs/protocol.md §8 "终端"): this connection is where their output goes. A session's terminals come from
-// the index: the session does not have to be loaded (its history read) to have them.
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import {
   terminalAttach,
@@ -31,7 +29,6 @@ export const registerTerminals = (app: AgentApp, core: Core, me: Me): void => {
     const entry = core.index.get(params.sessionId);
     let command: { title: string; script: string } | undefined;
     if (params.actionId !== undefined) {
-      // Only an action the session was made with: a client cannot have any command run this way.
       const action = (entry !== undefined ? environmentOf(entry) : undefined)?.actions.find(
         (a) => a.id === params.actionId,
       );

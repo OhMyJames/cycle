@@ -1,5 +1,3 @@
-// Sessions (docs/protocol.md §6, §8): making one, the list, its settings, closing and deleting it, and what a person
-// changes of it (archived, read, its title, background work it no longer wants to see or wants stopped).
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
@@ -58,19 +56,13 @@ import {
 } from "../worktree.ts";
 import { type Core, cycleOn } from "./core.ts";
 
-/** How many sessions a list loads at once. */
 const LIST_LOADS = 4;
 
-/** The session's read-only artifact directory `_meta` entry, omitted when its agent defines none (docs/protocol.md §6). */
 const artifactDirMeta = (core: Core, entry: SessionEntry): Record<string, string> => {
   const dir = core.agents.get(entry.agent)?.sessionArtifactDir?.(entry.agentSessionId);
   return dir !== undefined ? { [META.artifactDir]: dir } : {};
 };
 
-/**
- * Answers a list row straight from the index when the session is cold, settled (`turnOpen === false`, nothing queued)
- * and its file on disk still matches `entry.logStamp`. Missing, touched or damaged files miss and go through `core.session`.
- */
 const cachedRow = async (
   core: Core,
   sessionId: string,
@@ -82,16 +74,31 @@ const cachedRow = async (
     core.isLoading(sessionId) ||
     entry.turnOpen !== false ||
     entry.queued === true ||
-    entry.prompted === undefined ||
-    entry.lastSeq === undefined ||
-    entry.logStamp === undefined ||
-    core.store.stamp === undefined
+    entry.prompted === undefined
   ) {
     return undefined;
   }
-  const stamp = await core.store.stamp(sessionId);
-  if (stamp !== entry.logStamp || core.sessions.has(sessionId) || core.isLoading(sessionId))
-    return undefined;
+  let lastSeq: number | undefined;
+  let updatedAt: string | undefined;
+  if (!core.customStore) {
+    const meta = core.index.db.logMeta(sessionId);
+    if (meta === undefined || meta.historyFailed) return undefined;
+    lastSeq = meta.lastSeq;
+    updatedAt = meta.updatedAt;
+  } else {
+    if (
+      entry.lastSeq === undefined ||
+      entry.logStamp === undefined ||
+      core.store.stamp === undefined
+    ) {
+      return undefined;
+    }
+    const stamp = await core.store.stamp(sessionId);
+    if (stamp !== entry.logStamp || core.sessions.has(sessionId) || core.isLoading(sessionId))
+      return undefined;
+    lastSeq = entry.lastSeq;
+    updatedAt = entry.updatedAt;
+  }
   const fresh = core.index.get(sessionId);
   if (fresh === undefined) return undefined;
   if (onlyPrompted && !fresh.prompted) return { row: undefined };
@@ -99,12 +106,12 @@ const cachedRow = async (
     row: {
       sessionId,
       cwd: fresh.cwd,
-      updatedAt: fresh.updatedAt ?? fresh.createdAt,
+      updatedAt: updatedAt ?? fresh.updatedAt ?? fresh.createdAt,
       _meta: {
         [META.archived]: fresh.archived === true,
         [META.agent]: fresh.agent,
         [META.state]: "stopped" as const,
-        [META.lastSeq]: fresh.lastSeq ?? entry.lastSeq,
+        [META.lastSeq]: lastSeq,
         [META.unread]: (fresh.attentionSeq ?? 0) > (fresh.readSeq ?? 0),
         ...(fresh.config !== undefined ? { [META.config]: fresh.config } : {}),
         ...(fresh.origin !== undefined ? { [META.origin]: fresh.origin } : {}),
@@ -117,15 +124,10 @@ const cachedRow = async (
   };
 };
 
-/**
- * A session's row in the list, or undefined for one the person has not yet written to: a new session is a blank
- * conversation in the client until its first message, and only then is it in the list (docs/protocol.md §6).
- */
 const row = async (core: Core, sessionId: string, entry: SessionEntry, onlyPrompted: boolean) => {
   const cached = await cachedRow(core, sessionId, entry, onlyPrompted);
   if (cached !== undefined) return cached.row;
   const session = await core.session(sessionId);
-  // One whose history has failed is listed whatever it holds: the list is where it is deleted from.
   if (onlyPrompted && session.historyError === undefined && !(await prompted(core, session)))
     return undefined;
   const background = session.backgroundCount();
@@ -154,25 +156,14 @@ const row = async (core: Core, sessionId: string, entry: SessionEntry, onlyPromp
   };
 };
 
-/**
- * Whether the person has said anything in the session. Known from the index, or for an entry written before the index
- * kept it, from the log as the session loaded (the daemon's `#backfill`). A log that could not be read then is read again here,
- * and if it still cannot be it throws, and the session is listed as unreadable.
- */
 const prompted = async (core: Core, session: Session): Promise<boolean> => {
   if (session.entry.prompted !== undefined) return session.entry.prompted;
-  // As stored: an image is not read back from its blob to find out whether there is a message.
   const records = await session.log.read(undefined, { stored: true });
   const prompted = records.some(isUserMessage);
-  // A message written while the log was being read has set it already.
   if (session.entry.prompted === undefined) core.remember(session, { prompted }, false);
   return session.entry.prompted ?? prompted;
 };
 
-/**
- * A session whose history cannot be read, as the list shows it: what the index knows, with no
- * `cycle/lastSeq` (that comes from the log) and no unread mark, and the marker.
- */
 const unreadableRow = (core: Core, sessionId: string, entry: SessionEntry) => {
   return {
     sessionId,
@@ -194,15 +185,10 @@ const unreadableRow = (core: Core, sessionId: string, entry: SessionEntry) => {
 };
 
 export type SessionGuard = {
-  /** Executor-only mode: skips desktop-only session methods (archive, unarchive, markRead, dismissBackground, stopSubagent, gitBranches). */
   executorOnly?: boolean;
-  /** Checks whether an existing session may be accessed; throws `sessionNotFound` when forbidden. */
   checkSession?: (sessionId: string) => void;
-  /** Checks whether a config option key may be changed on this channel. */
   checkConfigKey?: (configId: string) => void;
-  /** Filters entries returned by `session/list` before pagination. */
   allowListed?: (entry: SessionEntry) => boolean;
-  /** Validates and resolves `session/new` inputs before any directory or worktree is touched. */
   checkNew?: (input: {
     cwd: string;
     additionalDirectories?: string[] | undefined;
@@ -256,8 +242,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
           : {}),
       };
     }
-    // The session plugins (docs/protocol.md §6 "会话插件"): each one shipped here and an agent that loads them, or no
-    // session. For an agent that loads them only once installed, they are made installed now.
     let plugins: string[] | undefined;
     if (meta[META.plugins] !== undefined && meta[META.plugins] !== null) {
       const asked = SessionPluginsSchema.safeParse(meta[META.plugins]);
@@ -279,7 +263,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
       });
       plugins = asked.data;
     }
-    // The session's environment (docs/protocol.md §6 "环境"): checked here, before anything is made.
     let environment: SessionEnvironment | undefined;
     if (meta[META.environment] !== undefined) {
       const checked = checkEnvironment(meta[META.environment]);
@@ -298,7 +281,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
         );
       }
       environment = checked.environment;
-      // A secret this machine has no value for is said now, by name, rather than found missing in a terminal later.
       const missing = await missingSecrets(core.dataDir, environment.secrets.map(secretKey));
       if (missing[0] !== undefined)
         throw new RpcError(
@@ -307,7 +289,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
           { reason: "missing_secret", name: missing[0] },
         );
     }
-    // The directories are paths on THIS machine (the daemon's), not the client's. Say so up front.
     const directories = [params.cwd, ...(params.additionalDirectories ?? [])];
     for (const [index, directory] of directories.entries()) {
       if (!isAbsolute(directory)) {
@@ -327,7 +308,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
           `The ${index === 0 ? "working directory" : "directory"} ${directory} does not exist on the machine the daemon runs on`,
         );
     }
-    // A worktree is made only for a session on this machine's repository, and the session runs in it.
     let worktree: SessionEntry["worktree"];
     let madeHere: Worktree | undefined;
     const requested = meta[META.worktree];
@@ -346,7 +326,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
           managed: made.created,
           ...(made.branch !== undefined ? { branch: made.branch } : {}),
         };
-        // The setup script, once, in the new worktree.
         const setup = made.created ? scriptFor(environment?.setup) : undefined;
         if (setup !== undefined) {
           const { variables, scrub } = await shellVariablesOf(environment, core.dataDir);
@@ -378,20 +357,16 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
       ...(plugins !== undefined ? { plugins } : {}),
       ...(worktree !== undefined ? { worktree } : {}),
       createdAt: new Date().toISOString(),
-      // Not in the list until the person's first message is on record (docs/protocol.md §6).
       prompted: false,
       turnOpen: false,
-      // Kept to send again each time the agent starts. Not in the log: that goes to every client.
       ...(params.additionalDirectories?.length
         ? { additionalDirectories: params.additionalDirectories }
         : {}),
       ...(params.mcpServers?.length ? { mcpServers: params.mcpServers } : {}),
       ...(params.systemPrompt != null ? { systemPrompt: params.systemPrompt } : {}),
-      // Its variables can be secrets: the index only, like the servers.
       ...(environment !== undefined ? { environment } : {}),
     };
     const log = await core.store.open(id).catch(async (error) => {
-      // The worktree this request made goes with it: nothing was done in it.
       if (madeHere !== undefined) await removeWorktree(madeHere).catch(() => undefined);
       throw error;
     });
@@ -402,13 +377,9 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
         kind: "meta",
         data: { event: "created", agent: agentId, cwd: params.cwd },
       });
-      // What the agent is given of the request: not the client's `_meta`, which is the daemon's to read.
       const { _meta: _clientMeta, ...rest } = params;
-      // The model the session starts with, told to the agent now: one that serves the owner's own models begins its
-      // conversation with the right provider, which cannot be changed once it has begun.
       const offered = definition.providerModels?.();
       const saved = { ...core.defaults.get(agentId) };
-      // A saved default that names one of the owner's models, gone since, is let go: only a model asked for now is an error.
       if (offered !== undefined && isGoneOwnModel(saved.model, offered)) delete saved.model;
       const startModel = { ...definition.newSession, ...saved, ...overrides }.model;
       const made =
@@ -416,10 +387,8 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
       const { link, created: answer, generation } = await core.startAgent(session, made);
       if (answer === undefined) throw new Error("The agent did not answer session/new");
       session.entry = { ...session.entry, agentSessionId: answer.sessionId };
-      // Cycle's defaults for the agent, then what the user set as its defaults, then what they asked of this one.
       const chosen = { ...saved, ...overrides };
       const config = { ...definition.newSession, ...chosen };
-      // What the agent says its settings are now: each change answers with the whole set.
       let options: SessionConfigOption[] = answer.configOptions ?? [];
       for (const [configId, value] of orderedConfigEntries(config)) {
         try {
@@ -431,8 +400,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
           });
           if (changed.configOptions.length > 0) options = changed.configOptions;
         } catch (error) {
-          // Cycle's own default, which nobody chose, may not fit what was chosen (an effort the chosen model does not
-          // take): the agent's own default stands, and the session is made.
           if (chosen[configId] === undefined) {
             delete config[configId];
             continue;
@@ -443,9 +410,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
           });
         }
       }
-      // On record with what the agent started in, not only what was set: a resume sends it again,
-      // so a session keeps its mode even if the agent's default for new ones changes. What the
-      // agent reported meanwhile (a mode it fell back to) is newer than its first answer.
       const recorded = {
         ...currentValues(options),
         ...(session.entry.config ?? {}),
@@ -454,14 +418,11 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
       if (Object.keys(recorded).length > 0) {
         session.entry = { ...session.entry, config: recorded };
       }
-      // Publish the session only after every requested setting has been accepted.
       core.publishSession(session, generation);
       session.lastActive = core.now();
       await core.index.put(id, session.entry);
       core.changed();
       core.letGoOfOldestAhead(session);
-      // Made stale while inside session/new (a sign-in/out or runtime change it was not yet listed for): it holds a
-      // process made with the old state, and nothing has been asked of it yet, so it goes now.
       core.restartIfStale(session);
       return {
         sessionId: id,
@@ -484,13 +445,11 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
       await log.close();
       await core.index.delete(id).catch(() => undefined);
       await core.store.remove(id).catch(() => undefined);
-      // The worktree this request made goes with it: nothing was done in it.
       if (madeHere !== undefined) await removeWorktree(madeHere).catch(() => undefined);
       throw error;
     }
   });
 
-  // The branches a worktree could start from. Only for a folder on this machine; the folder is read, not trusted.
   if (guard.executorOnly !== true) {
     cycle(gitBranches, async ({ cwd }) => {
       try {
@@ -504,27 +463,19 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
   }
 
   app.onRequest(methods.agent.session.list, async ({ params }) => {
-    // Only a client that asks leaves out the sessions nothing has been said in: an older one opens a session it has
-    // just made by finding it in the list (docs/protocol.md §6).
     const said =
       (params?._meta as Record<string, unknown> | null | undefined)?.[META.onlyPrompted] === true;
     const page = sessionPage(core.index, params ?? {}, guard.allowListed);
-    // A session not loaded yet is read from disk to be listed: a few at a time, not one after another (CYCL-261), and
-    // not all at once (each read holds its whole log in memory).
     const rows = await mapBounded(page.entries, LIST_LOADS, async ([sessionId, entry]) => {
       try {
         return await row(core, sessionId, entry, said);
       } catch (error) {
-        // Deleted while the list was being read.
         if (error instanceof RpcError && error.code === RESOURCE_NOT_FOUND) return undefined;
-        // One session whose history cannot be read is that session's problem, not the list's: it
-        // is listed, marked, and says so when it is opened. Anything else is the list's.
         if (!(error instanceof RpcError) || error.code !== CycleErrorCode.LogUnavailable)
           throw error;
         return unreadableRow(core, sessionId, entry);
       }
     });
-    // A session deleted while others were being read is left out, though its own row was read before it went.
     const present = (row: (typeof rows)[number]): row is NonNullable<typeof row> =>
       row !== undefined &&
       core.index.get(row.sessionId) !== undefined &&
@@ -551,7 +502,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
       await core.index.update(session.id, { config });
       core.changed();
     }
-    // An agent started only to take this setting, after its state changed: let go now that it has taken it.
     core.restartIfStale(session);
     return answer;
   });
@@ -570,7 +520,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
     try {
       session = await core.session(params.sessionId);
     } catch (error) {
-      // A session whose history cannot be read can still be deleted: it is the way out of it.
       if (!(error instanceof RpcError) || error.code !== CycleErrorCode.LogUnavailable) throw error;
       try {
         await core.index.delete(params.sessionId);
@@ -582,14 +531,12 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
     }
     if (session.status() === "running" || session.status() === "requires_action")
       throw sessionBusy(session.id);
-    // A worktree Cycle made goes with the session, but not with work in it that nothing else holds.
     const tree = managedWorktree(session.entry);
     const discard =
       (params._meta as Record<string, unknown> | null | undefined)?.[META.worktree] !== undefined &&
       (params._meta as Record<string, { discard?: unknown }>)[META.worktree]?.discard === true;
     let unsaved: Awaited<ReturnType<typeof unsavedIn>> | undefined;
     if (tree !== undefined) {
-      // Fails closed: what cannot be checked is not known to be saved.
       try {
         unsaved = await unsavedIn(tree);
       } catch (error) {
@@ -615,18 +562,13 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
     session.closed = true;
     session.link?.kill();
     for (const attachment of session.attachments) session.detach(attachment);
-    // Gone from the list now; their processes end on their own time, not the answer's.
     void core.terminals.closeSession(session.id);
     try {
-      // The index first, and the session out of the table at once: from then on nobody can load
-      // it again or get hold of it (a list that was being read, a client that was reconnecting),
-      // so none comes back from the dead while its log is being removed.
       await core.index.delete(session.id);
       core.sessions.delete(session.id);
       await session.log.close();
       await core.store.remove(session.id);
       if (tree !== undefined) {
-        // A check that failed and was waved through by `discard` may hide commits: the branch goes with them.
         const discardCommits = unsaved === undefined ? discard : unsaved.commits.length > 0;
         await endWorktree(core, session.entry, tree, discardCommits);
       }
@@ -661,7 +603,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
       if (
         !(await core.write(session, {
           kind: "update",
-          // A task that is not a sub-agent ends with the `stopped` it already has (docs/protocol.md §9).
           data: task.task
             ? {
                 sessionUpdate: "_cycle/task_update",
@@ -686,12 +627,9 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
   });
   cycle(sessionStopSubagent, async ({ sessionId, childId }) => {
     const session = await core.session(sessionId);
-    // Only a sub-agent the agent said can be stopped, that is running, of an agent that is there (docs/protocol.md §9).
     const link = session.link;
-    // Never the session's own id: a cancel in it is the turn's, and a stop must not end the turn.
     if (link === undefined || childId === session.entry.agentSessionId || !session.canStop(childId))
       return { stopping: false };
-    // ACP v2: a cancel in the child's own session stops that child, not the turn. Its end comes as its subagent_update.
     await link.agent
       .notify(methods.agent.session.cancel, { sessionId: childId })
       .catch(() => undefined);
@@ -704,8 +642,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
         throw sessionBusy(session.id);
       return { archived: true };
     })(params).then((done) => {
-      // An archived session's terminals go with it (docs/protocol.md §8 "终端"): off the list now, their
-      // processes ended in the background.
       void core.terminals.closeSession(params.sessionId);
       return done;
     }),
@@ -724,8 +660,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
     const before = session.entry.readSeq ?? 0;
     if (params.seq <= before) return {};
     const unread = session.unread();
-    // On disk first: if that fails, what the list says and what a restart reads stay the same.
-    // Decided in the index's queue, so a lower mark that arrives meanwhile cannot undo this one.
     await core.index.update(session.id, (entry) => ({
       readSeq: Math.max(entry.readSeq ?? 0, params.seq),
     }));
@@ -736,7 +670,6 @@ export const registerSessions = (app: AgentApp, core: Core, guard: SessionGuard 
   });
 };
 
-/** The worktree of a session when Cycle made it: the only kind Cycle removes. */
 const managedWorktree = (entry: SessionEntry): Worktree | undefined =>
   entry.worktree?.managed === true
     ? {
@@ -746,7 +679,6 @@ const managedWorktree = (entry: SessionEntry): Worktree | undefined =>
       }
     : undefined;
 
-/** Cleanup in the worktree (a failure is logged, not a reason to keep it), then the worktree itself. */
 const endWorktree = async (
   core: Core,
   entry: SessionEntry,

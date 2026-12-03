@@ -16,20 +16,16 @@ import { EFFORTS, isEffort, TEAM_MODEL_PREFIX, vendorName } from "./team/portal-
 
 export { type Effort, isEffort };
 
-/** A provider as the daemon stores it: what the owner sees, and the key. */
 export interface ProviderConfig extends Omit<ModelProvider, "hasKey"> {
   apiKey: string | null;
 }
 
-/** The provider id pi-ai routes a custom endpoint's models by. */
 export const CUSTOM_PI_PROVIDER = "cycle-custom";
 
-/** Services that sign in some other way than a key the owner can paste, or need more than one. */
 const NOT_BY_KEY = new Set(["amazon-bedrock", "github-copilot", "google-vertex", "radius"]);
 
 let builtin: Map<string, Provider> | null = null;
 
-/** The services pi-ai knows that need only a key and an address it already has. */
 function services(): Map<string, Provider> {
   builtin ??= new Map(
     builtinProviders()
@@ -68,12 +64,10 @@ export function isProviderKind(kind: string): boolean {
   return kind === CUSTOM_PROVIDER_KIND || services().has(kind);
 }
 
-/** The models a service is known to serve. A custom endpoint has none: the owner names them. */
 export function catalogModels(kind: string): ProviderModel[] {
   return (services().get(kind)?.getModels() ?? []).map(toProviderModel);
 }
 
-/** The pi-ai model a provider's model id means, or null when the provider does not offer it. */
 export function piModel(config: ProviderConfig, modelId: string): Model<Api> | null {
   const chosen = config.models.find((model) => model.id === modelId);
   if (!chosen) return null;
@@ -100,7 +94,6 @@ export function piModel(config: ProviderConfig, modelId: string): Model<Api> | n
   };
 }
 
-/** The id the agent knows a provider's model by. A model id may itself hold a slash. */
 export function modelRef(providerId: string, modelId: string): string {
   return `${providerId}/${modelId}`;
 }
@@ -111,22 +104,17 @@ export function splitModelRef(ref: string): { providerId: string; modelId: strin
   return { providerId: ref.slice(0, slash), modelId: ref.slice(slash + 1) };
 }
 
-/** A provider's model as a session can choose it. */
 export interface ProviderModelInfo {
-  /** `<provider id>/<model id>`. */
   id: string;
   name: string;
-  /** The provider's name. */
   description: string;
   efforts: { id: Effort; description: string }[];
   defaultEffort: Effort | null;
   images: boolean;
-  /** Tokens the model can read. */
   contextWindow: number;
   provider: { id: string; name: string };
 }
 
-/** A provider's models as a session can choose them. */
 export function modelInfos(config: ProviderConfig): ProviderModelInfo[] {
   return config.models.flatMap((chosen) => {
     const model = piModel(config, chosen.id);
@@ -148,7 +136,6 @@ export function modelInfos(config: ProviderConfig): ProviderModelInfo[] {
   });
 }
 
-/** A team model as a session can choose it: grouped under the maker (`team:<vendor>`), never under the route. */
 export function teamModelInfo(model: CompanyModel): ProviderModelInfo {
   const vendor = model.vendor ?? "team";
   const name = model.vendorName ?? vendorName(vendor);

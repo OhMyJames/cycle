@@ -31,7 +31,6 @@ export interface StreamRequest {
   signal: AbortSignal;
 }
 
-/** Asks a model. The real one is pi-ai; a test gives its own. */
 export type ModelStream = (
   model: Model<Api>,
   context: Context,
@@ -39,32 +38,21 @@ export type ModelStream = (
 ) => AsyncIterable<AssistantMessageEvent>;
 
 export interface GatewayOptions {
-  /** What the bearer of a request must be. */
   token: string;
-  /** The model a request names and the key for it, or null when the owner offers no such model. */
   resolve(model: string): { model: Model<Api>; apiKey: string | null } | null;
-  /**
-   * Called once when an upstream model call fails with HTTP 401 before any content event is emitted.
-   * Return `true` when credentials have been refreshed so the gateway re-resolves the model and retries once.
-   */
   onUnauthorized?: (modelRef: string, failedApiKey: string | null) => Promise<boolean>;
-  /**
-   * Called when an upstream model call fails with HTTP 403 `account_disabled` before any content event is emitted.
-   */
   onAccountDisabled?: (modelRef: string, failedApiKey: string | null) => void;
   stream?: ModelStream;
   port?: number;
 }
 
 export interface Gateway {
-  /** The address codex takes as a model provider's `base_url`. */
   readonly url: string;
   stop(): void;
 }
 
 let shared: Models | null = null;
 
-/** Every service pi-ai knows, and one provider for the endpoints the owner describes. */
 function piModels(): Models {
   if (shared) return shared;
   const models = createModels();
@@ -72,7 +60,6 @@ function piModels(): Models {
   models.setProvider(
     createProvider({
       id: CUSTOM_PI_PROVIDER,
-      // The key comes with each request, and an endpoint on this machine may need none.
       auth: { apiKey: { name: "Custom endpoint", resolve: async () => ({ auth: {} }) } },
       models: [],
       api: {
@@ -105,7 +92,6 @@ export const piStream: ModelStream = (model, context, request) =>
     ...(request.sessionId ? { sessionId: request.sessionId } : {}),
   });
 
-/** Extracts a leading HTTP status from a pi-ai error (`401: ...` or `<provider> API error (401): ...`), never body text. */
 const LEADING_STATUS = /^(?:[\w -]+ API error \((\d{3})\):|(\d{3})(?:\s|:|$))/i;
 const REFUSAL_STATUSES = new Set([400, 401, 403, 404, 422]);
 
@@ -124,9 +110,7 @@ function isAccountDisabledError(status: number | null, message: string): boolean
       const parsed = JSON.parse(message.slice(jsonStart)) as Record<string, unknown>;
       const nested = parsed.error as Record<string, unknown> | undefined;
       if (parsed.type === "account_disabled" || nested?.type === "account_disabled") return true;
-    } catch {
-      // fall through to token check when message is not valid JSON
-    }
+    } catch {}
   }
   return /\baccount_disabled\b/.test(message);
 }
@@ -148,11 +132,6 @@ function refuse(status: number, message: string): Response {
   return Response.json({ error: { message } }, { status });
 }
 
-/**
- * Holds back the answer until the model says something, so a request the
- * provider refuses outright (a bad key, an unknown model) is an HTTP error
- * codex reports once, instead of a stream it retries.
- */
 async function firstEvents(events: AsyncGenerator<ResponseEvent>): Promise<{
   head: ResponseEvent[];
   refused: string | null;
@@ -167,8 +146,6 @@ async function firstEvents(events: AsyncGenerator<ResponseEvent>): Promise<{
     if (next.value.type === "response.failed") {
       const response = next.value.response as { error: { code: string; message: string } };
       const status = errorStatusOf(response.error.message);
-      // Only what asking again cannot mend is refused. The rest codex reads and retries, and
-      // when the conversation is too long it makes room first.
       const final = status !== null && REFUSAL_STATUSES.has(status);
       const overflow = response.error.code === "context_length_exceeded";
       return {
@@ -184,12 +161,6 @@ async function firstEvents(events: AsyncGenerator<ResponseEvent>): Promise<{
   }
 }
 
-/**
- * A model provider for codex on loopback: it takes the Responses API requests
- * codex makes and answers them with whichever provider of the owner's the
- * model belongs to. It holds the owner's keys' reach, so it answers only the
- * bearer of its token.
- */
 export function startGateway(options: GatewayOptions): Gateway {
   const stream = options.stream ?? piStream;
   const expected = digest(`Bearer ${options.token}`);
@@ -291,9 +262,7 @@ export function startGateway(options: GatewayOptions): Gateway {
       if (first.accountDisabled && options.onAccountDisabled && !request.signal.aborted) {
         try {
           options.onAccountDisabled(body.model, activeApiKey);
-        } catch {
-          // Notification failure must not mask the upstream refusal.
-        }
+        } catch {}
       }
 
       if (first.refused !== null) {

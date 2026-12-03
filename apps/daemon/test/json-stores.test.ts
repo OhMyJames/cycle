@@ -1,15 +1,18 @@
 import { expect, test } from "bun:test";
-import { mkdir, readdir, readFile, rmdir, stat, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { AgentDefaults, DefaultsUnreadableError } from "../src/defaults-file.ts";
-import { IndexUnreadableError, SessionIndex } from "../src/index-file.ts";
+import {
+  AgentDefaults,
+  CycleDb,
+  DefaultsUnreadableError,
+  dbPath,
+  FolderTrust,
+  IndexUnreadableError,
+  SessionIndex,
+  TrustUnreadableError,
+} from "../src/index.ts";
 import { AgentOptionsCache } from "../src/options-cache.ts";
-import { FolderTrust, TrustUnreadableError } from "../src/trust-file.ts";
 import { eachTempDir } from "./support.ts";
-
-// What the daemon's small JSON files have in common (the session index, the agent defaults, the options cache, the
-// folder trust): each is written whole, one change at a time, so a crash leaves the old file or the new one; a change
-// that cannot be written is undone in memory too; and each is private to the account.
 
 let dir: string;
 eachTempDir((made) => {
@@ -23,8 +26,6 @@ const entry = {
   createdAt: "2026-11-18T00:00:00Z",
 };
 
-/** Each store, driven the same way: a change named by a word, and what it holds read back as words. */
-/** `held`: which of these words it holds, in the order given. */
 type Store = { change(word: string): Promise<unknown>; held(words: string[]): string[] };
 const stores: Record<string, (path: string) => Promise<Store>> = {
   index: async (path) => {
@@ -65,63 +66,36 @@ const stores: Record<string, (path: string) => Promise<Store>> = {
 };
 
 for (const [name, open] of Object.entries(stores)) {
-  test(`${name}: what is changed is kept across a reload, in the order the changes were made`, async () => {
-    const path = join(dir, "sub", `${name}.json`);
-    const store = await open(path);
+  test(`${name}: changes persist across reload in cycle.db with 0600 permissions`, async () => {
+    const sub = join(dir, name);
+    const store = await open(sub);
     await Promise.all(["a", "b", "c"].map((word) => store.change(word)));
     expect(store.held(["a", "b", "c"])).toEqual(["a", "b", "c"]);
-    const again = await open(path);
+    const again = await open(sub);
     expect(again.held(["a", "b", "c", "d"])).toEqual(["a", "b", "c"]);
-    expect((await readdir(join(dir, "sub"))).sort()).toEqual([`${name}.json`]);
-    expect(JSON.parse(await readFile(path, "utf8")).version).toBe(1);
-  });
-
-  test(`${name}: a change that cannot be written is undone, and the next one is written`, async () => {
-    const path = join(dir, `${name}.json`);
-    const store = await open(path);
-    await store.change("a");
-    const before = await readFile(path, "utf8");
-    // A folder where the file goes: the rename over it fails.
-    await Bun.file(path).delete();
-    await mkdir(path);
-    await expect(store.change("b")).rejects.toBeDefined();
-    expect(store.held(["a", "b"])).toEqual(["a"]);
-    await rmdir(path);
-    await store.change("c");
-    expect(store.held(["a", "b", "c"])).toEqual(["a", "c"]);
-    expect((await open(path)).held(["a", "b", "c"])).toEqual(["a", "c"]);
-    // What is written is the change that was, not the one undone.
-    const written = await readFile(path, "utf8");
-    expect(written).not.toBe(before);
-    expect(written).not.toContain('"b"');
-  });
-
-  test(`${name}: the file is private to the account, though a crash left a looser temporary file`, async () => {
-    const path = join(dir, `${name}.json`);
-    await writeFile(`${path}.${process.pid}.tmp`, "stale", { mode: 0o644 });
-    const store = await open(path);
-    await store.change("a");
-    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    expect((await stat(dbPath(sub))).mode & 0o777).toBe(0o600);
   });
 }
 
-test("a file that cannot be read stops the index, the defaults and the trust, and is not replaced", async () => {
-  for (const [name, load, Unreadable] of [
-    ["index", SessionIndex.load, IndexUnreadableError],
-    ["defaults", AgentDefaults.load, DefaultsUnreadableError],
-    ["trust", FolderTrust.load, TrustUnreadableError],
+test("corrupt legacy files stop index, defaults, and trust without replacing them", async () => {
+  for (const [sub, file, load, Unreadable] of [
+    ["i", "index.json", SessionIndex.load, IndexUnreadableError],
+    ["d", "agent-defaults.json", AgentDefaults.load, DefaultsUnreadableError],
+    ["t", "trust.json", FolderTrust.load, TrustUnreadableError],
   ] as const) {
-    const path = join(dir, `${name}.json`);
-    await writeFile(path, "{not json");
-    await expect(load(path)).rejects.toBeInstanceOf(Unreadable);
+    const subDir = join(dir, sub);
+    const path = join(subDir, file);
+    await Bun.write(path, "{not json");
+    await expect(load(subDir)).rejects.toBeInstanceOf(Unreadable);
     expect(await readFile(path, "utf8")).toBe("{not json");
   }
 });
 
-test("a cache that cannot be read is started again empty", async () => {
-  const path = join(dir, "cache.json");
-  await writeFile(path, "{not json");
-  const cache = await AgentOptionsCache.load(path);
+test("corrupt legacy options cache falls back to empty", async () => {
+  await writeFile(join(dir, "agent-options.json"), "{not json");
+  const db = CycleDb.open(dir);
+  const cache = new AgentOptionsCache(db);
   const schema = { properties: { model: {} } };
   expect(cache.apply("claude", schema)).toBe(schema);
+  db.close();
 });

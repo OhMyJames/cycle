@@ -1,12 +1,8 @@
-// Git worktrees as Cycle makes them (docs/protocol.md §6 "Worktree"): `<main checkout>/.agents/worktree/<name>`, branch
-// `worktree-<name>`, the same place and names as the repository's Claude hooks, so a worktree made by either is
-// found by the other. The contract of EnterWorktree and ExitWorktree follows Claude's own tools.
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { gitEnv } from "./git.ts";
 
-/** A worktree is made and removed in this time; a checkout of a large repository can take a while. */
 const TIME_LIMIT_MS = 120_000;
 const NAME_LIMIT = 64;
 const NAME_PART = /^[A-Za-z0-9._-]+$/;
@@ -30,7 +26,6 @@ export class WorktreeError extends Error {
 
 type Run = { code: number; out: string; err: string };
 
-/** Git in `dir`, with its output kept (unlike `runGit`, which is for looking, this one is for changing). */
 const git = async (
   dir: string,
   args: readonly string[],
@@ -64,9 +59,7 @@ const must = async (dir: string, args: readonly string[]): Promise<string> => {
   return result.out;
 };
 
-/** The main checkout of the repository `dir` is in, even from inside one of its worktrees. */
 export const mainCheckout = async (dir: string): Promise<string> => {
-  // The first entry of the list is the main working tree (right for submodules and separate git dirs too).
   const listed = await git(dir, ["worktree", "list", "--porcelain"]);
   const first = listed.out.split("\n").find((line) => line.startsWith("worktree "));
   if (listed.code !== 0 || first === undefined)
@@ -74,7 +67,6 @@ export const mainCheckout = async (dir: string): Promise<string> => {
   return first.slice(9);
 };
 
-/** A worktree name checked the way Claude checks it: `/`-separated parts of letters, digits, `.`, `_`, `-`; ≤ 64. */
 export const checkName = (name: string): string => {
   const parts = name.split("/");
   if (
@@ -94,15 +86,11 @@ export const checkName = (name: string): string => {
 export const randomName = (): string => `wt-${randomBytes(4).toString("hex")}`;
 
 export type Branches = {
-  /** Local branches. */
   branches: string[];
-  /** The branch checked out in the folder, absent when HEAD is detached. */
   current?: string;
-  /** The remote's default branch, as a local name when there is one with that name, else `origin/<name>`. */
   defaultBranch?: string;
 };
 
-/** The branches a worktree may start from (local ones, and the remote's default; no fetch). */
 export const listBranches = async (dir: string): Promise<Branches> => {
   const root = await mainCheckout(dir);
   const listed = await must(root, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
@@ -129,13 +117,11 @@ export const listBranches = async (dir: string): Promise<Branches> => {
 };
 
 export type Worktree = {
-  /** The main checkout. */
   root: string;
   path: string;
   branch?: string;
 };
 
-/** The worktrees of the repository `dir` is in (`git worktree list`). */
 export const listWorktrees = async (dir: string): Promise<Worktree[]> => {
   const root = await mainCheckout(dir);
   const text = await must(root, ["worktree", "list", "--porcelain"]);
@@ -158,7 +144,6 @@ const exists = (path: string) =>
     () => false,
   );
 
-/** What to start from: the chosen branch or commit; else the remote's default; else where the folder is. */
 const baseOf = async (root: string, base: string | undefined): Promise<string> => {
   if (base !== undefined) {
     if (
@@ -179,15 +164,9 @@ const baseOf = async (root: string, base: string | undefined): Promise<string> =
 };
 
 export type Made = Worktree & {
-  /** False when a worktree of that name was already there and is used as it is (no setup to run). */
   created: boolean;
 };
 
-/**
- * Makes the worktree `name` for the repository `dir` is in, or finds the one already there. Branch `worktree-<name>`
- * from `base` (a branch name, remote ref, or commit SHA; the remote's default when absent, no fetch). When `detach`
- * is true, creates a detached worktree without creating a local branch.
- */
 export const createWorktree = async (
   dir: string,
   options: {
@@ -213,8 +192,6 @@ export const createWorktree = async (
   const branch = `worktree-${name}`;
   const taken = await git(root, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
   if (taken.code === 0) {
-    // A branch left behind by an earlier worktree: it is reused when no start was asked for, never passed off as
-    // made from `base`.
     if (options.base !== undefined)
       throw new WorktreeError(
         "branch_exists",
@@ -234,9 +211,7 @@ export const createWorktree = async (
   return { root, path, branch, created: true };
 };
 
-/** An existing worktree of the repository, by path (for EnterWorktree's `path`). */
 export const findWorktree = async (dir: string, path: string): Promise<Worktree> => {
-  // A relative path is the session's own folder's, not the daemon's.
   const wanted = resolve(dir, path);
   const found = (await listWorktrees(dir)).find((tree) => resolve(tree.path) === wanted);
   if (found === undefined)
@@ -248,7 +223,6 @@ export const findWorktree = async (dir: string, path: string): Promise<Worktree>
 
 export type Unsaved = { files: string[]; commits: string[] };
 
-/** What removing the worktree would lose: files not committed, commits on no other branch. */
 export const unsavedIn = async (tree: Worktree): Promise<Unsaved> => {
   const status = await must(tree.path, ["status", "--porcelain", "--untracked-files=all"]);
   const files = status
@@ -271,7 +245,6 @@ export const unsavedIn = async (tree: Worktree): Promise<Unsaved> => {
   return { files, commits };
 };
 
-/** Removes the worktree and its branch (the branch only if git agrees). Unsaved work is the caller's to have checked. */
 export const removeWorktree = async (tree: Worktree, discardCommits = false): Promise<void> => {
   await must(tree.root, ["worktree", "remove", "--force", tree.path]);
   if (tree.branch !== undefined)

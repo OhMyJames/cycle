@@ -1,4 +1,3 @@
-// Plugins (docs/protocol.md §15): each agent's own, done by that agent's machinery.
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import {
   pluginSourcesAdd,

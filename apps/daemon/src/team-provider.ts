@@ -1,6 +1,3 @@
-// The team models of this environment (docs/protocol.md §10 / §18): reads the shared `gateway.json` credential
-// (`cyc_gw_` token) from `GatewayCredentialStore`, fetches `/v1/models`, auto-retries on unreachable, and coordinates
-// single-shot 401 self-healing with connected clients via `_cycle/gateway_auth_needed`. The token never leaves the daemon.
 import { rm } from "node:fs/promises";
 import {
   type CompanyModel,
@@ -40,13 +37,9 @@ const modelsSignature = (models: readonly CompanyModel[]): string =>
 type TeamProviderOptions = {
   log?: Logger;
   fetch?: Fetch;
-  /** Auto-retry interval when the gateway is unreachable (default 30s). */
   retryIntervalMs?: number;
-  /** Maximum wait for a fresh `gateway.set` after emitting `_cycle/gateway_auth_needed` (default 10s). */
   authWaitTimeoutMs?: number;
-  /** Whether any client is connected to receive `_cycle/gateway_auth_needed` (skips auth wait when false). */
   hasClients?: () => boolean;
-  /** Initial listener for `_cycle/gateway_auth_needed` notifications. */
   onAuthNeeded?: (event: GatewayAuthNeeded) => void;
 };
 
@@ -81,15 +74,10 @@ export class TeamProvider {
     credentialVersion: number;
     force: boolean;
   } | null = null;
-  /** `refresh()` calls currently blocked in `recoverAuth("refresh")`, keyed by `seq -> epoch`. */
   readonly #refreshAuthWaiters = new Map<number, number>();
-  /** Bumped on clear, close, or identity/gateway change so stale fetches are discarded. */
   #epoch = 0;
-  /** Bumped on every `gateway.set`. */
   #credentialVersion = 0;
-  /** Credential version whose 401 auth wait already timed out; later 401s on it fail fast until next `gateway.set`. */
   #authWaitTimedOutVersion: number | null = null;
-  /** Monotonic counter for network fetches so out-of-order responses never overwrite newer ones. */
   #refreshSeq = 0;
   #closed = false;
 
@@ -112,22 +100,19 @@ export class TeamProvider {
     );
   }
 
-  /**
-   * Loads initial state from `gateway.json` and removes any legacy `team-provider.json` left by older versions.
-   * Starts a background catalog refresh when a credential is present so daemon startup is never blocked.
-   */
   static async load(
     gateway: GatewayCredentialStore,
     options: TeamProviderOptions = {},
   ): Promise<TeamProvider> {
-    await rm(teamProviderPath(gateway.dataDir), { force: true }).catch(() => undefined);
+    if (gateway.dataDir !== undefined) {
+      await rm(teamProviderPath(gateway.dataDir), { force: true }).catch(() => undefined);
+    }
     const credential = (await gateway.readCredential()) ?? null;
     const team = new TeamProvider(gateway, credential, options);
     if (credential !== null) void team.refresh();
     return team;
   }
 
-  /** Called when the team state or catalog changed (`_cycle/team_changed`). */
   onChange(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => {
@@ -135,7 +120,6 @@ export class TeamProvider {
     };
   }
 
-  /** Called when the offered model list changed or the credential was cleared (`_cycle/providers_changed`). */
   onModelsChange(listener: () => void): () => void {
     this.#modelsListeners.add(listener);
     return () => {
@@ -143,7 +127,6 @@ export class TeamProvider {
     };
   }
 
-  /** Called when the cloud gateway refused the credential (`_cycle/gateway_auth_needed`). */
   onAuthNeeded(listener: (event: GatewayAuthNeeded) => void): () => void {
     this.#authNeededListeners.add(listener);
     return () => {
@@ -175,19 +158,16 @@ export class TeamProvider {
     };
   }
 
-  /** The models a session can choose; none unless connected (or retaining last good catalog on transient error). */
   models(): ProviderModelInfo[] {
     return this.#models.map(teamModelInfo);
   }
 
-  /** The model and the `cyc_gw_` token to ask for it with, for the loopback Codex gateway. */
   resolve(modelId: string): { model: CompanyModel; apiKey: string } | null {
     const cred = this.#credential;
     const model = this.#models.find((entry) => entry.id === modelId);
     return cred && model ? { model, apiKey: cred.token } : null;
   }
 
-  /** Reads the catalog again with the saved gateway credential (`force` bypasses the cloud gateway's 60s cache). */
   refresh(options: { force?: boolean } = {}): Promise<TeamStatus> {
     if (this.#closed || this.#credential === null) return Promise.resolve(this.status());
     const force = options.force === true;
@@ -217,15 +197,6 @@ export class TeamProvider {
     return entry.promise;
   }
 
-  /**
-   * Coordinates a single-flight 401 self-heal with connected clients: broadcasts `_cycle/gateway_auth_needed`
-   * and waits up to `authWaitTimeoutMs` for a fresh `gateway.set` write. Resolves `true` immediately if the
-   * credential has already been rotated since the failed call began, or once the new credential is stored in
-   * `#credential`; when an inference retry healed onto a new user/gateway that cleared `#models`, waits for
-   * the catalog refresh started by `gateway.set` before returning. Resolves `false` immediately when no client
-   * can receive the notification, when this credential version already timed out waiting, or on timeout,
-   * `account_disabled`, `gateway.clear`, or `close()`.
-   */
   async recoverAuth(
     source: GatewayAuthNeededSource,
     failed?: { credentialVersion?: number; token?: string },
@@ -293,11 +264,6 @@ export class TeamProvider {
     return run;
   }
 
-  /**
-   * Immediately clears the team model catalog and notifies connected clients when the cloud gateway reports
-   * `403 account_disabled` (on either catalog refresh or inference). Never retries.
-   * Ignores a stale inference refusal whose `failed.token` no longer matches the current credential.
-   */
   reportAccountDisabled(source: GatewayAuthNeededSource, failed?: { token?: string }): void {
     if (this.#closed || this.#credential === null) return;
     if (failed?.token !== undefined && this.#credential.token !== failed.token) return;
@@ -407,7 +373,6 @@ export class TeamProvider {
     this.#log.warn("team_models_failed", { reason });
 
     if (reason === "unauthorized") {
-      // Keep the last catalog on unauthorized timeout so an inference request can still trigger self-heal.
       this.#cancelRetry();
       this.#changed();
       return this.status();
@@ -480,8 +445,6 @@ export class TeamProvider {
     if (modelsCleared) this.#modelsChanged();
     if (!refreshWasWaiting) void this.refresh();
 
-    // Wake any waiters AFTER `#credential` and `#inflightRefresh` are updated so immediate retries
-    // resolve with the new token (and inference waits for catalog reload when identity changed).
     this.#settleAuthWaiters(true);
   }
 

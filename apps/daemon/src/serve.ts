@@ -34,26 +34,17 @@ import { installOf } from "./update.ts";
 import { VERSION } from "./version.ts";
 
 export type ServeOptions = {
-  /** Each line the log writes is also given here (the foreground `cycle serve` at a terminal). */
   echo?: (line: string) => void;
-  /** What is done once the daemon has stopped because it was idle (docs/daemon.md "空闲退出"). Default: exit with 0. */
   idleExit?: () => void;
-  /** How often idle agents and an idle daemon are looked for. Default 30 s; tests make it short. */
   sweepMs?: number;
-  /** What is done once the daemon has handed over to another version (docs/daemon.md "自动更新"). Default: exit with 0. */
   switched?: () => void;
 };
 
-/** Minutes from the config as ms, or undefined for 0: off. */
 const minutes = (value: number): number | undefined => (value > 0 ? value * 60_000 : undefined);
 
 const loggerFor = (paths: Paths, config: Config, echo?: (line: string) => void): FileLogger =>
   fileLogger({ path: paths.log, ...config.log, ...(echo !== undefined ? { echo } : {}) });
 
-/**
- * Runs the daemon until `close` is called. What it does and what goes wrong is in its log (docs/daemon.md "日志"),
- * which `log` is, for the caller to say why it is stopping.
- */
 export const serve = async (paths: Paths, options: ServeOptions = {}) => {
   let config: Config;
   let configLoadedMtimeMs: number | undefined;
@@ -61,7 +52,6 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
     configLoadedMtimeMs = captureConfigMtime(paths.config);
     config = await loadConfig(paths.config);
   } catch (error) {
-    // The settings for the log are in what could not be read: the reason goes to a log with the defaults.
     const log = loggerFor(paths, ConfigSchema.parse({}), options.echo);
     log.error("start_failed", { error: errorText(error) });
     log.close();
@@ -77,7 +67,6 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
     log.warn("config_mode_unsafe", { path: paths.config, error: errorText(error) });
   }
   let daemon: Daemon;
-  // Its own updates (docs/daemon.md "自动更新"): only an installed release with a key to check the channel's signature.
   const executable = process.execPath;
   const installDir = dirname(executable);
   const notUpdating = whyNotUpdatable({
@@ -115,18 +104,13 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
   const session = sessionPlugins();
   const agentIdleMs = minutes(config.idle.agentMinutes);
   const attachedAgentIdleMs = minutes(config.idle.attachedAgentMinutes);
-  // Set once the daemon starts to stop: a client that connects after that is let go at once, and reconnects to the
-  // next daemon.
   let refusing = false;
   let server: Awaited<ReturnType<typeof listenUnix>>;
   let executorClient: ExecutorClient | undefined;
-  // Written the moment the socket is bound, by the daemon that bound it and no other: one that loses a start to another
-  // never touches it. `cycle stop` gives it a moment (main.ts).
   const pidFile = join(paths.dataDir, "daemon.pid");
   try {
     daemon = await Daemon.start({
       dataDir: paths.dataDir,
-      // Made with the daemon's own AgentSettings, so a saved runtime change is what the next start reads.
       agents: agentsFor(config, paths.dataDir, process.env, log, HARNESSES),
       agentHomes: () => agentHomesOf(HARNESSES, config, paths.dataDir, process.env),
       version: VERSION,
@@ -158,7 +142,6 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
       },
     });
   } catch (error) {
-    // Another starter (the app, `cycle proxy`) that meets a switch in progress finds one listening and leaves: not a fault.
     if (error instanceof AlreadyRunningError) log.info("start_failed", { error: errorText(error) });
     else log.error("start_failed", { error: errorText(error) });
     log.close();
@@ -175,10 +158,8 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
     executorClient.start();
   }
   let closing: Promise<void> | undefined;
-  // One stop, whoever asks for it (a signal, the idle exit): a second caller waits for the first.
   const close = (beforeRelease?: () => Promise<void>): Promise<void> => {
     closing ??= (async () => {
-      // Before anything is awaited: from here no client gets in to start something that would be cut short.
       refusing = true;
       clearInterval(sweep);
       updater?.stop();
@@ -187,11 +168,8 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
         working: working.length,
         turns: working.filter((w) => w.turn).length,
       });
-      // Everything is written while the socket is still held, so no second daemon can start on this data directory
-      // (a client reconnecting through `cycle proxy`) until this one has finished with it.
       await executorClient?.close();
       await daemon.close();
-      // A switch of version is made here: whatever starts a daemon on this socket meanwhile waits, and then runs the new.
       if (beforeRelease !== undefined)
         await beforeRelease().catch((error: unknown) =>
           log.warn("self_update_swap_failed", { error: errorText(error) }),
@@ -203,7 +181,6 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
     })();
     return closing;
   };
-  // Agents with nothing to do are let go, and a daemon with nothing at all stops (docs/daemon.md "空闲回收"、"空闲退出").
   const exitAfter = minutes(config.idle.exitMinutes);
   const sweep = setInterval(() => {
     if (closing !== undefined) return;
@@ -214,12 +191,6 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
     void close().then(options.idleExit ?? (() => process.exit(0)));
   }, options.sweepMs ?? 30_000);
 
-  /**
-   * Hands over to the staged version: stops, switches the folders, starts the new daemon. If the folders cannot be
-   * switched, or the new daemon does not listen in time (it is then killed), the version is thrown away and remembered
-   * as bad, and the version before is started again. Either way this process then ends. A stop already under way (a
-   * signal, the idle exit) wins: nothing is switched or started.
-   */
   const switchTo = async (staged: Staged): Promise<void> => {
     if (closing !== undefined) return;
     const stateFile = join(paths.dataDir, "daemon-update.json");
@@ -283,11 +254,6 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
   return { log, close: () => close() };
 };
 
-/**
- * A served daemon stops on SIGINT or SIGTERM, saying which; and what brings it down unexpectedly (an exception nothing
- * caught, a promise nothing awaited) is in its log with where in the code, before it exits with 1. That is the reason a
- * person looks for afterwards (docs/daemon.md "日志").
- */
 export const onSignalsAndCrashes = (running: Awaited<ReturnType<typeof serve>>): void => {
   let stopping = false;
   const stop = (signal: string) => async () => {

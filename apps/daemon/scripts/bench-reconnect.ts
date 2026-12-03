@@ -35,7 +35,7 @@ try {
         kind: "update",
         data: {
           sessionUpdate: "agent_message_chunk",
-          messageId: "reply",
+          messageId: `reply-${i}`,
           content: { type: "text", text: "x".repeat(128) },
         },
       }),
@@ -47,11 +47,16 @@ try {
     for (const behind of [0, 100, 1000]) {
       const times: number[] = [];
       for (let i = 0; i < 35; i++) {
-        let chunks = 0;
+        let chars = 0;
         const app = client({ name: "bench" }).onNotification(
           methods.client.session.update,
           ({ params }) => {
-            if (params.update.sessionUpdate === "agent_message_chunk") chunks++;
+            if (
+              params.update.sessionUpdate === "agent_message_chunk" &&
+              params.update.content.type === "text"
+            ) {
+              chars += params.update.content.text.length;
+            }
           },
         );
         const start = performance.now();
@@ -68,7 +73,8 @@ try {
             replayFrom: { type: "_cycle.seq", after: count - behind },
           });
           const elapsed = performance.now() - start;
-          if (chunks !== behind) throw new Error(`expected ${behind} updates, got ${chunks}`);
+          if (chars !== behind * 128)
+            throw new Error(`expected ${behind * 128} chars, got ${chars}`);
           if (i >= 5) times.push(elapsed);
         } finally {
           conn.close();

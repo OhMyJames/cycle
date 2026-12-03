@@ -1,19 +1,11 @@
-// Controlled worktree execution primitives (docs/protocol.md §19, CYC-594): verify commands, credential-free git
-// operations and incremental bundle sync, and scoped read-only context staging.
 import { z } from "zod";
 import { cycleMethod } from "./method.ts";
 
-/** Maximum decoded size of a single incremental git bundle transferred over L1 (32 MiB). */
 export const WORKTREE_BUNDLE_MAX_BYTES = 32 * 1024 * 1024;
-/** Maximum base64 character length corresponding to `WORKTREE_BUNDLE_MAX_BYTES`. */
 export const WORKTREE_BUNDLE_MAX_BASE64 = Math.ceil(WORKTREE_BUNDLE_MAX_BYTES / 3) * 4;
-/** Maximum total UTF-8 byte size of staged read-only context files in one scope (4 MiB). */
 export const WORKTREE_CONTEXT_MAX_BYTES = 4 * 1024 * 1024;
-/** Maximum number of staged read-only context files in one scope. */
 export const WORKTREE_CONTEXT_MAX_FILES = 512;
-/** Maximum byte length readable via `_cycle/worktree/context` `read_text` (512 KiB). */
 export const WORKTREE_READ_TEXT_MAX_BYTES = 512 * 1024;
-/** Maximum timeout allowed for `_cycle/worktree/verify` and `_cycle/worktree/git` (240 minutes, matching Loop tuning). */
 export const WORKTREE_TIMEOUT_MAX_MS = 240 * 60_000;
 
 const WorktreePathSchema = z.string().min(1).max(4096);
@@ -116,8 +108,6 @@ const doneResult = <Op extends string>(op: Op) =>
     z.object({ op: z.literal(op), ok: z.literal(false), error: z.string() }),
   ]);
 
-// ---- _cycle/worktree/verify ----
-
 export const WorktreeVerifyParamsSchema = z.object({
   cwd: WorktreePathSchema,
   runKey: RunKeySchema,
@@ -142,10 +132,7 @@ export const worktreeVerify = cycleMethod(
   WorktreeVerifyResultSchema,
 );
 
-// ---- _cycle/worktree/git ----
-
 export const WorktreeGitParamsSchema = z.discriminatedUnion("op", [
-  // Read-only queries
   z.object({
     op: z.literal("head"),
     cwd: WorktreePathSchema,
@@ -203,7 +190,6 @@ export const WorktreeGitParamsSchema = z.discriminatedUnion("op", [
     ref: GitRefSchema.optional(),
     timeoutMs: TimeoutMsSchema.optional(),
   }),
-  // Workspace maintenance
   z.object({
     op: z.literal("install"),
     cwd: WorktreePathSchema,
@@ -232,7 +218,6 @@ export const WorktreeGitParamsSchema = z.discriminatedUnion("op", [
     contextScope: ScopeSchema.optional(),
     timeoutMs: TimeoutMsSchema.optional(),
   }),
-  // Merge conflict helpers
   z.object({
     op: z.literal("merge_state"),
     cwd: WorktreePathSchema,
@@ -292,7 +277,6 @@ export const WorktreeGitParamsSchema = z.discriminatedUnion("op", [
     base: GitRefSchema,
     timeoutMs: TimeoutMsSchema.optional(),
   }),
-  // Credential-free bundle sync
   z.object({
     op: z.literal("import_bundle"),
     repoRoot: WorktreePathSchema,
@@ -403,8 +387,6 @@ export const worktreeGit = cycleMethod(
   WorktreeGitParamsSchema,
   WorktreeGitResultSchema,
 );
-
-// ---- _cycle/worktree/context ----
 
 export const WorktreeContextParamsSchema = z.discriminatedUnion("op", [
   z.object({

@@ -4,14 +4,11 @@ import { MARKETPLACE_DIR, SESSION_MARKETPLACE } from "clawdot-plugins";
 import type { BuiltinBundle } from "./plugins.ts";
 import { compiled } from "./self.ts";
 
-/** The folder the plugins are shipped in, beside the executable (scripts/build.ts puts it there). */
 export const BUILTIN_PLUGINS_FOLDER = "clawdot-plugins";
 
-/** Where the plugins that ship with Cycle are: beside the executable, or in the checkout when run from source. */
 export const builtinPluginsRoot = (): string =>
   compiled() ? join(dirname(process.execPath), BUILTIN_PLUGINS_FOLDER) : MARKETPLACE_DIR;
 
-/** The version a plugin's manifest gives, when the manifest names the plugin as its folder does (an id is made of it). */
 const versionOf = (dir: string, name: string): string | undefined => {
   try {
     const manifest = JSON.parse(
@@ -32,7 +29,6 @@ const ICONS: Record<string, string> = {
 };
 const ICON_MAX_BYTES = 60_000;
 
-/** `assets/icon.svg` (or `.png`) of a plugin as a data URL: what a client shows without fetching anything. */
 const iconOf = (dir: string): string | undefined => {
   for (const [file, type] of Object.entries(ICONS)) {
     try {
@@ -40,17 +36,11 @@ const iconOf = (dir: string): string | undefined => {
       if (bytes.length > 0 && bytes.length <= ICON_MAX_BYTES) {
         return `data:${type};base64,${bytes.toString("base64")}`;
       }
-    } catch {
-      // Not there: the next one.
-    }
+    } catch {}
   }
   return undefined;
 };
 
-/**
- * The plugins that ship with Cycle (packages/clawdot-plugins), read from disk: each directory under `plugins/` that has
- * a manifest with a version. Absent when there are none (a build without them is not an error).
- */
 export const builtinPlugins = (
   root = builtinPluginsRoot(),
   marketplace = "clawdot",
@@ -72,9 +62,5 @@ export const builtinPlugins = (
   return { root, marketplace, plugins };
 };
 
-/**
- * The session plugins (packages/clawdot-plugins/session-plugins): a marketplace of its own, beside the built-in one, so
- * nothing installs them for the person's sessions. Absent when there are none.
- */
 export const sessionPlugins = (root = builtinPluginsRoot()): BuiltinBundle | undefined =>
   builtinPlugins(join(root, "session-plugins"), SESSION_MARKETPLACE);

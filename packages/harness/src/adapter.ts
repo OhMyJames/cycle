@@ -11,10 +11,6 @@ import {
 import { META, PLAN_USAGE_UPDATE, type PlanWindow } from "@cycle/protocol";
 import type { AgentTarget } from "./agents.ts";
 
-/**
- * Parses `process.env.CYCLE_ADAPTER_CONFIG` and verifies it carries an explicit `env` map.
- * Every Cycle adapter receives all configuration here rather than inheriting host environment variables.
- */
 export const readAdapterConfig = <T extends { env: Record<string, string> }>(
   raw: string | undefined = process.env.CYCLE_ADAPTER_CONFIG,
 ): T => {
@@ -28,11 +24,6 @@ export const readAdapterConfig = <T extends { env: Record<string, string> }>(
   return parsed;
 };
 
-/**
- * Connects an ACP v2 `AgentApp` (or router) to this process's `stdin`/`stdout` NDJSON streams and waits until
- * the connection closes, invoking `options.close` on teardown. Uses Node `process.stdin`/`stdout` so it runs
- * identically under Bun and Node.
- */
 export const serveAcpStdio = async (
   app: { connect(stream: Stream): { readonly closed: Promise<void> } },
   options: { close?: () => void } = {},
@@ -61,7 +52,6 @@ export const serveAcpStdio = async (
   }
 };
 
-/** Schedules process exit after a short flush window so a final `state_update: idle` error notification reaches stdout. */
 export const exitAfterFlush = (code = 1, delayMs = 200): void => {
   setTimeout(() => process.exit(code), delayMs);
 };
@@ -71,11 +61,6 @@ export type InProcessAdapterInstance = {
   close?: () => void;
 };
 
-/**
- * Connects an ACP v2 `AgentApp` directly inside the daemon process (zero middleman process, zero JSON serialization).
- * When the backend agent process exits unexpectedly (`onFatalExit`), active ACP connections close after `flushMs` so
- * any final `state_update: idle` notification reaches the daemon without terminating it.
- */
 export const connectInProcessAdapter = async (
   create: (onFatalExit: () => void) => InProcessAdapterInstance | Promise<InProcessAdapterInstance>,
   flushMs = 200,
@@ -115,7 +100,6 @@ export const connectInProcessAdapter = async (
   };
 };
 
-/** Rejects `session/resume` requests carrying a non-null `replayFrom` cursor (Cycle's daemon owns JSONL history). */
 export const assertNoReplayFrom = (replayFrom: unknown): void => {
   if (replayFrom !== undefined && replayFrom !== null) {
     throw new RequestError(-32602, "This agent does not replay history", { replayFrom });
@@ -135,10 +119,6 @@ export type FormAnswer =
   | "unavailable"
   | "aborted";
 
-/**
- * Sends an ACP v2 `elicitation/create` (`mode: "form"`) request with bounded abort-signal race cleanup (never leaking
- * listeners on long-lived signals) and maps `META.noClient` or transport errors to `"unavailable"`.
- */
 export const askForm = async (
   client: AgentContext | undefined,
   sessionId: string | undefined,
@@ -181,7 +161,6 @@ export const askForm = async (
   return { action: response.action, content: response.content };
 };
 
-/** Formats an automatic API retry event as an ACP `notice` carrying `_meta["cycle/retry"]` (docs/protocol.md §8). */
 export const retryNotice = (fields: {
   attempt?: unknown;
   maxRetries?: unknown;
@@ -212,7 +191,6 @@ export const retryNotice = (fields: {
   } as SessionUpdate;
 };
 
-/** Deduplicated emitter for `_cycle/plan_usage` windows, rolling back the cached key if notification delivery fails. */
 export class PlanUsageNotifier {
   #key: string | undefined;
 
@@ -236,7 +214,6 @@ export class PlanUsageNotifier {
   }
 }
 
-/** Maximum size (in UTF-16 code units / bytes for ASCII) kept in a single tool output or diff patch update. */
 export const MAX_PATCH = 100_000;
 
 const codePointCount = (text: string): number => {
@@ -245,7 +222,6 @@ const codePointCount = (text: string): number => {
   return n;
 };
 
-/** Truncates long tool output keeping the tail (without splitting a UTF-16 surrogate pair). */
 export const outputTail = (text: string, limit = MAX_PATCH): string => {
   if (text.length <= limit) return text;
   let cut = text.length - limit;
@@ -254,7 +230,6 @@ export const outputTail = (text: string, limit = MAX_PATCH): string => {
   return `… ${codePointCount(text.slice(0, cut))} earlier characters not shown\n${text.slice(cut)}`;
 };
 
-/** Truncates long tool output or title keeping the head (without splitting a UTF-16 surrogate pair). */
 export const outputHead = (text: string, limit = MAX_PATCH): string => {
   if (text.length <= limit) return text;
   let end = limit;
@@ -282,7 +257,6 @@ export type UnifiedDiffResult = {
   created: boolean;
 };
 
-/** Builds a 3-line-context unified `git_patch` diff block and line statistics from before/after texts. */
 export const gitPatchFromTexts = (
   path: string,
   oldText: string | null | undefined,
@@ -376,7 +350,6 @@ export const gitPatchFromTexts = (
   };
 };
 
-/** Formats `mcp__<server>__<tool>` into `"server · tool"`, matching configured server names (slugified) longest-first. */
 export const mcpToolTitle = (
   toolName: string,
   servers: readonly string[] = [],

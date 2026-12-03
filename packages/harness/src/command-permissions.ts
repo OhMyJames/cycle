@@ -1,4 +1,3 @@
-/** Shell programs that run other commands or are too wide to remember by their name: never remembered. */
 const UNREMEMBERABLE_PROGRAMS = new Set([
   "sudo",
   "su",
@@ -46,13 +45,7 @@ const UNREMEMBERABLE_PROGRAMS = new Set([
   "tee",
 ]);
 
-/**
- * The rule a shell command is remembered by: one prefix per segment of a `|` / `&&` / `||` / `;` chain (the program
- * and, when it is a plain word, its subcommand: `git status`). Undefined when it cannot be judged by segments:
- * a substitution, a redirect, a newline or a program that runs others.
- */
 export const commandPrefixes = (command: string): string[] | undefined => {
-  // A lone `&` (background), a group, a negation, a substitution, a redirect or a newline: not judged by segments.
   if (/[`\n\r<>(){}!\\]|\$[({]/.test(command) || /(^|[^&])&([^&]|$)/.test(command))
     return undefined;
   const prefixes: string[] = [];
@@ -61,9 +54,6 @@ export const commandPrefixes = (command: string): string[] | undefined => {
     const program = words[0];
     if (program === undefined || /^\w+=/.test(program)) return undefined;
     if (UNREMEMBERABLE_PROGRAMS.has(program.split("/").pop() ?? program)) return undefined;
-    // The program, the flags straight after it, and the plain word that follows: `git status`, `git -C repo`.
-    // Flags are part of the prefix but the word after them is not taken (`git -C repo status` and
-    // `git -C repo push` are both `git -C repo`).
     let end = 1;
     while (words[end]?.startsWith("-")) end += 1;
     if (/^[a-z][\w-]*$/i.test(words[end] ?? "")) end += 1;

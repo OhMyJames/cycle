@@ -1,7 +1,3 @@
-/**
- * Bun gives a socket as callbacks; ACP wants a pair of streams. This is the glue: bytes in become a
- * ReadableStream, and writes wait for the socket to drain instead of being dropped when it is full.
- */
 export type SocketLike = {
   write(data: Uint8Array): number;
   end(): void;
@@ -50,7 +46,6 @@ export class SocketAdapter {
     try {
       this.#controller.close();
     } catch {}
-    // A write waiting for room will not get it.
     this.#drained?.();
   }
 

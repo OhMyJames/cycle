@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
-import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { SESSION_MENTION_LIMITS, sessionIdOfUri, sessionUri } from "@cycle/protocol";
-import { Daemon, JsonlLogStore, type LogStore, type SessionLog } from "../src/index.ts";
+import { CycleDb, Daemon, type LogStore, type SessionLog, SqliteLogStore } from "../src/index.ts";
 import type { LogRecord } from "../src/log/types.ts";
 import {
   collapseSessionMentions,
@@ -248,7 +247,7 @@ test("a deleted, unknown or own session is a note to the agent, not a refused pr
 
 test("a stop while a mentioned session is being read means the prompt is not given to the agent", async () => {
   // Reading a session's whole record (what a mention does) is held until released; every other read goes as it is.
-  const real = new JsonlLogStore({ dir: join(dir, "sessions") });
+  const real = new SqliteLogStore({ db: CycleDb.open(dir) });
   let holding = false;
   let release: () => void = () => {};
   let reading = 0;

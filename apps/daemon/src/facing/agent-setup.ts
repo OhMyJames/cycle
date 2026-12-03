@@ -1,5 +1,3 @@
-// An agent's setup and account (docs/protocol.md §16, CYCL-226): what is known of its binary and sign-in, its runtime
-// settings, and signing in and out. A sign-in flow is the connection's that started it: only it may answer or cancel.
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import {
   agentAuthCancel,

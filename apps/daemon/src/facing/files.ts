@@ -9,7 +9,6 @@ import { listFolder, readArtifactFile, readFile } from "../fs.ts";
 import { ignoredNames, worktreeRootsOf } from "../git.ts";
 import { type Core, cycleOn } from "./core.ts";
 
-/** The session's read-only artifact directory, from the index without loading its log (docs/protocol.md §8). */
 const artifactDirOf = (core: Core, sessionId: string): string | undefined => {
   const entry = core.index.get(sessionId);
   const loaded = core.sessions.get(sessionId);
@@ -22,7 +21,6 @@ export const registerFiles = (app: AgentApp, core: Core): void => {
   const cycle = cycleOn(app, core.log);
   const trusted = (repository: string) => core.trust.of(repository).trusted === true;
   cycle(filesSearch, async (params) => {
-    // A conversation with no session yet looks in the folder it has chosen: the same search, the same bounds.
     let cwd: string;
     if (params.cwd !== undefined) {
       if (!isAbsolute(params.cwd) || params.cwd.includes("\0"))
@@ -36,8 +34,6 @@ export const registerFiles = (app: AgentApp, core: Core): void => {
   });
   cycle(foldersList, (params) => listFolders(params.path, params.hidden === true));
   cycle(fsList, (params) =>
-    // Git says what it ignores only for a repository the person trusts, since it reads that repository's
-    // configuration.
     listFolder(core.cwdOf(params.sessionId), params.path, (dir, names) =>
       ignoredNames(dir, names, trusted),
     ),

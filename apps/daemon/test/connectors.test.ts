@@ -214,11 +214,10 @@ test("a connector is added, listed, changed and removed; its secrets go in and n
   expect(JSON.stringify(listed)).not.toContain("team-secret-value");
   await until(() => c.connectorsChanged() >= 1, "a change notice");
 
-  // The catalog has no secret; the vault is 0600 in a 0700 folder.
-  const catalog = await Bun.file(join(dir, "connectors", "catalog.json")).text();
+  const db = (await import("../src/db.ts")).CycleDb.open(dir);
+  const catalog = JSON.stringify(db.kvList("connector_catalog"));
   expect(catalog).not.toContain("team-secret-value");
-  expect((await stat(join(dir, "connectors", "credentials.json"))).mode & 0o777).toBe(0o600);
-  expect((await stat(join(dir, "connectors"))).mode & 0o777).toBe(0o700);
+  expect((await stat(join(dir, "cycle.db"))).mode & 0o777).toBe(0o600);
 
   const off = await call<{ connector: Connector }>(c, "_cycle/connectors/update", {
     id: connector.id,
@@ -235,9 +234,8 @@ test("a connector is added, listed, changed and removed; its secrets go in and n
   expect(
     (await call<{ connectors: Connector[] }>(c, "_cycle/connectors/list", {})).connectors,
   ).toEqual([]);
-  expect(await Bun.file(join(dir, "connectors", "credentials.json")).text()).not.toContain(
-    connector.id,
-  );
+  expect(JSON.stringify(db.kvList("connector_vault"))).not.toContain(connector.id);
+  db.close();
 });
 
 test("names are unique, addresses must be safe for a token, and signing in needs http", async () => {
@@ -575,9 +573,9 @@ test("a sign-out made while a refresh waits on the network is not undone by it",
   await pending;
   const list = await call<{ connectors: Connector[] }>(c, "_cycle/connectors/list", {});
   expect(list.connectors[0]).toMatchObject({ authorized: false, status: { state: "needs_auth" } });
-  expect(await Bun.file(join(dir, "connectors", "credentials.json")).text()).not.toContain(
-    "access-2",
-  );
+  const db = (await import("../src/db.ts")).CycleDb.open(dir);
+  expect(JSON.stringify(db.kvList("connector_vault"))).not.toContain("access-2");
+  db.close();
 });
 
 test("renaming keeps the sign-in; another address drops it; a registration is reused on another loopback port", async () => {

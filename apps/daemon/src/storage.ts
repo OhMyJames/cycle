@@ -1,16 +1,11 @@
-// What an agent keeps in the home the daemon gives it: how much, and clearing the part that can be fetched again.
-// Only the names in CACHE_LEAVES are ever removed. Never a home as a whole, never a login, a plugin, a session's
-// history or anything an agent wrote for the owner (docs/protocol.md §16 "本地存储").
 import { lstat, realpath, rm } from "node:fs/promises";
 import { join, sep } from "node:path";
 import type { Harness } from "@cycle/harness";
 import type { StorageAgent, StorageItem } from "@cycle/protocol";
 import type { Config } from "./config.ts";
 
-/** An agent's Cycle-managed data directory (its `storageDir`, or `HOME` fallback), by agent. */
 export type AgentHome = { agent: string; name: string; home: string };
 
-/** Each managed directory made for an agent: what the harness declares as its storageDir (or its `HOME` fallback), `config.json` overrides included. */
 export const agentHomesOf = (
   harnesses: readonly Harness<Config>[],
   config: Config,
@@ -28,7 +23,6 @@ export const agentHomesOf = (
       : [{ agent: harness.id, name: harness.name, home }];
   });
 
-/** Package managers' downloads and OS caches. Each is fetched again by whatever needs it. Paths below an agent's home. */
 export const CACHE_LEAVES: readonly { id: string; path: readonly string[] }[] = [
   { id: "bun-cache", path: [".bun", "install", "cache"] },
   { id: "npm-cache", path: [".npm", "_cacache"] },
@@ -37,7 +31,6 @@ export const CACHE_LEAVES: readonly { id: string; path: readonly string[] }[] = 
   { id: "uv-cache", path: [".cache", "uv"] },
 ];
 
-/** What an agent resumes a session from. Shown, never cleared. */
 export const HISTORY_LEAVES: readonly { id: string; path: readonly string[] }[] = [
   { id: "projects", path: ["projects"] },
   { id: "sessions", path: ["sessions"] },
@@ -47,7 +40,6 @@ const missing = (error: unknown): boolean =>
   (error as NodeJS.ErrnoException).code === "ENOENT" ||
   (error as NodeJS.ErrnoException).code === "ENOTDIR";
 
-/** The size on disk of one folder, in bytes, without following a link. Undefined when it could not be measured in time: not 0, which would read as empty. */
 export const sizeOf = async (path: string): Promise<number | undefined> => {
   try {
     const du = Bun.spawn(["du", "-skP", "--", path], {
@@ -64,14 +56,8 @@ export const sizeOf = async (path: string): Promise<number | undefined> => {
   }
 };
 
-type HomeState =
-  | { state: "managed"; real: string }
-  /** Not made yet: the agent has not run. */
-  | { state: "missing" }
-  /** Outside the data directory (the owner's own folder), or not something to look at. */
-  | { state: "unmanaged" };
+type HomeState = { state: "managed"; real: string } | { state: "missing" } | { state: "unmanaged" };
 
-/** Whether `home` is inside `dataDir` (never `dataDir` itself), with the real path when it is. */
 const homeState = async (home: string, dataDir: string): Promise<HomeState> => {
   try {
     const [real, root] = await Promise.all([realpath(home), realpath(dataDir)]);
@@ -81,10 +67,6 @@ const homeState = async (home: string, dataDir: string): Promise<HomeState> => {
   }
 };
 
-/**
- * A leaf that is a real folder inside the home: there, not a link, and no link on the way to it (a link to another
- * place in the home would have the wrong folder removed). Anything that cannot be told is not one.
- */
 const leafPath = async (home: string, path: readonly string[]): Promise<string | undefined> => {
   const full = join(home, ...path);
   try {
@@ -112,7 +94,6 @@ const itemsOf = async (
   return found.filter((item): item is StorageItem => item !== undefined);
 };
 
-/** How much each agent keeps in its home, for the ones whose home is the daemon's to look after. */
 export const readStorage = async (
   homes: readonly AgentHome[],
   dataDir: string,
@@ -138,7 +119,6 @@ export type CleanResult =
       message: string;
     };
 
-/** A turn arriving during recursive removal waits for that directory to finish. Shared by all clients of one daemon. */
 export class CacheRemovals {
   readonly #active = new Map<string, Promise<void>>();
   constructor(
@@ -156,10 +136,6 @@ export class CacheRemovals {
   }
 }
 
-/**
- * Removes the cache folders of one agent's home, and nothing else. `busy` is asked again before each folder: a turn
- * that starts while this runs is not given a cache that is being taken away (the folders already gone stay gone).
- */
 export const cleanStorage = async (
   homes: readonly AgentHome[],
   dataDir: string,

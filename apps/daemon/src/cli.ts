@@ -18,7 +18,6 @@ import { AlreadyRunningError, isListening, NotASocketError } from "./transport/s
 import { installOf, runUpdate } from "./update.ts";
 import { olderThan, VERSION } from "./version.ts";
 
-/** What `cycle update` says when the newest version on the channel was not taken. */
 const SKIPPED_SAYS: Record<Skipped, string> = {
   manifest_invalid: "the channel's manifest is not one this daemon can read.",
   signature_refused: "the channel's manifest is not signed by a key this daemon knows.",
@@ -67,7 +66,6 @@ Options:
 `;
 };
 
-/** The `cycle` command line, for the agents this build has (harnesses.ts). Exits the process when it is done. */
 export const runCli = async (
   argv: string[],
   harnesses: readonly Harness<Config>[],
@@ -109,7 +107,6 @@ export const runCli = async (
 
   if (command === "serve") {
     try {
-      // At a terminal what it logs is shown as well; started in the background, the log file is all there is.
       const running = await serve(
         paths,
         process.stderr.isTTY === true ? { echo: (line) => process.stderr.write(line) } : {},
@@ -127,13 +124,8 @@ export const runCli = async (
       throw error;
     }
   } else if (command === "login" || ownCommand !== undefined) {
-    // The agent's own command line, in the one place its login is kept: the same config directory and environment the
-    // daemon gives the agent it runs (config.json), and nothing else of this shell's.
-    // `login <agent>` names one; `login` alone is the first, as it was when there was one.
     const word = command === "login" ? forwarded?.[0] : undefined;
     const named = withCli.find((h) => h.id === word);
-    // A word after `login` is an agent's name (an option, `--console`, is the agent's own): one this build does not
-    // have is said, not handed to another agent's sign-in.
     if (word !== undefined && !word.startsWith("-") && named === undefined) {
       console.error(
         `No agent named ${word} to sign in to: this build has ${withCli.map((h) => h.id).join(", ")}.`,
@@ -155,7 +147,6 @@ export const runCli = async (
       process.exit(1);
     }
     const env = cli.env(cliContext);
-    // A fresh data directory has none of the agent's yet: Codex will not sign in to a CODEX_HOME that is not there.
     for (const key of cli.directories ?? [])
       if (env[key]) await mkdir(env[key], { recursive: true, mode: 0o700 });
     if (cli.prepare) await cli.prepare(cliContext, env);
@@ -175,7 +166,6 @@ export const runCli = async (
     console.log(`log: ${paths.log}`);
     process.exit(up ? 0 : 1);
   } else if (command === "logs") {
-    // The end of the log, and where it is: what to look at when something went wrong on this machine.
     const lines = Number(values.lines ?? 100);
     console.error(
       `${paths.log}${existsSync(paths.output) ? ` (runtime output: ${paths.output})` : ""}`,
@@ -221,7 +211,6 @@ export const runCli = async (
           return { error: SKIPPED_SAYS[state.skipped] };
         const staged = await readStaged(installDir);
         if (staged === undefined) return {};
-        // What an app or an earlier run left there is taken only if it is newer and has not failed here before.
         const bad = await readBad(stateFile);
         if (!olderThan(VERSION, staged.version) || bad.includes(staged.version)) {
           await forgetStaged(installDir);
@@ -266,7 +255,6 @@ export const runCli = async (
           await client.close();
         }
       },
-      // From the folder just switched in, not this process's own path's old contents.
       start: async (installed) => {
         if ((await startAndWait(paths, installed)).listening) return true;
         const said = logTail(paths);
@@ -291,8 +279,6 @@ export const runCli = async (
       console.log("not running");
       process.exit(0);
     }
-    // The socket first, then its pid: a daemon writes it the moment it has bound (serve.ts), so one found listening has
-    // it, or has it a moment later. A stopping one has already removed it.
     let pid = await readPid();
     for (const at = Date.now(); !known(pid) && Date.now() - at < 1_000; pid = await readPid())
       await Bun.sleep(50);
@@ -329,7 +315,6 @@ export const runCli = async (
       }),
     );
   } else {
-    // stdout is the protocol: nothing else may be written to it.
     await proxy(paths, {
       stdin: Bun.stdin.stream(),
       stdout: new WritableStream({

@@ -1,18 +1,5 @@
 import { spawn } from "node:child_process";
 
-/**
- * JSON-RPC over a child process's stdin and stdout, one message a line: how Codex's app-server and agy's ACP
- * speak. The two harnesses share it so a fix to the transport is made once.
- */
-
-/**
- * Cuts a byte stream into lines at "\n" and nowhere else. node:readline also cuts at U+2028 and U+2029, which
- * Codex's serde_json writes raw inside strings: one valid JSON line arrived as two broken halves. Only each new
- * chunk is searched for the newline, and a line is decoded once it is whole, so a character split between two
- * chunks is intact and a long line costs one pass. What follows the last newline is never a line: it is a
- * message the peer was still writing when it stopped; `end()` hands it over so a final message that only lacks its
- * newline is still taken.
- */
 export class LineSplitter {
   readonly #onLine: (line: string) => void;
   #parts: Buffer[] = [];
@@ -35,7 +22,6 @@ export class LineSplitter {
     if (begin < chunk.length) this.#parts.push(chunk.subarray(begin));
   }
 
-  /** The bytes after the last newline, once the stream has ended: a final message, or half of one. */
   end(): string | undefined {
     if (this.#parts.length === 0) return undefined;
     const text = Buffer.concat(this.#parts).toString("utf8");
@@ -44,7 +30,6 @@ export class LineSplitter {
   }
 }
 
-/** An error with a JSON-RPC code: what the other side answered, or what a handler wants answered. */
 export class RpcError extends Error {
   constructor(
     readonly code: number,
@@ -55,10 +40,6 @@ export class RpcError extends Error {
   }
 }
 
-/**
- * The code a request handler's failure is answered with: its own when it has one, else an internal error.
- * A DOMException's `code` (20 for an abort) is the DOM's, not a JSON-RPC one.
- */
 export const codeOf = (error: unknown): number =>
   isObject(error) &&
   !(error instanceof DOMException) &&
@@ -69,23 +50,17 @@ export const codeOf = (error: unknown): number =>
 
 export type LineRpcHandlers = {
   onNotification: (method: string, params: unknown) => void;
-  /** A request from the process. Throw an `RpcError` (or anything with a numeric `code`) to answer with that code. */
   onRequest: (method: string, params: unknown) => Promise<unknown>;
-  /** The process ended or was closed; every request still waiting has been rejected with `error`. */
   onExit: (error: Error) => void;
 };
 
 export type LineRpcOptions = {
-  /** Who it is, in error messages ("Codex app-server"). */
   name: string;
   executable: string;
   args: readonly string[];
   cwd: string;
-  /** The whole environment of the process: nothing is inherited. */
   env: Record<string, string>;
-  /** Whether each message says `"jsonrpc": "2.0"` (ACP does; Codex's app-server leaves it out). */
   jsonrpc: boolean;
-  /** How long a request waits for its answer unless the call says otherwise; 0 waits for ever. */
   timeoutMs: number;
 };
 
@@ -97,7 +72,6 @@ type Message = {
   error?: unknown;
 };
 
-/** An error answer as an `RpcError`, whatever shape it came in. */
 const errorOf = (error: unknown): RpcError =>
   isObject(error)
     ? new RpcError(
@@ -142,9 +116,7 @@ export class LineJsonRpcProcess {
   }
 
   #receive(line: string, last = false): void {
-    // Closed, nothing it says is taken any more: its handlers have been told it ended.
     if (this.#closed) return;
-    // A blank line says nothing; anything else that is not a message means the two sides no longer agree.
     if (line.trim() === "") return;
     try {
       const msg = JSON.parse(line) as Message;
@@ -161,11 +133,7 @@ export class LineJsonRpcProcess {
         else call.resolve(msg.result);
       }
     } catch (error) {
-      // The end of the output that is not a message is half of one, left by a process stopped mid-write: its exit,
-      // which its own close event reports. The stream having ended is what tells the two apart; the exit code is
-      // often not set yet on a busy machine.
       if (last) return;
-      // A complete line that is not a message: the two sides no longer agree.
       this.close(
         error instanceof Error ? error : new Error(`Invalid ${this.#options.name} message`),
       );
@@ -179,7 +147,6 @@ export class LineJsonRpcProcess {
       },
       (error: unknown) => {
         if (this.#closed) return;
-        // The handler's own code: a refusal (-32602), an unknown method (-32601) or a failure are not the same.
         const message = error instanceof Error ? error.message : "Request failed";
         this.#send({ id, error: { code: codeOf(error), message } });
       },
@@ -220,7 +187,6 @@ export class LineJsonRpcProcess {
       try {
         this.#send({ id, method, params });
       } catch (error) {
-        // Never sent: nothing will answer it, so it waits for nothing.
         done();
         reject(error instanceof Error ? error : new Error(String(error)));
       }
@@ -236,7 +202,6 @@ export class LineJsonRpcProcess {
     return this.#closed;
   }
 
-  /** How many requests wait for an answer. */
   get waiting(): number {
     return this.#pending.size;
   }
@@ -245,7 +210,6 @@ export class LineJsonRpcProcess {
     if (this.#closed) return;
     this.#closed = true;
     this.#process.stdin.end();
-    // Ending stdin asks it to stop; one that is still there a second later is made to.
     const child = this.#process;
     if (child.exitCode === null && child.signalCode === null)
       setTimeout(() => {

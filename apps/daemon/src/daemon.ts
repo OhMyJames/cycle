@@ -78,17 +78,8 @@ import {
   TERMINAL_DEFAULTS,
 } from "./config.ts";
 import { ConnectorService } from "./connectors/service.ts";
-import {
-  agentSettingsPath,
-  blobsDir,
-  defaultsPath,
-  indexPath,
-  optionsCachePath,
-  providersPath,
-  sessionsDir,
-  trustPath,
-} from "./data-dir.ts";
-import { AgentDefaults } from "./defaults-file.ts";
+import { blobsDir } from "./data-dir.ts";
+import { AgentDefaults, CycleDb, SqliteLogStore } from "./db.ts";
 import { Docs } from "./docs.ts";
 import { commandVariables } from "./environment.ts";
 import {
@@ -105,7 +96,6 @@ import { facing } from "./facing/index.ts";
 import { GatewayCredentialStore } from "./gateway.ts";
 import { type SessionEntry, SessionIndex } from "./index-file.ts";
 import { BlobLogStore } from "./log/blobs.ts";
-import { JsonlLogStore } from "./log/jsonl.ts";
 import type { LogRecord, LogStore, NewRecord } from "./log/types.ts";
 import { errorText, type Logger, silentLogger } from "./logger.ts";
 import { AgentOptionsCache, choicesFromConfigOptions } from "./options-cache.ts";
@@ -143,67 +133,34 @@ import { type Activity, isUserMessage, opensOrEndsTurn, turnLeftOpen } from "./t
 import { WorktreeExecTracker } from "./worktree-exec.ts";
 import { worktreeHost } from "./worktree-host.ts";
 
-/**
- * Makes the agents with the daemon's own live runtime settings (`<dataDir>/agent-settings.json`): the one instance
- * `_cycle/agent_setup/set_runtime` writes, so what harnesses read at each start (env, `maxAhead`) is what was saved.
- */
 export type AgentsFactory = (
   agentSettings: AgentSettings,
   providers: ModelProviders,
 ) => AgentDefinition[];
 
 export type DaemonOptions = {
-  /** Each agent's home as the daemon gives it, for `_cycle/storage/*`. Default: none, so nothing is measured or cleared. */
   agentHomes?: () => AgentHome[];
   cacheRemovals?: CacheRemovals;
-  /** Where the daemon keeps its data. Always given: nothing here guesses a home. */
   dataDir: string;
-  /** The agents it runs (`Daemon.start` also takes an `AgentsFactory`, which is what `agentsFor` returns). */
   agents: AgentDefinition[];
-  /** For tests: replaces the JSONL store. */
   store?: LogStore;
-  /** What this build is, told to every client that connects. Default `dev`: not a release. */
   version?: string;
-  /**
-   * How long a session's agent may sit with nothing to do and nobody attached before it is let go (`reclaimIdleAgents`):
-   * the process ends, the session stays, and its next prompt starts and resumes one. Never, when not given.
-   */
   agentIdleMs?: number;
-  /**
-   * The same for a session a client is still attached to (the desktop never detaches from one it has shown, so
-   * without this its agent would live as long as the app does, CYC-297). Never, when not given.
-   */
   attachedAgentIdleMs?: number;
-  /** How long an agent started ahead (`prewarmAgent`) waits for a session to take it before it is let go. Default 5 minutes. */
   standbyMs?: number;
-  /** For tests: the clock idle times are measured by. */
   now?: () => number;
-  /** For tests: replaces the connectors kept in `$CYCLE_HOME/connectors/` (docs/protocol.md §14). */
   connectors?: ConnectorService;
-  /** Where what it does and what goes wrong is told (docs/daemon.md "日志"): events and ids, never content. */
   log?: Logger;
-  /**
-   * The terminals' shell, environment and limits (docs/protocol.md §8 "终端"). Default: the daemon's `SHELL`
-   * (else the account's) and the default allowlist over its environment, with the default limits.
-   */
   terminals?: Omit<TerminalsOptions, "onChanged" | "log">;
-  /** Host `config.json` path & startup mtime for read-only diagnostics (docs/protocol.md §16). */
   configFile?: ConfigFileSnapshotOptions;
-  /** For tests: override the 10-minute TTL on in-app agent auth flows. */
   authFlowTtlMs?: number;
-  /** For tests: override the 10-second wait for a fresh `gateway.set` on team model 401 self-heal. */
   teamAuthWaitTimeoutMs?: number;
-  /** The plugins that ship with Cycle: installed for each agent in the background once started. Default: none. */
   builtinPlugins?: BuiltinBundle;
-  /** The session plugins: loaded only into a session that names them (docs/protocol.md §6 "会话插件"). Default: none. */
   sessionPlugins?: BuiltinBundle;
-  /** The daemon's own update state (`_cycle/daemon/update/read`). Default: it does not update itself. */
   updateState?: () => DaemonUpdateState;
-  /** A turn or a background task has ended: a version waiting to be switched to may be able to go now (self-update.ts). */
   onSettled?: () => void;
 };
 
-/** The terminals' settings when the daemon is given none: what `config.json` defaults to. */
 export const defaultTerminals = (
   environment: Record<string, string | undefined>,
   settings: typeof TERMINAL_DEFAULTS = TERMINAL_DEFAULTS,
@@ -215,7 +172,6 @@ export const defaultTerminals = (
   scrollback: settings.scrollback,
 });
 
-/** How long an agent started ahead of any session waits to be taken over (`Daemon.prewarmAgent`). */
 const STANDBY_MS = 5 * 60_000;
 
 const SESSION_UPDATE = methods.client.session.update;
@@ -228,15 +184,11 @@ const withoutContent = (outcome: unknown): unknown => {
   return rest;
 };
 
-/**
- * The daemon: Cycle's side of docs/protocol.md. It owns the sessions and their history, runs the
- * agents, and serves any number of clients. A client sees a session through the session's log, so
- * replay and live updates are one path. What a client can ask of it is registered by the modules in
- * src/facing/, one per part of the protocol; the daemon gives them its `Core` and assembles them.
- */
 export class Daemon {
   readonly #version: string;
   readonly #dataDir: string;
+  readonly #db: CycleDb;
+  readonly #customStore: boolean;
   readonly #agentHomes: () => AgentHome[];
   readonly #cacheRemovals: CacheRemovals;
   readonly #configFile: ConfigFileSnapshotOptions;
@@ -259,14 +211,11 @@ export class Daemon {
   readonly #attachedAgentIdleMs: number | undefined;
   readonly #standby: AgentStandby;
   readonly #now: () => number;
-  /** When the daemon started, or a client last connected or left: where an idle daemon starts counting. */
   #lastClientAt: number;
   readonly #log: Logger;
   readonly #sessions = new Map<string, Session>();
-  /** Sessions being loaded, so a second request for one waits for the first load. */
   readonly #loading = new Map<string, Promise<Session>>();
   readonly #clients: Clients;
-  /** What the client-facing modules reach of the daemon (src/facing/). */
   readonly #core: Core;
   readonly #turns = new TurnScheduler({
     closing: () => this.#closing,
@@ -288,13 +237,9 @@ export class Daemon {
     abandonDoc: (session, job) =>
       this.#answerDoc(session, job, "cancelled", "Taken back before the agent started on this."),
   });
-  /** The latest plan usage each agent told, since the daemon started (docs/protocol.md §8 "套餐用量"). */
   readonly #planUsage = new Map<string, PlanUsage>();
-  /** The same, limit by limit, with when each was told: what a newer word replaces. */
   readonly #planLimits = new Map<string, Map<string, { window: PlanWindow; at: number }>>();
-  /** Passively-observed subscription tier (e.g. agy `_meta.antigravity.tier`), cleared on sign-out. */
   readonly #observedTier = new Map<string, { plan: string; observedAt: number }>();
-  // A session starting across a change needs each affected reason once, even after repeated changes.
   #generation = 0;
   readonly #lastChange = new Map<string, Map<string, number>>();
   #counter = 0;
@@ -306,6 +251,7 @@ export class Daemon {
 
   private constructor(
     options: DaemonOptions,
+    db: CycleDb,
     index: SessionIndex,
     defaults: AgentDefaults,
     agentSettings: AgentSettings,
@@ -320,6 +266,8 @@ export class Daemon {
     this.#updateState = options.updateState;
     this.#onSettled = options.onSettled;
     this.#dataDir = options.dataDir;
+    this.#db = db;
+    this.#customStore = options.store !== undefined;
     this.#agentHomes = options.agentHomes ?? (() => []);
     this.#cacheRemovals = options.cacheRemovals ?? new CacheRemovals();
     const defaultConfigPath = join(options.dataDir, "config.json");
@@ -336,11 +284,7 @@ export class Daemon {
     this.#clients = clients;
     this.#agents = new Map(options.agents.map((a) => [a.id, a]));
     this.#store =
-      options.store ??
-      new BlobLogStore(
-        new JsonlLogStore({ dir: sessionsDir(options.dataDir) }),
-        blobsDir(options.dataDir),
-      );
+      options.store ?? new BlobLogStore(new SqliteLogStore({ db }), blobsDir(options.dataDir));
     this.#index = index;
     this.#defaults = defaults;
     this.#agentSettings = agentSettings;
@@ -349,7 +293,6 @@ export class Daemon {
       now: this.#now,
       log: this.#log,
       onCompleted: (connectionId, payload) => {
-        // Sent ONLY to the initiating connection (docs/protocol.md §16).
         this.#clients.tellOne(connectionId, AGENT_AUTH_COMPLETED, payload);
       },
       onChanged: (agent) => this.#notifyAgentSetupChanged(agent),
@@ -358,7 +301,6 @@ export class Daemon {
     this.#optionsCache = optionsCache;
     this.#trust = trust;
     this.#connectors = connectors;
-    // Agents without native worktree hooks receive Cycle's worktree MCP tools over the connector gateway.
     const worktrees = worktreeHost({
       session: (id) => this.#sessions.get(id),
       remember: (session, patch) => this.#remember(session, patch),
@@ -404,7 +346,6 @@ export class Daemon {
     this.#core = this.#makeCore();
   }
 
-  /** Reads the index, and refuses to start if it is there and cannot be read. */
   static async start(
     options: Omit<DaemonOptions, "agents"> & { agents: AgentsFactory },
   ): Promise<Daemon>;
@@ -412,59 +353,60 @@ export class Daemon {
   static async start(
     options: Omit<DaemonOptions, "agents"> & { agents: AgentDefinition[] | AgentsFactory },
   ): Promise<Daemon> {
-    // The daemon owns the one AgentSettings: the harnesses are made with it, so a runtime change it saves is what they read.
-    const agentSettings = await AgentSettings.load(agentSettingsPath(options.dataDir), options.log);
-    const clients = new Clients(options.log ?? silentLogger);
-    const gateway = new GatewayCredentialStore(options.dataDir);
-    const team = await TeamProvider.load(gateway, {
-      ...(options.log !== undefined ? { log: options.log } : {}),
-      ...(options.teamAuthWaitTimeoutMs !== undefined
-        ? { authWaitTimeoutMs: options.teamAuthWaitTimeoutMs }
-        : {}),
-      hasClients: () => clients.size > 0,
-    });
-    const providers = await ModelProviders.load(providersPath(options.dataDir), team);
-    const agents =
-      typeof options.agents === "function"
-        ? options.agents(agentSettings, providers)
-        : options.agents;
-    // What the file holds is checked against each agent's schema: a value out of range is dropped, not used.
-    const schemas: Record<string, Record<string, RuntimeProperty>> = {};
-    for (const agent of agents) {
-      if (agent.setup?.runtimeSchema !== undefined) schemas[agent.id] = agent.setup.runtimeSchema;
+    const db = CycleDb.open(options.dataDir);
+    try {
+      const agentSettings = new AgentSettings(db, options.log);
+      const clients = new Clients(options.log ?? silentLogger);
+      const gateway = new GatewayCredentialStore(db);
+      const team = await TeamProvider.load(gateway, {
+        ...(options.log !== undefined ? { log: options.log } : {}),
+        ...(options.teamAuthWaitTimeoutMs !== undefined
+          ? { authWaitTimeoutMs: options.teamAuthWaitTimeoutMs }
+          : {}),
+        hasClients: () => clients.size > 0,
+      });
+      const providers = new ModelProviders(db, team);
+      const agents =
+        typeof options.agents === "function"
+          ? options.agents(agentSettings, providers)
+          : options.agents;
+      const schemas: Record<string, Record<string, RuntimeProperty>> = {};
+      for (const agent of agents) {
+        if (agent.setup?.runtimeSchema !== undefined) schemas[agent.id] = agent.setup.runtimeSchema;
+      }
+      agentSettings.useSchemas(schemas);
+      const daemon = new Daemon(
+        { ...options, agents },
+        db,
+        new SessionIndex(db),
+        new AgentDefaults(db),
+        agentSettings,
+        new AgentOptionsCache(db),
+        new FolderTrust(db),
+        options.connectors ?? (await ConnectorService.load(db)),
+        providers,
+        gateway,
+        clients,
+      );
+      void daemon.#plugins.ensureBuiltins();
+      void daemon.#resumeHeld();
+      return daemon;
+    } catch (error) {
+      db.close();
+      throw error;
     }
-    agentSettings.useSchemas(schemas);
-    const daemon = new Daemon(
-      { ...options, agents },
-      await SessionIndex.load(indexPath(options.dataDir)),
-      await AgentDefaults.load(defaultsPath(options.dataDir)),
-      agentSettings,
-      await AgentOptionsCache.load(optionsCachePath(options.dataDir)),
-      await FolderTrust.load(trustPath(options.dataDir)),
-      options.connectors ?? (await ConnectorService.load(options.dataDir)),
-      providers,
-      gateway,
-      clients,
-    );
-    // Quietly, and not waited for: nothing starts later because of it (a failure is tried again as an agent starts).
-    void daemon.#plugins.ensureBuiltins();
-    void daemon.#resumeHeld();
-    return daemon;
   }
 
-  /** Serves one client on a stream. */
   accept(stream: Stream): { closed: Promise<void>; close: () => void } {
     const holder: { value?: ClientConn } = {};
     return this.#register(holder, facing(this.#core, holder).connect(stream));
   }
 
-  /** Serves a client app in this process, with no transport. For tests. */
   acceptApp(clientApp: ClientApp): { closed: Promise<void>; close: () => void } {
     const holder: { value?: ClientConn } = {};
     return this.#register(holder, facing(this.#core, holder).connect(clientApp));
   }
 
-  /** Serves an outbound cloud Loop executor connection over the narrow `ExecutorFacing` gate (docs/protocol.md §20). */
   acceptExecutor(
     stream: Stream,
     repos?: Readonly<Record<string, string>>,
@@ -479,7 +421,6 @@ export class Daemon {
     );
   }
 
-  /** Serves an in-process executor client app over `ExecutorFacing`. For tests. */
   acceptExecutorApp(
     clientApp: ClientApp,
     repos?: Readonly<Record<string, string>>,
@@ -504,11 +445,6 @@ export class Daemon {
     return { closed: connection.closed, close: () => connection.close() };
   }
 
-  /**
-   * What a stop would cut short, session by session: a turn in progress (with any request waiting on the owner) or
-   * background sub-agents still working. Empty when the daemon can stop without losing anything; an idle exit
-   * (CYCL-104) waits for that. Only loaded sessions can be doing anything.
-   */
   activity(): Activity[] {
     const active: Activity[] = [];
     for (const session of this.#sessions.values()) {
@@ -529,30 +465,18 @@ export class Daemon {
     return active;
   }
 
-  /**
-   * Whether a session's agent can be let go without anything noticing: nobody is attached, and nothing is running,
-   * waiting or in the background. What it held is on disk; the next prompt starts and resumes the agent. A queue already
-   * held for a client to take back (docs/daemon.md "排队") needs no agent: it does not hold one, and keeps its reason.
-   */
   #reclaimable(session: Session, attachedOk = false): boolean {
     return (
       !session.closed &&
       session.link !== undefined &&
       session.starting === undefined &&
       (attachedOk || session.attachments.size === 0) &&
-      // A request waiting for an answer counts as a turn in progress.
       !this.#turnInProgress(session) &&
       (session.queue.length === 0 || session.heldReason !== undefined) &&
-      // A task the agent's list no longer has, its end unknown, does not hold it on its own (docs/protocol.md §8).
       session.backgroundCount() === 0
     );
   }
 
-  /**
-   * Lets go of each agent that has had nothing to do, with nobody attached, for `agentIdleMs` (docs/daemon.md
-   * "空闲回收"). Its process ends; the session stays loaded (it is small: the history is on disk) and its next prompt
-   * starts the agent again. Returns the sessions whose agent was let go.
-   */
   reclaimIdleAgents(): string[] {
     const unattachedLimit = this.#agentIdleMs;
     const attachedLimit = this.#attachedAgentIdleMs;
@@ -570,25 +494,16 @@ export class Daemon {
       });
       const link = session.link;
       link?.kill();
-      // Gone from now, not when its connection is seen to close: a prompt that comes in between starts a new agent
-      // instead of being handed to the one going away. The close, when it comes, finds it already done.
       this.#onAgentClosed(session, link);
       reclaimed.push(session.id);
     }
     return reclaimed;
   }
 
-  /**
-   * Since when the daemon has had no client and nothing to do (docs/daemon.md "空闲退出"), or undefined while it has:
-   * a client connected, a session loading or starting its agent, or something `activity()` lists. A daemon idle long
-   * enough can stop without losing anything.
-   */
   idleSince(): number | undefined {
     if (this.#closing || this.#clients.size > 0 || this.#loading.size > 0) return undefined;
     if (this.activity().length > 0) return undefined;
     let since = this.#lastClientAt;
-    // A queue with no turn behind it is on disk and waits for a client either way (docs/daemon.md "排队"), and a
-    // background task the agent no longer lists is not known to be working: neither holds the daemon.
     for (const session of this.#sessions.values()) {
       if (session.closed) continue;
       if (session.starting !== undefined) return undefined;
@@ -598,11 +513,6 @@ export class Daemon {
     return since;
   }
 
-  /**
-   * Whether the daemon can switch to a new version now without cutting anything short (docs/daemon.md "自动更新"): no
-   * session working, loading or starting its agent, nothing done in any session for `quietMs`, and no terminal running a
-   * command. Unlike `idleSince`, clients may be connected: the app and Loop stay connected, and reconnect after.
-   */
   async quietForUpdate(quietMs: number): Promise<boolean> {
     if (this.#closing || this.#loading.size > 0) return false;
     if (this.activity().length > 0) return false;
@@ -617,21 +527,15 @@ export class Daemon {
     return !(await this.#terminals.busy());
   }
 
-  /** Whether the daemon is draining for an update: it starts no new turn (docs/daemon.md "自动更新"). */
   get draining(): boolean {
     return this.#draining;
   }
 
   setDraining(draining: boolean): void {
     this.#draining = draining;
-    // The switch did not happen (or was called off): what was held for it goes now, here.
     if (!draining) this.#sendHeld();
   }
 
-  /**
-   * Draining is over without a restart: in a session with no turn, what waits goes on, one after the other. That
-   * includes prompts queued before draining, whose turn ended while no next prompt was taken.
-   */
   #sendHeld(): void {
     for (const session of this.#sessions.values()) {
       if (session.closed || session.queue.length === 0) continue;
@@ -642,10 +546,6 @@ export class Daemon {
     }
   }
 
-  /**
-   * A new daemon, after a switch, sends what the old one held for it: each session with prompts queued for the update
-   * has its agent started and resumed (`#send`), no client needed. What was queued before draining is handed back.
-   */
   async #resumeHeld(): Promise<void> {
     for (const [id, entry] of this.#index.list()) {
       if (entry.queued !== true || this.#closing) continue;
@@ -657,7 +557,6 @@ export class Daemon {
         );
         if (!count) continue;
         this.#log.info("held_prompts_resumed", { session: id, count });
-        // A prompt that came in while the session was loading has started a turn: the held ones go after it.
         const status = session.status();
         if ((status !== "idle" && status !== "stopped") || this.#turnInProgress(session)) continue;
         this.#turns.dispatchNext(session);
@@ -667,26 +566,17 @@ export class Daemon {
     }
   }
 
-  /**
-   * Whether a draining daemon has nothing left to wait for: no turn, no request waiting, no background task (what is
-   * queued does not count) and no terminal running a command. No quiet time is asked: no new turn can start.
-   */
   async drainedForUpdate(): Promise<boolean> {
     if (this.#closing) return false;
     if (this.activity().length > 0) return false;
     return !(await this.#terminals.busy());
   }
 
-  /** Tells the clients that take it (`_cycle/daemon/update`) the daemon's update state as it now is. */
   announceUpdate(): void {
     const state = this.#updateState?.();
     if (state !== undefined) this.#clients.broadcastUpdate(NOTIFICATIONS.daemonUpdate, state);
   }
 
-  /**
-   * Before a forced switch: what the stop will cut short, as counts, and in each session whose background tasks it
-   * stops, a note saying so (the same words as `cycle stop --force`).
-   */
   async noteForcedStop(): Promise<{ sessions: number; background: number }> {
     let sessions = 0;
     let background = 0;
@@ -709,7 +599,6 @@ export class Daemon {
     return { sessions, background };
   }
 
-  /** A turn has started and not ended: on record, or as the daemon has it (a prompt still on its way to the agent). */
   #turnInProgress(session: Session): boolean {
     const status = session.status();
     return (
@@ -721,17 +610,13 @@ export class Daemon {
   }
 
   async close(): Promise<void> {
-    // Stopping the agents is not a reason to hand anything back: what waits stays for the next start.
     this.#closing = true;
-    // Terminals do not outlive the daemon (docs/protocol.md §8 "终端"). Their shells are hung up now and given their
-    // grace while the sessions stop, not before.
     const terminals = this.#terminals.closeAll();
     const worktreeExec = this.#worktreeExec.closeAll();
     this.#standby.clear();
     const authCleanup = this.#auth.close();
     for (const session of this.#sessions.values()) {
       const deleted = session.closed;
-      // A turn cut short says so in the history before the agent goes (docs/protocol.md §8): it is not left running.
       if (!deleted && this.#turns.restoreReserved(session)) await this.#publishQueue(session);
       if (!deleted && this.#turnInProgress(session)) {
         await this.#interrupt(session, "Cycle was stopped while this turn was running");
@@ -746,12 +631,12 @@ export class Daemon {
     this.#sessions.clear();
     this.#connectors.close();
     await this.#modelProviders.close();
-    // What the sessions noted as they went (an unread mark, a usage) is written by now, not dropped.
     await this.#index.flush();
     await this.#optionsCache.flush();
     await terminals;
     await worktreeExec;
     await authCleanup;
+    this.#db.close();
   }
 
   #dropped(conn: ClientConn): void {
@@ -770,16 +655,10 @@ export class Daemon {
     }
   }
 
-  /** Whether some attached client has said it can answer a form. */
   #canAskForms(session: Session): boolean {
     return [...session.attachments].some((attachment) => attachment.conn.elicitation);
   }
 
-  /**
-   * A form is asked only while some attached client can answer it. When the last one goes the
-   * agent is told so, as it is when none is attached to begin with, instead of waiting for a client
-   * that may never come back.
-   */
   #abandonForms(session: Session): void {
     if (this.#canAskForms(session)) return;
     for (const pending of [...session.pending.values()]) {
@@ -801,13 +680,8 @@ export class Daemon {
     return definition;
   }
 
-  /**
-   * A loaded session, loading it from the index and its log if it is not yet. Everyone who asks
-   * while it loads gets the one load: a log has a single writer, and two loads would be two.
-   */
   #session(sessionId: string): Promise<Session> {
     const loaded = this.#sessions.get(sessionId);
-    // A session being deleted is already gone to everyone who asks.
     if (loaded?.closed) return Promise.reject(sessionNotFound(sessionId));
     if (loaded !== undefined) return Promise.resolve(loaded);
     const loading = this.#loading.get(sessionId);
@@ -818,7 +692,6 @@ export class Daemon {
       const log = await this.#store.open(sessionId, "existing");
       const session = new Session(sessionId, entry, log);
       session.lastActive = this.#now();
-      // The queue is the last snapshot in the log; the index says whether there is anything to look for.
       if (entry.queued === true) await this.#restoreQueue(session);
       this.#clamp(session);
       this.#watch(session);
@@ -834,32 +707,19 @@ export class Daemon {
     return load;
   }
 
-  // ---- agents ----
-
-  /**
-   * What the agent is told of the session's folder: `cycle/trusted` when someone has decided
-   * (docs/protocol.md §8 "信任文件夹"), nothing when nobody has or the folder is gone.
-   */
   async #trustMeta(cwd: string): Promise<Record<string, boolean>> {
     const real = await realFolder(cwd).catch(() => undefined);
     const trusted = real === undefined ? null : this.#trust.of(real).trusted;
     return trusted === null ? {} : { [META.trusted]: trusted };
   }
 
-  /** A session's folder, from the index: nothing of the session (its log) needs loading to read in it. */
   #cwdOf(sessionId: string): string {
     const entry = this.#index.get(sessionId);
-    // A session being deleted is already gone to everyone who asks.
     if (entry === undefined || this.#sessions.get(sessionId)?.closed === true)
       throw sessionNotFound(sessionId);
     return entry.cwd;
   }
 
-  /**
-   * A decision changed: every agent in that folder was started with the old one, and would write it
-   * back each time it starts a process. Each is stopped as soon as it has nothing to do (now, for an
-   * idle one), so the next prompt starts it again with the new decision.
-   */
   async #applyTrust(folder: string): Promise<void> {
     const running = [...this.#sessions.values()].filter(
       (s) => s.link !== undefined || s.starting !== undefined,
@@ -878,23 +738,11 @@ export class Daemon {
     }
   }
 
-  /**
-   * Starts `agentId` ahead of any session, when it can be (`AgentDefinition.standby`): the process is up and initialised
-   * by the time a session wants it, and the next session to start takes it over instead of starting one (
-   * CYC-294). One per agent; it is let go after `standbyMs` with no one to take it, when the agent's account or settings
-   * change, or when the daemon stops. Says nothing if it cannot: the session then starts its own, as before.
-   */
   async prewarmAgent(agentId: string): Promise<void> {
     const definition = this.#definition(agentId);
     if (!this.#closing) await this.#standby.prewarm(definition);
   }
 
-  /**
-   * Reconcile unprompted warm processes for `agentId` against its current `maxAhead` limit:
-   * - `limit === 0` (e.g. `warmStart: false`) terminates all unprompted idle warm processes immediately;
-   * - `limit > 0` terminates the oldest excess warm processes FIFO (keeping `keep` when given).
-   * Sessions remain in the index with state `stopped` and history intact.
-   */
   #reconcileWarmPool(agentId: string, keep?: Session, overrideLimit?: number): void {
     const rawLimit = this.#agents.get(agentId)?.maxAhead;
     const limit = overrideLimit ?? (typeof rawLimit === "function" ? rawLimit() : rawLimit);
@@ -915,15 +763,10 @@ export class Daemon {
     }
   }
 
-  /**
-   * An agent started for a session that has had no prompt holds a process for nothing yet. Past its agent's
-   * `maxAhead` of them, counted among that agent's sessions, the oldest is let go (the session `keep` is the newest, and stays): its next prompt starts one again.
-   */
   #letGoOfOldestAhead(keep: Session): void {
     this.#reconcileWarmPool(keep.entry.agent, keep);
   }
 
-  /** Marks all running/starting sessions of `agentId` stale so idle ones recycle immediately and busy ones after their turn. */
   #markAgentStale(agentId: string, reason: "auth" | "runtime_config"): void {
     const latest = this.#lastChange.get(agentId) ?? new Map<string, number>();
     latest.set(reason, ++this.#generation);
@@ -937,18 +780,11 @@ export class Daemon {
     }
   }
 
-  /** Marks `session` stale with every reason its agent was made stale for since `generation` (when its start began). */
   #staleSince(session: Session, generation: number): void {
     for (const [reason, last] of this.#lastChange.get(session.entry.agent) ?? [])
       if (last > generation) session.markStale(reason);
   }
 
-  /**
-   * The account an agent is signed in with changed (sign-out, or a sign-in that completed): what was started with the
-   * old one goes. Unprompted warm processes end now; the rest are marked stale and recycle once idle (a turn or a
-   * background task is never interrupted). What the daemon knows of the old account (plan usage, observed tier) is
-   * forgotten, and every client is told the usage is now empty.
-   */
   #accountChanged(agentId: string): void {
     this.#reconcileWarmPool(agentId, undefined, 0);
     this.#markAgentStale(agentId, "auth");
@@ -960,38 +796,29 @@ export class Daemon {
     }
   }
 
-  /** Stops an agent started with a trust/runtime/auth state that has changed since, once it has nothing to do. */
   #restartIfStale(session: Session): void {
     if (!session.isStale()) return;
     if (session.link === undefined && session.starting === undefined) {
-      // No agent: the next one is started with the state as it is then.
       session.clearStale();
       return;
     }
     if (session.link === undefined || session.starting !== undefined) return;
     if (session.status() !== "idle" || session.queue.length > 0) return;
-    // A sub-agent is waited for; a task is not: a watcher may never end, and a trust or auth change must not wait on it.
     if (session.backgroundSubagents() > 0) return;
     session.clearStale();
     session.link.kill();
   }
 
-  /** Starts the agent for a session and has it create or resume it. */
   async #startAgent(session: Session, mode: "new" | "resume", create?: NewSessionRequest) {
     const removal = this.#cacheRemovals.active(session.entry.agent);
     if (removal) await removal.catch(() => undefined);
     const definition = this.#definition(session.entry.agent);
-    // Before the process is made: its environment and options are read from what holds now.
     const generation = this.#generation;
     const trust = await this.#trustMeta(session.entry.cwd);
-    // The connection can end before connect() has returned the link (an agent that fails to start,
-    // or exits at once): the end is noted, and acted on once there is a link to act on.
     let connected: AgentLink | undefined;
     let endedEarly = false;
     const handlers: LinkHandlers = {
       update: (update, sessionId) => {
-        // A sub-agent it announced speaks under its own id (ACP v2): that is the sub-agent's conversation. Any other id
-        // is taken as the session's own, as before the agent named one.
         if (session.isChild(sessionId)) this.#onChildUpdate(session, sessionId, update);
         else this.#onUpdate(session, update);
       },
@@ -1003,9 +830,6 @@ export class Daemon {
         else this.#onAgentClosed(session, connected);
       },
     };
-    // An agent already started for it (`prewarmAgent`) is taken over, not started again; one still starting is waited for,
-    // since it is that much of the way there. Only a new session without environment variables: one resumed, or one whose
-    // commands need per-session launch variables (e.g. agy's ZDOTDIR/BASH_ENV, CYC-314), launches with its own context.
     const sessionEnv = commandVariables(session.entry);
     const loopRole =
       session.entry.origin?.kind === "loop" ? (session.entry.origin.role ?? "unknown") : undefined;
@@ -1020,23 +844,20 @@ export class Daemon {
       throw new RpcError(CycleErrorCode.AgentUnavailable, "Cycle is stopping");
     const link =
       ahead ??
-      (await AgentLink.connect(
-        definition,
-        handlers,
-        // Its environment's variables, for the commands it runs (docs/protocol.md §6 "环境").
-        { sessionId: session.id, sessionEnv, ...(loopRole !== undefined ? { loopRole } : {}) },
-      ));
+      (await AgentLink.connect(definition, handlers, {
+        sessionId: session.id,
+        sessionEnv,
+        ...(loopRole !== undefined ? { loopRole } : {}),
+      }));
     connected = link;
     session.link = link;
     if (endedEarly) this.#onAgentClosed(session, link);
     try {
       if (this.#closing) throw new RpcError(CycleErrorCode.AgentUnavailable, "Cycle is stopping");
-      // Cycle's connectors, each through the gateway (docs/protocol.md §14). A session's own servers keep their names.
       const own: McpServer[] =
         (mode === "new" ? create?.mcpServers : undefined) ??
         madeWith(session.entry).mcpServers ??
         [];
-      // What its plugins bring is made current first: a plugin can have changed without anyone having looked.
       if (link.mcpHttp) await this.#plugins.beforeAgentStarts(session.entry.agent);
       const connectors = link.mcpHttp
         ? await this.#connectors.serversFor(
@@ -1049,14 +870,10 @@ export class Daemon {
           )
         : [];
       const mcpServers = [...own, ...connectors];
-      // Found among the shipped ones each time the agent starts: a plugin gone since is the start's failure, never a
-      // session that runs without what it asked for.
       const plugins =
         session.entry.plugins !== undefined
           ? { [META.plugins]: this.#plugins.sessionPlugins(session.entry.plugins) }
           : {};
-      // An agent that loads them only once installed has them installed, of this Cycle's version, before every start:
-      // a resume after an update or a reset of its home too. A new session's were made ready as it was asked for.
       if (session.entry.plugins !== undefined && mode !== "new")
         await this.#plugins.prepareSession(session.entry.agent).catch((error: unknown) => {
           throw new RpcError(
@@ -1083,7 +900,6 @@ export class Daemon {
       let resumed: ResumeSessionResponse | undefined;
       try {
         try {
-          // What the session was made with goes again: the agent does not keep it across a restart.
           const { additionalDirectories } = session.entry;
           const { systemPrompt } = madeWith(session.entry);
           resumed = await link.agent.request(methods.agent.session.resume, {
@@ -1095,11 +911,9 @@ export class Daemon {
             _meta: {
               ...trust,
               ...plugins,
-              // Where the session began: an agent that serves the owner's own models resumes it on the same provider.
               ...(session.entry.config?.model !== undefined
                 ? { [META.model]: session.entry.config.model }
                 : {}),
-              // So that an agent that finds no record of a session that had turns says so.
               ...(session.entry.hadTurn === true ? { [META.hadTurn]: true } : {}),
             },
           });
@@ -1110,7 +924,6 @@ export class Daemon {
               throw new Error("Invalid replacement agent session ID");
             await this.#index.update(session.id, { agentSessionId: replacement });
             session.entry = { ...session.entry, agentSessionId: replacement };
-            // `cycle/artifactDir` in session/list derives from `agentSessionId`, so announce the change.
             this.#changed();
           }
         } catch (error) {
@@ -1123,8 +936,6 @@ export class Daemon {
             },
           );
         }
-        // A setting not on record (a session older than the record of what it started with) is
-        // whatever the agent resumed it in: on record from now, so a client can show it.
         const resumedWith = currentValues(resumed?.configOptions);
         const missing = Object.fromEntries(
           Object.entries(resumedWith).filter(([key]) => !(key in (session.entry.config ?? {}))),
@@ -1132,9 +943,6 @@ export class Daemon {
         if (Object.keys(missing).length > 0) {
           this.#remember(session, { config: { ...missing, ...(session.entry.config ?? {}) } });
         }
-        // What was saved is put back, setting by setting. Keep `session.resuming` true until
-        // restoration completes so intermediate `config_option_update` notifications cannot clobber
-        // saved settings that have not been re-applied yet.
         const refused: { configId: string; wanted: string }[] = [];
         for (const [configId, value] of orderedConfigEntries(session.entry.config ?? {})) {
           await link.agent
@@ -1145,7 +953,6 @@ export class Daemon {
               value,
             })
             .catch((error: unknown) => {
-              // Only the agent's own answer is a refusal. A link that broke is not: the record is kept.
               if (typeof (error as { code?: unknown } | null)?.code === "number")
                 refused.push({ configId, wanted: value });
             });
@@ -1170,17 +977,12 @@ export class Daemon {
     }
   }
 
-  /**
-   * Settings the agent refused on resume: the record follows what is in force, and the conversation
-   * says so. Written before the caller can send anything more.
-   */
   async #configNotRestored(
     session: Session,
     refused: { configId: string; wanted: string }[],
     actual: Record<string, string>,
   ): Promise<void> {
     const config = { ...(session.entry.config ?? {}) };
-    // An agent that listed none of its settings has not said what is in force: the record stays as it is.
     const known = Object.keys(actual).length > 0;
     const titles: string[] = [];
     for (const { configId, wanted } of refused) {
@@ -1199,7 +1001,6 @@ export class Daemon {
         );
       }
     }
-    // The record first, and waited for, so a client that sees the notice finds the list already right.
     session.entry = { ...session.entry, config };
     await this.#index.update(session.id, { config });
     this.#changed();
@@ -1211,15 +1012,12 @@ export class Daemon {
     }
   }
 
-  /** The agent for a session, started if it is not running. */
   async #ensureAgent(session: Session): Promise<AgentLink> {
-    // Whatever asks for the agent is about to use it (a prompt, a setting): not idle, so not let go under it.
     session.lastActive = this.#now();
     if (session.starting !== undefined) return session.starting;
     if (session.link !== undefined) return session.link;
     session.starting ??= this.#startAgent(session, "resume")
       .then(({ link }) => {
-        // A start is something happening: its idle time is counted from when it is up.
         session.lastActive = this.#now();
         return link;
       })
@@ -1233,8 +1031,6 @@ export class Daemon {
     const parsed = PlanUsageSchema.safeParse(update);
     if (!parsed.success) return;
     const told = parsed.data;
-    // Limit by limit: an event may name only some, and each session's process tells what it last heard, so each
-    // limit keeps the newest word of it from any of them (an older one does not replace it).
     const limits =
       this.#planLimits.get(agent) ?? new Map<string, { window: PlanWindow; at: number }>();
     let changed = false;
@@ -1402,7 +1198,6 @@ export class Daemon {
         });
       }
       if (error instanceof AgentSettingsCorruptError) {
-        // The path and the parse error are in daemon.log (agent_settings_unreadable), never sent to a client.
         throw new RpcError(CycleErrorCode.InvalidConfig, AGENT_SETTINGS_UNREADABLE, {
           reason: "file_corrupt",
         });
@@ -1478,18 +1273,11 @@ export class Daemon {
   async #logoutAgent(params: { agent: string }) {
     const setup = this.#setupProviderFor(params.agent);
     await this.#auth.logout(params.agent, setup, () => {
-      // Sign-out lifecycle (docs/protocol.md §16), shared with a completed sign-in.
       this.#accountChanged(params.agent);
     });
     return {};
   }
 
-  /**
-   * What a sub-agent said or called (docs/protocol.md §9, CYCL-134): kept and told as one record of its parent session,
-   * `_cycle/child_update`, so it has the parent's seq and is replayed with it. Only its conversation: what it would say
-   * of a state, a plan or a usage is not the session's, and its state is `subagent_update`'s. It changes nothing of the
-   * session (its state, its list row, what is worth reading).
-   */
   #onChildUpdate(session: Session, childId: string, update: SessionUpdate): void {
     if (session.resuming || session.historyError !== undefined || this.#closing) return;
     const kind = (update as { sessionUpdate?: unknown }).sessionUpdate;
@@ -1500,29 +1288,17 @@ export class Daemon {
     });
   }
 
-  /**
-   * An update the agent sent of the session itself. What is not the session's (the account's plan usage, a child
-   * update an agent should not make) goes elsewhere or nowhere; what is, is kept (`#persistUpdate`), and a turn's end is
-   * acted on (`#onTurnEnd`).
-   */
   #onUpdate(session: Session, update: SessionUpdate): void {
     const kind = (update as { sessionUpdate?: unknown }).sessionUpdate;
-    // The account's, not the session's: kept for the agent and told to every client, never written to a history.
     if (kind === PLAN_USAGE_UPDATE) {
-      // A process started before the account changed speaks for the old one until it is recycled: not kept.
       if (!session.isStaleFor("auth")) this.#notePlanUsage(session.entry.agent, update);
       return;
     }
-    // The daemon's to make from a sub-agent's own updates: an agent does not say it for one.
     if (kind === CHILD_UPDATE) return;
-    // Known as a sub-agent even when its announce is not kept (a resume replays, say): what it says later under its own
-    // id is then dropped as a sub-agent's, never written as the session's own.
     const announced = update as { sessionId?: unknown };
     if (kind === "subagent_update" && typeof announced.sessionId === "string")
       session.noteChild(announced.sessionId);
-    // Once the daemon is stopping, the turn's end is on record: what the agent says after it is not.
     if (session.resuming || session.historyError !== undefined || this.#closing) return;
-    // What to say next belongs to the turn that ended: not kept once another has been taken, nor when none was wanted.
     if (
       kind === PROMPT_SUGGESTION_UPDATE &&
       (session.promptSuggestions !== true ||
@@ -1536,32 +1312,20 @@ export class Daemon {
       (state.state === "running" || state.state === "idle" || state.state === "requires_action")
     )
       session.agentState = state.state;
-    // What the agent says in a turn that answers a comment on a document, kept as it comes (before it is written, so the
-    // turn's end finds all of it). Only the session's own: a sub-agent's words are not the answer.
     if (session.turnDoc !== undefined && kind === "agent_message_chunk")
       this.#noteSaid(session.turnDoc, update);
-    // An agent that gives its messages no id: what it said before a tool call is narration, not the answer.
     if (session.turnDoc !== undefined && kind === "tool_call") session.turnDoc.said.delete("");
     if (!this.#persistUpdate(session, update)) return;
     const ended = turnEnd(update);
     if (ended !== undefined) this.#onTurnEnd(session, ended);
   }
 
-  /**
-   * Keeps an update in the session's history, with what it tells the daemon (`#learn`), and announces the list when it
-   * changes it. False for one that is not to be kept. Called in the order the updates arrive, so seq follows the
-   * agent's order.
-   */
   #persistUpdate(session: Session, update: SessionUpdate): boolean {
     if (!this.#learn(session, update)) return false;
     const kind = (update as { sessionUpdate: string }).sessionUpdate;
-    // What the agent was given for a mention of another session is kept as the mention, not as that session's record.
     const echo = update as { content?: unknown };
     const content = kind === "user_message" ? collapseSessionMentions(echo.content) : echo.content;
     const kept = content === echo.content ? update : { ...update, content };
-    // The list shows what a session is doing, not what it said: only a change of state is announced
-    // (docs/protocol.md §6). Anything else that changes the list says so where it changes it.
-    // Update before yielding to storage so a concurrent dismissal checks the latest agent signal.
     const backgroundChanged =
       (kind === "subagent_update" &&
         session.noteSubagent(update as unknown as Record<string, unknown>)) ||
@@ -1577,11 +1341,8 @@ export class Daemon {
     return true;
   }
 
-  /** A turn ended (an idle that says why, not a snapshot): it is logged, what is queued goes on, and a stale agent can go. */
   #onTurnEnd(session: Session, ended: TurnEnd): void {
-    // Before what waits is sent: the next turn may be another comment's, and takes the place of this one.
     this.#finishDoc(session, ended.stopReason);
-    // How it ended, and the code of a failure: what the agent said about it is in the history, not here.
     if (ended.stopReason === "error")
       this.#log.warn("turn_ended", {
         session: session.id,
@@ -1591,11 +1352,8 @@ export class Daemon {
     else this.#log.info("turn_ended", { session: session.id, stopReason: ended.stopReason });
     this.#turns.afterTurn(session, ended.stopReason);
     this.#onSettled?.();
-    // A turn that ended with nothing behind it: an agent started with an old trust decision can go now.
     this.#restartIfStale(session);
   }
-
-  // ---- the queue (docs/protocol.md §8) ----
 
   async #restoreQueue(session: Session): Promise<void> {
     let unknown: QueueEntry | undefined;
@@ -1637,10 +1395,6 @@ export class Daemon {
     return session.queueIndexed;
   }
 
-  /**
-   * Writes the queue as it is now, with what was handed back by this change, if anything. Whether
-   * it is on record: a change a person asked for is confirmed to them only once it is.
-   */
   #publishQueue(
     session: Session,
     back?: { returnId: string; returned: QueueEntry[]; reason: QueueReason },
@@ -1671,11 +1425,6 @@ export class Daemon {
     return !!(session.queue.dispatching || session.queue.length || session.returns.size);
   }
 
-  /**
-   * Hands everything waiting back, to be put in the input box. Nothing is sent. A client acts on
-   * what is handed back only when it is there to be told, so with no client attached the queue
-   * stays, and is handed back, for the same reason, when one attaches. `force` is for that.
-   */
   #returnQueue(session: Session, reason: QueueReason, force = false): void {
     if (this.#closing) return;
     const restored = reason !== "interrupted" && this.#turns.restoreReserved(session);
@@ -1693,7 +1442,6 @@ export class Daemon {
       if (restored) void this.#publishQueue(session);
       return;
     }
-    // A comment on a document is not handed back to a box to be typed again: it is told it was not done.
     this.#handBack(session, session.queue.takeAll(), reason);
   }
 
@@ -1772,16 +1520,13 @@ export class Daemon {
     return true;
   }
 
-  /** A queue left behind with no turn to send it: the reason it was held, or a restart's. */
   #returnStale(session: Session): void {
     const status = session.status();
     if (status !== "idle" && status !== "stopped") return;
-    // Held for the update: it is sent after the switch, not handed back.
     if (session.queue.holdsUpdate) return;
     this.#returnQueue(session, session.heldReason ?? "interrupted", true);
   }
 
-  /** A prompt that could not be given to the agent: a turn that ended in failure is a turn end like any other, on record, so the session shows as unread. */
   #promptFailed(session: Session, error: unknown): void {
     this.#log.warn("prompt_failed", {
       session: session.id,
@@ -1798,11 +1543,6 @@ export class Daemon {
     );
   }
 
-  /**
-   * Hands a prompt to the turn that is running (docs/protocol.md §8). Undefined when the agent
-   * cannot take it (it does not steer, it is not there, or it refused, as when the turn has just
-   * ended): the caller queues it, or sends it, as the session now is.
-   */
   async #steer(session: Session, prompt: ContentBlock[]): Promise<PromptResponse | undefined> {
     if (this.#cacheRemovals.active(session.entry.agent)) return;
     const link = session.link;
@@ -1825,9 +1565,7 @@ export class Daemon {
     stopsBefore: number,
     claim: () => boolean,
   ): Promise<PromptResponse> {
-    // Asked for first: the session is starting from now, so a prompt that comes in meanwhile is queued behind this one.
     const starting = this.#ensureAgent(session);
-    // Its failure is met below, once the prompt is ready; not reported as unhandled while the prompt is read.
     starting.catch(() => undefined);
     session.preparing++;
     let prompt: ContentBlock[];
@@ -1844,8 +1582,6 @@ export class Daemon {
     if (!claim()) return { messageId: randomUUID() };
     if (session.historyError !== undefined) throw logUnavailable(session.id, session.historyError);
     if (session.startingCancels !== stopsBefore) {
-      // Stopped while the agent was starting or the prompt was being made ready: there is no turn to stop yet, so the prompt is not given.
-      // The turn ends as a cancelled one, which clients and the queue see like any other.
       this.#onUpdate(session, {
         sessionUpdate: "state_update",
         state: "idle",
@@ -1862,25 +1598,18 @@ export class Daemon {
     });
   }
 
-  /**
-   * The prompt as the agent is given it: a mention of another session of this daemon becomes that session's record, as
-   * it is now (docs/protocol.md §8 "提及(@)另一个 session"). One that mentions none is given as it is.
-   */
   async #expand(session: Session, prompt: ContentBlock[]): Promise<ContentBlock[]> {
     if (!mentionsSession(prompt)) return prompt;
     const embedded = this.#definition(session.entry.agent).promptCapabilities?.embeddedContext;
     const read = async (sessionId: string): Promise<Mentioned> => {
       if (sessionId === session.id) return { found: false, why: "self" };
-      // Only what this daemon keeps: the id is looked up in its own index, never taken as a path.
       if (this.#index.get(sessionId) === undefined) return { found: false, why: "missing" };
       const other = await this.#session(sessionId).catch(() => undefined);
       if (other === undefined) return { found: false, why: "missing" };
       if (other.historyError !== undefined) return { found: false, why: "unreadable" };
-      // As stored: images are not read back from their blobs, the record only says one was there.
       const records = await other.log.read(undefined, { stored: true });
       return { found: true, title: other.entry.title, records };
     };
-    // What is put in for a mention is a text or resource block (`expandSessionMentions`).
     const expanded = asPrompt(await expandSessionMentions(prompt, read, embedded != null));
     this.#log.info("session_mentions_expanded", {
       session: session.id,
@@ -1889,19 +1618,10 @@ export class Daemon {
     return expanded;
   }
 
-  /**
-   * Appends to a session's log. A write that fails is not lost quietly: the session is marked,
-   * clients are told by a path that does not go through the log, and false is returned.
-   */
   async #write(session: Session, record: NewRecord): Promise<boolean> {
-    // Once it has failed nothing more is written: what comes after a gap would not be the history.
     if (session.historyError !== undefined || session.closed) return false;
     try {
-      // What is kept, and so what clients see, is what has been through this (docs/protocol.md §12).
       const data = checkToolResult(record.kind, redactRecord(record.kind, record.data));
-      // The list of commands is long (15 KB on average) and agents repeat it unchanged: the same
-      // one as the last on record is not written, and clients, who have that one, are sent nothing.
-      // Nothing is awaited here, so what is written keeps the order the updates came in.
       if (record.kind === "update" && isCommandsData(data)) {
         const key = commandsKey(data);
         if ((session.lastCommands ?? session.log.lastCommands()) === key) return true;
@@ -1910,17 +1630,11 @@ export class Daemon {
       await session.log.append({ ...record, data });
       return true;
     } catch (error) {
-      // A log that was closed on purpose (the session is deleted, the daemon stops) is not a failure.
       if (!session.closed) this.#historyFailed(session, error);
       return false;
     }
   }
 
-  /**
-   * The history cannot be written. What happens next would not be on record, so the turn is
-   * stopped (the agent is cancelled, what it waits on is answered as cancelled), every client
-   * attached is told, and no new turn starts until the daemon is started again.
-   */
   #historyFailed(session: Session, error: unknown): void {
     if (session.historyError !== undefined) return;
     this.#log.error("history_write_failed", { session: session.id, error: errorText(error) });
@@ -1934,7 +1648,6 @@ export class Daemon {
     void session.link?.agent
       .notify(methods.agent.session.cancel, { sessionId: session.entry.agentSessionId })
       .catch(() => undefined);
-    // Not logged: the log is what failed. Like a snapshot it carries no seq.
     const update = {
       sessionUpdate: "state_update",
       state: "idle",
@@ -1946,11 +1659,6 @@ export class Daemon {
     this.#changed();
   }
 
-  /**
-   * A crash can cost a log its last, half-written line, and with it the seqs after it, which are
-   * then given out again. A mark made in the index for one of those would hide the new records of
-   * the same number: it never stands past the log's end.
-   */
   #clamp(session: Session): void {
     const last = session.log.lastSeq();
     const patch: Partial<SessionEntry> = {};
@@ -1959,52 +1667,37 @@ export class Daemon {
     if (Object.keys(patch).length > 0) this.#remember(session, patch, false);
   }
 
-  /** Follows what is written to a session's log, for what the list shows of it. */
   #watch(session: Session): void {
     session.log.subscribe((record) => this.#observe(session, record));
   }
 
   #observe(session: Session, record: LogRecord): void {
-    // The daemon's own notes (an agent let go, say) are not something happening in the session.
     if (record.kind !== "meta") session.lastActive = this.#now();
-    // A request put to the owner (a permission, a form) is worth seeing whatever the agent says of
-    // its own state: the Claude adapter says nothing, and the daemon knows it is waiting.
     if (record.kind === "request") {
       this.#remember(session, { attentionSeq: record.seq });
       return;
     }
     if (record.kind !== "update") return;
     const update = record.data as Record<string, unknown>;
-    // Whether a turn is open on record, for a restart to find one that was cut short (docs/protocol.md §8).
     const turnOpen = opensOrEndsTurn(update);
     if (turnOpen !== undefined && session.entry.turnOpen !== turnOpen)
       this.#remember(session, { turnOpen }, false);
     if (turnOpen === false) void this.#syncLogSummary(session);
-    // The person's first message: from now on the session is in the list.
     if (update.sessionUpdate === "user_message" && session.entry.prompted !== true) {
       this.#remember(session, { prompted: true });
       return;
     }
     if (update.sessionUpdate === "state_update") {
-      // Worth seeing: the agent waits on the owner, or a turn has ended (an idle that says why: the
-      // one the agent sends on resume is a snapshot, not an end). See docs/protocol.md §6.
       if (
         update.state === "requires_action" ||
         (update.state === "idle" && update.stopReason !== undefined)
       ) {
-        // `#onUpdate` announces a change of state once the record is written: not twice.
         this.#remember(session, { attentionSeq: record.seq }, false);
-        // A turn that has already been followed by the next (a queued prompt goes as the idle is written) is not the ended one.
         if (update.state === "idle") session.turnEnded = session.agentState === "idle";
       }
     }
   }
 
-  /**
-   * What an update tells the daemon about the session, beyond what it tells the client. Returns
-   * false for an update that must not reach the log: an agent title the user has overruled, or one
-   * the log already has.
-   */
   #learn(session: Session, update: SessionUpdate): boolean {
     const u = update as {
       sessionUpdate: string;
@@ -2019,12 +1712,8 @@ export class Daemon {
       u.stopReason === "end_turn" &&
       session.entry.hadTurn !== true
     ) {
-      // A turn that was answered: the agent has a record of the session now. (A turn that failed, or was
-      // cut off, may never have reached it; those prove nothing.)
       this.#remember(session, { hadTurn: true }, false);
     } else if (u.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) {
-      // The agent changed a setting itself (a plan approved, say) or announced its live model catalog:
-      // keep changed values on record and cache the discovered model list for cold starts and blank sessions.
       const existing = session.entry.config ?? {};
       const next = currentValues(u.configOptions);
       const changed = Object.entries(next).some(([key, value]) => existing[key] !== value);
@@ -2042,10 +1731,7 @@ export class Daemon {
         this.#remember(session, { usage: { ...rest, ...(cost ? { cost } : {}) } });
       }
     } else if (u.sessionUpdate === "session_info_update") {
-      // The user's own name for a session wins over the agent's: a title that is not marked as the
-      // agent's is the user's, which includes every title written before agents named sessions.
       const { title, titleFromAgent } = session.entry;
-      // An agent that starts again says its title again: once is enough (if that is all it says).
       const said = Object.keys(update).filter((key) => key !== "sessionUpdate" && key !== "title");
       if (u.title === title && titleFromAgent === true && said.length === 0) return false;
       if (
@@ -2055,7 +1741,6 @@ export class Daemon {
       ) {
         this.#remember(session, { title: u.title, titleFromAgent: true });
       } else if (typeof u.title === "string") {
-        // The user named it: clients are not told a different name, here or in a replay.
         return false;
       }
     }
@@ -2064,7 +1749,6 @@ export class Daemon {
 
   #remember(session: Session, patch: Partial<SessionEntry>, announce = true): void {
     session.entry = { ...session.entry, ...patch };
-    // A session that is still being made is not in the index yet; it is put there with this entry.
     if (this.#index.get(session.id) === undefined) return;
     void this.#index.update(session.id, patch).then(
       () => {
@@ -2074,11 +1758,6 @@ export class Daemon {
     );
   }
 
-  /**
-   * A request asked or settled changed what the session is doing (it waits on the owner, or no longer does): the
-   * clients attached are told, as a state snapshot like the one an attach ends with (docs/protocol.md §9). The agent
-   * may say nothing of it, and a client that stayed must not see other than one that came back.
-   */
   #stateChanged(session: Session, before: SessionStatus): void {
     if (session.status() === before || session.closed) return;
     const update = session.snapshot();
@@ -2088,11 +1767,6 @@ export class Daemon {
     }
   }
 
-  /**
-   * Puts a request to the clients, waits for the answer, and writes the request to the log. What the agent is told is
-   * `how.cancelled`, or what `how.answer` makes of a client's answer, or something the daemon settles it with itself
-   * (`#settle`, `#abandonForms`): each of the same kind, so the outcome is `T`.
-   */
   async #ask<T>(
     session: Session,
     method: string,
@@ -2100,12 +1774,9 @@ export class Daemon {
     how: { cancelled: T; answer: (response: unknown) => T },
     signal?: AbortSignal,
   ): Promise<T> {
-    // A stopping daemon puts nothing more to anyone: the agent is told no, as at a cancel.
     if (this.#closing || signal?.aborted) return how.cancelled;
     const requestId = session.nextRequestId();
-    // The id is in _meta so a client can match `_cycle/request_resolved` to the dialog it is showing.
     const meta = (params._meta ?? {}) as Record<string, unknown>;
-    // What a client is shown has been through the same filter as what is kept: it is not the log that sends this.
     const clientParams = {
       ...redactParams(params),
       sessionId: session.id,
@@ -2126,8 +1797,6 @@ export class Daemon {
     };
     const before = session.status();
     session.pending.set(requestId, pending);
-    // Delivery is by the log: attached clients get it as the record is written. A request that
-    // could not be written was shown to no one: the agent is told it was cancelled.
     const written = await this.#write(session, {
       kind: "request",
       data: { requestId, method, params: clientParams },
@@ -2137,11 +1806,9 @@ export class Daemon {
       return how.cancelled;
     }
     this.#stateChanged(session, before);
-    // The agent took it back (its turn ended without it, a form it no longer needs): nobody is left asked.
     const withdraw = () => this.#settle(session, pending, pending.cancelled);
     if (signal?.aborted) withdraw();
     else signal?.addEventListener("abort", withdraw, { once: true });
-    // A request written while nobody is attached waits here until a client attaches.
     return outcome.finally(() => signal?.removeEventListener("abort", withdraw));
   }
 
@@ -2150,8 +1817,6 @@ export class Daemon {
     params: RequestPermissionRequest,
     signal?: AbortSignal,
   ): Promise<RequestPermissionResponse> {
-    // Which sub-agent asks, when one does: the agent asks in that sub-agent's session (ACP v2), clients are asked in
-    // the parent's and told whose it is (docs/protocol.md §9). Only the daemon says so: an agent's own word is dropped.
     const { [META.subagentId]: _said, ...meta } = params._meta ?? {};
     const asker = session.isChild(params.sessionId) ? params.sessionId : undefined;
     const outcome = await this.#ask(
@@ -2164,11 +1829,6 @@ export class Daemon {
     return { outcome };
   }
 
-  /**
-   * The agent asks for a form (docs/protocol.md §9). Only a client that said it can
-   * answer one is asked, and if none is attached the agent is told so at once instead of waiting:
-   * a question is not worth holding a turn for, and a client without the screen would never answer.
-   */
   async #onElicitation(
     session: Session,
     params: CreateElicitationRequest,
@@ -2184,7 +1844,6 @@ export class Daemon {
     );
   }
 
-  /** Asks one client, once. The first answer from any client settles it. */
   #offer(session: Session, pending: Pending, attachment: Attachment): void {
     if (!session.pending.has(pending.requestId) || pending.asked.has(attachment)) return;
     if (pending.method === ELICITATION && !attachment.conn.elicitation) return;
@@ -2194,8 +1853,6 @@ export class Daemon {
       .then((answer) => this.#settle(session, pending, pending.answer(answer), attachment))
       .catch(() => {
         pending.asked.delete(attachment);
-        // A client that cannot answer a form (its handler failed, or it went) is not going to: when
-        // no other client has it, the agent is told so, as with no client at all.
         if (pending.method === ELICITATION && pending.asked.size === 0) {
           this.#settle(session, pending, { action: "cancel", _meta: { [META.noClient]: true } });
         }
@@ -2206,13 +1863,8 @@ export class Daemon {
     const before = session.status();
     if (!session.pending.delete(pending.requestId)) return;
     this.#stateChanged(session, before);
-    // The session is no longer waiting on the owner: the list says so (the agent may say nothing).
     this.#changed();
-    // What a person typed into a form can be a password or a token: the agent gets all of it, the
-    // log and the other clients get that it was answered, and how.
     const shown = pending.method === ELICITATION ? withoutContent(outcome) : outcome;
-    // The agent gets the answer once the answer is on record: a permission it was given that the
-    // history does not show is worse than none. If the record cannot be written, it is told no.
     void this.#write(session, {
       kind: "response",
       data: { requestId: pending.requestId, outcome: shown, by: by?.conn.id ?? "daemon" },
@@ -2224,7 +1876,6 @@ export class Daemon {
     });
   }
 
-  /** Keeps what the agent says of the comment's turn, by message: the last message is the answer. */
   #noteSaid(turn: NonNullable<Session["turnDoc"]>, update: SessionUpdate): void {
     const u = update as { messageId?: unknown; content?: { type?: unknown; text?: unknown } };
     if (u.content?.type !== "text" || typeof u.content.text !== "string") return;
@@ -2233,10 +1884,6 @@ export class Daemon {
     turn.lastId = id;
   }
 
-  /**
-   * A turn that was the agent's answer to a comment on a document has ended: what it said is written where the comment
-   * is (docs/protocol.md §8 "文档批注"). A turn that did not end well leaves no half an answer there, only why.
-   */
   #finishDoc(session: Session, stopReason: string): void {
     const turn = session.turnDoc;
     if (turn === undefined) return;
@@ -2244,7 +1891,6 @@ export class Daemon {
     if (stopReason === "end_turn") {
       const said = (turn.lastId === undefined ? "" : (turn.said.get(turn.lastId) ?? "")).trim();
       const text = said === "" ? "The agent finished without writing a reply." : said;
-      // A thread is resolved by a change that was made, not by an agent that says it will or cannot.
       const outcome: Promise<DocOutcome> =
         turn.job.intent === "edit"
           ? Promise.all([
@@ -2267,7 +1913,6 @@ export class Daemon {
     }
   }
 
-  /** Writes the agent's side of a comment, then tells the clients. A thread is resolved only by a change that was made. */
   #answerDoc(
     session: Session,
     job: DocJob,
@@ -2294,7 +1939,6 @@ export class Daemon {
         });
       })
       .catch((error: unknown) => {
-        // The paths and the words are the person's: only why it could not be written.
         const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason;
         this.#log.warn("doc_turn_unwritten", {
           session: session.id,
@@ -2304,11 +1948,6 @@ export class Daemon {
       });
   }
 
-  /**
-   * A turn that ended in failure the agent did not report (it exited, or the prompt could not be sent) is put on record
-   * as the end of the turn, once: that record is what makes the session unread. The list is announced again after it
-   * is written, because a client that re-lists on the first announcement reads the row before the mark.
-   */
   #endTurnWithError(session: Session, code: number, message: string): void {
     if (session.turnEnded) return;
     session.turnEnded = true;
@@ -2326,7 +1965,6 @@ export class Daemon {
     });
   }
 
-  /** The clients that were asked a request (but `by`, who answered it) are told it is settled, and how. */
   #tellResolved(session: Session, pending: Pending, outcome: unknown, by?: Attachment): void {
     for (const asked of pending.asked) {
       if (asked === by) continue;
@@ -2338,7 +1976,6 @@ export class Daemon {
     }
   }
 
-  /** Every request still waiting on the owner ends unanswered: aborted on record, cancelled to the agent and the clients asked. */
   #abortPending(session: Session): Promise<unknown> {
     const writes: Promise<boolean>[] = [];
     const before = session.status();
@@ -2354,10 +1991,6 @@ export class Daemon {
     return Promise.all(writes);
   }
 
-  /**
-   * The daemon stops, or stopped, in the middle of a turn: the turn ends on record as interrupted (docs/protocol.md §8),
-   * so the history does not stay at "working". What was queued is not handed back here: it stays, for the next client.
-   */
   async #interrupt(session: Session, message: string): Promise<void> {
     this.#log.warn("turn_interrupted", {
       session: session.id,
@@ -2378,22 +2011,13 @@ export class Daemon {
     });
   }
 
-  /**
-   * What a session's log says that the index may not, read once as the session loads (CYCL-261), and kept in the index
-   * so that the next load does not read for it:
-   * - a turn that never ended: the daemon before this one stopped in the middle of it without saying so (it crashed,
-   *   was killed, or was older than this rule). Its end is put on record now. The index says whether to look.
-   * - whether the person has said anything, for an entry from before the index kept it (`#prompted`).
-   */
   async #backfill(session: Session): Promise<void> {
     const { turnOpen, prompted } = session.entry;
     if (turnOpen === false && prompted !== undefined) return;
     let records: LogRecord[];
     try {
-      // As stored: an image is not read back from its blob to find any of this out.
       records = await session.log.read(undefined, { stored: true });
     } catch {
-      // A log that cannot be read is reported where it is read; there is nothing to end here.
       return;
     }
     if (prompted === undefined)
@@ -2404,11 +2028,6 @@ export class Daemon {
     else this.#remember(session, { turnOpen: false }, false);
   }
 
-  /**
-   * Records `lastSeq`, `updatedAt` and `logStamp` on the index when a session's log is settled, so `session/list` after
-   * a restart need not parse untouched `.jsonl` files. `session.log.summary()` runs on the log's own write queue so
-   * `lastSeq`/`updatedAt` and the file's `stat` stamp are never observed across a concurrent `appendFile`.
-   */
   async #syncLogSummary(session: Session, closing = false): Promise<void> {
     if (session.historyError !== undefined || (!closing && session.closed)) return;
     if (session.log.summary === undefined) return;
@@ -2435,31 +2054,23 @@ export class Daemon {
   #onAgentClosed(session: Session, link: AgentLink | undefined): void {
     if (session.link !== link && link !== undefined) return;
     const wasWorking = session.agentState !== "idle";
-    // Its exit code is in the agent's own lines; here, what it left behind.
     const closed = { session: session.id, working: wasWorking, pending: session.pending.size };
     if (wasWorking) this.#log.warn("agent_closed", closed);
     else this.#log.info("agent_closed", closed);
     session.link = undefined;
-    // Its key to the gateway goes with it, and the connector processes it had.
     this.#connectors.release(session.id);
     this.#abortPending(session);
     void this.#write(session, { kind: "meta", data: { event: "agent_exited" } });
-    // The sub-agents went with the process. The list is announced as changed at the end.
     session.endSubagents();
     if (wasWorking) {
-      // Whoever is watching is told the turn is over, rather than left waiting for an idle.
       session.agentState = "idle";
       this.#endTurnWithError(session, CycleErrorCode.AgentExited, "The agent exited");
     }
-    // What waits for an agent that is gone is handed back, after the idle that says why.
     this.#turns.agentClosed(session);
     this.#returnQueue(session, "error");
     this.#changed();
   }
 
-  // ---- what a client sees ----
-
-  /** What the registration modules reach of the daemon (src/facing/core.ts). Made once. */
   #makeCore(): Core {
     return {
       version: this.#version,
@@ -2469,6 +2080,7 @@ export class Daemon {
       log: this.#log,
       agents: this.#agents,
       store: this.#store,
+      customStore: this.#customStore,
       index: this.#index,
       sessions: this.#sessions,
       defaults: this.#defaults,
@@ -2523,10 +2135,8 @@ export class Daemon {
   }
 }
 
-/** How a turn ended, from an update that ends one. */
 type TurnEnd = { stopReason: string; code: number | undefined };
 
-/** The end of a turn: an idle that says why. The idle an agent sends on resume is a snapshot, and says no reason. */
 const turnEnd = (update: SessionUpdate): TurnEnd | undefined => {
   const u = update as {
     sessionUpdate?: unknown;

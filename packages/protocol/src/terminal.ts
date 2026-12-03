@@ -1,12 +1,7 @@
 import { z } from "zod";
 import { cycleMethod } from "./method.ts";
 
-/**
- * A shell the person opens beside a session (docs/protocol.md §8 "终端"): its pseudo-terminal runs in the daemon,
- * in the session's folder, and reaches a client over this connection. Agents never see it.
- */
 export const TERMINAL_LIMITS = {
-  /** Bytes of one `input`. */
   input: 64 * 1024,
   cols: { min: 2, max: 1000 },
   rows: { min: 1, max: 500 },
@@ -19,21 +14,17 @@ const Rows = z.number().int().min(TERMINAL_LIMITS.rows.min).max(TERMINAL_LIMITS.
 export const TerminalInfoSchema = z.object({
   terminalId: z.string(),
   sessionId: z.string(),
-  /** The shell's name, until the shell sets a title of its own. */
   title: z.string(),
   cols: z.number().int(),
   rows: z.number().int(),
   status: z.enum(["running", "exited"]),
-  /** Only once exited; null when a signal ended it. */
   exitCode: z.number().int().nullable().optional(),
 });
 export type TerminalInfo = z.infer<typeof TerminalInfoSchema>;
 
 export const TerminalAttachedSchema = z.object({
   terminal: TerminalInfoSchema,
-  /** Escape sequences that redraw the screen, scrollback included. */
   screen: z.string(),
-  /** The last piece of output `screen` already holds. */
   seq: z.number().int().nonnegative(),
 });
 export type TerminalAttached = z.infer<typeof TerminalAttachedSchema>;
@@ -46,7 +37,6 @@ export const terminalCreate = cycleMethod(
     sessionId: z.string(),
     cols: Cols,
     rows: Rows,
-    /** Runs this action of the session's environment in it instead of a shell (capability `environments`). */
     actionId: z.string().optional(),
   }),
   TerminalAttachedSchema,
@@ -72,7 +62,6 @@ export const terminalDetach = cycleMethod(
 
 export const terminalInput = cycleMethod(
   "_cycle/terminal/input",
-  // Counted in UTF-16 units here, and again in bytes by the daemon.
   z.object({ terminalId: TerminalId, data: z.string().max(TERMINAL_LIMITS.input) }),
   Done,
 );
@@ -89,13 +78,9 @@ export const terminalClose = cycleMethod(
   Done,
 );
 
-/** Notifications the daemon sends about terminals. */
 export const TERMINAL_NOTIFICATIONS = {
-  /** `{terminalId, seq, data}`, to the connections attached to it. */
   output: "_cycle/terminal/output",
-  /** `{terminalId, seq, screen, cols, rows}`, to an attached connection that fell behind. */
   reset: "_cycle/terminal/reset",
-  /** `{sessionId, terminals}`, to every connection. */
   changed: "_cycle/terminal/changed",
 } as const;
 

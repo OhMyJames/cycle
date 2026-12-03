@@ -2,15 +2,8 @@ import { z } from "zod";
 import { cycleMethod } from "./method.ts";
 import { DoneSchema } from "./methods.ts";
 
-/**
- * Connectors (docs/protocol.md §14): MCP servers Cycle keeps for every agent, signed in to once.
- * Secrets go in and never come out: what a client reads says which names have a value, not the value.
- */
-
-/** What an agent sees the server as. Unique among a daemon's connectors. */
 export const ConnectorNameSchema = z.string().regex(/^[a-z0-9_-]{1,32}$/);
 
-/** A header or environment variable name a secret is kept under. */
 const SecretName = z
   .string()
   .min(1)
@@ -18,9 +11,7 @@ const SecretName = z
   .regex(/^[A-Za-z0-9_-]+$/);
 
 export const ConnectorTransportSchema = z.discriminatedUnion("type", [
-  /** Streamable HTTP. https, or http to a loopback address. */
   z.object({ type: z.literal("http"), url: z.string().min(1).max(2048) }),
-  /** A process the daemon starts on its own machine. `cwd`: absolute, or absent for the session's folder. */
   z.object({
     type: z.literal("stdio"),
     command: z.string().min(1).max(4096),
@@ -32,7 +23,6 @@ export type ConnectorTransport = z.infer<typeof ConnectorTransportSchema>;
 
 export const ConnectorAuthSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("none") }),
-  /** MCP's authorization (OAuth 2.1 with PKCE). `clientId` only for a server without dynamic registration. */
   z.object({
     type: z.literal("oauth"),
     clientId: z.string().min(1).max(512).optional(),
@@ -41,7 +31,6 @@ export const ConnectorAuthSchema = z.discriminatedUnion("type", [
 ]);
 export type ConnectorAuth = z.infer<typeof ConnectorAuthSchema>;
 
-/** Why a connector is in `error`: a fixed word, never a server's own message. */
 export const ConnectorErrorReasonSchema = z.enum([
   "unreachable",
   "auth_failed",
@@ -56,15 +45,10 @@ export const ConnectorStatusSchema = z.object({
 });
 export type ConnectorStatus = z.infer<typeof ConnectorStatusSchema>;
 
-/**
- * Where a connector that nobody added comes from: an http server a plugin of one agent brings (§15). The daemon
- * makes, switches and removes it with the plugin, and gives it to that agent's sessions only.
- */
 export const ConnectorOriginSchema = z.object({
   type: z.literal("plugin"),
   agentId: z.string(),
   pluginId: z.string(),
-  /** The plugin's name, to show: the id is the agent's own and is not taken apart. Absent from an older daemon. */
   pluginName: z.string().optional(),
   server: z.string(),
 });
@@ -76,19 +60,14 @@ export const ConnectorSchema = z.object({
   enabled: z.boolean(),
   transport: ConnectorTransportSchema,
   auth: ConnectorAuthSchema,
-  /** The names that have a secret: request headers (http) and environment variables (stdio). Never the values. */
   secrets: z.object({ headers: z.array(z.string()), env: z.array(z.string()) }),
-  /** OAuth only: whether the daemon holds a token for it. */
   authorized: z.boolean(),
   status: ConnectorStatusSchema,
-  /** Absent for one a person added. */
   origin: ConnectorOriginSchema.optional(),
-  /** The names it needs a value for (written as `secrets.env`); those in `secrets.env` have one. */
   requires: z.array(z.string()).optional(),
 });
 export type Connector = z.infer<typeof ConnectorSchema>;
 
-/** Written, never read back. A null value removes that name; a name not given keeps its value. */
 export const ConnectorSecretsSchema = z.object({
   headers: z.record(SecretName, z.string().max(8192).nullable()).optional(),
   env: z.record(SecretName, z.string().max(8192).nullable()).optional(),
@@ -134,17 +113,12 @@ export const connectorsRemove = cycleMethod(
   DoneSchema,
 );
 
-/**
- * Starts signing in. `redirectUri` is the client's own loopback callback; the daemon keeps the PKCE
- * verifier, so the code the browser brings back is of no use anywhere else.
- */
 export const connectorsAuthStart = cycleMethod(
   "_cycle/connectors/auth/start",
   z.object({ id: ConnectorId, redirectUri: z.string().min(1).max(2048) }),
   z.object({ flowId: z.string(), authorizationUrl: z.string() }),
 );
 
-/** Ends signing in with what the browser brought back to the callback: a code and state, or an error. */
 export const connectorsAuthFinish = cycleMethod(
   "_cycle/connectors/auth/finish",
   z.object({
@@ -156,12 +130,10 @@ export const connectorsAuthFinish = cycleMethod(
   z.object({ connector: ConnectorSchema }),
 );
 
-/** Forgets the connector's token and registration. */
 export const connectorsAuthClear = cycleMethod(
   "_cycle/connectors/auth/clear",
   z.object({ id: ConnectorId }),
   z.object({ connector: ConnectorSchema }),
 );
 
-/** Sent to every client when a connector is added, changed, removed, or its status moves. No params. */
 export const CONNECTORS_CHANGED = "_cycle/connectors_changed";

@@ -2,11 +2,9 @@
 // `hold: "update"`, and are sent by the daemon that starts after the switch (or by this one, if the switch is called off),
 // with no client attached. What was queued before draining is handed back as interrupted, as always.
 import { expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import type { QueueUpdate } from "@cycle/protocol";
-import { indexPath } from "../src/data-dir.ts";
-import { Daemon } from "../src/index.ts";
+import { CycleDb, Daemon, SessionIndex } from "../src/index.ts";
 import { connectClient, type Seen, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { daemonHarness } from "./support.ts";
@@ -40,7 +38,14 @@ const snapshots = (seen: Seen[]) =>
 const texts = (entries: { prompt: unknown[] }[]) =>
   entries.map((e) => (e.prompt[0] as { text: string }).text);
 
-const queuedOnDisk = async () => /"queued":\s*true/.test(await readFile(indexPath(dir), "utf8"));
+const queuedOnDisk = async () => {
+  const db = CycleDb.open(dir);
+  try {
+    return new SessionIndex(db).list().some(([, e]) => e.queued === true);
+  } finally {
+    db.close();
+  }
+};
 const untilAsync = async (check: () => Promise<boolean>, what: string) => {
   const started = Date.now();
   while (!(await check())) {

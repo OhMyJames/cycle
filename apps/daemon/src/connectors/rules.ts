@@ -4,9 +4,6 @@ import { INVALID_PARAMS, RpcError } from "../errors.ts";
 import { secureUrl } from "./oauth.ts";
 import type { CatalogEntry, Credentials } from "./store.ts";
 
-// What a connector may be, and what its headers become: rules without state, shared by the parts of the service.
-
-/** Header names the gateway sets itself, or that would break the request. */
 export const RESERVED_HEADERS = new Set([
   "host",
   "content-length",
@@ -24,7 +21,6 @@ export const invalid = (
   data: Record<string, unknown> = {},
 ): RpcError => new RpcError(INVALID_PARAMS, message, { ...data, reason });
 
-/** A connector is fit to keep: its address is safe for a token, its names are usable. */
 export const checkTransport = (transport: ConnectorTransport, auth: ConnectorAuth): void => {
   if (transport.type === "http") {
     if (secureUrl(transport.url) === undefined) {
@@ -59,10 +55,6 @@ export const applySecrets = (
   return next;
 };
 
-/**
- * What a token is bound to: the server's address (or the command) and how it signs in. Scopes and
- * names are not part of it, so renaming a connector does not sign it out.
- */
 export const serverOf = (entry: CatalogEntry): string =>
   JSON.stringify([
     entry.transport.type === "http"
@@ -72,7 +64,6 @@ export const serverOf = (entry: CatalogEntry): string =>
     entry.auth.type === "oauth" ? (entry.auth.clientId ?? null) : null,
   ]);
 
-/** The names a plugin's headers leave to the person: each `${NAME}` in them. */
 export const requiredBy = (headers: Record<string, string>): string[] => {
   const names = new Set<string>();
   for (const value of Object.values(headers)) {
@@ -81,7 +72,6 @@ export const requiredBy = (headers: Record<string, string>): string[] => {
   return [...names];
 };
 
-/** A plugin's headers with the person's values in. Undefined while one of them has none. */
 export const filled = (
   headers: Record<string, string>,
   values: Record<string, string>,

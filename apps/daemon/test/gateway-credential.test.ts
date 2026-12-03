@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmod, readdir, realpath, stat, symlink, writeFile } from "node:fs/promises";
+import { realpath, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type ClientContext, client, methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { NOTIFICATIONS } from "@cycle/protocol";
-import { gatewayPath } from "../src/data-dir.ts";
+import { dbPath, gatewayPath } from "../src/data-dir.ts";
 import { GatewayCredentialStore } from "../src/gateway.ts";
 import { Daemon } from "../src/index.ts";
 import { protectedFiles } from "../src/secrets.ts";
@@ -27,32 +27,34 @@ const input = {
   label: "cycle@local",
 };
 
-test("set writes gateway.json 0600 atomically; an existing wide file is tightened; status drops the token", async () => {
+test("set stores credential in cycle.db (0600) and status drops the token", async () => {
   const store = new GatewayCredentialStore(dir);
   expect(await store.readStatus()).toEqual({ configured: false });
-  await writeFile(gatewayPath(dir), "old", { mode: 0o644 });
-  await chmod(gatewayPath(dir), 0o644);
   await store.set(input);
-  expect((await stat(gatewayPath(dir))).mode & 0o777).toBe(0o600);
-  expect(await readdir(dir)).toEqual(["gateway.json"]);
+  expect((await stat(dbPath(dir))).mode & 0o777).toBe(0o600);
   const status = await store.readStatus();
   expect(status).toMatchObject({ configured: true, userId: "u1", label: "cycle@local" });
   expect(JSON.stringify(status)).not.toContain(TOKEN);
   expect(status).not.toHaveProperty("token");
   expect((await store.readCredential())?.token).toBe(TOKEN);
-  expect(JSON.parse(await Bun.file(gatewayPath(dir)).text()).version).toBe(1);
 });
 
-test("a wide file is tightened on read; a corrupt one is not configured and not echoed", async () => {
-  const store = new GatewayCredentialStore(dir);
-  await store.set(input);
-  await chmod(gatewayPath(dir), 0o644);
-  await store.readStatus();
-  expect((await stat(gatewayPath(dir))).mode & 0o777).toBe(0o600);
-  await writeFile(gatewayPath(dir), `{"token": "${TOKEN}" oops`);
-  expect(await store.readStatus()).toEqual({ configured: false });
-  await writeFile(gatewayPath(dir), JSON.stringify({ version: 2, ...input }));
-  expect(await store.readStatus()).toEqual({ configured: false });
+test("legacy gateway.json migrates when valid and is ignored when corrupt or wrong version", async () => {
+  const validDir = join(dir, "valid");
+  await Bun.write(
+    gatewayPath(validDir),
+    JSON.stringify({ version: 1, ...input, updatedAt: "2026-11-18T00:00:00.000Z" }),
+  );
+  const migrated = new GatewayCredentialStore(validDir);
+  expect((await migrated.readCredential())?.token).toBe(TOKEN);
+
+  const bad1 = join(dir, "bad1");
+  await Bun.write(gatewayPath(bad1), `{"token": "${TOKEN}" oops`);
+  expect(await new GatewayCredentialStore(bad1).readStatus()).toEqual({ configured: false });
+
+  const bad2 = join(dir, "bad2");
+  await Bun.write(gatewayPath(bad2), JSON.stringify({ version: 2, ...input }));
+  expect(await new GatewayCredentialStore(bad2).readStatus()).toEqual({ configured: false });
 });
 
 test("clear removes the file and is idempotent", async () => {
@@ -118,13 +120,13 @@ test("onChange notifies listeners after set and clear, and unsubscribe stops not
   await store.set(input);
   expect(first).toEqual(["set"]);
   expect(second).toEqual(["set"]);
-  expect(await Bun.file(gatewayPath(dir)).exists()).toBe(true);
+  expect((await store.readStatus()).configured).toBe(true);
 
   unsub();
   await store.clear();
   expect(first).toEqual(["set"]);
   expect(second).toEqual(["set", "clear"]);
-  expect(await Bun.file(gatewayPath(dir)).exists()).toBe(false);
+  expect((await store.readStatus()).configured).toBe(false);
 });
 
 test("over L1: daemon shares one GatewayCredentialStore so gateway set/clear drives TeamProvider and auth_needed", async () => {

@@ -1,6 +1,3 @@
-// Comments on a session's documents (docs/protocol.md §8 "文档批注"): reading a document with its comments, and giving a
-// comment to the session's agent. What the agent says in answer is written back where the comment is when its turn ends
-// (`Daemon.#finishDoc`), so a client that has closed by then loses nothing.
 import type { AgentApp, ContentBlock } from "@agentclientprotocol/sdk/experimental/v2";
 import { DOC_CHANGED, docComment, docRead, QUEUE_LIMIT } from "@cycle/protocol";
 import { docPrompt } from "../doc-prompt.ts";
@@ -14,7 +11,6 @@ export const registerDoc = (app: AgentApp, core: Core): void => {
   cycle(docComment, async (params) => {
     const session = await core.session(params.sessionId);
     if (session.historyError !== undefined) throw logUnavailable(session.id, session.historyError);
-    // Before anything is written: a comment that could not be given to the agent would stay with no answer coming.
     if ((session.busy() || core.draining()) && session.queue.length >= QUEUE_LIMIT)
       throw queueFull(session.id, QUEUE_LIMIT);
     const cwd = core.cwdOf(session.id);
@@ -42,10 +38,8 @@ export const registerDoc = (app: AgentApp, core: Core): void => {
         doc: { path: params.path, commentId, intent: params.intent },
       });
     } catch (error) {
-      // The prompt that failed on its way to the agent has said so on the document already.
       if (typeof error === "object" && error !== null && core.turns.docFailures.has(error))
         throw error;
-      // It is on the document but never reached the agent: say so there, and tell the one who asked.
       await core.docs
         .reply(cwd, params.path, commentId, {
           text: "This could not be given to the agent. Ask again.",

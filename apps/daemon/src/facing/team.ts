@@ -1,4 +1,3 @@
-// The team models (docs/protocol.md §10): status and catalog refresh backed by `gateway.json`. No answer holds the token.
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import { teamRefresh, teamStatus } from "@cycle/protocol";
 import { INVALID_PARAMS, RpcError } from "../errors.ts";

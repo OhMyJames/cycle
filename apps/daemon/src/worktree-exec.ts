@@ -1,7 +1,3 @@
-// Controlled worktree execution primitives (docs/protocol.md §19, CYC-594):
-// - `_cycle/worktree/verify`: allowlisted command execution in an isolated temporary HOME with shared caches
-// - `_cycle/worktree/git`: credential-free, GIT_SAFE-hardened git queries, maintenance, merge helpers & bundle sync
-// - `_cycle/worktree/context`: scoped read-only context file staging/cleanup and worktree-confined file checks
 import { randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import {
@@ -47,10 +43,6 @@ const MAX_VERIFY_OUTPUT = 200_000;
 const MAX_GIT_OUTPUT = 8 * 1024 * 1024;
 const KILL_GRACE_MS = 500;
 
-/**
- * Hardened git flags matching Loop's `GIT_SAFE` (CYC-318, CYC-478): neutralize repo hooks, fsmonitor, custom ssh,
- * credential helpers, askpass, pager, and `ext::` transports. Diff calls also pass `--no-ext-diff --no-textconv`.
- */
 const GIT_SAFE = [
   "--no-pager",
   "-c",
@@ -242,10 +234,6 @@ type TrackedProc = {
   done: Promise<void>;
 };
 
-/**
- * Tracks live worktree-exec process groups (`_cycle/worktree/verify` and `_cycle/worktree/git`) so daemon idle/update
- * checks wait for them, and client disconnect or daemon shutdown reaps their process groups cleanly.
- */
 export class WorktreeExecTracker {
   readonly #now: () => number;
   readonly #onSettled: (() => void) | undefined;
@@ -373,9 +361,7 @@ const readStream = async (
       push(decoder.decode(chunk, { stream: true }));
     }
     push(decoder.decode());
-  } catch {
-    // Stream aborted when process group was reaped; keep whatever was already read.
-  }
+  } catch {}
 };
 
 const killGroup = (
@@ -387,9 +373,7 @@ const killGroup = (
   } catch {
     try {
       proc.kill(signal);
-    } catch {
-      // Process already exited.
-    }
+    } catch {}
   }
 };
 
@@ -474,7 +458,6 @@ const spawnIsolated = async (
     if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
     if (abortForceTimer !== undefined) clearTimeout(abortForceTimer);
     if (timedOut || aborted) {
-      // Ensure any lingering grandchildren in the process group are gone immediately.
       reapGroup();
       if (aborted) {
         void reading.catch(() => undefined);
@@ -484,8 +467,6 @@ const spawnIsolated = async (
         );
       }
     } else {
-      // A grandchild that outlives the command may hold stdout/stderr open: wait briefly for buffered output, then
-      // reap the process group only if streams are still open (avoiding signaling a recycled pgid after clean exit).
       let readingDone = false;
       await Promise.race([
         reading.then(() => {
@@ -580,7 +561,6 @@ const realDirectory = async (raw: string, missingReason: WorktreeExecReason): Pr
   return real;
 };
 
-/** Resolves a repository's main checkout root and verifies `repoRoot` points at it. */
 const resolveRepoRoot = async (dataDir: string, repoRoot: string): Promise<string> => {
   const real = await realDirectory(repoRoot, "not_a_repository");
   const listed = await runHardenedGit(dataDir, real, ["worktree", "list", "--porcelain"]);
@@ -598,10 +578,6 @@ const resolveRepoRoot = async (dataDir: string, repoRoot: string): Promise<strin
 
 type ManagedWorktree = { root: string; path: string; branch?: string };
 
-/**
- * Resolves `cwd` and verifies it is a registered git worktree strictly inside `<mainRoot>/.agents/worktree/`,
- * never the main checkout and never outside the managed worktree directory.
- */
 const resolveManagedWorktree = async (dataDir: string, cwd: string): Promise<ManagedWorktree> => {
   const realCwd = await realDirectory(cwd, "not_a_worktree");
   const listed = await runHardenedGit(dataDir, realCwd, ["worktree", "list", "--porcelain"]);
@@ -642,7 +618,6 @@ const resolveManagedWorktree = async (dataDir: string, cwd: string): Promise<Man
   };
 };
 
-/** Resolves a path that may not exist on disk by resolving its deepest existing ancestor via `realpath`. */
 const resolveWithExistingAncestor = async (raw: string): Promise<string> => {
   const abs = resolve(raw);
   const tail: string[] = [];
@@ -660,10 +635,6 @@ const resolveWithExistingAncestor = async (raw: string): Promise<string> => {
   }
 };
 
-/**
- * Verifies a worktree-relative file stays inside `worktreeReal` lexically and (when present) via `realpath`,
- * rejecting symlinks that escape the worktree.
- */
 const assertConfinedFile = async (
   worktreeReal: string,
   relPath: string,
@@ -684,7 +655,6 @@ const assertConfinedFile = async (
     if (error instanceof RpcError) throw error;
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
-      // Reject dangling symlinks that might point outside the worktree.
       const link = await lstat(candidate).catch(() => undefined);
       if (link?.isSymbolicLink()) {
         throw execError("invalid_path", `Symlink cannot be resolved inside worktree: ${relPath}`);
@@ -692,7 +662,6 @@ const assertConfinedFile = async (
       if (options.requireExisting) {
         throw execError("not_found", `File not found: ${relPath}`);
       }
-      // Also check that no ancestor directory escapes the worktree via symlink.
       const resolvedAncestor = await resolveWithExistingAncestor(candidate);
       if (!within(resolvedAncestor, worktreeReal)) {
         throw execError("invalid_path", `Parent path escapes worktree via symlink: ${relPath}`);
@@ -702,8 +671,6 @@ const assertConfinedFile = async (
     throw execError("invalid_path", `Path cannot be inspected: ${relPath}`);
   }
 };
-
-// ---- Git config tamper inspection (matches cloud/loop/src/ports/git.ts `inspectGitConfig`) ----
 
 const stripUnquotedComment = (raw: string): string => {
   let inQuotes = false;
@@ -871,7 +838,6 @@ const assertCleanRepoConfig = async (wt: ManagedWorktree): Promise<void> => {
   await assertCleanWorktreeConfig(wt.path);
 };
 
-// Per-repo serialization for bundle imports to prevent concurrent ref-update races.
 const repoLocks = new Map<string, Promise<void>>();
 const withRepoLock = async <T>(repoRoot: string, fn: () => Promise<T>): Promise<T> => {
   const prev = repoLocks.get(repoRoot) ?? Promise.resolve();
@@ -889,8 +855,6 @@ const withRepoLock = async <T>(repoRoot: string, fn: () => Promise<T>): Promise<
     if (repoLocks.get(repoRoot) === chained) repoLocks.delete(repoRoot);
   }
 };
-
-// ---- `_cycle/worktree/verify` ----
 
 export const runWorktreeVerify = async (
   dataDir: string,
@@ -925,8 +889,6 @@ export const runWorktreeVerify = async (
     timedOut: res.timedOut,
   };
 };
-
-// ---- `_cycle/worktree/git` ----
 
 const doneOf = <Op extends string>(
   op: Op,
@@ -1079,7 +1041,6 @@ export const runWorktreeGit = async (
           `Worktree ${params.worktree} is outside the managed .agents/worktree directory`,
         );
       }
-      // Confine branch deletions strictly to this worktree's own checked-out branch or its exact `worktree-<relPath>` branch.
       const listed = await git(root, ["worktree", "list", "--porcelain"]);
       let worktreeBranch: string | undefined;
       if (listed.code === 0) {
@@ -1150,7 +1111,6 @@ export const runWorktreeGit = async (
       break;
   }
 
-  // All remaining ops target a managed worktree; verify main + worktree git config before touching the worktree or index.
   const wt = await resolveManagedWorktree(dataDir, params.cwd);
   await assertCleanRepoConfig(wt);
 
@@ -1334,7 +1294,6 @@ export const runWorktreeGit = async (
         if (!within(candidate, wt.path) || candidate === wt.path) {
           throw execError("invalid_path", `Directory escapes worktree: ${dir}`);
         }
-        // Reject symlinks on the target or any parent component escaping the worktree.
         const linkInfo = await lstat(candidate).catch(() => undefined);
         if (linkInfo?.isSymbolicLink()) {
           throw execError("invalid_path", `Refusing to remove symlinked node_modules: ${dir}`);
@@ -1360,7 +1319,6 @@ export const runWorktreeGit = async (
       }
       try {
         for (const item of targets) {
-          // Re-verify parent & target identity immediately before rm to narrow TOCTOU symlink swaps.
           const curTarget = await lstat(item.target).catch(() => undefined);
           if (curTarget === undefined) continue;
           if (
@@ -1572,8 +1530,6 @@ export const runWorktreeGit = async (
     }
   }
 };
-
-// ---- `_cycle/worktree/context` ----
 
 export const runWorktreeContext = async (
   dataDir: string,

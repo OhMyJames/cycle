@@ -6,17 +6,12 @@ export type FileEntry = { path: string; kind: "file" | "folder" };
 
 export type FileSearch = { entries: FileEntry[]; truncated: boolean };
 
-/** What a search may spend (docs/protocol.md §8): a tree of any size is asked a question, not read whole. */
 export const FILE_SEARCH_LIMITS = { entries: 50_000, ms: 2_000, results: 50 } as const;
 
 const SKIPPED = new Set([".git", "node_modules"]);
 
 const nameOf = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
 
-/**
- * How well a path matches, lower first, or undefined for none: its name starting with the query, its name holding it,
- * then its path holding it. A query with a `/` is looked for in the path only. Case does not matter.
- */
 export const rank = (path: string, query: string): number | undefined => {
   const lower = path.toLowerCase();
   if (query.includes("/")) return lower.includes(query) ? 2 : undefined;
@@ -26,12 +21,6 @@ export const rank = (path: string, query: string): number | undefined => {
   return lower.includes(query) ? 2 : undefined;
 };
 
-/**
- * The files and folders under `cwd` that fit `query`, best first. Paths only, never contents. Everything found is under
- * the real path of `cwd`: symbolic links are neither followed nor listed, so no path can lead out of it. `.git` and
- * `node_modules` are not entered, and a name that starts with a dot is shown only to a query that has a dot in it. A
- * directory that cannot be read is skipped. A `cwd` that is not there has nothing in it.
- */
 export const searchFiles = async (
   cwd: string,
   rawQuery: string,
@@ -51,7 +40,6 @@ export const searchFiles = async (
   const found: { entry: FileEntry; rank: number }[] = [];
   let seen = 0;
   let truncated = false;
-  // Breadth first, so that what is near the top is found before the budget runs out in the depths.
   let level = [root];
   walk: while (level.length > 0) {
     const next: string[] = [];
@@ -62,8 +50,6 @@ export const searchFiles = async (
       }
       let items: import("node:fs").Dirent[];
       try {
-        // A directory listed earlier may have been swapped for a link since (the agent runs commands here): it is
-        // looked at again, and only a place that is still inside the folder is read.
         const here = await realpath(dir);
         if (!within(here, root)) continue;
         items = await readdir(here, { withFileTypes: true });
@@ -83,9 +69,7 @@ export const searchFiles = async (
         }
         const full = join(dir, item.name);
         const path = relative(root, full).split(sep).join("/");
-        // Defensive: a name cannot lead out of the root, but nothing here relies on that alone.
         if (path === "" || path.startsWith("../") || path === "..") continue;
-        // With nothing typed only the top is shown, so there is nothing to look for below it.
         if (isDir && query !== "") next.push(full);
         if (query === "") {
           if (!path.includes("/"))

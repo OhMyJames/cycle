@@ -1,4 +1,3 @@
-// Connectors (docs/protocol.md §14): the MCP servers Cycle keeps for every session, and signing in to them.
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import {
   connectorsAdd,

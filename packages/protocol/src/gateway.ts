@@ -2,14 +2,8 @@ import { z } from "zod";
 import { cycleMethod } from "./method.ts";
 import { DoneSchema } from "./methods.ts";
 
-/**
- * The cloud gateway credential (docs/protocol.md §18): the `cyc_gw_` token the desktop mints at `cloud/gateway` and
- * hands to each daemon. It goes in and never comes out: `status` says whether one is kept, never the token.
- */
-
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-/** https, or http to a loopback address; no query or fragment; no trailing slash. */
 export const GatewayBaseUrlSchema = z
   .string()
   .min(1)
@@ -28,7 +22,6 @@ export const GatewayBaseUrlSchema = z
 
 export const GATEWAY_TOKEN_PREFIX = "cyc_gw_";
 
-/** One line, `cyc_gw_` first. */
 export const GatewayTokenSchema = z
   .string()
   .min(8)
@@ -60,8 +53,6 @@ export const gatewayStatus = cycleMethod(
   GatewayStatusResultSchema,
 );
 
-/** Keeps the credential (replaces any); the daemon writes it to `gateway.json`, mode 0600. */
 export const gatewaySet = cycleMethod("_cycle/gateway/set", GatewaySetParamsSchema, DoneSchema);
 
-/** Removes the credential; none kept is already removed. */
 export const gatewayClear = cycleMethod("_cycle/gateway/clear", z.object({}), DoneSchema);

@@ -34,10 +34,8 @@ export type AgentAuthProbeResult = {
   state: AgentAuthState;
   unknownReason?: AgentAuthUnknownReason;
   method: AgentAuthMethod;
-  /** Env variable name from config.json `env` or `allowEnv` overriding subscription auth, never its value. */
   viaEnv?: string;
   account?: AgentAccountInfo;
-  /** Fresh plan usage fetched during this probe (e.g. Codex `account/rateLimits/read`). */
   planUsage?: PlanUsage;
 };
 
@@ -48,7 +46,6 @@ export type AgentEnvironmentDetails = {
   envNames: string[];
 };
 
-/** Structured error thrown by an agent auth driver; maps cleanly to `-32021` + fixed `data.reason`. */
 export class AgentAuthDriverError extends Error {
   readonly reason: AgentAuthFailureReason;
   constructor(reason: AgentAuthFailureReason, message?: string) {
@@ -64,24 +61,18 @@ export type AgentAuthFlowHandle = {
   authorizationUrl?: string | undefined;
   verificationUrl?: string | undefined;
   userCode?: string | undefined;
-  /** Resolves when the underlying login process/RPC completes or fails. */
   completed: Promise<AgentAuthFlowOutcome>;
-  /** Submit a short-lived one-time code for `"code"` mode (memory-only, never persisted/logged). */
   submit?: (code: string) => Promise<AgentAuthFlowOutcome>;
-  /** Terminate subprocess / cancel remote login cleanly. Must be idempotent and never throw. */
   cancel: () => Promise<void> | void;
 };
 
 export type AgentAuthDriver = {
-  /** `signal` aborts a start still waiting for its URL: the child is killed at once, and the start rejects. */
   start: (mode: AgentAuthMode, signal?: AbortSignal) => Promise<AgentAuthFlowHandle>;
   logout?: () => Promise<void>;
-  /** Clear any short-TTL in-memory auth probe cache (e.g. agy 45s cache). */
   invalidateCache?: () => void;
 };
 
 export type AgentSetupProvider = {
-  /** `forceRefresh` re-runs the `--version` probe instead of using its cache. */
   probeBinary: (options?: {
     forceRefresh?: boolean;
   }) => Promise<AgentBinaryStatus> | AgentBinaryStatus;
@@ -94,24 +85,15 @@ export type AgentSetupProvider = {
   canRefreshUsage: boolean;
   loginCommand: string;
   diagnostics: () => AgentEnvironmentDetails;
-  /** Closed v1 runtime property schema enforced by the daemon on `_cycle/agent_setup/set_runtime`. */
   runtimeSchema?: Record<string, RuntimeProperty>;
   runtimeSnapshot: (settings?: AgentRuntimeSettingsReader) => AgentRuntimeSnapshot;
-  /** Optional interactive login/logout driver (Phase 3). */
   authDriver?: AgentAuthDriver;
 };
 
-/** How long a stopped subprocess gets between `SIGTERM` and `SIGKILL`. */
 const KILL_GRACE_MS = 500;
-/** How long output is still read after the command itself has exited (a grandchild may hold the pipes). */
 const OUTPUT_DRAIN_MS = 250;
-/** Captured output beyond this is dropped: a probe's answer is short. */
 const MAX_OUTPUT_CHARS = 1_000_000;
 
-/**
- * Signal a setup subprocess and everything it started. Every setup subprocess is spawned `detached` (its own process
- * group, see `Bun.spawn`), so the group id is its pid; when the group is already gone, the child itself is signalled.
- */
 const signalGroup = (
   proc: { pid: number; kill: (signal?: number | NodeJS.Signals) => void },
   signal: NodeJS.Signals,
@@ -119,17 +101,12 @@ const signalGroup = (
   try {
     process.kill(-proc.pid, signal);
     return;
-  } catch {
-    // no such group: fall back to the child alone
-  }
+  } catch {}
   try {
     proc.kill(signal);
-  } catch {
-    // already exited
-  }
+  } catch {}
 };
 
-/** Whether `promise` settles within `ms` (its outcome is not looked at). Never leaves a timer behind. */
 const settlesWithin = async (promise: Promise<unknown>, ms: number): Promise<boolean> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<false>((resolve) => {
@@ -148,17 +125,12 @@ const settlesWithin = async (promise: Promise<unknown>, ms: number): Promise<boo
   }
 };
 
-/**
- * Stops a setup subprocess and its process group: `SIGTERM`, then `SIGKILL` after `graceMs`, and waits for the child's
- * exit (bounded: a child that ignores even `SIGKILL` does not hang the caller).
- */
 export const terminateProcess = async (
   proc: ReturnType<typeof Bun.spawn>,
   graceMs = KILL_GRACE_MS,
 ): Promise<void> => {
   signalGroup(proc, "SIGTERM");
   if (await settlesWithin(proc.exited, graceMs)) {
-    // The child is gone; anything it left in its group is not kept either.
     signalGroup(proc, "SIGKILL");
     return;
   }
@@ -175,7 +147,6 @@ export const isExecutable = (path: string): boolean => {
   }
 };
 
-/** Reads a stream to text in the background; `cancel()` stops it, keeping what was read. */
 const collectText = (stream: ReadableStream<Uint8Array>) => {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -188,9 +159,7 @@ const collectText = (stream: ReadableStream<Uint8Array>) => {
         if (text.length < MAX_OUTPUT_CHARS) text += decoder.decode(chunk.value, { stream: true });
       }
       text += decoder.decode();
-    } catch {
-      // cancelled
-    }
+    } catch {}
   })();
   return {
     done,
@@ -199,11 +168,6 @@ const collectText = (stream: ReadableStream<Uint8Array>) => {
   };
 };
 
-/**
- * Run a subprocess with an explicit isolated environment (never inherits `process.env`) and a hard timeout that bounds
- * the whole call: the command's exit, and its output. A grandchild that keeps the pipes open (agy starts a language
- * server) is given a short drain, then its process group is killed and the readers are cancelled.
- */
 export const runIsolatedCommand: AgentSetupRunCommand = async (command, { env, timeoutMs }) => {
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
@@ -238,10 +202,6 @@ export const runIsolatedCommand: AgentSetupRunCommand = async (command, { env, t
   return { exitCode: proc.exitCode, stdout: stdout.text(), stderr: stderr.text(), timedOut };
 };
 
-/**
- * The one rule every agent's `--version` output is read with (Claude, Codex, agy, the setup page and agy's
- * `available()` alike): the first `x.y.z[-pre]` anywhere, else the first non-empty line.
- */
 export const extractVersion = (raw: string): string | undefined => {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
@@ -252,13 +212,11 @@ export const extractVersion = (raw: string): string | undefined => {
 };
 
 const VERSION_TIMEOUT_MS = 3000;
-/** A failed `--version` (timeout, crash, unreadable output) is remembered this long, a good one until the file changes. */
 export const VERSION_FAILURE_TTL_MS = 5000;
 
 const versionCache = new Map<string, { version: string | undefined; at: number }>();
 const versionInFlight = new Map<string, Promise<string | undefined>>();
 
-/** The cache key: the file and what it is now, so an upgrade in place is probed again. */
 const versionKey = (executable: string): string | undefined => {
   try {
     const st = statSync(executable);
@@ -268,10 +226,6 @@ const versionKey = (executable: string): string | undefined => {
   }
 };
 
-/**
- * What is known of `executable --version` without running anything: `{ version }` (version `undefined` for a recent
- * failure), or `undefined` when nothing is known.
- */
 export const cachedBinaryVersion = (
   executable: string,
   now: number = Date.now(),
@@ -284,10 +238,6 @@ export const cachedBinaryVersion = (
   return { version: hit.version };
 };
 
-/**
- * `executable --version`, shared by every caller: one subprocess at a time per binary (concurrent callers share it),
- * a good answer cached until the file changes, a failure for `VERSION_FAILURE_TTL_MS`; `forceRefresh` skips the cache.
- */
 export const probeBinaryVersion = (
   executable: string,
   env: Record<string, string>,
@@ -322,7 +272,6 @@ export const probeBinaryVersion = (
   return probe;
 };
 
-/** The environment every setup subprocess gets: `PATH`, and the agent's own isolated environment. */
 export const isolatedEnv =
   (inherited: Record<string, string | undefined>, env: () => Record<string, string>) =>
   (): Record<string, string> => ({
@@ -330,19 +279,15 @@ export const isolatedEnv =
     ...env(),
   });
 
-/** Create an agent's private directory if it is missing; the agent reports it if it cannot be. */
 export const ensurePrivateDir = (dir: string | undefined): void => {
   if (!dir) return;
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-  } catch {
-    // let the agent report an unwritable directory
-  }
+  } catch {}
 };
 
 export type LocateBinary = () => { source: AgentBinarySource; path?: string };
 
-/** `probeBinary` for a provider: where the binary is, its version, and (with `minVersion`) whether it is new enough. */
 export const binaryProber =
   (
     locate: LocateBinary,
@@ -369,15 +314,8 @@ export const binaryProber =
     return { ...at, version, ...min };
   };
 
-/** How long a definitive Claude / Codex account answer is reused (agy's own default is longer, its probe is slower). */
 export const AUTH_CACHE_TTL_MS = 10_000;
 
-/**
- * One agent's account reads: a definitive answer (`signed_in` / `signed_out`) is reused for `ttlMs`, and reads that
- * overlap share one probe (every `_cycle/agent_setup_changed` makes every client read at once). `forceRefresh` skips the
- * cached answer; `refreshUsage` needs a probe that fetched usage. `invalidate()` (sign-in, sign-out) drops both the
- * cached answer and any probe already running, whose answer may predate the change.
- */
 export const authCache = (ttlMs: number, now: () => number) => {
   let cached: { at: number; result: AgentAuthProbeResult } | undefined;
   let inFlight: { gen: number; usage: boolean; promise: Promise<AgentAuthProbeResult> } | undefined;
@@ -407,7 +345,6 @@ export const authCache = (ttlMs: number, now: () => number) => {
           (result) => {
             if (gen === startedGen) {
               if (result.state === "signed_in" || result.state === "signed_out") {
-                // Usage is reported once, when it is fetched: a cached answer does not repeat it.
                 const { planUsage: _planUsage, ...rest } = result;
                 cached = { at: now(), result: rest };
               } else {
@@ -437,16 +374,11 @@ export const authCache = (ttlMs: number, now: () => number) => {
 const shellArg = (word: string): string =>
   /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
 
-/**
- * The copyable sign-in fallback: `cycle login <agent>`, with `--data-dir` (a Cycle option, so before the command) when
- * the daemon keeps its data anywhere but the default `~/.cycle`, so the command signs in to the same place.
- */
 export const loginCommandFor = (agent: string, dataDir: string): string =>
   resolve(dataDir) === resolve(join(homedir(), ".cycle"))
     ? `cycle login ${agent}`
     : `cycle --data-dir ${shellArg(dataDir)} login ${agent}`;
 
-/** Where an agent's state lives as its environment says (config.json `env` may override the default). */
 export const dataDirDiagnostics = (
   resolved: string | undefined,
   fallback: string,
@@ -455,10 +387,6 @@ export const dataDirDiagnostics = (
   return { dataDir, customDataDir: resolve(dataDir) !== resolve(fallback) };
 };
 
-/**
- * Detect whether `config.json` `env` or `allowEnv` (present in `inherited`) sets one of an agent's auth override
- * env variables. Returns ONLY the variable name, never its value.
- */
 export const detectViaEnv = (
   candidates: readonly string[],
   configEnv: Record<string, string>,
@@ -500,7 +428,6 @@ const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*
 const INVALID_CODE_RE =
   /invalid[_ -]?code|invalid[_ -]?grant|incorrect code|expired code|code.*(?:invalid|expired|rejected)/i;
 
-/** A one-time code is one line of printable text: anything else could answer more than the code prompt. */
 const hasControlChar = (text: string): boolean => {
   for (const ch of text) {
     const code = ch.codePointAt(0) ?? 0;
@@ -509,10 +436,8 @@ const hasControlChar = (text: string): boolean => {
   return false;
 };
 
-/** Strips ANSI sequences and extracts the first complete authorization URL matching `pattern`. */
 export const extractAuthUrl = (text: string, pattern: RegExp): string | undefined => {
   const clean = text.replace(ANSI_ESCAPE_RE, "");
-  // Only match URLs followed by whitespace or newline so we don't capture a half-streamed chunk.
   const match = clean.match(new RegExp(`(${pattern.source})(?=[\\s\\r\\n])`));
   if (!match?.[1]) return undefined;
   return match[1].replace(/[.,;)]+$/, "");
@@ -531,13 +456,6 @@ export type StartCliCodeAuth = (options: CliCodeAuthOptions) => Promise<AgentAut
 
 const noopBrowser = (): string => (existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true");
 
-/**
- * Drives a non-TTY hosted-callback CLI login (`claude auth login --claudeai` or `agy acp --login`):
- * - Sets `BROWSER=/usr/bin/true` so the CLI never silently launches a browser on the daemon host.
- * - Extracts the authorization URL from stdout/stderr (stripping ANSI).
- * - Writes the user's one-time code to stdin in memory on `submit(code)` (never persisted or logged).
- * - Cleans up via `SIGTERM` + 500ms grace `SIGKILL` on `cancel()`.
- */
 export const startCliCodeAuth: StartCliCodeAuth = async ({
   command,
   env,
@@ -566,7 +484,6 @@ export const startCliCodeAuth: StartCliCodeAuth = async ({
   const errReader = stderr.getReader();
 
   let combined = "";
-  // Only what the CLI says after the code is written can say the code was wrong (not, say, a URL's `code=` before it).
   let afterSubmit: string | undefined;
   let cancelled = false;
   let settled = false;
@@ -600,19 +517,13 @@ export const startCliCodeAuth: StartCliCodeAuth = async ({
     killPromise ??= (async () => {
       try {
         stdin.end();
-      } catch {
-        // ignore
-      }
+      } catch {}
       try {
         await outReader.cancel();
-      } catch {
-        // ignore
-      }
+      } catch {}
       try {
         await errReader.cancel();
-      } catch {
-        // ignore
-      }
+      } catch {}
       await terminateProcess(proc);
     })();
     return killPromise;
@@ -641,9 +552,7 @@ export const startCliCodeAuth: StartCliCodeAuth = async ({
       }
       const tail = decoder.decode();
       if (tail) onChunk(tail);
-    } catch {
-      // cancelled
-    }
+    } catch {}
   };
 
   const outDone = pump(outReader);
@@ -652,7 +561,6 @@ export const startCliCodeAuth: StartCliCodeAuth = async ({
   void proc.exited.then(async (exitCode) => {
     await Promise.allSettled([outDone, errDone]);
     if (!urlSettled) {
-      // Final check with trailing newline in case URL was at EOF without trailing space.
       const atEof = extractAuthUrl(`${combined}\n`, urlPattern);
       if (atEof !== undefined) {
         resolveUrl(atEof);
@@ -743,7 +651,6 @@ export const startCliCodeAuth: StartCliCodeAuth = async ({
 
 export type RpcMessage = Record<string, unknown>;
 
-/** Why a request to a short-lived JSON-RPC child got no answer. */
 export class RpcChildError extends Error {
   readonly kind: "timeout" | "exited";
   constructor(kind: "timeout" | "exited", message: string) {
@@ -754,20 +661,13 @@ export class RpcChildError extends Error {
 }
 
 export type RpcChild = {
-  /** Resolves with the whole response message (`result` or `error`); rejects with `RpcChildError`. */
   request: (method: string, params: unknown, timeoutMs: number) => Promise<RpcMessage>;
   notify: (method: string, params: unknown) => void;
-  /** Resolves when the child's stdout ends (it exited, or `close()` was called). */
   ended: Promise<void>;
-  /** End stdin, stop reading, and stop the child's process group. Idempotent. */
   close: () => Promise<void>;
   isClosing: () => boolean;
 };
 
-/**
- * A short-lived NDJSON JSON-RPC child (`codex app-server`, `agy acp`) on stdio, in its own process group: requests with
- * their own deadline, notifications to `onNotification`, other output ignored. Throws if it cannot be spawned.
- */
 export const startRpcChild = (
   command: string[],
   env: Record<string, string>,
@@ -810,7 +710,7 @@ export const startRpcChild = (
           try {
             message = JSON.parse(line) as RpcMessage;
           } catch {
-            continue; // non-JSON chatter
+            continue;
           }
           if (typeof message.id === "number" && pending.has(message.id)) {
             const waiter = pending.get(message.id);
@@ -822,7 +722,6 @@ export const startRpcChild = (
         }
       }
     } catch {
-      // cancelled
     } finally {
       ended = true;
       for (const waiter of pending.values()) {
@@ -866,18 +765,14 @@ export const startRpcChild = (
     notify: (method, params) => {
       try {
         send({ jsonrpc: "2.0", method, params });
-      } catch {
-        // the process is gone; the next request says so
-      }
+      } catch {}
     },
     ended: endedPromise,
     close: () => {
       closing ??= (async () => {
         try {
           stdin.end();
-        } catch {
-          // ignore
-        }
+        } catch {}
         await reader.cancel().catch(() => {});
         await terminateProcess(proc);
       })();
@@ -887,7 +782,6 @@ export const startRpcChild = (
   };
 };
 
-/** A request whose error answer, timeout or missing answer is the driver error the auth manager reports. */
 export const driverCall = async (
   child: RpcChild,
   method: string,
@@ -909,7 +803,6 @@ export const driverCall = async (
   return reply.result;
 };
 
-/** Milliseconds left until a deadline `timeoutMs` from now (at least 1). */
 export const deadlineIn = (timeoutMs: number) => {
   const deadline = Date.now() + timeoutMs;
   return () => Math.max(1, deadline - Date.now());

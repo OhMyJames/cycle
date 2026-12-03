@@ -24,7 +24,6 @@ const decode = (cursor: string): SessionPosition => {
   throw new RpcError(INVALID_PARAMS, "Invalid session list cursor");
 };
 
-/** Bound the number of logs opened even when every row in this page turns out to be hidden. */
 export const sessionPage = (
   index: SessionIndex,
   params: { cwd?: string | null; cursor?: string | null; _meta?: Record<string, unknown> | null },

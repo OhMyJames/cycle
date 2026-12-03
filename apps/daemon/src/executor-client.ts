@@ -1,6 +1,3 @@
-// Outbound WebSocket executor client (docs/protocol.md §20, CYC-595): connects a resident daemon to
-// `WSS <gatewayUrl>/loop/executor` using a `loop:executor` token, bridges NDJSON L1 traffic into
-// `daemon.acceptExecutor`, reconnects with exponential backoff, and coordinates with self-update draining.
 import { readFile } from "node:fs/promises";
 import { ndJsonStream, type Stream } from "@agentclientprotocol/sdk/experimental/v2";
 import { GatewayTokenSchema } from "@cycle/protocol";
@@ -14,7 +11,6 @@ const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const DEFAULT_STABLE_RESET_MS = 10_000;
 const EXECUTOR_REVOKED_CLOSE_CODE = 4001;
 
-/** Converts a validated gateway HTTP(S) base URL to its `ws(s)://.../loop/executor` endpoint. */
 export const executorWsUrl = (gatewayUrl: string): string => {
   const base = gatewayUrl.replace(/\/+$/, "");
   const wsBase = base.startsWith("https://")
@@ -25,10 +21,6 @@ export const executorWsUrl = (gatewayUrl: string): string => {
   return `${wsBase}/loop/executor`;
 };
 
-/**
- * Reads the executor token from `config.token` or `config.tokenFile` (default `<dataDir>/executor.token`).
- * Tightens file mode to `0600` before reading. Never logs or includes the token value in errors.
- */
 export const readExecutorToken = async (
   dataDir: string,
   config: ExecutorConfig,
@@ -52,7 +44,6 @@ export const readExecutorToken = async (
   return parsed.data;
 };
 
-/** Bridges an open WebSocket to an ACP NDJSON `Stream`. */
 export const webSocketStream = (ws: WebSocket): Stream => {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -132,15 +123,9 @@ export type ExecutorClientOptions = {
   log?: Logger;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
-  /** Minimum open duration (without `initialize`) before reconnect backoff resets. */
   stableResetMs?: number;
 };
 
-/**
- * Maintains the daemon's outbound WebSocket connection to `cloud/gateway`'s `/loop/executor` endpoint.
- * Reconnects with exponential backoff, re-reads `tokenFile` on each attempt, and pauses reconnects
- * while the daemon is draining for a self-update.
- */
 export class ExecutorClient {
   readonly #daemon: Daemon;
   readonly #dataDir: string;
@@ -176,7 +161,6 @@ export class ExecutorClient {
     this.#connectSoon(0);
   }
 
-  /** Coordinates with `SelfUpdate`: pauses reconnects while draining; resumes when draining clears. */
   setDraining(draining: boolean): void {
     this.#draining = draining;
     if (draining) {
@@ -248,7 +232,6 @@ export class ExecutorClient {
     const url = executorWsUrl(this.#config.gatewayUrl);
     let ws: WebSocket;
     try {
-      // Bun's WebSocket supports custom request headers as the second argument.
       ws = new WebSocket(url, {
         headers: { Authorization: `Bearer ${token}` },
       } as unknown as string[]);
@@ -274,8 +257,6 @@ export class ExecutorClient {
         settled = true;
         clearStable();
         if (this.#ws === ws) this.#ws = undefined;
-        // Reset backoff only after `initialize` succeeded or the connection stayed up past `stableResetMs`,
-        // and never when the gateway closed with 4001 (revoked/ineligible).
         if (healthy && code !== EXECUTOR_REVOKED_CLOSE_CODE) {
           this.#backoffMs = this.#initialBackoffMs;
         }
@@ -319,7 +300,6 @@ export class ExecutorClient {
     });
 
     if (closeCode === EXECUTOR_REVOKED_CLOSE_CODE && this.#backoffMs === this.#initialBackoffMs) {
-      // Back off immediately on revocation so a rejected token never loops at the minimum interval.
       this.#backoffMs = Math.min(this.#backoffMs * 2, this.#maxBackoffMs);
     }
     this.#scheduleReconnect();

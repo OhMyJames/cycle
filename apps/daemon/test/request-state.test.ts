@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
-import { Daemon } from "../src/index.ts";
+import { CycleDb, Daemon } from "../src/index.ts";
 import { connectClient, type Seen, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { tempDir } from "./support.ts";
@@ -51,8 +49,9 @@ test("a client attached throughout is told the session waits on the person, and 
   await until(() => answered !== undefined, "the agent to be answered");
   await until(() => snapshots(c.seen).includes("running"), "the state after the answer");
   expect(snapshots(c.seen).slice(before)).toEqual(["requires_action", "running"]);
-  // A snapshot, not a record: the history has no such state.
-  const log = await readFile(join(dir, "sessions", `${sessionId}.jsonl`), "utf8");
+  const db = CycleDb.open(dir);
+  const log = JSON.stringify(db.readRecords(sessionId, 0, 1000));
+  db.close();
   expect(log).not.toContain('"requires_action"');
   await daemon.close();
 });

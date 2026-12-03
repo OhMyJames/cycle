@@ -1,11 +1,9 @@
 import { z } from "zod";
 import { cycleMethod } from "./method.ts";
 
-/** Where the team models of an environment stand. */
 export const TEAM_STATES = ["disconnected", "connecting", "connected", "error"] as const;
 export type TeamState = (typeof TEAM_STATES)[number];
 
-/** Why they are not connected: a fixed word, never an error's text. */
 export const TEAM_REASONS = [
   "unauthorized",
   "account_disabled",
@@ -20,17 +18,12 @@ export const TEAM_REASONS = [
 ] as const;
 export type TeamReason = (typeof TEAM_REASONS)[number];
 
-/** Why the daemon asked the client for fresh gateway auth: fixed words only, never error text. */
 export const GATEWAY_AUTH_NEEDED_REASONS = ["unauthorized", "account_disabled"] as const;
 export type GatewayAuthNeededReason = (typeof GATEWAY_AUTH_NEEDED_REASONS)[number];
 
-/** Which daemon call met the auth failure. */
 export const GATEWAY_AUTH_NEEDED_SOURCES = ["refresh", "inference"] as const;
 export type GatewayAuthNeededSource = (typeof GATEWAY_AUTH_NEEDED_SOURCES)[number];
 
-/**
- * Params of `_cycle/gateway_auth_needed` (docs/protocol.md §10 / §18). Never holds a token, URL, or error message.
- */
 export const GatewayAuthNeededSchema = z.object({
   reason: z.enum(GATEWAY_AUTH_NEEDED_REASONS),
   source: z.enum(GATEWAY_AUTH_NEEDED_SOURCES),
@@ -38,21 +31,16 @@ export const GatewayAuthNeededSchema = z.object({
 export type GatewayAuthNeeded = z.infer<typeof GatewayAuthNeededSchema>;
 
 export const TeamModelSummarySchema = z.object({
-  /** The gateway's own id, such as `magpie/gpt-6.1-sol`. */
   id: z.string(),
-  /** The reference a session uses, such as `team/magpie/gpt-6.1-sol`. */
   ref: z.string(),
   name: z.string(),
-  /** The maker: `openai`, `anthropic`, `deepseek`, `zai`. */
   vendor: z.string(),
-  /** What the maker is called: `OpenAI`, `Anthropic`, `DeepSeek`, `Z.AI`. */
   vendorName: z.string(),
   contextWindow: z.number().int().positive(),
   efforts: z.array(z.string()),
 });
 export type TeamModelSummary = z.infer<typeof TeamModelSummarySchema>;
 
-/** The state of the team models. It never holds the token. */
 export const TeamStatusSchema = z.object({
   state: z.enum(TEAM_STATES),
   sub: z.string().nullable(),
@@ -64,10 +52,8 @@ export const TeamStatusSchema = z.object({
 });
 export type TeamStatus = z.infer<typeof TeamStatusSchema>;
 
-/** Reads the state and the models. The token is never in the answer. */
 export const teamStatus = cycleMethod("_cycle/team/status", z.object({}), TeamStatusSchema);
 
-/** Reads the catalog again with the saved gateway credential; `force` bypasses the cloud gateway's catalog cache. */
 export const teamRefresh = cycleMethod(
   "_cycle/team/refresh",
   z.object({ force: z.boolean().optional() }),

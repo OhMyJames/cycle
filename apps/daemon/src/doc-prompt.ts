@@ -1,6 +1,3 @@
-// What the agent is told about a comment on a document (docs/protocol.md §8 "文档批注"). It reaches the session as the
-// person's own message, so it reads as one: short, in the second person, with the comment as it was written. The agent's
-// last message of the turn is what is kept as the answer, which is why it is asked to make that message the answer.
 import type { DocAnchor, DocIntent } from "@cycle/protocol";
 
 const QUOTE_LINES = 12;

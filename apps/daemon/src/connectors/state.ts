@@ -5,23 +5,12 @@ import type { CatalogEntry, ConnectorCatalog, Credentials, CredentialVault } fro
 
 type Runtime = { state: "needs_auth" } | { state: "error"; reason: ConnectorErrorReason };
 
-/**
- * What the parts of the connector service share: the catalog and the vault, what the last requests learnt of each
- * connector (its status), changes to its credentials one at a time, and who is told when any of it moves.
- */
 export class ConnectorState {
   readonly catalog: ConnectorCatalog;
   readonly vault: CredentialVault;
   readonly #runtime = new Map<string, Runtime>();
-  /**
-   * Each connector's settings, counted: moved on by every change to what its requests are (another address, other
-   * headers or values, another sign-in, switched on again). What a request learns is kept only under the settings it
-   * was sent with, so an answer to the old ones that comes in late does not say anything of the new.
-   */
   readonly #generations = new Map<string, number>();
-  /** The last credential change queued for each connector (see mutate). */
   readonly #locks = new Map<string, Promise<unknown>>();
-  /** Structural catalog+vault edits (update, remove, plugin sync) serialized per connector. */
   readonly #serials = new Map<string, Promise<unknown>>();
   readonly #listeners = new Set<() => void>();
 
@@ -30,7 +19,6 @@ export class ConnectorState {
     this.vault = vault;
   }
 
-  /** Called when a connector is added, changed, removed, or its status moves. */
   onChanged(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
@@ -44,7 +32,6 @@ export class ConnectorState {
     return this.#generations.get(id) ?? 0;
   }
 
-  /** Its settings changed: what was learnt of the old ones is no longer said, nor learnt from a request still out. */
   reset(id: string): void {
     this.#runtime.delete(id);
     this.#generations.set(id, this.generation(id) + 1);
@@ -64,12 +51,6 @@ export class ConnectorState {
     return entry;
   }
 
-  /**
-   * Changes a connector's credentials, one change at a time for each connector, on what the vault
-   * holds at that moment: a refresh or a sign-in that waited on the network never writes back a
-   * snapshot older than a sign-out or an edit made meanwhile. `apply` returns undefined to leave
-   * them as they are. A connector removed meanwhile is not brought back.
-   */
   mutate(
     id: string,
     apply: (current: Credentials, entry: CatalogEntry) => Credentials | undefined,
@@ -91,12 +72,10 @@ export class ConnectorState {
     return run;
   }
 
-  /** Resolves once the credential changes queued for a connector are done: none can write them back after. */
   async settled(id: string): Promise<void> {
     await (this.#locks.get(id) ?? Promise.resolve());
   }
 
-  /** Serializes structural edits (update, remove, plugin sync) for one connector so none interleave or resurrect it. */
   serial<T>(id: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.#serials.get(id) ?? Promise.resolve();
     const run = previous.then(fn);

@@ -1,7 +1,3 @@
-// The Files tab's reading of a session's folder (docs/protocol.md §8 "浏览和预览文件"): one folder at a time, a file a
-// piece at a time, read-only, and never outside the folder. Every request finds the real path again: the agent runs
-// commands here, so a link looked at a moment ago may lead elsewhere now.
-
 import { randomUUID } from "node:crypto";
 import { constants, type Dirent, type Stats } from "node:fs";
 import {
@@ -19,7 +15,6 @@ import { FS_LIMITS, type FsEntry, type FsList, type FsRead } from "@cycle/protoc
 import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
 import { within } from "./trust-file.ts";
 
-/** How many links are looked into at once. */
 const AT_ONCE = 64;
 
 const IMAGES: Record<string, string> = {
@@ -38,7 +33,6 @@ export const refused = (path: string, reason: string, message: string) =>
 const notFound = (path: string) =>
   new RpcError(RESOURCE_NOT_FOUND, "No such file or folder", { path });
 
-/** The segments of a path relative to the folder, or a refusal: absolute, `.`, `..`, an empty segment, a NUL. */
 export const segmentsOf = (path: string): string[] => {
   if (path === "") return [];
   const segments = path.split("/");
@@ -47,7 +41,6 @@ export const segmentsOf = (path: string): string[] => {
   return segments;
 };
 
-/** The real path of `path` inside an already-resolved `root`, or a refusal when `path` leads out of it. */
 const confineInRoot = async (
   root: string,
   segments: readonly string[],
@@ -59,7 +52,6 @@ const confineInRoot = async (
     real = await realpath(join(root, ...segments));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    // A path through a file (a.txt/b) leads to nothing.
     if (code === "ENOENT" || code === "ENOTDIR") throw notFound(path);
     throw refused(path, "unreadable", "It cannot be read");
   }
@@ -67,7 +59,6 @@ const confineInRoot = async (
   return { root, real };
 };
 
-/** Resolves `cwd` to its canonical real path, rejecting invalid `path` segments up front. */
 const resolveRoot = async (
   cwd: string,
   path: string,
@@ -80,7 +71,6 @@ const resolveRoot = async (
   }
 };
 
-/** The real paths of the folder and of `path` in it, or a refusal when `path` leads out of it. */
 export const confine = async (
   cwd: string,
   path: string,
@@ -96,7 +86,6 @@ const byName = (a: FsEntry, b: FsEntry): number => {
   return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 };
 
-/** What one entry is, looked at through any link: a link out of the folder, or to nothing, is `other`. */
 const entryOf = async (dir: string, root: string, item: Dirent): Promise<FsEntry> => {
   const full = join(dir, item.name);
   if (item.isDirectory()) return { name: item.name, kind: "folder" };
@@ -116,16 +105,10 @@ const entryOf = async (dir: string, root: string, item: Dirent): Promise<FsEntry
     const s = await stat(target);
     if (s.isDirectory()) return { name: item.name, kind: "folder", link: true };
     if (s.isFile()) return { name: item.name, kind: "file", link: true, size: s.size };
-  } catch {
-    // To nothing, or to what cannot be looked at.
-  }
+  } catch {}
   return { name: item.name, kind: "other", link: true };
 };
 
-/**
- * One folder of the session's folder: its entries, folders first, by name. `.git` is left out. `ignored` names which of
- * them git ignores, when that can be known (a trusted folder): without it nothing is marked.
- */
 export const listFolder = async (
   cwd: string,
   path: string,
@@ -164,14 +147,11 @@ export const listFolder = async (
     );
     for (const entry of given) if (names.has(entry.name)) entry.ignored = true;
   }
-  // The folder as the session has it, as `_cycle/files/search` says it: paths a client joins agree.
   return { root: cwd, path, entries: given, truncated };
 };
 
-/** Where a piece of UTF-8 may end: not inside a character, unless the whole piece is one unfinished character. */
 export const characterBoundary = (bytes: Uint8Array): number => {
   const end = bytes.length;
-  // Back over the continuation bytes (10xxxxxx) to the start of the last character: at most three of them.
   let start = end - 1;
   while (start > 0 && end - start < 4 && ((bytes[start] ?? 0) & 0xc0) === 0x80) start -= 1;
   const lead = bytes[start] ?? 0;
@@ -180,7 +160,6 @@ export const characterBoundary = (bytes: Uint8Array): number => {
   return start > 0 ? start : end;
 };
 
-/** Text, if the first bytes of a file are UTF-8 with no NUL; a character cut off at their end does not count. */
 export const looksLikeText = (head: Uint8Array): boolean => {
   if (head.includes(0)) return false;
   try {
@@ -201,7 +180,6 @@ const singleRoot = (root: string): Boundary => ({
   isRoot: (real) => real === root,
 });
 
-/** The deepest (longest) root in `roots` that contains `target`, or undefined. */
 const deepestContaining = (target: string, roots: readonly string[]): string | undefined => {
   let deepest: string | undefined;
   for (const root of roots) {
@@ -211,10 +189,6 @@ const deepestContaining = (target: string, roots: readonly string[]): string | u
   return deepest;
 };
 
-/**
- * Allows `root` and any other worktree of the same repository, without widening access to parts of `ownWorktree`
- * outside `root` (e.g. a subdirectory `cwd` inside a worktree cannot escape to its parent directory).
- */
 const worktreeBoundary = (
   root: string,
   worktrees: readonly string[],
@@ -228,10 +202,6 @@ const worktreeBoundary = (
   isRoot: (real) => real === root || worktrees.includes(real),
 });
 
-/**
- * What was opened or listed is what was checked: still inside an allowed root, and the same thing (`dev` and `ino`)
- * that the real path names now, not something a link swapped in meanwhile led to. The agent runs commands here.
- */
 const stillInside = async (
   boundary: Boundary,
   real: string,
@@ -261,11 +231,6 @@ export const readAt = async (
   return buffer.subarray(0, bytesRead);
 };
 
-/**
- * A plain file at an already-verified canonical `real` path inside `boundary`, opened without following a last link and
- * without waiting on a pipe, then checked again to be the same file inside `boundary`. `use` reads through the handle,
- * which is closed after.
- */
 const openFileInBoundary = async <T>(
   boundary: Boundary,
   real: string,
@@ -276,18 +241,15 @@ const openFileInBoundary = async <T>(
   if (boundary.isRoot(real)) throw refused(path, "not_a_file", "That is not a file");
   let handle: FileHandle;
   try {
-    // Not blocking: a pipe would wait for a writer before it even opened.
     handle = await open(real, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") throw notFound(path);
-    // A link put where the file was after it was looked at.
     if (code === "ELOOP") throw refused(path, "outside", outsideMessage);
     throw refused(path, "unreadable", "It cannot be read");
   }
   try {
     const opened = await handle.stat();
-    // A pipe or a device would never end: only plain files are read.
     if (!opened.isFile()) throw refused(path, "not_a_file", "That is not a file");
     await stillInside(boundary, real, opened, path, outsideMessage);
     return await use(handle, opened);
@@ -299,10 +261,6 @@ const openFileInBoundary = async <T>(
   }
 };
 
-/**
- * A plain file inside an already-verified canonical `root`, opened without following a last link and without waiting on
- * a pipe, then checked again to be the same file inside `root`. `use` reads through the handle, which is closed after.
- */
 const withFileInRoot = async <T>(
   root: string,
   segments: readonly string[],
@@ -314,11 +272,6 @@ const withFileInRoot = async <T>(
   return openFileInBoundary(singleRoot(root), real, path, use, outsideMessage);
 };
 
-/**
- * A plain file of the session's folder, opened to be read, and what it is: confined, opened without following a last
- * link and without waiting on a pipe, then checked again to be the file inside the folder. `use` reads through the
- * handle, which is closed after. Everything that reads a file of a session's folder comes through here.
- */
 export const withFileInside = async <T>(
   cwd: string,
   path: string,
@@ -328,13 +281,8 @@ export const withFileInside = async <T>(
   return withFileInRoot(root, segments, path, use);
 };
 
-/** What is written beside a document (docs/protocol.md §8 "文档批注"). */
 export const SIDECAR_SUFFIX = ".review.yaml";
 
-/**
- * The real paths of a Markdown document inside the session's folder and of the file its comments live in, beside it.
- * Refused when `path` is not a `.md`, leads out of the folder, or is not a plain file.
- */
 export const confineDoc = async (
   cwd: string,
   path: string,
@@ -350,10 +298,6 @@ export const confineDoc = async (
   return { root, real, sidecar: real + SIDECAR_SUFFIX };
 };
 
-/**
- * Reads a whole plain file of the folder as text: at most `limit` bytes, UTF-8 only. A file that is larger, or not text,
- * is refused with `reason`. Everything is read through one handle (`withFileInside`).
- */
 export const readTextInside = (
   cwd: string,
   path: string,
@@ -370,14 +314,6 @@ export const readTextInside = (
     }
   });
 
-/**
- * Writes the file of comments beside a document, and nothing else. This is the only write the daemon makes on a
- * session's folder for a client, so it is narrow: the document must be a plain file inside the folder, the target is
- * `<document>.review.yaml` in the document's real directory, a target that is a link or not a plain file is refused (it
- * is never followed), the bytes go to a new file made there that no link can stand in for (`wx`, no follow), and are
- * moved over the target by a rename, which replaces a link instead of following it. The directory is looked at again
- * before the rename: an agent runs commands here, and may have swapped a part of its path for a link.
- */
 export const writeSidecarInside = async (
   cwd: string,
   path: string,
@@ -409,10 +345,6 @@ export const writeSidecarInside = async (
   }
 };
 
-/**
- * Reads an already-opened plain file as the Files tab shows it: text a piece at a time from `offset`, an image whole
- * (when it is not too large), anything else only by its size.
- */
 const readOpenFile = async (
   path: string,
   offset: number,
@@ -434,21 +366,14 @@ const readOpenFile = async (
     return { ...head, kind: "binary" };
   if (offset > size) throw refused(path, "invalid_offset", "The offset is past the end");
   const bytes = await readAt(handle, offset, Math.min(FS_LIMITS.textChunk, size - offset));
-  // A piece starts where a character does: the offsets given out are such places.
   if (offset > 0 && bytes.length > 0 && ((bytes[0] ?? 0) & 0xc0) === 0x80)
     throw refused(path, "invalid_offset", "The offset is inside a character");
   const end = offset + bytes.length < size ? characterBoundary(bytes) : bytes.length;
-  // Past the first bytes a file may stop being UTF-8: what is not becomes U+FFFD, it is not refused.
   const text = new TextDecoder().decode(bytes.subarray(0, end));
   const next = offset + end < size ? offset + end : null;
   return { ...head, kind: "text", text, offset, next };
 };
 
-/**
- * Resolves `path` in `root`, falling back on ENOENT to other worktrees of the same trusted git repository
- * (`git worktree list`), or allowing a symlink in `root` that lands in another worktree of the same repository.
- * Refuses anything outside `root` and those other worktree roots (including parent directories of a subdirectory `cwd`).
- */
 const resolveInWorktrees = async (
   root: string,
   segments: readonly string[],
@@ -482,7 +407,6 @@ const resolveInWorktrees = async (
   }
   const relFromOwn =
     ownWorktree !== undefined && ownWorktree !== root ? relative(ownWorktree, root) : "";
-  // Several worktrees may hold the path: the most recently written wins, the file an agent has just produced.
   let best: { real: string; mtimeMs: number } | undefined;
   for (const wt of worktrees) {
     if (wt === root || wt === ownWorktree) continue;
@@ -523,12 +447,6 @@ export const readFile = async (
   );
 };
 
-/**
- * A file inside a session's read-only artifact directory (docs/protocol.md §8 "浏览和预览文件"): the same confinement,
- * no-follow open, and post-open identity checks as `readFile`, while refusing sessions with no artifact directory or a
- * symlinked/swapped artifact root. Resolves the canonical root once and verifies its `(dev, ino)` against the initial
- * `lstat` before passing that checked root into confinement.
- */
 export const readArtifactFile = async (
   artifactDir: string | undefined,
   path: string,
@@ -537,7 +455,6 @@ export const readArtifactFile = async (
 ): Promise<FsRead> => {
   if (artifactDir === undefined || !isAbsolute(artifactDir) || artifactDir.includes("\0"))
     throw refused(path, "no_artifact_dir", "This session has no artifact directory");
-  // Check path shape before touching the filesystem so `..` or absolute paths never report `-32002`.
   const segments = segmentsOf(path);
   let rootInfo: Stats;
   try {

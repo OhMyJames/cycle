@@ -1,5 +1,3 @@
-// The daemon's own log: what it did and what went wrong, for someone looking at a machine after the fact.
-// docs/daemon.md "日志". It records events, never content: no prompt, no agent output, no credential.
 import {
   chmodSync,
   closeSync,
@@ -17,18 +15,15 @@ import { redactText } from "./redact.ts";
 
 export { type Fields, LEVELS, type Level, type Logger, silentLogger };
 
-/** The longest a value is written: a reason is enough to find a cause, and a long value is more likely content. */
 const MAX_VALUE = 500;
 
 const shown = (value: string | number | boolean): string => {
   if (typeof value !== "string") return String(value);
   let text = redactText(value);
   if (text.length > MAX_VALUE) text = `${text.slice(0, MAX_VALUE)}…(${value.length} chars)`;
-  // One event, one line: a value with a space, a quote or a line break in it is quoted, and its line breaks escaped.
   return /[\s"=\\]/.test(text) || text === "" ? JSON.stringify(text) : text;
 };
 
-/** One line: time, level, event, then `key=value` for each field given. */
 export const formatLine = (
   time: Date,
   level: Level,
@@ -43,7 +38,6 @@ export const formatLine = (
   return `${parts.join(" ")}\n`;
 };
 
-/** What an error is, for the log: its message, and with `stack` its stack (code, never content). */
 export const errorText = (error: unknown, stack = false): string => {
   if (!(error instanceof Error)) return String(error);
   return stack && error.stack !== undefined ? error.stack : error.message;
@@ -51,24 +45,15 @@ export const errorText = (error: unknown, stack = false): string => {
 
 export type FileLoggerOptions = {
   path: string;
-  /** Events below this level are not written. */
   level: Level;
-  /** Past this size the file is rotated: `daemon.log` becomes `daemon.log.1`, and so on. */
   maxBytes: number;
-  /** How many rotated files are kept beside the current one; the oldest is removed. */
   files: number;
-  /** Also writes each line here (the foreground `cycle serve` at a terminal). */
   echo?: (line: string) => void;
   now?: () => Date;
 };
 
 export type FileLogger = Logger & { close(): void };
 
-/**
- * Writes to a file only its owner can read (0600), in a directory only its owner can enter. Writes are synchronous:
- * a daemon that is about to exit has what it said about why on disk. The file and the rotated ones together stay
- * under `maxBytes × (files + 1)`, for a small machine.
- */
 export const fileLogger = (options: FileLoggerOptions): FileLogger => {
   const { path, maxBytes, files } = options;
   const threshold = LEVELS.indexOf(options.level);
@@ -78,7 +63,6 @@ export const fileLogger = (options: FileLoggerOptions): FileLogger => {
   const open = () => {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     fd = openSync(path, "a", 0o600);
-    // A file that was there before with wider permissions is narrowed: the mode above applies only to a new one.
     chmodSync(path, 0o600);
     size = fstatSync(fd).size;
   };
@@ -98,7 +82,6 @@ export const fileLogger = (options: FileLoggerOptions): FileLogger => {
     if (LEVELS.indexOf(level) > threshold) return;
     const line = formatLine(now(), level, event, fields);
     options.echo?.(line);
-    // A log that cannot be written does not stop the daemon: it goes on, quietly, without one.
     if (broken) return;
     try {
       if (fd === undefined) open();
@@ -122,7 +105,6 @@ export const fileLogger = (options: FileLoggerOptions): FileLogger => {
   };
 };
 
-/** The last `count` lines of a text, each ending in a newline. */
 export const tailLines = (text: string, count: number): string => {
   const lines = text.split("\n");
   if (lines.at(-1) === "") lines.pop();

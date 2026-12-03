@@ -3,17 +3,6 @@ import { CycleErrorCode } from "@cycle/protocol";
 import { INVALID_PARAMS, RpcError } from "../errors.ts";
 import type { Credentials } from "./store.ts";
 
-/**
- * Signing in to a connector, all of it in the daemon (docs/protocol.md §14): discovery, dynamic
- * registration, PKCE, the token exchange and refreshing. A client only opens the browser and brings
- * back the code; the verifier never leaves here, so neither does anything the code could buy.
- *
- * Follows MCP's authorization (protected resource metadata, RFC 9728; authorization server metadata,
- * RFC 8414; dynamic registration, RFC 7591; resource indicators, RFC 8707), and falls back to the
- * older default endpoints (`/authorize`, `/token`, `/register` at the server's origin) when a server
- * publishes no metadata.
- */
-
 export type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
 type OAuthRecord = NonNullable<Credentials["oauth"]>;
@@ -23,7 +12,6 @@ type Discovered = Omit<OAuthRecord, "client" | "tokens"> & {
   scopes?: string[];
 };
 
-/** One sign-in waiting for the browser. Kept in memory only: a daemon restart ends it. */
 export type AuthFlow = {
   flowId: string;
   connectorId: string;
@@ -31,7 +19,6 @@ export type AuthFlow = {
   verifier: string;
   redirectUri: string;
   expiresAt: number;
-  /** The endpoints and client registration this flow was started with. */
   oauth: Omit<OAuthRecord, "tokens">;
 };
 
@@ -46,7 +33,6 @@ const failed = (reason: "auth_rejected" | "unreachable", detail: string): RpcErr
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
-/** https, or http to this machine. Anything else is not where a token may go. */
 export const secureUrl = (raw: string): URL | undefined => {
   let url: URL;
   try {
@@ -59,10 +45,6 @@ export const secureUrl = (raw: string): URL | undefined => {
   return undefined;
 };
 
-/**
- * Two loopback redirects that differ only in port are the same to an authorization server (RFC 8252
- * §7.3), and the desktop's callback takes a new port each time: a client registered once is reused.
- */
 const sameLoopbackRedirect = (registered: string | undefined, now: string): boolean => {
   if (registered === undefined) return false;
   try {
@@ -77,7 +59,6 @@ const sameLoopbackRedirect = (registered: string | undefined, now: string): bool
 const base64url = (bytes: Buffer): string =>
   bytes.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
-/** `resource_metadata="..."` from a `WWW-Authenticate: Bearer ...` header. */
 const resourceMetadataOf = (header: string | null): string | undefined =>
   header?.match(/resource_metadata="([^"]+)"/)?.[1];
 
@@ -114,7 +95,6 @@ export class OAuthBroker {
       : undefined;
   }
 
-  /** Where the server's authorization is: its protected resource metadata, then its authorization server's. */
   async discover(serverUrl: string): Promise<Discovered> {
     const server = secureUrl(serverUrl);
     if (server === undefined) {
@@ -122,7 +102,6 @@ export class OAuthBroker {
         reason: "insecure_url",
       });
     }
-    // A request without a token: a server that wants one says where its metadata is.
     const probe = await this.#get(server.href, {
       method: "POST",
       headers: {
@@ -188,7 +167,6 @@ export class OAuthBroker {
         throw failed("auth_rejected", "the server does not support PKCE with S256");
       }
     }
-    // No metadata at all: the older default endpoints at the server's origin.
     const legacy = metadata === undefined ? issuer.origin : undefined;
     const authorizationEndpoint = endpoint(
       "authorization_endpoint",
@@ -244,11 +222,6 @@ export class OAuthBroker {
     };
   }
 
-  /**
-   * Prepares a sign-in: finds the server's authorization, registers a client when it must, and
-   * builds the URL to open. Does not install the flow yet: the caller calls `activate(flow)` once
-   * it has verified the connector did not change while discovering and registering.
-   */
   async begin(options: {
     connectorId: string;
     serverUrl: string;
@@ -311,9 +284,7 @@ export class OAuthBroker {
     return { flow, authorizationUrl: url.href };
   }
 
-  /** Makes a prepared flow the active sign-in for its connector, ending any earlier one. */
   activate(flow: AuthFlow): void {
-    // Only one sign-in for a connector at a time: a new one ends the one before.
     for (const [id, existing] of this.#flows) {
       if (existing.connectorId === flow.connectorId || existing.expiresAt <= this.#now()) {
         this.#flows.delete(id);
@@ -322,7 +293,6 @@ export class OAuthBroker {
     this.#flows.set(flow.flowId, flow);
   }
 
-  /** The flow a `finish` names, if it is still waiting. It is used once: taking it ends it. */
   take(flowId: string): AuthFlow | undefined {
     const flow = this.#flows.get(flowId);
     this.#flows.delete(flowId);
@@ -330,7 +300,6 @@ export class OAuthBroker {
     return flow;
   }
 
-  /** Ends any sign-in waiting for a connector (it was removed or changed). */
   forget(connectorId: string): void {
     for (const [id, flow] of this.#flows) {
       if (flow.connectorId === connectorId) this.#flows.delete(id);
@@ -375,7 +344,6 @@ export class OAuthBroker {
     };
   }
 
-  /** Trades the code the browser brought back for tokens, using the endpoints and client the flow started with. */
   async exchange(flow: AuthFlow, code: string): Promise<Credentials> {
     const tokens = await this.#token(flow.oauth, {
       grant_type: "authorization_code",
@@ -386,11 +354,6 @@ export class OAuthBroker {
     return { headers: {}, env: {}, oauth: { ...flow.oauth, tokens } };
   }
 
-  /**
-   * A new access token from the refresh token. Undefined when there is none, or the server refused
-   * it: the connector needs signing in again. A server that does not send a new refresh token keeps
-   * the old one valid.
-   */
   async refresh(credentials: Credentials): Promise<Credentials | undefined> {
     const oauth = credentials.oauth;
     const refreshToken = oauth?.tokens?.refreshToken;
@@ -409,7 +372,6 @@ export class OAuthBroker {
     }
   }
 
-  /** Tells the server to forget the tokens, where it can be told. Best effort: they are forgotten here either way. */
   async revoke(credentials: Credentials): Promise<void> {
     const oauth = credentials.oauth;
     const endpoint = oauth?.revocationEndpoint;

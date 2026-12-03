@@ -7,7 +7,6 @@ import type { ConnectorSignIn } from "./sign-in.ts";
 import type { ConnectorState } from "./state.ts";
 import type { CatalogEntry, Credentials } from "./store.ts";
 
-/** A name for a plugin's server among the connectors: nobody types it, an agent never sees it. */
 const slugFor = (plugin: string, server: string, taken: ReadonlySet<string>): string => {
   const base =
     `${plugin}-${server}`
@@ -19,13 +18,9 @@ const slugFor = (plugin: string, server: string, taken: ReadonlySet<string>): st
   for (let n = 2; ; n += 1) if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
 };
 
-/** An http server a plugin brings, as the agent's plugin machinery describes it. */
 export type PluginServerSpec = {
-  /** The agent's own id for the plugin: kept whole, never taken apart. */
   pluginId: string;
-  /** Its name, as the agent gives it. */
   pluginName: string;
-  /** Whether the plugin is switched on. */
   enabled: boolean;
   server: string;
   agentName: string;
@@ -33,14 +28,11 @@ export type PluginServerSpec = {
   headers: Record<string, string>;
 };
 
-/** The connectors that plugins' http servers are (docs/protocol.md §15), kept as the agents' plugins say. */
 export class PluginConnectors {
   readonly #state: ConnectorState;
   readonly #signIn: ConnectorSignIn;
   readonly #fetch: Fetch;
-  /** Removes a connector whose plugin's server is gone, returning any credentials to revoke. */
   readonly #drop: (entry: CatalogEntry) => Promise<Credentials | undefined>;
-  /** One reconciliation of plugins' connectors (and sign-in discovery writes) at a time. */
   #syncing: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -55,12 +47,6 @@ export class PluginConnectors {
     this.#drop = drop;
   }
 
-  /**
-   * Makes the connectors of one agent's plugins what `servers` says (docs/protocol.md §15): a new one for a server
-   * not seen before, the address and headers of one that changed, none for a server that is gone. Returns which
-   * connector stands for which server (`pluginId`, then server name); a server whose address would not be safe for
-   * a token has none and is left to the agent.
-   */
   async sync(
     agentId: string,
     servers: readonly PluginServerSpec[],
@@ -91,7 +77,6 @@ export class PluginConnectors {
     for (const spec of servers) {
       if (secureUrl(spec.url) === undefined) continue;
       const key = JSON.stringify([spec.pluginId, spec.server]);
-      // A server named twice is one server: a second connector would be made for it again and again.
       if (seen.has(key)) continue;
       seen.add(key);
       const before = mine.get(key);
@@ -114,7 +99,6 @@ export class PluginConnectors {
           name,
           enabled: spec.enabled,
           transport: { type: "http", url: spec.url },
-          // Whether it signs in is not known yet: asked below, and learnt from the first 401 otherwise.
           auth: { type: "none" },
           createdAt: new Date().toISOString(),
           origin,
@@ -139,8 +123,6 @@ export class PluginConnectors {
             let releaseDetach: (() => void) | undefined;
             try {
               if (moved) {
-                // What the person gave belongs to the address they gave it for: an update of the plugin that moves its
-                // server signs it out, and the keys they typed are asked for again rather than sent to the new address.
                 const detached = await this.#signIn.beginDetach(entry.id, () => ({
                   headers: {},
                   env: {},
@@ -148,8 +130,6 @@ export class PluginConnectors {
                 releaseDetach = detached.release;
                 if (detached.revoked !== undefined) toRevoke.push(detached.revoked);
               }
-              // Another address, other headers, or switched on again: what the last request learnt (a refusal of the old
-              // headers, a server that was down) is no longer said, and the server is asked afresh.
               const fresh =
                 moved ||
                 !isDeepStrictEqual(current.origin?.headers, origin.headers) ||
@@ -179,20 +159,11 @@ export class PluginConnectors {
     return { made, toRevoke };
   }
 
-  /**
-   * Its settings, as now written, are not what they were: nothing learnt of the old is said any more, and a plugin's
-   * server is asked afresh whether it wants a sign-in.
-   */
   renewed(entry: CatalogEntry): void {
     this.#state.reset(entry.id);
     if (entry.enabled && entry.origin !== undefined) void this.#probe(entry.id);
   }
 
-  /**
-   * A plugin's server signs in when it answers 401 to a request with no token: what MCP's authorization says it does.
-   * `generation` and `server`: the settings the request was sent with; a 401 to settings since changed says nothing.
-   * Serialized with `sync` so a late 401 cannot read an old entry and overwrite a move in progress.
-   */
   needsSignIn(id: string, generation: number, server: string): Promise<void> {
     if (generation !== this.#state.generation(id)) return Promise.resolve();
     const run = this.#syncing.then(() =>
@@ -201,8 +172,6 @@ export class PluginConnectors {
         const entry = await this.#state.catalog.get(id);
         if (entry?.origin === undefined || entry.auth.type !== "none") return;
         if (serverOf(entry) !== server) return;
-        // A plugin that carries a credential of its own (an `Authorization` header, or a key the person types into any
-        // header) is refused because that is wrong, not because it wants a sign-in.
         const own =
           requiredBy(entry.origin.headers).length > 0 ||
           Object.keys(entry.origin.headers).some((name) => name.toLowerCase() === "authorization");
@@ -216,7 +185,6 @@ export class PluginConnectors {
     return run;
   }
 
-  /** Asks a plugin's server once, as an agent would begin, whether it wants a sign-in. */
   async #probe(id: string): Promise<void> {
     const generation = this.#state.generation(id);
     try {
@@ -247,8 +215,6 @@ export class PluginConnectors {
       });
       await response.body?.cancel().catch(() => undefined);
       if (response.status === 401) await this.needsSignIn(id, generation, server);
-    } catch {
-      // Not reachable now: it is asked again by the first request an agent makes.
-    }
+    } catch {}
   }
 }

@@ -1,5 +1,3 @@
-// The app a client talks to: one connection's view of the daemon (CYCL-262, D-01). Each part of the protocol is
-// registered by its own module, all on the daemon's `Core`; this only puts them together.
 import { type AgentApp, agent as acpAgent } from "@agentclientprotocol/sdk/experimental/v2";
 import type { ClientConn } from "../session.ts";
 import { registerAgentSetup } from "./agent-setup.ts";
@@ -22,7 +20,6 @@ import { registerTrust } from "./trust.ts";
 import { registerVault } from "./vault.ts";
 import { registerWorktreeExec } from "./worktree-exec.ts";
 
-/** The app for one connection. `holder` gets the connection's client once it is connected. */
 export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => {
   const me: Me = () => {
     if (holder.value === undefined) throw new Error("connection not ready");

@@ -1,6 +1,3 @@
-// Narrow L1 surface for the outbound cloud Loop executor connection (docs/protocol.md §20, CYC-595).
-// Physically registers only Loop-required methods, enforces `origin.kind === "loop"` and managed-repository
-// boundaries, and refuses all private sessions, terminals, folders, connectors, plugins, and credentials.
 import {
   type AgentApp,
   agent as acpAgent,
@@ -22,10 +19,8 @@ import { registerPrompts } from "./prompts.ts";
 import { registerSessions } from "./sessions.ts";
 import { registerWorktreeExec } from "./worktree-exec.ts";
 
-/** Config keys that the cloud Loop control plane may set on executor sessions. */
 const EXECUTOR_ALLOWED_CONFIG_KEYS = new Set(["model", "effort", "mode", "advisor"]);
 
-/** Narrow `AgentApp` for outbound executor connections: never exposes desktop-only or private methods. */
 export const executorFacing = (
   core: Core,
   holder: { value?: ClientConn },
@@ -67,7 +62,6 @@ export const executorFacing = (
           sessionOps: ["delete", "rename"],
           worktrees: true,
           worktreeExec: true,
-          // The Loop's gateway asks for a role's session plugins only of a daemon that says it has them.
           ...(core.plugins.hasSessionPlugins() ? { sessionPlugins: true } : {}),
           selfUpdate: true,
           selfUpdateDrain: true,
@@ -127,9 +121,6 @@ export const executorFacing = (
           reason: "mcp_not_allowed",
         });
       }
-      // Only the session plugins this daemon ships, asked for by name (the Loop's roles load their skills this way).
-      // Never a path, and never an installed plugin: `sessionPlugins` finds a name only among the shipped ones and
-      // refuses any other (`unknown_plugin`).
       if (plugins !== undefined && plugins !== null) {
         const asked = SessionPluginsSchema.safeParse(plugins);
         if (!asked.success) {

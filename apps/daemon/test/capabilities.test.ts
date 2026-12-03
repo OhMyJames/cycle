@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { PROMPT_LIMITS } from "@cycle/protocol";
-import { Daemon, indexPath, sessionsDir } from "../src/index.ts";
+import { Daemon } from "../src/index.ts";
 import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { daemonHarness } from "./support.ts";
@@ -75,9 +75,10 @@ test("a big image is kept beside the log, comes back whole for the next client a
     content: unknown[];
   };
   expect(live.content).toEqual([{ type: "text", text: "look" }, big]);
-  // On disk: a small log and one blob file.
-  const logFile = join(sessionsDir(dir), `${sessionId}.jsonl`);
-  expect((await stat(logFile)).size).toBeLessThan(20_000);
+  const { CycleDb } = await import("../src/index.ts");
+  const db = CycleDb.open(dir);
+  expect(JSON.stringify(db.readRecords(sessionId, 0, 100)).length).toBeLessThan(20_000);
+  db.close();
   expect(await readdir(join(dir, "blobs", sessionId))).toHaveLength(1);
 
   await daemon.close();
@@ -96,7 +97,9 @@ test("a big image is kept beside the log, comes back whole for the next client a
 
   await later.agent.request(methods.agent.session.delete, { sessionId });
   await expect(readdir(join(dir, "blobs", sessionId))).rejects.toThrow();
-  await expect(stat(logFile)).rejects.toThrow();
+  const dbAfter = CycleDb.open(dir);
+  expect(dbAfter.logMeta(sessionId)).toBeUndefined();
+  dbAfter.close();
 });
 
 test("an image reaches an agent that takes images, and is in the history for the next client", async () => {
@@ -366,11 +369,12 @@ test("a server's secrets are in the index and nowhere else: not in the list, not
 
   const everywhere = JSON.stringify(await c.agent.request(methods.agent.session.list, {}));
   expect(everywhere).not.toContain("s3cret-token");
-  for (const file of await readdir(sessionsDir(dir))) {
-    expect(await readFile(join(sessionsDir(dir), file), "utf8")).not.toContain("s3cret-token");
-  }
-  expect(await readFile(indexPath(dir), "utf8")).toContain("s3cret-token");
-  expect((await stat(indexPath(dir))).mode & 0o777).toBe(0o600);
+  const { CycleDb, SessionIndex, dbPath } = await import("../src/index.ts");
+  const db = CycleDb.open(dir);
+  expect(JSON.stringify(db.readRecords(sessionId, 0, 1000))).not.toContain("s3cret-token");
+  expect(JSON.stringify(new SessionIndex(db).get(sessionId))).toContain("s3cret-token");
+  db.close();
+  expect((await stat(dbPath(dir))).mode & 0o777).toBe(0o600);
 });
 
 test("a directory that is not there is refused up front, and nothing is stored", async () => {
@@ -608,7 +612,7 @@ test("the index's directory is private, as the file is", async () => {
   open.push(daemon);
   const c = await connectClient(daemon);
   await c.agent.request(methods.agent.session.new, { cwd: "/tmp" });
-  expect((await stat(join(nested, "index.json"))).mode & 0o777).toBe(0o600);
+  expect((await stat(join(nested, "cycle.db"))).mode & 0o777).toBe(0o600);
 });
 
 test("a usage update whose cost is null still gives the list its context", async () => {
@@ -758,9 +762,10 @@ test("what is typed into a form goes to the agent and not into the log or to the
   expect(answers[0]).toEqual({ action: "accept", content: { password: "hunter2-secret" } });
   await until(() => b.resolved.length === 1, "request_resolved");
   expect(JSON.stringify(b.resolved[0])).not.toContain("hunter2-secret");
-  expect(await readFile(join(sessionsDir(dir), `${sessionId}.jsonl`), "utf8")).not.toContain(
-    "hunter2-secret",
-  );
+  const { CycleDb } = await import("../src/index.ts");
+  const db = CycleDb.open(dir);
+  expect(JSON.stringify(db.readRecords(sessionId, 0, 1000))).not.toContain("hunter2-secret");
+  db.close();
 });
 
 test("a client's answer is only an action and its content: no `_meta`, and nonsense is a cancel", async () => {
@@ -877,10 +882,11 @@ test("a name the user gave before agents named sessions is not replaced by the a
   const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: "/tmp" });
   await first.daemon.close();
   open.length = 0;
-  // The index as an older daemon wrote it: a title, and nothing that says where it came from.
-  const index = JSON.parse(await readFile(indexPath(dir), "utf8"));
-  index.sessions[sessionId].title = "Old name";
-  await writeFile(indexPath(dir), JSON.stringify(index));
+  const { CycleDb, SessionIndex } = await import("../src/index.ts");
+  const db = CycleDb.open(dir);
+  const index = new SessionIndex(db);
+  await index.update(sessionId, { title: "Old name" });
+  db.close();
 
   const fake = fakeAgent({
     onPrompt: async ({ say }) => {

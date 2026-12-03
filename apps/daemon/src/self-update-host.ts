@@ -1,5 +1,3 @@
-// What a real daemon process gives its self-update (self-update.ts): the network, the check of a downloaded folder, and
-// the start of a new daemon. Kept apart so that self-update.ts stays testable with fakes.
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Paths } from "./config.ts";
@@ -28,7 +26,6 @@ const run = async (
   }
 };
 
-/** The team a macOS program is signed by, or undefined when it has none (ad hoc, unsigned, or not macOS). */
 export const teamOf = async (path: string): Promise<string | undefined> => {
   if (process.platform !== "darwin") return undefined;
   const { err } = await run(["/usr/bin/codesign", "-dv", path], 30_000);
@@ -36,7 +33,6 @@ export const teamOf = async (path: string): Promise<string | undefined> => {
   return team === undefined || team === "not set" ? undefined : team;
 };
 
-/** Every program (a file anyone may run) in a folder and the folders in it. */
 const programsIn = async (dir: string): Promise<string[]> => {
   const out: string[] = [];
   for (const entry of await readdir(dir, { withFileTypes: true })) {
@@ -47,11 +43,6 @@ const programsIn = async (dir: string): Promise<string[]> => {
   return out;
 };
 
-/**
- * Checks a downloaded folder before it may be switched to: its daemon runs and says the version it should, and on a Mac
- * where this daemon is signed by a team, every program in it is validly signed by that same team (the keychain knows
- * the programs by it: another team would ask for the person's logins again).
- */
 export const checkFolder =
   (runningExecutable: string) =>
   async (dir: string, version: string): Promise<void> => {
@@ -69,10 +60,6 @@ export const checkFolder =
     }
   };
 
-/**
- * Starts a daemon from `executable` and waits until it listens. `kill` ends that daemon, for one that did not listen in
- * time and must not take the socket later.
- */
 export const startAndWait = async (
   paths: Paths,
   executable: string,

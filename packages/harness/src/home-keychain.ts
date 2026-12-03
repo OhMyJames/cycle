@@ -1,19 +1,3 @@
-/**
- * A keychain for a HOME that Cycle made up (macOS only).
- *
- * macOS looks for the default keychain at `$HOME/Library/Keychains/login.keychain-db`. A made-up HOME has none, so the
- * first program in it that stores a secret with `security add-generic-password` (Claude does, by bare name on PATH;
- * with no USER its account is "unknown") makes macOS open "A keychain cannot be found to store …" with Cancel / Reset
- * To Defaults. That window blocks until someone clicks it, and nothing is stored.
- *
- * Whoever makes a HOME up gives it a keychain: the daemon when it falls back to `CLAUDE_CONFIG_DIR` / `CODEX_HOME`
- * because no HOME was inherited, and the tests for each temporary HOME they hand to a child. The keychain has an empty
- * password (it guards nothing the files beside it do not; see the agy note of 2026-11-25) and no auto-lock, so it never
- * turns into a password prompt either. It is only created at the default path: that is enough for macOS to take it as
- * the default, and the user's own search list and default keychain are never written.
- *
- * Never touches the account's real home; never reads or logs keychain contents; never throws.
- */
 import { existsSync, mkdirSync, realpathSync, symlinkSync } from "node:fs";
 import { userInfo } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -24,9 +8,7 @@ export type HomeKeychainResult = "created" | "unlocked" | "skipped" | "failed";
 
 export type HomeKeychainOptions = {
   platform?: NodeJS.Platform;
-  /** Runs `/usr/bin/security`; injectable for tests. Returns the exit code. */
   run?: (args: string[], env: Record<string, string>) => number;
-  /** The account's real home (from the user database, not HOME); never given a keychain. */
   realHome?: string;
 };
 
@@ -60,7 +42,6 @@ const accountHome = (): string | undefined => {
   }
 };
 
-/** Makes sure the made-up `home` has an unlocked default keychain with no auto-lock. */
 export const ensureHomeKeychain = (
   home: string | undefined,
   options: HomeKeychainOptions = {},
@@ -77,7 +58,6 @@ export const ensureHomeKeychain = (
     if (existsSync(keychain)) {
       const canonical = real(keychain);
       if (!customRun && unlockedKeychains.has(canonical)) return "unlocked";
-      // After a restart it is locked again; an empty password opens it without asking anyone.
       if (run(["unlock-keychain", "-p", "", keychain], env) !== 0) return "failed";
       if (!customRun) unlockedKeychains.add(canonical);
       return "unlocked";
@@ -95,7 +75,6 @@ export const ensureHomeKeychain = (
       return "created";
     }
     if (run(["create-keychain", "-p", "", keychain], env) !== 0) return "failed";
-    // Without -t or -l: no 5-minute auto-lock and no lock on sleep, which would ask for the password later.
     if (run(["set-keychain-settings", keychain], env) !== 0) return "failed";
     if (!customRun) unlockedKeychains.add(real(keychain));
     return "created";

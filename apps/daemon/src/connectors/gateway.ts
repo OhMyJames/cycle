@@ -1,17 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 
-/**
- * The daemon's MCP gateway (docs/protocol.md §14): one loopback HTTP server through which an agent
- * reaches the connectors of its session. It only checks who is asking and routes; what a request
- * becomes (a call to the real server with its token, or a message to a process) is `forward`'s.
- *
- * An agent is given `<url>/mcp/<connectorId>` and a bearer key of its session's own. The key is made
- * when the agent starts, opens only the connectors it was given, and is gone when the agent goes:
- * it is not the connection's, and it is no token of any account.
- *
- * Red lines as for the daemon (AGENTS.md): loopback only, `Host` checked, nothing without the key.
- */
-
 export type Forward = (
   sessionId: string,
   connectorId: string,
@@ -23,7 +11,6 @@ type Grant = { sessionId: string; connectors: ReadonlySet<string> };
 const plain = (status: number, text: string): Response =>
   new Response(text, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
-/** A path segment as it was meant, or undefined when its escapes are not ones (`%E0`): no connector is named so. */
 const decoded = (segment: string): string | undefined => {
   try {
     return decodeURIComponent(segment);
@@ -42,7 +29,6 @@ export class McpGateway {
     this.#server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
-      // A server's event stream stays open between messages: no idle cut.
       idleTimeout: 0,
       fetch: (request) => this.#handle(request),
     });
@@ -56,12 +42,10 @@ export class McpGateway {
     return this.#server.port ?? 0;
   }
 
-  /** Where an agent reaches one connector. */
   endpoint(connectorId: string): string {
     return `http://127.0.0.1:${this.port}/mcp/${encodeURIComponent(connectorId)}`;
   }
 
-  /** A new key for a session, opening these connectors only. The session's key before it stops working. */
   grant(sessionId: string, connectorIds: readonly string[]): string {
     this.revoke(sessionId);
     const key = randomBytes(32).toString("base64url");
@@ -92,7 +76,6 @@ export class McpGateway {
   }
 
   async #handle(request: Request): Promise<Response> {
-    // A page in a browser on this machine could aim a name of its own at this port (DNS rebinding).
     const host = request.headers.get("host");
     if (host !== `127.0.0.1:${this.port}` && host !== `localhost:${this.port}`) {
       return plain(421, "Misdirected request");

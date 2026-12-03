@@ -74,12 +74,17 @@ test("a key set in the vault is the value an environment's secret gets", async (
 test("the files kept from agents are the secrets, the provider keys, the gateway credential and the team key, by their path and where a link leads", async () => {
   const { mkdir, symlink } = await import("node:fs/promises");
   const { hasSecrets, protectedFiles } = await import("../src/secrets.ts");
-  const { executorTokenPath, gatewayPath, providersPath, secretsPath, teamProviderPath } =
+  const { dbPath, executorTokenPath, gatewayPath, providersPath, secretsPath, teamProviderPath } =
     await import("../src/data-dir.ts");
-  // Not there yet: the paths stand for files made later.
   const there = await (await import("node:fs/promises")).realpath(dir);
   expect(protectedFiles(dir)).toEqual([
     ...new Set([
+      dbPath(dir),
+      join(there, "cycle.db"),
+      `${dbPath(dir)}-wal`,
+      join(there, "cycle.db-wal"),
+      `${dbPath(dir)}-shm`,
+      join(there, "cycle.db-shm"),
       secretsPath(dir),
       join(there, "secrets.env"),
       providersPath(dir),

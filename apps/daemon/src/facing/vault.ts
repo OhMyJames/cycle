@@ -1,4 +1,3 @@
-// The vault (docs/protocol.md §6 "环境"): the keys of `secrets.env`. A value goes in once; no answer holds one.
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import { vaultList, vaultRemove, vaultSet } from "@cycle/protocol";
 import { removeSecret, secretKeys, setSecret } from "../secrets.ts";

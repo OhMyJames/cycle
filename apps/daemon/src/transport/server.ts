@@ -1,10 +1,8 @@
-// The half of the transport a daemon uses. It runs under Bun (Bun.listen, Bun.connect).
 import { chmod, lstat, mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { ndJsonStream, type Stream } from "@agentclientprotocol/sdk/experimental/v2";
 import { SocketAdapter } from "./socket-adapter.ts";
 
-/** One end of a connection: ACP messages in and out, and a way to hang up. */
 export type ServerChannel = {
   stream: Stream;
   close: () => void;
@@ -17,7 +15,6 @@ export class AlreadyRunningError extends Error {
   }
 }
 
-/** The path is something that is not a socket: a file or folder of someone's, which is not Cycle's to remove. */
 export class NotASocketError extends Error {
   constructor(path: string) {
     super(`${path} exists and is not a socket, so it is left as it is; choose another --socket`);
@@ -25,12 +22,6 @@ export class NotASocketError extends Error {
   }
 }
 
-/**
- * True if a process is accepting connections at `path`. A connection that is reset was taken by a listener: a daemon
- * that is stopping still holds its socket and hangs up on whoever connects (serve.ts), and Bun sometimes reports that
- * as a failed connect (ECONNRESET). That daemon is still running. Only no socket file (ENOENT) or no one behind it
- * (ECONNREFUSED) and the like mean nothing is there.
- */
 export const isListening = async (path: string): Promise<boolean> => {
   try {
     const socket = await Bun.connect({
@@ -44,21 +35,9 @@ export const isListening = async (path: string): Promise<boolean> => {
   }
 };
 
-/**
- * Listens on a unix socket. Only its owner can connect: the socket is 0600, and the directory 0700 when
- * this made it. A directory that was already there is someone's, and keeps its
- * permissions: the socket's own are what keep others out. Refuses to start if another process is
- * already listening; a socket file left by one that died is removed, and anything else at the path
- * is left alone and refused.
- */
 export const listenUnix = async (options: {
   path: string;
   onConnection: (channel: ServerChannel) => void;
-  /**
-   * Done the moment the socket is bound, before anything else runs: only the one that holds the socket does it, and
-   * what it writes is there by the time a connection is taken (serve.ts writes the pid file here). If it throws, the
-   * socket is let go.
-   */
   onListening?: () => void;
 }): Promise<{ close: () => void }> => {
   const { path } = options;
@@ -75,9 +54,6 @@ export const listenUnix = async (options: {
     if (await isListening(path)) throw new AlreadyRunningError(path);
     await rm(path, { force: true });
   }
-  // Born private: with the folder not ours to make private, there is no moment between the bind and
-  // the chmod in which the socket is open to others. Bun.listen binds at once, so the umask is
-  // back before anything else runs.
   const before = process.umask(0o177);
   const server = (() => {
     try {
@@ -108,7 +84,6 @@ export const listenUnix = async (options: {
         },
       });
     } catch (error) {
-      // Another daemon bound it between the look above and here (two started at once): it is the one that runs.
       if ((error as { code?: unknown } | null)?.code === "EADDRINUSE")
         throw new AlreadyRunningError(path);
       throw error;
@@ -132,10 +107,6 @@ export const listenUnix = async (options: {
   };
 };
 
-/**
- * Copies bytes between this process's stdin and stdout and a daemon's socket, untouched. This is
- * what `ssh host cycle proxy` runs on the far side. Resolves when either side closes.
- */
 export const bridgeStdio = async (
   path: string,
   io: { stdin: ReadableStream<Uint8Array>; stdout: WritableStream<Uint8Array> },

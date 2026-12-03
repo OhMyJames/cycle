@@ -15,11 +15,6 @@ import {
   type WorktreeHost,
 } from "./worktree-mcp.ts";
 
-/**
- * What a stdio connector's process gets of the daemon's own environment: enough to find and run a
- * program, nothing that could be a key (AGENTS.md: environment only by explicit allowlist). The rest
- * is what the person gave the connector.
- */
 export const STDIO_ENV_ALLOWLIST = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR"] as const;
 
 type StdioTransport = Extract<CatalogEntry["transport"], { type: "stdio" }>;
@@ -28,7 +23,6 @@ type StdioStartResult =
   | { ok: true; bridge: StdioBridge }
   | { ok: false; status: number; message: string };
 
-/** One active session's stdio connector processes, pending starts, and working folder. */
 type SessionSlot = {
   cwd: string;
   bridges: Map<string, StdioBridge>;
@@ -36,10 +30,6 @@ type SessionSlot = {
   active: boolean;
 };
 
-/**
- * What agents get of the connectors: each as an address at the gateway (gateway.ts), and every request that comes to
- * it, sent on to the server with its credentials (http-proxy.ts) or to a process the daemon runs (stdio-bridge.ts).
- */
 export class ConnectorTraffic {
   readonly #state: ConnectorState;
   readonly #signIn: ConnectorSignIn;
@@ -48,15 +38,11 @@ export class ConnectorTraffic {
   readonly #spawn: Spawn;
   readonly #env: Record<string, string | undefined>;
   readonly #sessions = new Map<string, SessionSlot>();
-  /** Moved on by `stopBridges` so an in-flight stdio start never spawns after a change, disable, or removal. */
   readonly #bridgeEpochs = new Map<string, number>();
-  /** Connectors currently updating or being removed: no new stdio process may spawn until the transition finishes. */
   readonly #stopping = new Map<string, number>();
   #gateway: McpGateway | undefined;
-  /** Cycle's own EnterWorktree and ExitWorktree, for the agents that have none of their own (worktree-mcp.ts). */
   #worktrees: { host: WorktreeHost; agents: ReadonlySet<string> } | undefined;
 
-  /** The agents named are given Cycle's worktree tools as a server of their own, beside the connectors. */
   useWorktrees(host: WorktreeHost, agents: Iterable<string>): void {
     this.#worktrees = { host, agents: new Set(agents) };
   }
@@ -77,13 +63,6 @@ export class ConnectorTraffic {
     this.#env = options.env;
   }
 
-  /**
-   * The connectors a session's agent is given as it starts: each enabled one as an http server at
-   * the gateway, with a key of this session's own. `taken`: names the session already has (its own
-   * `mcpServers`), which keep theirs. A plugin's server goes to its own agent only, under the name that agent knows
-   * it by, so that it stands in for the one the plugin declares; signed in or not, or the agent would go and sign in
-   * by itself.
-   */
   async serversFor(
     sessionId: string,
     cwd: string,
@@ -103,7 +82,6 @@ export class ConnectorTraffic {
       agentId !== undefined &&
       this.#worktrees.agents.has(agentId) &&
       !taken.has(WORKTREE_SERVER_NAME) &&
-      // Only where there is a repository to make a worktree of.
       (await repositoryOf(cwd)) !== undefined;
     if (entries.length === 0 && !worktrees) return [];
     this.#gateway ??= McpGateway.start((session, connector, request) =>
@@ -144,7 +122,6 @@ export class ConnectorTraffic {
     ];
   }
 
-  /** The session's agent is gone: its key stops working and its connector processes end. */
   release(sessionId: string): void {
     this.#gateway?.revoke(sessionId);
     const slot = this.#sessions.get(sessionId);
@@ -175,10 +152,6 @@ export class ConnectorTraffic {
     }
   }
 
-  /**
-   * Stops running and starting stdio bridges for `connectorId` and keeps any new one from spawning
-   * until the returned release callback runs after catalog, vault, and generation updates finish.
-   */
   holdBridges(connectorId: string): () => void {
     this.#stopping.set(connectorId, (this.#stopping.get(connectorId) ?? 0) + 1);
     this.stopBridges(connectorId);
@@ -196,7 +169,6 @@ export class ConnectorTraffic {
   async #forward(sessionId: string, connectorId: string, request: Request): Promise<Response> {
     if (connectorId === WORKTREE_CONNECTOR_ID && this.#worktrees !== undefined)
       return handleWorktreeMcp(this.#worktrees.host, sessionId, request);
-    // Read with the entry, before anything is awaited: what this request learns is of these settings.
     const generation = this.#state.generation(connectorId);
     const entry = await this.#state.catalog.get(connectorId);
     if (entry === undefined || !entry.enabled) return new Response("Not found", { status: 404 });
@@ -217,7 +189,6 @@ export class ConnectorTraffic {
       return new Response("The connector changed", { status: 502 });
     }
     if (origin !== undefined && filled(origin.headers, credentials.env) === undefined) {
-      // Not sent with a hole where the person's key goes.
       return new Response("Set this connector's values in Cycle", { status: 401 });
     }
     let response: Response;
@@ -236,7 +207,6 @@ export class ConnectorTraffic {
             response = new Response("Sign in to this connector in Cycle", { status: 401 });
           }
         } else {
-          // Its body is spent; the agent is told no, without the server's invitation to sign in.
           response = new Response("Sign in to this connector in Cycle", { status: 401 });
         }
       }
@@ -308,7 +278,6 @@ export class ConnectorTraffic {
       }
       const started = new StdioBridge(spawned, (failed) => {
         if (slot.bridges.get(connectorId) === started) slot.bridges.delete(connectorId);
-        // Said under the settings it was started with: a change stops it and starts afresh.
         if (failed) {
           this.#state.setRuntime(connectorId, generation, {
             state: "error",

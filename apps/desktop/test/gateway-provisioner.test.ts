@@ -1,12 +1,12 @@
 // The cloud credential's provisioner (CYC-579), against the real gateway handler (in-memory store, on this machine) and
 // real daemons on sockets. No network, no real SSO: the account is a stand-in that holds a JWT the gateway signed.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CycleClient, connectUnix } from "@cycle/client";
-import { Daemon, listenUnix } from "@cycle/daemon";
+import { CycleDb, Daemon, listenUnix } from "@cycle/daemon";
 import { SignInRequired } from "@cycle/oidc";
 import { startMockIdp } from "@cycle/oidc/mock-idp";
 import { loadConfig } from "../../../cloud/gateway/src/config.ts";
@@ -116,7 +116,27 @@ const daemon = async (name: string) => {
     server.close();
     await d.close();
   });
-  return { client, file: join(dataDir, "gateway.json") };
+  return { client, file: join(dataDir, "cycle.db") };
+};
+
+const readStored = <T = { token: string; label: string }>(dbFile: string): T => {
+  const db = CycleDb.open(dirname(dbFile));
+  try {
+    const row = db.kvGet("gateway", "credential");
+    if (!row) throw new Error(`No gateway credential in ${dbFile}`);
+    return JSON.parse(row.valueJson) as T;
+  } finally {
+    db.close();
+  }
+};
+
+const hasStored = (dbFile: string): boolean => {
+  const db = CycleDb.open(dirname(dbFile));
+  try {
+    return db.kvGet("gateway", "credential") !== undefined;
+  } finally {
+    db.close();
+  }
 };
 
 const setup = async () => {
@@ -227,8 +247,8 @@ test("two local installs for the same user do not revoke each other's tokens", a
   // Forced mint on Mac B must not revoke Mac A's token.
   await provB.syncLocation("local", "auto_heal", { force: true });
 
-  const tokenA = (JSON.parse(readFileSync(macA.file, "utf8")) as { token: string }).token;
-  const tokenB = (JSON.parse(readFileSync(macB.file, "utf8")) as { token: string }).token;
+  const tokenA = (readStored(macA.file) as { token: string }).token;
+  const tokenB = (readStored(macB.file) as { token: string }).token;
   expect(tokenA).not.toBe(tokenB);
   const me = (token: string) =>
     fetch(`${gw.baseUrl}/v1/me`, { headers: { authorization: `Bearer ${token}` } });
@@ -269,11 +289,11 @@ test("a connected location is given its own token; connecting again mints nothin
     label: "cycle@local",
   });
   expect(JSON.stringify(status)).not.toContain("cyc_gw_");
-  const file = JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string };
+  const file = readStored(t.local.file) as { token: string };
   expect(file.token.startsWith("cyc_gw_")).toBe(true);
   expect(statSync(t.local.file).mode & 0o777).toBe(0o600);
   // Each daemon holds its own.
-  const other = JSON.parse(readFileSync(t.remote.file, "utf8")) as { token: string; label: string };
+  const other = readStored(t.remote.file) as { token: string; label: string };
   expect(other.token).not.toBe(file.token);
   expect(other.label).toBe("cycle@dev-box#7f3a9c");
   expect(t.provisioner.summary()).toEqual({
@@ -312,9 +332,9 @@ test("a forced sync replaces the token, and the old one stops working", async ()
   const t = await setup();
   const [local] = t.locations as [ConnectedLocation];
   await t.provisioner.connected(local);
-  const first = (JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token;
+  const first = (readStored(t.local.file) as { token: string }).token;
   await t.provisioner.syncAll("sign_in", { force: true });
-  const second = (JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token;
+  const second = (readStored(t.local.file) as { token: string }).token;
   expect(second).not.toBe(first);
   expect(t.live().filter((x) => x.label === "cycle@local").length).toBe(1);
   const me = (token: string) =>
@@ -332,7 +352,7 @@ test("a disabled account is told by the gateway: 401 is an error and the account
   expect(syncedEvents(t.tracked)).toEqual(
     expect.arrayContaining([{ location: "local", trigger: "connect", result: "unauthorized" }]),
   );
-  expect(existsSync(t.local.file)).toBe(false);
+  expect(hasStored(t.local.file)).toBe(false);
 });
 
 test("offline: marked offline, nothing thrown, and a retry brings it up", async () => {
@@ -399,18 +419,11 @@ test("a daemon without the methods is unsupported, quietly", async () => {
 test("signing out clears every daemon and revokes what was minted; no token is reported", async () => {
   const t = await setup();
   await t.provisioner.syncAll("connect", { force: false });
-  const secrets = t.locations.map(
-    (l) =>
-      (
-        JSON.parse(
-          readFileSync(join(dir, l.id === "local" ? "local" : "remote", "gateway.json"), "utf8"),
-        ) as { token: string }
-      ).token,
-  );
+  const secrets = [t.local.file, t.remote.file].map((f) => readStored(f).token);
   expect(t.live().length).toBe(2);
   await t.provisioner.clearAll("sign_out");
-  expect(existsSync(t.local.file)).toBe(false);
-  expect(existsSync(t.remote.file)).toBe(false);
+  expect(hasStored(t.local.file)).toBe(false);
+  expect(hasStored(t.remote.file)).toBe(false);
   expect(t.live()).toEqual([]);
   expect(await t.locations[0]?.client.gatewayStatus()).toEqual({ configured: false });
   const cleared = t.tracked
@@ -482,19 +495,17 @@ test("a slow daemon does not hold the sign-out back", async () => {
 test("syncLocation forces a fresh token for one location with auto_heal trigger", async () => {
   const t = await setup();
   await t.provisioner.syncAll("connect", { force: false });
-  const localBefore = (JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token;
-  const remoteBefore = (JSON.parse(readFileSync(t.remote.file, "utf8")) as { token: string }).token;
+  const localBefore = (readStored(t.local.file) as { token: string }).token;
+  const remoteBefore = (readStored(t.remote.file) as { token: string }).token;
 
   const already = await t.provisioner.syncLocation("local", "manual", { force: false });
   expect(already).toBe("already_synced");
-  expect((JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token).toBe(
-    localBefore,
-  );
+  expect((readStored(t.local.file) as { token: string }).token).toBe(localBefore);
 
   const healed = await t.provisioner.syncLocation("local", "auto_heal", { force: true });
   expect(healed).toBe("ok");
-  const localAfter = (JSON.parse(readFileSync(t.local.file, "utf8")) as { token: string }).token;
-  const remoteAfter = (JSON.parse(readFileSync(t.remote.file, "utf8")) as { token: string }).token;
+  const localAfter = (readStored(t.local.file) as { token: string }).token;
+  const remoteAfter = (readStored(t.remote.file) as { token: string }).token;
   expect(localAfter).not.toBe(localBefore);
   expect(remoteAfter).toBe(remoteBefore);
   expect(syncedEvents(t.tracked).at(-1)).toEqual({
@@ -533,7 +544,7 @@ test("migrating from legacy bare cycle@local mints per-install label and revokes
     timeoutMs: 3_000,
   });
   expect(await oldProvisioner.connected(loc)).toBe("ok");
-  const legacyToken = (JSON.parse(readFileSync(local.file, "utf8")) as { token: string }).token;
+  const legacyToken = (readStored(local.file) as { token: string }).token;
   expect((await local.client.gatewayStatus()).label).toBe("cycle@local");
 
   // Upgraded app connects with a per-install localId: migrates and revokes legacy `cycle@local`.
@@ -550,7 +561,7 @@ test("migrating from legacy bare cycle@local mints per-install label and revokes
 
   const nextStatus = await local.client.gatewayStatus();
   expect(nextStatus.label).toBe(labelOf(loc, "install-mac-upgraded"));
-  const nextToken = (JSON.parse(readFileSync(local.file, "utf8")) as { token: string }).token;
+  const nextToken = (readStored(local.file) as { token: string }).token;
   expect(nextToken).not.toBe(legacyToken);
 
   // Old bare `cycle@local` token must be revoked on cloud/gateway; new token works.
@@ -589,7 +600,7 @@ test("forced first sync on a legacy bare cycle@local daemon revokes the old toke
     timeoutMs: 3_000,
   });
   expect(await oldProvisioner.connected(loc)).toBe("ok");
-  const legacyToken = (JSON.parse(readFileSync(local.file, "utf8")) as { token: string }).token;
+  const legacyToken = (readStored(local.file) as { token: string }).token;
   expect((await local.client.gatewayStatus()).label).toBe("cycle@local");
 
   // Upgraded app performs a forced first sync (e.g. sign_in / Reconnect / auto_heal), with GET /v1/tokens failing once.
@@ -667,7 +678,7 @@ test("two desktops sharing one remote daemon do not re-mint on reconnect", async
   const provB = makeProvisioner(locDesktopB);
 
   expect(await provA.connected(locDesktopA)).toBe("ok");
-  const tokenAfterA = (JSON.parse(readFileSync(remote.file, "utf8")) as { token: string }).token;
+  const tokenAfterA = (readStored(remote.file) as { token: string }).token;
   const totalAfterA = gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length;
 
   // Desktop B has a different remote location id/label, yet sees same userId + baseUrl -> already_synced!
@@ -676,9 +687,7 @@ test("two desktops sharing one remote daemon do not re-mint on reconnect", async
   expect(gw.store.listGatewayTokens({ userId: ada.id, includeRevoked: true }).length).toBe(
     totalAfterA,
   );
-  expect((JSON.parse(readFileSync(remote.file, "utf8")) as { token: string }).token).toBe(
-    tokenAfterA,
-  );
+  expect((readStored(remote.file) as { token: string }).token).toBe(tokenAfterA);
 });
 
 test("readOrCreateLocalId creates, reads, handles concurrent race, and falls back deterministically when unwritable", async () => {
@@ -715,20 +724,20 @@ test("a daemon reconnecting while signed out has its stale gateway.json cleared 
   const t = await setup();
   const [local, remote] = t.locations as [ConnectedLocation, ConnectedLocation];
   await Promise.all([t.provisioner.connected(local), t.provisioner.connected(remote)]);
-  expect(existsSync(t.local.file)).toBe(true);
-  expect(existsSync(t.remote.file)).toBe(true);
+  expect(hasStored(t.local.file)).toBe(true);
+  expect(hasStored(t.remote.file)).toBe(true);
 
   // Remote daemon is temporarily disconnected during sign-out so clearAll reaches only local.
   t.locations.splice(1, 1);
   await t.provisioner.clearAll("sign_out");
   t.state.identity = undefined;
-  expect(existsSync(t.local.file)).toBe(false);
-  expect(existsSync(t.remote.file)).toBe(true);
+  expect(hasStored(t.local.file)).toBe(false);
+  expect(hasStored(t.remote.file)).toBe(true);
 
   // Remote daemon reconnects while nobody is signed in: its stale gateway.json must be cleared.
   t.locations.push(remote);
   expect(await t.provisioner.connected(remote)).toBe("signed_out");
-  expect(existsSync(t.remote.file)).toBe(false);
+  expect(hasStored(t.remote.file)).toBe(false);
   expect(await remote.client.gatewayStatus()).toEqual({ configured: false });
   expect((await remote.client.teamStatus()).state).toBe("disconnected");
   expect(t.tracked.at(-1)).toEqual([
@@ -777,7 +786,7 @@ test("forced local sync continues minting when the legacy-label gatewayStatus pr
 
   expect(await provisioner.syncLocation("local", "auto_heal", { force: true })).toBe("ok");
   expect(statusCalls).toBe(1);
-  expect(existsSync(local.file)).toBe(true);
+  expect(hasStored(local.file)).toBe(true);
   expect((await local.client.gatewayStatus()).label).toBe(labelOf(loc, "install-mac-flaky"));
 });
 
@@ -850,7 +859,7 @@ test("issuer mismatch fails GatewayProvisioner before sending any Authorization 
   expect(received).toEqual([]);
   expect(fetchCalled).toBe(0);
   expect(idp.stats.refreshed).toBe(0);
-  expect(existsSync(local.file)).toBe(false);
+  expect(hasStored(local.file)).toBe(false);
   expect(tracked.every(([, props]) => (props as { result?: string }).result === "failed")).toBe(
     true,
   );
@@ -875,10 +884,10 @@ test("issuer mismatch fails GatewayProvisioner before sending any Authorization 
     timeoutMs: 3_000,
   });
   expect(await clearProvisioner.connected(loc)).toBe("ok");
-  expect(existsSync(local.file)).toBe(true);
+  expect(hasStored(local.file)).toBe(true);
   activeBaseUrl = `http://127.0.0.1:${sink.port}/gateway`;
   await clearProvisioner.clearAll("sign_out");
-  expect(existsSync(local.file)).toBe(false);
+  expect(hasStored(local.file)).toBe(false);
   expect(received).toEqual([]);
   expect(clearLogs.some((line) => line.includes("IssuerMismatchError"))).toBe(true);
   expect(clearTracked.at(-1)).toEqual([
@@ -918,7 +927,7 @@ test("createGatewayProvisionerForAccount normalizes trailing slashes and blocks 
     timeoutMs: 3_000,
   });
   expect(await provisioner.connected(loc)).toBe("ok");
-  expect(existsSync(local.file)).toBe(true);
+  expect(hasStored(local.file)).toBe(true);
 
   // Main-process wiring invariant: Account has no bare accessToken, and app.ts wires GatewayProvisioner via tokenFor.
   const appSource = readFileSync(new URL("../src/main/app.ts", import.meta.url), "utf8");

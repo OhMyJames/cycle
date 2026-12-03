@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { appendFile, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
@@ -426,7 +426,10 @@ test("a watched session whose history cannot be read does not keep the host from
   drop();
   await until(() => states.includes("reconnecting"), "the loss to be noticed");
   await restart();
-  await appendFile(join(dir, "sessions", `${damaged}.jsonl`), "this is not a record\n");
+  const { CycleDb } = await import("@cycle/daemon");
+  const db = CycleDb.open(dir);
+  db.markHistoryFailed(damaged);
+  db.close();
   network(true);
   await until(() => a.state === "connected", "the reconnect");
 

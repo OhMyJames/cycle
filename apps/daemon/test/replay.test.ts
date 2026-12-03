@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { attach, JsonlLogStore, type LogRecord } from "../src/index.ts";
+import { attach, CycleDb, type LogRecord, SqliteLogStore } from "../src/index.ts";
 import { eachTempDir } from "./support.ts";
 
 let dir: string;
@@ -7,7 +7,7 @@ eachTempDir((made) => {
   dir = made;
 });
 
-const open = () => new JsonlLogStore({ dir }).open("s1");
+const open = () => new SqliteLogStore({ db: CycleDb.open(dir) }).open("s1");
 const seqs = (records: LogRecord[]) => records.map((r) => r.seq);
 
 test("attaching at the tail needs no history scan and keeps records written during the snapshot", async () => {

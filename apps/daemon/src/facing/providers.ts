@@ -1,4 +1,3 @@
-// The owner's model providers (docs/adapters/codex.md "自带模型"): list, change, remove. A key goes in once; no answer holds one.
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import { providersCatalog, providersList, providersRemove, providersSave } from "@cycle/protocol";
 import { type Core, cycleOn } from "./core.ts";

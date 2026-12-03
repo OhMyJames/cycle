@@ -1,14 +1,8 @@
 import { z } from "zod";
 import { cycleMethod } from "./method.ts";
 
-/**
- * What the Diff tab's workspace view may ask of a session's folder (docs/protocol.md §8 "工作区的改动"): which files
- * differ from `HEAD`, and one file's patch, computed by git in a trusted repository.
- */
 export const DIFF_LIMITS = {
-  /** Files listed. */
   files: 1_000,
-  /** Bytes of one patch, and of an untracked file whose lines are counted. */
   patch: 1024 * 1024,
 } as const;
 
@@ -18,7 +12,6 @@ export const DiffFileSchema = z.object({
   additions: z.number().int().nonnegative().optional(),
   deletions: z.number().int().nonnegative().optional(),
   binary: z.boolean().optional(),
-  /** A repository inside the folder, not tracked: listed by its name, with no lines and no patch. */
   folder: z.boolean().optional(),
 });
 export type DiffFile = z.infer<typeof DiffFileSchema>;
@@ -26,7 +19,6 @@ export type DiffFile = z.infer<typeof DiffFileSchema>;
 export const DiffStatusSchema = z.discriminatedUnion("state", [
   z.object({
     state: z.literal("ok"),
-    /** The commit compared with; null before the first one (compared with nothing). */
     head: z.string().nullable(),
     files: z.array(DiffFileSchema),
     truncated: z.boolean(),

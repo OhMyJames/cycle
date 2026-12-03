@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { appendFile, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { CycleErrorCode, type DocRead, META } from "@cycle/protocol";
-import { Daemon, JsonlLogStore, type LogStore, type SessionLog } from "../src/index.ts";
+import { CycleDb, Daemon, type LogStore, type SessionLog, SqliteLogStore } from "../src/index.ts";
 import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { daemonHarness } from "./support.ts";
@@ -184,11 +184,9 @@ test("every logged update carries the time it was logged, the same live and repl
   expect(replayed.map((s) => [s.seq, s.ts])).toEqual(records.map((s) => [s.seq, s.ts]));
   // replay_complete marks a place, and the snapshot after it is now: neither has a record's time.
   for (const s of late.seen.slice(-2)) expect(s.ts).toBeUndefined();
-  // It is the log's own time.
-  const lines = (await readFile(join(dir, "sessions", `${sessionId}.jsonl`), "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as { seq: number; ts: string });
+  const db = CycleDb.open(dir);
+  const lines = db.readRecords(sessionId, 0, 10_000);
+  db.close();
   for (const r of records) expect(r.ts).toBe(lines.find((l) => l.seq === r.seq)?.ts);
 });
 
@@ -219,10 +217,9 @@ test("a list of commands the same as the last one on record is not written, and 
     updates.map((s) => s.update.availableCommands?.map((c) => c.name).join());
   const seen = client.seen.filter((s) => s.update.sessionUpdate === "available_commands_update");
   expect(named(seen as never)).toEqual(["a", "a,b"]);
-  const lines = (await readFile(join(dir, "sessions", `${sessionId}.jsonl`), "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as { data: { sessionUpdate?: string } });
+  const db = CycleDb.open(dir);
+  const lines = db.readRecords(sessionId, 0, 10_000) as { data: { sessionUpdate?: string } }[];
+  db.close();
   expect(lines.filter((l) => l.data.sessionUpdate === "available_commands_update")).toHaveLength(2);
 });
 
@@ -280,11 +277,10 @@ test("a permission request goes to every attached client; the first answer wins"
   await b.agent.request(methods.agent.session.resume, { sessionId, cwd: "/tmp" });
   await b.agent.request(methods.agent.session.prompt, { sessionId, prompt: text("ask") });
   await until(() => outcomes.length === 1, "the agent to be answered");
+  await until(() => b.resolved.length === 1, "request_resolved");
   expect(outcomes[0]).toMatchObject({ outcome: { outcome: "selected", optionId: "allow" } });
   expect(a.permissions).toHaveLength(1);
   expect(b.permissions).toHaveLength(1);
-  // The client that did not answer is told it has been dealt with.
-  await until(() => b.resolved.length === 1, "request_resolved");
   expect(b.resolved[0]).toMatchObject({ sessionId });
   expect(a.resolved).toHaveLength(0);
 });
@@ -731,13 +727,15 @@ test("an index written before it said whether anything was said is read from the
   await until(() => c.ended() >= 1, "the turn to end");
   await first.daemon.close();
   open.length = 0;
-  // As an older daemon wrote it: no `prompted` on any entry.
-  const path = join(dir, "index.json");
-  const index = JSON.parse(await readFile(path, "utf8")) as {
-    sessions: Record<string, Record<string, unknown>>;
-  };
-  for (const entry of Object.values(index.sessions)) delete entry.prompted;
-  await writeFile(path, JSON.stringify(index));
+  {
+    const db = CycleDb.open(dir);
+    for (const row of db.sessionRows()) {
+      const entry = JSON.parse(row.entryJson) as Record<string, unknown>;
+      delete entry.prompted;
+      db.putSession(row.id, entry.createdAt as string, JSON.stringify(entry));
+    }
+    db.close();
+  }
 
   const second = await start();
   const d = await connectClient(second.daemon);
@@ -746,11 +744,15 @@ test("an index written before it said whether anything was said is read from the
   ).toEqual([spoken]);
   await second.daemon.close();
   open.length = 0;
-  const kept = JSON.parse(await readFile(path, "utf8")) as {
-    sessions: Record<string, { prompted?: boolean }>;
-  };
-  expect(kept.sessions[spoken]?.prompted).toBe(true);
-  expect(kept.sessions[silent]?.prompted).toBe(false);
+  {
+    const db = CycleDb.open(dir);
+    const sessions = Object.fromEntries(
+      db.sessionRows().map((r) => [r.id, JSON.parse(r.entryJson) as { prompted?: boolean }]),
+    );
+    db.close();
+    expect(sessions[spoken]?.prompted).toBe(true);
+    expect(sessions[silent]?.prompted).toBe(false);
+  }
 });
 
 test("refuses a different major protocol version", async () => {
@@ -902,7 +904,9 @@ test("explicit creation settings are checked before starting or storing a sessio
     data: { configId: "model" },
   });
   expect((await c.agent.request(methods.agent.session.list, {})).sessions).toEqual([]);
-  expect(await readdir(join(dir, "sessions"))).toEqual([]);
+  const dbCheck = CycleDb.open(dir);
+  expect(dbCheck.sessionRows()).toEqual([]);
+  dbCheck.close();
   fake.control.rejectConfig.clear();
   fake.log.configs.length = 0;
   await create({ mode: "plan", model: "custom-model" });
@@ -1320,12 +1324,17 @@ test("a mark the index holds past the end of the log is brought back to it", asy
   await until(() => c.ended() >= 1, "the turn to end");
   await first.daemon.close();
   open.length = 0;
-  // As after a crash that cost the log its tail: the index says more than the log has.
-  const path = join(dir, "index.json");
-  const stored = JSON.parse(await readFile(path, "utf8"));
-  stored.sessions[sessionId].readSeq = 9999;
-  stored.sessions[sessionId].attentionSeq = 9999;
-  await writeFile(path, JSON.stringify(stored));
+  {
+    const db = CycleDb.open(dir);
+    for (const row of db.sessionRows()) {
+      if (row.id !== sessionId) continue;
+      const entry = JSON.parse(row.entryJson) as Record<string, unknown>;
+      entry.readSeq = 9999;
+      entry.attentionSeq = 9999;
+      db.putSession(row.id, entry.createdAt as string, JSON.stringify(entry));
+    }
+    db.close();
+  }
 
   const second = await start();
   const d = await connectClient(second.daemon);
@@ -1350,7 +1359,7 @@ test("the daemon says it takes mark_read, and speaks protocol 0.2", async () => 
  * to refuse the writes of some kinds (all kinds with "*").
  */
 const flaky = (beforeRead?: () => Promise<void>, onQueueWrite?: () => Promise<void>) => {
-  const real = new JsonlLogStore({ dir: join(dir, "sessions") });
+  const real = new SqliteLogStore({ db: CycleDb.open(dir) });
   const state = { opens: new Map<string, number>(), failing: new Set<string>() };
   const store: LogStore = {
     exists: (id) => real.exists(id),
@@ -1548,15 +1557,23 @@ test("a session that cannot be loaded can be asked for again", async () => {
   await one.daemon.close();
   open.length = 0;
 
-  const file = join(dir, "sessions", `${sessionId}.jsonl`);
-  const good = await readFile(file, "utf8");
-  await writeFile(file, `${good}{not json}\n`);
+  {
+    const db = CycleDb.open(dir);
+    db.markHistoryFailed(sessionId);
+    db.close();
+  }
   const { daemon } = await startOn(flaky().store);
   const c = await connectClient(daemon);
   await expect(
     c.agent.request(methods.agent.session.resume, { sessionId, cwd: "/tmp" }),
   ).rejects.toMatchObject({ code: CycleErrorCode.LogUnavailable });
-  await writeFile(file, good);
+  {
+    const db = CycleDb.open(dir);
+    db.sqlite
+      .query("UPDATE session_logs SET history_failed = 0 WHERE session_id = ?")
+      .run(sessionId);
+    db.close();
+  }
   await c.agent.request(methods.agent.session.resume, { sessionId, cwd: "/tmp" });
 });
 
@@ -1658,10 +1675,11 @@ const seedSessions = async (count: number) => {
 
 test("a session whose history is damaged is listed with a marker; the others are listed and open as usual", async () => {
   const [good, bad] = (await seedSessions(2)) as [string, string];
-  const file = join(dir, "sessions", `${bad}.jsonl`);
-  const lines = (await readFile(file, "utf8")).split("\n");
-  lines.splice(1, 0, "{this is not json}");
-  await writeFile(file, lines.join("\n"));
+  {
+    const db = CycleDb.open(dir);
+    db.markHistoryFailed(bad);
+    db.close();
+  }
 
   const { daemon } = await start();
   const c = await connectClient(daemon);
@@ -1674,7 +1692,6 @@ test("a session whose history is damaged is listed with a marker; the others are
   expect(meta(bad)["cycle/state"]).toBe("stopped");
   expect(meta(good)["cycle/historyFailed"]).toBeUndefined();
   expect(meta(good)["cycle/lastSeq"]).toBeGreaterThan(0);
-  // The damaged one says so when it is opened; the healthy one opens and works.
   await expect(
     c.agent.request(methods.agent.session.resume, { sessionId: bad, cwd: "/tmp" }),
   ).rejects.toMatchObject({ code: CycleErrorCode.LogUnavailable });
@@ -1686,10 +1703,13 @@ test("a session whose history is damaged is listed with a marker; the others are
   await until(() => c.ended() >= 1, "the healthy session to take a turn");
 });
 
-test("a session whose history file is gone is listed as unreadable, and no empty file is made in its place", async () => {
+test("a session whose history log row is gone is listed as unreadable, and no empty log is made in its place", async () => {
   const [good, lost] = (await seedSessions(2)) as [string, string];
-  const file = join(dir, "sessions", `${lost}.jsonl`);
-  await rm(file);
+  {
+    const db = CycleDb.open(dir);
+    db.removeLog(lost);
+    db.close();
+  }
 
   const { daemon } = await start();
   const c = await connectClient(daemon);
@@ -1698,12 +1718,9 @@ test("a session whose history file is gone is listed as unreadable, and no empty
     (listed.find((s) => s.sessionId === id)?._meta ?? {}) as Record<string, unknown>;
   expect(meta(lost)["cycle/historyFailed"]).toBe(true);
   expect(meta(good)["cycle/historyFailed"]).toBeUndefined();
-  expect(existsSync(file)).toBe(false);
   await expect(
     c.agent.request(methods.agent.session.resume, { sessionId: lost, cwd: "/tmp" }),
   ).rejects.toMatchObject({ code: CycleErrorCode.LogUnavailable });
-  expect(existsSync(file)).toBe(false);
-  // The way out: it can still be deleted.
   await c.agent.request(methods.agent.session.delete, { sessionId: lost });
   const after = (await c.agent.request(methods.agent.session.list, {})).sessions;
   expect(after.map((s) => s.sessionId)).toEqual([good]);
@@ -1891,9 +1908,29 @@ for (const outcome of ["send", "cancel", "exit", "disk"] as const) {
   });
 }
 
-test("a half line left by a crash is not damage: the session is listed and opens as before", async () => {
-  const [id] = (await seedSessions(1)) as [string];
-  await appendFile(join(dir, "sessions", `${id}.jsonl`), '{"seq": 99, "kind":"upd');
+test("a half line left by a crash in a legacy .jsonl is truncated on migration: the session is listed and opens", async () => {
+  const id = "legacy-crash";
+  const ts = "2026-11-18T00:00:00.000Z";
+  await Bun.write(
+    join(dir, "index.json"),
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        [id]: {
+          agent: "fake",
+          agentSessionId: id,
+          cwd: "/tmp",
+          createdAt: ts,
+          prompted: true,
+          turnOpen: false,
+        },
+      },
+    }),
+  );
+  await Bun.write(
+    join(dir, "sessions", `${id}.jsonl`),
+    `${JSON.stringify({ seq: 1, ts, kind: "update", data: { sessionUpdate: "user_message", content: text("hi") } })}\n{"seq": 99, "kind":"upd`,
+  );
   const { daemon } = await start();
   const c = await connectClient(daemon);
   const listed = (await c.agent.request(methods.agent.session.list, {})).sessions;
@@ -1905,7 +1942,7 @@ test("a half line left by a crash is not damage: the session is listed and opens
 });
 
 test("a session being deleted cannot be opened again while its log is being removed, and a list read meanwhile goes on", async () => {
-  const real = new JsonlLogStore({ dir: join(dir, "sessions") });
+  const real = new SqliteLogStore({ db: CycleDb.open(dir) });
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => {
     release = resolve;
@@ -1943,21 +1980,24 @@ test("a session being deleted cannot be opened again while its log is being remo
 
 test("a session whose history is damaged can be deleted", async () => {
   const [good, bad] = (await seedSessions(2)) as [string, string];
-  const file = join(dir, "sessions", `${bad}.jsonl`);
-  const lines = (await readFile(file, "utf8")).split("\n");
-  lines.splice(1, 0, "{this is not json}");
-  await writeFile(file, lines.join("\n"));
+  {
+    const db = CycleDb.open(dir);
+    db.markHistoryFailed(bad);
+    db.close();
+  }
   const { daemon } = await start();
   const c = await connectClient(daemon);
   await c.agent.request(methods.agent.session.delete, { sessionId: bad });
   const listed = (await c.agent.request(methods.agent.session.list, {})).sessions;
   expect(listed.map((s) => s.sessionId)).toEqual([good]);
-  await expect(readFile(file, "utf8")).rejects.toThrow();
+  const db = CycleDb.open(dir);
+  expect(db.logMeta(bad)).toBeUndefined();
+  db.close();
 });
 
 test("a list that is being read when a session is deleted leaves that session out and goes on", async () => {
   const [first, second] = (await seedSessions(2)) as [string, string];
-  const real = new JsonlLogStore({ dir: join(dir, "sessions") });
+  const real = new SqliteLogStore({ db: CycleDb.open(dir) });
   let release: () => void = () => {};
   const gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -1985,7 +2025,7 @@ test("a list that is being read when a session is deleted leaves that session ou
 });
 
 test("a session that is being deleted cannot be prompted or opened", async () => {
-  const real = new JsonlLogStore({ dir: join(dir, "sessions") });
+  const real = new SqliteLogStore({ db: CycleDb.open(dir) });
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => {
     release = resolve;
@@ -2098,7 +2138,9 @@ test("tool input and output are kept without credentials: on disk, live, and in 
     true,
   );
 
-  const disk = await readFile(join(dir, "sessions", `${sessionId}.jsonl`), "utf8").catch(() => "");
+  const db1 = CycleDb.open(dir);
+  const disk = JSON.stringify(db1.readRecords(sessionId, 0, 10_000));
+  db1.close();
   expect(disk).toContain("tool_call");
   const everywhere = [
     disk,
@@ -2107,7 +2149,6 @@ test("tool input and output are kept without credentials: on disk, live, and in 
     JSON.stringify(late.seen),
   ];
   for (const where of everywhere) for (const secret of secrets) expect(where).not.toContain(secret);
-  // What a person needs to read the call is still there.
   expect(disk).toContain("curl https://example.test");
   expect(disk).toContain("/home/x");
   expect(disk).toContain("USER=me");
@@ -2130,7 +2171,9 @@ test("a form's answer stays out of the log", async () => {
   await c.agent.request(methods.agent.session.prompt, { sessionId, prompt: text("go") });
   await until(() => c.elicitations.length === 1, "the form");
   await Bun.sleep(50);
-  const disk = await readFile(join(dir, "sessions", `${sessionId}.jsonl`), "utf8");
+  const db2 = CycleDb.open(dir);
+  const disk = JSON.stringify(db2.readRecords(sessionId, 0, 10_000));
+  db2.close();
   expect(disk).not.toContain("form-answer-value");
 });
 
@@ -2309,18 +2352,18 @@ test("plan limits are kept limit by limit: one process's older word of a limit d
 
 test("an older index's sessions are read once each to be listed, a few at a time, and not again after a restart", async () => {
   const ids = await seedSessions(6);
-  // As an older daemon wrote it: neither `prompted` nor `turnOpen` on any entry.
-  const path = join(dir, "index.json");
-  const index = JSON.parse(await readFile(path, "utf8")) as {
-    sessions: Record<string, Record<string, unknown>>;
-  };
-  for (const entry of Object.values(index.sessions)) {
-    delete entry.prompted;
-    delete entry.turnOpen;
+  {
+    const db = CycleDb.open(dir);
+    for (const row of db.sessionRows()) {
+      const entry = JSON.parse(row.entryJson) as Record<string, unknown>;
+      delete entry.prompted;
+      delete entry.turnOpen;
+      db.putSession(row.id, entry.createdAt as string, JSON.stringify(entry));
+    }
+    db.close();
   }
-  await writeFile(path, JSON.stringify(index));
 
-  const real = new JsonlLogStore({ dir: join(dir, "sessions") });
+  const real = new SqliteLogStore({ db: CycleDb.open(dir) });
   let reads = 0;
   let opening = 0;
   let mostAtOnce = 0;
@@ -2330,7 +2373,6 @@ test("an older index's sessions are read once each to be listed, a few at a time
     open: async (id, mode) => {
       opening++;
       mostAtOnce = Math.max(mostAtOnce, opening);
-      // Long enough for the others to be asked for meanwhile, if they are going to be.
       await Bun.sleep(5);
       const log = await real.open(id, mode);
       opening--;
@@ -2346,7 +2388,6 @@ test("an older index's sessions are read once each to be listed, a few at a time
   const c = await connectClient(first.daemon);
   const listed = (await c.agent.request(methods.agent.session.list, SAID)).sessions;
   expect(listed.map((s) => s.sessionId).sort()).toEqual([...ids].sort());
-  // Both what the index lacked came from one read of each log, beyond the one that opened it.
   expect(reads).toBe(ids.length);
   expect(mostAtOnce).toBeGreaterThan(1);
   expect(mostAtOnce).toBeLessThanOrEqual(4);
@@ -2362,42 +2403,43 @@ test("an older index's sessions are read once each to be listed, a few at a time
   expect(reads).toBe(0);
 });
 
-test("session/list answers settled sessions from index without opening .jsonl files, and falls back if a file changes", async () => {
+test("session/list answers settled sessions from cycle.db without opening logs, and falls back if a log fails", async () => {
   const ids = (await seedSessions(3)) as [string, string, string];
-  const real = new JsonlLogStore({ dir: join(dir, "sessions") });
   const opened: string[] = [];
-  const store: LogStore = {
-    exists: (id) => real.exists(id),
-    remove: (id) => real.remove(id),
-    stamp: (id) => real.stamp(id),
-    open: async (id, mode) => {
-      opened.push(id);
-      return real.open(id, mode);
-    },
+  const origOpen = SqliteLogStore.prototype.open;
+  SqliteLogStore.prototype.open = async function (id, mode) {
+    opened.push(id);
+    return origOpen.call(this, id, mode);
   };
-  const restarted = await startOn(store);
-  const c = await connectClient(restarted.daemon);
-  const rows = (await c.agent.request(methods.agent.session.list, SAID)).sessions;
-  expect(rows.map((s) => s.sessionId).sort()).toEqual([...ids].sort());
-  expect(opened).toEqual([]);
-  for (const row of rows) {
-    const meta = (row._meta ?? {}) as Record<string, unknown>;
-    expect(meta["cycle/lastSeq"]).toBeGreaterThan(0);
-    expect(typeof row.updatedAt).toBe("string");
-  }
-  await restarted.daemon.close();
+  try {
+    const restarted = await start();
+    const c = await connectClient(restarted.daemon);
+    const rows = (await c.agent.request(methods.agent.session.list, SAID)).sessions;
+    expect(rows.map((s) => s.sessionId).sort()).toEqual([...ids].sort());
+    expect(opened).toEqual([]);
+    for (const row of rows) {
+      const meta = (row._meta ?? {}) as Record<string, unknown>;
+      expect(meta["cycle/lastSeq"]).toBeGreaterThan(0);
+      expect(typeof row.updatedAt).toBe("string");
+    }
+    await restarted.daemon.close();
+    open.length = 0;
 
-  // Touching/damaging one file invalidates its logStamp so `session/list` opens and flags it while keeping the rest cold.
-  await writeFile(join(dir, "sessions", `${ids[0]}.jsonl`), "corrupt\n");
-  const afterDamage = await startOn(store);
-  const d = await connectClient(afterDamage.daemon);
-  const listed = (await d.agent.request(methods.agent.session.list, SAID)).sessions;
-  expect(opened).toEqual([ids[0]]);
-  const badMeta = (listed.find((s) => s.sessionId === ids[0])?._meta ?? {}) as Record<
-    string,
-    unknown
-  >;
-  expect(badMeta["cycle/historyFailed"]).toBe(true);
+    const db = CycleDb.open(dir);
+    db.markHistoryFailed(ids[0]);
+    db.close();
+    const afterDamage = await start();
+    const d = await connectClient(afterDamage.daemon);
+    const listed = (await d.agent.request(methods.agent.session.list, SAID)).sessions;
+    expect(opened).toEqual([ids[0]]);
+    const badMeta = (listed.find((s) => s.sessionId === ids[0])?._meta ?? {}) as Record<
+      string,
+      unknown
+    >;
+    expect(badMeta["cycle/historyFailed"]).toBe(true);
+  } finally {
+    SqliteLogStore.prototype.open = origOpen;
+  }
 });
 
 test("session/new validates and persists _meta['cycle/origin'] and returns it in session/list (CYC-534)", async () => {

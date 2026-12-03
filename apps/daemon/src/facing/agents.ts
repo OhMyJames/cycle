@@ -1,5 +1,3 @@
-// The agents (docs/protocol.md §8 "agent"): which there are, the defaults a person set for each, and the plan usage
-// each told. And the daemon's own update state (docs/protocol.md §3), which has no module of its own.
 import type { AgentApp } from "@agentclientprotocol/sdk/experimental/v2";
 import {
   agentDefaultsRead,

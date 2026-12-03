@@ -2,22 +2,18 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
 export type Fetch = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
-/** Which identity provider, and which application of it: a public client has an id and no secret. */
 export type OidcClient = { issuer: string; clientId: string };
 
-/** Clawdot's SSO: authentik, the public client shrimpdot-durable and cycle_v2 sign in with. */
 export const CLAWDOT_SSO: OidcClient = {
   issuer: "https://sso.shrimpdot.ai/application/o/clawdot-team/",
   clientId: "clawdot-team",
 };
 
-/** The cloud gateway's OIDC broker (`cloud/gateway`): the desktop signs in here, not at authentik directly. */
 export const CYCLE_GATEWAY_SSO: OidcClient = {
   issuer: "https://cycle.ops.shrimpdot.ai/gateway",
   clientId: "cycle-desktop",
 };
 
-/** `offline_access` is what makes the provider issue a refresh token. */
 export const SCOPE = "openid profile email offline_access";
 
 export type Endpoints = {
@@ -29,31 +25,25 @@ export type Endpoints = {
 
 export type Tokens = {
   accessToken: string;
-  /** Milliseconds since the epoch. */
   expiresAt: number;
   refreshToken?: string;
   idToken?: string;
 };
 
-/** Who signed in, as the ID token says. */
 export type Identity = { sub: string; name: string; email: string };
 
-/** The provider will not take the refresh token again (`invalid_grant`): expired, revoked or used. Only signing in helps. */
 export class SignInRequired extends Error {
   override name = "SignInRequired";
 }
 
-/** The provider could not be reached, did not answer in time, or failed itself (5xx): try again later. */
 export class Unreachable extends Error {
   override name = "Unreachable";
 }
 
-/** The provider answered, and said no for a reason that trying again will not change (a 4xx other than invalid_grant). */
 export class Refused extends Error {
   override name = "Refused";
   constructor(
     message: string,
-    /** The OAuth error word (`invalid_client`, …): a word of the protocol, never a token. */
     readonly code: string,
   ) {
     super(message);
@@ -73,10 +63,6 @@ const withSlash = (issuer: string) => (issuer.endsWith("/") ? issuer : `${issuer
 
 const LOOPBACK = new Set(["127.0.0.1", "[::1]", "localhost"]);
 
-/**
- * Where a provider's endpoint may be: https, or http on this machine for a stand-in in a test. A discovery document that
- * names anything else (a downgrade to http on the network) is not followed.
- */
 export const allowedEndpoint = (url: string): boolean => {
   try {
     const parsed = new URL(url);
@@ -87,7 +73,6 @@ export const allowedEndpoint = (url: string): boolean => {
   }
 };
 
-/** A fetch that went wrong before an answer, as `Unreachable`, with no part of the request in its message. */
 const send = async (fetch: Fetch, url: string, init: RequestInit): Promise<Response> => {
   try {
     return await fetch(url, {
@@ -114,7 +99,6 @@ export async function discover(fetch: Fetch, issuer: string): Promise<Endpoints>
   const body: unknown = await response.json().catch(() => undefined);
   if (!isFields(body))
     throw new Refused("The sign-in service's discovery is not JSON", "discovery");
-  // The document must be the issuer's own (OIDC Discovery §4.3): one that names another is not trusted.
   if (withSlash(text(body.issuer) ?? "") !== withSlash(issuer))
     throw new Refused("The sign-in service's discovery names another issuer", "discovery");
   const authorization = text(body.authorization_endpoint);
@@ -133,20 +117,17 @@ export async function discover(fetch: Fetch, issuer: string): Promise<Endpoints>
   };
 }
 
-/** A random value for `state`, `nonce` or a PKCE verifier: 32 bytes, base64url. */
 export const randomValue = (): string => randomBytes(32).toString("base64url");
 
 export const challengeOf = (verifier: string): string =>
   createHash("sha256").update(verifier).digest("base64url");
 
-/** Two secrets compared in a time that does not depend on where they differ. */
 export const sameSecret = (a: string, b: string): boolean => {
   const left = Buffer.from(a);
   const right = Buffer.from(b);
   return left.length === right.length && timingSafeEqual(left, right);
 };
 
-/** What one sign-in holds until its code comes back: never sent anywhere but to the provider. */
 export type Attempt = { verifier: string; state: string; nonce: string; redirectUri: string };
 
 export const newAttempt = (redirectUri: string): Attempt => ({
@@ -172,7 +153,6 @@ export function authorizeUrl(endpoints: Endpoints, client: OidcClient, attempt: 
   return url.href;
 }
 
-/** An answer of the token endpoint, read; a failure as one of the three errors above. */
 async function postForm(
   fetch: Fetch,
   url: string,
@@ -189,14 +169,12 @@ async function postForm(
   if (response.ok) return fields;
   if (response.status >= 500)
     throw new Unreachable(`The sign-in service failed (HTTP ${response.status})`);
-  // Only the error word, and only when it is one: `error_description` is the provider's free text.
   const code = text(fields.error);
   const word = code !== undefined && /^[a-z_]{1,64}$/.test(code) ? code : "unknown";
   if (word === "invalid_grant") throw new SignInRequired(`The sign-in service refused ${what}`);
   throw new Refused(`The sign-in service refused ${what} (${word})`, word);
 }
 
-/** A refresh that issues no new refresh token keeps the old one (RFC 6749 §6). */
 export function tokensOf(body: Record<string, unknown>, now: number, previous?: string): Tokens {
   const accessToken = text(body.access_token);
   if (accessToken === undefined)
@@ -238,7 +216,6 @@ export async function exchangeCode(
   return tokensOf(body, now());
 }
 
-/** Throws `SignInRequired` when the refresh token no longer works, `Unreachable` when the provider cannot say. */
 export async function refreshTokens(
   fetch: Fetch,
   endpoints: Endpoints,
@@ -255,7 +232,6 @@ export async function refreshTokens(
   return tokensOf(body, now(), refreshToken);
 }
 
-/** Revokes a refresh token (RFC 7009). A provider without the endpoint: nothing to do. */
 export async function revokeToken(
   fetch: Fetch,
   endpoints: Endpoints,
@@ -271,7 +247,6 @@ export async function revokeToken(
   );
 }
 
-/** The claims of a JWT, unverified: for what came straight from the token endpoint over TLS. */
 export const jwtClaims = (jwt: string): Record<string, unknown> | undefined => {
   const payload = jwt.split(".")[1];
   if (payload === undefined) return undefined;
@@ -286,11 +261,6 @@ export const jwtClaims = (jwt: string): Record<string, unknown> | undefined => {
 const audienceHas = (aud: unknown, clientId: string) =>
   aud === clientId || (Array.isArray(aud) && aud.includes(clientId));
 
-/**
- * Who an ID token names, after the checks OIDC Core §3.1.3.7 asks of a client that got it from the token endpoint over
- * TLS: the issuer, the audience, not expired, and (for a sign-in) the nonce it was asked with. The signature is the
- * TLS connection's to vouch for (§3.1.3.7 item 6).
- */
 export function identityOf(
   idToken: string,
   client: OidcClient,
@@ -303,7 +273,6 @@ export function identityOf(
   if (!audienceHas(claims.aud, client.clientId))
     throw new Refused("The ID token is for another application", "invalid_id_token");
   const now = options.now ?? Date.now();
-  // A minute of leeway for the two clocks.
   if (typeof claims.exp !== "number" || claims.exp * 1000 + 60_000 < now)
     throw new Refused("The ID token has expired", "invalid_id_token");
   if (
@@ -321,7 +290,6 @@ export function identityOf(
   };
 }
 
-/** Whom a renewal is for: its ID token's `sub`, else the access token's; undefined when neither says. */
 export const subjectOf = (tokens: Tokens): string | undefined => {
   for (const jwt of [tokens.idToken, tokens.accessToken]) {
     if (jwt === undefined) continue;

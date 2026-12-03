@@ -1,8 +1,3 @@
-// The MCP server Cycle gives Codex and agy so they can enter and leave a worktree in the middle of a session
-// (docs/protocol.md §6 "Worktree"). Claude has its own EnterWorktree and ExitWorktree; these take the same input and
-// give the same output, and refuse in the same cases, so that a prompt written for one reads the same for all.
-// Stateless streamable HTTP: one JSON-RPC message in, one JSON message out.
-
 export const WORKTREE_CONNECTOR_ID = "cycle-worktree";
 export const WORKTREE_SERVER_NAME = "cycle-worktree";
 
@@ -28,7 +23,6 @@ export type WorktreeHost = {
   }>;
 };
 
-/** A tool's refusal: its message goes back to the agent as the tool's error, not as a failure of the protocol. */
 export class ToolRefusal extends Error {}
 
 const INSTRUCTIONS =
@@ -100,7 +94,6 @@ const text = (value: unknown, isError = false) => ({
   ...(isError ? { isError: true } : {}),
 });
 
-/** Answers one MCP request of one session. */
 export const handleWorktreeMcp = async (
   host: WorktreeHost,
   sessionId: string,
@@ -114,10 +107,8 @@ export const handleWorktreeMcp = async (
   } catch {
     return failure(null, -32700, "Parse error");
   }
-  // A batch (an array) is not taken: it would be answered with nothing and the caller left waiting.
   if (typeof message !== "object" || message === null || Array.isArray(message))
     return failure(null, -32600, "Invalid request");
-  // Notifications have no answer.
   if (message.id === undefined) return new Response(null, { status: 202 });
   switch (message.method) {
     case "initialize": {

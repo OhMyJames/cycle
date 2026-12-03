@@ -2,7 +2,6 @@ import { fieldOf } from "./fields.ts";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
-/** The address is not one this app may send a token to. It never repeats the address (it may hold a password). */
 export class InvalidGatewayUrl extends Error {
   constructor(message: string) {
     super(message);
@@ -10,10 +9,6 @@ export class InvalidGatewayUrl extends Error {
   }
 }
 
-/**
- * The gateway address without a trailing slash, or throws: HTTPS, or HTTP on a loopback address, and no user name or
- * password in it.
- */
 export function validateGatewayUrl(given: string): string {
   let url: URL;
   try {
@@ -32,14 +27,10 @@ export function validateGatewayUrl(given: string): string {
   return given.replace(/\/+$/, "");
 }
 
-/** The model gateway answered with an error, or did not answer. */
 export class PortalError extends Error {
-  /** The HTTP status; undefined when there was no answer (`network`). */
   readonly status: number | undefined;
-  /** The gateway's own name for the cause (`account_disabled`, `budget_exceeded`, ...), when it gave one. */
   readonly type: string | undefined;
   readonly traceId: string | undefined;
-  /** No answer at all: the name did not resolve, nothing listened, the connection broke or timed out. */
   readonly network: boolean;
 
   constructor(
@@ -55,7 +46,6 @@ export class PortalError extends Error {
   }
 }
 
-/** Standardized metadata returned by `cloud/gateway` under `data[].cycle` (CYC-585). */
 export interface GatewayModelCycle {
   vendor?: string;
   vendorName?: string;
@@ -67,19 +57,15 @@ export interface GatewayModelCycle {
   input?: readonly ("text" | "image")[];
 }
 
-/** A model as the gateway lists it. Only `id` is certain. */
 export interface GatewayModel {
   id: string;
   name?: string;
-  /** What the gateway says the model really is; the id's first segment is only the supplier. */
   ownedBy?: string;
   contextLength?: number;
   maxOutputTokens?: number;
-  /** Standardized metadata from `cloud/gateway`; absent for raw upstream responses. */
   cycle?: GatewayModelCycle;
 }
 
-/** The part of `fetch` the client uses; a test gives its own. */
 export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>;
 
 const TIMEOUT_MS = 15_000;
@@ -142,7 +128,6 @@ function parseCycleMeta(raw: unknown): GatewayModelCycle | undefined {
   return Object.keys(cycle).length > 0 ? cycle : undefined;
 }
 
-/** The words and cause the gateway gave in an error body, or the text as it was. */
 function describeBody(text: string): { message: string; type: string | undefined } {
   try {
     const body: unknown = JSON.parse(text);
@@ -162,17 +147,12 @@ function describeBody(text: string): { message: string; type: string | undefined
   }
 }
 
-/** Keeps a token out of any text, should a gateway echo it back. */
 function scrub(text: string, secrets: readonly string[]): string {
   let out = text;
   for (const secret of secrets) if (secret.length > 0) out = out.split(secret).join("***");
   return out;
 }
 
-/**
- * Client for the team model catalog endpoint (`GET /v1/models`) on `cloud/gateway`.
- * No error message or thrown cause ever holds the bearer token.
- */
 export class PortalClient {
   readonly baseUrl: string;
   readonly #fetch: Fetcher;
@@ -182,7 +162,6 @@ export class PortalClient {
     this.#fetch = options.fetch ?? fetch;
   }
 
-  /** The models this environment's credential may use (`force: true` bypasses the cloud catalog cache). */
   async models(token: string, options: { force?: boolean } = {}): Promise<GatewayModel[]> {
     const path = options.force === true ? "/v1/models?refresh=1" : "/v1/models";
     const list = fieldOf(await this.#getJson(path, token), "data");
@@ -227,7 +206,6 @@ export class PortalClient {
     } catch (cause) {
       const found = fieldOf(fieldOf(cause, "cause"), "code") ?? fieldOf(cause, "code");
       const code = typeof found === "string" ? found : undefined;
-      // The cause is dropped on purpose: a fetch error may carry the request, and the request its token.
       throw new PortalError(`no answer from the gateway${code === undefined ? "" : ` (${code})`}`, {
         network: true,
       });
@@ -264,7 +242,6 @@ export type PortalFailureReason =
   | "gateway_error"
   | "other";
 
-/** Why a call to the gateway failed, as a fixed word (never the error's own text). One mapping for daemon and desktop. */
 export const portalReasonOf = (error: unknown): PortalFailureReason => {
   if (!(error instanceof PortalError)) return "other";
   if (error.network) return "unreachable";

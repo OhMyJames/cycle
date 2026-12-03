@@ -6,21 +6,12 @@ import { invalid, serverOf } from "./rules.ts";
 import type { ConnectorState } from "./state.ts";
 import type { CatalogEntry, Credentials } from "./store.ts";
 
-/** Signing in to a connector (OAuth, in the daemon: oauth.ts), signing out, and keeping its token fresh. */
 export class ConnectorSignIn {
   readonly #state: ConnectorState;
   readonly #broker: OAuthBroker;
-  /** One refresh at a time for a connector: two would each spend the same refresh token. */
   readonly #refreshing = new Map<string, Promise<boolean>>();
-  /**
-   * Moved on whenever a connector's sign-in is ended (sign-out, server change, removal). An
-   * in-flight start, finish, or refresh from before the bump refuses to write back and revokes
-   * any tokens it just obtained.
-   */
   readonly #epochs = new Map<string, number>();
-  /** Connectors currently moving, clearing, or being removed: no sign-in may start or commit during the transition. */
   readonly #detaching = new Map<string, number>();
-  /** The server identity and epoch each activated flow belongs to. */
   readonly #flowMeta = new WeakMap<AuthFlow, { server: string; epoch: number }>();
 
   constructor(state: ConnectorState, broker: OAuthBroker) {
@@ -42,11 +33,6 @@ export class ConnectorSignIn {
     this.#refreshing.delete(id);
   }
 
-  /**
-   * Ends any sign-in under way, clears stored OAuth credentials (or runs `transform` alongside
-   * another vault edit), and keeps new sign-ins from starting or committing until `release()` is
-   * called after local catalog state is updated. Returns the removed credentials for revocation.
-   */
   async beginDetach(
     id: string,
     transform: (current: Credentials) => Credentials | undefined = (current) => {
@@ -78,7 +64,6 @@ export class ConnectorSignIn {
     }
   }
 
-  /** Tells the authorization server to forget tokens that were detached or discarded. */
   async revoke(credentials: Credentials | undefined): Promise<void> {
     if (credentials !== undefined) await this.#broker.revoke(credentials);
   }
@@ -120,7 +105,6 @@ export class ConnectorSignIn {
           ...current,
           oauth: {
             ...begun.flow.oauth,
-            // Tokens from before stay usable until this sign-in succeeds; whatever they are now.
             ...(current.oauth?.tokens !== undefined ? { tokens: current.oauth.tokens } : {}),
           },
         };
@@ -196,7 +180,6 @@ export class ConnectorSignIn {
       };
     });
     if (!saved || latest === undefined) {
-      // Removed, moved, or signed out while exchanging the code: revoke the tokens just issued.
       await this.#broker.revoke(exchanged);
       if ((await this.#state.catalog.get(id)) === undefined) {
         throw new RpcError(RESOURCE_NOT_FOUND, "No such connector", { id });
@@ -254,7 +237,6 @@ export class ConnectorSignIn {
     });
   }
 
-  /** Refreshes once for everyone waiting on the same expired token. */
   refresh(connectorId: string, stale: Credentials): Promise<boolean> {
     const running = this.#refreshing.get(connectorId);
     if (running !== undefined) return running;
@@ -265,16 +247,12 @@ export class ConnectorSignIn {
       const server = serverOf(entry);
       const epoch = this.#epoch(connectorId);
       const current = await this.#state.vault.get(connectorId);
-      // Signed out meanwhile: nothing to refresh.
       if (this.#isDetaching(connectorId) || this.#epoch(connectorId) !== epoch) return false;
       if (current.oauth?.tokens === undefined) return false;
-      // Someone else already refreshed since the token that failed was read.
       if (current.oauth.tokens.accessToken !== stale.oauth?.tokens?.accessToken) return true;
       const refreshed = await this.#broker.refresh(current);
       const tokens = refreshed?.oauth?.tokens;
       if (refreshed === undefined || tokens === undefined) return false;
-      // Only onto the tokens it replaces, for the same server and sign-in: a sign-out, server
-      // change, removal, or new sign-in meanwhile wins, and the newly-issued tokens are revoked.
       let replaced: Credentials | undefined;
       const stored = await this.#state.mutate(connectorId, (now, nowEntry) => {
         if (
