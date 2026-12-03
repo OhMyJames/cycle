@@ -54,11 +54,11 @@ const metaOf = (params: { _meta?: unknown }) =>
  * An ACP v2 agent over the Claude Agent SDK. This is the ACP side only: each request is read and answered here, and
  * what it asks of a session, its process and its turns is the `Lifecycle`'s.
  */
-export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
+export const createAdapter = (config: AdapterConfig, runQuery: QueryFn) => {
   const lifecycle = new Lifecycle(config, runQuery);
   const { sessions } = lifecycle;
 
-  return acpAgent({ name: "cycle-claude-adapter" })
+  const app = acpAgent({ name: "cycle-claude-adapter" })
     .onRequest(methods.agent.initialize, ({ params }) => {
       lifecycle.canElicit = params.capabilities?.elicitation?.form != null;
       return {
@@ -251,4 +251,16 @@ export const createAgent = (config: AdapterConfig, runQuery: QueryFn) => {
       if (session) lifecycle.close(session);
       return {};
     });
+
+  return {
+    app,
+    close: () => {
+      for (const session of [...sessions.values()]) {
+        lifecycle.close(session);
+      }
+    },
+  };
 };
+
+export const createAgent = (config: AdapterConfig, runQuery: QueryFn) =>
+  createAdapter(config, runQuery).app;

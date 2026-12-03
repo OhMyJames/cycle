@@ -2,8 +2,30 @@
 // CYCLE_ADAPTER_CONFIG (JSON), never from this process's own environment. See AdapterConfig.
 
 import { getSessionInfo, query } from "@anthropic-ai/claude-agent-sdk";
-import { readAdapterConfig, serveAcpStdio } from "@cycle/harness/adapter";
-import { type AdapterConfig, createAgent } from "./agent.ts";
+import type { AgentTarget } from "@cycle/harness";
+import { connectInProcessAdapter, readAdapterConfig, serveAcpStdio } from "@cycle/harness/adapter";
+import { type AdapterConfig, createAdapter } from "./agent.ts";
+
+export const withSessionInfo = (config: AdapterConfig): AdapterConfig => {
+  const configDir = config.env.CLAUDE_CONFIG_DIR;
+  if (configDir === undefined || config.sessionInfo !== undefined) return config;
+  return {
+    ...config,
+    sessionInfo: (sessionId, cwd) => {
+      const prev = process.env.CLAUDE_CONFIG_DIR;
+      process.env.CLAUDE_CONFIG_DIR = configDir;
+      try {
+        return getSessionInfo(sessionId, { dir: cwd });
+      } finally {
+        if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = prev;
+      }
+    },
+  };
+};
+
+export const launchClaudeAdapter = (config: AdapterConfig): Promise<AgentTarget> =>
+  connectInProcessAdapter(() => createAdapter(withSessionInfo(config), query));
 
 export const runAdapter = async (): Promise<void> => {
   let config: AdapterConfig;
@@ -13,14 +35,6 @@ export const runAdapter = async (): Promise<void> => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exit(2);
   }
-
-  // The SDK reads a session's record from the Claude config directory named in this process's own
-  // environment. That is the one Claude was given, and never anything else: with none, no titles.
-  const configDir = config.env.CLAUDE_CONFIG_DIR;
-  if (configDir !== undefined) {
-    process.env.CLAUDE_CONFIG_DIR = configDir;
-    config.sessionInfo = (sessionId, cwd) => getSessionInfo(sessionId, { dir: cwd });
-  }
-
-  await serveAcpStdio(createAgent(config, query));
+  const adapter = createAdapter(withSessionInfo(config), query);
+  await serveAcpStdio(adapter.app, { close: () => adapter.close() });
 };

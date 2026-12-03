@@ -28,13 +28,11 @@ beforeAll(async () => {
 });
 afterAll(() => rm(root, { recursive: true, force: true }));
 
-/** Codex as the daemon defines it, with this checkout's `cycle` as the adapter's command. */
 const codex = (dataDir: string) =>
   codexHarness.definition({
     config: ConfigSchema.parse({}),
     dataDir,
     inherited: { PATH: "/usr/bin:/bin" },
-    self: [process.execPath, main],
   });
 const say = (text: string) => [{ type: "text" as const, text }];
 const ended = (seen: { update: SessionUpdate }[]) =>

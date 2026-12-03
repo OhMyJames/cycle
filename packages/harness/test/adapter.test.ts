@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  type AgentApp,
+  agent as acpAgent,
+  client as acpClient,
+  methods,
+} from "@agentclientprotocol/sdk/experimental/v2";
+import {
   assertNoReplayFrom,
+  connectInProcessAdapter,
   gitPatchFromTexts,
   mcpToolTitle,
   outputHead,
@@ -69,5 +76,46 @@ describe("@cycle/harness/adapter", () => {
       title: "Retrying the request (attempt 2 of 5)",
       _meta: { "cycle/retry": { attempt: 2, maxRetries: 5, delayMs: 1000, status: 529 } },
     });
+  });
+
+  test("connectInProcessAdapter bridges ACP in-memory, flushes fatal exit without exiting process, and invokes close on kill", async () => {
+    let closedCount = 0;
+    let triggerFatal: (() => void) | undefined;
+    const target = await connectInProcessAdapter((onFatalExit) => {
+      triggerFatal = onFatalExit;
+      const app = acpAgent({ name: "in-proc-test" })
+        .onRequest(methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: "in-proc-test", version: "1.0.0" },
+          capabilities: {},
+        }))
+        .onRequest(methods.agent.session.new, () => ({
+          sessionId: "s-inproc",
+          configOptions: [],
+        }));
+      return {
+        app,
+        close: () => {
+          closedCount += 1;
+        },
+      };
+    }, 20);
+
+    const conn = acpClient({ name: "daemon-test" }).connect(target.target as AgentApp);
+    const init = await conn.agent.request(methods.agent.initialize, {
+      protocolVersion: 2,
+      info: { name: "daemon-test", version: "1.0.0" },
+      capabilities: {},
+    });
+    expect(init.info?.name).toBe("in-proc-test");
+    const created = await conn.agent.request(methods.agent.session.new, { cwd: "/tmp" });
+    expect(created.sessionId).toBe("s-inproc");
+
+    triggerFatal?.();
+    await conn.closed;
+    expect(closedCount).toBe(1);
+
+    target.kill?.();
+    expect(closedCount).toBe(1);
   });
 });

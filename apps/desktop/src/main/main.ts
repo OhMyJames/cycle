@@ -158,7 +158,7 @@ const main = async () => {
       : { windowFrame: fileFrameStore(join(app.getPath("userData"), "window-frame.json")) }),
     rendererDir: join(here, "renderer"),
     preloadPath: join(here, "preload.cjs"),
-    localCommand: [...daemon, "proxy"],
+    localDaemon: { dataDir: dataRoot, daemon },
     localEnv,
     // Loop runs in the cloud gateway (POST <issuer>/loop/rpc, docs/protocol.md §17). The desktop holds no itsaplan key
     // (the file an older version read is removed via `oldKeyFile`); ticket chat sessions still run on the local daemon.

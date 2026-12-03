@@ -17,7 +17,8 @@ import { clearSessionEnvDirs, writeSessionEnvDir } from "./env-dir.ts";
 import { agyEffectiveRuntime, createAgySetupProvider } from "./host-setup.ts";
 import { ensureKeychain } from "./keychain.ts";
 import { AgyPlugins } from "./plugins.ts";
-import { runAdapter } from "./run.ts";
+import { launchAgyAdapter, runAdapter } from "./run.ts";
+import type { AdapterConfig } from "./server.ts";
 import { AGY_CONFIG_SCHEMA } from "./settings.ts";
 import { AGY_MIN_VERSION, AGY_PROMPT_CAPABILITIES, isVersionSupported } from "./v1.ts";
 
@@ -180,6 +181,29 @@ export const createAgyDefinition = (
       : inherited.HOME
         ? [join(inherited.HOME, ".local", "bin", "agy")]
         : [];
+  const buildAdapterConfig = ({
+    sessionId,
+    sessionEnv,
+  }: {
+    sessionId: string;
+    sessionEnv: Record<string, string>;
+  }): AdapterConfig => {
+    const runtime = agyEffectiveRuntime(settings, agentSettings).values;
+    const sessionEnvDir = writeSessionEnvDir(envDirs, sessionId, sessionEnv);
+    return {
+      env,
+      ...(sessionEnvDir !== undefined ? { sessionEnvDir } : {}),
+      denyRead: (protectedFiles ?? (() => agentProtectedFiles(dataDir, executorOf(config))))(),
+      agyExecutable: executable() ?? "",
+      fallbackExecutables,
+      ...(settings.executable !== undefined ? { searchPath: false } : {}),
+      logFile: join(dataDir, "logs", "agy-acp.log"),
+      sandbox: runtime.sandbox,
+      ...(settings.agent !== undefined ? { agent: settings.agent } : {}),
+      telemetry: runtime.telemetry,
+      ...(runtime.skipPermissions ? { skipPermissions: true } : {}),
+    };
+  };
   const base = processAgent({
     id: "agy",
     name: "Antigravity",
@@ -192,27 +216,13 @@ export const createAgyDefinition = (
     // Sessions with environment variables skip standby in Daemon.#startAgent so they launch with their own sessionEnvDir.
     standby: true,
     sessionArtifactDir: (agentSessionId) => agySessionArtifactDir(env.HOME, agentSessionId),
-    command: [...self, "adapter", "agy"],
-    env: ({ sessionId, sessionEnv }) => {
-      const runtime = agyEffectiveRuntime(settings, agentSettings).values;
-      const sessionEnvDir = writeSessionEnvDir(envDirs, sessionId, sessionEnv);
-      return {
-        PATH: inherited.PATH ?? "",
-        CYCLE_ADAPTER_CONFIG: JSON.stringify({
-          env,
-          ...(sessionEnvDir !== undefined ? { sessionEnvDir } : {}),
-          denyRead: (protectedFiles ?? (() => agentProtectedFiles(dataDir, executorOf(config))))(),
-          agyExecutable: executable() ?? "",
-          fallbackExecutables,
-          ...(settings.executable !== undefined ? { searchPath: false } : {}),
-          logFile: join(dataDir, "logs", "agy-acp.log"),
-          sandbox: runtime.sandbox,
-          ...(settings.agent !== undefined ? { agent: settings.agent } : {}),
-          telemetry: runtime.telemetry,
-          ...(runtime.skipPermissions ? { skipPermissions: true } : {}),
-        }),
-      };
-    },
+    ...(self !== undefined
+      ? { command: [...self, "adapter", "agy"] }
+      : { inProcess: (ctx) => launchAgyAdapter(buildAdapterConfig(ctx), inherited.PATH ?? "") }),
+    env: (ctx) => ({
+      PATH: inherited.PATH ?? "",
+      CYCLE_ADAPTER_CONFIG: JSON.stringify(buildAdapterConfig(ctx)),
+    }),
     available: async () => {
       const path = executable();
       return path !== undefined && (await isAgyVersionSupported(path, inherited, env.HOME));

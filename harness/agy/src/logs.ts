@@ -6,9 +6,10 @@ import { basename, dirname, extname, join } from "node:path";
  * (`agy-acp.log` → `agy-acp.1234.log`), so each frontend has a file of its own and none overwrites another's (CYC-297).
  * agy adds its own `.<pid>` to the workers' files beside it.
  */
-export const logFileFor = (logFile: string, pid: number = process.pid): string => {
+export const logFileFor = (logFile: string, pid: number = process.pid, seq?: number): string => {
   const ext = extname(logFile);
-  return join(dirname(logFile), `${basename(logFile, ext)}.${pid}${ext}`);
+  const suffix = seq === undefined ? `${pid}` : `${pid}.${seq}`;
+  return join(dirname(logFile), `${basename(logFile, ext)}.${suffix}${ext}`);
 };
 
 /** How many of the past runs' logs are kept, and how old the rest may be. */
@@ -51,8 +52,8 @@ export const pruneLogs = (
   const ext = extname(logFile);
   const stem = basename(logFile, ext);
   const escapeRe = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  // `agy-acp.log` (an earlier run's), `agy-acp.<pid>.log`, and agy's workers' `….log.<pid>`.
-  const own = new RegExp(`^${escapeRe(stem)}(\\.\\d+)?${escapeRe(ext)}(\\.\\d+)*$`);
+  // `agy-acp.log`, `agy-acp.<pid>[.<seq>].log`, and agy's workers' `….log.<pid>`.
+  const own = new RegExp(`^${escapeRe(stem)}(\\.\\d+)*${escapeRe(ext)}(\\.\\d+)*$`);
   const keep = options.keep ?? LOG_KEEP;
   const maxAge = options.maxAgeMs ?? LOG_MAX_AGE_MS;
   const now = options.now ?? Date.now();

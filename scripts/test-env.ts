@@ -6,9 +6,12 @@
 // On a Mac that empty HOME gets a keychain of its own: the Claude a test starts stores its key with `security`, and in a
 // HOME with no keychain macOS answers with a "Keychain Not Found" window on the person's screen.
 import { accessSync, constants, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { delimiter, join } from "node:path";
-import { ensureHomeKeychain } from "../packages/harness/src/home-keychain.ts";
+import {
+  ensureHomeKeychain,
+  TEST_KEYCHAIN_FILE_ENV,
+} from "../packages/harness/src/home-keychain.ts";
 
 const AGENT_PROGRAMS = ["agy"];
 
@@ -59,6 +62,21 @@ export const withoutAgents = (path: string): string =>
 }
 
 if (process.env.CYCLE_TEST_REAL_AGENTS !== "1") {
+  if (process.platform === "darwin" && !process.env[TEST_KEYCHAIN_FILE_ENV]) {
+    let uid = "u";
+    try {
+      uid = String(userInfo().uid);
+    } catch {}
+    const sharedHome = join(tmpdir(), `cycle-test-keychain-v1-${uid}`);
+    if (ensureHomeKeychain(sharedHome) !== "failed") {
+      process.env[TEST_KEYCHAIN_FILE_ENV] = join(
+        sharedHome,
+        "Library",
+        "Keychains",
+        "login.keychain-db",
+      );
+    }
+  }
   const home = mkdtempSync(join(tmpdir(), "cycle-test-home-"));
   process.on("exit", () => rmSync(home, { recursive: true, force: true }));
   process.env.HOME = home;

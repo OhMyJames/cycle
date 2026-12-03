@@ -393,14 +393,10 @@ supports_websockets=false
   const start = () =>
     Daemon.start({
       dataDir,
-      agents: agentsFor(
-        ConfigSchema.parse({}),
-        dataDir,
-        { PATH: process.env.PATH, OPENAI_API_KEY: "host-secret" },
-        undefined,
-        undefined,
-        DAEMON,
-      ),
+      agents: agentsFor(ConfigSchema.parse({}), dataDir, {
+        PATH: process.env.PATH,
+        OPENAI_API_KEY: "host-secret",
+      }),
     });
   let daemon = await start();
   try {

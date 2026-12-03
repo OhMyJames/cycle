@@ -6,7 +6,6 @@ import type { AgentSettings } from "./agent-settings.ts";
 import type { Config } from "./config.ts";
 import type { ModelProviders } from "./providers.ts";
 import { agentProtectedFiles, hasSecrets } from "./secrets.ts";
-import { selfCommand } from "./self.ts";
 
 /**
  * The agents this build has, in the order a client is offered them: the first is what a session is made with when
@@ -25,7 +24,7 @@ export const agentsFor =
     inherited: Record<string, string | undefined> = process.env,
     log?: Logger,
     harnesses: readonly Harness<Config>[] = HARNESSES,
-    self: string[] = selfCommand(),
+    self?: string[],
   ): ((agentSettings: AgentSettings, providers: ModelProviders) => AgentDefinition[]) =>
   (agentSettings, providers) =>
     harnesses.map((harness) =>
@@ -33,7 +32,7 @@ export const agentsFor =
         config,
         dataDir,
         inherited,
-        self,
+        ...(self !== undefined ? { self } : {}),
         agentSettings,
         providers,
         protectedFiles: () => agentProtectedFiles(dataDir, config.executor),

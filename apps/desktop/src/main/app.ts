@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isUiEvent } from "@cycle/analytics/events";
-import { commandChannel, sshChannel, sshCommand } from "@cycle/client";
+import { commandChannel, localDaemonChannel, sshChannel, sshCommand } from "@cycle/client";
 import type { OidcClient } from "@cycle/oidc";
 import { resolveLanguage, type Translator, translatorFor, type UpdateState } from "@cycle/ui";
 import {
@@ -83,8 +83,10 @@ export type AppOptions = {
   /** Where the built page is: index.html, renderer.js, app.css. */
   rendererDir: string;
   preloadPath: string;
-  /** How to run `cycle proxy` for this computer. */
-  localCommand: string[];
+  /** Direct local daemon Unix socket + detached auto-start command (preferred, zero resident proxy process). */
+  localDaemon?: { dataDir: string; daemon: string[] };
+  /** Fallback command to run `cycle proxy` for this computer when `localDaemon` is omitted. */
+  localCommand?: string[];
   /** The whole environment of that command. Nothing is inherited from the app. */
   localEnv: Record<string, string>;
   /**
@@ -166,6 +168,14 @@ const channelFor =
     if (location.kind === "local") {
       const paused = localHandoff();
       if (paused) await paused;
+      if (options.localDaemon !== undefined) {
+        return localDaemonChannel({
+          dataDir: options.localDaemon.dataDir,
+          daemon: options.localDaemon.daemon,
+          env: options.localEnv,
+        });
+      }
+      if (options.localCommand === undefined) throw new Error("No local daemon configured");
       return commandChannel({ command: options.localCommand, env: options.localEnv });
     }
     const { transport } = location;

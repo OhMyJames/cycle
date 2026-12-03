@@ -23,7 +23,6 @@ const enabled =
   existsSync(join(sourceHome, ".gemini", "antigravity-cli", "antigravity-oauth-token")) &&
   agyPath !== undefined &&
   (await isAgyVersionSupported(agyPath, process.env));
-const main = new URL("../../src/main.ts", import.meta.url).pathname;
 
 let root: string;
 beforeAll(async () => {
@@ -36,7 +35,6 @@ const agyDef = (dataDir: string) =>
     config: ConfigSchema.parse({ agy: { executable: agyPath, telemetry: false } }),
     dataDir,
     inherited: { PATH: process.env.PATH ?? "/usr/bin:/bin", TMPDIR: tmpdir() },
-    self: [process.execPath, main],
   });
 
 const say = (text: string) => [{ type: "text" as const, text }];

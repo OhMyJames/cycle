@@ -15,7 +15,7 @@ import { nativeBinary } from "./binary.ts";
 import { createCodexSetupProvider } from "./host-setup.ts";
 import { CodexPlugins } from "./plugins.ts";
 import { CODEX_FIXED_ARGS, CODEX_PROMPT_CAPABILITIES } from "./protocol.ts";
-import { runAdapter } from "./run.ts";
+import { type LaunchCodexConfig, launchCodexAdapter, runAdapter } from "./run.ts";
 import { configSchema } from "./settings.ts";
 
 export const CodexConfigSchema = z
@@ -81,6 +81,20 @@ export const codexHarness: Harness<{ codex: CodexConfig }> = {
     const env = codexEnv(settings, dataDir, inherited);
     keychainIfMadeUp(env);
     const executable = () => settings.executable ?? shippedExecutable("codex") ?? sourceBinary();
+    const buildAdapterConfig = ({
+      sessionEnv,
+    }: {
+      sessionEnv: Record<string, string>;
+    }): LaunchCodexConfig => {
+      const own = providers?.adapterConfig();
+      return {
+        env,
+        sessionEnv,
+        denyRead: (protectedFiles ?? (() => agentProtectedFiles(dataDir, executorOf(config))))(),
+        ...(settings.executable !== undefined ? { codexExecutable: settings.executable } : {}),
+        ...(own !== undefined ? { providers: own } : {}),
+      };
+    };
     return processAgent({
       id: "codex",
       name: "Codex",
@@ -90,23 +104,16 @@ export const codexHarness: Harness<{ codex: CodexConfig }> = {
       sessionPlugins: true,
       worktreeTools: true,
       ...(providers !== undefined ? { providerModels: () => providers.models() } : {}),
-      command: [...self, "adapter", "codex"],
-      env: ({ sessionEnv }) => {
-        // Read at each start: a provider saved since is there for the next session.
-        const own = providers?.adapterConfig();
-        return {
-          PATH: inherited.PATH ?? "",
-          CYCLE_ADAPTER_CONFIG: JSON.stringify({
-            env,
-            sessionEnv,
-            denyRead: (
-              protectedFiles ?? (() => agentProtectedFiles(dataDir, executorOf(config)))
-            )(),
-            codexExecutable: settings.executable,
-            ...(own !== undefined ? { providers: own } : {}),
+      ...(self !== undefined
+        ? { command: [...self, "adapter", "codex"] }
+        : {
+            inProcess: (ctx) =>
+              launchCodexAdapter(buildAdapterConfig(ctx), shippedExecutable("codex")),
           }),
-        };
-      },
+      env: (ctx) => ({
+        PATH: inherited.PATH ?? "",
+        CYCLE_ADAPTER_CONFIG: JSON.stringify(buildAdapterConfig(ctx)),
+      }),
       // Codex's own command line, with the environment a session gets, in a folder that is no project.
       plugins: new CodexPlugins({
         executable,

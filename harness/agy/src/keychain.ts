@@ -50,6 +50,8 @@ export const keychainPathFor = (home: string): string =>
 
 /** Coalesces concurrent setup calls for the same isolated keychain path within one process. */
 const inFlight = new Map<string, Promise<void>>();
+/** Remembers canonical keychain paths already verified & unlocked by the default runner in this process. */
+const settledKeychains = new Set<string>();
 
 const defaultRunner: KeychainCommandRunner = async (command, { env }) => {
   const proc = Bun.spawn([...command], {
@@ -123,10 +125,13 @@ export const ensureKeychain = async (
 
   const keychainPath = keychainPathFor(home);
   const flightKey = keychainPathFor(canonicalPath(home));
+  if (options.run === undefined && settledKeychains.has(flightKey) && existsSync(keychainPath)) {
+    return;
+  }
   const existing = inFlight.get(flightKey);
   if (existing !== undefined) return existing;
 
-  const task = ensureKeychainImpl(home, keychainPath, options).finally(() => {
+  const task = ensureKeychainImpl(home, keychainPath, options, flightKey).finally(() => {
     if (inFlight.get(flightKey) === task) inFlight.delete(flightKey);
   });
   inFlight.set(flightKey, task);
@@ -137,6 +142,7 @@ const ensureKeychainImpl = async (
   home: string,
   keychainPath: string,
   options: EnsureKeychainOptions,
+  flightKey: string,
 ): Promise<void> => {
   const run = options.run ?? defaultRunner;
   const env: Record<string, string> = { HOME: home, PATH: "/usr/bin:/bin" };
@@ -188,7 +194,9 @@ const ensureKeychainImpl = async (
       return;
     }
     // Without -t/-l, clears macOS's default 5-minute auto-lock and lock-on-sleep (idempotent for existing keychains).
-    await runChecked("set_keychain_settings", ["set-keychain-settings", keychainPath]);
+    if (await runChecked("set_keychain_settings", ["set-keychain-settings", keychainPath])) {
+      if (options.run === undefined) settledKeychains.add(flightKey);
+    }
     return;
   }
 
@@ -206,5 +214,7 @@ const ensureKeychainImpl = async (
   if (!(await runChecked("set_keychain_settings", ["set-keychain-settings", keychainPath]))) return;
   if (!(await runChecked("list_keychains_set", ["list-keychains", "-s", keychainPath]))) return;
   if (!(await runChecked("default_keychain_set", ["default-keychain", "-s", keychainPath]))) return;
-  await runChecked("unlock_keychain", ["unlock-keychain", "-p", "", keychainPath]);
+  if (await runChecked("unlock_keychain", ["unlock-keychain", "-p", "", keychainPath])) {
+    if (options.run === undefined) settledKeychains.add(flightKey);
+  }
 };

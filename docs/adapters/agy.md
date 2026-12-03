@@ -8,7 +8,7 @@
 
 ## 进程模型
 
-- 每个 session 由 daemon 启动一个 `cycle adapter agy` 进程(遵循 `processAgent` 模型),适配进程拉起 `agy acp --process-per-session`。
+- 默认在 daemon 进程内直接运行 agy 适配器（内存 ACP 对象流直连，同时保留 `cycle adapter agy` 独立 stdio 子命令），由适配器拉起 `agy acp --process-per-session`。
 - **必须传 `--process-per-session`**:否则 `agy` 不开启 Streamable HTTP MCP(`mcpCapabilities.http`)。
 - `agy acp --process-per-session` 由 front 进程(约 126 MB)加按会话拉起的 worker(约 200 MB)构成,`session/close` 后 worker 立即释放;加上适配进程本身,单会话常驻约 370 MB(与 Claude 约 350 MB 同一量级)。
 - 进程内仅使用 `@agentclientprotocol/sdk/experimental/v2`,与 `agy` 之间的 ACP v1 线缆格式由 `harness/agy/src/v1.ts`、`server.ts` 局部处理,不引入 SDK 的 v1 或 `unstable` 入口。

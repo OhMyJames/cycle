@@ -1,6 +1,11 @@
 import { ndJsonStream } from "@agentclientprotocol/sdk/experimental/v2";
 import type { PromptCapabilities } from "@cycle/protocol";
-import type { AgentDefinition, HarnessProviderModel, LaunchContext } from "./agents.ts";
+import type {
+  AgentDefinition,
+  AgentTarget,
+  HarnessProviderModel,
+  LaunchContext,
+} from "./agents.ts";
 import type { Logger } from "./logger.ts";
 import type { PluginProvider } from "./plugins.ts";
 import type { AgentSetupProvider } from "./setup.ts";
@@ -19,7 +24,9 @@ export type ProcessAgentOptions = {
   sessionPlugins?: boolean;
   /** See `AgentDefinition.worktreeTools`. */
   worktreeTools?: boolean;
-  command: string[];
+  command?: string[] | undefined;
+  /** Runs the adapter directly in-process when `command` is omitted. */
+  inProcess?: ((context: LaunchContext) => Promise<AgentTarget>) | undefined;
   /**
    * The child's whole environment, or a function evaluated on every `launch()` so hot-reloaded runtime settings
    * reach newly spawned adapter processes. Nothing is inherited from the daemon (AGENTS.md). The function is given what
@@ -91,6 +98,12 @@ export const processAgent = (options: ProcessAgentOptions): AgentDefinition => (
     ? { sessionArtifactDir: options.sessionArtifactDir }
     : {}),
   launch: async (context = { sessionId: "", sessionEnv: {} }) => {
+    if (options.command === undefined) {
+      if (options.inProcess === undefined) {
+        throw new Error(`Agent ${options.id} requires either command or inProcess launch`);
+      }
+      return options.inProcess(context);
+    }
     const env = typeof options.env === "function" ? options.env(context) : options.env;
     const proc = Bun.spawn(options.command, {
       env,

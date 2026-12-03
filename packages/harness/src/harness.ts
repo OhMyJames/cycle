@@ -92,8 +92,8 @@ export type HarnessContext<TConfig = unknown> = {
   dataDir: string;
   /** The daemon's own environment, to take the allowed names from. Never handed on whole (AGENTS.md). */
   inherited: Record<string, string | undefined>;
-  /** The command that runs this program again, for `adapter <id>` (self.ts). */
-  self: string[];
+  /** Optional command override to run `adapter <id>` out-of-process; when omitted, adapters run in-process. */
+  self?: string[] | undefined;
   log?: Logger | undefined;
   /**
    * The daemon's own live per-agent runtime overrides (`<dataDir>/agent-settings.json`), for env and limits read at

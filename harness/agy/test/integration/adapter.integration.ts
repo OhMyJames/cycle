@@ -18,7 +18,6 @@ import { AgyPlugins } from "../../src/plugins.ts";
 
 const agyPath = findAgyExecutable(ConfigSchema.parse({}).agy, process.env);
 const hasAgy = agyPath !== undefined && (await isAgyVersionSupported(agyPath, process.env));
-const daemonMain = join(import.meta.dir, "../../../../apps/daemon/src/main.ts");
 
 /** Create a fake `agy` executable speaking real ACP v1 over stdio NDJSON for CI-safe process tests. */
 const writeFakeAgyBinary = (dir: string): string => {
@@ -320,7 +319,6 @@ describe("harness/agy integration (real adapter child process over stdio)", () =
         },
         undefined,
         [agyHarness],
-        [process.execPath, daemonMain],
       ),
     });
     const c2s = new TransformStream<Uint8Array, Uint8Array>();
@@ -407,7 +405,6 @@ describe("harness/agy integration (real adapter child process over stdio)", () =
         },
         undefined,
         [agyHarness],
-        [process.execPath, daemonMain],
       ),
     });
     const c2s = new TransformStream<Uint8Array, Uint8Array>();
@@ -515,7 +512,6 @@ describe("harness/agy integration (real adapter child process over stdio)", () =
         { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR },
         undefined,
         [agyHarness],
-        [process.execPath, daemonMain],
       ),
     });
     const c2s = new TransformStream<Uint8Array, Uint8Array>();
@@ -674,7 +670,6 @@ if (hasAgy) {
           { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR },
           undefined,
           [agyHarness],
-          [process.execPath, daemonMain],
         ),
       });
       const c2s = new TransformStream<Uint8Array, Uint8Array>();

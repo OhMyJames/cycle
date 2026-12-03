@@ -1,7 +1,9 @@
 // The half of the transport a client uses. It must run in Electron's main process, which is Node
-// and not Bun, so it uses node:net and node:child_process and nothing of Bun's own API (scripts/check.ts checks).
+// and not Bun, so it uses node:net, node:fs and node:child_process and nothing of Bun's own API (scripts/check.ts checks).
 import { spawn } from "node:child_process";
+import { closeSync, mkdirSync, openSync, readFileSync, statSync, truncateSync } from "node:fs";
 import { connect } from "node:net";
+import { join } from "node:path";
 import { Duplex, Readable, Writable } from "node:stream";
 import { ndJsonStream, type Stream } from "@agentclientprotocol/sdk/experimental/v2";
 
@@ -13,13 +15,40 @@ export type Channel = {
   diagnostics?: () => string;
 };
 
+const OUTPUT_LIMIT = 1_000_000;
+
+const tailOf = (path: string, chars: number): string => {
+  try {
+    return readFileSync(path, "utf8").trim().slice(-chars);
+  } catch {
+    return "";
+  }
+};
+
+const daemonLogTail = (dataDir: string): string => {
+  const log = join(dataDir, "daemon.log");
+  const out = join(dataDir, "daemon.out");
+  return [
+    tailOf(log, 1500) !== "" ? `Its log (${log}):\n${tailOf(log, 1500)}` : "",
+    tailOf(out, 1000) !== "" ? `Its output (${out}):\n${tailOf(out, 1000)}` : "",
+  ]
+    .filter((part) => part !== "")
+    .join("\n");
+};
+
 /** Connects to a daemon's unix socket. */
 export const connectUnix = (path: string): Promise<Channel> =>
   new Promise((resolve, reject) => {
     const socket = connect(path);
-    socket.once("error", reject);
+    const fail = (error: Error) => {
+      socket.destroy();
+      reject(error);
+    };
+    socket.once("error", fail);
+    socket.setTimeout(2_000, () => fail(new Error(`Timed out connecting to ${path}`)));
     socket.once("connect", () => {
-      socket.off("error", reject);
+      socket.setTimeout(0);
+      socket.off("error", fail);
       // A socket that errors later just ends: the stream closes and the client reconnects.
       socket.on("error", () => socket.destroy());
       const { readable, writable } = Duplex.toWeb(socket);
@@ -32,6 +61,73 @@ export const connectUnix = (path: string): Promise<Channel> =>
       });
     });
   });
+
+export type LocalDaemonOptions = {
+  dataDir: string;
+  /** Command prefix to run `serve` when the daemon is not yet listening. */
+  daemon: string[];
+  env?: Record<string, string>;
+  socket?: string;
+  wait?: { total: number; step: number };
+};
+
+/**
+ * Connects directly to the local daemon's Unix socket (`<dataDir>/daemon.sock`) with zero resident proxy process.
+ * If nothing is listening yet, starts a detached `serve` daemon first and waits until the socket accepts connections.
+ */
+export const localDaemonChannel = async (options: LocalDaemonOptions): Promise<Channel> => {
+  const socket = options.socket ?? join(options.dataDir, "daemon.sock");
+  try {
+    return await connectUnix(socket);
+  } catch {}
+  const [program, ...prefix] = options.daemon;
+  if (program === undefined) throw new Error("No daemon command to run");
+  mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
+  const output = join(options.dataDir, "daemon.out");
+  try {
+    if (statSync(output).size > OUTPUT_LIMIT) truncateSync(output, 0);
+  } catch {}
+  const fd = openSync(output, "a", 0o600);
+  let exited = false;
+  try {
+    const child = spawn(
+      program,
+      [...prefix, "serve", "--data-dir", options.dataDir, "--socket", socket],
+      {
+        detached: true,
+        stdio: ["ignore", fd, fd],
+        ...(options.env !== undefined ? { env: options.env } : {}),
+      },
+    );
+    child.once("error", () => {
+      exited = true;
+    });
+    child.once("exit", () => {
+      exited = true;
+    });
+    child.unref();
+  } finally {
+    closeSync(fd);
+  }
+  const wait = options.wait ?? { total: 30_000, step: 50 };
+  const started = Date.now();
+  for (;;) {
+    try {
+      return await connectUnix(socket);
+    } catch {}
+    if (exited || Date.now() - started > wait.total) {
+      await new Promise((r) => setTimeout(r, 50));
+      try {
+        return await connectUnix(socket);
+      } catch {}
+      const said = daemonLogTail(options.dataDir);
+      throw new Error(
+        `The daemon did not start: nothing is listening on ${socket}${said !== "" ? `\n${said}` : ""}`,
+      );
+    }
+    await new Promise((r) => setTimeout(r, wait.step));
+  }
+};
 
 export type CommandOptions = {
   command: string[];

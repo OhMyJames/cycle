@@ -1,4 +1,6 @@
 import {
+  type AgentApp,
+  type AgentConnection,
   type AgentContext,
   methods,
   ndJsonStream,
@@ -7,6 +9,7 @@ import {
   type Stream,
 } from "@agentclientprotocol/sdk/experimental/v2";
 import { META, PLAN_USAGE_UPDATE, type PlanWindow } from "@cycle/protocol";
+import type { AgentTarget } from "./agents.ts";
 
 /**
  * Parses `process.env.CYCLE_ADAPTER_CONFIG` and verifies it carries an explicit `env` map.
@@ -61,6 +64,55 @@ export const serveAcpStdio = async (
 /** Schedules process exit after a short flush window so a final `state_update: idle` error notification reaches stdout. */
 export const exitAfterFlush = (code = 1, delayMs = 200): void => {
   setTimeout(() => process.exit(code), delayMs);
+};
+
+export type InProcessAdapterInstance = {
+  app: AgentApp;
+  close?: () => void;
+};
+
+/**
+ * Connects an ACP v2 `AgentApp` directly inside the daemon process (zero middleman process, zero JSON serialization).
+ * When the backend agent process exits unexpectedly (`onFatalExit`), active ACP connections close after `flushMs` so
+ * any final `state_update: idle` notification reaches the daemon without terminating it.
+ */
+export const connectInProcessAdapter = async (
+  create: (onFatalExit: () => void) => InProcessAdapterInstance | Promise<InProcessAdapterInstance>,
+  flushMs = 200,
+): Promise<AgentTarget> => {
+  const connections = new Set<AgentConnection>();
+  let closed = false;
+  let exitTimer: ReturnType<typeof setTimeout> | undefined;
+  let adapter: InProcessAdapterInstance | undefined;
+  const shutdown = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(exitTimer);
+    try {
+      adapter?.close?.();
+    } finally {
+      for (const conn of connections) conn.close();
+      connections.clear();
+    }
+  };
+  const onFatalExit = () => {
+    if (closed || exitTimer !== undefined) return;
+    exitTimer = setTimeout(shutdown, flushMs);
+    exitTimer.unref?.();
+  };
+  adapter = await create(onFatalExit);
+  adapter.app.onConnect((conn) => {
+    if (closed) {
+      conn.close();
+      return;
+    }
+    connections.add(conn);
+    void conn.closed.finally(() => connections.delete(conn));
+  });
+  return {
+    target: adapter.app,
+    kill: shutdown,
+  };
 };
 
 /** Rejects `session/resume` requests carrying a non-null `replayFrom` cursor (Cycle's daemon owns JSONL history). */

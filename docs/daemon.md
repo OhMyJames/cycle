@@ -119,7 +119,7 @@ CYCL-104。目标机器是 2 核 4 GB,长期挂着的 daemon 不能让进程越�
 | 10 个,客户端离开、回收之后 | 0               | 75 MB  | 75 MB          |
 | 10 个,重开其中 1 个        | 2               | 76 MB  | 425 MB         |
 
-一个 session 是两个进程：适配器(`cycle adapter claude`,约 40–50 MB)和它下面的 Claude(约 300 MB)。适配器在 Claude 空闲 5 分钟后自己结束 Claude,但适配器进程本身一直留着：一台用了几个小时的机器上能看到一串只剩适配器的进程。daemon 里的 session 本身很小(日志不在内存里，只记条数和时间),不回收。
+每个会话的适配器直接运行在 daemon 进程内（通过内存 ACP 对象流直连，零中间子进程、零 JSON 管道往返），只拉起下面对应的真实 agent 进程（如 Claude Code 约 300 MB、`codex app-server` 或 `agy acp`）。Claude 适配器在空闲 5 分钟后自行结束 Claude 子进程，不再遗留空转的 `cycle adapter` 进程。daemon 里的 session 本身很小(日志不在内存里，只记条数和时间),不回收。
 
 **空闲回收**(`Daemon.reclaimIdleAgents()`,`serve` 每 30 秒调一次):一个 session 的 agent 进程在下面这些都成立、并持续 `idle.agentMinutes`(默认 10 分钟)后被结束：
 
@@ -134,7 +134,7 @@ CYCL-104。目标机器是 2 核 4 GB,长期挂着的 daemon 不能让进程越�
 停下的顺序(两种停法一样):先不再接新连接(这之后连上来的立刻被断开，客户端重连);再关掉所有终端(协议 §8"终端":终端不拖住空闲退出，里面的进程随 daemon 结束)、结束 agent、写完索引和缓存;最后才删 pid 文件、关 socket。socket 一直占着，新的 daemon 在旧的写完之前起不来，两个进程不会同时写一个数据目录。
 
 - 不丢状态:`activity()` 为空就没有被打断的东西;索引、日志、排队的 prompt 都在磁盘上(排队的照"排队"的规则，等下一次有客户端附着)。
-- 自动拉起：桌面端本地和 ssh 都通过 `cycle proxy` 连接，连接断了就重连;`proxy` 发现没有 daemon 在听就先启动一个。所以有客户端连着时 daemon 不会退出，没有客户端时退出了，下一次连接把它拉起来。
+- 自动拉起：桌面端本机直连 `<数据目录>/daemon.sock`（`localDaemonChannel`,零常驻 `proxy` 进程），远端 ssh 通过 `cycle proxy` 连接，连接断了就重连；发现没有 daemon 在听时都会自动在后台先启动 `cycle serve`。所以有客户端连着时 daemon 不会退出，没有客户端时退出了，下一次连接把它拉起来。
 - 回收 agent 是 daemon 自己的事，不重新开始空闲计时。
 - 两个都可以关:`0` 就是关。
 
@@ -212,7 +212,7 @@ bun run --cwd apps/daemon build
 | x64   | 23.79 秒 |  253 MiB | 484.2 MB | 222.6 MB |
 | ARM64 | 16.96 秒 |  247 MiB | 483.2 MB | 221.9 MB |
 
-机器上不需要 Bun、Node,也不需要装 `claude`。适配器作为同一个可执行文件的子命令(`cycle adapter <agent id>`,Claude 的是 `cycle adapter claude`)运行,所以只有这一个文件加各 agent 自己的二进制。
+机器上不需要 Bun、Node,也不需要装 `claude`。适配器默认在 daemon 进程内直接运行（同时保留 `cycle adapter <agent id>` 独立子命令供排障与独立集成测试使用）,所以只有这一个文件加各 agent 自己的二进制。
 
 ```bash
 cycle status   # 在运行返回 0,不在运行返回 1;并给出日志的位置

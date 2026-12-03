@@ -16,7 +16,7 @@ import { ExecutorClient } from "./executor-client.ts";
 import { agentsFor, HARNESSES } from "./harnesses.ts";
 import { errorText, type FileLogger, fileLogger } from "./logger.ts";
 import { RELEASE_KEYS, verifySignature } from "./release-keys.ts";
-import { compiled, selfCommand } from "./self.ts";
+import { compiled } from "./self.ts";
 import {
   forgetStaged,
   QUIET_MS,
@@ -127,7 +127,7 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
     daemon = await Daemon.start({
       dataDir: paths.dataDir,
       // Made with the daemon's own AgentSettings, so a saved runtime change is what the next start reads.
-      agents: agentsFor(config, paths.dataDir, process.env, log, HARNESSES, selfCommand()),
+      agents: agentsFor(config, paths.dataDir, process.env, log, HARNESSES),
       agentHomes: () => agentHomesOf(HARNESSES, config, paths.dataDir, process.env),
       version: VERSION,
       log,

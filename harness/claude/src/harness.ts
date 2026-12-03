@@ -13,7 +13,7 @@ import {
 } from "@cycle/harness";
 import { META } from "@cycle/protocol";
 import { z } from "zod";
-import { CLAUDE_PROMPT_CAPABILITIES } from "./agent.ts";
+import { type AdapterConfig, CLAUDE_PROMPT_CAPABILITIES } from "./agent.ts";
 import {
   CLAUDE_ADVISORS,
   CLAUDE_EFFORT_LEVELS,
@@ -24,7 +24,7 @@ import {
 import { clearSessionEnvFiles, writeSessionEnvFile } from "./env-file.ts";
 import { claudeEffectiveRuntime, createClaudeSetupProvider } from "./host-setup.ts";
 import { ClaudePlugins } from "./plugins.ts";
-import { runAdapter } from "./run.ts";
+import { launchClaudeAdapter, runAdapter } from "./run.ts";
 
 export const ClaudeConfigSchema = z
   .object({
@@ -223,6 +223,31 @@ export const claudeHarness: Harness<{ claude: ClaudeConfig }> = {
     // no process left to read it.
     const envFiles = join(dataDir, "claude-env");
     clearSessionEnvFiles(envFiles);
+    const buildAdapterConfig = ({
+      sessionId,
+      sessionEnv,
+      loopRole,
+    }: {
+      sessionId: string;
+      sessionEnv: Record<string, string>;
+      loopRole?: string | undefined;
+    }): AdapterConfig => {
+      const runtime = claudeEffectiveRuntime(config.claude, agentSettings).values;
+      const sessionEnvFile = writeSessionEnvFile(envFiles, sessionId, sessionEnv);
+      const shipped = claudeExecutable();
+      return {
+        env: claudeEnv(config.claude, dataDir, inherited),
+        ...(sessionEnvFile !== undefined ? { sessionEnvFile } : {}),
+        denyRead: (protectedFiles ?? (() => agentProtectedFiles(dataDir, executorOf(config))))(),
+        sandboxDenied: (
+          hasSecrets ?? (() => hasHostSecrets(dataDir) || executorOf(config) !== undefined)
+        )(),
+        ...(loopRole !== undefined ? { loopRole } : {}),
+        warmStart: runtime.warmStart,
+        progressSummaries: runtime.progressSummaries,
+        ...(shipped !== undefined ? { claudeExecutable: shipped } : {}),
+      };
+    };
     return processAgent({
       id: "claude",
       name: "Claude",
@@ -239,7 +264,9 @@ export const claudeHarness: Harness<{ claude: ClaudeConfig }> = {
         const runtime = claudeEffectiveRuntime(config.claude, agentSettings).values;
         return runtime.warmStart ? runtime.maxWarm : 0;
       },
-      command: [...self, "adapter", "claude"],
+      ...(self !== undefined
+        ? { command: [...self, "adapter", "claude"] }
+        : { inProcess: (ctx) => launchClaudeAdapter(buildAdapterConfig(ctx)) }),
       // Claude's own command line, with what a Claude session gets and nothing more, in a folder that is no project.
       plugins: new ClaudePlugins({
         executable: claudeExecutable(),
@@ -254,28 +281,10 @@ export const claudeHarness: Harness<{ claude: ClaudeConfig }> = {
         locateBinary: locateClaudeBinary,
       }),
       ...(log !== undefined ? { log } : {}),
-      env: ({ sessionId, sessionEnv, loopRole }) => {
-        const runtime = claudeEffectiveRuntime(config.claude, agentSettings).values;
-        const sessionEnvFile = writeSessionEnvFile(envFiles, sessionId, sessionEnv);
-        return {
-          PATH: inherited.PATH ?? "",
-          CYCLE_ADAPTER_CONFIG: JSON.stringify({
-            env: claudeEnv(config.claude, dataDir, inherited),
-            ...(sessionEnvFile !== undefined ? { sessionEnvFile } : {}),
-            // The secrets and executor credentials are kept from Claude's file tools always, and from its commands when present.
-            denyRead: (
-              protectedFiles ?? (() => agentProtectedFiles(dataDir, executorOf(config)))
-            )(),
-            sandboxDenied: (
-              hasSecrets ?? (() => hasHostSecrets(dataDir) || executorOf(config) !== undefined)
-            )(),
-            ...(loopRole !== undefined ? { loopRole } : {}),
-            warmStart: runtime.warmStart,
-            progressSummaries: runtime.progressSummaries,
-            ...(claudeExecutable() !== undefined ? { claudeExecutable: claudeExecutable() } : {}),
-          }),
-        };
-      },
+      env: (ctx) => ({
+        PATH: inherited.PATH ?? "",
+        CYCLE_ADAPTER_CONFIG: JSON.stringify(buildAdapterConfig(ctx)),
+      }),
     });
   },
 };

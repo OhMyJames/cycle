@@ -14,9 +14,11 @@
  *
  * Never touches the account's real home; never reads or logs keychain contents; never throws.
  */
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, symlinkSync } from "node:fs";
 import { userInfo } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+
+export const TEST_KEYCHAIN_FILE_ENV = "CYCLE_TEST_KEYCHAIN_FILE";
 
 export type HomeKeychainResult = "created" | "unlocked" | "skipped" | "failed";
 
@@ -29,6 +31,7 @@ export type HomeKeychainOptions = {
 };
 
 const SECURITY = "/usr/bin/security";
+const unlockedKeychains = new Set<string>();
 
 const runSecurity = (args: string[], env: Record<string, string>): number => {
   const proc = Bun.spawnSync([SECURITY, ...args], {
@@ -67,17 +70,34 @@ export const ensureHomeKeychain = (
   const realHome = options.realHome ?? accountHome();
   if (realHome && real(home) === real(realHome)) return "skipped";
   const run = options.run ?? runSecurity;
+  const customRun = options.run !== undefined;
   const env = { HOME: home, PATH: "/usr/bin:/bin" };
   const keychain = join(home, "Library", "Keychains", "login.keychain-db");
   try {
     if (existsSync(keychain)) {
+      const canonical = real(keychain);
+      if (!customRun && unlockedKeychains.has(canonical)) return "unlocked";
       // After a restart it is locked again; an empty password opens it without asking anyone.
-      return run(["unlock-keychain", "-p", "", keychain], env) === 0 ? "unlocked" : "failed";
+      if (run(["unlock-keychain", "-p", "", keychain], env) !== 0) return "failed";
+      if (!customRun) unlockedKeychains.add(canonical);
+      return "unlocked";
     }
     mkdirSync(join(home, "Library", "Keychains"), { recursive: true, mode: 0o700 });
+    const testTemplate = !customRun ? process.env[TEST_KEYCHAIN_FILE_ENV] : undefined;
+    if (
+      testTemplate !== undefined &&
+      testTemplate !== "" &&
+      existsSync(testTemplate) &&
+      real(testTemplate) !== real(keychain)
+    ) {
+      symlinkSync(testTemplate, keychain);
+      unlockedKeychains.add(real(testTemplate));
+      return "created";
+    }
     if (run(["create-keychain", "-p", "", keychain], env) !== 0) return "failed";
     // Without -t or -l: no 5-minute auto-lock and no lock on sleep, which would ask for the password later.
     if (run(["set-keychain-settings", keychain], env) !== 0) return "failed";
+    if (!customRun) unlockedKeychains.add(real(keychain));
     return "created";
   } catch {
     return "failed";

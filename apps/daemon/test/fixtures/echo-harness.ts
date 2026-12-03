@@ -53,7 +53,7 @@ export const echoHarness: Harness = {
     processAgent({
       id: "echo",
       name: "Echo",
-      command: [...self, "adapter", "echo"],
+      command: [...(self ?? ["cycle"]), "adapter", "echo"],
       env: {
         PATH: inherited.PATH ?? "",
         CYCLE_ADAPTER_CONFIG: JSON.stringify({ greeting: "echo" } satisfies EchoConfig),
