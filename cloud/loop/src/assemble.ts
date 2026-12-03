@@ -143,7 +143,11 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
       inspectIntervalMinutes: file.operator?.inspectIntervalMinutes ?? 60,
     },
     verification: file.verification ?? null,
+    autoMerge: file.repo?.autoMerge ?? true,
+    moveToDoneOnMerge: file.delivery?.moveToDoneOnMerge ?? false,
   };
+  if (file.repo?.forge === "gitlab" && file.repo.autoMerge === undefined)
+    plog("warning: repo.autoMerge is not set for a GitLab Project; the loop merges as before");
   const tuning = {
     initial: file.tuning ?? {},
     reload: async () => {

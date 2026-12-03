@@ -281,6 +281,7 @@ export async function runCleanup(input: {
   flows: Record<RunKind, Flow>;
   plan: PlanFlow;
   active: ReadonlySet<string>;
+  flush?: (issueId: number) => Promise<unknown>;
 }): Promise<void> {
   const { deps, flows, plan, active } = input;
   const { config, store, log } = deps;
@@ -292,6 +293,15 @@ export async function runCleanup(input: {
       );
   for (const run of store.uncleanedTerminal()) {
     if (active.has(run.key)) continue;
+    const moved = await movedToDone(deps, run).catch((e) => {
+      log(`cleanup of ${run.key} failed: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    });
+    if (moved === null) continue;
+    if (moved !== undefined) {
+      await input.flush?.(moved);
+      continue;
+    }
     const task =
       run.worktree === null && run.phase === "done"
         ? settleMerged(deps, flows[run.kind], run)
@@ -303,6 +313,43 @@ export async function runCleanup(input: {
         log(`cleanup of ${run.key} failed: ${e instanceof Error ? e.message : String(e)}`),
       );
   }
+}
+
+async function movedToDone(deps: Deps, run: RunRecord): Promise<number | undefined> {
+  const { config, store, forge, tracker } = deps;
+  if (!config.moveToDoneOnMerge || run.kind !== "dev" || run.phase !== "done") return undefined;
+  const prUrl = run.dev.prUrl;
+  if (prUrl === null) return undefined;
+  const issue = await tracker.get(run.issueNumber);
+  if (issue.columnId !== config.columns.inReview) return undefined;
+  const read = await forge
+    .prState({ cwd: config.repoRoot, timeoutMs: config.commandTimeoutMs }, prUrl)
+    .catch(() => undefined);
+  if (!read?.ok) return undefined;
+  if (read.state === "CLOSED") {
+    saveNote(deps, run, "pr_closed_unmerged", { prUrl });
+    return undefined;
+  }
+  if (read.state !== "MERGED") return undefined;
+  const dedupe = `merged-done:${run.key}:${prUrl}`;
+  store.transaction((tx) => {
+    const fresh = writeIntent(tx, {
+      run: run.key,
+      issue,
+      kind: "move",
+      dedupe,
+      payload: { to: "done", from: "inReview" },
+    });
+    writeIntent(tx, {
+      run: run.key,
+      issue,
+      kind: "comment",
+      dedupe: `${dedupe}:comment`,
+      payload: { body: `MR 已合并：${prUrl}` },
+    });
+    if (fresh) tx.event(run.key, "merged_to_done", { prUrl });
+  });
+  return issue.id;
 }
 
 const saveNote = (

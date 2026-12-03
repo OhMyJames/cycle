@@ -1831,13 +1831,22 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     ciChecks: readonly string[],
     sessionId: string | null,
     extra: CommentExtra,
-  ) => PR.renderReviewComment({ issueKey: run.key, ciChecks, ciGreen: true, sessionId, ...extra });
+  ) =>
+    PR.renderReviewComment({
+      issueKey: run.key,
+      ciChecks,
+      ciGreen: true,
+      sessionId,
+      ...(config.autoMerge ? {} : { held: true }),
+      ...extra,
+    });
   const context = {
     kind: "ticket" as const,
     issue,
     criteria: book.items,
     resolvedFiles: run.dev.resolvedFiles ?? [],
     ...(unexpectedFiles.length ? { unexpectedFiles } : {}),
+    ...(config.autoMerge ? {} : { held: true }),
   };
   const reviewInput: ReviewInput = {
     repo: parsedPr?.repo ?? "",
@@ -1874,7 +1883,11 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
           noticeText ?? body,
           `review:${run.key}:${headSha}:${conclusion}:${tx.countEvents(run.key, "review_done") + 1}`,
         );
-      tx.event(run.key, "review_done", { decision, autoMerge });
+      tx.event(run.key, "review_done", {
+        decision,
+        autoMerge,
+        ...(conclusion === "merge_held" ? { held: true } : {}),
+      });
       tx.event(run.key, "delivered", { prUrl, rounds: run.round, autoMerge });
     });
     return { prUrl, autoMerge };
@@ -2018,6 +2031,17 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
         `独立评审结论为合并，但未满足自动合并前置条件，未开启自动合并，需要人工处理：\n${line}`,
         "system_error",
         `独立评审通过，但未满足自动合并前置条件：\n${line}`,
+      );
+    }
+    if (!config.autoMerge) {
+      const held = `独立评审通过（merge：${verdict.summary}），按配置不自动合并，等人合并：${prUrl}`;
+      return deliverWith(
+        "merge_held",
+        `已开 PR：${prUrl}\nCI（${countedChecks.join(" / ")}）全部通过，${held}`,
+        "merge",
+        false,
+        "inReview",
+        held,
       );
     }
     let direct = false;

@@ -132,6 +132,7 @@ const RepoSchema = z.object({
   mergeMethod: z.enum(["squash", "ff"]).optional(),
   ciChecks: z.array(text).min(1).optional(),
   defaultBranch: z.string().trim().regex(BRANCH_RE, "not a branch name").optional(),
+  autoMerge: z.boolean().optional(),
 });
 
 const OPT_FILE_TEXTS = [
@@ -167,6 +168,10 @@ export const ConfigFileSchema = z.object({
   operator: OperatorSchema.optional(),
   concurrency: z.unknown().optional(),
   verification: VerificationSchema.optional(),
+  delivery: z
+    .object({ moveToDoneOnMerge: z.boolean().default(false) })
+    .strict()
+    .optional(),
 });
 export type ConfigFile = Omit<
   z.infer<typeof ConfigFileSchema>,
@@ -267,7 +272,11 @@ export const ProjectSettingsSchema = ConfigFileSchema.omit({
   planUrl: true,
   repo: true,
 })
-  .extend({ repo: RepoSchema.pick({ mergeMethod: true, ciChecks: true }).strict().optional() })
+  .extend({
+    repo: RepoSchema.pick({ mergeMethod: true, ciChecks: true, autoMerge: true })
+      .strict()
+      .optional(),
+  })
   .strict();
 
 export type CloudProject = {

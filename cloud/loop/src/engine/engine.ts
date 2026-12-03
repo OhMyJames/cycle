@@ -53,7 +53,13 @@ export class Engine {
   #flush = (issueId?: number) =>
     this.#reconcile.flush(issueId, { capMs: this.#d.mirrorCapMs ?? 10_000 });
   #cleanup = () =>
-    W.runCleanup({ deps: this.#d, flows: this.#flows, plan: this.#plan, active: this.#active });
+    W.runCleanup({
+      deps: this.#d,
+      flows: this.#flows,
+      plan: this.#plan,
+      active: this.#active,
+      flush: (id) => this.#flush(id),
+    });
   #flowOf = (run: RunRecord): F.Flow => this.#flows[run.kind];
   #fieldOf = (run: RunRecord): T.LoopPhase | null =>
     run.phase === "blocked" || run.phase === "done"

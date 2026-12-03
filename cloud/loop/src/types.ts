@@ -229,6 +229,8 @@ export type Config = AgentOverrides &
     operator: { blockedThreshold: number; inspectIntervalMinutes: number };
     repoSlug: string | null;
     verification: Verification | null;
+    autoMerge: boolean;
+    moveToDoneOnMerge: boolean;
   };
 export const DEFAULT_CHECK_MINUTES = 5;
 export const DEFAULT_MAX_ASK = 3;
@@ -256,6 +258,8 @@ export const defaultConfig = (partial: ConfigSeed): Config => ({
   operator: { blockedThreshold: 3, inspectIntervalMinutes: 60 },
   repoSlug: null,
   verification: null,
+  autoMerge: true,
+  moveToDoneOnMerge: false,
   ...partial,
 });
 
