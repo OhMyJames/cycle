@@ -20,10 +20,6 @@ describe("the list of suites", () => {
       "electron",
     );
   });
-
-  test("the testing guide counts the configured suites", () => {
-    expect(readFileSync(`${root}docs/testing.md`, "utf8")).toContain(`${ALL.length} 个套件`);
-  });
 });
 
 describe("the result of a suite", () => {

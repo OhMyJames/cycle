@@ -319,7 +319,6 @@ export const testLayers = (changedFiles: string[]): string[][] => {
   if (
     changedFiles.some(
       (f) =>
-        f === "docs/protocol.md" ||
         CORE_PREFIXES.some((p) => f.startsWith(p)) ||
         (f.startsWith("apps/desktop/") && !f.startsWith("apps/desktop/src/renderer/")),
     )

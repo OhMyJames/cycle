@@ -15,7 +15,6 @@ test("the interface adds the browser tests", () => {
 
 test("the protocol, daemon, harness and desktop core add the integration tests", () => {
   for (const file of [
-    "docs/protocol.md",
     "packages/protocol/src/a.ts",
     "apps/daemon/src/a.ts",
     "harness/agy/src/a.ts",
