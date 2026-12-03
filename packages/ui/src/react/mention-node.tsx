@@ -1,6 +1,3 @@
-// An @ the person picked, as one block in the composer's document: it is put in whole, and taken out whole. It reads and
-// writes as the `@path` text that the draft and the message say, so only the editor knows it is a block (CYC-358).
-
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/react/tooltip";
 import { DecoratorNode, type NodeKey, type SerializedLexicalNode } from "lexical";
 import { createElement, type HTMLAttributes, type ReactNode } from "react";
@@ -16,7 +13,6 @@ type Serialized = SerializedLexicalNode & {
   name?: string | undefined;
 };
 
-/** The icon of a mention, the same in the box and in a sent message. */
 export const MentionIcon = ({ kind }: { kind: MentionKind }) =>
   kind === "session"
     ? createElement(MessageIcon, { size: 12 })
@@ -24,11 +20,6 @@ export const MentionIcon = ({ kind }: { kind: MentionKind }) =>
       ? createElement(FolderIcon, { size: 12 })
       : createElement(FileIcon, { size: 12 });
 
-/**
- * A session @ mention chip with a tooltip showing its full session name. Renders an interactive `<button>` when
- * `onClick` is provided (keeping Tooltip's `aria-labelledby` for its full accessible name) and a plain `<span>`
- * otherwise (stripping `type` and `aria-labelledby`, which are invalid on a generic span).
- */
 export function SessionMentionView({
   shown,
   fullName,
@@ -129,7 +120,6 @@ export class MentionNode extends DecoratorNode<ReactNode> {
     return true;
   }
 
-  /** What the text says of it: the `@path` the draft and the message hold. */
   override getTextContent(): string {
     return mentionText({ path: this.__path, kind: this.__kind === "folder" ? "folder" : "file" });
   }

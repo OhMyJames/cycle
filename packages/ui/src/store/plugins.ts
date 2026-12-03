@@ -1,83 +1,54 @@
-// Each agent's plugins on a location (docs/protocol.md §15): as connectors, the page says what went wrong beside
-// what it was about.
 import type { PluginFailure, PluginInfo } from "../api.ts";
 import type { ConnectorsSlice } from "./connectors.ts";
-import { answered, readInto, reloadIfRead, type StoreKit } from "./core.ts";
+import { answered, QueryCache, type StoreKit } from "./core.ts";
 import { pluginsKey } from "./state.ts";
 
 export class PluginsSlice {
   readonly #kit: StoreKit;
+  readonly #cache: QueryCache<"plugins">;
   readonly #connectors: ConnectorsSlice;
-
   constructor(kit: StoreKit, connectors: ConnectorsSlice) {
     this.#kit = kit;
+    this.#cache = new QueryCache(kit, "plugins");
     this.#connectors = connectors;
   }
-
-  changed(locationId: string, agentId: string): void {
-    reloadIfRead(this.#kit, "plugins", pluginsKey(locationId, agentId), () =>
-      this.load(locationId, agentId),
-    );
+  changed(loc: string, agentId: string): void {
+    this.#cache.reloadIfRead(pluginsKey(loc, agentId), () => this.load(loc, agentId));
   }
-
-  /** Reads an agent's installed plugins and their sources into the state; why it could not is kept there too. */
-  load = (locationId: string, agentId: string): Promise<void> =>
-    readInto(this.#kit, "plugins", pluginsKey(locationId, agentId), async () => {
-      const { sources, plugins } = await this.#kit.bridge.listPlugins(locationId, agentId);
+  load = (loc: string, agentId: string): Promise<void> =>
+    this.#cache.read(pluginsKey(loc, agentId), async () => {
+      const { sources, plugins } = await this.#kit.bridge.listPlugins(loc, agentId);
       return { sources, list: plugins };
     });
-
-  /** What can be installed, a page at a time. Not kept: whoever asks shows it. */
   available = (
-    locationId: string,
+    loc: string,
     query: { agentId: string; sourceId?: string; query?: string; cursor?: string; limit?: number },
   ): Promise<{ plugins: PluginInfo[]; nextCursor?: string | undefined; total: number }> =>
-    this.#kit.bridge.availablePlugins(locationId, query);
-
-  /** After a change: what is installed, and the connectors plugins bring, are read again without waiting to be told. */
-  async #answer<T extends object>(
-    locationId: string,
+    this.#kit.bridge.availablePlugins(loc, query);
+  async #act<T extends object>(
+    loc: string,
     agentId: string,
-    answer: Promise<T>,
+    req: Promise<T>,
   ): Promise<T | PluginFailure> {
-    const result = await answered(answer);
-    if (!("problem" in result)) {
-      await this.load(locationId, agentId);
-      if (this.#kit.state().connectors[locationId] !== undefined)
-        await this.#connectors.load(locationId);
+    const res = await answered(req);
+    if (!("problem" in res)) {
+      await this.load(loc, agentId);
+      if (this.#connectors.has(loc)) await this.#connectors.load(loc);
     }
-    return result;
+    return res;
   }
-
-  /** The page has asked the person first: a plugin can run code on the location's machine. */
-  install = (locationId: string, agentId: string, id: string) =>
-    this.#answer(locationId, agentId, this.#kit.bridge.installPlugin(locationId, agentId, id));
-
-  /** The page has asked the person first. */
-  uninstall = (locationId: string, agentId: string, id: string) =>
-    this.#answer(locationId, agentId, this.#kit.bridge.uninstallPlugin(locationId, agentId, id));
-
-  update = (locationId: string, agentId: string, id: string) =>
-    this.#answer(locationId, agentId, this.#kit.bridge.updatePlugin(locationId, agentId, id));
-
-  setEnabled = (locationId: string, agentId: string, id: string, enabled: boolean) =>
-    this.#answer(
-      locationId,
-      agentId,
-      this.#kit.bridge.setPluginEnabled(locationId, agentId, id, enabled),
-    );
-
-  /** The page has asked the person first. */
-  addSource = (locationId: string, agentId: string, location: string) =>
-    this.#answer(
-      locationId,
-      agentId,
-      this.#kit.bridge.addPluginSource(locationId, agentId, location),
-    );
-
-  removeSource = (locationId: string, agentId: string, id: string) =>
-    this.#answer(locationId, agentId, this.#kit.bridge.removePluginSource(locationId, agentId, id));
-
-  refreshSources = (locationId: string, agentId: string) =>
-    this.#answer(locationId, agentId, this.#kit.bridge.refreshPluginSources(locationId, agentId));
+  install = (loc: string, agentId: string, id: string) =>
+    this.#act(loc, agentId, this.#kit.bridge.installPlugin(loc, agentId, id));
+  uninstall = (loc: string, agentId: string, id: string) =>
+    this.#act(loc, agentId, this.#kit.bridge.uninstallPlugin(loc, agentId, id));
+  update = (loc: string, agentId: string, id: string) =>
+    this.#act(loc, agentId, this.#kit.bridge.updatePlugin(loc, agentId, id));
+  setEnabled = (loc: string, agentId: string, id: string, enabled: boolean) =>
+    this.#act(loc, agentId, this.#kit.bridge.setPluginEnabled(loc, agentId, id, enabled));
+  addSource = (loc: string, agentId: string, location: string) =>
+    this.#act(loc, agentId, this.#kit.bridge.addPluginSource(loc, agentId, location));
+  removeSource = (loc: string, agentId: string, id: string) =>
+    this.#act(loc, agentId, this.#kit.bridge.removePluginSource(loc, agentId, id));
+  refreshSources = (loc: string, agentId: string) =>
+    this.#act(loc, agentId, this.#kit.bridge.refreshPluginSources(loc, agentId));
 }

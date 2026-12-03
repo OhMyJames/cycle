@@ -4,12 +4,6 @@ import type { Block } from "../model/index.ts";
 import { useI18n } from "./i18n.tsx";
 import { Lightbox, type LightboxImage } from "./lightbox.tsx";
 
-/**
- * An image block of a conversation: what the agent sent, or what was sent to it. It is drawn only if `viewOfImage`
- * allows it (a known type, base64, a size the page can hold), from a data URL: nothing is fetched, so the page's CSP stands.
- * Click opens it large, over the whole window (lightbox.tsx); `set` is every image of the same message, this one among
- * them, so the others are a step away there. Otherwise a line says what it was.
- */
 export function ImageBlockView({
   block,
   from,
@@ -44,7 +38,6 @@ export function ImageBlockView({
   }
   const alt = t(from === "agent" ? "image.alt.agent" : "image.alt.user");
   const name = view.name !== "" ? view.name : alt;
-  // Gathered when it opens, not on every render: only what can be shown is stepped through, and this one is where it opens.
   const show = () => {
     const shown: { block: Block; image: LightboxImage }[] = [];
     for (const each of set ?? [block]) {

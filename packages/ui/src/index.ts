@@ -1,5 +1,4 @@
 export * from "./api.ts";
-// What main checks a picture against before it copies or saves one (CYCL-212): the same rules the page draws by.
 export {
   base64Bytes,
   IMAGE_TYPES,

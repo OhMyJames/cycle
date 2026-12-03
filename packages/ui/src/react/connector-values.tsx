@@ -1,6 +1,3 @@
-// The values a plugin's server leaves to the person (docs/protocol.md §14 `requires`): a key the plugin's headers name
-// and nobody but the person has. They go to the location's daemon and are never read back, so a field shows only
-// whether it has one.
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
 import { useState } from "react";

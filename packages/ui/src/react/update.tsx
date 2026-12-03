@@ -8,11 +8,9 @@ import { useI18n } from "./i18n.tsx";
 import { CheckIcon, DownloadIcon, ErrorCircleIcon, RefreshIcon, WarningIcon } from "./icons.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
-/** Whole megabytes, and tenths while the whole is small (an update that changed a little). */
 const megabytes = (bytes: number, total: number): string =>
   (bytes / 1e6).toFixed(total < 10e6 ? 1 : 0);
 
-/** What the update is doing, in a few words, or nothing when there is nothing to say. */
 export const updateLine = (update: UpdateState, t: Translator["t"]): string => {
   switch (update.kind) {
     case "checking":
@@ -38,7 +36,6 @@ export const updateLine = (update: UpdateState, t: Translator["t"]): string => {
   }
 };
 
-/** In the sidebar's notices when there is something to do about the update, or it is under way. */
 export function UpdateNotice() {
   const store = useAppStore();
   const { t } = useI18n();
@@ -47,7 +44,6 @@ export function UpdateNotice() {
   const deferred = useAppState((s) => s.updateDeferred);
   const check = useAppState((s) => s.updateCheck);
   if (check !== undefined && (update === undefined || !updateNoticed(update, deferred))) {
-    // A check the person asked for answers where they can see it, then goes: nothing to do, nothing kept.
     return (
       <AppNotice
         tone={check === "failed" ? "error" : "info"}
@@ -114,11 +110,6 @@ export function UpdateNotice() {
   );
 }
 
-/**
- * A newer page is on this computer: it shows after a reload (the page loads again, the sessions stay) or the next start.
- * Not shown while the whole app is being replaced (the person chose to): the new app carries its own page. An update that
- * is only available may wait for days, and the page of this app's contract keeps coming meanwhile.
- */
 export function InterfaceNotice() {
   const store = useAppStore();
   const { t } = useI18n();
@@ -141,24 +132,15 @@ export function InterfaceNotice() {
   );
 }
 
-/** The version an update in the notices is about. */
 const versionOf = (update: UpdateState): string =>
   "version" in update && typeof update.version === "string" ? update.version : "";
 
-/**
- * Whether the update has something to say in the notices: to install (unless that version was put off), under way, or
- * an install that failed.
- */
 export const updateNoticed = (update: UpdateState, deferred: string | undefined): boolean =>
   (update.kind === "available" && update.version !== deferred) ||
   update.kind === "downloading" ||
   update.kind === "installing" ||
   (update.kind === "error" && update.version !== undefined);
 
-/**
- * The sessions an update would interrupt: a turn running or waiting on the person, or background tasks (the same
- * test `cycle stop` makes, docs/daemon.md "停止和升级").
- */
 export const workingSessions = (
   sessions: readonly SessionSummary[] | undefined,
 ): SessionSummary[] =>
@@ -166,11 +148,6 @@ export const workingSessions = (
     (s) => s.state === "running" || s.state === "requires_action" || (s.background ?? 0) > 0,
   );
 
-/**
- * A location whose daemon this app cannot use, or that is too old and can be updated over ssh. When that cannot be
- * done the card says why and the command is there to run by hand. When sessions there are working, the confirmation
- * names them first, and the person chooses to wait for them or to interrupt them.
- */
 export function DaemonNotice({ locationId }: { locationId: string }) {
   const store = useAppStore();
   const { t } = useI18n();
@@ -182,7 +159,6 @@ export function DaemonNotice({ locationId }: { locationId: string }) {
   const upgrade = daemon?.upgrade;
   const location = name ?? locationId;
   if (incompatible !== undefined) {
-    // The daemon speaks another protocol: nothing is connected, so there is no version to show, only why and what to do.
     const said = {
       location,
       supported: incompatible.supported.join(", "),
@@ -261,7 +237,6 @@ export function DaemonNotice({ locationId }: { locationId: string }) {
         {...(working.length > 0
           ? waiting
             ? {
-                // Already waiting for them: what is left to choose is to stop waiting.
                 confirmLabel: t("daemon.confirmNow"),
                 destructive: true,
                 onConfirm: () => store.upgradeDaemon(locationId, "now"),
@@ -277,7 +252,6 @@ export function DaemonNotice({ locationId }: { locationId: string }) {
               }
           : {
               confirmLabel: t("daemon.confirm"),
-              // Nothing working any more while it waited: an update now interrupts nothing.
               onConfirm: () => store.upgradeDaemon(locationId, waiting ? "now" : undefined),
             })}
       />

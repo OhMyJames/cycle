@@ -1,7 +1,3 @@
-// What the context ring opens into: how much of the window is used, and, when the agent counted them, what is in it
-// (docs/protocol.md §8, `_meta["cycle/context"]`). Numbers only; a line of words only for a state that has no number:
-// nothing reported yet, a compaction running, or a usage from before the last compaction. Under it, the account's plan
-// limits when its agent told them (docs/protocol.md §8 "套餐用量").
 import type { PlanUsage } from "../api.ts";
 import type { ContextPart, ContextState } from "../model/conversation.ts";
 import { highRatio, REPEATED_COMPACTIONS } from "./continue-hint.tsx";
@@ -10,7 +6,6 @@ import { PlanUsageBars, planRowsOf } from "./plan-usage-bars.tsx";
 
 export { planRowsOf };
 
-/** The parts Cycle names itself, by the agent's id; any other is shown by the agent's name. */
 const PART_NAMES = {
   system_prompt: "composer.context.part.systemPrompt",
   system_tools: "composer.context.part.systemTools",
@@ -25,13 +20,8 @@ const PART_NAMES = {
   free_space: "composer.context.part.free",
 } as const;
 
-/** How many shades of the accent the used parts go through, largest first; the rest share the last. */
 const SHADES = 5;
 
-/**
- * The parts in the window, as rows: what is used, largest first, then what is kept for compaction, then what is free.
- * Parts not loaded into the window (`deferred`) take none of it and are left out.
- */
 export const rowsOf = (parts: readonly ContextPart[]): ContextPart[] => [
   ...parts.filter((p) => p.kind === "used").sort((a, b) => b.tokens - a.tokens),
   ...parts.filter((p) => p.kind === "buffer"),
@@ -46,20 +36,16 @@ export function ContextDetails({
 }: {
   context: ContextState;
   plan?: PlanUsage | undefined;
-  /** The share as the ring says it ("<1%" for a little). */
   percentOf: (share: number) => string;
-  /** The id of the title, for what holds the details to be named by it. */
   titleId?: string;
 }) {
   const { t, number } = useI18n();
   const { usage } = context;
-  // Read as the panel opens: a limit that started over meanwhile goes when it is opened again.
   const now = Date.now();
   const measured = usage !== undefined && usage.size > 0;
   const before = usage?.beforeCompaction === true;
   const short = (amount: number) =>
     number(amount, { notation: "compact", maximumFractionDigits: 1 });
-  // A column of figures lines up: thousands each with its one decimal, a few tokens as they are.
   const tokensOf = (amount: number) =>
     amount < 1000
       ? number(amount)
@@ -68,12 +54,10 @@ export function ContextDetails({
     const ratio = measured ? amount / usage.size : 0;
     const percent = (v: number) =>
       number(v, { style: "percent", minimumFractionDigits: 1, maximumFractionDigits: 1 });
-    // Something in it that rounds to 0.0% is not nothing.
     return ratio > 0 && 0.0005 > ratio
       ? t("composer.context.underPercent", { percent: percent(0.001) })
       : percent(ratio);
   };
-  // The agent names the currency: one Intl does not know is written as given, not thrown on.
   const costOf = (cost: { amount: number; currency: string }) => {
     try {
       return number(cost.amount, {
@@ -90,10 +74,8 @@ export function ContextDetails({
     return key === undefined ? part.name : t(key);
   };
 
-  // Parts measured before a compaction say nothing of what is in the window now.
   const rows = measured && !before && usage.parts !== undefined ? rowsOf(usage.parts) : [];
   let shade = 0;
-  // Keyed by what the part is, and how many like it came before: two parts may share a name.
   const seen = new Map<string, number>();
   const toned = rows.map((part) => {
     const self = `${part.kind}:${part.id ?? part.name}`;
@@ -105,7 +87,6 @@ export function ContextDetails({
       tone: part.kind === "used" ? String(Math.min(++shade, SHADES)) : part.kind,
     };
   });
-  // Without parts the bar is the used share alone.
   const segments = measured
     ? toned.length > 0
       ? toned.filter((r) => r.tone !== "free")

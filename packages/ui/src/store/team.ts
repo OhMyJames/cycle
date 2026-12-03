@@ -1,61 +1,39 @@
-// Each location's team (company) models (docs/protocol.md §10 "团队模型"): what the daemon says, never a key. The page
-// reads it when shown; a `team` event (here or elsewhere) reads it again, and the menus of the agents with it.
 import type { TeamStatus } from "../api.ts";
-import { messageOf, reloadIfRead, type StoreKit } from "./core.ts";
+import { messageOf, QueryCache, type StoreKit } from "./core.ts";
 
 export class TeamSlice {
   readonly #kit: StoreKit;
-
+  readonly #cache: QueryCache<"team">;
   constructor(kit: StoreKit) {
     this.#kit = kit;
+    this.#cache = new QueryCache(kit, "team");
   }
-
-  changed(locationId: string): void {
-    reloadIfRead(this.#kit, "team", locationId, () => this.load(locationId));
+  changed(loc: string): void {
+    this.#cache.reloadIfRead(loc, () => this.load(loc));
   }
-
-  #put(
-    locationId: string,
-    change: { status?: TeamStatus; error?: string; busy?: "refresh" | "reconnect" },
-  ) {
-    // What was read before stays on screen under an error: it is still the last that is known.
-    this.#kit.set((s) => ({
-      team: { ...s.team, [locationId]: { ...s.team[locationId], ...change } },
+  load = (loc: string): Promise<void> =>
+    this.#cache.read(loc, async (old) => ({
+      status: await this.#kit.bridge.teamModelsStatus(loc),
+      ...(old?.busy ? { busy: old.busy } : {}),
     }));
-  }
-
-  load = async (locationId: string): Promise<void> => {
-    try {
-      const status = await this.#kit.bridge.teamModelsStatus(locationId);
-      this.#kit.set((s) => {
-        const { busy } = s.team[locationId] ?? {};
-        return { team: { ...s.team, [locationId]: { status, ...(busy ? { busy } : {}) } } };
-      });
-    } catch (error) {
-      this.#put(locationId, { error: messageOf(error) });
-    }
-  };
-
-  refresh = (locationId: string): Promise<void> =>
-    this.#act(locationId, "refresh", () => this.#kit.bridge.refreshTeamModels(locationId));
-
-  reconnect = (locationId: string): Promise<void> =>
-    this.#act(locationId, "reconnect", () => this.#kit.bridge.reconnectTeamModels(locationId));
-
+  refresh = (loc: string): Promise<void> =>
+    this.#act(loc, "refresh", () => this.#kit.bridge.refreshTeamModels(loc));
+  reconnect = (loc: string): Promise<void> =>
+    this.#act(loc, "reconnect", () => this.#kit.bridge.reconnectTeamModels(loc));
   async #act(
-    locationId: string,
+    loc: string,
     busy: "refresh" | "reconnect",
     run: () => Promise<TeamStatus>,
   ): Promise<void> {
-    if (this.#kit.state().team[locationId]?.busy !== undefined) return;
-    this.#put(locationId, { busy });
+    if (this.#cache.get(loc)?.busy !== undefined) return;
+    this.#cache.put(loc, (old) => ({ ...old, busy }));
     try {
       const status = await run();
-      this.#kit.set((s) => ({ team: { ...s.team, [locationId]: { status } } }));
+      this.#cache.put(loc, () => ({ status }));
     } catch (error) {
-      this.#kit.set((s) => {
-        const { busy: _done, ...rest } = s.team[locationId] ?? {};
-        return { team: { ...s.team, [locationId]: { ...rest, error: messageOf(error) } } };
+      this.#cache.put(loc, (old) => {
+        const { busy: _done, ...rest } = old ?? {};
+        return { ...rest, error: messageOf(error) };
       });
     }
   }

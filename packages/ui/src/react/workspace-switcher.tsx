@@ -1,5 +1,3 @@
-// The workspace switcher: which folder the sidebar shows, and what is going on in the others. A workspace is a folder on
-// one location (docs/desktop.md); every workspace shows an icon for its location (a laptop for local, a server for the others) whose name says which one.
 import {
   Menu,
   MenuContent,
@@ -22,7 +20,6 @@ const ELSEWHERE = {
   unread: "workspace.elsewhere.unread",
 } as const;
 
-/** In words, what the other workspaces have: "2 sessions need you, 1 session is unread". */
 export const elsewhereText = (t: Translator["t"], counts: Counts): string => {
   const what = URGENCY.filter((m) => counts[m] > 0).map((m) =>
     t(ELSEWHERE[m], { count: counts[m] }),
@@ -30,7 +27,6 @@ export const elsewhereText = (t: Translator["t"], counts: Counts): string => {
   return what.length === 0 ? "" : t("workspace.elsewhere.prefix", { what: what.join(", ") });
 };
 
-/** A square number: how many sessions are in the most urgent class; the words are for those who do not see it. */
 function Badge({ counts }: { counts: Counts }) {
   const { t } = useI18n();
   const top = urgent(counts);
@@ -47,7 +43,6 @@ function Badge({ counts }: { counts: Counts }) {
   );
 }
 
-/** Says which location a workspace is on, and how it is connected: for the eye and for the reader. */
 export function Remote({ location, state }: { location: LocationConfig; state: string }) {
   const { t } = useI18n();
   const tip = t("workspace.onState", { location: location.name, state });

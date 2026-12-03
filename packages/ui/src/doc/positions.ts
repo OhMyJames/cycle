@@ -1,9 +1,3 @@
-// Where each drawn element of a document came from in its source, so that a selection of drawn text can be taken back to
-// the source text (docs/protocol.md §8 "文档批注").
-// A rehype step: it goes after the steps that clean the HTML, which would take the attribute off, and the document is
-// drawn whole (`mode="static"`), because a block drawn alone counts its positions from its own start.
-
-/** The attribute: the element's first and last source offset, `"12-89"` (the end is not included). */
 export const SOURCE_RANGE = "data-sp";
 
 type Hast = {
@@ -13,7 +7,6 @@ type Hast = {
   children?: Hast[];
 };
 
-/** Marks every element that has a place in the source with `SOURCE_RANGE`. */
 export const docPositions = () => (tree: Hast) => {
   const walk = (node: Hast): void => {
     const from = node.position?.start.offset;
@@ -25,7 +18,6 @@ export const docPositions = () => (tree: Hast) => {
   walk(tree);
 };
 
-/** The range an element is marked with, if it is. */
 export const sourceRangeOf = (el: Element): [number, number] | undefined => {
   const value = el.getAttribute(SOURCE_RANGE);
   if (value === null) return undefined;

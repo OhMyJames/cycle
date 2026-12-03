@@ -8,7 +8,6 @@ import { useI18n } from "./i18n.tsx";
 import { CheckIcon } from "./icons.tsx";
 import { useFocusHandoff } from "./permission.tsx";
 
-/** One field of an agent's form, as this card can draw it. A schema is the agent's word: anything else is left out. */
 type Base = { key: string; title: string; question?: string; required: boolean };
 export type FormField = Base &
   (
@@ -19,7 +18,6 @@ export type FormField = Base &
     | { kind: "yes" }
   );
 
-/** The fields a form says must be answered (`required`), drawn or not. */
 export const requiredOf = (schema: unknown): string[] => {
   const required = (schema as { required?: unknown } | null)?.required;
   return Array.isArray(required) ? required.filter((key) => typeof key === "string") : [];
@@ -30,11 +28,6 @@ type Property = Record<string, unknown>;
 const text = (value: unknown): string | undefined =>
   typeof value === "string" && value !== "" ? value : undefined;
 
-/**
- * The fields of a form, in the schema's order, from the flat JSON Schema MCP and ACP allow: text, a number, yes/no, one
- * of a list (`oneOf` or `enum`), several of a list (an array of those). A question Claude asks is one choice field and
- * one optional text field for an answer of its own (docs/protocol.md §9).
- */
 export const fieldsOf = (schema: unknown): FormField[] => {
   const properties = ((schema as { properties?: unknown } | null)?.properties ?? {}) as Record<
     string,
@@ -87,7 +80,6 @@ export const fieldsOf = (schema: unknown): FormField[] => {
 
 type Value = string | number | boolean | string[];
 
-/** What goes back: the fields that were filled, as the schema types them. A field left empty is left out. */
 export const contentOf = (
   fields: readonly FormField[],
   values: Record<string, Value | undefined>,
@@ -99,8 +91,6 @@ export const contentOf = (
     if (field.kind === "choices" && Array.isArray(value) && value.length > 0)
       content[field.key] = value;
     else if (field.kind === "number" && typeof value === "string" && value.trim() !== "") {
-      // A number the schema would refuse is not sent: the field counts as empty, and a required one keeps the card from
-      // being answered. Never rounded or clamped behind the person's back.
       const n = Number(value);
       const fits =
         Number.isFinite(n) &&
@@ -120,15 +110,9 @@ export type FormCardProps = {
   request: PermissionRequest & { form: NonNullable<PermissionRequest["form"]> };
   disabled: boolean;
   onAnswer: (key: string, answer: FormAnswer) => unknown;
-  /** How many more requests wait behind this one. They are shown one at a time, in the order they came. */
   waiting?: number;
 };
 
-/**
- * The agent asks: one card above the input, as a permission is asked. Each question with its choices as rows to pick,
- * and a line for an answer of its own; "Answer" sends what was filled, "Skip" says no answer, dismissing stops the turn
- * as dismissing a permission does.
- */
 export function FormCard({ request, disabled, onAnswer, waiting = 0 }: FormCardProps) {
   const { t } = useI18n();
   const card = useRef<HTMLElement>(null);
@@ -139,13 +123,10 @@ export function FormCard({ request, disabled, onAnswer, waiting = 0 }: FormCardP
     setValues((was) => ({ ...was, [key]: value }));
   const title = request.form.message !== "" ? request.form.message : t("form.title");
   const content = contentOf(fields, values);
-  // A field it must have that this card cannot draw: it cannot be answered here, only skipped or dismissed.
-  // Nothing it can draw, or a field it must have that it cannot: it cannot be answered here, only skipped or dismissed.
   const unanswerable =
     fields.length === 0 ||
     requiredOf(request.form.schema).some((key) => !fields.some((field) => field.key === key));
   const missing = fields.some((field) => field.required && content[field.key] === undefined);
-  // An answer with nothing in it is not one: Skip says that.
   const empty = Object.keys(content).length === 0;
   const ready = !disabled && !unanswerable && !missing && !empty;
   const submit = () => onAnswer(request.key, { action: "accept", content });
@@ -164,14 +145,13 @@ export function FormCard({ request, disabled, onAnswer, waiting = 0 }: FormCardP
           if (ready) void submit();
         }}
       >
-        {/* The questions scroll; what answers them stays in reach under them. */}
+        {}
         <div data-slot="form-fields">
           {fields.map((field) => (
             <FieldView
               key={field.key}
               field={field}
               value={values[field.key]}
-              // A question's own title is said once: a field that only repeats the form's message is not titled again.
               repeat={field.question === request.form.message}
               disabled={disabled}
               onChange={(value) => set(field.key, value)}
@@ -221,7 +201,6 @@ function FieldView({
 }) {
   const { t } = useI18n();
   const id = useId();
-  // The header names it ("Library"), the question asks it ("Which library should we use?").
   const heading =
     field.question !== undefined && !repeat ? (
       <span data-slot="form-question" id={`${id}-q`}>
@@ -256,7 +235,6 @@ function FieldView({
                 value={option.value}
                 checked={chosen.includes(option.value)}
                 disabled={disabled}
-                // A radio cannot be unchecked by itself: clicking the chosen one again takes the choice back.
                 onClick={() => toggle(option.value)}
                 onChange={() => {}}
               />
@@ -290,7 +268,6 @@ function FieldView({
       </div>
     );
   }
-  // A line to write in: what it is for is its placeholder ("Your own answer, if none of the choices fits").
   return (
     <Field name={field.key} data-slot="form-field" data-kind={field.kind}>
       <FieldLabel data-slot="form-title">

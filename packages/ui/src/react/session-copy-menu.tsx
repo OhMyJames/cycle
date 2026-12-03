@@ -4,10 +4,8 @@ import type { SessionSummary } from "../api.ts";
 import { useI18n } from "./i18n.tsx";
 import { useAppStore } from "./store-context.tsx";
 
-/** Values of the Copy submenu's items; the menus' own `onAction` leaves them alone, the items copy by themselves. */
 export const COPY_VALUES: readonly string[] = ["copy-session-id", "copy-path"];
 
-/** "Copy", a submenu of the session's id and its absolute path (its working folder). Put it in a session menu's content. */
 export function SessionCopyMenu({ session }: { session: SessionSummary }) {
   const { t } = useI18n();
   const store = useAppStore();

@@ -25,19 +25,12 @@ export type SearchDialogProps = {
   locations: LocationConfig[];
   status: Record<string, LocationStatus>;
   sessions: Record<string, SessionSummary[]>;
-  /** Each location's agents, to say which a session is of where there is more than one. */
   agents: Record<string, AgentInfo[]>;
   onPick: (locationId: string, sessionId: string) => void;
   onNewSession: () => void;
-  /** Session IDs known to Loop's store for hiding Loop sessions by default in Search (CYC-534). */
   knownLoopSessionIds?: ReadonlySet<string>;
 };
 
-/**
- * Finds a session on any location the app has read: by what the person remembers of it, which is what each row shows
- * (its title, its folder, its agent, its location). The text of a conversation is not searched: the app holds only what it has
- * opened, and a search of everything has to be done where the history is (the daemon).
- */
 export function SearchDialog(props: SearchDialogProps) {
   const { t } = useI18n();
   if (!props.open) {
@@ -50,7 +43,6 @@ export function SearchDialog(props: SearchDialogProps) {
       </Dialog>
     );
   }
-  // The sessions are found by workspace: a folder on one location, as the switcher has them.
   const away = new Set(
     props.locations.filter((e) => props.status[e.id]?.state !== "connected").map((e) => e.id),
   );
@@ -68,7 +60,6 @@ export function SearchDialog(props: SearchDialogProps) {
       knownLoopSessionIds: props.knownLoopSessionIds,
     },
   ).filter((w) => w.sessions.length > 0);
-  // A row's value names it; what it stands for is looked up, not parsed out of the text (an id may hold any character).
   const rowValue = (locationId: string, sessionId: string) => `session:${locationId}/${sessionId}`;
   const rows = new Map<string, { locationId: string; sessionId: string }>();
   for (const session of workspaces.flatMap((w) => w.sessions))

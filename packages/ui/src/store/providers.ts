@@ -1,63 +1,43 @@
-// Each location's model providers (docs/protocol.md §10 "自带模型"): the page shows what went wrong itself, next to what
-// it was about. A key is only ever on its way to the daemon: nothing here keeps one.
-import type {
-  ProviderAnswer,
-  ProviderDraft,
-  ProviderInfo,
-  ProviderModel,
-  ProviderProblem,
-} from "../api.ts";
-import { answered, readInto, reloadIfRead, type StoreKit, upsertById } from "./core.ts";
+import type { ProviderAnswer, ProviderDraft, ProviderModel, ProviderProblem } from "../api.ts";
+import { answered, QueryCache, type StoreKit, upsertById } from "./core.ts";
 
 type Problem = { problem: ProviderProblem; message?: string };
 
 export class ProvidersSlice {
   readonly #kit: StoreKit;
+  readonly #cache: QueryCache<"providers">;
   readonly #reloadAgents: (locationId: string) => Promise<void>;
-
   constructor(kit: StoreKit, reloadAgents: (locationId: string) => Promise<void>) {
     this.#kit = kit;
+    this.#cache = new QueryCache(kit, "providers");
     this.#reloadAgents = reloadAgents;
   }
-
-  changed(locationId: string): void {
-    reloadIfRead(this.#kit, "providers", locationId, () => this.load(locationId));
-    void this.#reloadAgents(locationId);
+  changed(loc: string): void {
+    this.#cache.reloadIfRead(loc, () => this.load(loc));
+    void this.#reloadAgents(loc);
   }
-
-  load = (locationId: string): Promise<void> =>
-    readInto(this.#kit, "providers", locationId, async () => ({
-      read: await this.#kit.bridge.listProviders(locationId),
-    }));
-
-  #updateProviders(locationId: string, fn: (list: ProviderInfo[]) => ProviderInfo[]): void {
-    this.#kit.set((s) => {
-      const read = s.providers[locationId]?.read;
-      return read === undefined
-        ? {}
-        : {
-            providers: {
-              ...s.providers,
-              [locationId]: { read: { ...read, providers: fn(read.providers) } },
-            },
-          };
-    });
-  }
-
-  catalog = (locationId: string, kind: string): Promise<{ models: ProviderModel[] } | Problem> =>
-    answered(this.#kit.bridge.providerCatalog(locationId, kind).then((models) => ({ models })));
-
-  save = async (locationId: string, draft: ProviderDraft): Promise<ProviderAnswer> => {
-    const answer = await answered(this.#kit.bridge.saveProvider(locationId, draft));
-    if ("provider" in answer)
-      this.#updateProviders(locationId, (list) => upsertById(list, answer.provider));
-    return answer;
+  load = (loc: string): Promise<void> =>
+    this.#cache.read(loc, async () => ({ read: await this.#kit.bridge.listProviders(loc) }));
+  catalog = (loc: string, kind: string): Promise<{ models: ProviderModel[] } | Problem> =>
+    answered(this.#kit.bridge.providerCatalog(loc, kind).then((models) => ({ models })));
+  save = async (loc: string, draft: ProviderDraft): Promise<ProviderAnswer> => {
+    const res = await answered(this.#kit.bridge.saveProvider(loc, draft));
+    if ("provider" in res)
+      this.#cache.put(loc, (old) =>
+        old?.read
+          ? { read: { ...old.read, providers: upsertById(old.read.providers, res.provider) } }
+          : undefined,
+      );
+    return res;
   };
-
-  remove = async (locationId: string, id: string): Promise<{ removed: true } | Problem> => {
-    const answer = await answered(this.#kit.bridge.removeProvider(locationId, id));
-    if ("removed" in answer)
-      this.#updateProviders(locationId, (list) => list.filter((p) => p.id !== id));
-    return answer;
+  remove = async (loc: string, id: string): Promise<{ removed: true } | Problem> => {
+    const res = await answered(this.#kit.bridge.removeProvider(loc, id));
+    if ("removed" in res)
+      this.#cache.put(loc, (old) =>
+        old?.read
+          ? { read: { ...old.read, providers: old.read.providers.filter((p) => p.id !== id) } }
+          : undefined,
+      );
+    return res;
   };
 }

@@ -14,10 +14,6 @@ import { sessionTitle } from "./sidebar.tsx";
 import { useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
 
-/**
- * The open session's title bar: its title (renamed in place), its menu, and the button of its right panel. The
- * panel's tabs are in the panel's own strip, not here: one place to choose what it shows.
- */
 export function SessionHeader({
   session,
   renaming,

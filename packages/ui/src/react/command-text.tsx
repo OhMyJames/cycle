@@ -4,11 +4,6 @@ import { pluginFor } from "./markdown.tsx";
 
 type Token = { content: string; htmlStyle?: Record<string, string> | undefined; color?: string };
 
-/**
- * A shell command coloured as bash by the same Shiki plugin and theme as the code blocks of a reply. Until the
- * highlighter is ready (it loads the grammar on first use) the command is its plain text; the words are the same either
- * way, so Copy and the text of the element do not depend on it.
- */
 export function CommandText({ text }: { text: string }) {
   const id = useSyncExternalStore(codeTheme.subscribe, codeTheme.get, codeTheme.get);
   const [done, setDone] = useState<{ key: string; lines: Token[][] } | undefined>(undefined);
@@ -27,9 +22,7 @@ export function CommandText({ text }: { text: string }) {
     try {
       const now = plugin.highlight(options, take);
       if (now !== null) take(now);
-    } catch {
-      // Stays plain text.
-    }
+    } catch {}
     return () => {
       live = false;
     };

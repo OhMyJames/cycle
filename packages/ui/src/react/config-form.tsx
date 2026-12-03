@@ -16,6 +16,7 @@ import type { AgentRuntimePatchValue, AgentRuntimeValue } from "../api.ts";
 import { type DynamicConfigOption, effortLevelsOf, providerOfChoice } from "../model/index.ts";
 import { useI18n } from "./i18n.tsx";
 import { PageRow, PageRows } from "./page-layout.tsx";
+import { SimpleSelect } from "./page-primitives.tsx";
 
 type Choice = {
   const: string;
@@ -23,7 +24,6 @@ type Choice = {
   description?: string;
   _meta?: Record<string, unknown>;
 };
-
 export type Property = {
   type?: string;
   title?: string;
@@ -33,20 +33,16 @@ export type Property = {
   default?: string;
   _meta?: Record<string, unknown>;
 };
-
 export type Option = {
   value: string;
   label: string;
   description?: string | undefined;
   recommended?: boolean;
   danger?: boolean;
-  /** On a model: the effort levels it takes; `[]` none, absent not known (docs/protocol.md §10). */
   efforts?: readonly string[] | undefined;
-  /** On a model of the owner's own: the provider that serves it (`cycle/provider`, docs/protocol.md §10). */
   provider?: { id: string; name: string } | undefined;
 };
 
-/** Marks the choice the agent suggests or warns on, in `_meta`. Mirrors `META` of `@cycle/protocol`. */
 const RECOMMENDED = "cycle/recommended";
 const DANGER = "cycle/danger";
 const NEXT_TURN = "cycle/nextTurn";
@@ -54,37 +50,30 @@ const EFFORTS = "cycle/efforts";
 const PROVIDER = "cycle/provider";
 const APPLY_SCOPE = "cycle/applyScope";
 const ENABLED_WHEN = "cycle/enabledWhen";
+const SCOPES = new Set(["immediate", "next_idle_restart", "next_session", "daemon_restart"]);
 
-/** Whether the agent takes a change to this setting only from its next turn (`cycle/nextTurn`, docs/protocol.md §10). */
 export const appliesNextTurn = (property: Property): boolean =>
   property._meta?.[NEXT_TURN] === true;
 
-/** A property's values, with a name and a line on each when the schema gives them (`oneOf`). */
 export const optionsOf = (property: Property): Option[] | undefined => {
-  if (Array.isArray(property.oneOf)) {
-    return property.oneOf
-      .filter((c) => typeof c?.const === "string")
-      .map((c) => {
-        const efforts = effortLevelsOf(c._meta);
-        const provider = providerOfChoice(c._meta);
-        return {
-          value: c.const,
-          label: c.title ?? c.const,
-          description: c.description,
-          recommended: c._meta?.[RECOMMENDED] === true,
-          danger: c._meta?.[DANGER] === true,
-          ...(efforts !== undefined ? { efforts } : {}),
-          ...(provider !== undefined ? { provider } : {}),
-        };
-      });
-  }
-  return property.enum?.map((v) => ({ value: v, label: v }));
+  if (!Array.isArray(property.oneOf)) return property.enum?.map((v) => ({ value: v, label: v }));
+  return property.oneOf
+    .filter((c) => typeof c?.const === "string")
+    .map((c) => {
+      const efforts = effortLevelsOf(c._meta);
+      const provider = providerOfChoice(c._meta);
+      return {
+        value: c.const,
+        label: c.title ?? c.const,
+        description: c.description,
+        recommended: c._meta?.[RECOMMENDED] === true,
+        danger: c._meta?.[DANGER] === true,
+        ...(efforts !== undefined ? { efforts } : {}),
+        ...(provider !== undefined ? { provider } : {}),
+      };
+    });
 };
 
-/**
- * A new session's settings with its effort put back to `default` when the chosen model is known not to take it
- * (docs/protocol.md §10). A session that exists has its agent do this; one not made yet has none to ask.
- */
 export const withEffortFor = (
   schema: Record<string, unknown>,
   config: Record<string, string>,
@@ -93,17 +82,13 @@ export const withEffortFor = (
   const properties = (schema.properties ?? {}) as Record<string, Property>;
   const model = config.model ?? defaults.model;
   const effort = config.effort ?? defaults.effort;
-  if (properties.effort === undefined || model === undefined) return config;
-  if (effort === undefined || effort === "default") return config;
+  if (!properties.effort || !model || !effort || effort === "default") return config;
   const levels = optionsOf(properties.model ?? {})?.find((o) => o.value === model)?.efforts;
-  if (levels === undefined || levels.includes(effort)) return config;
-  return { ...config, effort: "default" };
+  return levels === undefined || levels.includes(effort)
+    ? config
+    : { ...config, effort: "default" };
 };
 
-/**
- * A choice list in runs by provider: the agent's own (no provider) first, then one run per provider in the order each is
- * first met. A list with no provider in it is one run, as it was.
- */
 export const runsByProvider = (
   options: readonly Option[],
 ): { provider: { id: string; name: string } | undefined; options: Option[] }[] => {
@@ -111,63 +96,55 @@ export const runsByProvider = (
     { provider: undefined, options: options.filter((o) => o.provider === undefined) },
   ];
   for (const option of options) {
-    if (option.provider === undefined) continue;
-    const id = option.provider.id;
-    const run = runs.find((r) => r.provider?.id === id);
-    if (run !== undefined) run.options.push(option);
+    if (!option.provider) continue;
+    const run = runs.find((r) => r.provider?.id === option.provider?.id);
+    if (run) run.options.push(option);
     else runs.push({ provider: option.provider, options: [option] });
   }
   return runs.filter((run) => run.options.length > 0);
 };
 
-/** The settings an agent says it has, from its JSON Schema: a choice if it lists values, else text. */
-export const propertiesOf = (schema: Record<string, unknown>): [string, Property][] => {
-  const properties = (schema.properties ?? {}) as Record<string, Property>;
-  return Object.entries(properties).filter(([, p]) => p.type === undefined || p.type === "string");
-};
+export const propertiesOf = (schema: Record<string, unknown>): [string, Property][] =>
+  Object.entries((schema.properties ?? {}) as Record<string, Property>).filter(
+    ([, p]) => p.type === undefined || p.type === "string",
+  );
 
-/**
- * Overlays live ACP `config_option_update` choices (such as models discovered from `initializationResult().models`
- * and per-model effort levels) onto an agent's static `configSchema`, preserving defaults and metadata.
- */
 export const mergeConfigSchema = (
   schema: Record<string, unknown>,
   live: readonly DynamicConfigOption[] | undefined,
 ): Record<string, unknown> => {
-  if (live === undefined || live.length === 0) return schema;
+  if (!live || live.length === 0) return schema;
   const properties = (schema.properties ?? {}) as Record<string, Property>;
   let changed = false;
   const nextProperties: Record<string, Property> = { ...properties };
   for (const option of live) {
     if (option.options.length === 0) continue;
     const existing = properties[option.configId];
-    const oneOf: Choice[] = option.options.map((c) => ({
-      const: c.value,
-      title: c.name,
-      ...(c.description !== undefined ? { description: c.description } : {}),
-      ...(c.recommended || c.danger || c.efforts !== undefined || c.provider !== undefined
-        ? {
-            _meta: {
-              ...(c.recommended ? { [RECOMMENDED]: true } : {}),
-              ...(c.danger ? { [DANGER]: true } : {}),
-              ...(c.efforts !== undefined ? { [EFFORTS]: c.efforts } : {}),
-              ...(c.provider !== undefined ? { [PROVIDER]: c.provider } : {}),
-            },
-          }
-        : {}),
-    }));
     nextProperties[option.configId] = {
       ...existing,
       type: existing?.type ?? "string",
       title: existing?.title ?? option.name,
-      oneOf,
+      oneOf: option.options.map((c) => ({
+        const: c.value,
+        title: c.name,
+        ...(c.description !== undefined ? { description: c.description } : {}),
+        ...(c.recommended || c.danger || c.efforts !== undefined || c.provider !== undefined
+          ? {
+              _meta: {
+                ...(c.recommended ? { [RECOMMENDED]: true } : {}),
+                ...(c.danger ? { [DANGER]: true } : {}),
+                ...(c.efforts !== undefined ? { [EFFORTS]: c.efforts } : {}),
+                ...(c.provider !== undefined ? { [PROVIDER]: c.provider } : {}),
+              },
+            }
+          : {}),
+      })),
     };
     changed = true;
   }
   return changed ? { ...schema, properties: nextProperties } : schema;
 };
 
-/** How a choice is drawn wherever it is offered: its name, a mark if it is the one suggested, and what it does. */
 export function OptionLabel({ option }: { option: Option }) {
   const { t } = useI18n();
   return (
@@ -190,12 +167,7 @@ export type ConfigFormProps = {
   schema: Record<string, unknown>;
   value: Record<string, string>;
   onChange: (value: Record<string, string>) => void;
-  /**
-   * Whether a setting with no value shows the schema's `default`. True for what a new session will
-   * get; false for a session that exists, whose unknown setting is not necessarily today's default.
-   */
   defaults?: boolean;
-  /** The settings of a session that exists: a setting its agent takes only from the next turn says so. */
   live?: boolean;
 };
 
@@ -241,7 +213,6 @@ export function ConfigForm({
                         />
                       </SelectItem>
                     ));
-                    // The agent's own models first with no heading; each provider of the owner's under its name.
                     return run.provider === undefined ? (
                       items
                     ) : (
@@ -257,7 +228,7 @@ export function ConfigForm({
               <Input
                 value={value[key] ?? ""}
                 placeholder={property.default ?? ""}
-                onChange={(event) => set(key, event.currentTarget.value)}
+                onChange={(e) => set(key, e.currentTarget.value)}
               />
             )}
             {property.description ? (
@@ -274,56 +245,13 @@ export function ConfigForm({
   );
 }
 
-type RuntimePropertyShape = {
-  type?: unknown;
-  title?: unknown;
-  description?: unknown;
-  default?: unknown;
-  minimum?: unknown;
-  maximum?: unknown;
-  multipleOf?: unknown;
-  enum?: unknown;
-  oneOf?: unknown;
-  _meta?: unknown;
-};
-
-type EnabledWhenCondition = {
-  key: string;
-  equals: AgentRuntimeValue;
-};
-
-type ApplyScope = "immediate" | "next_idle_restart" | "next_session" | "daemon_restart";
-
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-const readEnabledWhen = (
-  meta: Record<string, unknown> | undefined,
-): EnabledWhenCondition | undefined => {
-  const raw = meta?.[ENABLED_WHEN];
-  if (!isRecord(raw) || typeof raw.key !== "string") return undefined;
-  const eq = raw.equals;
-  if (typeof eq !== "boolean" && typeof eq !== "number" && typeof eq !== "string") return undefined;
-  return { key: raw.key, equals: eq };
-};
-
-const readApplyScope = (meta: Record<string, unknown> | undefined): ApplyScope | undefined => {
-  const raw = meta?.[APPLY_SCOPE];
-  if (
-    raw === "immediate" ||
-    raw === "next_idle_restart" ||
-    raw === "next_session" ||
-    raw === "daemon_restart"
-  ) {
-    return raw;
-  }
-  return undefined;
-};
-
 const formatReadonlyValue = (value: unknown): string => {
   if (value === undefined) return "—";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
+    return String(value);
   try {
     return JSON.stringify(value);
   } catch {
@@ -331,29 +259,17 @@ const formatReadonlyValue = (value: unknown): string => {
   }
 };
 
-export type RuntimeFieldText = {
-  title?: string | undefined;
-  description?: string | undefined;
-};
-
+export type RuntimeFieldText = { title?: string | undefined; description?: string | undefined };
 export type RuntimeConfigFormProps = {
   schema: { type: "object"; properties: Record<string, unknown> };
   values: Record<string, AgentRuntimeValue>;
   overrides: readonly string[];
-  /** True when `agent-settings.json` is corrupt (read-only) or a save is disabled globally. */
   disabled?: boolean | undefined;
-  /** Property currently being saved, if any. */
   busyKey?: string | undefined;
   onPatch: (patch: Record<string, AgentRuntimePatchValue>) => void;
-  /** Optional localized text for known keys; falls back to the daemon's `title` and `description`. */
   describe?: ((key: string) => RuntimeFieldText | undefined) | undefined;
 };
 
-/**
- * Closed-schema runtime settings editor (`docs/protocol.md §16`, `CYCL-232`):
- * renders boolean switches, bounded integer inputs, string `oneOf` selects, and read-only
- * fallback for unknown future property types from newer daemons.
- */
 export function RuntimeConfigForm({
   schema,
   values,
@@ -366,7 +282,6 @@ export function RuntimeConfigForm({
   const entries = Object.entries(schema.properties ?? {});
   if (entries.length === 0) return null;
   const overrideSet = new Set(overrides);
-
   return (
     <PageRows>
       {entries.map(([key, raw]) => (
@@ -407,62 +322,69 @@ function RuntimeFieldRow({
 }) {
   const { t } = useI18n();
   const labelId = useId();
-  const prop: RuntimePropertyShape = isRecord(rawProperty) ? rawProperty : {};
+  const prop = isRecord(rawProperty) ? rawProperty : {};
   const meta = isRecord(prop._meta) ? prop._meta : undefined;
-  const enabledWhen = readEnabledWhen(meta);
-  const applyScope = readApplyScope(meta);
-  const danger = meta?.[DANGER] === true;
-
+  const rawWhen = meta?.[ENABLED_WHEN];
   const conditionUnmet =
-    enabledWhen !== undefined && values[enabledWhen.key] !== enabledWhen.equals;
+    isRecord(rawWhen) &&
+    typeof rawWhen.key === "string" &&
+    (typeof rawWhen.equals === "boolean" ||
+      typeof rawWhen.equals === "number" ||
+      typeof rawWhen.equals === "string") &&
+    values[rawWhen.key] !== rawWhen.equals;
+  const rawScope = meta?.[APPLY_SCOPE];
+  const scopeText =
+    typeof rawScope === "string" && SCOPES.has(rawScope)
+      ? t(`settings.harness.runtime.scope.${rawScope}`)
+      : undefined;
+  const danger = meta?.[DANGER] === true;
   const controlDisabled = disabled || busy || conditionUnmet;
 
-  const daemonTitle = typeof prop.title === "string" ? prop.title : undefined;
-  const daemonDescription = typeof prop.description === "string" ? prop.description : undefined;
-  const label = localized?.title ?? daemonTitle ?? fieldKey;
-  const descriptionText = localized?.description ?? daemonDescription;
-
+  const label =
+    localized?.title ?? (typeof prop.title === "string" ? prop.title : undefined) ?? fieldKey;
+  const descriptionText =
+    localized?.description ?? (typeof prop.description === "string" ? prop.description : undefined);
   const current = values[fieldKey] ?? (prop.default as AgentRuntimeValue | undefined);
-  const type = prop.type;
   const stringOptions =
-    type === "string"
+    prop.type === "string"
       ? optionsOf({
           type: "string",
           ...(Array.isArray(prop.oneOf) ? { oneOf: prop.oneOf as Choice[] } : {}),
           ...(Array.isArray(prop.enum) ? { enum: prop.enum as string[] } : {}),
         })
       : undefined;
-
-  const isBoolean = type === "boolean";
-  const isInteger = type === "integer";
+  const isBoolean = prop.type === "boolean";
+  const isInteger = prop.type === "integer";
   const isStringSelect =
-    type === "string" && stringOptions !== undefined && stringOptions.length > 0;
+    prop.type === "string" && stringOptions !== undefined && stringOptions.length > 0;
   const isSupported = isBoolean || isInteger || isStringSelect;
-
-  const scopeText =
-    applyScope !== undefined ? t(`settings.harness.runtime.scope.${applyScope}`) : undefined;
-
-  const descriptionNode = (
-    <span data-slot="runtime-description">
-      {descriptionText !== undefined ? <span>{descriptionText}</span> : null}
-      {!isSupported ? (
-        <span data-slot="runtime-meta-note">{t("settings.harness.runtime.unsupportedField")}</span>
-      ) : null}
-      {scopeText !== undefined || danger ? (
-        <span data-slot="runtime-tags">
-          {danger ? (
-            <span data-slot="option-tag" data-tone="attention">
-              {t("config.caution")}
-            </span>
-          ) : null}
-          {scopeText !== undefined ? <span data-slot="runtime-scope">{scopeText}</span> : null}
-        </span>
-      ) : null}
-    </span>
-  );
+  const optByVal = stringOptions ? new Map(stringOptions.map((o) => [o.value, o])) : undefined;
 
   return (
-    <PageRow label={label} labelId={labelId} description={descriptionNode}>
+    <PageRow
+      label={label}
+      labelId={labelId}
+      description={
+        <span data-slot="runtime-description">
+          {descriptionText !== undefined ? <span>{descriptionText}</span> : null}
+          {!isSupported ? (
+            <span data-slot="runtime-meta-note">
+              {t("settings.harness.runtime.unsupportedField")}
+            </span>
+          ) : null}
+          {scopeText !== undefined || danger ? (
+            <span data-slot="runtime-tags">
+              {danger ? (
+                <span data-slot="option-tag" data-tone="attention">
+                  {t("config.caution")}
+                </span>
+              ) : null}
+              {scopeText !== undefined ? <span data-slot="runtime-scope">{scopeText}</span> : null}
+            </span>
+          ) : null}
+        </span>
+      }
+    >
       <div data-slot="runtime-control">
         {overridden && isSupported ? (
           <Button
@@ -495,25 +417,17 @@ function RuntimeFieldRow({
             onCommit={(next) => onPatch({ [fieldKey]: next })}
           />
         ) : isStringSelect ? (
-          <Select
+          <SimpleSelect
             items={stringOptions.map((o) => ({ value: o.value, label: o.label }))}
             value={typeof current === "string" ? current : null}
+            ariaLabelledBy={labelId}
             disabled={controlDisabled}
-            onValueChange={(next) => {
-              if (typeof next === "string" && next !== current) onPatch({ [fieldKey]: next });
+            onChange={(next) => onPatch({ [fieldKey]: next })}
+            renderItem={(item) => {
+              const opt = optByVal?.get(item.value);
+              return opt ? <OptionLabel option={opt} /> : item.label;
             }}
-          >
-            <SelectTrigger aria-labelledby={labelId}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {stringOptions.map((o) => (
-                <SelectItem key={o.value} value={o.value} label={o.label}>
-                  <OptionLabel option={o} />
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          />
         ) : (
           <code data-slot="reason">{formatReadonlyValue(current)}</code>
         )}
@@ -539,31 +453,22 @@ function RuntimeIntegerInput({
   disabled: boolean;
   onCommit: (next: number) => void;
 }) {
-  const [draft, setDraft] = useState(value !== undefined ? String(value) : "");
-
-  // Back to what is saved whenever that changes, and whenever a save settles: a refused save (a conflict, an error)
-  // leaves `value` as it was, and the refused number must not stay on screen as if it had been kept.
+  const str = value !== undefined ? String(value) : "";
+  const [draft, setDraft] = useState(str);
   useEffect(() => {
-    if (disabled) return;
-    setDraft(value !== undefined ? String(value) : "");
-  }, [value, disabled]);
+    if (!disabled) setDraft(str);
+  }, [str, disabled]);
 
   const commit = () => {
     const trimmed = draft.trim();
-    if (trimmed === "") {
-      setDraft(value !== undefined ? String(value) : "");
-      return;
-    }
     const parsed = Number(trimmed);
-    const inRange =
+    const valid =
+      trimmed !== "" &&
       Number.isInteger(parsed) &&
       (minimum === undefined || parsed >= minimum) &&
       (maximum === undefined || parsed <= maximum) &&
       (multipleOf === undefined || parsed % multipleOf === 0);
-    if (!inRange) {
-      setDraft(value !== undefined ? String(value) : "");
-      return;
-    }
+    if (!valid) return setDraft(str);
     if (parsed !== value) onCommit(parsed);
   };
 
@@ -577,11 +482,11 @@ function RuntimeIntegerInput({
       step={multipleOf ?? 1}
       disabled={disabled}
       value={draft}
-      onChange={(event) => setDraft(event.currentTarget.value)}
+      onChange={(e) => setDraft(e.currentTarget.value)}
       onBlur={commit}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") {
-          event.preventDefault();
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
           commit();
         }
       }}

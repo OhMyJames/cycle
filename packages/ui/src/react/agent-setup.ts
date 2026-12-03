@@ -1,16 +1,9 @@
-// What a location's daemon says of one agent's setup (its account, its runtime, its plan's usage), read for a page of
-// Settings (Harness, Subscriptions). Read when the page shows it, and again, quietly, when the daemon says it changed.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentSetupSnapshot } from "../api.ts";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
 export type SetupRead = { forceRefresh?: boolean; refreshUsage?: boolean; silent?: boolean };
 
-/**
- * One agent's setup on one location. `readable`: the daemon can say it and the agent is listed; otherwise nothing is
- * read. `onApplied` is told each time a read's answer is kept. What it holds is that agent's: a caller that shows
- * another keys its component by location and agent, so it starts over.
- */
 export function useAgentSetup(
   locationId: string,
   agentId: string,
@@ -25,10 +18,8 @@ export function useAgentSetup(
   const [loadError, setLoadError] = useState<string | undefined>(undefined);
   const mounted = useRef(true);
   const seenRevision = useRef(revision);
-  /** Each read is numbered: an answer is kept only if no newer one (or a save) has been kept since. */
   const asked = useRef(0);
   const applied = useRef(0);
-  /** The visible reads still out: the spinner is theirs, so a silent read that overtakes one cannot leave it spinning. */
   const pendingLoud = useRef(0);
   const appliedHook = useRef(onApplied);
   appliedHook.current = onApplied;
@@ -87,7 +78,6 @@ export function useAgentSetup(
     if (readable) void read({ silent: true });
   }, [revision, read, readable]);
 
-  /** A save's answer is on screen: every read already sent is older, and none of their answers may replace it. */
   const supersede = useCallback(() => {
     applied.current = asked.current;
   }, []);

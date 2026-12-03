@@ -1,9 +1,3 @@
-// A page over the sessions (CYCL-78): Settings (settings.tsx) and Connectors (connectors.tsx, CYCL-82). It is a place of
-// the shell (shell.tsx, CYC-530): in the sidebar, under its top row, the way back and the page's sections; in the title
-// bar the chosen section's name; under it the section. The sidebar is the window's own, so it keeps its width and
-// folds as it does over the sessions.
-// The sections are the SDK's tabs, set upright: the arrows move and select, Home and End, and only the chosen
-// section is in the page. Escape goes back, unless something opened over the page (a dialog, a menu) is what it closes.
 import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
@@ -12,24 +6,16 @@ import { ChevronLeftIcon } from "./icons.tsx";
 import { ShellSidebar, ShellTitle } from "./shell.tsx";
 import { StateBlock } from "./state-block.tsx";
 
-/** The key that goes back, as it is printed on the keyboard: a name, not a word to translate. */
 const ESCAPE_KEY = "Esc";
 
 export type PageSection = {
-  /** Stable: what is remembered, and what the analytics name (a fixed word, never a title). */
   id: string;
   label: string;
-  /** Optional non-focusable group header rendered before the first section of a consecutive group. */
   group?: string;
-  /** Optional icon rendered before the label inside the nav tab (e.g. `<AgentLogo />`). */
   icon?: ReactNode;
-  /** Not there yet: the section is listed, with `note` beside it, and cannot be chosen. It has no content. */
   disabled?: boolean;
-  /** A word kept at the end of the section's row (what a disabled section is waiting for). */
   note?: string;
-  /** Optional custom heading content in the title bar; defaults to `label`. */
   heading?: ReactNode;
-  /** `"full"` fills the content pane edge-to-edge without the centered reading column. */
   layout?: "column" | "full";
   content: ReactNode;
 };
@@ -44,7 +30,6 @@ export function PageLayout({
   onValueChange,
 }: {
   title: string;
-  /** What the list of sections is called, for a screen reader. */
   sectionsLabel: string;
   backLabel: string;
   onBack: () => void;
@@ -56,8 +41,6 @@ export function PageLayout({
   const back = useRef(onBack);
   back.current = onBack;
 
-  // The page opens with the keyboard on its sections: the arrows walk them at once. Not while the sidebar is folded:
-  // its rows are out of reach then.
   useEffect(() => {
     const tab = listRef.current?.querySelector<HTMLElement>(
       '[data-slot="tabs-tab"][data-selected]',
@@ -65,11 +48,8 @@ export function PageLayout({
     if (tab != null && tab.closest("[inert]") === null) tab.focus();
   }, []);
 
-  // On the window, not the page: Escape also goes back when nothing in the window has the focus. What is opened over
-  // the page is drawn outside the sidebar and the main area, so an Escape from there is that thing's own.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      // An Escape that cancels an input method's text is that text's own, not the page's.
       if (event.key !== "Escape" || event.defaultPrevented || isComposing(event)) return;
       const target = event.target as Node | null;
       const inFrame =
@@ -112,7 +92,7 @@ export function PageLayout({
               const showGroup = section.group !== undefined && section.group !== prevGroup;
               return (
                 <Fragment key={section.id}>
-                  {/* A tablist holds only tabs: the group's name is drawn for the eye, and said with each of its tabs. */}
+                  {}
                   {showGroup && section.group !== undefined ? (
                     <div
                       data-slot="page-nav-group"
@@ -144,7 +124,7 @@ export function PageLayout({
       <ShellTitle>
         <h2 data-slot="page-heading">{shown?.heading ?? shown?.label}</h2>
       </ShellTitle>
-      {/* Only the section scrolls. */}
+      {}
       <div data-slot="page-body" data-full={shown?.layout === "full" ? "" : undefined}>
         {sections
           .filter((section) => section.disabled !== true)
@@ -166,7 +146,6 @@ export function PageLayout({
   );
 }
 
-/** A group of a section: a heading, a line of what it is when the heading does not say, and what belongs to it. */
 export function PageGroup({
   title,
   lead,
@@ -175,7 +154,6 @@ export function PageGroup({
 }: {
   title?: string | undefined;
   lead?: string | undefined;
-  /** One control that acts on the group as a whole (Add location), at the heading's end. */
   action?: ReactNode;
   children: ReactNode;
 }) {
@@ -199,11 +177,6 @@ export function PageGroup({
   );
 }
 
-/**
- * A group of what a location keeps (its vault, its providers, its connectors): while it is read, why it could not be
- * (with the way to read it again, over what was read before), that there are none, or the list. The way to add one is
- * there once: at the heading's end beside a list, in what says there are none when there are none.
- */
 export function ResourceGroup<T>({
   title,
   lead,
@@ -217,14 +190,11 @@ export function ResourceGroup<T>({
 }: {
   title?: string | undefined;
   lead?: string | undefined;
-  /** What was read; undefined until it is. */
   items: readonly T[] | undefined;
-  /** Why the last read failed. */
   error: string | undefined;
   onRetry: () => void;
   says: { loading: string; unreadable: string; retry: string; empty: string; emptyBody?: string };
   add?: { label: string; onAdd: () => void } | undefined;
-  /** What is under way or just happened, between why it could not be read and the list. */
   status?: ReactNode;
   children: (items: readonly T[]) => ReactNode;
 }) {
@@ -267,15 +237,10 @@ export function ResourceGroup<T>({
   );
 }
 
-/** The rows of a group, as one bordered list. */
 export function PageRows({ children }: { children: ReactNode }) {
   return <div data-slot="page-rows">{children}</div>;
 }
 
-/**
- * One setting: its name and a line under it on the left, its control on the right. `below` is what belongs to the row
- * and needs its whole width (the system's own words when something failed).
- */
 export function PageRow({
   label,
   labelId,
@@ -285,10 +250,8 @@ export function PageRow({
   children,
 }: {
   label: string;
-  /** Names the row's control by its label (`aria-labelledby`) when the control has no text of its own. */
   labelId?: string;
   description?: ReactNode;
-  /** A mark before the name: a state's dot. */
   before?: ReactNode;
   below?: ReactNode;
   children?: ReactNode;

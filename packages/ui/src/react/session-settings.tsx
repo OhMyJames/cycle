@@ -22,10 +22,6 @@ import { useI18n } from "./i18n.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { useDisplayMode } from "./thought.tsx";
 
-/**
- * A session's settings: the agent's (model, mode, effort…), which reach it through the daemon and so only while its
- * location is connected, and how the session is shown here, which is always there.
- */
 export function SessionSettings({
   connected,
   onClose,
@@ -58,7 +54,7 @@ export function SessionSettings({
       <DialogBackdrop />
       <DialogContent>
         <DialogTitle>{t("session.settings")}</DialogTitle>
-        {/* What it says is of the agent's settings: when they are not here, why. */}
+        {}
         {agentSettings && !connected ? (
           <DialogDescription>{t("session.settingsOffline")}</DialogDescription>
         ) : null}
@@ -69,7 +65,6 @@ export function SessionSettings({
             defaults={false}
             live
             onChange={(next) => {
-              // One setting at a time: the form hands back the whole set, and only what changed is sent.
               const before = session.config ?? {};
               for (const [key, value] of Object.entries(next)) {
                 if (before[key] !== value) void store.setSessionConfig(key, value);
@@ -86,11 +81,6 @@ export function SessionSettings({
   );
 }
 
-/**
- * A session's display mode, with its agent settings: normal leaves the agent's thinking out of the conversation, detailed
- * shows it. Kept on this machine and not sent to the agent (display-mode.ts), so it is drawn here, not from the agent's
- * schema, and applies at once.
- */
 function DisplayModeField({ sessionKey }: { sessionKey: string }) {
   const store = useAppStore();
   const { t } = useI18n();

@@ -1,5 +1,3 @@
-// The Connectors page (CYCL-82): what a location's daemon keeps for every agent, in one page that takes the window
-// in place of the sessions, as Settings does. Its sections share one choice, made at the top of each: which location.
 import { Button } from "@ui-sdk/react/button";
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
@@ -47,19 +45,12 @@ type Answer = { connector: ConnectorInfo } | Problem | { cancelled: true };
 type Pending = Promise<Answer>;
 type Act = () => Pending;
 
-/** What a daemon says it can do (docs/protocol.md §3): what a section asks of the location it is shown for. */
 type Capabilities = LocationStatus["capabilities"];
 
-/** What every section of the page is given: the location chosen at the top, whose daemon can do what it needs. */
 export type ConnectorsSectionProps = {
-  /** Connected, and its daemon declares the section's capability. The section is made again for another one. */
   location: LocationConfig;
 };
 
-/**
- * Each section: what the location's daemon must be able to do for it, and what it draws once one that can is chosen.
- * A new section is a word in `CONNECTORS_SECTIONS` (connectors-sections.ts) and an entry here; the rest follows.
- */
 const SECTIONS: Record<
   ConnectorsSection,
   {
@@ -67,7 +58,6 @@ const SECTIONS: Record<
     content: (props: ConnectorsSectionProps) => ReactNode;
   }
 > = {
-  // Each agent's own extension packages (CYCL-84): there when at least one agent of the daemon has them.
   plugins: {
     able: (capabilities) => (capabilities?.plugins?.length ?? 0) > 0,
     content: (props) => <PluginsSection {...props} />,
@@ -78,7 +68,6 @@ const SECTIONS: Record<
   },
 };
 
-/** The locations the page can manage: connected, and able to do what at least one of its sections needs. */
 export const connectorLocations = (
   locations: LocationConfig[],
   status: Record<string, LocationStatus>,
@@ -93,21 +82,16 @@ export type ConnectorsPageProps = {
   section: ConnectorsSection;
   onSection: (section: ConnectorsSection) => void;
   onClose: () => void;
-  /** What the way back says: where it goes (the sessions, or the Loop). */
   backLabel: string;
   locations: LocationConfig[];
   status: Record<string, LocationStatus>;
-  /** The location to show first, when it is one the page can manage: the one that is open. */
   locationId?: string | undefined;
-  /** Where the locations are connected and added (Settings), for when none can be managed here. */
   onShowLocations: () => void;
 };
 
-/** What the daemons keep for every agent, one location at a time (docs/protocol.md §14). */
 export function ConnectorsPage(props: ConnectorsPageProps) {
   const { t } = useI18n();
   const able = connectorLocations(props.locations, props.status);
-  // One choice for the whole page: another section shows the same location.
   const [chosen, setChosen] = useState<string | undefined>(undefined);
   const location =
     able.find((e) => e.id === chosen) ?? able.find((e) => e.id === props.locationId) ?? able[0];
@@ -144,7 +128,6 @@ export function ConnectorsPage(props: ConnectorsPageProps) {
                 <LocationChoice locations={able} value={location.id} onChange={setChosen} />
               ) : null}
               {SECTIONS[id].able(props.status[location.id]?.capabilities) ? (
-                // Keyed by the location: another one's section starts from nothing, and reads its own.
                 <SectionOf key={location.id} id={id} location={location} />
               ) : (
                 <StateBlock
@@ -166,12 +149,10 @@ export function ConnectorsPage(props: ConnectorsPageProps) {
   );
 }
 
-/** A component of its own, so a section's state belongs to the section and its location (`key`). */
 function SectionOf({ id, location }: { id: ConnectorsSection } & ConnectorsSectionProps) {
   return SECTIONS[id].content({ location });
 }
 
-/** Which location the page manages, when more than one can be: a row of its own above the section. */
 function LocationChoice({
   locations,
   value,
@@ -220,7 +201,6 @@ const useProblemText = (location: LocationConfig) => {
     });
 };
 
-/** Where a connector is: the host of its URL, or the command it runs. Never a secret: those are not here at all. */
 const whereOf = (connector: ConnectorInfo): string => {
   if (connector.transport.type === "stdio")
     return [connector.transport.command, ...connector.transport.args].join(" ");
@@ -231,7 +211,6 @@ const whereOf = (connector: ConnectorInfo): string => {
   }
 };
 
-/** How a connector stands, as a mark before its name: never by colour alone, the word is beside it. */
 const STATUS_MARK: Record<ConnectorInfo["status"]["state"], { tone: Tone; shape: Shape }> = {
   ready: { tone: "success", shape: "solid" },
   needs_auth: { tone: "attention", shape: "ring" },
@@ -239,7 +218,6 @@ const STATUS_MARK: Record<ConnectorInfo["status"]["state"], { tone: Tone; shape:
   error: { tone: "danger", shape: "cross" },
 };
 
-/** The MCP servers the location's daemon keeps for every agent: each one's state, its switch, and what can be done with it. */
 function McpSection({ location }: ConnectorsSectionProps) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -247,14 +225,11 @@ function McpSection({ location }: ConnectorsSectionProps) {
   const locationId = location.id;
   const read = useAppState((s) => s.connectors[locationId]);
   const list = read?.list;
-  /** Which connectors have an action under way, and what went wrong with each, shown under its row. */
   const { busy, problems, run } = useKeyedAsyncAction<Problem>();
   const [waiting, setWaiting] = useState<ConnectorInfo | undefined>(undefined);
   const [signedIn, setSignedIn] = useState<string | undefined>(undefined);
   const [removing, setRemoving] = useState<ConnectorInfo | undefined>(undefined);
-  /** The form, opened over the page: for a new connector, or one that is there. */
   const [editing, setEditing] = useState<ConnectorInfo | "new" | undefined>(undefined);
-  /** The values a plugin's server leaves to the person, being filled in. */
   const [values, setValues] = useState<ConnectorInfo | undefined>(undefined);
 
   useEffect(() => {
@@ -306,7 +281,6 @@ function McpSection({ location }: ConnectorsSectionProps) {
               const oauth = connector.auth.type === "oauth";
               const problem = problems[connector.id];
               const where = whereOf(connector);
-              // A plugin's server: it comes, goes and is switched with its plugin (docs/protocol.md §15).
               const origin = connector.origin;
               const requires = connector.requires ?? [];
               const unfilled = requires.some((name) => !connector.secrets.env.includes(name));
@@ -459,7 +433,6 @@ const statusWord = (
 type SecretKind = "headers" | "env";
 type NewSecret = { key: number; name: string; value: string };
 
-/** One connector's fields, in a dialog over the page: mounted when it opens, so it starts from what is being edited. */
 function ConnectorFormDialog(props: {
   location: LocationConfig;
   editing: ConnectorInfo | undefined;
@@ -486,7 +459,6 @@ function ConnectorFormDialog(props: {
     before?.auth.type === "oauth" ? (before.auth.clientId ?? "") : "",
   );
   const secretKind: SecretKind = kind === "http" ? "headers" : "env";
-  /** Names kept that are to be removed on save. */
   const [dropped, setDropped] = useState<ReadonlySet<string>>(new Set());
   const [added, setAdded] = useState<NewSecret[]>([]);
   const [counter, setCounter] = useState(0);
@@ -519,7 +491,6 @@ function ConnectorFormDialog(props: {
           ? {
               type: "oauth",
               ...(clientId.trim() !== "" ? { clientId: clientId.trim() } : {}),
-              // Scopes have no field here: what the connector has is kept, not dropped by an edit.
               ...(before?.auth.type === "oauth" && before.auth.scopes !== undefined
                 ? { scopes: before.auth.scopes }
                 : {}),

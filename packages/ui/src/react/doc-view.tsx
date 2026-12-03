@@ -1,7 +1,3 @@
-// The page for commenting on a Markdown document of a session's folder (docs/protocol.md §8 "文档批注"): the document drawn
-// as a sheet, the comments beside it in the order of the text they are about. A person selects text and asks about it,
-// or asks for a change; the session's agent answers where the comment is, or changes the document and resolves it.
-// Over the sessions, like a page: the session is under it as it was, and Esc or Back return to it.
 import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
 import { Textarea } from "@ui-sdk/react/textarea";
@@ -32,10 +28,8 @@ import { StateBlock } from "./state-block.tsx";
 import { StatusDot } from "./status.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
-/** The key that goes back, as it is printed on the keyboard: a name, not a word to translate. */
 const ESCAPE_KEY = "Esc";
 
-/** How long a selection stays as it is before it is offered for a comment: not while it is still being dragged. */
 const SETTLE_MS = 250;
 
 type Load =
@@ -43,7 +37,6 @@ type Load =
   | { state: "ok"; doc: DocRead }
   | { state: "error"; reason: string | undefined; detail: string };
 
-/** The daemon's fixed word for why it refused, which the main process puts in front of the message, in brackets. */
 const refusalOf = (error: unknown): { reason: string | undefined; detail: string } => {
   const message = error instanceof Error ? error.message : String(error);
   const found = /^\[(\w+)\] ([\s\S]*)$/.exec(message);
@@ -52,7 +45,6 @@ const refusalOf = (error: unknown): { reason: string | undefined; detail: string
     : { reason: found[1], detail: found[2] ?? "" };
 };
 
-/** Paints `ranges` under `name` (`::highlight(name)` in doc.css); nothing where the browser cannot. */
 const paint = (name: string, ranges: readonly Range[]): (() => void) => {
   const registry = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights;
   const make = (globalThis as { Highlight?: new (...r: Range[]) => unknown }).Highlight;
@@ -65,7 +57,6 @@ const paint = (name: string, ranges: readonly Range[]): (() => void) => {
 
 type Draft = {
   anchor: DocAnchor;
-  /** Where the toolbar and the box go: under the selection, in the paper's own space. */
   x: number;
   y: number;
   range: Range;
@@ -97,7 +88,6 @@ export function DocPage({
   const changed = useAppState((s) => s.docChanges[docKey(locationId, sessionId, path)]);
   const conversation = useAppState((s) => s.views[viewKey(locationId, sessionId)]?.conversation);
 
-  // Read when shown, and again when a turn changed the document or its comments, over what is shown: not in its place.
   const reading = useRef(0);
   const asked = `${round}:${changed?.at ?? 0}`;
   const lastAsked = useRef(asked);
@@ -114,7 +104,6 @@ export function DocPage({
     );
   }, [store, locationId, sessionId, path, asked]);
 
-  // The outcome of a turn is counted once, as it arrives.
   const counted = useRef<number | undefined>(undefined);
   const intents = useRef(new Map<string, DocIntent>());
   useEffect(() => {
@@ -125,8 +114,6 @@ export function DocPage({
     if (intent !== undefined) store.track("doc_comment_done", { intent, outcome: done.outcome });
   }, [changed, store]);
 
-  // Escape goes back, as a page's does: not while something over the page takes it, and not while the box for a
-  // comment is open (that one's own Escape closes it, and says so by stopping this one).
   const back = useRef(onClose);
   back.current = onClose;
   useEffect(() => {
@@ -241,8 +228,6 @@ function DocBody({
   const ranges = useRef(new Map<string, Range>());
   const threads = useMemo(() => byPlace(doc.threads), [doc.threads]);
 
-  // What is selected, once it has stopped changing. While the box for a comment is open the selection is not looked at:
-  // the keyboard is in the box, and what is chosen is kept as it was.
   const boxOpen = box !== undefined;
   useEffect(() => {
     if (boxOpen) return;
@@ -271,7 +256,6 @@ function DocBody({
     };
     const onChange = () => {
       clearTimeout(timer);
-      // Not offered while it is being dragged, and gone at once when it is let go of.
       setDraft(undefined);
       setRefusal(undefined);
       timer = setTimeout(settle, SETTLE_MS);
@@ -283,14 +267,12 @@ function DocBody({
     };
   }, [boxOpen, doc.text]);
 
-  // The selection stays marked while it is being commented on, and until it is sent.
   const marked = box?.draft ?? draft;
   useEffect(
     () => (marked === undefined ? undefined : paint("doc-draft", [marked.range])),
     [marked],
   );
 
-  // The text each thread is about: marked, in one way for the open ones and another for the resolved.
   useEffect(() => {
     const el = root.current;
     if (el === null) return;
@@ -317,8 +299,6 @@ function DocBody({
     };
   }, [doc.text, doc.threads, active]);
 
-  // A press on marked text shows its thread. Listened for on the text itself, which is read, not edited: a selection is
-  // made by the pointer or the keys, and the thread is also reached from the list beside it.
   useEffect(() => {
     const el = root.current;
     if (el === null) return;
@@ -389,7 +369,6 @@ function DocBody({
           <DocMarkdown source={doc.text} root={root} />
         </div>
         {draft !== undefined && box === undefined ? (
-          // A press on a button must not take the selection away from the text before it is read.
           <div data-slot="doc-toolbar" style={placeOf(draft)}>
             <Button
               data-variant="outline"
@@ -495,7 +474,6 @@ function CommentBox({
         onKeyDown={(event) => {
           if (isComposing(event)) return;
           if (event.key === "Escape") {
-            // This Escape closes the box, not the page.
             event.preventDefault();
             onCancel();
           } else if (event.key === "Enter" && !event.shiftKey) {
@@ -529,7 +507,6 @@ function Thread({
 }: {
   thread: DocThread;
   active: boolean;
-  /** The agent is working on it: what it is doing. Undefined when it is not. */
   stage: DocStage | undefined;
   onShow: () => void;
 }) {

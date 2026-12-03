@@ -11,35 +11,28 @@ import { $nodesOfType, createEditor, type LexicalEditor, TextNode } from "lexica
 import { mentionText, wordAt } from "../draft.ts";
 import { $createMentionNode, MentionNode } from "./mention-node.tsx";
 
-/** What the document is made of. No links: a link is typed as text, and sent as text. */
 export const NODES = [HeadingNode, QuoteNode, ListNode, ListItemNode, CodeNode, MentionNode];
 
-/** What the editor needs of a mention that the draft holds: the `@path` it reads back as a block. */
 export type MentionRef = {
   readonly path: string;
   readonly kind: "file" | "folder" | "session";
   readonly name?: string | undefined;
 };
 
-/** Lexical's own set, less the `_` forms of emphasis and less links. */
 export const TRANSFORMERS_FOR_COMPOSER: Transformer[] = TRANSFORMERS.filter((t) => {
   if (t.type === "text-format") return !t.tag.includes("_");
   if (t.type === "text-match") return t.dependencies.every((d) => d.getType() !== "link");
   return true;
 });
 
-// Characters of the private-use area, which text does not hold in practice, stand in for the ones Lexical changes.
 const char = (code: number): string => String.fromCharCode(code);
 const SWAPPED = ["\\", "&", "_", "*", "`", "~"] as const;
 const STAND_IN = new Map<string, string>(SWAPPED.map((c, i) => [c, char(0xe000 + i)]));
 const BACK = new Map<string, string>(SWAPPED.map((c, i) => [char(0xe000 + i), c]));
-/** Goes before a character of that range that was already in the text, so that it is not taken for a stand-in. */
 const ESCAPE = char(0xe000 + SWAPPED.length);
 const RANGE = `${char(0xe000)}-${ESCAPE}`;
 const CLASS = (chars: readonly string[]): string => chars.map((c) => `\\${c}`).join("");
-/** Reading, Lexical must still see the characters of formatting. It does not change `*`, backticks and `~` on the way in. */
 const IN = new RegExp(`[${CLASS(SWAPPED.slice(0, 3))}${RANGE}]`, "g");
-/** Writing, the text of a text node is text, whatever it holds: formatting is what the node's flags say, never its characters. */
 const OUT = new RegExp(`[${CLASS(SWAPPED)}${RANGE}]`, "g");
 const DECODE = new RegExp(
   `${ESCAPE}([${RANGE}])|[${char(0xe000)}-${char(0xe000 + SWAPPED.length - 1)}]`,
@@ -49,18 +42,14 @@ const DECODE = new RegExp(
 const swap = (pattern: RegExp) => (text: string) =>
   text.replace(pattern, (c) => STAND_IN.get(c) ?? ESCAPE + c);
 
-/** The text as Lexical may read it. `decode(encode(text))` is `text`, whatever it holds. */
 export const encode = swap(IN);
-/** The text of a text node as Lexical may write it. */
 export const encodeText = swap(OUT);
 
 export const decode = (text: string): string =>
   text.replace(DECODE, (m, escaped?: string) => escaped ?? BACK.get(m) ?? m);
 
-/** Replaces what the document holds with a Markdown text. Call it inside `editor.update`. */
 export const $setMarkdown = (text: string, mentions: readonly MentionRef[] = []): void => {
   $convertFromMarkdownString(encode(text), TRANSFORMERS_FOR_COMPOSER, undefined, true);
-  // What the person sees, and what Lexical edits from here on, is the real text.
   for (const node of $nodesOfType(TextNode)) {
     const real = decode(node.getTextContent());
     if (real !== node.getTextContent()) node.setTextContent(real);
@@ -68,9 +57,7 @@ export const $setMarkdown = (text: string, mentions: readonly MentionRef[] = [])
   if (mentions.length > 0) $blockMentions(mentions);
 };
 
-/** The `@path` the draft knows as a mention, wherever the text says it as a whole word, becomes a block. */
 const $blockMentions = (mentions: readonly MentionRef[]): void => {
-  // The longest first, so that a title that starts another does not take part of it.
   const words = mentions
     .map((m) => ({
       m,
@@ -110,7 +97,6 @@ const $blockMentions = (mentions: readonly MentionRef[]): void => {
 
 type Json = { type?: unknown; text?: unknown; children?: unknown };
 
-/** The serialized document with the text of every text node swapped for its stand-ins. */
 const encodeState = (node: Json): Json => {
   const copy: Json = { ...node };
   if (typeof copy.text === "string") copy.text = encodeText(copy.text);
@@ -121,7 +107,6 @@ const encodeState = (node: Json): Json => {
 
 let scratch: LexicalEditor | undefined;
 
-/** The editor's document as Markdown, with line breaks kept as they are, one block to a line. */
 export const markdownOf = (editor: LexicalEditor): string => {
   scratch ??= createEditor({
     namespace: "composer-export",
@@ -139,7 +124,6 @@ export const markdownOf = (editor: LexicalEditor): string => {
   );
 };
 
-/** Puts a Markdown text into an editor, as one step that is not part of what undo takes back. */
 export const setMarkdown = (
   editor: LexicalEditor,
   text: string,

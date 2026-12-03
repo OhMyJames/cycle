@@ -1,6 +1,3 @@
-// The owner's own model providers (docs/protocol.md §10 "自带模型"), on the API keys page of Settings → Model providers:
-// what a location's daemon keeps, one location at a time. A key is only ever written here: the daemon says there is
-// one (`hasKey`), and no field of this page is filled from one.
 import { Button } from "@ui-sdk/react/button";
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
@@ -38,7 +35,6 @@ type Problem = { problem: ProviderProblem; message?: string | undefined };
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 16_384;
 
-/** An address as the daemon compares it: no space around it, no slashes at its end. */
 export const sameAddress = (a: string | null | undefined, b: string | null | undefined): boolean =>
   (a ?? "").trim().replace(/\/+$/, "") === (b ?? "").trim().replace(/\/+$/, "");
 
@@ -48,7 +44,6 @@ const useProblemText = (location: LocationConfig) => {
     t(`providers.problem.${p.problem}`, { location: location.name, reason: p.message ?? "" });
 };
 
-/** The API keys page: the model providers of the location that is chosen. */
 export function ApiKeysSection(props: {
   locations: LocationConfig[];
   status: Record<string, LocationStatus>;
@@ -64,7 +59,6 @@ export function ApiKeysSection(props: {
   );
 }
 
-/** The model providers of one location. Read when it is shown; kept up by events. */
 function ProvidersGroup({ location }: { location: LocationConfig }) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -73,7 +67,6 @@ function ProvidersGroup({ location }: { location: LocationConfig }) {
   const read = useAppState((s) => s.providers[locationId]);
   const list = read?.read?.providers;
   const kinds = read?.read?.kinds ?? [];
-  /** The form, opened over the page: for a new provider, or one that is there. */
   const [editing, setEditing] = useState<ProviderInfo | "new" | undefined>(undefined);
   const [removing, setRemoving] = useState<ProviderInfo | undefined>(undefined);
 
@@ -191,7 +184,6 @@ const emptyModel = (): ProviderModel => ({
   maxTokens: DEFAULT_MAX_TOKENS,
 });
 
-/** One provider's fields, in a dialog over the page: mounted when it opens, so it starts from what is being edited. */
 function ProviderFormDialog(props: {
   location: LocationConfig;
   kinds: ProviderKind[];
@@ -209,7 +201,6 @@ function ProviderFormDialog(props: {
   const [api, setApi] = useState<ProviderApi>(before?.api ?? "openai-completions");
   const [keyMode, setKeyMode] = useState<KeyMode>(before?.hasKey === true ? "keep" : "replace");
   const [key, setKey] = useState("");
-  /** The known service's models that are ticked, by id. */
   const [chosen, setChosen] = useState<ReadonlyMap<string, ProviderModel>>(
     new Map(
       before !== undefined && before.kind !== CUSTOM_PROVIDER_KIND
@@ -227,7 +218,6 @@ function ProviderFormDialog(props: {
   const [problem, setProblem] = useState<Problem | undefined>(undefined);
 
   const locationId = props.location.id;
-  /** Which asking of the catalog is the latest: an answer to an earlier one (another service, a retry) is dropped. */
   const asked = useRef(0);
   const fetchCatalog = useCallback(() => {
     const mine = ++asked.current;
@@ -248,7 +238,6 @@ function ProviderFormDialog(props: {
     };
   }, [kind, fetchCatalog]);
 
-  // The models a known service lists, and any the provider has that the list no longer shows: they stay ticked.
   const offered: ProviderModel[] =
     catalog.state === "ready"
       ? [
@@ -280,7 +269,6 @@ function ProviderFormDialog(props: {
     kind,
     api: custom ? api : null,
     baseUrl: baseUrl.trim() === "" ? null : baseUrl.trim(),
-    // Only written when the person said so: a key not given is kept by the daemon, and never read back to be sent again.
     ...(keyMode === "remove"
       ? { apiKey: "" }
       : keyMode === "replace" && key.trim() !== ""

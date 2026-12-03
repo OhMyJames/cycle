@@ -1,4 +1,3 @@
-// Each location's connectors: the page shows what went wrong itself, next to what it was about.
 import type {
   ConnectorAnswer,
   ConnectorChange,
@@ -6,60 +5,46 @@ import type {
   ConnectorInfo,
   ConnectorProblem,
 } from "../api.ts";
-import { answered, readInto, reloadIfRead, type StoreKit, upsertById } from "./core.ts";
+import { answered, QueryCache, type StoreKit, upsertById } from "./core.ts";
 
 type Problem = { problem: ConnectorProblem; message?: string };
 
 export class ConnectorsSlice {
   readonly #kit: StoreKit;
-
+  readonly #cache: QueryCache<"connectors">;
   constructor(kit: StoreKit) {
     this.#kit = kit;
+    this.#cache = new QueryCache(kit, "connectors");
   }
-
-  changed(locationId: string): void {
-    reloadIfRead(this.#kit, "connectors", locationId, () => this.load(locationId));
+  has = (loc: string): boolean => this.#cache.has(loc);
+  changed(loc: string): void {
+    this.#cache.reloadIfRead(loc, () => this.load(loc));
   }
-
-  load = (locationId: string): Promise<void> =>
-    readInto(this.#kit, "connectors", locationId, async () => ({
-      list: await this.#kit.bridge.listConnectors(locationId),
-    }));
-
-  #updateList(locationId: string, fn: (list: ConnectorInfo[]) => ConnectorInfo[]): void {
-    this.#kit.set((s) => {
-      const list = s.connectors[locationId]?.list;
-      return list === undefined
-        ? {}
-        : { connectors: { ...s.connectors, [locationId]: { list: fn(list) } } };
-    });
+  load = (loc: string): Promise<void> =>
+    this.#cache.read(loc, async () => ({ list: await this.#kit.bridge.listConnectors(loc) }));
+  async #answer<T extends object>(loc: string, answer: Promise<T>): Promise<T | Problem> {
+    const res = await answered(answer);
+    if ("connector" in res)
+      this.#cache.put(loc, (old) =>
+        old?.list ? { list: upsertById(old.list, res.connector as ConnectorInfo) } : undefined,
+      );
+    return res;
   }
-
-  async #answer<T extends object>(locationId: string, answer: Promise<T>): Promise<T | Problem> {
-    const result = await answered(answer);
-    if ("connector" in result)
-      this.#updateList(locationId, (list) => upsertById(list, result.connector as ConnectorInfo));
-    return result;
-  }
-
-  add = (locationId: string, draft: ConnectorDraft): Promise<ConnectorAnswer> =>
-    this.#answer(locationId, this.#kit.bridge.addConnector(locationId, draft));
-
-  update = (locationId: string, id: string, change: ConnectorChange): Promise<ConnectorAnswer> =>
-    this.#answer(locationId, this.#kit.bridge.updateConnector(locationId, id, change));
-
-  remove = async (locationId: string, id: string): Promise<{ removed: true } | Problem> => {
-    const answer = await answered(this.#kit.bridge.removeConnector(locationId, id));
-    if ("removed" in answer)
-      this.#updateList(locationId, (list) => list.filter((c) => c.id !== id));
-    return answer;
+  add = (loc: string, draft: ConnectorDraft): Promise<ConnectorAnswer> =>
+    this.#answer(loc, this.#kit.bridge.addConnector(loc, draft));
+  update = (loc: string, id: string, change: ConnectorChange): Promise<ConnectorAnswer> =>
+    this.#answer(loc, this.#kit.bridge.updateConnector(loc, id, change));
+  remove = async (loc: string, id: string): Promise<{ removed: true } | Problem> => {
+    const res = await answered(this.#kit.bridge.removeConnector(loc, id));
+    if ("removed" in res)
+      this.#cache.put(loc, (old) =>
+        old?.list ? { list: old.list.filter((c) => c.id !== id) } : undefined,
+      );
+    return res;
   };
-
-  authorize = (locationId: string, id: string): Promise<ConnectorAnswer | { cancelled: true }> =>
-    this.#answer(locationId, this.#kit.bridge.authorizeConnector(locationId, id));
-
+  authorize = (loc: string, id: string): Promise<ConnectorAnswer | { cancelled: true }> =>
+    this.#answer(loc, this.#kit.bridge.authorizeConnector(loc, id));
   cancelAuth = (): Promise<void> => this.#kit.bridge.cancelConnectorAuth().catch(() => undefined);
-
-  signOut = (locationId: string, id: string): Promise<ConnectorAnswer> =>
-    this.#answer(locationId, this.#kit.bridge.signOutConnector(locationId, id));
+  signOut = (loc: string, id: string): Promise<ConnectorAnswer> =>
+    this.#answer(loc, this.#kit.bridge.signOutConnector(loc, id));
 }

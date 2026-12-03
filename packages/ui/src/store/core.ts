@@ -1,4 +1,3 @@
-// What every part of the store shares: the state and who is told of a change, main, and the boxes and panels.
 import type { EventProps, UiEventName } from "@cycle/analytics/events";
 import type { CycleBridge, TrackProps } from "../api.ts";
 import { DraftStore } from "../draft.ts";
@@ -9,91 +8,106 @@ import { type AppState, initialState } from "./state.ts";
 
 export type StateChange = Partial<AppState> | ((state: AppState) => Partial<AppState>);
 
-/** What a part of the store is handed: it reads and changes the one state, and asks main. */
 export type StoreKit = {
   readonly bridge: CycleBridge;
-  /** The state now. */
   readonly state: () => AppState;
   readonly set: (change: StateChange) => void;
   readonly batch: <T>(run: () => T) => T;
-  /** Runs an action, and shows what went wrong instead of throwing it into the page. */
   readonly attempt: <T>(action: () => Promise<T>) => Promise<T | undefined>;
   readonly track: <N extends UiEventName>(name: N, props: EventProps<N>) => void;
-  /** What each session's box holds, written and not sent. */
   readonly drafts: DraftStore;
-  /** What each session's right panel shows (CYCL-90). */
   readonly sidePanels: SidePanelStore;
-  /** Where each session's Files tab is: open folders, and the file shown (CYCL-92). */
   readonly filesViews: FilesViews;
-  /** How many sessions' views are kept at most; the least recently used go first. */
   readonly maxViews: number;
 };
 
-/** What a page keeps of opened sessions when nothing says otherwise. */
 export const DEFAULT_MAX_VIEWS = 20;
-
 export type StoreOptions = { maxViews?: number };
 
-export const messageOf = (error: unknown): string => {
-  const text = error instanceof Error ? error.message : String(error);
-  // Electron wraps what main throws: "Error invoking remote method 'x': Error: the real message".
-  return text.replace(/^Error invoking remote method '[^']*': (Error: )?/, "");
-};
+export const messageOf = (error: unknown): string =>
+  (error instanceof Error ? error.message : String(error)).replace(
+    /^Error invoking remote method '[^']*': (Error: )?/,
+    "",
+  );
 
-/**
- * What main threw (it lost its connection, it is too old) as an answer the page shows like the daemon's own refusals:
- * a "failed" problem with the system's words.
- */
 export const answered = <T>(
   answer: Promise<T>,
 ): Promise<T | { problem: "failed"; message: string }> =>
   answer.catch((error: unknown) => ({ problem: "failed" as const, message: messageOf(error) }));
-
-/** The parts of the state kept per location (plugins: per agent on one), each as last read or why it could not be. */
-type ReadPart = "connectors" | "providers" | "vault" | "plugins";
 
 export const upsertById = <T extends { id: string }>(list: readonly T[], item: T): T[] => {
   const at = list.findIndex((x) => x.id === item.id);
   return at < 0 ? [...list, item] : list.with(at, item);
 };
 
-export const reloadIfRead = (
-  kit: StoreKit,
-  part: ReadPart | "team",
-  key: string,
-  load: () => Promise<void>,
-): void => {
-  if (kit.state()[part][key] !== undefined) void load();
+export const omitKey = <T>(rec: Readonly<Record<string, T>>, key: string): Record<string, T> => {
+  const { [key]: _gone, ...rest } = rec;
+  return rest;
 };
 
-/**
- * Reads one entry of such a part into the state; why it could not is kept there too. What was read before stays on
- * screen under the error: it is still the last that is known.
- */
-export const readInto = async <P extends ReadPart>(
-  kit: StoreKit,
-  part: P,
-  key: string,
-  read: () => Promise<AppState[P][string]>,
-): Promise<void> => {
-  // `read` is typed for the part by the caller; here an entry is only an object.
-  const put = (entry: (old: object | undefined) => object) =>
-    kit.set((s) => {
-      const entries: Record<string, object> = s[part];
-      return { [part]: { ...entries, [key]: entry(entries[key]) } } as Partial<AppState>;
-    });
-  try {
-    const entry = await read();
-    put(() => entry);
-  } catch (error) {
-    put((old) => ({ ...old, error: messageOf(error) }));
+export type QueryPart = "connectors" | "providers" | "vault" | "plugins" | "team";
+type EntryOf<P extends QueryPart> = AppState[P][string];
+
+export class QueryCache<P extends QueryPart> {
+  readonly #kit: StoreKit;
+  readonly #part: P;
+  constructor(kit: StoreKit, part: P) {
+    this.#kit = kit;
+    this.#part = part;
   }
-};
+  get = (key: string): EntryOf<P> | undefined =>
+    (this.#kit.state()[this.#part] as Record<string, EntryOf<P>>)[key];
+  has = (key: string): boolean => this.get(key) !== undefined;
+  reloadIfRead = (key: string, load: () => Promise<void>): void => {
+    if (this.has(key)) void load();
+  };
+  put = (key: string, fn: (old: EntryOf<P> | undefined) => EntryOf<P> | undefined): void => {
+    this.#kit.set((s) => {
+      const map = s[this.#part] as Record<string, EntryOf<P>>;
+      const next = fn(map[key]);
+      return next === undefined
+        ? {}
+        : ({ [this.#part]: { ...map, [key]: next } } as Partial<AppState>);
+    });
+  };
+  read = async (
+    key: string,
+    load: (old: EntryOf<P> | undefined) => Promise<EntryOf<P>>,
+  ): Promise<void> => {
+    try {
+      const entry = await load(this.get(key));
+      this.put(key, () => entry);
+    } catch (error) {
+      this.put(key, (old) => ({ ...old, error: messageOf(error) }) as EntryOf<P>);
+    }
+  };
+}
 
-/**
- * The state, who is told of a change, and the kit its parts share. `AppStore` builds on it, so that its parts can be
- * made as its fields, with the kit already there.
- */
+export class RequestGate<K = string> {
+  readonly #seq = new Map<K, number>();
+  readonly #busy = new Set<K>();
+  readonly #dedupe = new Map<K, Promise<unknown>>();
+  seq = (key: K): number => this.#seq.get(key) ?? 0;
+  bump = (key: K): number => {
+    const n = this.seq(key) + 1;
+    this.#seq.set(key, n);
+    return n;
+  };
+  current = (key: K, n: number): boolean => this.seq(key) === n;
+  busy = (key: K): boolean => this.#busy.has(key);
+  mark = (key: K, on: boolean): void => {
+    if (on) this.#busy.add(key);
+    else this.#busy.delete(key);
+  };
+  once = <T>(key: K, run: () => Promise<T>): Promise<T> => {
+    const hit = this.#dedupe.get(key) as Promise<T> | undefined;
+    if (hit !== undefined) return hit;
+    const p = run().finally(() => this.#dedupe.delete(key));
+    this.#dedupe.set(key, p);
+    return p;
+  };
+}
+
 export class StoreBase {
   #state: AppState = initialState();
   readonly #listeners = listenerSet();
@@ -101,11 +115,8 @@ export class StoreBase {
   #batchDirty = false;
   protected readonly bridge: CycleBridge;
   protected readonly kit: StoreKit;
-  /** What each session's box holds, written and not sent. */
   readonly drafts: DraftStore;
-  /** What each session's right panel shows (CYCL-90). */
   readonly sidePanels: SidePanelStore;
-  /** Where each session's Files tab is: open folders, and the file shown (CYCL-92). */
   readonly filesViews = new FilesViews();
 
   constructor(
@@ -132,7 +143,6 @@ export class StoreBase {
   }
 
   getState = (): AppState => this.#state;
-
   subscribe = this.#listeners.subscribe;
 
   protected batch<T>(run: () => T): T {
@@ -150,14 +160,8 @@ export class StoreBase {
 
   protected set(change: StateChange): void {
     const next = typeof change === "function" ? change(this.#state) : change;
-    let changed = false;
-    for (const key of Object.keys(next) as (keyof AppState)[]) {
-      if (!Object.is(this.#state[key], next[key])) {
-        changed = true;
-        break;
-      }
-    }
-    if (!changed) return;
+    if (!(Object.keys(next) as (keyof AppState)[]).some((k) => !Object.is(this.#state[k], next[k])))
+      return;
     this.#state = { ...this.#state, ...next };
     if (this.#batchDepth > 0) this.#batchDirty = true;
     else this.#listeners.emit();
@@ -172,13 +176,10 @@ export class StoreBase {
     }
   }
 
-  /** Reports what only the page can see (a panel opened, a theme chosen). Never waits and never fails. */
   track = <N extends UiEventName>(name: N, props: EventProps<N>): void => {
-    // An optional property left out of the event is not sent as `undefined`.
     const sent: TrackProps = {};
-    for (const [key, value] of Object.entries(props))
-      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean")
-        sent[key] = value;
+    for (const [k, v] of Object.entries(props))
+      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") sent[k] = v;
     void this.bridge.track(name, sent).catch(() => undefined);
   };
 }

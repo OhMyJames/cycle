@@ -1,7 +1,3 @@
-// The input of the composer: a Lexical editor whose document is read and written as Markdown (composer-markdown.ts), so
-// that what is typed shows as it will read, and what goes out is what was typed. Enter sends; the rest of the keys that
-// the composer has a use for (the arrows that walk through what was sent, the menus) are asked first.
-
 import { $isListItemNode, $isListNode } from "@lexical/list";
 import { LexicalComposer } from "@lexical/react/LexicalComposer";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
@@ -43,52 +39,32 @@ import { $createMentionNode } from "./mention-node.tsx";
 
 export type InputKey = "enter" | "up" | "down" | "right" | "tab" | "escape";
 
-/** Where the caret is, for what a key means there. */
 export type Caret = {
-  /** The text of the block the caret is in, up to the caret. A menu's trigger is looked for in it. */
   before: string;
-  /** In the first block of the document, and in the last: the arrows are the caret's elsewhere. */
   first: boolean;
   last: boolean;
-  /** The caret is in the first block, at its start. */
   atStart: boolean;
 };
 
 export type InputHandle = {
   focus: () => void;
   caret: () => Caret;
-  /** Replaces the last `length` characters before the caret (in its block) with `text`. */
   replaceBeforeCaret: (length: number, text: string, mention?: MentionRef) => void;
 };
 
 export type MarkdownInputProps = {
-  /** The Markdown. The editor is made to hold it when it is not what the editor last said. */
   value: string;
-  /** The mentions the draft holds: the `@path` of each that the text says is shown as a block, not as words. */
   mentions?: readonly MentionRef[] | undefined;
   onChange: (markdown: string) => void;
   disabled: boolean;
   label: string;
   placeholder: string;
-  /**
-   * The placeholder is a message the agent suggested (CYCL-225), which `keyShortcuts` take: said so to those who cannot
-   * see it, and marked for the eye.
-   */
   suggested?: { keyShortcuts: string } | undefined;
-  /**
-   * Asked first of the keys named in `InputKey`. True: the key was used, and nothing else happens. Enter, with or without
-   * a modifier, is asked too; one the parent does not use is a new line (a line break, as Shift+Enter makes in a
-   * plain editor), never a new paragraph.
-   */
   onKey: (key: InputKey, event: KeyboardEvent) => boolean;
-  /** Files pasted into the input: pictures only, or any file (`pasteFiles`). Files not taken paste as nothing. */
   onPasteFiles: (files: File[]) => void;
-  /** Which pasted files go to `onPasteFiles`: pictures (the default), or any file, when the agent takes files. */
   pasteFiles?: "images" | "any";
   handle?: RefObject<InputHandle | null>;
-  /** The document or the caret changed: the menus look again at what is before the caret. */
   onCaret?: () => void;
-  /** A menu of choices is open below the input: the input says so, and which one is active, to those who cannot see it. */
   menu?: { id: string; open: boolean; activeId?: string | undefined };
 };
 
@@ -101,7 +77,6 @@ const caretOf = (editor: LexicalEditor): Caret => {
     const node = anchor.getNode();
     const block = node.getTopLevelElement();
     if (block === null) return none;
-    // The block's text up to the caret: what comes before the anchor's node in the block, then the node up to the caret.
     let before = "";
     let found = false;
     const walk = (parent: { getChildren?: () => unknown[] } & object): void => {
@@ -136,18 +111,15 @@ const caretOf = (editor: LexicalEditor): Caret => {
   });
 };
 
-/** The caret is in an item of a list. Called in a command's listener, where the editor's state can be read. */
 const $inListItem = (): boolean => {
   const selection = $getSelection();
   if (!$isRangeSelection(selection)) return false;
-  // The anchor may be an item, something in one, or the list itself (at an element offset, between its items).
   const node = selection.anchor.getNode();
   return [node, ...node.getParents()].some((n) => $isListItemNode(n) || $isListNode(n));
 };
 
 function Behaviour({ props }: { props: MarkdownInputProps }) {
   const [editor] = useLexicalComposerContext();
-  // What the props say now, for the handlers that are made once.
   const latest = useRef(props);
   latest.current = props;
   const emitted = useRef(props.value);
@@ -156,7 +128,6 @@ function Behaviour({ props }: { props: MarkdownInputProps }) {
     editor.setEditable(!props.disabled);
   }, [editor, props.disabled]);
 
-  // The editor tells of what the person did; what was put there from outside is not told back unless it was changed on the way.
   useEffect(
     () =>
       editor.registerUpdateListener(({ dirtyElements, dirtyLeaves }) => {
@@ -170,7 +141,6 @@ function Behaviour({ props }: { props: MarkdownInputProps }) {
     [editor],
   );
 
-  // A text that did not come from the editor (a message taken back, one recalled, the box emptied by a send).
   useEffect(() => {
     if (props.value === emitted.current) return;
     emitted.current = props.value;
@@ -184,20 +154,13 @@ function Behaviour({ props }: { props: MarkdownInputProps }) {
       (event: KeyboardEvent | null): boolean => {
         if (event === null) return false;
         if (name === "enter") {
-          // Enter that confirms an IME composition is not a send; Safari reports it as !event.isComposing.
           if (isComposing(event)) return false;
-          // Cmd/Ctrl+Enter is never a line break. The parent may use it (to queue); one it leaves is an app shortcut
-          // (approving a permission), so the DOM keydown goes on bubbling to window.
           if (event.metaKey || event.ctrlKey) {
             event.preventDefault();
-            // Used here (queued, say): the window's shortcut for it (Allow once) must not run as well.
             if (latest.current.onKey("enter", event)) event.stopPropagation();
             return true;
           }
           event.preventDefault();
-          // Not used by the parent: a new line, the one Shift+Enter makes, whichever modifier asked for it. In a list the
-          // new line is the next item, and on an empty item it ends the list (CYCL-142): a line break would keep what
-          // follows in the item above, so "2." could never be typed.
           if (latest.current.onKey("enter", event)) return true;
           if ($inListItem()) editor.dispatchCommand(INSERT_PARAGRAPH_COMMAND, undefined);
           else editor.dispatchCommand(INSERT_LINE_BREAK_COMMAND, false);
@@ -227,7 +190,6 @@ function Behaviour({ props }: { props: MarkdownInputProps }) {
             latest.current.onPasteFiles(pictures);
             return true;
           }
-          // Text goes in as text, whatever it came from: pasted HTML would bring formatting nobody typed.
           const text = data?.getData("text/plain") ?? "";
           if (text === "") return false;
           event.preventDefault();
@@ -273,7 +235,6 @@ function Behaviour({ props }: { props: MarkdownInputProps }) {
               prev = before;
             }
           } else {
-            // Element anchor right after a text node (e.g., boundary after restored draft).
             const prev =
               selection.anchor.type === "element" && selection.anchor.offset > 0
                 ? (node as { getChildAtIndex?: (i: number) => unknown }).getChildAtIndex?.(
@@ -311,7 +272,6 @@ function Behaviour({ props }: { props: MarkdownInputProps }) {
 }
 
 export function MarkdownInput(props: MarkdownInputProps) {
-  // The document it starts with. Later changes of the text arrive through the plugin, which tells them from the editor's own.
   const first = useRef({ text: props.value, mentions: props.mentions });
   return (
     <LexicalComposer

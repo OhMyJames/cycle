@@ -1,11 +1,6 @@
-// The source language of the interface. Add a key here first; a translation is a file beside this one with the same keys.
-// Keys are named by where the text is (`search.placeholder`), not by what it says, so that rewording does not rename them.
-// Write whole sentences. Never build one from pieces (`"Delete " + name`): other languages order the words differently.
-// A number of things is a plural message with `count`; a name or a path is a `{placeholder}`.
 import type { Messages } from "../i18n.ts";
 
 export const enUS = {
-  // The session search (Cmd+K)
   "search.label": "Search sessions",
   "search.placeholder": "Search sessions by title, folder, agent or location",
   "search.empty": "No session matches that.",
@@ -14,12 +9,9 @@ export const enUS = {
   "search.archived": "archived",
   "search.open": "Search sessions",
 
-  // Locations that are away, and starting a session on one of several
   "session.away": "{location} · {state}",
-  // Read by a screen reader on a session row that has an unsent draft
   "session.hasDraft": "Unsent draft",
   "notice.connecting": "Connecting to {location}…",
-  // Ends every line about a location that is not connected, on a page with a box: the box does not say it
   "notice.draftKept": "Your draft is kept.",
   "session.awayIncompatible":
     "{location} is not connected: Cycle there speaks a different protocol. Its notice says what to update.",
@@ -37,7 +29,6 @@ export const enUS = {
     "Its connection settings and unsent drafts on this device are removed. Sessions on {name} are not deleted.",
   "location.removeConfirm": "Remove location",
 
-  // Empty state and sidebar toggle
   "sidebar.show": "Show sidebar",
   "sidebar.hide": "Hide sidebar",
   "layout.resizeSidebar": "Resize sidebar",
@@ -249,7 +240,6 @@ export const enUS = {
   "location.notConnected": "Not connected to this location.",
   "location.connectAgain": "Connect again",
 
-  // A new session before its first message: the blank conversation
   "blank.title": "New session",
   "blank.hero": "What should we work on?",
   "blank.where": "Where the session runs",
@@ -289,7 +279,6 @@ export const enUS = {
   "blank.retry": "Read settings again",
   "blank.starting": "Starting the session…",
 
-  // Images in a conversation
   "image.open": "Open image: {name}",
   "image.alt.agent": "Image from the agent",
   "image.alt.user": "Image you sent",
@@ -311,9 +300,7 @@ export const enUS = {
   "image.unsupported": "An image that cannot be shown ({type})",
   "image.tooLarge": "An image too large to show ({size})",
 
-  // Writing a message and attaching images and files
   "composer.attach": "Attach image",
-  // When the agent takes files too: images, text files and PDFs
   "composer.attachFiles": "Attach files",
   "composer.remove": "Remove {name}",
   "composer.attached": "Attachments",
@@ -327,11 +314,8 @@ export const enUS = {
     "This conversation has been compacted several times. Continue in a new session.",
   "composer.continue.action": "Continue in new session",
   "composer.dropFiles": "Drop files to attach them",
-  // The agent takes images only
   "composer.problem.type": "{name} is not a PNG, JPEG, GIF or WebP image.",
-  // The agent takes images and files
   "composer.problem.typeFiles": "{name} is not an image, a text file or a PDF.",
-  // The agent takes files but not images
   "composer.problem.typeNoImages": "{name} is not a text file or a PDF.",
   "composer.problem.blockTooLarge": "{name} is larger than {limit}.",
   "composer.problem.promptTooLarge": "Together, the attachments are larger than {limit}.",
@@ -341,7 +325,6 @@ export const enUS = {
   },
   "composer.problem.unreadable": "{name} could not be read.",
 
-  // The box a message is written in
   "composer.message": "Message",
   "composer.placeholder.idle": "Message the agent",
   "composer.placeholder.working": "Queue a message for when the agent is done",
@@ -357,7 +340,6 @@ export const enUS = {
   "composer.effort.modelDefault": "Model default",
   "composer.effort.chip": "Default effort",
 
-  // How full the context is: the ring under the input, and its details
   "composer.context.title": "Context window",
   "composer.context.ring": "Context {percent} full. Show details",
   "composer.context.ringBefore":
@@ -398,10 +380,8 @@ export const enUS = {
   "composer.plan.resetsInHours": "resets in {hours}h {minutes}m",
   "composer.plan.resetsOn": "resets {when}",
 
-  // The commands that fit what is typed after a slash
   "composer.commands.label": "Commands",
 
-  // The files and folders that fit what is typed after an @
   "composer.mentions.label": "Files and folders",
   "composer.mentions.labelWithSessions": "Files, folders and sessions",
   "composer.mentions.files": "Files and folders",
@@ -410,7 +390,6 @@ export const enUS = {
   "composer.mentions.emptyWithSessions": "No file, folder or session matches that.",
   "composer.mentions.none": "No files or folders found here.",
 
-  // Messages sent while the agent works, waiting their turn
   "composer.queued.label": "Queued messages",
   "composer.updating":
     "Cycle restarts to update when the running tasks end; messages sent now go out after the restart.",
@@ -428,7 +407,6 @@ export const enUS = {
     other: "{count} files",
   },
 
-  // The conversation: what the agent did, how a turn ended, what it is doing now
   "conversation.label": "Conversation",
   "conversation.loading": "Loading the conversation…",
   "conversation.empty": "Nothing here yet. Say something below.",
@@ -609,13 +587,11 @@ export const enUS = {
   "turn.end.maxTurnRequests": "Stopped: the agent took too many steps.",
   "turn.end.refusal": "The agent declined to continue.",
   "turn.end.other": "Ended: {reason}",
-  // On the end of a turn that failed: sends its message again as it was, in one click
   "turn.retry": "Try again",
   "turn.retry.offline": "Connect to the location to try again.",
   "turn.retry.busy": "The agent is working. Try again once it stops.",
   "turn.retry.changedBody":
     "Before it failed, it used {tools}. Trying again sends the same message, and the agent may do that again.",
-  // On the end of a turn that failed: puts its message back in the input box, for the person to check and send
   "turn.resend": "Edit message",
   "turn.resend.changedTitle": "This turn had already done some of its work",
   "turn.resend.changedBody":
@@ -631,7 +607,6 @@ export const enUS = {
   "step.thinking": "Thinking…",
   "step.working": "Working…",
   "step.replying": "Writing…",
-  // The agent's request to the model failed and it is trying again by itself: nothing for the person to do
   "step.retrying": "The request failed, trying again…",
   "step.retryingCount": "The request failed, trying again ({attempt} of {max})…",
   "step.review": "Running a code review…",
@@ -656,7 +631,6 @@ export const enUS = {
   "session.actions": "Session actions",
   "workspace.actions": "Workspace actions",
 
-  // The session list
   "sessions.label": "Sessions",
   "sessions.listLabel": "Session list",
   "sessions.group.pinned": "Pinned",
@@ -670,16 +644,13 @@ export const enUS = {
   "sessions.showArchived": "Show archived",
   "sessions.hideArchived": "Hide archived",
   "sidebar.newSession": "New session",
-  // What the sidebar buttons show; their accessible names stay the full ones above
   "sidebar.newShort": "New",
   "sidebar.searchShort": "Search",
-  // What a row says of its session, in words (the dot is its colour and shape)
   "mark.needsYou": "Needs you",
   "mark.running": "Running",
   "mark.background": "Background work is running",
   "mark.unread": "Unread",
 
-  // Choosing a folder on another location's machine, from the New session dialog
   "folders.title": "Choose a folder",
   "folders.path": "Folder",
   "folders.list": "Folders",
@@ -695,7 +666,6 @@ export const enUS = {
   "folders.retry": "Try again",
   "newSession.browse": "Browse…",
 
-  // Folder trust: whether a folder may run the commands its own settings name (docs/protocol.md §8)
   "trust.title": "Trust this folder?",
   "trust.description":
     "{location} would run the hooks and .mcp.json servers this folder names. Trust it only if you trust its contents; folders inside follow this choice.",
@@ -706,7 +676,6 @@ export const enUS = {
   "trust.trust": "Trust this folder",
   "trust.untrust": "Stop trusting this folder",
   "trust.failed": "The answer could not be kept, so nothing was started: {reason}",
-  // Loop: the Projects of the Loop server and their boards (docs/protocol.md §17)
   "loop.open": "Loop",
   "loop.title": "Loop",
   "loop.projects": "Projects",
@@ -1086,7 +1055,6 @@ export const enUS = {
   "loop.alert.stuck": "A running ticket has had no progress for a while.",
   "loop.alert.supervisor": "The supervisor has a note for you.",
   "loop.alert.intent_stuck": "A Loop write to itsaplan is stuck and needs retry.",
-  // Connectors: MCP servers the daemon keeps for every agent (docs/protocol.md §14)
   "connectors.open": "Connectors",
   "connectors.title": "Connectors",
   "connectors.sections": "Connectors sections",
@@ -1262,7 +1230,6 @@ export const enUS = {
   "plugins.problem.failed": "It could not be done.",
   "common.cancel": "Cancel",
 
-  // The workspace switcher: a workspace is a folder on one location
   "workspace.switch": "Switch workspace",
   "workspace.none": "No workspace yet",
   "workspace.on": "On {location}",
@@ -1289,9 +1256,7 @@ export const enUS = {
     other: "Show {count} more sessions",
   },
 
-  // What a notification says when a session is not in front of the person
   "attention.needs-you": "Waiting for your answer",
-  // Not "finished": the list does not say how the turn ended, and a turn that failed or was stopped is idle too.
   "attention.finished": "Waiting for your next message",
   "attention.stopped": "The agent stopped unexpectedly",
   "attention.summary": {
@@ -1310,8 +1275,6 @@ export const enUS = {
   "attention.role.graph_planner": "Planner",
   "attention.role.operator": "Operator",
 
-  // Model providers (CYC-300): the owner's own models for Codex, on the API keys page of Settings.
-  // The vault: the keys of a location's secrets.env (Settings → Vault, docs/protocol.md §6 "环境")
   "vault.lead":
     "Secrets in secrets.env on {location}, for environments' terminals and actions, never the agent. Antigravity, and Codex in Read only or Full access, can still read the file.",
   "vault.add": "New item",
@@ -1365,7 +1328,6 @@ export const enUS = {
   "providers.removeDescription":
     "Its key is deleted from {location} and its models leave the model menu.",
   "providers.removeConfirm": "Remove provider",
-  // Storage (CYC-277): what an agent keeps in its home, at the end of its Harness page in Settings.
   "storage.title": "Storage",
   "storage.loading": "Measuring…",
   "storage.unreadable": "The sizes could not be read.",
@@ -1429,29 +1391,23 @@ export const enUS = {
   "providers.problem.not_found": "This provider is gone. It may have been removed elsewhere.",
   "providers.problem.failed": "The change did not reach {location}: {reason}",
 
-  // A setting the agent offers: the choice it suggests, and high-risk options
   "config.nextTurn":
     "Changes take effect from the next turn. A turn already running keeps the setting it started with.",
   "config.providerLimits":
     "A session cannot switch between Codex's own models and a provider's. Provider models have no web search or image generation.",
   "config.recommended": "Recommended",
   "config.caution": "Caution",
-  // A session's setting the daemon has no record of yet: not today's default, which it may not have
   "config.notSet": "Not set",
 
-  // App update dismiss
   "update.dismiss": "Later",
-  // A link the agent wrote, before it leaves Cycle. The address is shown whole under the words.
   "link.confirmTitle": "Open this link?",
   "link.confirmBody": "It opens outside Cycle. The agent wrote it, so check the address first.",
   "link.open": "Open link",
-  // A long code block in a reply, shown in part.
   "code.showAll": {
     one: "Show all {count} line",
     other: "Show all {count} lines",
   },
   "code.showFewer": "Show fewer lines",
-  // A ```mermaid fence in a reply, drawn as a diagram.
   "diagram.alt": "Diagram",
   "diagram.open": "Open diagram",
   "diagram.showSource": "Show source",
@@ -1524,10 +1480,8 @@ export const enUS = {
   "interface.reload": "Reload",
   "interface.version": "UI {version}",
 
-  // The code colours choice
   "codeTheme.label": "Code colours",
 
-  // The settings page: what belongs to the app, not to one session (CYCL-78)
   "settings.open": "Settings",
   "settings.title": "Settings",
   "settings.back": "Back to sessions",
@@ -1766,9 +1720,7 @@ export const enUS = {
   "settings.defaults.showLocations": "Show locations",
   "settings.defaults.saved": "Saved",
   "app.checkForUpdates": "Check for updates",
-  // A remote location whose Cycle is too old for this app
   "daemon.tooOld": "Cycle on {location} is {version}, too old for this app.",
-  // The daemon speaks another major version of the protocol: the app cannot use it at all
   "daemon.protocolOlder":
     "Cycle on {location} speaks protocol {supported}, older than the {requested} this app needs. Update Cycle on that machine:",
   "daemon.protocolNewer":
@@ -1784,7 +1736,6 @@ export const enUS = {
   "daemon.confirmTitle": "Update Cycle on {location} to {to}?",
   "daemon.confirmBody": "Cycle there restarts as the new version. No session there is working now.",
   "daemon.confirm": "Update",
-  // Sessions on that machine are working: wait for them, or interrupt them
   "daemon.confirmBusy":
     "Sessions there are working: {sessions}. Updating now interrupts their turns; queued messages are kept. Or update when they finish.",
   "daemon.confirmLater": "Update when they finish",
@@ -1794,7 +1745,6 @@ export const enUS = {
     "Cycle {to} is installed on {location}. It restarts as the new version when its sessions finish.",
   "daemon.updateNow": "Update now",
 
-  // Said once, the first time: what is counted, and that it can be turned off (docs/analytics.md)
   "analytics.notice":
     "Cycle counts which features are used. It never sends what you write or your files. You can turn this off in Settings.",
   "analytics.turnOff": "Turn off",
@@ -1831,7 +1781,6 @@ export const enUS = {
   "account.gateway.error": "Cloud credential sync failed",
   "account.gateway.retry": "Retry sync",
   "account.state.reauth": "Signed out by the sign-in service",
-  // Environments: reusable setups of scripts, variables and actions (Settings → Environments, docs/desktop.md "环境")
   "settings.section.environments": "Environments",
   "settings.section.vault": "Vault",
   "settings.environments.empty": "No environments yet.",

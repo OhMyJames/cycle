@@ -1,5 +1,3 @@
-// Choosing a folder on the machine of a location that is not this computer: its daemon lists the folders, one level
-// at a time (docs/protocol.md §8). For this computer the system's own chooser is used.
 import { Button } from "@ui-sdk/react/button";
 import { Listbox, ListboxItem } from "@ui-sdk/react/listbox";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -8,7 +6,6 @@ import { useI18n } from "./i18n.tsx";
 import { StateBlock } from "./state-block.tsx";
 
 export type FolderBrowserProps = {
-  /** Where it starts: a folder, absolute; without it (or when it cannot be read) the location's home. */
   start?: string | undefined;
   list: ListFolders;
   onChoose: (path: string) => void;
@@ -16,7 +13,6 @@ export type FolderBrowserProps = {
 };
 
 type Shown =
-  /** What was shown stays until the next listing is there: the page does not blank at every step. */
   | { kind: "loading"; previous?: FolderListing }
   | { kind: "error"; reason: string; path: string | undefined }
   | { kind: "listing"; listing: FolderListing };
@@ -24,7 +20,6 @@ type Shown =
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-/** The folder above a path that could not be listed (so that the way out of it is there too). */
 const above = (path: string | undefined): string | null => {
   if (path === undefined) return null;
   const trimmed = path.replace(/\/+$/, "");
@@ -36,17 +31,12 @@ export function FolderBrowser({ start, list, onChoose, onBack }: FolderBrowserPr
   const { t } = useI18n();
   const [hidden, setHidden] = useState(false);
   const [shown, setShown] = useState<Shown>({ kind: "loading" });
-  // Where it started: it does not start again when what is typed behind it changes.
   const [initial] = useState(start);
-  // The latest `list`, so that going to a folder does not depend on it (it is a new function at every render above).
   const lister = useRef(list);
   lister.current = list;
-  // The answer to an older question is not shown: the person went on before it came.
   const asked = useRef(0);
-  // The folder last asked for: what the toggle and "Try again" ask again, whatever came back.
   const target = useRef<string | undefined>(undefined);
   const box = useRef<HTMLDivElement>(null);
-  // A step taken with the keyboard keeps the keyboard in the list.
   const focusList = useRef(false);
   const go = useCallback(
     async (path: string | undefined, withHidden: boolean, fromStart = false) => {
@@ -65,7 +55,6 @@ export function FolderBrowser({ start, list, onChoose, onBack }: FolderBrowserPr
         if (mine === asked.current) setShown({ kind: "listing", listing });
       } catch (error) {
         if (mine !== asked.current) return;
-        // The folder it started in is gone or cannot be read: it starts from home instead of from an error.
         if (fromStart && path !== undefined) return void go(undefined, withHidden);
         setShown({ kind: "error", reason: messageOf(error), path });
       }

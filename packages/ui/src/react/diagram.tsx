@@ -18,19 +18,12 @@ const subscribeScheme = (change: () => void) => {
 };
 const schemeNow = (): DiagramScheme => (matchMedia(DARK).matches ? "dark" : "light");
 
-/**
- * A ```mermaid fence, drawn (diagram.ts) once the fence is closed. Until then, while it is drawn, and when it cannot be,
- * it is the code block it always was (`code`), so nothing flickers: the block is swapped for the picture once, when the
- * picture is ready. The block stays mounted under the picture, and "Show source" brings it back, with its Copy.
- * The picture opens large on a press.
- */
 export function Diagram({
   source,
   complete,
   code,
 }: {
   source: string;
-  /** The fence is closed: the source is final. */
   complete: boolean;
   code: ReactNode;
 }) {
@@ -54,7 +47,6 @@ export function Diagram({
     };
   }, [complete, source, scheme, key]);
 
-  // A picture of another source or scheme stays up while this one is drawn; one of a source not yet complete does not.
   const picture = complete && drawn?.ok === true ? drawn : undefined;
   const failed = complete && drawn?.key === key && !drawn.ok;
   const alt = picture === undefined || picture.title === "" ? t("diagram.alt") : picture.title;

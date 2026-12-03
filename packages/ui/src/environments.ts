@@ -1,6 +1,3 @@
-// Environments as the page edits them (docs/desktop.md "环境"): variables written as a `.env` file, and the checks an
-// environment must pass before it is kept or sent. The page may not import `@cycle/protocol`, so the daemon's rules
-// (`VARIABLE_NAME`, `RESERVED_VARIABLES`, `ENVIRONMENT_MAX_BYTES`) are copied here, and a test holds the two together.
 import type {
   Environment,
   EnvironmentProblem,
@@ -8,10 +5,8 @@ import type {
   EnvironmentSecret,
 } from "./api.ts";
 
-/** A name a shell can export. The daemon's `VARIABLE_NAME`. */
 export const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-/** The names an environment may not set: the daemon's (`RESERVED_VARIABLES` of `@cycle/protocol`). */
 export const RESERVED_VARIABLES: readonly string[] = [
   "PATH",
   "HOME",
@@ -39,13 +34,11 @@ export const RESERVED_VARIABLES: readonly string[] = [
 export const isReservedVariable = (name: string): boolean =>
   RESERVED_VARIABLES.includes(name) || name.startsWith("CYCLE_");
 
-/** How much an environment may hold, as its JSON is long. The daemon's `ENVIRONMENT_MAX_BYTES`. */
 export const ENVIRONMENT_MAX_BYTES = 64 * 1024;
 
 export const SCRIPT_SYSTEMS = ["default", "macos", "linux", "windows"] as const;
 export type ScriptSystem = (typeof SCRIPT_SYSTEMS)[number];
 
-/** What is wrong with one line of the variables, by its number (from 1). */
 export type VariableLineProblem =
   | { line: number; problem: "no_equals" }
   | { line: number; problem: "unclosed_quote" }
@@ -58,13 +51,6 @@ const unescapeDouble = (text: string): string =>
     c === "n" ? "\n" : c === "r" ? "\r" : c === "t" ? "\t" : c,
   );
 
-/**
- * Reads variables written as a `.env` file: one `NAME=value` a line, `#` starts a comment line, `export ` before a name
- * is allowed. A line that is only a name, `NAME`, is a secret: its value is not here but in `secrets.env` on the machine
- * the session runs on, and only terminals and actions are given it, never the agent. `KEY as NAME` takes the value from
- * the key `KEY` instead, so two environments can give the same NAME different values. A value may be quoted: `"…"` takes `\n`, `\t`, `\"` and `\\`; `'…'` is taken as it is. An unquoted value
- * is trimmed, and a ` #` in it starts a comment. What is wrong is said by line, and nothing on a wrong line is taken.
- */
 export const parseVariables = (
   text: string,
 ): {
@@ -93,7 +79,6 @@ export const parseVariables = (
     let value: string;
     const quote = rest[0];
     if (quote === '"' || quote === "'") {
-      // The closing quote: the first one not escaped (single quotes take no escapes).
       let end = -1;
       for (let i = 1; i < rest.length; i++) {
         if (quote === '"' && rest[i] === "\\") {
@@ -142,7 +127,6 @@ export const parseVariables = (
   return { variables, secrets, problems };
 };
 
-/** Variables as a `.env` file that reads back as the same: a value is quoted when it would not be taken as it is. */
 export const formatVariables = (
   variables: readonly { name: string; value: string }[],
   secrets: readonly EnvironmentSecret[] = [],
@@ -168,7 +152,6 @@ export const formatVariables = (
     ),
   ].join("\n");
 
-/** The scripts with their empty systems left out; undefined when none has a command. */
 export const scriptsOrNone = (
   scripts: EnvironmentScripts | undefined,
 ): EnvironmentScripts | undefined => {
@@ -181,7 +164,6 @@ export const scriptsOrNone = (
   return Object.keys(kept).length > 0 ? kept : undefined;
 };
 
-/** What a session is sent of an environment: the same, without empty scripts. */
 export const environmentSnapshot = (environment: Environment): Environment => {
   const setup = scriptsOrNone(environment.setup);
   const cleanup = scriptsOrNone(environment.cleanup);
@@ -204,7 +186,6 @@ export const environmentSnapshot = (environment: Environment): Environment => {
   };
 };
 
-/** The first thing wrong with an environment, in the order the editor shows its fields; undefined when it can be kept. */
 export const environmentProblem = (environment: Environment): EnvironmentProblem | undefined => {
   if (environment.name.trim() === "") return { problem: "name_missing" };
   const seen = new Set<string>();
@@ -224,8 +205,6 @@ export const environmentProblem = (environment: Environment): EnvironmentProblem
   }
   const actionIds = new Set<string>();
   for (const action of environment.actions) {
-    // The daemon refuses an action without an id, or two with one: never one the editor makes (it gives each its own),
-    // but a file written by hand or by another version can have them.
     if (action.id === "" || actionIds.has(action.id)) return { problem: "action_id_invalid" };
     actionIds.add(action.id);
     if (action.name.trim() === "") return { problem: "action_name_missing" };
@@ -237,7 +216,6 @@ export const environmentProblem = (environment: Environment): EnvironmentProblem
   return undefined;
 };
 
-/** A new id, for an environment or an action. Unique among those given. */
 export const newEnvironmentId = (
   prefix: string,
   taken: ReadonlySet<string> = new Set(),
@@ -248,10 +226,6 @@ export const newEnvironmentId = (
   }
 };
 
-/**
- * The icons an action may have, by the id kept in its `icon` (docs/desktop.md "环境"). The one place that lists them: the
- * editor offers these, and the title bar draws them. `terminal` is the default.
- */
 export const ACTION_ICONS = [
   "terminal",
   "play",
@@ -264,14 +238,9 @@ export const ACTION_ICONS = [
 ] as const;
 export type ActionIcon = (typeof ACTION_ICONS)[number];
 
-/** The icon an action is drawn with: its own when this version knows it, else the terminal. */
 export const actionIconOf = (icon: string | undefined): ActionIcon =>
   ACTION_ICONS.find((known) => known === icon) ?? "terminal";
 
-/**
- * A folder as a workspace's default is kept under: without the slashes at its end (but `/` itself), so that `/repo/` and
- * `/repo` are one workspace.
- */
 export const workspaceKey = (cwd: string): string => {
   const bare = cwd.replace(/\/+$/, "");
   return bare === "" && cwd.startsWith("/") ? "/" : bare;

@@ -11,7 +11,6 @@ import { PageGroup, PageRow, PageRows } from "./page-layout.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { updateLine, updateNoticed } from "./update.tsx";
 
-/** Why the page says what it says, before the button: an ended login, or what went wrong the last time. */
 const noteOf = (account: AccountStatus): MessageKey | undefined => {
   if (account.problem === "unreachable") return "account.unreachable";
   if (account.problem === "failed") return "account.failed";
@@ -20,7 +19,6 @@ const noteOf = (account: AccountStatus): MessageKey | undefined => {
   return undefined;
 };
 
-/** The whole window while nobody is signed in: one action, what it does, and what it leaves as it is. */
 export function SignInPage({ account }: { account: AccountStatus }) {
   const store = useAppStore();
   const { t } = useI18n();
@@ -49,7 +47,6 @@ export function SignInPage({ account }: { account: AccountStatus }) {
             </Button>
           </div>
         ) : (
-          // The one thing to do here: it has the focus when the page opens.
           <Button data-variant="solid" autoFocus onClick={() => void store.signIn()}>
             {t("account.signIn")}
           </Button>
@@ -60,10 +57,6 @@ export function SignInPage({ account }: { account: AccountStatus }) {
   );
 }
 
-/**
- * In the sidebar's notices, while the app is open: the provider cannot be reached (offline, within the grace), it
- * refused the login (sign in again, nothing stops), or someone else has just signed in.
- */
 export function AccountNotice() {
   const store = useAppStore();
   const { t } = useI18n();
@@ -110,7 +103,6 @@ export function AccountNotice() {
   return null;
 }
 
-/** Who is signed in, and the way out: in Settings → General. */
 export function AccountGroup() {
   const store = useAppStore();
   const { t } = useI18n();
@@ -158,7 +150,6 @@ export function AccountGroup() {
   );
 }
 
-/** The first letter of who is signed in, in a circle: there is no picture of them to show, and none is made up. */
 function Avatar({ name }: { name: string }) {
   return (
     <span data-slot="avatar" aria-hidden="true">
@@ -167,17 +158,11 @@ function Avatar({ name }: { name: string }) {
   );
 }
 
-/**
- * The foot of the sidebar: who is signed in, which opens the app's menu. In it: who that is, Settings, which version
- * this is and what the update is doing, and the way out. One quiet row: these are used rarely and must not take room
- * from the list.
- */
 export function AccountMenu({ onSettings }: { onSettings: () => void }) {
   const store = useAppStore();
   const { t } = useI18n();
   const account = useAppState((s) => s.account);
   const update = useAppState((s) => s.update);
-  // The page's own version only when it is not the one the app came with.
   const pageVersion = useAppState((s) =>
     s.interface !== undefined && s.interface.running !== s.interface.bundled
       ? s.interface.running
@@ -188,7 +173,6 @@ export function AccountMenu({ onSettings }: { onSettings: () => void }) {
   const [installing, setInstalling] = useState(false);
   const user = account?.user;
   const name = user === undefined ? t("account.group") : user.name || user.email;
-  // The address under the name, when the name is not the address already.
   const email = user !== undefined && user.name !== "" ? user.email : "";
   const state =
     account?.state === "offline"
@@ -196,8 +180,6 @@ export function AccountMenu({ onSettings }: { onSettings: () => void }) {
       : account?.state === "reauth"
         ? t("account.state.reauth")
         : "";
-  // What the update is doing, where the check is asked for: an update put off is still said here. What the notice
-  // above already says is not said twice, and "up to date" is what a check would find out.
   const line =
     update === undefined || update.kind === "up-to-date" || updateNoticed(update, deferred)
       ? ""
@@ -240,9 +222,8 @@ export function AccountMenu({ onSettings }: { onSettings: () => void }) {
             </>
           ) : null}
           <MenuItem value="settings">{t("settings.open")}</MenuItem>
-          {/* One row: the check, or what the update is doing, and which version this is at its end. */}
+          {}
           <MenuItem
-            // An update put off is installed from here, after the same question as the notice's; else it checks.
             value={update?.kind === "available" ? "install" : "check"}
             data-kind="update-check"
             disabled={

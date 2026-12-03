@@ -8,14 +8,6 @@ import { type FileLinks, FileLinksContext, Markdown } from "./markdown.tsx";
 import { useScopedArtifactDir, useScopedFilesRoot } from "./session-scope.tsx";
 import { useAppStore } from "./store-context.tsx";
 
-/**
- * A code review the agent reported (CYCL-138), on a card of its own: a line that says how many findings there are and
- * how sure the review is of them (or that it found nothing), then one row per finding, in the agent's order (the most
- * severe first). A row says the
- * defect in a line and where it is; open, the whole sentence and when it goes wrong. Everything in it is the agent's:
- * the findings are drawn as plain text, nothing in them parsed as Markdown or HTML. What the agent said around them (a
- * skill's result, CYCL-216) goes under the head, through the same Markdown as a reply (no HTML, no images loaded).
- */
 export function ReviewCard({ tool, review }: { tool: ToolItem; review: Review }) {
   const { t } = useI18n();
   const tally = reviewTally(review);
@@ -38,7 +30,6 @@ export function ReviewCard({ tool, review }: { tool: ToolItem; review: Review })
       {review.findings.length > 0 ? (
         <ol data-slot="review-findings" aria-label={t("review.findings")}>
           {review.findings
-            // A reported review never changes: a finding's place is who it is.
             .map((finding, at) => ({ finding, key: `${at}:${finding.file}` }))
             .map(({ finding, key }) => (
               <FindingRow key={key} finding={finding} />
@@ -49,7 +40,6 @@ export function ReviewCard({ tool, review }: { tool: ToolItem; review: Review })
   );
 }
 
-/** What the agent said around its findings. A file named in it opens as from a reply's, and is counted as the review's. */
 function ReviewProse({ text }: { text: string }) {
   const store = useAppStore();
   const links = useContext(FileLinksContext);
@@ -89,11 +79,9 @@ function ReviewProse({ text }: { text: string }) {
   );
 }
 
-/** Where a finding is, as the row shows it: the path, and its line. */
 const placeOf = (finding: Finding): string =>
   finding.line !== undefined ? `${finding.file}:${finding.line}` : finding.file;
 
-/** Resolves a finding's file inside `root` (relative, absolute, or `file://`) or `artifactDir` (absolute or `file://`). */
 const findingInFiles = (
   file: string,
   root: string | undefined,
@@ -111,7 +99,6 @@ function FindingRow({ finding }: { finding: Finding }) {
   const store = useAppStore();
   const filesRoot = useScopedFilesRoot();
   const artifactDir = useScopedArtifactDir();
-  // A path inside the session's folder or its artifact dir can be shown in Files; anything else stays text.
   const inFiles = findingInFiles(finding.file, filesRoot, artifactDir);
   const place = placeOf(finding);
   return (
@@ -140,7 +127,6 @@ function FindingRow({ finding }: { finding: Finding }) {
               aria-label={t("review.open", { file: place })}
               title={place}
               onClick={() => {
-                // At the finding's line, when it names one (CYCL-136).
                 store.showInFiles(inFiles.path, { line: finding.line, scope: inFiles.scope });
                 store.track("file_shown_from_conversation", {
                   target: "file",

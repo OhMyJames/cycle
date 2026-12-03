@@ -5,7 +5,6 @@ import { StateBlock } from "./state-block.tsx";
 export const installCommandOf = (agentId: string): string | undefined =>
   agentId === "agy" ? "curl -fsSL https://antigravity.google/cli/install.sh | bash" : undefined;
 
-/** A daemon's binary diagnosis appears both on the Harness page and beside an agent subscription. */
 export function UnavailableBinary({
   binary,
   agentId,

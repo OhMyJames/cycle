@@ -1,5 +1,3 @@
-// Right-side session panel opened from Loop Timeline: lets the user inspect, answer permissions,
-// and steer or reply to a Loop session alongside the timeline without leaving the Timeline page.
 import { Button } from "@ui-sdk/react/button";
 import { useEffect, useMemo, useState } from "react";
 import { contextOf } from "../model/conversation.ts";
@@ -13,6 +11,7 @@ import { ConversationView } from "./conversation.tsx";
 import { useI18n } from "./i18n.tsx";
 import { CloseIcon, ExpandIcon } from "./icons.tsx";
 import { SessionNotices } from "./notice-line.tsx";
+import { ESCAPE_SHORTCUT } from "./page-primitives.tsx";
 import { currentPlan } from "./plan.tsx";
 import { SessionScopeProvider } from "./session-scope.tsx";
 import { sessionTitle } from "./sidebar.tsx";
@@ -20,8 +19,6 @@ import { StateBlock } from "./state-block.tsx";
 import { MARK_STYLE, MARK_WORD, StatusDot } from "./status.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
-
-const ESCAPE_KEY = "Esc";
 
 export function LoopSessionPanel({
   locationId,
@@ -50,14 +47,11 @@ export function LoopSessionPanel({
   const [loadFailed, setLoadFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
 
-  const locationState = status[locationId]?.state;
-  const connected = locationState === "connected";
+  const connected = status[locationId]?.state === "connected";
   const agent = agents?.find((a) => a.id === session?.agent);
   const hasSession = session !== undefined;
-
   useMarkRead(session, status, true);
 
-  // Load the session once when opened, switched, reconnected, or retried — never in a loop if a read fails.
   useEffect(() => {
     void retryCount;
     if (!connected || !hasSession) return;
@@ -73,32 +67,30 @@ export function LoopSessionPanel({
 
   const sessionSchema = useMemo(
     () =>
-      agent === undefined
-        ? undefined
-        : mergeConfigSchema(agent.configSchema, view?.conversation.configOptions),
+      agent ? mergeConfigSchema(agent.configSchema, view?.conversation.configOptions) : undefined,
     [agent, view?.conversation.configOptions],
   );
   const conversation = view?.conversation;
-  const counted = conversation === undefined ? undefined : contextOf(conversation);
-  const usage = counted?.usage;
-  const compactions = counted?.compactions ?? 0;
-  const compacting = counted?.compacting ?? false;
-  const hasConversation = conversation !== undefined;
+  const counted = conversation ? contextOf(conversation) : undefined;
   const context = useMemo(
-    () => (hasConversation ? { usage, compactions, compacting } : undefined),
-    [hasConversation, usage, compactions, compacting],
+    () =>
+      conversation !== undefined
+        ? {
+            usage: counted?.usage,
+            compactions: counted?.compactions ?? 0,
+            compacting: counted?.compacting ?? false,
+          }
+        : undefined,
+    [conversation, counted?.usage, counted?.compactions, counted?.compacting],
   );
-  const activity = view?.permissions.length
-    ? "requires_action"
-    : (view?.conversation.status ?? "idle");
-  const plan = view !== undefined ? currentPlan(view.conversation) : undefined;
-
+  const activity = view?.permissions.length ? "requires_action" : (conversation?.status ?? "idle");
+  const plan = view ? currentPlan(view.conversation) : undefined;
   const scope = useMemo(
     () => ({ locationId, sessionId, hasSidePanel: false }),
     [locationId, sessionId],
   );
   const target = useMemo(() => ({ locationId, sessionId }), [locationId, sessionId]);
-  const title = session !== undefined ? sessionTitle(session) : t("loop.timeline.sessionPanel");
+  const title = session ? sessionTitle(session) : t("loop.timeline.sessionPanel");
   const mark =
     activity === "requires_action" ? "needs-you" : activity !== "idle" ? "running" : undefined;
 
@@ -124,31 +116,25 @@ export function LoopSessionPanel({
               </Button>
             </Tip>
           ) : null}
-          <Tip label={t("loop.timeline.closeSession")} shortcut={ESCAPE_KEY} side="bottom">
+          <Tip label={t("loop.timeline.closeSession")} shortcut={ESCAPE_SHORTCUT} side="bottom">
             <Button data-variant="ghost" data-kind="panel-toggle" onClick={onClose}>
               <CloseIcon />
             </Button>
           </Tip>
         </div>
       </header>
-      <SessionNotices
-        locationId={locationId}
-        shows={view !== undefined ? "session" : "nothing"}
-        errors={false}
-      />
-      {view !== undefined ? (
-        <ContinueNotice
-          key={`continue:${key}`}
-          locationId={locationId}
-          sessionId={sessionId}
-          sessionKey={key}
-          idle={activity === "idle"}
-          connected={connected}
-          context={context}
-        />
-      ) : null}
+      <SessionNotices locationId={locationId} shows={view ? "session" : "nothing"} errors={false} />
       {view !== undefined ? (
         <>
+          <ContinueNotice
+            key={`continue:${key}`}
+            locationId={locationId}
+            sessionId={sessionId}
+            sessionKey={key}
+            idle={activity === "idle"}
+            connected={connected}
+            context={context}
+          />
           <ConversationView
             key={key}
             sessionKey={key}
@@ -185,35 +171,28 @@ export function LoopSessionPanel({
             onSent={() => setSent((n) => n + 1)}
           />
         </>
-      ) : session === undefined ? (
-        <div data-slot="loop-session-panel-state">
-          <StateBlock tone="empty" title={t("loop.run.sessionMissing")} />
-        </div>
-      ) : !connected ? (
-        <div data-slot="loop-session-panel-state">
-          <StateBlock
-            tone="away"
-            title={t("location.notConnected")}
-            action={{
-              label: t("location.connectAgain"),
-              onAction: () => void store.connectLocation(locationId),
-            }}
-          />
-        </div>
-      ) : loadFailed ? (
-        <div data-slot="loop-session-panel-state">
-          <StateBlock
-            tone="error"
-            title={t("loop.timeline.sessionFailed")}
-            action={{
-              label: t("loop.reload"),
-              onAction: () => setRetryCount((n) => n + 1),
-            }}
-          />
-        </div>
       ) : (
         <div data-slot="loop-session-panel-state">
-          <StateBlock tone="loading" title={t("conversation.loading")} />
+          {session === undefined ? (
+            <StateBlock tone="empty" title={t("loop.run.sessionMissing")} />
+          ) : !connected ? (
+            <StateBlock
+              tone="away"
+              title={t("location.notConnected")}
+              action={{
+                label: t("location.connectAgain"),
+                onAction: () => void store.connectLocation(locationId),
+              }}
+            />
+          ) : loadFailed ? (
+            <StateBlock
+              tone="error"
+              title={t("loop.timeline.sessionFailed")}
+              action={{ label: t("loop.reload"), onAction: () => setRetryCount((n) => n + 1) }}
+            />
+          ) : (
+            <StateBlock tone="loading" title={t("conversation.loading")} />
+          )}
         </div>
       )}
     </SessionScopeProvider>

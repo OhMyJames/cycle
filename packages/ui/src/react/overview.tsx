@@ -23,13 +23,11 @@ import { PlanList } from "./plan.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
-/** One line of the background: a sub-agent or a task, in the words the panel shows. */
 export type BackgroundRow = {
   id: string;
   kind: TaskKind | "agent";
   title: string | undefined;
   state: "running" | "completed" | "failed" | "stopped" | "unknown";
-  /** The call it began with, to go back to. */
   toolCallId: string | undefined;
 };
 
@@ -64,10 +62,6 @@ const backgroundByFirst = new WeakMap<
   { items: readonly Item[]; tasks: readonly BackgroundTask[]; result: BackgroundRow[] }
 >();
 
-/**
- * What runs in the background, from the replayed history: the sub-agents sent to the background (on the calls that
- * started them) and the tasks that are not sub-agents. Running first, then unknown, then ended; each in the order it began.
- */
 export const backgroundOf = (conversation: Conversation): BackgroundRow[] => {
   const first = conversation.items[0];
   if (first === undefined && conversation.tasks.length === 0) return NO_BACKGROUND;
@@ -115,7 +109,6 @@ export const backgroundOf = (conversation: Conversation): BackgroundRow[] => {
   return result;
 };
 
-/** What each kind of background row is called, for a row with no title of its own. */
 export const BACKGROUND_KIND: Record<BackgroundRow["kind"], MessageKey> = {
   agent: "overview.kind.agent",
   shell: "overview.kind.shell",
@@ -133,17 +126,12 @@ const STATE: Record<BackgroundRow["state"], MessageKey> = {
   unknown: "overview.state.unknown",
 };
 
-/** The settings the location block names, in this order. */
 const SETTINGS = [
   ["model", "overview.model"],
   ["mode", "overview.mode"],
   ["effort", "overview.effort"],
 ] as const;
 
-/**
- * What a setting is set to, named as the input box names it: the agent's live choice if it told one, else the session's
- * own setting, labelled from the agent's schema. "default" is said as such, not guessed at.
- */
 const settingOf = (
   live: readonly DynamicConfigOption[],
   schema: Record<string, unknown> | undefined,
@@ -183,7 +171,6 @@ function Section({
   );
 }
 
-/** A line saying why a block is empty. */
 const Quiet = ({ children }: { children: ReactNode }) => (
   <p data-slot="overview-quiet">{children}</p>
 );
@@ -289,12 +276,10 @@ export function Overview() {
   const ended = background.filter((row) => !running.includes(row));
   const working = running.filter((row) => row.state === "running").length;
   const away = state !== undefined && state !== "connected";
-  // A time: on its own today, with the day on any other.
   const timeOf = (at: number) =>
     new Date(at).toDateString() === new Date().toDateString()
       ? date(at, { hour: "numeric", minute: "2-digit" })
       : date(at, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-  // When the goal was set; not said when not known.
   const setAt = goal != null && goal.setAt > 0 ? goal.setAt : undefined;
   const when = setAt === undefined ? undefined : timeOf(setAt);
   const goalLine =
@@ -308,7 +293,6 @@ export function Overview() {
           ? t("overview.goal.set", { when })
           : undefined;
 
-  // The blocks that have nothing to show, each with why.
   const nothing: [title: string, why: string][] = [];
   if (plan === undefined) nothing.push([t("overview.todo"), t("overview.todo.empty")]);
   if (background.length === 0)
@@ -331,7 +315,6 @@ export function Overview() {
       </>
     );
     const toolCallId = item.toolCallId;
-    // A task that is not a sub-agent, gone from the agent's list: the user can say it has ended.
     const dismissable =
       item.state === "unknown" &&
       item.kind !== "agent" &&
@@ -364,7 +347,6 @@ export function Overview() {
   };
 
   const scheduledRow = (job: ScheduledJob) => {
-    // Said as it was said: the agent's words for the schedule when it gave them, else the expression itself.
     const facts = [
       t(job.kind === "wakeup" ? "overview.scheduled.wakeup" : "overview.scheduled.cron"),
       job.kind === "cron" ? (job.humanSchedule ?? job.schedule) : undefined,
@@ -423,7 +405,7 @@ export function Overview() {
           </dd>
           <dt>{t("overview.agent")}</dt>
           <dd>{agent?.name ?? session?.agent ?? t("overview.unknown")}</dd>
-          {/* Which environment it was made with, and the names of its variables: never their values. */}
+          {}
           {session?.environment !== undefined ? (
             <>
               <dt>{t("overview.environment")}</dt>
@@ -462,7 +444,7 @@ export function Overview() {
         </Section>
       ) : null}
 
-      {/* The context details carry their own title, as in the popover of the composer. */}
+      {}
       <section data-slot="overview-section" aria-labelledby={contextTitle}>
         <ContextDetails
           context={context}
@@ -536,8 +518,7 @@ export function Overview() {
         </Section>
       ) : null}
 
-      {/* The blocks with nothing in them, together at the end: a line each that says why, where a block each was
-          most of a panel saying "nothing". Said, not left out: what the agent does not report is not made up. */}
+      {}
       {nothing.length > 0 ? (
         <section
           data-slot="overview-section"

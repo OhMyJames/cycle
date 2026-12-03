@@ -1,7 +1,3 @@
-// The Browser tab of the right panel (CYC-99): an address bar with back and forward, over a page of a development server
-// on this computer. The page is not drawn here: main draws it in a view of its own over this tab's body (an Electron
-// WebContentsView, on a session that shares nothing with the app's), so this tab measures where its body is and tells main,
-// and tells it to hide the page when the tab is not shown. Only localhost opens; an address that is not says so here.
 import { Button } from "@ui-sdk/react/button";
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "./i18n.tsx";
@@ -10,13 +6,11 @@ import { PanelAction, PanelBar } from "./panel-parts.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
-/** What was typed, as an address: `localhost:3000` is taken to be http. Main decides whether it may be opened. */
 export const addressOf = (typed: string): string => {
   const text = typed.trim();
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `http://${text}`;
 };
 
-/** What is drawn over the page and would be hidden under the native view: dialogs, menus, the choices of a select. */
 const OVER_THE_PAGE =
   '[role="dialog"], [role="alertdialog"], [role="menu"], [data-slot="select-content"], [data-slot="picker"]';
 
@@ -36,15 +30,12 @@ export function BrowserPanel() {
   useEffect(() => {
     void store.browserRead();
   }, [store]);
-  // The address bar follows the page (a link followed, back, forward), but never overwrites what is being typed.
   useEffect(() => {
     if (address !== "" && document.activeElement !== input.current) setTyped(address);
   }, [address]);
-  // The native view draws above all DOM: while something is open over the panel, the page steps aside.
   useEffect(() => {
     const check = () => setCovered(document.querySelector(OVER_THE_PAGE) !== null);
     check();
-    // Many mutations a frame (an agent streaming output) cost one look a frame, not one each.
     let scheduled = 0;
     const observer = new MutationObserver(() => {
       if (scheduled !== 0) return;
@@ -76,7 +67,6 @@ export function BrowserPanel() {
       store.browserShow({ x, y, width, height });
     };
     place();
-    // A shift of position alone (the sidebar toggling at an unchanged width) fires no resize: look every frame.
     let frame = requestAnimationFrame(function watch() {
       place();
       frame = requestAnimationFrame(watch);
@@ -91,12 +81,10 @@ export function BrowserPanel() {
       window.removeEventListener("resize", place);
     };
   }, [store, showing]);
-  // Leaving the tab (or closing the panel) takes the page off the window.
   useEffect(() => () => store.browserShow(null), [store]);
 
   const open = () => {
     if (typed.trim() === "") return;
-    // The bar follows the page again (a redirect shows) once the person is done typing.
     input.current?.blur();
     void store.browserLoad(addressOf(typed)).then((done) => setRefused(!done));
   };
@@ -192,7 +180,6 @@ function BackForward({
   onClick: () => void;
   children: React.ReactElement;
 }) {
-  // A disabled button takes no hover, so its tip would never show: the bar says it with the name alone.
   if (disabled)
     return (
       <Button data-variant="ghost" data-kind="panel-action" aria-label={label} disabled>

@@ -1,9 +1,3 @@
-// The colours a terminal draws in (CYCL-98). Its ground, text, cursor and selection are Cycle's tokens, read from the
-// page so that they follow the theme. The sixteen ANSI colours are what programs in the shell ask for: content, like a
-// code block's, so they are a published palette and not tokens. GitHub's, as the default code theme is (code-theme.ts),
-// in its light and its dark form.
-
-/** The sixteen colours, in xterm's names. */
 export type AnsiPalette = {
   black: string;
   red: string;
@@ -23,7 +17,6 @@ export type AnsiPalette = {
   brightWhite: string;
 };
 
-/** GitHub Light's terminal colours. */
 export const ANSI_LIGHT: AnsiPalette = {
   black: "#24292f",
   red: "#cf222e",
@@ -43,7 +36,6 @@ export const ANSI_LIGHT: AnsiPalette = {
   brightWhite: "#8c959f",
 };
 
-/** GitHub Dark's terminal colours. */
 export const ANSI_DARK: AnsiPalette = {
   black: "#484f58",
   red: "#ff7b72",
@@ -63,7 +55,6 @@ export const ANSI_DARK: AnsiPalette = {
   brightWhite: "#ffffff",
 };
 
-/** What the page's tokens come to for a terminal: resolved colours, since a canvas cannot read `light-dark()`. */
 export type TerminalGround = {
   background: string;
   foreground: string;
@@ -72,7 +63,6 @@ export type TerminalGround = {
   dark: boolean;
 };
 
-/** The whole theme xterm takes. */
 export const terminalTheme = (ground: TerminalGround) => ({
   ...(ground.dark ? ANSI_DARK : ANSI_LIGHT),
   background: ground.background,
@@ -82,7 +72,6 @@ export const terminalTheme = (ground: TerminalGround) => ({
   selectionBackground: ground.selection,
 });
 
-/** Whether a colour as the page computes it (`rgb(…)` or `rgba(…)`) is a dark one. */
 export const isDark = (color: string): boolean => {
   const parts = color
     .match(/[\d.]+/g)
