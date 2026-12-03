@@ -1,32 +1,9 @@
-import {
-  type Attempt,
-  allowedEndpoint,
-  authorizeUrl,
-  CYCLE_GATEWAY_SSO,
-  discover,
-  type Endpoints,
-  exchangeCode,
-  type Fetch,
-  identityOf,
-  newAttempt,
-  type OidcClient,
-  Refused,
-  refreshTokens,
-  revokeToken,
-  SignInRequired,
-  sameSecret,
-  subjectOf,
-  type Tokens,
-  Unreachable,
-} from "@cycle/oidc";
+import * as O from "@cycle/oidc";
 import type { AccountStatus } from "@cycle/ui/api";
 import { authorizeInBrowser, type OpenBrowser } from "./connector-auth.ts";
 
-export const GRACE_MS = 30 * 24 * 60 * 60_000;
-export const REFRESH_MARGIN_MS = 2 * 60_000;
-export const STARTUP_CHECK_MS = 5_000;
-const RETRY_MS = 5 * 60_000;
-const KEEP_ALIVE_MS = 24 * 60 * 60_000;
+export const [GRACE_MS, REFRESH_MARGIN_MS, STARTUP_CHECK_MS] = [30 * 86_400_000, 120_000, 5_000];
+const [RETRY_MS, KEEP_ALIVE_MS] = [300_000, 86_400_000];
 
 export type SavedAccount = {
   issuer: string;
@@ -37,25 +14,22 @@ export type SavedAccount = {
   renewedAt: number;
   refreshToken?: string;
 };
-
 export type AccountStore = {
   load(): Promise<SavedAccount | undefined>;
   save(account: SavedAccount): Promise<void>;
   clear(): Promise<void>;
 };
-
 export type AccountDeps = {
-  client: OidcClient;
+  client: O.OidcClient;
   store: AccountStore;
   open: OpenBrowser;
-  fetch?: Fetch;
+  fetch?: O.Fetch;
   now?: () => number;
   onChange?: (status: AccountStatus) => void;
   track?: (name: AccountEvent, props: Record<string, string | boolean>) => void;
   log?: (message: string) => void;
   signInTimeoutMs?: number;
 };
-
 export type AccountEvent =
   | "sign_in_shown"
   | "signed_in"
@@ -63,17 +37,16 @@ export type AccountEvent =
   | "offline_grace"
   | "signed_out"
   | "account_switched";
-
-export type SignOutHook = (account: {
+export type SignOutHook = (a: {
   sub: string;
   reason: "sign_out" | "account_switch";
   switched: boolean;
 }) => Promise<void>;
-
 export type SignInHook = () => void;
 
-const kindOf = (error: unknown): string =>
-  error instanceof Error ? error.name : typeof error === "string" ? "string" : "unknown";
+const kindOf = (e: unknown): string =>
+  e instanceof Error ? e.name : typeof e === "string" ? "string" : "unknown";
+const userOf = (s: SavedAccount) => ({ name: s.name, email: s.email });
 
 export class IssuerMismatchError extends Error {
   override name = "IssuerMismatchError";
@@ -84,20 +57,20 @@ export class IssuerMismatchError extends Error {
 
 export const normalizeIssuer = (issuer: string): string | undefined => {
   if (/[\s?#]/.test(issuer) || !URL.canParse(issuer)) return undefined;
-  const parsed = new URL(issuer);
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return undefined;
-  if (parsed.username !== "" || parsed.password !== "") return undefined;
-  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  const p = new URL(issuer);
+  if ((p.protocol !== "https:" && p.protocol !== "http:") || p.username || p.password)
+    return undefined;
+  return `${p.origin}${p.pathname.replace(/\/+$/, "")}`;
 };
 
 export class Account {
-  readonly #deps: AccountDeps;
-  readonly #fetch: Fetch;
+  readonly #d: AccountDeps;
+  readonly #fetch: O.Fetch;
   readonly #now: () => number;
   #saved: SavedAccount | undefined;
-  #tokens: Tokens | undefined;
-  #endpoints: Promise<Endpoints> | undefined;
-  #renewing: Promise<Tokens> | undefined;
+  #tokens: O.Tokens | undefined;
+  #endpoints: Promise<O.Endpoints> | undefined;
+  #renewing: Promise<O.Tokens> | undefined;
   #signing: { controller: AbortController; done: Promise<AccountStatus> } | undefined;
   #epoch = 0;
   #starting = false;
@@ -107,70 +80,56 @@ export class Account {
   #status: AccountStatus = { state: "signed-out", open: false, signingIn: false };
 
   constructor(deps: AccountDeps) {
-    this.#deps = deps;
+    this.#d = deps;
     this.#fetch = deps.fetch ?? fetch;
     this.#now = deps.now ?? Date.now;
   }
 
-  status(): AccountStatus {
-    return this.#status;
-  }
-
-  sub(): string | undefined {
-    return this.#status.open && this.#saved?.refreshToken !== undefined
-      ? this.#saved.sub
-      : undefined;
-  }
+  status = () => this.#status;
+  sub = () =>
+    this.#status.open && this.#saved?.refreshToken !== undefined ? this.#saved.sub : undefined;
+  client = () => this.#d.client;
+  identity = () =>
+    this.#saved?.refreshToken === undefined
+      ? undefined
+      : { sub: this.#saved.sub, email: this.#saved.email };
+  renewNow = () => this.#renew();
 
   onSignOut(hook: SignOutHook): () => void {
     this.#hooks.add(hook);
     return () => this.#hooks.delete(hook);
   }
-
   onSignIn(hook: SignInHook): () => void {
     this.#signInHooks.add(hook);
     return () => this.#signInHooks.delete(hook);
   }
 
-  client(): OidcClient {
-    return this.#deps.client;
-  }
-
-  identity(): { sub: string; email: string } | undefined {
-    const saved = this.#saved;
-    return saved?.refreshToken === undefined ? undefined : { sub: saved.sub, email: saved.email };
-  }
-
   async start(): Promise<AccountStatus> {
-    let saved: SavedAccount | undefined;
-    try {
-      saved = await this.#deps.store.load();
-    } catch (error) {
-      this.#log(`the saved login could not be read (${kindOf(error)})`);
-    }
+    let saved = await this.#d.store.load().catch((e) => {
+      this.#log(`the saved login could not be read (${kindOf(e)})`);
+      return undefined;
+    });
     if (
-      saved !== undefined &&
-      (saved.issuer !== this.#deps.client.issuer || saved.clientId !== this.#deps.client.clientId)
+      saved &&
+      (saved.issuer !== this.#d.client.issuer || saved.clientId !== this.#d.client.clientId)
     )
       saved = undefined;
     this.#saved = saved;
-    if (saved?.refreshToken === undefined) {
-      this.#gate(saved === undefined ? "new" : "signed_out");
-    } else if (this.#now() - saved.renewedAt > GRACE_MS) {
-      this.#gate("expired");
-    } else {
+    if (saved?.refreshToken === undefined) this.#gate(saved === undefined ? "new" : "signed_out");
+    else if (this.#now() - saved.renewedAt > GRACE_MS) this.#gate("expired");
+    else {
       this.#set({ state: "signed-in", open: true, signingIn: false, user: userOf(saved) });
       this.#starting = true;
-      const check = this.#renew().then(
-        () => undefined,
-        () => undefined,
-      );
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const wait = new Promise<void>((r) => {
+        timer = setTimeout(r, STARTUP_CHECK_MS);
+      });
       await Promise.race([
-        check,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, STARTUP_CHECK_MS);
-        }),
+        this.#renew().then(
+          () => undefined,
+          () => undefined,
+        ),
+        wait,
       ]);
       clearTimeout(timer);
       this.#starting = false;
@@ -182,24 +141,21 @@ export class Account {
   }
 
   close(): void {
-    if (this.#timer !== undefined) clearInterval(this.#timer);
+    if (this.#timer) clearInterval(this.#timer);
     this.#timer = undefined;
     this.#signing?.controller.abort();
   }
 
   async tokenFor(expectedIssuer: string): Promise<string> {
-    const expected = normalizeIssuer(expectedIssuer);
-    const actual = normalizeIssuer(this.#deps.client.issuer);
-    if (expected === undefined || actual === undefined || expected !== actual)
-      throw new IssuerMismatchError();
-    const tokens = this.#tokens;
-    if (tokens !== undefined && tokens.expiresAt - this.#now() > REFRESH_MARGIN_MS)
-      return tokens.accessToken;
+    const [exp, act] = [normalizeIssuer(expectedIssuer), normalizeIssuer(this.#d.client.issuer)];
+    if (!exp || !act || exp !== act) throw new IssuerMismatchError();
+    if (this.#tokens && this.#tokens.expiresAt - this.#now() > REFRESH_MARGIN_MS)
+      return this.#tokens.accessToken;
     return (await this.#renew()).accessToken;
   }
 
   signIn(): Promise<AccountStatus> {
-    if (this.#signing !== undefined) return this.#signing.done;
+    if (this.#signing) return this.#signing.done;
     const controller = new AbortController();
     const done = this.#signInOnce(controller.signal).finally(() => {
       this.#signing = undefined;
@@ -207,69 +163,61 @@ export class Account {
     this.#signing = { controller, done };
     return done;
   }
-
-  cancelSignIn(): void {
-    this.#signing?.controller.abort();
-  }
+  cancelSignIn = () => this.#signing?.controller.abort();
 
   async signOut(): Promise<void> {
     this.#signing?.controller.abort();
     this.#epoch++;
     const saved = this.#saved;
-    if (saved === undefined) return this.#gate("signed_out");
+    if (!saved) return this.#gate("signed_out");
     await this.#runHooks(saved, "sign_out");
     await this.#forget(saved);
     this.#gate("signed_out");
-    const revoked = await this.#revoke(saved.refreshToken);
-    this.#track("signed_out", { revoked });
+    this.#track("signed_out", { revoked: await this.#revoke(saved.refreshToken) });
   }
 
   async #signInOnce(signal: AbortSignal): Promise<AccountStatus> {
-    const { problem: _problem, switched: _switched, ...before } = this.#status;
+    const { problem: _p, switched: _s, ...before } = this.#status;
     this.#set({ ...before, signingIn: true });
     const epoch = this.#epoch;
     try {
       const endpoints = await this.#discover();
-      let attempt: Attempt | undefined;
+      let attempt: O.Attempt | undefined;
       const outcome = await authorizeInBrowser({
         start: async (redirectUri) => {
-          attempt = newAttempt(redirectUri);
+          attempt = O.newAttempt(redirectUri);
           return {
             flowId: "sso",
-            authorizationUrl: authorizeUrl(endpoints, this.#deps.client, attempt),
+            authorizationUrl: O.authorizeUrl(endpoints, this.#d.client, attempt),
           };
         },
         finish: async ({ code, state, error }) => {
-          if (error !== undefined || attempt === undefined) return undefined;
-          if (state === undefined || !sameSecret(state, attempt.state))
-            throw new Refused("The sign-in came back for another request", "invalid_state");
-          if (code === undefined)
-            throw new Refused("The sign-in came back without a code", "no_code");
-          const tokens = await exchangeCode(
+          if (error !== undefined || !attempt) return undefined;
+          if (!state || !O.sameSecret(state, attempt.state))
+            throw new O.Refused("The sign-in came back for another request", "invalid_state");
+          if (!code) throw new O.Refused("The sign-in came back without a code", "no_code");
+          const tokens = await O.exchangeCode(
             this.#fetch,
             endpoints,
-            this.#deps.client,
+            this.#d.client,
             attempt,
             code,
             this.#now,
           );
-          if (tokens.idToken === undefined)
-            throw new Refused("The sign-in gave no ID token", "no_id_token");
-          if (tokens.refreshToken === undefined)
-            throw new Refused("The sign-in gave no refresh token", "no_refresh_token");
-          const identity = identityOf(tokens.idToken, this.#deps.client, {
+          if (!tokens.idToken) throw new O.Refused("The sign-in gave no ID token", "no_id_token");
+          if (!tokens.refreshToken)
+            throw new O.Refused("The sign-in gave no refresh token", "no_refresh_token");
+          const identity = O.identityOf(tokens.idToken, this.#d.client, {
             nonce: attempt.nonce,
             now: this.#now(),
           });
           return { tokens, identity };
         },
-        open: this.#deps.open,
+        open: this.#d.open,
         signal,
-        ...(this.#deps.signInTimeoutMs !== undefined
-          ? { timeoutMs: this.#deps.signInTimeoutMs }
-          : {}),
+        ...(this.#d.signInTimeoutMs !== undefined ? { timeoutMs: this.#d.signInTimeoutMs } : {}),
       });
-      if (outcome.kind !== "done" || outcome.value === undefined) {
+      if (outcome.kind !== "done" || !outcome.value) {
         const result = outcome.kind === "refused" ? "failed" : "cancelled";
         this.#track("signed_in", { result });
         return this.#set({
@@ -284,28 +232,23 @@ export class Account {
       }
       this.#epoch++;
       const { tokens, identity } = outcome.value;
-      const previous = this.#saved;
-      const switched = previous !== undefined && previous.sub !== identity.sub;
-      if (switched) await this.#runHooks(previous, "account_switch");
-      if (previous?.refreshToken !== undefined) void this.#revoke(previous.refreshToken);
+      const prev = this.#saved;
+      const switched = prev !== undefined && prev.sub !== identity.sub;
+      if (switched) await this.#runHooks(prev, "account_switch");
+      if (prev?.refreshToken) void this.#revoke(prev.refreshToken);
       const saved: SavedAccount = {
-        issuer: this.#deps.client.issuer,
-        clientId: this.#deps.client.clientId,
+        issuer: this.#d.client.issuer,
+        clientId: this.#d.client.clientId,
         sub: identity.sub,
         name: identity.name,
         email: identity.email,
         renewedAt: this.#now(),
         refreshToken: tokens.refreshToken as string,
       };
-      try {
-        await this.#deps.store.save(saved);
-      } catch (error) {
-        this.#log(`the login could not be kept (${kindOf(error)})`);
-      }
-      this.#saved = saved;
-      this.#tokens = tokens;
+      await this.#save(saved, "the login could not be kept");
+      [this.#saved, this.#tokens] = [saved, tokens];
       this.#track("signed_in", { result: "ok" });
-      if (previous !== undefined) this.#track("account_switched", { switched });
+      if (prev) this.#track("account_switched", { switched });
       const done = this.#set({
         state: "signed-in",
         open: true,
@@ -313,79 +256,74 @@ export class Account {
         user: userOf(saved),
         ...(switched ? { switched: true } : {}),
       });
-      for (const hook of [...this.#signInHooks]) {
+      for (const h of [...this.#signInHooks]) {
         try {
-          hook();
-        } catch (error) {
-          this.#log(`a sign-in step failed (${kindOf(error)})`);
+          h();
+        } catch (e) {
+          this.#log(`a sign-in step failed (${kindOf(e)})`);
         }
       }
       return done;
-    } catch (error) {
-      this.#log(`sign-in failed (${kindOf(error)})`);
+    } catch (e) {
+      this.#log(`sign-in failed (${kindOf(e)})`);
       this.#track("signed_in", { result: "failed" });
       return this.#set({
         ...this.#status,
         signingIn: false,
-        problem: error instanceof Unreachable ? "unreachable" : "failed",
+        problem: e instanceof O.Unreachable ? "unreachable" : "failed",
       });
     }
   }
 
-  #renew(): Promise<Tokens> {
-    if (this.#renewing !== undefined) return this.#renewing;
-    const run = this.#renewOnce().finally(() => {
+  #renew(): Promise<O.Tokens> {
+    this.#renewing ??= this.#renewOnce().finally(() => {
       this.#renewing = undefined;
     });
-    this.#renewing = run;
-    return run;
+    return this.#renewing;
   }
 
-  async #renewOnce(): Promise<Tokens> {
-    const saved = this.#saved;
-    const epoch = this.#epoch;
-    if (saved?.refreshToken === undefined) throw new SignInRequired("Not signed in");
-    let tokens: Tokens;
+  async #renewOnce(): Promise<O.Tokens> {
+    const [saved, epoch] = [this.#saved, this.#epoch];
+    if (!saved?.refreshToken) throw new O.SignInRequired("Not signed in");
+    let tokens: O.Tokens;
     try {
-      tokens = await refreshTokens(
+      tokens = await O.refreshTokens(
         this.#fetch,
         await this.#discover(),
-        this.#deps.client,
+        this.#d.client,
         saved.refreshToken,
         this.#now,
       );
-    } catch (error) {
-      if (epoch !== this.#epoch) throw error;
-      if (error instanceof SignInRequired) {
-        await this.#refused(saved, "revoked");
-      } else {
-        this.#endpoints = undefined;
-        this.#offline();
+    } catch (e) {
+      if (epoch === this.#epoch) {
+        if (e instanceof O.SignInRequired) await this.#refused(saved, "revoked");
+        else {
+          this.#endpoints = undefined;
+          if (this.#status.state === "signed-in") {
+            this.#track("offline_grace", {});
+            this.#set({ ...this.#status, state: "offline" });
+          }
+        }
       }
-      throw error;
+      throw e;
     }
     if (epoch !== this.#epoch) {
-      if (tokens.refreshToken !== undefined) void this.#revoke(tokens.refreshToken);
-      throw new SignInRequired("The login changed during a renewal");
+      if (tokens.refreshToken) void this.#revoke(tokens.refreshToken);
+      throw new O.SignInRequired("The login changed during a renewal");
     }
-    const sub = subjectOf(tokens);
+    const sub = O.subjectOf(tokens);
     if (sub !== undefined && sub !== saved.sub) {
-      if (tokens.refreshToken !== undefined) void this.#revoke(tokens.refreshToken);
+      if (tokens.refreshToken) void this.#revoke(tokens.refreshToken);
       await this.#refused(saved, "changed_account");
-      throw new SignInRequired("The renewal was for someone else");
+      throw new O.SignInRequired("The renewal was for someone else");
     }
     const next: SavedAccount = {
       ...saved,
       renewedAt: this.#now(),
-      ...(tokens.refreshToken !== undefined ? { refreshToken: tokens.refreshToken } : {}),
+      ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}),
     };
-    try {
-      await this.#deps.store.save(next);
-    } catch (error) {
-      this.#log(`the renewed login could not be saved (${kindOf(error)})`);
-    }
-    this.#saved = next;
-    this.#tokens = tokens;
+    await this.#save(next, "the renewed login could not be saved");
+    [this.#saved, this.#tokens] = [next, tokens];
     this.#set({
       ...this.#status,
       state: this.#status.open ? "signed-in" : this.#status.state,
@@ -402,59 +340,56 @@ export class Account {
     this.#set({ ...this.#status, state: "reauth" });
   }
 
-  #offline(): void {
-    if (this.#status.state !== "signed-in") return;
-    this.#track("offline_grace", {});
-    this.#set({ ...this.#status, state: "offline" });
-  }
-
   async #forget(saved: SavedAccount): Promise<void> {
     const { refreshToken: _, ...kept } = saved;
-    this.#saved = kept;
-    this.#tokens = undefined;
+    [this.#saved, this.#tokens] = [kept, undefined];
+    await this.#save(kept, "the login could not be removed");
+  }
+
+  async #save(a: SavedAccount, msg: string) {
     try {
-      await this.#deps.store.save(kept);
-    } catch (error) {
-      this.#log(`the login could not be removed (${kindOf(error)})`);
+      await this.#d.store.save(a);
+    } catch (e) {
+      this.#log(`${msg} (${kindOf(e)})`);
     }
   }
 
-  async #revoke(refreshToken: string | undefined): Promise<boolean> {
-    if (refreshToken === undefined) return false;
+  async #revoke(rt: string | undefined): Promise<boolean> {
+    if (!rt) return false;
     try {
-      await revokeToken(this.#fetch, await this.#discover(), this.#deps.client, refreshToken);
+      await O.revokeToken(this.#fetch, await this.#discover(), this.#d.client, rt);
       return true;
-    } catch (error) {
+    } catch (e) {
       this.#endpoints = undefined;
-      this.#log(`the refresh token could not be revoked (${kindOf(error)})`);
+      this.#log(`the refresh token could not be revoked (${kindOf(e)})`);
       return false;
     }
   }
 
   async #runHooks(saved: SavedAccount, reason: "sign_out" | "account_switch"): Promise<void> {
-    for (const hook of [...this.#hooks]) {
+    for (const h of [...this.#hooks]) {
       try {
-        await hook({ sub: saved.sub, reason, switched: reason === "account_switch" });
-      } catch (error) {
-        this.#log(`a sign-out step failed (${kindOf(error)})`);
+        await h({ sub: saved.sub, reason, switched: reason === "account_switch" });
+      } catch (e) {
+        this.#log(`a sign-out step failed (${kindOf(e)})`);
       }
     }
   }
 
-  #discover(): Promise<Endpoints> {
-    if (this.#endpoints === undefined) {
-      const reading = discover(this.#fetch, this.#deps.client.issuer);
-      reading.catch(() => {
-        if (this.#endpoints === reading) this.#endpoints = undefined;
+  #discover(): Promise<O.Endpoints> {
+    if (!this.#endpoints) {
+      const r = O.discover(this.#fetch, this.#d.client.issuer);
+      r.catch(() => {
+        if (this.#endpoints === r) this.#endpoints = undefined;
       });
-      this.#endpoints = reading;
+      this.#endpoints = r;
     }
     return this.#endpoints;
   }
 
   #tick(): void {
     const saved = this.#saved;
-    if (saved?.refreshToken === undefined || !this.#status.open) return;
+    if (!saved?.refreshToken || !this.#status.open) return;
     if (this.#status.state === "offline" || this.#now() - saved.renewedAt > KEEP_ALIVE_MS)
       void this.#renew().catch(() => undefined);
   }
@@ -472,35 +407,24 @@ export class Account {
 
   #set(status: AccountStatus): AccountStatus {
     const clean = Object.fromEntries(
-      Object.entries(status).filter(([, value]) => value !== undefined),
+      Object.entries(status).filter(([, v]) => v !== undefined),
     ) as AccountStatus;
     this.#status = clean;
-    this.#deps.onChange?.(clean);
+    this.#d.onChange?.(clean);
     return clean;
   }
-
-  #track(name: AccountEvent, props: Record<string, string | boolean>): void {
-    this.#deps.track?.(name, props);
-  }
-
-  #log(message: string): void {
-    this.#deps.log?.(message);
-  }
-
-  renewNow(): Promise<Tokens> {
-    return this.#renew();
-  }
+  #track = (name: AccountEvent, props: Record<string, string | boolean>) =>
+    this.#d.track?.(name, props);
+  #log = (m: string) => this.#d.log?.(m);
 }
 
 export const ssoClientFor = (
   env: Record<string, string | undefined>,
-): { client: OidcClient; test: boolean } => {
+): { client: O.OidcClient; test: boolean } => {
   const issuer = env.CYCLE_SSO_ISSUER;
-  if (issuer === undefined || issuer === "") return { client: CYCLE_GATEWAY_SSO, test: false };
-  const parsed = URL.canParse(issuer) ? new URL(issuer) : undefined;
-  if (parsed === undefined || parsed.protocol !== "http:" || !allowedEndpoint(issuer))
+  if (!issuer) return { client: O.CYCLE_GATEWAY_SSO, test: false };
+  const p = URL.canParse(issuer) ? new URL(issuer) : undefined;
+  if (p?.protocol !== "http:" || !O.allowedEndpoint(issuer))
     throw new Error("CYCLE_SSO_ISSUER must be an http address on this machine (a test's stand-in)");
-  return { client: { issuer, clientId: CYCLE_GATEWAY_SSO.clientId }, test: true };
+  return { client: { issuer, clientId: O.CYCLE_GATEWAY_SSO.clientId }, test: true };
 };
-
-const userOf = (saved: SavedAccount) => ({ name: saved.name, email: saved.email });

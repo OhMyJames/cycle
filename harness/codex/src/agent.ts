@@ -1,15 +1,8 @@
 import { rmSync } from "node:fs";
-import {
-  type AgentContext,
-  type AvailableCommand,
-  agent,
-  methods,
-  type NewSessionRequest,
-  RequestError,
-  type ResumeSessionRequest,
-  type SessionUpdate,
-} from "@agentclientprotocol/sdk/experimental/v2";
+import { isAbsolute } from "node:path";
+import * as acp from "@agentclientprotocol/sdk/experimental/v2";
 import { assertNoReplayFrom, askForm as sendAskForm } from "@cycle/harness/adapter";
+import { LineJsonRpcProcess, type LineRpcOptions, RpcError } from "@cycle/harness/line-rpc";
 import {
   describePromptProblem,
   META,
@@ -18,273 +11,260 @@ import {
   sessionPluginLoadsOf,
 } from "@cycle/protocol";
 import { approval } from "./approval.ts";
-import {
-  elicitationAnswer,
-  elicitationForm,
-  type Form,
-  type FormAnswer,
-  questionAnswers,
-  questionForm,
-} from "./ask.ts";
+import * as Ask from "./ask.ts";
 import { itemUpdate } from "./items.ts";
 import { PLAN_USAGE_UPDATE, planWindowsOf } from "./plan-usage.ts";
-import { CODEX_NOTIFICATION_METHODS, CODEX_PROMPT_CAPABILITIES } from "./protocol.ts";
 import {
-  loadBundledModels,
-  PROVIDER_TOKEN_ENV,
-  providerCatalog,
-  providerCatalogDocument,
-  providerThreadConfig,
-  writeProviderCatalog,
-} from "./providers.ts";
+  CODEX_NOTIFICATION_METHODS,
+  CODEX_PROMPT_CAPABILITIES,
+  CODEX_VERSION,
+  codexAppServerArgs,
+} from "./protocol.ts";
+import * as Prov from "./providers.ts";
 import { workspaceProfile } from "./sandbox.ts";
-import { type AdapterConfig, AppServer, CodexRpcError } from "./server.ts";
-import {
-  type Catalog,
-  effortsOf,
-  type Mode,
-  modes,
-  options,
-  policy,
-  turnPolicy,
-} from "./settings.ts";
-import type {
-  AccountRateLimitsUpdatedNotification,
-  AgentMessageDeltaNotification,
-  GetAccountRateLimitsResponse,
-  ItemCompletedNotification,
-  McpServerElicitationRequestParams,
-  PlanDeltaNotification,
-  SkillMetadata,
-  SkillsListResponse,
-  ThreadNameUpdatedNotification,
-  ThreadTokenUsageUpdatedNotification,
-  ToolRequestUserInputParams,
-  TurnCompletedNotification,
-  TurnError,
-  TurnPlanUpdatedNotification,
-  UserInput,
-} from "./wire.generated.ts";
+import * as Cfg from "./settings.ts";
+import type * as W from "./wire.generated.ts";
 
-/**
- * An MCP server's name as Codex takes it: letters, digits, `_` and `-` (a name with anything else is refused and the
- * server left out). Cycle's names are a person's, "Linear (work)" say.
- */
+export type AdapterConfig = {
+  env: Record<string, string>;
+  sessionEnv?: Record<string, string>;
+  codexExecutable: string;
+  denyRead?: string[];
+  providers?: Prov.AdapterProviders;
+  onServerExit?: () => void;
+};
+export { RpcError as CodexRpcError };
+
+const rpcOpts = (c: AdapterConfig): LineRpcOptions => {
+  if (
+    !c.env.HOME ||
+    !c.env.CODEX_HOME ||
+    !isAbsolute(c.env.HOME) ||
+    !isAbsolute(c.env.CODEX_HOME) ||
+    !isAbsolute(c.codexExecutable)
+  )
+    throw new Error("Codex needs an explicit home, config directory and executable");
+  return {
+    name: "Codex app-server",
+    executable: c.codexExecutable,
+    args: codexAppServerArgs(),
+    cwd: c.env.CODEX_HOME,
+    env: c.env,
+    jsonrpc: false,
+    timeoutMs: 20_000,
+  };
+};
+
+class AppServer extends LineJsonRpcProcess {
+  constructor(
+    c: AdapterConfig,
+    onNotification: (m: string, p: unknown) => void,
+    onExit: (e: Error) => void,
+    onRequest: (m: string, p: unknown) => Promise<unknown>,
+  ) {
+    super(rpcOpts(c), { onNotification, onRequest, onExit });
+  }
+  async initialize() {
+    const res = await this.request<{ userAgent?: string }>("initialize", {
+      clientInfo: { name: "cycle", title: null, version: "1" },
+      capabilities: { experimentalApi: true, requestAttestation: false },
+    });
+    if (typeof res.userAgent !== "string" || !res.userAgent.includes(CODEX_VERSION))
+      throw new Error(`Codex app-server version is not the pinned ${CODEX_VERSION}`);
+    this.notify("initialized", undefined);
+  }
+}
+
 export const serverName = (name: string) => name.replace(/[^A-Za-z0-9_-]+/g, "_") || "mcp";
 
-/** In a `subagent_update`'s `_meta`: what Codex says of the sub-agent beyond ACP's fields. */
-const SUBAGENT_META = "cycle/subagent";
+export const turnErrorMessage = (error: W.TurnError | null | undefined): string | undefined =>
+  error?.codexErrorInfo === "unauthorized"
+    ? "Codex is not signed in. Run `cycle login codex` on the daemon's machine."
+    : error?.message;
 
-/** A failed turn's message; one Codex failed for want of a login says how to sign in. */
-export function turnErrorMessage(error: TurnError | null | undefined): string | undefined {
-  if (error?.codexErrorInfo === "unauthorized")
-    return "Codex is not signed in. Run `cycle login codex` on the daemon's machine.";
-  return error?.message;
-}
-type Turn = {
-  id?: string;
-  cancelled: boolean;
-  timer?: ReturnType<typeof setTimeout>;
-  approvals: AbortController;
-  streamed: Set<string>;
-  tools: Set<string>;
-  /** Compactions begun in this turn and not yet ended: one left open when the turn ends has failed. */
-  compactions: Set<string>;
-};
+const newTurn = () => ({
+  id: undefined as string | undefined,
+  cancelled: false,
+  timer: undefined as ReturnType<typeof setTimeout> | undefined,
+  approvals: new AbortController(),
+  streamed: new Set<string>(),
+  tools: new Set<string>(),
+  compactions: new Set<string>(),
+});
+type Turn = ReturnType<typeof newTurn>;
+
+const kvPairs = (items: unknown) =>
+  Object.fromEntries(
+    ((items ?? []) as { name: string; value: string }[]).map((e) => [e.name, e.value]),
+  );
+
 export function createAdapter(config: AdapterConfig) {
-  // One daemon session owns this adapter and its process.
-  let session: string | undefined,
-    server: AppServer | undefined,
-    owner: AgentContext | undefined,
-    turn: Turn | undefined;
-  let mode: Mode = "default";
-  let catalog: Catalog = [];
-  /** The session runs on the owner's own models: what its thread began on, for as long as it lives. */
-  let onProviders = false;
-  let model = "default";
-  let effort = "default";
-  /** What the thread was opened with: what "default" means, since a turn's choices stay for the turns after it. */
-  let threadModel: string | undefined;
-  let threadEffort: string | null = null;
-  /** The collaboration mode last sent: plan stays until a turn says otherwise. */
-  let sentPlan = false;
-  /** Closed on purpose (session/close, the adapter's end): any other end of the app-server is its death. */
-  let closing = false;
-  let additionalDirectories: string[] = [];
-  /**
-   * A turn named a sandbox of its own (Read only, Full access). Codex keeps it for the turns after, and there is no way
-   * to name the profile again, so from then on every turn names its sandbox as before, without the profile's overrides.
-   */
-  let sandboxNamed = false;
-  let developerInstructions: string | undefined;
-  let mcpConfig: Record<string, unknown> = {};
-  let trusted: boolean | undefined;
-  let codexConfig: Record<string, unknown> = {};
-  /** The per-thread model catalog on disk, while a session on the owner's models is open. */
-  let catalogDir: string | undefined;
-  /** The client said it can show a form (ACP `capabilities.elicitation.form`): the daemon says so for its clients. */
-  let clientCanElicit = false;
-  let cwd: string | undefined;
-  /** Codex's skills for the session's folder, offered as commands. */
-  let skills: SkillMetadata[] = [];
-  /** The plan usage last told: it is told again only when it changes. */
-  let planUsage = "";
-  /** Told already that the sandbox cannot start here. */
-  let sandboxNoticed = false;
-  const children = new Set<string>();
-  /** "Always allow in this session" for commands, in memory only; sub-agent threads share it. */
-  const allowedPrefixes = new Set<string>();
-  const childTurns = new Map<string, string>();
-  /** Items of sub-agent threads that came as deltas, for when no turn of the parent's is running. */
-  const childStreamed = new Set<string>();
-  /** Sub-agents' approvals are not a turn's of the parent's: they end with the session. */
+  let [session, server, owner, turn] = [
+    undefined as string | undefined,
+    undefined as AppServer | undefined,
+    undefined as acp.AgentContext | undefined,
+    undefined as Turn | undefined,
+  ];
+  let [mode, catalog, onProviders, model, effort] = [
+    "default" as Cfg.Mode,
+    [] as Cfg.Catalog,
+    false,
+    "default",
+    "default",
+  ];
+  let [threadModel, threadEffort, sentPlan, closing] = [
+    undefined as string | undefined,
+    null as string | null,
+    false,
+    false,
+  ];
+  let [additionalDirectories, sandboxNamed, catalogDir, clientCanElicit] = [
+    [] as string[],
+    false,
+    undefined as string | undefined,
+    false,
+  ];
+  let [cwd, skills, planUsage, sandboxNoticed, skillsLoad, skillsLoading] = [
+    undefined as string | undefined,
+    [] as W.SkillMetadata[],
+    "",
+    false,
+    0,
+    undefined as Promise<void> | undefined,
+  ];
+  const [children, allowedPrefixes, childTurns, childStreamed, childAsks, childEnded] = [
+    new Set<string>(),
+    new Set<string>(),
+    new Map<string, string>(),
+    new Set<string>(),
+    new Map<string, AbortController>(),
+    new Set<string>(),
+  ];
   let childApprovals = new AbortController();
-  /** What each sub-agent asks ends with its own turn too (it is stopped, or done): one per sub-agent. */
-  const childAsks = new Map<string, AbortController>();
-  /** Sub-agents told as ended (idle) and not running since: an end is told once. */
-  const childEnded = new Set<string>();
-  /** The catalog is for one session: its instructions and metadata never outlive the thread that read it. */
-  function clearCatalog() {
+
+  const clearCatalog = () => {
     const dir = catalogDir;
     catalogDir = undefined;
-    if (dir === undefined) return;
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // Best effort: the directory is private and the OS cleans it eventually.
+    if (dir) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {}
     }
-  }
-  const childSignal = (threadId: string) => {
-    let asks = childAsks.get(threadId);
+  };
+  const childSignal = (tid: string) => {
+    let asks = childAsks.get(tid);
     if (!asks) {
       asks = new AbortController();
-      childAsks.set(threadId, asks);
+      childAsks.set(tid, asks);
     }
     return AbortSignal.any([childApprovals.signal, asks.signal]);
   };
-  /** A sub-agent's turn is over: what it asked is withdrawn. */
-  const endChildAsks = (threadId: string) => {
-    childAsks.get(threadId)?.abort();
-    childAsks.delete(threadId);
+  const endChildAsks = (tid: string) => {
+    childAsks.get(tid)?.abort();
+    childAsks.delete(tid);
   };
-  const planId = () => `${session ?? "codex"}-plan`;
-  function notifyFor(sessionId: string, update: SessionUpdate) {
+  const notifyFor = (sessionId: string, update: acp.SessionUpdate) => {
     if (owner)
-      void owner.notify(methods.client.session.update, { sessionId, update }).catch(() => {});
-  }
-  function notify(update: SessionUpdate) {
-    if (session) notifyFor(session, update);
-  }
-  /** A sub-agent's state, told in the parent's session: the daemon takes a child's state only from there. */
-  function subagent(
-    threadId: string,
+      void owner.notify(acp.methods.client.session.update, { sessionId, update }).catch(() => {});
+  };
+  const notify = (u: acp.SessionUpdate) => {
+    if (session) notifyFor(session, u);
+  };
+  const emit = (sessionUpdate: string, rest: Record<string, unknown> = {}) =>
+    notify({ sessionUpdate, ...rest } as unknown as acp.SessionUpdate);
+  const emitTo = (tid: string, sessionUpdate: string, rest: Record<string, unknown> = {}) =>
+    notifyFor(tid, { sessionUpdate, ...rest } as unknown as acp.SessionUpdate);
+
+  const subagent = (
+    tid: string,
     state: "running" | "idle",
     stopReason?: "end_turn" | "cancelled" | "error",
-    announce?: { title?: string | undefined; toolCallId: string; parentId?: string },
-  ) {
+    ann?: { title?: string | undefined; toolCallId: string; parentId?: string },
+  ) => {
     if (state === "idle") {
-      if (childEnded.has(threadId)) return;
-      childEnded.add(threadId);
-      endChildAsks(threadId);
-    } else childEnded.delete(threadId);
-    notify({
-      sessionUpdate: "subagent_update",
-      sessionId: threadId,
-      state: { state, ...(stopReason ? { stopReason } : {}) },
-      // Stopped alone with `session/cancel` of its own id: an interrupt of its own turn.
-      ...(announce
-        ? {
-            ...(announce.title ? { title: announce.title } : {}),
-            capabilities: { cancel: {} },
-            _meta: {
-              [SUBAGENT_META]: {
-                toolCallId: announce.toolCallId,
-                ...(announce.parentId ? { parentId: announce.parentId } : {}),
-              },
+      if (childEnded.has(tid)) return;
+      childEnded.add(tid);
+      endChildAsks(tid);
+    } else childEnded.delete(tid);
+    const meta = ann
+      ? {
+          ...(ann.title ? { title: ann.title } : {}),
+          capabilities: { cancel: {} },
+          _meta: {
+            "cycle/subagent": {
+              toolCallId: ann.toolCallId,
+              ...(ann.parentId ? { parentId: ann.parentId } : {}),
             },
-          }
-        : {}),
-    } as unknown as SessionUpdate);
-  }
-  /** Commands for the session: `/compact`, then each of Codex's enabled skills. */
-  function commands(): AvailableCommand[] {
+          },
+        }
+      : {};
+    emit("subagent_update", {
+      sessionId: tid,
+      state: { state, ...(stopReason ? { stopReason } : {}) },
+      ...meta,
+    });
+  };
+
+  const commands = (): acp.AvailableCommand[] => {
     const seen = new Set(["compact"]);
-    const list: AvailableCommand[] = [
+    const list: acp.AvailableCommand[] = [
       { type: "command", name: "compact", description: "Compact the Codex conversation context." },
     ];
-    for (const skill of skills) {
-      if (!skill.enabled || seen.has(skill.name)) continue;
-      seen.add(skill.name);
+    for (const s of skills) {
+      if (!s.enabled || seen.has(s.name)) continue;
+      seen.add(s.name);
       list.push({
         type: "command",
-        name: skill.name,
-        description:
-          skill.interface?.shortDescription ?? skill.shortDescription ?? skill.description,
+        name: s.name,
+        description: s.interface?.shortDescription ?? s.shortDescription ?? s.description,
         input: { type: "text", hint: "What to do with it" },
-      } as AvailableCommand);
+      } as acp.AvailableCommand);
     }
     return list;
-  }
-  /** Each listing in turn: one that answers after a later one began is out of date. */
-  let skillsLoad = 0;
-  /** The listing under way, for a prompt that names a skill before the first has come. */
-  let skillsLoading: Promise<void> | undefined;
-  function loadSkills(reload = false) {
+  };
+
+  const loadSkills = (reload = false) => {
     if (!server || cwd === undefined) return Promise.resolve();
     const load = ++skillsLoad;
-    const loading = server
-      .request<SkillsListResponse>("skills/list", { cwds: [cwd], forceReload: reload })
-      .then(
-        (listed) => {
-          if (load === skillsLoad) skills = listed.data.flatMap((entry) => entry.skills);
-        },
-        () => {},
-      );
-    skillsLoading = loading;
-    return loading;
-  }
-  /** The account's usage limits, told when they change. */
-  function tellPlanUsage(snapshot: GetAccountRateLimitsResponse["rateLimits"] | undefined) {
+    skillsLoading = server
+      .request<W.SkillsListResponse>("skills/list", { cwds: [cwd], forceReload: reload })
+      .then((listed) => {
+        if (load === skillsLoad) skills = listed.data.flatMap((e) => e.skills);
+      })
+      .catch(() => {});
+    return skillsLoading;
+  };
+
+  const tellPlanUsage = (snapshot: W.GetAccountRateLimitsResponse["rateLimits"] | undefined) => {
     const windows = planWindowsOf(snapshot);
     const key = JSON.stringify(windows);
-    if (windows.length === 0 || key === planUsage) return;
+    if (!windows.length || key === planUsage) return;
     planUsage = key;
-    notify({
-      sessionUpdate: PLAN_USAGE_UPDATE,
-      windows,
-      at: Date.now(),
-    } as unknown as SessionUpdate);
-  }
-  /**
-   * Asks the user a form, through the daemon. Ends when someone answers, or when `signal` ends it (the turn is
-   * cancelled, the session closes). A client that did not say it can show a form is not sent one.
-   */
-  function askForm(form: Form, signal: AbortSignal | undefined): Promise<FormAnswer> {
-    return sendAskForm(owner, session, clientCanElicit, form, signal);
-  }
-  /** Codex's requests of the client: approvals, its questions, an MCP server's forms. */
-  async function serverRequest(method: string, raw: unknown) {
-    const threadId = (raw as { threadId?: string } | undefined)?.threadId ?? "";
-    const child = children.has(threadId);
-    const signal = child ? childSignal(threadId) : turn?.approvals.signal;
-    const ours = child || (threadId === session && !!turn);
+    emit(PLAN_USAGE_UPDATE, { windows, at: Date.now() });
+  };
+
+  const askForm = (form: Ask.Form, signal?: AbortSignal): Promise<Ask.FormAnswer> =>
+    sendAskForm(owner, session, clientCanElicit, form, signal);
+
+  const serverRequest = async (method: string, raw: unknown) => {
+    const tid = (raw as { threadId?: string } | undefined)?.threadId ?? "";
+    const child = children.has(tid);
+    const signal = child ? childSignal(tid) : turn?.approvals.signal;
     if (method === "item/tool/requestUserInput") {
-      const params = raw as ToolRequestUserInputParams;
-      // Nobody to ask: no answers, which the model reads as the user not answering.
-      return questionAnswers(
-        params,
-        ours ? await askForm(questionForm(params), signal) : "unavailable",
-      );
+      const p = raw as W.ToolRequestUserInputParams;
+      const ans =
+        child || (tid === session && !!turn)
+          ? await askForm(Ask.questionForm(p), signal)
+          : "unavailable";
+      return Ask.questionAnswers(p, ans);
     }
     if (method === "mcpServer/elicitation/request") {
-      const params = raw as McpServerElicitationRequestParams;
-      const form = elicitationForm(params);
-      // An MCP server may ask between turns; the session's end ends it then.
-      return elicitationAnswer(
-        form && (child || threadId === session)
+      const form = Ask.elicitationForm(raw as W.McpServerElicitationRequestParams);
+      const ans =
+        form && (child || tid === session)
           ? await askForm(form, signal ?? childApprovals.signal)
-          : undefined,
-      );
+          : undefined;
+      return Ask.elicitationAnswer(ans);
     }
     return approval(
       method,
@@ -296,293 +276,201 @@ export function createAdapter(config: AdapterConfig) {
       (id) => children.has(id),
       allowedPrefixes,
     );
-  }
-  function finish(stopReason: "end_turn" | "error" | "cancelled", message?: string) {
+  };
+
+  const finish = (stopReason: "end_turn" | "error" | "cancelled", message?: string) => {
     if (!turn) return;
     turn.approvals.abort();
     clearTimeout(turn.timer);
     for (const compactionId of turn.compactions)
-      notify({
-        sessionUpdate: "compaction_update",
-        compactionId,
-        status: "failed",
-      } as SessionUpdate);
+      emit("compaction_update", { compactionId, status: "failed" });
+    const toolStatus = stopReason === "cancelled" ? "cancelled" : "failed";
     for (const toolCallId of turn.tools)
-      notify({
-        sessionUpdate: "tool_call_update",
-        toolCallId,
-        status: stopReason === "cancelled" ? "cancelled" : "failed",
-      });
+      emit("tool_call_update", { toolCallId, status: toolStatus });
     turn = undefined;
-    notify({
-      sessionUpdate: "state_update",
-      state: "idle",
-      stopReason,
-      ...(stopReason === "error"
+    const error =
+      stopReason === "error"
         ? { error: { code: -32603, message: message ?? "Codex turn failed" } }
-        : {}),
-    } as SessionUpdate);
-  }
-  function event(method: string, raw: unknown) {
+        : {};
+    emit("state_update", { state: "idle", stopReason, ...error });
+  };
+
+  const interrupt = (active: Turn) => {
+    if (active.id && server)
+      void server.request("turn/interrupt", { threadId: session, turnId: active.id }).catch((e) => {
+        if (turn === active) server?.close(e);
+      });
+  };
+
+  const event = (method: string, raw: unknown) => {
     if (!(CODEX_NOTIFICATION_METHODS as readonly string[]).includes(method)) return;
-    // The account's and the folder's, not a thread's.
     if (method === "account/rateLimits/updated") {
-      if (session) tellPlanUsage((raw as AccountRateLimitsUpdatedNotification).rateLimits);
+      if (session) tellPlanUsage((raw as W.AccountRateLimitsUpdatedNotification).rateLimits);
       return;
     }
     if (method === "skills/changed") {
       if (session)
         void loadSkills(true).then(() =>
-          notify({ sessionUpdate: "available_commands_update", availableCommands: commands() }),
+          emit("available_commands_update", { availableCommands: commands() }),
         );
       return;
     }
-    if (!raw || typeof raw !== "object" || !("threadId" in raw)) return;
-    const threadId = typeof raw.threadId === "string" ? raw.threadId : undefined;
-    if (!threadId || (threadId !== session && !children.has(threadId))) return;
-    const child = threadId !== session;
-    const send = (update: SessionUpdate) => notifyFor(threadId, update);
-    // The session's title and context use are the thread's, not a turn's: they are told whenever they come.
+    if (!raw || typeof raw !== "object" || !("threadId" in raw) || typeof raw.threadId !== "string")
+      return;
+    const tid = raw.threadId;
+    if (!tid || (tid !== session && !children.has(tid))) return;
+    const child = tid !== session;
     if (method === "thread/name/updated") {
       if (!child)
-        notify({
-          sessionUpdate: "session_info_update",
-          title: (raw as ThreadNameUpdatedNotification).threadName ?? null,
-        } as SessionUpdate);
+        emit("session_info_update", {
+          title: (raw as W.ThreadNameUpdatedNotification).threadName ?? null,
+        });
       return;
     }
     if (method === "thread/tokenUsage/updated") {
-      const usage = raw as ThreadTokenUsageUpdatedNotification;
-      if (usage.tokenUsage.modelContextWindow !== null)
-        send({
-          sessionUpdate: "usage_update",
-          used: usage.tokenUsage.last.totalTokens,
-          size: usage.tokenUsage.modelContextWindow,
-        } as SessionUpdate);
+      const { tokenUsage: tu } = raw as W.ThreadTokenUsageUpdatedNotification;
+      if (tu.modelContextWindow !== null)
+        emitTo(tid, "usage_update", { used: tu.last.totalTokens, size: tu.modelContextWindow });
       return;
     }
-    // A sub-agent's thread runs on its own turns, and may outlive the parent's: it is not held to one.
     const active = turn;
-    if (!child && !active) return;
-    if (!child && active && "turnId" in raw && active.id && raw.turnId !== active.id) return;
+    if (
+      (!child && !active) ||
+      (!child && active?.id && "turnId" in raw && raw.turnId !== active.id)
+    )
+      return;
     const streamed = active?.streamed ?? childStreamed;
-    // A turn this adapter did not start itself (a /compact) is known by its id from here on.
+
     if (method === "turn/started") {
       const started = (raw as { turn?: { id?: unknown } }).turn?.id;
-      // A sub-agent given more to do (`send_input`) runs again.
       if (child) {
-        if (typeof started === "string") childTurns.set(threadId, started);
-        subagent(threadId, "running");
-        return;
-      }
-      if (!child && active && active.id === undefined && typeof started === "string") {
+        if (typeof started === "string") childTurns.set(tid, started);
+        subagent(tid, "running");
+      } else if (active && active.id === undefined && typeof started === "string") {
         active.id = started;
         if (active.cancelled) interrupt(active);
       }
       return;
     }
-    // A sub-agent's own turn, the one a cancel of its session interrupts.
-    if (child && "turnId" in raw && typeof raw.turnId === "string")
-      childTurns.set(threadId, raw.turnId);
+    if (child && "turnId" in raw && typeof raw.turnId === "string") childTurns.set(tid, raw.turnId);
     if (method === "turn/completed") {
-      const result = (raw as TurnCompletedNotification).turn;
-      if (child) {
-        childTurns.delete(threadId);
-        subagent(
-          threadId,
-          "idle",
-          result.status === "interrupted"
-            ? "cancelled"
-            : result.status === "completed"
-              ? "end_turn"
-              : "error",
-        );
-        return;
-      }
-      if (active?.id && result.id !== active.id) return;
-      finish(
-        result.status === "interrupted"
+      const res = (raw as W.TurnCompletedNotification).turn;
+      const stop =
+        res.status === "interrupted"
           ? "cancelled"
-          : result.status === "completed"
+          : res.status === "completed"
             ? "end_turn"
-            : "error",
-        turnErrorMessage(result.error),
-      );
+            : "error";
+      if (child) {
+        childTurns.delete(tid);
+        subagent(tid, "idle", stop);
+      } else if (!active?.id || res.id === active.id) finish(stop, turnErrorMessage(res.error));
     } else if (method === "item/started" || method === "item/completed") {
-      const { item } = raw as ItemCompletedNotification;
-      const completedItem = method === "item/completed";
+      const [{ item }, done] = [raw as W.ItemCompletedNotification, method === "item/completed"];
       if (item.type === "contextCompaction") {
         if (!child && active) {
-          if (completedItem) active.compactions.delete(item.id);
+          if (done) active.compactions.delete(item.id);
           else active.compactions.add(item.id);
         }
-        send({
-          sessionUpdate: "compaction_update",
+        return emitTo(tid, "compaction_update", {
           compactionId: item.id,
-          status: completedItem ? "completed" : "in_progress",
-        } as SessionUpdate);
-        return;
+          status: done ? "completed" : "in_progress",
+        });
       }
-      // How the pinned Codex tells of a sub-agent with a real model (multi-agent v2): an activity item in the thread
-      // that started it, with the sub-agent's own thread. Its conversation then comes on that thread.
-      if (item.type === "subAgentActivity" && !completedItem) {
+      if (item.type === "subAgentActivity" && !done) {
         if (item.kind === "started") {
           children.add(item.agentThreadId);
+          const title = item.agentPath.split("/").filter(Boolean).at(-1);
           subagent(item.agentThreadId, "running", undefined, {
-            title: item.agentPath.split("/").filter(Boolean).at(-1),
+            title,
             toolCallId: item.id,
-            ...(child ? { parentId: threadId } : {}),
+            ...(child ? { parentId: tid } : {}),
           });
-        } else if (item.kind === "interrupted" && children.has(item.agentThreadId))
-          subagent(item.agentThreadId, "idle", "cancelled");
-        // Its own turn's end says it first, as a rule; this is for when that came before it was known.
-        else if (item.kind === "completed" && children.has(item.agentThreadId))
-          subagent(item.agentThreadId, "idle", "end_turn");
+        } else if (
+          (item.kind === "interrupted" || item.kind === "completed") &&
+          children.has(item.agentThreadId)
+        )
+          subagent(
+            item.agentThreadId,
+            "idle",
+            item.kind === "interrupted" ? "cancelled" : "end_turn",
+          );
       }
-      const update = itemUpdate(item, method === "item/completed", streamed.has(item.id), planId());
+      const update = itemUpdate(item, done, streamed.has(item.id), `${session ?? "codex"}-plan`);
       if (!child && active && update?.sessionUpdate === "tool_call_update") {
-        if (method === "item/started") active.tools.add(item.id);
-        else active.tools.delete(item.id);
+        if (done) active.tools.delete(item.id);
+        else active.tools.add(item.id);
       }
-      if (update) send(update);
-      // On Linux a command runs in bubblewrap, which a container's default profile (or a kernel without unprivileged
-      // user namespaces) does not let start: every command then fails the same way, and Codex does not fall back on
-      // its own (seen in Docker, CYCL-208). Said once, with what to do.
+      if (update) notifyFor(tid, update);
       if (
-        completedItem &&
+        done &&
         !sandboxNoticed &&
         item.type === "commandExecution" &&
         /bwrap: No permissions to create a new namespace/.test(item.aggregatedOutput ?? "")
       ) {
         sandboxNoticed = true;
-        notify({
-          sessionUpdate: "notice",
+        emit("notice", {
           severity: "warning",
           title:
             "Codex's sandbox cannot start on this machine, so its commands fail. Run Cycle where unprivileged user namespaces are allowed (in Docker: --security-opt seccomp=unconfined --security-opt apparmor=unconfined), or choose Full access.",
-        } as SessionUpdate);
+        });
       }
-      if (item.type === "collabAgentToolCall")
-        for (const receiver of item.receiverThreadIds) {
-          children.add(receiver);
-          // The call ending is not the agent ending (a spawn ends once it is launched): its own state says.
-          const status = item.agentsStates[receiver]?.status;
-          const running =
-            status === undefined
-              ? !completedItem
-              : status === "running" || status === "pendingInit";
-          subagent(receiver, running ? "running" : "idle");
+      if (item.type === "collabAgentToolCall") {
+        for (const r of item.receiverThreadIds) {
+          children.add(r);
+          const s = item.agentsStates[r]?.status;
+          subagent(
+            r,
+            (s === undefined ? !done : s === "running" || s === "pendingInit") ? "running" : "idle",
+          );
         }
+      }
     } else if (method === "turn/plan/updated") {
-      const plan = raw as TurnPlanUpdatedNotification;
-      send({
-        sessionUpdate: "plan_update",
-        plan: {
-          type: "items",
-          // The thread's task list, not the turn's: update_plan sends the whole list each time and the model keeps
-          // changing the same one in later turns, so it replaces the one shown, as Claude's and agy's do. Not
-          // planId(): that is plan mode's proposed plan, which this would overwrite.
-          planId: `${plan.threadId}-tasks`,
-          entries: plan.plan.map((item) => ({
-            content: item.step,
-            priority: "medium",
-            status: item.status === "inProgress" ? "in_progress" : item.status,
-          })),
-        },
-      } as unknown as SessionUpdate);
-    } else if (method === "item/plan/delta") {
-      const delta = raw as PlanDeltaNotification;
-      send({
-        sessionUpdate: "agent_message_chunk",
-        messageId: delta.itemId,
-        content: { type: "text", text: delta.delta },
-      } as SessionUpdate);
-    } else if (
-      [
-        "item/agentMessage/delta",
-        "item/reasoning/textDelta",
-        "item/reasoning/summaryTextDelta",
-      ].includes(method)
-    ) {
-      const { itemId, delta } = raw as AgentMessageDeltaNotification;
-      streamed.add(itemId);
-      send({
-        sessionUpdate:
-          method === "item/agentMessage/delta" ? "agent_message_chunk" : "agent_thought_chunk",
-        messageId: itemId,
-        content: { type: "text", text: delta },
-      } as SessionUpdate);
-    }
-  }
-  function interrupt(active: Turn) {
-    if (!active.id || !server) return;
-    void server
-      .request("turn/interrupt", { threadId: session, turnId: active.id })
-      .catch((error) => {
-        if (turn === active) server?.close(error);
+      const p = raw as W.TurnPlanUpdatedNotification;
+      const entries = p.plan.map((i) => ({
+        content: i.step,
+        priority: "medium",
+        status: i.status === "inProgress" ? "in_progress" : i.status,
+      }));
+      emitTo(tid, "plan_update", {
+        plan: { type: "items", planId: `${p.threadId}-tasks`, entries },
       });
-  }
-  function requireSession(id: string) {
-    if (id !== session || !server) throw new RequestError(-32002, "Codex session unavailable");
-    return server;
-  }
-  /** The prompt as Codex's input: checked and read by the protocol, which refuses a PDF for it. */
-  const inputOf = (prompt: readonly unknown[]): UserInput[] => {
-    const normalized = normalizePrompt(prompt, CODEX_PROMPT_CAPABILITIES, {
-      limits: false,
-      pdf: false,
-    });
-    if (!normalized.ok) {
-      throw new RequestError(-32602, describePromptProblem(normalized.problem), normalized.problem);
+    } else if (method === "item/plan/delta") {
+      const d = raw as W.PlanDeltaNotification;
+      emitTo(tid, "agent_message_chunk", {
+        messageId: d.itemId,
+        content: { type: "text", text: d.delta },
+      });
+    } else if (
+      method === "item/agentMessage/delta" ||
+      method === "item/reasoning/textDelta" ||
+      method === "item/reasoning/summaryTextDelta"
+    ) {
+      const { itemId, delta } = raw as W.AgentMessageDeltaNotification;
+      streamed.add(itemId);
+      const kind =
+        method === "item/agentMessage/delta" ? "agent_message_chunk" : "agent_thought_chunk";
+      emitTo(tid, kind, { messageId: itemId, content: { type: "text", text: delta } });
     }
-    return normalized.blocks.map((block): UserInput => {
-      if (block.type === "image")
-        return { type: "image", url: `data:${block.mimeType};base64,${block.data}` };
-      if (block.type === "link")
-        return { type: "text", text: `${block.name}\n${block.uri}`, text_elements: [] };
-      if (block.type === "file")
-        return { type: "text", text: `${block.uri}\n${block.text}`, text_elements: [] };
-      if (block.type === "pdf") throw new RequestError(-32602, "Codex takes no PDF");
-      return { type: "text", text: block.text, text_elements: [] };
-    });
   };
-  /**
-   * A prompt that begins `/<skill>` runs that skill, as Codex's own clients do: the skill as an input of its own, and
-   * the text naming it with Codex's `$` (the model reads the mention, the input brings the skill's instructions).
-   */
-  async function withSkill(input: UserInput[]): Promise<UserInput[]> {
-    const first = input[0];
-    if (first?.type !== "text") return input;
-    const match = /^\/([^\s/]+)(?=\s|$)/.exec(first.text);
-    // `/compact` is Cycle's command, whatever skill shares its name.
-    if (!match || match[1] === "compact") return input;
-    if (skills.length === 0) await skillsLoading;
-    const skill = skills.find((s) => s.enabled && s.name === match[1]);
-    if (!skill) return input;
-    return [
-      { type: "skill", name: skill.name, path: skill.path },
-      { ...first, text: `$${first.text.slice(1)}` },
-      ...input.slice(1),
-    ];
-  }
-  const optionsOf = () => options(mode, catalog, model, effort, threadModel);
-  const supports = (forModel: string, value: string) =>
-    effortsOf(catalog, forModel, threadModel).some((item) => item.reasoningEffort === value);
-  /** The model and effort a turn runs with, always explicit: Codex keeps a turn's choice for the turns after it. */
-  function resolved() {
+
+  const requireSession = (id: string) => {
+    if (id !== session || !server) throw new acp.RequestError(-32002, "Codex session unavailable");
+    return server;
+  };
+  const optionsOf = () => Cfg.options(mode, catalog, model, effort, threadModel);
+  const supports = (forModel: string, val: string) =>
+    Cfg.effortsOf(catalog, forModel, threadModel).some((i) => i.reasoningEffort === val);
+
+  const turnSettings = () => {
     const chosenModel = model !== "default" ? model : threadModel;
     const chosenEffort =
       effort !== "default"
         ? effort
         : model === "default"
           ? threadEffort
-          : (catalog.find((item) => item.model === model)?.defaultReasoningEffort ?? null);
-    return { model: chosenModel, effort: chosenEffort };
-  }
-  function turnSettings() {
-    const { model: chosenModel, effort: chosenEffort } = resolved();
+          : (catalog.find((i) => i.model === model)?.defaultReasoningEffort ?? null);
     const plan = mode === "plan";
-    // Into plan and out of it again: Codex needs the mode with its settings, which need a model.
     const collaborationMode =
       chosenModel !== undefined && (plan || sentPlan)
         ? {
@@ -595,50 +483,62 @@ export function createAdapter(config: AdapterConfig) {
           }
         : undefined;
     if (collaborationMode) sentPlan = plan;
-    const turn = turnPolicy(mode, additionalDirectories);
-    // The thread's own profile stands in the modes whose sandbox it is; naming one here would replace it.
-    const { sandboxPolicy, ...withoutSandbox } = turn;
+    const tp = Cfg.turnPolicy(mode, additionalDirectories);
+    const { sandboxPolicy, ...withoutSandbox } = tp;
     const keepsProfile = !sandboxNamed && sandboxPolicy.type === "workspaceWrite";
     if (!keepsProfile) sandboxNamed = true;
     return {
-      ...(keepsProfile ? withoutSandbox : turn),
+      ...(keepsProfile ? withoutSandbox : tp),
       ...(chosenModel !== undefined ? { model: chosenModel } : {}),
       ...(chosenEffort !== null ? { effort: chosenEffort } : {}),
       ...(collaborationMode ? { collaborationMode } : {}),
     };
-  }
-  async function open(
-    params: NewSessionRequest | ResumeSessionRequest,
-    client: AgentContext,
-    resume?: ResumeSessionRequest,
-  ) {
-    if (server) throw new RequestError(-32600, "This adapter already has a session");
+  };
+
+  const open = async (
+    params: acp.NewSessionRequest | acp.ResumeSessionRequest,
+    client: acp.AgentContext,
+    resume?: acp.ResumeSessionRequest,
+  ) => {
+    if (server) throw new acp.RequestError(-32600, "This adapter already has a session");
     assertNoReplayFrom(resume?.replayFrom);
     clearCatalog();
-    mode = "default";
-    sandboxNamed = false;
-    model = "default";
-    effort = "default";
-    sentPlan = false;
-    cwd = params.cwd;
-    skills = [];
-    planUsage = "";
-    sandboxNoticed = false;
+    [
+      mode,
+      sandboxNamed,
+      model,
+      effort,
+      sentPlan,
+      cwd,
+      skills,
+      planUsage,
+      sandboxNoticed,
+      closing,
+      skillsLoading,
+    ] = [
+      "default",
+      false,
+      "default",
+      "default",
+      false,
+      params.cwd,
+      [],
+      "",
+      false,
+      false,
+      undefined,
+    ];
     allowedPrefixes.clear();
-    closing = false;
     childApprovals = new AbortController();
     childAsks.clear();
     childEnded.clear();
-    skillsLoading = undefined;
     additionalDirectories = params.additionalDirectories ?? [];
-    developerInstructions =
+    const developerInstructions =
       params.systemPrompt?.mode === "append"
         ? (params.systemPrompt.content as Array<{ type: string; text?: string }>)
-            .filter((item) => item.type === "text")
-            .map((item) => item.text ?? "")
+            .flatMap((i) => (i.type === "text" ? [i.text ?? ""] : []))
             .join("\n")
         : undefined;
-    // Two names that come out the same are kept apart: one would silently replace the other.
     const taken = new Set<string>();
     const serverKey = (name: string) => {
       const base = serverName(name);
@@ -647,105 +547,45 @@ export function createAdapter(config: AdapterConfig) {
       taken.add(key);
       return key;
     };
-    mcpConfig = Object.fromEntries(
-      (params.mcpServers ?? []).map((server) => {
-        if (server.type === "http")
+    const mcpConfig = Object.fromEntries(
+      (params.mcpServers ?? []).map((srv) => {
+        if (srv.type === "http")
           return [
-            serverKey(String(server.name)),
-            {
-              url: server.url,
-              http_headers: Object.fromEntries(
-                ((server.headers ?? []) as unknown as { name: string; value: string }[]).map(
-                  (header) => [header.name, header.value],
-                ),
-              ),
-            },
+            serverKey(String(srv.name)),
+            { url: srv.url, http_headers: kvPairs(srv.headers) },
           ];
-        if (server.type === "stdio")
+        if (srv.type === "stdio")
           return [
-            serverKey(String(server.name)),
-            {
-              command: server.command,
-              args: server.args ?? [],
-              env: Object.fromEntries(
-                ((server.env ?? []) as unknown as { name: string; value: string }[]).map(
-                  (entry) => [entry.name, entry.value],
-                ),
-              ),
-            },
+            serverKey(String(srv.name)),
+            { command: srv.command, args: srv.args ?? [], env: kvPairs(srv.env) },
           ];
-        throw new RequestError(-32602, "Unsupported MCP transport");
+        throw new acp.RequestError(-32602, "Unsupported MCP transport");
       }),
     );
     let sessionPlugins: SessionPluginLoad[];
     try {
       sessionPlugins = sessionPluginLoadsOf(params._meta);
-    } catch (error) {
-      throw new RequestError(-32602, error instanceof Error ? error.message : String(error));
+    } catch (e) {
+      throw new acp.RequestError(-32602, e instanceof Error ? e.message : String(e));
     }
-    // A name or marketplace with a dot would be a path of its own in Codex's config.
-    if (sessionPlugins.some((plugin) => /\./.test(`${plugin.name}${plugin.marketplace}`)))
-      throw new RequestError(-32602, "A session plugin's name cannot hold a dot");
-    trusted =
+    if (sessionPlugins.some((p) => /\./.test(`${p.name}${p.marketplace}`)))
+      throw new acp.RequestError(-32602, "A session plugin's name cannot hold a dot");
+    const trusted =
       typeof params._meta?.["cycle/trusted"] === "boolean"
         ? params._meta["cycle/trusted"]
         : undefined;
-    const sessionEnv = config.sessionEnv ?? {};
-    codexConfig = {
+    const envPairs = Object.entries(config.sessionEnv ?? {})
+      .filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k))
+      .map(([k, v]) => [`shell_environment_policy.set.${k}`, v]);
+    let codexConfig: Record<string, unknown> = {
       ...(Object.keys(mcpConfig).length > 0 ? { mcp_servers: mcpConfig } : {}),
-      // The session's variables, for its commands only, one dotted key each: a `shell_environment_policy` table would
-      // replace the person's own (their `inherit`, `set`) for this thread, where a key per variable is merged into it.
-      // Checked with 0.171.0 on thread/start and thread/resume (docs/protocol.md §6 "环境").
-      ...Object.fromEntries(
-        Object.entries(sessionEnv)
-          // A name with a dot would be a path of its own in Codex's config: the daemon sends none, and none is taken.
-          .filter(([name]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
-          .map(([name, value]) => [`shell_environment_policy.set.${name}`, value]),
-      ),
+      ...Object.fromEntries(envPairs),
       ...(trusted !== undefined
         ? { projects: { [params.cwd]: { trust_level: trusted ? "trusted" : "untrusted" } } }
         : {}),
-      // The session plugins, on for this thread only: the daemon keeps them installed and off (CodexPlugins.ensureSession).
-      // One dotted key each, like the variables above: a `plugins` table would replace the person's own for this thread.
       ...Object.fromEntries(
-        sessionPlugins.map((plugin) => [
-          `plugins.${plugin.name}@${plugin.marketplace}.enabled`,
-          true,
-        ]),
+        sessionPlugins.map((p) => [`plugins.${p.name}@${p.marketplace}.enabled`, true]),
       ),
-    };
-    // A session is on Codex's own models or on the owner's, by the model it begins with (a thread stays with the model
-    // provider it began on, and Codex refuses a turn of another).
-    const wanted = params._meta?.[META.model];
-    const chosen = config.providers?.models.find((item) => item.id === wanted);
-    // A session that began on one of the owner's models, whose provider or model is gone, cannot go on under Codex's own
-    // provider: its thread is the gateway's. Said plainly, not resumed as something else.
-    if (resume && chosen === undefined && typeof wanted === "string" && wanted.includes("/"))
-      throw new RequestError(
-        -32602,
-        `This session runs on ${wanted}, which is no longer in your model providers. Add it back to continue it.`,
-      );
-    onProviders = chosen !== undefined;
-    const child = new AppServer(
-      config.providers && chosen
-        ? { ...config, env: { ...config.env, [PROVIDER_TOKEN_ENV]: config.providers.token } }
-        : config,
-      event,
-      (error) => {
-        finish(turn?.cancelled ? "cancelled" : "error", error.message);
-        clearCatalog();
-        // The session cannot go on without it: the adapter ends too, so the daemon starts a new one and resumes.
-        if (session !== undefined && !closing) config.onServerExit?.();
-      },
-      serverRequest,
-    );
-    server = child;
-    // A profile and a `sandbox` on the thread cannot both be (Codex ignores the profile when `sandbox` is given: checked
-    // with 0.166.0 and 0.171.0, `activePermissionProfile` stays null), so every thread has the profile alone and the
-    // sandbox of the workspace modes is whatever sandbox.ts says it is. A turn in Read only or Full access still names
-    // its own sandbox below.
-    codexConfig = {
-      ...codexConfig,
       default_permissions: "cycle",
       permissions: {
         cycle: workspaceProfile({
@@ -756,29 +596,53 @@ export function createAdapter(config: AdapterConfig) {
         }),
       },
     };
-    const { sandbox: _sandbox, ...threadPolicy } = policy(mode);
+    const wanted = params._meta?.[META.model];
+    const chosen = config.providers?.models.find((i) => i.id === wanted);
+    if (resume && !chosen && typeof wanted === "string" && wanted.includes("/"))
+      throw new acp.RequestError(
+        -32602,
+        `This session runs on ${wanted}, which is no longer in your model providers. Add it back to continue it.`,
+      );
+    onProviders = chosen !== undefined;
+    const srvCfg =
+      config.providers && chosen
+        ? { ...config, env: { ...config.env, [Prov.PROVIDER_TOKEN_ENV]: config.providers.token } }
+        : config;
+    const child = new AppServer(
+      srvCfg,
+      event,
+      (err) => {
+        finish(turn?.cancelled ? "cancelled" : "error", err.message);
+        clearCatalog();
+        if (session !== undefined && !closing) config.onServerExit?.();
+      },
+      serverRequest,
+    );
+    server = child;
+    const { sandbox: _s, ...threadPolicy } = Cfg.policy(mode);
     type Thread = { thread: { id: string }; model?: string; reasoningEffort?: string | null };
     try {
       await child.initialize();
       if (onProviders && config.providers) {
-        const bundled = await loadBundledModels({
+        const bundled = await Prov.loadBundledModels({
           codexExecutable: config.codexExecutable,
           env: config.env,
         });
-        const written = await writeProviderCatalog(
-          providerCatalogDocument(config.providers.models, bundled),
+        const written = await Prov.writeProviderCatalog(
+          Prov.providerCatalogDocument(config.providers.models, bundled),
         );
         catalogDir = written.dir;
         codexConfig = {
           ...codexConfig,
-          ...providerThreadConfig(config.providers, written.path),
+          ...Prov.providerThreadConfig(config.providers, written.path),
         };
-        catalog = providerCatalog(config.providers.models);
+        catalog = Prov.providerCatalog(config.providers.models);
       } else {
+        catalog = [];
         try {
           let cursor: string | null = null;
           do {
-            const page: { data: Catalog[number][]; nextCursor: string | null } =
+            const page: { data: Cfg.Catalog[number][]; nextCursor: string | null } =
               await child.request("model/list", { cursor, limit: 100 });
             catalog = [...catalog, ...page.data];
             cursor = page.nextCursor;
@@ -790,8 +654,8 @@ export function createAdapter(config: AdapterConfig) {
       const settings = {
         cwd: params.cwd,
         ...threadPolicy,
-        ...(chosen !== undefined ? { model: chosen.id } : {}),
-        ...(Object.keys(codexConfig).length > 0 ? { config: codexConfig } : {}),
+        ...(chosen ? { model: chosen.id } : {}),
+        config: codexConfig,
         ...(developerInstructions ? { developerInstructions } : {}),
       };
       let result: Thread;
@@ -802,35 +666,35 @@ export function createAdapter(config: AdapterConfig) {
             threadId: resume.sessionId,
             excludeTurns: true,
           });
-        } catch (error) {
+        } catch (err) {
           if (
             resume._meta?.["cycle/hadTurn"] === true ||
-            !(error instanceof CodexRpcError) ||
-            error.code !== -32600 ||
-            error.message !== `no rollout found for thread id ${resume.sessionId}`
+            !(err instanceof RpcError) ||
+            err.code !== -32600 ||
+            err.message !== `no rollout found for thread id ${resume.sessionId}`
           )
-            throw error;
+            throw err;
           result = await child.request<Thread>("thread/start", settings);
         }
       } else result = await child.request<Thread>("thread/start", settings);
-      owner = client;
-      session = result.thread.id;
-      threadModel = result.model;
-      threadEffort = result.reasoningEffort ?? null;
+      [owner, session, threadModel, threadEffort] = [
+        client,
+        result.thread.id,
+        result.model,
+        result.reasoningEffort ?? null,
+      ];
       if (resume)
-        await client.notify(methods.client.session.update, {
+        await client.notify(acp.methods.client.session.update, {
           sessionId: session,
           update: { sessionUpdate: "state_update", state: "idle" },
         });
-      // Codex's skills, as commands once they are listed: the session does not wait on them.
       void loadSkills().then(() => {
         if (skills.length > 0 && session === result.thread.id)
-          notify({ sessionUpdate: "available_commands_update", availableCommands: commands() });
+          emit("available_commands_update", { availableCommands: commands() });
       });
-      // The account's limits as they stand; after that, as each response tells them.
       void child
-        .request<GetAccountRateLimitsResponse>("account/rateLimits/read", {})
-        .then((limits) => tellPlanUsage(limits.rateLimits))
+        .request<W.GetAccountRateLimitsResponse>("account/rateLimits/read", {})
+        .then((l) => tellPlanUsage(l.rateLimits))
         .catch(() => {});
       return {
         sessionId: session,
@@ -840,81 +704,112 @@ export function createAdapter(config: AdapterConfig) {
           ? { _meta: { "cycle/agentSessionId": session } }
           : {}),
       };
-    } catch (error) {
+    } catch (err) {
       child.close();
       clearCatalog();
       server = undefined;
-      throw error;
+      throw err;
     }
-  }
-  const app = agent({ name: "cycle-codex-adapter" })
-    .onRequest(methods.agent.initialize, ({ params }) => {
+  };
+
+  const app = acp
+    .agent({ name: "cycle-codex-adapter" })
+    .onRequest(acp.methods.agent.initialize, ({ params }) => {
       clientCanElicit =
         (params as { capabilities?: { elicitation?: { form?: unknown } } }).capabilities
           ?.elicitation?.form != null;
+      const sCap = {
+        prompt: CODEX_PROMPT_CAPABILITIES,
+        mcp: { http: {}, stdio: {} },
+        additionalDirectories: {},
+        systemPrompt: {},
+      };
       return {
         protocolVersion: 2,
         info: { name: "cycle-codex-adapter", version: "0.0.0" },
-        capabilities: {
-          session: {
-            prompt: CODEX_PROMPT_CAPABILITIES,
-            mcp: { http: {}, stdio: {} },
-            additionalDirectories: {},
-            systemPrompt: {},
-          },
-        },
+        capabilities: { session: sCap },
       };
     })
-    .onRequest(methods.agent.session.new, ({ params, client }) => open(params, client))
-    .onRequest(methods.agent.session.resume, ({ params, client }) => open(params, client, params))
-    .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
+    .onRequest(acp.methods.agent.session.new, ({ params, client }) => open(params, client))
+    .onRequest(acp.methods.agent.session.resume, ({ params, client }) =>
+      open(params, client, params),
+    )
+    .onRequest(acp.methods.agent.session.setConfigOption, ({ params }) => {
       requireSession(params.sessionId);
-      if (params.type !== "id") throw new RequestError(-32602, "Expected an option ID");
+      if (params.type !== "id") throw new acp.RequestError(-32602, "Expected an option ID");
       if (params.configId === "mode") {
-        const choice = modes.find((m) => m.value === params.value);
-        if (!choice) throw new RequestError(-32602, "Unknown permission mode");
+        const choice = Cfg.modes.find((m) => m.value === params.value);
+        if (!choice) throw new acp.RequestError(-32602, "Unknown permission mode");
         mode = choice.value;
       } else if (params.configId === "model") {
         if (typeof params.value !== "string")
-          throw new RequestError(-32602, "Expected a string value");
-        if (params.value !== "default" && !catalog.some((item) => item.model === params.value)) {
-          // The other kind of model is real, but not this session's: its thread began with the other provider.
+          throw new acp.RequestError(-32602, "Expected a string value");
+        if (params.value !== "default" && !catalog.some((i) => i.model === params.value)) {
           if (
-            (config.providers?.models.some((item) => item.id === params.value) ?? false) !==
-            onProviders
+            (config.providers?.models.some((i) => i.id === params.value) ?? false) !== onProviders
           )
-            throw new RequestError(
+            throw new acp.RequestError(
               -32602,
               onProviders
                 ? "This session runs on your own models; start a new session to use Codex's"
                 : "This session runs on Codex's models; start a new session to use your own",
             );
-          throw new RequestError(-32602, "Unknown Codex model");
+          throw new acp.RequestError(-32602, "Unknown Codex model");
         }
         model = params.value;
         if (effort !== "default" && !supports(model, effort)) effort = "default";
       } else if (params.configId === "effort") {
         if (typeof params.value !== "string")
-          throw new RequestError(-32602, "Expected a string value");
+          throw new acp.RequestError(-32602, "Expected a string value");
         if (params.value !== "default" && !supports(model, params.value))
-          throw new RequestError(-32602, "Unknown Codex reasoning effort");
+          throw new acp.RequestError(-32602, "Unknown Codex reasoning effort");
         effort = params.value;
-      } else throw new RequestError(-32602, "Unknown Codex setting");
+      } else throw new acp.RequestError(-32602, "Unknown Codex setting");
       const configOptions = optionsOf();
-      notify({ sessionUpdate: "config_option_update", configOptions });
+      emit("config_option_update", { configOptions });
       return { configOptions };
     })
-    .onRequest(methods.agent.session.prompt, async ({ params }) => {
+    .onRequest(acp.methods.agent.session.prompt, async ({ params }) => {
       const child = requireSession(params.sessionId);
-      if (child.closed) throw new RequestError(-32600, "Codex app-server has exited");
+      if (child.closed) throw new acp.RequestError(-32600, "Codex app-server has exited");
       const compact =
         params._meta?.["cycle/steer"] !== true &&
         params.prompt.length === 1 &&
         params.prompt[0]?.type === "text" &&
         (params.prompt[0] as { text?: unknown }).text === "/compact";
-      const input = compact ? [] : await withSkill(inputOf(params.prompt));
+      let input: W.UserInput[] = [];
+      if (!compact) {
+        const norm = normalizePrompt(params.prompt, CODEX_PROMPT_CAPABILITIES, {
+          limits: false,
+          pdf: false,
+        });
+        if (!norm.ok)
+          throw new acp.RequestError(-32602, describePromptProblem(norm.problem), norm.problem);
+        input = norm.blocks.map((b): W.UserInput => {
+          if (b.type === "image")
+            return { type: "image", url: `data:${b.mimeType};base64,${b.data}` };
+          if (b.type === "link")
+            return { type: "text", text: `${b.name}\n${b.uri}`, text_elements: [] };
+          if (b.type === "file")
+            return { type: "text", text: `${b.uri}\n${b.text}`, text_elements: [] };
+          if (b.type === "pdf") throw new acp.RequestError(-32602, "Codex takes no PDF");
+          return { type: "text", text: b.text, text_elements: [] };
+        });
+        const first = input[0];
+        const m = first?.type === "text" ? /^\/([^\s/]+)(?=\s|$)/.exec(first.text)?.[1] : undefined;
+        if (m && m !== "compact" && first?.type === "text") {
+          if (!skills.length) await skillsLoading;
+          const skill = skills.find((s) => s.enabled && s.name === m);
+          if (skill)
+            input = [
+              { type: "skill", name: skill.name, path: skill.path },
+              { ...first, text: `$${first.text.slice(1)}` },
+              ...input.slice(1),
+            ];
+        }
+      }
       if (params._meta?.["cycle/steer"] === true) {
-        if (!turn?.id) throw new RequestError(-32600, "No Codex turn is running");
+        if (!turn?.id) throw new acp.RequestError(-32600, "No Codex turn is running");
         const messageId = crypto.randomUUID();
         await child.request("turn/steer", {
           threadId: session,
@@ -922,25 +817,17 @@ export function createAdapter(config: AdapterConfig) {
           clientUserMessageId: messageId,
           input,
         });
-        notify({ sessionUpdate: "user_message", messageId, content: params.prompt });
+        emit("user_message", { messageId, content: params.prompt });
         return { messageId };
       }
-      if (turn) throw new RequestError(-32600, "A Codex turn is already running");
-      const messageId = crypto.randomUUID();
-      const active: Turn = {
-        cancelled: false,
-        approvals: new AbortController(),
-        streamed: new Set(),
-        tools: new Set(),
-        compactions: new Set(),
-      };
+      if (turn) throw new acp.RequestError(-32600, "A Codex turn is already running");
+      const [messageId, active] = [crypto.randomUUID(), newTurn()];
       turn = active;
-      notify({ sessionUpdate: "user_message", messageId, content: params.prompt });
-      notify({ sessionUpdate: "state_update", state: "running" });
+      emit("user_message", { messageId, content: params.prompt });
+      emit("state_update", { state: "running" });
       if (compact) {
-        // Codex compacts in a turn of its own: its contextCompaction item and turn/completed end it like any other.
-        void child.request("thread/compact/start", { threadId: session }).catch((error) => {
-          if (turn === active) finish(active.cancelled ? "cancelled" : "error", String(error));
+        void child.request("thread/compact/start", { threadId: session }).catch((e) => {
+          if (turn === active) finish(active.cancelled ? "cancelled" : "error", String(e));
         });
         return { messageId };
       }
@@ -951,23 +838,22 @@ export function createAdapter(config: AdapterConfig) {
           ...turnSettings(),
         })
         .then(({ turn: started }) => {
-          // turn/started may have said it first, and an early cancel has then been sent.
           if (turn !== active || active.id !== undefined) return;
           active.id = started.id;
           if (active.cancelled) interrupt(active);
         })
-        .catch((error) => {
-          if (turn === active) finish(active.cancelled ? "cancelled" : "error", String(error));
+        .catch((e) => {
+          if (turn === active) finish(active.cancelled ? "cancelled" : "error", String(e));
         });
       return { messageId };
     })
-    .onNotification(methods.agent.session.cancel, ({ params }) => {
+    .onNotification(acp.methods.agent.session.cancel, ({ params }) => {
       if (children.has(params.sessionId)) {
         endChildAsks(params.sessionId);
-        const childTurn = childTurns.get(params.sessionId);
-        if (childTurn && server)
+        const ct = childTurns.get(params.sessionId);
+        if (ct && server)
           void server
-            .request("turn/interrupt", { threadId: params.sessionId, turnId: childTurn })
+            .request("turn/interrupt", { threadId: params.sessionId, turnId: ct })
             .catch(() => {});
         return;
       }
@@ -980,17 +866,17 @@ export function createAdapter(config: AdapterConfig) {
       );
       interrupt(turn);
     })
-    .onRequest(methods.agent.session.close, ({ params }) => {
+    .onRequest(acp.methods.agent.session.close, ({ params }) => {
       requireSession(params.sessionId);
       closing = true;
       childApprovals.abort();
       finish("cancelled");
       server?.close();
-      server = undefined;
-      session = undefined;
+      [server, session] = [undefined, undefined];
       clearCatalog();
       return {};
     });
+
   return {
     app,
     close: () => {

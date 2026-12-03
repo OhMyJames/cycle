@@ -1,34 +1,16 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import {
-  type BuiltinBundle,
-  classifyPluginCliError,
-  HarnessPluginError,
-  isJsonObject,
-  PLUGIN_READ_TIMEOUT_MS,
-  PLUGIN_WRITE_TIMEOUT_MS,
-  type PluginFailureReason,
-  type ProviderPlugin,
-  type ProviderServer,
-  type RunPluginCommand,
-  runPluginCli,
-  trimmedText,
-} from "@cycle/harness";
-import type { V1McpServer } from "./mcp.ts";
+import * as H from "@cycle/harness";
+import type { V1McpServer } from "./server.ts";
 
-export type AgyPluginFailureReason = PluginFailureReason;
-export type AgyPluginServer = ProviderServer;
-export type AgyPlugin = ProviderPlugin;
-export type AgyBuiltinBundle = BuiltinBundle;
-export type RunAgyPluginCommand = RunPluginCommand;
+export type AgyPluginFailureReason = H.PluginFailureReason;
+export type AgyPluginServer = H.ProviderServer;
+export type AgyPlugin = H.ProviderPlugin;
+export type AgyBuiltinBundle = H.BuiltinBundle;
+export type RunAgyPluginCommand = H.RunPluginCommand;
+export type AgyPluginSnapshot = { sources: never[]; installed: AgyPlugin[]; available: never[] };
 
-export type AgyPluginSnapshot = {
-  sources: never[];
-  installed: AgyPlugin[];
-  available: never[];
-};
-
-export class AgyPluginError extends HarnessPluginError {
+export class AgyPluginError extends H.HarnessPluginError {
   constructor(reason: AgyPluginFailureReason, detail: string) {
     super(reason, detail, "agy plugin command failed");
     this.name = "AgyPluginError";
@@ -44,289 +26,198 @@ export type AgyPluginsOptions = {
 };
 
 const PLUGIN_ROOT_TOKEN = ["$", "{PLUGIN_ROOT}"].join("");
-const STDIO_LIST_TIMEOUT_MS = 10_000;
-const STDIO_CACHE_TTL_MS = 30_000;
-const stdioServersCache = new Map<string, { at: number; servers: V1McpServer[] }>();
+const stdioCache = new Map<string, { at: number; servers: V1McpServer[] }>();
+const countOf = (v: unknown): number =>
+  Array.isArray(v)
+    ? v.length
+    : typeof v === "number" && Number.isInteger(v) && v >= 0
+      ? v
+      : H.isJsonObject(v)
+        ? Object.keys(v).length
+        : 0;
 
-const countArrayOrNumber = (value: unknown): number => {
-  if (Array.isArray(value)) return value.length;
-  if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
-  if (isJsonObject(value)) return Object.keys(value).length;
-  return 0;
-};
-
-const readJsonFile = (filePath: string): Record<string, unknown> | undefined => {
-  if (!existsSync(filePath)) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-    return isJsonObject(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
-const manifestDescription = (pluginPath: string | undefined): string | undefined => {
-  if (!pluginPath) return undefined;
-  for (const rel of [
-    ".antigravity-plugin/plugin.json",
-    ".gemini-plugin/plugin.json",
-    "plugin.json",
-  ]) {
-    const json = readJsonFile(join(pluginPath, rel));
-    const desc = trimmedText(json?.description);
-    if (desc !== undefined) return desc;
-  }
-  return undefined;
-};
-
-const readDeclaredServerNames = (pluginPath: string | undefined): string[] => {
-  if (!pluginPath) return [];
-  const mcp = readJsonFile(join(pluginPath, "mcp_config.json"));
-  const map = isJsonObject(mcp?.mcpServers) ? mcp.mcpServers : undefined;
-  return map ? Object.keys(map) : [];
-};
-
-const parseInstalledEntry = (raw: unknown): AgyPlugin | undefined => {
-  if (!isJsonObject(raw)) return undefined;
-  const name = trimmedText(raw.name);
+const parseEntry = (raw: unknown): AgyPlugin | undefined => {
+  if (!H.isJsonObject(raw)) return undefined;
+  const name = H.trimmedText(raw.name);
   if (!name) return undefined;
-  const pluginPath = trimmedText(raw.path);
-  const description = trimmedText(raw.description) ?? manifestDescription(pluginPath);
-  const version = trimmedText(raw.version);
-  const sourceId = trimmedText(raw.source) ?? "local";
-  const enabled = raw.enabled === true;
-
-  const declaredServers = readDeclaredServerNames(pluginPath);
-  const jsonServerCount = countArrayOrNumber(raw.mcpServers);
-  const mcpCount = Math.max(declaredServers.length, jsonServerCount);
-
-  const serverNames =
-    declaredServers.length > 0
-      ? declaredServers
-      : Array.isArray(raw.mcpServers)
-        ? raw.mcpServers.filter((s): s is string => typeof s === "string" && s !== "")
-        : isJsonObject(raw.mcpServers)
-          ? Object.keys(raw.mcpServers)
-          : [];
-
-  const servers: AgyPluginServer[] = serverNames.map((serverName) => ({
-    name: serverName,
-    agentName: serverName,
-  }));
-
+  const root = H.trimmedText(raw.path);
+  let description = H.trimmedText(raw.description);
+  if (!description && root) {
+    for (const rel of [
+      ".antigravity-plugin/plugin.json",
+      ".gemini-plugin/plugin.json",
+      "plugin.json",
+    ]) {
+      description = H.trimmedText(H.readJsonObject(join(root, rel))?.description);
+      if (description) break;
+    }
+  }
+  const version = H.trimmedText(raw.version);
+  const mcpMap = root ? H.readJsonObject(join(root, "mcp_config.json"))?.mcpServers : undefined;
+  const declared = H.isJsonObject(mcpMap) ? Object.keys(mcpMap) : [];
+  const names = declared.length
+    ? declared
+    : Array.isArray(raw.mcpServers)
+      ? raw.mcpServers.filter((s): s is string => typeof s === "string" && s !== "")
+      : H.isJsonObject(raw.mcpServers)
+        ? Object.keys(raw.mcpServers)
+        : [];
+  const servers = names.map((s) => ({ name: s, agentName: s }));
   return {
     id: name,
     name,
     ...(description !== undefined ? { description } : {}),
     ...(version !== undefined ? { version } : {}),
-    sourceId,
+    sourceId: H.trimmedText(raw.source) ?? "local",
     installed: true,
-    enabled,
+    enabled: raw.enabled === true,
     scope: "user",
     contents: {
-      skills: countArrayOrNumber(raw.skills),
-      commands: countArrayOrNumber(raw.commands),
-      agents: countArrayOrNumber(raw.agents),
-      hooks: countArrayOrNumber(raw.hooks),
-      mcpServers: mcpCount,
+      skills: countOf(raw.skills),
+      commands: countOf(raw.commands),
+      agents: countOf(raw.agents),
+      hooks: countOf(raw.hooks),
+      mcpServers: Math.max(declared.length, countOf(raw.mcpServers)),
     },
-    ...(servers.length > 0 ? { servers } : {}),
+    ...(servers.length ? { servers } : {}),
   };
 };
 
 const pluginArg = (id: string): string => {
-  if (id.trim() === "" || id.startsWith("-")) {
+  if (!id.trim() || id.startsWith("-"))
     throw new AgyPluginError("not_found", "Not a plugin name or location");
-  }
   return id;
 };
+const unavail =
+  (msg: string) =>
+  (..._args: unknown[]): Promise<never> =>
+    Promise.reject(new AgyPluginError("unavailable", msg));
 
 export class AgyPlugins {
-  readonly #executable: () => string | undefined;
+  readonly #exe: () => string | undefined;
   readonly #env: Record<string, string>;
   readonly #cwd: string;
-  readonly #prepareKeychain: ((home: string) => Promise<void>) | undefined;
+  readonly #prep: ((home: string) => Promise<void>) | undefined;
   readonly #run: RunAgyPluginCommand;
   readonly #useCache: boolean;
 
   constructor(options: AgyPluginsOptions) {
-    this.#executable = options.executable;
+    this.#exe = options.executable;
     this.#env = { ...options.env };
     this.#cwd = options.cwd;
-    this.#prepareKeychain = options.prepareKeychain;
-    this.#run = options.run ?? runPluginCli;
+    this.#prep = options.prepareKeychain;
+    this.#run = options.run ?? H.runPluginCli;
     this.#useCache = options.run === undefined;
   }
 
-  #invalidateCache(): void {
-    const home = this.#env.HOME;
-    if (!home) {
-      stdioServersCache.clear();
-      return;
-    }
-    for (const key of stdioServersCache.keys()) {
-      if (key.startsWith(`${home}\0`)) stdioServersCache.delete(key);
-    }
-  }
-
-  async #exec(args: readonly string[], timeoutMs: number): Promise<string> {
-    const bin = this.#executable();
-    if (!bin) {
-      throw new AgyPluginError("unavailable", "agy is not installed or is below 1.5.10");
-    }
-    mkdirSync(this.#cwd, { recursive: true });
-    if (this.#env.HOME) {
-      mkdirSync(this.#env.HOME, { recursive: true, mode: 0o700 });
-      await this.#prepareKeychain?.(this.#env.HOME);
-    }
-    let result: Awaited<ReturnType<RunAgyPluginCommand>>;
-    try {
-      result = await this.#run([bin, "plugin", ...args], {
-        env: this.#env,
-        cwd: this.#cwd,
-        timeoutMs,
-      });
-    } catch (error) {
-      throw new AgyPluginError(
-        "unavailable",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    if (result.timedOut) {
-      throw new AgyPluginError("timeout", `agy plugin ${args[0] ?? ""} timed out`);
-    }
-    if (result.code !== 0) {
-      const detail = (result.stderr || result.stdout).trim();
-      throw new AgyPluginError(classifyPluginCliError(detail), detail);
-    }
-    return result.stdout;
-  }
+  #exec = (args: readonly string[], timeoutMs: number): Promise<string> =>
+    H.execPluginCli(
+      this.#exe(),
+      args,
+      { env: this.#env, cwd: this.#cwd, timeoutMs, run: this.#run },
+      {
+        agent: "agy",
+        unavail: "agy is not installed or is below 1.5.10",
+        make: (r, d) => new AgyPluginError(r, d),
+        prepare: async () => {
+          if (this.#env.HOME) {
+            mkdirSync(this.#env.HOME, { recursive: true, mode: 0o700 });
+            await this.#prep?.(this.#env.HOME);
+          }
+        },
+      },
+    );
 
   async installed(): Promise<AgyPlugin[]> {
-    const stdout = await this.#exec(["list", "--json"], PLUGIN_READ_TIMEOUT_MS);
-    const trimmed = stdout.trim();
-    if (trimmed === "") return [];
+    const trimmed = (await this.#exec(["list", "--json"], H.PLUGIN_READ_TIMEOUT_MS)).trim();
+    if (!trimmed) return [];
     let parsed: unknown;
     try {
       parsed = JSON.parse(trimmed);
     } catch {
       throw new AgyPluginError("failed", "agy plugin list --json returned invalid JSON");
     }
-    if (!Array.isArray(parsed)) {
+    if (!Array.isArray(parsed))
       throw new AgyPluginError("failed", "agy plugin list --json did not return an array");
-    }
-    return parsed.map(parseInstalledEntry).filter((item): item is AgyPlugin => item !== undefined);
+    return parsed.flatMap((x) => parseEntry(x) ?? []);
   }
 
-  async stdioServers(timeoutMs = STDIO_LIST_TIMEOUT_MS): Promise<V1McpServer[]> {
-    const bin = this.#executable() ?? "";
-    const cacheKey = `${this.#env.HOME ?? ""}\0${bin}`;
-    if (this.#useCache) {
-      const cached = stdioServersCache.get(cacheKey);
-      if (cached !== undefined && Date.now() - cached.at < STDIO_CACHE_TTL_MS) {
-        return cached.servers;
-      }
-    }
-    let stdout: string;
-    try {
-      stdout = await this.#exec(["list", "--json"], timeoutMs);
-    } catch {
-      return [];
-    }
+  async stdioServers(timeoutMs = 10_000): Promise<V1McpServer[]> {
+    const key = `${this.#env.HOME ?? ""}\0${this.#exe() ?? ""}`;
+    const hit = this.#useCache ? stdioCache.get(key) : undefined;
+    if (hit && Date.now() - hit.at < 30_000) return hit.servers;
     let parsed: unknown;
     try {
-      parsed = JSON.parse(stdout.trim());
+      parsed = JSON.parse((await this.#exec(["list", "--json"], timeoutMs)).trim());
     } catch {
       return [];
     }
     if (!Array.isArray(parsed)) return [];
     const out: V1McpServer[] = [];
     for (const raw of parsed) {
-      if (!isJsonObject(raw) || raw.enabled !== true) continue;
-      const plugin = trimmedText(raw.name);
-      const root = trimmedText(raw.path);
-      if (plugin === undefined || root === undefined) continue;
-      const servers = readJsonFile(join(root, "mcp_config.json"))?.mcpServers;
-      if (!isJsonObject(servers)) continue;
+      if (!H.isJsonObject(raw) || raw.enabled !== true) continue;
+      const [plugin, root] = [H.trimmedText(raw.name), H.trimmedText(raw.path)];
+      const servers =
+        plugin && root ? H.readJsonObject(join(root, "mcp_config.json"))?.mcpServers : undefined;
+      if (!plugin || !root || !H.isJsonObject(servers)) continue;
+      const fill = (v: string) => v.replaceAll(PLUGIN_ROOT_TOKEN, root);
+      const scalar = (v: unknown) =>
+        typeof v === "string"
+          ? fill(v)
+          : typeof v === "number" || typeof v === "boolean"
+            ? String(v)
+            : undefined;
       for (const [name, def] of Object.entries(servers)) {
-        if (!isJsonObject(def) || typeof def.command !== "string" || def.command === "") continue;
+        if (!H.isJsonObject(def) || typeof def.command !== "string" || !def.command) continue;
         if (def.type !== undefined && def.type !== "stdio") continue;
-        const fill = (value: string) => value.replaceAll(PLUGIN_ROOT_TOKEN, root);
-        const scalar = (value: unknown): string | undefined =>
-          typeof value === "string"
-            ? fill(value)
-            : typeof value === "number" || typeof value === "boolean"
-              ? String(value)
-              : undefined;
         const args = Array.isArray(def.args) ? def.args.flatMap((a) => scalar(a) ?? []) : [];
-        const env = isJsonObject(def.env)
-          ? Object.entries(def.env).flatMap(([key, value]) => {
-              const filled = scalar(value);
-              return filled === undefined ? [] : [{ name: key, value: filled }];
+        const env = H.isJsonObject(def.env)
+          ? Object.entries(def.env).flatMap(([k, v]) => {
+              const s = scalar(v);
+              return s === undefined ? [] : [{ name: k, value: s }];
             })
           : [];
         out.push({ name: `${plugin}_${name}`, command: fill(def.command), args, env });
       }
     }
-    if (this.#useCache) stdioServersCache.set(cacheKey, { at: Date.now(), servers: out });
+    if (this.#useCache) stdioCache.set(key, { at: Date.now(), servers: out });
     return out;
   }
 
-  async snapshot(): Promise<AgyPluginSnapshot> {
-    const installed = await this.installed();
-    return { sources: [], installed, available: [] };
-  }
+  snapshot = async (): Promise<AgyPluginSnapshot> => ({
+    sources: [],
+    installed: await this.installed(),
+    available: [],
+  });
 
-  async install(id: string): Promise<void> {
+  async #mutate(args: readonly string[], timeoutMs: number): Promise<void> {
     try {
-      await this.#exec(["install", pluginArg(id)], PLUGIN_WRITE_TIMEOUT_MS);
+      await this.#exec(args, timeoutMs);
     } finally {
-      this.#invalidateCache();
+      const home = this.#env.HOME;
+      if (!home) stdioCache.clear();
+      else for (const k of stdioCache.keys()) if (k.startsWith(`${home}\0`)) stdioCache.delete(k);
     }
   }
 
-  async uninstall(id: string): Promise<void> {
-    try {
-      await this.#exec(["uninstall", pluginArg(id)], PLUGIN_WRITE_TIMEOUT_MS);
-    } finally {
-      this.#invalidateCache();
-    }
-  }
-
-  async setEnabled(id: string, enabled: boolean): Promise<void> {
-    try {
-      await this.#exec([enabled ? "enable" : "disable", pluginArg(id)], PLUGIN_READ_TIMEOUT_MS);
-    } finally {
-      this.#invalidateCache();
-    }
-  }
-
-  async update(_id: string): Promise<{ updated: boolean }> {
-    throw new AgyPluginError("unavailable", "agy does not support updating plugins via CLI");
-  }
-
-  async addSource(_location: string): Promise<string> {
-    throw new AgyPluginError("unavailable", "agy does not support managing plugin sources via CLI");
-  }
-
-  async removeSource(_id: string): Promise<void> {
-    throw new AgyPluginError("unavailable", "agy does not support managing plugin sources via CLI");
-  }
-
-  async refreshSource(_id?: string): Promise<void> {
-    throw new AgyPluginError(
-      "unavailable",
-      "agy does not support refreshing plugin sources via CLI",
-    );
-  }
+  install = async (id: string) =>
+    this.#mutate(["install", pluginArg(id)], H.PLUGIN_WRITE_TIMEOUT_MS);
+  uninstall = async (id: string) =>
+    this.#mutate(["uninstall", pluginArg(id)], H.PLUGIN_WRITE_TIMEOUT_MS);
+  setEnabled = async (id: string, on: boolean) =>
+    this.#mutate([on ? "enable" : "disable", pluginArg(id)], H.PLUGIN_READ_TIMEOUT_MS);
+  update = unavail("agy does not support updating plugins via CLI");
+  addSource = unavail("agy does not support managing plugin sources via CLI");
+  removeSource = unavail("agy does not support managing plugin sources via CLI");
+  refreshSource = unavail("agy does not support refreshing plugin sources via CLI");
 
   async ensureBuiltin(bundle: AgyBuiltinBundle): Promise<void> {
     const installed = await this.installed();
-    for (const plugin of bundle.plugins) {
-      const found = installed.find((p) => p.name === plugin.name);
-      if (found !== undefined && found.version === plugin.version) continue;
-      await this.install(plugin.dir);
-      if (found?.enabled === false) await this.setEnabled(plugin.name, false);
+    for (const p of bundle.plugins) {
+      const found = installed.find((x) => x.name === p.name);
+      if (found?.version === p.version) continue;
+      await this.install(p.dir);
+      if (found?.enabled === false) await this.setEnabled(p.name, false);
     }
   }
 }

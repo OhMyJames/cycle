@@ -10,16 +10,15 @@ import { agentSettingsPath } from "./data-dir.ts";
 import { type CycleDb, resolveDb } from "./db.ts";
 import { type Logger, silentLogger } from "./logger.ts";
 
+const ValuesSchema = z.record(z.string(), AgentRuntimeValueSchema);
 const AgentEntrySchema = z.object({
   revision: z.number().int().nonnegative(),
-  values: z.record(z.string(), AgentRuntimeValueSchema),
+  values: ValuesSchema,
 });
-
-const LegacyAgentSettingsSchema = z.object({
+const LegacySchema = z.object({
   version: z.literal(1),
   agents: z.record(z.string(), AgentEntrySchema),
 });
-
 type AgentEntry = z.infer<typeof AgentEntrySchema>;
 
 export const AGENT_SETTINGS_UNREADABLE = "agent-settings.json is unreadable";
@@ -43,66 +42,44 @@ export class AgentSettingsCorruptError extends Error {
 export class AgentSettingsValidationError extends Error {
   readonly field?: string | undefined;
   readonly reason: string;
-  constructor(message: string, options: { field?: string; reason: string }) {
+  constructor(message: string, opts: { field?: string; reason: string }) {
     super(message);
     this.name = "AgentSettingsValidationError";
-    this.field = options.field;
-    this.reason = options.reason;
+    this.field = opts.field;
+    this.reason = opts.reason;
   }
 }
+
+const valErr = (msg: string, field: string, reason: string) =>
+  new AgentSettingsValidationError(msg, { field, reason });
 
 export const validateRuntimePatch = (
   schema: Record<string, RuntimeProperty>,
   patch: Record<string, AgentRuntimePatchValue>,
 ): Record<string, AgentRuntimePatchValue> => {
-  for (const [key, value] of Object.entries(patch)) {
-    if (!Object.hasOwn(schema, key)) {
-      throw new AgentSettingsValidationError(`Unknown runtime setting: ${key}`, {
-        field: key,
-        reason: "unknown_field",
-      });
-    }
-    if (value === null) continue;
-    const prop = schema[key] as RuntimeProperty;
-    if (prop.type === "boolean") {
-      if (typeof value !== "boolean") {
-        throw new AgentSettingsValidationError(`Expected boolean for ${key}`, {
-          field: key,
-          reason: "invalid_type",
-        });
-      }
-    } else if (prop.type === "integer") {
-      if (typeof value !== "number" || !Number.isInteger(value)) {
-        throw new AgentSettingsValidationError(`Expected integer for ${key}`, {
-          field: key,
-          reason: "invalid_type",
-        });
-      }
-      if (value < prop.minimum || value > prop.maximum) {
-        throw new AgentSettingsValidationError(
-          `Value for ${key} must be between ${prop.minimum} and ${prop.maximum}`,
-          { field: key, reason: "out_of_range" },
+  for (const [key, val] of Object.entries(patch)) {
+    if (!Object.hasOwn(schema, key))
+      throw valErr(`Unknown runtime setting: ${key}`, key, "unknown_field");
+    if (val === null) continue;
+    const p = schema[key] as RuntimeProperty;
+    if (p.type === "boolean") {
+      if (typeof val !== "boolean")
+        throw valErr(`Expected boolean for ${key}`, key, "invalid_type");
+    } else if (p.type === "integer") {
+      if (typeof val !== "number" || !Number.isInteger(val))
+        throw valErr(`Expected integer for ${key}`, key, "invalid_type");
+      if (val < p.minimum || val > p.maximum)
+        throw valErr(
+          `Value for ${key} must be between ${p.minimum} and ${p.maximum}`,
+          key,
+          "out_of_range",
         );
-      }
-      if (prop.multipleOf !== undefined && value % prop.multipleOf !== 0) {
-        throw new AgentSettingsValidationError(
-          `Value for ${key} must be a multiple of ${prop.multipleOf}`,
-          { field: key, reason: "invalid_step" },
-        );
-      }
-    } else if (prop.type === "string") {
-      if (typeof value !== "string") {
-        throw new AgentSettingsValidationError(`Expected string for ${key}`, {
-          field: key,
-          reason: "invalid_type",
-        });
-      }
-      if (!prop.oneOf.some((c) => c.const === value)) {
-        throw new AgentSettingsValidationError(`Unsupported choice for ${key}`, {
-          field: key,
-          reason: "invalid_choice",
-        });
-      }
+      if (p.multipleOf !== undefined && val % p.multipleOf !== 0)
+        throw valErr(`Value for ${key} must be a multiple of ${p.multipleOf}`, key, "invalid_step");
+    } else if (p.type === "string") {
+      if (typeof val !== "string") throw valErr(`Expected string for ${key}`, key, "invalid_type");
+      if (!p.oneOf.some((c) => c.const === val))
+        throw valErr(`Unsupported choice for ${key}`, key, "invalid_choice");
     }
   }
   return patch;
@@ -124,14 +101,15 @@ export class AgentSettings {
     this.#reload();
   }
 
-  static async load(
+  static load = async (
     dbOrPath: CycleDb | string,
     log: Logger = silentLogger,
-  ): Promise<AgentSettings> {
-    const legacy =
-      typeof dbOrPath === "string" && dbOrPath.endsWith(".json") ? dbOrPath : undefined;
-    return new AgentSettings(resolveDb(dbOrPath).db, log, legacy);
-  }
+  ): Promise<AgentSettings> =>
+    new AgentSettings(
+      resolveDb(dbOrPath).db,
+      log,
+      typeof dbOrPath === "string" && dbOrPath.endsWith(".json") ? dbOrPath : undefined,
+    );
 
   useSchemas(schemas: Record<string, Record<string, RuntimeProperty>>): void {
     this.#schemas = new Map(Object.entries(schemas));
@@ -144,31 +122,26 @@ export class AgentSettings {
   }
 
   #recheck(): void {
-    if (this.#unreadable || (this.#legacyPath !== undefined && existsSync(this.#legacyPath))) {
+    if (this.#unreadable || (this.#legacyPath !== undefined && existsSync(this.#legacyPath)))
       this.#reload();
-    }
   }
 
   #reload(): void {
     if (this.#legacyPath !== undefined && existsSync(this.#legacyPath)) {
       try {
-        const parsed = LegacyAgentSettingsSchema.parse(
-          JSON.parse(readFileSync(this.#legacyPath, "utf8")),
-        );
+        const parsed = LegacySchema.parse(JSON.parse(readFileSync(this.#legacyPath, "utf8")));
         this.#db.transaction(() => {
-          for (const [agent, entry] of Object.entries(parsed.agents)) {
-            this.#db.kvSet("agent_settings", agent, JSON.stringify(entry.values), entry.revision);
-          }
+          for (const [agent, e] of Object.entries(parsed.agents))
+            this.#db.kvSet("agent_settings", agent, JSON.stringify(e.values), e.revision);
         });
         try {
           unlinkSync(this.#legacyPath);
         } catch {}
-      } catch (error) {
-        if (!this.#unreadable) {
+      } catch (e) {
+        if (!this.#unreadable)
           this.#log.error("agent_settings_unreadable", {
-            error: error instanceof Error ? error.message : String(error),
+            error: e instanceof Error ? e.message : String(e),
           });
-        }
         this.#unreadable = true;
         this.#agents = new Map();
         return;
@@ -177,12 +150,12 @@ export class AgentSettings {
     if (this.#unreadable) this.#log.info("agent_settings_readable_again");
     this.#unreadable = false;
     const loaded = new Map<string, AgentEntry>();
-    for (const row of this.#db.kvList("agent_settings")) {
+    for (const r of this.#db.kvList("agent_settings")) {
       try {
-        const values = z
-          .record(z.string(), AgentRuntimeValueSchema)
-          .parse(JSON.parse(row.valueJson));
-        loaded.set(row.key, { revision: row.revision, values });
+        loaded.set(r.key, {
+          revision: r.revision,
+          values: ValuesSchema.parse(JSON.parse(r.valueJson)),
+        });
       } catch {}
     }
     this.#agents = this.#validated(loaded);
@@ -190,26 +163,27 @@ export class AgentSettings {
 
   #validated(agents: Map<string, AgentEntry>): Map<string, AgentEntry> {
     const out = new Map<string, AgentEntry>();
-    for (const [agent, entry] of agents) {
+    for (const [agent, e] of agents) {
       const schema = this.#schemas.get(agent);
-      if (schema === undefined) {
-        out.set(agent, entry);
+      if (!schema) {
+        out.set(agent, e);
         continue;
       }
       const values: Record<string, AgentRuntimeValue> = {};
-      for (const [key, value] of Object.entries(entry.values)) {
+      for (const [k, v] of Object.entries(e.values)) {
         try {
-          validateRuntimePatch(schema, { [key]: value });
-          values[key] = value;
-        } catch (error) {
+          validateRuntimePatch(schema, { [k]: v });
+          values[k] = v;
+        } catch (err) {
+          const reason = err instanceof AgentSettingsValidationError ? err.reason : "invalid";
           this.#log.warn("agent_settings_value_dropped", {
             agent,
-            field: Object.hasOwn(schema, key) ? key : "unknown",
-            reason: error instanceof AgentSettingsValidationError ? error.reason : "invalid",
+            field: Object.hasOwn(schema, k) ? k : "unknown",
+            reason,
           });
         }
       }
-      out.set(agent, { revision: entry.revision, values });
+      out.set(agent, { revision: e.revision, values });
     }
     return out;
   }
@@ -228,28 +202,20 @@ export class AgentSettings {
     agent: string,
     defaults: T,
     configValues: Partial<T>,
-  ): { values: T; overrides: string[]; revision: number } {
+  ) {
     this.#recheck();
     const entry = this.#agents.get(agent);
     const merged: Record<string, AgentRuntimeValue> = { ...defaults };
-    for (const [k, v] of Object.entries(configValues)) {
-      if (v !== undefined) merged[k] = v;
-    }
+    for (const [k, v] of Object.entries(configValues)) if (v !== undefined) merged[k] = v;
     const overrides: string[] = [];
-    if (entry !== undefined) {
-      for (const [k, v] of Object.entries(entry.values)) {
-        if (Object.hasOwn(defaults, k) && typeof v === typeof defaults[k]) {
-          merged[k] = v;
-          overrides.push(k);
-        }
+    for (const [k, v] of Object.entries(entry?.values ?? {})) {
+      if (Object.hasOwn(defaults, k) && typeof v === typeof defaults[k]) {
+        merged[k] = v;
+        overrides.push(k);
       }
     }
     overrides.sort();
-    return {
-      values: merged as T,
-      overrides,
-      revision: entry?.revision ?? 0,
-    };
+    return { values: merged as T, overrides, revision: entry?.revision ?? 0 };
   }
 
   async patch(
@@ -257,22 +223,20 @@ export class AgentSettings {
     patch: Record<string, AgentRuntimePatchValue>,
     expectedRevision: number,
     schema: Record<string, RuntimeProperty>,
-  ): Promise<{ overrides: Record<string, AgentRuntimeValue>; revision: number }> {
+  ) {
     this.#recheck();
     if (this.#unreadable) throw new AgentSettingsCorruptError();
-    const current = this.#agents.get(agent) ?? { revision: 0, values: {} };
-    if (expectedRevision !== current.revision) {
-      throw new AgentSettingsConflictError(agent, expectedRevision, current.revision);
-    }
+    const cur = this.#agents.get(agent) ?? { revision: 0, values: {} };
+    if (expectedRevision !== cur.revision)
+      throw new AgentSettingsConflictError(agent, expectedRevision, cur.revision);
     validateRuntimePatch(schema, patch);
-    const nextValues: Record<string, AgentRuntimeValue> = { ...current.values };
-    for (const [key, value] of Object.entries(patch)) {
-      if (value === null) delete nextValues[key];
-      else nextValues[key] = value;
-    }
-    const nextRevision = current.revision + 1;
-    this.#db.kvSet("agent_settings", agent, JSON.stringify(nextValues), nextRevision);
-    this.#agents.set(agent, { revision: nextRevision, values: nextValues });
-    return { overrides: { ...nextValues }, revision: nextRevision };
+    const nextValues: Record<string, AgentRuntimeValue> = { ...cur.values };
+    for (const [k, v] of Object.entries(patch))
+      if (v === null) delete nextValues[k];
+      else nextValues[k] = v;
+    const revision = cur.revision + 1;
+    this.#db.kvSet("agent_settings", agent, JSON.stringify(nextValues), revision);
+    this.#agents.set(agent, { revision, values: nextValues });
+    return { overrides: { ...nextValues }, revision };
   }
 }

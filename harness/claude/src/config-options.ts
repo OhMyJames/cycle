@@ -1,19 +1,13 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/experimental/v2";
 import type { EffortLevel, ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 
-/** What a session has chosen, from which its configuration options are told (docs/protocol.md §10). */
 export type Choices = {
   model: string | undefined;
   effort: EffortLevel | undefined;
   mode: PermissionMode;
-  /** The advisor model (`advisorModel`), or none. */
   advisor: AdvisorModel | undefined;
 };
 
-/**
- * The models offered. Aliases: Claude Code resolves them to whatever is current. The daemon's `configSchema` is built
- * from this list too. "Default model", not "Default": the name is shown alone, beside the message box.
- */
 export const CLAUDE_MODELS: readonly { value: string; name: string; description?: string }[] = [
   {
     value: "default",
@@ -37,11 +31,6 @@ export const CLAUDE_MODELS: readonly { value: string; name: string; description?
   },
 ];
 
-/**
- * Reasoning effort levels supported by the Claude Agent SDK (`EffortLevel`), plus `default` which leaves the
- * model's own default in force. Applied via `options.effort` on process start and `applyFlagSettings({ effortLevel })`
- * on a live process (`null` clears the override).
- */
 export const CLAUDE_EFFORT_LEVELS = [
   {
     value: "default",
@@ -78,11 +67,6 @@ export const CLAUDE_EFFORT_LEVELS = [
 export type EffortOption = (typeof CLAUDE_EFFORT_LEVELS)[number]["value"];
 export const DEFAULT_EFFORT_LEVEL: EffortOption = "default";
 
-/**
- * Who Claude may consult at hard moments: the advisor tool (`advisorModel`), a stronger model the API runs for it. Aliases,
- * which Claude Code resolves to what is current. It has no effort of its own. An advisor that ranks below the session's
- * model is not attached by Claude Code (a Fable session takes only a Fable advisor): the choice stays, and does nothing.
- */
 export const CLAUDE_ADVISORS = [
   {
     value: "off",
@@ -110,12 +94,6 @@ export type AdvisorOption = (typeof CLAUDE_ADVISORS)[number]["value"];
 export type AdvisorModel = Exclude<AdvisorOption, "off">;
 export const ADVISOR_OPTIONS: readonly string[] = CLAUDE_ADVISORS.map((a) => a.value);
 
-/**
- * Every permission mode the SDK has, with what a person needs to choose one, the suggested one first. The values are the
- * SDK's own and are what is stored, so they are never renamed; only `name` and `description` are
- * ours. The daemon's `configSchema` is built from this list too, so the two always agree. The
- * suggested one carries `META.recommended` of `@cycle/protocol` in its `_meta`.
- */
 export const CLAUDE_PERMISSION_MODES = [
   {
     value: "auto",
@@ -152,7 +130,6 @@ export const CLAUDE_PERMISSION_MODES = [
 ] as const;
 
 export type PermissionMode = (typeof CLAUDE_PERMISSION_MODES)[number]["value"];
-/** What a new session starts in, and what is offered as the one to use. */
 export const DEFAULT_PERMISSION_MODE: PermissionMode = "auto";
 export const PERMISSION_MODES: readonly string[] = CLAUDE_PERMISSION_MODES.map((m) => m.value);
 
@@ -162,7 +139,6 @@ const DEFAULT_MODEL_OPTION = {
   description: "Uses your Claude Code default.",
 } as const;
 
-/** Matches the active model value (or default) against the SDK's discovered `ModelInfo` entries. */
 const findModelInfo = (
   models: readonly ModelInfo[] | undefined,
   current: string | undefined,
@@ -172,32 +148,21 @@ const findModelInfo = (
   return models.find((m) => m.value === target || m.resolvedModel === target);
 };
 
-/**
- * What a discovered model is called: its alias name with the version Claude Code gives first in the description
- * ("Opus 5.5 · Best for …" → "Opus 5.5"), so the list says which model each name is today.
- */
 const versionedName = (m: ModelInfo): string => {
   const name = m.displayName || m.value;
   const lead = m.description?.split(" · ")[0]?.trim();
-  // Only the name and a version ("Opus 5.5"), never a phrase that happens to start with the name.
   return lead?.toLowerCase().startsWith(`${name.toLowerCase()} `) &&
     /^\d+(\.\d+)*$/.test(lead.slice(name.length + 1))
     ? lead
     : name;
 };
 
-/** The rows that are the model `default` stands for, when the SDK says so (`resolvedModel`). */
 const aliasesOfDefault = (models: readonly ModelInfo[]): readonly ModelInfo[] => {
   const fallback = models.find((m) => m.value === "default");
   if (fallback?.resolvedModel === undefined) return [];
   return models.filter((m) => m.value !== "default" && m.resolvedModel === fallback.resolvedModel);
 };
 
-/**
- * The list as offered: `default` is not an option of its own but the model it stands for, "Opus 5.5 (default)", with the
- * rows it duplicates folded into it. A session pinned to one of those rows keeps it, so the pin is seen and `default`
- * can still be chosen. When the SDK does not say which model `default` is, it keeps a row of its own.
- */
 const discoveredModelOptions = (models: readonly ModelInfo[], pinned: string | undefined) => {
   const aliases = aliasesOfDefault(models);
   const row = (m: ModelInfo) => {
@@ -251,13 +216,8 @@ const modelOptions = (
   return [...base, { value: session.model, name: session.model, _meta: { "cycle/custom": true } }];
 };
 
-/** `_meta` key on a model choice: the effort levels it takes (docs/protocol.md §10). Same as `META.efforts`. */
 export const EFFORTS_META = "cycle/efforts";
 
-/**
- * The effort levels a model takes, as the SDK says: `[]` when it takes none, `undefined` when it does not say.
- * Only levels Cycle knows, in Cycle's order.
- */
 const effortLevelsOf = (model: ModelInfo): string[] | undefined => {
   if (model.supportsEffort === false) return [];
   if (!Array.isArray(model.supportedEffortLevels) || model.supportedEffortLevels.length === 0)
@@ -266,14 +226,12 @@ const effortLevelsOf = (model: ModelInfo): string[] | undefined => {
   const known = CLAUDE_EFFORT_LEVELS.filter(
     (e) => e.value !== DEFAULT_EFFORT_LEVEL && allowed.has(e.value),
   ).map((e) => e.value);
-  // Levels it takes, none of them ones Cycle knows (a newer SDK): not "none", but not known.
   return known.length > 0 ? known : undefined;
 };
 
 export const effortOptions = (session: Choices, discovered: readonly ModelInfo[] | undefined) => {
   const matched = findModelInfo(discovered, session.model);
   const levels = matched === undefined ? undefined : effortLevelsOf(matched);
-  // Not known: every level, and the SDK decides (docs/protocol.md §10).
   if (levels === undefined) return CLAUDE_EFFORT_LEVELS.map((e) => ({ ...e }));
   const allowed = new Set(levels);
   return CLAUDE_EFFORT_LEVELS.filter(
@@ -281,7 +239,6 @@ export const effortOptions = (session: Choices, discovered: readonly ModelInfo[]
   ).map((e) => ({ ...e }));
 };
 
-/** Validates and deduplicates model entries reported by the SDK. */
 export const sanitizeModels = (models: unknown): ModelInfo[] | undefined => {
   if (!Array.isArray(models) || models.length === 0) return undefined;
   const seen = new Set<string>();

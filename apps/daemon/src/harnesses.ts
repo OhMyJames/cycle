@@ -27,7 +27,13 @@ export const agentsFor =
         ...(self !== undefined ? { self } : {}),
         agentSettings,
         providers,
-        protectedFiles: () => agentProtectedFiles(dataDir, config.executor),
+        protectedFiles: () =>
+          agentProtectedFiles(
+            dataDir,
+            config.executor?.tokenFile !== undefined
+              ? { tokenFile: config.executor.tokenFile }
+              : undefined,
+          ),
         hasSecrets: () => hasSecrets(dataDir) || config.executor !== undefined,
         ...(log !== undefined ? { log } : {}),
       }),

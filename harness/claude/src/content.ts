@@ -1,7 +1,6 @@
 import { type ContentBlock, RequestError } from "@agentclientprotocol/sdk/experimental/v2";
 import { describePromptProblem, normalizePrompt } from "@cycle/protocol";
 
-/** What the Claude SDK takes as the content of a user message. */
 export type SdkContent =
   | { type: "text"; text: string }
   | { type: "image"; source: { type: "base64"; media_type: string; data: string } }
@@ -11,7 +10,6 @@ export type SdkContent =
       title?: string;
     };
 
-/** A value in a quoted attribute: it cannot end the quote or the tag. */
 const attribute = (value: string): string =>
   value
     .replaceAll("&", "&amp;")
@@ -19,10 +17,8 @@ const attribute = (value: string): string =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 
-/** A file's text cannot close the tag it is in: a `</file` inside it is written `<\/file`. */
 const closing = (text: string): string => text.replace(/<\/file/gi, "<\\/file");
 
-/** What Claude takes in a prompt beyond text and links. */
 export const CLAUDE_PROMPT_CAPABILITIES = { image: {}, embeddedContext: {} } as const;
 
 export const toSdkContent = (blocks: readonly ContentBlock[]): string | SdkContent[] => {
@@ -60,7 +56,6 @@ export const toSdkContent = (blocks: readonly ContentBlock[]): string | SdkConte
         title: block.uri,
       });
     } else {
-      // Every kind of block is carried: a new one is a type error here, not one sent as something else.
       const unknown: never = block;
       throw new RequestError(-32602, "Unsupported content block", { block: unknown });
     }

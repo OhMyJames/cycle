@@ -3,12 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { type Analytics, createAnalytics, noAnalytics, type Sink } from "@cycle/analytics";
 
-export type AnalyticsRecord = {
-  id: string;
-  enabled: boolean;
-  noticed: boolean;
-};
-
+export type AnalyticsRecord = { id: string; enabled: boolean; noticed: boolean };
 export type AnalyticsStore = {
   load(): Promise<{ record: AnalyticsRecord; first: boolean }>;
   save(record: AnalyticsRecord): Promise<void>;
@@ -16,43 +11,37 @@ export type AnalyticsStore = {
 
 export const fileAnalyticsStore = (path: string): AnalyticsStore => {
   let saving: Promise<void> = Promise.resolve();
-  const write = async (record: AnalyticsRecord): Promise<void> => {
+  const write = async (r: AnalyticsRecord): Promise<void> => {
     await mkdir(dirname(path), { recursive: true });
-    const temporary = `${path}.${process.pid}.tmp`;
-    await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`);
-    await rename(temporary, path);
+    const tmp = `${path}.${process.pid}.tmp`;
+    await writeFile(tmp, `${JSON.stringify(r, null, 2)}\n`);
+    await rename(tmp, path);
   };
   return {
     async load() {
       try {
-        const parsed = JSON.parse(await readFile(path, "utf8")) as Partial<AnalyticsRecord>;
-        if (typeof parsed.id === "string" && parsed.id !== "") {
+        const p = JSON.parse(await readFile(path, "utf8")) as Partial<AnalyticsRecord>;
+        if (typeof p.id === "string" && p.id !== "")
           return {
             first: false,
-            record: {
-              id: parsed.id,
-              enabled: parsed.enabled !== false,
-              noticed: parsed.noticed === true,
-            },
+            record: { id: p.id, enabled: p.enabled !== false, noticed: p.noticed === true },
           };
-        }
       } catch {}
       return { first: true, record: { id: randomUUID(), enabled: true, noticed: false } };
     },
-    save(record) {
-      const done = saving.then(
-        () => write(record),
-        () => write(record),
+    save(r) {
+      saving = saving.then(
+        () => write(r),
+        () => write(r),
       );
-      saving = done;
-      return done;
+      return saving;
     },
   };
 };
 
 export const optedOutByEnvironment = (env: Record<string, string | undefined>): boolean => {
   const dnt = env.DO_NOT_TRACK?.trim().toLowerCase();
-  if (dnt !== undefined && dnt !== "" && dnt !== "0" && dnt !== "false") return true;
+  if (dnt && dnt !== "0" && dnt !== "false") return true;
   const own = env.CYCLE_ANALYTICS?.trim().toLowerCase();
   return own === "off" || own === "0" || own === "false";
 };
@@ -65,18 +54,13 @@ export const projectOf = (
 ): PosthogProject | undefined => {
   const key =
     env.CYCLE_POSTHOG_KEY || (typeof build?.posthogKey === "string" ? build.posthogKey : "");
-  if (key === "") return undefined;
+  if (!key) return undefined;
   const host =
     env.CYCLE_POSTHOG_HOST || (typeof build?.posthogHost === "string" ? build.posthogHost : "");
-  return { key, ...(host !== "" ? { host } : {}) };
+  return { key, ...(host ? { host } : {}) };
 };
 
-export type AnalyticsStatus = {
-  available: boolean;
-  enabled: boolean;
-  noticed: boolean;
-};
-
+export type AnalyticsStatus = { available: boolean; enabled: boolean; noticed: boolean };
 export type AnalyticsControl = {
   analytics: Analytics;
   first: boolean;
@@ -84,29 +68,27 @@ export type AnalyticsControl = {
   set(enabled: boolean): Promise<AnalyticsStatus>;
 };
 
-export const startAnalytics = async (options: {
+export const startAnalytics = async (o: {
   store: AnalyticsStore;
   sink: (() => Sink) | undefined;
   context: { app_version: string; platform: string; arch: string };
   onDrop?: (name: string, reason: string) => void;
 }): Promise<AnalyticsControl> => {
-  const { record: loaded, first } = await options.store.load();
+  const { record: loaded, first } = await o.store.load();
   let record = loaded;
-  if (first) await options.store.save(record).catch(() => undefined);
-  const make = options.sink;
-  const analytics =
-    make === undefined
-      ? noAnalytics
-      : createAnalytics({
-          sink: make(),
-          distinctId: record.id,
-          enabled: record.enabled,
-          held: !record.noticed,
-          context: options.context,
-          sessionId: randomUUID(),
-          ...(options.onDrop !== undefined ? { onDrop: options.onDrop } : {}),
-        });
-  const available = make !== undefined;
+  if (first) await o.store.save(record).catch(() => undefined);
+  const available = o.sink !== undefined;
+  const analytics = o.sink
+    ? createAnalytics({
+        sink: o.sink(),
+        distinctId: record.id,
+        enabled: record.enabled,
+        held: !record.noticed,
+        context: o.context,
+        sessionId: randomUUID(),
+        ...(o.onDrop ? { onDrop: o.onDrop } : {}),
+      })
+    : noAnalytics;
   const status = (): AnalyticsStatus => ({
     available,
     enabled: available && record.enabled,
@@ -118,7 +100,7 @@ export const startAnalytics = async (options: {
     status,
     async set(enabled) {
       const next = { ...record, enabled, noticed: true };
-      await options.store.save(next);
+      await o.store.save(next);
       const wasHeld = !record.noticed;
       record = next;
       if (available) {
@@ -137,9 +119,10 @@ export const startAnalytics = async (options: {
   };
 };
 
+const OFF: AnalyticsStatus = { available: false, enabled: false, noticed: true };
 export const offAnalytics: AnalyticsControl = {
   analytics: noAnalytics,
   first: false,
-  status: () => ({ available: false, enabled: false, noticed: true }),
-  set: async () => ({ available: false, enabled: false, noticed: true }),
+  status: () => ({ ...OFF }),
+  set: async () => ({ ...OFF }),
 };

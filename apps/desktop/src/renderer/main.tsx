@@ -13,19 +13,16 @@ declare global {
 
 const { bridge, missing } = completeBridge(window.cycle);
 if (missing.length > 0) console.info(`[interface] this app lacks ${missing.join(", ")}`);
-
 document.documentElement.dataset.platform = /Mac/.test(navigator.userAgent) ? "darwin" : "other";
 
 function Booted() {
-  useEffect(() => {
-    void bridge.interfaceBooted().catch(() => undefined);
-  }, []);
+  useEffect(() => void bridge.interfaceBooted().catch(() => undefined), []);
   return null;
 }
 
 const store = new AppStore(bridge);
 const root = document.getElementById("root");
-if (root === null) throw new Error("no #root");
+if (!root) throw new Error("no #root");
 createRoot(root).render(
   <StoreProvider store={store}>
     <App />

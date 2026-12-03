@@ -1,35 +1,21 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk/experimental/v2";
 import type { SessionRow } from "@cycle/client";
-import {
-  type Attention,
-  applyUpdates,
-  attentionOf,
-  emptyConversation,
-  type SessionEnvironmentSummary,
-  type SessionOrigin,
-  type SessionSnapshot,
-  type SessionSummary,
-  type WorktreeSummary,
-} from "@cycle/ui";
+import * as U from "@cycle/ui";
 import type { Pending, PendingStore } from "./pending.ts";
 import type { Connection, Runtime } from "./runtime.ts";
 
 export type AttentionNotice = {
   locationId: string;
   locationName: string;
-  session: SessionSummary;
-  kind: Attention;
+  session: U.SessionSummary;
+  kind: U.Attention;
 };
-
 export type AttentionRound = { locationId: string; notices: AttentionNotice[] };
-
 export type AttentionSink = {
   notify: (round: AttentionRound) => void;
   dismiss: (locationId: string, sessionIds: string[]) => void;
 };
-
 export type WatchedEntry = { update: SessionUpdate; at?: number };
-
 export type Watched = {
   entries: WatchedEntry[];
   replaying: boolean;
@@ -46,84 +32,52 @@ export const emptyWatched = (): Watched => ({
   codeModeCalls: new Set(),
 });
 
-type ChunkDescriptor = {
-  key: string;
-  text: string;
-  build: (text: string) => SessionUpdate;
-};
+type ChunkDesc = { key: string; text: string; build: (text: string) => SessionUpdate };
+const MSG_CHUNKS = new Set(["agent_message_chunk", "agent_thought_chunk", "user_message_chunk"]);
+const ORIGIN_ROLES = new Set(
+  "dev qa review research research_qa triage shape shape_qa graph_planner operator".split(" "),
+);
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const isTextObj = (v: unknown): v is { type: "text"; text: string } =>
+  isObj(v) && v.type === "text" && typeof v.text === "string" && Object.keys(v).length === 2;
+const strArr = (v: unknown) =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+const opt = <K extends string, V>(k: K, v: V | undefined) =>
+  v !== undefined ? ({ [k]: v } as { [P in K]: V }) : ({} as Record<never, never>);
 
-const MESSAGE_CHUNKS = new Set([
-  "agent_message_chunk",
-  "agent_thought_chunk",
-  "user_message_chunk",
-]);
-
-const chunkOf = (update: unknown): ChunkDescriptor | undefined => {
-  if (typeof update !== "object" || update === null) return undefined;
-  const u = update as Record<string, unknown>;
+const chunkOf = (u: unknown): ChunkDesc | undefined => {
+  if (!isObj(u) || typeof u.sessionUpdate !== "string" || Object.keys(u).length !== 3)
+    return undefined;
   const kind = u.sessionUpdate;
-  if (typeof kind !== "string") return undefined;
-  if (MESSAGE_CHUNKS.has(kind) && typeof u.messageId === "string" && Object.keys(u).length === 3) {
-    const c = u.content as Record<string, unknown> | null | undefined;
-    if (
-      typeof c === "object" &&
-      c !== null &&
-      !Array.isArray(c) &&
-      c.type === "text" &&
-      typeof c.text === "string" &&
-      Object.keys(c).length === 2
-    ) {
-      const messageId = u.messageId;
-      return {
-        key: `${kind}:${messageId}`,
-        text: c.text,
-        build: (text) =>
-          ({ sessionUpdate: kind, messageId, content: { type: "text", text } }) as SessionUpdate,
-      };
-    }
-    return undefined;
+  if (MSG_CHUNKS.has(kind) && typeof u.messageId === "string" && isTextObj(u.content)) {
+    const messageId = u.messageId;
+    return {
+      key: `${kind}:${messageId}`,
+      text: u.content.text,
+      build: (text) =>
+        ({ sessionUpdate: kind, messageId, content: { type: "text", text } }) as SessionUpdate,
+    };
   }
-  if (
-    kind === "tool_call_content_chunk" &&
-    typeof u.toolCallId === "string" &&
-    Object.keys(u).length === 3
-  ) {
-    const outer = u.content as Record<string, unknown> | null | undefined;
-    const inner =
-      typeof outer === "object" && outer !== null && !Array.isArray(outer)
-        ? (outer.content as Record<string, unknown> | null | undefined)
-        : undefined;
-    if (
-      outer?.type === "content" &&
-      Object.keys(outer).length === 2 &&
-      typeof inner === "object" &&
-      inner !== null &&
-      !Array.isArray(inner) &&
-      inner.type === "text" &&
-      typeof inner.text === "string" &&
-      Object.keys(inner).length === 2
-    ) {
-      const toolCallId = u.toolCallId;
-      return {
-        key: `tool:${toolCallId}`,
-        text: inner.text,
-        build: (text) =>
-          ({
-            sessionUpdate: "tool_call_content_chunk",
-            toolCallId,
-            content: { type: "content", content: { type: "text", text } },
-          }) as SessionUpdate,
-      };
-    }
-    return undefined;
+  if (kind === "tool_call_content_chunk" && typeof u.toolCallId === "string") {
+    const o = u.content;
+    if (!isObj(o) || o.type !== "content" || Object.keys(o).length !== 2 || !isTextObj(o.content))
+      return undefined;
+    const toolCallId = u.toolCallId;
+    return {
+      key: `tool:${toolCallId}`,
+      text: o.content.text,
+      build: (text) =>
+        ({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId,
+          content: { type: "content", content: { type: "text", text } },
+        }) as SessionUpdate,
+    };
   }
-  if (
-    kind === "_cycle/child_update" &&
-    typeof u.childId === "string" &&
-    Object.keys(u).length === 3
-  ) {
+  if (kind === "_cycle/child_update" && typeof u.childId === "string") {
     const nested = chunkOf(u.update);
-    if (nested === undefined) return undefined;
+    if (!nested) return undefined;
     const childId = u.childId;
     return {
       key: `child:${childId}:${nested.key}`,
@@ -139,7 +93,7 @@ const chunkOf = (update: unknown): ChunkDescriptor | undefined => {
   return undefined;
 };
 
-const validAt = (at: number | undefined): number | undefined =>
+const validAt = (at: number | undefined) =>
   at !== undefined && Number.isFinite(at) && at > 0 ? at : undefined;
 
 const appendWatchedEntry = (
@@ -147,314 +101,264 @@ const appendWatchedEntry = (
   update: SessionUpdate,
   at: number | undefined,
 ): void => {
-  const cur = chunkOf(update);
-  const last = entries.at(-1);
-  if (cur !== undefined && last !== undefined) {
-    const prev = chunkOf(last.update);
-    if (prev?.key === cur.key) {
-      const tCur = validAt(at);
-      const tLast = validAt(last.at);
-      if (tCur === tLast) {
-        entries[entries.length - 1] = {
-          update: cur.build(prev.text + cur.text),
-          ...(tCur !== undefined ? { at: tCur } : {}),
-        };
-        return;
-      }
-      if (entries.length >= 2 && chunkOf(entries[entries.length - 2]?.update)?.key === cur.key) {
-        const mergedAt = tCur ?? tLast;
-        entries[entries.length - 1] = {
-          update: cur.build(prev.text + cur.text),
-          ...(mergedAt !== undefined ? { at: mergedAt } : {}),
-        };
-        return;
-      }
+  const [cur, last] = [chunkOf(update), entries.at(-1)];
+  if (cur && last && chunkOf(last.update)?.key === cur.key) {
+    const prev = chunkOf(last.update) as ChunkDesc;
+    const [tCur, tLast] = [validAt(at), validAt(last.at)];
+    if (
+      tCur === tLast ||
+      (entries.length >= 2 && chunkOf(entries[entries.length - 2]?.update)?.key === cur.key)
+    ) {
+      const m = tCur === tLast ? tCur : (tCur ?? tLast);
+      entries[entries.length - 1] = { update: cur.build(prev.text + cur.text), ...opt("at", m) };
+      return;
     }
   }
-  entries.push({ update, ...(at !== undefined ? { at } : {}) });
+  entries.push({ update, ...opt("at", at) });
 };
 
-const ORIGIN_ROLES = new Set([
-  "dev",
-  "qa",
-  "review",
-  "research",
-  "research_qa",
-  "triage",
-  "shape",
-  "shape_qa",
-  "graph_planner",
-  "operator",
-]);
+const sessionOriginOf = (v: unknown): { origin?: U.SessionOrigin } =>
+  !isObj(v) || v.kind !== "loop"
+    ? {}
+    : {
+        origin: {
+          kind: "loop",
+          ...(typeof v.project === "string" && v.project ? { project: v.project } : {}),
+          ...(typeof v.run === "string" && v.run ? { run: v.run } : {}),
+          ...(typeof v.role === "string" && ORIGIN_ROLES.has(v.role)
+            ? { role: v.role as NonNullable<U.SessionOrigin["role"]> }
+            : {}),
+        },
+      };
 
-const sessionOriginOf = (value: unknown): { origin?: SessionOrigin } => {
-  if (typeof value !== "object" || value === null) return {};
-  const { kind, project, run, role } = value as Record<string, unknown>;
-  if (kind !== "loop") return {};
+const worktreeSummaryOf = (v: unknown): { worktree?: U.WorktreeSummary } =>
+  !isObj(v) || typeof v.root !== "string" || typeof v.path !== "string"
+    ? {}
+    : {
+        worktree: {
+          root: v.root,
+          path: v.path,
+          managed: v.managed === true,
+          ...(typeof v.branch === "string" ? { branch: v.branch } : {}),
+          ...(typeof v.setupFailed === "string" ? { setupFailed: v.setupFailed } : {}),
+        },
+      };
+
+const environmentSummaryOf = (v: unknown): { environment?: U.SessionEnvironmentSummary } => {
+  if (!isObj(v) || typeof v.id !== "string" || typeof v.name !== "string") return {};
+  const actions = Array.isArray(v.actions)
+    ? v.actions.flatMap((a): U.SessionEnvironmentSummary["actions"] =>
+        isObj(a) && typeof a.id === "string" && typeof a.name === "string"
+          ? [{ id: a.id, name: a.name, ...(typeof a.icon === "string" ? { icon: a.icon } : {}) }]
+          : [],
+      )
+    : [];
   return {
-    origin: {
-      kind: "loop",
-      ...(typeof project === "string" && project.length > 0 ? { project } : {}),
-      ...(typeof run === "string" && run.length > 0 ? { run } : {}),
-      ...(typeof role === "string" && ORIGIN_ROLES.has(role)
-        ? { role: role as NonNullable<SessionOrigin["role"]> }
-        : {}),
+    environment: {
+      id: v.id,
+      name: v.name,
+      variableNames: strArr(v.variableNames),
+      secretNames: strArr(v.secretNames),
+      actions,
     },
   };
 };
 
-const worktreeSummaryOf = (value: unknown): { worktree?: WorktreeSummary } => {
-  if (typeof value !== "object" || value === null) return {};
-  const { root, path, branch, managed, setupFailed } = value as Record<string, unknown>;
-  if (typeof root !== "string" || typeof path !== "string") return {};
-  return {
-    worktree: {
-      root,
-      path,
-      managed: managed === true,
-      ...(typeof branch === "string" ? { branch } : {}),
-      ...(typeof setupFailed === "string" ? { setupFailed } : {}),
-    },
-  };
-};
-
-const environmentSummaryOf = (value: unknown): { environment?: SessionEnvironmentSummary } => {
-  if (typeof value !== "object" || value === null) return {};
-  const { id, name, variableNames, secretNames, actions } = value as Record<string, unknown>;
-  if (typeof id !== "string" || typeof name !== "string") return {};
-  const names = Array.isArray(variableNames)
-    ? variableNames.filter((v): v is string => typeof v === "string")
-    : [];
-  const secrets = Array.isArray(secretNames)
-    ? secretNames.filter((v): v is string => typeof v === "string")
-    : [];
-  const shown = Array.isArray(actions)
-    ? actions.flatMap((a): SessionEnvironmentSummary["actions"] => {
-        if (typeof a !== "object" || a === null) return [];
-        const { id: actionId, name: actionName, icon } = a as Record<string, unknown>;
-        if (typeof actionId !== "string" || typeof actionName !== "string") return [];
-        return [{ id: actionId, name: actionName, ...(typeof icon === "string" ? { icon } : {}) }];
-      })
-    : [];
-  return { environment: { id, name, variableNames: names, secretNames: secrets, actions: shown } };
-};
-
-export const sessionSummary = (locationId: string, row: SessionRow): SessionSummary => {
-  const meta = (row._meta ?? {}) as Record<string, unknown>;
+export const sessionSummary = (locationId: string, row: SessionRow): U.SessionSummary => {
+  const m = (row._meta ?? {}) as Record<string, unknown>;
+  const ad = m["cycle/artifactDir"];
   return {
     locationId,
     sessionId: row.sessionId,
     cwd: row.cwd,
-    ...(typeof meta.title === "string" ? { title: meta.title } : {}),
-    archived: meta["cycle/archived"] === true,
-    agent: String(meta["cycle/agent"] ?? ""),
-    state: (meta["cycle/state"] as SessionSummary["state"]) ?? "stopped",
-    lastSeq: Number(meta["cycle/lastSeq"] ?? 0),
-    ...(typeof meta["cycle/unread"] === "boolean" ? { unread: meta["cycle/unread"] } : {}),
-    ...(typeof meta["cycle/background"] === "number"
-      ? { background: meta["cycle/background"] }
-      : {}),
-    ...(Array.isArray(meta["cycle/backgroundUnknown"])
-      ? {
-          unknownBackground: meta["cycle/backgroundUnknown"].filter(
-            (id): id is string => typeof id === "string",
-          ),
-        }
+    ...(typeof m.title === "string" ? { title: m.title } : {}),
+    archived: m["cycle/archived"] === true,
+    agent: String(m["cycle/agent"] ?? ""),
+    state: (m["cycle/state"] as U.SessionSummary["state"]) ?? "stopped",
+    lastSeq: Number(m["cycle/lastSeq"] ?? 0),
+    ...(typeof m["cycle/unread"] === "boolean" ? { unread: m["cycle/unread"] } : {}),
+    ...(typeof m["cycle/background"] === "number" ? { background: m["cycle/background"] } : {}),
+    ...(Array.isArray(m["cycle/backgroundUnknown"])
+      ? { unknownBackground: strArr(m["cycle/backgroundUnknown"]) }
       : {}),
     ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
-    ...(typeof meta["cycle/config"] === "object" && meta["cycle/config"] !== null
-      ? { config: meta["cycle/config"] as Record<string, string> }
+    ...(typeof m["cycle/config"] === "object" && m["cycle/config"] !== null
+      ? { config: m["cycle/config"] as Record<string, string> }
       : {}),
-    ...environmentSummaryOf(meta["cycle/environment"]),
-    ...worktreeSummaryOf(meta["cycle/worktree"]),
-    ...sessionOriginOf(meta["cycle/origin"]),
-    ...(typeof meta["cycle/artifactDir"] === "string" && meta["cycle/artifactDir"] !== ""
-      ? { artifactDir: meta["cycle/artifactDir"] }
-      : {}),
+    ...environmentSummaryOf(m["cycle/environment"]),
+    ...worktreeSummaryOf(m["cycle/worktree"]),
+    ...sessionOriginOf(m["cycle/origin"]),
+    ...(typeof ad === "string" && ad ? { artifactDir: ad } : {}),
   };
 };
 
 export class SessionWatcher {
-  readonly #runtime: Runtime;
+  readonly #rt: Runtime;
   readonly #pending: PendingStore;
 
   constructor(runtime: Runtime, pending: PendingStore) {
-    this.#runtime = runtime;
+    this.#rt = runtime;
     this.#pending = pending;
   }
 
   async refresh(
     locationId: string,
-    connection: Connection,
+    conn: Connection,
     afterOutage = false,
-  ): Promise<SessionSummary[]> {
-    const runtime = this.#runtime;
-    const asked = ++connection.asked;
-    const sessions: SessionSummary[] = [];
+  ): Promise<U.SessionSummary[]> {
+    const [rt, asked, sessions] = [this.#rt, ++conn.asked, [] as U.SessionSummary[]];
     let pages = 0;
-    for await (const page of connection.client.sessionPages()) {
+    for await (const page of conn.client.sessionPages()) {
       pages++;
       for (const row of page.sessions) sessions.push(sessionSummary(locationId, row));
       if (
         pages === 1 &&
         page.hasMore &&
-        !connection.listed &&
-        asked === connection.asked &&
-        !runtime.hasListed(locationId) &&
-        runtime.isCurrent(locationId, connection)
-      ) {
-        runtime.emit({ type: "sessions", locationId, sessions: [...sessions] });
-      }
+        !conn.listed &&
+        asked === conn.asked &&
+        !rt.hasListed(locationId) &&
+        rt.isCurrent(locationId, conn)
+      )
+        rt.emit({ type: "sessions", locationId, sessions: [...sessions] });
     }
-    if (asked < connection.applied) return connection.sessions;
-    connection.applied = asked;
-    if (!runtime.isCurrent(locationId, connection)) return sessions;
-    const before = new Map(connection.sessions.map((s) => [s.sessionId, s]));
-    const first = !connection.listed;
-    if (first) runtime.track("session_list_loaded", { pages });
-    connection.listed = true;
-    connection.sessions = sessions;
-    runtime.keepSessions(locationId, sessions);
-    runtime.emit({ type: "sessions", locationId, sessions });
+    if (asked < conn.applied) return conn.sessions;
+    conn.applied = asked;
+    if (!rt.isCurrent(locationId, conn)) return sessions;
+    const [before, first] = [new Map(conn.sessions.map((s) => [s.sessionId, s])), !conn.listed];
+    if (first) rt.track("session_list_loaded", { pages });
+    conn.listed = true;
+    conn.sessions = sessions;
+    rt.keepSessions(locationId, sessions);
+    rt.emit({ type: "sessions", locationId, sessions });
     this.#tell(locationId, before, sessions, afterOutage, first);
     return sessions;
   }
 
   #tell(
-    locationId: string,
-    before: ReadonlyMap<string, SessionSummary>,
-    sessions: readonly SessionSummary[],
+    locId: string,
+    before: ReadonlyMap<string, U.SessionSummary>,
+    sessions: readonly U.SessionSummary[],
     afterOutage: boolean,
     first: boolean,
   ): void {
-    const attention = this.#runtime.options.attention;
-    const locationName = this.#runtime.nameOf(locationId);
-    const notices: AttentionNotice[] = [];
-    for (const session of sessions) {
+    const [attention, locName, notices] = [
+      this.#rt.options.attention,
+      this.#rt.nameOf(locId),
+      [] as AttentionNotice[],
+    ];
+    for (const s of sessions) {
       const was =
-        before.get(session.sessionId) ??
+        before.get(s.sessionId) ??
         (first
           ? undefined
-          : {
-              ...session,
-              state: session.unread === true ? ("running" as const) : ("idle" as const),
-            });
-      const kind = attentionOf(was, session);
-      if (kind === undefined || (afterOutage && kind !== "needs-you")) continue;
-      this.#runtime.track("session_attention", { kind });
-      notices.push({ locationId, locationName, session, kind });
+          : { ...s, state: s.unread === true ? ("running" as const) : ("idle" as const) });
+      const kind = U.attentionOf(was, s);
+      if (!kind || (afterOutage && kind !== "needs-you")) continue;
+      this.#rt.track("session_attention", { kind });
+      notices.push({ locationId: locId, locationName: locName, session: s, kind });
     }
-    if (attention === undefined) return;
+    if (!attention) return;
     try {
       const now = new Map(sessions.map((s) => [s.sessionId, s]));
       const cleared = [...before.entries()]
-        .filter(([id, was]) => {
-          if (was.state !== "requires_action") return false;
-          const s = now.get(id);
-          return s === undefined || s.archived || s.state !== "requires_action";
-        })
+        .filter(
+          ([id, was]) =>
+            was.state === "requires_action" &&
+            (!now.get(id) || now.get(id)?.archived || now.get(id)?.state !== "requires_action"),
+        )
         .map(([id]) => id);
-      if (cleared.length > 0) attention.dismiss(locationId, cleared);
-      if (notices.length > 0) attention.notify({ locationId, notices });
+      if (cleared.length > 0) attention.dismiss(locId, cleared);
+      if (notices.length > 0) attention.notify({ locationId: locId, notices });
     } catch {}
   }
 
-  async open(locationId: string, sessionId: string): Promise<SessionSnapshot> {
-    const connection = this.#runtime.connection(locationId);
-    let opening = connection.opening.get(sessionId);
-    if (opening === undefined) {
-      opening = this.#watch(connection, sessionId).finally(() =>
-        connection.opening.delete(sessionId),
-      );
-      connection.opening.set(sessionId, opening);
+  async open(locationId: string, sessionId: string): Promise<U.SessionSnapshot> {
+    const conn = this.#rt.connection(locationId);
+    let opening = conn.opening.get(sessionId);
+    if (!opening) {
+      opening = this.#watch(conn, sessionId).finally(() => conn.opening.delete(sessionId));
+      conn.opening.set(sessionId, opening);
     }
     await opening;
     try {
-      this.#runtime.options.attention?.dismiss(locationId, [sessionId]);
+      this.#rt.options.attention?.dismiss(locationId, [sessionId]);
     } catch {}
-    const watched = connection.watched.get(sessionId);
-    if (watched === undefined) throw new Error("The session is gone");
-    this.#runtime.track("session_opened", {
-      agent: this.#runtime.agentOf(locationId, sessionId),
-      location: this.#runtime.kindOf(locationId),
+    const watched = conn.watched.get(sessionId);
+    if (!watched) throw new Error("The session is gone");
+    this.#rt.track("session_opened", {
+      agent: this.#rt.agentOf(locationId, sessionId),
+      location: this.#rt.kindOf(locationId),
     });
     return {
-      conversation: applyUpdates({ ...emptyConversation(), replaying: true }, watched.entries),
+      conversation: U.applyUpdates({ ...U.emptyConversation(), replaying: true }, watched.entries),
       permissions: [...watched.pending.values()].map((p) => p.request),
       version: watched.version,
     };
   }
 
-  async #watch(connection: Connection, sessionId: string): Promise<void> {
-    if (connection.watched.has(sessionId)) return;
+  async #watch(conn: Connection, sessionId: string): Promise<void> {
+    if (conn.watched.has(sessionId)) return;
     const cwd =
-      connection.sessions.find((s) => s.sessionId === sessionId)?.cwd ??
-      connection.made.get(sessionId);
+      conn.sessions.find((s) => s.sessionId === sessionId)?.cwd ?? conn.made.get(sessionId);
     if (cwd === undefined) throw new Error("No such session");
-    connection.watched.set(sessionId, emptyWatched());
+    conn.watched.set(sessionId, emptyWatched());
     try {
-      await connection.client.watch(sessionId, cwd);
-    } catch (error) {
-      connection.watched.delete(sessionId);
-      throw error;
+      await conn.client.watch(sessionId, cwd);
+    } catch (e) {
+      conn.watched.delete(sessionId);
+      throw e;
     }
   }
 
   update(
     locationId: string,
-    connection: Connection,
+    conn: Connection,
     sessionId: string,
     update: SessionUpdate,
     at: number | undefined,
   ): void {
-    const watched = connection.watched.get(sessionId);
-    if (watched === undefined) return;
-    this.#countCodeMode(locationId, watched, update);
-    if ((update as { sessionUpdate?: string }).sessionUpdate === "replay_complete") {
-      watched.replaying = false;
-    }
-    appendWatchedEntry(watched.entries, update, at);
-    watched.version += 1;
-    this.#runtime.emit({
-      type: "update",
-      locationId,
-      sessionId,
-      update,
-      ...(at !== undefined ? { at } : {}),
-      version: watched.version,
-    });
-  }
-
-  #countCodeMode(locationId: string, watched: Watched, update: SessionUpdate): void {
-    if (watched.replaying) return;
-    const call = update as {
+    const watched = conn.watched.get(sessionId);
+    if (!watched) return;
+    const c = update as {
       sessionUpdate?: string;
       name?: unknown;
       toolCallId?: unknown;
       status?: unknown;
     };
-    if (call.sessionUpdate !== "tool_call_update" || call.name !== "REPL") return;
-    if (call.status !== "in_progress" || typeof call.toolCallId !== "string") return;
-    if (watched.codeModeCalls.has(call.toolCallId)) return;
-    watched.codeModeCalls.add(call.toolCallId);
-    this.#runtime.track("code_mode_used", { location: this.#runtime.kindOf(locationId) });
+    if (
+      !watched.replaying &&
+      c.sessionUpdate === "tool_call_update" &&
+      c.name === "REPL" &&
+      c.status === "in_progress" &&
+      typeof c.toolCallId === "string" &&
+      !watched.codeModeCalls.has(c.toolCallId)
+    ) {
+      watched.codeModeCalls.add(c.toolCallId);
+      this.#rt.track("code_mode_used", { location: this.#rt.kindOf(locationId) });
+    }
+    if (c.sessionUpdate === "replay_complete") watched.replaying = false;
+    appendWatchedEntry(watched.entries, update, at);
+    watched.version += 1;
+    this.#rt.emit({
+      type: "update",
+      locationId,
+      sessionId,
+      update,
+      ...opt("at", at),
+      version: watched.version,
+    });
   }
 
-  unreadable(connection: Connection, sessionId: string): void {
-    if (!connection.watched.has(sessionId)) return;
-    this.#pending.release(connection, { sessionId, cancel: true });
-    connection.watched.delete(sessionId);
+  #drop(conn: Connection, sessionId: string, cancel: boolean): boolean {
+    if (!conn.watched.has(sessionId)) return false;
+    this.#pending.release(conn, { sessionId, cancel });
+    conn.watched.delete(sessionId);
+    return true;
   }
-
-  gone(locationId: string, connection: Connection, sessionId: string): void {
-    if (!connection.watched.has(sessionId)) return;
-    this.#pending.release(connection, { sessionId, cancel: true });
-    connection.watched.delete(sessionId);
-    this.#runtime.emit({ type: "session-gone", locationId, sessionId });
-  }
-
-  deleted(connection: Connection, sessionId: string): void {
-    this.#pending.release(connection, { sessionId, cancel: false });
-    connection.watched.delete(sessionId);
+  unreadable = (conn: Connection, sid: string): void => void this.#drop(conn, sid, true);
+  deleted = (conn: Connection, sid: string): void => void this.#drop(conn, sid, false);
+  gone(locationId: string, conn: Connection, sessionId: string): void {
+    if (this.#drop(conn, sessionId, true))
+      this.#rt.emit({ type: "session-gone", locationId, sessionId });
   }
 }

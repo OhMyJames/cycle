@@ -1,59 +1,68 @@
 import { isAbsolute, join } from "node:path";
-import { LineJsonRpcProcess, type LineRpcOptions, RpcError } from "@cycle/harness/line-rpc";
+import { type McpServer, RequestError } from "@agentclientprotocol/sdk/experimental/v2";
+import { isJsonObject } from "@cycle/harness";
+import {
+  LineJsonRpcProcess,
+  type LineRpcHandlers,
+  type LineRpcOptions,
+  RpcError,
+} from "@cycle/harness/line-rpc";
 import { canUseSeatbelt, seatbeltProfile } from "./deny-read.ts";
 import { AGY_ENV_FILE } from "./env-dir.ts";
-import type { V1McpServer } from "./mcp.ts";
 import type { ToolPermission } from "./permissions.ts";
 
-export type AdapterConfig = {
-  /** Explicit environment given to `agy`; nothing is inherited from the adapter process. */
-  env: Record<string, string>;
-  /**
-   * Private directory containing `.zshenv` (0600, written by the daemon in `<dataDir>/agy-env/<sessionId>`).
-   * Handed to `agy acp` only through `ZDOTDIR` and `BASH_ENV` so shell commands source the session's variables
-   * while `agy`'s own process never receives them (CYC-314).
-   */
-  sessionEnvDir?: string;
-  denyRead?: string[];
-  /** Absolute path to the `agy` executable (if resolved at startup). */
-  agyExecutable: string;
-  /** Fallback absolute paths checked if `agy` is installed after the daemon starts (never inherited). */
-  fallbackExecutables?: string[];
-  /** When `false`, `agy` is not looked up on `PATH` (an explicitly configured executable never falls back elsewhere). */
-  searchPath?: boolean;
-  /** Optional `--log-file` path passed to `agy acp`. */
-  logFile?: string;
-  /** Pass `--sandbox` to `agy acp`. */
-  sandbox?: boolean;
-  /** Pass `--agent <name>` to `agy acp`. */
-  agent?: string;
-  /** When explicitly `false`, pass `--disable-telemetry` to `agy acp`. */
-  telemetry?: boolean;
-  /**
-   * The tool permission a session starts with (agy's `toolPermission`, written to its settings.json as the session
-   * starts). Without it: `request-review`, or `always-proceed` when `skipPermissions` is set.
-   */
-  toolPermission?: ToolPermission;
-  /** The older on/off form of `toolPermission: "always-proceed"`. */
-  skipPermissions?: boolean;
-  /** Replaces reading the enabled plugins' stdio MCP servers from `agy plugin list` (for tests). */
-  pluginServers?: () => Promise<V1McpServer[]>;
-  /** Optional factory replacing the spawned child process (for in-process unit tests or alternate transports). */
-  connect?: (handlers: AgyServerHandlers) => AgyTransport;
-  /** Called if the underlying `agy acp` process terminates unexpectedly. */
-  onServerExit?: () => void;
-  /** How long `session/cancel` waits for `agy` to settle an in-flight prompt before forcing cancellation. */
-  cancelTimeoutMs?: number;
-  /** Quiet window (ms) before closing a synthesized autonomous turn that had no in-flight prompt. */
-  autonomousIdleMs?: number;
+export type V1McpHeaderOrEnv = { name: string; value: string };
+export type V1McpServer =
+  | { type: "http"; name: string; url: string; headers: V1McpHeaderOrEnv[] }
+  | { name: string; command: string; args: string[]; env: V1McpHeaderOrEnv[] };
+
+const pairsOf = (raw: unknown, field: string, name: string): V1McpHeaderOrEnv[] => {
+  if (raw == null) return [];
+  if (!Array.isArray(raw))
+    throw new RequestError(-32602, `MCP server ${field} must be an array`, { name });
+  return raw.map((i) => {
+    if (!isJsonObject(i) || typeof i.name !== "string" || typeof i.value !== "string")
+      throw new RequestError(-32602, `Invalid entry in MCP server ${field}`, { name });
+    return { name: i.name, value: i.value };
+  });
 };
 
-export type AgyServerHandlers = {
-  onNotification: (method: string, params: unknown) => void;
-  onRequest: (method: string, params: unknown) => Promise<unknown>;
-  onExit: (error: Error) => void;
+export const translateMcpServers = (
+  servers: readonly McpServer[] | null | undefined,
+): V1McpServer[] => {
+  if (!servers?.length) return [];
+  const seen = new Set<string>();
+  return servers.map((srv) => {
+    const e = srv as unknown as Record<string, unknown>;
+    const name = e.name;
+    if (typeof name !== "string" || !name.trim())
+      throw new RequestError(-32602, "An MCP server needs a non-empty name");
+    if (seen.has(name))
+      throw new RequestError(-32602, "Two MCP servers have the same name", { name });
+    seen.add(name);
+    if (e.type === "sse")
+      throw new RequestError(-32602, "agy does not support SSE MCP servers", { name });
+    if (e.type === "http") {
+      if (typeof e.url !== "string" || !e.url.trim())
+        throw new RequestError(-32602, "An HTTP MCP server needs a url", { name });
+      return { type: "http", name, url: e.url, headers: pairsOf(e.headers, "headers", name) };
+    }
+    if (e.type === undefined || e.type === "stdio") {
+      if (typeof e.command !== "string" || !e.command.trim())
+        throw new RequestError(-32602, "A stdio MCP server needs a command", { name });
+      if (
+        e.args !== undefined &&
+        (!Array.isArray(e.args) || !e.args.every((a) => typeof a === "string"))
+      )
+        throw new RequestError(-32602, "A stdio MCP server's args must be strings", { name });
+      const args = (e.args as string[] | undefined) ?? [];
+      return { name, command: e.command, args, env: pairsOf(e.env, "env", name) };
+    }
+    throw new RequestError(-32602, `Unsupported MCP server transport: ${String(e.type)}`, { name });
+  });
 };
 
+export type AgyServerHandlers = LineRpcHandlers;
 export type AgyTransport = {
   request: <T>(method: string, params: unknown, timeoutMs?: number) => Promise<T>;
   notify: (method: string, params: unknown) => void;
@@ -61,61 +70,62 @@ export type AgyTransport = {
   readonly closed: boolean;
 };
 
-/** An error answer from agy, or one a request handler gives it (with the code it is answered with). */
-export { RpcError as AgyRpcError };
-
-export const buildAgyArgs = (config: AdapterConfig): string[] => {
-  const args = ["acp", "--process-per-session"];
-  if (config.logFile) args.push("--log-file", config.logFile);
-  if (config.sandbox) args.push("--sandbox");
-  if (config.agent) args.push("--agent", config.agent);
-  if (config.telemetry === false) args.push("--disable-telemetry");
-  return args;
+export type AdapterConfig = {
+  env: Record<string, string>;
+  sessionEnvDir?: string;
+  denyRead?: string[];
+  agyExecutable: string;
+  fallbackExecutables?: string[];
+  searchPath?: boolean;
+  logFile?: string;
+  sandbox?: boolean;
+  agent?: string;
+  telemetry?: boolean;
+  toolPermission?: ToolPermission;
+  skipPermissions?: boolean;
+  pluginServers?: () => Promise<V1McpServer[]>;
+  connect?: (handlers: AgyServerHandlers) => AgyTransport;
+  onServerExit?: () => void;
+  cancelTimeoutMs?: number;
+  autonomousIdleMs?: number;
 };
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+export { RpcError as AgyRpcError };
 
-/** Environment handed to `agy acp`: `config.env`, plus `ZDOTDIR` / `BASH_ENV` when the session has variables. */
-export const agyProcessEnv = (config: AdapterConfig): Record<string, string> =>
-  config.sessionEnvDir !== undefined && isAbsolute(config.sessionEnvDir)
-    ? {
-        ...config.env,
-        ZDOTDIR: config.sessionEnvDir,
-        BASH_ENV: join(config.sessionEnvDir, AGY_ENV_FILE),
-      }
-    : config.env;
+export const buildAgyArgs = (c: AdapterConfig): string[] => [
+  "acp",
+  "--process-per-session",
+  ...(c.logFile ? ["--log-file", c.logFile] : []),
+  ...(c.sandbox ? ["--sandbox"] : []),
+  ...(c.agent ? ["--agent", c.agent] : []),
+  ...(c.telemetry === false ? ["--disable-telemetry"] : []),
+];
 
-export const isOsDenyReadActive = (config: AdapterConfig): boolean =>
-  config.connect === undefined &&
-  !config.sandbox &&
-  seatbeltProfile(config.denyRead) !== undefined &&
+export const agyProcessEnv = (c: AdapterConfig): Record<string, string> =>
+  c.sessionEnvDir && isAbsolute(c.sessionEnvDir)
+    ? { ...c.env, ZDOTDIR: c.sessionEnvDir, BASH_ENV: join(c.sessionEnvDir, AGY_ENV_FILE) }
+    : c.env;
+
+export const isOsDenyReadActive = (c: AdapterConfig): boolean =>
+  c.connect === undefined &&
+  !c.sandbox &&
+  seatbeltProfile(c.denyRead) !== undefined &&
   canUseSeatbelt();
 
-const options = (config: AdapterConfig): LineRpcOptions => {
-  if (!config.env.HOME || !isAbsolute(config.env.HOME) || !isAbsolute(config.agyExecutable)) {
+const options = (c: AdapterConfig): LineRpcOptions => {
+  if (!c.env.HOME || !isAbsolute(c.env.HOME) || !isAbsolute(c.agyExecutable))
     throw new Error("agy needs an explicit absolute HOME and executable");
-  }
-  const agyArgs = buildAgyArgs(config);
-  const profile = config.sandbox ? undefined : seatbeltProfile(config.denyRead);
-  if (profile !== undefined && canUseSeatbelt()) {
-    return {
-      name: "agy acp",
-      executable: "/usr/bin/sandbox-exec",
-      args: ["-p", profile, config.agyExecutable, ...agyArgs],
-      cwd: config.env.HOME,
-      env: agyProcessEnv(config),
-      jsonrpc: true,
-      timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
-    };
-  }
+  const agyArgs = buildAgyArgs(c);
+  const profile = !c.sandbox ? seatbeltProfile(c.denyRead) : undefined;
+  const sb = profile !== undefined && canUseSeatbelt();
   return {
     name: "agy acp",
-    executable: config.agyExecutable,
-    args: agyArgs,
-    cwd: config.env.HOME,
-    env: agyProcessEnv(config),
+    executable: sb ? "/usr/bin/sandbox-exec" : c.agyExecutable,
+    args: sb ? ["-p", profile, c.agyExecutable, ...agyArgs] : agyArgs,
+    cwd: c.env.HOME,
+    env: agyProcessEnv(c),
     jsonrpc: true,
-    timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+    timeoutMs: 60_000,
   };
 };
 

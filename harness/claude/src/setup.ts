@@ -7,14 +7,11 @@ import type { McpServerConfig, Options } from "@anthropic-ai/claude-agent-sdk";
 import { sessionPluginLoadsOf } from "@cycle/protocol";
 import { trustOf } from "./trust.ts";
 
-/** What a session is started with beyond its directory (ACP `session/new` and `session/resume`). */
 export type SessionSetup = {
   additionalDirectories: string[];
   mcpServers: Record<string, McpServerConfig>;
   systemPrompt: Options["systemPrompt"];
-  /** The session plugins it loads (`_meta["cycle/plugins"]`): folders in Claude's plugin layout, for this session only. */
   plugins: string[];
-  /** Whether the folder may run its own configuration's commands; absent when nobody has decided. */
   trusted?: boolean;
 };
 
@@ -31,7 +28,6 @@ const invalid = (message: string, data: Record<string, unknown>): never => {
 
 const absolute = (path: string) => path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path);
 
-/** ACP's MCP servers as the SDK names them. A server is stdio or http; anything else is refused. */
 export const mcpServersOf = (servers: readonly McpServer[] | null | undefined) => {
   const out: Record<string, McpServerConfig> = {};
   for (const server of servers ?? []) {
@@ -67,10 +63,6 @@ export const mcpServersOf = (servers: readonly McpServer[] | null | undefined) =
   return out;
 };
 
-/**
- * ACP's system prompt as the SDK takes it. Only `append` is supported: it adds to Claude Code's own
- * instructions. `override` would replace them, tool instructions included, and is refused.
- */
 export const systemPromptOf = (
   prompt: SystemPrompt | null | undefined,
 ): Options["systemPrompt"] => {

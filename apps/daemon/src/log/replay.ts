@@ -1,5 +1,5 @@
+import { compactChunks } from "../db.ts";
 import { INVALID_PARAMS, RpcError } from "../errors.ts";
-import { compactChunks } from "./compact.ts";
 import type { LogRecord, SessionLog } from "./types.ts";
 
 export const attach = async (

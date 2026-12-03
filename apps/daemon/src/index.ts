@@ -6,6 +6,7 @@ export {
   processAgent,
 } from "@cycle/harness";
 export * from "./agent-link.ts";
+export * from "./builtin-plugins.ts";
 export * from "./connectors/gateway.ts";
 export * from "./connectors/oauth.ts";
 export * from "./connectors/service.ts";

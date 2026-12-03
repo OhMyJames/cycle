@@ -2,13 +2,7 @@ import { dlopen, FFIType } from "bun:ffi";
 import { accessSync, constants, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename } from "node:path";
-import {
-  CycleErrorCode,
-  TERMINAL_LIMITS,
-  TERMINAL_NOTIFICATIONS,
-  type TerminalAttached,
-  type TerminalInfo,
-} from "@cycle/protocol";
+import * as P from "@cycle/protocol";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { Terminal as Headless } from "@xterm/headless";
 import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
@@ -33,7 +27,6 @@ export type PtySpawnOptions = {
 };
 
 export type PtySpawn = (options: PtySpawnOptions) => Pty;
-
 export type Screen = {
   write(data: string, parsed: () => void): void;
   snapshot(): Promise<string>;
@@ -41,9 +34,7 @@ export type Screen = {
   onTitle(listener: (title: string) => void): void;
   dispose(): void;
 };
-
 export type ScreenFactory = (options: { cols: number; rows: number; scrollback: number }) => Screen;
-
 export type TerminalSink = {
   readonly id: string;
   send(method: string, params: unknown): Promise<void>;
@@ -55,7 +46,7 @@ export type TerminalsOptions = {
   maxPerSession: number;
   max: number;
   scrollback: number;
-  onChanged: (sessionId: string, terminals: TerminalInfo[]) => void;
+  onChanged: (sessionId: string, terminals: P.TerminalInfo[]) => void;
   log?: Logger;
   spawn?: PtySpawn;
   screen?: ScreenFactory;
@@ -72,24 +63,18 @@ export const terminalEnv = (
   platform: NodeJS.Platform = process.platform,
 ): Record<string, string> => {
   const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(source)) {
-    if (value === undefined) continue;
-    const allowed = allow.some((pattern) =>
-      pattern.endsWith("*") ? name.startsWith(pattern.slice(0, -1)) : name === pattern,
-    );
-    if (allowed) env[name] = value;
+  for (const [k, v] of Object.entries(source)) {
+    if (
+      v !== undefined &&
+      allow.some((p) => (p.endsWith("*") ? k.startsWith(p.slice(0, -1)) : k === p))
+    )
+      env[k] = v;
   }
   env.HOME ??= homedir();
   env.TERM = "xterm-256color";
   env.COLORTERM = "truecolor";
   env.CLICOLOR ??= "1";
-  if (
-    platform === "darwin" &&
-    env.LANG === undefined &&
-    env.LC_ALL === undefined &&
-    env.LC_CTYPE === undefined
-  )
-    env.LANG = "en_US.UTF-8";
+  if (platform === "darwin" && !env.LANG && !env.LC_ALL && !env.LC_CTYPE) env.LANG = "en_US.UTF-8";
   return env;
 };
 
@@ -138,8 +123,8 @@ const ps = async (args: string[]): Promise<string> => {
 const pidsOf = (out: string): number[] =>
   out
     .split("\n")
-    .map((line) => Number(line.trim()))
-    .filter((pid) => Number.isInteger(pid) && pid > 1);
+    .map((l) => Number(l.trim()))
+    .filter((p) => Number.isInteger(p) && p > 1);
 
 let getsid: ((pid: number) => number) | null | undefined;
 const sessionOf = (pid: number): number | undefined => {
@@ -153,85 +138,71 @@ const sessionOf = (pid: number): number | undefined => {
       getsid = null;
     }
   }
-  if (getsid === null) return undefined;
-  const sid = getsid(pid);
+  const sid = getsid ? getsid(pid) : -1;
   return sid < 0 ? undefined : sid;
 };
 
-const sessionMembers = async (sid: number): Promise<number[]> => {
-  if (process.platform === "linux") return pidsOf(await ps(["-s", String(sid), "-o", "pid="]));
-  if (process.platform !== "darwin") return [];
-  return pidsOf(await ps(["-x", "-o", "pid="])).filter((pid) => sessionOf(pid) === sid);
-};
+const sessionMembers = async (sid: number): Promise<number[]> =>
+  process.platform === "linux"
+    ? pidsOf(await ps(["-s", String(sid), "-o", "pid="]))
+    : process.platform === "darwin"
+      ? pidsOf(await ps(["-x", "-o", "pid="])).filter((p) => sessionOf(p) === sid)
+      : [];
 
 const alive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
     return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 };
 
-export const bunPtySpawn: PtySpawn = (options) => {
-  const proc = Bun.spawn(options.argv, {
-    cwd: options.cwd,
-    env: options.env,
-    terminal: {
-      cols: options.cols,
-      rows: options.rows,
-      data: (_terminal, data) => options.onData(data),
-    },
+export const bunPtySpawn: PtySpawn = (o) => {
+  const proc = Bun.spawn(o.argv, {
+    cwd: o.cwd,
+    env: o.env,
+    terminal: { cols: o.cols, rows: o.rows, data: (_t, data) => o.onData(data) },
   });
-  const terminal = proc.terminal;
-  if (terminal === undefined) throw new Error("no pseudo-terminal");
+  const term = proc.terminal;
+  if (!term) throw new Error("no pseudo-terminal");
   const device = ps(["-o", "tty=", "-p", String(proc.pid)]).then((out) => {
-    const name = out.trim();
-    return name === "" || name.startsWith("?") ? undefined : name;
+    const n = out.trim();
+    return !n || n.startsWith("?") ? undefined : n;
   });
   return {
     pid: proc.pid,
-    write: (data) => {
-      if (!terminal.closed) terminal.write(data);
-    },
-    resize: (cols, rows) => {
-      if (!terminal.closed) terminal.resize(cols, rows);
-    },
+    write: (d) => void (!term.closed && term.write(d)),
+    resize: (c, r) => void (!term.closed && term.resize(c, r)),
     processes: async () => {
-      if (terminal.closed) return [];
+      if (term.closed) return [];
       const name = await device;
-      const on = name === undefined ? [] : pidsOf(await ps(["-t", name, "-o", "pid="]));
+      const on = name ? pidsOf(await ps(["-t", name, "-o", "pid="])) : [];
       const reaped = proc.exitCode !== null || proc.signalCode !== null;
       const ours = () => !reaped || !alive(proc.pid);
       if (!ours()) return on;
       const members = await sessionMembers(proc.pid);
-      if (!ours()) return on;
-      return [...new Set([...on, ...members])];
+      return ours() ? [...new Set([...on, ...members])] : on;
     },
-    hangup: () => {
-      if (!terminal.closed) terminal.close();
-    },
+    hangup: () => void (!term.closed && term.close()),
     exited: proc.exited.then((code) => (proc.signalCode !== null ? null : code)),
   };
 };
 
 export const xtermScreen: ScreenFactory = ({ cols, rows, scrollback }) => {
   const term = new Headless({ cols, rows, scrollback, allowProposedApi: true });
-  const serializer = new SerializeAddon();
-  term.loadAddon(serializer as never);
+  const ser = new SerializeAddon();
+  term.loadAddon(ser as never);
   return {
-    write: (data, parsed) => term.write(data, parsed),
-    snapshot: () => new Promise((resolve) => term.write("", () => resolve(serializer.serialize()))),
+    write: (d, parsed) => term.write(d, parsed),
+    snapshot: () => new Promise((r) => term.write("", () => r(ser.serialize()))),
     resize: (c, r) => term.resize(c, r),
-    onTitle: (listener) => {
-      term.onTitleChange(listener);
-    },
+    onTitle: (fn) => void term.onTitleChange(fn),
     dispose: () => term.dispose(),
   };
 };
 
 type Piece = { seq: number; data: string; bytes: number };
-
 type Viewer = {
   sink: TerminalSink;
   inflight: number;
@@ -239,11 +210,9 @@ type Viewer = {
   state: "live" | "behind" | "syncing";
   waiting: Piece[];
 };
-
 type ScreenState = { screen: Screen; backlog: number };
-
 type Entry = {
-  info: TerminalInfo;
+  info: P.TerminalInfo;
   pty: Pty;
   action: boolean;
   screen: ScreenState;
@@ -257,13 +226,9 @@ type Entry = {
   closing: Promise<void> | undefined;
 };
 
-const notFound = (terminalId: string) =>
-  new RpcError(RESOURCE_NOT_FOUND, "Terminal not found", { terminalId });
-
 let counter = 0;
 const newTerminalId = () =>
   `t_${Date.now().toString(36)}${(++counter).toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-
 const signal = (pid: number, name: NodeJS.Signals): void => {
   try {
     process.kill(pid, name);
@@ -288,20 +253,18 @@ export class Terminals {
   }
 
   async busy(): Promise<boolean> {
-    for (const entry of this.#terminals.values()) {
-      if (entry.gone || entry.info.status !== "running") continue;
-      if (entry.action) return true;
-      const pids = await entry.pty.processes().catch(() => []);
-      if (pids.some((pid) => pid !== entry.pty.pid)) return true;
+    for (const e of this.#terminals.values()) {
+      if (e.gone || e.info.status !== "running") continue;
+      if (e.action || (await e.pty.processes().catch(() => [])).some((p) => p !== e.pty.pid))
+        return true;
     }
     return false;
   }
 
-  list(sessionId: string): TerminalInfo[] {
-    return [...this.#terminals.values()]
-      .filter((entry) => entry.info.sessionId === sessionId && !entry.gone)
-      .map((entry) => ({ ...entry.info }));
-  }
+  list = (sid: string): P.TerminalInfo[] =>
+    [...this.#terminals.values()]
+      .filter((e) => e.info.sessionId === sid && !e.gone)
+      .map((e) => ({ ...e.info }));
 
   async create(
     sessionId: string,
@@ -310,27 +273,26 @@ export class Terminals {
     rows: number,
     sink: TerminalSink,
     run: { env?: Record<string, string>; command?: { title: string; script: string } } = {},
-  ): Promise<TerminalAttached> {
+  ): Promise<P.TerminalAttached> {
     if (this.#stopped)
       throw new RpcError(INVALID_PARAMS, "The daemon is stopping", {
         sessionId,
         reason: "daemon_stopping",
       });
-    const ofSession = [...this.#terminals.values()].filter((e) => e.info.sessionId === sessionId);
-    if (ofSession.length >= this.#options.maxPerSession)
+    if (
+      [...this.#terminals.values()].filter((e) => e.info.sessionId === sessionId).length >=
+      this.#options.maxPerSession
+    )
       throw new RpcError(
-        CycleErrorCode.TerminalLimit,
+        P.CycleErrorCode.TerminalLimit,
         "This session has as many terminals as it may",
         { sessionId, limit: this.#options.maxPerSession },
       );
     if (this.#terminals.size >= this.#options.max)
       throw new RpcError(
-        CycleErrorCode.TerminalLimit,
+        P.CycleErrorCode.TerminalLimit,
         "The daemon has as many terminals as it may",
-        {
-          sessionId,
-          limit: this.#options.max,
-        },
+        { sessionId, limit: this.#options.max },
       );
     let isFolder = false;
     try {
@@ -347,33 +309,28 @@ export class Terminals {
     const early: Uint8Array[] = [];
     let pty: Pty;
     try {
+      const argv = run.command
+        ? [this.#options.shell, "-l", "-c", run.command.script]
+        : [this.#options.shell, "-l"];
       pty = this.#spawn({
-        argv:
-          run.command !== undefined
-            ? [this.#options.shell, "-l", "-c", run.command.script]
-            : [this.#options.shell, "-l"],
+        argv,
         cwd,
         env: { ...this.#env, ...(run.env ?? {}) },
         cols,
         rows,
-        onData: (data) => (entry ? this.#onData(entry, data) : early.push(data)),
+        onData: (d) => (entry ? this.#onData(entry, d) : early.push(d)),
       });
-    } catch (error) {
+    } catch (e) {
       this.#log.warn("terminal_spawn_failed", { session: sessionId });
+      const detail = e instanceof Error ? e.message : String(e);
       throw new RpcError(INVALID_PARAMS, "The shell could not be started", {
         sessionId,
         reason: "spawn_failed",
-        detail: error instanceof Error ? error.message : String(error),
+        detail,
       });
     }
-    const info: TerminalInfo = {
-      terminalId,
-      sessionId,
-      title: run.command?.title ?? basename(this.#options.shell),
-      cols,
-      rows,
-      status: "running",
-    };
+    const title = run.command?.title ?? basename(this.#options.shell);
+    const info: P.TerminalInfo = { terminalId, sessionId, title, cols, rows, status: "running" };
     entry = {
       info,
       pty,
@@ -389,7 +346,7 @@ export class Terminals {
       closing: undefined,
     };
     const created = entry;
-    for (const data of early) this.#onData(created, data);
+    for (const d of early) this.#onData(created, d);
     this.#terminals.set(terminalId, created);
     this.#log.info("terminal_opened", { session: sessionId, terminal: terminalId });
     void pty.exited.then((code) => this.#onExit(created, code));
@@ -397,70 +354,58 @@ export class Terminals {
     return this.#attach(created, sink);
   }
 
-  attach(terminalId: string, sink: TerminalSink): Promise<TerminalAttached> {
-    return this.#attach(this.#entry(terminalId), sink);
-  }
-
-  detach(terminalId: string, sinkId: string): void {
-    this.#entry(terminalId).viewers.delete(sinkId);
-  }
-
+  attach = (tid: string, sink: TerminalSink): Promise<P.TerminalAttached> =>
+    this.#attach(this.#entry(tid), sink);
+  detach = (tid: string, sinkId: string): void => void this.#entry(tid).viewers.delete(sinkId);
   detachAll(sinkId: string): void {
-    for (const entry of this.#terminals.values()) entry.viewers.delete(sinkId);
+    for (const e of this.#terminals.values()) e.viewers.delete(sinkId);
   }
-
-  input(terminalId: string, data: string): void {
-    const entry = this.#entry(terminalId);
-    if (Buffer.byteLength(data) > TERMINAL_LIMITS.input)
-      throw new RpcError(INVALID_PARAMS, "Too much input at once", {
-        terminalId,
-        reason: "too_large",
-      });
-    if (entry.info.status === "exited")
-      throw new RpcError(INVALID_PARAMS, "The terminal's shell has exited", {
-        terminalId,
-        reason: "exited",
-      });
-    entry.pty.write(data);
-  }
-
-  resize(terminalId: string, cols: number, rows: number): void {
-    const entry = this.#entry(terminalId);
-    if (entry.info.cols === cols && entry.info.rows === rows) return;
-    entry.info.cols = cols;
-    entry.info.rows = rows;
-    if (entry.info.status === "running") entry.pty.resize(cols, rows);
-    entry.screen.screen.resize(cols, rows);
-    this.#changed(entry.info.sessionId);
-  }
-
-  close(terminalId: string): Promise<void> {
-    return this.#close(this.#entry(terminalId));
-  }
-
-  closeSession(sessionId: string): Promise<void> {
-    const entries = [...this.#terminals.values()].filter((e) => e.info.sessionId === sessionId);
-    return Promise.all(entries.map((entry) => this.#close(entry))).then(() => {});
-  }
-
-  closeAll(): Promise<void> {
+  close = (tid: string): Promise<void> => this.#close(this.#entry(tid));
+  closeSession = (sid: string): Promise<void> =>
+    Promise.all(
+      [...this.#terminals.values()]
+        .filter((e) => e.info.sessionId === sid)
+        .map((e) => this.#close(e)),
+    ).then(() => {});
+  closeAll = (): Promise<void> => {
     this.#stopped = true;
-    return Promise.all([...this.#terminals.values()].map((entry) => this.#close(entry))).then(
-      () => {},
-    );
-  }
-
+    return Promise.all([...this.#terminals.values()].map((e) => this.#close(e))).then(() => {});
+  };
   get size(): number {
     return this.#terminals.size;
   }
 
-  #entry(terminalId: string): Entry {
-    const entry = this.#terminals.get(terminalId);
-    if (entry === undefined || entry.gone) throw notFound(terminalId);
-    return entry;
+  input(terminalId: string, data: string): void {
+    const e = this.#entry(terminalId);
+    if (Buffer.byteLength(data) > P.TERMINAL_LIMITS.input)
+      throw new RpcError(INVALID_PARAMS, "Too much input at once", {
+        terminalId,
+        reason: "too_large",
+      });
+    if (e.info.status === "exited")
+      throw new RpcError(INVALID_PARAMS, "The terminal's shell has exited", {
+        terminalId,
+        reason: "exited",
+      });
+    e.pty.write(data);
   }
 
-  #newScreen(info: TerminalInfo): ScreenState {
+  resize(terminalId: string, cols: number, rows: number): void {
+    const e = this.#entry(terminalId);
+    if (e.info.cols === cols && e.info.rows === rows) return;
+    [e.info.cols, e.info.rows] = [cols, rows];
+    if (e.info.status === "running") e.pty.resize(cols, rows);
+    e.screen.screen.resize(cols, rows);
+    this.#changed(e.info.sessionId);
+  }
+
+  #entry(terminalId: string): Entry {
+    const e = this.#terminals.get(terminalId);
+    if (!e || e.gone) throw new RpcError(RESOURCE_NOT_FOUND, "Terminal not found", { terminalId });
+    return e;
+  }
+
+  #newScreen(info: P.TerminalInfo): ScreenState {
     const screen = this.#screen({
       cols: info.cols,
       rows: info.rows,
@@ -468,150 +413,145 @@ export class Terminals {
     });
     const state: ScreenState = { screen, backlog: 0 };
     screen.onTitle((title) => {
-      const entry = this.#terminals.get(info.terminalId);
+      const e = this.#terminals.get(info.terminalId);
       const next = title.slice(0, 200);
-      if (entry?.screen !== state || entry.gone || info.title === next) return;
+      if (e?.screen !== state || e.gone || info.title === next) return;
       info.title = next;
       this.#changed(info.sessionId);
     });
     return state;
   }
 
-  async #attach(entry: Entry, sink: TerminalSink): Promise<TerminalAttached> {
-    this.#flush(entry);
-    const seq = entry.seq;
-    entry.viewers.set(sink.id, { sink, inflight: 0, resetting: 0, state: "live", waiting: [] });
-    const screen = await entry.screen.screen.snapshot();
-    return { terminal: { ...entry.info }, screen, seq };
+  async #attach(e: Entry, sink: TerminalSink): Promise<P.TerminalAttached> {
+    this.#flush(e);
+    const seq = e.seq;
+    e.viewers.set(sink.id, { sink, inflight: 0, resetting: 0, state: "live", waiting: [] });
+    return { terminal: { ...e.info }, screen: await e.screen.screen.snapshot(), seq };
   }
 
-  #onData(entry: Entry, data: Uint8Array): void {
-    const text = entry.decoder.decode(data, { stream: true });
-    if (text.length === 0) return;
-    entry.batch += text;
-    entry.batchBytes += data.byteLength;
-    if (entry.batchBytes >= (this.#options.batchBytes ?? 64 * 1024)) this.#flush(entry);
-    else entry.timer ??= setTimeout(() => this.#flush(entry), this.#options.batchMs ?? 16);
+  #onData(e: Entry, data: Uint8Array): void {
+    const text = e.decoder.decode(data, { stream: true });
+    if (!text) return;
+    e.batch += text;
+    e.batchBytes += data.byteLength;
+    if (e.batchBytes >= (this.#options.batchBytes ?? 64 * 1024)) this.#flush(e);
+    else e.timer ??= setTimeout(() => this.#flush(e), this.#options.batchMs ?? 16);
   }
 
-  #flush(entry: Entry): void {
-    if (entry.timer !== undefined) {
-      clearTimeout(entry.timer);
-      entry.timer = undefined;
+  #flush(e: Entry): void {
+    if (e.timer !== undefined) {
+      clearTimeout(e.timer);
+      e.timer = undefined;
     }
-    if (entry.batch.length === 0) return;
-    const piece: Piece = { seq: ++entry.seq, data: entry.batch, bytes: entry.batchBytes };
-    entry.batch = "";
-    entry.batchBytes = 0;
-    let state = entry.screen;
-    if (state.backlog + piece.bytes > (this.#options.screenBacklogBytes ?? 8 * 1024 * 1024)) {
-      this.#log.warn("terminal_screen_restarted", { terminal: entry.info.terminalId });
-      const old = state.screen;
+    if (!e.batch) return;
+    const piece: Piece = { seq: ++e.seq, data: e.batch, bytes: e.batchBytes };
+    [e.batch, e.batchBytes] = ["", 0];
+    let st = e.screen;
+    if (st.backlog + piece.bytes > (this.#options.screenBacklogBytes ?? 8 * 1024 * 1024)) {
+      this.#log.warn("terminal_screen_restarted", { terminal: e.info.terminalId });
+      const old = st.screen;
       void old.snapshot().then(() => old.dispose());
-      state = this.#newScreen(entry.info);
-      entry.screen = state;
+      st = this.#newScreen(e.info);
+      e.screen = st;
     }
-    const written = state;
+    const written = st;
     written.backlog += piece.bytes;
     written.screen.write(piece.data, () => {
       written.backlog -= piece.bytes;
     });
-    for (const viewer of entry.viewers.values()) this.#deliver(entry, viewer, piece);
+    for (const v of e.viewers.values()) this.#deliver(e, v, piece);
   }
 
-  #deliver(entry: Entry, viewer: Viewer, piece: Piece): void {
-    if (viewer.state === "syncing") {
-      viewer.waiting.push(piece);
+  #deliver(e: Entry, v: Viewer, piece: Piece): void {
+    if (v.state === "syncing") {
+      v.waiting.push(piece);
       return;
     }
-    if (viewer.state === "behind") return;
-    if (viewer.inflight > (this.#options.behindBytes ?? 1024 * 1024)) {
-      viewer.state = "behind";
+    if (v.state === "behind") return;
+    if (v.inflight > (this.#options.behindBytes ?? 1024 * 1024)) {
+      v.state = "behind";
       return;
     }
-    viewer.inflight += piece.bytes;
-    this.#send(viewer, TERMINAL_NOTIFICATIONS.output, {
-      terminalId: entry.info.terminalId,
-      seq: piece.seq,
-      data: piece.data,
-    }).finally(() => {
-      viewer.inflight -= piece.bytes;
-      this.#drained(entry, viewer);
-    });
+    v.inflight += piece.bytes;
+    v.sink
+      .send(P.TERMINAL_NOTIFICATIONS.output, {
+        terminalId: e.info.terminalId,
+        seq: piece.seq,
+        data: piece.data,
+      })
+      .catch(() => {})
+      .finally(() => {
+        v.inflight -= piece.bytes;
+        this.#drained(e, v);
+      });
   }
 
-  #send(viewer: Viewer, method: string, params: object): Promise<void> {
-    return viewer.sink.send(method, params).catch(() => {});
+  #drained(e: Entry, v: Viewer): void {
+    if (v.state === "behind" && v.inflight === 0 && v.resetting === 0) void this.#reset(e, v);
   }
 
-  #drained(entry: Entry, viewer: Viewer): void {
-    if (viewer.state === "behind" && viewer.inflight === 0 && viewer.resetting === 0)
-      void this.#reset(entry, viewer);
-  }
-
-  async #reset(entry: Entry, viewer: Viewer): Promise<void> {
-    if (entry.viewers.get(viewer.sink.id) !== viewer || entry.gone) return;
-    this.#flush(entry);
-    const seq = entry.seq;
-    viewer.state = "syncing";
-    viewer.waiting = [];
-    const screen = await entry.screen.screen.snapshot();
-    if (entry.viewers.get(viewer.sink.id) !== viewer) return;
-    viewer.resetting++;
-    void this.#send(viewer, TERMINAL_NOTIFICATIONS.reset, {
-      terminalId: entry.info.terminalId,
+  async #reset(e: Entry, v: Viewer): Promise<void> {
+    if (e.viewers.get(v.sink.id) !== v || e.gone) return;
+    this.#flush(e);
+    const seq = e.seq;
+    [v.state, v.waiting] = ["syncing", []];
+    const screen = await e.screen.screen.snapshot();
+    if (e.viewers.get(v.sink.id) !== v) return;
+    v.resetting++;
+    const resetMsg = {
+      terminalId: e.info.terminalId,
       seq,
       screen,
-      cols: entry.info.cols,
-      rows: entry.info.rows,
-    }).finally(() => {
-      viewer.resetting--;
-      this.#drained(entry, viewer);
-    });
-    viewer.state = "live";
-    const waiting = viewer.waiting;
-    viewer.waiting = [];
-    for (const piece of waiting) this.#deliver(entry, viewer, piece);
+      cols: e.info.cols,
+      rows: e.info.rows,
+    };
+    void v.sink
+      .send(P.TERMINAL_NOTIFICATIONS.reset, resetMsg)
+      .catch(() => {})
+      .finally(() => {
+        v.resetting--;
+        this.#drained(e, v);
+      });
+    const waiting = v.waiting;
+    [v.state, v.waiting] = ["live", []];
+    for (const piece of waiting) this.#deliver(e, v, piece);
   }
 
-  #onExit(entry: Entry, code: number | null): void {
-    this.#flush(entry);
-    entry.info.status = "exited";
-    entry.info.exitCode = code;
-    this.#log.info("terminal_exited", { terminal: entry.info.terminalId });
-    if (!entry.gone) this.#changed(entry.info.sessionId);
+  #onExit(e: Entry, code: number | null): void {
+    this.#flush(e);
+    [e.info.status, e.info.exitCode] = ["exited", code];
+    this.#log.info("terminal_exited", { terminal: e.info.terminalId });
+    if (!e.gone) this.#changed(e.info.sessionId);
   }
 
-  #close(entry: Entry): Promise<void> {
-    if (entry.closing !== undefined) return entry.closing;
-    entry.gone = true;
-    entry.viewers.clear();
-    this.#changed(entry.info.sessionId);
-    entry.closing = (async () => {
-      const { terminalId, sessionId } = entry.info;
-      const shell = entry.pty.pid;
-      const processes = new Set(await entry.pty.processes());
-      if (entry.info.status !== "exited") processes.add(shell);
-      for (const pid of processes) signal(pid, "SIGHUP");
+  #close(e: Entry): Promise<void> {
+    if (e.closing) return e.closing;
+    e.gone = true;
+    e.viewers.clear();
+    this.#changed(e.info.sessionId);
+    e.closing = (async () => {
+      const { terminalId, sessionId } = e.info;
+      const shell = e.pty.pid;
+      const procs = new Set(await e.pty.processes());
+      if (e.info.status !== "exited") procs.add(shell);
+      for (const pid of procs) signal(pid, "SIGHUP");
       const grace = this.#options.killGraceMs ?? 2000;
       const ended = await Promise.race([
-        entry.pty.exited.then(() => true),
+        e.pty.exited.then(() => true),
         Bun.sleep(grace).then(() => false),
       ]);
       if (!ended) {
         signal(-shell, "SIGKILL");
-        await Promise.race([entry.pty.exited, Bun.sleep(grace)]);
+        await Promise.race([e.pty.exited, Bun.sleep(grace)]);
       }
-      entry.pty.hangup();
-      if (entry.timer !== undefined) clearTimeout(entry.timer);
-      entry.screen.screen.dispose();
+      e.pty.hangup();
+      if (e.timer !== undefined) clearTimeout(e.timer);
+      e.screen.screen.dispose();
       this.#terminals.delete(terminalId);
       this.#log.info("terminal_closed", { session: sessionId, terminal: terminalId });
     })();
-    return entry.closing;
+    return e.closing;
   }
 
-  #changed(sessionId: string): void {
-    this.#options.onChanged(sessionId, this.list(sessionId));
-  }
+  #changed = (sid: string): void => this.#options.onChanged(sid, this.list(sid));
 }

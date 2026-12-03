@@ -1,62 +1,56 @@
 import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type {
-  AgentAccountInfo,
-  AgentAuthFailureReason,
-  AgentAuthMethod,
-  AgentAuthMode,
-  AgentAuthState,
-  AgentAuthUnknownReason,
-  AgentBinarySource,
-  AgentBinaryStatus,
-  AgentRuntimeSnapshot,
-  AgentSignInMode,
-  PlanUsage,
-  RuntimeProperty,
-} from "@cycle/protocol";
-import type { AgentRuntimeSettingsReader } from "./harness.ts";
-import { isVersionSupported } from "./version.ts";
-
+import type * as P from "@cycle/protocol";
+import type { AgentRuntimeSettingsReader } from "./index.ts";
+import { compact, parseJson, pumpText, tryOk, tryRun } from "./util.ts";
+export const parseVersion = (raw: string): [number, number, number] | undefined => {
+  const m = /^\s*v?(\d+)\.(\d+)\.(\d+)/.exec(raw);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined;
+};
+export const isVersionSupported = (raw: string, min: string): boolean => {
+  const [a, b] = [parseVersion(raw), parseVersion(min)];
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return (a[i] as number) > (b[i] as number);
+  return true;
+};
+type StrMap = Record<string, string>;
+type Inherited = Record<string, string | undefined>;
 export type CommandResult = {
   exitCode: number | null;
   stdout: string;
   stderr: string;
   timedOut: boolean;
 };
-
 export type AgentSetupRunCommand = (
-  command: string[],
-  options: { env: Record<string, string>; timeoutMs: number },
+  cmd: string[],
+  opts: { env: StrMap; timeoutMs: number },
 ) => Promise<CommandResult>;
-
 export type AgentAuthProbeResult = {
-  state: AgentAuthState;
-  unknownReason?: AgentAuthUnknownReason;
-  method: AgentAuthMethod;
+  state: P.AgentAuthState;
+  unknownReason?: P.AgentAuthUnknownReason;
+  method: P.AgentAuthMethod;
   viaEnv?: string;
-  account?: AgentAccountInfo;
-  planUsage?: PlanUsage;
+  account?: P.AgentAccountInfo;
+  planUsage?: P.PlanUsage;
 };
-
 export type AgentEnvironmentDetails = {
   dataDir: string;
   customDataDir: boolean;
   allowEnv: string[];
   envNames: string[];
 };
-
 export class AgentAuthDriverError extends Error {
-  readonly reason: AgentAuthFailureReason;
-  constructor(reason: AgentAuthFailureReason, message?: string) {
-    super(message ?? `Agent auth failed: ${reason}`);
+  constructor(
+    readonly reason: P.AgentAuthFailureReason,
+    message = `Agent auth failed: ${reason}`,
+  ) {
+    super(message);
     this.name = "AgentAuthDriverError";
-    this.reason = reason;
   }
 }
-
-export type AgentAuthFlowOutcome = { ok: true } | { ok: false; reason: AgentAuthFailureReason };
-
+const authErr = (r: P.AgentAuthFailureReason, m?: string) => new AgentAuthDriverError(r, m);
+export type AgentAuthFlowOutcome = { ok: true } | { ok: false; reason: P.AgentAuthFailureReason };
 export type AgentAuthFlowHandle = {
   authorizationUrl?: string | undefined;
   verificationUrl?: string | undefined;
@@ -65,397 +59,403 @@ export type AgentAuthFlowHandle = {
   submit?: (code: string) => Promise<AgentAuthFlowOutcome>;
   cancel: () => Promise<void> | void;
 };
-
 export type AgentAuthDriver = {
-  start: (mode: AgentAuthMode, signal?: AbortSignal) => Promise<AgentAuthFlowHandle>;
+  start: (mode: P.AgentAuthMode, signal?: AbortSignal) => Promise<AgentAuthFlowHandle>;
   logout?: () => Promise<void>;
   invalidateCache?: () => void;
 };
-
 export type AgentSetupProvider = {
-  probeBinary: (options?: {
+  probeBinary: (opts?: {
     forceRefresh?: boolean;
-  }) => Promise<AgentBinaryStatus> | AgentBinaryStatus;
-  readAuth: (options?: {
+  }) => Promise<P.AgentBinaryStatus> | P.AgentBinaryStatus;
+  readAuth: (opts?: {
     refreshUsage?: boolean;
     forceRefresh?: boolean;
   }) => Promise<AgentAuthProbeResult>;
-  signInModes: () => readonly AgentSignInMode[];
+  signInModes: () => readonly P.AgentSignInMode[];
   canSignOut: () => boolean;
   canRefreshUsage: boolean;
   loginCommand: string;
   diagnostics: () => AgentEnvironmentDetails;
-  runtimeSchema?: Record<string, RuntimeProperty>;
-  runtimeSnapshot: (settings?: AgentRuntimeSettingsReader) => AgentRuntimeSnapshot;
+  runtimeSchema?: Record<string, P.RuntimeProperty>;
+  runtimeSnapshot: (settings?: AgentRuntimeSettingsReader) => P.AgentRuntimeSnapshot;
   authDriver?: AgentAuthDriver;
 };
-
-const KILL_GRACE_MS = 500;
-const OUTPUT_DRAIN_MS = 250;
-const MAX_OUTPUT_CHARS = 1_000_000;
-
 const signalGroup = (
-  proc: { pid: number; kill: (signal?: number | NodeJS.Signals) => void },
-  signal: NodeJS.Signals,
-): void => {
-  try {
-    process.kill(-proc.pid, signal);
-    return;
-  } catch {}
-  try {
-    proc.kill(signal);
-  } catch {}
+  p: { pid: number; kill: (s?: number | NodeJS.Signals) => void },
+  sig: NodeJS.Signals,
+) => {
+  if (!tryOk(() => process.kill(-p.pid, sig))) tryOk(() => p.kill(sig));
 };
-
-const settlesWithin = async (promise: Promise<unknown>, ms: number): Promise<boolean> => {
+const settlesWithin = (p: Promise<unknown>, ms: number): Promise<boolean> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<false>((resolve) => {
-    timer = setTimeout(() => resolve(false), ms);
-  });
-  try {
-    return await Promise.race([
-      promise.then(
-        () => true,
-        () => true,
-      ),
-      timeout,
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
+  return Promise.race([
+    p.catch(() => {}).then(() => true),
+    new Promise<false>((r) => {
+      timer = setTimeout(r, ms, false);
+    }),
+  ]).finally(() => clearTimeout(timer));
 };
-
-export const terminateProcess = async (
-  proc: ReturnType<typeof Bun.spawn>,
-  graceMs = KILL_GRACE_MS,
-): Promise<void> => {
+export const terminateProcess = async (proc: ReturnType<typeof Bun.spawn>, graceMs = 500) => {
   signalGroup(proc, "SIGTERM");
-  if (await settlesWithin(proc.exited, graceMs)) {
-    signalGroup(proc, "SIGKILL");
-    return;
-  }
+  const exited = await settlesWithin(proc.exited, graceMs);
   signalGroup(proc, "SIGKILL");
-  await settlesWithin(proc.exited, graceMs);
+  if (!exited) await settlesWithin(proc.exited, graceMs);
 };
-
-export const isExecutable = (path: string): boolean => {
-  try {
-    accessSync(path, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
+export const isExecutable = (path: string) => tryOk(() => accessSync(path, constants.X_OK));
 const collectText = (stream: ReadableStream<Uint8Array>) => {
   const reader = stream.getReader();
-  const decoder = new TextDecoder();
   let text = "";
-  const done = (async () => {
-    try {
-      while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        if (text.length < MAX_OUTPUT_CHARS) text += decoder.decode(chunk.value, { stream: true });
-      }
-      text += decoder.decode();
-    } catch {}
-  })();
-  return {
-    done,
-    text: () => text,
-    cancel: () => reader.cancel().catch(() => {}),
-  };
+  const done = pumpText(reader, (t) => {
+    if (text.length < 1_000_000) text += t;
+  });
+  return { done, text: () => text, cancel: () => reader.cancel().catch(() => {}) };
 };
-
-export const runIsolatedCommand: AgentSetupRunCommand = async (command, { env, timeoutMs }) => {
-  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
-  try {
-    proc = Bun.spawn(command, {
-      env,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      detached: true,
-    });
-  } catch (error) {
-    return {
-      exitCode: null,
-      stdout: "",
-      stderr: error instanceof Error ? error.message : String(error),
-      timedOut: false,
-    };
+export const runIsolatedCommand: AgentSetupRunCommand = async (cmd, { env, timeoutMs }) => {
+  let spawnErr = "";
+  const proc = tryRun(() =>
+    Bun.spawn(cmd, { env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true }),
+  );
+  if (!proc) {
+    try {
+      Bun.spawn(cmd, { env, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    } catch (e) {
+      spawnErr = e instanceof Error ? e.message : String(e);
+    }
+    return { exitCode: null, stdout: "", stderr: spawnErr, timedOut: false };
   }
-  const stdout = collectText(proc.stdout);
-  const stderr = collectText(proc.stderr);
-  let timedOut = false;
-  if (!(await settlesWithin(proc.exited, timeoutMs))) {
-    timedOut = true;
-    await terminateProcess(proc);
-  }
+  const [stdout, stderr] = [collectText(proc.stdout), collectText(proc.stderr)];
+  const timedOut = !(await settlesWithin(proc.exited, timeoutMs));
+  if (timedOut) await terminateProcess(proc);
   const output = Promise.all([stdout.done, stderr.done]);
-  if (!(await settlesWithin(output, OUTPUT_DRAIN_MS))) {
+  if (!(await settlesWithin(output, 250))) {
     signalGroup(proc, "SIGKILL");
     await Promise.all([stdout.cancel(), stderr.cancel()]);
-    await settlesWithin(output, OUTPUT_DRAIN_MS);
+    await settlesWithin(output, 250);
   }
   return { exitCode: proc.exitCode, stdout: stdout.text(), stderr: stderr.text(), timedOut };
 };
-
 export const extractVersion = (raw: string): string | undefined => {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const semver = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(trimmed);
-  if (semver?.[1]) return semver[1];
-  const firstLine = trimmed.split(/\r?\n/, 1)[0]?.trim();
-  return firstLine || undefined;
+  const t = raw.trim();
+  const semver = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(t)?.[1];
+  return !t ? undefined : (semver ?? (t.split(/\r?\n/, 1)[0]?.trim() || undefined));
 };
-
-const VERSION_TIMEOUT_MS = 3000;
 export const VERSION_FAILURE_TTL_MS = 5000;
-
 const versionCache = new Map<string, { version: string | undefined; at: number }>();
 const versionInFlight = new Map<string, Promise<string | undefined>>();
-
-const versionKey = (executable: string): string | undefined => {
-  try {
-    const st = statSync(executable);
-    return `${executable}:${st.mtimeMs}:${st.size}`;
-  } catch {
-    return undefined;
-  }
+const versionKey = (exe: string) =>
+  tryRun(() => {
+    const s = statSync(exe);
+    return `${exe}:${s.mtimeMs}:${s.size}`;
+  });
+export const cachedBinaryVersion = (exe: string, now = Date.now()) => {
+  const hit = versionCache.get(versionKey(exe) ?? "");
+  return !hit || (hit.version === undefined && now - hit.at >= VERSION_FAILURE_TTL_MS)
+    ? undefined
+    : { version: hit.version };
 };
-
-export const cachedBinaryVersion = (
-  executable: string,
-  now: number = Date.now(),
-): { version: string | undefined } | undefined => {
-  const key = versionKey(executable);
-  if (key === undefined) return undefined;
-  const hit = versionCache.get(key);
-  if (hit === undefined) return undefined;
-  if (hit.version === undefined && now - hit.at >= VERSION_FAILURE_TTL_MS) return undefined;
-  return { version: hit.version };
-};
-
 export const probeBinaryVersion = (
-  executable: string,
-  env: Record<string, string>,
-  options: { run?: AgentSetupRunCommand; forceRefresh?: boolean; now?: () => number } = {},
+  exe: string,
+  env: StrMap,
+  opts: { run?: AgentSetupRunCommand; forceRefresh?: boolean; now?: () => number } = {},
 ): Promise<string | undefined> => {
-  const key = versionKey(executable);
-  if (key === undefined) return Promise.resolve(undefined);
-  const now = options.now ?? Date.now;
-  if (options.forceRefresh !== true) {
-    const hit = cachedBinaryVersion(executable, now());
+  const key = versionKey(exe);
+  if (!key) return Promise.resolve(undefined);
+  const now = opts.now ?? Date.now;
+  if (opts.forceRefresh !== true) {
+    const hit = cachedBinaryVersion(exe, now());
     if (hit !== undefined) return Promise.resolve(hit.version);
   }
   const pending = versionInFlight.get(key);
-  if (pending !== undefined) return pending;
-  const run = options.run ?? runIsolatedCommand;
-  const probe = (async () => {
-    let version: string | undefined;
-    try {
-      const result = await run([executable, "--version"], { env, timeoutMs: VERSION_TIMEOUT_MS });
-      version =
-        !result.timedOut && result.exitCode === 0
-          ? (extractVersion(result.stdout) ?? extractVersion(result.stderr))
-          : undefined;
-    } catch {
-      version = undefined;
-    }
-    versionCache.set(key, { version, at: now() });
-    versionInFlight.delete(key);
-    return version;
-  })();
+  if (pending) return pending;
+  const probe = (opts.run ?? runIsolatedCommand)([exe, "--version"], { env, timeoutMs: 3000 })
+    .then((r) =>
+      !r.timedOut && r.exitCode === 0
+        ? (extractVersion(r.stdout) ?? extractVersion(r.stderr))
+        : undefined,
+    )
+    .catch(() => undefined)
+    .then((version) => {
+      versionCache.set(key, { version, at: now() });
+      versionInFlight.delete(key);
+      return version;
+    });
   versionInFlight.set(key, probe);
   return probe;
 };
-
-export const isolatedEnv =
-  (inherited: Record<string, string | undefined>, env: () => Record<string, string>) =>
-  (): Record<string, string> => ({
-    PATH: inherited.PATH ?? "/usr/bin:/bin",
-    ...env(),
-  });
-
-export const ensurePrivateDir = (dir: string | undefined): void => {
-  if (!dir) return;
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  } catch {}
+export const isolatedEnv = (inh: Inherited, env: () => StrMap) => (): StrMap => ({
+  PATH: inh.PATH ?? "/usr/bin:/bin",
+  ...env(),
+});
+export const ensurePrivateDir = (dir: string | undefined) => {
+  if (dir) tryRun(() => mkdirSync(dir, { recursive: true, mode: 0o700 }));
 };
-
-export type LocateBinary = () => { source: AgentBinarySource; path?: string };
-
+export type LocateBinary = () => { source: P.AgentBinarySource; path?: string };
 export const binaryProber =
-  (
-    locate: LocateBinary,
-    env: () => Record<string, string>,
-    run: AgentSetupRunCommand,
-    minVersion?: string,
-  ) =>
-  async (options?: { forceRefresh?: boolean }): Promise<AgentBinaryStatus> => {
-    const min = minVersion !== undefined ? { minVersion } : {};
-    const found = locate();
-    if (found.source === "missing" || !found.path || !isExecutable(found.path)) {
-      return { source: "missing", ...min, problem: "missing" };
-    }
-    const version = await probeBinaryVersion(found.path, env(), {
+  (locate: LocateBinary, env: () => StrMap, run: AgentSetupRunCommand, minVersion?: string) =>
+  async (opts?: { forceRefresh?: boolean }): Promise<P.AgentBinaryStatus> => {
+    const f = locate();
+    if (f.source === "missing" || !f.path || !isExecutable(f.path))
+      return compact({ source: "missing" as const, minVersion, problem: "missing" as const });
+    const version = await probeBinaryVersion(f.path, env(), {
       run,
-      forceRefresh: options?.forceRefresh === true,
+      forceRefresh: opts?.forceRefresh === true,
     });
-    const at = { source: found.source, path: found.path };
-    if (minVersion === undefined) return { ...at, ...(version !== undefined ? { version } : {}) };
-    if (version === undefined) return { ...at, ...min, problem: "probe_failed" };
-    if (!isVersionSupported(version, minVersion)) {
-      return { ...at, version, ...min, problem: "version_too_old" };
-    }
-    return { ...at, version, ...min };
+    if (minVersion === undefined) return compact({ source: f.source, path: f.path, version });
+    const problem =
+      version === undefined
+        ? ("probe_failed" as const)
+        : isVersionSupported(version, minVersion)
+          ? undefined
+          : ("version_too_old" as const);
+    return compact({ source: f.source, path: f.path, version, minVersion, problem });
   };
-
 export const AUTH_CACHE_TTL_MS = 10_000;
-
 export const authCache = (ttlMs: number, now: () => number) => {
   let cached: { at: number; result: AgentAuthProbeResult } | undefined;
   let inFlight: { gen: number; usage: boolean; promise: Promise<AgentAuthProbeResult> } | undefined;
   let gen = 0;
   return {
     read: (
-      options: { refreshUsage?: boolean; forceRefresh?: boolean } | undefined,
+      opts: { refreshUsage?: boolean; forceRefresh?: boolean } | undefined,
       probe: () => Promise<AgentAuthProbeResult>,
-    ): Promise<AgentAuthProbeResult> => {
-      const usage = options?.refreshUsage === true;
-      if (
-        options?.forceRefresh !== true &&
-        !usage &&
-        cached !== undefined &&
-        now() - cached.at < ttlMs
-      ) {
+    ) => {
+      const usage = opts?.refreshUsage === true;
+      if (opts?.forceRefresh !== true && !usage && cached && now() - cached.at < ttlMs)
         return Promise.resolve(cached.result);
-      }
-      if (inFlight !== undefined && inFlight.gen === gen && (inFlight.usage || !usage)) {
-        return inFlight.promise;
-      }
-      const startedGen = gen;
-      const entry = {
-        gen: startedGen,
-        usage,
-        promise: probe().then(
-          (result) => {
-            if (gen === startedGen) {
-              if (result.state === "signed_in" || result.state === "signed_out") {
-                const { planUsage: _planUsage, ...rest } = result;
-                cached = { at: now(), result: rest };
-              } else {
-                cached = undefined;
-              }
-            }
-            if (inFlight === entry) inFlight = undefined;
-            return result;
-          },
-          (error: unknown) => {
-            if (inFlight === entry) inFlight = undefined;
-            throw error;
-          },
-        ),
-      };
-      inFlight = entry;
-      return entry.promise;
+      if (inFlight?.gen === gen && (inFlight.usage || !usage)) return inFlight.promise;
+      const started = gen;
+      const promise = probe()
+        .then((res) => {
+          if (gen === started) {
+            const { planUsage: _, ...rest } = res;
+            cached =
+              res.state === "signed_in" || res.state === "signed_out"
+                ? { at: now(), result: rest }
+                : undefined;
+          }
+          return res;
+        })
+        .finally(() => {
+          if (inFlight?.promise === promise) inFlight = undefined;
+        });
+      inFlight = { gen: started, usage, promise };
+      return promise;
     },
     invalidate: () => {
       gen += 1;
-      cached = undefined;
-      inFlight = undefined;
+      [cached, inFlight] = [undefined, undefined];
     },
   };
 };
-
-const shellArg = (word: string): string =>
-  /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
-
-export const loginCommandFor = (agent: string, dataDir: string): string =>
-  resolve(dataDir) === resolve(join(homedir(), ".cycle"))
+export const loginCommandFor = (agent: string, dataDir: string): string => {
+  const arg = /^[\w@%+=:,./-]+$/.test(dataDir) ? dataDir : `'${dataDir.replaceAll("'", `'\\''`)}'`;
+  return resolve(dataDir) === resolve(join(homedir(), ".cycle"))
     ? `cycle login ${agent}`
-    : `cycle --data-dir ${shellArg(dataDir)} login ${agent}`;
-
-export const dataDirDiagnostics = (
-  resolved: string | undefined,
-  fallback: string,
-): Pick<AgentEnvironmentDetails, "dataDir" | "customDataDir"> => {
+    : `cycle --data-dir ${arg} login ${agent}`;
+};
+export const dataDirDiagnostics = (resolved: string | undefined, fallback: string) => {
   const dataDir = resolved ?? fallback;
   return { dataDir, customDataDir: resolve(dataDir) !== resolve(fallback) };
 };
-
 export const detectViaEnv = (
-  candidates: readonly string[],
-  configEnv: Record<string, string>,
+  cands: readonly string[],
+  cfgEnv: StrMap,
   allowEnv: readonly string[],
-  inherited: Record<string, string | undefined>,
-): string | undefined => {
-  for (const name of candidates) {
-    const explicit = configEnv[name];
-    if (typeof explicit === "string" && explicit.length > 0) return name;
-  }
+  inh: Inherited,
+) => {
+  for (const n of cands) if (cfgEnv[n]) return n;
   const allowed = new Set(allowEnv);
-  for (const name of candidates) {
-    if (!allowed.has(name)) continue;
-    const value = inherited[name];
-    if (typeof value === "string" && value.length > 0) return name;
-  }
-  return undefined;
+  return cands.find((n) => allowed.has(n) && Boolean(inh[n]));
 };
-
-export const parseTimestampMs = (value: unknown): number | undefined => {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
-  }
-  if (typeof value === "string" && value.trim() !== "") {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
-  }
-  return undefined;
+export const parseTimestampMs = (v: unknown): number | undefined => {
+  if (typeof v === "number" && Number.isFinite(v) && v > 0)
+    return Math.round(v < 1e12 ? v * 1000 : v);
+  const parsed = typeof v === "string" && v.trim() !== "" ? Date.parse(v) : Number.NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 };
-
-export const nonEmptyString = (value: unknown): string | undefined =>
-  typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
-
+export const nonEmptyString = (v: unknown): string | undefined =>
+  typeof v === "string" && v.trim() !== "" ? v.trim() : undefined;
 export const NETWORK_ERROR_RE =
   /econnrefused|enotfound|etimedout|eai_again|network|fetch failed|dns|tls|certificate|502|503|504|offline|socket hang up/i;
-
-const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
-
+export const unknownAuth = (
+  text: string,
+  via: { viaEnv?: string },
+  timedOut = false,
+): AgentAuthProbeResult => ({
+  state: "auth_unknown",
+  method: "unknown",
+  ...via,
+  unknownReason: timedOut
+    ? "timeout"
+    : NETWORK_ERROR_RE.test(text)
+      ? "network_error"
+      : "probe_failed",
+});
+export const compactAccount = (raw: {
+  email?: unknown;
+  organization?: unknown;
+  plan?: unknown;
+  expiresAt?: number;
+}) => {
+  const account = compact({
+    email: nonEmptyString(raw.email),
+    organization: nonEmptyString(raw.organization),
+    plan: nonEmptyString(raw.plan),
+    expiresAt: raw.expiresAt,
+  });
+  return Object.keys(account).length > 0 ? { account } : {};
+};
+export const createSetupProvider = (init: {
+  agentId: string;
+  binaryLabel?: string;
+  config: { allowEnv: readonly string[]; env: StrMap };
+  dataDir: string;
+  resolvedDataDir: () => string | undefined;
+  inherited: Inherited;
+  env: () => StrMap;
+  locateBinary: LocateBinary;
+  minVersion?: string;
+  authEnvNames: readonly string[];
+  runCommand?: AgentSetupRunCommand | undefined;
+  timeoutMs: number;
+  cacheTtlMs?: number | undefined;
+  now?: (() => number) | undefined;
+  signInModes: readonly P.AgentSignInMode[];
+  canRefreshUsage?: boolean;
+  runtimeSchema?: Record<string, P.RuntimeProperty>;
+  effectiveRuntime?: (s?: AgentRuntimeSettingsReader) => {
+    values: Record<string, P.AgentRuntimeValue>;
+    overrides: string[];
+    revision: number;
+  };
+  probeAuth: (ctx: {
+    executable: string;
+    env: () => StrMap;
+    run: AgentSetupRunCommand;
+    viaEnv: string | undefined;
+    via: { viaEnv?: string };
+    refreshUsage: boolean;
+    now: () => number;
+  }) => Promise<AgentAuthProbeResult>;
+  startAuth: (ctx: {
+    mode: P.AgentAuthMode;
+    signal?: AbortSignal | undefined;
+    requireBinary: () => Promise<string>;
+    env: () => StrMap;
+  }) => Promise<AgentAuthFlowHandle>;
+  logout: (ctx: {
+    requireBinary: () => Promise<string>;
+    env: () => StrMap;
+    run: AgentSetupRunCommand;
+    invalidate: () => void;
+  }) => Promise<void>;
+}): AgentSetupProvider => {
+  const [run, now] = [init.runCommand ?? runIsolatedCommand, init.now ?? Date.now];
+  const [cache, env] = [
+    authCache(init.cacheTtlMs ?? AUTH_CACHE_TTL_MS, now),
+    isolatedEnv(init.inherited, init.env),
+  ];
+  const probeBinary = binaryProber(init.locateBinary, env, run, init.minVersion);
+  const { allowEnv, env: cfgEnv } = init.config;
+  const viaEnv = detectViaEnv(init.authEnvNames, cfgEnv, allowEnv, init.inherited);
+  const [via, schema] = [compact({ viaEnv }), init.runtimeSchema ?? {}];
+  const requireBinary = async () => {
+    const b = await probeBinary();
+    if (b.problem !== undefined || !b.path)
+      throw authErr(
+        "binary_unavailable",
+        `${init.binaryLabel ?? init.agentId} binary is unavailable`,
+      );
+    return b.path;
+  };
+  return {
+    probeBinary,
+    readAuth: async (opts) => {
+      const b = await probeBinary(opts?.forceRefresh === true ? { forceRefresh: true } : {});
+      if (b.problem !== undefined || !b.path) {
+        cache.invalidate();
+        return { state: "binary_unavailable", method: "none", ...via };
+      }
+      const executable = b.path;
+      return cache.read(opts, () =>
+        init.probeAuth({
+          executable,
+          env,
+          run,
+          viaEnv,
+          via,
+          refreshUsage: opts?.refreshUsage === true,
+          now,
+        }),
+      );
+    },
+    signInModes: () => init.signInModes,
+    canSignOut: () => true,
+    canRefreshUsage: init.canRefreshUsage ?? false,
+    loginCommand: loginCommandFor(init.agentId, init.dataDir),
+    authDriver: {
+      start: (mode, signal) => init.startAuth({ mode, signal, requireBinary, env }),
+      logout: () => init.logout({ requireBinary, env, run, invalidate: cache.invalidate }),
+      invalidateCache: cache.invalidate,
+    },
+    diagnostics: () => ({
+      ...dataDirDiagnostics(init.resolvedDataDir(), join(init.dataDir, init.agentId)),
+      allowEnv: [...allowEnv],
+      envNames: Object.keys(cfgEnv).sort(),
+    }),
+    runtimeSchema: schema,
+    runtimeSnapshot: (s) => ({
+      schemaVersion: 1,
+      schema: { type: "object", properties: schema },
+      ...(init.effectiveRuntime?.(s) ?? {
+        values: {},
+        overrides: [],
+        revision: s?.revisionOf(init.agentId) ?? 0,
+      }),
+      ...compact({ fileError: s?.fileError() }),
+    }),
+  };
+};
+const ANSI_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
 const INVALID_CODE_RE =
   /invalid[_ -]?code|invalid[_ -]?grant|incorrect code|expired code|code.*(?:invalid|expired|rejected)/i;
-
-const hasControlChar = (text: string): boolean => {
-  for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
+export const extractAuthUrl = (text: string, pattern: RegExp): string | undefined =>
+  text
+    .replace(ANSI_RE, "")
+    .match(new RegExp(`(${pattern.source})(?=[\\s\\r\\n])`))?.[1]
+    ?.replace(/[.,;)]+$/, "");
+const onceDeferred = <T, E = Error>() => {
+  let [done, resolve, reject] = [
+    false,
+    undefined as unknown as (v: T) => void,
+    undefined as unknown as (e: E) => void,
+  ];
+  const promise = new Promise<T>((res, rej) => {
+    resolve = (v) => {
+      if (!done) {
+        done = true;
+        res(v);
+      }
+    };
+    reject = (e) => {
+      if (!done) {
+        done = true;
+        rej(e);
+      }
+    };
+  });
+  return { promise, resolve, reject, done: () => done };
 };
-
-export const extractAuthUrl = (text: string, pattern: RegExp): string | undefined => {
-  const clean = text.replace(ANSI_ESCAPE_RE, "");
-  const match = clean.match(new RegExp(`(${pattern.source})(?=[\\s\\r\\n])`));
-  if (!match?.[1]) return undefined;
-  return match[1].replace(/[.,;)]+$/, "");
-};
-
 export type CliCodeAuthOptions = {
   command: string[];
-  env: Record<string, string>;
+  env: StrMap;
   urlPattern: RegExp;
   startTimeoutMs?: number;
   submitTimeoutMs?: number;
   signal?: AbortSignal | undefined;
 };
-
 export type StartCliCodeAuth = (options: CliCodeAuthOptions) => Promise<AgentAuthFlowHandle>;
-
-const noopBrowser = (): string => (existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true");
-
 export const startCliCodeAuth: StartCliCodeAuth = async ({
   command,
   env,
@@ -464,202 +464,128 @@ export const startCliCodeAuth: StartCliCodeAuth = async ({
   submitTimeoutMs = 30_000,
   signal,
 }) => {
-  let proc: ReturnType<typeof Bun.spawn>;
-  try {
-    proc = Bun.spawn(command, {
-      env: { ...env, BROWSER: noopBrowser() },
+  const spawnEnv = { ...env, BROWSER: existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true" };
+  const proc = tryRun(() =>
+    Bun.spawn(command, {
+      env: spawnEnv,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
       detached: true,
-    });
-  } catch {
-    throw new AgentAuthDriverError("process_failed", "Failed to start CLI login process");
-  }
-
+    }),
+  );
+  if (!proc) throw authErr("process_failed", "Failed to start CLI login process");
   const stdin = proc.stdin as Bun.FileSink;
-  const stdout = proc.stdout as ReadableStream<Uint8Array>;
-  const stderr = proc.stderr as ReadableStream<Uint8Array>;
-  const outReader = stdout.getReader();
-  const errReader = stderr.getReader();
-
-  let combined = "";
-  let afterSubmit: string | undefined;
-  let cancelled = false;
-  let settled = false;
-  let resolveCompleted!: (outcome: AgentAuthFlowOutcome) => void;
-  const completed = new Promise<AgentAuthFlowOutcome>((resolve) => {
-    resolveCompleted = (outcome) => {
-      if (settled) return;
-      settled = true;
-      resolve(outcome);
-    };
-  });
-
-  let resolveUrl!: (url: string) => void;
-  let rejectUrl!: (error: AgentAuthDriverError) => void;
-  let urlSettled = false;
-  const urlPromise = new Promise<string>((resolve, reject) => {
-    resolveUrl = (url) => {
-      if (urlSettled) return;
-      urlSettled = true;
-      resolve(url);
-    };
-    rejectUrl = (error) => {
-      if (urlSettled) return;
-      urlSettled = true;
-      reject(error);
-    };
-  });
-
-  let killPromise: Promise<void> | undefined;
-  const killProc = (): Promise<void> => {
-    killPromise ??= (async () => {
-      try {
-        stdin.end();
-      } catch {}
-      try {
-        await outReader.cancel();
-      } catch {}
-      try {
-        await errReader.cancel();
-      } catch {}
+  const [outR, errR] = [
+    (proc.stdout as ReadableStream<Uint8Array>).getReader(),
+    (proc.stderr as ReadableStream<Uint8Array>).getReader(),
+  ];
+  let [combined, afterSubmit, cancelled, killP] = [
+    "",
+    undefined as string | undefined,
+    false,
+    undefined as Promise<void> | undefined,
+  ];
+  const [comp, url] = [onceDeferred<AgentAuthFlowOutcome>(), onceDeferred<string, Error>()];
+  const killProc = () => {
+    killP ??= (async () => {
+      tryRun(() => stdin.end());
+      await Promise.allSettled([outR.cancel(), errR.cancel()]);
       await terminateProcess(proc);
     })();
-    return killPromise;
+    return killP;
   };
-
-  const onChunk = (text: string) => {
-    combined += text;
-    if (combined.length > 64_000) combined = combined.slice(-32_000);
-    if (afterSubmit !== undefined) {
-      afterSubmit += text;
-      if (afterSubmit.length > 64_000) afterSubmit = afterSubmit.slice(-32_000);
-    }
-    if (!urlSettled) {
-      const found = extractAuthUrl(combined, urlPattern);
-      if (found !== undefined) resolveUrl(found);
-    }
+  const onChunk = (t: string) => {
+    combined = (combined + t).slice(-64_000);
+    if (afterSubmit !== undefined) afterSubmit = (afterSubmit + t).slice(-64_000);
+    const found = !url.done() ? extractAuthUrl(combined, urlPattern) : undefined;
+    if (found) url.resolve(found);
   };
-
-  const pump = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
-    const decoder = new TextDecoder();
-    try {
-      while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        onChunk(decoder.decode(chunk.value, { stream: true }));
-      }
-      const tail = decoder.decode();
-      if (tail) onChunk(tail);
-    } catch {}
-  };
-
-  const outDone = pump(outReader);
-  const errDone = pump(errReader);
-
-  void proc.exited.then(async (exitCode) => {
-    await Promise.allSettled([outDone, errDone]);
-    if (!urlSettled) {
+  const streams = Promise.allSettled([pumpText(outR, onChunk), pumpText(errR, onChunk)]);
+  void proc.exited.then(async (code) => {
+    await streams;
+    if (!url.done()) {
       const atEof = extractAuthUrl(`${combined}\n`, urlPattern);
-      if (atEof !== undefined) {
-        resolveUrl(atEof);
-      } else {
-        rejectUrl(
-          new AgentAuthDriverError(
-            "parse_failed",
-            "CLI exited before printing a valid authorization URL",
-          ),
-        );
-      }
+      if (atEof) url.resolve(atEof);
+      else
+        url.reject(authErr("parse_failed", "CLI exited before printing a valid authorization URL"));
     }
-    if (!settled) {
-      if (cancelled) {
-        resolveCompleted({ ok: false, reason: "cancelled" });
-      } else if (exitCode === 0) {
-        resolveCompleted({ ok: true });
-      } else {
-        const reason =
-          afterSubmit !== undefined && INVALID_CODE_RE.test(afterSubmit)
-            ? "invalid_code"
-            : "process_failed";
-        resolveCompleted({ ok: false, reason });
-      }
-    }
+    const badCode = afterSubmit !== undefined && INVALID_CODE_RE.test(afterSubmit);
+    comp.resolve(
+      cancelled
+        ? { ok: false, reason: "cancelled" }
+        : code === 0
+          ? { ok: true }
+          : { ok: false, reason: badCode ? "invalid_code" : "process_failed" },
+    );
   });
-
-  const startTimer = setTimeout(() => {
-    rejectUrl(new AgentAuthDriverError("timeout", "Timed out waiting for authorization URL"));
-  }, startTimeoutMs);
+  const startTimer = setTimeout(
+    () => url.reject(authErr("timeout", "Timed out waiting for authorization URL")),
+    startTimeoutMs,
+  );
   const onAbort = () => {
     cancelled = true;
-    rejectUrl(new AgentAuthDriverError("cancelled", "Sign-in was cancelled before it started"));
+    url.reject(authErr("cancelled", "Sign-in was cancelled before it started"));
   };
-  if (signal?.aborted === true) onAbort();
+  if (signal?.aborted) onAbort();
   else signal?.addEventListener("abort", onAbort, { once: true });
-
-  let authorizationUrl: string;
-  try {
-    authorizationUrl = await urlPromise;
-  } catch (error) {
-    clearTimeout(startTimer);
-    await killProc();
-    throw error;
-  } finally {
-    clearTimeout(startTimer);
-    signal?.removeEventListener("abort", onAbort);
-  }
-
+  const authorizationUrl = await url.promise
+    .catch(async (e) => {
+      clearTimeout(startTimer);
+      await killProc();
+      throw e;
+    })
+    .finally(() => {
+      clearTimeout(startTimer);
+      signal?.removeEventListener("abort", onAbort);
+    });
   return {
     authorizationUrl,
-    completed,
+    completed: comp.promise,
     submit: async (code: string): Promise<AgentAuthFlowOutcome> => {
-      if (settled) return { ok: false, reason: "process_failed" };
-      const oneLine = code.trim();
-      if (oneLine === "" || hasControlChar(oneLine)) {
+      if (comp.done()) return { ok: false, reason: "process_failed" };
+      const line = code.trim();
+      if (
+        !line ||
+        [...line].some((c) => (c.codePointAt(0) ?? 0) < 0x20 || c.codePointAt(0) === 127)
+      )
         return { ok: false, reason: "invalid_code" };
-      }
-      try {
+      const wrote = tryOk(() => {
         afterSubmit = "";
-        stdin.write(`${oneLine}\n`);
+        stdin.write(`${line}\n`);
         stdin.flush();
-      } catch {
-        return { ok: false, reason: "process_failed" };
-      }
-
-      let submitTimer: ReturnType<typeof setTimeout> | undefined;
-      const timeoutPromise = new Promise<AgentAuthFlowOutcome>((resolve) => {
-        submitTimer = setTimeout(() => {
-          resolve({ ok: false, reason: "timeout" });
-        }, submitTimeoutMs);
       });
-      const outcome = await Promise.race([completed, timeoutPromise]);
-      clearTimeout(submitTimer);
-      if (!settled && !outcome.ok && outcome.reason === "timeout") {
+      if (!wrote) return { ok: false, reason: "process_failed" };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const out = await Promise.race([
+        comp.promise,
+        new Promise<AgentAuthFlowOutcome>((r) => {
+          timer = setTimeout(r, submitTimeoutMs, { ok: false, reason: "timeout" } as const);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (!comp.done() && !out.ok && out.reason === "timeout") {
         await killProc();
-        resolveCompleted(outcome);
+        comp.resolve(out);
       }
-      return outcome;
+      return out;
     },
     cancel: async () => {
       cancelled = true;
       await killProc();
-      resolveCompleted({ ok: false, reason: "cancelled" });
+      comp.resolve({ ok: false, reason: "cancelled" });
     },
   };
 };
-
 export type RpcMessage = Record<string, unknown>;
-
 export class RpcChildError extends Error {
-  readonly kind: "timeout" | "exited";
-  constructor(kind: "timeout" | "exited", message: string) {
+  constructor(
+    readonly kind: "timeout" | "exited",
+    message: string,
+  ) {
     super(message);
     this.name = "RpcChildError";
-    this.kind = kind;
   }
 }
-
 export type RpcChild = {
   request: (method: string, params: unknown, timeoutMs: number) => Promise<RpcMessage>;
   notify: (method: string, params: unknown) => void;
@@ -667,112 +593,71 @@ export type RpcChild = {
   close: () => Promise<void>;
   isClosing: () => boolean;
 };
-
 export const startRpcChild = (
-  command: string[],
-  env: Record<string, string>,
-  onNotification?: (message: RpcMessage) => void,
+  cmd: string[],
+  env: StrMap,
+  onNotification?: (m: RpcMessage) => void,
 ): RpcChild => {
-  const proc = Bun.spawn(command, {
+  const proc = Bun.spawn(cmd, {
     env,
     stdin: "pipe",
     stdout: "pipe",
     stderr: "ignore",
     detached: true,
   });
-  const stdin = proc.stdin;
-  const reader = proc.stdout.getReader();
-  const decoder = new TextDecoder();
-  const pending = new Map<
-    number,
-    { resolve: (message: RpcMessage) => void; reject: (error: RpcChildError) => void }
-  >();
-  let seq = 0;
-  let ended = false;
-
-  const send = (payload: RpcMessage) => {
-    stdin.write(`${JSON.stringify(payload)}\n`);
+  const [stdin, reader, pending] = [
+    proc.stdin,
+    proc.stdout.getReader(),
+    new Map<number, (m: RpcMessage | RpcChildError) => void>(),
+  ];
+  let [seq, ended, closing, buf] = [0, false, undefined as Promise<void> | undefined, ""];
+  const send = (p: RpcMessage) => {
+    stdin.write(`${JSON.stringify(p)}\n`);
     stdin.flush();
   };
-
-  const endedPromise = (async () => {
-    let buffer = "";
-    try {
-      while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        buffer += decoder.decode(chunk.value, { stream: true });
-        for (let nl = buffer.indexOf("\n"); nl !== -1; nl = buffer.indexOf("\n")) {
-          const line = buffer.slice(0, nl).trim();
-          buffer = buffer.slice(nl + 1);
-          if (!line) continue;
-          let message: RpcMessage;
-          try {
-            message = JSON.parse(line) as RpcMessage;
-          } catch {
-            continue;
-          }
-          if (typeof message.id === "number" && pending.has(message.id)) {
-            const waiter = pending.get(message.id);
-            pending.delete(message.id);
-            waiter?.resolve(message);
-          } else if (message.id === undefined && typeof message.method === "string") {
-            onNotification?.(message);
-          }
-        }
-      }
-    } catch {
-    } finally {
-      ended = true;
-      for (const waiter of pending.values()) {
-        waiter.reject(new RpcChildError("exited", "The process ended before answering"));
-      }
-      pending.clear();
+  const endedPromise = pumpText(reader, (t) => {
+    buf += t;
+    for (let nl = buf.indexOf("\n"); nl !== -1; nl = buf.indexOf("\n")) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      const msg = line ? (parseJson(line) as RpcMessage | undefined) : undefined;
+      if (!msg) continue;
+      if (typeof msg.id === "number" && pending.has(msg.id)) {
+        const w = pending.get(msg.id);
+        pending.delete(msg.id);
+        w?.(msg);
+      } else if (msg.id === undefined && typeof msg.method === "string") onNotification?.(msg);
     }
-  })();
-
-  let closing: Promise<void> | undefined;
+  }).finally(() => {
+    ended = true;
+    for (const w of pending.values())
+      w(new RpcChildError("exited", "The process ended before answering"));
+    pending.clear();
+  });
   return {
     request: (method, params, timeoutMs) =>
-      new Promise<RpcMessage>((resolve, reject) => {
-        if (ended) {
-          reject(new RpcChildError("exited", "The process has ended"));
-          return;
-        }
-        seq += 1;
-        const id = seq;
+      new Promise<RpcMessage>((res, rej) => {
+        if (ended) return rej(new RpcChildError("exited", "The process has ended"));
+        const id = ++seq;
         const timer = setTimeout(() => {
-          if (pending.delete(id)) reject(new RpcChildError("timeout", `${method} timed out`));
+          if (pending.delete(id)) rej(new RpcChildError("timeout", `${method} timed out`));
         }, timeoutMs);
-        pending.set(id, {
-          resolve: (message) => {
-            clearTimeout(timer);
-            resolve(message);
-          },
-          reject: (error) => {
-            clearTimeout(timer);
-            reject(error);
-          },
+        pending.set(id, (v) => {
+          clearTimeout(timer);
+          if (v instanceof RpcChildError) rej(v);
+          else res(v);
         });
-        try {
-          send({ jsonrpc: "2.0", id, method, params });
-        } catch {
+        if (!tryOk(() => send({ jsonrpc: "2.0", id, method, params }))) {
           clearTimeout(timer);
           pending.delete(id);
-          reject(new RpcChildError("exited", "Could not write to the process"));
+          rej(new RpcChildError("exited", "Could not write to the process"));
         }
       }),
-    notify: (method, params) => {
-      try {
-        send({ jsonrpc: "2.0", method, params });
-      } catch {}
-    },
+    notify: (method, params) => tryRun(() => send({ jsonrpc: "2.0", method, params })),
     ended: endedPromise,
     close: () => {
       closing ??= (async () => {
-        try {
-          stdin.end();
-        } catch {}
+        tryRun(() => stdin.end());
         await reader.cancel().catch(() => {});
         await terminateProcess(proc);
       })();
@@ -781,31 +666,24 @@ export const startRpcChild = (
     isClosing: () => closing !== undefined,
   };
 };
-
 export const driverCall = async (
   child: RpcChild,
   method: string,
   params: unknown,
   timeoutMs: number,
 ): Promise<unknown> => {
-  let reply: RpcMessage;
-  try {
-    reply = await child.request(method, params, timeoutMs);
-  } catch (error) {
-    if (error instanceof RpcChildError && error.kind === "timeout") {
-      throw new AgentAuthDriverError("timeout", `${method} timed out`);
-    }
-    throw new AgentAuthDriverError("process_failed", `${method} got no answer`);
-  }
-  if (reply.error !== undefined) {
-    throw new AgentAuthDriverError("process_failed", `${method} failed`);
-  }
+  const reply = await child.request(method, params, timeoutMs).catch((e) => {
+    const t = e instanceof RpcChildError && e.kind === "timeout";
+    throw authErr(
+      t ? "timeout" : "process_failed",
+      t ? `${method} timed out` : `${method} got no answer`,
+    );
+  });
+  if (reply.error !== undefined) throw authErr("process_failed", `${method} failed`);
   return reply.result;
 };
-
 export const deadlineIn = (timeoutMs: number) => {
-  const deadline = Date.now() + timeoutMs;
-  return () => Math.max(1, deadline - Date.now());
+  const d = Date.now() + timeoutMs;
+  return () => Math.max(1, d - Date.now());
 };
-
 export const SETUP_CLIENT_INFO = { name: "cycle", version: "0.2" };

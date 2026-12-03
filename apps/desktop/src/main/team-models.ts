@@ -2,7 +2,7 @@ import type { GatewayAuthNeeded, TeamReason, TeamStatus } from "@cycle/protocol"
 import type { GatewayResult, GatewayTrigger } from "./gateway-provisioner.ts";
 import type { Tracker } from "./runtime.ts";
 
-export const RENEWAL_GUARD_WINDOW_MS = 10 * 60_000;
+export const RENEWAL_GUARD_WINDOW_MS = 600_000;
 
 export class RenewalGuard {
   readonly #now: () => number;
@@ -13,37 +13,23 @@ export class RenewalGuard {
     this.#now = now;
     this.#windowMs = windowMs;
   }
-
-  tryAcquire(locationId: string): boolean {
-    const current = this.#now();
-    const previous = this.#last.get(locationId);
-    if (previous !== undefined && current - previous < this.#windowMs) return false;
-    this.#last.set(locationId, current);
+  tryAcquire(id: string): boolean {
+    const [cur, prev] = [this.#now(), this.#last.get(id)];
+    if (prev !== undefined && cur - prev < this.#windowMs) return false;
+    this.#last.set(id, cur);
     return true;
   }
-
-  reset(locationId: string): void {
-    this.#last.delete(locationId);
-  }
-
-  resetAll(): void {
-    this.#last.clear();
-  }
+  reset = (id: string): void => void this.#last.delete(id);
+  resetAll = (): void => this.#last.clear();
 }
 
 export type TeamClient = {
   teamStatus(): Promise<TeamStatus>;
   refreshTeamModels(options?: { force?: boolean }): Promise<TeamStatus>;
 };
-
 export type TeamProvisioner = {
-  syncLocation(
-    locationId: string,
-    trigger: GatewayTrigger,
-    options: { force: boolean },
-  ): Promise<GatewayResult>;
+  syncLocation(id: string, trigger: GatewayTrigger, o: { force: boolean }): Promise<GatewayResult>;
 };
-
 export type TeamDeps = {
   provisioner: TeamProvisioner;
   renewAccount: () => Promise<unknown>;
@@ -65,204 +51,163 @@ const disconnected = (): TeamStatus => ({
   syncedAt: null,
   models: [],
 });
-
-const unsupported = (error: unknown): boolean =>
-  (error as { code?: unknown } | null)?.code === -32601;
-
-const reasonFromGateway = (
-  result: Exclude<GatewayResult, "ok" | "already_synced" | "signed_out" | "unsupported">,
-): TeamReason => {
-  switch (result) {
-    case "offline":
-      return "unreachable";
-    case "unauthorized":
-      return "unauthorized";
-    case "failed":
-      return "gateway_error";
-  }
-};
+const unsupported = (e: unknown): boolean => (e as { code?: unknown } | null)?.code === -32601;
 
 export class TeamModelsManager {
-  readonly #deps: TeamDeps;
+  readonly #d: TeamDeps;
   readonly #guard: RenewalGuard;
   readonly #throttled = new Set<string>();
   readonly #healing = new Map<string, Promise<void>>();
 
   constructor(deps: TeamDeps) {
-    this.#deps = deps;
+    this.#d = deps;
     this.#guard = new RenewalGuard(deps.now, deps.renewalWindowMs);
   }
 
-  async status(locationId: string): Promise<TeamStatus> {
-    const client = this.#deps.clientOf(locationId);
-    if (client === undefined) return disconnected();
-    let status: TeamStatus;
+  async status(id: string): Promise<TeamStatus> {
+    const c = this.#d.clientOf(id);
+    if (!c) return disconnected();
     try {
-      status = await client.teamStatus();
-    } catch (error) {
-      if (!unsupported(error)) this.#deps.log(`team models: status failed at ${locationId}`);
+      return this.#override(id, await c.teamStatus());
+    } catch (e) {
+      if (!unsupported(e)) this.#d.log(`team models: status failed at ${id}`);
       return disconnected();
     }
-    return this.#applyOverrides(locationId, status);
   }
 
-  async onConnected(locationId: string): Promise<void> {
-    const client = this.#deps.clientOf(locationId);
-    if (client === undefined) return;
-    let status: TeamStatus;
-    try {
-      status = await client.teamStatus();
-    } catch {
-      return;
-    }
-    if (
-      status.state === "error" &&
-      (status.reason === "unauthorized" || status.reason === "account_disabled")
-    ) {
-      await this.onAuthNeeded(locationId, { reason: status.reason, source: "refresh" });
-    }
+  async onConnected(id: string): Promise<void> {
+    const st = await this.#d
+      .clientOf(id)
+      ?.teamStatus()
+      .catch(() => undefined);
+    if (st?.state === "error" && (st.reason === "unauthorized" || st.reason === "account_disabled"))
+      await this.onAuthNeeded(id, { reason: st.reason, source: "refresh" });
   }
 
-  async refresh(locationId: string): Promise<TeamStatus> {
-    const client = this.#deps.clientOf(locationId);
-    if (client === undefined) return disconnected();
-    try {
-      const status = await client.refreshTeamModels({ force: true });
-      const effective = this.#applyOverrides(locationId, status);
-      this.#noteSynced(locationId, effective, "refresh");
-      return effective;
-    } catch (error) {
-      if (unsupported(error)) return disconnected();
-      this.#deps.log(`team models: refresh failed at ${locationId}`);
-      return this.#failure(locationId, "other", "refresh");
-    }
-  }
+  refresh = (id: string) => this.#syncModels(id, "refresh", "team models: refresh failed");
 
-  async reconnect(locationId: string): Promise<TeamStatus> {
-    this.resetGuard(locationId);
-    const client = this.#deps.clientOf(locationId);
-    if (client === undefined) return disconnected();
-    const synced = await this.#deps.provisioner
-      .syncLocation(locationId, "manual", { force: true })
+  async reconnect(id: string): Promise<TeamStatus> {
+    this.resetGuard(id);
+    if (!this.#d.clientOf(id)) return disconnected();
+    const res = await this.#d.provisioner
+      .syncLocation(id, "manual", { force: true })
       .catch(() => "failed" as const);
-    if (synced === "unsupported" || synced === "signed_out") return disconnected();
-    if (synced !== "ok" && synced !== "already_synced") {
-      const reason = reasonFromGateway(synced);
-      this.#deps.log(`team models: reconnect ${reason} at ${locationId}`);
-      return this.#failure(locationId, reason, "reconnect");
+    if (res === "unsupported" || res === "signed_out") return disconnected();
+    if (res !== "ok" && res !== "already_synced") {
+      const reason: TeamReason =
+        res === "offline"
+          ? "unreachable"
+          : res === "unauthorized"
+            ? "unauthorized"
+            : "gateway_error";
+      this.#d.log(`team models: reconnect ${reason} at ${id}`);
+      return this.#failure(id, reason, "reconnect");
     }
+    return this.#syncModels(id, "reconnect", "team models: reconnect refresh failed");
+  }
+
+  async #syncModels(
+    id: string,
+    trigger: "reconnect" | "refresh",
+    failMsg: string,
+  ): Promise<TeamStatus> {
+    const c = this.#d.clientOf(id);
+    if (!c) return disconnected();
     try {
-      const status = await client.refreshTeamModels({ force: true });
-      const effective = this.#applyOverrides(locationId, status);
-      this.#noteSynced(locationId, effective, "reconnect");
-      return effective;
-    } catch (error) {
-      if (unsupported(error)) return disconnected();
-      this.#deps.log(`team models: reconnect refresh failed at ${locationId}`);
-      return this.#failure(locationId, "other", "reconnect");
+      const eff = this.#override(id, await c.refreshTeamModels({ force: true }));
+      const ok = eff.state === "connected";
+      this.#d.track("team_models_synced", {
+        result: ok ? "ok" : "error",
+        reason: ok ? "none" : (eff.reason ?? "other"),
+        trigger,
+        location: this.#d.kindOf(id),
+        model_count: eff.models.length,
+      });
+      return eff;
+    } catch (e) {
+      if (unsupported(e)) return disconnected();
+      this.#d.log(`${failMsg} at ${id}`);
+      return this.#failure(id, "other", trigger);
     }
   }
 
-  onAuthNeeded(locationId: string, event: GatewayAuthNeeded): Promise<void> {
-    const location = this.#deps.kindOf(locationId);
-    if (event.reason === "account_disabled") {
-      this.#throttled.delete(locationId);
-      this.#deps.log(`team models: account_disabled at ${locationId}`);
-      this.#deps.track("team_models_healed", {
+  onAuthNeeded(id: string, ev: GatewayAuthNeeded): Promise<void> {
+    const location = this.#d.kindOf(id);
+    if (ev.reason === "account_disabled") {
+      this.#throttled.delete(id);
+      this.#d.log(`team models: account_disabled at ${id}`);
+      this.#d.track("team_models_healed", {
         result: "account_disabled",
-        trigger: event.source,
+        trigger: ev.source,
         location,
       });
-      return this.#deps.renewAccount().then(
+      return this.#d.renewAccount().then(
         () => undefined,
         () => undefined,
       );
     }
-
-    const existing = this.#healing.get(locationId);
-    if (existing !== undefined) return existing;
-
-    if (!this.#guard.tryAcquire(locationId)) {
-      this.#throttled.add(locationId);
-      this.#deps.changed?.(locationId);
-      this.#deps.log(`team models: renewal_throttled at ${locationId}`);
-      this.#deps.track("team_models_healed", {
-        result: "throttled",
-        trigger: event.source,
-        location,
-      });
+    const existing = this.#healing.get(id);
+    if (existing) return existing;
+    if (!this.#guard.tryAcquire(id)) {
+      this.#throttled.add(id);
+      this.#d.changed?.(id);
+      this.#d.log(`team models: renewal_throttled at ${id}`);
+      this.#d.track("team_models_healed", { result: "throttled", trigger: ev.source, location });
       return Promise.resolve();
     }
-
-    this.#throttled.delete(locationId);
-    const run = this.#deps.provisioner
-      .syncLocation(locationId, "auto_heal", { force: true })
+    this.#throttled.delete(id);
+    const run = this.#d.provisioner
+      .syncLocation(id, "auto_heal", { force: true })
       .catch(() => "failed" as const)
-      .then((result) => {
-        const ok = result === "ok" || result === "already_synced";
+      .then((r) => {
+        const ok = r === "ok" || r === "already_synced";
         if (!ok) {
-          this.#guard.reset(locationId);
-          this.#deps.log(`team models: auto_heal ${result} at ${locationId}`);
+          this.#guard.reset(id);
+          this.#d.log(`team models: auto_heal ${r} at ${id}`);
         }
-        this.#deps.track("team_models_healed", {
+        this.#d.track("team_models_healed", {
           result: ok ? "ok" : "failed",
-          trigger: event.source,
+          trigger: ev.source,
           location,
         });
       })
       .finally(() => {
-        if (this.#healing.get(locationId) === run) this.#healing.delete(locationId);
+        if (this.#healing.get(id) === run) this.#healing.delete(id);
       });
-    this.#healing.set(locationId, run);
+    this.#healing.set(id, run);
     return run;
   }
 
-  resetGuard(locationId?: string): void {
-    if (locationId !== undefined) {
-      this.#guard.reset(locationId);
-      if (this.#throttled.delete(locationId)) this.#deps.changed?.(locationId);
+  resetGuard(id?: string): void {
+    if (id !== undefined) {
+      this.#guard.reset(id);
+      if (this.#throttled.delete(id)) this.#d.changed?.(id);
       return;
     }
     const affected = [...this.#throttled];
     this.#guard.resetAll();
     this.#throttled.clear();
-    for (const id of affected) this.#deps.changed?.(id);
+    for (const k of affected) this.#d.changed?.(k);
   }
 
-  #applyOverrides(locationId: string, status: TeamStatus): TeamStatus {
-    if (status.state === "connected" || status.state === "disconnected") {
-      this.#throttled.delete(locationId);
-      return status;
+  #override(id: string, st: TeamStatus): TeamStatus {
+    if (st.state === "connected" || st.state === "disconnected") {
+      this.#throttled.delete(id);
+      return st;
     }
-    if (
-      this.#throttled.has(locationId) &&
-      status.state === "error" &&
-      status.reason === "unauthorized"
-    ) {
-      return { ...status, state: "error", reason: "renewal_throttled" };
-    }
-    return status;
+    return this.#throttled.has(id) && st.state === "error" && st.reason === "unauthorized"
+      ? { ...st, state: "error", reason: "renewal_throttled" }
+      : st;
   }
 
-  #failure(locationId: string, reason: TeamReason, trigger: "reconnect" | "refresh"): TeamStatus {
-    this.#deps.track("team_models_synced", {
+  #failure(id: string, reason: TeamReason, trigger: "reconnect" | "refresh"): TeamStatus {
+    this.#d.track("team_models_synced", {
       result: "error",
       reason,
       trigger,
-      location: this.#deps.kindOf(locationId),
+      location: this.#d.kindOf(id),
       model_count: 0,
     });
     return { ...disconnected(), state: "error", reason };
-  }
-
-  #noteSynced(locationId: string, status: TeamStatus, trigger: "reconnect" | "refresh"): void {
-    const ok = status.state === "connected";
-    this.#deps.track("team_models_synced", {
-      result: ok ? "ok" : "error",
-      reason: ok ? "none" : (status.reason ?? "other"),
-      trigger,
-      location: this.#deps.kindOf(locationId),
-      model_count: status.models.length,
-    });
   }
 }

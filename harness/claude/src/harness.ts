@@ -32,23 +32,11 @@ import { launchClaudeAdapter, runAdapter } from "./run.ts";
 
 export const ClaudeConfigSchema = z
   .object({
-    /**
-     * Claude's own config directory: its login and its transcripts. Default `<dataDir>/claude`, a
-     * directory of its own. To use an existing login, point this at it (`~/.claude`) on purpose.
-     */
     configDir: z.string().optional(),
-    /** Names of the daemon's own variables the Claude process may see. */
     allowEnv: z.array(z.string()).default(HOST_HOME_AGENT_ENV),
-    /** Variables set to a value, e.g. a key or a base URL. Written here, never inherited. */
     env: z.record(z.string(), z.string()).default({}),
-    /**
-     * Start a session's Claude process when the session is made, so its slash commands are known
-     * before the first message (decision 0014). Costs about 230 MB per new session until it is idle.
-     */
     warmStart: z.boolean().default(true),
-    /** How many sessions may hold a process that has had no prompt yet; past it the oldest is let go. */
     maxWarm: z.number().int().min(1).default(3),
-    /** Ask Claude for a model-written progress line for each sub-agent: a model call each. */
     progressSummaries: z.boolean().default(true),
   })
   .default({
@@ -61,14 +49,9 @@ export const ClaudeConfigSchema = z
 
 export type ClaudeConfig = z.infer<typeof ClaudeConfigSchema>;
 
-/** The name the Claude Code binary is shipped under, beside the daemon. */
 const BINARY = "claude";
 const claudeExecutable = () => shippedExecutable(BINARY);
 
-/**
- * The binary a Claude session runs, which sign-in, sign-out and the setup page must use too: the one shipped beside the
- * daemon, else the SDK's bundled one (what the adapter falls back to when it is given none).
- */
 export const locateClaudeBinary = ():
   | { source: "builtin"; path: string }
   | { source: "missing" } => {
@@ -82,10 +65,6 @@ export const locateClaudeBinary = ():
     : { source: "missing" };
 };
 
-/**
- * What a new Claude session is set to before the person's own defaults (agents.ts `newSession`): Sonnet at medium effort,
- * with Opus as its advisor. The owner chose these on 2026-11-24 (.agents/notes/2026-11-24-claude-advisor.md).
- */
 export const CLAUDE_NEW_SESSION = { model: "sonnet", effort: "medium", advisor: "opus" } as const;
 
 export const CLAUDE_CONFIG_SCHEMA = {
@@ -110,7 +89,6 @@ export const CLAUDE_CONFIG_SCHEMA = {
         title: m.name,
         ...(m.description !== undefined ? { description: m.description } : {}),
       })),
-      // Claude takes any model name it knows, a full id included: these are the ones offered.
       _meta: { [META.open]: true },
       default: CLAUDE_NEW_SESSION.model,
     },
@@ -135,13 +113,11 @@ export const CLAUDE_CONFIG_SCHEMA = {
         description: a.description,
       })),
       default: CLAUDE_NEW_SESSION.advisor,
-      // Set in the agent's defaults and a session's settings, not beside the message box (the owner, 2026-11-24).
       _meta: { [META.composer]: false },
     },
   },
 } as const;
 
-/** What the Claude process is allowed to see, and nothing else. */
 export const claudeEnv = (
   config: ClaudeConfig,
   dataDir: string,
@@ -149,14 +125,10 @@ export const claudeEnv = (
 ): Record<string, string> => {
   const configDir = config.configDir ?? join(dataDir, "claude");
   const merged = harnessEnv(config, inherited, { CLAUDE_CONFIG_DIR: configDir });
-  // Host HOME is passed through via allowEnv so macOS login.keychain-db and host dev tools (git/gh/ssh) work,
-  // while CLAUDE_CONFIG_DIR isolates settings, transcripts, and Claude's hashed keychain item (CYC-401).
-  // Fall back to CLAUDE_CONFIG_DIR when no non-empty HOME was inherited or configured.
   if (!merged.HOME) merged.HOME = merged.CLAUDE_CONFIG_DIR || configDir;
   return merged;
 };
 
-/** When `claudeEnv` made HOME up (it is the config directory), that HOME gets a keychain before Claude runs in it. */
 const keychainIfMadeUp = (env: Record<string, string>): void => {
   if (env.HOME === env.CLAUDE_CONFIG_DIR) ensureHomeKeychain(env.HOME);
 };
@@ -169,7 +141,6 @@ export const claudeHarness: Harness<{ claude: ClaudeConfig }> = {
   storageDir: ({ config, dataDir, inherited }) =>
     claudeEnv(config.claude, dataDir, inherited).CLAUDE_CONFIG_DIR,
   cli: {
-    // Match `locateClaudeBinary()` first so `cycle login claude` and the daemon share one binary signature on macOS.
     executable: () => claudeExecutable() ?? sdkBundledClaude() ?? Bun.which("claude") ?? undefined,
     env: ({ config, dataDir, inherited }) => claudeEnv(config.claude, dataDir, inherited),
     login: ["auth", "login"],
@@ -186,10 +157,7 @@ export const claudeHarness: Harness<{ claude: ClaudeConfig }> = {
     protectedFiles,
     hasSecrets,
   }) => {
-    // Before anything here starts Claude: sessions, plugins and the setup page all run it with this HOME.
     keychainIfMadeUp(claudeEnv(config.claude, dataDir, inherited));
-    // The session's variables, for Claude's commands only (harness/claude env-file.ts). What a former daemon wrote has
-    // no process left to read it.
     const envFiles = join(dataDir, "claude-env");
     clearSessionEnvFiles(envFiles);
     const buildAdapterConfig = ({
@@ -226,9 +194,7 @@ export const claudeHarness: Harness<{ claude: ClaudeConfig }> = {
       steer: true,
       sessionPlugins: true,
       usesLoopRole: true,
-      // In the executable, the Claude binary shipped beside it must be there: say so now, not on the first prompt.
       available: () => claudeExecutable() === undefined || existsSync(claudeExecutable() as string),
-      // Each session has a process of its own once it is made (decision 0014): 0 when warmStart is off (never unlimited).
       maxAhead: () => {
         const runtime = claudeEffectiveRuntime(config.claude, agentSettings).values;
         return runtime.warmStart ? runtime.maxWarm : 0;
@@ -236,7 +202,6 @@ export const claudeHarness: Harness<{ claude: ClaudeConfig }> = {
       ...(self !== undefined
         ? { command: [...self, "adapter", "claude"] }
         : { inProcess: (ctx) => launchClaudeAdapter(buildAdapterConfig(ctx)) }),
-      // Claude's own command line, with what a Claude session gets and nothing more, in a folder that is no project.
       plugins: new ClaudePlugins({
         executable: claudeExecutable(),
         env: { PATH: inherited.PATH ?? "", ...claudeEnv(config.claude, dataDir, inherited) },

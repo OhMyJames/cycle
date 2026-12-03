@@ -28,20 +28,51 @@ import { confineDoc, readTextInside, writeSidecarInside } from "./fs.ts";
 const SIDECAR_BYTES = 4 * 1024 * 1024;
 const CONFLICT = /^(<{7}|={7}|>{7})( |$)/m;
 
-const refused = (path: string, reason: string, message: string) =>
-  new RpcError(INVALID_PARAMS, message, { path, reason });
-
-const versionOf = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
-
 export type Author = { name: string; kind: "human" | "agent" };
 
-type Loaded = {
+export const docPrompt = (input: {
+  path: string;
+  anchor: DocAnchor;
+  intent: DocIntent;
   text: string;
-  version: string;
-  doc: MrsfDocument;
-  existed: boolean;
+}): string => {
+  const { path, anchor, intent, text } = input;
+  const lines = anchor.quote.split("\n");
+  const quoted = [
+    ...lines.slice(0, 12).map((l) => `> ${l}`),
+    ...(lines.length > 12 ? ["> …"] : []),
+  ].join("\n");
+  const where =
+    anchor.startLine === anchor.endLine
+      ? `line ${anchor.startLine}`
+      : `lines ${anchor.startLine}–${anchor.endLine}`;
+  const rest =
+    intent === "ask"
+      ? [
+          "This is a question about that text:",
+          "",
+          text,
+          "",
+          "Answer it. Do not change any file: this is a question, not a request to edit.",
+        ]
+      : [
+          "This is a request to change that text:",
+          "",
+          text,
+          "",
+          `Make the change in \`${path}\` and nowhere else, as small as it can be, leaving the rest of the document as it is. Then say in a sentence or two what you changed.`,
+        ];
+  return [
+    `A comment on \`${path}\`, ${where}. The text it is about:\n\n${quoted}\n`,
+    ...rest,
+    "",
+    "Your last message of this turn is saved as the reply to the comment, so write it as the reply itself, in the language the comment is written in, with no account of the steps you took.",
+  ].join("\n");
 };
 
+const refused = (path: string, reason: string, message: string) =>
+  new RpcError(INVALID_PARAMS, message, { path, reason });
+const versionOf = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const emptyDoc = (path: string): MrsfDocument => ({
   mrsf_version: "1.0",
   document: basename(path),
@@ -58,7 +89,14 @@ const parse = (path: string, yaml: string): MrsfDocument => {
   }
 };
 
-const lost = (c: Comment): boolean => c.x_reanchor_status === "orphaned";
+const commentOf = (c: Comment): DocComment => ({
+  id: c.id,
+  author: c.author,
+  authorKind: c.x_author_kind === "agent" ? "agent" : "human",
+  ...(c.x_intent === "ask" || c.x_intent === "edit" ? { intent: c.x_intent } : {}),
+  text: c.text,
+  timestamp: c.timestamp,
+});
 
 const threadsOf = (doc: MrsfDocument): DocThread[] => {
   const byId = new Map(doc.comments.map((c) => [c.id, c]));
@@ -75,7 +113,7 @@ const threadsOf = (doc: MrsfDocument): DocThread[] => {
         endLine: root.end_line ?? root.line ?? 1,
         endColumn: root.end_column ?? 0,
         quote: typeof root.x_quote === "string" ? root.x_quote : (root.selected_text ?? ""),
-        lost: lost(root),
+        lost: root.x_reanchor_status === "orphaned",
       },
       comments: members.map(commentOf),
     });
@@ -83,30 +121,20 @@ const threadsOf = (doc: MrsfDocument): DocThread[] => {
   return threads;
 };
 
-const commentOf = (c: Comment): DocComment => {
-  const intent = c.x_intent;
-  return {
-    id: c.id,
-    author: c.author,
-    authorKind: c.x_author_kind === "agent" ? "agent" : "human",
-    ...(intent === "ask" || intent === "edit" ? { intent } : {}),
-    text: c.text,
-    timestamp: c.timestamp,
-  };
-};
-
 const reanchor = (doc: MrsfDocument, text: string): void => {
   if (doc.comments.length === 0) return;
-  const results = reanchorDocumentText(doc, text, { proximityWindow: Number.MAX_SAFE_INTEGER });
-  applyReanchorResults(doc, results, { updateText: true });
+  applyReanchorResults(
+    doc,
+    reanchorDocumentText(doc, text, { proximityWindow: Number.MAX_SAFE_INTEGER }),
+    { updateText: true },
+  );
 };
 
 export class Docs {
   readonly #queue = new Map<string, Promise<unknown>>();
 
   #serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const last = this.#queue.get(key) ?? Promise.resolve();
-    const next = last.then(fn, fn);
+    const next = (this.#queue.get(key) ?? Promise.resolve()).then(fn, fn);
     const tail = next.catch(() => undefined);
     this.#queue.set(key, tail);
     void tail.then(() => {
@@ -115,7 +143,7 @@ export class Docs {
     return next;
   }
 
-  async #load(cwd: string, path: string): Promise<Loaded & { sidecar: string }> {
+  async #load(cwd: string, path: string) {
     const { root, sidecar } = await confineDoc(cwd, path);
     const sidecarPath = relative(root, sidecar).split(sep).join("/");
     const { text, bytes } = await readTextInside(cwd, path, DOC_LIMITS.bytes, "too_large");
@@ -125,8 +153,12 @@ export class Docs {
     } catch (error) {
       if (!(error instanceof RpcError && error.code === RESOURCE_NOT_FOUND)) throw error;
     }
-    const doc = yaml === undefined ? emptyDoc(path) : parse(path, yaml);
-    return { text, version: versionOf(bytes), doc, existed: yaml !== undefined, sidecar };
+    return {
+      text,
+      version: versionOf(bytes),
+      doc: yaml === undefined ? emptyDoc(path) : parse(path, yaml),
+      sidecar,
+    };
   }
 
   read(cwd: string, path: string): Promise<DocRead> {

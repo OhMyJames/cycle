@@ -1,39 +1,27 @@
-// What the context window holds, by kind, as Claude Code's `/context` counts it: carried on the `usage_update` that
-// ends a turn (docs/protocol.md §8). Asked of the process with `getContextUsage({ detail: "summary" })`, which answers
-// from the last response's usage and local estimates, without calling the API.
 import type { Query } from "@anthropic-ai/claude-agent-sdk";
 
-/** `_meta` key on a `usage_update`: what the window holds. Same as `META.context`. */
 export const CONTEXT_META = "cycle/context";
 
-/** How long the end of a turn waits for the breakdown before it tells the usage without one. */
 export const CONTEXT_WAIT_MS = 2000;
 
 const KINDS = ["used", "free", "buffer", "deferred"] as const;
 
 export type ContextPart = {
-  /** Which part this is (`system_prompt`, `messages`, …): stable where `name` is not. Absent from an older CLI. */
   id?: string;
-  /** The CLI's own English name for it, for a part a client does not know by its id. */
   name: string;
   tokens: number;
-  /** `used` is in the window; `free` is what is left; `buffer` is kept for compaction; `deferred` is not loaded. */
   kind: (typeof KINDS)[number];
 };
 
 export type ContextBreakdown = {
-  /** The window Claude Code measures against: the model's, or its compaction window when that is smaller. */
   window: number;
-  /** Each part with tokens in it, in the CLI's order. */
   parts: ContextPart[];
-  /** Where automatic compaction starts, in tokens; absent when it is off. */
   autoCompactAt?: number;
 };
 
 const count = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
 
-/** The breakdown in an answer of `getContextUsage`, or `undefined` when it is not one. */
 export const contextBreakdownOf = (answer: unknown): ContextBreakdown | undefined => {
   if (typeof answer !== "object" || answer === null) return undefined;
   const a = answer as Record<string, unknown>;
@@ -64,7 +52,6 @@ export const contextBreakdownOf = (answer: unknown): ContextBreakdown | undefine
   };
 };
 
-/** Asks the process what its window holds; `undefined` when it cannot say, or not in time. */
 export const askContext = async (
   query: Query | undefined,
   waitMs = CONTEXT_WAIT_MS,

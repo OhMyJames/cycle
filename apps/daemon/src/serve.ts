@@ -1,33 +1,16 @@
 import { writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { compiled } from "@cycle/harness";
 import { CYCLE_PROTOCOL_VERSION, type DaemonUpdateState } from "@cycle/protocol";
-import { builtinPlugins, sessionPlugins } from "./builtin-plugins.ts";
-import {
-  type Config,
-  ConfigSchema,
-  captureConfigMtime,
-  loadConfig,
-  type Paths,
-  secureConfigFile,
-} from "./config.ts";
+import { builtinPlugins, hostExtensions, sessionPlugins } from "./builtin-plugins.ts";
+import * as cfg from "./config.ts";
 import { Daemon, defaultTerminals } from "./daemon.ts";
 import { ExecutorClient } from "./executor-client.ts";
 import { agentsFor, HARNESSES } from "./harnesses.ts";
 import { errorText, type FileLogger, fileLogger } from "./logger.ts";
 import { RELEASE_KEYS, verifySignature } from "./release-keys.ts";
-import { compiled } from "./self.ts";
-import {
-  forgetStaged,
-  QUIET_MS,
-  recordBad,
-  SelfUpdate,
-  type Staged,
-  swapBack,
-  swapIn,
-  whyNotUpdatable,
-} from "./self-update.ts";
-import { checkFolder, startAndWait } from "./self-update-host.ts";
+import * as su from "./self-update.ts";
 import { agentHomesOf } from "./storage.ts";
 import { AlreadyRunningError, listenUnix } from "./transport/server.ts";
 import { installOf } from "./update.ts";
@@ -40,70 +23,61 @@ export type ServeOptions = {
   switched?: () => void;
 };
 
-const minutes = (value: number): number | undefined => (value > 0 ? value * 60_000 : undefined);
+const minutes = (v: number): number | undefined => (v > 0 ? v * 60_000 : undefined);
+const loggerFor = (paths: cfg.Paths, c: cfg.Config, echo?: (line: string) => void): FileLogger =>
+  fileLogger({ path: paths.log, ...c.log, ...(echo ? { echo } : {}) });
 
-const loggerFor = (paths: Paths, config: Config, echo?: (line: string) => void): FileLogger =>
-  fileLogger({ path: paths.log, ...config.log, ...(echo !== undefined ? { echo } : {}) });
-
-export const serve = async (paths: Paths, options: ServeOptions = {}) => {
-  let config: Config;
-  let configLoadedMtimeMs: number | undefined;
+export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
+  let config: cfg.Config;
+  let loadedMtimeMs: number | undefined;
   try {
-    configLoadedMtimeMs = captureConfigMtime(paths.config);
-    config = await loadConfig(paths.config);
-  } catch (error) {
-    const log = loggerFor(paths, ConfigSchema.parse({}), options.echo);
-    log.error("start_failed", { error: errorText(error) });
+    loadedMtimeMs = cfg.captureConfigMtime(paths.config);
+    config = await cfg.loadConfig(paths.config);
+  } catch (e) {
+    const log = loggerFor(paths, cfg.ConfigSchema.parse({}), options.echo);
+    log.error("start_failed", { error: errorText(e) });
     log.close();
-    throw error;
+    throw e;
   }
   const log = loggerFor(paths, config, options.echo);
   log.info("daemon_starting", { version: VERSION, pid: process.pid, level: config.log.level });
   try {
-    const was = await secureConfigFile(paths.config);
+    const was = await cfg.secureConfigFile(paths.config);
     if (was !== undefined)
       log.warn("config_mode_tightened", { path: paths.config, was: was.toString(8) });
-  } catch (error) {
-    log.warn("config_mode_unsafe", { path: paths.config, error: errorText(error) });
+  } catch (e) {
+    log.warn("config_mode_unsafe", { path: paths.config, error: errorText(e) });
   }
   let daemon: Daemon;
-  const executable = process.execPath;
-  const installDir = dirname(executable);
-  const notUpdating = whyNotUpdatable({
+  const [executable, installDir] = [process.execPath, dirname(process.execPath)];
+  const notUpdating = su.whyNotUpdatable({
     version: VERSION,
     install: installOf(executable, compiled()),
     keys: RELEASE_KEYS,
     env: process.env,
   });
-  let updater: SelfUpdate | undefined;
+  let updater: su.SelfUpdate | undefined;
   const updateState = (): DaemonUpdateState => {
-    const state = updater?.state;
-    if (state === undefined || state.updates === "off") return { version: VERSION, updates: "off" };
-    return {
-      version: VERSION,
-      updates: "on",
-      ...(state.pending !== undefined
-        ? {
-            pending: {
-              version: state.pending.version,
-              ...(state.phase !== undefined
-                ? {
-                    state: state.phase.state,
-                    since: new Date(state.phase.since).toISOString(),
-                    ...(state.phase.forceAt !== undefined
-                      ? { forceAt: new Date(state.phase.forceAt).toISOString() }
-                      : {}),
-                  }
-                : {}),
-            },
-          }
-        : {}),
-    };
+    const st = updater?.state;
+    if (!st || st.updates === "off") return { version: VERSION, updates: "off" };
+    const ph = st.phase;
+    const forcePart =
+      ph?.forceAt !== undefined ? { forceAt: new Date(ph.forceAt).toISOString() } : {};
+    const phasePart = ph
+      ? { state: ph.state, since: new Date(ph.since).toISOString(), ...forcePart }
+      : {};
+    const pending = st.pending ? { version: st.pending.version, ...phasePart } : undefined;
+    return { version: VERSION, updates: "on", ...(pending ? { pending } : {}) };
   };
-  const builtin = builtinPlugins();
-  const session = sessionPlugins();
-  const agentIdleMs = minutes(config.idle.agentMinutes);
-  const attachedAgentIdleMs = minutes(config.idle.attachedAgentMinutes);
+  const [builtin, session, extensions] = [
+    builtinPlugins(),
+    sessionPlugins(),
+    hostExtensions(paths.dataDir),
+  ];
+  const [agentIdleMs, attachedAgentIdleMs] = [
+    minutes(config.idle.agentMinutes),
+    minutes(config.idle.attachedAgentMinutes),
+  ];
   let refusing = false;
   let server: Awaited<ReturnType<typeof listenUnix>>;
   let executorClient: ExecutorClient | undefined;
@@ -115,13 +89,11 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
       agentHomes: () => agentHomesOf(HARNESSES, config, paths.dataDir, process.env),
       version: VERSION,
       log,
-      ...(builtin !== undefined ? { builtinPlugins: builtin } : {}),
-      ...(session !== undefined ? { sessionPlugins: session } : {}),
+      ...(builtin ? { builtinPlugins: builtin } : {}),
+      ...(session ? { sessionPlugins: session } : {}),
+      ...(extensions ? { extensions } : {}),
       terminals: defaultTerminals(process.env, config.terminal),
-      configFile: {
-        path: paths.config,
-        ...(configLoadedMtimeMs !== undefined ? { loadedMtimeMs: configLoadedMtimeMs } : {}),
-      },
+      configFile: { path: paths.config, ...(loadedMtimeMs !== undefined ? { loadedMtimeMs } : {}) },
       ...(agentIdleMs !== undefined ? { agentIdleMs } : {}),
       ...(attachedAgentIdleMs !== undefined ? { attachedAgentIdleMs } : {}),
       updateState,
@@ -132,23 +104,20 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
       path: paths.socket,
       onListening: () => writeFileSync(pidFile, `${process.pid}\n`),
       onConnection: ({ stream, close }) => {
-        if (refusing) {
-          close();
-          return;
-        }
+        if (refusing) return close();
         const id = ++clients;
         log.info("client_connected", { client: id });
         void daemon.accept(stream).closed.then(() => log.info("client_left", { client: id }));
       },
     });
-  } catch (error) {
-    if (error instanceof AlreadyRunningError) log.info("start_failed", { error: errorText(error) });
-    else log.error("start_failed", { error: errorText(error) });
+  } catch (e) {
+    if (e instanceof AlreadyRunningError) log.info("start_failed", { error: errorText(e) });
+    else log.error("start_failed", { error: errorText(e) });
     log.close();
-    throw error;
+    throw e;
   }
   log.info("listening", { socket: paths.socket });
-  if (config.executor !== undefined) {
+  if (config.executor) {
     executorClient = new ExecutorClient({
       daemon,
       dataDir: paths.dataDir,
@@ -170,10 +139,9 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
       });
       await executorClient?.close();
       await daemon.close();
-      if (beforeRelease !== undefined)
-        await beforeRelease().catch((error: unknown) =>
-          log.warn("self_update_swap_failed", { error: errorText(error) }),
-        );
+      await beforeRelease?.().catch((e: unknown) =>
+        log.warn("self_update_swap_failed", { error: errorText(e) }),
+      );
       await rm(pidFile, { force: true });
       server.close();
       log.info("daemon_stopped");
@@ -183,7 +151,7 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
   };
   const exitAfter = minutes(config.idle.exitMinutes);
   const sweep = setInterval(() => {
-    if (closing !== undefined) return;
+    if (closing) return;
     daemon.reclaimIdleAgents();
     const since = daemon.idleSince();
     if (exitAfter === undefined || since === undefined || Date.now() - since < exitAfter) return;
@@ -191,36 +159,35 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
     void close().then(options.idleExit ?? (() => process.exit(0)));
   }, options.sweepMs ?? 30_000);
 
-  const switchTo = async (staged: Staged): Promise<void> => {
-    if (closing !== undefined) return;
+  const switchTo = async (staged: su.Staged): Promise<void> => {
+    if (closing) return;
     const stateFile = join(paths.dataDir, "daemon-update.json");
     let swapped = false;
     await close(async () => {
-      await swapIn(installDir);
+      await su.swapIn(installDir);
       swapped = true;
     });
-    const program = join(installDir, "cycle");
-    const done = options.switched ?? (() => process.exit(0));
+    const [program, done] = [
+      join(installDir, "cycle"),
+      options.switched ?? (() => process.exit(0)),
+    ];
     if (swapped) {
-      const started = await startAndWait(paths, program);
-      if (started.listening) {
-        done();
-        return;
-      }
+      const started = await su.startAndWait(paths, program);
+      if (started.listening) return done();
       started.kill();
-      await swapBack(installDir).catch((error: unknown) =>
-        log.warn("self_update_swap_back_failed", { error: errorText(error) }),
-      );
+      await su
+        .swapBack(installDir)
+        .catch((e: unknown) => log.warn("self_update_swap_back_failed", { error: errorText(e) }));
     } else {
-      await forgetStaged(installDir).catch(() => {});
+      await su.forgetStaged(installDir).catch(() => {});
     }
-    await recordBad(stateFile, staged.version).catch(() => {});
-    await startAndWait(paths, program).catch(() => undefined);
+    await su.recordBad(stateFile, staged.version).catch(() => {});
+    await su.startAndWait(paths, program).catch(() => undefined);
     done();
   };
 
   if (notUpdating === undefined) {
-    updater = new SelfUpdate({
+    updater = new su.SelfUpdate({
       version: VERSION,
       platform: process.platform,
       arch: process.arch,
@@ -230,12 +197,12 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
       verify: verifySignature,
       fetch,
       stateFile: join(paths.dataDir, "daemon-update.json"),
-      check: checkFolder(executable),
-      idle: () => daemon.quietForUpdate(QUIET_MS),
+      check: su.checkFolder(executable),
+      idle: () => daemon.quietForUpdate(su.QUIET_MS),
       drained: () => daemon.drainedForUpdate(),
-      setDraining: (draining) => {
-        daemon.setDraining(draining);
-        executorClient?.setDraining(draining);
+      setDraining: (d) => {
+        daemon.setDraining(d);
+        executorClient?.setDraining(d);
       },
       forced: () => daemon.noteForcedStop(),
       changed: () => daemon.announceUpdate(),
@@ -246,7 +213,7 @@ export const serve = async (paths: Paths, options: ServeOptions = {}) => {
     });
     await updater
       .start()
-      .catch((error: unknown) => log.warn("self_update_start_failed", { error: errorText(error) }));
+      .catch((e: unknown) => log.warn("self_update_start_failed", { error: errorText(e) }));
     log.info("self_update_on", {});
   } else {
     log.info("self_update_off", { why: notUpdating });
@@ -263,11 +230,10 @@ export const onSignalsAndCrashes = (running: Awaited<ReturnType<typeof serve>>):
     await running.close();
     process.exit(0);
   };
-  process.on("SIGINT", stop("SIGINT"));
-  process.on("SIGTERM", stop("SIGTERM"));
-  const died = (kind: string) => (error: unknown) => {
-    running.log.error(kind, { error: errorText(error, true) });
-    console.error(error);
+  for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, stop(sig));
+  const died = (kind: string) => (e: unknown) => {
+    running.log.error(kind, { error: errorText(e, true) });
+    console.error(e);
     process.exit(1);
   };
   process.on("uncaughtException", died("uncaught_exception"));

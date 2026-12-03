@@ -5,176 +5,145 @@ import { join } from "node:path";
 import { Duplex, Readable, Writable } from "node:stream";
 import { ndJsonStream, type Stream } from "@agentclientprotocol/sdk/experimental/v2";
 
-export type Channel = {
-  stream: Stream;
-  close: () => void;
-  diagnostics?: () => string;
-};
-
-const OUTPUT_LIMIT = 1_000_000;
-
-const tailOf = (path: string, chars: number): string => {
-  try {
-    return readFileSync(path, "utf8").trim().slice(-chars);
-  } catch {
-    return "";
-  }
-};
-
-const daemonLogTail = (dataDir: string): string => {
-  const log = join(dataDir, "daemon.log");
-  const out = join(dataDir, "daemon.out");
-  return [
-    tailOf(log, 1500) !== "" ? `Its log (${log}):\n${tailOf(log, 1500)}` : "",
-    tailOf(out, 1000) !== "" ? `Its output (${out}):\n${tailOf(out, 1000)}` : "",
-  ]
-    .filter((part) => part !== "")
-    .join("\n");
-};
-
-export const connectUnix = (path: string): Promise<Channel> =>
-  new Promise((resolve, reject) => {
-    const socket = connect(path);
-    const fail = (error: Error) => {
-      socket.destroy();
-      reject(error);
-    };
-    socket.once("error", fail);
-    socket.setTimeout(2_000, () => fail(new Error(`Timed out connecting to ${path}`)));
-    socket.once("connect", () => {
-      socket.setTimeout(0);
-      socket.off("error", fail);
-      socket.on("error", () => socket.destroy());
-      const { readable, writable } = Duplex.toWeb(socket);
-      resolve({
-        stream: ndJsonStream(
-          writable as WritableStream<Uint8Array>,
-          readable as unknown as ReadableStream<Uint8Array>,
-        ),
-        close: () => socket.destroy(),
-      });
-    });
-  });
-
+type Env = Record<string, string>;
+export type Channel = { stream: Stream; close: () => void; diagnostics?: () => string };
+export type CommandOptions = { command: string[]; env?: Env; cwd?: string };
 export type LocalDaemonOptions = {
   dataDir: string;
   daemon: string[];
-  env?: Record<string, string>;
+  env?: Env;
   socket?: string;
   wait?: { total: number; step: number };
 };
-
-export const localDaemonChannel = async (options: LocalDaemonOptions): Promise<Channel> => {
-  const socket = options.socket ?? join(options.dataDir, "daemon.sock");
-  try {
-    return await connectUnix(socket);
-  } catch {}
-  const [program, ...prefix] = options.daemon;
-  if (program === undefined) throw new Error("No daemon command to run");
-  mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
-  const output = join(options.dataDir, "daemon.out");
-  try {
-    if (statSync(output).size > OUTPUT_LIMIT) truncateSync(output, 0);
-  } catch {}
-  const fd = openSync(output, "a", 0o600);
-  let exited = false;
-  try {
-    const child = spawn(
-      program,
-      [...prefix, "serve", "--data-dir", options.dataDir, "--socket", socket],
-      {
-        detached: true,
-        stdio: ["ignore", fd, fd],
-        ...(options.env !== undefined ? { env: options.env } : {}),
-      },
-    );
-    child.once("error", () => {
-      exited = true;
-    });
-    child.once("exit", () => {
-      exited = true;
-    });
-    child.unref();
-  } finally {
-    closeSync(fd);
-  }
-  const wait = options.wait ?? { total: 30_000, step: 50 };
-  const started = Date.now();
-  for (;;) {
-    try {
-      return await connectUnix(socket);
-    } catch {}
-    if (exited || Date.now() - started > wait.total) {
-      await new Promise((r) => setTimeout(r, 50));
-      try {
-        return await connectUnix(socket);
-      } catch {}
-      const said = daemonLogTail(options.dataDir);
-      throw new Error(
-        `The daemon did not start: nothing is listening on ${socket}${said !== "" ? `\n${said}` : ""}`,
-      );
-    }
-    await new Promise((r) => setTimeout(r, wait.step));
-  }
-};
-
-export type CommandOptions = {
-  command: string[];
-  env?: Record<string, string>;
-  cwd?: string;
-};
-
-export const commandChannel = (options: CommandOptions): Channel => {
-  const [program, ...args] = options.command;
-  if (program === undefined) throw new Error("No command to run");
-  const child = spawn(program, args, {
-    stdio: ["pipe", "pipe", "pipe"],
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-  });
-  child.on("error", () => child.stdin.destroy());
-  child.stdin.on("error", () => undefined);
-  let said = "";
-  child.stderr.on("data", (chunk: Buffer) => {
-    said = `${said}${chunk.toString()}`.slice(-2000);
-    process.stderr.write(chunk);
-  });
-  return {
-    diagnostics: () => said.trim(),
-    stream: ndJsonStream(
-      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
-      Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>,
-    ),
-    close: () => {
-      child.kill();
-    },
-  };
-};
-
 export type SshOptions = {
   host: string;
   command: string[];
   ssh?: string;
   args?: string[];
-  env?: Record<string, string>;
+  env?: Env;
 };
 
-export const sshChannel = (options: SshOptions): Channel => {
-  return commandChannel({
-    command: sshCommand(options),
-    ...(options.env !== undefined ? { env: options.env } : {}),
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const webStream = (w: Writable, r: Readable) =>
+  ndJsonStream(
+    Writable.toWeb(w) as WritableStream<Uint8Array>,
+    Readable.toWeb(r) as unknown as ReadableStream<Uint8Array>,
+  );
+const fmtTail = (dir: string, k: string, f: string, n: number) => {
+  const p = join(dir, f);
+  try {
+    const t = readFileSync(p, "utf8").trim().slice(-n);
+    return t ? `Its ${k} (${p}):\n${t}` : "";
+  } catch {
+    return "";
+  }
+};
+const daemonLogTail = (d: string) =>
+  [fmtTail(d, "log", "daemon.log", 1500), fmtTail(d, "output", "daemon.out", 1000)]
+    .filter(Boolean)
+    .join("\n");
+
+export const connectUnix = (path: string): Promise<Channel> =>
+  new Promise((resolve, reject) => {
+    const sock = connect(path);
+    const fail = (err: Error) => {
+      sock.destroy();
+      reject(err);
+    };
+    const onTimeout = () => fail(new Error(`Timed out connecting to ${path}`));
+    sock.once("error", fail).setTimeout(2_000, onTimeout);
+    sock.once("connect", () => {
+      sock
+        .setTimeout(0)
+        .off("error", fail)
+        .on("error", () => sock.destroy());
+      const { readable, writable } = Duplex.toWeb(sock);
+      const stream = ndJsonStream(
+        writable as WritableStream<Uint8Array>,
+        readable as unknown as ReadableStream<Uint8Array>,
+      );
+      resolve({ stream, close: () => sock.destroy() });
+    });
   });
+
+const tryUnix = (s: string) => connectUnix(s).catch(() => undefined);
+
+export const localDaemonChannel = async (o: LocalDaemonOptions): Promise<Channel> => {
+  const socket = o.socket ?? join(o.dataDir, "daemon.sock");
+  const live = await tryUnix(socket);
+  if (live) return live;
+  const [program, ...prefix] = o.daemon;
+  if (!program) throw new Error("No daemon command to run");
+  mkdirSync(o.dataDir, { recursive: true, mode: 0o700 });
+  const output = join(o.dataDir, "daemon.out");
+  try {
+    if (statSync(output).size > 1_000_000) truncateSync(output, 0);
+  } catch {}
+  const fd = openSync(output, "a", 0o600);
+  let exited = false;
+  try {
+    const args = [...prefix, "serve", "--data-dir", o.dataDir, "--socket", socket];
+    const opts = {
+      detached: true,
+      stdio: ["ignore", fd, fd] as ["ignore", number, number],
+      ...(o.env ? { env: o.env } : {}),
+    };
+    const done = () => {
+      exited = true;
+    };
+    spawn(program, args, opts).once("error", done).once("exit", done).unref();
+  } finally {
+    closeSync(fd);
+  }
+  const { total, step } = o.wait ?? { total: 30_000, step: 50 };
+  const deadline = Date.now() + total;
+  for (;;) {
+    const ch = await tryUnix(socket);
+    if (ch) return ch;
+    if (exited || Date.now() > deadline) {
+      await sleep(50);
+      const retry = await tryUnix(socket);
+      if (retry) return retry;
+      const said = daemonLogTail(o.dataDir);
+      throw new Error(
+        `The daemon did not start: nothing is listening on ${socket}${said ? `\n${said}` : ""}`,
+      );
+    }
+    await sleep(step);
+  }
 };
 
-export const sshCommand = (options: SshOptions): string[] => [
-  options.ssh ?? "ssh",
-  "-T",
-  "-o",
-  "BatchMode=yes",
-  "-o",
-  "ServerAliveInterval=15",
-  ...(options.args ?? []),
+export const commandChannel = (o: CommandOptions): Channel => {
+  const [program, ...args] = o.command;
+  if (!program) throw new Error("No command to run");
+  const opts = {
+    stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
+    ...(o.env ? { env: o.env } : {}),
+    ...(o.cwd ? { cwd: o.cwd } : {}),
+  };
+  const child = spawn(program, args, opts);
+  child.on("error", () => child.stdin.destroy());
+  child.stdin.on("error", () => undefined);
+  let said = "";
+  child.stderr.on("data", (c: Buffer) => {
+    said = `${said}${c.toString()}`.slice(-2000);
+    process.stderr.write(c);
+  });
+  return {
+    diagnostics: () => said.trim(),
+    stream: webStream(child.stdin, child.stdout),
+    close: () => child.kill(),
+  };
+};
+
+const SSH_BASE = ["-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15"];
+export const sshCommand = (o: SshOptions): string[] => [
+  o.ssh ?? "ssh",
+  ...SSH_BASE,
+  ...(o.args ?? []),
   "--",
-  options.host,
-  ...options.command,
+  o.host,
+  ...o.command,
 ];
+export const sshChannel = (o: SshOptions): Channel =>
+  commandChannel({ command: sshCommand(o), ...(o.env ? { env: o.env } : {}) });

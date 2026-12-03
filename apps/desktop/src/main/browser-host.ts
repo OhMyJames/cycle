@@ -13,11 +13,11 @@ export type BrowserHostDeps = {
 
 const EMPTY: BrowserState = { url: "", canGoBack: false, canGoForward: false };
 
-const wholeBounds = (bounds: unknown): BrowserBounds | undefined => {
-  if (typeof bounds !== "object" || bounds === null) return undefined;
-  const { x, y, width, height } = bounds as Record<string, unknown>;
-  const numbers = [x, y, width, height];
-  if (!numbers.every((n) => typeof n === "number" && Number.isFinite(n))) return undefined;
+const wholeBounds = (b: unknown): BrowserBounds | undefined => {
+  if (typeof b !== "object" || b === null) return undefined;
+  const { x, y, width, height } = b as Record<string, unknown>;
+  if (![x, y, width, height].every((n) => typeof n === "number" && Number.isFinite(n)))
+    return undefined;
   return {
     x: Math.round(x as number),
     y: Math.round(y as number),
@@ -29,15 +29,17 @@ const wholeBounds = (bounds: unknown): BrowserBounds | undefined => {
 export const createBrowserHost = (deps: BrowserHostDeps) => {
   let browser: BrowserView | undefined;
   let attached = false;
-
   const made = (): BrowserView => {
-    if (browser === undefined) {
+    if (!browser) {
       browser = deps.create();
       browser.onState(deps.emit);
     }
     return browser;
   };
-
+  const reset = (): void => {
+    if (browser && attached) deps.detach(browser.view);
+    attached = false;
+  };
   return {
     async load(url: unknown): Promise<boolean> {
       if (typeof url !== "string") return false;
@@ -46,22 +48,19 @@ export const createBrowserHost = (deps: BrowserHostDeps) => {
       return done;
     },
     back(): void {
-      if (browser === undefined || !browser.state().canGoBack) return;
+      if (!browser?.state().canGoBack) return;
       browser.back();
       deps.track("back");
     },
     forward(): void {
-      if (browser === undefined || !browser.state().canGoForward) return;
+      if (!browser?.state().canGoForward) return;
       browser.forward();
       deps.track("forward");
     },
     show(bounds: unknown): void {
       const box = bounds === null ? undefined : wholeBounds(bounds);
-      if (box === undefined) {
-        if (browser !== undefined && attached) {
-          deps.detach(browser.view);
-          attached = false;
-        }
+      if (!box) {
+        reset();
         return;
       }
       const shown = made();
@@ -78,15 +77,11 @@ export const createBrowserHost = (deps: BrowserHostDeps) => {
         height: Math.round(box.height * k),
       });
     },
-    reset(): void {
-      if (browser !== undefined && attached) deps.detach(browser.view);
-      attached = false;
-    },
+    reset,
     state: (): BrowserState => browser?.state() ?? EMPTY,
     destroy(): void {
-      if (browser === undefined) return;
-      if (attached) deps.detach(browser.view);
-      attached = false;
+      if (!browser) return;
+      reset();
       browser.destroy();
       browser = undefined;
     },

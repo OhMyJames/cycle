@@ -1,41 +1,18 @@
 import { createHash } from "node:crypto";
 import { constants, createReadStream, createWriteStream } from "node:fs";
-import {
-  chmod,
-  copyFile,
-  type FileHandle,
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  readlink,
-  rm,
-  symlink,
-} from "node:fs/promises";
+import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createInflateRaw, deflateRawSync, inflateRawSync } from "node:zlib";
 import type { Block, BlockPack, TreeEntry } from "../shared/release.ts";
-import {
-  END_SEARCH,
-  LOCAL_HEADER,
-  parseDirectory,
-  parseEnd,
-  parseLocal,
-  type ZipEntry,
-} from "../shared/zip.ts";
+import * as Z from "../shared/zip.ts";
 import { MAC_BUNDLE } from "./layout.ts";
 
 export class DeltaDeclined extends Error {}
 
-const WORTH_IT = 0.8;
-const HEADER_ROOM = 1024;
-const SMALL = 1 << 20;
-const GAP = 64 << 10;
-const GROUP_MAX = 16 << 20;
-const PARALLEL = 4;
-
+const [HEADER_ROOM, SMALL, GAP, GROUP_MAX, PARALLEL] = [1024, 1 << 20, 64 << 10, 16 << 20, 4];
+const sha256Buf = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 const hashOf = async (path: string): Promise<string> => {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path)) hash.update(chunk as Uint8Array);
@@ -45,51 +22,48 @@ const hashOf = async (path: string): Promise<string> => {
 const pool = async <T>(
   items: readonly T[],
   limit: number,
-  work: (item: T) => Promise<void>,
-  stop: () => void = () => {},
+  work: (x: T) => Promise<void>,
+  stop = () => {},
 ) => {
-  let next = 0;
+  let [next, failed] = [0, false];
   let failure: unknown;
-  let failed = false;
-  const lane = async () => {
-    while (!failed && next < items.length) {
-      const item = items[next++] as T;
-      try {
-        await work(item);
-      } catch (error) {
-        if (!failed) {
-          failure = error;
-          failed = true;
-          stop();
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (!failed && next < items.length) {
+        try {
+          await work(items[next++] as T);
+        } catch (e) {
+          if (!failed) {
+            [failure, failed] = [e, true];
+            stop();
+          }
         }
       }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+    }),
+  );
   if (failed) throw failure;
 };
 
 export const scanBundle = async (root: string): Promise<TreeEntry[]> => {
   const found: TreeEntry[] = [];
-  const visit = async (relative: string): Promise<void> => {
-    const names = (await readdir(join(root, relative))).sort();
-    for (const name of names) {
-      const path = relative === "" ? name : `${relative}/${name}`;
-      const stat = await lstat(join(root, path));
-      if (stat.isSymbolicLink()) {
-        found.push({ path, kind: "link", target: await readlink(join(root, path)) });
-      } else if (stat.isDirectory()) {
+  const visit = async (rel: string): Promise<void> => {
+    for (const name of (await fsp.readdir(join(root, rel))).sort()) {
+      const path = rel ? `${rel}/${name}` : name;
+      const full = join(root, path);
+      const st = await fsp.lstat(full);
+      if (st.isSymbolicLink()) found.push({ path, kind: "link", target: await fsp.readlink(full) });
+      else if (st.isDirectory()) {
         found.push({ path, kind: "dir" });
         await visit(path);
-      } else if (stat.isFile()) {
+      } else if (st.isFile())
         found.push({
           path,
           kind: "file",
-          mode: stat.mode & 0o777,
-          size: stat.size,
-          sha256: await hashOf(join(root, path)),
+          mode: st.mode & 0o777,
+          size: st.size,
+          sha256: await hashOf(full),
         });
-      } else throw new Error(`${path} is neither a file, a folder nor a link`);
+      else throw new Error(`${path} is neither a file, a folder nor a link`);
     }
   };
   await visit("");
@@ -103,33 +77,29 @@ export const packBundle = async (
   blockSize: number,
 ): Promise<Omit<BlockPack, "file">> => {
   const files: Record<string, Block[]> = {};
-  const pack = await open(out, "w");
+  const pack = await fsp.open(out, "w");
   let offset = 0;
   try {
-    for (const entry of tree) {
-      if (entry.kind !== "file" || entry.size <= blockSize) continue;
+    for (const e of tree) {
+      if (e.kind !== "file" || e.size <= blockSize) continue;
       const blocks: Block[] = [];
-      const source = await open(join(root, entry.path), "r");
+      const src = await fsp.open(join(root, e.path), "r");
       try {
-        const buffer = Buffer.alloc(blockSize);
-        for (let at = 0; at < entry.size; at += blockSize) {
-          const length = Math.min(blockSize, entry.size - at);
-          const { bytesRead } = await source.read(buffer, 0, length, at);
-          if (bytesRead !== length) throw new Error(`${entry.path} changed while it was packed.`);
-          const raw = buffer.subarray(0, length);
-          const deflated = deflateRawSync(raw, { level: 9 });
-          await pack.write(deflated, 0, deflated.length, offset);
-          blocks.push({
-            sha256: createHash("sha256").update(raw).digest("hex"),
-            offset,
-            csize: deflated.length,
-          });
-          offset += deflated.length;
+        const buf = Buffer.alloc(blockSize);
+        for (let at = 0; at < e.size; at += blockSize) {
+          const len = Math.min(blockSize, e.size - at);
+          const { bytesRead } = await src.read(buf, 0, len, at);
+          if (bytesRead !== len) throw new Error(`${e.path} changed while it was packed.`);
+          const raw = buf.subarray(0, len);
+          const def = deflateRawSync(raw, { level: 9 });
+          await pack.write(def, 0, def.length, offset);
+          blocks.push({ sha256: sha256Buf(raw), offset, csize: def.length });
+          offset += def.length;
         }
       } finally {
-        await source.close();
+        await src.close();
       }
-      files[entry.path] = blocks;
+      files[e.path] = blocks;
     }
   } finally {
     await pack.close();
@@ -139,87 +109,69 @@ export const packBundle = async (
 
 const blocksOf = async (path: string, blockSize: number): Promise<Map<string, number>> => {
   const found = new Map<string, number>();
-  const stat = await lstat(path).catch(() => undefined);
-  if (stat?.isFile() !== true) return found;
-  const file = await open(path, "r").catch(() => undefined);
-  if (file === undefined) return found;
+  const st = await fsp.lstat(path).catch(() => undefined);
+  if (!st?.isFile()) return found;
+  const f = await fsp.open(path, "r").catch(() => undefined);
+  if (!f) return found;
   try {
-    const buffer = Buffer.alloc(blockSize);
-    for (let index = 0; ; index += 1) {
-      const { bytesRead } = await file.read(buffer, 0, blockSize, index * blockSize);
+    const buf = Buffer.alloc(blockSize);
+    for (let i = 0; ; i++) {
+      const { bytesRead } = await f.read(buf, 0, blockSize, i * blockSize);
       if (bytesRead === 0) break;
-      const hash = createHash("sha256").update(buffer.subarray(0, bytesRead)).digest("hex");
-      if (!found.has(hash)) found.set(hash, index);
+      const h = sha256Buf(buf.subarray(0, bytesRead));
+      if (!found.has(h)) found.set(h, i);
       if (bytesRead < blockSize) break;
     }
   } catch {
   } finally {
-    await file.close().catch(() => {});
+    await f.close().catch(() => {});
   }
   return found;
 };
 
 class ByteReader {
   readonly #chunks: AsyncIterator<Uint8Array>;
-  #chunk: Uint8Array = new Uint8Array(0);
+  #chunk = new Uint8Array(0);
   position = 0;
   readonly #onRead: (bytes: number) => void;
-
-  constructor(source: AsyncIterable<Uint8Array>, onRead: (bytes: number) => void) {
-    this.#chunks = source[Symbol.asyncIterator]();
+  constructor(src: AsyncIterable<Uint8Array>, onRead: (bytes: number) => void) {
+    this.#chunks = src[Symbol.asyncIterator]();
     this.#onRead = onRead;
   }
-
-  async #more(): Promise<void> {
-    while (this.#chunk.length === 0) {
-      const next = await this.#chunks.next();
-      if (next.done) throw new Error("The download ended before the file did.");
-      this.#chunk = next.value;
-      this.#onRead(next.value.length);
-    }
-  }
-
-  async skip(count: number): Promise<void> {
-    let left = count;
-    while (left > 0) {
-      await this.#more();
-      const take = Math.min(left, this.#chunk.length);
-      this.#chunk = this.#chunk.subarray(take);
-      left -= take;
-      this.position += take;
-    }
-  }
-
-  async read(count: number): Promise<Uint8Array> {
-    const out = new Uint8Array(count);
-    let filled = 0;
-    while (filled < count) {
-      await this.#more();
-      const take = Math.min(count - filled, this.#chunk.length);
-      out.set(this.#chunk.subarray(0, take), filled);
-      this.#chunk = this.#chunk.subarray(take);
-      filled += take;
-      this.position += take;
-    }
-    return out;
-  }
-
   async *take(count: number): AsyncGenerator<Uint8Array> {
     let left = count;
     while (left > 0) {
-      await this.#more();
-      const take = Math.min(left, this.#chunk.length);
-      const piece = this.#chunk.subarray(0, take);
-      this.#chunk = this.#chunk.subarray(take);
-      left -= take;
-      this.position += take;
+      while (this.#chunk.length === 0) {
+        const n = await this.#chunks.next();
+        if (n.done) throw new Error("The download ended before the file did.");
+        this.#chunk = new Uint8Array(
+          n.value.buffer,
+          n.value.byteOffset,
+          n.value.byteLength,
+        ) as Uint8Array<ArrayBuffer>;
+        this.#onRead(n.value.length);
+      }
+      const k = Math.min(left, this.#chunk.length);
+      const piece = this.#chunk.subarray(0, k);
+      this.#chunk = this.#chunk.subarray(k);
+      left -= k;
+      this.position += k;
       yield piece;
     }
   }
-
-  async close(): Promise<void> {
-    await this.#chunks.return?.();
+  async skip(count: number) {
+    for await (const _ of this.take(count)) void _;
   }
+  async read(count: number): Promise<Uint8Array> {
+    const out = new Uint8Array(count);
+    let filled = 0;
+    for await (const p of this.take(count)) {
+      out.set(p, filled);
+      filled += p.length;
+    }
+    return out;
+  }
+  close = () => this.#chunks.return?.();
 }
 
 export type DeltaOptions = {
@@ -234,7 +186,6 @@ export type DeltaOptions = {
   onProgress: (received: number, total: number) => void;
   log?: ((message: string) => void) | undefined;
 };
-
 export type DeltaResult = {
   app: string;
   fetched: number;
@@ -244,106 +195,83 @@ export type DeltaResult = {
   blocksReused: number;
 };
 
-type BlockPlan = {
-  entry: TreeEntry & { kind: "file" };
-  from: (number | undefined)[];
-  blocks: readonly Block[];
-};
+type FileEntry = TreeEntry & { kind: "file" };
+type BlockPlan = { entry: FileEntry; from: (number | undefined)[]; blocks: readonly Block[] };
 type Fetch = { plan: BlockPlan; index: number; block: Block };
 type BlockGroup = { start: number; end: number; items: Fetch[] };
-
-type Wanted = { entry: TreeEntry & { kind: "file" }; zip: ZipEntry };
+type Wanted = { entry: FileEntry; zip: Z.ZipEntry };
 type Group = { start: number; end: number; items: Wanted[] };
-
-const entryName = (path: string): string => `${MAC_BUNDLE}/${path}`;
-
 type Source = { url: string; size: number };
 
 const rangeOf = async (
-  options: DeltaOptions,
+  o: DeltaOptions,
   start: number,
   end: number,
   signal: AbortSignal,
-  source: Source = { url: options.archiveUrl, size: options.archiveSize },
-): Promise<Response> => {
-  const response = await options.get(source.url, { range: `bytes=${start}-${end}` }, signal);
-  if (response.status !== 206 || response.body === null) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`The server did not answer a range request with a range (${response.status}).`);
+  src: Source = { url: o.archiveUrl, size: o.archiveSize },
+) => {
+  const res = await o.get(src.url, { range: `bytes=${start}-${end}` }, signal);
+  if (res.status !== 206 || !res.body) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`The server did not answer a range request with a range (${res.status}).`);
   }
-  const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("content-range") ?? "");
-  if (
-    match === null ||
-    Number(match[1]) !== start ||
-    Number(match[2]) !== end ||
-    Number(match[3]) !== source.size
-  ) {
-    await response.body.cancel().catch(() => {});
+  const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
+  if (!m || Number(m[1]) !== start || Number(m[2]) !== end || Number(m[3]) !== src.size) {
+    await res.body.cancel().catch(() => {});
     throw new Error("The server's range is not the one asked for.");
   }
-  return response;
+  return res;
 };
 
 const bodyOf = async (
-  options: DeltaOptions,
+  o: DeltaOptions,
   start: number,
   end: number,
   signal: AbortSignal,
-  source?: Source,
+  src?: Source,
 ): Promise<Uint8Array> => {
-  const response = await rangeOf(options, start, end, signal, source);
+  const res = await rangeOf(o, start, end, signal, src);
   const bytes = new Uint8Array(end - start + 1);
   let filled = 0;
-  for await (const chunk of Readable.fromWeb(response.body as never) as AsyncIterable<Uint8Array>) {
-    if (filled + chunk.length > bytes.length)
-      throw new Error("The server sent more than asked for.");
-    bytes.set(chunk, filled);
-    filled += chunk.length;
+  for await (const c of Readable.fromWeb(res.body as never) as AsyncIterable<Uint8Array>) {
+    if (filled + c.length > bytes.length) throw new Error("The server sent more than asked for.");
+    bytes.set(c, filled);
+    filled += c.length;
   }
   if (filled !== bytes.length) throw new Error("The server sent less than asked for.");
   return bytes;
 };
 
 const readDirectory = async (
-  options: DeltaOptions,
+  o: DeltaOptions,
   signal: AbortSignal,
-): Promise<Map<string, ZipEntry>> => {
-  const size = options.archiveSize;
-  const tailStart = Math.max(0, size - END_SEARCH - 512 * 1024);
-  const tail = await bodyOf(options, tailStart, size - 1, signal);
-  const end = parseEnd(tail);
-  let directory: Uint8Array;
-  if (end.directoryOffset >= tailStart) {
-    directory = tail.subarray(
-      end.directoryOffset - tailStart,
-      end.directoryOffset - tailStart + end.directorySize,
-    );
-  } else {
-    directory = await bodyOf(
-      options,
-      end.directoryOffset,
-      end.directoryOffset + end.directorySize - 1,
-      signal,
-    );
-  }
-  if (directory.length !== end.directorySize)
-    throw new Error("The archive's directory is damaged.");
-  return parseDirectory(directory, end.entries);
+): Promise<Map<string, Z.ZipEntry>> => {
+  const [size, tailStart] = [o.archiveSize, Math.max(0, o.archiveSize - Z.END_SEARCH - 512 * 1024)];
+  const tail = await bodyOf(o, tailStart, size - 1, signal);
+  const end = Z.parseEnd(tail);
+  const dir =
+    end.directoryOffset >= tailStart
+      ? tail.subarray(
+          end.directoryOffset - tailStart,
+          end.directoryOffset - tailStart + end.directorySize,
+        )
+      : await bodyOf(o, end.directoryOffset, end.directoryOffset + end.directorySize - 1, signal);
+  if (dir.length !== end.directorySize) throw new Error("The archive's directory is damaged.");
+  return Z.parseDirectory(dir, end.entries);
 };
 
 const grouped = (wanted: Wanted[], archiveSize: number): Group[] => {
-  const sorted = [...wanted].sort((a, b) => a.zip.offset - b.zip.offset);
   const groups: Group[] = [];
-  for (const item of sorted) {
+  for (const item of [...wanted].sort((a, b) => a.zip.offset - b.zip.offset)) {
     const end = Math.min(
       archiveSize - 1,
-      item.zip.offset + LOCAL_HEADER + item.zip.nameLength + HEADER_ROOM + item.zip.csize - 1,
+      item.zip.offset + Z.LOCAL_HEADER + item.zip.nameLength + HEADER_ROOM + item.zip.csize - 1,
     );
     const last = groups.at(-1);
-    const small = item.zip.csize <= SMALL && last?.items.every((i) => i.zip.csize <= SMALL);
     if (
-      last !== undefined &&
-      small &&
+      last &&
+      item.zip.csize <= SMALL &&
+      last.items.every((i) => i.zip.csize <= SMALL) &&
       item.zip.offset - last.end <= GAP &&
       end - last.start < GROUP_MAX
     ) {
@@ -354,129 +282,122 @@ const grouped = (wanted: Wanted[], archiveSize: number): Group[] => {
   return groups;
 };
 
-export const assembleDelta = async (options: DeltaOptions): Promise<DeltaResult> => {
-  const { installed, tree } = options;
-  const app = join(options.into, MAC_BUNDLE);
-  const abort = new AbortController();
+export const assembleDelta = async (o: DeltaOptions): Promise<DeltaResult> => {
+  const { installed, tree, pack } = o;
+  const [app, abort] = [join(o.into, MAC_BUNDLE), new AbortController()];
   const { signal } = abort;
-  await rm(app, { recursive: true, force: true });
-  await mkdir(app, { recursive: true });
+  await fsp.rm(app, { recursive: true, force: true });
+  await fsp.mkdir(app, { recursive: true });
 
-  const files = tree.filter(
-    (entry): entry is TreeEntry & { kind: "file" } => entry.kind === "file",
-  );
-  for (const entry of tree) {
-    if (entry.kind === "dir") await mkdir(join(app, entry.path), { mode: 0o755 });
-    else if (entry.kind === "link") await symlink(entry.target, join(app, entry.path));
+  const files = tree.filter((e): e is FileEntry => e.kind === "file");
+  for (const e of tree) {
+    if (e.kind === "dir") await fsp.mkdir(join(app, e.path), { mode: 0o755 });
+    else if (e.kind === "link") await fsp.symlink(e.target, join(app, e.path));
   }
-  const missing: (TreeEntry & { kind: "file" })[] = [];
+  const missing: FileEntry[] = [];
   let reused = 0;
-  await pool(files, PARALLEL, async (entry) => {
-    const from = join(installed, entry.path);
-    const to = join(app, entry.path);
-    const stat = await lstat(from).catch(() => undefined);
-    if (stat?.isFile() === true && stat.size === entry.size) {
-      const taken = await copyFile(from, to, constants.COPYFILE_FICLONE)
+  await pool(files, PARALLEL, async (e) => {
+    const [from, to] = [join(installed, e.path), join(app, e.path)];
+    const st = await fsp.lstat(from).catch(() => undefined);
+    if (st?.isFile() && st.size === e.size) {
+      const ok = await fsp
+        .copyFile(from, to, constants.COPYFILE_FICLONE)
         .then(() => hashOf(to))
-        .then((hash) => hash === entry.sha256)
-        .catch(() => false);
-      if (taken) {
-        await chmod(to, entry.mode);
-        reused += 1;
+        .then(
+          (h) => h === e.sha256,
+          () => false,
+        );
+      if (ok) {
+        await fsp.chmod(to, e.mode);
+        reused++;
         return;
       }
-      await rm(to, { force: true });
+      await fsp.rm(to, { force: true });
     }
-    missing.push(entry);
+    missing.push(e);
   });
 
-  const { pack } = options;
-  const plans: BlockPlan[] = [];
-  const whole: (TreeEntry & { kind: "file" })[] = [];
-  if (pack === undefined) whole.push(...missing);
-  else
-    await pool(missing, PARALLEL, async (entry) => {
-      const blocks = pack.files[entry.path];
-      const have =
-        blocks === undefined
-          ? new Map<string, number>()
-          : await blocksOf(join(installed, entry.path), pack.blockSize);
-      const from = (blocks ?? []).map((block) => have.get(block.sha256));
-      if (blocks === undefined || from.every((index) => index === undefined)) whole.push(entry);
-      else plans.push({ entry, from, blocks });
+  const [plans, whole] = [[] as BlockPlan[], [] as FileEntry[]];
+  if (!pack) whole.push(...missing);
+  else {
+    await pool(missing, PARALLEL, async (e) => {
+      const blocks = pack.files[e.path];
+      const have = blocks
+        ? await blocksOf(join(installed, e.path), pack.blockSize)
+        : new Map<string, number>();
+      const from = (blocks ?? []).map((b) => have.get(b.sha256));
+      if (!blocks || from.every((i) => i === undefined)) whole.push(e);
+      else plans.push({ entry: e, from, blocks });
     });
+  }
 
-  const directory =
-    whole.length > 0 ? await readDirectory(options, signal) : new Map<string, ZipEntry>();
+  const dir = whole.length > 0 ? await readDirectory(o, signal) : new Map<string, Z.ZipEntry>();
   const wanted: Wanted[] = whole.map((entry) => {
-    const zip = directory.get(entryName(entry.path));
-    if (zip === undefined) throw new Error(`The archive has no ${entry.path}.`);
+    const zip = dir.get(`${MAC_BUNDLE}/${entry.path}`);
+    if (!zip) throw new Error(`The archive has no ${entry.path}.`);
     if (zip.method !== 0 && zip.method !== 8)
       throw new Error(`The archive stores ${entry.path} in a way the updater does not read.`);
     if (zip.size !== entry.size)
       throw new Error(`The archive's ${entry.path} is not the size the file table says.`);
     return { entry, zip };
   });
-  const groups = grouped(wanted, options.archiveSize);
-  const blockGroups = groupedBlocks(plans);
-  const total =
-    groups.reduce((sum, group) => sum + (group.end - group.start + 1), 0) +
-    blockGroups.reduce((sum, group) => sum + (group.end - group.start + 1), 0);
-  if (total > options.archiveSize * WORTH_IT)
+  const [groups, blockGroups] = [grouped(wanted, o.archiveSize), groupedBlocks(plans)];
+  const sumRanges = (gs: { start: number; end: number }[]) =>
+    gs.reduce((s, g) => s + (g.end - g.start + 1), 0);
+  const total = sumRanges(groups) + sumRanges(blockGroups);
+  if (total > o.archiveSize * 0.8)
     throw new DeltaDeclined(`fetching the difference (${total} bytes) is not worth it`);
-  options.onPlan(total);
+  o.onPlan(total);
 
-  let blocksReused = 0;
-  await pool(plans, PARALLEL, async (plan) => {
-    blocksReused += await copyBlocks(plan, installed, app, pack as BlockPack);
+  let [blocksReused, received] = [0, 0];
+  await pool(plans, PARALLEL, async (p) => {
+    blocksReused += await copyBlocks(p, installed, app, pack as BlockPack);
   });
-
-  let received = 0;
-  const count = (bytes: number) => {
-    received += bytes;
-    options.onProgress(Math.min(received, total), total);
+  const count = (n: number) => {
+    received += n;
+    o.onProgress(Math.min(received, total), total);
   };
   const jobs: (() => Promise<void>)[] = [
-    ...groups.map((group) => async () => {
-      const response = await rangeOf(options, group.start, group.end, signal);
-      const reader = new ByteReader(
-        Readable.fromWeb(response.body as never) as AsyncIterable<Uint8Array>,
+    ...groups.map((g) => async () => {
+      const res = await rangeOf(o, g.start, g.end, signal);
+      const rdr = new ByteReader(
+        Readable.fromWeb(res.body as never) as AsyncIterable<Uint8Array>,
         count,
       );
       try {
-        for (const { entry, zip } of group.items) {
-          await reader.skip(zip.offset - group.start - reader.position);
-          const local = parseLocal(await reader.read(LOCAL_HEADER));
-          if (local.nameLength !== zip.nameLength || local.extraLength > HEADER_ROOM)
+        for (const { entry, zip } of g.items) {
+          await rdr.skip(zip.offset - g.start - rdr.position);
+          const loc = Z.parseLocal(await rdr.read(Z.LOCAL_HEADER));
+          if (loc.nameLength !== zip.nameLength || loc.extraLength > HEADER_ROOM)
             throw new Error(`The archive's header for ${entry.path} is not as its directory says.`);
-          await reader.skip(local.nameLength + local.extraLength);
-          await writeEntry(join(app, entry.path), entry, zip, reader);
+          await rdr.skip(loc.nameLength + loc.extraLength);
+          await writeEntry(join(app, entry.path), entry, zip, rdr);
         }
       } finally {
-        await reader.close().catch(() => {});
+        await rdr.close()?.catch(() => {});
       }
     }),
-    ...blockGroups.map((group) => async () => {
+    ...blockGroups.map((g) => async () => {
       const packed = pack as BlockPack & { url: string };
-      const body = await bodyOf(options, group.start, group.end, signal, packed);
+      const body = await bodyOf(o, g.start, g.end, signal, packed);
       count(body.length);
-      await writeBlocks(group, body, app, packed.blockSize);
+      await writeBlocks(g, body, app, packed.blockSize);
     }),
   ];
   await pool(
     jobs,
     PARALLEL,
-    (job) => job(),
+    (j) => j(),
     () => abort.abort(),
   );
-  options.onProgress(total, total);
+  o.onProgress(total, total);
 
   await pool(plans, PARALLEL, async ({ entry }) => {
     const to = join(app, entry.path);
-    const stat = await lstat(to);
-    if (stat.size !== entry.size || (await hashOf(to)) !== entry.sha256)
+    const st = await fsp.lstat(to);
+    if (st.size !== entry.size || (await hashOf(to)) !== entry.sha256)
       throw new Error(`${entry.path} does not match the file table.`);
-    await chmod(to, entry.mode);
+    await fsp.chmod(to, entry.mode);
   });
 
   await checkShape(app, tree);
@@ -491,17 +412,18 @@ export const assembleDelta = async (options: DeltaOptions): Promise<DeltaResult>
 };
 
 const groupedBlocks = (plans: readonly BlockPlan[]): BlockGroup[] => {
-  const fetches: Fetch[] = plans.flatMap((plan) =>
-    plan.blocks.flatMap((block, index) =>
-      plan.from[index] === undefined ? [{ plan, index, block }] : [],
-    ),
-  );
-  fetches.sort((a, b) => a.block.offset - b.block.offset);
+  const fetches = plans
+    .flatMap((plan) =>
+      plan.blocks.flatMap((block, index) =>
+        plan.from[index] === undefined ? [{ plan, index, block }] : [],
+      ),
+    )
+    .sort((a, b) => a.block.offset - b.block.offset);
   const groups: BlockGroup[] = [];
   for (const item of fetches) {
     const end = item.block.offset + item.block.csize - 1;
     const last = groups.at(-1);
-    if (last !== undefined && item.block.offset - last.end <= GAP && end - last.start < GROUP_MAX) {
+    if (last && item.block.offset - last.end <= GAP && end - last.start < GROUP_MAX) {
       last.items.push(item);
       last.end = Math.max(last.end, end);
     } else groups.push({ start: item.block.offset, end, items: [item] });
@@ -510,42 +432,41 @@ const groupedBlocks = (plans: readonly BlockPlan[]): BlockGroup[] => {
 };
 
 const copyBlocks = async (
-  plan: BlockPlan,
+  { entry, from }: BlockPlan,
   installed: string,
   app: string,
   pack: BlockPack,
 ): Promise<number> => {
-  const { entry, from } = plan;
-  const out = await open(join(app, entry.path), "wx");
+  const out = await fsp.open(join(app, entry.path), "wx");
   let copied = 0;
-  let source: FileHandle | undefined;
+  let src: fsp.FileHandle | undefined;
   try {
     await out.truncate(entry.size);
-    const buffer = Buffer.alloc(pack.blockSize);
-    for (const [index, at] of from.entries()) {
+    const buf = Buffer.alloc(pack.blockSize);
+    for (const [i, at] of from.entries()) {
       if (at === undefined) continue;
-      source ??= await open(join(installed, entry.path), "r");
-      const length = Math.min(pack.blockSize, entry.size - index * pack.blockSize);
-      const { bytesRead } = await source.read(buffer, 0, length, at * pack.blockSize);
-      await out.write(buffer, 0, bytesRead, index * pack.blockSize);
-      copied += 1;
+      src ??= await fsp.open(join(installed, entry.path), "r");
+      const len = Math.min(pack.blockSize, entry.size - i * pack.blockSize);
+      const { bytesRead } = await src.read(buf, 0, len, at * pack.blockSize);
+      await out.write(buf, 0, bytesRead, i * pack.blockSize);
+      copied++;
     }
   } finally {
-    await source?.close().catch(() => {});
+    await src?.close().catch(() => {});
     await out.close();
   }
   return copied;
 };
 
 const writeBlocks = async (
-  group: BlockGroup,
+  g: BlockGroup,
   body: Uint8Array,
   app: string,
   blockSize: number,
 ): Promise<void> => {
-  for (const { plan, index, block } of group.items) {
-    const start = block.offset - group.start;
-    const length = Math.min(blockSize, plan.entry.size - index * blockSize);
+  for (const { plan, index, block } of g.items) {
+    const start = block.offset - g.start;
+    const len = Math.min(blockSize, plan.entry.size - index * blockSize);
     let raw: Buffer;
     try {
       raw = inflateRawSync(body.subarray(start, start + block.csize), {
@@ -554,9 +475,9 @@ const writeBlocks = async (
     } catch {
       throw new Error(`A block of ${plan.entry.path} could not be unpacked.`);
     }
-    if (raw.length !== length || createHash("sha256").update(raw).digest("hex") !== block.sha256)
+    if (raw.length !== len || sha256Buf(raw) !== block.sha256)
       throw new Error(`A block of ${plan.entry.path} does not match the block pack.`);
-    const out = await open(join(app, plan.entry.path), "r+");
+    const out = await fsp.open(join(app, plan.entry.path), "r+");
     try {
       await out.write(raw, 0, raw.length, index * blockSize);
     } finally {
@@ -567,48 +488,46 @@ const writeBlocks = async (
 
 const writeEntry = async (
   to: string,
-  entry: TreeEntry & { kind: "file" },
-  zip: ZipEntry,
-  reader: ByteReader,
+  entry: FileEntry,
+  zip: Z.ZipEntry,
+  rdr: ByteReader,
 ): Promise<void> => {
   const hash = createHash("sha256");
   let written = 0;
-  const check = async function* (source: AsyncIterable<Uint8Array>) {
-    for await (const chunk of source) {
-      written += chunk.length;
+  const check = async function* (src: AsyncIterable<Uint8Array>) {
+    for await (const c of src) {
+      written += c.length;
       if (written > entry.size)
         throw new Error(`${entry.path} is larger than the file table says.`);
-      hash.update(chunk);
-      yield chunk;
+      hash.update(c);
+      yield c;
     }
   };
-  const data = reader.take(zip.csize);
-  const out = createWriteStream(to, { flags: "wx" });
+  const [data, out] = [rdr.take(zip.csize), createWriteStream(to, { flags: "wx" })];
   if (zip.method === 8) await pipeline(data, createInflateRaw(), check, out);
   else await pipeline(data, check, out);
   if (written !== entry.size || hash.digest("hex") !== entry.sha256)
     throw new Error(`${entry.path} does not match the file table.`);
-  await chmod(to, entry.mode);
+  await fsp.chmod(to, entry.mode);
 };
 
 const checkShape = async (root: string, tree: readonly TreeEntry[]): Promise<void> => {
-  const expected = new Map(tree.map((entry) => [entry.path, entry]));
-  const seen = new Set<string>();
-  const visit = async (relative: string): Promise<void> => {
-    for (const name of await readdir(join(root, relative))) {
-      const path = relative === "" ? name : `${relative}/${name}`;
-      const entry = expected.get(path);
-      if (entry === undefined)
-        throw new Error(`The assembled bundle has ${path}, which is not listed.`);
-      const stat = await lstat(join(root, path));
+  const [expected, seen] = [new Map(tree.map((e) => [e.path, e])), new Set<string>()];
+  const visit = async (rel: string): Promise<void> => {
+    for (const name of await fsp.readdir(join(root, rel))) {
+      const path = rel ? `${rel}/${name}` : name;
+      const e = expected.get(path);
+      if (!e) throw new Error(`The assembled bundle has ${path}, which is not listed.`);
+      const full = join(root, path);
+      const st = await fsp.lstat(full);
       seen.add(path);
-      if (entry.kind === "dir") {
-        if (!stat.isDirectory()) throw new Error(`${path} should be a folder.`);
+      if (e.kind === "dir") {
+        if (!st.isDirectory()) throw new Error(`${path} should be a folder.`);
         await visit(path);
-      } else if (entry.kind === "link") {
-        if (!stat.isSymbolicLink() || (await readlink(join(root, path))) !== entry.target)
-          throw new Error(`${path} should be a link to ${entry.target}.`);
-      } else if (!stat.isFile() || stat.size !== entry.size || (stat.mode & 0o777) !== entry.mode) {
+      } else if (e.kind === "link") {
+        if (!st.isSymbolicLink() || (await fsp.readlink(full)) !== e.target)
+          throw new Error(`${path} should be a link to ${e.target}.`);
+      } else if (!st.isFile() || st.size !== e.size || (st.mode & 0o777) !== e.mode) {
         throw new Error(`${path} is not as the file table says.`);
       }
     }

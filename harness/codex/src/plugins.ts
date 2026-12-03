@@ -1,31 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  type BuiltinBundle,
-  classifyPluginCliError,
-  HarnessPluginError,
-  isJsonObject,
-  PLUGIN_READ_TIMEOUT_MS,
-  PLUGIN_WRITE_TIMEOUT_MS,
-  type PluginFailureReason,
-  type ProviderPlugin,
-  type ProviderSnapshot,
-  type ProviderSource,
-  type RunPluginCommand,
-  runPluginCli,
-  samePath,
-  splitScopedPluginId,
-  trimmedText,
-} from "@cycle/harness";
+import * as H from "@cycle/harness";
 
-export type CodexPluginFailureReason = PluginFailureReason;
-export type CodexPluginSource = ProviderSource;
-export type CodexPlugin = ProviderPlugin;
-export type CodexPluginSnapshot = ProviderSnapshot;
-export type CodexBuiltinBundle = BuiltinBundle;
-export type RunCodexPluginCommand = RunPluginCommand;
+export type CodexPluginFailureReason = H.PluginFailureReason;
+export type CodexPluginSource = H.ProviderSource;
+export type CodexPlugin = H.ProviderPlugin;
+export type CodexPluginSnapshot = H.ProviderSnapshot;
+export type CodexBuiltinBundle = H.BuiltinBundle;
+export type RunCodexPluginCommand = H.RunPluginCommand;
 
-export class CodexPluginError extends HarnessPluginError {
+export class CodexPluginError extends H.HarnessPluginError {
   constructor(reason: CodexPluginFailureReason, detail: string) {
     super(reason, detail, "codex plugin command failed");
     this.name = "CodexPluginError";
@@ -40,42 +24,40 @@ export type CodexPluginsOptions = {
   run?: RunCodexPluginCommand;
 };
 
-const arg = (value: string): string => {
-  if (value.trim() === "" || value.startsWith("-")) {
+const arg = (v: string): string => {
+  if (!v.trim() || v.startsWith("-"))
     throw new CodexPluginError("not_found", "Not a plugin id or location");
-  }
-  return value;
+  return v;
 };
 
 const pluginOf = (raw: unknown, installed: boolean): CodexPlugin | undefined => {
-  if (!isJsonObject(raw)) return undefined;
-  const id = trimmedText(raw.pluginId);
-  const name = trimmedText(raw.name);
-  if (id === undefined || name === undefined) return undefined;
-  const version = trimmedText(raw.version);
-  const description = trimmedText(raw.description);
+  if (!H.isJsonObject(raw)) return undefined;
+  const [id, name] = [H.trimmedText(raw.pluginId), H.trimmedText(raw.name)];
+  if (!id || !name) return undefined;
+  const [version, description] = [H.trimmedText(raw.version), H.trimmedText(raw.description)];
   return {
     id,
     name,
     ...(description !== undefined ? { description } : {}),
     ...(version !== undefined ? { version } : {}),
-    sourceId: trimmedText(raw.marketplaceName) ?? "",
+    sourceId: H.trimmedText(raw.marketplaceName) ?? "",
     installed,
     ...(installed ? { enabled: raw.enabled !== false, scope: "user" as const } : {}),
   };
 };
 
 const sourceOf = (raw: unknown): CodexPluginSource | undefined => {
-  if (!isJsonObject(raw)) return undefined;
-  const name = trimmedText(raw.name);
-  if (name === undefined) return undefined;
-  const origin = isJsonObject(raw.marketplaceSource) ? raw.marketplaceSource : {};
-  const type = trimmedText(origin.sourceType);
-  const location = trimmedText(origin.source) ?? trimmedText(raw.root);
+  if (!H.isJsonObject(raw)) return undefined;
+  const name = H.trimmedText(raw.name);
+  if (!name) return undefined;
+  const origin = H.isJsonObject(raw.marketplaceSource) ? raw.marketplaceSource : {};
+  const type = H.trimmedText(origin.sourceType);
+  const location = H.trimmedText(origin.source) ?? H.trimmedText(raw.root);
+  const kind = type === "git" ? "git" : type === "local" ? "directory" : "other";
   return {
     id: name,
     name,
-    kind: type === "git" ? "git" : type === "local" ? "directory" : "other",
+    kind,
     ...(location !== undefined ? { location } : {}),
     removable: type === "git" || type === "local",
   };
@@ -85,7 +67,7 @@ export const withPluginEnabled = (toml: string, id: string, enabled: boolean): s
   const header = `[plugins."${id.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`;
   const value = `enabled = ${enabled}`;
   const lines = toml.split("\n");
-  const at = lines.findIndex((line) => line.trim() === header);
+  const at = lines.findIndex((l) => l.trim() === header);
   if (at === -1) {
     const body = toml.trimEnd();
     return `${body}${body === "" ? "" : "\n\n"}${header}\n${value}\n`;
@@ -104,48 +86,38 @@ export const withPluginEnabled = (toml: string, id: string, enabled: boolean): s
 
 export class CodexPlugins {
   readonly hasServers = false;
-  readonly #executable: () => string | undefined;
+  readonly #exe: () => string | undefined;
   readonly #args: readonly string[];
   readonly #env: Record<string, string>;
   readonly #cwd: string;
   readonly #run: RunCodexPluginCommand;
 
   constructor(options: CodexPluginsOptions) {
-    this.#executable = options.executable;
+    this.#exe = options.executable;
     this.#args = options.args ?? [];
     this.#env = { ...options.env };
     this.#cwd = options.cwd;
-    this.#run = options.run ?? runPluginCli;
+    this.#run = options.run ?? H.runPluginCli;
   }
 
-  async #exec(args: readonly string[], timeoutMs: number): Promise<string> {
-    const bin = this.#executable();
-    if (!bin) throw new CodexPluginError("unavailable", "codex is not installed");
-    mkdirSync(this.#cwd, { recursive: true });
-    if (this.#env.CODEX_HOME) mkdirSync(this.#env.CODEX_HOME, { recursive: true, mode: 0o700 });
-    let result: Awaited<ReturnType<RunCodexPluginCommand>>;
-    try {
-      result = await this.#run([bin, ...this.#args, "plugin", ...args], {
-        env: this.#env,
-        cwd: this.#cwd,
-        timeoutMs,
-      });
-    } catch (error) {
-      throw new CodexPluginError(
-        "unavailable",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    if (result.timedOut) throw new CodexPluginError("timeout", `codex plugin ${args[0]} timed out`);
-    if (result.code !== 0) {
-      const detail = (result.stderr || result.stdout).trim();
-      throw new CodexPluginError(classifyPluginCliError(detail), detail);
-    }
-    return result.stdout;
-  }
+  #exec = (args: readonly string[], timeoutMs: number): Promise<string> =>
+    H.execPluginCli(
+      this.#exe(),
+      args,
+      { env: this.#env, cwd: this.#cwd, timeoutMs, run: this.#run, prefixArgs: this.#args },
+      {
+        agent: "codex",
+        unavail: "codex is not installed",
+        make: (r, d) => new CodexPluginError(r, d),
+        prepare: () => {
+          if (this.#env.CODEX_HOME)
+            mkdirSync(this.#env.CODEX_HOME, { recursive: true, mode: 0o700 });
+        },
+      },
+    );
 
   async #json(args: readonly string[]): Promise<unknown> {
-    const out = await this.#exec(args, PLUGIN_READ_TIMEOUT_MS);
+    const out = await this.#exec(args, H.PLUGIN_READ_TIMEOUT_MS);
     try {
       return JSON.parse(out);
     } catch {
@@ -153,41 +125,30 @@ export class CodexPlugins {
     }
   }
 
-  async #listing(marketplace?: string): Promise<{
-    installed: CodexPlugin[];
-    available: CodexPlugin[];
-  }> {
-    const args =
-      marketplace !== undefined ? ["list", "-m", arg(marketplace), "--json"] : ["list", "--json"];
+  async #listing(mp?: string): Promise<{ installed: CodexPlugin[]; available: CodexPlugin[] }> {
+    const args = mp !== undefined ? ["list", "-m", arg(mp), "--json"] : ["list", "--json"];
     const listing = await this.#json(args);
-    if (!isJsonObject(listing) || !Array.isArray(listing.installed)) {
+    if (!H.isJsonObject(listing) || !Array.isArray(listing.installed))
       throw new CodexPluginError(
         "failed",
         `codex plugin ${args.join(" ")} did not return a listing`,
       );
-    }
-    const installed: CodexPlugin[] = [];
-    for (const raw of listing.installed) {
-      const plugin = pluginOf(raw, true);
-      if (plugin !== undefined && !installed.some((p) => p.id === plugin.id))
-        installed.push(plugin);
-    }
-    const available: CodexPlugin[] = [];
-    const byId = new Map(installed.map((plugin) => [plugin.id, plugin]));
-    for (const raw of Array.isArray(listing.available) ? listing.available : []) {
-      const plugin = pluginOf(raw, false);
-      if (plugin === undefined || available.some((p) => p.id === plugin.id)) continue;
-      available.push(byId.get(plugin.id) ?? plugin);
-    }
-    for (const plugin of installed) if (!available.includes(plugin)) available.push(plugin);
+    const installed = H.dedupePluginsById(listing.installed, (r) => pluginOf(r, true));
+    const byId = new Map(installed.map((p) => [p.id, p]));
+    const avail = Array.isArray(listing.available) ? listing.available : [];
+    const available = H.dedupePluginsById(avail, (r) => {
+      const p = pluginOf(r, false);
+      return p ? (byId.get(p.id) ?? p) : undefined;
+    });
+    for (const p of installed) if (!available.includes(p)) available.push(p);
     return { installed, available };
   }
 
   async #sources(): Promise<CodexPluginSource[]> {
-    const listing = await this.#json(["marketplace", "list", "--json"]);
-    const raw =
-      isJsonObject(listing) && Array.isArray(listing.marketplaces) ? listing.marketplaces : [];
-    return raw.map(sourceOf).filter((source): source is CodexPluginSource => source !== undefined);
+    const l = await this.#json(["marketplace", "list", "--json"]);
+    return (H.isJsonObject(l) && Array.isArray(l.marketplaces) ? l.marketplaces : []).flatMap(
+      (r) => sourceOf(r) ?? [],
+    );
   }
 
   async snapshot(): Promise<CodexPluginSnapshot> {
@@ -198,23 +159,19 @@ export class CodexPlugins {
     return { sources, installed, available };
   }
 
-  async installed(marketplace?: string): Promise<CodexPlugin[]> {
-    return (await this.#listing(marketplace)).installed;
-  }
-
-  async install(id: string): Promise<void> {
-    await this.#exec(["add", arg(id)], PLUGIN_WRITE_TIMEOUT_MS);
-  }
-
-  async uninstall(id: string): Promise<void> {
-    await this.#exec(["remove", arg(id)], PLUGIN_WRITE_TIMEOUT_MS);
-  }
+  installed = async (mp?: string): Promise<CodexPlugin[]> => (await this.#listing(mp)).installed;
+  install = async (id: string) => {
+    await this.#exec(["add", arg(id)], H.PLUGIN_WRITE_TIMEOUT_MS);
+  };
+  uninstall = async (id: string) => {
+    await this.#exec(["remove", arg(id)], H.PLUGIN_WRITE_TIMEOUT_MS);
+  };
 
   async update(id: string): Promise<{ updated: boolean }> {
-    const marketplace = splitScopedPluginId(id).sourceId || undefined;
-    const before = (await this.installed(marketplace)).find((plugin) => plugin.id === id);
-    await this.#exec(["add", arg(id)], PLUGIN_WRITE_TIMEOUT_MS);
-    const after = (await this.installed(marketplace)).find((plugin) => plugin.id === id);
+    const mp = H.splitScopedPluginId(id).sourceId || undefined;
+    const before = (await this.installed(mp)).find((p) => p.id === id);
+    await this.#exec(["add", arg(id)], H.PLUGIN_WRITE_TIMEOUT_MS);
+    const after = (await this.installed(mp)).find((p) => p.id === id);
     return { updated: before?.version !== after?.version };
   }
 
@@ -224,74 +181,67 @@ export class CodexPlugins {
     if (!home) throw new CodexPluginError("unavailable", "CODEX_HOME is not set");
     mkdirSync(home, { recursive: true, mode: 0o700 });
     const file = join(home, "config.toml");
-    const current = existsSync(file) ? readFileSync(file, "utf8") : "";
-    writeFileSync(file, withPluginEnabled(current, id, enabled));
-  }
-
-  async addSource(location: string): Promise<string> {
-    const before = new Set((await this.#sources()).map((source) => source.id));
-    await this.#exec(["marketplace", "add", arg(location)], PLUGIN_WRITE_TIMEOUT_MS);
-    const added = (await this.#sources()).find((source) => !before.has(source.id));
-    if (added === undefined) throw new CodexPluginError("failed", "No marketplace was added");
-    return added.id;
-  }
-
-  async removeSource(id: string): Promise<void> {
-    await this.#exec(["marketplace", "remove", arg(id)], PLUGIN_WRITE_TIMEOUT_MS);
-  }
-
-  async refreshSource(id?: string): Promise<void> {
-    await this.#exec(
-      ["marketplace", "upgrade", ...(id !== undefined ? [arg(id)] : [])],
-      PLUGIN_WRITE_TIMEOUT_MS,
+    writeFileSync(
+      file,
+      withPluginEnabled(existsSync(file) ? readFileSync(file, "utf8") : "", id, enabled),
     );
   }
 
-  async #syncMarketplace(bundle: CodexBuiltinBundle): Promise<{
-    same: boolean;
-    installed: CodexPlugin[];
-  }> {
-    const sources = await this.#sources();
-    const have = sources.find((source) => source.id === bundle.marketplace);
-    const same = have !== undefined && samePath(have.location, bundle.root);
-    const previous = same || have === undefined ? [] : await this.installed(bundle.marketplace);
-    if (have !== undefined && !same) await this.removeSource(have.id);
-    if (!same) await this.#exec(["marketplace", "add", bundle.root], PLUGIN_WRITE_TIMEOUT_MS);
+  async addSource(location: string): Promise<string> {
+    const before = new Set((await this.#sources()).map((s) => s.id));
+    await this.#exec(["marketplace", "add", arg(location)], H.PLUGIN_WRITE_TIMEOUT_MS);
+    const added = (await this.#sources()).find((s) => !before.has(s.id));
+    if (!added) throw new CodexPluginError("failed", "No marketplace was added");
+    return added.id;
+  }
+
+  removeSource = async (id: string) => {
+    await this.#exec(["marketplace", "remove", arg(id)], H.PLUGIN_WRITE_TIMEOUT_MS);
+  };
+  refreshSource = async (id?: string) => {
+    await this.#exec(
+      ["marketplace", "upgrade", ...(id !== undefined ? [arg(id)] : [])],
+      H.PLUGIN_WRITE_TIMEOUT_MS,
+    );
+  };
+
+  async #syncMarketplace(bundle: CodexBuiltinBundle) {
+    const have = (await this.#sources()).find((s) => s.id === bundle.marketplace);
+    const same = have !== undefined && H.samePath(have.location, bundle.root);
+    const previous = same || !have ? [] : await this.installed(bundle.marketplace);
+    if (have && !same) await this.removeSource(have.id);
+    if (!same) await this.#exec(["marketplace", "add", bundle.root], H.PLUGIN_WRITE_TIMEOUT_MS);
     return { same, installed: same ? await this.installed(bundle.marketplace) : previous };
   }
 
   async ensureBuiltin(bundle: CodexBuiltinBundle): Promise<void> {
     const { same, installed: before } = await this.#syncMarketplace(bundle);
-    const turnedOff = new Set(
-      same ? [] : before.filter((p) => p.enabled === false).map((p) => p.id),
-    );
+    const turnedOff = new Set(same ? [] : before.filter((p) => !p.enabled).map((p) => p.id));
     const installed = same ? before : await this.installed(bundle.marketplace);
-    for (const plugin of bundle.plugins) {
-      const id = `${plugin.name}@${bundle.marketplace}`;
-      const found = installed.find((p) => p.id === id);
-      if (found !== undefined && found.version === plugin.version) continue;
+    for (const p of bundle.plugins) {
+      const id = `${p.name}@${bundle.marketplace}`;
+      const found = installed.find((x) => x.id === id);
+      if (found?.version === p.version) continue;
       await this.install(id);
-      if (found?.enabled === false || (found === undefined && turnedOff.has(id))) {
+      if (found?.enabled === false || (!found && turnedOff.has(id)))
         await this.setEnabled(id, false);
-      }
     }
   }
 
   async ensureSession(bundle: CodexBuiltinBundle): Promise<void> {
     const { same, installed: before } = await this.#syncMarketplace(bundle);
     const installed = same ? before : await this.installed(bundle.marketplace);
-    for (const plugin of bundle.plugins) {
-      const id = `${plugin.name}@${bundle.marketplace}`;
-      const found = installed.find((p) => p.id === id);
-      if (found === undefined || found.version !== plugin.version) await this.install(id);
-      if (found === undefined || found.version !== plugin.version || found.enabled !== false)
-        await this.setEnabled(id, false);
+    for (const p of bundle.plugins) {
+      const id = `${p.name}@${bundle.marketplace}`;
+      const found = installed.find((x) => x.id === id);
+      if (found?.version !== p.version) await this.install(id);
+      if (found?.version !== p.version || found.enabled !== false) await this.setEnabled(id, false);
     }
     const now = await this.installed(bundle.marketplace);
-    for (const plugin of bundle.plugins) {
-      const id = `${plugin.name}@${bundle.marketplace}`;
-      const found = now.find((p) => p.id === id);
-      if (found === undefined || found.version !== plugin.version || found.enabled !== false)
+    for (const p of bundle.plugins) {
+      const id = `${p.name}@${bundle.marketplace}`;
+      const found = now.find((x) => x.id === id);
+      if (found?.version !== p.version || found.enabled !== false)
         throw new CodexPluginError("failed", `The session plugin ${id} is not installed and off`);
     }
   }

@@ -1,19 +1,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 
-export type Forward = (
-  sessionId: string,
-  connectorId: string,
-  request: Request,
-) => Promise<Response>;
-
+export type Forward = (sid: string, cid: string, req: Request) => Promise<Response>;
 type Grant = { sessionId: string; connectors: ReadonlySet<string> };
 
-const plain = (status: number, text: string): Response =>
+const plain = (status: number, text: string) =>
   new Response(text, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
-
-const decoded = (segment: string): string | undefined => {
+const decoded = (s: string) => {
   try {
-    return decodeURIComponent(segment);
+    return decodeURIComponent(s);
   } catch {
     return undefined;
   }
@@ -26,25 +20,16 @@ export class McpGateway {
 
   private constructor(forward: Forward) {
     this.#forward = forward;
-    this.#server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      idleTimeout: 0,
-      fetch: (request) => this.#handle(request),
-    });
+    const opts = { hostname: "127.0.0.1", port: 0, idleTimeout: 0 };
+    this.#server = Bun.serve({ ...opts, fetch: (req) => this.#handle(req) });
   }
 
-  static start(forward: Forward): McpGateway {
-    return new McpGateway(forward);
-  }
-
+  static start = (forward: Forward): McpGateway => new McpGateway(forward);
   get port(): number {
     return this.#server.port ?? 0;
   }
-
-  endpoint(connectorId: string): string {
-    return `http://127.0.0.1:${this.port}/mcp/${encodeURIComponent(connectorId)}`;
-  }
+  endpoint = (cid: string): string =>
+    `http://127.0.0.1:${this.port}/mcp/${encodeURIComponent(cid)}`;
 
   grant(sessionId: string, connectorIds: readonly string[]): string {
     this.revoke(sessionId);
@@ -54,9 +39,7 @@ export class McpGateway {
   }
 
   revoke(sessionId: string): void {
-    for (const [key, grant] of this.#grants) {
-      if (grant.sessionId === sessionId) this.#grants.delete(key);
-    }
+    for (const [k, g] of this.#grants) if (g.sessionId === sessionId) this.#grants.delete(k);
   }
 
   stop(): void {
@@ -69,26 +52,23 @@ export class McpGateway {
     if (given === undefined) return undefined;
     const bytes = Buffer.from(given);
     for (const [key, grant] of this.#grants) {
-      const expected = Buffer.from(key);
-      if (expected.length === bytes.length && timingSafeEqual(expected, bytes)) return grant;
+      const exp = Buffer.from(key);
+      if (exp.length === bytes.length && timingSafeEqual(exp, bytes)) return grant;
     }
     return undefined;
   }
 
-  async #handle(request: Request): Promise<Response> {
-    const host = request.headers.get("host");
-    if (host !== `127.0.0.1:${this.port}` && host !== `localhost:${this.port}`) {
+  async #handle(req: Request): Promise<Response> {
+    const host = req.headers.get("host");
+    if (host !== `127.0.0.1:${this.port}` && host !== `localhost:${this.port}`)
       return plain(421, "Misdirected request");
-    }
-    const grant = this.#grantOf(request.headers.get("authorization"));
+    const grant = this.#grantOf(req.headers.get("authorization"));
     if (grant === undefined) return plain(401, "Unauthorized");
-    const match = new URL(request.url).pathname.match(/^\/mcp\/([^/]+)$/);
-    const connectorId = match?.[1] === undefined ? undefined : decoded(match[1]);
-    if (connectorId === undefined || !grant.connectors.has(connectorId)) {
-      return plain(404, "Not found");
-    }
+    const match = new URL(req.url).pathname.match(/^\/mcp\/([^/]+)$/);
+    const cid = match?.[1] === undefined ? undefined : decoded(match[1]);
+    if (cid === undefined || !grant.connectors.has(cid)) return plain(404, "Not found");
     try {
-      return await this.#forward(grant.sessionId, connectorId, request);
+      return await this.#forward(grant.sessionId, cid, req);
     } catch {
       return plain(502, "The connector could not be reached");
     }

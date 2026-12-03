@@ -12,7 +12,6 @@ import {
   TOOL_RESULT_META,
 } from "./results.ts";
 
-/** What a Claude turn ended with, as ACP's idle `state_update` names it. */
 export type StopReason =
   | { stopReason: "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" }
   | { stopReason: "error"; error: { code: number; message: string } };
@@ -36,12 +35,9 @@ export const toolKind = (name: string): ToolKind => {
       return "execute";
     case "WebFetch":
       return "fetch";
-    // Changing the plan: the plan says it (docs/conversation-content.md), a client need not draw a row per call.
-    // Reading it (TaskGet, TaskList) changes nothing the plan shows, so it stays a call of its own.
     case "TodoWrite":
     case "TaskCreate":
     case "TaskUpdate":
-    // The SDK looking up which tools it has (seen with a real model): its own business, not the work.
     case "ToolSearch":
       return "think";
     default:
@@ -49,10 +45,6 @@ export const toolKind = (name: string): ToolKind => {
   }
 };
 
-/**
- * A tool's title for people, where its name is not one: an MCP tool's `mcp__<server>__<tool>` is "server · tool".
- * Claude's naming is known here, so no client has to parse it.
- */
 export const titleOf = (name: string, servers: readonly string[] = []): { title?: string } => {
   const title = mcpToolTitle(name, servers);
   return title !== undefined ? { title } : {};
@@ -70,13 +62,11 @@ const asText = (content: unknown): string => {
   return content === undefined ? "" : JSON.stringify(content);
 };
 
-/** The name a call to the advisor (the API's server tool, `server_tool_use` named `advisor`) is told under. */
 export const ADVISOR_TOOL = "advisor";
 
 const isAdvisorCall = (block: Block): boolean =>
   block.type === "server_tool_use" && block.name === ADVISOR_TOOL;
 
-/** The advisor began: it takes no input, and the API runs it whole, without a stream, so it is at work from the start. */
 const advisorStarted = (block: Block): SessionUpdate =>
   ({
     sessionUpdate: "tool_call_update",
@@ -88,11 +78,6 @@ const advisorStarted = (block: Block): SessionUpdate =>
     rawInput: {},
   }) as SessionUpdate;
 
-/**
- * How the advisor answered (`advisor_tool_result`): its advice when the API gives it in the clear (older advisor models),
- * that it advised when the advice is encrypted (newer ones: only Claude reads it, so its blob is not passed on), or why
- * it could not (`error_code`; Claude goes on without advice).
- */
 const advisorEnded = (block: Block): SessionUpdate => {
   const content = (block.content ?? {}) as Block;
   const id = String(block.tool_use_id);
@@ -116,47 +101,24 @@ const advisorEnded = (block: Block): SessionUpdate => {
   } as SessionUpdate;
 };
 
-/**
- * Turns the Agent SDK's messages for one turn into ACP `session/update` payloads. It holds what it
- * has to remember between messages and nothing else, so it can be tested without a process.
- *
- * Text and thinking arrive twice: as stream events while the model writes, and whole in the
- * `assistant` message after. The stream events are sent; the whole message is sent only for a
- * message that was never streamed.
- */
 export class TurnTranslator {
   #messageId: string | undefined;
-  /** Tokens in context after the latest main-thread model call: what the next call will start from. */
   #contextTokens: number | undefined;
-  /** The model of the latest main-thread call: its window is the context's, not an advisor's beside it. */
   #model: string | undefined;
   readonly #streamed = new Set<string>();
-  /** Task calls waiting for their results: a created task's id is only in the result. */
   readonly #calls = new Map<string, { name: string; input: Record<string, unknown> }>();
-  /** Which tool each call is, for reading its result. */
   readonly #names = new Map<string, string>();
-  /** Tool calls that were shown starting and have had no result yet, in the order they started. */
   readonly #open = new Set<string>();
-  /** Synthetic inner calls emitted by Claude Code's Code Mode (`toolu_cc_*` or `isVirtual: true`). */
   readonly #virtual = new Set<string>();
-  /** Advisor calls told as ended: the whole message says it again after the stream did. */
   readonly #advised = new Set<string>();
 
   constructor(
     readonly plan: PlanState = new PlanState(),
-    /** The MCP servers this session was given, by the names they were given under: for tools' titles. */
     readonly servers: readonly string[] = [],
-    /**
-     * A sub-agent's conversation, not the main thread's (CYCL-134): it reads only sub-agents' messages, and only whole
-     * ones, since their stream is not forwarded; their usage is their own context's, not the session's.
-     */
     readonly child: boolean = false,
   ) {}
 
   feed(message: SDKMessage): SessionUpdate[] {
-    // A sub-agent's own talk and tool calls are not the main thread's: shown as the turn's they would read as the main
-    // agent's, and a background one's results arrive after the turn, so its calls would never end. A translator of its
-    // own reads them (`Transcripts`), and the session carries them as the sub-agent's (docs/protocol.md §9).
     const fromChild = Boolean(
       (message as { parent_tool_use_id?: string | null }).parent_tool_use_id,
     );
@@ -256,8 +218,6 @@ export class TurnTranslator {
           this.#calls.set(id, { name, input });
         }
       } else if (this.child && block.type === "text") {
-        // The CLI sends a message block by block, each under the message's id (SDK: `SDKAssistantMessage`): for a
-        // sub-agent, whose stream is not read, each block is a piece of that message, not the whole of it.
         updates.push(chunk("agent_message_chunk", message.id, String(block.text)));
       } else if (this.child && block.type === "thinking" && String(block.thinking ?? "") !== "") {
         updates.push(chunk("agent_thought_chunk", message.id, String(block.thinking)));
@@ -268,7 +228,6 @@ export class TurnTranslator {
           content: [{ type: "text", text: String(block.text) }],
         } as SessionUpdate);
       } else if (!streamed && block.type === "thinking" && String(block.thinking ?? "") !== "") {
-        // Its words, when they were asked for; an omitted thought (no words) stays out.
         updates.push({
           sessionUpdate: "agent_thought",
           messageId: message.id,
@@ -279,11 +238,6 @@ export class TurnTranslator {
     return updates;
   }
 
-  /**
-   * A finished TaskCreate or TaskUpdate changes the plan; a failed one does not.
-   * `structured` is the message's: when the message has other results too, it is this call's only if it names this
-   * call's task (an update's `taskId`, a created task's id as the text says it); otherwise the text is all there is.
-   */
   #planned(
     callId: string,
     failed: boolean,
@@ -318,11 +272,9 @@ export class TurnTranslator {
     return this.plan.toUpdate();
   }
 
-  /** The main thread's only: a sub-agent's calls have a context of their own, and `feed` drops them. */
   #noteUsage(message: SDKMessage): void {
     const said = (message as { message?: { usage?: Record<string, unknown>; model?: unknown } })
       .message;
-    // An error's stand-in message is no model's.
     if (typeof said?.model === "string" && said.model !== "<synthetic>") this.#model = said.model;
     const usage = said?.usage;
     if (usage === undefined) return;
@@ -334,19 +286,14 @@ export class TurnTranslator {
       n("output_tokens");
   }
 
-  /** A compaction made the context smaller: the turn's usage starts from what it left (`post_tokens`). */
   compacted(tokens: number): void {
     this.#contextTokens = tokens;
   }
 
-  /** The `usage_update` that ends a turn: context used, the window it is in, and the session's cost so far. */
   usageOf(result: SDKMessage): SessionUpdate | undefined {
     if (result.type !== "result" || this.#contextTokens === undefined) return undefined;
     const byModel =
       (result as { modelUsage?: Record<string, { contextWindow?: number }> }).modelUsage ?? {};
-    // The main model's window. The list also has every other model the turn used (an advisor, a sub-agent's), whose
-    // window is not this context's. Named as the API names it, or with a suffix (`[1m]`); when it cannot be found, the
-    // largest of the others, never an advisor's.
     const model = this.#model;
     const key =
       model === undefined
@@ -378,10 +325,6 @@ export class TurnTranslator {
     } as SessionUpdate;
   }
 
-  /**
-   * The turn is over: a tool call shown starting that never got its result (the turn was stopped,
-   * or the process went) ends here as `cancelled`, so no client shows it running for ever.
-   */
   unfinished(): SessionUpdate[] {
     const updates = [...this.#open].map(
       (id) =>
@@ -399,7 +342,6 @@ export class TurnTranslator {
     return updates;
   }
 
-  /** An advisor block, once: the stream tells it, then the whole message again (a sub-agent's only the latter). */
   #advisor(block: Block): SessionUpdate[] {
     if (isAdvisorCall(block)) {
       const id = String(block.id);
@@ -423,8 +365,6 @@ export class TurnTranslator {
   ): SessionUpdate[] {
     if (!Array.isArray(message.content)) return [];
     const blocks = (message.content as Block[]).filter((block) => block.type === "tool_result");
-    // The structured result is the message's, not a block's: with more than one result in it, a tool's reader does not
-    // know whose it is and reads only the text; a Task call's can tell by the task it names (`#planned`).
     const sole = blocks.length === 1;
     const updates: SessionUpdate[] = [];
     for (const block of blocks) {
@@ -436,7 +376,6 @@ export class TurnTranslator {
       const virtual = this.#virtual.delete(id) || virtualMessage || isCodeModeCallId(id);
       const planned = this.#planned(id, failed, structured, asText(block.content), sole);
       if (planned !== undefined) updates.push(planned);
-      // Whether a failed call keeps its text is each tool's own reader's to say (`resultOf`).
       const read =
         name !== undefined
           ? resultOf(name, sole ? structured : undefined, block.content, failed, { virtual })
@@ -462,7 +401,6 @@ const isCodeModeCallId = (id: string): boolean => id.startsWith("toolu_cc_");
 
 const LARGE_EDIT_INPUT_FIELDS = new Set(["content", "old_string", "new_string", "new_source"]);
 
-/** Drops multi-hundred-KB file bodies from edit/write `rawInput`: `locations` and the finished `diff` carry the change. */
 const trimmedInput = (name: string, rawInput: unknown): unknown => {
   if (
     (name !== "Write" && name !== "Edit" && name !== "MultiEdit" && name !== "NotebookEdit") ||
@@ -489,7 +427,6 @@ const trimmedInput = (name: string, rawInput: unknown): unknown => {
   return changed ? copy : rawInput;
 };
 
-/** Where a file tool works, as soon as it is called: its path, and the line a read starts at. */
 const locationOf = (
   name: string,
   input: Record<string, unknown>,
@@ -511,15 +448,9 @@ type TaskStatus = "pending" | "in_progress" | "completed";
 const statusOf = (value: unknown): TaskStatus =>
   value === "in_progress" || value === "completed" ? value : "pending";
 
-/**
- * Claude's plan: its task list. It lives as long as the session, not the turn, because a task made in
- * one turn is updated in another. ACP wants the whole list every time, so every change sends all of it.
- * (After the adapter restarts, tasks made before are not known; an update of one still shows it.)
- */
 export class PlanState {
   readonly #tasks = new Map<string, { subject: string; status: TaskStatus }>();
 
-  /** TodoWrite: the whole list, replacing what there was. */
   replace(todos: { content?: unknown; status?: unknown }[]): void {
     this.#tasks.clear();
     for (const [index, todo] of todos.entries()) {
@@ -568,7 +499,6 @@ const chunk = (
 ): SessionUpdate =>
   ({ sessionUpdate: kind, messageId, content: { type: "text", text } }) as SessionUpdate;
 
-/** How a Claude `result` message ends the turn. `cancelled` is the adapter's to say, not the SDK's. */
 export const stopReasonOf = (result: SDKMessage): StopReason => {
   if (result.type !== "result") {
     return {
@@ -577,8 +507,6 @@ export const stopReasonOf = (result: SDKMessage): StopReason => {
     };
   }
   if (result.subtype === "success") {
-    // "success" with is_error is a turn that ended on an API error (auth, rate limit, retries used up): `result` holds
-    // the error's text, not a reply.
     const failed = result as {
       is_error?: boolean;
       result?: string;
@@ -588,8 +516,6 @@ export const stopReasonOf = (result: SDKMessage): StopReason => {
       const text = typeof failed.result === "string" ? failed.result.trim() : "";
       const status =
         typeof failed.api_error_status === "number" ? failed.api_error_status : undefined;
-      // Claude Code also says the error's text as an assistant message, which the turn shows: with a status, the end
-      // says only that, so the text is not read twice; without one, its first line, cut whole characters at a time.
       const line = [...(text.split("\n")[0] ?? "")];
       const message =
         status !== undefined

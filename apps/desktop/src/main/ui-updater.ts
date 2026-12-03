@@ -9,15 +9,9 @@ import { sha256Hex } from "./ui-crypto.ts";
 import type { UiStore } from "./ui-store.ts";
 
 export const UI_CHECK_EVERY_MS = 5 * 60_000;
-const SMALL_DEADLINE_MS = 30_000;
-const ARCHIVE_DEADLINE_MS = 300_000;
+const [SMALL_MS, ARCHIVE_MS] = [30_000, 300_000];
 
-export type UiUpdateState = {
-  disabled?: string;
-  installed?: number;
-  error?: string;
-};
-
+export type UiUpdateState = { disabled?: string; installed?: number; error?: string };
 export type UiUpdaterDeps = {
   store: UiStore;
   contract: number;
@@ -44,50 +38,43 @@ export class UiUpdater {
 
   constructor(deps: UiUpdaterDeps) {
     this.#d = deps;
-    const disabled = !deps.hasKeys ? "This build takes no interface updates." : undefined;
-    this.#state = disabled !== undefined ? { disabled } : {};
+    this.#state = deps.hasKeys ? {} : { disabled: "This build takes no interface updates." };
   }
-
   get state(): UiUpdateState {
     return this.#state;
   }
-
-  #set(state: UiUpdateState): void {
-    const same = JSON.stringify(state) === JSON.stringify(this.#state);
-    this.#state = state;
-    if (!same) this.#d.emit(state);
+  #set(s: UiUpdateState): void {
+    const same = JSON.stringify(s) === JSON.stringify(this.#state);
+    this.#state = s;
+    if (!same) this.#d.emit(s);
   }
-
-  #log = (message: string) => (this.#d.log ?? (() => {}))(message);
+  #log = (m: string) => this.#d.log?.(m);
 
   start(everyMs = UI_CHECK_EVERY_MS): void {
     if (this.#state.disabled !== undefined) return;
     void this.check();
     this.#timer = (this.#d.setInterval ?? setInterval)(() => void this.check(), everyMs);
   }
-
   stop(): void {
     if (this.#timer !== undefined) (this.#d.clearInterval ?? clearInterval)(this.#timer as never);
     this.#timer = undefined;
   }
-
   noteInstalled(uiVersion: number | undefined): void {
-    if (this.#state.disabled !== undefined) return;
-    this.#set({ ...(uiVersion !== undefined ? { installed: uiVersion } : {}) });
+    if (this.#state.disabled === undefined)
+      this.#set(uiVersion !== undefined ? { installed: uiVersion } : {});
   }
-
-  async #get(url: string, headers: Record<string, string>, ms: number): Promise<Response> {
-    return this.#d.fetch(url, { headers, signal: AbortSignal.timeout(ms), redirect: "follow" });
-  }
+  #get = (url: string, headers: Record<string, string>, ms: number) =>
+    this.#d.fetch(url, { headers, signal: AbortSignal.timeout(ms), redirect: "follow" });
 
   async check(): Promise<UiUpdateState> {
     const { contract } = this.#d;
-    if (this.#state.disabled !== undefined || this.#busy) return this.#state;
-    if (this.#d.holdOff?.() === true) return this.#state;
+    if (this.#state.disabled !== undefined || this.#busy || this.#d.holdOff?.() === true)
+      return this.#state;
     this.#busy = true;
     const keep = (error?: string): UiUpdateState => {
+      const inst = this.#state.installed;
       this.#set({
-        ...(this.#state.installed !== undefined ? { installed: this.#state.installed } : {}),
+        ...(inst !== undefined ? { installed: inst } : {}),
         ...(error !== undefined ? { error } : {}),
       });
       return this.#state;
@@ -96,33 +83,26 @@ export class UiUpdater {
       const base =
         this.#d.baseUrl ??
         `https://github.com/${this.#d.repo}/releases/download/${UI_RELEASE_TAG}/`;
-      const manifestResponse = await this.#get(
+      const mRes = await this.#get(
         `${base}${uiManifestName(contract)}`,
-        this.#etag !== undefined ? { "If-None-Match": this.#etag } : {},
-        SMALL_DEADLINE_MS,
+        this.#etag ? { "If-None-Match": this.#etag } : {},
+        SMALL_MS,
       );
-      if (manifestResponse.status === 404 || manifestResponse.status === 304) return keep();
-      if (!manifestResponse.ok)
-        throw new Error(`The interface manifest answered ${manifestResponse.status}.`);
-      const etag = manifestResponse.headers.get("etag") ?? undefined;
-      const manifestBytes = new Uint8Array(await manifestResponse.arrayBuffer());
-      const sigResponse = await this.#get(
-        `${base}${uiSignatureName(contract)}`,
-        {},
-        SMALL_DEADLINE_MS,
-      );
-      if (!sigResponse.ok)
-        throw new Error(`The interface signature answered ${sigResponse.status}.`);
-      const signature = await sigResponse.text();
-
-      const settled = (message: string): UiUpdateState => {
+      if (mRes.status === 404 || mRes.status === 304) return keep();
+      if (!mRes.ok) throw new Error(`The interface manifest answered ${mRes.status}.`);
+      const etag = mRes.headers.get("etag") ?? undefined;
+      const manifestBytes = new Uint8Array(await mRes.arrayBuffer());
+      const sRes = await this.#get(`${base}${uiSignatureName(contract)}`, {}, SMALL_MS);
+      if (!sRes.ok) throw new Error(`The interface signature answered ${sRes.status}.`);
+      const sig = await sRes.text();
+      const settled = (msg: string): UiUpdateState => {
         this.#etag = etag;
-        this.#log(message);
+        this.#log(msg);
         return keep();
       };
       const manifest = parseManifest(manifestBytes);
-      if (manifest === undefined) return settled("The interface manifest is not valid.");
-      if (!this.#d.verify(manifestBytes, signature, manifest.keyId))
+      if (!manifest) return settled("The interface manifest is not valid.");
+      if (!this.#d.verify(manifestBytes, sig, manifest.keyId))
         return settled("The interface manifest's signature does not hold.");
       if (manifest.contract !== contract)
         return settled("The interface bundle is for another contract major.");
@@ -131,10 +111,9 @@ export class UiUpdater {
         this.#etag = etag;
         return keep();
       }
-
-      const archive = await this.#get(`${base}${manifest.file}`, {}, ARCHIVE_DEADLINE_MS);
-      if (!archive.ok) throw new Error(`The interface archive answered ${archive.status}.`);
-      const bytes = new Uint8Array(await archive.arrayBuffer());
+      const arc = await this.#get(`${base}${manifest.file}`, {}, ARCHIVE_MS);
+      if (!arc.ok) throw new Error(`The interface archive answered ${arc.status}.`);
+      const bytes = new Uint8Array(await arc.arrayBuffer());
       if (bytes.length !== manifest.size || sha256Hex(bytes) !== manifest.sha256)
         throw new Error("The interface archive is not what the manifest says.");
 
@@ -143,27 +122,25 @@ export class UiUpdater {
       try {
         await writeFile(zip, bytes);
         await this.#d.extract(zip, staging);
-        const result = await this.#d.store.install(staging, manifestBytes, signature);
-        if (!result.ok) {
+        const res = await this.#d.store.install(staging, manifestBytes, sig);
+        if (!res.ok) {
           await rm(staging, { recursive: true, force: true });
-          const message = `The interface bundle was refused: ${result.reason}`;
-          if (result.transient === true) {
-            this.#log(message);
-            return keep();
-          }
-          return settled(message);
+          const msg = `The interface bundle was refused: ${res.reason}`;
+          if (!res.transient) return settled(msg);
+          this.#log(msg);
+          return keep();
         }
         this.#etag = etag;
-        this.#log(`Interface ${result.uiVersion} is ready.`);
-        this.#set({ installed: result.uiVersion });
+        this.#log(`Interface ${res.uiVersion} is ready.`);
+        this.#set({ installed: res.uiVersion });
       } finally {
         await rm(zip, { force: true });
         await rm(staging, { recursive: true, force: true });
       }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.#log(`Interface update: ${message}`);
-      keep(message);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.#log(`Interface update: ${msg}`);
+      keep(msg);
     } finally {
       this.#busy = false;
     }
@@ -176,6 +153,6 @@ export const checkEverything = async <S>(
   page: { check: () => Promise<unknown> } | undefined,
   log: (message: string) => void = () => {},
 ): Promise<S> => {
-  page?.check().catch((error) => log(`Interface update check: ${String(error)}`));
+  page?.check().catch((e) => log(`Interface update check: ${String(e)}`));
   return app.check(true);
 };

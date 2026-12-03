@@ -80,6 +80,14 @@ export type CycleHandler<P extends z.ZodType, R extends z.ZodType> = (
   params: z.output<P>,
 ) => Promise<z.input<R>> | z.input<R>;
 
+export const cycleOn =
+  (app: AgentApp, log: Logger) =>
+  <In extends z.ZodType, Out extends z.ZodType>(
+    m: CycleMethod<In, Out>,
+    h: CycleHandler<In, Out>,
+  ): void =>
+    onCycle(app, log, m, h);
+
 export const onCycle = <P extends z.ZodType, R extends z.ZodType>(
   app: AgentApp,
   log: Logger,

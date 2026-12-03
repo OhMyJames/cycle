@@ -11,124 +11,115 @@ export type Pending = {
   answerForm?: (answer: ElicitationAnswer) => void;
   stale: boolean;
 };
-
 type PendingAt = {
   locationId: string;
   sessionId: string;
   connection: Connection;
   watched: Watched;
 };
-
-const subagentOf = (request: Record<string, unknown>): { subagentId?: string } => {
-  const meta = request._meta as Record<string, unknown> | null | undefined;
-  const id = meta?.["cycle/subagentId"];
-  return typeof id === "string" && id !== "" ? { subagentId: id } : {};
-};
-
 export type PendingRuntime = Pick<Runtime, "emit" | "track" | "isCurrent">;
 
+const CANCELLED: PermissionAnswer = { outcome: "cancelled" };
+
 export class PendingStore {
-  readonly #runtime: PendingRuntime;
+  readonly #rt: PendingRuntime;
   readonly #byKey = new Map<string, PendingAt>();
 
   constructor(runtime: PendingRuntime) {
-    this.#runtime = runtime;
+    this.#rt = runtime;
   }
 
   ask(
     locationId: string,
-    connection: Connection,
+    conn: Connection,
     sessionId: string,
-    request: Record<string, unknown>,
+    req: Record<string, unknown>,
     requestId: string | undefined,
-    form?: {
-      form: { message: string; schema: unknown };
-      resolve: (answer: ElicitationAnswer) => void;
-    },
+    form?: { form: { message: string; schema: unknown }; resolve: (a: ElicitationAnswer) => void },
   ): Promise<PermissionAnswer> {
     const key = `${locationId}:${sessionId}:${requestId ?? randomUUID()}`;
     return new Promise<PermissionAnswer>((resolve) => {
-      let watched = connection.watched.get(sessionId);
-      if (watched === undefined) {
-        watched = emptyWatched();
-        connection.watched.set(sessionId, watched);
-      }
+      const watched = conn.watched.get(sessionId) ?? emptyWatched();
+      conn.watched.set(sessionId, watched);
       const old = watched.pending.get(key);
-      old?.answer({ outcome: "cancelled" });
+      old?.answer(CANCELLED);
+      const subId = (req._meta as Record<string, unknown> | null | undefined)?.["cycle/subagentId"];
       const built: PermissionRequest = {
         key,
         locationId,
         sessionId,
-        title: String(request.title ?? "Permission"),
-        subject: request.subject,
-        options: (request.options as PermissionRequest["options"]) ?? [],
-        ...(form !== undefined ? { form: form.form } : {}),
-        ...subagentOf(request),
+        title: String(req.title ?? "Permission"),
+        subject: req.subject,
+        options: (req.options as PermissionRequest["options"]) ?? [],
+        ...(form ? { form: form.form } : {}),
+        ...(typeof subId === "string" && subId ? { subagentId: subId } : {}),
       };
       watched.pending.set(key, {
         request: built,
         requestId,
         answer: resolve,
-        ...(form !== undefined ? { answerForm: form.resolve } : {}),
+        ...(form ? { answerForm: form.resolve } : {}),
         stale: false,
       });
-      if (this.#runtime.isCurrent(locationId, connection))
-        this.#byKey.set(key, { locationId, sessionId, connection, watched });
-      if (old === undefined) {
+      if (this.#rt.isCurrent(locationId, conn))
+        this.#byKey.set(key, { locationId, sessionId, connection: conn, watched });
+      if (!old) {
         watched.version += 1;
-        this.#runtime.emit({ type: "permission", request: built, version: watched.version });
+        this.#rt.emit({ type: "permission", request: built, version: watched.version });
       }
     });
   }
 
   askForm(
-    locationId: string,
-    connection: Connection,
-    sessionId: string,
-    request: Record<string, unknown>,
-    requestId: string | undefined,
+    loc: string,
+    conn: Connection,
+    sid: string,
+    req: Record<string, unknown>,
+    reqId?: string,
   ): Promise<ElicitationAnswer> {
     return new Promise<ElicitationAnswer>((resolve) => {
       const form = {
-        message: typeof request.message === "string" ? request.message : "",
-        schema: request.requestedSchema,
+        message: typeof req.message === "string" ? req.message : "",
+        schema: req.requestedSchema,
       };
-      void this.ask(locationId, connection, sessionId, { title: form.message }, requestId, {
-        form,
-        resolve,
-      }).then(() => resolve({ action: "cancel" }));
+      void this.ask(loc, conn, sid, { title: form.message }, reqId, { form, resolve }).then(() =>
+        resolve({ action: "cancel" }),
+      );
     });
   }
 
   async answerForm(key: string, answer: unknown): Promise<void> {
     const found = this.#find(key);
-    if (found?.pending.answerForm === undefined) return;
+    const answerForm = found?.pending.answerForm;
+    if (!found || !answerForm) return;
     const { locationId, sessionId, watched, pending } = found;
-    const checked = formAnswerOf(answer, fieldsAsked(pending.request.form?.schema));
-    pending.answerForm?.(checked);
-    pending.answer({ outcome: "cancelled" });
-    this.#runtime.track("form_answered", {
-      outcome:
-        checked.action === "accept"
-          ? "answered"
-          : checked.action === "decline"
-            ? "declined"
-            : "dismissed",
-    });
+    const props = (pending.request.form?.schema as { properties?: unknown } | null | undefined)
+      ?.properties;
+    const checked = formAnswerOf(
+      answer,
+      new Set(typeof props === "object" && props !== null ? Object.keys(props) : []),
+    );
+    answerForm(checked);
+    pending.answer(CANCELLED);
+    const outcome =
+      checked.action === "accept"
+        ? "answered"
+        : checked.action === "decline"
+          ? "declined"
+          : "dismissed";
+    this.#rt.track("form_answered", { outcome });
     this.#close(locationId, sessionId, watched, key);
   }
 
   async answer(key: string, optionId: string | "cancelled"): Promise<void> {
     const found = this.#find(key);
-    if (found === undefined) return;
+    if (!found) return;
     const { locationId, sessionId, watched, pending } = found;
-    if (pending.answerForm !== undefined) {
+    if (pending.answerForm) {
       if (optionId === "cancelled") await this.answerForm(key, { action: "cancel" });
       return;
     }
-    pending.answer(
-      optionId === "cancelled" ? { outcome: "cancelled" } : { outcome: "selected", optionId },
-    );
+    pending.answer(optionId === "cancelled" ? CANCELLED : { outcome: "selected", optionId });
     const kind =
       optionId === "cancelled"
         ? "cancelled"
@@ -140,8 +131,8 @@ export class PendingStore {
         : kind === "cancelled"
           ? "cancelled"
           : undefined;
-    if (outcome !== undefined)
-      this.#runtime.track("permission_answered", {
+    if (outcome)
+      this.#rt.track("permission_answered", {
         outcome,
         remembered: kind.endsWith("_always"),
         queued: watched.pending.size - 1,
@@ -149,56 +140,52 @@ export class PendingStore {
     this.#close(locationId, sessionId, watched, key);
   }
 
-  resolved(locationId: string, connection: Connection, sessionId: string, requestId: string) {
-    const watched = connection.watched.get(sessionId);
-    const key = `${locationId}:${sessionId}:${requestId}`;
+  resolved(locationId: string, conn: Connection, sessionId: string, requestId: string): void {
+    const [watched, key] = [conn.watched.get(sessionId), `${locationId}:${sessionId}:${requestId}`];
     const pending = watched?.pending.get(key);
-    if (watched === undefined || pending === undefined) return;
-    pending.answer({ outcome: "cancelled" });
+    if (!watched || !pending) return;
+    pending.answer(CANCELLED);
     this.#close(locationId, sessionId, watched, key);
   }
 
   dropStale(
     locationId: string,
-    connection: Connection,
+    conn: Connection,
     sessionId: string,
     waiting: string[] | undefined,
   ): void {
-    const watched = connection.watched.get(sessionId);
-    if (watched === undefined || waiting === undefined) return;
-    for (const [key, pending] of [...watched.pending]) {
-      if (!pending.stale || pending.requestId === undefined) continue;
-      if (waiting.includes(pending.requestId)) continue;
-      pending.answer({ outcome: "cancelled" });
-      this.#close(locationId, sessionId, watched, key);
+    const watched = conn.watched.get(sessionId);
+    if (!watched || !waiting) return;
+    for (const [key, p] of [...watched.pending]) {
+      if (p.stale && p.requestId !== undefined && !waiting.includes(p.requestId)) {
+        p.answer(CANCELLED);
+        this.#close(locationId, sessionId, watched, key);
+      }
     }
   }
 
-  markStale(connection: Connection): void {
-    for (const watched of connection.watched.values())
-      for (const pending of watched.pending.values()) pending.stale = true;
+  markStale(conn: Connection): void {
+    for (const w of conn.watched.values()) for (const p of w.pending.values()) p.stale = true;
   }
 
-  release(connection: Connection, { sessionId, cancel }: { sessionId?: string; cancel: boolean }) {
-    const sessions =
-      sessionId === undefined
-        ? [...connection.watched.values()]
-        : [connection.watched.get(sessionId)];
-    for (const watched of sessions) {
-      for (const [key, pending] of watched?.pending ?? []) {
-        if (cancel) pending.answer({ outcome: "cancelled" });
-        if (this.#byKey.get(key)?.connection === connection) this.#byKey.delete(key);
+  release(conn: Connection, { sessionId, cancel }: { sessionId?: string; cancel: boolean }): void {
+    for (const w of sessionId === undefined
+      ? [...conn.watched.values()]
+      : [conn.watched.get(sessionId)]) {
+      for (const [key, p] of w?.pending ?? []) {
+        if (cancel) p.answer(CANCELLED);
+        if (this.#byKey.get(key)?.connection === conn) this.#byKey.delete(key);
       }
     }
   }
 
   #find(key: string): (PendingAt & { pending: Pending }) | undefined {
     const at = this.#byKey.get(key);
-    if (at === undefined) return undefined;
-    const pending = at.watched.pending.get(key);
+    const pending = at?.watched.pending.get(key);
     if (
-      pending === undefined ||
-      !this.#runtime.isCurrent(at.locationId, at.connection) ||
+      !at ||
+      !pending ||
+      !this.#rt.isCurrent(at.locationId, at.connection) ||
       at.connection.watched.get(at.sessionId) !== at.watched
     ) {
       this.#byKey.delete(key);
@@ -211,7 +198,7 @@ export class PendingStore {
     watched.pending.delete(key);
     if (this.#byKey.get(key)?.watched === watched) this.#byKey.delete(key);
     watched.version += 1;
-    this.#runtime.emit({
+    this.#rt.emit({
       type: "permission-closed",
       locationId,
       sessionId,
@@ -222,24 +209,20 @@ export class PendingStore {
 }
 
 export const formAnswerOf = (answer: unknown, asked?: ReadonlySet<string>): ElicitationAnswer => {
-  const given = (answer ?? {}) as { action?: unknown; content?: unknown };
-  if (given.action === "decline") return { action: "decline" };
-  if (given.action !== "accept" || typeof given.content !== "object" || given.content === null)
+  const g = (answer ?? {}) as { action?: unknown; content?: unknown };
+  if (g.action === "decline") return { action: "decline" };
+  if (g.action !== "accept" || typeof g.content !== "object" || g.content === null)
     return { action: "cancel" };
   const content: Record<string, string | number | boolean | string[]> = Object.create(null);
-  for (const [field, value] of Object.entries(given.content)) {
-    if (asked !== undefined && !asked.has(field)) continue;
-    if (typeof value === "string" || typeof value === "boolean") content[field] = value;
-    else if (typeof value === "number" && Number.isFinite(value)) content[field] = value;
-    else if (Array.isArray(value) && value.every((item) => typeof item === "string"))
-      content[field] = value;
+  for (const [f, v] of Object.entries(g.content)) {
+    if (asked && !asked.has(f)) continue;
+    if (
+      typeof v === "string" ||
+      typeof v === "boolean" ||
+      (typeof v === "number" && Number.isFinite(v)) ||
+      (Array.isArray(v) && v.every((x) => typeof x === "string"))
+    )
+      content[f] = v;
   }
   return { action: "accept", content };
-};
-
-const fieldsAsked = (schema: unknown): ReadonlySet<string> => {
-  const properties = (schema as { properties?: unknown } | null | undefined)?.properties;
-  return new Set(
-    typeof properties === "object" && properties !== null ? Object.keys(properties) : [],
-  );
 };

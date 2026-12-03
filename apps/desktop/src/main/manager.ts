@@ -1,9 +1,4 @@
-import type {
-  AgentRuntimePatchValue,
-  LocationConfig,
-  SessionSnapshot,
-  SessionSummary,
-} from "@cycle/ui";
+import type * as U from "@cycle/ui";
 import { LocationActions } from "./actions.ts";
 import { AgentAuthFlows } from "./agent-auth-flows.ts";
 import type { ManagerApi } from "./dispatch.ts";
@@ -18,98 +13,83 @@ export type { ConnectedLocation, ManagerOptions, Tracker } from "./runtime.ts";
 export type { AttentionNotice, AttentionRound, AttentionSink } from "./watcher.ts";
 
 export class ConnectionManager extends LocationActions implements ManagerApi {
-  readonly #runtime: Runtime;
-  readonly #watcher: SessionWatcher;
-  readonly #pending: PendingStore;
+  readonly #rt: Runtime;
+  readonly #w: SessionWatcher;
+  readonly #p: PendingStore;
   readonly #auth: AgentAuthFlows;
 
   constructor(options: ManagerOptions) {
-    const runtime: Runtime = new Runtime(options, {
-      sessionEvents: (locationId, connection) => ({
-        update: (sessionId, update, _seq, at) =>
-          watcher.update(locationId, connection, sessionId, update, at),
-        permission: (sessionId, request, requestId) =>
-          pending.ask(locationId, connection, sessionId, request, requestId),
-        elicitation: (sessionId, request, requestId) =>
-          pending.askForm(locationId, connection, sessionId, request, requestId),
-        resolved: (sessionId, requestId) =>
-          pending.resolved(locationId, connection, sessionId, String(requestId)),
-        gone: (sessionId) => watcher.gone(locationId, connection, sessionId),
-        unreadable: (sessionId) => watcher.unreadable(connection, sessionId),
-        resumed: (sessionId, waiting) =>
-          pending.dropStale(locationId, connection, sessionId, waiting),
+    const rt: Runtime = new Runtime(options, {
+      sessionEvents: (locId, conn) => ({
+        update: (sid, u, _seq, at) => watcher.update(locId, conn, sid, u, at),
+        permission: (sid, req, reqId) => pending.ask(locId, conn, sid, req, reqId),
+        elicitation: (sid, req, reqId) => pending.askForm(locId, conn, sid, req, reqId),
+        resolved: (sid, reqId) => pending.resolved(locId, conn, sid, String(reqId)),
+        gone: (sid) => watcher.gone(locId, conn, sid),
+        unreadable: (sid) => watcher.unreadable(conn, sid),
+        resumed: (sid, waiting) => pending.dropStale(locId, conn, sid, waiting),
       }),
-      refresh: (locationId, connection, afterOutage) =>
-        watcher.refresh(locationId, connection, afterOutage),
-      lost: (connection) => pending.markStale(connection),
-      dropped: (connection, cancel) => pending.release(connection, { cancel }),
-      authCompleted: (locationId, completed) => auth.completed(locationId, completed),
-      authLost: (locationId) => auth.lost(locationId),
+      refresh: (locId, conn, afterOutage) => watcher.refresh(locId, conn, afterOutage),
+      lost: (conn) => pending.markStale(conn),
+      dropped: (conn, cancel) => pending.release(conn, { cancel }),
+      authCompleted: (locId, c) => auth.completed(locId, c),
+      authLost: (locId) => auth.lost(locId),
     });
-    const auth = new AgentAuthFlows(runtime);
-    const pending = new PendingStore(runtime);
-    const watcher = new SessionWatcher(runtime, pending);
+    const [auth, pending] = [new AgentAuthFlows(rt), new PendingStore(rt)];
+    const watcher = new SessionWatcher(rt, pending);
     super(
-      runtime,
+      rt,
       watcher,
-      new Environments(options.environments ?? memoryEnvironments(), (name, props) =>
-        options.track?.(name, props),
+      new Environments(options.environments ?? memoryEnvironments(), (n, p) =>
+        options.track?.(n, p),
       ),
     );
-    this.#runtime = runtime;
-    this.#watcher = watcher;
-    this.#pending = pending;
-    this.#auth = auth;
+    [this.#rt, this.#w, this.#p, this.#auth] = [rt, watcher, pending, auth];
   }
 
-  init = (): Promise<void> => this.#runtime.init();
+  init = () => this.#rt.init();
   async close(): Promise<void> {
     await this.cancelConnectorAuth();
-    await this.#runtime.close();
+    await this.#rt.close();
   }
-
-  locations = async () => this.#runtime.snapshot();
-  connectedLocations = () => this.#runtime.connectedLocations();
+  locations = async () => this.#rt.snapshot();
+  connectedLocations = () => this.#rt.connectedLocations();
   teamHost = () => ({
-    clientOf: (id: string) => this.#runtime.connectedClient(id),
-    kindOf: (id: string) => this.#runtime.kindOf(id),
+    clientOf: (id: string) => this.#rt.connectedClient(id),
+    kindOf: (id: string) => this.#rt.kindOf(id),
   });
-  connectAll = (): Promise<void> => this.#runtime.connectAll();
-  saveLocation = (loc: LocationConfig): Promise<void> => this.#runtime.saveLocation(loc);
-  removeLocation = (id: string): Promise<void> => this.#runtime.removeLocation(id);
-  connect = (id: string): Promise<void> => this.#runtime.connect(id);
-  disconnect = (id: string): Promise<void> => this.#runtime.disconnect(id);
-  upgradeDaemon = (id: string, when?: unknown): Promise<void> =>
-    this.#runtime.upgradeDaemon(id, when);
+  connectAll = () => this.#rt.connectAll();
+  saveLocation = (loc: U.LocationConfig) => this.#rt.saveLocation(loc);
+  removeLocation = (id: string) => this.#rt.removeLocation(id);
+  connect = (id: string) => this.#rt.connect(id);
+  disconnect = (id: string) => this.#rt.disconnect(id);
+  upgradeDaemon = (id: string, when?: unknown) => this.#rt.upgradeDaemon(id, when);
 
-  sessions = (id: string): Promise<SessionSummary[]> =>
-    this.#watcher.refresh(id, this.#runtime.connection(id));
-  openSession = (id: string, sid: string): Promise<SessionSnapshot> => this.#watcher.open(id, sid);
-
-  answerPermission = (key: string, optionId: string | "cancelled"): Promise<void> =>
-    this.#pending.answer(key, optionId);
-  answerForm = (key: string, answer: unknown): Promise<void> =>
-    this.#pending.answerForm(key, answer);
+  sessions = (id: string): Promise<U.SessionSummary[]> =>
+    this.#w.refresh(id, this.#rt.connection(id));
+  openSession = (id: string, sid: string): Promise<U.SessionSnapshot> => this.#w.open(id, sid);
+  answerPermission = (k: string, opt: string | "cancelled") => this.#p.answer(k, opt);
+  answerForm = (k: string, ans: unknown) => this.#p.answerForm(k, ans);
 
   readAgentSetup = (
     id: string,
-    agent: string,
-    opts?: { refreshUsage?: boolean; forceRefresh?: boolean },
-  ) => this.#auth.readAgentSetup(id, agent, opts);
-  prewarmAgent = (id: string, agent: string) => this.#auth.prewarmAgent(id, agent);
+    a: string,
+    o?: { refreshUsage?: boolean; forceRefresh?: boolean },
+  ) => this.#auth.readAgentSetup(id, a, o);
+  prewarmAgent = (id: string, a: string) => this.#auth.prewarmAgent(id, a);
   setAgentRuntimeSettings = (
     id: string,
-    agent: string,
-    patch: Record<string, AgentRuntimePatchValue>,
+    a: string,
+    patch: Record<string, U.AgentRuntimePatchValue>,
     rev: number,
-  ) => this.#auth.setAgentRuntimeSettings(id, agent, patch, rev);
+  ) => this.#auth.setAgentRuntimeSettings(id, a, patch, rev);
   revealDaemonConfig = (id: string) => this.#auth.revealDaemonConfig(id);
-  startAgentAuth = (id: string, agent: string) => this.#auth.startAgentAuth(id, agent);
-  openAgentAuthUrl = (id: string, flowId: string) => this.#auth.openAgentAuthUrl(id, flowId);
-  submitAgentAuth = (id: string, flowId: string, code: string) =>
-    this.#auth.submitAgentAuth(id, flowId, code);
-  cancelAgentAuth = (id: string, flowId: string) => this.#auth.cancelAgentAuth(id, flowId);
-  logoutAgent = (id: string, agent: string) => this.#auth.logoutAgent(id, agent);
+  startAgentAuth = (id: string, a: string) => this.#auth.startAgentAuth(id, a);
+  openAgentAuthUrl = (id: string, f: string) => this.#auth.openAgentAuthUrl(id, f);
+  submitAgentAuth = (id: string, f: string, code: string) =>
+    this.#auth.submitAgentAuth(id, f, code);
+  cancelAgentAuth = (id: string, f: string) => this.#auth.cancelAgentAuth(id, f);
+  logoutAgent = (id: string, a: string) => this.#auth.logoutAgent(id, a);
 
   environments = () => this.environmentStore.list();
   saveEnvironment = (env: unknown) => this.environmentStore.save(env);
@@ -117,5 +97,5 @@ export class ConnectionManager extends LocationActions implements ManagerApi {
   setEnvironmentDefault = (id: unknown, cwd: unknown, envId: unknown) =>
     this.environmentStore.setDefault(id, cwd, envId);
   chooseDirectory = (): Promise<string | undefined> =>
-    this.#runtime.options.chooseDirectory?.() ?? Promise.resolve(undefined);
+    this.#rt.options.chooseDirectory?.() ?? Promise.resolve(undefined);
 }

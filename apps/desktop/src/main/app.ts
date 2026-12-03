@@ -4,34 +4,11 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isUiEvent } from "@cycle/analytics/events";
-import { commandChannel, localDaemonChannel, sshChannel, sshCommand } from "@cycle/client";
+import * as CL from "@cycle/client";
 import type { OidcClient } from "@cycle/oidc";
-import { resolveLanguage, type Translator, translatorFor, type UpdateState } from "@cycle/ui";
-import {
-  type AccountStatus,
-  API_METHODS,
-  type AppEvent,
-  channel,
-  EVENT_CHANNEL,
-  type LocationConfig,
-  PORT_CHANNEL,
-} from "@cycle/ui/api";
-import {
-  app,
-  BrowserWindow,
-  ClipboardItem,
-  clipboard,
-  dialog,
-  ipcMain,
-  type MessagePortMain,
-  Notification,
-  nativeImage,
-  nativeTheme,
-  screen,
-  session,
-  shell,
-  WebContentsView,
-} from "electron";
+import * as U from "@cycle/ui";
+import * as UA from "@cycle/ui/api";
+import * as E from "electron";
 import { shellQuote } from "../shared/release.ts";
 import { Account, type AccountStore } from "./account.ts";
 import { type AnalyticsControl, offAnalytics } from "./analytics.ts";
@@ -45,30 +22,8 @@ import {
   type GatewayProvisioner,
   readOrCreateLocalId,
 } from "./gateway-provisioner.ts";
-import { extensionOf, imageBytes, imageFileName, isClipboardType } from "./image-out.ts";
-import {
-  actOnGraph,
-  actOnMany,
-  actOnTicket,
-  answerBoard,
-  answerNotices,
-  answerOperatorActions,
-  answerRun,
-  answerRuns,
-  answerStats,
-  answerTicket,
-  answerTimeline,
-  callLoop,
-  cancelLoopRun,
-  dismissBlockedLoopRun,
-  loopFeed,
-  readLoopProjects,
-  readWorkspaceRepo,
-  retireKeyFile,
-  retryLoopIntents,
-  startTicketChat,
-  undoOperatorAction,
-} from "./loop.ts";
+import * as Img from "./image-out.ts";
+import * as Loop from "./loop.ts";
 import { dismissAlert, noticePoller, showAlert } from "./loop-alerts.ts";
 import { ConnectionManager } from "./manager.ts";
 import { memoryPreferencesStore, type PreferencesStore, startPreferences } from "./preferences.ts";
@@ -102,27 +57,19 @@ export type AppOptions = {
 };
 
 const UPDATE_RESULTS: Partial<
-  Record<UpdateState["kind"], "available" | "up_to_date" | "error" | "disabled">
+  Record<U.UpdateState["kind"], "available" | "up_to_date" | "error" | "disabled">
 > = {
   available: "available",
   "up-to-date": "up_to_date",
   error: "error",
   disabled: "disabled",
 };
-
-const STREAM_BATCH_KINDS = new Set([
-  "agent_message_chunk",
-  "agent_thought_chunk",
-  "tool_call_content_chunk",
-  "_cycle/child_update",
-  "usage_update",
-]);
-
-const NOTICE_POLL_MS = 60_000;
-const LOOP_EVENTS_POLL_MS = 2_000;
-const MAX_COPY = 5_000_000;
+const STREAM_BATCH = new Set(
+  "agent_message_chunk agent_thought_chunk tool_call_content_chunk _cycle/child_update usage_update".split(
+    " ",
+  ),
+);
 const OPENABLE = new Set(["https:", "http:", "mailto:"]);
-
 const isOpenable = (url: string): boolean => {
   try {
     return OPENABLE.has(new URL(url).protocol);
@@ -132,69 +79,58 @@ const isOpenable = (url: string): boolean => {
 };
 
 const channelFor =
-  (options: AppOptions, localHandoff: () => Promise<void> | undefined) =>
-  (location: LocationConfig) =>
+  (o: AppOptions, localHandoff: () => Promise<void> | undefined) =>
+  (loc: UA.LocationConfig) =>
   async () => {
-    if (location.kind === "local") {
-      await localHandoff();
-      if (options.localDaemon !== undefined) {
-        return localDaemonChannel({ ...options.localDaemon, env: options.localEnv });
-      }
-      if (options.localCommand === undefined) throw new Error("No local daemon configured");
-      return commandChannel({ command: options.localCommand, env: options.localEnv });
-    }
-    return sshChannel({
-      host: location.transport.host,
-      command: location.transport.command ?? ["cycle", "proxy"],
-    });
+    if (loc.kind !== "local")
+      return CL.sshChannel({
+        host: loc.transport.host,
+        command: loc.transport.command ?? ["cycle", "proxy"],
+      });
+    await localHandoff();
+    if (o.localDaemon) return CL.localDaemonChannel({ ...o.localDaemon, env: o.localEnv });
+    if (!o.localCommand) throw new Error("No local daemon configured");
+    return CL.commandChannel({ command: o.localCommand, env: o.localEnv });
   };
 
-const lastLine = (stderr: string): string =>
-  stderr
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "" && !line.startsWith("Warning: Permanently added"))
-    .at(-1)
-    ?.slice(0, 300) ?? "";
-
-const runOnHost = (location: LocationConfig, command: string): Promise<void> => {
-  if (location.kind === "local") return Promise.reject(new Error("This is not a remote location."));
-  const [program, ...args] = sshCommand({
-    host: location.transport.host,
+const runOnHost = (loc: UA.LocationConfig, command: string): Promise<void> => {
+  if (loc.kind === "local") return Promise.reject(new Error("This is not a remote location."));
+  const [prog, ...args] = CL.sshCommand({
+    host: loc.transport.host,
     args: ["-o", "ConnectTimeout=15"],
     command: ["sh", "-c", shellQuote(command)],
   });
-  return new Promise((done, fail) => {
+  return new Promise((done, fail) =>
     execFile(
-      program ?? "ssh",
+      prog ?? "ssh",
       args,
       { timeout: 180_000, encoding: "utf8", maxBuffer: 1 << 20 },
-      (error, _stdout, stderr) => {
-        if (error === null) return done();
-        fail(
-          new Error(
-            error.killed === true
-              ? "It took too long."
-              : lastLine(stderr) || "ssh did not succeed.",
-          ),
-        );
+      (err, _out, stderr) => {
+        if (!err) return done();
+        const tail = stderr
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l !== "" && !l.startsWith("Warning: Permanently added"))
+          .at(-1)
+          ?.slice(0, 300);
+        fail(new Error(err.killed === true ? "It took too long." : tail || "ssh did not succeed."));
       },
-    );
-  });
+    ),
+  );
 };
 
 export const stayInBackground = () => {
-  if (process.platform === "darwin") app.setActivationPolicy("prohibited");
+  if (process.platform === "darwin") E.app.setActivationPolicy("prohibited");
 };
 
 export const startApp = async (options: AppOptions) => {
   const hidden = options.show === false;
   if (hidden) stayInBackground();
-  await app.whenReady();
+  await E.app.whenReady();
   if (process.platform === "darwin") createRequire(options.preloadPath)("./ime-paste.node");
   const bundledUrl = pathToFileURL(join(options.rendererDir, "index.html")).href;
-  let window: BrowserWindow | undefined;
-  let port: MessagePortMain | undefined;
+  let window: E.BrowserWindow | undefined;
+  let port: E.MessagePortMain | undefined;
 
   const usage = options.analytics ?? offAnalytics;
   const { analytics } = usage;
@@ -205,49 +141,41 @@ export const startApp = async (options: AppOptions) => {
 
   const preferences = await startPreferences({
     store: options.preferences ?? memoryPreferencesStore(),
-    systemLanguage: () => app.getPreferredSystemLanguages()[0] ?? app.getLocale(),
-    applyTheme: (theme) => {
-      nativeTheme.themeSource = theme;
+    systemLanguage: () => E.app.getPreferredSystemLanguages()[0] ?? E.app.getLocale(),
+    applyTheme: (t) => {
+      E.nativeTheme.themeSource = t;
     },
     track,
   });
-  const translator = (): Translator => {
+  const translator = (): U.Translator => {
     const { language, systemLanguage } = preferences.state();
-    return translatorFor(resolveLanguage(language, systemLanguage));
+    return U.translatorFor(U.resolveLanguage(language, systemLanguage));
   };
 
-  type QueuedUpdate = Extract<AppEvent, { type: "update" }>;
+  type QueuedUpdate = Extract<UA.AppEvent, { type: "update" }>;
   const pendingUpdates = new Map<string, QueuedUpdate[]>();
   let flushPending = false;
-
-  const sendRaw = (event: AppEvent) => {
-    if (port !== undefined) {
-      port.postMessage(event);
-      return;
-    }
-    if (window !== undefined && !window.isDestroyed()) {
-      window.webContents.send(EVENT_CHANNEL, event);
-    }
+  const sendRaw = (ev: UA.AppEvent) => {
+    if (port) port.postMessage(ev);
+    else if (window && !window.isDestroyed()) window.webContents.send(UA.EVENT_CHANNEL, ev);
   };
-
   const flushUpdates = () => {
     flushPending = false;
-    if (pendingUpdates.size === 0) return;
+    if (!pendingUpdates.size) return;
     for (const list of pendingUpdates.values()) {
-      const first = list[0];
-      const last = list.at(-1);
-      if (first === undefined || last === undefined) continue;
-      if (list.length === 1) {
-        sendRaw(first);
-      } else {
+      const [first, last] = [list[0], list.at(-1)];
+      if (!first || !last) continue;
+      if (list.length === 1) sendRaw(first);
+      else {
+        const updates = list.map((i) => ({
+          update: i.update,
+          ...(i.at !== undefined ? { at: i.at } : {}),
+        }));
         sendRaw({
           type: "updates",
           locationId: first.locationId,
           sessionId: first.sessionId,
-          updates: list.map((item) => ({
-            update: item.update,
-            ...(item.at !== undefined ? { at: item.at } : {}),
-          })),
+          updates,
           fromVersion: first.version,
           version: last.version,
         });
@@ -255,19 +183,15 @@ export const startApp = async (options: AppOptions) => {
     }
     pendingUpdates.clear();
   };
-
-  const emit = (event: AppEvent) => {
+  const emit = (ev: UA.AppEvent) => {
     if (
-      event.type === "update" &&
-      STREAM_BATCH_KINDS.has((event.update as { sessionUpdate?: string }).sessionUpdate ?? "")
+      ev.type === "update" &&
+      STREAM_BATCH.has((ev.update as { sessionUpdate?: string }).sessionUpdate ?? "")
     ) {
-      const key = `${event.locationId}:${event.sessionId}`;
-      let list = pendingUpdates.get(key);
-      if (list === undefined) {
-        list = [];
-        pendingUpdates.set(key, list);
-      }
-      list.push(event);
+      const key = `${ev.locationId}:${ev.sessionId}`;
+      const list = pendingUpdates.get(key) ?? [];
+      pendingUpdates.set(key, list);
+      list.push(ev);
       if (!flushPending) {
         flushPending = true;
         setImmediate(flushUpdates);
@@ -275,43 +199,47 @@ export const startApp = async (options: AppOptions) => {
       return;
     }
     flushUpdates();
-    sendRaw(event);
+    sendRaw(ev);
   };
 
-  let opened = false;
-  let connectWhenOpen = false;
+  let [opened, connectWhenOpen] = [false, false];
   let provisioner: GatewayProvisioner | undefined;
-  const withGateway = (status: AccountStatus): AccountStatus => {
-    const gateway = status.open ? provisioner?.summary() : undefined;
-    return gateway === undefined ? status : { ...status, gateway };
+  const withGateway = (st: UA.AccountStatus): UA.AccountStatus => {
+    const gw = st.open ? provisioner?.summary() : undefined;
+    return gw === undefined ? st : { ...st, gateway: gw };
   };
   const account = new Account({
     client: options.account.client,
     store: options.account.store,
-    open: (url) => shell.openExternal(url),
+    open: (url) => E.shell.openExternal(url),
     track: (name, props) => analytics.track(name, props as never),
-    log: (message) => console.warn(`[account] ${message}`),
-    onChange: (status) => {
-      emit({ type: "account", account: withGateway(status) });
-      if (status.open && !opened && connectWhenOpen) void manager.connectAll();
-      opened = status.open;
+    log: (m) => console.warn(`[account] ${m}`),
+    onChange: (st) => {
+      emit({ type: "account", account: withGateway(st) });
+      if (st.open && !opened && connectWhenOpen) void manager.connectAll();
+      opened = st.open;
     },
   });
-  const loopOpts = () => ({ gateway: account, actor: () => preferences.state().loopActor });
-  const loopRuns = loopFeed({
-    call: (method, params) => callLoop(account, method, params, 3000),
+  const lp = () => ({ gateway: account, actor: () => preferences.state().loopActor });
+  const loopRuns = Loop.loopFeed({
+    call: (m, p) => Loop.callLoop(account, m, p, 3000),
     changed: (runs) => emit({ type: "loop-runs", runs }),
     activity: (projectKeys) => emit({ type: "loop-activity", projectKeys }),
     lazy: true,
   });
   let team: TeamModelsManager | undefined;
-  const accountReady = account.start().then((status) => {
-    opened = status.open;
+  const accountReady = account.start().then((st) => {
+    opened = st.open;
   });
   let handoff: ReturnType<typeof Promise.withResolvers<void>> | undefined;
-  const userData = app.getPath("userData");
+  const userData = E.app.getPath("userData");
+  const notifHost = {
+    window: () => window,
+    create: (n: { title: string; subtitle?: string; body: string }) => new E.Notification(n),
+    activate: () => E.app.focus({ steal: true }),
+  };
   const manager = new ConnectionManager({
-    ...(options.update !== undefined ? { appVersion: options.update.current.version } : {}),
+    ...(options.update ? { appVersion: options.update.current.version } : {}),
     settings: fileSettings(join(userData, "settings.json")),
     environments: fileEnvironments(join(userData, "environments.json")),
     channelFor: channelFor(options, () => handoff?.promise),
@@ -319,19 +247,17 @@ export const startApp = async (options: AppOptions) => {
     emit,
     track,
     promptSuggestions: () => preferences.state().promptSuggestions,
-    connected: (location) => {
+    connected: (loc) => {
       void (async () => {
-        if ((await provisioner?.connected(location)) === "already_synced")
-          await team?.onConnected(location.id);
+        if ((await provisioner?.connected(loc)) === "already_synced")
+          await team?.onConnected(loc.id);
       })();
     },
-    gatewayAuthNeeded: (locationId, event) => void team?.onAuthNeeded(locationId, event),
-    openBrowser: (url) => shell.openExternal(url),
+    gatewayAuthNeeded: (id, ev) => void team?.onAuthNeeded(id, ev),
+    openBrowser: (url) => E.shell.openExternal(url),
     attention: notifyAttention({
-      window: () => window,
-      supported: () => !hidden && Notification.isSupported(),
-      create: (notification) => new Notification(notification),
-      activate: () => app.focus({ steal: true }),
+      ...notifHost,
+      supported: () => !hidden && E.Notification.isSupported(),
       translator,
       emit,
       enabled: () => ({
@@ -340,10 +266,12 @@ export const startApp = async (options: AppOptions) => {
       }),
     }),
     chooseDirectory: async () => {
-      const res = await dialog.showOpenDialog({ properties: ["openDirectory", "createDirectory"] });
+      const res = await E.dialog.showOpenDialog({
+        properties: ["openDirectory", "createDirectory"],
+      });
       return res.canceled ? undefined : res.filePaths[0];
     },
-    revealPath: (path) => shell.showItemInFolder(path),
+    revealPath: (p) => E.shell.showItemInFolder(p),
   });
   const localId = await readOrCreateLocalId(userData);
   provisioner = createGatewayProvisionerForAccount(account, {
@@ -351,7 +279,7 @@ export const startApp = async (options: AppOptions) => {
     localId,
     onChange: () => emit({ type: "account", account: withGateway(account.status()) }),
     track,
-    log: (message) => console.warn(`[gateway] ${message}`),
+    log: (m) => console.warn(`[gateway] ${m}`),
   });
   const teamModels = new TeamModelsManager({
     provisioner,
@@ -359,7 +287,7 @@ export const startApp = async (options: AppOptions) => {
     ...manager.teamHost(),
     track,
     changed: (locationId) => emit({ type: "team", locationId }),
-    log: (message) => console.warn(`[team] ${message}`),
+    log: (m) => console.warn(`[team] ${m}`),
   });
   team = teamModels;
   account.onSignOut(({ reason }) => {
@@ -377,63 +305,69 @@ export const startApp = async (options: AppOptions) => {
     first_run: usage.first,
   });
 
+  const noUpdate = {
+    current: { version: "0.0.0", platform: process.platform, arch: process.arch },
+    appPath: "",
+    repo: "",
+    fetch,
+    extract: async () => {},
+    disabled: "Updates are for the installed app.",
+  };
   const updater = new Updater({
-    ...(options.update ?? {
-      current: { version: "0.0.0", platform: process.platform, arch: process.arch },
-      appPath: "",
-      repo: "",
-      fetch,
-      extract: async () => {},
-      disabled: "Updates are for the installed app.",
-    }),
+    ...(options.update ?? noUpdate),
     handOff: async (swap) => {
       handoff = Promise.withResolvers<void>();
       try {
         await options.update?.handOff(swap);
-      } catch (error) {
+      } catch (e) {
         handoff.resolve();
         handoff = undefined;
-        throw error;
+        throw e;
       }
     },
     emit: (state) => emit({ type: "app-update", state }),
-    quit: () => app.quit(),
+    quit: () => E.app.quit(),
   });
   const bundledVersion = options.interface?.bundledVersion ?? 0;
-  const interfaceUpdater =
-    options.interface !== undefined
-      ? new UiUpdater({
-          ...options.interface.updater,
-          store: options.interface.store,
-          bundledVersion,
-          holdOff: () => ["downloading", "installing"].includes(updater.state.kind),
-          emit: () => pages.refresh(),
-        })
-      : undefined;
+  const uiLog = (m: string) => console.warn(`[interface] ${m}`);
+  const interfaceUpdater = options.interface
+    ? new UiUpdater({
+        ...options.interface.updater,
+        store: options.interface.store,
+        bundledVersion,
+        holdOff: () => ["downloading", "installing"].includes(updater.state.kind),
+        emit: () => pages.refresh(),
+      })
+    : undefined;
   const pages = createPageSwitch({
-    ...(options.interface !== undefined ? { store: options.interface.store } : {}),
+    ...(options.interface ? { store: options.interface.store } : {}),
     bundledUrl,
     bundledVersion,
     ...(options.interface?.bootMs !== undefined ? { bootMs: options.interface.bootMs } : {}),
     load: (url) => contents.loadURL(url),
     installed: () => interfaceUpdater?.state.installed,
     emit: (state) => emit({ type: "interface-update", state }),
-    log: (message) => console.warn(`[interface] ${message}`),
+    log: uiLog,
   });
+  const aliveWin = () => (window && !window.isDestroyed() ? window : undefined);
   const browser = createBrowserHost({
-    create: () => createBrowserView({ WebContentsView, session }),
-    attach: (view) => {
-      if (window !== undefined && !window.isDestroyed()) window.contentView.addChildView(view);
-    },
-    detach: (view) => {
-      if (window !== undefined && !window.isDestroyed()) window.contentView.removeChildView(view);
-    },
+    create: () => createBrowserView({ WebContentsView: E.WebContentsView, session: E.session }),
+    attach: (v) => aliveWin()?.contentView.addChildView(v),
+    detach: (v) => aliveWin()?.contentView.removeChildView(v),
     emit: (state) => emit({ type: "browser", state }),
-    zoom: () =>
-      window !== undefined && !window.isDestroyed() ? window.webContents.getZoomFactor() : 1,
+    zoom: () => aliveWin()?.webContents.getZoomFactor() ?? 1,
     track: (action) => track("browser_used", { action }),
   });
 
+  const chatDeps = () => ({
+    locationId: "local",
+    cwd: options.loop?.chatCwd ?? "",
+    agents: () => manager.agents("local"),
+    agentDefaults: (a: string) => manager.agentDefaults("local", a),
+    createSession: (p: { cwd: string; agent: string; config: Record<string, string> }) =>
+      manager.createSession("local", p),
+    prompt: (sid: string, text: string) => manager.prompt("local", sid, text),
+  });
   const methods: Handlers = {
     browserLoad: (url) => browser.load(url),
     browserBack: () => browser.back(),
@@ -442,12 +376,10 @@ export const startApp = async (options: AppOptions) => {
     browserState: () => browser.state(),
     updateState: () => updater.state,
     checkForUpdate: async () => {
-      const state = await checkEverything(updater, interfaceUpdater, (m) =>
-        console.warn(`[interface] ${m}`),
-      );
-      const result = UPDATE_RESULTS[state.kind];
-      if (result !== undefined) track("update_checked", { result });
-      return state;
+      const st = await checkEverything(updater, interfaceUpdater, uiLog);
+      const r = UPDATE_RESULTS[st.kind];
+      if (r !== undefined) track("update_checked", { result: r });
+      return st;
     },
     installUpdate: () => {
       track("update_install_started", {});
@@ -459,9 +391,8 @@ export const startApp = async (options: AppOptions) => {
       track("interface_update_applied", {});
       return pages.apply();
     },
-    track: (event, props) => {
-      if (typeof event === "string" && isUiEvent(event))
-        analytics.trackUnchecked(event, props ?? {});
+    track: (ev, props) => {
+      if (typeof ev === "string" && isUiEvent(ev)) analytics.trackUnchecked(ev, props ?? {});
     },
     preferences: () => preferences.state(),
     setPreferences: (change) => preferences.set(change),
@@ -478,96 +409,73 @@ export const startApp = async (options: AppOptions) => {
     },
     analytics: () => usage.status(),
     setAnalytics: (enabled) => usage.set(enabled === true),
-    teamModelsStatus: (locationId) => teamModels.status(String(locationId)),
-    refreshTeamModels: (locationId) => teamModels.refresh(String(locationId)),
-    reconnectTeamModels: (locationId) => teamModels.reconnect(String(locationId)),
-    loopProjects: () => readLoopProjects(account),
-    workspaceRepo: (cwd) => readWorkspaceRepo(cwd),
-    loopRuns: () => answerRuns(loopRuns, track),
-    loopBoard: (k) => answerBoard(loopOpts(), k, track),
-    loopTimeline: (k, opts) => answerTimeline(loopOpts(), k, opts, track),
-    loopStats: (k) => answerStats(loopOpts(), k, track),
-    loopTicket: (k, id) => answerTicket(loopOpts(), k, id, track),
-    loopRun: (k, id) => answerRun(loopOpts(), k, id),
-    loopCancelRun: (k, id) => cancelLoopRun(loopOpts(), k, id, track),
-    loopDismissBlockedRun: (k, id) => dismissBlockedLoopRun(loopOpts(), k, id, track),
-    loopOperatorActions: (k) => answerOperatorActions(loopOpts(), k),
-    loopUndoOperatorAction: (k, id, verb) => undoOperatorAction(loopOpts(), k, id, verb, track),
-    loopRetryIntents: (k, id) => retryLoopIntents(loopOpts(), k, id, track),
-    loopAct: (k, id, action, confirmed, reason, surface, opts) =>
-      actOnTicket(loopOpts(), k, id, action, confirmed, track, reason, surface, opts),
-    loopGraphAct: (k, id, nodeId, action, edits) =>
-      actOnGraph(loopOpts(), k, id, nodeId, action, track, edits),
-    loopChat: (k, id, agent, surface) =>
-      startTicketChat(
-        loopOpts(),
-        {
-          locationId: "local",
-          cwd: options.loop?.chatCwd ?? "",
-          agents: () => manager.agents("local"),
-          agentDefaults: (a) => manager.agentDefaults("local", a),
-          createSession: (p) => manager.createSession("local", p),
-          prompt: (sid, text) => manager.prompt("local", sid, text),
-        },
-        k,
-        id,
-        track,
-        agent,
-        surface,
-      ),
-    loopActMany: (k, action, ids, confirmed, reason) =>
-      actOnMany(loopOpts(), k, action, ids, confirmed, reason),
-    loopNotices: (k) => answerNotices(loopOpts(), k, track),
+    teamModelsStatus: (id) => teamModels.status(String(id)),
+    refreshTeamModels: (id) => teamModels.refresh(String(id)),
+    reconnectTeamModels: (id) => teamModels.reconnect(String(id)),
+    loopProjects: () => Loop.readLoopProjects(account),
+    workspaceRepo: (cwd) => Loop.readWorkspaceRepo(cwd),
+    loopRuns: () => Loop.answerRuns(loopRuns, track),
+    loopBoard: (k) => Loop.answerBoard(lp(), k, track),
+    loopTimeline: (k, opts) => Loop.answerTimeline(lp(), k, opts, track),
+    loopStats: (k) => Loop.answerStats(lp(), k, track),
+    loopTicket: (k, id) => Loop.answerTicket(lp(), k, id, track),
+    loopRun: (k, id) => Loop.answerRun(lp(), k, id),
+    loopCancelRun: (k, id) => Loop.cancelLoopRun(lp(), k, id, track),
+    loopDismissBlockedRun: (k, id) => Loop.dismissBlockedLoopRun(lp(), k, id, track),
+    loopOperatorActions: (k) => Loop.answerOperatorActions(lp(), k),
+    loopUndoOperatorAction: (k, id, verb) => Loop.undoOperatorAction(lp(), k, id, verb, track),
+    loopRetryIntents: (k, id) => Loop.retryLoopIntents(lp(), k, id, track),
+    loopAct: (k, id, act, ok, why, surf, opts) =>
+      Loop.actOnTicket(lp(), k, id, act, ok, track, why, surf, opts),
+    loopGraphAct: (k, id, nid, act, edits) => Loop.actOnGraph(lp(), k, id, nid, act, track, edits),
+    loopChat: (k, id, agent, surf) =>
+      Loop.startTicketChat(lp(), chatDeps(), k, id, track, agent, surf),
+    loopActMany: (k, act, ids, ok, why) => Loop.actOnMany(lp(), k, act, ids, ok, why),
+    loopNotices: (k) => Loop.answerNotices(lp(), k, track),
     copyText: (text) => {
-      if (typeof text !== "string" || text.length > MAX_COPY) return false;
-      clipboard.writeText(text);
+      if (typeof text !== "string" || text.length > 5_000_000) return false;
+      E.clipboard.writeText(text);
       return true;
     },
     copyImage: async (type, data) => {
-      const image = imageBytes(type, data);
-      if (image === undefined || !isClipboardType(image.type)) return false;
-      let png = image.bytes;
-      if (image.type === "image/jpeg") {
-        const picture = nativeImage.createFromBuffer(Buffer.from(image.bytes));
-        if (picture.isEmpty()) return false;
-        png = new Uint8Array(picture.toPNG());
+      const img = Img.imageBytes(type, data);
+      if (!img || !Img.isClipboardType(img.type)) return false;
+      let png = img.bytes;
+      if (img.type === "image/jpeg") {
+        const pic = E.nativeImage.createFromBuffer(Buffer.from(img.bytes));
+        if (pic.isEmpty()) return false;
+        png = new Uint8Array(pic.toPNG());
       }
-      try {
-        await clipboard.write([
-          new ClipboardItem({ "image/png": new Blob([png], { type: "image/png" }) }),
-        ]);
-        return true;
-      } catch {
-        return false;
-      }
+      const item = new E.ClipboardItem({ "image/png": new Blob([png], { type: "image/png" }) });
+      return E.clipboard.write([item]).then(
+        () => true,
+        () => false,
+      );
     },
     saveImage: async (name, type, data) => {
-      const image = imageBytes(type, data);
-      if (image === undefined) return "failed";
-      const ext = extensionOf(image.type);
+      const img = Img.imageBytes(type, data);
+      if (!img) return "failed";
+      const ext = Img.extensionOf(img.type);
       const saveOpts = {
-        defaultPath: join(app.getPath("downloads"), imageFileName(name, image.type)),
+        defaultPath: join(E.app.getPath("downloads"), Img.imageFileName(name, img.type)),
         filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
       };
-      const chosen =
-        window !== undefined && !window.isDestroyed()
-          ? await dialog.showSaveDialog(window, saveOpts)
-          : await dialog.showSaveDialog(saveOpts);
+      const w = aliveWin();
+      const chosen = w
+        ? await E.dialog.showSaveDialog(w, saveOpts)
+        : await E.dialog.showSaveDialog(saveOpts);
       if (chosen.canceled || !chosen.filePath) return "cancelled";
-      try {
-        await writeFile(chosen.filePath, image.bytes);
-        return "saved";
-      } catch {
-        return "failed";
-      }
+      return writeFile(chosen.filePath, img.bytes).then(
+        () => "saved" as const,
+        () => "failed" as const,
+      );
     },
   };
 
-  ipcMain.removeAllListeners(PORT_CHANNEL);
-  ipcMain.on(PORT_CHANNEL, (event) => {
-    if (event.senderFrame?.url !== pages.url()) return;
-    const incoming = event.ports[0];
-    if (incoming === undefined) return;
+  E.ipcMain.removeAllListeners(UA.PORT_CHANNEL);
+  E.ipcMain.on(UA.PORT_CHANNEL, (ev) => {
+    const incoming = ev.senderFrame?.url === pages.url() ? ev.ports[0] : undefined;
+    if (!incoming) return;
     port?.close();
     port = incoming;
     incoming.on("close", () => {
@@ -577,24 +485,23 @@ export const startApp = async (options: AppOptions) => {
   });
 
   const call = dispatch(manager, methods, () => account.status().open);
-  for (const method of API_METHODS) {
-    ipcMain.removeHandler(channel(method));
-    ipcMain.handle(channel(method), (event, ...args: unknown[]) => {
-      if (event.senderFrame?.url !== pages.url())
-        throw new Error("Refused: not from the app's page");
+  for (const method of UA.API_METHODS) {
+    E.ipcMain.removeHandler(UA.channel(method));
+    E.ipcMain.handle(UA.channel(method), (ev, ...args: unknown[]) => {
+      if (ev.senderFrame?.url !== pages.url()) throw new Error("Refused: not from the app's page");
       return call(method, args);
     });
   }
 
-  session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
-  session.defaultSession.setPermissionCheckHandler(() => false);
+  E.session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  E.session.defaultSession.setPermissionCheckHandler(() => false);
 
   const frame = restoredFrame(
     options.windowFrame?.load(),
-    screen.getAllDisplays().map((d) => d.workArea),
-    screen.getPrimaryDisplay().workArea,
+    E.screen.getAllDisplays().map((d) => d.workArea),
+    E.screen.getPrimaryDisplay().workArea,
   );
-  window = new BrowserWindow({
+  window = new E.BrowserWindow({
     ...frame.bounds,
     minWidth: MIN_SIZE.width,
     minHeight: MIN_SIZE.height,
@@ -613,25 +520,24 @@ export const startApp = async (options: AppOptions) => {
       backgroundThrottling: !hidden,
     },
   });
-  window.on("closed", () => {
+  const resetPort = () => {
     port?.close();
     port = undefined;
+  };
+  const resetBrowser = () => {
+    resetPort();
+    browser.reset();
+  };
+  window.on("closed", () => {
+    resetPort();
     browser.destroy();
   });
-  window.webContents.on("did-start-navigation", (details) => {
-    if (details.isMainFrame && !details.isSameDocument) {
-      port?.close();
-      port = undefined;
-      browser.reset();
-    }
+  window.webContents.on("did-start-navigation", (d) => {
+    if (d.isMainFrame && !d.isSameDocument) resetBrowser();
   });
-  window.webContents.on("render-process-gone", () => {
-    port?.close();
-    port = undefined;
-    browser.reset();
-  });
+  window.webContents.on("render-process-gone", resetBrowser);
   if (frame.maximized && !frame.fullScreen) window.maximize();
-  if (options.windowFrame !== undefined) {
+  if (options.windowFrame) {
     const shown = window;
     const keeper = keepFrame({
       store: options.windowFrame,
@@ -654,55 +560,53 @@ export const startApp = async (options: AppOptions) => {
   }
   const contents = window.webContents;
   contents.setWindowOpenHandler(({ url }) => {
-    if (isOpenable(url)) void shell.openExternal(url);
+    if (isOpenable(url)) void E.shell.openExternal(url);
     return { action: "deny" };
   });
-  contents.on("will-navigate", (event, url) => {
+  contents.on("will-navigate", (ev, url) => {
     if (url === pages.url()) return;
-    event.preventDefault();
-    if (isOpenable(url)) void shell.openExternal(url);
+    ev.preventDefault();
+    if (isOpenable(url)) void E.shell.openExternal(url);
   });
-  contents.on("will-attach-webview", (event) => event.preventDefault());
-  contents.on("render-process-gone", (_event, details) => {
-    pages.broke(details.reason)?.catch((error) => console.warn(`[interface] ${String(error)}`));
+  contents.on("will-attach-webview", (ev) => ev.preventDefault());
+  contents.on("render-process-gone", (_ev, d) => {
+    pages.broke(d.reason)?.catch((e) => uiLog(String(e)));
   });
   await pages.start();
   void accountReady.then(() => {
     connectWhenOpen = true;
     if (account.status().open) void manager.connectAll();
   });
-  if (interfaceUpdater !== undefined && options.interface !== undefined) {
+  if (interfaceUpdater && options.interface) {
     interfaceUpdater.noteInstalled((await options.interface.store.readState()).current);
     pages.refresh();
     interfaceUpdater.start();
   }
-  if (options.update !== undefined && options.update.disabled === undefined) {
+  if (options.update && options.update.disabled === undefined) {
     await cleanStale(options.update.appPath);
     updater.start();
   }
 
   if (options.loop?.oldKeyFile !== undefined && !hidden)
-    void retireKeyFile(options.loop.oldKeyFile, () => {
-      if (Notification.isSupported())
-        new Notification({ title: translator().t("loop.keyMoved") }).show();
+    void Loop.retireKeyFile(options.loop.oldKeyFile, () => {
+      if (E.Notification.isSupported())
+        new E.Notification({ title: translator().t("loop.keyMoved") }).show();
     });
   let stopNotices = () => {};
   if (!hidden) {
     const poller = noticePoller({
       projects: async () => {
-        const answer = await readLoopProjects(account);
-        if (answer.kind !== "ok") throw new Error("the Loop server did not answer");
-        return answer.projects;
+        const ans = await Loop.readLoopProjects(account);
+        if (ans.kind !== "ok") throw new Error("the Loop server did not answer");
+        return ans.projects;
       },
-      read: (projectKey) => answerNotices(loopOpts(), projectKey, () => {}),
+      read: (k) => Loop.answerNotices(lp(), k, () => {}),
       dismiss: dismissAlert,
       alert: showAlert({
+        ...notifHost,
         enabled: () => preferences.state().loopNotifications,
-        window: () => window,
-        supported: () => Notification.isSupported(),
-        create: (notification) => new Notification(notification),
-        activate: () => app.focus({ steal: true }),
-        say: (kind) => translator().t(`loop.alert.${kind}`),
+        supported: () => E.Notification.isSupported(),
+        say: (k) => translator().t(`loop.alert.${k}`),
         open: (projectKey, identifier) =>
           emit({
             type: "open-loop-ticket",
@@ -712,20 +616,20 @@ export const startApp = async (options: AppOptions) => {
         track: (kind) => track("loop_notice_notified", { kind }),
       }),
     });
-    const timer = setInterval(() => void poller.tick(), NOTICE_POLL_MS);
-    timer.unref();
+    const t1 = setInterval(() => void poller.tick(), 60_000);
+    const t2 = setInterval(() => void loopRuns.tick().catch(() => {}), 2_000);
+    t1.unref();
+    t2.unref();
     void poller.tick();
-    const feedTimer = setInterval(() => void loopRuns.tick().catch(() => {}), LOOP_EVENTS_POLL_MS);
-    feedTimer.unref();
     stopNotices = () => {
-      clearInterval(timer);
-      clearInterval(feedTimer);
+      clearInterval(t1);
+      clearInterval(t2);
     };
   }
 
-  app.on("window-all-closed", () => app.quit());
+  E.app.on("window-all-closed", () => E.app.quit());
   let flushed = false;
-  app.on("before-quit", (event) => {
+  E.app.on("before-quit", (ev) => {
     flushUpdates();
     updater.stop();
     interfaceUpdater?.stop();
@@ -734,8 +638,8 @@ export const startApp = async (options: AppOptions) => {
     void manager.close();
     if (flushed || !usage.status().available) return;
     flushed = true;
-    event.preventDefault();
-    void analytics.shutdown().finally(() => app.quit());
+    ev.preventDefault();
+    void analytics.shutdown().finally(() => E.app.quit());
   });
   return { window, manager, contents, updater, account };
 };

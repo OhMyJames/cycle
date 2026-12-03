@@ -11,169 +11,161 @@ type Prompt = {
   meta?: Record<string, unknown> | null | undefined;
   doc?: DocJob;
 };
-
 type Effects = {
   closing(): boolean;
   draining(): boolean;
-  returnStale(session: Session): void;
-  markPrompted(session: Session, title?: string): void;
-  docVersion(session: Session, path: string): Promise<string | undefined>;
+  returnStale(s: Session): void;
+  markPrompted(s: Session, title?: string): void;
+  docVersion(s: Session, path: string): Promise<string | undefined>;
   changed(): void;
-  publish(session: Session): Promise<boolean>;
-  steer(session: Session, prompt: ContentBlock[]): Promise<PromptResponse | undefined>;
+  publish(s: Session): Promise<boolean>;
+  steer(s: Session, prompt: ContentBlock[]): Promise<PromptResponse | undefined>;
   send(
-    session: Session,
+    s: Session,
     prompt: ContentBlock[],
     stopsBefore: number,
     ready: () => boolean,
   ): Promise<PromptResponse>;
-  failed(session: Session, error: unknown): void;
-  returnQueue(session: Session, reason: QueueReason): void;
-  abandonDoc(session: Session, job: DocJob): void;
+  failed(s: Session, error: unknown): void;
+  returnQueue(s: Session, reason: QueueReason): void;
+  abandonDoc(s: Session, job: DocJob): void;
 };
 
 export class TurnScheduler {
   readonly #reserved = new WeakMap<Session, QueueEntry>();
   readonly docFailures = new WeakSet<object>();
-  constructor(private readonly effects: Effects) {}
+  constructor(private readonly fx: Effects) {}
 
-  async #persist(session: Session): Promise<void> {
-    if (!(await this.effects.publish(session)))
-      throw logUnavailable(session.id, session.historyError ?? HISTORY_NOT_SAVED);
+  async #persist(s: Session): Promise<void> {
+    if (!(await this.fx.publish(s)))
+      throw logUnavailable(s.id, s.historyError ?? HISTORY_NOT_SAVED);
   }
 
-  async submit(session: Session, input: Prompt): Promise<PromptResponse> {
-    this.effects.returnStale(session);
-    if (session.entry.prompted !== true) {
-      const title =
-        session.entry.prompted === false && session.entry.title === undefined
-          ? firstTitle(input.prompt)
-          : undefined;
-      this.effects.markPrompted(session, title);
+  async submit(s: Session, inp: Prompt): Promise<PromptResponse> {
+    this.fx.returnStale(s);
+    if (s.entry.prompted !== true)
+      this.fx.markPrompted(
+        s,
+        s.entry.prompted === false && s.entry.title === undefined
+          ? firstTitle(inp.prompt)
+          : undefined,
+      );
+    const sug = inp.meta?.[META.promptSuggestions];
+    if (typeof sug === "boolean") s.promptSuggestions = sug;
+    if (s.busy() && inp.meta?.[META.steer] === true) {
+      const ans = await this.fx.steer(s, inp.prompt);
+      if (ans !== undefined) return ans;
     }
-    const suggestions = input.meta?.[META.promptSuggestions];
-    if (typeof suggestions === "boolean") session.promptSuggestions = suggestions;
-    if (session.busy() && input.meta?.[META.steer] === true) {
-      const answer = await this.effects.steer(session, input.prompt);
-      if (answer !== undefined) return answer;
-    }
-    const draining = this.effects.draining();
-    if (!session.busy() && !draining) return this.#start(session, input.prompt, input.doc);
+    const draining = this.fx.draining();
+    if (!s.busy() && !draining) return this.#start(s, inp.prompt, inp.doc);
     const queueId = randomUUID();
-    await session.queue.enqueue(
-      session.id,
-      {
-        queueId,
-        prompt: input.prompt,
-        ...(input.doc && { doc: input.doc }),
-        ...(draining && { hold: "update" }),
-      },
-      () => this.#persist(session),
+    const docPart = inp.doc ? { doc: inp.doc } : {};
+    const holdPart = draining ? { hold: "update" as const } : {};
+    await s.queue.enqueue(s.id, { queueId, prompt: inp.prompt, ...docPart, ...holdPart }, () =>
+      this.#persist(s),
     );
     return { messageId: queueId, _meta: { [META.queued]: true } };
   }
 
-  dispatchNext(session: Session): void {
-    if (session.historyError !== undefined || session.closed || this.#reserved.has(session)) return;
-    const entry = session.queue.takeNext();
+  dispatchNext(s: Session): void {
+    if (s.historyError !== undefined || s.closed || this.#reserved.has(s)) return;
+    const entry = s.queue.takeNext();
     if (!entry) return;
-    this.#reserved.set(session, entry);
-    session.queue.dispatching = entry;
-    void this.#start(session, asPrompt(entry.prompt), entry.doc, entry).catch(() => undefined);
+    this.#reserved.set(s, entry);
+    s.queue.dispatching = entry;
+    void this.#start(s, asPrompt(entry.prompt), entry.doc, entry).catch(() => undefined);
   }
 
-  restoreReserved(session: Session): boolean {
-    const entry = this.#reserved.get(session);
-    if (entry) {
-      this.#reserved.delete(session);
-      session.queue.dispatching = undefined;
-      session.queue.restore([entry, ...session.queue.snapshot()]);
-      return true;
-    }
-    return false;
+  restoreReserved(s: Session): boolean {
+    const entry = this.#reserved.get(s);
+    if (!entry) return false;
+    this.#reserved.delete(s);
+    s.queue.dispatching = undefined;
+    s.queue.restore([entry, ...s.queue.snapshot()]);
+    return true;
   }
 
-  afterTurn(session: Session, reason: string): void {
-    if (!this.#reserved.has(session)) this.#finishDispatch(session);
+  afterTurn(s: Session, reason: string): void {
+    if (!this.#reserved.has(s)) this.#finishDispatch(s);
     if (reason !== "end_turn")
-      this.effects.returnQueue(session, reason === "cancelled" ? "cancelled" : "error");
-    else if (!this.effects.draining()) this.dispatchNext(session);
+      this.fx.returnQueue(s, reason === "cancelled" ? "cancelled" : "error");
+    else if (!this.fx.draining()) this.dispatchNext(s);
   }
 
-  agentClosed(session: Session): void {
-    if (this.#reserved.has(session)) return;
-    const entry = session.queue.dispatching;
-    if (entry) session.queue.retry(entry);
-    this.#finishDispatch(session);
+  agentClosed(s: Session): void {
+    if (this.#reserved.has(s)) return;
+    if (s.queue.dispatching) s.queue.retry(s.queue.dispatching);
+    this.#finishDispatch(s);
   }
 
-  #finishDispatch(session: Session): void {
-    session.turnGeneration++;
-    if (!session.queue.dispatching) return;
-    session.queue.dispatching = undefined;
-    void this.effects.publish(session);
+  #finishDispatch(s: Session): void {
+    s.turnGeneration++;
+    if (!s.queue.dispatching) return;
+    s.queue.dispatching = undefined;
+    void this.fx.publish(s);
   }
 
   async #start(
-    session: Session,
+    s: Session,
     prompt: ContentBlock[],
     doc?: DocJob,
     queued?: QueueEntry,
   ): Promise<PromptResponse> {
-    const stopsBefore = session.startingCancels;
-    session.beginTurn();
-    const generation = session.turnGeneration;
-    const turnDoc: Session["turnDoc"] = doc && {
+    const stopsBefore = s.startingCancels;
+    s.beginTurn();
+    const gen = s.turnGeneration;
+    const turnDoc = doc && {
       job: doc,
-      said: new Map(),
+      said: new Map<string, string>(),
       lastId: undefined,
-      before: this.effects.docVersion(session, doc.path),
+      before: this.fx.docVersion(s, doc.path),
     };
     let released = false;
     const claim = () => {
-      if (generation !== session.turnGeneration) return false;
+      if (gen !== s.turnGeneration) return false;
       if (!queued) return true;
-      if (this.#reserved.get(session) !== queued) return false;
-      this.#reserved.delete(session);
-      session.turnDoc = turnDoc;
+      if (this.#reserved.get(s) !== queued) return false;
+      this.#reserved.delete(s);
+      s.turnDoc = turnDoc;
       released = true;
       return true;
     };
     if (!queued) {
-      session.turnDoc = turnDoc;
-      this.effects.changed();
+      s.turnDoc = turnDoc;
+      this.fx.changed();
     }
     try {
-      const before = turnDoc?.before;
-      if (queued) await Promise.all([this.#persist(session), before]);
-      else if (before) await before;
-      if (queued && this.#reserved.get(session) !== queued) return { messageId: queued.queueId };
-      const response = await this.effects.send(session, prompt, stopsBefore, claim);
-      if (queued && released && session.queue.dispatching === queued) {
-        session.queue.dispatching = undefined;
-        await this.#persist(session);
+      if (queued) await Promise.all([this.#persist(s), turnDoc?.before]);
+      else if (turnDoc?.before) await turnDoc.before;
+      if (queued && this.#reserved.get(s) !== queued) return { messageId: queued.queueId };
+      const res = await this.fx.send(s, prompt, stopsBefore, claim);
+      if (queued && released && s.queue.dispatching === queued) {
+        s.queue.dispatching = undefined;
+        await this.#persist(s);
       }
-      return response;
-    } catch (error) {
-      if (!queued && doc && typeof error === "object" && error !== null)
-        this.docFailures.add(error);
-      if (generation !== session.turnGeneration) throw error;
-      if (queued && !released && (this.effects.closing() || !claim())) throw error;
-      if (queued && session.queue.dispatching !== queued) throw error;
-      this.effects.failed(session, error);
+      return res;
+    } catch (e) {
+      if (!queued && doc && typeof e === "object" && e !== null) this.docFailures.add(e);
+      if (
+        gen !== s.turnGeneration ||
+        (queued && !released && (this.fx.closing() || !claim())) ||
+        (queued && s.queue.dispatching !== queued)
+      )
+        throw e;
+      this.fx.failed(s, e);
       if (queued) {
-        session.queue.dispatching = undefined;
-        session.queue.retry(queued);
-        void this.effects.publish(session);
+        s.queue.dispatching = undefined;
+        s.queue.retry(queued);
+        void this.fx.publish(s);
       }
-      this.effects.returnQueue(session, "error");
-      throw error;
+      this.fx.returnQueue(s, "error");
+      throw e;
     }
   }
 
-  async dequeue(session: Session, queueId: string) {
-    const entry = await session.queue.dequeue(session.id, queueId, () => this.#persist(session));
-    if (entry.doc) this.effects.abandonDoc(session, entry.doc);
+  dequeue = async (s: Session, queueId: string) => {
+    const entry = await s.queue.dequeue(s.id, queueId, () => this.#persist(s));
+    if (entry.doc) this.fx.abandonDoc(s, entry.doc);
     return { prompt: entry.prompt };
-  }
+  };
 }

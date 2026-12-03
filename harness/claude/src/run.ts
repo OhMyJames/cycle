@@ -1,6 +1,3 @@
-// Runs the adapter on this process's stdin and stdout. Everything it needs comes in as
-// CYCLE_ADAPTER_CONFIG (JSON), never from this process's own environment. See AdapterConfig.
-
 import { getSessionInfo, query } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentTarget } from "@cycle/harness";
 import { connectInProcessAdapter, readAdapterConfig, serveAcpStdio } from "@cycle/harness/adapter";

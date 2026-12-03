@@ -10,6 +10,7 @@ export const dbPath = (dataDir: string): string => join(dataDir, "cycle.db");
 export const appVersionPath = (dataDir: string): string => join(dataDir, "app-version");
 export const sessionsDir = (dataDir: string): string => join(dataDir, "sessions");
 export const blobsDir = (dataDir: string): string => join(dataDir, "blobs");
+export const extensionsDir = (dataDir: string): string => join(dataDir, "extensions");
 export const indexPath = (dataDir: string): string => join(dataDir, "index.json");
 export const defaultsPath = (dataDir: string): string => join(dataDir, "agent-defaults.json");
 export const agentSettingsPath = (dataDir: string): string => join(dataDir, "agent-settings.json");

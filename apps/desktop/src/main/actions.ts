@@ -1,159 +1,102 @@
 import { agentOf, renameWhereOf, settingOf, sizeOf, viaOf } from "@cycle/analytics/events";
 import type { CycleClient } from "@cycle/client";
 import { CycleErrorCode } from "@cycle/protocol";
-import type {
-  AgentInfo,
-  ConnectorAnswer,
-  ConnectorChange,
-  ConnectorDraft,
-  ConnectorInfo,
-  ConnectorProblem,
-  DocAnchor,
-  DocIntent,
-  DocRead,
-  Environment,
-  EnvironmentRefusal,
-  FileContent,
-  FileListing,
-  FileReadScope,
-  FileSearch,
-  FolderListing,
-  FolderTrust,
-  GitBranches,
-  NewSession,
-  PlanUsage,
-  PluginFailure,
-  PluginInfo,
-  PluginProblem,
-  PluginSourceInfo,
-  PromptBlock,
-  ProviderAnswer,
-  ProviderDraft,
-  ProviderModel,
-  ProviderProblem,
-  ProvidersRead,
-  StorageAgent,
-  StorageCleanAnswer,
-  TerminalAttached,
-  TerminalInfo,
-  TerminalProblem,
-  UnsavedWork,
-  VaultAnswer,
-  VaultProblem,
-  WorkspacePatch,
-  WorkspaceStatus,
-} from "@cycle/ui";
+import type * as UI from "@cycle/ui";
 import { ENVIRONMENT_REFUSALS } from "@cycle/ui/api";
 import { authorizeInBrowser } from "./connector-auth.ts";
 import type { Environments } from "./environments.ts";
 import { messageOf, type Runtime } from "./runtime.ts";
 import type { SessionWatcher } from "./watcher.ts";
 
-const PROBLEMS: readonly ConnectorProblem[] = [
-  "invalid_name",
-  "reserved_header",
-  "invalid_cwd",
-  "name_taken",
-  "insecure_url",
-  "state_mismatch",
-  "no_registration",
-  "managed",
-  "auth_rejected",
-  "unreachable",
-];
-const TERMINAL_REASONS: readonly TerminalProblem[] = [
-  "archived",
-  "cwd_missing",
-  "spawn_failed",
-  "daemon_stopping",
-  "unknown_action",
-];
-const PLUGIN_REASONS: readonly PluginProblem[] = [
-  "not_found",
-  "needs_command",
-  "unavailable",
-  "timeout",
-];
+const PROBLEMS = new Set(
+  "invalid_name reserved_header invalid_cwd name_taken insecure_url state_mismatch no_registration managed auth_rejected unreachable".split(
+    " ",
+  ),
+);
+const TERMINAL_REASONS = new Set(
+  "archived cwd_missing spawn_failed daemon_stopping unknown_action".split(" "),
+);
+const PLUGIN_REASONS = new Set("not_found needs_command unavailable timeout".split(" "));
 
-export const environmentRefusalOf = (error: unknown): EnvironmentRefusal | undefined => {
-  const { code, data } = (error ?? {}) as {
-    code?: unknown;
-    data?: { reason?: unknown; name?: unknown };
-  };
+type ErrShape = {
+  code?: unknown;
+  data?: { reason?: unknown; name?: unknown; files?: unknown; commits?: unknown; detail?: unknown };
+};
+const errOf = (e: unknown): ErrShape => (e ?? {}) as ErrShape;
+
+export const environmentRefusalOf = (error: unknown): UI.EnvironmentRefusal | undefined => {
+  const { code, data } = errOf(error);
   if (code !== -32602) return undefined;
   const reason = ENVIRONMENT_REFUSALS.find(
     (r) => r === data?.reason && r !== "missing" && r !== "needs_fix",
   );
-  return reason === undefined
-    ? undefined
-    : { reason, ...(typeof data?.name === "string" ? { name: data.name } : {}) };
+  return reason
+    ? { reason, ...(typeof data?.name === "string" ? { name: data.name } : {}) }
+    : undefined;
 };
 
-export const unsavedWorkOf = (error: unknown): UnsavedWork | undefined => {
-  const { code, data } = (error ?? {}) as {
-    code?: unknown;
-    data?: { reason?: unknown; files?: unknown; commits?: unknown };
-  };
+export const unsavedWorkOf = (error: unknown): UI.UnsavedWork | undefined => {
+  const { code, data } = errOf(error);
   if (code !== -32602 || data?.reason !== "unsaved_changes") return undefined;
-  const strings = (v: unknown): string[] =>
+  const strs = (v: unknown) =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-  return { files: strings(data.files), commits: strings(data.commits) };
+  return { files: strs(data.files), commits: strs(data.commits) };
 };
 
 export const terminalProblemOf = (
   error: unknown,
-): { problem: TerminalProblem; message?: string } => {
-  const { code, data } = (error ?? {}) as { code?: unknown; data?: { reason?: unknown } };
-  const reason = data?.reason;
-  if (typeof reason === "string" && (TERMINAL_REASONS as readonly string[]).includes(reason))
-    return { problem: reason as TerminalProblem };
+): { problem: UI.TerminalProblem; message?: string } => {
+  const { code, data } = errOf(error);
+  if (typeof data?.reason === "string" && TERMINAL_REASONS.has(data.reason))
+    return { problem: data.reason as UI.TerminalProblem };
   if (code === CycleErrorCode.TerminalLimit) return { problem: "limit" };
-  if (code === -32002) return { problem: "not_found" };
-  return { problem: "failed", message: messageOf(error) };
+  return code === -32002
+    ? { problem: "not_found" }
+    : { problem: "failed", message: messageOf(error) };
 };
 
 export const connectorProblemOf = (
   error: unknown,
-): { problem: ConnectorProblem; message?: string } => {
-  const { code, data } = (error ?? {}) as { code?: unknown; data?: { reason?: unknown } };
-  const reason = data?.reason;
-  if (typeof reason === "string" && (PROBLEMS as readonly string[]).includes(reason))
-    return { problem: reason as ConnectorProblem };
+): { problem: UI.ConnectorProblem; message?: string } => {
+  const { code, data } = errOf(error);
+  if (typeof data?.reason === "string" && PROBLEMS.has(data.reason))
+    return { problem: data.reason as UI.ConnectorProblem };
   if (code === -32002) return { problem: "not_found" };
   if (code === CycleErrorCode.ConnectorFailed) return { problem: "unreachable" };
   if (code === -32602) return { problem: "invalid" };
-  if (messageOf(error).includes("too old to keep connectors")) return { problem: "unsupported" };
-  return { problem: "failed", message: messageOf(error) };
+  const msg = messageOf(error);
+  return msg.includes("too old to keep connectors")
+    ? { problem: "unsupported" }
+    : { problem: "failed", message: msg };
 };
 
 export const providerProblemOf = (
   error: unknown,
-): { problem: ProviderProblem; message?: string } => {
-  const { code } = (error ?? {}) as { code?: unknown };
-  if (code === -32002) return { problem: "not_found" };
-  return { problem: code === -32602 ? "invalid" : "failed", message: messageOf(error) };
+): { problem: UI.ProviderProblem; message?: string } => {
+  const { code } = errOf(error);
+  return code === -32002
+    ? { problem: "not_found" }
+    : { problem: code === -32602 ? "invalid" : "failed", message: messageOf(error) };
 };
 
-const vaultProblemOf = (error: unknown): { problem: VaultProblem; message?: string } => ({
-  problem: (error as { code?: unknown } | null)?.code === -32602 ? "invalid" : "failed",
+const vaultProblemOf = (error: unknown): { problem: UI.VaultProblem; message?: string } => ({
+  problem: errOf(error).code === -32602 ? "invalid" : "failed",
   message: messageOf(error),
 });
 
-export const pluginProblemOf = (error: unknown): PluginFailure => {
-  const { code, data } = (error ?? {}) as {
-    code?: unknown;
-    data?: { reason?: unknown; detail?: unknown };
-  };
-  const reason = data?.reason;
+export const pluginProblemOf = (error: unknown): UI.PluginFailure => {
+  const { code, data } = errOf(error);
   const detail = typeof data?.detail === "string" && data.detail !== "" ? data.detail : undefined;
-  if (typeof reason === "string" && (PLUGIN_REASONS as readonly string[]).includes(reason))
+  if (typeof data?.reason === "string" && PLUGIN_REASONS.has(data.reason))
     return {
-      problem: reason as PluginProblem,
+      problem: data.reason as UI.PluginProblem,
       ...(detail !== undefined ? { message: detail } : {}),
     };
   if (code === -32002) return { problem: "not_found" };
-  if (messageOf(error).includes("too old to keep plugins")) return { problem: "unsupported" };
-  return { problem: "failed", message: detail ?? messageOf(error) };
+  const msg = messageOf(error);
+  return msg.includes("too old to keep plugins")
+    ? { problem: "unsupported" }
+    : { problem: "failed", message: detail ?? msg };
 };
 
 const runAction = async <T extends object, F extends object>(
@@ -164,8 +107,8 @@ const runAction = async <T extends object, F extends object>(
   let answer: T | F;
   try {
     answer = await act();
-  } catch (error) {
-    answer = problemOf(error);
+  } catch (e) {
+    answer = problemOf(e);
   }
   try {
     report?.(answer);
@@ -173,433 +116,358 @@ const runAction = async <T extends object, F extends object>(
   return answer;
 };
 
-const pluginResultOf = (answer: object): PluginProblem | "ok" =>
-  "problem" in answer ? (answer as PluginFailure).problem : "ok";
-
+const plugRes = (a: object): UI.PluginProblem | "ok" =>
+  "problem" in a ? (a as UI.PluginFailure).problem : "ok";
 const withDocReason = async <T>(run: () => Promise<T>): Promise<T> => {
   try {
     return await run();
-  } catch (error) {
-    const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason;
-    if (typeof reason === "string" && error instanceof Error)
-      throw new Error(`[${reason}] ${error.message}`, { cause: error });
-    throw error;
+  } catch (e) {
+    const r = errOf(e).data?.reason;
+    if (typeof r === "string" && e instanceof Error)
+      throw new Error(`[${r}] ${e.message}`, { cause: e });
+    throw e;
   }
 };
 
 export class LocationActions {
-  readonly #runtime: Runtime;
+  readonly #rt: Runtime;
   readonly #watcher: SessionWatcher;
   protected readonly environmentStore: Environments;
   #signIn: AbortController | undefined;
 
   constructor(runtime: Runtime, watcher: SessionWatcher, environments: Environments) {
-    this.#runtime = runtime;
+    this.#rt = runtime;
     this.#watcher = watcher;
     this.environmentStore = environments;
   }
-
-  #client(locationId: string): CycleClient {
-    return this.#runtime.connection(locationId).client;
-  }
+  #c = (id: string): CycleClient => this.#rt.connection(id).client;
 
   createSession(
     locationId: string,
-    params: NewSession & { environmentId?: undefined },
+    params: UI.NewSession & { environmentId?: undefined },
   ): Promise<string>;
   createSession(
     locationId: string,
-    params: NewSession,
-  ): Promise<string | { problem: EnvironmentRefusal }>;
+    params: UI.NewSession,
+  ): Promise<string | { problem: UI.EnvironmentRefusal }>;
   async createSession(
-    locationId: string,
-    params: NewSession,
-  ): Promise<string | { problem: EnvironmentRefusal }> {
-    const connection = this.#runtime.connection(locationId);
-    let environment: Environment | undefined;
-    if (params.environmentId !== undefined) {
-      const snapshot = await this.environmentStore.snapshot(params.environmentId);
-      if ("problem" in snapshot) return snapshot;
-      environment = snapshot;
+    loc: string,
+    p: UI.NewSession,
+  ): Promise<string | { problem: UI.EnvironmentRefusal }> {
+    const conn = this.#rt.connection(loc);
+    let environment: UI.Environment | undefined;
+    if (p.environmentId !== undefined) {
+      const snap = await this.environmentStore.snapshot(p.environmentId);
+      if ("problem" in snap) return snap;
+      environment = snap;
     }
-    const { environmentId: _chosen, ...rest } = params;
-    if (params.worktree !== undefined && connection.client.capabilities.worktrees !== true)
+    const { environmentId: _chosen, ...rest } = p;
+    if (p.worktree !== undefined && conn.client.capabilities.worktrees !== true)
       throw new Error("This daemon is too old to make a worktree");
-    let sessionId: string;
+    let sid: string;
     try {
-      sessionId = await connection.client.newSession({
-        ...rest,
-        ...(environment !== undefined ? { environment } : {}),
-      });
-    } catch (error) {
-      if ((error as { code?: unknown })?.code === -32000) {
-        this.#runtime.track("agent_auth_required", {
-          agent: agentOf(params.agent ?? ""),
-          location: this.#runtime.kindOf(locationId),
+      sid = await conn.client.newSession({ ...rest, ...(environment ? { environment } : {}) });
+    } catch (e) {
+      if (errOf(e).code === -32000) {
+        this.#rt.track("agent_auth_required", {
+          agent: agentOf(p.agent ?? ""),
+          location: this.#rt.kindOf(loc),
         });
-        const detail = error instanceof Error ? error.message : "Authentication required";
-        const authError = new Error(
-          detail.includes("-32000") ? detail : `Authentication required (-32000): ${detail}`,
+        const d = e instanceof Error ? e.message : "Authentication required";
+        throw Object.assign(
+          new Error(d.includes("-32000") ? d : `Authentication required (-32000): ${d}`),
+          { code: -32000 },
         );
-        (authError as { code?: number }).code = -32000;
-        throw authError;
       }
-      const refused = environmentRefusalOf(error);
-      if (refused !== undefined) return { problem: refused };
-      throw error;
+      const refused = environmentRefusalOf(e);
+      if (refused) return { problem: refused };
+      throw e;
     }
-    connection.made.set(sessionId, params.cwd);
-    connection.madeAgent.set(sessionId, params.agent ?? "");
-    this.#runtime.track("session_created", {
-      agent: agentOf(params.agent ?? ""),
-      location: this.#runtime.kindOf(locationId),
-      configured: Object.keys(params.config ?? {}).length > 0,
-      worktree: params.worktree !== undefined,
+    conn.made.set(sid, p.cwd);
+    conn.madeAgent.set(sid, p.agent ?? "");
+    this.#rt.track("session_created", {
+      agent: agentOf(p.agent ?? ""),
+      location: this.#rt.kindOf(loc),
+      configured: Object.keys(p.config ?? {}).length > 0,
+      worktree: p.worktree !== undefined,
     });
-    return sessionId;
+    return sid;
   }
 
   async prompt(
-    locationId: string,
-    sessionId: string,
-    content: string | PromptBlock[],
-    options: { steer?: boolean; via?: unknown } = {},
+    loc: string,
+    sid: string,
+    content: string | UI.PromptBlock[],
+    o: { steer?: boolean; via?: unknown } = {},
   ): Promise<void> {
     const blocks =
       typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
-    await this.#client(locationId).prompt(
-      sessionId,
-      blocks as Parameters<CycleClient["prompt"]>[1],
-      {
-        ...(options.steer === true ? { steer: true } : {}),
-        ...(this.#runtime.options.promptSuggestions !== undefined
-          ? { promptSuggestions: this.#runtime.options.promptSuggestions() }
-          : {}),
-      },
-    );
-    this.#runtime.track("prompt_sent", {
-      agent: this.#runtime.agentOf(locationId, sessionId),
-      location: this.#runtime.kindOf(locationId),
+    const ps = this.#rt.options.promptSuggestions;
+    await this.#c(loc).prompt(sid, blocks as Parameters<CycleClient["prompt"]>[1], {
+      ...(o.steer === true ? { steer: true } : {}),
+      ...(ps ? { promptSuggestions: ps() } : {}),
+    });
+    const cnt = (t: string) => blocks.filter((b) => b.type === t).length;
+    this.#rt.track("prompt_sent", {
+      agent: this.#rt.agentOf(loc, sid),
+      location: this.#rt.kindOf(loc),
       size: sizeOf(blocks.reduce((n, b) => n + (b.type === "text" ? b.text.length : 0), 0)),
-      images: blocks.filter((b) => b.type === "image").length,
-      files: blocks.filter((b) => b.type === "resource").length,
-      mentions: blocks.filter((b) => b.type === "resource_link").length,
-      steered: options.steer === true,
-      via: viaOf(options.via),
+      images: cnt("image"),
+      files: cnt("resource"),
+      mentions: cnt("resource_link"),
+      steered: o.steer === true,
+      via: viaOf(o.via),
     });
   }
 
-  async cancel(locationId: string, sessionId: string): Promise<void> {
-    await this.#client(locationId).cancel(sessionId);
-    this.#runtime.track("prompt_cancelled", {
-      agent: this.#runtime.agentOf(locationId, sessionId),
-    });
+  async cancel(id: string, sid: string): Promise<void> {
+    await this.#c(id).cancel(sid);
+    this.#rt.track("prompt_cancelled", { agent: this.#rt.agentOf(id, sid) });
   }
 
-  listFolders = (id: string, path?: string, hidden?: boolean): Promise<FolderListing> =>
-    this.#client(id).listFolders(path, hidden);
-  planUsage = (id: string): Promise<Record<string, PlanUsage>> => this.#client(id).readPlanUsage();
-  readTrust = (id: string, path: string): Promise<FolderTrust> => this.#client(id).readTrust(path);
-  setTrust = (id: string, path: string, trusted: boolean): Promise<FolderTrust> =>
-    this.#client(id).setTrust(path, trusted);
-  searchFiles = (
-    id: string,
-    where: { sessionId: string } | { cwd: string },
-    query: string,
-  ): Promise<FileSearch> =>
-    this.#client(id).searchFiles(
-      "sessionId" in where ? where.sessionId : { cwd: where.cwd },
-      query,
-    );
-  listFiles = (id: string, sid: string, path: string): Promise<FileListing> =>
-    this.#client(id).listFiles(sid, path);
-  readFile = (
-    id: string,
-    sid: string,
-    path: string,
-    offset?: number,
-    scope?: FileReadScope,
-  ): Promise<FileContent> =>
-    this.#client(id).readFile(sid, path, offset, scope === "artifact" ? "artifact" : undefined);
-  docRead = (id: string, sid: string, path: string): Promise<DocRead> =>
-    withDocReason(() => this.#client(id).docRead(sid, path));
+  listFolders = (id: string, path?: string, hidden?: boolean) =>
+    this.#c(id).listFolders(path, hidden);
+  planUsage = (id: string) => this.#c(id).readPlanUsage();
+  readTrust = (id: string, path: string) => this.#c(id).readTrust(path);
+  setTrust = (id: string, path: string, trusted: boolean) => this.#c(id).setTrust(path, trusted);
+  searchFiles = (id: string, w: { sessionId: string } | { cwd: string }, q: string) =>
+    this.#c(id).searchFiles("sessionId" in w ? w.sessionId : { cwd: w.cwd }, q);
+  listFiles = (id: string, sid: string, path: string) => this.#c(id).listFiles(sid, path);
+  readFile = (id: string, sid: string, path: string, offset?: number, sc?: UI.FileReadScope) =>
+    this.#c(id).readFile(sid, path, offset, sc === "artifact" ? "artifact" : undefined);
+  docRead = (id: string, sid: string, path: string) =>
+    withDocReason(() => this.#c(id).docRead(sid, path));
   docComment = (
     id: string,
     sid: string,
-    comment: { path: string; version: string; anchor: DocAnchor; intent: DocIntent; text: string },
-  ): Promise<{ commentId: string }> =>
-    withDocReason(() => this.#client(id).docComment({ sessionId: sid, ...comment }));
-  listTerminals = (id: string, sid: string): Promise<TerminalInfo[]> =>
-    this.#client(id).listTerminals(sid);
+    c: { path: string; version: string; anchor: UI.DocAnchor; intent: UI.DocIntent; text: string },
+  ) => withDocReason(() => this.#c(id).docComment({ sessionId: sid, ...c }));
+  listTerminals = (id: string, sid: string) => this.#c(id).listTerminals(sid);
 
-  createTerminal(
-    locationId: string,
-    sessionId: string,
-    cols: number,
-    rows: number,
-    actionId?: unknown,
-  ): Promise<TerminalAttached | { problem: TerminalProblem; message?: string }> {
-    const action = typeof actionId === "string" ? actionId : undefined;
+  createTerminal(id: string, sid: string, cols: number, rows: number, actionId?: unknown) {
+    const act = typeof actionId === "string" ? actionId : undefined;
     return runAction(
-      () => this.#client(locationId).createTerminal(sessionId, cols, rows, action),
+      () => this.#c(id).createTerminal(sid, cols, rows, act),
       terminalProblemOf,
-      (answer) => {
-        if (action !== undefined && !("problem" in answer))
-          this.#runtime.track("environment_action_run", {});
+      (a) => {
+        if (act !== undefined && !("problem" in a)) this.#rt.track("environment_action_run", {});
       },
     );
   }
+  attachTerminal = (id: string, tid: string) => this.#c(id).attachTerminal(tid);
+  detachTerminal = (id: string, tid: string) => this.#c(id).detachTerminal(tid);
+  terminalInput = (id: string, tid: string, data: string) => this.#c(id).terminalInput(tid, data);
+  resizeTerminal = (id: string, tid: string, cols: number, rows: number) =>
+    this.#c(id).resizeTerminal(tid, cols, rows);
+  closeTerminal = (id: string, tid: string) => this.#c(id).closeTerminal(tid);
+  workspaceStatus = (id: string, sid: string) => this.#c(id).workspaceStatus(sid);
+  workspaceFile = (id: string, sid: string, path: string) => this.#c(id).workspaceFile(sid, path);
 
-  attachTerminal = (id: string, tid: string): Promise<TerminalAttached> =>
-    this.#client(id).attachTerminal(tid);
-  detachTerminal = async (id: string, tid: string): Promise<void> => {
-    await this.#client(id).detachTerminal(tid);
-  };
-  terminalInput = async (id: string, tid: string, data: string): Promise<void> => {
-    await this.#client(id).terminalInput(tid, data);
-  };
-  resizeTerminal = async (id: string, tid: string, cols: number, rows: number): Promise<void> => {
-    await this.#client(id).resizeTerminal(tid, cols, rows);
-  };
-  closeTerminal = async (id: string, tid: string): Promise<void> => {
-    await this.#client(id).closeTerminal(tid);
-  };
-  workspaceStatus = (id: string, sid: string): Promise<WorkspaceStatus> =>
-    this.#client(id).workspaceStatus(sid);
-  workspaceFile = (id: string, sid: string, path: string): Promise<WorkspacePatch> =>
-    this.#client(id).workspaceFile(sid, path);
-
-  async ackReturn(locationId: string, sessionId: string, returnId: string): Promise<void> {
-    if (await this.#client(locationId).ackReturn(sessionId, returnId))
-      this.#runtime.track("queue_return_restored", {});
+  async ackReturn(id: string, sid: string, returnId: string): Promise<void> {
+    if (await this.#c(id).ackReturn(sid, returnId)) this.#rt.track("queue_return_restored", {});
   }
+  dequeue = async (id: string, sid: string, qid: string) =>
+    (await this.#c(id).dequeue(sid, qid)) as UI.PromptBlock[];
 
-  dequeue = async (id: string, sid: string, qid: string): Promise<PromptBlock[]> =>
-    (await this.#client(id).dequeue(sid, qid)) as PromptBlock[];
-
-  async setSessionConfig(locationId: string, sessionId: string, configId: string, value: string) {
-    await this.#client(locationId).setConfig(sessionId, configId, value);
-    this.#runtime.track("session_config_changed", { setting: settingOf(configId) });
+  async setSessionConfig(id: string, sid: string, configId: string, value: string) {
+    await this.#c(id).setConfig(sid, configId, value);
+    this.#rt.track("session_config_changed", { setting: settingOf(configId) });
   }
-
-  async renameSession(locationId: string, sessionId: string, title: string, where?: unknown) {
-    await this.#client(locationId).rename(sessionId, title);
-    this.#runtime.track("session_renamed", { where: renameWhereOf(where) });
+  async renameSession(id: string, sid: string, title: string, where?: unknown) {
+    await this.#c(id).rename(sid, title);
+    this.#rt.track("session_renamed", { where: renameWhereOf(where) });
   }
-
-  async dismissBackground(locationId: string, sessionId: string, taskIds: string[]): Promise<void> {
-    const count = await this.#client(locationId).dismissBackground(sessionId, taskIds);
-    if (count > 0) this.#runtime.track("background_dismissed", { count });
+  async dismissBackground(id: string, sid: string, taskIds: string[]): Promise<void> {
+    const count = await this.#c(id).dismissBackground(sid, taskIds);
+    if (count > 0) this.#rt.track("background_dismissed", { count });
   }
-
   async stopSubagent(
-    locationId: string,
-    sessionId: string,
+    id: string,
+    sid: string,
     childId: string,
     background: boolean,
   ): Promise<boolean> {
-    const stopping = await this.#client(locationId).stopSubagent(sessionId, childId);
-    if (stopping) this.#runtime.track("subagent_stopped", { background: background === true });
+    const stopping = await this.#c(id).stopSubagent(sid, childId);
+    if (stopping) this.#rt.track("subagent_stopped", { background: background === true });
     return stopping;
   }
-
-  async archiveSession(locationId: string, sessionId: string, archived: boolean): Promise<void> {
-    await this.#client(locationId).archive(sessionId, archived);
-    this.#runtime.track("session_archived", { archived });
+  async archiveSession(id: string, sid: string, archived: boolean): Promise<void> {
+    await this.#c(id).archive(sid, archived);
+    this.#rt.track("session_archived", { archived });
   }
-
-  async markRead(locationId: string, sessionId: string): Promise<void> {
-    const connection = this.#runtime.connection(locationId);
-    const row = (await this.#watcher.refresh(locationId, connection)).find(
-      (s) => s.sessionId === sessionId,
-    );
-    if (row !== undefined) await connection.client.markRead(sessionId, row.lastSeq);
+  async markRead(id: string, sid: string): Promise<void> {
+    const conn = this.#rt.connection(id);
+    const row = (await this.#watcher.refresh(id, conn)).find((s) => s.sessionId === sid);
+    if (row) await conn.client.markRead(sid, row.lastSeq);
   }
 
   async deleteSession(
-    locationId: string,
-    sessionId: string,
+    id: string,
+    sid: string,
     discardWorktree?: boolean,
-  ): Promise<{ unsaved: UnsavedWork } | undefined> {
-    const connection = this.#runtime.connection(locationId);
+  ): Promise<{ unsaved: UI.UnsavedWork } | undefined> {
+    const conn = this.#rt.connection(id);
     try {
-      await connection.client.delete(
-        sessionId,
-        discardWorktree === true ? { discardWorktree: true } : {},
-      );
-    } catch (error) {
-      const unsaved = unsavedWorkOf(error);
-      if (unsaved !== undefined) return { unsaved };
-      throw error;
+      await conn.client.delete(sid, discardWorktree === true ? { discardWorktree: true } : {});
+    } catch (e) {
+      const unsaved = unsavedWorkOf(e);
+      if (unsaved) return { unsaved };
+      throw e;
     }
-    this.#watcher.deleted(connection, sessionId);
-    this.#runtime.track("session_deleted", {});
-    if (discardWorktree === true) this.#runtime.track("worktree_discarded", {});
+    this.#watcher.deleted(conn, sid);
+    this.#rt.track("session_deleted", {});
+    if (discardWorktree === true) this.#rt.track("worktree_discarded", {});
     return undefined;
   }
 
-  async gitBranches(locationId: string, cwd: string): Promise<GitBranches | null> {
+  async gitBranches(id: string, cwd: string): Promise<UI.GitBranches | null> {
     try {
-      return await this.#client(locationId).gitBranches(cwd);
-    } catch (error) {
-      if ((error as { data?: { reason?: unknown } })?.data?.reason === "not_a_repository")
-        return null;
-      throw error;
+      return await this.#c(id).gitBranches(cwd);
+    } catch (e) {
+      if (errOf(e).data?.reason === "not_a_repository") return null;
+      throw e;
     }
   }
 
-  agents = async (id: string): Promise<AgentInfo[]> => (await this.#client(id).agents()).agents;
-  agentDefaults = (id: string, agent: string): Promise<Record<string, string>> =>
-    this.#client(id).agentDefaults(agent);
-
-  async setAgentDefaults(locationId: string, agent: string, config: Record<string, string>) {
-    await this.#client(locationId).setAgentDefaults(agent, config);
-    this.#runtime.track("agent_defaults_saved", { agent: agentOf(agent) });
+  agents = async (id: string): Promise<UI.AgentInfo[]> => (await this.#c(id).agents()).agents;
+  agentDefaults = (id: string, agent: string) => this.#c(id).agentDefaults(agent);
+  async setAgentDefaults(id: string, agent: string, config: Record<string, string>) {
+    await this.#c(id).setAgentDefaults(agent, config);
+    this.#rt.track("agent_defaults_saved", { agent: agentOf(agent) });
   }
 
-  listConnectors = (id: string): Promise<ConnectorInfo[]> => this.#client(id).listConnectors();
-
-  addConnector(locationId: string, draft: ConnectorDraft): Promise<ConnectorAnswer> {
-    return runAction(
-      async () => ({ connector: await this.#client(locationId).addConnector(draft) }),
+  listConnectors = (id: string) => this.#c(id).listConnectors();
+  addConnector = (id: string, draft: UI.ConnectorDraft): Promise<UI.ConnectorAnswer> =>
+    runAction(
+      async () => ({ connector: await this.#c(id).addConnector(draft) }),
       connectorProblemOf,
-      (answer) => {
-        if ("connector" in answer)
-          this.#runtime.track("connector_added", {
-            transport: answer.connector.transport.type,
-            auth: answer.connector.auth.type,
-            secrets: answer.connector.secrets.headers.length + answer.connector.secrets.env.length,
+      (a) => {
+        if ("connector" in a) {
+          const c = a.connector;
+          this.#rt.track("connector_added", {
+            transport: c.transport.type,
+            auth: c.auth.type,
+            secrets: c.secrets.headers.length + c.secrets.env.length,
           });
+        }
       },
     );
-  }
 
-  updateConnector(
-    locationId: string,
+  updateConnector = (
+    loc: string,
     id: string,
-    change: ConnectorChange,
-  ): Promise<ConnectorAnswer> {
+    change: UI.ConnectorChange,
+  ): Promise<UI.ConnectorAnswer> => {
     const onlyEnabled = Object.keys(change).every((k) => k === "enabled");
     return runAction(
-      async () => ({
-        connector: await this.#client(locationId).updateConnector({ id, ...change }),
-      }),
+      async () => ({ connector: await this.#c(loc).updateConnector({ id, ...change }) }),
       connectorProblemOf,
-      (answer) => {
-        if ("connector" in answer)
-          this.#runtime.track("connector_changed", {
-            change:
-              onlyEnabled && change.enabled !== undefined
-                ? change.enabled
-                  ? "enabled"
-                  : "disabled"
-                : "edited",
-          });
+      (a) => {
+        if ("connector" in a) {
+          const kind =
+            onlyEnabled && change.enabled !== undefined
+              ? change.enabled
+                ? "enabled"
+                : "disabled"
+              : "edited";
+          this.#rt.track("connector_changed", { change: kind });
+        }
       },
     );
-  }
+  };
 
-  removeConnector(
-    locationId: string,
-    id: string,
-  ): Promise<{ removed: true } | { problem: ConnectorProblem; message?: string }> {
-    let transport: ConnectorInfo["transport"]["type"] | undefined;
+  removeConnector = (loc: string, id: string) => {
+    let transport: UI.ConnectorInfo["transport"]["type"] | undefined;
     return runAction(
       async () => {
-        const client = this.#client(locationId);
-        transport = (await client.listConnectors()).find((c) => c.id === id)?.transport.type;
-        await client.removeConnector(id);
+        const c = this.#c(loc);
+        transport = (await c.listConnectors()).find((x) => x.id === id)?.transport.type;
+        await c.removeConnector(id);
         return { removed: true as const };
       },
       connectorProblemOf,
-      (answer) => {
-        if ("removed" in answer && transport !== undefined)
-          this.#runtime.track("connector_removed", { transport });
+      (a) => {
+        if ("removed" in a && transport) this.#rt.track("connector_removed", { transport });
       },
     );
-  }
+  };
 
-  readStorage = (id: string): Promise<StorageAgent[]> => this.#client(id).readStorage();
-
-  async cleanStorage(locationId: string, agent: string): Promise<StorageCleanAnswer> {
-    const answer = await this.#client(locationId).cleanStorage(agent);
-    this.#runtime.track("storage_cleaned", {
+  readStorage = (id: string) => this.#c(id).readStorage();
+  async cleanStorage(id: string, agent: string): Promise<UI.StorageCleanAnswer> {
+    const ans = await this.#c(id).cleanStorage(agent);
+    this.#rt.track("storage_cleaned", {
       agent: agentOf(agent),
-      result: answer.cleaned ? "ok" : answer.problem,
+      result: ans.cleaned ? "ok" : ans.problem,
     });
-    return answer;
+    return ans;
   }
 
-  listProviders = (id: string): Promise<ProvidersRead> => this.#client(id).listProviders();
-  providerCatalog = (id: string, kind: string): Promise<ProviderModel[]> =>
-    this.#client(id).providerCatalog(kind);
-  saveProvider = (id: string, draft: ProviderDraft): Promise<ProviderAnswer> =>
-    runAction(
-      async () => ({ provider: await this.#client(id).saveProvider(draft) }),
-      providerProblemOf,
-    );
-  removeProvider = (
-    locationId: string,
-    id: string,
-  ): Promise<{ removed: true } | { problem: ProviderProblem; message?: string }> =>
+  listProviders = (id: string) => this.#c(id).listProviders();
+  providerCatalog = (id: string, kind: string) => this.#c(id).providerCatalog(kind);
+  saveProvider = (id: string, draft: UI.ProviderDraft): Promise<UI.ProviderAnswer> =>
+    runAction(async () => ({ provider: await this.#c(id).saveProvider(draft) }), providerProblemOf);
+  removeProvider = (loc: string, id: string) =>
     runAction(async () => {
-      await this.#client(locationId).removeProvider(id);
+      await this.#c(loc).removeProvider(id);
       return { removed: true as const };
     }, providerProblemOf);
 
-  listVault = (id: string): Promise<string[]> => this.#client(id).listVault();
-  setVaultItem = (id: string, key: string, value: string): Promise<VaultAnswer> =>
+  listVault = (id: string) => this.#c(id).listVault();
+  setVaultItem = (id: string, key: string, value: string): Promise<UI.VaultAnswer> =>
     runAction(
       async () => {
-        await this.#client(id).setVaultItem(key, value);
+        await this.#c(id).setVaultItem(key, value);
         return { done: true as const };
       },
       vaultProblemOf,
       (a) => {
-        if ("done" in a) this.#runtime.track("vault_item_saved", {});
+        if ("done" in a) this.#rt.track("vault_item_saved", {});
       },
     );
-  removeVaultItem = (id: string, key: string): Promise<VaultAnswer> =>
+  removeVaultItem = (id: string, key: string): Promise<UI.VaultAnswer> =>
     runAction(
       async () => {
-        await this.#client(id).removeVaultItem(key);
+        await this.#c(id).removeVaultItem(key);
         return { done: true as const };
       },
       vaultProblemOf,
       (a) => {
-        if ("done" in a) this.#runtime.track("vault_item_removed", {});
+        if ("done" in a) this.#rt.track("vault_item_removed", {});
       },
     );
 
   async authorizeConnector(
-    locationId: string,
+    loc: string,
     id: string,
-  ): Promise<ConnectorAnswer | { cancelled: true }> {
+  ): Promise<UI.ConnectorAnswer | { cancelled: true }> {
     this.#signIn?.abort();
     const signIn = new AbortController();
     this.#signIn = signIn;
     try {
-      return await runAction<ConnectorAnswer | { cancelled: true }, ConnectorAnswer>(
+      return await runAction<UI.ConnectorAnswer | { cancelled: true }, UI.ConnectorAnswer>(
         async () => {
-          const client = this.#client(locationId);
-          const open = this.#runtime.options.openBrowser;
-          if (open === undefined) throw new Error("This app cannot open a browser");
-          const outcome = await authorizeInBrowser({
-            start: (redirectUri) => client.startConnectorAuth(id, redirectUri),
-            finish: (params) => client.finishConnectorAuth(params),
+          const [c, open, tm] = [
+            this.#c(loc),
+            this.#rt.options.openBrowser,
+            this.#rt.options.authTimeoutMs,
+          ];
+          if (!open) throw new Error("This app cannot open a browser");
+          const out = await authorizeInBrowser({
+            start: (u) => c.startConnectorAuth(id, u),
+            finish: (p) => c.finishConnectorAuth(p),
             open,
             signal: signIn.signal,
-            ...(this.#runtime.options.authTimeoutMs !== undefined
-              ? { timeoutMs: this.#runtime.options.authTimeoutMs }
-              : {}),
+            ...(tm !== undefined ? { timeoutMs: tm } : {}),
           });
-          if (outcome.kind === "cancelled") return { cancelled: true };
-          if (outcome.kind === "refused") return { problem: "auth_rejected" };
-          return { connector: outcome.value };
+          return out.kind === "cancelled"
+            ? { cancelled: true }
+            : out.kind === "refused"
+              ? { problem: "auth_rejected" }
+              : { connector: out.value };
         },
         connectorProblemOf,
         (a) =>
-          this.#runtime.track("connector_authorized", {
+          this.#rt.track("connector_authorized", {
             result: "cancelled" in a ? "cancelled" : "problem" in a ? "failed" : "ok",
           }),
       );
@@ -607,128 +475,94 @@ export class LocationActions {
       if (this.#signIn === signIn) this.#signIn = undefined;
     }
   }
-
-  cancelConnectorAuth = async (): Promise<void> => {
-    this.#signIn?.abort();
-  };
-
-  signOutConnector = (locationId: string, id: string): Promise<ConnectorAnswer> =>
+  cancelConnectorAuth = async (): Promise<void> => this.#signIn?.abort();
+  signOutConnector = (loc: string, id: string): Promise<UI.ConnectorAnswer> =>
     runAction(
-      async () => ({ connector: await this.#client(locationId).clearConnectorAuth(id) }),
+      async () => ({ connector: await this.#c(loc).clearConnectorAuth(id) }),
       connectorProblemOf,
       (a) => {
-        if ("connector" in a) this.#runtime.track("connector_signed_out", {});
+        if ("connector" in a) this.#rt.track("connector_signed_out", {});
       },
     );
 
-  #pluginAction<T extends object>(
-    locationId: string,
-    act: (client: CycleClient) => Promise<T>,
-    report: (answer: T | PluginFailure) => void,
-  ): Promise<T | PluginFailure> {
-    return runAction(() => act(this.#client(locationId)), pluginProblemOf, report);
-  }
-
-  listPlugins = (
-    id: string,
-    agentId: string,
-  ): Promise<{ sources: PluginSourceInfo[]; plugins: PluginInfo[] }> =>
-    this.#client(id).listPlugins(agentId);
+  #plug = <T extends object>(
+    loc: string,
+    act: (c: CycleClient) => Promise<T>,
+    report: (a: T | UI.PluginFailure) => void,
+  ) => runAction(() => act(this.#c(loc)), pluginProblemOf, report);
+  listPlugins = (id: string, agentId: string) => this.#c(id).listPlugins(agentId);
   availablePlugins = (
     id: string,
-    query: { agentId: string; sourceId?: string; query?: string; cursor?: string; limit?: number },
-  ): Promise<{ plugins: PluginInfo[]; nextCursor?: string | undefined; total: number }> =>
-    this.#client(id).availablePlugins(query);
+    q: { agentId: string; sourceId?: string; query?: string; cursor?: string; limit?: number },
+  ) => this.#c(id).availablePlugins(q);
 
-  installPlugin = (locationId: string, agentId: string, id: string) =>
-    this.#pluginAction(
-      locationId,
-      async (c) => ({ plugin: await c.installPlugin(agentId, id) }),
-      (a) =>
-        this.#runtime.track("plugin_installed", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(a),
-          servers: "plugin" in a ? (a.plugin.servers?.length ?? 0) : 0,
+  installPlugin = (loc: string, a: string, id: string) =>
+    this.#plug(
+      loc,
+      async (c) => ({ plugin: await c.installPlugin(a, id) }),
+      (r) =>
+        this.#rt.track("plugin_installed", {
+          agent: agentOf(a),
+          result: plugRes(r),
+          servers: "plugin" in r ? (r.plugin.servers?.length ?? 0) : 0,
         }),
     );
-
-  uninstallPlugin = (locationId: string, agentId: string, id: string) =>
-    this.#pluginAction(
-      locationId,
+  uninstallPlugin = (loc: string, a: string, id: string) =>
+    this.#plug(
+      loc,
       async (c) => {
-        await c.uninstallPlugin(agentId, id);
+        await c.uninstallPlugin(a, id);
         return { removed: true as const };
       },
-      (a) =>
-        this.#runtime.track("plugin_removed", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(a),
+      (r) => this.#rt.track("plugin_removed", { agent: agentOf(a), result: plugRes(r) }),
+    );
+  updatePlugin = (loc: string, a: string, id: string) =>
+    this.#plug(
+      loc,
+      (c) => c.updatePlugin(a, id),
+      (r) =>
+        this.#rt.track("plugin_updated", {
+          agent: agentOf(a),
+          result: plugRes(r),
+          updated: "updated" in r && r.updated,
         }),
     );
-
-  updatePlugin = (locationId: string, agentId: string, id: string) =>
-    this.#pluginAction(
-      locationId,
-      (c) => c.updatePlugin(agentId, id),
-      (a) =>
-        this.#runtime.track("plugin_updated", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(a),
-          updated: "updated" in a && a.updated,
-        }),
-    );
-
-  setPluginEnabled = (locationId: string, agentId: string, id: string, enabled: boolean) => {
+  setPluginEnabled = (loc: string, a: string, id: string, enabled: boolean) => {
     const on = enabled === true;
-    return this.#pluginAction(
-      locationId,
-      async (c) => ({ plugin: await c.setPluginEnabled(agentId, id, on) }),
-      (a) =>
-        this.#runtime.track("plugin_toggled", {
-          agent: agentOf(agentId),
-          enabled: on,
-          result: pluginResultOf(a),
-        }),
+    return this.#plug(
+      loc,
+      async (c) => ({ plugin: await c.setPluginEnabled(a, id, on) }),
+      (r) =>
+        this.#rt.track("plugin_toggled", { agent: agentOf(a), enabled: on, result: plugRes(r) }),
     );
   };
-
-  addPluginSource = (locationId: string, agentId: string, location: string) =>
-    this.#pluginAction(
-      locationId,
-      async (c) => ({ source: await c.addPluginSource(agentId, location) }),
-      (a) =>
-        this.#runtime.track("plugin_source_added", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(a),
-          kind: "source" in a ? a.source.kind : "other",
+  addPluginSource = (loc: string, a: string, location: string) =>
+    this.#plug(
+      loc,
+      async (c) => ({ source: await c.addPluginSource(a, location) }),
+      (r) =>
+        this.#rt.track("plugin_source_added", {
+          agent: agentOf(a),
+          result: plugRes(r),
+          kind: "source" in r ? r.source.kind : "other",
         }),
     );
-
-  removePluginSource = (locationId: string, agentId: string, id: string) =>
-    this.#pluginAction(
-      locationId,
+  removePluginSource = (loc: string, a: string, id: string) =>
+    this.#plug(
+      loc,
       async (c) => {
-        await c.removePluginSource(agentId, id);
+        await c.removePluginSource(a, id);
         return { removed: true as const };
       },
-      (a) =>
-        this.#runtime.track("plugin_source_removed", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(a),
-        }),
+      (r) => this.#rt.track("plugin_source_removed", { agent: agentOf(a), result: plugRes(r) }),
     );
-
-  refreshPluginSources = (locationId: string, agentId: string) =>
-    this.#pluginAction(
-      locationId,
+  refreshPluginSources = (loc: string, a: string) =>
+    this.#plug(
+      loc,
       async (c) => {
-        await c.refreshPluginSources(agentId);
+        await c.refreshPluginSources(a);
         return { refreshed: true as const };
       },
-      (a) =>
-        this.#runtime.track("plugin_sources_refreshed", {
-          agent: agentOf(agentId),
-          result: pluginResultOf(a),
-        }),
+      (r) => this.#rt.track("plugin_sources_refreshed", { agent: agentOf(a), result: plugRes(r) }),
     );
 }

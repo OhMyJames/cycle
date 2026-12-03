@@ -36,14 +36,12 @@ export const modes = [
   },
 ] as const;
 export type Mode = (typeof modes)[number]["value"];
-/** What a menu of models needs of one: Codex's own (`model/list`), or one of the owner's (providers.ts). */
 export type CatalogModel = Pick<
   Model,
   "model" | "displayName" | "description" | "hidden" | "supportedReasoningEfforts"
 > & {
   isDefault: boolean;
   defaultReasoningEffort: string | null;
-  /** The owner's model provider that serves it. Absent on Codex's own. */
   provider?: { id: string; name: string };
 };
 export type Catalog = readonly CatalogModel[];
@@ -76,10 +74,8 @@ export function turnPolicy(mode: Mode, writableRoots: string[] = []) {
         : { type: "dangerFullAccess" };
   return { ...rest, sandboxPolicy };
 }
-/** What "default" runs: the model the thread was opened with, else the one Codex's catalog marks. */
 export const defaultModelOf = (catalog: Catalog, threadModel?: string) =>
   catalog.find((item) => item.model === threadModel) ?? catalog.find((item) => item.isDefault);
-/** The efforts of the model a turn runs with: "default" is a model too, with efforts of its own. */
 export const effortsOf = (catalog: Catalog, model: string, threadModel?: string) =>
   (model === "default"
     ? defaultModelOf(catalog, threadModel)
@@ -96,7 +92,6 @@ const EFFORT_NAMES: Record<string, string> = {
   ultra: "Ultra",
 };
 
-/** The short tier name for buttons and compact menus; unknown ids are capitalized. */
 const effortName = (id: string): string =>
   EFFORT_NAMES[id.toLowerCase()] ?? id.charAt(0).toUpperCase() + id.slice(1);
 

@@ -5,25 +5,14 @@ import { basename, dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { UpdateState } from "@cycle/ui/api";
-import {
-  isNewer,
-  manifestName,
-  parseManifest,
-  parseVersion,
-  type ReleaseManifest,
-} from "../shared/release.ts";
+import * as R from "../shared/release.ts";
 import { assembleDelta, DeltaDeclined } from "./delta.ts";
 import { APP_NAME, BUILD_FILE, MAC_BUNDLE } from "./layout.ts";
 
 export const CHECK_EVERY_MS = 60_000;
-const DEADLINE_MS = 30_000;
-
+export type Swap = { appPath: string; newApp: string; oldApp: string; staging: string };
 export type UpdaterDeps = {
-  current: {
-    version: string;
-    platform: string;
-    arch: string;
-  };
+  current: { version: string; platform: string; arch: string };
   appPath: string;
   repo: string;
   apiBase?: string;
@@ -43,21 +32,19 @@ export type UpdaterDeps = {
   log?: (message: string) => void;
 };
 
-export type Swap = { appPath: string; newApp: string; oldApp: string; staging: string };
-
 type Pending = {
   version: string;
-  manifest: ReleaseManifest;
+  manifest: R.ReleaseManifest;
   archiveUrl?: string | undefined;
   packUrl?: string | undefined;
 };
 type Candidate = { tag: string; version: string; assets: Map<string, string> };
-
 class Limited extends Error {}
 
-const stagingOf = (appPath: string, version: string): string =>
+const stagingOf = (appPath: string, version: string) =>
   join(dirname(appPath), `.${APP_NAME}-update-${version}`);
-const oldOf = (appPath: string): string => join(dirname(appPath), `.${APP_NAME}-old`);
+const oldOf = (appPath: string) => join(dirname(appPath), `.${APP_NAME}-old`);
+const errStr = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export const SWAP_SCRIPT = `
 pid=$1; app=$2; new=$3; old=$4; staging=$5; opener=$6
@@ -89,62 +76,49 @@ export class Updater {
 
   constructor(deps: UpdaterDeps) {
     this.#d = deps;
+    const current = deps.current.version;
     this.#state =
       deps.disabled !== undefined
-        ? { current: deps.current.version, kind: "disabled", reason: deps.disabled }
-        : { current: deps.current.version, kind: "idle" };
+        ? { current, kind: "disabled", reason: deps.disabled }
+        : { current, kind: "idle" };
   }
-
   get state(): UpdateState {
     return this.#state;
   }
-
-  #set(state: UpdateState): void {
+  #set(state: UpdateState) {
     this.#state = state;
     this.#d.emit(state);
   }
-
-  #at = (): number => (this.#d.now ?? Date.now)();
+  #at = () => (this.#d.now ?? Date.now)();
 
   start(everyMs = CHECK_EVERY_MS): void {
     if (this.#d.disabled !== undefined) return;
     void this.check(false);
     this.#timer = (this.#d.setInterval ?? setInterval)(() => void this.check(false), everyMs);
   }
-
   stop(): void {
     if (this.#timer !== undefined) (this.#d.clearInterval ?? clearInterval)(this.#timer as never);
     this.#timer = undefined;
   }
 
   async check(manual: boolean): Promise<UpdateState> {
-    if (this.#d.disabled !== undefined || this.#busy) return this.#state;
-    if (!manual && this.#installFailed) return this.#state;
+    if (this.#d.disabled !== undefined || this.#busy || (!manual && this.#installFailed))
+      return this.#state;
     this.#busy = true;
     this.#installFailed = false;
-    if (manual) this.#set({ current: this.#d.current.version, kind: "checking" });
+    const current = this.#d.current.version;
+    if (manual) this.#set({ current, kind: "checking" });
     try {
       const found = await this.#findRelease();
       this.#pending = found;
       this.#set(
-        found !== undefined
-          ? {
-              current: this.#d.current.version,
-              kind: "available",
-              version: found.version,
-            }
-          : { current: this.#d.current.version, kind: "up-to-date", checkedAt: this.#at() },
+        found
+          ? { current, kind: "available", version: found.version }
+          : { current, kind: "up-to-date", checkedAt: this.#at() },
       );
-    } catch (error) {
-      if (manual) {
-        this.#set({
-          current: this.#d.current.version,
-          kind: "error",
-          message: error instanceof Error ? error.message : String(error),
-        });
-      } else if (this.#state.kind === "checking") {
-        this.#set({ current: this.#d.current.version, kind: "idle" });
-      }
+    } catch (e) {
+      if (manual) this.#set({ current, kind: "error", message: errStr(e) });
+      else if (this.#state.kind === "checking") this.#set({ current, kind: "idle" });
     } finally {
       this.#busy = false;
     }
@@ -157,59 +131,56 @@ export class Updater {
     signal?: AbortSignal,
     small = false,
   ): Promise<Response> {
-    const ms = this.#d.deadlineMs ?? DEADLINE_MS;
-    const deadline = new AbortController();
+    const [ms, dl] = [this.#d.deadlineMs ?? 30_000, new AbortController()];
     let timer: ReturnType<typeof setTimeout> | undefined;
     const arm = () => {
       clearTimeout(timer);
       timer = setTimeout(
-        () => deadline.abort(new Error(`GitHub did not answer in ${ms / 1000} seconds.`)),
+        () => dl.abort(new Error(`GitHub did not answer in ${ms / 1000} seconds.`)),
         ms,
       );
     };
     arm();
     let handedOver = false;
     try {
-      const response = await this.#d.fetch(url, {
+      const res = await this.#d.fetch(url, {
         headers: { "user-agent": "Cycle-updater", ...headers },
         redirect: "follow",
-        signal: AbortSignal.any(
-          signal === undefined ? [deadline.signal] : [deadline.signal, signal],
-        ),
+        signal: AbortSignal.any(signal ? [dl.signal, signal] : [dl.signal]),
       });
-      if (response.status === 403 || response.status === 429)
+      if (res.status === 403 || res.status === 429)
         throw new Limited("GitHub is limiting requests from this network. Try again in a while.");
       if (small) {
-        const body = [204, 205, 304].includes(response.status)
-          ? null
-          : await response.arrayBuffer();
-        return new Response(body, { status: response.status, headers: response.headers });
+        const body = [204, 205, 304].includes(res.status) ? null : await res.arrayBuffer();
+        return new Response(body, { status: res.status, headers: res.headers });
       }
-      if (response.body === null) return response;
-      const reader = response.body.getReader();
-      const watched = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          arm();
-          try {
-            const { done, value } = await reader.read();
-            if (done) {
-              clearTimeout(timer);
-              controller.close();
-            } else controller.enqueue(value);
-          } catch (error) {
-            clearTimeout(timer);
-            controller.error(deadline.signal.aborted ? deadline.signal.reason : error);
-          }
-        },
-        cancel(reason) {
-          clearTimeout(timer);
-          return reader.cancel(reason);
-        },
-      });
+      if (!res.body) return res;
+      const reader = res.body.getReader();
       handedOver = true;
-      return new Response(watched, { status: response.status, headers: response.headers });
-    } catch (error) {
-      throw deadline.signal.aborted ? deadline.signal.reason : error;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(ctrl) {
+            arm();
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                clearTimeout(timer);
+                ctrl.close();
+              } else ctrl.enqueue(value);
+            } catch (e) {
+              clearTimeout(timer);
+              ctrl.error(dl.signal.aborted ? dl.signal.reason : e);
+            }
+          },
+          cancel(r) {
+            clearTimeout(timer);
+            return reader.cancel(r);
+          },
+        }),
+        { status: res.status, headers: res.headers },
+      );
+    } catch (e) {
+      throw dl.signal.aborted ? dl.signal.reason : e;
     } finally {
       if (!handedOver) clearTimeout(timer);
     }
@@ -217,43 +188,43 @@ export class Updater {
 
   async #findRelease(): Promise<Pending | undefined> {
     const api = this.#d.apiBase ?? "https://api.github.com";
-    const response = await this.#get(
+    const hdr = {
+      accept: "application/vnd.github+json",
+      ...(this.#etag ? { "if-none-match": this.#etag } : {}),
+    };
+    const res = await this.#get(
       `${api}/repos/${this.#d.repo}/releases?per_page=20`,
-      {
-        accept: "application/vnd.github+json",
-        ...(this.#etag !== undefined ? { "if-none-match": this.#etag } : {}),
-      },
+      hdr,
       undefined,
       true,
     );
-    if (response.status !== 304) {
-      if (!response.ok) throw new Error(`GitHub answered ${response.status}.`);
-      this.#etag = response.headers.get("etag") ?? undefined;
-      this.#candidate = this.#choose(await response.json());
+    if (res.status !== 304) {
+      if (!res.ok) throw new Error(`GitHub answered ${res.status}.`);
+      this.#etag = res.headers.get("etag") ?? undefined;
+      this.#candidate = this.#choose(await res.json());
     }
-    const candidate = this.#candidate;
-    if (candidate === undefined) return undefined;
-    if (this.#pending?.version === candidate.version) return this.#pending;
-    return this.#resolve(candidate);
+    if (!this.#candidate) return undefined;
+    return this.#pending?.version === this.#candidate.version
+      ? this.#pending
+      : this.#resolve(this.#candidate);
   }
 
   #choose(releases: unknown): Candidate | undefined {
     if (!Array.isArray(releases)) throw new Error("GitHub's release list is not a list.");
-    const wanted = manifestName(this.#d.current.platform, this.#d.current.arch);
+    const wanted = R.manifestName(this.#d.current.platform, this.#d.current.arch);
     let best: Candidate | undefined;
-    for (const release of releases as Record<string, unknown>[]) {
-      const tag = release.tag_name;
-      if (release.draft === true || typeof tag !== "string" || !tag.startsWith("v")) continue;
-      const version = tag.slice(1);
-      if (version.includes("-")) continue;
-      if (!parseVersion(version) || !isNewer(version, this.#d.current.version)) continue;
-      if (best !== undefined && !isNewer(version, best.version)) continue;
+    for (const r of releases as Record<string, unknown>[]) {
+      const tag = r.tag_name;
+      if (r.draft === true || typeof tag !== "string" || !tag.startsWith("v")) continue;
+      const ver = tag.slice(1);
+      if (ver.includes("-") || !R.parseVersion(ver) || !R.isNewer(ver, this.#d.current.version))
+        continue;
+      if (best && !R.isNewer(ver, best.version)) continue;
       const assets = new Map<string, string>();
-      for (const asset of (release.assets as Record<string, unknown>[] | undefined) ?? []) {
-        if (typeof asset.name === "string" && typeof asset.browser_download_url === "string")
-          assets.set(asset.name, asset.browser_download_url);
-      }
-      if (assets.has(wanted)) best = { tag, version, assets };
+      for (const a of (r.assets as Record<string, unknown>[] | undefined) ?? [])
+        if (typeof a.name === "string" && typeof a.browser_download_url === "string")
+          assets.set(a.name, a.browser_download_url);
+      if (assets.has(wanted)) best = { tag, version: ver, assets };
     }
     return best;
   }
@@ -264,48 +235,44 @@ export class Updater {
     return url;
   }
 
-  async #resolve(candidate: Candidate): Promise<Pending> {
+  async #resolve(c: Candidate): Promise<Pending> {
     const { platform, arch } = this.#d.current;
-    const manifestUrl = this.#allowed(candidate.assets.get(manifestName(platform, arch)) ?? "");
-    const response = await this.#get(manifestUrl, {}, undefined, true);
-    if (!response.ok)
-      throw new Error(`The release's manifest could not be read (${response.status}).`);
-    const manifest = parseManifest(await response.text());
-    if (
-      manifest.version !== candidate.version ||
-      manifest.platform !== platform ||
-      manifest.arch !== arch
-    )
+    const res = await this.#get(
+      this.#allowed(c.assets.get(R.manifestName(platform, arch)) ?? ""),
+      {},
+      undefined,
+      true,
+    );
+    if (!res.ok) throw new Error(`The release's manifest could not be read (${res.status}).`);
+    const manifest = R.parseManifest(await res.text());
+    if (manifest.version !== c.version || manifest.platform !== platform || manifest.arch !== arch)
       throw new Error("The release's manifest is not for this release and platform.");
-    const archiveUrl = candidate.assets.get(manifest.file);
-    if (archiveUrl === undefined) throw new Error(`The release has no ${manifest.file}.`);
+    const archiveUrl = c.assets.get(manifest.file);
+    if (!archiveUrl) throw new Error(`The release has no ${manifest.file}.`);
     let packUrl: string | undefined;
-    if (manifest.pack !== undefined) {
-      const url = candidate.assets.get(manifest.pack.file);
+    if (manifest.pack) {
+      const u = c.assets.get(manifest.pack.file);
       try {
-        if (url === undefined) throw new Error(`The release has no ${manifest.pack.file}.`);
-        packUrl = this.#allowed(url);
-      } catch (error) {
+        if (!u) throw new Error(`The release has no ${manifest.pack.file}.`);
+        packUrl = this.#allowed(u);
+      } catch (e) {
         this.#d.log?.(
-          `The release's block pack is not usable (${(error as Error).message}); changed files are fetched whole.`,
+          `The release's block pack is not usable (${(e as Error).message}); changed files are fetched whole.`,
         );
       }
     }
-    return {
-      version: candidate.version,
-      manifest,
-      archiveUrl: this.#allowed(archiveUrl),
-      packUrl,
-    };
+    return { version: c.version, manifest, archiveUrl: this.#allowed(archiveUrl), packUrl };
   }
 
   async install(): Promise<void> {
     const pending = this.#pending;
     if (this.#d.disabled !== undefined) throw new Error(this.#d.disabled);
-    if (pending === undefined || this.#busy) throw new Error("There is no update to install.");
+    if (!pending || this.#busy) throw new Error("There is no update to install.");
     this.#busy = true;
-    const current = this.#d.current.version;
-    const staging = stagingOf(this.#d.appPath, pending.version);
+    const [current, staging] = [
+      this.#d.current.version,
+      stagingOf(this.#d.appPath, pending.version),
+    ];
     try {
       await this.#preflight();
       const newApp = await this.#obtain(pending, staging);
@@ -316,16 +283,11 @@ export class Updater {
         staging,
       });
       this.#d.quit();
-    } catch (error) {
+    } catch (e) {
       await rm(staging, { recursive: true, force: true }).catch(() => {});
       this.#installFailed = true;
-      this.#set({
-        current,
-        kind: "error",
-        message: error instanceof Error ? error.message : String(error),
-        version: pending.version,
-      });
-      throw error;
+      this.#set({ current, kind: "error", message: errStr(e), version: pending.version });
+      throw e;
     } finally {
       this.#busy = false;
     }
@@ -343,40 +305,34 @@ export class Updater {
       await this.#d.verifyBundle?.(newApp, this.#d.appPath);
       return newApp;
     };
-    if (manifest.treeProblem !== undefined)
+    if (manifest.treeProblem)
       log(
         `The release's file table is not usable (${manifest.treeProblem}); downloading it whole.`,
       );
-    if (manifest.packProblem !== undefined)
+    if (manifest.packProblem)
       log(
         `The release's block pack is not usable (${manifest.packProblem}); changed files are fetched whole.`,
       );
-    if (
-      manifest.tree !== undefined &&
-      this.#d.delta !== false &&
-      pending.archiveUrl !== undefined
-    ) {
+    if (manifest.tree && this.#d.delta !== false && pending.archiveUrl) {
       await fresh();
       try {
         return await check(
           await this.#byDifference(pending, pending.archiveUrl, manifest.tree, staging),
         );
-      } catch (error) {
-        if (error instanceof Limited || (error as NodeJS.ErrnoException)?.code === "ENOSPC")
-          throw error;
-        const reason = error instanceof Error ? error.message : String(error);
+      } catch (e) {
+        if (e instanceof Limited || (e as NodeJS.ErrnoException)?.code === "ENOSPC") throw e;
+        const r = errStr(e);
         log(
-          error instanceof DeltaDeclined
-            ? `Downloading the whole update: ${reason}.`
-            : `Updating by the difference failed (${reason}); downloading the whole update.`,
+          e instanceof DeltaDeclined
+            ? `Downloading the whole update: ${r}.`
+            : `Updating by the difference failed (${r}); downloading the whole update.`,
         );
       }
     }
     await fresh();
-    const zip = join(staging, "update.zip");
+    const [zip, unpacked] = [join(staging, "update.zip"), join(staging, "unpacked")];
     await this.#download(pending, zip);
     this.#set({ current: this.#d.current.version, kind: "installing", version: pending.version });
-    const unpacked = join(staging, "unpacked");
     await this.#d.extract(zip, unpacked);
     return check(join(unpacked, MAC_BUNDLE));
   }
@@ -384,12 +340,11 @@ export class Updater {
   async #byDifference(
     pending: Pending,
     archiveUrl: string,
-    tree: NonNullable<ReleaseManifest["tree"]>,
+    tree: NonNullable<R.ReleaseManifest["tree"]>,
     staging: string,
-  ): Promise<string> {
-    const current = this.#d.current.version;
-    const { version } = pending;
-    const progress = this.#progress(pending, "difference");
+  ) {
+    const [current, { version }] = [this.#d.current.version, pending];
+    const prog = this.#progress(pending, "difference");
     this.#set({ current, kind: "installing", version });
     const done = await assembleDelta({
       installed: this.#d.appPath,
@@ -398,12 +353,12 @@ export class Updater {
       archiveSize: pending.manifest.size,
       tree,
       pack:
-        pending.manifest.pack !== undefined && pending.packUrl !== undefined
+        pending.manifest.pack && pending.packUrl
           ? { ...pending.manifest.pack, url: pending.packUrl }
           : undefined,
-      get: (url, headers, signal) => this.#get(url, headers, signal),
-      onPlan: (total) => progress(0, total, true),
-      onProgress: (received, total) => progress(received, total, false),
+      get: (u, h, s) => this.#get(u, h, s),
+      onPlan: (t) => prog(0, t, true),
+      onProgress: (r, t) => prog(r, t, false),
       log: this.#d.log,
     });
     this.#set({ current, kind: "installing", version });
@@ -416,7 +371,7 @@ export class Updater {
   #progress(pending: Pending, how: "difference" | "whole") {
     const current = this.#d.current.version;
     let announced = 0;
-    return (received: number, total: number, force: boolean): void => {
+    return (received: number, total: number, force: boolean) => {
       const now = this.#at();
       if (!force && now - announced < 250) return;
       announced = now;
@@ -441,36 +396,35 @@ export class Updater {
 
   async #download(pending: Pending, to: string): Promise<void> {
     const { manifest } = pending;
-    if (pending.archiveUrl === undefined) throw new Error("The update has no address.");
-    const response = await this.#get(pending.archiveUrl);
-    if (!response.ok || response.body === null)
-      throw new Error(`The update could not be downloaded (${response.status}).`);
+    if (!pending.archiveUrl) throw new Error("The update has no address.");
+    const res = await this.#get(pending.archiveUrl);
+    if (!res.ok || !res.body)
+      throw new Error(`The update could not be downloaded (${res.status}).`);
     const hash = createHash("sha256");
     let received = 0;
     const report = this.#progress(pending, "whole");
-    const emit = (force: boolean) => report(received, manifest.size, force);
-    emit(true);
+    report(0, manifest.size, true);
     await pipeline(
-      Readable.fromWeb(response.body as never),
-      async function* (source: AsyncIterable<Uint8Array>) {
-        for await (const chunk of source) {
-          received += chunk.length;
+      Readable.fromWeb(res.body as never),
+      async function* (src: AsyncIterable<Uint8Array>) {
+        for await (const c of src) {
+          received += c.length;
           if (received > manifest.size)
             throw new Error("The update is larger than its manifest says.");
-          hash.update(chunk);
-          emit(false);
-          yield chunk;
+          hash.update(c);
+          report(received, manifest.size, false);
+          yield c;
         }
       },
       createWriteStream(to),
     );
-    emit(true);
+    report(received, manifest.size, true);
     if (received !== manifest.size) throw new Error("The update arrived incomplete.");
     if (hash.digest("hex") !== manifest.sha256)
       throw new Error("The update does not match its checksum, so it was not installed.");
   }
 
-  async #checkBundle(newApp: string, manifest: ReleaseManifest): Promise<void> {
+  async #checkBundle(newApp: string, manifest: R.ReleaseManifest): Promise<void> {
     let info: Record<string, unknown>;
     try {
       info = JSON.parse(await readFile(join(newApp, "Contents/Resources/app", BUILD_FILE), "utf8"));
@@ -486,19 +440,16 @@ export class Updater {
   }
 }
 
-const _errorText = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
 export const teamOf = (listing: string): string | undefined => {
-  const match = /^TeamIdentifier=(\S+)$/m.exec(listing);
-  return match && match[1] !== "not" ? match[1] : undefined;
+  const m = /^TeamIdentifier=(\S+)$/m.exec(listing);
+  return m && m[1] !== "not" ? m[1] : undefined;
 };
 
 export const verifySameTeam =
   (codesign: (args: string[]) => Promise<string>) =>
   async (newApp: string, currentApp: string): Promise<void> => {
     const team = teamOf(await codesign(["-dv", "--verbose=4", currentApp]).catch(() => ""));
-    if (team === undefined) return;
+    if (!team) return;
     await codesign(["--verify", "--deep", "--strict", newApp]).catch(() => {
       throw new Error("The update's signature is not valid, so it was not installed.");
     });
@@ -509,10 +460,8 @@ export const verifySameTeam =
   };
 
 export const cleanStale = async (appPath: string): Promise<void> => {
-  const parent = dirname(appPath);
-  const prefix = `.${APP_NAME}-`;
-  for (const name of await readdir(parent).catch(() => [] as string[])) {
-    if (name.startsWith(`${prefix}update-`) || name === basename(oldOf(appPath)))
+  const [parent, old] = [dirname(appPath), basename(oldOf(appPath))];
+  for (const name of await readdir(parent).catch(() => [] as string[]))
+    if (name.startsWith(`.${APP_NAME}-update-`) || name === old)
       await rm(join(parent, name), { recursive: true, force: true }).catch(() => {});
-  }
 };

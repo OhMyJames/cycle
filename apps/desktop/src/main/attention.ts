@@ -8,101 +8,92 @@ export type AttentionDeps = NotificationHost & {
   enabled: () => { session: boolean; loop: boolean };
 };
 
-export const MAX_TITLE = 80;
+export const [MAX_TITLE, MERGE_AT] = [80, 3];
+const SUMMARY_KEY = "attention/summary";
+const shown = new BackgroundNotifications();
+let summarized = new Set<string>();
 
-export const MERGE_AT = 3;
-
-const folderOf = (cwd: string): string => cwd.split("/").filter(Boolean).at(-1) ?? cwd;
-
-const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
-
-const clip = (title: string): string =>
-  Array.from(title).length > MAX_TITLE
-    ? `${Array.from(title)
-        .slice(0, MAX_TITLE - 1)
-        .join("")}…`
-    : title;
-
-const isLoop = (notice: AttentionNotice): boolean => notice.session.origin?.kind === "loop";
-
-const nameOf = (notice: AttentionNotice): string => {
-  const line = oneLine(notice.session.title ?? "");
-  return line === "" ? folderOf(notice.session.cwd) : line;
+const folderOf = (cwd: string) => cwd.split("/").filter(Boolean).at(-1) ?? cwd;
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+const trunc = (s: string, max: number) => {
+  const cp = Array.from(s);
+  return cp.length > max ? `${cp.slice(0, max - 1).join("")}…` : s;
 };
+const clip = (title: string) => trunc(title, MAX_TITLE);
+const isLoop = (n: AttentionNotice) => n.session.origin?.kind === "loop";
+const nameOf = (n: AttentionNotice) => oneLine(n.session.title ?? "") || folderOf(n.session.cwd);
+const nonEmpty = (v: readonly (string | undefined)[]) => v.filter((p): p is string => !!p);
+const keyOf = (n: AttentionNotice) => `${n.locationId}/${n.session.sessionId}`;
 
 export const titleOf = (
-  notice: AttentionNotice,
-  t: Translator["t"] = (key) => key,
+  n: AttentionNotice,
+  t: Translator["t"] = (k) => k,
   withBranch = false,
 ): string => {
-  const origin = notice.session.origin;
-  if (origin?.kind === "loop") {
-    const role = origin.role === undefined ? undefined : t(`attention.role.${origin.role}`);
-    const parts = [origin.run, role].filter((p): p is string => p !== undefined && p !== "");
-    if (parts.length > 0) return clip(parts.join(" · "));
-    return clip(nameOf(notice));
+  const o = n.session.origin;
+  if (o?.kind === "loop") {
+    const parts = nonEmpty([o.run, o.role ? t(`attention.role.${o.role}`) : undefined]);
+    return clip(parts.length ? parts.join(" · ") : nameOf(n));
   }
-  const branch = notice.session.worktree?.branch;
-  const name = nameOf(notice);
-  if (withBranch && branch !== undefined && branch !== "") {
-    const suffix = ` · ${oneLine(branch)}`;
-    const room = Math.max(1, MAX_TITLE - Array.from(suffix).length);
-    return clip(
-      `${
-        Array.from(name).length > room
-          ? `${Array.from(name)
-              .slice(0, room - 1)
-              .join("")}…`
-          : name
-      }${suffix}`,
-    );
-  }
-  return clip(name);
+  const [name, branch] = [nameOf(n), n.session.worktree?.branch];
+  if (!withBranch || !branch) return clip(name);
+  const suffix = ` · ${oneLine(branch)}`;
+  return clip(`${trunc(name, Math.max(1, MAX_TITLE - Array.from(suffix).length))}${suffix}`);
 };
 
-const subtitleOf = (notice: AttentionNotice): string | undefined => {
-  const where = notice.locationId === "local" ? undefined : notice.locationName;
-  const project =
-    notice.session.origin?.kind === "loop" ? notice.session.origin.project : undefined;
-  const parts = [project, where].filter((p): p is string => p !== undefined && p !== "");
-  return parts.length > 0 ? parts.join(" · ") : undefined;
+const subtitleOf = (n: AttentionNotice): string | undefined => {
+  const parts = nonEmpty([
+    n.session.origin?.kind === "loop" ? n.session.origin.project : undefined,
+    n.locationId === "local" ? undefined : n.locationName,
+  ]);
+  return parts.length ? parts.join(" · ") : undefined;
 };
-
-const keyOf = (notice: AttentionNotice): string =>
-  `${notice.locationId}/${notice.session.sessionId}`;
-
-const shown = new BackgroundNotifications();
 
 export const notifyAttention = (deps: AttentionDeps): AttentionSink => ({
   notify: ({ notices }: AttentionRound) => {
-    const wanted = deps.enabled();
-    const list = notices.filter((n) => (isLoop(n) ? wanted.loop : wanted.session));
-    if (list.length === 0) return;
+    const w = deps.enabled();
+    const list = notices.filter((n) => (isLoop(n) ? w.loop : w.session));
+    if (!list.length) return;
     const t = deps.translator().t;
     if (list.length >= MERGE_AT) {
-      summarize(deps, list);
-      return;
-    }
-    const names = new Map<string, number>();
-    for (const n of list) names.set(nameOf(n), (names.get(nameOf(n)) ?? 0) + 1);
-    for (const notice of list) {
-      const subtitle = subtitleOf(notice);
+      const loops = list.filter(isLoop);
+      const target = loops.find((n) => n.session.origin?.project && n.session.origin.run);
+      for (const n of list) shown.dismiss(keyOf(n));
+      summarized = new Set(list.map(keyOf));
       shown.show(
         deps,
-        keyOf(notice),
+        SUMMARY_KEY,
         () => ({
-          title: titleOf(notice, t, !isLoop(notice) && (names.get(nameOf(notice)) ?? 0) > 1),
-          ...(subtitle !== undefined ? { subtitle } : {}),
-          body: t(`attention.${notice.kind}`),
+          title: t("attention.summary", { count: list.length }),
+          body: t("attention.summary.body"),
         }),
         () => {
+          const o = target?.session.origin;
+          if (loops.length * 2 > list.length && o?.project && o.run)
+            deps.emit({ type: "open-loop-ticket", projectKey: o.project, identifier: o.run });
+        },
+      );
+      return;
+    }
+    const counts = new Map<string, number>();
+    for (const n of list) counts.set(nameOf(n), (counts.get(nameOf(n)) ?? 0) + 1);
+    for (const n of list) {
+      const sub = subtitleOf(n);
+      shown.show(
+        deps,
+        keyOf(n),
+        () => ({
+          title: titleOf(n, t, !isLoop(n) && (counts.get(nameOf(n)) ?? 0) > 1),
+          ...(sub !== undefined ? { subtitle: sub } : {}),
+          body: t(`attention.${n.kind}`),
+        }),
+        () =>
           deps.emit({
             type: "focus-session",
-            locationId: notice.locationId,
-            sessionId: notice.session.sessionId,
-            ...(notice.kind === "needs-you" ? { focus: "pending-permission" as const } : {}),
-          });
-        },
+            locationId: n.locationId,
+            sessionId: n.session.sessionId,
+            ...(n.kind === "needs-you" ? { focus: "pending-permission" as const } : {}),
+          }),
       );
     }
   },
@@ -111,34 +102,8 @@ export const notifyAttention = (deps: AttentionDeps): AttentionSink => ({
       shown.dismiss(`${locationId}/${id}`);
       summarized.delete(`${locationId}/${id}`);
     }
-    if (summarized.size === 0) shown.dismiss(SUMMARY_KEY);
+    if (!summarized.size) shown.dismiss(SUMMARY_KEY);
   },
 });
-
-const summarize = (deps: AttentionDeps, list: AttentionNotice[]): void => {
-  const t = deps.translator().t;
-  const loops = list.filter(isLoop);
-  const mostlyLoop = loops.length * 2 > list.length;
-  const target = loops.find((n) => n.session.origin?.project && n.session.origin.run);
-  for (const n of list) shown.dismiss(keyOf(n));
-  summarized = new Set(list.map(keyOf));
-  shown.show(
-    deps,
-    SUMMARY_KEY,
-    () => ({
-      title: t("attention.summary", { count: list.length }),
-      body: t("attention.summary.body"),
-    }),
-    () => {
-      const origin = target?.session.origin;
-      if (mostlyLoop && origin?.project !== undefined && origin.run !== undefined)
-        deps.emit({ type: "open-loop-ticket", projectKey: origin.project, identifier: origin.run });
-    },
-  );
-};
-
-const SUMMARY_KEY = "attention/summary";
-
-let summarized = new Set<string>();
 
 export const heldNotifications = (): number => shown.size;

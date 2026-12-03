@@ -7,22 +7,14 @@ import { notify, type SessionState } from "./session.ts";
 import { goalUpdateOf } from "./tasks.ts";
 import { compactedUsage, type PlanUsage } from "./usage.ts";
 
-/** What these messages need of the adapter beyond the session: no more, so this does not reach into the lifecycle. */
 export type AsideHost = {
   readonly planUsage: PlanUsage;
   readonly models: readonly ModelInfo[] | undefined;
-  /** Background work changed: whether the process may be let go when idle is asked again. */
   scheduleIdle(session: SessionState): void;
 };
 
-// What a process says outside a turn's own conversation, told as the session's: the account's limits, a suggestion of
-// what to say next, the goal, the background tasks and sub-agents, the commands, a retry, the mode it changed itself,
-// a compaction. These can come between turns.
-
-/** What the person may say next, after a turn (`PROMPT_SUGGESTION_UPDATE` of `@cycle/protocol`, CYCL-225). */
 const PROMPT_SUGGESTION_UPDATE = "_cycle/prompt_suggestion";
 
-/** Announces the commands, unless they are the ones the clients were last told: a process that starts again has the same ones. */
 export const announceCommands = async (
   client: AgentContext,
   session: SessionState,
@@ -32,11 +24,9 @@ export const announceCommands = async (
   const key = JSON.stringify((update as { availableCommands: unknown }).availableCommands);
   if (key === session.commandsKey) return;
   await notify(client, session.id, update);
-  // Only once it was sent: a list that did not get there is said again.
   session.commandsKey = key;
 };
 
-/** Announces live config options (discovered models & per-model effort levels) whenever they change. */
 export const announceConfigOptions = async (
   client: AgentContext,
   session: SessionState,
@@ -74,7 +64,6 @@ const commandsUpdate = (commands: readonly SlashCommand[]): SessionUpdate => {
   return { sessionUpdate: "available_commands_update", availableCommands } as SessionUpdate;
 };
 
-/** The SDK's `api_retry`, as the notice that says the request is being tried again (docs/protocol.md §8). */
 const retryNotice = (m: Record<string, unknown>): SessionUpdate =>
   formatRetryNotice({
     attempt: m.attempt,
@@ -83,10 +72,6 @@ const retryNotice = (m: Record<string, unknown>): SessionUpdate =>
     status: m.error_status,
   });
 
-/**
- * What a process says that is not part of a turn: the mode it changed itself (a plan approved),
- * a compaction, a new list of commands. These are the session's, and can come between turns.
- */
 export const aside = async (
   lifecycle: AsideHost,
   client: AgentContext,
@@ -101,8 +86,6 @@ export const aside = async (
     );
     return;
   }
-  // What the person may say next (CYCL-225): the turn that just ended's, so not once another has begun, and only when
-  // the last prompt asked for one (a process may still make one it was asked for before being told otherwise).
   if ((message as { type: string }).type === "prompt_suggestion") {
     const suggestion = (message as { suggestion?: unknown }).suggestion;
     if (
@@ -117,7 +100,6 @@ export const aside = async (
       } as unknown as SessionUpdate);
     return;
   }
-  // The goal the user set with /goal: told whole after each check (docs/protocol.md §9).
   if ((message as { type: string }).type === "active_goal") {
     const update = goalUpdateOf(message);
     if (update !== undefined) await notify(client, session.id, update);
@@ -136,7 +118,6 @@ export const aside = async (
     const update = session.subagents.update(m);
     if (update !== undefined) {
       lifecycle.scheduleIdle(session);
-      // A sub-agent that ended: what it left running ends first, as its own (docs/protocol.md §9).
       const sub = update as { sessionId: string; state?: { state?: string } };
       if (sub.state?.state === "idle")
         for (const call of session.transcripts.end(sub.sessionId))
@@ -152,7 +133,6 @@ export const aside = async (
   } else if (m.subtype === "commands_changed") {
     await announceCommands(client, session, m.commands as SlashCommand[]);
   } else if (m.subtype === "api_retry") {
-    // Claude tries the request again by itself: a state for the person to see, not a failure (docs/protocol.md §8).
     await notify(client, session.id, retryNotice(m));
   } else if (m.subtype === "status") {
     const mode = m.permissionMode as PermissionMode | undefined;
@@ -195,11 +175,8 @@ export const aside = async (
       }
     }
   } else if (m.subtype === "compact_boundary") {
-    // What the context holds now that it was made smaller. Without `post_tokens` nothing is known
-    // until the next model call: the last usage stays, and clients know it is from before (protocol §8).
     const post = (m.compact_metadata as { post_tokens?: unknown } | undefined)?.post_tokens;
     if (typeof post !== "number" || !Number.isFinite(post) || post < 0) return;
-    // Held while the compaction runs: one that then fails left the context as it was.
     if (session.compaction !== undefined) session.compacted = post;
     else {
       session.turn?.translator.compacted(post);

@@ -5,48 +5,44 @@ export type Spawned = {
   kill(): void;
 };
 
-export type Spawn = (
-  command: string[],
-  options: { cwd: string; env: Record<string, string> },
-) => Spawned;
+export type Spawn = (cmd: string[], opts: { cwd: string; env: Record<string, string> }) => Spawned;
 
-export const bunSpawn: Spawn = (command, options) => {
-  const proc = Bun.spawn(command, {
-    cwd: options.cwd,
-    env: options.env,
+export const bunSpawn: Spawn = (cmd, opts) => {
+  const p = Bun.spawn(cmd, {
+    cwd: opts.cwd,
+    env: opts.env,
     stdin: "pipe",
     stdout: "pipe",
     stderr: "ignore",
   });
+  const write = (d: string) => {
+    p.stdin.write(d);
+    p.stdin.flush();
+  };
   return {
-    stdin: {
-      write: (data) => {
-        proc.stdin.write(data);
-        proc.stdin.flush();
-      },
-      end: () => {
-        proc.stdin.end();
-      },
-    },
-    stdout: proc.stdout,
-    exited: proc.exited,
-    kill: () => proc.kill(),
+    stdin: { write, end: () => p.stdin.end() },
+    stdout: p.stdout,
+    exited: p.exited,
+    kill: () => p.kill(),
   };
 };
 
 type Message = { id?: string | number | null; method?: string };
+type Id = string | number;
+type Waiter = { id: Id; resolve: (message: unknown) => void };
 
 const json = (status: number, body: unknown): Response =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const rpcErr = (id: Id | null, code: number, message: string) => ({
+  jsonrpc: "2.0",
+  id,
+  error: { code, message },
+});
+const sseFrame = (msg: unknown) =>
+  new TextEncoder().encode(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
 
 const MAX_LINE = 16 * 1024 * 1024;
 const MAX_WAITING = 256;
-
-type Id = string | number;
-type Waiter = { id: Id; resolve: (message: unknown) => void };
 
 export class StdioBridge {
   readonly #process: Spawned;
@@ -63,21 +59,19 @@ export class StdioBridge {
     this.#process = process;
     let answered = false;
     this.ended = (async () => {
-      const decoder = new TextDecoder();
-      let buffer = "";
+      const dec = new TextDecoder();
+      let buf = "";
       try {
         for await (const chunk of process.stdout) {
-          buffer += decoder.decode(chunk, { stream: true });
-          if (buffer.length > MAX_LINE && !buffer.includes("\n")) break;
-          let newline = buffer.indexOf("\n");
-          while (newline >= 0) {
-            const line = buffer.slice(0, newline).trim();
-            buffer = buffer.slice(newline + 1);
+          buf += dec.decode(chunk, { stream: true });
+          if (buf.length > MAX_LINE && !buf.includes("\n")) break;
+          for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
             if (line !== "") {
               answered = true;
               this.#received(line);
             }
-            newline = buffer.indexOf("\n");
           }
         }
       } catch {}
@@ -88,63 +82,55 @@ export class StdioBridge {
   }
 
   #received(line: string): void {
-    let message: unknown;
+    let msg: unknown;
     try {
-      message = JSON.parse(line);
+      msg = JSON.parse(line);
     } catch {
       return;
     }
-    const m = message as Message;
+    const m = msg as Message;
     if (m.method === undefined && m.id !== undefined && m.id !== null) {
       const key = String(m.id);
-      const waiter = this.#pending.get(key);
-      if (waiter === undefined) return;
-      this.#settle(key, waiter);
-      waiter.resolve({ ...(message as object), id: waiter.id });
+      const w = this.#pending.get(key);
+      if (w !== undefined) {
+        this.#settle(key, w);
+        w.resolve({ ...(msg as object), id: w.id });
+      }
       return;
     }
-    const event = new TextEncoder().encode(`event: message\ndata: ${JSON.stringify(message)}\n\n`);
     if (this.#streams.size === 0) {
-      this.#waiting.push(message);
+      this.#waiting.push(msg);
       if (this.#waiting.length > MAX_WAITING) this.#waiting.shift();
       return;
     }
-    for (const stream of this.#streams) stream.enqueue(event);
+    const ev = sseFrame(msg);
+    for (const s of this.#streams) s.enqueue(ev);
   }
 
-  #settle(key: string, waiter: Waiter): void {
+  #settle = (key: string, w: Waiter): void => {
     this.#pending.delete(key);
-    this.#sent.delete(JSON.stringify(waiter.id));
-  }
+    this.#sent.delete(JSON.stringify(w.id));
+  };
 
   #drop(ours: number): boolean {
     const key = String(ours);
-    const waiter = this.#pending.get(key);
-    if (waiter === undefined) return false;
-    this.#settle(key, waiter);
-    waiter.resolve({
-      jsonrpc: "2.0",
-      id: waiter.id,
-      error: { code: -32800, message: "Request cancelled" },
-    });
+    const w = this.#pending.get(key);
+    if (w === undefined) return false;
+    this.#settle(key, w);
+    w.resolve(rpcErr(w.id, -32800, "Request cancelled"));
     return true;
   }
 
   #end(): void {
     if (this.#ended) return;
     this.#ended = true;
-    for (const waiter of this.#pending.values()) {
-      waiter.resolve({
-        jsonrpc: "2.0",
-        id: waiter.id,
-        error: { code: -32603, message: "The connector stopped" },
-      });
-    }
+    for (const w of this.#pending.values())
+      w.resolve(rpcErr(w.id, -32603, "The connector stopped"));
     this.#pending.clear();
     this.#sent.clear();
-    for (const stream of this.#streams) {
+    for (const s of this.#streams) {
       try {
-        stream.close();
+        s.close();
       } catch {}
     }
     this.#streams.clear();
@@ -156,27 +142,21 @@ export class StdioBridge {
     this.#end();
   }
 
-  async handle(request: Request): Promise<Response> {
+  async handle(req: Request): Promise<Response> {
     if (this.#ended) return json(502, { error: "The connector stopped" });
-    if (request.method === "DELETE") {
+    if (req.method === "DELETE") {
       this.stop();
       return new Response(null, { status: 200 });
     }
-    if (request.method === "GET") {
-      if (!(request.headers.get("accept") ?? "").includes("text/event-stream")) {
+    if (req.method === "GET") {
+      if (!(req.headers.get("accept") ?? "").includes("text/event-stream"))
         return new Response(null, { status: 405 });
-      }
       let mine: ReadableStreamDefaultController<Uint8Array> | undefined;
       const stream = new ReadableStream<Uint8Array>({
-        start: (controller) => {
-          mine = controller;
-          this.#streams.add(controller);
-          const encoder = new TextEncoder();
-          for (const message of this.#waiting) {
-            controller.enqueue(
-              encoder.encode(`event: message\ndata: ${JSON.stringify(message)}\n\n`),
-            );
-          }
+        start: (c) => {
+          mine = c;
+          this.#streams.add(c);
+          for (const msg of this.#waiting) c.enqueue(sseFrame(msg));
           this.#waiting = [];
         },
         cancel: () => {
@@ -188,52 +168,40 @@ export class StdioBridge {
         headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
       });
     }
-    if (request.method !== "POST") return new Response(null, { status: 405 });
+    if (req.method !== "POST") return new Response(null, { status: 405 });
     let body: unknown;
     try {
-      body = await request.json();
+      body = await req.json();
     } catch {
-      return json(400, {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error" },
-      });
+      return json(400, rpcErr(null, -32700, "Parse error"));
     }
     if (this.#ended) return json(502, { error: "The connector stopped" });
     const batch = Array.isArray(body);
-    const messages = (batch ? body : [body]) as Message[];
     const replies: Promise<unknown>[] = [];
     const asked: number[] = [];
-    for (const message of messages) {
-      if (typeof message !== "object" || message === null) continue;
-      let sent: unknown = message;
-      if (message.method !== undefined && message.id !== undefined && message.id !== null) {
-        const id = message.id;
+    for (const msg of (batch ? body : [body]) as Message[]) {
+      if (typeof msg !== "object" || msg === null) continue;
+      let sent: unknown = msg;
+      if (msg.method !== undefined && msg.id !== undefined && msg.id !== null) {
+        const id = msg.id;
         const agentKey = JSON.stringify(id);
         if (this.#sent.has(agentKey)) {
-          replies.push(
-            Promise.resolve({
-              jsonrpc: "2.0",
-              id,
-              error: { code: -32600, message: "Request id already in use" },
-            }),
-          );
+          replies.push(Promise.resolve(rpcErr(id, -32600, "Request id already in use")));
           continue;
         }
         const ours = ++this.#next;
         this.#sent.set(agentKey, ours);
         asked.push(ours);
         replies.push(new Promise((resolve) => this.#pending.set(String(ours), { id, resolve })));
-        sent = { ...message, id: ours };
+        sent = { ...msg, id: ours };
       }
-      if (message.method === "notifications/cancelled") {
-        const params = (message as { params?: { requestId?: unknown } }).params;
-        const cancelled = params?.requestId;
-        if (cancelled === undefined) continue;
-        const ours = this.#sent.get(JSON.stringify(cancelled));
+      if (msg.method === "notifications/cancelled") {
+        const params = (msg as { params?: { requestId?: unknown } }).params;
+        if (params?.requestId === undefined) continue;
+        const ours = this.#sent.get(JSON.stringify(params.requestId));
         if (ours === undefined) continue;
         this.#drop(ours);
-        sent = { ...message, params: { ...params, requestId: ours } };
+        sent = { ...msg, params: { ...params, requestId: ours } };
       }
       this.#process.stdin.write(`${JSON.stringify(sent)}\n`);
     }
@@ -241,19 +209,22 @@ export class StdioBridge {
     const onAbort = () => {
       for (const ours of asked) {
         if (this.#drop(ours) && !this.#ended) {
-          this.#process.stdin.write(
-            `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: ours, reason: "The request was abandoned" } })}\n`,
-          );
+          const cancel = {
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            params: { requestId: ours, reason: "The request was abandoned" },
+          };
+          this.#process.stdin.write(`${JSON.stringify(cancel)}\n`);
         }
       }
     };
-    if (request.signal.aborted) onAbort();
-    else request.signal.addEventListener("abort", onAbort, { once: true });
+    if (req.signal.aborted) onAbort();
+    else req.signal.addEventListener("abort", onAbort, { once: true });
     try {
       const answers = await Promise.all(replies);
       return json(200, batch ? answers : answers[0]);
     } finally {
-      request.signal.removeEventListener("abort", onAbort);
+      req.signal.removeEventListener("abort", onAbort);
     }
   }
 }

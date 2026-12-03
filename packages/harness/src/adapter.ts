@@ -1,47 +1,27 @@
-import {
-  type AgentApp,
-  type AgentConnection,
-  type AgentContext,
-  methods,
-  ndJsonStream,
-  RequestError,
-  type SessionUpdate,
-  type Stream,
-} from "@agentclientprotocol/sdk/experimental/v2";
+import * as acp from "@agentclientprotocol/sdk/experimental/v2";
 import { META, PLAN_USAGE_UPDATE, type PlanWindow } from "@cycle/protocol";
-import type { AgentTarget } from "./agents.ts";
-
+import type { AgentTarget } from "./index.ts";
 export const readAdapterConfig = <T extends { env: Record<string, string> }>(
   raw: string | undefined = process.env.CYCLE_ADAPTER_CONFIG,
 ): T => {
-  if (raw === undefined) {
-    throw new Error("CYCLE_ADAPTER_CONFIG is not set");
-  }
+  if (raw === undefined) throw new Error("CYCLE_ADAPTER_CONFIG is not set");
   const parsed = JSON.parse(raw) as T | null;
-  if (!parsed || typeof parsed !== "object" || typeof parsed.env !== "object" || !parsed.env) {
+  if (!parsed || typeof parsed !== "object" || typeof parsed.env !== "object" || !parsed.env)
     throw new Error("CYCLE_ADAPTER_CONFIG must contain an explicit environment");
-  }
   return parsed;
 };
-
 export const serveAcpStdio = async (
-  app: { connect(stream: Stream): { readonly closed: Promise<void> } },
+  app: { connect(stream: acp.Stream): { readonly closed: Promise<void> } },
   options: { close?: () => void } = {},
 ): Promise<void> => {
-  const stream = ndJsonStream(
-    new WritableStream({
-      write: (chunk) => {
-        process.stdout.write(chunk);
-      },
-    }),
+  const stream = acp.ndJsonStream(
+    new WritableStream({ write: (c) => void process.stdout.write(c) }),
     new ReadableStream({
-      start(controller) {
-        process.stdin.on("data", (chunk) =>
-          controller.enqueue(
-            typeof chunk === "string" ? new TextEncoder().encode(chunk) : new Uint8Array(chunk),
-          ),
+      start(ctrl) {
+        process.stdin.on("data", (c) =>
+          ctrl.enqueue(typeof c === "string" ? new TextEncoder().encode(c) : new Uint8Array(c)),
         );
-        process.stdin.on("end", () => controller.close());
+        process.stdin.on("end", () => ctrl.close());
       },
     }),
   );
@@ -51,24 +31,19 @@ export const serveAcpStdio = async (
     options.close?.();
   }
 };
-
-export const exitAfterFlush = (code = 1, delayMs = 200): void => {
-  setTimeout(() => process.exit(code), delayMs);
-};
-
-export type InProcessAdapterInstance = {
-  app: AgentApp;
-  close?: () => void;
-};
-
+export const exitAfterFlush = (code = 1, delayMs = 200): void =>
+  void setTimeout(() => process.exit(code), delayMs);
+export type InProcessAdapterInstance = { app: acp.AgentApp; close?: () => void };
 export const connectInProcessAdapter = async (
   create: (onFatalExit: () => void) => InProcessAdapterInstance | Promise<InProcessAdapterInstance>,
   flushMs = 200,
 ): Promise<AgentTarget> => {
-  const connections = new Set<AgentConnection>();
-  let closed = false;
-  let exitTimer: ReturnType<typeof setTimeout> | undefined;
-  let adapter: InProcessAdapterInstance | undefined;
+  const conns = new Set<acp.AgentConnection>();
+  let [closed, exitTimer, adapter] = [
+    false,
+    undefined as ReturnType<typeof setTimeout> | undefined,
+    undefined as InProcessAdapterInstance | undefined,
+  ];
   const shutdown = () => {
     if (closed) return;
     closed = true;
@@ -76,41 +51,26 @@ export const connectInProcessAdapter = async (
     try {
       adapter?.close?.();
     } finally {
-      for (const conn of connections) conn.close();
-      connections.clear();
+      for (const c of conns) c.close();
+      conns.clear();
     }
   };
-  const onFatalExit = () => {
-    if (closed || exitTimer !== undefined) return;
-    exitTimer = setTimeout(shutdown, flushMs);
-    exitTimer.unref?.();
-  };
-  adapter = await create(onFatalExit);
-  adapter.app.onConnect((conn) => {
-    if (closed) {
-      conn.close();
-      return;
-    }
-    connections.add(conn);
-    void conn.closed.finally(() => connections.delete(conn));
+  adapter = await create(() => {
+    if (!closed && exitTimer === undefined)
+      exitTimer = setTimeout(shutdown, flushMs).unref?.() ?? exitTimer;
   });
-  return {
-    target: adapter.app,
-    kill: shutdown,
-  };
+  adapter.app.onConnect((c) => {
+    if (closed) return c.close();
+    conns.add(c);
+    void c.closed.finally(() => conns.delete(c));
+  });
+  return { target: adapter.app, kill: shutdown };
 };
-
 export const assertNoReplayFrom = (replayFrom: unknown): void => {
-  if (replayFrom !== undefined && replayFrom !== null) {
-    throw new RequestError(-32602, "This agent does not replay history", { replayFrom });
-  }
+  if (replayFrom !== undefined && replayFrom !== null)
+    throw new acp.RequestError(-32602, "This agent does not replay history", { replayFrom });
 };
-
-export type FormSpec = {
-  message: string;
-  requestedSchema: unknown;
-};
-
+export type FormSpec = { message: string; requestedSchema: unknown };
 export type FormAnswer =
   | {
       action: "accept" | "decline" | "cancel";
@@ -118,87 +78,73 @@ export type FormAnswer =
     }
   | "unavailable"
   | "aborted";
-
 export const askForm = async (
-  client: AgentContext | undefined,
+  client: acp.AgentContext | undefined,
   sessionId: string | undefined,
   canElicit: boolean | (() => boolean),
   form: FormSpec,
   signal: AbortSignal | undefined,
 ): Promise<FormAnswer> => {
-  const allowed = typeof canElicit === "function" ? canElicit() : canElicit;
-  if (!allowed || !client || !sessionId || !signal) return "unavailable";
+  if (
+    !(typeof canElicit === "function" ? canElicit() : canElicit) ||
+    !client ||
+    !sessionId ||
+    !signal
+  )
+    return "unavailable";
   if (signal.aborted) return "aborted";
   let forget = () => {};
-  const aborted = new Promise<"aborted">((resolve) => {
-    if (signal.aborted) {
-      resolve("aborted");
-      return;
-    }
-    const onAbort = () => resolve("aborted");
-    signal.addEventListener("abort", onAbort, { once: true });
-    forget = () => signal.removeEventListener("abort", onAbort);
+  const aborted = new Promise<"aborted">((res) => {
+    const fn = () => res("aborted");
+    signal.addEventListener("abort", fn, { once: true });
+    forget = () => signal.removeEventListener("abort", fn);
   });
-  type WireFormResponse = {
+  type Wire = {
     action: "accept" | "decline" | "cancel";
-    content?: Record<string, unknown> | null | undefined;
-    _meta?: Record<string, unknown> | null | undefined;
+    content?: Record<string, unknown> | null;
+    _meta?: Record<string, unknown> | null;
   };
-  const answer = client
-    .request(methods.client.elicitation.create, { sessionId, mode: "form", ...form } as never, {
+  const req = client
+    .request(acp.methods.client.elicitation.create, { sessionId, mode: "form", ...form } as never, {
       cancellationSignal: signal,
       stopWaitingOnCancel: true,
     })
-    .then(
-      (r) => r as unknown as WireFormResponse | null,
-      () => "failed" as const,
-    );
-  const response = await Promise.race([answer, aborted]).finally(forget);
-  if (response === "aborted") return "aborted";
-  if (response === "failed") return signal.aborted ? "aborted" : "unavailable";
-  if (typeof response !== "object" || response === null) return "unavailable";
-  if (response._meta?.[META.noClient] === true) return "unavailable";
-  return { action: response.action, content: response.content };
+    .then((r) => r as unknown as Wire | null)
+    .catch(() => "failed" as const);
+  const res = await Promise.race([req, aborted]).finally(forget);
+  if (res === "aborted") return "aborted";
+  if (res === "failed") return signal.aborted ? "aborted" : "unavailable";
+  return typeof res !== "object" || res === null || res._meta?.[META.noClient] === true
+    ? "unavailable"
+    : { action: res.action, content: res.content };
 };
-
 export const retryNotice = (fields: {
   attempt?: unknown;
   maxRetries?: unknown;
   delayMs?: unknown;
   status?: unknown;
-}): SessionUpdate => {
-  const num = (value: unknown) =>
-    typeof value === "number" && Number.isFinite(value) ? value : undefined;
-  const attempt = num(fields.attempt);
-  const maxRetries = num(fields.maxRetries);
-  const delayMs = num(fields.delayMs);
-  const status = num(fields.status);
+}): acp.SessionUpdate => {
+  const meta: Record<string, number> = {};
+  for (const k of ["attempt", "maxRetries", "delayMs", "status"] as const)
+    if (typeof fields[k] === "number" && Number.isFinite(fields[k])) meta[k] = fields[k];
+  const title =
+    meta.attempt !== undefined && meta.maxRetries !== undefined
+      ? `Retrying the request (attempt ${meta.attempt} of ${meta.maxRetries})`
+      : "Retrying the request";
   return {
     sessionUpdate: "notice",
     severity: "info",
-    title:
-      attempt !== undefined && maxRetries !== undefined
-        ? `Retrying the request (attempt ${attempt} of ${maxRetries})`
-        : "Retrying the request",
-    _meta: {
-      [META.retry]: {
-        ...(attempt !== undefined ? { attempt } : {}),
-        ...(maxRetries !== undefined ? { maxRetries } : {}),
-        ...(delayMs !== undefined ? { delayMs } : {}),
-        ...(status !== undefined ? { status } : {}),
-      },
-    },
-  } as SessionUpdate;
+    title,
+    _meta: { [META.retry]: meta },
+  } as acp.SessionUpdate;
 };
-
 export class PlanUsageNotifier {
   #key: string | undefined;
-
   async emit(
     windows: readonly PlanWindow[],
-    send: (update: SessionUpdate) => Promise<void> | void,
+    send: (u: acp.SessionUpdate) => Promise<void> | void,
   ): Promise<void> {
-    if (windows.length === 0) return;
+    if (!windows.length) return;
     const key = JSON.stringify(windows);
     if (key === this.#key) return;
     this.#key = key;
@@ -207,45 +153,33 @@ export class PlanUsageNotifier {
         sessionUpdate: PLAN_USAGE_UPDATE,
         windows,
         at: Date.now(),
-      } as unknown as SessionUpdate);
+      } as unknown as acp.SessionUpdate);
     } catch {
       if (this.#key === key) this.#key = undefined;
     }
   }
 }
-
 export const MAX_PATCH = 100_000;
-
-const codePointCount = (text: string): number => {
-  let n = 0;
-  for (const _ of text) n++;
-  return n;
-};
-
+const cpLen = (t: string) => [...t].length;
 export const outputTail = (text: string, limit = MAX_PATCH): string => {
   if (text.length <= limit) return text;
   let cut = text.length - limit;
-  const code = text.charCodeAt(cut);
-  if (code >= 0xdc00 && code <= 0xdfff) cut++;
-  return `… ${codePointCount(text.slice(0, cut))} earlier characters not shown\n${text.slice(cut)}`;
+  if (text.charCodeAt(cut) >= 0xdc00 && text.charCodeAt(cut) <= 0xdfff) cut++;
+  return `… ${cpLen(text.slice(0, cut))} earlier characters not shown\n${text.slice(cut)}`;
 };
-
 export const outputHead = (text: string, limit = MAX_PATCH): string => {
   if (text.length <= limit) return text;
   let end = limit;
-  const code = text.charCodeAt(end - 1);
-  if (code >= 0xd800 && code <= 0xdbff) end--;
-  return `${text.slice(0, end)}\n… ${codePointCount(text.slice(end))} more characters not shown`;
+  if (text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end--;
+  return `${text.slice(0, end)}\n… ${cpLen(text.slice(end))} more characters not shown`;
 };
-
-const splitLines = (text: string): string[] => {
-  if (text === "") return [];
-  const normalized = text.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
-  if (normalized.endsWith("\n")) lines.pop();
+const splitLines = (t: string): string[] => {
+  if (!t) return [];
+  const norm = t.replace(/\r\n/g, "\n");
+  const lines = norm.split("\n");
+  if (norm.endsWith("\n")) lines.pop();
   return lines;
 };
-
 export type UnifiedDiffResult = {
   block: {
     type: "diff";
@@ -256,114 +190,81 @@ export type UnifiedDiffResult = {
   deletions: number;
   created: boolean;
 };
-
 export const gitPatchFromTexts = (
   path: string,
   oldText: string | null | undefined,
   newText: string,
   maxPatchBytes = MAX_PATCH,
 ): UnifiedDiffResult => {
-  const created = oldText === null || oldText === undefined;
+  const created = oldText == null;
   const at = path.startsWith("/") ? path : `/${path}`;
-  const header = [
-    `diff --git a${at} b${at}`,
-    created ? "--- /dev/null" : `--- a${at}`,
-    `+++ b${at}`,
-  ].join("\n");
-
-  const newLines = splitLines(newText);
-  if (created) {
-    const additions = newLines.length;
-    const body =
-      additions > 0
-        ? `${header}\n@@ -0,0 +1,${additions} @@\n${newLines.map((l) => `+${l}`).join("\n")}\n`
-        : `${header}\n`;
-    return {
-      block: {
-        type: "diff",
-        changes: [{ operation: "add", path }],
-        patch: body.length <= maxPatchBytes ? { format: "git_patch", text: body } : null,
-      },
-      additions,
-      deletions: 0,
-      created: true,
-    };
-  }
-
-  const oldLines = splitLines(oldText);
-  let prefix = 0;
-  const minLen = Math.min(oldLines.length, newLines.length);
-  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
-    prefix += 1;
-  }
-  let suffix = 0;
-  while (
-    suffix < oldLines.length - prefix &&
-    suffix < newLines.length - prefix &&
-    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
-  ) {
-    suffix += 1;
-  }
-
-  const oldMid = oldLines.slice(prefix, oldLines.length - suffix);
-  const newMid = newLines.slice(prefix, newLines.length - suffix);
-  const deletions = oldMid.length;
-  const additions = newMid.length;
-
-  if (deletions === 0 && additions === 0) {
-    return {
-      block: {
-        type: "diff",
-        changes: [{ operation: "modify", path }],
-        patch: null,
-      },
-      additions: 0,
-      deletions: 0,
-      created: false,
-    };
-  }
-
-  const ctxBefore = Math.min(3, prefix);
-  const ctxAfter = Math.min(3, suffix);
-  const oldStart = prefix - ctxBefore + 1;
-  const newStart = prefix - ctxBefore + 1;
-  const oldCount = ctxBefore + deletions + ctxAfter;
-  const newCount = ctxBefore + additions + ctxAfter;
-  const hunkLines = [
-    ...oldLines.slice(prefix - ctxBefore, prefix).map((l) => ` ${l}`),
-    ...oldMid.map((l) => `-${l}`),
-    ...newMid.map((l) => `+${l}`),
-    ...oldLines
-      .slice(oldLines.length - suffix, oldLines.length - suffix + ctxAfter)
-      .map((l) => ` ${l}`),
-  ];
-  const body = `${header}\n@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${hunkLines.join("\n")}\n`;
-  return {
+  const header = `diff --git a${at} b${at}\n${created ? "--- /dev/null" : `--- a${at}`}\n+++ b${at}`;
+  const out = (
+    operation: "add" | "modify",
+    body: string | null,
+    additions: number,
+    deletions: number,
+  ): UnifiedDiffResult => ({
     block: {
       type: "diff",
-      changes: [{ operation: "modify", path }],
-      patch: body.length <= maxPatchBytes ? { format: "git_patch", text: body } : null,
+      changes: [{ operation, path }],
+      patch:
+        body !== null && body.length <= maxPatchBytes ? { format: "git_patch", text: body } : null,
     },
     additions,
     deletions,
-    created: false,
-  };
+    created,
+  });
+  const newLines = splitLines(newText);
+  if (created) {
+    const n = newLines.length;
+    const body =
+      n > 0
+        ? `${header}\n@@ -0,0 +1,${n} @@\n${newLines.map((l) => `+${l}`).join("\n")}\n`
+        : `${header}\n`;
+    return out("add", body, n, 0);
+  }
+  const oldLines = splitLines(oldText);
+  let [p, s] = [0, 0];
+  while (p < oldLines.length && p < newLines.length && oldLines[p] === newLines[p]) p++;
+  while (
+    s < oldLines.length - p &&
+    s < newLines.length - p &&
+    oldLines[oldLines.length - 1 - s] === newLines[newLines.length - 1 - s]
+  )
+    s++;
+  const [oldMid, newMid] = [
+    oldLines.slice(p, oldLines.length - s),
+    newLines.slice(p, newLines.length - s),
+  ];
+  if (!oldMid.length && !newMid.length) return out("modify", null, 0, 0);
+  const [before, after] = [Math.min(3, p), Math.min(3, s)];
+  const start = p - before + 1;
+  const hunk = [
+    ...oldLines.slice(p - before, p).map((l) => ` ${l}`),
+    ...oldMid.map((l) => `-${l}`),
+    ...newMid.map((l) => `+${l}`),
+    ...oldLines.slice(oldLines.length - s, oldLines.length - s + after).map((l) => ` ${l}`),
+  ].join("\n");
+  return out(
+    "modify",
+    `${header}\n@@ -${start},${before + oldMid.length + after} +${start},${before + newMid.length + after} @@\n${hunk}\n`,
+    newMid.length,
+    oldMid.length,
+  );
 };
-
 export const mcpToolTitle = (
   toolName: string,
   servers: readonly string[] = [],
 ): string | undefined => {
   if (!toolName.startsWith("mcp__")) return undefined;
   const known = servers
-    .map((server) => ({ server, as: server.replace(/[^a-zA-Z0-9_-]/g, "_") }))
+    .map((s) => ({ server: s, as: s.replace(/[^a-zA-Z0-9_-]/g, "_") }))
     .sort((a, b) => b.as.length - a.as.length)
     .find(
       ({ as }) => toolName.startsWith(`mcp__${as}__`) && toolName.length > `mcp__${as}__`.length,
     );
-  if (known !== undefined) {
-    return `${known.server} · ${toolName.slice(`mcp__${known.as}__`.length)}`;
-  }
+  if (known) return `${known.server} · ${toolName.slice(`mcp__${known.as}__`.length)}`;
   const mcp = /^mcp__(.+?)__(.+)$/.exec(toolName);
-  return mcp !== null ? `${mcp[1]} · ${mcp[2]}` : undefined;
+  return mcp ? `${mcp[1]} · ${mcp[2]}` : undefined;
 };

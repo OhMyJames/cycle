@@ -1,28 +1,13 @@
 import { createHash } from "node:crypto";
 import { constants, createReadStream, existsSync } from "node:fs";
-import {
-  chmod,
-  copyFile,
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import * as fsp from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import {
-  blobName,
-  channelBaseUrl,
-  type DaemonManifest,
-  daemonManifestName,
-  daemonSignatureName,
-  parseDaemonManifest,
-  protocolMajor,
-} from "./channel.ts";
+import * as ch from "./channel.ts";
+import type { Paths } from "./config.ts";
 import type { Logger } from "./logger.ts";
+import { startDetached } from "./proxy.ts";
 import type { ReleaseKeys } from "./release-keys.ts";
+import { isListening } from "./transport/server.ts";
 import { olderThan, VERSION_FORMAT } from "./version.ts";
 
 export const CHECK_EVERY_MS = 30 * 60_000;
@@ -30,37 +15,26 @@ export const FIRST_CHECK_MS = 2 * 60_000;
 export const APPLY_EVERY_MS = 30_000;
 export const QUIET_MS = 15_000;
 export const KEEP_OLD_MS = 10 * 60_000;
-
 const SMALL_DEADLINE_MS = 30_000;
 const FILE_DEADLINE_MS = 30 * 60_000;
 
-export const stagedDir = (installDir: string): string => `${installDir}.staged`;
-export const stagedNote = (installDir: string): string => `${installDir}.staged.json`;
-export const oldDir = (installDir: string): string => `${installDir}.old`;
-const stagingDir = (installDir: string, pid = process.pid): string =>
-  `${installDir}.staging-${pid}`;
-const badDir = (installDir: string): string => `${installDir}.bad`;
+export const stagedDir = (dir: string): string => `${dir}.staged`;
+export const stagedNote = (dir: string): string => `${dir}.staged.json`;
+export const oldDir = (dir: string): string => `${dir}.old`;
+const stagingDir = (dir: string, pid = process.pid): string => `${dir}.staging-${pid}`;
+const badDir = (dir: string): string => `${dir}.bad`;
 
 export type Staged = { version: string };
-
 export type Skipped =
   | "manifest_invalid"
   | "signature_refused"
   | "wrong_platform"
   | "failed_before"
   | "needs_manual_update";
-
-export type UpdatePhase = {
-  state: "waiting" | "draining";
-  since: number;
-  forceAt?: number;
-};
-
+export type UpdatePhase = { state: "waiting" | "draining"; since: number; forceAt?: number };
 export type SelfUpdateState =
   | { updates: "off"; why: string }
   | { updates: "on"; pending?: Staged; phase?: UpdatePhase; error?: string; skipped?: Skipped };
-
-type Log = Pick<Logger, "info" | "warn">;
 
 export type SelfUpdateDeps = {
   version: string;
@@ -69,7 +43,7 @@ export type SelfUpdateDeps = {
   protocol: string;
   installDir: string;
   keys: ReleaseKeys;
-  verify: (bytes: Uint8Array, signature: string, keyId: string, keys: ReleaseKeys) => boolean;
+  verify: (bytes: Uint8Array, sig: string, keyId: string, keys: ReleaseKeys) => boolean;
   fetch: typeof fetch;
   baseUrl?: string;
   stateFile: string;
@@ -83,10 +57,74 @@ export type SelfUpdateDeps = {
   forceAfterMs?: number | undefined;
   now?: () => number;
   apply: (staged: Staged) => Promise<void>;
-  log: Log;
+  log: Pick<Logger, "info" | "warn">;
   setTimeout?: typeof setTimeout;
   setInterval?: typeof setInterval;
   clearInterval?: typeof clearInterval;
+};
+
+const runHost = async (argv: string[], timeoutMs: number) => {
+  const env = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" };
+  const child = Bun.spawn(argv, { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const timer = setTimeout(() => child.kill(), timeoutMs);
+  try {
+    const [out, err] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    return { code: await child.exited, out, err };
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+export const teamOf = async (path: string): Promise<string | undefined> => {
+  if (process.platform !== "darwin") return undefined;
+  const { err } = await runHost(["/usr/bin/codesign", "-dv", path], 30_000);
+  const team = /^TeamIdentifier=(.+)$/m.exec(err)?.[1]?.trim();
+  return !team || team === "not set" ? undefined : team;
+};
+
+const programsIn = async (dir: string): Promise<string[]> => {
+  const out: string[] = [];
+  for (const e of await fsp.readdir(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) out.push(...(await programsIn(p)));
+    else if (e.isFile() && ((await fsp.stat(p)).mode & 0o111) !== 0) out.push(p);
+  }
+  return out;
+};
+
+export const checkFolder =
+  (runningExe: string) =>
+  async (dir: string, version: string): Promise<void> => {
+    const said = await runHost([join(dir, "cycle"), "version"], 30_000);
+    if (said.code !== 0 || said.out.trim() !== version)
+      throw new Error(`The new daemon says it is ${said.out.trim() || "nothing"}, not ${version}.`);
+    const team = await teamOf(runningExe);
+    if (!team) return;
+    for (const prog of await programsIn(dir)) {
+      if ((await runHost(["/usr/bin/codesign", "--verify", "--strict", prog], 60_000)).code !== 0)
+        throw new Error(`A program of the new daemon is not validly signed: ${prog}`);
+      if ((await teamOf(prog)) !== team)
+        throw new Error(`A program of the new daemon is not signed by ${team}: ${prog}`);
+    }
+  };
+
+export const startAndWait = async (paths: Paths, exe: string, ms = 30_000) => {
+  const child = startDetached(paths, [exe]);
+  const kill = () => {
+    if (!child.exited()) {
+      try {
+        process.kill(child.pid, "SIGKILL");
+      } catch {}
+    }
+  };
+  for (const at = Date.now(); Date.now() - at < ms; await Bun.sleep(100)) {
+    if (await isListening(paths.socket)) return { listening: true, kill };
+    if (child.exited()) break;
+  }
+  return { listening: await isListening(paths.socket), kill };
 };
 
 export const whyNotUpdatable = (o: {
@@ -100,9 +138,9 @@ export const whyNotUpdatable = (o: {
   if (Object.keys(o.keys).length === 0) return "no release key is built in";
   if (o.install.kind === "bundled") return "it runs from inside the app";
   if (o.install.kind === "source") return "it runs from source";
-  if (o.install.kind !== "installed" && o.install.kind !== "managed")
-    return "it is not where an installer puts it";
-  return undefined;
+  return o.install.kind !== "installed" && o.install.kind !== "managed"
+    ? "it is not where an installer puts it"
+    : undefined;
 };
 
 const sha256OfFile = async (path: string): Promise<string> => {
@@ -111,10 +149,16 @@ const sha256OfFile = async (path: string): Promise<string> => {
   return hash.digest("hex");
 };
 
+const writeAtomic = async (file: string, body: unknown) => {
+  const aside = `${file}.${process.pid}.tmp`;
+  await fsp.writeFile(aside, `${JSON.stringify(body)}\n`, { mode: 0o600 });
+  await fsp.rename(aside, file);
+};
+
 export const readBad = async (stateFile: string): Promise<string[]> => {
   try {
-    const value = JSON.parse(await readFile(stateFile, "utf8")) as { bad?: unknown };
-    return Array.isArray(value.bad) ? value.bad.filter((v) => typeof v === "string") : [];
+    const v = JSON.parse(await fsp.readFile(stateFile, "utf8")) as { bad?: unknown };
+    return Array.isArray(v.bad) ? v.bad.filter((x) => typeof x === "string") : [];
   } catch {
     return [];
   }
@@ -123,58 +167,57 @@ export const readBad = async (stateFile: string): Promise<string[]> => {
 export const recordBad = async (stateFile: string, version: string): Promise<void> => {
   const bad = new Set(await readBad(stateFile));
   bad.add(version);
-  await mkdir(dirname(stateFile), { recursive: true });
-  const aside = `${stateFile}.${process.pid}.tmp`;
-  await writeFile(aside, `${JSON.stringify({ bad: [...bad].slice(-20) })}\n`, { mode: 0o600 });
-  await rename(aside, stateFile);
+  await fsp.mkdir(dirname(stateFile), { recursive: true });
+  await writeAtomic(stateFile, { bad: [...bad].slice(-20) });
 };
 
 export const readStaged = async (installDir: string): Promise<Staged | undefined> => {
   if (!existsSync(join(stagedDir(installDir), "cycle"))) return undefined;
   try {
-    const value = JSON.parse(await readFile(stagedNote(installDir), "utf8")) as {
+    const v = JSON.parse(await fsp.readFile(stagedNote(installDir), "utf8")) as {
       version?: unknown;
     };
-    return typeof value.version === "string" && VERSION_FORMAT.test(value.version)
-      ? { version: value.version }
+    return typeof v.version === "string" && VERSION_FORMAT.test(v.version)
+      ? { version: v.version }
       : undefined;
   } catch {
     return undefined;
   }
 };
 
+export const forgetStaged = async (installDir: string): Promise<void> => {
+  await fsp.rm(stagedNote(installDir), { force: true });
+  await fsp.rm(stagedDir(installDir), { recursive: true, force: true });
+};
+
 export const putStaged = async (installDir: string, ready: string, version: string) => {
-  await rm(stagedNote(installDir), { force: true });
-  await rm(stagedDir(installDir), { recursive: true, force: true });
-  await rename(ready, stagedDir(installDir));
-  const aside = `${stagedNote(installDir)}.${process.pid}.tmp`;
-  await writeFile(aside, `${JSON.stringify({ version })}\n`, { mode: 0o600 });
-  await rename(aside, stagedNote(installDir));
+  await forgetStaged(installDir);
+  await fsp.rename(ready, stagedDir(installDir));
+  await writeAtomic(stagedNote(installDir), { version });
 };
 
 export const swapIn = async (installDir: string): Promise<void> => {
-  await rm(oldDir(installDir), { recursive: true, force: true });
-  await rename(installDir, oldDir(installDir));
+  await fsp.rm(oldDir(installDir), { recursive: true, force: true });
+  await fsp.rename(installDir, oldDir(installDir));
   try {
-    await rename(stagedDir(installDir), installDir);
-  } catch (error) {
-    await rename(oldDir(installDir), installDir);
-    throw error;
+    await fsp.rename(stagedDir(installDir), installDir);
+  } catch (e) {
+    await fsp.rename(oldDir(installDir), installDir);
+    throw e;
   }
-  await rm(stagedNote(installDir), { force: true });
+  await fsp.rm(stagedNote(installDir), { force: true });
 };
 
 export const swapBack = async (installDir: string): Promise<void> => {
-  await rm(badDir(installDir), { recursive: true, force: true });
-  if (existsSync(installDir)) await rename(installDir, badDir(installDir));
-  await rename(oldDir(installDir), installDir);
-  await rm(badDir(installDir), { recursive: true, force: true });
+  await fsp.rm(badDir(installDir), { recursive: true, force: true });
+  if (existsSync(installDir)) await fsp.rename(installDir, badDir(installDir));
+  await fsp.rename(oldDir(installDir), installDir);
+  await fsp.rm(badDir(installDir), { recursive: true, force: true });
 };
 
 const cleanStaleStaging = async (installDir: string): Promise<void> => {
-  const parent = dirname(installDir);
-  const prefix = `${basename(installDir)}.staging-`;
-  for (const name of await readdir(parent)) {
+  const [parent, prefix] = [dirname(installDir), `${basename(installDir)}.staging-`];
+  for (const name of await fsp.readdir(parent)) {
     if (!name.startsWith(prefix)) continue;
     const pid = Number(name.slice(prefix.length));
     let alive = false;
@@ -182,19 +225,12 @@ const cleanStaleStaging = async (installDir: string): Promise<void> => {
       process.kill(pid, 0);
       alive = pid !== process.pid;
     } catch {}
-    if (!alive) await rm(join(parent, name), { recursive: true, force: true });
+    if (!alive) await fsp.rm(join(parent, name), { recursive: true, force: true });
   }
 };
 
-export const forgetStaged = async (installDir: string): Promise<void> => {
-  await rm(stagedNote(installDir), { force: true });
-  await rm(stagedDir(installDir), { recursive: true, force: true });
-};
-
-export const forgetOld = (installDir: string): Promise<void> =>
-  rm(oldDir(installDir), { recursive: true, force: true });
-
-const cloneFile = (from: string, to: string) => copyFile(from, to, constants.COPYFILE_FICLONE);
+export const forgetOld = (dir: string): Promise<void> =>
+  fsp.rm(oldDir(dir), { recursive: true, force: true });
 
 export class SelfUpdate {
   readonly #d: SelfUpdateDeps;
@@ -214,27 +250,28 @@ export class SelfUpdate {
   }
 
   get state(): SelfUpdateState {
+    const phase = this.#phase();
     return {
       updates: "on",
-      ...(this.#pending !== undefined ? { pending: this.#pending } : {}),
-      ...(this.#phase() !== undefined ? { phase: this.#phase() as UpdatePhase } : {}),
+      ...(this.#pending ? { pending: this.#pending } : {}),
+      ...(phase ? { phase } : {}),
       ...(this.#error !== undefined ? { error: this.#error } : {}),
-      ...(this.#skipped !== undefined ? { skipped: this.#skipped } : {}),
+      ...(this.#skipped ? { skipped: this.#skipped } : {}),
     };
   }
 
-  #now(): number {
-    return (this.#d.now ?? Date.now)();
-  }
+  #now = (): number => (this.#d.now ?? Date.now)();
+  #get = (url: string, headers: Record<string, string>, ms: number) =>
+    this.#d.fetch(url, { headers, signal: AbortSignal.timeout(ms), redirect: "follow" });
 
   #phase(): UpdatePhase | undefined {
-    if (this.#pending === undefined) return undefined;
+    if (!this.#pending) return undefined;
     if (this.#drainingSince !== undefined) {
-      const forceAfter = this.#d.forceAfterMs;
+      const f = this.#d.forceAfterMs;
       return {
         state: "draining",
         since: this.#drainingSince,
-        ...(forceAfter !== undefined ? { forceAt: this.#drainingSince + forceAfter } : {}),
+        ...(f !== undefined ? { forceAt: this.#drainingSince + f } : {}),
       };
     }
     return this.#waitingSince !== undefined
@@ -243,28 +280,30 @@ export class SelfUpdate {
   }
 
   #resetPhase(): void {
-    const wasDraining = this.#drainingSince !== undefined;
+    const was = this.#drainingSince !== undefined;
     this.#waitingSince = undefined;
     this.#drainingSince = undefined;
-    if (wasDraining) this.#d.setDraining?.(false);
-    if (wasDraining) this.#d.changed?.();
+    if (was) {
+      this.#d.setDraining?.(false);
+      this.#d.changed?.();
+    }
   }
 
   nudge(): void {
     void this.tryApply();
-    const later = this.#d.setTimeout ?? setTimeout;
-    const clear = this.#d.clearInterval ?? clearTimeout;
+    const [later, clear] = [
+      this.#d.setTimeout ?? setTimeout,
+      this.#d.clearInterval ?? clearTimeout,
+    ];
     if (this.#quietTimer !== undefined) clear(this.#quietTimer as never);
-    if (this.#pending === undefined) return;
-    this.#quietTimer = later(() => void this.tryApply(), QUIET_MS + 250);
+    if (this.#pending) this.#quietTimer = later(() => void this.tryApply(), QUIET_MS + 250);
   }
 
   async start(): Promise<void> {
     const d = this.#d;
     await cleanStaleStaging(d.installDir).catch(() => {});
     await this.#adoptStaged();
-    const later = d.setTimeout ?? setTimeout;
-    const every = d.setInterval ?? setInterval;
+    const [later, every] = [d.setTimeout ?? setTimeout, d.setInterval ?? setInterval];
     this.#timers.push(
       later(() => void this.check(), FIRST_CHECK_MS),
       every(() => void this.check(), CHECK_EVERY_MS),
@@ -275,7 +314,7 @@ export class SelfUpdate {
 
   stop(): void {
     const clear = this.#d.clearInterval ?? clearInterval;
-    for (const timer of this.#timers) clear(timer as never);
+    for (const t of this.#timers) clear(t as never);
     if (this.#quietTimer !== undefined) clear(this.#quietTimer as never);
     this.#quietTimer = undefined;
     this.#timers = [];
@@ -283,15 +322,15 @@ export class SelfUpdate {
 
   async #adoptStaged(): Promise<void> {
     const staged = await readStaged(this.#d.installDir);
-    if (staged === undefined) return;
-    const bad = await readBad(this.#d.stateFile);
-    if (!olderThan(this.#d.version, staged.version) || bad.includes(staged.version)) {
-      await rm(stagedDir(this.#d.installDir), { recursive: true, force: true });
-      await rm(stagedNote(this.#d.installDir), { force: true });
+    if (!staged) return;
+    if (
+      !olderThan(this.#d.version, staged.version) ||
+      (await readBad(this.#d.stateFile)).includes(staged.version)
+    ) {
+      await forgetStaged(this.#d.installDir);
       return;
     }
-    if (this.#pending === undefined || olderThan(this.#pending.version, staged.version))
-      this.#pending = staged;
+    if (!this.#pending || olderThan(this.#pending.version, staged.version)) this.#pending = staged;
   }
 
   async tryApply(): Promise<boolean> {
@@ -301,7 +340,7 @@ export class SelfUpdate {
     try {
       await this.#adoptStaged().catch(() => {});
       pending = this.#pending;
-      if (pending === undefined) {
+      if (!pending) {
         this.#resetPhase();
         return false;
       }
@@ -335,11 +374,11 @@ export class SelfUpdate {
       this.#d.log.info("self_update_switching", { from: this.#d.version, to: pending.version });
       await this.#d.apply(pending);
       return true;
-    } catch (error) {
+    } catch (e) {
       this.#resetPhase();
       this.#d.log.warn("self_update_switch_failed", {
         to: pending?.version ?? "",
-        error: String(error),
+        error: String(e),
       });
       this.#pending = undefined;
       return false;
@@ -348,43 +387,37 @@ export class SelfUpdate {
     }
   }
 
-  async #get(url: string, headers: Record<string, string>, ms: number): Promise<Response> {
-    return this.#d.fetch(url, { headers, signal: AbortSignal.timeout(ms), redirect: "follow" });
-  }
-
   async check(): Promise<SelfUpdateState> {
     if (this.#busy || this.#applying) return this.state;
     this.#busy = true;
     const d = this.#d;
     try {
-      const base = d.baseUrl ?? channelBaseUrl();
-      type Fetched =
-        | { status: 304 | 404 }
-        | { status: 200; etag: string | undefined; bytes: Uint8Array; signature: string };
-      const fetchPair = async (retrying: boolean): Promise<Fetched> => {
-        const answer = await this.#get(
-          `${base}${daemonManifestName(d.platform, d.arch)}`,
-          retrying
-            ? { "Cache-Control": "no-cache" }
-            : this.#etag !== undefined
-              ? { "If-None-Match": this.#etag }
-              : {},
+      const base = d.baseUrl ?? ch.channelBaseUrl();
+      const fetchPair = async (retrying: boolean) => {
+        const hdr: Record<string, string> = retrying
+          ? { "Cache-Control": "no-cache" }
+          : this.#etag
+            ? { "If-None-Match": this.#etag }
+            : {};
+        const ans = await this.#get(
+          `${base}${ch.daemonManifestName(d.platform, d.arch)}`,
+          hdr,
           SMALL_DEADLINE_MS,
         );
-        if (answer.status === 304 || answer.status === 404) {
-          return { status: answer.status as 304 | 404 };
-        }
-        if (!answer.ok) throw new Error(`The daemon manifest answered ${answer.status}.`);
-        const etag = answer.headers.get("etag") ?? undefined;
-        const bytes = new Uint8Array(await answer.arrayBuffer());
+        if (ans.status === 304 || ans.status === 404) return { status: ans.status as 304 | 404 };
+        if (!ans.ok) throw new Error(`The daemon manifest answered ${ans.status}.`);
+        const [etag, bytes] = [
+          ans.headers.get("etag") ?? undefined,
+          new Uint8Array(await ans.arrayBuffer()),
+        ];
+        const sigHdr: Record<string, string> = retrying ? { "Cache-Control": "no-cache" } : {};
         const sig = await this.#get(
-          `${base}${daemonSignatureName(d.platform, d.arch)}`,
-          retrying ? { "Cache-Control": "no-cache" } : {},
+          `${base}${ch.daemonSignatureName(d.platform, d.arch)}`,
+          sigHdr,
           SMALL_DEADLINE_MS,
         );
         if (!sig.ok) throw new Error(`The daemon manifest's signature answered ${sig.status}.`);
-        const signature = await sig.text();
-        return { status: 200 as const, etag, bytes, signature };
+        return { status: 200 as const, etag, bytes, signature: await sig.text() };
       };
       let fetched = await fetchPair(false);
       if (fetched.status !== 200) {
@@ -401,11 +434,11 @@ export class SelfUpdate {
         this.#etag = keepEtag ? etag : undefined;
         this.#error = undefined;
         this.#skipped = skipped;
-        if (skipped !== undefined) d.log.warn(`self_update_${skipped}`, fields);
+        if (skipped) d.log.warn(`self_update_${skipped}`, fields);
         return this.state;
       };
-      let manifest = parseDaemonManifest(bytes);
-      if (manifest === undefined) return settled("manifest_invalid");
+      let manifest = ch.parseDaemonManifest(bytes);
+      if (!manifest) return settled("manifest_invalid");
       if (!d.verify(bytes, signature, manifest.keyId, d.keys)) {
         fetched = await fetchPair(true);
         if (fetched.status !== 200) {
@@ -415,28 +448,29 @@ export class SelfUpdate {
           return this.state;
         }
         ({ etag, bytes, signature } = fetched);
-        manifest = parseDaemonManifest(bytes);
-        if (manifest === undefined) return settled("manifest_invalid");
+        manifest = ch.parseDaemonManifest(bytes);
+        if (!manifest) return settled("manifest_invalid");
         if (!d.verify(bytes, signature, manifest.keyId, d.keys))
           return settled("signature_refused", { keyId: manifest.keyId }, false);
       }
       if (manifest.platform !== d.platform || manifest.arch !== d.arch)
         return settled("wrong_platform");
       if (!olderThan(d.version, manifest.version)) return settled();
-      if (this.#pending !== undefined && !olderThan(this.#pending.version, manifest.version))
-        return settled();
+      if (this.#pending && !olderThan(this.#pending.version, manifest.version)) return settled();
       if ((await readBad(d.stateFile)).includes(manifest.version))
         return settled("failed_before", { to: manifest.version });
-      if (protocolMajor(manifest.protocol) !== protocolMajor(d.protocol))
+      if (ch.protocolMajor(manifest.protocol) !== ch.protocolMajor(d.protocol))
         return settled("needs_manual_update", { to: manifest.version });
       await this.#stage(manifest, base);
-      this.#etag = etag;
-      this.#error = undefined;
-      this.#skipped = undefined;
-      this.#pending = { version: manifest.version };
+      [this.#etag, this.#error, this.#skipped, this.#pending] = [
+        etag,
+        undefined,
+        undefined,
+        { version: manifest.version },
+      ];
       d.log.info("self_update_staged", { from: d.version, to: manifest.version });
-    } catch (error) {
-      this.#error = error instanceof Error ? error.message : String(error);
+    } catch (e) {
+      this.#error = e instanceof Error ? e.message : String(e);
       d.log.warn("self_update_check_failed", { error: this.#error });
     } finally {
       this.#busy = false;
@@ -444,49 +478,50 @@ export class SelfUpdate {
     return this.state;
   }
 
-  async #stage(manifest: DaemonManifest, base: string): Promise<void> {
+  async #stage(manifest: ch.DaemonManifest, base: string): Promise<void> {
     const d = this.#d;
     const into = stagingDir(d.installDir);
-    await rm(into, { recursive: true, force: true });
-    await mkdir(into, { recursive: true, mode: 0o755 });
-    let fetched = 0;
-    let reused = 0;
+    await fsp.rm(into, { recursive: true, force: true });
+    await fsp.mkdir(into, { recursive: true, mode: 0o755 });
+    let [fetched, reused] = [0, 0];
     try {
       for (const [path, file] of Object.entries(manifest.files)) {
-        const target = join(into, path);
-        await mkdir(dirname(target), { recursive: true });
-        const installed = join(d.installDir, path);
+        const [target, installed] = [join(into, path), join(d.installDir, path)];
+        await fsp.mkdir(dirname(target), { recursive: true });
         const same =
           existsSync(installed) &&
-          (await stat(installed)).size === file.size &&
+          (await fsp.stat(installed)).size === file.size &&
           (await sha256OfFile(installed)) === file.sha256;
         if (same) {
-          await cloneFile(installed, target);
+          await fsp.copyFile(installed, target, constants.COPYFILE_FICLONE);
           reused++;
         } else {
-          await this.#download(`${base}${blobName(file.sha256)}`, target, file.sha256, file.size);
+          await this.#download(
+            `${base}${ch.blobName(file.sha256)}`,
+            target,
+            file.sha256,
+            file.size,
+          );
           fetched++;
         }
-        await chmod(target, file.mode);
+        await fsp.chmod(target, file.mode);
       }
       await d.check(into, manifest.version);
       await putStaged(d.installDir, into, manifest.version);
       d.log.info("self_update_downloaded", { files: fetched, reused });
-    } catch (error) {
-      await rm(into, { recursive: true, force: true });
-      throw error;
+    } catch (e) {
+      await fsp.rm(into, { recursive: true, force: true });
+      throw e;
     }
   }
 
   async #download(url: string, target: string, sha256: string, size: number): Promise<void> {
-    const answer = await this.#get(url, {}, FILE_DEADLINE_MS);
-    if (!answer.ok || answer.body === null)
-      throw new Error(`A daemon file answered ${answer.status}.`);
-    const hash = createHash("sha256");
-    const out = Bun.file(target).writer();
+    const ans = await this.#get(url, {}, FILE_DEADLINE_MS);
+    if (!ans.ok || !ans.body) throw new Error(`A daemon file answered ${ans.status}.`);
+    const [hash, out] = [createHash("sha256"), Bun.file(target).writer()];
     let written = 0;
     try {
-      for await (const chunk of answer.body.pipeThrough(new DecompressionStream("gzip"))) {
+      for await (const chunk of ans.body.pipeThrough(new DecompressionStream("gzip"))) {
         written += chunk.byteLength;
         if (written > size) throw new Error("A daemon file is larger than its manifest says.");
         hash.update(chunk);

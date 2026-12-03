@@ -6,9 +6,8 @@ const EXTENSIONS: Record<ImageType, string> = {
   "image/gif": "gif",
   "image/webp": "webp",
 };
-
-const startsWith = (bytes: Uint8Array, head: readonly number[], at = 0): boolean =>
-  bytes.length >= at + head.length && head.every((byte, i) => bytes[at + i] === byte);
+const startsWith = (b: Uint8Array, head: readonly number[], at = 0) =>
+  b.length >= at + head.length && head.every((x, i) => b[at + i] === x);
 
 const sniff = (b: Uint8Array): ImageType | undefined =>
   startsWith(b, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -25,17 +24,20 @@ export const imageBytes = (
   type: unknown,
   data: unknown,
 ): { type: ImageType; bytes: Uint8Array<ArrayBuffer> } | undefined => {
-  if (!isImageType(type) || typeof data !== "string" || data.length > MAX_SHOWN_BASE64)
+  if (
+    !isImageType(type) ||
+    typeof data !== "string" ||
+    data.length > MAX_SHOWN_BASE64 ||
+    !base64Bytes(data)
+  )
     return undefined;
-  if (!base64Bytes(data)) return undefined;
   const bytes = Uint8Array.from(Buffer.from(data, "base64"));
   const actual = sniff(bytes);
-  return actual === undefined ? undefined : { type: actual, bytes };
+  return actual ? { type: actual, bytes } : undefined;
 };
 
 export const isClipboardType = (type: ImageType): boolean =>
   type === "image/png" || type === "image/jpeg";
-
 export const extensionOf = (type: ImageType): string => EXTENSIONS[type];
 
 export const imageFileName = (name: unknown, type: ImageType): string => {
@@ -49,6 +51,9 @@ export const imageFileName = (name: unknown, type: ImageType): string => {
     .trim()
     .slice(0, 120);
   const stem = clean.replace(/\.(png|jpe?g|gif|webp)$/i, "");
-  if (stem === "") return `image.${ext}`;
-  return clean.toLowerCase().endsWith(`.${ext}`) ? clean : `${stem}.${ext}`;
+  return !stem
+    ? `image.${ext}`
+    : clean.toLowerCase().endsWith(`.${ext}`)
+      ? clean
+      : `${stem}.${ext}`;
 };

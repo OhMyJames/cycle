@@ -1,19 +1,20 @@
 import type { Session, WebContents, WebContentsView } from "electron";
 
 export const BROWSER_PARTITION = "cycle-built-in-browser";
-
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export const isAllowedUrl = (raw: string): boolean => {
-  let url: URL;
   try {
-    url = new URL(raw);
+    const u = new URL(raw);
+    return (
+      (u.protocol === "http:" || u.protocol === "https:") &&
+      !u.username &&
+      !u.password &&
+      LOCAL_HOSTS.has(u.hostname.toLowerCase())
+    );
   } catch {
     return false;
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-  if (url.username !== "" || url.password !== "") return false;
-  return LOCAL_HOSTS.has(url.hostname.toLowerCase());
 };
 
 export type BrowserState = {
@@ -23,9 +24,8 @@ export type BrowserState = {
   failed?: true;
   blocked?: true;
 };
-
 export type BrowserElectron = {
-  WebContentsView: new (options: {
+  WebContentsView: new (o: {
     webPreferences: {
       session: Session;
       sandbox: boolean;
@@ -35,7 +35,6 @@ export type BrowserElectron = {
   }) => WebContentsView;
   session: { fromPartition(partition: string): Session };
 };
-
 export type BrowserView = {
   view: WebContentsView;
   load(url: string): Promise<boolean>;
@@ -47,99 +46,79 @@ export type BrowserView = {
 };
 
 export const createBrowserView = (electron: BrowserElectron): BrowserView => {
-  const browserSession = electron.session.fromPartition(BROWSER_PARTITION);
-  browserSession.setPermissionRequestHandler((_contents, _permission, done) => done(false));
-  browserSession.setPermissionCheckHandler(() => false);
-  const refuseDownload = (event: { preventDefault(): void }) => event.preventDefault();
-  browserSession.on("will-download", refuseDownload);
+  const s = electron.session.fromPartition(BROWSER_PARTITION);
+  s.setPermissionRequestHandler((_c, _p, done) => done(false));
+  s.setPermissionCheckHandler(() => false);
+  const refuseDownload = (ev: { preventDefault(): void }) => ev.preventDefault();
+  s.on("will-download", refuseDownload);
   const view = new electron.WebContentsView({
-    webPreferences: {
-      session: browserSession,
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
+    webPreferences: { session: s, sandbox: true, contextIsolation: true, nodeIntegration: false },
   });
-  const contents: WebContents = view.webContents;
-  const listeners: Array<(state: BrowserState) => void> = [];
-
-  let failed = false;
-  let blocked = false;
-  let gone = false;
-  const state = (): BrowserState => {
-    if (gone || contents.isDestroyed()) return { url: "", canGoBack: false, canGoForward: false };
-    return {
-      url: contents.getURL(),
-      canGoBack: contents.navigationHistory.canGoBack(),
-      canGoForward: contents.navigationHistory.canGoForward(),
-      ...(failed ? { failed: true as const } : {}),
-      ...(blocked ? { blocked: true as const } : {}),
-    };
-  };
+  const c: WebContents = view.webContents;
+  const listeners: Array<(st: BrowserState) => void> = [];
+  let [failed, blocked, gone] = [false, false, false];
+  const dead = () => gone || c.isDestroyed();
+  const state = (): BrowserState =>
+    dead()
+      ? { url: "", canGoBack: false, canGoForward: false }
+      : {
+          url: c.getURL(),
+          canGoBack: c.navigationHistory.canGoBack(),
+          canGoForward: c.navigationHistory.canGoForward(),
+          ...(failed ? { failed: true as const } : {}),
+          ...(blocked ? { blocked: true as const } : {}),
+        };
   const emit = () => {
-    if (gone || contents.isDestroyed()) return;
-    for (const listener of listeners) listener(state());
+    if (!dead()) for (const fn of listeners) fn(state());
   };
-
-  const refuse = (event: { preventDefault(): void; isMainFrame?: boolean }, url: string) => {
-    if (isAllowedUrl(url)) return;
-    event.preventDefault();
-    if (event.isMainFrame === true) {
+  const refuse = (ev: { preventDefault(): void; isMainFrame?: boolean; url: string }) => {
+    if (isAllowedUrl(ev.url)) return;
+    ev.preventDefault();
+    if (ev.isMainFrame === true) {
       blocked = true;
       emit();
     }
   };
-  contents.on("will-navigate", (event) => refuse(event, event.url));
-  contents.on("will-redirect", (event) => refuse(event, event.url));
-  contents.on("will-frame-navigate", (event) => refuse(event, event.url));
-  contents.setWindowOpenHandler(({ url }) => {
-    if (isAllowedUrl(url)) void contents.loadURL(url).catch(() => {});
+  c.on("will-navigate", refuse);
+  c.on("will-redirect", refuse);
+  c.on("will-frame-navigate", refuse);
+  c.setWindowOpenHandler(({ url }) => {
+    if (isAllowedUrl(url)) void c.loadURL(url).catch(() => {});
     return { action: "deny" };
   });
-  contents.on("did-start-navigation", (details) => {
-    if (details.isMainFrame && !details.isSameDocument) {
-      failed = false;
-      blocked = false;
+  c.on("did-start-navigation", (d) => {
+    if (d.isMainFrame && !d.isSameDocument) [failed, blocked] = [false, false];
+  });
+  c.on("did-fail-load", (_e, code, _d, _u, main) => {
+    if (main && code !== -3) {
+      failed = true;
+      emit();
     }
   });
-  contents.on("did-fail-load", (_event, errorCode, _description, _url, isMainFrame) => {
-    if (!isMainFrame || errorCode === -3) return;
-    failed = true;
-    emit();
-  });
-  contents.on("did-navigate", emit);
-  contents.on("did-navigate-in-page", emit);
-  contents.on("did-stop-loading", emit);
+  c.on("did-navigate", emit);
+  c.on("did-navigate-in-page", emit);
+  c.on("did-stop-loading", emit);
 
   return {
     view,
     async load(url) {
-      if (!isAllowedUrl(url) || gone || contents.isDestroyed()) return false;
-      try {
-        await contents.loadURL(url);
-      } catch {}
+      if (!isAllowedUrl(url) || dead()) return false;
+      await c.loadURL(url).catch(() => {});
       emit();
       return true;
     },
-    back() {
-      if (gone || contents.isDestroyed()) return;
-      if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
-    },
-    forward() {
-      if (gone || contents.isDestroyed()) return;
-      if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
-    },
+    back: () => void (!dead() && c.navigationHistory.canGoBack() && c.navigationHistory.goBack()),
+    forward: () =>
+      void (!dead() && c.navigationHistory.canGoForward() && c.navigationHistory.goForward()),
     state,
-    onState: (listener) => {
-      listeners.push(listener);
-    },
+    onState: (fn) => void listeners.push(fn),
     destroy() {
       gone = true;
       listeners.length = 0;
-      browserSession.off("will-download", refuseDownload);
-      if (!contents.isDestroyed()) {
-        contents.removeAllListeners();
-        contents.close();
+      s.off("will-download", refuseDownload);
+      if (!c.isDestroyed()) {
+        c.removeAllListeners();
+        c.close();
       }
     },
   };

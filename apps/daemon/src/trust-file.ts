@@ -45,9 +45,9 @@ export class FolderTrust {
 
   constructor(db: CycleDb) {
     this.#db = db;
-    for (const row of db.kvList("folder_trust")) {
+    for (const row of db.workspaceList("trusted")) {
       try {
-        this.#folders.set(row.key, Boolean(JSON.parse(row.valueJson)));
+        this.#folders.set(row.cwd, Boolean(JSON.parse(row.valueJson)));
       } catch {}
     }
   }
@@ -61,7 +61,7 @@ export class FolderTrust {
   }
 
   async set(real: string, trusted: boolean): Promise<Trust> {
-    this.#db.kvSet("folder_trust", real, JSON.stringify(trusted));
+    this.#db.workspaceSet(real, "trusted", JSON.stringify(trusted));
     this.#folders.set(real, trusted);
     return decision(this.#folders, real);
   }
