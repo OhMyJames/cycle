@@ -10,13 +10,29 @@ const chunkOf = (record: LogRecord): Chunk | undefined => {
   if (record.kind !== "update" || record.merged !== undefined) return undefined;
   const update = record.data as Record<string, unknown> | null;
   if (typeof update !== "object" || update === null) return undefined;
-  if (typeof update.sessionUpdate !== "string" || !CHUNKS.has(update.sessionUpdate))
-    return undefined;
+  const kind = update.sessionUpdate;
+  if (typeof kind !== "string" || !CHUNKS.has(kind)) return undefined;
   const content = update.content as Record<string, unknown> | null | undefined;
   if (typeof content !== "object" || content === null) return undefined;
   if (content.type !== "text" || typeof content.text !== "string") return undefined;
-  if (Object.keys(content).some((key) => key !== "type" && key !== "text")) return undefined;
-  // Everything but the words has to be the same, `messageId` and `_meta` included.
+  for (const key in content) {
+    if (key !== "type" && key !== "text") return undefined;
+  }
+  let extra = false;
+  for (const key in update) {
+    if (key !== "sessionUpdate" && key !== "content" && key !== "messageId") {
+      extra = true;
+      break;
+    }
+  }
+  if (!extra && (update.messageId === undefined || typeof update.messageId === "string")) {
+    const mid = update.messageId;
+    return {
+      update,
+      text: content.text,
+      rest: mid === undefined ? kind : `${kind}\0${mid}`,
+    };
+  }
   const { content: _content, ...others } = update;
   return { update, text: content.text, rest: JSON.stringify(others) };
 };

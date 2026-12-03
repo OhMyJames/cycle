@@ -96,3 +96,18 @@ test("an index persists session origin and stays backward-compatible with entrie
     role: "shape",
   });
 });
+
+test("no-op updates skip disk rewrites and metadata updates preserve cached createdOrder", async () => {
+  const path = join(dir, "index.json");
+  const index = await SessionIndex.load(path);
+  await index.put("s1", { ...entry, readSeq: 5 });
+  const orderBefore = index.createdOrder();
+  const statBefore = await stat(path, { bigint: true });
+  await Bun.sleep(10);
+  await index.update("s1", { readSeq: 5 });
+  const statNoop = await stat(path, { bigint: true });
+  expect(statNoop.mtimeNs).toBe(statBefore.mtimeNs);
+
+  await index.update("s1", { readSeq: 9, title: "renamed" });
+  expect(index.createdOrder()).toBe(orderBefore);
+});

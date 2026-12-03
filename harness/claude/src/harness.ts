@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
   agentProtectedFiles,
   ensureHomeKeychain,
@@ -14,6 +14,10 @@ import {
 import { META } from "@cycle/protocol";
 import { z } from "zod";
 import { type AdapterConfig, CLAUDE_PROMPT_CAPABILITIES } from "./agent.ts";
+import { sdkBundledClaude } from "./binary.ts";
+
+export { sdkBundledClaude };
+
 import {
   CLAUDE_ADVISORS,
   CLAUDE_EFFORT_LEVELS,
@@ -60,41 +64,6 @@ export type ClaudeConfig = z.infer<typeof ClaudeConfigSchema>;
 /** The name the Claude Code binary is shipped under, beside the daemon. */
 const BINARY = "claude";
 const claudeExecutable = () => shippedExecutable(BINARY);
-
-/**
- * The Claude Code binary the Agent SDK runs when the adapter names none (from source, nothing is shipped): the SDK's own
- * platform package, found the way the SDK finds it (`@anthropic-ai/claude-agent-sdk-<platform>-<arch>/claude`, resolved
- * from the SDK, musl first on a Linux without glibc). Undefined when that package is not installed.
- */
-export const sdkBundledClaude = (): string | undefined => {
-  try {
-    const sdk = dirname(
-      Bun.resolveSync("@anthropic-ai/claude-agent-sdk/package.json", import.meta.dir),
-    );
-    const { platform, arch } = process;
-    const report = process.report?.getReport?.() as
-      | { header?: { glibcVersionRuntime?: string } }
-      | undefined;
-    const musl = platform === "linux" && report?.header?.glibcVersionRuntime === undefined;
-    const names =
-      platform === "linux"
-        ? musl
-          ? [`linux-${arch}-musl`, `linux-${arch}`]
-          : [`linux-${arch}`, `linux-${arch}-musl`]
-        : [`${platform}-${arch}`];
-    const ext = platform === "win32" ? ".exe" : "";
-    for (const name of names) {
-      try {
-        return Bun.resolveSync(`@anthropic-ai/claude-agent-sdk-${name}/claude${ext}`, sdk);
-      } catch {
-        // not this one
-      }
-    }
-  } catch {
-    // no SDK to resolve from (the compiled daemon ships its own binary)
-  }
-  return undefined;
-};
 
 /**
  * The binary a Claude session runs, which sign-in, sign-out and the setup page must use too: the one shipped beside the

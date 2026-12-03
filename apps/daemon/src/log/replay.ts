@@ -1,4 +1,5 @@
 import { INVALID_PARAMS, RpcError } from "../errors.ts";
+import { compactChunks } from "./compact.ts";
 import type { LogRecord, SessionLog } from "./types.ts";
 
 /**
@@ -46,7 +47,8 @@ export const attach = async (
 
   try {
     const upTo = log.lastSeq();
-    const history = after < upTo ? await log.read({ after, upTo }) : [];
+    const rawHistory = after < upTo ? await log.read({ after, upTo }) : [];
+    const history = rawHistory.length >= 4 ? compactChunks(rawHistory) : rawHistory;
     for (const record of history) {
       await send(record);
       sent = record.seq;

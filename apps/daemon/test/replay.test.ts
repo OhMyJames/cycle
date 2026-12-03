@@ -141,3 +141,34 @@ test("a record appended at any point of the hand-over to live is sent once, in o
     expect({ turns, got }).toEqual({ turns, got: [1, 2, 3] });
   }
 });
+
+test("attach compacts completed streamed text chunk runs on the fly even before log reopen", async () => {
+  const log = await open();
+  for (let i = 0; i < 100; i++) {
+    await log.append({
+      kind: "update",
+      data: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "m1",
+        content: { type: "text", text: "a" },
+      },
+    });
+  }
+  await log.append({
+    kind: "update",
+    data: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+  });
+  const replayed: LogRecord[] = [];
+  const { replayedTo, detach } = await attach(log, 0, (r) => {
+    replayed.push(r);
+  });
+  detach();
+  expect(replayedTo).toBe(101);
+  expect(replayed).toHaveLength(4);
+  const text = replayed
+    .slice(0, 3)
+    .map((r) => (r.data as { content: { text: string } }).content.text)
+    .join("");
+  expect(text).toBe("a".repeat(100));
+  await log.close();
+});

@@ -46,6 +46,7 @@ export class JsonFile<T> {
   #value: T;
   #pending: PendingChange<T>[] = [];
   #draining: Promise<void> | undefined;
+  #folderReady = false;
 
   /** `body`: what is written for a value (its version and shape on disk). */
   constructor(
@@ -127,11 +128,14 @@ export class JsonFile<T> {
   }
 
   async #write(): Promise<void> {
-    const folder = dirname(this.#path);
-    await mkdir(folder, { recursive: true, mode: 0o700 });
-    if (this.#ownFolder) await chmod(folder, 0o700);
+    if (!this.#folderReady) {
+      const folder = dirname(this.#path);
+      await mkdir(folder, { recursive: true, mode: 0o700 });
+      if (this.#ownFolder) await chmod(folder, 0o700);
+      this.#folderReady = true;
+    }
     const temporary = `${this.#path}.${process.pid}.tmp`;
-    await writeFile(temporary, `${JSON.stringify(this.#body(this.#value), null, 2)}\n`, {
+    await writeFile(temporary, `${JSON.stringify(this.#body(this.#value))}\n`, {
       mode: 0o600,
     });
     // The mode above is only for a file that is made new: one left by a crash keeps the one it had.

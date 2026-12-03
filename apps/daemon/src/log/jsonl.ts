@@ -1,4 +1,4 @@
-import { appendFile, mkdir, open, rename, rm, stat, truncate } from "node:fs/promises";
+import { type FileHandle, mkdir, open, rename, rm, stat, truncate } from "node:fs/promises";
 import { join } from "node:path";
 import { commandsKey, isCommandsData } from "../commands-update.ts";
 import { logUnavailable } from "../errors.ts";
@@ -59,20 +59,52 @@ export const parseLog = (
   return { records, validBytes: Buffer.byteLength(text.slice(0, end)) };
 };
 
+type PendingAppend = {
+  record: NewRecord;
+  resolve: (stored: LogRecord) => void;
+  reject: (error: unknown) => void;
+};
+
+const lowerBoundSeq = (records: readonly LogRecord[], after: number): number => {
+  let lo = 0;
+  let hi = records.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((records[mid] as LogRecord).seq <= after) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+};
+
+const upperBoundSeq = (records: readonly LogRecord[], upTo: number, from: number): number => {
+  let lo = from;
+  let hi = records.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((records[mid] as LogRecord).seq <= upTo) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+};
+
 class JsonlSessionLog implements SessionLog {
   readonly sessionId: string;
   readonly #path: string;
   readonly #now: () => Date;
   readonly #listeners = new Set<(record: LogRecord) => void>();
+  readonly #records: LogRecord[];
+  #handle: FileHandle | undefined;
+  #pending: PendingAppend[] = [];
+  #draining: Promise<void> | undefined;
   #last: number;
   #updated: string | undefined;
   #commands: string | undefined;
-  #queue: Promise<unknown> = Promise.resolve();
   #closed = false;
 
   constructor(
     sessionId: string,
     path: string,
+    records: LogRecord[],
     last: number,
     updated: string | undefined,
     commands: string | undefined,
@@ -80,6 +112,7 @@ class JsonlSessionLog implements SessionLog {
   ) {
     this.sessionId = sessionId;
     this.#path = path;
+    this.#records = [...records];
     this.#last = last;
     this.#updated = updated;
     this.#commands = commands;
@@ -99,43 +132,69 @@ class JsonlSessionLog implements SessionLog {
   }
 
   append(record: NewRecord): Promise<LogRecord> {
-    // One at a time, in the order called, so seq and the file agree.
-    const run = this.#queue.then(() => this.#write(record));
-    this.#queue = run.catch(() => undefined);
-    return run;
+    return new Promise<LogRecord>((resolve, reject) => {
+      this.#pending.push({ record, resolve, reject });
+      this.#draining ??= Promise.resolve().then(() => this.#drain());
+    });
   }
 
-  async #write(record: NewRecord): Promise<LogRecord> {
-    if (this.#closed) throw logUnavailable(this.sessionId, "the log is closed");
-    const stored: LogRecord = {
-      seq: this.#last + 1,
-      ts: this.#now().toISOString(),
-      kind: record.kind,
-      data: record.data,
-    };
+  async #drain(): Promise<void> {
     try {
-      await appendFile(this.#path, `${JSON.stringify(stored)}\n`);
-    } catch (error) {
-      throw logUnavailable(this.sessionId, String(error));
+      while (this.#pending.length > 0) {
+        const batch = this.#pending.splice(0);
+        if (this.#closed) {
+          const err = logUnavailable(this.sessionId, "the log is closed");
+          for (const item of batch) item.reject(err);
+          continue;
+        }
+        const staged: LogRecord[] = [];
+        const lines: string[] = [];
+        let nextSeq = this.#last;
+        for (const item of batch) {
+          nextSeq += 1;
+          const stored: LogRecord = {
+            seq: nextSeq,
+            ts: this.#now().toISOString(),
+            kind: item.record.kind,
+            data: item.record.data,
+          };
+          staged.push(stored);
+          lines.push(`${JSON.stringify(stored)}\n`);
+        }
+        try {
+          this.#handle ??= await open(this.#path, "a");
+          await this.#handle.write(lines.join(""));
+        } catch (error) {
+          await this.#handle?.close().catch(() => undefined);
+          this.#handle = undefined;
+          const wrapped = logUnavailable(this.sessionId, String(error));
+          for (const item of batch) item.reject(wrapped);
+          continue;
+        }
+        for (let i = 0; i < staged.length; i++) {
+          const stored = staged[i] as LogRecord;
+          this.#last = stored.seq;
+          this.#records.push(stored);
+          if (stored.kind !== "meta") this.#updated = stored.ts;
+          if (stored.kind === "update" && isCommandsData(stored.data))
+            this.#commands = commandsKey(stored.data);
+          for (const listener of [...this.#listeners]) listener(stored);
+          (batch[i] as PendingAppend).resolve(stored);
+        }
+      }
+    } finally {
+      this.#draining = undefined;
     }
-    this.#last = stored.seq;
-    if (stored.kind !== "meta") this.#updated = stored.ts;
-    if (stored.kind === "update" && isCommandsData(stored.data))
-      this.#commands = commandsKey(stored.data);
-    for (const listener of [...this.#listeners]) listener(stored);
-    return stored;
   }
 
   async read(range: ReadRange = {}): Promise<LogRecord[]> {
     const after = range.after ?? 0;
     const upTo = range.upTo ?? Number.POSITIVE_INFINITY;
-    const text = await Bun.file(this.#path)
-      .text()
-      .catch((error) => {
-        throw logUnavailable(this.sessionId, String(error));
-      });
-    const { records } = parseLog(this.sessionId, text);
-    return records.filter((r) => r.seq > after && r.seq <= upTo);
+    if (after >= this.#last || upTo <= after) return [];
+    const start = after <= 0 ? 0 : lowerBoundSeq(this.#records, after);
+    const end =
+      upTo >= this.#last ? this.#records.length : upperBoundSeq(this.#records, upTo, start);
+    return this.#records.slice(start, end);
   }
 
   subscribe(listener: (record: LogRecord) => void): () => void {
@@ -143,25 +202,24 @@ class JsonlSessionLog implements SessionLog {
     return () => this.#listeners.delete(listener);
   }
 
-  summary(): Promise<
+  async summary(): Promise<
     { lastSeq: number; updatedAt: string | undefined; logStamp: string } | undefined
   > {
-    const run = this.#queue.then(async () => {
-      const st = await stat(this.#path, { bigint: true }).catch(() => undefined);
-      if (st === undefined) return undefined;
-      return {
-        lastSeq: this.#last,
-        updatedAt: this.#updated,
-        logStamp: `${st.size}:${st.mtimeNs}:${st.ino}`,
-      };
-    });
-    this.#queue = run.catch(() => undefined);
-    return run;
+    while (this.#draining !== undefined) await this.#draining;
+    const st = await stat(this.#path, { bigint: true }).catch(() => undefined);
+    if (st === undefined) return undefined;
+    return {
+      lastSeq: this.#last,
+      updatedAt: this.#updated,
+      logStamp: `${st.size}:${st.mtimeNs}:${st.ino}`,
+    };
   }
 
   async close(): Promise<void> {
-    await this.#queue;
+    while (this.#draining !== undefined) await this.#draining;
     this.#closed = true;
+    await this.#handle?.close().catch(() => undefined);
+    this.#handle = undefined;
     this.#listeners.clear();
   }
 }
@@ -234,6 +292,7 @@ export class JsonlLogStore implements LogStore {
     const log = new JsonlSessionLog(
       sessionId,
       path,
+      records,
       records.at(-1)?.seq ?? 0,
       updated,
       commands === undefined ? undefined : commandsKey(commands.data),

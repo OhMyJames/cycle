@@ -104,6 +104,12 @@ export class IndexUnreadableError extends Error {
  * the logs so that listing does not scan them. Written whole, to a temporary file that is then
  * renamed over the old one, so a crash leaves the old index or the new one and never half of one.
  */
+const sameField = (a: unknown, b: unknown): boolean => {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+};
+
 export class SessionIndex {
   readonly #file: JsonFile<ReadonlyMap<string, SessionEntry>>;
   /** The order of creation, and the sessions it was made of: made again once they are not the ones kept. */
@@ -146,8 +152,11 @@ export class SessionIndex {
   }
 
   put(sessionId: string, entry: SessionEntry): Promise<void> {
-    return this.#change((sessions) => {
-      sessions.set(sessionId, SessionEntrySchema.parse(entry));
+    const parsed = SessionEntrySchema.parse(entry);
+    return this.#file.change((current) => {
+      const sessions = new Map(current);
+      sessions.set(sessionId, parsed);
+      return { value: sessions, answer: undefined };
     });
   }
 
@@ -160,11 +169,21 @@ export class SessionIndex {
     sessionId: string,
     change: Partial<SessionEntry> | ((entry: SessionEntry) => Partial<SessionEntry>),
   ): Promise<void> {
-    return this.#change((sessions) => {
-      const entry = sessions.get(sessionId);
+    return this.#file.change((current) => {
+      const entry = current.get(sessionId);
       if (entry === undefined) throw new Error(`No session ${sessionId} in the index`);
       const patch = typeof change === "function" ? change(entry) : change;
-      sessions.set(sessionId, SessionEntrySchema.parse({ ...entry, ...patch }));
+      const keys = Object.keys(patch) as (keyof SessionEntry)[];
+      if (keys.every((key) => sameField(entry[key], patch[key]))) {
+        return { answer: undefined };
+      }
+      const nextEntry = SessionEntrySchema.parse({ ...entry, ...patch });
+      const sessions = new Map(current);
+      sessions.set(sessionId, nextEntry);
+      if (this.#createdOrder?.of === current && nextEntry.createdAt === entry.createdAt) {
+        this.#createdOrder = { of: sessions, order: this.#createdOrder.order };
+      }
+      return { value: sessions, answer: undefined };
     });
   }
 
@@ -174,16 +193,16 @@ export class SessionIndex {
   }
 
   delete(sessionId: string): Promise<void> {
-    return this.#change((sessions) => {
-      sessions.delete(sessionId);
-    });
-  }
-
-  /** `apply` changes a copy of the sessions. */
-  #change(apply: (sessions: Map<string, SessionEntry>) => void): Promise<void> {
     return this.#file.change((current) => {
+      if (!current.has(sessionId)) return { answer: undefined };
       const sessions = new Map(current);
-      apply(sessions);
+      sessions.delete(sessionId);
+      if (this.#createdOrder?.of === current) {
+        this.#createdOrder = {
+          of: sessions,
+          order: this.#createdOrder.order.filter(([, id]) => id !== sessionId),
+        };
+      }
       return { value: sessions, answer: undefined };
     });
   }
