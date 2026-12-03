@@ -1,4 +1,4 @@
-import type { Conversation, ToolItem } from "./conversation.ts";
+import type { Conversation, Item, ToolItem } from "./conversation.ts";
 import { textOf } from "./conversation.ts";
 import { type DiffLine, type ToolFacts, toolFacts } from "./facts.ts";
 
@@ -52,8 +52,38 @@ const factsFor = (tool: ToolItem): ToolFacts => {
   return facts;
 };
 
+const isEditRelevant = (item: Item): boolean =>
+  item.kind === "user" || (item.kind === "tool" && item.status === "completed");
+
+const editsByFirst = new WeakMap<Item, { items: readonly Item[]; result: TurnEdits[] }>();
+
+const sameRelevantEdits = (a: readonly Item[], b: readonly Item[]): boolean => {
+  if (b.length < a.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ai = a[i] as Item;
+    const bi = b[i] as Item;
+    if (ai !== bi && (isEditRelevant(ai) || isEditRelevant(bi))) return false;
+  }
+  for (let i = a.length; i < b.length; i++) {
+    if (isEditRelevant(b[i] as Item)) return false;
+  }
+  return true;
+};
+
+const EMPTY_EDITS: TurnEdits[] = [];
+
 /** The edits of a session, by turn, the latest turn first and each turn's edits in the order they were made. */
 export const sessionEdits = (conversation: Conversation): TurnEdits[] => {
+  const first = conversation.items[0];
+  if (first === undefined) return EMPTY_EDITS;
+  const cached = editsByFirst.get(first);
+  if (cached !== undefined) {
+    if (cached.items === conversation.items) return cached.result;
+    if (sameRelevantEdits(cached.items, conversation.items)) {
+      cached.items = conversation.items;
+      return cached.result;
+    }
+  }
   const turns = new Map<number, TurnEdits>();
   const prompts = new Map<number, string>();
   for (const item of conversation.items) {
@@ -84,7 +114,9 @@ export const sessionEdits = (conversation: Conversation): TurnEdits[] => {
     turn.deletions += edit.deletions;
     turns.set(item.turn, turn);
   }
-  return [...turns.values()]
+  const result = [...turns.values()]
     .map((turn) => ({ ...turn, prompt: prompts.get(turn.turn) }))
     .sort((a, b) => b.turn - a.turn);
+  editsByFirst.set(first, { items: conversation.items, result });
+  return result;
 };

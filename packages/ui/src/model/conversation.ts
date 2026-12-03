@@ -377,25 +377,63 @@ const contextOfMeta = (
   };
 };
 
-/** The compactions of a list of items, counted once: the window asks on every change of its state. */
-const compactionsSeen = new WeakMap<Item[], { done: number; going: boolean }>();
+/** Shared index across a linear chain of item arrays; forked snapshots clone on divergence. */
+type SharedItemIndex = {
+  byKey: Map<string, number>;
+  subagents: Map<string, number>;
+  len: number;
+};
+
+type ItemMeta = {
+  shared: SharedItemIndex;
+  compactionsDone: number;
+  compactionsGoing: number;
+  openTools: number;
+};
+
+const itemMeta = new WeakMap<readonly Item[], ItemMeta>();
+
+const FINAL: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
+
+const isToolOpen = (item: Item): item is ToolItem =>
+  item.kind === "tool" && !FINAL.has(item.status ?? "pending");
+
+const buildMeta = (items: readonly Item[]): ItemMeta => {
+  const byKey = new Map<string, number>();
+  const subagents = new Map<string, number>();
+  let compactionsDone = 0;
+  let compactionsGoing = 0;
+  let openTools = 0;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i] as Item;
+    byKey.set(`${item.kind}:${item.id}`, i);
+    if (item.kind === "tool") {
+      if (!FINAL.has(item.status ?? "pending")) openTools += 1;
+      if (item.subagent?.id !== undefined) subagents.set(item.subagent.id, i);
+    } else if (item.kind === "compaction") {
+      if (item.status === "completed") compactionsDone += 1;
+      else if (item.status === "in_progress") compactionsGoing += 1;
+    }
+  }
+  const meta: ItemMeta = {
+    shared: { byKey, subagents, len: items.length },
+    compactionsDone,
+    compactionsGoing,
+    openTools,
+  };
+  itemMeta.set(items, meta);
+  return meta;
+};
+
+const metaOf = (items: readonly Item[]): ItemMeta => itemMeta.get(items) ?? buildMeta(items);
 
 export const contextOf = (c: Conversation): ContextState => {
-  let counted = compactionsSeen.get(c.items);
-  if (counted === undefined) {
-    counted = { done: 0, going: false };
-    for (const item of c.items) {
-      if (item.kind !== "compaction") continue;
-      if (item.status === "completed") counted.done += 1;
-      else if (item.status === "in_progress") counted.going = true;
-    }
-    compactionsSeen.set(c.items, counted);
-  }
+  const meta = metaOf(c.items);
   // Only while something is running: one never told as over (its process went with the daemon) is not "now".
   return {
     usage: c.usage,
-    compactions: counted.done,
-    compacting: counted.going && c.status !== "idle",
+    compactions: meta.compactionsDone,
+    compacting: meta.compactionsGoing > 0 && c.status !== "idle",
   };
 };
 
@@ -506,9 +544,11 @@ const commandsOf = (value: unknown): Command[] =>
       })
     : [];
 
-const FINAL: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
-
 type Fields = Record<string, unknown>;
+
+type Draft = {
+  owned: WeakSet<object>;
+};
 
 /** The ACP patch rule for one field: undefined keeps the old value, null clears, else replaces. */
 const patch = <T>(old: T | undefined, next: unknown): T | undefined => {
@@ -518,22 +558,81 @@ const patch = <T>(old: T | undefined, next: unknown): T | undefined => {
 };
 
 /**
- * Where an item is, by its kind and id (unique: `upsert` keeps them so). Looked for from the end: what is being told
- * is almost always the newest item, so a streamed chunk finds it at once however long the conversation is.
+ * Where an item is, by its kind and id (unique: `upsert` keeps them so). Tail checked first so streamed chunks pay two
+ * comparisons; older items resolve in O(1) via `ItemMeta`.
  */
 const indexOf = (items: readonly Item[], kind: Item["kind"], id: string): number => {
-  for (let at = items.length - 1; at >= 0; at--) {
+  const lastAt = items.length - 1;
+  if (lastAt >= 0) {
+    const tail = items[lastAt] as Item;
+    if (tail.id === id && tail.kind === kind) return lastAt;
+  }
+  if (lastAt <= 0) return -1;
+  const hit = metaOf(items).shared.byKey.get(`${kind}:${id}`);
+  if (hit !== undefined && hit < items.length) {
+    const item = items[hit] as Item;
+    if (item.id === id && item.kind === kind) return hit;
+  }
+  for (let at = lastAt - 1; at >= 0; at--) {
     const item = items[at] as Item;
     if (item.id === id && item.kind === kind) return at;
   }
   return -1;
 };
 
-const upsert = (items: Item[], next: Item): Item[] => {
+const adjustMeta = (meta: ItemMeta, old: Item | undefined, next: Item, index: number): void => {
+  if (old !== undefined) {
+    if (isToolOpen(old)) meta.openTools -= 1;
+    else if (old.kind === "compaction") {
+      if (old.status === "completed") meta.compactionsDone -= 1;
+      else if (old.status === "in_progress") meta.compactionsGoing -= 1;
+    }
+  }
+  if (isToolOpen(next)) meta.openTools += 1;
+  else if (next.kind === "compaction") {
+    if (next.status === "completed") meta.compactionsDone += 1;
+    else if (next.status === "in_progress") meta.compactionsGoing += 1;
+  }
+  if (next.kind === "tool" && next.subagent?.id !== undefined) {
+    meta.shared.subagents.set(next.subagent.id, index);
+  }
+};
+
+const upsert = (items: Item[], next: Item, draft?: Draft): Item[] => {
   const at = indexOf(items, next.kind, next.id);
-  if (at === -1) return [...items, next];
-  const copy = items.slice();
-  copy[at] = next;
+  const prev = metaOf(items);
+  let shared = prev.shared;
+  if (at === -1 && shared.len !== items.length) {
+    shared = {
+      byKey: new Map(shared.byKey),
+      subagents: new Map(shared.subagents),
+      len: items.length,
+    };
+  }
+  const index = at === -1 ? items.length : at;
+  const old = at === -1 ? undefined : items[at];
+  if (at === -1) {
+    shared.byKey.set(`${next.kind}:${next.id}`, index);
+    shared.len = index + 1;
+  }
+  if (draft?.owned.has(items)) {
+    if (at === -1) items.push(next);
+    else items[at] = next;
+    prev.shared = shared;
+    adjustMeta(prev, old, next, index);
+    return items;
+  }
+  const copy = at === -1 ? [...items, next] : items.slice();
+  if (at !== -1) copy[at] = next;
+  const meta: ItemMeta = {
+    shared,
+    compactionsDone: prev.compactionsDone,
+    compactionsGoing: prev.compactionsGoing,
+    openTools: prev.openTools,
+  };
+  adjustMeta(meta, old, next, index);
+  itemMeta.set(copy, meta);
+  if (draft !== undefined) draft.owned.add(copy);
   return copy;
 };
 
@@ -548,12 +647,26 @@ const asBlocks = (content: unknown): Block[] =>
   Array.isArray(content) ? (content as Block[]) : [];
 
 /** Appends a block, joining text onto the text before it so a stream is one run of text. */
-const appendBlock = (blocks: Block[], block: Block): Block[] => {
+const appendBlock = (blocks: Block[], block: Block, draft?: Draft): Block[] => {
   const last = blocks.at(-1);
   if (block.type === "text" && last?.type === "text") {
-    return [...blocks.slice(0, -1), { ...last, text: String(last.text) + String(block.text) }];
+    const joined: Block = { ...last, text: String(last.text) + String(block.text) };
+    if (draft?.owned.has(blocks)) {
+      blocks[blocks.length - 1] = joined;
+      return blocks;
+    }
+    const copy = blocks.slice();
+    copy[copy.length - 1] = joined;
+    if (draft !== undefined) draft.owned.add(copy);
+    return copy;
   }
-  return [...blocks, block];
+  if (draft?.owned.has(blocks)) {
+    blocks.push(block);
+    return blocks;
+  }
+  const copy = [...blocks, block];
+  if (draft !== undefined) draft.owned.add(copy);
+  return copy;
 };
 
 /** A time as the model keeps it: milliseconds since the epoch, or undefined for anything that is not one. */
@@ -572,13 +685,14 @@ const messageUpdate = (
   update: Fields,
   chunk: boolean,
   at: number | undefined,
+  draft?: Draft,
 ): Conversation => {
   const id = String(update.messageId);
   const old = find(c.items, kind, id);
   let blocks = old?.blocks ?? [];
   if (chunk) {
     if (update.content !== undefined && update.content !== null) {
-      blocks = appendBlock(blocks, update.content as Block);
+      blocks = appendBlock(blocks, update.content as Block, draft);
     }
   } else if (update.content === null) {
     blocks = [];
@@ -589,14 +703,18 @@ const messageUpdate = (
   const lastAt = at ?? old?.lastAt;
   return {
     ...c,
-    items: upsert(c.items, {
-      kind,
-      id,
-      blocks,
-      turn: old?.turn ?? c.turns,
-      ...began(old, at),
-      ...(lastAt !== undefined ? { lastAt } : {}),
-    }),
+    items: upsert(
+      c.items,
+      {
+        kind,
+        id,
+        blocks,
+        turn: old?.turn ?? c.turns,
+        ...began(old, at),
+        ...(lastAt !== undefined ? { lastAt } : {}),
+      },
+      draft,
+    ),
   };
 };
 
@@ -605,6 +723,7 @@ const toolUpdate = (
   update: Fields,
   at: number | undefined,
   streamed = false,
+  draft?: Draft,
 ): Conversation => {
   const id = String(update.toolCallId);
   const old = find(c.items, "tool", id);
@@ -649,9 +768,9 @@ const toolUpdate = (
   if (old === undefined && waiting !== undefined) {
     next.subagent = waiting;
     const { [id]: _taken, ...rest } = c.waiting;
-    return { ...c, items: upsert(c.items, next), waiting: rest };
+    return { ...c, items: upsert(c.items, next, draft), waiting: rest };
   }
-  return { ...c, items: upsert(c.items, next) };
+  return { ...c, items: upsert(c.items, next, draft) };
 };
 
 /**
@@ -692,6 +811,7 @@ const rewriteSubagent = (
   c: Conversation,
   rewrite: (sub: Subagent) => Subagent | undefined,
   depth = 0,
+  draft?: Draft,
 ): Conversation | undefined => {
   if (depth > MAX_DEPTH) return undefined;
   for (const item of c.items) {
@@ -699,10 +819,11 @@ const rewriteSubagent = (
     const sub = item.subagent;
     let next = rewrite(sub);
     if (next === undefined && sub.conversation !== undefined) {
-      const inner = rewriteSubagent(sub.conversation, rewrite, depth + 1);
+      const inner = rewriteSubagent(sub.conversation, rewrite, depth + 1, draft);
       if (inner !== undefined) next = { ...sub, conversation: inner };
     }
-    if (next !== undefined) return { ...c, items: upsert(c.items, { ...item, subagent: next }) };
+    if (next !== undefined)
+      return { ...c, items: upsert(c.items, { ...item, subagent: next }, draft) };
   }
   for (const [callId, sub] of Object.entries(c.waiting)) {
     const next = rewrite(sub);
@@ -719,18 +840,47 @@ const withChild = (
   c: Conversation,
   childId: string,
   change: (conversation: Conversation) => Conversation,
-): Conversation | undefined =>
-  rewriteSubagent(c, (sub) =>
-    sub.id === childId
-      ? { ...sub, conversation: change(sub.conversation ?? emptyConversation()) }
-      : undefined,
+  draft?: Draft,
+): Conversation | undefined => {
+  const hit = metaOf(c.items).shared.subagents.get(childId);
+  if (hit !== undefined && hit < c.items.length) {
+    const item = c.items[hit];
+    if (item !== undefined && isSubagentCall(item) && item.subagent.id === childId) {
+      const sub = item.subagent;
+      return {
+        ...c,
+        items: upsert(
+          c.items,
+          {
+            ...item,
+            subagent: { ...sub, conversation: change(sub.conversation ?? emptyConversation()) },
+          },
+          draft,
+        ),
+      };
+    }
+  }
+  return rewriteSubagent(
+    c,
+    (sub) =>
+      sub.id === childId
+        ? { ...sub, conversation: change(sub.conversation ?? emptyConversation()) }
+        : undefined,
+    0,
+    draft,
   );
+};
 
 /**
  * The Agent call that started the sub-agent `childId`, wherever it is (in a sub-agent's conversation, for one a
  * sub-agent started). Undefined when it is not known here: a permission it asks for still says that a sub-agent asks.
  */
 export const subagentCallOf = (c: Conversation, childId: string): ToolItem | undefined => {
+  const hit = metaOf(c.items).shared.subagents.get(childId);
+  if (hit !== undefined && hit < c.items.length) {
+    const item = c.items[hit];
+    if (item !== undefined && isSubagentCall(item) && item.subagent.id === childId) return item;
+  }
   for (const call of subagentCalls(c)) if (call.subagent.id === childId) return call;
   return undefined;
 };
@@ -750,6 +900,7 @@ const childUpdate = (
   c: Conversation,
   update: Fields,
   record: { at?: number | undefined } | undefined,
+  draft?: Draft,
 ): Conversation => {
   const inner = update.update as Fields | null | undefined;
   if (
@@ -760,8 +911,12 @@ const childUpdate = (
     !CHILD_KINDS.has(inner.sessionUpdate)
   )
     return { ...c, ignored: c.ignored + 1 };
-  const next = withChild(c, update.childId, (conversation) =>
-    applyUpdate(conversation, inner as unknown as SessionUpdate, record),
+  const next = withChild(
+    c,
+    update.childId,
+    (conversation) =>
+      applyUpdateWithDraft(conversation, inner as unknown as SessionUpdate, record, draft),
+    draft,
   );
   return next ?? { ...c, ignored: c.ignored + 1 };
 };
@@ -798,7 +953,12 @@ const ended = (conversation: Conversation | undefined, depth = 0): Conversation 
   };
 };
 
-const subagentUpdate = (c: Conversation, update: Fields, nested = false): Conversation => {
+const subagentUpdate = (
+  c: Conversation,
+  update: Fields,
+  nested = false,
+  draft?: Draft,
+): Conversation => {
   const meta = (update._meta as Record<string, unknown> | null | undefined)?.["cycle/subagent"] as
     | Record<string, unknown>
     | undefined;
@@ -806,7 +966,12 @@ const subagentUpdate = (c: Conversation, update: Fields, nested = false): Conver
   if (callId === undefined || meta === undefined) return { ...c, ignored: c.ignored + 1 };
   // A sub-agent started by a sub-agent: its call is in that sub-agent's conversation.
   if (typeof meta.parentId === "string" && !nested) {
-    const next = withChild(c, meta.parentId, (inner) => subagentUpdate(inner, update, true));
+    const next = withChild(
+      c,
+      meta.parentId,
+      (inner) => subagentUpdate(inner, update, true, draft),
+      draft,
+    );
     return next ?? { ...c, ignored: c.ignored + 1 };
   }
   const tool = find(c.items, "tool", callId);
@@ -854,10 +1019,10 @@ const subagentUpdate = (c: Conversation, update: Fields, nested = false): Conver
     const kept = Object.entries(rest).slice(-(MAX_WAITING - 1));
     return { ...c, waiting: { ...Object.fromEntries(kept), [callId]: next } };
   }
-  return { ...c, items: upsert(c.items, { ...tool, subagent: next }) };
+  return { ...c, items: upsert(c.items, { ...tool, subagent: next }, draft) };
 };
 
-const stateUpdate = (c: Conversation, update: Fields): Conversation => {
+const stateUpdate = (c: Conversation, update: Fields, draft?: Draft): Conversation => {
   const state = update.state;
   if (state !== "running" && state !== "idle" && state !== "requires_action")
     return { ...c, ignored: c.ignored + 1 };
@@ -868,14 +1033,44 @@ const stateUpdate = (c: Conversation, update: Fields): Conversation => {
   // Work that was still going when the turn ended will not finish, however the turn ended: the agent
   // says so for a call it left (it ends it as cancelled), and a record made before it did is read the same. A call
   // that never got a status is pending (`isLive`), so it ends too: adapters send partial updates (4f5eee69).
-  const items = c.items.map((item) =>
-    item.kind === "tool" && !FINAL.has(item.status ?? "pending")
-      ? { ...item, status: "cancelled" }
-      : item,
-  );
+  const prev = metaOf(c.items);
+  let items = c.items;
+  if (prev.openTools > 0) {
+    if (draft?.owned.has(items)) {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i] as Item;
+        if (isToolOpen(item)) items[i] = { ...item, status: "cancelled" };
+      }
+      prev.openTools = 0;
+    } else {
+      items = c.items.map((item) => (isToolOpen(item) ? { ...item, status: "cancelled" } : item));
+      itemMeta.set(items, { ...prev, openTools: 0 });
+      if (draft !== undefined) draft.owned.add(items);
+    }
+  }
   const stop: StopReason = { stopReason: reason };
   if (update.error !== undefined) stop.error = update.error as StopReason["error"];
   return { ...c, items, status: "idle", turns: c.turns + 1, stops: [...c.stops, stop] };
+};
+
+const applyUpdateWithDraft = (
+  c: Conversation,
+  update: SessionUpdate,
+  record?: { at?: number | undefined },
+  draft?: Draft,
+): Conversation => {
+  const u = update as unknown as Fields;
+  const begins =
+    u.sessionUpdate === "user_message" ||
+    u.sessionUpdate === "user_message_chunk" ||
+    (u.sessionUpdate === "state_update" &&
+      (u.state === "running" || u.state === "requires_action"));
+  return applyOne(
+    begins && c.suggestion !== undefined ? { ...c, suggestion: undefined } : c,
+    u,
+    record,
+    draft,
+  );
 };
 
 /**
@@ -887,49 +1082,37 @@ export const applyUpdate = (
   c: Conversation,
   update: SessionUpdate,
   record?: { at?: number | undefined },
-): Conversation => {
-  const u = update as unknown as Fields;
-  // A turn begins (a message, or the agent at work): what was suggested for after the last one no longer fits.
-  const begins =
-    u.sessionUpdate === "user_message" ||
-    u.sessionUpdate === "user_message_chunk" ||
-    (u.sessionUpdate === "state_update" &&
-      (u.state === "running" || u.state === "requires_action"));
-  return applyOne(
-    begins && c.suggestion !== undefined ? { ...c, suggestion: undefined } : c,
-    u,
-    record,
-  );
-};
+): Conversation => applyUpdateWithDraft(c, update, record);
 
 const applyOne = (
   c: Conversation,
   u: Fields,
   record?: { at?: number | undefined },
+  draft?: Draft,
 ): Conversation => {
   const when = timeOf(record?.at);
   switch (u.sessionUpdate) {
     case "user_message":
-      return messageUpdate(c, "user", u, false, when);
+      return messageUpdate(c, "user", u, false, when, draft);
     case "user_message_chunk":
-      return messageUpdate(c, "user", u, true, when);
+      return messageUpdate(c, "user", u, true, when, draft);
     case "agent_message":
-      return messageUpdate(c, "agent", u, false, when);
+      return messageUpdate(c, "agent", u, false, when, draft);
     case "agent_message_chunk":
-      return messageUpdate(c, "agent", u, true, when);
+      return messageUpdate(c, "agent", u, true, when, draft);
     case "agent_thought":
-      return messageUpdate(c, "thought", u, false, when);
+      return messageUpdate(c, "thought", u, false, when, draft);
     case "agent_thought_chunk":
-      return messageUpdate(c, "thought", u, true, when);
+      return messageUpdate(c, "thought", u, true, when, draft);
     case "tool_call_update":
-      return toolUpdate(c, u, when);
+      return toolUpdate(c, u, when, false, draft);
     case "tool_call_content_chunk": {
       const old = find(c.items, "tool", String(u.toolCallId));
-      const content = appendBlock(old?.content ?? [], (u.content ?? {}) as Block);
-      return toolUpdate(c, { toolCallId: u.toolCallId, content }, when, true);
+      const content = appendBlock(old?.content ?? [], (u.content ?? {}) as Block, draft);
+      return toolUpdate(c, { toolCallId: u.toolCallId, content }, when, true, draft);
     }
     case "state_update":
-      return stateUpdate(c, u);
+      return stateUpdate(c, u, draft);
     case "plan_update": {
       const plan = u.plan as { type?: string; planId?: string; entries?: PlanEntry[] } | undefined;
       if (plan?.type !== "items" || plan.planId === undefined)
@@ -938,13 +1121,17 @@ const applyOne = (
       return {
         ...c,
         planId: plan.planId,
-        items: upsert(c.items, {
-          kind: "plan",
-          id: plan.planId,
-          turn: old?.turn ?? c.turns,
-          ...began(old, when),
-          entries: plan.entries ?? [],
-        }),
+        items: upsert(
+          c.items,
+          {
+            kind: "plan",
+            id: plan.planId,
+            turn: old?.turn ?? c.turns,
+            ...began(old, when),
+            entries: plan.entries ?? [],
+          },
+          draft,
+        ),
       };
     }
     case "plan_removed": {
@@ -952,6 +1139,7 @@ const applyOne = (
       if (planId === undefined) return { ...c, ignored: c.ignored + 1 };
       if (!find(c.items, "plan", planId)) return c;
       const items = c.items.filter((i) => !(i.kind === "plan" && i.id === planId));
+      if (draft !== undefined) draft.owned.add(items);
       let nextPlanId = c.planId;
       if (nextPlanId === planId) {
         nextPlanId = undefined;
@@ -981,8 +1169,8 @@ const applyOne = (
       }
       return {
         ...c,
-        items: [
-          ...c.items,
+        items: upsert(
+          c.items,
           {
             kind: "notice",
             id,
@@ -992,7 +1180,8 @@ const applyOne = (
             title: String(u.title),
             ...(retry !== undefined ? { retry } : {}),
           },
-        ],
+          draft,
+        ),
       };
     }
     case "usage_update": {
@@ -1078,9 +1267,9 @@ const applyOne = (
       };
     }
     case "subagent_update":
-      return subagentUpdate(c, u);
+      return subagentUpdate(c, u, false, draft);
     case CHILD_UPDATE:
-      return childUpdate(c, u, record);
+      return childUpdate(c, u, record, draft);
     case "compaction_update": {
       const id = typeof u.compactionId === "string" ? u.compactionId : undefined;
       const status = u.status;
@@ -1100,13 +1289,17 @@ const applyOne = (
         ...(compacted && c.usage !== undefined
           ? { usage: { ...c.usage, beforeCompaction: true as const } }
           : {}),
-        items: upsert(c.items, {
-          kind: "compaction",
-          id,
-          turn: old?.turn ?? c.turns,
-          ...began(old, when),
-          status: next,
-        }),
+        items: upsert(
+          c.items,
+          {
+            kind: "compaction",
+            id,
+            turn: old?.turn ?? c.turns,
+            ...began(old, when),
+            status: next,
+          },
+          draft,
+        ),
       };
     }
     case "compaction_summary_chunk":
@@ -1130,11 +1323,20 @@ const applyOne = (
 export const reduce = (
   updates: SessionUpdate[],
   from: Conversation = emptyConversation(),
-): Conversation => updates.reduce((c, u) => applyUpdate(c, u), from);
+): Conversation => {
+  const draft: Draft = { owned: new WeakSet() };
+  let current = from;
+  for (const update of updates) current = applyUpdateWithDraft(current, update, undefined, draft);
+  return current;
+};
 
 /** What the composer may do: a turn is over and nothing waits for the user. */
 export const canPrompt = (c: Conversation): boolean => c.status === "idle";
 
 /** The text of a message's blocks, for copying and for tests. */
-export const textOf = (blocks: Block[]): string =>
-  blocks.map((b) => (b.type === "text" ? String(b.text) : "")).join("");
+export const textOf = (blocks: Block[]): string => {
+  if (blocks.length === 1) return blocks[0]?.type === "text" ? String(blocks[0].text) : "";
+  let out = "";
+  for (const b of blocks) if (b.type === "text") out += String(b.text);
+  return out;
+};

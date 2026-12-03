@@ -6,7 +6,7 @@ import type {
   ConnectorInfo,
   ConnectorProblem,
 } from "../api.ts";
-import { answered, readInto, type StoreKit } from "./core.ts";
+import { answered, readInto, reloadIfRead, type StoreKit, upsertById } from "./core.ts";
 
 type Problem = { problem: ConnectorProblem; message?: string };
 
@@ -17,31 +17,28 @@ export class ConnectorsSlice {
     this.#kit = kit;
   }
 
-  /** A change there, here or elsewhere: read again, if the page has asked about them. */
   changed(locationId: string): void {
-    if (this.#kit.state().connectors[locationId] !== undefined) void this.load(locationId);
+    reloadIfRead(this.#kit, "connectors", locationId, () => this.load(locationId));
   }
 
-  /** Reads the location's connectors into the state; why it could not is kept there too. */
   load = (locationId: string): Promise<void> =>
     readInto(this.#kit, "connectors", locationId, async () => ({
       list: await this.#kit.bridge.listConnectors(locationId),
     }));
 
-  /** One connector as an answer gave it, in place: the list is right before the change event reads it again. */
-  #put(locationId: string, connector: ConnectorInfo): void {
+  #updateList(locationId: string, fn: (list: ConnectorInfo[]) => ConnectorInfo[]): void {
     this.#kit.set((s) => {
       const list = s.connectors[locationId]?.list;
-      if (list === undefined) return {};
-      const at = list.findIndex((c) => c.id === connector.id);
-      const next = at < 0 ? [...list, connector] : list.map((c, i) => (i === at ? connector : c));
-      return { connectors: { ...s.connectors, [locationId]: { list: next } } };
+      return list === undefined
+        ? {}
+        : { connectors: { ...s.connectors, [locationId]: { list: fn(list) } } };
     });
   }
 
   async #answer<T extends object>(locationId: string, answer: Promise<T>): Promise<T | Problem> {
     const result = await answered(answer);
-    if ("connector" in result) this.#put(locationId, result.connector as ConnectorInfo);
+    if ("connector" in result)
+      this.#updateList(locationId, (list) => upsertById(list, result.connector as ConnectorInfo));
     return result;
   }
 
@@ -51,20 +48,10 @@ export class ConnectorsSlice {
   update = (locationId: string, id: string, change: ConnectorChange): Promise<ConnectorAnswer> =>
     this.#answer(locationId, this.#kit.bridge.updateConnector(locationId, id, change));
 
-  /** Removes a connector and its credentials. The panel has asked the person first. */
   remove = async (locationId: string, id: string): Promise<{ removed: true } | Problem> => {
     const answer = await answered(this.#kit.bridge.removeConnector(locationId, id));
     if ("removed" in answer)
-      this.#kit.set((s) => {
-        const list = s.connectors[locationId]?.list;
-        if (list === undefined) return {};
-        return {
-          connectors: {
-            ...s.connectors,
-            [locationId]: { list: list.filter((c) => c.id !== id) },
-          },
-        };
-      });
+      this.#updateList(locationId, (list) => list.filter((c) => c.id !== id));
     return answer;
   };
 

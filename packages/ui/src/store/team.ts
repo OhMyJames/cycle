@@ -1,7 +1,7 @@
 // Each location's team (company) models (docs/protocol.md §10 "团队模型"): what the daemon says, never a key. The page
 // reads it when shown; a `team` event (here or elsewhere) reads it again, and the menus of the agents with it.
 import type { TeamStatus } from "../api.ts";
-import { messageOf, type StoreKit } from "./core.ts";
+import { messageOf, reloadIfRead, type StoreKit } from "./core.ts";
 
 export class TeamSlice {
   readonly #kit: StoreKit;
@@ -10,9 +10,8 @@ export class TeamSlice {
     this.#kit = kit;
   }
 
-  /** A change there or elsewhere: read again if the page asked about it. */
   changed(locationId: string): void {
-    if (this.#kit.state().team[locationId] !== undefined) void this.load(locationId);
+    reloadIfRead(this.#kit, "team", locationId, () => this.load(locationId));
   }
 
   #put(

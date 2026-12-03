@@ -575,17 +575,24 @@ const planOf = (
   view: { top: number; height: number; gap: number },
   stuck: boolean,
 ): Plan => {
+  const n = blocks.length;
   let known = 0;
   let count = 0;
-  for (const block of blocks) {
-    const height = heights.get(block.key);
+  for (let i = 0; i < n; i++) {
+    const height = heights.get((blocks[i] as LaidBlock).key);
     if (height !== undefined) {
       known += height;
       count += 1;
     }
   }
   const guess = count > 0 ? known / count : GUESS_PX;
-  const sizes = blocks.map((block) => heights.get(block.key) ?? guess);
+  const sizes = new Array<number>(n);
+  let totalHeight = 0;
+  for (let i = 0; i < n; i++) {
+    const size = heights.get((blocks[i] as LaidBlock).key) ?? guess;
+    sizes[i] = size;
+    totalHeight += size;
+  }
   const slice = sliceOf(
     sizes,
     view.gap,
@@ -593,15 +600,23 @@ const planOf = (
     view.height,
     LEAD_PX,
   );
+  if (pinned.size === 0) {
+    const keptLen = slice.end - slice.start;
+    const kept = new Array<number>(keptLen);
+    let shownHeight = 0;
+    for (let i = 0; i < keptLen; i++) {
+      const idx = slice.start + i;
+      kept[i] = idx;
+      shownHeight += sizes[idx] ?? 0;
+    }
+    return { sizes, slice, kept, hidden: Math.max(0, totalHeight - shownHeight) };
+  }
   const near = new Set<number>();
   for (let i = slice.start; i < slice.end; i++) near.add(i);
-  if (pinned.size > 0)
-    blocks.forEach((block, i) => {
-      if (pinned.has(block.key)) near.add(i);
-    });
+  for (let i = 0; i < n; i++) if (pinned.has((blocks[i] as LaidBlock).key)) near.add(i);
   const kept = [...near].sort((a, b) => a - b);
   let hidden = 0;
-  for (let i = 0; i < sizes.length; i++) if (!near.has(i)) hidden += sizes[i] ?? 0;
+  for (let i = 0; i < n; i++) if (!near.has(i)) hidden += sizes[i] ?? 0;
   return { sizes, slice, kept, hidden };
 };
 
@@ -1028,14 +1043,50 @@ export function ConversationView({
 
   const working = conversation.status !== "idle";
   const lastAgent = blocks.findLastIndex((block) => block.kind === "agent");
-  // The last message of each turn that has words: a turn's reply is copied from under it, all it wrote, as markdown.
+  // Past turns' reply-end keys are stable once their turn ends; only scan from the current turn onward on each chunk.
+  const pastEnds = useRef<{
+    turns: number;
+    mode: string;
+    ends: Map<number, string>;
+    scanFrom: number;
+  }>({
+    turns: -1,
+    mode: "",
+    ends: new Map(),
+    scanFrom: 0,
+  });
   const replyEnds = useMemo(() => {
-    const ends = new Map<number, string>();
-    for (const block of blocks)
-      if (block.kind === "agent" && block.item.blocks.some(hasWords))
-        ends.set(block.turn, block.key);
-    return new Set(ends.values());
-  }, [blocks]);
+    const activeTurn = conversation.turns;
+    let base = pastEnds.current;
+    if (
+      base.turns !== activeTurn ||
+      base.mode !== mode ||
+      base.scanFrom > blocks.length ||
+      (base.scanFrom > 0 && (blocks[base.scanFrom - 1]?.turn ?? activeTurn) >= activeTurn)
+    ) {
+      const ends = new Map<number, string>();
+      let scanFrom = blocks.length;
+      for (let i = 0; i < blocks.length; i++) {
+        const block = blocks[i] as LaidBlock;
+        if (block.turn >= activeTurn) {
+          scanFrom = i;
+          break;
+        }
+        if (block.kind === "agent" && block.item.blocks.some(hasWords))
+          ends.set(block.turn, block.key);
+      }
+      base = { turns: activeTurn, mode, ends, scanFrom };
+      pastEnds.current = base;
+    }
+    let activeKey: string | undefined;
+    for (let i = base.scanFrom; i < blocks.length; i++) {
+      const block = blocks[i] as LaidBlock;
+      if (block.kind === "agent" && block.item.blocks.some(hasWords)) activeKey = block.key;
+    }
+    const out = new Set(base.ends.values());
+    if (activeKey !== undefined) out.add(activeKey);
+    return out;
+  }, [blocks, conversation.turns, mode]);
   // Read at the press, from what is laid then: one function for the view's life, so a block that did not change is not
   // drawn again.
   const replyOf = useCallback(

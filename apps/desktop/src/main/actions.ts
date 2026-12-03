@@ -774,6 +774,18 @@ export class LocationActions {
 
   // ---- plugins (docs/protocol.md §15) ----
 
+  #pluginAction<T extends object>(
+    locationId: string,
+    act: (client: CycleClient) => Promise<T>,
+    report: (answer: T | PluginFailure) => void,
+  ): Promise<T | PluginFailure> {
+    return runAction(
+      () => act(this.#runtime.connection(locationId).client),
+      pluginProblemOf,
+      report,
+    );
+  }
+
   listPlugins(
     locationId: string,
     agentId: string,
@@ -788,17 +800,14 @@ export class LocationActions {
     return this.#runtime.connection(locationId).client.availablePlugins(query);
   }
 
-  /** The page asked the person first: a plugin can run code on that machine. */
-  async installPlugin(
+  installPlugin(
     locationId: string,
     agentId: string,
     id: string,
   ): Promise<{ plugin: PluginInfo } | PluginFailure> {
-    return runAction(
-      async () => ({
-        plugin: await this.#runtime.connection(locationId).client.installPlugin(agentId, id),
-      }),
-      pluginProblemOf,
+    return this.#pluginAction(
+      locationId,
+      async (c) => ({ plugin: await c.installPlugin(agentId, id) }),
       (answer) =>
         this.#runtime.track("plugin_installed", {
           agent: agentOf(agentId),
@@ -808,17 +817,17 @@ export class LocationActions {
     );
   }
 
-  async uninstallPlugin(
+  uninstallPlugin(
     locationId: string,
     agentId: string,
     id: string,
   ): Promise<{ removed: true } | PluginFailure> {
-    return runAction(
-      async () => {
-        await this.#runtime.connection(locationId).client.uninstallPlugin(agentId, id);
+    return this.#pluginAction(
+      locationId,
+      async (c) => {
+        await c.uninstallPlugin(agentId, id);
         return { removed: true as const };
       },
-      pluginProblemOf,
       (answer) =>
         this.#runtime.track("plugin_removed", {
           agent: agentOf(agentId),
@@ -827,14 +836,14 @@ export class LocationActions {
     );
   }
 
-  async updatePlugin(
+  updatePlugin(
     locationId: string,
     agentId: string,
     id: string,
   ): Promise<{ plugin: PluginInfo; updated: boolean } | PluginFailure> {
-    return runAction(
-      () => this.#runtime.connection(locationId).client.updatePlugin(agentId, id),
-      pluginProblemOf,
+    return this.#pluginAction(
+      locationId,
+      (c) => c.updatePlugin(agentId, id),
       (answer) =>
         this.#runtime.track("plugin_updated", {
           agent: agentOf(agentId),
@@ -844,18 +853,16 @@ export class LocationActions {
     );
   }
 
-  async setPluginEnabled(
+  setPluginEnabled(
     locationId: string,
     agentId: string,
     id: string,
     enabled: boolean,
   ): Promise<{ plugin: PluginInfo } | PluginFailure> {
     const on = enabled === true;
-    return runAction(
-      async () => ({
-        plugin: await this.#runtime.connection(locationId).client.setPluginEnabled(agentId, id, on),
-      }),
-      pluginProblemOf,
+    return this.#pluginAction(
+      locationId,
+      async (c) => ({ plugin: await c.setPluginEnabled(agentId, id, on) }),
       (answer) =>
         this.#runtime.track("plugin_toggled", {
           agent: agentOf(agentId),
@@ -865,19 +872,14 @@ export class LocationActions {
     );
   }
 
-  /** The page asked the person first: what a source lists can be installed and run. */
-  async addPluginSource(
+  addPluginSource(
     locationId: string,
     agentId: string,
     location: string,
   ): Promise<{ source: PluginSourceInfo } | PluginFailure> {
-    return runAction(
-      async () => ({
-        source: await this.#runtime
-          .connection(locationId)
-          .client.addPluginSource(agentId, location),
-      }),
-      pluginProblemOf,
+    return this.#pluginAction(
+      locationId,
+      async (c) => ({ source: await c.addPluginSource(agentId, location) }),
       (answer) =>
         this.#runtime.track("plugin_source_added", {
           agent: agentOf(agentId),
@@ -887,17 +889,17 @@ export class LocationActions {
     );
   }
 
-  async removePluginSource(
+  removePluginSource(
     locationId: string,
     agentId: string,
     id: string,
   ): Promise<{ removed: true } | PluginFailure> {
-    return runAction(
-      async () => {
-        await this.#runtime.connection(locationId).client.removePluginSource(agentId, id);
+    return this.#pluginAction(
+      locationId,
+      async (c) => {
+        await c.removePluginSource(agentId, id);
         return { removed: true as const };
       },
-      pluginProblemOf,
       (answer) =>
         this.#runtime.track("plugin_source_removed", {
           agent: agentOf(agentId),
@@ -906,16 +908,16 @@ export class LocationActions {
     );
   }
 
-  async refreshPluginSources(
+  refreshPluginSources(
     locationId: string,
     agentId: string,
   ): Promise<{ refreshed: true } | PluginFailure> {
-    return runAction(
-      async () => {
-        await this.#runtime.connection(locationId).client.refreshPluginSources(agentId);
+    return this.#pluginAction(
+      locationId,
+      async (c) => {
+        await c.refreshPluginSources(agentId);
         return { refreshed: true as const };
       },
-      pluginProblemOf,
       (answer) =>
         this.#runtime.track("plugin_sources_refreshed", {
           agent: agentOf(agentId),

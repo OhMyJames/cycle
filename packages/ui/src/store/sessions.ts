@@ -210,8 +210,12 @@ export class SessionsSlice {
 
   #setView(key: string, view: SessionView): void {
     this.#takeBack(key, view);
-    this.#kit.set((s) => ({ views: { ...s.views, [key]: view } }));
-    this.#touch(key);
+    this.#kit.batch(() => {
+      const had = this.#kit.state().views[key] !== undefined;
+      this.#kit.set((s) => ({ views: { ...s.views, [key]: view } }));
+      if (had && this.#recent.at(-1) === key) return;
+      this.#touch(key);
+    });
   }
 
   /** Marks a view as just used, then drops the least recently used ones beyond the cap. */

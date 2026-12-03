@@ -51,7 +51,13 @@ export const resendOf = (c: Conversation): Resend | undefined => {
   const turn = c.turns - 1;
   const stop = c.stops[turn];
   if (stop?.stopReason !== "error") return undefined;
-  if (c.items.some((item) => item.turn > turn)) return undefined;
+  const tail = c.items.at(-1);
+  if (tail !== undefined && tail.turn > turn) return undefined;
+  for (let i = c.items.length - 2; i >= 0; i--) {
+    const t = c.items[i]?.turn ?? 0;
+    if (t > turn) return undefined;
+    if (t < turn) break;
+  }
   const prompts: Block[][] = [];
   const changed: ToolItem[] = [];
   for (const item of c.items) {

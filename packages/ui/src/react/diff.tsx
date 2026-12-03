@@ -138,9 +138,6 @@ export function Diff() {
     locationId !== undefined && sessionId !== undefined
       ? viewKey(locationId, sessionId)
       : undefined;
-  const conversation = useAppState((s) =>
-    key !== undefined ? s.views[key]?.conversation : undefined,
-  );
   const session = useAppState((s) =>
     locationId !== undefined
       ? s.sessions[locationId]?.find((x) => x.sessionId === sessionId)
@@ -187,12 +184,7 @@ export function Diff() {
   return (
     <div data-slot="diff" data-wrap={wrap || undefined}>
       {shown === "session" ? (
-        <SessionView
-          sessionKey={key}
-          conversation={conversation}
-          cwd={session?.cwd}
-          views={views}
-        />
+        <SessionView sessionKey={key} cwd={session?.cwd} views={views} />
       ) : (
         // One per session: another session's workspace and turns are its own.
         <WorkspaceView
@@ -207,22 +199,23 @@ export function Diff() {
   );
 }
 
+const NO_TURNS: TurnEdits[] = [];
+
 function SessionView({
   sessionKey,
-  conversation,
   cwd,
   views,
 }: {
   sessionKey: string;
-  conversation: Parameters<typeof sessionEdits>[0] | undefined;
   cwd: string | undefined;
   views: ReactNode;
 }) {
   const { t } = useI18n();
-  const turns = useMemo(
-    () => (conversation !== undefined ? sessionEdits(conversation) : []),
-    [conversation],
-  );
+  const hasConversation = useAppState((s) => s.views[sessionKey]?.conversation !== undefined);
+  const turns = useAppState((s) => {
+    const c = s.views[sessionKey]?.conversation;
+    return c !== undefined ? sessionEdits(c) : NO_TURNS;
+  });
   const ids = useMemo(() => turns.flatMap((turn) => turn.edits.map((e) => e.toolId)), [turns]);
   const files = useOpenFiles(ids, "session");
   const additions = turns.reduce((n, turn) => n + turn.additions, 0);
@@ -235,7 +228,7 @@ function SessionView({
         {views}
         {ids.length > 0 ? <Counts additions={additions} deletions={deletions} /> : null}
       </PanelBar>
-      {conversation === undefined ? (
+      {!hasConversation ? (
         <StateBlock tone="loading" size="inline" title={t("overview.loading")} />
       ) : turns.length === 0 ? (
         <StateBlock tone="empty" size="inline" title={t("diff.session.empty")} />
@@ -252,7 +245,7 @@ function SessionView({
         ))
       )}
       {/* What this view covers, under what it shows: said every time, since a change made by a command is not here. */}
-      {conversation !== undefined ? <p data-slot="diff-scope">{t("diff.session.scope")}</p> : null}
+      {hasConversation ? <p data-slot="diff-scope">{t("diff.session.scope")}</p> : null}
     </>
   );
 }

@@ -15,6 +15,7 @@ export type StoreKit = {
   /** The state now. */
   readonly state: () => AppState;
   readonly set: (change: StateChange) => void;
+  readonly batch: <T>(run: () => T) => T;
   /** Runs an action, and shows what went wrong instead of throwing it into the page. */
   readonly attempt: <T>(action: () => Promise<T>) => Promise<T | undefined>;
   readonly track: <N extends UiEventName>(name: N, props: EventProps<N>) => void;
@@ -51,6 +52,20 @@ export const answered = <T>(
 /** The parts of the state kept per location (plugins: per agent on one), each as last read or why it could not be. */
 type ReadPart = "connectors" | "providers" | "vault" | "plugins";
 
+export const upsertById = <T extends { id: string }>(list: readonly T[], item: T): T[] => {
+  const at = list.findIndex((x) => x.id === item.id);
+  return at < 0 ? [...list, item] : list.with(at, item);
+};
+
+export const reloadIfRead = (
+  kit: StoreKit,
+  part: ReadPart | "team",
+  key: string,
+  load: () => Promise<void>,
+): void => {
+  if (kit.state()[part][key] !== undefined) void load();
+};
+
 /**
  * Reads one entry of such a part into the state; why it could not is kept there too. What was read before stays on
  * screen under the error: it is still the last that is known.
@@ -82,6 +97,8 @@ export const readInto = async <P extends ReadPart>(
 export class StoreBase {
   #state: AppState = initialState();
   readonly #listeners = listenerSet();
+  #batchDepth = 0;
+  #batchDirty = false;
   protected readonly bridge: CycleBridge;
   protected readonly kit: StoreKit;
   /** What each session's box holds, written and not sent. */
@@ -104,6 +121,7 @@ export class StoreBase {
       bridge,
       state: () => this.#state,
       set: (change) => this.set(change),
+      batch: (run) => this.batch(run),
       attempt: (action) => this.attempt(action),
       track: (name, props) => this.track(name, props),
       drafts,
@@ -117,10 +135,32 @@ export class StoreBase {
 
   subscribe = this.#listeners.subscribe;
 
+  protected batch<T>(run: () => T): T {
+    this.#batchDepth += 1;
+    try {
+      return run();
+    } finally {
+      this.#batchDepth -= 1;
+      if (this.#batchDepth === 0 && this.#batchDirty) {
+        this.#batchDirty = false;
+        this.#listeners.emit();
+      }
+    }
+  }
+
   protected set(change: StateChange): void {
     const next = typeof change === "function" ? change(this.#state) : change;
+    let changed = false;
+    for (const key of Object.keys(next) as (keyof AppState)[]) {
+      if (!Object.is(this.#state[key], next[key])) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return;
     this.#state = { ...this.#state, ...next };
-    this.#listeners.emit();
+    if (this.#batchDepth > 0) this.#batchDirty = true;
+    else this.#listeners.emit();
   }
 
   protected async attempt<T>(action: () => Promise<T>): Promise<T | undefined> {

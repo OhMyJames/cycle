@@ -175,6 +175,10 @@ export class AppStore extends StoreBase {
   // ---- what main tells us: each to the part it is about ----
 
   #onEvent(event: AppEvent): void {
+    this.batch(() => this.#dispatchEvent(event));
+  }
+
+  #dispatchEvent(event: AppEvent): void {
     switch (event.type) {
       case "account":
         this.#onAccount(event.account);

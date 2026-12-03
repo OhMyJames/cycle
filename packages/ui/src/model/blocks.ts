@@ -20,6 +20,7 @@
 import { type CommandLabel, commandLabel } from "./command-label.ts";
 import type {
   AgentItem,
+  Block,
   CompactionItem,
   Conversation,
   Item,
@@ -30,7 +31,6 @@ import type {
   ToolItem,
   UserItem,
 } from "./conversation.ts";
-import { textOf } from "./conversation.ts";
 import { isPendingReview, isRunningReview, type Review, reviewOf } from "./review.ts";
 
 export type Activity = "run" | "read" | "edit" | "search" | "list" | "fetch" | "advise" | "other";
@@ -267,20 +267,98 @@ export type BlockCache = Map<
 const same = (a: readonly Item[], b: readonly Item[]): boolean =>
   a.length === b.length && a.every((item, at) => item === b[at]);
 
+const hasNonSpaceText = (blocks: readonly Block[]): boolean => {
+  for (const b of blocks) if (b.type === "text" && String(b.text).trim() !== "") return true;
+  return false;
+};
+
+type PrefixTag = { token: object; inEnd: number };
+const prefixTags = new WeakMap<readonly LaidBlock[], PrefixTag>();
+
+type BlockIncremental = {
+  items: readonly Item[];
+  stops: readonly StopReason[];
+  prefixItemCount: number;
+  prefixBlocks: LaidBlock[];
+  prefixToken: object;
+  activeItems: readonly Item[];
+  activeBlocks: LaidBlock[];
+  result: LaidBlock[];
+};
+const blockInc = new WeakMap<BlockCache, BlockIncremental>();
+
+const samePrefixItems = (
+  a: readonly Item[],
+  b: readonly Item[],
+  prefixCount: number,
+  activeTurn: number,
+): boolean => {
+  if (b.length < prefixCount) return false;
+  for (let i = 0; i < prefixCount; i++) if (a[i] !== b[i]) return false;
+  for (let i = prefixCount; i < b.length; i++) if (b[i]?.turn !== activeTurn) return false;
+  return true;
+};
+
 /**
  * The blocks of a conversation, in order. With a `cache`, a turn that has not changed gives back the very blocks it gave
  * before, so a view that remembers its blocks by identity redraws only the turn that is going.
  */
 export const blocksOf = (c: Conversation, cache?: BlockCache): LaidBlock[] => {
+  const activeTurn = c.stops.length;
+  if (cache !== undefined) {
+    const inc = blockInc.get(cache);
+    if (inc !== undefined) {
+      if (inc.items === c.items && inc.stops === c.stops) return inc.result;
+      if (
+        inc.stops === c.stops &&
+        samePrefixItems(inc.items, c.items, inc.prefixItemCount, activeTurn)
+      ) {
+        const activeItems = c.items.slice(inc.prefixItemCount);
+        let activeBlocks: LaidBlock[];
+        if (same(inc.activeItems, activeItems)) {
+          activeBlocks = inc.activeBlocks;
+        } else {
+          activeBlocks =
+            activeItems.length === 0 ? [] : laidTurn(activeTurn, activeItems, undefined);
+          if (activeItems.length > 0)
+            cache.set(activeTurn, { items: activeItems, stop: undefined, blocks: activeBlocks });
+        }
+        const result =
+          inc.prefixBlocks.length === 0 ? activeBlocks : [...inc.prefixBlocks, ...activeBlocks];
+        if (inc.prefixBlocks.length > 0)
+          prefixTags.set(result, { token: inc.prefixToken, inEnd: inc.prefixBlocks.length });
+        blockInc.set(cache, {
+          items: c.items,
+          stops: c.stops,
+          prefixItemCount: inc.prefixItemCount,
+          prefixBlocks: inc.prefixBlocks,
+          prefixToken: inc.prefixToken,
+          activeItems,
+          activeBlocks,
+          result,
+        });
+        return result;
+      }
+    }
+  }
+
   const byTurn = new Map<number, Item[]>();
+  let orderedPrefixCount = 0;
+  let sawActive = false;
+  let ordered = true;
   for (const item of c.items) {
+    if (item.turn === activeTurn) sawActive = true;
+    else if (item.turn < activeTurn && !sawActive) orderedPrefixCount += 1;
+    else ordered = false;
     const items = byTurn.get(item.turn);
     if (items === undefined) byTurn.set(item.turn, [item]);
     else items.push(item);
   }
-  const result: LaidBlock[] = [];
+  const prefixBlocks: LaidBlock[] = [];
+  let activeBlocks: LaidBlock[] = [];
+  let activeItems: Item[] = [];
   // Up to the turn that is going (its number is how many have ended). A turn that ended with nothing in it still says how.
-  for (let turn = 0; turn <= c.stops.length; turn += 1) {
+  for (let turn = 0; turn <= activeTurn; turn += 1) {
     const items = byTurn.get(turn) ?? [];
     const stop = c.stops[turn];
     if (items.length === 0 && stop === undefined) continue;
@@ -292,9 +370,61 @@ export const blocksOf = (c: Conversation, cache?: BlockCache): LaidBlock[] => {
       blocks = laidTurn(turn, items, stop);
       cache?.set(turn, { items, stop, blocks });
     }
-    result.push(...blocks);
+    if (turn < activeTurn) prefixBlocks.push(...blocks);
+    else {
+      activeItems = items;
+      activeBlocks = blocks;
+    }
+  }
+  const result = prefixBlocks.length === 0 ? activeBlocks : [...prefixBlocks, ...activeBlocks];
+  if (cache !== undefined && ordered) {
+    const prefixToken = {};
+    if (prefixBlocks.length > 0)
+      prefixTags.set(result, { token: prefixToken, inEnd: prefixBlocks.length });
+    blockInc.set(cache, {
+      items: c.items,
+      stops: c.stops,
+      prefixItemCount: orderedPrefixCount,
+      prefixBlocks,
+      prefixToken,
+      activeItems,
+      activeBlocks,
+      result,
+    });
   }
   return result;
+};
+
+type ShownPrefix = {
+  mode: "normal" | "detailed";
+  out: LaidBlock[];
+  starts: boolean;
+  token: object;
+};
+const shownPrefixes = new WeakMap<object, ShownPrefix>();
+
+const filterShown = (
+  blocks: readonly LaidBlock[],
+  from: number,
+  to: number,
+  mode: "normal" | "detailed",
+  initialStarts: boolean,
+): { out: LaidBlock[]; starts: boolean } => {
+  const out: LaidBlock[] = [];
+  let starts = initialStarts;
+  for (let i = from; i < to; i++) {
+    const block = blocks[i] as LaidBlock;
+    const hidden =
+      block.kind === "thought" && (mode === "normal" || !hasNonSpaceText(block.item.blocks));
+    if (hidden) {
+      starts ||= block.startsTurn;
+      continue;
+    }
+    if (starts && block.startsTurn) starts = false;
+    out.push(starts && !block.startsTurn ? { ...block, startsTurn: true } : block);
+    starts = false;
+  }
+  return { out, starts };
 };
 
 /**
@@ -307,20 +437,20 @@ export const shownBlocks = (
   blocks: readonly LaidBlock[],
   mode: "normal" | "detailed",
 ): LaidBlock[] => {
-  const out: LaidBlock[] = [];
-  let starts = false;
-  for (const block of blocks) {
-    const hidden =
-      block.kind === "thought" && (mode === "normal" || textOf(block.item.blocks).trim() === "");
-    if (hidden) {
-      starts ||= block.startsTurn;
-      continue;
-    }
-    if (starts && block.startsTurn) starts = false;
-    out.push(starts && !block.startsTurn ? { ...block, startsTurn: true } : block);
-    starts = false;
+  const tag = prefixTags.get(blocks);
+  if (tag === undefined || tag.inEnd <= 0)
+    return filterShown(blocks, 0, blocks.length, mode, false).out;
+  let prefix = shownPrefixes.get(tag.token);
+  if (prefix === undefined || prefix.mode !== mode) {
+    const built = filterShown(blocks, 0, tag.inEnd, mode, false);
+    prefix = { mode, out: built.out, starts: built.starts, token: {} };
+    shownPrefixes.set(tag.token, prefix);
   }
-  return out;
+  const suffix = filterShown(blocks, tag.inEnd, blocks.length, mode, prefix.starts).out;
+  const result = prefix.out.length === 0 ? suffix : [...prefix.out, ...suffix];
+  if (prefix.out.length > 0)
+    prefixTags.set(result, { token: prefix.token, inEnd: prefix.out.length });
+  return result;
 };
 
 /** When a block began, when its item says: a stretch of work by its first call. */
@@ -335,7 +465,7 @@ const startOf = (block: LaidBlock): number | undefined =>
 
 const folded = (turn: readonly LaidBlock[]): LaidBlock[] => {
   const reply = turn.findLastIndex(
-    (block) => block.kind === "agent" && textOf(block.item.blocks).trim() !== "",
+    (block) => block.kind === "agent" && hasNonSpaceText(block.item.blocks),
   );
   if (reply === -1) return [...turn];
   const out: LaidBlock[] = [];
@@ -382,23 +512,26 @@ export type FoldCache = Map<
   { from: readonly LaidBlock[]; stop: StopReason | undefined; blocks: LaidBlock[] }
 >;
 
-/**
- * The shown blocks with each turn that ended normally (`end_turn`) read by its answer: the runs of blocks before its last
- * reply that has words become one `fold` block each (what the person said is never folded, so a message put into the
- * turn while it went splits the work in two). A turn still going, one that ended any other way, and one with no reply
- * are left as they are. With a `cache`, a turn that has not changed gives back the very blocks it gave before.
- */
-export const foldedBlocks = (
+type FoldIncremental = {
+  token: object;
+  stops: readonly StopReason[];
+  prefixOut: LaidBlock[];
+};
+const foldInc = new WeakMap<FoldCache, FoldIncremental>();
+
+const foldRange = (
   blocks: readonly LaidBlock[],
+  fromIndex: number,
+  toIndex: number,
   stops: readonly StopReason[],
   cache?: FoldCache,
 ): LaidBlock[] => {
   const out: LaidBlock[] = [];
-  let at = 0;
-  while (at < blocks.length) {
+  let at = fromIndex;
+  while (at < toIndex) {
     const turn = blocks[at]?.turn ?? 0;
     let end = at;
-    while (end < blocks.length && blocks[end]?.turn === turn) end += 1;
+    while (end < toIndex && blocks[end]?.turn === turn) end += 1;
     const from = blocks.slice(at, end);
     at = end;
     const stop = stops[turn];
@@ -421,6 +554,33 @@ export const foldedBlocks = (
     out.push(...laid);
   }
   return out;
+};
+
+/**
+ * The shown blocks with each turn that ended normally (`end_turn`) read by its answer: the runs of blocks before its last
+ * reply that has words become one `fold` block each (what the person said is never folded, so a message put into the
+ * turn while it went splits the work in two). A turn still going, one that ended any other way, and one with no reply
+ * are left as they are. With a `cache`, a turn that has not changed gives back the very blocks it gave before.
+ */
+export const foldedBlocks = (
+  blocks: readonly LaidBlock[],
+  stops: readonly StopReason[],
+  cache?: FoldCache,
+): LaidBlock[] => {
+  const tag = cache !== undefined ? prefixTags.get(blocks) : undefined;
+  if (cache === undefined || tag === undefined || tag.inEnd <= 0)
+    return foldRange(blocks, 0, blocks.length, stops, cache);
+  let inc = foldInc.get(cache);
+  if (inc === undefined || inc.token !== tag.token || inc.stops !== stops) {
+    inc = {
+      token: tag.token,
+      stops,
+      prefixOut: foldRange(blocks, 0, tag.inEnd, stops, cache),
+    };
+    foldInc.set(cache, inc);
+  }
+  const suffix = foldRange(blocks, tag.inEnd, blocks.length, stops, cache);
+  return inc.prefixOut.length === 0 ? suffix : [...inc.prefixOut, ...suffix];
 };
 
 /** What the agent is doing now, for the line at the end of a turn that is going. */

@@ -2,7 +2,7 @@
 // what it was about.
 import type { PluginFailure, PluginInfo } from "../api.ts";
 import type { ConnectorsSlice } from "./connectors.ts";
-import { answered, readInto, type StoreKit } from "./core.ts";
+import { answered, readInto, reloadIfRead, type StoreKit } from "./core.ts";
 import { pluginsKey } from "./state.ts";
 
 export class PluginsSlice {
@@ -14,10 +14,10 @@ export class PluginsSlice {
     this.#connectors = connectors;
   }
 
-  /** A change there, here or elsewhere: read again, if the page has asked about them. */
   changed(locationId: string, agentId: string): void {
-    if (this.#kit.state().plugins[pluginsKey(locationId, agentId)] !== undefined)
-      void this.load(locationId, agentId);
+    reloadIfRead(this.#kit, "plugins", pluginsKey(locationId, agentId), () =>
+      this.load(locationId, agentId),
+    );
   }
 
   /** Reads an agent's installed plugins and their sources into the state; why it could not is kept there too. */

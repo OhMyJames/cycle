@@ -414,25 +414,48 @@ export const loopFeed = (deps: FeedDeps) => {
 const PROJECT_KEY = /^(?:[A-Za-z0-9_-]{1,32}\.)?[A-Za-z0-9_-]{1,32}$/;
 const validKey = (key: unknown): key is string => typeof key === "string" && PROJECT_KEY.test(key);
 
+type SafeSchema<T> = {
+  safeParse: (input: unknown) => { success: true; data: T } | { success: false };
+};
+
+const readProjectRpc = async <T>(
+  loop: LoopOptions | undefined,
+  projectKey: unknown,
+  method: string,
+  schema: SafeSchema<T>,
+  extra?: Record<string, unknown>,
+): Promise<
+  | { kind: "ok"; data: T }
+  | { kind: "no_server" }
+  | { kind: "unreachable" }
+  | { kind: "error"; code: number; reason: string | undefined }
+> => {
+  if (!loop) return { kind: "no_server" };
+  if (!validKey(projectKey)) return { kind: "unreachable" };
+  const called = await callLoop(loop.gateway, method, { project: projectKey, ...extra });
+  if (called.kind === "no_server") return { kind: "no_server" };
+  if (called.kind === "error") return called;
+  const parsed = schema.safeParse(called.result);
+  return parsed.success ? { kind: "ok", data: parsed.data } : { kind: "unreachable" };
+};
+
 /** The Project's board, as the server answers it. Only the kind of the outcome is reported. */
 export const answerBoard = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
   track: (event: "loop_board_read", props: { result: LoopBoardAnswer["kind"] }) => void,
 ): Promise<LoopBoardAnswer> => {
-  // Nothing was attempted: not reported.
   if (!loop) return { kind: "no_server" };
   if (!validKey(projectKey)) return { kind: "unreachable" };
-  const called = await callLoop(loop.gateway, LOOP_BOARD_GET, { project: projectKey });
-  const parsed = called.kind === "ok" ? LoopBoardSchema.safeParse(called.result) : undefined;
+  const res = await readProjectRpc(loop, projectKey, LOOP_BOARD_GET, LoopBoardSchema);
   const answer: LoopBoardAnswer =
-    called.kind === "no_server"
+    res.kind === "no_server"
       ? { kind: "no_server" }
-      : parsed?.success
+      : res.kind === "ok"
         ? {
             kind: "ok",
-            stale: parsed.data.stale,
-            columns: parsed.data.columns.map((c) => ({
+            stale: res.data.stale,
+            columns: res.data.columns.map((c) => ({
               id: c.id,
               name: c.name,
               stateType: c.stateType,
@@ -468,14 +491,15 @@ export const answerNotices = async (
   projectKey: unknown,
   track: (event: "loop_notices_read", props: EventProps<"loop_notices_read">) => void,
 ): Promise<LoopNoticesAnswer> => {
-  if (!loop) return { kind: "no_server" };
-  if (!validKey(projectKey)) return { kind: "unreachable" };
-  const called = await callLoop(loop.gateway, LOOP_NOTICES_LIST, { project: projectKey });
-  if (called.kind === "no_server") return { kind: "no_server" };
-  const parsed =
-    called.kind === "ok" ? LoopNoticesListResultSchema.safeParse(called.result) : undefined;
-  if (!parsed?.success) return { kind: "unreachable" };
-  const notices = parsed.data.notices.map((n) => ({
+  const res = await readProjectRpc(
+    loop,
+    projectKey,
+    LOOP_NOTICES_LIST,
+    LoopNoticesListResultSchema,
+  );
+  if (res.kind === "no_server") return { kind: "no_server" };
+  if (res.kind !== "ok") return { kind: "unreachable" };
+  const notices = res.data.notices.map((n) => ({
     id: n.id,
     kind: n.kind,
     identifier: n.key,
@@ -685,6 +709,36 @@ const trackRunCancel = (
   });
 };
 
+const callTicketRpc = async <T>(
+  loop: LoopOptions | undefined,
+  projectKey: unknown,
+  identifier: unknown,
+  method: string,
+  schema: SafeSchema<T>,
+  extra?: Record<string, unknown>,
+): Promise<
+  | { kind: "bad_key" }
+  | { kind: "no_server" }
+  | { kind: "error"; code: number; reason: string | undefined }
+  | { kind: "bad_schema" }
+  | { kind: "ok"; data: T }
+> => {
+  const key = identifierOf(projectKey, identifier);
+  if (key === undefined) return { kind: "bad_key" };
+  if (!loop) return { kind: "no_server" };
+  const called = await callLoop(loop.gateway, method, {
+    project: projectKey,
+    key,
+    actor: actorOf(loop),
+    actorKind: "desktop",
+    ...extra,
+  });
+  if (called.kind === "no_server") return { kind: "no_server" };
+  if (called.kind === "error") return called;
+  const parsed = schema.safeParse(called.result);
+  return parsed.success ? { kind: "ok", data: parsed.data } : { kind: "bad_schema" };
+};
+
 /** Cancels the active turn of a running Loop ticket (`loop/run/cancel`, default `expect: "active"`). */
 export const cancelLoopRun = async (
   loop: LoopOptions | undefined,
@@ -696,20 +750,18 @@ export const cancelLoopRun = async (
     trackRunCancel(track, "drawer", result);
     return result;
   };
-  const key = identifierOf(projectKey, identifier);
-  if (key === undefined) return { kind: "failed", reason: "refused" };
-  if (!loop) return done({ kind: "failed", reason: "no_server" });
-  const called = await callLoop(loop.gateway, LOOP_RUN_CANCEL, {
-    project: projectKey,
-    key,
-    actor: actorOf(loop),
-    actorKind: "desktop",
-  });
-  if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
-  if (called.kind === "error") return done({ kind: "failed", reason: failureOf(called.reason) });
-  const parsed = LoopRunCancelResultSchema.safeParse(called.result);
-  if (!parsed.success) return done({ kind: "failed", reason: "refused" });
-  const { cancelled, fromPhase, reason } = parsed.data;
+  const res = await callTicketRpc(
+    loop,
+    projectKey,
+    identifier,
+    LOOP_RUN_CANCEL,
+    LoopRunCancelResultSchema,
+  );
+  if (res.kind === "bad_key") return { kind: "failed", reason: "refused" };
+  if (res.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
+  if (res.kind === "error") return done({ kind: "failed", reason: failureOf(res.reason) });
+  if (res.kind === "bad_schema") return done({ kind: "failed", reason: "refused" });
+  const { cancelled, fromPhase, reason } = res.data;
   return done({
     kind: "ok",
     cancelled,
@@ -718,10 +770,6 @@ export const cancelLoopRun = async (
   });
 };
 
-/**
- * Ends a blocked Loop run via the dedicated `loop/run/dismiss` method (CYC-590). Never calls `loop/run/cancel`, so
- * an older Loop server rejects with `-32601` (`unsupported`) rather than interrupting a live active turn.
- */
 export const dismissBlockedLoopRun = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -732,24 +780,22 @@ export const dismissBlockedLoopRun = async (
     trackRunCancel(track, "console", result);
     return result;
   };
-  const key = identifierOf(projectKey, identifier);
-  if (key === undefined) return { kind: "failed", reason: "refused" };
-  if (!loop) return done({ kind: "failed", reason: "no_server" });
-  const called = await callLoop(loop.gateway, LOOP_RUN_DISMISS, {
-    project: projectKey,
-    key,
-    actor: actorOf(loop),
-    actorKind: "desktop",
-  });
-  if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
-  if (called.kind === "error") {
-    if (called.code === -32601) return done({ kind: "failed", reason: "unsupported" });
-    if (called.reason === "busy") return done({ kind: "failed", reason: "busy" });
-    return done({ kind: "failed", reason: failureOf(called.reason) });
+  const res = await callTicketRpc(
+    loop,
+    projectKey,
+    identifier,
+    LOOP_RUN_DISMISS,
+    LoopRunDismissResultSchema,
+  );
+  if (res.kind === "bad_key") return { kind: "failed", reason: "refused" };
+  if (res.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
+  if (res.kind === "error") {
+    if (res.code === -32601) return done({ kind: "failed", reason: "unsupported" });
+    if (res.reason === "busy") return done({ kind: "failed", reason: "busy" });
+    return done({ kind: "failed", reason: failureOf(res.reason) });
   }
-  const parsed = LoopRunDismissResultSchema.safeParse(called.result);
-  if (!parsed.success) return done({ kind: "failed", reason: "refused" });
-  const { dismissed, reason } = parsed.data;
+  if (res.kind === "bad_schema") return done({ kind: "failed", reason: "refused" });
+  const { dismissed, reason } = res.data;
   return done({
     kind: "ok",
     cancelled: dismissed,
@@ -758,29 +804,22 @@ export const dismissBlockedLoopRun = async (
   });
 };
 
-/**
- * The operator agent's recent actions for the Console (`loop/operator/actions/list`, CYC-567). An older Loop server
- * answers "Method not found" (-32601): that is `unsupported`, a quiet empty list and never an error, so the Notices
- * beside it are untouched. Nothing is tracked: reading is not an action.
- */
 export const answerOperatorActions = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
 ): Promise<LoopOperatorActionsAnswer> => {
-  if (loop === undefined) return { kind: "no_server" };
-  if (!validKey(projectKey)) return { kind: "unreachable" };
-  const reply = await callLoop(loop.gateway, LOOP_OPERATOR_ACTIONS_LIST, { project: projectKey });
-  if (reply.kind === "no_server") return { kind: "no_server" };
-  if (reply.kind === "error")
-    return reply.code === -32601 ? { kind: "unsupported" } : { kind: "unreachable" };
-  const parsed = LoopOperatorActionsListResultSchema.safeParse(reply.result);
-  return parsed.success ? { kind: "ok", actions: parsed.data.actions } : { kind: "unreachable" };
+  const res = await readProjectRpc(
+    loop,
+    projectKey,
+    LOOP_OPERATOR_ACTIONS_LIST,
+    LoopOperatorActionsListResultSchema,
+  );
+  if (res.kind === "no_server") return { kind: "no_server" };
+  if (res.kind === "error")
+    return res.code === -32601 ? { kind: "unsupported" } : { kind: "unreachable" };
+  return res.kind === "ok" ? { kind: "ok", actions: res.data.actions } : { kind: "unreachable" };
 };
 
-/**
- * Takes back an operator action the person confirmed in the page (`loop/operator/actions/undo`). The page's `verb` is
- * only reduced to a fixed word for the event; the ticket, summary and ids are never reported.
- */
 export const undoOperatorAction = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -817,7 +856,6 @@ export const undoOperatorAction = async (
     : done({ kind: "failed", reason: "refused" });
 };
 
-/** Requeues stuck tracker write intents for a ticket (`loop/intents/retry`). Reports only outcome and count. */
 export const retryLoopIntents = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -836,20 +874,18 @@ export const retryLoopIntents = async (
     });
     return result;
   };
-  const key = identifierOf(projectKey, identifier);
-  if (key === undefined) return { kind: "failed", reason: "refused" };
-  if (!loop) return done({ kind: "failed", reason: "no_server" });
-  const called = await callLoop(loop.gateway, LOOP_INTENTS_RETRY, {
-    project: projectKey,
-    key,
-    actor: actorOf(loop),
-    actorKind: "desktop",
-  });
-  if (called.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
-  if (called.kind === "error") return done({ kind: "failed", reason: failureOf(called.reason) });
-  const parsed = LoopIntentsRetryResultSchema.safeParse(called.result);
-  return parsed.success
-    ? done({ kind: "ok", retried: parsed.data.retried })
+  const res = await callTicketRpc(
+    loop,
+    projectKey,
+    identifier,
+    LOOP_INTENTS_RETRY,
+    LoopIntentsRetryResultSchema,
+  );
+  if (res.kind === "bad_key") return { kind: "failed", reason: "refused" };
+  if (res.kind === "no_server") return done({ kind: "failed", reason: "no_server" });
+  if (res.kind === "error") return done({ kind: "failed", reason: failureOf(res.reason) });
+  return res.kind === "ok"
+    ? done({ kind: "ok", retried: res.data.retried })
     : done({ kind: "failed", reason: "refused" });
 };
 
@@ -1177,7 +1213,6 @@ export const answerRuns = async (
   return runs;
 };
 
-/** Reads one page of a Loop Project's chronological progress (CYC-534); reports outcome only. */
 export const answerTimeline = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
@@ -1196,44 +1231,42 @@ export const answerTimeline = async (
       ? opts.limit
       : undefined;
   const before = typeof opts.before === "string" && opts.before !== "" ? opts.before : undefined;
-  const reply = await callLoop(loop.gateway, LOOP_TIMELINE_LIST, {
-    project: projectKey,
-    ...(limit !== undefined ? { limit } : {}),
-    ...(before !== undefined ? { before } : {}),
-  });
-  let answer: LoopTimelineAnswer;
-  if (reply.kind === "no_server") answer = { kind: "no_server" };
-  else if (reply.kind !== "ok") answer = { kind: "unreachable" };
-  else {
-    const parsed = LoopTimelineListResultSchema.safeParse(reply.result);
-    answer = parsed.success ? { kind: "ok", ...parsed.data } : { kind: "unreachable" };
-  }
+  const res = await readProjectRpc(
+    loop,
+    projectKey,
+    LOOP_TIMELINE_LIST,
+    LoopTimelineListResultSchema,
+    {
+      ...(limit !== undefined ? { limit } : {}),
+      ...(before !== undefined ? { before } : {}),
+    },
+  );
+  const answer: LoopTimelineAnswer =
+    res.kind === "no_server"
+      ? { kind: "no_server" }
+      : res.kind === "ok"
+        ? { kind: "ok", ...res.data }
+        : { kind: "unreachable" };
   track("loop_timeline_read", { result: answer.kind });
   return answer;
 };
 
-/**
- * Reads a Project's headline metrics (`loop/stats/get`, CYC-391); reports the outcome word only. An older Loop server
- * answers "Method not found" (-32601): that is `unsupported`, a quiet empty answer and never an error.
- */
 export const answerStats = async (
   loop: LoopOptions | undefined,
   projectKey: unknown,
   track: (event: "loop_stats_read", props: { result: LoopStatsAnswer["kind"] }) => void,
 ): Promise<LoopStatsAnswer> => {
-  let answer: LoopStatsAnswer;
-  if (loop === undefined) answer = { kind: "no_server" };
-  else if (!validKey(projectKey)) answer = { kind: "unreachable" };
-  else {
-    const reply = await callLoop(loop.gateway, LOOP_STATS_GET, { project: projectKey });
-    if (reply.kind === "no_server") answer = { kind: "no_server" };
-    else if (reply.kind === "error")
-      answer = reply.code === -32601 ? { kind: "unsupported" } : { kind: "unreachable" };
-    else {
-      const parsed = LoopStatsGetResultSchema.safeParse(reply.result);
-      answer = parsed.success ? { kind: "ok", stats: parsed.data } : { kind: "unreachable" };
-    }
-  }
+  const res = await readProjectRpc(loop, projectKey, LOOP_STATS_GET, LoopStatsGetResultSchema);
+  const answer: LoopStatsAnswer =
+    res.kind === "no_server"
+      ? { kind: "no_server" }
+      : res.kind === "error"
+        ? res.code === -32601
+          ? { kind: "unsupported" }
+          : { kind: "unreachable" }
+        : res.kind === "ok"
+          ? { kind: "ok", stats: res.data }
+          : { kind: "unreachable" };
   track("loop_stats_read", { result: answer.kind });
   return answer;
 };

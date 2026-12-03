@@ -175,6 +175,8 @@ export class LocationsSlice {
 
   /** A session's update was applied: one that says its agent has other models now has the agents read again. */
   sessionUpdated(event: AppEvent & { type: "update" }): void {
+    if ((event.update as { sessionUpdate?: string }).sessionUpdate !== "config_option_update")
+      return;
     const state = this.#kit.state();
     if (state.status[event.locationId]?.state !== "connected") return;
     const agentId = state.sessions[event.locationId]?.find(

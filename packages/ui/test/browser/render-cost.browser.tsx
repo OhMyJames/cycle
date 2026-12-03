@@ -66,3 +66,72 @@ test("a session streaming in the background does not draw the window again", asy
   console.info(`background: ${commits} commits, ${drawn.toFixed(1)} ms drawn for ${CHUNKS} chunks`);
   expect({ commits, chunks: CHUNKS }).toEqual({ commits: 0, chunks: CHUNKS });
 });
+
+test("streaming in the open session with Overview open does not redraw Overview", async () => {
+  const past: SessionUpdate[] = [];
+  for (let t = 0; t < 15; t++) {
+    past.push(
+      {
+        sessionUpdate: "user_message",
+        messageId: `u-${t}`,
+        content: [{ type: "text", text: `turn ${t}` }],
+      } as SessionUpdate,
+      {
+        sessionUpdate: "agent_message",
+        messageId: `a-${t}`,
+        content: [{ type: "text", text: `answer ${t}` }],
+      } as SessionUpdate,
+      { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } as SessionUpdate,
+    );
+  }
+  past.push(
+    {
+      sessionUpdate: "user_message",
+      messageId: "u-live",
+      content: [{ type: "text", text: "live" }],
+    } as SessionUpdate,
+    { sessionUpdate: "state_update", state: "running" } as SessionUpdate,
+  );
+  const script = fakeBridge({
+    connected: true,
+    snapshot: () => history(...past),
+  });
+  script.bridge.sessions = async (locationId: string) => [
+    { ...summary("s1", locationId), title: "first", state: "running" },
+  ];
+  const store = new AppStore(script.bridge);
+  await act(() => {
+    store.sidePanels.show("local:s1", "overview");
+  });
+  render(
+    <StoreProvider store={store}>
+      <App />
+    </StoreProvider>,
+  );
+  await act(() => store.start());
+  await userEvent.setup().click(await screen.findByRole("option", { name: /first/ }));
+  await screen.findByRole("log", { name: "Conversation" });
+  const baseVersion = store.getState().views["local:s1"]?.version ?? 0;
+
+  const start = performance.now();
+  for (let i = 0; i < CHUNKS; i++)
+    await act(async () =>
+      script.emit({
+        type: "update",
+        locationId: "local",
+        sessionId: "s1",
+        version: baseVersion + 1 + i,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m-live",
+          content: { type: "text", text: "word " },
+        } as SessionUpdate,
+      }),
+    );
+  const elapsed = performance.now() - start;
+  expect(store.getState().views["local:s1"]?.conversation.items.at(-1)).toMatchObject({
+    kind: "agent",
+    id: "m-live",
+  });
+  expect(elapsed).toBeLessThan(2_000);
+});
