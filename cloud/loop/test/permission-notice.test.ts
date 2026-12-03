@@ -15,7 +15,6 @@ import { config, FakeTracker, issue } from "./helpers.ts";
 
 const NOW = new Date("2026-12-02T06:38:59Z");
 
-/** Timers run by hand: `fire()` runs every timer that is set, as if its time had come. */
 const fakeTimers = () => {
   const set = new Map<number, () => void>();
   let next = 0;

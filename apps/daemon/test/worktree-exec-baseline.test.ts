@@ -35,7 +35,7 @@ test("verify runs bun and refuses any other program", async () => {
   const { wt, request } = await setup();
   const ran = await request(worktreeVerify.name, {
     cwd: wt.path,
-    runKey: "A5-1",
+    runKey: "CYC-1",
     argv: ["bun", "--version"],
     timeoutMs: 15_000,
   });
@@ -44,7 +44,7 @@ test("verify runs bun and refuses any other program", async () => {
     await expect(
       request(worktreeVerify.name, {
         cwd: wt.path,
-        runKey: "A5-1",
+        runKey: "CYC-1",
         argv: [program, "--version"],
         timeoutMs: 5_000,
       }),
@@ -53,7 +53,6 @@ test("verify runs bun and refuses any other program", async () => {
 
 test("install is bun install", async () => {
   const { wt, request } = await setup();
-  // A local package as the one dependency: installing it needs no network, and leaves bun's marks.
   await mkdir(join(wt.path, "dep"));
   await writeFile(
     join(wt.path, "dep", "package.json"),
@@ -67,11 +66,10 @@ test("install is bun install", async () => {
     await request(worktreeGit.name, {
       op: "install",
       cwd: wt.path,
-      runKey: "A5-2",
+      runKey: "CYC-2",
       timeoutMs: 60_000,
     }),
   ).toEqual({ op: "install", ok: true });
-  // bun install writes its lockfile and links the dependency: what ran was bun's install.
   expect(existsSync(join(wt.path, "bun.lock"))).toBe(true);
   expect(existsSync(join(wt.path, "node_modules", "dep", "package.json"))).toBe(true);
 });

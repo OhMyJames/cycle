@@ -1,6 +1,3 @@
-// A Project that configures no `verification` verifies exactly as main did before Project verification existed.
-// Every value here was read from that baseline and is kept unchanged after; hashes stand for long prompt texts.
-
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type * as Proto from "@cycle/protocol";

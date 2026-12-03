@@ -15,7 +15,6 @@ afterEach(async () => {
 
 const HELD: Partial<Config> = { autoMerge: false, moveToDoneOnMerge: true };
 
-/** A work item delivered to In Review and waiting for a person to merge, then the merge request's state is `state`. */
 const handedOver = async (state: string, over: Partial<Config> = HELD) => {
   const s = await runReviewCase(dir, "src/a.py\n", {}, undefined, over);
   expect(s.tracker.moves).toEqual(["CYC-1:inProgress", "CYC-1:inReview"]);
@@ -35,7 +34,6 @@ test("merged: moved to Done in the round the merge is seen, with a comment and m
   ).toBe(true);
   const merged = (await s.store.events()).filter((e) => e.kind === "merged_to_done");
   expect(merged).toEqual([expect.objectContaining({ prUrl: "https://github.com/o/r/pull/9" })]);
-  // The round after: the run is cleaned up as any Done run, and nothing is moved twice.
   await s.pipeline.step();
   expect(s.tracker.moves.filter((m) => m === "CYC-1:done")).toHaveLength(1);
   expect((await kinds(s)).filter((k) => k === "merged_to_done")).toHaveLength(1);

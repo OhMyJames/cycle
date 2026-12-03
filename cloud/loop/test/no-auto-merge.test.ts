@@ -23,7 +23,6 @@ test("repo.autoMerge is read; a GitLab entry that does not say keeps merging, as
   expect(parseConfigFile(entry({ ...GITLAB, autoMerge: false })).repo?.autoMerge).toBe(false);
   expect(parseConfigFile(entry({ ...GITLAB, autoMerge: true })).repo?.autoMerge).toBe(true);
   expect(() => parseConfigFile(entry({ ...GITLAB, autoMerge: "false" }))).toThrow("repo.autoMerge");
-  // An older GitLab Project, and any GitHub one: not written is allowed and means the current behaviour.
   expect(parseConfigFile(entry(GITLAB)).repo?.autoMerge).toBeUndefined();
   expect(
     parseConfigFile(entry({ url: "https://github.com/o/r.git" })).repo?.autoMerge,

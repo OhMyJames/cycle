@@ -103,18 +103,15 @@ test("pytest evidence: some test must have passed", () => {
     failed: true,
     note: "输出里没有 pytest 汇总行，无法确认有测试跑过\n",
   });
-  // Colour codes are taken out first.
   expect(
     readPytestSummary("\u001b[32m\u001b[1m5 passed\u001b[0m\u001b[32m in 1.02s\u001b[0m"),
   ).toEqual({
     passed: 5,
     skipped: 0,
   });
-  // The gate's own pytest is covered by the prefix too.
   expect(verifyOutcome(["uv", "run", "pytest", "-q"], ok("no tests ran in 0.01s"), PY).failed).toBe(
     true,
   );
-  // A shape without evidence: the exit code alone.
   expect(verifyOutcome(["uv", "run", "ruff", "check", "."], ok(""), PY)).toEqual({
     failed: false,
     note: "",
@@ -244,7 +241,6 @@ const runPy = async (
     sleep: async () => {},
     stopped: () => false,
   });
-  // A script that runs out throws out of the step: what was sent before it is what the test reads.
   const result = await pipeline
     .step()
     .catch((error: Error) => ({ status: `threw: ${error.message}` }));
@@ -334,7 +330,6 @@ test("Dev runs the Project's gate, install and acceptance shapes without asking;
   for (const [command, expected] of cases)
     expect([command, ask(command, "dev")]).toEqual([command, expected]);
   expect(ask("uv run pytest tests", "qa")).toBe("deny");
-  // No verification: nothing is added.
   expect(devShapes(null)).toEqual([]);
   expect(ask("uv run pytest tests", "dev", devShapes(undefined))).toBe("ask");
 });

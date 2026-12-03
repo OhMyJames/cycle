@@ -18,7 +18,6 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-/** Codex's schema marks `model` and `effort` open (harness/codex/src/settings.ts): any id, `team/<id>` included. */
 const OPEN = {
   type: "string",
   oneOf: [{ const: "default", title: "Default" }],

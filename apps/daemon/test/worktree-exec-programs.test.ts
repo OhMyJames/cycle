@@ -24,7 +24,6 @@ afterEach(() => {
   process.env.PATH = savedPath;
 });
 
-/** A stand-in `uv` on PATH: prints its arguments and the cache it was given, so the test sees what ran and how. */
 const fakeUv = async (): Promise<void> => {
   const { dir: bin, dispose } = await tempDir();
   open.push({ close: dispose });
@@ -185,7 +184,6 @@ test("executor.verifyPrograms takes bare program names, and none that runs whate
     expect([bad, parse(bad)]).toEqual([bad, false]);
 });
 
-/** A stand-in program that prints the environment variables the Loop may set, one per line. */
 const fakeEnvPrinter = async (): Promise<void> => {
   const { dir: bin, dispose } = await tempDir();
   open.push({ close: dispose });
@@ -261,7 +259,6 @@ test("every program the owner allows gets the shared uv cache, for the uv it cal
   expect(String(bun.output).trim()).toBe("none");
 });
 
-/** A script in the worktree, as a repository keeps its own (Hub: scripts/new-worktree.sh, .claude/verify-fast.sh). */
 const repoScript = async (wtPath: string, rel: string, body: string) => {
   await mkdir(join(wtPath, rel, ".."), { recursive: true });
   await writeFile(join(wtPath, rel), `#!/bin/sh\n${body}\n`);
