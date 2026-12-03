@@ -38,7 +38,7 @@ const SESSION_UPDATE = methods.client.session.update;
 const CAPS = (
   "sessionListPages,queue,steer,files,folders,filesInFolder,fs,diff,docs,trust,connectors," +
   "planUsage,agentSetup,storage,agentPrewarm,sessionMentions,terminal,environments," +
-  "worktrees,worktreeExec,vault,selfUpdate,selfUpdateDrain"
+  "worktrees,worktreeExec,worktreeExecPrograms,vault,selfUpdate,selfUpdateDrain"
 ).split(",");
 
 type InitParams = {
@@ -221,6 +221,7 @@ export const registerAgents = (
 };
 
 type ExecGuard = {
+  programs?: readonly string[] | undefined;
   resolveRepoRoot?: (raw: string) => Promise<string>;
   checkWorktreeCwd?: (raw: string) => Promise<string>;
 };
@@ -232,7 +233,11 @@ export const registerWorktreeExec = (
   guard: ExecGuard = {},
 ): void => {
   const cycle = cycleOn(app, core.log);
-  const ctx = () => ({ tracker: core.worktreeExec, connectionId: me().id });
+  const ctx = () => ({
+    tracker: core.worktreeExec,
+    connectionId: me().id,
+    programs: guard.programs,
+  });
   cycle(P.worktreeVerify, async (p) =>
     runWorktreeVerify(
       core.dataDir,

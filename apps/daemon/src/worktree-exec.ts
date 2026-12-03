@@ -11,7 +11,7 @@ import type { Activity } from "./turns.ts";
 
 const SAFE_KEY = /^[A-Za-z0-9._-]{1,64}$/;
 const MANAGED_REF = /^refs\/(?:remotes\/origin|loop-pr|heads\/loop-pr)\/[A-Za-z0-9._/-]+$/;
-const VERIFY_ALLOWLIST = new Set(["bun"]);
+const VERIFY_ALLOWLIST: ReadonlySet<string> = new Set(["bun"]);
 const BASE_ENV_KEYS = ["PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ"] as const;
 const DEFAULT_GIT_TIMEOUT_MS = 60_000;
 const DEFAULT_INSTALL_TIMEOUT_MS = 300_000;
@@ -262,7 +262,50 @@ export class WorktreeExecTracker {
   }
 }
 
-export type ExecTracking = { tracker?: WorktreeExecTracker; connectionId?: string };
+export type ExecTracking = {
+  tracker?: WorktreeExecTracker;
+  connectionId?: string;
+  programs?: readonly string[] | undefined;
+};
+
+const checkProgram = async (
+  argv: readonly string[],
+  programs: readonly string[] | undefined,
+  worktree: string,
+): Promise<string> => {
+  const [cmd] = argv;
+  const refuse = () => execError("command_not_allowed", `Command is not allowed: ${cmd ?? ""}`);
+  const allowed = cmd !== undefined && (VERIFY_ALLOWLIST.has(cmd) || !!programs?.includes(cmd));
+  if (!allowed || argv.some((a) => a.includes("\0"))) throw refuse();
+  if (!cmd.includes("/")) return cmd;
+  const path = join(worktree, cmd);
+  const [real, root] = await Promise.all([fsp.realpath(path), fsp.realpath(worktree)]).catch(() => {
+    throw refuse();
+  });
+  if (real !== root && !real.startsWith(`${root}/`)) throw refuse();
+  return path;
+};
+
+const projectEnv = (env: Readonly<Record<string, string>> | undefined): Record<string, string> => {
+  for (const [k, v] of Object.entries(env ?? {}))
+    if (!P.WORKTREE_ENV_KEY.test(k) || typeof v !== "string" || v.includes("\0"))
+      throw execError("env_not_allowed", `Environment variable is not allowed: ${k}`);
+  return { ...env };
+};
+
+const programEnv = async (
+  dataDir: string,
+  cmd: string,
+  extra: Record<string, string>,
+  base: Record<string, string>,
+): Promise<Record<string, string>> =>
+  VERIFY_ALLOWLIST.has(cmd)
+    ? { ...extra, ...base }
+    : {
+        ...extra,
+        ...base,
+        UV_CACHE_DIR: await ensureDir0700(join(dataDir, "executor-cache", "uv")),
+      };
 
 const readStream = async (
   stream: ReadableStream<Uint8Array>,
@@ -725,10 +768,15 @@ export const runWorktreeVerify = async (
     await resolveManagedWorktree(dataDir, params.cwd),
   ];
   const [cmd, ...rest] = params.argv;
-  if (!VERIFY_ALLOWLIST.has(cmd) || params.argv.some((a) => a.includes("\0")))
-    throw execError("command_not_allowed", `Command is not allowed: ${cmd}`);
-  const env = buildVerifyEnv(await ensureExecutorDirs(dataDir, runKey));
-  const res = await spawnIsolated([cmd, ...rest], {
+  const program = await checkProgram(params.argv, tracking.programs, wt.path);
+  const extra = projectEnv(params.env);
+  const env = await programEnv(
+    dataDir,
+    cmd,
+    extra,
+    buildVerifyEnv(await ensureExecutorDirs(dataDir, runKey)),
+  );
+  const res = await spawnIsolated([program, ...rest], {
     cwd: wt.path,
     env,
     timeoutMs: params.timeoutMs,
@@ -1055,8 +1103,17 @@ export const runWorktreeGit = async (
     case "install": {
       const runKey =
         params.runKey !== undefined ? assertSafeKey(params.runKey, "invalid_run_key") : undefined;
-      const env = buildVerifyEnv(await ensureExecutorDirs(dataDir, runKey));
-      const res = await spawnIsolated(["bun", "install"], {
+      const argv = params.argv ?? ["bun", "install"];
+      const program =
+        params.argv !== undefined ? await checkProgram(params.argv, opts.programs, wt.path) : "bun";
+      const extra = projectEnv(params.env);
+      const env = await programEnv(
+        dataDir,
+        argv[0],
+        extra,
+        buildVerifyEnv(await ensureExecutorDirs(dataDir, runKey)),
+      );
+      const res = await spawnIsolated([program, ...argv.slice(1)], {
         cwd: wt.path,
         env,
         timeoutMs: params.timeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS,

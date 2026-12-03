@@ -20,6 +20,11 @@ export const TERMINAL_DEFAULTS = {
   scrollback: 5000,
 };
 
+const UNSAFE_PROGRAMS = new Set(["sh", "bash", "zsh", "env", "sudo", "xargs", "python", "python3"]);
+const programInWorktree = (name: string): boolean =>
+  /^[A-Za-z0-9._+-]/.test(name) &&
+  name.split("/").every((p) => /^[A-Za-z0-9._+-]+$/.test(p) && p !== "." && p !== "..");
+
 export const ConfigSchema = z.object({
   agy: AgyConfigSchema,
   codex: CodexConfigSchema,
@@ -58,6 +63,18 @@ export const ConfigSchema = z.object({
       token: GatewayTokenSchema.optional(),
       tokenFile: z.string().startsWith("/").optional(),
       repos: z.record(z.string(), z.string().startsWith("/")).optional(),
+      verifyPrograms: z
+        .array(
+          z
+            .string()
+            .max(256)
+            .refine(programInWorktree, "a bare program name, or a path inside the worktree")
+            .refine(
+              (n) => !UNSAFE_PROGRAMS.has(n.split("/").at(-1) ?? ""),
+              "runs whatever it is given",
+            ),
+        )
+        .optional(),
     })
     .refine(
       (cfg) =>

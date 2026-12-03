@@ -18,7 +18,7 @@ export const executorFacing = (
   core: idx.Core,
   holder: { value?: ClientConn },
   repos: ExecutorRepoResolver,
-  options: { onInitialized?: () => void } = {},
+  options: { onInitialized?: () => void; verifyPrograms?: readonly string[] | undefined } = {},
 ): AgentApp => {
   const me: idx.Me = () => {
     if (!holder.value) throw new Error("connection not ready");
@@ -36,6 +36,7 @@ export const executorFacing = (
       sessionOps: ["delete", "rename"],
       worktrees: true,
       worktreeExec: true,
+      worktreeExecPrograms: true,
       ...sp,
       selfUpdate: true,
       selfUpdateDrain: true,
@@ -105,6 +106,7 @@ export const executorFacing = (
   idx.registerPrompts(app, core, me, { checkSession: requireLoop });
   idx.registerAgents(app, core, { readOnly: true });
   idx.registerWorktreeExec(app, core, me, {
+    programs: options.verifyPrograms,
     resolveRepoRoot: (r) => repos.resolveRepoRoot(r),
     checkWorktreeCwd: (r) => repos.assertManagedWorktreeCwd(r),
   });

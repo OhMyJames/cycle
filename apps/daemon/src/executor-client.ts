@@ -229,6 +229,7 @@ export class ExecutorClient {
           onInitialized: () => {
             healthy = true;
           },
+          verifyPrograms: this.#config.verifyPrograms,
         });
         this.#accepted = accepted;
         void accepted.closed.finally(() => {

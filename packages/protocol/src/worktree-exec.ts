@@ -99,14 +99,24 @@ const okErr = <Op extends string, R extends z.ZodRawShape>(op: Op, okShape: R) =
 const doneRes = <Op extends string>(op: Op) => okErr(op, {});
 const outRes = <Op extends string>(op: Op) => opObj(op, { output: S, truncated: B.optional() });
 
+export const WORKTREE_ENV_KEY = /^(?:UV_[A-Z0-9_]+|PIP_[A-Z0-9_]+|PYTHONDONTWRITEBYTECODE)$/;
+const ExecEnvS = z
+  .record(
+    S.regex(WORKTREE_ENV_KEY, "Only UV_*, PIP_* and PYTHONDONTWRITEBYTECODE"),
+    S.max(4096).refine((v) => !v.includes("\0"), "No NUL"),
+  )
+  .refine((e) => Object.keys(e).length <= 32, "Too many variables");
+const ArgvS = z
+  .tuple([S.min(1).max(256)])
+  .rest(S.max(4096))
+  .refine((a) => a.length <= 128, "Too many arguments");
+
 export const WorktreeVerifyParamsSchema = obj({
   cwd: PathS,
   runKey: RunKeyS,
-  argv: z
-    .tuple([S.min(1).max(256)])
-    .rest(S.max(4096))
-    .refine((a) => a.length <= 128, "Too many arguments"),
+  argv: ArgvS,
   timeoutMs: TimeoutS,
+  env: ExecEnvS.optional(),
 });
 export type WorktreeVerifyParams = z.input<typeof WorktreeVerifyParamsSchema>;
 export const WorktreeVerifyResultSchema = obj({ code: Int, output: S, timedOut: B });
@@ -132,7 +142,11 @@ export const WorktreeGitParamsSchema = z.discriminatedUnion("op", [
     ...fields("sha ref", GitRefS.optional()),
     timeoutMs: OptT,
   }),
-  cwdOp("install", { runKey: RunKeyS.optional() }),
+  cwdOp("install", {
+    runKey: RunKeyS.optional(),
+    argv: ArgvS.optional(),
+    env: ExecEnvS.optional(),
+  }),
   cwdOp("release_node_modules", { dirs: arr(RelPathS).max(512) }),
   cwdOp("checkpoint", { message: S.min(1).max(1000) }),
   opObj("remove", {
