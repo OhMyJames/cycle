@@ -351,7 +351,7 @@ const normTestPath = (p: string): string => {
 };
 const criteriaArgvs = (desc: string): string[][] =>
   parseCriteria(desc).flatMap((c) =>
-    c.commands.map(parseVerify).filter((a): a is string[] => a !== undefined),
+    c.commands.map((cmd) => parseVerify(cmd)).filter((a): a is string[] => a !== undefined),
   );
 export const collectShapeTestPaths = (output: ShapeOutput): string[] => {
   const descs = [

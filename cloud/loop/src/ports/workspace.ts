@@ -1,6 +1,12 @@
 import type { At, Failed } from "./forge.ts";
 
-export type Out = { code: number; output: string; timedOut: boolean; disconnected?: boolean };
+export type Out = {
+  code: number;
+  output: string;
+  timedOut: boolean;
+  disconnected?: boolean;
+  notAllowed?: string;
+};
 export type Done = { ok: true } | Failed;
 export type ConflictMarkers =
   | { kind: "clean" }
@@ -34,7 +40,7 @@ export interface Workspace {
   stage(at: At, files: string[]): Promise<void>;
   commitMerge(at: At): Promise<Done>;
   conflictProbe(at: At, base: string): Promise<string[]>;
-  install(at: At, runKey?: string): Promise<Done>;
+  install(at: At, runKey?: string, argv?: readonly string[]): Promise<Done>;
   nodeModulesDirs(at: At): Promise<NodeModulesDirs>;
   releaseNodeModules(at: At, dirs: string[]): Promise<Done>;
   freeKb(at: At): Promise<number | undefined>;

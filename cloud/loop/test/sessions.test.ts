@@ -349,8 +349,17 @@ test("the read roots a turn is given are the ones its research policy reads", as
   expect(events[1]?.data).toMatchObject({ role: "shape", tool: "read", decision: "deny" });
 }, 15_000);
 
+const MODEL_SCHEMA = {
+  type: "object",
+  properties: {
+    mode: { type: "string" },
+    model: { type: "string" },
+    effort: { type: "string" },
+  },
+};
+
 test("create sets model and effort on the new session, and only the ones given", async () => {
-  const fake = fakeAgent({}, { configOptions: [] });
+  const fake = fakeAgent({}, { configOptions: [], configSchema: MODEL_SCHEMA });
   const { sessions } = await setup(fake);
   const made = (extra: { model?: string; effort?: string }) =>
     sessions.create({ role: "dev", agent: "fake", title: "t", cwd: "/tmp", ...extra });
@@ -507,7 +516,7 @@ test("create removes the new session and names the mode when it cannot be set", 
 });
 
 test("create removes the new session and names the setting when setConfig is refused", async () => {
-  const fake = fakeAgent({}, { configOptions: [] });
+  const fake = fakeAgent({}, { configOptions: [], configSchema: MODEL_SCHEMA });
   const { sessions } = await setup(fake);
   fake.control.rejectConfig.add("effort");
   await expect(
@@ -750,6 +759,7 @@ test("active session updates invoke onActivity, permission waits do not, and sil
   let activities = 0;
   let duringWaitActivities = 0;
   let waitingForPerson = false;
+  let waitingDuring = -1;
   let waitEntered!: () => void;
   const enteredWait = new Promise<void>((r) => {
     waitEntered = r;
@@ -812,6 +822,7 @@ test("active session updates invoke onActivity, permission waits do not, and sil
     events: {
       permission: async (_id, request) => {
         await enteredWait;
+        waitingDuring = sessions.waitingIn(sessionId);
         await sayDuringWait();
         await new Promise((r) => setTimeout(r, 50));
         const options = request.options as { optionId: string; kind: string }[];
@@ -834,6 +845,8 @@ test("active session updates invoke onActivity, permission waits do not, and sil
   expect(result.stopReason).toBe("end_turn");
   expect(activities).toBeGreaterThanOrEqual(4);
   expect(duringWaitActivities).toBe(0);
+  expect(waitingDuring).toBe(1);
+  expect(sessions.waitingIn(sessionId)).toBe(0);
 }, 20_000);
 
 test("a silent turn with no session updates still times out after timeoutMs (CYC-600)", async () => {

@@ -1,7 +1,14 @@
 import { type Channel, CycleClient, type PermissionAnswer } from "@cycle/client";
 import type * as Proto from "@cycle/protocol";
 import { CycleErrorCode } from "@cycle/protocol";
-import { answeredAs, answerFor, commandPrefix, decide, kindOf } from "../policy.ts";
+import {
+  answeredAs,
+  answerFor,
+  type CommandShape,
+  commandPrefix,
+  decide,
+  kindOf,
+} from "../policy.ts";
 import { SessionLost, type SessionRole, type Sessions, type TurnResult } from "../types.ts";
 import { errMsg } from "./forge.ts";
 
@@ -198,6 +205,7 @@ type SessionHooks = {
   onPermissionResolved: ((sessionId: string) => void) | undefined;
   projectKey: string | undefined;
   pluginsOf: PluginsLookup;
+  devAllow: readonly CommandShape[];
 };
 export class DaemonSessions implements Sessions {
   readonly #shared: SharedDaemonClient;
@@ -221,11 +229,12 @@ export class DaemonSessions implements Sessions {
     projectKey?: string,
     pluginsOf: PluginsLookup = () => undefined,
     _workspaceMode?: "daemon",
+    devAllow: readonly CommandShape[] = [],
   ) {
     this.#ownsShared = !(target instanceof SharedDaemonClient);
     this.#shared = target instanceof SharedDaemonClient ? target : new SharedDaemonClient(target);
     this.#client = this.#shared.client;
-    this.#hooks = { onWaiting, record, onPermissionResolved, projectKey, pluginsOf };
+    this.#hooks = { onWaiting, record, onPermissionResolved, projectKey, pluginsOf, devAllow };
     this.#unsubscribe = this.#shared.subscribe({
       update: (sid, u) => this.#update(sid, u),
       ownsSession: (sid) => this.#ownsShared || this.#turns.has(sid),
@@ -355,6 +364,7 @@ export class DaemonSessions implements Sessions {
       worktree: turn.worktree,
       ...(turn.readRoots !== undefined ? { readRoots: turn.readRoots } : {}),
       ...(plugins !== undefined ? { plugins } : {}),
+      ...(this.#hooks.devAllow.length > 0 ? { devAllow: this.#hooks.devAllow } : {}),
     });
     const [answer, command] = [answerFor(request, verdict), commandPrefix(request, turn.role)];
     const data = {
@@ -374,6 +384,9 @@ export class DaemonSessions implements Sessions {
     this.#hooks.onWaiting(sessionId, typeof request.title === "string" ? request.title : "");
     return wait(true);
   }
+  waitingIn(sessionId: string): number {
+    return this.#turns.get(sessionId)?.waiting ?? 0;
+  }
   async create(input: Parameters<Sessions["create"]>[0]) {
     await this.#connected();
     const { projectKey } = this.#hooks;
@@ -383,20 +396,31 @@ export class DaemonSessions implements Sessions {
       ...(projectKey !== undefined ? { project: projectKey } : {}),
       ...(input.run !== undefined ? { run: input.run } : {}),
     };
-    const created = await this.#client.createSession({
-      cwd: input.cwd,
-      agent: input.agent,
-      origin,
-      ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
-      ...(input.plugins !== undefined ? { plugins: input.plugins } : {}),
-    });
+    const start: Record<string, string> = {
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
+    };
+    const created = await this.#client
+      .createSession({
+        cwd: input.cwd,
+        agent: input.agent,
+        origin,
+        ...(Object.keys(start).length > 0 ? { config: start } : {}),
+        ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
+        ...(input.plugins !== undefined ? { plugins: input.plugins } : {}),
+      })
+      .catch((err: unknown) => {
+        if (Object.keys(start).length === 0) throw err;
+        const what = Object.entries(start)
+          .map(([k, v]) => `${k} ${v}`)
+          .join(", ");
+        throw new Error(`could not set ${what} for the ${input.role} session: ${errMsg(err)}`);
+      });
     const [{ sessionId }, mode, configs] = [
       created,
       readOnlyMode(input.role, input.agent),
       [] as [string, string][],
     ];
-    if (input.model) configs.push(["model", input.model]);
-    if (input.effort) configs.push(["effort", input.effort]);
     if (mode !== undefined) configs.push(["mode", mode]);
     try {
       for (const [k, v] of configs) await this.#client.setConfig(sessionId, k, v);

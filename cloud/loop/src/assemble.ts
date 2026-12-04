@@ -5,8 +5,10 @@ import { SqliteStore } from "./db/store.ts";
 import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./engine/waiting.ts";
 import { effectiveWorkers } from "./loop.ts";
 import { Operator } from "./operator/index.ts";
+import { PermissionNotices, permissionComment, tellWaiting } from "./permission-notice.ts";
 import { Pipeline } from "./pipeline.ts";
 import { DEFAULT_TIMEOUT_MS, PlanTracker } from "./plan-mcp.ts";
+import { devShapes } from "./policy.ts";
 import { daemonWorkspace } from "./ports/daemon-workspace.ts";
 import { errMsg } from "./ports/forge.ts";
 import { type DeliveryRepo, initDeliveryRepo } from "./ports/git.ts";
@@ -141,11 +143,20 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
       blockedThreshold: file.operator?.blockedThreshold ?? 3,
       inspectIntervalMinutes: file.operator?.inspectIntervalMinutes ?? 60,
     },
+    verification: file.verification ?? null,
+    autoMerge: file.repo?.autoMerge ?? true,
+    moveToDoneOnMerge: file.delivery?.moveToDoneOnMerge ?? false,
+    graphFromIssueBody: file.graphFromIssueBody ?? false,
   };
+  if (file.repo?.forge === "gitlab" && file.repo.autoMerge === undefined)
+    plog("warning: repo.autoMerge is not set for a GitLab Project; the loop merges as before");
+  const noticeMs = (t: Cfg.Tuning) => (t.permissionNoticeMinutes ?? 0) * 60_000;
+  let permissionNoticeMs = noticeMs(file.tuning ?? {});
   const tuning = {
     initial: file.tuning ?? {},
     reload: async () => {
       const next = await o.readTuning();
+      permissionNoticeMs = noticeMs(next);
       const s = next.trackerTimeoutSeconds;
       tracker.setTimeoutMs(s !== undefined ? s * 1000 : DEFAULT_TIMEOUT_MS);
       return next;
@@ -179,7 +190,24 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     const round = store.unfinishedPlans().find((r) => r.triageSessionId === sid);
     if (round) permissionNotice(`plan-${round.id}`, sid, title, { kind: "triage", id: sid });
   };
+  const notices = new PermissionNotices({
+    delayMs: () => permissionNoticeMs,
+    now: clock.now,
+    fire: async (sid, title, since) => {
+      if (sessions.waitingIn(sid) === 0) return;
+      const run = (await store.unfinished()).find((r) => sessionOfId(r, sid) !== undefined);
+      if (!run || run.phase === "blocked" || run.phase === "done") return;
+      const minutes = Math.max(1, Math.round((clock.now().getTime() - since.getTime()) / 60_000));
+      const sessionKind = sessionOfId(run, sid)?.kind ?? "dev";
+      await tellWaiting({ store }, run, {
+        body: permissionComment({ phase: run.phase, minutes, sessionKind, title }),
+        dedupe: `permission_wait:${sid}:${since.toISOString()}`,
+        minutes,
+      });
+    },
+  });
   const answered = async (sid: string): Promise<void> => {
+    notices.answered(sid);
     const run = (await store.unfinished()).find((r) => sessionOfId(r, sid) !== undefined);
     if (run && run.phase !== "blocked" && run.phase !== "done")
       recordHeartbeat(store, run.key, {
@@ -195,6 +223,7 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
   const onWait = (sid: string, title: string) => {
     plog(`waiting for a person in session ${sid}: ${title}`);
     void waiting(sid, title);
+    notices.waiting(sid, title);
   };
   const sessions = new DaemonSessions(
     o.sharedClient,
@@ -203,6 +232,8 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     (sid) => void answered(sid),
     name,
     (r) => config.roles[r].plugins,
+    "daemon",
+    devShapes(config.verification),
   );
   const onRedact = (kinds: SecretKind[], runKey = "outbound") =>
     store.event(runKey, "secrets_redacted", { kinds: kinds.join(",") });
@@ -338,6 +369,8 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     store,
     labels,
     eligibility,
+    verification: config.verification,
+    graphFromIssueBody: config.graphFromIssueBody,
     workers,
     cancelRun: (key) => pipeline.cancelRun(key),
     runIfInactive: (key, fn) => pipeline.runIfInactive(key, fn),
@@ -368,6 +401,7 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     },
   };
   const close = async () => {
+    notices.close();
     await sessions.close();
     store.close();
   };

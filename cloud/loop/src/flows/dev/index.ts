@@ -3,6 +3,7 @@ import { join } from "node:path";
 import * as C from "../../criteria.ts";
 import type { StoreOps } from "../../db/store.ts";
 import * as F from "../../engine/flow.ts";
+import * as RC from "../../engine/reconcile.ts";
 import { deadlineFor, recordHeartbeat } from "../../engine/waiting.ts";
 import { verifyEnv } from "../../env.ts";
 import type { TaskGraph, TaskNode, TaskNodeSpec } from "../../graph.ts";
@@ -20,6 +21,7 @@ import { sessionAgent } from "../../roles.ts";
 import { findSecrets } from "../../secrets.ts";
 import * as S from "../../store.ts";
 import * as T from "../../types.ts";
+import * as V from "../../verify-rules.ts";
 import { commentOnce, type ReviewInput, reviewTask } from "../review/index.ts";
 import * as TK from "../ticket.ts";
 
@@ -55,6 +57,26 @@ const netForge = <R extends { ok: boolean }>(
 ) =>
   h.net(key, cmd, fn, (r) => (r.ok ? undefined : String((r as { error?: unknown }).error ?? "")));
 const bodyHashOf = (i: T.Issue) => TK.sha256(i.description, 16);
+const rereadBodyGraph = (
+  host: F.FlowHost,
+  run: DevRun,
+  pre: { graphSpecs?: TaskNodeSpec[]; graphSource?: "issue_body" },
+): boolean => {
+  if (!host.d.config.graphFromIssueBody || pre.graphSource !== "issue_body" || !pre.graphSpecs)
+    return false;
+  const stored = host.d.store.loadGraph(run.key);
+  if (stored && stored.source !== "issue_body") return false;
+  const asWritten = (specs: readonly TaskNodeSpec[]) =>
+    JSON.stringify(
+      specs.map((s) => [s.id, s.title, s.goal, s.dependsOn, s.verify, s.role ?? "dev"]),
+    );
+  const planned = stored?.nodes.filter((n) => n.origin === "planned" && n.role !== "qa") ?? [];
+  if (stored && asWritten(planned as TaskNodeSpec[]) === asWritten(pre.graphSpecs)) return false;
+  const built = G.buildGraph(run.key, "issue_body", pre.graphSpecs, nowOf(host));
+  host.d.store.saveGraph({ ...built, revision: (stored?.revision ?? 0) + 1 });
+  host.d.store.event(run.key, "graph_reread", { nodes: built.nodes.length });
+  return true;
+};
 type NodePatch = Parameters<typeof G.updateGraphNode>[2];
 export const patchNode = (
   h: F.FlowHost,
@@ -168,8 +190,13 @@ async function checkDocs(c: Ctx, rebase: boolean) {
   }
 }
 
-const install = async (h: F.FlowHost, wt: string, runKey?: string) =>
-  void mustOk(await h.d.workspace.install(where(h, wt), runKey), "bun install 失败");
+const install = async (h: F.FlowHost, wt: string, runKey?: string) => {
+  const v = h.d.config.verification;
+  if (v && !v.install) return;
+  const argv = v?.install ?? ["bun", "install"];
+  const done = await h.d.workspace.install(where(h, wt), runKey, argv);
+  mustOk(done, `${argv.join(" ")} 失败`);
+};
 
 async function restoreNodeModules(c: Ctx, wt = c.wt()) {
   if (!c.run.dev.nodeModulesReleased) return;
@@ -408,7 +435,10 @@ async function sizeSmallItem(c: Ctx): Promise<TaskGraph | undefined> {
         failure = `planner turn ended abnormally (${res.timedOut ? "timeout" : res.stopReason})`;
         break;
       }
-      const checked = await G.checkPlannerReply(res.text, wt, { localFs: false });
+      const checked = await G.checkPlannerReply(res.text, wt, {
+        localFs: false,
+        verification: c.d.config.verification,
+      });
       if (checked.ok) {
         specs = checked.specs;
         break;
@@ -442,7 +472,9 @@ async function graphPlan(c: Ctx) {
   let graph = c.d.store.loadGraph(c.run.key);
   if (!graph && c.run.dev.fullFlowDocs.length) {
     const texts = await docTexts(c, ["Plan"]);
-    const parsed = texts ? G.parsePlanGraph(texts.plan) : { found: false as const };
+    const parsed = texts
+      ? G.parsePlanGraph(texts.plan, c.d.config.verification)
+      : { found: false as const };
     if (parsed.found && parsed.ok)
       graph = G.buildGraph(c.run.key, "plan_doc", parsed.specs, c.now());
   }
@@ -768,6 +800,7 @@ function verificationPass(c: Ctx, cwd: string, nodeId?: string) {
       done = await runOnce(argv, o);
     }
     if (done.disconnected === true) throw new F.NetworkWait(argv.join(" "));
+    if (done.notAllowed !== undefined) throw new F.Blocked(V.notAllowedText(done.notAllowed));
     return done;
   };
   const exec: T.Exec = async (argv, o) => {
@@ -820,21 +853,31 @@ async function runWholeVerify(c: Ctx): Promise<{ ok: true } | { ok: false; failu
   const { exec, options } = verificationPass(c, wt);
   const checks: { command: string; passed: boolean }[] = [];
   if (files.length && !failures.length)
-    for (const argv of C.testLayers(files)) {
+    for (const argv of C.testLayers(files, config.verification)) {
       const done = await exec(argv, options);
-      const passed = done.code === 0 && !done.timedOut;
+      const { failed, note } = C.verifyOutcome(argv, done, config.verification);
+      const passed = config.verification ? !failed : done.code === 0 && !done.timedOut;
       checks.push({ command: argv.join(" "), passed });
       if (!passed) {
-        failures.push(
-          `\`${argv.join(" ")}\` ${done.timedOut ? "timed out" : `failed (exit ${done.code})`}:\n${C.summarizeFailure(done.output).trim()}`,
-        );
+        const why =
+          done.code === 0 && !done.timedOut
+            ? `did not pass: ${note.trim()}`
+            : done.timedOut
+              ? "timed out"
+              : `failed (exit ${done.code})`;
+        failures.push(`\`${argv.join(" ")}\` ${why}:\n${C.summarizeFailure(done.output).trim()}`);
         break;
       }
     }
   c.book.reset();
   if (!failures.length)
     for (const item of c.book.items) {
-      const done = await c.book.verify(item.id, { exec, ...options, now: () => clock.now() });
+      const done = await c.book.verify(item.id, {
+        exec,
+        ...options,
+        now: () => clock.now(),
+        verification: config.verification,
+      });
       if (done.status !== "passed")
         failures.push(
           `Criterion ${done.id} (${done.text}) did not pass:\n${C.summarizeFailure(done.evidence ?? "").trim()}`,
@@ -991,7 +1034,7 @@ async function verify(c: Ctx) {
     const failedCmds = c.book.items
       .filter((i) => i.status === "failed")
       .flatMap((i) => i.verify.map((a) => a.join(" ")));
-    const fixVerify = failedCmds.length ? failedCmds : ["bun run check"];
+    const fixVerify = failedCmds.length ? failedCmds : V.gateCommands(c.d.config.verification);
     return nextRound(c.h, c.run, c.issue, whole.failures.join("\n\n"), c.save, "dev", {
       fixTitle: "修复整单验收失败",
       fixVerify,
@@ -1011,14 +1054,14 @@ async function nodeVerify(c: Ctx) {
   const { exec, options } = verificationPass(c, wt, node.id);
   const failures: string[] = [];
   for (const raw of node.verify) {
-    const parsed = C.parseVerify(raw);
+    const parsed = C.parseVerify(raw, c.d.config.verification);
     if (!parsed) {
       failures.push(`Disallowed node verify command: \`${raw}\``);
       break;
     }
-    const argv = C.withStrict(parsed);
+    const argv = C.withStrict(parsed, c.d.config.verification);
     const done = await exec(argv, options);
-    const { failed, note } = C.verifyOutcome(argv, done);
+    const { failed, note } = C.verifyOutcome(argv, done, c.d.config.verification);
     if (failed) {
       failures.push(
         `\`${argv.join(" ")}\` ${done.timedOut ? "timed out" : `exit ${done.code}`}:\n${note}${C.summarizeFailure(done.output).trim()}`,
@@ -1269,7 +1312,12 @@ async function qa(c: Ctx) {
     const addQa: AddQaFn = async (g, nowIso) => {
       const gitHead = await workspace.head(at);
       const verify = store.loadCi(run.key).checks.map((ck) => ck.command);
-      return G.appendQaNode(g, { commitSha: gitHead.ok ? gitHead.sha : "", verify, nowIso });
+      return G.appendQaNode(g, {
+        commitSha: gitHead.ok ? gitHead.sha : "",
+        verify,
+        nowIso,
+        verification: config.verification,
+      });
     };
     const qaOpts = { alwaysNewSession: true, withActiveNode: true };
     const started = await startQaGraphNode(
@@ -1316,7 +1364,11 @@ async function qa(c: Ctx) {
       unexpected,
     );
   };
-  const failOpts = { fixTitle: "修复独立 QA 审查问题", fixVerify: ["bun run check"], stage: "qa" };
+  const failOpts = {
+    fixTitle: "修复独立 QA 审查问题",
+    fixVerify: V.gateCommands(config.verification),
+    stage: "qa",
+  };
   await runGraphQa(c.h, DEV_QA, run, c.issue, wt, nodeCtx, buildPrompt, c.save, {
     to: "dev",
     passPatch: { phase: "delivering", dev: { activeNodeId: null } },
@@ -1369,8 +1421,9 @@ export async function nextRound(
       const appended = G.appendFixNode(closeQaNodes(graph, now), {
         title,
         goal: findings,
-        verify: opts?.fixVerify ?? ["bun run check"],
+        verify: opts?.fixVerify ?? V.gateCommands(h.d.config.verification),
         nowIso: now,
+        verification: h.d.config.verification,
       });
       if (!appended.ok) throw new F.Blocked(appended.reason);
       const activeG = patchNode(h, appended.graph, appended.node.id, {
@@ -1408,6 +1461,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     makeCtx(host, asDev(p.run), p.issue, p.book, p.save);
   const emptyBook = C.CriteriaBook.fromSpecs([]);
   let lastWatch = 0;
+  let lastMergeWatch = 0;
   return {
     kind: "dev",
     phases: {
@@ -1442,7 +1496,12 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     open(accepted, issue) {
       if (accepted.kind !== "dev") throw new Error(`a ${accepted.kind} work item is not a dev run`);
       const graph = accepted.graphSpecs
-        ? G.buildGraph(issue.key, "plan_doc", accepted.graphSpecs, nowOf(host))
+        ? G.buildGraph(
+            issue.key,
+            accepted.graphSource ?? "plan_doc",
+            accepted.graphSpecs,
+            nowOf(host),
+          )
         : undefined;
       const dev = S.DevStateSchema.parse({
         fullFlowDocs: accepted.docs ?? [],
@@ -1463,6 +1522,16 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     async watch() {
       const { config, store, clock, log, forge } = host.d;
       const now = clock.now().getTime();
+      if (
+        config.moveToDoneOnMerge &&
+        (lastMergeWatch === 0 || now - lastMergeWatch >= config.mergePollIntervalMs)
+      ) {
+        lastMergeWatch = now;
+        for (const run of store.uncleanedTerminal())
+          await followMerge(host.d, run).catch((err) =>
+            log(`merge watch: ${run.key}: ${err instanceof Error ? err.message : String(err)}`),
+          );
+      }
       if (lastWatch !== 0 && now - lastWatch < config.ciPollIntervalMs) return;
       lastWatch = now;
       const rows = store.transaction((tx) => ({ waits: tx.waits(), due: tx.dueWaits() }));
@@ -1536,7 +1605,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
       if (cur.dev.fullFlowDocs.length) return undefined;
       const hash = bodyHashOf(issue);
       if (cur.dev.bodyHash === hash) return undefined;
-      const pre = FF.preflight(issue, host.d.config);
+      const pre = FF.preflightWithBodyGraph(issue, host.d.config);
       if (!pre.ok || pre.kind !== "dev") {
         const reasons = pre.ok ? ["工单不再是开发工单"] : pre.reasons;
         await TK.sendBack(host, issue, reasons);
@@ -1546,6 +1615,15 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
         .loadCriteria(run.key)
         .items.map(({ text, verify: v }) => ({ text, verify: v }));
       const same = JSON.stringify(pre.specs) === JSON.stringify(prevSpecs);
+      if (rereadBodyGraph(host, cur, pre))
+        return {
+          run: {
+            ...cur,
+            resumeFrom: "graph_plan",
+            dev: { ...cur.dev, bodyHash: hash, bodyChanged: true, activeNodeId: null },
+          },
+          ...(same ? {} : { book: C.CriteriaBook.fromSpecs(pre.specs) }),
+        };
       if (cur.dev.bodyHash == null && same)
         return { run: { ...cur, dev: { ...cur.dev, bodyHash: hash } } };
       const noted = { ...cur.dev, bodyHash: hash, bodyChanged: true };
@@ -1566,18 +1644,57 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
         redact: (s) => s,
       }),
     async whenDone(run) {
+      const { config, forge, tracker } = host.d;
       const prUrl = asDev(run).dev.prUrl;
       if (!prUrl) return "keep";
-      const read = await host.d.forge.prState(where(host, host.d.config.repoRoot), prUrl);
+      const read = await forge.prState(where(host, config.repoRoot), prUrl);
       if (!read.ok) return "keep";
-      return read.state === "CLOSED"
-        ? { note: "cleanup_skipped_unmerged" }
-        : read.state === "MERGED"
-          ? "remove"
-          : "keep";
+      if (read.state === "CLOSED") return { note: "cleanup_skipped_unmerged" };
+      if (read.state !== "MERGED") return "keep";
+      const waitsForDone =
+        config.moveToDoneOnMerge &&
+        (await tracker.get(run.issueNumber)).columnId === config.columns.inReview;
+      return waitsForDone ? "keep" : "remove";
     },
   };
 };
+
+async function followMerge(deps: F.Deps, run: S.RunRecord): Promise<void> {
+  const { config, store, forge, tracker } = deps;
+  if (run.kind !== "dev" || run.phase !== "done") return;
+  const prUrl = run.dev.prUrl;
+  if (prUrl === null) return;
+  const issue = await tracker.get(run.issueNumber);
+  if (issue.columnId !== config.columns.inReview) return;
+  const read = await forge
+    .prState({ cwd: config.repoRoot, timeoutMs: config.commandTimeoutMs }, prUrl)
+    .catch(() => undefined);
+  if (!read?.ok) return;
+  if (read.state === "CLOSED") {
+    if (!store.latestEvent(run.key, "pr_closed_unmerged"))
+      store.event(run.key, "pr_closed_unmerged", { prUrl });
+    return;
+  }
+  if (read.state !== "MERGED") return;
+  const dedupe = `merged-done:${run.key}:${prUrl}`;
+  store.transaction((tx) => {
+    const fresh = RC.writeIntent(tx, {
+      run: run.key,
+      issue,
+      kind: "move",
+      dedupe,
+      payload: { to: "done", from: "inReview" },
+    });
+    RC.writeIntent(tx, {
+      run: run.key,
+      issue,
+      kind: "comment",
+      dedupe: `${dedupe}:comment`,
+      payload: { body: `MR 已合并：${prUrl}` },
+    });
+    if (fresh) tx.event(run.key, "merged_to_done", { prUrl });
+  });
+}
 
 const CI_RECHECK_MS = 10 * 60_000;
 const ciSubject = (repoSlug: string | null, prUrl: string, sha: string) =>
@@ -1758,7 +1875,7 @@ async function ci(x: Dev, c: Ctx): Promise<F.StepResult | undefined> {
     };
     await nextRound(c.h, run, issue, prompt, save, "dev", {
       fixTitle: `修复 CI 失败（${failedList.join("、")}）`,
-      fixVerify: ["bun run check"],
+      fixVerify: V.gateCommands(config.verification),
       stage: "ci",
       failureEntries: [`CI 检查失败（${failedList.join("、")}）：\n${res.logs}`],
       extraPatch,
@@ -1798,13 +1915,22 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     ciChecks: readonly string[],
     sessionId: string | null,
     extra: CommentExtra,
-  ) => PR.renderReviewComment({ issueKey: run.key, ciChecks, ciGreen: true, sessionId, ...extra });
+  ) =>
+    PR.renderReviewComment({
+      issueKey: run.key,
+      ciChecks,
+      ciGreen: true,
+      sessionId,
+      ...(config.autoMerge ? {} : { held: true }),
+      ...extra,
+    });
   const context = {
     kind: "ticket" as const,
     issue,
     criteria: book.items,
     resolvedFiles: run.dev.resolvedFiles ?? [],
     ...(unexpectedFiles.length ? { unexpectedFiles } : {}),
+    ...(config.autoMerge ? {} : { held: true }),
   };
   const reviewInput: ReviewInput = {
     repo: parsedPr?.repo ?? "",
@@ -1841,7 +1967,11 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
           noticeText ?? body,
           `review:${run.key}:${headSha}:${conclusion}:${tx.countEvents(run.key, "review_done") + 1}`,
         );
-      tx.event(run.key, "review_done", { decision, autoMerge });
+      tx.event(run.key, "review_done", {
+        decision,
+        autoMerge,
+        ...(conclusion === "merge_held" ? { held: true } : {}),
+      });
       tx.event(run.key, "delivered", { prUrl, rounds: run.round, autoMerge });
     });
     return { prUrl, autoMerge };
@@ -1943,7 +2073,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     const prompt = `PR review rejected ${prUrl} (decision: reject). Fix the blocker/major issues below, run \`bun run check\`, and commit; the loop will verify, run QA, push to the same branch, wait for CI, and re-review.\n\n${formatted}`;
     await nextRound(c.h, run, issue, prompt, save, "dev", {
       fixTitle: "修复 PR 独立评审问题",
-      fixVerify: ["bun run check"],
+      fixVerify: V.gateCommands(config.verification),
       stage: "review",
       failureEntries: [formatted],
     });
@@ -1985,6 +2115,17 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
         `独立评审结论为合并，但未满足自动合并前置条件，未开启自动合并，需要人工处理：\n${line}`,
         "system_error",
         `独立评审通过，但未满足自动合并前置条件：\n${line}`,
+      );
+    }
+    if (!config.autoMerge) {
+      const held = `独立评审通过（merge：${verdict.summary}），按配置不自动合并，等人合并：${prUrl}`;
+      return deliverWith(
+        "merge_held",
+        `已开 PR：${prUrl}\nCI（${countedChecks.join(" / ")}）全部通过，${held}`,
+        "merge",
+        false,
+        "inReview",
+        held,
       );
     }
     let direct = false;

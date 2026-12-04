@@ -26,7 +26,10 @@ export const CapabilitiesSchema = z.object({
   ...fields("replay agents sessionOps", z.array(z.string())),
   ...fields("sessionListPages queue steer files folders filesInFolder fs docs diff trust", OB),
   ...fields("planUsage agentSetup agentPrewarm storage sessionMentions environments vault", OB),
-  ...fields("worktrees sessionPlugins selfUpdate selfUpdateDrain worktreeExec", OB),
+  ...fields(
+    "worktrees sessionPlugins selfUpdate selfUpdateDrain worktreeExec worktreeExecPrograms",
+    OB,
+  ),
 });
 export type Capabilities = z.infer<typeof CapabilitiesSchema>;
 

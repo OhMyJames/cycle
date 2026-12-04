@@ -904,6 +904,16 @@ describe("Projects in cloud (CYC-610)", () => {
       expect(gitlabNoToken.text).toContain("repo.token is required");
       expect(gitlabNoToken.text).not.toContain("secret-plan-key-gl");
 
+      const gitlabUnsaid = await mcpCall(handler, "cyc_gw_root", "create_project", {
+        key: "team.GL",
+        name: "GL",
+        planKey: "secret-plan-key-gl",
+        repo: { forge: "gitlab", url: "https://gitlab.example.com/acme/gl", token: "t-gl" },
+        settings: { repo: { ciChecks: ["check"] } },
+      });
+      expect(gitlabUnsaid.isError).toBe(true);
+      expect(gitlabUnsaid.text).toContain("settings.repo.autoMerge is required");
+
       const badSettings = await mcpCall(handler, "cyc_gw_root", "create_project", {
         key: "team.BAD",
         name: "Bad",

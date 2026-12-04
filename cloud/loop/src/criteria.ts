@@ -1,5 +1,8 @@
 import { z } from "zod";
 import type { Exec, ExecResult } from "./types.ts";
+import * as V from "./verify-rules.ts";
+
+type Ver = V.Verification | null | undefined;
 
 export const CriterionSchema = z.object({
   id: z.number().int().positive(),
@@ -186,11 +189,10 @@ export const parseCriteria = (description: string): ParsedCriterion[] =>
       : [];
     return { text, commands };
   });
-const SAFE_WORD = /^[\w.:/@=+-]+$/;
-const SAFE_PATH = /^(?!-)(?!\/)[\w./-]+$/;
-export const parseVerify = (command: string): string[] | undefined => {
+export const parseVerify = (command: string, v?: Ver): string[] | undefined => {
+  if (v) return V.parseProjectVerify(command, v);
   const words = command.trim().split(/\s+/);
-  if (words.length === 0 || words.some((w) => !SAFE_WORD.test(w))) return undefined;
+  if (words.length === 0 || words.some((w) => !V.SAFE_WORD.test(w))) return undefined;
   const [bun, verb, ...rest] = words;
   if (bun !== "bun") return undefined;
   if (verb === "run") {
@@ -201,17 +203,13 @@ export const parseVerify = (command: string): string[] | undefined => {
       return more.length <= 1 && more.every((w) => /^[\w.-]+$/.test(w)) ? words : undefined;
     return undefined;
   }
-  return verb === "test" &&
-    rest.length > 0 &&
-    rest.every((w) => SAFE_PATH.test(w) && !w.split("/").includes(".."))
-    ? words
-    : undefined;
+  return verb === "test" && rest.length > 0 && rest.every(V.pathInRepo) ? words : undefined;
 };
-export const verifyArgv = (commands: string[]) => {
+export const verifyArgv = (commands: string[], v?: Ver) => {
   const argv: string[][] = [];
   const rejected: string[] = [];
   for (const cmd of commands) {
-    const p = parseVerify(cmd);
+    const p = parseVerify(cmd, v);
     if (p) argv.push(p);
     else rejected.push(cmd);
   }
@@ -229,8 +227,11 @@ export const readSummary = (raw: string) => {
 export function verifyOutcome(
   argv: string[],
   result: ExecResult,
+  v?: Ver,
 ): { failed: boolean; note: string } {
   if (result.code !== 0 || result.timedOut) return { failed: true, note: "" };
+  if (v)
+    return V.needsPytestEvidence(argv, v) ? V.pytestOutcome(result) : { failed: false, note: "" };
   if (argv[0] !== "bun" || argv[1] !== "test") return { failed: false, note: "" };
   const { pass, skip } = readSummary(result.output);
   if (pass === undefined)
@@ -238,12 +239,16 @@ export function verifyOutcome(
   if (pass === 0) return { failed: true, note: `${pass} pass, ${skip} skip: no test passed\n` };
   return { failed: false, note: skip > 0 ? `${pass} pass, ${skip} skip\n` : "" };
 }
-export const withStrict = (argv: string[]): string[] =>
-  argv.length === 4 && argv[0] === "bun" && argv[1] === "run" && argv[2] === "test:integration"
+export const withStrict = (argv: string[], v?: Ver): string[] =>
+  !v &&
+  argv.length === 4 &&
+  argv[0] === "bun" &&
+  argv[1] === "run" &&
+  argv[2] === "test:integration"
     ? [...argv, "--strict"]
     : argv;
 type VerifyRunBase = { exec: Exec; cwd: string; env: Record<string, string>; timeoutMs: number };
-export type VerifyRunEnv = VerifyRunBase & { now: () => Date };
+export type VerifyRunEnv = VerifyRunBase & { now: () => Date; verification?: Ver };
 export class CriteriaBook {
   #items: Criterion[];
   private constructor(items: Criterion[]) {
@@ -276,10 +281,10 @@ export class CriteriaBook {
     const evidence: string[] = [];
     let passed = true;
     for (const stored of item.verify) {
-      const argv = withStrict(stored);
+      const argv = withStrict(stored, run.verification);
       const res = await run.exec(argv, { cwd: run.cwd, env: run.env, timeoutMs: run.timeoutMs });
       const outcome = res.timedOut ? "timed out" : `exit ${res.code}`;
-      const { failed, note } = verifyOutcome(argv, res);
+      const { failed, note } = verifyOutcome(argv, res, run.verification);
       const shown = failed
         ? summarizeFailure(res.output)
         : res.output.length <= 1500
@@ -306,9 +311,12 @@ export class CriteriaBook {
 }
 export const ALLOWED_COMMANDS =
   "bun run check, bun run test:browser, bun run test:integration [suite], bun test <path>";
+export const allowedCommands = (v?: Ver): string =>
+  v ? V.projectAllowedText(v) : ALLOWED_COMMANDS;
 const CORE_PREFIXES =
   "packages/protocol/ packages/client/ packages/harness/ apps/daemon/ harness/".split(" ");
-export const testLayers = (changedFiles: string[]): string[][] => {
+export const testLayers = (changedFiles: string[], v?: Ver): string[][] => {
+  if (v) return v.gate.map((g) => [...g]);
   const layers: string[][] = [["bun", "run", "check"]];
   if (
     changedFiles.some(

@@ -192,6 +192,7 @@ type TicketReviewCtx = {
   criteria: Criterion[];
   resolvedFiles: readonly string[];
   unexpectedFiles?: readonly string[];
+  held?: boolean;
 };
 export type ReviewContext = TicketReviewCtx | { kind: "pr"; title: string; body: string };
 
@@ -205,6 +206,7 @@ export const reviewBrief = (
   retryNote?: string,
   resolvedFiles: readonly string[] = [],
   unexpectedFiles: readonly string[] = [],
+  held = false,
 ) => {
   const res = resolvedFiles.length
     ? `\nThe base branch was merged into this branch and the loop's Dev resolved conflicts in: ${resolvedFiles.join(", ")}. The merge commit is not a change of the work item: read how each of those files was resolved (both sides kept where they should be, nothing of the base or of the work item lost) and judge the merged result.\n`
@@ -218,7 +220,12 @@ export const reviewBrief = (
     prUrl,
     who: ` (${issue.key}: ${issue.title})`,
     work: `The work item:\n---\n${issue.description}\n---`,
-    decisions: TICKET_DECISIONS,
+    decisions: held
+      ? TICKET_DECISIONS.replace(
+          "the loop enables GitHub auto-merge (squash).",
+          "the loop leaves the merge to a person.",
+        )
+      : TICKET_DECISIONS,
     ciChecks,
     extra,
     diff,
@@ -244,6 +251,7 @@ export const reviewContextBrief = (
         retryNote,
         ctx.resolvedFiles,
         ctx.unexpectedFiles,
+        ctx.held === true,
       )
     : renderReview({
         inst,

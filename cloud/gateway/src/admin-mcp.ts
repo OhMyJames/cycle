@@ -118,6 +118,11 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
     } catch (e) {
       return fail(H.errMsg(e));
     }
+    const autoMerge = (inp.settings as { repo?: { autoMerge?: unknown } } | null)?.repo?.autoMerge;
+    if (isNew && inp.repo.forge === "gitlab" && typeof autoMerge !== "boolean")
+      return fail(
+        "settings.repo.autoMerge is required for a GitLab Project: false leaves each merge to a person, true lets the Loop merge",
+      );
     const r = isNew ? store.createProject(inp) : store.updateProject(inp);
     if (typeof r === "string")
       return fail(`project ${k} ${r === "exists" ? "already exists" : "not found"}`);

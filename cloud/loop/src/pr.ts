@@ -166,6 +166,7 @@ export const renderReviewComment = (input: {
   verdict?: ReviewVerdict | undefined;
   rejectLimitReached?: boolean | undefined;
   systemError?: { reason: string; attempts: number } | null | undefined;
+  held?: boolean | undefined;
 }): string => {
   const checks = countedCiChecks(input.ciStatus, input.ciChecks);
   const ciLine = `CI（${checks.join(" / ")}）：${input.ciGreen ? "✅ 全绿" : "❌ 未确认全绿"}`;
@@ -173,7 +174,7 @@ export const renderReviewComment = (input: {
   if (input.systemError != null)
     return `## 独立评审结论：⚠️ 评审系统故障（已升级给人，非代码问题）\n\n本次升级是**评审系统故障而非代码问题**。按 \`REVIEW.md\` 重试规则已尝试 ${input.systemError.attempts} 次仍未获得有效结论，未开启自动合并。\n\n- 原因：${input.systemError.reason}\n- ${ciLine}\n- 后续动作：未开启自动合并，工单移入 In Review 等待人工处理\n\n${sessionLine}\n`;
   if (input.verdict?.decision === "merge" && input.ciGreen)
-    return `## 独立评审结论：✅ 合并（merge）\n\n${input.verdict.summary}\n${renderBullets("评审说明", input.verdict.reasons)}\n- ${ciLine}\n- 后续动作：开启 GitHub 自动合并（squash）\n\n${sessionLine}\n`;
+    return `## 独立评审结论：✅ 合并（merge）\n\n${input.verdict.summary}\n${renderBullets("评审说明", input.verdict.reasons)}\n- ${ciLine}\n- 后续动作：${input.held ? "按配置不自动合并，等人合并" : "开启 GitHub 自动合并（squash）"}\n\n${sessionLine}\n`;
   if (input.verdict?.decision === "reject") {
     const nextAction = input.rejectLimitReached
       ? "未开启自动合并；已达修复轮数上限，升级给人并将工单移入 In Review"

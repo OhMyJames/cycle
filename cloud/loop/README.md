@@ -11,7 +11,15 @@ Loop 没有单独的进程：它内嵌在 `cloud/gateway` 里（CYC-595），一
 - **统计**：自主完成率等在 `loop/stats/get`，桌面端的 Loop 页面里看。
 - **全局并发**：gateway 数据目录下 `loop/loop.json` 只剩一个可选的 `maxConcurrent`。
 
-`settings` 的可选字段：`autoLabel`（默认 `auto`）、`featureType`、`bugType`（默认 `Feature`、`Bug`，按名字在 `get_project` 里找类型 id）、`devAgent`、`qaAgent`、`reviewAgent`，`devModel`、`qaModel`、`reviewModel`，`devEffort`、`qaEffort`、`reviewEffort`（都可选，非空字符串）：写了就覆盖一组角色的角色定义（见下面的"角色定义"），没写就用角色定义里的；模型和思考强度在创建会话后通过 `setConfig` 设置。`daemonUpdateHoldMinutes`（CYC-561，默认 10，范围 0–60 的整数，0 表示不等）：daemon 下载好新版本、等空闲再切换时，Loop 最多这么多分钟不领新单。`workers`（正整数，可选）：该 Project 的 worker 数，默认 1。`tuning` 每一步前重读，改了不用重建；其他字段改了，Project 在手头这一步做完后按新配置重建。
+`settings` 的可选字段：`autoLabel`（默认 `auto`）、`featureType`、`bugType`（默认 `Feature`、`Bug`，按名字在 `get_project` 里找类型 id）、`devAgent`、`qaAgent`、`reviewAgent`，`devModel`、`qaModel`、`reviewModel`，`devEffort`、`qaEffort`、`reviewEffort`（都可选，非空字符串）：写了就覆盖一组角色的角色定义（见下面的"角色定义"），没写就用角色定义里的；模型和思考强度随 `session/new` 一起给出，会话从一开始就在这个模型上（团队模型 `team/<id>` 开局后不能再换供应方）。`daemonUpdateHoldMinutes`（CYC-561，默认 10，范围 0–60 的整数，0 表示不等）：daemon 下载好新版本、等空闲再切换时，Loop 最多这么多分钟不领新单。`workers`（正整数，可选）：该 Project 的 worker 数，默认 1。`tuning` 每一步前重读，改了不用重建；其他字段改了，Project 在手头这一步做完后按新配置重建。
+
+接入非 bun 仓库（如 Python）和 GitLab 时用到的字段，不写都保持原行为：
+
+- `verification`：这个 Project 自己的验证命令，替代 bun 的规则。`install`（装依赖的 argv，不写就不装）、`gate`（替代 `bun run check` 的门禁，按序跑，任一失败即停；整单验证和修补节点也用它）、`allow`（验收命令允许的形状：`argv` 前缀加 `rest`，`none` 不带参数、`paths` 仓库内路径、`pytest-nodes` 仓库内路径或 `路径::用例`；`evidence: "pytest"` 要求输出里有通过的用例，全跳过或读不到汇总行判失败）、`guide`（写单指引，替代 bun 的界面验收说明）。环境变量（如 uv 的镜像源）不在这里写，由执行机主人写在 daemon 的 `executor.env`。`sh`、`bash`、`env`、`python -c` 这类能跑任意命令的形状会被拒。Dev 跑这些命令不用人批准，QA 不放行。执行机要在 daemon 的 `executor.verifyPrograms` 里放行对应程序（见 `deploy/gateway/RUNBOOK.md`），没放行时 run 进 Blocked 并写明要加哪个。
+- `repo.autoMerge`：`false` 时评审通过也不合并，工单移到 In Review 等人合并。不写为 `true`；新建 GitLab Project 必须写明。
+- `delivery.moveToDoneOnMerge`：`true` 时 In Review 里的工单在它的 PR/MR 合并后由 Loop 移到 Done（MR 关闭未合并则留在原处，记一次 `pr_closed_unmerged`）。默认关。
+- `graphFromIssueBody`：`true` 时读工单正文「## 执行图」里的 json 执行图，按 Plan 文档的规则校验后照写的跑，不再自己规划；正文改了图，放回 Todo 后按新图继续。默认关。
+- `.gitlab-ci.yml` 和 `.github/` 一样在路径底线里：改到它的 PR/MR 由人合并。
 
 ## 角色定义（Role Profile）
 
@@ -77,6 +85,9 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 | `trackerTimeoutSeconds`（itsaplan 每个请求的超时）                                                           | 30         | 5–120  |
 | `releaseNodeModules`（布尔，见下）                                                                           | false      | —      |
 | `blockedReminderDays`（Blocked 多少天后提醒，0 为关闭）                                                      | 7          | 0–365  |
+| `permissionNoticeMinutes`（会话等人批准多少分钟后在工单留言，0 为关闭，见下）                                | 0          | 0–1440 |
+
+**`permissionNoticeMinutes`**：大于 0 时，run 的会话等人批准满这么多分钟仍没人回，Loop 在工单留一条评论（阶段、会话种类、请求标题前 3 行、去桌面端允许或拒绝），记 `permission_noticed` 事件；Loop 继续等，不替人回答。一段连续等批只留一次，会话的请求全部答完后下次重新计时。计时在进程内，Loop 重启后正在等的那次不再提醒。
 
 除 `networkRetryDelaysSeconds`（整数数组）和 `releaseNodeModules`（布尔）外全部是整数。超出范围、类型不对、或写了表里没有的字段（如 `ciChecks`，不开放），整份 `tuning` 都不用，错误里写明字段名。
 

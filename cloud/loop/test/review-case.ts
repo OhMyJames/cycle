@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { SqliteStore } from "../src/db/store.ts";
-import type { Exec } from "../src/types.ts";
+import type { Forge } from "../src/ports/forge.ts";
+import type { Config, Exec } from "../src/types.ts";
 import { Pipeline } from "./exec-workspace.ts";
 import {
   CHECKED,
@@ -33,6 +34,8 @@ export const runReviewCase = async (
   dir: string,
   changedPathsOutput: string | "fail",
   fakes: MergeFakes = {},
+  forgeOf?: (exec: Exec, env: Record<string, string>) => Forge,
+  over: Partial<Config> = {},
 ) => {
   const w: World = {
     fail: new Set(),
@@ -72,8 +75,9 @@ export const runReviewCase = async (
     review: [done(`${CHECKED}${REVIEW_MERGE}`)],
   });
   const store = SqliteStore.open(dir, () => new Date("2026-11-27T00:00:00Z"));
+  const cfg = config({ stateDir: dir, repoRoot: join(dir, "repo"), ...over });
   const pipeline = new Pipeline({
-    config: config({ stateDir: dir, repoRoot: join(dir, "repo") }),
+    config: cfg,
     tracker,
     sessions,
     exec,
@@ -82,8 +86,9 @@ export const runReviewCase = async (
     log: () => {},
     env: { PATH: "/bin", GH_TOKEN: "gh" },
     sleep: async () => {},
+    ...(forgeOf ? { forge: forgeOf(exec, { PATH: "/bin", GH_TOKEN: "gh" }) } : {}),
   });
   const result = await pipeline.step();
   const events = await store.events();
-  return { result, tracker, world: w, events, sessions };
+  return { result, tracker, world: w, events, sessions, store, pipeline, config: cfg };
 };

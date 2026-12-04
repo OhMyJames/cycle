@@ -6,6 +6,7 @@ export const FLOOR = [
   "packages/clawdot-plugins/session-plugins/",
   "REVIEW.md",
   ".github/",
+  ".gitlab-ci.yml",
   "deploy/",
 ] as const;
 

@@ -1,4 +1,5 @@
 import { type AgentOverrides, loadRoles, type Roles } from "./roles.ts";
+import type { Verification } from "./verify-rules.ts";
 
 const WORK_ITEM_KEY = /(?:[a-z0-9][a-z0-9-]*\.)?[A-Za-z][A-Za-z0-9]*-\d+/g;
 export const workItemKeysIn = (t: string): string[] =>
@@ -145,6 +146,7 @@ export type ExecResult = {
   output: string;
   timedOut: boolean;
   disconnected?: boolean;
+  notAllowed?: string;
 };
 export type Exec = (
   argv: string[],
@@ -226,6 +228,10 @@ export type Config = AgentOverrides &
     prReview: { maxReviewsPerPr: number } | null;
     operator: { blockedThreshold: number; inspectIntervalMinutes: number };
     repoSlug: string | null;
+    verification: Verification | null;
+    autoMerge: boolean;
+    moveToDoneOnMerge: boolean;
+    graphFromIssueBody: boolean;
   };
 export const DEFAULT_CHECK_MINUTES = 5;
 export const DEFAULT_MAX_ASK = 3;
@@ -252,6 +258,10 @@ export const defaultConfig = (partial: ConfigSeed): Config => ({
   prReview: null,
   operator: { blockedThreshold: 3, inspectIntervalMinutes: 60 },
   repoSlug: null,
+  verification: null,
+  autoMerge: true,
+  moveToDoneOnMerge: false,
+  graphFromIssueBody: false,
   ...partial,
 });
 

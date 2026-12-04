@@ -9,6 +9,7 @@ import { Blocked, NetworkWait } from "../engine/flow.ts";
 import * as E from "../env.ts";
 import { floorHits } from "../guard/floor.ts";
 import type { Exec } from "../types.ts";
+import * as V from "../verify-rules.ts";
 import { type At, errMsg, fail, HEX_SHA, OK } from "./forge.ts";
 import { type DeliveryRepo, inspectGitConfig, resolvePrFetch, withRepoLock } from "./git.ts";
 import { DaemonUnavailableError, type WorktreeClient } from "./sessions.ts";
@@ -22,6 +23,8 @@ const REV_QUIET = "rev-parse --verify --quiet".split(" ");
 const DIFF_NAMES = "diff --no-ext-diff --name-only".split(" ");
 const isRpcError = (e: unknown): boolean =>
   typeof (e as { code?: unknown } | null)?.code === "number";
+const isNotAllowed = (e: unknown): boolean =>
+  (e as { data?: { reason?: unknown } } | null)?.data?.reason === "command_not_allowed";
 const isDisconnectError = (e: unknown): boolean =>
   e instanceof DaemonUnavailableError ||
   (e as { code?: unknown } | null)?.code === CycleErrorCode.DaemonStopped;
@@ -418,7 +421,23 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
           ? []
           : (await wgit({ op: "conflict_probe", ...atArgs(at), base })).files;
       }, []),
-    install: (at, runKey) => gitOp({ op: "install", ...atArgs(at), ...(runKey ? { runKey } : {}) }),
+    install: async (at, runKey, argv) => {
+      const own = argv !== undefined && argv.join(" ") !== "bun install";
+      if (own && client.capabilities.worktreeExecPrograms !== true)
+        return fail(V.TOO_OLD_TO_INSTALL);
+      try {
+        const r = await wgit({
+          op: "install",
+          ...atArgs(at),
+          ...(runKey ? { runKey } : {}),
+          ...(own ? { argv: argv as [string, ...string[]] } : {}),
+        });
+        return r.ok ? OK : fail(r.error);
+      } catch (err) {
+        throwIfDisconnected("install", err);
+        return fail(own && isNotAllowed(err) ? V.notAllowedText(argv[0] ?? "") : errMsg(err));
+      }
+    },
     nodeModulesDirs: (at) =>
       gitSoft(
         { op: "node_modules_dirs", ...atArgs(at) },
@@ -465,6 +484,7 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
         output: errMsg(err),
         timedOut: false,
         ...(isDisconnectError(err) ? { disconnected: true } : {}),
+        ...(isNotAllowed(err) ? { notAllowed: argv[0] } : {}),
       })),
     stageContext: (scope, files) =>
       ctxCall("stage_context", async () => (await wctx({ op: "stage", scope, files })).dir),
