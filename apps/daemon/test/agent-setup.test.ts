@@ -157,7 +157,7 @@ test("Codex setup provider queries account/read and account/rateLimits/read thro
     `#!/usr/bin/env bun
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
-  console.log("codex-cli 0.171.0");
+  console.log("codex-cli 0.174.0");
   process.exit(0);
 }
 const decoder = new TextDecoder();
@@ -228,7 +228,7 @@ for await (const chunk of Bun.stdin.stream()) {
   });
 
   const binary = await provider.probeBinary();
-  expect(binary).toEqual({ source: "builtin", path: mockCodex, version: "0.171.0" });
+  expect(binary).toEqual({ source: "builtin", path: mockCodex, version: "0.174.0" });
 
   const auth = await provider.readAuth({ refreshUsage: true });
   expect(auth.state).toBe("signed_in");
@@ -404,7 +404,7 @@ test("Daemon advertises agentSetup capability, serves _cycle/agent_setup/read, m
     inherited: { PATH: "/usr/bin:/bin" },
     env: () => ({ CODEX_HOME: join(dir, "codex"), HOME: join(dir, "codex") }),
     locateBinary: () => ({ source: "builtin", path: codexBin }),
-    runCommand: async () => ({ exitCode: 0, stdout: "0.171.0\n", stderr: "", timedOut: false }),
+    runCommand: async () => ({ exitCode: 0, stdout: "0.174.0\n", stderr: "", timedOut: false }),
     probeAppServer: async ({ refreshUsage }) => ({
       account: { type: "chatgpt", email: "user@example.com", planType: "plus" },
       ...(refreshUsage

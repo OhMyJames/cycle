@@ -11,7 +11,7 @@
     "@agentclientprotocol/sdk": "catalog:",
     "@cycle/harness": "workspace:*",
     "@cycle/protocol": "workspace:*",
-    "@openai/codex": "0.171.0",
+    "@openai/codex": "0.174.0",
     "zod": "catalog:"
   },
   "scripts": {

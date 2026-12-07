@@ -38,7 +38,7 @@ const send=m=>console.log(JSON.stringify(m));
 for await(const line of createInterface({input:process.stdin})){
   const {method,id,params}=JSON.parse(line);
   appendFileSync(${JSON.stringify(calls)}, method+"\\n");
-  if(method==="initialize")send({id,result:{userAgent:"codex-cli 0.171.0"}});
+  if(method==="initialize")send({id,result:{userAgent:"codex-cli 0.174.0"}});
   if(method==="thread/start"){writeFileSync(${JSON.stringify(starts)}, JSON.stringify(params));send({id,result:{thread:{id:"s"}}});}
   if(method==="skills/list")send({id,result:{data:[]}});
   if(method==="account/rateLimits/read")send({id,result:{rateLimits:null}});
@@ -108,7 +108,7 @@ import {createInterface} from "node:readline";
 const send=m=>console.log(JSON.stringify(m));
 for await(const line of createInterface({input:process.stdin})){
   const {method,id,params}=JSON.parse(line);
-  if(method==="initialize")send({id,result:{userAgent:"codex-cli 0.171.0"}});
+  if(method==="initialize")send({id,result:{userAgent:"codex-cli 0.174.0"}});
   if(method==="model/list")send({id,result:{data:[],nextCursor:null}});
   if(method==="thread/start"){writeFileSync(${JSON.stringify(starts)}, JSON.stringify(params));send({id,result:{thread:{id:"s"}}});}
   if(method==="skills/list")send({id,result:{data:[]}});

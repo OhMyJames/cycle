@@ -1,4 +1,4 @@
-export const CODEX_VERSION = "0.171.0" as const;
+export const CODEX_VERSION = "0.174.0" as const;
 export const CODEX_FIXED_ARGS = [
   "-c",
   'cli_auth_credentials_store="file"',
