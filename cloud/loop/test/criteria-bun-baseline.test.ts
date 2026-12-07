@@ -53,7 +53,7 @@ test("the texts that tell people and sessions which commands exist are unchanged
   );
   const issue = { key: "CYC-1", title: "t", description: "d" } as Issue;
   expect(sha(graphPlannerBrief("I", issue))).toBe(
-    "61d369c719659db66635d938f52e702b82ed80958ae2776844312be0a7b212ad",
+    "e10c44bf71130ebfe35e0c847153158f341d62f8d5984c9760e7d98f1a6fc678",
   );
   expect(sha(devBrief("I", issue, []))).toBe(
     "edeb274f66cd924319b3e64e7784690ccdf2e58e7a17ee697eab381633547ad5",

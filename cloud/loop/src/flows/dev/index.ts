@@ -441,6 +441,9 @@ async function sizeSmallItem(c: Ctx): Promise<TaskGraph | undefined> {
       });
       if (checked.ok) {
         specs = checked.specs;
+        const titleFindings = G.nodeTitleFindings(checked.specs);
+        if (titleFindings.length > 0)
+          c.event("graph_title_lint", { findings: titleFindings.length });
         break;
       }
       failure = checked.reasons.join(" | ");

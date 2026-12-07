@@ -549,6 +549,24 @@ const hintProblem = async (worktree: string, hint: string, localFs = true) => {
   }
   return undefined;
 };
+export const NODE_TITLE_MAX = 40;
+export const nodeTitleFindings = (nodes: readonly { id: string; title: string }[]): string[] => {
+  const out: string[] = [];
+  for (const n of nodes) {
+    const t = n.title.trim();
+    const why: string[] = [];
+    if ([...t].length > NODE_TITLE_MAX) why.push("too long");
+    if (t === n.id) why.push("same as id");
+    if (/`/.test(t)) why.push("backtick");
+    if (/[\w.-]*\/[\w./-]+/.test(t)) why.push("path");
+    if (/\b[\w-]+\.(?:[cm]?[jt]sx?|json|md|py|css|html|ya?ml|toml|sql|sh|rs|go)\b/i.test(t))
+      why.push("file extension");
+    if (/\b[a-z0-9]+(?:_[a-z0-9]+)+\b/.test(t)) why.push("snake_case");
+    if (/\b[a-z]+[A-Z][A-Za-z0-9]*\b/.test(t)) why.push("camelCase");
+    if (why.length) out.push(`${n.id}: ${why.join(", ")}`);
+  }
+  return out;
+};
 export type PlannerCheck = GraphValidation;
 export const checkPlannerReply = async (
   text: string,
