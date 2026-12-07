@@ -1,0 +1,561 @@
+#!/usr/bin/env bun
+// 写单检查：格式用 Loop 自己的 preflight / parsePlanGraph 判，
+// 写虚检查在目标仓库最新 main 的临时 worktree 里跑每条验收命令和每个节点的 verify，通过与否用 Loop 的 verifyOutcome 判。
+// 只读：不碰使用者的工作区，不调 itsaplan。
+// 分两档：small = 正文就是 spec，不写执行图；large = 正文（v5 人话）+ Intent/Spec/Design/Plan 四份文档（完整流程）。
+//
+// 草稿 json：{tier?: "small"|"large", docs?: {intent,spec,design,plan}, project, type, title, description, confirmedSha256}
+// 用法：bun check.ts --draft <draft.json> [--projects <projects.json>，缺省读环境变量 INTAKE_PROJECTS，再缺省读 skill 目录下的 projects.json] [--no-run] [--out <report.json>]
+// 退出码：0 ok；2 needs_human（有 unverified，没有 fake）；1 rejected；3 用法或配置错误。
+
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+
+type Verification = {
+  install?: string[];
+  gate: string[][];
+  allow: { argv: string[]; rest: string; evidence?: string }[];
+  guide?: string;
+  /** 和 Loop 一样：只放行 UV_*、PIP_*、PYTHONDONTWRITEBYTECODE，叠加到验证环境。 */
+  env?: Record<string, string>;
+};
+type ExecResult = { code: number; output: string; timedOut: boolean };
+type LoopApi = {
+  preflight: (
+    issue: unknown,
+    config: Record<string, unknown>,
+  ) => { ok: boolean; reasons?: string[]; codes?: string[] };
+  parsePlanGraph: (
+    md: string,
+    v?: Verification,
+  ) =>
+    | { found: false }
+    | { found: true; ok: true; specs: Node[] }
+    | { found: true; ok: false; reasons: string[] };
+  parseCriteria: (md: string) => { text: string; commands: string[] }[];
+  parseVerify: (cmd: string, v?: Verification) => string[] | undefined;
+  fullFlowPreflight: (
+    issue: unknown,
+    config: Record<string, unknown>,
+    tracker: {
+      listIssueDocuments: (i: unknown) => Promise<unknown[]>;
+      getDocumentContent: (id: number) => Promise<string>;
+    },
+  ) => Promise<{ ok: boolean; reasons?: string[] }>;
+  verifyOutcome: (argv: string[], r: ExecResult, v?: Verification) => { failed: boolean; note: string };
+  VerificationSchema: { parse: (x: unknown) => Verification };
+};
+type Node = { id: string; title: string; goal: string; dependsOn: string[]; role?: string; verify: string[] };
+type Docs = { intent: string; spec: string; design: string; plan: string };
+type Draft = {
+  /** 缺省按 small。large 必须带 docs。 */
+  tier?: "small" | "large";
+  docs?: Docs;
+  project: string;
+  type: "feature" | "bug";
+  title: string;
+  priority?: string;
+  description: string;
+  confirmedSha256: string;
+};
+/** repoUrl 和 repoRoot 二选一：给 repoUrl 就克隆到临时目录（不依赖本机已有副本），给 repoRoot 就用本机副本。 */
+type Project = {
+  name: string;
+  projectKey: string;
+  repoUrl?: string;
+  repoRoot?: string;
+  settingsFile: string;
+  baseRef?: string;
+};
+type Verdict = "red" | "fake" | "unverified";
+type Unit = { n?: number; node?: string; commands: string[] };
+type Result = Unit & { verdict: Verdict; rule: "R1" | "R2" | "R3" | "R4"; note: string };
+
+/** 默认用本仓库的 Loop：skill 在 <repo>/.claude/skills/loop-intake，Loop 在 <repo>/cloud/loop/src。 */
+const DEFAULT_LOOP_SRC = resolve(import.meta.dir, "../../../../cloud/loop/src");
+export const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+/** 确认的是整份草稿：small 就是正文；large 还包括四份文档。 */
+export const draftSha256 = (d: { tier?: string; description: string; docs?: Docs }): string =>
+  d.tier === "large" ? sha256(JSON.stringify({ description: d.description, docs: d.docs })) : sha256(d.description);
+const words = (cmd: string): string[] => cmd.trim().split(/\s+/);
+const sameWords = (a: string[], b: string[]): boolean => a.length === b.length && a.every((w, i) => w === b[i]);
+const clip = (text: string, max = 200): string => {
+  const one = text.replace(/\s+/g, " ").trim();
+  return one.length <= max ? one : `…${one.slice(one.length - max + 1)}`;
+};
+const tailLines = (text: string, n = 20): string => text.split("\n").slice(-n).join("\n");
+
+const arg = (name: string): string | undefined => {
+  const at = process.argv.indexOf(name);
+  return at === -1 ? undefined : process.argv[at + 1];
+};
+const flag = (name: string): boolean => process.argv.includes(name);
+
+const fail = (message: string): never => {
+  console.error(message);
+  process.exit(3);
+};
+
+const loadLoop = async (loopSrc: string): Promise<LoopApi> => {
+  const at = (file: string) => import(join(loopSrc, file));
+  const [pre, graph, criteria, rules] = await Promise.all([
+    at("preflight.ts"),
+    at("graph.ts"),
+    at("criteria.ts"),
+    at("verify-rules.ts"),
+  ]);
+  return {
+    preflight: pre.preflight,
+    parsePlanGraph: graph.parsePlanGraph,
+    parseCriteria: criteria.parseCriteria,
+    parseVerify: criteria.parseVerify,
+    fullFlowPreflight: pre.fullFlowPreflight,
+    verifyOutcome: criteria.verifyOutcome,
+    VerificationSchema: rules.VerificationSchema,
+  };
+};
+
+/** Run argv with no shell. ENOENT and the like come back as `spawnError`. */
+const run = async (
+  argv: string[],
+  cwd: string,
+  timeoutMs: number,
+): Promise<ExecResult & { spawnError?: string }> => {
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(argv, { cwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, CI: "1" } });
+  } catch (error) {
+    return { code: -1, output: "", timedOut: false, spawnError: error instanceof Error ? error.message : String(error) };
+  }
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill();
+  }, timeoutMs);
+  const [out, err, code] = await Promise.all([
+    new Response(proc.stdout as ReadableStream).text(),
+    new Response(proc.stderr as ReadableStream).text(),
+    proc.exited,
+  ]);
+  clearTimeout(timer);
+  return { code, output: `${out}${err}`, timedOut };
+};
+
+/** R4: the environment failed before any test was judged. */
+const cannotRun = (argv: string[], r: ExecResult & { spawnError?: string }): string | undefined => {
+  if (r.spawnError !== undefined) return `启动失败：${r.spawnError}`;
+  if (r.timedOut) return "超时";
+  if (r.code === 127) return "找不到可执行文件";
+  const pytest = argv.some((w) => w === "pytest" || w.endsWith("/pytest"));
+  if (pytest && (r.code === 2 || r.code === 3)) return `pytest 退出码 ${r.code}（中断或内部错误）`;
+  if (r.output.includes("ImportError while loading conftest")) return "conftest 导入失败";
+  return undefined;
+};
+
+// —— 人话检查：人读的部分不许有代码痕迹，每节条数、字数在上限内 ——
+const TRACES: [string, RegExp][] = [
+  ["反引号", /`/],
+  ["路径", /(?=[^\s]*[A-Za-z])[\w.-]+\/[\w./-]+/],
+  ["文件名", /\b[\w-]+\.(?:ts|tsx|js|jsx|mjs|py|md|json|yml|yaml|toml|sql|css|vue|sh|go|rs)\b/],
+  ["标识符", /\b[a-z]+[A-Z]\w*\b|\b[A-Za-z]+_\w+\b|\b\w+\(\)|\b[A-Z][a-z]+[A-Z][a-z]\w*\b/],
+  ["提交号", /\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/],
+  ["编号", /\b(?:[DNJRGA]\d+(?:\.\d+)?|[A-Z]{2,6}-\d+)\b/],
+];
+const traces = (text: string): string[] => TRACES.filter(([, re]) => re.test(text)).map(([name]) => name);
+const PROVENANCE = /[（(](?:实测|线上|用户反馈|代码现状|账本决定)[）)]\s*$/;
+const VERIFY_TAIL = /\s*验证：`[^`\n]+`(?:[；;，,、]\s*`[^`\n]+`)*\s*$/;
+const FIRST_MAX = 80;
+const ITEM_MAX = 120;
+const CRITERION_MAX = 160;
+const LIST_ITEM = /^\s*(?:[-*]|\d+[.、)])\s+(.*\S)\s*$/;
+
+type Sec = { name: string; lines: string[] };
+export const splitSections = (md: string): { intro: string; sections: Sec[] } => {
+  const sections: Sec[] = [];
+  const intro: string[] = [];
+  let fence = false;
+  for (const line of md.split("\n")) {
+    if (/^\s*```/.test(line)) fence = !fence;
+    const h = fence ? null : /^##\s+(.+?)\s*$/.exec(line);
+    if (h) sections.push({ name: h[1] as string, lines: [] });
+    else (sections.at(-1)?.lines ?? intro).push(line);
+  }
+  return { intro: intro.join("\n").trim(), sections };
+};
+const itemsOf = (s: Sec): string[] => s.lines.map((l) => LIST_ITEM.exec(l)?.[1]).filter((x): x is string => x !== undefined);
+const countLines = (s: Sec): number => s.lines.filter((l) => l.trim() !== "").length;
+const chars = (t: string): number => t.replace(/\s+/g, "").length;
+
+type Rule = { name: string; min: number; max: number; optional?: boolean; provenance?: boolean; criteria?: boolean; plainLines?: boolean };
+const SMALL_RULES: Rule[] = [
+  { name: "背景与证据", min: 2, max: 4, provenance: true },
+  { name: "范围", min: 1, max: 5 },
+  { name: "怎么做", min: 1, max: 3, optional: true },
+  { name: "非目标", min: 1, max: 4 },
+  { name: "验收标准", min: 1, max: 99, criteria: true },
+  { name: "涉及面", min: 1, max: 5, plainLines: true },
+];
+const LARGE_RULES: Rule[] = [
+  { name: "背景", min: 2, max: 4, provenance: true },
+  { name: "要做什么", min: 1, max: 5 },
+  { name: "怎么做", min: 1, max: 3, optional: true },
+  { name: "不做什么", min: 1, max: 4 },
+  { name: "做完的样子", min: 1, max: 5 },
+  { name: "要你定的", min: 1, max: 5, optional: true },
+];
+const NO_GRAPH = /^(?:执行图|Task Graph)$/i;
+
+/** 人话文本：首段 + 各节条目（验收的验证命令、涉及面不算）。 */
+export const humanCheck = (md: string, tier: "small" | "large", bug: boolean, maxCriteria: number): string[] => {
+  const out: string[] = [];
+  const { intro, sections } = splitSections(md);
+  if (sections.some((s) => NO_GRAPH.test(s.name)))
+    out.push(tier === "small" ? "小档不写「## 执行图」：Loop 自己判断要不要拆" : "正文里不写「## 执行图」，执行图放在 Plan 文档");
+  const noTrace = (where: string, text: string) => {
+    const t = traces(text);
+    if (t.length > 0) out.push(`${where}有代码痕迹（${t.join("、")}）：${clipText(text)}`);
+  };
+  if (bug) {
+    for (const s of sections.filter((x) => ["现象", "预期与实际"].includes(x.name))) noTrace(`「${s.name}」`, s.lines.join("\n"));
+    const area = sections.find((s) => s.name === "涉及面");
+    if (area && countLines(area) > 5) out.push(`「涉及面」${countLines(area)} 行，最多 5 行`);
+    return out;
+  }
+  if (intro === "") out.push("缺首段（一句话说谁、在哪、做完后能怎样）");
+  else {
+    if (chars(intro) > FIRST_MAX) out.push(`首段 ${chars(intro)} 字，最多 ${FIRST_MAX} 字`);
+    if ((intro.match(/[。！？!?]/g)?.length ?? 0) > 2) out.push("首段最多 2 句");
+    noTrace("首段", intro);
+  }
+  const rules = tier === "small" ? SMALL_RULES : LARGE_RULES;
+  const known = new Set(rules.map((r) => r.name));
+  for (const s of sections) if (!known.has(s.name)) out.push(`多了「## ${s.name}」：骨架里没有这一节`);
+  let last = -1;
+  for (const r of rules) {
+    const s = sections.find((x) => x.name === r.name);
+    if (s === undefined) {
+      if (!r.optional) out.push(`缺「## ${r.name}」`);
+      continue;
+    }
+    const at = sections.indexOf(s);
+    if (at < last) out.push(`「## ${r.name}」顺序不对：要按 ${rules.map((x) => x.name).join("、")} 排`);
+    last = Math.max(last, at);
+    if (r.plainLines) {
+      const n = countLines(s);
+      if (n < r.min || n > r.max) out.push(`「${r.name}」${n} 行，要 ${r.min}–${r.max} 行（给 agent 的细节放这里，不要写成大附录）`);
+      continue;
+    }
+    const items = itemsOf(s);
+    const max = r.criteria ? maxCriteria : r.max;
+    if (items.length < r.min || items.length > max) out.push(`「${r.name}」${items.length} 条，要 ${r.min}–${max} 条`);
+    if (s.lines.some((l) => l.trim() !== "" && !LIST_ITEM.test(l) && !/^\s{2,}\S/.test(l)))
+      out.push(`「${r.name}」里有不是列表条目的行`);
+    items.forEach((raw, i) => {
+      const where = `「${r.name}」第 ${i + 1} 条`;
+      let text = raw;
+      if (r.criteria) {
+        if (!VERIFY_TAIL.test(raw)) out.push(`${where}末尾要写「验证：\`命令\`」`);
+        text = raw.replace(VERIFY_TAIL, "");
+      }
+      if (r.provenance) {
+        if (!PROVENANCE.test(raw)) out.push(`${where}末尾缺出处（实测 / 线上 / 用户反馈 / 代码现状 / 账本决定）`);
+        text = raw.replace(PROVENANCE, "");
+      }
+      const limit = r.criteria ? CRITERION_MAX : ITEM_MAX;
+      if (chars(text) > limit) out.push(`${where} ${chars(text)} 字，最多 ${limit} 字`);
+      noTrace(where, text);
+    });
+  }
+  return out;
+};
+const clipText = (t: string): string => (t.length <= 40 ? t : `${t.slice(0, 40)}…`);
+
+/** 大档文档：Intent 全文是人话；Spec 的验收文字是人话；Plan 节点标题是人话。 */
+export const docsHumanCheck = (docs: Docs, nodes: Node[], criteriaTexts: string[]): string[] => {
+  const out: string[] = [];
+  const t = traces(docs.intent);
+  if (t.length > 0) out.push(`Intent 有代码痕迹（${t.join("、")}）`);
+  if (!/[一-鿿]/.test(docs.intent)) out.push("Intent 要用中文人话写");
+  criteriaTexts.forEach((raw, i) => {
+    const text = raw.replace(VERIFY_TAIL, "");
+    const tt = traces(text);
+    if (tt.length > 0) out.push(`Spec 验收第 ${i + 1} 条有代码痕迹（${tt.join("、")}）：${clipText(text)}`);
+    if (!/[一-鿿]/.test(text)) out.push(`Spec 验收第 ${i + 1} 条要用中文人话写`);
+  });
+  for (const n of nodes) {
+    const tt = traces(n.title);
+    if (tt.length > 0) out.push(`Plan 节点 ${n.id} 的标题有代码痕迹（${tt.join("、")}）`);
+    if (chars(n.title) > 40) out.push(`Plan 节点 ${n.id} 的标题 ${chars(n.title)} 字，最多 40 字`);
+    if (!/[一-鿿]/.test(n.title)) out.push(`Plan 节点 ${n.id} 的标题要用中文人话写`);
+    if (n.title.trim() === n.id) out.push(`Plan 节点 ${n.id} 的标题不能等于 id`);
+  }
+  return out;
+};
+
+export type Report = {
+  project: string;
+  tier: "small" | "large";
+  mainSha: string | null;
+  at: string;
+  format: { ok: boolean; reasons: string[] };
+  results: Result[];
+  uncovered: number[];
+  decision: "ok" | "needs_human" | "rejected";
+  checkSection: string;
+  finalDescription: string | null;
+  finalSha256: string | null;
+};
+
+export const check = async (draft: Draft, projectsPath: string, runCommands: boolean): Promise<Report> => {
+  const cfg = JSON.parse(readFileSync(projectsPath, "utf8")) as { loopSrc?: string; projects: Project[] };
+  const project = cfg.projects.find((p) => p.name === draft.project);
+  if (project === undefined) return fail(`映射表里没有项目 ${draft.project}`);
+  if (project.projectKey.startsWith("<")) return fail(`项目 ${project.name} 的 projectKey 还没填`);
+  const base = dirname(resolve(projectsPath));
+  if (project.repoUrl === undefined && project.repoRoot === undefined)
+    return fail(`项目 ${project.name} 要给 repoUrl 或 repoRoot`);
+  const loopSrc = process.env.LOOP_SRC ?? (cfg.loopSrc === undefined ? DEFAULT_LOOP_SRC : resolve(base, cfg.loopSrc));
+  const loop = await loadLoop(loopSrc);
+  // 只读 settings 里这几项；planKey、token 不在 settings 里，也不读别的文件。
+  const settings = JSON.parse(readFileSync(resolve(base, project.settingsFile), "utf8")) as {
+    verification?: unknown;
+    maxCriteria?: number;
+    tuning?: { commandTimeoutMinutes?: number };
+  };
+  const v = settings.verification === undefined ? undefined : loop.VerificationSchema.parse(settings.verification);
+  const timeoutMs = (settings.tuning?.commandTimeoutMinutes ?? 20) * 60_000;
+  const reasons: string[] = [];
+
+  const tier = draft.tier ?? "small";
+  const bug = draft.type === "bug";
+  const maxCriteria = settings.maxCriteria ?? 12;
+
+  // 确认关
+  if (draftSha256({ ...draft, tier }) !== draft.confirmedSha256)
+    reasons.push("草稿和负责人确认的那一版对不上（sha256 不等），要重新确认");
+  if (/^#{1,6}\s*写单检查/m.test(draft.description)) reasons.push("「写单检查」节由 skill 追加，草稿里不能自带");
+
+  // 档位：small 的规格在正文；large 的规格在 Spec 文档，执行图在 Plan 文档
+  const typeId = bug ? 2 : 1;
+  let specMd = draft.description;
+  let planMd: string | undefined;
+  if (tier === "large") {
+    const d = draft.docs;
+    if (d === undefined || [d.intent, d.spec, d.design, d.plan].some((x) => typeof x !== "string" || x.trim() === ""))
+      reasons.push("大档要带齐 Intent、Spec、Design、Plan 四份文档，且都不为空");
+    else {
+      specMd = d.spec;
+      planMd = d.plan;
+      if (bug) reasons.push("大档 Bug 暂不支持，先和负责人确认写法");
+      // Spec 过 Loop 的完整流程预检（文档按 [KEY] 名称 挂好、已锁定的样子造一个）
+      const titled = (["Intent", "Spec", "Design", "Plan"] as const).map((name, i) => ({
+        id: i + 1,
+        title: `[CHK-0] ${name}`,
+        version: 1,
+        locked: true,
+        archived: false,
+        text: d[name.toLowerCase() as keyof Docs],
+      }));
+      const full = await loop.fullFlowPreflight(
+        { id: 0, number: 0, key: "CHK-0", title: draft.title, typeId, description: draft.description, labelIds: [] },
+        { maxCriteria, verification: v },
+        {
+          listIssueDocuments: async () => titled.map(({ text: _t, ...doc }) => doc),
+          getDocumentContent: async (id: number) => titled.find((x) => x.id === id)?.text ?? "",
+        },
+      );
+      if (!full.ok) reasons.push(...(full.reasons ?? []).map((r) => `完整流程预检：${r.replace(/^\[Blocked:需规格\]\s*/, "")}`));
+    }
+  } else {
+    // small：Loop 自己的预检读正文
+    const p = loop.preflight(
+      { id: 0, number: 0, title: draft.title, typeId, description: draft.description, labelIds: [] },
+      { maxCriteria, featureTypeId: 1, bugTypeId: 2, verification: v },
+    );
+    if (!p.ok) reasons.push(...(p.reasons ?? []).map((r) => `预检：${r}`));
+  }
+  if (tier === "small" && /^#{1,6}\s*(?:执行图|Task Graph)/im.test(draft.description))
+    reasons.push("小档不写「## 执行图」：Loop 自己判断要不要拆");
+
+  // 执行图：只有大档有，在 Plan 里；用 Loop 的 parsePlanGraph 读
+  let nodes: Node[] = [];
+  if (planMd !== undefined) {
+    const graph = loop.parsePlanGraph(planMd, v);
+    if (!graph.found) reasons.push("Plan 里缺「## 执行图」一节");
+    else if (!graph.ok) reasons.push(...graph.reasons.map((r) => `执行图：${r}`));
+    else nodes = graph.specs;
+  }
+
+  // 人话检查
+  const criteria = loop.parseCriteria(specMd);
+  reasons.push(...humanCheck(draft.description, tier, bug, maxCriteria));
+  if (tier === "large" && draft.docs !== undefined)
+    reasons.push(...docsHumanCheck(draft.docs, nodes, criteria.map((c) => c.text)));
+
+  // 单位：验收第 n 条、节点 <id>
+  const units: Unit[] = [
+    ...criteria.map((c, i) => ({ n: i + 1, commands: c.commands })),
+    ...nodes.filter((s) => s.verify.length > 0).map((s) => ({ node: s.id, commands: s.verify })),
+  ];
+  // 只提示，不拦
+  const nodeCommands = new Set(nodes.flatMap((s) => s.verify.map((c) => words(c).join(" "))));
+  const uncovered = (tier === "small" ? [] : criteria)
+    .map((c, i) => ({ n: i + 1, covered: c.commands.some((cmd) => nodeCommands.has(words(cmd).join(" "))) }))
+    .filter((x) => !x.covered)
+    .map((x) => x.n);
+
+  const formatOk = reasons.length === 0;
+  const results: Result[] = [];
+  let mainSha: string | null = null;
+  const gates = (v?.gate ?? [["bun", "run", "check"]]) as string[][];
+
+  // R1 不用跑
+  const pending: Unit[] = [];
+  for (const u of units) {
+    if (u.commands.some((c) => gates.some((g) => sameWords(words(c), g))))
+      results.push({ ...u, verdict: "fake", rule: "R1", note: "用的是整体门禁命令，改前改后都会过" });
+    else pending.push(u);
+  }
+
+  if (formatOk && runCommands && pending.length > 0) {
+    for (const [k, val] of Object.entries(v?.env ?? {}))
+      if (/^(UV_|PIP_)/.test(k) || k === "PYTHONDONTWRITEBYTECODE") process.env[k] = val;
+    const env = await prepare(project, v, timeoutMs);
+    mainSha = env.sha;
+    try {
+      const memo = new Map<string, { failed: boolean; note: string; cannot?: string }>();
+      for (const u of pending) {
+        const outcomes: { failed: boolean; note: string; cannot?: string }[] = [];
+        for (const cmd of u.commands) {
+          const key = words(cmd).join(" ");
+          let o = memo.get(key);
+          if (o === undefined) {
+            if (env.error !== undefined) o = { failed: true, note: "", cannot: env.error };
+            else {
+              const argv = loop.parseVerify(cmd, v);
+              if (argv === undefined) o = { failed: true, note: "", cannot: "命令不在白名单（预检应已拦下）" };
+              else {
+                const r = await run(argv, env.dir as string, timeoutMs);
+                const cannot = cannotRun(argv, r);
+                const judged = cannot === undefined ? loop.verifyOutcome(argv, r, v) : { failed: true, note: "" };
+                o = {
+                  ...judged,
+                  note: cannot ?? (judged.note.trim() || summary(r)),
+                  ...(cannot === undefined ? {} : { cannot: `${cannot}；输出末尾：${clip(tailLines(r.output), 300)}` }),
+                };
+              }
+            }
+            memo.set(key, o);
+          }
+          outcomes.push(o);
+        }
+        const cannot = outcomes.find((o) => o.cannot !== undefined);
+        if (cannot !== undefined)
+          results.push({ ...u, verdict: "unverified", rule: "R4", note: (cannot.cannot as string).slice(0, 400) });
+        else if (outcomes.every((o) => !o.failed))
+          results.push({ ...u, verdict: "fake", rule: "R2", note: clip(`main 上已经通过：${outcomes.map((o) => o.note).join("; ")}`) });
+        else results.push({ ...u, verdict: "red", rule: "R3", note: clip(outcomes.filter((o) => o.failed).map((o) => o.note).join("; ")) });
+      }
+    } finally {
+      env.cleanup();
+    }
+  } else if (formatOk && !runCommands) {
+    for (const u of pending) results.push({ ...u, verdict: "unverified", rule: "R4", note: "--no-run：没有跑" });
+  }
+
+  const order = (r: Result) => (r.n !== undefined ? r.n : 1000 + units.findIndex((u) => u.node === r.node));
+  results.sort((a, b) => order(a) - order(b));
+  const decision: Report["decision"] =
+    !formatOk || results.some((r) => r.verdict === "fake")
+      ? "rejected"
+      : results.some((r) => r.verdict === "unverified")
+        ? "needs_human"
+        : "ok";
+  const at = new Date().toISOString();
+  const label = (r: Result) => (r.n !== undefined ? `第 ${r.n} 条` : `节点 ${r.node}`);
+  const word: Record<Verdict, string> = { red: "红", fake: "写虚", unverified: "未验证" };
+  const checkSection = [
+    "## 写单检查",
+    `- main @ ${mainSha ?? "（未跑）"}，${at}`,
+    ...results.map((r) => `- ${label(r)}：${word[r.verdict]}（${clip(r.note, 120)}）`),
+  ].join("\n");
+  const finalDescription = decision === "rejected" ? null : `${draft.description.replace(/\s+$/, "")}\n\n${checkSection}\n`;
+  return {
+    project: project.name,
+    tier,
+    mainSha,
+    at,
+    format: { ok: formatOk, reasons },
+    results,
+    uncovered,
+    decision,
+    checkSection,
+    finalDescription,
+    finalSha256: finalDescription === null ? null : sha256(finalDescription),
+  };
+};
+
+const summary = (r: ExecResult): string => {
+  const lines = r.output.trim().split("\n").filter((l) => l.trim() !== "");
+  return `退出码 ${r.code}；${lines.at(-1) ?? ""}`;
+};
+
+/** 临时 worktree，detached 在 origin/main。使用者的工作区、分支、stash 都不碰。有 repoUrl 时先克隆到临时目录。 */
+const prepare = async (
+  project: Project,
+  v: Verification | undefined,
+  timeoutMs: number,
+): Promise<{ dir?: string; sha: string | null; error?: string; cleanup: () => void }> => {
+  const baseRef = project.baseRef ?? "origin/main";
+  const [remote, branch] = baseRef.split("/", 2) as [string, string];
+  const tmp = mkdtempSync(join(tmpdir(), "loop-intake-"));
+  const dir = join(tmp, "wt");
+  let repo = project.repoRoot as string;
+  const cloned = project.repoUrl !== undefined;
+  const cleanup = () => {
+    Bun.spawnSync(["git", "-C", repo, "worktree", "remove", "--force", dir]);
+    Bun.spawnSync(["git", "-C", repo, "worktree", "prune"]);
+    rmSync(tmp, { recursive: true, force: true });
+  };
+  if (cloned) {
+    repo = join(tmp, "repo");
+    const c = await run(["git", "clone", "--quiet", "--no-checkout", project.repoUrl as string, repo], tmp, 600_000);
+    if (c.code !== 0) {
+      rmSync(tmp, { recursive: true, force: true });
+      return { sha: null, error: `git clone 失败：${clip(c.output)}`, cleanup: () => {} };
+    }
+  }
+  const fetched = await run(["git", "-C", repo, "fetch", "--quiet", remote, branch], repo, 120_000);
+  if (fetched.code !== 0) {
+    cleanup();
+    return { sha: null, error: `git fetch 失败：${clip(fetched.output)}`, cleanup: () => {} };
+  }
+  const shaRun = await run(["git", "-C", repo, "rev-parse", "--short", baseRef], repo, 10_000);
+  const sha = shaRun.output.trim() || null;
+  const added = await run(["git", "-C", repo, "worktree", "add", "--quiet", "--detach", dir, baseRef], repo, 60_000);
+  if (added.code !== 0) {
+    cleanup();
+    return { sha, error: `建 worktree 失败：${clip(added.output)}`, cleanup: () => {} };
+  }
+  const install = v === undefined ? ["bun", "install"] : v.install;
+  if (install !== undefined) {
+    const r = await run(install, dir, timeoutMs);
+    if (r.code !== 0 || r.timedOut || r.spawnError !== undefined)
+      return { dir, sha, error: `装依赖失败（${install.join(" ")}）：${clip(r.spawnError ?? tailLines(r.output, 5))}`, cleanup };
+  }
+  return { dir, sha, cleanup };
+};
+
+if (import.meta.main) {
+  const draftPath = arg("--draft") ?? fail("用法：bun check.ts --draft <draft.json> [--projects <projects.json>] [--no-run] [--out <report.json>]");
+  const projectsPath = arg("--projects") ?? process.env.INTAKE_PROJECTS ?? join(dirname(import.meta.dir), "projects.json");
+  const draft = JSON.parse(readFileSync(draftPath, "utf8")) as Draft;
+  const report = await check(draft, projectsPath, !flag("--no-run"));
+  const text = JSON.stringify(report, null, 2);
+  const out = arg("--out");
+  if (out !== undefined) writeFileSync(out, text);
+  console.log(text);
+  process.exit(report.decision === "ok" ? 0 : report.decision === "needs_human" ? 2 : 1);
+}

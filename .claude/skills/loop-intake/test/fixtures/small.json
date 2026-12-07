@@ -1,0 +1,4 @@
+{
+  "title": "订单列表支持导出 CSV",
+  "body": "订单列表页新增「导出 CSV」，运营一键拿到当前筛选结果。\n\n## 背景与证据\n- 运营每周手工复制订单到表格对账，一次约 40 分钟。（用户反馈）\n- 订单列表只能翻页查看，没有导出入口。（代码现状）\n\n## 范围\n- 订单列表页多一个「导出 CSV」按钮，导出当前筛选条件下的全部订单。\n- 导出文件第一行是中文列名，金额保留两位小数。\n\n## 怎么做\n- 一次最多导出 5000 条，超出时提示缩小筛选范围，不做后台排队。\n\n## 非目标\n- 不支持 Excel 格式。\n- 不改订单查询接口现有的返回。\n\n## 验收标准\n1. 有两条订单时，导出的文件有一行列名和两行数据。验证：`pytest tests/test_order_export.py::test_export_rows`\n2. 金额 12.5 导出为 12.50。验证：`pytest tests/test_order_export.py::test_amount_two_decimals`\n3. 超过 5000 条时拒绝导出并给出提示。验证：`pytest tests/test_order_export.py::test_export_limit`\n\n## 涉及面\n- Files: app/orders/export.py (new, pure function to_csv(rows)), app/orders/views.py (export endpoint), templates/orders/list.html (button).\n- Amount formatting: Decimal quantized to 2 places, never float.\n- Limit: 5000 rows, return HTTP 413 with a message key, no partial file.\n- New tests in tests/test_order_export.py, modeled on tests/test_orders_list.py.\n"
+}

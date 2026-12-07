@@ -1,0 +1,17 @@
+{
+  "projects": [
+    {
+      "name": "example-app",
+      "projectKey": "APP",
+      "repoUrl": "git@example.com:team/example-app.git",
+      "settingsFile": "/path/to/example-app-settings.json"
+    },
+    {
+      "name": "example-local",
+      "projectKey": "LOC",
+      "repoRoot": "/path/to/local/checkout",
+      "settingsFile": "/path/to/example-local-settings.json",
+      "baseRef": "origin/main"
+    }
+  ]
+}
