@@ -413,6 +413,12 @@ export class SqliteStore {
     addIds(this.#cachedSessions(), ...next.nodes.map((n) => n.sessionId));
     return next;
   }
+  deleteGraph(key: string): void {
+    this.db.transaction(() => {
+      this.#run("DELETE FROM graph_nodes WHERE run_key = ?", key);
+      this.#run("DELETE FROM run_graphs WHERE run_key = ?", key);
+    })();
+  }
 
   appendProgress = (key: string, round: number, text: string) =>
     void this.#run(

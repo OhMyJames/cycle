@@ -1304,6 +1304,7 @@ export class LoopApiHandler {
           return false;
         }
         tx.save({ ...run, phase: "done", blockedReason: null, resumeFrom: null });
+        tx.deleteGraph(rk);
         tx.action(rk, "run_cancel", { actor, actorKind, cancelled: true, fromPhase: "blocked" });
         tx.event(rk, "run_cancelled", { actor, actorKind, fromPhase: "blocked" });
         return true;
