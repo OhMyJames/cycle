@@ -1,0 +1,43 @@
+{
+  "projects": [
+    {
+      "name": "example-app",
+      "projectKey": "APP",
+      "repoUrl": "git@example.com:team/example-app.git",
+      "settingsFile": "/path/to/example-app-settings.json"
+    },
+    {
+      "name": "example-local",
+      "projectKey": "LOC",
+      "repoRoot": "/path/to/local/checkout",
+      "settingsFile": "/path/to/example-local-settings.json",
+      "baseRef": "origin/main"
+    },
+    {
+      "name": "example-cloud",
+      "projectKey": "CLD",
+      "repoUrl": "https://example.com/team/example-cloud.git",
+      "settings": {
+        "maxCriteria": 12,
+        "verification": {
+          "gate": [
+            [
+              "bun",
+              "run",
+              "check"
+            ]
+          ],
+          "allow": [
+            {
+              "argv": [
+                "bun",
+                "test"
+              ],
+              "rest": "paths"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

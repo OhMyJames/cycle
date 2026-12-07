@@ -1,0 +1,19 @@
+{
+  "verification": {
+    "gate": [
+      [
+        "pytest",
+        "-q"
+      ]
+    ],
+    "allow": [
+      {
+        "argv": [
+          "pytest"
+        ],
+        "rest": "pytest-nodes",
+        "evidence": "pytest"
+      }
+    ]
+  }
+}

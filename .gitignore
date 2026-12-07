@@ -36,3 +36,4 @@ __screenshots__/
 .claude/worktrees/
 **/src/styles/built.css
 **/src/styles/fonts/
+.claude/skills/loop-intake/projects.json
