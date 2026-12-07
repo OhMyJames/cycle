@@ -302,6 +302,7 @@ export class Engine {
     try {
       store.transaction((tx) => {
         tx.saveCriteria(issue.key, book);
+        tx.deleteGraph(issue.key);
         if (opening.graph) tx.saveGraph(opening.graph);
         tx.save(run);
         writeIntent(tx, {

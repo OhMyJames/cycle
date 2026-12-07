@@ -336,17 +336,22 @@ async function cleanupOne(
   if (worktree !== null && !worktree.replace(/\/+$/, "").endsWith(`/${branchOf(run.issueNumber)}`))
     return;
   const issue = await tracker.get(run.issueNumber);
-  const finish = () =>
-    store.save({
-      ...run,
-      phase: "done",
-      blockedReason: null,
-      resumeFrom: null,
-      cleanedAt: clock.now().toISOString(),
-      cleanupNote: null,
+  const finish = (canceled = false) =>
+    store.transaction((tx) => {
+      if (canceled) tx.deleteGraph(run.key);
+      tx.save({
+        ...run,
+        phase: "done",
+        blockedReason: null,
+        resumeFrom: null,
+        cleanedAt: clock.now().toISOString(),
+        cleanupNote: null,
+      });
     });
   if (issue.columnId === config.columns.canceled)
-    return worktree === null ? void finish() : removeWorktree(deps, flow, run, worktree);
+    return worktree === null
+      ? void finish(true)
+      : removeWorktree(deps, flow, run, worktree, false, true);
   if (run.phase === "blocked" && issue.columnId === config.columns.done) {
     if (run.kind === "dev" && run.dev.prUrl !== null && !(await checkDoneOrKeep(deps, flow, run)))
       return;
@@ -382,6 +387,7 @@ async function removeWorktree(
   run: RunRecord,
   worktree: string,
   merged = false,
+  canceled = false,
 ): Promise<void> {
   const [{ config, store, clock, workspace }, branch] = [deps, branchOf(run.issueNumber)];
   const branches = [...new Set([run.localBranch, `worktree-${branch}`, branch])].filter(
@@ -395,29 +401,32 @@ async function removeWorktree(
   );
   if (removal === "failed" || removal === "dirty")
     return saveNote(deps, run, removal === "failed" ? "cleanup_failed" : "cleanup_skipped_dirty");
-  store.event(run.key, "cleaned");
-  if (run.phase !== "done" && !merged) {
-    const wasBlocked = run.phase === "blocked";
-    store.save(
-      applyPatch(run, {
-        ...(wasBlocked ? { phase: "done", blockedReason: null } : {}),
-        worktree: null,
-        localBranch: null,
-        devSessionId: null,
-        qaSessionId: null,
-        findings: null,
-        resumeFrom: wasBlocked ? null : "claimed",
-        cleanedAt: null,
-        cleanupNote: null,
-        ...flow.afterRemoved?.(),
-      }),
-    );
-    return;
-  }
-  store.save({
-    ...run,
-    ...(run.phase === "blocked" ? { phase: "done", blockedReason: null, resumeFrom: null } : {}),
-    cleanedAt: clock.now().toISOString(),
-    cleanupNote: null,
+  store.transaction((tx) => {
+    tx.event(run.key, "cleaned");
+    if (canceled) tx.deleteGraph(run.key);
+    if (run.phase !== "done" && !merged) {
+      const wasBlocked = run.phase === "blocked";
+      tx.save(
+        applyPatch(run, {
+          ...(wasBlocked ? { phase: "done", blockedReason: null } : {}),
+          worktree: null,
+          localBranch: null,
+          devSessionId: null,
+          qaSessionId: null,
+          findings: null,
+          resumeFrom: wasBlocked ? null : "claimed",
+          cleanedAt: null,
+          cleanupNote: null,
+          ...flow.afterRemoved?.(),
+        }),
+      );
+      return;
+    }
+    tx.save({
+      ...run,
+      ...(run.phase === "blocked" ? { phase: "done", blockedReason: null, resumeFrom: null } : {}),
+      cleanedAt: clock.now().toISOString(),
+      cleanupNote: null,
+    });
   });
 }
