@@ -5,11 +5,40 @@ import { join } from "node:path";
 import { TuningSchema } from "../src/config-file.ts";
 import { SqliteStore } from "../src/db/store.ts";
 import { Reconciler } from "../src/engine/reconcile.ts";
-import { PermissionNotices, permissionComment, tellWaiting } from "../src/permission-notice.ts";
+import {
+  fireWaiting,
+  PermissionNotices,
+  permissionComment,
+  tellWaiting,
+} from "../src/permission-notice.ts";
 import { DevStateSchema, type RunRecord } from "../src/store.ts";
 import { config, FakeTracker, issue } from "./helpers.ts";
 
 const NOW = new Date("2026-12-02T06:38:59Z");
+
+const devRun = (tk: ReturnType<typeof issue>): RunRecord => ({
+  key: tk.key,
+  kind: "dev",
+  dev: DevStateSchema.parse({}),
+  issueId: tk.id,
+  issueNumber: tk.number,
+  title: tk.title,
+  phase: "dev",
+  round: 1,
+  worktree: null,
+  localBranch: null,
+  remoteBranch: `auto/${tk.key.toLowerCase()}`,
+  devSessionId: "s-1",
+  qaSessionId: null,
+  replacedSessions: [],
+  blockedReason: null,
+  resumeFrom: null,
+  findings: null,
+  cleanedAt: null,
+  cleanupNote: null,
+  startedAt: NOW.toISOString(),
+  updatedAt: NOW.toISOString(),
+});
 
 const fakeTimers = () => {
   const set = new Map<number, () => void>();
@@ -118,29 +147,7 @@ test("tellWaiting writes one comment and one permission_noticed event per wait, 
       clock: { now: () => NOW },
       log: () => {},
     }));
-    const run: RunRecord = {
-      key: "HUB-33",
-      kind: "dev",
-      dev: DevStateSchema.parse({}),
-      issueId: tk.id,
-      issueNumber: tk.number,
-      title: tk.title,
-      phase: "dev",
-      round: 1,
-      worktree: null,
-      localBranch: null,
-      remoteBranch: "auto/hub-33",
-      devSessionId: "s-1",
-      qaSessionId: null,
-      replacedSessions: [],
-      blockedReason: null,
-      resumeFrom: null,
-      findings: null,
-      cleanedAt: null,
-      cleanupNote: null,
-      startedAt: NOW.toISOString(),
-      updatedAt: NOW.toISOString(),
-    };
+    const run = devRun(tk);
     await store.save(run);
     const note = {
       body: "等人批准",
@@ -154,6 +161,63 @@ test("tellWaiting writes one comment and one permission_noticed event per wait, 
     const noticed = (await store.events()).filter((e) => e.kind === "permission_noticed");
     expect(noticed).toHaveLength(1);
     expect(noticed[0]?.minutes).toBe(15);
+    store.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a wait past the threshold posts its comment on the issue without waiting for the engine's turn", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "permission-notice-"));
+  try {
+    const store = SqliteStore.open(dir, () => NOW);
+    const tk = issue({ key: "HUB-39", number: 39 });
+    const tracker = new FakeTracker([tk]);
+    const reconcile = new Reconciler(() => ({
+      tracker,
+      store,
+      config: config({ stateDir: dir }),
+      clock: { now: () => NOW },
+      log: () => {},
+    }));
+    await store.save(devRun(tk));
+    const later = new Date(NOW.getTime() + 15 * 60_000);
+    const waiting = new Set(["s-1"]);
+    const timers = fakeTimers();
+    let sent: Promise<boolean> = Promise.resolve(false);
+    const n = new PermissionNotices({
+      delayMs: () => 15 * 60_000,
+      now: () => NOW,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      fire: async (sid, title, since) => {
+        sent = fireWaiting(
+          {
+            store,
+            reconcile,
+            now: () => later,
+            stillWaiting: (s) => waiting.has(s),
+            sessionKind: (r, s) => (r.devSessionId === s ? "dev" : undefined),
+          },
+          sid,
+          title,
+          since,
+        );
+        await sent;
+      },
+    });
+    n.waiting("s-1", "Bash: rm -rf build");
+    timers.fire();
+    expect(await sent).toBe(true);
+    expect(tracker.comments).toHaveLength(1);
+    expect(tracker.comments[0]).toContain("已等 15 分钟");
+    expect((await store.transaction((tx) => tx.pendingIntents())).length).toBe(0);
+
+    waiting.delete("s-1");
+    n.waiting("s-1", "again");
+    timers.fire();
+    expect(await sent).toBe(false);
+    expect(tracker.comments).toHaveLength(1);
     store.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

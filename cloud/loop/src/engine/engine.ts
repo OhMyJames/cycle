@@ -62,6 +62,9 @@ export class Engine {
     return { ...this.#deps, config: this.#stepConfig.getStore() ?? this.#configNow() };
   }
   #configNow = (): T.Config => ({ ...this.#deps.config, ...tuningToConfig(this.#tuning) });
+  get reconciler(): Pick<Reconciler, "flush"> {
+    return this.#reconcile;
+  }
   get intervalSeconds(): number | undefined {
     return this.#tuning.intervalSeconds;
   }

@@ -5,7 +5,7 @@ import { SqliteStore } from "./db/store.ts";
 import { deadlineFor, recordHeartbeat, WORKER_BEAT_KEY } from "./engine/waiting.ts";
 import { effectiveWorkers } from "./loop.ts";
 import { Operator } from "./operator/index.ts";
-import { PermissionNotices, permissionComment, tellWaiting } from "./permission-notice.ts";
+import { fireWaiting, PermissionNotices } from "./permission-notice.ts";
 import { Pipeline } from "./pipeline.ts";
 import { DEFAULT_TIMEOUT_MS, PlanTracker } from "./plan-mcp.ts";
 import { devShapes } from "./policy.ts";
@@ -194,16 +194,18 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     delayMs: () => permissionNoticeMs,
     now: clock.now,
     fire: async (sid, title, since) => {
-      if (sessions.waitingIn(sid) === 0) return;
-      const run = (await store.unfinished()).find((r) => sessionOfId(r, sid) !== undefined);
-      if (!run || run.phase === "blocked" || run.phase === "done") return;
-      const minutes = Math.max(1, Math.round((clock.now().getTime() - since.getTime()) / 60_000));
-      const sessionKind = sessionOfId(run, sid)?.kind ?? "dev";
-      await tellWaiting({ store }, run, {
-        body: permissionComment({ phase: run.phase, minutes, sessionKind, title }),
-        dedupe: `permission_wait:${sid}:${since.toISOString()}`,
-        minutes,
-      });
+      await fireWaiting(
+        {
+          store,
+          reconcile: pipeline.reconciler,
+          now: clock.now,
+          stillWaiting: (s) => sessions.waitingIn(s) > 0,
+          sessionKind: (r, s) => sessionOfId(r, s)?.kind,
+        },
+        sid,
+        title,
+        since,
+      );
     },
   });
   const answered = async (sid: string): Promise<void> => {
