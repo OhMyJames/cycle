@@ -345,7 +345,8 @@ export type OperatorDeps = {
   stopped?: () => boolean;
   planning?: { step: () => Promise<StepResult | null> };
 };
-type Wake = { wake: OperatorWake; ref: string; runKeys: string[] };
+export type InspectScope = { sinceIso: string; strictAfter: boolean };
+type Wake = { wake: OperatorWake; ref: string; runKeys: string[]; inspect?: InspectScope };
 
 export class Operator {
   readonly #d: OperatorDeps;
@@ -444,14 +445,21 @@ export class Operator {
   #inspection(store: SqliteStore): Wake | null {
     const nowMs = this.#d.now().getTime();
     const minutes = this.#d.config.operator.inspectIntervalMinutes;
-    if (nowMs - (this.#lastWakeMs ?? this.#startMs) < minutes * MINUTE_MS) return null;
+    const hadWake = this.#lastWakeMs !== null;
+    const sinceMs = this.#lastWakeMs ?? this.#startMs;
+    if (nowMs - sinceMs < minutes * MINUTE_MS) return null;
+    const sinceIso = new Date(sinceMs).toISOString();
+    const runKeys = recentEventRunKeys(
+      eventsAfterWake(store.eventsSince(sinceIso), sinceIso, hadWake),
+    );
     const stats = computeStats(
       store.eventsSince(new Date(nowMs - minutes * MINUTE_MS).toISOString()),
     );
     return {
       wake: { reason: "inspect", sinceMinutes: minutes, stats },
       ref: new Date(nowMs).toISOString(),
-      runKeys: [],
+      runKeys,
+      inspect: { sinceIso, strictAfter: hadWake },
     };
   }
   #validate(store: SqliteStore, text: string, reason: string): OperatorAction[] {
@@ -540,6 +548,7 @@ export class Operator {
         events,
         maxBytes: WORKTREE_CONTEXT_MAX_BYTES,
         maxFiles: WORKTREE_CONTEXT_MAX_FILES,
+        ...(found.inspect ? { inspect: found.inspect } : {}),
       });
       if (built.trimmed) {
         log(
@@ -610,6 +619,146 @@ export class Operator {
 }
 
 const isSafeKey = (k: string) => /^[A-Za-z0-9._-]+$/.test(k) && k !== "." && !k.includes("..");
+const isOperatorEvent = (e: { run: string; kind: string }) =>
+  e.run === "operator" || e.kind.startsWith("operator_");
+
+function eventsAfterWake<E extends { ts: string; run: string; kind: string }>(
+  events: E[],
+  sinceIso: string,
+  hadWake: boolean,
+): E[] {
+  if (!hadWake) return events.filter((e) => !isOperatorEvent(e));
+  let lastWoken = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e?.run === "operator" && e.kind === "operator_woken") {
+      lastWoken = i;
+      break;
+    }
+  }
+  const after =
+    lastWoken >= 0 ? events.slice(lastWoken + 1) : events.filter((e) => e.ts > sinceIso);
+  return after.filter((e) => !isOperatorEvent(e));
+}
+
+function recentEventRunKeys(events: { run: string }[]): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (let i = events.length - 1; i >= 0; i--) {
+    const run = events[i]?.run;
+    if (!run || !isSafeKey(run) || seen.has(run)) continue;
+    seen.add(run);
+    keys.push(run);
+  }
+  return keys;
+}
+
+const SUMMARY_MAX_CHARS = 160;
+function summarizeDiagnosis(text: string): string {
+  const firstLine =
+    text
+      .split(/\r?\n/)
+      .map((l) => l.trim().replace(/^#{1,6}\s+/, ""))
+      .find((l) => l.length > 0) ?? "";
+  if (!firstLine) return "";
+  const match = firstLine.match(/^.+?(?:[。！？]|[.!?](?=\s|$))/);
+  const head = (match ? match[0] : firstLine).trim();
+  return head.length > SUMMARY_MAX_CHARS ? `${head.slice(0, SUMMARY_MAX_CHARS - 1)}…` : head;
+}
+
+type NoticeItem = {
+  id?: string;
+  kind?: string;
+  key?: string | null;
+  text?: string;
+  at?: string;
+  [k: string]: unknown;
+};
+type RunSummaryItem = { key?: string; phase?: string };
+type AlreadyReportedItem = { id: string; at: string; summary: string; keys: string[] };
+
+const keyMentionRegex = (key: string) => {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[^A-Za-z0-9_-])${escaped}(?=$|[^A-Za-z0-9_-])`);
+};
+
+function filterInspectNotices(
+  noticesPayload: unknown,
+  runsPayload: unknown,
+  projectKey: string,
+  scope: InspectScope,
+): unknown {
+  const raw = noticesPayload as { notices?: unknown } | null;
+  if (!raw || !Array.isArray(raw.notices)) return noticesPayload;
+  const runsList = Array.isArray((runsPayload as { runs?: unknown } | null)?.runs)
+    ? (runsPayload as { runs: RunSummaryItem[] }).runs
+    : [];
+  const runMatchers = runsList
+    .filter(
+      (r): r is { key: string; phase: string } =>
+        typeof r.key === "string" && typeof r.phase === "string",
+    )
+    .map((r) => {
+      const resolved = resolveProjectIssueKey(projectKey, r.key);
+      const forms = resolved ? [...new Set([r.key, resolved.fullKey, resolved.shortKey])] : [r.key];
+      return {
+        stateKey: `${r.key}:${r.phase}`,
+        runKey: r.key,
+        regexes: forms.map(keyMentionRegex),
+      };
+    });
+  const isNew = (at: unknown) =>
+    typeof at === "string" && (scope.strictAfter ? at > scope.sinceIso : at >= scope.sinceIso);
+
+  const alreadyReported: AlreadyReportedItem[] = [];
+  const reportedAtByState = new Map<string, string>();
+  const items = raw.notices as NoticeItem[];
+  for (const n of items) {
+    if (n.kind !== "operator") continue;
+    const text = typeof n.text === "string" ? n.text : "";
+    const at = typeof n.at === "string" ? n.at : "";
+    const keys = new Set<string>();
+    for (const m of runMatchers) {
+      if (n.key === m.runKey || m.regexes.some((re) => re.test(text))) keys.add(m.stateKey);
+    }
+    const keyList = [...keys];
+    for (const sk of keyList) {
+      const prev = reportedAtByState.get(sk);
+      if (!prev || at > prev) reportedAtByState.set(sk, at);
+    }
+    alreadyReported.push({
+      id: typeof n.id === "string" ? n.id : "",
+      at,
+      summary: summarizeDiagnosis(text),
+      keys: keyList,
+    });
+  }
+
+  const seenBlocked = new Set<string>();
+  const filtered: NoticeItem[] = [];
+  for (const n of items) {
+    if (n.kind === "operator") continue;
+    if (n.kind === "blocked") {
+      const dedupeKey = typeof n.key === "string" ? n.key : (n.id ?? "");
+      if (seenBlocked.has(dedupeKey)) continue;
+      seenBlocked.add(dedupeKey);
+      const reportedAt =
+        typeof n.key === "string" ? reportedAtByState.get(`${n.key}:blocked`) : undefined;
+      const unchanged = reportedAt !== undefined && typeof n.at === "string" && reportedAt >= n.at;
+      filtered.push(unchanged ? { ...n, alreadyReported: true } : n);
+      continue;
+    }
+    if (isNew(n.at)) filtered.push(n);
+  }
+
+  return {
+    ...(raw as RawObj),
+    since: scope.sinceIso,
+    notices: filtered,
+    alreadyReported,
+  };
+}
+
 const prettyJson = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
 const compactJson = (v: unknown) => `${JSON.stringify(v)}\n`;
 const totalByteSize = (files: Record<string, string>) =>
@@ -621,6 +770,7 @@ type ExportInput = {
   events: { run: string }[];
   maxBytes: number;
   maxFiles: number;
+  inspect?: InspectScope;
 };
 type ExportParts = {
   board: unknown;
@@ -657,11 +807,14 @@ export async function buildBoundedExportFiles(o: ExportInput): Promise<BoundedEx
     o.handler.call(m, { project: o.project.projectKey }).catch((e) => ({
       error: e instanceof Error ? ((e as { reason?: string }).reason ?? e.message) : "failed",
     }));
-  const [board, runs, notices] = await Promise.all([
+  const [board, runs, rawNotices] = await Promise.all([
     part(LP.LOOP_BOARD_GET),
     part(LP.LOOP_API_RUNS_LIST),
     part(LP.LOOP_NOTICES_LIST),
   ]);
+  const notices = o.inspect
+    ? filterInspectNotices(rawNotices, runs, o.project.projectKey, o.inspect)
+    : rawNotices;
   const allEventsByKey: [string, { run: string }[]][] = [...new Set(o.runKeys)]
     .filter(isSafeKey)
     .map((k) => [k, o.events.filter((e) => e.run === k)]);
@@ -742,10 +895,29 @@ export async function buildBoundedExportFiles(o: ExportInput): Promise<BoundedEx
     omittedRuns = sliceProp("runs", "Runs", [...prio, ...hist], steps, runsList.length);
   }
   const noticeList = (state.notices as { notices?: unknown[] } | null)?.notices;
-  const omittedNotices =
+  let omittedNotices =
     afterBytes > o.maxBytes && Array.isArray(noticeList)
       ? sliceProp("notices", "Notices", noticeList, halveCounts(noticeList.length))
       : 0;
+  const reportedList = (state.notices as { alreadyReported?: unknown[] } | null)?.alreadyReported;
+  if (afterBytes > o.maxBytes && Array.isArray(reportedList) && reportedList.length > 0) {
+    omittedNotices += tryFit([...halveCounts(reportedList.length), 0], (keep) => {
+      const kept = reportedList.slice(0, keep);
+      return {
+        next: {
+          ...state,
+          notices: {
+            ...(state.notices as RawObj),
+            alreadyReported: kept,
+            trimmed: true,
+            totalAlreadyReported: reportedList.length,
+            keptAlreadyReported: kept.length,
+          },
+        },
+        omitted: reportedList.length - kept.length,
+      };
+    });
+  }
   const cols = (state.board as { columns?: { stateType?: string; cards?: unknown[] }[] } | null)
     ?.columns;
   if (afterBytes > o.maxBytes && Array.isArray(cols)) {
