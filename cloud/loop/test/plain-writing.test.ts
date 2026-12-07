@@ -1,14 +1,21 @@
 import { afterEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { checkPlannerReply, nodeTitleFindings } from "../src/graph.ts";
-import { graphPlannerBrief, graphPlannerFixBrief } from "../src/prompts/index.ts";
-import { setupFullFlow } from "./full-flow-helpers.ts";
+import {
+  graphPlannerBrief,
+  graphPlannerFixBrief,
+  reviewBrief,
+  reviewContextBrief,
+} from "../src/prompts/index.ts";
+import { loadRoles } from "../src/roles.ts";
+import { fourDocs, fullFlowIssue, setupFullFlow } from "./full-flow-helpers.ts";
 import { CHECKED, done, issue, PASS, REVIEW_MERGE } from "./helpers.ts";
 
 const dirs: string[] = [];
 afterEach(async () => {
   for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true });
 });
+const ROLES = loadRoles();
 
 const t = (id: string, title: string) => ({ id, title });
 
@@ -96,4 +103,68 @@ test("a violating title records graph_title_lint with a count and the graph is s
 test("a clean title records no event", async () => {
   const s = await runPlanner("首页卡片显示发布时间");
   expect((await s.store.events()).some((e) => e.kind === "graph_title_lint")).toBe(false);
+});
+
+test("a work item's review prompt without a Spec is byte-identical to before", () => {
+  const args: Parameters<typeof reviewBrief> extends [
+    infer A,
+    infer B,
+    infer C,
+    infer D,
+    infer E,
+    infer F,
+    ...unknown[],
+  ]
+    ? [A, B, C, D, E, F]
+    : never = [
+    ROLES.review.instructions,
+    issue({ description: "do it" }),
+    "u",
+    [],
+    "diff",
+    ["check"],
+  ];
+  const plain = reviewBrief(...args);
+  expect(reviewBrief(...args, undefined, [], [], false, undefined)).toBe(plain);
+  expect(
+    reviewContextBrief(
+      args[0],
+      { kind: "ticket", issue: args[1], criteria: [], resolvedFiles: [] },
+      "u",
+      "diff",
+      ["check"],
+    ),
+  ).toBe(plain);
+  expect(plain).not.toContain("Spec");
+});
+
+test("a 完整流程 review prompt carries the Spec in full", () => {
+  const p = reviewContextBrief(
+    ROLES.review.instructions,
+    {
+      kind: "ticket",
+      issue: issue({ description: "do it" }),
+      criteria: [],
+      resolvedFiles: [],
+      spec: "SPEC-BODY",
+    },
+    "u",
+    "diff",
+    ["check"],
+  );
+  expect(p).toContain("Spec (full text)");
+  expect(p).toContain("SPEC-BODY");
+});
+
+test("the review turn of a 完整流程 run is given the adopted Spec", async () => {
+  const s = await setupFullFlow([fullFlowIssue()], fourDocs(), {
+    dev: [done()],
+    qa: [done(PASS)],
+    review: [done(REVIEW_MERGE)],
+  });
+  dirs.push(s.cfg.stateDir);
+  s.tracker.docContent[101] = "SPEC-BODY\n\n## 验收标准\n\n1. ok。验证：`bun run check`\n";
+  expect((await s.pipeline.step()).status).toBe("delivered");
+  const review = s.sessions.prompts.find((p) => p.role === "review")?.prompt ?? "";
+  expect(review).toContain("SPEC-BODY");
 });

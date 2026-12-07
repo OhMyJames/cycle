@@ -193,6 +193,7 @@ type TicketReviewCtx = {
   resolvedFiles: readonly string[];
   unexpectedFiles?: readonly string[];
   held?: boolean;
+  spec?: string;
 };
 export type ReviewContext = TicketReviewCtx | { kind: "pr"; title: string; body: string };
 
@@ -207,6 +208,7 @@ export const reviewBrief = (
   resolvedFiles: readonly string[] = [],
   unexpectedFiles: readonly string[] = [],
   held = false,
+  spec?: string,
 ) => {
   const res = resolvedFiles.length
     ? `\nThe base branch was merged into this branch and the loop's Dev resolved conflicts in: ${resolvedFiles.join(", ")}. The merge commit is not a change of the work item: read how each of those files was resolved (both sides kept where they should be, nothing of the base or of the work item lost) and judge the merged result.\n`
@@ -219,7 +221,7 @@ export const reviewBrief = (
     inst,
     prUrl,
     who: ` (${issue.key}: ${issue.title})`,
-    work: `The work item:\n---\n${issue.description}\n---`,
+    work: `The work item:\n---\n${issue.description}\n---${spec ? `\n\nThis is a 完整流程 work item. A person adopted this Spec; judge the change against it, not only the description:\n${docBlock("Spec", spec)}` : ""}`,
     decisions: held
       ? TICKET_DECISIONS.replace(
           "the loop enables GitHub auto-merge (squash).",
@@ -252,6 +254,7 @@ export const reviewContextBrief = (
         ctx.resolvedFiles,
         ctx.unexpectedFiles,
         ctx.held === true,
+        ctx.spec,
       )
     : renderReview({
         inst,

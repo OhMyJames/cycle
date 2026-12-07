@@ -1927,6 +1927,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
       ...(config.autoMerge ? {} : { held: true }),
       ...extra,
     });
+  const spec = run.dev.fullFlowDocs.length ? (await docTexts(c, ["Spec"]))?.spec : undefined;
   const context = {
     kind: "ticket" as const,
     issue,
@@ -1934,6 +1935,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     resolvedFiles: run.dev.resolvedFiles ?? [],
     ...(unexpectedFiles.length ? { unexpectedFiles } : {}),
     ...(config.autoMerge ? {} : { held: true }),
+    ...(spec ? { spec } : {}),
   };
   const reviewInput: ReviewInput = {
     repo: parsedPr?.repo ?? "",
