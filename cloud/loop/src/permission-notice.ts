@@ -66,7 +66,7 @@ export const permissionComment = (a: {
 };
 
 export const tellWaiting = async (
-  d: { store: LoopStore; reconcile?: Pick<Reconciler, "flush"> },
+  d: { store: LoopStore; reconcile: Pick<Reconciler, "flush"> },
   run: RunRecord,
   note: { body: string; dedupe: string; minutes: number },
 ): Promise<boolean> => {
@@ -78,6 +78,30 @@ export const tellWaiting = async (
     tx.event(run.key, "permission_noticed", { minutes: note.minutes });
     return true;
   });
-  if (written) await d.reconcile?.flush(issue.id, { capMs: 10_000 });
+  if (written) await d.reconcile.flush(issue.id, { capMs: 10_000 });
   return written;
+};
+
+export const fireWaiting = async (
+  d: {
+    store: LoopStore;
+    reconcile: Pick<Reconciler, "flush">;
+    now: () => Date;
+    stillWaiting: (sessionId: string) => boolean;
+    sessionKind: (run: RunRecord, sessionId: string) => string | undefined;
+  },
+  sessionId: string,
+  title: string,
+  since: Date,
+): Promise<boolean> => {
+  if (!d.stillWaiting(sessionId)) return false;
+  const run = (await d.store.unfinished()).find((r) => d.sessionKind(r, sessionId) !== undefined);
+  if (!run || run.phase === "blocked" || run.phase === "done") return false;
+  const minutes = Math.max(1, Math.round((d.now().getTime() - since.getTime()) / 60_000));
+  const sessionKind = d.sessionKind(run, sessionId) ?? "dev";
+  return tellWaiting(d, run, {
+    body: permissionComment({ phase: run.phase, minutes, sessionKind, title }),
+    dedupe: `permission_wait:${sessionId}:${since.toISOString()}`,
+    minutes,
+  });
 };
