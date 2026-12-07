@@ -488,3 +488,17 @@ test("projects.example.json 里内嵌的 settings 能被 Loop 现在的格式解
   for (const p of ex.projects.filter((x: { settings?: unknown }) => x.settings !== undefined))
     expect(() => VerificationSchema.parse(p.settings.verification)).not.toThrow();
 });
+
+runs("用本机副本时，目标仓库自己装的 git 钩子不会被触发", async () => {
+  const marker = join(root, "hook-ran");
+  const hook = join(repo, ".git", "hooks", "post-checkout");
+  writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+  try {
+    const r = await check(draft(small(["pytest tests/test_red.py::test_floor"])), setup(baseSettings), true);
+    expect(r.decision).toBe("ok");
+    expect(Bun.file(marker).size).toBe(0);
+    expect(await Bun.file(marker).exists()).toBe(false);
+  } finally {
+    rmSync(hook, { force: true });
+  }
+});

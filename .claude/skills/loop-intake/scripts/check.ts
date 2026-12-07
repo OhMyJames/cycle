@@ -572,6 +572,9 @@ const summary = (r: ExecResult): string => {
   return `退出码 ${r.code}；${lines.at(-1) ?? ""}`;
 };
 
+/** 关掉 git 钩子和 fsmonitor：目标仓库自己装的钩子不该在检查时跑。凭证相关的设置不动，克隆照常走使用者的凭证。 */
+const GIT_NO_HOOKS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
+
 /** 临时 worktree，detached 在 origin/main。使用者的工作区、分支、stash 都不碰。有 repoUrl 时先克隆到临时目录。 */
 const prepare = async (
   project: Project,
@@ -588,26 +591,26 @@ const prepare = async (
   let repo = project.repoRoot as string;
   const cloned = project.repoUrl !== undefined;
   const cleanup = () => {
-    Bun.spawnSync(["git", "-C", repo, "worktree", "remove", "--force", dir], { env: envs.git });
-    Bun.spawnSync(["git", "-C", repo, "worktree", "prune"], { env: envs.git });
+    Bun.spawnSync(["git", ...GIT_NO_HOOKS, "-C", repo, "worktree", "remove", "--force", dir], { env: envs.git });
+    Bun.spawnSync(["git", ...GIT_NO_HOOKS, "-C", repo, "worktree", "prune"], { env: envs.git });
     rmSync(tmp, { recursive: true, force: true });
   };
   if (cloned) {
     repo = join(tmp, "repo");
-    const c = await run(["git", "clone", "--quiet", "--no-checkout", project.repoUrl as string, repo], tmp, 600_000, envs.git);
+    const c = await run(["git", ...GIT_NO_HOOKS, "clone", "--quiet", "--no-checkout", project.repoUrl as string, repo], tmp, 600_000, envs.git);
     if (c.code !== 0) {
       rmSync(tmp, { recursive: true, force: true });
       return { sha: null, error: `git clone 失败：${clip(c.output)}`, cleanup: () => {} };
     }
   }
-  const fetched = await run(["git", "-C", repo, "fetch", "--quiet", remote, branch], repo, 120_000, envs.git);
+  const fetched = await run(["git", ...GIT_NO_HOOKS, "-C", repo, "fetch", "--quiet", remote, branch], repo, 120_000, envs.git);
   if (fetched.code !== 0) {
     cleanup();
     return { sha: null, error: `git fetch 失败：${clip(fetched.output)}`, cleanup: () => {} };
   }
-  const shaRun = await run(["git", "-C", repo, "rev-parse", "--short", baseRef], repo, 10_000, envs.git);
+  const shaRun = await run(["git", ...GIT_NO_HOOKS, "-C", repo, "rev-parse", "--short", baseRef], repo, 10_000, envs.git);
   const sha = shaRun.output.trim() || null;
-  const added = await run(["git", "-C", repo, "worktree", "add", "--quiet", "--detach", dir, baseRef], repo, 60_000, envs.git);
+  const added = await run(["git", ...GIT_NO_HOOKS, "-C", repo, "worktree", "add", "--quiet", "--detach", dir, baseRef], repo, 60_000, envs.git);
   if (added.code !== 0) {
     cleanup();
     return { sha, error: `建 worktree 失败：${clip(added.output)}`, cleanup: () => {} };
