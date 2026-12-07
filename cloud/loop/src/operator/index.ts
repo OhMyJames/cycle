@@ -355,6 +355,7 @@ export class Operator {
   #handled: Set<string> | null = null;
   #lastBlocked = new Set<string>();
   #lastWakeMs: number | null = null;
+  #lastInspectMs: number | null = null;
   readonly #startMs: number;
   constructor(deps: OperatorDeps) {
     this.#d = deps;
@@ -393,13 +394,24 @@ export class Operator {
   #handledSet(store: SqliteStore): Set<string> {
     if (this.#handled) return this.#handled;
     const handled = new Set<string>();
-    for (const e of store.eventsOfKinds(["operator_blocked_cleared", "operator_woken"])) {
+    for (const e of store.eventsOfKinds([
+      "operator_blocked_cleared",
+      "operator_woken",
+      "operator_inspect_skipped",
+    ])) {
       if (e.kind === "operator_blocked_cleared") {
         this.#lastBlocked = new Set();
         continue;
       }
       const at = Date.parse(e.ts);
-      if (Number.isFinite(at)) this.#lastWakeMs = Math.max(this.#lastWakeMs ?? at, at);
+      if (e.kind === "operator_inspect_skipped") {
+        if (Number.isFinite(at)) this.#lastInspectMs = Math.max(this.#lastInspectMs ?? at, at);
+        continue;
+      }
+      if (Number.isFinite(at)) {
+        this.#lastWakeMs = Math.max(this.#lastWakeMs ?? at, at);
+        this.#lastInspectMs = Math.max(this.#lastInspectMs ?? at, at);
+      }
       const { reason, ref, keys } = e as unknown as RawObj;
       if (typeof reason === "string" && typeof ref === "string") handled.add(`${reason}:${ref}`);
       if (reason === "blocked" && typeof keys === "string")
@@ -445,13 +457,21 @@ export class Operator {
   #inspection(store: SqliteStore): Wake | null {
     const nowMs = this.#d.now().getTime();
     const minutes = this.#d.config.operator.inspectIntervalMinutes;
+    const scheduleBaseMs = this.#lastInspectMs ?? this.#startMs;
+    if (nowMs - scheduleBaseMs < minutes * MINUTE_MS) return null;
     const hadWake = this.#lastWakeMs !== null;
     const sinceMs = this.#lastWakeMs ?? this.#startMs;
-    if (nowMs - sinceMs < minutes * MINUTE_MS) return null;
     const sinceIso = new Date(sinceMs).toISOString();
-    const runKeys = recentEventRunKeys(
-      eventsAfterWake(store.eventsSince(sinceIso), sinceIso, hadWake),
-    );
+    const recentEvents = eventsAfterWake(store.eventsSince(sinceIso), sinceIso, hadWake);
+    if (recentEvents.length === 0) {
+      this.#lastInspectMs = nowMs;
+      store.event("operator", "operator_inspect_skipped", {
+        reason: "no_events",
+        since: sinceIso,
+      });
+      return null;
+    }
+    const runKeys = recentEventRunKeys(recentEvents);
     const stats = computeStats(
       store.eventsSince(new Date(nowMs - minutes * MINUTE_MS).toISOString()),
     );
@@ -523,7 +543,9 @@ export class Operator {
     const opEvt = (kind: string, data: Parameters<typeof store.event>[2] = {}) =>
       store.event("operator", kind, data);
     this.#handledSet(store).add(`${reason}:${found.ref}`);
-    this.#lastWakeMs = now().getTime();
+    const wakeMs = now().getTime();
+    this.#lastWakeMs = wakeMs;
+    this.#lastInspectMs = wakeMs;
     if (found.wake.reason === "blocked") this.#lastBlocked = new Set(found.wake.keys);
     const keys = found.wake.reason === "blocked" ? { keys: found.wake.keys.join(",") } : {};
     opEvt("operator_woken", { reason, ref: found.ref, ...keys, count: found.runKeys.length });

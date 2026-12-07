@@ -328,6 +328,7 @@ describe("scheduled inspection", () => {
 
   test("by default it inspects once 60 minutes have passed since start, with stats in the prompt", async () => {
     setup(["<diagnosis>返工率升高</diagnosis>"]);
+    store.event("CYC-1", "claimed");
     at(59);
     expect(await operator.tick()).toBe(false);
     at(2);
@@ -345,6 +346,7 @@ describe("scheduled inspection", () => {
     setup(["<diagnosis>d</diagnosis>"], {
       operator: { blockedThreshold: 3, inspectIntervalMinutes: 15 },
     });
+    store.event("CYC-1", "claimed");
     at(16);
     expect(await operator.tick()).toBe(true);
   });
@@ -356,6 +358,7 @@ describe("scheduled inspection", () => {
     stuck("CYC-1");
     expect(await operator.tick()).toBe(true);
     at(30); // 80 minutes since start, 30 since the wake
+    store.event("CYC-1", "verify");
     expect(await operator.tick()).toBe(false);
     at(31);
     expect(await operator.tick()).toBe(true);
@@ -364,6 +367,7 @@ describe("scheduled inspection", () => {
 
   test("it does not inspect while a session is running", async () => {
     setup(["<diagnosis>a</diagnosis>"]);
+    store.event("CYC-1", "claimed");
     at(61);
     const first = operator.tick();
     await Bun.sleep(20);
@@ -374,6 +378,7 @@ describe("scheduled inspection", () => {
 
   test("with nothing found it writes no Notice, only an operator_inspected event", async () => {
     setup(["<diagnosis></diagnosis>"]);
+    store.event("CYC-1", "claimed");
     at(61);
     expect(await operator.tick()).toBe(true);
     expect(operatorNotices()).toHaveLength(0);
@@ -383,9 +388,11 @@ describe("scheduled inspection", () => {
 
   test("a restart keeps the schedule: the next inspection counts from the persisted wake", async () => {
     setup(["<diagnosis>a</diagnosis>", "<diagnosis>b</diagnosis>"]);
+    store.event("CYC-1", "claimed");
     at(61);
     expect(await operator.tick()).toBe(true);
     at(40);
+    store.event("CYC-1", "verify");
     const again = restart();
     // 40 minutes since the wake: not yet, although the restarted loop started 0 minutes ago.
     expect(await again.tick()).toBe(false);
@@ -395,6 +402,7 @@ describe("scheduled inspection", () => {
 
   test("an unreadable export is an operator_failed event, not a Notice, and not a clean inspection", async () => {
     setup(["<unreadable>cd was refused</unreadable>"]);
+    store.event("CYC-1", "claimed");
     at(61);
     expect(await operator.tick()).toBe(true);
     expect(operatorNotices()).toHaveLength(0);
@@ -406,6 +414,7 @@ describe("scheduled inspection", () => {
 
   test("a diagnosis wins over an <unreadable> block in the same reply", async () => {
     setup(["<unreadable>x</unreadable><diagnosis>real finding</diagnosis>"]);
+    store.event("CYC-1", "claimed");
     at(61);
     await operator.tick();
     expect(operatorNotices()).toHaveLength(1);
@@ -414,6 +423,7 @@ describe("scheduled inspection", () => {
 
   test("a truncated diagnosis is a failure, not a clean inspection", async () => {
     setup(["<diagnosis>半截"]);
+    store.event("CYC-1", "claimed");
     at(61);
     expect(await operator.tick()).toBe(true);
     expect(await events("operator_failed")).toHaveLength(1);

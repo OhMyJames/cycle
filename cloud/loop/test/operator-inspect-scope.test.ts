@@ -231,8 +231,10 @@ describe("scheduled inspection incremental export", () => {
     // - CYC-1 remains blocked with unchanged updatedAt (already reported at wake 1)
     advanceMinutes(20);
     store.save(makeRun("CYC-3", { phase: "done" }));
+    store.event("CYC-3", "review_decided");
     store.notice("CYC-3", "review", "新的评审意见", "review:CYC-3:1");
     store.save(makeRun("CYC-4", { phase: "blocked", blockedReason: "merge conflict" }));
+    store.event("CYC-4", "blocked");
 
     advanceMinutes(45);
     expect(await operator.tick()).toBe(true);
@@ -265,12 +267,14 @@ describe("scheduled inspection incremental export", () => {
   test("an unresolved Blocked run updated after an earlier diagnosis is no longer marked alreadyReported", async () => {
     setup(["<diagnosis>CYC-1 因凭证阻塞。</diagnosis>", "<diagnosis></diagnosis>"]);
     store.save(makeRun("CYC-1", { phase: "blocked", blockedReason: "token" }));
+    store.event("CYC-1", "blocked");
     advanceMinutes(61);
     expect(await operator.tick()).toBe(true);
 
     // CYC-1 changes state / gets re-blocked later
     advanceMinutes(15);
     store.save(makeRun("CYC-1", { phase: "blocked", blockedReason: "new failure" }));
+    store.event("CYC-1", "blocked");
     advanceMinutes(50);
     expect(await operator.tick()).toBe(true);
 
@@ -381,5 +385,118 @@ describe("scheduled inspection incremental export", () => {
     expect(stagedFiles["notices.json"]).toContain("旧诊断全文保留在非巡检里。第二句也在。");
     expect(stagedFiles["notices.json"]).not.toContain('"alreadyReported"');
     expect(stagedFiles["notices.json"]).not.toContain('"since"');
+  });
+
+  test("skips scheduled inspection when no non-operator events occurred since start, records skip event, defers next check, and keeps operatorWakes unchanged", async () => {
+    setup(["<diagnosis>should not run</diagnosis>"]);
+    // Due at 60m with zero events
+    advanceMinutes(61);
+    expect(await operator.tick()).toBe(false);
+    expect(sessions.created).toHaveLength(0);
+    expect((await store.events()).filter((e) => e.kind === "operator_woken")).toHaveLength(0);
+    const skipped = (await store.events()).filter((e) => e.kind === "operator_inspect_skipped");
+    expect(skipped).toHaveLength(1);
+    expect(computeStats(await store.events()).operatorWakes).toBe(0);
+
+    // Before another full interval elapses, neither wakes nor records another skip
+    advanceMinutes(30);
+    expect(await operator.tick()).toBe(false);
+    expect(
+      (await store.events()).filter((e) => e.kind === "operator_inspect_skipped"),
+    ).toHaveLength(1);
+
+    // After another full interval with still no events, skips again
+    advanceMinutes(31);
+    expect(await operator.tick()).toBe(false);
+    expect(sessions.created).toHaveLength(0);
+    expect(
+      (await store.events()).filter((e) => e.kind === "operator_inspect_skipped"),
+    ).toHaveLength(2);
+    expect(computeStats(await store.events()).operatorWakes).toBe(0);
+  });
+
+  test("ignores operator-only events when deciding whether to skip, and wakes once a non-operator event arrives", async () => {
+    setup(["<diagnosis>first</diagnosis>", "<diagnosis>second</diagnosis>"]);
+    store.save(makeRun("CYC-1"));
+    store.event("CYC-1", "claimed");
+    advanceMinutes(61);
+    expect(await operator.tick()).toBe(true);
+    expect(sessions.created).toHaveLength(1);
+    expect(computeStats(await store.events()).operatorWakes).toBe(1);
+
+    // Only operator events occur during the next interval
+    advanceMinutes(10);
+    store.event("operator", "operator_blocked_cleared", {});
+    store.event("CYC-1", "operator_note_queued", { id: 1, text: "hi" });
+    advanceMinutes(55);
+    expect(await operator.tick()).toBe(false);
+    expect(sessions.created).toHaveLength(1);
+    expect(
+      (await store.events()).filter((e) => e.kind === "operator_inspect_skipped"),
+    ).toHaveLength(1);
+    expect(computeStats(await store.events()).operatorWakes).toBe(1);
+
+    // A non-operator event arrives; still waits until the deferred interval elapses
+    advanceMinutes(10);
+    store.event("CYC-1", "verify");
+    expect(await operator.tick()).toBe(false);
+    expect(sessions.created).toHaveLength(1);
+
+    // Once the deferred interval elapses, inspection wakes normally
+    advanceMinutes(51);
+    expect(await operator.tick()).toBe(true);
+    expect(sessions.created).toHaveLength(2);
+    expect(computeStats(await store.events()).operatorWakes).toBe(2);
+    expect(Object.keys(stagedFiles).sort()).toEqual([
+      "board.json",
+      "events/CYC-1.json",
+      "notices.json",
+      "runs.json",
+    ]);
+  });
+
+  test("persists skipped inspection schedule across operator restarts", async () => {
+    setup(["<diagnosis>should not run</diagnosis>"]);
+    advanceMinutes(61);
+    expect(await operator.tick()).toBe(false);
+    expect(
+      (await store.events()).filter((e) => e.kind === "operator_inspect_skipped"),
+    ).toHaveLength(1);
+
+    // Restart 30m later with a new non-operator event: still within deferred 60m window
+    advanceMinutes(30);
+    store.save(makeRun("CYC-1"));
+    store.event("CYC-1", "claimed");
+    const restarted = new Operator({
+      config: defaultConfig({
+        repoRoot: "/repo",
+        stateDir: join(root, `s${seq}`),
+        columns: { todo: 22, inProgress: 23, inReview: 34, blocked: 35, done: 24, canceled: 25 },
+        autoLabelId: 1,
+        allowedTypeIds: [1],
+        featureTypeId: 1,
+        bugTypeId: 2,
+      }),
+      project,
+      handler,
+      sessions,
+      workspace: {
+        stageContext: async (scope, files) => {
+          stagedFiles = { ...files };
+          return `/staged/${scope}`;
+        },
+        cleanContext: async () => {},
+      },
+      now: () => clock,
+      log: () => {},
+    });
+    expect(await restarted.tick()).toBe(false);
+    expect(sessions.created).toHaveLength(0);
+
+    // Once 60m since the skip passes, wakes normally
+    advanceMinutes(31);
+    expect(await restarted.tick()).toBe(true);
+    expect(sessions.created).toHaveLength(1);
+    expect(computeStats(await store.events()).operatorWakes).toBe(1);
   });
 });

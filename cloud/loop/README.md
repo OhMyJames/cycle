@@ -103,7 +103,7 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 
 ## 运营 agent（CYC-486）
 
-被叫醒才跑的只读 LLM 会话：读 Loop API 导出的状态和仓库，写诊断和建议，写成 `operator` 种类的 Notice（桌面端怎么显示不在这里）。只给建议，不执行任何动作。它在 Work loop 进程里，占一个 worker 的一次轮次，同一时刻只有一个会话。
+被叫醒才跑的只读 LLM 会话：读 Loop API 导出的状态和仓库，写诊断和建议（写成 `operator` 种类的 Notice，桌面端怎么显示不在这里），也可提出白名单内的干预动作，由 Loop 校验后执行。它在 Work loop 进程里，占一个 worker 的一次轮次，同一时刻只有一个会话。
 
 ```json
 "operator": { "blockedThreshold": 3, "inspectIntervalMinutes": 60 }
@@ -120,11 +120,15 @@ PR 与 main 冲突时，Loop 自己处理，每个工单最多处理 1 次：
 
 - 守护者写了 `stuck` Notice，且那张 run 还在进行（没 Blocked、没完成）。
 - Blocked 的工单数到 `blockedThreshold`；同一堆不重复，新增一张 Blocked 才再叫醒。
-- 定时巡检：距上次叫醒（不论原因，含上一次巡检）满 `inspectIntervalMinutes`，且没有运营会话在跑。提示里带最近一个间隔的 `stats` 摘要。有发现时和诊断一样写 Notice；没有发现（空的 `<diagnosis></diagnosis>`）不写 Notice，只记 `operator_inspected` 事件。
+- 定时巡检：距上次叫醒（或上次跳过）满 `inspectIntervalMinutes`，且没有运营会话在跑。
+  - **空闲跳过**：若距上次叫醒（首次为启动）以来没有任何非运营事件（不算 `run="operator"` 或 `operator_*` 事件），到点不起巡检会话，只记一条 `operator_inspect_skipped` 事件，下次巡检时间照常顺延一个 `inspectIntervalMinutes`；跳过不记 `operator_woken`，也不计入 `stats.operatorWakes`。
+  - **巡检看什么**：提示里带最近一个间隔的 `stats` 摘要，要求只看上次叫醒以来的变化，不重查状态未变的已报问题，不读无关的旧分支和旧提交。导出带上上次叫醒以来有非运营事件的 run 的 `events/<key>.json`；`notices.json` 只放上次叫醒以来的新通知，加上仍未解决的 Blocked 各一条，并把运营自己以前写过的诊断整理成 `alreadyReported` 清单（首句或标题摘要及关联的 `runKey:phase`），不给全文；仍受导出字节数与文件数上限约束。
+  - **已报过判定**：扫描历史 `operator` 诊断，按 `runKey:phase`（按诊断的 `key` 或正文提及的 run key 匹配当前 run）记录最近一次报出的时间；某条未解决的 `blocked` 通知若不晚于对应 `runKey:blocked` 的最近一次诊断时间，则标为 `alreadyReported: true`，状态未变不再重查；该 run 之后有更新或重新进入 Blocked（通知时间晚于上次诊断）时不再标为已报过。
+  - 有发现时和诊断一样写 Notice 并记 `operator_inspected`；没有发现（空的 `<diagnosis></diagnosis>`）不写 Notice，只记 `operator_inspected` 事件。
 
-**只读边界**：会话角色 `operator`，规则同 `research`。`readRoots` 多一个 `<stateDir>/operator-export/`，每次叫醒前重新生成 Loop API 的 JSON（`board.json`、`runs.json`、`notices.json`、相关 run 的 `events/<key>.json`）；stateDir 里的其他文件（`loop.db`、`.env`、锁）读不到。会话拿不到 tracker key 和 GitHub token。
+**只读边界**：会话角色 `operator`，规则同 `research`。每条只读命令须写成单个简单命令（不带 `cd`、`&&`、管道、通配符），同一轮可并行发出多条。`readRoots` 多一个导出的临时上下文目录，每次叫醒前重新生成 Loop API 的 JSON（`board.json`、`runs.json`、`notices.json`、相关 run 的 `events/<key>.json`；`stuck`、`blocked` 叫醒导出完整 `notices.json` 与对应 run 事件，定时巡检按上述增量口径导出）；stateDir 里的其他文件（`loop.db`、`.env`、锁）读不到。会话拿不到 tracker key 和 GitHub token。
 
-**回复格式**：`<diagnosis>` 一段。出现 `<action>` 一律忽略，记 `operator_action_ignored`。会话失败、超时或没有 `<diagnosis>` 记 `operator_failed`，不写 Notice，也不会因同一原因再叫醒。
+**回复格式**：`<diagnosis>` 一段（无法读取导出时只写一行 `<unreadable>`）。`</diagnosis>` 之后可附 0 或多个 `<action verb="VERB" run="KEY">body</action>`（写在 `<diagnosis>` 内或代码块里的不算动作），允许的 5 个动作为 `cancel_turn`、`restart_run`、`note_dev`、`edit_criteria`、`resolve_conflict`；每条由 Loop 校验后执行，校验不通过记 `operator_action_rejected`，执行失败记 `operator_action_failed`（不提供 push、merge、自动合并、改配置、移列、打 `auto` 或删工单的动作）。会话失败、超时、`<unreadable>` 或没有 `<diagnosis>` 记 `operator_failed`，不写 Notice，也不会因同一原因再叫醒。
 
 ## 约定
 
