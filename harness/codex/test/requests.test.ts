@@ -41,7 +41,7 @@ async function fake(dir: string, script: string) {
    appendFileSync(${JSON.stringify(log)}, line+"\\n");
    const {method,id,params}=msg;
    if(method===undefined)continue;
-   if(method==="initialize"){send({id,result:{userAgent:"codex-cli 0.171.0"}});continue;}
+   if(method==="initialize"){send({id,result:{userAgent:"codex-cli 0.174.0"}});continue;}
    if(method==="model/list"){send({id,result:{data:[],nextCursor:null}});continue;}
    if(method==="thread/start"){send({id,result:{thread:{id:"s"},model:"m",reasoningEffort:null}});continue;}
    if(handle(method,id,params)!==true&&id!==undefined)send({id,error:{code:-32601,message:"no"}});

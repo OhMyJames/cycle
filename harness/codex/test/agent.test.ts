@@ -15,7 +15,7 @@ test("a crashed server fails its open tool and ends the accepted turn exactly on
  const send=m=>console.log(JSON.stringify(m));
  for await(const line of createInterface({input:process.stdin})){
    const {method,id}=JSON.parse(line);
-   if(method==="initialize")send({id,result:{userAgent:"codex-cli 0.171.0"}});
+   if(method==="initialize")send({id,result:{userAgent:"codex-cli 0.174.0"}});
    if(method==="model/list")send({id,result:{data:[],nextCursor:null}});
    if(method==="thread/start")send({id,result:{thread:{id:"s"}}});
    if(method==="turn/start"){
@@ -76,7 +76,7 @@ test("embedded text reaches Codex, a turn refused for want of a login says how t
  const send=m=>console.log(JSON.stringify(m));
  for await(const line of createInterface({input:process.stdin})){
    const {method,id,params}=JSON.parse(line);
-   if(method==="initialize")send({id,result:{userAgent:"codex-cli 0.171.0"}});
+   if(method==="initialize")send({id,result:{userAgent:"codex-cli 0.174.0"}});
    if(method==="model/list")send({id,result:{data:[],nextCursor:null}});
    if(method==="thread/start")send({id,result:{thread:{id:"s"}}});
    if(method==="turn/start"){
@@ -157,7 +157,7 @@ test("every turn names its model and effort, plan mode is entered and left, and 
    const msg=JSON.parse(line);
    const {method,id,params}=msg;
    if(method===undefined){appendFileSync(${JSON.stringify(answers)}, JSON.stringify(msg.result)+"\\n");send({method:"turn/completed",params:{threadId:"kid",turn:{id:"k1",status:"completed",error:null}}});continue;}
-   if(method==="initialize")send({id,result:{userAgent:"codex-cli 0.171.0"}});
+   if(method==="initialize")send({id,result:{userAgent:"codex-cli 0.174.0"}});
    if(method==="model/list")send({id,result:{data:${JSON.stringify(catalog)},nextCursor:null}});
    if(method==="thread/start")send({id,result:{thread:{id:"s"},model:"base",reasoningEffort:"medium"}});
    if(method==="turn/start"){
