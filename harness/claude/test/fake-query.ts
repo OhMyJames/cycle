@@ -1,6 +1,7 @@
 import type {
   ModelInfo,
   Options,
+  PermissionMode,
   Query,
   SDKMessage,
   SDKUserMessage,
@@ -212,10 +213,11 @@ export const fakeQuery = (turns: (call: Call) => SDKMessage[] | Promise<SDKMessa
         state.interrupts++;
         if (!state.ignoreInterrupt) interrupt();
       },
-      setPermissionMode: async (mode: string) => {
+      setPermissionMode: async (mode: PermissionMode) => {
         if (state.setterDelayMs > 0) await new Promise((r) => setTimeout(r, state.setterDelayMs));
         if (state.failSetters) throw new Error("the process is gone");
         state.permissionModes.push(mode);
+        return { mode };
       },
       supportedCommands: async () => state.commands,
       getContextUsage: async () => {

@@ -39,10 +39,12 @@ export const spawn = (
   );
   const options: Options = {
     cwd: session.cwd,
-    env:
-      config.sessionEnvFile !== undefined
-        ? { ...config.env, CLAUDE_ENV_FILE: config.sessionEnvFile }
-        : config.env,
+    // 0.3.337 ends the turn as an error when auto mode cannot check an action; keep the old behaviour.
+    env: {
+      CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "1",
+      ...config.env,
+      ...(config.sessionEnvFile !== undefined ? { CLAUDE_ENV_FILE: config.sessionEnvFile } : {}),
+    },
     ...(session.setup.additionalDirectories.length > 0
       ? { additionalDirectories: session.setup.additionalDirectories }
       : {}),

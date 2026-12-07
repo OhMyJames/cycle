@@ -82,7 +82,9 @@ test("a prompt answers at once, then streams, and ends with an idle state_update
   // First turn creates the session under the proposed id.
   expect(fake.calls[0]?.options).toMatchObject({ sessionId: ID });
   expect(fake.calls[0]?.options.resume).toBeUndefined();
-  expect(fake.calls[0]?.options.env).toEqual({});
+  expect(fake.calls[0]?.options.env).toEqual({
+    CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "1",
+  });
 });
 
 const prompt = async (
@@ -956,6 +958,7 @@ test("the session's variables reach Claude's commands through CLAUDE_ENV_FILE, n
     },
   );
   expect(fake.calls[0]?.options.env).toEqual({
+    CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "1",
     CLAUDE_CONFIG_DIR: "/data/claude",
     SHARED: "agent",
     CLAUDE_ENV_FILE: "/data/claude-env/s.sh",
