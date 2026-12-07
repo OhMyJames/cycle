@@ -180,9 +180,12 @@ const TRACES: [string, RegExp][] = [
   ["文件名", /\b[\w-]+\.(?:ts|tsx|js|jsx|mjs|py|md|json|yml|yaml|toml|sql|css|vue|sh|go|rs)\b/],
   ["标识符", /\b[a-z]+[A-Z]\w*\b|\b[A-Za-z]+_\w+\b|\b\w+\(\)|\b[A-Z][a-z]+[A-Z][a-z]\w*\b/],
   ["提交号", /\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/],
-  ["编号", /\b(?:[DNJRGA]\d+(?:\.\d+)?|[A-Z]{2,6}-\d+)\b/],
+  ["编号", /\b[DNJRGA]\d+(?:\.\d+)?\b/],
+  ["工单号", /\b[A-Z]{2,6}-\d+\b/],
 ];
-const traces = (text: string): string[] => TRACES.filter(([, re]) => re.test(text)).map(([name]) => name);
+/** allowIssueKeys：「依赖与待决」里写工单号是正当内容。 */
+const traces = (text: string, allowIssueKeys = false): string[] =>
+  TRACES.filter(([name, re]) => !(allowIssueKeys && name === "工单号") && re.test(text)).map(([name]) => name);
 const PROVENANCE = /[（(](?:实测|线上|用户反馈|代码现状|账本决定)[）)]\s*$/;
 const VERIFY_TAIL = /\s*验证：`[^`\n]+`(?:[；;，,、]\s*`[^`\n]+`)*\s*$/;
 const FIRST_MAX = 80;
@@ -207,53 +210,76 @@ const itemsOf = (s: Sec): string[] => s.lines.map((l) => LIST_ITEM.exec(l)?.[1])
 const countLines = (s: Sec): number => s.lines.filter((l) => l.trim() !== "").length;
 const chars = (t: string): number => t.replace(/\s+/g, "").length;
 
-type Rule = { name: string; min: number; max: number; optional?: boolean; provenance?: boolean; criteria?: boolean; plainLines?: boolean };
+type Rule = {
+  name: string;
+  /** 节名可以带后缀，如「合并后由人验收(不进 Loop)」。 */
+  prefix?: boolean;
+  min: number;
+  max: number;
+  optional?: boolean;
+  /** 列表条目末尾要带出处。 */
+  provenance?: boolean;
+  /** 验收标准：每条末尾「验证：`命令`」，前半句查人话。 */
+  criteria?: boolean;
+  /** 给 agent 的节：只数行数，不查人话。 */
+  plainLines?: boolean;
+  /** 段落或列表都行，逐行查人话，不数条数。 */
+  prose?: boolean;
+  allowIssueKeys?: boolean;
+  /** 不查人话，只要求提到这些词（大档的文档清单）。 */
+  mentions?: string[];
+  /** 至少命中一个（大档的档位判定）。 */
+  anyOf?: RegExp;
+};
+// 小档：照 cycle-workflow 和 CYC「Feature」模板的节名与顺序。
 const SMALL_RULES: Rule[] = [
   { name: "背景与证据", min: 2, max: 4, provenance: true },
   { name: "范围", min: 1, max: 5 },
-  { name: "怎么做", min: 1, max: 3, optional: true },
   { name: "非目标", min: 1, max: 4 },
-  { name: "验收标准", min: 1, max: 99, criteria: true },
   { name: "涉及面", min: 1, max: 5, plainLines: true },
+  { name: "验收标准", min: 1, max: 99, criteria: true },
+  { name: "合并后由人验收", prefix: true, min: 1, max: 5, optional: true },
+  { name: "依赖与待决", min: 0, max: 0, optional: true, prose: true, allowIssueKeys: true },
 ];
+// 大档正文：照 CYC「Feature（完整流程）」模板，概述用人话。
 const LARGE_RULES: Rule[] = [
-  { name: "背景", min: 2, max: 4, provenance: true },
-  { name: "要做什么", min: 1, max: 5 },
-  { name: "怎么做", min: 1, max: 3, optional: true },
-  { name: "不做什么", min: 1, max: 4 },
-  { name: "做完的样子", min: 1, max: 5 },
-  { name: "要你定的", min: 1, max: 5, optional: true },
+  { name: "概述", min: 0, max: 0, prose: true },
+  { name: "档位判定", min: 0, max: 0, prose: true, anyOf: /协议|模块|交互|流程规则|门禁/ },
+  { name: "文档清单", min: 0, max: 0, mentions: ["Intent", "Spec", "Design", "Plan"] },
+  { name: "依赖与待决", min: 0, max: 0, optional: true, prose: true, allowIssueKeys: true },
 ];
 const NO_GRAPH = /^(?:执行图|Task Graph)$/i;
+const matches = (r: Rule, name: string): boolean => (r.prefix ? name.startsWith(r.name) : name === r.name);
+const textLines = (s: Sec): string[] =>
+  s.lines.map((l) => (LIST_ITEM.exec(l)?.[1] ?? l).trim()).filter((l) => l !== "");
 
-/** 人话文本：首段 + 各节条目（验收的验证命令、涉及面不算）。 */
+/** 人话文本：首段 + 各节条目（验收的验证命令、涉及面、文档清单不算）。 */
 export const humanCheck = (md: string, tier: "small" | "large", bug: boolean, maxCriteria: number): string[] => {
   const out: string[] = [];
   const { intro, sections } = splitSections(md);
   if (sections.some((s) => NO_GRAPH.test(s.name)))
     out.push(tier === "small" ? "小档不写「## 执行图」：Loop 自己判断要不要拆" : "正文里不写「## 执行图」，执行图放在 Plan 文档");
-  const noTrace = (where: string, text: string) => {
-    const t = traces(text);
+  const noTrace = (where: string, text: string, allowIssueKeys = false) => {
+    const t = traces(text, allowIssueKeys);
     if (t.length > 0) out.push(`${where}有代码痕迹（${t.join("、")}）：${clipText(text)}`);
   };
   if (bug) {
     for (const s of sections.filter((x) => ["现象", "预期与实际"].includes(x.name))) noTrace(`「${s.name}」`, s.lines.join("\n"));
-    const area = sections.find((s) => s.name === "涉及面");
-    if (area && countLines(area) > 5) out.push(`「涉及面」${countLines(area)} 行，最多 5 行`);
     return out;
   }
-  if (intro === "") out.push("缺首段（一句话说谁、在哪、做完后能怎样）");
-  else {
-    if (chars(intro) > FIRST_MAX) out.push(`首段 ${chars(intro)} 字，最多 ${FIRST_MAX} 字`);
-    if ((intro.match(/[。！？!?]/g)?.length ?? 0) > 2) out.push("首段最多 2 句");
-    noTrace("首段", intro);
-  }
+  if (tier === "small") {
+    if (intro === "") out.push("缺首段（一句话说谁、在哪、做完后能怎样）");
+    else {
+      if (chars(intro) > FIRST_MAX) out.push(`首段 ${chars(intro)} 字，最多 ${FIRST_MAX} 字`);
+      if ((intro.match(/[。！？!?]/g)?.length ?? 0) > 2) out.push("首段最多 2 句");
+      noTrace("首段", intro);
+    }
+  } else if (intro !== "") out.push("大档正文从「## 概述」开始，前面不写别的");
   const rules = tier === "small" ? SMALL_RULES : LARGE_RULES;
-  const known = new Set(rules.map((r) => r.name));
-  for (const s of sections) if (!known.has(s.name)) out.push(`多了「## ${s.name}」：骨架里没有这一节`);
+  for (const s of sections) if (!rules.some((r) => matches(r, s.name))) out.push(`多了「## ${s.name}」：骨架里没有这一节`);
   let last = -1;
   for (const r of rules) {
-    const s = sections.find((x) => x.name === r.name);
+    const s = sections.find((x) => matches(r, x.name));
     if (s === undefined) {
       if (!r.optional) out.push(`缺「## ${r.name}」`);
       continue;
@@ -263,7 +289,23 @@ export const humanCheck = (md: string, tier: "small" | "large", bug: boolean, ma
     last = Math.max(last, at);
     if (r.plainLines) {
       const n = countLines(s);
-      if (n < r.min || n > r.max) out.push(`「${r.name}」${n} 行，要 ${r.min}–${r.max} 行（给 agent 的细节放这里，不要写成大附录）`);
+      if (n < r.min || n > r.max) out.push(`「${r.name}」${n} 行，要 ${r.min}–${r.max} 行（写不下说明这张单不是小档）`);
+      continue;
+    }
+    if (r.mentions) {
+      const body = s.lines.join("\n");
+      const missing = r.mentions.filter((m) => !body.includes(m));
+      if (missing.length > 0) out.push(`「${r.name}」没列出 ${missing.join("、")}`);
+      continue;
+    }
+    if (r.prose) {
+      const lines = textLines(s);
+      if (!r.optional && lines.length === 0) out.push(`「${r.name}」是空的`);
+      if (r.anyOf && lines.length > 0 && !r.anyOf.test(lines.join(""))) out.push(`「${r.name}」要写明命中了哪一条：涉及协议 / 跨两个以上模块 / UI 交互变化 / 改 Loop 流程规则或 CI 门禁`);
+      lines.forEach((line, i) => {
+        if (chars(line) > ITEM_MAX) out.push(`「${r.name}」第 ${i + 1} 行 ${chars(line)} 字，最多 ${ITEM_MAX} 字`);
+        noTrace(`「${r.name}」第 ${i + 1} 行`, line, r.allowIssueKeys);
+      });
       continue;
     }
     const items = itemsOf(s);
@@ -284,7 +326,7 @@ export const humanCheck = (md: string, tier: "small" | "large", bug: boolean, ma
       }
       const limit = r.criteria ? CRITERION_MAX : ITEM_MAX;
       if (chars(text) > limit) out.push(`${where} ${chars(text)} 字，最多 ${limit} 字`);
-      noTrace(where, text);
+      noTrace(where, text, r.allowIssueKeys);
     });
   }
   return out;

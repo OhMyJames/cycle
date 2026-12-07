@@ -43,7 +43,7 @@ const setup = (settings: Record<string, unknown>, name = "p"): string => {
 const baseSettings = { verification: VERIFICATION };
 
 
-// 小档正文（人话 + 验证命令 + 涉及面）。每个验证命令点名一个验收。
+// 小档正文：照 cycle-workflow 的 Feature 节名和顺序。每个验证命令点名一个验收。
 const small = (criteria: string[], opts: { skip?: string; extra?: string[] } = {}): string =>
   [
     "卡片上显示发布时间，方便用户看版本。",
@@ -58,10 +58,9 @@ const small = (criteria: string[], opts: { skip?: string; extra?: string[] } = {
     "## 非目标",
     "- 后端和接口不动。",
     "",
+    ...(opts.skip === "涉及面" ? [] : ["## 涉及面", "- web/app/rules.js: add a pure function liveStamp(row).", ...(opts.extra ?? []), ""]),
     "## 验收标准",
     ...criteria.map((c, i) => `${i + 1}. 第 ${i + 1} 条结果可见。验证：\`${c}\``),
-    "",
-    ...(opts.skip === "涉及面" ? [] : ["## 涉及面", "- web/app/rules.js: add a pure function liveStamp(row).", ...(opts.extra ?? [])]),
     "",
   ].join("\n");
 
@@ -76,20 +75,17 @@ const plan = (nodes: unknown) =>
   ["## 执行图", "", "```json", typeof nodes === "string" ? nodes : JSON.stringify({ nodes }), "```", ""].join("\n");
 
 const largeBody = [
+  "## 概述",
   "用户发消息时可附带图片，图片原样送达模型。",
   "",
-  "## 背景",
-  "- 整条消息链路目前只收文字。（代码现状）",
-  "- 模型引擎本身已能接收图片。（代码现状）",
+  "## 档位判定",
+  "涉及协议，并且跨接入层和服务端两个以上模块。",
   "",
-  "## 要做什么",
-  "- 发消息可附带 1–4 张图。",
-  "",
-  "## 不做什么",
-  "- 不改历史和界面。",
-  "",
-  "## 做完的样子",
-  "1. 合法图通过，非法图被拒绝。",
+  "## 文档清单",
+  "- [ ] [CYC-<编号>] Intent",
+  "- [ ] [CYC-<编号>] Spec",
+  "- [ ] [CYC-<编号>] Design",
+  "- [ ] [CYC-<编号>] Plan",
   "",
 ].join("\n");
 const spec = (criteria: string[]) =>
@@ -210,7 +206,7 @@ test("小档反例：代码痕迹、缺出处、涉及面超 5 行、带执行�
     [ok.replace("第 1 条结果可见。", "第 1 条看 `rules` 的结果。"), "反引号"],
     [ok.replace("（用户反馈）", ""), "缺出处"],
     [ok.replace("（代码现状）", "（我觉得）"), "缺出处"],
-    [`${ok}- b\n- c\n- d\n- e\n- f\n`, "「涉及面」6 行"],
+    [ok.replace("liveStamp(row).", "liveStamp(row).\n- b\n- c\n- d\n- e\n- f"), "「涉及面」6 行"],
     [`${ok}\n## 执行图\n\n\`\`\`json\n{"nodes":[]}\n\`\`\`\n`, "不写「## 执行图」"],
     [ok.replace("卡片上显示发布时间，方便用户看版本。\n\n", ""), "缺首段"],
     [ok.replace("## 范围\n", "## 范围\n- b\n- c\n- d\n- e\n- f\n"), "「范围」6 条"],
@@ -361,22 +357,44 @@ test("样例：small.json 是合法小档，large.json 是合法大档（只查�
   expect(l.format.reasons).toEqual([]);
 });
 
-test("样例反例：大档正文带路径、缺出处；小档涉及面超 5 行、带执行图", async () => {
+test("样例反例：大档概述带路径、档位判定没写命中哪条；小档缺出处、涉及面超 5 行、带执行图", async () => {
   const f = fixture("large.json");
-  const withPath = await check(largeDraft({ description: f.body.replace("消息目前", "server/pins.py 里消息目前") }), setup(exampleSettings()), false);
+  const withPath = await check(largeDraft({ description: f.body.replace("成员可以", "在 server/pins.py 里让成员可以") }), setup(exampleSettings()), false);
   expect(withPath.format.reasons.join("\n")).toContain("路径");
-  const noProv = await check(largeDraft({ description: f.body.replace("（用户反馈）", "") }), setup(exampleSettings()), false);
-  expect(noProv.format.reasons.join("\n")).toContain("缺出处");
-
-  const sm = fixture("small.json");
-  const long = await check({ ...draft(`${sm.body}- a\n- b\n`), title: sm.title }, setup(exampleSettings()), false);
-  expect(long.format.reasons.join("\n")).toContain("「涉及面」");
-  const withGraph = await check(
-    { ...draft(`${sm.body}\n## 执行图\n\n\`\`\`json\n{"nodes":[]}\n\`\`\`\n`), title: sm.title },
+  const noTier = await check(
+    largeDraft({ description: f.body.replace("涉及协议（消息多一个置顶状态），并且跨服务端和界面两个以上模块。", "这是大单。") }),
     setup(exampleSettings()),
     false,
   );
+  expect(noTier.format.reasons.join("\n")).toContain("命中了哪一条");
+  const noPlan = await check(largeDraft({ description: f.body.replace(/^.*\] Plan.*$/m, "") }), setup(exampleSettings()), false);
+  expect(noPlan.format.reasons.join("\n")).toContain("没列出 Plan");
+
+  const sm = fixture("small.json");
+  const mk = (body: string) => ({ ...draft(body), title: sm.title });
+  const noProv = await check(mk(sm.body.replace("（用户反馈）", "")), setup(exampleSettings()), false);
+  expect(noProv.format.reasons.join("\n")).toContain("缺出处");
+  const long = await check(mk(sm.body.replace("tests/test_orders_list.py.", "tests/test_orders_list.py.\n- a\n- b")), setup(exampleSettings()), false);
+  expect(long.format.reasons.join("\n")).toContain("「涉及面」6 行");
+  const withGraph = await check(mk(`${sm.body}\n## 执行图\n\n\`\`\`json\n{"nodes":[]}\n\`\`\`\n`), setup(exampleSettings()), false);
   expect(withGraph.format.reasons.join("\n")).toContain("小档不写「## 执行图」");
+});
+
+test("照 cycle-workflow 写的小档能过：合并后由人验收、依赖与待决（可写工单号）都认；旧写法被点名", async () => {
+  const ok = small(["pytest tests/test_red.py::test_floor"]);
+  const full = `${ok}\n## 合并后由人验收(不进 Loop)\n- 在真实环境里看一眼卡片时间。\n\n## 依赖与待决\n- 被 CYC-12 挡着，等它合并后再批。\n`;
+  expect((await check(draft(full), setup(baseSettings), false)).format.reasons).toEqual([]);
+
+  const bad: [string, string][] = [
+    [ok.replace(/## 涉及面\n- [^\n]*\n\n/, "") + "\n## 涉及面\n- x\n", "顺序不对"],
+    [ok.replace("## 非目标", "## 怎么做\n- 先做一半。\n\n## 非目标"), "多了「## 怎么做」"],
+    [`${ok}\n## 依赖与待决\n- 改 web/app/rules.js 前先确认。\n`, "路径"],
+    [ok.replace("- 后端和接口不动。", "- 不动 CYC-12 已定的口径。"), "工单号"],
+  ];
+  for (const [text, needle] of bad) {
+    const r = await check(draft(text), setup(baseSettings), false);
+    expect(r.format.reasons.join("\n")).toContain(needle);
+  }
 });
 
 runs("repoUrl：不给本机副本，从地址克隆到临时目录再跑，跑完不留东西", async () => {
