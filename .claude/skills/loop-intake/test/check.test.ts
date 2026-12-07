@@ -130,6 +130,10 @@ beforeAll(() => {
     "import pytest\n\n@pytest.mark.skip\ndef test_a():\n    pass\n\n@pytest.mark.skip\ndef test_b():\n    pass\n",
   );
   writeFileSync(join(repo, "tests", "test_slow.py"), "import time\n\ndef test_slow():\n    time.sleep(10)\n");
+  writeFileSync(
+    join(repo, "tests", "test_env_probe.py"),
+    "import os\n\ndef test_probe_not_inherited():\n    assert 'INTAKE_LEAK_PROBE' not in os.environ\n    assert os.environ.get('UV_CACHE_DIR') == '/tmp/x'\n",
+  );
   writeFileSync(join(repo, "tests", "test_red.py"), "def test_floor():\n    assert 0 == 1\n");
   sh(["git", "add", "."], repo);
   sh(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "init"], repo);
@@ -382,4 +386,24 @@ test("repoUrl：不给本机副本，从地址克隆到临时目录再跑，跑�
   expect(r.decision).toBe("ok");
   expect(r.mainSha).toMatch(/^[0-9a-f]{7,}$/);
   expect(sh(["git", "worktree", "list"], repo).trim().split("\n")).toHaveLength(1);
+});
+
+test("验收命令只拿到白名单环境：调用者的变量不传进去，projects.json 里写的 env 传得进去", async () => {
+  process.env.INTAKE_LEAK_PROBE = "secret";
+  try {
+    const dir = mkdtempSync(join(root, "cfg-"));
+    writeFileSync(join(dir, "settings.json"), JSON.stringify(baseSettings));
+    writeFileSync(
+      join(dir, "projects.json"),
+      JSON.stringify({
+        loopSrc: LOOP_SRC,
+        projects: [{ name: "p", projectKey: "FIX", repoRoot: repo, settingsFile: "settings.json", env: { UV_CACHE_DIR: "/tmp/x" } }],
+      }),
+    );
+    // 探针在 main 上通过 = 没泄漏、env 传到了：判「写虚」是预期的，泄漏时它会红。
+    const r = await check(draft(small(["pytest tests/test_env_probe.py"])), join(dir, "projects.json"), true);
+    expect(r.results.find((x) => x.n === 1)).toMatchObject({ verdict: "fake", rule: "R2" });
+  } finally {
+    delete process.env.INTAKE_LEAK_PROBE;
+  }
 });

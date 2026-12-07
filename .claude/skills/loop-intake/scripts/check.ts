@@ -18,8 +18,6 @@ type Verification = {
   gate: string[][];
   allow: { argv: string[]; rest: string; evidence?: string }[];
   guide?: string;
-  /** 和 Loop 一样：只放行 UV_*、PIP_*、PYTHONDONTWRITEBYTECODE，叠加到验证环境。 */
-  env?: Record<string, string>;
 };
 type ExecResult = { code: number; output: string; timedOut: boolean };
 type LoopApi = {
@@ -46,6 +44,10 @@ type LoopApi = {
   ) => Promise<{ ok: boolean; reasons?: string[] }>;
   verifyOutcome: (argv: string[], r: ExecResult, v?: Verification) => { failed: boolean; note: string };
   VerificationSchema: { parse: (x: unknown) => Verification };
+  /** 和 Loop 一样的环境白名单：验收命令只拿到 HOME、PATH 等，不继承调用者的其他变量。 */
+  verifyEnv: (source: Record<string, string | undefined>) => Record<string, string>;
+  /** git 克隆和 fetch 用：在白名单上加 SSH_AUTH_SOCK、GH_TOKEN 等取代码所需的变量。 */
+  deliverEnv: (source: Record<string, string | undefined>) => Record<string, string>;
 };
 type Node = { id: string; title: string; goal: string; dependsOn: string[]; role?: string; verify: string[] };
 type Docs = { intent: string; spec: string; design: string; plan: string };
@@ -68,6 +70,8 @@ type Project = {
   repoRoot?: string;
   settingsFile: string;
   baseRef?: string;
+  /** 验收命令额外需要的环境变量（如 UV_*），由本机使用者显式写在 projects.json 里；不继承调用者的环境。 */
+  env?: Record<string, string>;
 };
 type Verdict = "red" | "fake" | "unverified";
 type Unit = { n?: number; node?: string; commands: string[] };
@@ -100,11 +104,12 @@ const fail = (message: string): never => {
 
 const loadLoop = async (loopSrc: string): Promise<LoopApi> => {
   const at = (file: string) => import(join(loopSrc, file));
-  const [pre, graph, criteria, rules] = await Promise.all([
+  const [pre, graph, criteria, rules, envMod] = await Promise.all([
     at("preflight.ts"),
     at("graph.ts"),
     at("criteria.ts"),
     at("verify-rules.ts"),
+    at("env.ts"),
   ]);
   return {
     preflight: pre.preflight,
@@ -114,6 +119,8 @@ const loadLoop = async (loopSrc: string): Promise<LoopApi> => {
     fullFlowPreflight: pre.fullFlowPreflight,
     verifyOutcome: criteria.verifyOutcome,
     VerificationSchema: rules.VerificationSchema,
+    verifyEnv: envMod.verifyEnv,
+    deliverEnv: envMod.deliverEnv,
   };
 };
 
@@ -122,10 +129,11 @@ const run = async (
   argv: string[],
   cwd: string,
   timeoutMs: number,
+  env: Record<string, string>,
 ): Promise<ExecResult & { spawnError?: string }> => {
   let proc: ReturnType<typeof Bun.spawn>;
   try {
-    proc = Bun.spawn(argv, { cwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, CI: "1" } });
+    proc = Bun.spawn(argv, { cwd, stdout: "pipe", stderr: "pipe", env });
   } catch (error) {
     return { code: -1, output: "", timedOut: false, spawnError: error instanceof Error ? error.message : String(error) };
   }
@@ -420,9 +428,8 @@ export const check = async (draft: Draft, projectsPath: string, runCommands: boo
   }
 
   if (formatOk && runCommands && pending.length > 0) {
-    for (const [k, val] of Object.entries(v?.env ?? {}))
-      if (/^(UV_|PIP_)/.test(k) || k === "PYTHONDONTWRITEBYTECODE") process.env[k] = val;
-    const env = await prepare(project, v, timeoutMs);
+    const verifyEnv = { ...loop.verifyEnv(process.env), ...(project.env ?? {}) };
+    const env = await prepare(project, v, timeoutMs, { git: loop.deliverEnv(process.env), verify: verifyEnv });
     mainSha = env.sha;
     try {
       const memo = new Map<string, { failed: boolean; note: string; cannot?: string }>();
@@ -437,7 +444,7 @@ export const check = async (draft: Draft, projectsPath: string, runCommands: boo
               const argv = loop.parseVerify(cmd, v);
               if (argv === undefined) o = { failed: true, note: "", cannot: "命令不在白名单（预检应已拦下）" };
               else {
-                const r = await run(argv, env.dir as string, timeoutMs);
+                const r = await run(argv, env.dir as string, timeoutMs, verifyEnv);
                 const cannot = cannotRun(argv, r);
                 const judged = cannot === undefined ? loop.verifyOutcome(argv, r, v) : { failed: true, note: "" };
                 o = {
@@ -507,6 +514,7 @@ const prepare = async (
   project: Project,
   v: Verification | undefined,
   timeoutMs: number,
+  envs: { git: Record<string, string>; verify: Record<string, string> },
 ): Promise<{ dir?: string; sha: string | null; error?: string; cleanup: () => void }> => {
   const baseRef = project.baseRef ?? "origin/main";
   const [remote, branch] = baseRef.split("/", 2) as [string, string];
@@ -521,27 +529,27 @@ const prepare = async (
   };
   if (cloned) {
     repo = join(tmp, "repo");
-    const c = await run(["git", "clone", "--quiet", "--no-checkout", project.repoUrl as string, repo], tmp, 600_000);
+    const c = await run(["git", "clone", "--quiet", "--no-checkout", project.repoUrl as string, repo], tmp, 600_000, envs.git);
     if (c.code !== 0) {
       rmSync(tmp, { recursive: true, force: true });
       return { sha: null, error: `git clone 失败：${clip(c.output)}`, cleanup: () => {} };
     }
   }
-  const fetched = await run(["git", "-C", repo, "fetch", "--quiet", remote, branch], repo, 120_000);
+  const fetched = await run(["git", "-C", repo, "fetch", "--quiet", remote, branch], repo, 120_000, envs.git);
   if (fetched.code !== 0) {
     cleanup();
     return { sha: null, error: `git fetch 失败：${clip(fetched.output)}`, cleanup: () => {} };
   }
-  const shaRun = await run(["git", "-C", repo, "rev-parse", "--short", baseRef], repo, 10_000);
+  const shaRun = await run(["git", "-C", repo, "rev-parse", "--short", baseRef], repo, 10_000, envs.git);
   const sha = shaRun.output.trim() || null;
-  const added = await run(["git", "-C", repo, "worktree", "add", "--quiet", "--detach", dir, baseRef], repo, 60_000);
+  const added = await run(["git", "-C", repo, "worktree", "add", "--quiet", "--detach", dir, baseRef], repo, 60_000, envs.git);
   if (added.code !== 0) {
     cleanup();
     return { sha, error: `建 worktree 失败：${clip(added.output)}`, cleanup: () => {} };
   }
   const install = v === undefined ? ["bun", "install"] : v.install;
   if (install !== undefined) {
-    const r = await run(install, dir, timeoutMs);
+    const r = await run(install, dir, timeoutMs, envs.verify);
     if (r.code !== 0 || r.timedOut || r.spawnError !== undefined)
       return { dir, sha, error: `装依赖失败（${install.join(" ")}）：${clip(r.spawnError ?? tailLines(r.output, 5))}`, cleanup };
   }

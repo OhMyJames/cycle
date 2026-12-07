@@ -1,5 +1,6 @@
 ---
 name: loop-intake
+disable-model-invocation: true
 description: 给 Loop 写单：把负责人的需求当面盘清，先判大档（完整流程，正文＋Intent/Spec/Design/Plan 四份文档）还是小档（正文就是 spec，不写执行图），按档位模板起草，写入前用 Loop 自己的预检、人话检查在目标仓库最新 main 上跑写虚检查，负责人确认后写进 itsaplan 的 Backlog。负责人说「写单」「建单」「提给 Loop」「给 Loop 开张单」时用。改已有工单、批工单（移 Todo、打 auto）不归它管。
 ---
 
