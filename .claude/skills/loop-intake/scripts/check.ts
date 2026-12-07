@@ -6,7 +6,7 @@
 //
 // 草稿 json：{tier?: "small"|"large", docs?: {intent,spec,design,plan}, project, type, title, description, confirmedSha256}
 // 用法：bun check.ts --draft <draft.json> [--projects <projects.json>，缺省读环境变量 INTAKE_PROJECTS，再缺省读 skill 目录下的 projects.json] [--no-run] [--out <report.json>]
-// 退出码：0 ok；2 needs_human（有 unverified，没有 fake）；1 rejected；3 用法或配置错误。
+// 退出码：0 ok；2 needs_human（有 unverified，没有 fake）；1 rejected；3 用法、配置错误或脚本自身出错。
 
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -68,7 +68,9 @@ type Project = {
   projectKey: string;
   repoUrl?: string;
   repoRoot?: string;
-  settingsFile: string;
+  /** settingsFile 和 settings 二选一：本机给文件路径；云端从 gateway 的 Project 取到后直接内嵌。 */
+  settingsFile?: string;
+  settings?: unknown;
   baseRef?: string;
   /** 验收命令额外需要的环境变量（如 UV_*），由本机使用者显式写在 projects.json 里；不继承调用者的环境。 */
   env?: Record<string, string>;
@@ -97,9 +99,18 @@ const arg = (name: string): string | undefined => {
 };
 const flag = (name: string): boolean => process.argv.includes(name);
 
+const readJson = (path: string, what: string): unknown => {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    return fail(`读不了${what}（${path}）：${error instanceof Error ? error.message : String(error)}`);
+  }
+};
+
+/** 配置或用法错误：命令行入口以退出码 3 结束，作为库调用时抛给调用方。 */
+export class ConfigError extends Error {}
 const fail = (message: string): never => {
-  console.error(message);
-  process.exit(3);
+  throw new ConfigError(message);
 };
 
 const loadLoop = async (loopSrc: string): Promise<LoopApi> => {
@@ -317,7 +328,8 @@ export type Report = {
 };
 
 export const check = async (draft: Draft, projectsPath: string, runCommands: boolean): Promise<Report> => {
-  const cfg = JSON.parse(readFileSync(projectsPath, "utf8")) as { loopSrc?: string; projects: Project[] };
+  const cfg = readJson(projectsPath, "项目配置") as { loopSrc?: string; projects: Project[] };
+  if (!Array.isArray(cfg.projects)) return fail(`项目配置 ${projectsPath} 缺 projects 数组`);
   const project = cfg.projects.find((p) => p.name === draft.project);
   if (project === undefined) return fail(`映射表里没有项目 ${draft.project}`);
   if (project.projectKey.startsWith("<")) return fail(`项目 ${project.name} 的 projectKey 还没填`);
@@ -327,12 +339,21 @@ export const check = async (draft: Draft, projectsPath: string, runCommands: boo
   const loopSrc = process.env.LOOP_SRC ?? (cfg.loopSrc === undefined ? DEFAULT_LOOP_SRC : resolve(base, cfg.loopSrc));
   const loop = await loadLoop(loopSrc);
   // 只读 settings 里这几项；planKey、token 不在 settings 里，也不读别的文件。
-  const settings = JSON.parse(readFileSync(resolve(base, project.settingsFile), "utf8")) as {
+  if ((project.settingsFile === undefined) === (project.settings === undefined))
+    return fail(`项目 ${project.name} 要给 settingsFile 或 settings，二选一`);
+  const settings = (
+    project.settings ?? readJson(resolve(base, project.settingsFile as string), `项目 ${project.name} 的 settings`)
+  ) as {
     verification?: unknown;
     maxCriteria?: number;
     tuning?: { commandTimeoutMinutes?: number };
   };
-  const v = settings.verification === undefined ? undefined : loop.VerificationSchema.parse(settings.verification);
+  let v: Verification | undefined;
+  try {
+    v = settings.verification === undefined ? undefined : loop.VerificationSchema.parse(settings.verification);
+  } catch (error) {
+    return fail(`项目 ${project.name} 的 settings.verification 不合 Loop 现在的格式：${error instanceof Error ? error.message : String(error)}`);
+  }
   const timeoutMs = (settings.tuning?.commandTimeoutMinutes ?? 20) * 60_000;
   const reasons: string[] = [];
 
@@ -517,14 +538,16 @@ const prepare = async (
   envs: { git: Record<string, string>; verify: Record<string, string> },
 ): Promise<{ dir?: string; sha: string | null; error?: string; cleanup: () => void }> => {
   const baseRef = project.baseRef ?? "origin/main";
-  const [remote, branch] = baseRef.split("/", 2) as [string, string];
+  const slash = baseRef.indexOf("/");
+  if (slash <= 0 || slash === baseRef.length - 1) return { sha: null, error: `baseRef 要写成 <remote>/<分支>：${baseRef}`, cleanup: () => {} };
+  const [remote, branch] = [baseRef.slice(0, slash), baseRef.slice(slash + 1)];
   const tmp = mkdtempSync(join(tmpdir(), "loop-intake-"));
   const dir = join(tmp, "wt");
   let repo = project.repoRoot as string;
   const cloned = project.repoUrl !== undefined;
   const cleanup = () => {
-    Bun.spawnSync(["git", "-C", repo, "worktree", "remove", "--force", dir]);
-    Bun.spawnSync(["git", "-C", repo, "worktree", "prune"]);
+    Bun.spawnSync(["git", "-C", repo, "worktree", "remove", "--force", dir], { env: envs.git });
+    Bun.spawnSync(["git", "-C", repo, "worktree", "prune"], { env: envs.git });
     rmSync(tmp, { recursive: true, force: true });
   };
   if (cloned) {
@@ -556,14 +579,26 @@ const prepare = async (
   return { dir, sha, cleanup };
 };
 
-if (import.meta.main) {
+const main = async (): Promise<number> => {
   const draftPath = arg("--draft") ?? fail("用法：bun check.ts --draft <draft.json> [--projects <projects.json>] [--no-run] [--out <report.json>]");
   const projectsPath = arg("--projects") ?? process.env.INTAKE_PROJECTS ?? join(dirname(import.meta.dir), "projects.json");
-  const draft = JSON.parse(readFileSync(draftPath, "utf8")) as Draft;
+  const draft = readJson(draftPath, "草稿") as Draft;
   const report = await check(draft, projectsPath, !flag("--no-run"));
   const text = JSON.stringify(report, null, 2);
   const out = arg("--out");
   if (out !== undefined) writeFileSync(out, text);
   console.log(text);
-  process.exit(report.decision === "ok" ? 0 : report.decision === "needs_human" ? 2 : 1);
+  return report.decision === "ok" ? 0 : report.decision === "needs_human" ? 2 : 1;
+};
+
+if (import.meta.main) {
+  let code: number;
+  try {
+    code = await main();
+  } catch (error) {
+    // 退出码 1 只表示「草稿被拒」；脚本自身出错不能混进去。
+    console.error(error instanceof ConfigError ? error.message : `check.ts 自身出错：${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+    code = 3;
+  }
+  process.exit(code);
 }

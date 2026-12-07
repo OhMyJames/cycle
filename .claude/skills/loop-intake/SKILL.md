@@ -25,7 +25,8 @@ description: 给 Loop 写单：把负责人的需求当面盘清，先判大档�
 ## 流程（S1–S7，一步不跳）
 
 **S1 认项目**
-- 从负责人的话或当前目录，认出是 `projects.json` 里的哪个项目。`projects.json` 是各人本机的文件，不进仓库；没有就从 `projects.example.json` 复制一份。也可用环境变量 `INTAKE_PROJECTS` 指向别处的文件。每个项目给 `repoUrl`（检查时克隆到临时目录，不依赖本机副本）或 `repoRoot`（用本机已有副本）二选一，再给 `settingsFile`（该项目的 Loop settings，只读 `verification`、`maxCriteria`、`tuning`）。认不出就问，不猜。
+- 从负责人的话或当前目录，认出是 `projects.json` 里的哪个项目。`projects.json` 是各人本机的文件，不进仓库；没有就从 `projects.example.json` 复制一份。也可用环境变量 `INTAKE_PROJECTS` 指向别处的文件。每个项目给 `repoUrl`（检查时克隆到临时目录，不依赖本机副本）或 `repoRoot`（用本机已有副本）二选一，再给 `settingsFile`（本机 settings 文件路径）或 `settings`（直接内嵌）二选一，只读其中的 `verification`、`maxCriteria`、`tuning`。认不出就问，不猜。
+- **在云端会话里**：没有本机文件可读。项目的仓库地址和 settings 存在 Cycle gateway 的 Project 上，用 gateway 管理工具的 `list_projects` 取（要管理员权限；没有就请负责人给），在临时目录写一份 `projects.json`：`repoUrl` 填 `repo.url`，`settings` 内嵌原样的 settings，再用 `--projects` 指过去。仓库令牌不写进这份文件；克隆靠会话里已有的 git 凭证（SSH agent 或 `GH_TOKEN`）。
 - `projectKey` 还没填的（`<…>` 占位），告诉负责人这个项目还没建，停下。
 
 **S2 当面盘**（用 grill-me 的问法，一次只问一个分支）
@@ -63,7 +64,7 @@ bun <skill 目录>/scripts/check.ts --draft <draft.json> --out <report.json>
 - **0（ok）**：进 S6。
 - **2（needs_human）**：把每条 `unverified` 连同原因列给负责人，让他逐条判「保留 / 改 / 删」。保留就进 S6；改或删就回 S2。
 - **1（rejected）**：把 `format.reasons` 和 `fake` 的条目原样转述（点名「第 n 条」或「节点 <id>」），不写，回 S2。
-- **3**：配置或用法错误，照报错处理。
+- **3**：配置、用法错误或脚本自身出错，照报错处理，不当成「被拒」。
 
 检查内容按档位：
 - 小档：Loop 预检；人话部分（首段、背景、范围、怎么做、非目标、验收的前半句）无代码痕迹；首段 ≤80 字且 ≤2 句，背景 2–4 条且每条有出处，范围 ≤5、怎么做 ≤3、非目标 ≤4，每条 ≤120 字（验收 ≤160 字）；涉及面 ≤5 行；正文里没有「## 执行图」；节名和顺序合规。
@@ -85,12 +86,11 @@ bun <skill 目录>/scripts/check.ts --draft <draft.json> --out <report.json>
 
 *大档*：超出「只建单」的约束，**默认不放开**。
 - **默认停下**：走到这里先告诉负责人「大档写入要建 4 份文档、挂到工单、锁定、打『完整流程』标签，超出只建单的约束，需要你这一轮明确同意」，**他当轮明说同意才往下做**；上一轮、别的单的同意不算。没有同意就把检查通过的草稿和报告留给他，停在这里，不调任何写入接口。
-- 同意后依次做，任何一步失败就报错停下，不重试、不补做：
-  1. `create_issue`（同小档，`description` 用 `finalDescription`，不打 `auto`）。
-  2. 建四份文档，标题 `[<工单号>] Intent`、`[<工单号>] Spec`、`[<工单号>] Design`、`[<工单号>] Plan`（`<工单号>` 如 `APP-37`，Loop 按标题认），内容取 `draft.docs`。
+- 同意后依次做，任何一步失败就报错停下，不重试、不补做。除 `create_issue` 外，下面的工具不在 itsaplan 的常用列表里：先用 `discover` 取参数，再用 `execute_write` 调。
+  1. `create_issue`（同小档，`description` 用 `finalDescription`），`labelIds` 只带项目里名为「完整流程」的那个标签（`get_project` 的 labels 里找；没有这个标签就停下告诉负责人，不自己建）。单在 Backlog，Loop 不会在文档挂好前领它。不打 `auto`。
+  2. `create_document` 建四份文档：标题 `[<工单号>] Intent`、`[<工单号>] Spec`、`[<工单号>] Design`、`[<工单号>] Plan`（`<工单号>` 如 `APP-37`，Loop 按标题认），`content` 取 `draft.docs`，`isPrivate: false`（私有文档 Loop 读不到）。记下每份的 id 和 version。
   3. `link_document_issue` 把四份挂到工单。
-  4. `lock_document` 锁定四份。
-  5. 给工单打项目里名为「完整流程」的标签（`get_project` 找 labelId；项目里没有这个标签就停下告诉负责人，不自己建）。
+  4. `lock_document` 锁定四份（要传第 2 步记下的 version）。Loop 只认已锁定的文档。
 - 不打 `auto`，不移列。
 
 **S7 回报**：给出工单号（大档同时列出四份文档）。提醒负责人：批准就是把单移到 Todo、打 `auto` 标签，这一步由他做。
@@ -108,8 +108,8 @@ bun <skill 目录>/scripts/check.ts --draft <draft.json> --out <report.json>
 ## 范围
 - <做完后谁能在哪里做到或看到什么，写能力不写做法>  ← ≤5 条
 
-## 怎么做（可选）
-- <只写要产品拍板的取舍和代价>  ← 1–3 条
+## 怎么做
+- <只写要产品拍板的取舍和代价>  ← 1–3 条；这一节可整节省略，节名不要加「（可选）」
 
 ## 非目标
 - <这次明确不碰的>  ← ≤4 条
@@ -138,8 +138,8 @@ bun <skill 目录>/scripts/check.ts --draft <draft.json> --out <report.json>
 ## 要做什么
 - <做完后谁能在哪里做到或看到什么>  ← ≤5 条
 
-## 怎么做（可选）
-- <要拍板的取舍>  ← 1–3 条
+## 怎么做
+- <要拍板的取舍>  ← 1–3 条；可整节省略
 
 ## 不做什么
 - <这次不碰的>  ← ≤4 条
@@ -147,8 +147,8 @@ bun <skill 目录>/scripts/check.ts --draft <draft.json> --out <report.json>
 ## 做完的样子
 1. <产品能自己看出的结果，不带命令>  ← ≤5 条，和 Spec 的验收逐条对应
 
-## 要你定的（可选）
-- <还没定的取舍，每条带选项和各自的后果>
+## 要你定的
+- <还没定的取舍，每条带选项和各自的后果>  ← 可整节省略
 ````
 
 正文不写执行图、不带命令。
@@ -182,7 +182,7 @@ bun <skill 目录>/scripts/check.ts --draft <draft.json> --out <report.json>
 ## 不做的事
 
 - 不改已有工单、不评论、不移列。大档的建文档、挂文档、锁定、打「完整流程」标签是例外，只有负责人当轮明确同意才做（见 S6）。
-- 不读任何本机凭证文件，不碰任何 key；`check.ts` 只读 `settingsFile` 里的几项配置。
+- 不读任何本机凭证文件，不碰任何 key；`check.ts` 只读项目 settings 里的 `verification`、`maxCriteria`、`tuning`。验收命令只拿到 Loop 的环境白名单（HOME、PATH 等），不继承当前会话的环境变量。
 - 不在负责人的工作区里执行 git 写操作。`check.ts` 只在临时 worktree 里跑。
 - 不碰线上配置（建「完整流程」标签等都是负责人点头的事）。
 

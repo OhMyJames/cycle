@@ -4,7 +4,11 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { check, draftSha256, sha256 } from "../scripts/check.ts";
+import { ConfigError, check, draftSha256, sha256 } from "../scripts/check.ts";
+
+// 跑验收命令的用例要系统里有 pytest；没有就明确跳过，不当成失败。
+const HAS_PYTEST = Bun.which("pytest") !== null;
+const runs = test.skipIf(!HAS_PYTEST);
 
 const LOOP_SRC = process.env.LOOP_SRC ?? join(import.meta.dir, "../../../../cloud/loop/src");
 let root = "";
@@ -142,13 +146,13 @@ beforeAll(() => {
 });
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-test("R1：门禁命令写成验收 → fake，点名第 1 条", async () => {
+runs("R1：门禁命令写成验收 → fake，点名第 1 条", async () => {
   const r = await check(draft(small(["pytest -q"])), setup(baseSettings), true);
   expect(r.decision).toBe("rejected");
   expect(r.results.find((x) => x.n === 1)).toMatchObject({ verdict: "fake", rule: "R1" });
 });
 
-test("R3：指向还不存在的用例 → red；R2：main 上已通过 → fake", async () => {
+runs("R3：指向还不存在的用例 → red；R2：main 上已通过 → fake", async () => {
   const d = draft(small(["pytest tests/test_x.py::test_new", "pytest tests/test_old.py::test_ok"]));
   const r = await check(d, setup(baseSettings), true);
   expect(r.results.find((x) => x.n === 1)).toMatchObject({ verdict: "red", rule: "R3" });
@@ -156,13 +160,13 @@ test("R3：指向还不存在的用例 → red；R2：main 上已通过 → fake
   expect(r.decision).toBe("rejected");
 });
 
-test("R3：全部跳过 → red", async () => {
+runs("R3：全部跳过 → red", async () => {
   const r = await check(draft(small(["pytest tests/test_skip.py"])), setup(baseSettings), true);
   expect(r.results.find((x) => x.n === 1)?.verdict).toBe("red");
   expect(r.results.find((x) => x.n === 1)?.note).toContain("0 passed");
 });
 
-test("R4：找不到可执行文件 / 装依赖失败 / 超时 → unverified", async () => {
+runs("R4：找不到可执行文件 / 装依赖失败 / 超时 → unverified", async () => {
   const nf = await check(draft(small(["nosuchtool-loop-intake"])), setup(baseSettings), true);
   expect(nf.results.find((x) => x.n === 1)).toMatchObject({ verdict: "unverified", rule: "R4" });
   expect(nf.decision).toBe("needs_human");
@@ -277,7 +281,7 @@ test("大档：缺文档、Spec 没有验收、节点标题带代码或太长、
   expect((await check(confirmed(withGraph), setup(baseSettings), false)).format.reasons.join("\n")).toContain("Plan 文档");
 });
 
-test("大档节点 verify：门禁命令 → R1，main 上已通过 → R2，点名节点；验收来自 Spec", async () => {
+runs("大档节点 verify：门禁命令 → R1，main 上已通过 → R2，点名节点；验收来自 Spec", async () => {
   const d = large(
     ["pytest tests/test_red.py::test_floor"],
     plan([node("a", ["pytest -q"]), node("b", ["pytest tests/test_old.py::test_ok"], { dependsOn: ["a"] })]),
@@ -301,7 +305,7 @@ test("正文改过、文档改过、自带写单检查 → rejected", async () =
   expect((await check(c, setup(baseSettings), false)).format.reasons.join("\n")).toContain("sha256");
 });
 
-test("合法小档：ok；写入正文预检和草稿一致；工作区不动", async () => {
+runs("合法小档：ok；写入正文预检和草稿一致；工作区不动", async () => {
   const before = sh(["git", "status", "--porcelain"], repo) + sh(["git", "stash", "list"], repo);
   const branches = sh(["git", "branch", "--list"], repo);
   const d = draft(small(["pytest tests/test_red.py::test_floor", "pytest tests/test_x.py::test_new"]));
@@ -324,7 +328,7 @@ test("合法小档：ok；写入正文预检和草稿一致；工作区不动", 
   expect(sh(["git", "worktree", "list"], repo).trim().split("\n")).toHaveLength(1);
 });
 
-test("合法大档：ok；提示没被节点覆盖的验收", async () => {
+runs("合法大档：ok；提示没被节点覆盖的验收", async () => {
   const d = large(
     ["pytest tests/test_red.py::test_floor", "pytest tests/test_x.py::test_new"],
     plan([node("floor", ["pytest tests/test_red.py::test_floor"], { filesHint: ["app/x.py"] })]),
@@ -375,7 +379,7 @@ test("样例反例：大档正文带路径、缺出处；小档涉及面超 5 �
   expect(withGraph.format.reasons.join("\n")).toContain("小档不写「## 执行图」");
 });
 
-test("repoUrl：不给本机副本，从地址克隆到临时目录再跑，跑完不留东西", async () => {
+runs("repoUrl：不给本机副本，从地址克隆到临时目录再跑，跑完不留东西", async () => {
   const dir = mkdtempSync(join(root, "cfg-"));
   writeFileSync(join(dir, "settings.json"), JSON.stringify(baseSettings));
   writeFileSync(
@@ -388,7 +392,7 @@ test("repoUrl：不给本机副本，从地址克隆到临时目录再跑，跑�
   expect(sh(["git", "worktree", "list"], repo).trim().split("\n")).toHaveLength(1);
 });
 
-test("验收命令只拿到白名单环境：调用者的变量不传进去，projects.json 里写的 env 传得进去", async () => {
+runs("验收命令只拿到白名单环境：调用者的变量不传进去，projects.json 里写的 env 传得进去", async () => {
   process.env.INTAKE_LEAK_PROBE = "secret";
   try {
     const dir = mkdtempSync(join(root, "cfg-"));
@@ -406,4 +410,63 @@ test("验收命令只拿到白名单环境：调用者的变量不传进去，pr
   } finally {
     delete process.env.INTAKE_LEAK_PROBE;
   }
+});
+
+const writeProjects = (project: Record<string, unknown>, settingsJson?: unknown): string => {
+  const dir = mkdtempSync(join(root, "cfg-"));
+  if (settingsJson !== undefined) writeFileSync(join(dir, "settings.json"), JSON.stringify(settingsJson));
+  writeFileSync(join(dir, "projects.json"), JSON.stringify({ loopSrc: LOOP_SRC, projects: [{ name: "p", projectKey: "FIX", repoRoot: repo, ...project }] }));
+  return join(dir, "projects.json");
+};
+
+test("settings 可以直接内嵌（云端从 gateway 取到后传入），和文件给的结果一样", async () => {
+  const d = draft(small(["rm -rf tests"]));
+  const inline = await check(d, writeProjects({ settings: baseSettings }), false);
+  const file = await check(d, writeProjects({ settingsFile: "settings.json" }, baseSettings), false);
+  expect(inline.format.reasons).toEqual(file.format.reasons);
+  expect(inline.format.reasons.join("\n")).toContain("预检：Criterion 1");
+});
+
+test("配置错误抛 ConfigError（命令行退出码 3），不当成「草稿被拒」", async () => {
+  const d = draft(small(["pytest tests/test_red.py::test_floor"]));
+  const cases: [string, string][] = [
+    [writeProjects({}), "二选一"],
+    [writeProjects({ settingsFile: "settings.json", settings: baseSettings }, baseSettings), "二选一"],
+    [writeProjects({ settings: { verification: { ...VERIFICATION, env: { UV_X: "1" } } } }), "settings.verification"],
+    [writeProjects({ settingsFile: "missing.json" }), "读不了"],
+    [writeProjects({ repoRoot: undefined, settings: baseSettings }), "repoUrl 或 repoRoot"],
+  ];
+  for (const [path, needle] of cases) {
+    const err = await check(d, path, false).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ConfigError);
+    expect((err as Error).message).toContain(needle);
+  }
+});
+
+test("命令行：配置错误退出码 3", () => {
+  const dir = mkdtempSync(join(root, "cli-"));
+  const d = draft(small(["pytest tests/test_red.py::test_floor"]));
+  writeFileSync(join(dir, "draft.json"), JSON.stringify(d));
+  const r = Bun.spawnSync(["bun", join(import.meta.dir, "../scripts/check.ts"), "--draft", join(dir, "draft.json"), "--projects", writeProjects({}), "--no-run"], {
+    env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
+  });
+  expect(r.exitCode).toBe(3);
+  expect(r.stderr.toString()).toContain("二选一");
+});
+
+runs("baseRef 的分支名可以带斜杠", async () => {
+  sh(["git", "push", "--quiet", "origin", "main:release/x"], repo);
+  const r = await check(
+    draft(small(["pytest tests/test_red.py::test_floor"])),
+    writeProjects({ settings: baseSettings, baseRef: "origin/release/x" }),
+    true,
+  );
+  expect(r.decision).toBe("ok");
+});
+
+test("projects.example.json 里内嵌的 settings 能被 Loop 现在的格式解析", async () => {
+  const { VerificationSchema } = await import(join(LOOP_SRC, "verify-rules.ts"));
+  const ex = JSON.parse(readFileSync(join(import.meta.dir, "../projects.example.json"), "utf8"));
+  for (const p of ex.projects.filter((x: { settings?: unknown }) => x.settings !== undefined))
+    expect(() => VerificationSchema.parse(p.settings.verification)).not.toThrow();
 });
