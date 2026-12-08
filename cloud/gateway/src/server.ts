@@ -1,9 +1,15 @@
 import { createAdminMcp } from "./admin-mcp.ts";
-import { type Authenticator, createAuthenticator } from "./auth.ts";
+import {
+  type Authenticator,
+  createAuthenticator,
+  isPrivilegedLoopScope,
+  requireAuth,
+} from "./auth.ts";
 import type { GatewayConfig } from "./config.ts";
 import { createDocumentsApi } from "./documents.ts";
 import { createS3ObjectStoreFromEnv, type ObjectStore } from "./documents-objects.ts";
-import { json, kv, methodNotAllowed } from "./http.ts";
+import { buildProjectScope, isVisibleInScope } from "./documents-scope.ts";
+import { forbidden, json, kv, methodNotAllowed } from "./http.ts";
 import type { SigningKey } from "./keys.ts";
 import * as LC from "./loop-control.ts";
 import * as LE from "./loop-executor.ts";
@@ -47,7 +53,15 @@ export type GatewayApp = Awaited<ReturnType<typeof createGatewayApp>>;
 export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
   const { config, store, key, executorHub, loop = LC.createUnconfiguredLoopControlPlane() } = deps;
   const nowOpt = deps.now ? { now: deps.now } : {};
-  const auth = deps.auth ?? createAuthenticator({ store, key, baseUrl: config.baseUrl, ...nowOpt });
+  const auth =
+    deps.auth ??
+    createAuthenticator({
+      store,
+      key,
+      baseUrl: config.baseUrl,
+      webSessionTtlMs: config.web.sessionTtlMs,
+      ...nowOpt,
+    });
   const [broker, tokens] = [createOidcBroker(deps), createTokensApi({ store, auth })];
   const webSession = createWebSession(deps);
   const bfOpt = config.bifrost ? { bifrost: config.bifrost } : {};
@@ -68,6 +82,19 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
     : {};
   const degOpt = deps.loop ? { listDegradedProjects: () => loop.degradedProjects() } : {};
   const mcp = createAdminMcp({ store, auth, ...exOpt, ...degOpt, loop });
+  const handleProjects = (req: Request, path: string): Response | null => {
+    if (path !== "/v1/projects") return null;
+    const ctx = requireAuth(req, auth, { allowWebCookie: req.method === "GET" });
+    if (ctx instanceof Response) return ctx;
+    if (ctx.scopes?.some(isPrivilegedLoopScope)) return forbidden();
+    if (req.method !== "GET") return methodNotAllowed("GET");
+    const scope = buildProjectScope(store, ctx.user);
+    const projects = store
+      .listProjects()
+      .filter((p) => isVisibleInScope(scope, { projectKey: p.key }))
+      .map(({ key: k, name, createdAt, updatedAt }) => ({ key: k, name, createdAt, updatedAt }));
+    return json(200, { projects });
+  };
   const { basePath } = config;
   return async (req, server) => {
     try {
@@ -89,7 +116,11 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
         (await mcp.handle(req, path)) ??
         (await broker.handle(req, path)) ??
         (await webSession.handle(req, path));
-      const r1 = r0 ?? (await tokens.handle(req, path)) ?? (await models.handle(req, path, server));
+      const r1 =
+        r0 ??
+        (await tokens.handle(req, path)) ??
+        handleProjects(req, path) ??
+        (await models.handle(req, path, server));
       const r2 = r1 ?? (documents ? await documents.handle(req, path) : null);
       return sec(
         r2 ?? (await loop.handleRpc(req, path, auth)) ?? json(404, { error: "not_found" }),
@@ -106,7 +137,13 @@ export async function createGatewayApp(deps: AppDeps) {
     ? (deps.documentsObjectStore ?? createS3ObjectStoreFromEnv(config.documents, deps.env))
     : undefined;
   const nowOpt = deps.now ? { now: deps.now } : {};
-  const auth = createAuthenticator({ store, key, baseUrl: config.baseUrl, ...nowOpt });
+  const auth = createAuthenticator({
+    store,
+    key,
+    baseUrl: config.baseUrl,
+    webSessionTtlMs: config.web.sessionTtlMs,
+    ...nowOpt,
+  });
   const hbOpt = hb !== undefined ? { heartbeatMs: hb } : {};
   const executorHub = LE.createExecutorHub({ store, auth, ...nowOpt, ...hbOpt });
   const sc = executorHub.sharedClient;

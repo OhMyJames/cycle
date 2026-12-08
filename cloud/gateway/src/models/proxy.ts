@@ -18,6 +18,7 @@ const AUTH_ERR: Record<AuthFailureReason, [number, string, string, boolean]> = {
   revoked: [401, "token_revoked", "Gateway token has been revoked.", true],
   account_disabled: [403, "account_disabled", "User account is disabled.", false],
   forbidden_scope: [403, "forbidden", "Token scope is not permitted for this endpoint.", false],
+  csrf_failed: [403, "forbidden", "CSRF validation failed.", false],
 };
 const authError = (r: AuthFailureReason) => {
   const [s, t, m, w] = AUTH_ERR[r];
