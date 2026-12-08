@@ -1200,11 +1200,12 @@ export const migrate = (db: Database, path: string, migrations = MIGRATIONS): vo
   }
   const setVersion =
     "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value";
-  for (let i = from; i < migrations.length; i++)
-    db.transaction(() => {
+  db.transaction(() => {
+    for (let i = from; i < migrations.length; i++) {
       db.run(migrations[i] as string);
       db.run(setVersion, [String(i + 1)]);
-    })();
+    }
+  })();
 };
 export const DB_FILE = "loop.db";
 export const openDb = (

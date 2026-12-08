@@ -47,10 +47,12 @@ const REVIEW_REJECT = `${CHECKED}<review>{"decision":"reject","summary":"missing
 const REVIEW_ESCALATE = `${CHECKED}<review>{"decision":"escalate","summary":"needs human sign-off","reasons":["changes permission boundary","needs design confirmation"]}</review>`;
 
 let dir: string;
+const openStores: SqliteStore[] = [];
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "auto-loop-"));
 });
 afterEach(async () => {
+  while (openStores.length > 0) openStores.pop()?.close();
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -85,6 +87,8 @@ const setup = (
     nowMs += ms;
   };
   const store = SqliteStore.open(cfg.stateDir, () => clock.now());
+  store.db.run("PRAGMA synchronous = OFF");
+  openStores.push(store);
   const pipeline = new Pipeline({
     config: cfg,
     tracker,
