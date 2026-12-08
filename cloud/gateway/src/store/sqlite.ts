@@ -1,11 +1,13 @@
 import { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { type DocumentScope, isVisibleInScope } from "../documents-scope.ts";
 import type * as T from "./types.ts";
 
 const MIGRATIONS = [
   "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('admin', 'member')), status TEXT NOT NULL CHECK (status IN ('active', 'disabled')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_seen_at TEXT NOT NULL); CREATE INDEX idx_users_email ON users(lower(email)); CREATE TABLE user_identities (provider TEXT NOT NULL, subject TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, PRIMARY KEY (provider, subject)); CREATE INDEX idx_user_identities_user_id ON user_identities(user_id); CREATE TABLE auth_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, family_id TEXT NOT NULL, refresh_token_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, rotated_at TEXT, revoked_at TEXT, created_at TEXT NOT NULL); CREATE INDEX idx_auth_sessions_family ON auth_sessions(family_id); CREATE INDEX idx_auth_sessions_user ON auth_sessions(user_id); CREATE TABLE gateway_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, scopes_json TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT); CREATE INDEX idx_gateway_tokens_user_label ON gateway_tokens(user_id, label); CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, actor_user_id TEXT, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, meta_json TEXT NOT NULL, created_at TEXT NOT NULL); CREATE INDEX idx_audit_logs_created ON audit_logs(created_at DESC);",
   "CREATE TABLE projects (key TEXT PRIMARY KEY, name TEXT NOT NULL, plan_url TEXT NOT NULL, plan_key TEXT NOT NULL, repo_forge TEXT NOT NULL CHECK (repo_forge IN ('github', 'gitlab')), repo_url TEXT NOT NULL, repo_default_branch TEXT NOT NULL, repo_token TEXT, settings_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE project_members (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, PRIMARY KEY (project_key, user_id)); CREATE INDEX idx_project_members_user ON project_members(user_id);",
   "CREATE INDEX IF NOT EXISTS idx_gateway_tokens_active_user ON gateway_tokens(user_id) WHERE revoked_at IS NULL; CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_id ON audit_logs(actor_user_id, id DESC); CREATE INDEX IF NOT EXISTS idx_audit_logs_action_id ON audit_logs(action, id DESC);",
+  "CREATE TABLE documents (id TEXT PRIMARY KEY, project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, path TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, latest_version INTEGER NOT NULL CHECK (latest_version >= 1), UNIQUE (project_key, path)); CREATE INDEX idx_documents_project_path ON documents(project_key, path); CREATE TABLE document_versions (document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, version INTEGER NOT NULL CHECK (version >= 1), size INTEGER NOT NULL CHECK (size >= 0), sha256 TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/octet-stream', created_by TEXT NOT NULL, session_id TEXT, created_at TEXT NOT NULL, via TEXT NOT NULL DEFAULT 'api', PRIMARY KEY (document_id, version));",
 ];
 const pfx = (p: string, s: string) => p + s.replaceAll(",", `,${p}`);
 const UC = `id,email,name,role,status,created_at createdAt,updated_at updatedAt,last_seen_at lastSeenAt`;
@@ -14,6 +16,10 @@ const SC = `id,user_id userId,family_id familyId,refresh_token_hash refreshToken
 const GC = `id,user_id userId,label,token_hash tokenHash,scopes_json,created_at createdAt,last_used_at lastUsedAt,revoked_at revokedAt`;
 const AC = `id,actor_user_id actorUserId,action,target_type targetType,target_id targetId,meta_json,created_at createdAt`;
 const PC = `key,name,plan_url planUrl,plan_key planKey,repo_forge forge,repo_url url,repo_default_branch defaultBranch,repo_token token,settings_json,created_at createdAt,updated_at updatedAt`;
+const DC = `id,project_key projectKey,path,created_by createdBy,created_at createdAt,latest_version latestVersion`;
+const VC = `document_id documentId,version,size,sha256,content_type contentType,created_by createdBy,session_id sessionId,created_at createdAt,via`;
+const generateDocumentId = () => randomBytes(16).toString("base64url");
+const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 const AUTH_SQL = `SELECT t.id tid,t.user_id userId,t.label,t.token_hash tokenHash,t.scopes_json,t.created_at tca,t.last_used_at lastUsedAt,t.revoked_at revokedAt,${UP} FROM gateway_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?`;
 const EXEC_SQL = `SELECT ${pfx("t.", GC)},u.email ownerEmail,u.role ownerRole,u.status ownerStatus FROM gateway_tokens t LEFT JOIN users u ON u.id=t.user_id WHERE instr(t.scopes_json,'"loop:executor"')>0 AND (?=1 OR t.revoked_at IS NULL) ORDER BY t.id`;
 const UPD_PROJ = `UPDATE projects SET name=?,plan_url=?,plan_key=?,repo_forge=?,repo_url=?,repo_default_branch=?,repo_token=?,settings_json=?,updated_at=? WHERE key=? RETURNING ${PC}`;
@@ -292,5 +298,175 @@ export class SqliteGatewayStore {
       ...r,
       meta: JSON.parse(meta_json),
     }));
+  }
+  prepareDocumentCreate(
+    scope: DocumentScope,
+    projectKey: string,
+    path: string,
+  ): T.PrepareDocumentCreateResult {
+    if (!isVisibleInScope(scope, { projectKey }) || !this.getProject(projectKey))
+      return { ok: false, reason: "not_found" };
+    const hit = this.#get<{ id: string }>(
+      "SELECT id FROM documents WHERE project_key=? AND path=?",
+      projectKey,
+      path,
+    );
+    return hit ? { ok: false, reason: "exists" } : { ok: true, id: generateDocumentId() };
+  }
+  createDocument(scope: DocumentScope, input: T.CreateDocumentInput): T.CreateDocumentResult {
+    if (!isVisibleInScope(scope, { projectKey: input.projectKey }))
+      return { ok: false, reason: "not_found" };
+    return this.transaction((): T.CreateDocumentResult => {
+      if (!this.getProject(input.projectKey)) return { ok: false, reason: "not_found" };
+      const hit = this.#get<{ id: string }>(
+        "SELECT id FROM documents WHERE project_key=? AND path=?",
+        input.projectKey,
+        input.path,
+      );
+      if (hit) return { ok: false, reason: "exists" };
+      const id = input.id ?? generateDocumentId();
+      const now = this.#ts();
+      const createdBy = input.createdBy ?? scope.userId;
+      const contentType = input.contentType ?? "application/octet-stream";
+      const sessionId = input.sessionId ?? null;
+      const via = input.via ?? "api";
+      const docSql = `INSERT INTO documents VALUES (?,?,?,?,?,1) RETURNING ${DC}`;
+      const document = this.#must<T.DocumentRecord>(
+        docSql,
+        id,
+        input.projectKey,
+        input.path,
+        createdBy,
+        now,
+      );
+      const verSql = `INSERT INTO document_versions VALUES (?,1,?,?,?,?,?,?,?) RETURNING ${VC}`;
+      const version = this.#must<T.DocumentVersionRecord>(
+        verSql,
+        id,
+        input.size,
+        input.sha256,
+        contentType,
+        createdBy,
+        sessionId,
+        now,
+        via,
+      );
+      return { ok: true, document, version };
+    });
+  }
+  getDocument(
+    scope: DocumentScope,
+    documentId: string,
+    projectKey?: string,
+  ): T.DocumentRecord | null {
+    const doc = this.#get<T.DocumentRecord>(`SELECT ${DC} FROM documents WHERE id=?`, documentId);
+    if (!doc) return null;
+    if (projectKey !== undefined && doc.projectKey !== projectKey) return null;
+    return isVisibleInScope(scope, { projectKey: doc.projectKey }) ? doc : null;
+  }
+  getDocumentByPath(
+    scope: DocumentScope,
+    projectKey: string,
+    path: string,
+  ): T.DocumentRecord | null {
+    if (!isVisibleInScope(scope, { projectKey })) return null;
+    return this.#get<T.DocumentRecord>(
+      `SELECT ${DC} FROM documents WHERE project_key=? AND path=?`,
+      projectKey,
+      path,
+    );
+  }
+  listDocuments(
+    scope: DocumentScope,
+    projectKey: string,
+    prefix?: string,
+  ): T.DocumentRecord[] | null {
+    if (!isVisibleInScope(scope, { projectKey }) || !this.getProject(projectKey)) return null;
+    const norm = prefix?.replace(/\/+$/, "") ?? "";
+    if (!norm) {
+      return this.#all<T.DocumentRecord>(
+        `SELECT ${DC} FROM documents WHERE project_key=? ORDER BY path`,
+        projectKey,
+      );
+    }
+    const like = `${escapeLike(norm)}/%`;
+    return this.#all<T.DocumentRecord>(
+      `SELECT ${DC} FROM documents WHERE project_key=? AND (path=? OR path LIKE ? ESCAPE '\\') ORDER BY path`,
+      projectKey,
+      norm,
+      like,
+    );
+  }
+  getDocumentVersion(
+    scope: DocumentScope,
+    documentId: string,
+    opts?: { version?: number; projectKey?: string },
+  ): { document: T.DocumentRecord; version: T.DocumentVersionRecord } | null {
+    const document = this.getDocument(scope, documentId, opts?.projectKey);
+    if (!document) return null;
+    const target = opts?.version ?? document.latestVersion;
+    const version = this.#get<T.DocumentVersionRecord>(
+      `SELECT ${VC} FROM document_versions WHERE document_id=? AND version=?`,
+      document.id,
+      target,
+    );
+    return version ? { document, version } : null;
+  }
+  listDocumentVersions(
+    scope: DocumentScope,
+    documentId: string,
+    projectKey?: string,
+  ): T.DocumentVersionRecord[] | null {
+    const document = this.getDocument(scope, documentId, projectKey);
+    if (!document) return null;
+    return this.#all<T.DocumentVersionRecord>(
+      `SELECT ${VC} FROM document_versions WHERE document_id=? ORDER BY version ASC`,
+      document.id,
+    );
+  }
+  prepareDocumentVersion(
+    scope: DocumentScope,
+    documentId: string,
+    baseVersion: number,
+    projectKey?: string,
+  ): T.PrepareDocumentVersionResult {
+    const document = this.getDocument(scope, documentId, projectKey);
+    if (!document) return { ok: false, reason: "not_found" };
+    if (document.latestVersion !== baseVersion)
+      return { ok: false, reason: "conflict", latestVersion: document.latestVersion };
+    return { ok: true, document, nextVersion: baseVersion + 1 };
+  }
+  appendDocumentVersion(
+    scope: DocumentScope,
+    input: T.AppendDocumentVersionInput,
+  ): T.AppendDocumentVersionResult {
+    return this.transaction((): T.AppendDocumentVersionResult => {
+      const doc = this.getDocument(scope, input.documentId, input.projectKey);
+      if (!doc) return { ok: false, reason: "not_found" };
+      if (doc.latestVersion !== input.baseVersion)
+        return { ok: false, reason: "conflict", latestVersion: doc.latestVersion };
+      const nextVersion = input.baseVersion + 1;
+      const now = this.#ts();
+      const createdBy = input.createdBy ?? scope.userId;
+      const contentType = input.contentType ?? "application/octet-stream";
+      const sessionId = input.sessionId ?? null;
+      const via = input.via ?? "api";
+      const verSql = `INSERT INTO document_versions VALUES (?,?,?,?,?,?,?,?,?) RETURNING ${VC}`;
+      const version = this.#must<T.DocumentVersionRecord>(
+        verSql,
+        doc.id,
+        nextVersion,
+        input.size,
+        input.sha256,
+        contentType,
+        createdBy,
+        sessionId,
+        now,
+        via,
+      );
+      const updSql = `UPDATE documents SET latest_version=? WHERE id=? AND latest_version=? RETURNING ${DC}`;
+      const document = this.#must<T.DocumentRecord>(updSql, nextVersion, doc.id, input.baseVersion);
+      return { ok: true, document, version };
+    });
   }
 }
