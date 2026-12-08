@@ -104,6 +104,7 @@ export const NOTIFICATIONS = {
   teamChanged: "_cycle/team_changed",
   gatewayAuthNeeded: "_cycle/gateway_auth_needed",
   daemonUpdate: "_cycle/daemon/update",
+  documentChanged: "_cycle/documents/changed",
 } as const;
 
 export const DaemonUpdateStateSchema = obj({
@@ -193,6 +194,17 @@ export const DocChangedSchema = obj({
 export type DocChanged = z.infer<typeof DocChangedSchema>;
 export const DocJobSchema = obj({ ...fields("path commentId", S), intent: DocIntentSchema });
 export type DocJob = z.infer<typeof DocJobSchema>;
+
+export const DocumentChangeKindSchema = zEnum("created updated");
+export type DocumentChangeKind = z.infer<typeof DocumentChangeKindSchema>;
+export const DOCUMENT_CHANGED = NOTIFICATIONS.documentChanged;
+export const DocumentChangedSchema = obj({
+  ...fields("sessionId documentId", S.min(1)),
+  title: S.min(1).max(255),
+  version: Pos,
+  kind: DocumentChangeKindSchema,
+});
+export type DocumentChanged = z.infer<typeof DocumentChangedSchema>;
 
 export const FS_LIMITS = {
   examined: 20_000,
