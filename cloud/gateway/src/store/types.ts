@@ -29,4 +29,59 @@ export type ProjectInput = Omit<ProjectRecord, "createdAt" | "updatedAt">;
 export type ProjectMemberDetail = { userId: string; email: string | null; name: string | null };
 type RotFail = { ok: false; reason: "invalid" | "replay" | "user_inactive" };
 export type RotateRefreshResult = { ok: true; user: User; session: AuthSession } | RotFail;
+export type DocumentRecord = {
+  id: string;
+  projectKey: string;
+  path: string;
+  createdBy: string;
+  createdAt: string;
+  latestVersion: number;
+};
+export type DocumentVersionRecord = {
+  documentId: string;
+  version: number;
+  size: number;
+  sha256: string;
+  contentType: string;
+  createdBy: string;
+  sessionId: string | null;
+  createdAt: string;
+  via: string;
+};
+export type CreateDocumentInput = {
+  id?: string;
+  projectKey: string;
+  path: string;
+  size: number;
+  sha256: string;
+  contentType?: string;
+  createdBy?: string;
+  sessionId?: string | null;
+  via?: string;
+};
+export type PrepareDocumentCreateResult =
+  | { ok: true; id: string }
+  | { ok: false; reason: "not_found" | "exists" | "path_conflict" };
+export type CreateDocumentResult =
+  | { ok: true; document: DocumentRecord; version: DocumentVersionRecord }
+  | { ok: false; reason: "not_found" | "exists" | "path_conflict" };
+export type AppendDocumentVersionInput = {
+  documentId: string;
+  projectKey?: string;
+  baseVersion: number;
+  size: number;
+  sha256: string;
+  contentType?: string;
+  createdBy?: string;
+  sessionId?: string | null;
+  via?: string;
+};
+export type PrepareDocumentVersionResult =
+  | { ok: true; document: DocumentRecord; nextVersion: number }
+  | { ok: false; reason: "not_found" }
+  | { ok: false; reason: "conflict"; latestVersion: number };
+export type AppendDocumentVersionResult =
+  | { ok: true; document: DocumentRecord; version: DocumentVersionRecord }
+  | { ok: false; reason: "not_found" }
+  | { ok: false; reason: "conflict"; latestVersion: number };
 export type GatewayStore = SqliteGatewayStore;

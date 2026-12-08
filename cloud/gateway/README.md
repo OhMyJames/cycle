@@ -6,21 +6,28 @@ Cycle 云端控制面网关（CYC-578 / CYC-585）：以机密客户端代理 Au
 
 ## 环境变量
 
-| 变量                                   | 默认                                     | 说明                                                                                                                                                                                        |
-| -------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CYCLE_GATEWAY_BASE_URL`               | `https://cycle.ops.shrimpdot.ai/gateway` | 对外基地址，也是 OIDC `issuer`；路径部分即前缀（`/gateway`）。仅 `https:` 或 loopback `http:`                                                                                               |
-| `CYCLE_GATEWAY_HOST`                   | `127.0.0.1`                              | 监听地址                                                                                                                                                                                    |
-| `CYCLE_GATEWAY_PORT`                   | `8787`                                   | 监听端口                                                                                                                                                                                    |
-| `CYCLE_GATEWAY_DATA_DIR`               | `~/.cycle-gateway`                       | SQLite（`gateway.db`）与签名密钥（`signing-key.json`，0600）目录，自动创建 0700                                                                                                             |
-| `CYCLE_GATEWAY_CLIENT_ID`              | `cycle-desktop`                          | 给桌面端使用的公开 OIDC client_id                                                                                                                                                           |
-| `CYCLE_GATEWAY_UPSTREAM_ISSUER`        | 必填                                     | Authentik 应用的 issuer，如 `https://auth.example.com/application/o/cycle-gateway/`                                                                                                         |
-| `CYCLE_GATEWAY_UPSTREAM_CLIENT_ID`     | 必填                                     | Authentik 机密客户端 ID                                                                                                                                                                     |
-| `CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET` | 必填                                     | Authentik 机密客户端密钥                                                                                                                                                                    |
-| `CYCLE_GATEWAY_ADMIN_EMAILS`           | 空                                       | 逗号分隔的管理员邮箱（不区分大小写），登录时幂等授予 `admin`                                                                                                                                |
-| `CYCLE_GATEWAY_BIFROST_URL`            | 空（不启用模型代理）                     | 上游 Bifrost 基地址，如 `https://bifrost.ops.shrimpdot.ai`；仅 `https:` 或 loopback `http:`，不得含 userinfo/query/fragment。未设置时服务正常启动，模型端点返回 `503 models_not_configured` |
-| `CYCLE_GATEWAY_BIFROST_API_KEY`        | 空                                       | 网关直连 Bifrost 的 API Key（通过 `Authorization: Bearer` 发送，绝不进入日志或响应）；未设置时不带上游认证头                                                                                |
-| `CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS`  | `60000`                                  | `/v1/models` 内存缓存 TTL（毫秒，整数 `0`–`3600000`）；设为 `0` 时禁用缓存                                                                                                                  |
-| `CYCLE_GATEWAY_BIFROST_TIMEOUT_MS`     | `15000`                                  | `/v1/models` 上游请求超时时间（毫秒，整数 `1000`–`120000`）                                                                                                                                 |
+| 变量                                          | 默认                                      | 说明                                                                                                                                                                                        |
+| --------------------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CYCLE_GATEWAY_BASE_URL`                      | `https://cycle.ops.shrimpdot.ai/gateway`  | 对外基地址，也是 OIDC `issuer`；路径部分即前缀（`/gateway`）。仅 `https:` 或 loopback `http:`                                                                                               |
+| `CYCLE_GATEWAY_HOST`                          | `127.0.0.1`                               | 监听地址                                                                                                                                                                                    |
+| `CYCLE_GATEWAY_PORT`                          | `8787`                                    | 监听端口                                                                                                                                                                                    |
+| `CYCLE_GATEWAY_DATA_DIR`                      | `~/.cycle-gateway`                        | SQLite（`gateway.db`）与签名密钥（`signing-key.json`，0600）目录，自动创建 0700                                                                                                             |
+| `CYCLE_GATEWAY_CLIENT_ID`                     | `cycle-desktop`                           | 给桌面端使用的公开 OIDC client_id                                                                                                                                                           |
+| `CYCLE_GATEWAY_UPSTREAM_ISSUER`               | 必填                                      | Authentik 应用的 issuer，如 `https://auth.example.com/application/o/cycle-gateway/`                                                                                                         |
+| `CYCLE_GATEWAY_UPSTREAM_CLIENT_ID`            | 必填                                      | Authentik 机密客户端 ID                                                                                                                                                                     |
+| `CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET`        | 必填                                      | Authentik 机密客户端密钥                                                                                                                                                                    |
+| `CYCLE_GATEWAY_ADMIN_EMAILS`                  | 空                                        | 逗号分隔的管理员邮箱（不区分大小写），登录时幂等授予 `admin`                                                                                                                                |
+| `CYCLE_GATEWAY_BIFROST_URL`                   | 空（不启用模型代理）                      | 上游 Bifrost 基地址，如 `https://bifrost.ops.shrimpdot.ai`；仅 `https:` 或 loopback `http:`，不得含 userinfo/query/fragment。未设置时服务正常启动，模型端点返回 `503 models_not_configured` |
+| `CYCLE_GATEWAY_BIFROST_API_KEY`               | 空                                        | 网关直连 Bifrost 的 API Key（通过 `Authorization: Bearer` 发送，绝不进入日志或响应）；未设置时不带上游认证头                                                                                |
+| `CYCLE_GATEWAY_BIFROST_MODELS_TTL_MS`         | `60000`                                   | `/v1/models` 内存缓存 TTL（毫秒，整数 `0`–`3600000`）；设为 `0` 时禁用缓存                                                                                                                  |
+| `CYCLE_GATEWAY_BIFROST_TIMEOUT_MS`            | `15000`                                   | `/v1/models` 上游请求超时时间（毫秒，整数 `1000`–`120000`）                                                                                                                                 |
+| `CYCLE_GATEWAY_DOCS_S3_BUCKET`                | 空（不启用文档服务）                      | 项目文档对象存储桶名；未设置时不注册文档路由（返回 `404`），若同时设置了其他 `CYCLE_GATEWAY_DOCS_*` 变量会打印警告并忽略                                                                    |
+| `CYCLE_GATEWAY_DOCS_S3_ENDPOINT`              | 空                                        | S3 兼容对象存储端点（如 RustFS / MinIO）；仅 `https:` 或 loopback `http:`，不得含 userinfo/query/fragment                                                                                   |
+| `CYCLE_GATEWAY_DOCS_S3_REGION`                | `us-east-1`                               | S3 区域                                                                                                                                                                                     |
+| `CYCLE_GATEWAY_DOCS_S3_ACCESS_KEY_ID_ENV`     | `CYCLE_GATEWAY_DOCS_S3_ACCESS_KEY_ID`     | 读取 S3 Access Key ID 所用的环境变量名                                                                                                                                                      |
+| `CYCLE_GATEWAY_DOCS_S3_SECRET_ACCESS_KEY_ENV` | `CYCLE_GATEWAY_DOCS_S3_SECRET_ACCESS_KEY` | 读取 S3 Secret Access Key 所用的环境变量名                                                                                                                                                  |
+| `CYCLE_GATEWAY_DOCS_S3_SESSION_TOKEN_ENV`     | `CYCLE_GATEWAY_DOCS_S3_SESSION_TOKEN`     | 可选，读取 S3 临时 Session Token 所用的环境变量名                                                                                                                                           |
+| `CYCLE_GATEWAY_DOCS_MAX_BYTES`                | `5242880`（5 MiB）                        | 单个文档版本的内容字节上限（整数 `1`–`104857600`）                                                                                                                                          |
 
 `GET <base>/health` 返回 `200 {"ok":true}`，无需鉴权。服务为单实例（SQLite WAL）；重启会清空进行中的登录事务，重新登录一次即可。
 
@@ -30,6 +37,14 @@ Cycle 云端控制面网关（CYC-578 / CYC-585）：以机密客户端代理 Au
 
 - `GET <base>/v1/models`（支持 `?refresh=1` / `?refresh=true` 绕过缓存刷新）：拉取并缓存 Bifrost 模型目录（带单飞合并），过滤 `typesafe/*` 非对话模型并输出含 `cycle` 元数据的标准化清单；上游目录 `404` 映射为 `502 gateway_error`（区分于推理接口的 `404 model_not_found`）。
 - `POST <base>/v1/responses` 与 `POST <base>/v1/chat/completions`：校验 20 MB 请求体上限，自动完成兼容修补（剥离 `service_tier` 与 Responses 的 `prompt_cache_*`、补齐 `output_text.logprobs: []`），强制注入空 `x-bf-mcp-include-*` 头与 `x-cycle-user-id`（不透传客户端 `Authorization` / `Cookie` / `x-bf-*`），零缓冲透传 SSE 流并传播取消信号；上游所有 `401` / `403` 统一隔离映射为 `502 upstream_auth_error`（不向客户端透传，保持模型端点 `403` 仅表示 `account_disabled`），所有错误响应自动脱敏上游密钥。
+
+## 项目文档服务（S3 兼容对象存储）
+
+设置 `CYCLE_GATEWAY_DOCS_S3_BUCKET` 后，网关启用按项目隔离的文档接口（`/v1/projects/:projectKey/documents` 与 `/versions`），元数据存于 SQLite、内容以不可变对象写入 S3 兼容桶。
+
+- 凭据仅在网关进程内从环境变量读取（默认 `CYCLE_GATEWAY_DOCS_S3_ACCESS_KEY_ID` 与 `CYCLE_GATEWAY_DOCS_S3_SECRET_ACCESS_KEY`，可选 `CYCLE_GATEWAY_DOCS_S3_SESSION_TOKEN`，也可通过对应的 `*_ENV` 变量改指其他变量名），绝不进入响应或日志。
+- 若设置了 `CYCLE_GATEWAY_DOCS_S3_BUCKET` 但缺少任一必填 S3 凭据环境变量，网关会在启动时直接失败并提示缺失的变量名。
+- 仅管理员与对应项目成员可访问文档；执行机令牌（`loop:*`）一律返回 `403`。
 
 ## Authentik 机密客户端
 

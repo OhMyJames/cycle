@@ -2,18 +2,36 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import {
+  DEFAULT_S3_ACCESS_KEY_ID_ENV,
+  DEFAULT_S3_REGION,
+  DEFAULT_S3_SECRET_ACCESS_KEY_ENV,
+  DEFAULT_S3_SESSION_TOKEN_ENV,
+} from "./documents-objects.ts";
 import { trimStr } from "./http.ts";
 
 export const DEFAULT_BASE_URL = "https://cycle.ops.shrimpdot.ai/gateway";
 export const DEFAULT_BIFROST_MODELS_TTL_MS = 60_000;
 export const DEFAULT_BIFROST_TIMEOUT_MS = 15_000;
+export const DEFAULT_MAX_DOCUMENT_BYTES = 5 * 1024 * 1024;
+const MAX_DOCUMENT_BYTES_LIMIT = 100 * 1024 * 1024;
 export const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 type BfNums = { modelsTtlMs: number; modelsTimeoutMs: number };
 export type BifrostConfig = BfNums & { url: string; apiKey?: string };
+export type DocumentsConfig = {
+  bucket: string;
+  endpoint?: string;
+  region: string;
+  accessKeyIdEnv: string;
+  secretAccessKeyEnv: string;
+  sessionTokenEnv: string;
+  maxBytes: number;
+};
 type UpstreamCfg = { issuer: string; clientId: string; clientSecret: string };
 type HostCfg = { baseUrl: string; basePath: string; host: string; port: number; dataDir: string };
 type AppCfg = { clientId: string; upstream: UpstreamCfg; adminEmails: string[] };
-export type GatewayConfig = HostCfg & AppCfg & { bifrost?: BifrostConfig; loopEnabled: boolean };
+export type GatewayConfig = HostCfg &
+  AppCfg & { bifrost?: BifrostConfig; documents?: DocumentsConfig; loopEnabled: boolean };
 
 function normUrl(raw: string, name: string, noAuth = false): { url: URL; text: string } {
   let url: URL;
@@ -35,6 +53,13 @@ function intEnv(raw: string | undefined, def: number, min: number, max: number, 
   if (!p.success) throw new Error(`${name} must be an integer in ${min}-${max}`);
   return p.data;
 }
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function envName(raw: string | undefined, def: string, name: string): string {
+  const t = trimStr(raw);
+  if (!t) return def;
+  if (!ENV_NAME_RE.test(t)) throw new Error(`${name} must be a valid environment variable name`);
+  return t;
+}
 export const parseAdminEmails = (raw: string | undefined): string[] =>
   (raw ?? "")
     .split(",")
@@ -43,8 +68,67 @@ export const parseAdminEmails = (raw: string | undefined): string[] =>
 const P = "CYCLE_GATEWAY_";
 const REQ = ["ISSUER", "CLIENT_ID", "CLIENT_SECRET"] as const;
 const BF_OPT = ["API_KEY", "MODELS_TTL_MS", "TIMEOUT_MS"].map((k) => `${P}BIFROST_${k}`);
+const DOCS_OPT = [
+  "S3_ENDPOINT",
+  "S3_REGION",
+  "S3_ACCESS_KEY_ID_ENV",
+  "S3_SECRET_ACCESS_KEY_ENV",
+  "S3_SESSION_TOKEN_ENV",
+  "MAX_BYTES",
+].map((k) => `${P}DOCS_${k}`);
 const OFF_WORDS = new Set(["off", "false", "0", "no", "disabled"]);
 type Env = Record<string, string | undefined>;
+function loadDocumentsConfig(
+  env: Env,
+  get: (s: string) => string | undefined,
+): DocumentsConfig | undefined {
+  const bucket = get("DOCS_S3_BUCKET");
+  if (!bucket) {
+    const ign = DOCS_OPT.filter((k) => Boolean(trimStr(env[k])));
+    if (ign.length) {
+      console.warn(
+        `${P}DOCS_S3_BUCKET is not set; ignoring ${ign.join(", ")} (document service disabled)`,
+      );
+    }
+    return undefined;
+  }
+  const rawEndpoint = get("DOCS_S3_ENDPOINT");
+  const epOpt = rawEndpoint
+    ? { endpoint: normUrl(rawEndpoint, `${P}DOCS_S3_ENDPOINT`, true).text }
+    : {};
+  const region = get("DOCS_S3_REGION") ?? DEFAULT_S3_REGION;
+  const accessKeyIdEnv = envName(
+    env[`${P}DOCS_S3_ACCESS_KEY_ID_ENV`],
+    DEFAULT_S3_ACCESS_KEY_ID_ENV,
+    `${P}DOCS_S3_ACCESS_KEY_ID_ENV`,
+  );
+  const secretAccessKeyEnv = envName(
+    env[`${P}DOCS_S3_SECRET_ACCESS_KEY_ENV`],
+    DEFAULT_S3_SECRET_ACCESS_KEY_ENV,
+    `${P}DOCS_S3_SECRET_ACCESS_KEY_ENV`,
+  );
+  const sessionTokenEnv = envName(
+    env[`${P}DOCS_S3_SESSION_TOKEN_ENV`],
+    DEFAULT_S3_SESSION_TOKEN_ENV,
+    `${P}DOCS_S3_SESSION_TOKEN_ENV`,
+  );
+  const maxBytes = intEnv(
+    env[`${P}DOCS_MAX_BYTES`],
+    DEFAULT_MAX_DOCUMENT_BYTES,
+    1,
+    MAX_DOCUMENT_BYTES_LIMIT,
+    `${P}DOCS_MAX_BYTES`,
+  );
+  return {
+    bucket,
+    ...epOpt,
+    region,
+    accessKeyIdEnv,
+    secretAccessKeyEnv,
+    sessionTokenEnv,
+    maxBytes,
+  };
+}
 export function loadConfig(env: Env, opts: { mkdir?: boolean } = {}): GatewayConfig {
   const get = (s: string) => trimStr(env[`${P}${s}`]);
   const { url, text: baseUrl } = normUrl(env[`${P}BASE_URL`] || DEFAULT_BASE_URL, `${P}BASE_URL`);
@@ -70,6 +154,8 @@ export function loadConfig(env: Env, opts: { mkdir?: boolean } = {}): GatewayCon
     const warnMsg = `${P}BIFROST_URL is not set; ignoring ${ign.join(", ")} (team model proxy disabled)`;
     if (ign.length) console.warn(warnMsg);
   }
+  const docs = loadDocumentsConfig(env, get);
+  const docsOpt = docs ? { documents: docs } : {};
   const [host, cid] = [get("HOST") ?? "127.0.0.1", get("CLIENT_ID") ?? "cycle-desktop"];
   const loopEnabled = !OFF_WORDS.has(get("LOOP")?.toLowerCase() ?? "");
   const h = { baseUrl, basePath: url.pathname.replace(/\/+$/, ""), host, port, dataDir };
@@ -79,6 +165,7 @@ export function loadConfig(env: Env, opts: { mkdir?: boolean } = {}): GatewayCon
     ...app,
     adminEmails: parseAdminEmails(env[`${P}ADMIN_EMAILS`]),
     ...bOpt,
+    ...docsOpt,
     loopEnabled,
   };
 }

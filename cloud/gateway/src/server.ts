@@ -1,6 +1,8 @@
 import { createAdminMcp } from "./admin-mcp.ts";
 import { type Authenticator, createAuthenticator } from "./auth.ts";
 import type { GatewayConfig } from "./config.ts";
+import { createDocumentsApi } from "./documents.ts";
+import { createS3ObjectStoreFromEnv, type ObjectStore } from "./documents-objects.ts";
 import { json, kv, methodNotAllowed } from "./http.ts";
 import type { SigningKey } from "./keys.ts";
 import * as LC from "./loop-control.ts";
@@ -30,7 +32,12 @@ export async function stopServerGracefully(server: Stoppable, graceMs = 5_000): 
 export type GatewayServerControl = RequestTimeoutControl & Partial<LE.WebSocketUpgradeServer>;
 type FetchFn = (req: Request, server?: GatewayServerControl) => Promise<Response>;
 type Deps0 = { config: GatewayConfig; store: GatewayStore; key: SigningKey };
-type BaseDeps = Deps0 & { fetch?: BrokerFetch; now?: () => number };
+type BaseDeps = Deps0 & {
+  fetch?: BrokerFetch;
+  now?: () => number;
+  documentsObjectStore?: ObjectStore;
+  env?: Record<string, string | undefined>;
+};
 type HExtra = { auth?: Authenticator; loop?: LC.LoopControlPlane; executorHub?: LE.ExecutorHub };
 type LoopExtra = Omit<LC.LoopControlPlaneOptions, "dataDir" | "sharedClient" | "store">;
 type AppDeps = BaseDeps & { executorHeartbeatMs?: number; loopOptions?: LoopExtra };
@@ -44,6 +51,15 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
   const bfOpt = config.bifrost ? { bifrost: config.bifrost } : {};
   const fOpt = deps.fetch ? { fetch: deps.fetch } : {};
   const models = createModelsProxy({ auth, ...bfOpt, ...fOpt, ...nowOpt });
+  const documents = config.documents
+    ? createDocumentsApi({
+        store,
+        auth,
+        objectStore:
+          deps.documentsObjectStore ?? createS3ObjectStoreFromEnv(config.documents, deps.env),
+        maxBytes: config.documents.maxBytes,
+      })
+    : null;
   const listConnectedExecutors = () => executorHub?.listConnectedExecutors() ?? [];
   const exOpt = executorHub
     ? { listConnectedExecutors, onMutate: () => executorHub.revalidate() }
@@ -69,8 +85,9 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
       }
       const r0 = (await mcp.handle(req, path)) ?? (await broker.handle(req, path));
       const r1 = r0 ?? (await tokens.handle(req, path)) ?? (await models.handle(req, path, server));
+      const r2 = r1 ?? (documents ? await documents.handle(req, path) : null);
       return sec(
-        r1 ?? (await loop.handleRpc(req, path, auth)) ?? json(404, { error: "not_found" }),
+        r2 ?? (await loop.handleRpc(req, path, auth)) ?? json(404, { error: "not_found" }),
       );
     } catch {
       console.error("gateway request failed");
@@ -80,6 +97,9 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
 }
 export async function createGatewayApp(deps: AppDeps) {
   const { config, store, key, executorHeartbeatMs: hb } = deps;
+  const documentsObjectStore = config.documents
+    ? (deps.documentsObjectStore ?? createS3ObjectStoreFromEnv(config.documents, deps.env))
+    : undefined;
   const nowOpt = deps.now ? { now: deps.now } : {};
   const auth = createAuthenticator({ store, key, baseUrl: config.baseUrl, ...nowOpt });
   const hbOpt = hb !== undefined ? { heartbeatMs: hb } : {};
@@ -88,7 +108,8 @@ export async function createGatewayApp(deps: AppDeps) {
   const lOpts = { dataDir: config.dataDir, store, sharedClient: sc, ...deps.loopOptions };
   const uncfg = LC.createUnconfiguredLoopControlPlane;
   const loop = config.loopEnabled ? await LC.createLoopControlPlane(lOpts) : uncfg();
-  const fetch = createGatewayHandler({ ...deps, auth, loop, executorHub });
+  const docsOpt = documentsObjectStore ? { documentsObjectStore } : {};
+  const fetch = createGatewayHandler({ ...deps, ...docsOpt, auth, loop, executorHub });
   const close = async () => {
     loop.stop();
     await executorHub.close();
