@@ -10,6 +10,7 @@ import * as settings from "./agent-settings.ts";
 import { AgentStandby } from "./agent-standby.ts";
 import { type HostExtensionBundle, hostExtensions } from "./builtin-plugins.ts";
 import { Clients } from "./clients.ts";
+import { CloudDocumentStore } from "./cloud-document-store.ts";
 import * as cfg from "./config.ts";
 import { ConnectorService } from "./connectors/service.ts";
 import { blobsDir } from "./data-dir.ts";
@@ -21,7 +22,7 @@ import * as err from "./errors.ts";
 import { ExecutorRepoResolver } from "./executor-repos.ts";
 import { executorFacing } from "./facing/executor.ts";
 import { facing } from "./facing/index.ts";
-import { GatewayCredentialStore } from "./gateway.ts";
+import { GatewayCredentialStore, type StoredGatewayCredential } from "./gateway.ts";
 import { type SessionEntry, SessionIndex } from "./index-file.ts";
 import { BlobLogStore } from "./log/blobs.ts";
 import type { LogStore, NewRecord } from "./log/types.ts";
@@ -60,6 +61,8 @@ export type DaemonOptions = {
   now?: () => number;
   connectors?: ConnectorService;
   documentStore?: DocumentStore;
+  documentProjectKey?: string;
+  executor?: boolean;
   log?: Logger;
   terminals?: Omit<term.TerminalsOptions, "onChanged" | "log">;
   configFile?: cfg.ConfigFileSnapshotOptions;
@@ -132,6 +135,7 @@ export class Daemon {
   readonly #docs = new Docs();
   readonly #modelProviders: ModelProviders;
   readonly #gateway: GatewayCredentialStore;
+  readonly #unsubGatewayDocs: (() => void) | undefined;
   readonly #connectors: ConnectorService;
   readonly #plugins: PluginService;
   readonly #terminals: term.Terminals;
@@ -175,6 +179,7 @@ export class Daemon {
     modelProviders: ModelProviders,
     gateway: GatewayCredentialStore,
     clients: Clients,
+    initialGatewayCredential: StoredGatewayCredential | undefined,
   ) {
     this.#version = opts.version ?? "dev";
     this.#updateState = opts.updateState;
@@ -222,14 +227,34 @@ export class Daemon {
       this.#worktrees,
       opts.agents.filter((a) => a.worktreeTools === true).map((a) => a.id),
     );
-    if (opts.documentStore) {
-      connectors.useDocuments({
-        store: opts.documentStore,
-        onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
-      });
-    }
     this.#modelProviders = modelProviders;
     this.#gateway = gateway;
+    if (opts.executor !== true) {
+      if (opts.documentStore) {
+        connectors.useDocuments({
+          store: opts.documentStore,
+          onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
+        });
+      } else {
+        const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
+          if (!cred) {
+            connectors.useDocuments(undefined);
+            return;
+          }
+          const store = new CloudDocumentStore({
+            baseUrl: () => this.#gateway.readCredential().then((c) => c?.baseUrl),
+            getToken: () => this.#gateway.readCredential().then((c) => c?.token),
+            ...(opts.documentProjectKey ? { projectKey: opts.documentProjectKey } : {}),
+          });
+          connectors.useDocuments({
+            store,
+            onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
+          });
+        };
+        syncCloudDocs(initialGatewayCredential);
+        this.#unsubGatewayDocs = gateway.onChange((_ev, next) => syncCloudDocs(next));
+      }
+    }
     modelProviders.onChange(() => this.#clients.broadcast(P.NOTIFICATIONS.providersChanged, {}));
     modelProviders.team?.onChange(() => this.#clients.broadcast(P.NOTIFICATIONS.teamChanged, {}));
     modelProviders.team?.onAuthNeeded((ev) =>
@@ -296,6 +321,7 @@ export class Daemon {
       const agentSettings = new settings.AgentSettings(db, options.log);
       const clients = new Clients(options.log ?? silentLogger);
       const gateway = new GatewayCredentialStore(db);
+      const initialGatewayCredential = await gateway.readCredential();
       const waitMs = options.teamAuthWaitTimeoutMs;
       const team = await TeamProvider.load(gateway, {
         ...(options.log ? { log: options.log } : {}),
@@ -323,6 +349,7 @@ export class Daemon {
         providers,
         gateway,
         clients,
+        initialGatewayCredential,
       );
       await d.#plugins.syncExtensions();
       void d.#plugins.ensureBuiltins();
@@ -545,6 +572,7 @@ export class Daemon {
 
   async close(): Promise<void> {
     this.#closing = true;
+    this.#unsubGatewayDocs?.();
     const [terminals, worktreeExec, authCleanup] = [
       this.#terminals.closeAll(),
       this.#worktreeExec.closeAll(),

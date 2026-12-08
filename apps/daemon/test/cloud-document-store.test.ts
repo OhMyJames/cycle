@@ -3,12 +3,18 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { methods } from "@agentclientprotocol/sdk/experimental/v2";
+import * as P from "@cycle/protocol";
 import { CloudDocumentStore } from "../src/cloud-document-store.ts";
+import { DOCUMENTS_SERVER_NAME } from "../src/connectors/documents-mcp.ts";
 import {
   DEFAULT_DOCUMENT_MAX_BYTES,
   DocumentStoreError,
   type DocumentStoreErrorCode,
 } from "../src/documents/store.ts";
+import { Daemon } from "../src/index.ts";
+import { connectClient } from "./client.ts";
+import { fakeAgent } from "./fake-agent.ts";
 
 type FakeDocumentRecord = {
   id: string;
@@ -571,5 +577,208 @@ describe("CloudDocumentStore", () => {
     expect(err.code).toBe("unavailable");
     expect(err.message.toLowerCase()).toContain("network");
     expect(err.message).not.toContain(secretToken);
+  });
+});
+
+type HttpMcpServer = {
+  type: "http";
+  name: string;
+  url: string;
+  headers: { name: string; value: string }[];
+};
+
+const findDocsServer = (record: Record<string, unknown> | undefined): HttpMcpServer | undefined =>
+  ((record?.mcpServers as HttpMcpServer[] | undefined) ?? []).find(
+    (s) => typeof s === "object" && s !== null && s.name === DOCUMENTS_SERVER_NAME,
+  );
+
+const callMcpTool = async (server: HttpMcpServer, name: string, args: Record<string, unknown>) => {
+  const headers = Object.fromEntries(server.headers.map((h) => [h.name, h.value]));
+  const res = await fetch(server.url, {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  expect(res.status).toBe(200);
+  const json = (await res.json()) as {
+    result?: { content?: { type: string; text: string }[]; isError?: boolean };
+  };
+  return {
+    isError: json.result?.isError === true,
+    text: json.result?.content?.[0]?.text ?? "",
+  };
+};
+
+describe("Daemon cloud document store registration", () => {
+  test("does not register store when unauthenticated; registers and opens connector after gateway login, and unregisters on logout", async () => {
+    const token = "cyc_gw_daemon_secret_token_999";
+    const gw = await startFakeGateway({ token, projectKey: "cycle" });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-cloud-docs-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const fake = fakeAgent({}, { mcpHttp: true });
+    const daemon = await Daemon.start({
+      dataDir,
+      agents: [fake.definition],
+      documentProjectKey: "cycle",
+    });
+    cleanups.push(() => daemon.close());
+
+    const c1 = await connectClient(daemon);
+    const capsBefore = c1.init._meta?.[P.META.capabilities] as Record<string, unknown> | undefined;
+    expect(capsBefore?.documents).toBeUndefined();
+
+    await c1.agent.request(methods.agent.session.new, { cwd: dataDir });
+    expect(findDocsServer(fake.log.news[0])).toBeUndefined();
+
+    await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl: gw.baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+
+    const c2 = await connectClient(daemon);
+    const capsAfter = c2.init._meta?.[P.META.capabilities] as Record<string, unknown> | undefined;
+    expect(capsAfter?.documents).toBe(true);
+
+    await c2.agent.request(methods.agent.session.new, { cwd: dataDir });
+    const docsServer = findDocsServer(fake.log.news[1]);
+    expect(docsServer).toBeDefined();
+    expect(JSON.stringify(docsServer)).not.toContain(token);
+
+    const created = await callMcpTool(docsServer as HttpMcpServer, "create_document", {
+      title: "Launch Plan",
+      content: "# Launch\n\nv1",
+    });
+    expect(created.isError).toBe(false);
+    const createdBody = JSON.parse(created.text) as {
+      documentId: string;
+      version: number;
+      title: string;
+    };
+    expect(createdBody).toEqual({
+      documentId: "doc-1",
+      version: 1,
+      title: "Launch Plan",
+    });
+    expect(gw.requests.some((r) => r.authorization === `Bearer ${token}`)).toBe(true);
+
+    const updated = await callMcpTool(docsServer as HttpMcpServer, "update_document", {
+      documentId: createdBody.documentId,
+      content: "# Launch\n\nv2",
+      baseVersion: 1,
+    });
+    expect(updated.isError).toBe(false);
+    expect(JSON.parse(updated.text)).toEqual({
+      documentId: createdBody.documentId,
+      version: 2,
+    });
+
+    const readV1 = await callMcpTool(docsServer as HttpMcpServer, "read_document", {
+      documentId: createdBody.documentId,
+      version: 1,
+    });
+    expect(readV1.isError).toBe(false);
+    expect(JSON.parse(readV1.text)).toEqual({
+      title: "Launch Plan",
+      version: 1,
+      content: "# Launch\n\nv1",
+    });
+
+    await c2.agent.request(P.gatewayClear.name as `_${string}`, {});
+    const reqCountAfterClear = gw.requests.length;
+    const afterLogoutCreate = await callMcpTool(docsServer as HttpMcpServer, "create_document", {
+      title: "After Logout",
+      content: "# Nope",
+    });
+    expect(afterLogoutCreate.isError).toBe(true);
+    expect(afterLogoutCreate.text.toLowerCase()).toContain("not signed in");
+    expect(gw.requests.length).toBe(reqCountAfterClear);
+
+    const c3 = await connectClient(daemon);
+    const capsCleared = c3.init._meta?.[P.META.capabilities] as Record<string, unknown> | undefined;
+    expect(capsCleared?.documents).toBeUndefined();
+    await c3.agent.request(methods.agent.session.new, { cwd: dataDir });
+    expect(findDocsServer(fake.log.news[2])).toBeUndefined();
+  });
+
+  test("executor daemon does not register cloud document store even when gateway credential exists", async () => {
+    const token = "cyc_gw_exec_daemon_token";
+    const gw = await startFakeGateway({ token, projectKey: "cycle" });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-exec-docs-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const fake = fakeAgent({}, { mcpHttp: true });
+    const daemon = await Daemon.start({
+      dataDir,
+      agents: [fake.definition],
+      executor: true,
+      documentProjectKey: "cycle",
+    });
+    cleanups.push(() => daemon.close());
+
+    const c1 = await connectClient(daemon);
+    await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl: gw.baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+
+    const c2 = await connectClient(daemon);
+    const caps = c2.init._meta?.[P.META.capabilities] as Record<string, unknown> | undefined;
+    expect(caps?.documents).toBeUndefined();
+
+    await c2.agent.request(methods.agent.session.new, { cwd: dataDir });
+    expect(findDocsServer(fake.log.news[0])).toBeUndefined();
+    expect(gw.requests.filter((r) => r.pathname.includes("/documents")).length).toBe(0);
+  });
+
+  test("registers cloud document store immediately on startup when gateway credential is already stored", async () => {
+    const token = "cyc_gw_persisted_login_token";
+    const gw = await startFakeGateway({ token, projectKey: "cycle" });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-persisted-docs-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const fake1 = fakeAgent({}, { mcpHttp: true });
+    const firstDaemon = await Daemon.start({
+      dataDir,
+      agents: [fake1.definition],
+      documentProjectKey: "cycle",
+    });
+    const c1 = await connectClient(firstDaemon);
+    await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl: gw.baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+    await firstDaemon.close();
+
+    const fake2 = fakeAgent({}, { mcpHttp: true });
+    const restarted = await Daemon.start({
+      dataDir,
+      agents: [fake2.definition],
+      documentProjectKey: "cycle",
+    });
+    cleanups.push(() => restarted.close());
+
+    const c2 = await connectClient(restarted);
+    const caps = c2.init._meta?.[P.META.capabilities] as Record<string, unknown> | undefined;
+    expect(caps?.documents).toBe(true);
+    await c2.agent.request(methods.agent.session.new, { cwd: dataDir });
+    expect(findDocsServer(fake2.log.news[0])).toBeDefined();
   });
 });
