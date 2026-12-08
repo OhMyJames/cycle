@@ -81,6 +81,8 @@ export type Notice = {
   createdAt: string;
   sessionKind: string | null;
   sessionId: string | null;
+  dismissedAt: string | null;
+  dismissedBy: string | null;
 };
 export type ReviewTask = {
   id: number;
@@ -1052,6 +1054,35 @@ export class SqliteStore {
             runKeys.length <= 16,
           ).all(this.projectKey, ...runKeys, ...(kind ? [kind] : [])) as RawRow[],
         );
+  dismissNotices(
+    target: { ids: readonly number[] } | { kind: "operator" },
+    by: string,
+    at: string = this.#iso(),
+  ): Notice[] {
+    let where: string;
+    let args: SqlArg[];
+    let cacheable = true;
+    if ("kind" in target) {
+      where = "project_key = ? AND dismissed_at IS NULL AND kind = 'operator'";
+      args = [this.projectKey];
+    } else {
+      const ids = [...new Set(target.ids)];
+      if (!ids.length) return [];
+      where = `project_key = ? AND dismissed_at IS NULL AND kind IN ('supervisor', 'operator') AND id IN (${inSql(ids)})`;
+      args = [this.projectKey, ...ids];
+      cacheable = ids.length <= 16;
+    }
+    const rows = this.#q(`SELECT * FROM notices WHERE ${where} ORDER BY id`, cacheable).all(
+      ...args,
+    ) as RawRow[];
+    if (!rows.length) return [];
+    this.#q(`UPDATE notices SET dismissed_at = ?, dismissed_by = ? WHERE ${where}`, cacheable).run(
+      at,
+      by,
+      ...args,
+    );
+    return this.#noticesFrom(rows).map((n) => ({ ...n, dismissedAt: at, dismissedBy: by }));
+  }
   action = (runKey: string, kind: string, data: unknown = {}): number =>
     Number(
       this.#q(
@@ -1142,6 +1173,8 @@ export const MIGRATIONS: readonly string[] = [
     ["idx_plans_project_started", "plans (project_key, started_at, id)"],
     ["idx_plans_project_updated", "plans (project_key, updated_at, id)"],
   ].map(([n, def]) => `CREATE INDEX IF NOT EXISTS ${n} ON ${def}`),
+  "ALTER TABLE notices ADD COLUMN dismissed_at TEXT",
+  "ALTER TABLE notices ADD COLUMN dismissed_by TEXT",
 ];
 
 export const ALLOWED =
