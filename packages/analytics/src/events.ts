@@ -396,7 +396,7 @@ export const EVENTS = {
   diff_wrap_toggled: o({ wrap: z.boolean() }),
   files_found: o({}),
   files_folder_revealed: o({ from: z.enum(["crumb", "found"]) }),
-  doc_opened: o({ from: z.enum(["files"]) }),
+  doc_opened: o({ from: z.enum(["files", "card"]) }),
   doc_comment_sent: o({ intent: z.enum(["ask", "edit"]) }),
   doc_comment_done: o({
     intent: z.enum(["ask", "edit"]),

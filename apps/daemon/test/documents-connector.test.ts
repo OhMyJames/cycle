@@ -316,3 +316,64 @@ test("closing a session revokes its gateway grant and rejects subsequent request
   const afterClose = await mcpCall(docsServer, "tools/list", {});
   expect(afterClose.status).toBe(401);
 });
+
+test("create and update persist document notifications in session log for replay on resume", async () => {
+  const store = new InMemoryDocumentStore();
+  const { daemon, fake } = await start({ mcpHttp: true, documentStore: store });
+  const c1 = await connectClient(daemon);
+  const { sessionId } = await c1.agent.request(methods.agent.session.new, { cwd: dir });
+  const docsServer = findDocsServer(fake.log.news[0]) as HttpMcpServer;
+  expect(docsServer).toBeDefined();
+
+  const created = parseToolJson(
+    await mcpCall(docsServer, "tools/call", {
+      name: "create_document",
+      arguments: { title: "Replay Spec", content: "# v1" },
+    }),
+  );
+  const updated = parseToolJson(
+    await mcpCall(docsServer, "tools/call", {
+      name: "update_document",
+      arguments: {
+        documentId: created.documentId,
+        content: "# v2",
+        baseVersion: 1,
+      },
+    }),
+  );
+  expect(updated.version).toBe(2);
+
+  const c2 = await connectClient(daemon);
+  await c2.agent.request(methods.agent.session.resume, {
+    sessionId,
+    cwd: dir,
+    replayFrom: { type: "start" },
+  });
+  await until(
+    () =>
+      c2.seen.some(
+        (u) => (u.update as { sessionUpdate?: string }).sessionUpdate === "replay_complete",
+      ),
+    "replay_complete after resume",
+  );
+
+  const docUpdates = c2.seen
+    .map((u) => u.update as Record<string, unknown>)
+    .filter((u) => u.sessionUpdate === P.DOCUMENT_CHANGED);
+  expect(docUpdates).toEqual([
+    {
+      sessionUpdate: P.DOCUMENT_CHANGED,
+      documentId: created.documentId as string,
+      title: "Replay Spec",
+      version: 1,
+      kind: "created",
+    },
+    {
+      sessionUpdate: P.DOCUMENT_CHANGED,
+      documentId: created.documentId as string,
+      title: "Replay Spec",
+      version: 2,
+      kind: "updated",
+    },
+  ]);
+});

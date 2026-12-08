@@ -235,7 +235,7 @@ export class Daemon {
         this.#documentStore = opts.documentStore;
         connectors.useDocuments({
           store: opts.documentStore,
-          onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
+          onChange: (ev) => this.#onDocumentChanged(ev),
         });
       } else {
         const cloudStore = new CloudDocumentStore({
@@ -245,7 +245,7 @@ export class Daemon {
         });
         const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {
           store: cloudStore,
-          onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
+          onChange: (ev) => this.#onDocumentChanged(ev),
         };
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
           this.#documentStore = cred ? cloudStore : undefined;
@@ -1495,6 +1495,23 @@ export class Daemon {
       count: prompt.filter((b, i) => b !== expanded[i]).length,
     });
     return expanded;
+  }
+
+  async #onDocumentChanged(ev: P.DocumentChanged): Promise<void> {
+    const s = this.#sessions.get(ev.sessionId);
+    if (s) {
+      await this.#write(s, {
+        kind: "update",
+        data: {
+          sessionUpdate: P.DOCUMENT_CHANGED,
+          documentId: ev.documentId,
+          title: ev.title,
+          version: ev.version,
+          kind: ev.kind,
+        },
+      });
+    }
+    this.#clients.broadcast(P.DOCUMENT_CHANGED, ev);
   }
 
   async #write(s: sess.Session, rec: NewRecord): Promise<boolean> {

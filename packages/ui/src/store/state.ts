@@ -59,6 +59,10 @@ export type BlankConversation = {
   authRequired?: { agentId: string; agentName: string };
 };
 
+export type DocRequest =
+  | { n: number; source?: "file"; locationId: string; sessionId: string; path: string }
+  | { n: number; source: "stored"; locationId: string; documentId: string; version?: number };
+
 export type SessionView = {
   locationId: string;
   sessionId: string;
@@ -106,7 +110,7 @@ export type AppState = {
   preferences: PreferencesState | undefined;
   terminals: Record<string, TerminalTab[]>;
   focusRequests: number;
-  docRequest?: { n: number; locationId: string; sessionId: string; path: string };
+  docRequest?: DocRequest;
   locatePermission: { locationId: string; sessionId: string } | undefined;
   composerFocus: number;
 };

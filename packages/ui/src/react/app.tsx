@@ -828,7 +828,7 @@ function AppWindow() {
             />
           </Place>
         ) : null}
-        {place.id === "doc" ? (
+        {place.id === "doc" && place.source !== "stored" ? (
           <Place id="doc" active>
             <DocPage
               locationId={place.locationId}

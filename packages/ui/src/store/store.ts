@@ -358,6 +358,16 @@ export class AppStore extends StoreBase {
 
   requestDoc = (locationId: string, sessionId: string, path: string): void =>
     this.set(() => ({ docRequest: { n: ++this.#docRequests, locationId, sessionId, path } }));
+  requestStoredDoc = (locationId: string, documentId: string, version?: number): void =>
+    this.set(() => ({
+      docRequest: {
+        n: ++this.#docRequests,
+        source: "stored",
+        locationId,
+        documentId,
+        ...(version !== undefined ? { version } : {}),
+      },
+    }));
 
   findLoopSessionLocation = (sid: string): string | undefined =>
     Object.entries(this.getState().sessions).find(([, list]) =>
