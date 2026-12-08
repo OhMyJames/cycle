@@ -236,9 +236,7 @@ export class Runtime {
         daemonUpdate: (st) => this.emit(drainingEvent(locationId, st)),
         pluginsChanged: (agentId) => this.emit({ type: "plugins", locationId, agentId }),
         planUsage: (agent, usage) => this.emit({ type: "plan-usage", locationId, agent, usage }),
-        docChanged: (d) => {
-          if ("sessionId" in d) this.emit({ type: "doc-changed", locationId, ...d });
-        },
+        docChanged: (d) => this.emit({ type: "doc-changed", locationId, ...d }),
         terminalsChanged: (sessionId, terminals) =>
           this.emit({ type: "terminals", locationId, sessionId, terminals }),
         terminalOutput: (o) => this.emit({ type: "terminal-output", locationId, ...o }),

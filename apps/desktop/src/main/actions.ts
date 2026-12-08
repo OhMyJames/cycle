@@ -242,6 +242,12 @@ export class LocationActions {
     sid: string,
     c: { path: string; version: string; anchor: UI.DocAnchor; intent: UI.DocIntent; text: string },
   ) => withDocReason(() => this.#c(id).docComment({ sessionId: sid, ...c }));
+  docReadStored = (id: string, documentId: string, version?: number) =>
+    withDocReason(() =>
+      this.#c(id).docRead({ documentId, ...(version !== undefined ? { version } : {}) }),
+    );
+  docCommentStored = (id: string, c: UI.StoredDocCommentInput) =>
+    withDocReason(() => this.#c(id).docComment(c));
   readDocument = (id: string, documentId: string, version?: number) =>
     withDocReason(() => this.#c(id).readDocument(documentId, version));
   listDocuments = (id: string, projectKey: string) =>

@@ -116,7 +116,7 @@ test("project tabs include documents in keyboard order and only appear when a pr
   expect(up(docsView)).toBeUndefined();
 });
 
-test("stored document view renders Markdown safely without raw HTML, unsafe links, or comment UI", () => {
+test("stored document view renders Markdown safely without raw HTML or unsafe links, with annotation rail and version switcher", () => {
   const markdown = [
     "# Release Notes",
     "",
@@ -168,9 +168,9 @@ test("stored document view renders Markdown safely without raw HTML, unsafe link
   expect(html).toContain("<span>Bad JS</span>");
   expect(html).toContain("<span>Bad Data</span>");
 
-  // Stored document view hides comment affordances and renders version switcher.
-  expect(html).not.toContain('data-slot="doc-rail"');
-  expect(html).not.toContain('data-slot="doc-counts"');
+  // Stored document view renders annotation rail, counts, and version switcher.
+  expect(html).toContain('data-slot="doc-rail"');
+  expect(html).toContain('data-slot="doc-counts"');
   expect(html).toContain('data-slot="doc-version-switcher"');
   expect(html).toContain("v2");
 

@@ -317,6 +317,19 @@ export const fakeBridge = (
       threads: [],
     })),
     docComment: record("docComment", async () => ({ commentId: "c1" })),
+    docReadStored: record(
+      "docReadStored",
+      async (_e: string, documentId: string, version?: number) => ({
+        path: `${documentId}.md`,
+        text: "",
+        version: String(version ?? 1),
+        threads: [],
+        documentId,
+        documentVersion: version ?? 1,
+        latestVersion: version ?? 1,
+      }),
+    ),
+    docCommentStored: record("docCommentStored", async () => ({ commentId: "c1" })),
     readDocument: record(
       "readDocument",
       async (_e: string, documentId: string, version?: number) => ({

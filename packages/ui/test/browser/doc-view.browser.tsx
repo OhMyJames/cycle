@@ -309,3 +309,89 @@ test("the end of the agent's turn on a comment reads the document again, and is 
   );
   expect(app.tracked()).toContainEqual(["doc_comment_done", { intent: "edit", outcome: "edited" }]);
 });
+
+test("stored cloud document enables selection, composer, thread rail, preserves input on failure, and shows disabled reasons", async () => {
+  let failNext: Error | undefined = new Error("[unavailable] Cloud store unreachable");
+  const app = await openSession([], {
+    fake: {
+      capabilities: {
+        queue: true,
+        files: true,
+        folders: true,
+        fs: true,
+        docs: true,
+      },
+    },
+    configure: (script) => {
+      script.bridge.readDocument = async (_e, documentId, version) => ({
+        documentId,
+        title: "Plan",
+        path: "docs/plan.md",
+        version: version ?? 2,
+        latestVersion: 2,
+        content: SOURCE,
+        updatedAt: "2026-12-08T10:00:00.000Z",
+        versions: [
+          { version: 1, createdAt: "2026-12-07T09:00:00.000Z" },
+          { version: 2, createdAt: "2026-12-08T10:00:00.000Z" },
+        ],
+      });
+      script.bridge.docReadStored = async (_e, documentId, version) => {
+        script.calls.push(["docReadStored", documentId, version]);
+        return {
+          path: "docs/plan.md",
+          text: SOURCE,
+          version: String(version ?? 2),
+          threads: [THREAD],
+          documentId,
+          documentVersion: version ?? 2,
+          latestVersion: 2,
+        };
+      };
+      script.bridge.docCommentStored = async (_e, comment) => {
+        script.calls.push(["docCommentStored", comment]);
+        if (failNext !== undefined) throw failNext;
+        return { commentId: "c-cloud" };
+      };
+    },
+  });
+
+  await act(async () => {
+    app.store.requestStoredDoc("local", "doc-1", 2);
+  });
+  await waitFor(() => expect(document.querySelector('[data-slot="doc-page"]')).not.toBeNull());
+  expect(await screen.findByText("1 open, 0 resolved")).toBeDefined();
+
+  // Select text, open composer, submit while store is unavailable: error is shown and input is preserved.
+  select("Second paragraph");
+  await app.user.click(await screen.findByRole("button", { name: "Ask" }));
+  const box = (await screen.findByRole("textbox", {
+    name: "Ask about this text",
+  })) as HTMLTextAreaElement;
+  await app.user.type(box, "Keep this draft{Enter}");
+  expect(
+    await screen.findByText("Document storage is unavailable right now. Try again later."),
+  ).toBeDefined();
+  expect(box.value).toBe("Keep this draft");
+
+  // Retry succeeds and clears/closes the composer.
+  failNext = undefined;
+  await app.user.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() =>
+    expect(screen.queryByRole("textbox", { name: "Ask about this text" })).toBeNull(),
+  );
+  expect(app.tracked()).toContainEqual(["doc_comment_sent", { intent: "ask" }]);
+
+  // When signed out (app open without account), selection toolbar is disabled and the rail explains why.
+  await act(() =>
+    app.script.emit({
+      type: "account",
+      account: { state: "signed-out", open: true, signingIn: false },
+    }),
+  );
+  expect(await screen.findByText("Sign in to comment")).toBeDefined();
+  expect(screen.getByText("Sign in to Cycle Cloud to comment on this document.")).toBeDefined();
+  select("Second paragraph");
+  await new Promise((r) => setTimeout(r, 320));
+  expect(screen.queryByRole("button", { name: "Ask" })).toBeNull();
+});

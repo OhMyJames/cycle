@@ -5,19 +5,28 @@ import { Textarea } from "@ui-sdk/react/textarea";
 import {
   type CSSProperties,
   type FormEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import type { DocAnchor, DocIntent, DocRead, DocThread, DocumentReadResult } from "../api.ts";
+import type {
+  AccountStatus,
+  DocAnchor,
+  DocIntent,
+  DocRead,
+  DocThread,
+  DocumentReadResult,
+} from "../api.ts";
 import { alignText } from "../doc/align.ts";
 import { anchorOf, rangeOf, type SelectionRefusal } from "../doc/selection.ts";
 import { byPlace } from "../doc/sort.ts";
 import { type DocStage, stageOf } from "../doc/stage.ts";
+import type { Translator } from "../i18n.ts";
 import type { Item } from "../model/index.ts";
-import { docKey, viewKey } from "../store/state.ts";
+import { docKey, storedDocKey, viewKey } from "../store/state.ts";
 import { DocMarkdown } from "./doc-markdown.tsx";
 import { useI18n } from "./i18n.tsx";
 import { CheckIcon, ChevronDownIcon, ChevronLeftIcon } from "./icons.tsx";
@@ -44,6 +53,64 @@ const refusalOf = (error: unknown): { reason: string | undefined; detail: string
   return found === null
     ? { reason: undefined, detail: message }
     : { reason: found[1], detail: found[2] ?? "" };
+};
+
+export type StoredDocCommentDisabledReason = "signed_out" | "store_unavailable";
+
+export const storedDocCommentAvailability = (input: {
+  accountState: AccountStatus["state"] | undefined;
+  locationConnected: boolean;
+  docsSupported: boolean;
+  threadLoadReason?: string | undefined;
+}): StoredDocCommentDisabledReason | undefined => {
+  if (
+    input.accountState === "signed-out" ||
+    input.accountState === "reauth" ||
+    input.threadLoadReason === "unauthenticated"
+  ) {
+    return "signed_out";
+  }
+  if (
+    !input.locationConnected ||
+    !input.docsSupported ||
+    input.threadLoadReason === "not_configured" ||
+    input.threadLoadReason === "unavailable" ||
+    input.threadLoadReason === "forbidden"
+  ) {
+    return "store_unavailable";
+  }
+  return undefined;
+};
+
+export const commentErrorMessage = (error: unknown, translator: Translator): string => {
+  const { t } = translator;
+  const why = refusalOf(error);
+  switch (why.reason) {
+    case "unauthenticated":
+      return t("docs.commentSignedOut");
+    case "not_configured":
+    case "unavailable":
+      return t("docs.commentStoreUnavailable");
+    case "forbidden":
+      return t("docs.commentForbidden");
+    case "no_session":
+      return t("docs.commentNoSession");
+    case "stale":
+      return t("docs.stale");
+    default:
+      return why.detail ? `${t("docs.sendFailed")}: ${why.detail}` : t("docs.sendFailed");
+  }
+};
+
+export const submitCommentDraft = async (
+  rawText: string,
+  send: (trimmed: string) => Promise<string | undefined>,
+): Promise<{ ok: boolean; text: string; problem: string | undefined }> => {
+  const said = rawText.trim();
+  if (said === "") return { ok: false, text: rawText, problem: undefined };
+  const problem = await send(said);
+  if (problem !== undefined) return { ok: false, text: rawText, problem };
+  return { ok: true, text: "", problem: undefined };
 };
 
 const paint = (name: string, ranges: readonly Range[]): (() => void) => {
@@ -74,6 +141,11 @@ const titleOf = (doc: DocRead): string => {
 type StoredLoad =
   | { state: "loading" }
   | { state: "ok"; doc: DocumentReadResult }
+  | { state: "error"; reason: string | undefined; detail: string };
+
+type StoredThreadsLoad =
+  | { state: "loading" }
+  | { state: "ok"; threads: DocThread[] }
   | { state: "error"; reason: string | undefined; detail: string };
 
 const useEscapeToClose = (onClose: () => void) => {
@@ -109,19 +181,33 @@ export function StoredDocPage({
   onVersionChange?: ((version: number) => void) | undefined;
   onClose: () => void;
 }) {
-  const { t } = useI18n();
+  const translator = useI18n();
+  const { t } = translator;
   const store = useAppStore();
   const [selectedVersion, setSelectedVersion] = useState<number | undefined>(version);
   const [load, setLoad] = useState<StoredLoad>({ state: "loading" });
+  const [threadsLoad, setThreadsLoad] = useState<StoredThreadsLoad>({ state: "loading" });
   const [round, setRound] = useState(0);
+  const accountState = useAppState((s) => s.account?.state);
+  const locStatus = useAppState((s) => s.status[locationId]);
+  const changed = useAppState((s) => s.docChanges[storedDocKey(locationId, documentId)]);
+  const selectedLocation = useAppState((s) => s.selectedLocation);
+  const selectedSession = useAppState((s) => s.selectedSession);
+  const activeSessionId = selectedLocation === locationId ? selectedSession : undefined;
+  const conversation = useAppState((s) =>
+    activeSessionId !== undefined
+      ? s.views[viewKey(locationId, activeSessionId)]?.conversation
+      : undefined,
+  );
 
   useEffect(() => {
     setSelectedVersion(version);
   }, [version]);
 
   const reading = useRef(0);
+  const asked = `${round}:${changed?.at ?? 0}`;
   useEffect(() => {
-    void round;
+    void asked;
     const serial = ++reading.current;
     setLoad((prev) =>
       prev.state === "ok" && prev.doc.documentId === documentId ? prev : { state: "loading" },
@@ -134,7 +220,25 @@ export function StoredDocPage({
         if (reading.current === serial) setLoad({ state: "error", ...refusalOf(error) });
       },
     );
-  }, [store, locationId, documentId, selectedVersion, round]);
+    store.docReadStored(locationId, documentId, selectedVersion).then(
+      (res) => {
+        if (reading.current === serial) setThreadsLoad({ state: "ok", threads: res.threads });
+      },
+      (error: unknown) => {
+        if (reading.current === serial) setThreadsLoad({ state: "error", ...refusalOf(error) });
+      },
+    );
+  }, [store, locationId, documentId, selectedVersion, asked]);
+
+  const counted = useRef<number | undefined>(undefined);
+  const intents = useRef(new Map<string, DocIntent>());
+  useEffect(() => {
+    const done = changed?.comment;
+    if (changed === undefined || done === undefined || counted.current === changed.at) return;
+    counted.current = changed.at;
+    const intent = intents.current.get(done.commentId);
+    if (intent !== undefined) store.track("doc_comment_done", { intent, outcome: done.outcome });
+  }, [changed, store]);
 
   useEscapeToClose(onClose);
 
@@ -145,6 +249,65 @@ export function StoredDocPage({
   };
 
   const doc = load.state === "ok" ? load.doc : undefined;
+  const disabledReason = storedDocCommentAvailability({
+    accountState,
+    locationConnected: locStatus === undefined ? true : locStatus.state === "connected",
+    docsSupported:
+      locStatus?.capabilities === undefined ? true : locStatus.capabilities.docs === true,
+    threadLoadReason: threadsLoad.state === "error" ? threadsLoad.reason : undefined,
+  });
+
+  const sendComment = useCallback(
+    async (
+      anchor: DocAnchor,
+      intent: DocIntent,
+      text: string,
+      threadId?: string,
+    ): Promise<string | undefined> => {
+      if (doc === undefined) return t("docs.commentStoreUnavailable");
+      try {
+        const { commentId } = await store.docCommentStored(locationId, {
+          documentId: doc.documentId,
+          version: doc.version,
+          ...(activeSessionId !== undefined ? { sessionId: activeSessionId } : {}),
+          ...(threadId !== undefined ? { threadId } : {}),
+          anchor,
+          intent,
+          text,
+        });
+        store.track("doc_comment_sent", { intent });
+        intents.current.set(threadId ?? commentId, intent);
+        setRound((n) => n + 1);
+        return undefined;
+      } catch (error) {
+        return commentErrorMessage(error, translator);
+      }
+    },
+    [store, locationId, doc, activeSessionId, t, translator],
+  );
+
+  const onSend = useCallback(
+    (target: Draft, intent: DocIntent, text: string) => sendComment(target.anchor, intent, text),
+    [sendComment],
+  );
+
+  const onReply = useCallback(
+    (thread: DocThread, intent: DocIntent, text: string) =>
+      sendComment(
+        {
+          startLine: thread.anchor.startLine,
+          startColumn: thread.anchor.startColumn,
+          endLine: thread.anchor.endLine,
+          endColumn: thread.anchor.endColumn,
+          quote: thread.anchor.quote,
+        },
+        intent,
+        text,
+        thread.id,
+      ),
+    [sendComment],
+  );
+
   const retry = () => setRound((n) => n + 1);
   return (
     <>
@@ -165,7 +328,16 @@ export function StoredDocPage({
       </ShellTitle>
       <div data-slot="doc-page">
         {doc !== undefined ? (
-          <StoredDocPaper doc={doc} onSelectVersion={selectVersion} />
+          <StoredDocPaper
+            doc={doc}
+            threads={threadsLoad.state === "ok" ? threadsLoad.threads : []}
+            disabledReason={disabledReason}
+            items={conversation?.items}
+            busy={conversation !== undefined && conversation.status !== "idle"}
+            onSelectVersion={selectVersion}
+            onSend={disabledReason === undefined ? onSend : undefined}
+            onReply={disabledReason === undefined ? onReply : undefined}
+          />
         ) : load.state === "error" ? (
           <StoredDocFailure reason={load.reason} detail={load.detail} onRetry={retry} />
         ) : (
@@ -222,10 +394,26 @@ function StoredDocFailure({
 
 export function StoredDocPaper({
   doc,
+  threads = [],
+  disabledReason,
+  items,
+  busy = false,
   onSelectVersion,
+  onSend,
+  onReply,
 }: {
   doc: DocumentReadResult;
+  threads?: readonly DocThread[];
+  disabledReason?: StoredDocCommentDisabledReason | undefined;
+  items?: readonly Item[] | undefined;
+  busy?: boolean;
   onSelectVersion: (version: number) => void;
+  onSend?:
+    | ((target: Draft, intent: DocIntent, text: string) => Promise<string | undefined>)
+    | undefined;
+  onReply?:
+    | ((thread: DocThread, intent: DocIntent, text: string) => Promise<string | undefined>)
+    | undefined;
 }) {
   const { t } = useI18n();
   const versions = useMemo(() => {
@@ -242,46 +430,59 @@ export function StoredDocPaper({
       ? t("documents.versionLatest", { version: doc.version })
       : t("documents.version", { version: doc.version });
 
+  const open = threads.filter((x) => !x.resolved).length;
+
   return (
-    <div data-slot="doc-layout" data-variant="stored">
-      <section data-slot="doc-paper" aria-label={doc.title}>
-        <header data-slot="doc-paper-head">
+    <DocAnnotatedLayout
+      variant="stored"
+      ariaLabel={doc.title}
+      text={doc.content}
+      threads={threads}
+      disabledReason={disabledReason}
+      items={items}
+      busy={busy}
+      onSend={disabledReason === undefined ? onSend : undefined}
+      onReply={disabledReason === undefined ? onReply : undefined}
+      header={
+        <>
           <PathLabel path={doc.path} />
-          <div data-slot="doc-version-switcher">
-            <Menu>
-              <MenuTrigger
-                data-variant="outline"
-                data-kind="doc-version"
-                aria-label={t("documents.selectVersion")}
-              >
-                <span>{currentLabel}</span>
-                <ChevronDownIcon size={12} />
-              </MenuTrigger>
-              <MenuContent>
-                <MenuRadioGroup
-                  value={String(doc.version)}
-                  onValueChange={(next) => {
-                    const parsed = Number.parseInt(next, 10);
-                    if (Number.isInteger(parsed) && parsed > 0) onSelectVersion(parsed);
-                  }}
+          <div data-slot="doc-paper-head-meta">
+            <p data-slot="doc-counts">
+              {t("docs.counts", { open, resolved: threads.length - open })}
+            </p>
+            <div data-slot="doc-version-switcher">
+              <Menu>
+                <MenuTrigger
+                  data-variant="outline"
+                  data-kind="doc-version"
+                  aria-label={t("documents.selectVersion")}
                 >
-                  {versions.map((v) => (
-                    <MenuRadioItem key={v} value={String(v)}>
-                      {v === doc.latestVersion
-                        ? t("documents.versionLatest", { version: v })
-                        : t("documents.version", { version: v })}
-                    </MenuRadioItem>
-                  ))}
-                </MenuRadioGroup>
-              </MenuContent>
-            </Menu>
+                  <span>{currentLabel}</span>
+                  <ChevronDownIcon size={12} />
+                </MenuTrigger>
+                <MenuContent>
+                  <MenuRadioGroup
+                    value={String(doc.version)}
+                    onValueChange={(next) => {
+                      const parsed = Number.parseInt(next, 10);
+                      if (Number.isInteger(parsed) && parsed > 0) onSelectVersion(parsed);
+                    }}
+                  >
+                    {versions.map((v) => (
+                      <MenuRadioItem key={v} value={String(v)}>
+                        {v === doc.latestVersion
+                          ? t("documents.versionLatest", { version: v })
+                          : t("documents.version", { version: v })}
+                      </MenuRadioItem>
+                    ))}
+                  </MenuRadioGroup>
+                </MenuContent>
+              </Menu>
+            </div>
           </div>
-        </header>
-        <div data-slot="doc-text">
-          <DocMarkdown source={doc.content} />
-        </div>
-      </section>
-    </div>
+        </>
+      }
+    />
   );
 }
 
@@ -416,8 +617,79 @@ function DocBody({
   busy: boolean;
   onSent: (commentId: string, intent: DocIntent) => void;
 }) {
-  const { t } = useI18n();
+  const translator = useI18n();
+  const { t } = translator;
   const store = useAppStore();
+  const open = doc.threads.filter((x) => !x.resolved).length;
+
+  const send = useCallback(
+    async (target: Draft, intent: DocIntent, text: string): Promise<string | undefined> => {
+      try {
+        const { commentId } = await store.docComment(locationId, sessionId, {
+          path: doc.path,
+          version: doc.version,
+          anchor: target.anchor,
+          intent,
+          text,
+        });
+        store.track("doc_comment_sent", { intent });
+        onSent(commentId, intent);
+        return undefined;
+      } catch (error) {
+        return commentErrorMessage(error, translator);
+      }
+    },
+    [store, locationId, sessionId, doc.path, doc.version, onSent, translator],
+  );
+
+  return (
+    <DocAnnotatedLayout
+      ariaLabel={titleOf(doc)}
+      text={doc.text}
+      threads={doc.threads}
+      items={items}
+      busy={busy}
+      onSend={send}
+      header={
+        <>
+          <PathLabel path={doc.path} />
+          <p data-slot="doc-counts">
+            {t("docs.counts", { open, resolved: doc.threads.length - open })}
+          </p>
+        </>
+      }
+    />
+  );
+}
+
+function DocAnnotatedLayout({
+  variant,
+  ariaLabel,
+  text,
+  threads: rawThreads,
+  disabledReason,
+  items,
+  busy,
+  header,
+  onSend,
+  onReply,
+}: {
+  variant?: "stored" | undefined;
+  ariaLabel: string;
+  text: string;
+  threads: readonly DocThread[];
+  disabledReason?: StoredDocCommentDisabledReason | undefined;
+  items: readonly Item[] | undefined;
+  busy: boolean;
+  header: ReactNode;
+  onSend?:
+    | ((target: Draft, intent: DocIntent, text: string) => Promise<string | undefined>)
+    | undefined;
+  onReply?:
+    | ((thread: DocThread, intent: DocIntent, text: string) => Promise<string | undefined>)
+    | undefined;
+}) {
+  const { t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
   const paper = useRef<HTMLElement>(null);
   const rail = useRef<HTMLElement>(null);
@@ -426,10 +698,17 @@ function DocBody({
   const [refusal, setRefusal] = useState<SelectionRefusal | undefined>();
   const [active, setActive] = useState<string | undefined>();
   const ranges = useRef(new Map<string, Range>());
-  const threads = useMemo(() => byPlace(doc.threads), [doc.threads]);
+  const threads = useMemo(() => byPlace(rawThreads), [rawThreads]);
 
+  const canComment = disabledReason === undefined && onSend !== undefined;
   const boxOpen = box !== undefined;
   useEffect(() => {
+    if (!canComment) {
+      setDraft(undefined);
+      setBox(undefined);
+      setRefusal(undefined);
+      return;
+    }
     if (boxOpen) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const settle = () => {
@@ -438,7 +717,7 @@ function DocBody({
       if (selection === null || el === null || selection.rangeCount === 0) return;
       const range = selection.getRangeAt(0);
       if (range.collapsed || !el.contains(range.commonAncestorContainer)) return;
-      const answer = anchorOf(el, doc.text, alignText(el, doc.text), range);
+      const answer = anchorOf(el, text, alignText(el, text), range);
       if (!answer.ok) {
         setRefusal(answer.reason === "empty" ? undefined : answer.reason);
         return;
@@ -465,7 +744,7 @@ function DocBody({
       clearTimeout(timer);
       document.removeEventListener("selectionchange", onChange);
     };
-  }, [boxOpen, doc.text]);
+  }, [canComment, boxOpen, text]);
 
   const marked = box?.draft ?? draft;
   useEffect(
@@ -476,14 +755,14 @@ function DocBody({
   useEffect(() => {
     const el = root.current;
     if (el === null) return;
-    const maps = alignText(el, doc.text);
+    const maps = alignText(el, text);
     const open: Range[] = [];
     const resolved: Range[] = [];
     const current: Range[] = [];
     const found = new Map<string, Range>();
-    for (const thread of doc.threads) {
+    for (const thread of rawThreads) {
       if (thread.anchor.lost) continue;
-      const range = rangeOf(el, doc.text, maps, thread.anchor);
+      const range = rangeOf(el, text, maps, thread.anchor);
       if (range === undefined) continue;
       found.set(thread.id, range);
       (thread.id === active ? current : thread.resolved ? resolved : open).push(range);
@@ -497,7 +776,7 @@ function DocBody({
     return () => {
       for (const u of undo) u();
     };
-  }, [doc.text, doc.threads, active]);
+  }, [text, rawThreads, active]);
 
   useEffect(() => {
     const el = root.current;
@@ -527,48 +806,31 @@ function DocBody({
       ?.startContainer.parentElement?.scrollIntoView({ block: "center" });
   };
 
-  const open = doc.threads.filter((x) => !x.resolved).length;
   const lastUser = items === undefined ? -1 : items.findLastIndex((i) => i.kind === "user");
   const stage: DocStage | undefined =
     busy && items !== undefined ? stageOf(items, lastUser) : undefined;
 
-  const send = useCallback(
-    async (target: Draft, intent: DocIntent, text: string): Promise<string | undefined> => {
-      try {
-        const { commentId } = await store.docComment(locationId, sessionId, {
-          path: doc.path,
-          version: doc.version,
-          anchor: target.anchor,
-          intent,
-          text,
-        });
-        store.track("doc_comment_sent", { intent });
-        window.getSelection()?.removeAllRanges();
-        setBox(undefined);
-        setDraft(undefined);
-        onSent(commentId, intent);
-        return undefined;
-      } catch (error) {
-        const why = refusalOf(error);
-        return why.reason === "stale" ? t("docs.stale") : `${t("docs.sendFailed")}: ${why.detail}`;
-      }
+  const handleSend = useCallback(
+    async (target: Draft, intent: DocIntent, value: string): Promise<string | undefined> => {
+      if (onSend === undefined) return t("docs.commentStoreUnavailable");
+      const problem = await onSend(target, intent, value);
+      if (problem !== undefined) return problem;
+      window.getSelection()?.removeAllRanges();
+      setBox(undefined);
+      setDraft(undefined);
+      return undefined;
     },
-    [store, locationId, sessionId, doc.path, doc.version, onSent, t],
+    [onSend, t],
   );
 
   return (
-    <div data-slot="doc-layout">
-      <section data-slot="doc-paper" ref={paper} aria-label={titleOf(doc)}>
-        <header data-slot="doc-paper-head">
-          <PathLabel path={doc.path} />
-          <p data-slot="doc-counts">
-            {t("docs.counts", { open, resolved: doc.threads.length - open })}
-          </p>
-        </header>
+    <div data-slot="doc-layout" data-variant={variant}>
+      <section data-slot="doc-paper" ref={paper} aria-label={ariaLabel}>
+        <header data-slot="doc-paper-head">{header}</header>
         <div data-slot="doc-text">
-          <DocMarkdown source={doc.text} root={root} />
+          <DocMarkdown source={text} root={root} />
         </div>
-        {draft !== undefined && box === undefined ? (
+        {canComment && draft !== undefined && box === undefined ? (
           <div data-slot="doc-toolbar" style={placeOf(draft)}>
             <Button
               data-variant="outline"
@@ -586,33 +848,52 @@ function DocBody({
             </Button>
           </div>
         ) : null}
-        {box !== undefined ? (
+        {canComment && box !== undefined ? (
           <CommentBox
             key={`${box.draft.anchor.startLine}:${box.draft.anchor.startColumn}:${box.intent}`}
             draft={box.draft}
             intent={box.intent}
-            onSend={(text) => send(box.draft, box.intent, text)}
+            onSend={(value) => handleSend(box.draft, box.intent, value)}
             onCancel={() => {
               setBox(undefined);
               setDraft(undefined);
             }}
           />
         ) : null}
-        {refusal !== undefined ? (
+        {canComment && refusal !== undefined ? (
           <p data-slot="doc-hint" role="status">
             {t(refusal === "across" ? "docs.selectionAcross" : "docs.selectionCode")}
           </p>
         ) : null}
       </section>
       <aside data-slot="doc-rail" ref={rail} aria-label={t("docs.title")}>
-        {threads.length === 0 ? (
+        {disabledReason !== undefined ? (
           <StateBlock
-            tone="empty"
+            tone={disabledReason === "signed_out" ? "empty" : "away"}
             size="inline"
             align="start"
-            title={t("docs.empty")}
-            body={t("docs.emptyBody")}
+            title={t(
+              disabledReason === "signed_out"
+                ? "docs.commentSignedOutTitle"
+                : "docs.commentStoreUnavailableTitle",
+            )}
+            body={t(
+              disabledReason === "signed_out"
+                ? "docs.commentSignedOut"
+                : "docs.commentStoreUnavailable",
+            )}
           />
+        ) : null}
+        {threads.length === 0 ? (
+          disabledReason === undefined ? (
+            <StateBlock
+              tone="empty"
+              size="inline"
+              align="start"
+              title={t("docs.empty")}
+              body={t("docs.emptyBody")}
+            />
+          ) : null
         ) : (
           threads.map((thread) => (
             <Thread
@@ -625,6 +906,11 @@ function DocBody({
                   : undefined
               }
               onShow={() => showThread(thread)}
+              onReply={
+                disabledReason === undefined && onReply !== undefined
+                  ? (intent, value) => onReply(thread, intent, value)
+                  : undefined
+              }
             />
           ))
         )}
@@ -653,10 +939,11 @@ function CommentBox({
 
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
-    const said = text.trim();
-    if (said === "" || busy) return;
+    if (text.trim() === "" || busy) return;
     setBusy(true);
-    setProblem(await onSend(said));
+    const result = await submitCommentDraft(text, onSend);
+    setText(result.text);
+    setProblem(result.problem);
     setBusy(false);
   };
 
@@ -699,18 +986,108 @@ function CommentBox({
   );
 }
 
+function ReplyBox({
+  initialIntent,
+  onSend,
+  onCancel,
+}: {
+  initialIntent: DocIntent;
+  onSend: (intent: DocIntent, text: string) => Promise<string | undefined>;
+  onCancel: () => void;
+}) {
+  const { t } = useI18n();
+  const [intent, setIntent] = useState<DocIntent>(initialIntent);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | undefined>();
+  const field = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => field.current?.focus(), []);
+
+  const submit = async (event?: FormEvent) => {
+    event?.preventDefault();
+    if (text.trim() === "" || busy) return;
+    setBusy(true);
+    const result = await submitCommentDraft(text, (said) => onSend(intent, said));
+    setText(result.text);
+    setProblem(result.problem);
+    setBusy(false);
+    if (result.ok) onCancel();
+  };
+
+  const label = t("docs.replyPlaceholder");
+  return (
+    <form data-slot="doc-reply-box" data-intent={intent} onSubmit={submit}>
+      <fieldset data-slot="doc-reply-intents" aria-label={t("docs.reply")}>
+        <Button
+          type="button"
+          data-variant={intent === "ask" ? "outline" : "ghost"}
+          aria-pressed={intent === "ask"}
+          disabled={busy}
+          onClick={() => setIntent("ask")}
+        >
+          {t("docs.ask")}
+        </Button>
+        <Button
+          type="button"
+          data-variant={intent === "edit" ? "outline" : "ghost"}
+          aria-pressed={intent === "edit"}
+          disabled={busy}
+          onClick={() => setIntent("edit")}
+        >
+          {t("docs.edit")}
+        </Button>
+      </fieldset>
+      <Textarea
+        ref={field}
+        value={text}
+        rows={2}
+        aria-label={label}
+        placeholder={label}
+        disabled={busy}
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => {
+          if (isComposing(event)) return;
+          if (event.key === "Escape") {
+            event.preventDefault();
+            onCancel();
+          } else if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            void submit();
+          }
+        }}
+      />
+      {problem !== undefined ? (
+        <p data-slot="doc-problem" role="alert">
+          {problem}
+        </p>
+      ) : null}
+      <div data-slot="doc-box-actions">
+        <Button type="button" data-variant="ghost" onClick={onCancel}>
+          {t("docs.cancel")}
+        </Button>
+        <Button type="submit" data-variant="solid" disabled={busy || text.trim() === ""}>
+          {t("docs.send")}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 function Thread({
   thread,
   active,
   stage,
   onShow,
+  onReply,
 }: {
   thread: DocThread;
   active: boolean;
   stage: DocStage | undefined;
   onShow: () => void;
+  onReply?: ((intent: DocIntent, text: string) => Promise<string | undefined>) | undefined;
 }) {
   const { t } = useI18n();
+  const [replying, setReplying] = useState(false);
   const first = thread.comments[0];
   return (
     <article
@@ -749,6 +1126,24 @@ function Thread({
           <CheckIcon size={12} aria-hidden="true" />
           {first?.intent === "edit" ? t("docs.changedAndResolved") : t("docs.resolved")}
         </p>
+      ) : null}
+      {onReply !== undefined ? (
+        replying ? (
+          <ReplyBox
+            initialIntent={first?.intent ?? "ask"}
+            onSend={onReply}
+            onCancel={() => setReplying(false)}
+          />
+        ) : (
+          <Button
+            type="button"
+            data-variant="ghost"
+            data-slot="doc-reply-trigger"
+            onClick={() => setReplying(true)}
+          >
+            {t("docs.reply")}
+          </Button>
+        )
       ) : null}
     </article>
   );
