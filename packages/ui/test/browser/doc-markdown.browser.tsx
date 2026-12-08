@@ -68,6 +68,29 @@ test("it keeps the rules of a reply: no raw HTML, no image fetched, only some li
   expect(container.textContent).not.toContain("[blocked]");
 });
 
+test("displays raw HTML as literal text and allows only http and https links", () => {
+  const md = [
+    'Inline <b>raw</b> and <img src="https://evil.example/a.png" onerror="window.__xss=1"> here.',
+    "",
+    '<div data-raw="1">block html</div>',
+    "",
+    "Links: [http](http://example.com/a), [https](https://example.com/b), [mail](mailto:a@example.com), [js](javascript:alert(1)), [data](data:text/html,hi).",
+  ].join("\n");
+  const { container } = render(<DocMarkdown source={md} />);
+  expect(container.querySelector("b")).toBeNull();
+  expect(container.querySelector("img")).toBeNull();
+  expect(container.querySelector("[data-raw]")).toBeNull();
+  expect((globalThis as { __xss?: number }).__xss).toBeUndefined();
+  expect(container.textContent).toContain("<b>raw</b>");
+  expect(container.textContent).toContain('<div data-raw="1">block html</div>');
+
+  const hrefs = [...container.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+  expect(hrefs).toEqual(["http://example.com/a", "https://example.com/b"]);
+  expect(container.textContent).toContain("mail");
+  expect(container.textContent).toContain("js");
+  expect(container.textContent).toContain("data");
+});
+
 test("a link is marked with its place, and a document that changes is drawn again from its new source", async () => {
   const { container, rerender } = render(
     <DocMarkdown source="A [link](https://a.example) here." />,

@@ -14,5 +14,6 @@
 @import "./composer.css";
 @import "./pages.css";
 @import "./doc.css";
+@import "./web.css";
 
 @source "../../node_modules/streamdown/dist/*.js";

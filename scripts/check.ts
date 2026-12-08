@@ -24,7 +24,8 @@ const rules: Rule[] = [
         f.startsWith("packages/client/src/") ||
         f.startsWith("packages/ui/src/") ||
         f.startsWith("packages/ui/test/browser/") ||
-        f.startsWith("apps/desktop/src/")
+        f.startsWith("apps/desktop/src/") ||
+        f.startsWith("apps/web/src/")
       ),
     why: "Electron's main process is Node, and the interface's tests run in a browser. Use node: modules or the web's own APIs there (see packages/client/src/transport.ts).",
   },

@@ -36,10 +36,18 @@ export const zoneOf = (file: string): Zone[] => {
   if (file.startsWith("packages/ui/src/model/") || file === "packages/ui/src/api.ts")
     zones.push("model");
   if (file.startsWith("packages/ui/src/store/") || isUiHelper(file)) zones.push("ui-core");
-  if (file.startsWith("packages/ui/src/") || file.startsWith("apps/desktop/src/renderer/"))
+  if (
+    file.startsWith("packages/ui/src/") ||
+    file.startsWith("apps/desktop/src/renderer/") ||
+    file.startsWith("apps/web/src/")
+  )
     zones.push("renderer");
   if (file.startsWith("apps/desktop/src/preload/")) zones.push("preload");
-  if (file.startsWith("apps/desktop/src/") || file.startsWith("packages/ui/src/"))
+  if (
+    file.startsWith("apps/desktop/src/") ||
+    file.startsWith("apps/web/src/") ||
+    file.startsWith("packages/ui/src/")
+  )
     zones.push("app");
   if (file.startsWith("cloud/loop/src/engine/")) zones.push("loop-engine");
   if (file.startsWith("packages/harness/src/")) zones.push("harness-pkg");

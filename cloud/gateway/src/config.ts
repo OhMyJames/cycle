@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
   DEFAULT_S3_ACCESS_KEY_ID_ENV,
@@ -14,6 +14,9 @@ export const DEFAULT_BASE_URL = "https://cycle.ops.shrimpdot.ai/gateway";
 export const DEFAULT_BIFROST_MODELS_TTL_MS = 60_000;
 export const DEFAULT_BIFROST_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_DOCUMENT_BYTES = 5 * 1024 * 1024;
+export const DEFAULT_WEB_SESSION_TTL_MS = 12 * 3_600_000;
+export const DEFAULT_WEB_SESSION_MAX_TTL_MS = 7 * 86_400_000;
+export const DEFAULT_WEB_APP_PATH = "/app";
 const MAX_DOCUMENT_BYTES_LIMIT = 100 * 1024 * 1024;
 export const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 type BfNums = { modelsTtlMs: number; modelsTimeoutMs: number };
@@ -27,11 +30,26 @@ export type DocumentsConfig = {
   sessionTokenEnv: string;
   maxBytes: number;
 };
+export type WebSessionConfig = {
+  callbackUrl: string;
+  sessionTtlMs: number;
+  sessionMaxTtlMs: number;
+};
+export type WebAppConfig = {
+  dir: string;
+  path: string;
+};
 type UpstreamCfg = { issuer: string; clientId: string; clientSecret: string };
 type HostCfg = { baseUrl: string; basePath: string; host: string; port: number; dataDir: string };
 type AppCfg = { clientId: string; upstream: UpstreamCfg; adminEmails: string[] };
 export type GatewayConfig = HostCfg &
-  AppCfg & { bifrost?: BifrostConfig; documents?: DocumentsConfig; loopEnabled: boolean };
+  AppCfg & {
+    bifrost?: BifrostConfig;
+    documents?: DocumentsConfig;
+    web: WebSessionConfig;
+    webApp?: WebAppConfig;
+    loopEnabled: boolean;
+  };
 
 function normUrl(raw: string, name: string, noAuth = false): { url: URL; text: string } {
   let url: URL;
@@ -129,6 +147,42 @@ function loadDocumentsConfig(
     maxBytes,
   };
 }
+const WEB_APP_PATH_RE = /^\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+const RESERVED_WEB_APP_ROOTS = new Set([
+  "health",
+  "v1",
+  "web",
+  "oauth",
+  ".well-known",
+  "mcp",
+  "loop",
+  "executor",
+  "executors",
+  "ws",
+]);
+function loadWebAppConfig(
+  env: Env,
+  get: (s: string) => string | undefined,
+): WebAppConfig | undefined {
+  const rawDir = get("WEB_APP_DIR");
+  if (!rawDir) {
+    if (trimStr(env[`${P}WEB_APP_PATH`])) {
+      console.warn(
+        `${P}WEB_APP_DIR is not set; ignoring ${P}WEB_APP_PATH (web app static serving disabled)`,
+      );
+    }
+    return undefined;
+  }
+  const rawPath = get("WEB_APP_PATH") ?? DEFAULT_WEB_APP_PATH;
+  const normalized = rawPath.replace(/\/+$/, "");
+  const segments = normalized.split("/").slice(1);
+  const badSegment = segments.some((s) => s === "." || s === "..");
+  const reserved = RESERVED_WEB_APP_ROOTS.has(segments[0] ?? "");
+  if (!WEB_APP_PATH_RE.test(normalized) || badSegment || reserved) {
+    throw new Error(`${P}WEB_APP_PATH must be a valid non-reserved path prefix`);
+  }
+  return { dir: resolve(rawDir), path: normalized };
+}
 export function loadConfig(env: Env, opts: { mkdir?: boolean } = {}): GatewayConfig {
   const get = (s: string) => trimStr(env[`${P}${s}`]);
   const { url, text: baseUrl } = normUrl(env[`${P}BASE_URL`] || DEFAULT_BASE_URL, `${P}BASE_URL`);
@@ -156,6 +210,29 @@ export function loadConfig(env: Env, opts: { mkdir?: boolean } = {}): GatewayCon
   }
   const docs = loadDocumentsConfig(env, get);
   const docsOpt = docs ? { documents: docs } : {};
+  const webApp = loadWebAppConfig(env, get);
+  const webAppOpt = webApp ? { webApp } : {};
+  const rawWebCb = get("WEB_CALLBACK_URL");
+  const webCb = rawWebCb
+    ? normUrl(rawWebCb, `${P}WEB_CALLBACK_URL`, true)
+    : { url: new URL(`${baseUrl}/web/callback`), text: `${baseUrl}/web/callback` };
+  if (webCb.url.origin !== url.origin)
+    throw new Error(`${P}WEB_CALLBACK_URL must have the same origin as ${P}BASE_URL`);
+  const sessionTtlMs = intEnv(
+    env[`${P}WEB_SESSION_TTL_MS`],
+    DEFAULT_WEB_SESSION_TTL_MS,
+    60_000,
+    30 * 86_400_000,
+    `${P}WEB_SESSION_TTL_MS`,
+  );
+  const sessionMaxTtlMs = intEnv(
+    env[`${P}WEB_SESSION_MAX_TTL_MS`],
+    Math.max(DEFAULT_WEB_SESSION_MAX_TTL_MS, sessionTtlMs),
+    sessionTtlMs,
+    30 * 86_400_000,
+    `${P}WEB_SESSION_MAX_TTL_MS`,
+  );
+  const web: WebSessionConfig = { callbackUrl: webCb.text, sessionTtlMs, sessionMaxTtlMs };
   const [host, cid] = [get("HOST") ?? "127.0.0.1", get("CLIENT_ID") ?? "cycle-desktop"];
   const loopEnabled = !OFF_WORDS.has(get("LOOP")?.toLowerCase() ?? "");
   const h = { baseUrl, basePath: url.pathname.replace(/\/+$/, ""), host, port, dataDir };
@@ -166,6 +243,8 @@ export function loadConfig(env: Env, opts: { mkdir?: boolean } = {}): GatewayCon
     adminEmails: parseAdminEmails(env[`${P}ADMIN_EMAILS`]),
     ...bOpt,
     ...docsOpt,
+    web,
+    ...webAppOpt,
     loopEnabled,
   };
 }

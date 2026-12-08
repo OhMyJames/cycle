@@ -4,5 +4,5 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": []
   },
-  "include": ["packages/ui/src", "apps/desktop/src/renderer"]
+  "include": ["packages/ui/src", "apps/desktop/src/renderer", "apps/web/src"]
 }
