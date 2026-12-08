@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SqliteStore } from "../src/db/store.ts";
+import { openDb, SqliteStore } from "../src/db/store.ts";
 
 let clock = new Date("2026-11-28T00:00:00Z");
 const open = async () => SqliteStore.open(await mkdtemp(join(tmpdir(), "al-waits-")), () => clock);
@@ -104,4 +104,61 @@ test("a running review task whose claimer died is taken over after the lease", a
   expect(s.claimReviewTask(a.id, 60_000)).toBe(false);
   clock = new Date(clock.getTime() + 120_000);
   expect(s.claimReviewTask(a.id, 60_000)).toBe(true);
+  s.close();
+});
+
+test("re-registering a wait for the same owner and subject updates createdAt so a new settled signal wakes it", async () => {
+  clock = new Date("2026-11-28T00:00:00.000Z");
+  const s = await open();
+  s.wait("CYC-1", "ci:o/r@a", later(600));
+  const firstCreatedAt = s.waits("CYC-1")[0]?.createdAt;
+  expect(s.signal(`ci:o/r@a:settled:${firstCreatedAt}`, "ci:o/r@a", "poll")).toBe(true);
+  expect(s.dueWaits().map((w) => w.owner)).toEqual(["CYC-1"]);
+
+  clock = new Date(later(60));
+  s.wait("CYC-1", "ci:o/r@a", later(600));
+  expect(s.dueWaits()).toEqual([]);
+  const secondCreatedAt = s.waits("CYC-1")[0]?.createdAt;
+  expect(secondCreatedAt).not.toBe(firstCreatedAt);
+  expect(s.signal(`ci:o/r@a:settled:${secondCreatedAt}`, "ci:o/r@a", "poll")).toBe(true);
+  expect(s.dueWaits().map((w) => w.owner)).toEqual(["CYC-1"]);
+  s.close();
+});
+
+test("dueWaits treats a wait as due at exact recheckAt even if recheckAt omits milliseconds", async () => {
+  clock = new Date("2026-11-28T00:00:00.000Z");
+  const s = await open();
+  s.wait("CYC-1", "ci:o/r@a", "2026-11-28T00:10:00Z");
+  clock = new Date("2026-11-28T00:10:00.000Z");
+  expect(s.dueWaits().map((w) => w.owner)).toEqual(["CYC-1"]);
+  s.close();
+});
+
+test("project-scoped stores isolate wait, waits, dueWaits, clearWaits, and signal", async () => {
+  clock = new Date("2026-11-28T00:00:00.000Z");
+  const dir = await mkdtemp(join(tmpdir(), "al-waits-proj-"));
+  const db = openDb(dir);
+  try {
+    const a = SqliteStore.forProject(db, dir, "infra.CYC", () => clock);
+    const b = SqliteStore.forProject(db, dir, "infra.CYC2", () => clock);
+    a.wait("infra.CYC-612", "ci:o/r@sha", later(60));
+    b.wait("infra.CYC2-1", "ci:o/r@sha", later(600));
+    expect(a.waits().map((w) => w.owner)).toEqual(["infra.CYC-612"]);
+    expect(b.waits().map((w) => w.owner)).toEqual(["infra.CYC2-1"]);
+    expect(a.dueWaits()).toEqual([]);
+
+    clock = new Date(later(61));
+    expect(a.dueWaits().map((w) => w.owner)).toEqual(["infra.CYC-612"]);
+    expect(b.dueWaits()).toEqual([]);
+
+    expect(b.signal("sig:1", "ci:o/r@sha", "poll")).toBe(true);
+    expect(b.dueWaits().map((w) => w.owner)).toEqual(["infra.CYC2-1"]);
+
+    a.clearWaits("infra.CYC-612");
+    expect(a.waits("infra.CYC-612")).toEqual([]);
+    expect(b.waits("infra.CYC2-1")).toHaveLength(1);
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -910,14 +910,17 @@ export class SqliteStore {
       xs.includes(entry) ? null : [...xs, entry],
     );
 
-  wait = (owner: string, subject: string, recheckAt: string) =>
-    void this.#run(
-      "INSERT INTO waits (owner, subject, recheck_at, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (owner, subject) DO UPDATE SET recheck_at = excluded.recheck_at, woken_at = NULL",
+  wait = (owner: string, subject: string, recheckAt: string) => {
+    const parsed = Date.parse(recheckAt);
+    const normalized = Number.isFinite(parsed) ? new Date(parsed).toISOString() : recheckAt;
+    this.#run(
+      "INSERT INTO waits (owner, subject, recheck_at, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (owner, subject) DO UPDATE SET recheck_at = excluded.recheck_at, woken_at = NULL, created_at = excluded.created_at",
       this.#scope(owner),
       this.#scope(subject),
-      recheckAt,
+      normalized,
       this.#iso(),
     );
+  };
   clearWaits = (owner: string) =>
     void this.#run("DELETE FROM waits WHERE owner = ?", this.#scope(owner));
   #toWait = (r: RawRow): Wait => ({
