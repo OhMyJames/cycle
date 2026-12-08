@@ -104,6 +104,20 @@ export const EVENTS = {
     stuck: z.number(),
     intent_stuck: z.number(),
   }),
+  loop_notices_dismissed: o({
+    kind: z.enum(["single", "batch", "all_operator"]),
+    result: z.enum([
+      "ok",
+      "no_server",
+      "forbidden",
+      "conflict",
+      "unsupported",
+      "not_found",
+      "offline",
+      "refused",
+    ]),
+    count,
+  }),
   loop_board_expanded: o({ target: z.enum(["column", "group"]), expanded: z.boolean() }),
   loop_board_view_changed: o({ view: z.enum(["board", "backlog", "epics"]) }),
   loop_notice_notified: o({

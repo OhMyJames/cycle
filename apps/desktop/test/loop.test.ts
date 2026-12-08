@@ -20,6 +20,7 @@ import {
   callLoop,
   cancelLoopRun,
   dismissBlockedLoopRun,
+  dismissNotices,
   type LoopGateway,
   loopFeed,
   readLoopProjects,
@@ -300,6 +301,78 @@ describe("Notices", () => {
       kind: "unreachable",
     });
     await server.close();
+  });
+
+  test("dismissNotices sends ids or operator kind with actor, maps errors, and tracks behavior only", async () => {
+    const server = await fakeLoop((asked) =>
+      asked.method === "loop/notices/dismiss"
+        ? { result: { dismissed: Array.isArray((asked.params as { ids?: unknown }).ids) ? 2 : 5 } }
+        : { error: { code: -32601 } },
+    );
+    const events: unknown[] = [];
+    const track = (e: string, p: unknown) => events.push([e, p]);
+    const opts = { gateway: server.gateway, actor: () => " 小明 " };
+
+    expect(
+      await dismissNotices(opts, "CYC", ["CYC:notice:1", "CYC:notice:2", "CYC:notice:1"], track),
+    ).toEqual({ kind: "ok", dismissed: 2 });
+    expect(await dismissNotices(opts, "CYC", { allOperator: true }, track)).toEqual({
+      kind: "ok",
+      dismissed: 5,
+    });
+    await server.close();
+
+    expect(server.asked).toEqual([
+      {
+        method: "loop/notices/dismiss",
+        params: {
+          project: "CYC",
+          ids: ["CYC:notice:1", "CYC:notice:2"],
+          actor: "小明",
+          actorKind: "desktop",
+        },
+      },
+      {
+        method: "loop/notices/dismiss",
+        params: {
+          project: "CYC",
+          kind: "operator",
+          actor: "小明",
+          actorKind: "desktop",
+        },
+      },
+    ]);
+    expect(events).toEqual([
+      ["loop_notices_dismissed", { kind: "batch", result: "ok", count: 2 }],
+      ["loop_notices_dismissed", { kind: "all_operator", result: "ok", count: 5 }],
+    ]);
+
+    const unsupported = await fakeLoop(() => ({ error: { code: -32601 } }));
+    const errEvents: unknown[] = [];
+    expect(
+      await dismissNotices({ gateway: unsupported.gateway }, "CYC", ["CYC:notice:9"], (e, p) =>
+        errEvents.push([e, p]),
+      ),
+    ).toEqual({ kind: "failed", reason: "unsupported" });
+    await unsupported.close();
+    expect(errEvents).toEqual([
+      ["loop_notices_dismissed", { kind: "single", result: "unsupported", count: 0 }],
+    ]);
+
+    expect(await dismissNotices(undefined, "CYC", ["CYC:notice:9"], () => {})).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+    expect(await dismissNotices({ gateway: deadGateway() }, "CYC", [], () => {})).toEqual({
+      kind: "failed",
+      reason: "refused",
+    });
+    expect(
+      await dismissNotices({ gateway: deadGateway() }, "bad key", ["CYC:notice:1"], () => {}),
+    ).toEqual({
+      kind: "failed",
+      reason: "refused",
+    });
   });
 });
 

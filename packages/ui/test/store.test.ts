@@ -1517,6 +1517,86 @@ test("loop store forwards console surface and uses dedicated loopDismissBlockedR
   });
 });
 
+test("loop store dismissLoopNotices calls bridge, reloads notices on ok, and maps app/network failures", async () => {
+  const [supervisorNotice, operatorNotice] = [
+    {
+      id: "CYC:notice:1",
+      kind: "supervisor" as const,
+      identifier: "CYC-1",
+      text: "digest changed",
+      session: null,
+      at: "2026-12-08T00:00:00.000Z",
+    },
+    {
+      id: "CYC:notice:2",
+      kind: "operator" as const,
+      identifier: null,
+      text: "no anomalies",
+      session: null,
+      at: "2026-12-08T00:00:00.000Z",
+    },
+  ] as const;
+  const notices = [supervisorNotice, operatorNotice];
+  const loopNotices: Record<string, { kind: "ok"; notices: typeof notices }> = {
+    CYC: { kind: "ok", notices: [...notices] },
+  };
+  const { store, named } = withSessions({
+    loopNotices,
+    loopDismissNotices: (_projectKey, target) => {
+      const current = loopNotices.CYC?.notices ?? [];
+      if (Array.isArray(target)) {
+        const drop = new Set(target);
+        loopNotices.CYC = { kind: "ok", notices: current.filter((n) => !drop.has(n.id)) };
+        return { kind: "ok", dismissed: target.length };
+      }
+      const next = current.filter((n) => n.kind !== "operator");
+      loopNotices.CYC = { kind: "ok", notices: next };
+      return { kind: "ok", dismissed: current.length - next.length };
+    },
+  });
+
+  await store.loadLoopNotices("CYC");
+  expect(store.getState().loop.notices.CYC).toEqual({ kind: "ok", notices });
+
+  expect(await store.dismissLoopNotices("CYC", ["CYC:notice:1"])).toEqual({
+    kind: "ok",
+    dismissed: 1,
+  });
+  expect(store.getState().loop.notices.CYC).toEqual({ kind: "ok", notices: [operatorNotice] });
+
+  expect(await store.dismissLoopNotices("CYC", { allOperator: true })).toEqual({
+    kind: "ok",
+    dismissed: 1,
+  });
+  expect(store.getState().loop.notices.CYC).toEqual({ kind: "ok", notices: [] });
+  expect(named("loopDismissNotices")).toEqual([
+    ["loopDismissNotices", "CYC", ["CYC:notice:1"]],
+    ["loopDismissNotices", "CYC", { allOperator: true }],
+  ]);
+
+  const olderApp = withSessions({
+    loopDismissNotices: () =>
+      Promise.reject(
+        new Error(
+          "This version of Cycle cannot do loopDismissNotices yet. Update Cycle to use it.",
+        ),
+      ),
+  });
+  expect(await olderApp.store.dismissLoopNotices("CYC", ["CYC:notice:1"])).toEqual({
+    kind: "failed",
+    reason: "unsupported_app",
+  });
+  expect(olderApp.named("loopNotices")).toEqual([]);
+
+  const broken = withSessions({
+    loopDismissNotices: () => Promise.reject(new Error("socket closed")),
+  });
+  expect(await broken.store.dismissLoopNotices("CYC", ["CYC:notice:1"])).toEqual({
+    kind: "failed",
+    reason: "no_server",
+  });
+});
+
 test("batched updates and rAF coalescing apply 10 concurrent subagent streams in one store update", async () => {
   const { store, emit } = await opened();
   let notifications = 0;

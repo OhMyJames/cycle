@@ -1,11 +1,13 @@
 import type {
   LoopDismissBlockedRunResult as BridgeDismissBlockedRunResult,
+  LoopDismissNoticesResult as BridgeDismissNoticesResult,
   LoopAction,
   LoopActResult,
   LoopActSurface,
   LoopBoardAnswer,
   LoopCancelRunResult,
   LoopChatResult,
+  LoopDismissNoticesTarget,
   LoopGraphNodeAction,
   LoopGraphNodeEdits,
   LoopManyAction,
@@ -32,6 +34,10 @@ const isUnsupportedAppMethod = (e: unknown): boolean =>
 
 export type LoopDismissBlockedRunResult =
   | BridgeDismissBlockedRunResult
+  | { kind: "failed"; reason: "unsupported_app" };
+
+export type LoopDismissNoticesResult =
+  | BridgeDismissNoticesResult
   | { kind: "failed"; reason: "unsupported_app" };
 
 export type LoopTimelineState =
@@ -348,6 +354,20 @@ export class LoopSlice {
       }),
     );
     if (res.kind === "ok") await this.#reload(key);
+    return res;
+  };
+
+  dismissNotices = async (
+    key: string,
+    target: LoopDismissNoticesTarget,
+  ): Promise<LoopDismissNoticesResult> => {
+    const res = await this.#kit.bridge.loopDismissNotices(key, target).catch(
+      (e): LoopDismissNoticesResult => ({
+        kind: "failed",
+        reason: isUnsupportedAppMethod(e) ? "unsupported_app" : "no_server",
+      }),
+    );
+    if (res.kind === "ok") await this.loadNotices(key);
     return res;
   };
 

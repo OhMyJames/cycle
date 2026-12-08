@@ -359,6 +359,60 @@ export const answerNotices = async (
   return { kind: "ok", notices };
 };
 
+const parseDismissTarget = (
+  raw: unknown,
+):
+  | {
+      params: { ids: string[] } | { kind: "operator" };
+      trackKind: EventProps<"loop_notices_dismissed">["kind"];
+    }
+  | undefined => {
+  if (Array.isArray(raw)) {
+    if (!raw.length || raw.length > 200 || !raw.every((x) => typeof x === "string" && x !== ""))
+      return undefined;
+    const ids = [...new Set(raw as string[])];
+    return { params: { ids }, trackKind: ids.length === 1 ? "single" : "batch" };
+  }
+  if (
+    typeof raw === "object" &&
+    raw !== null &&
+    (raw as { allOperator?: unknown }).allOperator === true
+  )
+    return { params: { kind: "operator" }, trackKind: "all_operator" };
+  return undefined;
+};
+
+export const dismissNotices = async (
+  l: LoopOpt,
+  k: unknown,
+  target: unknown,
+  t: Track,
+): Promise<UI.LoopDismissNoticesResult> => {
+  if (!validKey(k)) return fail("refused");
+  const parsed = parseDismissTarget(target);
+  if (!parsed) return fail("refused");
+  const done = tap<UI.LoopDismissNoticesResult>((r) =>
+    t("loop_notices_dismissed", {
+      kind: parsed.trackKind,
+      result: (r.kind === "ok"
+        ? "ok"
+        : normRes(r.reason)) as EventProps<"loop_notices_dismissed">["result"],
+      count: r.kind === "ok" ? r.dismissed : 0,
+    }),
+  );
+  if (!l) return done(fail("no_server"));
+  const res = await projRpc(l, k, LP.LOOP_NOTICES_DISMISS, LP.LoopNoticesDismissResultSchema, {
+    ...parsed.params,
+    actor: actorOf(l),
+    actorKind: "desktop",
+  });
+  if (res.kind === "no_server") return done(fail("no_server"));
+  if (res.kind === "error")
+    return done(fail(res.code === -32601 ? "unsupported" : failOf(res.reason)));
+  if (res.kind !== "ok") return done(fail("refused"));
+  return done({ kind: "ok", dismissed: res.data.dismissed });
+};
+
 export const actOnMany = async (
   l: LoopOpt,
   k: unknown,
@@ -411,6 +465,7 @@ type TrackName =
   | "loop_graph_acted"
   | "loop_run_cancelled"
   | "loop_intents_retried"
+  | "loop_notices_dismissed"
   | "loop_operator_action_undone";
 export type Track = <N extends TrackName>(event: N, props: EventProps<N>) => void;
 

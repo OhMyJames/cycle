@@ -1102,6 +1102,7 @@ export type AppApi = {
     loopUndoOperatorAction(projectKey: string, actionId: number, verb: LoopOperatorVerb): Promise<LoopOperatorUndoResult>;
     loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
     loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
+    loopDismissNotices(projectKey: string, target: LoopDismissNoticesTarget): Promise<LoopDismissNoticesResult>;
     loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;
     loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface, options?: LoopActOptions): Promise<LoopActResult>;
     loopGraphAct(projectKey: string, identifier: string, nodeId: string, action: LoopGraphNodeAction, edits?: LoopGraphNodeEdits): Promise<LoopActResult>;
@@ -1282,6 +1283,17 @@ export type LoopNoticesAnswer = {
     kind: "no_server";
 } | {
     kind: "unreachable";
+};
+export type LoopDismissNoticesTarget = string[] | {
+    allOperator: true;
+};
+export type LoopDismissNoticesFailure = LoopActFailure | "unsupported";
+export type LoopDismissNoticesResult = {
+    kind: "ok";
+    dismissed: number;
+} | {
+    kind: "failed";
+    reason: LoopDismissNoticesFailure;
 };
 export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
     actions: LoopAction[];
