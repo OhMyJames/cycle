@@ -11,6 +11,7 @@ import { createModelsProxy, type RequestTimeoutControl } from "./models/proxy.ts
 import { type BrokerFetch, createOidcBroker } from "./oidc-broker.ts";
 import type { GatewayStore } from "./store/types.ts";
 import { createTokensApi } from "./tokens.ts";
+import { createWebSession } from "./web-session.ts";
 
 const SEC = Object.entries(
   kv("x-content-type-options:nosniff,referrer-policy:no-referrer,x-frame-options:DENY"),
@@ -48,6 +49,7 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
   const nowOpt = deps.now ? { now: deps.now } : {};
   const auth = deps.auth ?? createAuthenticator({ store, key, baseUrl: config.baseUrl, ...nowOpt });
   const [broker, tokens] = [createOidcBroker(deps), createTokensApi({ store, auth })];
+  const webSession = createWebSession(deps);
   const bfOpt = config.bifrost ? { bifrost: config.bifrost } : {};
   const fOpt = deps.fetch ? { fetch: deps.fetch } : {};
   const models = createModelsProxy({ auth, ...bfOpt, ...fOpt, ...nowOpt });
@@ -83,7 +85,10 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
         if (up === "upgraded") return undefined as unknown as Response;
         if (up) return sec(up);
       }
-      const r0 = (await mcp.handle(req, path)) ?? (await broker.handle(req, path));
+      const r0 =
+        (await mcp.handle(req, path)) ??
+        (await broker.handle(req, path)) ??
+        (await webSession.handle(req, path));
       const r1 = r0 ?? (await tokens.handle(req, path)) ?? (await models.handle(req, path, server));
       const r2 = r1 ?? (documents ? await documents.handle(req, path) : null);
       return sec(

@@ -8,11 +8,13 @@ const MIGRATIONS = [
   "CREATE TABLE projects (key TEXT PRIMARY KEY, name TEXT NOT NULL, plan_url TEXT NOT NULL, plan_key TEXT NOT NULL, repo_forge TEXT NOT NULL CHECK (repo_forge IN ('github', 'gitlab')), repo_url TEXT NOT NULL, repo_default_branch TEXT NOT NULL, repo_token TEXT, settings_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE project_members (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, PRIMARY KEY (project_key, user_id)); CREATE INDEX idx_project_members_user ON project_members(user_id);",
   "CREATE INDEX IF NOT EXISTS idx_gateway_tokens_active_user ON gateway_tokens(user_id) WHERE revoked_at IS NULL; CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_id ON audit_logs(actor_user_id, id DESC); CREATE INDEX IF NOT EXISTS idx_audit_logs_action_id ON audit_logs(action, id DESC);",
   "CREATE TABLE documents (id TEXT PRIMARY KEY, project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, path TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, latest_version INTEGER NOT NULL CHECK (latest_version >= 1), UNIQUE (project_key, path)); CREATE INDEX idx_documents_project_path ON documents(project_key, path); CREATE TABLE document_versions (document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, version INTEGER NOT NULL CHECK (version >= 1), size INTEGER NOT NULL CHECK (size >= 0), sha256 TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/octet-stream', created_by TEXT NOT NULL, session_id TEXT, created_at TEXT NOT NULL, via TEXT NOT NULL DEFAULT 'api', PRIMARY KEY (document_id, version));",
+  "CREATE TABLE web_sessions (id TEXT PRIMARY KEY, session_hash TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, csrf_token TEXT NOT NULL, expires_at TEXT NOT NULL, max_expires_at TEXT NOT NULL, created_at TEXT NOT NULL); CREATE INDEX idx_web_sessions_user ON web_sessions(user_id); CREATE INDEX idx_web_sessions_expires ON web_sessions(expires_at);",
 ];
 const pfx = (p: string, s: string) => p + s.replaceAll(",", `,${p}`);
 const UC = `id,email,name,role,status,created_at createdAt,updated_at updatedAt,last_seen_at lastSeenAt`;
 const UP = pfx("u.", UC);
 const SC = `id,user_id userId,family_id familyId,refresh_token_hash refreshTokenHash,expires_at expiresAt,rotated_at rotatedAt,revoked_at revokedAt,created_at createdAt`;
+const WSC = `id,session_hash sessionHash,user_id userId,csrf_token csrfToken,expires_at expiresAt,max_expires_at maxExpiresAt,created_at createdAt`;
 const GC = `id,user_id userId,label,token_hash tokenHash,scopes_json,created_at createdAt,last_used_at lastUsedAt,revoked_at revokedAt`;
 const AC = `id,actor_user_id actorUserId,action,target_type targetType,target_id targetId,meta_json,created_at createdAt`;
 const PC = `key,name,plan_url planUrl,plan_key planKey,repo_forge forge,repo_url url,repo_default_branch defaultBranch,repo_token token,settings_json,created_at createdAt,updated_at updatedAt`;
@@ -20,6 +22,7 @@ const DC = `id,project_key projectKey,path,created_by createdBy,created_at creat
 const VC = `document_id documentId,version,size,sha256,content_type contentType,created_by createdBy,session_id sessionId,created_at createdAt,via`;
 const generateDocumentId = () => randomBytes(16).toString("base64url");
 const AUTH_SQL = `SELECT t.id tid,t.user_id userId,t.label,t.token_hash tokenHash,t.scopes_json,t.created_at tca,t.last_used_at lastUsedAt,t.revoked_at revokedAt,${UP} FROM gateway_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?`;
+const WEB_AUTH_SQL = `SELECT s.id sid,s.session_hash sessionHash,s.user_id userId,s.csrf_token csrfToken,s.expires_at expiresAt,s.max_expires_at maxExpiresAt,s.created_at sca,${UP} FROM web_sessions s JOIN users u ON u.id=s.user_id WHERE s.session_hash=?`;
 const EXEC_SQL = `SELECT ${pfx("t.", GC)},u.email ownerEmail,u.role ownerRole,u.status ownerStatus FROM gateway_tokens t LEFT JOIN users u ON u.id=t.user_id WHERE instr(t.scopes_json,'"loop:executor"')>0 AND (?=1 OR t.revoked_at IS NULL) ORDER BY t.id`;
 const UPD_PROJ = `UPDATE projects SET name=?,plan_url=?,plan_key=?,repo_forge=?,repo_url=?,repo_default_branch=?,repo_token=?,settings_json=?,updated_at=? WHERE key=? RETURNING ${PC}`;
 const MEM_BASE = `SELECT pm.project_key k,pm.user_id userId,u.email,u.name FROM project_members pm LEFT JOIN users u ON u.id=pm.user_id`;
@@ -133,6 +136,7 @@ export class SqliteGatewayStore {
       const user = this.#uRet(uSql, status, now, uid);
       const revokedSessions = status === "disabled" ? this.revokeUserSessions(uid, now) : 0;
       const revokedTokens = status === "disabled" ? this.revokeUserGatewayTokens(uid, now) : 0;
+      if (status === "disabled") this.deleteUserWebSessions(uid);
       return { user, revokedSessions, revokedTokens };
     });
   }
@@ -186,6 +190,58 @@ export class SqliteGatewayStore {
   }
   revokeUserSessions = (uid: string, now = this.#ts()) =>
     this.#chg(`${REV_S}user_id=? AND revoked_at IS NULL`, now, uid);
+  createWebSession(i: T.WebSessionInput): T.WebSession {
+    const sql = `INSERT INTO web_sessions VALUES (?,?,?,?,?,?,?) RETURNING ${WSC}`;
+    return this.#must<T.WebSession>(
+      sql,
+      randomUUID(),
+      i.sessionHash,
+      i.userId,
+      i.csrfToken,
+      i.expiresAt,
+      i.maxExpiresAt,
+      this.#ts(),
+    );
+  }
+  getWebSessionAuthByHash(hash: string): { session: T.WebSession; user: T.User } | null {
+    type Row = T.User & {
+      sid: string;
+      sessionHash: string;
+      userId: string;
+      csrfToken: string;
+      expiresAt: string;
+      maxExpiresAt: string;
+      sca: string;
+    };
+    const r = this.#get<Row>(WEB_AUTH_SQL, hash);
+    if (!r) return null;
+    const { sid, sessionHash, userId, csrfToken, expiresAt, maxExpiresAt, sca, ...user } = r;
+    return {
+      session: {
+        id: sid,
+        sessionHash,
+        userId,
+        csrfToken,
+        expiresAt,
+        maxExpiresAt,
+        createdAt: sca,
+      },
+      user,
+    };
+  }
+  touchWebSession = (id: string, expiresAt: string) =>
+    void this.#chg(
+      "UPDATE web_sessions SET expires_at=? WHERE id=? AND expires_at<?",
+      expiresAt,
+      id,
+      expiresAt,
+    );
+  deleteWebSessionByHash = (hash: string) =>
+    this.#get<T.WebSession>(`DELETE FROM web_sessions WHERE session_hash=? RETURNING ${WSC}`, hash);
+  deleteUserWebSessions = (uid: string) =>
+    this.#chg("DELETE FROM web_sessions WHERE user_id=?", uid);
+  pruneExpiredWebSessions = (now = this.#ts()) =>
+    this.#chg("DELETE FROM web_sessions WHERE expires_at<=?", now);
   mintGatewayTokenReplacingLabel(i: MintIn) {
     return this.transaction(() => {
       const [now, label, exec] = [this.#ts(), i.label.trim(), isExec(i.scopes)];
