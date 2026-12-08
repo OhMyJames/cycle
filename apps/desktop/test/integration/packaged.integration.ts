@@ -210,6 +210,7 @@ test.skipIf(decision.action === "skip")(
           "loopActMany",
           "loopChat",
           "loopNotices",
+          "loopDismissNotices",
           "loopOperatorActions",
           "loopUndoOperatorAction",
           "loopProjects",

@@ -189,6 +189,7 @@ export const startWebApp = async (options: WebAppOptions): Promise<WebApp> => {
     loopOperatorActions: () => ({ kind: "no_server" }),
     loopUndoOperatorAction: () => ({ kind: "failed", reason: "no_server" }),
     loopNotices: () => ({ kind: "no_server" }),
+    loopDismissNotices: () => ({ kind: "failed", reason: "no_server" }),
     account: () => account.status(),
     signIn: () => account.signIn(),
     cancelSignIn: () => account.cancelSignIn(),

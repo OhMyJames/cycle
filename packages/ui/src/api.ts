@@ -1133,6 +1133,10 @@ export type AppApi = {
   ): Promise<LoopOperatorUndoResult>;
   loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
   loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
+  loopDismissNotices(
+    projectKey: string,
+    target: LoopDismissNoticesTarget,
+  ): Promise<LoopDismissNoticesResult>;
   loopChat(
     projectKey: string,
     identifier: string,
@@ -1346,6 +1350,11 @@ export type LoopNoticesAnswer =
   | { kind: "ok"; notices: LoopNotice[] }
   | { kind: "no_server" }
   | { kind: "unreachable" };
+export type LoopDismissNoticesTarget = string[] | { allOperator: true };
+export type LoopDismissNoticesFailure = LoopActFailure | "unsupported";
+export type LoopDismissNoticesResult =
+  | { kind: "ok"; dismissed: number }
+  | { kind: "failed"; reason: LoopDismissNoticesFailure };
 
 export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
   actions: LoopAction[];
@@ -1690,6 +1699,7 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   loopChat: true,
   loopActMany: true,
   loopNotices: true,
+  loopDismissNotices: true,
 };
 
 export type ApiMethod = keyof AppApi;

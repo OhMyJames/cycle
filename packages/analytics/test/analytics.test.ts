@@ -742,3 +742,34 @@ describe("CYC-592 artifact link analytics", () => {
     ).toBe(false);
   });
 });
+
+describe("CYC-638 loop_notices_dismissed analytics", () => {
+  test("accepts behavior-only kind, result, and count, and rejects free-text fields", () => {
+    expect(isUiEvent("loop_notices_dismissed")).toBe(false);
+    const { analytics, sent } = make();
+    analytics.track("loop_notices_dismissed", { kind: "single", result: "ok", count: 1 });
+    analytics.track("loop_notices_dismissed", { kind: "batch", result: "ok", count: 3 });
+    analytics.track("loop_notices_dismissed", {
+      kind: "all_operator",
+      result: "unsupported",
+      count: 0,
+    });
+    expect(sent).toHaveLength(3);
+    expect(
+      analytics.trackUnchecked("loop_notices_dismissed", {
+        kind: "single",
+        result: "ok",
+        count: 1,
+        noticeId: "CYC:notice:42",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_notices_dismissed", {
+        kind: "single",
+        result: "ok",
+        count: -1,
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(3);
+  });
+});

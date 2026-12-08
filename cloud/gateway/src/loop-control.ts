@@ -13,7 +13,12 @@ export const MAX_LOOP_RPC_BODY_BYTES = 1024 * 1024;
 export const DEFAULT_PLAN_URL = "https://plan.ops.shrimpdot.ai/api/mcp";
 export const PROJECT_KEY_PATTERN = /^(?:[a-z0-9][a-z0-9-]*\.)?[A-Za-z][A-Za-z0-9]*$/;
 const W0 = [LP.LOOP_TICKETS_ACT, LP.LOOP_INTENTS_RETRY, LP.LOOP_GRAPH_ACT];
-const W1 = [LP.LOOP_RUN_CANCEL, LP.LOOP_RUN_DISMISS, LP.LOOP_OPERATOR_ACTIONS_UNDO];
+const W1 = [
+  LP.LOOP_RUN_CANCEL,
+  LP.LOOP_RUN_DISMISS,
+  LP.LOOP_NOTICES_DISMISS,
+  LP.LOOP_OPERATOR_ACTIONS_UNDO,
+];
 const WRITES = new Set<string>([...W0, ...W1]);
 const envSecrets = () => [process.env.GH_TOKEN, process.env.GITHUB_TOKEN];
 export const formatLoopActor = (u: Pick<User, "name" | "email">): string => {

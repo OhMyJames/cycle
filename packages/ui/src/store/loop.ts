@@ -1,11 +1,13 @@
 import type {
   LoopDismissBlockedRunResult as BridgeDismissBlockedRunResult,
+  LoopDismissNoticesResult as BridgeDismissNoticesResult,
   LoopAction,
   LoopActResult,
   LoopActSurface,
   LoopBoardAnswer,
   LoopCancelRunResult,
   LoopChatResult,
+  LoopDismissNoticesTarget,
   LoopGraphNodeAction,
   LoopGraphNodeEdits,
   LoopManyAction,
@@ -32,6 +34,10 @@ const isUnsupportedAppMethod = (e: unknown): boolean =>
 
 export type LoopDismissBlockedRunResult =
   | BridgeDismissBlockedRunResult
+  | { kind: "failed"; reason: "unsupported_app" };
+
+export type LoopDismissNoticesResult =
+  | BridgeDismissNoticesResult
   | { kind: "failed"; reason: "unsupported_app" };
 
 export type LoopTimelineState =
@@ -349,6 +355,35 @@ export class LoopSlice {
     );
     if (res.kind === "ok") await this.#reload(key);
     return res;
+  };
+
+  dismissNotices = async (
+    key: string,
+    target: LoopDismissNoticesTarget,
+  ): Promise<LoopDismissNoticesResult> => {
+    const call = (chunk: LoopDismissNoticesTarget) =>
+      this.#kit.bridge.loopDismissNotices(key, chunk).catch(
+        (e): LoopDismissNoticesResult => ({
+          kind: "failed",
+          reason: isUnsupportedAppMethod(e) ? "unsupported_app" : "no_server",
+        }),
+      );
+    if (!Array.isArray(target) || target.length <= 200) {
+      const res = await call(target);
+      if (res.kind === "ok") await this.loadNotices(key);
+      return res;
+    }
+    let dismissed = 0;
+    for (let i = 0; i < target.length; i += 200) {
+      const res = await call(target.slice(i, i + 200));
+      if (res.kind !== "ok") {
+        if (dismissed > 0) await this.loadNotices(key);
+        return res;
+      }
+      dismissed += res.dismissed;
+    }
+    await this.loadNotices(key);
+    return { kind: "ok", dismissed };
   };
 
   retryIntents = (key: string, id: string): Promise<LoopRetryIntentsResult> =>
