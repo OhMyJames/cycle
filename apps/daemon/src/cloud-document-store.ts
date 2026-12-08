@@ -2,10 +2,12 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   type CreateDocumentInput,
   DEFAULT_DOCUMENT_MAX_BYTES,
+  type DocumentListEntry,
   type DocumentSnapshot,
   type DocumentStore,
   DocumentStoreError,
   type DocumentSummary,
+  type DocumentVersionInfo,
   type ReadDocumentInput,
   type UpdateDocumentInput,
 } from "./documents/store.ts";
@@ -81,6 +83,7 @@ export type CloudDocumentStoreOptions = {
 
 type CachedDocMeta = {
   title: string;
+  path: string;
   createdBySessionId: string;
 };
 
@@ -234,6 +237,7 @@ export class CloudDocumentStore implements DocumentStore {
       }
       this.#metaCache.set(this.#cacheKey(res.baseUrl, projectKey, data.document.id), {
         title: input.title,
+        path: data.document.path,
         createdBySessionId: input.sessionId,
       });
       return {
@@ -280,7 +284,7 @@ export class CloudDocumentStore implements DocumentStore {
     const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
     const title = this.#metaCache.get(key)?.title ?? titleFromPath(data.document.path);
     if (!this.#metaCache.has(key)) {
-      this.#metaCache.set(key, { title, createdBySessionId });
+      this.#metaCache.set(key, { title, path: data.document.path, createdBySessionId });
     }
     return {
       documentId: data.document.id,
@@ -328,9 +332,9 @@ export class CloudDocumentStore implements DocumentStore {
         data.version,
       ));
     if (!cached) {
-      this.#metaCache.set(key, { title, createdBySessionId });
+      this.#metaCache.set(key, { title, path: data.document.path, createdBySessionId });
     }
-    if (createdBySessionId !== input.sessionId) {
+    if (input.sessionId !== undefined && createdBySessionId !== input.sessionId) {
       throw new DocumentStoreError(
         "forbidden",
         `Document ${input.documentId} was created by another session`,
@@ -343,6 +347,46 @@ export class CloudDocumentStore implements DocumentStore {
       content,
       createdBySessionId,
     };
+  }
+
+  async list(projectKey: string): Promise<DocumentListEntry[]> {
+    const trimmed = projectKey.trim();
+    if (!trimmed) {
+      throw new DocumentStoreError("not_found", "Project key is required");
+    }
+    const path = GATEWAY_DOCS_API.collectionPath(trimmed);
+    const res = await this.#send("GET", path);
+    const data = await this.#expectJson<{ documents?: unknown }>(res);
+    if (!Array.isArray(data.documents) || !data.documents.every(isDocumentRecord)) {
+      throw new DocumentStoreError(
+        "unavailable",
+        "Cloud document service returned an invalid list response",
+      );
+    }
+    return data.documents
+      .map((doc) => ({
+        documentId: doc.id,
+        title:
+          this.#metaCache.get(this.#cacheKey(res.baseUrl, trimmed, doc.id))?.title ??
+          titleFromPath(doc.path),
+        path: doc.path,
+        latestVersion: doc.latestVersion,
+        updatedAt: doc.createdAt,
+      }))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async versions(documentId: string): Promise<DocumentVersionInfo[]> {
+    const projectKey = await this.#resolveProjectKey();
+    const { baseUrl } = await this.#resolveConnection();
+    const list = await this.listVersions(documentId);
+    const cachedPath = this.#metaCache.get(this.#cacheKey(baseUrl, projectKey, documentId))?.path;
+    return list.map((v) => ({
+      documentId: v.documentId,
+      version: v.version,
+      createdAt: v.createdAt,
+      ...(cachedPath ? { path: cachedPath } : {}),
+    }));
   }
 
   async listVersions(documentId: string): Promise<CloudDocumentVersion[]> {
