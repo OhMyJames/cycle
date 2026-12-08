@@ -1,0 +1,473 @@
+import { randomBytes } from "node:crypto";
+import {
+  type CreateDocumentInput,
+  DEFAULT_DOCUMENT_MAX_BYTES,
+  type DocumentSnapshot,
+  type DocumentStore,
+  DocumentStoreError,
+  type DocumentSummary,
+  type ReadDocumentInput,
+  type UpdateDocumentInput,
+} from "./documents/store.ts";
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_PROJECT_KEY = "default";
+const MAX_CREATE_COLLISION_RETRIES = 3;
+const MAX_PATH_SEGMENT_LENGTH = 120;
+
+const GATEWAY_DOCS_API = {
+  collectionPath: (projectKey: string) =>
+    `/v1/projects/${encodeURIComponent(projectKey)}/documents`,
+  itemPath: (projectKey: string, documentId: string) =>
+    `/v1/projects/${encodeURIComponent(projectKey)}/documents/${encodeURIComponent(documentId)}`,
+  versionsPath: (projectKey: string, documentId: string) =>
+    `/v1/projects/${encodeURIComponent(projectKey)}/documents/${encodeURIComponent(documentId)}/versions`,
+  contentType: "text/markdown; charset=utf-8",
+  encoding: "utf8",
+  via: "daemon",
+} as const;
+
+type GatewayDocumentRecord = {
+  id: string;
+  projectKey: string;
+  path: string;
+  createdBy: string;
+  createdAt: string;
+  latestVersion: number;
+};
+
+export type CloudDocumentVersion = {
+  documentId: string;
+  version: number;
+  size: number;
+  sha256: string;
+  contentType: string;
+  createdBy: string;
+  sessionId: string | null;
+  createdAt: string;
+  via: string;
+};
+
+type GatewayWriteResponse = {
+  document: GatewayDocumentRecord;
+  version: CloudDocumentVersion;
+};
+
+type GatewayReadResponse = {
+  document: GatewayDocumentRecord;
+  version: CloudDocumentVersion;
+  encoding: "utf8" | "base64";
+  content: string;
+};
+
+type GatewayVersionsResponse = {
+  versions: CloudDocumentVersion[];
+};
+
+type GatewayErrorBody = {
+  error?: string;
+  message?: string;
+  latestVersion?: number;
+  maxBytes?: number;
+};
+
+export type CloudDocumentStoreOptions = {
+  baseUrl: string | (() => string | undefined | Promise<string | undefined>);
+  getToken: () => string | undefined | Promise<string | undefined>;
+  projectKey?: string | (() => string | undefined | Promise<string | undefined>);
+  maxContentBytes?: number;
+  timeoutMs?: number;
+  fetch?: typeof fetch;
+};
+
+type CachedDocMeta = {
+  title: string;
+  createdBySessionId: string;
+};
+
+const redactToken = (text: string, token: string | undefined): string => {
+  if (!token) return text;
+  return text.split(token).join("[redacted]");
+};
+
+const isUnsafePathChar = (code: number): boolean =>
+  code <= 0x1f || code === 0x7f || code === 0x2f || code === 0x5c;
+
+const sanitizeSegment = (raw: string, fallback: string): string => {
+  let out = "";
+  let prevDash = false;
+  for (let i = 0; i < raw.length; i++) {
+    if (isUnsafePathChar(raw.charCodeAt(i))) {
+      if (!prevDash) {
+        out += "-";
+        prevDash = true;
+      }
+    } else {
+      out += raw[i];
+      prevDash = false;
+    }
+  }
+  const cleaned = out
+    .trim()
+    .replace(/^\.+/, "")
+    .replace(/\s+/g, " ")
+    .slice(0, MAX_PATH_SEGMENT_LENGTH)
+    .trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") return fallback;
+  return cleaned;
+};
+
+const buildDocumentPath = (sessionId: string, title: string, suffix?: string): string => {
+  const safeSession = sanitizeSegment(sessionId, "session");
+  const safeTitle = sanitizeSegment(title, "document").replace(/\.md$/i, "") || "document";
+  const filename = suffix ? `${safeTitle}-${suffix}.md` : `${safeTitle}.md`;
+  return `sessions/${safeSession}/${filename}`;
+};
+
+const titleFromPath = (path: string): string => {
+  const base = path.split("/").pop() ?? path;
+  return base.replace(/\.md$/i, "") || base;
+};
+
+const normalizeBaseUrl = (raw: string): string => {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new DocumentStoreError("unavailable", "Invalid cloud gateway URL");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new DocumentStoreError("unavailable", "Cloud gateway URL must use http or https");
+  }
+  return trimmed;
+};
+
+const parseErrorBody = async (res: Response): Promise<GatewayErrorBody> => {
+  try {
+    const raw = (await res.json()) as unknown;
+    if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+      return raw as GatewayErrorBody;
+    }
+  } catch {}
+  return {};
+};
+
+const isDocumentRecord = (value: unknown): value is GatewayDocumentRecord => {
+  if (typeof value !== "object" || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.id === "string" && typeof v.path === "string" && typeof v.latestVersion === "number"
+  );
+};
+
+const isVersionRecord = (value: unknown): value is CloudDocumentVersion => {
+  if (typeof value !== "object" || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.documentId === "string" &&
+    typeof v.version === "number" &&
+    typeof v.size === "number" &&
+    typeof v.sha256 === "string" &&
+    typeof v.contentType === "string" &&
+    typeof v.createdBy === "string" &&
+    (v.sessionId === null || typeof v.sessionId === "string") &&
+    typeof v.createdAt === "string" &&
+    typeof v.via === "string"
+  );
+};
+
+export class CloudDocumentStore implements DocumentStore {
+  readonly maxContentBytes: number;
+  readonly #baseUrl: CloudDocumentStoreOptions["baseUrl"];
+  readonly #getToken: CloudDocumentStoreOptions["getToken"];
+  readonly #projectKey: CloudDocumentStoreOptions["projectKey"];
+  readonly #timeoutMs: number;
+  readonly #fetch: typeof fetch;
+  readonly #metaCache = new Map<string, CachedDocMeta>();
+
+  constructor(options: CloudDocumentStoreOptions) {
+    this.maxContentBytes = options.maxContentBytes ?? DEFAULT_DOCUMENT_MAX_BYTES;
+    this.#baseUrl = options.baseUrl;
+    this.#getToken = options.getToken;
+    this.#projectKey = options.projectKey;
+    this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.#fetch = options.fetch ?? globalThis.fetch;
+  }
+
+  async create(input: CreateDocumentInput): Promise<DocumentSummary> {
+    this.#assertSize(input.content);
+    const projectKey = await this.#resolveProjectKey();
+    const path = GATEWAY_DOCS_API.collectionPath(projectKey);
+
+    for (let attempt = 0; attempt <= MAX_CREATE_COLLISION_RETRIES; attempt++) {
+      const suffix = attempt === 0 ? undefined : randomBytes(4).toString("hex");
+      const docPath = buildDocumentPath(input.sessionId, input.title, suffix);
+      const res = await this.#send("POST", path, {
+        path: docPath,
+        content: input.content,
+        encoding: GATEWAY_DOCS_API.encoding,
+        contentType: GATEWAY_DOCS_API.contentType,
+        sessionId: input.sessionId,
+        via: GATEWAY_DOCS_API.via,
+      });
+
+      if (res.status === 409 && attempt < MAX_CREATE_COLLISION_RETRIES) {
+        const errBody = await parseErrorBody(res);
+        if (errBody.error === "document_exists" || errBody.error === "path_conflict") {
+          continue;
+        }
+        throw this.#mapHttpError(res.status, errBody, res.token);
+      }
+
+      const data = await this.#expectJson<GatewayWriteResponse>(res);
+      if (!isDocumentRecord(data.document) || !isVersionRecord(data.version)) {
+        throw new DocumentStoreError(
+          "unavailable",
+          "Cloud document service returned an invalid create response",
+        );
+      }
+      this.#metaCache.set(data.document.id, {
+        title: input.title,
+        createdBySessionId: input.sessionId,
+      });
+      return {
+        documentId: data.document.id,
+        title: input.title,
+        version: data.version.version,
+      };
+    }
+
+    throw new DocumentStoreError("unavailable", "Failed to allocate a unique cloud document path");
+  }
+
+  async update(input: UpdateDocumentInput): Promise<DocumentSummary> {
+    this.#assertSize(input.content);
+    const projectKey = await this.#resolveProjectKey();
+    const path = GATEWAY_DOCS_API.versionsPath(projectKey, input.documentId);
+    const res = await this.#send("POST", path, {
+      baseVersion: input.baseVersion,
+      content: input.content,
+      encoding: GATEWAY_DOCS_API.encoding,
+      contentType: GATEWAY_DOCS_API.contentType,
+      sessionId: input.sessionId,
+      via: GATEWAY_DOCS_API.via,
+    });
+    const data = await this.#expectJson<GatewayWriteResponse>(res);
+    if (!isDocumentRecord(data.document) || !isVersionRecord(data.version)) {
+      throw new DocumentStoreError(
+        "unavailable",
+        "Cloud document service returned an invalid update response",
+      );
+    }
+    const title = this.#resolveTitle(data.document.id, data.document.path);
+    return {
+      documentId: data.document.id,
+      title,
+      version: data.version.version,
+    };
+  }
+
+  async read(input: ReadDocumentInput): Promise<DocumentSnapshot> {
+    if (input.version !== undefined && (!Number.isInteger(input.version) || input.version < 1)) {
+      throw new DocumentStoreError(
+        "not_found",
+        `Document ${input.documentId} has no version ${input.version}`,
+      );
+    }
+    const projectKey = await this.#resolveProjectKey();
+    const query = new URLSearchParams({ encoding: GATEWAY_DOCS_API.encoding });
+    if (input.version !== undefined) query.set("version", String(input.version));
+    const path = `${GATEWAY_DOCS_API.itemPath(projectKey, input.documentId)}?${query.toString()}`;
+    const res = await this.#send("GET", path);
+    const data = await this.#expectJson<GatewayReadResponse>(res);
+    if (
+      !isDocumentRecord(data.document) ||
+      !isVersionRecord(data.version) ||
+      typeof data.content !== "string"
+    ) {
+      throw new DocumentStoreError(
+        "unavailable",
+        "Cloud document service returned an invalid read response",
+      );
+    }
+    const content =
+      data.encoding === "base64"
+        ? Buffer.from(data.content, "base64").toString("utf8")
+        : data.content;
+    const cached = this.#metaCache.get(data.document.id);
+    const title = cached?.title ?? titleFromPath(data.document.path);
+    const createdBySessionId = cached?.createdBySessionId ?? data.version.sessionId ?? "";
+    return {
+      documentId: data.document.id,
+      title,
+      version: data.version.version,
+      content,
+      createdBySessionId,
+    };
+  }
+
+  async listVersions(documentId: string): Promise<CloudDocumentVersion[]> {
+    const projectKey = await this.#resolveProjectKey();
+    const path = GATEWAY_DOCS_API.versionsPath(projectKey, documentId);
+    const res = await this.#send("GET", path);
+    const data = await this.#expectJson<GatewayVersionsResponse>(res);
+    if (!Array.isArray(data.versions) || !data.versions.every(isVersionRecord)) {
+      throw new DocumentStoreError(
+        "unavailable",
+        "Cloud document service returned an invalid versions response",
+      );
+    }
+    return data.versions;
+  }
+
+  #assertSize(content: string): void {
+    const bytes = Buffer.byteLength(content, "utf8");
+    if (bytes > this.maxContentBytes) {
+      throw new DocumentStoreError(
+        "too_large",
+        `Document content (${bytes} bytes) exceeds the ${this.maxContentBytes}-byte limit`,
+      );
+    }
+  }
+
+  #resolveTitle(documentId: string, path: string): string {
+    return this.#metaCache.get(documentId)?.title ?? titleFromPath(path);
+  }
+
+  async #resolveProjectKey(): Promise<string> {
+    const raw =
+      typeof this.#projectKey === "function" ? await this.#projectKey() : this.#projectKey;
+    const trimmed = raw?.trim();
+    return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_PROJECT_KEY;
+  }
+
+  async #resolveConnection(): Promise<{ baseUrl: string; token: string }> {
+    const token = (await this.#getToken())?.trim();
+    if (!token) {
+      throw new DocumentStoreError("unauthenticated", "Not signed in to Cycle cloud");
+    }
+    const rawBaseUrl = typeof this.#baseUrl === "function" ? await this.#baseUrl() : this.#baseUrl;
+    if (!rawBaseUrl || rawBaseUrl.trim().length === 0) {
+      throw new DocumentStoreError("unauthenticated", "Not signed in to Cycle cloud");
+    }
+    return { baseUrl: normalizeBaseUrl(rawBaseUrl), token };
+  }
+
+  async #send(
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+  ): Promise<Response & { token: string }> {
+    const { baseUrl, token } = await this.#resolveConnection();
+    const url = `${baseUrl}${path}`;
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${token}`,
+      accept: "application/json",
+    };
+    const init: RequestInit = {
+      method,
+      headers,
+      signal: AbortSignal.timeout(this.#timeoutMs),
+    };
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+
+    let response: Response;
+    try {
+      response = await this.#fetch(url, init);
+    } catch (err) {
+      const rawCause = err instanceof Error ? err.message : String(err);
+      const cause = redactToken(rawCause, token);
+      const isTimeout = err instanceof Error && err.name === "TimeoutError";
+      throw new DocumentStoreError(
+        "unavailable",
+        isTimeout
+          ? `Cloud document service request timed out after ${this.#timeoutMs}ms`
+          : `Network error reaching cloud document service: ${cause}`,
+      );
+    }
+    return Object.assign(response, { token });
+  }
+
+  async #expectJson<T>(res: Response & { token: string }): Promise<T> {
+    if (!res.ok) {
+      const errBody = await parseErrorBody(res);
+      throw this.#mapHttpError(res.status, errBody, res.token);
+    }
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new DocumentStoreError(
+        "unavailable",
+        "Cloud document service returned invalid JSON response",
+      );
+    }
+  }
+
+  #mapHttpError(status: number, body: GatewayErrorBody, token: string): DocumentStoreError {
+    const detail = redactToken(
+      (typeof body.message === "string" && body.message.trim()) ||
+        (typeof body.error === "string" && body.error.trim()) ||
+        "",
+      token,
+    );
+
+    if (status === 401) {
+      return new DocumentStoreError(
+        "unauthenticated",
+        detail
+          ? `Cloud authentication failed: ${detail}`
+          : "Cloud authentication failed; please sign in again",
+      );
+    }
+    if (status === 403) {
+      return new DocumentStoreError(
+        "forbidden",
+        detail ? `Access to cloud document denied: ${detail}` : "Access to cloud document denied",
+      );
+    }
+    if (status === 404) {
+      return new DocumentStoreError("not_found", detail || "Document not found");
+    }
+    if (status === 409) {
+      if (body.error === "version_conflict") {
+        const latest =
+          typeof body.latestVersion === "number"
+            ? ` (latest version is ${body.latestVersion})`
+            : "";
+        return new DocumentStoreError(
+          "version_conflict",
+          `Document version conflict${latest}; read the document first`,
+        );
+      }
+      return new DocumentStoreError(
+        "version_conflict",
+        detail || "Document conflict in cloud document service",
+      );
+    }
+    if (status === 413) {
+      const limit = typeof body.maxBytes === "number" ? ` (max ${body.maxBytes} bytes)` : "";
+      return new DocumentStoreError(
+        "too_large",
+        detail || `Document content exceeds cloud size limit${limit}`,
+      );
+    }
+    if (status >= 500) {
+      return new DocumentStoreError(
+        "unavailable",
+        detail
+          ? `Cloud document service error (HTTP ${status}): ${detail}`
+          : `Cloud document service error (HTTP ${status})`,
+      );
+    }
+    return new DocumentStoreError(
+      "unavailable",
+      detail
+        ? `Cloud document request failed (HTTP ${status}): ${detail}`
+        : `Cloud document request failed (HTTP ${status})`,
+    );
+  }
+}
