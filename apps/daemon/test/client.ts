@@ -44,6 +44,8 @@ export const connectClient = async (
   const setupChanged: { agent: string; revision?: number }[] = [];
   /** Every `_cycle/agent_auth_completed` this client was sent, in order. */
   const authCompleted: { flowId: string; agent: string; ok: boolean; reason?: string }[] = [];
+  /** Every `_cycle/doc/changed` this client was sent, in order. */
+  const docChanged: unknown[] = [];
   const app = client({ name: "test-client" })
     .onConnect((connection) => {
       agent = connection.agent;
@@ -135,6 +137,13 @@ export const connectClient = async (
         listChanged++;
       },
     )
+    .onNotification(
+      "_cycle/doc/changed",
+      (p: unknown) => p as object,
+      ({ params }) => {
+        docChanged.push(params);
+      },
+    )
     .onRequest(methods.client.elicitation.create, async ({ params }) => {
       elicitations.push(params);
       const answer = options.onElicitation?.(params) ?? { action: "decline" };
@@ -171,6 +180,7 @@ export const connectClient = async (
     pluginsChanged,
     setupChanged,
     authCompleted,
+    docChanged,
     /** Every `_cycle/plan_usage_changed` this client was sent, in order. */
     planUsage,
     terminal,

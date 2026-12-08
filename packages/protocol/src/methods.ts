@@ -214,7 +214,12 @@ export const DocChangedSchema = z.union([
   }).strict(),
 ]);
 export type DocChanged = z.infer<typeof DocChangedSchema>;
-export const DocJobSchema = obj({ ...fields("path commentId", S), intent: DocIntentSchema });
+export const DocJobSchema = obj({
+  ...fields("path commentId", S),
+  intent: DocIntentSchema,
+  documentId: DocId.optional(),
+  version: Pos.optional(),
+});
 export type DocJob = z.infer<typeof DocJobSchema>;
 
 export const DocumentChangeKindSchema = zEnum("created updated");

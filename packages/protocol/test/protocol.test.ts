@@ -9,6 +9,7 @@ import {
   DOC_CHANGED,
   DOCUMENT_CHANGED,
   DocChangedSchema,
+  DocJobSchema,
   DocReadSchema,
   DocumentChangedSchema,
   DocumentChangeKindSchema,
@@ -864,4 +865,42 @@ test("_cycle/doc/* and DOC_CHANGED support both session/path and documentId/vers
   ]) {
     expect(DocChangedSchema.safeParse(bad).success).toBe(false);
   }
+
+  expect(DocJobSchema.parse({ path: "a.md", commentId: "c1", intent: "ask" })).toEqual({
+    path: "a.md",
+    commentId: "c1",
+    intent: "ask",
+  });
+  expect(
+    DocJobSchema.parse({
+      path: ".cycle/docs/doc-1/a.md",
+      commentId: "c1",
+      intent: "edit",
+      documentId: "doc-1",
+      version: 2,
+    }),
+  ).toEqual({
+    path: ".cycle/docs/doc-1/a.md",
+    commentId: "c1",
+    intent: "edit",
+    documentId: "doc-1",
+    version: 2,
+  });
+  expect(
+    DocJobSchema.safeParse({
+      path: ".cycle/docs/doc-1/a.md",
+      commentId: "c1",
+      intent: "edit",
+      documentId: "",
+    }).success,
+  ).toBe(false);
+  expect(
+    DocJobSchema.safeParse({
+      path: ".cycle/docs/doc-1/a.md",
+      commentId: "c1",
+      intent: "edit",
+      documentId: "doc-1",
+      version: 0,
+    }).success,
+  ).toBe(false);
 });

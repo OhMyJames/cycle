@@ -49,6 +49,17 @@ export type DocsOptions = {
   maxConflictRetries?: number;
 };
 
+const sanitizeSegment = (raw: string, fallback: string): string => {
+  const cleaned = raw.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+/, "");
+  return cleaned.length > 0 && cleaned !== "." && cleaned !== ".." ? cleaned : fallback;
+};
+
+export const materializedDocRelPath = (documentId: string, docPath: string): string => {
+  const safeId = sanitizeSegment(documentId, "doc");
+  const safeBase = sanitizeSegment(basename(docPath), `${safeId}.md`);
+  return `.cycle/docs/${safeId}/${safeBase}`;
+};
+
 export const docPrompt = (input: {
   path: string;
   anchor: DocAnchor;

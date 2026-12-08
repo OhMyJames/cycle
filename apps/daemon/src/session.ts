@@ -103,6 +103,16 @@ export const checkedConfig = (agent: AgentDefinition, raw: unknown): Record<stri
   return raw as Record<string, string>;
 };
 
+export type DocTurnBefore = {
+  version: string;
+  materialized?: {
+    fullPath: string;
+    text: string;
+    documentVersion: number;
+    ownerSessionId: string;
+  };
+};
+
 export class Session {
   readonly id: string;
   entry: SessionEntry;
@@ -117,7 +127,7 @@ export class Session {
         job: DocJob;
         said: Map<string, string>;
         lastId: string | undefined;
-        before: Promise<string | undefined>;
+        before: Promise<DocTurnBefore | undefined>;
       }
     | undefined;
   promptSuggestions: boolean | undefined;
