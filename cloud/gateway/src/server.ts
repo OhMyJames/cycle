@@ -18,6 +18,7 @@ import { type BrokerFetch, createOidcBroker } from "./oidc-broker.ts";
 import type { GatewayStore } from "./store/types.ts";
 import { createTokensApi } from "./tokens.ts";
 import { createWebSession } from "./web-session.ts";
+import { createWebStatic } from "./web-static.ts";
 
 const SEC = Object.entries(
   kv("x-content-type-options:nosniff,referrer-policy:no-referrer,x-frame-options:DENY"),
@@ -64,6 +65,9 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
     });
   const [broker, tokens] = [createOidcBroker(deps), createTokensApi({ store, auth })];
   const webSession = createWebSession(deps);
+  const webStatic = config.webApp
+    ? createWebStatic({ basePath: config.basePath, webApp: config.webApp })
+    : null;
   const bfOpt = config.bifrost ? { bifrost: config.bifrost } : {};
   const fOpt = deps.fetch ? { fetch: deps.fetch } : {};
   const models = createModelsProxy({ auth, ...bfOpt, ...fOpt, ...nowOpt });
@@ -121,7 +125,10 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
         (await tokens.handle(req, path)) ??
         handleProjects(req, path) ??
         (await models.handle(req, path, server));
-      const r2 = r1 ?? (documents ? await documents.handle(req, path) : null);
+      const r2 =
+        r1 ??
+        (documents ? await documents.handle(req, path) : null) ??
+        (webStatic ? webStatic.handle(req, path) : null);
       return sec(
         r2 ?? (await loop.handleRpc(req, path, auth)) ?? json(404, { error: "not_found" }),
       );
