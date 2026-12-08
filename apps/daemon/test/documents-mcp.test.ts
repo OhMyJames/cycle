@@ -865,3 +865,104 @@ test("ConnectorService gates documents exposure asynchronously, bounds slow gate
   const afterThrow = await service.serversFor("sess-err", repoDir, new Set());
   expect(afterThrow).toEqual([]);
 });
+
+test("later session resolves matched project after an earlier transient project-list fetch failure without manual cache clear", async () => {
+  const token = "cyc_gw_transient_token";
+  let failNext = true;
+  const gw = startFakeGateway({
+    token,
+    projects: [
+      {
+        projectKey: "infra.CYC",
+        name: "Cycle",
+        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+      },
+    ],
+  });
+  cleanups.push(gw.stop);
+
+  // Wrap gateway with a transient 503 proxy on the first /loop/rpc call.
+  const proxy = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (req) => {
+      const url = new URL(req.url);
+      if (url.pathname === "/loop/rpc" && failNext) {
+        failNext = false;
+        return new Response(JSON.stringify({ error: "loop_paused" }), { status: 503 });
+      }
+      return fetch(`${gw.baseUrl}${url.pathname}${url.search}`, {
+        method: req.method,
+        headers: req.headers,
+        ...(req.method === "GET" || req.method === "HEAD" ? {} : { body: await req.arrayBuffer() }),
+      });
+    },
+  });
+  cleanups.push(() => proxy.stop(true));
+
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-transient-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const repoDir = join(dataDir, "repo");
+  await initGitRepo(repoDir, "https://github.com/OhMyJames/cycle.git");
+
+  const fake = fakeAgent({}, { mcpHttp: true });
+  const daemon = await Daemon.start({
+    dataDir,
+    agents: [fake.definition],
+  });
+  cleanups.push(() => daemon.close());
+
+  const c = await connectClient(daemon);
+  await c.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: `http://127.0.0.1:${proxy.port}`,
+    token,
+    userId: "user-1",
+    label: "desktop",
+  });
+
+  // First session hits transient 503 -> no connector exposed.
+  await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  expect(findDocsServer(fake.log.news[0])).toBeUndefined();
+
+  // Second session in the same daemon retries without manual clearCache and gets the connector.
+  await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  const docsServer = findDocsServer(fake.log.news[1]);
+  expect(docsServer).toBeDefined();
+  const created = parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(docsServer as HttpMcpServer, "create_document", {
+      title: "Recovered",
+      content: "# ok",
+    }),
+  );
+  expect(created.version).toBe(1);
+  expect(gw.createdInProjects).toEqual(["infra.CYC"]);
+});
+
+test("ConnectorService.serversFor does not register a session released or closed while canExpose is pending", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-race-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+  const service = await ConnectorService.load(dataDir);
+  cleanups.push(() => service.close());
+
+  const resolvers: Array<(ok: boolean) => void> = [];
+  service.useDocuments({
+    store: new InMemoryDocumentStore(),
+    canExpose: () =>
+      new Promise<boolean>((resolve) => {
+        resolvers.push(resolve);
+      }),
+  });
+
+  const pendingRelease = service.serversFor("sess-released", dataDir, new Set());
+  await until(() => resolvers.length === 1, "canExpose to start");
+  service.release("sess-released");
+  resolvers.shift()?.(true);
+  expect(await pendingRelease).toEqual([]);
+
+  const pendingClose = service.serversFor("sess-closed", dataDir, new Set());
+  await until(() => resolvers.length === 1, "canExpose to start before close");
+  service.close();
+  resolvers.shift()?.(true);
+  expect(await pendingClose).toEqual([]);
+});

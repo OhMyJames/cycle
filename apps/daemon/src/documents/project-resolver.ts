@@ -1,9 +1,30 @@
+import { z } from "zod";
 import { repositoryOf, runGit } from "../git.ts";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+const DEFAULT_CACHE_TTL_MS = 60_000;
 const PROJECTS_LIST_METHOD = "loop/projects/list";
 const ALLOWED_URL_PROTOCOLS = new Set(["https:", "http:", "ssh:", "git:"]);
 const SCP_SSH_RE = /^(?:[^@/\s]+@)?([A-Za-z0-9][A-Za-z0-9.-]+):(.+)$/;
+
+const ProjectForgeSchema = z.enum(["github", "gitlab"]);
+const ProjectEntrySchema = z.object({
+  projectKey: z.string().min(1),
+  name: z.string().min(1),
+  repo: z.object({
+    displayName: z.string().min(1),
+    forge: ProjectForgeSchema,
+  }),
+});
+const ProjectsListResultSchema = z.object({
+  projects: z.array(ProjectEntrySchema),
+});
+
+type ProjectForge = z.infer<typeof ProjectForgeSchema>;
+const FORGE_HOSTS: Record<ProjectForge, string> = {
+  github: "github.com",
+  gitlab: "gitlab.com",
+};
 
 export type ProjectFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -13,15 +34,7 @@ export type RepoIdentity = {
   canonical: string;
 };
 
-export type CloudProjectEntry = {
-  projectKey: string;
-  name: string;
-  repo: {
-    displayName: string;
-    forge: "github" | "gitlab";
-    url?: string;
-  };
-};
+export type CloudProjectEntry = z.infer<typeof ProjectEntrySchema>;
 
 export type ProjectResolverOptions = {
   baseUrl: string | (() => string | undefined | Promise<string | undefined>);
@@ -29,6 +42,8 @@ export type ProjectResolverOptions = {
   fallbackProjectKey?: string | (() => string | undefined | Promise<string | undefined>);
   fetch?: ProjectFetch;
   timeoutMs?: number;
+  cacheTtlMs?: number;
+  now?: () => number;
   resolveRepo?: (cwd: string) => Promise<RepoIdentity | undefined>;
 };
 
@@ -125,38 +140,21 @@ export const resolveRepoIdentityFromCwd = async (
   return url ? normalizeRepoUrl(url) : undefined;
 };
 
-const forgeMatchesHost = (forge: "github" | "gitlab", host: string): boolean =>
-  forge === "github"
-    ? host === "github.com" || host.includes("github")
-    : host === "gitlab.com" || host.includes("gitlab");
-
 export const matchProjectForRepo = (
   projects: readonly CloudProjectEntry[],
   repo: RepoIdentity,
 ): string | undefined => {
   let bestKey: string | undefined;
-  let bestTier = Number.POSITIVE_INFINITY;
 
   for (const project of projects) {
     const key = project.projectKey.trim();
     if (!key) continue;
+    if (repo.host !== FORGE_HOSTS[project.repo.forge]) continue;
 
-    let tier: number | undefined;
-    if (typeof project.repo.url === "string" && project.repo.url.trim().length > 0) {
-      const normalized = normalizeRepoUrl(project.repo.url);
-      if (normalized && normalized.canonical === repo.canonical) {
-        tier = 0;
-      }
-    } else {
-      const displayPath = normalizeRepoPath(project.repo.displayName);
-      if (displayPath && displayPath === repo.path) {
-        tier = forgeMatchesHost(project.repo.forge, repo.host) ? 1 : 2;
-      }
-    }
+    const displayPath = normalizeRepoPath(project.repo.displayName);
+    if (!displayPath || displayPath !== repo.path) continue;
 
-    if (tier === undefined) continue;
-    if (tier < bestTier || (tier === bestTier && (bestKey === undefined || key < bestKey))) {
-      bestTier = tier;
+    if (bestKey === undefined || key < bestKey) {
       bestKey = key;
     }
   }
@@ -176,49 +174,15 @@ const normalizeGatewayBaseUrl = (raw: string): string | undefined => {
   }
 };
 
-const parseProjectEntry = (raw: unknown): CloudProjectEntry | undefined => {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-  const item = raw as Record<string, unknown>;
-  if (typeof item.projectKey !== "string" || item.projectKey.length === 0) return undefined;
-  if (typeof item.name !== "string" || item.name.length === 0) return undefined;
-  if (typeof item.repo !== "object" || item.repo === null || Array.isArray(item.repo)) {
-    return undefined;
-  }
-  const repo = item.repo as Record<string, unknown>;
-  if (typeof repo.displayName !== "string" || repo.displayName.length === 0) return undefined;
-  if (repo.forge !== "github" && repo.forge !== "gitlab") return undefined;
-  const rawUrl = repo.url;
-  return {
-    projectKey: item.projectKey,
-    name: item.name,
-    repo: {
-      displayName: repo.displayName,
-      forge: repo.forge,
-      ...(typeof rawUrl === "string" && rawUrl.trim().length > 0 ? { url: rawUrl.trim() } : {}),
-    },
-  };
-};
+type FetchProjectsResult = { ok: true; projects: readonly CloudProjectEntry[] } | { ok: false };
 
-const parseProjectsRpcResponse = (raw: unknown): CloudProjectEntry[] => {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return [];
+const parseProjectsRpcResponse = (raw: unknown): FetchProjectsResult => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { ok: false };
   const envelope = raw as Record<string, unknown>;
-  if (envelope.error !== undefined) return [];
-  if (
-    typeof envelope.result !== "object" ||
-    envelope.result === null ||
-    Array.isArray(envelope.result)
-  ) {
-    return [];
-  }
-  const rawProjects = (envelope.result as Record<string, unknown>).projects;
-  if (!Array.isArray(rawProjects)) return [];
-  const entries: CloudProjectEntry[] = [];
-  for (const item of rawProjects) {
-    const parsed = parseProjectEntry(item);
-    if (!parsed) return [];
-    entries.push(parsed);
-  }
-  return entries;
+  if (envelope.error !== undefined) return { ok: false };
+  const parsed = ProjectsListResultSchema.safeParse(envelope.result);
+  if (!parsed.success) return { ok: false };
+  return { ok: true, projects: parsed.data.projects };
 };
 
 export class DocumentProjectResolver {
@@ -227,8 +191,12 @@ export class DocumentProjectResolver {
   readonly #fallbackProjectKey: ProjectResolverOptions["fallbackProjectKey"];
   readonly #fetch: ProjectFetch;
   readonly #timeoutMs: number;
+  readonly #cacheTtlMs: number;
+  readonly #now: () => number;
   readonly #resolveRepo: (cwd: string) => Promise<RepoIdentity | undefined>;
-  #cache: { key: string; promise: Promise<readonly CloudProjectEntry[]> } | undefined;
+  #cache: { key: string; projects: readonly CloudProjectEntry[]; expiresAt: number } | undefined;
+  #inFlight: { key: string; promise: Promise<readonly CloudProjectEntry[]> } | undefined;
+  #cacheGen = 0;
 
   constructor(options: ProjectResolverOptions) {
     this.#baseUrl = options.baseUrl;
@@ -236,22 +204,45 @@ export class DocumentProjectResolver {
     this.#fallbackProjectKey = options.fallbackProjectKey;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.#cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+    this.#now = options.now ?? Date.now;
     this.#resolveRepo = options.resolveRepo ?? resolveRepoIdentityFromCwd;
   }
 
   clearCache(): void {
+    this.#cacheGen += 1;
     this.#cache = undefined;
+    this.#inFlight = undefined;
   }
 
   async listProjects(): Promise<readonly CloudProjectEntry[]> {
     const conn = await this.#resolveConnection();
     if (!conn) return [];
     const cacheKey = `${conn.baseUrl}\0${conn.token}`;
-    if (this.#cache?.key === cacheKey) {
-      return this.#cache.promise;
+    if (this.#cache && this.#cache.key === cacheKey && this.#now() < this.#cache.expiresAt) {
+      return this.#cache.projects;
     }
-    const promise = this.#fetchProjects(conn.baseUrl, conn.token);
-    this.#cache = { key: cacheKey, promise };
+    if (this.#inFlight && this.#inFlight.key === cacheKey) {
+      return this.#inFlight.promise;
+    }
+    const gen = this.#cacheGen;
+    const promise = (async (): Promise<readonly CloudProjectEntry[]> => {
+      const result = await this.#fetchProjects(conn.baseUrl, conn.token);
+      if (!result.ok) return [];
+      if (this.#cacheGen === gen) {
+        this.#cache = {
+          key: cacheKey,
+          projects: result.projects,
+          expiresAt: this.#now() + this.#cacheTtlMs,
+        };
+      }
+      return result.projects;
+    })().finally(() => {
+      if (this.#inFlight?.promise === promise) {
+        this.#inFlight = undefined;
+      }
+    });
+    this.#inFlight = { key: cacheKey, promise };
     return promise;
   }
 
@@ -309,7 +300,7 @@ export class DocumentProjectResolver {
     }
   }
 
-  async #fetchProjects(baseUrl: string, token: string): Promise<readonly CloudProjectEntry[]> {
+  async #fetchProjects(baseUrl: string, token: string): Promise<FetchProjectsResult> {
     try {
       const res = await this.#fetch(`${baseUrl}/loop/rpc`, {
         method: "POST",
@@ -325,11 +316,11 @@ export class DocumentProjectResolver {
         }),
         signal: AbortSignal.timeout(this.#timeoutMs),
       });
-      if (!res.ok) return [];
+      if (!res.ok) return { ok: false };
       const body = (await res.json()) as unknown;
       return parseProjectsRpcResponse(body);
     } catch {
-      return [];
+      return { ok: false };
     }
   }
 }

@@ -983,6 +983,78 @@ describe("CloudDocumentStore", () => {
     expect(gw.requests.filter((r) => r.pathname === "/loop/rpc")).toHaveLength(1);
     expect(gw.requests.filter((r) => r.pathname.includes("/documents"))).toHaveLength(0);
   });
+
+  test("clearCache and forgetSession drop cached session and document project mappings", async () => {
+    const token = "cyc_gw_cache_clear_token";
+    let activeProject = "proj.A";
+    const gw = await startFakeGateway({
+      token,
+      projectKey: "proj.A",
+      projects: [
+        { projectKey: "proj.A", name: "A", repo: { displayName: "org/a", forge: "github" } },
+        { projectKey: "proj.B", name: "B", repo: { displayName: "org/b", forge: "github" } },
+        { projectKey: "proj.C", name: "C", repo: { displayName: "org/c", forge: "github" } },
+      ],
+    });
+    cleanups.push(gw.stop);
+
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      projectResolver: {
+        resolve: async () => activeProject,
+      },
+    });
+
+    const doc1 = await store.create({
+      sessionId: "sess-1",
+      title: "First",
+      content: "v1",
+    });
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/proj.A/documents",
+      ),
+    ).toBe(true);
+
+    // Changing resolver output while session is cached still uses proj.A.
+    activeProject = "proj.B";
+    await store.create({
+      sessionId: "sess-1",
+      title: "Second",
+      content: "v1",
+    });
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/proj.B/documents",
+      ),
+    ).toBe(false);
+
+    // forgetSession drops the cached session mapping so next call resolves to proj.B.
+    store.forgetSession("sess-1");
+    await store.create({
+      sessionId: "sess-1",
+      title: "Third",
+      content: "v1",
+    });
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/proj.B/documents",
+      ),
+    ).toBe(true);
+
+    // clearCache drops both session and document project caches.
+    activeProject = "proj.C";
+    store.clearCache();
+    await store.listVersions(doc1.documentId).catch(() => undefined);
+    expect(
+      gw.requests.some(
+        (r) =>
+          r.method === "GET" &&
+          r.pathname === `/v1/projects/proj.C/documents/${doc1.documentId}/versions`,
+      ),
+    ).toBe(true);
+  });
 });
 
 type HttpMcpServer = {

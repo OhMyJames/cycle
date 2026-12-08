@@ -14,6 +14,16 @@ import {
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_CREATE_COLLISION_RETRIES = 3;
 const MAX_PATH_SEGMENT_LENGTH = 120;
+const MAX_PROJECT_CACHE_ENTRIES = 1_000;
+
+const setBounded = (map: Map<string, string>, key: string, value: string): void => {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= MAX_PROJECT_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+};
 
 const GATEWAY_DOCS_API = {
   collectionPath: (projectKey: string) =>
@@ -209,6 +219,15 @@ export class CloudDocumentStore implements DocumentStore {
     this.#fetch = options.fetch ?? globalThis.fetch;
   }
 
+  clearCache(): void {
+    this.#sessionProjects.clear();
+    this.#docProjects.clear();
+  }
+
+  forgetSession(sessionId: string): void {
+    this.#sessionProjects.delete(sessionId);
+  }
+
   async create(input: CreateDocumentInput): Promise<DocumentSummary> {
     this.#assertSize(input.content);
     await this.#resolveConnection();
@@ -242,7 +261,7 @@ export class CloudDocumentStore implements DocumentStore {
           "Cloud document service returned an invalid create response",
         );
       }
-      this.#docProjects.set(data.document.id, projectKey);
+      setBounded(this.#docProjects, data.document.id, projectKey);
       this.#metaCache.set(this.#cacheKey(res.baseUrl, projectKey, data.document.id), {
         title: input.title,
         createdBySessionId: input.sessionId,
@@ -288,7 +307,7 @@ export class CloudDocumentStore implements DocumentStore {
         "Cloud document service returned an invalid update response",
       );
     }
-    this.#docProjects.set(data.document.id, projectKey);
+    setBounded(this.#docProjects, data.document.id, projectKey);
     const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
     const title = this.#metaCache.get(key)?.title ?? titleFromPath(data.document.path);
     if (!this.#metaCache.has(key)) {
@@ -329,7 +348,7 @@ export class CloudDocumentStore implements DocumentStore {
       data.encoding === "base64"
         ? Buffer.from(data.content, "base64").toString("utf8")
         : data.content;
-    this.#docProjects.set(data.document.id, projectKey);
+    setBounded(this.#docProjects, data.document.id, projectKey);
     const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
     const cached = this.#metaCache.get(key);
     const title = cached?.title ?? titleFromPath(data.document.path);
@@ -447,7 +466,7 @@ export class CloudDocumentStore implements DocumentStore {
     }
 
     if (sessionId !== undefined) {
-      this.#sessionProjects.set(sessionId, resolved);
+      setBounded(this.#sessionProjects, sessionId, resolved);
     }
     return resolved;
   }

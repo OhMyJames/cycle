@@ -232,8 +232,10 @@ export class ConnectorService {
   readonly #detaching = new Map<string, number>();
   readonly #flowMeta = new WeakMap<AuthFlow, { server: string; epoch: number }>();
   readonly #sessions = new Map<string, Slot>();
+  readonly #pendingSessions = new Map<string, symbol>();
   readonly #bridgeEpochs = new Map<string, number>();
   readonly #stopping = new Map<string, number>();
+  #closed = false;
   #syncing: Promise<unknown> = Promise.resolve();
   #gateway: McpGateway | undefined;
   #worktrees: { host: W.WorktreeHost; agents: ReadonlySet<string> } | undefined;
@@ -819,54 +821,63 @@ export class ConnectorService {
     agentId?: string,
     origin?: P.SessionOrigin,
   ): Promise<McpServer[]> {
-    const nameOf = (e: S.CatalogEntry) => e.origin?.agentName ?? e.name;
-    const entries = (await this.#catalog.list()).filter(
-      (e) =>
-        e.enabled &&
-        !taken.has(nameOf(e)) &&
-        (!e.origin || e.origin.agentId === "cycle" || e.origin.agentId === agentId),
-    );
+    if (this.#closed) return [];
     this.release(sid);
-    const wt = Boolean(
-      this.#worktrees &&
-        agentId &&
-        this.#worktrees.agents.has(agentId) &&
-        !taken.has(W.WORKTREE_SERVER_NAME) &&
-        (await repositoryOf(cwd)),
-    );
-    const docsHost = this.#documents;
-    let docs = Boolean(
-      docsHost &&
-        origin?.kind !== "loop" &&
-        !taken.has(D.DOCUMENTS_SERVER_NAME) &&
-        !entries.some((e) => nameOf(e) === D.DOCUMENTS_SERVER_NAME),
-    );
-    if (docs && docsHost?.canExpose) {
-      try {
-        docs = (await docsHost.canExpose(sid, cwd)) && this.#documents === docsHost;
-      } catch {
-        docs = false;
+    const token = Symbol();
+    this.#pendingSessions.set(sid, token);
+    try {
+      const nameOf = (e: S.CatalogEntry) => e.origin?.agentName ?? e.name;
+      const entries = (await this.#catalog.list()).filter(
+        (e) =>
+          e.enabled &&
+          !taken.has(nameOf(e)) &&
+          (!e.origin || e.origin.agentId === "cycle" || e.origin.agentId === agentId),
+      );
+      const wt = Boolean(
+        this.#worktrees &&
+          agentId &&
+          this.#worktrees.agents.has(agentId) &&
+          !taken.has(W.WORKTREE_SERVER_NAME) &&
+          (await repositoryOf(cwd)),
+      );
+      const docsHost = this.#documents;
+      let docs = Boolean(
+        docsHost &&
+          origin?.kind !== "loop" &&
+          !taken.has(D.DOCUMENTS_SERVER_NAME) &&
+          !entries.some((e) => nameOf(e) === D.DOCUMENTS_SERVER_NAME),
+      );
+      if (docs && docsHost?.canExpose) {
+        try {
+          docs = (await docsHost.canExpose(sid, cwd)) && this.#documents === docsHost;
+        } catch {
+          docs = false;
+        }
       }
+      if (this.#closed || this.#pendingSessions.get(sid) !== token) return [];
+      if (entries.length === 0 && !wt && !docs) return [];
+      this.#gateway ??= McpGateway.start((s, c, r) => this.#forward(s, c, r));
+      this.#sessions.set(sid, { cwd, bridges: new Map(), starting: new Map(), active: true });
+      const key = this.#gateway.grant(sid, [
+        ...entries.map((e) => e.id),
+        ...(wt ? [W.WORKTREE_CONNECTOR_ID] : []),
+        ...(docs ? [D.DOCUMENTS_CONNECTOR_ID] : []),
+      ]);
+      const [gw, headers] = [this.#gateway, [{ name: "Authorization", value: `Bearer ${key}` }]];
+      const mk = (name: string, id: string): McpServer =>
+        ({ type: "http", name, url: gw.endpoint(id), headers }) as McpServer;
+      return [
+        ...(wt ? [mk(W.WORKTREE_SERVER_NAME, W.WORKTREE_CONNECTOR_ID)] : []),
+        ...(docs ? [mk(D.DOCUMENTS_SERVER_NAME, D.DOCUMENTS_CONNECTOR_ID)] : []),
+        ...entries.map((e) => mk(nameOf(e), e.id)),
+      ];
+    } finally {
+      if (this.#pendingSessions.get(sid) === token) this.#pendingSessions.delete(sid);
     }
-    if (entries.length === 0 && !wt && !docs) return [];
-    this.#gateway ??= McpGateway.start((s, c, r) => this.#forward(s, c, r));
-    this.#sessions.set(sid, { cwd, bridges: new Map(), starting: new Map(), active: true });
-    const key = this.#gateway.grant(sid, [
-      ...entries.map((e) => e.id),
-      ...(wt ? [W.WORKTREE_CONNECTOR_ID] : []),
-      ...(docs ? [D.DOCUMENTS_CONNECTOR_ID] : []),
-    ]);
-    const [gw, headers] = [this.#gateway, [{ name: "Authorization", value: `Bearer ${key}` }]];
-    const mk = (name: string, id: string): McpServer =>
-      ({ type: "http", name, url: gw.endpoint(id), headers }) as McpServer;
-    return [
-      ...(wt ? [mk(W.WORKTREE_SERVER_NAME, W.WORKTREE_CONNECTOR_ID)] : []),
-      ...(docs ? [mk(D.DOCUMENTS_SERVER_NAME, D.DOCUMENTS_CONNECTOR_ID)] : []),
-      ...entries.map((e) => mk(nameOf(e), e.id)),
-    ];
   }
 
   release(sid: string): void {
+    this.#pendingSessions.delete(sid);
     this.#gateway?.revoke(sid);
     const slot = this.#sessions.get(sid);
     if (!slot) return;
@@ -878,6 +889,8 @@ export class ConnectorService {
   }
 
   close(): void {
+    this.#closed = true;
+    this.#pendingSessions.clear();
     for (const sid of [...this.#sessions.keys()]) this.release(sid);
     this.#gateway?.stop();
     this.#gateway = undefined;

@@ -136,6 +136,7 @@ export class Daemon {
   readonly #docs = new Docs();
   readonly #modelProviders: ModelProviders;
   readonly #gateway: GatewayCredentialStore;
+  readonly #cloudDocs: CloudDocumentStore | undefined;
   readonly #unsubGatewayDocs: (() => void) | undefined;
   readonly #connectors: ConnectorService;
   readonly #plugins: PluginService;
@@ -250,6 +251,7 @@ export class Daemon {
           projectResolver,
           resolveSessionCwd: (sessionId) => this.#index.get(sessionId)?.cwd,
         });
+        this.#cloudDocs = cloudStore;
         const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {
           store: cloudStore,
           onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
@@ -262,6 +264,7 @@ export class Daemon {
         syncCloudDocs(initialGatewayCredential);
         this.#unsubGatewayDocs = gateway.onChange((_ev, next) => {
           projectResolver.clearCache();
+          cloudStore.clearCache();
           syncCloudDocs(next);
         });
       }
@@ -603,6 +606,7 @@ export class Daemon {
       await s.log.close();
     }
     this.#sessions.clear();
+    this.#cloudDocs?.clearCache();
     this.#connectors.close();
     await Promise.all([
       this.#modelProviders.close(),
@@ -1913,6 +1917,7 @@ export class Daemon {
     else this.#log.info("agent_closed", info);
     s.link = undefined;
     this.#connectors.release(s.id);
+    this.#cloudDocs?.forgetSession(s.id);
     this.#abortPending(s);
     void this.#write(s, { kind: "meta", data: { event: "agent_exited" } });
     s.endSubagents();

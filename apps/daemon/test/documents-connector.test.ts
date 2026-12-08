@@ -489,12 +489,18 @@ test("DocumentProjectResolver: match beats config, no match falls back to config
   expect(await resolverNoFallback.resolve({ cwd: unmatchedDir })).toBeUndefined();
 });
 
-test("matchProjectForRepo chooses deterministically on multiple matches", () => {
-  const repo = normalizeRepoUrl("https://github.com/org/repo.git");
-  expect(repo).toBeDefined();
-  if (!repo) return;
+test("matchProjectForRepo requires strict forge host match and chooses deterministically on multiple matches", () => {
+  const ghRepo = normalizeRepoUrl("https://github.com/org/repo.git");
+  const glRepo = normalizeRepoUrl("https://gitlab.com/org/repo.git");
+  const corpGlRepo = normalizeRepoUrl("https://gitlab.corp/org/repo.git");
+  const fakeGhRepo = normalizeRepoUrl("https://mygithub.example.com/org/repo.git");
+  expect(ghRepo).toBeDefined();
+  expect(glRepo).toBeDefined();
+  expect(corpGlRepo).toBeDefined();
+  expect(fakeGhRepo).toBeDefined();
+  if (!ghRepo || !glRepo || !corpGlRepo || !fakeGhRepo) return;
 
-  // Same tier: lexicographically smallest projectKey wins regardless of input order.
+  // Same host and path: lexicographically smallest projectKey wins regardless of input order.
   expect(
     matchProjectForRepo(
       [
@@ -514,43 +520,115 @@ test("matchProjectForRepo chooses deterministically on multiple matches", () => 
           repo: { displayName: "org/repo", forge: "github" },
         },
       ],
-      repo,
+      ghRepo,
     ),
   ).toBe("team.ALPHA");
 
-  // Forge alignment with host beats mismatched forge even if key is lexicographically larger.
+  // Strict forge host match: gitlab project never matches github.com, and github project never matches gitlab.com.
   expect(
     matchProjectForRepo(
-      [
-        { projectKey: "a.GITLAB", name: "GL", repo: { displayName: "org/repo", forge: "gitlab" } },
-        { projectKey: "z.GITHUB", name: "GH", repo: { displayName: "org/repo", forge: "github" } },
-      ],
-      repo,
+      [{ projectKey: "a.GITLAB", name: "GL", repo: { displayName: "org/repo", forge: "gitlab" } }],
+      ghRepo,
     ),
-  ).toBe("z.GITHUB");
+  ).toBeUndefined();
+  expect(
+    matchProjectForRepo(
+      [{ projectKey: "a.GITHUB", name: "GH", repo: { displayName: "org/repo", forge: "github" } }],
+      glRepo,
+    ),
+  ).toBeUndefined();
+  expect(
+    matchProjectForRepo(
+      [{ projectKey: "a.GITLAB", name: "GL", repo: { displayName: "org/repo", forge: "gitlab" } }],
+      glRepo,
+    ),
+  ).toBe("a.GITLAB");
 
-  // Exact canonical repo.url match beats path-only match.
-  expect(
-    matchProjectForRepo(
-      [
-        {
-          projectKey: "a.PATHONLY",
-          name: "Path",
-          repo: { displayName: "org/repo", forge: "github" },
+  // Non-canonical hosts that merely contain "github" or "gitlab" never match.
+  const bothForges: CloudProjectEntry[] = [
+    { projectKey: "a.GITHUB", name: "GH", repo: { displayName: "org/repo", forge: "github" } },
+    { projectKey: "b.GITLAB", name: "GL", repo: { displayName: "org/repo", forge: "gitlab" } },
+  ];
+  expect(matchProjectForRepo(bothForges, corpGlRepo)).toBeUndefined();
+  expect(matchProjectForRepo(bothForges, fakeGhRepo)).toBeUndefined();
+});
+
+test("DocumentProjectResolver does not cache failed fetches and refreshes cache after TTL", async () => {
+  let nowMs = 1_000;
+  let attempt = 0;
+  const fetchFn: ProjectFetch = async () => {
+    attempt += 1;
+    if (attempt === 1) {
+      return new Response(JSON.stringify({ error: "loop_paused" }), { status: 503 });
+    }
+    if (attempt === 2) {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          projects: [
+            {
+              projectKey: "infra.CYC",
+              name: "Cycle",
+              repo: { displayName: "OhMyJames/cycle", forge: "github" },
+            },
+          ],
         },
-        {
-          projectKey: "z.EXACT",
-          name: "Exact",
-          repo: {
-            displayName: "org/repo",
-            forge: "github",
-            url: "git@github.com:org/repo.git",
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        projects: [
+          {
+            projectKey: "infra.CYC",
+            name: "Cycle",
+            repo: { displayName: "OhMyJames/cycle", forge: "github" },
           },
-        },
-      ],
-      repo,
-    ),
-  ).toBe("z.EXACT");
+          {
+            projectKey: "infra.NEW",
+            name: "New",
+            repo: { displayName: "OhMyJames/new-repo", forge: "github" },
+          },
+        ],
+      },
+    });
+  };
+
+  const resolver = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-1",
+    fetch: fetchFn,
+    cacheTtlMs: 30_000,
+    now: () => nowMs,
+  });
+
+  // First fetch fails -> treated as no match and NOT cached.
+  expect(
+    await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle.git" }),
+  ).toBeUndefined();
+  expect(attempt).toBe(1);
+
+  // Subsequent call retries without clearCache() and matches.
+  expect(await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle.git" })).toBe(
+    "infra.CYC",
+  );
+  expect(attempt).toBe(2);
+
+  // Within TTL: reuses cached list.
+  nowMs += 10_000;
+  expect(
+    await resolver.resolve({ repo: "https://github.com/OhMyJames/new-repo.git" }),
+  ).toBeUndefined();
+  expect(attempt).toBe(2);
+
+  // After TTL: refreshes and picks up new project membership.
+  nowMs += 30_000;
+  expect(await resolver.resolve({ repo: "https://github.com/OhMyJames/new-repo.git" })).toBe(
+    "infra.NEW",
+  );
+  expect(attempt).toBe(3);
 });
 
 test("DocumentProjectResolver caches project list across sequential and concurrent calls", async () => {
