@@ -1,9 +1,36 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 const REPO_ROOT = join(import.meta.dir, "../../..");
 const readRepoFile = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf8");
+
+function parseContextCopySources(dockerfile: string): string[] {
+  const sources: string[] = [];
+  for (const rawLine of dockerfile.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("COPY ")) continue;
+    const tokens = line.split(/\s+/).slice(1);
+    if (tokens.some((t) => t.startsWith("--from="))) continue;
+    const args = tokens.filter((t) => !t.startsWith("--"));
+    if (args.length < 2) continue;
+    for (const src of args.slice(0, -1)) {
+      sources.push(src.replace(/^\.\//, "").replace(/\/+$/, ""));
+    }
+  }
+  return sources;
+}
+
+function isWhitelisted(src: string, isDir: boolean, patterns: Set<string>): boolean {
+  if (patterns.has(src)) return true;
+  if (isDir && patterns.has(`${src}/**`)) return true;
+  const parts = src.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const prefix = parts.slice(0, i).join("/");
+    if (patterns.has(`${prefix}/**`)) return true;
+  }
+  return false;
+}
 
 describe("gateway image bundles web app", () => {
   test("Dockerfile builds apps/web, copies dist into runtime image, and sets CYCLE_GATEWAY_WEB_APP_DIR", () => {
@@ -22,22 +49,30 @@ describe("gateway image bundles web app", () => {
     expect(runtimeStage).toContain(`CYCLE_GATEWAY_WEB_APP_DIR=${targetDir}`);
   });
 
-  test("Dockerfile.dockerignore whitelists apps/web and packages/ui build inputs", () => {
+  test("Dockerfile.dockerignore whitelists every build-context COPY source in Dockerfile", () => {
+    const dockerfile = readRepoFile("deploy/gateway/Dockerfile");
     const dockerignore = readRepoFile("deploy/gateway/Dockerfile.dockerignore");
-    const lines = new Set(dockerignore.split(/\r?\n/).map((line) => line.trim()));
 
-    for (const required of [
-      "!tsconfig.json",
-      "!tsconfig.base.json",
-      "!apps/web/package.json",
-      "!apps/web/scripts/**",
-      "!apps/web/src/**",
-      "!packages/ui/package.json",
-      "!packages/ui/scripts/**",
-      "!packages/ui/src/**",
-      "!packages/analytics/package.json",
-    ]) {
-      expect(lines.has(required)).toBe(true);
+    const patterns = new Set(
+      dockerignore
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith("!"))
+        .map((line) => line.slice(1).replace(/^\.\//, "").replace(/\/+$/, "")),
+    );
+
+    const sources = parseContextCopySources(dockerfile);
+    expect(sources.length).toBeGreaterThan(0);
+    expect(sources).toContain("apps/web/scripts");
+    expect(sources).toContain("apps/web/src");
+    expect(sources).toContain("packages/ui/scripts");
+    expect(sources).toContain("packages/ui/src");
+
+    for (const src of sources) {
+      const fullPath = join(REPO_ROOT, src);
+      expect(existsSync(fullPath)).toBe(true);
+      const isDir = statSync(fullPath).isDirectory();
+      expect(isWhitelisted(src, isDir, patterns)).toBe(true);
     }
   });
 });
