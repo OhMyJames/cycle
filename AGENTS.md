@@ -16,7 +16,8 @@ Code is the only truth. No comments, no fluff.
 
 ## 界面
 
-改 `packages/ui` 或桌面端渲染进程前，先读 [DESIGN.md](DESIGN.md)、[cycle-design-taste](.claude/skills/cycle-design-taste/SKILL.md) 和 [packages/ui/AGENTS.md](packages/ui/AGENTS.md)。
+- 改 `packages/ui`、桌面端渲染进程或网页端（`apps/web`）前，先读 [DESIGN.md](DESIGN.md)、[cycle-design-taste](.claude/skills/cycle-design-taste/SKILL.md) 和 [packages/ui/AGENTS.md](packages/ui/AGENTS.md)。
+- 网页端（`apps/web`）由 `cloud/gateway` 同源托管（含 PWA 清单），与桌面端复用 `packages/ui` 组件；第一版仅覆盖团队账号浏览器会话登录、成员项目列表、文档列表与只读 Markdown 阅读（含历史版本切换），不含写入、批注、会话、推送或离线数据。
 
 ## 验证与预算
 
@@ -30,6 +31,7 @@ Code is the only truth. No comments, no fluff.
 - 用户可感知的新功能或交互变更须同次提交更新 `packages/analytics/src/events.ts`、[docs/analytics.md](docs/analytics.md) 并补测试；纯重构、内部修复和样式微调免除。
 - 只上报行为，属性限数字、布尔和固定枚举，禁止上报用户或 agent 内容、路径、标识符、配置值等自由文本。
 - 仅 Electron 主进程持有 PostHog key 并发送埋点；禁止开启自动采集、会话回放和异常自动收集。源码运行与测试不发真实数据，保留首次告知、用户开关及 `DO_NOT_TRACK` / `CYCLE_ANALYTICS=off`。
+- 网页端（`apps/web`）第一版不发埋点，也不引入任何埋点库。
 
 ## 安全红线
 
