@@ -1108,6 +1108,7 @@ test("Notice rows show relative time with full datetime tooltip and hide unparse
       CYC: {
         kind: "ok",
         notices: [
+          notice("review", 586, null, "Ready for review", fiveMinutesAgo),
           notice("operator", 587, null, "Check stagnant run", fiveMinutesAgo),
           {
             id: "CYC:operator:project",
@@ -1122,9 +1123,9 @@ test("Notice rows show relative time with full datetime tooltip and hide unparse
       },
     },
   });
-  const operator = await screen.findByRole("region", { name: "Operator suggestions" });
-  const openableRow = operator.querySelector<HTMLElement>(
-    '[data-slot="loop-notice"][data-id="CYC-587"]',
+  const needs = await screen.findByRole("region", { name: "Needs you" });
+  const openableRow = needs.querySelector<HTMLElement>(
+    '[data-slot="loop-notice"][data-id="CYC-586"]',
   );
   expect(openableRow).not.toBeNull();
   const openableAge = openableRow?.querySelector<HTMLTimeElement>(
@@ -1148,7 +1149,8 @@ test("Notice rows show relative time with full datetime tooltip and hide unparse
   expect(ageIndex).toBe(goIndex + 1);
   expect(chevronIndex).toBe(ageIndex + 1);
 
-  // Project-level notice (not openable): age follows body directly without action text or chevron.
+  // Expandable operator rows (with or without ticket id): age sits between body and expand chevron.
+  const operator = await screen.findByRole("region", { name: "Operator suggestions" });
   const projectRow = Array.from(
     operator.querySelectorAll<HTMLElement>('[data-slot="loop-notice"]'),
   ).find((el) => !el.hasAttribute("data-id"));
@@ -1162,15 +1164,299 @@ test("Notice rows show relative time with full datetime tooltip and hide unparse
   const projectChildren = Array.from(
     projectRow?.querySelector('[data-slot="loop-notice-open"]')?.children ?? [],
   );
-  expect(projectChildren.map((el) => el.getAttribute("data-slot"))).toEqual([
-    "loop-notice-icon",
-    "loop-notice-body",
-    "loop-column-age",
-  ]);
+  expect(
+    projectChildren.map((el) => el.getAttribute("data-slot") ?? el.tagName.toLowerCase()),
+  ).toEqual(["loop-notice-icon", "loop-notice-body", "loop-column-age", "svg"]);
 
   // Unparseable timestamp renders no time element.
-  const needs = await screen.findByRole("region", { name: "Needs you" });
   const badRow = needs.querySelector<HTMLElement>('[data-slot="loop-notice"][data-id="CYC-588"]');
   expect(badRow).not.toBeNull();
   expect(badRow?.querySelector('time[data-slot="loop-column-age"]')).toBeNull();
+});
+
+test("Supervisor and Operator notes expand to show full untruncated text and jump to their ticket when linked (CYC-638)", async () => {
+  const longSupervisor = `${"Push to branch auto/cyc-611 touched protected path rules and will be escalated by the merge gate for manual review. ".repeat(
+    4,
+  )}END_SUPERVISOR_MARKER`;
+  const longOperator = `${"No new anomalies detected and no actions proposed across the last several rounds of observation. ".repeat(
+    4,
+  )}END_OPERATOR_MARKER`;
+  const t611 = ticket(611, "In Progress");
+  const t612 = ticket(612, "In Progress");
+  const { user, calls } = await mountConsole({
+    loopBoards: { CYC: boardOf({ doing: [t611, t612] }) },
+    loopTickets: {
+      "CYC-611": detailOf(t611),
+      "CYC-612": detailOf(t612),
+    },
+    loopNotices: {
+      CYC: {
+        kind: "ok",
+        notices: [
+          notice("supervisor", 611, null, longSupervisor),
+          {
+            id: "CYC:supervisor:repo-config",
+            kind: "supervisor",
+            identifier: null,
+            text: "Repository config changed since startup (digest changed since startup)",
+            session: null,
+            at: "2026-11-26T00:00:00.000Z",
+          },
+          notice("operator", 612, null, longOperator),
+          {
+            id: "CYC:operator:project-idle",
+            kind: "operator",
+            identifier: null,
+            text: "No anomalies or proposed actions for this project.",
+            session: null,
+            at: "2026-11-26T00:00:00.000Z",
+          },
+        ],
+      },
+    },
+  });
+
+  const needs = await screen.findByRole("region", { name: "Needs you" });
+  const supTicketRow = needs.querySelector<HTMLElement>(
+    '[data-slot="loop-notice"][data-id="CYC-611"]',
+  ) as HTMLElement;
+  const supToggle = supTicketRow.querySelector<HTMLButtonElement>(
+    'button[data-slot="loop-notice-open"]',
+  ) as HTMLButtonElement;
+  expect(supToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(supTicketRow.querySelector('[data-slot="loop-notice-full"]')).toBeNull();
+
+  // Clicking the Supervisor row expands it instead of jumping immediately.
+  await user.click(supToggle);
+  expect(supToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(screen.queryByRole("complementary", { name: "CYC-611" })).toBeNull();
+  const supFull = supTicketRow.querySelector<HTMLElement>(
+    '[data-slot="loop-notice-full"]',
+  ) as HTMLElement;
+  expect(supFull.textContent).toBe(longSupervisor);
+  expect(getComputedStyle(supFull).whiteSpace).toBe("pre-wrap");
+
+  // Linked ticket button navigates to CYC-611.
+  await user.click(within(supTicketRow).getByRole("button", { name: "View ticket" }));
+  await screen.findByRole("complementary", { name: "CYC-611" });
+  expect(calls.some(([name, , id]) => name === "loopTicket" && id === "CYC-611")).toBe(true);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-611" })).toBeNull());
+
+  // Clicking again collapses it.
+  await user.click(supToggle);
+  expect(supToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(supTicketRow.querySelector('[data-slot="loop-notice-full"]')).toBeNull();
+
+  // Project-level Supervisor note (no ticket key) also expands, without a View ticket button.
+  const supProjectRow = Array.from(
+    needs.querySelectorAll<HTMLElement>('[data-slot="loop-notice"][data-notice="supervisor"]'),
+  ).find((el) => !el.hasAttribute("data-id")) as HTMLElement;
+  await user.click(
+    supProjectRow.querySelector<HTMLButtonElement>(
+      'button[data-slot="loop-notice-open"]',
+    ) as HTMLButtonElement,
+  );
+  expect(supProjectRow.querySelector('[data-slot="loop-notice-full"]')?.textContent).toContain(
+    "digest changed since startup",
+  );
+  expect(within(supProjectRow).queryByRole("button", { name: "View ticket" })).toBeNull();
+
+  // Operator note with ticket expands and jumps to ticket.
+  const operator = screen.getByRole("region", { name: "Operator suggestions" });
+  const opTicketRow = operator.querySelector<HTMLElement>(
+    '[data-slot="loop-notice"][data-id="CYC-612"]',
+  ) as HTMLElement;
+  await user.click(
+    opTicketRow.querySelector<HTMLButtonElement>(
+      'button[data-slot="loop-notice-open"]',
+    ) as HTMLButtonElement,
+  );
+  expect(opTicketRow.querySelector('[data-slot="loop-notice-full"]')?.textContent).toBe(
+    longOperator,
+  );
+  await user.click(within(opTicketRow).getByRole("button", { name: "View ticket" }));
+  await screen.findByRole("complementary", { name: "CYC-612" });
+
+  // Project-level Operator note expands without View ticket button.
+  const opProjectRow = Array.from(
+    operator.querySelectorAll<HTMLElement>('[data-slot="loop-notice"][data-notice="operator"]'),
+  ).find((el) => !el.hasAttribute("data-id")) as HTMLElement;
+  await user.click(
+    opProjectRow.querySelector<HTMLButtonElement>(
+      'button[data-slot="loop-notice-open"]',
+    ) as HTMLButtonElement,
+  );
+  expect(opProjectRow.querySelector('[data-slot="loop-notice-full"]')?.textContent).toContain(
+    "No anomalies or proposed actions",
+  );
+  expect(within(opProjectRow).queryByRole("button", { name: "View ticket" })).toBeNull();
+});
+
+test("Ignore confirms and removes only that Supervisor or Operator row without touching ticket/board/run; other notice kinds have no Ignore button (CYC-638)", async () => {
+  let activeNotices: LoopNotice[] = [
+    notice("review", 601, null, "Review needed"),
+    notice("supervisor", 602, null, "Branch touched protected paths"),
+    notice("supervisor", 603, null, "Second supervisor note"),
+    notice("operator", 604, null, "First operator note"),
+    notice("operator", 605, null, "Second operator note"),
+  ];
+  const loopNotices = {
+    get CYC(): { kind: "ok"; notices: LoopNotice[] } {
+      return { kind: "ok", notices: activeNotices };
+    },
+  };
+  const { user, calls } = await mountConsole({
+    loopNotices,
+    loopDismissNotices: (_projectKey, target) => {
+      if (Array.isArray(target)) {
+        const drop = new Set(target);
+        const before = activeNotices.length;
+        activeNotices = activeNotices.filter((n) => !drop.has(n.id));
+        return { kind: "ok", dismissed: before - activeNotices.length };
+      }
+      const before = activeNotices.length;
+      activeNotices = activeNotices.filter((n) => n.kind !== "operator");
+      return { kind: "ok", dismissed: before - activeNotices.length };
+    },
+  });
+
+  const needs = await screen.findByRole("region", { name: "Needs you" });
+  const reviewRow = needs.querySelector<HTMLElement>(
+    '[data-slot="loop-notice"][data-id="CYC-601"]',
+  ) as HTMLElement;
+  expect(within(reviewRow).queryByRole("button", { name: /Ignore/ })).toBeNull();
+
+  // Cancel sends nothing.
+  await user.click(within(needs).getByRole("button", { name: "Ignore CYC-602" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog.textContent).toContain("Branch touched protected paths");
+  await user.click(within(dialog).getByRole("button", { name: /Cancel/ }));
+  expect(calls.some(([name]) => name === "loopDismissNotices")).toBe(false);
+
+  // Confirm ignores only CYC-602; CYC-601 (review) and CYC-603 (supervisor) remain.
+  await user.click(within(needs).getByRole("button", { name: "Ignore CYC-602" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Ignore" }),
+  );
+  await waitFor(() =>
+    expect(calls.filter(([name]) => name === "loopDismissNotices")).toEqual([
+      ["loopDismissNotices", "CYC", ["CYC:supervisor:602"]],
+    ]),
+  );
+  await waitFor(() =>
+    expect(needs.querySelector('[data-slot="loop-notice"][data-id="CYC-602"]')).toBeNull(),
+  );
+  expect(needs.querySelector('[data-slot="loop-notice"][data-id="CYC-601"]')).not.toBeNull();
+  expect(needs.querySelector('[data-slot="loop-notice"][data-id="CYC-603"]')).not.toBeNull();
+  expect(calls.some(([name]) => name === "loopAct" || name === "loopCancelRun")).toBe(false);
+
+  // Ignore a single Operator note: only that row disappears.
+  const operator = screen.getByRole("region", { name: "Operator suggestions" });
+  await user.click(within(operator).getByRole("button", { name: "Ignore CYC-604" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Ignore" }),
+  );
+  await waitFor(() =>
+    expect(operator.querySelector('[data-slot="loop-notice"][data-id="CYC-604"]')).toBeNull(),
+  );
+  expect(operator.querySelector('[data-slot="loop-notice"][data-id="CYC-605"]')).not.toBeNull();
+});
+
+test("Ignore all in Operator suggestions confirms and clears all operator notices while leaving Needs you untouched (CYC-638)", async () => {
+  let activeNotices: LoopNotice[] = [
+    notice("supervisor", 620, null, "Keep supervisor note"),
+    notice("operator", 621, null, "Operator note 1"),
+    {
+      id: "CYC:operator:project-2",
+      kind: "operator",
+      identifier: null,
+      text: "Operator note 2",
+      session: null,
+      at: "2026-11-26T00:00:00.000Z",
+    },
+  ];
+  const loopNotices = {
+    get CYC(): { kind: "ok"; notices: LoopNotice[] } {
+      return { kind: "ok", notices: activeNotices };
+    },
+  };
+  const { user, calls } = await mountConsole({
+    loopNotices,
+    loopDismissNotices: (_projectKey, target) => {
+      if (!Array.isArray(target) && target.allOperator) {
+        const before = activeNotices.length;
+        activeNotices = activeNotices.filter((n) => n.kind !== "operator");
+        return { kind: "ok", dismissed: before - activeNotices.length };
+      }
+      return { kind: "ok", dismissed: 0 };
+    },
+  });
+
+  const operator = await screen.findByRole("region", { name: "Operator suggestions" });
+  await user.click(within(operator).getByRole("button", { name: "Ignore all" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog.textContent).toContain("2 operator notes");
+  await user.click(within(dialog).getByRole("button", { name: /Cancel/ }));
+  expect(calls.some(([name]) => name === "loopDismissNotices")).toBe(false);
+
+  await user.click(within(operator).getByRole("button", { name: "Ignore all" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Ignore all" }),
+  );
+  await waitFor(() =>
+    expect(calls.filter(([name]) => name === "loopDismissNotices")).toEqual([
+      ["loopDismissNotices", "CYC", { allOperator: true }],
+    ]),
+  );
+  await waitFor(() =>
+    expect(operator.querySelectorAll('[data-slot="loop-notice"]')).toHaveLength(0),
+  );
+  expect(within(operator).queryByRole("button", { name: "Ignore all" })).toBeNull();
+  expect(await screen.findByText("Ignored 2 operator notes.")).toBeTruthy();
+  // Supervisor note in Needs you is untouched.
+  const needs = screen.getByRole("region", { name: "Needs you" });
+  expect(needs.querySelector('[data-slot="loop-notice"][data-id="CYC-620"]')).not.toBeNull();
+});
+
+test("Ignore shows server unsupported and older-app errors inline in the confirmation dialog (CYC-638)", async () => {
+  const { user } = await mountConsole({
+    loopNotices: {
+      CYC: {
+        kind: "ok",
+        notices: [
+          notice("supervisor", 630, null, "Unsupported server"),
+          notice("operator", 631, null, "Unsupported app"),
+        ],
+      },
+    },
+    loopDismissNotices: async (_projectKey, target) => {
+      if (Array.isArray(target) && target[0] === "CYC:supervisor:630")
+        return { kind: "failed", reason: "unsupported" };
+      throw new Error(
+        "This version of Cycle cannot do loopDismissNotices yet. Update Cycle to use it.",
+      );
+    },
+  });
+
+  const needs = await screen.findByRole("region", { name: "Needs you" });
+  await user.click(within(needs).getByRole("button", { name: "Ignore CYC-630" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Ignore" }),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("alertdialog").textContent).toContain(
+      "This Loop server does not support ignoring notes.",
+    ),
+  );
+  await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: /Cancel/ }));
+
+  const operator = screen.getByRole("region", { name: "Operator suggestions" });
+  await user.click(within(operator).getByRole("button", { name: "Ignore CYC-631" }));
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Ignore" }),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("alertdialog").textContent).toContain("Update Cycle to ignore notes."),
+  );
 });

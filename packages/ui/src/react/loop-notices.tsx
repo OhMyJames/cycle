@@ -23,6 +23,8 @@ const URGENCY: Record<string, number> = {
 };
 const BOARD_ALERT_LIMIT = 3;
 const isOpenable = (n: LoopNotice): boolean => n.identifier !== null || n.session !== null;
+const isExpandableNote = (kind: LoopNotice["kind"]): boolean =>
+  kind === "supervisor" || kind === "operator";
 export const noticeUrgency = (n: LoopNotice): number => URGENCY[n.kind] ?? 7;
 const isDestructiveNotice = (kind: LoopNotice["kind"]): boolean =>
   kind === "blocked" || kind === "intent_stuck";
@@ -91,6 +93,13 @@ export type BlockedNoticeActions = {
   busyIdentifiers?: ReadonlySet<string> | undefined;
 };
 
+export type NoteNoticeActions = {
+  onViewTicket: (notice: LoopNotice & { identifier: string }) => void;
+  onIgnore: (notice: LoopNotice) => void;
+  busyIds?: ReadonlySet<string> | undefined;
+  busyAll?: boolean | undefined;
+};
+
 export function Notices({
   projectKey,
   notices,
@@ -98,6 +107,7 @@ export function Notices({
   onOpen,
   onRetryIntents,
   blockedActions,
+  noteActions,
 }: {
   projectKey: string;
   notices: LoopNotice[];
@@ -105,11 +115,28 @@ export function Notices({
   onOpen: (notice: LoopNotice) => void;
   onRetryIntents?: RetryIntents | undefined;
   blockedActions?: BlockedNoticeActions | undefined;
+  noteActions?: NoteNoticeActions | undefined;
 }) {
   const { t } = useI18n();
   const [retrying, setRetrying] = useState<string | undefined>();
   const [openBlocked, setOpenBlocked] = useState<string | undefined>();
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const shownFor = useRef(projectKey);
+
+  useEffect(() => {
+    if (shownFor.current === projectKey) return;
+    shownFor.current = projectKey;
+    setExpandedIds(new Set());
+  }, [projectKey]);
+
   if (notices.length === 0) return null;
+
+  const toggleExpanded = (id: string) =>
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
 
   const retry = async (identifier: string) => {
     if (!onRetryIntents) return;
@@ -125,10 +152,16 @@ export function Notices({
     <ul data-slot="loop-notice-list" data-kind="loop-notices">
       {notices.map((notice) => {
         const { identifier } = notice;
-        const openable = isOpenable(notice);
-        const Body = openable ? "button" : "div";
+        const expandable = noteActions !== undefined && isExpandableNote(notice.kind);
+        const expanded = expandable && expandedIds.has(notice.id);
+        const openable = !expandable && isOpenable(notice);
+        const clickable = expandable || openable;
+        const Body = clickable ? "button" : "div";
         const isBusy =
           identifier !== null && blockedActions?.busyIdentifiers?.has(identifier) === true;
+        const isIgnoreBusy =
+          expandable &&
+          (noteActions.busyAll === true || noteActions.busyIds?.has(notice.id) === true);
         return (
           <li
             key={notice.id}
@@ -136,9 +169,19 @@ export function Notices({
             data-notice={notice.kind}
             data-id={identifier ?? undefined}
             data-active={identifier !== null && activeIdentifier === identifier ? "" : undefined}
+            data-expandable={expandable ? "" : undefined}
+            data-expanded={expanded ? "" : undefined}
           >
             <Body
-              {...(openable ? { type: "button" as const, onClick: () => onOpen(notice) } : {})}
+              {...(expandable
+                ? {
+                    type: "button" as const,
+                    "aria-expanded": expanded,
+                    onClick: () => toggleExpanded(notice.id),
+                  }
+                : openable
+                  ? { type: "button" as const, onClick: () => onOpen(notice) }
+                  : {})}
               data-slot="loop-notice-open"
             >
               <span data-slot="loop-notice-icon" aria-hidden="true">
@@ -153,7 +196,7 @@ export function Notices({
                     {t(`loop.notice.${notice.kind}`)}
                   </span>
                 </span>
-                {notice.text !== "" ? (
+                {!expanded && notice.text !== "" ? (
                   <span data-slot="loop-notice-detail">{notice.text}</span>
                 ) : null}
               </span>
@@ -163,7 +206,7 @@ export function Notices({
                 </span>
               ) : null}
               {notice.at !== undefined ? <ColumnAge since={notice.at} /> : null}
-              {openable ? <ChevronRightIcon size={14} /> : null}
+              {clickable ? <ChevronRightIcon size={14} /> : null}
             </Body>
             {notice.kind === "intent_stuck" &&
             identifier !== null &&
@@ -202,6 +245,39 @@ export function Notices({
                     { value: "dismiss", label: t("loop.blocked.dismiss"), destructive: true },
                   ]}
                 />
+              </div>
+            ) : null}
+            {expandable ? (
+              <div data-slot="loop-notice-action" data-kind="loop-notice-ignore-action">
+                <Button
+                  data-variant="ghost"
+                  data-kind="loop-notice-ignore"
+                  disabled={isIgnoreBusy}
+                  aria-label={
+                    identifier !== null
+                      ? t("loop.notice.ignoreLabel", { id: identifier })
+                      : undefined
+                  }
+                  onClick={() => noteActions.onIgnore(notice)}
+                >
+                  {t("loop.notice.ignore")}
+                </Button>
+              </div>
+            ) : null}
+            {expanded ? (
+              <div data-slot="loop-notice-expanded">
+                {notice.text !== "" ? <p data-slot="loop-notice-full">{notice.text}</p> : null}
+                {identifier !== null ? (
+                  <div data-slot="loop-notice-expanded-actions">
+                    <Button
+                      data-variant="outline"
+                      data-kind="loop-notice-view-ticket"
+                      onClick={() => noteActions.onViewTicket({ ...notice, identifier })}
+                    >
+                      {t("loop.notice.viewTicket")}
+                    </Button>
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </li>
