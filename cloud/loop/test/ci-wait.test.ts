@@ -519,3 +519,46 @@ test("dev ci passes ciWait.since so a first read with 3 green checks still settl
   await s.engine.watch();
   expect(isWoken(s)).toBe(true);
 });
+
+test("dev ci passes and moves to review when required checks are green and a non-required check is skipped", async () => {
+  const greenWithSkippedDeploy: CiResponse = {
+    headRefOid: "abc",
+    statusCheckRollup: [
+      { name: "check", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "browser", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "integration", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "build", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "deploy", status: "COMPLETED", conclusion: "SKIPPED" },
+    ],
+  };
+  const s = setup(
+    [ready()],
+    undefined,
+    [greenCi("abc"), greenWithSkippedDeploy, greenWithSkippedDeploy],
+    { ciPollIntervalMs: 5_000 },
+    { useClock: true },
+  );
+
+  // First read inside settle window waits with 3 green checks.
+  expect(await s.engine.step()).toEqual({ status: "waiting", key: "CYC-1", on: "ci" });
+  expect((await s.store.load("CYC-1"))?.phase).toBe("ci");
+
+  // Simulate a restart losing in-memory observedChecks after the settle window has elapsed,
+  // while the total check count also changed (3 -> 5) due to `build` (SUCCESS) + `deploy` (SKIPPED).
+  const restarted = setup(
+    [ready()],
+    undefined,
+    [greenWithSkippedDeploy, greenWithSkippedDeploy],
+    { ciPollIntervalMs: 5_000 },
+    { useClock: true },
+  );
+  restarted.advance(60_000);
+  await restarted.engine.watch();
+  expect(isWoken(restarted)).toBe(true);
+
+  const result = await restarted.engine.step();
+  expect(result.status).toBe("delivered");
+  expect((await restarted.store.load("CYC-1"))?.phase).toBe("done");
+  expect(restarted.store.waits("CYC-1")).toHaveLength(0);
+  expect(await events(restarted, "ci_passed")).toHaveLength(1);
+});
