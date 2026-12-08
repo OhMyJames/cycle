@@ -15,6 +15,7 @@ import { ConnectorService } from "./connectors/service.ts";
 import { blobsDir } from "./data-dir.ts";
 import { AgentDefaults, CycleDb, commandsKey, isCommandsData, SqliteLogStore } from "./db.ts";
 import { Docs } from "./docs.ts";
+import type { DocumentStore } from "./documents/store.ts";
 import { commandVariables } from "./environment.ts";
 import * as err from "./errors.ts";
 import { ExecutorRepoResolver } from "./executor-repos.ts";
@@ -58,6 +59,7 @@ export type DaemonOptions = {
   standbyMs?: number;
   now?: () => number;
   connectors?: ConnectorService;
+  documentStore?: DocumentStore;
   log?: Logger;
   terminals?: Omit<term.TerminalsOptions, "onChanged" | "log">;
   configFile?: cfg.ConfigFileSnapshotOptions;
@@ -220,6 +222,12 @@ export class Daemon {
       this.#worktrees,
       opts.agents.filter((a) => a.worktreeTools === true).map((a) => a.id),
     );
+    if (opts.documentStore) {
+      connectors.useDocuments({
+        store: opts.documentStore,
+        onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
+      });
+    }
     this.#modelProviders = modelProviders;
     this.#gateway = gateway;
     modelProviders.onChange(() => this.#clients.broadcast(P.NOTIFICATIONS.providersChanged, {}));
@@ -770,7 +778,13 @@ export class Daemon {
       const mcpServers = [
         ...own,
         ...(link.mcpHttp
-          ? await this.#connectors.serversFor(s.id, s.entry.cwd, taken, s.entry.agent)
+          ? await this.#connectors.serversFor(
+              s.id,
+              s.entry.cwd,
+              taken,
+              s.entry.agent,
+              s.entry.origin,
+            )
           : []),
       ];
       const loads =

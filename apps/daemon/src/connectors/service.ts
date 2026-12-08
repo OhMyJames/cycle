@@ -7,6 +7,7 @@ import type { z } from "zod";
 import { type CycleDb, resolveDb } from "../db.ts";
 import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "../errors.ts";
 import { repositoryOf } from "../git.ts";
+import * as D from "./documents-mcp.ts";
 import { McpGateway } from "./gateway.ts";
 import { type AuthFlow, type Fetch, OAuthBroker, secureUrl } from "./oauth.ts";
 import { bunSpawn, type Spawn, StdioBridge } from "./stdio-bridge.ts";
@@ -236,6 +237,7 @@ export class ConnectorService {
   #syncing: Promise<unknown> = Promise.resolve();
   #gateway: McpGateway | undefined;
   #worktrees: { host: W.WorktreeHost; agents: ReadonlySet<string> } | undefined;
+  #documents: D.DocumentsHost | undefined;
 
   constructor(opts: ConnectorServiceOptions) {
     this.#catalog = opts.catalog;
@@ -280,6 +282,10 @@ export class ConnectorService {
   useWorktrees = (host: W.WorktreeHost, agents: Iterable<string>): void => {
     this.#worktrees = { host, agents: new Set(agents) };
   };
+  useDocuments = (host: D.DocumentsHost | undefined): void => {
+    this.#documents = host;
+  };
+  hasDocuments = (): boolean => this.#documents !== undefined;
   list = async (): Promise<P.Connector[]> =>
     Promise.all((await this.#catalog.list()).map((e) => this.#view(e)));
 
@@ -809,6 +815,7 @@ export class ConnectorService {
     cwd: string,
     taken: ReadonlySet<string>,
     agentId?: string,
+    origin?: P.SessionOrigin,
   ): Promise<McpServer[]> {
     const nameOf = (e: S.CatalogEntry) => e.origin?.agentName ?? e.name;
     const entries = (await this.#catalog.list()).filter(
@@ -825,18 +832,26 @@ export class ConnectorService {
         !taken.has(W.WORKTREE_SERVER_NAME) &&
         (await repositoryOf(cwd)),
     );
-    if (entries.length === 0 && !wt) return [];
+    const docs = Boolean(
+      this.#documents &&
+        origin?.kind !== "loop" &&
+        !taken.has(D.DOCUMENTS_SERVER_NAME) &&
+        !entries.some((e) => nameOf(e) === D.DOCUMENTS_SERVER_NAME),
+    );
+    if (entries.length === 0 && !wt && !docs) return [];
     this.#gateway ??= McpGateway.start((s, c, r) => this.#forward(s, c, r));
     this.#sessions.set(sid, { cwd, bridges: new Map(), starting: new Map(), active: true });
     const key = this.#gateway.grant(sid, [
       ...entries.map((e) => e.id),
       ...(wt ? [W.WORKTREE_CONNECTOR_ID] : []),
+      ...(docs ? [D.DOCUMENTS_CONNECTOR_ID] : []),
     ]);
     const [gw, headers] = [this.#gateway, [{ name: "Authorization", value: `Bearer ${key}` }]];
     const mk = (name: string, id: string): McpServer =>
       ({ type: "http", name, url: gw.endpoint(id), headers }) as McpServer;
     return [
       ...(wt ? [mk(W.WORKTREE_SERVER_NAME, W.WORKTREE_CONNECTOR_ID)] : []),
+      ...(docs ? [mk(D.DOCUMENTS_SERVER_NAME, D.DOCUMENTS_CONNECTOR_ID)] : []),
       ...entries.map((e) => mk(nameOf(e), e.id)),
     ];
   }
@@ -876,6 +891,8 @@ export class ConnectorService {
   async #forward(sid: string, cid: string, req: Request): Promise<Response> {
     if (cid === W.WORKTREE_CONNECTOR_ID && this.#worktrees)
       return W.handleWorktreeMcp(this.#worktrees.host, sid, req);
+    if (cid === D.DOCUMENTS_CONNECTOR_ID && this.#documents)
+      return D.handleDocumentsMcp(this.#documents, sid, req);
     const [gen, e] = [this.#gen(cid), await this.#catalog.get(cid)];
     if (!e?.enabled) return new Response("Not found", { status: 404 });
     if (e.transport.type === "stdio") return this.#stdio(sid, e, e.transport, gen, req);

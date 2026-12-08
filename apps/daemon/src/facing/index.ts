@@ -287,6 +287,7 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
     }
     const sessionOps = ["archive", "rename", "delete", "markRead", "stopSubagent"];
     const sp = core.plugins.hasSessionPlugins() ? { sessionPlugins: true } : {};
+    const docs = core.connectors.hasDocuments() ? { documents: true } : {};
     const caps = {
       ...Object.fromEntries(CAPS.map((k) => [k, true])),
       replay: ["start", "_cycle.seq"],
@@ -294,6 +295,7 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
       sessionOps,
       plugins: core.plugins.agents(),
       ...sp,
+      ...docs,
     };
     return {
       protocolVersion: 2,
