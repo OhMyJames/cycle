@@ -3955,7 +3955,8 @@ div[data-slot="loop-notice-open"]:hover {
   gap: 0.5rem;
 }
 
-[data-kind="loop-notice-view-ticket"] {
+[data-kind="loop-notice-view-ticket"],
+[data-kind="loop-notice-join-session"] {
   height: 1.75rem;
   padding-inline: 0.625rem;
   font-size: var(--cycle-text-meta);

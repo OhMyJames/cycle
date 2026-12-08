@@ -284,3 +284,79 @@ test("rejects non-dismissable kinds, requires actor, and leaves run phase untouc
 
   store.close();
 });
+
+test("dismiss-all kind:operator only dismisses currently visible operator notices", async () => {
+  const dir = await tmp();
+  let t = Date.parse("2026-12-08T07:00:00.000Z");
+  const now = () => new Date(t);
+  const store = SqliteStore.open(dir, now);
+
+  store.put(
+    RunRecordSchema.parse({
+      key: "CYC-10",
+      kind: "dev",
+      issueId: 10,
+      issueNumber: 10,
+      title: "Done issue",
+      phase: "done",
+      remoteBranch: "auto/cyc-10",
+      startedAt: now().toISOString(),
+      updatedAt: now().toISOString(),
+    }),
+  );
+  store.put(
+    RunRecordSchema.parse({
+      key: "CYC-11",
+      kind: "dev",
+      issueId: 11,
+      issueNumber: 11,
+      title: "Active issue",
+      phase: "blocked",
+      blockedReason: "waiting",
+      remoteBranch: "auto/cyc-11",
+      startedAt: now().toISOString(),
+      updatedAt: now().toISOString(),
+    }),
+  );
+
+  t = Date.parse("2026-12-08T07:05:00.000Z");
+  store.notice("CYC-10", "operator", "hidden done run operator note", "op:done-10");
+  store.notice("CYC-11", "operator", "stale operator note", "op:stale-11");
+  store.notice("CYC", "operator", "visible project operator note", "op:vis-proj");
+
+  t = Date.parse("2026-12-08T07:10:00.000Z");
+  store.put(
+    RunRecordSchema.parse({
+      key: "CYC-11",
+      kind: "dev",
+      issueId: 11,
+      issueNumber: 11,
+      title: "Active issue",
+      phase: "blocked",
+      blockedReason: "still waiting",
+      remoteBranch: "auto/cyc-11",
+      startedAt: "2026-12-08T07:00:00.000Z",
+      updatedAt: now().toISOString(),
+    }),
+  );
+
+  const api = makeApi([{ projectKey: "CYC", store }], now);
+  const visibleBefore = await listNotices(api, "CYC");
+  expect(visibleBefore.filter((n) => n.kind === "operator")).toHaveLength(1);
+
+  t = Date.parse("2026-12-08T07:15:00.000Z");
+  const res = P.LoopNoticesDismissResultSchema.parse(
+    await api.call(P.LOOP_NOTICES_DISMISS, {
+      project: "CYC",
+      kind: "operator",
+      actor: "alice",
+      actorKind: "desktop",
+    }),
+  );
+  expect(res).toEqual({ dismissed: 1 });
+  expect(store.actions().filter((a) => a.kind === "notice_dismiss")).toHaveLength(1);
+  const hiddenRows = store.notices().filter((n) => n.dedupe !== "op:vis-proj");
+  expect(hiddenRows.every((n) => n.dismissedAt === null)).toBe(true);
+
+  store.close();
+});

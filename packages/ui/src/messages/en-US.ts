@@ -971,6 +971,11 @@ export const enUS = {
   "loop.notice.ignore.done": "Ignored the note.",
   "loop.notice.ignore.unsupportedServer": "This Loop server does not support ignoring notes.",
   "loop.notice.ignore.unsupportedApp": "Update Cycle to ignore notes.",
+  "loop.notice.ignore.noServer": "Could not ignore: the Loop server is not running.",
+  "loop.notice.ignore.forbidden": "Could not ignore: you do not have permission for this project.",
+  "loop.notice.ignore.offline":
+    "Could not ignore: the Loop server could not be reached. Check the connection and try again.",
+  "loop.notice.ignore.failed": "Could not ignore the note. Try again.",
   "loop.attention.blocked": "Why it is blocked",
   "loop.attention.review": "Review conclusion",
   "loop.run.workflow": "Run progress",

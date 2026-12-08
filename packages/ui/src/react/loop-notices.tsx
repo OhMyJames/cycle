@@ -267,15 +267,26 @@ export function Notices({
             {expanded ? (
               <div data-slot="loop-notice-expanded">
                 {notice.text !== "" ? <p data-slot="loop-notice-full">{notice.text}</p> : null}
-                {identifier !== null ? (
+                {joinsSession(notice) || identifier !== null ? (
                   <div data-slot="loop-notice-expanded-actions">
-                    <Button
-                      data-variant="outline"
-                      data-kind="loop-notice-view-ticket"
-                      onClick={() => noteActions.onViewTicket({ ...notice, identifier })}
-                    >
-                      {t("loop.notice.viewTicket")}
-                    </Button>
+                    {joinsSession(notice) ? (
+                      <Button
+                        data-variant="outline"
+                        data-kind="loop-notice-join-session"
+                        onClick={() => onOpen(notice)}
+                      >
+                        {t("loop.console.join")}
+                      </Button>
+                    ) : null}
+                    {identifier !== null ? (
+                      <Button
+                        data-variant="outline"
+                        data-kind="loop-notice-view-ticket"
+                        onClick={() => noteActions.onViewTicket({ ...notice, identifier })}
+                      >
+                        {t("loop.notice.viewTicket")}
+                      </Button>
+                    ) : null}
                   </div>
                 ) : null}
               </div>

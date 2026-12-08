@@ -931,7 +931,11 @@ export class LoopApiHandler {
     };
   }
 
-  #notices(p: ProjectApi): P.LoopNotice[] {
+  notices(p: ProjectApi, opts?: { includeDismissed?: boolean }): P.LoopNotice[] {
+    return this.#notices(p, opts).sort((a, b) => b.at.localeCompare(a.at));
+  }
+
+  #notices(p: ProjectApi, opts?: { includeDismissed?: boolean }): P.LoopNotice[] {
     const id = p.projectKey;
     const db = p.store;
     const out: P.LoopNotice[] = [];
@@ -983,7 +987,7 @@ export class LoopApiHandler {
       return c;
     };
     for (const n of stored) {
-      if (n.dismissedAt !== null) continue;
+      if (!opts?.includeDismissed && n.dismissedAt !== null) continue;
       const run = findRun(n.runKey);
       const rw = parseRoundWarnDedupe(n.dedupe);
       if (rw) {
@@ -1065,7 +1069,12 @@ export class LoopApiHandler {
     const at = this.#api.now().toISOString();
     const target =
       d.kind !== undefined
-        ? { kind: d.kind }
+        ? {
+            ids: this.#notices(p)
+              .filter((n) => n.kind === d.kind)
+              .map((n) => parseNoticeId(p.projectKey, n.id))
+              .filter((id): id is number => id !== null),
+          }
         : {
             ids: (d.ids ?? [])
               .map((id) => parseNoticeId(p.projectKey, id))

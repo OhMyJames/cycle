@@ -361,14 +361,29 @@ export class LoopSlice {
     key: string,
     target: LoopDismissNoticesTarget,
   ): Promise<LoopDismissNoticesResult> => {
-    const res = await this.#kit.bridge.loopDismissNotices(key, target).catch(
-      (e): LoopDismissNoticesResult => ({
-        kind: "failed",
-        reason: isUnsupportedAppMethod(e) ? "unsupported_app" : "no_server",
-      }),
-    );
-    if (res.kind === "ok") await this.loadNotices(key);
-    return res;
+    const call = (chunk: LoopDismissNoticesTarget) =>
+      this.#kit.bridge.loopDismissNotices(key, chunk).catch(
+        (e): LoopDismissNoticesResult => ({
+          kind: "failed",
+          reason: isUnsupportedAppMethod(e) ? "unsupported_app" : "no_server",
+        }),
+      );
+    if (!Array.isArray(target) || target.length <= 200) {
+      const res = await call(target);
+      if (res.kind === "ok") await this.loadNotices(key);
+      return res;
+    }
+    let dismissed = 0;
+    for (let i = 0; i < target.length; i += 200) {
+      const res = await call(target.slice(i, i + 200));
+      if (res.kind !== "ok") {
+        if (dismissed > 0) await this.loadNotices(key);
+        return res;
+      }
+      dismissed += res.dismissed;
+    }
+    await this.loadNotices(key);
+    return { kind: "ok", dismissed };
   };
 
   retryIntents = (key: string, id: string): Promise<LoopRetryIntentsResult> =>
