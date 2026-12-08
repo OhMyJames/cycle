@@ -9,6 +9,7 @@ import {
   DOC_CHANGED,
   DOCUMENT_CHANGED,
   DocChangedSchema,
+  DocReadSchema,
   DocumentChangedSchema,
   DocumentChangeKindSchema,
   DocumentErrorDataSchema,
@@ -18,6 +19,8 @@ import {
   DocumentReadResultSchema,
   DocumentVersionSchema,
   describePromptProblem,
+  docComment,
+  docRead,
   documentsList,
   documentsRead,
   FsReadScopeSchema,
@@ -742,4 +745,123 @@ test("documentsRead and documentsList validate params, results, and typed error 
   expect(
     DocumentListResultSchema.safeParse({ documents: [{ ...listItem, latestVersion: 0 }] }).success,
   ).toBe(false);
+});
+
+test("_cycle/doc/* and DOC_CHANGED support both session/path and documentId/version addressing", () => {
+  const anchor = {
+    startLine: 1,
+    endLine: 1,
+    startColumn: 0,
+    endColumn: 5,
+    quote: "hello",
+  };
+
+  expect(docRead.params.parse({ sessionId: "s1", path: "notes.md" })).toEqual({
+    sessionId: "s1",
+    path: "notes.md",
+  });
+  expect(docRead.params.parse({ documentId: "doc-1" })).toEqual({ documentId: "doc-1" });
+  expect(docRead.params.parse({ documentId: "doc-1", version: 2 })).toEqual({
+    documentId: "doc-1",
+    version: 2,
+  });
+  for (const bad of [
+    {},
+    { documentId: "" },
+    { documentId: "doc-1", version: 0 },
+    { documentId: "doc-1", version: -1 },
+    { documentId: "doc-1", version: 1.5 },
+    { documentId: "doc-1", version: "2" },
+    { sessionId: "s1", path: "notes.md", documentId: "doc-1" },
+  ]) {
+    expect(docRead.params.safeParse(bad).success).toBe(false);
+  }
+
+  const repoRead = { path: "notes.md", text: "# Hi\n", version: "abc123", threads: [] };
+  expect(DocReadSchema.parse(repoRead)).toEqual(repoRead);
+  const storedRead = {
+    path: "reports/a.md",
+    text: "# Report\n",
+    version: "3",
+    documentId: "doc-1",
+    documentVersion: 3,
+    latestVersion: 4,
+    threads: [],
+  };
+  expect(DocReadSchema.parse(storedRead)).toEqual(storedRead);
+  for (const bad of [
+    { ...storedRead, documentId: "" },
+    { ...storedRead, documentVersion: 0 },
+    { ...storedRead, documentVersion: 1.5 },
+    { ...storedRead, latestVersion: 0 },
+  ]) {
+    expect(DocReadSchema.safeParse(bad).success).toBe(false);
+  }
+
+  const repoComment = {
+    sessionId: "s1",
+    path: "notes.md",
+    version: "abc123",
+    anchor,
+    intent: "ask" as const,
+    text: "Why?",
+  };
+  expect(docComment.params.parse(repoComment)).toEqual(repoComment);
+
+  const storedComment = {
+    documentId: "doc-1",
+    version: 2,
+    anchor,
+    intent: "edit" as const,
+    text: "Tighten this paragraph",
+  };
+  expect(docComment.params.parse(storedComment)).toEqual(storedComment);
+  expect(docComment.params.parse({ ...storedComment, sessionId: "s1", threadId: "t-1" })).toEqual({
+    ...storedComment,
+    sessionId: "s1",
+    threadId: "t-1",
+  });
+  for (const bad of [
+    { ...storedComment, documentId: "" },
+    { ...storedComment, version: 0 },
+    { ...storedComment, version: -1 },
+    { ...storedComment, version: 1.5 },
+    { ...storedComment, version: "2" },
+    { ...storedComment, threadId: "" },
+    { ...repoComment, version: 2 },
+    { ...repoComment, documentId: "doc-1" },
+    { ...storedComment, path: "notes.md" },
+  ]) {
+    expect(docComment.params.safeParse(bad).success).toBe(false);
+  }
+
+  const repoChanged = {
+    sessionId: "s1",
+    path: "notes.md",
+    version: "abc123",
+    comment: { commentId: "c1", outcome: "answered" as const },
+  };
+  expect(DocChangedSchema.parse(repoChanged)).toEqual(repoChanged);
+  const storedChanged = {
+    documentId: "doc-1",
+    version: 3,
+    comment: { commentId: "c1", outcome: "edited" as const },
+  };
+  expect(DocChangedSchema.parse(storedChanged)).toEqual(storedChanged);
+  expect(DocChangedSchema.parse({ documentId: "doc-1", version: 3 })).toEqual({
+    documentId: "doc-1",
+    version: 3,
+  });
+  for (const bad of [
+    { documentId: "", version: 1 },
+    { documentId: "doc-1", version: 0 },
+    { documentId: "doc-1", version: -1 },
+    { documentId: "doc-1", version: 1.5 },
+    { documentId: "doc-1", version: "3" },
+    { sessionId: "s1", path: "notes.md", version: 3 },
+    { sessionId: "s1", path: "notes.md", documentId: "doc-1", version: "abc" },
+    { sessionId: "s1", documentId: "doc-1", version: 3 },
+  ]) {
+    expect(DocChangedSchema.safeParse(bad).success).toBe(false);
+  }
 });

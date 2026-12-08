@@ -307,7 +307,7 @@ test("a comment on a document is answered by the real Claude, and the answer is 
   let pid: number | undefined;
   try {
     const changes: {
-      path: string;
+      path?: string;
       comment?: { commentId: string; outcome: string } | undefined;
     }[] = [];
     const client = new CycleClient({

@@ -167,30 +167,52 @@ export const DocThreadSchema = obj({
   comments: arr(DocCommentSchema),
 });
 export type DocThread = z.infer<typeof DocThreadSchema>;
+const DocId = S.min(1).max(256);
 export const DocReadSchema = obj({
   ...fields("path text version", S),
   threads: arr(DocThreadSchema),
+  documentId: DocId.optional(),
+  documentVersion: Pos.optional(),
+  latestVersion: Pos.optional(),
 });
 export type DocRead = z.infer<typeof DocReadSchema>;
-export const docRead = cm("_cycle/doc/read", obj({ sessionId: S, path: Rel }), DocReadSchema);
+export const docRead = cm(
+  "_cycle/doc/read",
+  z.union([
+    obj({ sessionId: S, path: Rel }).strict(),
+    obj({ documentId: DocId, version: Pos.optional() }).strict(),
+  ]),
+  DocReadSchema,
+);
+const DocCommentBody = {
+  anchor: DocAnchorSchema,
+  intent: DocIntentSchema,
+  text: S.min(1).max(DOC_LIMITS.text),
+  threadId: S.min(1).optional(),
+};
 export const docComment = cm(
   "_cycle/doc/comment",
-  obj({
-    ...fields("sessionId version", S),
-    path: Rel,
-    anchor: DocAnchorSchema,
-    intent: DocIntentSchema,
-    text: S.min(1).max(DOC_LIMITS.text),
-  }),
+  z.union([
+    obj({ ...fields("sessionId version", S), path: Rel, ...DocCommentBody }).strict(),
+    obj({ documentId: DocId, version: Pos, sessionId: SO, ...DocCommentBody }).strict(),
+  ]),
   obj({ commentId: S }),
 );
 export const DocOutcomeSchema = zEnum("answered edited failed cancelled");
 export type DocOutcome = z.infer<typeof DocOutcomeSchema>;
 export const DOC_CHANGED = "_cycle/doc/changed";
-export const DocChangedSchema = obj({
-  ...fields("sessionId path version", S),
-  comment: obj({ commentId: S, outcome: DocOutcomeSchema }).optional(),
-});
+const DocChangedCommentSchema = obj({ commentId: S, outcome: DocOutcomeSchema });
+export const DocChangedSchema = z.union([
+  obj({
+    ...fields("sessionId path version", S),
+    comment: DocChangedCommentSchema.optional(),
+  }).strict(),
+  obj({
+    documentId: DocId,
+    version: Pos,
+    comment: DocChangedCommentSchema.optional(),
+  }).strict(),
+]);
 export type DocChanged = z.infer<typeof DocChangedSchema>;
 export const DocJobSchema = obj({ ...fields("path commentId", S), intent: DocIntentSchema });
 export type DocJob = z.infer<typeof DocJobSchema>;

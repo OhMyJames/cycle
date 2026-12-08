@@ -273,7 +273,18 @@ export class CycleClient {
       ...opt("limit", limit),
     });
   listFiles = (s: string, path: string) => this.#r(P.fsList, { sessionId: s, path }, CAP_FS);
-  docRead = (s: string, path: string) => this.#r(P.docRead, { sessionId: s, path }, CAP_DOCS);
+  docRead(target: { documentId: string; version?: number }): Promise<P.DocRead>;
+  docRead(sessionId: string, path: string): Promise<P.DocRead>;
+  docRead(
+    targetOrSession: string | { documentId: string; version?: number },
+    path?: string,
+  ): Promise<P.DocRead> {
+    const params: P.ParamsOf<typeof P.docRead> =
+      typeof targetOrSession === "string"
+        ? { sessionId: targetOrSession, path: path ?? "" }
+        : { documentId: targetOrSession.documentId, ...opt("version", targetOrSession.version) };
+    return this.#r(P.docRead, params, CAP_DOCS);
+  }
   docComment = (p: P.ParamsOf<typeof P.docComment>) => this.#r(P.docComment, p, CAP_DOCS);
   readDocument = (documentId: string, version?: number) =>
     this.#r(P.documentsRead, { documentId, ...opt("version", version) }, CAP_STORED_DOCS);

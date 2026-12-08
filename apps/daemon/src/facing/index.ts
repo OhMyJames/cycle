@@ -379,10 +379,22 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
   cycle(P.diffStatus, (p) => workspaceStatus(core.cwdOf(p.sessionId), trusted));
   cycle(P.diffFile, (p) => workspaceFile(core.cwdOf(p.sessionId), p.path, trusted));
 
-  cycle(P.docRead, (p) => core.docs.read(core.cwdOf(p.sessionId), p.path));
+  cycle(P.docRead, (p) => {
+    if ("documentId" in p)
+      throw new err.RpcError(err.INVALID_PARAMS, "Document-addressed read is not supported yet", {
+        reason: "unavailable",
+      });
+    return core.docs.read(core.cwdOf(p.sessionId), p.path);
+  });
   cycle(P.documentsRead, (p) => readDocument(core.documentStore(), p));
   cycle(P.documentsList, (p) => listDocuments(core.documentStore(), p));
   cycle(P.docComment, async (p) => {
+    if ("documentId" in p)
+      throw new err.RpcError(
+        err.INVALID_PARAMS,
+        "Document-addressed comments are not supported yet",
+        { reason: "unavailable" },
+      );
     const s = await core.session(p.sessionId);
     if (s.historyError !== undefined) throw err.logUnavailable(s.id, s.historyError);
     if ((s.busy() || core.draining()) && s.queue.length >= P.QUEUE_LIMIT)
