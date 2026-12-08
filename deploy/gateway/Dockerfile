@@ -41,6 +41,28 @@ RUN bun build /src/cloud/gateway/src/main.ts \
     --target=bun \
     --outfile=/out/dist/main.js
 
+FROM oven/bun:1.4.4-slim AS web-builder
+WORKDIR /src
+
+# Copy only the manifests needed by @cycle/web and its workspace dependencies so dependency
+# installation stays cached across source edits and skips unrelated desktop/daemon packages.
+COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
+COPY apps/web/package.json ./apps/web/package.json
+COPY packages/ui/package.json ./packages/ui/package.json
+COPY packages/analytics/package.json ./packages/analytics/package.json
+COPY packages/protocol/package.json ./packages/protocol/package.json
+
+RUN bun install --frozen-lockfile --ignore-scripts --filter @cycle/web
+
+COPY apps/web/scripts ./apps/web/scripts
+COPY apps/web/src ./apps/web/src
+COPY packages/ui/scripts ./packages/ui/scripts
+COPY packages/ui/src ./packages/ui/src
+COPY packages/analytics/src ./packages/analytics/src
+COPY packages/protocol/src ./packages/protocol/src
+
+RUN bun run --cwd apps/web build
+
 FROM oven/bun:1.4.4-slim AS runtime
 WORKDIR /app
 
@@ -53,18 +75,20 @@ RUN apt-get update \
 # Match infra-sgp's non-root container uid/gid convention (10001:10001).
 RUN groupadd --gid 10001 cycle \
     && useradd --uid 10001 --gid 10001 --home-dir /app --shell /usr/sbin/nologin --no-create-home cycle \
-    && mkdir -p /app/dist /app/roles /data \
+    && mkdir -p /app/dist /app/roles /app/web /data \
     && chown -R 10001:10001 /app /data
 
 # Place main.js under /app/dist/ and built-in roles under /app/roles/ so cloud/loop/src/roles.ts
 # resolves `new URL("../roles/<id>.md", import.meta.url)` cleanly inside /app.
 COPY --from=builder --chown=10001:10001 /out/dist/main.js /app/dist/main.js
 COPY --from=builder --chown=10001:10001 /src/cloud/loop/roles/*.md /app/roles/
+COPY --from=web-builder --chown=10001:10001 /src/apps/web/dist/ /app/web/
 
 ENV NODE_ENV=production \
     CYCLE_GATEWAY_HOST=0.0.0.0 \
     CYCLE_GATEWAY_PORT=8787 \
-    CYCLE_GATEWAY_DATA_DIR=/data
+    CYCLE_GATEWAY_DATA_DIR=/data \
+    CYCLE_GATEWAY_WEB_APP_DIR=/app/web
 
 EXPOSE 8787
 USER 10001:10001
