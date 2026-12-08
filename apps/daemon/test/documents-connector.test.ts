@@ -1,7 +1,19 @@
 import { expect, test } from "bun:test";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import * as P from "@cycle/protocol";
+import { LOOP_API_PROJECTS_LIST } from "@cycle/protocol/loop";
 import { DOCUMENTS_CONNECTOR_ID, DOCUMENTS_SERVER_NAME } from "../src/connectors/documents-mcp.ts";
+import {
+  type CloudProjectEntry,
+  DocumentProjectResolver,
+  matchProjectForRepo,
+  normalizeRepoUrl,
+  type ProjectFetch,
+  resolveRepoIdentityFromCwd,
+} from "../src/documents/project-resolver.ts";
+import { gitEnv } from "../src/git.ts";
 import { Daemon } from "../src/index.ts";
 import { connectClient, until } from "./client.ts";
 import { InMemoryDocumentStore } from "./document-store-fake.ts";
@@ -315,4 +327,329 @@ test("closing a session revokes its gateway grant and rejects subsequent request
 
   const afterClose = await mcpCall(docsServer, "tools/list", {});
   expect(afterClose.status).toBe(401);
+});
+
+const initGitRepoWithRemote = async (
+  repoDir: string,
+  remoteUrl?: string,
+  remoteName = "origin",
+) => {
+  await mkdir(repoDir, { recursive: true });
+  const env = gitEnv();
+  const run = async (args: string[]) => {
+    const proc = Bun.spawn(["git", "-C", repoDir, ...args], {
+      stdout: "ignore",
+      stderr: "ignore",
+      env,
+    });
+    expect(await proc.exited).toBe(0);
+  };
+  await run(["init"]);
+  if (remoteUrl !== undefined) {
+    await run(["remote", "add", remoteName, remoteUrl]);
+  }
+};
+
+const fakeProjectsFetch =
+  (
+    projects: CloudProjectEntry[],
+    opts: { onCall?: (url: string, init?: RequestInit) => void; delayMs?: number } = {},
+  ): ProjectFetch =>
+  async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    opts.onCall?.(url, init);
+    if (opts.delayMs) await Bun.sleep(opts.delayMs);
+    return new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { projects },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+test("normalizeRepoUrl normalizes ssh, https, .git suffix, trailing slash, ports, and case", () => {
+  expect(normalizeRepoUrl("https://GitHub.com/OhMyJames/Cycle.git")).toEqual({
+    host: "github.com",
+    path: "ohmyjames/cycle",
+    canonical: "github.com/ohmyjames/cycle",
+  });
+  expect(normalizeRepoUrl("git@github.com:OhMyJames/Cycle.git")).toEqual({
+    host: "github.com",
+    path: "ohmyjames/cycle",
+    canonical: "github.com/ohmyjames/cycle",
+  });
+  expect(normalizeRepoUrl("ssh://git@GitHub.COM:22/OhMyJames/Cycle/")).toEqual({
+    host: "github.com",
+    path: "ohmyjames/cycle",
+    canonical: "github.com/ohmyjames/cycle",
+  });
+  expect(normalizeRepoUrl("https://token@gitlab.corp.internal:8443/Team/Sub/Repo.GIT")).toEqual({
+    host: "gitlab.corp.internal",
+    path: "team/sub/repo",
+    canonical: "gitlab.corp.internal/team/sub/repo",
+  });
+  expect(normalizeRepoUrl("git@gitlab.corp.internal:Team/Sub/Repo")).toEqual({
+    host: "gitlab.corp.internal",
+    path: "team/sub/repo",
+    canonical: "gitlab.corp.internal/team/sub/repo",
+  });
+  expect(normalizeRepoUrl("git://github.com/owner/repo.git")).toEqual({
+    host: "github.com",
+    path: "owner/repo",
+    canonical: "github.com/owner/repo",
+  });
+
+  expect(normalizeRepoUrl("")).toBeUndefined();
+  expect(normalizeRepoUrl("/local/path/repo")).toBeUndefined();
+  expect(normalizeRepoUrl("file:///tmp/repo")).toBeUndefined();
+  expect(normalizeRepoUrl("https://github.com/only-owner")).toBeUndefined();
+});
+
+test("resolveRepoIdentityFromCwd reads git remote from temp repo and subdirectories", async () => {
+  const repoDir = join(dir, "sample-repo");
+  const subDir = join(repoDir, "packages", "sub");
+  await initGitRepoWithRemote(repoDir, "git@github.com:OhMyJames/Cycle.git");
+  await mkdir(subDir, { recursive: true });
+
+  const fromRoot = await resolveRepoIdentityFromCwd(repoDir);
+  expect(fromRoot).toEqual({
+    host: "github.com",
+    path: "ohmyjames/cycle",
+    canonical: "github.com/ohmyjames/cycle",
+  });
+
+  const fromSub = await resolveRepoIdentityFromCwd(subDir);
+  expect(fromSub).toEqual(fromRoot);
+
+  const nonGitDir = join(dir, "not-a-repo");
+  await mkdir(nonGitDir, { recursive: true });
+  expect(await resolveRepoIdentityFromCwd(nonGitDir)).toBeUndefined();
+});
+
+test("DocumentProjectResolver: match beats config, no match falls back to config, neither gives undefined", async () => {
+  const repoDir = join(dir, "matched-repo");
+  await initGitRepoWithRemote(repoDir, "https://github.com/OhMyJames/cycle.git");
+
+  const unmatchedDir = join(dir, "unmatched-repo");
+  await initGitRepoWithRemote(unmatchedDir, "https://github.com/other/repo.git");
+
+  const calls: Array<{
+    url: string;
+    method: string | undefined;
+    auth: string | null;
+    rpcMethod: unknown;
+  }> = [];
+  const fetchFn = fakeProjectsFetch(
+    [
+      {
+        projectKey: "infra.CYC",
+        name: "Cycle",
+        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+      },
+    ],
+    {
+      onCall: (url, init) => {
+        const headers = new Headers(init?.headers);
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        calls.push({
+          url,
+          method: init?.method,
+          auth: headers.get("authorization"),
+          rpcMethod: body?.method,
+        });
+      },
+    },
+  );
+
+  const resolverWithFallback = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test/",
+    getToken: () => "tok-secret-123",
+    fallbackProjectKey: "fallback.PROJ",
+    fetch: fetchFn,
+  });
+
+  expect(await resolverWithFallback.resolve({ cwd: repoDir })).toBe("infra.CYC");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toEqual({
+    url: "https://gateway.example.test/loop/rpc",
+    method: "POST",
+    auth: "Bearer tok-secret-123",
+    rpcMethod: LOOP_API_PROJECTS_LIST,
+  });
+
+  expect(await resolverWithFallback.resolve({ cwd: unmatchedDir })).toBe("fallback.PROJ");
+
+  const resolverNoFallback = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-secret-123",
+    fetch: fetchFn,
+  });
+  expect(await resolverNoFallback.resolve({ cwd: unmatchedDir })).toBeUndefined();
+});
+
+test("matchProjectForRepo chooses deterministically on multiple matches", () => {
+  const repo = normalizeRepoUrl("https://github.com/org/repo.git");
+  expect(repo).toBeDefined();
+  if (!repo) return;
+
+  // Same tier: lexicographically smallest projectKey wins regardless of input order.
+  expect(
+    matchProjectForRepo(
+      [
+        {
+          projectKey: "team.ZETA",
+          name: "Zeta",
+          repo: { displayName: "org/repo", forge: "github" },
+        },
+        {
+          projectKey: "team.ALPHA",
+          name: "Alpha",
+          repo: { displayName: "ORG/REPO", forge: "github" },
+        },
+        {
+          projectKey: "team.BETA",
+          name: "Beta",
+          repo: { displayName: "org/repo", forge: "github" },
+        },
+      ],
+      repo,
+    ),
+  ).toBe("team.ALPHA");
+
+  // Forge alignment with host beats mismatched forge even if key is lexicographically larger.
+  expect(
+    matchProjectForRepo(
+      [
+        { projectKey: "a.GITLAB", name: "GL", repo: { displayName: "org/repo", forge: "gitlab" } },
+        { projectKey: "z.GITHUB", name: "GH", repo: { displayName: "org/repo", forge: "github" } },
+      ],
+      repo,
+    ),
+  ).toBe("z.GITHUB");
+
+  // Exact canonical repo.url match beats path-only match.
+  expect(
+    matchProjectForRepo(
+      [
+        {
+          projectKey: "a.PATHONLY",
+          name: "Path",
+          repo: { displayName: "org/repo", forge: "github" },
+        },
+        {
+          projectKey: "z.EXACT",
+          name: "Exact",
+          repo: {
+            displayName: "org/repo",
+            forge: "github",
+            url: "git@github.com:org/repo.git",
+          },
+        },
+      ],
+      repo,
+    ),
+  ).toBe("z.EXACT");
+});
+
+test("DocumentProjectResolver caches project list across sequential and concurrent calls", async () => {
+  let fetchCount = 0;
+  const fetchFn = fakeProjectsFetch(
+    [
+      {
+        projectKey: "infra.CYC",
+        name: "Cycle",
+        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+      },
+    ],
+    {
+      delayMs: 25,
+      onCall: () => {
+        fetchCount++;
+      },
+    },
+  );
+
+  let currentToken = "tok-1";
+  const resolver = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => currentToken,
+    fetch: fetchFn,
+  });
+
+  const [r1, r2, r3] = await Promise.all([
+    resolver.resolve({ repo: "https://github.com/OhMyJames/cycle.git" }),
+    resolver.resolve({ repo: "git@github.com:ohmyjames/cycle.git" }),
+    resolver.resolve({ repo: "https://github.com/other/repo.git" }),
+  ]);
+  expect(r1).toBe("infra.CYC");
+  expect(r2).toBe("infra.CYC");
+  expect(r3).toBeUndefined();
+  expect(fetchCount).toBe(1);
+
+  expect(await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle" })).toBe("infra.CYC");
+  expect(fetchCount).toBe(1);
+
+  resolver.clearCache();
+  expect(await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle" })).toBe("infra.CYC");
+  expect(fetchCount).toBe(2);
+
+  currentToken = "tok-2";
+  expect(await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle" })).toBe("infra.CYC");
+  expect(fetchCount).toBe(3);
+});
+
+test("DocumentProjectResolver treats fetch, HTTP, parse, and missing-credential failures as no-match", async () => {
+  const repo = "https://github.com/OhMyJames/cycle.git";
+
+  const networkFail = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-super-secret",
+    fallbackProjectKey: "cfg.FALLBACK",
+    fetch: async () => {
+      throw new Error("connection refused with tok-super-secret");
+    },
+  });
+  expect(await networkFail.resolve({ repo })).toBe("cfg.FALLBACK");
+
+  const http503 = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-super-secret",
+    fallbackProjectKey: "cfg.FALLBACK",
+    fetch: async () =>
+      new Response(JSON.stringify({ error: "loop_unconfigured" }), { status: 503 }),
+  });
+  expect(await http503.resolve({ repo })).toBe("cfg.FALLBACK");
+
+  const badJson = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-super-secret",
+    fetch: async () => new Response("not json", { status: 200 }),
+  });
+  expect(await badJson.resolve({ repo })).toBeUndefined();
+
+  const rpcError = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-super-secret",
+    fetch: async () =>
+      new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "internal" } }),
+        { status: 200 },
+      ),
+  });
+  expect(await rpcError.resolve({ repo })).toBeUndefined();
+
+  let calledWhenUnauth = false;
+  const noCreds = new DocumentProjectResolver({
+    baseUrl: () => undefined,
+    getToken: () => undefined,
+    fallbackProjectKey: "cfg.FALLBACK",
+    fetch: async () => {
+      calledWhenUnauth = true;
+      return new Response("{}", { status: 200 });
+    },
+  });
+  expect(await noCreds.resolve({ repo })).toBe("cfg.FALLBACK");
+  expect(calledWhenUnauth).toBe(false);
 });
