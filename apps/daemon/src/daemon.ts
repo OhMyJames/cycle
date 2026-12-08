@@ -1783,10 +1783,7 @@ export class Daemon {
   }
 
   async #prepareDoc(s: sess.Session, job: P.DocJob): Promise<sess.DocTurnBefore | undefined> {
-    if (job.documentId === undefined) {
-      const version = await this.#docs.versionOrUndefined(this.#cwdOf(s.id), job.path);
-      return version === undefined ? undefined : { version };
-    }
+    if (job.documentId === undefined) return undefined;
     const pending = this.#docFinishes.get(job.documentId);
     if (pending) await pending;
     const store = this.#documentStore;
@@ -1816,34 +1813,6 @@ export class Daemon {
     s.turnDoc = undefined;
     if (turn.job.documentId !== undefined) {
       this.#finishCloudDoc(s, turn, stopReason);
-      return;
-    }
-    if (stopReason === "end_turn") {
-      const said = (turn.lastId === undefined ? "" : (turn.said.get(turn.lastId) ?? "")).trim();
-      const outcome: Promise<P.DocOutcome> =
-        turn.job.intent === "edit"
-          ? Promise.all([
-              turn.before.then((b) => b?.version),
-              this.#docs.versionOrUndefined(this.#cwdOf(s.id), turn.job.path),
-            ]).then(([b, n]) =>
-              b !== undefined && n !== undefined && b !== n ? "edited" : "answered",
-            )
-          : Promise.resolve("answered");
-      this.#answerDoc(
-        s,
-        turn.job,
-        outcome,
-        said === "" ? "The agent finished without writing a reply." : said,
-      );
-    } else if (stopReason === "cancelled") {
-      this.#answerDoc(s, turn.job, "cancelled", "Stopped before the agent finished.");
-    } else {
-      this.#answerDoc(
-        s,
-        turn.job,
-        "failed",
-        "The agent could not finish this: it stopped with an error.",
-      );
     }
   }
 
@@ -1967,41 +1936,12 @@ export class Daemon {
     outcomeOf: P.DocOutcome | Promise<P.DocOutcome>,
     text: string,
   ): void {
-    if (job.documentId !== undefined) {
-      const documentId = job.documentId;
-      this.#trackDocFinish(documentId, async () => {
-        const outcome = await Promise.resolve(outcomeOf);
-        await this.#writeCloudDocReply(s, job, outcome, text);
-      });
-      return;
-    }
-    let outcome: P.DocOutcome = "failed";
-    void Promise.resolve(outcomeOf)
-      .then((o) => {
-        outcome = o;
-        return this.#docs.reply(this.#cwdOf(s.id), job.path, job.commentId, {
-          text,
-          author: { name: s.entry.agent, kind: "agent" },
-          resolve: o === "edited",
-        });
-      })
-      .then(({ version }) => {
-        this.#log.info("doc_turn_done", { session: s.id, outcome });
-        this.#clients.broadcast(P.DOC_CHANGED, {
-          sessionId: s.id,
-          path: job.path,
-          version,
-          comment: { commentId: job.commentId, outcome },
-        });
-      })
-      .catch((e: unknown) => {
-        const reason = (e as { data?: { reason?: unknown } } | null)?.data?.reason;
-        this.#log.warn("doc_turn_unwritten", {
-          session: s.id,
-          outcome,
-          reason: typeof reason === "string" ? reason : "error",
-        });
-      });
+    const documentId = job.documentId;
+    if (documentId === undefined) return;
+    this.#trackDocFinish(documentId, async () => {
+      const outcome = await Promise.resolve(outcomeOf);
+      await this.#writeCloudDocReply(s, job, outcome, text);
+    });
   }
 
   #endTurnWithError(s: sess.Session, code: number, message: string): void {

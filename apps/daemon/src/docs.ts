@@ -16,12 +16,7 @@ import {
   toYaml,
   unresolveComment,
 } from "@mrsf/cli";
-import {
-  type DocAdapter,
-  type DocTextResult,
-  fsDocAdapter,
-  isDocVersionConflict,
-} from "./documents/doc-adapter.ts";
+import { type DocAdapter, isDocVersionConflict } from "./documents/doc-adapter.ts";
 import { INVALID_PARAMS, RpcError } from "./errors.ts";
 
 const CONFLICT = /^(<{7}|={7}|>{7})( |$)/m;
@@ -231,10 +226,6 @@ export class Docs {
     });
   }
 
-  read(cwd: string, path: string): Promise<DocRead> {
-    return this.readAdapter(fsDocAdapter(cwd, path));
-  }
-
   async addThreadAdapter(
     adapter: DocAdapter,
     input: AddThreadInput,
@@ -286,10 +277,6 @@ export class Docs {
     );
   }
 
-  addThread(cwd: string, path: string, input: AddThreadInput): Promise<{ commentId: string }> {
-    return this.addThreadAdapter(fsDocAdapter(cwd, path), input);
-  }
-
   async replyAdapter(
     adapter: DocAdapter,
     threadId: string,
@@ -328,43 +315,6 @@ export class Docs {
         return { commentId, version: loaded.version };
       }),
     );
-  }
-
-  reply(
-    cwd: string,
-    path: string,
-    threadId: string,
-    input: ReplyInput,
-  ): Promise<{ commentId: string; version: string }> {
-    return this.replyAdapter(fsDocAdapter(cwd, path), threadId, input);
-  }
-
-  textAdapter(adapter: DocAdapter): Promise<DocTextResult> {
-    return adapter.readText();
-  }
-
-  async text(cwd: string, path: string): Promise<{ text: string; version: string }> {
-    const { text, version } = await this.textAdapter(fsDocAdapter(cwd, path));
-    return { text, version };
-  }
-
-  versionOrUndefinedAdapter(adapter: DocAdapter): Promise<string | undefined> {
-    return this.textAdapter(adapter).then(
-      (r) => r.version,
-      () => undefined,
-    );
-  }
-
-  versionOrUndefined(cwd: string, path: string): Promise<string | undefined> {
-    return this.versionOrUndefinedAdapter(fsDocAdapter(cwd, path));
-  }
-
-  async threadAdapter(adapter: DocAdapter, threadId: string): Promise<DocThread | undefined> {
-    return (await this.readAdapter(adapter)).threads.find((t) => t.id === threadId);
-  }
-
-  thread(cwd: string, path: string, threadId: string): Promise<DocThread | undefined> {
-    return this.threadAdapter(fsDocAdapter(cwd, path), threadId);
   }
 }
 

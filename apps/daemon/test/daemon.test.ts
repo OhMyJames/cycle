@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { CycleErrorCode, type DocRead, META } from "@cycle/protocol";
 import { CycleDb, Daemon, type LogStore, type SessionLog, SqliteLogStore } from "../src/index.ts";
 import { connectClient, until } from "./client.ts";
+import { InMemoryDocumentStore } from "./document-store-fake.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { daemonHarness } from "./support.ts";
 
@@ -1402,8 +1402,12 @@ const flaky = (beforeRead?: () => Promise<void>, onQueueWrite?: () => Promise<vo
   return { store, state };
 };
 
-const startOn = async (store: LogStore, fake = fakeAgent()) => {
-  const daemon = await Daemon.start({ dataDir: dir, agents: [fake.definition], store });
+const startOn = async (
+  store: LogStore,
+  fake = fakeAgent(),
+  extra: Partial<Parameters<typeof Daemon.start>[0]> = {},
+) => {
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fake.definition], store, ...extra });
   open.push(daemon);
   return { daemon, fake };
 };
@@ -1817,7 +1821,8 @@ for (const outcome of ["send", "cancel", "exit", "disk"] as const) {
       if (outcome === "disk") throw new Error("disk full");
     });
     const fake = fakeAgent({ onPrompt: () => first.promise });
-    const { daemon } = await startOn(store, fake);
+    const documentStore = outcome === "exit" ? new InMemoryDocumentStore() : undefined;
+    const { daemon } = await startOn(store, fake, documentStore ? { documentStore } : {});
     const c = await connectClient(daemon);
     const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: dir });
     const attach = { sessionId, cwd: dir };
@@ -1825,20 +1830,23 @@ for (const outcome of ["send", "cancel", "exit", "disk"] as const) {
     const prompt = (s: string) =>
       c.agent.request(methods.agent.session.prompt, { sessionId, prompt: text(s) });
     await prompt("first");
+    let documentId: string | undefined;
     const readDoc = () =>
-      c.agent.request(
-        "_cycle/doc/read" as never,
-        { sessionId, path: "a.md" } as never,
-      ) as Promise<DocRead>;
-    if (outcome === "exit") {
-      await writeFile(join(dir, "a.md"), "hello\n");
-      const { version } = await readDoc();
+      c.agent.request("_cycle/doc/read" as never, { documentId } as never) as Promise<DocRead>;
+    if (outcome === "exit" && documentStore) {
+      const created = await documentStore.create({
+        sessionId,
+        title: "a.md",
+        content: "hello\n",
+        path: "a.md",
+      });
+      documentId = created.documentId;
       await c.agent.request(
         "_cycle/doc/comment" as never,
         {
+          documentId,
           sessionId,
-          path: "a.md",
-          version,
+          version: 1,
           intent: "ask",
           text: "why?",
           anchor: { startLine: 1, startColumn: 0, endLine: 1, endColumn: 5, quote: "hello" },

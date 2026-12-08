@@ -1,11 +1,7 @@
-import { createHash } from "node:crypto";
-import { basename, relative, sep } from "node:path";
-import { DOC_LIMITS } from "@cycle/protocol";
+import { basename } from "node:path";
 import { INTERNAL_ERROR, INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "../errors.ts";
-import { confineDoc, readTextInside, writeSidecarInside } from "../fs.ts";
 import { type DocumentStore, DocumentStoreError } from "./store.ts";
 
-const SIDECAR_BYTES = 4 * 1024 * 1024;
 const DEFAULT_PROJECT_KEY = "default";
 const DEFAULT_ANNOTATION_SESSION_ID = "doc-annotations";
 
@@ -20,19 +16,10 @@ export type LoadedDoc = {
   latestVersion?: number;
 };
 
-export type DocTextResult = {
-  text: string;
-  version: string;
-  documentId?: string;
-  documentVersion?: number;
-  latestVersion?: number;
-};
-
 export interface DocAdapter {
   queueKey(): Promise<string>;
   load(): Promise<LoadedDoc>;
   writeSidecar(yaml: string, baseVersion: number): Promise<void>;
-  readText(): Promise<DocTextResult>;
 }
 
 export type CloudDocTarget = {
@@ -44,8 +31,6 @@ export type CloudDocTarget = {
 
 export const isDocVersionConflict = (error: unknown): boolean =>
   error instanceof DocumentStoreError && error.code === "version_conflict";
-
-const versionOf = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
 const mapStoreError = (error: unknown, path?: string): never => {
   if (error instanceof RpcError || isDocVersionConflict(error)) throw error;
@@ -70,38 +55,6 @@ const mapStoreError = (error: unknown, path?: string): never => {
     data("unavailable"),
   );
 };
-
-export const fsDocAdapter = (cwd: string, path: string): DocAdapter => ({
-  queueKey: () => confineDoc(cwd, path).then(({ sidecar }) => sidecar),
-
-  async load(): Promise<LoadedDoc> {
-    const { root, sidecar } = await confineDoc(cwd, path);
-    const sidecarPath = relative(root, sidecar).split(sep).join("/");
-    const { text, bytes } = await readTextInside(cwd, path, DOC_LIMITS.bytes, "too_large");
-    let sidecarYaml: string | undefined;
-    try {
-      sidecarYaml = (await readTextInside(cwd, sidecarPath, SIDECAR_BYTES, "too_large")).text;
-    } catch (error) {
-      if (!(error instanceof RpcError && error.code === RESOURCE_NOT_FOUND)) throw error;
-    }
-    return {
-      path,
-      text,
-      version: versionOf(bytes),
-      ...(sidecarYaml !== undefined ? { sidecarYaml } : {}),
-      sidecarVersion: 0,
-    };
-  },
-
-  async writeSidecar(yaml: string): Promise<void> {
-    await writeSidecarInside(cwd, path, yaml);
-  },
-
-  async readText(): Promise<DocTextResult> {
-    const { text, bytes } = await readTextInside(cwd, path, DOC_LIMITS.bytes, "too_large");
-    return { text, version: versionOf(bytes) };
-  },
-});
 
 export const documentStoreDocAdapter = (
   store: DocumentStore,
@@ -192,24 +145,6 @@ export const documentStoreDocAdapter = (
         }
       } catch (error) {
         mapStoreError(error, lastCompanion.companionPath);
-      }
-    },
-
-    async readText(): Promise<DocTextResult> {
-      try {
-        const snap = await store.read({
-          documentId: target.documentId,
-          ...(target.version !== undefined ? { version: target.version } : {}),
-        });
-        return {
-          text: snap.content,
-          version: String(snap.version),
-          documentId: snap.documentId,
-          documentVersion: snap.version,
-          latestVersion: snap.latestVersion ?? snap.version,
-        };
-      } catch (error) {
-        return mapStoreError(error);
       }
     },
   };

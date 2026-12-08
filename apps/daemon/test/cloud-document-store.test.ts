@@ -433,6 +433,37 @@ describe("CloudDocumentStore", () => {
     expect(err.message).not.toContain(token);
   });
 
+  test("honors explicit path on create and maps duplicate explicit path (409) to version_conflict", async () => {
+    const token = "cyc_gw_explicit_path_token";
+    const gw = await startFakeGateway({ token, projectKey: "cycle" });
+    cleanups.push(gw.stop);
+
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      projectKey: "cycle",
+      getToken: () => token,
+    });
+
+    const created = await store.create({
+      sessionId: "sess-1",
+      title: "a.md.review.yaml",
+      content: "mrsf_version: '1.0'\ncomments: []\n",
+      path: "reports/a.md.review.yaml",
+    });
+    const read = await store.read({ documentId: created.documentId });
+    expect(read.path).toBe("reports/a.md.review.yaml");
+
+    const dupErr = await captureError(() =>
+      store.create({
+        sessionId: "sess-1",
+        title: "a.md.review.yaml",
+        content: "mrsf_version: '1.0'\ncomments: []\n",
+        path: "reports/a.md.review.yaml",
+      }),
+    );
+    expect(dupErr.code).toBe("version_conflict");
+  });
+
   test("maps missing document or missing version (404) to not_found error", async () => {
     const token = "cyc_gw_notfound_token";
     const gw = await startFakeGateway({ token, projectKey: "cycle" });

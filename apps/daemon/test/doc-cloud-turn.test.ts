@@ -502,3 +502,41 @@ test("cloud credentials are not exposed to the agent and store errors are report
     );
   expect(noSessionReason).toBe("no_session");
 });
+
+test("criterion 10: daemon advertises docs capability and refuses legacy repository sidecar path", async () => {
+  const { c, sessionId } = await start();
+  expect((c.init._meta as Record<string, { docs?: boolean }>)["cycle/capabilities"]?.docs).toBe(
+    true,
+  );
+  const readErr = await c.agent
+    .request("_cycle/doc/read" as never, { sessionId, path: "a.md" } as never)
+    .then(
+      () => "no error",
+      (e: { code?: number; data?: { reason?: string } }) => ({
+        code: e.code,
+        reason: e.data?.reason,
+      }),
+    );
+  expect(readErr).toEqual({ code: -32602, reason: "unsupported" });
+
+  const commentErr = await c.agent
+    .request(
+      "_cycle/doc/comment" as never,
+      {
+        sessionId,
+        path: "a.md",
+        version: "abc",
+        anchor: first,
+        intent: "ask",
+        text: "Still supported?",
+      } as never,
+    )
+    .then(
+      () => "no error",
+      (e: { code?: number; data?: { reason?: string } }) => ({
+        code: e.code,
+        reason: e.data?.reason,
+      }),
+    );
+  expect(commentErr).toEqual({ code: -32602, reason: "unsupported" });
+});

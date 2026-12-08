@@ -1,7 +1,6 @@
-import { randomUUID } from "node:crypto";
 import { constants, type Dirent, type Stats } from "node:fs";
 import * as fsp from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { FS_LIMITS, type FsEntry, type FsList, type FsRead } from "@cycle/protocol";
 import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
 import { within } from "./trust-file.ts";
@@ -16,7 +15,6 @@ const IMAGES: Record<string, string> = {
 };
 const OUTSIDE_FOLDER = "That is outside the session's folder";
 const OUTSIDE_ARTIFACT = "That is outside the session's artifact directory";
-export const SIDECAR_SUFFIX = ".review.yaml";
 
 export const refused = (path: string, reason: string, msg: string) =>
   new RpcError(INVALID_PARAMS, msg, { path, reason });
@@ -244,59 +242,6 @@ export const withFileInside = async <T>(
 ): Promise<T> => {
   const { root, segments } = await resolveRoot(cwd, path);
   return withFileInRoot(root, segments, path, use);
-};
-
-export const confineDoc = async (cwd: string, path: string) => {
-  const segments = segmentsOf(path);
-  if (!path.toLowerCase().endsWith(".md"))
-    throw refused(path, "not_markdown", "That is not Markdown");
-  const { root } = await resolveRoot(cwd, path);
-  const { real } = await confineInRoot(root, segments, path);
-  const info = await fsp.lstat(real).catch(() => undefined);
-  if (!info) throw notFound(path);
-  if (!info.isFile()) throw refused(path, "not_a_file", "That is not a file");
-  return { root, real, sidecar: real + SIDECAR_SUFFIX };
-};
-
-export const readTextInside = (cwd: string, path: string, limit: number, tooLarge: string) =>
-  withFileInside(cwd, path, async (h, opened) => {
-    if (opened.size > limit) throw refused(path, tooLarge, "It is too large");
-    const bytes = await readAt(h, 0, opened.size);
-    try {
-      return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), bytes };
-    } catch {
-      throw refused(path, "not_markdown", "It is not text");
-    }
-  });
-
-export const writeSidecarInside = async (
-  cwd: string,
-  path: string,
-  content: string,
-): Promise<void> => {
-  const { root, real, sidecar } = await confineDoc(cwd, path);
-  const dir = dirname(real);
-  const target = await fsp.lstat(sidecar).catch(() => undefined);
-  if (target && !target.isFile()) throw refused(path, "outside", OUTSIDE_FOLDER);
-  const temp = join(dir, `.${basename(sidecar)}.${randomUUID()}.tmp`);
-  let handle: fsp.FileHandle | undefined;
-  try {
-    handle = await fsp.open(
-      temp,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      0o644,
-    );
-    await handle.writeFile(content, "utf8");
-    await handle.close();
-    handle = undefined;
-    const again = await fsp.realpath(dir).catch(() => undefined);
-    if (again !== dir || !within(again, root)) throw refused(path, "outside", OUTSIDE_FOLDER);
-    await fsp.rename(temp, sidecar);
-  } catch (e) {
-    await handle?.close().catch(() => undefined);
-    await fsp.unlink(temp).catch(() => undefined);
-    throw e instanceof RpcError ? e : refused(path, "unreadable", "It cannot be written");
-  }
 };
 
 const readOpenFile = async (

@@ -213,10 +213,11 @@ export class CloudDocumentStore implements DocumentStore {
     this.#assertSize(input.content);
     const projectKey = await this.#resolveProjectKey();
     const path = GATEWAY_DOCS_API.collectionPath(projectKey);
+    const explicitPath = input.path;
 
     for (let attempt = 0; attempt <= MAX_CREATE_COLLISION_RETRIES; attempt++) {
       const suffix = attempt === 0 ? undefined : randomBytes(4).toString("hex");
-      const docPath = buildDocumentPath(input.sessionId, input.title, suffix);
+      const docPath = explicitPath ?? buildDocumentPath(input.sessionId, input.title, suffix);
       const res = await this.#send("POST", path, {
         path: docPath,
         content: input.content,
@@ -226,12 +227,23 @@ export class CloudDocumentStore implements DocumentStore {
         via: GATEWAY_DOCS_API.via,
       });
 
-      if (res.status === 409 && attempt < MAX_CREATE_COLLISION_RETRIES) {
+      if (res.status === 409) {
         const errBody = await parseErrorBody(res);
-        if (errBody.error === "document_exists" || errBody.error === "path_conflict") {
-          continue;
+        if (explicitPath !== undefined) {
+          if (errBody.error === "document_exists" || errBody.error === "path_conflict") {
+            throw new DocumentStoreError(
+              "version_conflict",
+              `Document already exists at path ${explicitPath}`,
+            );
+          }
+          throw this.#mapHttpError(res.status, errBody, res.token);
         }
-        throw this.#mapHttpError(res.status, errBody, res.token);
+        if (attempt < MAX_CREATE_COLLISION_RETRIES) {
+          if (errBody.error === "document_exists" || errBody.error === "path_conflict") {
+            continue;
+          }
+          throw this.#mapHttpError(res.status, errBody, res.token);
+        }
       }
 
       const data = await this.#expectJson<GatewayWriteResponse>(res);

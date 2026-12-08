@@ -9,6 +9,7 @@ import { CYCLE_PROTOCOL_VERSION, META } from "@cycle/protocol";
 import { type AppEvent, applyUpdate, emptyConversation, type LocationConfig } from "@cycle/ui";
 import { AppStore, viewKey } from "../../../packages/ui/src/store/store.ts";
 import { fakeBridge } from "../../../packages/ui/test/fake-bridge.ts";
+import { InMemoryDocumentStore } from "../../daemon/test/document-store-fake.ts";
 import { fakeAgent } from "../../daemon/test/fake-agent.ts";
 import { environmentRefusalOf } from "../src/main/actions.ts";
 import { memoryEnvironments } from "../src/main/environments.ts";
@@ -42,11 +43,16 @@ const until = async (condition: () => boolean | Promise<boolean>, what: string, 
 };
 
 /** A daemon on a socket with a fake agent, and managers that reach it. */
-const setup = async (fake = fakeAgent(), daemonVersion?: string) => {
+const setup = async (
+  fake = fakeAgent(),
+  daemonVersion?: string,
+  extra: Partial<Parameters<typeof Daemon.start>[0]> = {},
+) => {
   const daemon = await Daemon.start({
     dataDir: join(dir, "daemon"),
     agents: [fake.definition],
     ...(daemonVersion !== undefined ? { version: daemonVersion } : {}),
+    ...extra,
   });
   // Each daemon its own socket: one closed just before (a test that sets up again) lets its file go a moment later, and
   // would take the next one's with it.
@@ -2279,33 +2285,44 @@ test("a session with an artifact dir surfaces it in sessions() and reads artifac
   await expect(m.readFile("local", sessionId, "plan.md")).rejects.toThrow();
 });
 
-test("a comment on a document in the session's folder is read, given to the agent, and its answer comes as an event", async () => {
+test("a comment on a stored cloud document is read, given to the agent, and its answer comes as an event", async () => {
   const fake = fakeAgent();
-  const { manager } = await setup(fake);
+  const documentStore = new InMemoryDocumentStore();
+  const { manager } = await setup(fake, undefined, { documentStore });
   const { m, events } = await manager();
   await m.connect("local");
   const workspace = join(dir, "workspace");
   await mkdir(workspace, { recursive: true });
-  await Bun.write(join(workspace, "doc.md"), "# Doc\n\nSome words here.\n");
   const sessionId = await m.createSession("local", { cwd: workspace });
   if (typeof sessionId !== "string") throw new Error("the session was not made");
   await said(m, sessionId);
-
-  const doc = await m.docRead("local", sessionId, "doc.md");
-  expect(doc).toMatchObject({ path: "doc.md", text: "# Doc\n\nSome words here.\n", threads: [] });
-  const { commentId } = await m.docComment("local", sessionId, {
+  const created = await documentStore.create({
+    sessionId,
+    title: "Doc",
+    content: "# Doc\n\nSome words here.\n",
     path: "doc.md",
-    version: doc.version,
+  });
+
+  const doc = await m.docReadStored("local", created.documentId);
+  expect(doc).toMatchObject({
+    documentId: created.documentId,
+    path: "doc.md",
+    text: "# Doc\n\nSome words here.\n",
+    threads: [],
+  });
+  const { commentId } = await m.docCommentStored("local", {
+    documentId: created.documentId,
+    sessionId,
+    version: 1,
     anchor: { startLine: 3, startColumn: 0, endLine: 3, endColumn: 15, quote: "Some words here." },
     intent: "ask",
     text: "What words?",
   });
   await until(() => of(events, "doc-changed").length === 1, "the comment to be answered");
   expect(of(events, "doc-changed")[0]).toMatchObject({
-    sessionId,
-    path: "doc.md",
+    documentId: created.documentId,
     comment: { commentId, outcome: "answered" },
   });
-  const after = await m.docRead("local", sessionId, "doc.md");
+  const after = await m.docReadStored("local", created.documentId);
   expect(after.threads[0]?.comments.map((c) => c.authorKind)).toEqual(["human", "agent"]);
 });
