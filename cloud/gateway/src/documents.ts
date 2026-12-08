@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type Authenticator, isPrivilegedLoopScope, requireAuth } from "./auth.ts";
+import { DEFAULT_MAX_DOCUMENT_BYTES } from "./config.ts";
 import { buildDocumentObjectKey, type ObjectStore } from "./documents-objects.ts";
 import { buildProjectScope, type DocumentScope } from "./documents-scope.ts";
 import { errMsg, forbidden, json, readBoundedJson } from "./http.ts";
 import type { GatewayStore } from "./store/types.ts";
 
-export const DEFAULT_MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
 const MAX_PATH_LENGTH = 1024;
 const JSON_ENVELOPE_OVERHEAD_BYTES = 64 * 1024;
 

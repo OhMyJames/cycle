@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { type Authenticator, createAuthenticator } from "../src/auth.ts";
+import { loadConfig } from "../src/config.ts";
 import { createDocumentsApi, type DocumentsApi } from "../src/documents.ts";
 import {
   buildDocumentObjectKey,
@@ -12,6 +13,7 @@ import {
 import { sha256Hex } from "../src/http.ts";
 import { generateSigningKey, signJwt } from "../src/keys.ts";
 import { ACCESS_TOKEN_AUDIENCE } from "../src/oidc-broker.ts";
+import { createGatewayHandler } from "../src/server.ts";
 import { SqliteGatewayStore } from "../src/store/sqlite.ts";
 import type { ProjectInput, User } from "../src/store/types.ts";
 import { EXECUTOR_TOKEN_SCOPE, generateGatewayToken } from "../src/tokens.ts";
@@ -863,5 +865,167 @@ describe("documents API: size limit and path validation (criterion 10)", () => {
     expect(
       (await call("GET", `/v1/projects/alpha/documents/${docId}?version=99`, token)).status,
     ).toBe(404);
+  });
+});
+
+describe("gateway wiring: documents routes", () => {
+  const gatewayEnv = (extra: Record<string, string> = {}) => ({
+    CYCLE_GATEWAY_BASE_URL: BASE,
+    CYCLE_GATEWAY_UPSTREAM_ISSUER: "https://auth.example/application/o/cycle/",
+    CYCLE_GATEWAY_UPSTREAM_CLIENT_ID: "cid",
+    CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET: "sec",
+    ...extra,
+  });
+
+  test("unconfigured gateway does not register document routes and returns 404", async () => {
+    const admin = login("boss", ["boss@x.io"]);
+    store.createProject(makeProject("alpha"));
+    const adminToken = accessJwt(admin.id);
+
+    const handler = createGatewayHandler({
+      config: loadConfig(gatewayEnv(), { mkdir: false }),
+      store,
+      key,
+      now: () => clock,
+    });
+
+    const requests = [
+      new Request(`${BASE}/v1/projects/alpha/documents`, {
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+      new Request(`${BASE}/v1/projects/alpha/documents`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ path: "a.md", content: "hello" }),
+      }),
+      new Request(`${BASE}/v1/projects/alpha/documents/doc123`, {
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+      new Request(`${BASE}/v1/projects/alpha/documents/doc123/versions`, {
+        headers: { authorization: `Bearer ${adminToken}` },
+      }),
+      new Request(`${BASE}/v1/projects/alpha/documents/doc123/versions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ baseVersion: 1, content: "v2" }),
+      }),
+      new Request(`${BASE}/v1/projects/alpha/documents`),
+    ];
+
+    for (const req of requests) {
+      const res = await handler(req);
+      expect(res.status).toBe(404);
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await res.json()).toEqual({ error: "not_found" });
+    }
+  });
+
+  test("configured gateway serves documents under basePath, applies maxBytes, and rejects unauth/executor before scope", async () => {
+    const admin = login("boss", ["boss@x.io"]);
+    const alice = login("alice");
+    store.createProject(makeProject("alpha"));
+    store.addProjectMember("alpha", alice.id);
+    const aliceToken = accessJwt(alice.id);
+    const execToken = mintToken(admin.id, "runner", [EXECUTOR_TOKEN_SCOPE]);
+
+    const mem = new MemoryObjectStore();
+    const handler = createGatewayHandler({
+      config: loadConfig(
+        gatewayEnv({
+          CYCLE_GATEWAY_DOCS_S3_BUCKET: "cycle-docs",
+          CYCLE_GATEWAY_DOCS_MAX_BYTES: "16",
+        }),
+        { mkdir: false },
+      ),
+      store,
+      key,
+      now: () => clock,
+      documentsObjectStore: mem,
+    });
+
+    const scopeSpy = spyOn(store, "listProjectKeysOfMember");
+    try {
+      const unauth = await handler(new Request(`${BASE}/v1/projects/alpha/documents`));
+      expect(unauth.status).toBe(401);
+      expect(unauth.headers.get("x-content-type-options")).toBe("nosniff");
+
+      const execRes = await handler(
+        new Request(`${BASE}/v1/projects/alpha/documents`, {
+          headers: { authorization: `Bearer ${execToken}` },
+        }),
+      );
+      expect(execRes.status).toBe(403);
+      expect(execRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(scopeSpy).not.toHaveBeenCalled();
+    } finally {
+      scopeSpy.mockRestore();
+    }
+
+    const wrongBase = await handler(
+      new Request("https://cycle.test/v1/projects/alpha/documents", {
+        headers: { authorization: `Bearer ${aliceToken}` },
+      }),
+    );
+    expect(wrongBase.status).toBe(404);
+
+    const tooBig = await handler(
+      new Request(`${BASE}/v1/projects/alpha/documents`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${aliceToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ path: "big.txt", content: "0123456789abcdefX" }),
+      }),
+    );
+    expect(tooBig.status).toBe(413);
+    expect(tooBig.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const createdRes = await handler(
+      new Request(`${BASE}/v1/projects/alpha/documents`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${aliceToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ path: "ok.md", content: "hello" }),
+      }),
+    );
+    expect(createdRes.status).toBe(201);
+    expect(createdRes.headers.get("x-content-type-options")).toBe("nosniff");
+    const created = (await createdRes.json()) as { document: { id: string } };
+
+    const readRes = await handler(
+      new Request(`${BASE}/v1/projects/alpha/documents/${created.document.id}`, {
+        headers: { authorization: `Bearer ${aliceToken}` },
+      }),
+    );
+    expect(readRes.status).toBe(200);
+    expect(((await readRes.json()) as { content: string }).content).toBe("hello");
+  });
+
+  test("configured gateway without injected objectStore requires S3 credential env vars", () => {
+    const config = loadConfig(
+      gatewayEnv({
+        CYCLE_GATEWAY_DOCS_S3_BUCKET: "cycle-docs",
+        CYCLE_GATEWAY_DOCS_S3_ACCESS_KEY_ID_ENV: "TEST_GW_S3_KEY",
+        CYCLE_GATEWAY_DOCS_S3_SECRET_ACCESS_KEY_ENV: "TEST_GW_S3_SECRET",
+      }),
+      { mkdir: false },
+    );
+    expect(() =>
+      createGatewayHandler({
+        config,
+        store,
+        key,
+        env: { TEST_GW_S3_KEY: "AKIA_ONLY_KEY" },
+      }),
+    ).toThrow(/TEST_GW_S3_SECRET/);
   });
 });
