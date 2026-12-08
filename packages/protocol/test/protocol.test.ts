@@ -6,6 +6,11 @@ import {
   CycleErrorCode,
   checkPrompt,
   DaemonUpdateStateSchema,
+  DOC_CHANGED,
+  DOCUMENT_CHANGED,
+  DocChangedSchema,
+  DocumentChangedSchema,
+  DocumentChangeKindSchema,
   describePromptProblem,
   FsReadScopeSchema,
   fsRead,
@@ -587,4 +592,50 @@ test("fsRead params accept optional scope ('cwd' or 'artifact') and reject unkno
       false,
     );
   }
+});
+
+test("DocumentChangedSchema validates session document notifications and stays separate from DOC_CHANGED", () => {
+  expect(DOCUMENT_CHANGED).toBe("_cycle/documents/changed");
+  expect(NOTIFICATIONS.documentChanged).toBe(DOCUMENT_CHANGED);
+  expect(DOCUMENT_CHANGED).not.toBe(DOC_CHANGED);
+  expect(DocumentChangeKindSchema.options).toEqual(["created", "updated"]);
+
+  const created = {
+    sessionId: "sess-1",
+    documentId: "doc-1",
+    title: "Weekly Report",
+    version: 1,
+    kind: "created" as const,
+  };
+  const updated = { ...created, version: 2, kind: "updated" as const };
+  expect(DocumentChangedSchema.parse(created)).toEqual(created);
+  expect(DocumentChangedSchema.parse(updated)).toEqual(updated);
+  expect(DocChangedSchema.safeParse(created).success).toBe(false);
+
+  for (const bad of [
+    { ...created, sessionId: "" },
+    { ...created, documentId: "" },
+    { ...created, title: "" },
+    { ...created, title: "x".repeat(256) },
+    { ...created, version: 0 },
+    { ...created, version: -1 },
+    { ...created, version: 1.5 },
+    { ...created, version: "1" },
+    { ...created, kind: "deleted" },
+    { sessionId: "sess-1", documentId: "doc-1", title: "t", version: 1 },
+  ]) {
+    expect(DocumentChangedSchema.safeParse(bad).success).toBe(false);
+  }
+});
+
+test("capabilities carry optional documents flag and older clients ignore it without error", () => {
+  expect(CapabilitiesSchema.shape.documents.parse(true)).toBe(true);
+  expect(CapabilitiesSchema.shape.documents.parse(undefined)).toBeUndefined();
+
+  const base = { replay: [], agents: [], sessionOps: [] };
+  expect(CapabilitiesSchema.parse(base).documents).toBeUndefined();
+  expect(CapabilitiesSchema.parse({ ...base, documents: true }).documents).toBe(true);
+
+  const legacyCapabilities = CapabilitiesSchema.omit({ documents: true });
+  expect(legacyCapabilities.parse({ ...base, documents: true })).toEqual(base);
 });
