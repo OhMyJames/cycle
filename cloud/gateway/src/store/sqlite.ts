@@ -19,7 +19,6 @@ const PC = `key,name,plan_url planUrl,plan_key planKey,repo_forge forge,repo_url
 const DC = `id,project_key projectKey,path,created_by createdBy,created_at createdAt,latest_version latestVersion`;
 const VC = `document_id documentId,version,size,sha256,content_type contentType,created_by createdBy,session_id sessionId,created_at createdAt,via`;
 const generateDocumentId = () => randomBytes(16).toString("base64url");
-const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 const AUTH_SQL = `SELECT t.id tid,t.user_id userId,t.label,t.token_hash tokenHash,t.scopes_json,t.created_at tca,t.last_used_at lastUsedAt,t.revoked_at revokedAt,${UP} FROM gateway_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?`;
 const EXEC_SQL = `SELECT ${pfx("t.", GC)},u.email ownerEmail,u.role ownerRole,u.status ownerStatus FROM gateway_tokens t LEFT JOIN users u ON u.id=t.user_id WHERE instr(t.scopes_json,'"loop:executor"')>0 AND (?=1 OR t.revoked_at IS NULL) ORDER BY t.id`;
 const UPD_PROJ = `UPDATE projects SET name=?,plan_url=?,plan_key=?,repo_forge=?,repo_url=?,repo_default_branch=?,repo_token=?,settings_json=?,updated_at=? WHERE key=? RETURNING ${PC}`;
@@ -299,6 +298,19 @@ export class SqliteGatewayStore {
       meta: JSON.parse(meta_json),
     }));
   }
+  #findDocumentPathConflict(projectKey: string, path: string): "exists" | "path_conflict" | null {
+    const pSlash = `${path}/`;
+    const hit = this.#get<{ path: string }>(
+      "SELECT path FROM documents WHERE project_key=? AND (path=? OR substr(path,1,length(?))=? OR substr(?,1,length(path)+1)=path||'/') LIMIT 1",
+      projectKey,
+      path,
+      pSlash,
+      pSlash,
+      path,
+    );
+    if (!hit) return null;
+    return hit.path === path ? "exists" : "path_conflict";
+  }
   prepareDocumentCreate(
     scope: DocumentScope,
     projectKey: string,
@@ -306,24 +318,16 @@ export class SqliteGatewayStore {
   ): T.PrepareDocumentCreateResult {
     if (!isVisibleInScope(scope, { projectKey }) || !this.getProject(projectKey))
       return { ok: false, reason: "not_found" };
-    const hit = this.#get<{ id: string }>(
-      "SELECT id FROM documents WHERE project_key=? AND path=?",
-      projectKey,
-      path,
-    );
-    return hit ? { ok: false, reason: "exists" } : { ok: true, id: generateDocumentId() };
+    const conflict = this.#findDocumentPathConflict(projectKey, path);
+    return conflict ? { ok: false, reason: conflict } : { ok: true, id: generateDocumentId() };
   }
   createDocument(scope: DocumentScope, input: T.CreateDocumentInput): T.CreateDocumentResult {
     if (!isVisibleInScope(scope, { projectKey: input.projectKey }))
       return { ok: false, reason: "not_found" };
     return this.transaction((): T.CreateDocumentResult => {
       if (!this.getProject(input.projectKey)) return { ok: false, reason: "not_found" };
-      const hit = this.#get<{ id: string }>(
-        "SELECT id FROM documents WHERE project_key=? AND path=?",
-        input.projectKey,
-        input.path,
-      );
-      if (hit) return { ok: false, reason: "exists" };
+      const conflict = this.#findDocumentPathConflict(input.projectKey, input.path);
+      if (conflict) return { ok: false, reason: conflict };
       const id = input.id ?? generateDocumentId();
       const now = this.#ts();
       const createdBy = input.createdBy ?? scope.userId;
@@ -389,12 +393,13 @@ export class SqliteGatewayStore {
         projectKey,
       );
     }
-    const like = `${escapeLike(norm)}/%`;
+    const pSlash = `${norm}/`;
     return this.#all<T.DocumentRecord>(
-      `SELECT ${DC} FROM documents WHERE project_key=? AND (path=? OR path LIKE ? ESCAPE '\\') ORDER BY path`,
+      `SELECT ${DC} FROM documents WHERE project_key=? AND (path=? OR substr(path,1,length(?))=?) ORDER BY path`,
       projectKey,
       norm,
-      like,
+      pSlash,
+      pSlash,
     );
   }
   getDocumentVersion(

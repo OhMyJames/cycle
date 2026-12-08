@@ -61,10 +61,10 @@ export type CreateDocumentInput = {
 };
 export type PrepareDocumentCreateResult =
   | { ok: true; id: string }
-  | { ok: false; reason: "not_found" | "exists" };
+  | { ok: false; reason: "not_found" | "exists" | "path_conflict" };
 export type CreateDocumentResult =
   | { ok: true; document: DocumentRecord; version: DocumentVersionRecord }
-  | { ok: false; reason: "not_found" | "exists" };
+  | { ok: false; reason: "not_found" | "exists" | "path_conflict" };
 export type AppendDocumentVersionInput = {
   documentId: string;
   projectKey?: string;

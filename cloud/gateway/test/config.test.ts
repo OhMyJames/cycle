@@ -62,6 +62,7 @@ describe("loadConfig", () => {
       CYCLE_GATEWAY_DOCS_S3_ACCESS_KEY_ID: "AKIA_SECRET_ID",
       CYCLE_GATEWAY_DOCS_S3_SECRET_ACCESS_KEY: "SUPER_SECRET_KEY",
     });
+    expect(DEFAULT_MAX_DOCUMENT_BYTES).toBe(5 * 1024 * 1024);
     expect(c.documents).toEqual({
       bucket: "cycle-docs",
       region: DEFAULT_S3_REGION,

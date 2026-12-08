@@ -13,7 +13,7 @@ import { trimStr } from "./http.ts";
 export const DEFAULT_BASE_URL = "https://cycle.ops.shrimpdot.ai/gateway";
 export const DEFAULT_BIFROST_MODELS_TTL_MS = 60_000;
 export const DEFAULT_BIFROST_TIMEOUT_MS = 15_000;
-export const DEFAULT_MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_MAX_DOCUMENT_BYTES = 5 * 1024 * 1024;
 const MAX_DOCUMENT_BYTES_LIMIT = 100 * 1024 * 1024;
 export const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 type BfNums = { modelsTtlMs: number; modelsTimeoutMs: number };

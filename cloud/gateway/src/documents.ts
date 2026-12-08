@@ -14,6 +14,8 @@ const utf8Encoder = new TextEncoder();
 const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const POSITIVE_INT_RE = /^[1-9]\d{0,9}$/;
+const MEDIA_TYPE_RE =
+  /^[A-Za-z0-9!#$%&'*+.^_`|~-]+\/[A-Za-z0-9!#$%&'*+.^_`|~-]+(?:\s*;\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+=(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+|"(?:[ \x21\x23-\x5b\x5d-\x7e]|\\[ \x21-\x7e])*"))*$/;
 
 const COLLECTION_RE = /^\/v1\/projects\/([^/]+)\/documents$/;
 const ITEM_RE = /^\/v1\/projects\/([^/]+)\/documents\/([^/]+)$/;
@@ -33,7 +35,7 @@ const ContentEncodingSchema = z.enum(["utf8", "base64"]);
 const CommonWriteFields = {
   content: z.string(),
   encoding: ContentEncodingSchema.optional(),
-  contentType: z.string().trim().min(1).max(255).optional(),
+  contentType: z.string().min(1).max(255).optional(),
   sessionId: z.string().trim().min(1).max(255).nullable().optional(),
   via: z.string().trim().min(1).max(64).optional(),
 };
@@ -64,8 +66,25 @@ const payloadTooLarge = (maxBytes: number): Response =>
     maxBytes,
     message: `document content exceeds maximum size of ${maxBytes} bytes`,
   });
-const objectStoreUnavailable = (err: unknown): Response =>
-  json(503, { error: "object_store_unavailable", message: errMsg(err) });
+const errorName = (err: unknown): string => (err instanceof Error ? err.name : "Error");
+const objectStoreUnavailable = (operation: "put" | "get", err: unknown): Response => {
+  console.error(`[documents] object store ${operation} failed (${errorName(err)}): ${errMsg(err)}`);
+  return json(503, {
+    error: "object_store_unavailable",
+    message: "document object store is unavailable",
+  });
+};
+const metadataWriteFailed = (key: string, err: unknown): Response => {
+  console.error(
+    `[documents] failed to record document metadata after object put (${key}): ${errorName(err)}: ${errMsg(err)}`,
+  );
+  return json(500, { error: "server_error", message: "failed to record document metadata" });
+};
+const createConflictResponse = (reason: "not_found" | "exists" | "path_conflict"): Response => {
+  if (reason === "exists") return json(409, { error: "document_exists" });
+  if (reason === "path_conflict") return json(409, { error: "path_conflict" });
+  return notFound();
+};
 
 function decodeParam(raw: string): string | null {
   try {
@@ -146,10 +165,17 @@ function decodeWritePayload(
   if (bytes.byteLength > maxBytes) {
     return { ok: false, response: payloadTooLarge(maxBytes) };
   }
+  let contentType: string;
+  if (data.contentType !== undefined) {
+    const trimmed = data.contentType.trim();
+    if (hasControlChar(data.contentType) || !MEDIA_TYPE_RE.test(trimmed)) {
+      return { ok: false, response: badRequest("invalid contentType") };
+    }
+    contentType = trimmed;
+  } else {
+    contentType = encoding === "utf8" ? "text/plain; charset=utf-8" : "application/octet-stream";
+  }
   const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const contentType =
-    data.contentType ??
-    (encoding === "utf8" ? "text/plain; charset=utf-8" : "application/octet-stream");
   return { ok: true, bytes, sha256, contentType };
 }
 
@@ -232,10 +258,10 @@ function createKeyedLock() {
 export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
   const { store, auth, objectStore } = deps;
   const maxBytes = deps.maxBytes ?? DEFAULT_MAX_DOCUMENT_BYTES;
-  if (!Number.isInteger(maxBytes) || maxBytes < 0) {
-    throw new Error("maxBytes must be a non-negative integer");
+  if (!Number.isInteger(maxBytes) || maxBytes < 1) {
+    throw new Error("maxBytes must be a positive integer");
   }
-  const maxJsonBodyBytes = Math.ceil((maxBytes * 4) / 3) + JSON_ENVELOPE_OVERHEAD_BYTES;
+  const maxJsonBodyBytes = maxBytes * 6 + JSON_ENVELOPE_OVERHEAD_BYTES;
   const withLock = createKeyedLock();
 
   async function handleList(req: Request, scope: DocumentScope, projectKey: string) {
@@ -266,14 +292,12 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
 
     return withLock(`create:${projectKey}:${pathCheck.path}`, async () => {
       const prep = store.prepareDocumentCreate(scope, projectKey, pathCheck.path);
-      if (!prep.ok) {
-        return prep.reason === "exists" ? json(409, { error: "document_exists" }) : notFound();
-      }
+      if (!prep.ok) return createConflictResponse(prep.reason);
       const key = buildDocumentObjectKey(projectKey, prep.id, 1);
       try {
         await objectStore.put(key, bytes, { contentType });
       } catch (err) {
-        return objectStoreUnavailable(err);
+        return objectStoreUnavailable("put", err);
       }
       let created: ReturnType<GatewayStore["createDocument"]>;
       try {
@@ -287,12 +311,10 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
           sessionId: parsed.data.sessionId ?? null,
           ...(parsed.data.via !== undefined ? { via: parsed.data.via } : {}),
         });
-      } catch {
-        return json(500, { error: "server_error", message: "failed to record document metadata" });
+      } catch (err) {
+        return metadataWriteFailed(key, err);
       }
-      if (!created.ok) {
-        return created.reason === "exists" ? json(409, { error: "document_exists" }) : notFound();
-      }
+      if (!created.ok) return createConflictResponse(created.reason);
       return json(201, { document: created.document, version: created.version });
     });
   }
@@ -327,7 +349,7 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
     try {
       bytes = await objectStore.get(key);
     } catch (err) {
-      return objectStoreUnavailable(err);
+      return objectStoreUnavailable("get", err);
     }
     if (bytes === null) {
       return json(503, {
@@ -386,7 +408,7 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
       try {
         await objectStore.put(key, bytes, { contentType });
       } catch (err) {
-        return objectStoreUnavailable(err);
+        return objectStoreUnavailable("put", err);
       }
       let appended: ReturnType<GatewayStore["appendDocumentVersion"]>;
       try {
@@ -400,8 +422,8 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
           sessionId: parsed.data.sessionId ?? null,
           ...(parsed.data.via !== undefined ? { via: parsed.data.via } : {}),
         });
-      } catch {
-        return json(500, { error: "server_error", message: "failed to record document metadata" });
+      } catch (err) {
+        return metadataWriteFailed(key, err);
       }
       if (!appended.ok) {
         return appended.reason === "conflict"

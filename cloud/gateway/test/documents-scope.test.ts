@@ -199,6 +199,44 @@ describe("documents store with mandatory Scope", () => {
       "docs/spec.md",
     ]);
 
+    store.createDocument(scope, {
+      projectKey: "alpha",
+      path: "Docs/upper.md",
+      size: 4,
+      sha256: "f".repeat(64),
+    });
+    expect(store.listDocuments(scope, "alpha", "docs")?.map((d) => d.path)).toEqual([
+      "docs/spec.md",
+    ]);
+    expect(store.listDocuments(scope, "alpha", "Docs")?.map((d) => d.path)).toEqual([
+      "Docs/upper.md",
+    ]);
+
+    expect(store.prepareDocumentCreate(scope, "alpha", "docs")).toEqual({
+      ok: false,
+      reason: "path_conflict",
+    });
+    expect(
+      store.createDocument(scope, {
+        projectKey: "alpha",
+        path: "docs",
+        size: 1,
+        sha256: "1".repeat(64),
+      }),
+    ).toEqual({ ok: false, reason: "path_conflict" });
+    expect(store.prepareDocumentCreate(scope, "alpha", "docs/spec.md/child.md")).toEqual({
+      ok: false,
+      reason: "path_conflict",
+    });
+    expect(
+      store.createDocument(scope, {
+        projectKey: "alpha",
+        path: "docs/spec.md/child.md",
+        size: 1,
+        sha256: "2".repeat(64),
+      }),
+    ).toEqual({ ok: false, reason: "path_conflict" });
+
     tick();
     expect(store.prepareDocumentVersion(scope, prep.id, 1)).toEqual({
       ok: true,

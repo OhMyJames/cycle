@@ -269,6 +269,21 @@ describe("documents API: create, read, list, versions (criteria 1-4)", () => {
         (d) => d.path,
       ),
     ).toEqual(["plans/a.md"]);
+
+    const cUpper = await call("POST", "/v1/projects/alpha/documents", token, {
+      path: "Plans/upper.md",
+      content: "upper dir",
+    });
+    expect(cUpper.status).toBe(201);
+    const listUpper = await call("GET", "/v1/projects/alpha/documents?prefix=Plans", token);
+    expect(listUpper.status).toBe(200);
+    expect(
+      ((await listUpper.json()) as { documents: { path: string }[] }).documents.map((d) => d.path),
+    ).toEqual(["Plans/upper.md"]);
+    const listLower = await call("GET", "/v1/projects/alpha/documents?prefix=plans", token);
+    expect(
+      ((await listLower.json()) as { documents: { path: string }[] }).documents.map((d) => d.path),
+    ).toEqual(["plans/a.md"]);
   });
 
   test("rejects stale baseVersion with 409 conflict and leaves latest version unchanged", async () => {
@@ -424,6 +439,33 @@ describe("documents API: create, read, list, versions (criteria 1-4)", () => {
       content: "beta",
     });
     expect(otherProject.status).toBe(201);
+
+    const fileThenChild = await call("POST", "/v1/projects/alpha/documents", token, {
+      path: "notes",
+      content: "file",
+    });
+    expect(fileThenChild.status).toBe(201);
+    const childCollision = await call("POST", "/v1/projects/alpha/documents", token, {
+      path: "notes/todo.md",
+      content: "child",
+    });
+    expect(childCollision.status).toBe(409);
+
+    const dirChild = await call("POST", "/v1/projects/alpha/documents", token, {
+      path: "specs/sub/a.md",
+      content: "nested",
+    });
+    expect(dirChild.status).toBe(201);
+    const parentCollision = await call("POST", "/v1/projects/alpha/documents", token, {
+      path: "specs/sub",
+      content: "conflict",
+    });
+    expect(parentCollision.status).toBe(409);
+    const rootDirCollision = await call("POST", "/v1/projects/alpha/documents", token, {
+      path: "specs",
+      content: "conflict",
+    });
+    expect(rootDirCollision.status).toBe(409);
   });
 });
 
@@ -601,73 +643,89 @@ describe("documents API: object store failures & partial failures (criterion 9)"
     let failPut = true;
     const flakyStore: ObjectStore = {
       async put(k, bytes, opts) {
-        if (failPut) throw new ObjectStoreError("put", "ServiceUnavailable", "bucket unreachable");
+        if (failPut)
+          throw new ObjectStoreError(
+            "put",
+            "ServiceUnavailable",
+            "bucket secret-bucket at https://s3.internal unreachable",
+          );
         return objects.put(k, bytes, opts);
       },
       get: (k) => objects.get(k),
       head: (k) => objects.head(k),
     };
     const flakyApi = createDocumentsApi({ store, auth, objectStore: flakyStore });
+    const errSpy = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const createFail = await callWith(flakyApi, "POST", "/v1/projects/alpha/documents", token, {
+        path: "doc.md",
+        content: "v1",
+      });
+      expect(createFail.status).toBe(503);
+      const createFailBody = (await createFail.json()) as { error: string; message: string };
+      expect(createFailBody.error).toBe("object_store_unavailable");
+      expect(createFailBody.message.length).toBeGreaterThan(0);
+      expect(createFailBody.message).not.toContain("secret-bucket");
+      expect(createFailBody.message).not.toContain("s3.internal");
+      expect(errSpy).toHaveBeenCalled();
 
-    const createFail = await callWith(flakyApi, "POST", "/v1/projects/alpha/documents", token, {
-      path: "doc.md",
-      content: "v1",
-    });
-    expect(createFail.status).toBe(503);
-    const createFailBody = (await createFail.json()) as { error: string; message: string };
-    expect(createFailBody.error).toBe("object_store_unavailable");
-    expect(createFailBody.message).toContain("bucket unreachable");
+      const listAfterCreateFail = await callWith(
+        flakyApi,
+        "GET",
+        "/v1/projects/alpha/documents",
+        token,
+      );
+      expect(((await listAfterCreateFail.json()) as { documents: unknown[] }).documents).toEqual(
+        [],
+      );
 
-    const listAfterCreateFail = await callWith(
-      flakyApi,
-      "GET",
-      "/v1/projects/alpha/documents",
-      token,
-    );
-    expect(((await listAfterCreateFail.json()) as { documents: unknown[] }).documents).toEqual([]);
+      failPut = false;
+      const createOk = await callWith(flakyApi, "POST", "/v1/projects/alpha/documents", token, {
+        path: "doc.md",
+        content: "v1",
+      });
+      expect(createOk.status).toBe(201);
+      const docId = ((await createOk.json()) as { document: { id: string } }).document.id;
 
-    failPut = false;
-    const createOk = await callWith(flakyApi, "POST", "/v1/projects/alpha/documents", token, {
-      path: "doc.md",
-      content: "v1",
-    });
-    expect(createOk.status).toBe(201);
-    const docId = ((await createOk.json()) as { document: { id: string } }).document.id;
+      failPut = true;
+      const appendFail = await callWith(
+        flakyApi,
+        "POST",
+        `/v1/projects/alpha/documents/${docId}/versions`,
+        token,
+        { baseVersion: 1, content: "v2" },
+      );
+      expect(appendFail.status).toBe(503);
+      const appendFailBody = (await appendFail.json()) as { error: string; message: string };
+      expect(appendFailBody.error).toBe("object_store_unavailable");
+      expect(appendFailBody.message.length).toBeGreaterThan(0);
+      expect(appendFailBody.message).not.toContain("secret-bucket");
+      expect(appendFailBody.message).not.toContain("s3.internal");
 
-    failPut = true;
-    const appendFail = await callWith(
-      flakyApi,
-      "POST",
-      `/v1/projects/alpha/documents/${docId}/versions`,
-      token,
-      { baseVersion: 1, content: "v2" },
-    );
-    expect(appendFail.status).toBe(503);
-    const appendFailBody = (await appendFail.json()) as { error: string; message: string };
-    expect(appendFailBody.error).toBe("object_store_unavailable");
-    expect(appendFailBody.message).toContain("bucket unreachable");
+      const versions = await callWith(
+        flakyApi,
+        "GET",
+        `/v1/projects/alpha/documents/${docId}/versions`,
+        token,
+      );
+      expect(((await versions.json()) as { versions: { version: number }[] }).versions.length).toBe(
+        1,
+      );
 
-    const versions = await callWith(
-      flakyApi,
-      "GET",
-      `/v1/projects/alpha/documents/${docId}/versions`,
-      token,
-    );
-    expect(((await versions.json()) as { versions: { version: number }[] }).versions.length).toBe(
-      1,
-    );
-
-    const readLatest = await callWith(
-      flakyApi,
-      "GET",
-      `/v1/projects/alpha/documents/${docId}`,
-      token,
-    );
-    expect(readLatest.status).toBe(200);
-    expect(((await readLatest.json()) as { content: string }).content).toBe("v1");
+      const readLatest = await callWith(
+        flakyApi,
+        "GET",
+        `/v1/projects/alpha/documents/${docId}`,
+        token,
+      );
+      expect(readLatest.status).toBe(200);
+      expect(((await readLatest.json()) as { content: string }).content).toBe("v1");
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 
-  test("object store put succeeds then DB write fails: leaves orphan object without breaking reads", async () => {
+  test("object store put succeeds then DB write fails: logs orphan trace and does not break reads", async () => {
     const alice = login("alice");
     store.createProject(makeProject("alpha"));
     store.addProjectMember("alpha", alice.id);
@@ -680,18 +738,36 @@ describe("documents API: object store failures & partial failures (criterion 9)"
     const docId = ((await c.json()) as { document: { id: string } }).document.id;
 
     const origAppend = store.appendDocumentVersion.bind(store);
+    const origCreate = store.createDocument.bind(store);
+    const errSpy = spyOn(console, "error").mockImplementation(() => {});
     store.appendDocumentVersion = () => {
       throw new Error("simulated sqlite write failure");
     };
+    store.createDocument = () => {
+      throw new Error("simulated sqlite create failure");
+    };
 
     try {
+      const failCreate = await call("POST", "/v1/projects/alpha/documents", token, {
+        path: "orphan.md",
+        content: "v1-orphan",
+      });
+      expect(failCreate.status).toBe(500);
+
       const failRes = await call("POST", `/v1/projects/alpha/documents/${docId}/versions`, token, {
         baseVersion: 1,
         content: "v2-orphan",
       });
       expect(failRes.status).toBe(500);
+
+      const logged = errSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+      expect(logged).toContain("simulated sqlite create failure");
+      expect(logged).toContain("simulated sqlite write failure");
+      expect(logged).toContain(buildDocumentObjectKey("alpha", docId, 2));
     } finally {
       store.appendDocumentVersion = origAppend;
+      store.createDocument = origCreate;
+      errSpy.mockRestore();
     }
 
     const orphanKey = buildDocumentObjectKey("alpha", docId, 2);
@@ -707,7 +783,7 @@ describe("documents API: object store failures & partial failures (criterion 9)"
     expect(body.content).toBe("v1");
   });
 
-  test("object store get failure returns 503 with reason", async () => {
+  test("object store get failure returns 503 with fixed reason and logs detail", async () => {
     const alice = login("alice");
     store.createProject(makeProject("alpha"));
     store.addProjectMember("alpha", alice.id);
@@ -716,7 +792,7 @@ describe("documents API: object store failures & partial failures (criterion 9)"
     const failingGet: ObjectStore = {
       put: (k, bytes, opts) => objects.put(k, bytes, opts),
       async get() {
-        throw new ObjectStoreError("get", "NetworkError", "connection reset");
+        throw new ObjectStoreError("get", "NetworkError", "connection reset to internal-s3-host");
       },
       head: (k) => objects.head(k),
     };
@@ -728,11 +804,18 @@ describe("documents API: object store failures & partial failures (criterion 9)"
     });
     const docId = ((await c.json()) as { document: { id: string } }).document.id;
 
-    const r = await callWith(flakyApi, "GET", `/v1/projects/alpha/documents/${docId}`, token);
-    expect(r.status).toBe(503);
-    const body = (await r.json()) as { error: string; message: string };
-    expect(body.error).toBe("object_store_unavailable");
-    expect(body.message).toContain("connection reset");
+    const errSpy = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const r = await callWith(flakyApi, "GET", `/v1/projects/alpha/documents/${docId}`, token);
+      expect(r.status).toBe(503);
+      const body = (await r.json()) as { error: string; message: string };
+      expect(body.error).toBe("object_store_unavailable");
+      expect(body.message.length).toBeGreaterThan(0);
+      expect(body.message).not.toContain("internal-s3-host");
+      expect(errSpy).toHaveBeenCalled();
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
 
@@ -786,6 +869,86 @@ describe("documents API: size limit and path validation (criterion 10)", () => {
     expect(body2.error).toBe("payload_too_large");
     expect(body2.maxBytes).toBe(16);
     expect(body2.message).toContain("16");
+  });
+
+  test("accepts newline-heavy and control-char UTF-8 documents up to maxBytes despite JSON escaping expansion", async () => {
+    const alice = login("alice");
+    store.createProject(makeProject("alpha"));
+    store.addProjectMember("alpha", alice.id);
+    const token = accessJwt(alice.id);
+
+    const limit = 100_000;
+    const boundedApi = createDocumentsApi({ store, auth, objectStore: objects, maxBytes: limit });
+
+    const newlines = "\n".repeat(limit);
+    const okCreate = await callWith(boundedApi, "POST", "/v1/projects/alpha/documents", token, {
+      path: "newlines.txt",
+      content: newlines,
+    });
+    expect(okCreate.status).toBe(201);
+    const docId = ((await okCreate.json()) as { document: { id: string } }).document.id;
+
+    const readBack = await callWith(
+      boundedApi,
+      "GET",
+      `/v1/projects/alpha/documents/${docId}`,
+      token,
+    );
+    expect(readBack.status).toBe(200);
+    expect(((await readBack.json()) as { content: string }).content).toBe(newlines);
+
+    const tooManyNewlines = "\n".repeat(limit + 1);
+    const tooBig = await callWith(
+      boundedApi,
+      "POST",
+      `/v1/projects/alpha/documents/${docId}/versions`,
+      token,
+      { baseVersion: 1, content: tooManyNewlines },
+    );
+    expect(tooBig.status).toBe(413);
+  });
+
+  test("rejects invalid contentType and requires maxBytes >= 1", async () => {
+    expect(() => createDocumentsApi({ store, auth, objectStore: objects, maxBytes: 0 })).toThrow();
+    expect(() => createDocumentsApi({ store, auth, objectStore: objects, maxBytes: -5 })).toThrow();
+
+    const alice = login("alice");
+    store.createProject(makeProject("alpha"));
+    store.addProjectMember("alpha", alice.id);
+    const token = accessJwt(alice.id);
+
+    const badTypes = [
+      "text",
+      "text/",
+      "/plain",
+      "text/plain\r\nX-Injected: 1",
+      "text/plain\x00",
+      "text/plain; badparam",
+      "text /plain",
+    ];
+    for (const contentType of badTypes) {
+      const res = await call("POST", "/v1/projects/alpha/documents", token, {
+        path: "ct.txt",
+        content: "hi",
+        contentType,
+      });
+      expect(res.status).toBe(400);
+    }
+
+    const okRes = await call("POST", "/v1/projects/alpha/documents", token, {
+      path: "ct.json",
+      content: "{}",
+      contentType: 'application/vnd.api+json; charset="utf-8"',
+    });
+    expect(okRes.status).toBe(201);
+    const docId = ((await okRes.json()) as { document: { id: string } }).document.id;
+
+    const badAppend = await call("POST", `/v1/projects/alpha/documents/${docId}/versions`, token, {
+      baseVersion: 1,
+      content: "{}",
+      contentType: "text/plain\nX-Bad: 1",
+    });
+    expect(badAppend.status).toBe(400);
   });
 
   test("rejects invalid paths (.., absolute, empty segments, dot segments, backslashes)", async () => {
