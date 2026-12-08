@@ -7,6 +7,7 @@
     ".": "./src/index.ts",
     "./store": "./src/store/index.ts",
     "./react": "./src/react/index.ts",
+    "./web": "./src/react/web.ts",
     "./api": "./src/api.ts"
   },
   "dependencies": {

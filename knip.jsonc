@@ -35,6 +35,10 @@
       // scripts/build.ts finds its headers with Bun.resolveSync; the snapshot imports the SDK's types.
       "ignoreDependencies": ["node-api-headers", "@agentclientprotocol/sdk"]
     },
+    "apps/web": {
+      "entry": ["src/main.tsx", "scripts/*.ts"],
+      "project": ["src/**/*.{ts,tsx}", "scripts/**/*.ts", "test/**/*.ts"]
+    },
     "packages/ui": {
       "entry": ["scripts/*.ts", "test/browser/**/*.browser.tsx"],
       "project": ["src/**/*.{ts,tsx}", "scripts/**/*.ts", "test/**/*.{ts,tsx}"],
