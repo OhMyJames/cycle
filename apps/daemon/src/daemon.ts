@@ -135,6 +135,7 @@ export class Daemon {
   readonly #docs = new Docs();
   readonly #modelProviders: ModelProviders;
   readonly #gateway: GatewayCredentialStore;
+  #documentStore: DocumentStore | undefined;
   readonly #unsubGatewayDocs: (() => void) | undefined;
   readonly #connectors: ConnectorService;
   readonly #plugins: PluginService;
@@ -231,6 +232,7 @@ export class Daemon {
     this.#gateway = gateway;
     if (opts.executor !== true) {
       if (opts.documentStore) {
+        this.#documentStore = opts.documentStore;
         connectors.useDocuments({
           store: opts.documentStore,
           onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
@@ -246,6 +248,7 @@ export class Daemon {
           onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
         };
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
+          this.#documentStore = cred ? cloudStore : undefined;
           connectors.useDocuments(cred ? cloudHost : undefined);
         };
         syncCloudDocs(initialGatewayCredential);
@@ -1938,6 +1941,7 @@ export class Daemon {
       turns: this.#turns,
     };
     const ops = {
+      documentStore: () => this.#documentStore,
       updateState: () =>
         this.#updateState?.() ?? { version: this.#version, updates: "off" as const },
       now: () => this.#now(),

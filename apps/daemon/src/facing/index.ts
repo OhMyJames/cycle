@@ -11,6 +11,7 @@ import type { Core } from "../daemon.ts";
 import { appVersionPath } from "../data-dir.ts";
 import { workspaceFile, workspaceStatus } from "../diff.ts";
 import { docPrompt, humanAuthor } from "../docs.ts";
+import { listDocuments, readDocument } from "../documents/methods.ts";
 import { environmentOf, scriptFor, shellVariables } from "../environment.ts";
 import * as err from "../errors.ts";
 import { searchFiles } from "../files.ts";
@@ -379,6 +380,8 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
   cycle(P.diffFile, (p) => workspaceFile(core.cwdOf(p.sessionId), p.path, trusted));
 
   cycle(P.docRead, (p) => core.docs.read(core.cwdOf(p.sessionId), p.path));
+  cycle(P.documentsRead, (p) => readDocument(core.documentStore(), p));
+  cycle(P.documentsList, (p) => listDocuments(core.documentStore(), p));
   cycle(P.docComment, async (p) => {
     const s = await core.session(p.sessionId);
     if (s.historyError !== undefined) throw err.logUnavailable(s.id, s.historyError);

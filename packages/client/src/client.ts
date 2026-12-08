@@ -274,6 +274,9 @@ export class CycleClient {
   listFiles = (s: string, path: string) => this.#r(P.fsList, { sessionId: s, path }, CAP_FS);
   docRead = (s: string, path: string) => this.#r(P.docRead, { sessionId: s, path }, CAP_DOCS);
   docComment = (p: P.ParamsOf<typeof P.docComment>) => this.#r(P.docComment, p, CAP_DOCS);
+  readDocument = (documentId: string, version?: number) =>
+    this.#r(P.documentsRead, { documentId, ...opt("version", version) });
+  listDocuments = (projectKey: string) => this.#r(P.documentsList, { projectKey });
   readFile = (s: string, path: string, offset?: number, sc?: P.FsReadScope) =>
     this.#r(
       P.fsRead,
