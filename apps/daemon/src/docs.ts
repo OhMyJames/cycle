@@ -1,14 +1,6 @@
-import { createHash } from "node:crypto";
 import { userInfo } from "node:os";
-import { basename, relative, sep } from "node:path";
-import {
-  DOC_LIMITS,
-  type DocAnchor,
-  type DocComment,
-  type DocIntent,
-  type DocRead,
-  type DocThread,
-} from "@cycle/protocol";
+import { basename } from "node:path";
+import type { DocAnchor, DocComment, DocIntent, DocRead, DocThread } from "@cycle/protocol";
 import {
   addComment,
   applyReanchorResults,
@@ -16,19 +8,46 @@ import {
   getGitUserName,
   getThreads,
   type MrsfDocument,
+  newCommentId,
   parseSidecarContent,
   populateSelectedText,
   reanchorDocumentText,
   resolveComment,
   toYaml,
+  unresolveComment,
 } from "@mrsf/cli";
-import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
-import { confineDoc, readTextInside, writeSidecarInside } from "./fs.ts";
+import {
+  type DocAdapter,
+  type DocTextResult,
+  fsDocAdapter,
+  isDocVersionConflict,
+} from "./documents/doc-adapter.ts";
+import { INVALID_PARAMS, RpcError } from "./errors.ts";
 
-const SIDECAR_BYTES = 4 * 1024 * 1024;
 const CONFLICT = /^(<{7}|={7}|>{7})( |$)/m;
+const DEFAULT_MAX_CONFLICT_RETRIES = 8;
 
 export type Author = { name: string; kind: "human" | "agent" };
+
+export type AddThreadInput = {
+  version: string | number;
+  anchor: DocAnchor;
+  intent: DocIntent;
+  text: string;
+  author: Author;
+};
+
+export type ReplyInput = {
+  text: string;
+  author: Author;
+  resolve?: boolean;
+  reopen?: boolean;
+  intent?: DocIntent;
+};
+
+export type DocsOptions = {
+  maxConflictRetries?: number;
+};
 
 export const docPrompt = (input: {
   path: string;
@@ -72,7 +91,7 @@ export const docPrompt = (input: {
 
 const refused = (path: string, reason: string, message: string) =>
   new RpcError(INVALID_PARAMS, message, { path, reason });
-const versionOf = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+
 const emptyDoc = (path: string): MrsfDocument => ({
   mrsf_version: "1.0",
   document: basename(path),
@@ -132,6 +151,14 @@ const reanchor = (doc: MrsfDocument, text: string): void => {
 
 export class Docs {
   readonly #queue = new Map<string, Promise<unknown>>();
+  readonly #maxConflictRetries: number;
+
+  constructor(options: DocsOptions = {}) {
+    this.#maxConflictRetries = Math.max(
+      0,
+      options.maxConflictRetries ?? DEFAULT_MAX_CONFLICT_RETRIES,
+    );
+  }
 
   #serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const next = (this.#queue.get(key) ?? Promise.resolve()).then(fn, fn);
@@ -143,45 +170,72 @@ export class Docs {
     return next;
   }
 
-  async #load(cwd: string, path: string) {
-    const { root, sidecar } = await confineDoc(cwd, path);
-    const sidecarPath = relative(root, sidecar).split(sep).join("/");
-    const { text, bytes } = await readTextInside(cwd, path, DOC_LIMITS.bytes, "too_large");
-    let yaml: string | undefined;
-    try {
-      yaml = (await readTextInside(cwd, sidecarPath, SIDECAR_BYTES, "too_large")).text;
-    } catch (error) {
-      if (!(error instanceof RpcError && error.code === RESOURCE_NOT_FOUND)) throw error;
+  async #withConflictRetry<T>(
+    adapter: DocAdapter,
+    mutate: (loaded: Awaited<ReturnType<DocAdapter["load"]>>, doc: MrsfDocument) => Promise<T>,
+  ): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      const loaded = await adapter.load();
+      const doc =
+        loaded.sidecarYaml === undefined
+          ? emptyDoc(loaded.path)
+          : parse(loaded.path, loaded.sidecarYaml);
+      const result = await mutate(loaded, doc);
+      try {
+        await adapter.writeSidecar(toYaml(doc), loaded.sidecarVersion);
+        return result;
+      } catch (error) {
+        if (!isDocVersionConflict(error)) throw error;
+        if (attempt >= this.#maxConflictRetries) {
+          throw refused(
+            loaded.path,
+            "version_conflict",
+            "Could not save comments after repeated version conflicts",
+          );
+        }
+      }
     }
-    return {
-      text,
-      version: versionOf(bytes),
-      doc: yaml === undefined ? emptyDoc(path) : parse(path, yaml),
-      sidecar,
-    };
+  }
+
+  async readAdapter(adapter: DocAdapter): Promise<DocRead> {
+    const key = await adapter.queueKey();
+    return this.#serial(key, async () => {
+      const loaded = await adapter.load();
+      const doc =
+        loaded.sidecarYaml === undefined
+          ? emptyDoc(loaded.path)
+          : parse(loaded.path, loaded.sidecarYaml);
+      reanchor(doc, loaded.text);
+      return {
+        path: loaded.path,
+        text: loaded.text,
+        version: loaded.version,
+        threads: threadsOf(doc),
+        ...(loaded.documentId !== undefined ? { documentId: loaded.documentId } : {}),
+        ...(loaded.documentVersion !== undefined
+          ? { documentVersion: loaded.documentVersion }
+          : {}),
+        ...(loaded.latestVersion !== undefined ? { latestVersion: loaded.latestVersion } : {}),
+      };
+    });
   }
 
   read(cwd: string, path: string): Promise<DocRead> {
-    return confineDoc(cwd, path).then(({ sidecar }) =>
-      this.#serial(sidecar, async () => {
-        const { text, version, doc } = await this.#load(cwd, path);
-        reanchor(doc, text);
-        return { path, text, version, threads: threadsOf(doc) };
-      }),
-    );
+    return this.readAdapter(fsDocAdapter(cwd, path));
   }
 
-  addThread(
-    cwd: string,
-    path: string,
-    input: { version: string; anchor: DocAnchor; intent: DocIntent; text: string; author: Author },
+  async addThreadAdapter(
+    adapter: DocAdapter,
+    input: AddThreadInput,
   ): Promise<{ commentId: string }> {
-    return confineDoc(cwd, path).then(({ sidecar }) =>
-      this.#serial(sidecar, async () => {
-        const { text, version, doc } = await this.#load(cwd, path);
-        if (input.version !== version)
-          throw refused(path, "stale", "The document has changed since it was read");
-        const lines = text.split("\n");
+    const commentId = newCommentId();
+    const timestamp = new Date().toISOString();
+    const key = await adapter.queueKey();
+    return this.#serial(key, () =>
+      this.#withConflictRetry(adapter, async (loaded, doc) => {
+        if (String(input.version) !== loaded.version)
+          throw refused(loaded.path, "stale", "The document has changed since it was read");
+        const lines = loaded.text.split("\n");
         const { anchor } = input;
         const first = lines[anchor.startLine - 1];
         const last = lines[anchor.endLine - 1];
@@ -193,24 +247,74 @@ export class Docs {
           anchor.endColumn > last.length ||
           (anchor.endLine === anchor.startLine && anchor.endColumn < anchor.startColumn)
         )
-          throw refused(path, "stale", "The text is not where the comment says");
-        const added = await addComment(doc, {
-          text: input.text,
-          author: input.author.name,
-          line: anchor.startLine,
-          end_line: anchor.endLine,
-          start_column: anchor.startColumn,
-          end_column: anchor.endColumn,
-          type: input.intent === "ask" ? "question" : "suggestion",
-          extensions: {
-            x_intent: input.intent,
-            x_author_kind: input.author.kind,
-            x_quote: anchor.quote,
-          },
-        });
-        populateSelectedText(added, lines);
-        await writeSidecarInside(cwd, path, toYaml(doc));
-        return { commentId: added.id };
+          throw refused(loaded.path, "stale", "The text is not where the comment says");
+        if (!doc.comments.some((c) => c.id === commentId)) {
+          const added = await addComment(doc, {
+            id: commentId,
+            timestamp,
+            text: input.text,
+            author: input.author.name,
+            line: anchor.startLine,
+            end_line: anchor.endLine,
+            start_column: anchor.startColumn,
+            end_column: anchor.endColumn,
+            type: input.intent === "ask" ? "question" : "suggestion",
+            extensions: {
+              x_intent: input.intent,
+              x_author_kind: input.author.kind,
+              x_quote: anchor.quote,
+              ...(loaded.documentVersion !== undefined
+                ? { x_doc_version: loaded.documentVersion }
+                : {}),
+            },
+          });
+          populateSelectedText(added, lines);
+        }
+        return { commentId };
+      }),
+    );
+  }
+
+  addThread(cwd: string, path: string, input: AddThreadInput): Promise<{ commentId: string }> {
+    return this.addThreadAdapter(fsDocAdapter(cwd, path), input);
+  }
+
+  async replyAdapter(
+    adapter: DocAdapter,
+    threadId: string,
+    input: ReplyInput,
+  ): Promise<{ commentId: string; version: string }> {
+    const commentId = newCommentId();
+    const timestamp = new Date().toISOString();
+    const key = await adapter.queueKey();
+    return this.#serial(key, () =>
+      this.#withConflictRetry(adapter, async (loaded, doc) => {
+        if (!doc.comments.some((c) => c.id === threadId && c.reply_to === undefined))
+          throw refused(loaded.path, "stale", "That thread is not there");
+        if (!doc.comments.some((c) => c.id === commentId)) {
+          await addComment(doc, {
+            id: commentId,
+            timestamp,
+            text: input.text,
+            author: input.author.name,
+            reply_to: threadId,
+            ...(input.intent ? { type: input.intent === "ask" ? "question" : "suggestion" } : {}),
+            extensions: {
+              x_author_kind: input.author.kind,
+              ...(input.intent ? { x_intent: input.intent } : {}),
+              ...(loaded.documentVersion !== undefined
+                ? { x_doc_version: loaded.documentVersion }
+                : {}),
+            },
+          });
+        }
+        if (input.resolve) {
+          resolveComment(doc, threadId);
+        } else if (input.reopen || input.author.kind === "human") {
+          unresolveComment(doc, threadId);
+        }
+        reanchor(doc, loaded.text);
+        return { commentId, version: loaded.version };
       }),
     );
   }
@@ -219,41 +323,37 @@ export class Docs {
     cwd: string,
     path: string,
     threadId: string,
-    input: { text: string; author: Author; resolve: boolean },
-  ): Promise<{ version: string }> {
-    return confineDoc(cwd, path).then(({ sidecar }) =>
-      this.#serial(sidecar, async () => {
-        const { text, version, doc } = await this.#load(cwd, path);
-        if (!doc.comments.some((c) => c.id === threadId && c.reply_to === undefined))
-          throw refused(path, "stale", "That thread is not there");
-        await addComment(doc, {
-          text: input.text,
-          author: input.author.name,
-          reply_to: threadId,
-          extensions: { x_author_kind: input.author.kind },
-        });
-        if (input.resolve) resolveComment(doc, threadId);
-        reanchor(doc, text);
-        await writeSidecarInside(cwd, path, toYaml(doc));
-        return { version };
-      }),
-    );
+    input: ReplyInput,
+  ): Promise<{ commentId: string; version: string }> {
+    return this.replyAdapter(fsDocAdapter(cwd, path), threadId, input);
+  }
+
+  textAdapter(adapter: DocAdapter): Promise<DocTextResult> {
+    return adapter.readText();
   }
 
   async text(cwd: string, path: string): Promise<{ text: string; version: string }> {
-    const { text, bytes } = await readTextInside(cwd, path, DOC_LIMITS.bytes, "too_large");
-    return { text, version: versionOf(bytes) };
+    const { text, version } = await this.textAdapter(fsDocAdapter(cwd, path));
+    return { text, version };
   }
 
-  versionOrUndefined(cwd: string, path: string): Promise<string | undefined> {
-    return this.text(cwd, path).then(
+  versionOrUndefinedAdapter(adapter: DocAdapter): Promise<string | undefined> {
+    return this.textAdapter(adapter).then(
       (r) => r.version,
       () => undefined,
     );
   }
 
-  async thread(cwd: string, path: string, threadId: string): Promise<DocThread | undefined> {
-    return (await this.read(cwd, path)).threads.find((t) => t.id === threadId);
+  versionOrUndefined(cwd: string, path: string): Promise<string | undefined> {
+    return this.versionOrUndefinedAdapter(fsDocAdapter(cwd, path));
+  }
+
+  async threadAdapter(adapter: DocAdapter, threadId: string): Promise<DocThread | undefined> {
+    return (await this.readAdapter(adapter)).threads.find((t) => t.id === threadId);
+  }
+
+  thread(cwd: string, path: string, threadId: string): Promise<DocThread | undefined> {
+    return this.threadAdapter(fsDocAdapter(cwd, path), threadId);
   }
 }
 
