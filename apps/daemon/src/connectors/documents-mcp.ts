@@ -184,7 +184,7 @@ const requirePositiveInt = (value: unknown, field: string): number => {
 };
 
 export const handleDocumentsMcp = async (
-  host: DocumentsHost,
+  host: DocumentsHost | undefined,
   sid: string,
   req: Request,
 ): Promise<Response> => {
@@ -223,6 +223,12 @@ export const handleDocumentsMcp = async (
           throw new ToolRefusal("arguments must be an object");
         }
         const args = rawArgs as Record<string, unknown>;
+        if (name !== "create_document" && name !== "update_document" && name !== "read_document") {
+          return failure(msg.id, -32602, `Unknown tool ${String(name)}`);
+        }
+        if (!host) {
+          throw new DocumentStoreError("unauthenticated", "Not signed in to Cycle cloud");
+        }
         if (name === "create_document") {
           const title = requireTitle(args.title);
           const content = requireContent(args.content, host.store.maxContentBytes);
@@ -247,6 +253,13 @@ export const handleDocumentsMcp = async (
           const documentId = requireDocumentId(args.documentId);
           const content = requireContent(args.content, host.store.maxContentBytes);
           const baseVersion = requirePositiveInt(args.baseVersion, "baseVersion");
+          const existing = await host.store.read({ sessionId: sid, documentId });
+          if (existing.createdBySessionId !== sid) {
+            throw new DocumentStoreError(
+              "forbidden",
+              `Document ${documentId} was created by another session`,
+            );
+          }
           const updated = await host.store.update({
             sessionId: sid,
             documentId,
@@ -268,31 +281,28 @@ export const handleDocumentsMcp = async (
             }),
           );
         }
-        if (name === "read_document") {
-          const documentId = requireDocumentId(args.documentId);
-          const version =
-            args.version !== undefined ? requirePositiveInt(args.version, "version") : undefined;
-          const doc = await host.store.read({
-            sessionId: sid,
-            documentId,
-            ...(version !== undefined ? { version } : {}),
-          });
-          if (doc.createdBySessionId !== sid) {
-            throw new DocumentStoreError(
-              "forbidden",
-              `Document ${documentId} was created by another session`,
-            );
-          }
-          return result(
-            msg.id,
-            text({
-              title: doc.title,
-              version: doc.version,
-              content: doc.content,
-            }),
+        const documentId = requireDocumentId(args.documentId);
+        const version =
+          args.version !== undefined ? requirePositiveInt(args.version, "version") : undefined;
+        const doc = await host.store.read({
+          sessionId: sid,
+          documentId,
+          ...(version !== undefined ? { version } : {}),
+        });
+        if (doc.createdBySessionId !== sid) {
+          throw new DocumentStoreError(
+            "forbidden",
+            `Document ${documentId} was created by another session`,
           );
         }
-        return failure(msg.id, -32602, `Unknown tool ${String(name)}`);
+        return result(
+          msg.id,
+          text({
+            title: doc.title,
+            version: doc.version,
+            content: doc.content,
+          }),
+        );
       } catch (err) {
         return result(msg.id, text(formatError(err), true));
       }

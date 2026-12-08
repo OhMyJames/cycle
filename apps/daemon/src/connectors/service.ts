@@ -283,7 +283,9 @@ export class ConnectorService {
     this.#worktrees = { host, agents: new Set(agents) };
   };
   useDocuments = (host: D.DocumentsHost | undefined): void => {
+    const had = this.#documents !== undefined;
     this.#documents = host;
+    if (had !== (host !== undefined)) this.#changed();
   };
   hasDocuments = (): boolean => this.#documents !== undefined;
   list = async (): Promise<P.Connector[]> =>
@@ -891,8 +893,7 @@ export class ConnectorService {
   async #forward(sid: string, cid: string, req: Request): Promise<Response> {
     if (cid === W.WORKTREE_CONNECTOR_ID && this.#worktrees)
       return W.handleWorktreeMcp(this.#worktrees.host, sid, req);
-    if (cid === D.DOCUMENTS_CONNECTOR_ID && this.#documents)
-      return D.handleDocumentsMcp(this.#documents, sid, req);
+    if (cid === D.DOCUMENTS_CONNECTOR_ID) return D.handleDocumentsMcp(this.#documents, sid, req);
     const [gen, e] = [this.#gen(cid), await this.#catalog.get(cid)];
     if (!e?.enabled) return new Response("Not found", { status: 404 });
     if (e.transport.type === "stdio") return this.#stdio(sid, e, e.transport, gen, req);
