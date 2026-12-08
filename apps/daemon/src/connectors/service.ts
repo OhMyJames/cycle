@@ -283,7 +283,9 @@ export class ConnectorService {
     this.#worktrees = { host, agents: new Set(agents) };
   };
   useDocuments = (host: D.DocumentsHost | undefined): void => {
+    const had = this.#documents !== undefined;
     this.#documents = host;
+    if (had !== (host !== undefined)) this.#changed();
   };
   hasDocuments = (): boolean => this.#documents !== undefined;
   list = async (): Promise<P.Connector[]> =>

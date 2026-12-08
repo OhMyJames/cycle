@@ -253,6 +253,13 @@ export const handleDocumentsMcp = async (
           const documentId = requireDocumentId(args.documentId);
           const content = requireContent(args.content, host.store.maxContentBytes);
           const baseVersion = requirePositiveInt(args.baseVersion, "baseVersion");
+          const existing = await host.store.read({ sessionId: sid, documentId });
+          if (existing.createdBySessionId !== sid) {
+            throw new DocumentStoreError(
+              "forbidden",
+              `Document ${documentId} was created by another session`,
+            );
+          }
           const updated = await host.store.update({
             sessionId: sid,
             documentId,

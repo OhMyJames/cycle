@@ -57,6 +57,11 @@ export const ConfigSchema = z.object({
       files: z.number().int().min(0).max(20).default(3),
     })
     .default({ level: "info", maxBytes: 1_000_000, files: 3 }),
+  documents: z
+    .object({
+      projectKey: z.string().trim().min(1).max(128).optional(),
+    })
+    .optional(),
   executor: z
     .object({
       gatewayUrl: GatewayBaseUrlSchema,

@@ -340,13 +340,15 @@ test("invalid arguments and HTTP/JSON-RPC edge cases are handled cleanly", async
   expect(((await batch.json()) as RpcResponse).error?.code).toBe(-32600);
 });
 
-test("connector enforces size cap and ownership even against a minimal store", async () => {
+test("connector enforces size cap and ownership on read and update even against a minimal store", async () => {
+  let updateCalled = false;
   const minimalStore: DocumentStore = {
     maxContentBytes: 5,
     create: async () => {
       throw new Error("should not reach store when over size cap");
     },
     update: async () => {
+      updateCalled = true;
       throw new DocumentStoreError("unavailable", "");
     },
     read: async () => ({
@@ -370,11 +372,12 @@ test("connector enforces size cap and ownership even against a minimal store", a
   expect(leakedRead.result?.isError).toBe(true);
   expect(leakedRead.result?.content?.[0]?.text).toContain("another session");
 
-  const emptyMsgErr = await callTool(host, "sess-1", "update_document", {
+  const hijackedUpdate = await callTool(host, "sess-1", "update_document", {
     documentId: "doc-x",
     content: "ok",
     baseVersion: 1,
   });
-  expect(emptyMsgErr.result?.isError).toBe(true);
-  expect(emptyMsgErr.result?.content?.[0]?.text.length).toBeGreaterThan(0);
+  expect(hijackedUpdate.result?.isError).toBe(true);
+  expect(hijackedUpdate.result?.content?.[0]?.text).toContain("another session");
+  expect(updateCalled).toBe(false);
 });

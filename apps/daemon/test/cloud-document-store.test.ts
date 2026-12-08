@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import * as P from "@cycle/protocol";
 import { CloudDocumentStore } from "../src/cloud-document-store.ts";
+import { loadConfig } from "../src/config.ts";
 import { DOCUMENTS_SERVER_NAME } from "../src/connectors/documents-mcp.ts";
 import {
   DEFAULT_DOCUMENT_MAX_BYTES,
@@ -578,6 +579,142 @@ describe("CloudDocumentStore", () => {
     expect(err.message.toLowerCase()).toContain("network");
     expect(err.message).not.toContain(secretToken);
   });
+
+  test("returns a clear error without calling gateway when projectKey is not configured", async () => {
+    const token = "cyc_gw_no_project_token";
+    const gw = await startFakeGateway({ token, projectKey: "cycle" });
+    cleanups.push(gw.stop);
+
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+    });
+
+    const createErr = await captureError(() =>
+      store.create({ sessionId: "sess-1", title: "Spec", content: "body" }),
+    );
+    expect(createErr.code).toBe("unavailable");
+    expect(createErr.message.toLowerCase()).toContain("project");
+    expect(gw.requests.length).toBe(0);
+
+    const readErr = await captureError(() =>
+      store.read({ sessionId: "sess-1", documentId: "doc-1" }),
+    );
+    expect(readErr.code).toBe("unavailable");
+    expect(readErr.message.toLowerCase()).toContain("project");
+    expect(gw.requests.length).toBe(0);
+
+    const cfgDir = await mkdtemp(join(tmpdir(), "cycle-doc-cfg-"));
+    cleanups.push(() => rm(cfgDir, { recursive: true, force: true }));
+    const cfgPath = join(cfgDir, "config.json");
+    await Bun.write(cfgPath, JSON.stringify({ documents: { projectKey: "infra" } }));
+    const parsed = await loadConfig(cfgPath);
+    expect((parsed as { documents?: { projectKey?: string } }).documents?.projectKey).toBe("infra");
+  });
+
+  test("distinct titles that sanitize to the same segment get distinct hashed paths without 409 collision", async () => {
+    const token = "cyc_gw_hash_token";
+    const gw = await startFakeGateway({ token, projectKey: "cycle" });
+    cleanups.push(gw.stop);
+
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      projectKey: "cycle",
+      getToken: () => token,
+    });
+
+    const first = await store.create({ sessionId: "sess-1", title: "a/b", content: "slash" });
+    const second = await store.create({ sessionId: "sess-1", title: "a\\b", content: "backslash" });
+    expect(first.documentId).not.toBe(second.documentId);
+    const createReqs = gw.requests.filter(
+      (r) => r.method === "POST" && r.pathname.endsWith("/documents"),
+    );
+    expect(createReqs.length).toBe(2);
+    const p1 = (JSON.parse(createReqs[0]?.bodyText ?? "{}") as { path?: string }).path;
+    const p2 = (JSON.parse(createReqs[1]?.bodyText ?? "{}") as { path?: string }).path;
+    expect(p1).toBeDefined();
+    expect(p2).toBeDefined();
+    expect(p1).not.toBe(p2);
+  });
+
+  test("enforces session ownership on update and read, and recovers title and creator from version 1 after restart", async () => {
+    const token = "cyc_gw_owner_token";
+    const gw = await startFakeGateway({ token, projectKey: "cycle" });
+    cleanups.push(gw.stop);
+
+    const store1 = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      projectKey: "cycle",
+      getToken: () => token,
+    });
+
+    const v1 = await store1.create({
+      sessionId: "sess-owner",
+      title: "Architecture Notes",
+      content: "v1 body",
+    });
+    await store1.update({
+      sessionId: "sess-owner",
+      documentId: v1.documentId,
+      content: "v2 body",
+      baseVersion: 1,
+    });
+
+    const reqCountBeforeAttack = gw.requests.length;
+    expect(
+      await errorCode(() =>
+        store1.update({
+          sessionId: "sess-intruder",
+          documentId: v1.documentId,
+          content: "hijacked",
+          baseVersion: 2,
+        }),
+      ),
+    ).toBe("forbidden");
+    expect(
+      gw.requests
+        .slice(reqCountBeforeAttack)
+        .filter((r) => r.method === "POST" && r.pathname.endsWith("/versions")).length,
+    ).toBe(0);
+
+    expect(
+      await errorCode(() =>
+        store1.read({
+          sessionId: "sess-intruder",
+          documentId: v1.documentId,
+        }),
+      ),
+    ).toBe("forbidden");
+
+    const freshStore = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      projectKey: "cycle",
+      getToken: () => token,
+    });
+
+    expect(
+      await errorCode(() =>
+        freshStore.update({
+          sessionId: "sess-intruder",
+          documentId: v1.documentId,
+          content: "hijacked after restart",
+          baseVersion: 2,
+        }),
+      ),
+    ).toBe("forbidden");
+
+    const afterRestart = await freshStore.read({
+      sessionId: "sess-owner",
+      documentId: v1.documentId,
+    });
+    expect(afterRestart).toEqual({
+      documentId: v1.documentId,
+      title: "Architecture Notes",
+      version: 2,
+      content: "v2 body",
+      createdBySessionId: "sess-owner",
+    });
+  });
 });
 
 type HttpMcpServer = {
@@ -708,6 +845,75 @@ describe("Daemon cloud document store registration", () => {
     expect(capsCleared?.documents).toBeUndefined();
     await c3.agent.request(methods.agent.session.new, { cwd: dataDir });
     expect(findDocsServer(fake.log.news[2])).toBeUndefined();
+  });
+
+  test("notifies already-connected clients on login and logout and updates session connector availability without reconnecting", async () => {
+    const token = "cyc_gw_notify_cap_token";
+    const gw = await startFakeGateway({ token, projectKey: "cycle" });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-cap-notify-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const fake = fakeAgent({}, { mcpHttp: true });
+    const daemon = await Daemon.start({
+      dataDir,
+      agents: [fake.definition],
+      documentProjectKey: "cycle",
+    });
+    cleanups.push(() => daemon.close());
+
+    const c1 = await connectClient(daemon);
+    const noticesBefore = c1.connectorsChanged();
+    expect(
+      (c1.init._meta?.[P.META.capabilities] as Record<string, unknown> | undefined)?.documents,
+    ).toBeUndefined();
+
+    await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl: gw.baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+
+    await Bun.sleep(20);
+    const noticesAfterLogin = c1.connectorsChanged();
+    expect(noticesAfterLogin).toBeGreaterThan(noticesBefore);
+
+    await c1.agent.request(methods.agent.session.new, { cwd: dataDir });
+    const docsServer = findDocsServer(fake.log.news[0]);
+    expect(docsServer).toBeDefined();
+
+    const created = await callMcpTool(docsServer as HttpMcpServer, "create_document", {
+      title: "a/b",
+      content: "v1",
+    });
+    expect(created.isError).toBe(false);
+    const { documentId } = JSON.parse(created.text) as { documentId: string };
+
+    await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl: gw.baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop-relogin",
+    });
+    const afterRelogin = await callMcpTool(docsServer as HttpMcpServer, "read_document", {
+      documentId,
+    });
+    expect(afterRelogin.isError).toBe(false);
+    expect(JSON.parse(afterRelogin.text)).toEqual({
+      title: "a/b",
+      version: 1,
+      content: "v1",
+    });
+
+    await c1.agent.request(P.gatewayClear.name as `_${string}`, {});
+    await Bun.sleep(20);
+    const noticesAfterLogout = c1.connectorsChanged();
+    expect(noticesAfterLogout).toBeGreaterThan(noticesAfterLogin);
+
+    await c1.agent.request(methods.agent.session.new, { cwd: dataDir });
+    expect(findDocsServer(fake.log.news[1])).toBeUndefined();
   });
 
   test("executor daemon does not register cloud document store even when gateway credential exists", async () => {

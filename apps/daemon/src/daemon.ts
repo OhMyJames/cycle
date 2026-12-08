@@ -236,20 +236,17 @@ export class Daemon {
           onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
         });
       } else {
+        const cloudStore = new CloudDocumentStore({
+          baseUrl: () => this.#gateway.readCredential().then((c) => c?.baseUrl),
+          getToken: () => this.#gateway.readCredential().then((c) => c?.token),
+          ...(opts.documentProjectKey ? { projectKey: opts.documentProjectKey } : {}),
+        });
+        const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {
+          store: cloudStore,
+          onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
+        };
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
-          if (!cred) {
-            connectors.useDocuments(undefined);
-            return;
-          }
-          const store = new CloudDocumentStore({
-            baseUrl: () => this.#gateway.readCredential().then((c) => c?.baseUrl),
-            getToken: () => this.#gateway.readCredential().then((c) => c?.token),
-            ...(opts.documentProjectKey ? { projectKey: opts.documentProjectKey } : {}),
-          });
-          connectors.useDocuments({
-            store,
-            onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
-          });
+          connectors.useDocuments(cred ? cloudHost : undefined);
         };
         syncCloudDocs(initialGatewayCredential);
         this.#unsubGatewayDocs = gateway.onChange((_ev, next) => syncCloudDocs(next));

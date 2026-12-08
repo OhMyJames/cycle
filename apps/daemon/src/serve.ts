@@ -96,6 +96,7 @@ export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
       configFile: { path: paths.config, ...(loadedMtimeMs !== undefined ? { loadedMtimeMs } : {}) },
       ...(agentIdleMs !== undefined ? { agentIdleMs } : {}),
       ...(attachedAgentIdleMs !== undefined ? { attachedAgentIdleMs } : {}),
+      ...(config.documents?.projectKey ? { documentProjectKey: config.documents.projectKey } : {}),
       ...(config.executor ? { executor: true } : {}),
       updateState,
       onSettled: () => updater?.nudge(),

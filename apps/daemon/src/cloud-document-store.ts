@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   type CreateDocumentInput,
   DEFAULT_DOCUMENT_MAX_BYTES,
@@ -11,7 +11,6 @@ import {
 } from "./documents/store.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-const DEFAULT_PROJECT_KEY = "default";
 const MAX_CREATE_COLLISION_RETRIES = 3;
 const MAX_PATH_SEGMENT_LENGTH = 120;
 
@@ -117,16 +116,22 @@ const sanitizeSegment = (raw: string, fallback: string): string => {
   return cleaned;
 };
 
+const titleHash = (title: string): string =>
+  createHash("sha256").update(title, "utf8").digest("hex").slice(0, 8);
+
 const buildDocumentPath = (sessionId: string, title: string, suffix?: string): string => {
   const safeSession = sanitizeSegment(sessionId, "session");
   const safeTitle = sanitizeSegment(title, "document").replace(/\.md$/i, "") || "document";
-  const filename = suffix ? `${safeTitle}-${suffix}.md` : `${safeTitle}.md`;
+  const hash = titleHash(title);
+  const filename = suffix ? `${safeTitle}.${hash}.${suffix}.md` : `${safeTitle}.${hash}.md`;
   return `sessions/${safeSession}/${filename}`;
 };
 
 const titleFromPath = (path: string): string => {
   const base = path.split("/").pop() ?? path;
-  return base.replace(/\.md$/i, "") || base;
+  const withoutExt = base.replace(/\.md$/i, "");
+  const withoutSuffix = withoutExt.replace(/\.[0-9a-f]{8}(?:\.[0-9a-f]{8})?$/, "");
+  return withoutSuffix || withoutExt || base;
 };
 
 const normalizeBaseUrl = (raw: string): string => {
@@ -227,7 +232,7 @@ export class CloudDocumentStore implements DocumentStore {
           "Cloud document service returned an invalid create response",
         );
       }
-      this.#metaCache.set(data.document.id, {
+      this.#metaCache.set(this.#cacheKey(res.baseUrl, projectKey, data.document.id), {
         title: input.title,
         createdBySessionId: input.sessionId,
       });
@@ -244,6 +249,18 @@ export class CloudDocumentStore implements DocumentStore {
   async update(input: UpdateDocumentInput): Promise<DocumentSummary> {
     this.#assertSize(input.content);
     const projectKey = await this.#resolveProjectKey();
+    const { baseUrl } = await this.#resolveConnection();
+    const createdBySessionId = await this.#resolveCreatedBySessionId(
+      baseUrl,
+      projectKey,
+      input.documentId,
+    );
+    if (createdBySessionId !== input.sessionId) {
+      throw new DocumentStoreError(
+        "forbidden",
+        `Document ${input.documentId} was created by another session`,
+      );
+    }
     const path = GATEWAY_DOCS_API.versionsPath(projectKey, input.documentId);
     const res = await this.#send("POST", path, {
       baseVersion: input.baseVersion,
@@ -260,7 +277,11 @@ export class CloudDocumentStore implements DocumentStore {
         "Cloud document service returned an invalid update response",
       );
     }
-    const title = this.#resolveTitle(data.document.id, data.document.path);
+    const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
+    const title = this.#metaCache.get(key)?.title ?? titleFromPath(data.document.path);
+    if (!this.#metaCache.has(key)) {
+      this.#metaCache.set(key, { title, createdBySessionId });
+    }
     return {
       documentId: data.document.id,
       title,
@@ -295,9 +316,26 @@ export class CloudDocumentStore implements DocumentStore {
       data.encoding === "base64"
         ? Buffer.from(data.content, "base64").toString("utf8")
         : data.content;
-    const cached = this.#metaCache.get(data.document.id);
+    const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
+    const cached = this.#metaCache.get(key);
     const title = cached?.title ?? titleFromPath(data.document.path);
-    const createdBySessionId = cached?.createdBySessionId ?? data.version.sessionId ?? "";
+    const createdBySessionId =
+      cached?.createdBySessionId ??
+      (await this.#resolveCreatedBySessionId(
+        res.baseUrl,
+        projectKey,
+        data.document.id,
+        data.version,
+      ));
+    if (!cached) {
+      this.#metaCache.set(key, { title, createdBySessionId });
+    }
+    if (createdBySessionId !== input.sessionId) {
+      throw new DocumentStoreError(
+        "forbidden",
+        `Document ${input.documentId} was created by another session`,
+      );
+    }
     return {
       documentId: data.document.id,
       title,
@@ -331,15 +369,37 @@ export class CloudDocumentStore implements DocumentStore {
     }
   }
 
-  #resolveTitle(documentId: string, path: string): string {
-    return this.#metaCache.get(documentId)?.title ?? titleFromPath(path);
+  #cacheKey(baseUrl: string, projectKey: string, documentId: string): string {
+    return `${baseUrl}\0${projectKey}\0${documentId}`;
+  }
+
+  async #resolveCreatedBySessionId(
+    baseUrl: string,
+    projectKey: string,
+    documentId: string,
+    knownVersion?: CloudDocumentVersion,
+  ): Promise<string> {
+    const cached = this.#metaCache.get(this.#cacheKey(baseUrl, projectKey, documentId));
+    if (cached) return cached.createdBySessionId;
+    if (knownVersion && knownVersion.version === 1) {
+      return knownVersion.sessionId ?? "";
+    }
+    const versions = await this.listVersions(documentId);
+    const v1 = versions.find((v) => v.version === 1);
+    return v1?.sessionId ?? "";
   }
 
   async #resolveProjectKey(): Promise<string> {
     const raw =
       typeof this.#projectKey === "function" ? await this.#projectKey() : this.#projectKey;
     const trimmed = raw?.trim();
-    return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_PROJECT_KEY;
+    if (!trimmed) {
+      throw new DocumentStoreError(
+        "unavailable",
+        "Cloud document project is not configured; set documents.projectKey in daemon config",
+      );
+    }
+    return trimmed;
   }
 
   async #resolveConnection(): Promise<{ baseUrl: string; token: string }> {
@@ -358,7 +418,7 @@ export class CloudDocumentStore implements DocumentStore {
     method: "GET" | "POST",
     path: string,
     body?: unknown,
-  ): Promise<Response & { token: string }> {
+  ): Promise<Response & { token: string; baseUrl: string }> {
     const { baseUrl, token } = await this.#resolveConnection();
     const url = `${baseUrl}${path}`;
     const headers: Record<string, string> = {
@@ -389,7 +449,7 @@ export class CloudDocumentStore implements DocumentStore {
           : `Network error reaching cloud document service: ${cause}`,
       );
     }
-    return Object.assign(response, { token });
+    return Object.assign(response, { token, baseUrl });
   }
 
   async #expectJson<T>(res: Response & { token: string }): Promise<T> {
