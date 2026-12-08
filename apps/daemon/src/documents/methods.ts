@@ -1,9 +1,15 @@
 import type * as P from "@cycle/protocol";
 import { INTERNAL_ERROR, INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "../errors.ts";
-import { type DocumentStore, DocumentStoreError } from "./store.ts";
+import { DOCUMENT_TITLE_MAX_LENGTH, type DocumentStore, DocumentStoreError } from "./store.ts";
 
 const docError = (code: number, reason: P.DocumentErrorReason, message: string): RpcError =>
   new RpcError(code, message, { reason });
+
+const normalizeTitle = (raw: string, fallbackId: string): string => {
+  const trimmed = raw.trim();
+  const candidate = trimmed.length > 0 ? trimmed : fallbackId.trim() || "document";
+  return candidate.slice(0, DOCUMENT_TITLE_MAX_LENGTH);
+};
 
 const requireStore = (store: DocumentStore | undefined): DocumentStore => {
   if (!store) {
@@ -43,21 +49,31 @@ export const readDocument = async (
       documentId: params.documentId,
       ...(params.version !== undefined ? { version: params.version } : {}),
     });
-    const rawVersions = await active.versions(snap.documentId);
-    const sorted = [...rawVersions].sort((a, b) => a.version - b.version);
-    const latest = sorted.at(-1);
-    const latestVersion = latest ? Math.max(latest.version, snap.version) : snap.version;
-    const path = sorted.find((v) => v.path)?.path ?? `${snap.documentId}.md`;
-    const updatedAt = latest?.createdAt ?? new Date(0).toISOString();
+    const needsVersions =
+      snap.path === undefined || snap.latestVersion === undefined || snap.updatedAt === undefined;
+    const sorted = needsVersions
+      ? [...(await active.versions(snap.documentId))].sort((a, b) => a.version - b.version)
+      : undefined;
+    const latest = sorted?.at(-1);
+    const latestVersion = Math.max(snap.latestVersion ?? 0, latest?.version ?? 0, snap.version);
+    const path = snap.path ?? sorted?.find((v) => v.path)?.path ?? `${snap.documentId}.md`;
+    const updatedAt = snap.updatedAt ?? latest?.createdAt;
+    if (!updatedAt) {
+      throw docError(
+        INTERNAL_ERROR,
+        "unavailable",
+        `Document ${snap.documentId} is missing version metadata`,
+      );
+    }
     return {
       documentId: snap.documentId,
-      title: snap.title,
+      title: normalizeTitle(snap.title, snap.documentId),
       path,
       version: snap.version,
       latestVersion,
       content: snap.content,
       updatedAt,
-      ...(sorted.length > 0
+      ...(sorted && sorted.length > 0
         ? { versions: sorted.map((v) => ({ version: v.version, createdAt: v.createdAt })) }
         : {}),
     };
@@ -77,7 +93,7 @@ export const listDocuments = async (
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map((entry) => ({
         documentId: entry.documentId,
-        title: entry.title,
+        title: normalizeTitle(entry.title, entry.documentId),
         path: entry.path,
         latestVersion: entry.latestVersion,
         updatedAt: entry.updatedAt,

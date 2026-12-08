@@ -34,6 +34,9 @@ test("create stores version 1 and read returns title, content, version, and crea
     documentId: created.documentId,
     title: "Architecture Notes",
     version: 1,
+    latestVersion: 1,
+    path: `sessions/sess-1/${created.documentId}.md`,
+    updatedAt: expect.any(String),
     content: "# Architecture\n\nInitial draft.\n",
     createdBySessionId: "sess-1",
   });

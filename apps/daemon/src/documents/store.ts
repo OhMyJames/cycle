@@ -52,6 +52,9 @@ export type DocumentSnapshot = {
   version: number;
   content: string;
   createdBySessionId: string;
+  path?: string;
+  latestVersion?: number;
+  updatedAt?: string;
 };
 
 export type DocumentListEntry = {

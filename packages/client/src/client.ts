@@ -13,6 +13,7 @@ type Cap = [string, string];
 type StrMap = Record<string, string>;
 const CAP_FS: Cap = ["fs", "show files"];
 const CAP_DOCS: Cap = ["docs", "comment on documents"];
+const CAP_STORED_DOCS: Cap = ["documentsRead", "read stored documents"];
 const CAP_DIFF: Cap = ["diff", "show changes"];
 const CAP_TRUST: Cap = ["trust", "keep folder trust"];
 const CAP_CONN: Cap = ["connectors", "keep connectors"];
@@ -275,8 +276,8 @@ export class CycleClient {
   docRead = (s: string, path: string) => this.#r(P.docRead, { sessionId: s, path }, CAP_DOCS);
   docComment = (p: P.ParamsOf<typeof P.docComment>) => this.#r(P.docComment, p, CAP_DOCS);
   readDocument = (documentId: string, version?: number) =>
-    this.#r(P.documentsRead, { documentId, ...opt("version", version) });
-  listDocuments = (projectKey: string) => this.#r(P.documentsList, { projectKey });
+    this.#r(P.documentsRead, { documentId, ...opt("version", version) }, CAP_STORED_DOCS);
+  listDocuments = (projectKey: string) => this.#r(P.documentsList, { projectKey }, CAP_STORED_DOCS);
   readFile = (s: string, path: string, offset?: number, sc?: P.FsReadScope) =>
     this.#r(
       P.fsRead,

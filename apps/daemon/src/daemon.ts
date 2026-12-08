@@ -248,7 +248,7 @@ export class Daemon {
           onChange: (ev) => this.#onDocumentChanged(ev),
         };
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
-          this.#documentStore = cred ? cloudStore : undefined;
+          this.#documentStore = opts.documentProjectKey ? cloudStore : undefined;
           connectors.useDocuments(cred ? cloudHost : undefined);
         };
         syncCloudDocs(initialGatewayCredential);
@@ -1498,7 +1498,7 @@ export class Daemon {
   }
 
   async #onDocumentChanged(ev: P.DocumentChanged): Promise<void> {
-    const s = this.#sessions.get(ev.sessionId);
+    const s = await this.#session(ev.sessionId).catch(() => undefined);
     if (s) {
       await this.#write(s, {
         kind: "update",

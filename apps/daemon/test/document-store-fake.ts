@@ -117,12 +117,16 @@ export class InMemoryDocumentStore implements DocumentStore {
       );
     }
     const entry = doc.versions[version - 1] as StoredVersion;
+    const latest = doc.versions.at(-1) as StoredVersion;
     return {
       documentId: doc.documentId,
       title: doc.title,
       version,
       content: entry.content,
       createdBySessionId: doc.createdBySessionId,
+      path: doc.path,
+      latestVersion: doc.versions.length,
+      updatedAt: latest.createdAt,
     };
   }
 

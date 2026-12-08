@@ -464,6 +464,12 @@ test("capabilities carry selfUpdateDrain, and an old daemon's omit it", () => {
   expect(shape.selfUpdateDrain.parse(undefined)).toBeUndefined();
 });
 
+test("capabilities carry documentsRead, and an old daemon's omit it", () => {
+  const shape = CapabilitiesSchema.shape;
+  expect(shape.documentsRead.parse(true)).toBe(true);
+  expect(shape.documentsRead.parse(undefined)).toBeUndefined();
+});
+
 const oldNode = {
   id: "n1",
   position: 0,

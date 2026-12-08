@@ -377,3 +377,62 @@ test("create and update persist document notifications in session log for replay
     },
   ]);
 });
+
+test("document notification persists even when session is not yet loaded in memory", async () => {
+  const { ConnectorService } = await import("../src/connectors/service.ts");
+  const store = new InMemoryDocumentStore();
+  const { daemon: firstDaemon } = await start({ mcpHttp: true, documentStore: store });
+  const c1 = await connectClient(firstDaemon);
+  const { sessionId } = await c1.agent.request(methods.agent.session.new, { cwd: dir });
+  await firstDaemon.close();
+  open.pop();
+
+  // Restart daemon on the same dataDir: session exists on disk, NOT loaded in #sessions.
+  const connectors = await ConnectorService.load(dir);
+  const fake = fakeAgent({}, { mcpHttp: true });
+  const restarted = await Daemon.start({
+    dataDir: dir,
+    agents: [fake.definition],
+    connectors,
+    documentStore: store,
+  });
+  open.push(restarted);
+
+  const servers = (await connectors.serversFor(sessionId, dir, new Set())) as HttpMcpServer[];
+  const docsServer = servers.find((s) => s.name === DOCUMENTS_SERVER_NAME);
+  expect(docsServer).toBeDefined();
+
+  const created = parseToolJson(
+    await mcpCall(docsServer as HttpMcpServer, "tools/call", {
+      name: "create_document",
+      arguments: { title: "Unloaded Session Doc", content: "# v1" },
+    }),
+  );
+
+  const c2 = await connectClient(restarted);
+  await c2.agent.request(methods.agent.session.resume, {
+    sessionId,
+    cwd: dir,
+    replayFrom: { type: "start" },
+  });
+  await until(
+    () =>
+      c2.seen.some(
+        (u) => (u.update as { sessionUpdate?: string }).sessionUpdate === "replay_complete",
+      ),
+    "replay_complete after resume",
+  );
+
+  const docUpdates = c2.seen
+    .map((u) => u.update as Record<string, unknown>)
+    .filter((u) => u.sessionUpdate === P.DOCUMENT_CHANGED);
+  expect(docUpdates).toEqual([
+    {
+      sessionUpdate: P.DOCUMENT_CHANGED,
+      documentId: created.documentId as string,
+      title: "Unloaded Session Doc",
+      version: 1,
+      kind: "created",
+    },
+  ]);
+});

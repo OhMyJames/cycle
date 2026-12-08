@@ -85,3 +85,9 @@ test("a daemon that does not keep connectors is not asked", async () => {
   const { client } = await setup({ capable: false });
   await expect(client.listConnectors()).rejects.toThrow("too old to keep connectors");
 });
+
+test("a daemon without documentsRead capability is not asked for stored documents", async () => {
+  const { client } = await setup({ capable: false });
+  await expect(client.readDocument("doc-1")).rejects.toThrow("too old to read stored documents");
+  await expect(client.listDocuments("PROJ")).rejects.toThrow("too old to read stored documents");
+});

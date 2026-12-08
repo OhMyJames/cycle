@@ -37,7 +37,7 @@ export { cycleOn };
 const M = P.META;
 const SESSION_UPDATE = methods.client.session.update;
 const CAPS = (
-  "sessionListPages,queue,steer,files,folders,filesInFolder,fs,diff,docs,trust,connectors," +
+  "sessionListPages,queue,steer,files,folders,filesInFolder,fs,diff,docs,documentsRead,trust,connectors," +
   "planUsage,agentSetup,storage,agentPrewarm,sessionMentions,terminal,environments," +
   "worktrees,worktreeExec,worktreeExecPrograms,vault,selfUpdate,selfUpdateDrain"
 ).split(",");

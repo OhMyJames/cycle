@@ -77,10 +77,6 @@ test("documents/read returns latest version by default, specific version when re
     latestVersion: 2,
     content: "# Plan v2\n",
     updatedAt: "2026-12-08T09:02:00.000Z",
-    versions: [
-      { version: 1, createdAt: "2026-12-08T09:01:00.000Z" },
-      { version: 2, createdAt: "2026-12-08T09:02:00.000Z" },
-    ],
   });
 
   const v1 = await read({ documentId: created.documentId, version: 1 });
@@ -92,10 +88,6 @@ test("documents/read returns latest version by default, specific version when re
     latestVersion: 2,
     content: "# Plan v1\n",
     updatedAt: "2026-12-08T09:02:00.000Z",
-    versions: [
-      { version: 1, createdAt: "2026-12-08T09:01:00.000Z" },
-      { version: 2, createdAt: "2026-12-08T09:02:00.000Z" },
-    ],
   });
 
   const missingDoc = await rpcErrorOf(() => read({ documentId: "doc-missing" }));
@@ -254,4 +246,76 @@ test("CycleClient bindings readDocument and listDocuments call the daemon method
     await client.close();
     server.close();
   }
+});
+
+test("readDocument rejects missing timestamps instead of inventing epoch, clamps/fallbacks titles, and avoids extra versions call when snapshot is complete", async () => {
+  const { readDocument, listDocuments } = await import("../src/documents/methods.ts");
+  const baseStore = new InMemoryDocumentStore();
+  let versionsCalls = 0;
+
+  // 1. Complete snapshot avoids extra versions() round trip and clamps/fallbacks title.
+  const completeStore = {
+    maxContentBytes: baseStore.maxContentBytes,
+    create: baseStore.create.bind(baseStore),
+    update: baseStore.update.bind(baseStore),
+    read: async () => ({
+      documentId: "doc-long",
+      title: "x".repeat(300),
+      version: 2,
+      latestVersion: 2,
+      path: "docs/long.md",
+      updatedAt: "2026-12-08T11:00:00.000Z",
+      content: "# hi",
+      createdBySessionId: "s1",
+    }),
+    list: async () => [
+      {
+        documentId: "doc-empty-title",
+        title: "   ",
+        path: "docs/.md",
+        latestVersion: 1,
+        updatedAt: "2026-12-08T11:00:00.000Z",
+      },
+      {
+        documentId: "doc-long-title",
+        title: "y".repeat(300),
+        path: "docs/y.md",
+        latestVersion: 1,
+        updatedAt: "2026-12-08T10:00:00.000Z",
+      },
+    ],
+    versions: async () => {
+      versionsCalls++;
+      return [];
+    },
+  };
+
+  const readRes = await readDocument(completeStore, { documentId: "doc-long" });
+  expect(versionsCalls).toBe(0);
+  expect(readRes.title.length).toBe(255);
+  expect(readRes.path).toBe("docs/long.md");
+  expect(readRes.latestVersion).toBe(2);
+  expect(readRes.updatedAt).toBe("2026-12-08T11:00:00.000Z");
+
+  const listRes = await listDocuments(completeStore, { projectKey: "PROJ" });
+  expect(P.DocumentListResultSchema.safeParse(listRes).success).toBe(true);
+  expect(listRes.documents[0]?.title).toBe("doc-empty-title");
+  expect(listRes.documents[1]?.title.length).toBe(255);
+
+  // 2. Document with no versions and no snapshot updatedAt fails instead of inventing 1970 epoch.
+  const noVersionsStore = {
+    ...completeStore,
+    read: async () => ({
+      documentId: "doc-empty-ver",
+      title: "Empty",
+      version: 1,
+      content: "",
+      createdBySessionId: "s1",
+    }),
+    versions: async () => [],
+  };
+  const err = await rpcErrorOf(() =>
+    readDocument(noVersionsStore, { documentId: "doc-empty-ver" }),
+  );
+  expect(err).toMatchObject({ reason: "unavailable" });
 });
