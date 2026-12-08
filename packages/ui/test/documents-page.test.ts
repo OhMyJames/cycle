@@ -155,10 +155,10 @@ test("stored document view renders Markdown safely without raw HTML, unsafe link
     ),
   );
 
-  // Raw HTML must not become executable elements.
+  // Raw HTML must not become executable elements (it may be escaped as literal text).
   expect(html).not.toContain("<script");
   expect(html).not.toContain("<img ");
-  expect(html).not.toContain("onerror=");
+  expect(html).not.toMatch(/<[^>]*\bonerror=/i);
 
   // Only http and https links are rendered as navigable anchors.
   expect(html).toContain('href="https://example.com/spec"');
