@@ -31,6 +31,31 @@ export type DocChanged = {
   version: string;
   comment?: { commentId: string; outcome: DocOutcome } | undefined;
 };
+export type DocumentErrorReason =
+  | "not_found"
+  | "forbidden"
+  | "not_configured"
+  | "unauthenticated"
+  | "unavailable";
+export type DocumentVersion = { version: number; createdAt: string };
+export type DocumentReadResult = {
+  documentId: string;
+  title: string;
+  path: string;
+  version: number;
+  latestVersion: number;
+  content: string;
+  updatedAt: string;
+  versions?: DocumentVersion[] | undefined;
+};
+export type DocumentListItem = {
+  documentId: string;
+  title: string;
+  path: string;
+  latestVersion: number;
+  updatedAt: string;
+};
+export type DocumentListResult = { documents: DocumentListItem[] };
 
 export type LocationTransport = {
   type: "ssh";
@@ -883,6 +908,12 @@ export type AppApi = {
       text: string;
     },
   ): Promise<{ commentId: string }>;
+  readDocument(
+    locationId: string,
+    documentId: string,
+    version?: number,
+  ): Promise<DocumentReadResult>;
+  listDocuments(locationId: string, projectKey: string): Promise<DocumentListResult>;
   workspaceStatus(locationId: string, sessionId: string): Promise<WorkspaceStatus>;
   workspaceFile(locationId: string, sessionId: string, path: string): Promise<WorkspacePatch>;
   listTerminals(locationId: string, sessionId: string): Promise<TerminalInfo[]>;
@@ -1546,6 +1577,8 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   readFile: true,
   docRead: true,
   docComment: true,
+  readDocument: true,
+  listDocuments: true,
   workspaceStatus: true,
   workspaceFile: true,
   listTerminals: true,

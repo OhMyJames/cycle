@@ -10,7 +10,7 @@ export function I18nProvider({
   children,
 }: {
   translator: Translator;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   return <I18nContext.Provider value={translator}>{children}</I18nContext.Provider>;
 }

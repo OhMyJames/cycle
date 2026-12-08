@@ -18,7 +18,14 @@ export type Place =
   | { id: "settings"; section: SettingsSection; harness: HarnessTarget; base: Base }
   | { id: "connectors"; section: ConnectorsSection; base: Base }
   | { id: "doc"; source?: "file"; locationId: string; sessionId: string; path: string }
-  | { id: "doc"; source: "stored"; locationId: string; documentId: string; version?: number };
+  | {
+      id: "doc";
+      source: "stored";
+      locationId: string;
+      documentId: string;
+      version?: number;
+      base?: Base;
+    };
 
 export type PageId = "settings" | "connectors";
 
@@ -114,16 +121,25 @@ export function usePlaces(appRef: RefObject<HTMLElement | null>) {
 
   const openDoc = (locationId: string, sessionId: string, path: string) =>
     go({ id: "doc", locationId, sessionId, path });
-  const openStoredDoc = (locationId: string, documentId: string, version?: number) =>
+  const openStoredDoc = (locationId: string, documentId: string, version?: number) => {
+    const now = placeRef.current;
+    const base = now.id === "doc" && now.source === "stored" ? now.base : baseOf(now);
     go({
       id: "doc",
       source: "stored",
       locationId,
       documentId,
       ...(version !== undefined ? { version } : {}),
+      ...(base !== undefined ? { base } : {}),
     });
+  };
   const leaveDoc = () => {
+    const now = placeRef.current;
     returnFocus.current = '[data-opens="doc"]';
+    if (now.id === "doc" && now.source === "stored" && now.base !== undefined) {
+      go(baseView(now.base));
+      return;
+    }
     go({ id: "sessions" });
   };
 

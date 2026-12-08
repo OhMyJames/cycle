@@ -312,6 +312,8 @@ export class AppStore extends StoreBase {
   readFile = this.#sessions.readFile;
   docRead = this.#sessions.docRead;
   docComment = this.#sessions.docComment;
+  readDocument = this.#sessions.readDocument;
+  listDocuments = this.#sessions.listDocuments;
   workspaceStatus = this.#sessions.workspaceStatus;
   workspaceFile = this.#sessions.workspaceFile;
   dequeue = this.#sessions.dequeue;
