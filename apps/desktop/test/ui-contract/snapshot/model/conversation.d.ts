@@ -102,7 +102,15 @@ export type CompactionItem = InTurn & {
     id: string;
     status: "in_progress" | "completed" | "failed" | "cancelled";
 };
-export type Item = UserItem | AgentItem | ThoughtItem | ToolItem | PlanItem | NoticeItem | CompactionItem;
+export type DocumentCardItem = InTurn & {
+    kind: "document-card";
+    id: string;
+    documentId: string;
+    title: string;
+    version: number;
+    change: "created" | "updated";
+};
+export type Item = UserItem | AgentItem | ThoughtItem | ToolItem | PlanItem | NoticeItem | CompactionItem | DocumentCardItem;
 export type Status = "idle" | "running" | "requires_action";
 export type StopReason = {
     stopReason: string;

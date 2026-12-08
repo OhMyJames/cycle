@@ -242,6 +242,10 @@ export class LocationActions {
     sid: string,
     c: { path: string; version: string; anchor: UI.DocAnchor; intent: UI.DocIntent; text: string },
   ) => withDocReason(() => this.#c(id).docComment({ sessionId: sid, ...c }));
+  readDocument = (id: string, documentId: string, version?: number) =>
+    withDocReason(() => this.#c(id).readDocument(documentId, version));
+  listDocuments = (id: string, projectKey: string) =>
+    withDocReason(() => this.#c(id).listDocuments(projectKey));
   listTerminals = (id: string, sid: string) => this.#c(id).listTerminals(sid);
 
   createTerminal(id: string, sid: string, cols: number, rows: number, actionId?: unknown) {

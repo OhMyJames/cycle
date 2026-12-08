@@ -1,6 +1,10 @@
 import type { LoopProjectInfo } from "../api.ts";
 
-export type LoopProjectTab = "console" | "kanban" | "timeline";
+export const LOOP_PROJECT_TABS = ["console", "kanban", "timeline", "documents"] as const;
+export type LoopProjectTab = (typeof LOOP_PROJECT_TABS)[number];
+
+export const projectTabsFor = (hasProject: boolean): readonly LoopProjectTab[] =>
+  hasProject ? LOOP_PROJECT_TABS : [];
 export type LoopView =
   | { at: "overview" }
   | { at: "project"; projectKey: string; tab: LoopProjectTab }

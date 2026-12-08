@@ -317,6 +317,20 @@ export const fakeBridge = (
       threads: [],
     })),
     docComment: record("docComment", async () => ({ commentId: "c1" })),
+    readDocument: record(
+      "readDocument",
+      async (_e: string, documentId: string, version?: number) => ({
+        documentId,
+        title: documentId,
+        path: `${documentId}.md`,
+        version: version ?? 1,
+        latestVersion: version ?? 1,
+        content: "",
+        updatedAt: new Date(0).toISOString(),
+        versions: [{ version: version ?? 1, createdAt: new Date(0).toISOString() }],
+      }),
+    ),
+    listDocuments: record("listDocuments", async () => ({ documents: [] })),
     workspaceStatus: record("workspaceStatus", async () => ({ state: "not_git" as const })),
     workspaceFile: record("workspaceFile", async (_e: string, _s: string, path: string) => ({
       path,

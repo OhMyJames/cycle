@@ -1,5 +1,6 @@
 import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
+import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu";
 import { Textarea } from "@ui-sdk/react/textarea";
 import {
   type CSSProperties,
@@ -10,7 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
-import type { DocAnchor, DocIntent, DocRead, DocThread } from "../api.ts";
+import type { DocAnchor, DocIntent, DocRead, DocThread, DocumentReadResult } from "../api.ts";
 import { alignText } from "../doc/align.ts";
 import { anchorOf, rangeOf, type SelectionRefusal } from "../doc/selection.ts";
 import { byPlace } from "../doc/sort.ts";
@@ -19,7 +20,7 @@ import type { Item } from "../model/index.ts";
 import { docKey, viewKey } from "../store/state.ts";
 import { DocMarkdown } from "./doc-markdown.tsx";
 import { useI18n } from "./i18n.tsx";
-import { CheckIcon, ChevronLeftIcon } from "./icons.tsx";
+import { CheckIcon, ChevronDownIcon, ChevronLeftIcon } from "./icons.tsx";
 import { Markdown } from "./markdown.tsx";
 import { PathLabel } from "./panel-parts.tsx";
 import { SessionTime } from "./session-time.tsx";
@@ -70,6 +71,220 @@ const titleOf = (doc: DocRead): string => {
   return heading ?? doc.path.slice(doc.path.lastIndexOf("/") + 1);
 };
 
+type StoredLoad =
+  | { state: "loading" }
+  | { state: "ok"; doc: DocumentReadResult }
+  | { state: "error"; reason: string | undefined; detail: string };
+
+const useEscapeToClose = (onClose: () => void) => {
+  const back = useRef(onClose);
+  back.current = onClose;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || isComposing(event)) return;
+      const target = event.target as Node | null;
+      const inFrame =
+        target instanceof Element &&
+        target.closest('[data-slot="main"], [data-slot="sidebar"]') !== null;
+      if (target !== null && target !== document.body && !inFrame) return;
+      if (document.querySelector('[role="menu"]') !== null) return;
+      event.preventDefault();
+      back.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+};
+
+export function StoredDocPage({
+  locationId,
+  documentId,
+  version,
+  onVersionChange,
+  onClose,
+}: {
+  locationId: string;
+  documentId: string;
+  version?: number | undefined;
+  onVersionChange?: ((version: number) => void) | undefined;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const store = useAppStore();
+  const [selectedVersion, setSelectedVersion] = useState<number | undefined>(version);
+  const [load, setLoad] = useState<StoredLoad>({ state: "loading" });
+  const [round, setRound] = useState(0);
+
+  useEffect(() => {
+    setSelectedVersion(version);
+  }, [version]);
+
+  const reading = useRef(0);
+  useEffect(() => {
+    void round;
+    const serial = ++reading.current;
+    setLoad((prev) =>
+      prev.state === "ok" && prev.doc.documentId === documentId ? prev : { state: "loading" },
+    );
+    store.readDocument(locationId, documentId, selectedVersion).then(
+      (doc) => {
+        if (reading.current === serial) setLoad({ state: "ok", doc });
+      },
+      (error: unknown) => {
+        if (reading.current === serial) setLoad({ state: "error", ...refusalOf(error) });
+      },
+    );
+  }, [store, locationId, documentId, selectedVersion, round]);
+
+  useEscapeToClose(onClose);
+
+  const selectVersion = (next: number) => {
+    if (next === selectedVersion) return;
+    setSelectedVersion(next);
+    onVersionChange?.(next);
+  };
+
+  const doc = load.state === "ok" ? load.doc : undefined;
+  const retry = () => setRound((n) => n + 1);
+  return (
+    <>
+      <ShellSidebar>
+        <div data-slot="sidebar-actions">
+          <Button data-variant="ghost" data-kind="sidebar-action" onClick={onClose}>
+            <ChevronLeftIcon />
+            {t("docs.back")}
+            <kbd>{ESCAPE_KEY}</kbd>
+          </Button>
+        </div>
+        <h1 data-slot="page-title">{t("documents.title")}</h1>
+      </ShellSidebar>
+      <ShellTitle>
+        <span data-slot="doc-name" title={doc?.title ?? documentId}>
+          {doc?.title ?? t("documents.title")}
+        </span>
+      </ShellTitle>
+      <div data-slot="doc-page">
+        {doc !== undefined ? (
+          <StoredDocPaper doc={doc} onSelectVersion={selectVersion} />
+        ) : load.state === "error" ? (
+          <StoredDocFailure reason={load.reason} detail={load.detail} onRetry={retry} />
+        ) : (
+          <StateBlock tone="loading" title={t("docs.loading")} />
+        )}
+      </div>
+    </>
+  );
+}
+
+function StoredDocFailure({
+  reason,
+  detail,
+  onRetry,
+}: {
+  reason: string | undefined;
+  detail: string;
+  onRetry: () => void;
+}) {
+  const { t } = useI18n();
+  const retry = { label: t("documents.retry"), onAction: onRetry };
+  if (reason === "not_found") {
+    return (
+      <StateBlock
+        tone="error"
+        title={t("documents.notFound.title")}
+        body={t("documents.notFound.body")}
+      />
+    );
+  }
+  if (reason === "unauthenticated") {
+    return (
+      <StateBlock
+        tone="empty"
+        title={t("documents.signedOut.title")}
+        body={t("documents.signedOut.body")}
+        action={retry}
+      />
+    );
+  }
+  if (reason === "not_configured") {
+    return (
+      <StateBlock
+        tone="error"
+        title={t("documents.notConfigured.title")}
+        body={t("documents.notConfigured.body")}
+        reason={detail}
+        action={retry}
+      />
+    );
+  }
+  return <StateBlock tone="error" title={t("docs.readFailed")} reason={detail} action={retry} />;
+}
+
+export function StoredDocPaper({
+  doc,
+  onSelectVersion,
+}: {
+  doc: DocumentReadResult;
+  onSelectVersion: (version: number) => void;
+}) {
+  const { t } = useI18n();
+  const versions = useMemo(() => {
+    const raw =
+      doc.versions && doc.versions.length > 0
+        ? doc.versions.map((v) => v.version)
+        : Array.from({ length: doc.latestVersion }, (_, i) => i + 1);
+    const unique = Array.from(new Set([...raw, doc.version, doc.latestVersion]));
+    return unique.sort((a, b) => b - a);
+  }, [doc.versions, doc.version, doc.latestVersion]);
+
+  const currentLabel =
+    doc.version === doc.latestVersion
+      ? t("documents.versionLatest", { version: doc.version })
+      : t("documents.version", { version: doc.version });
+
+  return (
+    <div data-slot="doc-layout" data-variant="stored">
+      <section data-slot="doc-paper" aria-label={doc.title}>
+        <header data-slot="doc-paper-head">
+          <PathLabel path={doc.path} />
+          <div data-slot="doc-version-switcher">
+            <Menu>
+              <MenuTrigger
+                data-variant="outline"
+                data-kind="doc-version"
+                aria-label={t("documents.selectVersion")}
+              >
+                <span>{currentLabel}</span>
+                <ChevronDownIcon size={12} />
+              </MenuTrigger>
+              <MenuContent>
+                <MenuRadioGroup
+                  value={String(doc.version)}
+                  onValueChange={(next) => {
+                    const parsed = Number.parseInt(next, 10);
+                    if (Number.isInteger(parsed) && parsed > 0) onSelectVersion(parsed);
+                  }}
+                >
+                  {versions.map((v) => (
+                    <MenuRadioItem key={v} value={String(v)}>
+                      {v === doc.latestVersion
+                        ? t("documents.versionLatest", { version: v })
+                        : t("documents.version", { version: v })}
+                    </MenuRadioItem>
+                  ))}
+                </MenuRadioGroup>
+              </MenuContent>
+            </Menu>
+          </div>
+        </header>
+        <div data-slot="doc-text">
+          <DocMarkdown source={doc.content} />
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export function DocPage({
   locationId,
   sessionId,
@@ -114,22 +329,7 @@ export function DocPage({
     if (intent !== undefined) store.track("doc_comment_done", { intent, outcome: done.outcome });
   }, [changed, store]);
 
-  const back = useRef(onClose);
-  back.current = onClose;
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || isComposing(event)) return;
-      const target = event.target as Node | null;
-      const inFrame =
-        target instanceof Element &&
-        target.closest('[data-slot="main"], [data-slot="sidebar"]') !== null;
-      if (target !== null && target !== document.body && !inFrame) return;
-      event.preventDefault();
-      back.current();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  useEscapeToClose(onClose);
 
   const doc = load.state === "ok" ? load.doc : undefined;
   return (

@@ -11,7 +11,15 @@ import {
   DocChangedSchema,
   DocumentChangedSchema,
   DocumentChangeKindSchema,
+  DocumentErrorDataSchema,
+  DocumentErrorReasonSchema,
+  DocumentListItemSchema,
+  DocumentListResultSchema,
+  DocumentReadResultSchema,
+  DocumentVersionSchema,
   describePromptProblem,
+  documentsList,
+  documentsRead,
   FsReadScopeSchema,
   fsRead,
   META,
@@ -456,6 +464,12 @@ test("capabilities carry selfUpdateDrain, and an old daemon's omit it", () => {
   expect(shape.selfUpdateDrain.parse(undefined)).toBeUndefined();
 });
 
+test("capabilities carry documentsRead, and an old daemon's omit it", () => {
+  const shape = CapabilitiesSchema.shape;
+  expect(shape.documentsRead.parse(true)).toBe(true);
+  expect(shape.documentsRead.parse(undefined)).toBeUndefined();
+});
+
 const oldNode = {
   id: "n1",
   position: 0,
@@ -638,4 +652,94 @@ test("capabilities carry optional documents flag and older clients ignore it wit
 
   const legacyCapabilities = CapabilitiesSchema.omit({ documents: true });
   expect(legacyCapabilities.parse({ ...base, documents: true })).toEqual(base);
+});
+
+test("documentsRead and documentsList validate params, results, and typed error reasons", () => {
+  expect(documentsRead.name).toBe("_cycle/documents/read");
+  expect(documentsList.name).toBe("_cycle/documents/list");
+  expect(documentsRead.name.startsWith("_cycle/")).toBe(true);
+  expect(documentsList.name.startsWith("_cycle/")).toBe(true);
+
+  expect(DocumentErrorReasonSchema.options).toEqual([
+    "not_found",
+    "forbidden",
+    "not_configured",
+    "unauthenticated",
+    "unavailable",
+  ]);
+  for (const reason of DocumentErrorReasonSchema.options) {
+    expect(DocumentErrorDataSchema.parse({ reason })).toEqual({ reason });
+  }
+  expect(DocumentErrorDataSchema.safeParse({ reason: "unknown" }).success).toBe(false);
+
+  expect(documentsRead.params.parse({ documentId: "doc-1" })).toEqual({ documentId: "doc-1" });
+  expect(documentsRead.params.parse({ documentId: "doc-1", version: 2 })).toEqual({
+    documentId: "doc-1",
+    version: 2,
+  });
+  for (const bad of [
+    {},
+    { documentId: "" },
+    { documentId: "doc-1", version: 0 },
+    { documentId: "doc-1", version: -1 },
+    { documentId: "doc-1", version: 1.5 },
+    { documentId: "doc-1", version: "1" },
+  ]) {
+    expect(documentsRead.params.safeParse(bad).success).toBe(false);
+  }
+
+  const versionRow = { version: 1, createdAt: "2026-12-08T00:00:00.000Z" };
+  expect(DocumentVersionSchema.parse(versionRow)).toEqual(versionRow);
+  expect(DocumentVersionSchema.safeParse({ version: 0, createdAt: "x" }).success).toBe(false);
+
+  const readBase = {
+    documentId: "doc-1",
+    title: "Weekly Report",
+    path: "sessions/s1/weekly.md",
+    version: 2,
+    latestVersion: 2,
+    content: "# Weekly\n",
+    updatedAt: "2026-12-08T01:00:00.000Z",
+  };
+  expect(DocumentReadResultSchema.parse(readBase)).toEqual(readBase);
+  const readWithVersions = {
+    ...readBase,
+    versions: [
+      { version: 1, createdAt: "2026-12-08T00:00:00.000Z" },
+      { version: 2, createdAt: "2026-12-08T01:00:00.000Z" },
+    ],
+  };
+  expect(documentsRead.result.parse(readWithVersions)).toEqual(readWithVersions);
+  const legacyReadResult = DocumentReadResultSchema.omit({ versions: true });
+  expect(legacyReadResult.parse(readWithVersions)).toEqual(readBase);
+
+  for (const bad of [
+    { ...readBase, documentId: "" },
+    { ...readBase, title: "" },
+    { ...readBase, path: "" },
+    { ...readBase, version: 0 },
+    { ...readBase, latestVersion: 0 },
+    { ...readBase, updatedAt: "" },
+  ]) {
+    expect(DocumentReadResultSchema.safeParse(bad).success).toBe(false);
+  }
+
+  expect(documentsList.params.parse({ projectKey: "CYC" })).toEqual({ projectKey: "CYC" });
+  expect(documentsList.params.safeParse({ projectKey: "" }).success).toBe(false);
+
+  const listItem = {
+    documentId: "doc-1",
+    title: "Weekly Report",
+    path: "sessions/s1/weekly.md",
+    latestVersion: 2,
+    updatedAt: "2026-12-08T01:00:00.000Z",
+  };
+  expect(DocumentListItemSchema.parse(listItem)).toEqual(listItem);
+  expect(DocumentListResultSchema.parse({ documents: [] })).toEqual({ documents: [] });
+  expect(documentsList.result.parse({ documents: [listItem] })).toEqual({
+    documents: [listItem],
+  });
+  expect(
+    DocumentListResultSchema.safeParse({ documents: [{ ...listItem, latestVersion: 0 }] }).success,
+  ).toBe(false);
 });

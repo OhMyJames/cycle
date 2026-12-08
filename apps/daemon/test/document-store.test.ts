@@ -34,6 +34,9 @@ test("create stores version 1 and read returns title, content, version, and crea
     documentId: created.documentId,
     title: "Architecture Notes",
     version: 1,
+    latestVersion: 1,
+    path: `sessions/sess-1/${created.documentId}.md`,
+    updatedAt: expect.any(String),
     content: "# Architecture\n\nInitial draft.\n",
     createdBySessionId: "sess-1",
   });
@@ -225,4 +228,130 @@ test("simulated unavailable and unauthenticated failures reject operations until
   expect(
     await errorCode(() => store.read({ sessionId: "sess-1", documentId: v1.documentId })),
   ).toBe("unavailable");
+  expect(await errorCode(() => store.list("CYC"))).toBe("unavailable");
+  expect(await errorCode(() => store.versions(v1.documentId))).toBe("unavailable");
+});
+
+test("list returns documents for a project newest first and excludes other projects", async () => {
+  let tick = Date.UTC(2026, 11, 8, 10, 0, 0);
+  const store = new InMemoryDocumentStore({
+    now: () => {
+      tick += 60_000;
+      return new Date(tick);
+    },
+  });
+
+  const a = await store.create({
+    sessionId: "sess-1",
+    projectKey: "PROJ-A",
+    path: "docs/alpha.md",
+    title: "Alpha",
+    content: "# Alpha v1",
+  });
+  await store.create({
+    sessionId: "sess-2",
+    projectKey: "PROJ-B",
+    path: "docs/other.md",
+    title: "Other Project",
+    content: "# Other",
+  });
+  const b = await store.create({
+    sessionId: "sess-1",
+    projectKey: "PROJ-A",
+    path: "docs/beta.md",
+    title: "Beta",
+    content: "# Beta v1",
+  });
+  await store.update({
+    sessionId: "sess-1",
+    documentId: a.documentId,
+    content: "# Alpha v2",
+    baseVersion: 1,
+  });
+
+  const projA = await store.list("PROJ-A");
+  expect(projA.map((d) => d.documentId)).toEqual([a.documentId, b.documentId]);
+  expect(projA[0]).toEqual({
+    documentId: a.documentId,
+    title: "Alpha",
+    path: "docs/alpha.md",
+    latestVersion: 2,
+    updatedAt: "2026-12-08T10:04:00.000Z",
+  });
+  expect(projA[1]).toEqual({
+    documentId: b.documentId,
+    title: "Beta",
+    path: "docs/beta.md",
+    latestVersion: 1,
+    updatedAt: "2026-12-08T10:03:00.000Z",
+  });
+
+  const projB = await store.list("PROJ-B");
+  expect(projB.map((d) => d.title)).toEqual(["Other Project"]);
+  expect(await store.list("EMPTY")).toEqual([]);
+});
+
+test("versions returns ordered version metadata and throws not_found for unknown document", async () => {
+  let tick = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const store = new InMemoryDocumentStore({
+    now: () => {
+      tick += 1_000;
+      return new Date(tick);
+    },
+  });
+
+  const doc = await store.create({
+    sessionId: "sess-1",
+    projectKey: "PROJ-A",
+    path: "docs/spec.md",
+    title: "Spec",
+    content: "v1",
+  });
+  await store.update({
+    sessionId: "sess-1",
+    documentId: doc.documentId,
+    content: "v2",
+    baseVersion: 1,
+  });
+
+  expect(await store.versions(doc.documentId)).toEqual([
+    {
+      documentId: doc.documentId,
+      version: 1,
+      createdAt: "2026-12-08T12:00:01.000Z",
+      path: "docs/spec.md",
+    },
+    {
+      documentId: doc.documentId,
+      version: 2,
+      createdAt: "2026-12-08T12:00:02.000Z",
+      path: "docs/spec.md",
+    },
+  ]);
+
+  expect(await errorCode(() => store.versions("missing"))).toBe("not_found");
+});
+
+test("read without sessionId allows reading any existing document and version", async () => {
+  const store = new InMemoryDocumentStore();
+  const doc = await store.create({
+    sessionId: "sess-a",
+    projectKey: "PROJ-A",
+    title: "Shared",
+    content: "v1",
+  });
+  await store.update({
+    sessionId: "sess-a",
+    documentId: doc.documentId,
+    content: "v2",
+    baseVersion: 1,
+  });
+
+  const latest = await store.read({ documentId: doc.documentId });
+  expect(latest.version).toBe(2);
+  expect(latest.content).toBe("v2");
+
+  const v1 = await store.read({ documentId: doc.documentId, version: 1 });
+  expect(v1.version).toBe(1);
+  expect(v1.content).toBe("v1");
 });

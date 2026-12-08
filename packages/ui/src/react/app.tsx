@@ -31,7 +31,7 @@ import { ConnectorsPage } from "./connectors.tsx";
 import { ContinueNotice } from "./continue-hint.tsx";
 import { ConversationView } from "./conversation.tsx";
 import { ConfirmDialog, LocationDialog, type RemoteLocation } from "./dialogs.tsx";
-import { DocPage } from "./doc-view.tsx";
+import { DocPage, StoredDocPage } from "./doc-view.tsx";
 import { I18nProvider, useI18n } from "./i18n.tsx";
 import { ErrorCircleIcon, SidebarIcon, TimelineIcon } from "./icons.tsx";
 import { LoopMain } from "./loop.tsx";
@@ -795,6 +795,11 @@ function AppWindow() {
                 setTimelinePanel({ projectKey, locationId, sessionId })
               }
               onCloseTimelineSession={() => setTimelinePanel(undefined)}
+              locationId={selectedLocation}
+              onOpenDocument={(loc, docId, ver) => {
+                store.track("doc_opened", { from: "documents" });
+                places.openStoredDoc(loc, docId, ver);
+              }}
               active={place.id === "loop"}
             />
           </Place>
@@ -828,12 +833,26 @@ function AppWindow() {
             />
           </Place>
         ) : null}
-        {place.id === "doc" ? (
+        {place.id === "doc" && place.source !== "stored" ? (
           <Place id="doc" active>
             <DocPage
               locationId={place.locationId}
               sessionId={place.sessionId}
               path={place.path}
+              onClose={places.leaveDoc}
+            />
+          </Place>
+        ) : null}
+        {place.id === "doc" && place.source === "stored" ? (
+          <Place id="doc" active>
+            <StoredDocPage
+              key={place.documentId}
+              locationId={place.locationId}
+              documentId={place.documentId}
+              version={place.version}
+              onVersionChange={(version) =>
+                places.openStoredDoc(place.locationId, place.documentId, version)
+              }
               onClose={places.leaveDoc}
             />
           </Place>

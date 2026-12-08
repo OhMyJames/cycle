@@ -2,6 +2,7 @@ import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
 import { useEffect, useRef, useState } from "react";
 import type { LoopBoardColumn, LoopProjectInfo, LoopRunsAnswer } from "../api.ts";
+import { DocumentsPage } from "./documents-page.tsx";
 import { useI18n } from "./i18n.tsx";
 import { ChevronRightIcon, RefreshIcon } from "./icons.tsx";
 import { Board } from "./loop-board.tsx";
@@ -184,6 +185,8 @@ export function LoopMain({
   activeTimelineSessionId,
   onOpenTimelineSession,
   onCloseTimelineSession,
+  locationId,
+  onOpenDocument,
   active = true,
 }: {
   view: LoopView;
@@ -198,6 +201,8 @@ export function LoopMain({
   activeTimelineSessionId?: string | undefined;
   onOpenTimelineSession?: (projectKey: string, locationId: string, sessionId: string) => void;
   onCloseTimelineSession?: () => void;
+  locationId?: string | undefined;
+  onOpenDocument?: (locationId: string, documentId: string, version?: number) => void;
   active?: boolean;
 }) {
   const { t } = useI18n();
@@ -214,6 +219,7 @@ export function LoopMain({
   const chosen = projects.find((p) => p.projectKey === projectKey);
   const chosenKey = chosen?.projectKey;
   const isTimeline = view.at === "project" && view.tab === "timeline";
+  const isDocuments = view.at === "project" && view.tab === "documents";
   const isConsole =
     (view.at === "project" && view.tab === "console") ||
     (view.at === "ticket" && view.over === "console");
@@ -231,9 +237,9 @@ export function LoopMain({
   useEffect(() => {
     if (connected !== true) return;
     if (chosenKey !== undefined) {
-      if (!isTimeline) void store.loadLoopBoard(chosenKey);
+      if (!isTimeline && !isDocuments) void store.loadLoopBoard(chosenKey);
     } else for (const key of allKeys.split("\n")) if (key !== "") void store.loadLoopBoard(key);
-  }, [store, chosenKey, isTimeline, connected, allKeys]);
+  }, [store, chosenKey, isTimeline, isDocuments, connected, allKeys]);
 
   const waiting = useAppState((s) =>
     Object.values(s.sessions)
@@ -330,7 +336,9 @@ export function LoopMain({
             <span aria-hidden="true">/</span>
             <span aria-current="page">
               {openIdentifier ??
-                t(`loop.tab.${isTimeline ? "timeline" : isConsole ? "console" : "kanban"}`)}
+                t(
+                  `loop.tab.${view.at === "project" ? view.tab : view.at === "ticket" ? (view.over ?? "kanban") : "kanban"}`,
+                )}
             </span>
           </nav>
         )}
@@ -351,9 +359,18 @@ export function LoopMain({
       <div
         data-slot="page-body"
         data-kind="loop-body"
-        data-full={chosen !== undefined && !isTimeline ? "" : undefined}
+        data-full={chosen !== undefined && !isTimeline && !isDocuments ? "" : undefined}
       >
-        {chosen !== undefined && isTimeline ? (
+        {chosen !== undefined && isDocuments ? (
+          <div data-slot="page-column">
+            <DocumentsPage
+              key={chosen.projectKey}
+              projectKey={chosen.projectKey}
+              locationId={locationId}
+              onOpenDocument={(loc, docId, ver) => onOpenDocument?.(loc, docId, ver)}
+            />
+          </div>
+        ) : chosen !== undefined && isTimeline ? (
           <LoopTimeline
             key={chosen.projectKey}
             projectKey={chosen.projectKey}

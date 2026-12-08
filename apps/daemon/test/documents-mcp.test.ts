@@ -358,6 +358,8 @@ test("connector enforces size cap and ownership on read and update even against 
       content: "secret",
       createdBySessionId: "sess-other",
     }),
+    list: async () => [],
+    versions: async () => [],
   };
   const { host } = setup(minimalStore);
 

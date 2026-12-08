@@ -21,6 +21,7 @@ import {
   type BlockCache,
   blocksOf,
   type Conversation,
+  type DocumentCardItem,
   type FoldCache,
   foldedBlocks,
   type LaidBlock,
@@ -331,6 +332,50 @@ function FoldBlock({ block }: { block: Extract<LaidBlock, { kind: "fold" }> }) {
   );
 }
 
+function DocumentCard({ item }: { item: DocumentCardItem }) {
+  const { t } = useI18n();
+  const store = useAppStore();
+  const scope = useSessionScope();
+  const locationId = useAppState((s) => scope.locationId ?? s.selectedLocation);
+  const open =
+    locationId !== undefined
+      ? () => {
+          store.requestStoredDoc(locationId, item.documentId, item.version);
+          store.track("doc_opened", { from: "card" });
+        }
+      : undefined;
+  const status = t(item.change === "created" ? "documentCard.created" : "documentCard.updated");
+  const version = t("documentCard.version", { version: item.version });
+  return (
+    <button
+      type="button"
+      data-slot="document-card"
+      data-change={item.change}
+      data-opens="doc"
+      disabled={open === undefined}
+      aria-label={`${t("documentCard.open", { title: item.title })} (${version}, ${status})`}
+      onClick={open}
+    >
+      <span data-slot="document-card-icon" aria-hidden="true">
+        <FileIcon size={16} />
+      </span>
+      <span data-slot="document-card-body">
+        <span data-slot="document-card-title" title={item.title}>
+          {item.title}
+        </span>
+        <span data-slot="document-card-meta">
+          <span data-slot="document-card-kind">{status}</span>
+          <span data-slot="document-card-sep" aria-hidden="true">
+            ·
+          </span>
+          <span data-slot="document-card-version">{version}</span>
+        </span>
+      </span>
+      <ChevronRightIcon size={14} data-slot="document-card-chevron" aria-hidden="true" />
+    </button>
+  );
+}
+
 const BlockView = memo(function BlockView(props: {
   block: LaidBlock;
   streaming: boolean;
@@ -412,6 +457,8 @@ const BlockView = memo(function BlockView(props: {
       );
     case "notice":
       return <Notice severity={block.item.severity} title={block.item.title} />;
+    case "document-card":
+      return <DocumentCard item={block.item} />;
     case "fold":
       return <FoldBlock block={block} />;
   }

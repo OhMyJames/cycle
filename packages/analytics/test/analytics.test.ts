@@ -447,6 +447,10 @@ describe("the dictionary", () => {
       EVENTS.loop_project_view_opened.safeParse({ view: "console", from: "board" }).success,
     ).toBe(true);
     expect(
+      EVENTS.loop_project_view_opened.safeParse({ view: "documents", from: "sidebar" }).success,
+    ).toBe(true);
+    expect(EVENTS.doc_opened.safeParse({ from: "documents" }).success).toBe(true);
+    expect(
       EVENTS.loop_project_view_opened.safeParse({
         view: "kanban",
         from: "sidebar",

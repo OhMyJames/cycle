@@ -165,6 +165,8 @@ test.skipIf(decision.action === "skip")(
           "dismissBackground",
           "docComment",
           "docRead",
+          "readDocument",
+          "listDocuments",
           "locations",
           "environments",
           "saveEnvironment",

@@ -1064,18 +1064,20 @@ describe("8. Secret redaction & outbound scrubbing (findSecrets, redactSecrets, 
 
 describe("9. Block parsing & DAG validation (parseVerdict, parseReviewVerdict, parseResearch, validateGraphSpecs, parsePlanGraph — CYC-508, CYC-542)", () => {
   test("fenced ```json ... ``` inside <verdict> and <review> parses identically to raw JSON, and non-minor findings override pass/merge", () => {
+    const nonBlankTextArb = (minLength: number, maxLength: number) =>
+      charsFrom(`${ALNUM} _-`, minLength, maxLength).filter((s) => s.trim().length > 0);
     const findingArb = fc.record({
       severity: fc.constantFrom<"blocker" | "major" | "minor">("blocker", "major", "minor"),
       where: charsFrom(`${ALNUM}_./-`, 2, 16),
-      problem: charsFrom(`${ALNUM} _-`, 2, 24),
-      fix: charsFrom(`${ALNUM} _-`, 2, 24),
+      problem: nonBlankTextArb(2, 24),
+      fix: nonBlankTextArb(2, 24),
     });
 
     fc.assert(
       fc.property(
         fc.boolean(),
         fc.constantFrom<"merge" | "reject" | "escalate">("merge", "reject", "escalate"),
-        charsFrom(`${ALNUM} _-`, 3, 24),
+        nonBlankTextArb(3, 24),
         fc.array(findingArb, { maxLength: 4 }),
         fc.constantFrom("```json", "```", "~~~json"),
         (pass, decision, summary, findings, openFence) => {

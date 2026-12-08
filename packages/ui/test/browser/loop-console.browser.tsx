@@ -98,7 +98,7 @@ test("the sidebar lists Console first, and it opens on the Project's Console wit
   const names = Array.from(document.querySelectorAll('[data-slot="project-nav-item"]')).map(
     (b) => b.textContent,
   );
-  expect(names).toEqual(["Console", "Kanban", "Timeline"]);
+  expect(names).toEqual(["Console", "Kanban", "Timeline", "Documents"]);
   await screen.findByRole("region", { name: "Running now" });
   expect(crumbs()).toBe("Cycle/Console");
   expect(screen.getByRole("button", { name: "Console" }).getAttribute("aria-current")).toBe("page");
