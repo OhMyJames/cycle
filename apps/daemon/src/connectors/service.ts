@@ -834,12 +834,20 @@ export class ConnectorService {
         !taken.has(W.WORKTREE_SERVER_NAME) &&
         (await repositoryOf(cwd)),
     );
-    const docs = Boolean(
-      this.#documents &&
+    const docsHost = this.#documents;
+    let docs = Boolean(
+      docsHost &&
         origin?.kind !== "loop" &&
         !taken.has(D.DOCUMENTS_SERVER_NAME) &&
         !entries.some((e) => nameOf(e) === D.DOCUMENTS_SERVER_NAME),
     );
+    if (docs && docsHost?.canExpose) {
+      try {
+        docs = (await docsHost.canExpose(sid, cwd)) && this.#documents === docsHost;
+      } catch {
+        docs = false;
+      }
+    }
     if (entries.length === 0 && !wt && !docs) return [];
     this.#gateway ??= McpGateway.start((s, c, r) => this.#forward(s, c, r));
     this.#sessions.set(sid, { cwd, bridges: new Map(), starting: new Map(), active: true });

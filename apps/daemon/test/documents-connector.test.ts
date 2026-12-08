@@ -653,3 +653,160 @@ test("DocumentProjectResolver treats fetch, HTTP, parse, and missing-credential 
   expect(await noCreds.resolve({ repo })).toBe("cfg.FALLBACK");
   expect(calledWhenUnauth).toBe(false);
 });
+
+test("daemon exposes cycle-documents only when repo matches or config fallback exists, without interrupting unmatched sessions", async () => {
+  const token = "cyc_gw_connector_gate_token";
+  const createdInProjects: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (req) => {
+      const url = new URL(req.url);
+      if (req.headers.get("authorization") !== `Bearer ${token}`) {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      if (url.pathname === "/loop/rpc" && req.method === "POST") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            projects: [
+              {
+                projectKey: "infra.CYC",
+                name: "Cycle",
+                repo: { displayName: "OhMyJames/cycle", forge: "github" },
+              },
+            ],
+          },
+        });
+      }
+      const match = /^\/v1\/projects\/([^/]+)\/documents$/.exec(url.pathname);
+      if (match && req.method === "POST") {
+        const projectKey = decodeURIComponent(match[1] as string);
+        const body = (await req.json()) as {
+          path: string;
+          content: string;
+          contentType: string;
+          sessionId?: string;
+        };
+        createdInProjects.push(projectKey);
+        const id = `doc-${createdInProjects.length}`;
+        const now = new Date().toISOString();
+        return Response.json(
+          {
+            document: {
+              id,
+              projectKey,
+              path: body.path,
+              createdBy: "user-1",
+              createdAt: now,
+              latestVersion: 1,
+            },
+            version: {
+              documentId: id,
+              version: 1,
+              size: Buffer.byteLength(body.content, "utf8"),
+              sha256: "abc",
+              contentType: body.contentType,
+              createdBy: "user-1",
+              sessionId: body.sessionId ?? null,
+              createdAt: now,
+              via: "daemon",
+            },
+          },
+          { status: 201 },
+        );
+      }
+      return Response.json({ error: "not_found" }, { status: 404 });
+    },
+  });
+  try {
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    const matchedRepo = join(dir, "gate-matched");
+    const unmatchedRepo = join(dir, "gate-unmatched");
+    await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
+    await initGitRepoWithRemote(unmatchedRepo, "https://github.com/other/repo.git");
+
+    // Daemon without fallback config: matched repo gets connector, unmatched repo does not.
+    const dataNoFallback = join(dir, "daemon-no-fallback");
+    await mkdir(dataNoFallback, { recursive: true });
+    const fakeNoFallback = fakeAgent({}, { mcpHttp: true });
+    const daemonNoFallback = await Daemon.start({
+      dataDir: dataNoFallback,
+      agents: [fakeNoFallback.definition],
+    });
+    open.push(daemonNoFallback);
+
+    const c1 = await connectClient(daemonNoFallback);
+    await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+
+    await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+    const matchedServer = findDocsServer(fakeNoFallback.log.news[0]);
+    expect(matchedServer).toBeDefined();
+    parseToolJson(
+      await mcpCall(matchedServer as HttpMcpServer, "tools/call", {
+        name: "create_document",
+        arguments: { title: "Matched", content: "# ok" },
+      }),
+    );
+
+    const { sessionId: unmatchedSid } = await c1.agent.request(methods.agent.session.new, {
+      cwd: unmatchedRepo,
+    });
+    expect(findDocsServer(fakeNoFallback.log.news[1])).toBeUndefined();
+    await c1.agent.request(methods.agent.session.resume, {
+      sessionId: unmatchedSid,
+      cwd: unmatchedRepo,
+    });
+    await c1.agent.request(methods.agent.session.prompt, {
+      sessionId: unmatchedSid,
+      prompt: [{ type: "text", text: "hi" }],
+    });
+    await until(() => c1.ended() >= 1, "unmatched session prompt to finish");
+    expect(fakeNoFallback.log.prompts).toEqual(["hi"]);
+
+    // Daemon with fallback config: matched repo beats config, unmatched repo uses config fallback.
+    const dataWithFallback = join(dir, "daemon-with-fallback");
+    await mkdir(dataWithFallback, { recursive: true });
+    const fakeWithFallback = fakeAgent({}, { mcpHttp: true });
+    const daemonWithFallback = await Daemon.start({
+      dataDir: dataWithFallback,
+      agents: [fakeWithFallback.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+    open.push(daemonWithFallback);
+
+    const c2 = await connectClient(daemonWithFallback);
+    await c2.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+
+    await c2.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+    parseToolJson(
+      await mcpCall(findDocsServer(fakeWithFallback.log.news[0]) as HttpMcpServer, "tools/call", {
+        name: "create_document",
+        arguments: { title: "Beats Config", content: "# matched" },
+      }),
+    );
+
+    await c2.agent.request(methods.agent.session.new, { cwd: unmatchedRepo });
+    parseToolJson(
+      await mcpCall(findDocsServer(fakeWithFallback.log.news[1]) as HttpMcpServer, "tools/call", {
+        name: "create_document",
+        arguments: { title: "Uses Fallback", content: "# fallback" },
+      }),
+    );
+
+    expect(createdInProjects).toEqual(["infra.CYC", "infra.CYC", "cfg.FALLBACK"]);
+  } finally {
+    server.stop(true);
+  }
+});

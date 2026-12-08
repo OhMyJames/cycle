@@ -1,4 +1,10 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { methods } from "@agentclientprotocol/sdk/experimental/v2";
+import * as P from "@cycle/protocol";
+import { CloudDocumentStore } from "../src/cloud-document-store.ts";
 import {
   DOCUMENTS_CONNECTOR_ID,
   DOCUMENTS_SERVER_NAME,
@@ -6,12 +12,21 @@ import {
   type DocumentsHost,
   handleDocumentsMcp,
 } from "../src/connectors/documents-mcp.ts";
+import { ConnectorService } from "../src/connectors/service.ts";
+import {
+  type CloudProjectEntry,
+  DocumentProjectResolver,
+} from "../src/documents/project-resolver.ts";
 import {
   DOCUMENT_TITLE_MAX_LENGTH,
   type DocumentStore,
   DocumentStoreError,
 } from "../src/documents/store.ts";
+import { gitEnv } from "../src/git.ts";
+import { Daemon } from "../src/index.ts";
+import { connectClient, until } from "./client.ts";
 import { InMemoryDocumentStore } from "./document-store-fake.ts";
+import { fakeAgent } from "./fake-agent.ts";
 
 type RpcResponse = {
   jsonrpc: string;
@@ -380,4 +395,473 @@ test("connector enforces size cap and ownership on read and update even against 
   expect(hijackedUpdate.result?.isError).toBe(true);
   expect(hijackedUpdate.result?.content?.[0]?.text).toContain("another session");
   expect(updateCalled).toBe(false);
+});
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+});
+
+const initGitRepo = async (repoDir: string, remoteUrl: string) => {
+  await mkdir(repoDir, { recursive: true });
+  const env = gitEnv();
+  const run = async (args: string[]) => {
+    const proc = Bun.spawn(["git", "-C", repoDir, ...args], {
+      stdout: "ignore",
+      stderr: "ignore",
+      env,
+    });
+    expect(await proc.exited).toBe(0);
+  };
+  await run(["init"]);
+  await run(["remote", "add", "origin", remoteUrl]);
+};
+
+type FakeGatewayOpts = {
+  token: string;
+  projects?: CloudProjectEntry[];
+  failProjects?: "http503" | "hang";
+};
+
+const startFakeGateway = (opts: FakeGatewayOpts) => {
+  let projectsFetchCount = 0;
+  let nextDocId = 1;
+  const docs = new Map<
+    string,
+    {
+      id: string;
+      projectKey: string;
+      path: string;
+      versions: Array<{
+        documentId: string;
+        version: number;
+        size: number;
+        sha256: string;
+        contentType: string;
+        createdBy: string;
+        sessionId: string | null;
+        createdAt: string;
+        via: string;
+        content: string;
+      }>;
+    }
+  >();
+  const createdInProjects: string[] = [];
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (req) => {
+      const url = new URL(req.url);
+      if (req.headers.get("authorization") !== `Bearer ${opts.token}`) {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      if (url.pathname === "/loop/rpc" && req.method === "POST") {
+        projectsFetchCount += 1;
+        if (opts.failProjects === "http503") {
+          return new Response(JSON.stringify({ error: "loop_unconfigured" }), { status: 503 });
+        }
+        if (opts.failProjects === "hang") {
+          await new Promise<void>((resolve) => {
+            req.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return new Response(null, { status: 499 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { projects: opts.projects ?? [] },
+        });
+      }
+      const createMatch = /^\/v1\/projects\/([^/]+)\/documents$/.exec(url.pathname);
+      if (createMatch && req.method === "POST") {
+        const projectKey = decodeURIComponent(createMatch[1] as string);
+        const body = (await req.json()) as {
+          path: string;
+          content: string;
+          contentType: string;
+          sessionId?: string;
+          via?: string;
+        };
+        const id = `doc-${nextDocId++}`;
+        const version = {
+          documentId: id,
+          version: 1,
+          size: Buffer.byteLength(body.content, "utf8"),
+          sha256: "deadbeef",
+          contentType: body.contentType,
+          createdBy: "user-1",
+          sessionId: body.sessionId ?? null,
+          createdAt: new Date().toISOString(),
+          via: body.via ?? "daemon",
+          content: body.content,
+        };
+        docs.set(id, { id, projectKey, path: body.path, versions: [version] });
+        createdInProjects.push(projectKey);
+        return Response.json(
+          {
+            document: {
+              id,
+              projectKey,
+              path: body.path,
+              createdBy: "user-1",
+              createdAt: version.createdAt,
+              latestVersion: 1,
+            },
+            version,
+          },
+          { status: 201 },
+        );
+      }
+      const versionsMatch = /^\/v1\/projects\/([^/]+)\/documents\/([^/]+)\/versions$/.exec(
+        url.pathname,
+      );
+      if (versionsMatch && req.method === "POST") {
+        const id = decodeURIComponent(versionsMatch[2] as string);
+        const doc = docs.get(id);
+        if (!doc) return Response.json({ error: "not_found" }, { status: 404 });
+        const body = (await req.json()) as {
+          baseVersion: number;
+          content: string;
+          contentType: string;
+          sessionId?: string;
+          via?: string;
+        };
+        const nextVer = doc.versions.length + 1;
+        const version = {
+          documentId: id,
+          version: nextVer,
+          size: Buffer.byteLength(body.content, "utf8"),
+          sha256: "deadbeef",
+          contentType: body.contentType,
+          createdBy: "user-1",
+          sessionId: body.sessionId ?? null,
+          createdAt: new Date().toISOString(),
+          via: body.via ?? "daemon",
+          content: body.content,
+        };
+        doc.versions.push(version);
+        return Response.json(
+          {
+            document: {
+              id,
+              projectKey: doc.projectKey,
+              path: doc.path,
+              createdBy: "user-1",
+              createdAt: version.createdAt,
+              latestVersion: nextVer,
+            },
+            version,
+          },
+          { status: 201 },
+        );
+      }
+      const itemMatch = /^\/v1\/projects\/([^/]+)\/documents\/([^/]+)$/.exec(url.pathname);
+      if (itemMatch && req.method === "GET") {
+        const id = decodeURIComponent(itemMatch[2] as string);
+        const doc = docs.get(id);
+        if (!doc) return Response.json({ error: "not_found" }, { status: 404 });
+        const version = doc.versions[doc.versions.length - 1];
+        if (!version) return Response.json({ error: "not_found" }, { status: 404 });
+        return Response.json({
+          document: {
+            id,
+            projectKey: doc.projectKey,
+            path: doc.path,
+            createdBy: "user-1",
+            createdAt: version.createdAt,
+            latestVersion: doc.versions.length,
+          },
+          version,
+          encoding: "utf8",
+          content: version.content,
+        });
+      }
+      return Response.json({ error: "not_found" }, { status: 404 });
+    },
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}`,
+    get projectsFetchCount() {
+      return projectsFetchCount;
+    },
+    createdInProjects,
+    stop: () => {
+      server.stop(true);
+    },
+  };
+};
+
+type HttpMcpServer = {
+  type: "http";
+  name: string;
+  url: string;
+  headers: { name: string; value: string }[];
+};
+
+const findDocsServer = (record: Record<string, unknown> | undefined): HttpMcpServer | undefined =>
+  ((record?.mcpServers as HttpMcpServer[] | undefined) ?? []).find(
+    (s) => typeof s === "object" && s !== null && s.name === DOCUMENTS_SERVER_NAME,
+  );
+
+const callHttpMcpTool = async (
+  server: HttpMcpServer,
+  name: string,
+  args: Record<string, unknown>,
+) => {
+  const headers = Object.fromEntries(server.headers.map((h) => [h.name, h.value]));
+  const res = await fetch(server.url, {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as RpcResponse;
+};
+
+test("project list is reused within a session across connector exposure and document tool calls", async () => {
+  const token = "cyc_gw_reuse_token";
+  const gw = startFakeGateway({
+    token,
+    projects: [
+      {
+        projectKey: "infra.CYC",
+        name: "Cycle",
+        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+      },
+    ],
+  });
+  cleanups.push(gw.stop);
+
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-reuse-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const repoDir = join(dataDir, "cycle-repo");
+  await initGitRepo(repoDir, "https://github.com/OhMyJames/cycle.git");
+
+  const fake = fakeAgent({}, { mcpHttp: true });
+  const daemon = await Daemon.start({
+    dataDir,
+    agents: [fake.definition],
+  });
+  cleanups.push(() => daemon.close());
+
+  const c = await connectClient(daemon);
+  await c.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: gw.baseUrl,
+    token,
+    userId: "user-1",
+    label: "desktop",
+  });
+
+  await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  const docsServer = findDocsServer(fake.log.news[0]);
+  expect(docsServer).toBeDefined();
+  expect(gw.projectsFetchCount).toBe(1);
+
+  const first = parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(docsServer as HttpMcpServer, "create_document", {
+      title: "First Doc",
+      content: "# v1",
+    }),
+  );
+  expect(first.version).toBe(1);
+
+  const updated = parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(docsServer as HttpMcpServer, "update_document", {
+      documentId: first.documentId,
+      content: "# v2",
+      baseVersion: 1,
+    }),
+  );
+  expect(updated.version).toBe(2);
+
+  const second = parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(docsServer as HttpMcpServer, "create_document", {
+      title: "Second Doc",
+      content: "# another",
+    }),
+  );
+  expect(second.version).toBe(1);
+  expect(gw.projectsFetchCount).toBe(1);
+  expect(gw.createdInProjects).toEqual(["infra.CYC", "infra.CYC"]);
+});
+
+test("connector is absent without error when neither repo match nor config exists, and session still runs", async () => {
+  const token = "cyc_gw_no_match_token";
+  const gw = startFakeGateway({
+    token,
+    projects: [
+      {
+        projectKey: "infra.CYC",
+        name: "Cycle",
+        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+      },
+    ],
+  });
+  cleanups.push(gw.stop);
+
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-nomatch-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const unmatchedRepo = join(dataDir, "unmatched-repo");
+  await initGitRepo(unmatchedRepo, "https://github.com/other/repo.git");
+
+  const fake = fakeAgent({}, { mcpHttp: true });
+  const daemon = await Daemon.start({
+    dataDir,
+    agents: [fake.definition],
+  });
+  cleanups.push(() => daemon.close());
+
+  const c = await connectClient(daemon);
+  await c.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: gw.baseUrl,
+    token,
+    userId: "user-1",
+    label: "desktop",
+  });
+
+  const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: unmatchedRepo });
+  expect(findDocsServer(fake.log.news[0])).toBeUndefined();
+  expect(gw.projectsFetchCount).toBe(1);
+
+  await c.agent.request(methods.agent.session.resume, { sessionId, cwd: unmatchedRepo });
+  await c.agent.request(methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: "text", text: "hello" }],
+  });
+  await until(() => c.ended() >= 1, "prompt to complete normally");
+  expect(fake.log.prompts).toEqual(["hello"]);
+});
+
+test("project-list fetch failure counts as no-match: falls back to config when set, omits connector when unset, session runs normally", async () => {
+  const token = "cyc_gw_fail_list_token";
+  const gw = startFakeGateway({
+    token,
+    failProjects: "http503",
+  });
+  cleanups.push(gw.stop);
+
+  const dataDirNoCfg = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-fail-nocfg-"));
+  cleanups.push(() => rm(dataDirNoCfg, { recursive: true, force: true }));
+  const repoDir1 = join(dataDirNoCfg, "repo");
+  await initGitRepo(repoDir1, "https://github.com/OhMyJames/cycle.git");
+
+  const fakeNoCfg = fakeAgent({}, { mcpHttp: true });
+  const daemonNoCfg = await Daemon.start({
+    dataDir: dataDirNoCfg,
+    agents: [fakeNoCfg.definition],
+  });
+  cleanups.push(() => daemonNoCfg.close());
+
+  const c1 = await connectClient(daemonNoCfg);
+  await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: gw.baseUrl,
+    token,
+    userId: "user-1",
+    label: "desktop",
+  });
+
+  const { sessionId } = await c1.agent.request(methods.agent.session.new, { cwd: repoDir1 });
+  expect(findDocsServer(fakeNoCfg.log.news[0])).toBeUndefined();
+  await c1.agent.request(methods.agent.session.resume, { sessionId, cwd: repoDir1 });
+  await c1.agent.request(methods.agent.session.prompt, {
+    sessionId,
+    prompt: [{ type: "text", text: "still works" }],
+  });
+  await until(
+    () => c1.ended() >= 1,
+    "prompt to complete normally after project-list fetch failure",
+  );
+  expect(fakeNoCfg.log.prompts).toEqual(["still works"]);
+
+  const dataDirWithCfg = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-fail-cfg-"));
+  cleanups.push(() => rm(dataDirWithCfg, { recursive: true, force: true }));
+  const repoDir2 = join(dataDirWithCfg, "repo");
+  await initGitRepo(repoDir2, "https://github.com/OhMyJames/cycle.git");
+
+  const fakeWithCfg = fakeAgent({}, { mcpHttp: true });
+  const daemonWithCfg = await Daemon.start({
+    dataDir: dataDirWithCfg,
+    agents: [fakeWithCfg.definition],
+    documentProjectKey: "cfg.FALLBACK",
+  });
+  cleanups.push(() => daemonWithCfg.close());
+
+  const c2 = await connectClient(daemonWithCfg);
+  await c2.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: gw.baseUrl,
+    token,
+    userId: "user-1",
+    label: "desktop",
+  });
+
+  await c2.agent.request(methods.agent.session.new, { cwd: repoDir2 });
+  const fallbackServer = findDocsServer(fakeWithCfg.log.news[0]);
+  expect(fallbackServer).toBeDefined();
+
+  const created = parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(fallbackServer as HttpMcpServer, "create_document", {
+      title: "Fallback Doc",
+      content: "# ok",
+    }),
+  );
+  expect(created.version).toBe(1);
+  expect(gw.createdInProjects).toEqual(["cfg.FALLBACK"]);
+});
+
+test("ConnectorService gates documents exposure asynchronously, bounds slow gateway by timeout, and swallows canExpose errors", async () => {
+  const token = "cyc_gw_slow_token";
+  const gw = startFakeGateway({
+    token,
+    failProjects: "hang",
+  });
+  cleanups.push(gw.stop);
+
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-slow-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const repoDir = join(dataDir, "repo");
+  await initGitRepo(repoDir, "https://github.com/OhMyJames/cycle.git");
+
+  const resolver = new DocumentProjectResolver({
+    baseUrl: gw.baseUrl,
+    getToken: () => token,
+    timeoutMs: 60,
+  });
+  const store = new CloudDocumentStore({
+    baseUrl: gw.baseUrl,
+    getToken: () => token,
+    projectResolver: resolver,
+  });
+
+  const service = await ConnectorService.load(dataDir);
+  cleanups.push(() => service.close());
+
+  service.useDocuments({
+    store,
+    canExpose: async (_sid, cwd) => (await resolver.resolve({ cwd })) !== undefined,
+  });
+
+  const startedAt = Date.now();
+  const servers = await service.serversFor("sess-slow", repoDir, new Set());
+  const elapsedMs = Date.now() - startedAt;
+  expect(servers).toEqual([]);
+  expect(elapsedMs).toBeLessThan(2_000);
+
+  service.useDocuments({
+    store,
+    canExpose: async () => {
+      throw new Error("boom");
+    },
+  });
+  const afterThrow = await service.serversFor("sess-err", repoDir, new Set());
+  expect(afterThrow).toEqual([]);
 });

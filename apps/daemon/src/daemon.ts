@@ -253,6 +253,8 @@ export class Daemon {
         const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {
           store: cloudStore,
           onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
+          canExpose: async (_sessionId, cwd) =>
+            (await projectResolver.resolve({ cwd })) !== undefined,
         };
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
           connectors.useDocuments(cred ? cloudHost : undefined);
