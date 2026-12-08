@@ -16,6 +16,7 @@ import { ConnectorService } from "./connectors/service.ts";
 import { blobsDir } from "./data-dir.ts";
 import { AgentDefaults, CycleDb, commandsKey, isCommandsData, SqliteLogStore } from "./db.ts";
 import { Docs } from "./docs.ts";
+import { DocumentProjectResolver } from "./documents/project-resolver.ts";
 import type { DocumentStore } from "./documents/store.ts";
 import { commandVariables } from "./environment.ts";
 import * as err from "./errors.ts";
@@ -236,10 +237,18 @@ export class Daemon {
           onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
         });
       } else {
+        const getBaseUrl = () => this.#gateway.readCredential().then((c) => c?.baseUrl);
+        const getToken = () => this.#gateway.readCredential().then((c) => c?.token);
+        const projectResolver = new DocumentProjectResolver({
+          baseUrl: getBaseUrl,
+          getToken,
+          ...(opts.documentProjectKey ? { fallbackProjectKey: opts.documentProjectKey } : {}),
+        });
         const cloudStore = new CloudDocumentStore({
-          baseUrl: () => this.#gateway.readCredential().then((c) => c?.baseUrl),
-          getToken: () => this.#gateway.readCredential().then((c) => c?.token),
-          ...(opts.documentProjectKey ? { projectKey: opts.documentProjectKey } : {}),
+          baseUrl: getBaseUrl,
+          getToken,
+          projectResolver,
+          resolveSessionCwd: (sessionId) => this.#index.get(sessionId)?.cwd,
         });
         const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {
           store: cloudStore,
@@ -249,7 +258,10 @@ export class Daemon {
           connectors.useDocuments(cred ? cloudHost : undefined);
         };
         syncCloudDocs(initialGatewayCredential);
-        this.#unsubGatewayDocs = gateway.onChange((_ev, next) => syncCloudDocs(next));
+        this.#unsubGatewayDocs = gateway.onChange((_ev, next) => {
+          projectResolver.clearCache();
+          syncCloudDocs(next);
+        });
       }
     }
     modelProviders.onChange(() => this.#clients.broadcast(P.NOTIFICATIONS.providersChanged, {}));

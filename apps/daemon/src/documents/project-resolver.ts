@@ -1,7 +1,7 @@
-import { LOOP_API_PROJECTS_LIST, LoopProjectsListResultSchema } from "@cycle/protocol/loop";
 import { repositoryOf, runGit } from "../git.ts";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+const PROJECTS_LIST_METHOD = "loop/projects/list";
 const ALLOWED_URL_PROTOCOLS = new Set(["https:", "http:", "ssh:", "git:"]);
 const SCP_SSH_RE = /^(?:[^@/\s]+@)?([A-Za-z0-9][A-Za-z0-9.-]+):(.+)$/;
 
@@ -176,40 +176,49 @@ const normalizeGatewayBaseUrl = (raw: string): string | undefined => {
   }
 };
 
+const parseProjectEntry = (raw: unknown): CloudProjectEntry | undefined => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const item = raw as Record<string, unknown>;
+  if (typeof item.projectKey !== "string" || item.projectKey.length === 0) return undefined;
+  if (typeof item.name !== "string" || item.name.length === 0) return undefined;
+  if (typeof item.repo !== "object" || item.repo === null || Array.isArray(item.repo)) {
+    return undefined;
+  }
+  const repo = item.repo as Record<string, unknown>;
+  if (typeof repo.displayName !== "string" || repo.displayName.length === 0) return undefined;
+  if (repo.forge !== "github" && repo.forge !== "gitlab") return undefined;
+  const rawUrl = repo.url;
+  return {
+    projectKey: item.projectKey,
+    name: item.name,
+    repo: {
+      displayName: repo.displayName,
+      forge: repo.forge,
+      ...(typeof rawUrl === "string" && rawUrl.trim().length > 0 ? { url: rawUrl.trim() } : {}),
+    },
+  };
+};
+
 const parseProjectsRpcResponse = (raw: unknown): CloudProjectEntry[] => {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return [];
   const envelope = raw as Record<string, unknown>;
   if (envelope.error !== undefined) return [];
-  const parsed = LoopProjectsListResultSchema.safeParse(envelope.result);
-  if (!parsed.success) return [];
-
-  const rawProjects =
-    typeof envelope.result === "object" &&
-    envelope.result !== null &&
-    Array.isArray((envelope.result as Record<string, unknown>).projects)
-      ? ((envelope.result as Record<string, unknown>).projects as unknown[])
-      : [];
-
-  return parsed.data.projects.map((p, index) => {
-    const rawItem = rawProjects[index];
-    const rawRepo =
-      typeof rawItem === "object" && rawItem !== null
-        ? (rawItem as Record<string, unknown>).repo
-        : undefined;
-    const rawUrl =
-      typeof rawRepo === "object" && rawRepo !== null
-        ? (rawRepo as Record<string, unknown>).url
-        : undefined;
-    return {
-      projectKey: p.projectKey,
-      name: p.name,
-      repo: {
-        displayName: p.repo.displayName,
-        forge: p.repo.forge,
-        ...(typeof rawUrl === "string" && rawUrl.trim().length > 0 ? { url: rawUrl.trim() } : {}),
-      },
-    };
-  });
+  if (
+    typeof envelope.result !== "object" ||
+    envelope.result === null ||
+    Array.isArray(envelope.result)
+  ) {
+    return [];
+  }
+  const rawProjects = (envelope.result as Record<string, unknown>).projects;
+  if (!Array.isArray(rawProjects)) return [];
+  const entries: CloudProjectEntry[] = [];
+  for (const item of rawProjects) {
+    const parsed = parseProjectEntry(item);
+    if (!parsed) return [];
+    entries.push(parsed);
+  }
+  return entries;
 };
 
 export class DocumentProjectResolver {
@@ -312,7 +321,7 @@ export class DocumentProjectResolver {
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
-          method: LOOP_API_PROJECTS_LIST,
+          method: PROJECTS_LIST_METHOD,
         }),
         signal: AbortSignal.timeout(this.#timeoutMs),
       });

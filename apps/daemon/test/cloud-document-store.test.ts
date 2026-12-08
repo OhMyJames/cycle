@@ -1,18 +1,24 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import * as P from "@cycle/protocol";
+import { LOOP_API_PROJECTS_LIST } from "@cycle/protocol/loop";
 import { CloudDocumentStore } from "../src/cloud-document-store.ts";
 import { loadConfig } from "../src/config.ts";
 import { DOCUMENTS_SERVER_NAME } from "../src/connectors/documents-mcp.ts";
+import {
+  type CloudProjectEntry,
+  DocumentProjectResolver,
+} from "../src/documents/project-resolver.ts";
 import {
   DEFAULT_DOCUMENT_MAX_BYTES,
   DocumentStoreError,
   type DocumentStoreErrorCode,
 } from "../src/documents/store.ts";
+import { gitEnv } from "../src/git.ts";
 import { Daemon } from "../src/index.ts";
 import { connectClient } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
@@ -49,6 +55,8 @@ type RecordedRequest = {
 type FakeGatewayOptions = {
   token?: string;
   projectKey?: string;
+  projectKeys?: string[];
+  projects?: CloudProjectEntry[];
   basePath?: string;
   onRequest?: (req: Request, url: URL) => Response | undefined;
 };
@@ -68,7 +76,16 @@ const json = (status: number, body: unknown): Response =>
 
 const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeGateway> => {
   const expectedToken = options.token ?? "cyc_gw_secret_token_do_not_leak";
-  const expectedProjectKey = options.projectKey ?? "cycle";
+  const allowedProjects = new Set<string>(
+    options.projectKeys ?? [
+      ...(options.projectKey !== undefined
+        ? [options.projectKey]
+        : options.projects === undefined
+          ? ["cycle"]
+          : []),
+      ...(options.projects?.map((p) => p.projectKey) ?? []),
+    ],
+  );
   const basePath = (options.basePath ?? "").replace(/\/+$/, "");
   const tempDir = await mkdtemp(join(tmpdir(), "cycle-cloud-doc-test-"));
   const requests: RecordedRequest[] = [];
@@ -115,10 +132,26 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
       const routePath = stripBase(url.pathname);
       if (routePath === null) return json(404, { error: "not_found" });
 
+      if (routePath === "/loop/rpc" && req.method === "POST" && options.projects !== undefined) {
+        const rpc = JSON.parse(bodyText) as { id?: unknown; method?: unknown };
+        if (rpc.method === LOOP_API_PROJECTS_LIST) {
+          return json(200, {
+            jsonrpc: "2.0",
+            id: rpc.id ?? 1,
+            result: { projects: options.projects },
+          });
+        }
+        return json(200, {
+          jsonrpc: "2.0",
+          id: rpc.id ?? 1,
+          error: { code: -32601, message: "Method not found" },
+        });
+      }
+
       const collectionMatch = /^\/v1\/projects\/([^/]+)\/documents$/.exec(routePath);
       if (collectionMatch && req.method === "POST") {
         const projectKey = decodeURIComponent(collectionMatch[1] ?? "");
-        if (projectKey !== expectedProjectKey) return json(404, { error: "not_found" });
+        if (!allowedProjects.has(projectKey)) return json(404, { error: "not_found" });
         const body = JSON.parse(bodyText) as {
           path: string;
           content: string;
@@ -162,9 +195,11 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
       if (itemMatch && req.method === "GET") {
         const projectKey = decodeURIComponent(itemMatch[1] ?? "");
         const documentId = decodeURIComponent(itemMatch[2] ?? "");
-        if (projectKey !== expectedProjectKey) return json(404, { error: "not_found" });
+        if (!allowedProjects.has(projectKey)) return json(404, { error: "not_found" });
         const entry = docs.get(documentId);
-        if (!entry) return json(404, { error: "not_found" });
+        if (!entry || entry.record.projectKey !== projectKey) {
+          return json(404, { error: "not_found" });
+        }
         const rawVer = url.searchParams.get("version");
         const targetVersion = rawVer === null ? entry.record.latestVersion : Number(rawVer);
         const found = entry.versions.find((v) => v.meta.version === targetVersion);
@@ -183,9 +218,11 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
       if (versionsMatch) {
         const projectKey = decodeURIComponent(versionsMatch[1] ?? "");
         const documentId = decodeURIComponent(versionsMatch[2] ?? "");
-        if (projectKey !== expectedProjectKey) return json(404, { error: "not_found" });
+        if (!allowedProjects.has(projectKey)) return json(404, { error: "not_found" });
         const entry = docs.get(documentId);
-        if (!entry) return json(404, { error: "not_found" });
+        if (!entry || entry.record.projectKey !== projectKey) {
+          return json(404, { error: "not_found" });
+        }
 
         if (req.method === "GET") {
           return json(200, { versions: entry.versions.map((v) => v.meta) });
@@ -252,6 +289,23 @@ const captureError = async (run: () => Promise<unknown>): Promise<DocumentStoreE
 
 const errorCode = async (run: () => Promise<unknown>): Promise<DocumentStoreErrorCode> =>
   (await captureError(run)).code;
+
+const initGitRepoWithRemote = async (repoDir: string, remoteUrl?: string) => {
+  await mkdir(repoDir, { recursive: true });
+  const env = gitEnv();
+  const run = async (args: string[]) => {
+    const proc = Bun.spawn(["git", "-C", repoDir, ...args], {
+      stdout: "ignore",
+      stderr: "ignore",
+      env,
+    });
+    expect(await proc.exited).toBe(0);
+  };
+  await run(["init"]);
+  if (remoteUrl !== undefined) {
+    await run(["remote", "add", "origin", remoteUrl]);
+  }
+};
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -715,6 +769,220 @@ describe("CloudDocumentStore", () => {
       createdBySessionId: "sess-owner",
     });
   });
+
+  test("resolves project per session via projectResolver, beats fallback config, falls back on no match, and caches project list", async () => {
+    const token = "cyc_gw_resolver_token";
+    const projects: CloudProjectEntry[] = [
+      {
+        projectKey: "proj.A",
+        name: "Project A",
+        repo: { displayName: "org/repo-a", forge: "github" },
+      },
+      {
+        projectKey: "proj.B",
+        name: "Project B",
+        repo: { displayName: "org/repo-b", forge: "github" },
+      },
+    ];
+    const gw = await startFakeGateway({
+      token,
+      projectKey: "cfg.FALLBACK",
+      projects,
+    });
+    cleanups.push(gw.stop);
+
+    const repoA = join(gw.tempDir, "repo-a");
+    const repoB = join(gw.tempDir, "repo-b");
+    const repoOther = join(gw.tempDir, "repo-other");
+    await initGitRepoWithRemote(repoA, "https://github.com/org/repo-a.git");
+    await initGitRepoWithRemote(repoB, "git@github.com:org/repo-b.git");
+    await initGitRepoWithRemote(repoOther, "https://github.com/org/unmatched.git");
+
+    const resolver = new DocumentProjectResolver({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      fallbackProjectKey: "cfg.FALLBACK",
+    });
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      projectResolver: resolver,
+    });
+
+    const docA = await store.create({
+      sessionId: "sess-a",
+      cwd: repoA,
+      title: "Doc A",
+      content: "body A v1",
+    });
+    const docB = await store.create({
+      sessionId: "sess-b",
+      cwd: repoB,
+      title: "Doc B",
+      content: "body B v1",
+    });
+    const docOther = await store.create({
+      sessionId: "sess-other",
+      cwd: repoOther,
+      title: "Doc Fallback",
+      content: "fallback v1",
+    });
+
+    await store.update({
+      sessionId: "sess-a",
+      cwd: repoA,
+      documentId: docA.documentId,
+      content: "body A v2",
+      baseVersion: 1,
+    });
+    const readA = await store.read({
+      sessionId: "sess-a",
+      cwd: repoA,
+      documentId: docA.documentId,
+    });
+    expect(readA.content).toBe("body A v2");
+
+    const readB = await store.read({
+      sessionId: "sess-b",
+      cwd: repoB,
+      documentId: docB.documentId,
+    });
+    expect(readB.content).toBe("body B v1");
+
+    const readOther = await store.read({
+      sessionId: "sess-other",
+      cwd: repoOther,
+      documentId: docOther.documentId,
+    });
+    expect(readOther.content).toBe("fallback v1");
+
+    const rpcReqs = gw.requests.filter((r) => r.pathname === "/loop/rpc");
+    expect(rpcReqs).toHaveLength(1);
+
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/proj.A/documents",
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.some(
+        (r) =>
+          r.method === "POST" &&
+          r.pathname === `/v1/projects/proj.A/documents/${docA.documentId}/versions`,
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/proj.B/documents",
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/cfg.FALLBACK/documents",
+      ),
+    ).toBe(true);
+
+    // listVersions for a created document uses its resolved project even without sessionId/cwd.
+    const versionsA = await store.listVersions(docA.documentId);
+    expect(versionsA.map((v) => v.version)).toEqual([1, 2]);
+  });
+
+  test("keeps resolved project stable within a session on update and read even if resolver later fails", async () => {
+    const token = "cyc_gw_stable_token";
+    let failRpc = false;
+    const gw = await startFakeGateway({
+      token,
+      projects: [
+        {
+          projectKey: "proj.STABLE",
+          name: "Stable",
+          repo: { displayName: "org/stable", forge: "github" },
+        },
+      ],
+      onRequest: (_req, url) => {
+        if (failRpc && url.pathname === "/loop/rpc") {
+          return json(503, { error: "loop_unavailable" });
+        }
+        return undefined;
+      },
+    });
+    cleanups.push(gw.stop);
+
+    const repoDir = join(gw.tempDir, "stable-repo");
+    await initGitRepoWithRemote(repoDir, "https://github.com/org/stable.git");
+
+    const resolver = new DocumentProjectResolver({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+    });
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      projectResolver: resolver,
+    });
+
+    const v1 = await store.create({
+      sessionId: "sess-stable",
+      cwd: repoDir,
+      title: "Spec",
+      content: "v1",
+    });
+
+    // Simulate resolver cache invalidation + transient RPC outage mid-session.
+    failRpc = true;
+    resolver.clearCache();
+
+    const v2 = await store.update({
+      sessionId: "sess-stable",
+      cwd: repoDir,
+      documentId: v1.documentId,
+      content: "v2",
+      baseVersion: 1,
+    });
+    expect(v2.version).toBe(2);
+
+    const readBack = await store.read({
+      sessionId: "sess-stable",
+      cwd: repoDir,
+      documentId: v1.documentId,
+    });
+    expect(readBack.content).toBe("v2");
+  });
+
+  test("throws unavailable without calling documents API when resolver finds no match and no fallback exists", async () => {
+    const token = "cyc_gw_nomatch_token";
+    const gw = await startFakeGateway({
+      token,
+      projects: [
+        {
+          projectKey: "proj.OTHER",
+          name: "Other",
+          repo: { displayName: "org/other", forge: "github" },
+        },
+      ],
+    });
+    cleanups.push(gw.stop);
+
+    const repoDir = join(gw.tempDir, "unmatched-repo");
+    await initGitRepoWithRemote(repoDir, "https://github.com/org/none.git");
+
+    const resolver = new DocumentProjectResolver({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+    });
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      projectResolver: resolver,
+    });
+
+    const err = await captureError(() =>
+      store.create({ sessionId: "sess-none", cwd: repoDir, title: "T", content: "c" }),
+    );
+    expect(err.code).toBe("unavailable");
+    expect(gw.requests.filter((r) => r.pathname === "/loop/rpc")).toHaveLength(1);
+    expect(gw.requests.filter((r) => r.pathname.includes("/documents"))).toHaveLength(0);
+  });
 });
 
 type HttpMcpServer = {
@@ -986,5 +1254,102 @@ describe("Daemon cloud document store registration", () => {
     expect(caps?.documents).toBe(true);
     await c2.agent.request(methods.agent.session.new, { cwd: dataDir });
     expect(findDocsServer(fake2.log.news[0])).toBeDefined();
+  });
+
+  test("routes session documents to repo-matched project over configured fallback and falls back for unmatched repos", async () => {
+    const token = "cyc_gw_daemon_repo_match_token";
+    const gw = await startFakeGateway({
+      token,
+      projectKey: "cfg.FALLBACK",
+      projects: [
+        {
+          projectKey: "infra.CYC",
+          name: "Cycle",
+          repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        },
+      ],
+    });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-repo-docs-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const matchedRepo = join(dataDir, "cycle-repo");
+    const unmatchedRepo = join(dataDir, "other-repo");
+    await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
+    await initGitRepoWithRemote(unmatchedRepo, "https://github.com/other/repo.git");
+
+    const fake = fakeAgent({}, { mcpHttp: true });
+    const daemon = await Daemon.start({
+      dataDir,
+      agents: [fake.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+    cleanups.push(() => daemon.close());
+
+    const c1 = await connectClient(daemon);
+    await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl: gw.baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+
+    await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+    const matchedDocsServer = findDocsServer(fake.log.news[0]) as HttpMcpServer;
+    expect(matchedDocsServer).toBeDefined();
+
+    const createdMatched = await callMcpTool(matchedDocsServer, "create_document", {
+      title: "Matched Plan",
+      content: "# Matched v1",
+    });
+    expect(createdMatched.isError).toBe(false);
+    const matchedDoc = JSON.parse(createdMatched.text) as { documentId: string; version: number };
+
+    const updatedMatched = await callMcpTool(matchedDocsServer, "update_document", {
+      documentId: matchedDoc.documentId,
+      content: "# Matched v2",
+      baseVersion: 1,
+    });
+    expect(updatedMatched.isError).toBe(false);
+
+    const readMatched = await callMcpTool(matchedDocsServer, "read_document", {
+      documentId: matchedDoc.documentId,
+    });
+    expect(readMatched.isError).toBe(false);
+    expect(JSON.parse(readMatched.text)).toEqual({
+      title: "Matched Plan",
+      version: 2,
+      content: "# Matched v2",
+    });
+
+    await c1.agent.request(methods.agent.session.new, { cwd: unmatchedRepo });
+    const fallbackDocsServer = findDocsServer(fake.log.news[1]) as HttpMcpServer;
+    expect(fallbackDocsServer).toBeDefined();
+
+    const createdFallback = await callMcpTool(fallbackDocsServer, "create_document", {
+      title: "Fallback Plan",
+      content: "# Fallback v1",
+    });
+    expect(createdFallback.isError).toBe(false);
+
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/infra.CYC/documents",
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.some(
+        (r) =>
+          r.method === "POST" &&
+          r.pathname === `/v1/projects/infra.CYC/documents/${matchedDoc.documentId}/versions`,
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/cfg.FALLBACK/documents",
+      ),
+    ).toBe(true);
+    expect(gw.requests.filter((r) => r.pathname === "/loop/rpc")).toHaveLength(1);
   });
 });

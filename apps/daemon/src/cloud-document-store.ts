@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import type { DocumentProjectResolver } from "./documents/project-resolver.ts";
 import {
   type CreateDocumentInput,
   DEFAULT_DOCUMENT_MAX_BYTES,
@@ -74,6 +75,8 @@ export type CloudDocumentStoreOptions = {
   baseUrl: string | (() => string | undefined | Promise<string | undefined>);
   getToken: () => string | undefined | Promise<string | undefined>;
   projectKey?: string | (() => string | undefined | Promise<string | undefined>);
+  projectResolver?: Pick<DocumentProjectResolver, "resolve">;
+  resolveSessionCwd?: (sessionId: string) => string | undefined;
   maxContentBytes?: number;
   timeoutMs?: number;
   fetch?: typeof fetch;
@@ -187,22 +190,29 @@ export class CloudDocumentStore implements DocumentStore {
   readonly #baseUrl: CloudDocumentStoreOptions["baseUrl"];
   readonly #getToken: CloudDocumentStoreOptions["getToken"];
   readonly #projectKey: CloudDocumentStoreOptions["projectKey"];
+  readonly #projectResolver: CloudDocumentStoreOptions["projectResolver"];
+  readonly #resolveSessionCwd: CloudDocumentStoreOptions["resolveSessionCwd"];
   readonly #timeoutMs: number;
   readonly #fetch: typeof fetch;
   readonly #metaCache = new Map<string, CachedDocMeta>();
+  readonly #sessionProjects = new Map<string, string>();
+  readonly #docProjects = new Map<string, string>();
 
   constructor(options: CloudDocumentStoreOptions) {
     this.maxContentBytes = options.maxContentBytes ?? DEFAULT_DOCUMENT_MAX_BYTES;
     this.#baseUrl = options.baseUrl;
     this.#getToken = options.getToken;
     this.#projectKey = options.projectKey;
+    this.#projectResolver = options.projectResolver;
+    this.#resolveSessionCwd = options.resolveSessionCwd;
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#fetch = options.fetch ?? globalThis.fetch;
   }
 
   async create(input: CreateDocumentInput): Promise<DocumentSummary> {
     this.#assertSize(input.content);
-    const projectKey = await this.#resolveProjectKey();
+    await this.#resolveConnection();
+    const projectKey = await this.#resolveProjectKey(input.sessionId, input.cwd);
     const path = GATEWAY_DOCS_API.collectionPath(projectKey);
 
     for (let attempt = 0; attempt <= MAX_CREATE_COLLISION_RETRIES; attempt++) {
@@ -232,6 +242,7 @@ export class CloudDocumentStore implements DocumentStore {
           "Cloud document service returned an invalid create response",
         );
       }
+      this.#docProjects.set(data.document.id, projectKey);
       this.#metaCache.set(this.#cacheKey(res.baseUrl, projectKey, data.document.id), {
         title: input.title,
         createdBySessionId: input.sessionId,
@@ -248,8 +259,8 @@ export class CloudDocumentStore implements DocumentStore {
 
   async update(input: UpdateDocumentInput): Promise<DocumentSummary> {
     this.#assertSize(input.content);
-    const projectKey = await this.#resolveProjectKey();
     const { baseUrl } = await this.#resolveConnection();
+    const projectKey = await this.#resolveProjectKey(input.sessionId, input.cwd);
     const createdBySessionId = await this.#resolveCreatedBySessionId(
       baseUrl,
       projectKey,
@@ -277,6 +288,7 @@ export class CloudDocumentStore implements DocumentStore {
         "Cloud document service returned an invalid update response",
       );
     }
+    this.#docProjects.set(data.document.id, projectKey);
     const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
     const title = this.#metaCache.get(key)?.title ?? titleFromPath(data.document.path);
     if (!this.#metaCache.has(key)) {
@@ -296,7 +308,8 @@ export class CloudDocumentStore implements DocumentStore {
         `Document ${input.documentId} has no version ${input.version}`,
       );
     }
-    const projectKey = await this.#resolveProjectKey();
+    await this.#resolveConnection();
+    const projectKey = await this.#resolveProjectKey(input.sessionId, input.cwd);
     const query = new URLSearchParams({ encoding: GATEWAY_DOCS_API.encoding });
     if (input.version !== undefined) query.set("version", String(input.version));
     const path = `${GATEWAY_DOCS_API.itemPath(projectKey, input.documentId)}?${query.toString()}`;
@@ -316,6 +329,7 @@ export class CloudDocumentStore implements DocumentStore {
       data.encoding === "base64"
         ? Buffer.from(data.content, "base64").toString("utf8")
         : data.content;
+    this.#docProjects.set(data.document.id, projectKey);
     const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
     const cached = this.#metaCache.get(key);
     const title = cached?.title ?? titleFromPath(data.document.path);
@@ -345,8 +359,16 @@ export class CloudDocumentStore implements DocumentStore {
     };
   }
 
-  async listVersions(documentId: string): Promise<CloudDocumentVersion[]> {
-    const projectKey = await this.#resolveProjectKey();
+  async listVersions(
+    documentId: string,
+    options?: { sessionId?: string; cwd?: string },
+  ): Promise<CloudDocumentVersion[]> {
+    await this.#resolveConnection();
+    const projectKey = await this.#resolveProjectKey(options?.sessionId, options?.cwd, documentId);
+    return this.#fetchVersions(projectKey, documentId);
+  }
+
+  async #fetchVersions(projectKey: string, documentId: string): Promise<CloudDocumentVersion[]> {
     const path = GATEWAY_DOCS_API.versionsPath(projectKey, documentId);
     const res = await this.#send("GET", path);
     const data = await this.#expectJson<GatewayVersionsResponse>(res);
@@ -384,22 +406,50 @@ export class CloudDocumentStore implements DocumentStore {
     if (knownVersion && knownVersion.version === 1) {
       return knownVersion.sessionId ?? "";
     }
-    const versions = await this.listVersions(documentId);
+    const versions = await this.#fetchVersions(projectKey, documentId);
     const v1 = versions.find((v) => v.version === 1);
     return v1?.sessionId ?? "";
   }
 
-  async #resolveProjectKey(): Promise<string> {
-    const raw =
-      typeof this.#projectKey === "function" ? await this.#projectKey() : this.#projectKey;
-    const trimmed = raw?.trim();
-    if (!trimmed) {
+  async #resolveProjectKey(sessionId?: string, cwd?: string, documentId?: string): Promise<string> {
+    if (sessionId !== undefined) {
+      const cached = this.#sessionProjects.get(sessionId);
+      if (cached !== undefined) return cached;
+    } else if (documentId !== undefined) {
+      const cached = this.#docProjects.get(documentId);
+      if (cached !== undefined) return cached;
+    }
+
+    const effectiveCwd =
+      cwd ?? (sessionId !== undefined ? this.#resolveSessionCwd?.(sessionId) : undefined);
+
+    let resolved: string | undefined;
+    if (this.#projectResolver) {
+      const candidate = await this.#projectResolver.resolve(
+        effectiveCwd !== undefined ? { cwd: effectiveCwd } : {},
+      );
+      const trimmed = candidate?.trim();
+      if (trimmed) resolved = trimmed;
+    }
+
+    if (!resolved && this.#projectKey !== undefined) {
+      const raw =
+        typeof this.#projectKey === "function" ? await this.#projectKey() : this.#projectKey;
+      const trimmed = raw?.trim();
+      if (trimmed) resolved = trimmed;
+    }
+
+    if (!resolved) {
       throw new DocumentStoreError(
         "unavailable",
-        "Cloud document project is not configured; set documents.projectKey in daemon config",
+        "Cloud document project is not configured; match a repository project or set documents.projectKey in daemon config",
       );
     }
-    return trimmed;
+
+    if (sessionId !== undefined) {
+      this.#sessionProjects.set(sessionId, resolved);
+    }
+    return resolved;
   }
 
   async #resolveConnection(): Promise<{ baseUrl: string; token: string }> {
