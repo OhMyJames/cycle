@@ -61,9 +61,13 @@ export type BlankConversation = {
   authRequired?: { agentId: string; agentName: string };
 };
 
-export type DocRequest =
-  | { n: number; source?: "file"; locationId: string; sessionId: string; path: string }
-  | { n: number; source: "stored"; locationId: string; documentId: string; version?: number };
+export type DocRequest = {
+  n: number;
+  source: "stored";
+  locationId: string;
+  documentId: string;
+  version?: number;
+};
 
 export type SessionView = {
   locationId: string;

@@ -12,21 +12,14 @@ import {
   useRef,
   useState,
 } from "react";
-import type {
-  AccountStatus,
-  DocAnchor,
-  DocIntent,
-  DocRead,
-  DocThread,
-  DocumentReadResult,
-} from "../api.ts";
+import type { AccountStatus, DocAnchor, DocIntent, DocThread, DocumentReadResult } from "../api.ts";
 import { alignText } from "../doc/align.ts";
 import { anchorOf, rangeOf, type SelectionRefusal } from "../doc/selection.ts";
 import { byPlace } from "../doc/sort.ts";
 import { type DocStage, stageOf } from "../doc/stage.ts";
 import type { Translator } from "../i18n.ts";
 import type { Item } from "../model/index.ts";
-import { docKey, storedDocKey, viewKey } from "../store/state.ts";
+import { storedDocKey, viewKey } from "../store/state.ts";
 import { DocMarkdown } from "./doc-markdown.tsx";
 import { useI18n } from "./i18n.tsx";
 import { CheckIcon, ChevronDownIcon, ChevronLeftIcon } from "./icons.tsx";
@@ -42,11 +35,6 @@ const ESCAPE_KEY = "Esc";
 
 const SETTLE_MS = 250;
 
-type Load =
-  | { state: "loading" }
-  | { state: "ok"; doc: DocRead }
-  | { state: "error"; reason: string | undefined; detail: string };
-
 const refusalOf = (error: unknown): { reason: string | undefined; detail: string } => {
   const message = error instanceof Error ? error.message : String(error);
   const found = /^\[(\w+)\] ([\s\S]*)$/.exec(message);
@@ -55,12 +43,16 @@ const refusalOf = (error: unknown): { reason: string | undefined; detail: string
     : { reason: found[1], detail: found[2] ?? "" };
 };
 
-export type StoredDocCommentDisabledReason = "signed_out" | "store_unavailable";
+export type StoredDocCommentDisabledReason =
+  | "signed_out"
+  | "store_unavailable"
+  | "historical_version";
 
 export const storedDocCommentAvailability = (input: {
   accountState: AccountStatus["state"] | undefined;
   locationConnected: boolean;
   docsSupported: boolean;
+  isHistoricalVersion?: boolean | undefined;
   threadLoadReason?: string | undefined;
 }): StoredDocCommentDisabledReason | undefined => {
   if (
@@ -79,6 +71,9 @@ export const storedDocCommentAvailability = (input: {
   ) {
     return "store_unavailable";
   }
+  if (input.isHistoricalVersion === true) {
+    return "historical_version";
+  }
   return undefined;
 };
 
@@ -95,6 +90,8 @@ export const commentErrorMessage = (error: unknown, translator: Translator): str
       return t("docs.commentForbidden");
     case "no_session":
       return t("docs.commentNoSession");
+    case "unsupported":
+      return t("docs.commentUnsupported");
     case "stale":
       return t("docs.stale");
     default:
@@ -133,11 +130,6 @@ type Draft = {
 const placeOf = (draft: Draft): CSSProperties =>
   ({ "--doc-x": `${draft.x}px`, "--doc-y": `${draft.y}px` }) as CSSProperties;
 
-const titleOf = (doc: DocRead): string => {
-  const heading = /^#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/m.exec(doc.text)?.[1];
-  return heading ?? doc.path.slice(doc.path.lastIndexOf("/") + 1);
-};
-
 type StoredLoad =
   | { state: "loading" }
   | { state: "ok"; doc: DocumentReadResult }
@@ -145,7 +137,7 @@ type StoredLoad =
 
 type StoredThreadsLoad =
   | { state: "loading" }
-  | { state: "ok"; threads: DocThread[] }
+  | { state: "ok"; documentId: string; version: number; threads: DocThread[] }
   | { state: "error"; reason: string | undefined; detail: string };
 
 const useEscapeToClose = (onClose: () => void) => {
@@ -205,30 +197,44 @@ export function StoredDocPage({
   }, [version]);
 
   const reading = useRef(0);
+  const lastTarget = useRef<string | undefined>(undefined);
+  const targetKey = `${locationId}:${documentId}:${selectedVersion ?? "latest"}`;
   const asked = `${round}:${changed?.at ?? 0}`;
   useEffect(() => {
     void asked;
     const serial = ++reading.current;
+    const targetChanged = lastTarget.current !== targetKey;
+    lastTarget.current = targetKey;
     setLoad((prev) =>
       prev.state === "ok" && prev.doc.documentId === documentId ? prev : { state: "loading" },
     );
+    if (targetChanged) {
+      setThreadsLoad({ state: "loading" });
+    }
     store.readDocument(locationId, documentId, selectedVersion).then(
       (doc) => {
-        if (reading.current === serial) setLoad({ state: "ok", doc });
+        if (reading.current !== serial) return;
+        setLoad({ state: "ok", doc });
+        store.docReadStored(locationId, doc.documentId, doc.version).then(
+          (res) => {
+            if (reading.current === serial)
+              setThreadsLoad({
+                state: "ok",
+                documentId: doc.documentId,
+                version: doc.version,
+                threads: res.threads,
+              });
+          },
+          (error: unknown) => {
+            if (reading.current === serial) setThreadsLoad({ state: "error", ...refusalOf(error) });
+          },
+        );
       },
       (error: unknown) => {
         if (reading.current === serial) setLoad({ state: "error", ...refusalOf(error) });
       },
     );
-    store.docReadStored(locationId, documentId, selectedVersion).then(
-      (res) => {
-        if (reading.current === serial) setThreadsLoad({ state: "ok", threads: res.threads });
-      },
-      (error: unknown) => {
-        if (reading.current === serial) setThreadsLoad({ state: "error", ...refusalOf(error) });
-      },
-    );
-  }, [store, locationId, documentId, selectedVersion, asked]);
+  }, [store, locationId, documentId, selectedVersion, targetKey, asked]);
 
   const counted = useRef<number | undefined>(undefined);
   const intents = useRef(new Map<string, DocIntent>());
@@ -249,11 +255,21 @@ export function StoredDocPage({
   };
 
   const doc = load.state === "ok" ? load.doc : undefined;
+  const activeThreads =
+    doc !== undefined &&
+    threadsLoad.state === "ok" &&
+    threadsLoad.documentId === doc.documentId &&
+    threadsLoad.version === doc.version
+      ? threadsLoad.threads
+      : [];
   const disabledReason = storedDocCommentAvailability({
     accountState,
     locationConnected: locStatus === undefined ? true : locStatus.state === "connected",
     docsSupported:
-      locStatus?.capabilities === undefined ? true : locStatus.capabilities.docs === true,
+      locStatus?.capabilities === undefined
+        ? true
+        : locStatus.capabilities.docs === true && locStatus.capabilities.documentsRead === true,
+    isHistoricalVersion: doc !== undefined && doc.version !== doc.latestVersion,
     threadLoadReason: threadsLoad.state === "error" ? threadsLoad.reason : undefined,
   });
 
@@ -330,7 +346,7 @@ export function StoredDocPage({
         {doc !== undefined ? (
           <StoredDocPaper
             doc={doc}
-            threads={threadsLoad.state === "ok" ? threadsLoad.threads : []}
+            threads={activeThreads}
             disabledReason={disabledReason}
             items={conversation?.items}
             busy={conversation !== undefined && conversation.status !== "idle"}
@@ -389,6 +405,9 @@ function StoredDocFailure({
       />
     );
   }
+  if (reason === "unsupported") {
+    return <StateBlock tone="error" title={t("docs.commentUnsupported")} />;
+  }
   return <StateBlock tone="error" title={t("docs.readFailed")} reason={detail} action={retry} />;
 }
 
@@ -431,6 +450,8 @@ export function StoredDocPaper({
       : t("documents.version", { version: doc.version });
 
   const open = threads.filter((x) => !x.resolved).length;
+  const effectiveDisabledReason =
+    disabledReason ?? (doc.version !== doc.latestVersion ? "historical_version" : undefined);
 
   return (
     <DocAnnotatedLayout
@@ -438,11 +459,11 @@ export function StoredDocPaper({
       ariaLabel={doc.title}
       text={doc.content}
       threads={threads}
-      disabledReason={disabledReason}
+      disabledReason={effectiveDisabledReason}
       items={items}
       busy={busy}
-      onSend={disabledReason === undefined ? onSend : undefined}
-      onReply={disabledReason === undefined ? onReply : undefined}
+      onSend={effectiveDisabledReason === undefined ? onSend : undefined}
+      onReply={effectiveDisabledReason === undefined ? onReply : undefined}
       header={
         <>
           <PathLabel path={doc.path} />
@@ -480,182 +501,6 @@ export function StoredDocPaper({
               </Menu>
             </div>
           </div>
-        </>
-      }
-    />
-  );
-}
-
-export function DocPage({
-  locationId,
-  sessionId,
-  path,
-  onClose,
-}: {
-  locationId: string;
-  sessionId: string;
-  path: string;
-  onClose: () => void;
-}) {
-  const { t } = useI18n();
-  const store = useAppStore();
-  const [load, setLoad] = useState<Load>({ state: "loading" });
-  const [round, setRound] = useState(0);
-  const changed = useAppState((s) => s.docChanges[docKey(locationId, sessionId, path)]);
-  const conversation = useAppState((s) => s.views[viewKey(locationId, sessionId)]?.conversation);
-
-  const reading = useRef(0);
-  const asked = `${round}:${changed?.at ?? 0}`;
-  const lastAsked = useRef(asked);
-  useEffect(() => {
-    lastAsked.current = asked;
-    const serial = ++reading.current;
-    store.docRead(locationId, sessionId, path).then(
-      (doc) => {
-        if (reading.current === serial) setLoad({ state: "ok", doc });
-      },
-      (error: unknown) => {
-        if (reading.current === serial) setLoad({ state: "error", ...refusalOf(error) });
-      },
-    );
-  }, [store, locationId, sessionId, path, asked]);
-
-  const counted = useRef<number | undefined>(undefined);
-  const intents = useRef(new Map<string, DocIntent>());
-  useEffect(() => {
-    const done = changed?.comment;
-    if (changed === undefined || done === undefined || counted.current === changed.at) return;
-    counted.current = changed.at;
-    const intent = intents.current.get(done.commentId);
-    if (intent !== undefined) store.track("doc_comment_done", { intent, outcome: done.outcome });
-  }, [changed, store]);
-
-  useEscapeToClose(onClose);
-
-  const doc = load.state === "ok" ? load.doc : undefined;
-  return (
-    <>
-      <ShellSidebar>
-        <div data-slot="sidebar-actions">
-          <Button data-variant="ghost" data-kind="sidebar-action" onClick={onClose}>
-            <ChevronLeftIcon />
-            {t("docs.back")}
-            <kbd>{ESCAPE_KEY}</kbd>
-          </Button>
-        </div>
-        <h1 data-slot="page-title">{t("docs.title")}</h1>
-      </ShellSidebar>
-      <ShellTitle>
-        <span data-slot="doc-name" title={path}>
-          {path.slice(path.lastIndexOf("/") + 1)}
-        </span>
-      </ShellTitle>
-      <div data-slot="doc-page">
-        {doc !== undefined ? (
-          <DocBody
-            doc={doc}
-            locationId={locationId}
-            sessionId={sessionId}
-            items={conversation?.items}
-            busy={conversation !== undefined && conversation.status !== "idle"}
-            onSent={(commentId, intent) => {
-              intents.current.set(commentId, intent);
-              setRound((n) => n + 1);
-            }}
-          />
-        ) : load.state === "error" ? (
-          <DocFailure
-            reason={load.reason}
-            detail={load.detail}
-            onRetry={() => setRound((n) => n + 1)}
-          />
-        ) : (
-          <StateBlock tone="loading" title={t("docs.loading")} />
-        )}
-      </div>
-    </>
-  );
-}
-
-function DocFailure({
-  reason,
-  detail,
-  onRetry,
-}: {
-  reason: string | undefined;
-  detail: string;
-  onRetry: () => void;
-}) {
-  const { t } = useI18n();
-  const retry = { label: t("docs.retry"), onAction: onRetry };
-  if (reason === "conflict_markers")
-    return (
-      <StateBlock
-        tone="error"
-        title={t("docs.conflict")}
-        body={t("docs.conflictBody")}
-        action={retry}
-      />
-    );
-  if (reason === "not_markdown") return <StateBlock tone="error" title={t("docs.notMarkdown")} />;
-  if (reason === "too_large") return <StateBlock tone="error" title={t("docs.tooLarge")} />;
-  return <StateBlock tone="error" title={t("docs.readFailed")} reason={detail} action={retry} />;
-}
-
-function DocBody({
-  doc,
-  locationId,
-  sessionId,
-  items,
-  busy,
-  onSent,
-}: {
-  doc: DocRead;
-  locationId: string;
-  sessionId: string;
-  items: readonly Item[] | undefined;
-  busy: boolean;
-  onSent: (commentId: string, intent: DocIntent) => void;
-}) {
-  const translator = useI18n();
-  const { t } = translator;
-  const store = useAppStore();
-  const open = doc.threads.filter((x) => !x.resolved).length;
-
-  const send = useCallback(
-    async (target: Draft, intent: DocIntent, text: string): Promise<string | undefined> => {
-      try {
-        const { commentId } = await store.docComment(locationId, sessionId, {
-          path: doc.path,
-          version: doc.version,
-          anchor: target.anchor,
-          intent,
-          text,
-        });
-        store.track("doc_comment_sent", { intent });
-        onSent(commentId, intent);
-        return undefined;
-      } catch (error) {
-        return commentErrorMessage(error, translator);
-      }
-    },
-    [store, locationId, sessionId, doc.path, doc.version, onSent, translator],
-  );
-
-  return (
-    <DocAnnotatedLayout
-      ariaLabel={titleOf(doc)}
-      text={doc.text}
-      threads={doc.threads}
-      items={items}
-      busy={busy}
-      onSend={send}
-      header={
-        <>
-          <PathLabel path={doc.path} />
-          <p data-slot="doc-counts">
-            {t("docs.counts", { open, resolved: doc.threads.length - open })}
-          </p>
         </>
       }
     />
@@ -869,18 +714,22 @@ function DocAnnotatedLayout({
       <aside data-slot="doc-rail" ref={rail} aria-label={t("docs.title")}>
         {disabledReason !== undefined ? (
           <StateBlock
-            tone={disabledReason === "signed_out" ? "empty" : "away"}
+            tone={disabledReason === "store_unavailable" ? "away" : "empty"}
             size="inline"
             align="start"
             title={t(
               disabledReason === "signed_out"
                 ? "docs.commentSignedOutTitle"
-                : "docs.commentStoreUnavailableTitle",
+                : disabledReason === "historical_version"
+                  ? "docs.commentOldVersionTitle"
+                  : "docs.commentStoreUnavailableTitle",
             )}
             body={t(
               disabledReason === "signed_out"
                 ? "docs.commentSignedOut"
-                : "docs.commentStoreUnavailable",
+                : disabledReason === "historical_version"
+                  ? "docs.commentOldVersion"
+                  : "docs.commentStoreUnavailable",
             )}
           />
         ) : null}

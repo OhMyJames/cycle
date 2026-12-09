@@ -106,7 +106,8 @@ export const checkedConfig = (agent: AgentDefinition, raw: unknown): Record<stri
 export type DocTurnBefore = {
   version: string;
   materialized?: {
-    fullPath: string;
+    cwd: string;
+    relPath: string;
     text: string;
     documentVersion: number;
     ownerSessionId: string;

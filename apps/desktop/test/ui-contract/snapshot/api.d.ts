@@ -120,6 +120,7 @@ export type LocationStatus = {
         sessionMentions?: boolean;
         fs?: boolean;
         docs?: boolean;
+        documentsRead?: boolean;
         diff?: boolean;
         terminal?: boolean;
         environments?: boolean;

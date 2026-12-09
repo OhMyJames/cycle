@@ -362,8 +362,6 @@ export class AppStore extends StoreBase {
   loadLoopStats = this.#loop.loadStats;
   takeLoopRequest = this.#loop.takeRequest;
 
-  requestDoc = (locationId: string, sessionId: string, path: string): void =>
-    this.set(() => ({ docRequest: { n: ++this.#docRequests, locationId, sessionId, path } }));
   requestStoredDoc = (locationId: string, documentId: string, version?: number): void =>
     this.set(() => ({
       docRequest: {

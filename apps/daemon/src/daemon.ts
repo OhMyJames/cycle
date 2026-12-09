@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import * as ACP from "@agentclientprotocol/sdk/experimental/v2";
 import { type AgentDefinition, loginCommandFor } from "@cycle/harness";
 import * as P from "@cycle/protocol";
@@ -24,6 +23,7 @@ import * as err from "./errors.ts";
 import { ExecutorRepoResolver } from "./executor-repos.ts";
 import { executorFacing } from "./facing/executor.ts";
 import { facing } from "./facing/index.ts";
+import { readTextInside, removeMaterializedInside, writeTextInside } from "./fs.ts";
 import { GatewayCredentialStore, type StoredGatewayCredential } from "./gateway.ts";
 import { type SessionEntry, SessionIndex } from "./index-file.ts";
 import { BlobLogStore } from "./log/blobs.ts";
@@ -1782,8 +1782,29 @@ export class Daemon {
     });
   }
 
+  #dropLegacyDoc(s: sess.Session, job: P.DocJob): void {
+    this.#log.warn("doc_turn_dropped_legacy", {
+      session: s.id,
+      path: job.path,
+      commentId: job.commentId,
+    });
+    this.#clients.broadcast(P.DOC_CHANGED, {
+      sessionId: s.id,
+      path: job.path,
+      version: "",
+      comment: { commentId: job.commentId, outcome: "failed" },
+    });
+  }
+
   async #prepareDoc(s: sess.Session, job: P.DocJob): Promise<sess.DocTurnBefore | undefined> {
-    if (job.documentId === undefined) return undefined;
+    if (job.documentId === undefined) {
+      this.#dropLegacyDoc(s, job);
+      throw new err.RpcError(
+        err.INVALID_PARAMS,
+        "Repository sidecar annotations have been removed; use cloud documents",
+        { path: job.path, reason: "unsupported" },
+      );
+    }
     const pending = this.#docFinishes.get(job.documentId);
     if (pending) await pending;
     const store = this.#documentStore;
@@ -1793,13 +1814,13 @@ export class Daemon {
       });
     }
     const snap = await store.read({ documentId: job.documentId });
-    const fullPath = join(this.#cwdOf(s.id), job.path);
-    await mkdir(dirname(fullPath), { recursive: true });
-    await writeFile(fullPath, snap.content, "utf8");
+    const cwd = this.#cwdOf(s.id);
+    await writeTextInside(cwd, job.path, snap.content);
     return {
       version: String(snap.version),
       materialized: {
-        fullPath,
+        cwd,
+        relPath: job.path,
         text: snap.content,
         documentVersion: snap.version,
         ownerSessionId: snap.createdBySessionId || s.id,
@@ -1813,6 +1834,8 @@ export class Daemon {
     s.turnDoc = undefined;
     if (turn.job.documentId !== undefined) {
       this.#finishCloudDoc(s, turn, stopReason);
+    } else {
+      this.#dropLegacyDoc(s, turn.job);
     }
   }
 
@@ -1827,7 +1850,9 @@ export class Daemon {
       const before = await turn.before.catch(() => undefined);
       const mat = before?.materialized;
       const cleanup = () =>
-        mat ? rm(mat.fullPath, { force: true }).catch(() => undefined) : Promise.resolve();
+        mat
+          ? removeMaterializedInside(mat.cwd, mat.relPath).catch(() => undefined)
+          : Promise.resolve();
 
       if (stopReason !== "end_turn") {
         await cleanup();
@@ -1854,7 +1879,9 @@ export class Daemon {
         return;
       }
 
-      const diskText = await readFile(mat.fullPath, "utf8").catch(() => undefined);
+      const diskText = await readTextInside(mat.cwd, mat.relPath, store.maxContentBytes).catch(
+        () => undefined,
+      );
       await cleanup();
 
       if (turn.job.intent === "ask") {
@@ -1906,26 +1933,39 @@ export class Daemon {
   ): Promise<void> {
     const documentId = job.documentId;
     if (documentId === undefined) return;
-    try {
-      const adapter = this.#cloudDocAdapter(documentId, { sessionId: s.id });
-      const { version } = await this.#docs.replyAdapter(adapter, job.commentId, {
-        text,
-        author: { name: s.entry.agent, kind: "agent" },
-        resolve: outcome === "edited",
-      });
-      const broadcastVersion = overrideVersion ?? Number(version);
-      this.#log.info("doc_turn_done", { session: s.id, outcome });
+    const adapter = this.#cloudDocAdapter(documentId, { sessionId: s.id });
+    const reply = {
+      text,
+      author: { name: s.entry.agent, kind: "agent" as const },
+      resolve: outcome === "edited",
+    };
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { version } = await this.#docs.replyAdapter(adapter, job.commentId, reply);
+        const broadcastVersion = overrideVersion ?? Number(version);
+        this.#log.info("doc_turn_done", { session: s.id, outcome });
+        this.#clients.broadcast(P.DOC_CHANGED, {
+          documentId,
+          version: broadcastVersion,
+          comment: { commentId: job.commentId, outcome },
+        });
+        return;
+      } catch (e: unknown) {
+        lastError = e;
+      }
+    }
+    const reason = (lastError as { data?: { reason?: unknown } } | null)?.data?.reason;
+    this.#log.warn("doc_turn_unwritten", {
+      session: s.id,
+      outcome,
+      reason: typeof reason === "string" ? reason : "error",
+    });
+    if (overrideVersion !== undefined) {
       this.#clients.broadcast(P.DOC_CHANGED, {
         documentId,
-        version: broadcastVersion,
-        comment: { commentId: job.commentId, outcome },
-      });
-    } catch (e: unknown) {
-      const reason = (e as { data?: { reason?: unknown } } | null)?.data?.reason;
-      this.#log.warn("doc_turn_unwritten", {
-        session: s.id,
-        outcome,
-        reason: typeof reason === "string" ? reason : "error",
+        version: overrideVersion,
+        comment: { commentId: job.commentId, outcome: "failed" },
       });
     }
   }
@@ -1937,7 +1977,10 @@ export class Daemon {
     text: string,
   ): void {
     const documentId = job.documentId;
-    if (documentId === undefined) return;
+    if (documentId === undefined) {
+      this.#dropLegacyDoc(s, job);
+      return;
+    }
     this.#trackDocFinish(documentId, async () => {
       const outcome = await Promise.resolve(outcomeOf);
       await this.#writeCloudDocReply(s, job, outcome, text);

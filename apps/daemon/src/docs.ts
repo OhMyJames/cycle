@@ -35,6 +35,7 @@ export type AddThreadInput = {
 export type ReplyInput = {
   text: string;
   author: Author;
+  version?: string | number;
   resolve?: boolean;
   reopen?: boolean;
   intent?: DocIntent;
@@ -287,6 +288,8 @@ export class Docs {
     const key = await adapter.queueKey();
     return this.#serial(key, () =>
       this.#withConflictRetry(adapter, async (loaded, doc) => {
+        if (input.version !== undefined && String(input.version) !== loaded.version)
+          throw refused(loaded.path, "stale", "The document has changed since it was read");
         if (!doc.comments.some((c) => c.id === threadId && c.reply_to === undefined))
           throw refused(loaded.path, "stale", "That thread is not there");
         if (!doc.comments.some((c) => c.id === commentId)) {

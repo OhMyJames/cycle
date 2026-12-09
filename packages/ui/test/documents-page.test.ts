@@ -52,6 +52,25 @@ test("documentsPageViewState selects loading, data, empty, signed-out, and error
   expect(
     documentsPageViewState({
       accountState: "signed-in",
+      load: {
+        state: "ok",
+        documents: [
+          ...sampleDocs,
+          {
+            documentId: "doc-companion",
+            title: "release.md.review.yaml",
+            path: "docs/release.md.review.yaml",
+            latestVersion: 1,
+            updatedAt: "2026-12-08T10:05:00.000Z",
+          },
+        ],
+      },
+    }),
+  ).toEqual({ kind: "data", documents: sampleDocs });
+
+  expect(
+    documentsPageViewState({
+      accountState: "signed-in",
       load: { state: "ok", documents: [] },
     }),
   ).toEqual({ kind: "empty" });

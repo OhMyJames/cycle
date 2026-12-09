@@ -1,6 +1,6 @@
 import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test } from "vitest";
-import type { DocRead, FileContent } from "../../src/api.ts";
+import type { DocRead, DocumentReadResult, FileContent } from "../../src/api.ts";
 import { openSession } from "./mount.tsx";
 import { openTab } from "./panel.ts";
 
@@ -50,17 +50,36 @@ const THREAD = {
   ],
 };
 
-const read = (threads: DocRead["threads"] = []): DocRead => ({
-  path: "doc.md",
+const storedDoc = (version = 2, latestVersion = 2): DocumentReadResult => ({
+  documentId: "doc-1",
+  title: "Plan",
+  path: "docs/plan.md",
+  version,
+  latestVersion,
+  content: SOURCE,
+  updatedAt: "2026-12-08T10:00:00.000Z",
+  versions: [
+    { version: 1, createdAt: "2026-12-07T09:00:00.000Z" },
+    { version: 2, createdAt: "2026-12-08T10:00:00.000Z" },
+  ],
+});
+
+const readStored = (threads: DocRead["threads"] = [], version = 2, latestVersion = 2): DocRead => ({
+  path: "docs/plan.md",
   text: SOURCE,
-  version: "v1",
+  version: String(version),
   threads,
+  documentId: "doc-1",
+  documentVersion: version,
+  latestVersion,
 });
 
 const mount = async (
   options: {
-    doc?: () => Promise<DocRead>;
+    document?: (version?: number) => Promise<DocumentReadResult>;
+    doc?: (version?: number) => Promise<DocRead>;
     docs?: boolean;
+    documentsRead?: boolean;
     comment?: () => Promise<{ commentId: string }>;
   } = {},
 ) => {
@@ -72,6 +91,7 @@ const mount = async (
         folders: true,
         fs: true,
         docs: options.docs ?? true,
+        documentsRead: options.documentsRead ?? true,
       },
     },
     configure: (script) => {
@@ -88,12 +108,14 @@ const mount = async (
         if (path === "notes.txt") return { ...FILE, path, text: "plain" };
         return FILE;
       };
-      script.bridge.docRead = async (...args) => {
-        script.calls.push(["docRead", ...args.slice(1)]);
-        return (options.doc ?? (async () => read([THREAD])))();
+      script.bridge.readDocument = async (_e, _documentId, version) =>
+        (options.document ?? (async (v) => storedDoc(v ?? 2, 2)))(version);
+      script.bridge.docReadStored = async (_e, documentId, version) => {
+        script.calls.push(["docReadStored", documentId, version]);
+        return (options.doc ?? (async (v) => readStored([THREAD], v ?? 2, 2)))(version);
       };
-      script.bridge.docComment = async (...args) => {
-        script.calls.push(["docComment", ...args.slice(1)]);
+      script.bridge.docCommentStored = async (_e, comment) => {
+        script.calls.push(["docCommentStored", comment]);
         return (options.comment ?? (async () => ({ commentId: "new" })))();
       };
     },
@@ -103,17 +125,13 @@ const mount = async (
 
 const panel = () => document.querySelector('[data-slot="side-panel"]') as HTMLElement;
 
-/** The document page, open from Files by the button in the bar of the file. */
-const openDoc = async (app: Awaited<ReturnType<typeof mount>>) => {
-  await openTab(app.user, "Files");
-  await app.user.click(await within(panel()).findByRole("button", { name: "doc.md" }));
-  await app.user.click(
-    await within(panel()).findByRole("button", { name: "Comment on this document" }),
-  );
+const openStoredDoc = async (app: Awaited<ReturnType<typeof mount>>, version?: number) => {
+  await act(async () => {
+    app.store.requestStoredDoc("local", "doc-1", version);
+  });
   await waitFor(() => expect(document.querySelector('[data-slot="doc-page"]')).not.toBeNull());
 };
 
-/** Selects `text` in the drawn document, as a person does with the pointer. */
 const select = (text: string) => {
   const root = document.querySelector('[data-slot="doc-markdown"]') as HTMLElement;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -127,51 +145,42 @@ const select = (text: string) => {
   throw new Error(`"${text}" is not drawn`);
 };
 
-test("the button is where a Markdown document is shown, and only there", async () => {
+test("Files tab no longer offers repository sidecar comment entry point", async () => {
   const app = await mount();
   await openTab(app.user, "Files");
-  await app.user.click(await within(panel()).findByRole("button", { name: "notes.txt" }));
-  await within(panel()).findByText("plain");
-  expect(within(panel()).queryByRole("button", { name: "Comment on this document" })).toBeNull();
-  cleanup();
-  const without = await mount({ docs: false });
-  await openTab(without.user, "Files");
-  await without.user.click(await within(panel()).findByRole("button", { name: "doc.md" }));
+  await app.user.click(await within(panel()).findByRole("button", { name: "doc.md" }));
   await within(panel()).findByText("First paragraph here.");
   expect(within(panel()).queryByRole("button", { name: "Comment on this document" })).toBeNull();
 });
 
-test("the document is drawn on a sheet with its threads beside it, in the order of the text, and says how many are open", async () => {
+test("the stored document is drawn on a sheet with its threads beside it and says how many are open", async () => {
   const app = await mount();
-  await openDoc(app);
+  await openStoredDoc(app);
   expect(await screen.findByText("1 open, 0 resolved")).toBeDefined();
   const rail = document.querySelector('[data-slot="doc-rail"]') as HTMLElement;
   expect(within(rail).getByText("Why first?")).toBeDefined();
-  // The agent's reply is drawn as Markdown, as a reply in the conversation is.
   expect(within(rail).getByText("it frames").tagName).not.toBe("P");
-  expect(app.tracked()).toContainEqual(["doc_opened", { from: "files" }]);
-  expect(app.script.calls).toContainEqual(["docRead", "s1", "doc.md"]);
+  expect(app.script.calls).toContainEqual(["docReadStored", "doc-1", 2]);
 });
 
-test("a selection is offered for a comment once it has settled, a question is sent with where it is and which version", async () => {
-  const app = await mount({ doc: async () => read() });
-  await openDoc(app);
+test("a selection is offered for a comment once it has settled, and a question is sent with anchor and version", async () => {
+  const app = await mount({ doc: async (v) => readStored([], v ?? 2, 2) });
+  await openStoredDoc(app, 2);
   await screen.findByText("0 open, 0 resolved");
   select("Second paragraph");
-  // Not at once: it may still be dragged.
   expect(screen.queryByRole("button", { name: "Ask" })).toBeNull();
   await app.user.click(await screen.findByRole("button", { name: "Ask" }));
   const box = await screen.findByRole("textbox", { name: "Ask about this text" });
   await app.user.type(box, "What does this mean?{Enter}");
   await waitFor(() =>
-    expect(app.script.calls.find(([name]) => name === "docComment")).toBeDefined(),
+    expect(app.script.calls.find(([name]) => name === "docCommentStored")).toBeDefined(),
   );
-  expect(app.script.calls.find(([name]) => name === "docComment")).toEqual([
-    "docComment",
-    "s1",
+  expect(app.script.calls.find(([name]) => name === "docCommentStored")).toEqual([
+    "docCommentStored",
     {
-      path: "doc.md",
-      version: "v1",
+      documentId: "doc-1",
+      version: 2,
+      sessionId: "s1",
       intent: "ask",
       text: "What does this mean?",
       anchor: {
@@ -183,7 +192,6 @@ test("a selection is offered for a comment once it has settled, a question is se
       },
     },
   ]);
-  // Counted that it was asked, never what was said or about what.
   expect(app.tracked()).toContainEqual(["doc_comment_sent", { intent: "ask" }]);
   expect(JSON.stringify(app.tracked())).not.toContain("What does this mean");
   expect(JSON.stringify(app.tracked())).not.toContain("Second paragraph");
@@ -192,16 +200,15 @@ test("a selection is offered for a comment once it has settled, a question is se
   );
 });
 
-test("a request to change is the other button; Escape closes the box and not the page; an input method's Enter sends nothing", async () => {
-  const app = await mount({ doc: async () => read() });
-  await openDoc(app);
+test("a request to change is the other button; Escape closes the box and not the page; IME Enter sends nothing", async () => {
+  const app = await mount({ doc: async (v) => readStored([], v ?? 2, 2) });
+  await openStoredDoc(app, 2);
   await screen.findByText("0 open, 0 resolved");
   select("First paragraph");
   await app.user.click(await screen.findByRole("button", { name: "Change" }));
   const box = await screen.findByRole("textbox", { name: "Say what to change" });
   box.focus();
   await app.user.type(box, "shorter");
-  // The Enter that confirms an input method's text.
   box.dispatchEvent(
     new KeyboardEvent("keydown", {
       key: "Enter",
@@ -210,18 +217,17 @@ test("a request to change is the other button; Escape closes the box and not the
       cancelable: true,
     }),
   );
-  expect(app.script.calls.find(([name]) => name === "docComment")).toBeUndefined();
+  expect(app.script.calls.find(([name]) => name === "docCommentStored")).toBeUndefined();
   await app.user.keyboard("{Escape}");
   await waitFor(() =>
     expect(screen.queryByRole("textbox", { name: "Say what to change" })).toBeNull(),
   );
-  // Still on the document's page.
   expect(document.querySelector('[data-slot="doc-page"]')).not.toBeNull();
 });
 
 test("a selection over two paragraphs says to stay within one, and offers nothing", async () => {
-  const app = await mount({ doc: async () => read() });
-  await openDoc(app);
+  const app = await mount({ doc: async (v) => readStored([], v ?? 2, 2) });
+  await openStoredDoc(app, 2);
   await screen.findByText("0 open, 0 resolved");
   const root = document.querySelector('[data-slot="doc-markdown"]') as HTMLElement;
   const paragraphs = root.querySelectorAll("p");
@@ -232,7 +238,7 @@ test("a selection over two paragraphs says to stay within one, and offers nothin
   expect(screen.queryByRole("button", { name: "Ask" })).toBeNull();
 });
 
-test("a thread the agent is working on says what it is doing, and one whose text is gone says so", async () => {
+test("a thread whose text is gone says so", async () => {
   const waiting = {
     ...THREAD,
     comments: [THREAD.comments[0] as (typeof THREAD.comments)[0]],
@@ -242,45 +248,23 @@ test("a thread the agent is working on says what it is doing, and one whose text
     id: "t2",
     anchor: { ...THREAD.anchor, startLine: 5, lost: true },
   };
-  const app = await mount({ doc: async () => read([waiting, gone]) });
-  await openDoc(app);
+  const app = await mount({ doc: async (v) => readStored([waiting, gone], v ?? 2, 2) });
+  await openStoredDoc(app, 2);
   await screen.findByText("2 open, 0 resolved");
   expect(screen.getByText("The text this was about is no longer in the document")).toBeDefined();
-  void app;
 });
 
-test("a comments file with merge conflicts is said to be, with the way on, and a failure to read can be tried again", async () => {
-  let attempt = 0;
-  const app = await mount({
-    doc: async () => {
-      attempt += 1;
-      if (attempt === 1)
-        throw new Error("[conflict_markers] The comments file has merge conflicts");
-      if (attempt === 2) throw new Error("EIO: it broke");
-      return read();
-    },
-  });
-  await openDoc(app);
-  expect(await screen.findByText("The comments file cannot be read")).toBeDefined();
-  await app.user.click(screen.getByRole("button", { name: "Try again" }));
-  expect(await screen.findByText("The document could not be read")).toBeDefined();
-  expect(screen.getByText("EIO: it broke")).toBeDefined();
-  await app.user.click(screen.getByRole("button", { name: "Try again" }));
-  expect(await screen.findByText("0 open, 0 resolved")).toBeDefined();
-});
-
-test("Back and Escape return to the session, and the button that opened the page has the keyboard", async () => {
+test("Back and Escape return to the session", async () => {
   const app = await mount();
-  await openDoc(app);
+  await openStoredDoc(app, 2);
   await screen.findByText("1 open, 0 resolved");
   await app.user.keyboard("{Escape}");
   await waitFor(() => expect(document.querySelector('[data-slot="doc-page"]')).toBeNull());
-  await waitFor(() => expect(document.activeElement?.closest('[data-opens="doc"]')).not.toBeNull());
 });
 
-test("the end of the agent's turn on a comment reads the document again, and is counted by kind and outcome only", async () => {
-  const app = await mount({ doc: async () => read() });
-  await openDoc(app);
+test("the end of the agent turn on a cloud comment reads the document again and tracks outcome", async () => {
+  const app = await mount({ doc: async (v) => readStored([], v ?? 2, 2) });
+  await openStoredDoc(app, 2);
   await screen.findByText("0 open, 0 resolved");
   select("Second paragraph");
   await app.user.click(await screen.findByRole("button", { name: "Change" }));
@@ -291,78 +275,36 @@ test("the end of the agent's turn on a comment reads the document again, and is 
   await waitFor(() =>
     expect(app.tracked()).toContainEqual(["doc_comment_sent", { intent: "edit" }]),
   );
-  const readsBefore = app.script.calls.filter(([name]) => name === "docRead").length;
+  const readsBefore = app.script.calls.filter(([name]) => name === "docReadStored").length;
   await act(() =>
     app.script.emit({
       type: "doc-changed",
       locationId: "local",
-      sessionId: "s1",
-      path: "doc.md",
-      version: "v2",
+      documentId: "doc-1",
+      version: 3,
       comment: { commentId: "new", outcome: "edited" },
     }),
   );
   await waitFor(() =>
-    expect(app.script.calls.filter(([name]) => name === "docRead").length).toBeGreaterThan(
+    expect(app.script.calls.filter(([name]) => name === "docReadStored").length).toBeGreaterThan(
       readsBefore,
     ),
   );
   expect(app.tracked()).toContainEqual(["doc_comment_done", { intent: "edit", outcome: "edited" }]);
 });
 
-test("stored cloud document enables selection, composer, thread rail, preserves input on failure, and shows disabled reasons", async () => {
+test("stored cloud document preserves input on failure, disables on signed-out, historical version, and missing documentsRead capability", async () => {
   let failNext: Error | undefined = new Error("[unavailable] Cloud store unreachable");
-  const app = await openSession([], {
-    fake: {
-      capabilities: {
-        queue: true,
-        files: true,
-        folders: true,
-        fs: true,
-        docs: true,
-      },
-    },
-    configure: (script) => {
-      script.bridge.readDocument = async (_e, documentId, version) => ({
-        documentId,
-        title: "Plan",
-        path: "docs/plan.md",
-        version: version ?? 2,
-        latestVersion: 2,
-        content: SOURCE,
-        updatedAt: "2026-12-08T10:00:00.000Z",
-        versions: [
-          { version: 1, createdAt: "2026-12-07T09:00:00.000Z" },
-          { version: 2, createdAt: "2026-12-08T10:00:00.000Z" },
-        ],
-      });
-      script.bridge.docReadStored = async (_e, documentId, version) => {
-        script.calls.push(["docReadStored", documentId, version]);
-        return {
-          path: "docs/plan.md",
-          text: SOURCE,
-          version: String(version ?? 2),
-          threads: [THREAD],
-          documentId,
-          documentVersion: version ?? 2,
-          latestVersion: 2,
-        };
-      };
-      script.bridge.docCommentStored = async (_e, comment) => {
-        script.calls.push(["docCommentStored", comment]);
-        if (failNext !== undefined) throw failNext;
-        return { commentId: "c-cloud" };
-      };
+  const app = await mount({
+    comment: async () => {
+      if (failNext !== undefined) throw failNext;
+      return { commentId: "c-cloud" };
     },
   });
 
-  await act(async () => {
-    app.store.requestStoredDoc("local", "doc-1", 2);
-  });
-  await waitFor(() => expect(document.querySelector('[data-slot="doc-page"]')).not.toBeNull());
+  await openStoredDoc(app, 2);
   expect(await screen.findByText("1 open, 0 resolved")).toBeDefined();
 
-  // Select text, open composer, submit while store is unavailable: error is shown and input is preserved.
   select("Second paragraph");
   await app.user.click(await screen.findByRole("button", { name: "Ask" }));
   const box = (await screen.findByRole("textbox", {
@@ -374,7 +316,6 @@ test("stored cloud document enables selection, composer, thread rail, preserves 
   ).toBeDefined();
   expect(box.value).toBe("Keep this draft");
 
-  // Retry succeeds and clears/closes the composer.
   failNext = undefined;
   await app.user.click(screen.getByRole("button", { name: "Send" }));
   await waitFor(() =>
@@ -382,7 +323,14 @@ test("stored cloud document enables selection, composer, thread rail, preserves 
   );
   expect(app.tracked()).toContainEqual(["doc_comment_sent", { intent: "ask" }]);
 
-  // When signed out (app open without account), selection toolbar is disabled and the rail explains why.
+  await openStoredDoc(app, 1);
+  expect(await screen.findByText("Viewing an older version")).toBeDefined();
+  expect(app.script.calls).toContainEqual(["docReadStored", "doc-1", 1]);
+  select("Second paragraph");
+  await new Promise((r) => setTimeout(r, 320));
+  expect(screen.queryByRole("button", { name: "Ask" })).toBeNull();
+
+  await openStoredDoc(app, 2);
   await act(() =>
     app.script.emit({
       type: "account",
@@ -394,4 +342,9 @@ test("stored cloud document enables selection, composer, thread rail, preserves 
   select("Second paragraph");
   await new Promise((r) => setTimeout(r, 320));
   expect(screen.queryByRole("button", { name: "Ask" })).toBeNull();
+
+  cleanup();
+  const oldDaemon = await mount({ documentsRead: false });
+  await openStoredDoc(oldDaemon, 2);
+  expect(await screen.findByText("Comments unavailable")).toBeDefined();
 });

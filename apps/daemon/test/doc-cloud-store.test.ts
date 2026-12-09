@@ -414,3 +414,75 @@ test("stale document version and unavailable store are reported cleanly", async 
   store.setFailure({ code: "unavailable" });
   expect(await reason(() => docs.readAdapter(adapter))).toBe("unavailable");
 });
+
+test("review companion documents cannot be commented on and companion lookup is cached without falling back to default project key", async () => {
+  const store = new InMemoryDocumentStore({ defaultProjectKey: "PROJ-X" });
+  const created = await store.create({
+    sessionId: "sess-1",
+    projectKey: "PROJ-X",
+    title: "Report A",
+    content: DOC,
+    path: "reports/a.md",
+  });
+  let listCalls = 0;
+  const countingStore: DocumentStore = {
+    maxContentBytes: store.maxContentBytes,
+    create: (input) => store.create(input),
+    update: (input) => store.update(input),
+    read: (input) => store.read(input),
+    versions: (id) => store.versions(id),
+    list: async (projectKey) => {
+      listCalls++;
+      return store.list(projectKey);
+    },
+  };
+
+  const docs = new Docs();
+  const adapter = documentStoreDocAdapter(countingStore, { documentId: created.documentId });
+  await docs.addThreadAdapter(adapter, {
+    version: 1,
+    anchor: where(3, 0, 5, "First"),
+    intent: "ask",
+    text: "Question",
+    author: human,
+  });
+  const callsAfterCreate = listCalls;
+  const reread = await docs.readAdapter(adapter);
+  expect(reread.threads).toHaveLength(1);
+  expect(listCalls).toBe(callsAfterCreate);
+
+  const companion = (await store.list("PROJ-X")).find(
+    (entry) => entry.path === "reports/a.md.review.yaml",
+  );
+  expect(companion).toBeDefined();
+  if (!companion) throw new Error("expected companion");
+
+  const companionAdapter = documentStoreDocAdapter(countingStore, {
+    documentId: companion.documentId,
+  });
+  expect(await reason(() => docs.readAdapter(companionAdapter))).toBe("not_markdown");
+  expect(
+    await reason(() =>
+      docs.addThreadAdapter(companionAdapter, {
+        version: 1,
+        anchor: where(1, 0, 4, "mrsf"),
+        intent: "ask",
+        text: "Nested?",
+        author: human,
+      }),
+    ),
+  ).toBe("not_markdown");
+
+  const missingProjectStore: DocumentStore = {
+    ...countingStore,
+    read: async (input) => {
+      const snap = await store.read(input);
+      const { projectKey: _ignored, ...rest } = snap;
+      return rest;
+    },
+  };
+  const unknownProjectAdapter = documentStoreDocAdapter(missingProjectStore, {
+    documentId: created.documentId,
+  });
+  expect(await reason(() => docs.readAdapter(unknownProjectAdapter))).toBe("not_configured");
+});

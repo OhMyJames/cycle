@@ -143,6 +143,7 @@ export const fakeBridge = (
       sessionMentions?: boolean;
       fs?: boolean;
       docs?: boolean;
+      documentsRead?: boolean;
       diff?: boolean;
       terminal?: boolean;
       worktrees?: boolean;

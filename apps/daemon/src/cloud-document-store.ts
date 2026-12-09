@@ -372,6 +372,7 @@ export class CloudDocumentStore implements DocumentStore {
       version: data.version.version,
       content,
       createdBySessionId,
+      projectKey: data.document.projectKey,
       path: data.document.path,
       latestVersion: data.document.latestVersion,
       updatedAt,

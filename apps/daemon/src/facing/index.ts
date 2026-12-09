@@ -433,6 +433,7 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
     let threadId: string;
     if (p.threadId !== undefined) {
       ({ commentId } = await core.docs.replyAdapter(adapter, p.threadId, {
+        version: p.version,
         text: p.text,
         author,
         intent: p.intent,

@@ -31,7 +31,7 @@ import { ConnectorsPage } from "./connectors.tsx";
 import { ContinueNotice } from "./continue-hint.tsx";
 import { ConversationView } from "./conversation.tsx";
 import { ConfirmDialog, LocationDialog, type RemoteLocation } from "./dialogs.tsx";
-import { DocPage, StoredDocPage } from "./doc-view.tsx";
+import { StoredDocPage } from "./doc-view.tsx";
 import { I18nProvider, useI18n } from "./i18n.tsx";
 import { ErrorCircleIcon, SidebarIcon, TimelineIcon } from "./icons.tsx";
 import { LoopMain } from "./loop.tsx";
@@ -833,17 +833,7 @@ function AppWindow() {
             />
           </Place>
         ) : null}
-        {place.id === "doc" && place.source !== "stored" ? (
-          <Place id="doc" active>
-            <DocPage
-              locationId={place.locationId}
-              sessionId={place.sessionId}
-              path={place.path}
-              onClose={places.leaveDoc}
-            />
-          </Place>
-        ) : null}
-        {place.id === "doc" && place.source === "stored" ? (
+        {place.id === "doc" ? (
           <Place id="doc" active>
             <StoredDocPage
               key={place.documentId}

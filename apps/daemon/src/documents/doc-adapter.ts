@@ -1,9 +1,26 @@
 import { basename } from "node:path";
 import { INTERNAL_ERROR, INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "../errors.ts";
-import { type DocumentStore, DocumentStoreError } from "./store.ts";
+import {
+  type DocumentStore,
+  DocumentStoreError,
+  isReviewCompanionPath,
+  REVIEW_COMPANION_SUFFIX,
+} from "./store.ts";
 
-const DEFAULT_PROJECT_KEY = "default";
 const DEFAULT_ANNOTATION_SESSION_ID = "doc-annotations";
+const companionIds = new WeakMap<DocumentStore, Map<string, string>>();
+
+const cacheFor = (store: DocumentStore): Map<string, string> => {
+  let map = companionIds.get(store);
+  if (!map) {
+    map = new Map();
+    companionIds.set(store, map);
+  }
+  return map;
+};
+
+const companionCacheKey = (projectKey: string, companionPath: string): string =>
+  `${projectKey}\0${companionPath}`;
 
 export type LoadedDoc = {
   path: string;
@@ -60,11 +77,17 @@ export const documentStoreDocAdapter = (
   store: DocumentStore,
   target: CloudDocTarget,
 ): DocAdapter => {
-  const projectKey = target.projectKey ?? DEFAULT_PROJECT_KEY;
-  let lastCompanion: { documentId?: string; sessionId: string; companionPath: string } | undefined;
+  let lastCompanion:
+    | { documentId?: string; projectKey: string; sessionId: string; companionPath: string }
+    | undefined;
 
   return {
-    queueKey: () => Promise.resolve(`cloud:${projectKey}:${target.documentId}`),
+    queueKey: () =>
+      Promise.resolve(
+        target.projectKey !== undefined
+          ? `cloud:${target.projectKey}:${target.documentId}`
+          : `cloud:${target.documentId}`,
+      ),
 
     async load(): Promise<LoadedDoc> {
       try {
@@ -73,29 +96,65 @@ export const documentStoreDocAdapter = (
           ...(target.version !== undefined ? { version: target.version } : {}),
         });
         const docPath = snap.path ?? `${snap.documentId}.md`;
-        const companionPath = `${docPath}.review.yaml`;
-        const entries = await store.list(projectKey);
-        const found = entries.find((entry) => entry.path === companionPath);
+        if (isReviewCompanionPath(docPath)) {
+          throw new RpcError(INVALID_PARAMS, "Annotation companion files cannot be commented on", {
+            path: docPath,
+            reason: "not_markdown",
+          });
+        }
+        const projectKey = target.projectKey ?? snap.projectKey;
+        if (!projectKey) {
+          throw new RpcError(INTERNAL_ERROR, "Document project key is not configured", {
+            path: docPath,
+            reason: "not_configured",
+          });
+        }
+        const companionPath = `${docPath}${REVIEW_COMPANION_SUFFIX}`;
+        const cache = cacheFor(store);
+        const cacheKey = companionCacheKey(projectKey, companionPath);
         let sidecarYaml: string | undefined;
         let sidecarVersion = 0;
-        let companionId: string | undefined;
+        let companionId = cache.get(cacheKey);
         let companionSessionId =
           target.sessionId ?? (snap.createdBySessionId || DEFAULT_ANNOTATION_SESSION_ID);
 
-        if (found) {
+        if (companionId !== undefined) {
           try {
-            const comp = await store.read({ documentId: found.documentId });
+            const comp = await store.read({ documentId: companionId });
             sidecarYaml = comp.content;
             sidecarVersion = comp.version;
             companionId = comp.documentId;
             companionSessionId = comp.createdBySessionId || companionSessionId;
           } catch (error) {
-            if (!(error instanceof DocumentStoreError && error.code === "not_found")) throw error;
+            if (error instanceof DocumentStoreError && error.code === "not_found") {
+              cache.delete(cacheKey);
+              companionId = undefined;
+            } else {
+              throw error;
+            }
+          }
+        }
+
+        if (companionId === undefined) {
+          const entries = await store.list(projectKey);
+          const found = entries.find((entry) => entry.path === companionPath);
+          if (found) {
+            try {
+              const comp = await store.read({ documentId: found.documentId });
+              sidecarYaml = comp.content;
+              sidecarVersion = comp.version;
+              companionId = comp.documentId;
+              companionSessionId = comp.createdBySessionId || companionSessionId;
+              cache.set(cacheKey, companionId);
+            } catch (error) {
+              if (!(error instanceof DocumentStoreError && error.code === "not_found")) throw error;
+            }
           }
         }
 
         lastCompanion = {
           ...(companionId !== undefined ? { documentId: companionId } : {}),
+          projectKey,
           sessionId: companionSessionId,
           companionPath,
         };
@@ -123,13 +182,18 @@ export const documentStoreDocAdapter = (
       }
       try {
         if (baseVersion === 0) {
-          await store.create({
+          const created = await store.create({
             sessionId: lastCompanion.sessionId,
             title: basename(lastCompanion.companionPath),
             content: yaml,
-            projectKey,
+            projectKey: lastCompanion.projectKey,
             path: lastCompanion.companionPath,
           });
+          cacheFor(store).set(
+            companionCacheKey(lastCompanion.projectKey, lastCompanion.companionPath),
+            created.documentId,
+          );
+          lastCompanion = { ...lastCompanion, documentId: created.documentId };
         } else {
           if (!lastCompanion.documentId) {
             throw new RpcError(INTERNAL_ERROR, "Companion document id missing for update", {

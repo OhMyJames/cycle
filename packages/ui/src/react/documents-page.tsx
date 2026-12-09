@@ -44,8 +44,9 @@ export const documentsPageViewState = ({
     if (load.reason === "unauthenticated") return { kind: "signed-out" };
     return { kind: "error", reason: load.reason, detail: load.detail, canRetry: true };
   }
-  if (load.documents.length === 0) return { kind: "empty" };
-  return { kind: "data", documents: load.documents };
+  const visible = load.documents.filter((doc) => !doc.path.toLowerCase().endsWith(".review.yaml"));
+  if (visible.length === 0) return { kind: "empty" };
+  return { kind: "data", documents: visible };
 };
 
 export function DocumentsPage({

@@ -44,7 +44,6 @@ export const connectClient = async (
   const setupChanged: { agent: string; revision?: number }[] = [];
   /** Every `_cycle/agent_auth_completed` this client was sent, in order. */
   const authCompleted: { flowId: string; agent: string; ok: boolean; reason?: string }[] = [];
-  /** Every `_cycle/doc/changed` this client was sent, in order. */
   const docChanged: unknown[] = [];
   const app = client({ name: "test-client" })
     .onConnect((connection) => {

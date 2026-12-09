@@ -23,14 +23,7 @@ import type { Translator } from "../i18n.ts";
 import { viewKey } from "../store/index.ts";
 import { type Load, reasonOf, WorkspaceMark } from "./diff.tsx";
 import { useI18n } from "./i18n.tsx";
-import {
-  ChevronLeftIcon,
-  ChevronRightIcon,
-  FileIcon,
-  FolderIcon,
-  MessageIcon,
-  RefreshIcon,
-} from "./icons.tsx";
+import { ChevronLeftIcon, ChevronRightIcon, FileIcon, FolderIcon, RefreshIcon } from "./icons.tsx";
 import { Markdown } from "./markdown.tsx";
 import { PanelAction, PanelBar, PathLabel } from "./panel-parts.tsx";
 import { SearchField } from "./search-field.tsx";
@@ -623,9 +616,6 @@ function Preview({
   const [more, setMore] = useState<"idle" | "loading" | "failed">("idle");
   const [refreshed, setRefreshed] = useState(0);
   const tracked = useRef(false);
-  const canComment =
-    useAppState((s) => s.status[where.locationId]?.capabilities?.docs === true) &&
-    scope !== "artifact";
   const round = refreshed + turnsEnded;
   const reading = useRef(0);
   useEffect(() => {
@@ -729,23 +719,9 @@ function Preview({
     <>
       <PanelBar
         actions={
-          <>
-            {canComment && content.state === "ok" && extensionOf(content.value.path) === "md" ? (
-              <PanelAction
-                label={t("docs.open")}
-                opens="doc"
-                onClick={() => {
-                  store.track("doc_opened", { from: "files" });
-                  store.requestDoc(where.locationId, where.sessionId, content.value.path);
-                }}
-              >
-                <MessageIcon />
-              </PanelAction>
-            ) : null}
-            <PanelAction label={t("files.refresh")} onClick={() => setRefreshed((n) => n + 1)}>
-              <RefreshIcon />
-            </PanelAction>
-          </>
+          <PanelAction label={t("files.refresh")} onClick={() => setRefreshed((n) => n + 1)}>
+            <RefreshIcon />
+          </PanelAction>
         }
       >
         <PanelAction label={t("files.back")} onClick={() => store.filesViews.back(where.key)}>

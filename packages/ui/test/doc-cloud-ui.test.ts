@@ -128,6 +128,15 @@ test("storedDocCommentAvailability identifies signed-out, store-unavailable, and
       threadLoadReason: "unavailable",
     }),
   ).toBe("store_unavailable");
+
+  expect(
+    storedDocCommentAvailability({
+      accountState: "signed-in",
+      locationConnected: true,
+      docsSupported: true,
+      isHistoricalVersion: true,
+    }),
+  ).toBe("historical_version");
 });
 
 test("commentErrorMessage explains why when unauthenticated or store is unavailable", () => {
@@ -151,6 +160,12 @@ test("commentErrorMessage explains why when unauthenticated or store is unavaila
 
   const stale = commentErrorMessage(new Error("[stale] Document changed"), translator);
   expect(stale).toBe(enUS["docs.stale"]);
+
+  const unsupported = commentErrorMessage(
+    new Error("[unsupported] Repository sidecar annotations have been removed"),
+    translator,
+  );
+  expect(unsupported).toBe(enUS["docs.commentUnsupported"]);
 });
 
 test("submitCommentDraft preserves user input and returns error on failure, and clears on success", async () => {
@@ -194,6 +209,22 @@ test("StoredDocPaper renders thread rail, counts, reply affordance, and disabled
   expect(enabledHtml).toContain("1 open, 0 resolved");
   expect(enabledHtml).toContain("Why this design?");
   expect(enabledHtml).toContain("Reply");
+
+  const historicalHtml = renderToStaticMarkup(
+    createElement(
+      I18nProvider,
+      { translator },
+      createElement(StoredDocPaper, {
+        doc: { ...sampleDoc, version: 1, latestVersion: 2 },
+        threads: [sampleThread],
+        onSelectVersion: () => undefined,
+        onSend: async () => undefined,
+        onReply: async () => undefined,
+      }),
+    ),
+  );
+  expect(historicalHtml).toContain(enUS["docs.commentOldVersionTitle"]);
+  expect(historicalHtml).not.toContain('data-slot="doc-reply-trigger"');
 
   const signedOutHtml = renderToStaticMarkup(
     createElement(

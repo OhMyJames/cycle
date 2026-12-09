@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import type { DocAnchor, DocChanged, DocRead } from "@cycle/protocol";
@@ -539,4 +539,152 @@ test("criterion 10: daemon advertises docs capability and refuses legacy reposit
       }),
     );
   expect(commentErr).toEqual({ code: -32602, reason: "unsupported" });
+});
+
+test("materialized directory is removed after cleanup and symlinks outside cwd are refused", async () => {
+  const { dir: outside, dispose: disposeOutside } = await tempDir();
+  try {
+    const secretFile = join(outside, "secret.txt");
+    await writeFile(secretFile, "ORIGINAL_SECRET", "utf8");
+
+    const { documentId, comment, replyCount } = await start({
+      onPrompt: async ({ say }) => {
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m1",
+          content: { type: "text", text: "Done." },
+        });
+      },
+    });
+
+    const { commentId } = await comment(first, "ask", "Check cleanup");
+    await waitFor(replyCount(commentId, 2), "ask reply");
+    const cycleExists = await stat(join(work, ".cycle")).then(
+      () => true,
+      () => false,
+    );
+    expect(cycleExists).toBe(false);
+
+    await mkdir(join(work, ".cycle", "docs"), { recursive: true });
+    await symlink(outside, join(work, ".cycle", "docs", documentId));
+
+    const symlinkWriteErr = await comment(first, "ask", "Should not write outside").then(
+      () => "no error",
+      (e: { data?: { reason?: string } }) => e.data?.reason,
+    );
+    expect(symlinkWriteErr).toBe("outside");
+    expect(await readFile(secretFile, "utf8")).toBe("ORIGINAL_SECRET");
+  } finally {
+    await disposeOutside();
+  }
+});
+
+test("edit turn refuses to upload a symlinked materialized file pointing outside cwd", async () => {
+  const { dir: outside, dispose: disposeOutside } = await tempDir();
+  try {
+    const secretFile = join(outside, "secret.txt");
+    await writeFile(secretFile, "TOP_SECRET_CONTENT", "utf8");
+
+    const { store, documentId, comment, replyCount } = await start({
+      onPrompt: async ({ prompt, say }) => {
+        const rel = extractRelPath(prompt);
+        const target = join(work, rel);
+        await unlink(target);
+        await symlink(secretFile, target);
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m1",
+          content: { type: "text", text: "Swapped file." },
+        });
+      },
+    });
+
+    const { commentId } = await comment(first, "edit", "Edit this");
+    await waitFor(replyCount(commentId, 2), "symlink edit reply");
+    expect(store.versionsOf(documentId)).toHaveLength(1);
+    expect((await store.read({ documentId })).content).toBe(DOC);
+  } finally {
+    await disposeOutside();
+  }
+});
+
+test("edit turn broadcasts DOC_CHANGED with updated version even if writing the reply fails", async () => {
+  const baseStore = new InMemoryDocumentStore();
+  let mainDocId = "";
+  let failCompanionUpdate = false;
+  const wrappedStore = Object.assign(Object.create(Object.getPrototypeOf(baseStore)), baseStore, {
+    read: baseStore.read.bind(baseStore),
+    list: baseStore.list.bind(baseStore),
+    versions: baseStore.versions.bind(baseStore),
+    create: baseStore.create.bind(baseStore),
+    versionsOf: baseStore.versionsOf.bind(baseStore),
+    update: async (input: Parameters<InMemoryDocumentStore["update"]>[0]) => {
+      if (failCompanionUpdate && input.documentId !== mainDocId) {
+        throw new Error("companion store unavailable");
+      }
+      return baseStore.update(input);
+    },
+  }) as InMemoryDocumentStore;
+
+  const { documentId, docChanges, comment } = await start(
+    {
+      onPrompt: async ({ prompt, say }) => {
+        const rel = extractRelPath(prompt);
+        await writeFile(join(work, rel), `${DOC}\nEdited line.\n`, "utf8");
+        failCompanionUpdate = true;
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m1",
+          content: { type: "text", text: "Updated." },
+        });
+      },
+    },
+    { store: wrappedStore },
+  );
+  mainDocId = documentId;
+
+  const { commentId } = await comment(first, "edit", "Add a line");
+  await waitFor(
+    () =>
+      docChanges.some(
+        (ev) =>
+          "documentId" in ev &&
+          ev.documentId === documentId &&
+          ev.version === 2 &&
+          ev.comment?.commentId === commentId,
+      ),
+    "DOC_CHANGED after reply write failure",
+  );
+  expect(baseStore.versionsOf(documentId)).toHaveLength(2);
+});
+
+test("replying to a thread with a stale document version is rejected", async () => {
+  const { store, documentId, comment, replyCount } = await start({
+    onPrompt: async ({ say }) => {
+      await say({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "m1",
+        content: { type: "text", text: "First answer." },
+      });
+    },
+  });
+
+  const { commentId } = await comment(first, "ask", "Initial question");
+  await waitFor(replyCount(commentId, 2), "initial answer");
+
+  await store.update({
+    sessionId: (await store.read({ documentId })).createdBySessionId,
+    documentId,
+    content: `${DOC}\nNew version content.\n`,
+    baseVersion: 1,
+  });
+
+  const staleErr = await comment(first, "ask", "Follow up on old version", {
+    threadId: commentId,
+    version: 1,
+  }).then(
+    () => "no error",
+    (e: { data?: { reason?: string } }) => e.data?.reason,
+  );
+  expect(staleErr).toBe("stale");
 });
