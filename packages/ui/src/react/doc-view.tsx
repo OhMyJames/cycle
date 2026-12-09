@@ -357,7 +357,7 @@ export function StoredDocPage({
         ) : load.state === "error" ? (
           <StoredDocFailure reason={load.reason} detail={load.detail} onRetry={retry} />
         ) : (
-          <StateBlock tone="loading" title={t("docs.loading")} />
+          <StateBlock tone="loading" title={t("documents.loading")} />
         )}
       </div>
     </>
@@ -408,7 +408,9 @@ function StoredDocFailure({
   if (reason === "unsupported") {
     return <StateBlock tone="error" title={t("docs.commentUnsupported")} />;
   }
-  return <StateBlock tone="error" title={t("docs.readFailed")} reason={detail} action={retry} />;
+  return (
+    <StateBlock tone="error" title={t("documents.error.title")} reason={detail} action={retry} />
+  );
 }
 
 export function StoredDocPaper({

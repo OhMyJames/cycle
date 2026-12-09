@@ -167,6 +167,9 @@ test("a selection is offered for a comment once it has settled, and a question i
   const app = await mount({ doc: async (v) => readStored([], v ?? 2, 2) });
   await openStoredDoc(app, 2);
   await screen.findByText("0 open, 0 resolved");
+  expect(
+    screen.getByText("Select text in the Artifact to ask about it, or to ask for a change."),
+  ).toBeDefined();
   select("Second paragraph");
   expect(screen.queryByRole("button", { name: "Ask" })).toBeNull();
   await app.user.click(await screen.findByRole("button", { name: "Ask" }));
@@ -251,7 +254,7 @@ test("a thread whose text is gone says so", async () => {
   const app = await mount({ doc: async (v) => readStored([waiting, gone], v ?? 2, 2) });
   await openStoredDoc(app, 2);
   await screen.findByText("2 open, 0 resolved");
-  expect(screen.getByText("The text this was about is no longer in the document")).toBeDefined();
+  expect(screen.getByText("The text this was about is no longer in the Artifact")).toBeDefined();
 });
 
 test("Back and Escape return to the session", async () => {
@@ -312,7 +315,7 @@ test("stored cloud document preserves input on failure, disables on signed-out, 
   })) as HTMLTextAreaElement;
   await app.user.type(box, "Keep this draft{Enter}");
   expect(
-    await screen.findByText("Document storage is unavailable right now. Try again later."),
+    await screen.findByText("Artifact storage is unavailable right now. Try again later."),
   ).toBeDefined();
   expect(box.value).toBe("Keep this draft");
 
@@ -338,7 +341,7 @@ test("stored cloud document preserves input on failure, disables on signed-out, 
     }),
   );
   expect(await screen.findByText("Sign in to comment")).toBeDefined();
-  expect(screen.getByText("Sign in to Cycle Cloud to comment on this document.")).toBeDefined();
+  expect(screen.getByText("Sign in to Cycle Cloud to comment on this Artifact.")).toBeDefined();
   select("Second paragraph");
   await new Promise((r) => setTimeout(r, 320));
   expect(screen.queryByRole("button", { name: "Ask" })).toBeNull();

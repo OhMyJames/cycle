@@ -122,7 +122,7 @@ function buildManifestJson(publicPrefix: string): string {
   return JSON.stringify({
     name: "Cycle",
     short_name: "Cycle",
-    description: "Cycle projects and documents",
+    description: "Cycle projects and Artifacts",
     start_url: base,
     scope: base,
     display: "standalone",

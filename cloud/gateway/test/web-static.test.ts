@@ -240,6 +240,7 @@ describe("configured gateway serves web app, PWA manifest, icons, and service wo
     const manifest = (await res.json()) as {
       name: string;
       short_name: string;
+      description: string;
       start_url: string;
       scope: string;
       display: string;
@@ -250,6 +251,7 @@ describe("configured gateway serves web app, PWA manifest, icons, and service wo
 
     expect(manifest.name).toBe("Cycle");
     expect(manifest.short_name).toBe("Cycle");
+    expect(manifest.description).toBe("Cycle projects and Artifacts");
     expect(manifest.start_url).toBe("/gateway/app/");
     expect(manifest.scope).toBe("/gateway/app/");
     expect(manifest.display).toBe("standalone");

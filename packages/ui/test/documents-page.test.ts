@@ -201,7 +201,7 @@ test("stored document view renders Markdown safely without raw HTML or unsafe li
   expect(direct).not.toContain("javascript:alert");
 });
 
-test("en-US and zh-CN document copy keys are complete and never use Artifact wording", () => {
+test("en-US and zh-CN Artifacts copy keys are complete and use Artifacts wording in both locales", () => {
   const keys = [
     "loop.tab.documents",
     "documents.title",
@@ -225,6 +225,40 @@ test("en-US and zh-CN document copy keys are complete and never use Artifact wor
     "documentCard.updated",
     "documentCard.version",
     "documentCard.open",
+    "docs.emptyBody",
+    "docs.commentUnsupported",
+    "docs.commentSignedOut",
+    "docs.commentStoreUnavailable",
+    "docs.commentForbidden",
+    "docs.commentNoSession",
+    "docs.stale",
+    "docs.textGone",
+    "docs.stage.editing",
+  ] as const;
+
+  const artifactNamedKeys = [
+    "loop.tab.documents",
+    "documents.title",
+    "documents.loading",
+    "documents.empty.title",
+    "documents.empty.body",
+    "documents.signedOut.title",
+    "documents.signedOut.body",
+    "documents.notConfigured.title",
+    "documents.notConfigured.body",
+    "documents.error.title",
+    "documents.notFound.title",
+    "documents.notFound.body",
+    "documentCard.open",
+    "docs.emptyBody",
+    "docs.commentUnsupported",
+    "docs.commentSignedOut",
+    "docs.commentStoreUnavailable",
+    "docs.commentForbidden",
+    "docs.commentNoSession",
+    "docs.stale",
+    "docs.textGone",
+    "docs.stage.editing",
   ] as const;
 
   for (const key of keys) {
@@ -234,10 +268,18 @@ test("en-US and zh-CN document copy keys are complete and never use Artifact wor
     expect(typeof zh, `zh-CN missing ${key}`).toBe("string");
     expect(String(en).length, `en-US empty ${key}`).toBeGreaterThan(0);
     expect(String(zh).length, `zh-CN empty ${key}`).toBeGreaterThan(0);
-    expect(String(en).toLowerCase(), `en-US contains artifact in ${key}`).not.toContain("artifact");
-    expect(String(zh).toLowerCase(), `zh-CN contains artifact in ${key}`).not.toContain("artifact");
+    expect(String(en).toLowerCase(), `en-US contains document in ${key}`).not.toContain("document");
+    expect(String(zh), `zh-CN contains 文档 in ${key}`).not.toContain("文档");
   }
 
-  expect(enUS["loop.tab.documents"]).toBe("Documents");
-  expect(zhCN["loop.tab.documents"]).toBe("文档");
+  for (const key of artifactNamedKeys) {
+    expect(String(enUS[key]), `en-US missing Artifact in ${key}`).toContain("Artifact");
+    expect(String(zhCN[key]), `zh-CN missing Artifact in ${key}`).toContain("Artifact");
+  }
+
+  expect(enUS["loop.tab.documents"]).toBe("Artifacts");
+  expect(zhCN["loop.tab.documents"]).toBe("Artifacts");
+  expect(enUS["documents.title"]).toBe("Artifacts");
+  expect(zhCN["documents.title"]).toBe("Artifacts");
+  expect(enUS["documents.refresh"]).toBe("Reload Artifacts");
 });

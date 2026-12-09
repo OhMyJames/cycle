@@ -25,16 +25,16 @@ export type DocumentsHost = {
 class ToolRefusal extends Error {}
 
 const INSTRUCTIONS =
-  "Use these tools to create and revise Markdown documents when the user asks for a document, report, plan, spec, or similar deliverable, not for ordinary chat answers. " +
-  "After creating or updating a document, refer to it by title in your reply and do not paste the full body into chat. " +
-  "To revise a document created in this session, call update_document with the latest baseVersion (call read_document first if unsure) rather than creating a second document.";
+  "Use these tools to create and revise Markdown artifacts when the user asks for an artifact, report, plan, spec, or similar deliverable, not for ordinary chat answers. " +
+  "After creating or updating an artifact, refer to it by title in your reply and do not paste the full body into chat. " +
+  "To revise an artifact created in this session, call update_document with the latest baseVersion (call read_document first if unsure) rather than creating a second artifact.";
 
 const CREATE_DESC =
-  "Create a new Markdown document for this session (version 1). Use when the user asks for a document, report, plan, or other written deliverable.";
+  "Create a new Markdown artifact for this session (version 1). Use when the user asks for an artifact, report, plan, or other written deliverable.";
 const UPDATE_DESC =
-  "Replace the Markdown content of an existing document created by this session, producing a new version while preserving prior versions. Requires baseVersion matching the latest version.";
+  "Replace the Markdown content of an existing artifact created by this session, producing a new version while preserving prior versions. Requires baseVersion matching the latest version.";
 const READ_DESC =
-  "Read a Markdown document created by this session. Returns the latest version by default, or a specific historical version when version is provided.";
+  "Read a Markdown artifact created by this session. Returns the latest version by default, or a specific historical version when version is provided.";
 
 const TOOLS = [
   {
@@ -47,11 +47,11 @@ const TOOLS = [
           type: "string",
           minLength: 1,
           maxLength: DOCUMENT_TITLE_MAX_LENGTH,
-          description: `Document title (1-${DOCUMENT_TITLE_MAX_LENGTH} characters).`,
+          description: `Artifact title (1-${DOCUMENT_TITLE_MAX_LENGTH} characters).`,
         },
         content: {
           type: "string",
-          description: "Full Markdown content of the document.",
+          description: "Full Markdown content of the artifact.",
         },
       },
       required: ["title", "content"],
@@ -67,7 +67,7 @@ const TOOLS = [
         documentId: {
           type: "string",
           minLength: 1,
-          description: "Identifier of the document to update.",
+          description: "Identifier of the artifact to update.",
         },
         content: {
           type: "string",
@@ -92,7 +92,7 @@ const TOOLS = [
         documentId: {
           type: "string",
           minLength: 1,
-          description: "Identifier of the document to read.",
+          description: "Identifier of the artifact to read.",
         },
         version: {
           type: "integer",
@@ -127,17 +127,17 @@ const text = (v: unknown, isError = false) => ({
 const defaultStoreMessage = (code: DocumentStoreErrorCode): string => {
   switch (code) {
     case "not_found":
-      return "Document not found";
+      return "Artifact not found";
     case "forbidden":
-      return "Document was created by another session";
+      return "Artifact was created by another session";
     case "version_conflict":
-      return "Document version is stale; read the document first";
+      return "Artifact version is stale; read the artifact first";
     case "too_large":
-      return "Document content exceeds the maximum allowed size";
+      return "Artifact content exceeds the maximum allowed size";
     case "unauthenticated":
       return "Not signed in to Cycle cloud";
     case "unavailable":
-      return "Document store is unavailable";
+      return "Artifact store is unavailable";
   }
 };
 
@@ -146,7 +146,7 @@ const formatError = (err: unknown): string => {
     return err.message.trim() || defaultStoreMessage(err.code);
   }
   if (err instanceof Error) {
-    return err.message.trim() || "Document operation failed";
+    return err.message.trim() || "Artifact operation failed";
   }
   return String(err);
 };
@@ -172,7 +172,7 @@ const requireContent = (value: unknown, maxBytes: number): string => {
   if (typeof value !== "string") throw new ToolRefusal("content must be a string");
   const bytes = Buffer.byteLength(value, "utf8");
   if (bytes > maxBytes) {
-    throw new ToolRefusal(`Document content (${bytes} bytes) exceeds the ${maxBytes}-byte limit`);
+    throw new ToolRefusal(`Artifact content (${bytes} bytes) exceeds the ${maxBytes}-byte limit`);
   }
   return value;
 };
@@ -256,12 +256,12 @@ export const handleDocumentsMcp = async (
           const baseVersion = requirePositiveInt(args.baseVersion, "baseVersion");
           const existing = await host.store.read({ sessionId: sid, documentId });
           if (isReviewCompanionPath(existing.path)) {
-            throw new DocumentStoreError("not_found", `Document ${documentId} not found`);
+            throw new DocumentStoreError("not_found", `Artifact ${documentId} not found`);
           }
           if (existing.createdBySessionId !== sid) {
             throw new DocumentStoreError(
               "forbidden",
-              `Document ${documentId} was created by another session`,
+              `Artifact ${documentId} was created by another session`,
             );
           }
           const updated = await host.store.update({
@@ -294,12 +294,12 @@ export const handleDocumentsMcp = async (
           ...(version !== undefined ? { version } : {}),
         });
         if (isReviewCompanionPath(doc.path)) {
-          throw new DocumentStoreError("not_found", `Document ${documentId} not found`);
+          throw new DocumentStoreError("not_found", `Artifact ${documentId} not found`);
         }
         if (doc.createdBySessionId !== sid) {
           throw new DocumentStoreError(
             "forbidden",
-            `Document ${documentId} was created by another session`,
+            `Artifact ${documentId} was created by another session`,
           );
         }
         return result(
