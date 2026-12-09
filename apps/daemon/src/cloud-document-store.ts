@@ -85,12 +85,19 @@ type GatewayErrorBody = {
   maxBytes?: number;
 };
 
+export type DocumentProjectStore = {
+  get: (documentId: string) => string | undefined;
+  set: (documentId: string, projectKey: string) => void;
+};
+
 export type CloudDocumentStoreOptions = {
   baseUrl: string | (() => string | undefined | Promise<string | undefined>);
   getToken: () => string | undefined | Promise<string | undefined>;
   projectKey?: string | (() => string | undefined | Promise<string | undefined>);
-  projectResolver?: Pick<DocumentProjectResolver, "resolve">;
+  projectResolver?: Pick<DocumentProjectResolver, "resolve"> &
+    Partial<Pick<DocumentProjectResolver, "listProjects">>;
   resolveSessionCwd?: (sessionId: string) => string | undefined;
+  documentProjects?: DocumentProjectStore;
   maxContentBytes?: number;
   timeoutMs?: number;
   fetch?: typeof fetch;
@@ -211,6 +218,7 @@ export class CloudDocumentStore implements DocumentStore {
   readonly #projectKey: CloudDocumentStoreOptions["projectKey"];
   readonly #projectResolver: CloudDocumentStoreOptions["projectResolver"];
   readonly #resolveSessionCwd: CloudDocumentStoreOptions["resolveSessionCwd"];
+  readonly #documentProjects: DocumentProjectStore | undefined;
   readonly #timeoutMs: number;
   readonly #fetch: typeof fetch;
   readonly #metaCache = new Map<string, CachedDocMeta>();
@@ -225,6 +233,7 @@ export class CloudDocumentStore implements DocumentStore {
     this.#projectKey = options.projectKey;
     this.#projectResolver = options.projectResolver;
     this.#resolveSessionCwd = options.resolveSessionCwd;
+    this.#documentProjects = options.documentProjects;
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#fetch = options.fetch ?? globalThis.fetch;
   }
@@ -276,7 +285,7 @@ export class CloudDocumentStore implements DocumentStore {
           "Cloud document service returned an invalid create response",
         );
       }
-      setBounded(this.#docProjects, data.document.id, projectKey);
+      this.#rememberDocumentProject(data.document.id, projectKey);
       this.#metaCache.set(this.#cacheKey(res.baseUrl, projectKey, data.document.id), {
         title: input.title,
         path: data.document.path,
@@ -323,7 +332,7 @@ export class CloudDocumentStore implements DocumentStore {
         "Cloud document service returned an invalid update response",
       );
     }
-    setBounded(this.#docProjects, data.document.id, projectKey);
+    this.#rememberDocumentProject(data.document.id, projectKey);
     const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
     const title =
       this.#metaCache.get(key)?.title ?? titleFromPath(data.document.path, data.document.id);
@@ -365,7 +374,7 @@ export class CloudDocumentStore implements DocumentStore {
       data.encoding === "base64"
         ? Buffer.from(data.content, "base64").toString("utf8")
         : data.content;
-    setBounded(this.#docProjects, data.document.id, projectKey);
+    this.#rememberDocumentProject(data.document.id, projectKey);
     const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
     const cached = this.#metaCache.get(key);
     const title = cached?.title ?? titleFromPath(data.document.path, data.document.id);
@@ -411,11 +420,10 @@ export class CloudDocumentStore implements DocumentStore {
       throw new DocumentStoreError("not_found", "Project key is required");
     }
     await this.#resolveConnection();
-    const configuredKey = await this.#resolveProjectKey();
-    if (trimmed !== configuredKey) {
+    if (!(await this.#canListProject(trimmed))) {
       return [];
     }
-    const path = GATEWAY_DOCS_API.collectionPath(configuredKey);
+    const path = GATEWAY_DOCS_API.collectionPath(trimmed);
     const res = await this.#send("GET", path);
     const data = await this.#expectJson<{ documents?: unknown }>(res);
     if (!Array.isArray(data.documents) || !data.documents.every(isDocumentRecord)) {
@@ -426,12 +434,12 @@ export class CloudDocumentStore implements DocumentStore {
     }
     const entries = await Promise.all(
       data.documents.map(async (doc) => {
-        setBounded(this.#docProjects, doc.id, configuredKey);
-        const updatedAt = await this.#resolveUpdatedAt(doc, configuredKey);
+        this.#rememberDocumentProject(doc.id, trimmed);
+        const updatedAt = await this.#resolveUpdatedAt(doc, trimmed);
         return {
           documentId: doc.id,
           title:
-            this.#metaCache.get(this.#cacheKey(res.baseUrl, configuredKey, doc.id))?.title ??
+            this.#metaCache.get(this.#cacheKey(res.baseUrl, trimmed, doc.id))?.title ??
             titleFromPath(doc.path, doc.id),
           path: doc.path,
           latestVersion: doc.latestVersion,
@@ -524,6 +532,37 @@ export class CloudDocumentStore implements DocumentStore {
     return v1?.sessionId ?? "";
   }
 
+  #rememberDocumentProject(documentId: string, projectKey: string): void {
+    setBounded(this.#docProjects, documentId, projectKey);
+    this.#documentProjects?.set(documentId, projectKey);
+  }
+
+  async #resolveFallbackProjectKey(): Promise<string | undefined> {
+    if (this.#projectResolver) {
+      const candidate = (await this.#projectResolver.resolve({}))?.trim();
+      if (candidate) return candidate;
+    }
+    if (this.#projectKey !== undefined) {
+      const raw =
+        typeof this.#projectKey === "function" ? await this.#projectKey() : this.#projectKey;
+      const trimmed = raw?.trim();
+      if (trimmed) return trimmed;
+    }
+    return undefined;
+  }
+
+  async #canListProject(projectKey: string): Promise<boolean> {
+    const fallback = await this.#resolveFallbackProjectKey();
+    if (fallback === projectKey) return true;
+    if (this.#projectResolver?.listProjects) {
+      const projects = await this.#projectResolver.listProjects();
+      if (projects.some((p) => p.projectKey.trim() === projectKey)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async #tryResolveProjectKey(
     sessionId?: string,
     cwd?: string,
@@ -535,6 +574,11 @@ export class CloudDocumentStore implements DocumentStore {
     } else if (documentId !== undefined) {
       const cached = this.#docProjects.get(documentId);
       if (cached !== undefined) return cached;
+      const persisted = this.#documentProjects?.get(documentId)?.trim();
+      if (persisted) {
+        setBounded(this.#docProjects, documentId, persisted);
+        return persisted;
+      }
     }
 
     const gen = this.#cacheGen;

@@ -248,11 +248,36 @@ export class Daemon {
           now: this.#now,
           ...(opts.documentProjectKey ? { fallbackProjectKey: opts.documentProjectKey } : {}),
         });
+        const DOCUMENT_PROJECTS_NS = "document_projects";
         const cloudStore = new CloudDocumentStore({
           baseUrl: getBaseUrl,
           getToken,
           projectResolver,
           resolveSessionCwd: (sessionId) => this.#index.get(sessionId)?.cwd,
+          documentProjects: {
+            get: (documentId) => {
+              if (this.#db.isClosed) return undefined;
+              const raw = this.#db.hostGet(DOCUMENT_PROJECTS_NS, documentId)?.valueJson;
+              if (!raw) return undefined;
+              try {
+                const parsed = JSON.parse(raw) as unknown;
+                return typeof parsed === "string" && parsed.trim().length > 0
+                  ? parsed.trim()
+                  : undefined;
+              } catch {
+                return undefined;
+              }
+            },
+            set: (documentId, projectKey) => {
+              if (this.#db.isClosed) return;
+              this.#db.hostSet(
+                DOCUMENT_PROJECTS_NS,
+                documentId,
+                JSON.stringify(projectKey),
+                this.#now(),
+              );
+            },
+          },
         });
         this.#cloudDocs = cloudStore;
         const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {

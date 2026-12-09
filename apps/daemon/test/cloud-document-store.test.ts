@@ -1554,4 +1554,228 @@ describe("Daemon cloud document store registration", () => {
       ),
     ).toBe("unauthenticated");
   });
+
+  test("repo-matched document remains readable via _cycle/documents/read after gateway cache clear and daemon restart", async () => {
+    const token = "cyc_gw_persist_doc_project_token";
+    const gw = await startFakeGateway({
+      token,
+      projects: [
+        {
+          projectKey: "infra.CYC",
+          name: "Cycle",
+          repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        },
+      ],
+    });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-persist-doc-proj-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const matchedRepo = join(dataDir, "cycle-repo");
+    await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
+
+    const fake1 = fakeAgent({}, { mcpHttp: true });
+    const daemon1 = await Daemon.start({
+      dataDir,
+      agents: [fake1.definition],
+    });
+
+    let matchedDocId: string;
+    try {
+      const c1 = await connectClient(daemon1);
+      await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+        baseUrl: gw.baseUrl,
+        token,
+        userId: "user-1",
+        label: "desktop",
+      });
+
+      await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+      const docsServer = findDocsServer(fake1.log.news[0]) as HttpMcpServer;
+      expect(docsServer).toBeDefined();
+
+      const created = await callMcpTool(docsServer, "create_document", {
+        title: "Persisted Plan",
+        content: "# Plan v1",
+      });
+      expect(created.isError).toBe(false);
+      matchedDocId = (JSON.parse(created.text) as { documentId: string }).documentId;
+
+      const updated = await callMcpTool(docsServer, "update_document", {
+        documentId: matchedDocId,
+        content: "# Plan v2",
+        baseVersion: 1,
+      });
+      expect(updated.isError).toBe(false);
+
+      // Trigger gateway.onChange -> cloudStore.clearCache() without restart.
+      await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+        baseUrl: gw.baseUrl,
+        token,
+        userId: "user-1",
+        label: "desktop-refreshed",
+      });
+
+      const afterClear = (await c1.agent.request(P.documentsRead.name as `_${string}`, {
+        documentId: matchedDocId,
+      })) as P.DocumentReadResult;
+      expect(afterClear.content).toBe("# Plan v2");
+      expect(afterClear.version).toBe(2);
+    } finally {
+      await daemon1.close();
+    }
+
+    // Restart daemon with no configured fallback projectKey: read still resolves infra.CYC from cycle.db.
+    const fake2 = fakeAgent({}, { mcpHttp: true });
+    const daemon2 = await Daemon.start({
+      dataDir,
+      agents: [fake2.definition],
+    });
+    try {
+      const c2 = await connectClient(daemon2);
+      const latest = (await c2.agent.request(P.documentsRead.name as `_${string}`, {
+        documentId: matchedDocId,
+      })) as P.DocumentReadResult;
+      expect(latest.content).toBe("# Plan v2");
+      expect(latest.version).toBe(2);
+      expect(latest.latestVersion).toBe(2);
+
+      const v1 = (await c2.agent.request(P.documentsRead.name as `_${string}`, {
+        documentId: matchedDocId,
+        version: 1,
+      })) as P.DocumentReadResult;
+      expect(v1.content).toBe("# Plan v1");
+      expect(v1.version).toBe(1);
+    } finally {
+      await daemon2.close();
+    }
+
+    // Restart daemon with a different configured fallback projectKey: persisted project still wins over fallback.
+    const fake3 = fakeAgent({}, { mcpHttp: true });
+    const daemon3 = await Daemon.start({
+      dataDir,
+      agents: [fake3.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+    cleanups.push(() => daemon3.close());
+
+    const c3 = await connectClient(daemon3);
+    const withFallback = (await c3.agent.request(P.documentsRead.name as `_${string}`, {
+      documentId: matchedDocId,
+    })) as P.DocumentReadResult;
+    expect(withFallback.content).toBe("# Plan v2");
+    expect(withFallback.version).toBe(2);
+  });
+
+  test("_cycle/documents/list serves repo-matched projects with or without config fallback and returns empty list for unknown projects", async () => {
+    const token = "cyc_gw_list_matched_proj_token";
+    const gw = await startFakeGateway({
+      token,
+      projectKey: "cfg.FALLBACK",
+      projects: [
+        {
+          projectKey: "infra.CYC",
+          name: "Cycle",
+          repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        },
+      ],
+    });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-list-matched-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const matchedRepo = join(dataDir, "cycle-repo");
+    await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
+
+    const fake1 = fakeAgent({}, { mcpHttp: true });
+    const daemon1 = await Daemon.start({
+      dataDir,
+      agents: [fake1.definition],
+    });
+
+    let matchedDocId: string;
+    try {
+      const c1 = await connectClient(daemon1);
+      await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+        baseUrl: gw.baseUrl,
+        token,
+        userId: "user-1",
+        label: "desktop",
+      });
+
+      await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+      const docsServer = findDocsServer(fake1.log.news[0]) as HttpMcpServer;
+      expect(docsServer).toBeDefined();
+
+      const created = await callMcpTool(docsServer, "create_document", {
+        title: "Listed Plan",
+        content: "# Listed v1",
+      });
+      expect(created.isError).toBe(false);
+      matchedDocId = (JSON.parse(created.text) as { documentId: string }).documentId;
+
+      const listedMatched = (await c1.agent.request(P.documentsList.name as `_${string}`, {
+        projectKey: "infra.CYC",
+      })) as P.DocumentListResult;
+      expect(listedMatched.documents.map((d) => d.documentId)).toEqual([matchedDocId]);
+
+      const listedUnknown = (await c1.agent.request(P.documentsList.name as `_${string}`, {
+        projectKey: "unknown.PROJ",
+      })) as P.DocumentListResult;
+      expect(listedUnknown).toEqual({ documents: [] });
+    } finally {
+      await daemon1.close();
+    }
+
+    // With a different configured fallback projectKey, both the repo-matched project and fallback are listable.
+    const fake2 = fakeAgent({}, { mcpHttp: true });
+    const daemon2 = await Daemon.start({
+      dataDir,
+      agents: [fake2.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+    cleanups.push(() => daemon2.close());
+
+    const c2 = await connectClient(daemon2);
+    const listedMatchedWithFallback = (await c2.agent.request(
+      P.documentsList.name as `_${string}`,
+      { projectKey: "infra.CYC" },
+    )) as P.DocumentListResult;
+    expect(listedMatchedWithFallback.documents.map((d) => d.documentId)).toEqual([matchedDocId]);
+
+    const listedFallback = (await c2.agent.request(P.documentsList.name as `_${string}`, {
+      projectKey: "cfg.FALLBACK",
+    })) as P.DocumentListResult;
+    expect(listedFallback).toEqual({ documents: [] });
+
+    const listedUnknownWithFallback = (await c2.agent.request(
+      P.documentsList.name as `_${string}`,
+      { projectKey: "unknown.PROJ" },
+    )) as P.DocumentListResult;
+    expect(listedUnknownWithFallback).toEqual({ documents: [] });
+
+    // Signed-in user with no config and no cloud projects gets empty list instead of unavailable.
+    const emptyGw = await startFakeGateway({ token, projects: [] });
+    cleanups.push(emptyGw.stop);
+    const emptyDir = await mkdtemp(join(tmpdir(), "cycle-daemon-list-empty-"));
+    cleanups.push(() => rm(emptyDir, { recursive: true, force: true }));
+    const emptyDaemon = await Daemon.start({
+      dataDir: emptyDir,
+      agents: [fakeAgent({}, { mcpHttp: true }).definition],
+    });
+    cleanups.push(() => emptyDaemon.close());
+    const cEmpty = await connectClient(emptyDaemon);
+    await cEmpty.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl: emptyGw.baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+    const emptyRes = (await cEmpty.agent.request(P.documentsList.name as `_${string}`, {
+      projectKey: "any.PROJ",
+    })) as P.DocumentListResult;
+    expect(emptyRes).toEqual({ documents: [] });
+  });
 });
