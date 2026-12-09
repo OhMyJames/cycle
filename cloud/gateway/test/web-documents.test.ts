@@ -32,16 +32,22 @@ const makeDataDir = () => {
   return dir;
 };
 
-const makeProject = (keyName: string, name?: string): ProjectInput => ({
+const makeProject = (
+  keyName: string,
+  name?: string,
+  repo?: Partial<ProjectInput["repo"]>,
+  planKey?: string,
+): ProjectInput => ({
   key: keyName,
   name: name ?? `Project ${keyName}`,
   planUrl: "https://plan.example.com",
-  planKey: `secret-plan-key-${keyName}`,
+  planKey: planKey ?? `secret-plan-key-${keyName}`,
   repo: {
     forge: "github",
     url: `https://github.com/org/${keyName}`,
     defaultBranch: "main",
     token: `ghp_secret_token_${keyName}`,
+    ...repo,
   },
   settings: { internalSecret: "do-not-expose" },
 });
@@ -471,5 +477,125 @@ describe("cookie auth boundaries, read-only enforcement, and CSRF protection", (
       expect(validAttempt.ctx.authKind).toBe("web_cookie");
       expect(validAttempt.ctx.scopes).toBeUndefined();
     }
+  });
+});
+
+describe("GET /v1/projects repo metadata and secret redaction", () => {
+  test("returns repo.forge and repo.url for github and self-hosted gitlab projects without leaking secrets or invisible projects", async () => {
+    const admin = loginUser("admin", ["admin@x.io"]);
+    const alice = loginUser("alice");
+    const bob = loginUser("bob");
+
+    const secrets = [
+      "ghp_super_secret_gh_token_991",
+      "glpat_super_secret_gl_token_992",
+      "glpat_hidden_secret_993",
+      "PLAN-SECRET-GH-771",
+      "PLAN-SECRET-GL-772",
+      "PLAN-SECRET-HIDDEN-773",
+      "do-not-expose",
+    ];
+
+    store.createProject(
+      makeProject(
+        "gh-app",
+        "GitHub App",
+        {
+          forge: "github",
+          url: "https://github.com/org/gh-app",
+          token: "ghp_super_secret_gh_token_991",
+        },
+        "PLAN-SECRET-GH-771",
+      ),
+    );
+    store.createProject(
+      makeProject(
+        "gl-selfhosted",
+        "Search Food",
+        {
+          forge: "gitlab",
+          url: "https://code.hicaspian.com/team/search_food",
+          token: "glpat_super_secret_gl_token_992",
+        },
+        "PLAN-SECRET-GL-772",
+      ),
+    );
+    store.createProject(
+      makeProject(
+        "hidden-proj",
+        "Hidden Project",
+        {
+          forge: "gitlab",
+          url: "https://gitlab.internal.example/sec/hidden",
+          token: "glpat_hidden_secret_993",
+        },
+        "PLAN-SECRET-HIDDEN-773",
+      ),
+    );
+    store.addProjectMember("gh-app", alice.id);
+    store.addProjectMember("gl-selfhosted", alice.id);
+
+    const aliceSess = createWebSessionFor(alice, "alice-repo");
+    const aliceGwToken = mintToken(alice.id, "alice-cli");
+    const aliceAuthHeaders: Array<Record<string, string>> = [
+      { cookie: aliceSess.cookie },
+      { authorization: `Bearer ${accessJwt(alice.id)}` },
+      { authorization: `Bearer ${aliceGwToken}` },
+    ];
+
+    for (const headers of aliceAuthHeaders) {
+      const res = await reqJson("GET", "/v1/projects", headers);
+      expect(res.status).toBe(200);
+      const rawText = await res.text();
+      for (const secret of secrets) {
+        expect(rawText).not.toContain(secret);
+      }
+      expect(rawText).not.toContain("hidden-proj");
+      expect(rawText).not.toContain("https://gitlab.internal.example/sec/hidden");
+
+      const body = JSON.parse(rawText) as {
+        projects: Array<{ key: string; name: string; repo: Record<string, unknown> }>;
+      };
+      expect(body.projects.map((p) => ({ key: p.key, repo: p.repo }))).toEqual([
+        {
+          key: "gh-app",
+          repo: { forge: "github", url: "https://github.com/org/gh-app" },
+        },
+        {
+          key: "gl-selfhosted",
+          repo: { forge: "gitlab", url: "https://code.hicaspian.com/team/search_food" },
+        },
+      ]);
+    }
+
+    const bobSess = createWebSessionFor(bob, "bob-repo");
+    const bobRes = await reqJson("GET", "/v1/projects", { cookie: bobSess.cookie });
+    expect(bobRes.status).toBe(200);
+    expect(await bobRes.json()).toEqual({ projects: [] });
+
+    const adminSess = createWebSessionFor(admin, "admin-repo");
+    const adminRes = await reqJson("GET", "/v1/projects", { cookie: adminSess.cookie });
+    expect(adminRes.status).toBe(200);
+    const adminRaw = await adminRes.text();
+    for (const secret of secrets) {
+      expect(adminRaw).not.toContain(secret);
+    }
+    const adminBody = JSON.parse(adminRaw) as {
+      projects: Array<{ key: string; repo: Record<string, unknown> }>;
+    };
+    expect(adminBody.projects.map((p) => ({ key: p.key, repo: p.repo }))).toEqual([
+      {
+        key: "gh-app",
+        repo: { forge: "github", url: "https://github.com/org/gh-app" },
+      },
+      {
+        key: "gl-selfhosted",
+        repo: { forge: "gitlab", url: "https://code.hicaspian.com/team/search_food" },
+      },
+      {
+        key: "hidden-proj",
+        repo: { forge: "gitlab", url: "https://gitlab.internal.example/sec/hidden" },
+      },
+    ]);
   });
 });
