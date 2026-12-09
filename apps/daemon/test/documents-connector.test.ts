@@ -1,9 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import * as P from "@cycle/protocol";
-import { LOOP_API_PROJECTS_LIST } from "@cycle/protocol/loop";
 import { DOCUMENTS_CONNECTOR_ID, DOCUMENTS_SERVER_NAME } from "../src/connectors/documents-mcp.ts";
 import {
   type CloudProjectEntry,
@@ -365,41 +364,50 @@ const fakeProjectsFetch =
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     opts.onCall?.(url, init);
     if (opts.delayMs) await Bun.sleep(opts.delayMs);
-    return new Response(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        result: { projects },
-      }),
-      { status: 200, headers: { "content-type": "application/json" } },
-    );
+    return new Response(JSON.stringify({ projects }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
   };
 
-test("normalizeRepoUrl normalizes ssh, https, .git suffix, trailing slash, ports, and case", () => {
+test("normalizeRepoUrl normalizes ssh, https, .git suffix, trailing slash, ports, and host-insensitive/path-sensitive case", () => {
   expect(normalizeRepoUrl("https://GitHub.com/OhMyJames/Cycle.git")).toEqual({
     host: "github.com",
-    path: "ohmyjames/cycle",
-    canonical: "github.com/ohmyjames/cycle",
+    path: "OhMyJames/Cycle",
+    canonical: "github.com/OhMyJames/Cycle",
   });
   expect(normalizeRepoUrl("git@github.com:OhMyJames/Cycle.git")).toEqual({
     host: "github.com",
-    path: "ohmyjames/cycle",
-    canonical: "github.com/ohmyjames/cycle",
+    path: "OhMyJames/Cycle",
+    canonical: "github.com/OhMyJames/Cycle",
   });
   expect(normalizeRepoUrl("ssh://git@GitHub.COM:22/OhMyJames/Cycle/")).toEqual({
     host: "github.com",
-    path: "ohmyjames/cycle",
-    canonical: "github.com/ohmyjames/cycle",
+    path: "OhMyJames/Cycle",
+    canonical: "github.com/OhMyJames/Cycle",
+  });
+  expect(normalizeRepoUrl("https://github.com/ohmyjames/cycle.git")?.canonical).not.toBe(
+    normalizeRepoUrl("https://github.com/OhMyJames/Cycle.git")?.canonical,
+  );
+  expect(normalizeRepoUrl("git@code.hicaspian.com:ai/search_food.git")).toEqual({
+    host: "code.hicaspian.com",
+    path: "ai/search_food",
+    canonical: "code.hicaspian.com/ai/search_food",
+  });
+  expect(normalizeRepoUrl("https://CODE.HICASPIAN.COM/ai/search_food.git")).toEqual({
+    host: "code.hicaspian.com",
+    path: "ai/search_food",
+    canonical: "code.hicaspian.com/ai/search_food",
   });
   expect(normalizeRepoUrl("https://token@gitlab.corp.internal:8443/Team/Sub/Repo.GIT")).toEqual({
     host: "gitlab.corp.internal",
-    path: "team/sub/repo",
-    canonical: "gitlab.corp.internal/team/sub/repo",
+    path: "Team/Sub/Repo",
+    canonical: "gitlab.corp.internal/Team/Sub/Repo",
   });
   expect(normalizeRepoUrl("git@gitlab.corp.internal:Team/Sub/Repo")).toEqual({
     host: "gitlab.corp.internal",
-    path: "team/sub/repo",
-    canonical: "gitlab.corp.internal/team/sub/repo",
+    path: "Team/Sub/Repo",
+    canonical: "gitlab.corp.internal/Team/Sub/Repo",
   });
   expect(normalizeRepoUrl("git://github.com/owner/repo.git")).toEqual({
     host: "github.com",
@@ -413,57 +421,79 @@ test("normalizeRepoUrl normalizes ssh, https, .git suffix, trailing slash, ports
   expect(normalizeRepoUrl("https://github.com/only-owner")).toBeUndefined();
 });
 
-test("resolveRepoIdentityFromCwd reads git remote from temp repo and subdirectories", async () => {
+test("resolveRepoIdentityFromCwd reads git remote only for trusted repos and runs no git when untrusted", async () => {
   const repoDir = join(dir, "sample-repo");
   const subDir = join(repoDir, "packages", "sub");
-  await initGitRepoWithRemote(repoDir, "git@github.com:OhMyJames/Cycle.git");
+  await initGitRepoWithRemote(repoDir, "git@code.hicaspian.com:ai/search_food.git");
   await mkdir(subDir, { recursive: true });
 
-  const fromRoot = await resolveRepoIdentityFromCwd(repoDir);
+  // Untrusted by default and when trusts returns false: runs zero git calls.
+  let untrustedGitCalls = 0;
+  const spyExecGit = async () => {
+    untrustedGitCalls += 1;
+    return undefined;
+  };
+  expect(await resolveRepoIdentityFromCwd(repoDir)).toBeUndefined();
+  expect(await resolveRepoIdentityFromCwd(repoDir, () => false, spyExecGit)).toBeUndefined();
+  expect(await resolveRepoIdentityFromCwd(subDir, () => false, spyExecGit)).toBeUndefined();
+  expect(untrustedGitCalls).toBe(0);
+
+  // Trusted repo reads origin from root and subdirectories.
+  const fromRoot = await resolveRepoIdentityFromCwd(repoDir, () => true);
   expect(fromRoot).toEqual({
-    host: "github.com",
-    path: "ohmyjames/cycle",
-    canonical: "github.com/ohmyjames/cycle",
+    host: "code.hicaspian.com",
+    path: "ai/search_food",
+    canonical: "code.hicaspian.com/ai/search_food",
   });
 
-  const fromSub = await resolveRepoIdentityFromCwd(subDir);
+  const fromSub = await resolveRepoIdentityFromCwd(subDir, () => true);
   expect(fromSub).toEqual(fromRoot);
 
   const nonGitDir = join(dir, "not-a-repo");
   await mkdir(nonGitDir, { recursive: true });
-  expect(await resolveRepoIdentityFromCwd(nonGitDir)).toBeUndefined();
+  expect(await resolveRepoIdentityFromCwd(nonGitDir, () => true)).toBeUndefined();
 });
 
-test("DocumentProjectResolver: match beats config, no match falls back to config, neither gives undefined", async () => {
-  const repoDir = join(dir, "matched-repo");
-  await initGitRepoWithRemote(repoDir, "https://github.com/OhMyJames/cycle.git");
+test("DocumentProjectResolver fetches GET /v1/projects, matches self-hosted GitLab ssh vs https, and prevents cross-host matching", async () => {
+  const gitlabDir = join(dir, "self-hosted-gitlab");
+  await initGitRepoWithRemote(gitlabDir, "git@code.hicaspian.com:ai/search_food.git");
 
-  const unmatchedDir = join(dir, "unmatched-repo");
-  await initGitRepoWithRemote(unmatchedDir, "https://github.com/other/repo.git");
+  const githubComDir = join(dir, "github-com-repo");
+  await initGitRepoWithRemote(githubComDir, "https://github.com/org/repo.git");
+
+  const gheDir = join(dir, "github-enterprise-repo");
+  await initGitRepoWithRemote(gheDir, "https://github.enterprise.internal/org/repo.git");
+
+  const wrongCaseDir = join(dir, "wrong-case-repo");
+  await initGitRepoWithRemote(wrongCaseDir, "https://github.com/ORG/REPO.git");
 
   const calls: Array<{
     url: string;
     method: string | undefined;
     auth: string | null;
-    rpcMethod: unknown;
+    accept: string | null;
   }> = [];
   const fetchFn = fakeProjectsFetch(
     [
       {
-        projectKey: "infra.CYC",
-        name: "Cycle",
-        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        key: "ai.FOOD",
+        name: "Search Food",
+        repo: { forge: "gitlab", url: "https://code.hicaspian.com/ai/search_food.git" },
+      },
+      {
+        key: "oss.GH",
+        name: "Public GH",
+        repo: { forge: "github", url: "https://github.com/org/repo.git" },
       },
     ],
     {
       onCall: (url, init) => {
         const headers = new Headers(init?.headers);
-        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
         calls.push({
           url,
           method: init?.method,
           auth: headers.get("authorization"),
-          rpcMethod: body?.method,
+          accept: headers.get("accept"),
         });
       },
     },
@@ -473,165 +503,167 @@ test("DocumentProjectResolver: match beats config, no match falls back to config
     baseUrl: "https://gateway.example.test/",
     getToken: () => "tok-secret-123",
     fallbackProjectKey: "fallback.PROJ",
+    trusts: () => true,
     fetch: fetchFn,
   });
 
-  expect(await resolverWithFallback.resolve({ cwd: repoDir })).toBe("infra.CYC");
+  expect(await resolverWithFallback.resolveOutcome({ cwd: gitlabDir })).toEqual({
+    status: "resolved",
+    projectKey: "ai.FOOD",
+    source: "repo",
+  });
   expect(calls).toHaveLength(1);
   expect(calls[0]).toEqual({
-    url: "https://gateway.example.test/loop/rpc",
-    method: "POST",
+    url: "https://gateway.example.test/v1/projects",
+    method: "GET",
     auth: "Bearer tok-secret-123",
-    rpcMethod: LOOP_API_PROJECTS_LIST,
+    accept: "application/json",
   });
 
-  expect(await resolverWithFallback.resolve({ cwd: unmatchedDir })).toBe("fallback.PROJ");
+  expect(await resolverWithFallback.resolve({ cwd: githubComDir })).toBe("oss.GH");
+  // Same path on GitHub Enterprise host does NOT cross-match github.com project.
+  expect(await resolverWithFallback.resolve({ cwd: gheDir })).toBe("fallback.PROJ");
+  // Path is case-sensitive.
+  expect(await resolverWithFallback.resolve({ cwd: wrongCaseDir })).toBe("fallback.PROJ");
 
   const resolverNoFallback = new DocumentProjectResolver({
     baseUrl: "https://gateway.example.test",
     getToken: () => "tok-secret-123",
+    trusts: () => true,
     fetch: fetchFn,
   });
-  expect(await resolverNoFallback.resolve({ cwd: unmatchedDir })).toBeUndefined();
+  expect(await resolverNoFallback.resolve({ cwd: gheDir })).toBeUndefined();
+  expect(await resolverNoFallback.resolveOutcome({ cwd: gheDir })).toMatchObject({
+    status: "unavailable",
+  });
 });
 
-test("matchProjectForRepo requires strict forge host match and chooses deterministically on multiple matches", () => {
+test("matchProjectForRepo never auto-picks on multiple matches, respects config in matched set, and enforces host+path equality", () => {
   const ghRepo = normalizeRepoUrl("https://github.com/org/repo.git");
-  const glRepo = normalizeRepoUrl("https://gitlab.com/org/repo.git");
-  const corpGlRepo = normalizeRepoUrl("https://gitlab.corp/org/repo.git");
-  const fakeGhRepo = normalizeRepoUrl("https://mygithub.example.com/org/repo.git");
+  const gheRepo = normalizeRepoUrl("https://github.corp.internal/org/repo.git");
+  const glRepo = normalizeRepoUrl("git@code.hicaspian.com:ai/search_food.git");
   expect(ghRepo).toBeDefined();
+  expect(gheRepo).toBeDefined();
   expect(glRepo).toBeDefined();
-  expect(corpGlRepo).toBeDefined();
-  expect(fakeGhRepo).toBeDefined();
-  if (!ghRepo || !glRepo || !corpGlRepo || !fakeGhRepo) return;
+  if (!ghRepo || !gheRepo || !glRepo) return;
 
-  // Same host and path: lexicographically smallest projectKey wins regardless of input order.
+  const duplicateProjects: CloudProjectEntry[] = [
+    {
+      key: "team.ZETA",
+      name: "Zeta",
+      repo: { forge: "github", url: "https://github.com/org/repo.git" },
+    },
+    {
+      key: "team.ALPHA",
+      name: "Alpha",
+      repo: { forge: "github", url: "git@github.com:org/repo" },
+    },
+  ];
+
+  // Multiple matches without config -> unavailable naming conflicting projects (no alphabetical pick).
+  const conflictNoConfig = matchProjectForRepo(duplicateProjects, ghRepo);
+  expect(conflictNoConfig.status).toBe("unavailable");
+  if (conflictNoConfig.status === "unavailable") {
+    expect(conflictNoConfig.conflicts).toEqual(["team.ALPHA", "team.ZETA"]);
+    expect(conflictNoConfig.reason).toContain("team.ALPHA");
+    expect(conflictNoConfig.reason).toContain("team.ZETA");
+  }
+
+  // Multiple matches with config in matched set -> picks configured project.
+  expect(matchProjectForRepo(duplicateProjects, ghRepo, "team.ZETA")).toEqual({
+    status: "resolved",
+    projectKey: "team.ZETA",
+    source: "fallback",
+  });
+
+  // Multiple matches with config NOT in matched set -> unavailable naming conflicting projects.
+  const conflictOtherConfig = matchProjectForRepo(duplicateProjects, ghRepo, "team.OTHER");
+  expect(conflictOtherConfig.status).toBe("unavailable");
+  if (conflictOtherConfig.status === "unavailable") {
+    expect(conflictOtherConfig.conflicts).toEqual(["team.ALPHA", "team.ZETA"]);
+  }
+
+  // Same path on GitHub Enterprise does NOT match github.com projects.
+  expect(matchProjectForRepo(duplicateProjects, gheRepo).status).toBe("unavailable");
+  expect(matchProjectForRepo(duplicateProjects, gheRepo, "cfg.FALLBACK")).toEqual({
+    status: "resolved",
+    projectKey: "cfg.FALLBACK",
+    source: "fallback",
+  });
+
+  // Self-hosted GitLab matches by full host+path equality.
   expect(
     matchProjectForRepo(
       [
         {
-          projectKey: "team.ZETA",
-          name: "Zeta",
-          repo: { displayName: "org/repo", forge: "github" },
-        },
-        {
-          projectKey: "team.ALPHA",
-          name: "Alpha",
-          repo: { displayName: "ORG/REPO", forge: "github" },
-        },
-        {
-          projectKey: "team.BETA",
-          name: "Beta",
-          repo: { displayName: "org/repo", forge: "github" },
+          key: "ai.FOOD",
+          name: "Food",
+          repo: { forge: "gitlab", url: "https://code.hicaspian.com/ai/search_food.git" },
         },
       ],
-      ghRepo,
-    ),
-  ).toBe("team.ALPHA");
-
-  // Strict forge host match: gitlab project never matches github.com, and github project never matches gitlab.com.
-  expect(
-    matchProjectForRepo(
-      [{ projectKey: "a.GITLAB", name: "GL", repo: { displayName: "org/repo", forge: "gitlab" } }],
-      ghRepo,
-    ),
-  ).toBeUndefined();
-  expect(
-    matchProjectForRepo(
-      [{ projectKey: "a.GITHUB", name: "GH", repo: { displayName: "org/repo", forge: "github" } }],
       glRepo,
     ),
-  ).toBeUndefined();
-  expect(
-    matchProjectForRepo(
-      [{ projectKey: "a.GITLAB", name: "GL", repo: { displayName: "org/repo", forge: "gitlab" } }],
-      glRepo,
-    ),
-  ).toBe("a.GITLAB");
-
-  // Non-canonical hosts that merely contain "github" or "gitlab" never match.
-  const bothForges: CloudProjectEntry[] = [
-    { projectKey: "a.GITHUB", name: "GH", repo: { displayName: "org/repo", forge: "github" } },
-    { projectKey: "b.GITLAB", name: "GL", repo: { displayName: "org/repo", forge: "gitlab" } },
-  ];
-  expect(matchProjectForRepo(bothForges, corpGlRepo)).toBeUndefined();
-  expect(matchProjectForRepo(bothForges, fakeGhRepo)).toBeUndefined();
-
-  // Direct RepoIdentity inputs with mixed case or .git suffix still normalize cleanly.
-  expect(
-    matchProjectForRepo(bothForges, {
-      host: "GitHub.COM",
-      path: "/ORG/Repo.git/",
-      canonical: "GitHub.COM/ORG/Repo.git",
-    }),
-  ).toBe("a.GITHUB");
+  ).toEqual({
+    status: "resolved",
+    projectKey: "ai.FOOD",
+    source: "repo",
+  });
 });
 
-test("DocumentProjectResolver resolves multi-match, host/forge mismatch, scp-style, and .git-suffixed git remotes", async () => {
-  const scpGitHubDir = join(dir, "scp-github-repo");
-  await initGitRepoWithRemote(scpGitHubDir, "git@github.com:OhMyJames/Cycle.git");
-
-  const scpGitLabDir = join(dir, "scp-gitlab-repo");
-  await initGitRepoWithRemote(scpGitLabDir, "git@gitlab.com:Team/Sub/Service");
-
-  const httpsNoGitDir = join(dir, "https-no-git-repo");
-  await initGitRepoWithRemote(httpsNoGitDir, "https://github.com/OhMyJames/Cycle");
-
-  const wrongForgeDir = join(dir, "wrong-forge-repo");
-  await initGitRepoWithRemote(wrongForgeDir, "git@gitlab.com:OhMyJames/Cycle.git");
-
-  const nonCanonicalHostDir = join(dir, "non-canonical-host-repo");
-  await initGitRepoWithRemote(nonCanonicalHostDir, "git@github.corp.internal:OhMyJames/Cycle.git");
-
-  const upstreamOnlyDir = join(dir, "upstream-only-repo");
-  await initGitRepoWithRemote(upstreamOnlyDir, "git@github.com:OhMyJames/Cycle.git", "upstream");
+test("DocumentProjectResolver handles multiple matches with and without config", async () => {
+  const dupDir = join(dir, "dup-repo");
+  await initGitRepoWithRemote(dupDir, "git@github.com:org/shared.git");
 
   const fetchFn = fakeProjectsFetch([
     {
-      projectKey: "team.ZETA",
-      name: "Cycle Zeta",
-      repo: { displayName: "OhMyJames/cycle", forge: "github" },
+      key: "team.ZETA",
+      name: "Shared Zeta",
+      repo: { forge: "github", url: "https://github.com/org/shared.git" },
     },
     {
-      projectKey: "team.ALPHA",
-      name: "Cycle Alpha",
-      repo: { displayName: "ohmyjames/cycle.git", forge: "github" },
-    },
-    {
-      projectKey: "team.BETA",
-      name: "Cycle Beta",
-      repo: { displayName: "OHMYJAMES/CYCLE", forge: "github" },
-    },
-    {
-      projectKey: "team.GITLAB",
-      name: "Service",
-      repo: { displayName: "team/sub/service", forge: "gitlab" },
+      key: "team.ALPHA",
+      name: "Shared Alpha",
+      repo: { forge: "github", url: "https://github.com/org/shared" },
     },
   ]);
 
-  const resolverWithFallback = new DocumentProjectResolver({
+  const noConfig = new DocumentProjectResolver({
     baseUrl: "https://gateway.example.test",
     getToken: () => "tok-123",
-    fallbackProjectKey: "cfg.FALLBACK",
+    trusts: () => true,
     fetch: fetchFn,
   });
+  const outcomeNoConfig = await noConfig.resolveOutcome({ cwd: dupDir });
+  expect(outcomeNoConfig.status).toBe("unavailable");
+  if (outcomeNoConfig.status === "unavailable") {
+    expect(outcomeNoConfig.conflicts).toEqual(["team.ALPHA", "team.ZETA"]);
+    expect(outcomeNoConfig.reason).toContain("team.ALPHA");
+    expect(outcomeNoConfig.reason).toContain("team.ZETA");
+  }
+  expect(await noConfig.resolve({ cwd: dupDir })).toBeUndefined();
 
-  expect(await resolverWithFallback.resolve({ cwd: scpGitHubDir })).toBe("team.ALPHA");
-  expect(await resolverWithFallback.resolve({ cwd: httpsNoGitDir })).toBe("team.ALPHA");
-  expect(await resolverWithFallback.resolve({ cwd: upstreamOnlyDir })).toBe("team.ALPHA");
-  expect(await resolverWithFallback.resolve({ cwd: scpGitLabDir })).toBe("team.GITLAB");
-  expect(await resolverWithFallback.resolve({ cwd: wrongForgeDir })).toBe("cfg.FALLBACK");
-  expect(await resolverWithFallback.resolve({ cwd: nonCanonicalHostDir })).toBe("cfg.FALLBACK");
-
-  const resolverNoFallback = new DocumentProjectResolver({
+  const matchingConfig = new DocumentProjectResolver({
     baseUrl: "https://gateway.example.test",
     getToken: () => "tok-123",
+    fallbackProjectKey: "team.ZETA",
+    trusts: () => true,
     fetch: fetchFn,
   });
+  expect(await matchingConfig.resolveOutcome({ cwd: dupDir })).toEqual({
+    status: "resolved",
+    projectKey: "team.ZETA",
+    source: "fallback",
+  });
 
-  expect(await resolverNoFallback.resolve({ cwd: wrongForgeDir })).toBeUndefined();
-  expect(await resolverNoFallback.resolve({ cwd: nonCanonicalHostDir })).toBeUndefined();
+  const nonMatchingConfig = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-123",
+    fallbackProjectKey: "team.OTHER",
+    trusts: () => true,
+    fetch: fetchFn,
+  });
+  expect((await nonMatchingConfig.resolveOutcome({ cwd: dupDir })).status).toBe("unavailable");
+  expect(await nonMatchingConfig.resolve({ cwd: dupDir })).toBeUndefined();
 });
 
 test("DocumentProjectResolver is a standalone @cycle/daemon export and falls through on missing/invalid/non-git cwd and missing gateway URL or token", async () => {
@@ -650,9 +682,9 @@ test("DocumentProjectResolver is a standalone @cycle/daemon export and falls thr
   const trackingFetch = fakeProjectsFetch(
     [
       {
-        projectKey: "infra.CYC",
+        key: "infra.CYC",
         name: "Cycle",
-        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
       },
     ],
     {
@@ -666,6 +698,7 @@ test("DocumentProjectResolver is a standalone @cycle/daemon export and falls thr
     baseUrl: "https://gateway.example.test",
     getToken: () => "tok-123",
     fallbackProjectKey: "cfg.FALLBACK",
+    trusts: () => true,
     fetch: trackingFetch,
   });
 
@@ -683,6 +716,7 @@ test("DocumentProjectResolver is a standalone @cycle/daemon export and falls thr
   const withoutFallback = new ExportedDocumentProjectResolver({
     baseUrl: "https://gateway.example.test",
     getToken: () => "tok-123",
+    trusts: () => true,
     fetch: trackingFetch,
   });
   expect(await withoutFallback.resolve({})).toBeUndefined();
@@ -731,46 +765,38 @@ test("DocumentProjectResolver is a standalone @cycle/daemon export and falls thr
   expect(fetchCalls).toBe(0);
 });
 
-test("DocumentProjectResolver does not cache failed fetches and refreshes cache after TTL", async () => {
+test("DocumentProjectResolver negative-caches failed fetches briefly and refreshes positive cache after TTL", async () => {
   let nowMs = 1_000;
   let attempt = 0;
   const fetchFn: ProjectFetch = async () => {
     attempt += 1;
     if (attempt === 1) {
-      return new Response(JSON.stringify({ error: "loop_paused" }), { status: 503 });
+      return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
     }
     if (attempt === 2) {
       return Response.json({
-        jsonrpc: "2.0",
-        id: 1,
-        result: {
-          projects: [
-            {
-              projectKey: "infra.CYC",
-              name: "Cycle",
-              repo: { displayName: "OhMyJames/cycle", forge: "github" },
-            },
-          ],
-        },
+        projects: [
+          {
+            key: "infra.CYC",
+            name: "Cycle",
+            repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+          },
+        ],
       });
     }
     return Response.json({
-      jsonrpc: "2.0",
-      id: 1,
-      result: {
-        projects: [
-          {
-            projectKey: "infra.CYC",
-            name: "Cycle",
-            repo: { displayName: "OhMyJames/cycle", forge: "github" },
-          },
-          {
-            projectKey: "infra.NEW",
-            name: "New",
-            repo: { displayName: "OhMyJames/new-repo", forge: "github" },
-          },
-        ],
-      },
+      projects: [
+        {
+          key: "infra.CYC",
+          name: "Cycle",
+          repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+        },
+        {
+          key: "infra.NEW",
+          name: "New",
+          repo: { forge: "github", url: "https://github.com/OhMyJames/new-repo.git" },
+        },
+      ],
     });
   };
 
@@ -779,29 +805,38 @@ test("DocumentProjectResolver does not cache failed fetches and refreshes cache 
     getToken: () => "tok-1",
     fetch: fetchFn,
     cacheTtlMs: 30_000,
+    negativeCacheTtlMs: 10_000,
     now: () => nowMs,
   });
 
-  // First fetch fails -> treated as no match and NOT cached.
+  // First fetch fails -> treated as no match and negative-cached briefly.
   expect(
     await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle.git" }),
   ).toBeUndefined();
   expect(attempt).toBe(1);
 
-  // Subsequent call retries without clearCache() and matches.
+  // Within negative cache TTL: does NOT repeat network request.
+  nowMs += 5_000;
+  expect(
+    await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle.git" }),
+  ).toBeUndefined();
+  expect(attempt).toBe(1);
+
+  // After negative cache TTL expires: retries and matches.
+  nowMs += 6_000;
   expect(await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle.git" })).toBe(
     "infra.CYC",
   );
   expect(attempt).toBe(2);
 
-  // Within TTL: reuses cached list.
+  // Within positive TTL: reuses cached list.
   nowMs += 10_000;
   expect(
     await resolver.resolve({ repo: "https://github.com/OhMyJames/new-repo.git" }),
   ).toBeUndefined();
   expect(attempt).toBe(2);
 
-  // After TTL: refreshes and picks up new project membership.
+  // After positive TTL: refreshes and picks up new project membership.
   nowMs += 30_000;
   expect(await resolver.resolve({ repo: "https://github.com/OhMyJames/new-repo.git" })).toBe(
     "infra.NEW",
@@ -809,14 +844,14 @@ test("DocumentProjectResolver does not cache failed fetches and refreshes cache 
   expect(attempt).toBe(3);
 });
 
-test("DocumentProjectResolver caches project list across sequential and concurrent calls", async () => {
+test("DocumentProjectResolver caches project list across concurrent calls and caches outcome per session", async () => {
   let fetchCount = 0;
   const fetchFn = fakeProjectsFetch(
     [
       {
-        projectKey: "infra.CYC",
+        key: "infra.CYC",
         name: "Cycle",
-        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
       },
     ],
     {
@@ -827,16 +862,19 @@ test("DocumentProjectResolver caches project list across sequential and concurre
     },
   );
 
+  let nowMs = 1_000;
   let currentToken = "tok-1";
   const resolver = new DocumentProjectResolver({
     baseUrl: "https://gateway.example.test",
     getToken: () => currentToken,
     fetch: fetchFn,
+    cacheTtlMs: 30_000,
+    now: () => nowMs,
   });
 
   const [r1, r2, r3] = await Promise.all([
     resolver.resolve({ repo: "https://github.com/OhMyJames/cycle.git" }),
-    resolver.resolve({ repo: "git@github.com:ohmyjames/cycle.git" }),
+    resolver.resolve({ repo: "git@github.com:OhMyJames/cycle.git" }),
     resolver.resolve({ repo: "https://github.com/other/repo.git" }),
   ]);
   expect(r1).toBe("infra.CYC");
@@ -844,16 +882,30 @@ test("DocumentProjectResolver caches project list across sequential and concurre
   expect(r3).toBeUndefined();
   expect(fetchCount).toBe(1);
 
-  expect(await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle" })).toBe("infra.CYC");
+  // Per-session cache reuses outcome even after project list TTL expires.
+  expect(
+    await resolver.resolve({ sessionId: "sess-1", repo: "https://github.com/OhMyJames/cycle" }),
+  ).toBe("infra.CYC");
   expect(fetchCount).toBe(1);
+  nowMs += 60_000;
+  expect(
+    await resolver.resolve({ sessionId: "sess-1", repo: "https://github.com/OhMyJames/cycle" }),
+  ).toBe("infra.CYC");
+  expect(fetchCount).toBe(1);
+
+  resolver.forgetSession("sess-1");
+  expect(
+    await resolver.resolve({ sessionId: "sess-1", repo: "https://github.com/OhMyJames/cycle" }),
+  ).toBe("infra.CYC");
+  expect(fetchCount).toBe(2);
 
   resolver.clearCache();
   expect(await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle" })).toBe("infra.CYC");
-  expect(fetchCount).toBe(2);
+  expect(fetchCount).toBe(3);
 
   currentToken = "tok-2";
   expect(await resolver.resolve({ repo: "https://github.com/OhMyJames/cycle" })).toBe("infra.CYC");
-  expect(fetchCount).toBe(3);
+  expect(fetchCount).toBe(4);
 });
 
 test("DocumentProjectResolver treats fetch, HTTP, parse, and missing-credential failures as no-match", async () => {
@@ -873,8 +925,7 @@ test("DocumentProjectResolver treats fetch, HTTP, parse, and missing-credential 
     baseUrl: "https://gateway.example.test",
     getToken: () => "tok-super-secret",
     fallbackProjectKey: "cfg.FALLBACK",
-    fetch: async () =>
-      new Response(JSON.stringify({ error: "loop_unconfigured" }), { status: 503 }),
+    fetch: async () => new Response(JSON.stringify({ error: "unavailable" }), { status: 503 }),
   });
   expect(await http503.resolve({ repo })).toBe("cfg.FALLBACK");
 
@@ -885,16 +936,12 @@ test("DocumentProjectResolver treats fetch, HTTP, parse, and missing-credential 
   });
   expect(await badJson.resolve({ repo })).toBeUndefined();
 
-  const rpcError = new DocumentProjectResolver({
+  const badShape = new DocumentProjectResolver({
     baseUrl: "https://gateway.example.test",
     getToken: () => "tok-super-secret",
-    fetch: async () =>
-      new Response(
-        JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "internal" } }),
-        { status: 200 },
-      ),
+    fetch: async () => new Response(JSON.stringify({ projects: "not-an-array" }), { status: 200 }),
   });
-  expect(await rpcError.resolve({ repo })).toBeUndefined();
+  expect(await badShape.resolve({ repo })).toBeUndefined();
 
   let calledWhenUnauth = false;
   const noCreds = new DocumentProjectResolver({
@@ -910,7 +957,17 @@ test("DocumentProjectResolver treats fetch, HTTP, parse, and missing-credential 
   expect(calledWhenUnauth).toBe(false);
 });
 
-test("daemon exposes cycle-documents only when repo matches or config fallback exists, without interrupting unmatched sessions", async () => {
+test("project-resolver source contains no loop/projects/list and no hardcoded public host table", async () => {
+  const src = await readFile(
+    join(import.meta.dir, "..", "src", "documents", "project-resolver.ts"),
+    "utf8",
+  );
+  expect(src).not.toContain("loop/projects/list");
+  expect(src).not.toContain("github.com");
+  expect(src).not.toContain("gitlab.com");
+});
+
+test("daemon exposes cycle-documents only when trusted repo matches or config fallback exists, without interrupting unmatched sessions", async () => {
   const token = "cyc_gw_connector_gate_token";
   const createdInProjects: string[] = [];
   const server = Bun.serve({
@@ -921,19 +978,15 @@ test("daemon exposes cycle-documents only when repo matches or config fallback e
       if (req.headers.get("authorization") !== `Bearer ${token}`) {
         return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
       }
-      if (url.pathname === "/loop/rpc" && req.method === "POST") {
+      if (url.pathname === "/v1/projects" && req.method === "GET") {
         return Response.json({
-          jsonrpc: "2.0",
-          id: 1,
-          result: {
-            projects: [
-              {
-                projectKey: "infra.CYC",
-                name: "Cycle",
-                repo: { displayName: "OhMyJames/cycle", forge: "github" },
-              },
-            ],
-          },
+          projects: [
+            {
+              key: "infra.CYC",
+              name: "Cycle",
+              repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+            },
+          ],
         });
       }
       const match = /^\/v1\/projects\/([^/]+)\/documents$/.exec(url.pathname);
@@ -983,7 +1036,7 @@ test("daemon exposes cycle-documents only when repo matches or config fallback e
     await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
     await initGitRepoWithRemote(unmatchedRepo, "https://github.com/other/repo.git");
 
-    // Daemon without fallback config: matched repo gets connector, unmatched repo does not.
+    // Daemon without fallback config: untrusted matched repo gets no connector; trusted matched repo gets connector; unmatched repo does not.
     const dataNoFallback = join(dir, "daemon-no-fallback");
     await mkdir(dataNoFallback, { recursive: true });
     const fakeNoFallback = fakeAgent({}, { mcpHttp: true });
@@ -1002,7 +1055,14 @@ test("daemon exposes cycle-documents only when repo matches or config fallback e
     });
 
     await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
-    const matchedServer = findDocsServer(fakeNoFallback.log.news[0]);
+    expect(findDocsServer(fakeNoFallback.log.news[0])).toBeUndefined();
+
+    await c1.agent.request(P.trustSet.name as `_${string}`, {
+      path: matchedRepo,
+      trusted: true,
+    });
+    await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+    const matchedServer = findDocsServer(fakeNoFallback.log.news[1]);
     expect(matchedServer).toBeDefined();
     parseToolJson(
       await mcpCall(matchedServer as HttpMcpServer, "tools/call", {
@@ -1014,7 +1074,7 @@ test("daemon exposes cycle-documents only when repo matches or config fallback e
     const { sessionId: unmatchedSid } = await c1.agent.request(methods.agent.session.new, {
       cwd: unmatchedRepo,
     });
-    expect(findDocsServer(fakeNoFallback.log.news[1])).toBeUndefined();
+    expect(findDocsServer(fakeNoFallback.log.news[2])).toBeUndefined();
     await c1.agent.request(methods.agent.session.resume, {
       sessionId: unmatchedSid,
       cwd: unmatchedRepo,
@@ -1026,7 +1086,7 @@ test("daemon exposes cycle-documents only when repo matches or config fallback e
     await until(() => c1.ended() >= 1, "unmatched session prompt to finish");
     expect(fakeNoFallback.log.prompts).toEqual(["hi"]);
 
-    // Daemon with fallback config: matched repo beats config, unmatched repo uses config fallback.
+    // Daemon with fallback config: trusted matched repo beats config, unmatched repo uses config fallback.
     const dataWithFallback = join(dir, "daemon-with-fallback");
     await mkdir(dataWithFallback, { recursive: true });
     const fakeWithFallback = fakeAgent({}, { mcpHttp: true });
@@ -1043,6 +1103,10 @@ test("daemon exposes cycle-documents only when repo matches or config fallback e
       token,
       userId: "user-1",
       label: "desktop",
+    });
+    await c2.agent.request(P.trustSet.name as `_${string}`, {
+      path: matchedRepo,
+      trusted: true,
     });
 
     await c2.agent.request(methods.agent.session.new, { cwd: matchedRepo });

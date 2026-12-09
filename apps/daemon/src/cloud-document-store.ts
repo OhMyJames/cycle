@@ -1,5 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { DocumentProjectResolver } from "./documents/project-resolver.ts";
+import {
+  type DocumentProjectResolver,
+  normalizeGatewayBaseUrl,
+} from "./documents/project-resolver.ts";
 import {
   type CreateDocumentInput,
   DEFAULT_DOCUMENT_MAX_BYTES,
@@ -95,7 +98,7 @@ export type CloudDocumentStoreOptions = {
   getToken: () => string | undefined | Promise<string | undefined>;
   projectKey?: string | (() => string | undefined | Promise<string | undefined>);
   projectResolver?: Pick<DocumentProjectResolver, "resolve"> &
-    Partial<Pick<DocumentProjectResolver, "listProjects">>;
+    Partial<Pick<DocumentProjectResolver, "listProjects" | "resolveOutcome" | "forgetSession">>;
   resolveSessionCwd?: (sessionId: string) => string | undefined;
   documentProjects?: DocumentProjectStore;
   maxContentBytes?: number;
@@ -161,17 +164,11 @@ const titleFromPath = (path: string, fallbackId: string): string => {
 };
 
 const normalizeBaseUrl = (raw: string): string => {
-  const trimmed = raw.trim().replace(/\/+$/, "");
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
+  const normalized = normalizeGatewayBaseUrl(raw);
+  if (!normalized) {
     throw new DocumentStoreError("unavailable", "Invalid cloud gateway URL");
   }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new DocumentStoreError("unavailable", "Cloud gateway URL must use http or https");
-  }
-  return trimmed;
+  return normalized;
 };
 
 const parseErrorBody = async (res: Response): Promise<GatewayErrorBody> => {
@@ -249,6 +246,7 @@ export class CloudDocumentStore implements DocumentStore {
   forgetSession(sessionId: string): void {
     this.#sessionProjects.delete(sessionId);
     this.#pendingSessionResolves.delete(sessionId);
+    this.#projectResolver?.forgetSession?.(sessionId);
   }
 
   async resolveProjectForSession(sessionId: string, cwd?: string): Promise<string | undefined> {
@@ -559,7 +557,7 @@ export class CloudDocumentStore implements DocumentStore {
     if (fallback === projectKey) return true;
     if (this.#projectResolver?.listProjects) {
       const projects = await this.#projectResolver.listProjects();
-      if (projects.some((p) => p.projectKey.trim() === projectKey)) {
+      if (projects.some((p) => p.key.trim() === projectKey)) {
         return true;
       }
     }
@@ -602,15 +600,28 @@ export class CloudDocumentStore implements DocumentStore {
         cwd ?? (sessionId !== undefined ? this.#resolveSessionCwd?.(sessionId) : undefined);
 
       let resolved: string | undefined;
+      let conflictReason: string | undefined;
       if (this.#projectResolver) {
-        const candidate = await this.#projectResolver.resolve(
-          effectiveCwd !== undefined ? { cwd: effectiveCwd } : {},
-        );
-        const trimmed = candidate?.trim();
-        if (trimmed) resolved = trimmed;
+        const resolveInput = {
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
+        };
+        if (this.#projectResolver.resolveOutcome) {
+          const outcome = await this.#projectResolver.resolveOutcome(resolveInput);
+          if (outcome.status === "resolved") {
+            const trimmed = outcome.projectKey.trim();
+            if (trimmed) resolved = trimmed;
+          } else if (outcome.conflicts && outcome.conflicts.length > 0) {
+            conflictReason = outcome.reason;
+          }
+        } else {
+          const candidate = await this.#projectResolver.resolve(resolveInput);
+          const trimmed = candidate?.trim();
+          if (trimmed) resolved = trimmed;
+        }
       }
 
-      if (!resolved && this.#projectKey !== undefined) {
+      if (!resolved && !conflictReason && this.#projectKey !== undefined) {
         const raw =
           typeof this.#projectKey === "function" ? await this.#projectKey() : this.#projectKey;
         const trimmed = raw?.trim();

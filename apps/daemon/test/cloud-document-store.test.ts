@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import * as P from "@cycle/protocol";
-import { LOOP_API_PROJECTS_LIST } from "@cycle/protocol/loop";
 import { CloudDocumentStore } from "../src/cloud-document-store.ts";
 import { loadConfig } from "../src/config.ts";
 import { DOCUMENTS_SERVER_NAME } from "../src/connectors/documents-mcp.ts";
@@ -84,7 +83,7 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
         : options.projects === undefined
           ? ["cycle"]
           : []),
-      ...(options.projects?.map((p) => p.projectKey) ?? []),
+      ...(options.projects?.map((p) => p.key) ?? []),
     ],
   );
   const basePath = (options.basePath ?? "").replace(/\/+$/, "");
@@ -133,20 +132,8 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
       const routePath = stripBase(url.pathname);
       if (routePath === null) return json(404, { error: "not_found" });
 
-      if (routePath === "/loop/rpc" && req.method === "POST" && options.projects !== undefined) {
-        const rpc = JSON.parse(bodyText) as { id?: unknown; method?: unknown };
-        if (rpc.method === LOOP_API_PROJECTS_LIST) {
-          return json(200, {
-            jsonrpc: "2.0",
-            id: rpc.id ?? 1,
-            result: { projects: options.projects },
-          });
-        }
-        return json(200, {
-          jsonrpc: "2.0",
-          id: rpc.id ?? 1,
-          error: { code: -32601, message: "Method not found" },
-        });
+      if (routePath === "/v1/projects" && req.method === "GET" && options.projects !== undefined) {
+        return json(200, { projects: options.projects });
       }
 
       const collectionMatch = /^\/v1\/projects\/([^/]+)\/documents$/.exec(routePath);
@@ -793,14 +780,14 @@ describe("CloudDocumentStore", () => {
     const token = "cyc_gw_resolver_token";
     const projects: CloudProjectEntry[] = [
       {
-        projectKey: "proj.A",
+        key: "proj.A",
         name: "Project A",
-        repo: { displayName: "org/repo-a", forge: "github" },
+        repo: { forge: "github", url: "https://github.com/org/repo-a.git" },
       },
       {
-        projectKey: "proj.B",
+        key: "proj.B",
         name: "Project B",
-        repo: { displayName: "org/repo-b", forge: "github" },
+        repo: { forge: "github", url: "https://github.com/org/repo-b.git" },
       },
     ];
     const gw = await startFakeGateway({
@@ -821,6 +808,7 @@ describe("CloudDocumentStore", () => {
       baseUrl: gw.baseUrl,
       getToken: () => token,
       fallbackProjectKey: "cfg.FALLBACK",
+      trusts: () => true,
     });
     const store = new CloudDocumentStore({
       baseUrl: gw.baseUrl,
@@ -875,8 +863,10 @@ describe("CloudDocumentStore", () => {
     });
     expect(readOther.content).toBe("fallback v1");
 
-    const rpcReqs = gw.requests.filter((r) => r.pathname === "/loop/rpc");
-    expect(rpcReqs).toHaveLength(1);
+    const projectsReqs = gw.requests.filter(
+      (r) => r.method === "GET" && r.pathname === "/v1/projects",
+    );
+    expect(projectsReqs).toHaveLength(1);
 
     expect(
       gw.requests.some(
@@ -913,14 +903,14 @@ describe("CloudDocumentStore", () => {
       token,
       projects: [
         {
-          projectKey: "proj.STABLE",
+          key: "proj.STABLE",
           name: "Stable",
-          repo: { displayName: "org/stable", forge: "github" },
+          repo: { forge: "github", url: "https://github.com/org/stable.git" },
         },
       ],
       onRequest: (_req, url) => {
-        if (failRpc && url.pathname === "/loop/rpc") {
-          return json(503, { error: "loop_unavailable" });
+        if (failRpc && url.pathname === "/v1/projects") {
+          return json(503, { error: "unavailable" });
         }
         return undefined;
       },
@@ -933,6 +923,7 @@ describe("CloudDocumentStore", () => {
     const resolver = new DocumentProjectResolver({
       baseUrl: gw.baseUrl,
       getToken: () => token,
+      trusts: () => true,
     });
     const store = new CloudDocumentStore({
       baseUrl: gw.baseUrl,
@@ -974,9 +965,9 @@ describe("CloudDocumentStore", () => {
       token,
       projects: [
         {
-          projectKey: "proj.OTHER",
+          key: "proj.OTHER",
           name: "Other",
-          repo: { displayName: "org/other", forge: "github" },
+          repo: { forge: "github", url: "https://github.com/org/other.git" },
         },
       ],
     });
@@ -988,6 +979,7 @@ describe("CloudDocumentStore", () => {
     const resolver = new DocumentProjectResolver({
       baseUrl: gw.baseUrl,
       getToken: () => token,
+      trusts: () => true,
     });
     const store = new CloudDocumentStore({
       baseUrl: gw.baseUrl,
@@ -999,7 +991,9 @@ describe("CloudDocumentStore", () => {
       store.create({ sessionId: "sess-none", cwd: repoDir, title: "T", content: "c" }),
     );
     expect(err.code).toBe("unavailable");
-    expect(gw.requests.filter((r) => r.pathname === "/loop/rpc")).toHaveLength(1);
+    expect(
+      gw.requests.filter((r) => r.method === "GET" && r.pathname === "/v1/projects"),
+    ).toHaveLength(1);
     expect(gw.requests.filter((r) => r.pathname.includes("/documents"))).toHaveLength(0);
   });
 
@@ -1010,9 +1004,21 @@ describe("CloudDocumentStore", () => {
       token,
       projectKey: "proj.A",
       projects: [
-        { projectKey: "proj.A", name: "A", repo: { displayName: "org/a", forge: "github" } },
-        { projectKey: "proj.B", name: "B", repo: { displayName: "org/b", forge: "github" } },
-        { projectKey: "proj.C", name: "C", repo: { displayName: "org/c", forge: "github" } },
+        {
+          key: "proj.A",
+          name: "A",
+          repo: { forge: "github", url: "https://github.com/org/a.git" },
+        },
+        {
+          key: "proj.B",
+          name: "B",
+          repo: { forge: "github", url: "https://github.com/org/b.git" },
+        },
+        {
+          key: "proj.C",
+          name: "C",
+          repo: { forge: "github", url: "https://github.com/org/c.git" },
+        },
       ],
     });
     cleanups.push(gw.stop);
@@ -1354,9 +1360,9 @@ describe("Daemon cloud document store registration", () => {
       projectKey: "cfg.FALLBACK",
       projects: [
         {
-          projectKey: "infra.CYC",
+          key: "infra.CYC",
           name: "Cycle",
-          repo: { displayName: "OhMyJames/cycle", forge: "github" },
+          repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
         },
       ],
     });
@@ -1384,6 +1390,14 @@ describe("Daemon cloud document store registration", () => {
       token,
       userId: "user-1",
       label: "desktop",
+    });
+    await c1.agent.request(P.trustSet.name as `_${string}`, {
+      path: matchedRepo,
+      trusted: true,
+    });
+    await c1.agent.request(P.trustSet.name as `_${string}`, {
+      path: unmatchedRepo,
+      trusted: true,
     });
 
     await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
@@ -1441,7 +1455,9 @@ describe("Daemon cloud document store registration", () => {
         (r) => r.method === "POST" && r.pathname === "/v1/projects/cfg.FALLBACK/documents",
       ),
     ).toBe(true);
-    expect(gw.requests.filter((r) => r.pathname === "/loop/rpc")).toHaveLength(1);
+    expect(
+      gw.requests.filter((r) => r.method === "GET" && r.pathname === "/v1/projects"),
+    ).toHaveLength(1);
   });
 
   test("list uses configured project key consistently, uses latest version timestamp for updatedAt, and cold-cache read returns real path in one round trip", async () => {
@@ -1561,9 +1577,9 @@ describe("Daemon cloud document store registration", () => {
       token,
       projects: [
         {
-          projectKey: "infra.CYC",
+          key: "infra.CYC",
           name: "Cycle",
-          repo: { displayName: "OhMyJames/cycle", forge: "github" },
+          repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
         },
       ],
     });
@@ -1589,6 +1605,10 @@ describe("Daemon cloud document store registration", () => {
         token,
         userId: "user-1",
         label: "desktop",
+      });
+      await c1.agent.request(P.trustSet.name as `_${string}`, {
+        path: matchedRepo,
+        trusted: true,
       });
 
       await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
@@ -1675,9 +1695,9 @@ describe("Daemon cloud document store registration", () => {
       projectKey: "cfg.FALLBACK",
       projects: [
         {
-          projectKey: "infra.CYC",
+          key: "infra.CYC",
           name: "Cycle",
-          repo: { displayName: "OhMyJames/cycle", forge: "github" },
+          repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
         },
       ],
     });
@@ -1703,6 +1723,10 @@ describe("Daemon cloud document store registration", () => {
         token,
         userId: "user-1",
         label: "desktop",
+      });
+      await c1.agent.request(P.trustSet.name as `_${string}`, {
+        path: matchedRepo,
+        trusted: true,
       });
 
       await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
@@ -1779,22 +1803,22 @@ describe("Daemon cloud document store registration", () => {
     expect(emptyRes).toEqual({ documents: [] });
   });
 
-  test("session MCP read_document and update_document use persisted document project after cache clear or restart when /loop/rpc status flips", async () => {
+  test("session MCP read_document and update_document use persisted document project after cache clear or restart when /v1/projects status flips", async () => {
     const token = "cyc_gw_mcp_doc_routing_token";
-    let failLoopRpc = false;
+    let failProjects = false;
     const gw = await startFakeGateway({
       token,
       projectKey: "cfg.FALLBACK",
       projects: [
         {
-          projectKey: "infra.CYC",
+          key: "infra.CYC",
           name: "Cycle",
-          repo: { displayName: "OhMyJames/cycle", forge: "github" },
+          repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
         },
       ],
       onRequest: (_req, url) => {
-        if (url.pathname === "/loop/rpc" && failLoopRpc) {
-          return json(503, { error: "loop_paused" });
+        if (url.pathname === "/v1/projects" && failProjects) {
+          return json(503, { error: "unavailable" });
         }
         return undefined;
       },
@@ -1807,7 +1831,7 @@ describe("Daemon cloud document store registration", () => {
     const matchedRepo = join(dataDir, "cycle-repo");
     await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
 
-    // 1) Forward scenario: create in repo-matched project (infra.CYC), then clearCache + /loop/rpc fails with fallback configured.
+    // 1) Forward scenario: create in repo-matched project (infra.CYC), then clearCache + /v1/projects fails with fallback configured.
     const fake1 = fakeAgent({}, { mcpHttp: true });
     const daemon1 = await Daemon.start({
       dataDir,
@@ -1825,6 +1849,10 @@ describe("Daemon cloud document store registration", () => {
         userId: "user-1",
         label: "desktop",
       });
+      await c1.agent.request(P.trustSet.name as `_${string}`, {
+        path: matchedRepo,
+        trusted: true,
+      });
 
       const createdSess = await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
       matchedSessionId = createdSess.sessionId;
@@ -1838,8 +1866,8 @@ describe("Daemon cloud document store registration", () => {
       expect(created.isError).toBe(false);
       matchedDocId = (JSON.parse(created.text) as { documentId: string }).documentId;
 
-      // Clear in-memory caches via gatewaySet while /loop/rpc is failing, then resume session so session cache binds to cfg.FALLBACK.
-      failLoopRpc = true;
+      // Clear in-memory caches via gatewaySet while /v1/projects is failing, then resume session so session cache binds to cfg.FALLBACK.
+      failProjects = true;
       await c1.agent.request(P.gatewaySet.name as `_${string}`, {
         baseUrl: gw.baseUrl,
         token,
@@ -1933,7 +1961,7 @@ describe("Daemon cloud document store registration", () => {
 
     // Restart daemon after /loop/rpc recovers: resuming fallbackSessionId pins the session to infra.CYC,
     // yet MCP read/update on fallbackDocId must still route to cfg.FALLBACK.
-    failLoopRpc = false;
+    failProjects = false;
     const fake3 = fakeAgent({}, { mcpHttp: true });
     const daemon3 = await Daemon.start({
       dataDir,

@@ -246,6 +246,7 @@ export class Daemon {
           baseUrl: getBaseUrl,
           getToken,
           now: this.#now,
+          trusts: (repo) => this.#trust.of(repo).trusted === true,
           ...(opts.documentProjectKey ? { fallbackProjectKey: opts.documentProjectKey } : {}),
         });
         const DOCUMENT_PROJECTS_NS = "document_projects";

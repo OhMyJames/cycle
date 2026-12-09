@@ -461,10 +461,10 @@ const startFakeGateway = (opts: FakeGatewayOpts) => {
       if (req.headers.get("authorization") !== `Bearer ${opts.token}`) {
         return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
       }
-      if (url.pathname === "/loop/rpc" && req.method === "POST") {
+      if (url.pathname === "/v1/projects" && req.method === "GET") {
         projectsFetchCount += 1;
         if (opts.failProjects === "http503") {
-          return new Response(JSON.stringify({ error: "loop_unconfigured" }), { status: 503 });
+          return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
         }
         if (opts.failProjects === "hang") {
           await new Promise<void>((resolve) => {
@@ -472,11 +472,7 @@ const startFakeGateway = (opts: FakeGatewayOpts) => {
           });
           return new Response(null, { status: 499 });
         }
-        return Response.json({
-          jsonrpc: "2.0",
-          id: 1,
-          result: { projects: opts.projects ?? [] },
-        });
+        return Response.json({ projects: opts.projects ?? [] });
       }
       const createMatch = /^\/v1\/projects\/([^/]+)\/documents$/.exec(url.pathname);
       if (createMatch && req.method === "POST") {
@@ -636,9 +632,9 @@ test("project list is reused within a session across connector exposure and docu
     token,
     projects: [
       {
-        projectKey: "infra.CYC",
+        key: "infra.CYC",
         name: "Cycle",
-        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
       },
     ],
   });
@@ -662,6 +658,10 @@ test("project list is reused within a session across connector exposure and docu
     token,
     userId: "user-1",
     label: "desktop",
+  });
+  await c.agent.request(P.trustSet.name as `_${string}`, {
+    path: repoDir,
+    trusted: true,
   });
 
   await c.agent.request(methods.agent.session.new, { cwd: repoDir });
@@ -703,9 +703,9 @@ test("connector is absent without error when neither repo match nor config exist
     token,
     projects: [
       {
-        projectKey: "infra.CYC",
+        key: "infra.CYC",
         name: "Cycle",
-        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
       },
     ],
   });
@@ -729,6 +729,10 @@ test("connector is absent without error when neither repo match nor config exist
     token,
     userId: "user-1",
     label: "desktop",
+  });
+  await c.agent.request(P.trustSet.name as `_${string}`, {
+    path: unmatchedRepo,
+    trusted: true,
   });
 
   const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: unmatchedRepo });
@@ -837,6 +841,7 @@ test("ConnectorService gates documents exposure asynchronously, bounds slow gate
     baseUrl: gw.baseUrl,
     getToken: () => token,
     timeoutMs: 60,
+    trusts: () => true,
   });
   const store = new CloudDocumentStore({
     baseUrl: gw.baseUrl,
@@ -868,30 +873,31 @@ test("ConnectorService gates documents exposure asynchronously, bounds slow gate
   expect(afterThrow).toEqual([]);
 });
 
-test("later session resolves matched project after an earlier transient project-list fetch failure without manual cache clear", async () => {
+test("later session resolves matched project after an earlier transient project-list fetch failure once negative cache expires", async () => {
   const token = "cyc_gw_transient_token";
+  let nowMs = 10_000;
   let failNext = true;
   const gw = startFakeGateway({
     token,
     projects: [
       {
-        projectKey: "infra.CYC",
+        key: "infra.CYC",
         name: "Cycle",
-        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
       },
     ],
   });
   cleanups.push(gw.stop);
 
-  // Wrap gateway with a transient 503 proxy on the first /loop/rpc call.
+  // Wrap gateway with a transient 503 proxy on the first /v1/projects call.
   const proxy = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch: async (req) => {
       const url = new URL(req.url);
-      if (url.pathname === "/loop/rpc" && failNext) {
+      if (url.pathname === "/v1/projects" && failNext) {
         failNext = false;
-        return new Response(JSON.stringify({ error: "loop_paused" }), { status: 503 });
+        return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
       }
       return fetch(`${gw.baseUrl}${url.pathname}${url.search}`, {
         method: req.method,
@@ -911,6 +917,7 @@ test("later session resolves matched project after an earlier transient project-
   const daemon = await Daemon.start({
     dataDir,
     agents: [fake.definition],
+    now: () => nowMs,
   });
   cleanups.push(() => daemon.close());
 
@@ -921,12 +928,17 @@ test("later session resolves matched project after an earlier transient project-
     userId: "user-1",
     label: "desktop",
   });
+  await c.agent.request(P.trustSet.name as `_${string}`, {
+    path: repoDir,
+    trusted: true,
+  });
 
   // First session hits transient 503 -> no connector exposed.
   await c.agent.request(methods.agent.session.new, { cwd: repoDir });
   expect(findDocsServer(fake.log.news[0])).toBeUndefined();
 
-  // Second session in the same daemon retries without manual clearCache and gets the connector.
+  // Advance past short negative cache TTL; second session retries and gets the connector.
+  nowMs += 20_000;
   await c.agent.request(methods.agent.session.new, { cwd: repoDir });
   const docsServer = findDocsServer(fake.log.news[1]);
   expect(docsServer).toBeDefined();
@@ -977,9 +989,9 @@ test("session reuses project resolved at exposure across document calls even aft
     token,
     projects: [
       {
-        projectKey: "infra.CYC",
+        key: "infra.CYC",
         name: "Cycle",
-        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
       },
     ],
   });
@@ -990,8 +1002,8 @@ test("session reuses project resolved at exposure across document calls even aft
     port: 0,
     fetch: async (req) => {
       const url = new URL(req.url);
-      if (url.pathname === "/loop/rpc" && failProjectsAfterFirst) {
-        return new Response(JSON.stringify({ error: "loop_paused" }), { status: 503 });
+      if (url.pathname === "/v1/projects" && failProjectsAfterFirst) {
+        return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
       }
       return fetch(`${gw.baseUrl}${url.pathname}${url.search}`, {
         method: req.method,
@@ -1021,6 +1033,10 @@ test("session reuses project resolved at exposure across document calls even aft
     token,
     userId: "user-1",
     label: "desktop",
+  });
+  await c.agent.request(P.trustSet.name as `_${string}`, {
+    path: repoDir,
+    trusted: true,
   });
 
   await c.agent.request(methods.agent.session.new, { cwd: repoDir });
@@ -1108,9 +1124,9 @@ test("gateway credential change invalidates cached project list and session memo
     token: token1,
     projects: [
       {
-        projectKey: "team.ALPHA",
+        key: "team.ALPHA",
         name: "Alpha",
-        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
       },
     ],
   });
@@ -1120,9 +1136,9 @@ test("gateway credential change invalidates cached project list and session memo
     token: token2,
     projects: [
       {
-        projectKey: "team.BETA",
+        key: "team.BETA",
         name: "Beta",
-        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
       },
     ],
   });
@@ -1146,6 +1162,10 @@ test("gateway credential change invalidates cached project list and session memo
     token: token1,
     userId: "user-1",
     label: "desktop",
+  });
+  await c.agent.request(P.trustSet.name as `_${string}`, {
+    path: repoDir,
+    trusted: true,
   });
 
   // Two sessions under the same credentials share the cached project list (only 1 fetch).
