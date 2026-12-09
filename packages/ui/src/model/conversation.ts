@@ -74,6 +74,14 @@ export type CompactionItem = InTurn & {
   id: string;
   status: "in_progress" | "completed" | "failed" | "cancelled";
 };
+export type DocumentCardItem = InTurn & {
+  kind: "document-card";
+  id: string;
+  documentId: string;
+  title: string;
+  version: number;
+  change: "created" | "updated";
+};
 
 export type Item =
   | UserItem
@@ -82,7 +90,8 @@ export type Item =
   | ToolItem
   | PlanItem
   | NoticeItem
-  | CompactionItem;
+  | CompactionItem
+  | DocumentCardItem;
 
 export type Status = "idle" | "running" | "requires_action";
 
@@ -124,6 +133,7 @@ const GOAL_UPDATE = "_cycle/goal_update";
 const SCHEDULE_UPDATE = "_cycle/schedule_update";
 const PROMPT_SUGGESTION_UPDATE = "_cycle/prompt_suggestion";
 const CHILD_UPDATE = "_cycle/child_update";
+const DOCUMENT_CHANGED_UPDATE = "_cycle/documents/changed";
 const TASK_KINDS = ["shell", "monitor", "workflow", "mcp", "other"] as const;
 const TASK_STATES = ["running", "completed", "failed", "stopped", "unknown"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
@@ -1093,6 +1103,41 @@ const applyOne = (
       return subagentUpdate(c, u, false, draft);
     case CHILD_UPDATE:
       return childUpdate(c, u, record, draft);
+    case DOCUMENT_CHANGED_UPDATE: {
+      const documentId = textOr(u.documentId);
+      const title = textOr(u.title);
+      const version =
+        typeof u.version === "number" && Number.isInteger(u.version) && u.version >= 1
+          ? u.version
+          : undefined;
+      const change = u.kind === "created" || u.kind === "updated" ? u.kind : undefined;
+      if (
+        documentId === undefined ||
+        title === undefined ||
+        version === undefined ||
+        change === undefined
+      )
+        return { ...c, ignored: c.ignored + 1 };
+      const id = `doc-${documentId}-v${version}-${change}`;
+      const old = find(c.items, "document-card", id);
+      return {
+        ...c,
+        items: upsert(
+          c.items,
+          {
+            kind: "document-card",
+            id,
+            turn: old?.turn ?? c.turns,
+            ...began(old, when),
+            documentId,
+            title,
+            version,
+            change,
+          },
+          draft,
+        ),
+      };
+    }
     case "compaction_update": {
       const id = typeof u.compactionId === "string" ? u.compactionId : undefined;
       const status = u.status;

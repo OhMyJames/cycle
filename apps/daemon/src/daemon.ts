@@ -137,6 +137,7 @@ export class Daemon {
   readonly #modelProviders: ModelProviders;
   readonly #gateway: GatewayCredentialStore;
   readonly #cloudDocs: CloudDocumentStore | undefined;
+  #documentStore: DocumentStore | undefined;
   readonly #unsubGatewayDocs: (() => void) | undefined;
   readonly #connectors: ConnectorService;
   readonly #plugins: PluginService;
@@ -233,9 +234,10 @@ export class Daemon {
     this.#gateway = gateway;
     if (opts.executor !== true) {
       if (opts.documentStore) {
+        this.#documentStore = opts.documentStore;
         connectors.useDocuments({
           store: opts.documentStore,
-          onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
+          onChange: (ev) => this.#onDocumentChanged(ev),
         });
       } else {
         const getBaseUrl = () => this.#gateway.readCredential().then((c) => c?.baseUrl);
@@ -255,11 +257,12 @@ export class Daemon {
         this.#cloudDocs = cloudStore;
         const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {
           store: cloudStore,
-          onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
+          onChange: (ev) => this.#onDocumentChanged(ev),
           canExpose: async (sessionId, cwd) =>
             (await cloudStore.resolveProjectForSession(sessionId, cwd)) !== undefined,
         };
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
+          this.#documentStore = cred || opts.documentProjectKey ? cloudStore : undefined;
           connectors.useDocuments(cred ? cloudHost : undefined);
         };
         syncCloudDocs(initialGatewayCredential);
@@ -1514,6 +1517,23 @@ export class Daemon {
     return expanded;
   }
 
+  async #onDocumentChanged(ev: P.DocumentChanged): Promise<void> {
+    const s = await this.#session(ev.sessionId).catch(() => undefined);
+    if (s) {
+      await this.#write(s, {
+        kind: "update",
+        data: {
+          sessionUpdate: P.DOCUMENT_CHANGED,
+          documentId: ev.documentId,
+          title: ev.title,
+          version: ev.version,
+          kind: ev.kind,
+        },
+      });
+    }
+    this.#clients.broadcast(P.DOCUMENT_CHANGED, ev);
+  }
+
   async #write(s: sess.Session, rec: NewRecord): Promise<boolean> {
     if (s.historyError !== undefined || s.closed) return false;
     try {
@@ -1959,6 +1979,7 @@ export class Daemon {
       turns: this.#turns,
     };
     const ops = {
+      documentStore: () => this.#documentStore,
       updateState: () =>
         this.#updateState?.() ?? { version: this.#version, updates: "off" as const },
       now: () => this.#now(),

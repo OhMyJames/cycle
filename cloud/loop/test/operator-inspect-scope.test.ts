@@ -286,6 +286,43 @@ describe("scheduled inspection incremental export", () => {
     expect(b?.alreadyReported).toBeUndefined();
   });
 
+  test("dismissed operator notes remain in inspect alreadyReported so blocked runs are not re-reported", async () => {
+    setup(["<diagnosis>CYC-1 因凭证阻塞。</diagnosis>", "<diagnosis></diagnosis>"]);
+    store.save(makeRun("CYC-1", { phase: "blocked", blockedReason: "token" }));
+    store.event("CYC-1", "blocked");
+    advanceMinutes(61);
+    expect(await operator.tick()).toBe(true);
+
+    const listed = (await handler.call("loop/notices/list", { project: "CYC" })) as {
+      notices: { id: string; kind: string }[];
+    };
+    const opIds = listed.notices.filter((n) => n.kind === "operator").map((n) => n.id);
+    expect(opIds).toHaveLength(1);
+    await handler.call("loop/notices/dismiss", {
+      project: "CYC",
+      ids: opIds,
+      actor: "alice",
+      actorKind: "desktop",
+    });
+
+    advanceMinutes(10);
+    store.event("CYC-2", "claimed");
+    advanceMinutes(55);
+    expect(await operator.tick()).toBe(true);
+
+    const exported = JSON.parse(stagedFiles["notices.json"] ?? "{}") as {
+      notices: { kind: string; key: string | null; alreadyReported?: boolean }[];
+      alreadyReported: { id: string; summary: string; keys: string[] }[];
+    };
+    expect(exported.alreadyReported).toHaveLength(1);
+    expect(exported.alreadyReported[0]).toMatchObject({
+      summary: "CYC-1 因凭证阻塞。",
+      keys: ["CYC-1:blocked"],
+    });
+    const blocked = exported.notices.find((n) => n.kind === "blocked" && n.key === "CYC-1");
+    expect(blocked?.alreadyReported).toBe(true);
+  });
+
   test("buildBoundedExportFiles in inspect mode respects maxBytes and maxFiles including alreadyReported trimming", async () => {
     setup();
     for (let i = 1; i <= 6; i++) {

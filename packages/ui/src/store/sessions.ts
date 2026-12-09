@@ -3,6 +3,8 @@ import type {
   DocAnchor,
   DocIntent,
   DocRead,
+  DocumentListResult,
+  DocumentReadResult,
   FileContent,
   FileListing,
   FileReadScope,
@@ -643,6 +645,10 @@ export class SessionsSlice {
     sid: string,
     comment: { path: string; version: string; anchor: DocAnchor; intent: DocIntent; text: string },
   ): Promise<{ commentId: string }> => this.#kit.bridge.docComment(loc, sid, comment);
+  readDocument = (loc: string, documentId: string, version?: number): Promise<DocumentReadResult> =>
+    this.#kit.bridge.readDocument(loc, documentId, version);
+  listDocuments = (loc: string, projectKey: string): Promise<DocumentListResult> =>
+    this.#kit.bridge.listDocuments(loc, projectKey);
   workspaceStatus = (loc: string, sid: string): Promise<WorkspaceStatus> =>
     this.#kit.bridge.workspaceStatus(loc, sid);
   workspaceFile = (loc: string, sid: string, path: string): Promise<WorkspacePatch> =>

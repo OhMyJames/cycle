@@ -93,6 +93,22 @@ test("a migration that is not an addition is refused before anything is changed"
   expect(() => openDb(dir, ["CREATE TABLE a (x)", "DROP TABLE a"])).toThrow("only add");
 });
 
+test("pending migrations run in one transaction so a later failure rolls back earlier ones", async () => {
+  const dir = await tmp();
+  const base = MIGRATIONS.slice(0, 3);
+  openDb(dir, base).close();
+  const bad = [
+    ...base,
+    "ALTER TABLE runs ADD COLUMN extra TEXT",
+    "ALTER TABLE missing_table ADD COLUMN x TEXT",
+  ];
+  expect(() => openDb(dir, bad)).toThrow();
+  const db = openDb(dir, base);
+  expect(schemaVersion(db)).toBe(3);
+  expect(() => db.query("SELECT extra FROM runs").all()).toThrow();
+  db.close();
+});
+
 test("a transaction that fails in one place changes nothing", async () => {
   const store = SqliteStore.open(await tmp(), now);
   expect(() =>

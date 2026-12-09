@@ -104,6 +104,20 @@ export const EVENTS = {
     stuck: z.number(),
     intent_stuck: z.number(),
   }),
+  loop_notices_dismissed: o({
+    kind: z.enum(["single", "batch", "all_operator"]),
+    result: z.enum([
+      "ok",
+      "no_server",
+      "forbidden",
+      "conflict",
+      "unsupported",
+      "not_found",
+      "offline",
+      "refused",
+    ]),
+    count,
+  }),
   loop_board_expanded: o({ target: z.enum(["column", "group"]), expanded: z.boolean() }),
   loop_board_view_changed: o({ view: z.enum(["board", "backlog", "epics"]) }),
   loop_notice_notified: o({
@@ -192,7 +206,7 @@ export const EVENTS = {
     ]),
   }),
   loop_project_view_opened: o({
-    view: z.enum(["console", "kanban", "timeline"]),
+    view: z.enum(["console", "kanban", "timeline", "documents"]),
     from: z.enum(["sidebar", "overview", "timeline", "notification", "board"]),
   }),
   loop_console_shown: o({
@@ -396,7 +410,7 @@ export const EVENTS = {
   diff_wrap_toggled: o({ wrap: z.boolean() }),
   files_found: o({}),
   files_folder_revealed: o({ from: z.enum(["crumb", "found"]) }),
-  doc_opened: o({ from: z.enum(["files"]) }),
+  doc_opened: o({ from: z.enum(["files", "card", "documents"]) }),
   doc_comment_sent: o({ intent: z.enum(["ask", "edit"]) }),
   doc_comment_done: o({
     intent: z.enum(["ask", "edit"]),

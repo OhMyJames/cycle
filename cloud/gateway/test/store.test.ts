@@ -64,6 +64,7 @@ describe("migrations", () => {
         "projects",
         "user_identities",
         "users",
+        "web_sessions",
       ]);
       raw.close();
     } finally {

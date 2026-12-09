@@ -1813,7 +1813,8 @@ async function ci(x: Dev, c: Ctx): Promise<F.StepResult | undefined> {
     await save({ dev: { ciWait: wait } });
   }
   const waiting = c.h.need(wait ?? undefined);
-  const sinceMs = new Date(waiting.since).getTime();
+  const rawSinceMs = new Date(waiting.since).getTime();
+  const sinceMs = Number.isFinite(rawSinceMs) ? rawSinceMs : clock.now().getTime();
   const res = await PR.readCiOnce({
     staleFailedUrls: new Set(waiting.staleFailedUrls),
     prRef: prUrl,

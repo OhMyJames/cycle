@@ -4,6 +4,7 @@ import type {
   Block,
   CompactionItem,
   Conversation,
+  DocumentCardItem,
   Item,
   NoticeItem,
   PlanItem,
@@ -105,6 +106,7 @@ export type LaidBlock = { key: string; turn: number; startsTurn: boolean } & (
   | { kind: "plan"; item: PlanItem }
   | { kind: "notice"; item: NoticeItem }
   | { kind: "compaction"; item: CompactionItem }
+  | { kind: "document-card"; item: DocumentCardItem }
   | { kind: "work"; tools: readonly ToolItem[] }
   | { kind: "subagent"; tool: ToolItem }
   | { kind: "review"; tool: ToolItem; review: Review }
@@ -424,7 +426,7 @@ const folded = (turn: readonly LaidBlock[]): LaidBlock[] => {
   };
   turn.forEach((block, at) => {
     const running = block.kind === "subagent" && block.tool.subagent?.state === "running";
-    if (at >= reply || block.kind === "user" || running) {
+    if (at >= reply || block.kind === "user" || block.kind === "document-card" || running) {
       close(block);
       out.push(block);
     } else run.push(block);

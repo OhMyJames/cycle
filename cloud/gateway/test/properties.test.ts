@@ -604,6 +604,7 @@ describe("Property 4: Project Membership Visibility & Verified Actor Injection I
       LP.LOOP_GRAPH_ACT,
       LP.LOOP_RUN_CANCEL,
       LP.LOOP_RUN_DISMISS,
+      LP.LOOP_NOTICES_DISMISS,
       LP.LOOP_OPERATOR_ACTIONS_UNDO,
     ] as const;
 

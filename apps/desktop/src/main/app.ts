@@ -432,6 +432,7 @@ export const startApp = async (options: AppOptions) => {
       Loop.startTicketChat(lp(), chatDeps(), k, id, track, agent, surf),
     loopActMany: (k, act, ids, ok, why) => Loop.actOnMany(lp(), k, act, ids, ok, why),
     loopNotices: (k) => Loop.answerNotices(lp(), k, track),
+    loopDismissNotices: (k, target) => Loop.dismissNotices(lp(), k, target, track),
     copyText: (text) => {
       if (typeof text !== "string" || text.length > 5_000_000) return false;
       E.clipboard.writeText(text);

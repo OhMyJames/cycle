@@ -102,6 +102,7 @@ const HANDLED = new Set<string>([
   P.LOOP_API_RUNS_LIST,
   P.LOOP_RUN_GET,
   P.LOOP_NOTICES_LIST,
+  P.LOOP_NOTICES_DISMISS,
   P.LOOP_TICKET_GET,
   P.LOOP_TICKETS_ACT,
   P.LOOP_INTENTS_RETRY,
@@ -544,6 +545,7 @@ export class LoopApiHandler {
         notices: ps.flatMap((x) => this.#notices(x)).sort((a, b) => b.at.localeCompare(a.at)),
       };
     }
+    if (m === P.LOOP_NOTICES_DISMISS) return this.#dismissNotices(params, scope);
     if (m === P.LOOP_TICKET_GET) {
       const [p, d] = proj(P.LoopTicketGetParamsSchema);
       return this.#ticket(p, d.key, d.roles);
@@ -929,7 +931,11 @@ export class LoopApiHandler {
     };
   }
 
-  #notices(p: ProjectApi): P.LoopNotice[] {
+  notices(p: ProjectApi, opts?: { includeDismissed?: boolean }): P.LoopNotice[] {
+    return this.#notices(p, opts).sort((a, b) => b.at.localeCompare(a.at));
+  }
+
+  #notices(p: ProjectApi, opts?: { includeDismissed?: boolean }): P.LoopNotice[] {
     const id = p.projectKey;
     const db = p.store;
     const out: P.LoopNotice[] = [];
@@ -981,6 +987,7 @@ export class LoopApiHandler {
       return c;
     };
     for (const n of stored) {
+      if (!opts?.includeDismissed && n.dismissedAt !== null) continue;
       const run = findRun(n.runKey);
       const rw = parseRoundWarnDedupe(n.dedupe);
       if (rw) {
@@ -1054,6 +1061,38 @@ export class LoopApiHandler {
         );
     }
     return out;
+  }
+
+  #dismissNotices(raw: unknown, scope?: ProjectScope): P.LoopNoticesDismissResult {
+    const d = parseActorParams(P.LoopNoticesDismissParamsSchema, raw);
+    const p = this.#project(d.project, scope);
+    const at = this.#api.now().toISOString();
+    const target =
+      d.kind !== undefined
+        ? {
+            ids: this.#notices(p)
+              .filter((n) => n.kind === d.kind)
+              .map((n) => parseNoticeId(p.projectKey, n.id))
+              .filter((id): id is number => id !== null),
+          }
+        : {
+            ids: (d.ids ?? [])
+              .map((id) => parseNoticeId(p.projectKey, id))
+              .filter((id): id is number => id !== null),
+          };
+    const dismissed = p.store.transaction((tx) => {
+      const rows = tx.dismissNotices(target, d.actor, at);
+      for (const n of rows)
+        tx.action(n.runKey, "notice_dismiss", {
+          noticeId: n.id,
+          kind: n.kind,
+          actor: d.actor,
+          actorKind: d.actorKind,
+          at,
+        });
+      return rows.length;
+    });
+    return { dismissed };
   }
 
   #retry(raw: unknown, scope?: ProjectScope): { retried: number } {
@@ -1395,6 +1434,15 @@ export class LoopApiHandler {
   }
 }
 
+const parseNoticeId = (projectKey: string, raw: string): number | null => {
+  const prefix = `${projectKey}:notice:`;
+  if (!raw.startsWith(prefix)) return null;
+  const tail = raw.slice(prefix.length);
+  if (!/^[1-9]\d*$/.test(tail)) return null;
+  const n = Number(tail);
+  return Number.isSafeInteger(n) ? n : null;
+};
+
 const reasonOf = async (tr: ApiTracker, issue: T.Issue): Promise<string | null> => {
   try {
     const line = (await tr.listComments(issue))
@@ -1454,6 +1502,7 @@ const counts = (method: string, result: unknown): string => {
   if (method === P.LOOP_INTENTS_RETRY) return `retried=${r.retried}`;
   if (method === P.LOOP_OPERATOR_ACTIONS_LIST) return `actions=${list(r.actions).length}`;
   if (method === P.LOOP_NOTICES_LIST) return `notices=${list(r.notices).length}`;
+  if (method === P.LOOP_NOTICES_DISMISS) return `dismissed=${r.dismissed}`;
   if (method === P.LOOP_API_RUNS_LIST) return `runs=${list(r.runs).length}`;
   if (method === P.LOOP_TIMELINE_LIST)
     return `entries=${list(r.entries).length} hasMore=${r.hasMore === true}`;

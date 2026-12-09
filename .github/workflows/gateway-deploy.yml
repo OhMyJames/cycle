@@ -1,7 +1,7 @@
 # Builds, smoke-tests, publishes, and deploys @cycle/gateway (cloud/gateway).
 #
-#   pull_request       runs @cycle/gateway tests, builds the container image, and verifies /gateway/health
-#                      plus OIDC discovery inside the running container (no push, no deploy).
+#   pull_request       runs @cycle/gateway tests, builds the container image, and verifies /gateway/health,
+#                      OIDC discovery, and the bundled web app inside the running container (no push, no deploy).
 #   push to main       does the same, pushes an immutable digest-pinned image to GHCR, and triggers the
 #                      restricted infra-sgp self-hosted runner in the `gateway-production` environment.
 #   workflow_dispatch  re-runs build & deploy from main (dry-run only on other branches).
@@ -12,22 +12,26 @@ on:
   push:
     branches: [main]
     paths:
+      - "apps/web/**"
       - "cloud/gateway/**"
       - "deploy/gateway/**"
       - "cloud/loop/**"
       - "packages/protocol/**"
       - "packages/client/**"
+      - "packages/ui/**"
       - "scripts/integration-suites.ts"
       - ".github/workflows/gateway-deploy.yml"
       - "package.json"
       - "bun.lock"
   pull_request:
     paths:
+      - "apps/web/**"
       - "cloud/gateway/**"
       - "deploy/gateway/**"
       - "cloud/loop/**"
       - "packages/protocol/**"
       - "packages/client/**"
+      - "packages/ui/**"
       - "scripts/integration-suites.ts"
       - ".github/workflows/gateway-deploy.yml"
   workflow_dispatch:
@@ -75,7 +79,7 @@ jobs:
           cache-from: type=gha,scope=cycle-gateway
           cache-to: type=gha,mode=max,scope=cycle-gateway
 
-      - name: Smoke-test container (/gateway/health and OIDC discovery)
+      - name: Smoke-test container (/gateway/health, OIDC discovery, and web app)
         run: |
           DATA_DIR="$(mktemp -d)"
           # The container (uid 10001) creates data/loop with mode 0700, which the runner user cannot remove.
@@ -107,6 +111,10 @@ jobs:
           fi
           curl -fsS http://127.0.0.1:18170/gateway/.well-known/openid-configuration \
             | jq -e '.issuer == "https://cycle.ops.shrimpdot.ai/gateway"' >/dev/null
+          curl -fsS http://127.0.0.1:18170/gateway/app/ \
+            | grep -q '<div id="root">'
+          curl -fsS -o /dev/null http://127.0.0.1:18170/gateway/app/web.js
+          curl -fsS -o /dev/null http://127.0.0.1:18170/gateway/app/app.css
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

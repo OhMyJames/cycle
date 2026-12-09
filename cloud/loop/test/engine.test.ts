@@ -367,3 +367,189 @@ test("active turn throttles heartbeat.at renewal without extending deadline, and
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("step() picks up a ci run with an overdue wait past other waiting/blocked runs, and also recovers a ci run with no waits row", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "engine-ci-due-"));
+  try {
+    let nowMs = Date.parse("2026-12-08T16:55:00.000Z");
+    const clock = { now: () => new Date(nowMs) };
+    const cfg = config({ stateDir: dir, blockedReminderDays: 0 });
+    const store = SqliteStore.open(dir, () => clock.now());
+    const tkBlocked = issue({
+      id: 606,
+      number: 606,
+      key: "CYC-606",
+      columnId: cfg.columns.blocked,
+    });
+    const tkWaiting = issue({
+      id: 610,
+      number: 610,
+      key: "CYC-610",
+      columnId: cfg.columns.inProgress,
+    });
+    const tkDue = issue({
+      id: 612,
+      number: 612,
+      key: "CYC-612",
+      columnId: cfg.columns.inProgress,
+    });
+    const tkNoRow = issue({
+      id: 613,
+      number: 613,
+      key: "CYC-613",
+      columnId: cfg.columns.inProgress,
+    });
+    const tracker = new FakeTracker([tkBlocked, tkWaiting, tkDue, tkNoRow]);
+
+    const makeRun = (
+      tk: typeof tkDue,
+      phase: RunRecord["phase"],
+      startedAt: string,
+      ciWait: { sha: string; since: string; staleFailedUrls: string[] } | null = null,
+    ): RunRecord => ({
+      key: tk.key,
+      kind: "dev",
+      dev: DevStateSchema.parse({ prUrl: `https://github.com/o/r/pull/${tk.number}`, ciWait }),
+      issueId: tk.id,
+      issueNumber: tk.number,
+      title: tk.title,
+      phase,
+      round: 0,
+      worktree: "/tmp/wt",
+      localBranch: `worktree-auto/cyc-${tk.number}`,
+      remoteBranch: `auto/cyc-${tk.number}`,
+      devSessionId: `s-${tk.number}`,
+      qaSessionId: null,
+      replacedSessions: [],
+      blockedReason: phase === "blocked" ? "waiting for person" : null,
+      resumeFrom: phase === "blocked" ? "dev" : null,
+      findings: null,
+      cleanedAt: null,
+      cleanupNote: null,
+      startedAt,
+      updatedAt: startedAt,
+    });
+
+    await store.save(makeRun(tkBlocked, "blocked", "2026-12-08T16:00:00.000Z"));
+    await store.save(
+      makeRun(tkWaiting, "ci", "2026-12-08T16:10:00.000Z", {
+        sha: "sha610",
+        since: "2026-12-08T16:50:00.000Z",
+        staleFailedUrls: [],
+      }),
+    );
+    await store.save(
+      makeRun(tkDue, "ci", "2026-12-08T16:20:00.000Z", {
+        sha: "sha612",
+        since: "2026-12-08T16:36:00.000Z",
+        staleFailedUrls: [],
+      }),
+    );
+    await store.save(
+      makeRun(tkNoRow, "ci", "2026-12-08T16:30:00.000Z", {
+        sha: "sha613",
+        since: "2026-12-08T16:40:00.000Z",
+        staleFailedUrls: [],
+      }),
+    );
+    for (const tk of [tkBlocked, tkWaiting, tkDue, tkNoRow])
+      await store.saveCriteria(
+        tk.key,
+        CriteriaBook.fromSpecs([{ text: "ok", verify: [["true"]] }]),
+      );
+
+    // CYC-610 is not due yet; CYC-612 has an overdue recheck_at; CYC-613 has ciWait with no waits row.
+    store.wait("CYC-610", "ci:o/r@sha610", "2026-12-08T17:00:00.000Z");
+    store.wait("CYC-612", "ci:o/r@sha612", "2026-12-08T16:46:00.000Z");
+
+    const stepped: string[] = [];
+    const devFlow: Flow = {
+      kind: "dev",
+      firstPhase: "dev",
+      phases: {
+        ci: {
+          field: "ci",
+          step: async ({ run, save }) => {
+            stepped.push(run.key);
+            await save({ phase: "done" });
+            return { status: "delivered", key: run.key, prUrl: "u", autoMerge: true };
+          },
+        },
+      },
+      qa: { role: "qa", title: (key) => key, subject: "ok", readRoots: () => undefined },
+      enabled: () => true,
+      open: () => {
+        throw new Error("unused");
+      },
+      stillWanted: async (run) => {
+        if (run.phase === "blocked") return undefined;
+        return { issue: await tracker.get(run.issueNumber), byPerson: false };
+      },
+      stillMine: async () => true,
+      recheck: () => undefined,
+      putBack: async (r) => r,
+      block: async () => ({ status: "idle" }),
+      whenDone: async () => "keep",
+    };
+    const idleIntake: Intake = {
+      want: async () => ({ idle: "none" }),
+      reject: async () => {},
+    };
+    const exec = makeExec({
+      fail: new Set(),
+      calls: [],
+      dirty: false,
+      qaWrites: false,
+      headSha: "abc",
+      ciResponses: [],
+      ciLogs: {},
+      prState: "OPEN",
+      prMerge: [],
+      mergeTreeOutput: "",
+      ignoredDirs: "",
+    });
+    const engine = new Engine(
+      {
+        config: cfg,
+        tracker,
+        sessions: new FakeSessions({ dev: [], qa: [] }),
+        exec,
+        store,
+        clock,
+        log: () => {},
+        env: { PATH: "/bin" },
+        sleep: async () => {},
+        stopped: () => false,
+        forge: {} as never,
+        workspace: {} as never,
+      },
+      (host) => ({
+        flows: { dev: devFlow, research: devFlow, design: devFlow },
+        todo: idleIntake,
+        plan: new PlanFlow(host),
+        pr: new PrFlow(host),
+      }),
+    );
+
+    // First step picks CYC-612 (overdue wait), clears its wait, writes woken (not recovered).
+    const first = await engine.step();
+    expect(first.status).toBe("delivered");
+    expect(stepped).toEqual(["CYC-612"]);
+    expect(store.waits("CYC-612")).toHaveLength(0);
+    expect(store.eventsOfKinds(["woken"], "CYC-612")).toHaveLength(1);
+    expect(store.eventsOfKinds(["recovered"], "CYC-612")).toHaveLength(0);
+
+    // Second step picks CYC-613 (ciWait with no waits row), writes recovered.
+    const second = await engine.step();
+    expect(second.status).toBe("delivered");
+    expect(stepped).toEqual(["CYC-612", "CYC-613"]);
+    expect(store.eventsOfKinds(["recovered"], "CYC-613")).toHaveLength(1);
+
+    // Third step is idle because CYC-610 is still waiting and CYC-606 is blocked.
+    nowMs += 1_000;
+    expect((await engine.step()).status).toBe("idle");
+    store.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -205,6 +205,45 @@ export const DocumentChangedSchema = obj({
   kind: DocumentChangeKindSchema,
 });
 export type DocumentChanged = z.infer<typeof DocumentChangedSchema>;
+export const DocumentErrorReasonSchema = zEnum(
+  "not_found forbidden not_configured unauthenticated unavailable",
+);
+export type DocumentErrorReason = z.infer<typeof DocumentErrorReasonSchema>;
+export const DocumentErrorDataSchema = obj({ reason: DocumentErrorReasonSchema });
+export type DocumentErrorData = z.infer<typeof DocumentErrorDataSchema>;
+export const DocumentVersionSchema = obj({ version: Pos, createdAt: S.min(1) });
+export type DocumentVersion = z.infer<typeof DocumentVersionSchema>;
+export const DocumentReadResultSchema = obj({
+  documentId: S.min(1),
+  title: S.min(1).max(255),
+  path: Path4k,
+  version: Pos,
+  latestVersion: Pos,
+  content: S,
+  updatedAt: S.min(1),
+  versions: arr(DocumentVersionSchema).optional(),
+});
+export type DocumentReadResult = z.infer<typeof DocumentReadResultSchema>;
+export const documentsRead = cm(
+  "_cycle/documents/read",
+  obj({ documentId: S.min(1).max(256), version: Pos.optional() }),
+  DocumentReadResultSchema,
+);
+export const DocumentListItemSchema = obj({
+  documentId: S.min(1),
+  title: S.min(1).max(255),
+  path: Path4k,
+  latestVersion: Pos,
+  updatedAt: S.min(1),
+});
+export type DocumentListItem = z.infer<typeof DocumentListItemSchema>;
+export const DocumentListResultSchema = obj({ documents: arr(DocumentListItemSchema) });
+export type DocumentListResult = z.infer<typeof DocumentListResultSchema>;
+export const documentsList = cm(
+  "_cycle/documents/list",
+  obj({ projectKey: S.min(1).max(256) }),
+  DocumentListResultSchema,
+);
 
 export const FS_LIMITS = {
   examined: 20_000,

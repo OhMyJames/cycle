@@ -18,6 +18,8 @@ import type {
   LoopCancelRunResult,
   LoopChatResult,
   LoopDismissBlockedRunResult,
+  LoopDismissNoticesResult,
+  LoopDismissNoticesTarget,
   LoopGraphNodeAction,
   LoopGraphNodeEdits,
   LoopManyAction,
@@ -125,6 +127,12 @@ export const fakeBridge = (
     loopActMany?: LoopManyResult;
     /** What starting a conversation about a ticket comes to. Default: it started. */
     loopNotices?: Record<string, LoopNoticesAnswer>;
+    loopDismissNotices?:
+      | LoopDismissNoticesResult
+      | ((
+          projectKey: string,
+          target: LoopDismissNoticesTarget,
+        ) => LoopDismissNoticesResult | Promise<LoopDismissNoticesResult>);
     loopOperatorActions?: Record<string, LoopOperatorActionsAnswer>;
     loopUndoOperatorAction?: LoopOperatorUndoResult;
     /** What the daemon says it can do. Default: all of it. */
@@ -317,6 +325,20 @@ export const fakeBridge = (
       threads: [],
     })),
     docComment: record("docComment", async () => ({ commentId: "c1" })),
+    readDocument: record(
+      "readDocument",
+      async (_e: string, documentId: string, version?: number) => ({
+        documentId,
+        title: documentId,
+        path: `${documentId}.md`,
+        version: version ?? 1,
+        latestVersion: version ?? 1,
+        content: "",
+        updatedAt: new Date(0).toISOString(),
+        versions: [{ version: version ?? 1, createdAt: new Date(0).toISOString() }],
+      }),
+    ),
+    listDocuments: record("listDocuments", async () => ({ documents: [] })),
     workspaceStatus: record("workspaceStatus", async () => ({ state: "not_git" as const })),
     workspaceFile: record("workspaceFile", async (_e: string, _s: string, path: string) => ({
       path,
@@ -885,6 +907,19 @@ export const fakeBridge = (
       "loopNotices",
       async (projectKey: string): Promise<LoopNoticesAnswer> =>
         options.loopNotices?.[projectKey] ?? { kind: "no_server" },
+    ),
+    loopDismissNotices: record(
+      "loopDismissNotices",
+      async (
+        projectKey: string,
+        target: LoopDismissNoticesTarget,
+      ): Promise<LoopDismissNoticesResult> =>
+        typeof options.loopDismissNotices === "function"
+          ? options.loopDismissNotices(projectKey, target)
+          : (options.loopDismissNotices ?? {
+              kind: "ok",
+              dismissed: Array.isArray(target) ? target.length : 1,
+            }),
     ),
     loopActMany: record(
       "loopActMany",

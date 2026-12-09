@@ -27,7 +27,7 @@ export const CapabilitiesSchema = z.object({
   ...fields("sessionListPages queue steer files folders filesInFolder fs docs diff trust", OB),
   ...fields("planUsage agentSetup agentPrewarm storage sessionMentions environments vault", OB),
   ...fields(
-    "worktrees sessionPlugins selfUpdate selfUpdateDrain worktreeExec worktreeExecPrograms documents",
+    "worktrees sessionPlugins selfUpdate selfUpdateDrain worktreeExec worktreeExecPrograms documents documentsRead",
     OB,
   ),
 });

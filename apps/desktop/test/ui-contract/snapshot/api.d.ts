@@ -40,6 +40,31 @@ export type DocChanged = {
         outcome: DocOutcome;
     } | undefined;
 };
+export type DocumentErrorReason = "not_found" | "forbidden" | "not_configured" | "unauthenticated" | "unavailable";
+export type DocumentVersion = {
+    version: number;
+    createdAt: string;
+};
+export type DocumentReadResult = {
+    documentId: string;
+    title: string;
+    path: string;
+    version: number;
+    latestVersion: number;
+    content: string;
+    updatedAt: string;
+    versions?: DocumentVersion[] | undefined;
+};
+export type DocumentListItem = {
+    documentId: string;
+    title: string;
+    path: string;
+    latestVersion: number;
+    updatedAt: string;
+};
+export type DocumentListResult = {
+    documents: DocumentListItem[];
+};
 export type LocationTransport = {
     type: "ssh";
     host: string;
@@ -940,6 +965,8 @@ export type AppApi = {
     }): Promise<{
         commentId: string;
     }>;
+    readDocument(locationId: string, documentId: string, version?: number): Promise<DocumentReadResult>;
+    listDocuments(locationId: string, projectKey: string): Promise<DocumentListResult>;
     workspaceStatus(locationId: string, sessionId: string): Promise<WorkspaceStatus>;
     workspaceFile(locationId: string, sessionId: string, path: string): Promise<WorkspacePatch>;
     listTerminals(locationId: string, sessionId: string): Promise<TerminalInfo[]>;
@@ -1102,6 +1129,7 @@ export type AppApi = {
     loopUndoOperatorAction(projectKey: string, actionId: number, verb: LoopOperatorVerb): Promise<LoopOperatorUndoResult>;
     loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
     loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
+    loopDismissNotices(projectKey: string, target: LoopDismissNoticesTarget): Promise<LoopDismissNoticesResult>;
     loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;
     loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface, options?: LoopActOptions): Promise<LoopActResult>;
     loopGraphAct(projectKey: string, identifier: string, nodeId: string, action: LoopGraphNodeAction, edits?: LoopGraphNodeEdits): Promise<LoopActResult>;
@@ -1282,6 +1310,17 @@ export type LoopNoticesAnswer = {
     kind: "no_server";
 } | {
     kind: "unreachable";
+};
+export type LoopDismissNoticesTarget = string[] | {
+    allOperator: true;
+};
+export type LoopDismissNoticesFailure = LoopActFailure | "unsupported";
+export type LoopDismissNoticesResult = {
+    kind: "ok";
+    dismissed: number;
+} | {
+    kind: "failed";
+    reason: LoopDismissNoticesFailure;
 };
 export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
     actions: LoopAction[];

@@ -10,6 +10,7 @@ import type {
   LoopStats,
   LoopTicket,
 } from "../api.ts";
+import type { LoopDismissNoticesResult } from "../store/loop.ts";
 import { ConfirmDialog } from "./dialogs.tsx";
 import { useI18n } from "./i18n.tsx";
 import { ChevronRightIcon, CloseIcon } from "./icons.tsx";
@@ -175,6 +176,11 @@ export function LoopConsole({
   const [blockedBusy, setBlockedBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [requeuing, setRequeuing] = useState<{ identifier: string; title: string | undefined }>();
   const [dismissing, setDismissing] = useState<LoopNotice & { identifier: string }>();
+  const [ignoringNotice, setIgnoringNotice] = useState<LoopNotice | undefined>();
+  const [ignoringOperatorIds, setIgnoringOperatorIds] = useState<string[] | undefined>();
+  const [ignoreBusy, setIgnoreBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const [ignoreAllBusy, setIgnoreAllBusy] = useState(false);
+  const [operatorFeedback, setOperatorFeedback] = useState<{ ok: boolean; message: string }>();
   const [problem, setProblem] = useState<string | undefined>();
   const [outcome, setOutcome] = useState<LoopManyResult | undefined>();
   const [filter, setFilter] = useState<Filter>("all");
@@ -287,6 +293,11 @@ export function LoopConsole({
     setBlockedBusy(new Set());
     setRequeuing(undefined);
     setDismissing(undefined);
+    setIgnoringNotice(undefined);
+    setIgnoringOperatorIds(undefined);
+    setIgnoreBusy(new Set());
+    setIgnoreAllBusy(false);
+    setOperatorFeedback(undefined);
     setFilter("all");
     setUndoing(undefined);
     setUndoFeedback(undefined);
@@ -318,6 +329,22 @@ export function LoopConsole({
     if (notice.session !== null && joinsSession(notice) && store.joinLoopSession(notice.session.id))
       return;
     if (notice.identifier !== null) openTicket(notice.identifier);
+  };
+
+  const viewNoteTicket = (notice: LoopNotice & { identifier: string }) => {
+    store.track("loop_notice_opened", { kind: notice.kind, from: "console" });
+    openTicket(notice.identifier);
+  };
+
+  const dismissFailureMessage = (
+    reason: Extract<LoopDismissNoticesResult, { kind: "failed" }>["reason"],
+  ): string => {
+    if (reason === "unsupported_app") return t("loop.notice.ignore.unsupportedApp");
+    if (reason === "unsupported") return t("loop.notice.ignore.unsupportedServer");
+    if (reason === "no_server") return t("loop.notice.ignore.noServer");
+    if (reason === "forbidden") return t("loop.notice.ignore.forbidden");
+    if (reason === "offline") return t("loop.notice.ignore.offline");
+    return t("loop.notice.ignore.failed");
   };
 
   const setRowBusy = (identifier: string, isBusy: boolean) =>
@@ -470,6 +497,14 @@ export function LoopConsole({
                     },
                     busyIdentifiers: blockedBusy,
                   }}
+                  noteActions={{
+                    onViewTicket: viewNoteTicket,
+                    onIgnore: (notice) => {
+                      setNoticeFeedback(undefined);
+                      setIgnoringNotice(notice);
+                    },
+                    busyIds: ignoreBusy,
+                  }}
                 />
               ) : null}
               {noticeFeedback ? (
@@ -603,11 +638,53 @@ export function LoopConsole({
           <p data-slot="loop-console-idle">{t("loop.console.needs.empty")}</p>
         ) : null}
 
-        {filter === "all" && (operator.length > 0 || recorded.length > 0) ? (
+        {filter === "all" &&
+        (operator.length > 0 ||
+          recorded.length > 0 ||
+          undoFeedback !== undefined ||
+          operatorFeedback !== undefined ||
+          ignoreAllBusy) ? (
           <section data-slot="loop-console-operator" aria-label={t("loop.console.operator")}>
-            <PageGroup title={t("loop.console.operator")}>
+            <PageGroup
+              title={t("loop.console.operator")}
+              action={
+                operator.length > 0 ? (
+                  <Button
+                    data-variant="outline"
+                    data-kind="loop-operator-ignore-all"
+                    disabled={ignoreAllBusy}
+                    onClick={() => {
+                      setOperatorFeedback(undefined);
+                      setIgnoringOperatorIds(operator.map((n) => n.id));
+                    }}
+                  >
+                    {t("loop.console.operator.ignoreAll")}
+                  </Button>
+                ) : undefined
+              }
+            >
               {operator.length > 0 ? (
-                <Notices projectKey={projectKey} notices={operator} onOpen={openNotice} />
+                <Notices
+                  projectKey={projectKey}
+                  notices={operator}
+                  activeIdentifier={openIdentifier}
+                  onOpen={openNotice}
+                  noteActions={{
+                    onViewTicket: viewNoteTicket,
+                    onIgnore: (notice) => {
+                      setOperatorFeedback(undefined);
+                      setIgnoringNotice(notice);
+                    },
+                    busyIds: ignoreBusy,
+                    busyAll: ignoreAllBusy,
+                  }}
+                />
+              ) : null}
+              {operatorFeedback ? (
+                <RetryFeedback
+                  feedback={operatorFeedback}
+                  onDismiss={() => setOperatorFeedback(undefined)}
+                />
               ) : null}
               {undoFeedback ? (
                 <RetryFeedback
@@ -850,6 +927,71 @@ export function LoopConsole({
               return undefined;
             })
           }
+        />
+      ) : null}
+      {ignoringNotice ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => !open && setIgnoringNotice(undefined)}
+          title={t("loop.notice.ignore.title")}
+          description={t("loop.notice.ignore.body")}
+          {...(ignoringNotice.text !== "" ? { detail: ignoringNotice.text } : {})}
+          confirmLabel={t("loop.notice.ignore")}
+          destructive
+          onConfirm={async () => {
+            const forKey = projectKey;
+            const target = ignoringNotice;
+            setIgnoreBusy((prev) => new Set(prev).add(target.id));
+            try {
+              const res = await store.dismissLoopNotices(forKey, [target.id]);
+              if (res.kind === "failed") return dismissFailureMessage(res.reason);
+              if (shownFor.current === forKey) {
+                const feedback = { ok: true, message: t("loop.notice.ignore.done") };
+                if (target.kind === "operator") setOperatorFeedback(feedback);
+                else setNoticeFeedback(feedback);
+              }
+              return undefined;
+            } finally {
+              if (shownFor.current === forKey) {
+                setIgnoreBusy((prev) => {
+                  const next = new Set(prev);
+                  next.delete(target.id);
+                  return next;
+                });
+              }
+            }
+          }}
+        />
+      ) : null}
+      {ignoringOperatorIds ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => !open && setIgnoringOperatorIds(undefined)}
+          title={t("loop.console.operator.ignoreAll.title", { count: ignoringOperatorIds.length })}
+          description={t("loop.console.operator.ignoreAll.body")}
+          confirmLabel={t("loop.console.operator.ignoreAll")}
+          destructive
+          onConfirm={async () => {
+            const forKey = projectKey;
+            const targetIds = ignoringOperatorIds;
+            setIgnoreAllBusy(true);
+            try {
+              const res = await store.dismissLoopNotices(forKey, targetIds);
+              if (res.kind === "failed") return dismissFailureMessage(res.reason);
+              if (shownFor.current === forKey) {
+                setOperatorFeedback({
+                  ok: true,
+                  message:
+                    res.dismissed > 0
+                      ? t("loop.console.operator.ignoreAll.done", { count: res.dismissed })
+                      : t("loop.console.operator.ignoreAll.none"),
+                });
+              }
+              return undefined;
+            } finally {
+              if (shownFor.current === forKey) setIgnoreAllBusy(false);
+            }
+          }}
         />
       ) : null}
     </div>

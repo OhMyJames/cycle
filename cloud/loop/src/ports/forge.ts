@@ -184,9 +184,15 @@ export type CiSettleOptions = SettlePrev & SettleClock;
 const isCheckCountSettling = (count: number, s: CiSettleOptions | undefined): boolean => {
   if (!s) return false;
   const windowMs = s.windowMs ?? CI_SETTLE_WINDOW_MS;
-  if (windowMs <= 0) return false;
+  if (!Number.isFinite(windowMs) || windowMs <= 0) return false;
   const nowMs = s.nowMs ?? Date.now();
-  if (s.pushedAtMs !== undefined && (nowMs < s.pushedAtMs || nowMs - s.pushedAtMs >= windowMs))
+  if (
+    s.pushedAtMs !== undefined &&
+    (!Number.isFinite(s.pushedAtMs) ||
+      !Number.isFinite(nowMs) ||
+      nowMs < s.pushedAtMs ||
+      nowMs - s.pushedAtMs >= windowMs)
+  )
     return false;
   return s.previousCheckCount !== undefined
     ? s.previousCheckCount !== count

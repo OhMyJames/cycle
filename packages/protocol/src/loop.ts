@@ -17,6 +17,7 @@ export const LOOP_BOARD_GET = "loop/board/get";
 export const LOOP_API_RUNS_LIST = "loop/runs/list";
 export const LOOP_RUN_GET = "loop/run/get";
 export const LOOP_NOTICES_LIST = "loop/notices/list";
+export const LOOP_NOTICES_DISMISS = "loop/notices/dismiss";
 export const LOOP_TICKET_GET = "loop/ticket/get";
 export const LOOP_TICKETS_ACT = "loop/tickets/act";
 export const LOOP_INTENTS_RETRY = "loop/intents/retry";
@@ -237,6 +238,16 @@ export type LoopNotice = z.infer<typeof LoopNoticeSchema>;
 export const LoopNoticesListParamsSchema = obj({ project: S1.optional() });
 export const LoopNoticesListResultSchema = obj({ notices: arr(LoopNoticeSchema) });
 export type LoopNoticesListResult = z.infer<typeof LoopNoticesListResultSchema>;
+export const LoopNoticesDismissParamsSchema = obj({
+  project: S1,
+  ids: arr(S1).min(1).max(200).optional(),
+  kind: lit("operator").optional(),
+  actor: S1.max(100),
+  actorKind: LoopActorKindSchema,
+}).refine((p) => (p.ids === undefined) !== (p.kind === undefined));
+export type LoopNoticesDismissParams = z.infer<typeof LoopNoticesDismissParamsSchema>;
+export const LoopNoticesDismissResultSchema = obj({ dismissed: N0 });
+export type LoopNoticesDismissResult = z.infer<typeof LoopNoticesDismissResultSchema>;
 
 export const LoopTicketsActParamsSchema = obj({
   project: S1,

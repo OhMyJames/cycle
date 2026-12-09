@@ -10,6 +10,22 @@ export type User = Stamped & UserCore & { lastSeenAt: string };
 type SessCore = { id: string; userId: string; familyId: string; refreshTokenHash: string };
 type SessDates = { expiresAt: string; rotatedAt: string | null; revokedAt: string | null };
 export type AuthSession = SessCore & SessDates & { createdAt: string };
+export type WebSession = {
+  id: string;
+  sessionHash: string;
+  userId: string;
+  csrfToken: string;
+  expiresAt: string;
+  maxExpiresAt: string;
+  createdAt: string;
+};
+export type WebSessionInput = {
+  userId: string;
+  sessionHash: string;
+  csrfToken: string;
+  expiresAt: string;
+  maxExpiresAt: string;
+};
 type TokCore = { id: number; userId: string; label: string; tokenHash: string; scopes: string[] };
 type TokDates = { createdAt: string; lastUsedAt: string | null; revokedAt: string | null };
 export type GatewayTokenRecord = TokCore & TokDates;

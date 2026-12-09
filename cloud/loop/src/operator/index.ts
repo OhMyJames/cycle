@@ -829,11 +829,10 @@ export async function buildBoundedExportFiles(o: ExportInput): Promise<BoundedEx
     o.handler.call(m, { project: o.project.projectKey }).catch((e) => ({
       error: e instanceof Error ? ((e as { reason?: string }).reason ?? e.message) : "failed",
     }));
-  const [board, runs, rawNotices] = await Promise.all([
-    part(LP.LOOP_BOARD_GET),
-    part(LP.LOOP_API_RUNS_LIST),
-    part(LP.LOOP_NOTICES_LIST),
-  ]);
+  const [board, runs] = await Promise.all([part(LP.LOOP_BOARD_GET), part(LP.LOOP_API_RUNS_LIST)]);
+  const rawNotices = {
+    notices: o.handler.notices(o.project, { includeDismissed: true }),
+  };
   const notices = o.inspect
     ? filterInspectNotices(rawNotices, runs, o.project.projectKey, o.inspect)
     : rawNotices;

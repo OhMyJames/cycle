@@ -3,10 +3,13 @@ import type { DocumentProjectResolver } from "./documents/project-resolver.ts";
 import {
   type CreateDocumentInput,
   DEFAULT_DOCUMENT_MAX_BYTES,
+  DOCUMENT_TITLE_MAX_LENGTH,
+  type DocumentListEntry,
   type DocumentSnapshot,
   type DocumentStore,
   DocumentStoreError,
   type DocumentSummary,
+  type DocumentVersionInfo,
   type ReadDocumentInput,
   type UpdateDocumentInput,
 } from "./documents/store.ts";
@@ -44,6 +47,7 @@ type GatewayDocumentRecord = {
   createdBy: string;
   createdAt: string;
   latestVersion: number;
+  updatedAt?: string;
 };
 
 export type CloudDocumentVersion = {
@@ -94,6 +98,7 @@ export type CloudDocumentStoreOptions = {
 
 type CachedDocMeta = {
   title: string;
+  path: string;
   createdBySessionId: string;
 };
 
@@ -140,11 +145,12 @@ const buildDocumentPath = (sessionId: string, title: string, suffix?: string): s
   return `sessions/${safeSession}/${filename}`;
 };
 
-const titleFromPath = (path: string): string => {
+const titleFromPath = (path: string, fallbackId: string): string => {
   const base = path.split("/").pop() ?? path;
   const withoutExt = base.replace(/\.md$/i, "");
   const withoutSuffix = withoutExt.replace(/\.[0-9a-f]{8}(?:\.[0-9a-f]{8})?$/, "");
-  return withoutSuffix || withoutExt || base;
+  const raw = (withoutSuffix || withoutExt || base).trim();
+  return (raw || fallbackId).slice(0, DOCUMENT_TITLE_MAX_LENGTH);
 };
 
 const normalizeBaseUrl = (raw: string): string => {
@@ -175,7 +181,10 @@ const isDocumentRecord = (value: unknown): value is GatewayDocumentRecord => {
   if (typeof value !== "object" || value === null) return false;
   const v = value as Record<string, unknown>;
   return (
-    typeof v.id === "string" && typeof v.path === "string" && typeof v.latestVersion === "number"
+    typeof v.id === "string" &&
+    typeof v.path === "string" &&
+    typeof v.createdAt === "string" &&
+    typeof v.latestVersion === "number"
   );
 };
 
@@ -270,6 +279,7 @@ export class CloudDocumentStore implements DocumentStore {
       setBounded(this.#docProjects, data.document.id, projectKey);
       this.#metaCache.set(this.#cacheKey(res.baseUrl, projectKey, data.document.id), {
         title: input.title,
+        path: data.document.path,
         createdBySessionId: input.sessionId,
       });
       return {
@@ -315,9 +325,10 @@ export class CloudDocumentStore implements DocumentStore {
     }
     setBounded(this.#docProjects, data.document.id, projectKey);
     const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
-    const title = this.#metaCache.get(key)?.title ?? titleFromPath(data.document.path);
+    const title =
+      this.#metaCache.get(key)?.title ?? titleFromPath(data.document.path, data.document.id);
     if (!this.#metaCache.has(key)) {
-      this.#metaCache.set(key, { title, createdBySessionId });
+      this.#metaCache.set(key, { title, path: data.document.path, createdBySessionId });
     }
     return {
       documentId: data.document.id,
@@ -334,7 +345,7 @@ export class CloudDocumentStore implements DocumentStore {
       );
     }
     await this.#resolveConnection();
-    const projectKey = await this.#resolveProjectKey(input.sessionId, input.cwd);
+    const projectKey = await this.#resolveProjectKey(input.sessionId, input.cwd, input.documentId);
     const query = new URLSearchParams({ encoding: GATEWAY_DOCS_API.encoding });
     if (input.version !== undefined) query.set("version", String(input.version));
     const path = `${GATEWAY_DOCS_API.itemPath(projectKey, input.documentId)}?${query.toString()}`;
@@ -357,31 +368,91 @@ export class CloudDocumentStore implements DocumentStore {
     setBounded(this.#docProjects, data.document.id, projectKey);
     const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
     const cached = this.#metaCache.get(key);
-    const title = cached?.title ?? titleFromPath(data.document.path);
-    const createdBySessionId =
-      cached?.createdBySessionId ??
-      (await this.#resolveCreatedBySessionId(
-        res.baseUrl,
-        projectKey,
-        data.document.id,
-        data.version,
-      ));
-    if (!cached) {
-      this.#metaCache.set(key, { title, createdBySessionId });
+    const title = cached?.title ?? titleFromPath(data.document.path, data.document.id);
+    let createdBySessionId = cached?.createdBySessionId;
+    if (createdBySessionId === undefined) {
+      if (input.sessionId !== undefined || data.version.version === 1) {
+        createdBySessionId = await this.#resolveCreatedBySessionId(
+          res.baseUrl,
+          projectKey,
+          data.document.id,
+          data.version,
+        );
+        this.#metaCache.set(key, { title, path: data.document.path, createdBySessionId });
+      } else {
+        createdBySessionId = "";
+      }
     }
-    if (createdBySessionId !== input.sessionId) {
+    if (input.sessionId !== undefined && createdBySessionId !== input.sessionId) {
       throw new DocumentStoreError(
         "forbidden",
         `Document ${input.documentId} was created by another session`,
       );
     }
+    const updatedAt =
+      typeof data.document.updatedAt === "string" && data.document.updatedAt.trim().length > 0
+        ? data.document.updatedAt
+        : data.version.createdAt;
     return {
       documentId: data.document.id,
       title,
       version: data.version.version,
       content,
       createdBySessionId,
+      path: data.document.path,
+      latestVersion: data.document.latestVersion,
+      updatedAt,
     };
+  }
+
+  async list(projectKey: string): Promise<DocumentListEntry[]> {
+    const trimmed = projectKey.trim();
+    if (!trimmed) {
+      throw new DocumentStoreError("not_found", "Project key is required");
+    }
+    await this.#resolveConnection();
+    const configuredKey = await this.#resolveProjectKey();
+    if (trimmed !== configuredKey) {
+      return [];
+    }
+    const path = GATEWAY_DOCS_API.collectionPath(configuredKey);
+    const res = await this.#send("GET", path);
+    const data = await this.#expectJson<{ documents?: unknown }>(res);
+    if (!Array.isArray(data.documents) || !data.documents.every(isDocumentRecord)) {
+      throw new DocumentStoreError(
+        "unavailable",
+        "Cloud document service returned an invalid list response",
+      );
+    }
+    const entries = await Promise.all(
+      data.documents.map(async (doc) => {
+        setBounded(this.#docProjects, doc.id, configuredKey);
+        const updatedAt = await this.#resolveUpdatedAt(doc, configuredKey);
+        return {
+          documentId: doc.id,
+          title:
+            this.#metaCache.get(this.#cacheKey(res.baseUrl, configuredKey, doc.id))?.title ??
+            titleFromPath(doc.path, doc.id),
+          path: doc.path,
+          latestVersion: doc.latestVersion,
+          updatedAt,
+        };
+      }),
+    );
+    return entries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async versions(documentId: string): Promise<DocumentVersionInfo[]> {
+    const { baseUrl } = await this.#resolveConnection();
+    const projectKey = await this.#resolveProjectKey(undefined, undefined, documentId);
+    const list = await this.#fetchVersions(projectKey, documentId);
+    const cachedPath = this.#metaCache.get(this.#cacheKey(baseUrl, projectKey, documentId))?.path;
+    return list.map((v) => ({
+      documentId: v.documentId,
+      version: v.version,
+      createdAt: v.createdAt,
+      ...(cachedPath ? { path: cachedPath } : {}),
+    }));
   }
 
   async listVersions(
@@ -418,6 +489,23 @@ export class CloudDocumentStore implements DocumentStore {
 
   #cacheKey(baseUrl: string, projectKey: string, documentId: string): string {
     return `${baseUrl}\0${projectKey}\0${documentId}`;
+  }
+
+  async #resolveUpdatedAt(doc: GatewayDocumentRecord, projectKey: string): Promise<string> {
+    if (typeof doc.updatedAt === "string" && doc.updatedAt.trim().length > 0) {
+      return doc.updatedAt;
+    }
+    if (doc.latestVersion <= 1) {
+      return doc.createdAt;
+    }
+    const versions = await this.#fetchVersions(projectKey, doc.id);
+    const latest =
+      versions.find((v) => v.version === doc.latestVersion) ??
+      versions.reduce<CloudDocumentVersion | undefined>(
+        (best, v) => (!best || v.version > best.version ? v : best),
+        undefined,
+      );
+    return latest?.createdAt ?? doc.createdAt;
   }
 
   async #resolveCreatedBySessionId(

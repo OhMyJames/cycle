@@ -58,6 +58,7 @@ type FakeGatewayOptions = {
   projectKeys?: string[];
   projects?: CloudProjectEntry[];
   basePath?: string;
+  now?: () => Date;
   onRequest?: (req: Request, url: URL) => Response | undefined;
 };
 
@@ -149,6 +150,15 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
       }
 
       const collectionMatch = /^\/v1\/projects\/([^/]+)\/documents$/.exec(routePath);
+      if (collectionMatch && req.method === "GET") {
+        const projectKey = decodeURIComponent(collectionMatch[1] ?? "");
+        if (!allowedProjects.has(projectKey)) return json(404, { error: "not_found" });
+        const list = [...docs.values()]
+          .filter((e) => e.record.projectKey === projectKey)
+          .map((e) => e.record)
+          .sort((a, b) => a.path.localeCompare(b.path));
+        return json(200, { documents: list });
+      }
       if (collectionMatch && req.method === "POST") {
         const projectKey = decodeURIComponent(collectionMatch[1] ?? "");
         if (!allowedProjects.has(projectKey)) return json(404, { error: "not_found" });
@@ -165,7 +175,7 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
           return json(409, { error: "document_exists" });
         }
         const id = `doc-${++seq}`;
-        const now = new Date().toISOString();
+        const now = (options.now ? options.now() : new Date()).toISOString();
         const bytes = Buffer.from(body.content, "utf8");
         const record: FakeDocumentRecord = {
           id,
@@ -243,7 +253,7 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
             });
           }
           const nextVersion = entry.record.latestVersion + 1;
-          const now = new Date().toISOString();
+          const now = (options.now ? options.now() : new Date()).toISOString();
           const bytes = Buffer.from(body.content, "utf8");
           const meta: FakeDocumentVersionRecord = {
             documentId,
@@ -360,6 +370,9 @@ describe("CloudDocumentStore", () => {
       documentId: "doc-1",
       title: "Architecture Notes",
       version: 2,
+      latestVersion: 2,
+      path: expect.stringMatching(/^sessions\/sess-1\/Architecture Notes\.[0-9a-f]{8}\.md$/),
+      updatedAt: expect.any(String),
       content: "# Architecture\n\nVersion 2.\n",
       createdBySessionId: "sess-1",
     });
@@ -373,6 +386,9 @@ describe("CloudDocumentStore", () => {
       documentId: "doc-1",
       title: "Architecture Notes",
       version: 1,
+      latestVersion: 2,
+      path: expect.stringMatching(/^sessions\/sess-1\/Architecture Notes\.[0-9a-f]{8}\.md$/),
+      updatedAt: expect.any(String),
       content: "# Architecture\n\nVersion 1.\n",
       createdBySessionId: "sess-1",
     });
@@ -765,6 +781,9 @@ describe("CloudDocumentStore", () => {
       documentId: v1.documentId,
       title: "Architecture Notes",
       version: 2,
+      latestVersion: 2,
+      path: expect.stringMatching(/^sessions\/sess-owner\/Architecture Notes\.[0-9a-f]{8}\.md$/),
+      updatedAt: expect.any(String),
       content: "v2 body",
       createdBySessionId: "sess-owner",
     });
@@ -1423,5 +1442,116 @@ describe("Daemon cloud document store registration", () => {
       ),
     ).toBe(true);
     expect(gw.requests.filter((r) => r.pathname === "/loop/rpc")).toHaveLength(1);
+  });
+
+  test("list uses configured project key consistently, uses latest version timestamp for updatedAt, and cold-cache read returns real path in one round trip", async () => {
+    let tick = Date.UTC(2026, 11, 8, 10, 0, 0);
+    const gw = await startFakeGateway({
+      token: "tok-list",
+      projectKey: "cycle",
+      now: () => {
+        tick += 60_000;
+        return new Date(tick);
+      },
+    });
+    cleanups.push(gw.stop);
+
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => "tok-list",
+      projectKey: "cycle",
+    });
+
+    const docA = await store.create({ sessionId: "s1", title: "Alpha", content: "a1" });
+    const docB = await store.create({ sessionId: "s1", title: "Beta", content: "b1" });
+    await store.update({
+      sessionId: "s1",
+      documentId: docA.documentId,
+      content: "a2",
+      baseVersion: 1,
+    });
+
+    // Different project key does not query another project or return unopenable docs.
+    const reqsBeforeOther = gw.requests.length;
+    expect(await store.list("other-project")).toEqual([]);
+    expect(gw.requests.length).toBe(reqsBeforeOther);
+
+    // Matching project key returns latest version timestamp and newest-first order.
+    const listed = await store.list("cycle");
+    expect(listed.map((d) => d.documentId)).toEqual([docA.documentId, docB.documentId]);
+    expect(listed[0]?.updatedAt).toBe("2026-12-08T10:03:00.000Z");
+    expect(listed[1]?.updatedAt).toBe("2026-12-08T10:02:00.000Z");
+
+    // Cold-cache store (simulating restart) reads in a single round trip with real path & metadata.
+    const coldStore = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => "tok-list",
+      projectKey: "cycle",
+    });
+    const reqsBeforeRead = gw.requests.length;
+    const snap = await coldStore.read({ documentId: docA.documentId });
+    expect(gw.requests.length - reqsBeforeRead).toBe(1);
+    expect(snap.path).toBe(listed[0]?.path);
+    expect(snap.latestVersion).toBe(2);
+    expect(snap.updatedAt).toBe("2026-12-08T10:03:00.000Z");
+  });
+
+  test("daemon keeps cloud store after sign-out so documents/read and documents/list return unauthenticated instead of not_configured", async () => {
+    const token = "cyc_gw_signout_docs_token";
+    const gw = await startFakeGateway({ token, projectKey: "cycle" });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-signout-docs-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const fake = fakeAgent({}, { mcpHttp: true });
+    const daemon = await Daemon.start({
+      dataDir,
+      agents: [fake.definition],
+      documentProjectKey: "cycle",
+    });
+    cleanups.push(() => daemon.close());
+
+    const c = await connectClient(daemon);
+    const rpcReason = async (run: () => Promise<unknown>) => {
+      try {
+        await run();
+        return "ok";
+      } catch (e) {
+        return (e as { data?: { reason?: string } }).data?.reason;
+      }
+    };
+
+    // Before sign-in, with documentProjectKey configured: unauthenticated.
+    expect(
+      await rpcReason(() =>
+        c.agent.request(P.documentsList.name as `_${string}`, { projectKey: "cycle" }),
+      ),
+    ).toBe("unauthenticated");
+    expect(
+      await rpcReason(() =>
+        c.agent.request(P.documentsRead.name as `_${string}`, { documentId: "doc-1" }),
+      ),
+    ).toBe("unauthenticated");
+
+    // Sign in, then sign out: still unauthenticated, not not_configured.
+    await c.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl: gw.baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+    await c.agent.request(P.gatewayClear.name as `_${string}`, {});
+
+    expect(
+      await rpcReason(() =>
+        c.agent.request(P.documentsList.name as `_${string}`, { projectKey: "cycle" }),
+      ),
+    ).toBe("unauthenticated");
+    expect(
+      await rpcReason(() =>
+        c.agent.request(P.documentsRead.name as `_${string}`, { documentId: "doc-1" }),
+      ),
+    ).toBe("unauthenticated");
   });
 });

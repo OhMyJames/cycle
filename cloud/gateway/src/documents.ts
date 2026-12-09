@@ -438,7 +438,7 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
     async handle(req, path) {
       const route = matchRoute(path);
       if (route === null) return null;
-      const ctx = requireAuth(req, auth);
+      const ctx = requireAuth(req, auth, { allowWebCookie: req.method === "GET" });
       if (ctx instanceof Response) return ctx;
       if (ctx.scopes?.some(isPrivilegedLoopScope)) return forbidden();
       if (route === "invalid_param") return badRequest("invalid path parameter");

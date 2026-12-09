@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SqliteStore } from "../src/db/store.ts";
+import { openDb, SqliteStore } from "../src/db/store.ts";
 import { Engine } from "../src/engine/engine.ts";
 import { devFlow } from "../src/flows/dev/index.ts";
 import { PrFlow } from "../src/flows/pr/index.ts";
@@ -518,4 +518,198 @@ test("dev ci passes ciWait.since so a first read with 3 green checks still settl
   s.advance(5_000);
   await s.engine.watch();
   expect(isWoken(s)).toBe(true);
+});
+
+test("dev ci passes and moves to review when required checks are green and a non-required check is skipped", async () => {
+  const greenWithSkippedDeploy: CiResponse = {
+    headRefOid: "abc",
+    statusCheckRollup: [
+      { name: "check", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "browser", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "integration", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "build", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "deploy", status: "COMPLETED", conclusion: "SKIPPED" },
+    ],
+  };
+  const s = setup(
+    [ready()],
+    undefined,
+    [greenCi("abc"), greenWithSkippedDeploy, greenWithSkippedDeploy],
+    { ciPollIntervalMs: 5_000 },
+    { useClock: true },
+  );
+
+  // First read inside settle window waits with 3 green checks.
+  expect(await s.engine.step()).toEqual({ status: "waiting", key: "CYC-1", on: "ci" });
+  expect((await s.store.load("CYC-1"))?.phase).toBe("ci");
+
+  // Simulate a restart losing in-memory observedChecks after the settle window has elapsed,
+  // while the total check count also changed (3 -> 5) due to `build` (SUCCESS) + `deploy` (SKIPPED).
+  const restarted = setup(
+    [ready()],
+    undefined,
+    [greenWithSkippedDeploy, greenWithSkippedDeploy],
+    { ciPollIntervalMs: 5_000 },
+    { useClock: true },
+  );
+  restarted.advance(60_000);
+  await restarted.engine.watch();
+  expect(isWoken(restarted)).toBe(true);
+
+  const result = await restarted.engine.step();
+  expect(result.status).toBe("delivered");
+  expect((await restarted.store.load("CYC-1"))?.phase).toBe("done");
+  expect(restarted.store.waits("CYC-1")).toHaveLength(0);
+  expect(await events(restarted, "ci_passed")).toHaveLength(1);
+});
+
+test("after a restart with an overdue wait (lost wake-up), engine.step() picks up the ci run, clears the wait, re-reads CI, and enters review when green", async () => {
+  const s = setup(
+    [ready()],
+    undefined,
+    [pending],
+    { ciTimeoutMs: 30 * 60_000 },
+    { useClock: true },
+  );
+  expect(await s.engine.step()).toEqual({ status: "waiting", key: "CYC-1", on: "ci" });
+  expect((await s.store.load("CYC-1"))?.phase).toBe("ci");
+  expect(s.store.waits("CYC-1")).toHaveLength(1);
+  // recheck_at is capped at 10 minutes (CI_RECHECK_MS)
+  expect(s.store.waits("CYC-1")[0]?.recheckAt).toBe("2026-11-28T00:10:00.000Z");
+
+  // Simulate a restart where no watch() signal ever fired and 15 minutes have elapsed (recheck_at is in the past).
+  const restarted = setup(
+    [ready()],
+    undefined,
+    [greenCi("abc")],
+    { ciTimeoutMs: 30 * 60_000 },
+    { useClock: true },
+  );
+  restarted.advance(15 * 60_000);
+  // Without calling watch(), engine.step() must pick up the overdue wait, clear it, re-read CI, and enter review -> delivered.
+  const result = await restarted.engine.step();
+  expect(result.status).toBe("delivered");
+  expect((await restarted.store.load("CYC-1"))?.phase).toBe("done");
+  expect(restarted.store.waits("CYC-1")).toHaveLength(0);
+  expect(await events(restarted, "woken")).toHaveLength(1);
+  expect(await events(restarted, "recovered")).toHaveLength(0);
+  expect(await events(restarted, "ci_passed")).toHaveLength(1);
+  expect(devOf((await restarted.store.load("CYC-1")) as never).ciWait).toBeNull();
+});
+
+test("a ci run with ciWait set and no waits row is recovered by engine.step(): re-reads CI and enters review when green, or re-registers a capped wait when pending", async () => {
+  // Case 1: CI is still pending -> re-registers wait capped at min(CI_RECHECK_MS, remaining ciTimeoutMs) and keeps ciWait.since.
+  const s = setup(
+    [ready()],
+    undefined,
+    [pending, pending, greenCi("abc")],
+    { ciTimeoutMs: 30 * 60_000 },
+    { useClock: true },
+  );
+  expect(await s.engine.step()).toEqual({ status: "waiting", key: "CYC-1", on: "ci" });
+  const originalSince = devOf((await s.store.load("CYC-1")) as never).ciWait?.since;
+  expect(originalSince).toBe("2026-11-28T00:00:00.000Z");
+
+  // Drop the waits row while keeping run.dev.ciWait intact.
+  s.store.clearWaits("CYC-1");
+  expect(s.store.waits("CYC-1")).toHaveLength(0);
+  s.advance(5 * 60_000);
+
+  expect(await s.engine.step()).toEqual({ status: "waiting", key: "CYC-1", on: "ci" });
+  expect(s.store.waits("CYC-1")).toHaveLength(1);
+  expect(s.store.waits("CYC-1")[0]?.recheckAt).toBe("2026-11-28T00:15:00.000Z");
+  expect(devOf((await s.store.load("CYC-1")) as never).ciWait?.since).toBe(originalSince);
+  expect(await events(s, "recovered")).toHaveLength(1);
+
+  // Case 2: drop the waits row again when CI is now green -> engine.step() recovers, re-reads CI, and delivers via review.
+  s.store.clearWaits("CYC-1");
+  s.advance(2 * 60_000);
+  const doneResult = await s.engine.step();
+  expect(doneResult.status).toBe("delivered");
+  expect((await s.store.load("CYC-1"))?.phase).toBe("done");
+  expect(s.store.waits("CYC-1")).toHaveLength(0);
+  expect(await events(s, "ci_passed")).toHaveLength(1);
+});
+
+test("project-scoped store picks up an overdue CI wait after restart and delivers when CI is green", async () => {
+  const db = openDb(dir);
+  try {
+    let now = new Date("2026-12-08T16:36:00.000Z");
+    const makeScoped = (ciResponses: CiResponse[]) => {
+      const cfg = config({ stateDir: dir, ciTimeoutMs: 30 * 60_000 });
+      const tk = ready({ key: "infra.CYC-612", number: 612, id: 612 });
+      const tracker = new FakeTracker([tk]);
+      const sessions = new FakeSessions({ dev: [done()], qa: [done(PASS)] });
+      const world: World = {
+        fail: new Set(),
+        calls: [],
+        dirty: false,
+        qaWrites: false,
+        headSha: "2e958d9b",
+        ciResponses: [...ciResponses],
+        ciLogs: {},
+        prState: "OPEN",
+        prMerge: [["MERGED", "UNKNOWN"]],
+        mergeTreeOutput: "",
+        ignoredDirs: "",
+      };
+      const exec = makeExec(world);
+      const env = { PATH: "/bin", GH_TOKEN: "secret", AUTO_LOOP_PLAN_KEY: "k" };
+      const store = SqliteStore.forProject(db, dir, "infra.CYC", () => now);
+      const engine = new Engine(
+        {
+          config: cfg,
+          tracker,
+          sessions,
+          exec,
+          store,
+          clock: { now: () => now },
+          log: () => {},
+          env,
+          sleep: async () => {},
+          stopped: () => false,
+          forge: githubForge({ exec, env, now: () => now.getTime() }),
+          workspace: execWorkspace({
+            exec,
+            env,
+            repoRoot: cfg.repoRoot,
+            remote: cfg.remote,
+            stateDir: cfg.stateDir,
+          }),
+        },
+        (host) => ({
+          flows: {
+            dev: devFlow(host),
+            research: new ResearchFlow(host),
+            design: designFlow(host),
+          },
+          todo: todoIntake(host),
+          plan: new PlanFlow(host),
+          pr: new PrFlow(host),
+        }),
+      );
+      return { engine, store };
+    };
+
+    const pendingSha: CiResponse = { ...pending, headRefOid: "2e958d9b" };
+    const before = makeScoped([pendingSha]);
+    expect(await before.engine.step()).toEqual({
+      status: "waiting",
+      key: "infra.CYC-612",
+      on: "ci",
+    });
+    expect(before.store.waits("infra.CYC-612")).toHaveLength(1);
+
+    // Advance 19 minutes (simulating lost wake-up across restart).
+    now = new Date(now.getTime() + 19 * 60_000);
+    const after = makeScoped([greenCi("2e958d9b")]);
+    const result = await after.engine.step();
+    expect(result.status).toBe("delivered");
+    expect((await after.store.load("infra.CYC-612"))?.phase).toBe("done");
+    expect(after.store.waits("infra.CYC-612")).toHaveLength(0);
+    expect(after.store.eventsOfKinds(["woken"], "infra.CYC-612")).toHaveLength(1);
+    expect(after.store.eventsOfKinds(["ci_passed"], "infra.CYC-612")).toHaveLength(1);
+  } finally {
+    db.close();
+  }
 });

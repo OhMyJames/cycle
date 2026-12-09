@@ -1,10 +1,12 @@
 import {
   type CreateDocumentInput,
   DEFAULT_DOCUMENT_MAX_BYTES,
+  type DocumentListEntry,
   type DocumentSnapshot,
   type DocumentStore,
   DocumentStoreError,
   type DocumentSummary,
+  type DocumentVersionInfo,
   type ReadDocumentInput,
   type UpdateDocumentInput,
 } from "../src/documents/store.ts";
@@ -17,13 +19,22 @@ export type FakeDocumentStoreFailure = {
 export type InMemoryDocumentStoreOptions = {
   maxContentBytes?: number;
   failure?: FakeDocumentStoreFailure;
+  defaultProjectKey?: string;
+  now?: () => Date;
+};
+
+type StoredVersion = {
+  content: string;
+  createdAt: string;
 };
 
 type StoredDocument = {
   documentId: string;
+  projectKey: string;
+  path: string;
   title: string;
   createdBySessionId: string;
-  versions: string[];
+  versions: StoredVersion[];
 };
 
 const defaultFailureMessage = (code: FakeDocumentStoreFailure["code"]): string =>
@@ -32,12 +43,17 @@ const defaultFailureMessage = (code: FakeDocumentStoreFailure["code"]): string =
 export class InMemoryDocumentStore implements DocumentStore {
   readonly maxContentBytes: number;
   readonly #docs = new Map<string, StoredDocument>();
+  readonly #defaultProjectKey: string;
+  readonly #now: (() => Date) | undefined;
   #seq = 0;
+  #lastTimestampMs = 0;
   #failure: FakeDocumentStoreFailure | undefined;
 
   constructor(options: InMemoryDocumentStoreOptions = {}) {
     this.maxContentBytes = options.maxContentBytes ?? DEFAULT_DOCUMENT_MAX_BYTES;
     this.#failure = options.failure;
+    this.#defaultProjectKey = options.defaultProjectKey ?? "default";
+    this.#now = options.now;
   }
 
   setFailure(failure: FakeDocumentStoreFailure | undefined): void {
@@ -47,11 +63,11 @@ export class InMemoryDocumentStore implements DocumentStore {
   versionsOf(documentId: string): DocumentSnapshot[] {
     const doc = this.#docs.get(documentId);
     if (!doc) return [];
-    return doc.versions.map((content, index) => ({
+    return doc.versions.map((entry, index) => ({
       documentId: doc.documentId,
       title: doc.title,
       version: index + 1,
-      content,
+      content: entry.content,
       createdBySessionId: doc.createdBySessionId,
     }));
   }
@@ -60,11 +76,14 @@ export class InMemoryDocumentStore implements DocumentStore {
     this.#assertAvailable();
     this.#assertSize(input.content);
     const documentId = `doc-${++this.#seq}`;
+    const createdAt = this.#nextTimestamp();
     this.#docs.set(documentId, {
       documentId,
+      projectKey: input.projectKey ?? this.#defaultProjectKey,
+      path: input.path ?? `sessions/${input.sessionId}/${documentId}.md`,
       title: input.title,
       createdBySessionId: input.sessionId,
-      versions: [input.content],
+      versions: [{ content: input.content, createdAt }],
     });
     return { documentId, title: input.title, version: 1 };
   }
@@ -80,13 +99,16 @@ export class InMemoryDocumentStore implements DocumentStore {
         `Document ${input.documentId} is at version ${latest}, not ${input.baseVersion}. Read the document first.`,
       );
     }
-    doc.versions.push(input.content);
+    doc.versions.push({ content: input.content, createdAt: this.#nextTimestamp() });
     return { documentId: doc.documentId, title: doc.title, version: doc.versions.length };
   }
 
   async read(input: ReadDocumentInput): Promise<DocumentSnapshot> {
     this.#assertAvailable();
-    const doc = this.#ownedDoc(input.documentId, input.sessionId);
+    const doc =
+      input.sessionId !== undefined
+        ? this.#ownedDoc(input.documentId, input.sessionId)
+        : this.#getDoc(input.documentId);
     const version = input.version ?? doc.versions.length;
     if (!Number.isInteger(version) || version < 1 || version > doc.versions.length) {
       throw new DocumentStoreError(
@@ -94,13 +116,53 @@ export class InMemoryDocumentStore implements DocumentStore {
         `Document ${input.documentId} has no version ${version}`,
       );
     }
+    const entry = doc.versions[version - 1] as StoredVersion;
+    const latest = doc.versions.at(-1) as StoredVersion;
     return {
       documentId: doc.documentId,
       title: doc.title,
       version,
-      content: doc.versions[version - 1] as string,
+      content: entry.content,
       createdBySessionId: doc.createdBySessionId,
+      path: doc.path,
+      latestVersion: doc.versions.length,
+      updatedAt: latest.createdAt,
     };
+  }
+
+  async list(projectKey: string): Promise<DocumentListEntry[]> {
+    this.#assertAvailable();
+    const items: DocumentListEntry[] = [];
+    for (const doc of this.#docs.values()) {
+      if (doc.projectKey !== projectKey) continue;
+      const latest = doc.versions.at(-1) as StoredVersion;
+      items.push({
+        documentId: doc.documentId,
+        title: doc.title,
+        path: doc.path,
+        latestVersion: doc.versions.length,
+        updatedAt: latest.createdAt,
+      });
+    }
+    return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async versions(documentId: string): Promise<DocumentVersionInfo[]> {
+    this.#assertAvailable();
+    const doc = this.#getDoc(documentId);
+    return doc.versions.map((entry, index) => ({
+      documentId: doc.documentId,
+      version: index + 1,
+      createdAt: entry.createdAt,
+      path: doc.path,
+    }));
+  }
+
+  #nextTimestamp(): string {
+    if (this.#now) return this.#now().toISOString();
+    const ms = Math.max(Date.now(), this.#lastTimestampMs + 1);
+    this.#lastTimestampMs = ms;
+    return new Date(ms).toISOString();
   }
 
   #assertAvailable(): void {
@@ -121,11 +183,16 @@ export class InMemoryDocumentStore implements DocumentStore {
     }
   }
 
-  #ownedDoc(documentId: string, sessionId: string): StoredDocument {
+  #getDoc(documentId: string): StoredDocument {
     const doc = this.#docs.get(documentId);
     if (!doc) {
       throw new DocumentStoreError("not_found", `Document ${documentId} not found`);
     }
+    return doc;
+  }
+
+  #ownedDoc(documentId: string, sessionId: string): StoredDocument {
+    const doc = this.#getDoc(documentId);
     if (doc.createdBySessionId !== sessionId) {
       throw new DocumentStoreError(
         "forbidden",

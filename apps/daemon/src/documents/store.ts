@@ -24,6 +24,8 @@ export type CreateDocumentInput = {
   title: string;
   content: string;
   cwd?: string;
+  projectKey?: string;
+  path?: string;
 };
 
 export type UpdateDocumentInput = {
@@ -35,7 +37,7 @@ export type UpdateDocumentInput = {
 };
 
 export type ReadDocumentInput = {
-  sessionId: string;
+  sessionId?: string;
   documentId: string;
   version?: number;
   cwd?: string;
@@ -53,6 +55,24 @@ export type DocumentSnapshot = {
   version: number;
   content: string;
   createdBySessionId: string;
+  path?: string;
+  latestVersion?: number;
+  updatedAt?: string;
+};
+
+export type DocumentListEntry = {
+  documentId: string;
+  title: string;
+  path: string;
+  latestVersion: number;
+  updatedAt: string;
+};
+
+export type DocumentVersionInfo = {
+  documentId: string;
+  version: number;
+  createdAt: string;
+  path?: string;
 };
 
 export interface DocumentStore {
@@ -60,4 +80,6 @@ export interface DocumentStore {
   create(input: CreateDocumentInput): Promise<DocumentSummary>;
   update(input: UpdateDocumentInput): Promise<DocumentSummary>;
   read(input: ReadDocumentInput): Promise<DocumentSnapshot>;
+  list(projectKey: string): Promise<DocumentListEntry[]>;
+  versions(documentId: string): Promise<DocumentVersionInfo[]>;
 }
