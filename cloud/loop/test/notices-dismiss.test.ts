@@ -6,12 +6,12 @@ import * as P from "@cycle/protocol/loop";
 import { ApiError, type ApiTracker, LoopApiHandler } from "../src/api.ts";
 import { openDb, SqliteStore } from "../src/db/store.ts";
 import { RunRecordSchema } from "../src/store.ts";
-import { FakeTracker } from "./helpers.ts";
+import { FakeTracker, issue } from "./helpers.ts";
 
 const tmp = () => mkdtemp(join(tmpdir(), "al-notice-dismiss-"));
 
 const makeApi = (
-  projects: { projectKey: string; store: SqliteStore; tracker?: FakeTracker }[],
+  projects: { projectKey: string; store: SqliteStore; tracker?: FakeTracker | ApiTracker }[],
   now: () => Date,
   logs: string[] = [],
 ) =>
@@ -357,6 +357,73 @@ test("dismiss-all kind:operator only dismisses currently visible operator notice
   expect(store.actions().filter((a) => a.kind === "notice_dismiss")).toHaveLength(1);
   const hiddenRows = store.notices().filter((n) => n.dedupe !== "op:vis-proj");
   expect(hiddenRows.every((n) => n.dismissedAt === null)).toBe(true);
+
+  store.close();
+});
+
+test("loop/notices/list omits review notices for issues that have left In Review", async () => {
+  const dir = await tmp();
+  let t = Date.parse("2026-12-08T08:00:00.000Z");
+  const now = () => new Date(t);
+  const store = SqliteStore.open(dir, now);
+
+  const todoIssue = issue({ id: 637, number: 637, key: "CYC-637", columnId: 22 });
+  const reviewIssue = issue({ id: 638, number: 638, key: "CYC-638", columnId: 34 });
+  const fake = new FakeTracker([todoIssue, reviewIssue]);
+  const tracker = Object.assign(fake, {
+    async getProject() {
+      return {
+        data: {
+          columns: [
+            { id: 22, name: "Todo", stateType: "unstarted", position: 0 },
+            { id: 23, name: "Doing", stateType: "started", position: 0 },
+            { id: 34, name: "In Review", stateType: "started", position: 1 },
+          ],
+        },
+      };
+    },
+  }) as unknown as ApiTracker;
+
+  store.put(
+    RunRecordSchema.parse({
+      key: "CYC-637",
+      kind: "dev",
+      issueId: 637,
+      issueNumber: 637,
+      title: "Returned to Todo",
+      phase: "done",
+      round: 2,
+      remoteBranch: "auto/cyc-637",
+      startedAt: now().toISOString(),
+      updatedAt: now().toISOString(),
+    }),
+  );
+  store.put(
+    RunRecordSchema.parse({
+      key: "CYC-638",
+      kind: "dev",
+      issueId: 638,
+      issueNumber: 638,
+      title: "Still In Review",
+      phase: "done",
+      round: 2,
+      remoteBranch: "auto/cyc-638",
+      startedAt: now().toISOString(),
+      updatedAt: now().toISOString(),
+    }),
+  );
+
+  t = Date.parse("2026-12-08T08:05:00.000Z");
+  store.notice("CYC-637", "review", "stale review notice", "review:CYC-637:sha637:escalate:1");
+  store.notice("CYC-638", "review", "active review notice", "review:CYC-638:sha638:escalate:1");
+
+  const api = makeApi([{ projectKey: "CYC", store, tracker }], now);
+  const first = await listNotices(api, "CYC");
+  expect(first.map((n) => [n.kind, n.key])).toEqual([["review", "CYC-638"]]);
+
+  await fake.move(reviewIssue, "todo");
+  const second = await listNotices(api, "CYC");
+  expect(second).toEqual([]);
 
   store.close();
 });

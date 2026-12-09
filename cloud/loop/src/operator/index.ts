@@ -831,7 +831,7 @@ export async function buildBoundedExportFiles(o: ExportInput): Promise<BoundedEx
     }));
   const [board, runs] = await Promise.all([part(LP.LOOP_BOARD_GET), part(LP.LOOP_API_RUNS_LIST)]);
   const rawNotices = {
-    notices: o.handler.notices(o.project, { includeDismissed: true }),
+    notices: await o.handler.notices(o.project, { includeDismissed: true }),
   };
   const notices = o.inspect
     ? filterInspectNotices(rawNotices, runs, o.project.projectKey, o.inspect)

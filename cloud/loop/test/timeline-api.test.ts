@@ -15,8 +15,12 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const now = () => new Date("2026-11-28T03:00:00.000Z");
 
 class StubTracker implements ApiTracker {
+  columns: { id: number; name: string; stateType: string; position: number }[] = [
+    { id: 3, name: "Doing", stateType: "started", position: 0 },
+  ];
+  columnByIssue = new Map<number, number>();
   async getProject() {
-    return { data: { columns: [{ id: 3, name: "Doing", stateType: "started", position: 0 }] } };
+    return { data: { columns: this.columns } };
   }
   async listRows() {
     return [];
@@ -27,7 +31,7 @@ class StubTracker implements ApiTracker {
         id: 100 + number,
         sequenceNumber: number,
         title: `ticket ${number}`,
-        columnId: 3,
+        columnId: this.columnByIssue.get(number) ?? 3,
         labelIds: [],
         typeId: null,
         priority: null,
@@ -146,12 +150,14 @@ const planOf = (id: string, over: Partial<PlanRoundInput> = {}): PlanRoundInput 
 });
 
 let store: SqliteStore;
+let tracker: StubTracker;
 let handler: LoopApiHandler;
 let logs: string[];
 let seq = 0;
 
 beforeEach(() => {
   store = SqliteStore.open(mkdtempSync(join(dir, `case-${++seq}-`)), now);
+  tracker = new StubTracker();
   logs = [];
   handler = new LoopApiHandler({
     version: "0.3.39",
@@ -161,7 +167,7 @@ beforeEach(() => {
     projects: [
       {
         projectKey: "CYC",
-        tracker: new StubTracker(),
+        tracker,
         store,
         labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
         workers: 1,
@@ -465,6 +471,49 @@ describe("loop/timeline/list (CYC-534)", () => {
       expect(entry.awaitingReview).toBe(false);
       expect(entry.reviewReason).toBeNull();
     }
+  });
+
+  test("clears awaitingReview and reviewReason when a done run with a review notice has moved back to Todo while keeping it true in In Review", async () => {
+    tracker.columns = [
+      { id: 2, name: "Todo", stateType: "unstarted", position: 0 },
+      { id: 3, name: "Doing", stateType: "started", position: 0 },
+      { id: 4, name: "In Review", stateType: "started", position: 1 },
+    ];
+    tracker.columnByIssue.set(637, 2);
+    tracker.columnByIssue.set(638, 4);
+
+    const t0 = "2026-11-28T02:00:00.000Z";
+    store.transaction((tx) => {
+      tx.put(run("CYC-637", { phase: "done", round: 2, updatedAt: t0 }));
+      tx.notice("CYC-637", "review", "old review reason", "review:CYC-637:sha637:escalate:1");
+      tx.put(run("CYC-638", { phase: "done", round: 2, updatedAt: t0 }));
+      tx.notice("CYC-638", "review", "needs human review", "review:CYC-638:sha638:escalate:1");
+    });
+
+    const runOf = (res: ReturnType<typeof LoopTimelineListResultSchema.parse>, key: string) => {
+      const entry = res.entries.find((e) => e.id === `run:${key}`);
+      if (entry?.entryKind !== "run") throw new Error(`missing run:${key}`);
+      return entry;
+    };
+
+    const first = LoopTimelineListResultSchema.parse(
+      await handler.call(LOOP_TIMELINE_LIST, { project: "CYC" }),
+    );
+    const todoRun = runOf(first, "CYC-637");
+    expect(todoRun.awaitingReview).toBe(false);
+    expect(todoRun.reviewReason).toBeNull();
+
+    const reviewRun = runOf(first, "CYC-638");
+    expect(reviewRun.awaitingReview).toBe(true);
+    expect(reviewRun.reviewReason).toBe("needs human review");
+
+    tracker.columnByIssue.set(638, 2);
+    const second = LoopTimelineListResultSchema.parse(
+      await handler.call(LOOP_TIMELINE_LIST, { project: "CYC" }),
+    );
+    const returnedRun = runOf(second, "CYC-638");
+    expect(returnedRun.awaitingReview).toBe(false);
+    expect(returnedRun.reviewReason).toBeNull();
   });
 
   test("rejects unknown project and invalid params", async () => {
