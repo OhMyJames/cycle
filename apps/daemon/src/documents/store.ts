@@ -1,5 +1,9 @@
 export const DEFAULT_DOCUMENT_MAX_BYTES = 1024 * 1024;
 export const DOCUMENT_TITLE_MAX_LENGTH = 255;
+export const REVIEW_COMPANION_SUFFIX = ".review.yaml";
+
+export const isReviewCompanionPath = (path: string | undefined): boolean =>
+  typeof path === "string" && path.toLowerCase().endsWith(REVIEW_COMPANION_SUFFIX);
 
 export type DocumentStoreErrorCode =
   | "not_found"
@@ -52,6 +56,7 @@ export type DocumentSnapshot = {
   version: number;
   content: string;
   createdBySessionId: string;
+  projectKey?: string;
   path?: string;
   latestVersion?: number;
   updatedAt?: string;

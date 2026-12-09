@@ -16,12 +16,14 @@ import { ConnectorService } from "./connectors/service.ts";
 import { blobsDir } from "./data-dir.ts";
 import { AgentDefaults, CycleDb, commandsKey, isCommandsData, SqliteLogStore } from "./db.ts";
 import { Docs } from "./docs.ts";
+import { documentStoreDocAdapter, isDocVersionConflict } from "./documents/doc-adapter.ts";
 import type { DocumentStore } from "./documents/store.ts";
 import { commandVariables } from "./environment.ts";
 import * as err from "./errors.ts";
 import { ExecutorRepoResolver } from "./executor-repos.ts";
 import { executorFacing } from "./facing/executor.ts";
 import { facing } from "./facing/index.ts";
+import { readTextInside, removeMaterializedInside, writeTextInside } from "./fs.ts";
 import { GatewayCredentialStore, type StoredGatewayCredential } from "./gateway.ts";
 import { type SessionEntry, SessionIndex } from "./index-file.ts";
 import { BlobLogStore } from "./log/blobs.ts";
@@ -136,6 +138,8 @@ export class Daemon {
   readonly #modelProviders: ModelProviders;
   readonly #gateway: GatewayCredentialStore;
   #documentStore: DocumentStore | undefined;
+  readonly #documentProjectKey: string | undefined;
+  readonly #docFinishes = new Map<string, Promise<void>>();
   readonly #unsubGatewayDocs: (() => void) | undefined;
   readonly #connectors: ConnectorService;
   readonly #plugins: PluginService;
@@ -230,6 +234,7 @@ export class Daemon {
     );
     this.#modelProviders = modelProviders;
     this.#gateway = gateway;
+    this.#documentProjectKey = opts.documentProjectKey;
     if (opts.executor !== true) {
       if (opts.documentStore) {
         this.#documentStore = opts.documentStore;
@@ -296,7 +301,7 @@ export class Daemon {
           { prompted: true, ...(title !== undefined ? { title, titleFromAgent: true } : {}) },
           false,
         ),
-      docVersion: (s, path) => this.#docs.versionOrUndefined(this.#cwdOf(s.id), path),
+      prepareDoc: (s, job) => this.#prepareDoc(s, job),
       changed: () => this.#changed(),
       publish: (s) => this.#publishQueue(s),
       steer: (s, prompt) => this.#steer(s, prompt),
@@ -1753,36 +1758,215 @@ export class Daemon {
     });
   }
 
+  #cloudDocAdapter(documentId: string, opts: { version?: number; sessionId?: string } = {}) {
+    const store = this.#documentStore;
+    if (!store) {
+      throw new err.RpcError(err.INTERNAL_ERROR, "Document store is not configured", {
+        reason: "not_configured",
+      });
+    }
+    return documentStoreDocAdapter(store, {
+      documentId,
+      ...(opts.version !== undefined ? { version: opts.version } : {}),
+      ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+      ...(this.#documentProjectKey !== undefined ? { projectKey: this.#documentProjectKey } : {}),
+    });
+  }
+
+  #trackDocFinish(documentId: string, work: () => Promise<void>): void {
+    const prev = this.#docFinishes.get(documentId) ?? Promise.resolve();
+    const next = prev.then(work, work).catch(() => undefined);
+    this.#docFinishes.set(documentId, next);
+    void next.then(() => {
+      if (this.#docFinishes.get(documentId) === next) this.#docFinishes.delete(documentId);
+    });
+  }
+
+  #dropLegacyDoc(s: sess.Session, job: P.DocJob): void {
+    this.#log.warn("doc_turn_dropped_legacy", {
+      session: s.id,
+      path: job.path,
+      commentId: job.commentId,
+    });
+    this.#clients.broadcast(P.DOC_CHANGED, {
+      sessionId: s.id,
+      path: job.path,
+      version: "",
+      comment: { commentId: job.commentId, outcome: "failed" },
+    });
+  }
+
+  async #prepareDoc(s: sess.Session, job: P.DocJob): Promise<sess.DocTurnBefore | undefined> {
+    if (job.documentId === undefined) {
+      this.#dropLegacyDoc(s, job);
+      throw new err.RpcError(
+        err.INVALID_PARAMS,
+        "Repository sidecar annotations have been removed; use cloud documents",
+        { path: job.path, reason: "unsupported" },
+      );
+    }
+    const pending = this.#docFinishes.get(job.documentId);
+    if (pending) await pending;
+    const store = this.#documentStore;
+    if (!store) {
+      throw new err.RpcError(err.INTERNAL_ERROR, "Document store is not configured", {
+        reason: "not_configured",
+      });
+    }
+    const snap = await store.read({ documentId: job.documentId });
+    const cwd = this.#cwdOf(s.id);
+    await writeTextInside(cwd, job.path, snap.content);
+    return {
+      version: String(snap.version),
+      materialized: {
+        cwd,
+        relPath: job.path,
+        text: snap.content,
+        documentVersion: snap.version,
+        ownerSessionId: snap.createdBySessionId || s.id,
+      },
+    };
+  }
+
   #finishDoc(s: sess.Session, stopReason: string): void {
     const turn = s.turnDoc;
     if (!turn) return;
     s.turnDoc = undefined;
-    if (stopReason === "end_turn") {
-      const said = (turn.lastId === undefined ? "" : (turn.said.get(turn.lastId) ?? "")).trim();
-      const outcome: Promise<P.DocOutcome> =
-        turn.job.intent === "edit"
-          ? Promise.all([
-              turn.before,
-              this.#docs.versionOrUndefined(this.#cwdOf(s.id), turn.job.path),
-            ]).then(([b, n]) =>
-              b !== undefined && n !== undefined && b !== n ? "edited" : "answered",
-            )
-          : Promise.resolve("answered");
-      this.#answerDoc(
-        s,
-        turn.job,
-        outcome,
-        said === "" ? "The agent finished without writing a reply." : said,
-      );
-    } else if (stopReason === "cancelled") {
-      this.#answerDoc(s, turn.job, "cancelled", "Stopped before the agent finished.");
+    if (turn.job.documentId !== undefined) {
+      this.#finishCloudDoc(s, turn, stopReason);
     } else {
-      this.#answerDoc(
-        s,
-        turn.job,
-        "failed",
-        "The agent could not finish this: it stopped with an error.",
+      this.#dropLegacyDoc(s, turn.job);
+    }
+  }
+
+  #finishCloudDoc(
+    s: sess.Session,
+    turn: NonNullable<sess.Session["turnDoc"]>,
+    stopReason: string,
+  ): void {
+    const documentId = turn.job.documentId;
+    if (documentId === undefined) return;
+    this.#trackDocFinish(documentId, async () => {
+      const before = await turn.before.catch(() => undefined);
+      const mat = before?.materialized;
+      const cleanup = () =>
+        mat
+          ? removeMaterializedInside(mat.cwd, mat.relPath).catch(() => undefined)
+          : Promise.resolve();
+
+      if (stopReason !== "end_turn") {
+        await cleanup();
+        const outcome: P.DocOutcome = stopReason === "cancelled" ? "cancelled" : "failed";
+        const text =
+          stopReason === "cancelled"
+            ? "Stopped before the agent finished."
+            : "The agent could not finish this: it stopped with an error.";
+        await this.#writeCloudDocReply(s, turn.job, outcome, text);
+        return;
+      }
+
+      const said = (turn.lastId === undefined ? "" : (turn.said.get(turn.lastId) ?? "")).trim();
+      const baseReply = said === "" ? "The agent finished without writing a reply." : said;
+      const store = this.#documentStore;
+      if (!mat || !store) {
+        await cleanup();
+        await this.#writeCloudDocReply(
+          s,
+          turn.job,
+          "failed",
+          "The agent could not finish this: the document store is unavailable.",
+        );
+        return;
+      }
+
+      const diskText = await readTextInside(mat.cwd, mat.relPath, store.maxContentBytes).catch(
+        () => undefined,
       );
+      await cleanup();
+
+      if (turn.job.intent === "ask") {
+        const localChanged = diskText !== undefined && diskText !== mat.text;
+        const latestSnap = await store.read({ documentId }).catch(() => undefined);
+        const expectedVersion = turn.job.version ?? mat.documentVersion;
+        const currentVersion = latestSnap?.latestVersion ?? latestSnap?.version;
+        const remoteChanged = currentVersion !== undefined && currentVersion > expectedVersion;
+        let replyText = baseReply;
+        if (localChanged && remoteChanged) {
+          replyText = `${baseReply}\n\nNote: The document was modified during this ask turn (now version ${currentVersion}); local edits were not saved.`;
+        } else if (localChanged) {
+          replyText = `${baseReply}\n\nNote: The document was modified during this ask turn; changes were not saved.`;
+        } else if (remoteChanged) {
+          replyText = `${baseReply}\n\nNote: The document was modified during this ask turn (updated from version ${expectedVersion} to version ${currentVersion}).`;
+        }
+        await this.#writeCloudDocReply(s, turn.job, "answered", replyText);
+        return;
+      }
+
+      if (diskText === undefined || diskText === mat.text) {
+        await this.#writeCloudDocReply(s, turn.job, "answered", baseReply);
+        return;
+      }
+
+      try {
+        const updated = await store.update({
+          sessionId: mat.ownerSessionId,
+          documentId,
+          content: diskText,
+          baseVersion: mat.documentVersion,
+        });
+        await this.#writeCloudDocReply(s, turn.job, "edited", baseReply, updated.version);
+      } catch (e: unknown) {
+        const failText = isDocVersionConflict(e)
+          ? "Could not save the edited document because it was changed concurrently. Please try again."
+          : "Could not save the edited document. Please try again.";
+        await this.#writeCloudDocReply(s, turn.job, "failed", failText);
+      }
+    });
+  }
+
+  async #writeCloudDocReply(
+    s: sess.Session,
+    job: P.DocJob,
+    outcome: P.DocOutcome,
+    text: string,
+    overrideVersion?: number,
+  ): Promise<void> {
+    const documentId = job.documentId;
+    if (documentId === undefined) return;
+    const adapter = this.#cloudDocAdapter(documentId, { sessionId: s.id });
+    const reply = {
+      text,
+      author: { name: s.entry.agent, kind: "agent" as const },
+      resolve: outcome === "edited",
+    };
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { version } = await this.#docs.replyAdapter(adapter, job.commentId, reply);
+        const broadcastVersion = overrideVersion ?? Number(version);
+        this.#log.info("doc_turn_done", { session: s.id, outcome });
+        this.#clients.broadcast(P.DOC_CHANGED, {
+          documentId,
+          version: broadcastVersion,
+          comment: { commentId: job.commentId, outcome },
+        });
+        return;
+      } catch (e: unknown) {
+        lastError = e;
+      }
+    }
+    const reason = (lastError as { data?: { reason?: unknown } } | null)?.data?.reason;
+    this.#log.warn("doc_turn_unwritten", {
+      session: s.id,
+      outcome,
+      reason: typeof reason === "string" ? reason : "error",
+    });
+    if (overrideVersion !== undefined) {
+      this.#clients.broadcast(P.DOC_CHANGED, {
+        documentId,
+        version: overrideVersion,
+        comment: { commentId: job.commentId, outcome: "failed" },
+      });
     }
   }
 
@@ -1792,33 +1976,15 @@ export class Daemon {
     outcomeOf: P.DocOutcome | Promise<P.DocOutcome>,
     text: string,
   ): void {
-    let outcome: P.DocOutcome = "failed";
-    void Promise.resolve(outcomeOf)
-      .then((o) => {
-        outcome = o;
-        return this.#docs.reply(this.#cwdOf(s.id), job.path, job.commentId, {
-          text,
-          author: { name: s.entry.agent, kind: "agent" },
-          resolve: o === "edited",
-        });
-      })
-      .then(({ version }) => {
-        this.#log.info("doc_turn_done", { session: s.id, outcome });
-        this.#clients.broadcast(P.DOC_CHANGED, {
-          sessionId: s.id,
-          path: job.path,
-          version,
-          comment: { commentId: job.commentId, outcome },
-        });
-      })
-      .catch((e: unknown) => {
-        const reason = (e as { data?: { reason?: unknown } } | null)?.data?.reason;
-        this.#log.warn("doc_turn_unwritten", {
-          session: s.id,
-          outcome,
-          reason: typeof reason === "string" ? reason : "error",
-        });
-      });
+    const documentId = job.documentId;
+    if (documentId === undefined) {
+      this.#dropLegacyDoc(s, job);
+      return;
+    }
+    this.#trackDocFinish(documentId, async () => {
+      const outcome = await Promise.resolve(outcomeOf);
+      await this.#writeCloudDocReply(s, job, outcome, text);
+    });
   }
 
   #endTurnWithError(s: sess.Session, code: number, message: string): void {
@@ -1959,6 +2125,8 @@ export class Daemon {
     };
     const ops = {
       documentStore: () => this.#documentStore,
+      cloudDocAdapter: (documentId: string, opts?: { version?: number; sessionId?: string }) =>
+        this.#cloudDocAdapter(documentId, opts),
       updateState: () =>
         this.#updateState?.() ?? { version: this.#version, updates: "off" as const },
       now: () => this.#now(),

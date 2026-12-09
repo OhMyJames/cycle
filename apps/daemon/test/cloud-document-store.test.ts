@@ -316,6 +316,7 @@ describe("CloudDocumentStore", () => {
       title: "Architecture Notes",
       version: 2,
       latestVersion: 2,
+      projectKey: "cycle",
       path: expect.stringMatching(/^sessions\/sess-1\/Architecture Notes\.[0-9a-f]{8}\.md$/),
       updatedAt: expect.any(String),
       content: "# Architecture\n\nVersion 2.\n",
@@ -332,6 +333,7 @@ describe("CloudDocumentStore", () => {
       title: "Architecture Notes",
       version: 1,
       latestVersion: 2,
+      projectKey: "cycle",
       path: expect.stringMatching(/^sessions\/sess-1\/Architecture Notes\.[0-9a-f]{8}\.md$/),
       updatedAt: expect.any(String),
       content: "# Architecture\n\nVersion 1.\n",
@@ -431,6 +433,37 @@ describe("CloudDocumentStore", () => {
     expect(err.code).toBe("version_conflict");
     expect(err.message).toContain("2");
     expect(err.message).not.toContain(token);
+  });
+
+  test("honors explicit path on create and maps duplicate explicit path (409) to version_conflict", async () => {
+    const token = "cyc_gw_explicit_path_token";
+    const gw = await startFakeGateway({ token, projectKey: "cycle" });
+    cleanups.push(gw.stop);
+
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      projectKey: "cycle",
+      getToken: () => token,
+    });
+
+    const created = await store.create({
+      sessionId: "sess-1",
+      title: "a.md.review.yaml",
+      content: "mrsf_version: '1.0'\ncomments: []\n",
+      path: "reports/a.md.review.yaml",
+    });
+    const read = await store.read({ documentId: created.documentId });
+    expect(read.path).toBe("reports/a.md.review.yaml");
+
+    const dupErr = await captureError(() =>
+      store.create({
+        sessionId: "sess-1",
+        title: "a.md.review.yaml",
+        content: "mrsf_version: '1.0'\ncomments: []\n",
+        path: "reports/a.md.review.yaml",
+      }),
+    );
+    expect(dupErr.code).toBe("version_conflict");
   });
 
   test("maps missing document or missing version (404) to not_found error", async () => {
@@ -727,6 +760,7 @@ describe("CloudDocumentStore", () => {
       title: "Architecture Notes",
       version: 2,
       latestVersion: 2,
+      projectKey: "cycle",
       path: expect.stringMatching(/^sessions\/sess-owner\/Architecture Notes\.[0-9a-f]{8}\.md$/),
       updatedAt: expect.any(String),
       content: "v2 body",

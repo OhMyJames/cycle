@@ -35,6 +35,7 @@ test("create stores version 1 and read returns title, content, version, and crea
     title: "Architecture Notes",
     version: 1,
     latestVersion: 1,
+    projectKey: "default",
     path: `sessions/sess-1/${created.documentId}.md`,
     updatedAt: expect.any(String),
     content: "# Architecture\n\nInitial draft.\n",

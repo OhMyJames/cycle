@@ -29,12 +29,31 @@ export type DocRead = {
     text: string;
     version: string;
     threads: DocThread[];
+    documentId?: string | undefined;
+    documentVersion?: number | undefined;
+    latestVersion?: number | undefined;
+};
+export type StoredDocCommentInput = {
+    documentId: string;
+    version: number;
+    sessionId?: string | undefined;
+    threadId?: string | undefined;
+    anchor: DocAnchor;
+    intent: DocIntent;
+    text: string;
 };
 export type DocOutcome = "answered" | "edited" | "failed" | "cancelled";
 export type DocChanged = {
     sessionId: string;
     path: string;
     version: string;
+    comment?: {
+        commentId: string;
+        outcome: DocOutcome;
+    } | undefined;
+} | {
+    documentId: string;
+    version: number;
     comment?: {
         commentId: string;
         outcome: DocOutcome;
@@ -101,6 +120,7 @@ export type LocationStatus = {
         sessionMentions?: boolean;
         fs?: boolean;
         docs?: boolean;
+        documentsRead?: boolean;
         diff?: boolean;
         terminal?: boolean;
         environments?: boolean;
@@ -963,6 +983,10 @@ export type AppApi = {
         intent: DocIntent;
         text: string;
     }): Promise<{
+        commentId: string;
+    }>;
+    docReadStored(locationId: string, documentId: string, version?: number): Promise<DocRead>;
+    docCommentStored(locationId: string, comment: StoredDocCommentInput): Promise<{
         commentId: string;
     }>;
     readDocument(locationId: string, documentId: string, version?: number): Promise<DocumentReadResult>;

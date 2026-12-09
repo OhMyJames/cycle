@@ -22,7 +22,7 @@ import { LoopSlice } from "./loop.ts";
 import { PluginsSlice } from "./plugins.ts";
 import { ProvidersSlice } from "./providers.ts";
 import { SessionsSlice, type SessionTarget } from "./sessions.ts";
-import { BLANK_KEY, docKey, viewKey } from "./state.ts";
+import { BLANK_KEY, docKey, storedDocKey, viewKey } from "./state.ts";
 import { TeamSlice } from "./team.ts";
 import { TerminalsSlice } from "./terminals.ts";
 import { VaultSlice } from "./vault.ts";
@@ -161,8 +161,10 @@ export class AppStore extends StoreBase {
         return this.set((s) => ({
           docChanges: {
             ...s.docChanges,
-            [docKey(e.locationId, e.sessionId, e.path)]: {
-              version: e.version,
+            ["documentId" in e
+              ? storedDocKey(e.locationId, e.documentId)
+              : docKey(e.locationId, e.sessionId, e.path)]: {
+              version: String(e.version),
               at: Date.now(),
               ...(e.comment !== undefined ? { comment: e.comment } : {}),
             },
@@ -312,6 +314,8 @@ export class AppStore extends StoreBase {
   readFile = this.#sessions.readFile;
   docRead = this.#sessions.docRead;
   docComment = this.#sessions.docComment;
+  docReadStored = this.#sessions.docReadStored;
+  docCommentStored = this.#sessions.docCommentStored;
   readDocument = this.#sessions.readDocument;
   listDocuments = this.#sessions.listDocuments;
   workspaceStatus = this.#sessions.workspaceStatus;
@@ -359,8 +363,6 @@ export class AppStore extends StoreBase {
   loadLoopStats = this.#loop.loadStats;
   takeLoopRequest = this.#loop.takeRequest;
 
-  requestDoc = (locationId: string, sessionId: string, path: string): void =>
-    this.set(() => ({ docRequest: { n: ++this.#docRequests, locationId, sessionId, path } }));
   requestStoredDoc = (locationId: string, documentId: string, version?: number): void =>
     this.set(() => ({
       docRequest: {

@@ -1,6 +1,11 @@
 import type * as P from "@cycle/protocol";
 import { INTERNAL_ERROR, INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "../errors.ts";
-import { DOCUMENT_TITLE_MAX_LENGTH, type DocumentStore, DocumentStoreError } from "./store.ts";
+import {
+  DOCUMENT_TITLE_MAX_LENGTH,
+  type DocumentStore,
+  DocumentStoreError,
+  isReviewCompanionPath,
+} from "./store.ts";
 
 const docError = (code: number, reason: P.DocumentErrorReason, message: string): RpcError =>
   new RpcError(code, message, { reason });
@@ -57,6 +62,9 @@ export const readDocument = async (
     const latest = sorted?.at(-1);
     const latestVersion = Math.max(snap.latestVersion ?? 0, latest?.version ?? 0, snap.version);
     const path = snap.path ?? sorted?.find((v) => v.path)?.path ?? `${snap.documentId}.md`;
+    if (isReviewCompanionPath(path)) {
+      throw docError(RESOURCE_NOT_FOUND, "not_found", `Document ${snap.documentId} not found`);
+    }
     const updatedAt = snap.updatedAt ?? latest?.createdAt;
     if (!updatedAt) {
       throw docError(
@@ -89,7 +97,8 @@ export const listDocuments = async (
   const active = requireStore(store);
   try {
     const entries = await active.list(params.projectKey);
-    const documents = [...entries]
+    const documents = entries
+      .filter((entry) => !isReviewCompanionPath(entry.path))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map((entry) => ({
         documentId: entry.documentId,

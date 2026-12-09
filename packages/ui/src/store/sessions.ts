@@ -14,6 +14,7 @@ import type {
   SendVia,
   SessionSnapshot,
   SessionSummary,
+  StoredDocCommentInput,
   UnsavedWork,
   WorkspacePatch,
   WorkspaceStatus,
@@ -645,6 +646,12 @@ export class SessionsSlice {
     sid: string,
     comment: { path: string; version: string; anchor: DocAnchor; intent: DocIntent; text: string },
   ): Promise<{ commentId: string }> => this.#kit.bridge.docComment(loc, sid, comment);
+  docReadStored = (loc: string, documentId: string, version?: number): Promise<DocRead> =>
+    this.#kit.bridge.docReadStored(loc, documentId, version);
+  docCommentStored = (
+    loc: string,
+    comment: StoredDocCommentInput,
+  ): Promise<{ commentId: string }> => this.#kit.bridge.docCommentStored(loc, comment);
   readDocument = (loc: string, documentId: string, version?: number): Promise<DocumentReadResult> =>
     this.#kit.bridge.readDocument(loc, documentId, version);
   listDocuments = (loc: string, projectKey: string): Promise<DocumentListResult> =>
