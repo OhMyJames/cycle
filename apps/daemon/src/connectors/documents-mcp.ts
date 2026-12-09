@@ -3,6 +3,7 @@ import {
   type DocumentStore,
   DocumentStoreError,
   type DocumentStoreErrorCode,
+  isReviewCompanionPath,
 } from "../documents/store.ts";
 
 export const DOCUMENTS_CONNECTOR_ID = "cycle-documents";
@@ -255,6 +256,9 @@ export const handleDocumentsMcp = async (
           const content = requireContent(args.content, host.store.maxContentBytes);
           const baseVersion = requirePositiveInt(args.baseVersion, "baseVersion");
           const existing = await host.store.read({ sessionId: sid, documentId });
+          if (isReviewCompanionPath(existing.path)) {
+            throw new DocumentStoreError("not_found", `Document ${documentId} not found`);
+          }
           if (existing.createdBySessionId !== sid) {
             throw new DocumentStoreError(
               "forbidden",
@@ -290,6 +294,9 @@ export const handleDocumentsMcp = async (
           documentId,
           ...(version !== undefined ? { version } : {}),
         });
+        if (isReviewCompanionPath(doc.path)) {
+          throw new DocumentStoreError("not_found", `Document ${documentId} not found`);
+        }
         if (doc.createdBySessionId !== sid) {
           throw new DocumentStoreError(
             "forbidden",

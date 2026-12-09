@@ -124,6 +124,7 @@ export class InMemoryDocumentStore implements DocumentStore {
       version,
       content: entry.content,
       createdBySessionId: doc.createdBySessionId,
+      projectKey: doc.projectKey,
       path: doc.path,
       latestVersion: doc.versions.length,
       updatedAt: latest.createdAt,

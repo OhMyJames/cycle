@@ -286,17 +286,145 @@ test("a connector added in Cycle reaches the real Claude through the daemon's ga
   }
 }, 60_000);
 
-test("a comment on a document is answered by the real Claude, and the answer is written back where the comment is", async () => {
+test("a comment on a cloud document is answered by the real Claude, and the answer is written back to the cloud companion", async () => {
   const mock = startMock(() => textReply("It means the greeting at the top."));
   const base = join(root, "docs");
   const dataDir = join(base, "data");
   const socket = join(base, "d.sock");
   const cwd = join(base, "work");
+  await mkdir(cwd, { recursive: true });
   const doc = "# Notes\n\nHello there, reader.\n";
-  await Bun.write(join(cwd, "notes.md"), doc);
+  const token = "cyc_gw_cloud_doc_test_token";
+  const projectKey = "default";
+  type StoredDoc = {
+    record: {
+      id: string;
+      projectKey: string;
+      path: string;
+      createdBy: string;
+      createdAt: string;
+      latestVersion: number;
+    };
+    versions: {
+      meta: {
+        documentId: string;
+        version: number;
+        size: number;
+        sha256: string;
+        contentType: string;
+        createdBy: string;
+        sessionId: string | null;
+        createdAt: string;
+        via: string;
+      };
+      content: string;
+    }[];
+  };
+  const docs = new Map<string, StoredDoc>();
+  let seq = 0;
+  const now = () => new Date().toISOString();
+  const seedDoc = (path: string, content: string, sessionId: string | null = null) => {
+    const id = `doc-${++seq}`;
+    const createdAt = now();
+    const record = { id, projectKey, path, createdBy: "u1", createdAt, latestVersion: 1 };
+    const meta = {
+      documentId: id,
+      version: 1,
+      size: Buffer.byteLength(content, "utf8"),
+      sha256: "0".repeat(64),
+      contentType: "text/markdown; charset=utf-8",
+      createdBy: "u1",
+      sessionId,
+      createdAt,
+      via: "api",
+    };
+    docs.set(id, { record, versions: [{ meta, content }] });
+    return id;
+  };
+  const documentId = seedDoc("notes.md", doc);
+  const cloudDocs = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      if (req.headers.get("authorization") !== `Bearer ${token}`) {
+        return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
+      const url = new URL(req.url);
+      const listMatch = /^\/v1\/projects\/([^/]+)\/documents$/.exec(url.pathname);
+      if (listMatch && req.method === "GET") {
+        return Response.json({ documents: [...docs.values()].map((d) => d.record) });
+      }
+      if (listMatch && req.method === "POST") {
+        const body = (await req.json()) as {
+          path: string;
+          content: string;
+          sessionId?: string | null;
+        };
+        const id = seedDoc(body.path, body.content, body.sessionId ?? null);
+        const created = docs.get(id);
+        return Response.json(
+          { document: created?.record, version: created?.versions[0]?.meta },
+          { status: 201 },
+        );
+      }
+      const itemMatch = /^\/v1\/projects\/([^/]+)\/documents\/([^/]+)$/.exec(url.pathname);
+      if (itemMatch && req.method === "GET") {
+        const entry = docs.get(decodeURIComponent(itemMatch[2] ?? ""));
+        if (!entry) return Response.json({ error: "not_found" }, { status: 404 });
+        const rawVer = url.searchParams.get("version");
+        const ver = rawVer === null ? entry.record.latestVersion : Number(rawVer);
+        const found = entry.versions.find((v) => v.meta.version === ver);
+        if (!found) return Response.json({ error: "not_found" }, { status: 404 });
+        return Response.json({
+          document: entry.record,
+          version: found.meta,
+          encoding: "utf8",
+          content: found.content,
+        });
+      }
+      const verMatch = /^\/v1\/projects\/([^/]+)\/documents\/([^/]+)\/versions$/.exec(url.pathname);
+      if (verMatch && req.method === "GET") {
+        const entry = docs.get(decodeURIComponent(verMatch[2] ?? ""));
+        if (!entry) return Response.json({ error: "not_found" }, { status: 404 });
+        return Response.json({ versions: entry.versions.map((v) => v.meta) });
+      }
+      if (verMatch && req.method === "POST") {
+        const entry = docs.get(decodeURIComponent(verMatch[2] ?? ""));
+        if (!entry) return Response.json({ error: "not_found" }, { status: 404 });
+        const body = (await req.json()) as {
+          baseVersion: number;
+          content: string;
+          sessionId?: string | null;
+        };
+        if (body.baseVersion !== entry.record.latestVersion) {
+          return Response.json(
+            { error: "version_conflict", latestVersion: entry.record.latestVersion },
+            { status: 409 },
+          );
+        }
+        const nextVersion = entry.record.latestVersion + 1;
+        const meta = {
+          documentId: entry.record.id,
+          version: nextVersion,
+          size: Buffer.byteLength(body.content, "utf8"),
+          sha256: "0".repeat(64),
+          contentType: "text/markdown; charset=utf-8",
+          createdBy: "u1",
+          sessionId: body.sessionId ?? null,
+          createdAt: now(),
+          via: "api",
+        };
+        entry.record.latestVersion = nextVersion;
+        entry.versions.push({ meta, content: body.content });
+        return Response.json({ document: entry.record, version: meta }, { status: 201 });
+      }
+      return Response.json({ error: "not_found" }, { status: 404 });
+    },
+  });
   await Bun.write(
     join(dataDir, "config.json"),
     JSON.stringify({
+      documents: { projectKey },
       claude: {
         configDir: join(base, "claude"),
         env: { ANTHROPIC_BASE_URL: mock.url, ANTHROPIC_API_KEY: "mock-key-not-real" },
@@ -307,7 +435,8 @@ test("a comment on a document is answered by the real Claude, and the answer is 
   let pid: number | undefined;
   try {
     const changes: {
-      path: string;
+      documentId?: string;
+      path?: string;
       comment?: { commentId: string; outcome: string } | undefined;
     }[] = [];
     const client = new CycleClient({
@@ -321,15 +450,21 @@ test("a comment on a document is answered by the real Claude, and the answer is 
     });
     await client.start();
     pid = await daemonPid(dataDir);
+    await client.gatewaySet({
+      baseUrl: cloudDocs.url.toString().replace(/\/$/, ""),
+      token,
+      userId: "u1",
+      label: "test-gateway",
+    });
     const sessionId = await client.newSession({ cwd, config: { mode: "default" } });
     await client.watch(sessionId, cwd);
 
-    const before = await client.docRead(sessionId, "notes.md");
+    const before = await client.docRead({ documentId });
     expect(before.threads).toEqual([]);
     const { commentId } = await client.docComment({
+      documentId,
       sessionId,
-      path: "notes.md",
-      version: before.version,
+      version: 1,
       anchor: { startLine: 3, startColumn: 0, endLine: 3, endColumn: 12, quote: "Hello there," },
       intent: "ask",
       text: "What is this greeting?",
@@ -340,14 +475,14 @@ test("a comment on a document is answered by the real Claude, and the answer is 
     );
 
     // What the real adapter said last in the turn is what was written: the reply, and nothing else of the turn.
-    const after = await client.docRead(sessionId, "notes.md");
+    const after = await client.docRead({ documentId });
     expect(after.threads).toHaveLength(1);
     expect(after.threads[0]?.comments.map((c) => [c.authorKind, c.text])).toEqual([
       ["human", "What is this greeting?"],
       ["agent", "It means the greeting at the top."],
     ]);
     // The document is the person's: asking changed nothing in it.
-    expect(await Bun.file(join(cwd, "notes.md")).text()).toBe(doc);
+    expect(docs.get(documentId)?.record.latestVersion).toBe(1);
     // And the agent was told where, and what, and that it is a question.
     const told = JSON.stringify(
       mock.requests.filter((r) => r.path === "/v1/messages").at(-1)?.body,
@@ -358,6 +493,7 @@ test("a comment on a document is answered by the real Claude, and the answer is 
   } finally {
     const toStop = pid ?? (await daemonPid(dataDir));
     if (toStop !== undefined) process.kill(toStop, "SIGTERM");
+    cloudDocs.stop();
     mock.stop();
   }
 }, 90_000);

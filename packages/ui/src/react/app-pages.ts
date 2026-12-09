@@ -17,7 +17,6 @@ export type Place =
   | { id: "loop"; view: LoopView }
   | { id: "settings"; section: SettingsSection; harness: HarnessTarget; base: Base }
   | { id: "connectors"; section: ConnectorsSection; base: Base }
-  | { id: "doc"; source?: "file"; locationId: string; sessionId: string; path: string }
   | {
       id: "doc";
       source: "stored";
@@ -119,8 +118,6 @@ export function usePlaces(appRef: RefObject<HTMLElement | null>) {
     store.track("connectors_section_shown", { section });
   };
 
-  const openDoc = (locationId: string, sessionId: string, path: string) =>
-    go({ id: "doc", locationId, sessionId, path });
   const openStoredDoc = (locationId: string, documentId: string, version?: number) => {
     const now = placeRef.current;
     const base = now.id === "doc" && now.source === "stored" ? now.base : baseOf(now);
@@ -212,9 +209,7 @@ export function usePlaces(appRef: RefObject<HTMLElement | null>) {
   if (shownDoc !== docRequest?.n) {
     setShownDoc(docRequest?.n);
     if (docRequest !== undefined) {
-      if (docRequest.source === "stored")
-        openStoredDoc(docRequest.locationId, docRequest.documentId, docRequest.version);
-      else openDoc(docRequest.locationId, docRequest.sessionId, docRequest.path);
+      openStoredDoc(docRequest.locationId, docRequest.documentId, docRequest.version);
     }
   }
   const pageOpen = isPage(place) || place.id === "doc";
@@ -251,7 +246,6 @@ export function usePlaces(appRef: RefObject<HTMLElement | null>) {
     showHarnessAgent,
     openConnectors,
     showConnectorsSection,
-    openDoc,
     openStoredDoc,
     leaveDoc,
     openLoop,

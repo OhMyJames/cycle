@@ -184,16 +184,25 @@ const keyForms = (pk: string, rawKey: string): string[] => {
   const p = T.resolveProjectIssueKey(pk, rawKey);
   return p ? [...new Set([rawKey, p.fullKey, p.shortKey])] : [rawKey];
 };
-const isActiveReview = (n: StoredNotice, latest: ReadonlyMap<string, number>, r?: S.RunRecord) =>
+const isActiveReview = (
+  n: StoredNotice,
+  latest: ReadonlyMap<string, number>,
+  r?: S.RunRecord,
+  inReview = true,
+) =>
+  inReview &&
   latest.get(n.runKey) === n.id &&
   (!r || (r.phase === "done" && r.cleanedAt === null && !(r.updatedAt > n.createdAt)));
 const activeReviews = (
   stored: readonly StoredNotice[],
   findRun: (rk: string) => S.RunRecord | undefined,
+  inReview: (rk: string) => boolean = () => true,
 ) => {
   const latest = new Map<string, number>();
   for (const n of stored) if (n.kind === "review") latest.set(n.runKey, n.id);
-  return stored.filter((n) => n.kind === "review" && isActiveReview(n, latest, findRun(n.runKey)));
+  return stored.filter(
+    (n) => n.kind === "review" && isActiveReview(n, latest, findRun(n.runKey), inReview(n.runKey)),
+  );
 };
 
 const summaryOf = (
@@ -542,7 +551,9 @@ export class LoopApiHandler {
       const ps =
         d.project === undefined ? this.#projects(scope) : [this.#project(d.project, scope)];
       return {
-        notices: ps.flatMap((x) => this.#notices(x)).sort((a, b) => b.at.localeCompare(a.at)),
+        notices: (await Promise.all(ps.map((x) => this.#notices(x))))
+          .flat()
+          .sort((a, b) => b.at.localeCompare(a.at)),
       };
     }
     if (m === P.LOOP_NOTICES_DISMISS) return this.#dismissNotices(params, scope);
@@ -841,6 +852,7 @@ export class LoopApiHandler {
     const active = activeReviews(
       p.store.noticesFor(keys, "review"),
       (rk) => run ?? p.store.findRun(p.projectKey, rk),
+      () => role === "review",
     ).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
     if (active)
       return {
@@ -931,11 +943,42 @@ export class LoopApiHandler {
     };
   }
 
-  notices(p: ProjectApi, opts?: { includeDismissed?: boolean }): P.LoopNotice[] {
-    return this.#notices(p, opts).sort((a, b) => b.at.localeCompare(a.at));
+  async #reviewStatus(
+    p: ProjectApi,
+    runKeys: readonly string[],
+  ): Promise<ReadonlyMap<string, boolean>> {
+    const unique = [...new Set(runKeys)];
+    if (!unique.length) return new Map();
+    let setup: Setup;
+    try {
+      setup = setupOf(await p.tracker.getProject());
+    } catch {
+      return new Map();
+    }
+    if (!setup.columns.some((c) => roleOf(setup, c) === "review")) return new Map();
+    const out = new Map<string, boolean>();
+    await T.mapLimit(unique, 6, async (rk) => {
+      const parsed = T.resolveProjectIssueKey(p.projectKey, rk);
+      if (!parsed) {
+        out.set(rk, false);
+        return;
+      }
+      try {
+        const issue = await p.tracker.get(parsed.number);
+        const col = setup.columns.find((c) => c.id === issue.columnId);
+        out.set(rk, col !== undefined && roleOf(setup, col) === "review");
+      } catch (e) {
+        if (/not found|\b404\b/i.test(e instanceof Error ? e.message : "")) out.set(rk, false);
+      }
+    });
+    return out;
   }
 
-  #notices(p: ProjectApi, opts?: { includeDismissed?: boolean }): P.LoopNotice[] {
+  async notices(p: ProjectApi, opts?: { includeDismissed?: boolean }): Promise<P.LoopNotice[]> {
+    return (await this.#notices(p, opts)).sort((a, b) => b.at.localeCompare(a.at));
+  }
+
+  async #notices(p: ProjectApi, opts?: { includeDismissed?: boolean }): Promise<P.LoopNotice[]> {
     const id = p.projectKey;
     const db = p.store;
     const out: P.LoopNotice[] = [];
@@ -986,6 +1029,18 @@ export class LoopApiHandler {
       }
       return c;
     };
+    const reviewStatus = await this.#reviewStatus(
+      p,
+      stored
+        .filter(
+          (n) =>
+            (opts?.includeDismissed || n.dismissedAt === null) &&
+            n.kind === "review" &&
+            !parseRoundWarnDedupe(n.dedupe) &&
+            isActiveReview(n, latestReview, findRun(n.runKey)),
+        )
+        .map((n) => n.runKey),
+    );
     for (const n of stored) {
       if (!opts?.includeDismissed && n.dismissedAt !== null) continue;
       const run = findRun(n.runKey);
@@ -1012,7 +1067,7 @@ export class LoopApiHandler {
             continue;
         }
       } else if (n.kind === "review") {
-        if (!isActiveReview(n, latestReview, run)) continue;
+        if (!isActiveReview(n, latestReview, run, reviewStatus.get(n.runKey) ?? true)) continue;
       } else if (run && (run.phase === "done" || run.updatedAt > n.createdAt)) continue;
       if (
         n.kind === "permission" &&
@@ -1063,14 +1118,14 @@ export class LoopApiHandler {
     return out;
   }
 
-  #dismissNotices(raw: unknown, scope?: ProjectScope): P.LoopNoticesDismissResult {
+  async #dismissNotices(raw: unknown, scope?: ProjectScope): Promise<P.LoopNoticesDismissResult> {
     const d = parseActorParams(P.LoopNoticesDismissParamsSchema, raw);
     const p = this.#project(d.project, scope);
     const at = this.#api.now().toISOString();
     const target =
       d.kind !== undefined
         ? {
-            ids: this.#notices(p)
+            ids: (await this.#notices(p))
               .filter((n) => n.kind === d.kind)
               .map((n) => parseNoticeId(p.projectKey, n.id))
               .filter((id): id is number => id !== null),
@@ -1385,7 +1440,11 @@ export class LoopApiHandler {
       : { dismissed: false, reason: "not_blocked" };
   }
 
-  #timeline(p: ProjectApi, limit: number, before?: string): P.LoopTimelineListResult {
+  async #timeline(
+    p: ProjectApi,
+    limit: number,
+    before?: string,
+  ): Promise<P.LoopTimelineListResult> {
     const db = p.store;
     const sep = before === undefined ? -1 : before.indexOf("|");
     const pb =
@@ -1399,9 +1458,14 @@ export class LoopApiHandler {
     const runsByKey = new Map(paged.runs.map((r) => [r.key, r]));
     const rKeys = [...runsByKey.keys()];
     const graphs = db.loadGraphs(rKeys);
-    const revRows = rKeys.length
+    const candidateRev = rKeys.length
       ? activeReviews(db.noticesFor(rKeys, "review"), (rk) => runsByKey.get(rk))
       : [];
+    const reviewStatus = await this.#reviewStatus(
+      p,
+      candidateRev.map((n) => n.runKey),
+    );
+    const revRows = candidateRev.filter((n) => reviewStatus.get(n.runKey) ?? true);
     const reviews = new Map(revRows.map((n) => [n.runKey, n]));
     const entries = [
       ...paged.runs.map((r) => buildRunTimelineEntry(r, graphs.get(r.key), reviews.get(r.key))),

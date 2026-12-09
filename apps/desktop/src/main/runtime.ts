@@ -421,7 +421,7 @@ const drainingEvent = (locationId: string, st: DaemonUpdateState | undefined): A
 });
 
 const BOOL_CAPS =
-  "queue steer files folders filesInFolder trust connectors agentSetup storage agentPrewarm sessionMentions fs docs diff terminal environments worktrees vault".split(
+  "queue steer files folders filesInFolder trust connectors agentSetup storage agentPrewarm sessionMentions fs docs documentsRead diff terminal environments worktrees vault".split(
     " ",
   );
 
