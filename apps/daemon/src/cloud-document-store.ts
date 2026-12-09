@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   type DocumentProjectResolver,
   normalizeGatewayBaseUrl,
+  type ProjectResolution,
 } from "./documents/project-resolver.ts";
 import {
   type CreateDocumentInput,
@@ -22,9 +23,14 @@ const MAX_CREATE_COLLISION_RETRIES = 3;
 const MAX_PATH_SEGMENT_LENGTH = 120;
 const MAX_PROJECT_CACHE_ENTRIES = 1_000;
 
-const setBounded = (map: Map<string, string>, key: string, value: string): void => {
+const setBounded = (
+  map: Map<string, string>,
+  key: string,
+  value: string,
+  limit = MAX_PROJECT_CACHE_ENTRIES,
+): void => {
   if (map.has(key)) map.delete(key);
-  else if (map.size >= MAX_PROJECT_CACHE_ENTRIES) {
+  else if (map.size >= limit) {
     const oldest = map.keys().next().value;
     if (oldest !== undefined) map.delete(oldest);
   }
@@ -88,9 +94,17 @@ type GatewayErrorBody = {
   maxBytes?: number;
 };
 
+export type DocumentProjectEntry = {
+  documentId: string;
+  projectKey: string;
+  updatedAt: number;
+};
+
 export type DocumentProjectStore = {
   get: (documentId: string) => string | undefined;
   set: (documentId: string, projectKey: string) => void;
+  delete?: (documentId: string) => void;
+  list?: () => readonly DocumentProjectEntry[];
 };
 
 export type CloudDocumentStoreOptions = {
@@ -101,6 +115,7 @@ export type CloudDocumentStoreOptions = {
     Partial<Pick<DocumentProjectResolver, "listProjects" | "resolveOutcome" | "forgetSession">>;
   resolveSessionCwd?: (sessionId: string) => string | undefined;
   documentProjects?: DocumentProjectStore;
+  maxDocumentProjects?: number;
   maxContentBytes?: number;
   timeoutMs?: number;
   fetch?: typeof fetch;
@@ -216,6 +231,7 @@ export class CloudDocumentStore implements DocumentStore {
   readonly #projectResolver: CloudDocumentStoreOptions["projectResolver"];
   readonly #resolveSessionCwd: CloudDocumentStoreOptions["resolveSessionCwd"];
   readonly #documentProjects: DocumentProjectStore | undefined;
+  readonly #maxDocumentProjects: number;
   readonly #timeoutMs: number;
   readonly #fetch: typeof fetch;
   readonly #metaCache = new Map<string, CachedDocMeta>();
@@ -232,6 +248,10 @@ export class CloudDocumentStore implements DocumentStore {
     this.#projectResolver = options.projectResolver;
     this.#resolveSessionCwd = options.resolveSessionCwd;
     this.#documentProjects = options.documentProjects;
+    this.#maxDocumentProjects = Math.max(
+      1,
+      Math.floor(options.maxDocumentProjects ?? MAX_PROJECT_CACHE_ENTRIES),
+    );
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#fetch = options.fetch ?? globalThis.fetch;
   }
@@ -249,8 +269,13 @@ export class CloudDocumentStore implements DocumentStore {
     this.#projectResolver?.forgetSession?.(sessionId);
   }
 
+  async resolveOutcomeForSession(sessionId: string, cwd?: string): Promise<ProjectResolution> {
+    return this.#resolveProjectOutcome(sessionId, cwd);
+  }
+
   async resolveProjectForSession(sessionId: string, cwd?: string): Promise<string | undefined> {
-    return this.#tryResolveProjectKey(sessionId, cwd);
+    const outcome = await this.#resolveProjectOutcome(sessionId, cwd);
+    return outcome.status === "resolved" ? outcome.projectKey : undefined;
   }
 
   async create(input: CreateDocumentInput): Promise<DocumentSummary> {
@@ -534,8 +559,32 @@ export class CloudDocumentStore implements DocumentStore {
   }
 
   #rememberDocumentProject(documentId: string, projectKey: string): void {
-    setBounded(this.#docProjects, documentId, projectKey);
-    this.#documentProjects?.set(documentId, projectKey);
+    setBounded(this.#docProjects, documentId, projectKey, this.#maxDocumentProjects);
+    const store = this.#documentProjects;
+    if (!store) return;
+    if (store.get(documentId)?.trim() === projectKey) return;
+    store.set(documentId, projectKey);
+    this.#prunePersistedDocumentProjects(documentId);
+  }
+
+  #prunePersistedDocumentProjects(keepDocumentId?: string): void {
+    const store = this.#documentProjects;
+    if (!store?.list || !store.delete) return;
+    const entries = store.list();
+    const excess = entries.length - this.#maxDocumentProjects;
+    if (excess <= 0) return;
+    const sorted = [...entries].sort((a, b) => {
+      if (a.updatedAt !== b.updatedAt) return a.updatedAt - b.updatedAt;
+      if (a.documentId === keepDocumentId) return 1;
+      if (b.documentId === keepDocumentId) return -1;
+      return a.documentId.localeCompare(b.documentId);
+    });
+    for (let i = 0; i < excess; i++) {
+      const victim = sorted[i];
+      if (!victim) break;
+      store.delete(victim.documentId);
+      this.#docProjects.delete(victim.documentId);
+    }
   }
 
   async #resolveFallbackProjectKey(): Promise<string | undefined> {
@@ -564,24 +613,28 @@ export class CloudDocumentStore implements DocumentStore {
     return false;
   }
 
-  async #tryResolveProjectKey(
+  async #resolveProjectOutcome(
     sessionId?: string,
     cwd?: string,
     documentId?: string,
-  ): Promise<string | undefined> {
+  ): Promise<ProjectResolution> {
     if (documentId !== undefined) {
       const cached = this.#docProjects.get(documentId);
-      if (cached !== undefined) return cached;
+      if (cached !== undefined) {
+        return { status: "resolved", projectKey: cached, source: "repo" };
+      }
       const persisted = this.#documentProjects?.get(documentId)?.trim();
       if (persisted) {
-        setBounded(this.#docProjects, documentId, persisted);
-        return persisted;
+        setBounded(this.#docProjects, documentId, persisted, this.#maxDocumentProjects);
+        return { status: "resolved", projectKey: persisted, source: "repo" };
       }
     }
 
     if (sessionId !== undefined) {
       const cached = this.#sessionProjects.get(sessionId);
-      if (cached !== undefined) return cached;
+      if (cached !== undefined) {
+        return { status: "resolved", projectKey: cached, source: "repo" };
+      }
     }
 
     const gen = this.#cacheGen;
@@ -599,46 +652,60 @@ export class CloudDocumentStore implements DocumentStore {
       const effectiveCwd =
         cwd ?? (sessionId !== undefined ? this.#resolveSessionCwd?.(sessionId) : undefined);
 
-      let resolved: string | undefined;
-      let conflictReason: string | undefined;
+      let outcome: ProjectResolution | undefined;
       if (this.#projectResolver) {
         const resolveInput = {
           ...(sessionId !== undefined ? { sessionId } : {}),
           ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
         };
         if (this.#projectResolver.resolveOutcome) {
-          const outcome = await this.#projectResolver.resolveOutcome(resolveInput);
-          if (outcome.status === "resolved") {
-            const trimmed = outcome.projectKey.trim();
-            if (trimmed) resolved = trimmed;
-          } else if (outcome.conflicts && outcome.conflicts.length > 0) {
-            conflictReason = outcome.reason;
+          const candidate = await this.#projectResolver.resolveOutcome(resolveInput);
+          if (candidate.status === "resolved") {
+            const trimmed = candidate.projectKey.trim();
+            if (trimmed) {
+              outcome = { status: "resolved", projectKey: trimmed, source: candidate.source };
+            }
+          } else {
+            outcome = candidate;
           }
         } else {
-          const candidate = await this.#projectResolver.resolve(resolveInput);
-          const trimmed = candidate?.trim();
-          if (trimmed) resolved = trimmed;
+          const candidate = (await this.#projectResolver.resolve(resolveInput))?.trim();
+          if (candidate) {
+            outcome = { status: "resolved", projectKey: candidate, source: "repo" };
+          }
         }
       }
 
-      if (!resolved && !conflictReason && this.#projectKey !== undefined) {
+      if ((!outcome || outcome.status === "unavailable") && this.#projectKey !== undefined) {
         const raw =
           typeof this.#projectKey === "function" ? await this.#projectKey() : this.#projectKey;
-        const trimmed = raw?.trim();
-        if (trimmed) resolved = trimmed;
+        const fallback = raw?.trim();
+        if (fallback) {
+          const conflicts = outcome?.status === "unavailable" ? outcome.conflicts : undefined;
+          if (!conflicts || conflicts.length === 0 || conflicts.includes(fallback)) {
+            outcome = { status: "resolved", projectKey: fallback, source: "fallback" };
+          }
+        }
       }
 
-      if (!resolved) return undefined;
+      if (!outcome) {
+        return {
+          status: "unavailable",
+          reason:
+            "Cloud document project is not configured; match a repository project or set documents.projectKey in daemon config",
+        };
+      }
 
       if (
+        outcome.status === "resolved" &&
         sessionId !== undefined &&
         resolveToken !== undefined &&
         this.#cacheGen === gen &&
         this.#pendingSessionResolves.get(sessionId)?.has(resolveToken)
       ) {
-        setBounded(this.#sessionProjects, sessionId, resolved);
+        setBounded(this.#sessionProjects, sessionId, outcome.projectKey);
       }
-      return resolved;
+      return outcome;
     } finally {
       if (sessionId !== undefined && resolveToken !== undefined) {
         const set = this.#pendingSessionResolves.get(sessionId);
@@ -649,14 +716,11 @@ export class CloudDocumentStore implements DocumentStore {
   }
 
   async #resolveProjectKey(sessionId?: string, cwd?: string, documentId?: string): Promise<string> {
-    const resolved = await this.#tryResolveProjectKey(sessionId, cwd, documentId);
-    if (!resolved) {
-      throw new DocumentStoreError(
-        "unavailable",
-        "Cloud document project is not configured; match a repository project or set documents.projectKey in daemon config",
-      );
+    const outcome = await this.#resolveProjectOutcome(sessionId, cwd, documentId);
+    if (outcome.status !== "resolved") {
+      throw new DocumentStoreError("unavailable", outcome.reason);
     }
-    return resolved;
+    return outcome.projectKey;
   }
 
   async #resolveConnection(): Promise<{ baseUrl: string; token: string }> {

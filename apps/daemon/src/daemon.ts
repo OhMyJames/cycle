@@ -10,7 +10,7 @@ import * as settings from "./agent-settings.ts";
 import { AgentStandby } from "./agent-standby.ts";
 import { type HostExtensionBundle, hostExtensions } from "./builtin-plugins.ts";
 import { Clients } from "./clients.ts";
-import { CloudDocumentStore } from "./cloud-document-store.ts";
+import { CloudDocumentStore, type DocumentProjectEntry } from "./cloud-document-store.ts";
 import * as cfg from "./config.ts";
 import { ConnectorService } from "./connectors/service.ts";
 import { blobsDir } from "./data-dir.ts";
@@ -278,14 +278,50 @@ export class Daemon {
                 this.#now(),
               );
             },
+            delete: (documentId) => {
+              if (this.#db.isClosed) return;
+              this.#db.hostDelete(DOCUMENT_PROJECTS_NS, documentId);
+            },
+            list: () => {
+              if (this.#db.isClosed) return [];
+              const entries: DocumentProjectEntry[] = [];
+              for (const row of this.#db.hostList(DOCUMENT_PROJECTS_NS)) {
+                try {
+                  const parsed = JSON.parse(row.valueJson) as unknown;
+                  if (typeof parsed === "string" && parsed.trim().length > 0) {
+                    entries.push({
+                      documentId: row.key,
+                      projectKey: parsed.trim(),
+                      updatedAt: row.updatedAt,
+                    });
+                  }
+                } catch {}
+              }
+              return entries;
+            },
           },
         });
         this.#cloudDocs = cloudStore;
         const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {
           store: cloudStore,
           onChange: (ev) => this.#onDocumentChanged(ev),
-          canExpose: async (sessionId, cwd) =>
-            (await cloudStore.resolveProjectForSession(sessionId, cwd)) !== undefined,
+          canExpose: async (sessionId, cwd) => {
+            const outcome = await cloudStore.resolveOutcomeForSession(sessionId, cwd);
+            if (outcome.status === "resolved") return true;
+            const fields = {
+              session: sessionId,
+              reason: outcome.reason,
+              ...(outcome.conflicts && outcome.conflicts.length > 0
+                ? { conflicts: outcome.conflicts.join(", ") }
+                : {}),
+            };
+            if (outcome.conflicts && outcome.conflicts.length > 0) {
+              this.#log.warn("documents_unavailable", fields);
+            } else {
+              this.#log.info("documents_unavailable", fields);
+            }
+            return false;
+          },
         };
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
           this.#documentStore = cred || opts.documentProjectKey ? cloudStore : undefined;

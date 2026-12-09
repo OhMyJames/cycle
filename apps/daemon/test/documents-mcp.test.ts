@@ -775,9 +775,20 @@ test("project-list fetch failure counts as no-match: falls back to config when s
     userId: "user-1",
     label: "desktop",
   });
+  await c1.agent.request(P.trustSet.name as `_${string}`, {
+    path: repoDir1,
+    trusted: true,
+  });
 
   const { sessionId } = await c1.agent.request(methods.agent.session.new, { cwd: repoDir1 });
   expect(findDocsServer(fakeNoCfg.log.news[0])).toBeUndefined();
+  expect(gw.projectsFetchCount).toBe(1);
+
+  // Second session within negative-cache window makes no new /v1/projects request.
+  await c1.agent.request(methods.agent.session.new, { cwd: repoDir1 });
+  expect(findDocsServer(fakeNoCfg.log.news[1])).toBeUndefined();
+  expect(gw.projectsFetchCount).toBe(1);
+
   await c1.agent.request(methods.agent.session.resume, { sessionId, cwd: repoDir1 });
   await c1.agent.request(methods.agent.session.prompt, {
     sessionId,
@@ -809,10 +820,15 @@ test("project-list fetch failure counts as no-match: falls back to config when s
     userId: "user-1",
     label: "desktop",
   });
+  await c2.agent.request(P.trustSet.name as `_${string}`, {
+    path: repoDir2,
+    trusted: true,
+  });
 
   await c2.agent.request(methods.agent.session.new, { cwd: repoDir2 });
   const fallbackServer = findDocsServer(fakeWithCfg.log.news[0]);
   expect(fallbackServer).toBeDefined();
+  expect(gw.projectsFetchCount).toBe(2);
 
   const created = parseToolJson<{ documentId: string; version: number }>(
     await callHttpMcpTool(fallbackServer as HttpMcpServer, "create_document", {
@@ -862,6 +878,14 @@ test("ConnectorService gates documents exposure asynchronously, bounds slow gate
   const elapsedMs = Date.now() - startedAt;
   expect(servers).toEqual([]);
   expect(elapsedMs).toBeLessThan(2_000);
+  expect(gw.projectsFetchCount).toBe(1);
+
+  // Timed-out fetch is negative-cached: a second session makes no new request.
+  const secondStartedAt = Date.now();
+  const secondServers = await service.serversFor("sess-slow-2", repoDir, new Set());
+  expect(secondServers).toEqual([]);
+  expect(Date.now() - secondStartedAt).toBeLessThan(500);
+  expect(gw.projectsFetchCount).toBe(1);
 
   service.useDocuments({
     store,
@@ -1218,4 +1242,187 @@ test("gateway credential change invalidates cached project list and session memo
 
   await c.agent.request(methods.agent.session.new, { cwd: repoDir });
   expect(findDocsServer(fake.log.news[3])).toBeUndefined();
+});
+
+test("no repo match with configured documentProjectKey falls back to config without error", async () => {
+  const token = "cyc_gw_nomatch_cfg_token";
+  const gw = startFakeGateway({
+    token,
+    projects: [
+      {
+        key: "infra.OTHER",
+        name: "Other",
+        repo: { forge: "github", url: "https://github.com/other/repo.git" },
+      },
+    ],
+  });
+  cleanups.push(gw.stop);
+
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-nomatch-cfg-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const repoDir = join(dataDir, "cycle-repo");
+  await initGitRepo(repoDir, "https://github.com/OhMyJames/cycle.git");
+
+  const fake = fakeAgent({}, { mcpHttp: true });
+  const daemon = await Daemon.start({
+    dataDir,
+    agents: [fake.definition],
+    documentProjectKey: "cfg.FALLBACK",
+  });
+  cleanups.push(() => daemon.close());
+
+  const c = await connectClient(daemon);
+  await c.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: gw.baseUrl,
+    token,
+    userId: "user-1",
+    label: "desktop",
+  });
+  await c.agent.request(P.trustSet.name as `_${string}`, {
+    path: repoDir,
+    trusted: true,
+  });
+
+  await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  const docsServer = findDocsServer(fake.log.news[0]);
+  expect(docsServer).toBeDefined();
+  expect(gw.projectsFetchCount).toBe(1);
+
+  const created = parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(docsServer as HttpMcpServer, "create_document", {
+      title: "Fallback Doc",
+      content: "# ok",
+    }),
+  );
+  expect(created.version).toBe(1);
+  expect(gw.createdInProjects).toEqual(["cfg.FALLBACK"]);
+});
+
+test("persisted document-project mapping caps entries by pruning oldest and skips writes on unchanged list", async () => {
+  let clock = 1_000;
+  let setCalls = 0;
+  const persisted = new Map<string, { projectKey: string; updatedAt: number }>();
+
+  const listDocs = [
+    {
+      id: "doc-1",
+      projectKey: "infra.CYC",
+      path: "sessions/s1/one.aaaaaaaa.md",
+      createdBy: "u1",
+      createdAt: "2026-01-01T00:00:01.000Z",
+      latestVersion: 1,
+    },
+    {
+      id: "doc-2",
+      projectKey: "infra.CYC",
+      path: "sessions/s1/two.bbbbbbbb.md",
+      createdBy: "u1",
+      createdAt: "2026-01-01T00:00:02.000Z",
+      latestVersion: 1,
+    },
+    {
+      id: "doc-3",
+      projectKey: "infra.CYC",
+      path: "sessions/s1/three.cccccccc.md",
+      createdBy: "u1",
+      createdAt: "2026-01-01T00:00:03.000Z",
+      latestVersion: 1,
+    },
+  ];
+  let currentDocs = listDocs.slice(0, 2);
+
+  const store = new CloudDocumentStore({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-cap",
+    projectKey: "infra.CYC",
+    maxDocumentProjects: 2,
+    documentProjects: {
+      get: (documentId) => persisted.get(documentId)?.projectKey,
+      set: (documentId, projectKey) => {
+        setCalls += 1;
+        clock += 10;
+        persisted.set(documentId, { projectKey, updatedAt: clock });
+      },
+      delete: (documentId) => {
+        persisted.delete(documentId);
+      },
+      list: () =>
+        [...persisted.entries()].map(([documentId, v]) => ({
+          documentId,
+          projectKey: v.projectKey,
+          updatedAt: v.updatedAt,
+        })),
+    },
+    fetch: (async () =>
+      new Response(JSON.stringify({ documents: currentDocs }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch,
+  });
+
+  // First list writes doc-1 and doc-2.
+  const first = await store.list("infra.CYC");
+  expect(first.map((d) => d.documentId)).toEqual(["doc-2", "doc-1"]);
+  expect(setCalls).toBe(2);
+  expect([...persisted.keys()]).toEqual(["doc-1", "doc-2"]);
+
+  // Second unchanged list does not write again, even after clearing in-memory cache.
+  await store.list("infra.CYC");
+  expect(setCalls).toBe(2);
+  store.clearCache();
+  await store.list("infra.CYC");
+  expect(setCalls).toBe(2);
+
+  // Adding a third document prunes the oldest (doc-1) to stay within the cap of 2.
+  currentDocs = listDocs;
+  await store.list("infra.CYC");
+  expect(setCalls).toBe(3);
+  expect([...persisted.keys()].sort()).toEqual(["doc-2", "doc-3"]);
+});
+
+test("CloudDocumentStore surfaces conflict explanation when multiple projects match and no config is set", async () => {
+  const resolver = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-conflict",
+    resolveRepo: async () => ({
+      host: "github.com",
+      path: "OhMyJames/cycle",
+      canonical: "github.com/OhMyJames/cycle",
+    }),
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          projects: [
+            {
+              key: "infra.A",
+              name: "A",
+              repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+            },
+            {
+              key: "infra.B",
+              name: "B",
+              repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  });
+  const store = new CloudDocumentStore({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-conflict",
+    projectResolver: resolver,
+  });
+
+  const outcome = await store.resolveOutcomeForSession("sess-conflict", "/repo");
+  expect(outcome.status).toBe("unavailable");
+  if (outcome.status === "unavailable") {
+    expect(outcome.conflicts).toEqual(["infra.A", "infra.B"]);
+    expect(outcome.reason).toContain("infra.A");
+    expect(outcome.reason).toContain("infra.B");
+  }
+
+  await expect(
+    store.create({ sessionId: "sess-conflict", cwd: "/repo", title: "Doc", content: "# hi" }),
+  ).rejects.toThrow(/infra\.A.*infra\.B/);
 });
