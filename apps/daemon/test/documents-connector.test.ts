@@ -14,7 +14,13 @@ import {
   resolveRepoIdentityFromCwd,
 } from "../src/documents/project-resolver.ts";
 import { gitEnv } from "../src/git.ts";
-import { Daemon } from "../src/index.ts";
+import {
+  Daemon,
+  DocumentProjectResolver as ExportedDocumentProjectResolver,
+  matchProjectForRepo as exportedMatchProjectForRepo,
+  normalizeRepoUrl as exportedNormalizeRepoUrl,
+  resolveRepoIdentityFromCwd as exportedResolveRepoIdentityFromCwd,
+} from "../src/index.ts";
 import { connectClient, until } from "./client.ts";
 import { InMemoryDocumentStore } from "./document-store-fake.ts";
 import { fakeAgent } from "./fake-agent.ts";
@@ -551,6 +557,112 @@ test("matchProjectForRepo requires strict forge host match and chooses determini
   ];
   expect(matchProjectForRepo(bothForges, corpGlRepo)).toBeUndefined();
   expect(matchProjectForRepo(bothForges, fakeGhRepo)).toBeUndefined();
+
+  // Direct RepoIdentity inputs with mixed case or .git suffix still normalize cleanly.
+  expect(
+    matchProjectForRepo(bothForges, {
+      host: "GitHub.COM",
+      path: "/ORG/Repo.git/",
+      canonical: "GitHub.COM/ORG/Repo.git",
+    }),
+  ).toBe("a.GITHUB");
+});
+
+test("DocumentProjectResolver is a standalone @cycle/daemon export and falls through on missing/invalid/non-git cwd and missing gateway URL or token", async () => {
+  expect(ExportedDocumentProjectResolver).toBe(DocumentProjectResolver);
+  expect(exportedMatchProjectForRepo).toBe(matchProjectForRepo);
+  expect(exportedNormalizeRepoUrl).toBe(normalizeRepoUrl);
+  expect(exportedResolveRepoIdentityFromCwd).toBe(resolveRepoIdentityFromCwd);
+
+  const nonGitDir = join(dir, "resolver-non-git");
+  await mkdir(nonGitDir, { recursive: true });
+  const fileAsCwd = join(nonGitDir, "plain.txt");
+  await Bun.write(fileAsCwd, "not a directory");
+  const missingDir = join(dir, "does-not-exist-cwd");
+
+  let fetchCalls = 0;
+  const trackingFetch = fakeProjectsFetch(
+    [
+      {
+        projectKey: "infra.CYC",
+        name: "Cycle",
+        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+      },
+    ],
+    {
+      onCall: () => {
+        fetchCalls += 1;
+      },
+    },
+  );
+
+  const withFallback = new ExportedDocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-123",
+    fallbackProjectKey: "cfg.FALLBACK",
+    fetch: trackingFetch,
+  });
+
+  // Missing, blank, invalid, file, NUL-byte, and non-git cwds fall through without throwing or fetching.
+  expect(await withFallback.resolve()).toBe("cfg.FALLBACK");
+  expect(await withFallback.resolve({})).toBe("cfg.FALLBACK");
+  expect(await withFallback.resolve({ cwd: "" })).toBe("cfg.FALLBACK");
+  expect(await withFallback.resolve({ cwd: "   " })).toBe("cfg.FALLBACK");
+  expect(await withFallback.resolve({ cwd: missingDir })).toBe("cfg.FALLBACK");
+  expect(await withFallback.resolve({ cwd: fileAsCwd })).toBe("cfg.FALLBACK");
+  expect(await withFallback.resolve({ cwd: `${nonGitDir}\0bad` })).toBe("cfg.FALLBACK");
+  expect(await withFallback.resolve({ cwd: nonGitDir })).toBe("cfg.FALLBACK");
+  expect(fetchCalls).toBe(0);
+
+  const withoutFallback = new ExportedDocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-123",
+    fetch: trackingFetch,
+  });
+  expect(await withoutFallback.resolve({})).toBeUndefined();
+  expect(await withoutFallback.resolve({ cwd: missingDir })).toBeUndefined();
+  expect(await withoutFallback.resolve({ cwd: nonGitDir })).toBeUndefined();
+  expect(fetchCalls).toBe(0);
+
+  // Missing/invalid gateway URL or missing/blank/throwing token falls through without throwing or fetching.
+  const repo = "https://github.com/OhMyJames/cycle.git";
+  const cases = [
+    { baseUrl: () => undefined, getToken: () => "tok-123" },
+    { baseUrl: "", getToken: () => "tok-123" },
+    { baseUrl: "not-a-url", getToken: () => "tok-123" },
+    { baseUrl: "ftp://gateway.example.test", getToken: () => "tok-123" },
+    {
+      baseUrl: () => {
+        throw new Error("gateway lookup failed");
+      },
+      getToken: () => "tok-123",
+    },
+    { baseUrl: "https://gateway.example.test", getToken: () => undefined },
+    { baseUrl: "https://gateway.example.test", getToken: () => "   " },
+    {
+      baseUrl: "https://gateway.example.test",
+      getToken: () => {
+        throw new Error("token read failed");
+      },
+    },
+  ];
+  for (const c of cases) {
+    const rFallback = new ExportedDocumentProjectResolver({
+      baseUrl: c.baseUrl,
+      getToken: c.getToken,
+      fallbackProjectKey: "cfg.FALLBACK",
+      fetch: trackingFetch,
+    });
+    expect(await rFallback.resolve({ repo })).toBe("cfg.FALLBACK");
+
+    const rNone = new ExportedDocumentProjectResolver({
+      baseUrl: c.baseUrl,
+      getToken: c.getToken,
+      fetch: trackingFetch,
+    });
+    expect(await rNone.resolve({ repo })).toBeUndefined();
+  }
+  expect(fetchCalls).toBe(0);
 });
 
 test("DocumentProjectResolver does not cache failed fetches and refreshes cache after TTL", async () => {

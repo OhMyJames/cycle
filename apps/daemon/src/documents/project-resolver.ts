@@ -144,15 +144,19 @@ export const matchProjectForRepo = (
   projects: readonly CloudProjectEntry[],
   repo: RepoIdentity,
 ): string | undefined => {
+  const targetHost = repo.host.trim().toLowerCase();
+  const targetPath = normalizeRepoPath(repo.path);
+  if (!targetHost || !targetPath) return undefined;
+
   let bestKey: string | undefined;
 
   for (const project of projects) {
     const key = project.projectKey.trim();
     if (!key) continue;
-    if (repo.host !== FORGE_HOSTS[project.repo.forge]) continue;
+    if (targetHost !== FORGE_HOSTS[project.repo.forge]) continue;
 
     const displayPath = normalizeRepoPath(project.repo.displayName);
-    if (!displayPath || displayPath !== repo.path) continue;
+    if (!displayPath || displayPath !== targetPath) continue;
 
     if (bestKey === undefined || key < bestKey) {
       bestKey = key;
