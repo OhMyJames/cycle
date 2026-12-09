@@ -966,3 +966,77 @@ test("ConnectorService.serversFor does not register a session released or closed
   resolvers.shift()?.(true);
   expect(await pendingClose).toEqual([]);
 });
+
+test("session reuses project resolved at exposure across document calls even after resolver TTL expires", async () => {
+  const token = "cyc_gw_ttl_reuse_token";
+  let nowMs = 10_000;
+  let failProjectsAfterFirst = false;
+  const gw = startFakeGateway({
+    token,
+    projects: [
+      {
+        projectKey: "infra.CYC",
+        name: "Cycle",
+        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+      },
+    ],
+  });
+  cleanups.push(gw.stop);
+
+  const proxy = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (req) => {
+      const url = new URL(req.url);
+      if (url.pathname === "/loop/rpc" && failProjectsAfterFirst) {
+        return new Response(JSON.stringify({ error: "loop_paused" }), { status: 503 });
+      }
+      return fetch(`${gw.baseUrl}${url.pathname}${url.search}`, {
+        method: req.method,
+        headers: req.headers,
+        ...(req.method === "GET" || req.method === "HEAD" ? {} : { body: await req.arrayBuffer() }),
+      });
+    },
+  });
+  cleanups.push(() => proxy.stop(true));
+
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-ttl-reuse-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const repoDir = join(dataDir, "cycle-repo");
+  await initGitRepo(repoDir, "https://github.com/OhMyJames/cycle.git");
+
+  const fake = fakeAgent({}, { mcpHttp: true });
+  const daemon = await Daemon.start({
+    dataDir,
+    agents: [fake.definition],
+    now: () => nowMs,
+  });
+  cleanups.push(() => daemon.close());
+
+  const c = await connectClient(daemon);
+  await c.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: `http://127.0.0.1:${proxy.port}`,
+    token,
+    userId: "user-1",
+    label: "desktop",
+  });
+
+  await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  const docsServer = findDocsServer(fake.log.news[0]);
+  expect(docsServer).toBeDefined();
+  expect(gw.projectsFetchCount).toBe(1);
+
+  // Advance past DocumentProjectResolver's 60s TTL and make /loop/rpc fail.
+  nowMs += 120_000;
+  failProjectsAfterFirst = true;
+
+  const created = parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(docsServer as HttpMcpServer, "create_document", {
+      title: "After TTL",
+      content: "# still uses session project",
+    }),
+  );
+  expect(created.version).toBe(1);
+  expect(gw.projectsFetchCount).toBe(1);
+  expect(gw.createdInProjects).toEqual(["infra.CYC"]);
+});

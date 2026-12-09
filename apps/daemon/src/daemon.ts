@@ -243,6 +243,7 @@ export class Daemon {
         const projectResolver = new DocumentProjectResolver({
           baseUrl: getBaseUrl,
           getToken,
+          now: this.#now,
           ...(opts.documentProjectKey ? { fallbackProjectKey: opts.documentProjectKey } : {}),
         });
         const cloudStore = new CloudDocumentStore({
@@ -255,8 +256,8 @@ export class Daemon {
         const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {
           store: cloudStore,
           onChange: (ev) => this.#clients.broadcast(P.DOCUMENT_CHANGED, ev),
-          canExpose: async (_sessionId, cwd) =>
-            (await projectResolver.resolve({ cwd })) !== undefined,
+          canExpose: async (sessionId, cwd) =>
+            (await cloudStore.resolveProjectForSession(sessionId, cwd)) !== undefined,
         };
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
           connectors.useDocuments(cred ? cloudHost : undefined);
@@ -925,6 +926,7 @@ export class Daemon {
     } catch (e) {
       s.link = undefined;
       this.#connectors.release(s.id);
+      this.#cloudDocs?.forgetSession(s.id);
       link.kill();
       throw e;
     }

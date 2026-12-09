@@ -207,6 +207,7 @@ export class CloudDocumentStore implements DocumentStore {
   readonly #metaCache = new Map<string, CachedDocMeta>();
   readonly #sessionProjects = new Map<string, string>();
   readonly #docProjects = new Map<string, string>();
+  #cacheGen = 0;
 
   constructor(options: CloudDocumentStoreOptions) {
     this.maxContentBytes = options.maxContentBytes ?? DEFAULT_DOCUMENT_MAX_BYTES;
@@ -220,12 +221,17 @@ export class CloudDocumentStore implements DocumentStore {
   }
 
   clearCache(): void {
+    this.#cacheGen += 1;
     this.#sessionProjects.clear();
     this.#docProjects.clear();
   }
 
   forgetSession(sessionId: string): void {
     this.#sessionProjects.delete(sessionId);
+  }
+
+  async resolveProjectForSession(sessionId: string, cwd?: string): Promise<string | undefined> {
+    return this.#tryResolveProjectKey(sessionId, cwd);
   }
 
   async create(input: CreateDocumentInput): Promise<DocumentSummary> {
@@ -430,7 +436,11 @@ export class CloudDocumentStore implements DocumentStore {
     return v1?.sessionId ?? "";
   }
 
-  async #resolveProjectKey(sessionId?: string, cwd?: string, documentId?: string): Promise<string> {
+  async #tryResolveProjectKey(
+    sessionId?: string,
+    cwd?: string,
+    documentId?: string,
+  ): Promise<string | undefined> {
     if (sessionId !== undefined) {
       const cached = this.#sessionProjects.get(sessionId);
       if (cached !== undefined) return cached;
@@ -439,6 +449,7 @@ export class CloudDocumentStore implements DocumentStore {
       if (cached !== undefined) return cached;
     }
 
+    const gen = this.#cacheGen;
     const effectiveCwd =
       cwd ?? (sessionId !== undefined ? this.#resolveSessionCwd?.(sessionId) : undefined);
 
@@ -458,15 +469,21 @@ export class CloudDocumentStore implements DocumentStore {
       if (trimmed) resolved = trimmed;
     }
 
+    if (!resolved) return undefined;
+
+    if (sessionId !== undefined && this.#cacheGen === gen) {
+      setBounded(this.#sessionProjects, sessionId, resolved);
+    }
+    return resolved;
+  }
+
+  async #resolveProjectKey(sessionId?: string, cwd?: string, documentId?: string): Promise<string> {
+    const resolved = await this.#tryResolveProjectKey(sessionId, cwd, documentId);
     if (!resolved) {
       throw new DocumentStoreError(
         "unavailable",
         "Cloud document project is not configured; match a repository project or set documents.projectKey in daemon config",
       );
-    }
-
-    if (sessionId !== undefined) {
-      setBounded(this.#sessionProjects, sessionId, resolved);
     }
     return resolved;
   }
