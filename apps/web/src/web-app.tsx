@@ -149,13 +149,13 @@ function DocumentsView({
   const { load, retry } = useAsyncLoad(loader, onUnauthorized);
 
   if (load.kind === "loading") {
-    return <StateBlock tone="loading" title="Loading documents" />;
+    return <StateBlock tone="loading" title="Loading Artifacts" />;
   }
   if (load.kind === "error") {
     return (
       <StateBlock
         tone="error"
-        title="Couldn't load documents"
+        title="Couldn't load Artifacts"
         reason={load.detail}
         action={{ label: "Retry", onAction: retry }}
       />
@@ -165,8 +165,8 @@ function DocumentsView({
     return (
       <StateBlock
         tone="empty"
-        title="No documents yet"
-        body="Documents added to this project will appear here."
+        title="No Artifacts yet"
+        body="Artifacts added to this project will appear here."
         action={{ label: "Refresh", onAction: retry }}
       />
     );
@@ -231,13 +231,13 @@ function DocumentReaderView({
   const { load, retry } = useAsyncLoad(loader, onUnauthorized);
 
   if (load.kind === "loading") {
-    return <StateBlock tone="loading" title="Loading document" />;
+    return <StateBlock tone="loading" title="Loading Artifact" />;
   }
   if (load.kind === "error") {
     return (
       <StateBlock
         tone="error"
-        title="Couldn't load document"
+        title="Couldn't load Artifact"
         reason={load.detail}
         action={{ label: "Retry", onAction: retry }}
       />
@@ -290,13 +290,13 @@ function DocumentReaderView({
             tone="empty"
             size="inline"
             title="Binary file"
-            body="This document cannot be previewed in the web reader."
+            body="This Artifact cannot be previewed in the web reader."
           />
         ) : read.content.trim() === "" ? (
           <StateBlock
             tone="empty"
             size="inline"
-            title="Empty document"
+            title="Empty Artifact"
             body="This version has no content."
           />
         ) : (
@@ -404,7 +404,7 @@ export function WebApp({
     if (route.view === "documents") return { label: "Projects", to: { view: "projects" } };
     if (route.view === "document") {
       return {
-        label: "Documents",
+        label: "Artifacts",
         to: { view: "documents", projectKey: route.projectKey },
       };
     }
@@ -448,7 +448,7 @@ export function WebApp({
           <StateBlock
             tone="away"
             title="Sign in to Cycle"
-            body="Use your team account to view your projects and documents."
+            body="Use your team account to view your projects and Artifacts."
             action={{ label: "Sign in", onAction: handleSignIn }}
           />
         ) : sessionState.kind === "error" ? (

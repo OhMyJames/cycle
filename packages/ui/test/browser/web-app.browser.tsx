@@ -142,6 +142,7 @@ test("navigates projects, sorts documents newest first, switches versions, and s
 
   await user.click(docButtons[0] as HTMLElement);
   await screen.findByText("Release Plan v2");
+  expect(screen.getByRole("button", { name: "Artifacts" })).toBeTruthy();
 
   // Spec criterion 6: raw HTML displayed as literal text, never executed or parsed as DOM.
   expect(container.querySelector("script")).toBeNull();
@@ -194,6 +195,9 @@ test("displays loading, empty, signed-out, and error-with-retry states", async (
 
   // 2. Signed-out state
   await screen.findByText("Sign in to Cycle");
+  expect(
+    screen.getByText("Use your team account to view your projects and Artifacts."),
+  ).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Sign in" }));
   expect(pendingBridge.signIn).toHaveBeenCalledTimes(1);
   first.unmount();
@@ -269,4 +273,115 @@ test("lists and document view stay readable without horizontal overflow on a nar
   expect(heading.getBoundingClientRect().right).toBeLessThanOrEqual(375);
   const versionSelect = screen.getByLabelText("Version");
   expect(versionSelect.getBoundingClientRect().right).toBeLessThanOrEqual(375);
+});
+
+test("uses Artifacts copy across list, reader, empty, loading, and error states", async () => {
+  // Empty Artifacts list
+  const emptyDocs = render(
+    <WebApp
+      bridge={makeBridge({ listDocuments: vi.fn(async () => []) })}
+      initialRoute={{ view: "documents", projectKey: "alpha" }}
+      syncHash={false}
+    />,
+  );
+  await screen.findByText("No Artifacts yet");
+  expect(screen.getByText("Artifacts added to this project will appear here.")).toBeTruthy();
+  emptyDocs.unmount();
+
+  // Error loading Artifacts list
+  const failedDocs = render(
+    <WebApp
+      bridge={makeBridge({
+        listDocuments: vi.fn(async () => {
+          throw new Error("list failed");
+        }),
+      })}
+      initialRoute={{ view: "documents", projectKey: "alpha" }}
+      syncHash={false}
+    />,
+  );
+  const listAlert = await screen.findByRole("alert");
+  expect(listAlert.textContent).toContain("Couldn't load Artifacts");
+  failedDocs.unmount();
+
+  // Loading Artifacts list
+  const loadingDocs = render(
+    <WebApp
+      bridge={makeBridge({
+        listDocuments: () => new Promise<WebDocument[]>(() => {}),
+      })}
+      initialRoute={{ view: "documents", projectKey: "alpha" }}
+      syncHash={false}
+    />,
+  );
+  await screen.findByText("Loading Artifacts");
+  loadingDocs.unmount();
+
+  // Loading single Artifact
+  const loadingDoc = render(
+    <WebApp
+      bridge={makeBridge({
+        getDocument: () => new Promise<WebDocumentRead>(() => {}),
+      })}
+      initialRoute={{ view: "document", projectKey: "alpha", documentId: "d-new" }}
+      syncHash={false}
+    />,
+  );
+  await screen.findByText("Loading Artifact");
+  loadingDoc.unmount();
+
+  // Error loading single Artifact
+  const failedDoc = render(
+    <WebApp
+      bridge={makeBridge({
+        getDocument: vi.fn(async () => {
+          throw new Error("read failed");
+        }),
+      })}
+      initialRoute={{ view: "document", projectKey: "alpha", documentId: "d-new" }}
+      syncHash={false}
+    />,
+  );
+  const readAlert = await screen.findByRole("alert");
+  expect(readAlert.textContent).toContain("Couldn't load Artifact");
+  failedDoc.unmount();
+
+  // Binary and empty Artifact reader states
+  const binaryDoc = render(
+    <WebApp
+      bridge={makeBridge({
+        getDocument: vi.fn(
+          async (): Promise<WebDocumentRead> => ({
+            document: DOCS[0] as WebDocument,
+            version: VERSIONS[0] as WebDocumentVersion,
+            encoding: "base64",
+            content: "AA==",
+          }),
+        ),
+      })}
+      initialRoute={{ view: "document", projectKey: "alpha", documentId: "d-old" }}
+      syncHash={false}
+    />,
+  );
+  await screen.findByText("This Artifact cannot be previewed in the web reader.");
+  binaryDoc.unmount();
+
+  const emptyDoc = render(
+    <WebApp
+      bridge={makeBridge({
+        getDocument: vi.fn(
+          async (): Promise<WebDocumentRead> => ({
+            document: DOCS[0] as WebDocument,
+            version: VERSIONS[0] as WebDocumentVersion,
+            encoding: "utf8",
+            content: "   ",
+          }),
+        ),
+      })}
+      initialRoute={{ view: "document", projectKey: "alpha", documentId: "d-old" }}
+      syncHash={false}
+    />,
+  );
+  await screen.findByText("Empty Artifact");
+  emptyDoc.unmount();
 });
