@@ -9,6 +9,7 @@ const MIGRATIONS = [
   "CREATE INDEX IF NOT EXISTS idx_gateway_tokens_active_user ON gateway_tokens(user_id) WHERE revoked_at IS NULL; CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_id ON audit_logs(actor_user_id, id DESC); CREATE INDEX IF NOT EXISTS idx_audit_logs_action_id ON audit_logs(action, id DESC);",
   "CREATE TABLE documents (id TEXT PRIMARY KEY, project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, path TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, latest_version INTEGER NOT NULL CHECK (latest_version >= 1), UNIQUE (project_key, path)); CREATE INDEX idx_documents_project_path ON documents(project_key, path); CREATE TABLE document_versions (document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, version INTEGER NOT NULL CHECK (version >= 1), size INTEGER NOT NULL CHECK (size >= 0), sha256 TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/octet-stream', created_by TEXT NOT NULL, session_id TEXT, created_at TEXT NOT NULL, via TEXT NOT NULL DEFAULT 'api', PRIMARY KEY (document_id, version));",
   "CREATE TABLE web_sessions (id TEXT PRIMARY KEY, session_hash TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, csrf_token TEXT NOT NULL, expires_at TEXT NOT NULL, max_expires_at TEXT NOT NULL, created_at TEXT NOT NULL); CREATE INDEX idx_web_sessions_user ON web_sessions(user_id); CREATE INDEX idx_web_sessions_expires ON web_sessions(expires_at);",
+  "ALTER TABLE projects ADD COLUMN created_by_user_id TEXT; CREATE INDEX idx_projects_created_by ON projects(created_by_user_id);",
 ];
 const pfx = (p: string, s: string) => p + s.replaceAll(",", `,${p}`);
 const UC = `id,email,name,role,status,created_at createdAt,updated_at updatedAt,last_seen_at lastSeenAt`;
@@ -17,7 +18,7 @@ const SC = `id,user_id userId,family_id familyId,refresh_token_hash refreshToken
 const WSC = `id,session_hash sessionHash,user_id userId,csrf_token csrfToken,expires_at expiresAt,max_expires_at maxExpiresAt,created_at createdAt`;
 const GC = `id,user_id userId,label,token_hash tokenHash,scopes_json,created_at createdAt,last_used_at lastUsedAt,revoked_at revokedAt`;
 const AC = `id,actor_user_id actorUserId,action,target_type targetType,target_id targetId,meta_json,created_at createdAt`;
-const PC = `key,name,plan_url planUrl,plan_key planKey,repo_forge forge,repo_url url,repo_default_branch defaultBranch,repo_token token,settings_json,created_at createdAt,updated_at updatedAt`;
+const PC = `key,name,plan_url planUrl,plan_key planKey,repo_forge forge,repo_url url,repo_default_branch defaultBranch,repo_token token,settings_json,created_by_user_id createdByUserId,created_at createdAt,updated_at updatedAt`;
 const DC = `id,project_key projectKey,path,created_by createdBy,created_at createdAt,latest_version latestVersion`;
 const VC = `document_id documentId,version,size,sha256,content_type contentType,created_by createdBy,session_id sessionId,created_at createdAt,via`;
 const generateDocumentId = () => randomBytes(16).toString("base64url");
@@ -295,20 +296,51 @@ export class SqliteGatewayStore {
     const v: Arg[] = [i.actorUserId, i.action, i.targetType, i.targetId, meta, this.#ts()];
     this.#chg("INSERT INTO audit_logs VALUES (NULL,?,?,?,?,?,?)", ...v);
   }
-  listProjects = () => this.#all<ProjRow>(`SELECT ${PC} FROM projects ORDER BY key`).map(toProj);
+  listProjects(f?: { createdByUserId?: string }) {
+    const sql =
+      f?.createdByUserId !== undefined
+        ? `SELECT ${PC} FROM projects WHERE created_by_user_id=? ORDER BY key`
+        : `SELECT ${PC} FROM projects ORDER BY key`;
+    const args: Arg[] = f?.createdByUserId !== undefined ? [f.createdByUserId] : [];
+    return this.#all<ProjRow>(sql, ...args).map(toProj);
+  }
   getProject = (k: string) => this.#map(`SELECT ${PC} FROM projects WHERE key=?`, toProj, k);
   #projCols(i: T.ProjectInput): Arg[] {
     const { forge, url, defaultBranch: br, token } = i.repo;
     return [i.name, i.planUrl, i.planKey, forge, url, br, token, JSON.stringify(i.settings)];
   }
   createProject(i: T.ProjectInput) {
-    const sql = `INSERT OR IGNORE INTO projects VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING ${PC}`;
+    const sql = `INSERT OR IGNORE INTO projects (key,name,plan_url,plan_key,repo_forge,repo_url,repo_default_branch,repo_token,settings_json,created_by_user_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${PC}`;
     const now = this.#ts();
-    return this.#map(sql, toProj, i.key, ...this.#projCols(i), now, now) ?? ("exists" as const);
+    return (
+      this.#map(sql, toProj, i.key, ...this.#projCols(i), i.createdByUserId ?? null, now, now) ??
+      ("exists" as const)
+    );
   }
   updateProject = (i: T.ProjectInput) =>
     this.#map(UPD_PROJ, toProj, ...this.#projCols(i), this.#ts(), i.key) ?? ("not_found" as const);
+  updateProjectByCreator(
+    i: T.ProjectInput,
+    userId: string,
+  ): T.ProjectRecord | "not_found" | "forbidden" {
+    return this.transaction(() => {
+      const cur = this.getProject(i.key);
+      if (!cur) return "not_found";
+      if (cur.createdByUserId !== userId) return "forbidden";
+      return this.updateProject(i);
+    });
+  }
   deleteProject = (k: string) => this.#chg("DELETE FROM projects WHERE key=?", k) > 0;
+  deleteProjectByCreator(k: string, userId: string): "deleted" | "not_found" | "forbidden" {
+    return this.transaction(() => {
+      const cur = this.getProject(k);
+      if (!cur) return "not_found";
+      if (cur.createdByUserId !== userId) return "forbidden";
+      return this.#chg("DELETE FROM projects WHERE key=? AND created_by_user_id=?", k, userId) > 0
+        ? "deleted"
+        : "not_found";
+    });
+  }
   listProjectMembers(k: string) {
     const sql = `SELECT user_id userId,created_at addedAt FROM project_members WHERE project_key=? ORDER BY created_at,user_id`;
     return this.#all<{ userId: string; addedAt: string }>(sql, k);

@@ -40,8 +40,11 @@ export type AuditInput = Omit<AuditLog, "id" | "meta" | "createdAt"> & {
 };
 export type RepoSpec = { forge: Forge; url: string; defaultBranch: string; token: string | null };
 type ProjCore = { key: string; name: string; planUrl: string; planKey: string; repo: RepoSpec };
-export type ProjectRecord = Stamped & ProjCore & { settings: Record<string, unknown> };
-export type ProjectInput = Omit<ProjectRecord, "createdAt" | "updatedAt">;
+export type ProjectRecord = Stamped &
+  ProjCore & { settings: Record<string, unknown>; createdByUserId: string | null };
+export type ProjectInput = Omit<ProjectRecord, "createdAt" | "updatedAt" | "createdByUserId"> & {
+  createdByUserId?: string | null;
+};
 export type ProjectMemberDetail = { userId: string; email: string | null; name: string | null };
 type RotFail = { ok: false; reason: "invalid" | "replay" | "user_inactive" };
 export type RotateRefreshResult = { ok: true; user: User; session: AuthSession } | RotFail;
