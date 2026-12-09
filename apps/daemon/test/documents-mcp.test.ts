@@ -369,10 +369,12 @@ test("connector enforces size cap and ownership on read and update even against 
     content: "123456",
   });
   expect(oversized.result?.isError).toBe(true);
+  expect(oversized.result?.content?.[0]?.text).toContain("Artifact content");
   expect(oversized.result?.content?.[0]?.text).toContain("5");
 
   const leakedRead = await callTool(host, "sess-1", "read_document", { documentId: "doc-x" });
   expect(leakedRead.result?.isError).toBe(true);
+  expect(leakedRead.result?.content?.[0]?.text).toContain("Artifact doc-x");
   expect(leakedRead.result?.content?.[0]?.text).toContain("another session");
 
   const hijackedUpdate = await callTool(host, "sess-1", "update_document", {
@@ -381,6 +383,7 @@ test("connector enforces size cap and ownership on read and update even against 
     baseVersion: 1,
   });
   expect(hijackedUpdate.result?.isError).toBe(true);
+  expect(hijackedUpdate.result?.content?.[0]?.text).toContain("Artifact doc-x");
   expect(hijackedUpdate.result?.content?.[0]?.text).toContain("another session");
   expect(updateCalled).toBe(false);
 });

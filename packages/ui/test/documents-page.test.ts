@@ -225,6 +225,15 @@ test("en-US and zh-CN Artifacts copy keys are complete and use Artifacts wording
     "documentCard.updated",
     "documentCard.version",
     "documentCard.open",
+    "docs.emptyBody",
+    "docs.commentUnsupported",
+    "docs.commentSignedOut",
+    "docs.commentStoreUnavailable",
+    "docs.commentForbidden",
+    "docs.commentNoSession",
+    "docs.stale",
+    "docs.textGone",
+    "docs.stage.editing",
   ] as const;
 
   const artifactNamedKeys = [
@@ -241,6 +250,15 @@ test("en-US and zh-CN Artifacts copy keys are complete and use Artifacts wording
     "documents.notFound.title",
     "documents.notFound.body",
     "documentCard.open",
+    "docs.emptyBody",
+    "docs.commentUnsupported",
+    "docs.commentSignedOut",
+    "docs.commentStoreUnavailable",
+    "docs.commentForbidden",
+    "docs.commentNoSession",
+    "docs.stale",
+    "docs.textGone",
+    "docs.stage.editing",
   ] as const;
 
   for (const key of keys) {

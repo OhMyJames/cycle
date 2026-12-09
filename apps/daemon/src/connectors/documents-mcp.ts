@@ -127,17 +127,17 @@ const text = (v: unknown, isError = false) => ({
 const defaultStoreMessage = (code: DocumentStoreErrorCode): string => {
   switch (code) {
     case "not_found":
-      return "Document not found";
+      return "Artifact not found";
     case "forbidden":
-      return "Document was created by another session";
+      return "Artifact was created by another session";
     case "version_conflict":
-      return "Document version is stale; read the document first";
+      return "Artifact version is stale; read the artifact first";
     case "too_large":
-      return "Document content exceeds the maximum allowed size";
+      return "Artifact content exceeds the maximum allowed size";
     case "unauthenticated":
       return "Not signed in to Cycle cloud";
     case "unavailable":
-      return "Document store is unavailable";
+      return "Artifact store is unavailable";
   }
 };
 
@@ -146,7 +146,7 @@ const formatError = (err: unknown): string => {
     return err.message.trim() || defaultStoreMessage(err.code);
   }
   if (err instanceof Error) {
-    return err.message.trim() || "Document operation failed";
+    return err.message.trim() || "Artifact operation failed";
   }
   return String(err);
 };
@@ -172,7 +172,7 @@ const requireContent = (value: unknown, maxBytes: number): string => {
   if (typeof value !== "string") throw new ToolRefusal("content must be a string");
   const bytes = Buffer.byteLength(value, "utf8");
   if (bytes > maxBytes) {
-    throw new ToolRefusal(`Document content (${bytes} bytes) exceeds the ${maxBytes}-byte limit`);
+    throw new ToolRefusal(`Artifact content (${bytes} bytes) exceeds the ${maxBytes}-byte limit`);
   }
   return value;
 };
@@ -256,12 +256,12 @@ export const handleDocumentsMcp = async (
           const baseVersion = requirePositiveInt(args.baseVersion, "baseVersion");
           const existing = await host.store.read({ sessionId: sid, documentId });
           if (isReviewCompanionPath(existing.path)) {
-            throw new DocumentStoreError("not_found", `Document ${documentId} not found`);
+            throw new DocumentStoreError("not_found", `Artifact ${documentId} not found`);
           }
           if (existing.createdBySessionId !== sid) {
             throw new DocumentStoreError(
               "forbidden",
-              `Document ${documentId} was created by another session`,
+              `Artifact ${documentId} was created by another session`,
             );
           }
           const updated = await host.store.update({
@@ -294,12 +294,12 @@ export const handleDocumentsMcp = async (
           ...(version !== undefined ? { version } : {}),
         });
         if (isReviewCompanionPath(doc.path)) {
-          throw new DocumentStoreError("not_found", `Document ${documentId} not found`);
+          throw new DocumentStoreError("not_found", `Artifact ${documentId} not found`);
         }
         if (doc.createdBySessionId !== sid) {
           throw new DocumentStoreError(
             "forbidden",
-            `Document ${documentId} was created by another session`,
+            `Artifact ${documentId} was created by another session`,
           );
         }
         return result(
