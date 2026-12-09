@@ -1,6 +1,6 @@
 # @cycle/gateway
 
-Cycle 云端控制面网关（CYC-578 / CYC-585）：以机密客户端代理 Authentik OIDC 登录（标准 OIDC Broker）、内部用户系统（`bun:sqlite`）、按环境隔离的 `gateway_token`、直连 Bifrost 的团队模型代理（`/v1/models`、`/v1/responses`、`/v1/chat/completions`），以及仅管理员可用的 Streamable HTTP MCP（`POST <base>/mcp`）。
+Cycle 云端控制面网关（CYC-578 / CYC-585）：以机密客户端代理 Authentik OIDC 登录（标准 OIDC Broker）、内部用户系统（`bun:sqlite`）、按环境隔离的 `gateway_token`、直连 Bifrost 的团队模型代理（`/v1/models`、`/v1/responses`、`/v1/chat/completions`），以及按工具鉴权的 Streamable HTTP MCP（`POST <base>/mcp`）。
 
 启动：`CYCLE_GATEWAY_...=... bun run --cwd cloud/gateway start`。
 
@@ -65,8 +65,11 @@ Cycle 云端控制面网关（CYC-578 / CYC-585）：以机密客户端代理 Au
    - Header：`Authorization: Bearer cyc_gw_...`
 3. 在对话中让 agent 调用 `list_users`、`list_audit_logs` 验证。
 
-管理员 MCP 认的是"令牌属于管理员"，不限定是哪一个令牌（带 `loop:*` 作用域的执行机令牌除外，它只能用于 `/loop/executor`，在这里返回 403）。桌面端写在机器上 `<dataDir>/gateway.json` 里的网关令牌，只要属于管理员，就能调 `mint_executor_token`、`create_project` 等工具，不必另外在 Connectors 里配。这个令牌属于账号，按 AGENTS.md 红线不能交给 agent，只能由人在自己的终端里用。
+管理 MCP（`/mcp`）接受已登录成员与管理员的普通网关令牌或访问令牌（带 `loop:*` 作用域的执行机令牌只能用于 `/loop/executor`，在这里一律返回 403）。桌面端写在机器上 `<dataDir>/gateway.json` 里的网关令牌，只要属于管理员，就能调 `mint_executor_token`、`create_project` 等全部工具，不必另外在 Connectors 里配。这个令牌属于账号，按 AGENTS.md 红线不能交给 agent，只能由人在自己的终端里用。
 
 管理员身份只在完整走一次单点登录时按 `CYCLE_GATEWAY_ADMIN_EMAILS` 授予，刷新令牌续期不会重新判断：把邮箱加进名单后，要退出桌面端再登录一次。用网关令牌调 `GET <base>/v1/me` 看 `role` 确认。
 
-工具：`list_users`、`set_user_status`（停用会级联吊销该用户全部会话与令牌）、`set_user_role`、`list_tokens`、`revoke_token`、`revoke_user_tokens`、`list_audit_logs`。最后一个活跃管理员不能被停用或降级。非管理员访问 `/mcp` 返回 403。
+权限按工具控制：
+
+- 仅管理员可用：`list_users`、`set_user_status`（停用会级联吊销该用户全部会话与令牌）、`set_user_role`、`list_tokens`、`revoke_token`、`revoke_user_tokens`、`list_audit_logs`、`mint_executor_token`、`list_executors`、`list_projects`、`add_project_member`、`remove_project_member`。最后一个活跃管理员不能被停用或降级。非管理员调用这些工具返回 403。
+- 非管理员成员可用：`create_project`（会用请求里的 `planKey` 调 itsaplan `get_project` 校验调用者是该项目的 `owner`）、`update_project` 与 `delete_project`（仅限操作自己创建的 Project），每次操作均写入审计日志且不记录或回显凭证。
