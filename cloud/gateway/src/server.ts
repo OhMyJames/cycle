@@ -96,7 +96,13 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
     const projects = store
       .listProjects()
       .filter((p) => isVisibleInScope(scope, { projectKey: p.key }))
-      .map(({ key: k, name, createdAt, updatedAt }) => ({ key: k, name, createdAt, updatedAt }));
+      .map((p) => ({
+        key: p.key,
+        name: p.name,
+        repo: { forge: p.repo.forge, url: p.repo.url },
+        createdAt: p.createdAt,
+        updatedAt: p.updatedAt,
+      }));
     return json(200, { projects });
   };
   const { basePath } = config;

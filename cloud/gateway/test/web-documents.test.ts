@@ -157,7 +157,10 @@ describe("criterion 4: cookie-authenticated project list and document scoping", 
     const aliceBody = (await aliceRes.json()) as { projects: Array<Record<string, unknown>> };
     expect(aliceBody.projects.map((p) => p.key)).toEqual(["alpha", "gamma"]);
     expect(aliceBody.projects[0]?.name).toBe("Alpha");
-    expect(aliceBody.projects[0]?.repo).toBeUndefined();
+    expect(aliceBody.projects[0]?.repo).toEqual({
+      forge: "github",
+      url: "https://github.com/org/alpha",
+    });
     expect(aliceBody.projects[0]?.planKey).toBeUndefined();
     expect(aliceBody.projects[0]?.settings).toBeUndefined();
 
