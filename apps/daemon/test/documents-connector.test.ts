@@ -538,7 +538,7 @@ test("DocumentProjectResolver fetches GET /v1/projects, matches self-hosted GitL
   });
 });
 
-test("matchProjectForRepo never auto-picks on multiple matches, respects config in matched set, and enforces host+path equality", () => {
+test("matchProjectForRepo never auto-picks on multiple matches, uses config fallback when set, and enforces host+path equality", () => {
   const ghRepo = normalizeRepoUrl("https://github.com/org/repo.git");
   const gheRepo = normalizeRepoUrl("https://github.corp.internal/org/repo.git");
   const glRepo = normalizeRepoUrl("git@code.hicaspian.com:ai/search_food.git");
@@ -576,12 +576,12 @@ test("matchProjectForRepo never auto-picks on multiple matches, respects config 
     source: "fallback",
   });
 
-  // Multiple matches with config NOT in matched set -> unavailable naming conflicting projects.
-  const conflictOtherConfig = matchProjectForRepo(duplicateProjects, ghRepo, "team.OTHER");
-  expect(conflictOtherConfig.status).toBe("unavailable");
-  if (conflictOtherConfig.status === "unavailable") {
-    expect(conflictOtherConfig.conflicts).toEqual(["team.ALPHA", "team.ZETA"]);
-  }
+  // Multiple matches with config NOT in matched set -> still uses configured fallback project.
+  expect(matchProjectForRepo(duplicateProjects, ghRepo, "team.OTHER")).toEqual({
+    status: "resolved",
+    projectKey: "team.OTHER",
+    source: "fallback",
+  });
 
   // Same path on GitHub Enterprise does NOT match github.com projects.
   expect(matchProjectForRepo(duplicateProjects, gheRepo).status).toBe("unavailable");
@@ -662,8 +662,12 @@ test("DocumentProjectResolver handles multiple matches with and without config",
     trusts: () => true,
     fetch: fetchFn,
   });
-  expect((await nonMatchingConfig.resolveOutcome({ cwd: dupDir })).status).toBe("unavailable");
-  expect(await nonMatchingConfig.resolve({ cwd: dupDir })).toBeUndefined();
+  expect(await nonMatchingConfig.resolveOutcome({ cwd: dupDir })).toEqual({
+    status: "resolved",
+    projectKey: "team.OTHER",
+    source: "fallback",
+  });
+  expect(await nonMatchingConfig.resolve({ cwd: dupDir })).toBe("team.OTHER");
 });
 
 test("DocumentProjectResolver is a standalone @cycle/daemon export and falls through on missing/invalid/non-git cwd and missing gateway URL or token", async () => {

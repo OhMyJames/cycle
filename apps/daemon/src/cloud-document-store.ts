@@ -22,11 +22,12 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_CREATE_COLLISION_RETRIES = 3;
 const MAX_PATH_SEGMENT_LENGTH = 120;
 const MAX_PROJECT_CACHE_ENTRIES = 1_000;
+const MAX_EXTRA_PROJECT_PROBES = 5;
 
-const setBounded = (
-  map: Map<string, string>,
+const setBounded = <V>(
+  map: Map<string, V>,
   key: string,
-  value: string,
+  value: V,
   limit = MAX_PROJECT_CACHE_ENTRIES,
 ): void => {
   if (map.has(key)) map.delete(key);
@@ -237,8 +238,9 @@ export class CloudDocumentStore implements DocumentStore {
   readonly #fetch: typeof fetch;
   readonly #metaCache = new Map<string, CachedDocMeta>();
   readonly #sessionProjects = new Map<string, string>();
-  readonly #docProjects = new Map<string, string>();
+  readonly #docProjects = new Map<string, { projectKey: string; touch: number }>();
   readonly #pendingSessionResolves = new Map<string, Set<symbol>>();
+  #docTouchSeq = 0;
   #cacheGen = 0;
 
   constructor(options: CloudDocumentStoreOptions) {
@@ -619,14 +621,17 @@ export class CloudDocumentStore implements DocumentStore {
     return v1?.sessionId ?? "";
   }
 
-  #lookupDocumentProject(documentId: string, refresh = false): string | undefined {
-    const cached = this.#docProjects.get(documentId);
+  #lookupDocumentProject(documentId: string): string | undefined {
+    const cached = this.#docProjects.get(documentId)?.projectKey;
     const projectKey = cached ?? this.#documentProjects?.get(documentId)?.trim();
     if (!projectKey) return undefined;
-    setBounded(this.#docProjects, documentId, projectKey, this.#maxDocumentProjects);
-    if (refresh && this.#documentProjects) {
-      this.#documentProjects.set(documentId, projectKey);
-    }
+    this.#docTouchSeq += 1;
+    setBounded(
+      this.#docProjects,
+      documentId,
+      { projectKey, touch: this.#docTouchSeq },
+      this.#maxDocumentProjects,
+    );
     return projectKey;
   }
 
@@ -635,10 +640,22 @@ export class CloudDocumentStore implements DocumentStore {
     projectKey: string,
     options?: { prune?: boolean },
   ): boolean {
-    setBounded(this.#docProjects, documentId, projectKey, this.#maxDocumentProjects);
     const store = this.#documentProjects;
+    if (
+      store
+        ? store.get(documentId)?.trim() === projectKey
+        : this.#docProjects.get(documentId)?.projectKey === projectKey
+    ) {
+      return false;
+    }
+    this.#docTouchSeq += 1;
+    setBounded(
+      this.#docProjects,
+      documentId,
+      { projectKey, touch: this.#docTouchSeq },
+      this.#maxDocumentProjects,
+    );
     if (!store) return false;
-    if (store.get(documentId)?.trim() === projectKey) return false;
     store.set(documentId, projectKey);
     if (options?.prune !== false) {
       this.#prunePersistedDocumentProjects(new Set([documentId]));
@@ -653,6 +670,9 @@ export class CloudDocumentStore implements DocumentStore {
     const excess = entries.length - this.#maxDocumentProjects;
     if (excess <= 0) return;
     const sorted = [...entries].sort((a, b) => {
+      const touchA = this.#docProjects.get(a.documentId)?.touch ?? 0;
+      const touchB = this.#docProjects.get(b.documentId)?.touch ?? 0;
+      if (touchA !== touchB) return touchA - touchB;
       if (a.updatedAt !== b.updatedAt) return a.updatedAt - b.updatedAt;
       const keepA = keepIds?.has(a.documentId) ? 1 : 0;
       const keepB = keepIds?.has(b.documentId) ? 1 : 0;
@@ -671,7 +691,7 @@ export class CloudDocumentStore implements DocumentStore {
     input: { sessionId?: string; cwd?: string; documentId: string },
     run: (projectKey: string) => Promise<T>,
   ): Promise<{ projectKey: string; result: T }> {
-    const known = this.#lookupDocumentProject(input.documentId, true);
+    const known = this.#lookupDocumentProject(input.documentId);
     if (known !== undefined) {
       return { projectKey: known, result: await run(known) };
     }
@@ -701,11 +721,20 @@ export class CloudDocumentStore implements DocumentStore {
       if (attempt.ok) return { projectKey: primary.projectKey, result: attempt.result };
     }
 
-    if (this.#projectResolver?.listProjects) {
+    if (input.sessionId !== undefined) {
+      const fallback = await this.#resolveFallbackProjectKey();
+      if (fallback && !tried.has(fallback)) {
+        const attempt = await tryProject(fallback);
+        if (attempt.ok) return { projectKey: fallback, result: attempt.result };
+      }
+    } else if (this.#projectResolver?.listProjects) {
       const projects = await this.#projectResolver.listProjects();
+      let probes = 0;
       for (const project of projects) {
+        if (probes >= MAX_EXTRA_PROJECT_PROBES) break;
         const key = project.key.trim();
         if (!key || tried.has(key)) continue;
+        probes += 1;
         const attempt = await tryProject(key);
         if (attempt.ok) return { projectKey: key, result: attempt.result };
       }
@@ -752,7 +781,7 @@ export class CloudDocumentStore implements DocumentStore {
     documentId?: string,
   ): Promise<ProjectResolution> {
     if (documentId !== undefined) {
-      const known = this.#lookupDocumentProject(documentId, true);
+      const known = this.#lookupDocumentProject(documentId);
       if (known !== undefined) {
         return { status: "resolved", projectKey: known, source: "repo" };
       }
@@ -814,15 +843,12 @@ export class CloudDocumentStore implements DocumentStore {
           typeof this.#projectKey === "function" ? await this.#projectKey() : this.#projectKey;
         const fallback = raw?.trim();
         if (fallback) {
-          const conflicts = outcome?.status === "unavailable" ? outcome.conflicts : undefined;
-          if (!conflicts || conflicts.length === 0 || conflicts.includes(fallback)) {
-            outcome = {
-              status: "resolved",
-              projectKey: fallback,
-              source: "fallback",
-              ...(outcome?.transient ? { transient: true as const } : {}),
-            };
-          }
+          outcome = {
+            status: "resolved",
+            projectKey: fallback,
+            source: "fallback",
+            ...(outcome?.transient ? { transient: true as const } : {}),
+          };
         }
       }
 

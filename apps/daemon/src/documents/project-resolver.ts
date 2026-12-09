@@ -222,7 +222,7 @@ export const matchProjectForRepo = (
     return { status: "resolved", projectKey: matches[0] as string, source: "repo" };
   }
   if (matches.length > 1) {
-    if (fallback && matches.includes(fallback)) {
+    if (fallback) {
       return { status: "resolved", projectKey: fallback, source: "fallback" };
     }
     return {

@@ -1585,9 +1585,10 @@ test("CloudDocumentStore does not session-cache fallback outcome produced while 
   expect(await store.resolveProjectForSession("sess-1", "/repo")).toBe("infra.CYC");
 });
 
-test("persisted document-project mapping refreshes timestamp on use, prunes once per batch, and clears on credential change", async () => {
+test("persisted document-project mapping tracks recency without rewriting on read, prunes once per batch, and clears on credential change", async () => {
   let clock = 1_000;
   let listCalls = 0;
+  let setCalls = 0;
   const persisted = new Map<string, { projectKey: string; updatedAt: number }>();
 
   const makeDoc = (id: string) => ({
@@ -1610,6 +1611,7 @@ test("persisted document-project mapping refreshes timestamp on use, prunes once
     documentProjects: {
       get: (documentId) => persisted.get(documentId)?.projectKey,
       set: (documentId, projectKey) => {
+        setCalls += 1;
         clock += 10;
         persisted.set(documentId, { projectKey, updatedAt: clock });
       },
@@ -1663,8 +1665,10 @@ test("persisted document-project mapping refreshes timestamp on use, prunes once
   expect(listCalls).toBe(1);
   expect([...persisted.keys()].sort()).toEqual(["doc-1", "doc-2"]);
 
-  // Use doc-1 so it becomes more recently used than doc-2.
+  // Use doc-1 so it becomes more recently used than doc-2 without rewriting persisted storage.
+  const setsBeforeRead = setCalls;
   await store.read({ documentId: "doc-1" });
+  expect(setCalls).toBe(setsBeforeRead);
 
   // Add doc-3: doc-2 (least recently used) should be evicted, keeping doc-1 and doc-3.
   currentDocs = batchDocs.slice(0, 3);
@@ -1901,4 +1905,92 @@ test("ConnectorService.serversFor honors canExposeFallback when canExpose times 
   )) as HttpMcpServer[];
   expect(Date.now() - startedAt).toBeLessThan(500);
   expect(servers.some((s) => s.name === DOCUMENTS_SERVER_NAME)).toBe(true);
+});
+
+test("CloudDocumentStore falls back to configured projectKey on multi-project conflict even when outside matched set", async () => {
+  const resolver = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-conflict-fallback",
+    resolveRepo: async () => ({
+      host: "github.com",
+      path: "OhMyJames/cycle",
+      canonical: "github.com/OhMyJames/cycle",
+    }),
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          projects: [
+            {
+              key: "infra.A",
+              name: "A",
+              repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+            },
+            {
+              key: "infra.B",
+              name: "B",
+              repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  });
+  const store = new CloudDocumentStore({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-conflict-fallback",
+    projectKey: "cfg.OTHER",
+    projectResolver: resolver,
+  });
+
+  expect(await store.resolveOutcomeForSession("sess-conflict-fb", "/repo")).toEqual({
+    status: "resolved",
+    projectKey: "cfg.OTHER",
+    source: "fallback",
+  });
+});
+
+test("CloudDocumentStore stops probing unrelated projects for session calls and caps probes for host calls", async () => {
+  const probedProjects: string[] = [];
+  const projects = Array.from({ length: 12 }, (_, i) => ({
+    key: `team.P${i + 1}`,
+    name: `Project ${i + 1}`,
+    repo: { forge: "github" as const, url: `https://github.com/org/repo-${i + 1}.git` },
+  }));
+
+  const resolver = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-probe-cap",
+    fallbackProjectKey: "team.P1",
+    fetch: async () =>
+      new Response(JSON.stringify({ projects }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+  });
+
+  const store = new CloudDocumentStore({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-probe-cap",
+    projectResolver: resolver,
+    fetch: (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const match = /\/v1\/projects\/([^/]+)\/documents\//.exec(url);
+      if (match?.[1]) probedProjects.push(decodeURIComponent(match[1]));
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }) as unknown as typeof fetch,
+  });
+
+  // Session call with unknown doc ID only tries the session's resolved project (no fan-out).
+  await expect(
+    store.read({ sessionId: "sess-1", documentId: "doc-missing" }),
+  ).rejects.toMatchObject({ code: "not_found" });
+  expect(probedProjects).toEqual(["team.P1"]);
+
+  // Host call (no sessionId) caps probing instead of scanning all 12 projects.
+  probedProjects.length = 0;
+  await expect(store.read({ documentId: "doc-missing" })).rejects.toMatchObject({
+    code: "not_found",
+  });
+  expect(probedProjects.length).toBeLessThanOrEqual(6);
+  expect(probedProjects.length).toBeGreaterThan(1);
 });
