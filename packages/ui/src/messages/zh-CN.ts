@@ -653,7 +653,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.console.operator.ignoreAll": "全部忽略",
   "loop.console.operator.ignoreAll.title": "忽略全部 {count} 条运营提醒？",
   "loop.console.operator.ignoreAll.body":
-    "会将当前所有运营提醒从「运营 agent 的建议」移除，不会改动工单、看板列和运行。之后新产生的提醒仍会出现。",
+    "会将当前所有运营提醒从「运营 agent 的建议」移除，不会改动工单、看板列和运行。这会对团队里的其他成员同样生效。之后新产生的提醒仍会出现。",
   "loop.console.operator.ignoreAll.done": "已忽略 {count} 条运营提醒。",
   "loop.console.operator.ignoreAll.none": "没有需要忽略的运营提醒。",
   "loop.operator.verb.cancel_turn": "取消了一轮",
@@ -901,7 +901,7 @@ export const zhCN: Readonly<Record<MessageKey, Message>> = {
   "loop.notice.ignoreLabel": "忽略 {id}",
   "loop.notice.ignore.title": "忽略这条提醒？",
   "loop.notice.ignore.body":
-    "会将这条提醒从控制台移除，不会改动工单状态、看板列和运行。之后新产生的同类提醒仍会出现。",
+    "会将这条提醒从控制台移除，不会改动工单状态、看板列和运行。这会对团队里的其他成员同样生效。之后新产生的同类提醒仍会出现。",
   "loop.notice.ignore.done": "已忽略这条提醒。",
   "loop.notice.ignore.unsupportedServer": "当前 Loop 服务不支持忽略提醒。",
   "loop.notice.ignore.unsupportedApp": "请更新 Cycle 应用以支持忽略提醒。",

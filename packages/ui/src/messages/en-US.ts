@@ -716,7 +716,7 @@ export const enUS = {
     other: "Ignore {count} operator notes?",
   },
   "loop.console.operator.ignoreAll.body":
-    "Removes all current operator notes from Operator suggestions. Tickets, board columns, and runs are not changed. New notes will still appear.",
+    "Removes all current operator notes from Operator suggestions. This also applies to other team members. Tickets, board columns, and runs are not changed. New notes will still appear.",
   "loop.console.operator.ignoreAll.done": {
     one: "Ignored {count} operator note.",
     other: "Ignored {count} operator notes.",
@@ -991,7 +991,7 @@ export const enUS = {
   "loop.notice.ignoreLabel": "Ignore {id}",
   "loop.notice.ignore.title": "Ignore this note?",
   "loop.notice.ignore.body":
-    "Removes this note from the Console. The ticket, its board column, and any run are not changed. A new note of the same kind will still appear.",
+    "Removes this note from the Console. This also applies to other team members. The ticket, its board column, and any run are not changed. A new note of the same kind will still appear.",
   "loop.notice.ignore.done": "Ignored the note.",
   "loop.notice.ignore.unsupportedServer": "This Loop server does not support ignoring notes.",
   "loop.notice.ignore.unsupportedApp": "Update Cycle to ignore notes.",

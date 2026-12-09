@@ -1380,6 +1380,7 @@ test("Ignore confirms and removes only that Supervisor or Operator row without t
   await user.click(within(needs).getByRole("button", { name: "Ignore CYC-602" }));
   const dialog = await screen.findByRole("alertdialog");
   expect(dialog.textContent).toContain("Branch touched protected paths");
+  expect(dialog.textContent).toContain("This also applies to other team members.");
   await user.click(within(dialog).getByRole("button", { name: /Cancel/ }));
   expect(calls.some(([name]) => name === "loopDismissNotices")).toBe(false);
 
@@ -1447,6 +1448,7 @@ test("Ignore all in Operator suggestions sends displayed ids, leaves late-arrivi
   await user.click(within(operator).getByRole("button", { name: "Ignore all" }));
   const dialog = await screen.findByRole("alertdialog");
   expect(dialog.textContent).toContain("2 operator notes");
+  expect(dialog.textContent).toContain("This also applies to other team members.");
   await user.click(within(dialog).getByRole("button", { name: /Cancel/ }));
   expect(calls.some(([name]) => name === "loopDismissNotices")).toBe(false);
 
@@ -1561,4 +1563,37 @@ test("Ignore shows notice-specific failure messages inline in the confirmation d
   await waitFor(() =>
     expect(screen.getByRole("alertdialog").textContent).toContain("Update Cycle to ignore notes."),
   );
+});
+
+test("Ignore and Ignore all confirmation dialogs explain team-wide effect in zh-CN (CYC-641)", async () => {
+  const fake = fakeBridge({
+    connected: true,
+    preferences: { language: "zh-CN" },
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopBoards: { CYC: boardOf() },
+    loopNotices: {
+      CYC: {
+        kind: "ok",
+        notices: [
+          notice("supervisor", 641, null, "保护路径变更"),
+          notice("operator", 642, null, "运营建议 1"),
+        ],
+      },
+    },
+  });
+  await renderApp(fake.bridge);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "控制台" }));
+
+  const needs = await screen.findByRole("region", { name: "需要你处理" });
+  await user.click(within(needs).getByRole("button", { name: "忽略 CYC-641" }));
+  const singleDialog = await screen.findByRole("alertdialog");
+  expect(singleDialog.textContent).toContain("这会对团队里的其他成员同样生效。");
+  await user.click(within(singleDialog).getByRole("button", { name: /取消/ }));
+
+  const operator = await screen.findByRole("region", { name: "运营 agent 的建议" });
+  await user.click(within(operator).getByRole("button", { name: "全部忽略" }));
+  const allDialog = await screen.findByRole("alertdialog");
+  expect(allDialog.textContent).toContain("这会对团队里的其他成员同样生效。");
 });
