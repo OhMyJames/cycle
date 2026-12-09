@@ -20,7 +20,7 @@ import {
 } from "../src/documents/store.ts";
 import { gitEnv } from "../src/git.ts";
 import { Daemon } from "../src/index.ts";
-import { connectClient } from "./client.ts";
+import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 
 type FakeDocumentRecord = {
@@ -1777,5 +1777,220 @@ describe("Daemon cloud document store registration", () => {
       projectKey: "any.PROJ",
     })) as P.DocumentListResult;
     expect(emptyRes).toEqual({ documents: [] });
+  });
+
+  test("session MCP read_document and update_document use persisted document project after cache clear or restart when /loop/rpc status flips", async () => {
+    const token = "cyc_gw_mcp_doc_routing_token";
+    let failLoopRpc = false;
+    const gw = await startFakeGateway({
+      token,
+      projectKey: "cfg.FALLBACK",
+      projects: [
+        {
+          projectKey: "infra.CYC",
+          name: "Cycle",
+          repo: { displayName: "OhMyJames/cycle", forge: "github" },
+        },
+      ],
+      onRequest: (_req, url) => {
+        if (url.pathname === "/loop/rpc" && failLoopRpc) {
+          return json(503, { error: "loop_paused" });
+        }
+        return undefined;
+      },
+    });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-mcp-doc-routing-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const matchedRepo = join(dataDir, "cycle-repo");
+    await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
+
+    // 1) Forward scenario: create in repo-matched project (infra.CYC), then clearCache + /loop/rpc fails with fallback configured.
+    const fake1 = fakeAgent({}, { mcpHttp: true });
+    const daemon1 = await Daemon.start({
+      dataDir,
+      agents: [fake1.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+
+    let matchedSessionId: string;
+    let matchedDocId: string;
+    try {
+      const c1 = await connectClient(daemon1);
+      await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+        baseUrl: gw.baseUrl,
+        token,
+        userId: "user-1",
+        label: "desktop",
+      });
+
+      const createdSess = await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+      matchedSessionId = createdSess.sessionId;
+      const docsServer1 = findDocsServer(fake1.log.news[0]) as HttpMcpServer;
+      expect(docsServer1).toBeDefined();
+
+      const created = await callMcpTool(docsServer1, "create_document", {
+        title: "Repo Matched Doc",
+        content: "# v1 in infra.CYC",
+      });
+      expect(created.isError).toBe(false);
+      matchedDocId = (JSON.parse(created.text) as { documentId: string }).documentId;
+
+      // Clear in-memory caches via gatewaySet while /loop/rpc is failing, then resume session so session cache binds to cfg.FALLBACK.
+      failLoopRpc = true;
+      await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+        baseUrl: gw.baseUrl,
+        token,
+        userId: "user-1",
+        label: "desktop-refreshed",
+      });
+
+      const readAfterClear = await callMcpTool(docsServer1, "read_document", {
+        documentId: matchedDocId,
+      });
+      expect(readAfterClear.isError).toBe(false);
+      expect(JSON.parse(readAfterClear.text)).toMatchObject({
+        version: 1,
+        content: "# v1 in infra.CYC",
+      });
+
+      const updatedAfterClear = await callMcpTool(docsServer1, "update_document", {
+        documentId: matchedDocId,
+        content: "# v2 after clear",
+        baseVersion: 1,
+      });
+      expect(updatedAfterClear.isError).toBe(false);
+      expect(JSON.parse(updatedAfterClear.text)).toMatchObject({
+        documentId: matchedDocId,
+        version: 2,
+      });
+    } finally {
+      await daemon1.close();
+    }
+
+    // Restart daemon while /loop/rpc is still failing and fallback config is set.
+    // Resuming the session pins the session to cfg.FALLBACK, yet MCP read/update on matchedDocId must still route to infra.CYC.
+    const fake2 = fakeAgent({}, { mcpHttp: true });
+    const daemon2 = await Daemon.start({
+      dataDir,
+      agents: [fake2.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+
+    let fallbackSessionId: string;
+    let fallbackDocId: string;
+    try {
+      const c2 = await connectClient(daemon2);
+      await c2.agent.request(methods.agent.session.resume, {
+        sessionId: matchedSessionId,
+        cwd: matchedRepo,
+      });
+      await c2.agent.request(methods.agent.session.prompt, {
+        sessionId: matchedSessionId,
+        prompt: [{ type: "text", text: "continue" }],
+      });
+      await until(() => fake2.log.resumes.length === 1, "matched session to resume on daemon2");
+      const resumedServer = findDocsServer(fake2.log.resumes[0]) as HttpMcpServer;
+      expect(resumedServer).toBeDefined();
+
+      const readAfterRestart = await callMcpTool(resumedServer, "read_document", {
+        documentId: matchedDocId,
+      });
+      expect(readAfterRestart.isError).toBe(false);
+      expect(JSON.parse(readAfterRestart.text)).toMatchObject({
+        version: 2,
+        content: "# v2 after clear",
+      });
+
+      const updatedAfterRestart = await callMcpTool(resumedServer, "update_document", {
+        documentId: matchedDocId,
+        content: "# v3 after restart",
+        baseVersion: 2,
+      });
+      expect(updatedAfterRestart.isError).toBe(false);
+      expect(JSON.parse(updatedAfterRestart.text)).toMatchObject({
+        documentId: matchedDocId,
+        version: 3,
+      });
+
+      // 2) Reverse scenario: while /loop/rpc is failing, create a doc in cfg.FALLBACK.
+      const fallbackSess = await c2.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+      fallbackSessionId = fallbackSess.sessionId;
+      const fallbackServer = findDocsServer(fake2.log.news[0]) as HttpMcpServer;
+      expect(fallbackServer).toBeDefined();
+
+      const createdFallback = await callMcpTool(fallbackServer, "create_document", {
+        title: "Fallback Doc",
+        content: "# v1 in cfg.FALLBACK",
+      });
+      expect(createdFallback.isError).toBe(false);
+      fallbackDocId = (JSON.parse(createdFallback.text) as { documentId: string }).documentId;
+    } finally {
+      await daemon2.close();
+    }
+
+    // Restart daemon after /loop/rpc recovers: resuming fallbackSessionId pins the session to infra.CYC,
+    // yet MCP read/update on fallbackDocId must still route to cfg.FALLBACK.
+    failLoopRpc = false;
+    const fake3 = fakeAgent({}, { mcpHttp: true });
+    const daemon3 = await Daemon.start({
+      dataDir,
+      agents: [fake3.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+    cleanups.push(() => daemon3.close());
+
+    const c3 = await connectClient(daemon3);
+    await c3.agent.request(methods.agent.session.resume, {
+      sessionId: fallbackSessionId,
+      cwd: matchedRepo,
+    });
+    await c3.agent.request(methods.agent.session.prompt, {
+      sessionId: fallbackSessionId,
+      prompt: [{ type: "text", text: "continue after recovery" }],
+    });
+    await until(() => fake3.log.resumes.length === 1, "fallback session to resume on daemon3");
+    const recoveredServer = findDocsServer(fake3.log.resumes[0]) as HttpMcpServer;
+    expect(recoveredServer).toBeDefined();
+
+    const readFallback = await callMcpTool(recoveredServer, "read_document", {
+      documentId: fallbackDocId,
+    });
+    expect(readFallback.isError).toBe(false);
+    expect(JSON.parse(readFallback.text)).toMatchObject({
+      version: 1,
+      content: "# v1 in cfg.FALLBACK",
+    });
+
+    const updatedFallback = await callMcpTool(recoveredServer, "update_document", {
+      documentId: fallbackDocId,
+      content: "# v2 in cfg.FALLBACK after recovery",
+      baseVersion: 1,
+    });
+    expect(updatedFallback.isError).toBe(false);
+    expect(JSON.parse(updatedFallback.text)).toMatchObject({
+      documentId: fallbackDocId,
+      version: 2,
+    });
+
+    // Session ownership is still enforced across sessions even when documentId is persisted.
+    const otherSess = await c3.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+    expect(otherSess.sessionId).not.toBe(fallbackSessionId);
+    const otherServer = findDocsServer(fake3.log.news[0]) as HttpMcpServer;
+    expect(otherServer).toBeDefined();
+    const deniedRead = await callMcpTool(otherServer, "read_document", {
+      documentId: fallbackDocId,
+    });
+    expect(deniedRead.isError).toBe(true);
+    expect(deniedRead.text).toContain("another session");
+    const deniedUpdate = await callMcpTool(otherServer, "update_document", {
+      documentId: fallbackDocId,
+      content: "# hijacked",
+      baseVersion: 2,
+    });
+    expect(deniedUpdate.isError).toBe(true);
+    expect(deniedUpdate.text).toContain("another session");
   });
 });

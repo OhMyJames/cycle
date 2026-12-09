@@ -304,7 +304,7 @@ export class CloudDocumentStore implements DocumentStore {
   async update(input: UpdateDocumentInput): Promise<DocumentSummary> {
     this.#assertSize(input.content);
     const { baseUrl } = await this.#resolveConnection();
-    const projectKey = await this.#resolveProjectKey(input.sessionId, input.cwd);
+    const projectKey = await this.#resolveProjectKey(input.sessionId, input.cwd, input.documentId);
     const createdBySessionId = await this.#resolveCreatedBySessionId(
       baseUrl,
       projectKey,
@@ -568,10 +568,7 @@ export class CloudDocumentStore implements DocumentStore {
     cwd?: string,
     documentId?: string,
   ): Promise<string | undefined> {
-    if (sessionId !== undefined) {
-      const cached = this.#sessionProjects.get(sessionId);
-      if (cached !== undefined) return cached;
-    } else if (documentId !== undefined) {
+    if (documentId !== undefined) {
       const cached = this.#docProjects.get(documentId);
       if (cached !== undefined) return cached;
       const persisted = this.#documentProjects?.get(documentId)?.trim();
@@ -579,6 +576,11 @@ export class CloudDocumentStore implements DocumentStore {
         setBounded(this.#docProjects, documentId, persisted);
         return persisted;
       }
+    }
+
+    if (sessionId !== undefined) {
+      const cached = this.#sessionProjects.get(sessionId);
+      if (cached !== undefined) return cached;
     }
 
     const gen = this.#cacheGen;
