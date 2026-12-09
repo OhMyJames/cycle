@@ -77,7 +77,7 @@ test("initialize returns instructions and tools/list exposes create, update, and
   expect(init.result?.protocolVersion).toBe("2025-06-18");
   expect(init.result?.capabilities).toEqual({ tools: {} });
   expect(init.result?.instructions).toBeTruthy();
-  expect(init.result?.instructions?.toLowerCase()).toContain("document");
+  expect(init.result?.instructions?.toLowerCase()).toContain("artifact");
   expect(init.result?.instructions?.toLowerCase()).toContain("title");
 
   const listed = await rpc(host, "sess-1", "tools/list", {});
@@ -85,6 +85,7 @@ test("initialize returns instructions and tools/list exposes create, update, and
   expect(tools.map((t) => t.name)).toEqual(["create_document", "update_document", "read_document"]);
   for (const tool of tools) {
     expect(tool.description.length).toBeGreaterThan(10);
+    expect(tool.description.toLowerCase()).toContain("artifact");
   }
   const updateTool = tools.find((t) => t.name === "update_document");
   expect(updateTool?.inputSchema.required).toEqual(["documentId", "content", "baseVersion"]);

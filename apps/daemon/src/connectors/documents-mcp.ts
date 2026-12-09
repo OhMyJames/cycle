@@ -24,16 +24,16 @@ export type DocumentsHost = {
 class ToolRefusal extends Error {}
 
 const INSTRUCTIONS =
-  "Use these tools to create and revise Markdown documents when the user asks for a document, report, plan, spec, or similar deliverable, not for ordinary chat answers. " +
-  "After creating or updating a document, refer to it by title in your reply and do not paste the full body into chat. " +
-  "To revise a document created in this session, call update_document with the latest baseVersion (call read_document first if unsure) rather than creating a second document.";
+  "Use these tools to create and revise Markdown artifacts when the user asks for an artifact, report, plan, spec, or similar deliverable, not for ordinary chat answers. " +
+  "After creating or updating an artifact, refer to it by title in your reply and do not paste the full body into chat. " +
+  "To revise an artifact created in this session, call update_document with the latest baseVersion (call read_document first if unsure) rather than creating a second artifact.";
 
 const CREATE_DESC =
-  "Create a new Markdown document for this session (version 1). Use when the user asks for a document, report, plan, or other written deliverable.";
+  "Create a new Markdown artifact for this session (version 1). Use when the user asks for an artifact, report, plan, or other written deliverable.";
 const UPDATE_DESC =
-  "Replace the Markdown content of an existing document created by this session, producing a new version while preserving prior versions. Requires baseVersion matching the latest version.";
+  "Replace the Markdown content of an existing artifact created by this session, producing a new version while preserving prior versions. Requires baseVersion matching the latest version.";
 const READ_DESC =
-  "Read a Markdown document created by this session. Returns the latest version by default, or a specific historical version when version is provided.";
+  "Read a Markdown artifact created by this session. Returns the latest version by default, or a specific historical version when version is provided.";
 
 const TOOLS = [
   {
@@ -46,11 +46,11 @@ const TOOLS = [
           type: "string",
           minLength: 1,
           maxLength: DOCUMENT_TITLE_MAX_LENGTH,
-          description: `Document title (1-${DOCUMENT_TITLE_MAX_LENGTH} characters).`,
+          description: `Artifact title (1-${DOCUMENT_TITLE_MAX_LENGTH} characters).`,
         },
         content: {
           type: "string",
-          description: "Full Markdown content of the document.",
+          description: "Full Markdown content of the artifact.",
         },
       },
       required: ["title", "content"],
@@ -66,7 +66,7 @@ const TOOLS = [
         documentId: {
           type: "string",
           minLength: 1,
-          description: "Identifier of the document to update.",
+          description: "Identifier of the artifact to update.",
         },
         content: {
           type: "string",
@@ -91,7 +91,7 @@ const TOOLS = [
         documentId: {
           type: "string",
           minLength: 1,
-          description: "Identifier of the document to read.",
+          description: "Identifier of the artifact to read.",
         },
         version: {
           type: "integer",
