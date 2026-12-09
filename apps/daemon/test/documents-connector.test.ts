@@ -568,6 +568,72 @@ test("matchProjectForRepo requires strict forge host match and chooses determini
   ).toBe("a.GITHUB");
 });
 
+test("DocumentProjectResolver resolves multi-match, host/forge mismatch, scp-style, and .git-suffixed git remotes", async () => {
+  const scpGitHubDir = join(dir, "scp-github-repo");
+  await initGitRepoWithRemote(scpGitHubDir, "git@github.com:OhMyJames/Cycle.git");
+
+  const scpGitLabDir = join(dir, "scp-gitlab-repo");
+  await initGitRepoWithRemote(scpGitLabDir, "git@gitlab.com:Team/Sub/Service");
+
+  const httpsNoGitDir = join(dir, "https-no-git-repo");
+  await initGitRepoWithRemote(httpsNoGitDir, "https://github.com/OhMyJames/Cycle");
+
+  const wrongForgeDir = join(dir, "wrong-forge-repo");
+  await initGitRepoWithRemote(wrongForgeDir, "git@gitlab.com:OhMyJames/Cycle.git");
+
+  const nonCanonicalHostDir = join(dir, "non-canonical-host-repo");
+  await initGitRepoWithRemote(nonCanonicalHostDir, "git@github.corp.internal:OhMyJames/Cycle.git");
+
+  const upstreamOnlyDir = join(dir, "upstream-only-repo");
+  await initGitRepoWithRemote(upstreamOnlyDir, "git@github.com:OhMyJames/Cycle.git", "upstream");
+
+  const fetchFn = fakeProjectsFetch([
+    {
+      projectKey: "team.ZETA",
+      name: "Cycle Zeta",
+      repo: { displayName: "OhMyJames/cycle", forge: "github" },
+    },
+    {
+      projectKey: "team.ALPHA",
+      name: "Cycle Alpha",
+      repo: { displayName: "ohmyjames/cycle.git", forge: "github" },
+    },
+    {
+      projectKey: "team.BETA",
+      name: "Cycle Beta",
+      repo: { displayName: "OHMYJAMES/CYCLE", forge: "github" },
+    },
+    {
+      projectKey: "team.GITLAB",
+      name: "Service",
+      repo: { displayName: "team/sub/service", forge: "gitlab" },
+    },
+  ]);
+
+  const resolverWithFallback = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-123",
+    fallbackProjectKey: "cfg.FALLBACK",
+    fetch: fetchFn,
+  });
+
+  expect(await resolverWithFallback.resolve({ cwd: scpGitHubDir })).toBe("team.ALPHA");
+  expect(await resolverWithFallback.resolve({ cwd: httpsNoGitDir })).toBe("team.ALPHA");
+  expect(await resolverWithFallback.resolve({ cwd: upstreamOnlyDir })).toBe("team.ALPHA");
+  expect(await resolverWithFallback.resolve({ cwd: scpGitLabDir })).toBe("team.GITLAB");
+  expect(await resolverWithFallback.resolve({ cwd: wrongForgeDir })).toBe("cfg.FALLBACK");
+  expect(await resolverWithFallback.resolve({ cwd: nonCanonicalHostDir })).toBe("cfg.FALLBACK");
+
+  const resolverNoFallback = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-123",
+    fetch: fetchFn,
+  });
+
+  expect(await resolverNoFallback.resolve({ cwd: wrongForgeDir })).toBeUndefined();
+  expect(await resolverNoFallback.resolve({ cwd: nonCanonicalHostDir })).toBeUndefined();
+});
+
 test("DocumentProjectResolver is a standalone @cycle/daemon export and falls through on missing/invalid/non-git cwd and missing gateway URL or token", async () => {
   expect(ExportedDocumentProjectResolver).toBe(DocumentProjectResolver);
   expect(exportedMatchProjectForRepo).toBe(matchProjectForRepo);
