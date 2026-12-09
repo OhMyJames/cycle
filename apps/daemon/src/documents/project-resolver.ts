@@ -20,7 +20,7 @@ const ProjectEntrySchema = z.object({
   }),
 });
 const ProjectsResponseSchema = z.object({
-  projects: z.array(ProjectEntrySchema),
+  projects: z.array(z.unknown()),
 });
 
 export type ProjectForge = z.infer<typeof ProjectForgeSchema>;
@@ -46,11 +46,13 @@ export type ProjectResolution =
       status: "resolved";
       projectKey: string;
       source: "repo" | "fallback";
+      transient?: true;
     }
   | {
       status: "unavailable";
       reason: string;
       conflicts?: readonly string[];
+      transient?: true;
     };
 
 export type ProjectResolverOptions = {
@@ -241,7 +243,12 @@ type FetchProjectsResult = { ok: true; projects: readonly CloudProjectEntry[] } 
 const parseProjectsResponse = (raw: unknown): FetchProjectsResult => {
   const parsed = ProjectsResponseSchema.safeParse(raw);
   if (!parsed.success) return { ok: false };
-  return { ok: true, projects: parsed.data.projects };
+  const projects: CloudProjectEntry[] = [];
+  for (const item of parsed.data.projects) {
+    const entry = ProjectEntrySchema.safeParse(item);
+    if (entry.success) projects.push(entry.data);
+  }
+  return { ok: true, projects };
 };
 
 const setBoundedSession = (
@@ -270,7 +277,7 @@ export class DocumentProjectResolver {
   #cache:
     | { key: string; ok: boolean; projects: readonly CloudProjectEntry[]; expiresAt: number }
     | undefined;
-  #inFlight: { key: string; promise: Promise<readonly CloudProjectEntry[]> } | undefined;
+  #inFlight: { key: string; promise: Promise<FetchProjectsResult> } | undefined;
   readonly #sessionCache = new Map<string, ProjectResolution>();
   #cacheGen = 0;
 
@@ -299,17 +306,22 @@ export class DocumentProjectResolver {
   }
 
   async listProjects(): Promise<readonly CloudProjectEntry[]> {
+    const result = await this.#fetchProjectList();
+    return result.ok ? result.projects : [];
+  }
+
+  async #fetchProjectList(): Promise<FetchProjectsResult> {
     const conn = await this.#resolveConnection();
-    if (!conn) return [];
+    if (!conn) return { ok: false };
     const cacheKey = `${conn.baseUrl}\0${conn.token}`;
     if (this.#cache && this.#cache.key === cacheKey && this.#now() < this.#cache.expiresAt) {
-      return this.#cache.projects;
+      return this.#cache.ok ? { ok: true, projects: this.#cache.projects } : { ok: false };
     }
     if (this.#inFlight && this.#inFlight.key === cacheKey) {
       return this.#inFlight.promise;
     }
     const gen = this.#cacheGen;
-    const promise = (async (): Promise<readonly CloudProjectEntry[]> => {
+    const promise = (async (): Promise<FetchProjectsResult> => {
       const result = await this.#fetchProjects(conn.baseUrl, conn.token);
       if (this.#cacheGen === gen) {
         this.#cache = result.ok
@@ -326,7 +338,7 @@ export class DocumentProjectResolver {
               expiresAt: this.#now() + this.#negativeCacheTtlMs,
             };
       }
-      return result.ok ? result.projects : [];
+      return result;
     })().finally(() => {
       if (this.#inFlight?.promise === promise) {
         this.#inFlight = undefined;
@@ -351,8 +363,9 @@ export class DocumentProjectResolver {
 
     let outcome: ProjectResolution;
     if (repo) {
-      const projects = await this.listProjects();
-      outcome = matchProjectForRepo(projects, repo, fallback);
+      const fetched = await this.#fetchProjectList();
+      const base = matchProjectForRepo(fetched.ok ? fetched.projects : [], repo, fallback);
+      outcome = fetched.ok ? base : { ...base, transient: true };
     } else {
       outcome = fallbackResolution(
         fallback,
@@ -360,7 +373,7 @@ export class DocumentProjectResolver {
       );
     }
 
-    if (sessionId && this.#cacheGen === gen) {
+    if (sessionId && this.#cacheGen === gen && !outcome.transient) {
       setBoundedSession(this.#sessionCache, sessionId, outcome);
     }
     return outcome;

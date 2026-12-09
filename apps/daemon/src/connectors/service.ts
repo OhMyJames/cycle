@@ -16,6 +16,7 @@ import * as W from "./worktree-mcp.ts";
 
 export const STDIO_ENV_ALLOWLIST = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR"] as const;
 export const connectorsDir = (dataDir: string): string => join(dataDir, "connectors");
+const DEFAULT_CAN_EXPOSE_TIMEOUT_MS = 1_000;
 
 export type PluginServerSpec = {
   pluginId: string;
@@ -33,6 +34,7 @@ export type ConnectorServiceOptions = {
   now?: () => number;
   spawn?: Spawn;
   env?: Record<string, string | undefined>;
+  canExposeTimeoutMs?: number;
 };
 
 type AddParams = z.infer<typeof P.connectorsAdd.params>;
@@ -222,6 +224,7 @@ export class ConnectorService {
   readonly #fetch: Fetch;
   readonly #spawn: Spawn;
   readonly #env: Record<string, string | undefined>;
+  readonly #canExposeTimeoutMs: number;
   readonly #runtime = new Map<string, Runtime>();
   readonly #generations = new Map<string, number>();
   readonly #locks = new Map<string, Promise<unknown>>();
@@ -252,6 +255,10 @@ export class ConnectorService {
     });
     this.#spawn = opts.spawn ?? bunSpawn;
     this.#env = opts.env ?? process.env;
+    this.#canExposeTimeoutMs = Math.max(
+      1,
+      Math.floor(opts.canExposeTimeoutMs ?? DEFAULT_CAN_EXPOSE_TIMEOUT_MS),
+    );
   }
 
   static async load(
@@ -852,7 +859,9 @@ export class ConnectorService {
       );
       if (docs && docsHost?.canExpose) {
         try {
-          docs = (await docsHost.canExpose(sid, cwd)) && this.#documentsEpoch === docsEpoch;
+          docs =
+            (await this.#checkCanExpose(docsHost.canExpose, sid, cwd)) &&
+            this.#documentsEpoch === docsEpoch;
         } catch {
           docs = false;
         }
@@ -876,6 +885,25 @@ export class ConnectorService {
       ];
     } finally {
       if (this.#pendingSessions.get(sid) === token) this.#pendingSessions.delete(sid);
+    }
+  }
+
+  async #checkCanExpose(
+    canExpose: NonNullable<D.DocumentsHost["canExpose"]>,
+    sid: string,
+    cwd: string,
+  ): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = Promise.resolve()
+      .then(() => canExpose(sid, cwd))
+      .catch(() => false);
+    const timeout = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), this.#canExposeTimeoutMs);
+    });
+    try {
+      return await Promise.race([check, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 

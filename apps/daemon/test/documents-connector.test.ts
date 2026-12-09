@@ -1250,3 +1250,97 @@ test("document notification persists even when session is not yet loaded in memo
     },
   ]);
 });
+
+test("DocumentProjectResolver skips malformed project entries instead of failing the entire list", async () => {
+  const resolver = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-partial",
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          projects: [
+            null,
+            {
+              key: "",
+              name: "Empty Key",
+              repo: { forge: "github", url: "https://github.com/a/b" },
+            },
+            {
+              key: "bad.FORGE",
+              name: "Bitbucket",
+              repo: { forge: "bitbucket", url: "https://bitbucket.org/a/b" },
+            },
+            {
+              key: "infra.CYC",
+              name: "Cycle",
+              repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+            },
+            { key: "bad.SHAPE" },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  });
+
+  const projects = await resolver.listProjects();
+  expect(projects.map((p) => p.key)).toEqual(["infra.CYC"]);
+  expect(await resolver.resolve({ repo: "git@github.com:OhMyJames/cycle.git" })).toBe("infra.CYC");
+});
+
+test("DocumentProjectResolver does not session-cache outcomes produced by a failed fetch", async () => {
+  let nowMs = 1_000;
+  let fail = true;
+  let fetches = 0;
+
+  const resolver = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-recover",
+    fallbackProjectKey: "cfg.FALLBACK",
+    negativeCacheTtlMs: 15_000,
+    now: () => nowMs,
+    fetch: async () => {
+      fetches += 1;
+      if (fail) {
+        return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          projects: [
+            {
+              key: "infra.CYC",
+              name: "Cycle",
+              repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+
+  const input = { sessionId: "sess-transient", repo: "https://github.com/OhMyJames/cycle.git" };
+  const first = await resolver.resolveOutcome(input);
+  expect(first).toMatchObject({
+    status: "resolved",
+    projectKey: "cfg.FALLBACK",
+    source: "fallback",
+  });
+  expect(fetches).toBe(1);
+
+  // Within negative cache TTL: still uses fallback without re-fetching.
+  nowMs += 5_000;
+  const second = await resolver.resolveOutcome(input);
+  expect(second).toMatchObject({
+    status: "resolved",
+    projectKey: "cfg.FALLBACK",
+    source: "fallback",
+  });
+  expect(fetches).toBe(1);
+
+  // After negative cache expires and gateway recovers: same session resolves the matched project.
+  fail = false;
+  nowMs += 15_000;
+  const recovered = await resolver.resolveOutcome(input);
+  expect(recovered).toMatchObject({ status: "resolved", projectKey: "infra.CYC", source: "repo" });
+  expect(fetches).toBe(2);
+});

@@ -13,6 +13,9 @@ import {
   handleDocumentsMcp,
 } from "../src/connectors/documents-mcp.ts";
 import { ConnectorService } from "../src/connectors/service.ts";
+import { Docs } from "../src/docs.ts";
+import { documentStoreDocAdapter } from "../src/documents/doc-adapter.ts";
+import { readDocument } from "../src/documents/methods.ts";
 import {
   type CloudProjectEntry,
   DocumentProjectResolver,
@@ -474,9 +477,28 @@ const startFakeGateway = (opts: FakeGatewayOpts) => {
         }
         return Response.json({ projects: opts.projects ?? [] });
       }
-      const createMatch = /^\/v1\/projects\/([^/]+)\/documents$/.exec(url.pathname);
-      if (createMatch && req.method === "POST") {
-        const projectKey = decodeURIComponent(createMatch[1] as string);
+      const collectionMatch = /^\/v1\/projects\/([^/]+)\/documents$/.exec(url.pathname);
+      if (collectionMatch && req.method === "GET") {
+        const projectKey = decodeURIComponent(collectionMatch[1] as string);
+        const documents = [...docs.values()]
+          .filter((doc) => doc.projectKey === projectKey)
+          .map((doc) => {
+            const first = doc.versions[0];
+            const latest = doc.versions[doc.versions.length - 1];
+            return {
+              id: doc.id,
+              projectKey: doc.projectKey,
+              path: doc.path,
+              createdBy: "user-1",
+              createdAt: first?.createdAt ?? new Date().toISOString(),
+              updatedAt: latest?.createdAt ?? new Date().toISOString(),
+              latestVersion: doc.versions.length,
+            };
+          });
+        return Response.json({ documents });
+      }
+      if (collectionMatch && req.method === "POST") {
+        const projectKey = decodeURIComponent(collectionMatch[1] as string);
         const body = (await req.json()) as {
           path: string;
           content: string;
@@ -559,9 +581,12 @@ const startFakeGateway = (opts: FakeGatewayOpts) => {
       }
       const itemMatch = /^\/v1\/projects\/([^/]+)\/documents\/([^/]+)$/.exec(url.pathname);
       if (itemMatch && req.method === "GET") {
+        const projectKey = decodeURIComponent(itemMatch[1] as string);
         const id = decodeURIComponent(itemMatch[2] as string);
         const doc = docs.get(id);
-        if (!doc) return Response.json({ error: "not_found" }, { status: 404 });
+        if (!doc || doc.projectKey !== projectKey) {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
         const version = doc.versions[doc.versions.length - 1];
         if (!version) return Response.json({ error: "not_found" }, { status: 404 });
         return Response.json({
@@ -1425,4 +1450,300 @@ test("CloudDocumentStore surfaces conflict explanation when multiple projects ma
   await expect(
     store.create({ sessionId: "sess-conflict", cwd: "/repo", title: "Doc", content: "# hi" }),
   ).rejects.toThrow(/infra\.A.*infra\.B/);
+});
+
+test("CloudDocumentStore.create honors explicit input.projectKey for allowed projects including annotation companions", async () => {
+  const token = "cyc_gw_explicit_proj";
+  const gw = startFakeGateway({
+    token,
+    projects: [
+      {
+        key: "infra.DOC",
+        name: "Annotated Doc Project",
+        repo: { forge: "github", url: "https://github.com/OhMyJames/docs-repo.git" },
+      },
+      {
+        key: "infra.SESS",
+        name: "Session Project",
+        repo: { forge: "github", url: "https://github.com/OhMyJames/session-repo.git" },
+      },
+    ],
+  });
+  cleanups.push(gw.stop);
+
+  const resolver = new DocumentProjectResolver({
+    baseUrl: gw.baseUrl,
+    getToken: () => token,
+    resolveRepo: async () => ({
+      host: "github.com",
+      path: "OhMyJames/session-repo",
+      canonical: "github.com/OhMyJames/session-repo",
+    }),
+  });
+  const store = new CloudDocumentStore({
+    baseUrl: gw.baseUrl,
+    getToken: () => token,
+    projectResolver: resolver,
+    resolveSessionCwd: () => "/session-repo",
+  });
+
+  // Create annotated document in infra.DOC explicitly (differs from session-resolved infra.SESS).
+  const doc = await store.create({
+    sessionId: "sess-a",
+    projectKey: "infra.DOC",
+    path: "reports/spec.md",
+    title: "Spec",
+    content: "# Spec\n\nParagraph to review.\n",
+  });
+  expect(gw.createdInProjects).toEqual(["infra.DOC"]);
+
+  // Annotating via doc-adapter creates the companion .review.yaml in infra.DOC, not infra.SESS.
+  const docs = new Docs();
+  const adapter = documentStoreDocAdapter(store, {
+    documentId: doc.documentId,
+    projectKey: "infra.DOC",
+    sessionId: "sess-a",
+  });
+  await docs.addThreadAdapter(adapter, {
+    version: 1,
+    anchor: {
+      startLine: 3,
+      startColumn: 0,
+      endLine: 3,
+      endColumn: 20,
+      quote: "Paragraph to review.",
+    },
+    intent: "ask",
+    text: "Check this",
+    author: { name: "Ann", kind: "human" },
+  });
+
+  expect(gw.createdInProjects).toEqual(["infra.DOC", "infra.DOC"]);
+  const listedInDoc = await store.list("infra.DOC");
+  expect(listedInDoc.some((e) => e.path === "reports/spec.md.review.yaml")).toBe(true);
+  const listedInSess = await store.list("infra.SESS");
+  expect(listedInSess.some((e) => e.path === "reports/spec.md.review.yaml")).toBe(false);
+
+  // Disallowed explicit projectKey is rejected.
+  await expect(
+    store.create({
+      sessionId: "sess-a",
+      projectKey: "secret.OTHER",
+      title: "Nope",
+      content: "# nope",
+    }),
+  ).rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("CloudDocumentStore does not session-cache fallback outcome produced while project fetch failed", async () => {
+  let nowMs = 10_000;
+  let failProjects = true;
+  const token = "cyc_gw_store_transient";
+  const resolver = new DocumentProjectResolver({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => token,
+    fallbackProjectKey: "cfg.FALLBACK",
+    negativeCacheTtlMs: 15_000,
+    now: () => nowMs,
+    resolveRepo: async () => ({
+      host: "github.com",
+      path: "OhMyJames/cycle",
+      canonical: "github.com/OhMyJames/cycle",
+    }),
+    fetch: async () => {
+      if (failProjects) {
+        return new Response(JSON.stringify({ error: "down" }), { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          projects: [
+            {
+              key: "infra.CYC",
+              name: "Cycle",
+              repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const store = new CloudDocumentStore({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => token,
+    projectKey: "cfg.FALLBACK",
+    projectResolver: resolver,
+    resolveSessionCwd: () => "/repo",
+  });
+
+  // First call during outage falls back to cfg.FALLBACK.
+  expect(await store.resolveProjectForSession("sess-1", "/repo")).toBe("cfg.FALLBACK");
+
+  // After negative cache expires and gateway recovers, the same session resolves infra.CYC.
+  failProjects = false;
+  nowMs += 16_000;
+  expect(await store.resolveProjectForSession("sess-1", "/repo")).toBe("infra.CYC");
+});
+
+test("persisted document-project mapping refreshes timestamp on use, prunes once per batch, and clears on credential change", async () => {
+  let clock = 1_000;
+  let listCalls = 0;
+  const persisted = new Map<string, { projectKey: string; updatedAt: number }>();
+
+  const makeDoc = (id: string) => ({
+    id,
+    projectKey: "infra.CYC",
+    path: `sessions/s1/${id}.aaaaaaaa.md`,
+    createdBy: "u1",
+    createdAt: "2026-01-01T00:00:01.000Z",
+    latestVersion: 1,
+  });
+
+  const batchDocs = [makeDoc("doc-1"), makeDoc("doc-2"), makeDoc("doc-3"), makeDoc("doc-4")];
+  let currentDocs = batchDocs.slice(0, 2);
+
+  const store = new CloudDocumentStore({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-lru",
+    projectKey: "infra.CYC",
+    maxDocumentProjects: 2,
+    documentProjects: {
+      get: (documentId) => persisted.get(documentId)?.projectKey,
+      set: (documentId, projectKey) => {
+        clock += 10;
+        persisted.set(documentId, { projectKey, updatedAt: clock });
+      },
+      delete: (documentId) => {
+        persisted.delete(documentId);
+      },
+      list: () => {
+        listCalls += 1;
+        return [...persisted.entries()].map(([documentId, v]) => ({
+          documentId,
+          projectKey: v.projectKey,
+          updatedAt: v.updatedAt,
+        }));
+      },
+      clear: () => {
+        persisted.clear();
+      },
+    },
+    fetch: (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/documents/doc-1")) {
+        return new Response(
+          JSON.stringify({
+            document: makeDoc("doc-1"),
+            version: {
+              documentId: "doc-1",
+              version: 1,
+              size: 4,
+              sha256: "abc",
+              contentType: "text/markdown; charset=utf-8",
+              createdBy: "u1",
+              sessionId: "s1",
+              createdAt: "2026-01-01T00:00:01.000Z",
+              via: "daemon",
+            },
+            encoding: "utf8",
+            content: "# v1",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ documents: currentDocs }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch,
+  });
+
+  // First batch of 2 documents prunes at most once.
+  await store.list("infra.CYC");
+  expect(listCalls).toBe(1);
+  expect([...persisted.keys()].sort()).toEqual(["doc-1", "doc-2"]);
+
+  // Use doc-1 so it becomes more recently used than doc-2.
+  await store.read({ documentId: "doc-1" });
+
+  // Add doc-3: doc-2 (least recently used) should be evicted, keeping doc-1 and doc-3.
+  currentDocs = batchDocs.slice(0, 3);
+  await store.list("infra.CYC");
+  expect([...persisted.keys()].sort()).toEqual(["doc-1", "doc-3"]);
+
+  // Clearing persisted mappings wipes the store.
+  store.clearCache({ clearPersisted: true });
+  expect(persisted.size).toBe(0);
+});
+
+test("ConnectorService.serversFor bounds hanging canExpose with a short timeout", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-canexpose-bound-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const service = await ConnectorService.load(dataDir, { canExposeTimeoutMs: 50 });
+  cleanups.push(() => service.close());
+
+  service.useDocuments({
+    store: new InMemoryDocumentStore(),
+    canExpose: () => new Promise<boolean>(() => {}),
+  });
+
+  const startedAt = Date.now();
+  const servers = await service.serversFor("sess-hang", dataDir, new Set());
+  expect(servers).toEqual([]);
+  expect(Date.now() - startedAt).toBeLessThan(500);
+});
+
+test("readDocument probes listProjects on a mapping miss when no documents.projectKey is configured", async () => {
+  const token = "cyc_gw_probe_token";
+  const gw = startFakeGateway({
+    token,
+    projects: [
+      {
+        key: "team.ALPHA",
+        name: "Alpha",
+        repo: { forge: "github", url: "https://github.com/OhMyJames/alpha.git" },
+      },
+      {
+        key: "team.BETA",
+        name: "Beta",
+        repo: { forge: "github", url: "https://github.com/OhMyJames/beta.git" },
+      },
+    ],
+  });
+  cleanups.push(gw.stop);
+
+  const resolver = new DocumentProjectResolver({
+    baseUrl: gw.baseUrl,
+    getToken: () => token,
+  });
+  const writer = new CloudDocumentStore({
+    baseUrl: gw.baseUrl,
+    getToken: () => token,
+    projectResolver: resolver,
+  });
+  const created = await writer.create({
+    sessionId: "sess-old",
+    projectKey: "team.BETA",
+    title: "Pre-existing Doc",
+    content: "# Legacy",
+  });
+
+  // Fresh store with no persisted mapping and no configured fallback projectKey.
+  const persisted = new Map<string, string>();
+  const reader = new CloudDocumentStore({
+    baseUrl: gw.baseUrl,
+    getToken: () => token,
+    projectResolver: resolver,
+    documentProjects: {
+      get: (id) => persisted.get(id),
+      set: (id, key) => {
+        persisted.set(id, key);
+      },
+    },
+  });
+
+  const doc = await readDocument(reader, { documentId: created.documentId });
+  expect(doc.documentId).toBe(created.documentId);
+  expect(doc.content).toBe("# Legacy");
+  expect(persisted.get(created.documentId)).toBe("team.BETA");
 });

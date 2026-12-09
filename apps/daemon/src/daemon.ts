@@ -304,6 +304,12 @@ export class Daemon {
               }
               return entries;
             },
+            clear: () => {
+              if (this.#db.isClosed) return;
+              for (const row of this.#db.hostList(DOCUMENT_PROJECTS_NS)) {
+                this.#db.hostDelete(DOCUMENT_PROJECTS_NS, row.key);
+              }
+            },
           },
         });
         this.#cloudDocs = cloudStore;
@@ -328,14 +334,20 @@ export class Daemon {
             return false;
           },
         };
+        const gatewayScope = (cred: StoredGatewayCredential | undefined): string | undefined =>
+          cred ? `${cred.baseUrl}\0${cred.userId ?? ""}` : undefined;
+        let lastGatewayScope = gatewayScope(initialGatewayCredential);
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
           this.#documentStore = cred || opts.documentProjectKey ? cloudStore : undefined;
           connectors.useDocuments(cred ? cloudHost : undefined);
         };
         syncCloudDocs(initialGatewayCredential);
         this.#unsubGatewayDocs = gateway.onChange((_ev, next) => {
+          const nextScope = gatewayScope(next);
+          const clearPersisted = !next || nextScope !== lastGatewayScope;
+          lastGatewayScope = nextScope;
           projectResolver.clearCache();
-          cloudStore.clearCache();
+          cloudStore.clearCache({ clearPersisted });
           syncCloudDocs(next);
         });
       }

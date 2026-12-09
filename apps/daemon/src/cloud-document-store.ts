@@ -105,6 +105,7 @@ export type DocumentProjectStore = {
   set: (documentId: string, projectKey: string) => void;
   delete?: (documentId: string) => void;
   list?: () => readonly DocumentProjectEntry[];
+  clear?: () => void;
 };
 
 export type CloudDocumentStoreOptions = {
@@ -256,11 +257,14 @@ export class CloudDocumentStore implements DocumentStore {
     this.#fetch = options.fetch ?? globalThis.fetch;
   }
 
-  clearCache(): void {
+  clearCache(options?: { clearPersisted?: boolean }): void {
     this.#cacheGen += 1;
     this.#sessionProjects.clear();
     this.#docProjects.clear();
     this.#pendingSessionResolves.clear();
+    if (options?.clearPersisted) {
+      this.#documentProjects?.clear?.();
+    }
   }
 
   forgetSession(sessionId: string): void {
@@ -281,7 +285,19 @@ export class CloudDocumentStore implements DocumentStore {
   async create(input: CreateDocumentInput): Promise<DocumentSummary> {
     this.#assertSize(input.content);
     await this.#resolveConnection();
-    const projectKey = await this.#resolveProjectKey(input.sessionId, input.cwd);
+    const explicitProjectKey = input.projectKey?.trim();
+    let projectKey: string;
+    if (explicitProjectKey) {
+      if (!(await this.#canListProject(explicitProjectKey))) {
+        throw new DocumentStoreError(
+          "forbidden",
+          `Project ${explicitProjectKey} is not accessible for document creation`,
+        );
+      }
+      projectKey = explicitProjectKey;
+    } else {
+      projectKey = await this.#resolveProjectKey(input.sessionId, input.cwd);
+    }
     const path = GATEWAY_DOCS_API.collectionPath(projectKey);
     const explicitPath = input.path;
 
@@ -392,12 +408,24 @@ export class CloudDocumentStore implements DocumentStore {
       );
     }
     await this.#resolveConnection();
-    const projectKey = await this.#resolveProjectKey(input.sessionId, input.cwd, input.documentId);
     const query = new URLSearchParams({ encoding: GATEWAY_DOCS_API.encoding });
     if (input.version !== undefined) query.set("version", String(input.version));
-    const path = `${GATEWAY_DOCS_API.itemPath(projectKey, input.documentId)}?${query.toString()}`;
-    const res = await this.#send("GET", path);
-    const data = await this.#expectJson<GatewayReadResponse>(res);
+    const {
+      projectKey,
+      result: { data, baseUrl },
+    } = await this.#withDocumentProject(
+      {
+        documentId: input.documentId,
+        ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+      },
+      async (candidateProjectKey) => {
+        const path = `${GATEWAY_DOCS_API.itemPath(candidateProjectKey, input.documentId)}?${query.toString()}`;
+        const res = await this.#send("GET", path);
+        const parsed = await this.#expectJson<GatewayReadResponse>(res);
+        return { data: parsed, baseUrl: res.baseUrl };
+      },
+    );
     if (
       !isDocumentRecord(data.document) ||
       !isVersionRecord(data.version) ||
@@ -413,14 +441,14 @@ export class CloudDocumentStore implements DocumentStore {
         ? Buffer.from(data.content, "base64").toString("utf8")
         : data.content;
     this.#rememberDocumentProject(data.document.id, projectKey);
-    const key = this.#cacheKey(res.baseUrl, projectKey, data.document.id);
+    const key = this.#cacheKey(baseUrl, projectKey, data.document.id);
     const cached = this.#metaCache.get(key);
     const title = cached?.title ?? titleFromPath(data.document.path, data.document.id);
     let createdBySessionId = cached?.createdBySessionId;
     if (createdBySessionId === undefined) {
       if (input.sessionId !== undefined || data.version.version === 1) {
         createdBySessionId = await this.#resolveCreatedBySessionId(
-          res.baseUrl,
+          baseUrl,
           projectKey,
           data.document.id,
           data.version,
@@ -471,9 +499,19 @@ export class CloudDocumentStore implements DocumentStore {
         "Cloud document service returned an invalid list response",
       );
     }
+    let wroteMapping = false;
+    const batchIds = new Set<string>();
+    for (const doc of data.documents) {
+      batchIds.add(doc.id);
+      if (this.#rememberDocumentProject(doc.id, trimmed, { prune: false })) {
+        wroteMapping = true;
+      }
+    }
+    if (wroteMapping) {
+      this.#prunePersistedDocumentProjects(batchIds);
+    }
     const entries = await Promise.all(
       data.documents.map(async (doc) => {
-        this.#rememberDocumentProject(doc.id, trimmed);
         const updatedAt = await this.#resolveUpdatedAt(doc, trimmed);
         return {
           documentId: doc.id,
@@ -491,8 +529,10 @@ export class CloudDocumentStore implements DocumentStore {
 
   async versions(documentId: string): Promise<DocumentVersionInfo[]> {
     const { baseUrl } = await this.#resolveConnection();
-    const projectKey = await this.#resolveProjectKey(undefined, undefined, documentId);
-    const list = await this.#fetchVersions(projectKey, documentId);
+    const { projectKey, result: list } = await this.#withDocumentProject({ documentId }, (key) =>
+      this.#fetchVersions(key, documentId),
+    );
+    this.#rememberDocumentProject(documentId, projectKey);
     const cachedPath = this.#metaCache.get(this.#cacheKey(baseUrl, projectKey, documentId))?.path;
     return list.map((v) => ({
       documentId: v.documentId,
@@ -507,8 +547,16 @@ export class CloudDocumentStore implements DocumentStore {
     options?: { sessionId?: string; cwd?: string },
   ): Promise<CloudDocumentVersion[]> {
     await this.#resolveConnection();
-    const projectKey = await this.#resolveProjectKey(options?.sessionId, options?.cwd, documentId);
-    return this.#fetchVersions(projectKey, documentId);
+    const { projectKey, result } = await this.#withDocumentProject(
+      {
+        documentId,
+        ...(options?.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+        ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+      },
+      (key) => this.#fetchVersions(key, documentId),
+    );
+    this.#rememberDocumentProject(documentId, projectKey);
+    return result;
   }
 
   async #fetchVersions(projectKey: string, documentId: string): Promise<CloudDocumentVersion[]> {
@@ -571,16 +619,34 @@ export class CloudDocumentStore implements DocumentStore {
     return v1?.sessionId ?? "";
   }
 
-  #rememberDocumentProject(documentId: string, projectKey: string): void {
+  #lookupDocumentProject(documentId: string, refresh = false): string | undefined {
+    const cached = this.#docProjects.get(documentId);
+    const projectKey = cached ?? this.#documentProjects?.get(documentId)?.trim();
+    if (!projectKey) return undefined;
     setBounded(this.#docProjects, documentId, projectKey, this.#maxDocumentProjects);
-    const store = this.#documentProjects;
-    if (!store) return;
-    if (store.get(documentId)?.trim() === projectKey) return;
-    store.set(documentId, projectKey);
-    this.#prunePersistedDocumentProjects(documentId);
+    if (refresh && this.#documentProjects) {
+      this.#documentProjects.set(documentId, projectKey);
+    }
+    return projectKey;
   }
 
-  #prunePersistedDocumentProjects(keepDocumentId?: string): void {
+  #rememberDocumentProject(
+    documentId: string,
+    projectKey: string,
+    options?: { prune?: boolean },
+  ): boolean {
+    setBounded(this.#docProjects, documentId, projectKey, this.#maxDocumentProjects);
+    const store = this.#documentProjects;
+    if (!store) return false;
+    if (store.get(documentId)?.trim() === projectKey) return false;
+    store.set(documentId, projectKey);
+    if (options?.prune !== false) {
+      this.#prunePersistedDocumentProjects(new Set([documentId]));
+    }
+    return true;
+  }
+
+  #prunePersistedDocumentProjects(keepIds?: ReadonlySet<string>): void {
     const store = this.#documentProjects;
     if (!store?.list || !store.delete) return;
     const entries = store.list();
@@ -588,8 +654,9 @@ export class CloudDocumentStore implements DocumentStore {
     if (excess <= 0) return;
     const sorted = [...entries].sort((a, b) => {
       if (a.updatedAt !== b.updatedAt) return a.updatedAt - b.updatedAt;
-      if (a.documentId === keepDocumentId) return 1;
-      if (b.documentId === keepDocumentId) return -1;
+      const keepA = keepIds?.has(a.documentId) ? 1 : 0;
+      const keepB = keepIds?.has(b.documentId) ? 1 : 0;
+      if (keepA !== keepB) return keepA - keepB;
       return a.documentId.localeCompare(b.documentId);
     });
     for (let i = 0; i < excess; i++) {
@@ -598,6 +665,59 @@ export class CloudDocumentStore implements DocumentStore {
       store.delete(victim.documentId);
       this.#docProjects.delete(victim.documentId);
     }
+  }
+
+  async #withDocumentProject<T>(
+    input: { sessionId?: string; cwd?: string; documentId: string },
+    run: (projectKey: string) => Promise<T>,
+  ): Promise<{ projectKey: string; result: T }> {
+    const known = this.#lookupDocumentProject(input.documentId, true);
+    if (known !== undefined) {
+      return { projectKey: known, result: await run(known) };
+    }
+
+    const primary = await this.#resolveProjectOutcome(input.sessionId, input.cwd);
+    const tried = new Set<string>();
+    let lastMiss: DocumentStoreError | undefined;
+
+    const tryProject = async (key: string): Promise<{ ok: true; result: T } | { ok: false }> => {
+      tried.add(key);
+      try {
+        return { ok: true, result: await run(key) };
+      } catch (err) {
+        if (
+          err instanceof DocumentStoreError &&
+          (err.code === "not_found" || err.code === "forbidden")
+        ) {
+          if (!lastMiss || err.code === "not_found") lastMiss = err;
+          return { ok: false };
+        }
+        throw err;
+      }
+    };
+
+    if (primary.status === "resolved") {
+      const attempt = await tryProject(primary.projectKey);
+      if (attempt.ok) return { projectKey: primary.projectKey, result: attempt.result };
+    }
+
+    if (this.#projectResolver?.listProjects) {
+      const projects = await this.#projectResolver.listProjects();
+      for (const project of projects) {
+        const key = project.key.trim();
+        if (!key || tried.has(key)) continue;
+        const attempt = await tryProject(key);
+        if (attempt.ok) return { projectKey: key, result: attempt.result };
+      }
+    }
+
+    if (lastMiss) throw lastMiss;
+    throw new DocumentStoreError(
+      "unavailable",
+      primary.status === "unavailable"
+        ? primary.reason
+        : "Cloud document project is not configured; match a repository project or set documents.projectKey in daemon config",
+    );
   }
 
   async #resolveFallbackProjectKey(): Promise<string | undefined> {
@@ -632,14 +752,9 @@ export class CloudDocumentStore implements DocumentStore {
     documentId?: string,
   ): Promise<ProjectResolution> {
     if (documentId !== undefined) {
-      const cached = this.#docProjects.get(documentId);
-      if (cached !== undefined) {
-        return { status: "resolved", projectKey: cached, source: "repo" };
-      }
-      const persisted = this.#documentProjects?.get(documentId)?.trim();
-      if (persisted) {
-        setBounded(this.#docProjects, documentId, persisted, this.#maxDocumentProjects);
-        return { status: "resolved", projectKey: persisted, source: "repo" };
+      const known = this.#lookupDocumentProject(documentId, true);
+      if (known !== undefined) {
+        return { status: "resolved", projectKey: known, source: "repo" };
       }
     }
 
@@ -676,7 +791,12 @@ export class CloudDocumentStore implements DocumentStore {
           if (candidate.status === "resolved") {
             const trimmed = candidate.projectKey.trim();
             if (trimmed) {
-              outcome = { status: "resolved", projectKey: trimmed, source: candidate.source };
+              outcome = {
+                status: "resolved",
+                projectKey: trimmed,
+                source: candidate.source,
+                ...(candidate.transient ? { transient: true as const } : {}),
+              };
             }
           } else {
             outcome = candidate;
@@ -696,7 +816,12 @@ export class CloudDocumentStore implements DocumentStore {
         if (fallback) {
           const conflicts = outcome?.status === "unavailable" ? outcome.conflicts : undefined;
           if (!conflicts || conflicts.length === 0 || conflicts.includes(fallback)) {
-            outcome = { status: "resolved", projectKey: fallback, source: "fallback" };
+            outcome = {
+              status: "resolved",
+              projectKey: fallback,
+              source: "fallback",
+              ...(outcome?.transient ? { transient: true as const } : {}),
+            };
           }
         }
       }
@@ -711,6 +836,7 @@ export class CloudDocumentStore implements DocumentStore {
 
       if (
         outcome.status === "resolved" &&
+        !outcome.transient &&
         sessionId !== undefined &&
         resolveToken !== undefined &&
         this.#cacheGen === gen &&
