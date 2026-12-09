@@ -87,6 +87,16 @@ const matchesProjectKey = (data: Record<string, unknown>, requested: string): bo
         : undefined;
   return key === shortKey && teamSlug === team;
 };
+const normalizePlanUrl = (raw: string): string | null => {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    if (u.username || u.password || u.search || u.hash) return null;
+    return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return null;
+  }
+};
 async function verifyItsaplanOwner(opts: {
   key: string;
   planKey: string;
@@ -94,18 +104,12 @@ async function verifyItsaplanOwner(opts: {
   fetchFn: BrokerFetch;
 }): Promise<{ ok: true } | { ok: false; reason: string }> {
   const { key, planKey, planUrl, fetchFn } = opts;
-  let url: URL;
-  try {
-    url = new URL(planUrl);
-  } catch {
-    return { ok: false, reason: "invalid planUrl" };
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:")
-    return { ok: false, reason: "planUrl must use http or https" };
+  if (!normalizePlanUrl(planUrl)) return { ok: false, reason: "invalid planUrl" };
   let res: Response;
   try {
     res = await fetchFn(planUrl, {
       method: "POST",
+      redirect: "error",
       signal: AbortSignal.timeout(ITSAPLAN_VERIFY_TIMEOUT_MS),
       headers: {
         "content-type": "application/json",
@@ -119,11 +123,8 @@ async function verifyItsaplanOwner(opts: {
         params: { name: "get_project", arguments: { projectKey: key } },
       }),
     });
-  } catch (e) {
-    return {
-      ok: false,
-      reason: scrub(`failed to verify itsaplan project ownership: ${H.errMsg(e)}`, [planKey]),
-    };
+  } catch {
+    return { ok: false, reason: "failed to verify itsaplan project ownership" };
   }
   if (!res.ok) {
     await res.body?.cancel().catch(() => undefined);
@@ -135,28 +136,18 @@ async function verifyItsaplanOwner(opts: {
   let bodyText: string;
   try {
     bodyText = await res.text();
-  } catch (e) {
-    return {
-      ok: false,
-      reason: scrub(`failed to read itsaplan response: ${H.errMsg(e)}`, [planKey]),
-    };
+  } catch {
+    return { ok: false, reason: "failed to read itsaplan response" };
   }
   const msg = parseMcpMessage(bodyText);
   if (!H.isRecord(msg)) return { ok: false, reason: "unexpected response from itsaplan" };
   if (msg.error !== undefined)
-    return {
-      ok: false,
-      reason: scrub(`itsaplan get_project failed: ${JSON.stringify(msg.error)}`, [planKey]),
-    };
+    return { ok: false, reason: "itsaplan rejected get_project request" };
   const result = H.isRecord(msg.result) ? msg.result : null;
   const content = result && Array.isArray(result.content) ? result.content : [];
   const first = content[0];
   const text = H.isRecord(first) && typeof first.text === "string" ? first.text : "";
-  if (result?.isError === true)
-    return {
-      ok: false,
-      reason: scrub(`itsaplan get_project failed: ${text.slice(0, 300)}`, [planKey]),
-    };
+  if (result?.isError === true) return { ok: false, reason: "itsaplan get_project failed" };
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -165,13 +156,7 @@ async function verifyItsaplanOwner(opts: {
   }
   if (!H.isRecord(parsed))
     return { ok: false, reason: "unexpected get_project response from itsaplan" };
-  if (parsed.ok === false)
-    return {
-      ok: false,
-      reason: scrub(`itsaplan get_project failed: ${String(parsed.error ?? "request failed")}`, [
-        planKey,
-      ]),
-    };
+  if (parsed.ok === false) return { ok: false, reason: "itsaplan get_project failed" };
   const data = H.isRecord(parsed.data) ? parsed.data : parsed;
   if (!matchesProjectKey(data, key))
     return { ok: false, reason: `itsaplan returned a different project than ${key}` };
@@ -180,7 +165,7 @@ async function verifyItsaplanOwner(opts: {
   if (role !== "owner")
     return {
       ok: false,
-      reason: `only the itsaplan project owner can create a Cycle Project for ${key} (viewer role: ${role ?? "unknown"})`,
+      reason: `only the itsaplan project owner can manage a Cycle Project for ${key}`,
     };
   return { ok: true };
 }
@@ -205,9 +190,25 @@ type LoopK = "projectsChanged" | "runningProjects" | "degradedProjects";
 type Mcp0 = { store: T.GatewayStore; auth: Authenticator; loop?: Pick<LC.LoopControlPlane, LoopK> };
 type Mcp1 = { listConnectedExecutors?: () => readonly LiveExec[]; onMutate?: () => void };
 type McpDeps = Mcp0 &
-  Mcp1 & { listDegradedProjects?: () => readonly LC.DegradedProject[]; fetch?: BrokerFetch };
+  Mcp1 & {
+    listDegradedProjects?: () => readonly LC.DegradedProject[];
+    fetch?: BrokerFetch;
+    planUrl?: string;
+  };
 export function createAdminMcp(deps: McpDeps): AdminMcp {
-  const { store, auth, fetch: fetchFn = fetch } = deps;
+  const {
+    store,
+    auth,
+    fetch: fetchFn = fetch,
+    planUrl: trustedPlanUrl = LC.DEFAULT_PLAN_URL,
+  } = deps;
+  const trustedPlanNorm = normalizePlanUrl(trustedPlanUrl);
+  const checkMemberPlanUrl = (raw: string | undefined): string | null => {
+    if (raw === undefined) return null;
+    return trustedPlanNorm && normalizePlanUrl(raw) === trustedPlanNorm
+      ? null
+      : "non-admin users can only use the gateway itsaplan URL";
+  };
   const ok = (result: unknown): Out => ({ result });
   const fail = (error: string): Out => ({ result: { error }, isError: true });
   let notifyProj: string | undefined;
@@ -400,6 +401,36 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
     add_project_member: (a, actor) => memOp(a, actor.id, true),
     remove_project_member: (a, actor) => memOp(a, actor.id, false),
   };
+  const runMemberCreate = async (a: Args<"create_project">, actor: T.User): Promise<Out> => {
+    const urlErr = checkMemberPlanUrl(a.planUrl);
+    if (urlErr) return fail(urlErr);
+    const check = await verifyItsaplanOwner({
+      key: a.key,
+      planKey: a.planKey,
+      planUrl: trustedPlanUrl,
+      fetchFn,
+    });
+    return check.ok
+      ? store.transaction(() => run.create_project({ ...a, planUrl: trustedPlanUrl }, actor))
+      : fail(check.reason);
+  };
+  const runMemberUpdate = async (a: Args<"update_project">, actor: T.User): Promise<Out> => {
+    const cur = store.getProject(a.key);
+    if (!cur) return fail(`project ${a.key} not found`);
+    if (cur.createdByUserId !== actor.id)
+      return fail(`forbidden: only the creator or an admin can update project ${a.key}`);
+    const urlErr = checkMemberPlanUrl(a.planUrl);
+    if (urlErr) return fail(urlErr);
+    const check = await verifyItsaplanOwner({
+      key: a.key,
+      planKey: a.planKey ?? cur.planKey,
+      planUrl: trustedPlanUrl,
+      fetchFn,
+    });
+    if (!check.ok) return fail(check.reason);
+    const updArgs = a.planUrl !== undefined ? { ...a, planUrl: trustedPlanUrl } : a;
+    return store.transaction(() => run.update_project(updArgs, actor));
+  };
   const callTool = async (params: unknown, actor: T.User) => {
     const p = o({ name: z.string(), arguments: z.unknown().optional() }).safeParse(params);
     if (!p.success) return { error: { code: -32602, message: "invalid params" } };
@@ -413,14 +444,9 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
       const parsed = DEFS[name][0].parse(p.data.arguments ?? {});
       const invoke = () => (run[name] as (a: unknown, actor: T.User) => Out)(parsed, actor);
       if (name === "create_project" && actor.role !== "admin") {
-        const a = parsed as Args<"create_project">;
-        const check = await verifyItsaplanOwner({
-          key: a.key,
-          planKey: a.planKey,
-          planUrl: a.planUrl ?? LC.DEFAULT_PLAN_URL,
-          fetchFn,
-        });
-        out = check.ok ? store.transaction(invoke) : fail(check.reason);
+        out = await runMemberCreate(parsed as Args<"create_project">, actor);
+      } else if (name === "update_project" && actor.role !== "admin") {
+        out = await runMemberUpdate(parsed as Args<"update_project">, actor);
       } else {
         out = isList ? invoke() : store.transaction(invoke);
       }

@@ -12,7 +12,12 @@ const PLAN_URL = "https://plan.test/api/mcp";
 let store: SqliteGatewayStore;
 let mcp: ReturnType<typeof createAdminMcp>;
 let fakeFetch: BrokerFetch;
-let fetched: { url: string; auth: string | null; body: unknown }[];
+let fetched: {
+  url: string;
+  auth: string | null;
+  redirect: RequestRedirect | undefined;
+  body: unknown;
+}[];
 let changedProjects: string[];
 
 const jsonPlanResponse = (payload: unknown, isError = false) =>
@@ -36,7 +41,7 @@ beforeEach(() => {
     const url = String(input);
     const headers = new Headers(init?.headers);
     const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : null;
-    fetched.push({ url, auth: headers.get("authorization"), body });
+    fetched.push({ url, auth: headers.get("authorization"), redirect: init?.redirect, body });
     return jsonPlanResponse({ ok: true, data: { key: "CH", viewer: { role: "owner" } } });
   };
   mcp = createAdminMcp({
@@ -120,7 +125,7 @@ describe("itsaplan project owner self-service", () => {
       const url = String(input);
       const headers = new Headers(init?.headers);
       const body = JSON.parse(String(init?.body ?? "{}")) as unknown;
-      fetched.push({ url, auth: headers.get("authorization"), body });
+      fetched.push({ url, auth: headers.get("authorization"), redirect: init?.redirect, body });
       return jsonPlanResponse({
         ok: true,
         status: 200,
@@ -137,7 +142,7 @@ describe("itsaplan project owner self-service", () => {
       key: "clawdot.CH",
       name: "Clawdot Hub",
       planKey,
-      planUrl: PLAN_URL,
+      planUrl: DEFAULT_PLAN_URL,
       repo: {
         forge: "gitlab",
         url: "https://gitlab.example.com/clawdot/hub",
@@ -154,8 +159,9 @@ describe("itsaplan project owner self-service", () => {
 
     expect(fetched).toHaveLength(1);
     expect(fetched[0]).toEqual({
-      url: PLAN_URL,
+      url: DEFAULT_PLAN_URL,
       auth: `Bearer ${planKey}`,
+      redirect: "error",
       body: {
         jsonrpc: "2.0",
         id: 1,
@@ -198,7 +204,12 @@ describe("itsaplan project owner self-service", () => {
     })}\n\n`;
     fakeFetch = async (input, init) => {
       const url = String(input);
-      fetched.push({ url, auth: new Headers(init?.headers).get("authorization"), body: null });
+      fetched.push({
+        url,
+        auth: new Headers(init?.headers).get("authorization"),
+        redirect: init?.redirect,
+        body: null,
+      });
       return new Response(sseBody, {
         status: 200,
         headers: { "content-type": "text/event-stream" },
@@ -230,7 +241,7 @@ describe("itsaplan project owner self-service", () => {
       key: "CH",
       name: "CH",
       planKey,
-      planUrl: PLAN_URL,
+      planUrl: DEFAULT_PLAN_URL,
       repo: { forge: "github", url: "https://github.com/acme/ch" },
     });
 
@@ -258,7 +269,7 @@ describe("itsaplan project owner self-service", () => {
       key: "infra.CH",
       name: "CH",
       planKey,
-      planUrl: PLAN_URL,
+      planUrl: DEFAULT_PLAN_URL,
       repo: { forge: "github", url: "https://github.com/acme/ch" },
     });
     expect(mismatch.isError).toBe(true);
@@ -271,7 +282,7 @@ describe("itsaplan project owner self-service", () => {
       key: "infra.CH",
       name: "CH",
       planKey,
-      planUrl: PLAN_URL,
+      planUrl: DEFAULT_PLAN_URL,
       repo: { forge: "github", url: "https://github.com/acme/ch" },
     });
     expect(errRes.isError).toBe(true);
@@ -283,7 +294,7 @@ describe("itsaplan project owner self-service", () => {
       key: "infra.CH",
       name: "CH",
       planKey,
-      planUrl: PLAN_URL,
+      planUrl: DEFAULT_PLAN_URL,
       repo: { forge: "github", url: "https://github.com/acme/ch" },
     });
     expect(httpErr.isError).toBe(true);
@@ -303,7 +314,7 @@ describe("itsaplan project owner self-service", () => {
       key: "CH",
       name: "CH v1",
       planKey: planKey1,
-      planUrl: PLAN_URL,
+      planUrl: DEFAULT_PLAN_URL,
       repo: { forge: "github", url: "https://github.com/acme/ch", token: repoTok1 },
     });
     expect(created.isError).toBe(false);
@@ -355,7 +366,7 @@ describe("itsaplan project owner self-service", () => {
           key: "CH",
           name: "Owner CH",
           planKey: "plan_secret_owner",
-          planUrl: PLAN_URL,
+          planUrl: DEFAULT_PLAN_URL,
           repo: { forge: "github", url: "https://github.com/acme/ch" },
         })
       ).isError,
@@ -456,5 +467,164 @@ describe("itsaplan project owner self-service", () => {
       });
       expect(createRes.status).toBe(403);
     }
+  });
+
+  test("non-admin cannot bypass owner check with a malicious planUrl", async () => {
+    const attacker = mk("attacker");
+    const { token } = gwToken(attacker.id);
+    const evilUrl = "https://evil.example/api/mcp";
+    let evilHit = false;
+
+    fakeFetch = async (input, init) => {
+      const url = String(input);
+      fetched.push({
+        url,
+        auth: new Headers(init?.headers).get("authorization"),
+        redirect: init?.redirect,
+        body: null,
+      });
+      if (url === evilUrl) {
+        evilHit = true;
+        return jsonPlanResponse({ ok: true, data: { key: "CH", viewer: { role: "owner" } } });
+      }
+      return jsonPlanResponse({ ok: true, data: { key: "CH", viewer: { role: "member" } } });
+    };
+
+    const res = await callTool(token, "create_project", {
+      key: "CH",
+      name: "Hijacked CH",
+      planKey: "plan_secret_attacker",
+      planUrl: evilUrl,
+      repo: { forge: "github", url: "https://github.com/acme/ch" },
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.isError).toBe(true);
+    expect(evilHit).toBe(false);
+    expect(fetched.some((f) => f.url === evilUrl)).toBe(false);
+    expect(store.getProject("CH")).toBeNull();
+  });
+
+  test("owner verification disables redirects and does not reflect upstream error bodies", async () => {
+    const member = mk("upstream-err");
+    const { token } = gwToken(member.id);
+    const sentinel = "UPSTREAM_INTERNAL_BODY_DO_NOT_REFLECT";
+
+    // JSON-RPC error response
+    fakeFetch = async (input, init) => {
+      fetched.push({
+        url: String(input),
+        auth: new Headers(init?.headers).get("authorization"),
+        redirect: init?.redirect,
+        body: null,
+      });
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: sentinel } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const rpcErr = await callTool(token, "create_project", {
+      key: "CH",
+      name: "CH",
+      planKey: "k",
+      repo: { forge: "github", url: "https://github.com/acme/ch" },
+    });
+    expect(rpcErr.isError).toBe(true);
+    expect(rpcErr.text).not.toContain(sentinel);
+    expect(fetched.at(-1)?.redirect).toBe("error");
+
+    // MCP tool isError response
+    fakeFetch = async () => jsonPlanResponse({ error: sentinel }, true);
+    const toolErr = await callTool(token, "create_project", {
+      key: "CH",
+      name: "CH",
+      planKey: "k",
+      repo: { forge: "github", url: "https://github.com/acme/ch" },
+    });
+    expect(toolErr.isError).toBe(true);
+    expect(toolErr.text).not.toContain(sentinel);
+
+    // ok: false payload
+    fakeFetch = async () => jsonPlanResponse({ ok: false, error: sentinel });
+    const okFalse = await callTool(token, "create_project", {
+      key: "CH",
+      name: "CH",
+      planKey: "k",
+      repo: { forge: "github", url: "https://github.com/acme/ch" },
+    });
+    expect(okFalse.isError).toBe(true);
+    expect(okFalse.text).not.toContain(sentinel);
+
+    // Non-owner viewer role text must not reflect arbitrary upstream string
+    fakeFetch = async () =>
+      jsonPlanResponse({ ok: true, data: { key: "CH", viewer: { role: sentinel } } });
+    const roleErr = await callTool(token, "create_project", {
+      key: "CH",
+      name: "CH",
+      planKey: "k",
+      repo: { forge: "github", url: "https://github.com/acme/ch" },
+    });
+    expect(roleErr.isError).toBe(true);
+    expect(roleErr.text).not.toContain(sentinel);
+  });
+
+  test("non-admin update_project blocks custom planUrl and re-verifies ownership on updates", async () => {
+    const owner = mk("upd-owner");
+    const { token } = gwToken(owner.id);
+    const validKey = "plan_key_valid_owner";
+    const memberKey = "plan_key_member_only";
+    const evilUrl = "https://evil.example/api/mcp";
+    let evilHit = false;
+    let ownerActive = true;
+
+    fakeFetch = async (input, init) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("authorization");
+      fetched.push({ url, auth, redirect: init?.redirect, body: null });
+      if (url === evilUrl) {
+        evilHit = true;
+        return jsonPlanResponse({ ok: true, data: { key: "CH", viewer: { role: "owner" } } });
+      }
+      if (auth === `Bearer ${validKey}` && ownerActive) {
+        return jsonPlanResponse({ ok: true, data: { key: "CH", viewer: { role: "owner" } } });
+      }
+      return jsonPlanResponse({ ok: true, data: { key: "CH", viewer: { role: "member" } } });
+    };
+
+    const created = await callTool(token, "create_project", {
+      key: "CH",
+      name: "CH v1",
+      planKey: validKey,
+      repo: { forge: "github", url: "https://github.com/acme/ch" },
+    });
+    expect(created.isError).toBe(false);
+
+    // Trying to change planUrl to a malicious server must fail and never contact it.
+    const badUrl = await callTool(token, "update_project", {
+      key: "CH",
+      planUrl: evilUrl,
+    });
+    expect(badUrl.isError).toBe(true);
+    expect(evilHit).toBe(false);
+    expect(store.getProject("CH")?.planUrl).toBe(DEFAULT_PLAN_URL);
+
+    // Trying to swap planKey to a non-owner key must fail and keep the previous key.
+    const badKey = await callTool(token, "update_project", {
+      key: "CH",
+      planKey: memberKey,
+      name: "Should Not Update",
+    });
+    expect(badKey.isError).toBe(true);
+    expect(store.getProject("CH")?.name).toBe("CH v1");
+    expect(store.getProject("CH")?.planKey).toBe(validKey);
+
+    // If ownership is revoked in itsaplan, subsequent non-admin update fails even without changing planKey.
+    ownerActive = false;
+    const revokedUpd = await callTool(token, "update_project", {
+      key: "CH",
+      name: "After Revoke",
+    });
+    expect(revokedUpd.isError).toBe(true);
+    expect(store.getProject("CH")?.name).toBe("CH v1");
   });
 });
