@@ -1747,3 +1747,158 @@ test("readDocument probes listProjects on a mapping miss when no documents.proje
   expect(doc.content).toBe("# Legacy");
   expect(persisted.get(created.documentId)).toBe("team.BETA");
 });
+
+test("annotating a repo-matched document creates the review companion in the matched project even when a different documentProjectKey fallback is configured", async () => {
+  const token = "cyc_gw_annotate_matched_token";
+  const gw = startFakeGateway({
+    token,
+    projects: [
+      {
+        key: "infra.CYC",
+        name: "Cycle",
+        repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+      },
+    ],
+  });
+  cleanups.push(gw.stop);
+
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-annotate-matched-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const repoDir = join(dataDir, "cycle-repo");
+  await initGitRepo(repoDir, "https://github.com/OhMyJames/cycle.git");
+
+  const fake = fakeAgent({}, { mcpHttp: true });
+  const daemon = await Daemon.start({
+    dataDir,
+    agents: [fake.definition],
+    documentProjectKey: "cfg.FALLBACK",
+  });
+  cleanups.push(() => daemon.close());
+
+  const c = await connectClient(daemon);
+  await c.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: gw.baseUrl,
+    token,
+    userId: "user-1",
+    label: "desktop",
+  });
+  await c.agent.request(P.trustSet.name as `_${string}`, {
+    path: repoDir,
+    trusted: true,
+  });
+
+  const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  const docsServer = findDocsServer(fake.log.news[0]);
+  expect(docsServer).toBeDefined();
+
+  const created = parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(docsServer as HttpMcpServer, "create_document", {
+      title: "Matched Spec",
+      content: "# Matched Spec\n\nParagraph to annotate.\n",
+    }),
+  );
+  expect(gw.createdInProjects).toEqual(["infra.CYC"]);
+
+  await c.agent.request(P.docComment.name as `_${string}`, {
+    documentId: created.documentId,
+    sessionId,
+    version: 1,
+    anchor: {
+      startLine: 3,
+      startColumn: 0,
+      endLine: 3,
+      endColumn: 22,
+      quote: "Paragraph to annotate.",
+    },
+    intent: "ask",
+    text: "Please clarify this",
+  });
+
+  expect(gw.createdInProjects).toEqual(["infra.CYC", "infra.CYC"]);
+
+  const loaded = (await c.agent.request(P.docRead.name as `_${string}`, {
+    documentId: created.documentId,
+  })) as { threads: Array<{ comments: Array<{ text: string }> }> };
+  expect(loaded.threads).toHaveLength(1);
+  expect(loaded.threads[0]?.comments[0]?.text).toBe("Please clarify this");
+
+  const fallbackDocs = (await c.agent.request(P.documentsList.name as `_${string}`, {
+    projectKey: "cfg.FALLBACK",
+  })) as { documents: unknown[] };
+  expect(fallbackDocs.documents).toEqual([]);
+});
+
+test("hanging /v1/projects with configured documentProjectKey exposes cycle-documents and routes documents to the fallback project", async () => {
+  const token = "cyc_gw_hang_fallback_token";
+  const gw = startFakeGateway({
+    token,
+    failProjects: "hang",
+  });
+  cleanups.push(gw.stop);
+
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-hang-fallback-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const repoDir = join(dataDir, "cycle-repo");
+  await initGitRepo(repoDir, "https://github.com/OhMyJames/cycle.git");
+
+  const fake = fakeAgent({}, { mcpHttp: true });
+  const daemon = await Daemon.start({
+    dataDir,
+    agents: [fake.definition],
+    documentProjectKey: "cfg.FALLBACK",
+  });
+  cleanups.push(() => daemon.close());
+
+  const c = await connectClient(daemon);
+  await c.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: gw.baseUrl,
+    token,
+    userId: "user-1",
+    label: "desktop",
+  });
+  await c.agent.request(P.trustSet.name as `_${string}`, {
+    path: repoDir,
+    trusted: true,
+  });
+
+  const startedAt = Date.now();
+  await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  expect(Date.now() - startedAt).toBeLessThan(2_000);
+
+  const docsServer = findDocsServer(fake.log.news[0]);
+  expect(docsServer).toBeDefined();
+
+  const createStartedAt = Date.now();
+  const created = parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(docsServer as HttpMcpServer, "create_document", {
+      title: "Fallback On Hang",
+      content: "# ok",
+    }),
+  );
+  expect(Date.now() - createStartedAt).toBeLessThan(2_000);
+  expect(created.version).toBe(1);
+  expect(gw.createdInProjects).toEqual(["cfg.FALLBACK"]);
+  expect(gw.projectsFetchCount).toBe(1);
+});
+
+test("ConnectorService.serversFor honors canExposeFallback when canExpose times out", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-canexpose-fallback-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const service = await ConnectorService.load(dataDir, { canExposeTimeoutMs: 50 });
+  cleanups.push(() => service.close());
+
+  service.useDocuments({
+    store: new InMemoryDocumentStore(),
+    canExpose: () => new Promise<boolean>(() => {}),
+    canExposeFallback: true,
+  });
+
+  const startedAt = Date.now();
+  const servers = (await service.serversFor(
+    "sess-hang-fallback",
+    dataDir,
+    new Set(),
+  )) as HttpMcpServer[];
+  expect(Date.now() - startedAt).toBeLessThan(500);
+  expect(servers.some((s) => s.name === DOCUMENTS_SERVER_NAME)).toBe(true);
+});

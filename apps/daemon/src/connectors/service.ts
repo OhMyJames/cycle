@@ -860,8 +860,7 @@ export class ConnectorService {
       if (docs && docsHost?.canExpose) {
         try {
           docs =
-            (await this.#checkCanExpose(docsHost.canExpose, sid, cwd)) &&
-            this.#documentsEpoch === docsEpoch;
+            (await this.#checkCanExpose(docsHost, sid, cwd)) && this.#documentsEpoch === docsEpoch;
         } catch {
           docs = false;
         }
@@ -888,17 +887,16 @@ export class ConnectorService {
     }
   }
 
-  async #checkCanExpose(
-    canExpose: NonNullable<D.DocumentsHost["canExpose"]>,
-    sid: string,
-    cwd: string,
-  ): Promise<boolean> {
+  async #checkCanExpose(host: D.DocumentsHost, sid: string, cwd: string): Promise<boolean> {
+    const canExpose = host.canExpose;
+    if (!canExpose) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const check = Promise.resolve()
       .then(() => canExpose(sid, cwd))
       .catch(() => false);
+    const timeoutFallback = host.canExposeFallback ?? false;
     const timeout = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), this.#canExposeTimeoutMs);
+      timer = setTimeout(() => resolve(timeoutFallback), this.#canExposeTimeoutMs);
     });
     try {
       return await Promise.race([check, timeout]);

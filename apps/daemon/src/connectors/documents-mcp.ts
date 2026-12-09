@@ -21,6 +21,7 @@ export type DocumentsHost = {
   store: DocumentStore;
   onChange?: (event: DocumentChangeEvent) => void | Promise<void>;
   canExpose?: (sessionId: string, cwd: string) => boolean | Promise<boolean>;
+  canExposeFallback?: boolean;
 };
 
 class ToolRefusal extends Error {}

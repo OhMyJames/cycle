@@ -140,7 +140,6 @@ export class Daemon {
   readonly #gateway: GatewayCredentialStore;
   readonly #cloudDocs: CloudDocumentStore | undefined;
   #documentStore: DocumentStore | undefined;
-  readonly #documentProjectKey: string | undefined;
   readonly #docFinishes = new Map<string, Promise<void>>();
   readonly #unsubGatewayDocs: (() => void) | undefined;
   readonly #connectors: ConnectorService;
@@ -236,7 +235,6 @@ export class Daemon {
     );
     this.#modelProviders = modelProviders;
     this.#gateway = gateway;
-    this.#documentProjectKey = opts.documentProjectKey;
     if (opts.executor !== true) {
       if (opts.documentStore) {
         this.#documentStore = opts.documentStore;
@@ -247,12 +245,14 @@ export class Daemon {
       } else {
         const getBaseUrl = () => this.#gateway.readCredential().then((c) => c?.baseUrl);
         const getToken = () => this.#gateway.readCredential().then((c) => c?.token);
+        const fallbackProjectKey = opts.documentProjectKey?.trim() || undefined;
         const projectResolver = new DocumentProjectResolver({
           baseUrl: getBaseUrl,
           getToken,
           now: this.#now,
+          timeoutMs: 800,
           trusts: (repo) => this.#trust.of(repo).trusted === true,
-          ...(opts.documentProjectKey ? { fallbackProjectKey: opts.documentProjectKey } : {}),
+          ...(fallbackProjectKey ? { fallbackProjectKey } : {}),
         });
         const DOCUMENT_PROJECTS_NS = "document_projects";
         const cloudStore = new CloudDocumentStore({
@@ -316,6 +316,7 @@ export class Daemon {
         const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {
           store: cloudStore,
           onChange: (ev) => this.#onDocumentChanged(ev),
+          canExposeFallback: fallbackProjectKey !== undefined,
           canExpose: async (sessionId, cwd) => {
             const outcome = await cloudStore.resolveOutcomeForSession(sessionId, cwd);
             if (outcome.status === "resolved") return true;
@@ -1863,7 +1864,6 @@ export class Daemon {
       documentId,
       ...(opts.version !== undefined ? { version: opts.version } : {}),
       ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-      ...(this.#documentProjectKey !== undefined ? { projectKey: this.#documentProjectKey } : {}),
     });
   }
 

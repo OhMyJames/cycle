@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readdir, readFile } from "node:fs/promises";
+import { join, relative } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import * as P from "@cycle/protocol";
 import { DOCUMENTS_CONNECTOR_ID, DOCUMENTS_SERVER_NAME } from "../src/connectors/documents-mcp.ts";
@@ -957,14 +957,33 @@ test("DocumentProjectResolver treats fetch, HTTP, parse, and missing-credential 
   expect(calledWhenUnauth).toBe(false);
 });
 
-test("project-resolver source contains no loop/projects/list and no hardcoded public host table", async () => {
-  const src = await readFile(
-    join(import.meta.dir, "..", "src", "documents", "project-resolver.ts"),
-    "utf8",
-  );
-  expect(src).not.toContain("loop/projects/list");
-  expect(src).not.toContain("github.com");
-  expect(src).not.toContain("gitlab.com");
+test("daemon source contains no loop/projects/list and no hardcoded forge host table", async () => {
+  const srcRoot = join(import.meta.dir, "..", "src");
+  const collectTsFiles = async (root: string): Promise<string[]> => {
+    const entries = await readdir(root, { withFileTypes: true });
+    const out: string[] = [];
+    for (const entry of entries) {
+      const full = join(root, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...(await collectTsFiles(full)));
+      } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+
+  const files = await collectTsFiles(srcRoot);
+  expect(files.length).toBeGreaterThan(0);
+  for (const file of files) {
+    const rel = relative(srcRoot, file).replaceAll("\\", "/");
+    const src = await readFile(file, "utf8");
+    expect(src).not.toContain("loop/projects/list");
+    expect(src).not.toContain("gitlab.com");
+    if (rel !== "channel.ts") {
+      expect(src).not.toContain("github.com");
+    }
+  }
 });
 
 test("daemon exposes cycle-documents only when trusted repo matches or config fallback exists, without interrupting unmatched sessions", async () => {

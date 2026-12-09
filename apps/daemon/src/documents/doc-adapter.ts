@@ -102,7 +102,7 @@ export const documentStoreDocAdapter = (
             reason: "not_markdown",
           });
         }
-        const projectKey = target.projectKey ?? snap.projectKey;
+        const projectKey = snap.projectKey ?? target.projectKey;
         if (!projectKey) {
           throw new RpcError(INTERNAL_ERROR, "Document project key is not configured", {
             path: docPath,
