@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants, type Dirent, type Stats } from "node:fs";
 import * as fsp from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { FS_LIMITS, type FsEntry, type FsList, type FsRead } from "@cycle/protocol";
 import { INVALID_PARAMS, RESOURCE_NOT_FOUND, RpcError } from "./errors.ts";
 import { within } from "./trust-file.ts";
@@ -16,7 +16,6 @@ const IMAGES: Record<string, string> = {
 };
 const OUTSIDE_FOLDER = "That is outside the session's folder";
 const OUTSIDE_ARTIFACT = "That is outside the session's artifact directory";
-export const SIDECAR_SUFFIX = ".review.yaml";
 
 export const refused = (path: string, reason: string, msg: string) =>
   new RpcError(INVALID_PARAMS, msg, { path, reason });
@@ -246,39 +245,59 @@ export const withFileInside = async <T>(
   return withFileInRoot(root, segments, path, use);
 };
 
-export const confineDoc = async (cwd: string, path: string) => {
-  const segments = segmentsOf(path);
-  if (!path.toLowerCase().endsWith(".md"))
-    throw refused(path, "not_markdown", "That is not Markdown");
-  const { root } = await resolveRoot(cwd, path);
-  const { real } = await confineInRoot(root, segments, path);
-  const info = await fsp.lstat(real).catch(() => undefined);
-  if (!info) throw notFound(path);
-  if (!info.isFile()) throw refused(path, "not_a_file", "That is not a file");
-  return { root, real, sidecar: real + SIDECAR_SUFFIX };
+const assertNoSymlinkPrefix = async (
+  root: string,
+  segments: readonly string[],
+  path: string,
+): Promise<void> => {
+  let cur = root;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    const info = await fsp.lstat(cur).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === "ENOENT") return undefined;
+      throw refused(path, "unreadable", "It cannot be read");
+    });
+    if (!info) return;
+    if (info.isSymbolicLink()) throw refused(path, "outside", OUTSIDE_FOLDER);
+  }
 };
 
-export const readTextInside = (cwd: string, path: string, limit: number, tooLarge: string) =>
-  withFileInside(cwd, path, async (h, opened) => {
-    if (opened.size > limit) throw refused(path, tooLarge, "It is too large");
-    const bytes = await readAt(h, 0, opened.size);
-    try {
-      return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), bytes };
-    } catch {
-      throw refused(path, "not_markdown", "It is not text");
-    }
-  });
-
-export const writeSidecarInside = async (
+export const writeTextInside = async (
   cwd: string,
   path: string,
   content: string,
 ): Promise<void> => {
-  const { root, real, sidecar } = await confineDoc(cwd, path);
-  const dir = dirname(real);
-  const target = await fsp.lstat(sidecar).catch(() => undefined);
-  if (target && !target.isFile()) throw refused(path, "outside", OUTSIDE_FOLDER);
-  const temp = join(dir, `.${basename(sidecar)}.${randomUUID()}.tmp`);
+  const { root, segments } = await resolveRoot(cwd, path);
+  if (segments.length === 0) throw refused(path, "not_a_file", "That is not a file");
+  const dirSegs = segments.slice(0, -1);
+  const fileName = segments.at(-1) as string;
+  let cur = root;
+  for (const seg of dirSegs) {
+    cur = join(cur, seg);
+    let info = await fsp.lstat(cur).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === "ENOENT") return undefined;
+      throw refused(path, "unreadable", "It cannot be written");
+    });
+    if (!info) {
+      await fsp.mkdir(cur).catch((e: NodeJS.ErrnoException) => {
+        if (e.code !== "EEXIST") throw refused(path, "unreadable", "It cannot be written");
+      });
+      info = await fsp.lstat(cur).catch(() => {
+        throw refused(path, "unreadable", "It cannot be written");
+      });
+    }
+    if (info.isSymbolicLink() || !info.isDirectory())
+      throw refused(path, "outside", OUTSIDE_FOLDER);
+    const real = await fsp.realpath(cur).catch(() => undefined);
+    if (!real || !within(real, root)) throw refused(path, "outside", OUTSIDE_FOLDER);
+  }
+  const dir = await fsp.realpath(cur).catch(() => undefined);
+  if (!dir || !within(dir, root)) throw refused(path, "outside", OUTSIDE_FOLDER);
+  const full = join(dir, fileName);
+  const target = await fsp.lstat(full).catch(() => undefined);
+  if (target && (target.isSymbolicLink() || !target.isFile()))
+    throw refused(path, "outside", OUTSIDE_FOLDER);
+  const temp = join(dir, `.${fileName}.${randomUUID()}.tmp`);
   let handle: fsp.FileHandle | undefined;
   try {
     handle = await fsp.open(
@@ -291,11 +310,56 @@ export const writeSidecarInside = async (
     handle = undefined;
     const again = await fsp.realpath(dir).catch(() => undefined);
     if (again !== dir || !within(again, root)) throw refused(path, "outside", OUTSIDE_FOLDER);
-    await fsp.rename(temp, sidecar);
+    await fsp.rename(temp, full);
   } catch (e) {
     await handle?.close().catch(() => undefined);
     await fsp.unlink(temp).catch(() => undefined);
     throw e instanceof RpcError ? e : refused(path, "unreadable", "It cannot be written");
+  }
+};
+
+export const readTextInside = async (cwd: string, path: string, limit: number): Promise<string> => {
+  const { root, segments } = await resolveRoot(cwd, path);
+  await assertNoSymlinkPrefix(root, segments, path);
+  return withFileInRoot(root, segments, path, async (h, opened) => {
+    if (opened.size > limit) throw refused(path, "too_large", "It is too large");
+    const bytes = await readAt(h, 0, opened.size);
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      throw refused(path, "unreadable", "It is not text");
+    }
+  });
+};
+
+export const removeMaterializedInside = async (cwd: string, path: string): Promise<void> => {
+  let root: string;
+  let segments: string[];
+  try {
+    ({ root, segments } = await resolveRoot(cwd, path));
+  } catch {
+    return;
+  }
+  if (segments.length === 0) return;
+  try {
+    await assertNoSymlinkPrefix(root, segments, path);
+  } catch {
+    return;
+  }
+  const full = join(root, ...segments);
+  const info = await fsp.lstat(full).catch(() => undefined);
+  if (info?.isFile()) {
+    await fsp.unlink(full).catch(() => undefined);
+  }
+  for (let depth = segments.length - 1; depth >= 1; depth--) {
+    const dir = join(root, ...segments.slice(0, depth));
+    const dirInfo = await fsp.lstat(dir).catch(() => undefined);
+    if (!dirInfo || dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) break;
+    const removed = await fsp
+      .rmdir(dir)
+      .then(() => true)
+      .catch(() => false);
+    if (!removed) break;
   }
 };
 

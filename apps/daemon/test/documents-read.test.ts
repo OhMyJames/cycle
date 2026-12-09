@@ -319,3 +319,59 @@ test("readDocument rejects missing timestamps instead of inventing epoch, clamps
   );
   expect(err).toMatchObject({ reason: "unavailable" });
 });
+
+test("review companion files are hidden from documents/list, documents/read, and MCP document tools", async () => {
+  const { handleDocumentsMcp } = await import("../src/connectors/documents-mcp.ts");
+  const store = new InMemoryDocumentStore();
+  const main = await store.create({
+    sessionId: "sess-1",
+    projectKey: "PROJ-A",
+    path: "docs/plan.md",
+    title: "Plan",
+    content: "# Plan\n",
+  });
+  const companion = await store.create({
+    sessionId: "sess-1",
+    projectKey: "PROJ-A",
+    path: "docs/plan.md.review.yaml",
+    title: "plan.md.review.yaml",
+    content: "mrsf_version: '1.0'\ndocument: plan.md\ncomments: []\n",
+  });
+
+  const { read, list } = await start(store);
+  const listed = await list({ projectKey: "PROJ-A" });
+  expect(listed.documents.map((d) => d.documentId)).toEqual([main.documentId]);
+
+  const readCompanion = await rpcErrorOf(() => read({ documentId: companion.documentId }));
+  expect(readCompanion).toMatchObject({ code: -32002, reason: "not_found" });
+
+  const mcpCall = async (name: string, args: Record<string, unknown>) => {
+    const res = await handleDocumentsMcp(
+      { store },
+      "sess-1",
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      }),
+    );
+    return (await res.json()) as { result: { isError?: boolean; content: [{ text: string }] } };
+  };
+
+  const mcpRead = await mcpCall("read_document", { documentId: companion.documentId });
+  expect(mcpRead.result.isError).toBe(true);
+  expect(mcpRead.result.content[0].text).toContain("not found");
+
+  const mcpUpdate = await mcpCall("update_document", {
+    documentId: companion.documentId,
+    content: "tampered",
+    baseVersion: 1,
+  });
+  expect(mcpUpdate.result.isError).toBe(true);
+  expect(mcpUpdate.result.content[0].text).toContain("not found");
+});

@@ -4,7 +4,7 @@ import { type DocJob, META, type QueueEntry, type QueueReason } from "@cycle/pro
 import { asPrompt } from "./acp.ts";
 import { logUnavailable } from "./errors.ts";
 import { firstTitle } from "./first-title.ts";
-import { HISTORY_NOT_SAVED, type Session } from "./session.ts";
+import { type DocTurnBefore, HISTORY_NOT_SAVED, type Session } from "./session.ts";
 
 type Prompt = {
   prompt: ContentBlock[];
@@ -16,7 +16,7 @@ type Effects = {
   draining(): boolean;
   returnStale(s: Session): void;
   markPrompted(s: Session, title?: string): void;
-  docVersion(s: Session, path: string): Promise<string | undefined>;
+  prepareDoc(s: Session, job: DocJob): Promise<DocTurnBefore | undefined>;
   changed(): void;
   publish(s: Session): Promise<boolean>;
   steer(s: Session, prompt: ContentBlock[]): Promise<PromptResponse | undefined>;
@@ -118,7 +118,7 @@ export class TurnScheduler {
       job: doc,
       said: new Map<string, string>(),
       lastId: undefined,
-      before: this.fx.docVersion(s, doc.path),
+      before: this.fx.prepareDoc(s, doc),
     };
     let released = false;
     const claim = () => {

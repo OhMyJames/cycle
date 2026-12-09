@@ -10,7 +10,7 @@ import { cycleOn } from "../acp.ts";
 import type { Core } from "../daemon.ts";
 import { appVersionPath } from "../data-dir.ts";
 import { workspaceFile, workspaceStatus } from "../diff.ts";
-import { docPrompt, humanAuthor } from "../docs.ts";
+import { docPrompt, humanAuthor, materializedDocRelPath } from "../docs.ts";
 import { listDocuments, readDocument } from "../documents/methods.ts";
 import { environmentOf, scriptFor, shellVariables } from "../environment.ts";
 import * as err from "../errors.ts";
@@ -379,23 +379,93 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
   cycle(P.diffStatus, (p) => workspaceStatus(core.cwdOf(p.sessionId), trusted));
   cycle(P.diffFile, (p) => workspaceFile(core.cwdOf(p.sessionId), p.path, trusted));
 
-  cycle(P.docRead, (p) => core.docs.read(core.cwdOf(p.sessionId), p.path));
+  cycle(P.docRead, (p) => {
+    if (!("documentId" in p)) {
+      throw new err.RpcError(
+        err.INVALID_PARAMS,
+        "Repository sidecar annotations have been removed; use cloud documents",
+        { path: p.path, reason: "unsupported" },
+      );
+    }
+    const adapter = core.cloudDocAdapter(p.documentId, {
+      ...(p.version !== undefined ? { version: p.version } : {}),
+    });
+    return core.docs.readAdapter(adapter);
+  });
   cycle(P.documentsRead, (p) => readDocument(core.documentStore(), p));
   cycle(P.documentsList, (p) => listDocuments(core.documentStore(), p));
   cycle(P.docComment, async (p) => {
-    const s = await core.session(p.sessionId);
+    if (!("documentId" in p)) {
+      throw new err.RpcError(
+        err.INVALID_PARAMS,
+        "Repository sidecar annotations have been removed; use cloud documents",
+        { path: p.path, reason: "unsupported" },
+      );
+    }
+    const metaAdapter = core.cloudDocAdapter(
+      p.documentId,
+      p.sessionId !== undefined ? { sessionId: p.sessionId } : {},
+    );
+    const doc = await core.docs.readAdapter(metaAdapter);
+    let sessionId = p.sessionId;
+    if (sessionId === undefined) {
+      const snap = await core
+        .documentStore()
+        ?.read({ documentId: p.documentId })
+        .catch(() => undefined);
+      if (snap?.createdBySessionId && core.index.get(snap.createdBySessionId)) {
+        sessionId = snap.createdBySessionId;
+      }
+    }
+    if (sessionId === undefined) {
+      throw new err.RpcError(err.INVALID_PARAMS, "A session is required to run the comment", {
+        reason: "no_session",
+      });
+    }
+    const s = await core.session(sessionId);
     if (s.historyError !== undefined) throw err.logUnavailable(s.id, s.historyError);
     if ((s.busy() || core.draining()) && s.queue.length >= P.QUEUE_LIMIT)
       throw err.queueFull(s.id, P.QUEUE_LIMIT);
     const cwd = core.cwdOf(s.id);
-    const { commentId } = await core.docs.addThread(cwd, p.path, {
-      ...p,
-      author: await humanAuthor(cwd),
-    });
+    const author = await humanAuthor(cwd);
+    const adapter = core.cloudDocAdapter(p.documentId, { sessionId: s.id });
+    let commentId: string;
+    let threadId: string;
+    if (p.threadId !== undefined) {
+      ({ commentId } = await core.docs.replyAdapter(adapter, p.threadId, {
+        version: p.version,
+        text: p.text,
+        author,
+        intent: p.intent,
+        reopen: true,
+      }));
+      threadId = p.threadId;
+    } else {
+      ({ commentId } = await core.docs.addThreadAdapter(adapter, {
+        version: p.version,
+        anchor: p.anchor,
+        intent: p.intent,
+        text: p.text,
+        author,
+      }));
+      threadId = commentId;
+    }
+    const relPath = materializedDocRelPath(p.documentId, doc.path);
     try {
       await core.turns.submit(s, {
-        prompt: [{ type: "text", text: docPrompt(p) }],
-        doc: { path: p.path, commentId, intent: p.intent },
+        prompt: [
+          {
+            type: "text",
+            text: docPrompt({ path: relPath, anchor: p.anchor, intent: p.intent, text: p.text }),
+          },
+        ],
+        doc: {
+          documentId: p.documentId,
+          path: relPath,
+          commentId: threadId,
+          intent: p.intent,
+          version: p.version,
+        },
       });
     } catch (e) {
       if (typeof e === "object" && e !== null && core.turns.docFailures.has(e)) throw e;
@@ -405,13 +475,12 @@ export const facing = (core: Core, holder: { value?: ClientConn }): AgentApp => 
         resolve: false,
       };
       await core.docs
-        .reply(cwd, p.path, commentId, reply)
+        .replyAdapter(adapter, threadId, reply)
         .then(({ version }) =>
           core.clients.broadcast(P.DOC_CHANGED, {
-            sessionId: s.id,
-            path: p.path,
-            version,
-            comment: { commentId, outcome: "failed" },
+            documentId: p.documentId,
+            version: Number(version),
+            comment: { commentId: threadId, outcome: "failed" },
           }),
         )
         .catch(() => undefined);

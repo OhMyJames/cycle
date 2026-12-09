@@ -32,6 +32,8 @@ export const viewKey = (locationId: string, sessionId: string): string =>
   `${locationId}:${sessionId}`;
 export const docKey = (locationId: string, sessionId: string, path: string): string =>
   `${locationId}:${sessionId}:${path}`;
+export const storedDocKey = (locationId: string, documentId: string): string =>
+  `${locationId}:doc:${documentId}`;
 export const pluginsKey = (locationId: string, agentId: string): string =>
   `${locationId}\n${agentId}`;
 export const BLANK_KEY = "blank";
@@ -59,9 +61,13 @@ export type BlankConversation = {
   authRequired?: { agentId: string; agentName: string };
 };
 
-export type DocRequest =
-  | { n: number; source?: "file"; locationId: string; sessionId: string; path: string }
-  | { n: number; source: "stored"; locationId: string; documentId: string; version?: number };
+export type DocRequest = {
+  n: number;
+  source: "stored";
+  locationId: string;
+  documentId: string;
+  version?: number;
+};
 
 export type SessionView = {
   locationId: string;

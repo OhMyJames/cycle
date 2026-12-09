@@ -52,6 +52,25 @@ test("documentsPageViewState selects loading, data, empty, signed-out, and error
   expect(
     documentsPageViewState({
       accountState: "signed-in",
+      load: {
+        state: "ok",
+        documents: [
+          ...sampleDocs,
+          {
+            documentId: "doc-companion",
+            title: "release.md.review.yaml",
+            path: "docs/release.md.review.yaml",
+            latestVersion: 1,
+            updatedAt: "2026-12-08T10:05:00.000Z",
+          },
+        ],
+      },
+    }),
+  ).toEqual({ kind: "data", documents: sampleDocs });
+
+  expect(
+    documentsPageViewState({
+      accountState: "signed-in",
       load: { state: "ok", documents: [] },
     }),
   ).toEqual({ kind: "empty" });
@@ -116,7 +135,7 @@ test("project tabs include documents in keyboard order and only appear when a pr
   expect(up(docsView)).toBeUndefined();
 });
 
-test("stored document view renders Markdown safely without raw HTML, unsafe links, or comment UI", () => {
+test("stored document view renders Markdown safely without raw HTML or unsafe links, with annotation rail and version switcher", () => {
   const markdown = [
     "# Release Notes",
     "",
@@ -168,9 +187,9 @@ test("stored document view renders Markdown safely without raw HTML, unsafe link
   expect(html).toContain("<span>Bad JS</span>");
   expect(html).toContain("<span>Bad Data</span>");
 
-  // Stored document view hides comment affordances and renders version switcher.
-  expect(html).not.toContain('data-slot="doc-rail"');
-  expect(html).not.toContain('data-slot="doc-counts"');
+  // Stored document view renders annotation rail, counts, and version switcher.
+  expect(html).toContain('data-slot="doc-rail"');
+  expect(html).toContain('data-slot="doc-counts"');
   expect(html).toContain('data-slot="doc-version-switcher"');
   expect(html).toContain("v2");
 
