@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
@@ -9,12 +9,17 @@ import { CloudDocumentStore } from "../src/cloud-document-store.ts";
 import { loadConfig } from "../src/config.ts";
 import { DOCUMENTS_SERVER_NAME } from "../src/connectors/documents-mcp.ts";
 import {
+  type CloudProjectEntry,
+  DocumentProjectResolver,
+} from "../src/documents/project-resolver.ts";
+import {
   DEFAULT_DOCUMENT_MAX_BYTES,
   DocumentStoreError,
   type DocumentStoreErrorCode,
 } from "../src/documents/store.ts";
+import { gitEnv } from "../src/git.ts";
 import { Daemon } from "../src/index.ts";
-import { connectClient } from "./client.ts";
+import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 
 type FakeDocumentRecord = {
@@ -49,6 +54,8 @@ type RecordedRequest = {
 type FakeGatewayOptions = {
   token?: string;
   projectKey?: string;
+  projectKeys?: string[];
+  projects?: CloudProjectEntry[];
   basePath?: string;
   now?: () => Date;
   onRequest?: (req: Request, url: URL) => Response | undefined;
@@ -69,7 +76,16 @@ const json = (status: number, body: unknown): Response =>
 
 const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeGateway> => {
   const expectedToken = options.token ?? "cyc_gw_secret_token_do_not_leak";
-  const expectedProjectKey = options.projectKey ?? "cycle";
+  const allowedProjects = new Set<string>(
+    options.projectKeys ?? [
+      ...(options.projectKey !== undefined
+        ? [options.projectKey]
+        : options.projects === undefined
+          ? ["cycle"]
+          : []),
+      ...(options.projects?.map((p) => p.key) ?? []),
+    ],
+  );
   const basePath = (options.basePath ?? "").replace(/\/+$/, "");
   const tempDir = await mkdtemp(join(tmpdir(), "cycle-cloud-doc-test-"));
   const requests: RecordedRequest[] = [];
@@ -116,18 +132,23 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
       const routePath = stripBase(url.pathname);
       if (routePath === null) return json(404, { error: "not_found" });
 
+      if (routePath === "/v1/projects" && req.method === "GET" && options.projects !== undefined) {
+        return json(200, { projects: options.projects });
+      }
+
       const collectionMatch = /^\/v1\/projects\/([^/]+)\/documents$/.exec(routePath);
       if (collectionMatch && req.method === "GET") {
         const projectKey = decodeURIComponent(collectionMatch[1] ?? "");
-        if (projectKey !== expectedProjectKey) return json(404, { error: "not_found" });
+        if (!allowedProjects.has(projectKey)) return json(404, { error: "not_found" });
         const list = [...docs.values()]
+          .filter((e) => e.record.projectKey === projectKey)
           .map((e) => e.record)
           .sort((a, b) => a.path.localeCompare(b.path));
         return json(200, { documents: list });
       }
       if (collectionMatch && req.method === "POST") {
         const projectKey = decodeURIComponent(collectionMatch[1] ?? "");
-        if (projectKey !== expectedProjectKey) return json(404, { error: "not_found" });
+        if (!allowedProjects.has(projectKey)) return json(404, { error: "not_found" });
         const body = JSON.parse(bodyText) as {
           path: string;
           content: string;
@@ -171,9 +192,11 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
       if (itemMatch && req.method === "GET") {
         const projectKey = decodeURIComponent(itemMatch[1] ?? "");
         const documentId = decodeURIComponent(itemMatch[2] ?? "");
-        if (projectKey !== expectedProjectKey) return json(404, { error: "not_found" });
+        if (!allowedProjects.has(projectKey)) return json(404, { error: "not_found" });
         const entry = docs.get(documentId);
-        if (!entry) return json(404, { error: "not_found" });
+        if (!entry || entry.record.projectKey !== projectKey) {
+          return json(404, { error: "not_found" });
+        }
         const rawVer = url.searchParams.get("version");
         const targetVersion = rawVer === null ? entry.record.latestVersion : Number(rawVer);
         const found = entry.versions.find((v) => v.meta.version === targetVersion);
@@ -192,9 +215,11 @@ const startFakeGateway = async (options: FakeGatewayOptions = {}): Promise<FakeG
       if (versionsMatch) {
         const projectKey = decodeURIComponent(versionsMatch[1] ?? "");
         const documentId = decodeURIComponent(versionsMatch[2] ?? "");
-        if (projectKey !== expectedProjectKey) return json(404, { error: "not_found" });
+        if (!allowedProjects.has(projectKey)) return json(404, { error: "not_found" });
         const entry = docs.get(documentId);
-        if (!entry) return json(404, { error: "not_found" });
+        if (!entry || entry.record.projectKey !== projectKey) {
+          return json(404, { error: "not_found" });
+        }
 
         if (req.method === "GET") {
           return json(200, { versions: entry.versions.map((v) => v.meta) });
@@ -261,6 +286,23 @@ const captureError = async (run: () => Promise<unknown>): Promise<DocumentStoreE
 
 const errorCode = async (run: () => Promise<unknown>): Promise<DocumentStoreErrorCode> =>
   (await captureError(run)).code;
+
+const initGitRepoWithRemote = async (repoDir: string, remoteUrl?: string) => {
+  await mkdir(repoDir, { recursive: true });
+  const env = gitEnv();
+  const run = async (args: string[]) => {
+    const proc = Bun.spawn(["git", "-C", repoDir, ...args], {
+      stdout: "ignore",
+      stderr: "ignore",
+      env,
+    });
+    expect(await proc.exited).toBe(0);
+  };
+  await run(["init"]);
+  if (remoteUrl !== undefined) {
+    await run(["remote", "add", "origin", remoteUrl]);
+  }
+};
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -767,6 +809,311 @@ describe("CloudDocumentStore", () => {
       createdBySessionId: "sess-owner",
     });
   });
+
+  test("resolves project per session via projectResolver, beats fallback config, falls back on no match, and caches project list", async () => {
+    const token = "cyc_gw_resolver_token";
+    const projects: CloudProjectEntry[] = [
+      {
+        key: "proj.A",
+        name: "Project A",
+        repo: { forge: "github", url: "https://github.com/org/repo-a.git" },
+      },
+      {
+        key: "proj.B",
+        name: "Project B",
+        repo: { forge: "github", url: "https://github.com/org/repo-b.git" },
+      },
+    ];
+    const gw = await startFakeGateway({
+      token,
+      projectKey: "cfg.FALLBACK",
+      projects,
+    });
+    cleanups.push(gw.stop);
+
+    const repoA = join(gw.tempDir, "repo-a");
+    const repoB = join(gw.tempDir, "repo-b");
+    const repoOther = join(gw.tempDir, "repo-other");
+    await initGitRepoWithRemote(repoA, "https://github.com/org/repo-a.git");
+    await initGitRepoWithRemote(repoB, "git@github.com:org/repo-b.git");
+    await initGitRepoWithRemote(repoOther, "https://github.com/org/unmatched.git");
+
+    const resolver = new DocumentProjectResolver({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      fallbackProjectKey: "cfg.FALLBACK",
+      trusts: () => true,
+    });
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      projectResolver: resolver,
+    });
+
+    const docA = await store.create({
+      sessionId: "sess-a",
+      cwd: repoA,
+      title: "Doc A",
+      content: "body A v1",
+    });
+    const docB = await store.create({
+      sessionId: "sess-b",
+      cwd: repoB,
+      title: "Doc B",
+      content: "body B v1",
+    });
+    const docOther = await store.create({
+      sessionId: "sess-other",
+      cwd: repoOther,
+      title: "Doc Fallback",
+      content: "fallback v1",
+    });
+
+    await store.update({
+      sessionId: "sess-a",
+      cwd: repoA,
+      documentId: docA.documentId,
+      content: "body A v2",
+      baseVersion: 1,
+    });
+    const readA = await store.read({
+      sessionId: "sess-a",
+      cwd: repoA,
+      documentId: docA.documentId,
+    });
+    expect(readA.content).toBe("body A v2");
+
+    const readB = await store.read({
+      sessionId: "sess-b",
+      cwd: repoB,
+      documentId: docB.documentId,
+    });
+    expect(readB.content).toBe("body B v1");
+
+    const readOther = await store.read({
+      sessionId: "sess-other",
+      cwd: repoOther,
+      documentId: docOther.documentId,
+    });
+    expect(readOther.content).toBe("fallback v1");
+
+    const projectsReqs = gw.requests.filter(
+      (r) => r.method === "GET" && r.pathname === "/v1/projects",
+    );
+    expect(projectsReqs).toHaveLength(1);
+
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/proj.A/documents",
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.some(
+        (r) =>
+          r.method === "POST" &&
+          r.pathname === `/v1/projects/proj.A/documents/${docA.documentId}/versions`,
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/proj.B/documents",
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/cfg.FALLBACK/documents",
+      ),
+    ).toBe(true);
+
+    // listVersions for a created document uses its resolved project even without sessionId/cwd.
+    const versionsA = await store.listVersions(docA.documentId);
+    expect(versionsA.map((v) => v.version)).toEqual([1, 2]);
+  });
+
+  test("keeps resolved project stable within a session on update and read even if resolver later fails", async () => {
+    const token = "cyc_gw_stable_token";
+    let failRpc = false;
+    const gw = await startFakeGateway({
+      token,
+      projects: [
+        {
+          key: "proj.STABLE",
+          name: "Stable",
+          repo: { forge: "github", url: "https://github.com/org/stable.git" },
+        },
+      ],
+      onRequest: (_req, url) => {
+        if (failRpc && url.pathname === "/v1/projects") {
+          return json(503, { error: "unavailable" });
+        }
+        return undefined;
+      },
+    });
+    cleanups.push(gw.stop);
+
+    const repoDir = join(gw.tempDir, "stable-repo");
+    await initGitRepoWithRemote(repoDir, "https://github.com/org/stable.git");
+
+    const resolver = new DocumentProjectResolver({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      trusts: () => true,
+    });
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      projectResolver: resolver,
+    });
+
+    const v1 = await store.create({
+      sessionId: "sess-stable",
+      cwd: repoDir,
+      title: "Spec",
+      content: "v1",
+    });
+
+    // Simulate resolver cache invalidation + transient RPC outage mid-session.
+    failRpc = true;
+    resolver.clearCache();
+
+    const v2 = await store.update({
+      sessionId: "sess-stable",
+      cwd: repoDir,
+      documentId: v1.documentId,
+      content: "v2",
+      baseVersion: 1,
+    });
+    expect(v2.version).toBe(2);
+
+    const readBack = await store.read({
+      sessionId: "sess-stable",
+      cwd: repoDir,
+      documentId: v1.documentId,
+    });
+    expect(readBack.content).toBe("v2");
+  });
+
+  test("throws unavailable without calling documents API when resolver finds no match and no fallback exists", async () => {
+    const token = "cyc_gw_nomatch_token";
+    const gw = await startFakeGateway({
+      token,
+      projects: [
+        {
+          key: "proj.OTHER",
+          name: "Other",
+          repo: { forge: "github", url: "https://github.com/org/other.git" },
+        },
+      ],
+    });
+    cleanups.push(gw.stop);
+
+    const repoDir = join(gw.tempDir, "unmatched-repo");
+    await initGitRepoWithRemote(repoDir, "https://github.com/org/none.git");
+
+    const resolver = new DocumentProjectResolver({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      trusts: () => true,
+    });
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      projectResolver: resolver,
+    });
+
+    const err = await captureError(() =>
+      store.create({ sessionId: "sess-none", cwd: repoDir, title: "T", content: "c" }),
+    );
+    expect(err.code).toBe("unavailable");
+    expect(
+      gw.requests.filter((r) => r.method === "GET" && r.pathname === "/v1/projects"),
+    ).toHaveLength(1);
+    expect(gw.requests.filter((r) => r.pathname.includes("/documents"))).toHaveLength(0);
+  });
+
+  test("clearCache and forgetSession drop cached session and document project mappings", async () => {
+    const token = "cyc_gw_cache_clear_token";
+    let activeProject = "proj.A";
+    const gw = await startFakeGateway({
+      token,
+      projectKey: "proj.A",
+      projects: [
+        {
+          key: "proj.A",
+          name: "A",
+          repo: { forge: "github", url: "https://github.com/org/a.git" },
+        },
+        {
+          key: "proj.B",
+          name: "B",
+          repo: { forge: "github", url: "https://github.com/org/b.git" },
+        },
+        {
+          key: "proj.C",
+          name: "C",
+          repo: { forge: "github", url: "https://github.com/org/c.git" },
+        },
+      ],
+    });
+    cleanups.push(gw.stop);
+
+    const store = new CloudDocumentStore({
+      baseUrl: gw.baseUrl,
+      getToken: () => token,
+      projectResolver: {
+        resolve: async () => activeProject,
+      },
+    });
+
+    const doc1 = await store.create({
+      sessionId: "sess-1",
+      title: "First",
+      content: "v1",
+    });
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/proj.A/documents",
+      ),
+    ).toBe(true);
+
+    // Changing resolver output while session is cached still uses proj.A.
+    activeProject = "proj.B";
+    await store.create({
+      sessionId: "sess-1",
+      title: "Second",
+      content: "v1",
+    });
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/proj.B/documents",
+      ),
+    ).toBe(false);
+
+    // forgetSession drops the cached session mapping so next call resolves to proj.B.
+    store.forgetSession("sess-1");
+    await store.create({
+      sessionId: "sess-1",
+      title: "Third",
+      content: "v1",
+    });
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/proj.B/documents",
+      ),
+    ).toBe(true);
+
+    // clearCache drops both session and document project caches.
+    activeProject = "proj.C";
+    store.clearCache();
+    await store.listVersions(doc1.documentId).catch(() => undefined);
+    expect(
+      gw.requests.some(
+        (r) =>
+          r.method === "GET" &&
+          r.pathname === `/v1/projects/proj.C/documents/${doc1.documentId}/versions`,
+      ),
+    ).toBe(true);
+  });
 });
 
 type HttpMcpServer = {
@@ -1040,6 +1387,113 @@ describe("Daemon cloud document store registration", () => {
     expect(findDocsServer(fake2.log.news[0])).toBeDefined();
   });
 
+  test("routes session documents to repo-matched project over configured fallback and falls back for unmatched repos", async () => {
+    const token = "cyc_gw_daemon_repo_match_token";
+    const gw = await startFakeGateway({
+      token,
+      projectKey: "cfg.FALLBACK",
+      projects: [
+        {
+          key: "infra.CYC",
+          name: "Cycle",
+          repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+        },
+      ],
+    });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-repo-docs-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const matchedRepo = join(dataDir, "cycle-repo");
+    const unmatchedRepo = join(dataDir, "other-repo");
+    await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
+    await initGitRepoWithRemote(unmatchedRepo, "https://github.com/other/repo.git");
+
+    const fake = fakeAgent({}, { mcpHttp: true });
+    const daemon = await Daemon.start({
+      dataDir,
+      agents: [fake.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+    cleanups.push(() => daemon.close());
+
+    const c1 = await connectClient(daemon);
+    await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl: gw.baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+    await c1.agent.request(P.trustSet.name as `_${string}`, {
+      path: matchedRepo,
+      trusted: true,
+    });
+    await c1.agent.request(P.trustSet.name as `_${string}`, {
+      path: unmatchedRepo,
+      trusted: true,
+    });
+
+    await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+    const matchedDocsServer = findDocsServer(fake.log.news[0]) as HttpMcpServer;
+    expect(matchedDocsServer).toBeDefined();
+
+    const createdMatched = await callMcpTool(matchedDocsServer, "create_document", {
+      title: "Matched Plan",
+      content: "# Matched v1",
+    });
+    expect(createdMatched.isError).toBe(false);
+    const matchedDoc = JSON.parse(createdMatched.text) as { documentId: string; version: number };
+
+    const updatedMatched = await callMcpTool(matchedDocsServer, "update_document", {
+      documentId: matchedDoc.documentId,
+      content: "# Matched v2",
+      baseVersion: 1,
+    });
+    expect(updatedMatched.isError).toBe(false);
+
+    const readMatched = await callMcpTool(matchedDocsServer, "read_document", {
+      documentId: matchedDoc.documentId,
+    });
+    expect(readMatched.isError).toBe(false);
+    expect(JSON.parse(readMatched.text)).toEqual({
+      title: "Matched Plan",
+      version: 2,
+      content: "# Matched v2",
+    });
+
+    await c1.agent.request(methods.agent.session.new, { cwd: unmatchedRepo });
+    const fallbackDocsServer = findDocsServer(fake.log.news[1]) as HttpMcpServer;
+    expect(fallbackDocsServer).toBeDefined();
+
+    const createdFallback = await callMcpTool(fallbackDocsServer, "create_document", {
+      title: "Fallback Plan",
+      content: "# Fallback v1",
+    });
+    expect(createdFallback.isError).toBe(false);
+
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/infra.CYC/documents",
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.some(
+        (r) =>
+          r.method === "POST" &&
+          r.pathname === `/v1/projects/infra.CYC/documents/${matchedDoc.documentId}/versions`,
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.some(
+        (r) => r.method === "POST" && r.pathname === "/v1/projects/cfg.FALLBACK/documents",
+      ),
+    ).toBe(true);
+    expect(
+      gw.requests.filter((r) => r.method === "GET" && r.pathname === "/v1/projects"),
+    ).toHaveLength(1);
+  });
+
   test("list uses configured project key consistently, uses latest version timestamp for updatedAt, and cold-cache read returns real path in one round trip", async () => {
     let tick = Date.UTC(2026, 11, 8, 10, 0, 0);
     const gw = await startFakeGateway({
@@ -1149,5 +1603,456 @@ describe("Daemon cloud document store registration", () => {
         c.agent.request(P.documentsRead.name as `_${string}`, { documentId: "doc-1" }),
       ),
     ).toBe("unauthenticated");
+  });
+
+  test("repo-matched document remains readable via _cycle/documents/read after gateway cache clear and daemon restart", async () => {
+    const token = "cyc_gw_persist_doc_project_token";
+    const gw = await startFakeGateway({
+      token,
+      projects: [
+        {
+          key: "infra.CYC",
+          name: "Cycle",
+          repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+        },
+      ],
+    });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-persist-doc-proj-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const matchedRepo = join(dataDir, "cycle-repo");
+    await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
+
+    const fake1 = fakeAgent({}, { mcpHttp: true });
+    const daemon1 = await Daemon.start({
+      dataDir,
+      agents: [fake1.definition],
+    });
+
+    let matchedDocId: string;
+    try {
+      const c1 = await connectClient(daemon1);
+      await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+        baseUrl: gw.baseUrl,
+        token,
+        userId: "user-1",
+        label: "desktop",
+      });
+      await c1.agent.request(P.trustSet.name as `_${string}`, {
+        path: matchedRepo,
+        trusted: true,
+      });
+
+      await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+      const docsServer = findDocsServer(fake1.log.news[0]) as HttpMcpServer;
+      expect(docsServer).toBeDefined();
+
+      const created = await callMcpTool(docsServer, "create_document", {
+        title: "Persisted Plan",
+        content: "# Plan v1",
+      });
+      expect(created.isError).toBe(false);
+      matchedDocId = (JSON.parse(created.text) as { documentId: string }).documentId;
+
+      const updated = await callMcpTool(docsServer, "update_document", {
+        documentId: matchedDocId,
+        content: "# Plan v2",
+        baseVersion: 1,
+      });
+      expect(updated.isError).toBe(false);
+
+      // Trigger gateway.onChange -> cloudStore.clearCache() without restart.
+      await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+        baseUrl: gw.baseUrl,
+        token,
+        userId: "user-1",
+        label: "desktop-refreshed",
+      });
+
+      const afterClear = (await c1.agent.request(P.documentsRead.name as `_${string}`, {
+        documentId: matchedDocId,
+      })) as P.DocumentReadResult;
+      expect(afterClear.content).toBe("# Plan v2");
+      expect(afterClear.version).toBe(2);
+    } finally {
+      await daemon1.close();
+    }
+
+    // Restart daemon with no configured fallback projectKey: read still resolves infra.CYC from cycle.db.
+    const fake2 = fakeAgent({}, { mcpHttp: true });
+    const daemon2 = await Daemon.start({
+      dataDir,
+      agents: [fake2.definition],
+    });
+    try {
+      const c2 = await connectClient(daemon2);
+      const latest = (await c2.agent.request(P.documentsRead.name as `_${string}`, {
+        documentId: matchedDocId,
+      })) as P.DocumentReadResult;
+      expect(latest.content).toBe("# Plan v2");
+      expect(latest.version).toBe(2);
+      expect(latest.latestVersion).toBe(2);
+
+      const v1 = (await c2.agent.request(P.documentsRead.name as `_${string}`, {
+        documentId: matchedDocId,
+        version: 1,
+      })) as P.DocumentReadResult;
+      expect(v1.content).toBe("# Plan v1");
+      expect(v1.version).toBe(1);
+    } finally {
+      await daemon2.close();
+    }
+
+    // Restart daemon with a different configured fallback projectKey: persisted project still wins over fallback.
+    const fake3 = fakeAgent({}, { mcpHttp: true });
+    const daemon3 = await Daemon.start({
+      dataDir,
+      agents: [fake3.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+    cleanups.push(() => daemon3.close());
+
+    const c3 = await connectClient(daemon3);
+    const withFallback = (await c3.agent.request(P.documentsRead.name as `_${string}`, {
+      documentId: matchedDocId,
+    })) as P.DocumentReadResult;
+    expect(withFallback.content).toBe("# Plan v2");
+    expect(withFallback.version).toBe(2);
+  });
+
+  test("_cycle/documents/list serves repo-matched projects with or without config fallback and returns empty list for unknown projects", async () => {
+    const token = "cyc_gw_list_matched_proj_token";
+    const gw = await startFakeGateway({
+      token,
+      projectKey: "cfg.FALLBACK",
+      projects: [
+        {
+          key: "infra.CYC",
+          name: "Cycle",
+          repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+        },
+      ],
+    });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-list-matched-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const matchedRepo = join(dataDir, "cycle-repo");
+    await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
+
+    const fake1 = fakeAgent({}, { mcpHttp: true });
+    const daemon1 = await Daemon.start({
+      dataDir,
+      agents: [fake1.definition],
+    });
+
+    let matchedDocId: string;
+    try {
+      const c1 = await connectClient(daemon1);
+      await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+        baseUrl: gw.baseUrl,
+        token,
+        userId: "user-1",
+        label: "desktop",
+      });
+      await c1.agent.request(P.trustSet.name as `_${string}`, {
+        path: matchedRepo,
+        trusted: true,
+      });
+
+      await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+      const docsServer = findDocsServer(fake1.log.news[0]) as HttpMcpServer;
+      expect(docsServer).toBeDefined();
+
+      const created = await callMcpTool(docsServer, "create_document", {
+        title: "Listed Plan",
+        content: "# Listed v1",
+      });
+      expect(created.isError).toBe(false);
+      matchedDocId = (JSON.parse(created.text) as { documentId: string }).documentId;
+
+      const listedMatched = (await c1.agent.request(P.documentsList.name as `_${string}`, {
+        projectKey: "infra.CYC",
+      })) as P.DocumentListResult;
+      expect(listedMatched.documents.map((d) => d.documentId)).toEqual([matchedDocId]);
+
+      const listedUnknown = (await c1.agent.request(P.documentsList.name as `_${string}`, {
+        projectKey: "unknown.PROJ",
+      })) as P.DocumentListResult;
+      expect(listedUnknown).toEqual({ documents: [] });
+    } finally {
+      await daemon1.close();
+    }
+
+    // With a different configured fallback projectKey, both the repo-matched project and fallback are listable.
+    const fake2 = fakeAgent({}, { mcpHttp: true });
+    const daemon2 = await Daemon.start({
+      dataDir,
+      agents: [fake2.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+    cleanups.push(() => daemon2.close());
+
+    const c2 = await connectClient(daemon2);
+    const listedMatchedWithFallback = (await c2.agent.request(
+      P.documentsList.name as `_${string}`,
+      { projectKey: "infra.CYC" },
+    )) as P.DocumentListResult;
+    expect(listedMatchedWithFallback.documents.map((d) => d.documentId)).toEqual([matchedDocId]);
+
+    const listedFallback = (await c2.agent.request(P.documentsList.name as `_${string}`, {
+      projectKey: "cfg.FALLBACK",
+    })) as P.DocumentListResult;
+    expect(listedFallback).toEqual({ documents: [] });
+
+    const listedUnknownWithFallback = (await c2.agent.request(
+      P.documentsList.name as `_${string}`,
+      { projectKey: "unknown.PROJ" },
+    )) as P.DocumentListResult;
+    expect(listedUnknownWithFallback).toEqual({ documents: [] });
+
+    // Signed-in user with no config and no cloud projects gets empty list instead of unavailable.
+    const emptyGw = await startFakeGateway({ token, projects: [] });
+    cleanups.push(emptyGw.stop);
+    const emptyDir = await mkdtemp(join(tmpdir(), "cycle-daemon-list-empty-"));
+    cleanups.push(() => rm(emptyDir, { recursive: true, force: true }));
+    const emptyDaemon = await Daemon.start({
+      dataDir: emptyDir,
+      agents: [fakeAgent({}, { mcpHttp: true }).definition],
+    });
+    cleanups.push(() => emptyDaemon.close());
+    const cEmpty = await connectClient(emptyDaemon);
+    await cEmpty.agent.request(P.gatewaySet.name as `_${string}`, {
+      baseUrl: emptyGw.baseUrl,
+      token,
+      userId: "user-1",
+      label: "desktop",
+    });
+    const emptyRes = (await cEmpty.agent.request(P.documentsList.name as `_${string}`, {
+      projectKey: "any.PROJ",
+    })) as P.DocumentListResult;
+    expect(emptyRes).toEqual({ documents: [] });
+  });
+
+  test("session MCP read_document and update_document use persisted document project after cache clear or restart when /v1/projects status flips", async () => {
+    const token = "cyc_gw_mcp_doc_routing_token";
+    let failProjects = false;
+    const gw = await startFakeGateway({
+      token,
+      projectKey: "cfg.FALLBACK",
+      projects: [
+        {
+          key: "infra.CYC",
+          name: "Cycle",
+          repo: { forge: "github", url: "https://github.com/OhMyJames/cycle.git" },
+        },
+      ],
+      onRequest: (_req, url) => {
+        if (url.pathname === "/v1/projects" && failProjects) {
+          return json(503, { error: "unavailable" });
+        }
+        return undefined;
+      },
+    });
+    cleanups.push(gw.stop);
+
+    const dataDir = await mkdtemp(join(tmpdir(), "cycle-daemon-mcp-doc-routing-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const matchedRepo = join(dataDir, "cycle-repo");
+    await initGitRepoWithRemote(matchedRepo, "https://github.com/OhMyJames/cycle.git");
+
+    // 1) Forward scenario: create in repo-matched project (infra.CYC), then clearCache + /v1/projects fails with fallback configured.
+    const fake1 = fakeAgent({}, { mcpHttp: true });
+    const daemon1 = await Daemon.start({
+      dataDir,
+      agents: [fake1.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+
+    let matchedSessionId: string;
+    let matchedDocId: string;
+    try {
+      const c1 = await connectClient(daemon1);
+      await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+        baseUrl: gw.baseUrl,
+        token,
+        userId: "user-1",
+        label: "desktop",
+      });
+      await c1.agent.request(P.trustSet.name as `_${string}`, {
+        path: matchedRepo,
+        trusted: true,
+      });
+
+      const createdSess = await c1.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+      matchedSessionId = createdSess.sessionId;
+      const docsServer1 = findDocsServer(fake1.log.news[0]) as HttpMcpServer;
+      expect(docsServer1).toBeDefined();
+
+      const created = await callMcpTool(docsServer1, "create_document", {
+        title: "Repo Matched Doc",
+        content: "# v1 in infra.CYC",
+      });
+      expect(created.isError).toBe(false);
+      matchedDocId = (JSON.parse(created.text) as { documentId: string }).documentId;
+
+      // Clear in-memory caches via gatewaySet while /v1/projects is failing, then resume session so session cache binds to cfg.FALLBACK.
+      failProjects = true;
+      await c1.agent.request(P.gatewaySet.name as `_${string}`, {
+        baseUrl: gw.baseUrl,
+        token,
+        userId: "user-1",
+        label: "desktop-refreshed",
+      });
+
+      const readAfterClear = await callMcpTool(docsServer1, "read_document", {
+        documentId: matchedDocId,
+      });
+      expect(readAfterClear.isError).toBe(false);
+      expect(JSON.parse(readAfterClear.text)).toMatchObject({
+        version: 1,
+        content: "# v1 in infra.CYC",
+      });
+
+      const updatedAfterClear = await callMcpTool(docsServer1, "update_document", {
+        documentId: matchedDocId,
+        content: "# v2 after clear",
+        baseVersion: 1,
+      });
+      expect(updatedAfterClear.isError).toBe(false);
+      expect(JSON.parse(updatedAfterClear.text)).toMatchObject({
+        documentId: matchedDocId,
+        version: 2,
+      });
+    } finally {
+      await daemon1.close();
+    }
+
+    // Restart daemon while /loop/rpc is still failing and fallback config is set.
+    // Resuming the session pins the session to cfg.FALLBACK, yet MCP read/update on matchedDocId must still route to infra.CYC.
+    const fake2 = fakeAgent({}, { mcpHttp: true });
+    const daemon2 = await Daemon.start({
+      dataDir,
+      agents: [fake2.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+
+    let fallbackSessionId: string;
+    let fallbackDocId: string;
+    try {
+      const c2 = await connectClient(daemon2);
+      await c2.agent.request(methods.agent.session.resume, {
+        sessionId: matchedSessionId,
+        cwd: matchedRepo,
+      });
+      await c2.agent.request(methods.agent.session.prompt, {
+        sessionId: matchedSessionId,
+        prompt: [{ type: "text", text: "continue" }],
+      });
+      await until(() => fake2.log.resumes.length === 1, "matched session to resume on daemon2");
+      const resumedServer = findDocsServer(fake2.log.resumes[0]) as HttpMcpServer;
+      expect(resumedServer).toBeDefined();
+
+      const readAfterRestart = await callMcpTool(resumedServer, "read_document", {
+        documentId: matchedDocId,
+      });
+      expect(readAfterRestart.isError).toBe(false);
+      expect(JSON.parse(readAfterRestart.text)).toMatchObject({
+        version: 2,
+        content: "# v2 after clear",
+      });
+
+      const updatedAfterRestart = await callMcpTool(resumedServer, "update_document", {
+        documentId: matchedDocId,
+        content: "# v3 after restart",
+        baseVersion: 2,
+      });
+      expect(updatedAfterRestart.isError).toBe(false);
+      expect(JSON.parse(updatedAfterRestart.text)).toMatchObject({
+        documentId: matchedDocId,
+        version: 3,
+      });
+
+      // 2) Reverse scenario: while /loop/rpc is failing, create a doc in cfg.FALLBACK.
+      const fallbackSess = await c2.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+      fallbackSessionId = fallbackSess.sessionId;
+      const fallbackServer = findDocsServer(fake2.log.news[0]) as HttpMcpServer;
+      expect(fallbackServer).toBeDefined();
+
+      const createdFallback = await callMcpTool(fallbackServer, "create_document", {
+        title: "Fallback Doc",
+        content: "# v1 in cfg.FALLBACK",
+      });
+      expect(createdFallback.isError).toBe(false);
+      fallbackDocId = (JSON.parse(createdFallback.text) as { documentId: string }).documentId;
+    } finally {
+      await daemon2.close();
+    }
+
+    // Restart daemon after /loop/rpc recovers: resuming fallbackSessionId pins the session to infra.CYC,
+    // yet MCP read/update on fallbackDocId must still route to cfg.FALLBACK.
+    failProjects = false;
+    const fake3 = fakeAgent({}, { mcpHttp: true });
+    const daemon3 = await Daemon.start({
+      dataDir,
+      agents: [fake3.definition],
+      documentProjectKey: "cfg.FALLBACK",
+    });
+    cleanups.push(() => daemon3.close());
+
+    const c3 = await connectClient(daemon3);
+    await c3.agent.request(methods.agent.session.resume, {
+      sessionId: fallbackSessionId,
+      cwd: matchedRepo,
+    });
+    await c3.agent.request(methods.agent.session.prompt, {
+      sessionId: fallbackSessionId,
+      prompt: [{ type: "text", text: "continue after recovery" }],
+    });
+    await until(() => fake3.log.resumes.length === 1, "fallback session to resume on daemon3");
+    const recoveredServer = findDocsServer(fake3.log.resumes[0]) as HttpMcpServer;
+    expect(recoveredServer).toBeDefined();
+
+    const readFallback = await callMcpTool(recoveredServer, "read_document", {
+      documentId: fallbackDocId,
+    });
+    expect(readFallback.isError).toBe(false);
+    expect(JSON.parse(readFallback.text)).toMatchObject({
+      version: 1,
+      content: "# v1 in cfg.FALLBACK",
+    });
+
+    const updatedFallback = await callMcpTool(recoveredServer, "update_document", {
+      documentId: fallbackDocId,
+      content: "# v2 in cfg.FALLBACK after recovery",
+      baseVersion: 1,
+    });
+    expect(updatedFallback.isError).toBe(false);
+    expect(JSON.parse(updatedFallback.text)).toMatchObject({
+      documentId: fallbackDocId,
+      version: 2,
+    });
+
+    // Session ownership is still enforced across sessions even when documentId is persisted.
+    const otherSess = await c3.agent.request(methods.agent.session.new, { cwd: matchedRepo });
+    expect(otherSess.sessionId).not.toBe(fallbackSessionId);
+    const otherServer = findDocsServer(fake3.log.news[0]) as HttpMcpServer;
+    expect(otherServer).toBeDefined();
+    const deniedRead = await callMcpTool(otherServer, "read_document", {
+      documentId: fallbackDocId,
+    });
+    expect(deniedRead.isError).toBe(true);
+    expect(deniedRead.text).toContain("another session");
+    const deniedUpdate = await callMcpTool(otherServer, "update_document", {
+      documentId: fallbackDocId,
+      content: "# hijacked",
+      baseVersion: 2,
+    });
+    expect(deniedUpdate.isError).toBe(true);
+    expect(deniedUpdate.text).toContain("another session");
   });
 });

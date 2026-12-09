@@ -15,6 +15,7 @@ export * from "./connectors/store.ts";
 export * from "./daemon.ts";
 export * from "./data-dir.ts";
 export * from "./db.ts";
+export * from "./documents/project-resolver.ts";
 export * from "./errors.ts";
 export * from "./executor-client.ts";
 export * from "./executor-repos.ts";

@@ -10,13 +10,14 @@ import * as settings from "./agent-settings.ts";
 import { AgentStandby } from "./agent-standby.ts";
 import { type HostExtensionBundle, hostExtensions } from "./builtin-plugins.ts";
 import { Clients } from "./clients.ts";
-import { CloudDocumentStore } from "./cloud-document-store.ts";
+import { CloudDocumentStore, type DocumentProjectEntry } from "./cloud-document-store.ts";
 import * as cfg from "./config.ts";
 import { ConnectorService } from "./connectors/service.ts";
 import { blobsDir } from "./data-dir.ts";
 import { AgentDefaults, CycleDb, commandsKey, isCommandsData, SqliteLogStore } from "./db.ts";
 import { Docs } from "./docs.ts";
 import { documentStoreDocAdapter, isDocVersionConflict } from "./documents/doc-adapter.ts";
+import { DocumentProjectResolver } from "./documents/project-resolver.ts";
 import type { DocumentStore } from "./documents/store.ts";
 import { commandVariables } from "./environment.ts";
 import * as err from "./errors.ts";
@@ -137,8 +138,8 @@ export class Daemon {
   readonly #docs = new Docs();
   readonly #modelProviders: ModelProviders;
   readonly #gateway: GatewayCredentialStore;
+  readonly #cloudDocs: CloudDocumentStore | undefined;
   #documentStore: DocumentStore | undefined;
-  readonly #documentProjectKey: string | undefined;
   readonly #docFinishes = new Map<string, Promise<void>>();
   readonly #unsubGatewayDocs: (() => void) | undefined;
   readonly #connectors: ConnectorService;
@@ -234,7 +235,6 @@ export class Daemon {
     );
     this.#modelProviders = modelProviders;
     this.#gateway = gateway;
-    this.#documentProjectKey = opts.documentProjectKey;
     if (opts.executor !== true) {
       if (opts.documentStore) {
         this.#documentStore = opts.documentStore;
@@ -243,21 +243,114 @@ export class Daemon {
           onChange: (ev) => this.#onDocumentChanged(ev),
         });
       } else {
-        const cloudStore = new CloudDocumentStore({
-          baseUrl: () => this.#gateway.readCredential().then((c) => c?.baseUrl),
-          getToken: () => this.#gateway.readCredential().then((c) => c?.token),
-          ...(opts.documentProjectKey ? { projectKey: opts.documentProjectKey } : {}),
+        const getBaseUrl = () => this.#gateway.readCredential().then((c) => c?.baseUrl);
+        const getToken = () => this.#gateway.readCredential().then((c) => c?.token);
+        const fallbackProjectKey = opts.documentProjectKey?.trim() || undefined;
+        const projectResolver = new DocumentProjectResolver({
+          baseUrl: getBaseUrl,
+          getToken,
+          now: this.#now,
+          timeoutMs: 800,
+          trusts: (repo) => this.#trust.of(repo).trusted === true,
+          ...(fallbackProjectKey ? { fallbackProjectKey } : {}),
         });
+        const DOCUMENT_PROJECTS_NS = "document_projects";
+        const cloudStore = new CloudDocumentStore({
+          baseUrl: getBaseUrl,
+          getToken,
+          projectResolver,
+          resolveSessionCwd: (sessionId) => this.#index.get(sessionId)?.cwd,
+          documentProjects: {
+            get: (documentId) => {
+              if (this.#db.isClosed) return undefined;
+              const raw = this.#db.hostGet(DOCUMENT_PROJECTS_NS, documentId)?.valueJson;
+              if (!raw) return undefined;
+              try {
+                const parsed = JSON.parse(raw) as unknown;
+                return typeof parsed === "string" && parsed.trim().length > 0
+                  ? parsed.trim()
+                  : undefined;
+              } catch {
+                return undefined;
+              }
+            },
+            set: (documentId, projectKey) => {
+              if (this.#db.isClosed) return;
+              this.#db.hostSet(
+                DOCUMENT_PROJECTS_NS,
+                documentId,
+                JSON.stringify(projectKey),
+                this.#now(),
+              );
+            },
+            delete: (documentId) => {
+              if (this.#db.isClosed) return;
+              this.#db.hostDelete(DOCUMENT_PROJECTS_NS, documentId);
+            },
+            list: () => {
+              if (this.#db.isClosed) return [];
+              const entries: DocumentProjectEntry[] = [];
+              for (const row of this.#db.hostList(DOCUMENT_PROJECTS_NS)) {
+                try {
+                  const parsed = JSON.parse(row.valueJson) as unknown;
+                  if (typeof parsed === "string" && parsed.trim().length > 0) {
+                    entries.push({
+                      documentId: row.key,
+                      projectKey: parsed.trim(),
+                      updatedAt: row.updatedAt,
+                    });
+                  }
+                } catch {}
+              }
+              return entries;
+            },
+            clear: () => {
+              if (this.#db.isClosed) return;
+              for (const row of this.#db.hostList(DOCUMENT_PROJECTS_NS)) {
+                this.#db.hostDelete(DOCUMENT_PROJECTS_NS, row.key);
+              }
+            },
+          },
+        });
+        this.#cloudDocs = cloudStore;
         const cloudHost: Parameters<ConnectorService["useDocuments"]>[0] = {
           store: cloudStore,
           onChange: (ev) => this.#onDocumentChanged(ev),
+          canExposeFallback: fallbackProjectKey !== undefined,
+          canExpose: async (sessionId, cwd) => {
+            const outcome = await cloudStore.resolveOutcomeForSession(sessionId, cwd);
+            if (outcome.status === "resolved") return true;
+            const fields = {
+              session: sessionId,
+              reason: outcome.reason,
+              ...(outcome.conflicts && outcome.conflicts.length > 0
+                ? { conflicts: outcome.conflicts.join(", ") }
+                : {}),
+            };
+            if (outcome.conflicts && outcome.conflicts.length > 0) {
+              this.#log.warn("documents_unavailable", fields);
+            } else {
+              this.#log.info("documents_unavailable", fields);
+            }
+            return false;
+          },
         };
+        const gatewayScope = (cred: StoredGatewayCredential | undefined): string | undefined =>
+          cred ? `${cred.baseUrl}\0${cred.userId ?? ""}` : undefined;
+        let lastGatewayScope = gatewayScope(initialGatewayCredential);
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
-          this.#documentStore = opts.documentProjectKey ? cloudStore : undefined;
+          this.#documentStore = cred || opts.documentProjectKey ? cloudStore : undefined;
           connectors.useDocuments(cred ? cloudHost : undefined);
         };
         syncCloudDocs(initialGatewayCredential);
-        this.#unsubGatewayDocs = gateway.onChange((_ev, next) => syncCloudDocs(next));
+        this.#unsubGatewayDocs = gateway.onChange((_ev, next) => {
+          const nextScope = gatewayScope(next);
+          const clearPersisted = !next || nextScope !== lastGatewayScope;
+          lastGatewayScope = nextScope;
+          projectResolver.clearCache();
+          cloudStore.clearCache({ clearPersisted });
+          syncCloudDocs(next);
+        });
       }
     }
     modelProviders.onChange(() => this.#clients.broadcast(P.NOTIFICATIONS.providersChanged, {}));
@@ -597,6 +690,7 @@ export class Daemon {
       await s.log.close();
     }
     this.#sessions.clear();
+    this.#cloudDocs?.clearCache();
     this.#connectors.close();
     await Promise.all([
       this.#modelProviders.close(),
@@ -915,6 +1009,7 @@ export class Daemon {
     } catch (e) {
       s.link = undefined;
       this.#connectors.release(s.id);
+      this.#cloudDocs?.forgetSession(s.id);
       link.kill();
       throw e;
     }
@@ -1769,7 +1864,6 @@ export class Daemon {
       documentId,
       ...(opts.version !== undefined ? { version: opts.version } : {}),
       ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-      ...(this.#documentProjectKey !== undefined ? { projectKey: this.#documentProjectKey } : {}),
     });
   }
 
@@ -2085,6 +2179,7 @@ export class Daemon {
     else this.#log.info("agent_closed", info);
     s.link = undefined;
     this.#connectors.release(s.id);
+    this.#cloudDocs?.forgetSession(s.id);
     this.#abortPending(s);
     void this.#write(s, { kind: "meta", data: { event: "agent_exited" } });
     s.endSubagents();

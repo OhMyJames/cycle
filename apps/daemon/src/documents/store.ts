@@ -27,6 +27,7 @@ export type CreateDocumentInput = {
   sessionId: string;
   title: string;
   content: string;
+  cwd?: string;
   projectKey?: string;
   path?: string;
 };
@@ -36,12 +37,14 @@ export type UpdateDocumentInput = {
   documentId: string;
   content: string;
   baseVersion: number;
+  cwd?: string;
 };
 
 export type ReadDocumentInput = {
   sessionId?: string;
   documentId: string;
   version?: number;
+  cwd?: string;
 };
 
 export type DocumentSummary = {
