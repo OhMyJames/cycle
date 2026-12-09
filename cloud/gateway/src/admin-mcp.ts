@@ -2,6 +2,8 @@ import { z } from "zod";
 import { type Authenticator, requireAuth } from "./auth.ts";
 import * as H from "./http.ts";
 import * as LC from "./loop-control.ts";
+import { scrub } from "./models/compat.ts";
+import type { BrokerFetch } from "./oidc-broker.ts";
 import type * as T from "./store/types.ts";
 import { EXECUTOR_TOKEN_SCOPE, generateGatewayToken } from "./tokens.ts";
 
@@ -49,6 +51,124 @@ const TOOLS = (Object.keys(DEFS) as Name[]).map((n) => ({
   description: DEFS[n][1],
   inputSchema: toSchema(n),
 }));
+const MEMBER_TOOL_NAMES = new Set<Name>(["create_project", "update_project", "delete_project"]);
+const MEMBER_TOOLS = TOOLS.filter((t) => MEMBER_TOOL_NAMES.has(t.name));
+const ITSAPLAN_VERIFY_TIMEOUT_MS = 15_000;
+const parseMcpMessage = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {}
+  for (const event of text.split(/\r?\n\r?\n/)) {
+    const data = event
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("data:"))
+      .map((l) => l.slice(5).trim())
+      .join("\n");
+    if (!data) continue;
+    try {
+      const msg: unknown = JSON.parse(data);
+      if (H.isRecord(msg) && msg.id === 1) return msg;
+    } catch {}
+  }
+  return null;
+};
+const matchesProjectKey = (data: Record<string, unknown>, requested: string): boolean => {
+  const key = typeof data.key === "string" ? data.key : undefined;
+  const ref = typeof data.ref === "string" ? data.ref : undefined;
+  if (ref === requested || key === requested) return true;
+  const dot = requested.indexOf(".");
+  if (dot === -1) return false;
+  const [team, shortKey] = [requested.slice(0, dot), requested.slice(dot + 1)];
+  const teamSlug =
+    typeof data.teamSlug === "string"
+      ? data.teamSlug
+      : H.isRecord(data.team) && typeof data.team.slug === "string"
+        ? data.team.slug
+        : undefined;
+  return key === shortKey && teamSlug === team;
+};
+const normalizePlanUrl = (raw: string): string | null => {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    if (u.username || u.password || u.search || u.hash) return null;
+    return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return null;
+  }
+};
+async function verifyItsaplanOwner(opts: {
+  key: string;
+  planKey: string;
+  planUrl: string;
+  fetchFn: BrokerFetch;
+}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const { key, planKey, planUrl, fetchFn } = opts;
+  if (!normalizePlanUrl(planUrl)) return { ok: false, reason: "invalid planUrl" };
+  let res: Response;
+  try {
+    res = await fetchFn(planUrl, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(ITSAPLAN_VERIFY_TIMEOUT_MS),
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${planKey}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_project", arguments: { projectKey: key } },
+      }),
+    });
+  } catch {
+    return { ok: false, reason: "failed to verify itsaplan project ownership" };
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
+    return {
+      ok: false,
+      reason: `itsaplan rejected the credential or request (HTTP ${res.status})`,
+    };
+  }
+  let bodyText: string;
+  try {
+    bodyText = await res.text();
+  } catch {
+    return { ok: false, reason: "failed to read itsaplan response" };
+  }
+  const msg = parseMcpMessage(bodyText);
+  if (!H.isRecord(msg)) return { ok: false, reason: "unexpected response from itsaplan" };
+  if (msg.error !== undefined)
+    return { ok: false, reason: "itsaplan rejected get_project request" };
+  const result = H.isRecord(msg.result) ? msg.result : null;
+  const content = result && Array.isArray(result.content) ? result.content : [];
+  const first = content[0];
+  const text = H.isRecord(first) && typeof first.text === "string" ? first.text : "";
+  if (result?.isError === true) return { ok: false, reason: "itsaplan get_project failed" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: "unexpected get_project response from itsaplan" };
+  }
+  if (!H.isRecord(parsed))
+    return { ok: false, reason: "unexpected get_project response from itsaplan" };
+  if (parsed.ok === false) return { ok: false, reason: "itsaplan get_project failed" };
+  const data = H.isRecord(parsed.data) ? parsed.data : parsed;
+  if (!matchesProjectKey(data, key))
+    return { ok: false, reason: `itsaplan returned a different project than ${key}` };
+  const role =
+    H.isRecord(data.viewer) && typeof data.viewer.role === "string" ? data.viewer.role : null;
+  if (role !== "owner")
+    return {
+      ok: false,
+      reason: `only the itsaplan project owner can manage a Cycle Project for ${key}`,
+    };
+  return { ok: true };
+}
 const tokMeta = ({ tokenHash: _h, ...r }: T.GatewayTokenRecord) => r;
 const LAST_ADM = "refused: this would leave the gateway without an active admin";
 const guardMsg = (g: T.GuardError, id: string) =>
@@ -69,9 +189,26 @@ type LiveExec = { tokenId: number; connectedAt: string; queued?: boolean };
 type LoopK = "projectsChanged" | "runningProjects" | "degradedProjects";
 type Mcp0 = { store: T.GatewayStore; auth: Authenticator; loop?: Pick<LC.LoopControlPlane, LoopK> };
 type Mcp1 = { listConnectedExecutors?: () => readonly LiveExec[]; onMutate?: () => void };
-type McpDeps = Mcp0 & Mcp1 & { listDegradedProjects?: () => readonly LC.DegradedProject[] };
+type McpDeps = Mcp0 &
+  Mcp1 & {
+    listDegradedProjects?: () => readonly LC.DegradedProject[];
+    fetch?: BrokerFetch;
+    planUrl?: string;
+  };
 export function createAdminMcp(deps: McpDeps): AdminMcp {
-  const { store, auth } = deps;
+  const {
+    store,
+    auth,
+    fetch: fetchFn = fetch,
+    planUrl: trustedPlanUrl = LC.DEFAULT_PLAN_URL,
+  } = deps;
+  const trustedPlanNorm = normalizePlanUrl(trustedPlanUrl);
+  const checkMemberPlanUrl = (raw: string | undefined): string | null => {
+    if (raw === undefined) return null;
+    return trustedPlanNorm && normalizePlanUrl(raw) === trustedPlanNorm
+      ? null
+      : "non-admin users can only use the gateway itsaplan URL";
+  };
   const ok = (result: unknown): Out => ({ result });
   const fail = (error: string): Out => ({ result: { error }, isError: true });
   let notifyProj: string | undefined;
@@ -108,7 +245,7 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
   };
   const saveProj = (
     k: string,
-    act: string,
+    actor: T.User,
     inp: T.ProjectInput,
     isNew: boolean,
     m: Record<string, unknown>,
@@ -116,17 +253,31 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
     try {
       LC.configFileOf(inp);
     } catch (e) {
-      return fail(H.errMsg(e));
+      return fail(scrub(H.errMsg(e), [inp.planKey, inp.repo.token]));
     }
     const autoMerge = (inp.settings as { repo?: { autoMerge?: unknown } } | null)?.repo?.autoMerge;
     if (isNew && inp.repo.forge === "gitlab" && typeof autoMerge !== "boolean")
       return fail(
         "settings.repo.autoMerge is required for a GitLab Project: false leaves each merge to a person, true lets the Loop merge",
       );
-    const r = isNew ? store.createProject(inp) : store.updateProject(inp);
+    const isAdmin = actor.role === "admin";
+    const r = isNew
+      ? store.createProject(inp)
+      : isAdmin
+        ? store.updateProject(inp)
+        : store.updateProjectByCreator(inp, actor.id);
+    if (r === "forbidden")
+      return fail(`forbidden: only the creator or an admin can update project ${k}`);
     if (typeof r === "string")
       return fail(`project ${k} ${r === "exists" ? "already exists" : "not found"}`);
-    audit(act, isNew ? "project.created" : "project.updated", "project", k, m);
+    const action = isNew
+      ? isAdmin
+        ? "project.created"
+        : "project.create_by_owner"
+      : isAdmin
+        ? "project.updated"
+        : "project.update_by_owner";
+    audit(actor.id, action, "project", k, m);
     notifyProj = k;
     return ok(viewProjs([r], k)[0]);
   };
@@ -145,7 +296,7 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
     audit(actor, action, "project", a.key, { userId: a.userId });
     return ok({ key: a.key, userId: a.userId, member: add });
   };
-  const run: { [K in Name]: (a: Args<K>, actor: string) => Out } = {
+  const run: { [K in Name]: (a: Args<K>, actor: T.User) => Out } = {
     list_users: (a) => {
       const f = { ...(a.status ? { status: a.status } : {}), ...(a.q ? { q: a.q } : {}) };
       return ok({ users: store.listUsers(f).map(({ updatedAt: _u, ...u }) => u) });
@@ -154,13 +305,13 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
       const r = store.setUserStatus(a.userId, a.status);
       if (typeof r === "string") return fail(guardMsg(r, a.userId));
       const c = { revokedSessions: r.revokedSessions, revokedTokens: r.revokedTokens };
-      audit(actor, "user.status_set", "user", a.userId, { status: a.status, ...c });
+      audit(actor.id, "user.status_set", "user", a.userId, { status: a.status, ...c });
       return ok({ id: r.user.id, status: r.user.status, ...c });
     },
     set_user_role: (a, actor) => {
       const r = store.setUserRole(a.userId, a.role);
       if (typeof r === "string") return fail(guardMsg(r, a.userId));
-      audit(actor, "user.role_set", "user", a.userId, { role: a.role });
+      audit(actor.id, "user.role_set", "user", a.userId, { role: a.role });
       return ok({ id: r.id, role: r.role });
     },
     list_tokens: (a) => {
@@ -173,7 +324,7 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
       if (!store.revokeGatewayToken(a.tokenId))
         return fail(`token ${a.tokenId} not found or already revoked`);
       const m = { byAdmin: true, ownerUserId: prev?.userId ?? null };
-      audit(actor, "token.revoked", "gateway_token", String(a.tokenId), m);
+      audit(actor.id, "token.revoked", "gateway_token", String(a.tokenId), m);
       return ok({ tokenId: a.tokenId, revoked: true });
     },
     revoke_user_tokens: (a, actor) => {
@@ -183,7 +334,7 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
         store.revokeUserSessions(a.userId),
       ];
       const c = { revokedTokens: rt, revokedSessions: rs };
-      audit(actor, "user.tokens_revoked", "user", a.userId, c);
+      audit(actor.id, "user.tokens_revoked", "user", a.userId, c);
       return ok({ userId: a.userId, ...c });
     },
     list_audit_logs: (a) => {
@@ -193,10 +344,10 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
     },
     mint_executor_token: (a, actor) => {
       const [token, scopes] = [generateGatewayToken(), [EXECUTOR_TOKEN_SCOPE]];
-      const inp = { userId: actor, label: a.label, tokenHash: H.sha256Hex(token), scopes };
+      const inp = { userId: actor.id, label: a.label, tokenHash: H.sha256Hex(token), scopes };
       const m = store.mintGatewayTokenReplacingLabel(inp);
       const meta = { label: m.token.label, scopes, replaced: m.revokedCount };
-      audit(actor, "token.executor_minted", "gateway_token", String(m.token.id), meta);
+      audit(actor.id, "token.executor_minted", "gateway_token", String(m.token.id), meta);
       const { id, label, createdAt } = m.token;
       return ok({ id, label, token, scopes, createdAt, replaced: m.revokedCount });
     },
@@ -219,10 +370,14 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
     },
     list_projects: () => ok({ projects: viewProjs(store.listProjects()) }),
     create_project: (a, actor) =>
-      saveProj(a.key, actor, buildProj(a), true, { forge: a.repo.forge }),
+      saveProj(a.key, actor, { ...buildProj(a), createdByUserId: actor.id }, true, {
+        forge: a.repo.forge,
+      }),
     update_project: (a, actor) => {
       const cur = store.getProject(a.key);
       if (!cur) return fail(`project ${a.key} not found`);
+      if (actor.role !== "admin" && cur.createdByUserId !== actor.id)
+        return fail(`forbidden: only the creator or an admin can update project ${a.key}`);
       const top = (["name", "planKey", "planUrl", "settings"] as const).filter(
         (k) => a[k] !== undefined,
       );
@@ -230,26 +385,71 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
       return saveProj(a.key, actor, buildProj(a, cur), false, { changed });
     },
     delete_project: (a, actor) => {
-      if (!store.deleteProject(a.key)) return fail(`project ${a.key} not found`);
-      audit(actor, "project.deleted", "project", a.key);
+      if (actor.role === "admin") {
+        if (!store.deleteProject(a.key)) return fail(`project ${a.key} not found`);
+        audit(actor.id, "project.deleted", "project", a.key);
+      } else {
+        const r = store.deleteProjectByCreator(a.key, actor.id);
+        if (r === "not_found") return fail(`project ${a.key} not found`);
+        if (r === "forbidden")
+          return fail(`forbidden: only the creator or an admin can delete project ${a.key}`);
+        audit(actor.id, "project.delete_by_owner", "project", a.key);
+      }
       notifyProj = a.key;
       return ok({ key: a.key, deleted: true });
     },
-    add_project_member: (a, actor) => memOp(a, actor, true),
-    remove_project_member: (a, actor) => memOp(a, actor, false),
+    add_project_member: (a, actor) => memOp(a, actor.id, true),
+    remove_project_member: (a, actor) => memOp(a, actor.id, false),
   };
-  const callTool = (params: unknown, actor: string) => {
+  const runMemberCreate = async (a: Args<"create_project">, actor: T.User): Promise<Out> => {
+    const urlErr = checkMemberPlanUrl(a.planUrl);
+    if (urlErr) return fail(urlErr);
+    const check = await verifyItsaplanOwner({
+      key: a.key,
+      planKey: a.planKey,
+      planUrl: trustedPlanUrl,
+      fetchFn,
+    });
+    return check.ok
+      ? store.transaction(() => run.create_project({ ...a, planUrl: trustedPlanUrl }, actor))
+      : fail(check.reason);
+  };
+  const runMemberUpdate = async (a: Args<"update_project">, actor: T.User): Promise<Out> => {
+    const cur = store.getProject(a.key);
+    if (!cur) return fail(`project ${a.key} not found`);
+    if (cur.createdByUserId !== actor.id)
+      return fail(`forbidden: only the creator or an admin can update project ${a.key}`);
+    const urlErr = checkMemberPlanUrl(a.planUrl);
+    if (urlErr) return fail(urlErr);
+    const check = await verifyItsaplanOwner({
+      key: a.key,
+      planKey: a.planKey ?? cur.planKey,
+      planUrl: trustedPlanUrl,
+      fetchFn,
+    });
+    if (!check.ok) return fail(check.reason);
+    const updArgs = a.planUrl !== undefined ? { ...a, planUrl: trustedPlanUrl } : a;
+    return store.transaction(() => run.update_project(updArgs, actor));
+  };
+  const callTool = async (params: unknown, actor: T.User) => {
     const p = o({ name: z.string(), arguments: z.unknown().optional() }).safeParse(params);
     if (!p.success) return { error: { code: -32602, message: "invalid params" } };
     if (!Object.hasOwn(DEFS, p.data.name))
       return { error: { code: -32602, message: `unknown tool: ${p.data.name}` } };
     const [name, isList] = [p.data.name as Name, p.data.name.startsWith("list_")];
+    if (actor.role !== "admin" && !MEMBER_TOOL_NAMES.has(name)) return "forbidden" as const;
     notifyProj = undefined;
     let out: Out;
     try {
       const parsed = DEFS[name][0].parse(p.data.arguments ?? {});
-      const invoke = () => (run[name] as (a: unknown, actor: string) => Out)(parsed, actor);
-      out = isList ? invoke() : store.transaction(invoke);
+      const invoke = () => (run[name] as (a: unknown, actor: T.User) => Out)(parsed, actor);
+      if (name === "create_project" && actor.role !== "admin") {
+        out = await runMemberCreate(parsed as Args<"create_project">, actor);
+      } else if (name === "update_project" && actor.role !== "admin") {
+        out = await runMemberUpdate(parsed as Args<"update_project">, actor);
+      } else {
+        out = isList ? invoke() : store.transaction(invoke);
+      }
     } catch (e) {
       if (e instanceof z.ZodError) {
         const msg = e.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ");
@@ -269,13 +469,12 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
   const STATIC: Record<string, unknown> = {
     initialize: info,
     ping: {},
-    "tools/list": { tools: TOOLS },
   };
   return {
     async handle(req, path) {
       if (path !== "/mcp") return null;
       if (req.method !== "POST") return H.methodNotAllowed("POST");
-      const ctx = requireAuth(req, auth, true);
+      const ctx = requireAuth(req, auth, false);
       if (ctx instanceof Response) return ctx;
       const rpc = await H.parseJsonRpcRequest(req, 1024 * 1024);
       if (rpc instanceof Response) return rpc;
@@ -283,7 +482,12 @@ export function createAdminMcp(deps: McpDeps): AdminMcp {
       const reply = (b: { result: unknown } | { error: { code: number; message: string } }) =>
         H.json(200, { jsonrpc: "2.0", id: rpc.id, ...b });
       if (Object.hasOwn(STATIC, rpc.method)) return reply({ result: STATIC[rpc.method] });
-      if (rpc.method === "tools/call") return reply(callTool(rpc.params, ctx.user.id));
+      if (rpc.method === "tools/list")
+        return reply({ result: { tools: ctx.user.role === "admin" ? TOOLS : MEMBER_TOOLS } });
+      if (rpc.method === "tools/call") {
+        const res = await callTool(rpc.params, ctx.user);
+        return res === "forbidden" ? H.forbidden() : reply(res);
+      }
       return reply({ error: { code: -32601, message: `method not found: ${rpc.method}` } });
     },
   };

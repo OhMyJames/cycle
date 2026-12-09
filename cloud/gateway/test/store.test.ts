@@ -369,4 +369,104 @@ describe("projects (CYC-610)", () => {
     expect(store.removeProjectMember("CYC", u.id)).toBe(false);
     expect(store.deleteProject("OPS")).toBe(false);
   });
+
+  test("records createdByUserId, preserves it across updates, and restricts creator mutations", () => {
+    const alice = login("alice");
+    const bob = login("bob");
+
+    const owned = store.createProject({ ...project("OWN"), createdByUserId: alice.id });
+    const legacy = store.createProject(project("ADM"));
+    expect(owned).toMatchObject({ key: "OWN", createdByUserId: alice.id });
+    expect(legacy).toMatchObject({ key: "ADM", createdByUserId: null });
+    expect(store.getProject("OWN")?.createdByUserId).toBe(alice.id);
+    expect(store.getProject("ADM")?.createdByUserId).toBeNull();
+
+    expect(store.listProjects({ createdByUserId: alice.id }).map((p) => p.key)).toEqual(["OWN"]);
+    expect(store.listProjects({ createdByUserId: bob.id })).toEqual([]);
+    expect(store.listProjects().map((p) => p.key)).toEqual(["ADM", "OWN"]);
+
+    const updatedByAdmin = store.updateProject({ ...project("OWN"), name: "Owned Renamed" });
+    expect(updatedByAdmin).toMatchObject({
+      key: "OWN",
+      name: "Owned Renamed",
+      createdByUserId: alice.id,
+    });
+
+    expect(store.updateProjectByCreator({ ...project("OWN"), name: "Hijack" }, bob.id)).toBe(
+      "forbidden",
+    );
+    expect(store.updateProjectByCreator({ ...project("ADM"), name: "Hijack" }, alice.id)).toBe(
+      "forbidden",
+    );
+    expect(store.updateProjectByCreator(project("NOPE"), alice.id)).toBe("not_found");
+    expect(store.getProject("OWN")?.name).toBe("Owned Renamed");
+    expect(store.getProject("ADM")?.name).toBe("ADM");
+
+    const updatedByOwner = store.updateProjectByCreator(
+      { ...project("OWN"), name: "Owner Updated" },
+      alice.id,
+    );
+    expect(updatedByOwner).toMatchObject({
+      key: "OWN",
+      name: "Owner Updated",
+      createdByUserId: alice.id,
+    });
+
+    expect(store.deleteProjectByCreator("OWN", bob.id)).toBe("forbidden");
+    expect(store.deleteProjectByCreator("ADM", alice.id)).toBe("forbidden");
+    expect(store.deleteProjectByCreator("NOPE", alice.id)).toBe("not_found");
+    expect(store.getProject("OWN")).not.toBeNull();
+    expect(store.getProject("ADM")).not.toBeNull();
+
+    expect(store.deleteProjectByCreator("OWN", alice.id)).toBe("deleted");
+    expect(store.getProject("OWN")).toBeNull();
+  });
+
+  test("migrates pre-existing projects rows without created_by_user_id as admin-created (null)", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const { Database } = await import("bun:sqlite");
+    const dir = `${os.tmpdir()}/gw-store-mig-${crypto.randomUUID()}`;
+    fs.mkdirSync(dir);
+    try {
+      const path = `${dir}/gateway.db`;
+      const raw = new Database(path, { create: true });
+      raw.run(`
+        CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('admin', 'member')), status TEXT NOT NULL CHECK (status IN ('active', 'disabled')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_seen_at TEXT NOT NULL);
+        CREATE TABLE user_identities (provider TEXT NOT NULL, subject TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, PRIMARY KEY (provider, subject));
+        CREATE TABLE auth_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, family_id TEXT NOT NULL, refresh_token_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, rotated_at TEXT, revoked_at TEXT, created_at TEXT NOT NULL);
+        CREATE TABLE gateway_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, scopes_json TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT);
+        CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, actor_user_id TEXT, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, meta_json TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE projects (key TEXT PRIMARY KEY, name TEXT NOT NULL, plan_url TEXT NOT NULL, plan_key TEXT NOT NULL, repo_forge TEXT NOT NULL CHECK (repo_forge IN ('github', 'gitlab')), repo_url TEXT NOT NULL, repo_default_branch TEXT NOT NULL, repo_token TEXT, settings_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE project_members (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, PRIMARY KEY (project_key, user_id));
+        CREATE TABLE documents (id TEXT PRIMARY KEY, project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, path TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, latest_version INTEGER NOT NULL CHECK (latest_version >= 1), UNIQUE (project_key, path));
+        CREATE TABLE document_versions (document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, version INTEGER NOT NULL CHECK (version >= 1), size INTEGER NOT NULL CHECK (size >= 0), sha256 TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/octet-stream', created_by TEXT NOT NULL, session_id TEXT, created_at TEXT NOT NULL, via TEXT NOT NULL DEFAULT 'api', PRIMARY KEY (document_id, version));
+        CREATE TABLE web_sessions (id TEXT PRIMARY KEY, session_hash TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, csrf_token TEXT NOT NULL, expires_at TEXT NOT NULL, max_expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
+        INSERT INTO projects VALUES ('OLD', 'Old Project', 'https://plan.test/api/mcp', 'k-old', 'github', 'https://github.com/acme/old', 'main', NULL, '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        PRAGMA user_version = 5;
+      `);
+      raw.close();
+
+      const migrated = new SqliteGatewayStore(path);
+      const oldProj = migrated.getProject("OLD");
+      expect(oldProj).toMatchObject({
+        key: "OLD",
+        name: "Old Project",
+        createdByUserId: null,
+      });
+      expect(migrated.deleteProjectByCreator("OLD", "u1")).toBe("forbidden");
+      expect(migrated.createProject({ ...project("NEW"), createdByUserId: "u1" })).toMatchObject({
+        key: "NEW",
+        createdByUserId: "u1",
+      });
+      migrated.close();
+
+      const reopened = new SqliteGatewayStore(path);
+      expect(reopened.getProject("OLD")?.createdByUserId).toBeNull();
+      expect(reopened.getProject("NEW")?.createdByUserId).toBe("u1");
+      reopened.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

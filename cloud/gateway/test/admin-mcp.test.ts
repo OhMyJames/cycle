@@ -82,14 +82,27 @@ const call = async (bearer: string, name: string, args: unknown = {}) => {
 };
 
 describe("access control", () => {
-  test("401 unauthenticated, 403 member, no tool list leaked", async () => {
+  test("401 unauthenticated, member sees only project tools and gets 403 on admin tools", async () => {
     const member = mk("m");
     const t = gwToken(member.id);
     const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
     expect((await rpc(undefined, list)).status).toBe(401);
     const res = await rpc(t.token, list);
-    expect(res.status).toBe(403);
-    expect(await res.text()).not.toContain("list_users");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as RpcBody;
+    expect(body.result.tools.map((x) => x.name).sort()).toEqual([
+      "create_project",
+      "delete_project",
+      "update_project",
+    ]);
+    expect(JSON.stringify(body)).not.toContain("list_users");
+    const callAdmin = await rpc(t.token, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "list_users", arguments: {} },
+    });
+    expect(callAdmin.status).toBe(403);
   });
 
   test("non-POST is 405, non-/mcp path is null", async () => {

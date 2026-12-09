@@ -85,7 +85,7 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
     ? { listConnectedExecutors, onMutate: () => executorHub.revalidate() }
     : {};
   const degOpt = deps.loop ? { listDegradedProjects: () => loop.degradedProjects() } : {};
-  const mcp = createAdminMcp({ store, auth, ...exOpt, ...degOpt, loop });
+  const mcp = createAdminMcp({ store, auth, ...exOpt, ...degOpt, ...fOpt, loop });
   const handleProjects = (req: Request, path: string): Response | null => {
     if (path !== "/v1/projects") return null;
     const ctx = requireAuth(req, auth, { allowWebCookie: req.method === "GET" });
