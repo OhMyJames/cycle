@@ -240,6 +240,7 @@ export class ConnectorService {
   #gateway: McpGateway | undefined;
   #worktrees: { host: W.WorktreeHost; agents: ReadonlySet<string> } | undefined;
   #documents: D.DocumentsHost | undefined;
+  #documentsEpoch = 0;
 
   constructor(opts: ConnectorServiceOptions) {
     this.#catalog = opts.catalog;
@@ -287,6 +288,7 @@ export class ConnectorService {
   useDocuments = (host: D.DocumentsHost | undefined): void => {
     const had = this.#documents !== undefined;
     this.#documents = host;
+    this.#documentsEpoch += 1;
     if (had !== (host !== undefined)) this.#changed();
   };
   hasDocuments = (): boolean => this.#documents !== undefined;
@@ -841,6 +843,7 @@ export class ConnectorService {
           (await repositoryOf(cwd)),
       );
       const docsHost = this.#documents;
+      const docsEpoch = this.#documentsEpoch;
       let docs = Boolean(
         docsHost &&
           origin?.kind !== "loop" &&
@@ -849,7 +852,7 @@ export class ConnectorService {
       );
       if (docs && docsHost?.canExpose) {
         try {
-          docs = (await docsHost.canExpose(sid, cwd)) && this.#documents === docsHost;
+          docs = (await docsHost.canExpose(sid, cwd)) && this.#documentsEpoch === docsEpoch;
         } catch {
           docs = false;
         }

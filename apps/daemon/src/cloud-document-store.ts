@@ -224,6 +224,7 @@ export class CloudDocumentStore implements DocumentStore {
   readonly #metaCache = new Map<string, CachedDocMeta>();
   readonly #sessionProjects = new Map<string, string>();
   readonly #docProjects = new Map<string, string>();
+  readonly #pendingSessionResolves = new Map<string, Set<symbol>>();
   #cacheGen = 0;
 
   constructor(options: CloudDocumentStoreOptions) {
@@ -242,10 +243,12 @@ export class CloudDocumentStore implements DocumentStore {
     this.#cacheGen += 1;
     this.#sessionProjects.clear();
     this.#docProjects.clear();
+    this.#pendingSessionResolves.clear();
   }
 
   forgetSession(sessionId: string): void {
     this.#sessionProjects.delete(sessionId);
+    this.#pendingSessionResolves.delete(sessionId);
   }
 
   async resolveProjectForSession(sessionId: string, cwd?: string): Promise<string | undefined> {
@@ -584,31 +587,54 @@ export class CloudDocumentStore implements DocumentStore {
     }
 
     const gen = this.#cacheGen;
-    const effectiveCwd =
-      cwd ?? (sessionId !== undefined ? this.#resolveSessionCwd?.(sessionId) : undefined);
-
-    let resolved: string | undefined;
-    if (this.#projectResolver) {
-      const candidate = await this.#projectResolver.resolve(
-        effectiveCwd !== undefined ? { cwd: effectiveCwd } : {},
-      );
-      const trimmed = candidate?.trim();
-      if (trimmed) resolved = trimmed;
+    let resolveToken: symbol | undefined;
+    if (sessionId !== undefined) {
+      resolveToken = Symbol();
+      let set = this.#pendingSessionResolves.get(sessionId);
+      if (!set) {
+        set = new Set();
+        this.#pendingSessionResolves.set(sessionId, set);
+      }
+      set.add(resolveToken);
     }
+    try {
+      const effectiveCwd =
+        cwd ?? (sessionId !== undefined ? this.#resolveSessionCwd?.(sessionId) : undefined);
 
-    if (!resolved && this.#projectKey !== undefined) {
-      const raw =
-        typeof this.#projectKey === "function" ? await this.#projectKey() : this.#projectKey;
-      const trimmed = raw?.trim();
-      if (trimmed) resolved = trimmed;
+      let resolved: string | undefined;
+      if (this.#projectResolver) {
+        const candidate = await this.#projectResolver.resolve(
+          effectiveCwd !== undefined ? { cwd: effectiveCwd } : {},
+        );
+        const trimmed = candidate?.trim();
+        if (trimmed) resolved = trimmed;
+      }
+
+      if (!resolved && this.#projectKey !== undefined) {
+        const raw =
+          typeof this.#projectKey === "function" ? await this.#projectKey() : this.#projectKey;
+        const trimmed = raw?.trim();
+        if (trimmed) resolved = trimmed;
+      }
+
+      if (!resolved) return undefined;
+
+      if (
+        sessionId !== undefined &&
+        resolveToken !== undefined &&
+        this.#cacheGen === gen &&
+        this.#pendingSessionResolves.get(sessionId)?.has(resolveToken)
+      ) {
+        setBounded(this.#sessionProjects, sessionId, resolved);
+      }
+      return resolved;
+    } finally {
+      if (sessionId !== undefined && resolveToken !== undefined) {
+        const set = this.#pendingSessionResolves.get(sessionId);
+        set?.delete(resolveToken);
+        if (set?.size === 0) this.#pendingSessionResolves.delete(sessionId);
+      }
     }
-
-    if (!resolved) return undefined;
-
-    if (sessionId !== undefined && this.#cacheGen === gen) {
-      setBounded(this.#sessionProjects, sessionId, resolved);
-    }
-    return resolved;
   }
 
   async #resolveProjectKey(sessionId?: string, cwd?: string, documentId?: string): Promise<string> {

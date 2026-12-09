@@ -1042,3 +1042,160 @@ test("session reuses project resolved at exposure across document calls even aft
   expect(gw.projectsFetchCount).toBe(1);
   expect(gw.createdInProjects).toEqual(["infra.CYC"]);
 });
+
+test("ConnectorService.serversFor rejects stale canExpose result when useDocuments is updated mid-flight with same host", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-host-race-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+  const service = await ConnectorService.load(dataDir);
+  cleanups.push(() => service.close());
+
+  let resolveExpose: ((ok: boolean) => void) | undefined;
+  const host: DocumentsHost = {
+    store: new InMemoryDocumentStore(),
+    canExpose: () =>
+      new Promise<boolean>((resolve) => {
+        resolveExpose = resolve;
+      }),
+  };
+  service.useDocuments(host);
+
+  const pending = service.serversFor("sess-cred-change", dataDir, new Set());
+  await until(() => resolveExpose !== undefined, "canExpose to start");
+
+  // Simulate gateway credential rotation calling useDocuments(cloudHost) again with the same host object.
+  service.useDocuments(host);
+  resolveExpose?.(true);
+
+  expect(await pending).toEqual([]);
+});
+
+test("CloudDocumentStore.forgetSession prevents an in-flight resolveProjectForSession from populating stale session memo", async () => {
+  let resolveFirst: ((value: string | undefined) => void) | undefined;
+  let calls = 0;
+  const store = new CloudDocumentStore({
+    baseUrl: "https://gateway.example.test",
+    getToken: () => "tok-1",
+    projectResolver: {
+      resolve: () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<string | undefined>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return Promise.resolve("proj.NEW");
+      },
+    },
+  });
+
+  const inFlight = store.resolveProjectForSession("sess-race", "/repo");
+  await until(() => resolveFirst !== undefined, "first resolve to start");
+
+  store.forgetSession("sess-race");
+  resolveFirst?.("proj.STALE");
+  expect(await inFlight).toBe("proj.STALE");
+
+  // Subsequent lookup for the same session must not return the stale pre-forget value.
+  expect(await store.resolveProjectForSession("sess-race", "/repo")).toBe("proj.NEW");
+  expect(calls).toBe(2);
+});
+
+test("gateway credential change invalidates cached project list and session memo; clearing credentials disables documents connector", async () => {
+  const token1 = "cyc_gw_cred_1";
+  const token2 = "cyc_gw_cred_2";
+  const gw1 = startFakeGateway({
+    token: token1,
+    projects: [
+      {
+        projectKey: "team.ALPHA",
+        name: "Alpha",
+        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+      },
+    ],
+  });
+  cleanups.push(gw1.stop);
+
+  const gw2 = startFakeGateway({
+    token: token2,
+    projects: [
+      {
+        projectKey: "team.BETA",
+        name: "Beta",
+        repo: { displayName: "OhMyJames/cycle", forge: "github" },
+      },
+    ],
+  });
+  cleanups.push(gw2.stop);
+
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-docs-mcp-cred-switch-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const repoDir = join(dataDir, "cycle-repo");
+  await initGitRepo(repoDir, "https://github.com/OhMyJames/cycle.git");
+
+  const fake = fakeAgent({}, { mcpHttp: true });
+  const daemon = await Daemon.start({
+    dataDir,
+    agents: [fake.definition],
+  });
+  cleanups.push(() => daemon.close());
+
+  const c = await connectClient(daemon);
+  await c.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: gw1.baseUrl,
+    token: token1,
+    userId: "user-1",
+    label: "desktop",
+  });
+
+  // Two sessions under the same credentials share the cached project list (only 1 fetch).
+  await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  const docsServer1 = findDocsServer(fake.log.news[0]);
+  expect(docsServer1).toBeDefined();
+  await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  const docsServer2 = findDocsServer(fake.log.news[1]);
+  expect(docsServer2).toBeDefined();
+  expect(gw1.projectsFetchCount).toBe(1);
+
+  parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(docsServer1 as HttpMcpServer, "create_document", {
+      title: "Under Cred 1",
+      content: "# alpha",
+    }),
+  );
+  expect(gw1.createdInProjects).toEqual(["team.ALPHA"]);
+
+  // Switch gateway credentials to gw2: caches clear and next session resolves against gw2.
+  await c.agent.request(P.gatewaySet.name as `_${string}`, {
+    baseUrl: gw2.baseUrl,
+    token: token2,
+    userId: "user-2",
+    label: "desktop",
+  });
+
+  await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  const docsServer3 = findDocsServer(fake.log.news[2]);
+  expect(docsServer3).toBeDefined();
+  expect(gw2.projectsFetchCount).toBe(1);
+
+  parseToolJson<{ documentId: string; version: number }>(
+    await callHttpMcpTool(docsServer3 as HttpMcpServer, "create_document", {
+      title: "Under Cred 2",
+      content: "# beta",
+    }),
+  );
+  expect(gw2.createdInProjects).toEqual(["team.BETA"]);
+
+  // Clearing gateway credentials disables connector exposure for new sessions and rejects tool calls on existing sessions.
+  await c.agent.request(P.gatewayClear.name as `_${string}`, {});
+
+  const afterClearTool = await callHttpMcpTool(docsServer3 as HttpMcpServer, "create_document", {
+    title: "After Signout",
+    content: "# nope",
+  });
+  expect(afterClearTool.result?.isError).toBe(true);
+  expect(afterClearTool.result?.content?.[0]?.text).toContain("Not signed in");
+
+  await c.agent.request(methods.agent.session.new, { cwd: repoDir });
+  expect(findDocsServer(fake.log.news[3])).toBeUndefined();
+});
