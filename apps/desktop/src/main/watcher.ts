@@ -252,8 +252,9 @@ export class SessionWatcher {
     const [before, first] = [new Map(conn.sessions.map((s) => [s.sessionId, s])), !conn.listed];
     if (first) rt.track("session_list_loaded", { pages });
     conn.listed = true;
+    conn.rawSessions = sessions;
     conn.sessions = enriched;
-    rt.keepSessions(locationId, enriched);
+    rt.keepSessions(locationId, enriched, sessions);
     rt.emit({ type: "sessions", locationId, sessions: enriched });
     this.#tell(locationId, before, enriched, afterOutage, first);
     return enriched;

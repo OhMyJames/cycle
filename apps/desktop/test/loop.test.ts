@@ -4638,9 +4638,11 @@ describe("session-to-ticket association and request flow (CYC-652)", () => {
     expect(await links.forTicket("CYC", "CYC-803")).toEqual([]);
     expect(await ticketChatStore.get("CYC/CYC-803")).toBeUndefined();
 
-    // Plain session turns into two tickets without deduplication across distinct tickets.
+    // Plain session turns into two tickets without deduplication across distinct tickets,
+    // even when sessionOf returns the session after applySessionTicketLinks enriched it.
+    let currentUserSession = userSession;
     await recordTicketCreatedFromSession(
-      { links, ticketChatStore, sessionOf: () => userSession },
+      { links, ticketChatStore, sessionOf: () => currentUserSession },
       "local",
       {
         sessionId: "sess-multi",
@@ -4652,8 +4654,17 @@ describe("session-to-ticket association and request flow (CYC-652)", () => {
         type: "Feature",
       },
     );
+    [currentUserSession] = applySessionTicketLinks([userSession], await links.list()) as [
+      SessionSummary,
+    ];
+    expect(currentUserSession.origin).toEqual({
+      kind: "ticket_chat",
+      project: "CYC",
+      ticket: "CYC-801",
+    });
+
     await recordTicketCreatedFromSession(
-      { links, ticketChatStore, sessionOf: () => userSession },
+      { links, ticketChatStore, sessionOf: () => currentUserSession },
       "local",
       {
         sessionId: "sess-multi",
@@ -4720,7 +4731,7 @@ describe("session-to-ticket association and request flow (CYC-652)", () => {
         createTicket: async (input) => {
           if (failCreate) return { status: "failed", reason: "forbidden" } as const;
           createdInputs.push(input as Record<string, unknown>);
-          return { status: "ok", key: "CYC-777" } as const;
+          return { status: "ok", key: `CYC-${776 + createdInputs.length}` } as const;
         },
         updateTicket: async () => ({ status: "failed", reason: "not_found" }) as const,
       },
@@ -4855,6 +4866,52 @@ describe("session-to-ticket association and request flow (CYC-652)", () => {
         sessionId,
       ]);
       expect(await ticketChatStore.get("infra.CYC/CYC-777")).toMatchObject({
+        locationId: "local",
+        sessionId,
+        prompted: true,
+      });
+
+      // Creating a second ticket from the same plain session still links and records ticketChatStore
+      // even though ConnectionManager already enriched the live session list with CYC-777.
+      const okRes2 = await callTool("create_ticket", {
+        title: "Second confirmed ticket",
+        body: "## AC\n- also works",
+      });
+      expect(okRes2.result?.isError).toBeUndefined();
+      expect(createdInputs).toHaveLength(2);
+
+      const deadline2 = Date.now() + 3_000;
+      let latestSessions2: SessionSummary[] | undefined;
+      while (Date.now() < deadline2) {
+        const sessionEvents = events.filter(
+          (e): e is Extract<AppEvent, { type: "sessions" }> => e.type === "sessions",
+        );
+        const last = sessionEvents.at(-1);
+        if (
+          last?.sessions.some(
+            (s) =>
+              s.sessionId === sessionId &&
+              s.origin?.kind === "ticket_chat" &&
+              s.origin.project === "infra.CYC" &&
+              s.origin.ticket === "CYC-778",
+          )
+        ) {
+          latestSessions2 = last.sessions;
+          break;
+        }
+        await Bun.sleep(10);
+      }
+      expect(latestSessions2).toBeDefined();
+      expect((await links.forSession("local", sessionId)).map((l) => l.ticket)).toEqual([
+        "CYC-777",
+        "CYC-778",
+      ]);
+      expect(await ticketChatStore.get("infra.CYC/CYC-777")).toMatchObject({
+        locationId: "local",
+        sessionId,
+        prompted: true,
+      });
+      expect(await ticketChatStore.get("infra.CYC/CYC-778")).toMatchObject({
         locationId: "local",
         sessionId,
         prompted: true,

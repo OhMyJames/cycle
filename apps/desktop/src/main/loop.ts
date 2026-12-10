@@ -2296,7 +2296,13 @@ export const recordTicketCreatedFromSession = async (
 
   const existingSession = deps.sessionOf?.(locationId, sessionId);
   if (existingSession?.origin !== undefined) {
-    return undefined;
+    const origin = existingSession.origin;
+    const isLinkDerived =
+      origin.kind === "ticket_chat" &&
+      (await deps.links.forSession(locationId, sessionId)).some(
+        (entry) => entry.project === origin.project && entry.ticket === origin.ticket,
+      );
+    if (!isLinkDerived) return undefined;
   }
 
   const link = await deps.links.link({ locationId, sessionId, project, ticket });
