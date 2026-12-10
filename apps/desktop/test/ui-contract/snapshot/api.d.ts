@@ -1160,6 +1160,7 @@ export type AppApi = {
     loopActMany(projectKey: string, action: LoopManyAction, identifiers: string[], confirmed?: boolean, reason?: string): Promise<LoopManyResult>;
     loopCreateTicket(projectKey: string, input: LoopCreateTicketInput): Promise<LoopCreateTicketResult>;
     loopUpdateTicket(projectKey: string, identifier: string, input: LoopUpdateTicketInput): Promise<LoopUpdateTicketResult>;
+    loopSetTicketAgent(projectKey: string, identifier: string, agent: string | null): Promise<LoopSetTicketAgentResult>;
 };
 export type LoopProjectInfo = {
     name: string;
@@ -1203,6 +1204,7 @@ export type LoopTicket = {
     chat?: LoopTicketChat;
     statusSince?: string | null;
     eligibility?: LoopTicketEligibility;
+    agent?: string | null;
 };
 export type LoopTicketChat = "new" | "watch" | "none";
 export type LoopEligibilityReasonCode = "unsupported_type" | "has_subtasks" | "blocked_by_issue" | "missing_description" | "missing_sections" | "missing_criteria" | "too_many_criteria" | "invalid_verify" | "conclusion_written" | "full_flow_docs" | "unknown";
@@ -1348,6 +1350,20 @@ export type LoopUpdateTicketResult = {
     kind: "failed";
     reason: LoopTicketWriteFailure;
 };
+export type LoopAgentOption = {
+    id: string;
+    name: string;
+};
+export type LoopTicketAgentFailure = "no_server" | "offline" | "forbidden" | "conflict" | "not_allowed" | "not_found" | "agent_unavailable" | "refused" | "unsupported";
+export type LoopSetTicketAgentResult = {
+    kind: "ok";
+    identifier: string;
+    agent: string | null;
+} | {
+    kind: "failed";
+    reason: LoopTicketAgentFailure;
+    message?: string;
+};
 export type LoopNoticeKind = "permission" | "blocked" | "review" | "stuck" | "intent_stuck" | "supervisor" | "operator";
 export type LoopNotice = {
     id: string;
@@ -1399,6 +1415,8 @@ export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
     links: string[];
     graph?: LoopGraph;
     updatedAt?: string | null;
+    agent?: string | null;
+    availableAgents?: LoopAgentOption[];
 };
 export type LoopTicketAnswer = {
     kind: "ok";

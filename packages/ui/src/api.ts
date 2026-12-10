@@ -1204,6 +1204,11 @@ export type AppApi = {
     identifier: string,
     input: LoopUpdateTicketInput,
   ): Promise<LoopUpdateTicketResult>;
+  loopSetTicketAgent(
+    projectKey: string,
+    identifier: string,
+    agent: string | null,
+  ): Promise<LoopSetTicketAgentResult>;
 };
 
 export type LoopProjectInfo = {
@@ -1234,6 +1239,7 @@ export type LoopTicket = {
   chat?: LoopTicketChat;
   statusSince?: string | null;
   eligibility?: LoopTicketEligibility;
+  agent?: string | null;
 };
 
 export type LoopTicketChat = "new" | "watch" | "none";
@@ -1400,6 +1406,24 @@ export type LoopUpdateTicketResult =
   | { kind: "ok"; identifier: string; updatedAt?: string | null }
   | { kind: "failed"; reason: LoopTicketWriteFailure };
 
+export type LoopAgentOption = {
+  id: string;
+  name: string;
+};
+export type LoopTicketAgentFailure =
+  | "no_server"
+  | "offline"
+  | "forbidden"
+  | "conflict"
+  | "not_allowed"
+  | "not_found"
+  | "agent_unavailable"
+  | "refused"
+  | "unsupported";
+export type LoopSetTicketAgentResult =
+  | { kind: "ok"; identifier: string; agent: string | null }
+  | { kind: "failed"; reason: LoopTicketAgentFailure; message?: string };
+
 export type LoopNoticeKind =
   | "permission"
   | "blocked"
@@ -1438,6 +1462,8 @@ export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
   links: string[];
   graph?: LoopGraph;
   updatedAt?: string | null;
+  agent?: string | null;
+  availableAgents?: LoopAgentOption[];
 };
 export type LoopTicketAnswer =
   | { kind: "ok"; ticket: LoopTicketDetail }
@@ -1774,6 +1800,7 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   loopActMany: true,
   loopCreateTicket: true,
   loopUpdateTicket: true,
+  loopSetTicketAgent: true,
   loopNotices: true,
   loopDismissNotices: true,
 };

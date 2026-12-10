@@ -816,3 +816,39 @@ describe("CYC-648 loop_ticket_written analytics", () => {
     expect(sent).toHaveLength(4);
   });
 });
+
+describe("CYC-655 loop_ticket_agent_set analytics", () => {
+  test("accepts fixed agent kind and result enums only, rejecting free text and UI emission", () => {
+    expect(isUiEvent("loop_ticket_agent_set")).toBe(false);
+    const { analytics, sent } = make();
+    for (const agent of ["project_default", "claude", "codex", "agy", "pi", "other"] as const) {
+      for (const result of ["success", "failure"] as const) {
+        analytics.track("loop_ticket_agent_set", { agent, result });
+      }
+    }
+    expect(sent).toHaveLength(12);
+    expect(sent[0]?.event).toBe("loop_ticket_agent_set");
+    expect(sent[0]?.properties).toMatchObject({ agent: "project_default", result: "success" });
+
+    expect(
+      analytics.trackUnchecked("loop_ticket_agent_set", {
+        agent: "custom-agent-id",
+        result: "success",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_ticket_agent_set", {
+        agent: "claude",
+        result: "success",
+        ticket: "CYC-655",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_ticket_agent_set", {
+        agent: "claude",
+        result: "agent_unavailable",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(12);
+  });
+});

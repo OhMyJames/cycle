@@ -4073,3 +4073,130 @@ test("CYC-648 bridge throwing unsupported method maps to unsupported message on 
   await user.click(within(drawer).getByRole("button", { name: "Save changes" }));
   expect((await within(drawer).findByRole("alert")).textContent).toMatch(/does not support/);
 });
+
+test("CYC-655 ticket drawer Agent select lists runnable agents with Follow project settings default and is editable in Backlog and Todo", async () => {
+  const backlogItem = ticket(930, "Backlog");
+  const todoItem = ticket(931, "Todo");
+  const availableAgents = [
+    { id: "claude", name: "Claude Code" },
+    { id: "codex", name: "Codex" },
+  ];
+  const calls: unknown[] = [];
+
+  const { user } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: {
+      CYC: withTickets({
+        Backlog: [backlogItem],
+        Todo: [todoItem],
+      }),
+    },
+    loopTickets: {
+      "CYC-930": detailOf(backlogItem, { agent: null, availableAgents }),
+      "CYC-931": detailOf(todoItem, { agent: "claude", availableAgents }),
+    },
+    loopSetTicketAgent: (projectKey, identifier, agent) => {
+      calls.push([projectKey, identifier, agent]);
+      return { kind: "ok", identifier, agent };
+    },
+  });
+
+  await user.click(await screen.findByRole("button", { name: "Ticket 931" }));
+  const todoDrawer = await screen.findByRole("complementary", { name: "CYC-931" });
+  const todoSelect = await within(todoDrawer).findByRole("combobox", { name: "Agent" });
+  expect(todoSelect.textContent).toContain("Claude Code");
+
+  await user.click(todoSelect);
+  expect(screen.getByRole("option", { name: "Follow project settings" })).toBeTruthy();
+  expect(screen.getByRole("option", { name: "Claude Code" })).toBeTruthy();
+  expect(screen.getByRole("option", { name: "Codex" })).toBeTruthy();
+  await user.click(screen.getByRole("option", { name: "Follow project settings" }));
+
+  await waitFor(() => expect(todoSelect.textContent).toContain("Follow project settings"));
+  expect(calls).toEqual([["CYC", "CYC-931", null]]);
+
+  await user.click(within(todoDrawer).getByRole("button", { name: "Close ticket" }));
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-931" })).toBeNull());
+
+  await switchKanbanView(user, "Backlog");
+  await user.click(await screen.findByRole("button", { name: "Ticket 930" }));
+  const backlogDrawer = await screen.findByRole("complementary", { name: "CYC-930" });
+  const backlogSelect = await within(backlogDrawer).findByRole("combobox", { name: "Agent" });
+  expect(backlogSelect.textContent).toContain("Follow project settings");
+
+  await user.click(backlogSelect);
+  await user.click(screen.getByRole("option", { name: "Codex" }));
+  await waitFor(() => expect(backlogSelect.textContent).toContain("Codex"));
+  expect(calls[1]).toEqual(["CYC", "CYC-930", "codex"]);
+});
+
+test("CYC-655 ticket drawer shows Agent read-only outside Backlog and Todo", async () => {
+  const inProgressItem = ticket(932, "In Progress");
+  const doneItem = ticket(933, "Done");
+  const availableAgents = [
+    { id: "claude", name: "Claude Code" },
+    { id: "codex", name: "Codex" },
+  ];
+
+  const { user } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: {
+      CYC: withTickets({
+        "In Progress": [inProgressItem],
+        Done: [doneItem],
+      }),
+    },
+    loopTickets: {
+      "CYC-932": detailOf(inProgressItem, { agent: "claude", availableAgents }),
+      "CYC-933": detailOf(doneItem, { agent: null, availableAgents }),
+    },
+  });
+
+  await user.click(await screen.findByRole("button", { name: "Ticket 932" }));
+  const doingDrawer = await screen.findByRole("complementary", { name: "CYC-932" });
+  await within(doingDrawer).findByText("Ticket 932");
+  expect(within(doingDrawer).queryByRole("combobox", { name: "Agent" })).toBeNull();
+  expect(within(doingDrawer).getByText("Claude Code")).toBeTruthy();
+
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-932" })).toBeNull());
+
+  await user.click(await screen.findByRole("button", { name: "Ticket 933" }));
+  const doneDrawer = await screen.findByRole("complementary", { name: "CYC-933" });
+  await within(doneDrawer).findByText("Ticket 933");
+  expect(within(doneDrawer).queryByRole("combobox", { name: "Agent" })).toBeNull();
+  expect(within(doneDrawer).getByText("Follow project settings")).toBeTruthy();
+});
+
+test("CYC-655 ticket drawer shows failure reason and keeps previous Agent selection on error", async () => {
+  const todoItem = ticket(934, "Todo");
+  const availableAgents = [
+    { id: "claude", name: "Claude Code" },
+    { id: "codex", name: "Codex" },
+  ];
+
+  const { user } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({ Todo: [todoItem] }) },
+    loopTickets: {
+      "CYC-934": detailOf(todoItem, { agent: "claude", availableAgents }),
+    },
+    loopSetTicketAgent: () => ({
+      kind: "failed",
+      reason: "agent_unavailable",
+      message: "Codex is not available on this Loop",
+    }),
+  });
+
+  await user.click(await screen.findByRole("button", { name: "Ticket 934" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-934" });
+  const select = await within(drawer).findByRole("combobox", { name: "Agent" });
+  expect(select.textContent).toContain("Claude Code");
+
+  await user.click(select);
+  await user.click(screen.getByRole("option", { name: "Codex" }));
+
+  const alert = await within(drawer).findByRole("alert");
+  expect(alert.textContent).toContain("Codex is not available on this Loop");
+  expect(select.textContent).toContain("Claude Code");
+});

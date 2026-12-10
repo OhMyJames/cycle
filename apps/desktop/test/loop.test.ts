@@ -30,6 +30,7 @@ import {
   repoDisplayName,
   retireKeyFile,
   retryLoopIntents,
+  setTicketAgent,
   startTicketChat,
   undoOperatorAction,
   updateTicket,
@@ -2457,15 +2458,166 @@ describe("creating and updating tickets (loop/tickets/create & loop/tickets/upda
           expectedUpdatedAt: null,
         }),
       ).toEqual({ kind: "failed", reason: "refused" });
-      expect(
-        await updateTicket(loop, "CYC", "CYC-9", {
-          title: "Updated",
-        }),
-      ).toEqual({ kind: "failed", reason: "refused" });
+      expect(await updateTicket(loop, "CYC", "CYC-9", { title: "Updated" })).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
     } finally {
       await server.close();
     }
     expect(server.asked).toEqual([]);
+  });
+
+  describe("setTicketAgent and ticket/board agent pass-through", () => {
+    test("setTicketAgent forwards params with actor, handles agent and null, and returns ok or failure with message", async () => {
+      const server = await fakeLoop((asked) => {
+        if (asked.method !== "loop/ticket/agent/set") return { error: { code: -32601 } };
+        const params = asked.params as { key: string; agent: string | null };
+        if (params.agent === "codex") {
+          return {
+            result: {
+              status: "failed",
+              reason: "agent_unavailable",
+              message: "Codex is not available on this Loop",
+            },
+          };
+        }
+        return { result: { status: "ok", key: params.key, agent: params.agent } };
+      });
+      try {
+        const loop = { gateway: server.gateway, actor: () => " 小明 " };
+        expect(await setTicketAgent(loop, "CYC", "CYC-9", "  claude  ")).toEqual({
+          kind: "ok",
+          identifier: "CYC-9",
+          agent: "claude",
+        });
+        expect(await setTicketAgent(loop, "CYC", "CYC-9", null)).toEqual({
+          kind: "ok",
+          identifier: "CYC-9",
+          agent: null,
+        });
+        expect(await setTicketAgent(loop, "CYC", "CYC-9", "codex")).toEqual({
+          kind: "failed",
+          reason: "agent_unavailable",
+          message: "Codex is not available on this Loop",
+        });
+      } finally {
+        await server.close();
+      }
+
+      expect(server.asked[0]).toEqual({
+        method: "loop/ticket/agent/set",
+        params: {
+          project: "CYC",
+          key: "CYC-9",
+          agent: "claude",
+          actor: "小明",
+          actorKind: "desktop",
+        },
+      });
+      expect(server.asked[1]).toEqual({
+        method: "loop/ticket/agent/set",
+        params: {
+          project: "CYC",
+          key: "CYC-9",
+          agent: null,
+          actor: "小明",
+          actorKind: "desktop",
+        },
+      });
+    });
+
+    test("setTicketAgent handles unsupported, no_server, and invalid inputs", async () => {
+      const unsupported = await fakeLoop(() => ({ error: { code: -32601 } }));
+      try {
+        expect(
+          await setTicketAgent({ gateway: unsupported.gateway }, "CYC", "CYC-9", "claude"),
+        ).toEqual({
+          kind: "failed",
+          reason: "unsupported",
+        });
+      } finally {
+        await unsupported.close();
+      }
+
+      expect(await setTicketAgent(undefined, "CYC", "CYC-9", "claude")).toEqual({
+        kind: "failed",
+        reason: "no_server",
+      });
+      expect(await setTicketAgent({ gateway: deadGateway() }, "CYC", "CYC-9", "claude")).toEqual({
+        kind: "failed",
+        reason: "no_server",
+      });
+      expect(await setTicketAgent({ gateway: deadGateway() }, "CYC", "OTHER-9", "claude")).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+      expect(await setTicketAgent({ gateway: deadGateway() }, "CYC", "CYC-9", "   ")).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+    });
+
+    test("answerTicket and answerBoard pass through agent and availableAgents", async () => {
+      const server = await fakeLoop((asked) => {
+        if (asked.method === "loop/board/get") {
+          return {
+            result: {
+              project: "CYC",
+              stale: false,
+              readAt: "2026-12-10T00:00:00.000Z",
+              columns: [
+                {
+                  id: 1,
+                  name: "Backlog",
+                  stateType: "backlog",
+                  cards: [card("CYC-1", { agent: "claude" }), card("CYC-2", { agent: null })],
+                },
+              ],
+            },
+          };
+        }
+        if (asked.method === "loop/ticket/get") {
+          return {
+            result: {
+              identifier: "CYC-1",
+              title: "Ticket CYC-1",
+              priority: "high",
+              column: "Backlog",
+              actions: [],
+              chat: "new",
+              body: "",
+              acceptance: [],
+              links: [],
+              agent: "claude",
+              availableAgents: [
+                { id: "claude", name: "Claude Code" },
+                { id: "agy", name: "Antigravity" },
+              ],
+            },
+          };
+        }
+        return { error: { code: -32601 } };
+      });
+      try {
+        const b = await answerBoard({ gateway: server.gateway }, "CYC", () => {});
+        if (b.kind !== "ok") throw new Error("expected board");
+        expect(b.columns[0]?.tickets.map((t) => ({ id: t.identifier, agent: t.agent }))).toEqual([
+          { id: "CYC-1", agent: "claude" },
+          { id: "CYC-2", agent: null },
+        ]);
+
+        const d = await answerTicket({ gateway: server.gateway }, "CYC", "CYC-1", () => {});
+        if (d.kind !== "ok") throw new Error("expected ticket");
+        expect(d.ticket.agent).toBe("claude");
+        expect(d.ticket.availableAgents).toEqual([
+          { id: "claude", name: "Claude Code" },
+          { id: "agy", name: "Antigravity" },
+        ]);
+      } finally {
+        await server.close();
+      }
+    });
   });
 
   test("createTicket and updateTicket emit loop_ticket_written with enum-only action and result", async () => {
@@ -2512,6 +2664,42 @@ describe("creating and updating tickets (loop/tickets/create & loop/tickets/upda
       ["loop_ticket_written", { action: "update", result: "success" }],
       ["loop_ticket_written", { action: "update", result: "failure" }],
       ["loop_ticket_written", { action: "create", result: "failure" }],
+    ]);
+  });
+
+  test("setTicketAgent emits loop_ticket_agent_set with enum-only agent kind and result", async () => {
+    const events: [string, unknown][] = [];
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof actOnTicket>[5];
+    const server = await fakeLoop((asked) => {
+      const a = asked.params?.agent;
+      if (a === "codex") {
+        return {
+          result: {
+            status: "failed",
+            reason: "agent_unavailable",
+            message: "Codex is not available",
+          },
+        };
+      }
+      return { result: { status: "ok", key: "CYC-655", agent: a ?? null } };
+    });
+    try {
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", "claude", track);
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", null, track);
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", "custom-local", track);
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", "codex", track);
+      await setTicketAgent(undefined, "CYC", "CYC-655", "agy", track);
+    } finally {
+      await server.close();
+    }
+    expect(events).toEqual([
+      ["loop_ticket_agent_set", { agent: "claude", result: "success" }],
+      ["loop_ticket_agent_set", { agent: "project_default", result: "success" }],
+      ["loop_ticket_agent_set", { agent: "other", result: "success" }],
+      ["loop_ticket_agent_set", { agent: "codex", result: "failure" }],
+      ["loop_ticket_agent_set", { agent: "agy", result: "failure" }],
     ]);
   });
 });

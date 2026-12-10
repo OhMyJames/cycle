@@ -273,6 +273,10 @@ const writeFailOf = (r: string | undefined): UI.LoopTicketWriteFailure => {
   const p = LP.LoopTicketWriteFailReasonSchema.safeParse(r);
   return p.success ? p.data : "refused";
 };
+const agentFailOf = (r: string | undefined): UI.LoopTicketAgentFailure => {
+  const p = LP.LoopTicketAgentFailReasonSchema.safeParse(r);
+  return p.success ? p.data : "refused";
+};
 const actorOf = (l: LoopOptions): string => (l.actor?.().trim() || "desktop").slice(0, 100);
 
 type SafeS<T> = { safeParse: (v: unknown) => { success: true; data: T } | { success: false } };
@@ -305,6 +309,7 @@ const mapCard = (col: string, d: LP.LoopCard) => ({
   ...opt("chat", d.chat),
   ...opt("statusSince", d.statusSince),
   ...opt("eligibility", d.eligibility),
+  ...opt("agent", d.agent),
 });
 
 export const answerBoard = async (
@@ -466,6 +471,7 @@ type TrackName =
   | "loop_ticket_opened"
   | "loop_ticket_acted"
   | "loop_ticket_written"
+  | "loop_ticket_agent_set"
   | "loop_ticket_chat"
   | "loop_graph_acted"
   | "loop_run_cancelled"
@@ -483,7 +489,7 @@ const readTicket = async (
   if (c.kind === "no_server") return NO_SERVER;
   const p = c.kind === "ok" ? LP.LoopTicketDetailSchema.safeParse(c.result) : undefined;
   if (!p?.success) return UNREACHABLE;
-  const { attention, graph, updatedAt, ...rest } = p.data;
+  const { attention, graph, updatedAt, agent, availableAgents, ...rest } = p.data;
   return {
     kind: "ok",
     ticket: {
@@ -491,6 +497,8 @@ const readTicket = async (
       ...(attention ? { attention } : {}),
       ...opt("graph", graph),
       ...opt("updatedAt", updatedAt),
+      ...opt("agent", agent),
+      ...opt("availableAgents", availableAgents),
     },
   };
 };
@@ -802,6 +810,41 @@ export const updateTicket = async (
   if (!p.success) return done(fail("refused"));
   if (p.data.status === "failed") return done(fail(p.data.reason));
   return done({ kind: "ok", identifier: p.data.key, ...opt("updatedAt", p.data.updatedAt) });
+};
+
+export const setTicketAgent = async (
+  l: LoopOpt,
+  k: unknown,
+  id: unknown,
+  agent: unknown,
+  t?: Track,
+): Promise<UI.LoopSetTicketAgentResult> => {
+  const key = idOf(k, id);
+  if (!key || (agent !== null && typeof agent !== "string")) return fail("refused");
+  const parsed = LP.LoopTicketAgentSetParamsSchema.safeParse({
+    project: k,
+    key,
+    agent,
+    actor: l ? actorOf(l) : "desktop",
+    actorKind: "desktop",
+  });
+  if (!parsed.success) return fail("refused");
+  const done = tap<UI.LoopSetTicketAgentResult>((r) =>
+    t?.("loop_ticket_agent_set", {
+      agent: parsed.data.agent === null ? "project_default" : agentOf(parsed.data.agent),
+      result: r.kind === "ok" ? "success" : "failure",
+    }),
+  );
+  if (!l) return done(fail("no_server"));
+  const c = await callLoop(l.gateway, LP.LOOP_TICKET_AGENT_SET, parsed.data);
+  if (c.kind === "no_server") return done(fail("no_server"));
+  if (c.kind === "error")
+    return done(fail(c.code === -32601 ? "unsupported" : agentFailOf(c.reason)));
+  const p = LP.LoopTicketAgentSetResultSchema.safeParse(c.result);
+  if (!p.success) return done(fail("refused"));
+  if (p.data.status === "failed")
+    return done({ kind: "failed", reason: p.data.reason, ...opt("message", p.data.message) });
+  return done({ kind: "ok", identifier: p.data.key, agent: p.data.agent });
 };
 
 const trimMax = (v: unknown, max: number) =>
