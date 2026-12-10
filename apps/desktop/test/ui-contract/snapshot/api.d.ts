@@ -1160,6 +1160,11 @@ export type AppApi = {
     loopActMany(projectKey: string, action: LoopManyAction, identifiers: string[], confirmed?: boolean, reason?: string): Promise<LoopManyResult>;
     loopCreateTicket(projectKey: string, input: LoopCreateTicketInput): Promise<LoopCreateTicketResult>;
     loopUpdateTicket(projectKey: string, identifier: string, input: LoopUpdateTicketInput): Promise<LoopUpdateTicketResult>;
+    loopTicketDocuments(projectKey: string, identifier: string): Promise<LoopTicketDocumentsAnswer>;
+    loopAttachTicketDocument(projectKey: string, identifier: string, documentId: string): Promise<LoopAttachTicketDocumentResult>;
+    loopDetachTicketDocument(projectKey: string, identifier: string, documentId: string): Promise<LoopDetachTicketDocumentResult>;
+    loopDocumentTickets(projectKey: string, documentId: string): Promise<LoopDocumentTicketsAnswer>;
+    loopCreateTicketDocument(projectKey: string, identifier: string, input: LoopCreateTicketDocumentInput): Promise<LoopCreateTicketDocumentResult>;
 };
 export type LoopProjectInfo = {
     name: string;
@@ -1348,6 +1353,70 @@ export type LoopUpdateTicketResult = {
     kind: "failed";
     reason: LoopTicketWriteFailure;
 };
+export type LoopDocumentRecord = {
+    id: string;
+    projectKey: string;
+    path: string;
+    createdBy: string;
+    createdAt: string;
+    latestVersion: number;
+};
+export type LoopDocumentVersionRecord = {
+    documentId: string;
+    version: number;
+    size: number;
+    sha256: string;
+    contentType: string;
+    createdBy: string;
+    sessionId: string | null;
+    createdAt: string;
+    via: string;
+};
+export type LoopDocumentTicketLink = {
+    projectKey: string;
+    ticketKey: string;
+    documentId: string;
+    createdBy: string;
+    createdAt: string;
+};
+export type LoopTicketDocument = LoopDocumentRecord & {
+    linkedBy: string;
+    linkedAt: string;
+};
+export type LoopTicketDocumentFailure = {
+    kind: "failed";
+    reason: string;
+    message?: string;
+};
+export type LoopTicketDocumentsAnswer = {
+    kind: "ok";
+    documents: LoopTicketDocument[];
+} | LoopTicketDocumentFailure;
+export type LoopAttachTicketDocumentResult = {
+    kind: "ok";
+    link: LoopDocumentTicketLink;
+    document: LoopDocumentRecord;
+} | LoopTicketDocumentFailure;
+export type LoopDetachTicketDocumentResult = {
+    kind: "ok";
+    detached: boolean;
+} | LoopTicketDocumentFailure;
+export type LoopDocumentTicketsAnswer = {
+    kind: "ok";
+    tickets: LoopDocumentTicketLink[];
+} | LoopTicketDocumentFailure;
+export type LoopCreateTicketDocumentInput = {
+    path: string;
+    content: string;
+    encoding?: "utf8" | "base64";
+    contentType?: string;
+};
+export type LoopCreateTicketDocumentResult = {
+    kind: "ok";
+    document: LoopDocumentRecord;
+    version: LoopDocumentVersionRecord;
+    link: LoopDocumentTicketLink;
+} | LoopTicketDocumentFailure;
 export type LoopNoticeKind = "permission" | "blocked" | "review" | "stuck" | "intent_stuck" | "supervisor" | "operator";
 export type LoopNotice = {
     id: string;

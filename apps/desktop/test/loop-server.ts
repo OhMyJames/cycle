@@ -7,6 +7,16 @@ export type Asked = {
   method: string;
   params: Record<string, unknown> | undefined;
 };
+export type RestAsked = {
+  method: string;
+  path: string;
+  body: unknown;
+};
+export type RestAnswer = {
+  status: number;
+  body?: unknown;
+  rawBody?: string;
+};
 export type Answer =
   | { result: unknown }
   | { error: { code: number; data?: { reason?: string } } }
@@ -18,6 +28,7 @@ export type FakeLoopServer = {
   /** Ready-to-use `LoopGateway` pointing at this stand-in server. */
   gateway: LoopGateway;
   asked: Asked[];
+  restAsked: RestAsked[];
   authHeaders: (string | undefined)[];
   close: () => Promise<void>;
 };
@@ -32,14 +43,44 @@ const readBody = (req: IncomingMessage): Promise<string> =>
 
 export const fakeLoop = async (
   answer: (asked: Asked, authHeader: string | undefined) => Answer | Promise<Answer>,
-  options: { token?: string; basePath?: string } = {},
+  options: {
+    token?: string;
+    basePath?: string;
+    rest?: (asked: RestAsked, authHeader: string | undefined) => RestAnswer | Promise<RestAnswer>;
+  } = {},
 ): Promise<FakeLoopServer> => {
   const asked: Asked[] = [];
+  const restAsked: RestAsked[] = [];
   const authHeaders: (string | undefined)[] = [];
   const basePath = options.basePath ?? "/gateway";
   const expectedPath = `${basePath}/loop/rpc`;
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
+      const authHeader =
+        typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+      if (options.rest && req.url?.startsWith(`${basePath}/v1/`)) {
+        const raw = await readBody(req);
+        let parsedBody: unknown;
+        if (raw.length > 0) {
+          try {
+            parsedBody = JSON.parse(raw);
+          } catch {
+            parsedBody = raw;
+          }
+        }
+        const restOne: RestAsked = {
+          method: req.method ?? "GET",
+          path: req.url.slice(basePath.length),
+          body: parsedBody,
+        };
+        restAsked.push(restOne);
+        authHeaders.push(authHeader);
+        const reply = await options.rest(restOne, authHeader);
+        res.writeHead(reply.status, { "content-type": "application/json" });
+        if (reply.rawBody !== undefined) res.end(reply.rawBody);
+        else res.end(reply.body === undefined ? "" : JSON.stringify(reply.body));
+        return;
+      }
       if (req.method !== "POST" || req.url !== expectedPath) {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "not_found" }));
@@ -52,8 +93,6 @@ export const fakeLoop = async (
         params?: Record<string, unknown>;
       };
       const one: Asked = { method: request.method, params: request.params };
-      const authHeader =
-        typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
       asked.push(one);
       authHeaders.push(authHeader);
       const reply = await answer(one, authHeader);
@@ -84,6 +123,7 @@ export const fakeLoop = async (
     url,
     gateway,
     asked,
+    restAsked,
     authHeaders,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };

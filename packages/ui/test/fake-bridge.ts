@@ -14,14 +14,19 @@ import type {
   LoopAction,
   LoopActOptions,
   LoopActResult,
+  LoopAttachTicketDocumentResult,
   LoopBoardAnswer,
   LoopCancelRunResult,
   LoopChatResult,
+  LoopCreateTicketDocumentInput,
+  LoopCreateTicketDocumentResult,
   LoopCreateTicketInput,
   LoopCreateTicketResult,
+  LoopDetachTicketDocumentResult,
   LoopDismissBlockedRunResult,
   LoopDismissNoticesResult,
   LoopDismissNoticesTarget,
+  LoopDocumentTicketsAnswer,
   LoopGraphNodeAction,
   LoopGraphNodeEdits,
   LoopManyAction,
@@ -36,6 +41,7 @@ import type {
   LoopStatsAnswer,
   LoopSurface,
   LoopTicketAnswer,
+  LoopTicketDocumentsAnswer,
   LoopTimelineAnswer,
   LoopUpdateTicketInput,
   LoopUpdateTicketResult,
@@ -142,6 +148,39 @@ export const fakeBridge = (
           identifier: string,
           input: LoopUpdateTicketInput,
         ) => LoopUpdateTicketResult | Promise<LoopUpdateTicketResult>);
+    loopTicketDocuments?:
+      | LoopTicketDocumentsAnswer
+      | ((
+          projectKey: string,
+          identifier: string,
+        ) => LoopTicketDocumentsAnswer | Promise<LoopTicketDocumentsAnswer>);
+    loopAttachTicketDocument?:
+      | LoopAttachTicketDocumentResult
+      | ((
+          projectKey: string,
+          identifier: string,
+          documentId: string,
+        ) => LoopAttachTicketDocumentResult | Promise<LoopAttachTicketDocumentResult>);
+    loopDetachTicketDocument?:
+      | LoopDetachTicketDocumentResult
+      | ((
+          projectKey: string,
+          identifier: string,
+          documentId: string,
+        ) => LoopDetachTicketDocumentResult | Promise<LoopDetachTicketDocumentResult>);
+    loopDocumentTickets?:
+      | LoopDocumentTicketsAnswer
+      | ((
+          projectKey: string,
+          documentId: string,
+        ) => LoopDocumentTicketsAnswer | Promise<LoopDocumentTicketsAnswer>);
+    loopCreateTicketDocument?:
+      | LoopCreateTicketDocumentResult
+      | ((
+          projectKey: string,
+          identifier: string,
+          input: LoopCreateTicketDocumentInput,
+        ) => LoopCreateTicketDocumentResult | Promise<LoopCreateTicketDocumentResult>);
     /** What starting a conversation about a ticket comes to. Default: it started. */
     loopNotices?: Record<string, LoopNoticesAnswer>;
     loopDismissNotices?:
@@ -983,6 +1022,56 @@ export const fakeBridge = (
         typeof options.loopUpdateTicket === "function"
           ? options.loopUpdateTicket(projectKey, identifier, input)
           : (options.loopUpdateTicket ?? { kind: "ok", identifier }),
+    ),
+    loopTicketDocuments: record(
+      "loopTicketDocuments",
+      async (projectKey: string, identifier: string): Promise<LoopTicketDocumentsAnswer> =>
+        typeof options.loopTicketDocuments === "function"
+          ? options.loopTicketDocuments(projectKey, identifier)
+          : (options.loopTicketDocuments ?? { kind: "ok", documents: [] }),
+    ),
+    loopAttachTicketDocument: record(
+      "loopAttachTicketDocument",
+      async (
+        projectKey: string,
+        identifier: string,
+        documentId: string,
+      ): Promise<LoopAttachTicketDocumentResult> =>
+        typeof options.loopAttachTicketDocument === "function"
+          ? options.loopAttachTicketDocument(projectKey, identifier, documentId)
+          : (options.loopAttachTicketDocument ?? {
+              kind: "failed",
+              reason: "not_found",
+            }),
+    ),
+    loopDetachTicketDocument: record(
+      "loopDetachTicketDocument",
+      async (
+        projectKey: string,
+        identifier: string,
+        documentId: string,
+      ): Promise<LoopDetachTicketDocumentResult> =>
+        typeof options.loopDetachTicketDocument === "function"
+          ? options.loopDetachTicketDocument(projectKey, identifier, documentId)
+          : (options.loopDetachTicketDocument ?? { kind: "ok", detached: true }),
+    ),
+    loopDocumentTickets: record(
+      "loopDocumentTickets",
+      async (projectKey: string, documentId: string): Promise<LoopDocumentTicketsAnswer> =>
+        typeof options.loopDocumentTickets === "function"
+          ? options.loopDocumentTickets(projectKey, documentId)
+          : (options.loopDocumentTickets ?? { kind: "ok", tickets: [] }),
+    ),
+    loopCreateTicketDocument: record(
+      "loopCreateTicketDocument",
+      async (
+        projectKey: string,
+        identifier: string,
+        input: LoopCreateTicketDocumentInput,
+      ): Promise<LoopCreateTicketDocumentResult> =>
+        typeof options.loopCreateTicketDocument === "function"
+          ? options.loopCreateTicketDocument(projectKey, identifier, input)
+          : (options.loopCreateTicketDocument ?? { kind: "failed", reason: "no_server" }),
     ),
   };
   return {

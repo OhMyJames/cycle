@@ -16,13 +16,18 @@ import {
   answerStats,
   answerTicket,
   answerTimeline,
+  attachTicketDocument,
   type Called,
   callLoop,
   cancelLoopRun,
   createTicket,
+  createTicketDocument,
+  detachTicketDocument,
   dismissBlockedLoopRun,
   dismissNotices,
   type LoopGateway,
+  listDocumentTickets,
+  listTicketDocuments,
   loopFeed,
   readLoopProjects,
   readLoopRuns,
@@ -2513,5 +2518,367 @@ describe("creating and updating tickets (loop/tickets/create & loop/tickets/upda
       ["loop_ticket_written", { action: "update", result: "failure" }],
       ["loop_ticket_written", { action: "create", result: "failure" }],
     ]);
+  });
+});
+
+describe("ticket document links forward to the gateway and pass failure reasons through unchanged", () => {
+  const sampleDoc = {
+    id: "doc-1",
+    projectKey: "infra.CYC",
+    path: "tickets/CYC-653/spec.md",
+    createdBy: "u-1",
+    createdAt: "2026-12-10T00:00:00.000Z",
+    latestVersion: 1,
+  };
+  const sampleVersion = {
+    documentId: "doc-1",
+    version: 1,
+    size: 7,
+    sha256: "deadbeef",
+    contentType: "text/markdown; charset=utf-8",
+    createdBy: "u-1",
+    sessionId: null,
+    createdAt: "2026-12-10T00:00:00.000Z",
+    via: "desktop",
+  };
+  const sampleLink = {
+    projectKey: "infra.CYC",
+    ticketKey: "CYC-653",
+    documentId: "doc-1",
+    createdBy: "u-1",
+    createdAt: "2026-12-10T00:01:00.000Z",
+  };
+  const sampleTicketDoc = {
+    ...sampleDoc,
+    linkedBy: "u-1",
+    linkedAt: "2026-12-10T00:01:00.000Z",
+  };
+
+  test("listTicketDocuments forwards GET and passes gateway errors through verbatim", async () => {
+    const server = await fakeLoop(() => ({ result: {} }), {
+      rest: (req) => {
+        if (req.path === "/v1/projects/infra.CYC/tickets/CYC-653/documents") {
+          return { status: 200, body: { documents: [sampleTicketDoc] } };
+        }
+        return { status: 404, body: { error: "not_found" } };
+      },
+    });
+    try {
+      expect(
+        await listTicketDocuments({ gateway: server.gateway }, "infra.CYC", "CYC-653"),
+      ).toEqual({ kind: "ok", documents: [sampleTicketDoc] });
+      expect(
+        await listTicketDocuments({ gateway: server.gateway }, "infra.CYC", "CYC-999"),
+      ).toEqual({ kind: "failed", reason: "not_found" });
+      expect(server.restAsked).toEqual([
+        {
+          method: "GET",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
+          body: undefined,
+        },
+        {
+          method: "GET",
+          path: "/v1/projects/infra.CYC/tickets/CYC-999/documents",
+          body: undefined,
+        },
+      ]);
+      expect(server.authHeaders).toEqual(["Bearer test-access-token", "Bearer test-access-token"]);
+    } finally {
+      await server.close();
+    }
+    expect(await listTicketDocuments(undefined, "infra.CYC", "CYC-653")).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+    expect(await listTicketDocuments({ gateway: deadGateway() }, "infra.CYC", "CYC-653")).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+  });
+
+  test("attachTicketDocument and detachTicketDocument forward requests and preserve gateway failure reasons", async () => {
+    const server = await fakeLoop(() => ({ result: {} }), {
+      rest: (req) => {
+        if (
+          req.method === "POST" &&
+          req.path === "/v1/projects/infra.CYC/tickets/CYC-653/documents"
+        ) {
+          const body = req.body as { documentId?: string };
+          if (body.documentId === "doc-1") {
+            return { status: 201, body: { link: sampleLink, document: sampleDoc } };
+          }
+          if (body.documentId === "doc-forbidden") {
+            return { status: 403, body: { error: "forbidden", message: "not a project member" } };
+          }
+          return { status: 404, body: { error: "not_found" } };
+        }
+        if (
+          req.method === "DELETE" &&
+          req.path === "/v1/projects/infra.CYC/tickets/CYC-653/documents/doc-1"
+        ) {
+          return { status: 200, body: { detached: true } };
+        }
+        return {
+          status: 503,
+          body: { error: "custom_gateway_reason", message: "temporary outage" },
+        };
+      },
+    });
+    try {
+      expect(
+        await attachTicketDocument({ gateway: server.gateway }, "infra.CYC", "CYC-653", " doc-1 "),
+      ).toEqual({ kind: "ok", link: sampleLink, document: sampleDoc });
+      expect(
+        await attachTicketDocument(
+          { gateway: server.gateway },
+          "infra.CYC",
+          "CYC-653",
+          "doc-forbidden",
+        ),
+      ).toEqual({ kind: "failed", reason: "forbidden", message: "not a project member" });
+      expect(
+        await detachTicketDocument({ gateway: server.gateway }, "infra.CYC", "CYC-653", "doc-1"),
+      ).toEqual({ kind: "ok", detached: true });
+      expect(
+        await detachTicketDocument({ gateway: server.gateway }, "infra.CYC", "CYC-653", "doc-x"),
+      ).toEqual({ kind: "failed", reason: "custom_gateway_reason", message: "temporary outage" });
+      expect(server.restAsked).toEqual([
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
+          body: { documentId: "doc-1" },
+        },
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
+          body: { documentId: "doc-forbidden" },
+        },
+        {
+          method: "DELETE",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents/doc-1",
+          body: undefined,
+        },
+        {
+          method: "DELETE",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents/doc-x",
+          body: undefined,
+        },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("listDocumentTickets forwards GET and retries once on 401 after token renewal", async () => {
+    let token = "stale-token";
+    let renewed = 0;
+    const server = await fakeLoop(() => ({ result: {} }), {
+      rest: (_req, auth) => {
+        if (auth !== "Bearer fresh-token") {
+          return { status: 401, body: { error: "unauthorized" } };
+        }
+        return { status: 200, body: { tickets: [sampleLink] } };
+      },
+    });
+    const gw: LoopGateway = {
+      status: () => ({ open: true, state: "signed-in" }),
+      client: () => ({ issuer: server.url }),
+      tokenFor: async () => token,
+      renewNow: async () => {
+        renewed++;
+        token = "fresh-token";
+      },
+    };
+    try {
+      expect(await listDocumentTickets({ gateway: gw }, "infra.CYC", "doc-1")).toEqual({
+        kind: "ok",
+        tickets: [sampleLink],
+      });
+      expect(renewed).toBe(1);
+      expect(server.restAsked).toEqual([
+        { method: "GET", path: "/v1/projects/infra.CYC/documents/doc-1/tickets", body: undefined },
+        { method: "GET", path: "/v1/projects/infra.CYC/documents/doc-1/tickets", body: undefined },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("createTicketDocument creates under tickets/<key>/ and attaches in one call, passing through failures", async () => {
+    const server = await fakeLoop(() => ({ result: {} }), {
+      rest: (req) => {
+        if (req.method === "POST" && req.path === "/v1/projects/infra.CYC/documents") {
+          const body = req.body as { path?: string };
+          if (body.path === "tickets/CYC-653/dup.md") {
+            return { status: 409, body: { error: "document_exists" } };
+          }
+          if (body.path === "tickets/CYC-653/attach-fail.md") {
+            return {
+              status: 201,
+              body: {
+                document: { ...sampleDoc, id: "doc-attach-fail", path: body.path },
+                version: { ...sampleVersion, documentId: "doc-attach-fail" },
+              },
+            };
+          }
+          return {
+            status: 201,
+            body: {
+              document: { ...sampleDoc, path: body.path ?? sampleDoc.path },
+              version: sampleVersion,
+            },
+          };
+        }
+        if (
+          req.method === "POST" &&
+          req.path === "/v1/projects/infra.CYC/tickets/CYC-653/documents"
+        ) {
+          const body = req.body as { documentId?: string };
+          if (body.documentId === "doc-attach-fail") {
+            return { status: 403, body: { error: "forbidden", message: "cannot attach" } };
+          }
+          return { status: 201, body: { link: sampleLink, document: sampleDoc } };
+        }
+        return { status: 404, body: { error: "not_found" } };
+      },
+    });
+    try {
+      expect(
+        await createTicketDocument({ gateway: server.gateway }, "infra.CYC", "CYC-653", {
+          path: "spec.md",
+          content: "# Spec\n",
+          contentType: "text/markdown; charset=utf-8",
+        }),
+      ).toEqual({
+        kind: "ok",
+        document: sampleDoc,
+        version: sampleVersion,
+        link: sampleLink,
+      });
+      expect(
+        await createTicketDocument({ gateway: server.gateway }, "infra.CYC", "CYC-653", {
+          path: "tickets/CYC-653/already-prefixed.md",
+          content: "ok",
+        }),
+      ).toEqual({
+        kind: "ok",
+        document: { ...sampleDoc, path: "tickets/CYC-653/already-prefixed.md" },
+        version: sampleVersion,
+        link: sampleLink,
+      });
+      expect(
+        await createTicketDocument({ gateway: server.gateway }, "infra.CYC", "CYC-653", {
+          path: "dup.md",
+          content: "dup",
+        }),
+      ).toEqual({ kind: "failed", reason: "document_exists" });
+      expect(
+        await createTicketDocument({ gateway: server.gateway }, "infra.CYC", "CYC-653", {
+          path: "attach-fail.md",
+          content: "x",
+        }),
+      ).toEqual({ kind: "failed", reason: "forbidden", message: "cannot attach" });
+      expect(server.restAsked).toEqual([
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/documents",
+          body: {
+            path: "tickets/CYC-653/spec.md",
+            content: "# Spec\n",
+            contentType: "text/markdown; charset=utf-8",
+            via: "desktop",
+          },
+        },
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
+          body: { documentId: "doc-1" },
+        },
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/documents",
+          body: {
+            path: "tickets/CYC-653/already-prefixed.md",
+            content: "ok",
+            via: "desktop",
+          },
+        },
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
+          body: { documentId: "doc-1" },
+        },
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/documents",
+          body: {
+            path: "tickets/CYC-653/dup.md",
+            content: "dup",
+            via: "desktop",
+          },
+        },
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/documents",
+          body: {
+            path: "tickets/CYC-653/attach-fail.md",
+            content: "x",
+            via: "desktop",
+          },
+        },
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
+          body: { documentId: "doc-attach-fail" },
+        },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("ticket document helpers reject invalid inputs without contacting the gateway", async () => {
+    const server = await fakeLoop(() => ({ result: {} }), {
+      rest: () => ({ status: 200, body: {} }),
+    });
+    const loop = { gateway: server.gateway };
+    try {
+      expect(await listTicketDocuments(loop, "../bad", "CYC-1")).toEqual({
+        kind: "failed",
+        reason: "invalid_request",
+      });
+      expect(await listTicketDocuments(loop, "CYC", "OTHER-1")).toEqual({
+        kind: "failed",
+        reason: "invalid_request",
+      });
+      expect(await attachTicketDocument(loop, "CYC", "CYC-1", "   ")).toEqual({
+        kind: "failed",
+        reason: "invalid_request",
+      });
+      expect(await detachTicketDocument(loop, "CYC", "CYC-1", "")).toEqual({
+        kind: "failed",
+        reason: "invalid_request",
+      });
+      expect(await listDocumentTickets(loop, "../bad", "doc-1")).toEqual({
+        kind: "failed",
+        reason: "invalid_request",
+      });
+      expect(await listDocumentTickets(loop, "CYC", "")).toEqual({
+        kind: "failed",
+        reason: "invalid_request",
+      });
+      for (const badPath of ["", "   ", "/abs.md", "dir/", "../escape.md", "a//b.md", "a\\b.md"]) {
+        expect(
+          await createTicketDocument(loop, "CYC", "CYC-1", { path: badPath, content: "x" }),
+        ).toEqual({ kind: "failed", reason: "invalid_request" });
+      }
+      expect(await createTicketDocument(loop, "CYC", "CYC-1", null)).toEqual({
+        kind: "failed",
+        reason: "invalid_request",
+      });
+    } finally {
+      await server.close();
+    }
+    expect(server.restAsked).toEqual([]);
   });
 });

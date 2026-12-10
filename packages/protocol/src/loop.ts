@@ -31,6 +31,11 @@ export const LOOP_TIMELINE_LIST = "loop/timeline/list";
 export const LOOP_STATS_GET = "loop/stats/get";
 export const LOOP_OPERATOR_ACTIONS_LIST = "loop/operator/actions/list";
 export const LOOP_OPERATOR_ACTIONS_UNDO = "loop/operator/actions/undo";
+export const LOOP_TICKET_DOCUMENTS_LIST = "loop/ticket/documents/list";
+export const LOOP_TICKET_DOCUMENTS_ATTACH = "loop/ticket/documents/attach";
+export const LOOP_TICKET_DOCUMENTS_DETACH = "loop/ticket/documents/detach";
+export const LOOP_DOCUMENT_TICKETS_LIST = "loop/document/tickets/list";
+export const LOOP_TICKET_DOCUMENTS_CREATE = "loop/ticket/documents/create";
 
 export const LoopForgeSchema = zEnum("github gitlab");
 export type LoopForge = z.infer<typeof LoopForgeSchema>;
@@ -501,3 +506,82 @@ export const LoopOperatorActionsUndoResultSchema = obj({
   ...fields("actionId undoActionId", N1),
 });
 export type LoopOperatorActionsUndoResult = z.infer<typeof LoopOperatorActionsUndoResultSchema>;
+
+const DocIdTrimmed = S.trim().min(1).max(255);
+export const LoopDocumentRecordSchema = obj({
+  ...fields("id projectKey path createdBy createdAt", S1),
+  latestVersion: N1,
+});
+export type LoopDocumentRecord = z.infer<typeof LoopDocumentRecordSchema>;
+export const LoopDocumentVersionRecordSchema = obj({
+  ...fields("documentId sha256 contentType createdBy createdAt via", S1),
+  version: N1,
+  size: N0,
+  sessionId: S1N,
+});
+export type LoopDocumentVersionRecord = z.infer<typeof LoopDocumentVersionRecordSchema>;
+export const LoopDocumentTicketLinkSchema = obj(
+  fields("projectKey ticketKey documentId createdBy createdAt", S1),
+);
+export type LoopDocumentTicketLink = z.infer<typeof LoopDocumentTicketLinkSchema>;
+export const LoopTicketDocumentSchema = LoopDocumentRecordSchema.extend(
+  fields("linkedBy linkedAt", S1),
+);
+export type LoopTicketDocument = z.infer<typeof LoopTicketDocumentSchema>;
+
+export const LoopTicketDocumentsListParamsSchema = obj(fields("project key", S1));
+export type LoopTicketDocumentsListParams = z.infer<typeof LoopTicketDocumentsListParamsSchema>;
+export const LoopTicketDocumentsListResultSchema = obj({
+  documents: arr(LoopTicketDocumentSchema),
+});
+export type LoopTicketDocumentsListResult = z.infer<typeof LoopTicketDocumentsListResultSchema>;
+
+export const LoopTicketDocumentsAttachParamsSchema = obj({
+  ...fields("project key", S1),
+  documentId: DocIdTrimmed,
+});
+export type LoopTicketDocumentsAttachParams = z.infer<typeof LoopTicketDocumentsAttachParamsSchema>;
+export const LoopTicketDocumentsAttachResultSchema = obj({
+  link: LoopDocumentTicketLinkSchema,
+  document: LoopDocumentRecordSchema,
+});
+export type LoopTicketDocumentsAttachResult = z.infer<typeof LoopTicketDocumentsAttachResultSchema>;
+
+export const LoopTicketDocumentsDetachParamsSchema = obj({
+  ...fields("project key", S1),
+  documentId: DocIdTrimmed,
+});
+export type LoopTicketDocumentsDetachParams = z.infer<typeof LoopTicketDocumentsDetachParamsSchema>;
+export const LoopTicketDocumentsDetachResultSchema = obj({ detached: B });
+export type LoopTicketDocumentsDetachResult = z.infer<typeof LoopTicketDocumentsDetachResultSchema>;
+
+export const LoopDocumentTicketsListParamsSchema = obj({
+  project: S1,
+  documentId: DocIdTrimmed,
+});
+export type LoopDocumentTicketsListParams = z.infer<typeof LoopDocumentTicketsListParamsSchema>;
+export const LoopDocumentTicketsListResultSchema = obj({
+  tickets: arr(LoopDocumentTicketLinkSchema),
+});
+export type LoopDocumentTicketsListResult = z.infer<typeof LoopDocumentTicketsListResultSchema>;
+
+export const LoopTicketDocumentsCreateParamsSchema = obj({
+  ...fields("project key", S1),
+  path: S.trim().min(1).max(1024),
+  content: S,
+  encoding: zEnum("utf8 base64").optional(),
+  contentType: S1.max(255).optional(),
+});
+export type LoopTicketDocumentsCreateParams = z.infer<typeof LoopTicketDocumentsCreateParamsSchema>;
+export const LoopTicketDocumentsCreateResultSchema = obj({
+  document: LoopDocumentRecordSchema,
+  version: LoopDocumentVersionRecordSchema,
+  link: LoopDocumentTicketLinkSchema,
+});
+export type LoopTicketDocumentsCreateResult = z.infer<typeof LoopTicketDocumentsCreateResultSchema>;
+
+export const LoopTicketDocumentErrorSchema = obj({
+  error: S1,
+  message: S.optional(),
+});
+export type LoopTicketDocumentError = z.infer<typeof LoopTicketDocumentErrorSchema>;
