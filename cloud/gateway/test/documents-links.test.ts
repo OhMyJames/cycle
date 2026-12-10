@@ -461,6 +461,24 @@ describe("document-ticket links: membership, cross-project rejection, auth", () 
     expect(
       (await call("GET", "/v1/projects/alpha/tickets/%20CYC-1/documents", adminToken)).status,
     ).toBe(400);
+    for (const badTicket of ["not-a-ticket", "foo", "CYC-0", "CYC-abc", "123"]) {
+      expect(
+        (await call("GET", `/v1/projects/alpha/tickets/${badTicket}/documents`, adminToken)).status,
+      ).toBe(400);
+      expect(
+        (
+          await call("POST", `/v1/projects/alpha/tickets/${badTicket}/documents`, adminToken, {
+            documentId: doc.id,
+          })
+        ).status,
+      ).toBe(400);
+    }
+    for (const validTicket of ["CYCL-57", "infra.CYC-653"]) {
+      expect(
+        (await call("GET", `/v1/projects/alpha/tickets/${validTicket}/documents`, adminToken))
+          .status,
+      ).toBe(200);
+    }
 
     expect(
       (await call("DELETE", "/v1/projects/alpha/tickets/CYC-1/documents", adminToken)).status,

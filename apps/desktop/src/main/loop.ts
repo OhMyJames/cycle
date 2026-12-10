@@ -1037,7 +1037,14 @@ export const createTicketDocument = async (
   );
   if (!docParsed.success || !verParsed.success) return fail("invalid_response");
   const attached = await attachTicketDocument(l, parsed.data.project, key, docParsed.data.id);
-  if (attached.kind !== "ok") return attached;
+  if (attached.kind !== "ok") {
+    const detail = attached.message ? `: ${attached.message}` : ` (${attached.reason})`;
+    return {
+      kind: "failed",
+      reason: attached.reason,
+      message: `Document created at ${docParsed.data.path}, but attaching it failed${detail}`,
+    };
+  }
   return {
     kind: "ok",
     document: docParsed.data,

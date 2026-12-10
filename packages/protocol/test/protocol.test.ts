@@ -1028,6 +1028,10 @@ test("loop/tickets/create and loop/tickets/update schemas validate params and re
       acceptance: [],
       links: [],
       updatedAt: "2026-12-09T09:00:00.000Z",
+      legacyDocuments: [
+        { id: 10, title: "Spec", version: 2, locked: true, archived: false },
+        { id: 11, title: "Old", version: 0, locked: false, archived: true },
+      ],
     }).success,
   ).toBe(true);
 });

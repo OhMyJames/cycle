@@ -15,6 +15,7 @@ const utf8Encoder = new TextEncoder();
 const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const POSITIVE_INT_RE = /^[1-9]\d{0,9}$/;
+const TICKET_KEY_RE = /^(?:[A-Za-z0-9_-]{1,32}\.)?[A-Za-z][A-Za-z0-9_-]{0,31}-[1-9]\d{0,8}$/;
 const MEDIA_TYPE_RE =
   /^[A-Za-z0-9!#$%&'*+.^_`|~-]+\/[A-Za-z0-9!#$%&'*+.^_`|~-]+(?:\s*;\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+=(?:[A-Za-z0-9!#$%&'*+.^_`|~-]+|"(?:[ \x21\x23-\x5b\x5d-\x7e]|\\[ \x21-\x7e])*"))*$/;
 
@@ -119,14 +120,8 @@ export function validateTicketKey(
   if (raw.length > MAX_TICKET_KEY_LENGTH) {
     return { ok: false, message: `ticketKey exceeds ${MAX_TICKET_KEY_LENGTH} characters` };
   }
-  if (
-    hasControlChar(raw) ||
-    raw.includes("/") ||
-    raw.includes("\\") ||
-    raw === "." ||
-    raw === ".."
-  ) {
-    return { ok: false, message: "ticketKey contains invalid characters" };
+  if (!TICKET_KEY_RE.test(raw)) {
+    return { ok: false, message: "ticketKey must match <PROJECT>-<NUMBER>" };
   }
   return { ok: true, ticketKey: raw };
 }

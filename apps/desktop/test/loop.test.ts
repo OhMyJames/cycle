@@ -2721,6 +2721,15 @@ describe("ticket document links forward to the gateway and pass failure reasons 
               },
             };
           }
+          if (body.path === "tickets/CYC-653/attach-fail-plain.md") {
+            return {
+              status: 201,
+              body: {
+                document: { ...sampleDoc, id: "doc-attach-fail-plain", path: body.path },
+                version: { ...sampleVersion, documentId: "doc-attach-fail-plain" },
+              },
+            };
+          }
           return {
             status: 201,
             body: {
@@ -2736,6 +2745,9 @@ describe("ticket document links forward to the gateway and pass failure reasons 
           const body = req.body as { documentId?: string };
           if (body.documentId === "doc-attach-fail") {
             return { status: 403, body: { error: "forbidden", message: "cannot attach" } };
+          }
+          if (body.documentId === "doc-attach-fail-plain") {
+            return { status: 404, body: { error: "not_found" } };
           }
           return { status: 201, body: { link: sampleLink, document: sampleDoc } };
         }
@@ -2777,7 +2789,23 @@ describe("ticket document links forward to the gateway and pass failure reasons 
           path: "attach-fail.md",
           content: "x",
         }),
-      ).toEqual({ kind: "failed", reason: "forbidden", message: "cannot attach" });
+      ).toEqual({
+        kind: "failed",
+        reason: "forbidden",
+        message:
+          "Document created at tickets/CYC-653/attach-fail.md, but attaching it failed: cannot attach",
+      });
+      expect(
+        await createTicketDocument({ gateway: server.gateway }, "infra.CYC", "CYC-653", {
+          path: "attach-fail-plain.md",
+          content: "x",
+        }),
+      ).toEqual({
+        kind: "failed",
+        reason: "not_found",
+        message:
+          "Document created at tickets/CYC-653/attach-fail-plain.md, but attaching it failed (not_found)",
+      });
       expect(server.restAsked).toEqual([
         {
           method: "POST",
@@ -2830,6 +2858,20 @@ describe("ticket document links forward to the gateway and pass failure reasons 
           method: "POST",
           path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
           body: { documentId: "doc-attach-fail" },
+        },
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/documents",
+          body: {
+            path: "tickets/CYC-653/attach-fail-plain.md",
+            content: "x",
+            via: "desktop",
+          },
+        },
+        {
+          method: "POST",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
+          body: { documentId: "doc-attach-fail-plain" },
         },
       ]);
     } finally {

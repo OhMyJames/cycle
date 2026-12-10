@@ -341,7 +341,7 @@ export type LoopTicketAttention = z.infer<typeof LoopTicketAttentionSchema>;
 export const LoopLegacyDocumentSchema = obj({
   id: N1,
   title: S,
-  version: N1,
+  version: N0,
   locked: B,
   archived: B,
 });
