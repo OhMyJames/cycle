@@ -194,7 +194,12 @@ export async function reviewTask(h: F.FlowHost, input: ReviewInput): Promise<Rev
       base: input.worktree === undefined ? headSha : config.baseRef,
       name: wtName,
     };
-    const [agent, { instructions }] = [sessionAgent(config, "review"), config.roles.review];
+    const ticketAgent =
+      input.context.kind === "ticket" ? store.ticketAgent(input.context.issue.number) : null;
+    const [agent, { instructions }] = [
+      sessionAgent(config, "review", ticketAgent),
+      config.roles.review,
+    ];
     let [tried, lastFailure, diff] = [0, null as string | null, undefined as string | undefined];
     const runAttempt = async (
       attempt: number,

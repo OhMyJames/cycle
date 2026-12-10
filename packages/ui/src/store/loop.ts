@@ -23,6 +23,7 @@ import type {
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopSetTicketAgentResult,
   LoopStats,
   LoopSurface,
   LoopTicketAnswer,
@@ -463,6 +464,13 @@ export class LoopSlice {
     input: LoopUpdateTicketInput,
   ): Promise<LoopUpdateTicketResult> =>
     this.#writeTicket(key, () => this.#kit.bridge.loopUpdateTicket(key, id, input));
+
+  setTicketAgent = (
+    key: string,
+    id: string,
+    agent: string | null,
+  ): Promise<LoopSetTicketAgentResult> =>
+    this.#writeTicket(key, () => this.#kit.bridge.loopSetTicketAgent(key, id, agent));
 
   actMany = async (
     key: string,

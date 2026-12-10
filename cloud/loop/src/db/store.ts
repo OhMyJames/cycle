@@ -5,7 +5,7 @@ import { CriteriaBook } from "../criteria.ts";
 import { type TaskGraph, TaskGraphSchema } from "../graph.ts";
 import { computeStats, type Stats } from "../stats.ts";
 import * as S from "../store.ts";
-import { resolveProjectIssueKey } from "../types.ts";
+import { resolveProjectIssueKey, shortProjectKey } from "../types.ts";
 
 type Stmt = ReturnType<Database["query"]>;
 type RawRow = Record<string, unknown>;
@@ -179,6 +179,13 @@ const UPSERT_RUN_SQL = `INSERT INTO runs (${RUN_COLS}) VALUES (${Array(15).fill(
   .slice(1)
   .map((c) => `${c} = excluded.${c}`)
   .join(", ")}`;
+
+export type TicketAgentActor = { actor: string; actorKind?: string };
+export type TicketAgentChange = {
+  previous: string | null;
+  agent: string | null;
+  actionId: number;
+};
 
 export type StoreOps = SqliteStore;
 export class SqliteStore {
@@ -1104,6 +1111,67 @@ export class SqliteStore {
       kind: r.kind as string,
       data: jp(r.data),
     }));
+
+  ticketAgent(ticketNumber: number): string | null {
+    const r = this.#get<{ agent: string }>(
+      "SELECT agent FROM ticket_agents WHERE project_key = ? AND ticket_number = ?",
+      this.projectKey,
+      ticketNumber,
+    );
+    return r ? r.agent : null;
+  }
+  ticketAgents(): Map<number, string> {
+    const rows = this.#all<{ ticket_number: number; agent: string }>(
+      "SELECT ticket_number, agent FROM ticket_agents WHERE project_key = ? ORDER BY ticket_number",
+      this.projectKey,
+    );
+    return new Map(rows.map((r) => [r.ticket_number, r.agent]));
+  }
+  setTicketAgent(
+    ticketNumber: number,
+    agent: string | null,
+    who: string | TicketAgentActor,
+    runKey?: string,
+  ): TicketAgentChange {
+    if (!Number.isSafeInteger(ticketNumber) || ticketNumber <= 0)
+      throw new Error(`invalid ticket number: ${ticketNumber}`);
+    const next = agent === null ? null : agent.trim();
+    if (next !== null && next === "") throw new Error("ticket agent must be non-empty or null");
+    const actor = (typeof who === "string" ? who : who.actor).trim();
+    if (!actor) throw new Error("ticket agent change requires an actor");
+    const actorKind = typeof who === "string" ? undefined : who.actorKind;
+    const auditKey =
+      runKey ??
+      (this.projectKey !== ""
+        ? `${shortProjectKey(this.projectKey)}-${ticketNumber}`
+        : `#${ticketNumber}`);
+    return this.transaction(() => {
+      const previous = this.ticketAgent(ticketNumber);
+      if (next === null)
+        this.#run(
+          "DELETE FROM ticket_agents WHERE project_key = ? AND ticket_number = ?",
+          this.projectKey,
+          ticketNumber,
+        );
+      else
+        this.#run(
+          "INSERT INTO ticket_agents (project_key, ticket_number, agent, updated_at, updated_by) VALUES (?, ?, ?, ?, ?) ON CONFLICT (project_key, ticket_number) DO UPDATE SET agent = excluded.agent, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+          this.projectKey,
+          ticketNumber,
+          next,
+          this.#iso(),
+          actor,
+        );
+      const actionId = this.action(auditKey, "ticket_agent_set", {
+        ticketNumber,
+        previous,
+        agent: next,
+        actor,
+        ...(actorKind !== undefined ? { actorKind } : {}),
+      });
+      return { previous, agent: next, actionId };
+    });
+  }
 }
 
 const addPk = (t: string, idx: string, cols: string) => [
@@ -1178,6 +1246,7 @@ export const MIGRATIONS: readonly string[] = [
   ].map(([n, def]) => `CREATE INDEX IF NOT EXISTS ${n} ON ${def}`),
   "ALTER TABLE notices ADD COLUMN dismissed_at TEXT",
   "ALTER TABLE notices ADD COLUMN dismissed_by TEXT",
+  "CREATE TABLE ticket_agents (project_key TEXT NOT NULL, ticket_number INTEGER NOT NULL, agent TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL, PRIMARY KEY (project_key, ticket_number))",
 ];
 
 export const ALLOWED =

@@ -2089,6 +2089,34 @@ button[data-slot="loop-ticket-title"] {
   line-height: var(--cycle-leading-meta);
 }
 
+[data-slot="loop-detail-agent"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+[data-slot="loop-detail-agent-row"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--cycle-border-subtle);
+  border-radius: var(--ui-radius);
+  background: var(--cycle-surface-message);
+}
+
+[data-slot="loop-detail-agent-label"] {
+  font-size: var(--cycle-text-ui);
+  font-weight: 500;
+  color: var(--cycle-ink-secondary);
+}
+
+[data-slot="loop-detail-agent-value"] {
+  font-size: var(--cycle-text-ui);
+  color: var(--cycle-ink);
+}
+
 [data-slot="loop-attention-card"] {
   display: flex;
   flex-direction: column;

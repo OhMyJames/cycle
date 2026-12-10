@@ -34,6 +34,7 @@ import type {
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopSetTicketAgentResult,
   LoopStatsAnswer,
   LoopSurface,
   LoopTicketAnswer,
@@ -149,6 +150,13 @@ export const fakeBridge = (
           identifier: string,
           input: LoopUpdateTicketInput,
         ) => LoopUpdateTicketResult | Promise<LoopUpdateTicketResult>);
+    loopSetTicketAgent?:
+      | LoopSetTicketAgentResult
+      | ((
+          projectKey: string,
+          identifier: string,
+          agent: string | null,
+        ) => LoopSetTicketAgentResult | Promise<LoopSetTicketAgentResult>);
     /** What starting a conversation about a ticket comes to. Default: it started. */
     loopNotices?: Record<string, LoopNoticesAnswer>;
     loopDismissNotices?:
@@ -1002,6 +1010,17 @@ export const fakeBridge = (
               sessionId: `project-chat-${projectKey}`,
               created: true,
             }),
+    ),
+    loopSetTicketAgent: record(
+      "loopSetTicketAgent",
+      async (
+        projectKey: string,
+        identifier: string,
+        agent: string | null,
+      ): Promise<LoopSetTicketAgentResult> =>
+        typeof options.loopSetTicketAgent === "function"
+          ? options.loopSetTicketAgent(projectKey, identifier, agent)
+          : (options.loopSetTicketAgent ?? { kind: "ok", identifier, agent }),
     ),
   };
   return {

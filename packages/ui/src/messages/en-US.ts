@@ -929,6 +929,14 @@ export const enUS = {
   "loop.field.type": "Type",
   "loop.field.priority": "Priority",
   "loop.field.priorityNone": "No priority",
+  "loop.field.agent": "Agent",
+  "loop.agent.projectDefault": "Follow project settings",
+  "loop.agent.fail.not_allowed":
+    "Agent can only be changed in Backlog or Todo. Move the ticket back to Backlog first.",
+  "loop.agent.fail.agent_unavailable":
+    "This Loop cannot run the selected agent. The previous selection was kept.",
+  "loop.agent.fail.unsupported":
+    "This Loop server does not support choosing an agent per ticket yet.",
   "loop.type.Feature": "Feature",
   "loop.type.Bug": "Bug",
   "loop.type.Design": "Design",
