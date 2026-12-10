@@ -78,9 +78,13 @@ const must = <V>(v: V | null | undefined, reason: string): V => {
   if (v == null) throw invalid(reason);
   return v;
 };
-const [BOARD_TTL_MS, ELIGIBILITY_TTL_MS, ELIGIBILITY_BUDGET, PERMISSION_TTL_MS] = [
-  15_000, 60_000, 40, 86_400_000,
-];
+const [
+  BOARD_TTL_MS,
+  ELIGIBILITY_TTL_MS,
+  ELIGIBILITY_BUDGET,
+  PERMISSION_TTL_MS,
+  CREATE_IDEMPOTENCY_TTL_MS,
+] = [15_000, 60_000, 40, 86_400_000, 600_000];
 export const STALE_HEARTBEAT_MS = 15 * 60_000;
 const DEFAULT_ELIGIBILITY: EligibilityCfg = {
   maxCriteria: 8,
@@ -508,6 +512,7 @@ export class LoopApiHandler {
   readonly #eligibilityGen = new Map<string, number>();
   readonly #reading = new Map<string, Promise<P.LoopBoard>>();
   readonly #writing = new Map<string, Promise<unknown>>();
+  readonly #createKeys = new Map<string, { key: string; at: number }>();
 
   constructor(api: LoopApi) {
     this.#api = api;
@@ -1306,7 +1311,7 @@ export class LoopApiHandler {
         out = { status: "failed", reason: failWord(e) };
       }
       const extra = out.status === "failed" ? { reason: out.reason } : {};
-      p.store.action(out.status === "ok" ? out.key : pk, "ticket_create", {
+      p.store.action(out.status === "ok" ? out.key : "ticket:create", "ticket_create", {
         actor: d.actor,
         actorKind: d.actorKind,
         status: out.status,
@@ -1324,6 +1329,14 @@ export class LoopApiHandler {
     d: z.infer<typeof P.LoopTicketsCreateParamsSchema>,
   ): Promise<P.LoopTicketsCreateResult> {
     if (!p.tracker.createIssue) return { status: "failed", reason: "refused" };
+    const nowMs = this.#api.now().getTime();
+    const idemKey = d.idempotencyKey ? `${p.projectKey}:${d.idempotencyKey}` : undefined;
+    if (idemKey !== undefined) {
+      for (const [k, v] of this.#createKeys)
+        if (nowMs - v.at >= CREATE_IDEMPOTENCY_TTL_MS) this.#createKeys.delete(k);
+      const hit = this.#createKeys.get(idemKey);
+      if (hit !== undefined) return { status: "ok", key: hit.key };
+    }
     const setup = setupOf(await p.tracker.getProject());
     const backlog = setup.columns.find((c) => c.stateType === "backlog");
     const typeId = resolveTypeId(p, setup, d.type);
@@ -1336,7 +1349,9 @@ export class LoopApiHandler {
       parentId: null,
       ...(d.priority ? { priority: d.priority } : {}),
     });
-    return { status: "ok", key: `${T.shortProjectKey(p.projectKey)}-${created.number}` };
+    const key = `${T.shortProjectKey(p.projectKey)}-${created.number}`;
+    if (idemKey !== undefined) this.#createKeys.set(idemKey, { key, at: nowMs });
+    return { status: "ok", key };
   }
 
   async #updateTicket(raw: unknown, scope?: ProjectScope): Promise<P.LoopTicketsUpdateResult> {
@@ -1372,25 +1387,39 @@ export class LoopApiHandler {
   ): Promise<P.LoopTicketsUpdateResult> {
     const parsed = T.resolveProjectIssueKey(p.projectKey, d.key);
     if (!parsed) return { status: "failed", reason: "not_found" };
-    const [rawProject, issue] = await Promise.all([
-      p.tracker.getProject(),
-      this.#getOrNotFound(p, parsed.number),
-    ]);
-    const setup = setupOf(rawProject);
-    if (!issue) return { status: "failed", reason: "not_found" };
-    if (setup.columns.find((c) => c.id === issue.columnId)?.stateType !== "backlog")
-      return { status: "failed", reason: "not_allowed" };
-    if ((issue.updatedAt ?? null) !== d.expectedUpdatedAt)
-      return { status: "failed", reason: "conflict" };
-    const patch: { title?: string; description?: string; priority?: T.Priority | null } = {
-      ...(d.title !== undefined ? { title: d.title } : {}),
-      ...(d.body !== undefined ? { description: d.body } : {}),
-      ...(d.priority !== undefined ? { priority: d.priority } : {}),
+    const runKey = p.store.findRun(p.projectKey, d.key)?.key ?? parsed.shortKey;
+    const write = async (): Promise<P.LoopTicketsUpdateResult> => {
+      const [rawProject, issue] = await Promise.all([
+        p.tracker.getProject(),
+        this.#getOrNotFound(p, parsed.number),
+      ]);
+      const setup = setupOf(rawProject);
+      if (!issue) return { status: "failed", reason: "not_found" };
+      if (setup.columns.find((c) => c.id === issue.columnId)?.stateType !== "backlog")
+        return { status: "failed", reason: "not_allowed" };
+      if (
+        p.store.pendingIntents().some((i) => {
+          const rp = T.resolveProjectIssueKey(p.projectKey, i.runKey);
+          return rp?.number === parsed.number;
+        })
+      )
+        return { status: "failed", reason: "conflict" };
+      if (!issue.updatedAt || !d.expectedUpdatedAt || issue.updatedAt !== d.expectedUpdatedAt)
+        return { status: "failed", reason: "conflict" };
+      const patch: { title?: string; description?: string; priority?: T.Priority | null } = {
+        ...(d.title !== undefined ? { title: d.title } : {}),
+        ...(d.body !== undefined ? { description: d.body } : {}),
+        ...(d.priority !== undefined ? { priority: d.priority } : {}),
+      };
+      if (!(await writeIssuePatch(p.tracker, issue, patch)))
+        return { status: "failed", reason: "refused" };
+      const fresh = await this.#getOrNotFound(p, parsed.number).catch(() => null);
+      return { status: "ok", key: issue.key, updatedAt: fresh?.updatedAt ?? null };
     };
-    if (!(await writeIssuePatch(p.tracker, issue, patch)))
-      return { status: "failed", reason: "refused" };
-    const fresh = await this.#getOrNotFound(p, parsed.number).catch(() => null);
-    return { status: "ok", key: issue.key, updatedAt: fresh?.updatedAt ?? null };
+    if (!p.runIfInactive) return write();
+    const guarded = await p.runIfInactive(runKey, write);
+    if (guarded.status !== "ok") return { status: "failed", reason: "conflict" };
+    return guarded.value;
   }
 
   async #actAll(ctx: ActCtx, keys: string[]): Promise<P.LoopTicketResult[]> {

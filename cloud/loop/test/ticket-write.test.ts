@@ -314,6 +314,7 @@ describe("loop/tickets/create", () => {
       expect(res).toEqual({ status: "failed", reason });
     }
     const actions = store.actions().filter((a) => a.kind === "ticket_create");
+    expect(actions.every((a) => a.runKey === "ticket:create")).toBe(true);
     expect(actions.map((a) => a.data)).toEqual([
       { actor: actor.actor, actorKind: "desktop", status: "failed", reason: "offline" },
       { actor: actor.actor, actorKind: "desktop", status: "failed", reason: "forbidden" },
@@ -340,6 +341,32 @@ describe("loop/tickets/create", () => {
     expect(after.columns.find((c) => c.stateType === "backlog")?.cards.map((c) => c.key)).toEqual([
       "CYC-10",
     ]);
+  });
+
+  test("reuses the created key when retried with the same idempotencyKey and accepts bodies over 50k chars", async () => {
+    const longBody = "a".repeat(60_000);
+    const first = LoopTicketsCreateResultSchema.parse(
+      await api.call(LOOP_TICKETS_CREATE, {
+        project: "infra.CYC",
+        title: "Idempotent ticket",
+        body: longBody,
+        idempotencyKey: "req-1",
+        ...actor,
+      }),
+    );
+    const retry = LoopTicketsCreateResultSchema.parse(
+      await api.call(LOOP_TICKETS_CREATE, {
+        project: "infra.CYC",
+        title: "Idempotent ticket",
+        body: longBody,
+        idempotencyKey: "req-1",
+        ...actor,
+      }),
+    );
+    expect(first).toEqual({ status: "ok", key: "CYC-10" });
+    expect(retry).toEqual({ status: "ok", key: "CYC-10" });
+    expect(tracker.createdInputs).toHaveLength(1);
+    expect(tracker.issues.get(10)?.description.length).toBe(60_000);
   });
 });
 
@@ -387,7 +414,6 @@ describe("loop/tickets/update", () => {
       typeId: 21,
     });
 
-    // Clearing priority to null is also supported.
     const cleared = LoopTicketsUpdateResultSchema.parse(
       await api.call(LOOP_TICKETS_UPDATE, {
         project: "infra.CYC",
@@ -470,6 +496,86 @@ describe("loop/tickets/update", () => {
       kind: "ticket_update",
       data: { actor: actor.actor, actorKind: "desktop", status: "failed", reason: "conflict" },
     });
+  });
+
+  test("returns conflict when server updatedAt is missing even if expectedUpdatedAt is null", async () => {
+    tracker.seed(62, {
+      columnId: 1,
+      title: "No timestamp",
+      updatedAt: null,
+    });
+    const res = LoopTicketsUpdateResultSchema.parse(
+      await api.call(LOOP_TICKETS_UPDATE, {
+        project: "infra.CYC",
+        key: "CYC-62",
+        title: "Overwrite attempt",
+        expectedUpdatedAt: null,
+        ...actor,
+      }),
+    );
+    expect(res).toEqual({ status: "failed", reason: "conflict" });
+    expect(tracker.updatePatches).toHaveLength(0);
+    expect(tracker.issues.get(62)?.title).toBe("No timestamp");
+  });
+
+  test("returns conflict when ticket has an active run or pending intent", async () => {
+    tracker.seed(63, { columnId: 1, updatedAt: "2026-12-09T09:00:00.000Z" });
+    const guardedApi = new LoopApiHandler({
+      version: "test",
+      startedAt: now(),
+      now,
+      log: () => {},
+      projects: [
+        {
+          projectKey: "infra.CYC",
+          tracker,
+          store,
+          workers: 1,
+          labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+          runIfInactive: async () => ({ status: "active" }),
+        },
+      ],
+    });
+    const activeRes = LoopTicketsUpdateResultSchema.parse(
+      await guardedApi.call(LOOP_TICKETS_UPDATE, {
+        project: "infra.CYC",
+        key: "CYC-63",
+        title: "During active run",
+        expectedUpdatedAt: "2026-12-09T09:00:00.000Z",
+        ...actor,
+      }),
+    );
+    expect(activeRes).toEqual({ status: "failed", reason: "conflict" });
+    expect(tracker.updatePatches).toHaveLength(0);
+
+    store.intent("CYC-63", "move", { issueId: 163, issueNumber: 63, columnId: 2 }, "move:CYC-63:1");
+    const intentRes = LoopTicketsUpdateResultSchema.parse(
+      await api.call(LOOP_TICKETS_UPDATE, {
+        project: "infra.CYC",
+        key: "CYC-63",
+        title: "During pending intent",
+        expectedUpdatedAt: "2026-12-09T09:00:00.000Z",
+        ...actor,
+      }),
+    );
+    expect(intentRes).toEqual({ status: "failed", reason: "conflict" });
+    expect(tracker.updatePatches).toHaveLength(0);
+  });
+
+  test("accepts updating a body longer than 50,000 characters", async () => {
+    const longBody = "x".repeat(60_000);
+    tracker.seed(64, { columnId: 1, description: longBody, updatedAt: "2026-12-09T09:00:00.000Z" });
+    const res = LoopTicketsUpdateResultSchema.parse(
+      await api.call(LOOP_TICKETS_UPDATE, {
+        project: "infra.CYC",
+        key: "CYC-64",
+        body: `${longBody}!`,
+        expectedUpdatedAt: "2026-12-09T09:00:00.000Z",
+        ...actor,
+      }),
+    );
+    expect(res.status).toBe("ok");
+    expect(tracker.issues.get(64)?.description.length).toBe(60_001);
   });
 
   test("returns not_found for missing ticket and existing reason words on tracker errors", async () => {

@@ -2216,6 +2216,7 @@ describe("creating and updating tickets (loop/tickets/create & loop/tickets/upda
           body: "详细说明",
           type: "Bug",
           priority: "high",
+          idempotencyKey: "req-101",
         }),
       ).toEqual({ kind: "ok", identifier: "CYC-101" });
 
@@ -2237,6 +2238,7 @@ describe("creating and updating tickets (loop/tickets/create & loop/tickets/upda
           body: "详细说明",
           type: "Bug",
           priority: "high",
+          idempotencyKey: "req-101",
           actor: "小明",
           actorKind: "desktop",
         },

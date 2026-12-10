@@ -284,9 +284,10 @@ export type LoopTicketWriteFailReason = z.infer<typeof LoopTicketWriteFailReason
 export const LoopTicketsCreateParamsSchema = obj({
   project: S1,
   title: S.trim().min(1).max(300),
-  body: S.max(50_000).default(""),
+  body: S.default(""),
   type: LoopTicketTypeSchema.default("Feature"),
   priority: LoopTicketPrioritySchema.nullable().optional(),
+  idempotencyKey: S1.max(128).optional(),
   actor: S1.max(100),
   actorKind: LoopActorKindSchema,
 });
@@ -301,7 +302,7 @@ export const LoopTicketsUpdateParamsSchema = obj({
   project: S1,
   key: S1,
   title: S.trim().min(1).max(300).optional(),
-  body: S.max(50_000).optional(),
+  body: S.optional(),
   priority: LoopTicketPrioritySchema.nullable().optional(),
   expectedUpdatedAt: S1N,
   actor: S1.max(100),

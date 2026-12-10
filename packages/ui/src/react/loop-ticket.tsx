@@ -525,6 +525,7 @@ export function CreateTicketDialog({
   const [type, setType] = useState<LoopTicketType>("Feature");
   const [priority, setPriority] = useState<LoopTicketPriority | "">("");
   const [problem, setProblem] = useState<string | undefined>();
+  const idempotencyKeyRef = useRef(crypto.randomUUID());
 
   useEffect(() => {
     if (!open) {
@@ -533,6 +534,7 @@ export function CreateTicketDialog({
       setType("Feature");
       setPriority("");
       setProblem(undefined);
+      idempotencyKeyRef.current = crypto.randomUUID();
     }
   }, [open]);
 
@@ -564,6 +566,7 @@ export function CreateTicketDialog({
           body,
           type,
           ...(priority !== "" ? { priority } : {}),
+          idempotencyKey: idempotencyKeyRef.current,
         });
         if (res.kind === "failed") {
           setProblem(t(`loop.fail.${res.reason}`));
@@ -609,7 +612,6 @@ export function CreateTicketDialog({
         label={t("loop.field.body")}
         kind="loop-ticket-body"
         rows={6}
-        maxLength={50_000}
         value={body}
         onChange={(e) => setBody(e.currentTarget.value)}
       />
@@ -623,6 +625,7 @@ type EditDraft = {
   priority: LoopTicketPriority | null;
   priorityTouched: boolean;
   expectedUpdatedAt: string | null;
+  adoptFreshBase: boolean;
   saving: boolean;
   problem: string | undefined;
 };
@@ -687,10 +690,16 @@ export function TicketDrawer({
     if (closing || runKey === "unknown") return;
     let live = true;
     void store.loadLoopTicket(projectKey, identifier).then((answer) => {
-      if (live)
-        setTicket((had) =>
-          answer.kind === "ok" ? answer.ticket : typeof had === "object" ? had : "failed",
-        );
+      if (!live) return;
+      setTicket((had) =>
+        answer.kind === "ok" ? answer.ticket : typeof had === "object" ? had : "failed",
+      );
+      setEditing((s) => {
+        if (!s?.adoptFreshBase) return s;
+        return answer.kind === "ok"
+          ? { ...s, expectedUpdatedAt: answer.ticket.updatedAt ?? null, adoptFreshBase: false }
+          : { ...s, adoptFreshBase: false };
+      });
     });
     void store.loadLoopRun(projectKey, identifier).then((answer) => {
       if (!live) return;
@@ -741,36 +750,65 @@ export function TicketDrawer({
       priority: isKnownPriority(loaded.priority) ? loaded.priority : null,
       priorityTouched: false,
       expectedUpdatedAt: loaded.updatedAt ?? null,
+      adoptFreshBase: false,
       saving: false,
       problem: undefined,
     });
   };
 
+  const editHasChanges =
+    loaded !== undefined &&
+    editing !== null &&
+    (editing.title.trim() !== loaded.title ||
+      editing.body !== loaded.body ||
+      (editing.priorityTouched && editing.priority !== loaded.priority));
+
   const saveEdit = async () => {
-    if (loaded === undefined || editing === null || editing.saving) return;
+    if (loaded === undefined || editing === null || editing.saving || editing.adoptFreshBase)
+      return;
     const trimmed = editing.title.trim();
     if (trimmed === "") return;
+    const titleChanged = trimmed !== loaded.title;
+    const bodyChanged = editing.body !== loaded.body;
+    const priorityChanged = editing.priorityTouched && editing.priority !== loaded.priority;
+    if (!titleChanged && !bodyChanged && !priorityChanged) {
+      setEditing(null);
+      return;
+    }
     setEditing((s) => (s ? { ...s, saving: true, problem: undefined } : s));
     const input: LoopUpdateTicketInput = {
-      title: trimmed,
-      body: editing.body,
-      ...(editing.priorityTouched || isKnownPriority(loaded.priority) || loaded.priority === null
-        ? { priority: editing.priority }
-        : {}),
+      ...(titleChanged ? { title: trimmed } : {}),
+      ...(bodyChanged ? { body: editing.body } : {}),
+      ...(priorityChanged ? { priority: editing.priority } : {}),
       expectedUpdatedAt: editing.expectedUpdatedAt,
     };
     const res = await store.updateLoopTicket(projectKey, loaded.identifier, input);
     if (res.kind === "failed") {
-      setEditing((s) => (s ? { ...s, saving: false, problem: t(`loop.fail.${res.reason}`) } : s));
+      const shouldReload =
+        res.reason === "conflict" || res.reason === "not_found" || res.reason === "not_allowed";
+      setEditing((s) =>
+        s
+          ? {
+              ...s,
+              saving: false,
+              problem: t(`loop.fail.${res.reason}`),
+              adoptFreshBase: res.reason === "conflict",
+            }
+          : s,
+      );
+      if (shouldReload) {
+        setRetryCount((n) => n + 1);
+        if (res.reason !== "conflict") void store.loadLoopBoard(projectKey);
+      }
       return;
     }
     setTicket((prev) =>
       typeof prev === "object"
         ? {
             ...prev,
-            title: trimmed,
-            body: editing.body,
-            priority: input.priority !== undefined ? input.priority : prev.priority,
+            ...(titleChanged ? { title: trimmed } : {}),
+            ...(bodyChanged ? { body: editing.body } : {}),
+            ...(priorityChanged ? { priority: editing.priority } : {}),
             ...(res.updatedAt !== undefined ? { updatedAt: res.updatedAt } : {}),
           }
         : prev,
@@ -881,7 +919,6 @@ export function TicketDrawer({
             label={t("loop.field.body")}
             kind="loop-ticket-body"
             rows={10}
-            maxLength={50_000}
             disabled={editing.saving}
             value={editing.body}
             onChange={(e) => {
@@ -906,7 +943,12 @@ export function TicketDrawer({
             <Button
               type="submit"
               data-variant="solid"
-              disabled={editing.title.trim() === "" || editing.saving}
+              disabled={
+                editing.title.trim() === "" ||
+                !editHasChanges ||
+                editing.saving ||
+                editing.adoptFreshBase
+              }
             >
               {t("loop.edit.save")}
             </Button>

@@ -1325,6 +1325,7 @@ export type LoopCreateTicketInput = {
     body?: string;
     type?: LoopTicketType;
     priority?: LoopTicketPriority | null;
+    idempotencyKey?: string;
 };
 export type LoopCreateTicketResult = {
     kind: "ok";

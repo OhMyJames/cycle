@@ -744,6 +744,7 @@ export const createTicket = async (
     ...opt("body", obj.body),
     ...opt("type", obj.type),
     ...opt("priority", obj.priority),
+    ...opt("idempotencyKey", obj.idempotencyKey),
     actor: l ? actorOf(l) : "desktop",
     actorKind: "desktop",
   });

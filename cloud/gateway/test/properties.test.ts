@@ -600,6 +600,8 @@ describe("Property 4: Project Membership Visibility & Verified Actor Injection I
     const ALL_KEYS = ["team.ALPHA", "team.BETA", "team.GAMMA"] as const;
     const WRITE_METHODS = [
       LP.LOOP_TICKETS_ACT,
+      LP.LOOP_TICKETS_CREATE,
+      LP.LOOP_TICKETS_UPDATE,
       LP.LOOP_INTENTS_RETRY,
       LP.LOOP_GRAPH_ACT,
       LP.LOOP_RUN_CANCEL,

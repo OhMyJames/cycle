@@ -943,6 +943,8 @@ test("loop/tickets/create and loop/tickets/update schemas validate params and re
       project: "CYC",
       title: "t",
       priority: "urgent",
+      idempotencyKey: "req-1",
+      body: "a".repeat(60_000),
       ...actor,
     }).success,
   ).toBe(true);

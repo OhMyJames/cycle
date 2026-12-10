@@ -428,15 +428,28 @@ export class LoopSlice {
       offline,
     );
 
+  async #writeTicket<T extends { kind: string }>(
+    key: string,
+    call: () => Promise<T>,
+  ): Promise<T | { kind: "failed"; reason: "unsupported" | "offline" }> {
+    try {
+      const res = await call();
+      if (res.kind === "ok") await this.#reload(key);
+      return res;
+    } catch (e) {
+      return { kind: "failed", reason: isUnsupportedAppMethod(e) ? "unsupported" : "offline" };
+    }
+  }
+
   createTicket = (key: string, input: LoopCreateTicketInput): Promise<LoopCreateTicketResult> =>
-    this.#actReload(key, this.#kit.bridge.loopCreateTicket(key, input), offline);
+    this.#writeTicket(key, () => this.#kit.bridge.loopCreateTicket(key, input));
 
   updateTicket = (
     key: string,
     id: string,
     input: LoopUpdateTicketInput,
   ): Promise<LoopUpdateTicketResult> =>
-    this.#actReload(key, this.#kit.bridge.loopUpdateTicket(key, id, input), offline);
+    this.#writeTicket(key, () => this.#kit.bridge.loopUpdateTicket(key, id, input));
 
   actMany = async (
     key: string,
