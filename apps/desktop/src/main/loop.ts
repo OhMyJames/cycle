@@ -1005,12 +1005,14 @@ export const startTicketChat = async (
 ): Promise<UI.LoopChatResult> => {
   const chosen = typeof pref === "string" ? pref.trim() : "";
   let agent = chosen;
+  let mode: "created" | "resumed" = "created";
   const done = (
     reason: UI.LoopChatFailure | "started",
     res?: UI.LoopChatResult,
   ): UI.LoopChatResult => {
     t("loop_ticket_chat", {
       result: reason,
+      mode,
       agent: agentOf(agent),
       picked: chosen !== "",
       surface: surfOf(surf),
@@ -1032,6 +1034,7 @@ export const startTicketChat = async (
   if (stored) {
     const match = list?.find((s) => s.sessionId === stored.sessionId);
     if (list === undefined || (match !== undefined && !match.archived)) {
+      mode = "resumed";
       agent = stored.agent ?? match?.agent ?? agent;
       if (stored.prompted === false && read.ticket.chat === "new") {
         try {
@@ -1062,6 +1065,7 @@ export const startTicketChat = async (
       s.origin.ticket === key,
   );
   if (adopted) {
+    mode = "resumed";
     agent = adopted.agent ?? agent;
     const entry: TicketChatEntry = {
       locationId: deps.locationId,

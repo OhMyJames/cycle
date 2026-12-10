@@ -653,7 +653,10 @@ describe("state buttons (loop/tickets/act with one key)", () => {
       "card",
     );
     expect(chatEvents).toEqual([
-      ["loop_ticket_chat", { result: "no_server", agent: "other", picked: false, surface: "card" }],
+      [
+        "loop_ticket_chat",
+        { result: "no_server", mode: "created", agent: "other", picked: false, surface: "card" },
+      ],
     ]);
   });
 
@@ -816,7 +819,10 @@ describe("a conversation about a ticket (CYC-389)", () => {
     expect(prompts[0]?.toLowerCase()).not.toContain("move");
     // Only the fixed words of outcome, agent and picked: no ticket, no text.
     expect(events).toEqual([
-      ["loop_ticket_chat", { result: "started", agent: "codex", picked: false, surface: "drawer" }],
+      [
+        "loop_ticket_chat",
+        { result: "started", mode: "created", agent: "codex", picked: false, surface: "drawer" },
+      ],
     ]);
   });
 
@@ -842,7 +848,13 @@ describe("a conversation about a ticket (CYC-389)", () => {
       expect(events).toEqual([
         [
           "loop_ticket_chat",
-          { result: "needs_model", agent: "codex", picked: false, surface: "drawer" },
+          {
+            result: "needs_model",
+            mode: "created",
+            agent: "codex",
+            picked: false,
+            surface: "drawer",
+          },
         ],
       ]);
     }
@@ -861,11 +873,11 @@ describe("a conversation about a ticket (CYC-389)", () => {
     expect(events).toEqual([
       [
         "loop_ticket_chat",
-        { result: "no_server", agent: "other", picked: false, surface: "drawer" },
+        { result: "no_server", mode: "created", agent: "other", picked: false, surface: "drawer" },
       ],
       [
         "loop_ticket_chat",
-        { result: "no_server", agent: "other", picked: false, surface: "drawer" },
+        { result: "no_server", mode: "created", agent: "other", picked: false, surface: "drawer" },
       ],
     ]);
   });
@@ -955,7 +967,7 @@ describe("a conversation about a ticket (CYC-389)", () => {
     expect(a.events).toEqual([
       [
         "loop_ticket_chat",
-        { result: "started", agent: "claude", picked: false, surface: "drawer" },
+        { result: "started", mode: "created", agent: "claude", picked: false, surface: "drawer" },
       ],
     ]);
 
@@ -1001,7 +1013,10 @@ describe("a conversation about a ticket (CYC-389)", () => {
       },
     ]);
     expect(c.events).toEqual([
-      ["loop_ticket_chat", { result: "started", agent: "claude", picked: true, surface: "drawer" }],
+      [
+        "loop_ticket_chat",
+        { result: "started", mode: "created", agent: "claude", picked: true, surface: "drawer" },
+      ],
     ]);
 
     // Unavailable preferred agent, empty list, or throwing agents() all fail cleanly.
@@ -1060,7 +1075,8 @@ describe("a conversation about a ticket (CYC-389)", () => {
         prompts.push({ sessionId, text });
       },
     };
-    const track = (() => {}) as never;
+    const events: [string, unknown][] = [];
+    const track = ((n: string, p: unknown) => events.push([n, p])) as never;
 
     const first = await startTicketChat(
       loop,
@@ -1096,6 +1112,20 @@ describe("a conversation about a ticket (CYC-389)", () => {
     );
     expect(other).toEqual({ kind: "started", locationId: "local", sessionId: "tc-2" });
     expect(made).toHaveLength(2);
+    expect(events).toEqual([
+      [
+        "loop_ticket_chat",
+        { result: "started", mode: "created", agent: "codex", picked: false, surface: "drawer" },
+      ],
+      [
+        "loop_ticket_chat",
+        { result: "started", mode: "resumed", agent: "codex", picked: false, surface: "drawer" },
+      ],
+      [
+        "loop_ticket_chat",
+        { result: "started", mode: "created", agent: "codex", picked: false, surface: "drawer" },
+      ],
+    ]);
     await close();
   });
 
@@ -1222,10 +1252,18 @@ describe("a conversation about a ticket (CYC-389)", () => {
       prompt: async () => {},
       store,
     };
-    const res = await startTicketChat(loop, deps, "CYC", "CYC-9", (() => {}) as never);
+    const events: [string, unknown][] = [];
+    const track = ((n: string, p: unknown) => events.push([n, p])) as never;
+    const res = await startTicketChat(loop, deps, "CYC", "CYC-9", track, undefined, "card");
     await close();
     expect(res).toEqual({ kind: "resumed", locationId: "local", sessionId: "tc-existing" });
     expect(made).toEqual([]);
+    expect(events).toEqual([
+      [
+        "loop_ticket_chat",
+        { result: "started", mode: "resumed", agent: "claude", picked: false, surface: "card" },
+      ],
+    ]);
     expect(await store.get("CYC/CYC-9")).toEqual({
       locationId: "local",
       sessionId: "tc-existing",

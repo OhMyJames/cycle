@@ -246,6 +246,15 @@ test("in-Loop ticket hides new chat button, shows open existing chat when mapped
   const panel = await screen.findByRole("complementary", { name: "Ticket chat · CYC-702" });
   expect(await within(panel).findByText("Previous chat on CYC-702")).toBeTruthy();
   expect(calls.filter(([name]) => name === "loopChat")).toEqual([]);
+  expect(calls.filter(([name, event]) => name === "track" && event === "loop_ticket_chat")).toEqual(
+    [
+      [
+        "track",
+        "loop_ticket_chat",
+        { result: "started", mode: "resumed", agent: "other", picked: false, surface: "drawer" },
+      ],
+    ],
+  );
   expect(screen.getByRole("region", { name: "In Progress" })).toBeTruthy();
 
   // Close the first drawer, then open a ticket in Loop without an existing chat:

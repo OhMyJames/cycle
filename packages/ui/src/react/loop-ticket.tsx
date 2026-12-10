@@ -3,6 +3,7 @@ import { Button } from "@ui-sdk/react/button";
 import { Field, FieldLabel } from "@ui-sdk/react/field";
 import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu";
 import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { agentWord } from "../agent-word.ts";
 import type {
   LoopActFailure,
   LoopAction,
@@ -747,6 +748,12 @@ export function TicketDrawer({
     return undefined;
   });
   const existingChat = loaded?.chatSession ?? existingFromSessions;
+  const existingChatAgent = useAppState((s) =>
+    existingChat === undefined
+      ? undefined
+      : s.sessions[existingChat.locationId]?.find((x) => x.sessionId === existingChat.sessionId)
+          ?.agent,
+  );
   const headTicket = loaded ?? summary;
   const isBacklog = useMemo(() => {
     if (loaded === undefined) return false;
@@ -1071,6 +1078,13 @@ export function TicketDrawer({
                   data-kind="loop-chat-existing"
                   aria-label={`${t("loop.chat.openExisting")} ${ticket.identifier}`}
                   onClick={() => {
+                    store.track("loop_ticket_chat", {
+                      result: "started",
+                      mode: "resumed",
+                      agent: agentWord(existingChatAgent ?? ""),
+                      picked: false,
+                      surface: "drawer",
+                    });
                     if (onOpenTicketChat !== undefined) {
                       onOpenTicketChat(
                         ticket.identifier,
