@@ -67,6 +67,8 @@ export class ConnectionManager extends LocationActions implements ManagerApi {
 
   sessions = (id: string): Promise<U.SessionSummary[]> =>
     this.#w.refresh(id, this.#rt.connection(id));
+  sessionOf = (id: string, sid: string): U.SessionSummary | undefined =>
+    this.#rt.sessionOf(id, sid);
   openSession = (id: string, sid: string): Promise<U.SessionSnapshot> => this.#w.open(id, sid);
   answerPermission = (k: string, opt: string | "cancelled") => this.#p.answer(k, opt);
   answerForm = (k: string, ans: unknown) => this.#p.answerForm(k, ans);

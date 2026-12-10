@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { agentOf, type EventProps } from "@cycle/analytics/events";
+import type { TicketChanged } from "@cycle/protocol";
 import * as LP from "@cycle/protocol/loop";
 import type * as UI from "@cycle/ui/api";
 import { isRecord, jsonFile } from "./json-file.ts";
@@ -2117,4 +2118,273 @@ export const readWorkspaceRepo = async (cwd: unknown): Promise<string | null> =>
   const first = (await runGit(cwd, ["remote"]))?.split(/\r?\n/)[0]?.trim();
   const url = first ? await runGit(cwd, ["remote", "get-url", "--", first]) : null;
   return url === null ? null : repoDisplayName(url);
+};
+
+export type SessionTicketLink = {
+  locationId: string;
+  sessionId: string;
+  project: string;
+  ticket: string;
+  linkedAt: string;
+};
+
+export type SessionTicketLinkStore = {
+  list: () => Promise<SessionTicketLink[]>;
+  forSession: (locationId: string, sessionId: string) => Promise<SessionTicketLink[]>;
+  forTicket: (project: string, ticket: string) => Promise<SessionTicketLink[]>;
+  link: (
+    entry: Omit<SessionTicketLink, "linkedAt"> & { linkedAt?: string },
+  ) => Promise<SessionTicketLink>;
+};
+
+const parseSessionTicketLink = (raw: unknown): SessionTicketLink | undefined => {
+  if (!isRecord(raw)) return undefined;
+  const { locationId, sessionId, project, ticket, linkedAt } = raw;
+  if (
+    typeof locationId !== "string" ||
+    !locationId ||
+    typeof sessionId !== "string" ||
+    !sessionId ||
+    typeof project !== "string" ||
+    !project ||
+    typeof ticket !== "string" ||
+    !ticket ||
+    typeof linkedAt !== "string" ||
+    !linkedAt
+  ) {
+    return undefined;
+  }
+  return { locationId, sessionId, project, ticket, linkedAt };
+};
+
+const sameSessionTicketLink = (a: SessionTicketLink, b: Omit<SessionTicketLink, "linkedAt">) =>
+  a.locationId === b.locationId &&
+  a.sessionId === b.sessionId &&
+  a.project === b.project &&
+  a.ticket === b.ticket;
+
+export const memorySessionTicketLinkStore = (): SessionTicketLinkStore => {
+  const entries: SessionTicketLink[] = [];
+  return {
+    list: async () => [...entries],
+    forSession: async (locationId, sessionId) =>
+      entries.filter((e) => e.locationId === locationId && e.sessionId === sessionId),
+    forTicket: async (project, ticket) =>
+      entries.filter((e) => e.project === project && e.ticket === ticket),
+    link: async (entry) => {
+      const existing = entries.find((e) => sameSessionTicketLink(e, entry));
+      if (existing) return existing;
+      const next: SessionTicketLink = {
+        locationId: entry.locationId,
+        sessionId: entry.sessionId,
+        project: entry.project,
+        ticket: entry.ticket,
+        linkedAt: entry.linkedAt ?? new Date().toISOString(),
+      };
+      entries.push(next);
+      return next;
+    },
+  };
+};
+
+export const fileSessionTicketLinkStore = (
+  path: string,
+  userKey?: () => string | undefined,
+): SessionTicketLinkStore => {
+  const file = jsonFile(path, { mode: 0o600 });
+  const scope = () => userKey?.()?.trim() || "default";
+  let chain: Promise<unknown> = Promise.resolve();
+  const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = chain.then(fn, fn);
+    chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+  const readAll = async (): Promise<Record<string, SessionTicketLink[]>> => {
+    const raw = await file.read();
+    const users = isRecord(raw?.users) ? raw.users : {};
+    const out: Record<string, SessionTicketLink[]> = {};
+    for (const [u, items] of Object.entries(users)) {
+      if (!Array.isArray(items)) continue;
+      const parsed: SessionTicketLink[] = [];
+      for (const item of items) {
+        const entry = parseSessionTicketLink(item);
+        if (entry) parsed.push(entry);
+      }
+      out[u] = parsed;
+    }
+    return out;
+  };
+  return {
+    list() {
+      return serialize(async () => [...((await readAll())[scope()] ?? [])]);
+    },
+    forSession(locationId, sessionId) {
+      return serialize(async () =>
+        ((await readAll())[scope()] ?? []).filter(
+          (e) => e.locationId === locationId && e.sessionId === sessionId,
+        ),
+      );
+    },
+    forTicket(project, ticket) {
+      return serialize(async () =>
+        ((await readAll())[scope()] ?? []).filter(
+          (e) => e.project === project && e.ticket === ticket,
+        ),
+      );
+    },
+    link(entry) {
+      return serialize(async () => {
+        const all = await readAll();
+        const u = scope();
+        const list = all[u] ?? [];
+        const existing = list.find((e) => sameSessionTicketLink(e, entry));
+        if (existing) return existing;
+        const next: SessionTicketLink = {
+          locationId: entry.locationId,
+          sessionId: entry.sessionId,
+          project: entry.project,
+          ticket: entry.ticket,
+          linkedAt: entry.linkedAt ?? new Date().toISOString(),
+        };
+        all[u] = [...list, next];
+        await file.write({ users: all });
+        return next;
+      });
+    },
+  };
+};
+
+export const applySessionTicketLinks = (
+  sessions: readonly UI.SessionSummary[],
+  links: readonly SessionTicketLink[],
+): UI.SessionSummary[] => {
+  if (links.length === 0) return [...sessions];
+  const latestBySession = new Map<string, SessionTicketLink>();
+  for (const link of links) {
+    latestBySession.set(`${link.locationId}\0${link.sessionId}`, link);
+  }
+  return sessions.map((session) => {
+    if (session.origin !== undefined) return session;
+    const match = latestBySession.get(`${session.locationId}\0${session.sessionId}`);
+    if (!match) return session;
+    return {
+      ...session,
+      origin: { kind: "ticket_chat", project: match.project, ticket: match.ticket },
+    };
+  });
+};
+
+export type RecordCreatedTicketDeps = {
+  links: SessionTicketLinkStore;
+  ticketChatStore?: TicketChatStore;
+  sessionOf?: (locationId: string, sessionId: string) => UI.SessionSummary | undefined;
+};
+
+export const recordTicketCreatedFromSession = async (
+  deps: RecordCreatedTicketDeps,
+  locationId: string,
+  change: TicketChanged,
+): Promise<SessionTicketLink | undefined> => {
+  if (change.kind !== "created") return undefined;
+  const project = change.project.trim();
+  const ticket = change.key.trim();
+  const sessionId = change.sessionId.trim();
+  if (!project || !ticket || !sessionId) return undefined;
+
+  const existingSession = deps.sessionOf?.(locationId, sessionId);
+  if (
+    existingSession?.origin?.kind === "project_chat" ||
+    existingSession?.origin?.kind === "loop"
+  ) {
+    return undefined;
+  }
+
+  const link = await deps.links.link({ locationId, sessionId, project, ticket });
+  if (deps.ticketChatStore) {
+    const storeKey = `${project}/${ticket}`;
+    const existing = await deps.ticketChatStore.get(storeKey).catch(() => undefined);
+    if (existing === undefined) {
+      const agent = existingSession?.agent?.trim() || undefined;
+      await deps.ticketChatStore
+        .set(storeKey, {
+          locationId,
+          sessionId,
+          ...(agent ? { agent } : {}),
+          prompted: true,
+        })
+        .catch(() => {});
+    }
+  }
+  return link;
+};
+
+export const sessionToTicketPrompt = (): string =>
+  [
+    "Please organize what we have discussed in this session into a ticket draft (title, description/background, and acceptance criteria) for me to review.",
+    "Do NOT create the ticket yet — wait for my explicit confirmation first.",
+    "After I confirm, use the built-in cycle-tickets `create_ticket` tool to create it in Backlog (no Epic, no `auto` label, no pending-approval label, and do not move columns).",
+  ].join("\n");
+
+export type TurnSessionIntoTicketFailure =
+  | "no_agent"
+  | "ticket_tool_unavailable"
+  | "create_failed"
+  | "session_not_found"
+  | "offline"
+  | "refused";
+
+export type TurnSessionIntoTicketResult =
+  | { kind: "sent"; locationId: string; sessionId: string }
+  | { kind: "failed"; reason: TurnSessionIntoTicketFailure };
+
+export type TurnSessionIntoTicketDeps = {
+  sessions: (locationId: string) => Promise<UI.SessionSummary[]>;
+  agents?: (locationId: string) => Promise<{ id: string; available: boolean }[]>;
+  canUseTicketTool?: (locationId: string, session: UI.SessionSummary) => Promise<boolean> | boolean;
+  prompt: (locationId: string, sessionId: string, text: string) => Promise<void>;
+};
+
+export const turnSessionIntoTicket = async (
+  l: LoopOpt,
+  deps: TurnSessionIntoTicketDeps,
+  locationId: unknown,
+  sessionId: unknown,
+): Promise<TurnSessionIntoTicketResult> => {
+  if (typeof locationId !== "string" || !locationId.trim()) return fail("refused");
+  if (typeof sessionId !== "string" || !sessionId.trim()) return fail("refused");
+  const loc = locationId.trim();
+  const sid = sessionId.trim();
+
+  const list = await deps.sessions(loc).catch(() => undefined);
+  const session = list?.find((s) => s.sessionId === sid);
+  if (!session || session.archived) return fail("session_not_found");
+
+  const agent = session.agent?.trim();
+  if (!agent) return fail("no_agent");
+  if (deps.agents) {
+    const avail = await deps.agents(loc).catch(() => undefined);
+    if (!avail?.some((a) => a.id === agent && a.available)) return fail("no_agent");
+  }
+
+  if (!l) return fail("ticket_tool_unavailable");
+  const st = l.gateway.status?.();
+  if (st?.state === "offline") return fail("offline");
+  if (st && (!st.open || st.state !== "signed-in")) return fail("ticket_tool_unavailable");
+  if (session.origin?.kind === "loop") return fail("ticket_tool_unavailable");
+  if (deps.canUseTicketTool) {
+    const ok = await Promise.resolve()
+      .then(() => deps.canUseTicketTool?.(loc, session))
+      .catch(() => false);
+    if (!ok) return fail("ticket_tool_unavailable");
+  }
+
+  try {
+    await deps.prompt(loc, sid, sessionToTicketPrompt());
+  } catch {
+    return fail("create_failed");
+  }
+  return { kind: "sent", locationId: loc, sessionId: sid };
 };

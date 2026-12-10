@@ -1,6 +1,6 @@
 import { type AgentWord, agentOf, type EventName, type EventProps } from "@cycle/analytics/events";
 import { type Channel, type ClientEvents, CycleClient, ProtocolMismatchError } from "@cycle/client";
-import type { DaemonUpdateState, GatewayAuthNeeded } from "@cycle/protocol";
+import type { DaemonUpdateState, GatewayAuthNeeded, TicketChanged } from "@cycle/protocol";
 import type { AppEvent, LocationConfig, LocationStatus, SessionSummary } from "@cycle/ui";
 import * as R from "../shared/release.ts";
 import type { OpenBrowser } from "./connector-auth.ts";
@@ -27,6 +27,11 @@ export type ManagerOptions = {
   promptSuggestions?: () => boolean;
   connected?: (location: ConnectedLocation) => void;
   gatewayAuthNeeded?: (locationId: string, event: GatewayAuthNeeded) => void;
+  enrichSessions?: (
+    locationId: string,
+    sessions: SessionSummary[],
+  ) => Promise<SessionSummary[]> | SessionSummary[];
+  onTicketChanged?: (locationId: string, change: TicketChanged) => void | Promise<void>;
 };
 
 export type ConnectedLocation = {
@@ -103,6 +108,22 @@ export class Runtime {
   isCurrent = (id: string, c: Connection): boolean => this.#conns.get(id) === c;
   hasListed = (id: string): boolean => this.#lastSessions.has(id);
   keepSessions = (id: string, s: SessionSummary[]): void => void this.#lastSessions.set(id, s);
+  sessionOf(id: string, sid: string): SessionSummary | undefined {
+    return (
+      this.#conns.get(id)?.sessions.find((s) => s.sessionId === sid) ??
+      this.#lastSessions.get(id)?.find((s) => s.sessionId === sid)
+    );
+  }
+  async reapplySessionLinks(locationId: string): Promise<void> {
+    const enrich = this.options.enrichSessions;
+    const conn = this.#conns.get(locationId);
+    if (!enrich || !conn?.listed) return;
+    const next = await Promise.resolve(enrich(locationId, conn.sessions)).catch(() => undefined);
+    if (!next || !this.isCurrent(locationId, conn)) return;
+    conn.sessions = next;
+    this.keepSessions(locationId, next);
+    this.emit({ type: "sessions", locationId, sessions: next });
+  }
 
   agentOf(id: string, sid: string): AgentWord {
     const c = this.#conns.get(id);
@@ -244,6 +265,12 @@ export class Runtime {
             count: 1,
           });
           this.emit({ type: "loop-ticket-changed", locationId, change });
+          if (this.options.onTicketChanged) {
+            void Promise.resolve()
+              .then(() => this.options.onTicketChanged?.(locationId, change))
+              .then(() => this.reapplySessionLinks(locationId))
+              .catch(() => undefined);
+          }
         },
         ticketWriteFailed: (failed) => {
           this.options.track?.("loop_agent_ticket_written", {
