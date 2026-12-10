@@ -35,7 +35,9 @@ import {
   SessionOriginSchema,
   seqOf,
   TICKET_CHANGED,
+  TICKET_WRITE_FAILED,
   TicketChangedSchema,
+  TicketWriteFailedSchema,
   ToolResultSchema,
   tsOf,
 } from "../src/index.ts";
@@ -1068,6 +1070,20 @@ test("loop/tickets/create and loop/tickets/update schemas validate params and re
       changedFields: ["title"],
     }).success,
   ).toBe(false);
+  expect(TICKET_WRITE_FAILED).toBe("_cycle/tickets/write_failed");
+  expect(NOTIFICATIONS.ticketWriteFailed).toBe(TICKET_WRITE_FAILED);
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "s-1", action: "create" }).success).toBe(
+    true,
+  );
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "s-1", action: "update" }).success).toBe(
+    true,
+  );
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "", action: "create" }).success).toBe(
+    false,
+  );
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "s-1", action: "delete" }).success).toBe(
+    false,
+  );
   expect(
     SessionOriginSchema.safeParse({ kind: "project_chat", project: "infra.CYC" }).success,
   ).toBe(true);

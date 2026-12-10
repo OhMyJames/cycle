@@ -996,6 +996,7 @@ export type ProjectChatEntry = {
   locationId: string;
   sessionId: string;
   agent?: string;
+  prompted?: boolean;
 };
 
 export type ProjectChatStore = {
@@ -1012,6 +1013,7 @@ const parseProjectChatEntry = (raw: unknown): ProjectChatEntry | undefined => {
     locationId: raw.locationId,
     sessionId: raw.sessionId,
     ...(typeof raw.agent === "string" && raw.agent ? { agent: raw.agent } : {}),
+    ...(typeof raw.prompted === "boolean" ? { prompted: raw.prompted } : {}),
   };
 };
 
@@ -1034,6 +1036,15 @@ export const fileProjectChatStore = (
 ): ProjectChatStore => {
   const file = jsonFile(path, { mode: 0o600 });
   const scope = () => userKey?.()?.trim() || "default";
+  let chain: Promise<unknown> = Promise.resolve();
+  const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = chain.then(fn, fn);
+    chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
   const readAll = async (): Promise<Record<string, Record<string, ProjectChatEntry>>> => {
     const raw = await file.read();
     const users = isRecord(raw?.users) ? raw.users : {};
@@ -1050,23 +1061,29 @@ export const fileProjectChatStore = (
     return out;
   };
   return {
-    async get(projectKey) {
-      const all = await readAll();
-      return all[scope()]?.[projectKey];
+    get(projectKey) {
+      return serialize(async () => {
+        const all = await readAll();
+        return all[scope()]?.[projectKey];
+      });
     },
-    async set(projectKey, entry) {
-      const all = await readAll();
-      const u = scope();
-      all[u] = { ...(all[u] ?? {}), [projectKey]: entry };
-      await file.write({ users: all });
+    set(projectKey, entry) {
+      return serialize(async () => {
+        const all = await readAll();
+        const u = scope();
+        all[u] = { ...(all[u] ?? {}), [projectKey]: entry };
+        await file.write({ users: all });
+      });
     },
-    async delete(projectKey) {
-      const all = await readAll();
-      const u = scope();
-      const current = all[u];
-      if (!current || !(projectKey in current)) return;
-      delete current[projectKey];
-      await file.write({ users: all });
+    delete(projectKey) {
+      return serialize(async () => {
+        const all = await readAll();
+        const u = scope();
+        const current = all[u];
+        if (!current || !(projectKey in current)) return;
+        delete current[projectKey];
+        await file.write({ users: all });
+      });
     },
   };
 };
@@ -1083,6 +1100,7 @@ export type ProjectChatDeps = Omit<ChatDeps, "createSession"> & {
       sessionId: string;
       agent?: string;
       archived?: boolean;
+      lastSeq?: number;
       origin?: UI.SessionOrigin;
     }[]
   >;
@@ -1131,8 +1149,21 @@ export const openProjectChat = async (
   const list = deps.sessions ? await deps.sessions().catch(() => undefined) : undefined;
   if (stored) {
     const match = list?.find((s) => s.sessionId === stored.sessionId);
-    if (list === undefined || match !== undefined) {
+    if (list === undefined || (match !== undefined && !match.archived)) {
       agent = stored.agent ?? match?.agent ?? agent;
+      if (stored.prompted === false) {
+        try {
+          await deps.prompt(stored.sessionId, projectChatOpeningPrompt(k));
+        } catch {
+          return done("failed", {
+            kind: "failed",
+            reason: "failed",
+            sessionId: stored.sessionId,
+            locationId: stored.locationId,
+          });
+        }
+        await deps.store.set(k, { ...stored, prompted: true }).catch(() => {});
+      }
       return done("reused", {
         kind: "started",
         locationId: stored.locationId,
@@ -1147,13 +1178,27 @@ export const openProjectChat = async (
   );
   if (adopted) {
     agent = adopted.agent ?? agent;
-    await deps.store
-      .set(k, {
-        locationId: deps.locationId,
-        sessionId: adopted.sessionId,
-        ...(adopted.agent ? { agent: adopted.agent } : {}),
-      })
-      .catch(() => {});
+    const entry: ProjectChatEntry = {
+      locationId: deps.locationId,
+      sessionId: adopted.sessionId,
+      ...(adopted.agent ? { agent: adopted.agent } : {}),
+    };
+    if (adopted.lastSeq === 0) {
+      await deps.store.set(k, { ...entry, prompted: false }).catch(() => {});
+      try {
+        await deps.prompt(adopted.sessionId, projectChatOpeningPrompt(k));
+      } catch {
+        return done("failed", {
+          kind: "failed",
+          reason: "failed",
+          sessionId: adopted.sessionId,
+          locationId: deps.locationId,
+        });
+      }
+      await deps.store.set(k, { ...entry, prompted: true }).catch(() => {});
+    } else {
+      await deps.store.set(k, { ...entry, prompted: true }).catch(() => {});
+    }
     return done("reused", {
       kind: "started",
       locationId: deps.locationId,
@@ -1222,7 +1267,9 @@ export const openProjectChat = async (
     return done((e as { code?: unknown })?.code === -32000 ? "auth_required" : "failed");
   }
   if (typeof made !== "string") return done("refused");
-  await deps.store.set(k, { locationId: deps.locationId, sessionId: made, agent }).catch(() => {});
+  await deps.store
+    .set(k, { locationId: deps.locationId, sessionId: made, agent, prompted: false })
+    .catch(() => {});
   try {
     await deps.prompt(made, projectChatOpeningPrompt(k));
   } catch {
@@ -1233,6 +1280,9 @@ export const openProjectChat = async (
       locationId: deps.locationId,
     });
   }
+  await deps.store
+    .set(k, { locationId: deps.locationId, sessionId: made, agent, prompted: true })
+    .catch(() => {});
   return done("created", {
     kind: "started",
     locationId: deps.locationId,

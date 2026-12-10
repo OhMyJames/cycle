@@ -149,7 +149,7 @@ export class CloudTicketsStore implements TicketsStore {
 
   async #actor(): Promise<string> {
     const raw = (await this.#getActor?.())?.trim();
-    return (raw && raw.length > 0 ? raw : "daemon").slice(0, 100);
+    return (raw && raw.length > 0 ? `agent:${raw}` : "agent").slice(0, 100);
   }
 
   async #rpc(method: string, params: Record<string, unknown>): Promise<unknown> {

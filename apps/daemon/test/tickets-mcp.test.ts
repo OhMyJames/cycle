@@ -18,8 +18,10 @@ import {
   type TicketsStore,
   TicketsStoreError,
 } from "../src/connectors/tickets-mcp.ts";
+import { CycleDb } from "../src/db.ts";
 import { gitEnv } from "../src/git.ts";
 import { Daemon } from "../src/index.ts";
+import { SessionIndex } from "../src/index-file.ts";
 import { connectClient } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 
@@ -305,6 +307,7 @@ test("update_ticket edits Backlog ticket and returns before/after change record 
     key: "CYC-10",
     title: "New title",
     priority: "urgent",
+    expectedUpdatedAt: "2026-12-10T00:00:00.000Z",
   });
   const record = parseToolJson<LP.LoopTicketChangeRecord>(res);
   expect(LP.LoopTicketChangeRecordSchema.safeParse(record).success).toBe(true);
@@ -355,6 +358,7 @@ test("update_ticket refuses non-Backlog tickets without calling store.updateTick
     const res = await callTool(host, "sess-1", "update_ticket", {
       key,
       title: "Attempted edit",
+      expectedUpdatedAt: "2026-12-10T00:00:00.000Z",
     });
     expect(res.result?.isError).toBe(true);
     const msg = res.result?.content?.[0]?.text ?? "";
@@ -457,6 +461,7 @@ test("every LoopTicketWriteFailReason and thrown store error is returned verbati
     const updateRes = await callTool(host, "sess-1", "update_ticket", {
       key: "CYC-40",
       title: `Try ${reason}`,
+      expectedUpdatedAt: "2026-12-10T00:00:00.000Z",
     });
     expect(updateRes.result?.isError).toBe(true);
     expect(updateRes.result?.content?.[0]?.text).toContain(reason);
@@ -832,22 +837,292 @@ test("Daemon exposes cycle-tickets via /loop/rpc using CYC-648 create/update met
   expect(created.key).toBe("CYC-51");
   expect(created.kind).toBe("created");
 
+  const readCreated = parseToolJson<TicketDetail>(await callHttp("read_ticket", { key: "CYC-51" }));
+
   const updated = parseToolJson<LP.LoopTicketChangeRecord>(
-    await callHttp("update_ticket", { key: "CYC-51", title: "Refined ticket" }),
+    await callHttp("update_ticket", {
+      key: "CYC-51",
+      title: "Refined ticket",
+      expectedUpdatedAt: readCreated.updatedAt,
+    }),
   );
   expect(updated.previousTitle).toBe("Draft ticket");
   expect(updated.title).toBe("Refined ticket");
   expect(updated.changedFields).toEqual(["title"]);
 
-  const nonBacklog = await callHttp("update_ticket", { key: "CYC-50", title: "Nope" });
+  const nonBacklog = await callHttp("update_ticket", {
+    key: "CYC-50",
+    title: "Nope",
+    expectedUpdatedAt: "2026-12-10T00:00:00.000Z",
+  });
   expect(nonBacklog.result?.isError).toBe(true);
   expect(nonBacklog.result?.content?.[0]?.text).toContain("Backlog");
 
   forceUpdateFail = "conflict";
-  const conflictRes = await callHttp("update_ticket", { key: "CYC-51", title: "Race" });
+  const conflictRes = await callHttp("update_ticket", {
+    key: "CYC-51",
+    title: "Race",
+    expectedUpdatedAt: updated.updatedAt,
+  });
   expect(conflictRes.result?.isError).toBe(true);
   expect(conflictRes.result?.content?.[0]?.text).toContain("conflict");
 
-  expect(rpcCalls.some((x) => x.method === LP.LOOP_TICKETS_CREATE)).toBe(true);
-  expect(rpcCalls.some((x) => x.method === LP.LOOP_TICKETS_UPDATE)).toBe(true);
+  const createRpc = rpcCalls.find((x) => x.method === LP.LOOP_TICKETS_CREATE);
+  const updateRpc = rpcCalls.find((x) => x.method === LP.LOOP_TICKETS_UPDATE);
+  expect(createRpc).toBeDefined();
+  expect(updateRpc).toBeDefined();
+  expect(createRpc?.params.actor).toBe("agent:dev@example.com");
+  expect(updateRpc?.params.actor).toBe("agent:dev@example.com");
+  expect(typeof createRpc?.params.idempotencyKey).toBe("string");
+  expect(String(createRpc?.params.idempotencyKey ?? "").length).toBeGreaterThan(0);
+});
+
+test("update_ticket requires expectedUpdatedAt and rejects missing or stale token with conflict", async () => {
+  const { store, host, events } = setup();
+  store.seed({
+    key: "CYC-60",
+    title: "Initial",
+    column: "Backlog",
+    stateType: "backlog",
+    inBacklog: true,
+    body: "Original body",
+    type: "Feature",
+    priority: null,
+    labels: [],
+    updatedAt: "2026-12-10T00:00:00.000Z",
+  });
+
+  const missingToken = await callTool(host, "sess-1", "update_ticket", {
+    key: "CYC-60",
+    title: "Overwrite without token",
+  });
+  expect(missingToken.result?.isError).toBe(true);
+  expect(missingToken.result?.content?.[0]?.text).toContain("conflict");
+
+  // Simulate user editing the ticket on the board after agent read it.
+  const firstRead = parseToolJson<TicketDetail>(
+    await callTool(host, "sess-1", "read_ticket", { key: "CYC-60" }),
+  );
+  store.seed({
+    key: "CYC-60",
+    title: "User board edit",
+    column: "Backlog",
+    stateType: "backlog",
+    inBacklog: true,
+    body: "User edited body",
+    type: "Feature",
+    priority: "high",
+    labels: [],
+    updatedAt: "2026-12-10T00:05:00.000Z",
+  });
+
+  const staleToken = await callTool(host, "sess-1", "update_ticket", {
+    key: "CYC-60",
+    title: "Agent stale edit",
+    expectedUpdatedAt: firstRead.updatedAt,
+  });
+  expect(staleToken.result?.isError).toBe(true);
+  expect(staleToken.result?.content?.[0]?.text).toContain("conflict");
+  expect(store.updateCalls).toEqual([]);
+  expect(events).toEqual([]);
+});
+
+test("create_ticket generates default idempotencyKey and swallows onChange errors after write succeeds", async () => {
+  const store = new InMemoryTicketsStore();
+  const failedWrites: Array<{ sessionId: string; action: "create" | "update" }> = [];
+  const host: TicketsHost = {
+    store,
+    onChange: async () => {
+      throw new Error("notification sink exploded");
+    },
+    onWriteFailed: (ev) => {
+      failedWrites.push(ev);
+    },
+  };
+
+  const created = parseToolJson<LP.LoopTicketChangeRecord>(
+    await callTool(host, "sess-1", "create_ticket", { title: "Auto idempotency" }),
+  );
+  expect(created.kind).toBe("created");
+  expect(typeof store.createCalls[0]?.idempotencyKey).toBe("string");
+  expect((store.createCalls[0]?.idempotencyKey ?? "").length).toBeGreaterThan(0);
+
+  const read = parseToolJson<TicketDetail>(
+    await callTool(host, "sess-1", "read_ticket", { key: created.key }),
+  );
+  const updated = parseToolJson<LP.LoopTicketChangeRecord>(
+    await callTool(host, "sess-1", "update_ticket", {
+      key: created.key,
+      title: "Updated despite onChange error",
+      expectedUpdatedAt: read.updatedAt,
+    }),
+  );
+  expect(updated.kind).toBe("updated");
+  expect(failedWrites).toEqual([]);
+});
+
+test("onWriteFailed fires on failed create_ticket and update_ticket without firing on read/list", async () => {
+  const store = new InMemoryTicketsStore();
+  const failedWrites: Array<{ sessionId: string; action: "create" | "update" }> = [];
+  const host: TicketsHost = {
+    store,
+    onWriteFailed: (ev) => {
+      failedWrites.push(ev);
+    },
+  };
+
+  store.createFailure = "forbidden";
+  const createErr = await callTool(host, "sess-1", "create_ticket", { title: "Denied" });
+  expect(createErr.result?.isError).toBe(true);
+
+  const updateErr = await callTool(host, "sess-1", "update_ticket", {
+    key: "CYC-404",
+    title: "Missing",
+    expectedUpdatedAt: null,
+  });
+  expect(updateErr.result?.isError).toBe(true);
+
+  const readErr = await callTool(host, "sess-1", "read_ticket", { key: "CYC-404" });
+  expect(readErr.result?.isError).toBe(true);
+
+  expect(failedWrites).toEqual([
+    { sessionId: "sess-1", action: "create" },
+    { sessionId: "sess-1", action: "update" },
+  ]);
+});
+
+test("list_tickets excludes completed/canceled by default and caps results with limit/total/truncated", async () => {
+  const { store, host } = setup();
+  store.seed({
+    key: "CYC-70",
+    title: "Open backlog",
+    column: "Backlog",
+    stateType: "backlog",
+    inBacklog: true,
+    body: "",
+    type: "Feature",
+    priority: null,
+    labels: [],
+    updatedAt: "2026-12-10T00:00:00.000Z",
+  });
+  store.seed({
+    key: "CYC-71",
+    title: "Done item",
+    column: "Done",
+    stateType: "completed",
+    inBacklog: false,
+    body: "",
+    type: "Feature",
+    priority: null,
+    labels: [],
+    updatedAt: "2026-12-10T00:00:00.000Z",
+  });
+  store.seed({
+    key: "CYC-72",
+    title: "Canceled item",
+    column: "Canceled",
+    stateType: "canceled",
+    inBacklog: false,
+    body: "",
+    type: "Feature",
+    priority: null,
+    labels: [],
+    updatedAt: "2026-12-10T00:00:00.000Z",
+  });
+
+  const defaultList = parseToolJson<{
+    project: string;
+    tickets: TicketSummary[];
+    total: number;
+    truncated: boolean;
+  }>(await callTool(host, "sess-1", "list_tickets", {}));
+  expect(defaultList.tickets.map((t) => t.key)).toEqual(["CYC-70"]);
+  expect(defaultList.total).toBe(1);
+  expect(defaultList.truncated).toBe(false);
+
+  const withClosed = parseToolJson<{
+    project: string;
+    tickets: TicketSummary[];
+    total: number;
+    truncated: boolean;
+  }>(await callTool(host, "sess-1", "list_tickets", { includeClosed: true }));
+  expect(withClosed.tickets.map((t) => t.key)).toEqual(["CYC-70", "CYC-71", "CYC-72"]);
+
+  const explicitDone = parseToolJson<{
+    project: string;
+    tickets: TicketSummary[];
+  }>(await callTool(host, "sess-1", "list_tickets", { column: "Done" }));
+  expect(explicitDone.tickets.map((t) => t.key)).toEqual(["CYC-71"]);
+
+  const capped = parseToolJson<{
+    project: string;
+    tickets: TicketSummary[];
+    total: number;
+    truncated: boolean;
+  }>(await callTool(host, "sess-1", "list_tickets", { includeClosed: true, limit: 2 }));
+  expect(capped.tickets.map((t) => t.key)).toEqual(["CYC-70", "CYC-71"]);
+  expect(capped.total).toBe(3);
+  expect(capped.truncated).toBe(true);
+});
+
+test("ConnectorService runs documents and tickets canExpose checks in parallel", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-tickets-parallel-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const service = await ConnectorService.load(dataDir);
+  cleanups.push(() => service.close());
+
+  let docsStarted = false;
+  let ticketsStarted = false;
+  let releaseDocs: (() => void) | undefined;
+  let releaseTickets: (() => void) | undefined;
+
+  service.useDocuments({
+    store: {} as never,
+    canExpose: () =>
+      new Promise<boolean>((resolve) => {
+        docsStarted = true;
+        releaseDocs = () => resolve(true);
+      }),
+  });
+  service.useTickets({
+    store: new InMemoryTicketsStore(),
+    canExpose: () =>
+      new Promise<boolean>((resolve) => {
+        ticketsStarted = true;
+        releaseTickets = () => resolve(true);
+      }),
+  });
+
+  const pending = service.serversFor("s-par", dataDir, new Set(), "codex");
+  await Bun.sleep(10);
+  expect(docsStarted).toBe(true);
+  expect(ticketsStarted).toBe(true);
+  releaseDocs?.();
+  releaseTickets?.();
+  const servers = await pending;
+  expect(servers.map((s) => s.name)).toContain(TICKETS_SERVER_NAME);
+});
+
+test("SessionIndex tolerates unknown future session origin kinds when loading persisted rows", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "cycle-origin-compat-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const db = CycleDb.open(dataDir);
+  cleanups.push(() => db.close());
+
+  db.putSession(
+    "sess-future-origin",
+    "2026-12-10T00:00:00.000Z",
+    JSON.stringify({
+      agent: "codex",
+      agentSessionId: "agent-1",
+      cwd: dataDir,
+      origin: { kind: "future_origin_kind", extra: "value" },
+      createdAt: "2026-12-10T00:00:00.000Z",
+    }),
+  );
+
+  const index = new SessionIndex(db);
+  const loaded = index.get("sess-future-origin");
+  expect(loaded).toBeDefined();
+  expect(loaded?.origin).toBeUndefined();
 });

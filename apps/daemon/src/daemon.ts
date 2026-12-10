@@ -243,6 +243,7 @@ export class Daemon {
         connectors.useTickets({
           store: opts.ticketsStore,
           onChange: (ev) => this.#onTicketChanged(ev),
+          onWriteFailed: (ev) => this.#clients.broadcast(P.TICKET_WRITE_FAILED, ev),
         });
       }
       if (opts.documentStore) {
@@ -281,6 +282,7 @@ export class Daemon {
           ? {
               store: cloudTicketsStore,
               onChange: (ev) => this.#onTicketChanged(ev),
+              onWriteFailed: (ev) => this.#clients.broadcast(P.TICKET_WRITE_FAILED, ev),
               canExposeFallback: fallbackProjectKey !== undefined,
               canExpose: async (sessionId, cwd) => {
                 const outcome = await cloudTicketsStore.resolveOutcomeForSession(sessionId, cwd);

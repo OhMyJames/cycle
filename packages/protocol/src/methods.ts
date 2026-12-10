@@ -106,6 +106,7 @@ export const NOTIFICATIONS = {
   daemonUpdate: "_cycle/daemon/update",
   documentChanged: "_cycle/documents/changed",
   ticketChanged: "_cycle/tickets/changed",
+  ticketWriteFailed: "_cycle/tickets/write_failed",
 } as const;
 
 export const DaemonUpdateStateSchema = obj({
@@ -247,6 +248,12 @@ export const TicketChangedSchema = obj({
   updatedAt: S.min(1).nullable().optional(),
 });
 export type TicketChanged = z.infer<typeof TicketChangedSchema>;
+export const TICKET_WRITE_FAILED = NOTIFICATIONS.ticketWriteFailed;
+export const TicketWriteFailedSchema = obj({
+  sessionId: S.min(1),
+  action: zEnum("create update"),
+});
+export type TicketWriteFailed = z.infer<typeof TicketWriteFailedSchema>;
 export const DocumentErrorReasonSchema = zEnum(
   "not_found forbidden not_configured unauthenticated unavailable",
 );

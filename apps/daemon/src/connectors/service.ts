@@ -861,37 +861,32 @@ export class ConnectorService {
       );
       const docsHost = this.#documents;
       const docsEpoch = this.#documentsEpoch;
-      let docs = Boolean(
+      const wantDocs = Boolean(
         docsHost &&
           origin?.kind !== "loop" &&
           !taken.has(D.DOCUMENTS_SERVER_NAME) &&
           !entries.some((e) => nameOf(e) === D.DOCUMENTS_SERVER_NAME),
       );
-      if (docs && docsHost?.canExpose) {
-        try {
-          docs =
-            (await this.#checkCanExpose(docsHost, sid, cwd)) && this.#documentsEpoch === docsEpoch;
-        } catch {
-          docs = false;
-        }
-      }
       const ticketsHost = this.#tickets;
       const ticketsEpoch = this.#ticketsEpoch;
-      let tickets = Boolean(
+      const wantTickets = Boolean(
         ticketsHost &&
           origin?.kind !== "loop" &&
           !taken.has(T.TICKETS_SERVER_NAME) &&
           !entries.some((e) => nameOf(e) === T.TICKETS_SERVER_NAME),
       );
-      if (tickets && ticketsHost?.canExpose) {
-        try {
-          tickets =
-            (await this.#checkCanExpose(ticketsHost, sid, cwd)) &&
-            this.#ticketsEpoch === ticketsEpoch;
-        } catch {
-          tickets = false;
-        }
-      }
+      const [docs, tickets] = await Promise.all([
+        wantDocs && docsHost?.canExpose
+          ? this.#checkCanExpose(docsHost, sid, cwd)
+              .then((ok) => ok && this.#documentsEpoch === docsEpoch)
+              .catch(() => false)
+          : Promise.resolve(wantDocs),
+        wantTickets && ticketsHost?.canExpose
+          ? this.#checkCanExpose(ticketsHost, sid, cwd)
+              .then((ok) => ok && this.#ticketsEpoch === ticketsEpoch)
+              .catch(() => false)
+          : Promise.resolve(wantTickets),
+      ]);
       if (this.#closed || this.#pendingSessions.get(sid) !== token) return [];
       if (entries.length === 0 && !wt && !docs && !tickets) return [];
       this.#gateway ??= McpGateway.start((s, c, r) => this.#forward(s, c, r));

@@ -2801,4 +2801,112 @@ describe("openProjectChat", () => {
       ["loop_project_chat_opened", { result: "offline", agent: "other", picked: false }],
     ]);
   });
+
+  test("prompt failure on first open retries the opening prompt on next open instead of reusing a bare session", async () => {
+    let failPrompt = true;
+    const s = setup(
+      { codex: { model: "o3" } },
+      {
+        prompt: async (sessionId, text) => {
+          if (failPrompt) throw new Error("prompt down");
+          s.prompts.push({ sessionId, text });
+        },
+      },
+    );
+
+    const first = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(first).toEqual({
+      kind: "failed",
+      reason: "failed",
+      sessionId: "pc-1",
+      locationId: "local",
+    });
+    expect(s.prompts).toHaveLength(0);
+
+    failPrompt = false;
+    const second = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(second).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: false,
+    });
+    expect(s.made).toHaveLength(1);
+    expect(s.prompts).toHaveLength(1);
+    expect(s.prompts[0]?.text).toBe(projectChatOpeningPrompt("CYC"));
+
+    // Subsequent open does not re-send the opening prompt.
+    const third = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(third).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: false,
+    });
+    expect(s.prompts).toHaveLength(1);
+  });
+
+  test("archived stored project chat session is not reused; deletes mapping and creates or adopts a fresh session", async () => {
+    const archivedIds = new Set<string>();
+    const s = setup(
+      { codex: { model: "o3" } },
+      {
+        sessions: async () =>
+          s.existing.map((e) => ({ ...e, archived: archivedIds.has(e.sessionId) })),
+      },
+    );
+
+    const first = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(first).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: true,
+    });
+
+    archivedIds.add("pc-1");
+    const second = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(second).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-2",
+      created: true,
+    });
+    expect(s.made).toHaveLength(2);
+    expect(await s.store.get("CYC")).toMatchObject({ sessionId: "pc-2" });
+  });
+
+  test("fileProjectChatStore serializes concurrent writes without dropping entries", async () => {
+    const storePath = join(dir, "project-chats-concurrent.json");
+    const store = fileProjectChatStore(storePath, () => "alice@example.com");
+
+    await Promise.all([
+      store.set("CYC", { locationId: "local", sessionId: "s-cyc", agent: "codex" }),
+      store.set("OPS", { locationId: "local", sessionId: "s-ops", agent: "codex" }),
+      store.set("INF", { locationId: "local", sessionId: "s-inf", agent: "codex" }),
+      store.set("WEB", { locationId: "local", sessionId: "s-web", agent: "codex" }),
+    ]);
+
+    const fresh = fileProjectChatStore(storePath, () => "alice@example.com");
+    expect(await fresh.get("CYC")).toEqual({
+      locationId: "local",
+      sessionId: "s-cyc",
+      agent: "codex",
+    });
+    expect(await fresh.get("OPS")).toEqual({
+      locationId: "local",
+      sessionId: "s-ops",
+      agent: "codex",
+    });
+    expect(await fresh.get("INF")).toEqual({
+      locationId: "local",
+      sessionId: "s-inf",
+      agent: "codex",
+    });
+    expect(await fresh.get("WEB")).toEqual({
+      locationId: "local",
+      sessionId: "s-web",
+      agent: "codex",
+    });
+  });
 });

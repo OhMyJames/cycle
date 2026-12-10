@@ -245,6 +245,13 @@ export class Runtime {
           });
           this.emit({ type: "loop-ticket-changed", locationId, change });
         },
+        ticketWriteFailed: (failed) => {
+          this.options.track?.("loop_agent_ticket_written", {
+            action: failed.action,
+            result: "failed",
+            count: 1,
+          });
+        },
         terminalsChanged: (sessionId, terminals) =>
           this.emit({ type: "terminals", locationId, sessionId, terminals }),
         terminalOutput: (o) => this.emit({ type: "terminal-output", locationId, ...o }),

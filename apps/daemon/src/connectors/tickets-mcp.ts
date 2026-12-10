@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import type * as LP from "@cycle/protocol/loop";
 
 export const TICKETS_CONNECTOR_ID = "cycle-tickets";
 export const TICKETS_SERVER_NAME = "cycle-tickets";
 export const TICKET_TITLE_MAX_LENGTH = 300;
 const TICKET_IDEMPOTENCY_MAX_LENGTH = 128;
+const DEFAULT_LIST_LIMIT = 50;
+const MAX_LIST_LIMIT = 200;
 
 export type TicketsStoreErrorCode =
   | LP.LoopTicketWriteFailReason
@@ -77,9 +80,15 @@ export type TicketsStore = {
   }) => Promise<LP.LoopTicketsUpdateResult>;
 };
 
+export type TicketWriteFailedEvent = {
+  sessionId: string;
+  action: "create" | "update";
+};
+
 export type TicketsHost = {
   store: TicketsStore;
   onChange?: (event: TicketChangeEvent) => void | Promise<void>;
+  onWriteFailed?: (event: TicketWriteFailedEvent) => void | Promise<void>;
   canExpose?: (sessionId: string, cwd: string) => boolean | Promise<boolean>;
   canExposeFallback?: boolean;
 };
@@ -104,6 +113,7 @@ const TICKET_PRIORITY_SET = new Set<string>(TICKET_PRIORITIES);
 const INSTRUCTIONS =
   "Use these tools to read, create, and revise tickets for the current project. " +
   "New tickets always land in Backlog, and only tickets currently in Backlog can be edited. " +
+  "Before calling update_ticket, call read_ticket and pass its updatedAt as expectedUpdatedAt so concurrent edits are not overwritten. " +
   "Epics cannot be created, and moving columns, setting auto, or approving tickets must be done by the user on the board.";
 
 const TOOLS = [
@@ -175,10 +185,10 @@ const TOOLS = [
         expectedUpdatedAt: {
           type: ["string", "null"],
           description:
-            "Optional optimistic-concurrency timestamp; defaults to the ticket's latest updatedAt.",
+            "Required optimistic-concurrency timestamp from read_ticket (or the previous update_ticket), or null if the ticket has no updatedAt.",
         },
       },
-      required: ["key"],
+      required: ["key", "expectedUpdatedAt"],
       additionalProperties: false,
     },
   },
@@ -201,7 +211,8 @@ const TOOLS = [
   },
   {
     name: "list_tickets",
-    description: "List tickets on the current project's board, optionally filtered by column name.",
+    description:
+      "List tickets on the current project's board, optionally filtered by column name. Excludes completed and canceled columns by default unless includeClosed is true or column is specified.",
     inputSchema: {
       type: "object",
       properties: {
@@ -209,6 +220,16 @@ const TOOLS = [
           type: "string",
           minLength: 1,
           description: "Optional column name filter (e.g. Backlog).",
+        },
+        includeClosed: {
+          type: "boolean",
+          description: "Set true to include completed and canceled columns (default false).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_LIST_LIMIT,
+          description: `Maximum number of tickets to return (1-${MAX_LIST_LIMIT}, default ${DEFAULT_LIST_LIMIT}).`,
         },
       },
       additionalProperties: false,
@@ -319,12 +340,36 @@ const parseIdempotencyKey = (value: unknown): string | undefined => {
   return trimmed;
 };
 
-const parseExpectedUpdatedAt = (value: unknown): string | null | undefined => {
-  if (value === undefined) return undefined;
+const parseExpectedUpdatedAt = (value: unknown): string | null => {
+  if (value === undefined) {
+    throw new TicketsStoreError(
+      "conflict",
+      "conflict: expectedUpdatedAt is required; call read_ticket first and pass its updatedAt",
+    );
+  }
   if (value === null) return null;
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new ToolRefusal("expectedUpdatedAt must be a non-empty string or null");
   }
+  return value;
+};
+
+const parseListLimit = (value: unknown): number => {
+  if (value === undefined) return DEFAULT_LIST_LIMIT;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > MAX_LIST_LIMIT
+  ) {
+    throw new ToolRefusal(`limit must be an integer between 1 and ${MAX_LIST_LIMIT}`);
+  }
+  return value;
+};
+
+const parseIncludeClosed = (value: unknown): boolean => {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") throw new ToolRefusal("includeClosed must be a boolean");
   return value;
 };
 
@@ -393,7 +438,7 @@ export const handleTicketsMcp = async (
           const body = args.body !== undefined ? requireBody(args.body) : "";
           const type = parseTicketType(args.type);
           const priority = parsePriority(args.priority);
-          const idempotencyKey = parseIdempotencyKey(args.idempotencyKey);
+          const idempotencyKey = parseIdempotencyKey(args.idempotencyKey) ?? randomUUID();
           const created = await host.store.createTicket({
             sessionId: sid,
             project,
@@ -401,7 +446,7 @@ export const handleTicketsMcp = async (
             body,
             type,
             ...(priority !== undefined ? { priority } : {}),
-            ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+            idempotencyKey,
           });
           if (created.status === "failed") {
             throw new TicketsStoreError(created.reason);
@@ -418,7 +463,9 @@ export const handleTicketsMcp = async (
             type,
             ...(priority !== undefined ? { priority } : {}),
           };
-          await host.onChange?.({ sessionId: sid, ...record });
+          try {
+            await host.onChange?.({ sessionId: sid, ...record });
+          } catch {}
           return result(msg.id, text(record));
         }
         if (name === "update_ticket") {
@@ -426,7 +473,7 @@ export const handleTicketsMcp = async (
           const title = args.title !== undefined ? requireTitle(args.title) : undefined;
           const body = args.body !== undefined ? requireBody(args.body) : undefined;
           const priority = parsePriority(args.priority);
-          const explicitExpectedUpdatedAt = parseExpectedUpdatedAt(args.expectedUpdatedAt);
+          const expectedUpdatedAt = parseExpectedUpdatedAt(args.expectedUpdatedAt);
           if (title === undefined && body === undefined && priority === undefined) {
             throw new ToolRefusal("At least one of title, body, or priority must be provided");
           }
@@ -443,6 +490,9 @@ export const handleTicketsMcp = async (
               `not_allowed: Ticket ${key} is in "${existing.column}", not in Backlog; only Backlog tickets can be edited`,
             );
           }
+          if (existing.updatedAt !== expectedUpdatedAt) {
+            throw new TicketsStoreError("conflict");
+          }
           const updated = await host.store.updateTicket({
             sessionId: sid,
             project,
@@ -450,10 +500,7 @@ export const handleTicketsMcp = async (
             ...(title !== undefined ? { title } : {}),
             ...(body !== undefined ? { body } : {}),
             ...(priority !== undefined ? { priority } : {}),
-            expectedUpdatedAt:
-              explicitExpectedUpdatedAt !== undefined
-                ? explicitExpectedUpdatedAt
-                : existing.updatedAt,
+            expectedUpdatedAt,
           });
           if (updated.status === "failed") {
             throw new TicketsStoreError(updated.reason);
@@ -481,7 +528,9 @@ export const handleTicketsMcp = async (
               : {}),
             ...(updated.updatedAt !== undefined ? { updatedAt: updated.updatedAt } : {}),
           };
-          await host.onChange?.({ sessionId: sid, ...record });
+          try {
+            await host.onChange?.({ sessionId: sid, ...record });
+          } catch {}
           return result(msg.id, text(record));
         }
         if (name === "read_ticket") {
@@ -500,13 +549,31 @@ export const handleTicketsMcp = async (
                   throw new ToolRefusal("column must be a non-empty string");
                 })()
             : undefined;
-        const tickets = await host.store.listTickets({
+        const includeClosed = parseIncludeClosed(args.includeClosed);
+        const limit = parseListLimit(args.limit);
+        const rawTickets = await host.store.listTickets({
           sessionId: sid,
           project,
           ...(column !== undefined ? { column } : {}),
         });
-        return result(msg.id, text({ project, tickets }));
+        const filtered =
+          column !== undefined || includeClosed
+            ? rawTickets
+            : rawTickets.filter((t) => t.stateType !== "completed" && t.stateType !== "canceled");
+        const tickets = filtered.slice(0, limit);
+        return result(
+          msg.id,
+          text({ project, tickets, total: filtered.length, truncated: filtered.length > limit }),
+        );
       } catch (err) {
+        if (name === "create_ticket" || name === "update_ticket") {
+          try {
+            await host?.onWriteFailed?.({
+              sessionId: sid,
+              action: name === "create_ticket" ? "create" : "update",
+            });
+          } catch {}
+        }
         return result(msg.id, text(formatError(err), true));
       }
     }
