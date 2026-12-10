@@ -7,6 +7,8 @@ import type {
   LoopBoardAnswer,
   LoopCancelRunResult,
   LoopChatResult,
+  LoopCreateTicketInput,
+  LoopCreateTicketResult,
   LoopDismissNoticesTarget,
   LoopGraphNodeAction,
   LoopGraphNodeEdits,
@@ -24,6 +26,8 @@ import type {
   LoopSurface,
   LoopTicketAnswer,
   LoopTimelineEntry,
+  LoopUpdateTicketInput,
+  LoopUpdateTicketResult,
 } from "../api.ts";
 import { RequestGate, type StoreKit } from "./core.ts";
 
@@ -423,6 +427,16 @@ export class LoopSlice {
         : this.#kit.bridge.loopGraphAct(key, id, nodeId, action),
       offline,
     );
+
+  createTicket = (key: string, input: LoopCreateTicketInput): Promise<LoopCreateTicketResult> =>
+    this.#actReload(key, this.#kit.bridge.loopCreateTicket(key, input), offline);
+
+  updateTicket = (
+    key: string,
+    id: string,
+    input: LoopUpdateTicketInput,
+  ): Promise<LoopUpdateTicketResult> =>
+    this.#actReload(key, this.#kit.bridge.loopUpdateTicket(key, id, input), offline);
 
   actMany = async (
     key: string,

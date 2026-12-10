@@ -2465,4 +2465,51 @@ describe("creating and updating tickets (loop/tickets/create & loop/tickets/upda
     }
     expect(server.asked).toEqual([]);
   });
+
+  test("createTicket and updateTicket emit loop_ticket_written with enum-only action and result", async () => {
+    const events: [string, unknown][] = [];
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof actOnTicket>[5];
+    const okServer = await fakeLoop((asked) =>
+      asked.method === "loop/tickets/create"
+        ? { result: { status: "ok", key: "CYC-101" } }
+        : { result: { status: "ok", key: "CYC-101", updatedAt: "2026-12-09T01:00:00.000Z" } },
+    );
+    const failServer = await fakeLoop(() => ({ result: { status: "failed", reason: "conflict" } }));
+    try {
+      await createTicket(
+        { gateway: okServer.gateway },
+        "CYC",
+        { title: "Secret title", body: "Secret body" },
+        track,
+      );
+      await createTicket({ gateway: failServer.gateway }, "CYC", { title: "Secret title" }, track);
+      await updateTicket(
+        { gateway: okServer.gateway },
+        "CYC",
+        "CYC-101",
+        { title: "Updated", expectedUpdatedAt: null },
+        track,
+      );
+      await updateTicket(
+        { gateway: failServer.gateway },
+        "CYC",
+        "CYC-101",
+        { title: "Updated", expectedUpdatedAt: null },
+        track,
+      );
+      await createTicket(undefined, "CYC", { title: "No server" }, track);
+    } finally {
+      await okServer.close();
+      await failServer.close();
+    }
+    expect(events).toEqual([
+      ["loop_ticket_written", { action: "create", result: "success" }],
+      ["loop_ticket_written", { action: "create", result: "failure" }],
+      ["loop_ticket_written", { action: "update", result: "success" }],
+      ["loop_ticket_written", { action: "update", result: "failure" }],
+      ["loop_ticket_written", { action: "create", result: "failure" }],
+    ]);
+  });
 });

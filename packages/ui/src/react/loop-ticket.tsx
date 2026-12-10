@@ -1,6 +1,8 @@
+import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
 import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   LoopActFailure,
   LoopAction,
@@ -11,6 +13,9 @@ import type {
   LoopTicket,
   LoopTicketDetail,
   LoopTicketEligibility,
+  LoopTicketPriority,
+  LoopTicketType,
+  LoopUpdateTicketInput,
 } from "../api.ts";
 import type { Translator } from "../i18n.ts";
 import { AgentLink } from "./agent-link.tsx";
@@ -33,12 +38,23 @@ import { ExecutionGraph } from "./loop-graph.tsx";
 import { PHASE_WORD, RunWorkflow } from "./loop-run.tsx";
 import { Markdown } from "./markdown.tsx";
 import { useNow } from "./now.ts";
-import { DrawerShell, keyedStrings, LoopNoticeBanner, TextField } from "./page-primitives.tsx";
+import {
+  AreaField,
+  DrawerShell,
+  keyedStrings,
+  LoopNoticeBanner,
+  SimpleSelect,
+  TextField,
+} from "./page-primitives.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 
 const STAGE_SLOW_MS = 30 * 60_000;
 export const PRIORITIES = ["urgent", "high", "medium", "low"] as const;
+export const TICKET_TYPES: readonly LoopTicketType[] = ["Feature", "Bug", "Design", "Research"];
+
+const isKnownPriority = (p: string | null | undefined): p is LoopTicketPriority =>
+  p !== null && p !== undefined && (PRIORITIES as readonly string[]).includes(p);
 
 const ELIGIBILITY_CODES = new Set<LoopEligibilityReasonCode>([
   "unsupported_type",
@@ -491,6 +507,126 @@ function DetailSection({
   );
 }
 
+export function CreateTicketDialog({
+  projectKey,
+  open,
+  onClose,
+}: {
+  projectKey: string;
+  open: boolean;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const store = useAppStore();
+  const typeId = useId();
+  const priorityId = useId();
+  const [title, setTitle] = useState("");
+  const [body, setBody] = useState("");
+  const [type, setType] = useState<LoopTicketType>("Feature");
+  const [priority, setPriority] = useState<LoopTicketPriority | "">("");
+  const [problem, setProblem] = useState<string | undefined>();
+
+  useEffect(() => {
+    if (!open) {
+      setTitle("");
+      setBody("");
+      setType("Feature");
+      setPriority("");
+      setProblem(undefined);
+    }
+  }, [open]);
+
+  const typeItems = useMemo(
+    () => TICKET_TYPES.map((kind) => ({ value: kind, label: t(`loop.type.${kind}`) })),
+    [t],
+  );
+  const priorityItems = useMemo(
+    () => [
+      { value: "", label: t("loop.field.priorityNone") },
+      ...PRIORITIES.map((p) => ({ value: p, label: t(`loop.priority.${p}`) })),
+    ],
+    [t],
+  );
+
+  return (
+    <FormDialog
+      open={open}
+      kind="loop-create-ticket"
+      title={t("loop.create.title")}
+      description={t("loop.create.body")}
+      ready={title.trim() !== ""}
+      submitLabel={t("loop.create.submit")}
+      problem={problem}
+      onSubmit={async () => {
+        setProblem(undefined);
+        const res = await store.createLoopTicket(projectKey, {
+          title: title.trim(),
+          body,
+          type,
+          ...(priority !== "" ? { priority } : {}),
+        });
+        if (res.kind === "failed") {
+          setProblem(t(`loop.fail.${res.reason}`));
+          return false;
+        }
+        return true;
+      }}
+      onClose={onClose}
+    >
+      <TextField
+        name="title"
+        label={t("loop.field.title")}
+        autoFocus
+        maxLength={300}
+        value={title}
+        onChange={(e) => setTitle(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && isComposing(e)) e.preventDefault();
+        }}
+      />
+      <div data-slot="loop-ticket-form-row">
+        <Field name="type">
+          <FieldLabel id={typeId}>{t("loop.field.type")}</FieldLabel>
+          <SimpleSelect
+            items={typeItems}
+            value={type}
+            ariaLabelledBy={typeId}
+            onChange={(next) => setType(next as LoopTicketType)}
+          />
+        </Field>
+        <Field name="priority">
+          <FieldLabel id={priorityId}>{t("loop.field.priority")}</FieldLabel>
+          <SimpleSelect
+            items={priorityItems}
+            value={priority}
+            ariaLabelledBy={priorityId}
+            onChange={(next) => setPriority(next as LoopTicketPriority | "")}
+          />
+        </Field>
+      </div>
+      <AreaField
+        name="body"
+        label={t("loop.field.body")}
+        kind="loop-ticket-body"
+        rows={6}
+        maxLength={50_000}
+        value={body}
+        onChange={(e) => setBody(e.currentTarget.value)}
+      />
+    </FormDialog>
+  );
+}
+
+type EditDraft = {
+  title: string;
+  body: string;
+  priority: LoopTicketPriority | null;
+  priorityTouched: boolean;
+  expectedUpdatedAt: string | null;
+  saving: boolean;
+  problem: string | undefined;
+};
+
 export function TicketDrawer({
   projectKey,
   identifier,
@@ -520,9 +656,12 @@ export function TicketDrawer({
 }) {
   const { t } = useI18n();
   const store = useAppStore();
+  const editPriorityId = useId();
+  const board = useAppState((s) => s.loop.boards[projectKey]);
   const [ticket, setTicket] = useState<LoopTicketDetail | "loading" | "failed">("loading");
   const [run, setRun] = useState<LoopRunDetail | undefined>();
   const [retryCount, setRetryCount] = useState(0);
+  const [editing, setEditing] = useState<EditDraft | null>(null);
 
   const waitingTitles = useAppState((s) =>
     Object.values(s.sessions)
@@ -578,6 +717,67 @@ export function TicketDrawer({
 
   const loaded = typeof ticket === "object" ? ticket : undefined;
   const headTicket = loaded ?? summary;
+  const isBacklog = useMemo(() => {
+    if (loaded === undefined) return false;
+    if (typeof board === "object" && board.kind === "ok") {
+      const col = board.columns.find((c) => c.name === loaded.column);
+      if (col !== undefined) return col.stateType === "backlog";
+    }
+    return (loaded.column ?? "").toLowerCase() === "backlog";
+  }, [board, loaded]);
+  const priorityItems = useMemo(
+    () => [
+      { value: "", label: t("loop.field.priorityNone") },
+      ...PRIORITIES.map((p) => ({ value: p, label: t(`loop.priority.${p}`) })),
+    ],
+    [t],
+  );
+
+  const startEdit = () => {
+    if (loaded === undefined || !isBacklog) return;
+    setEditing({
+      title: loaded.title,
+      body: loaded.body,
+      priority: isKnownPriority(loaded.priority) ? loaded.priority : null,
+      priorityTouched: false,
+      expectedUpdatedAt: loaded.updatedAt ?? null,
+      saving: false,
+      problem: undefined,
+    });
+  };
+
+  const saveEdit = async () => {
+    if (loaded === undefined || editing === null || editing.saving) return;
+    const trimmed = editing.title.trim();
+    if (trimmed === "") return;
+    setEditing((s) => (s ? { ...s, saving: true, problem: undefined } : s));
+    const input: LoopUpdateTicketInput = {
+      title: trimmed,
+      body: editing.body,
+      ...(editing.priorityTouched || isKnownPriority(loaded.priority) || loaded.priority === null
+        ? { priority: editing.priority }
+        : {}),
+      expectedUpdatedAt: editing.expectedUpdatedAt,
+    };
+    const res = await store.updateLoopTicket(projectKey, loaded.identifier, input);
+    if (res.kind === "failed") {
+      setEditing((s) => (s ? { ...s, saving: false, problem: t(`loop.fail.${res.reason}`) } : s));
+      return;
+    }
+    setTicket((prev) =>
+      typeof prev === "object"
+        ? {
+            ...prev,
+            title: trimmed,
+            body: editing.body,
+            priority: input.priority !== undefined ? input.priority : prev.priority,
+            ...(res.updatedAt !== undefined ? { updatedAt: res.updatedAt } : {}),
+          }
+        : prev,
+    );
+    setEditing(null);
+    setRetryCount((n) => n + 1);
+  };
   const effectivePhase =
     run !== undefined
       ? run.state === "active"
@@ -633,6 +833,85 @@ export function TicketDrawer({
             },
           }}
         />
+      ) : editing !== null ? (
+        <form
+          data-slot="loop-detail-edit"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveEdit();
+          }}
+        >
+          <TextField
+            name="title"
+            label={t("loop.field.title")}
+            autoFocus
+            maxLength={300}
+            disabled={editing.saving}
+            value={editing.title}
+            onChange={(e) => {
+              const title = e.currentTarget.value;
+              setEditing((s) => (s ? { ...s, title } : s));
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && isComposing(e)) e.preventDefault();
+            }}
+          />
+          <Field name="priority">
+            <FieldLabel id={editPriorityId}>{t("loop.field.priority")}</FieldLabel>
+            <SimpleSelect
+              items={priorityItems}
+              value={editing.priority ?? ""}
+              ariaLabelledBy={editPriorityId}
+              disabled={editing.saving}
+              onChange={(next) =>
+                setEditing((s) =>
+                  s
+                    ? {
+                        ...s,
+                        priority: next === "" ? null : (next as LoopTicketPriority),
+                        priorityTouched: true,
+                      }
+                    : s,
+                )
+              }
+            />
+          </Field>
+          <AreaField
+            name="body"
+            label={t("loop.field.body")}
+            kind="loop-ticket-body"
+            rows={10}
+            maxLength={50_000}
+            disabled={editing.saving}
+            value={editing.body}
+            onChange={(e) => {
+              const body = e.currentTarget.value;
+              setEditing((s) => (s ? { ...s, body } : s));
+            }}
+          />
+          {editing.problem !== undefined ? (
+            <p data-slot="loop-problem" data-kind="loop-edit-problem" role="alert">
+              {editing.problem}
+            </p>
+          ) : null}
+          <div data-slot="loop-detail-edit-actions">
+            <Button
+              type="button"
+              data-variant="outline"
+              disabled={editing.saving}
+              onClick={() => setEditing(null)}
+            >
+              {t("dialog.cancel")}
+            </Button>
+            <Button
+              type="submit"
+              data-variant="solid"
+              disabled={editing.title.trim() === "" || editing.saving}
+            >
+              {t("loop.edit.save")}
+            </Button>
+          </div>
+        </form>
       ) : (
         <>
           <h3 data-slot="loop-detail-title">{ticket.title}</h3>
@@ -642,11 +921,23 @@ export function TicketDrawer({
             </div>
           ) : null}
 
-          {ticket.actions.length > 0 ||
+          {isBacklog ||
+          ticket.actions.length > 0 ||
           ticket.chat !== "none" ||
           ticket.attention !== undefined ||
           waitingOn(ticket.identifier) ? (
             <div data-slot="loop-detail-actions">
+              {isBacklog ? (
+                <Button
+                  data-variant="outline"
+                  data-kind="loop-edit"
+                  aria-label={`${t("loop.edit.open")} ${ticket.identifier}`}
+                  onClick={startEdit}
+                >
+                  <DraftIcon size={14} />
+                  <span>{t("loop.edit.open")}</span>
+                </Button>
+              ) : null}
               <TicketActions ticket={ticket} act={act} surface="drawer" busyAction={busyAction} />
               {ticket.attention !== undefined || waitingOn(ticket.identifier) ? (
                 <JoinSession

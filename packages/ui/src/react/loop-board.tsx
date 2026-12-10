@@ -25,6 +25,7 @@ import {
   ChevronRightIcon,
   ErrorCircleIcon,
   MessageIcon,
+  PlusIcon,
   ProgressRingIcon,
   RefreshIcon,
   SubtaskIcon,
@@ -51,6 +52,7 @@ import { BoardAlerts, noticeUrgency, type RetryIntents } from "./loop-notices.ts
 import {
   type Act,
   ColumnAge,
+  CreateTicketDialog,
   formatEligibility,
   PRIORITIES,
   PriorityBadge,
@@ -846,6 +848,7 @@ export function Board({
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState("");
   const [priority, setPriority] = useState<PriorityFilter>("all");
+  const [creating, setCreating] = useState(false);
   const columnsRef = useRef<HTMLDivElement>(null);
   useColumnMoves(columnsRef);
   const { drawer, act, busyAction, alert, clearProblem } = useTicketDrawer(
@@ -868,6 +871,7 @@ export function Board({
     setChatErr(undefined);
     setQuery("");
     setPriority("all");
+    setCreating(false);
   }
 
   const chat = async (identifier: string) => {
@@ -1258,6 +1262,16 @@ export function Board({
         ) : activeSubView === "backlog" ? (
           <section data-slot="loop-backlog-view" aria-label={t("loop.board.view.backlog")}>
             <div data-slot="loop-backlog-inner">
+              <div data-slot="loop-backlog-head">
+                <Button
+                  data-variant="solid"
+                  data-kind="loop-create-ticket"
+                  onClick={() => setCreating(true)}
+                >
+                  <PlusIcon size={14} />
+                  <span>{t("loop.create.open")}</span>
+                </Button>
+              </div>
               {backlog.total === 0 ? (
                 <div data-slot="loop-list-empty">
                   <p>{t(filtered ? "loop.filter.empty" : "loop.backlog.empty")}</p>
@@ -1404,6 +1418,11 @@ export function Board({
       </CardChatBusy.Provider>
 
       {drawer}
+      <CreateTicketDialog
+        projectKey={projectKey}
+        open={creating}
+        onClose={() => setCreating(false)}
+      />
     </div>
   );
 }

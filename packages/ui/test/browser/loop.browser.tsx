@@ -3716,3 +3716,243 @@ test("CYC-599: Timeline shows runs escalated to In Review with attention state, 
   expect(screen.getByText("Escalated without detailed reason")).toBeTruthy();
   expect(screen.queryByText("Auto-merged ticket")).toBeNull();
 });
+
+test("CYC-648 new ticket entry appears only in Backlog, offers Feature/Bug/Design/Research (no Epic), and preserves input on failure", async () => {
+  const epic: LoopTicket = { ...ticket(900, "Backlog"), type: "Epic" };
+  const child: LoopTicket = {
+    ...ticket(901, "Todo"),
+    parent: { identifier: epic.identifier, title: epic.title },
+  };
+  let failCreate = true;
+  const created: unknown[] = [];
+  const { user, calls } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({ Backlog: [epic], Todo: [child] }) },
+    loopCreateTicket: (projectKey, input) => {
+      created.push([projectKey, input]);
+      if (failCreate) return { kind: "failed", reason: "offline" };
+      return { kind: "ok", identifier: "CYC-950" };
+    },
+  });
+
+  await screen.findByRole("region", { name: "Todo" });
+  expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
+
+  await switchKanbanView(user, "Epics");
+  await screen.findByRole("region", { name: "Epics" });
+  expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
+
+  await switchKanbanView(user, "Backlog");
+  const backlog = await screen.findByRole("region", { name: "Backlog" });
+  await user.click(within(backlog).getByRole("button", { name: "New ticket" }));
+
+  const dialog = await screen.findByRole("dialog", { name: "New ticket" });
+  const submit = within(dialog).getByRole("button", { name: "Create ticket" });
+  expect(submit.hasAttribute("disabled")).toBe(true);
+
+  const typeTrigger = within(dialog).getByRole("combobox", { name: "Type" });
+  expect(typeTrigger.textContent).toContain("Feature");
+  await user.click(typeTrigger);
+  const typeListbox = document.querySelector<HTMLElement>('[data-slot="select-content"]');
+  expect(typeListbox).not.toBeNull();
+  const options = within(typeListbox as HTMLElement)
+    .getAllByRole("option")
+    .map((el) => el.textContent);
+  expect(options).toEqual(["Feature", "Bug", "Design", "Research"]);
+  expect(options).not.toContain("Epic");
+  await user.click(within(typeListbox as HTMLElement).getByRole("option", { name: "Bug" }));
+
+  const priorityTrigger = within(dialog).getByRole("combobox", { name: "Priority" });
+  await user.click(priorityTrigger);
+  await user.click(screen.getByRole("option", { name: "High" }));
+
+  const titleInput = within(dialog).getByRole("textbox", { name: "Title" }) as HTMLInputElement;
+  const bodyInput = within(dialog).getByRole("textbox", {
+    name: "Description",
+  }) as HTMLTextAreaElement;
+  await user.type(titleInput, "Fix board crash");
+  await user.type(bodyInput, "## Steps\n1. Open board");
+  expect(submit.hasAttribute("disabled")).toBe(false);
+
+  await user.click(submit);
+  expect(await within(dialog).findByRole("alert")).toBeTruthy();
+  expect(within(dialog).getByRole("alert").textContent).toMatch(/could not be reached/);
+  expect(titleInput.value).toBe("Fix board crash");
+  expect(bodyInput.value).toBe("## Steps\n1. Open board");
+
+  failCreate = false;
+  const boardsBefore = calls.filter(([name]) => name === "loopBoard").length;
+  await user.click(submit);
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "New ticket" })).toBeNull());
+  expect(created).toEqual([
+    [
+      "CYC",
+      {
+        title: "Fix board crash",
+        body: "## Steps\n1. Open board",
+        type: "Bug",
+        priority: "high",
+      },
+    ],
+    [
+      "CYC",
+      {
+        title: "Fix board crash",
+        body: "## Steps\n1. Open board",
+        type: "Bug",
+        priority: "high",
+      },
+    ],
+  ]);
+  await waitFor(() =>
+    expect(calls.filter(([name]) => name === "loopBoard").length).toBeGreaterThan(boardsBefore),
+  );
+});
+
+test("CYC-648 edit mode appears only in Backlog drawer, sends expectedUpdatedAt, and updates on save", async () => {
+  const backlogItem = ticket(910, "Backlog");
+  const todoItem = ticket(911, "Todo");
+  const inProgressItem = ticket(912, "In Progress");
+  let currentDetail: LoopTicketDetail = detailOf(backlogItem, {
+    body: "Original body",
+    priority: "medium",
+    updatedAt: "2026-12-09T00:00:00.000Z",
+  }).ticket;
+  const updates: unknown[] = [];
+
+  const { user } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: {
+      CYC: withTickets({
+        Backlog: [backlogItem],
+        Todo: [todoItem],
+        "In Progress": [inProgressItem],
+      }),
+    },
+    loopTickets: {
+      "CYC-911": detailOf(todoItem, { updatedAt: "2026-12-09T00:00:00.000Z" }),
+      "CYC-912": detailOf(inProgressItem, { updatedAt: "2026-12-09T00:00:00.000Z" }),
+    },
+    loopUpdateTicket: (projectKey, identifier, input) => {
+      updates.push([projectKey, identifier, input]);
+      currentDetail = {
+        ...currentDetail,
+        title: input.title ?? currentDetail.title,
+        body: input.body ?? currentDetail.body,
+        priority: input.priority !== undefined ? input.priority : currentDetail.priority,
+        updatedAt: "2026-12-09T01:00:00.000Z",
+      };
+      return { kind: "ok", identifier, updatedAt: "2026-12-09T01:00:00.000Z" };
+    },
+  });
+
+  // Todo drawer has no edit button.
+  await user.click(await screen.findByRole("button", { name: "Ticket 911" }));
+  const todoDrawer = await screen.findByRole("complementary", { name: "CYC-911" });
+  await within(todoDrawer).findByText("Ticket 911");
+  expect(within(todoDrawer).queryByRole("button", { name: /Edit ticket/ })).toBeNull();
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-911" })).toBeNull());
+
+  // In Progress drawer has no edit button.
+  await user.click(await screen.findByRole("button", { name: "Ticket 912" }));
+  const doingDrawer = await screen.findByRole("complementary", { name: "CYC-912" });
+  await within(doingDrawer).findByText("Ticket 912");
+  expect(within(doingDrawer).queryByRole("button", { name: /Edit ticket/ })).toBeNull();
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "CYC-912" })).toBeNull());
+
+  // Switch to Backlog and test edit with dynamic ticket read.
+  cleanup();
+  const fake = fakeBridge({
+    connected: true,
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({ Backlog: [backlogItem] }) },
+    loopUpdateTicket: (projectKey, identifier, input) => {
+      updates.push([projectKey, identifier, input]);
+      currentDetail = {
+        ...currentDetail,
+        title: input.title ?? currentDetail.title,
+        body: input.body ?? currentDetail.body,
+        priority: input.priority !== undefined ? input.priority : currentDetail.priority,
+        updatedAt: "2026-12-09T01:00:00.000Z",
+      };
+      return { kind: "ok", identifier, updatedAt: "2026-12-09T01:00:00.000Z" };
+    },
+  });
+  fake.bridge.loopTicket = async () => ({ kind: "ok", ticket: currentDetail });
+  await renderApp(fake.bridge);
+  const u2 = userEvent.setup();
+  await u2.click(await screen.findByRole("button", { name: "Kanban" }));
+  await switchKanbanView(u2, "Backlog");
+  await u2.click(await screen.findByRole("button", { name: "Ticket 910" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-910" });
+  await u2.click(await within(drawer).findByRole("button", { name: "Edit ticket CYC-910" }));
+
+  const titleInput = within(drawer).getByRole("textbox", { name: "Title" }) as HTMLInputElement;
+  const bodyInput = within(drawer).getByRole("textbox", {
+    name: "Description",
+  }) as HTMLTextAreaElement;
+  expect(titleInput.value).toBe("Ticket 910");
+  expect(bodyInput.value).toBe("Original body");
+
+  await u2.clear(titleInput);
+  await u2.type(titleInput, "Updated Backlog title");
+  await u2.clear(bodyInput);
+  await u2.type(bodyInput, "Updated body with criteria");
+  await u2.click(within(drawer).getByRole("combobox", { name: "Priority" }));
+  await u2.click(screen.getByRole("option", { name: "Urgent" }));
+  await u2.click(within(drawer).getByRole("button", { name: "Save changes" }));
+
+  await within(drawer).findByText("Updated Backlog title");
+  await within(drawer).findByText("Updated body with criteria");
+  expect(updates).toEqual([
+    [
+      "CYC",
+      "CYC-910",
+      {
+        title: "Updated Backlog title",
+        body: "Updated body with criteria",
+        priority: "urgent",
+        expectedUpdatedAt: "2026-12-09T00:00:00.000Z",
+      },
+    ],
+  ]);
+});
+
+test("CYC-648 edit conflict displays alert in drawer and preserves typed input", async () => {
+  const backlogItem = ticket(920, "Backlog");
+  const { user } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({ Backlog: [backlogItem] }) },
+    loopTickets: {
+      "CYC-920": detailOf(backlogItem, {
+        body: "Before edit",
+        priority: "low",
+        updatedAt: "2026-12-09T00:00:00.000Z",
+      }),
+    },
+    loopUpdateTicket: { kind: "failed", reason: "conflict" },
+  });
+
+  await switchKanbanView(user, "Backlog");
+  await user.click(await screen.findByRole("button", { name: "Ticket 920" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-920" });
+  await user.click(await within(drawer).findByRole("button", { name: "Edit ticket CYC-920" }));
+
+  const titleInput = within(drawer).getByRole("textbox", { name: "Title" }) as HTMLInputElement;
+  const bodyInput = within(drawer).getByRole("textbox", {
+    name: "Description",
+  }) as HTMLTextAreaElement;
+  await user.clear(titleInput);
+  await user.type(titleInput, "My unsaved title");
+  await user.clear(bodyInput);
+  await user.type(bodyInput, "My unsaved acceptance criteria");
+
+  await user.click(within(drawer).getByRole("button", { name: "Save changes" }));
+  const alert = await within(drawer).findByRole("alert");
+  expect(alert.textContent).toMatch(/changed meanwhile/);
+  expect(titleInput.value).toBe("My unsaved title");
+  expect(bodyInput.value).toBe("My unsaved acceptance criteria");
+});

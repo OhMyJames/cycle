@@ -97,6 +97,10 @@ export const EVENTS = {
     skipped: z.number(),
     failed: z.number(),
   }),
+  loop_ticket_written: o({
+    action: z.enum(["create", "update"]),
+    result: z.enum(["success", "failure"]),
+  }),
   loop_notices_read: o({
     permission: z.number(),
     blocked: z.number(),
