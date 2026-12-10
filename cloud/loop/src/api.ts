@@ -1,6 +1,6 @@
 import * as P from "@cycle/protocol/loop";
 import type { z } from "zod";
-import { parseVerify } from "./criteria.ts";
+import { parseCriteria, parseVerify } from "./criteria.ts";
 import type { Notice as StoredNotice } from "./db/store.ts";
 import { parseHeartbeat } from "./engine/waiting.ts";
 import { moveIntent, parseRoundWarnDedupe, roundWarnCycle } from "./flows/ticket.ts";
@@ -360,19 +360,7 @@ const isApprovableIssue = (
     { allowedTypeIds: eligibilityTypesOf(p, s).allowedTypeIds, parentIds },
   ) === undefined;
 
-const acceptanceOf = (body: string): string[] => {
-  const lines = body.split("\n");
-  const start = lines.findIndex((l) => /^##\s+(验收标准|acceptance criteria)\s*$/i.test(l.trim()));
-  if (start === -1) return [];
-  const items: string[] = [];
-  for (const line of lines.slice(start + 1)) {
-    if (/^#{1,6}\s/.test(line)) break;
-    const item = /^\s*(?:\d+[.)]|[-*])\s+(.*\S)/.exec(line);
-    if (item?.[1] !== undefined) items.push(item[1]);
-    else if (items.length && /^\s+\S/.test(line)) items[items.length - 1] += ` ${line.trim()}`;
-  }
-  return items;
-};
+const acceptanceOf = (body: string): string[] => parseCriteria(body).map((c) => c.text);
 const approveReadinessOf = (
   priority: T.Priority | null,
   criteriaCount: number,
@@ -1660,7 +1648,8 @@ export class LoopApiHandler {
           ? { key, status: "failed", reason: setupFail }
           : await this.#actOne({ ...ctx, setup }, key);
       } catch (e) {
-        res = { key, status: "failed", reason: failWord(e) };
+        const message = errorMessageOf(e);
+        res = { key, status: "failed", reason: failWord(e), ...(message ? { message } : {}) };
       }
       const extra = "reason" in res ? { reason: res.reason } : {};
       ctx.project.store.action(key, `ticket_${ctx.verb}`, {
@@ -1719,7 +1708,12 @@ export class LoopApiHandler {
         try {
           await docsPort.releaseTicketDocumentPins(p.projectKey, issue.key);
         } catch (e) {
-          await moveWithLabels(p.tracker, issue, issue.labelIds, issue.columnId).catch(() => {});
+          await moveWithLabels(
+            p.tracker,
+            issue,
+            nextLabels === null ? null : issue.labelIds,
+            issue.columnId,
+          ).catch(() => {});
           const message = errorMessageOf(e);
           return { key, status: "failed", reason: "pin_failed", ...(message ? { message } : {}) };
         }
@@ -1762,32 +1756,23 @@ export class LoopApiHandler {
       }
       let pinnedAny = false;
       if (docsPort) {
-        let linkedDocs: P.LoopTicketDocument[];
         try {
-          linkedDocs = await docsPort.listTicketDocuments(p.projectKey, issue.key);
+          const pinned = await docsPort.pinTicketDocuments(
+            p.projectKey,
+            issue.key,
+            undefined,
+            ctx.actor,
+          );
+          pinnedAny = pinned.length > 0;
         } catch (e) {
+          await docsPort.releaseTicketDocumentPins(p.projectKey, issue.key).catch(() => {});
           const message = errorMessageOf(e);
-          return { key, status: "failed", reason: "pin_failed", ...(message ? { message } : {}) };
-        }
-        if (linkedDocs.length > 0) {
-          try {
-            await docsPort.pinTicketDocuments(
-              p.projectKey,
-              issue.key,
-              linkedDocs.map((doc) => ({ documentId: doc.id, version: doc.latestVersion })),
-              ctx.actor,
-            );
-            pinnedAny = true;
-          } catch (e) {
-            await docsPort.releaseTicketDocumentPins(p.projectKey, issue.key).catch(() => {});
-            const message = errorMessageOf(e);
-            return {
-              key,
-              status: "failed",
-              reason: "pin_failed",
-              ...(message ? { message } : {}),
-            };
-          }
+          return {
+            key,
+            status: "failed",
+            reason: "pin_failed",
+            ...(message ? { message } : {}),
+          };
         }
       }
       try {

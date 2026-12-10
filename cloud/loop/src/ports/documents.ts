@@ -6,7 +6,7 @@ export type TicketDocumentsPort = {
   pinTicketDocuments(
     projectKey: string,
     ticketKey: string,
-    pins: readonly P.LoopTicketDocumentPinInput[],
+    pins?: readonly P.LoopTicketDocumentPinInput[],
     pinnedBy?: string,
   ): Promise<P.LoopTicketDocumentPin[]>;
   releaseTicketDocumentPins(projectKey: string, ticketKey: string): Promise<number>;
@@ -68,7 +68,7 @@ export function createGatewayTicketDocuments(
       const data = await request(
         "POST",
         `/v1/projects/${enc(projectKey)}/tickets/${enc(ticketKey)}/documents/pins`,
-        { pins },
+        pins === undefined ? {} : { pins },
       );
       return P.LoopTicketDocumentPinsListResultSchema.parse(data).pins;
     },
