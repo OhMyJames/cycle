@@ -2295,10 +2295,7 @@ export const recordTicketCreatedFromSession = async (
   if (!project || !ticket || !sessionId) return undefined;
 
   const existingSession = deps.sessionOf?.(locationId, sessionId);
-  if (
-    existingSession?.origin?.kind === "project_chat" ||
-    existingSession?.origin?.kind === "loop"
-  ) {
+  if (existingSession?.origin !== undefined) {
     return undefined;
   }
 
@@ -2319,72 +2316,4 @@ export const recordTicketCreatedFromSession = async (
     }
   }
   return link;
-};
-
-export const sessionToTicketPrompt = (): string =>
-  [
-    "Please organize what we have discussed in this session into a ticket draft (title, description/background, and acceptance criteria) for me to review.",
-    "Do NOT create the ticket yet — wait for my explicit confirmation first.",
-    "After I confirm, use the built-in cycle-tickets `create_ticket` tool to create it in Backlog (no Epic, no `auto` label, no pending-approval label, and do not move columns).",
-  ].join("\n");
-
-export type TurnSessionIntoTicketFailure =
-  | "no_agent"
-  | "ticket_tool_unavailable"
-  | "create_failed"
-  | "session_not_found"
-  | "offline"
-  | "refused";
-
-export type TurnSessionIntoTicketResult =
-  | { kind: "sent"; locationId: string; sessionId: string }
-  | { kind: "failed"; reason: TurnSessionIntoTicketFailure };
-
-export type TurnSessionIntoTicketDeps = {
-  sessions: (locationId: string) => Promise<UI.SessionSummary[]>;
-  agents?: (locationId: string) => Promise<{ id: string; available: boolean }[]>;
-  canUseTicketTool?: (locationId: string, session: UI.SessionSummary) => Promise<boolean> | boolean;
-  prompt: (locationId: string, sessionId: string, text: string) => Promise<void>;
-};
-
-export const turnSessionIntoTicket = async (
-  l: LoopOpt,
-  deps: TurnSessionIntoTicketDeps,
-  locationId: unknown,
-  sessionId: unknown,
-): Promise<TurnSessionIntoTicketResult> => {
-  if (typeof locationId !== "string" || !locationId.trim()) return fail("refused");
-  if (typeof sessionId !== "string" || !sessionId.trim()) return fail("refused");
-  const loc = locationId.trim();
-  const sid = sessionId.trim();
-
-  const list = await deps.sessions(loc).catch(() => undefined);
-  const session = list?.find((s) => s.sessionId === sid);
-  if (!session || session.archived) return fail("session_not_found");
-
-  const agent = session.agent?.trim();
-  if (!agent) return fail("no_agent");
-  if (deps.agents) {
-    const avail = await deps.agents(loc).catch(() => undefined);
-    if (!avail?.some((a) => a.id === agent && a.available)) return fail("no_agent");
-  }
-
-  if (!l) return fail("ticket_tool_unavailable");
-  const st = l.gateway.status?.();
-  if (st?.state === "offline") return fail("offline");
-  if (st && (!st.open || st.state !== "signed-in")) return fail("ticket_tool_unavailable");
-  if (session.origin?.kind === "loop") return fail("ticket_tool_unavailable");
-  if (deps.canUseTicketTool) {
-    const ok = await Promise.resolve()
-      .then(() => deps.canUseTicketTool?.(loc, session))
-      .catch(() => false);
-    if (!ok) return fail("ticket_tool_unavailable");
-  }
-
-  try {
-    await deps.prompt(loc, sid, sessionToTicketPrompt());
-  } catch {
-    return fail("create_failed");
-  }
-  return { kind: "sent", locationId: loc, sessionId: sid };
 };

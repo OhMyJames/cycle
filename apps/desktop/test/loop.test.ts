@@ -12,7 +12,9 @@ import type {
   LoopTicketWriteFailure,
   SessionSummary,
 } from "@cycle/ui/api";
+import { AppStore, TURN_INTO_TICKET_PROMPT } from "@cycle/ui/store";
 import { buildSessionTree } from "../../../packages/ui/src/session-tree.ts";
+import { fakeBridge, SIGNED_IN } from "../../../packages/ui/test/fake-bridge.ts";
 import { fakeAgent } from "../../daemon/test/fake-agent.ts";
 import {
   actOnGraph,
@@ -59,11 +61,9 @@ import {
   retireKeyFile,
   retryLoopIntents,
   saveTicketSteps,
-  sessionToTicketPrompt,
   setTicketAgent,
   startTicketChat,
   ticketChatOpeningPrompt,
-  turnSessionIntoTicket,
   undoOperatorAction,
   updateTicket,
   withOriginChatPrompts,
@@ -4305,33 +4305,36 @@ describe("session-to-ticket association and request flow (CYC-652)", () => {
   test("turnSessionIntoTicket sends a draft-first confirmation prompt in the existing session without auto-creating any ticket or link", async () => {
     const server = await fakeLoop(() => ({ result: { status: "ok", key: "CYC-999" } }));
     const links = memorySessionTicketLinkStore();
-    const prompts: { loc: string; sid: string; text: string }[] = [];
-    const session = plainSession("sess-1");
+    const session = plainSession("sess-1", { agent: "fake" });
+    const script = fakeBridge({ connected: true });
+    script.bridge.sessions = async () => [session];
+    const store = new AppStore(script.bridge);
 
     try {
-      const res = await turnSessionIntoTicket(
-        { gateway: server.gateway, actor: () => "Alice" },
-        {
-          sessions: async () => [session],
-          agents: async () => [{ id: "claude", available: true }],
-          canUseTicketTool: async () => true,
-          prompt: async (loc, sid, text) => {
-            prompts.push({ loc, sid, text });
-          },
-        },
-        "local",
-        "sess-1",
-      );
+      await store.start();
+      const res = await store.turnSessionIntoTicket(session);
 
-      expect(res).toEqual({ kind: "sent", locationId: "local", sessionId: "sess-1" });
+      expect(res).toEqual({ ok: true });
+      expect(script.named("newSession")).toEqual([]);
+      const prompts = script.named("prompt");
       expect(prompts).toHaveLength(1);
-      expect(prompts[0]?.loc).toBe("local");
-      expect(prompts[0]?.sid).toBe("sess-1");
-      expect(prompts[0]?.text).toBe(sessionToTicketPrompt());
-      expect(prompts[0]?.text).toMatch(/confirm|确认/i);
-      expect(prompts[0]?.text).toMatch(/draft|草稿/i);
-      expect(prompts[0]?.text).toMatch(/Backlog/);
-      expect(prompts[0]?.text).toMatch(/create_ticket/);
+      const [, loc, sid, blocks] = prompts[0] as [
+        string,
+        string,
+        string,
+        { type: string; text?: string }[],
+      ];
+      expect(loc).toBe("local");
+      expect(sid).toBe("sess-1");
+      const sent = blocks.map((b) => b.text ?? "").join("\n");
+      expect(sent).toBe(TURN_INTO_TICKET_PROMPT);
+      expect(sent).toMatch(/draft/i);
+      expect(sent).toMatch(/title/i);
+      expect(sent).toMatch(/acceptance criteria/i);
+      expect(sent).toMatch(/do not create the ticket yet/i);
+      expect(sent).toMatch(/wait for my explicit confirmation/i);
+      expect(sent).toMatch(/Backlog/);
+      expect(sent).toMatch(/create_ticket/);
 
       // No server-side ticket creation occurred before human confirmation.
       expect(server.asked).toHaveLength(0);
@@ -4347,144 +4350,117 @@ describe("session-to-ticket association and request flow (CYC-652)", () => {
       expect(tree.other.list.order.map((s) => s.sessionId)).toEqual(["sess-1"]);
       expect(tree.ticketGroups).toEqual([]);
     } finally {
+      store.stop();
       await server.close();
     }
   });
 
   test("turnSessionIntoTicket surfaces explicit failures and leaves session history untouched", async () => {
-    const server = await fakeLoop(() => ({ result: {} }));
-    const prompts: unknown[] = [];
-    const promptSpy = async (...args: unknown[]) => {
-      prompts.push(args);
-    };
+    const session = plainSession("sess-1", { agent: "fake" });
 
-    try {
-      // Invalid inputs
-      expect(
-        await turnSessionIntoTicket(
-          { gateway: server.gateway, actor: () => "" },
-          { sessions: async () => [], prompt: promptSpy },
-          "",
-          "sess-1",
-        ),
-      ).toEqual({ kind: "failed", reason: "refused" });
+    // Location offline
+    {
+      const script = fakeBridge({ connected: false });
+      const store = new AppStore(script.bridge);
+      await store.start();
+      try {
+        expect(await store.turnSessionIntoTicket(session)).toEqual({
+          ok: false,
+          reason: "location_offline",
+        });
+        expect(store.getState().error).toEqual({
+          key: "session.turnIntoTicketOffline",
+          params: { location: "Local" },
+        });
+        expect(script.named("prompt")).toEqual([]);
+      } finally {
+        store.stop();
+      }
+    }
 
-      // Missing or archived session
-      expect(
-        await turnSessionIntoTicket(
-          { gateway: server.gateway, actor: () => "" },
-          { sessions: async () => [plainSession("sess-1", { archived: true })], prompt: promptSpy },
-          "local",
-          "sess-1",
-        ),
-      ).toEqual({ kind: "failed", reason: "session_not_found" });
+    // Connected location preconditions
+    {
+      const script = fakeBridge({ connected: true });
+      const store = new AppStore(script.bridge);
+      await store.start();
+      try {
+        // Archived session
+        expect(
+          await store.turnSessionIntoTicket(plainSession("sess-1", { archived: true })),
+        ).toEqual({ ok: false, reason: "archived" });
+        expect(store.getState().error).toEqual({ key: "session.turnIntoTicketArchived" });
 
-      // No agent available
-      expect(
-        await turnSessionIntoTicket(
-          { gateway: server.gateway, actor: () => "" },
-          {
-            sessions: async () => [plainSession("sess-1", { agent: "claude" })],
-            agents: async () => [{ id: "claude", available: false }],
-            prompt: promptSpy,
+        // Missing or unavailable agent
+        expect(await store.turnSessionIntoTicket(plainSession("sess-1", { agent: "" }))).toEqual({
+          ok: false,
+          reason: "no_agent",
+        });
+        expect(
+          await store.turnSessionIntoTicket(plainSession("sess-1", { agent: "missing" })),
+        ).toEqual({ ok: false, reason: "no_agent" });
+
+        // Loop session
+        expect(
+          await store.turnSessionIntoTicket(
+            plainSession("sess-loop", {
+              agent: "fake",
+              origin: { kind: "loop", project: "CYC", run: "CYC-1" },
+            }),
+          ),
+        ).toEqual({ ok: false, reason: "loop_session" });
+
+        // Account offline
+        script.emit({
+          type: "account",
+          account: { ...SIGNED_IN, state: "offline" },
+        });
+        expect(await store.turnSessionIntoTicket(session)).toEqual({
+          ok: false,
+          reason: "account_offline",
+        });
+
+        // Not signed in
+        script.emit({
+          type: "account",
+          account: { state: "signed-out", open: false, signingIn: false },
+        });
+        expect(await store.turnSessionIntoTicket(session)).toEqual({
+          ok: false,
+          reason: "not_signed_in",
+        });
+
+        // Ticket tool unavailable (gateway offline)
+        script.emit({
+          type: "account",
+          account: {
+            ...SIGNED_IN,
+            gateway: { state: "offline", syncedLocations: 0, totalLocations: 1 },
           },
-          "local",
-          "sess-1",
-        ),
-      ).toEqual({ kind: "failed", reason: "no_agent" });
+        });
+        expect(await store.turnSessionIntoTicket(session)).toEqual({
+          ok: false,
+          reason: "ticket_tool_unavailable",
+        });
 
-      expect(
-        await turnSessionIntoTicket(
-          { gateway: server.gateway, actor: () => "" },
-          {
-            sessions: async () => [plainSession("sess-1", { agent: "" })],
-            prompt: promptSpy,
-          },
-          "local",
-          "sess-1",
-        ),
-      ).toEqual({ kind: "failed", reason: "no_agent" });
+        // None of the precondition failures touched session history.
+        expect(script.named("prompt")).toEqual([]);
 
-      // Ticket tool unavailable (no server, signed out, loop session, or probe false)
-      expect(
-        await turnSessionIntoTicket(
-          undefined,
-          {
-            sessions: async () => [plainSession("sess-1")],
-            agents: async () => [{ id: "claude", available: true }],
-            prompt: promptSpy,
-          },
-          "local",
-          "sess-1",
-        ),
-      ).toEqual({ kind: "failed", reason: "ticket_tool_unavailable" });
-
-      expect(
-        await turnSessionIntoTicket(
-          {
-            gateway: { ...server.gateway, status: () => ({ open: false, state: "offline" }) },
-            actor: () => "",
-          },
-          {
-            sessions: async () => [plainSession("sess-1")],
-            agents: async () => [{ id: "claude", available: true }],
-            prompt: promptSpy,
-          },
-          "local",
-          "sess-1",
-        ),
-      ).toEqual({ kind: "failed", reason: "offline" });
-
-      expect(
-        await turnSessionIntoTicket(
-          { gateway: server.gateway, actor: () => "" },
-          {
-            sessions: async () => [
-              plainSession("sess-loop", { origin: { kind: "loop", project: "CYC", run: "CYC-1" } }),
-            ],
-            agents: async () => [{ id: "claude", available: true }],
-            prompt: promptSpy,
-          },
-          "local",
-          "sess-loop",
-        ),
-      ).toEqual({ kind: "failed", reason: "ticket_tool_unavailable" });
-
-      expect(
-        await turnSessionIntoTicket(
-          { gateway: server.gateway, actor: () => "" },
-          {
-            sessions: async () => [plainSession("sess-1")],
-            agents: async () => [{ id: "claude", available: true }],
-            canUseTicketTool: async () => false,
-            prompt: promptSpy,
-          },
-          "local",
-          "sess-1",
-        ),
-      ).toEqual({ kind: "failed", reason: "ticket_tool_unavailable" });
-
-      // None of the precondition failures touched session history.
-      expect(prompts).toEqual([]);
-
-      // Sending prompt failure surfaces as create_failed
-      expect(
-        await turnSessionIntoTicket(
-          { gateway: server.gateway, actor: () => "" },
-          {
-            sessions: async () => [plainSession("sess-1")],
-            agents: async () => [{ id: "claude", available: true }],
-            canUseTicketTool: async () => true,
-            prompt: async () => {
-              throw new Error("daemon disconnected");
-            },
-          },
-          "local",
-          "sess-1",
-        ),
-      ).toEqual({ kind: "failed", reason: "create_failed" });
-    } finally {
-      await server.close();
+        // Prompt failure surfaces as send_failed
+        script.emit({ type: "account", account: SIGNED_IN });
+        script.bridge.prompt = async () => {
+          throw new Error("daemon disconnected");
+        };
+        expect(await store.turnSessionIntoTicket(session)).toEqual({
+          ok: false,
+          reason: "send_failed",
+        });
+        expect(store.getState().error).toEqual({
+          key: "session.turnIntoTicketFailed",
+          params: { reason: "daemon disconnected" },
+        });
+      } finally {
+        store.stop();
+      }
     }
   });
 
@@ -4617,11 +4593,14 @@ describe("session-to-ticket association and request flow (CYC-652)", () => {
     }
   });
 
-  test("project_chat stays in projectChats when creating tickets, and one plain session can create multiple tickets", async () => {
+  test("project_chat and ticket_chat keep their existing origin when creating tickets, and one plain session can create multiple tickets", async () => {
     const links = memorySessionTicketLinkStore();
     const ticketChatStore = memoryTicketChatStore();
     const projSession = plainSession("sess-proj", {
       origin: { kind: "project_chat", project: "CYC" },
+    });
+    const ticketSession = plainSession("sess-ticket-a", {
+      origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-700" },
     });
     const userSession = plainSession("sess-multi");
 
@@ -4640,6 +4619,24 @@ describe("session-to-ticket association and request flow (CYC-652)", () => {
     );
     expect(fromProj).toBeUndefined();
     expect(await ticketChatStore.get("CYC/CYC-800")).toBeUndefined();
+
+    // A ticket_chat session for ticket A creating ticket B must not become B's resume target.
+    const fromTicketChat = await recordTicketCreatedFromSession(
+      { links, ticketChatStore, sessionOf: () => ticketSession },
+      "local",
+      {
+        sessionId: "sess-ticket-a",
+        kind: "created",
+        project: "CYC",
+        key: "CYC-803",
+        title: "From ticket chat A",
+        changedFields: ["title", "type"],
+        type: "Feature",
+      },
+    );
+    expect(fromTicketChat).toBeUndefined();
+    expect(await links.forTicket("CYC", "CYC-803")).toEqual([]);
+    expect(await ticketChatStore.get("CYC/CYC-803")).toBeUndefined();
 
     // Plain session turns into two tickets without deduplication across distinct tickets.
     await recordTicketCreatedFromSession(
