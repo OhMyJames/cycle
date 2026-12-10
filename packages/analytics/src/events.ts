@@ -101,6 +101,10 @@ export const EVENTS = {
     action: z.enum(["create", "update"]),
     result: z.enum(["success", "failure"]),
   }),
+  loop_ticket_agent_set: o({
+    agent: z.enum(["project_default", ...KNOWN_AGENTS, "other"]),
+    result: z.enum(["success", "failure"]),
+  }),
   loop_notices_read: o({
     permission: z.number(),
     blocked: z.number(),

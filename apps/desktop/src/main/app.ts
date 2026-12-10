@@ -433,7 +433,7 @@ export const startApp = async (options: AppOptions) => {
     loopActMany: (k, act, ids, ok, why) => Loop.actOnMany(lp(), k, act, ids, ok, why),
     loopCreateTicket: (k, input) => Loop.createTicket(lp(), k, input, track),
     loopUpdateTicket: (k, id, input) => Loop.updateTicket(lp(), k, id, input, track),
-    loopSetTicketAgent: (k, id, agent) => Loop.setTicketAgent(lp(), k, id, agent),
+    loopSetTicketAgent: (k, id, agent) => Loop.setTicketAgent(lp(), k, id, agent, track),
     loopNotices: (k) => Loop.answerNotices(lp(), k, track),
     loopDismissNotices: (k, target) => Loop.dismissNotices(lp(), k, target, track),
     copyText: (text) => {

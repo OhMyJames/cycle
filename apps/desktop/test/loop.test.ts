@@ -2666,4 +2666,40 @@ describe("creating and updating tickets (loop/tickets/create & loop/tickets/upda
       ["loop_ticket_written", { action: "create", result: "failure" }],
     ]);
   });
+
+  test("setTicketAgent emits loop_ticket_agent_set with enum-only agent kind and result", async () => {
+    const events: [string, unknown][] = [];
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof actOnTicket>[5];
+    const server = await fakeLoop((asked) => {
+      const a = asked.params?.agent;
+      if (a === "codex") {
+        return {
+          result: {
+            status: "failed",
+            reason: "agent_unavailable",
+            message: "Codex is not available",
+          },
+        };
+      }
+      return { result: { status: "ok", key: "CYC-655", agent: a ?? null } };
+    });
+    try {
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", "claude", track);
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", null, track);
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", "custom-local", track);
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", "codex", track);
+      await setTicketAgent(undefined, "CYC", "CYC-655", "agy", track);
+    } finally {
+      await server.close();
+    }
+    expect(events).toEqual([
+      ["loop_ticket_agent_set", { agent: "claude", result: "success" }],
+      ["loop_ticket_agent_set", { agent: "project_default", result: "success" }],
+      ["loop_ticket_agent_set", { agent: "other", result: "success" }],
+      ["loop_ticket_agent_set", { agent: "codex", result: "failure" }],
+      ["loop_ticket_agent_set", { agent: "agy", result: "failure" }],
+    ]);
+  });
 });

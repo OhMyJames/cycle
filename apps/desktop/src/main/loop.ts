@@ -471,6 +471,7 @@ type TrackName =
   | "loop_ticket_opened"
   | "loop_ticket_acted"
   | "loop_ticket_written"
+  | "loop_ticket_agent_set"
   | "loop_ticket_chat"
   | "loop_graph_acted"
   | "loop_run_cancelled"
@@ -816,6 +817,7 @@ export const setTicketAgent = async (
   k: unknown,
   id: unknown,
   agent: unknown,
+  t?: Track,
 ): Promise<UI.LoopSetTicketAgentResult> => {
   const key = idOf(k, id);
   if (!key || (agent !== null && typeof agent !== "string")) return fail("refused");
@@ -827,15 +829,22 @@ export const setTicketAgent = async (
     actorKind: "desktop",
   });
   if (!parsed.success) return fail("refused");
-  if (!l) return fail("no_server");
+  const done = tap<UI.LoopSetTicketAgentResult>((r) =>
+    t?.("loop_ticket_agent_set", {
+      agent: parsed.data.agent === null ? "project_default" : agentOf(parsed.data.agent),
+      result: r.kind === "ok" ? "success" : "failure",
+    }),
+  );
+  if (!l) return done(fail("no_server"));
   const c = await callLoop(l.gateway, LP.LOOP_TICKET_AGENT_SET, parsed.data);
-  if (c.kind === "no_server") return fail("no_server");
-  if (c.kind === "error") return fail(c.code === -32601 ? "unsupported" : agentFailOf(c.reason));
+  if (c.kind === "no_server") return done(fail("no_server"));
+  if (c.kind === "error")
+    return done(fail(c.code === -32601 ? "unsupported" : agentFailOf(c.reason)));
   const p = LP.LoopTicketAgentSetResultSchema.safeParse(c.result);
-  if (!p.success) return fail("refused");
+  if (!p.success) return done(fail("refused"));
   if (p.data.status === "failed")
-    return { kind: "failed", reason: p.data.reason, ...opt("message", p.data.message) };
-  return { kind: "ok", identifier: p.data.key, agent: p.data.agent };
+    return done({ kind: "failed", reason: p.data.reason, ...opt("message", p.data.message) });
+  return done({ kind: "ok", identifier: p.data.key, agent: p.data.agent });
 };
 
 const trimMax = (v: unknown, max: number) =>

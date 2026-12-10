@@ -11,6 +11,7 @@ import type {
   LoopRunDetail,
   LoopSurface,
   LoopTicket,
+  LoopTicketAgentFailure,
   LoopTicketDetail,
   LoopTicketEligibility,
   LoopTicketPriority,
@@ -660,11 +661,14 @@ export function TicketDrawer({
   const { t } = useI18n();
   const store = useAppStore();
   const editPriorityId = useId();
+  const agentLabelId = useId();
   const board = useAppState((s) => s.loop.boards[projectKey]);
   const [ticket, setTicket] = useState<LoopTicketDetail | "loading" | "failed">("loading");
   const [run, setRun] = useState<LoopRunDetail | undefined>();
   const [retryCount, setRetryCount] = useState(0);
   const [editing, setEditing] = useState<EditDraft | null>(null);
+  const [agentSaving, setAgentSaving] = useState(false);
+  const [agentProblem, setAgentProblem] = useState<string | undefined>();
 
   const waitingTitles = useAppState((s) =>
     Object.values(s.sessions)
@@ -734,6 +738,52 @@ export function TicketDrawer({
     }
     return (loaded.column ?? "").toLowerCase() === "backlog";
   }, [board, loaded]);
+  const canEditAgent = useMemo(() => {
+    if (loaded === undefined) return false;
+    if (typeof board === "object" && board.kind === "ok") {
+      const col = board.columns.find((c) => c.name === loaded.column);
+      if (col !== undefined) return col.stateType === "backlog" || col.stateType === "unstarted";
+    }
+    const lower = (loaded.column ?? "").toLowerCase();
+    return lower === "backlog" || lower === "todo";
+  }, [board, loaded]);
+  const currentAgent = loaded?.agent ?? null;
+  const availableAgents = loaded?.availableAgents;
+  const agentItems = useMemo(() => {
+    const list = availableAgents ?? [];
+    const items: { value: string; label: string }[] = [
+      { value: "", label: t("loop.agent.projectDefault") },
+      ...list.map((a) => ({ value: a.id, label: a.name })),
+    ];
+    if (currentAgent !== null && !list.some((a) => a.id === currentAgent)) {
+      items.push({ value: currentAgent, label: currentAgent });
+    }
+    return items;
+  }, [availableAgents, currentAgent, t]);
+  const currentAgentLabel =
+    currentAgent === null
+      ? t("loop.agent.projectDefault")
+      : ((availableAgents ?? []).find((a) => a.id === currentAgent)?.name ?? currentAgent);
+  const agentErrorText = (reason: LoopTicketAgentFailure, message?: string): string => {
+    if (message !== undefined && message.trim() !== "") return message;
+    if (reason === "not_allowed" || reason === "agent_unavailable" || reason === "unsupported")
+      return t(`loop.agent.fail.${reason}`);
+    return t(`loop.fail.${reason}`);
+  };
+  const changeAgent = async (next: string) => {
+    if (loaded === undefined || !canEditAgent || agentSaving) return;
+    const nextAgent = next === "" ? null : next;
+    if (nextAgent === currentAgent) return;
+    setAgentSaving(true);
+    setAgentProblem(undefined);
+    const res = await store.setLoopTicketAgent(projectKey, loaded.identifier, nextAgent);
+    setAgentSaving(false);
+    if (res.kind === "failed") {
+      setAgentProblem(agentErrorText(res.reason, res.message));
+      return;
+    }
+    setTicket((prev) => (typeof prev === "object" ? { ...prev, agent: res.agent } : prev));
+  };
   const priorityItems = useMemo(
     () => [
       { value: "", label: t("loop.field.priorityNone") },
@@ -998,6 +1048,30 @@ export function TicketDrawer({
           {ticket.chat === "watch" ? (
             <TicketChat projectKey={projectKey} ticket={ticket} onStarted={onChatStarted} />
           ) : null}
+
+          <div data-slot="loop-detail-agent">
+            <div data-slot="loop-detail-agent-row">
+              <span data-slot="loop-detail-agent-label" id={agentLabelId}>
+                {t("loop.field.agent")}
+              </span>
+              {canEditAgent ? (
+                <SimpleSelect
+                  items={agentItems}
+                  value={currentAgent ?? ""}
+                  ariaLabelledBy={agentLabelId}
+                  disabled={agentSaving}
+                  onChange={(next) => void changeAgent(next)}
+                />
+              ) : (
+                <span data-slot="loop-detail-agent-value">{currentAgentLabel}</span>
+              )}
+            </div>
+            {agentProblem !== undefined ? (
+              <p data-slot="loop-problem" data-kind="loop-agent-problem" role="alert">
+                {agentProblem}
+              </p>
+            ) : null}
+          </div>
 
           {ticket.attention !== undefined ? (
             <section data-slot="loop-attention-card" data-attention={ticket.attention.kind}>
