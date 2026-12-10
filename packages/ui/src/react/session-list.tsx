@@ -39,7 +39,7 @@ export const sessionTitle = (session: SessionSummary): string => {
 
 export type Away = { name: string; word: string };
 
-export type RowAction = "pin" | "unpin" | "archive" | "restore" | "delete";
+export type RowAction = "pin" | "unpin" | "turn-into-ticket" | "archive" | "restore" | "delete";
 
 const keep = (event: SyntheticEvent) => event.stopPropagation();
 const KEEP = { onPointerDown: keep, onMouseDown: keep, onKeyDown: keep, onDoubleClick: keep };
@@ -109,6 +109,7 @@ function RowActions({
               {t(pinned ? "session.unpin" : "session.pin")}
             </MenuItem>
             <MenuItem value="rename">{t("session.rename")}</MenuItem>
+            <MenuItem value="turn-into-ticket">{t("session.turnIntoTicket")}</MenuItem>
             <SessionCopyMenu session={session} />
             <MenuItem value={session.archived ? "restore" : "archive"}>
               {t(session.archived ? "session.restore" : "session.archive")}

@@ -524,6 +524,20 @@ function AppWindow() {
     pins.set(sessionKey(chosen), on);
     store.track("session_pinned", { pinned: on, where });
   };
+  const turnIntoTicket = async (chosen: SessionSummary) => {
+    const result = await store.turnSessionIntoTicket(chosen);
+    if (!result.ok) return;
+    const alreadyOpen =
+      blank === undefined &&
+      place.id === "sessions" &&
+      chosen.locationId === selectedLocation &&
+      chosen.sessionId === selectedSession;
+    if (!alreadyOpen) {
+      if (place.id !== "sessions") places.leaveLoop();
+      void store.selectSession(chosen.locationId, chosen.sessionId);
+    }
+    setSent((n) => n + 1);
+  };
   const askDelete = (chosen: SessionSummary) => {
     setDeleting(chosen);
     setUnsaved(undefined);
@@ -705,6 +719,9 @@ function AppWindow() {
             case "pin":
             case "unpin":
               pin(chosen, action === "pin", "sidebar");
+              return;
+            case "turn-into-ticket":
+              void turnIntoTicket(chosen);
               return;
             case "archive":
             case "restore":
@@ -925,6 +942,7 @@ function AppWindow() {
               onRenaming={(editing) => setRenaming(editing ? sessionKey(session) : undefined)}
               pinned={pinned.has(sessionKey(session))}
               onPin={(on) => pin(session, on, "header")}
+              onTurnIntoTicket={() => void turnIntoTicket(session)}
               onSettings={() => open("settings")}
               onDelete={() => askDelete(session)}
               panel={sessionPanel}
@@ -944,6 +962,13 @@ function AppWindow() {
                   nav.setShowArchived(true);
                 nav.followOpen();
               }}
+              onOpenTicket={(projectKey, ticketKey) =>
+                places.showLoopView({
+                  at: "ticket",
+                  projectKey,
+                  identifier: ticketKey,
+                })
+              }
             />
           ) : (
             <NoSession

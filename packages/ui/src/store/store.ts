@@ -28,6 +28,11 @@ import { TerminalsSlice } from "./terminals.ts";
 import { VaultSlice } from "./vault.ts";
 
 export { blankEnvironmentOf, environmentDefaultOf } from "./environments.ts";
+export {
+  TURN_INTO_TICKET_PROMPT,
+  type TurnIntoTicketFailure,
+  type TurnIntoTicketResult,
+} from "./sessions.ts";
 export * from "./state.ts";
 export type { TerminalScreen } from "./terminals.ts";
 export { type BlankWorktree, blankWorktreeOf } from "./worktrees.ts";
@@ -326,6 +331,7 @@ export class AppStore extends StoreBase {
   cancel = this.#sessions.cancel;
   setSessionConfig = this.#sessions.setConfig;
   renameSession = this.#sessions.rename;
+  turnSessionIntoTicket = this.#sessions.turnIntoTicket;
   dismissBackground = this.#sessions.dismissBackground;
   stopSubagent = this.#sessions.stopSubagent;
   archiveSession = this.#sessions.archive;
