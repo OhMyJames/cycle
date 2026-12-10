@@ -194,6 +194,7 @@ export const startWebApp = async (options: WebAppOptions): Promise<WebApp> => {
     loopDetachTicketDocument: () => ({ kind: "failed", reason: "no_server" }),
     loopDocumentTickets: () => ({ kind: "failed", reason: "no_server" }),
     loopCreateTicketDocument: () => ({ kind: "failed", reason: "no_server" }),
+    loopSaveTicketSteps: () => ({ kind: "failed", reason: "no_server" }),
     loopSetTicketAgent: () => ({ kind: "failed", reason: "no_server" }),
     loopOperatorActions: () => ({ kind: "no_server" }),
     loopUndoOperatorAction: () => ({ kind: "failed", reason: "no_server" }),

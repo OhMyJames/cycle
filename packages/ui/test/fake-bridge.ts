@@ -39,6 +39,8 @@ import type {
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopSaveTicketStepsInput,
+  LoopSaveTicketStepsResult,
   LoopSetTicketAgentResult,
   LoopStatsAnswer,
   LoopSurface,
@@ -189,6 +191,13 @@ export const fakeBridge = (
           identifier: string,
           input: LoopCreateTicketDocumentInput,
         ) => LoopCreateTicketDocumentResult | Promise<LoopCreateTicketDocumentResult>);
+    loopSaveTicketSteps?:
+      | LoopSaveTicketStepsResult
+      | ((
+          projectKey: string,
+          identifier: string,
+          input: LoopSaveTicketStepsInput,
+        ) => LoopSaveTicketStepsResult | Promise<LoopSaveTicketStepsResult>);
     loopSetTicketAgent?:
       | LoopSetTicketAgentResult
       | ((
@@ -1087,6 +1096,17 @@ export const fakeBridge = (
         typeof options.loopCreateTicketDocument === "function"
           ? options.loopCreateTicketDocument(projectKey, identifier, input)
           : (options.loopCreateTicketDocument ?? { kind: "failed", reason: "no_server" }),
+    ),
+    loopSaveTicketSteps: record(
+      "loopSaveTicketSteps",
+      async (
+        projectKey: string,
+        identifier: string,
+        input: LoopSaveTicketStepsInput,
+      ): Promise<LoopSaveTicketStepsResult> =>
+        typeof options.loopSaveTicketSteps === "function"
+          ? options.loopSaveTicketSteps(projectKey, identifier, input)
+          : (options.loopSaveTicketSteps ?? { kind: "ok", identifier, body: input.body }),
     ),
     loopProjectChat: record(
       "loopProjectChat",

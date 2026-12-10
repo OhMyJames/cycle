@@ -459,6 +459,7 @@ export const startApp = async (options: AppOptions) => {
     loopDetachTicketDocument: (k, id, docId) => Loop.detachTicketDocument(lp(), k, id, docId),
     loopDocumentTickets: (k, docId) => Loop.listDocumentTickets(lp(), k, docId),
     loopCreateTicketDocument: (k, id, input) => Loop.createTicketDocument(lp(), k, id, input),
+    loopSaveTicketSteps: (k, id, input) => Loop.saveTicketSteps(lp(), k, id, input, track),
     loopSetTicketAgent: (k, id, agent) => Loop.setTicketAgent(lp(), k, id, agent, track),
     loopNotices: (k) => Loop.answerNotices(lp(), k, track),
     loopDismissNotices: (k, target) => Loop.dismissNotices(lp(), k, target, track),

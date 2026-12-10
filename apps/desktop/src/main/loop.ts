@@ -472,6 +472,7 @@ type TrackName =
   | "loop_ticket_opened"
   | "loop_ticket_acted"
   | "loop_ticket_written"
+  | "loop_steps_saved"
   | "loop_ticket_agent_set"
   | "loop_ticket_chat"
   | "loop_project_chat_opened"
@@ -907,6 +908,176 @@ const hasControlChar = (s: string): boolean => {
   return false;
 };
 
+type LineSpan = { start: number; textEnd: number; end: number; text: string };
+type FenceState = { char: string; len: number } | undefined;
+
+const scanLines = (text: string): LineSpan[] => {
+  const spans: LineSpan[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const nl = text.indexOf("\n", i);
+    if (nl === -1) {
+      spans.push({ start: i, textEnd: text.length, end: text.length, text: text.slice(i) });
+      break;
+    }
+    const textEnd = nl > i && text[nl - 1] === "\r" ? nl - 1 : nl;
+    spans.push({ start: i, textEnd, end: nl + 1, text: text.slice(i, textEnd) });
+    i = nl + 1;
+  }
+  return spans;
+};
+
+const stepFence = (line: string, fence: FenceState): { fence: FenceState; fenced: boolean } => {
+  if (!fence) {
+    const open = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open) {
+      const delim = open[1] as string;
+      const ch = delim[0] as string;
+      if (ch !== "`" || !(open[2] ?? "").includes("`"))
+        return { fence: { char: ch, len: delim.length }, fenced: true };
+    }
+    return { fence: undefined, fenced: false };
+  }
+  const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+  if (close) {
+    const delim = close[1] as string;
+    if (delim[0] === fence.char && delim.length >= fence.len)
+      return { fence: undefined, fenced: true };
+  }
+  return { fence, fenced: true };
+};
+
+const graphHeadingPattern = (name: string) =>
+  new RegExp(
+    `^(#{1,6})\\s*${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=\\s*(?:[:：（(#]|$)|\\s+[—–-])`,
+  );
+const GRAPH_HEADING_PATTERNS = [graphHeadingPattern("执行图"), graphHeadingPattern("Task Graph")];
+
+const findGraphSection = (
+  body: string,
+): { start: number; bodyStart: number; end: number } | undefined => {
+  const lines = scanLines(body);
+  for (const pattern of GRAPH_HEADING_PATTERNS) {
+    let fence: FenceState;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) continue;
+      const st = stepFence(line.text, fence);
+      fence = st.fence;
+      if (st.fenced) continue;
+      const match = pattern.exec(line.text.trim());
+      if (!match) continue;
+      const level = (match[1] ?? "").length;
+      let endIdx = i + 1;
+      let inner: FenceState;
+      while (endIdx < lines.length) {
+        const nextLine = lines[endIdx];
+        if (!nextLine) break;
+        const nextSt = stepFence(nextLine.text, inner);
+        inner = nextSt.fence;
+        if (!nextSt.fenced) {
+          const nextHeading = /^(#{1,6})\s/.exec(nextLine.text.trim());
+          if (nextHeading && (nextHeading[1] ?? "").length <= level) break;
+        }
+        endIdx++;
+      }
+      return {
+        start: line.start,
+        bodyStart: line.end,
+        end: endIdx < lines.length ? (lines[endIdx]?.start ?? body.length) : body.length,
+      };
+    }
+  }
+  return undefined;
+};
+
+const toStepSpec = (s: LP.LoopGraphNodeSpec): UI.LoopStepSpec => ({
+  id: s.id,
+  title: s.title,
+  goal: s.goal,
+  dependsOn: [...s.dependsOn],
+  verify: [...s.verify],
+  ...(s.filesHint.length > 0 ? { filesHint: [...s.filesHint] } : {}),
+  ...(s.role !== undefined ? { role: s.role } : {}),
+});
+
+const serializeStep = (s: UI.LoopStepSpec) => ({
+  id: s.id,
+  title: s.title,
+  goal: s.goal,
+  dependsOn: [...s.dependsOn],
+  ...(s.filesHint && s.filesHint.length > 0 ? { filesHint: [...s.filesHint] } : {}),
+  ...(s.role !== undefined ? { role: s.role } : {}),
+  verify: [...s.verify],
+});
+
+export type ExtractedBodySteps =
+  | { found: false; steps: [] }
+  | { found: true; ok: true; steps: UI.LoopStepSpec[] }
+  | { found: true; ok: false; steps: []; reason: string };
+
+export const extractBodySteps = (body: string): ExtractedBodySteps => {
+  const sec = findGraphSection(body);
+  if (!sec) return { found: false, steps: [] };
+  const sectionText = body.slice(sec.bodyStart, sec.end);
+  const match = /```json[ \t]*\r?\n([\s\S]*?)```/i.exec(sectionText);
+  if (!match) return { found: true, ok: false, steps: [], reason: "missing_json" };
+  let raw: unknown;
+  try {
+    raw = JSON.parse(match[1] ?? "");
+  } catch {
+    return { found: true, ok: false, steps: [], reason: "invalid_json" };
+  }
+  const nodes =
+    typeof raw === "object" && raw !== null && !Array.isArray(raw) && "nodes" in raw
+      ? (raw as { nodes: unknown }).nodes
+      : raw;
+  if (!Array.isArray(nodes)) return { found: true, ok: false, steps: [], reason: "invalid_nodes" };
+  const steps: UI.LoopStepSpec[] = [];
+  for (const item of nodes) {
+    const parsed = LP.LoopGraphNodeSpecSchema.safeParse(item);
+    if (!parsed.success) return { found: true, ok: false, steps: [], reason: "invalid_nodes" };
+    steps.push(toStepSpec(parsed.data));
+  }
+  return { found: true, ok: true, steps };
+};
+
+export const writeBodySteps = (body: string, steps: readonly UI.LoopStepSpec[]): string => {
+  const sec = findGraphSection(body);
+  if (steps.length === 0) {
+    if (!sec) return body;
+    const before = body.slice(0, sec.start);
+    const after = body.slice(sec.end);
+    if (after !== "") return `${before}${after}`;
+    if (before.trim() === "") return "";
+    return before.replace(/(?:\r?\n){2,}$/, (m) => (m.includes("\r\n") ? "\r\n" : "\n"));
+  }
+  const eol = body.includes("\r\n") ? "\r\n" : "\n";
+  const json = JSON.stringify({ nodes: steps.map(serializeStep) }, null, 2).replace(/\n/g, eol);
+  const block = `## 执行图${eol}${eol}\`\`\`json${eol}${json}${eol}\`\`\``;
+  if (sec) {
+    const before = body.slice(0, sec.start);
+    const after = body.slice(sec.end);
+    if (after !== "") return `${before}${block}${eol}${eol}${after}`;
+    return `${before}${block}${body.endsWith("\n") ? eol : ""}`;
+  }
+  if (body === "") return `${block}${eol}`;
+  if (/(?:\r?\n){2}$/.test(body)) return `${body}${block}${eol}`;
+  if (/\r?\n$/.test(body)) return `${body}${eol}${block}${eol}`;
+  return `${body}${eol}${eol}${block}${eol}`;
+};
+
+const isStepsEditableColumn = (stateType: unknown, column: unknown): boolean => {
+  if (typeof stateType === "string" && stateType.trim() !== "") {
+    return stateType === "backlog" || stateType === "unstarted";
+  }
+  if (typeof column === "string" && column.trim() !== "") {
+    const norm = column.trim().toLowerCase();
+    return norm === "backlog" || norm === "todo" || norm === "to do";
+  }
+  return false;
+};
+
 const ticketDocPathOf = (ticketKey: string, rawPath: string): string | undefined => {
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.startsWith("/") || trimmed.endsWith("/")) return undefined;
@@ -1049,6 +1220,62 @@ export const createTicketDocument = async (
     version: p.data.version,
     link: p.data.link,
   };
+};
+
+export const saveTicketSteps = async (
+  l: LoopOpt,
+  k: unknown,
+  id: unknown,
+  input: unknown,
+  t?: Track,
+): Promise<UI.LoopSaveTicketStepsResult> => {
+  const key = idOf(k, id);
+  if (!key || typeof input !== "object" || input === null) return fail("refused");
+  const obj = input as Record<string, unknown>;
+  if (
+    !Array.isArray(obj.steps) ||
+    typeof obj.body !== "string" ||
+    (obj.expectedUpdatedAt !== null && typeof obj.expectedUpdatedAt !== "string") ||
+    typeof obj.column !== "string"
+  ) {
+    return fail("refused");
+  }
+  const cleared = obj.steps.length === 0;
+  const done = tap<UI.LoopSaveTicketStepsResult>((r) =>
+    t?.("loop_steps_saved", {
+      result: r.kind === "ok" ? "ok" : r.reason,
+      cleared,
+    }),
+  );
+  if (!isStepsEditableColumn(obj.stateType, obj.column)) return done(fail("not_allowed"));
+  if (!l) return done(fail("no_server"));
+  let stepsToWrite: UI.LoopStepSpec[] = [];
+  if (!cleared) {
+    const v = await callLoop(l.gateway, LP.LOOP_GRAPH_VALIDATE, {
+      project: k,
+      nodes: obj.steps,
+    });
+    if (v.kind === "no_server") return done(fail("no_server"));
+    if (v.kind === "error")
+      return done(fail(v.code === -32601 ? "unsupported" : writeFailOf(v.reason)));
+    const parsed = LP.LoopGraphValidateResultSchema.safeParse(v.result);
+    if (!parsed.success) return done(fail("refused"));
+    if (!parsed.data.ok)
+      return done({ kind: "failed", reason: "invalid_graph", reasons: parsed.data.reasons });
+    stepsToWrite = parsed.data.nodes.map(toStepSpec);
+  }
+  const nextBody = writeBodySteps(obj.body, stepsToWrite);
+  const updated = await updateTicket(l, k, key, {
+    body: nextBody,
+    expectedUpdatedAt: obj.expectedUpdatedAt,
+  });
+  if (updated.kind === "failed") return done(updated);
+  return done({
+    kind: "ok",
+    identifier: updated.identifier,
+    body: nextBody,
+    ...opt("updatedAt", updated.updatedAt),
+  });
 };
 
 export const setTicketAgent = async (

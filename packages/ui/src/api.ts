@@ -1229,6 +1229,11 @@ export type AppApi = {
     identifier: string,
     input: LoopCreateTicketDocumentInput,
   ): Promise<LoopCreateTicketDocumentResult>;
+  loopSaveTicketSteps(
+    projectKey: string,
+    identifier: string,
+    input: LoopSaveTicketStepsInput,
+  ): Promise<LoopSaveTicketStepsResult>;
   loopSetTicketAgent(
     projectKey: string,
     identifier: string,
@@ -1525,6 +1530,28 @@ export type LoopCreateTicketDocumentResult =
       link: LoopDocumentTicketLink;
     }
   | LoopTicketDocumentFailure;
+export type LoopStepSpec = {
+  id: string;
+  title: string;
+  goal: string;
+  dependsOn: string[];
+  verify: string[];
+  filesHint?: string[];
+  role?: LoopGraphNodeRole;
+};
+export type LoopSaveTicketStepsInput = {
+  steps: LoopStepSpec[];
+  body: string;
+  expectedUpdatedAt: string | null;
+  column: string;
+  stateType?: string;
+};
+export type LoopSaveTicketStepsFailure = LoopTicketWriteFailure | "invalid_graph";
+export type LoopSaveTicketStepsResult =
+  | { kind: "ok"; identifier: string; body: string; updatedAt?: string | null }
+  | { kind: "failed"; reason: "invalid_graph"; reasons: string[] }
+  | { kind: "failed"; reason: LoopTicketWriteFailure };
+
 export type LoopAgentOption = {
   id: string;
   name: string;
@@ -1934,6 +1961,7 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   loopDetachTicketDocument: true,
   loopDocumentTickets: true,
   loopCreateTicketDocument: true,
+  loopSaveTicketSteps: true,
   loopSetTicketAgent: true,
   loopNotices: true,
   loopDismissNotices: true,

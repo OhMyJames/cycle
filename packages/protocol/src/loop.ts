@@ -26,6 +26,7 @@ export const LOOP_TICKET_AGENT_SET = "loop/ticket/agent/set";
 export const LOOP_INTENTS_RETRY = "loop/intents/retry";
 export const LOOP_STATUS = "loop/status";
 export const LOOP_GRAPH_ACT = "loop/graph/act";
+export const LOOP_GRAPH_VALIDATE = "loop/graph/validate";
 export const LOOP_RUN_CANCEL = "loop/run/cancel";
 export const LOOP_RUN_DISMISS = "loop/run/dismiss";
 export const LOOP_TIMELINE_LIST = "loop/timeline/list";
@@ -160,6 +161,26 @@ export const LoopGraphActResultSchema = obj({
   graph: LoopGraphSchema,
 });
 export type LoopGraphActResult = z.infer<typeof LoopGraphActResultSchema>;
+
+export const LoopGraphNodeSpecSchema = obj({
+  ...fields("id title goal", S.trim().min(1)),
+  dependsOn: arr(S.trim().min(1)).default([]),
+  filesHint: arr(S.trim().min(1)).default([]),
+  role: LoopGraphNodeRoleSchema.optional(),
+  verify: arr(S.trim().min(1)).default([]),
+});
+export type LoopGraphNodeSpec = z.infer<typeof LoopGraphNodeSpecSchema>;
+export const LoopGraphValidateParamsSchema = obj({
+  project: S1,
+  json: S.optional(),
+  nodes: arr(z.unknown()).optional(),
+}).refine((p) => (p.json === undefined) !== (p.nodes === undefined));
+export type LoopGraphValidateParams = z.infer<typeof LoopGraphValidateParamsSchema>;
+export const LoopGraphValidateResultSchema = z.discriminatedUnion("ok", [
+  obj({ ok: lit(true), nodes: arr(LoopGraphNodeSpecSchema).min(1) }),
+  obj({ ok: lit(false), reasons: arr(S1).min(1) }),
+]);
+export type LoopGraphValidateResult = z.infer<typeof LoopGraphValidateResultSchema>;
 
 export const LoopTicketActionSchema = zEnum("approve return to_backlog to_todo");
 export type LoopTicketAction = z.infer<typeof LoopTicketActionSchema>;

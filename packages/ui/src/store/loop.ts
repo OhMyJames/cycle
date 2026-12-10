@@ -27,6 +27,8 @@ import type {
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopSaveTicketStepsInput,
+  LoopSaveTicketStepsResult,
   LoopSetTicketAgentResult,
   LoopStats,
   LoopSurface,
@@ -513,6 +515,13 @@ export class LoopSlice {
         reason: isUnsupportedAppMethod(e) ? "unsupported" : "offline",
       }),
     );
+  saveTicketSteps = (
+    key: string,
+    id: string,
+    input: LoopSaveTicketStepsInput,
+  ): Promise<LoopSaveTicketStepsResult> =>
+    this.#writeTicket(key, () => this.#kit.bridge.loopSaveTicketSteps(key, id, input));
+
   setTicketAgent = (
     key: string,
     id: string,

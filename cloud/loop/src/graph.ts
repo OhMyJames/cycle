@@ -211,7 +211,7 @@ export const validateGraphSpecs = (
   return { ok: true, specs: ordered };
 };
 
-const parseGraphNodes = (code: string, pfx: string) => {
+export const parseGraphNodes = (code: string, pfx: string) => {
   try {
     const raw: unknown = JSON.parse(code);
     const nodes =

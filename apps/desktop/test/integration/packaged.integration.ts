@@ -217,6 +217,7 @@ test.skipIf(decision.action === "skip")(
           "loopDetachTicketDocument",
           "loopDocumentTickets",
           "loopCreateTicketDocument",
+          "loopSaveTicketSteps",
           "loopSetTicketAgent",
           "loopChat",
           "loopProjectChat",

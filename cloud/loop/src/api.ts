@@ -4,7 +4,7 @@ import { parseVerify } from "./criteria.ts";
 import type { Notice as StoredNotice } from "./db/store.ts";
 import { parseHeartbeat } from "./engine/waiting.ts";
 import { moveIntent, parseRoundWarnDedupe, roundWarnCycle } from "./flows/ticket.ts";
-import type { TaskGraph } from "./graph.ts";
+import { parseGraphNodes, type TaskGraph, validateGraphSpecs } from "./graph.ts";
 import {
   criteriaUndoable,
   NOTE_EVENTS,
@@ -123,6 +123,7 @@ const HANDLED = new Set<string>([
   P.LOOP_TICKET_AGENT_SET,
   P.LOOP_INTENTS_RETRY,
   P.LOOP_GRAPH_ACT,
+  P.LOOP_GRAPH_VALIDATE,
   P.LOOP_RUN_CANCEL,
   P.LOOP_RUN_DISMISS,
   P.LOOP_TIMELINE_LIST,
@@ -584,6 +585,10 @@ export class LoopApiHandler {
     if (m === P.LOOP_TICKET_AGENT_SET) return this.#setTicketAgent(params, scope);
     if (m === P.LOOP_INTENTS_RETRY) return this.#retry(params, scope);
     if (m === P.LOOP_GRAPH_ACT) return this.#graphAct(params, scope);
+    if (m === P.LOOP_GRAPH_VALIDATE) {
+      const [p, d] = proj(P.LoopGraphValidateParamsSchema);
+      return this.#graphValidate(p, d);
+    }
     if (m === P.LOOP_RUN_CANCEL) return this.#cancelRun(params, scope);
     if (m === P.LOOP_RUN_DISMISS) return this.#dismissRun(params, scope);
     if (m === P.LOOP_TIMELINE_LIST) {
@@ -1235,6 +1240,21 @@ export class LoopApiHandler {
     return { retried };
   }
 
+  #graphValidate(p: ProjectApi, d: P.LoopGraphValidateParams): P.LoopGraphValidateResult {
+    let rawNodes: unknown;
+    if (d.json !== undefined) {
+      const parsed = parseGraphNodes(d.json, "The Task Graph JSON is not valid JSON");
+      if (!parsed.ok) return { ok: false, reasons: parsed.reasons };
+      rawNodes = parsed.nodes;
+    } else {
+      rawNodes = d.nodes;
+    }
+    const checked = validateGraphSpecs(rawNodes, { verification: p.verification });
+    return checked.ok
+      ? { ok: true, nodes: checked.specs }
+      : { ok: false, reasons: checked.reasons };
+  }
+
   async #graphAct(raw: unknown, scope?: ProjectScope): Promise<P.LoopGraphActResult> {
     const d = parseActorParams(P.LoopGraphActParamsSchema, raw);
     const { nodeId, action, actor, actorKind } = d;
@@ -1872,6 +1892,10 @@ const counts = (method: string, result: unknown): string => {
   if (method === P.LOOP_API_RUNS_LIST) return `runs=${list(r.runs).length}`;
   if (method === P.LOOP_TIMELINE_LIST)
     return `entries=${list(r.entries).length} hasMore=${r.hasMore === true}`;
+  if (method === P.LOOP_GRAPH_VALIDATE)
+    return r.ok === true
+      ? `ok nodes=${list(r.nodes).length}`
+      : `invalid reasons=${list(r.reasons).length}`;
   if (method === P.LOOP_BOARD_GET)
     return `cards=${list(r.columns).reduce((n, c) => n + list(c.cards).length, 0)} stale=${r.stale === true}`;
   return "ok";
