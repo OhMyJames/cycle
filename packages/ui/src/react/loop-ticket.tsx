@@ -1835,8 +1835,11 @@ export function TicketDrawer({
             ) : null}
           </div>
 
-          {hasDocUpdatedAfterPin(ticket) ||
-          (summary !== undefined && hasDocUpdatedAfterPin(summary)) ? (
+          {(
+            ticket.docUpdatedAfterPin !== undefined || ticket.documentPins !== undefined
+              ? hasDocUpdatedAfterPin(ticket)
+              : summary !== undefined && hasDocUpdatedAfterPin(summary)
+          ) ? (
             <section data-slot="loop-doc-updated-callout" role="status">
               <header data-slot="loop-doc-updated-head">
                 <WarningIcon size={14} />

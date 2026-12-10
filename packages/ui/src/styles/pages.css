@@ -2644,6 +2644,8 @@ button[data-slot="loop-ticket-title"] {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
+  max-height: 11rem;
+  overflow-y: auto;
 }
 
 [data-slot="loop-schedule-doc"] {
@@ -2654,6 +2656,10 @@ button[data-slot="loop-ticket-title"] {
   font-size: var(--cycle-text-ui);
   line-height: var(--cycle-leading-ui);
   color: var(--cycle-ink);
+}
+
+[data-slot="loop-schedule-doc"] > [data-slot="loop-doc-version"] {
+  flex: none;
 }
 
 [data-slot="loop-schedule-blocked"] {

@@ -4440,3 +4440,56 @@ test("CYC-654 shows documents-updated-after-scheduling hint on board card and dr
     await within(dialog).findByText(/failed to pin document versions.*gateway unavailable/i),
   ).toBeTruthy();
 });
+
+test("CYC-654 fresh ticket detail docUpdatedAfterPin=false overrides stale board summary, and zh-CN copy matches", async () => {
+  const staleTodoCard: LoopTicket = {
+    ...ticket(946, "Todo"),
+    docUpdatedAfterPin: true,
+  };
+  const missingPriorityCard: LoopTicket = {
+    identifier: "CYC-947",
+    title: "Ticket 947",
+    priority: null,
+    column: "Backlog",
+    pending: { reason: "Needs priority" },
+    actions: ["approve"],
+    criteriaCount: 2,
+    readiness: { ok: false, missing: ["missing_priority"] },
+    documents: [],
+  };
+  const user = userEvent.setup();
+  const fake = fakeBridge({
+    connected: true,
+    preferences: { language: "zh-CN" },
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopBoards: { CYC: withTickets({ Todo: [staleTodoCard], Backlog: [missingPriorityCard] }) },
+    loopTickets: {
+      "CYC-946": detailOf(staleTodoCard, {
+        documents: [],
+        documentPins: [],
+        docUpdatedAfterPin: false,
+      }),
+    },
+  });
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "看板" }));
+
+  const todoRegion = await screen.findByRole("region", { name: "Todo" });
+  expect(within(todoRegion).getByText("文档排产后有更新")).toBeTruthy();
+
+  await user.click(within(todoRegion).getByRole("button", { name: "Ticket 946" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-946" });
+  await within(drawer).findByText("Ticket 946");
+  expect(drawer.querySelector('[data-slot="loop-doc-updated-callout"]')).toBeNull();
+
+  await user.keyboard("{Escape}");
+  await user.click(await screen.findByRole("radio", { name: /^需求池/ }));
+  const backlogRegion = await screen.findByRole("region", { name: "需求池" });
+  await user.click(within(backlogRegion).getByRole("button", { name: "确认并排产 CYC-947" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog.textContent).toContain("暂不能排产：请先设置优先级。");
+  expect(
+    (within(dialog).getByRole("button", { name: "确认并排产" }) as HTMLButtonElement).disabled,
+  ).toBe(true);
+});
