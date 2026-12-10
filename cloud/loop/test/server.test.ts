@@ -621,6 +621,9 @@ describe("loop/tickets/act", () => {
     tracker.seed(41, 3, [12]);
     tracker.seed(42, 1, []);
     tracker.seed(43, 1, [12]);
+    for (const n of [40, 42, 43]) {
+      Object.assign(tracker.issues.get(n) ?? {}, { description: readyDescription });
+    }
     const reply = await act({ keys: ["CYC-40", "CYC-41", "CYC-42", "CYC-99", "CYC-43"] });
     const { results } = LoopTicketsActResultSchema.parse(reply.result);
     expect(results).toEqual([
@@ -676,7 +679,11 @@ describe("loop/tickets/act", () => {
     tracker.comments.length = 0;
     // Allowed Bug leaf without 待批准.
     tracker.seed(46, 1, [5]);
-    Object.assign(tracker.issues.get(46) ?? {}, { typeId: 21, subtaskCount: 0 });
+    Object.assign(tracker.issues.get(46) ?? {}, {
+      typeId: 21,
+      subtaskCount: 0,
+      description: readyDescription,
+    });
     // Epic in Backlog (without and with 待批准).
     tracker.seed(47, 1, []);
     Object.assign(tracker.issues.get(47) ?? {}, { typeId: 22, subtaskCount: 0 });
@@ -726,6 +733,7 @@ describe("loop/tickets/act", () => {
       { id: 73, name: "Loop 跳过" },
     ];
     tracker.seed(51, 1, [72]);
+    Object.assign(tracker.issues.get(51) ?? {}, { description: readyDescription });
     const { results } = LoopTicketsActResultSchema.parse((await act({ keys: ["CYC-51"] })).result);
     expect(results[0]?.status).toBe("ok");
     expect(tracker.issues.get(51)?.labelIds).toEqual([71]);
@@ -733,6 +741,7 @@ describe("loop/tickets/act", () => {
     tracker.labels = tracker.labels.filter((l) => l.name !== "待批准");
     tracker.writes.length = 0;
     tracker.seed(52, 1, [72]);
+    Object.assign(tracker.issues.get(52) ?? {}, { description: readyDescription });
     const goneReturn = LoopTicketsActResultSchema.parse(
       (await act({ verb: "return", keys: ["CYC-52"] })).result,
     );
@@ -1831,6 +1840,7 @@ describe("team-prefixed projectKey (infra.CYC) ticket key normalization (CYC-622
     expect(teamTracker.issues.get(609)).toMatchObject({ columnId: 1, labelIds: [] });
 
     teamTracker.seed(610, 1, [12], "backlog pending");
+    Object.assign(teamTracker.issues.get(610) ?? {}, { description: readyDescription });
     const approved = LoopTicketsActResultSchema.parse(
       (await actTeam("approve", ["infra.CYC-610"], true)).result,
     );

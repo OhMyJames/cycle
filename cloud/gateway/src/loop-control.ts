@@ -5,6 +5,7 @@ import { join } from "node:path";
 import * as L from "@cycle/loop";
 import * as LP from "@cycle/protocol/loop";
 import { type Authenticator, requireAuth } from "./auth.ts";
+import type { DocumentScope } from "./documents-scope.ts";
 import * as H from "./http.ts";
 import { scrub } from "./models/compat.ts";
 import type { GatewayStore, ProjectInput, ProjectRecord, User } from "./store/types.ts";
@@ -174,6 +175,42 @@ export async function createLoopControlPlane(
   const listAgents = sharedClient
     ? () => sharedClient.client.agents().then((r) => r.agents)
     : undefined;
+  const loopDocScope: DocumentScope = {
+    kind: "project",
+    userId: "loop",
+    admin: true,
+    projectKeys: new Set(),
+  };
+  const ticketDocuments: L.TicketDocumentsPort = {
+    async listTicketDocuments(projectKey, ticketKey) {
+      const docs = store.listTicketDocuments(loopDocScope, projectKey, ticketKey);
+      if (docs === null) throw new Error(`project ${projectKey} not found`);
+      return docs;
+    },
+    async listTicketDocumentPins(projectKey, ticketKey) {
+      const pins = store.listTicketDocumentPins(loopDocScope, projectKey, ticketKey);
+      if (pins === null) throw new Error(`project ${projectKey} not found`);
+      return pins;
+    },
+    async pinTicketDocuments(projectKey, ticketKey, pins, pinnedBy) {
+      const res = store.pinTicketDocuments(loopDocScope, projectKey, ticketKey, pins, pinnedBy);
+      if (!res.ok) {
+        if (res.reason === "not_linked") {
+          throw new Error(`document ${res.documentId} is not linked to ${ticketKey}`);
+        }
+        if (res.reason === "version_not_found") {
+          throw new Error(`document ${res.documentId} version ${res.version} not found`);
+        }
+        throw new Error(`project ${projectKey} not found`);
+      }
+      return res.pins;
+    },
+    async releaseTicketDocumentPins(projectKey, ticketKey) {
+      const res = store.releaseTicketDocumentPins(loopDocScope, projectKey, ticketKey);
+      if (!res.ok) throw new Error(`project ${projectKey} not found`);
+      return res.released;
+    },
+  };
   const loopApi: L.LoopApi = {
     version,
     startedAt: now(),
@@ -181,6 +218,7 @@ export async function createLoopControlPlane(
     log,
     projects: [],
     ...(listAgents ? { listAgents } : {}),
+    ticketDocuments,
   };
   const apiHandler = new L.LoopApiHandler(loopApi);
   const toCached = (r: ProjectRecord): Cached => {

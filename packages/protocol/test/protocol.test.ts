@@ -52,6 +52,7 @@ import {
   LOOP_TICKETS_CREATE,
   LOOP_TICKETS_UPDATE,
   LoopApproveReadinessReasonSchema,
+  LoopApproveReadinessSchema,
   LoopCardSchema,
   LoopColumnSchema,
   LoopDocumentRecordSchema,
@@ -1462,9 +1463,38 @@ test("ticket document pin schemas, approve readiness reasons, and docUpdatedAfte
     pendingReason: null,
     labels: [],
     phase: null,
+    documents: [
+      {
+        id: "doc-1",
+        projectKey: "infra.CYC",
+        path: "tickets/CYC-654/spec.md",
+        createdBy: "u1",
+        createdAt: "2026-12-10T00:00:00.000Z",
+        latestVersion: 2,
+        linkedBy: "u1",
+        linkedAt: "2026-12-10T00:00:00.000Z",
+        pinnedVersion: 1,
+        updatedAfterPin: true,
+      },
+    ],
+    criteriaCount: 2,
+    readiness: { ok: true, missing: [] },
     docUpdatedAfterPin: true,
   });
   expect(cardWithFlag.docUpdatedAfterPin).toBe(true);
+  expect(cardWithFlag.criteriaCount).toBe(2);
+  expect(cardWithFlag.readiness).toEqual({ ok: true, missing: [] });
+  expect(cardWithFlag.documents).toHaveLength(1);
+
+  expect(
+    LoopApproveReadinessSchema.parse({
+      ok: false,
+      missing: ["missing_priority", "missing_criteria"],
+    }),
+  ).toEqual({ ok: false, missing: ["missing_priority", "missing_criteria"] });
+  expect(LoopApproveReadinessSchema.safeParse({ ok: false, missing: ["other"] }).success).toBe(
+    false,
+  );
 
   const detailWithPins = LoopTicketDetailSchema.parse({
     identifier: "CYC-654",
@@ -1476,11 +1506,15 @@ test("ticket document pin schemas, approve readiness reasons, and docUpdatedAfte
     chat: "none",
     acceptance: [],
     links: [],
+    documents: cardWithFlag.documents,
     documentPins: [pin],
     docUpdatedAfterPin: true,
+    readiness: { ok: false, missing: ["missing_criteria"] },
   });
   expect(detailWithPins.docUpdatedAfterPin).toBe(true);
   expect(detailWithPins.documentPins).toEqual([pin]);
+  expect(detailWithPins.documents).toEqual(cardWithFlag.documents);
+  expect(detailWithPins.readiness).toEqual({ ok: false, missing: ["missing_criteria"] });
 });
 
 test("loop/graph/validate schemas validate params and results", () => {
