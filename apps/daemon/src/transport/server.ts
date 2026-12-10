@@ -62,8 +62,8 @@ export class SocketAdapter {
 }
 
 export class AlreadyRunningError extends Error {
-  constructor(path: string) {
-    super(`Something is already listening on ${path}`);
+  constructor(path: string, message = `Something is already listening on ${path}`) {
+    super(message);
     this.name = "AlreadyRunningError";
   }
 }

@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { type ConnectionState, CycleClient, connectUnix } from "@cycle/client";
@@ -34,7 +34,7 @@ import {
 } from "../src/self-update.ts";
 import { serve } from "../src/serve.ts";
 import { startLockPath, tryAcquireStartLock } from "../src/start-lock.ts";
-import { isListening } from "../src/transport/server.ts";
+import { AlreadyRunningError, isListening } from "../src/transport/server.ts";
 import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { tempDir } from "./support.ts";
@@ -589,66 +589,7 @@ test("a transient signature skew retries once with no-cache, and a persistent mi
   }
 });
 
-test("two concurrent switch requests for the same dataDir run apply only once", async () => {
-  const installDir = await installed(OLD);
-  await staged(installDir, "0.3.200");
-  let release: () => void = () => {};
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const applied: string[] = [];
-  const apply = async (s: { version: string }) => {
-    applied.push(s.version);
-    await gate;
-  };
-  const first = updater(installDir, "http://127.0.0.1:1", { apply });
-  const second = updater(installDir, "http://127.0.0.1:1", { apply });
-
-  const a = first.update.tryApply();
-  const b = second.update.tryApply();
-  await Bun.sleep(20);
-  release();
-  expect(await Promise.all([a, b])).toEqual([true, true]);
-  expect(applied).toEqual(["0.3.200"]);
-});
-
-test("two concurrent startAndWait calls for the same dataDir spawn only one process", async () => {
-  const paths = pathsFor(join(dir, "data"));
-  let spawns = 0;
-  let up = false;
-  const spawn = () => {
-    spawns++;
-    setTimeout(() => {
-      up = true;
-    }, 30);
-    return { exited: () => false, pid: 999_999 };
-  };
-  const listening = async () => up;
-  const [a, b] = await Promise.all([
-    startAndWait(paths, "/fake/cycle", 5_000, { spawn, listening, pollMs: 10 }),
-    startAndWait(paths, "/fake/cycle", 5_000, { spawn, listening, pollMs: 10 }),
-  ]);
-  expect(a.listening).toBe(true);
-  expect(b.listening).toBe(true);
-  expect(spawns).toBe(1);
-});
-
-test("two concurrent serve calls for the same dataDir start only one daemon without start_failed", async () => {
-  const paths = pathsFor(join(dir, "data"));
-  const [a, b] = await Promise.all([serve(paths), serve(paths)]);
-  try {
-    expect([Boolean(a.joined), Boolean(b.joined)].sort()).toEqual([false, true]);
-    expect(await isListening(paths.socket)).toBe(true);
-    const log = await readFile(paths.log, "utf8");
-    expect(log).not.toContain("start_failed");
-    expect(log.match(/daemon_starting/g)?.length).toBe(1);
-  } finally {
-    await a.close();
-    await b.close();
-  }
-});
-
-test("two concurrent daemon processes for the same dataDir leave one listening and the other exits quietly", async () => {
+test("two concurrent daemon processes for the same dataDir leave one listening and the other refused with exit 3", async () => {
   const paths = pathsFor(join(dir, "data"));
   const main = join(import.meta.dir, "..", "src", "main.ts");
   const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir };
@@ -667,20 +608,21 @@ test("two concurrent daemon processes for the same dataDir leave one listening a
       if (Date.now() > deadline) throw new Error("timed out waiting for one daemon to listen");
       await Bun.sleep(25);
     }
-    // Exactly one exits quietly with 0, the other stays alive and listening.
+    // Exactly one exits with 3 (refused by start lock or already listening), the other stays alive and listening.
     const firstExit = await Promise.race([
       p1.exited.then((code) => ({ which: 1, code })),
       p2.exited.then((code) => ({ which: 2, code })),
       Bun.sleep(5_000).then(() => ({ which: 0, code: -1 })),
     ]);
     expect(firstExit.which).toBeGreaterThan(0);
-    expect(firstExit.code).toBe(0);
+    expect(firstExit.code).toBe(3);
     const survivor = firstExit.which === 1 ? p2 : p1;
     expect(survivor.exitCode).toBeNull();
     expect(await isListening(paths.socket)).toBe(true);
     const log = await readFile(paths.log, "utf8");
     expect(log).not.toContain("start_failed");
     expect(log).not.toContain("database is locked");
+    expect(log).toContain("start_refused");
     expect(log.match(/daemon_starting/g)?.length).toBe(1);
   } finally {
     p1.kill("SIGTERM");
@@ -691,8 +633,8 @@ test("two concurrent daemon processes for the same dataDir leave one listening a
 
 test("startAndWait joins an already-locked startup without spawning a second process", async () => {
   const paths = pathsFor(join(dir, "data"));
-  const lock = tryAcquireStartLock(paths.dataDir);
-  expect(lock).toBeDefined();
+  const acquired = await tryAcquireStartLock(paths.dataDir, { socketPath: paths.socket });
+  expect(acquired.acquired).toBe(true);
   let spawns = 0;
   let up = false;
   try {
@@ -710,7 +652,7 @@ test("startAndWait joins an already-locked startup without spawning a second pro
     expect(res.listening).toBe(true);
     expect(spawns).toBe(0);
   } finally {
-    lock?.release();
+    if (acquired.acquired) acquired.lock.release();
   }
 });
 
@@ -720,13 +662,71 @@ test("a stale daemon.lock from a dead pid does not block starting a new daemon",
   await writeFile(startLockPath(paths.dataDir), "99999999\n");
   const running = await serve(paths);
   try {
-    expect(running.joined).toBeUndefined();
+    expect(existsSync(startLockPath(paths.dataDir))).toBe(false);
     expect(await isListening(paths.socket)).toBe(true);
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("start_lock_reclaimed");
+    expect(log).toContain("holderPid=99999999");
   } finally {
     await running.close();
   }
   expect(existsSync(startLockPath(paths.dataDir))).toBe(false);
 });
+
+test("a stale daemon.lock holding a live unrelated pid past the startup budget is reclaimed so the daemon starts", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  await mkdir(paths.dataDir, { recursive: true });
+  const lockFile = startLockPath(paths.dataDir);
+  const liveUnrelatedPid = process.ppid > 0 ? process.ppid : 1;
+  await writeFile(lockFile, `${liveUnrelatedPid}\n`);
+  const oldTime = new Date(Date.now() - 60_000);
+  await utimes(lockFile, oldTime, oldTime);
+
+  const running = await serve(paths);
+  try {
+    expect(await isListening(paths.socket)).toBe(true);
+    expect(existsSync(lockFile)).toBe(false);
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("start_lock_reclaimed");
+    expect(log).toContain(`holderPid=${liveUnrelatedPid}`);
+    expect(log).toContain("reason=startup_timeout");
+  } finally {
+    await running.close();
+  }
+});
+
+test("a fresh daemon.lock holding a live pid refuses start with holderPid and lockAgeMs logged", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  await mkdir(paths.dataDir, { recursive: true });
+  const livePid = process.ppid > 0 ? process.ppid : 1;
+  await writeFile(startLockPath(paths.dataDir), `${livePid}\n`);
+
+  await expect(serve(paths)).rejects.toBeInstanceOf(AlreadyRunningError);
+  const log = await readFile(paths.log, "utf8");
+  expect(log).toContain("start_refused");
+  expect(log).toContain(`holderPid=${livePid}`);
+  expect(log).toMatch(/lockAgeMs=\d+/);
+});
+
+test("a second cycle serve while a daemon is already running prints already listening and exits 3", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  const main = join(import.meta.dir, "..", "src", "main.ts");
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir };
+  const running = await serve(paths);
+  try {
+    const second = Bun.spawn(
+      ["bun", main, "serve", "--data-dir", paths.dataDir, "--socket", paths.socket],
+      { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+    );
+    const [code, errText] = await Promise.all([second.exited, new Response(second.stderr).text()]);
+    expect(code).toBe(3);
+    expect(errText).toContain("already listening");
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("start_refused");
+  } finally {
+    await running.close();
+  }
+}, 15_000);
 
 test("daemon startup retries when cycle.db is temporarily locked and succeeds once released", async () => {
   const paths = pathsFor(join(dir, "data"));
@@ -746,7 +746,6 @@ test("daemon startup retries when cycle.db is temporarily locked and succeeds on
   let running: Awaited<ReturnType<typeof serve>> | undefined;
   try {
     running = await serve(paths, { dbOpen: { timeoutMs: 1_000, backoffMs: 15 } });
-    expect(running.joined).toBeUndefined();
     expect(await isListening(paths.socket)).toBe(true);
     const log = await readFile(paths.log, "utf8");
     expect(log).toContain("db_open_recovered");

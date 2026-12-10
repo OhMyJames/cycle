@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants, createReadStream, existsSync } from "node:fs";
 import * as fsp from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import * as ch from "./channel.ts";
 import type { Paths } from "./config.ts";
 import { errorText, type Logger } from "./logger.ts";
@@ -132,56 +132,51 @@ export const cleanStaleSocket = async (socketPath: string): Promise<boolean> => 
   return true;
 };
 
-const inFlightStarts = new Map<string, Promise<StartAndWaitResult>>();
-const inFlightApplies = new Map<string, Promise<boolean>>();
-
-export const startAndWait = (
+export const startAndWait = async (
   paths: Paths,
   exe: string,
   ms = 30_000,
   deps?: StartAndWaitDeps,
 ): Promise<StartAndWaitResult> => {
-  const key = resolve(paths.dataDir);
-  const active = inFlightStarts.get(key);
-  if (active) return active;
-  const run = (async (): Promise<StartAndWaitResult> => {
-    const listening = deps?.listening ?? isListening;
-    const spawn = deps?.spawn ?? startDetached;
-    const pollMs = deps?.pollMs ?? 100;
-    const noop = () => {};
-    const at = Date.now();
+  const listening = deps?.listening ?? isListening;
+  const spawn = deps?.spawn ?? startDetached;
+  const pollMs = deps?.pollMs ?? 100;
+  const noop = () => {};
+  const at = Date.now();
+  if (await listening(paths.socket)) return { listening: true, kill: noop };
+  while (
+    (await isStartLocked(paths.dataDir, { socketPath: paths.socket, listening })) &&
+    Date.now() - at < ms
+  ) {
     if (await listening(paths.socket)) return { listening: true, kill: noop };
-    while (isStartLocked(paths.dataDir) && Date.now() - at < ms) {
-      if (await listening(paths.socket)) return { listening: true, kill: noop };
-      await Bun.sleep(pollMs);
+    await Bun.sleep(pollMs);
+  }
+  if (await listening(paths.socket)) return { listening: true, kill: noop };
+  if (Date.now() - at >= ms) return { listening: false, kill: noop, reason: "timeout" };
+  const child = spawn(paths, [exe]);
+  const kill = () => {
+    if (!child.exited()) {
+      try {
+        process.kill(child.pid, "SIGKILL");
+      } catch {}
     }
-    if (await listening(paths.socket)) return { listening: true, kill: noop };
-    if (Date.now() - at >= ms) return { listening: false, kill: noop, reason: "timeout" };
-    const child = spawn(paths, [exe]);
-    const kill = () => {
-      if (!child.exited()) {
-        try {
-          process.kill(child.pid, "SIGKILL");
-        } catch {}
-      }
-    };
-    const exited = () => child.exited();
-    for (; Date.now() - at < ms; await Bun.sleep(pollMs)) {
-      if (await listening(paths.socket)) return { listening: true, kill, exited };
-      if (child.exited() && !isStartLocked(paths.dataDir)) break;
-    }
-    const up = await listening(paths.socket);
-    return {
-      listening: up,
-      kill,
-      exited,
-      ...(up ? {} : { reason: child.exited() ? "exited" : "timeout" }),
-    };
-  })().finally(() => {
-    if (inFlightStarts.get(key) === run) inFlightStarts.delete(key);
-  });
-  inFlightStarts.set(key, run);
-  return run;
+  };
+  const exited = () => child.exited();
+  for (; Date.now() - at < ms; await Bun.sleep(pollMs)) {
+    if (await listening(paths.socket)) return { listening: true, kill, exited };
+    if (
+      child.exited() &&
+      !(await isStartLocked(paths.dataDir, { socketPath: paths.socket, listening }))
+    )
+      break;
+  }
+  const up = await listening(paths.socket);
+  return {
+    listening: up,
+    kill,
+    exited,
+    ...(up ? {} : { reason: child.exited() ? "exited" : "timeout" }),
+  };
 };
 
 export type SwitchOptions = {
@@ -205,14 +200,14 @@ export type SwitchOutcome = {
 };
 
 const waitUntilSettled = async (
-  dataDir: string,
+  paths: Paths,
   exited?: () => boolean,
   maxMs = 2_000,
 ): Promise<void> => {
   const deadline = Date.now() + maxMs;
   while (Date.now() < deadline) {
     const childDone = exited ? exited() : true;
-    if (childDone && !isStartLocked(dataDir)) return;
+    if (childDone && !(await isStartLocked(paths.dataDir, { socketPath: paths.socket }))) return;
     await Bun.sleep(25);
   }
 };
@@ -241,7 +236,7 @@ export const applySwitch = async (opts: SwitchOptions): Promise<SwitchOutcome> =
           ? "new daemon exited before listening"
           : "new daemon did not start listening in time";
       started.kill();
-      await waitUntilSettled(paths.dataDir, started.exited);
+      await waitUntilSettled(paths, started.exited);
       await cleanStaleSocket(paths.socket).catch(() => false);
       await swapBack(installDir).catch((e: unknown) =>
         log.warn("self_update_swap_back_failed", { error: errorText(e) }),
@@ -487,70 +482,58 @@ export class SelfUpdate {
     if (!this.#pending || olderThan(this.#pending.version, staged.version)) this.#pending = staged;
   }
 
-  tryApply(): Promise<boolean> {
-    const key = resolve(dirname(this.#d.stateFile));
-    const active = inFlightApplies.get(key);
-    if (active) return active;
-    if (this.#applying || this.#busy) return Promise.resolve(false);
+  async tryApply(): Promise<boolean> {
+    if (this.#applying || this.#busy) return false;
     this.#applying = true;
-    const run = (async (): Promise<boolean> => {
-      let pending: Staged | undefined;
-      try {
-        await this.#adoptStaged().catch(() => {});
-        pending = this.#pending;
-        if (!pending) {
-          this.#resetPhase();
-          return false;
-        }
-        const now = this.#now();
-        if (this.#waitingSince === undefined) {
-          this.#waitingSince = now;
-          this.#d.changed?.();
-        }
-        if (
-          this.#drainingSince === undefined &&
-          this.#d.drainAfterMs !== undefined &&
-          now - this.#waitingSince >= this.#d.drainAfterMs
-        ) {
-          this.#drainingSince = now;
-          this.#d.setDraining?.(true);
-          this.#d.log.info("self_update_draining", { to: pending.version });
-          this.#d.changed?.();
-        }
-        if (this.#drainingSince === undefined) {
-          if (!(await this.#d.idle())) return false;
-        } else if (!(await (this.#d.drained ?? this.#d.idle)())) {
-          if (
-            this.#d.forceAfterMs === undefined ||
-            now - this.#drainingSince < this.#d.forceAfterMs
-          )
-            return false;
-          const cut = (await this.#d.forced?.()) ?? { sessions: 0, background: 0 };
-          this.#d.log.info("self_update_forced", {
-            to: pending.version,
-            sessions: cut.sessions,
-            background: cut.background,
-          });
-        }
-        this.#d.log.info("self_update_switching", { from: this.#d.version, to: pending.version });
-        await this.#d.apply(pending);
-        return true;
-      } catch (e) {
+    let pending: Staged | undefined;
+    try {
+      await this.#adoptStaged().catch(() => {});
+      pending = this.#pending;
+      if (!pending) {
         this.#resetPhase();
-        this.#d.log.warn("self_update_switch_failed", {
-          to: pending?.version ?? "",
-          error: String(e),
-        });
-        this.#pending = undefined;
         return false;
-      } finally {
-        this.#applying = false;
       }
-    })().finally(() => {
-      if (inFlightApplies.get(key) === run) inFlightApplies.delete(key);
-    });
-    inFlightApplies.set(key, run);
-    return run;
+      const now = this.#now();
+      if (this.#waitingSince === undefined) {
+        this.#waitingSince = now;
+        this.#d.changed?.();
+      }
+      if (
+        this.#drainingSince === undefined &&
+        this.#d.drainAfterMs !== undefined &&
+        now - this.#waitingSince >= this.#d.drainAfterMs
+      ) {
+        this.#drainingSince = now;
+        this.#d.setDraining?.(true);
+        this.#d.log.info("self_update_draining", { to: pending.version });
+        this.#d.changed?.();
+      }
+      if (this.#drainingSince === undefined) {
+        if (!(await this.#d.idle())) return false;
+      } else if (!(await (this.#d.drained ?? this.#d.idle)())) {
+        if (this.#d.forceAfterMs === undefined || now - this.#drainingSince < this.#d.forceAfterMs)
+          return false;
+        const cut = (await this.#d.forced?.()) ?? { sessions: 0, background: 0 };
+        this.#d.log.info("self_update_forced", {
+          to: pending.version,
+          sessions: cut.sessions,
+          background: cut.background,
+        });
+      }
+      this.#d.log.info("self_update_switching", { from: this.#d.version, to: pending.version });
+      await this.#d.apply(pending);
+      return true;
+    } catch (e) {
+      this.#resetPhase();
+      this.#d.log.warn("self_update_switch_failed", {
+        to: pending?.version ?? "",
+        error: String(e),
+      });
+      this.#pending = undefined;
+      return false;
+    } finally {
+      this.#applying = false;
+    }
   }
 
   async check(): Promise<SelfUpdateState> {

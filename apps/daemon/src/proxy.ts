@@ -66,11 +66,11 @@ export const proxy = async (
     const started = Date.now();
     let daemon: ReturnType<typeof startDetached> | undefined;
     while (!(await isListening(paths.socket))) {
-      if (!daemon && !isStartLocked(paths.dataDir)) {
+      if (!daemon && !(await isStartLocked(paths.dataDir, { socketPath: paths.socket }))) {
         daemon = startDetached(paths);
       }
       if (daemon?.exited()) {
-        if (isStartLocked(paths.dataDir)) {
+        if (await isStartLocked(paths.dataDir, { socketPath: paths.socket })) {
           daemon = undefined;
         } else {
           await Bun.sleep(50);
