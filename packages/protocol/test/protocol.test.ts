@@ -37,6 +37,8 @@ import {
   tsOf,
 } from "../src/index.ts";
 import {
+  LOOP_TICKETS_CREATE,
+  LOOP_TICKETS_UPDATE,
   LoopCardSchema,
   LoopColumnSchema,
   LoopGraphActionSchema,
@@ -45,6 +47,10 @@ import {
   LoopGraphNodeSchema,
   LoopRunDetailSchema,
   LoopTicketDetailSchema,
+  LoopTicketsCreateParamsSchema,
+  LoopTicketsCreateResultSchema,
+  LoopTicketsUpdateParamsSchema,
+  LoopTicketsUpdateResultSchema,
   LoopTimelineStepSchema,
 } from "../src/loop.ts";
 
@@ -903,4 +909,103 @@ test("_cycle/doc/* and DOC_CHANGED support both session/path and documentId/vers
       version: 0,
     }).success,
   ).toBe(false);
+});
+
+test("loop/tickets/create and loop/tickets/update schemas validate params and results", () => {
+  expect(LOOP_TICKETS_CREATE).toBe("loop/tickets/create");
+  expect(LOOP_TICKETS_UPDATE).toBe("loop/tickets/update");
+
+  const actor = { actor: "alice", actorKind: "desktop" as const };
+  expect(
+    LoopTicketsCreateParamsSchema.parse({ project: "CYC", title: "  Hello  ", ...actor }),
+  ).toEqual({
+    project: "CYC",
+    title: "Hello",
+    body: "",
+    type: "Feature",
+    ...actor,
+  });
+  for (const type of ["Feature", "Bug", "Design", "Research"]) {
+    expect(
+      LoopTicketsCreateParamsSchema.safeParse({ project: "CYC", title: "t", type, ...actor })
+        .success,
+    ).toBe(true);
+  }
+  expect(
+    LoopTicketsCreateParamsSchema.safeParse({ project: "CYC", title: "t", type: "Epic", ...actor })
+      .success,
+  ).toBe(false);
+  expect(
+    LoopTicketsCreateParamsSchema.safeParse({ project: "CYC", title: "   ", ...actor }).success,
+  ).toBe(false);
+  expect(
+    LoopTicketsCreateParamsSchema.safeParse({
+      project: "CYC",
+      title: "t",
+      priority: "urgent",
+      ...actor,
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketsCreateParamsSchema.safeParse({
+      project: "CYC",
+      title: "t",
+      priority: "p0",
+      ...actor,
+    }).success,
+  ).toBe(false);
+  expect(LoopTicketsCreateResultSchema.safeParse({ status: "ok", key: "CYC-1" }).success).toBe(
+    true,
+  );
+  expect(
+    LoopTicketsCreateResultSchema.safeParse({ status: "failed", reason: "offline" }).success,
+  ).toBe(true);
+
+  const upd = {
+    project: "CYC",
+    key: "CYC-1",
+    expectedUpdatedAt: "2026-12-09T09:00:00.000Z",
+    ...actor,
+  };
+  expect(LoopTicketsUpdateParamsSchema.safeParse({ ...upd, title: "New" }).success).toBe(true);
+  expect(LoopTicketsUpdateParamsSchema.safeParse({ ...upd, body: "" }).success).toBe(true);
+  expect(LoopTicketsUpdateParamsSchema.safeParse({ ...upd, priority: null }).success).toBe(true);
+  expect(LoopTicketsUpdateParamsSchema.safeParse(upd).success).toBe(false);
+  expect(LoopTicketsUpdateParamsSchema.safeParse({ ...upd, title: "   " }).success).toBe(false);
+  expect(
+    LoopTicketsUpdateParamsSchema.safeParse({
+      project: "CYC",
+      key: "CYC-1",
+      title: "New",
+      ...actor,
+    }).success,
+  ).toBe(false);
+  expect(
+    LoopTicketsUpdateResultSchema.safeParse({
+      status: "ok",
+      key: "CYC-1",
+      updatedAt: "2026-12-09T10:00:00.000Z",
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketsUpdateResultSchema.safeParse({ status: "failed", reason: "conflict" }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketsUpdateResultSchema.safeParse({ status: "failed", reason: "not_allowed" }).success,
+  ).toBe(true);
+
+  expect(
+    LoopTicketDetailSchema.safeParse({
+      identifier: "CYC-2",
+      title: "t",
+      priority: null,
+      column: "Backlog",
+      actions: [],
+      chat: "new",
+      body: "",
+      acceptance: [],
+      links: [],
+      updatedAt: "2026-12-09T09:00:00.000Z",
+    }).success,
+  ).toBe(true);
 });
