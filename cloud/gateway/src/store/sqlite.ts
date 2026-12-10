@@ -11,6 +11,7 @@ const MIGRATIONS = [
   "CREATE TABLE web_sessions (id TEXT PRIMARY KEY, session_hash TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, csrf_token TEXT NOT NULL, expires_at TEXT NOT NULL, max_expires_at TEXT NOT NULL, created_at TEXT NOT NULL); CREATE INDEX idx_web_sessions_user ON web_sessions(user_id); CREATE INDEX idx_web_sessions_expires ON web_sessions(expires_at);",
   "ALTER TABLE projects ADD COLUMN created_by_user_id TEXT; CREATE INDEX idx_projects_created_by ON projects(created_by_user_id);",
   "CREATE TABLE document_ticket_links (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, ticket_key TEXT NOT NULL, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, created_by TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (project_key, ticket_key, document_id), UNIQUE (document_id, ticket_key));",
+  "CREATE TABLE document_ticket_pins (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, ticket_key TEXT NOT NULL, document_id TEXT NOT NULL, pinned_version INTEGER NOT NULL CHECK (pinned_version >= 1), pinned_by TEXT NOT NULL, pinned_at TEXT NOT NULL, PRIMARY KEY (project_key, ticket_key, document_id), FOREIGN KEY (project_key, ticket_key, document_id) REFERENCES document_ticket_links(project_key, ticket_key, document_id) ON DELETE CASCADE, FOREIGN KEY (document_id, pinned_version) REFERENCES document_versions(document_id, version) ON DELETE CASCADE);",
 ];
 const pfx = (p: string, s: string) => p + s.replaceAll(",", `,${p}`);
 const UC = `id,email,name,role,status,created_at createdAt,updated_at updatedAt,last_seen_at lastSeenAt`;
@@ -23,6 +24,7 @@ const PC = `key,name,plan_url planUrl,plan_key planKey,repo_forge forge,repo_url
 const DC = `id,project_key projectKey,path,created_by createdBy,created_at createdAt,latest_version latestVersion`;
 const VC = `document_id documentId,version,size,sha256,content_type contentType,created_by createdBy,session_id sessionId,created_at createdAt,via`;
 const DTL = `project_key projectKey,ticket_key ticketKey,document_id documentId,created_by createdBy,created_at createdAt`;
+const DTP_SELECT = `p.project_key projectKey,p.ticket_key ticketKey,p.document_id documentId,d.path path,p.pinned_version pinnedVersion,d.latest_version latestVersion,p.pinned_by pinnedBy,p.pinned_at pinnedAt`;
 const generateDocumentId = () => randomBytes(16).toString("base64url");
 const AUTH_SQL = `SELECT t.id tid,t.user_id userId,t.label,t.token_hash tokenHash,t.scopes_json,t.created_at tca,t.last_used_at lastUsedAt,t.revoked_at revokedAt,${UP} FROM gateway_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?`;
 const WEB_AUTH_SQL = `SELECT s.id sid,s.session_hash sessionHash,s.user_id userId,s.csrf_token csrfToken,s.expires_at expiresAt,s.max_expires_at maxExpiresAt,s.created_at sca,${UP} FROM web_sessions s JOIN users u ON u.id=s.user_id WHERE s.session_hash=?`;
@@ -654,5 +656,88 @@ export class SqliteGatewayStore {
       projectKey,
       document.id,
     );
+  }
+  #listTicketDocumentPinsUnchecked(
+    projectKey: string,
+    ticketKey: string,
+  ): T.TicketDocumentPinRecord[] {
+    type PinRow = Omit<T.TicketDocumentPinRecord, "updatedAfterPin">;
+    return this.#all<PinRow>(
+      `SELECT ${DTP_SELECT} FROM document_ticket_pins p JOIN documents d ON d.id=p.document_id AND d.project_key=p.project_key WHERE p.project_key=? AND p.ticket_key=? ORDER BY d.path,d.id`,
+      projectKey,
+      ticketKey,
+    ).map((r) => ({ ...r, updatedAfterPin: r.latestVersion > r.pinnedVersion }));
+  }
+  listTicketDocumentPins(
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+  ): T.TicketDocumentPinRecord[] | null {
+    if (!isVisibleInScope(scope, { projectKey }) || !this.getProject(projectKey)) return null;
+    return this.#listTicketDocumentPinsUnchecked(projectKey, ticketKey);
+  }
+  pinTicketDocuments(
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+    pins: readonly T.DocumentPinInput[],
+    pinnedBy?: string,
+  ): T.PinTicketDocumentsResult {
+    return this.transaction((): T.PinTicketDocumentsResult => {
+      if (!isVisibleInScope(scope, { projectKey }) || !this.getProject(projectKey)) {
+        return { ok: false, reason: "not_found" };
+      }
+      for (const pin of pins) {
+        const linked = this.#get<{ ok: number }>(
+          "SELECT 1 ok FROM document_ticket_links WHERE project_key=? AND ticket_key=? AND document_id=?",
+          projectKey,
+          ticketKey,
+          pin.documentId,
+        );
+        if (!linked) return { ok: false, reason: "not_linked", documentId: pin.documentId };
+        const ver = this.#get<{ ok: number }>(
+          "SELECT 1 ok FROM document_versions WHERE document_id=? AND version=?",
+          pin.documentId,
+          pin.version,
+        );
+        if (!ver) {
+          return {
+            ok: false,
+            reason: "version_not_found",
+            documentId: pin.documentId,
+            version: pin.version,
+          };
+        }
+      }
+      const actor = pinnedBy ?? scope.userId;
+      const now = this.#ts();
+      for (const pin of pins) {
+        this.#chg(
+          "INSERT INTO document_ticket_pins (project_key,ticket_key,document_id,pinned_version,pinned_by,pinned_at) VALUES (?,?,?,?,?,?) ON CONFLICT(project_key,ticket_key,document_id) DO UPDATE SET pinned_version=excluded.pinned_version,pinned_by=excluded.pinned_by,pinned_at=excluded.pinned_at",
+          projectKey,
+          ticketKey,
+          pin.documentId,
+          pin.version,
+          actor,
+          now,
+        );
+      }
+      return { ok: true, pins: this.#listTicketDocumentPinsUnchecked(projectKey, ticketKey) };
+    });
+  }
+  releaseTicketDocumentPins(
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+  ): T.ReleaseTicketDocumentPinsResult {
+    if (!isVisibleInScope(scope, { projectKey }) || !this.getProject(projectKey)) {
+      return { ok: false, reason: "not_found" };
+    }
+    const released = this.#chg(
+      "DELETE FROM document_ticket_pins WHERE project_key=? AND ticket_key=?",
+      projectKey,
+      ticketKey,
+    );
+    return { ok: true, released };
   }
 }

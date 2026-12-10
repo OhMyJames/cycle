@@ -14,6 +14,7 @@ import type {
   DocumentTicketLinkRecord,
   DocumentVersionRecord,
   ProjectInput,
+  TicketDocumentPinRecord,
   TicketDocumentRecord,
   User,
 } from "../src/store/types.ts";
@@ -28,7 +29,10 @@ const _scopeChecks: [
   AssertExact<FirstParam<SqliteGatewayStore["listTicketDocuments"]>, DocumentScope>,
   AssertExact<FirstParam<SqliteGatewayStore["listDocumentTickets"]>, DocumentScope>,
   AssertExact<FirstParam<SqliteGatewayStore["createDocumentForTicket"]>, DocumentScope>,
-] = [true, true, true, true, true];
+  AssertExact<FirstParam<SqliteGatewayStore["pinTicketDocuments"]>, DocumentScope>,
+  AssertExact<FirstParam<SqliteGatewayStore["listTicketDocumentPins"]>, DocumentScope>,
+  AssertExact<FirstParam<SqliteGatewayStore["releaseTicketDocumentPins"]>, DocumentScope>,
+] = [true, true, true, true, true, true, true, true];
 void _scopeChecks;
 
 const BASE = "https://cycle.test/gateway";
@@ -718,5 +722,369 @@ describe("document-ticket links: create and attach in one step", () => {
         sha256: "ab",
       }),
     ).toEqual({ ok: false, reason: "not_found" });
+  });
+});
+
+describe("document-ticket pins: pin, read, release, atomic failure, permissions", () => {
+  test("pins linked document versions, tracks updates after pin, and releases all pins", async () => {
+    const alice = login("alice");
+    store.createProject(makeProject("alpha"));
+    store.addProjectMember("alpha", alice.id);
+    const token = accessJwt(alice.id);
+
+    const intentDoc = await createDoc("alpha", token, "docs/intent.md", "# Intent v1");
+    const specDoc = await createDoc("alpha", token, "docs/spec.md", "# Spec v1");
+
+    const v2Res = await call("POST", `/v1/projects/alpha/documents/${specDoc.id}/versions`, token, {
+      baseVersion: 1,
+      content: "# Spec v2",
+      contentType: "text/markdown",
+    });
+    expect(v2Res.status).toBe(201);
+
+    await call("POST", "/v1/projects/alpha/tickets/CYC-654/documents", token, {
+      documentId: intentDoc.id,
+    });
+    await call("POST", "/v1/projects/alpha/tickets/CYC-654/documents", token, {
+      documentId: specDoc.id,
+    });
+
+    const emptyPins = await call("GET", "/v1/projects/alpha/tickets/CYC-654/documents/pins", token);
+    expect(emptyPins.status).toBe(200);
+    expect(await emptyPins.json()).toEqual({ pins: [] });
+
+    const pinRes = await call("POST", "/v1/projects/alpha/tickets/CYC-654/documents/pins", token, {
+      pins: [
+        { documentId: intentDoc.id, version: 1 },
+        { documentId: specDoc.id, version: 2 },
+      ],
+    });
+    expect(pinRes.status).toBe(200);
+    const pinBody = (await pinRes.json()) as { pins: TicketDocumentPinRecord[] };
+    expect(pinBody.pins).toEqual([
+      {
+        projectKey: "alpha",
+        ticketKey: "CYC-654",
+        documentId: intentDoc.id,
+        path: "docs/intent.md",
+        pinnedVersion: 1,
+        latestVersion: 1,
+        updatedAfterPin: false,
+        pinnedBy: alice.id,
+        pinnedAt: "2026-01-01T00:00:00.000Z",
+      },
+      {
+        projectKey: "alpha",
+        ticketKey: "CYC-654",
+        documentId: specDoc.id,
+        path: "docs/spec.md",
+        pinnedVersion: 2,
+        latestVersion: 2,
+        updatedAfterPin: false,
+        pinnedBy: alice.id,
+        pinnedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ]);
+
+    tick(5000);
+    const v3Res = await call("POST", `/v1/projects/alpha/documents/${specDoc.id}/versions`, token, {
+      baseVersion: 2,
+      content: "# Spec v3",
+      contentType: "text/markdown",
+    });
+    expect(v3Res.status).toBe(201);
+
+    const readAfterEdit = await call(
+      "GET",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+    );
+    expect(readAfterEdit.status).toBe(200);
+    const afterEditBody = (await readAfterEdit.json()) as { pins: TicketDocumentPinRecord[] };
+    expect(afterEditBody.pins).toEqual([
+      expect.objectContaining({
+        documentId: intentDoc.id,
+        pinnedVersion: 1,
+        latestVersion: 1,
+        updatedAfterPin: false,
+      }),
+      expect.objectContaining({
+        documentId: specDoc.id,
+        pinnedVersion: 2,
+        latestVersion: 3,
+        updatedAfterPin: true,
+      }),
+    ]);
+
+    const releaseRes = await call(
+      "DELETE",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+    );
+    expect(releaseRes.status).toBe(200);
+    expect(await releaseRes.json()).toEqual({ released: 2 });
+
+    const releaseAgain = await call(
+      "DELETE",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+    );
+    expect(releaseAgain.status).toBe(200);
+    expect(await releaseAgain.json()).toEqual({ released: 0 });
+
+    const readAfterRelease = await call(
+      "GET",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+    );
+    expect(readAfterRelease.status).toBe(200);
+    expect(await readAfterRelease.json()).toEqual({ pins: [] });
+
+    tick(5000);
+    const repinRes = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      {
+        pins: [{ documentId: specDoc.id, version: 3 }],
+      },
+    );
+    expect(repinRes.status).toBe(200);
+    const repinBody = (await repinRes.json()) as { pins: TicketDocumentPinRecord[] };
+    expect(repinBody.pins).toEqual([
+      expect.objectContaining({
+        documentId: specDoc.id,
+        pinnedVersion: 3,
+        latestVersion: 3,
+        updatedAfterPin: false,
+      }),
+    ]);
+
+    const detachRes = await call(
+      "DELETE",
+      `/v1/projects/alpha/tickets/CYC-654/documents/${specDoc.id}`,
+      token,
+    );
+    expect(detachRes.status).toBe(200);
+    const readAfterDetach = await call(
+      "GET",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+    );
+    expect(readAfterDetach.status).toBe(200);
+    expect(await readAfterDetach.json()).toEqual({ pins: [] });
+  });
+
+  test("pinning multiple documents is atomic: fails completely when any doc is unlinked or version is missing", async () => {
+    const alice = login("alice");
+    store.createProject(makeProject("alpha"));
+    store.createProject(makeProject("beta"));
+    store.addProjectMember("alpha", alice.id);
+    store.addProjectMember("beta", alice.id);
+    const token = accessJwt(alice.id);
+
+    const linkedDoc = await createDoc("alpha", token, "docs/linked.md", "# Linked");
+    const unlinkedDoc = await createDoc("alpha", token, "docs/unlinked.md", "# Unlinked");
+    const betaDoc = await createDoc("beta", token, "docs/beta.md", "# Beta");
+
+    await call("POST", "/v1/projects/alpha/tickets/CYC-654/documents", token, {
+      documentId: linkedDoc.id,
+    });
+
+    const unlinkedFail = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      {
+        pins: [
+          { documentId: linkedDoc.id, version: 1 },
+          { documentId: unlinkedDoc.id, version: 1 },
+        ],
+      },
+    );
+    expect(unlinkedFail.status).toBe(409);
+    expect(await unlinkedFail.json()).toEqual({
+      error: "document_not_linked",
+      documentId: unlinkedDoc.id,
+    });
+    expect(
+      await (await call("GET", "/v1/projects/alpha/tickets/CYC-654/documents/pins", token)).json(),
+    ).toEqual({ pins: [] });
+
+    const crossProjectFail = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      {
+        pins: [
+          { documentId: linkedDoc.id, version: 1 },
+          { documentId: betaDoc.id, version: 1 },
+        ],
+      },
+    );
+    expect(crossProjectFail.status).toBe(409);
+    expect(await crossProjectFail.json()).toEqual({
+      error: "document_not_linked",
+      documentId: betaDoc.id,
+    });
+    expect(
+      await (await call("GET", "/v1/projects/alpha/tickets/CYC-654/documents/pins", token)).json(),
+    ).toEqual({ pins: [] });
+
+    const missingVersionFail = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      {
+        pins: [
+          { documentId: linkedDoc.id, version: 1 },
+          { documentId: linkedDoc.id, version: 99 },
+        ],
+      },
+    );
+    expect(missingVersionFail.status).toBe(400);
+
+    const linkedDoc2 = await createDoc("alpha", token, "docs/linked2.md", "# Linked 2");
+    await call("POST", "/v1/projects/alpha/tickets/CYC-654/documents", token, {
+      documentId: linkedDoc2.id,
+    });
+    const badVersionBatch = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      {
+        pins: [
+          { documentId: linkedDoc.id, version: 1 },
+          { documentId: linkedDoc2.id, version: 99 },
+        ],
+      },
+    );
+    expect(badVersionBatch.status).toBe(404);
+    expect(await badVersionBatch.json()).toEqual({
+      error: "version_not_found",
+      documentId: linkedDoc2.id,
+      version: 99,
+    });
+    expect(
+      await (await call("GET", "/v1/projects/alpha/tickets/CYC-654/documents/pins", token)).json(),
+    ).toEqual({ pins: [] });
+
+    const emptyPinBatch = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      { pins: [] },
+    );
+    expect(emptyPinBatch.status).toBe(200);
+    expect(await emptyPinBatch.json()).toEqual({ pins: [] });
+  });
+
+  test("enforces project permissions, auth, validation, and scope on pin operations", async () => {
+    const alice = login("alice");
+    const bob = login("bob");
+    store.createProject(makeProject("alpha"));
+    store.createProject(makeProject("beta"));
+    store.addProjectMember("alpha", alice.id);
+    store.addProjectMember("beta", bob.id);
+    const aliceToken = accessJwt(alice.id);
+    const bobToken = accessJwt(bob.id);
+
+    const doc = await createDoc("alpha", aliceToken, "secret.md", "secret");
+    await call("POST", "/v1/projects/alpha/tickets/CYC-654/documents", aliceToken, {
+      documentId: doc.id,
+    });
+    const pinned = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      aliceToken,
+      {
+        pins: [{ documentId: doc.id, version: 1 }],
+      },
+    );
+    expect(pinned.status).toBe(200);
+
+    const assertSameAsNotFound = async (nonMemberRes: Response, missingRes: Response) => {
+      expect(nonMemberRes.status).toBe(404);
+      expect(missingRes.status).toBe(404);
+      expect(await nonMemberRes.text()).toBe(await missingRes.text());
+    };
+
+    await assertSameAsNotFound(
+      await call("GET", "/v1/projects/alpha/tickets/CYC-654/documents/pins", bobToken),
+      await call("GET", "/v1/projects/ghost/tickets/CYC-654/documents/pins", bobToken),
+    );
+    await assertSameAsNotFound(
+      await call("POST", "/v1/projects/alpha/tickets/CYC-654/documents/pins", bobToken, {
+        pins: [{ documentId: doc.id, version: 1 }],
+      }),
+      await call("POST", "/v1/projects/ghost/tickets/CYC-654/documents/pins", bobToken, {
+        pins: [{ documentId: doc.id, version: 1 }],
+      }),
+    );
+    await assertSameAsNotFound(
+      await call("DELETE", "/v1/projects/alpha/tickets/CYC-654/documents/pins", bobToken),
+      await call("DELETE", "/v1/projects/ghost/tickets/CYC-654/documents/pins", bobToken),
+    );
+
+    const bobScope = buildProjectScope(store, bob);
+    expect(store.listTicketDocumentPins(bobScope, "alpha", "CYC-654")).toBeNull();
+    expect(
+      store.pinTicketDocuments(bobScope, "alpha", "CYC-654", [{ documentId: doc.id, version: 1 }]),
+    ).toEqual({ ok: false, reason: "not_found" });
+    expect(store.releaseTicketDocumentPins(bobScope, "alpha", "CYC-654")).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+
+    expect((await call("GET", "/v1/projects/alpha/tickets/CYC-654/documents/pins")).status).toBe(
+      401,
+    );
+    expect(
+      (
+        await call("POST", "/v1/projects/alpha/tickets/CYC-654/documents/pins", undefined, {
+          pins: [],
+        })
+      ).status,
+    ).toBe(401);
+    expect((await call("DELETE", "/v1/projects/alpha/tickets/CYC-654/documents/pins")).status).toBe(
+      401,
+    );
+
+    const execToken = mintToken(alice.id, "runner", [EXECUTOR_TOKEN_SCOPE]);
+    expect(
+      (await call("GET", "/v1/projects/alpha/tickets/CYC-654/documents/pins", execToken)).status,
+    ).toBe(403);
+    expect(
+      (
+        await call("POST", "/v1/projects/alpha/tickets/CYC-654/documents/pins", execToken, {
+          pins: [],
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (await call("DELETE", "/v1/projects/alpha/tickets/CYC-654/documents/pins", execToken)).status,
+    ).toBe(403);
+
+    expect(
+      (await call("GET", "/v1/projects/alpha/tickets/bad-ticket/documents/pins", aliceToken))
+        .status,
+    ).toBe(400);
+    expect(
+      (
+        await call("POST", "/v1/projects/alpha/tickets/CYC-654/documents/pins", aliceToken, {
+          pins: [{ documentId: doc.id, version: 0 }],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (await call("PUT", "/v1/projects/alpha/tickets/CYC-654/documents/pins", aliceToken, {}))
+        .status,
+    ).toBe(405);
+
+    const stillPinned = (await (
+      await call("GET", "/v1/projects/alpha/tickets/CYC-654/documents/pins", aliceToken)
+    ).json()) as { pins: TicketDocumentPinRecord[] };
+    expect(stillPinned.pins).toHaveLength(1);
+    expect(stillPinned.pins[0]?.documentId).toBe(doc.id);
   });
 });

@@ -218,6 +218,7 @@ export const LoopCardSchema = obj({
   statusSince: S1N.optional(),
   eligibility: LoopCardEligibilitySchema.optional(),
   agent: S1N.optional(),
+  docUpdatedAfterPin: B.optional(),
 });
 export type LoopCard = z.infer<typeof LoopCardSchema>;
 
@@ -295,12 +296,22 @@ export const LoopTicketsActParamsSchema = obj({
   actorKind: LoopActorKindSchema,
 });
 export type LoopTicketsActParams = z.infer<typeof LoopTicketsActParamsSchema>;
+export const LoopApproveReadinessReasonSchema = zEnum("missing_priority missing_criteria");
+export type LoopApproveReadinessReason = z.infer<typeof LoopApproveReadinessReasonSchema>;
 export const LoopSkipReasonSchema = zEnum("not_found not_in_backlog not_pending not_allowed");
-export const LoopFailReasonSchema = zEnum("offline forbidden conflict label_missing refused");
+export const LoopFailReasonSchema = zEnum(
+  "offline forbidden conflict label_missing refused missing_priority missing_criteria pin_failed",
+);
 export const LoopTicketResultSchema = z.discriminatedUnion("status", [
   obj({ key: S, status: lit("ok") }),
   obj({ key: S, status: lit("skipped"), reason: LoopSkipReasonSchema }),
-  obj({ key: S, status: lit("failed"), reason: LoopFailReasonSchema }),
+  obj({
+    key: S,
+    status: lit("failed"),
+    reason: LoopFailReasonSchema,
+    missing: arr(LoopApproveReadinessReasonSchema).optional(),
+    message: S.max(500).optional(),
+  }),
 ]);
 export type LoopTicketResult = z.infer<typeof LoopTicketResultSchema>;
 export const LoopTicketsActResultSchema = obj({ results: arr(LoopTicketResultSchema) });
@@ -414,6 +425,12 @@ export const LoopLegacyDocumentSchema = obj({
   archived: B,
 });
 export type LoopLegacyDocument = z.infer<typeof LoopLegacyDocumentSchema>;
+export const LoopTicketDocumentPinSchema = obj({
+  ...fields("projectKey ticketKey documentId path pinnedBy pinnedAt", S1),
+  ...fields("pinnedVersion latestVersion", N1),
+  updatedAfterPin: B,
+});
+export type LoopTicketDocumentPin = z.infer<typeof LoopTicketDocumentPinSchema>;
 export const LoopTicketDetailSchema = obj({
   identifier: S1,
   ...fields("title column body", S),
@@ -427,6 +444,8 @@ export const LoopTicketDetailSchema = obj({
   legacyDocuments: arr(LoopLegacyDocumentSchema).optional(),
   agent: S1N.optional(),
   availableAgents: arr(LoopAgentOptionSchema).optional(),
+  documentPins: arr(LoopTicketDocumentPinSchema).optional(),
+  docUpdatedAfterPin: B.optional(),
 });
 export type LoopTicketDetail = z.infer<typeof LoopTicketDetailSchema>;
 
@@ -603,10 +622,29 @@ export const LoopDocumentTicketLinkSchema = obj(
   fields("projectKey ticketKey documentId createdBy createdAt", S1),
 );
 export type LoopDocumentTicketLink = z.infer<typeof LoopDocumentTicketLinkSchema>;
-export const LoopTicketDocumentSchema = LoopDocumentRecordSchema.extend(
-  fields("linkedBy linkedAt", S1),
-);
+export const LoopTicketDocumentSchema = LoopDocumentRecordSchema.extend({
+  ...fields("linkedBy linkedAt", S1),
+  pinnedVersion: N1.nullable().optional(),
+  updatedAfterPin: B.optional(),
+});
 export type LoopTicketDocument = z.infer<typeof LoopTicketDocumentSchema>;
+export const LoopTicketDocumentPinInputSchema = obj({
+  documentId: DocIdTrimmed,
+  version: N1,
+});
+export type LoopTicketDocumentPinInput = z.infer<typeof LoopTicketDocumentPinInputSchema>;
+export const LoopTicketDocumentPinsListResultSchema = obj({
+  pins: arr(LoopTicketDocumentPinSchema),
+});
+export type LoopTicketDocumentPinsListResult = z.infer<
+  typeof LoopTicketDocumentPinsListResultSchema
+>;
+export const LoopTicketDocumentPinsReleaseResultSchema = obj({
+  released: N0,
+});
+export type LoopTicketDocumentPinsReleaseResult = z.infer<
+  typeof LoopTicketDocumentPinsReleaseResultSchema
+>;
 
 export const LoopTicketDocumentsListParamsSchema = obj(fields("project key", S1));
 export type LoopTicketDocumentsListParams = z.infer<typeof LoopTicketDocumentsListParamsSchema>;
