@@ -127,6 +127,11 @@ test("header menu has Turn into ticket and sends the fixed draft-then-confirm pr
   expect(await screen.findByText("CYC-901")).toBeTruthy();
   expect(await screen.findByText("Add SSO login")).toBeTruthy();
   expect(document.querySelector('[data-slot="ticket-card"]')).not.toBeNull();
+  expect(script.named("track")).toContainEqual([
+    "track",
+    "session_turned_into_ticket",
+    { source: "header", result: "success" },
+  ]);
 });
 
 test("sidebar row menu has Turn into ticket (zh-CN label 变成工单) and sends in that session without opening a new session", async () => {
@@ -143,6 +148,11 @@ test("sidebar row menu has Turn into ticket (zh-CN label 变成工单) and sends
   const [, loc, sid] = script.named("prompt")[0] as [string, string, string];
   expect(loc).toBe("local");
   expect(sid).toBe("b");
+  expect(script.named("track")).toContainEqual([
+    "track",
+    "session_turned_into_ticket",
+    { source: "sidebar", result: "success" },
+  ]);
 });
 
 test("explains with a visible alert when no usable agent is available and keeps conversation intact", async () => {
@@ -162,6 +172,11 @@ test("explains with a visible alert when no usable agent is available and keeps 
   expect(script.named("prompt")).toEqual([]);
   expect(screen.getByText("We should add SSO login.")).toBeTruthy();
   expect(screen.getByText("Let us design the OIDC flow first.")).toBeTruthy();
+  expect(script.named("track")).toContainEqual([
+    "track",
+    "session_turned_into_ticket",
+    { source: "header", result: "failure" },
+  ]);
 });
 
 test("explains with a visible alert when the ticket tool is unavailable and keeps conversation intact", async () => {
@@ -181,7 +196,7 @@ test("explains with a visible alert when the ticket tool is unavailable and keep
 });
 
 test("explains with a visible alert when sending fails and keeps conversation intact", async () => {
-  const { user } = await mountWithLoop((s) => {
+  const { user, script } = await mountWithLoop((s) => {
     s.bridge.prompt = async () => {
       throw new Error("daemon rejected prompt");
     };
@@ -196,6 +211,11 @@ test("explains with a visible alert when sending fails and keeps conversation in
   expect(alert.textContent).toContain("daemon rejected prompt");
   expect(screen.getByText("We should add SSO login.")).toBeTruthy();
   expect(screen.getByText("Let us design the OIDC flow first.")).toBeTruthy();
+  expect(script.named("track")).toContainEqual([
+    "track",
+    "session_turned_into_ticket",
+    { source: "header", result: "failure" },
+  ]);
 });
 
 test("explains with a visible alert for loop execution sessions", async () => {

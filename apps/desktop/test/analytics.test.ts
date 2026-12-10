@@ -262,3 +262,34 @@ test("session_tree_clicked UI event accepts fixed target enum and drops free tex
     "other",
   ]);
 });
+
+test("session_turned_into_ticket UI event accepts source and result enums only and drops free text", async () => {
+  const r = recording();
+  const control = await start(r.sink, await told());
+  for (const source of ["header", "sidebar"] as const) {
+    for (const result of ["success", "failure"] as const) {
+      control.analytics.trackUnchecked("session_turned_into_ticket", { source, result });
+    }
+  }
+  control.analytics.trackUnchecked("session_turned_into_ticket", {
+    source: "header",
+    result: "success",
+    content: "Should be dropped",
+  });
+  control.analytics.trackUnchecked("session_turned_into_ticket", {
+    source: "sidebar",
+    result: "failure",
+    sessionId: "s-1",
+  });
+  control.analytics.trackUnchecked("session_turned_into_ticket", {
+    source: "invalid",
+    result: "success",
+  });
+  expect(r.sent).toHaveLength(4);
+  expect(r.sent.map((m) => [m.properties.source, m.properties.result])).toEqual([
+    ["header", "success"],
+    ["header", "failure"],
+    ["sidebar", "success"],
+    ["sidebar", "failure"],
+  ]);
+});

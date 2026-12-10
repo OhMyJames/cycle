@@ -524,8 +524,12 @@ function AppWindow() {
     pins.set(sessionKey(chosen), on);
     store.track("session_pinned", { pinned: on, where });
   };
-  const turnIntoTicket = async (chosen: SessionSummary) => {
+  const turnIntoTicket = async (chosen: SessionSummary, source: "header" | "sidebar") => {
     const result = await store.turnSessionIntoTicket(chosen);
+    store.track("session_turned_into_ticket", {
+      source,
+      result: result.ok ? "success" : "failure",
+    });
     if (!result.ok) return;
     const alreadyOpen =
       blank === undefined &&
@@ -721,7 +725,7 @@ function AppWindow() {
               pin(chosen, action === "pin", "sidebar");
               return;
             case "turn-into-ticket":
-              void turnIntoTicket(chosen);
+              void turnIntoTicket(chosen, "sidebar");
               return;
             case "archive":
             case "restore":
@@ -942,7 +946,7 @@ function AppWindow() {
               onRenaming={(editing) => setRenaming(editing ? sessionKey(session) : undefined)}
               pinned={pinned.has(sessionKey(session))}
               onPin={(on) => pin(session, on, "header")}
-              onTurnIntoTicket={() => void turnIntoTicket(session)}
+              onTurnIntoTicket={() => void turnIntoTicket(session, "header")}
               onSettings={() => open("settings")}
               onDelete={() => askDelete(session)}
               panel={sessionPanel}

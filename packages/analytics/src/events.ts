@@ -385,6 +385,10 @@ export const EVENTS = {
   subagent_stopped: o({ background: z.boolean() }),
   session_archived: o({ archived: z.boolean() }),
   session_pinned: o({ pinned: z.boolean(), where: z.enum(["sidebar", "header"]) }),
+  session_turned_into_ticket: o({
+    source: z.enum(["header", "sidebar"]),
+    result: z.enum(["success", "failure"]),
+  }),
   session_deleted: o({}),
   session_config_changed: o({ setting: z.enum(["mode", "model", "effort", "advisor", "other"]) }),
   agent_defaults_saved: o({ agent }),
@@ -618,6 +622,7 @@ export const UI_EVENTS = [
   "image_downloaded",
   "display_mode_changed",
   "session_pinned",
+  "session_turned_into_ticket",
   "session_tree_clicked",
   "turn_resend_opened",
   "turn_resent",
