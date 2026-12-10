@@ -269,7 +269,15 @@ const actSurfOf = (s: unknown, o?: unknown): "card" | "drawer" | "console" => {
   return x === "card" || x === "console" ? x : s === "card" || s === "console" ? s : "drawer";
 };
 const failOf = (r: string | undefined): UI.LoopActFailure =>
-  r === "forbidden" || r === "conflict" || r === "offline" || r === "not_found" ? r : "refused";
+  r === "forbidden" ||
+  r === "conflict" ||
+  r === "offline" ||
+  r === "not_found" ||
+  r === "missing_priority" ||
+  r === "missing_criteria" ||
+  r === "pin_failed"
+    ? r
+    : "refused";
 const writeFailOf = (r: string | undefined): UI.LoopTicketWriteFailure => {
   const p = LP.LoopTicketWriteFailReasonSchema.safeParse(r);
   return p.success ? p.data : "refused";
@@ -311,6 +319,10 @@ const mapCard = (col: string, d: LP.LoopCard) => ({
   ...opt("statusSince", d.statusSince),
   ...opt("eligibility", d.eligibility),
   ...opt("agent", d.agent),
+  ...opt("documents", d.documents),
+  ...opt("criteriaCount", d.criteriaCount),
+  ...opt("readiness", d.readiness),
+  ...opt("docUpdatedAfterPin", d.docUpdatedAfterPin),
 });
 
 export const answerBoard = async (
@@ -492,7 +504,19 @@ const readTicket = async (
   if (c.kind === "no_server") return NO_SERVER;
   const p = c.kind === "ok" ? LP.LoopTicketDetailSchema.safeParse(c.result) : undefined;
   if (!p?.success) return UNREACHABLE;
-  const { attention, graph, updatedAt, legacyDocuments, agent, availableAgents, ...rest } = p.data;
+  const {
+    attention,
+    graph,
+    updatedAt,
+    legacyDocuments,
+    agent,
+    availableAgents,
+    documents,
+    documentPins,
+    docUpdatedAfterPin,
+    readiness,
+    ...rest
+  } = p.data;
   return {
     kind: "ok",
     ticket: {
@@ -503,6 +527,10 @@ const readTicket = async (
       ...opt("legacyDocuments", legacyDocuments),
       ...opt("agent", agent),
       ...opt("availableAgents", availableAgents),
+      ...opt("documents", documents),
+      ...opt("documentPins", documentPins),
+      ...opt("docUpdatedAfterPin", docUpdatedAfterPin),
+      ...opt("readiness", readiness),
     },
   };
 };
@@ -762,15 +790,15 @@ export const actOnTicket = async (
   const one = LP.LoopTicketsActResultSchema.safeParse(c.result).data?.results[0];
   if (!one) return done(fail("refused"));
   if (one.status === "ok") return done({ kind: "ok" });
-  return done(
-    fail(
-      one.status === "failed"
-        ? failOf(one.reason)
-        : one.reason === "not_found"
-          ? "not_found"
-          : "not_allowed",
-    ),
-  );
+  if (one.status === "failed") {
+    return done({
+      kind: "failed",
+      reason: failOf(one.reason),
+      ...opt("missing", one.missing),
+      ...opt("message", one.message),
+    });
+  }
+  return done(fail(one.reason === "not_found" ? "not_found" : "not_allowed"));
 };
 
 export const createTicket = async (
@@ -1386,7 +1414,7 @@ export const actOnGraph = async (
   const done = tap<UI.LoopActResult>((r) =>
     t("loop_graph_acted", {
       action: act as UI.LoopGraphNodeAction,
-      result: r.kind === "ok" ? "ok" : (r.reason as Exclude<UI.LoopActFailure, "unconfirmed">),
+      result: (r.kind === "ok" ? "ok" : r.reason) as EventProps<"loop_graph_acted">["result"],
     }),
   );
   const key = idOf(k, id);

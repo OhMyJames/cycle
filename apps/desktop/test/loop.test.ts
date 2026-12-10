@@ -4087,3 +4087,213 @@ describe("CYC-656 ticket body steps round-trip and saveTicketSteps", () => {
     ]);
   });
 });
+
+describe("CYC-654 confirm-and-schedule main wiring", () => {
+  test("answerBoard and answerTicket pass through readiness, criteriaCount, documents, pins, and docUpdatedAfterPin", async () => {
+    const doc = {
+      id: "doc-1",
+      projectKey: "CYC",
+      path: "tickets/CYC-654/spec.md",
+      createdBy: "alice",
+      createdAt: "2026-12-10T00:00:00Z",
+      latestVersion: 2,
+      linkedBy: "alice",
+      linkedAt: "2026-12-10T00:00:00Z",
+      pinnedVersion: 1,
+      updatedAfterPin: true,
+    };
+    const pin = {
+      projectKey: "CYC",
+      ticketKey: "CYC-654",
+      documentId: "doc-1",
+      path: "tickets/CYC-654/spec.md",
+      pinnedVersion: 1,
+      latestVersion: 2,
+      updatedAfterPin: true,
+      pinnedBy: "alice",
+      pinnedAt: "2026-12-10T01:00:00Z",
+    };
+    const server = await fakeLoop((asked) => {
+      if (asked.method === "loop/board/get") {
+        return {
+          result: {
+            project: "CYC",
+            readAt: "2026-12-10T02:00:00Z",
+            stale: false,
+            columns: [
+              {
+                id: 1,
+                name: "Backlog",
+                stateType: "backlog",
+                cards: [
+                  {
+                    key: "CYC-654",
+                    title: "Schedule ticket",
+                    type: "Feature",
+                    priority: null,
+                    pendingReason: null,
+                    labels: [],
+                    phase: null,
+                    actions: ["approve"],
+                    documents: [doc],
+                    criteriaCount: 0,
+                    readiness: { ok: false, missing: ["missing_priority", "missing_criteria"] },
+                    docUpdatedAfterPin: true,
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      return {
+        result: {
+          identifier: "CYC-654",
+          title: "Schedule ticket",
+          column: "Backlog",
+          body: "body",
+          priority: null,
+          actions: ["approve"],
+          chat: "new",
+          acceptance: [],
+          links: [],
+          documents: [doc],
+          documentPins: [pin],
+          docUpdatedAfterPin: true,
+          readiness: { ok: false, missing: ["missing_priority", "missing_criteria"] },
+        },
+      };
+    });
+    try {
+      const board = await answerBoard({ gateway: server.gateway }, "CYC", () => {});
+      expect(board.kind).toBe("ok");
+      if (board.kind === "ok") {
+        const card = board.columns[0]?.tickets[0];
+        expect(card?.criteriaCount).toBe(0);
+        expect(card?.readiness).toEqual({
+          ok: false,
+          missing: ["missing_priority", "missing_criteria"],
+        });
+        expect(card?.documents).toEqual([doc]);
+        expect(card?.docUpdatedAfterPin).toBe(true);
+      }
+      const detail = await answerTicket({ gateway: server.gateway }, "CYC", "CYC-654", () => {});
+      expect(detail.kind).toBe("ok");
+      if (detail.kind === "ok") {
+        expect(detail.ticket.documents).toEqual([doc]);
+        expect(detail.ticket.documentPins).toEqual([pin]);
+        expect(detail.ticket.docUpdatedAfterPin).toBe(true);
+        expect(detail.ticket.readiness).toEqual({
+          ok: false,
+          missing: ["missing_priority", "missing_criteria"],
+        });
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("actOnTicket maps schedule failure enums, preserves message/missing, and tracks enum-only analytics", async () => {
+    const responses = [
+      {
+        results: [
+          {
+            key: "CYC-654",
+            status: "failed",
+            reason: "missing_priority",
+            missing: ["missing_priority", "missing_criteria"],
+            message: "缺少优先级和验收标准",
+          },
+        ],
+      },
+      {
+        results: [
+          {
+            key: "CYC-654",
+            status: "failed",
+            reason: "missing_criteria",
+            missing: ["missing_criteria"],
+            message: "缺少验收标准",
+          },
+        ],
+      },
+      {
+        results: [
+          {
+            key: "CYC-654",
+            status: "failed",
+            reason: "pin_failed",
+            message: "gateway 503",
+          },
+        ],
+      },
+    ];
+    let idx = 0;
+    const server = await fakeLoop(() => ({ result: responses[idx++] ?? { results: [] } }));
+    const events: [string, unknown][] = [];
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof actOnTicket>[5];
+    try {
+      expect(
+        await actOnTicket(
+          { gateway: server.gateway },
+          "CYC",
+          "CYC-654",
+          "approve",
+          true,
+          track,
+          undefined,
+          "drawer",
+        ),
+      ).toEqual({
+        kind: "failed",
+        reason: "missing_priority",
+        missing: ["missing_priority", "missing_criteria"],
+        message: "缺少优先级和验收标准",
+      });
+
+      expect(
+        await actOnTicket(
+          { gateway: server.gateway },
+          "CYC",
+          "CYC-654",
+          "approve",
+          true,
+          track,
+          undefined,
+          "card",
+        ),
+      ).toEqual({
+        kind: "failed",
+        reason: "missing_criteria",
+        missing: ["missing_criteria"],
+        message: "缺少验收标准",
+      });
+
+      expect(
+        await actOnTicket(
+          { gateway: server.gateway },
+          "CYC",
+          "CYC-654",
+          "approve",
+          true,
+          track,
+          undefined,
+          "drawer",
+        ),
+      ).toEqual({
+        kind: "failed",
+        reason: "pin_failed",
+        message: "gateway 503",
+      });
+    } finally {
+      await server.close();
+    }
+    expect(events).toEqual([
+      ["loop_ticket_acted", { action: "approve", surface: "drawer", result: "missing_priority" }],
+      ["loop_ticket_acted", { action: "approve", surface: "card", result: "missing_criteria" }],
+      ["loop_ticket_acted", { action: "approve", surface: "drawer", result: "pin_failed" }],
+    ]);
+  });
+});

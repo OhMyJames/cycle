@@ -1203,6 +1203,11 @@ export type LoopProjectsAnswer = {
 } | {
     kind: "disconnected";
 };
+export type LoopApproveReadinessReason = "missing_priority" | "missing_criteria";
+export type LoopApproveReadiness = {
+    ok: boolean;
+    missing: LoopApproveReadinessReason[];
+};
 export type LoopTicket = {
     identifier: string;
     title: string;
@@ -1226,6 +1231,10 @@ export type LoopTicket = {
     statusSince?: string | null;
     eligibility?: LoopTicketEligibility;
     agent?: string | null;
+    documents?: LoopTicketDocument[];
+    criteriaCount?: number;
+    readiness?: LoopApproveReadiness;
+    docUpdatedAfterPin?: boolean;
 };
 export type LoopTicketChat = "new" | "watch" | "none";
 export type LoopEligibilityReasonCode = "unsupported_type" | "has_subtasks" | "blocked_by_issue" | "missing_description" | "missing_sections" | "missing_criteria" | "too_many_criteria" | "invalid_verify" | "conclusion_written" | "full_flow_docs" | "unknown";
@@ -1340,12 +1349,14 @@ export type LoopTicketChangeEvent = {
     updatedAt?: string | null | undefined;
 };
 export type LoopAction = "approve" | "return" | "to_backlog" | "to_todo";
-export type LoopActFailure = "unconfirmed" | "no_server" | "forbidden" | "conflict" | "not_allowed" | "not_found" | "invalid_verify" | "offline" | "refused";
+export type LoopActFailure = "unconfirmed" | "no_server" | "forbidden" | "conflict" | "not_allowed" | "not_found" | "invalid_verify" | "missing_priority" | "missing_criteria" | "pin_failed" | "offline" | "refused";
 export type LoopActResult = {
     kind: "ok";
 } | {
     kind: "failed";
     reason: LoopActFailure;
+    missing?: LoopApproveReadinessReason[];
+    message?: string;
 };
 export type LoopManyAction = "approve_many" | "return_many";
 export type LoopManyItem = {
@@ -1423,9 +1434,22 @@ export type LoopDocumentTicketLink = {
     createdBy: string;
     createdAt: string;
 };
+export type LoopTicketDocumentPin = {
+    projectKey: string;
+    ticketKey: string;
+    documentId: string;
+    path: string;
+    pinnedVersion: number;
+    latestVersion: number;
+    updatedAfterPin: boolean;
+    pinnedBy: string;
+    pinnedAt: string;
+};
 export type LoopTicketDocument = LoopDocumentRecord & {
     linkedBy: string;
     linkedAt: string;
+    pinnedVersion?: number | null | undefined;
+    updatedAfterPin?: boolean | undefined;
 };
 export type LoopTicketDocumentFailure = {
     kind: "failed";
@@ -1566,6 +1590,7 @@ export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
     legacyDocuments?: LoopLegacyDocument[];
     agent?: string | null;
     availableAgents?: LoopAgentOption[];
+    documentPins?: LoopTicketDocumentPin[];
     chatSession?: {
         locationId: string;
         sessionId: string;

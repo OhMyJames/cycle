@@ -1035,3 +1035,37 @@ describe("CYC-655 loop_ticket_agent_set analytics", () => {
     expect(sent).toHaveLength(12);
   });
 });
+
+describe("CYC-654 confirm-and-schedule analytics", () => {
+  test("loop_ticket_acted accepts schedule readiness and pin failure enums and rejects free text", () => {
+    expect(isUiEvent("loop_ticket_acted")).toBe(false);
+    const { analytics, sent } = make();
+    for (const result of ["ok", "missing_priority", "missing_criteria", "pin_failed"] as const) {
+      analytics.track("loop_ticket_acted", { action: "approve", surface: "drawer", result });
+    }
+    expect(sent).toHaveLength(4);
+    expect(sent.map((e) => e.properties.result)).toEqual([
+      "ok",
+      "missing_priority",
+      "missing_criteria",
+      "pin_failed",
+    ]);
+
+    for (const extra of [
+      { title: "Secret ticket" },
+      { message: "gateway timeout" },
+      { path: "tickets/CYC-654/spec.md" },
+      { documentId: "doc-1" },
+    ]) {
+      expect(
+        analytics.trackUnchecked("loop_ticket_acted", {
+          action: "approve",
+          surface: "card",
+          result: "pin_failed",
+          ...extra,
+        }),
+      ).toBe(false);
+    }
+    expect(sent).toHaveLength(4);
+  });
+});

@@ -31,17 +31,21 @@ export function ConfirmDialog({
   description,
   detail,
   confirmLabel,
+  confirmDisabled = false,
   destructive = false,
   onConfirm,
   alternative,
+  children,
 }: OpenProps & {
   title: string;
   description: string;
   detail?: string;
   confirmLabel: string;
+  confirmDisabled?: boolean;
   destructive?: boolean;
   onConfirm: () => unknown;
   alternative?: { label: string; destructive?: boolean; onConfirm: () => unknown } | undefined;
+  children?: ReactNode;
 }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
@@ -53,7 +57,7 @@ export function ConfirmDialog({
     }
   }, [open]);
   const confirm = async (action: () => unknown = onConfirm) => {
-    if (busy) return;
+    if (busy || (action === onConfirm && confirmDisabled)) return;
     setBusy(true);
     setProblem(undefined);
     try {
@@ -77,6 +81,7 @@ export function ConfirmDialog({
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
           {detail !== undefined ? <code data-slot="decision-path">{detail}</code> : null}
+          {children}
           {problem !== undefined ? (
             <p data-slot="hint" role="alert">
               {problem}
@@ -98,7 +103,7 @@ export function ConfirmDialog({
           <Button
             type="button"
             data-variant={destructive ? "destructive" : "solid"}
-            disabled={busy}
+            disabled={busy || confirmDisabled}
             onClick={() => void confirm()}
           >
             {confirmLabel}
