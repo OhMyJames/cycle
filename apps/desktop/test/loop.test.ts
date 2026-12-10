@@ -2704,52 +2704,31 @@ describe("ticket document links forward to the gateway and pass failure reasons 
     }
   });
 
-  test("createTicketDocument creates under tickets/<key>/ and attaches in one call, passing through failures", async () => {
+  test("createTicketDocument forwards atomic create-and-attach under tickets/<key>/ and passes failures through verbatim", async () => {
     const server = await fakeLoop(() => ({ result: {} }), {
       rest: (req) => {
-        if (req.method === "POST" && req.path === "/v1/projects/infra.CYC/documents") {
+        if (
+          req.method === "POST" &&
+          req.path === "/v1/projects/infra.CYC/tickets/CYC-653/documents"
+        ) {
           const body = req.body as { path?: string };
           if (body.path === "tickets/CYC-653/dup.md") {
             return { status: 409, body: { error: "document_exists" } };
           }
-          if (body.path === "tickets/CYC-653/attach-fail.md") {
-            return {
-              status: 201,
-              body: {
-                document: { ...sampleDoc, id: "doc-attach-fail", path: body.path },
-                version: { ...sampleVersion, documentId: "doc-attach-fail" },
-              },
-            };
+          if (body.path === "tickets/CYC-653/forbidden.md") {
+            return { status: 403, body: { error: "forbidden", message: "not a project member" } };
           }
-          if (body.path === "tickets/CYC-653/attach-fail-plain.md") {
-            return {
-              status: 201,
-              body: {
-                document: { ...sampleDoc, id: "doc-attach-fail-plain", path: body.path },
-                version: { ...sampleVersion, documentId: "doc-attach-fail-plain" },
-              },
-            };
+          if (body.path === "tickets/CYC-653/bad-resp.md") {
+            return { status: 201, body: { document: sampleDoc } };
           }
           return {
             status: 201,
             body: {
               document: { ...sampleDoc, path: body.path ?? sampleDoc.path },
               version: sampleVersion,
+              link: sampleLink,
             },
           };
-        }
-        if (
-          req.method === "POST" &&
-          req.path === "/v1/projects/infra.CYC/tickets/CYC-653/documents"
-        ) {
-          const body = req.body as { documentId?: string };
-          if (body.documentId === "doc-attach-fail") {
-            return { status: 403, body: { error: "forbidden", message: "cannot attach" } };
-          }
-          if (body.documentId === "doc-attach-fail-plain") {
-            return { status: 404, body: { error: "not_found" } };
-          }
-          return { status: 201, body: { link: sampleLink, document: sampleDoc } };
         }
         return { status: 404, body: { error: "not_found" } };
       },
@@ -2786,30 +2765,20 @@ describe("ticket document links forward to the gateway and pass failure reasons 
       ).toEqual({ kind: "failed", reason: "document_exists" });
       expect(
         await createTicketDocument({ gateway: server.gateway }, "infra.CYC", "CYC-653", {
-          path: "attach-fail.md",
+          path: "forbidden.md",
           content: "x",
         }),
-      ).toEqual({
-        kind: "failed",
-        reason: "forbidden",
-        message:
-          "Document created at tickets/CYC-653/attach-fail.md, but attaching it failed: cannot attach",
-      });
+      ).toEqual({ kind: "failed", reason: "forbidden", message: "not a project member" });
       expect(
         await createTicketDocument({ gateway: server.gateway }, "infra.CYC", "CYC-653", {
-          path: "attach-fail-plain.md",
+          path: "bad-resp.md",
           content: "x",
         }),
-      ).toEqual({
-        kind: "failed",
-        reason: "not_found",
-        message:
-          "Document created at tickets/CYC-653/attach-fail-plain.md, but attaching it failed (not_found)",
-      });
+      ).toEqual({ kind: "failed", reason: "invalid_response" });
       expect(server.restAsked).toEqual([
         {
           method: "POST",
-          path: "/v1/projects/infra.CYC/documents",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
           body: {
             path: "tickets/CYC-653/spec.md",
             content: "# Spec\n",
@@ -2820,11 +2789,6 @@ describe("ticket document links forward to the gateway and pass failure reasons 
         {
           method: "POST",
           path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
-          body: { documentId: "doc-1" },
-        },
-        {
-          method: "POST",
-          path: "/v1/projects/infra.CYC/documents",
           body: {
             path: "tickets/CYC-653/already-prefixed.md",
             content: "ok",
@@ -2834,11 +2798,6 @@ describe("ticket document links forward to the gateway and pass failure reasons 
         {
           method: "POST",
           path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
-          body: { documentId: "doc-1" },
-        },
-        {
-          method: "POST",
-          path: "/v1/projects/infra.CYC/documents",
           body: {
             path: "tickets/CYC-653/dup.md",
             content: "dup",
@@ -2847,9 +2806,9 @@ describe("ticket document links forward to the gateway and pass failure reasons 
         },
         {
           method: "POST",
-          path: "/v1/projects/infra.CYC/documents",
+          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
           body: {
-            path: "tickets/CYC-653/attach-fail.md",
+            path: "tickets/CYC-653/forbidden.md",
             content: "x",
             via: "desktop",
           },
@@ -2857,21 +2816,11 @@ describe("ticket document links forward to the gateway and pass failure reasons 
         {
           method: "POST",
           path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
-          body: { documentId: "doc-attach-fail" },
-        },
-        {
-          method: "POST",
-          path: "/v1/projects/infra.CYC/documents",
           body: {
-            path: "tickets/CYC-653/attach-fail-plain.md",
+            path: "tickets/CYC-653/bad-resp.md",
             content: "x",
             via: "desktop",
           },
-        },
-        {
-          method: "POST",
-          path: "/v1/projects/infra.CYC/tickets/CYC-653/documents",
-          body: { documentId: "doc-attach-fail-plain" },
         },
       ]);
     } finally {
@@ -2909,7 +2858,16 @@ describe("ticket document links forward to the gateway and pass failure reasons 
         kind: "failed",
         reason: "invalid_request",
       });
-      for (const badPath of ["", "   ", "/abs.md", "dir/", "../escape.md", "a//b.md", "a\\b.md"]) {
+      for (const badPath of [
+        "",
+        "   ",
+        "/abs.md",
+        "dir/",
+        "../escape.md",
+        "a//b.md",
+        "a\\b.md",
+        "tickets/CYC-1",
+      ]) {
         expect(
           await createTicketDocument(loop, "CYC", "CYC-1", { path: badPath, content: "x" }),
         ).toEqual({ kind: "failed", reason: "invalid_request" });

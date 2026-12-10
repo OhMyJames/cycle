@@ -903,7 +903,9 @@ const ticketDocPathOf = (ticketKey: string, rawPath: string): string | undefined
   if (trimmed.includes("\\") || hasControlChar(trimmed)) return undefined;
   const segments = trimmed.split("/");
   if (segments.some((s) => s.length === 0 || s === "." || s === "..")) return undefined;
-  const prefix = `tickets/${ticketKey}/`;
+  const ticketDir = `tickets/${ticketKey}`;
+  if (trimmed === ticketDir) return undefined;
+  const prefix = `${ticketDir}/`;
   const full = trimmed.startsWith(prefix) ? trimmed : `${prefix}${trimmed}`;
   return full.length <= 1024 ? full : undefined;
 };
@@ -1019,7 +1021,7 @@ export const createTicketDocument = async (
   const created = await callGatewayRest(
     l.gateway,
     "POST",
-    `/v1/projects/${enc(parsed.data.project)}/documents`,
+    `/v1/projects/${enc(parsed.data.project)}/tickets/${enc(parsed.data.key)}/documents`,
     {
       path: fullPath,
       content: parsed.data.content,
@@ -1029,27 +1031,13 @@ export const createTicketDocument = async (
     },
   );
   if (created.kind !== "ok") return created;
-  const docParsed = LP.LoopDocumentRecordSchema.safeParse(
-    (created.data as { document?: unknown } | null)?.document,
-  );
-  const verParsed = LP.LoopDocumentVersionRecordSchema.safeParse(
-    (created.data as { version?: unknown } | null)?.version,
-  );
-  if (!docParsed.success || !verParsed.success) return fail("invalid_response");
-  const attached = await attachTicketDocument(l, parsed.data.project, key, docParsed.data.id);
-  if (attached.kind !== "ok") {
-    const detail = attached.message ? `: ${attached.message}` : ` (${attached.reason})`;
-    return {
-      kind: "failed",
-      reason: attached.reason,
-      message: `Document created at ${docParsed.data.path}, but attaching it failed${detail}`,
-    };
-  }
+  const p = LP.LoopTicketDocumentsCreateResultSchema.safeParse(created.data);
+  if (!p.success) return fail("invalid_response");
   return {
     kind: "ok",
-    document: docParsed.data,
-    version: verParsed.data,
-    link: attached.link,
+    document: p.data.document,
+    version: p.data.version,
+    link: p.data.link,
   };
 };
 
